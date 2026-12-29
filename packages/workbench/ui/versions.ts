@@ -19,12 +19,20 @@ export const DISMISSED_UPDATE_REVISION_KEY = 'imp-ui-v2:dismissedUpdateRevision'
 export const SKIPPED_UPDATE_REVISION_KEY = 'imp-ui-v2:skippedUpdateRevision' as const;
 export const UPDATE_RECONNECTING_LABEL = 'Updating server \u2014 reconnecting...' as const;
 export const UPDATE_CATALOG_SCHEMA_VERSION = 1 as const;
+/** Maximum detailed pending changes retained in a server update delta. */
+export const MAX_PENDING_CHANGES = 20 as const;
+/** Number of pending changes shown before expanding the full bounded list. */
+export const PREVIEW_PENDING_CHANGES = 4 as const;
+const MAX_PENDING_AREA_COUNTS = 16;
+const MAX_VISIBLE_AREA_CHIPS = 6;
 const MAX_PLUGINS = 256;
 const MAX_URL_LEN = 512;
 const MAX_UPDATE_LOGS = 200;
 const MAX_LOG_LINE_LEN = 1024;
 const PLUGIN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SLOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const REV_TOKEN_RE = /^[a-zA-Z0-9][a-zA-Z0-9._+:/-]{0,63}$/;
+const AREA_LABEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9 _/+-]{0,23}$/;
 const PRIVATE_IP_RE = /^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
 const PRIVATE_V6_RE = /^\[?(?:::1|::|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/;
 const LONG_HEX_RE = /^[0-9a-f]{12,}$/i;
@@ -106,6 +114,32 @@ export interface UiUpdateCatalogEntry {
   readonly invasiveness: UpdateInvasivenessTier;
 }
 
+/** Single pending revision or commit between the running build and target HEAD. */
+export interface PendingUpdateChange {
+  readonly id: string;
+  readonly summary: string;
+  readonly area: string;
+}
+
+/** Grouped count of pending changes sharing a deterministic area label. */
+export interface PendingChangeAreaCount {
+  readonly area: string;
+  readonly count: number;
+}
+
+/** Normalized, scannable pending-change delta projected for update UI surfaces. */
+export interface UpdateChangeScope {
+  readonly headline: string;
+  readonly rangeLabel: string;
+  readonly totalCount: number;
+  readonly changes: readonly PendingUpdateChange[];
+  readonly areaCounts: readonly PendingChangeAreaCount[];
+  readonly earlierCount: number;
+  readonly fallbackSummary: string | null;
+  readonly restartNote: string;
+  readonly scopeKey: string;
+}
+
 export interface ServerUpdateCatalogEntry {
   readonly configured: boolean;
   readonly status: VersionUpdateState;
@@ -116,6 +150,9 @@ export interface ServerUpdateCatalogEntry {
   readonly sourceKind: SourceUpdateKind | null;
   readonly channel: string;
   readonly summary: string | null;
+  readonly pendingChanges?: readonly PendingUpdateChange[];
+  readonly totalPendingCount?: number | null;
+  readonly areaCounts?: readonly PendingChangeAreaCount[];
   readonly releaseUrl: string | null;
   readonly invasiveness: UpdateInvasivenessTier;
   readonly activeTurns: number;
@@ -296,6 +333,7 @@ export interface UpdateConfirmRequest {
   readonly cancelLabel?: string;
   readonly tone: ConfirmGateTone;
   readonly releaseUrl?: string | null;
+  readonly changeScope?: UpdateChangeScope | null;
   readonly host?: HTMLElement;
   readonly signal?: AbortSignal;
 }
@@ -313,6 +351,9 @@ export interface ServerUpdateView {
   readonly canApply: boolean;
   readonly currentRev?: string | null;
   readonly availableRev?: string | null;
+  readonly pendingChanges?: readonly PendingUpdateChange[];
+  readonly totalPendingCount?: number | null;
+  readonly areaCounts?: readonly PendingChangeAreaCount[];
   readonly sourceKind?: SourceUpdateKind | null;
   readonly releaseUrl?: string | null;
   readonly activeTurns?: number;
@@ -514,7 +555,37 @@ const STYLES = `@layer widgets{
 .imp-wb-ver-step[data-state='done']{border-color:var(--imp-ok);background:var(--imp-ok-soft);color:var(--imp-on-ok-soft)}
 .imp-wb-ver-step[data-state='error']{border-color:var(--imp-danger);background:var(--imp-danger-soft);color:var(--imp-on-danger-soft)}
 .imp-wb-ver-logs{margin:0;padding:var(--imp-space-2) var(--imp-space-3);max-block-size:14rem;overflow:auto;overscroll-behavior:contain;background:var(--imp-surface-1);color:var(--imp-fg);font-family:var(--imp-font-mono);font-size:var(--imp-fs-2xs);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
-.imp-wb-ver-cg-link{display:inline-flex;align-items:center;margin-block-start:var(--imp-space-2);color:var(--imp-accent-text);font-size:var(--imp-fs-xs);text-decoration:underline;text-underline-offset:2px}
+.imp-wb-ver-cg-link{display:inline-flex;align-items:center;align-self:flex-start;color:var(--imp-accent-text);font-size:var(--imp-fs-xs);text-decoration:underline;text-underline-offset:2px}
+.imp-wb-ver-delta{container-type:inline-size;display:flex;flex-direction:column;gap:var(--imp-space-2);min-inline-size:0;max-inline-size:100%;box-sizing:border-box}
+.imp-wb-ver-delta[data-variant='inline']{padding:var(--imp-space-3) var(--imp-space-3) var(--imp-space-2);background:var(--imp-surface-2);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
+.imp-wb-ver-delta[data-variant='inline']:not([hidden])+.imp-wb-ver-bar{border-block-start-width:0;padding-block-start:var(--imp-space-1)}
+.imp-wb-ver-delta-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;column-gap:var(--imp-space-3);row-gap:var(--imp-space-0h);min-inline-size:0}
+.imp-wb-ver-delta-title{color:var(--imp-fg);font-size:var(--imp-fs-sm);font-weight:var(--imp-fw-semibold);font-variant-numeric:tabular-nums lining-nums}
+.imp-wb-ver-delta-range{color:var(--imp-fg-muted);font-family:var(--imp-font-mono);font-size:var(--imp-fs-2xs);font-variant-numeric:tabular-nums lining-nums;overflow-wrap:anywhere}
+.imp-wb-ver-delta-areas{display:flex;flex-wrap:wrap;align-items:center;gap:var(--imp-space-1);min-inline-size:0}
+.imp-wb-ver-delta-areas imp-badge{flex:0 0 auto;max-block-size:24px;box-sizing:border-box;font-variant-numeric:tabular-nums lining-nums}
+.imp-wb-ver-delta-list{list-style:none;margin:0;padding:0;min-inline-size:0;border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);overflow:hidden}
+.imp-wb-ver-delta-list[data-expanded='true']{max-block-size:15rem;overflow-y:auto;overscroll-behavior:contain}
+.imp-wb-ver-delta-item{display:grid;grid-template-columns:4.25rem minmax(0,1fr) auto;align-items:center;column-gap:var(--imp-space-2);min-inline-size:0;min-block-size:1.75rem;padding:var(--imp-space-1) var(--imp-space-2);box-sizing:border-box}
+.imp-wb-ver-delta-item+.imp-wb-ver-delta-item{border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
+.imp-wb-ver-delta-area{justify-self:start;max-inline-size:100%;padding:0 var(--imp-space-1);border-radius:var(--imp-radius-sm);background:var(--imp-surface-2);border:var(--imp-border-width) solid var(--imp-border-subtle);color:var(--imp-fg-muted);font-size:var(--imp-fs-2xs);font-weight:var(--imp-fw-medium);line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}
+.imp-wb-ver-delta-sum{min-inline-size:0;color:var(--imp-fg);font-size:var(--imp-fs-xs);line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.imp-wb-ver-delta-id{color:var(--imp-fg-muted);font-family:var(--imp-font-mono);font-size:var(--imp-fs-2xs);font-variant-numeric:tabular-nums lining-nums;white-space:nowrap}
+.imp-wb-ver-delta-fallback{margin:0;padding:var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);color:var(--imp-fg);font-size:var(--imp-fs-xs);overflow-wrap:anywhere}
+.imp-wb-ver-delta-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--imp-space-2);min-inline-size:0}
+.imp-wb-ver-delta-toggle{display:inline-flex;align-items:center;min-block-size:0;padding:var(--imp-space-0h) var(--imp-space-1);margin-inline-start:calc(-1 * var(--imp-space-1));border:0;border-radius:var(--imp-radius-sm);background:transparent;color:var(--imp-accent-text);font:inherit;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);font-variant-numeric:tabular-nums lining-nums;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.imp-wb-ver-delta-toggle:hover{background:var(--imp-surface-3)}
+.imp-wb-ver-delta-toggle:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:1px}
+.imp-wb-ver-delta-more{margin-inline-start:auto;color:var(--imp-fg-muted);font-size:var(--imp-fs-2xs);font-variant-numeric:tabular-nums lining-nums}
+.imp-wb-ver-delta-impact{margin:0;color:var(--imp-fg-muted);font-size:var(--imp-fs-2xs);line-height:1.4;overflow-wrap:anywhere}
+imp-confirm-gate[data-part='update-confirm-gate'][data-has-delta='true'] imp-dialog .imp-dialog-surface{inline-size:min(42rem,calc(100vi - 2 * (var(--imp-space-4) + max(var(--imp-inset-left),var(--imp-inset-right)))))}
+imp-confirm-gate[data-part='update-confirm-gate'][data-has-delta='true'] imp-dialog .imp-dialog-desc{font-family:var(--imp-font-mono);font-size:var(--imp-fs-xs);font-variant-numeric:tabular-nums lining-nums;overflow-wrap:anywhere}
+@container (max-inline-size:26rem){
+.imp-wb-ver-delta-item{grid-template-columns:minmax(0,1fr) auto;row-gap:var(--imp-space-0h)}
+.imp-wb-ver-delta-sum{grid-column:1 / -1;grid-row:1}
+.imp-wb-ver-delta-area{grid-column:1;grid-row:2}
+.imp-wb-ver-delta-id{grid-column:2;grid-row:2}
+}
 imp-toast[data-imp-update-toast='true']{flex-wrap:wrap;row-gap:var(--imp-space-2)}
 imp-toast[data-imp-update-toast='true'] .imp-toast-copy{flex:1 1 12rem}
 imp-toast[data-imp-update-toast='true'] .imp-toast-actions{flex-wrap:wrap;margin-inline-start:auto;max-inline-size:100%}
@@ -542,10 +613,10 @@ imp-toast[data-imp-update-toast='true'] .imp-toast-btn[data-kind='later'],imp-to
 .imp-wb-ver{gap:0}
 .imp-wb-ver-head{min-block-size:var(--imp-touch-min)}
 .imp-wb-ver-row{min-block-size:var(--imp-touch-min);padding-block:0}
-.imp-wb-ver-link,.imp-wb-ver-cg-link,.imp-wb-ver-bar imp-button,.imp-wb-ver-banner imp-button{min-block-size:var(--imp-touch-min);min-inline-size:var(--imp-touch-min)}
+.imp-wb-ver-link,.imp-wb-ver-cg-link,.imp-wb-ver-delta-toggle,.imp-wb-ver-bar imp-button,.imp-wb-ver-banner imp-button{min-block-size:var(--imp-touch-min);min-inline-size:var(--imp-touch-min)}
 :is(.imp-wb-ver-disc,.imp-wb-ver-log-disc)>[data-part='header']>[data-part='heading']>[data-part='trigger']{min-block-size:var(--imp-touch-min)}
 }
-@media (forced-colors:active){.imp-wb-ver-list,.imp-wb-ver-pill,.imp-wb-ver-step{border-color:CanvasText}.imp-wb-ver-row:not([data-first='1']){border-block-start:var(--imp-border-width) solid CanvasText;box-shadow:none}.imp-wb-ver-link,.imp-wb-ver-cg-link{color:LinkText}}
+@media (forced-colors:active){.imp-wb-ver-list,.imp-wb-ver-pill,.imp-wb-ver-step,.imp-wb-ver-delta-list,.imp-wb-ver-delta-area{border-color:CanvasText}.imp-wb-ver-row:not([data-first='1']){border-block-start:var(--imp-border-width) solid CanvasText;box-shadow:none}.imp-wb-ver-link,.imp-wb-ver-cg-link,.imp-wb-ver-delta-toggle{color:LinkText}}
 }`;
 
 const styledDocs = new WeakSet<Document>();
@@ -692,6 +763,85 @@ export function formatActiveTurnsImpact(activeTurns: number): string {
   return `${n} active agent turn${n === 1 ? '' : 's'} will be safely paused, checkpointed, and resumed after restart.`;
 }
 
+/** Formats the concise restart expectation footer for the server-update delta view. */
+export function formatServerRestartNote(mode: UpdateSourceMode | null | undefined, activeTurns = 0): string {
+  const base = mode === 'release_artifact'
+    ? 'Installs update and restarts server (~15s); live Store data preserved.'
+    : 'Rebuilds binary and restarts server (~15s); live Store data preserved.';
+  const n = Math.max(0, Math.trunc(Number.isFinite(activeTurns) ? activeTurns : 0));
+  return n === 0 ? `${base} No active agent turns.` : `${base} ${formatActiveTurnsImpact(n)}`;
+}
+
+function parseRevToken(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (!t || !REV_TOKEN_RE.test(t) || t.endsWith('/') || t.includes('..') || t.includes(':/')) return null;
+  const firstSlash = t.indexOf('/');
+  if (firstSlash !== -1 && t.indexOf('/', firstSlash + 1) !== -1) return null;
+  return redactUpdateText(t, 64) === t ? t : null;
+}
+
+function parseAreaLabel(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (!t || !AREA_LABEL_RE.test(t)) return null;
+  return redactUpdateText(t, 24) === t ? t : null;
+}
+
+interface ParsedPendingDelta {
+  readonly pendingChanges: readonly PendingUpdateChange[];
+  readonly totalPendingCount: number | null;
+  readonly areaCounts: readonly PendingChangeAreaCount[];
+}
+
+const EMPTY_DELTA: ParsedPendingDelta = { pendingChanges: [], totalPendingCount: null, areaCounts: [] };
+
+function normalizePendingDelta(
+  rawChanges: unknown,
+  rawTotal: unknown,
+  rawAreas: unknown,
+  active = true,
+): ParsedPendingDelta {
+  if (!active) return EMPTY_DELTA;
+  const cleaned: PendingUpdateChange[] = [];
+  if (Array.isArray(rawChanges)) {
+    const seen = new Set<string>();
+    for (const item of rawChanges) {
+      if (!isRec(item)) continue;
+      const id = parseRevToken(item['id']);
+      if (!id || seen.has(id)) continue;
+      const summary = cleanStr(item['summary'], 240);
+      if (!summary) continue;
+      seen.add(id);
+      cleaned.push({ id, summary, area: parseAreaLabel(item['area']) ?? 'Other' });
+    }
+  }
+  const counts = new Map<string, number>();
+  if (Array.isArray(rawAreas)) {
+    for (const item of rawAreas) {
+      if (!isRec(item)) continue;
+      const area = parseAreaLabel(item['area']);
+      const count = nonNegInt(item['count']);
+      if (!area || !count || count < 1) continue;
+      counts.set(area, (counts.get(area) ?? 0) + count);
+    }
+  }
+  if (counts.size === 0 && cleaned.length > 0) {
+    for (const ch of cleaned) counts.set(ch.area, (counts.get(ch.area) ?? 0) + 1);
+  }
+  const total = Math.max(nonNegInt(rawTotal) ?? 0, cleaned.length);
+  if (total === 0) return EMPTY_DELTA;
+  const areaCounts = [...counts.entries()]
+    .map(([area, count]) => ({ area, count }))
+    .sort((a, b) => (b.count - a.count) || (a.area < b.area ? -1 : a.area > b.area ? 1 : 0))
+    .slice(0, MAX_PENDING_AREA_COUNTS);
+  return {
+    pendingChanges: cleaned.slice(0, MAX_PENDING_CHANGES),
+    totalPendingCount: total,
+    areaCounts,
+  };
+}
+
 /** Returns a normalized public `https://` release URL without credentials, else null. */
 export function safeReleaseUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -778,6 +928,12 @@ export function parseUpdateCatalogSnapshot(raw: unknown): UpdateCatalogSnapshot 
   ) {
     srvStatus = 'up_to_date';
   }
+  const srvDelta = normalizePendingDelta(
+    srvRaw['pending_changes'],
+    srvRaw['total_pending_count'],
+    srvRaw['area_counts'],
+    srvStatus === 'update_available' || srvStatus === 'updating',
+  );
   const server: ServerUpdateCatalogEntry = {
     configured: srvRaw['configured'] === true,
     status: srvStatus,
@@ -788,6 +944,11 @@ export function parseUpdateCatalogSnapshot(raw: unknown): UpdateCatalogSnapshot 
     sourceKind,
     channel: str(srvRaw['channel'], 32) ?? 'default',
     summary: cleanStr(srvRaw['summary'], 240),
+    ...(srvDelta.totalPendingCount !== null ? {
+      pendingChanges: srvDelta.pendingChanges,
+      totalPendingCount: srvDelta.totalPendingCount,
+      areaCounts: srvDelta.areaCounts,
+    } : {}),
     releaseUrl: typeof srvRaw['release_url'] === 'string' ? safeReleaseUrl(srvRaw['release_url']) : null,
     invasiveness: parseTier(srvRaw['invasiveness'], 'invasive_server_restart'),
     activeTurns: nonNegInt(srvRaw['active_turns']) ?? 0,
@@ -957,6 +1118,65 @@ function formatServerRevPair(s: Pick<ServerUpdateCatalogEntry, 'currentVersion' 
   return { cur, next };
 }
 
+function formatServerRangeLabel(s: Pick<ServerUpdateCatalogEntry, 'currentVersion' | 'currentRev' | 'availableVersion' | 'availableRev' | 'sourceKind'>): string {
+  const { cur, next } = formatServerRevPair(s);
+  const revPair = `${cur} \u2192 ${next}`;
+  if (
+    s.currentVersion &&
+    s.availableVersion &&
+    s.currentVersion !== s.availableVersion &&
+    (s.currentVersion !== cur || s.availableVersion !== next)
+  ) {
+    return `${revPair} \u00b7 ${s.currentVersion} \u2192 ${s.availableVersion}`;
+  }
+  return revPair;
+}
+
+/** Projects a bounded, scannable `UpdateChangeScope` (or `null` when no pending-change delta is available). */
+export function buildUpdateChangeScope(inp: {
+  readonly mode: UpdateSourceMode;
+  readonly status?: VersionUpdateState;
+  readonly currentVersion?: string | null;
+  readonly currentRev?: string | null;
+  readonly availableVersion?: string | null;
+  readonly availableRev?: string | null;
+  readonly sourceKind?: SourceUpdateKind | null;
+  readonly summary?: string | null;
+  readonly pendingChanges?: readonly PendingUpdateChange[];
+  readonly totalPendingCount?: number | null;
+  readonly areaCounts?: readonly PendingChangeAreaCount[];
+  readonly activeTurns?: number;
+}): UpdateChangeScope | null {
+  const active = inp.status === undefined || inp.status === 'update_available' || inp.status === 'updating';
+  const delta = normalizePendingDelta(inp.pendingChanges, inp.totalPendingCount, inp.areaCounts, active);
+  if (delta.totalPendingCount === null) return null;
+  const total = delta.totalPendingCount;
+  const pairInp = {
+    currentVersion: inp.currentVersion ?? null,
+    currentRev: inp.currentRev ?? null,
+    availableVersion: inp.availableVersion ?? null,
+    availableRev: inp.availableRev ?? null,
+    sourceKind: inp.sourceKind ?? null,
+  };
+  const { cur, next } = formatServerRevPair(pairInp);
+  const noun = total === 1 ? 'change' : 'changes';
+  const headline = inp.status === 'updating'
+    ? `${total} ${noun} deploying`
+    : `${total} ${noun} ready to deploy`;
+  const fallbackSummary = delta.pendingChanges.length === 0 ? cleanStr(inp.summary, 240) : null;
+  return {
+    headline,
+    rangeLabel: formatServerRangeLabel(pairInp),
+    totalCount: total,
+    changes: delta.pendingChanges,
+    areaCounts: delta.areaCounts,
+    earlierCount: Math.max(0, total - delta.pendingChanges.length),
+    fallbackSummary,
+    restartNote: formatServerRestartNote(inp.mode, inp.activeTurns ?? 0),
+    scopeKey: `${cur}|${next}|${total}|${delta.pendingChanges.map((c) => c.id).join(',')}`,
+  };
+}
+
 /** Builds the single coalesced opt-in update prompt spec (or `null` when nothing should prompt). */
 export function buildUnifiedUpdatePrompt(inp: {
   readonly catalog: UpdateCatalogSnapshot | null;
@@ -1002,16 +1222,21 @@ export function buildUnifiedUpdatePrompt(inp: {
   if (canMutate && srvPending && srv) {
     const { cur, next } = formatServerRevPair(srv);
     const revKey = computeUpdateRevisionKey({ uiBuildId: uiId, serverRev: srvRev, packages: updPkgs });
-    const isSource = cat?.mode !== 'release_artifact';
+    const mode: UpdateSourceMode = cat?.mode ?? 'source_checkout';
+    const isSource = mode !== 'release_artifact';
     const note = isSource
       ? 'invasive: rebuilds, drains & pauses active turns, restarts server'
       : 'invasive: drains & pauses active turns, restarts server';
+    const scope = buildUpdateChangeScope({ mode, ...srv });
+    const areaHint = scope && scope.areaCounts.length > 0
+      ? ` \u00b7 ${scope.areaCounts.slice(0, 3).map((a) => `${a.area} (${a.count})`).join(', ')}${scope.areaCounts.length > 3 ? ` +${scope.areaCounts.length - 3} more` : ''}`
+      : '';
     return {
       revisionKey: revKey,
       tier: 'invasive_server_restart',
       tone: 'warn',
-      title: 'Server update available',
-      description: `${cur} -> ${next} (${note})`,
+      title: scope ? scope.headline : 'Server update available',
+      description: `${cur} -> ${next}${areaHint} (${note})`,
       actionKind: srv.canApply ? 'review_server' : 'open_settings',
       actionLabel: srv.canApply ? 'Review & Update' : 'View in Settings',
       dismissLabel: 'Later',
@@ -1103,6 +1328,9 @@ function synthesizeCatalogFromVersion(snap: VersionSnapshot, nowMs: number): Upd
         sourceKind: su.sourceKind ?? null,
         channel: su.channel,
         summary: su.summary,
+        ...(su.pendingChanges ? { pendingChanges: su.pendingChanges } : {}),
+        ...(su.totalPendingCount !== undefined ? { totalPendingCount: su.totalPendingCount } : {}),
+        ...(su.areaCounts ? { areaCounts: su.areaCounts } : {}),
         releaseUrl: su.releaseUrl ?? null,
         invasiveness: 'invasive_server_restart',
         activeTurns: su.activeTurns ?? 0,
@@ -1571,6 +1799,208 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
   };
 }
 
+let deltaListSeq = 0;
+
+interface UpdateDeltaView {
+  readonly el: HTMLDivElement;
+  render(scope: UpdateChangeScope | null): void;
+}
+
+/** Shared scannable pending-change delta block for the confirm dialog and Settings card. */
+function createUpdateDeltaView(
+  doc: Document,
+  opts: { readonly showHeader: boolean; readonly part: string; readonly signal?: AbortSignal },
+): UpdateDeltaView {
+  defineBadge();
+  const root = doc.createElement('div');
+  root.className = 'imp-wb-ver-delta';
+  root.dataset['part'] = opts.part;
+  root.dataset['variant'] = opts.showHeader ? 'inline' : 'dialog';
+  root.hidden = true;
+
+  const head = doc.createElement('div');
+  head.className = 'imp-wb-ver-delta-head';
+  head.dataset['part'] = 'update-delta-head';
+  head.hidden = !opts.showHeader;
+  const titleEl = doc.createElement('span');
+  titleEl.className = 'imp-wb-ver-delta-title';
+  titleEl.dataset['part'] = 'update-delta-title';
+  const rangeEl = doc.createElement('span');
+  rangeEl.className = 'imp-wb-ver-delta-range';
+  rangeEl.dataset['part'] = 'update-delta-range';
+  head.append(titleEl, rangeEl);
+
+  const areasEl = doc.createElement('div');
+  areasEl.className = 'imp-wb-ver-delta-areas';
+  areasEl.dataset['part'] = 'update-delta-areas';
+  areasEl.setAttribute('role', 'list');
+  areasEl.setAttribute('aria-label', 'Changed areas');
+  areasEl.hidden = true;
+
+  const listEl = doc.createElement('ul');
+  listEl.className = 'imp-wb-ver-delta-list';
+  listEl.dataset['part'] = 'update-delta-list';
+  listEl.id = `imp-wb-ver-delta-list-${++deltaListSeq}`;
+  listEl.hidden = true;
+
+  const fallbackEl = doc.createElement('p');
+  fallbackEl.className = 'imp-wb-ver-delta-fallback';
+  fallbackEl.dataset['part'] = 'update-delta-fallback';
+  fallbackEl.hidden = true;
+
+  const footEl = doc.createElement('div');
+  footEl.className = 'imp-wb-ver-delta-foot';
+  footEl.dataset['part'] = 'update-delta-foot';
+  footEl.hidden = true;
+  const toggleBtn = doc.createElement('button');
+  toggleBtn.type = 'button';
+  toggleBtn.className = 'imp-wb-ver-delta-toggle';
+  toggleBtn.dataset['action'] = 'toggle-pending-changes';
+  toggleBtn.setAttribute('aria-expanded', 'false');
+  toggleBtn.setAttribute('aria-controls', listEl.id);
+  toggleBtn.hidden = true;
+  const moreEl = doc.createElement('span');
+  moreEl.className = 'imp-wb-ver-delta-more';
+  moreEl.dataset['part'] = 'update-delta-more';
+  moreEl.hidden = true;
+  footEl.append(toggleBtn, moreEl);
+
+  const impactEl = doc.createElement('p');
+  impactEl.className = 'imp-wb-ver-delta-impact';
+  impactEl.dataset['part'] = 'update-delta-impact';
+
+  root.append(head, areasEl, listEl, fallbackEl, footEl, impactEl);
+
+  let currentScope: UpdateChangeScope | null = null;
+  let lastScopeKey = '';
+  let lastAreaKey = '';
+  let expanded = false;
+  let itemEls: HTMLLIElement[] = [];
+
+  const syncExpanded = (): void => {
+    const scope = currentScope;
+    if (!scope) return;
+    const listed = scope.changes.length;
+    const canExpand = listed > PREVIEW_PENDING_CHANGES;
+    const isOpen = canExpand && expanded;
+    listEl.dataset['expanded'] = isOpen ? 'true' : 'false';
+    for (let i = 0; i < itemEls.length; i++) {
+      itemEls[i]!.hidden = !isOpen && i >= PREVIEW_PENDING_CHANGES;
+    }
+    toggleBtn.hidden = !canExpand;
+    toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    if (canExpand) {
+      const collapsedLabel = scope.earlierCount > 0
+        ? `Show latest ${listed} changes`
+        : `Show all ${listed} changes`;
+      setTxt(toggleBtn, isOpen ? 'Show fewer' : collapsedLabel);
+    }
+    moreEl.hidden = scope.earlierCount === 0;
+    if (scope.earlierCount > 0) {
+      setTxt(moreEl, `+${scope.earlierCount} earlier change${scope.earlierCount === 1 ? '' : 's'}`);
+    }
+    footEl.hidden = toggleBtn.hidden && moreEl.hidden;
+  };
+
+  toggleBtn.addEventListener('click', () => {
+    if (!currentScope || currentScope.changes.length <= PREVIEW_PENDING_CHANGES) return;
+    expanded = !expanded;
+    syncExpanded();
+  }, opts.signal ? { signal: opts.signal } : undefined);
+
+  const render = (scope: UpdateChangeScope | null): void => {
+    currentScope = scope;
+    if (!scope) {
+      root.hidden = true;
+      lastScopeKey = '';
+      lastAreaKey = '';
+      expanded = false;
+      return;
+    }
+    root.hidden = false;
+    head.hidden = !opts.showHeader;
+    if (opts.showHeader) {
+      setTxt(titleEl, scope.headline);
+      setTxt(rangeEl, scope.rangeLabel);
+    }
+
+    const showAreas = scope.areaCounts.length > 0 && !(scope.totalCount === 1 && scope.changes.length === 1);
+    areasEl.hidden = !showAreas;
+    if (showAreas) {
+      const areaSum = scope.areaCounts.reduce((acc, a) => acc + a.count, 0);
+      const areaKey = `${scope.totalCount}|${scope.areaCounts.map((a) => `${a.area}:${a.count}`).join(',')}`;
+      if (areaKey !== lastAreaKey) {
+        lastAreaKey = areaKey;
+        const chips: ImpBadge[] = [];
+        const visible = scope.areaCounts.slice(0, MAX_VISIBLE_AREA_CHIPS);
+        for (const bucket of visible) {
+          const b = doc.createElement('imp-badge') as ImpBadge;
+          b.size = 'sm';
+          b.variant = 'soft';
+          b.tone = 'neutral';
+          b.setAttribute('role', 'listitem');
+          b.dataset['area'] = bucket.area;
+          b.textContent = `${bucket.area} (${bucket.count})`;
+          chips.push(b);
+        }
+        const extra = scope.areaCounts.slice(MAX_VISIBLE_AREA_CHIPS);
+        if (extra.length > 0) {
+          const b = doc.createElement('imp-badge') as ImpBadge;
+          b.size = 'sm';
+          b.variant = 'outline';
+          b.tone = 'neutral';
+          b.setAttribute('role', 'listitem');
+          b.textContent = `+${extra.length} more`;
+          b.title = extra.map((a) => `${a.area} (${a.count})`).join(', ');
+          chips.push(b);
+        }
+        areasEl.replaceChildren(...chips);
+      }
+      if (areaSum < scope.totalCount) {
+        areasEl.dataset['partial'] = 'true';
+        areasEl.title = `Area counts across latest ${areaSum} of ${scope.totalCount} changes`;
+      } else {
+        delete areasEl.dataset['partial'];
+        areasEl.title = '';
+      }
+    }
+
+    if (scope.scopeKey !== lastScopeKey) {
+      lastScopeKey = scope.scopeKey;
+      expanded = false;
+      itemEls = scope.changes.map((ch) => {
+        const li = doc.createElement('li');
+        li.className = 'imp-wb-ver-delta-item';
+        li.dataset['part'] = 'update-delta-item';
+        li.dataset['area'] = ch.area;
+        const area = doc.createElement('span');
+        area.className = 'imp-wb-ver-delta-area';
+        area.dataset['part'] = 'update-delta-area';
+        area.textContent = ch.area;
+        const sum = doc.createElement('span');
+        sum.className = 'imp-wb-ver-delta-sum';
+        sum.dataset['part'] = 'update-delta-summary';
+        sum.textContent = ch.summary;
+        sum.title = ch.summary;
+        const id = doc.createElement('span');
+        id.className = 'imp-wb-ver-delta-id';
+        id.dataset['part'] = 'update-delta-id';
+        id.textContent = shortUpdateRev(ch.id);
+        li.append(area, sum, id);
+        return li;
+      });
+      listEl.replaceChildren(...itemEls);
+    }
+    listEl.hidden = scope.changes.length === 0;
+    fallbackEl.hidden = scope.changes.length > 0 || !scope.fallbackSummary;
+    if (scope.fallbackSummary) setTxt(fallbackEl, scope.fallbackSummary);
+    syncExpanded();
+    setTxt(impactEl, scope.restartNote);
+  };
+
+  return { el: root, render };
+}
+
 /** Builds the `<imp-confirm-gate>` prompt request for a Tier 3 server rebuild/restart. */
 export function buildServerUpdateConfirmRequest(inp: {
   readonly mode: UpdateSourceMode;
@@ -1580,10 +2010,25 @@ export function buildServerUpdateConfirmRequest(inp: {
   readonly availableRev?: string | null;
   readonly sourceKind?: SourceUpdateKind | null;
   readonly summary?: string | null;
+  readonly pendingChanges?: readonly PendingUpdateChange[];
+  readonly totalPendingCount?: number | null;
+  readonly areaCounts?: readonly PendingChangeAreaCount[];
   readonly releaseUrl?: string | null;
   readonly activeTurns?: number;
 }): UpdateConfirmRequest {
   const label = serverUpdateActionLabel(inp.mode);
+  const scope = buildUpdateChangeScope(inp);
+  if (scope) {
+    return {
+      title: scope.headline,
+      description: scope.rangeLabel,
+      confirmLabel: label,
+      cancelLabel: 'Later',
+      tone: 'warn',
+      releaseUrl: safeReleaseUrl(inp.releaseUrl),
+      changeScope: scope,
+    };
+  }
   const { cur, next } = formatServerRevPair({
     currentVersion: inp.currentVersion ?? null,
     currentRev: inp.currentRev ?? null,
@@ -1607,7 +2052,7 @@ export function buildServerUpdateConfirmRequest(inp: {
   };
 }
 
-/** Opens a human-only `<imp-confirm-gate>` (`one-way`, `requireTrusted: true`) with optional safe release link. */
+/** Opens a human-only `<imp-confirm-gate>` (`one-way`, `requireTrusted: true`) with optional delta scope and safe release link. */
 export function openUpdateConfirmGate(req: UpdateConfirmRequest): Promise<boolean> {
   const host = req.host ?? (typeof document !== 'undefined' ? document.body : null);
   if (!host || req.signal?.aborted) return Promise.resolve(false);
@@ -1616,6 +2061,7 @@ export function openUpdateConfirmGate(req: UpdateConfirmRequest): Promise<boolea
   ensureStyles(doc);
   const gate = doc.createElement('imp-confirm-gate') as ImpConfirmGate;
   gate.dataset['part'] = 'update-confirm-gate';
+  if (req.changeScope) gate.dataset['hasDelta'] = 'true';
   gate.title = req.title;
   gate.description = req.description;
   gate.confirmLabel = req.confirmLabel;
@@ -1627,19 +2073,32 @@ export function openUpdateConfirmGate(req: UpdateConfirmRequest): Promise<boolea
   const onAbort = (): void => { if (gate.isConnected) gate.remove(); };
   req.signal?.addEventListener('abort', onAbort, { once: true });
   host.appendChild(gate);
+  const body = gate.querySelector<HTMLElement>('.imp-cg-body') ?? gate.querySelector<HTMLElement>('[data-part="body"]');
+  const acts = body?.querySelector<HTMLElement>('[data-slot="actions"]') ?? null;
+  const insertIntoBody = (node: HTMLElement): void => {
+    if (!body) return;
+    if (acts && acts.parentElement === body) body.insertBefore(node, acts);
+    else body.append(node);
+  };
+  if (req.changeScope && body) {
+    const deltaView = createUpdateDeltaView(doc, {
+      showHeader: false,
+      part: 'confirm-update-delta',
+      ...(req.signal ? { signal: req.signal } : {}),
+    });
+    deltaView.render(req.changeScope);
+    insertIntoBody(deltaView.el);
+  }
   const href = safeReleaseUrl(req.releaseUrl);
-  if (href) {
-    const body = gate.querySelector<HTMLElement>('[data-part="body"]');
-    if (body) {
-      const a = doc.createElement('a');
-      a.className = 'imp-wb-ver-cg-link';
-      a.dataset['part'] = 'confirm-release-link';
-      a.href = href;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.textContent = 'View release notes';
-      body.append(a);
-    }
+  if (href && body) {
+    const a = doc.createElement('a');
+    a.className = 'imp-wb-ver-cg-link';
+    a.dataset['part'] = 'confirm-release-link';
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = 'View release notes';
+    insertIntoBody(a);
   }
   gate.open = true;
   return decision.finally(() => {
@@ -1757,11 +2216,20 @@ export function parseVersionPayload(raw: unknown): VersionSnapshot | null {
   if (isRec(su)) {
     const currentVersion = str(su['current_version'], 64);
     const availableVersion = str(su['available_version'], 64);
+    const currentRev = parseRevToken(su['current_rev']);
+    const availableRev = parseRevToken(su['available_rev']);
     let status = parseState(su['status']);
-    if (status === 'update_available' && currentVersion && currentVersion === availableVersion) status = 'up_to_date';
+    if (
+      status === 'update_available' &&
+      currentVersion &&
+      currentVersion === availableVersion &&
+      (!availableRev || availableRev === currentRev)
+    ) status = 'up_to_date';
+    const available = status === 'update_available' || (status === 'updating' && su['available'] === true);
+    const delta = normalizePendingDelta(su['pending_changes'], su['total_pending_count'], su['area_counts'], available);
     serverUpdate = {
       configured: su['configured'] !== false,
-      available: status === 'update_available' || (status === 'updating' && su['available'] === true),
+      available,
       status,
       currentVersion,
       availableVersion,
@@ -1770,6 +2238,13 @@ export function parseVersionPayload(raw: unknown): VersionSnapshot | null {
       stage: str(su['stage'], 32),
       canCheck: su['can_check'] === true,
       canApply: su['can_apply'] === true,
+      ...(currentRev ? { currentRev } : {}),
+      ...(availableRev ? { availableRev } : {}),
+      ...(delta.totalPendingCount !== null ? {
+        pendingChanges: delta.pendingChanges,
+        totalPendingCount: delta.totalPendingCount,
+        areaCounts: delta.areaCounts,
+      } : {}),
     };
   }
 
@@ -1849,6 +2324,9 @@ export function mergeCatalogIntoSnapshot(
     canApply: s.canApply,
     currentRev: s.currentRev,
     availableRev: s.availableRev,
+    ...(s.pendingChanges ? { pendingChanges: s.pendingChanges } : {}),
+    ...(s.totalPendingCount !== undefined ? { totalPendingCount: s.totalPendingCount } : {}),
+    ...(s.areaCounts ? { areaCounts: s.areaCounts } : {}),
     sourceKind: s.sourceKind,
     releaseUrl: s.releaseUrl,
     activeTurns: s.activeTurns,
@@ -1932,7 +2410,15 @@ export function computeVersionsView(inp: ComputeVersionsInput): VersionsView {
       else if (nextRev) sub = `${sub} \u2192 ${nextRev}`;
       else if (su.sourceKind === 'local_dirty') sub = `${sub} \u2192 local`;
     }
-    const note = su.status === 'updating' ? (su.stage ?? su.summary) : su.summary;
+    const pendingTotal = typeof su.totalPendingCount === 'number' && su.totalPendingCount > 0
+      ? su.totalPendingCount
+      : (su.pendingChanges?.length ?? 0);
+    const pendingNote = pendingTotal > 0
+      ? `${pendingTotal} change${pendingTotal === 1 ? '' : 's'} ready`
+      : null;
+    const note = su.status === 'updating'
+      ? (su.stage ?? pendingNote ?? su.summary)
+      : (su.status === 'update_available' ? (pendingNote ?? su.summary) : su.summary);
     if (note) sub = `${sub} \u00b7 ${note}`;
     server = { status: su.status, ...badgeForState(su.status, 'No checker'), subtitle: sub };
   }
@@ -2164,6 +2650,9 @@ export async function runConfirmedServerUpdate(opts: {
     readonly availableRev?: string | null;
     readonly sourceKind?: SourceUpdateKind | null;
     readonly summary?: string | null;
+    readonly pendingChanges?: readonly PendingUpdateChange[];
+    readonly totalPendingCount?: number | null;
+    readonly areaCounts?: readonly PendingChangeAreaCount[];
     readonly releaseUrl?: string | null;
     readonly activeTurns?: number;
   };
@@ -2459,6 +2948,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
   reloadBtn.hidden = true;
 
   const srv = mkRow(doc, { part: 'version-server', badgePart: 'version-server-badge' });
+  const srvDelta = createUpdateDeltaView(doc, { showHeader: true, part: 'version-server-delta', signal: opts.signal });
 
   // Server action/metadata strip (hidden when no catalog update, apply/rollback action, or logs -> 0px CLS).
   const srvBar = doc.createElement('div');
@@ -2544,7 +3034,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
 
   const list = doc.createElement('div');
   list.className = 'imp-wb-ver-list';
-  list.append(srv.row, srvBar, progressDrawer, ui.row, updList, disc);
+  list.append(srv.row, srvDelta.el, srvBar, progressDrawer, ui.row, updList, disc);
   (opts.container ?? section).replaceChildren(head, reconnectPill, rbBanner, errBanner, list);
 
   let snapshot = parseVersionPayload(opts.config.peekCached?.());
@@ -2786,12 +3276,32 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
       errLogsBtn.hidden = !hasLogs;
     }
 
+    const srvDeltaScope = f.showServer && !off && su && (su.status === 'update_available' || su.status === 'updating')
+      ? buildUpdateChangeScope({
+          mode,
+          status: us.running ? 'updating' : su.status,
+          currentVersion: su.currentVersion ?? effSnap?.serverVersion ?? null,
+          currentRev: su.currentRev ?? null,
+          availableVersion: su.availableVersion,
+          availableRev: su.availableRev ?? null,
+          sourceKind: su.sourceKind ?? null,
+          summary: su.summary,
+          ...(su.pendingChanges ? { pendingChanges: su.pendingChanges } : {}),
+          ...(su.totalPendingCount !== undefined ? { totalPendingCount: su.totalPendingCount } : {}),
+          ...(su.areaCounts ? { areaCounts: su.areaCounts } : {}),
+          activeTurns: su.activeTurns ?? 0,
+        })
+      : null;
     srv.row.hidden = !f.showServer;
     const srvStatus: VersionRowStatus = us.running && !off ? 'updating' : view.server.status;
     srv.row.dataset['status'] = srvStatus;
-    syncRowText(srv.row, 'Server', view.server.subtitle);
+    const srvRowSubtitle = srvDeltaScope
+      ? (su?.currentVersion ?? effSnap?.serverVersion ?? (shortUpdateRev(su?.currentRev) || MISSING_VALUE))
+      : view.server.subtitle;
+    syncRowText(srv.row, 'Server', srvRowSubtitle);
     if (us.running && !off) syncBadge(srv.badge, 'Updating', 'info', true);
     else syncBadge(srv.badge, view.server.badge, view.server.tone, view.server.dot);
+    srvDelta.render(srvDeltaScope);
 
     const showSrvCatalogMeta = Boolean(cat && (su?.status === 'update_available' || us.running));
     const showLogsBtn = us.running || hasLogs;
@@ -2802,7 +3312,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
       if (cat) syncBadge(srvChannelBadge, cat.mode === 'release_artifact' ? 'GitHub Release' : 'Git Source', 'neutral', false);
       srvInvasiveBadge.hidden = su?.status !== 'update_available';
       const notes: string[] = [];
-      if (su?.status === 'update_available' && typeof su.activeTurns === 'number' && su.activeTurns > 0) {
+      if (!srvDeltaScope && su?.status === 'update_available' && typeof su.activeTurns === 'number' && su.activeTurns > 0) {
         notes.push(`${su.activeTurns} active turn${su.activeTurns === 1 ? '' : 's'}`);
       }
       if (rollbackTarget) notes.push(`LKG: ${rollbackTarget}`);
@@ -3023,6 +3533,9 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
           availableRev: su.availableRev ?? null,
           sourceKind: su.sourceKind ?? null,
           summary: su.summary,
+          ...(su.pendingChanges ? { pendingChanges: su.pendingChanges } : {}),
+          ...(su.totalPendingCount !== undefined ? { totalPendingCount: su.totalPendingCount } : {}),
+          ...(su.areaCounts ? { areaCounts: su.areaCounts } : {}),
           releaseUrl: su.releaseUrl ?? null,
           activeTurns: su.activeTurns ?? 0,
         },

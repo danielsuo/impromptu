@@ -1,6 +1,6 @@
 // <imp-message> — Editorial stream & reply entry w/ 0-reparent slots, 0px action bar & provenance cues (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
-import { formatCount, formatDate } from '../core/format';
+import { MISSING_VALUE, formatCount, formatDate } from '../core/format';
 import { attachPress } from '../core/press';
 import { type ImpAvatar, defineAvatar } from './avatar';
 import { type ImpBadge, defineBadge } from './badge';
@@ -51,7 +51,7 @@ export class ImpMessage extends HTMLElement {
   static readonly observedAttributes = ['author', 'author-badge', 'author-interactive', 'avatar', 'timestamp', 'status', 'pending', 'tainted', 'reply-count', 'body'] as const;
   private _tsProp: MessageTimestamp | null = null; private _bodyProp: string | null = null;
   private _ac: AbortController | null = null; private _drivable: DrivableHandle | null = null;
-  private _av: ImpAvatar | null = null; private _head: HTMLDivElement | null = null;
+  private _av: ImpAvatar | null = null; private _head: HTMLDivElement | null = null; private _timeIso = ''; private _timeStamped = false;
   private _authorEl: HTMLElement | null = null; private _authorB: ImpBadge | null = null; private _timeEl: HTMLTimeElement | null = null;
   private _editedEl: HTMLSpanElement | null = null; private _streamEl: HTMLSpanElement | null = null;
   private _pendingB: ImpBadge | null = null; private _taintedB: ImpBadge | null = null; private _failedB: ImpBadge | null = null;
@@ -143,6 +143,14 @@ export class ImpMessage extends HTMLElement {
     }
     attachPress(this._retryBtn!, { signal: sig, onPress: () => this._emit('retry') });
     attachPress(this._replyBtn!, { signal: sig, onPress: () => this._emit('reply') });
+    const stampTimeTitle = (): void => {
+      if (this._timeStamped || !this._timeIso || !this._timeEl) return;
+      this._timeStamped = true;
+      const full = formatDate(this._timeIso, { style: 'long' });
+      this._timeEl.title = full !== MISSING_VALUE ? full : '';
+    };
+    this.addEventListener('pointerenter', stampTimeTitle, { signal: sig });
+    this.addEventListener('focusin', stampTimeTitle, { signal: sig });
     attachMessageSelectScope(doc, sig);
   }
   private _emit(id: 'reply' | 'retry' | 'author'): void {
@@ -163,6 +171,14 @@ export class ImpMessage extends HTMLElement {
     const tm = normalizeMessageTime(this.timestamp);
     this._timeEl!.textContent = tm.label; this._timeEl!.hidden = !tm.label;
     if (tm.iso) this._timeEl!.dateTime = tm.iso; else this._timeEl!.removeAttribute('datetime');
+    if (tm.iso !== this._timeIso) {
+      this._timeIso = tm.iso;
+      if (this._timeStamped || this._timeEl!.title) {
+        const full = tm.iso ? formatDate(tm.iso, { style: 'long' }) : '';
+        this._timeEl!.title = full && full !== MISSING_VALUE ? full : '';
+        if (!tm.iso) this._timeStamped = false;
+      }
+    }
     this._editedEl!.hidden = st !== 'edited'; this._streamEl!.hidden = !streaming;
     this._pendingB!.hidden = !pend;
     if (pend) this._pendingB!.lastChild!.textContent = st === 'sending' && !this.pending ? 'Sending' : 'Pending';

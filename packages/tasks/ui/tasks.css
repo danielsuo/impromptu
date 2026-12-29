@@ -166,9 +166,7 @@
     min-inline-size: 0;
   }
 
-  .imp-tasks-section,
-  .imp-tasks-create-form,
-  .imp-tasks-bucket {
+  .imp-tasks-create-form {
     display: flex;
     flex-direction: column;
     gap: var(--imp-space-2);
@@ -249,63 +247,6 @@
     contain: strict;
   }
 
-  .imp-tasks-card {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: var(--imp-space-1);
-    min-inline-size: 0;
-    min-block-size: var(--imp-control-md);
-    max-inline-size: 100%;
-    padding: var(--imp-space-1) var(--imp-space-3);
-    background: var(--imp-surface-1);
-    border: var(--imp-border-width) solid var(--imp-border-subtle);
-    border-radius: var(--imp-radius-md);
-    contain: layout style;
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  .imp-tasks-card :is(imp-button, button, a),
-  .imp-tasks-stage-toggle {
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  @media (hover: hover) and (pointer: fine) {
-    .imp-tasks-card:hover {
-      border-color: var(--imp-border-strong);
-    }
-  }
-
-  .imp-tasks-card.is-selected {
-    background: var(--imp-state-selected);
-    border-color: var(--imp-accent);
-  }
-
-  .imp-tasks-card-top {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--imp-space-0h) var(--imp-space-2);
-    min-inline-size: 0;
-  }
-
-  .imp-tasks-card-title-wrap,
-  .imp-tasks-proposal-title {
-    flex: 1 1 220px;
-    min-inline-size: 0;
-    font-size: var(--imp-fs-base);
-    font-weight: var(--imp-fw-semibold);
-    line-height: var(--imp-lh-code);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-card-parent {
-    color: var(--imp-fg-muted);
-    font-weight: var(--imp-fw-medium);
-  }
-
-  .imp-tasks-card-title-btn,
   .imp-tasks-link-btn,
   .imp-tasks-crumb-btn {
     display: inline;
@@ -328,7 +269,6 @@
   }
 
   @media (hover: hover) and (pointer: fine) {
-    .imp-tasks-card-title-btn:hover,
     .imp-tasks-link-btn:hover,
     .imp-tasks-crumb-btn:hover {
       color: var(--imp-accent-text);
@@ -432,7 +372,6 @@
 
   .imp-tasks-badges,
   .imp-tasks-chip-row,
-  .imp-tasks-deps-row,
   .imp-tasks-options-row {
     display: flex;
     flex-wrap: wrap;
@@ -442,13 +381,11 @@
     max-inline-size: 100%;
   }
 
-  .imp-tasks-deps-row imp-chip,
   .imp-tasks-chip-row imp-chip {
     max-inline-size: 100%;
     min-inline-size: 0;
   }
 
-  .imp-tasks-deps-row .imp-chip-btn,
   .imp-tasks-chip-row .imp-chip-btn {
     max-inline-size: 100%;
     white-space: normal;
@@ -456,7 +393,6 @@
     overflow-wrap: anywhere;
   }
 
-  imp-button.imp-tasks-dep-chip,
   imp-button.imp-tasks-md-btn {
     max-inline-size: 100%;
     min-inline-size: 0;
@@ -479,7 +415,6 @@
     color: var(--imp-fg-muted);
   }
 
-  .imp-tasks-card-prompt,
   .imp-tasks-card-sub,
   .imp-tasks-prose,
   .imp-tasks-list-md {
@@ -508,36 +443,10 @@
     overflow: hidden;
   }
 
-  .imp-tasks-card-blocker {
-    margin: 0;
-    min-inline-size: 0;
-    max-inline-size: 100%;
-    padding: var(--imp-space-1) var(--imp-space-2);
-    border-radius: var(--imp-radius-sm);
-    background: var(--imp-surface-2);
-    color: var(--imp-fg-muted);
-    font-size: var(--imp-fs-xs);
-    line-height: var(--imp-lh-control);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .imp-tasks-card-blocker[data-tone='info'] {
-    background: var(--imp-info-soft);
-    color: var(--imp-on-info-soft);
-  }
-
-  :is(.imp-tasks-card-blocker, .imp-tasks-detail-blocker) :is(a, .imp-tasks-principal-ref) {
+  .imp-tasks-detail-blocker :is(a, .imp-tasks-principal-ref) {
     color: inherit;
     text-decoration-line: underline;
     text-underline-offset: 0.18em;
-  }
-
-  .imp-tasks-card-actions {
-    display: flex;
-    flex-direction: column;
-    gap: var(--imp-space-2);
   }
 
   .imp-tasks-reply-form {
@@ -618,8 +527,6 @@
     border-radius: 0;
   }
 
-  .imp-tasks-scroll .imp-tasks-stage-toggle[data-imp-sticky-stuck='true'],
-  .imp-tasks-scroll .imp-tasks-bucket-head[data-imp-sticky-stuck='true'],
   .imp-tasks-scroll h3.imp-tasks-section-label[data-imp-sticky-stuck='true'],
   .imp-tasks-detail .imp-tasks-detail-section > .imp-section-sticky-head[data-imp-sticky-stuck='true'] {
     inline-size: calc(100% + 2 * var(--imp-space-1));
@@ -631,8 +538,7 @@
     padding-block: var(--imp-space-1);
   }
 
-  .imp-tasks-stub,
-  .imp-tasks-dep-stub {
+  .imp-tasks-stub {
     font-size: var(--imp-fs-xs);
     line-height: var(--imp-lh-control);
     color: var(--imp-fg-subtle);
@@ -1033,8 +939,7 @@
     border-color: var(--imp-info);
   }
 
-  .imp-tasks-detail-blocker-head,
-  .imp-tasks-bucket-head {
+  .imp-tasks-detail-blocker-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -1170,9 +1075,7 @@
   .imp-tasks-field,
   .imp-tasks-map-list,
   .imp-tasks-flow-list,
-  .imp-tasks-thread-list,
-  .imp-tasks-triage-head,
-  .imp-tasks-triage-sec {
+  .imp-tasks-thread-list {
     display: flex;
     flex-direction: column;
     gap: var(--imp-space-1);
@@ -1621,7 +1524,7 @@
 
   [data-nav-key][data-cursor='true'],
   :is(.imp-tasks-input, .imp-tasks-textarea):focus,
-  :is([data-nav-key], .imp-tasks-blocker-details > summary, .imp-tasks-card-title-btn, .imp-tasks-link-btn, .imp-tasks-crumb-btn, .imp-tasks-principal-ref, .imp-tasks-resolution-link, .imp-tasks-solo-tab, .imp-tasks-toggle-btn, .imp-tasks-stage-toggle, .imp-tasks-ws-chip, .imp-tasks-ext-link, .imp-tasks-ws-toggle, .imp-tasks-asks-toggle, .imp-tasks-asks-row-main, .imp-tasks-asks-change-btn, .imp-tasks-horizon-btn, .imp-tasks-horizon-opt, .imp-tasks-overlap-btn, .imp-tasks-blocker-btn, .imp-tasks-overlap-task-btn, .imp-tasks-compass-jump-btn, .imp-tasks-flow-sim-toggle, .imp-tasks-sim-btn, .imp-tasks-sim-clear-btn, .imp-tasks-flow-done-toggle, .imp-tasks-flow-ind-toggle, .imp-tasks-map-row-main, .imp-tasks-flow-row-main, .imp-tasks-flow-ind-row, .imp-tasks-compass-neighbor-btn, .imp-tasks-explore-completed-foot):focus-visible {
+  :is([data-nav-key], .imp-tasks-blocker-details > summary, .imp-tasks-link-btn, .imp-tasks-crumb-btn, .imp-tasks-principal-ref, .imp-tasks-resolution-link, .imp-tasks-solo-tab, .imp-tasks-toggle-btn, .imp-tasks-ext-link, .imp-tasks-ws-toggle, .imp-tasks-asks-toggle, .imp-tasks-asks-row-main, .imp-tasks-asks-change-btn, .imp-tasks-horizon-btn, .imp-tasks-horizon-opt, .imp-tasks-overlap-btn, .imp-tasks-blocker-btn, .imp-tasks-overlap-task-btn, .imp-tasks-compass-jump-btn, .imp-tasks-flow-sim-toggle, .imp-tasks-sim-btn, .imp-tasks-sim-clear-btn, .imp-tasks-flow-done-toggle, .imp-tasks-flow-ind-toggle, .imp-tasks-map-row-main, .imp-tasks-flow-row-main, .imp-tasks-flow-ind-row, .imp-tasks-compass-neighbor-btn, .imp-tasks-explore-completed-foot):focus-visible {
     outline: 2px solid var(--imp-focus-ring);
     outline-offset: 1px;
   }
@@ -1629,44 +1532,6 @@
   :is(.imp-tasks-scroll, .imp-tasks-detail) .imp-section-sticky-head:is(:focus-visible, [data-cursor='true']),
   :is(.imp-tasks-scroll, .imp-tasks-detail) .imp-section-sticky-head[data-imp-sticky-stuck='true'] > :is(.imp-tasks-ws-toggle, .imp-tasks-asks-toggle, .imp-tasks-flow-ind-toggle):is(:focus-visible, [data-cursor='true']) {
     outline-offset: -2px;
-  }
-
-  .imp-tasks-needs-you {
-    gap: var(--imp-space-3);
-  }
-
-  .imp-tasks-attention-card[data-attention-reason='review'] {
-    border-color: color-mix(in oklab, var(--imp-accent) 55%, var(--imp-border-subtle));
-  }
-
-  .imp-tasks-proposal-card,
-  .imp-tasks-attention-card[data-attention-reason='triage'] {
-    border-color: color-mix(in oklab, var(--imp-info) 55%, var(--imp-border-subtle));
-  }
-
-  .imp-tasks-attention-card[data-attention-reason='stalled'] {
-    border-color: color-mix(in oklab, var(--imp-danger) 55%, var(--imp-border-subtle));
-  }
-
-  .imp-tasks-attention-card,
-  .imp-tasks-attention-card[data-attention-reason='stalled'][data-stall-tone='warn'] {
-    border-color: color-mix(in oklab, var(--imp-warn) 55%, var(--imp-border-subtle));
-  }
-
-  .imp-tasks-card-prompt.is-oneline,
-  .imp-tasks-card-sub.is-oneline {
-    display: block;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .imp-tasks-card-prompt.is-clamped {
-    display: -webkit-box;
-    -webkit-line-clamp: 3;
-    -webkit-box-orient: vertical;
-    white-space: normal;
-    overflow: hidden;
   }
 
   .imp-tasks-stall {
@@ -1770,78 +1635,6 @@
   .imp-tasks-detail-auto :is(a, .imp-tasks-principal-ref),
   .imp-tasks-detail-decision[data-attention-reason='stalled'][data-tone] :is(a, .imp-tasks-principal-ref) {
     color: var(--imp-accent-text);
-  }
-
-  .imp-tasks-card-id {
-    font-family: var(--imp-font-mono);
-    font-size: var(--imp-fs-2xs);
-    font-weight: var(--imp-fw-medium);
-    color: var(--imp-fg-muted);
-    margin-inline-end: var(--imp-space-1);
-  }
-
-  .imp-tasks-ws-chip {
-    display: inline-block;
-    text-align: start;
-    vertical-align: middle;
-    max-inline-size: min(100%, 24ch);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    padding: 0 var(--imp-space-1);
-    min-block-size: 0;
-    border: var(--imp-border-width) solid var(--imp-border-subtle);
-    border-radius: var(--imp-radius-full);
-    background: var(--imp-surface-2);
-    color: var(--imp-fg-muted);
-    font-family: inherit;
-    font-size: var(--imp-fs-2xs);
-    font-weight: var(--imp-fw-medium);
-    line-height: var(--imp-lh-control);
-    cursor: pointer;
-  }
-
-  .imp-tasks-ws-chip:hover {
-    color: var(--imp-accent-text);
-    border-color: var(--imp-accent);
-  }
-
-  .imp-tasks-stage-toggle {
-    display: flex;
-    flex-wrap: wrap;
-    align-content: center;
-    align-items: center;
-    justify-content: flex-start;
-    gap: var(--imp-space-0h) var(--imp-space-1);
-    inline-size: 100%;
-    min-inline-size: 0;
-    min-block-size: var(--imp-control-sm);
-    padding: var(--imp-space-1) 0;
-    border-block-start: 0;
-    border-inline: 0;
-    border-block-end: var(--imp-border-width) solid transparent;
-    border-radius: var(--imp-radius-xs);
-    background-color: var(--_sticky-bg, transparent);
-    color: var(--imp-fg-muted);
-    font-family: inherit;
-    font-size: var(--imp-fs-xs);
-    font-weight: var(--imp-fw-semibold);
-    line-height: var(--imp-lh-control);
-    text-align: start;
-    cursor: pointer;
-  }
-
-  .imp-tasks-stage-toggle[data-imp-sticky-stuck='true'] {
-    border-block-end-color: var(--imp-border-subtle);
-  }
-
-  .imp-tasks-stage-toggle[disabled] {
-    cursor: default;
-  }
-
-  .imp-tasks-stage-toggle:where([data-pressed], :active):not(:disabled) {
-    transform: none;
-    background-image: linear-gradient(var(--imp-state-press), var(--imp-state-press));
   }
 
   .imp-tasks-stage-note {
@@ -3230,520 +3023,13 @@
     border-radius: var(--imp-radius-xs);
   }
 
-  .imp-tasks-approval {
-    display: flex;
-    flex-direction: column;
-    gap: var(--imp-space-2);
-    min-inline-size: 0;
-    max-inline-size: 100%;
-  }
-
-  .imp-tasks-approval[data-attached='true'] {
-    padding: var(--imp-space-2) var(--imp-space-3);
-    border: var(--imp-border-width) solid var(--imp-border);
-    border-inline-start: 3px solid var(--imp-warn);
-    border-radius: var(--imp-radius-md);
-    background: var(--imp-surface-1);
-  }
-
-  .imp-tasks-approval-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--imp-space-2);
-    min-inline-size: 0;
-    font-size: var(--imp-fs-xs);
-    color: var(--imp-fg-muted);
-  }
-
-  .imp-tasks-approval-label {
-    font-weight: var(--imp-fw-semibold);
-    color: var(--imp-fg);
-  }
-
-  .imp-tasks-approval-agent {
-    min-inline-size: 0;
-    max-inline-size: 100%;
-    font-weight: var(--imp-fw-medium);
-    color: var(--imp-fg-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .imp-tasks-approval-domain {
-    display: block;
-    align-self: flex-start;
-    max-inline-size: 100%;
-    min-inline-size: 0;
-    min-block-size: 0;
-    padding: var(--imp-space-1) var(--imp-space-2);
-    border: var(--imp-border-width) solid var(--imp-border);
-    border-radius: var(--imp-radius-sm);
-    background: var(--imp-warn-soft);
-    color: var(--imp-on-warn-soft, var(--imp-fg));
-    font-family: var(--imp-font-mono);
-    font-size: var(--imp-fs-sm);
-    font-weight: var(--imp-fw-semibold);
-    line-height: var(--imp-lh-code);
-    text-align: start;
-    white-space: normal;
-    cursor: pointer;
-  }
-
-  .imp-tasks-approval-domain-text {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    min-inline-size: 0;
-    overflow: hidden;
-    overflow-wrap: anywhere;
-    word-break: break-word;
-  }
-
-  .imp-tasks-approval-domain:disabled {
-    opacity: 1;
-    cursor: text;
-    user-select: text;
-  }
-
-  .imp-tasks-approval-domain[data-expanded='true'] > .imp-tasks-approval-domain-text {
-    display: block;
-    -webkit-line-clamp: unset;
-    overflow: visible;
-  }
-
-  .imp-tasks-approval-task {
-    display: block;
-    align-self: flex-start;
-    max-inline-size: 100%;
-    min-inline-size: 0;
-    min-block-size: 0;
-    padding: 0;
-    border: 0;
-    border-radius: var(--imp-radius-xs);
-    background: transparent;
-    color: var(--imp-accent-text);
-    font-size: var(--imp-fs-xs);
-    font-weight: var(--imp-fw-medium);
-    text-align: start;
-    text-decoration: underline;
-    text-underline-offset: 2px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .imp-tasks-approval-reason {
-    margin: 0;
-    min-inline-size: 0;
-    font-size: var(--imp-fs-sm);
-    line-height: var(--imp-lh-prose);
-    color: var(--imp-fg);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-approval-cmd {
-    margin: 0;
-    max-inline-size: 100%;
-    min-inline-size: 0;
-    max-block-size: calc(2.5 * var(--imp-fs-xs) * var(--imp-lh-code) + 2 * var(--imp-space-1));
-    padding: var(--imp-space-1) var(--imp-space-2);
-    border: var(--imp-border-width) solid var(--imp-border-subtle);
-    border-radius: var(--imp-radius-sm);
-    background: var(--imp-surface-3);
-    color: var(--imp-fg);
-    font-family: var(--imp-font-mono);
-    font-size: var(--imp-fs-xs);
-    line-height: var(--imp-lh-code);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    word-break: break-word;
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior-x: contain;
-    overscroll-behavior-y: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .imp-tasks-approval-note {
-    margin: 0;
-    min-inline-size: 0;
-    font-size: var(--imp-fs-2xs);
-    line-height: var(--imp-lh-prose);
-    color: var(--imp-fg-subtle);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-approval-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: stretch;
-    gap: var(--imp-space-2);
-    min-inline-size: 0;
-  }
-
-  .imp-tasks-approval-actions > imp-button {
-    min-inline-size: var(--imp-touch-min);
-    min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
-    padding-inline: var(--imp-space-3);
-    font-size: var(--imp-fs-sm);
-  }
-
-  .imp-tasks-triage-card {
-    gap: var(--imp-space-2);
-  }
-
-  .imp-tasks-triage-meta-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--imp-space-1) var(--imp-space-2);
-    min-inline-size: 0;
-  }
-
-  .imp-tasks-triage-age {
-    margin-inline-start: auto;
-    white-space: nowrap;
-  }
-
-  .imp-tasks-triage-headline {
-    font-size: var(--imp-fs-base);
-    font-weight: var(--imp-fw-semibold);
-    line-height: var(--imp-lh-code);
-    color: var(--imp-fg);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-triage-summary {
-    margin: 0;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    font-size: var(--imp-fs-sm);
-    line-height: var(--imp-lh-prose);
-    color: var(--imp-fg);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-triage-key {
-    font-weight: var(--imp-fw-semibold);
-    color: var(--imp-fg);
-  }
-
-  .imp-tasks-bucket-hint,
-  .imp-tasks-triage-why,
-  .imp-tasks-triage-scope,
-  .imp-tasks-triage-text,
-  .imp-tasks-triage-action-note {
-    margin: 0;
-    min-inline-size: 0;
-    font-size: var(--imp-fs-xs);
-    line-height: var(--imp-lh-prose);
-    color: var(--imp-fg-muted);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-triage-caveat {
-    margin: 0;
-    min-inline-size: 0;
-    padding: var(--imp-space-1) var(--imp-space-2);
-    border-inline-start: 3px solid var(--imp-warn);
-    border-radius: var(--imp-radius-sm);
-    background: var(--imp-warn-soft);
-    color: var(--imp-on-warn-soft, var(--imp-fg));
-    font-size: var(--imp-fs-xs);
-    line-height: var(--imp-lh-prose);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-triage-caveat > .imp-tasks-triage-key {
-    color: inherit;
-  }
-
-  .imp-tasks-triage-related {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-inline-size: 0;
-  }
-
-  .imp-tasks-triage-chips {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--imp-space-1);
-    min-inline-size: 0;
-  }
-
-  .imp-tasks-triage-chip {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    max-inline-size: 100%;
-    min-inline-size: 0;
-    min-block-size: var(--imp-control-sm);
-    padding: 0;
-    border: 0;
-    border-radius: var(--imp-radius-full);
-    background: transparent;
-    color: var(--imp-accent-text);
-    font-family: inherit;
-    font-size: var(--imp-fs-xs);
-    font-weight: var(--imp-fw-medium);
-    text-decoration: none;
-    cursor: pointer;
-  }
-
-  .imp-tasks-triage-chip-pill {
-    display: inline-flex;
-    align-items: center;
-    max-inline-size: 100%;
-    min-inline-size: 0;
-    padding: 2px var(--imp-space-2);
-    border: var(--imp-border-width) solid var(--imp-border-subtle);
-    border-radius: var(--imp-radius-full);
-    background: var(--imp-surface-2);
-    color: inherit;
-    line-height: var(--imp-lh-control);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .imp-tasks-triage-chip[data-variant='task'] > .imp-tasks-triage-chip-pill {
-    font-family: var(--imp-font-mono);
-    font-size: var(--imp-fs-2xs);
-  }
-
-  .imp-tasks-triage-chip[data-variant='more'] {
-    color: var(--imp-fg-muted);
-  }
-
-  .imp-tasks-triage-chip:hover > .imp-tasks-triage-chip-pill {
-    border-color: var(--imp-accent);
-    color: var(--imp-accent-text);
-  }
-
-  .imp-tasks-triage-toggle {
-    display: inline-flex;
-    align-self: flex-start;
-    align-items: center;
-    gap: var(--imp-space-1);
-    min-inline-size: 0;
-    min-block-size: var(--imp-control-sm);
-    padding: 0 var(--imp-space-1);
-    border: 0;
-    border-radius: var(--imp-radius-xs);
-    background: transparent;
-    color: var(--imp-fg-muted);
-    font-family: inherit;
-    font-size: var(--imp-fs-xs);
-    font-weight: var(--imp-fw-medium);
-    line-height: var(--imp-lh-control);
-    cursor: pointer;
-  }
-
-  .imp-tasks-triage-toggle:hover {
-    color: var(--imp-fg);
-  }
-
-  .imp-tasks-triage-chev {
-    inline-size: 1em;
-    text-align: center;
-  }
-
-  .imp-tasks-triage-details {
-    display: flex;
-    flex-direction: column;
-    gap: var(--imp-space-3);
-    min-inline-size: 0;
-    padding: var(--imp-space-2) var(--imp-space-3);
-    border: var(--imp-border-width) solid var(--imp-border-subtle);
-    border-radius: var(--imp-radius-sm);
-    background: var(--imp-surface-2);
-  }
-
-  .imp-tasks-triage-packet {
-    display: flex;
-    flex-direction: column;
-    gap: var(--imp-space-3);
-    min-inline-size: 0;
-  }
-
-  .imp-tasks-triage-packet .imp-decision-card-key {
-    font-size: var(--imp-fs-2xs);
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--imp-fg-subtle);
-  }
-
-  .imp-tasks-triage-why .imp-decision-card-key {
-    color: var(--imp-fg);
-  }
-
-  .imp-tasks-triage-packet .imp-decision-card-value,
-  .imp-tasks-triage-why > .imp-decision-card-packet-line,
-  .imp-tasks-triage-why .imp-decision-card-value {
-    font-size: var(--imp-fs-xs);
-    line-height: var(--imp-lh-prose);
-  }
-
-  .imp-tasks-triage-sec-label {
-    font-size: var(--imp-fs-2xs);
-    font-weight: var(--imp-fw-semibold);
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--imp-fg-subtle);
-  }
-
-  .imp-tasks-triage-findings {
-    margin: 0;
-    padding-inline-start: var(--imp-space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--imp-space-1);
-    min-inline-size: 0;
-  }
-
-  .imp-tasks-triage-finding {
-    min-inline-size: 0;
-    font-size: var(--imp-fs-xs);
-    line-height: var(--imp-lh-prose);
-    color: var(--imp-fg);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-triage-finding-sum {
-    min-inline-size: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-triage-finding-meta {
-    margin-block-start: 2px;
-    font-family: var(--imp-font-mono);
-    font-size: var(--imp-fs-2xs);
-    line-height: var(--imp-lh-code);
-    color: var(--imp-fg-muted);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-triage-evidence {
-    margin: 0;
-    max-inline-size: 100%;
-    min-inline-size: 0;
-    max-block-size: 14rem;
-    padding: var(--imp-space-1) var(--imp-space-2);
-    border: var(--imp-border-width) solid var(--imp-border-subtle);
-    border-radius: var(--imp-radius-sm);
-    background: var(--imp-surface-3);
-    color: var(--imp-fg);
-    font-family: var(--imp-font-mono);
-    font-size: var(--imp-fs-2xs);
-    line-height: var(--imp-lh-code);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    word-break: break-word;
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior-x: contain;
-    overscroll-behavior-y: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .imp-tasks-triage-task-list {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-inline-size: 0;
-  }
-
-  .imp-tasks-triage-task-row {
-    display: flex;
-    align-items: center;
-    gap: var(--imp-space-2);
-    inline-size: 100%;
-    min-inline-size: 0;
-    min-block-size: var(--imp-control-sm);
-    padding: var(--imp-space-1) var(--imp-space-2);
-    border: var(--imp-border-width) solid var(--imp-border-subtle);
-    border-radius: var(--imp-radius-xs);
-    background: var(--imp-surface-1);
-    color: var(--imp-fg);
-    font-family: inherit;
-    font-size: var(--imp-fs-xs);
-    text-align: start;
-    cursor: pointer;
-  }
-
-  .imp-tasks-triage-task-row:hover {
-    border-color: var(--imp-accent);
-  }
-
-  .imp-tasks-triage-task-id {
-    flex: 0 0 auto;
-    font-family: var(--imp-font-mono);
-    font-size: var(--imp-fs-2xs);
-    color: var(--imp-accent-text);
-  }
-
-  .imp-tasks-triage-task-title {
-    flex: 1 1 auto;
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .imp-tasks-triage-facts {
-    margin: 0;
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 2px var(--imp-space-3);
-    min-inline-size: 0;
-    font-size: var(--imp-fs-2xs);
-    line-height: var(--imp-lh-code);
-  }
-
-  .imp-tasks-triage-facts > dt {
-    color: var(--imp-fg-subtle);
-    white-space: nowrap;
-  }
-
-  .imp-tasks-triage-facts > dd {
-    margin: 0;
-    min-inline-size: 0;
-    color: var(--imp-fg-muted);
-    font-family: var(--imp-font-mono);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-tasks-approval button:focus-visible,
-  .imp-tasks-triage-card :is(button, a):focus-visible {
-    outline: 2px solid var(--imp-focus-ring);
-    outline-offset: 2px;
-  }
-
   @media (any-pointer: coarse), (max-width: 768px) {
     .imp-tasks-kbd {
       display: none;
     }
 
-    .imp-tasks-triage-chips {
-      row-gap: 0;
-    }
-
-    .imp-tasks-card,
-    .imp-tasks-triage-chip,
-    .imp-tasks-triage-toggle,
-    .imp-tasks-triage-task-row,
     .imp-tasks-solo-tab,
     .imp-tasks-toggle-btn,
-    .imp-tasks-stage-toggle,
     .imp-tasks-ws-head,
     .imp-tasks-map-row,
     .imp-tasks-flow-row,
@@ -3752,25 +3038,6 @@
     .imp-tasks-options-row > imp-button {
       min-block-size: var(--imp-touch-min);
       min-inline-size: var(--imp-touch-min);
-    }
-
-    .imp-tasks-card-title-btn {
-      position: relative;
-    }
-
-    .imp-tasks-card-title-btn::after {
-      content: '';
-      position: absolute;
-      inset-block-start: 50%;
-      inset-inline-start: 0;
-      min-inline-size: max(100%, var(--imp-touch-min));
-      min-block-size: max(100%, var(--imp-touch-min));
-      transform: translateY(-50%);
-    }
-
-    .imp-tasks-card-top :is(a, button:not(.imp-tasks-card-title-btn)) {
-      position: relative;
-      z-index: var(--imp-z-raised);
     }
   }
 
@@ -3856,8 +3123,8 @@
   .tp-stage-btn > *, .tp-stage-reason, .tp-stage-sub, .tp-lane-name, .tp-lane-val, .tp-item-title, .tp-trends-sub, .tp-dwell-name, .tp-drawer-task-title {
     min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  :is(.imp-tasks-card-blocker, .tp-item-pri, .tp-item-stage, .tp-notice, .tp-status-chip)[data-tone='warn'] { background: var(--imp-warn-soft); color: var(--imp-on-warn-soft); }
-  .tp-btn-danger, .tp-error-pre, :is(.imp-tasks-card-blocker, .tp-item-pri, .tp-item-stage, .tp-notice, .tp-status-chip, .tp-lane-cell)[data-tone='danger'] { background-color: var(--imp-danger-soft); color: var(--imp-on-danger-soft); }
+  :is(.tp-item-pri, .tp-item-stage, .tp-notice, .tp-status-chip)[data-tone='warn'] { background: var(--imp-warn-soft); color: var(--imp-on-warn-soft); }
+  .tp-btn-danger, .tp-error-pre, :is(.tp-item-pri, .tp-item-stage, .tp-notice, .tp-status-chip, .tp-lane-cell)[data-tone='danger'] { background-color: var(--imp-danger-soft); color: var(--imp-on-danger-soft); }
   .tp-item-stage[data-tone='ok'] { background: var(--imp-ok-soft); color: var(--imp-on-ok-soft); }
   .tp-item-stage[data-tone='accent'], :is(.tp-item-row, .tp-batch-row)[data-selected='true'] { background: var(--imp-accent-soft); color: var(--imp-on-accent-soft); }
   .tp-dot { inline-size: var(--imp-space-2); block-size: var(--imp-space-2); border-radius: var(--imp-radius-full); background: var(--imp-fg-subtle); }
@@ -4035,7 +3302,6 @@
   }
 
   @media (max-width: 767px) {
-    .imp-tasks-approval-actions > imp-button { flex: 1 1 auto; padding-inline: var(--imp-space-2); }
     .imp-tasks-scroll { padding-block-start: var(--imp-space-2); padding-inline: var(--imp-space-2); }
     .imp-tasks-shell[data-tab='explore'] .imp-tasks-content { gap: var(--imp-space-2); }
     .imp-tasks-ws-head {
@@ -4255,8 +3521,6 @@
   }
 
   @media (forced-colors: active) {
-    .imp-tasks-stage-toggle { background-color: Canvas; }
-    .imp-tasks-stage-toggle[data-imp-sticky-stuck='true'] { border-block-end-color: CanvasText; }
     .tp-lane-pill { border: var(--imp-border-width) solid var(--imp-border); }
     .tp-lane-pill[data-tone='warn'] { border-style: dotted; }
     .tp-lane-pill[data-tone='danger'], .tp-lane-btn:is(.tp-btn-danger, [data-armed='true']) { border-style: dashed; }

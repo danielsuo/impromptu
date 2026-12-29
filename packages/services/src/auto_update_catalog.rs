@@ -21,12 +21,12 @@ use reqwest::redirect::Policy;
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Wire schema version for [`UpdateCatalogSnapshot`].
 pub const UPDATE_CATALOG_SCHEMA_VERSION: u32 = 1;
@@ -36,6 +36,14 @@ pub const RELEASE_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const SYSTEM_UPDATE_STATUS_NODE_ID: &str = "system_update_status";
 /// Tag applied to the [`SYSTEM_UPDATE_STATUS_NODE_ID`] Store node.
 pub const SYSTEM_UPDATE_STATUS_TAG: &str = "system_update_status";
+/// Maximum detailed pending changes retained in a server update status payload.
+pub const MAX_PENDING_CHANGES: usize = 20;
+/// Maximum grouped area count buckets retained in a server update status payload.
+pub const MAX_PENDING_AREA_COUNTS: usize = 16;
+/// Maximum ASCII byte length of a pending-change area label.
+pub const MAX_PENDING_AREA_LEN: usize = 24;
+/// Maximum pending commits/revisions scanned to compute grouped area counts.
+pub const MAX_PENDING_CHANGE_SCAN: usize = 200;
 
 const MAX_RELEASE_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_RELEASE_TARGETS: usize = 32;
@@ -46,6 +54,9 @@ const MAX_DIGEST_LEN: usize = 64;
 const MAX_DIRTY_FILE_HASH_BYTES: u64 = 4 * 1024 * 1024;
 const RELEASE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const RELEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const GIT_DELTA_CACHE_TTL: Duration = Duration::from_secs(60);
+const GIT_DELTA_CACHE_MAX_ENTRIES: usize = 8;
+const DEFAULT_CHANGE_AREA: &str = "Other";
 
 // ---------------------------------------------------------------------------
 // Unified Catalog Wire Types (deny_unknown_fields, deterministic ordering)
@@ -194,6 +205,35 @@ impl Default for UiUpdateCatalogEntry {
     }
 }
 
+/// Single pending revision/commit between the running build and target HEAD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingUpdateChange {
+    pub id: String,
+    pub summary: String,
+    pub area: String,
+}
+
+/// Grouped count of pending changes sharing a deterministic area label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingChangeAreaCount {
+    pub area: String,
+    pub count: u32,
+}
+
+/// Bounded pending-change delta between the running build and target HEAD.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PendingChangeDelta {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_changes: Vec<PendingUpdateChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_pending_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_counts: Vec<PendingChangeAreaCount>,
+}
+
 /// Unified server/triad binary update status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,6 +253,12 @@ pub struct ServerUpdateCatalogEntry {
     pub channel: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_changes: Vec<PendingUpdateChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_pending_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_counts: Vec<PendingChangeAreaCount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_url: Option<String>,
     pub invasiveness: UpdateInvasivenessTier,
@@ -235,6 +281,9 @@ impl Default for ServerUpdateCatalogEntry {
             source_kind: None,
             channel: "default".into(),
             summary: None,
+            pending_changes: Vec::new(),
+            total_pending_count: None,
+            area_counts: Vec::new(),
             release_url: None,
             invasiveness: UpdateInvasivenessTier::InvasiveServerRestart,
             active_turns: 0,
@@ -294,6 +343,20 @@ impl UpdateCatalogSnapshot {
         self.packages.truncate(MAX_CATALOG_PACKAGES);
         if let Some(sum) = self.server.summary.take() {
             self.server.summary = sanitize_version_text(&sum, MAX_VERSION_SUMMARY_CHARS);
+        }
+        if matches!(
+            self.server.status,
+            VersionUpdateState::UpdateAvailable | VersionUpdateState::Updating
+        ) {
+            normalize_pending_delta_fields(
+                &mut self.server.pending_changes,
+                &mut self.server.total_pending_count,
+                &mut self.server.area_counts,
+            );
+        } else {
+            self.server.pending_changes.clear();
+            self.server.total_pending_count = None;
+            self.server.area_counts.clear();
         }
         if let Some(reason) = self.server.disabled_reason.take() {
             self.server.disabled_reason =
@@ -362,6 +425,11 @@ impl UpdateCatalogSnapshot {
         if let Some(ref url) = self.server.release_url {
             validate_release_url(url)?;
         }
+        validate_pending_delta_fields(
+            &self.server.pending_changes,
+            self.server.total_pending_count,
+            &self.server.area_counts,
+        )?;
         for pkg in &self.packages {
             validate_plugin_name(&pkg.name)?;
             if let Some(ref v) = pkg.version {
@@ -377,6 +445,503 @@ impl UpdateCatalogSnapshot {
     pub fn has_updates(&self) -> bool {
         self.highest_tier.is_some()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pending-Change Delta Normalization, Area Classification & Git Range Helpers
+// ---------------------------------------------------------------------------
+
+/// Validates a short, bounded ASCII area label (e.g. `UI`, `Store`, `Flywheel`).
+pub fn validate_change_area(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > MAX_PENDING_AREA_LEN {
+        return Err(format!(
+            "change area must be 1..={MAX_PENDING_AREA_LEN} ASCII bytes"
+        ));
+    }
+    if !t.as_bytes()[0].is_ascii_alphanumeric()
+        || t.contains("..")
+        || !t
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'/' | b'+'))
+    {
+        return Err("change area contains unsupported characters".into());
+    }
+    if redact_secrets(t) != t {
+        return Err("change area must not contain secret material".into());
+    }
+    Ok(t.to_string())
+}
+
+fn sort_area_counts(counts: BTreeMap<String, u32>) -> Vec<PendingChangeAreaCount> {
+    let mut out: Vec<PendingChangeAreaCount> = counts
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(area, count)| PendingChangeAreaCount { area, count })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.area.cmp(&b.area)));
+    out.truncate(MAX_PENDING_AREA_COUNTS);
+    out
+}
+
+/// Sanitizes, deduplicates, secret-scrubs, and bounds pending-change delta fields in place.
+///
+/// When `area_counts` is empty, counts are derived across all valid input entries before
+/// truncating `pending_changes` to [`MAX_PENDING_CHANGES`].
+pub fn normalize_pending_delta_fields(
+    pending_changes: &mut Vec<PendingUpdateChange>,
+    total_pending_count: &mut Option<u32>,
+    area_counts: &mut Vec<PendingChangeAreaCount>,
+) {
+    let mut seen = BTreeSet::new();
+    let mut cleaned = Vec::with_capacity(pending_changes.len().min(MAX_PENDING_CHANGE_SCAN));
+    for item in pending_changes.drain(..) {
+        let Ok(id) = validate_version_token(&item.id) else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(summary) = sanitize_version_text(&item.summary, MAX_VERSION_SUMMARY_CHARS) else {
+            continue;
+        };
+        let area = validate_change_area(&item.area)
+            .unwrap_or_else(|_| classify_change_area(&[], &summary).to_string());
+        cleaned.push(PendingUpdateChange { id, summary, area });
+    }
+
+    let mut merged_areas: BTreeMap<String, u32> = BTreeMap::new();
+    for bucket in area_counts.drain(..) {
+        if bucket.count == 0 {
+            continue;
+        }
+        if let Ok(area) = validate_change_area(&bucket.area) {
+            let entry = merged_areas.entry(area).or_insert(0);
+            *entry = entry.saturating_add(bucket.count);
+        }
+    }
+    if merged_areas.is_empty() && !cleaned.is_empty() {
+        for item in &cleaned {
+            let entry = merged_areas.entry(item.area.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    let cleaned_len = u32::try_from(cleaned.len()).unwrap_or(u32::MAX);
+    let effective_total = total_pending_count.unwrap_or(0).max(cleaned_len);
+    cleaned.truncate(MAX_PENDING_CHANGES);
+    *pending_changes = cleaned;
+    if effective_total == 0 {
+        *total_pending_count = None;
+        area_counts.clear();
+    } else {
+        *total_pending_count = Some(effective_total);
+        *area_counts = sort_area_counts(merged_areas);
+    }
+}
+
+/// Builds a normalized, bounded [`PendingChangeDelta`] from newest-first pending changes.
+pub fn build_pending_change_delta(
+    mut pending_changes: Vec<PendingUpdateChange>,
+    mut total_pending_count: Option<u32>,
+) -> PendingChangeDelta {
+    let mut area_counts = Vec::new();
+    normalize_pending_delta_fields(&mut pending_changes, &mut total_pending_count, &mut area_counts);
+    PendingChangeDelta {
+        pending_changes,
+        total_pending_count,
+        area_counts,
+    }
+}
+
+fn validate_pending_delta_fields(
+    pending_changes: &[PendingUpdateChange],
+    total_pending_count: Option<u32>,
+    area_counts: &[PendingChangeAreaCount],
+) -> Result<(), String> {
+    if pending_changes.len() > MAX_PENDING_CHANGES {
+        return Err(format!(
+            "server.pending_changes exceeds limit ({MAX_PENDING_CHANGES})"
+        ));
+    }
+    for item in pending_changes {
+        validate_version_token(&item.id)?;
+        validate_change_area(&item.area)?;
+        if item.summary.trim().is_empty()
+            || item.summary.chars().count() > MAX_VERSION_SUMMARY_CHARS
+            || item.summary.chars().any(char::is_control)
+        {
+            return Err("server.pending_changes entry has invalid summary".into());
+        }
+    }
+    if area_counts.len() > MAX_PENDING_AREA_COUNTS {
+        return Err(format!(
+            "server.area_counts exceeds limit ({MAX_PENDING_AREA_COUNTS})"
+        ));
+    }
+    for bucket in area_counts {
+        validate_change_area(&bucket.area)?;
+        if bucket.count == 0 {
+            return Err("server.area_counts entry count must be >= 1".into());
+        }
+    }
+    if let Some(total) = total_pending_count {
+        if (total as usize) < pending_changes.len() {
+            return Err(
+                "server.total_pending_count must be >= server.pending_changes.len()".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Maps a single repository-relative path to a concise OSS area label, if recognized.
+pub fn classify_change_path_area(path: &str) -> Option<&'static str> {
+    let p = path.trim().trim_start_matches("./").trim_start_matches('/');
+    if p.is_empty() {
+        return None;
+    }
+    let low = p.to_ascii_lowercase();
+    if low.starts_with("packages/tasks/") {
+        return Some("Tasks");
+    }
+    if low.starts_with("packages/flywheel/") {
+        return Some("Flywheel");
+    }
+    if low.starts_with("packages/cos/") {
+        return Some("CoS");
+    }
+    if low.starts_with("packages/store/")
+        || low.starts_with("packages/store_http/")
+        || low.starts_with("packages/postgres_store/")
+    {
+        return Some("Store");
+    }
+    if low.starts_with("packages/swarm/") {
+        let file = low.rsplit('/').next().unwrap_or("");
+        if file.contains("brief") {
+            return Some("Brief");
+        }
+        return Some("Swarm");
+    }
+    if low.starts_with("packages/workbench/")
+        || low.starts_with("packages/views/")
+        || low.starts_with("ui/")
+    {
+        return Some("UI");
+    }
+    if low.starts_with("packages/agents/")
+        || low.starts_with("packages/turn/")
+        || low.starts_with("agents/")
+    {
+        return Some("Agents");
+    }
+    if low.starts_with("packages/services/")
+        || low.starts_with("packages/imp/")
+        || low.starts_with("imp/")
+        || low.starts_with("push-relay/")
+    {
+        return Some("Server");
+    }
+    if low.starts_with("packages/") {
+        return Some("Packages");
+    }
+    if low.starts_with("mobile/") {
+        return Some("Mobile");
+    }
+    if low.starts_with("core/") {
+        return Some("Core");
+    }
+    if low.starts_with("specs/")
+        || low.starts_with("docs/")
+        || (!low.contains('/') && (low.ends_with(".md") || low == "license"))
+    {
+        return Some("Docs");
+    }
+    if low.starts_with("skills/") {
+        return Some("Skills");
+    }
+    if low.starts_with(".github/")
+        || low.starts_with("verifiers/")
+        || low.starts_with("scripts/")
+        || low.starts_with("deploy/")
+        || low.starts_with("eval/")
+        || low == "install.sh"
+    {
+        return Some("CI");
+    }
+    None
+}
+
+fn is_generated_dist_path(path: &str) -> bool {
+    path.split('/').any(|seg| seg == "dist")
+}
+
+fn match_area_token(tok: &str) -> Option<&'static str> {
+    match tok {
+        "ui" | "ux" | "workbench" | "views" | "view" | "theme" | "css" | "frontend"
+        | "staticuihost" | "topbar" | "settings" => Some("UI"),
+        "task" | "tasks" | "pipeline" => Some("Tasks"),
+        "brief" | "inbox" => Some("Brief"),
+        "flywheel" => Some("Flywheel"),
+        "store" | "sqlite" | "postgres" | "storage" | "state" => Some("Store"),
+        "cos" => Some("CoS"),
+        "swarm" | "chat" | "thread" | "threads" => Some("Swarm"),
+        "agent" | "agents" | "turn" | "turns" | "runtime" | "runtimes" => Some("Agents"),
+        "mobile" | "ios" | "android" | "swift" | "testflight" | "ota" => Some("Mobile"),
+        "core" | "kernel" => Some("Core"),
+        "server" | "services" | "service" | "imp" | "upgrade" | "supervise" | "cli" => {
+            Some("Server")
+        }
+        "doc" | "docs" | "spec" | "specs" | "specification" | "readme" | "architecture" => {
+            Some("Docs")
+        }
+        "skill" | "skills" => Some("Skills"),
+        "ci" | "gha" | "build" | "release" | "install" | "installer" | "verifier"
+        | "verifiers" | "deploy" | "eval" | "oss" => Some("CI"),
+        "pkg" | "pkgs" | "package" | "packages" | "plugin" | "plugins" | "mcp" | "github"
+        | "shell" | "telemetry" | "knowledge" | "diff" | "cron" | "feedback" => Some("Packages"),
+        _ => None,
+    }
+}
+
+/// Derives a crisp, deterministic area label from touched repo-relative paths (preferred)
+/// or from a commit/revision subject prefix and keywords.
+pub fn classify_change_area(paths: &[&str], summary: &str) -> &'static str {
+    let has_non_dist = paths
+        .iter()
+        .any(|p| !p.trim().is_empty() && !is_generated_dist_path(p));
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for path in paths {
+        if has_non_dist && is_generated_dist_path(path) {
+            continue;
+        }
+        if let Some(area) = classify_change_path_area(path) {
+            *counts.entry(area).or_insert(0) += 1;
+        }
+    }
+    if let Some((best, _)) = counts
+        .into_iter()
+        .max_by(|(a_name, a_cnt), (b_name, b_cnt)| {
+            a_cnt.cmp(b_cnt).then_with(|| b_name.cmp(a_name))
+        })
+    {
+        return best;
+    }
+
+    let low = summary.trim().to_ascii_lowercase();
+    // Check explicit leading prefix (e.g. `tasks/ui: ...`, `feat(store): ...`, `[ui] ...`).
+    if let Some((prefix, _)) = low.split_once(':') {
+        if prefix.len() <= 40 {
+            for tok in prefix.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if let Some(area) = match_area_token(tok) {
+                    return area;
+                }
+            }
+        }
+    }
+    if let Some(rest) = low.strip_prefix('[') {
+        if let Some((tag, _)) = rest.split_once(']') {
+            for tok in tag.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if let Some(area) = match_area_token(tok) {
+                    return area;
+                }
+            }
+        }
+    }
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for tok in &words {
+        if let Some(area) = match_area_token(tok) {
+            return area;
+        }
+    }
+    DEFAULT_CHANGE_AREA
+}
+
+/// Inserts non-empty [`PendingChangeDelta`] fields into an [`UpdateCandidate::metadata`] JSON object.
+pub fn insert_pending_delta_metadata(
+    metadata: &mut serde_json::Value,
+    delta: &PendingChangeDelta,
+) {
+    if delta.pending_changes.is_empty()
+        && delta.total_pending_count.is_none()
+        && delta.area_counts.is_empty()
+    {
+        return;
+    }
+    if !metadata.is_object() {
+        *metadata = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let Some(map) = metadata.as_object_mut() else {
+        return;
+    };
+    if !delta.pending_changes.is_empty() {
+        if let Ok(v) = serde_json::to_value(&delta.pending_changes) {
+            map.insert("pending_changes".into(), v);
+        }
+    }
+    if let Some(total) = delta.total_pending_count {
+        map.insert("total_pending_count".into(), serde_json::Value::from(total));
+    }
+    if !delta.area_counts.is_empty() {
+        if let Ok(v) = serde_json::to_value(&delta.area_counts) {
+            map.insert("area_counts".into(), v);
+        }
+    }
+}
+
+/// Builds [`UpdateCandidate::metadata`] preserving revision/version pairs and bounded delta
+/// fields from an [`super::UpdateStatus`].
+pub fn candidate_metadata_from_status(st: &super::UpdateStatus) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (key, val) in [
+        ("current_version", st.current.as_deref()),
+        ("available_version", st.latest.as_deref()),
+        ("current_rev", st.current_rev.as_deref()),
+        ("available_rev", st.available_rev.as_deref()),
+    ] {
+        if let Some(tok) = val.and_then(|v| validate_version_token(v).ok()) {
+            map.insert(key.into(), serde_json::Value::String(tok));
+        }
+    }
+    let mut out = if map.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Object(map)
+    };
+    let delta = PendingChangeDelta {
+        pending_changes: st.pending_changes.clone(),
+        total_pending_count: st.total_pending_count,
+        area_counts: st.area_counts.clone(),
+    };
+    insert_pending_delta_metadata(&mut out, &delta);
+    out
+}
+
+/// Extracts and normalizes optional pending-change delta fields from [`UpdateCandidate::metadata`].
+pub fn extract_pending_delta_from_metadata(metadata: &serde_json::Value) -> PendingChangeDelta {
+    let Some(map) = metadata.as_object() else {
+        return PendingChangeDelta::default();
+    };
+    let mut pending_changes: Vec<PendingUpdateChange> =
+        match map.get("pending_changes").and_then(serde_json::Value::as_array) {
+            Some(arr) => arr
+                .iter()
+                .filter_map(|v| serde_json::from_value::<PendingUpdateChange>(v.clone()).ok())
+                .collect(),
+            None => Vec::new(),
+        };
+    let mut total_pending_count = map
+        .get("total_pending_count")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let mut area_counts: Vec<PendingChangeAreaCount> =
+        match map.get("area_counts").and_then(serde_json::Value::as_array) {
+            Some(arr) => arr
+                .iter()
+                .filter_map(|v| serde_json::from_value::<PendingChangeAreaCount>(v.clone()).ok())
+                .collect(),
+            None => Vec::new(),
+        };
+    normalize_pending_delta_fields(&mut pending_changes, &mut total_pending_count, &mut area_counts);
+    PendingChangeDelta {
+        pending_changes,
+        total_pending_count,
+        area_counts,
+    }
+}
+
+/// Parses `git log --name-only --format=%x1e%h%x1f%s` output into classified pending changes.
+pub fn parse_git_change_log(raw: &str) -> Vec<PendingUpdateChange> {
+    let mut out = Vec::new();
+    for rec in raw.split('\x1e') {
+        let trimmed = rec.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut lines = trimmed.lines();
+        let Some(header) = lines.next() else {
+            continue;
+        };
+        let Some((id_raw, subject_raw)) = header.split_once('\x1f') else {
+            continue;
+        };
+        let id = id_raw.trim();
+        let summary = subject_raw.trim();
+        if id.is_empty() || summary.is_empty() {
+            continue;
+        }
+        let paths: Vec<&str> = lines
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let area = classify_change_area(&paths, summary).to_string();
+        out.push(PendingUpdateChange {
+            id: id.to_string(),
+            summary: summary.to_string(),
+            area,
+        });
+    }
+    out
+}
+
+type GitDeltaCacheKey = (PathBuf, String, String);
+type GitDeltaCache = Mutex<Vec<(GitDeltaCacheKey, Instant, PendingChangeDelta)>>;
+
+fn git_delta_cache() -> &'static GitDeltaCache {
+    static CACHE: OnceLock<GitDeltaCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(super) fn git_delta_log_args(range: &str) -> [String; 5] {
+    [
+        "log".into(),
+        format!("--max-count={MAX_PENDING_CHANGE_SCAN}"),
+        "--name-only".into(),
+        "--format=%x1e%h%x1f%s".into(),
+        range.to_string(),
+    ]
+}
+
+fn collect_git_pending_delta(repo: &Path, from_rev: &str, to_rev: &str) -> PendingChangeDelta {
+    let from = from_rev.trim();
+    let to = to_rev.trim();
+    if !is_valid_git_rev(from) || !is_valid_git_rev(to) || git_sha_matches(from, to) {
+        return PendingChangeDelta::default();
+    }
+    let key = (repo.to_path_buf(), from.to_string(), to.to_string());
+    let now = Instant::now();
+    {
+        let mut guard = lock_or_recover(git_delta_cache());
+        guard.retain(|(_, ts, _)| now.saturating_duration_since(*ts) < GIT_DELTA_CACHE_TTL);
+        if let Some((_, _, cached)) = guard.iter().find(|(k, _, _)| k == &key) {
+            return cached.clone();
+        }
+    }
+    let range = format!("{from}..{to}");
+    let total = git_output(repo, &["rev-list", "--count", &range])
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let log_args = git_delta_log_args(&range);
+    let log_refs: Vec<&str> = log_args.iter().map(String::as_str).collect();
+    let changes = git_output(repo, &log_refs)
+        .map(|raw| parse_git_change_log(&raw))
+        .unwrap_or_else(|_| Vec::new());
+    let delta = build_pending_change_delta(changes, total);
+    if delta.total_pending_count.is_some() {
+        let mut guard = lock_or_recover(git_delta_cache());
+        guard.retain(|(k, ts, _)| {
+            k != &key && now.saturating_duration_since(*ts) < GIT_DELTA_CACHE_TTL
+        });
+        if guard.len() >= GIT_DELTA_CACHE_MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push((key, Instant::now(), delta.clone()));
+    }
+    delta
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,6 +1731,7 @@ impl SourceCheckoutDetector {
         let mut source_kind = None;
         let mut available_rev = Some(head_short.clone());
         let mut summary = None;
+        let mut pending_delta = PendingChangeDelta::default();
 
         let ahead_commit = self
             .build_info
@@ -1177,6 +1743,9 @@ impl SourceCheckoutDetector {
             server_status = VersionUpdateState::UpdateAvailable;
             source_kind = Some(SourceUpdateKind::LocalAhead);
             summary = git_output(&self.repo, &["log", "-1", "--oneline", &head_sha]).ok();
+            if let Some(running) = self.build_info.git_sha.as_deref() {
+                pending_delta = collect_git_pending_delta(&self.repo, running, &head_sha);
+            }
         } else if let Some(ref remote) = self.remote {
             if let Some(remote_sha) = probe_git_remote_sha(&self.repo, remote, self.branch.as_deref())? {
                 if !git_sha_matches(&head_sha, &remote_sha) {
@@ -1187,6 +1756,7 @@ impl SourceCheckoutDetector {
                     summary = git_output(&self.repo, &["log", "-1", "--oneline", &remote_sha])
                         .ok()
                         .or_else(|| Some(format!("Remote commit {short_remote} available")));
+                    pending_delta = collect_git_pending_delta(&self.repo, &head_sha, &remote_sha);
                 }
             }
         }
@@ -1265,6 +1835,9 @@ impl SourceCheckoutDetector {
                 source_kind,
                 channel: "git".into(),
                 summary,
+                pending_changes: pending_delta.pending_changes,
+                total_pending_count: pending_delta.total_pending_count,
+                area_counts: pending_delta.area_counts,
                 release_url: None,
                 invasiveness: UpdateInvasivenessTier::InvasiveServerRestart,
                 active_turns: self.active_turns,
@@ -1490,6 +2063,9 @@ impl ReleaseArtifactDetector {
                     .then_some(SourceUpdateKind::ReleaseManifest),
                 channel: "release".into(),
                 summary: manifest.summary.clone(),
+                pending_changes: Vec::new(),
+                total_pending_count: None,
+                area_counts: Vec::new(),
                 release_url: manifest.release_url.clone(),
                 invasiveness: UpdateInvasivenessTier::InvasiveServerRestart,
                 active_turns: 0,
@@ -1768,6 +2344,17 @@ pub fn build_catalog_snapshot_from_probe(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     });
+    let meta_token = |key: &str| {
+        candidate.and_then(|c| {
+            c.metadata
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .and_then(|v| validate_version_token(v).ok())
+        })
+    };
+    let delta = candidate
+        .map(|c| extract_pending_delta_from_metadata(&c.metadata))
+        .unwrap_or_default();
     let channel = detector_channel
         .and_then(|c| validate_version_channel(c).ok())
         .unwrap_or_else(|| "default".to_string());
@@ -1792,12 +2379,15 @@ pub fn build_catalog_snapshot_from_probe(
         server: ServerUpdateCatalogEntry {
             configured,
             status: server_status,
-            current_version: Some(build_info.version.clone()),
-            current_rev: candidate
-                .and_then(|c| c.current_rev.clone())
+            current_version: meta_token("current_version")
+                .or_else(|| Some(build_info.version.clone())),
+            current_rev: meta_token("current_rev")
+                .or_else(|| candidate.and_then(|c| c.current_rev.clone()))
                 .or(build_info.git_sha),
-            available_version: candidate.map(|c| c.target_rev.clone()),
-            available_rev: candidate.map(|c| c.target_rev.clone()),
+            available_version: meta_token("available_version")
+                .or_else(|| candidate.map(|c| c.target_rev.clone())),
+            available_rev: meta_token("available_rev")
+                .or_else(|| candidate.map(|c| c.target_rev.clone())),
             source_kind: candidate.map(|_| {
                 if is_release_mode {
                     SourceUpdateKind::ReleaseManifest
@@ -1807,6 +2397,9 @@ pub fn build_catalog_snapshot_from_probe(
             }),
             channel,
             summary: candidate.and_then(|c| c.summary.clone()),
+            pending_changes: delta.pending_changes,
+            total_pending_count: delta.total_pending_count,
+            area_counts: delta.area_counts,
             release_url,
             invasiveness: UpdateInvasivenessTier::InvasiveServerRestart,
             active_turns: 0,

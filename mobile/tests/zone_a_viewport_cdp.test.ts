@@ -41,6 +41,7 @@ interface ViewportSpec {
 
 const VIEWPORTS: readonly ViewportSpec[] = [
   { width: 375, height: 812, mobile: true, insetTop: 47, insetBottom: 34 },
+  { width: 390, height: 844, mobile: true, insetTop: 59, insetBottom: 34, shoot: true },
   { width: 393, height: 852, mobile: true, insetTop: 59, insetBottom: 34, fullFlows: true, shoot: true },
   { width: 430, height: 932, mobile: true, insetTop: 59, insetBottom: 34 },
   { width: 443, height: 862, mobile: true, insetTop: 59, insetBottom: 34, shoot: true },
@@ -810,6 +811,261 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       }
     } finally {
       await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: injected.identifier });
+    }
+  });
+
+  it('keeps Welcome/Zone A overlays unclipped & unoccluded, breadcrumbs symmetrically spaced, and layout aligned @ 390x844 & 1440x900 (Dark & Light)', async (t) => {
+    if (!CHROME || !cdp) {
+      t.skip('Chrome/Chromium unavailable');
+      return;
+    }
+
+    const assertOverlayUnclipped = async (selector: string, label: string): Promise<void> => {
+      await waitFor(
+        `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && parseFloat(getComputedStyle(el).opacity) >= 0.99; })()`,
+        `${label} visible`,
+      );
+      const res = await cdp!.eval<{
+        rect: [number, number, number, number];
+        vw: number;
+        vh: number;
+        itemCount: number;
+        occluded: string[];
+      }>(`(() => {
+        const vw = window.innerWidth, vh = window.innerHeight;
+        const el = document.querySelector(${JSON.stringify(selector)});
+        const r = el.getBoundingClientRect();
+        const items = [...el.querySelectorAll('[role="option"], [role="menuitem"], button, imp-button')].filter((it) => {
+          const ir = it.getBoundingClientRect();
+          return ir.width > 0 && ir.height > 0;
+        });
+        const occluded = [];
+        for (const it of items) {
+          const ir = it.getBoundingClientRect();
+          const cx = ir.left + ir.width / 2, cy = ir.top + ir.height / 2;
+          const hit = (cx >= 0 && cx < vw && cy >= 0 && cy < vh) ? document.elementFromPoint(cx, cy) : null;
+          if (!hit || !(it.contains(hit) || hit.contains(it))) {
+            occluded.push((it.textContent || '').trim() + ' -> ' + (hit ? hit.tagName + '.' + hit.className : 'null'));
+          }
+        }
+        return { rect: [r.left, r.top, r.right, r.bottom], vw, vh, itemCount: items.length, occluded };
+      })()`);
+      assert.ok(res.rect[0] >= -0.5 && res.rect[1] >= -0.5 && res.rect[2] <= res.vw + 0.5 && res.rect[3] <= res.vh + 0.5,
+        `${label} clipped outside ${res.vw}x${res.vh}: ${JSON.stringify(res.rect)}`);
+      assert.ok(res.itemCount > 0, `${label} must expose interactive items`);
+      assert.deepEqual(res.occluded, [], `${label} has occluded items`);
+    };
+
+    const assertBreadcrumbSpacing = async (label: string): Promise<void> => {
+      const gaps = await cdp!.eval<{ before: number; after: number; text: string }[]>(`(() => {
+        const out = [];
+        const seps = [...document.querySelectorAll('.imp-za-breadcrumb-sep')];
+        for (const sep of seps) {
+          const prev = sep.previousElementSibling?.querySelector('.imp-za-breadcrumb-label, .imp-za-breadcrumb-text');
+          const next = sep.nextElementSibling?.querySelector('.imp-za-breadcrumb-label, .imp-za-breadcrumb-current, .imp-za-breadcrumb-text');
+          if (!prev || !next) continue;
+          const tr = (el) => { const rg = document.createRange(); rg.selectNodeContents(el); return rg.getBoundingClientRect(); };
+          const pr = tr(prev), sr = tr(sep), nr = tr(next);
+          out.push({ before: sr.left - pr.right, after: nr.left - sr.right, text: prev.textContent + ' | ' + sep.textContent + ' | ' + next.textContent });
+        }
+        return out;
+      })()`);
+      assert.ok(gaps.length > 0, `${label} must have a breadcrumb separator`);
+      for (const g of gaps) {
+        assert.ok(g.before >= 6 && g.after >= 6, `${label} (${g.text}) gap too tight: before=${g.before.toFixed(1)} after=${g.after.toFixed(1)}`);
+        assert.ok(Math.abs(g.before - g.after) <= 1.5, `${label} (${g.text}) asymmetric gap: before=${g.before.toFixed(1)} after=${g.after.toFixed(1)}`);
+      }
+    };
+
+    const matrix: readonly ViewportSpec[] = [
+      { width: 390, height: 844, mobile: true, insetTop: 59, insetBottom: 34, shoot: true },
+      { width: 1440, height: 900, mobile: false, insetTop: 0, insetBottom: 0, shoot: true },
+    ];
+    for (const vp of matrix) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: vp.width,
+        height: vp.height,
+        deviceScaleFactor: 2,
+        mobile: vp.mobile,
+      });
+      await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+      await cdp.eval(`localStorage.clear(); sessionStorage.clear();`);
+      await cdp.send('Page.reload', { ignoreCache: true });
+      await waitFor(`document.getElementById('imp-root')?.dataset.zoneAReady === '1'`, 'zoneAReady');
+      await applyInsets(vp.insetTop, vp.insetBottom);
+
+      // 1. Onboarding geometry: 1-row URL actions, unclipped primary CTA above dock, symmetric dividers, aligned dock/body & 2-col inputs.
+      const obGeo = await cdp.eval<{
+        urlBtnTops: number[];
+        ctaBottom: number;
+        dockTop: number;
+        ctaHitOk: boolean;
+        catGap: string;
+        rowGap: number;
+        codeTop: number;
+        labelTop: number;
+        bodyLeft: number;
+        dockLeft: number;
+        hintTruncated: boolean;
+        inlineCodeLines: number;
+        overflowPx: number;
+      }>(`(() => {
+        const urlBtnTops = ['probe-server-btn', 'scan-qr-btn', 'toggle-qr-paste'].map(
+          (id) => Math.round(document.querySelector('[data-testid="' + id + '"]').getBoundingClientRect().top),
+        );
+        const cta = document.querySelector('[data-testid="prepare-pair-btn"]');
+        const cr = cta.getBoundingClientRect();
+        const dockSlot = document.querySelector('[data-slot="bottombar"]').getBoundingClientRect();
+        const hit = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2);
+        const cat = document.querySelector('.imp-za-cat');
+        const rows = [...cat.querySelectorAll('.imp-za-form-row')];
+        const rowGap = rows[1].getBoundingClientRect().top - rows[0].getBoundingClientRect().bottom;
+        const codeTop = document.querySelector('[data-testid="pair-code-input"]').getBoundingClientRect().top;
+        const labelTop = document.querySelector('[data-testid="device-label-input"]').getBoundingClientRect().top;
+        const bodyLeft = document.querySelector('.imp-za-body').getBoundingClientRect().left;
+        const dockLeft = document.querySelector('.imp-za-dock').getBoundingClientRect().left;
+        const hint = document.querySelector('.imp-za-dock-hint');
+        const ic = document.querySelector('.imp-za-inline-code');
+        return {
+          urlBtnTops,
+          ctaBottom: cr.bottom,
+          dockTop: dockSlot.top,
+          ctaHitOk: Boolean(hit && (cta.contains(hit) || hit.contains(cta))),
+          catGap: getComputedStyle(cat).rowGap,
+          rowGap,
+          codeTop,
+          labelTop,
+          bodyLeft,
+          dockLeft,
+          hintTruncated: hint.scrollWidth > hint.clientWidth + 1,
+          inlineCodeLines: ic.getClientRects().length,
+          overflowPx: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+        };
+      })()`);
+      assert.equal(obGeo.overflowPx, 0, `onboarding overflow @ ${vp.width}`);
+      assert.ok(Math.max(...obGeo.urlBtnTops) - Math.min(...obGeo.urlBtnTops) <= 1,
+        `URL actions must stay on 1 row @ ${vp.width}: ${JSON.stringify(obGeo.urlBtnTops)}`);
+      assert.ok(obGeo.ctaBottom <= obGeo.dockTop,
+        `primary CTA clipped by dock @ ${vp.width}: bottom=${obGeo.ctaBottom} dockTop=${obGeo.dockTop}`);
+      assert.equal(obGeo.ctaHitOk, true, `primary CTA occluded @ ${vp.width}`);
+      assert.equal(obGeo.catGap, '0px', `cat rowGap must be 0px for symmetric hairline padding @ ${vp.width}`);
+      assert.ok(Math.abs(obGeo.rowGap) <= 1, `form rows must meet at hairline @ ${vp.width}: ${obGeo.rowGap}`);
+      assert.equal(obGeo.hintTruncated, false, `dock hint must not truncate @ ${vp.width}`);
+      assert.equal(obGeo.inlineCodeLines, 1, `inline code pill must not wrap mid-arrow @ ${vp.width}`);
+      if (vp.width >= 600) {
+        assert.ok(Math.abs(obGeo.codeTop - obGeo.labelTop) <= 1,
+          `2-col inputs misaligned @ ${vp.width}: code=${obGeo.codeTop} label=${obGeo.labelTop}`);
+        assert.ok(Math.abs(obGeo.bodyLeft - obGeo.dockLeft) <= 1,
+          `body/dock misaligned @ ${vp.width}: body=${obGeo.bodyLeft} dock=${obGeo.dockLeft}`);
+      }
+
+      // 2. Paste link disclosure + soft-keyboard reveal on mobile (no clipping behind keyboard).
+      await cdp.eval(`document.querySelector('[data-testid="toggle-qr-paste"]').click()`);
+      await waitFor(`Boolean(document.querySelector('#imp-za-qr-paste'))`, 'qr paste open');
+      if (vp.mobile) {
+        await applyInsets(vp.insetTop, vp.insetBottom, 336);
+        await cdp.eval(`new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 80))`);
+        const kbVis = await cdp.eval<{ panelTop: number; panelBot: number; scTop: number; scBot: number; submitHit: boolean }>(`(() => {
+          const p = document.querySelector('#imp-za-qr-paste').getBoundingClientRect();
+          const sc = document.querySelector('.imp-za-scroll').getBoundingClientRect();
+          const btn = document.querySelector('[data-testid="qr-uri-submit"]');
+          const br = btn.getBoundingClientRect();
+          const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+          return { panelTop: p.top, panelBot: p.bottom, scTop: sc.top, scBot: sc.bottom, submitHit: Boolean(hit && (btn.contains(hit) || hit.contains(btn))) };
+        })()`);
+        assert.ok(kbVis.panelTop >= kbVis.scTop - 1 && kbVis.panelBot <= kbVis.scBot + 1,
+          `Paste link panel clipped with keyboard open @ ${vp.width}: ${JSON.stringify(kbVis)}`);
+        assert.equal(kbVis.submitHit, true, `Paste link submit button occluded with keyboard open @ ${vp.width}`);
+        await applyInsets(vp.insetTop, vp.insetBottom, 0);
+      }
+      await shoot('onboarding-paste', vp);
+      await cdp.eval(`document.querySelector('[data-testid="toggle-qr-paste"]').click()`);
+
+      // 3. Report dialog unclipped & unoccluded.
+      await cdp.eval(`document.querySelector('[data-testid="report-issue-btn"]').click()`);
+      await assertOverlayUnclipped('imp-dialog[open] dialog[open]', `report-dialog@${vp.width}`);
+      await cdp.eval(`document.querySelector('imp-dialog[open] imp-button[variant="ghost"]').click()`);
+
+      // 4. Settings (Dark & Light): breadcrumb spacing, Theme & Color scheme <imp-select> unclipped + chevron rotated, badge unstretched, 1-row bundle actions.
+      await cdp.eval(`document.querySelector('[data-testid="open-settings"]').click()`);
+      await waitForView('settings');
+      await assertBreadcrumbSpacing(`Connect>Settings@${vp.width}`);
+
+      for (const scheme of ['dark', 'light'] as const) {
+        if (scheme === 'light') {
+          await pickSelectOption('settings-theme-select', 'light');
+          await waitFor(`document.documentElement.getAttribute('data-scheme') === 'light'`, 'light scheme');
+        }
+        for (const selId of ['settings-theme-preset-select', 'settings-theme-select']) {
+          await cdp.eval(`document.querySelector('[data-testid="${selId}"] .imp-select-trigger').click()`);
+          await assertOverlayUnclipped(`[data-testid="${selId}"] .imp-select-popup:popover-open`, `${selId}@${vp.width}-${scheme}`);
+          const chevRotated = await cdp.eval<string>(`getComputedStyle(document.querySelector('[data-testid="${selId}"] .imp-select-chevron')).transform`);
+          assert.notEqual(chevRotated, 'none', `${selId} chevron must rotate when open @ ${vp.width}-${scheme}`);
+          if (selId === 'settings-theme-preset-select') await shoot(`settings-theme-open-${scheme}`, vp);
+          await cdp.eval(`document.querySelector('[data-testid="${selId}"] .imp-select-trigger').click()`);
+          await waitFor(`!document.querySelector('[data-testid="${selId}"]').hasAttribute('open')`, `${selId} closed`);
+        }
+      }
+
+      const bundleGeo = await cdp.eval<{ badgeW: number; ctlW: number; checkTop: number; resetTop: number; rowGap: number }>(`(() => {
+        const badge = document.querySelector('[data-testid="settings-ui-bundle-source"]');
+        const ctl = badge.closest('.imp-za-setting-ctl');
+        const rows = [...document.querySelectorAll('.imp-za-cat .imp-za-setting-row')];
+        return {
+          badgeW: badge.getBoundingClientRect().width,
+          ctlW: ctl.getBoundingClientRect().width,
+          checkTop: Math.round(document.querySelector('[data-testid="settings-ui-bundle-check"]').getBoundingClientRect().top),
+          resetTop: Math.round(document.querySelector('[data-testid="settings-ui-bundle-reset"]').getBoundingClientRect().top),
+          rowGap: rows[1].getBoundingClientRect().top - rows[0].getBoundingClientRect().bottom,
+        };
+      })()`);
+      assert.ok(bundleGeo.badgeW < bundleGeo.ctlW * 0.6,
+        `Active UI bundle badge stretched @ ${vp.width}: ${bundleGeo.badgeW} / ${bundleGeo.ctlW}`);
+      assert.ok(Math.abs(bundleGeo.checkTop - bundleGeo.resetTop) <= 1,
+        `bundle actions should stay on 1 row @ ${vp.width}: ${bundleGeo.checkTop} vs ${bundleGeo.resetTop}`);
+      assert.ok(Math.abs(bundleGeo.rowGap) <= 1, `setting rows must meet at hairline @ ${vp.width}: ${bundleGeo.rowGap}`);
+
+      // Capture light onboarding + switch back to dark for switcher checks.
+      await cdp.eval(`document.querySelector('[data-testid="header-back"]').click()`);
+      await waitForView('onboarding');
+      await shoot('onboarding-light-clean', vp);
+      await cdp.eval(`document.querySelector('[data-testid="open-settings"]').click()`);
+      await waitForView('settings');
+      await pickSelectOption('settings-theme-select', 'dark');
+      await cdp.eval(`document.querySelector('[data-testid="header-back"]').click()`);
+      await waitForView('onboarding');
+
+      // 5. Switcher: overflow <imp-menu> unclipped + symmetric 2nd-tap close, push <imp-select> unclipped, Servers > Add server breadcrumb.
+      const reg = buildSampleRegistry(Date.now());
+      const pid = '11111111-1111-4111-8111-111111111111';
+      await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'registry_updated', registry: ${JSON.stringify(reg)}, credentialPairingIds: ['${pid}'] } }))`);
+      await cdp.eval(`document.querySelector('[data-testid="header-back"]')?.click()`);
+      await waitForView('switcher');
+      await cdp.eval(`document.querySelector('[data-testid="add-server-btn"]').click()`);
+      await waitForView('onboarding');
+      await assertBreadcrumbSpacing(`Servers>AddServer@${vp.width}`);
+      await cdp.eval(`document.querySelector('[data-testid="header-back"]').click()`);
+      await waitForView('switcher');
+
+      await cdp.eval(`document.querySelector('[data-testid="server-menu-${pid}"]').click()`);
+      await assertOverlayUnclipped(`imp-menu[data-testid="server-menu-list-${pid}"][open]`, `server-menu@${vp.width}`);
+      const markDisplay = await cdp.eval<string>(`getComputedStyle(document.querySelector('imp-menu[data-testid="server-menu-list-${pid}"] .imp-menu-mark')).display`);
+      assert.equal(markDisplay, 'none', `action-only menu must collapse empty checkmark gutter @ ${vp.width}`);
+      await shoot('switcher-menu-open', vp);
+      // Symmetric 2nd-tap close.
+      await cdp.eval(`document.querySelector('[data-testid="server-menu-${pid}"]').click()`);
+      await waitFor(`!document.querySelector('imp-menu[data-testid="server-menu-list-${pid}"][open]')`, `server-menu 2nd-tap close @ ${vp.width}`);
+      assert.equal(
+        await cdp.eval<string | null>(`document.querySelector('[data-testid="server-menu-${pid}"]').getAttribute('aria-expanded')`),
+        'false',
+      );
+
+      await cdp.eval(`document.querySelector('[data-testid="push-mode-${pid}"] .imp-select-trigger').click()`);
+      await assertOverlayUnclipped(`[data-testid="push-mode-${pid}"] .imp-select-popup:popover-open`, `push-select@${vp.width}`);
+      await cdp.eval(`document.querySelector('[data-testid="push-mode-${pid}"] .imp-select-trigger').click()`);
+
+      const errs = await cdp.eval<string[]>(`window.__zaErrs || []`);
+      assert.deepEqual(errs, [], `runtime/CSP errors @ ${vp.width}x${vp.height}`);
     }
   });
 

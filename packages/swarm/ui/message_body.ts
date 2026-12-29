@@ -875,10 +875,7 @@ function tryPatchMessageRow(
     if (im) {
       im.timestamp = b.createdAt;
       if (im.hasAttribute('data-full-time')) {
-        const full = formatDate(b.createdAt, { style: 'long' });
-        im.setAttribute('data-full-time', full);
-        const te = im.querySelector<HTMLElement>(':scope > .imp-message-header > .imp-message-time');
-        if (te) te.title = full;
+        im.setAttribute('data-full-time', formatDate(b.createdAt, { style: 'long' }));
       }
     } else if (gutter) {
       const iso = new Date(b.createdAt).toISOString();
@@ -998,9 +995,11 @@ export function renderStreamRow(
       dateTime: new Date(msg.createdAt).toISOString(),
       textContent: formatDate(msg.createdAt, { style: 'message', now: nowMs }),
     });
-    auditTime.addEventListener('pointerenter', () => {
+    const stampAuditTitle = (): void => {
       if (!auditTime.title) auditTime.title = formatDate(msg.createdAt, { style: 'long' });
-    }, { once: true });
+    };
+    el.addEventListener('pointerenter', stampAuditTitle, { once: true });
+    el.addEventListener('focusin', stampAuditTitle, { once: true });
     el.append(txt, auditTime);
     return el;
   }
@@ -1100,14 +1099,11 @@ export function renderStreamRow(
       else if (id === 'reply') hooks.onOpenThread?.(cur.id, 'reply', article);
       else hooks.onOpenProfile?.(cur.author, cur.authorKind);
     });
-    // Stamp full local timestamp lazily on hover/focus so 50k virtual scroll avoids eager Intl formatting per row.
+    // Stamp `data-full-time` lazily on hover/focus (`<imp-message>` owns `<time>.title`).
     const stampFullTs = (): void => {
       if (!im.hasAttribute('data-full-time')) {
         const cur = mountedMessageMeta.get(article)?.msg ?? msg;
-        const full = formatDate(cur.createdAt, { style: 'long' });
-        im.setAttribute('data-full-time', full);
-        const te = im.querySelector<HTMLElement>(':scope > .imp-message-header > .imp-message-time');
-        if (te) te.title = full;
+        im.setAttribute('data-full-time', formatDate(cur.createdAt, { style: 'long' }));
       }
     };
     im.addEventListener('pointerenter', stampFullTs, { once: true });

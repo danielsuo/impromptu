@@ -1029,34 +1029,10 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     await new Promise((r) => setTimeout(r, 40));
 
     const fakeHost = hostEl as unknown as FakeElement;
-    const decideBtn = fakeHost
-      .querySelectorAll('imp-button')
-      .find((b) => b.textContent === 'Ship now');
-    assert.ok(decideBtn, 'expected inline decision option button');
-    decideBtn.click();
-    await new Promise((r) => setTimeout(r, 25));
-
-    const decideCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/api/tasks/t-dec-1/decide'));
-    assert.ok(decideCall, 'expected POST /api/tasks/t-dec-1/decide');
-    assert.equal(decideCall.body?.['action'], 'resolve');
-    assert.equal(decideCall.body?.['decision_id'], 'dec-1');
-    assert.equal(decideCall.body?.['answer'], 'Ship now');
-    assert.equal(decideCall.body?.['expected_version'], 3);
-    assert.ok(summaryRefreshed >= 1, 'badge summary refresh triggered after decision');
-
-    const acceptBtn = fakeHost
-      .querySelector('[data-proposal-id="prop-1"]')
-      ?.querySelectorAll('imp-button')
-      .find((b) => b.textContent === 'Accept');
-    assert.ok(acceptBtn, 'expected proposal Accept button');
-    acceptBtn.click();
-    await new Promise((r) => setTimeout(r, 25));
-
-    const propCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/api/tasks/proposals/prop-1/resolve'));
-    assert.ok(propCall, 'expected POST /api/tasks/proposals/prop-1/resolve');
-    assert.equal(propCall.body?.['action'], 'accept');
-    assert.equal('node_version' in (propCall.body ?? {}), false, 'strict deny_unknown_fields omits node_version');
-
+    assert.equal(fakeHost.querySelector('[data-part="needs-you"]'), null, 'Pipeline omits Needs You section');
+    assert.equal(fakeHost.querySelector('[data-proposal-id="prop-1"]'), null, 'Pipeline omits inline proposal cards');
+    assert.equal(calls.some((c) => c.url.includes('view=needs_you')), false, 'Pipeline never fetches view=needs_you');
+    assert.equal(summaryRefreshed, 0);
     // Verify `tasks.detail` standalone widget mounts cleanly & renders deleted-origin stub
     const detailEl = currentFakeDoc.createElement('div') as unknown as HTMLElement;
     const dCtx = makeCtx({ task: 't-dec-1' });
@@ -2574,69 +2550,13 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     // Board (Pipeline Needs You): exact dispatched worker badge from Store overlay, clickable title mention without firing card/title click.
     const boardEl = currentFakeDoc.createElement('div');
     const boardCtx = makeCtx({ tab: 'pipeline', filter: 'needs_you' });
-    const navs: Record<string, unknown>[] = [];
-    const board = tasksMod.mountTasksBoard(boardEl as unknown as HTMLElement, boardCtx.ctx, {
+    tasksMod.mountTasksBoard(boardEl as unknown as HTMLElement, boardCtx.ctx, {
       client,
       state: hostState,
       getViewerUserName: () => 'alice',
-      navigate: (next) => navs.push({ ...next }),
     });
     await new Promise((r) => setTimeout(r, 35));
-
-    const card = boardEl.querySelector('[data-task-id="t-link"]')!;
-    assert.ok(card);
-    const parentHits: string[] = [];
-    for (const evName of ['pointerdown', 'pointerup', 'click', 'dblclick', 'keydown', 'keyup']) {
-      card.addEventListener(evName, () => parentHits.push(evName));
-    }
-
-    const titleControl = card.querySelector('.imp-tasks-card-title-btn')!;
-    assert.equal(titleControl.tagName, 'SPAN', 'title containing <a> uses <span role="button"> for valid HTML');
-    assert.equal(titleControl.getAttribute('role'), 'button');
-    const titleLink = titleControl.querySelector('a')!;
-    assert.equal(titleLink.textContent, '@lead-f-2db5ef');
-    assert.equal(titleLink.getAttribute('href'), '/?view=agents&agent=lead-f-2db5ef');
-
-    // Click/pointer/keyboard isolation + modifier click keeps native navigation.
-    titleLink.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, cancelable: true }));
-    titleLink.dispatchEvent(new FakeEvent('pointerup', { bubbles: true, cancelable: true }));
-    titleLink.dispatchEvent(new FakeEvent('dblclick', { bubbles: true, cancelable: true }));
-    const clickEv = new FakeEvent('click', { bubbles: true, cancelable: true, button: 0 });
-    titleLink.dispatchEvent(clickEv);
-    assert.equal(clickEv.defaultPrevented, true);
-    const enterEv = new FakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' });
-    titleLink.dispatchEvent(enterEv);
-    assert.equal(enterEv.defaultPrevented, true);
-    const spaceEv = new FakeEvent('keydown', { bubbles: true, cancelable: true, key: ' ' });
-    titleLink.dispatchEvent(spaceEv);
-    assert.equal(spaceEv.defaultPrevented, true);
-    titleLink.dispatchEvent(new FakeEvent('keyup', { bubbles: true, cancelable: true, key: ' ' }));
-    const metaEv = new FakeEvent('click', { bubbles: true, cancelable: true, button: 0, metaKey: true });
-    titleLink.dispatchEvent(metaEv);
-    assert.equal(metaEv.defaultPrevented, false, 'Meta-click preserves native new-tab navigation');
-    assert.deepEqual(parentHits, [], 'parent card handlers must not fire');
-    assert.deepEqual(navs, [
-      { view: 'agents', agent: 'lead-f-2db5ef', human: '', focus: '' },
-      { view: 'agents', agent: 'lead-f-2db5ef', human: '', focus: '' },
-      { view: 'agents', agent: 'lead-f-2db5ef', human: '', focus: '' },
-    ]);
-
-    // Board badges: @worker-task-162 (preferred over agent:lead) renders as clickable profile badge.
-    const badgeLinks = card.querySelectorAll('.imp-tasks-principal-badge');
-    assert.deepEqual(
-      badgeLinks.map((a) => [a.textContent, a.getAttribute('href')]),
-      [['@worker-task-162', '/?view=agents&agent=worker-task-162']],
-    );
-    badgeLinks[0]!.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true, button: 0 }));
-    assert.deepEqual(navs.at(-1), { view: 'agents', agent: 'worker-task-162', human: '', focus: '' });
-
-    // SSE refresh with unchanged payload keeps section, card, and <a> nodes.
-    const sectionBefore = boardEl.querySelector('.imp-tasks-section');
-    await board.refresh();
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(boardEl.querySelector('.imp-tasks-section'), sectionBefore);
-    assert.equal(boardEl.querySelector('[data-task-id="t-link"]'), card);
-    assert.equal(card.querySelector('.imp-tasks-card-title-btn')!.querySelector('a'), titleLink);
+    assert.equal(boardEl.querySelector('[data-part="needs-you"]'), null, 'Pipeline omits Needs You cards');
     boardCtx.ac.abort();
 
     // Detail: worker/owner/reviewer meta, decision, summary/description, waiting, steps, origin, history/timeline + workbench.navigate fallback.
@@ -2940,122 +2860,6 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     assert.equal(buckets.decision.length, 1);
     assert.equal(buckets.decision[0]?.kind, 'inbox');
 
-    let serverApprovals: Array<Record<string, unknown>> = [
-      mkApproval('ap-linked', { task_id: 't-net', task_title: 'Sync releases' }),
-      mkApproval('ap-solo', { domain: 'solo.example.org', target: 'solo.example.org', scope: 'net:solo.example.org', ttl_secs: 7200, reason: 'Check mirror' }),
-      mkApproval('ap-sse', { domain: 'sse.example.org', target: 'sse.example.org', scope: 'net:sse.example.org', ttl_secs: 600, reason: 'Ping' }),
-    ];
-    let failLinkedOnce = true;
-    let extraTaskVersion = 1;
-    const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
-    const client = {
-      fetch: async (url: string, init?: RequestInit) => {
-        const method = init?.method ?? 'GET';
-        if (method === 'POST') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-          posts.push({ url, body });
-          if (url.includes('/ap-linked/respond') && failLinkedOnce) {
-            failLinkedOnce = false;
-            return new Response(JSON.stringify({ error: 'upstream timeout' }), { status: 503, headers: { 'content-type': 'application/json' } });
-          }
-          if (url.includes('/ap-solo/respond')) {
-            serverApprovals = serverApprovals.filter((a) => a['id'] !== 'ap-solo');
-            return new Response(JSON.stringify({ error: 'already resolved' }), { status: 409, headers: { 'content-type': 'application/json' } });
-          }
-          if (url.includes('/ap-linked/respond')) {
-            serverApprovals = serverApprovals.filter((a) => a['id'] !== 'ap-linked');
-            return new Response(JSON.stringify({ ok: true, item: { ...mkApproval('ap-linked'), status: 'approved', decision: body['decision'] } }), { status: 200, headers: { 'content-type': 'application/json' } });
-          }
-        }
-        if (url.includes('/api/tasks/summary')) {
-          return new Response(JSON.stringify({
-            ok: true, preset: 'needs_decision', count: serverApprovals.length, hidden: serverApprovals.length === 0,
-            pending_tool_access_count: serverApprovals.length,
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        const hasLinked = serverApprovals.some((a) => a['id'] === 'ap-linked');
-        return new Response(JSON.stringify({
-          ok: true,
-          store_id: 'default',
-          tasks: [
-            {
-              id: 't-net',
-              title: 'Sync releases',
-              status: 'in_progress',
-              priority: 1,
-              version: 1,
-              updated_at: now - 2000,
-              attention: hasLinked
-                ? { reason: 'decision', ask: 'Network access: api.example.com', unblocks_count: 0, since_ms: now - 1000, inline_actions: ['allow_once', 'allow_session', 'deny'] }
-                : null,
-            },
-            { id: 't-other', title: `Other v${extraTaskVersion}`, status: 'in_progress', priority: 2, version: extraTaskVersion, updated_at: now - 500, attention: null },
-          ],
-          total: 2,
-          proposals: [],
-          triage_items: [],
-          inbox_items: [],
-          pending_approvals: serverApprovals,
-          pending_tool_access_count: serverApprovals.length,
-          dag_epoch: extraTaskVersion,
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      },
-    };
-
-    const hostEl = currentFakeDoc.createElement('div') as unknown as HTMLElement;
-    const { ctx, ac, syncSig } = makeCtx({ tab: 'global' });
-    tasksMod.mountTasksBoard(hostEl, ctx, { client, getViewerUserName: () => 'alice' });
-    await new Promise((r) => setTimeout(r, 30));
-
-    const fakeHost = hostEl as unknown as FakeElement;
-    const linkedBlock = fakeHost.querySelector('[data-approval-id="ap-linked"]');
-    assert.ok(linkedBlock, 'linked approval attached inside Needs You');
-    assert.equal(linkedBlock.dataset['attached'], 'true');
-    assert.equal(fakeHost.querySelector('[data-inbox-id="ap-linked"]'), null, 'no duplicate standalone card');
-    assert.ok(linkedBlock.textContent.includes('<img src=x onerror=alert(1)>\\u{202E}'));
-    assert.equal(linkedBlock.querySelectorAll('img').length, 0);
-    assert.deepEqual(
-      linkedBlock.querySelectorAll('imp-button').map((b) => b.textContent),
-      ['Allow once', 'Allow 30m', 'Deny'],
-    );
-    const soloCardBefore = fakeHost.querySelector('[data-inbox-id="ap-solo"]');
-    assert.ok(soloCardBefore);
-    assert.ok(soloCardBefore.textContent.includes('Allow 2h'));
-
-    // Unrelated SSE refresh preserves standalone approval card DOM identity via cardCache.
-    extraTaskVersion = 2;
-    syncSig.value = { ...syncSig.value, lastSeq: 2 };
-    await new Promise((r) => setTimeout(r, 220));
-    assert.equal(fakeHost.querySelector('[data-inbox-id="ap-solo"]'), soloCardBefore, 'approvalCardCache preserves standalone DOM node');
-    assert.equal(fakeHost.querySelector('[data-approval-id="ap-linked"]'), linkedBlock, 'approvalCardCache preserves linked DOM node');
-    assert.equal(linkedBlock.parentNode?.querySelector('.imp-tasks-card-prompt') ?? null, null, 'approval-only card omits redundant prompt');
-
-    // Transient 503 keeps card and re-enables buttons; retry succeeds and clears linked task from Needs You.
-    fakeHost.querySelector('[data-approval-id="ap-linked"]')!.querySelectorAll('imp-button')[0]!.click();
-    await new Promise((r) => setTimeout(r, 30));
-    const afterErr = fakeHost.querySelector('[data-approval-id="ap-linked"]')!;
-    assert.ok(afterErr, 'card preserved after 503');
-    assert.equal(Boolean(afterErr.querySelectorAll('imp-button')[0]!.disabled), false);
-
-    afterErr.querySelectorAll('imp-button')[1]!.click();
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(posts.at(-1)?.body['decision'], 'allow_session');
-    assert.equal(fakeHost.querySelector('[data-approval-id="ap-linked"]'), null);
-
-    // 409 dismisses standalone card cleanly.
-    fakeHost.querySelector('[data-approval-id="ap-solo"]')!.querySelectorAll('imp-button')[2]!.click();
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(posts.at(-1)?.body['decision'], 'deny');
-    assert.equal(fakeHost.querySelector('[data-approval-id="ap-solo"]'), null);
-
-    // Live sync event from Workbench SSE removes remaining card immediately (before reload).
-    serverApprovals = [];
-    currentFakeDoc.dispatchEvent(new FakeEvent(tasksMod.TASKS_TOOL_ACCESS_SYNC_EVENT, {
-      detail: { kind: 'resolved', id: 'ap-sse', storeId: 'default', source: 'workbench' },
-    }));
-    assert.equal(fakeHost.querySelector('[data-approval-id="ap-sse"]'), null);
-
-    ac.abort();
   });
 
   it('16. projects unified # search tags from typed waiting_on only and applies/clears without reopening filter box (task-222)', async () => {
@@ -3580,11 +3384,8 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       },
     });
     await new Promise((r) => setTimeout(r, 35));
-    const failCard = hostEl.querySelector('[data-task-id="t-fail"]')!;
-    assert.ok(failCard, 'renders blocked failure card in Pipeline Needs You');
-    assert.equal(failCard.querySelector('.imp-tasks-card-sub'), null, 'blocked card omits stale active_form subtitle');
-    assert.ok(failCard.textContent?.includes('merge conflict in x.ts, y.ts (+1 more)'));
-    assert.ok(!hostEl.textContent?.includes('Awaiting 1/1 review'), 'never displays stale active_form on blocked cards');
+    assert.equal(hostEl.querySelector('[data-part="needs-you"]'), null, 'Pipeline omits Needs You blocked-failure cards');
+    assert.ok(!hostEl.textContent?.includes('Awaiting 1/1 review'), 'never displays stale active_form on Pipeline');
     board.dispose();
     ac.abort();
 
@@ -3805,31 +3606,9 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     });
     await new Promise((r) => setTimeout(r, 35));
 
-    // Retry-capped card: plain-English diagnosis, no duplicate ws-chip, 1-tap Retry (no Decide gate).
-    const retryCard = hostEl.querySelector('[data-task-id="t-st-retry"]')!;
-    const retryBox = retryCard.querySelector('.imp-tasks-stall')!;
-    assert.ok(retryBox, 'renders structured stall box');
-    assert.equal(retryBox.getAttribute('data-tone'), 'danger');
-    assert.ok(retryBox.textContent.includes('Stopped after 2 of 2 worker attempts'));
-    assert.ok(retryBox.textContent.includes('100-step turn limit (step 101)'));
-    assert.ok(retryBox.textContent.includes('stopped (offline)'));
-    assert.ok(retryBox.textContent.includes('1/3 steps done'));
-    assert.ok(retryBox.textContent.includes('Wiring provider seams'));
-    assert.ok(retryBox.textContent.includes('Auto-retries are paused'));
-    assert.equal(retryCard.querySelector('.imp-tasks-ws-chip'), null, 'omits duplicate ws-chip matching parentTitle');
-    const actionBtns = (card: FakeElement) =>
-      card.querySelector('.imp-tasks-options-row')?.querySelectorAll('imp-button') ?? [];
-    const retryBtns = actionBtns(retryCard);
-    assert.deepEqual(retryBtns.map((b) => b.textContent), ['Retry', 'Ping lead', 'Details', 'Park', 'Defer 4h']);
-    assert.equal((retryBtns[0] as unknown as { variant: string }).variant, 'primary');
-
-    // Live-worker idle card (even from a cached stalled payload with actor_state=working)
-    // is excluded from Stalled / Failed and resolves to auto-handling info diagnosis.
-    const stalledBucket = hostEl.querySelector('[data-bucket="stalled"]')!;
-    assert.ok(stalledBucket, 'keeps Stalled / Failed bucket for halted tasks');
-    assert.ok(stalledBucket.textContent.includes('Action needed'));
-    assert.equal(stalledBucket.querySelector('[data-task-id="t-st-live"]'), null, 'excludes live worker from Stalled / Failed');
-    assert.equal(stalledBucket.querySelectorAll('[data-task-id]').length, 4, 'only 4 halted tasks remain in Stalled / Failed');
+    assert.equal(hostEl.querySelector('[data-part="needs-you"]'), null, 'Pipeline omits Needs You stalled bucket');
+    assert.equal(hostEl.querySelector('[data-bucket="stalled"]'), null);
+    // Live-worker idle task resolves to auto-handling info diagnosis.
     const liveAuto = tasksMod.resolveTaskAutoHandling(tLive)!;
     assert.ok(liveAuto, 'live working task resolves to auto-handling');
     const liveDiag = tasksMod.resolveTaskAutoHandlingDiagnosis(tLive, liveAuto)!;
@@ -3840,40 +3619,12 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     assert.equal(liveDiag.causeLabel, 'Prior error');
     assert.ok(liveDiag.progress?.includes('1/2 steps done'));
 
-    // Idle in_review card: ignores stale dispatch error, exposes Unblock lead-nudge, omits Retry -> todo.
-    const revStallCard = hostEl.querySelector('[data-task-id="t-st-rev"]')!;
-    assert.ok(!revStallCard.textContent.includes('step limit') && !revStallCard.textContent.includes('step cap'));
-    assert.deepEqual(
-      actionBtns(revStallCard).map((b) => b.textContent),
-      ['Details', 'Ping lead', 'Defer 4h', 'Park'],
-    );
-    assert.equal(revStallCard.querySelector('[data-action="nudge-unblock"]')?.textContent, 'Ping lead');
-
-    // Blocked legacy circuit-open card: hides stale active_form, keeps Resume (status) + Unblock (nudge) distinct.
-    const blkCard = hostEl.querySelector('[data-task-id="t-st-blk"]')!;
-    assert.ok(!blkCard.textContent.includes('Stale blocked step should stay hidden'));
-    assert.ok(blkCard.textContent.includes('No error message was recorded'));
-    assert.equal(blkCard.querySelector('[data-action="unblock"]')?.textContent, 'Resume');
-    assert.equal(blkCard.querySelector('[data-action="nudge-unblock"]')?.textContent, 'Ping lead');
-
-    // Legacy conflict-peeled card: shows 3 conflict paths + (+1 more).
-    const peelCard = hostEl.querySelector('[data-task-id="t-st-peel"]')!;
-    assert.ok(peelCard.textContent.includes('Pulled from merge train 2 times'));
-    assert.ok(peelCard.textContent.includes('a.rs, b.rs, c.rs (+1 more)'));
-
-    // Decision & review cards use explicit Reply / Request changes + Defer 4h labels and clamped prompt.
-    const decCard = hostEl.querySelector('[data-task-id="t-ny-dec"]')!;
-    assert.deepEqual(actionBtns(decCard).map((b) => b.textContent), ['Reply', 'Defer 4h']);
-    assert.ok(decCard.querySelector('.imp-tasks-card-prompt')?.className.includes('is-clamped'));
-    const revCard = hostEl.querySelector('[data-task-id="t-ny-rev"]')!;
-    assert.deepEqual(actionBtns(revCard).map((b) => b.textContent), ['Approve', 'Request changes', 'Defer 4h']);
-
-    // Direct 1-tap Retry sends PATCH without opening a Decide sub-row first.
-    retryBtns[0]!.click();
-    await new Promise((r) => setTimeout(r, 25));
-    const retryCall = calls.find((c) => c.method === 'PATCH' && c.url.endsWith('/api/tasks/t-st-retry'));
-    assert.ok(retryCall, '1-tap Retry triggers PATCH');
-    assert.equal(retryCall.body?.['status'], 'todo');
+    const retryDiag = tasksMod.resolveTaskStallDiagnosis(tRetry, tRetry.attention)!;
+    assert.equal(retryDiag.tone, 'danger');
+    assert.ok(retryDiag.headline.includes('Stopped after 2 of 2 worker attempts'));
+    const peelDiag = tasksMod.resolveTaskStallDiagnosis(tPeel, tPeel.attention)!;
+    assert.ok(peelDiag.headline.includes('Pulled from merge train 2 times'));
+    assert.equal(calls.length, 0);
     board.dispose();
     ac.abort();
 
@@ -3916,729 +3667,6 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     assert.ok(metaKeys.includes('Last active') && !metaKeys.includes('Active'));
     det.dispose();
     detCtx.ac.abort();
-  });
-
-  it('renders context-rich expandable triage cards, escapes untrusted intake, preserves SSE expand, and isolates per-card busy + 409 reload', async () => {
-    const now = Date.now();
-    let extraVer = 1;
-    let releaseFirstPost: (() => void) | null = null;
-    let conflictOnUntrusted = true;
-    const posts: Array<{ path: string; body: Record<string, unknown> }> = [];
-    const navs: Array<Record<string, unknown>> = [];
-    let serverTriage: Array<Record<string, unknown>> = [
-      {
-        id: 'fw-b-coord',
-        title: '[health:coordination-axioms/dag-prose-only-parked-reason] 4 error findings',
-        ask: 'task-125 cites task-88 without typed depends_on edge',
-        source: 'health:coordination-axioms',
-        kind: 'health_finding',
-        author: 'health:coordination-axioms',
-        trusted: true,
-        priority: 1,
-        areas: ['tasks'],
-        action_path: '/api/flywheel/triage/fw-b-coord',
-        expected_revision: 'rev-coord-1',
-        updated_at: now - 3_600_000,
-        context: {
-          kind_label: 'Health check',
-          source_label: 'Coordination Axioms',
-          source_description: 'Bounded sweep of typed Store edges and task DAG links.',
-          automated: true,
-          blocks_landing: false,
-          rule_id: 'dag-prose-only-parked-reason',
-          rule_label: 'Missing dependency links',
-          severity: 'error',
-          headline: '4 tasks cite blockers without dependency links',
-          summary: 'task `task-125` cites `task-88` in parked text only.',
-          why_it_matters: 'Tasks cannot auto-unblock when prerequisites finish.',
-          recommendation: 'Add typed depends_on edges instead of prose-only blockers.',
-          caveat: 'Share exceeds 100% in an older snapshot; re-run before accepting.',
-          scope_label: 'packages/tasks',
-          finding_count: 4,
-          occurrence: 1,
-          findings: [
-            { summary: 'task `task-125` cites `task-88`', location: 'packages/tasks' },
-            { summary: 'task `task-239` cites `task-240`', location: 'packages/tasks', detail: 'extra detail' },
-          ],
-          file_scopes: ['packages/tasks'],
-          related_tasks: [
-            { id: 'task-125', exists: true, title: 'Receipt dedup', status: 'blocked' },
-            { id: 'task-88', exists: true, title: 'Fast lane', status: 'blocked' },
-            { id: 'task-239', exists: true, title: 'Page gate', status: 'blocked' },
-            { id: 'task-999', exists: false },
-          ],
-          related_links: [
-            { label: 'Flywheel health', view: 'flywheel', plugin: 'flywheel' },
-            { label: 'Bad', view: 'javascript:evil' },
-          ],
-          last_seen_at: now - 600_000,
-          accept_hint: 'Creates a P1 task to investigate and fix this finding.',
-          reject_hint: 'Closes this occurrence without creating a task.',
-        },
-      },
-      {
-        id: 'fw-b-ext',
-        title: '<img src=x onerror=alert(1)> `raw`\u202E',
-        ask: 'External <script>bad()</script> body',
-        source: 'github_issues',
-        kind: 'issue',
-        author: 'ext\u202Euser',
-        trusted: false,
-        priority: 2,
-        areas: [],
-        url: 'http://insecure.example.com/1',
-        action_path: '/api/flywheel/triage/fw-b-ext',
-        expected_revision: 'rev-ext-1',
-        updated_at: now - 1_200_000,
-        context: {
-          kind_label: 'Issue',
-          source_label: 'GitHub Issues',
-          automated: false,
-          re_triage_reason: 'defer_expired',
-          why_it_matters: 'External issue awaiting sign-off before dispatch.',
-          detail: 'Full <img src=y> detail',
-        },
-      },
-    ];
-
-    const client = {
-      fetch: async (url: string, init?: RequestInit) => {
-        const u = new URL(url, 'http://127.0.0.1');
-        if (init?.method === 'POST' && u.pathname.startsWith('/api/flywheel/triage/')) {
-          const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
-          posts.push({ path: u.pathname, body });
-          if (u.pathname.endsWith('/fw-b-coord')) {
-            await new Promise<void>((res) => { releaseFirstPost = res; });
-            serverTriage = serverTriage.filter((i) => i['id'] !== 'fw-b-coord');
-            return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
-          }
-          if (conflictOnUntrusted) {
-            conflictOnUntrusted = false;
-            serverTriage = serverTriage.map((i) => (i['id'] === 'fw-b-ext' ? { ...i, expected_revision: 'rev-ext-2' } : i));
-            return new Response(JSON.stringify({ ok: false, code: 'revision_conflict', error: 'Item updated since you started reviewing it.' }), {
-              status: 409,
-              headers: { 'content-type': 'application/json' },
-            });
-          }
-          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        if (u.pathname === '/api/tasks/pipeline') {
-          return new Response(JSON.stringify(mkPipelineResp()), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        if (u.pathname === '/api/tasks/summary') {
-          return new Response(JSON.stringify({
-            ok: true, store_id: 'default', preset: 'in_progress', count: 1, default_tab: 'pipeline',
-            needs_you_counts: { total: serverTriage.length, decision: 0, review: 0, triage: serverTriage.length, stalled: 0 },
-            default_defer_ms: 14_400_000,
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        return new Response(JSON.stringify({
-          ok: true,
-          store_id: 'default',
-          tasks: [{ id: 't-bg', title: `Bg v${extraVer}`, status: 'in_progress', priority: 2, version: extraVer, updated_at: now, attention: null }],
-          total: 1,
-          proposals: [],
-          triage_items: serverTriage,
-          default_defer_ms: 14_400_000,
-          dag_epoch: extraVer,
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      },
-    };
-
-    const hostEl = currentFakeDoc.createElement('div') as unknown as HTMLElement;
-    const { ctx, ac, syncSig } = makeCtx({ tab: 'pipeline', filter: 'needs_you' });
-    const handle = tasksMod.mountTasksBoard(hostEl, ctx, {
-      client,
-      getViewerUserName: () => 'alice',
-      navigate: (next) => { navs.push(next); },
-    });
-    await new Promise((r) => setTimeout(r, 30));
-
-    const fakeHost = hostEl as unknown as FakeElement;
-    const hint = fakeHost.querySelector('[data-part="triage-hint"]');
-    assert.ok(hint?.textContent.includes('4h'), `expected triage bucket hint with 4h, got ${hint?.textContent}`);
-
-    const card = fakeHost.querySelector('[data-triage-id="fw-b-coord"]')!;
-    assert.ok(card);
-    assert.equal(card.querySelector('[data-part="triage-headline"]')?.textContent, '4 tasks cite blockers without dependency links');
-    assert.equal(card.querySelector('[data-part="triage-eyebrow"]'), null, 'stacked triage eyebrow removed');
-    assert.equal(card.querySelector('.imp-tasks-triage-eyebrow'), null, 'triage eyebrow class removed');
-    assert.ok(card.querySelector('[data-part="triage-source"]')?.textContent.includes('Coordination Axioms'));
-    assert.ok(card.querySelector('[data-part="triage-why"]')?.textContent.includes('cannot auto-unblock'));
-    assert.ok(card.querySelector('[data-part="triage-caveat"]')?.textContent.includes('100%'));
-    assert.ok(card.textContent.includes('Health check') && card.textContent.includes('Non-blocking'));
-    assert.equal(card.textContent.includes('health_finding'), false, 'no raw snake_case kind badge');
-    assert.equal(card.textContent.includes('· trusted'), false, 'no redundant trusted chip on automated check');
-    assert.equal(card.querySelector('[data-part="triage-details"]'), null, 'starts collapsed');
-    assert.equal(card.querySelectorAll('[data-view-link]').length, 1, 'invalid view slug dropped');
-    assert.deepEqual(
-      card.querySelector('.imp-tasks-triage-actions')!.querySelectorAll('imp-button').map((b) => b.textContent),
-      ['Accept', 'Reject', 'Defer 4h'],
-    );
-
-    // Related task chip & view link navigate cleanly.
-    card.querySelector('[data-task-link="task-125"]')!.click();
-    card.querySelector('[data-view-link="flywheel"]')!.click();
-    assert.deepEqual(navs, [{ view: 'tasks', tab: 'pipeline', task: 'task-125' }, { view: 'flywheel' }]);
-
-    // Expand details and verify SSE refresh preserves expanded state & card DOM identity.
-    card.querySelector('[data-part="triage-toggle"]')!.click();
-    const expandedCard = fakeHost.querySelector('[data-triage-id="fw-b-coord"]')!;
-    assert.equal(expandedCard.dataset['expanded'], 'true');
-    const details = expandedCard.querySelector('[data-part="triage-details"]')!;
-    assert.ok(details.textContent.includes('Showing 2 of 4 findings'));
-    assert.ok(details.textContent.includes('Add typed depends_on edges'));
-    assert.ok(details.textContent.includes('Receipt dedup'));
-    assert.ok(details.textContent.includes('Missing (task-999)'));
-    assert.ok(details.textContent.includes('Creates a P1 task'));
-
-    extraVer = 2;
-    syncSig.value = { ...syncSig.value, lastSeq: 2 };
-    await new Promise((r) => setTimeout(r, 220));
-    assert.equal(fakeHost.querySelector('[data-triage-id="fw-b-coord"]'), expandedCard, 'SSE preserves expanded card DOM');
-
-    // Untrusted card shows Untrusted + Snooze ended, escapes HTML/bidi, and strips non-https URL.
-    const ext = fakeHost.querySelector('[data-triage-id="fw-b-ext"]')!;
-    assert.ok(ext.textContent.includes('Untrusted'));
-    assert.ok(ext.textContent.includes('Snooze ended'));
-    assert.ok(ext.textContent.includes('<img src=x onerror=alert(1)> `raw`\\u{202E}'));
-    assert.equal(ext.querySelectorAll('img').length, 0);
-    assert.equal(ext.querySelectorAll('.imp-tasks-ext-link').length, 0);
-
-    // Search/filter matches rule_label and related task ID.
-    const parsed = tasksMod.parseTasksListResponse({ ok: true, store_id: 'default', tasks: [], total: 0, triage_items: serverTriage })!;
-    const ny = tasksMod.buildNeedsYou([], { triageItems: parsed.triage_items });
-    assert.deepEqual(
-      tasksMod.filterNeedsYou(ny, { scope: '', status: '', filter: '', q: 'task-239' }).triage.map((e) => e.key),
-      ['triage:fw-b-coord'],
-    );
-
-    // Optimistic 0ms dismiss removes only fw-b-coord (even across sibling 409 reload) while fw-b-ext stays active.
-    const deferCoordBtn = expandedCard.querySelector('[data-action="defer"]')!;
-    deferCoordBtn.click();
-    assert.equal(Boolean(fakeHost.querySelector('[data-triage-id="fw-b-coord"]')), false, 'fw-b-coord disappears at 0ms before POST settles');
-    assert.equal(Boolean(fakeHost.querySelector('[data-triage-id="fw-b-ext"]')!.querySelector('[data-action="accept"]')!.disabled), false);
-    // Double-firing the detached button while in flight is ignored.
-    deferCoordBtn.click();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(posts.filter((p) => p.path.endsWith('/fw-b-coord')).length, 1);
-
-    fakeHost.querySelector('[data-triage-id="fw-b-ext"]')!.querySelector('[data-action="accept"]')!.click();
-    assert.equal(Boolean(fakeHost.querySelector('[data-triage-id="fw-b-ext"]')), false, 'fw-b-ext disappears at 0ms before 409 settles');
-    await new Promise((r) => setTimeout(r, 40));
-    assert.ok(fakeHost.querySelector('.imp-tasks-banner')?.textContent.includes('Item updated'));
-    assert.equal(Boolean(fakeHost.querySelector('[data-triage-id="fw-b-coord"]')), false, 'sibling 409 reload must not resurrect in-flight fw-b-coord');
-    // Retry uses refreshed rev-ext-2.
-    fakeHost.querySelector('[data-triage-id="fw-b-ext"]')!.querySelector('[data-action="accept"]')!.click();
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(posts.at(-1)?.body['expected_revision'], 'rev-ext-2');
-
-    releaseFirstPost?.();
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(fakeHost.querySelector('[data-triage-id="fw-b-coord"]'), null);
-    assert.equal(posts[0]?.body['action'], 'defer');
-    assert.equal(typeof posts[0]?.body['defer_until_ms'], 'number');
-
-    handle.dispose();
-    ac.abort();
-  });
-
-  it('21b. renders shift-left Proposed guard & Downsides, triggers hasDetails on downsides-only, escapes untrusted downsides, and indexes search', async () => {
-    const now = Date.now();
-    const serverTriage = [
-      {
-        id: 'fw-sl-boundary',
-        kind: 'shift_left_ratchet',
-        source: 'shift_left',
-        trusted: true,
-        priority: 1,
-        title: '2 review rejections tagged "boundary"',
-        ask: 'task-159 (Plugin scaffold) · task-496 (Runtime audit)',
-        areas: ['verifiers'],
-        action_path: '/api/flywheel/triage/fw-sl-boundary',
-        expected_revision: 'rev-sl-1',
-        updated_at: now - 60_000,
-        context: {
-          kind_label: 'Recurring defect',
-          source_label: 'Shift-left',
-          automated: true,
-          blocks_landing: false,
-          rule_id: 'boundary',
-          rule_label: 'Boundary',
-          headline: '2 review rejections tagged "boundary"',
-          summary: 'task-159 (Plugin scaffold) · task-496 (Runtime audit)',
-          why_it_matters: 'Triggered by 2 occurrences (threshold 2) in a 14-day window.',
-          caveat: 'No concrete guard is drafted yet. Grouped across disjoint areas.',
-          recommendation: 'Inspect for a shared contract or close as no_code / already_shipped.',
-          downsides: 'Broad regexes cause false positives and add verifier merge friction.',
-          scope_label: 'Candidate targets: verifiers/doctor.sh, eval/',
-          finding_count: 2,
-          findings: [
-            { summary: 'task-159 · Plugin scaffold', location: 'docs, verifiers · done', detail: 'Dotted widget kind fails plugin ID check' },
-            { summary: 'task-496 · Runtime audit', location: 'packages/agents, packages/acp · done', detail: '(P1-1) bare binary_path bypasses identity probe' },
-          ],
-          file_scopes: ['verifiers/doctor.sh', 'eval/'],
-        },
-      },
-      {
-        id: 'fw-down-only',
-        kind: 'issue',
-        source: 'github_issues',
-        trusted: false,
-        priority: 2,
-        title: 'External check',
-        ask: 'External check',
-        areas: [],
-        action_path: '/api/flywheel/triage/fw-down-only',
-        expected_revision: 'rev-do-1',
-        updated_at: now - 30_000,
-        context: {
-          headline: 'External check',
-          downsides: '<img src=x onerror=alert(1)> `raw`\u202E',
-        },
-      },
-      {
-        id: 'fw-health-fix',
-        kind: 'health_finding',
-        source: 'health:arch-oss',
-        trusted: true,
-        priority: 2,
-        title: 'Health item',
-        ask: 'Health item',
-        areas: [],
-        action_path: '/api/flywheel/triage/fw-health-fix',
-        expected_revision: 'rev-hf-1',
-        updated_at: now - 20_000,
-        context: {
-          automated: true,
-          headline: 'Health item',
-          recommendation: 'Keep existing Suggested fix label.',
-        },
-      },
-    ];
-    const client = {
-      fetch: async (input: string | URL) => {
-        const u = new URL(String(input), 'http://127.0.0.1');
-        if (u.pathname === '/api/tasks/pipeline') {
-          return new Response(JSON.stringify(mkPipelineResp()), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        if (u.pathname === '/api/tasks/summary') {
-          return new Response(JSON.stringify({
-            ok: true, store_id: 'default', preset: 'in_progress', count: 0, default_tab: 'pipeline',
-            needs_you_counts: { total: serverTriage.length, decision: 0, review: 0, triage: serverTriage.length, stalled: 0 },
-            default_defer_ms: 14_400_000,
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        return new Response(JSON.stringify({
-          ok: true, store_id: 'default', tasks: [], total: 0, proposals: [],
-          triage_items: serverTriage, default_defer_ms: 14_400_000, dag_epoch: 1,
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      },
-    };
-    const hostEl = currentFakeDoc.createElement('div') as unknown as HTMLElement;
-    const { ctx, ac } = makeCtx({ tab: 'pipeline', filter: 'needs_you' });
-    const handle = tasksMod.mountTasksBoard(hostEl, ctx, { client, getViewerUserName: () => 'alice' });
-    await new Promise((r) => setTimeout(r, 30));
-    const fakeHost = hostEl as unknown as FakeElement;
-
-    // Shift-left card expands -> Proposed guard + Downsides & trade-offs + Target paths, symmetric close/reopen.
-    const sl = fakeHost.querySelector('[data-triage-id="fw-sl-boundary"]')!;
-    assert.ok(sl.querySelector('[data-part="triage-summary"]')?.textContent.includes('Plugin scaffold'));
-    assert.ok(sl.querySelector('[data-part="triage-caveat"]')?.textContent.includes('disjoint areas'));
-    sl.querySelector('[data-part="triage-toggle"]')!.click();
-    const slOpen = fakeHost.querySelector('[data-triage-id="fw-sl-boundary"]')!;
-    assert.equal(slOpen.querySelector('[data-part="triage-toggle"]')?.getAttribute('aria-expanded'), 'true');
-    const recSec = slOpen.querySelector('[data-part="triage-recommendation"]')!;
-    assert.ok(recSec?.textContent.includes('Proposed guard'));
-    assert.ok(!recSec.textContent.includes('Suggested fix'));
-    const downSec = slOpen.querySelector('[data-part="triage-downsides"]')!;
-    assert.ok(downSec?.textContent.includes('Downsides & trade-offs'));
-    assert.ok(downSec.textContent.includes('verifier merge friction'));
-    assert.ok(slOpen.textContent.includes('Target paths'));
-    assert.ok(slOpen.textContent.includes('bare binary_path bypasses identity probe'));
-    assert.equal(slOpen.textContent.includes('Audit key:'), false);
-    assert.equal(slOpen.textContent.includes('Sample reviews:'), false);
-    slOpen.querySelector('[data-part="triage-toggle"]')!.click();
-    const slClosed = fakeHost.querySelector('[data-triage-id="fw-sl-boundary"]')!;
-    assert.equal(slClosed.querySelector('[data-part="triage-details"]'), null);
-    assert.equal(slClosed.querySelector('[data-part="triage-toggle"]')?.getAttribute('aria-expanded'), 'false');
-    slClosed.querySelector('[data-part="triage-toggle"]')!.click();
-    const slReopen = fakeHost.querySelector('[data-triage-id="fw-sl-boundary"]')!;
-    assert.ok(slReopen.querySelector('[data-part="triage-details"]'));
-    assert.equal(slReopen.querySelector('[data-part="triage-toggle"]')?.getAttribute('aria-expanded'), 'true');
-
-    // Downsides-only untrusted card exposes toggle and escapes HTML + bidi.
-    const doCard = fakeHost.querySelector('[data-triage-id="fw-down-only"]')!;
-    const doToggle = doCard.querySelector('[data-part="triage-toggle"]');
-    assert.ok(doToggle, 'downsides alone must enable details toggle');
-    doToggle!.click();
-    const doOpen = fakeHost.querySelector('[data-triage-id="fw-down-only"]')!;
-    assert.ok(doOpen.querySelector('[data-part="triage-downsides"]')?.textContent.includes('<img src=x onerror=alert(1)> `raw`\\u{202E}'));
-    assert.equal(doOpen.querySelectorAll('img').length, 0);
-
-    // Health card keeps Suggested fix and omits Downsides when absent.
-    fakeHost.querySelector('[data-triage-id="fw-health-fix"]')!.querySelector('[data-part="triage-toggle"]')!.click();
-    const hfOpen = fakeHost.querySelector('[data-triage-id="fw-health-fix"]')!;
-    assert.ok(hfOpen.querySelector('[data-part="triage-recommendation"]')?.textContent.includes('Suggested fix'));
-    assert.equal(hfOpen.querySelector('[data-part="triage-downsides"]'), null);
-
-    // Search/filter matches downsides and finding detail.
-    const parsed = tasksMod.parseTasksListResponse({ ok: true, store_id: 'default', tasks: [], total: 0, triage_items: serverTriage })!;
-    const ny = tasksMod.buildNeedsYou([], { triageItems: parsed.triage_items });
-    assert.deepEqual(
-      tasksMod.filterNeedsYou(ny, { scope: '', status: '', filter: '', q: 'merge friction' }).triage.map((e) => e.key),
-      ['triage:fw-sl-boundary'],
-    );
-    assert.deepEqual(
-      tasksMod.filterNeedsYou(ny, { scope: '', status: '', filter: '', q: 'binary_path' }).triage.map((e) => e.key),
-      ['triage:fw-sl-boundary'],
-    );
-
-    handle.dispose();
-    ac.abort();
-  });
-
-  it('22. toggles Decide in place, scopes busy/loading per card & button, preserves drafts on error, and handles 409/store-switch', async () => {
-    const now = Date.now();
-    const jsonRes = (body: unknown, status = 200) =>
-      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-    const makeStalled = (id: string, stallKind: 'retry_capped' | 'conflict_peeled', version = 1) =>
-      mkTask({
-        id,
-        title: `Stalled ${id}`,
-        status: 'todo',
-        priority: 1,
-        version,
-        updated_at: now - 60_000,
-        attention_reason: 'stalled',
-        attention: {
-          reason: 'stalled',
-          ask: stallKind === 'retry_capped' ? 'retry-capped (2/2)' : 'peeled 2x · a.rs',
-          unblocks_count: 1,
-          since_ms: now - 60_000,
-          stall_kind: stallKind,
-          inline_actions: ['decide', 'defer'],
-        },
-      });
-    const tDec = mkTask({
-      id: 't-dec',
-      title: 'Decision task',
-      status: 'needs_decision',
-      priority: 1,
-      version: 2,
-      updated_at: now - 60_000,
-      attention_reason: 'decision',
-      attention: { reason: 'decision', ask: 'Pick one', unblocks_count: 0, since_ms: now - 60_000, inline_actions: ['decide', 'defer'] },
-    });
-    let serverTasks = [
-      makeStalled('t-cap-a', 'retry_capped', 1),
-      makeStalled('t-cap-b', 'retry_capped', 1),
-      makeStalled('t-peel', 'conflict_peeled', 1),
-      tDec,
-    ];
-    const secondaryTasks = [makeStalled('t-cap-a', 'retry_capped', 10)];
-    const proposals = [{
-      id: 'p-1', title: 'Group tasks', rule: 'area', score: 0.8, area: 'ui',
-      member_ids: ['t-cap-a'], members: [{ id: 't-cap-a', exists: true, title: 'Stalled t-cap-a', status: 'todo' }],
-      updated_at: now, node_version: 1,
-    }];
-    const triageItems = [{
-      id: 'tr-1', kind: 'health_finding', source: 'health:test', trusted: true, priority: 1,
-      title: 'Finding 1', ask: 'Check it', areas: ['ui'], updated_at: now,
-      action_path: '/api/flywheel/triage/tr-1',
-    }];
-    const inboxItems = [{
-      id: 'ib-1', kind: 'input_request', reason: 'decision', title: 'Inbox Q', ask: 'Answer?',
-      requester: 'agent:lead', since_ms: now, one_way: false, options: ['Yes'],
-    }];
-    const listPayload = (storeId: string) => ({
-      ok: true,
-      store_id: storeId,
-      tasks: storeId === 'secondary' ? secondaryTasks : serverTasks,
-      total: storeId === 'secondary' ? secondaryTasks.length : serverTasks.length,
-      next_cursor_ts: null,
-      next_cursor_id: null,
-      proposals: storeId === 'secondary' ? [] : proposals,
-      triage_items: storeId === 'secondary' ? [] : triageItems,
-      inbox_items: storeId === 'secondary' ? [] : inboxItems,
-      dag_epoch: 1,
-    });
-
-    const summary = tasksMod.parseTasksSummaryPayload({
-      ok: true, preset: 'in_progress', count: 1, default_tab: 'pipeline',
-      needs_you_counts: { total: 6, decision: 2, review: 0, triage: 2, stalled: 2 },
-    });
-    const pendingPatches: Array<{ url: string; body: Record<string, unknown>; resolve: (r: Response) => void }> = [];
-    const pendingGets: Array<{ url: string; signal?: AbortSignal; resolve: (r: Response) => void }> = [];
-    let holdGets = false;
-    let getCount = 0;
-    let abortedGets = 0;
-
-    const hostEl = currentFakeDoc.createElement('div');
-    currentFakeDoc.body.appendChild(hostEl);
-    const { ctx, ac, syncSig, dispatches } = makeCtx({ view: 'tasks', tab: 'pipeline', filter: 'needs_you' });
-    const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, {
-      getSummary: () => summary,
-      client: {
-        fetch(url, init) {
-          const u = String(url);
-          const method = (init?.method ?? 'GET').toUpperCase();
-          if (method === 'GET') {
-            const sid = u.includes('store_id=secondary') ? 'secondary' : 'default';
-            if (u.includes('/api/tasks/pipeline')) {
-              return Promise.resolve(jsonRes(mkPipelineResp({ store_id: sid })));
-            }
-            getCount += 1;
-            init?.signal?.addEventListener('abort', () => { abortedGets += 1; }, { once: true });
-            if (holdGets) {
-              return new Promise<Response>((resolve) => {
-                pendingGets.push({ url: u, ...(init?.signal ? { signal: init.signal } : {}), resolve });
-              });
-            }
-            return Promise.resolve(jsonRes(listPayload(sid)));
-          }
-          const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
-          return new Promise<Response>((resolve) => {
-            pendingPatches.push({ url: u, body, resolve });
-          });
-        },
-      },
-    });
-    await new Promise((r) => setTimeout(r, 35));
-
-    const contentEl = hostEl.querySelector('.imp-tasks-content')!;
-    let contentReplaces = 0;
-    const origReplace = contentEl.replaceChildren.bind(contentEl);
-    contentEl.replaceChildren = (...nodes: FakeElement[]) => {
-      contentReplaces += 1;
-      origReplace(...nodes);
-    };
-    const btnByText = (root: FakeElement, text: string) =>
-      root.querySelectorAll('imp-button').find((b) => b.textContent.trim() === text)!;
-    const isLoading = (b: FakeElement) => Boolean((b as unknown as { loading?: boolean }).loading);
-
-    const btnByAction = (root: FakeElement, action: string) =>
-      root.querySelectorAll('imp-button').find((b) => b.dataset['action'] === action)!;
-
-    // 1. Toggle inline Reply (data-action="decide") in place: 0 contentEl wipes, preserves card & sibling DOM identity, sets aria-expanded.
-    const cardA = hostEl.querySelector('[data-task-id="t-cap-a"]')!;
-    const cardB = hostEl.querySelector('[data-task-id="t-cap-b"]')!;
-    const decCard0 = hostEl.querySelector('[data-task-id="t-dec"]')!;
-    const triageCard = hostEl.querySelector('[data-triage-id="tr-1"]')!;
-    const propCard = hostEl.querySelector('[data-proposal-id="p-1"]')!;
-    const inboxCard = hostEl.querySelector('[data-inbox-id="ib-1"]')!;
-    const replyDec = btnByAction(decCard0, 'decide');
-    assert.equal(replyDec.getAttribute('aria-expanded'), 'false');
-    replyDec.click();
-    assert.equal(contentReplaces, 0, 'opening Reply panel must not wipe contentEl');
-    assert.equal(hostEl.querySelector('[data-task-id="t-dec"]'), decCard0);
-    assert.equal(hostEl.querySelector('[data-task-id="t-cap-a"]'), cardA);
-    assert.equal(hostEl.querySelector('[data-triage-id="tr-1"]'), triageCard);
-    assert.equal(hostEl.querySelector('[data-proposal-id="p-1"]'), propCard);
-    assert.equal(hostEl.querySelector('[data-inbox-id="ib-1"]'), inboxCard);
-    assert.equal(replyDec.getAttribute('aria-expanded'), 'true');
-    assert.ok(decCard0.querySelector('input'));
-
-    // Escape closes inline Reply panel in place with 0 contentEl wipes (focus trigger outside input).
-    replyDec.focus();
-    currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-    assert.equal(contentReplaces, 0, 'Escape closing Reply panel must not wipe contentEl');
-    assert.equal(replyDec.getAttribute('aria-expanded'), 'false');
-    assert.equal(decCard0.querySelector('input'), null);
-
-    // 2. Click 1-tap Retry on card A: dismisses from Needs You at 0ms, sibling cards stay intact & enabled.
-    const retryA = btnByAction(cardA, 'retry');
-    retryA.click();
-    assert.equal(pendingPatches.length, 1);
-    assert.equal(
-      hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-cap-a"]'),
-      null,
-      'retry_capped task leaves Needs You synchronously at 0ms before PATCH settles',
-    );
-    assert.equal(hostEl.querySelector('[data-task-id="t-cap-b"]'), cardB, 'sibling card DOM preserved');
-    for (const other of [cardB, triageCard, propCard, inboxCard, decCard0]) {
-      for (const b of other.querySelectorAll('imp-button')) {
-        assert.equal(Boolean(b.disabled), false, `sibling button ${b.textContent} must stay enabled`);
-        assert.equal(isLoading(b), false, `sibling button ${b.textContent} must not show loading`);
-      }
-    }
-
-    // Clicking the options row (e.g. pointer-events:none click-through on disabled button) must not open drawer.
-    const navsBefore = dispatches.length;
-    cardB.querySelector('.imp-tasks-options-row')!.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true }));
-    assert.equal(dispatches.length, navsBefore, 'action row click must not open task drawer');
-
-    // Mid-flight SSE refresh with changed unrelated task keeps A hidden and all siblings enabled.
-    serverTasks = serverTasks.map((t) => (t.id === 't-dec' ? { ...t, updated_at: now - 1_000 } : t));
-    await board.refresh();
-    assert.equal(
-      hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-cap-a"]'),
-      null,
-      'mid-flight refresh must not resurrect pending retried task',
-    );
-    assert.equal(Boolean(btnByAction(hostEl.querySelector('[data-task-id="t-cap-b"]')!, 'retry').disabled), false);
-    assert.equal(Boolean(btnByText(hostEl.querySelector('[data-triage-id="tr-1"]')!, 'Accept').disabled), false);
-
-    // 3. Concurrent Retry on card B while A is still in flight + stale in-flight GET must not resurrect B.
-    holdGets = true;
-    void board.refresh(); // starts stale GET #1 before B resolves
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(pendingGets.length, 1);
-    const staleSnapshot = listPayload('default');
-
-    const cardBCur = hostEl.querySelector('[data-task-id="t-cap-b"]')!;
-    btnByAction(cardBCur, 'retry').click();
-    assert.equal(pendingPatches.length, 2, 'card B mutates concurrently while card A is in flight');
-    const patchB = pendingPatches.find((p) => p.url.includes('/t-cap-b'))!;
-    assert.deepEqual(
-      {
-        status: patchB.body['status'],
-        parked_reason: patchB.body['parked_reason'],
-        remove_tags: patchB.body['remove_tags'],
-        comment: patchB.body['comment'],
-      },
-      {
-        status: 'todo',
-        parked_reason: '',
-        remove_tags: ['parked', 'circuit-open'],
-        comment: 'Retry requested',
-      },
-      'UI Retry must clear both parked and circuit-open tags plus parked_reason',
-    );
-    const offlineMod = await import('../tasks_offline.ts');
-    let capturedOps: readonly unknown[] = [];
-    await offlineMod.enqueueTaskUpdate(
-      {
-        sync: { value: 'offline' },
-        outbox: { value: [] },
-        enqueue: async (req: { ops: readonly unknown[] }) => {
-          capturedOps = req.ops;
-          return { ...req, id: 'ob-1', created_at: 1, attempts: 0, status: 'pending' };
-        },
-      } as unknown as Parameters<typeof offlineMod.enqueueTaskUpdate>[0],
-      't-cap-b',
-      offlineMod.buildTaskRetryUpdate(),
-    );
-    const retryPatch = (capturedOps[0] as { PatchNode: { patch: Record<string, unknown> } }).PatchNode.patch;
-    assert.equal(retryPatch['parked'], null);
-    assert.equal(retryPatch['parked_stage'], null);
-    assert.equal(retryPatch['parked_reason'], null);
-    assert.equal(retryPatch['circuit_open'], null);
-    assert.equal(retryPatch['blocked_kind'], null);
-    patchB.resolve(jsonRes({ ok: true, store_id: 'default', node_version: 2 }));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(
-      hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-cap-b"]'),
-      null,
-      'retry_capped task leaves Needs You immediately on 200 before reload finishes',
-    );
-    // Resolve stale GET #1: B must stay out of Needs You; fresh post-mutation GET reconciles.
-    while (pendingGets.length > 1) {
-      pendingGets.shift()!.resolve(jsonRes(staleSnapshot));
-    }
-    if (pendingGets.length === 1) {
-      pendingGets.shift()!.resolve(jsonRes(staleSnapshot));
-    }
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(
-      hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-cap-b"]'),
-      null,
-      'stale pre-mutation GET must not resurrect locally retried task',
-    );
-    serverTasks = serverTasks.map((t) =>
-      t.id === 't-cap-b' ? { ...t, version: 2, attention: null, attention_reason: null } : t,
-    );
-    while (pendingGets.length > 0) {
-      pendingGets.shift()!.resolve(jsonRes(listPayload('default')));
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    holdGets = false;
-
-    // 4. Card A fails with 409: re-enables immediately and triggers reload.
-    const getsBefore409 = getCount;
-    const patchA = pendingPatches.find((p) => p.url.includes('/t-cap-a'))!;
-    patchA.resolve(jsonRes({ ok: false, error: 'version conflict' }, 409));
-    await new Promise((r) => setTimeout(r, 15));
-    const cardA409 = hostEl.querySelector('[data-task-id="t-cap-a"]')!;
-    assert.equal(isLoading(btnByAction(cardA409, 'retry')), false);
-    assert.equal(Boolean(btnByAction(cardA409, 'defer').disabled), false);
-    assert.equal(Boolean(btnByAction(cardA409, 'park').disabled), false);
-    assert.ok(getCount > getsBefore409, '409 triggers reload');
-
-    // 5. Inline reply dismisses at 0ms; draft stays intact and panel re-opens on 500 rollback.
-    const decCard = hostEl.querySelector('[data-task-id="t-dec"]')!;
-    btnByAction(decCard, 'decide').click();
-    const inp = decCard.querySelector('input')!;
-    inp.value = 'Keep my draft';
-    inp.dispatchEvent(new FakeEvent('input', { bubbles: true }));
-    btnByText(decCard, 'Send').click();
-    const patchDec = pendingPatches.at(-1)!;
-    assert.equal(
-      hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-dec"]'),
-      null,
-      'decision reply dismisses card synchronously at 0ms',
-    );
-    patchDec.resolve(jsonRes({ ok: false, error: 'server boom' }, 500));
-    await new Promise((r) => setTimeout(r, 15));
-    const inpAfter = hostEl.querySelector('[data-task-id="t-dec"]')!.querySelector('input')!;
-    assert.ok(inpAfter, 'reply form stays open on 500');
-    assert.equal(inpAfter.value, 'Keep my draft');
-    assert.equal(Boolean(inpAfter.disabled), false);
-    assert.equal(isLoading(btnByText(hostEl.querySelector('[data-task-id="t-dec"]')!, 'Send')), false);
-
-    // 6. conflict_peeled stays visible with scoped in-place loading (0 contentEl wipe); single GET after mutation.
-    holdGets = true;
-    const getsBeforePeel = getCount;
-    const abortsBeforePeel = abortedGets;
-    const replacesBeforePeel = contentReplaces;
-    const peelCard = hostEl.querySelector('[data-task-id="t-peel"]')!;
-    const retryPeel = btnByAction(peelCard, 'retry');
-    retryPeel.click();
-    assert.equal(contentReplaces, replacesBeforePeel, 'in-place conflict_peeled Retry must not wipe contentEl');
-    assert.equal(isLoading(retryPeel), true, 'clicked Retry shows loading immediately');
-    assert.equal(Boolean(retryPeel.disabled), false, 'loading button stays loading (not disabled-dimmed)');
-    assert.equal(Boolean(btnByAction(peelCard, 'defer').disabled), true);
-    assert.equal(Boolean(btnByAction(peelCard, 'park').disabled), true);
-    assert.equal(Boolean(btnByAction(peelCard, 'inspect').disabled), false, 'Details stays clickable');
-    pendingPatches.at(-1)!.resolve(jsonRes({ ok: true, store_id: 'default', node_version: 2 }));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.ok(
-      hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-peel"]'),
-      'conflict_peeled stays visible until server reload reconciles',
-    );
-    assert.equal(getCount - getsBeforePeel, 1, 'mutation triggers exactly 1 GET (no epoch double-fetch)');
-    assert.equal(abortedGets - abortsBeforePeel, 0, 'mutation reload must not self-cancel');
-    pendingGets.shift()!.resolve(jsonRes(listPayload('default')));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(getCount - getsBeforePeel, 1, 'no redundant trailing GET from self-bumped epoch');
-    holdGets = false;
-
-    // 7. Store switch while PATCH on default is in flight: stale 200 cannot touch secondary or its overlay/token.
-    btnByAction(hostEl.querySelector('[data-task-id="t-cap-a"]')!, 'retry').click();
-    const staleDefaultPatch = pendingPatches.at(-1)!;
-    syncSig.value = { ...syncSig.peek(), storeId: 'secondary', lastSeq: 0 };
-    await new Promise((r) => setTimeout(r, 20));
-    const secCard = hostEl.querySelector('[data-task-id="t-cap-a"]')!;
-    assert.equal(isLoading(btnByAction(secCard, 'retry')), false, 'secondary card starts clean');
-    assert.equal(Boolean(btnByAction(secCard, 'defer').disabled), false, 'secondary card starts unlocked');
-    staleDefaultPatch.resolve(jsonRes({ ok: true, store_id: 'default', node_version: 2 }));
-    await new Promise((r) => setTimeout(r, 15));
-    const secCardStill = hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-cap-a"]')!;
-    assert.ok(secCardStill, 'stale default PATCH must not dismiss secondary task');
-    btnByAction(secCardStill, 'retry').click();
-    const secPatch = pendingPatches.at(-1)!;
-    assert.equal(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-cap-a"]') ?? null, null);
-    secPatch.resolve(jsonRes({ ok: true, store_id: 'secondary', node_version: 11 }));
-    await new Promise((r) => setTimeout(r, 15));
-
-    // 8. CSS tap-highlight & fine-pointer hover guard.
-    const css = readFileSync(resolve(TASKS_UI, 'tasks.css'), 'utf8');
-    assert.match(css, /-webkit-tap-highlight-color:\s*transparent;/);
-    assert.match(css, /@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.imp-tasks-card:hover\s*\{/);
-
-    board.dispose();
-    ac.abort();
-    hostEl.remove();
   });
 
   it('23. coalesces board SSE reloads without abort-starvation and skips actor-heartbeat overlay churn', async () => {
@@ -5034,35 +4062,16 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       },
     };
 
-    // Board: Pipeline -> Needs You -> Decision card shows Why blocked + Recommendation (no duplicate
-    // question row when identical) and highlights the matched option while keeping exact button text.
+    // Board: pure Pipeline omits inline decision packets even with filter=needs_you.
     const boardEl = document.createElement('div') as unknown as FakeElement;
     const bCtx = makeCtx({ view: 'tasks', tab: 'pipeline', filter: 'needs_you' });
     const board = tasksMod.mountTasksBoard(boardEl as unknown as HTMLElement, bCtx.ctx, { client });
     await new Promise((r) => setTimeout(r, 35));
-    const bPkt = boardEl.querySelector('[data-part="decision-packet"]')!;
-    assert.ok(bPkt, 'board renders structured 3-part decision packet');
-    assert.ok(bPkt.querySelector('[data-part="decision-why-blocked"]')?.textContent.includes('Schema change affects rollback.'));
-    assert.equal(bPkt.querySelector('[data-part="decision-question"]'), null, 'identical question not duplicated');
-    assert.ok(bPkt.querySelector('[data-part="decision-recommendation"]')?.textContent.includes('Adopt v2'));
-    const bOpt0 = boardEl.querySelector('[data-action="option:0"]')!;
-    const bOpt1 = boardEl.querySelector('[data-action="option:1"]')!;
-    const btnVariant = (el: FakeElement | undefined): string | null =>
-      (el as unknown as { variant?: string } | undefined)?.variant ?? el?.getAttribute('variant') ?? null;
-    assert.equal(bOpt0.textContent, 'Keep v1');
-    assert.equal(btnVariant(bOpt0), 'secondary');
-    assert.equal(bOpt0.dataset['recommended'], undefined);
-    assert.equal(bOpt1.textContent, 'Adopt v2');
-    assert.equal(btnVariant(bOpt1), 'primary');
-    assert.equal(bOpt1.dataset['recommended'], 'true');
-    bOpt1.click();
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(posts[0]?.url, '/api/tasks/t-3p/decide');
-    assert.equal(posts[0]?.body['action'], 'resolve');
-    assert.equal(posts[0]?.body['decision_id'], 'dec-3p');
-    assert.equal(posts[0]?.body['answer'], 'Adopt v2');
+    assert.equal(boardEl.querySelector('[data-part="decision-packet"]'), null, 'Pipeline omits inline decision packet');
     board.dispose();
     bCtx.ac.abort();
+    const btnVariant = (el: FakeElement | undefined): string | null =>
+      (el as unknown as { variant?: string } | undefined)?.variant ?? el?.getAttribute('variant') ?? null;
 
     // Detail: embedded 3-part packet, decider metadata, recommended option, and free-form reply resolve.
     const detEl = currentFakeDoc.createElement('div');
@@ -5083,8 +4092,8 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     decInput.value = 'Adopt v2 after snapshot';
     decInput.parentNode!.requestSubmit();
     await new Promise((r) => setTimeout(r, 25));
-    assert.equal(posts[1]?.url, '/api/tasks/t-3p/decide');
-    assert.equal(posts[1]?.body['answer'], 'Adopt v2 after snapshot');
+    assert.equal(posts[0]?.url, '/api/tasks/t-3p/decide');
+    assert.equal(posts[0]?.body['answer'], 'Adopt v2 after snapshot');
     assert.equal(detEl.querySelector('[data-part="decision-reply"]')?.value, '');
     det.dispose();
     detEl.remove();
@@ -6177,399 +5186,6 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     }
   });
 
-  it('dismisses triage, triage-task, proposal, and deferred cards at 0ms with in-place toast morphing, stale-GET fencing, rollback, undo, offline, and store-switch safety', async () => {
-    const toastMod = await import('@imp/components/toast');
-    toastMod.clearToasts(currentFakeDoc as unknown as Document);
-    const activeToasts = () =>
-      (currentFakeDoc.querySelectorAll('imp-toast') as unknown as Array<import('@imp/components/toast').ImpToast>)
-        .filter((t) => !t.dismissed);
-    const now = Date.now();
-    const jsonRes = (body: unknown, status = 200) =>
-      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-
-    const mkTriage = (id: string, title: string, rev: string, prio = 1) => ({
-      id,
-      kind: 'shift_left_ratchet',
-      source: 'shift_left',
-      trusted: true,
-      priority: prio,
-      title,
-      ask: `Review ${title}`,
-      areas: ['ui'],
-      updated_at: now - 30_000,
-      expected_revision: rev,
-      action_path: `/api/flywheel/triage/${encodeURIComponent(id)}`,
-      context: { headline: title, detail: `Detail for ${title}` },
-    });
-    const mkTriageTask = (id: string, title: string, version = 3) =>
-      mkTask({
-        id,
-        title,
-        status: 'todo',
-        priority: 1,
-        version,
-        updated_at: now - 20_000,
-        tags: ['triage', 'waiting:human:alice'],
-        waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: now - 20_000 }],
-        attention_reason: 'triage',
-        attention: { reason: 'triage', ask: `Triage ${title}`, unblocks_count: 0, since_ms: now - 20_000, inline_actions: ['accept', 'reject', 'defer'] },
-      });
-
-    let serverTriage = [
-      mkTriage('flywheel_binding:a', 'Add safety guard', 'rev-a1', 1),
-      mkTriage('flywheel_binding:b', 'Fix flaky timer', 'rev-b1', 1),
-      mkTriage('flywheel_binding:c', 'Already gone item', 'rev-c1', 2),
-    ];
-    let serverTasks = [
-      mkTriageTask('t-tri-1', 'Triage task one', 3),
-      mkTriageTask('t-tri-2', 'Triage task two', 4),
-    ];
-    let serverProposals = [
-      {
-        id: 'prop-opt-1', title: 'Group UI fixes', rule: 'area', score: 0.9, area: 'ui',
-        member_ids: ['t-tri-1'], members: [{ id: 't-tri-1', exists: true, title: 'Triage task one', status: 'todo' }],
-        updated_at: now - 10_000, node_version: 2,
-      },
-      {
-        id: 'prop-opt-2', title: 'Group offline fixes', rule: 'area', score: 0.8, area: 'ui',
-        member_ids: ['t-tri-2'], members: [{ id: 't-tri-2', exists: true, title: 'Triage task two', status: 'todo' }],
-        updated_at: now - 5_000, node_version: 1,
-      },
-    ];
-    const secondaryTriage = [mkTriage('flywheel_binding:a', 'Secondary binding A', 'rev-sec-1', 1)];
-    const payloadFor = (sid: string) => ({
-      ok: true,
-      store_id: sid,
-      tasks: sid === 'secondary' ? [] : serverTasks,
-      total: sid === 'secondary' ? 0 : serverTasks.length,
-      next_cursor_ts: null,
-      next_cursor_id: null,
-      proposals: sid === 'secondary' ? [] : serverProposals,
-      triage_items: sid === 'secondary' ? secondaryTriage : serverTriage,
-      default_defer_ms: 14_400_000,
-      dag_epoch: 1,
-    });
-
-    const pendingWrites: Array<{ method: string; url: string; body: Record<string, unknown>; resolve: (r: Response) => void }> = [];
-    const pendingGets: Array<{ url: string; resolve: (r: Response) => void }> = [];
-    let holdGets = false;
-    const summary = tasksMod.parseTasksSummaryPayload({
-      ok: true, preset: 'in_progress', count: 0, default_tab: 'pipeline',
-      needs_you_counts: { total: 7, decision: 0, review: 0, triage: 7, stalled: 0 },
-    });
-    const outboxSig = reactive.signal<readonly import('@imp/core/state').OutboxEntry[]>([]);
-    const { ctx, ac, syncSig } = makeCtx({ view: 'tasks', tab: 'pipeline', filter: 'needs_you' });
-    syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
-    const obExecutors = new Map<string, import('@imp/core/state').OutboxActionExecutor>();
-    const obDrain = (entry: import('@imp/core/state').OutboxEntry): void => {
-      const fn = entry.action ? obExecutors.get(entry.action.kind) : undefined;
-      if (!fn || syncSig.peek().phase !== 'live') return;
-      const inflight = { ...entry, status: 'inflight' as const, attempts: entry.attempts + 1 };
-      outboxSig.value = outboxSig.peek().map((e) => (e.clientOpId === entry.clientOpId ? inflight : e));
-      void fn(inflight, {
-        storeId: syncSig.peek().storeId,
-        signal: ac.signal,
-        getBlob: async () => null,
-        resolveId: (id: string) => id,
-      }).then((res) => {
-        if (ac.signal.aborted) return;
-        if (res.ok) {
-          outboxSig.value = outboxSig.peek().filter((e) => e.clientOpId !== entry.clientOpId);
-        } else if (res.kind === 'backend' || res.kind === 'network') {
-          outboxSig.value = outboxSig.peek().map((e) => e.clientOpId === entry.clientOpId
-            ? { ...inflight, status: 'queued' as const, needsProbe: true, error: { kind: 'backend' as const, message: res.message } }
-            : e);
-        } else {
-          outboxSig.value = outboxSig.peek().map((e) => e.clientOpId === entry.clientOpId
-            ? { ...inflight, status: res.kind === 'precondition' ? 'conflict' as const : 'failed' as const, error: { kind: res.kind === 'precondition' ? 'precondition' as const : 'validation' as const, message: res.message } }
-            : e);
-        }
-      });
-    };
-    const stateWithOutbox = {
-      ...ctx.state,
-      outbox: outboxSig,
-      enqueue: async (tx: { clientOpId?: string; action?: { kind: string; payload: Record<string, unknown> }; ops?: readonly unknown[]; dependsOn?: readonly string[] }) => {
-        const entry = {
-          clientOpId: tx.clientOpId ?? 'ob-prop-1',
-          createdAt: Date.now(),
-          status: 'queued',
-          attempts: 0,
-          dependsOn: tx.dependsOn ?? [],
-          ops: tx.ops ?? [],
-          ...(tx.action ? { action: tx.action } : {}),
-        } as unknown as import('@imp/core/state').OutboxEntry;
-        outboxSig.value = [...outboxSig.peek(), entry];
-        queueMicrotask(() => obDrain(entry));
-        return entry;
-      },
-      registerActionExecutor: (kind: string, fn: import('@imp/core/state').OutboxActionExecutor) => {
-        obExecutors.set(kind, fn);
-        return () => { if (obExecutors.get(kind) === fn) obExecutors.delete(kind); };
-      },
-    };
-    const client = {
-      fetch(url: string, init?: RequestInit) {
-        const u = String(url);
-        const method = (init?.method ?? 'GET').toUpperCase();
-        if (method === 'GET') {
-          const sid = u.includes('store_id=secondary') ? 'secondary' : 'default';
-          if (u.includes('/api/tasks/pipeline')) {
-            return Promise.resolve(jsonRes(mkPipelineResp({ store_id: sid })));
-          }
-          if (holdGets) return new Promise<Response>((resolve) => pendingGets.push({ url: u, resolve }));
-          return Promise.resolve(jsonRes(payloadFor(sid)));
-        }
-        const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
-        return new Promise<Response>((resolve) => pendingWrites.push({ method, url: u, body, resolve }));
-      },
-    };
-
-    const hostEl = currentFakeDoc.createElement('div');
-    currentFakeDoc.body.appendChild(hostEl);
-    tasksMod.registerTaskOutboxExecutors({
-      state: stateWithOutbox as unknown as import('../tasks_offline.ts').TasksOutboxState,
-      client,
-      signal: ac.signal,
-    });
-    const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, {
-      client,
-      state: stateWithOutbox as unknown as import('../tasks_offline.ts').TasksOutboxState,
-      getSummary: () => summary,
-      getViewerUserName: () => 'alice',
-    });
-    await new Promise((r) => setTimeout(r, 25));
-
-    const triageBucket = () => hostEl.querySelector('[data-bucket="triage"]');
-    const peerCount = () => triageBucket()?.querySelector('[data-part="peer-triage-toggle"]')?.querySelector('imp-badge')?.textContent ?? '0';
-    const mainCount = () => triageBucket()?.querySelector('.imp-tasks-bucket-head')?.querySelector('imp-badge')?.textContent ?? '0';
-    const triageCard = (id: string) => hostEl.querySelector(`[data-triage-id="${id}"]`);
-    const nyTaskCard = (id: string) => hostEl.querySelector('[data-part="needs-you"]')?.querySelector(`[data-task-id="${id}"]`) ?? null;
-    const propCard = (id: string) => hostEl.querySelector(`[data-proposal-id="${id}"]`);
-    const offlineMod = await import('../tasks_offline.ts');
-    assert.equal(mainCount(), '4');
-    assert.equal(peerCount(), '3');
-
-    // 1. Focus handoff + 0ms Accept on triage card A + working toast; stale GET cannot resurrect; 200 morphs same toast with Undo.
-    const cardA = triageCard('flywheel_binding:a')!;
-    const navBefore = hostEl.querySelectorAll('[data-nav-key]').map((el) => el.dataset['navKey']);
-    const idxA = navBefore.indexOf('triage:flywheel_binding:a');
-    const expectedNextKey = navBefore[idxA + 1] ?? navBefore[idxA - 1];
-    const acceptA = cardA.querySelector('[data-action="accept"]')!;
-    acceptA.focus();
-    acceptA.click();
-    assert.equal(Boolean(triageCard('flywheel_binding:a')), false, 'triage card disappears at 0ms');
-    assert.equal(peerCount(), '2', 'peer triage count decrements at 0ms');
-    assert.equal(currentFakeDoc.activeElement?.dataset['navKey'], expectedNextKey, 'focus hands off to adjacent row');
-    const toastA = activeToasts().at(-1);
-    assert.ok(toastA, 'working toast cued synchronously at 0ms');
-    assert.equal(toastA.tone, 'info');
-    assert.equal(toastA.duration, 0);
-    assert.match(toastA.message, /Accepting/i);
-    assert.equal(pendingWrites.length, 1);
-
-    // Concurrent Accept on expanded triage card B gets its own non-clobbered toast; mid-flight refresh updates B's title without resurrecting A or B.
-    triageCard('flywheel_binding:b')!.querySelector('[data-part="triage-toggle"]')!.click();
-    assert.ok(triageCard('flywheel_binding:b')!.querySelector('[data-part="triage-details"]'));
-    triageCard('flywheel_binding:b')!.querySelector('[data-action="accept"]')!.click();
-    assert.equal(Boolean(triageCard('flywheel_binding:b')), false, 'triage card B disappears at 0ms');
-    assert.equal(peerCount(), '1');
-    const toastB = activeToasts().at(-1)!;
-    assert.equal(toastB !== toastA, true, 'distinct sibling accepts do not share one toast');
-
-    serverTriage = serverTriage.map((it) =>
-      it.id === 'flywheel_binding:b'
-        ? { ...it, title: 'Fix flaky timer (SSE v2)', context: { headline: 'Fix flaky timer (SSE v2)', detail: 'Updated detail' } }
-        : it,
-    );
-    await board.refresh();
-    assert.equal(Boolean(triageCard('flywheel_binding:a')), false, 'mid-flight GET keeps A hidden');
-    assert.equal(Boolean(triageCard('flywheel_binding:b')), false, 'mid-flight GET keeps B hidden');
-
-    // Start a stale GET before A resolves 200; A stays hidden across stale GET and morphs toastA in place with Undo.
-    holdGets = true;
-    void board.refresh();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.ok(pendingGets.length >= 1);
-    const staleSnap = payloadFor('default');
-    pendingWrites.find((w) => w.url.includes('flywheel_binding%3Aa'))!.resolve(jsonRes({
-      ok: true,
-      receipt: {
-        door: 'two_way',
-        undo: {
-          action: 'reopen',
-          label: 'Undo triage',
-          endpoint: '/api/flywheel/triage/flywheel_binding:a',
-          payload: { action: 'reopen', expected_revision: 'rev-a1' },
-        },
-      },
-    }));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(toastA.message, 'Accepted \u2014 task queued');
-    assert.equal(toastA.tone, 'ok');
-    assert.ok(toastA.duration > 0, 'settled toast arms auto-dismiss timer');
-    assert.equal(toastA.undo, true, 'two-way receipt attaches Undo');
-    assert.equal(toastB.tone, 'info', 'sibling toast B remains working');
-    pendingGets.shift()!.resolve(jsonRes(staleSnap));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(Boolean(triageCard('flywheel_binding:a')), false, 'stale pre-200 GET must not resurrect A');
-    serverTriage = serverTriage.filter((it) => it.id !== 'flywheel_binding:a');
-    while (pendingGets.length > 0) {
-      pendingGets.shift()!.resolve(jsonRes(payloadFor('default')));
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    holdGets = false;
-
-    // 2. B fails with 500: restores from latest SSE snapshot, preserves expanded state, morphs toastB to danger with Retry.
-    pendingWrites.find((w) => w.url.includes('flywheel_binding%3Ab'))!.resolve(jsonRes({ ok: false, error: 'rpc timeout' }, 500));
-    await new Promise((r) => setTimeout(r, 15));
-    const restoredB = triageCard('flywheel_binding:b')!;
-    assert.ok(restoredB, '500 restores triage card B');
-    assert.equal(restoredB.querySelector('[data-part="triage-headline"]')?.textContent, 'Fix flaky timer (SSE v2)');
-    assert.ok(restoredB.querySelector('[data-part="triage-details"]'), '500 preserves expanded state');
-    assert.equal(toastB.tone, 'danger');
-    assert.equal(toastB.action, 'Retry');
-
-    // Undo on A posts reopen to the encoded actionPath and restores A.
-    const writesBeforeUndo = pendingWrites.length;
-    assert.equal(toastA.triggerUndo(), true);
-    assert.equal(pendingWrites.length, writesBeforeUndo + 1);
-    const undoWrite = pendingWrites.at(-1)!;
-    assert.equal(undoWrite.url, '/api/flywheel/triage/flywheel_binding%3Aa');
-    assert.equal(undoWrite.body['action'], 'reopen');
-    assert.equal(undoWrite.body['expected_revision'], 'rev-a1');
-    serverTriage = [mkTriage('flywheel_binding:a', 'Add safety guard', 'rev-a1', 1), ...serverTriage];
-    undoWrite.resolve(jsonRes({ ok: true }));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.ok(triageCard('flywheel_binding:a'));
-
-    // 3. C returns 404: stays hidden and reloads cleanly without flashing back.
-    triageCard('flywheel_binding:c')!.querySelector('[data-action="reject"]')!.click();
-    assert.equal(Boolean(triageCard('flywheel_binding:c')), false, 'triage card C disappears at 0ms');
-    serverTriage = serverTriage.filter((it) => it.id !== 'flywheel_binding:c');
-    pendingWrites.find((w) => w.url.includes('flywheel_binding%3Ac'))!.resolve(jsonRes({ ok: false, error: 'not found' }, 404));
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(Boolean(triageCard('flywheel_binding:c')), false, '404 keeps triage card C hidden');
-
-    // 4. Triage-task Accept dismisses at 0ms, does NOT poison detail seed/LRU version on 500, and restores with version 3.
-    const scopeAlice = offlineMod.resolveTasksCacheScope({ storeId: 'default', viewer: 'alice' });
-    offlineMod.putTaskDetailLru(client, scopeAlice, offlineMod.buildTaskDetailSeed(serverTasks[0]!, undefined, 'default'));
-    nyTaskCard('t-tri-1')!.querySelector('[data-action="accept"]')!.click();
-    assert.equal(Boolean(nyTaskCard('t-tri-1')), false, 'triage task leaves Needs You at 0ms');
-    const triTaskToast = activeToasts().at(-1)!;
-    assert.equal(triTaskToast.tone, 'info');
-    pendingWrites.find((w) => w.url.endsWith('/api/tasks/t-tri-1'))!.resolve(jsonRes({ ok: false, error: 'db busy' }, 500));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.ok(nyTaskCard('t-tri-1'), '500 restores triage task');
-    assert.equal(triTaskToast.tone, 'danger');
-    assert.equal(
-      offlineMod.resolveInitialTaskDetail(client, scopeAlice, 't-tri-1', null)?.detail.task.version,
-      3,
-      'failed optimistic task patch must not advance L1 detail version',
-    );
-    // Retry Accept succeeds and uses expected_version 3.
-    nyTaskCard('t-tri-1')!.querySelector('[data-action="accept"]')!.click();
-    const triTaskRetry = pendingWrites.at(-1)!;
-    assert.equal(triTaskRetry.body['expected_version'], 3);
-    serverTasks = serverTasks.map((t) =>
-      t.id === 't-tri-1' ? { ...t, version: 4, tags: [], waiting_on: [], attention: null, attention_reason: null } : t,
-    );
-    triTaskRetry.resolve(jsonRes({ ok: true, node_version: 4 }));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(Boolean(nyTaskCard('t-tri-1')), false, 'triage task stays gone after 200');
-
-    // 5. Outbox-first (SP-1): task Defer dismisses at 0ms and parks Queued on retryable 500 (restoring on non-retryable 400);
-    //    proposal Accept restores on 403 with Needs review; proposal Defer parks Queued on 500 and restores on 400.
-    nyTaskCard('t-tri-2')!.querySelector('[data-action="defer"]')!.click();
-    assert.equal(Boolean(nyTaskCard('t-tri-2')), false, 'deferred task leaves Needs You at 0ms');
-    const deferToast = activeToasts().at(-1)!;
-    assert.equal(deferToast.tone, 'info');
-    await Promise.resolve();
-    pendingWrites.find((w) => w.url.endsWith('/api/tasks/t-tri-2'))!.resolve(jsonRes({ ok: false, error: 'defer failed' }, 500));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(Boolean(nyTaskCard('t-tri-2')), false, 'retryable 500 keeps deferred task queued in outbox');
-    assert.match(deferToast.message, /\(queued\)$/);
-    const deferOp = outboxSig.peek().find((e) => e.action?.payload['id'] === 't-tri-2')!;
-    assert.equal(deferOp.status, 'queued');
-    assert.equal(deferOp.needsProbe, true);
-    obDrain(deferOp);
-    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'bad defer' }, 400));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.ok(nyTaskCard('t-tri-2'), 'non-retryable 400 restores deferred task');
-    assert.equal(nyTaskCard('t-tri-2')!.querySelector('[data-part="outbox-badge"]')?.textContent, 'Needs review');
-    outboxSig.value = outboxSig.peek().filter((e) => e.clientOpId !== deferOp.clientOpId);
-
-    propCard('prop-opt-1')!.querySelector('[data-action="accept"]')!.click();
-    assert.equal(Boolean(propCard('prop-opt-1')), false, 'proposal leaves Needs You at 0ms');
-    const propToast = activeToasts().at(-1)!;
-    assert.equal(propToast.tone, 'info');
-    await Promise.resolve();
-    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'forbidden' }, 403));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.ok(propCard('prop-opt-1'), '403 restores proposal');
-    assert.equal(propCard('prop-opt-1')!.querySelector('[data-part="outbox-badge"]')?.textContent, 'Needs review');
-    assert.equal(propToast.tone, 'danger');
-    outboxSig.value = outboxSig.peek().filter((e) => e.action?.payload['id'] !== 'prop-opt-1');
-
-    propCard('prop-opt-1')!.querySelector('[data-action="defer"]')!.click();
-    assert.equal(Boolean(propCard('prop-opt-1')), false, 'deferred proposal leaves Needs You at 0ms');
-    const propDeferToast = activeToasts().at(-1)!;
-    await Promise.resolve();
-    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'boom' }, 500));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(Boolean(propCard('prop-opt-1')), false, 'retryable 500 keeps deferred proposal queued');
-    assert.equal(propDeferToast.message, 'Proposal deferred (queued)');
-    const propDeferOp = outboxSig.peek().find((e) => e.action?.payload['id'] === 'prop-opt-1')!;
-    obDrain(propDeferOp);
-    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'bad defer' }, 400));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.ok(propCard('prop-opt-1'), 'non-retryable 400 restores deferred proposal');
-    outboxSig.value = outboxSig.peek().filter((e) => e.clientOpId !== propDeferOp.clientOpId);
-
-    // 6. Offline: triage item stays put with warn toast (0 POSTs); proposal Accept queues via outbox with "(queued)" toast.
-    syncSig.value = { ...syncSig.peek(), phase: 'offline' };
-    await new Promise((r) => setTimeout(r, 15));
-    const writesBeforeOffline = pendingWrites.length;
-    triageCard('flywheel_binding:b')!.querySelector('[data-action="accept"]')!.click();
-    assert.ok(triageCard('flywheel_binding:b'), 'offline triage does not flash away');
-    assert.equal(pendingWrites.length, writesBeforeOffline);
-    assert.equal(activeToasts().at(-1)?.tone, 'warn');
-
-    propCard('prop-opt-2')!.querySelector('[data-action="accept"]')!.click();
-    assert.equal(Boolean(propCard('prop-opt-2')), false, 'offline proposal hides at 0ms');
-    const offPropToast = activeToasts().at(-1)!;
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(offPropToast.message, 'Proposal accepted (queued)');
-    assert.equal(Boolean(propCard('prop-opt-2')), false, 'outbox overlay keeps queued proposal hidden');
-
-    // 7. Store switch clears working toast & isolates stale in-flight triage completion; 401 dismisses working toast.
-    syncSig.value = { ...syncSig.peek(), phase: 'live', lastSeq: 2 };
-    await new Promise((r) => setTimeout(r, 20));
-    triageCard('flywheel_binding:a')!.querySelector('[data-action="accept"]')!.click();
-    const staleWrite = pendingWrites.at(-1)!;
-    const staleToast = activeToasts().at(-1)!;
-    assert.equal(staleToast.duration, 0);
-    syncSig.value = { ...syncSig.peek(), storeId: 'secondary', lastSeq: 0 };
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(staleToast.dismissed, true, 'store switch dismisses persistent working toast');
-    assert.ok(triageCard('flywheel_binding:a'), 'secondary binding starts visible');
-    staleWrite.resolve(jsonRes({ ok: true }));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.ok(triageCard('flywheel_binding:a'), 'stale default 200 must not hide secondary binding');
-
-    triageCard('flywheel_binding:a')!.querySelector('[data-action="accept"]')!.click();
-    const authToast = activeToasts().at(-1)!;
-    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'expired' }, 401));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(authToast.dismissed, true, '401 dismisses working toast');
-    assert.equal(hostEl.querySelector('.imp-tasks-shell')?.dataset['loadState'], 'error');
-
-    board.dispose();
-    ac.abort();
-    toastMod.clearToasts(currentFakeDoc as unknown as Document);
-    hostEl.remove();
-  });
-
   it('S7b: canTasksPrefetch & createTasksDetailPrefetcher enforce gates, 2-way P2 idle, preemption, TTL/seq freshness & sync abort/no-leak wipes', async () => {
     const { purgeInstance } = await import('@imp/core/idb');
     const flushMicro = async () => {
@@ -7144,7 +5760,16 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
         fetch(url: string, init?: RequestInit) {
           const method = (init?.method ?? 'GET').toUpperCase();
           if (method !== 'GET') return new Promise<Response>((resolve) => nyWrites.push({ url, resolve }));
-          if (url.includes('/api/tasks/pipeline')) return Promise.resolve(jsonRes(mkPipelineResp()));
+          if (url.includes('/api/tasks/pipeline')) {
+            return Promise.resolve(jsonRes(mkPipelineResp({
+              items: nyTasks.map((r) => ({
+                id: r.id, title: r.title, executor_id: 'local', source_id: 'tasks', source_label: 'Tasks',
+                stage: 'queued', stage_label: 'Queued', raw_status: 'todo', priority: r.priority,
+                stage_age_ms: 60_000, dispatch_parked: false, conflict_peeled: false, blocks_count: 0,
+                block_category: 'awaiting_decision',
+              })),
+            })));
+          }
           const m = /^\/api\/tasks\/([^?]+)/.exec(url);
           if (m?.[1] && m[1] !== 'summary') {
             nyCur += 1;
@@ -7178,21 +5803,17 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       });
       await flushMicro();
       const nyScroll = nyHost.querySelector('.imp-tasks-scroll')!;
+      assert.equal(nyHost.querySelector('[data-part="needs-you"]'), null, 'Pipeline omits Needs You cards');
       const nyCard1 = nyHost.querySelector('[data-task-id="ny-1"]')!;
       const menuEl = currentFakeDoc.createElement('div');
       menuEl.setAttribute('role', 'menu');
       nyCard1.appendChild(menuEl);
-      const acceptBtn = nyCard1.querySelector('[data-action="accept"]')!;
-      const deferBtn = nyCard1.querySelector('[data-action="defer"]')!;
-      const trAccept = nyHost.querySelector('[data-triage-id="tr-s7b"]')!.querySelector('[data-action="accept"]')!;
-      // Hover (100ms) & pointerdown on Accept/Defer/menu/triage buttons (keeping idle deferred via scroll) -> 0 GETs.
-      for (const ctrl of [acceptBtn, deferBtn, menuEl, trAccept]) {
-        nyScroll.dispatchEvent(new FakeEvent('scroll'));
-        ctrl.dispatchEvent(new FakeEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
-        t.mock.timers.tick(100);
-        ctrl.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0 }));
-      }
-      assert.equal(nyReqs.length, 0, 'inline Accept/Defer/menu/triage controls fire 0 prefetches & scroll defers idle');
+      // Hover (100ms) & pointerdown on menu control inside a Pipeline row -> 0 GETs.
+      nyScroll.dispatchEvent(new FakeEvent('scroll'));
+      menuEl.dispatchEvent(new FakeEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+      t.mock.timers.tick(100);
+      menuEl.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0 }));
+      assert.equal(nyReqs.length, 0, 'inline menu control fires 0 prefetches');
 
       // M2.2: no competing ad-hoc top-5 idle warmer inside Tasks (Workbench owns top-3 idleWarm).
       t.mock.timers.tick(3_000);
@@ -7220,16 +5841,7 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       nyReqs[1]!.resolve(jsonRes(mkDetail(nyReqs[1]!.id)));
       await flushMicro();
       assert.equal(nyMax, 1);
-
-      // 0ms optimistic dismiss on unprefetched ny-7 Accept still works with 0 detail GET.
-      const nyCard7 = nyHost.querySelector('[data-task-id="ny-7"]')!;
-      const acc7 = nyCard7.querySelector('[data-action="accept"]')!;
-      acc7.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0 }));
-      acc7.click();
-      assert.equal(nyHost.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="ny-7"]'), null, '0ms optimistic dismiss intact');
-      assert.equal(nyReqs.some((r) => r.id === 'ny-7'), false, '0 spurious ny-7 detail GET');
-      assert.equal(nyWrites.length, 1);
-
+      assert.equal(nyWrites.length, 0);
       nyBoard.dispose();
       nyCtx.ac.abort();
       nyHost.remove();
@@ -7289,7 +5901,7 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       { id: 'ib-1', reason: 'decision', kind: 'question', title: 'Pick lane', ask: 'Fast?', options: ['Fast', 'Safe'], one_way: false, updated_at: now - 1500 },
       { id: 'el-1', reason: 'decision', kind: 'elevation_request', title: 'Elevate', ask: 'Need admin', one_way: true, updated_at: now - 1000 },
     ];
-    let serverTriage = [{
+    const serverTriage = [{
       id: 'fw-sync-1', kind: 'health_finding', source: 'health', trusted: true, priority: 2,
       title: 'Sync me', ask: 'Fix', areas: ['ui'], updated_at: now - 900,
       expected_revision: 'rs-1', action_path: '/api/flywheel/triage/fw-sync-1',
@@ -7361,69 +5973,13 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     });
     await new Promise((r) => setTimeout(r, 35));
 
-    // 1. Approval: 0ms dismiss + working toast -> 500 rollback + danger + Retry.
-    hostEl.querySelector('[data-approval-id="ap-1"]')!.querySelector('[data-decision="allow_once"]')!.click();
+    // Pure Pipeline omits inline approval/inbox/review/triage/decision cards and never fetches view=needs_you.
+    assert.equal(hostEl.querySelector('[data-part="needs-you"]'), null);
     assert.equal(hostEl.querySelector('[data-approval-id="ap-1"]'), null);
-    const apToast = activeToasts().at(-1)!;
-    assert.equal(apToast.tone, 'info');
-    assert.equal(apToast.duration, 0);
-    writes.shift()!.resolve(jsonRes({ ok: false, error: 'net down' }, 500));
-    await new Promise((r) => setTimeout(r, 20));
-    assert.ok(hostEl.querySelector('[data-approval-id="ap-1"]'));
-    assert.equal(apToast.tone, 'danger');
-    assert.equal(apToast.action, 'Retry');
-
-    // 2. Inbox two-way: 0ms dismiss -> 409 rollback + warn + reload; then 200 ok.
-    hostEl.querySelector('[data-inbox-id="ib-1"]')!.querySelector('[data-action="option:0"]')!.click();
     assert.equal(hostEl.querySelector('[data-inbox-id="ib-1"]'), null);
-    const ibToast = activeToasts().at(-1)!;
-    assert.equal(ibToast.tone, 'info');
-    const lg0 = listGets;
-    writes.shift()!.resolve(jsonRes({ ok: false, error: 'stale inbox' }, 409));
-    await new Promise((r) => setTimeout(r, 20));
-    assert.ok(hostEl.querySelector('[data-inbox-id="ib-1"]'));
-    assert.equal(ibToast.tone, 'warn');
-    assert.ok(listGets > lg0);
-
-    // 3. Review Approve: 0ms dismiss from Needs You -> 409 rollback + warn.
-    hostEl.querySelector('[data-task-id="t-rev-1"]')!.querySelector('[data-action="approve"]')!.click();
-    assert.equal(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-rev-1"]') ?? null, null);
-    const revToast = activeToasts().at(-1)!;
-    assert.equal(revToast.tone, 'info');
-    writes.shift()!.resolve(jsonRes({ ok: false, error: 'cas' }, 409));
-    await new Promise((r) => setTimeout(r, 20));
-    assert.ok(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-rev-1"]'));
-    assert.equal(revToast.tone, 'warn');
-
-    // 4. imp-triage-sync fires pending -> rollback on 500, and pending -> resolved on 200.
-    hostEl.querySelector('[data-triage-id="fw-sync-1"]')!.querySelector('[data-action="accept"]')!.click();
-    assert.deepEqual(syncEvents, ['pending']);
-    writes.shift()!.resolve(jsonRes({ ok: false, error: 'boom' }, 500));
-    await new Promise((r) => setTimeout(r, 20));
-    assert.deepEqual(syncEvents, ['pending', 'rollback']);
-    serverTriage = [];
-    hostEl.querySelector('[data-triage-id="fw-sync-1"]')!.querySelector('[data-action="accept"]')!.click();
-    writes.shift()!.resolve(jsonRes({ ok: true }));
-    await new Promise((r) => setTimeout(r, 20));
-    assert.deepEqual(syncEvents, ['pending', 'rollback', 'pending', 'resolved']);
-
-    // 5. Offline: approval & one-way inbox fail closed (E_OFFLINE_ONE_WAY); decision queues with (queued).
-    syncSig.value = { ...syncSig.peek(), phase: 'offline' } as typeof syncSig.value;
-    await new Promise((r) => setTimeout(r, 15));
-    const wBefore = writes.length;
-    hostEl.querySelector('[data-approval-id="ap-1"]')!.querySelector('[data-decision="allow_once"]')!.click();
-    assert.ok(hostEl.querySelector('[data-approval-id="ap-1"]'));
-    assert.match(activeToasts().at(-1)?.description ?? '', /E_OFFLINE_ONE_WAY/);
-    hostEl.querySelector('[data-inbox-id="el-1"]')!.querySelector('[data-action="approve"]')!.click();
-    assert.ok(hostEl.querySelector('[data-inbox-id="el-1"]'));
-    assert.match(activeToasts().at(-1)?.description ?? '', /E_OFFLINE_ONE_WAY/);
-    assert.equal(writes.length, wBefore);
-    hostEl.querySelector('[data-task-id="t-dec-1"]')!.querySelector('[data-action="option:0"]')!.click();
-    assert.equal(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-dec-1"]') ?? null, null);
-    const decToast = activeToasts().at(-1)!;
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(decToast.message, 'Decision sent for t-dec-1 (queued)');
-    assert.equal(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-dec-1"]') ?? null, null);
+    assert.equal(hostEl.querySelector('[data-triage-id="fw-sync-1"]'), null);
+    assert.equal(listGets, 0);
+    assert.deepEqual(syncEvents, []);
 
     // 6. tasks.detail in-drawer triage Accept: 0ms overlay + working toast -> 409 rollback + warn + reload.
     syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
@@ -7555,107 +6111,9 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, { client });
     await new Promise((r) => setTimeout(r, 35));
 
-    // All stalled statuses (in_review, approved, blocked, todo) render Ping lead (never misleading Unblock).
-    const findNudge = (id: string) => hostEl.querySelector(`[data-task-id="${id}"]`)?.querySelector('[data-action="nudge-unblock"]') ?? null;
-    for (const id of ['t-nr', 't-na', 't-nb-ext', 't-nexp']) {
-      const btn = findNudge(id);
-      assert.ok(btn, `${id} has Ping lead`);
-      assert.notEqual(btn.textContent, 'Unblock', `${id} must never label POST /nudge as Unblock`);
-    }
-    for (const id of ['t-nr', 't-na', 't-nb-ext']) {
-      assert.equal(findNudge(id)!.textContent, 'Ping lead');
-    }
-    const expBtn = findNudge('t-nexp')!;
-    assert.equal(expBtn.textContent, 'Pinged lead');
-    assert.equal(expBtn.disabled, true);
-
-    // 1. 0ms optimistic ping on Quiet in review: preserves card/button DOM, blocks double-tap, morphs toast on 200.
-    const nrCard = hostEl.querySelector('[data-task-id="t-nr"]')!;
-    const nrBtn = nrCard.querySelector('[data-action="nudge-unblock"]')!;
-    nrBtn.click();
-    nrBtn.click();
-    assert.equal(hostEl.querySelector('[data-task-id="t-nr"]'), nrCard, 'card preserved at 0ms');
-    assert.equal(nrCard.querySelector('[data-action="nudge-unblock"]'), nrBtn, 'button preserved at 0ms');
-    assert.equal(nrBtn.textContent, 'Pinged lead');
-    assert.equal(nrBtn.disabled, true);
-    assert.equal(nrBtn.dataset['nudged'], 'true');
-    assert.equal(writes.length, 1, 'double-tap sends only one POST');
-    assert.equal(writes[0]!.method, 'POST');
-    assert.equal(writes[0]!.url, '/api/tasks/t-nr/nudge');
-    assert.ok(typeof writes[0]!.body['client_op_id'] === 'string' && writes[0]!.body['client_op_id'].length > 0);
-    assert.equal(writes[0]!.headers['idempotency-key'], writes[0]!.body['client_op_id']);
-    const t1 = activeToasts().at(-1)!;
-    assert.equal(t1.tone, 'info');
-    const nudgedAt = Date.now();
-    serverTasks = serverTasks.map((t) => t.id === 't-nr' ? { ...t, version: 4, last_nudged_at_ms: nudgedAt } : t);
-    writes[0]!.resolve(jsonRes({ ok: true, nudged: true, cooldown: false, last_nudged_at_ms: nudgedAt, node_version: 4 }));
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(t1.tone, 'ok');
-    assert.equal(t1.message, 'Pinged lead for t-nr');
-    const nrBtnAfter = findNudge('t-nr')!;
-    assert.equal(nrBtnAfter.textContent, 'Pinged lead');
-    assert.equal(nrBtnAfter.disabled, true);
-
-    // 2. 409 rollback -> warn toast + reload; 500 & 404 rollback -> danger toast.
-    const naBtn = findNudge('t-na')!;
-    naBtn.click();
-    assert.equal(naBtn.textContent, 'Pinged lead');
-    const t409 = activeToasts().at(-1)!;
-    const g0 = listGets;
-    writes.at(-1)!.resolve(jsonRes({ ok: false, error: 'cannot nudge closed task' }, 409));
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(naBtn.textContent, 'Ping lead');
-    assert.equal(naBtn.disabled, false);
-    assert.equal(t409.tone, 'warn');
-    assert.ok(listGets > g0, '409 reloads list');
-
-    for (const code of [500, 404]) {
-      naBtn.click();
-      const te = activeToasts().at(-1)!;
-      writes.at(-1)!.resolve(jsonRes({ ok: false, error: `err ${code}` }, code));
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(naBtn.textContent, 'Ping lead', `${code} rolls back label`);
-      assert.equal(naBtn.disabled, false, `${code} re-enables button`);
-      assert.equal(te.tone, 'danger', `${code} shows danger toast`);
-    }
-
-    // 3. Offline fails fast with warn toast and zero writes.
-    syncSig.value = { ...syncSig.peek(), phase: 'offline' } as typeof syncSig.value;
-    const wOff = writes.length;
-    naBtn.click();
-    assert.equal(writes.length, wOff);
-    assert.equal(naBtn.textContent, 'Ping lead');
-    assert.equal(activeToasts().at(-1)?.tone, 'warn');
-    syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
-
-    // 4. Direct Resume on external blocked stall still PATCHes status -> in_progress without calling /nudge.
-    const extResume = hostEl.querySelector('[data-task-id="t-nb-ext"]')!.querySelector('[data-action="unblock"]')!;
-    assert.equal(extResume.textContent, 'Resume');
-    extResume.click();
-    assert.equal(writes.at(-1)!.method, 'PATCH');
-    assert.equal(writes.at(-1)!.url, '/api/tasks/t-nb-ext');
-    assert.equal(writes.at(-1)!.body['status'], 'in_progress');
-    writes.at(-1)!.resolve(jsonRes({ ok: false, error: 'keep blocked' }, 500));
-    await new Promise((r) => setTimeout(r, 20));
-
-    // 5. Cooldown response settles to neutral toast and stays Pinged lead; t-nexp auto-expires.
-    const extBtn = findNudge('t-nb-ext')!;
-    extBtn.click();
-    assert.equal(extBtn.textContent, 'Pinged lead');
-    const tCd = activeToasts().at(-1)!;
-    const rowAt = Date.now();
-    serverTasks = serverTasks.map((t) => t.id === 't-nb-ext' ? { ...t, last_nudged_at_ms: rowAt } : t);
-    writes.at(-1)!.resolve(jsonRes({ ok: true, nudged: false, cooldown: true, last_nudged_at_ms: rowAt, node_version: 5 }));
-    await new Promise((r) => setTimeout(r, 60));
-    assert.equal(tCd.tone, 'neutral');
-    assert.equal(tCd.message, 'Lead already pinged recently');
-    assert.equal(extBtn.textContent, 'Pinged lead');
-    for (let i = 0; i < 20 && expBtn.textContent !== 'Ping lead'; i++) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    assert.equal(expBtn.textContent, 'Ping lead', 'cooldown expiry re-enables button in place');
-    assert.equal(expBtn.disabled, false);
-
+    // Pure Pipeline omits inline stalled/nudge cards; detail drawer owns Ping lead.
+    assert.equal(hostEl.querySelector('[data-part="needs-you"]'), null);
+    assert.equal(hostEl.querySelectorAll('[data-action="nudge-unblock"]').length, 0);
     // 6. Detail drawer shows Ping lead on non-stalled blocked task and confirms in place -> 200 ok; hides when nudge_enabled=false.
     serverTasks = serverTasks.map((t) => t.id === 't-nb-row' ? { ...t, last_nudged_at_ms: null } : t);
     const detEl = currentFakeDoc.createElement('div');
@@ -7911,12 +6369,7 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     assert.match(css, /\.imp-tasks-chevron:dir\(rtl\)\s*\{\s*transform:\s*scaleX\(-1\);/);
   });
 
-  it('gates one-way decision_request inbox cards with confirm_prompt, Approve/Deny answer payloads, offline/store-switch guards, and preserveDom refresh', async () => {
-    const toastMod = await import('@imp/components/toast');
-    toastMod.clearToasts(currentFakeDoc as unknown as Document);
-    const activeToasts = () =>
-      (currentFakeDoc.querySelectorAll('imp-toast') as unknown as Array<import('@imp/components/toast').ImpToast>)
-        .filter((t) => !t.dismissed);
+  it('preserves confirm_prompt internal whitespace when parsing one-way decision_request inbox items', () => {
     const now = Date.now();
     const exp = now + 60_000;
     const nonce = '0123456789abcdef0123456789abcdef';
@@ -7925,7 +6378,6 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       `Allow native host desktop control? | trigger: host_session_open | principal: agent:worker-1 | ` +
       `session_id: null | tool: computer_host_open | args: {"reason":"inspect   window  layout","pad":"${'x'.repeat(4_050)}"} | ` +
       `challenge_nonce: ${nonce} | action_digest_sha256: ${digest} | expires_at_ms: ${exp}`;
-    const updatedPrompt = fullPrompt.replace('inspect   window  layout', 'updated   window  layout');
     const shortAsk = 'Allow native host desktop control? | trigger: host_session_open | principal: agent:worker-1…';
     assert.ok(fullPrompt.length > 4_096);
     assert.ok(shortAsk.length <= 180);
@@ -7949,323 +6401,6 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       assert.equal(Object.prototype.hasOwnProperty.call(parsed.inbox_items[idx]!, 'confirm_prompt'), false, `idx ${idx}`);
     }
 
-    // 2. Capture real confirmGate() invocations via a scoped FakeConfirmGate element (real modal tested in CDP).
-    class FakeConfirmGate extends FakeElement {
-      description = '';
-      confirmLabel = '';
-      reversibility = '';
-      resolveDecision: ((ok: boolean) => void) | null = null;
-      waitForDecision(): Promise<boolean> {
-        return new Promise<boolean>((res) => { this.resolveDecision = res; });
-      }
-    }
-    const prevGateCtor = ceRegistry.get('imp-confirm-gate');
-    const gates: FakeConfirmGate[] = [];
-    class RecordingConfirmGate extends FakeConfirmGate {
-      constructor() {
-        super('imp-confirm-gate', currentFakeDoc);
-        gates.push(this);
-      }
-    }
-    ceRegistry.set('imp-confirm-gate', RecordingConfirmGate);
-
-    const jsonRes = (body: unknown, status = 200) =>
-      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-    let serverInbox: Array<Record<string, unknown>> = [
-      {
-        id: 'cu-1', reason: 'decision', kind: 'decision_request', title: 'Approve host session',
-        ask: shortAsk, confirm_prompt: fullPrompt, options: ['approve', 'deny'],
-        requester: 'agent:worker-1', since_ms: now - 5_000, one_way: true,
-      },
-      {
-        id: 'cu-struct', reason: 'decision', kind: 'DECISION_REQUEST', title: 'Confirm action',
-        ask: 'Compact structured ask', confirm_prompt: `Full  structured  prompt ${nonce}`,
-        why_blocked: 'Needs confirmation', recommendation: 'deny', options: ['approve', 'deny'],
-        requester: 'agent:worker-1', since_ms: now - 4_000, one_way: true,
-      },
-      {
-        id: 'cu-fallback', reason: 'decision', kind: 'decision_request', title: 'Fallback prompt',
-        ask: 'Fallback ask text', options: ['approve', 'deny'],
-        requester: 'agent:worker-1', since_ms: now - 3_500, one_way: true,
-      },
-      {
-        id: 'el-1', reason: 'decision', kind: 'elevation_request', title: 'Elevate',
-        ask: 'Need admin', options: [], requester: 'agent:worker-1', since_ms: now - 3_000, one_way: true,
-      },
-      {
-        id: 'el-2', reason: 'decision', kind: 'elevation_request', title: 'Elevate 2',
-        ask: 'Need admin 2', options: [], requester: 'agent:worker-1', since_ms: now - 2_500, one_way: true,
-      },
-      {
-        id: 'ord-dec', reason: 'decision', kind: 'decision_request', title: 'Ordinary',
-        ask: 'Pick one', options: ['approve', 'deny'], requester: 'agent:worker-1', since_ms: now - 2_000, one_way: false,
-      },
-      {
-        id: 'ord-inp', reason: 'decision', kind: 'input_request', title: 'Input',
-        ask: 'Enter label', options: [], requester: 'agent:worker-1', since_ms: now - 1_500, one_way: false,
-      },
-      {
-        id: 'ord-rev', reason: 'review', kind: 'review_request', title: 'Review',
-        ask: 'Check diff', options: [], requester: 'agent:worker-1', since_ms: now - 1_000, one_way: false,
-      },
-      {
-        id: 'other-ow', reason: 'decision', kind: 'custom_gate', title: 'Custom',
-        ask: 'Allow custom', options: [], requester: 'agent:worker-1', since_ms: now - 500, one_way: true,
-      },
-    ];
-    let secondaryInbox: Array<Record<string, unknown>> = [
-      {
-        id: 'cu-sec-1', reason: 'decision', kind: 'decision_request', title: 'Confirm secondary action',
-        ask: 'Secondary ask', confirm_prompt: 'Secondary full prompt', options: ['approve', 'deny'],
-        requester: 'agent:worker-1', since_ms: now - 400, one_way: true,
-      },
-      {
-        id: 'cu-sec-2', reason: 'decision', kind: 'decision_request', title: 'Confirm purge action',
-        ask: 'Purge ask', confirm_prompt: 'Purge full prompt', options: ['approve', 'deny'],
-        requester: 'agent:worker-1', since_ms: now - 300, one_way: true,
-      },
-    ];
-    const writes: Array<{ url: string; body: Record<string, unknown>; resolve: (r: Response) => void }> = [];
-    const { ctx, ac, syncSig } = makeCtx({ view: 'tasks', tab: 'pipeline', filter: 'needs_you' });
-    syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
-    const hostEl = currentFakeDoc.createElement('div');
-    currentFakeDoc.body.appendChild(hostEl);
-    const boardClient = {
-      fetch(url: string, init?: RequestInit) {
-        const u = String(url);
-        const method = (init?.method ?? 'GET').toUpperCase();
-        if (method === 'GET') {
-          const storeId = u.includes('store_id=secondary') ? 'secondary' : 'default';
-          if (u.includes('/api/tasks/pipeline')) {
-            return Promise.resolve(jsonRes(mkPipelineResp({ store_id: storeId })));
-          }
-          if (u.includes('/api/tasks/summary')) {
-            const list = storeId === 'default' ? serverInbox : secondaryInbox;
-            return Promise.resolve(jsonRes({
-              ok: true, store_id: storeId, count: list.length, preset: 'needs_you', default_tab: 'pipeline',
-              needs_you_counts: { total: list.length, decision: list.length, review: 0, triage: 0, stalled: 0 },
-            }));
-          }
-          return Promise.resolve(jsonRes({
-            ok: true, store_id: storeId, tasks: [], total: 0,
-            next_cursor_ts: null, next_cursor_id: null, proposals: [], triage_items: [],
-            inbox_items: storeId === 'default' ? serverInbox : secondaryInbox,
-            pending_approvals: [], pending_tool_access_count: 0, dag_epoch: 1,
-          }));
-        }
-        const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
-        return new Promise<Response>((resolve) => writes.push({ url: u, body, resolve }));
-      },
-    };
-    const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, {
-      client: boardClient,
-      getViewerUserName: () => 'alice',
-    });
-
-    try {
-      await new Promise((r) => setTimeout(r, 35));
-
-      // Compact card rendering (.is-oneline and renderTaskDecisionPacket) + no inline Decide/form.
-      const cu1 = hostEl.querySelector('[data-inbox-id="cu-1"]')!;
-      assert.equal(cu1.querySelector('.imp-tasks-card-prompt')?.textContent, shortAsk);
-      assert.equal(cu1.querySelector('.imp-tasks-card-prompt')?.classList.contains('is-oneline'), true);
-      assert.equal(cu1.textContent.includes(nonce), false);
-      assert.equal(cu1.querySelector('[data-action="approve"]')?.textContent.trim(), 'Approve');
-      assert.equal(cu1.querySelector('[data-action="allow_once"]'), null);
-      assert.equal(cu1.querySelector('[data-action="option:0"]'), null);
-      assert.equal(cu1.querySelector('[data-action="decide"]'), null);
-      assert.equal(cu1.querySelector('[data-part="decide-panel"]'), null);
-      assert.equal(cu1.querySelector('form'), null);
-      assert.equal(cu1.querySelector('[data-action="deny"]')?.textContent.trim(), 'Deny');
-
-      const cuStruct = hostEl.querySelector('[data-inbox-id="cu-struct"]')!;
-      assert.ok(cuStruct.querySelector('[data-part="decision-packet"]'));
-      assert.equal(cuStruct.textContent.includes('Compact structured ask'), true);
-      assert.equal(cuStruct.textContent.includes(nonce), false);
-      assert.equal(cuStruct.querySelector('[data-action="approve"]')?.textContent.trim(), 'Approve');
-      assert.equal(cuStruct.querySelector('[data-action="decide"]'), null);
-
-      // Sibling parity: ordinary decision/input/review keep Decide + option buttons; custom one_way keeps Allow once.
-      assert.ok(hostEl.querySelector('[data-inbox-id="ord-dec"]')?.querySelector('[data-action="option:0"]'));
-      assert.ok(hostEl.querySelector('[data-inbox-id="ord-dec"]')?.querySelector('[data-action="decide"]'));
-      assert.ok(hostEl.querySelector('[data-inbox-id="ord-inp"]')?.querySelector('[data-action="decide"]'));
-      assert.ok(hostEl.querySelector('[data-inbox-id="ord-rev"]')?.querySelector('[data-action="decide"]'));
-      assert.equal(hostEl.querySelector('[data-inbox-id="other-ow"]')?.querySelector('[data-action="allow_once"]')?.textContent.trim(), 'Allow once');
-
-      // Open confirmGate -> direct ib.title for decision_request & full confirm_prompt; cancel sends 0 POSTs.
-      cu1.querySelector('[data-action="approve"]')!.click();
-      assert.equal(gates.length, 1);
-      assert.equal(gates[0]!.title, 'Approve host session');
-      assert.equal(gates[0]!.description, fullPrompt);
-      assert.equal(gates[0]!.confirmLabel, 'Approve');
-      assert.equal(gates[0]!.reversibility, 'one-way');
-      assert.equal(gates[0]!.open, true);
-      assert.equal(writes.length, 0);
-      assert.ok(hostEl.querySelector('[data-inbox-id="cu-1"]'));
-      gates[0]!.resolveDecision!(false);
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(writes.length, 0);
-      assert.ok(hostEl.querySelector('[data-inbox-id="cu-1"]'));
-
-      // Case-insensitive DECISION_REQUEST also uses ib.title directly (never "Approve Confirm ...?").
-      hostEl.querySelector('[data-inbox-id="cu-struct"]')!.querySelector('[data-action="approve"]')!.click();
-      const structGate = gates.at(-1)!;
-      assert.equal(structGate.title, 'Confirm action');
-      structGate.resolveDecision!(false);
-      await new Promise((r) => setTimeout(r, 10));
-
-      // Non-decision custom one_way keeps `Approve ${ib.title}?`.
-      hostEl.querySelector('[data-inbox-id="other-ow"]')!.querySelector('[data-action="allow_once"]')!.click();
-      const otherGate = gates.at(-1)!;
-      assert.equal(otherGate.title, 'Approve Custom?');
-      otherGate.resolveDecision!(false);
-      await new Promise((r) => setTimeout(r, 10));
-
-      // preserveDom refresh changing only confirm_prompt invalidates cu-1 card cache while keeping untouched sibling cached.
-      const el1Before = hostEl.querySelector('[data-inbox-id="el-1"]')!;
-      serverInbox = serverInbox.map((it) => (it['id'] === 'cu-1' ? { ...it, confirm_prompt: updatedPrompt } : it));
-      await board.refresh();
-      const cu1After = hostEl.querySelector('[data-inbox-id="cu-1"]')!;
-      assert.notEqual(cu1After, cu1, 'updated confirm_prompt must rebuild cached inbox card');
-      assert.equal(hostEl.querySelector('[data-inbox-id="el-1"]'), el1Before, 'unchanged sibling stays cached');
-      const gatesBeforeUpdated = gates.length;
-      cu1After.querySelector('[data-action="approve"]')!.click();
-      assert.equal(gates.length, gatesBeforeUpdated + 1);
-      const updatedGate = gates.at(-1)!;
-      assert.equal(updatedGate.title, 'Approve host session');
-      assert.equal(updatedGate.description, updatedPrompt);
-
-      const assertRespondBody = (body: Record<string, unknown>, expected: Record<string, unknown>) => {
-        const { client_op_id: opId, ...rest } = body;
-        assert.equal(typeof opId, 'string');
-        assert.ok((opId as string).length > 0);
-        assert.deepEqual(rest, expected);
-      };
-
-      // Confirming posts { answer: 'approve' } (+ client_op_id) to /api/inbox/cu-1/respond.
-      updatedGate.resolveDecision!(true);
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(writes.length, 1);
-      const wApprove = writes.shift()!;
-      assert.equal(wApprove.url, '/api/inbox/cu-1/respond');
-      assertRespondBody(wApprove.body, { answer: 'approve' });
-      serverInbox = serverInbox.filter((it) => it['id'] !== 'cu-1');
-      wApprove.resolve(jsonRes({ ok: true, item: { node_version: 2 } }));
-      await new Promise((r) => setTimeout(r, 15));
-
-      // Deny on one-way decision_request posts { answer: 'deny' }.
-      hostEl.querySelector('[data-inbox-id="cu-struct"]')!.querySelector('[data-action="deny"]')!.click();
-      assert.equal(writes.length, 1);
-      const wDeny = writes.shift()!;
-      assert.equal(wDeny.url, '/api/inbox/cu-struct/respond');
-      assertRespondBody(wDeny.body, { answer: 'deny' });
-      serverInbox = serverInbox.filter((it) => it['id'] !== 'cu-struct');
-      wDeny.resolve(jsonRes({ ok: true, item: { node_version: 2 } }));
-      await new Promise((r) => setTimeout(r, 15));
-
-      // elevation_request still uses `Approve ${ib.title}?` and posts { decision: 'approve' | 'deny' }.
-      const gatesBeforeElev = gates.length;
-      hostEl.querySelector('[data-inbox-id="el-1"]')!.querySelector('[data-action="approve"]')!.click();
-      assert.equal(gates.length, gatesBeforeElev + 1);
-      const elevGate = gates.at(-1)!;
-      assert.equal(elevGate.title, 'Approve Elevate?');
-      assert.equal(elevGate.description, 'Need admin');
-      elevGate.resolveDecision!(true);
-      await new Promise((r) => setTimeout(r, 10));
-      const wElApp = writes.shift()!;
-      assert.equal(wElApp.url, '/api/inbox/el-1/respond');
-      assertRespondBody(wElApp.body, { decision: 'approve' });
-      serverInbox = serverInbox.filter((it) => it['id'] !== 'el-1');
-      wElApp.resolve(jsonRes({ ok: true }));
-      await new Promise((r) => setTimeout(r, 15));
-
-      hostEl.querySelector('[data-inbox-id="el-2"]')!.querySelector('[data-action="deny"]')!.click();
-      const wElDeny = writes.shift()!;
-      assert.equal(wElDeny.url, '/api/inbox/el-2/respond');
-      assertRespondBody(wElDeny.body, { decision: 'deny' });
-      serverInbox = serverInbox.filter((it) => it['id'] !== 'el-2');
-      wElDeny.resolve(jsonRes({ ok: true }));
-      await new Promise((r) => setTimeout(r, 15));
-
-      // Offline Approve and Deny show E_OFFLINE_ONE_WAY, open 0 gates, and send 0 requests.
-      syncSig.value = { ...syncSig.peek(), phase: 'offline' } as typeof syncSig.value;
-      await new Promise((r) => setTimeout(r, 10));
-      const gatesBeforeOff = gates.length;
-      toastMod.clearToasts(currentFakeDoc as unknown as Document);
-      hostEl.querySelector('[data-inbox-id="cu-fallback"]')!.querySelector('[data-action="approve"]')!.click();
-      assert.equal(gates.length, gatesBeforeOff);
-      assert.equal(writes.length, 0);
-      assert.equal(activeToasts().length, 1);
-      assert.match(activeToasts().at(-1)?.description ?? '', /E_OFFLINE_ONE_WAY/);
-      toastMod.clearToasts(currentFakeDoc as unknown as Document);
-      hostEl.querySelector('[data-inbox-id="cu-fallback"]')!.querySelector('[data-action="deny"]')!.click();
-      assert.equal(writes.length, 0);
-      assert.equal(activeToasts().length, 1);
-      assert.match(activeToasts().at(-1)?.description ?? '', /E_OFFLINE_ONE_WAY/);
-      assert.ok(hostEl.querySelector('[data-inbox-id="cu-fallback"]'));
-
-      // Back online: fallback uses ib.ask; store switch aborts signal & removes modal immediately with 0 POSTs.
-      syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
-      await new Promise((r) => setTimeout(r, 20));
-      hostEl.querySelector('[data-inbox-id="cu-fallback"]')!.querySelector('[data-action="approve"]')!.click();
-      assert.equal(gates.length, gatesBeforeOff + 1);
-      const pendingGate = gates.at(-1)!;
-      assert.equal(pendingGate.title, 'Fallback prompt');
-      assert.equal(pendingGate.description, 'Fallback ask text');
-      assert.equal(pendingGate.isConnected, true, 'open confirmGate is connected before store switch');
-      syncSig.value = { ...syncSig.peek(), storeId: 'secondary', lastSeq: 0 } as typeof syncSig.value;
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(pendingGate.isConnected, false, 'store switch aborts per-epoch signal and removes open confirmGate');
-      pendingGate.resolveDecision!(true);
-      await new Promise((r) => setTimeout(r, 15));
-      assert.equal(writes.length, 0, 'store switch while confirmGate is open must drop confirmation');
-
-      // Reopening confirmGate on the new store receives a fresh non-aborted signal and works normally.
-      const secCard = hostEl.querySelector('[data-inbox-id="cu-sec-1"]')!;
-      assert.ok(secCard, 'secondary store inbox card rendered');
-      secCard.querySelector('[data-action="approve"]')!.click();
-      const secGate = gates.at(-1)!;
-      assert.notEqual(secGate, pendingGate);
-      assert.equal(secGate.title, 'Confirm secondary action');
-      assert.equal(secGate.isConnected, true, 'confirmGate on new store gets fresh non-aborted signal');
-      secGate.resolveDecision!(true);
-      await new Promise((r) => setTimeout(r, 15));
-      assert.equal(writes.length, 1);
-      const wSec = writes.shift()!;
-      assert.equal(wSec.url, '/api/inbox/cu-sec-1/respond?store_id=secondary');
-      assertRespondBody(wSec.body, { answer: 'approve' });
-      secondaryInbox = secondaryInbox.filter((it) => it['id'] !== 'cu-sec-1');
-      wSec.resolve(jsonRes({ ok: true, item: { node_version: 2 } }));
-      await new Promise((r) => setTimeout(r, 15));
-
-      // Cache purge wipe aborts per-epoch signal and removes open confirmGate with 0 POSTs.
-      hostEl.querySelector('[data-inbox-id="cu-sec-2"]')!.querySelector('[data-action="approve"]')!.click();
-      const purgeGate = gates.at(-1)!;
-      assert.equal(purgeGate.isConnected, true);
-      tasksMod.clearTasksMemoryCache(boardClient, 'purge');
-      assert.equal(purgeGate.isConnected, false, 'purge wipe aborts per-epoch signal and removes open confirmGate');
-      purgeGate.resolveDecision!(true);
-      await new Promise((r) => setTimeout(r, 15));
-      assert.equal(writes.length, 0, 'purge wipe while confirmGate is open must drop confirmation');
-
-      // Board unmount (dispose) aborts per-epoch signal and removes open confirmGate with 0 POSTs.
-      await board.refresh();
-      hostEl.querySelector('[data-inbox-id="cu-sec-2"]')!.querySelector('[data-action="approve"]')!.click();
-      const unmountGate = gates.at(-1)!;
-      assert.equal(unmountGate.isConnected, true);
-      board.dispose();
-      assert.equal(unmountGate.isConnected, false, 'board unmount aborts signal and removes open confirmGate');
-      unmountGate.resolveDecision!(true);
-      await new Promise((r) => setTimeout(r, 15));
-      assert.equal(writes.length, 0, 'board unmount while confirmGate is open must drop confirmation');
-    } finally {
-      if (prevGateCtor) ceRegistry.set('imp-confirm-gate', prevGateCtor);
-      else ceRegistry.delete('imp-confirm-gate');
-      board.dispose();
-      ac.abort();
-      hostEl.remove();
-      toastMod.clearToasts(currentFakeDoc as unknown as Document);
-    }
   });
 
   it('reuses shared escapeApprovalText from @imp/core/format across single-line and multiline triage escaping', async () => {
@@ -8280,70 +6415,37 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     const unsafeLine = 'a\u0000\u0007\t\u001Fb\u007F\u0085\u009Fc\u00AD\u061Cd\u200B\u200Fe\u2028\u202Ef\u2060\u206Fg\uFEFFh\u{E0000}\u{E007F}i';
     const wantLine = 'a\\u{0}\\u{7}\\t\\u{1F}b\\u{7F}\\u{85}\\u{9F}c\\u{AD}\\u{61C}d\\u{200B}\\u{200F}e\\u{2028}\\u{202E}f\\u{2060}\\u{206F}g\\u{FEFF}h\\u{E0000}\\u{E007F}i';
     assert.equal(escapeApprovalText(unsafeLine), wantLine);
-    const multilineRaw = `${unsafeLine}\r\nline2\t\u202E\nline3`;
-    const wantMultiline = `${wantLine}\nline2\\t\\u{202E}\nline3`;
+  });
 
-    const { ctx, ac } = makeCtx({ view: 'tasks', tab: 'pipeline', filter: 'needs_you' });
-    const fakeHost = currentFakeDoc.createElement('div');
-    currentFakeDoc.body.appendChild(fakeHost);
-    const now = Date.now();
-    const handle = tasksMod.mountTasksBoard(fakeHost as unknown as HTMLElement, ctx, {
-      client: {
-        fetch: async (url: string) => {
-          if (url.includes('/api/tasks/pipeline')) {
-            return new Response(JSON.stringify(mkPipelineResp()), { status: 200, headers: { 'content-type': 'application/json' } });
-          }
-          if (url.includes('/api/tasks/summary')) {
-            return new Response(JSON.stringify({
-              ok: true, store_id: 'default', count: 1, preset: 'needs_you', default_tab: 'pipeline',
-              needs_you_counts: { total: 1, decision: 0, review: 0, triage: 1, stalled: 0 },
-            }), { status: 200, headers: { 'content-type': 'application/json' } });
-          }
-          return new Response(JSON.stringify({
-          ok: true,
-          store_id: 'default',
-          tasks: [],
-          total: 0,
-          proposals: [],
-          triage_items: [{
-            id: 'fw-esc-1',
-            title: unsafeLine,
-            ask: unsafeLine,
-            source: 'external',
-            kind: 'issue',
-            author: 'ext\u202E',
-            trusted: false,
-            priority: 2,
-            areas: [],
-            url: null,
-            action_path: '/api/flywheel/triage/fw-esc-1',
-            expected_revision: 'rev-1',
-            updated_at: now - 1_000,
-            context: {
-              kind_label: 'Issue',
-              source_label: 'Ext',
-              automated: false,
-              detail: multilineRaw,
-            },
-          }],
-          dag_epoch: 1,
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-        },
-      },
-      getViewerUserName: () => 'alice',
-    });
-    try {
-      await new Promise((r) => setTimeout(r, 35));
-      const card = fakeHost.querySelector('[data-triage-id="fw-esc-1"]')!;
-      assert.ok(card.textContent.includes(wantLine), 'single-line triage text escapes all unsafe code points');
-      card.querySelector('[data-part="triage-toggle"]')!.click();
-      const pre = fakeHost.querySelector('[data-triage-id="fw-esc-1"]')!.querySelector('.imp-tasks-triage-evidence')!;
-      assert.equal(pre.textContent, wantMultiline, 'multiline triage evidence preserves real newlines and escapes unsafe chars');
-    } finally {
-      handle.dispose();
-      ac.abort();
-      fakeHost.remove();
+  it('keeps Tasks board free of Flywheel health embeds and Pipeline Needs You / Decisions / triage clutter (task-7472)', () => {
+    const indexSrc = readFileSync(resolve(TASKS_UI, 'index.ts'), 'utf8');
+    const pipeSrc = readFileSync(resolve(TASKS_UI, 'tasks_pipeline.ts'), 'utf8');
+    const cssSrc = readFileSync(resolve(TASKS_UI, 'tasks.css'), 'utf8');
+    for (const forbidden of [
+      '/api/flywheel/',
+      'flywheel.board',
+      'imp-tasks-health',
+      'imp-tasks-needs-you',
+      'imp-tasks-triage-',
+      'imp-tasks-approval',
+      'imp-tasks-inbox-',
+      'imp-tasks-decide-',
+      'imp-tasks-quiet-banner',
+      'imp-tasks-proposal-',
+      'tp-needs-you',
+      'renderNeedsYou',
+      'syncNeedsYou',
+      'onNeedsYouData',
+      'view=needs_you',
+    ]) {
+      assert.equal(indexSrc.includes(forbidden), false, `index.ts must not contain ${forbidden}`);
+      assert.equal(pipeSrc.includes(forbidden), false, `tasks_pipeline.ts must not contain ${forbidden}`);
+      assert.equal(cssSrc.includes(forbidden), false, `tasks.css must not contain ${forbidden}`);
     }
+    assert.equal(tasksMod.normalizeTaskTabParam('health'), 'pipeline');
+    assert.equal(tasksMod.normalizeTaskTabParam('attention'), 'pipeline');
+    assert.equal(tasksMod.normalizeTaskTabParam('decisions'), 'pipeline');
+    assert.equal(tasksMod.normalizeTaskTabParam('explore'), 'explore');
   });
 
   it('adopts shared @imp/components/decision_card for decision and triage packets while preserving case-insensitive dedup & plainText safety', () => {
@@ -8934,11 +7036,11 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       const vGlobal = src.version!.peek();
       assert.ok(vGlobal >= 1, 'EC4: Global body render bumps searchVersion');
 
-      // Switch global -> pipeline (with summary attentionCount=1 -> loads Needs You so nyLoaded === true).
+      // Switch global -> pipeline (even with summary attentionCount=1, pure Pipeline never fetches view=needs_you).
       paramsSig.value = { view: 'tasks', tab: 'pipeline', window: '24h' };
       await new Promise((r) => setTimeout(r, 45));
       assert.equal(ownerErrors.length, 0, 'EC2: 0 errors switching global -> pipeline');
-      assert.ok(needsYouFetches >= 1, 'EC3: Needs You fetched when summary attentionCount > 0');
+      assert.equal(needsYouFetches, 0, 'EC3: pure Pipeline never fetches view=needs_you when attentionCount > 0');
 
       // EC2: push outbox entry offline -> flip offline->live -> drain.
       syncSig.value = { ...syncSig.peek(), phase: 'offline' } as typeof syncSig.value;
@@ -8961,18 +7063,15 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       assert.equal(src.version!.peek(), vBeforeDrain + 1, 'EC2: draining outbox bumps searchVersion by 1');
       assert.equal(ownerErrors.length, 0, 'EC2: 0 cycles on outbox drain');
 
-      // EC3: summarySignal flips attentionCount 1 -> 0 -> stopSummary -> syncNeedsYou(true) -> onNeedsYouData(null) -> bumpSearchVersion().
+      // EC3: summarySignal flips attentionCount 1 -> 0 -> 2 produce 0 cycles and 0 view=needs_you fetches.
       const vBeforeClear = src.version!.peek();
       summarySig.value = mkSummary(0);
-      assert.equal(ownerErrors.length, 0, `EC3: 0 cycles when stopSummary clears Needs You, got ${String(ownerErrors[0])}`);
-      assert.equal(hostEl.children.length, 1, 'EC3: tasks.board stays mounted after Needs You clear');
-      assert.equal(src.version!.peek(), vBeforeClear + 1, 'EC3: stopSummary Needs You clear bumps searchVersion by exactly 1');
-
-      // Subsequent summarySignal update still fires normally (tracking preserved).
-      const nyBeforeReflip = needsYouFetches;
+      assert.equal(ownerErrors.length, 0, `EC3: 0 cycles on summary 1 -> 0, got ${String(ownerErrors[0])}`);
+      assert.equal(hostEl.children.length, 1, 'EC3: tasks.board stays mounted after summary update');
+      assert.equal(src.version!.peek(), vBeforeClear, 'EC3: summary clear does not churn pure Pipeline searchVersion');
       summarySig.value = mkSummary(2);
       await new Promise((r) => setTimeout(r, 30));
-      assert.ok(needsYouFetches > nyBeforeReflip, 'EC3: subsequent summarySignal update still triggers syncNeedsYou');
+      assert.equal(needsYouFetches, 0, 'EC3: subsequent summarySignal update never fetches view=needs_you');
       assert.equal(ownerErrors.length, 0, 'EC3: 0 cycles on subsequent summarySignal update');
 
       // EC4: Warm-frozen Pipeline (view !== 'tasks') produces 0 DOM mutations and 0 cycles on outbox/summary updates.

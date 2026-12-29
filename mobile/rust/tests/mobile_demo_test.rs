@@ -404,6 +404,13 @@ fn ui_bundle_hot_reload_enforces_guideline_252_signatures_live_swap_and_rollback
     assert!(is_allowed_ui_bundle_path("ui/dist/app.abc123.js"));
     assert!(is_allowed_ui_bundle_path("plugins/tasks/ui/dist/index.js"));
     assert!(is_allowed_ui_bundle_path("plugins/tasks/plugin.toml"));
+    assert!(is_allowed_ui_bundle_path("www/index.html"));
+    assert!(is_allowed_ui_bundle_path("www/zone-a/app.js"));
+    assert!(is_allowed_ui_bundle_path("www/zone-a/zone_a.css"));
+    assert!(is_allowed_ui_bundle_path(
+        "www/assets/d611ba00b69c0092/ui/theme.css"
+    ));
+    assert!(is_allowed_ui_bundle_path("www/sync_manifest.json"));
     for forbidden in [
         "",
         "/ui/dist/app.js",
@@ -415,6 +422,15 @@ fn ui_bundle_hot_reload_enforces_guideline_252_signatures_live_swap_and_rollback
         "ui/dist/libfoo.so",
         "ui/dist/run.sh",
         "ui/dist/app%2ejs",
+        "www",
+        "www/",
+        "www/../ui/dist/theme.css",
+        "www/.hidden.js",
+        "www/zone-a/payload.wasm",
+        "www/zone-a/run.sh",
+        "www/zone-a/app.js.map",
+        "www/plugin.toml",
+        "www/app%2ejs",
         "plugins/tasks/bin/impromptu-tasks",
         "plugins/tasks/src/lib.rs",
     ] {
@@ -800,6 +816,98 @@ fn ota_bundle_derive_pubkey_sign_and_verify_dir_roundtrip() {
     )
     .expect("tamper asset");
     assert!(verify_ui_bundle_dir(&ota_dir, Some("0.2.0"), Some(&pub_hex)).is_err());
+
+    // Signed Zone A `www/**` bundle + fixed cross-language `asset_manifest_hash` vector
+    // shared verbatim with `ImpromptuIOSCoreTests.swift` and `mobile_release_test.sh`.
+    const EXPECTED_AM_HASH: &str = "d611ba00b69c0092";
+    let boot_css = b"body{margin:0}\n".to_vec();
+    let theme_css = b":root{--imp-v:1}\n".to_vec();
+    let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
+    let boot_sha = sha(&boot_css);
+    let theme_sha = sha(&theme_css);
+    let am_bytes = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "asset_manifest_hash": EXPECTED_AM_HASH,
+        "ui_version": EXPECTED_AM_HASH,
+        "assets": {
+            "ui/boot.css": {
+                "bytes": boot_css.len(),
+                "gzip_bytes": 31,
+                "mime": "text/css; charset=utf-8",
+                "sha16": &boot_sha[..16],
+                "sha256": boot_sha,
+            },
+            "ui/theme.css": {
+                "bytes": theme_css.len(),
+                "gzip_bytes": 37,
+                "mime": "text/css; charset=utf-8",
+                "sha16": &theme_sha[..16],
+                "sha256": theme_sha,
+            }
+        }
+    }))
+    .expect("serialize asset manifest");
+    let mut za_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    za_files.insert("ui/dist/asset_manifest.json".into(), am_bytes);
+    za_files.insert("ui/dist/theme.css".into(), theme_css.clone());
+    za_files.insert(
+        "www/index.html".into(),
+        b"<!doctype html><div id=\"imp-root\"></div>\n".to_vec(),
+    );
+    za_files.insert(
+        "www/zone-a/app.js".into(),
+        b"export const mountZoneA = () => {};\n".to_vec(),
+    );
+    za_files.insert(
+        "www/zone-a/zone_a.css".into(),
+        b".imp-za { display: block; }\n".to_vec(),
+    );
+    za_files.insert(
+        format!("www/assets/{EXPECTED_AM_HASH}/ui/theme.css"),
+        theme_css,
+    );
+    let za_entries = za_files
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                UiBundleFileEntry {
+                    bytes: v.len() as u64,
+                    sha256: sha(v),
+                },
+            )
+        })
+        .collect();
+    let mut za_manifest = UiBundleManifest {
+        asset_manifest_hash: EXPECTED_AM_HASH.into(),
+        files: za_entries,
+        key_id: None,
+        min_app_version: "0.2.0".into(),
+        plugins: BTreeMap::new(),
+        schema_version: UI_BUNDLE_SCHEMA_VERSION,
+        signature: None,
+        ui_version: "ota-zone-a-v1".into(),
+    };
+    sign_ui_bundle_manifest(&mut za_manifest, seed_hex, Some("pages-ota-v1".into()))
+        .expect("sign zone-a ota manifest");
+    let za_json = serde_json::to_string_pretty(&za_manifest).expect("serialize zone-a manifest");
+    let za_dir = tmp.path().join("zone-a-site/ui-bundle");
+    write_bundle_to_disk(&za_dir, &za_json, &za_files);
+    let za_verified = verify_ui_bundle_dir(&za_dir, Some("0.2.0"), Some(&pub_hex))
+        .expect("signed Zone A OTA bundle verifies with canonical asset_manifest_hash");
+    assert!(za_verified.files.contains_key("www/index.html"));
+    assert!(za_verified.files.contains_key("www/zone-a/app.js"));
+    assert!(za_verified.files.contains_key("www/zone-a/zone_a.css"));
+
+    // Tampered or missing `www/` asset fails closed.
+    fs::write(
+        za_dir.join("www/zone-a/app.js"),
+        b"export const mountZoneA = () => { throw 1; };\n",
+    )
+    .expect("tamper zone-a app.js");
+    assert!(verify_ui_bundle_dir(&za_dir, Some("0.2.0"), Some(&pub_hex)).is_err());
+    fs::remove_file(za_dir.join("www/zone-a/app.js")).expect("remove zone-a app.js");
+    assert!(verify_ui_bundle_dir(&za_dir, Some("0.2.0"), Some(&pub_hex)).is_err());
 }
 
 #[tokio::test]

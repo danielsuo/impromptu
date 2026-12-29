@@ -11,6 +11,8 @@ on:
       - 'packages/*/ui/**'
       - 'packages/*/assets/**'
       - 'packages/*/plugin.toml'
+      - 'mobile/src/**'
+      - 'mobile/tsconfig.json'
       - 'mobile/scripts/**'
       - 'mobile/rust/**'
       - '.github/workflows/ui-bundle.yml'
@@ -203,7 +205,6 @@ jobs:
             --site-dir "${SITE_DIR}"
             --demo-tool "${DEMO_BIN}"
             --min-app-version "${MIN_VER}"
-            --skip-zone-a
             --github-output "${GITHUB_OUTPUT}"
           )
           if [[ -n "${INPUT_UI_VERSION}" ]]; then
@@ -253,7 +254,7 @@ jobs:
           print("### Verified OTA UI bundle")
           print(f"- UI version: `{s['ui_version']}` (asset manifest `{s['asset_manifest_hash']}`)")
           print(f"- Minimum iOS app version: `v{s['min_app_version']}` (repo `v{s['app_version']}`)")
-          print(f"- Payload: `{s['files']}` files across `{s['plugins']}` plugin(s) (`{s['total_bytes']}` bytes)")
+          print(f"- Payload: `{s['files']}` files across `{s['plugins']}` plugin(s) + `{s['zone_a_files']}` Zone A `www/` file(s) (`{s['total_bytes']}` bytes)")
           print(f"- Ed25519 signed: `{str(s['signed']).lower()}`" + (f" (public key `{s['public_key_hex']}`)" if s.get("public_key_hex") else ""))
           print(f"- Deploy to GitHub Pages: `{deploy}`")
           PY
@@ -307,6 +308,7 @@ jobs:
           fi
           MANIFEST_URL="${BASE}/${MANIFEST_REL}"
           ASSET_URL="${MANIFEST_URL%/*}/ui/dist/asset_manifest.json"
+          ZONE_A_URL="${MANIFEST_URL%/*}/www/index.html"
           EXPECTED="${EXPECTED_MANIFEST_URL#"${EXPECTED_MANIFEST_URL%%[![:space:]]*}"}"
           EXPECTED="${EXPECTED%"${EXPECTED##*[![:space:]]}"}"
           if [[ -n "${EXPECTED}" && "${EXPECTED}" != "${MANIFEST_URL}" ]]; then
@@ -315,7 +317,7 @@ jobs:
           fi
           # Verify direct HTTP 200 with zero redirects (matching UIBundleManager's
           # SameOriginBundleRedirectGuard and catching CNAME 301/302 or http:// downgrades).
-          for probe_url in "${MANIFEST_URL}" "${ASSET_URL}"; do
+          for probe_url in "${MANIFEST_URL}" "${ASSET_URL}" "${ZONE_A_URL}"; do
             code="000"
             for attempt in $(seq 1 12); do
               if ! code="$(curl -sS --max-time 15 --max-redirs 0 -o /dev/null -w '%{http_code}' "${probe_url}")"; then

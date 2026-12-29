@@ -1111,6 +1111,7 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
         }
         if (!it) {
           it = buildItems().find((x) => x['id'] === id)
+            ?? (buildDensePipeline('24h', '').items as Array<Record<string, unknown>>).find((x) => x['id'] === id)
             ?? (buildTruncatedPipeline('24h', '').items as Array<Record<string, unknown>>).find((x) => x['id'] === id);
         }
         if (!it) { json(404, { ok: false, error: 'not found' }); return; }
@@ -2293,7 +2294,7 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
     assert.deepEqual(errors, [], 'zero uncaught page errors');
   });
 
-  it('GP S2 parity (EC1-EC5): frame-0 SWR, warm-frozen SSE, offline create, Needs You & peer triage, filters/#tags/>80, j/k focus restore & multi-space', async () => {
+  it('GP S2 parity (EC1-EC5): frame-0 SWR, warm-frozen SSE, offline create, pure Pipeline (no Needs You/Health), filters/#tags/>80, j/k focus restore & multi-space', async () => {
     const shotDir = process.env['IMP_SHOTS_DIR'] || process.env['IMP_TASKS_PIPELINE_SCREENSHOT_DIR'] || '';
     if (shotDir) mkdirSync(shotDir, { recursive: true });
     const capture = async (name: string) => {
@@ -2410,11 +2411,13 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
     await evalJs(`(() => { window.__tp.outboxState.ackAll(); window.__tp.setSync({ phase: 'live', lastSeq: ${rev} }); window.__tp.navigate({ task: '' }, { replace: true }); })()`);
     await waitFor(`document.querySelectorAll('.tp-item-row[data-task-id="' + ${JSON.stringify(offlineRow.taskId)} + '"]').length === 1 && document.querySelectorAll('.tp-item-row').length === 5`, 'EC2: ack merges with 0 duplicates');
 
-    // --- EC3: Standalone summary without needs_you_counts, rich Needs You strip, approvals dedup, proposals & collapsed peer triage ---
+    // --- EC3: Pure Pipeline view (no Needs You / Decisions / Attention / peer triage / Health tab, 0 view=needs_you GETs) ---
     resetState('healthy');
     needsYouGets = 0;
     summaryOverride = {
-      ok: true, store_id: 'default', preset: 'needs_decision', count: 1, default_tab: 'pipeline',
+      ok: true, store_id: 'default', preset: 'needs_decision', count: 4, default_tab: 'pipeline',
+      attention_count: 4, needs_decision_count: 1, proposal_count: 1, pending_tool_access_count: 1,
+      needs_you_counts: { total: 4, decision: 1, review: 1, triage: 1, stalled: 1 },
       running_count: 1, done_30m_count: 0, done_24h_count: 1,
       stage_counts: { blocked: 1, in_progress: 1, in_review: 0, approved: 1, todo: 1, done: 1 },
       merge_train: null,
@@ -2452,81 +2455,101 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
       dag_epoch: rev,
     };
     await send('Page.navigate', { url: `${origin}/?view=tasks&tab=pipeline&window=24h` });
-    await waitFor(`Boolean(document.querySelector('[data-part="needs-you"]')) && document.querySelectorAll('.imp-tasks-approval').length === 1`, 'EC3: standalone summary without needs_you_counts triggered Needs You fetch');
-    assert.ok(needsYouGets >= 1, 'EC3: standalone summary fetched /api/tasks?view=needs_you');
+    await waitFor(`document.querySelector('.tp-root')?.dataset.loadState === 'content' && document.querySelectorAll('.tp-item-row').length >= 3`, 'EC3: pure Pipeline loaded');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(needsYouGets, 0, 'EC3: 0 /api/tasks?view=needs_you GETs even with non-zero summary attention/decision counts');
 
     const nySnap = await evalJs<{
+      contentKids: string[];
+      hasNeedsYou: boolean;
+      hasHealthTab: boolean;
+      hasFlywheelEmbed: boolean;
+      tabs: string[];
       approvals: number;
       dupInbox: number;
       proposals: number;
       peerToggleExists: boolean;
-      peerExpanded: string | null;
       peerCards: number;
-      nyTaskNavKey: string | null;
       pipeTaskNavKey: string | null;
+      hasStageCard: boolean;
+      hasItemsCard: boolean;
+      flywheelReqs: string[];
     }>(`(() => ({
+      contentKids: [...(document.querySelector('#pane-tasks .imp-tasks-content')?.children ?? [])].map((e) => e.className),
+      hasNeedsYou: Boolean(document.querySelector('[data-part="needs-you"], .imp-tasks-needs-you, .imp-tasks-attention-card, [data-bucket]')),
+      hasHealthTab: Boolean(document.querySelector('[data-tab-id="health"], .imp-tasks-health')),
+      hasFlywheelEmbed: Boolean(document.querySelector('imp-flywheel-view, [data-widget="flywheel.dashboard"]')),
+      tabs: [...document.querySelectorAll('#tb-tabs button[data-tab-id]')].map((b) => b.dataset.tabId ?? ''),
       approvals: document.querySelectorAll('.imp-tasks-approval').length,
       dupInbox: document.querySelectorAll('[data-inbox-id="ap-1"]').length,
       proposals: document.querySelectorAll('[data-proposal-id="prop-1"]').length,
       peerToggleExists: Boolean(document.querySelector('[data-part="peer-triage-toggle"]')),
-      peerExpanded: document.querySelector('[data-part="peer-triage-toggle"]')?.getAttribute('aria-expanded') ?? null,
       peerCards: document.querySelectorAll('[data-triage-id="tr-peer-1"]').length,
-      nyTaskNavKey: document.querySelector('[data-part="needs-you"] [data-task-id="task-1"]')?.dataset.navKey ?? null,
       pipeTaskNavKey: document.querySelector('.tp-item-row[data-task-id="task-1"]')?.dataset.navKey ?? null,
+      hasStageCard: Boolean(document.querySelector('.tp-pipeline-card[data-section="pipeline"]')),
+      hasItemsCard: Boolean(document.querySelector('.tp-items-card[data-section="items"]')),
+      flywheelReqs: performance.getEntriesByType('resource').map((e) => e.name).filter((n) => n.includes('/api/flywheel')),
     }))()`);
-    assert.equal(nySnap.approvals, 1, 'EC3: task-attached pending_approval renders .imp-tasks-approval once');
-    assert.equal(nySnap.dupInbox, 0, 'EC3: 0 duplicate standalone [data-inbox-id] for task-attached approval');
-    assert.equal(nySnap.proposals, 1, 'EC3: proposal remains visible in Needs You');
-    assert.equal(nySnap.peerToggleExists, true, 'EC3: peer triage renders 1-line collapse toggle');
-    assert.equal(nySnap.peerExpanded, 'false', 'EC3: peer triage collapsed by default');
-    assert.equal(nySnap.peerCards, 0, 'EC3: peer triage cards hidden while collapsed');
-    assert.equal(nySnap.nyTaskNavKey, 'task:task-1');
-    assert.ok(nySnap.pipeTaskNavKey && nySnap.pipeTaskNavKey.startsWith('pipe:'), 'EC5: .tp-item-row disambiguates data-nav-key when task is also in visible Needs You');
+    assert.deepEqual(nySnap.contentKids, ['tp-root'], 'EC3: .tp-root is the sole child of .imp-tasks-content');
+    assert.equal(nySnap.hasNeedsYou, false, 'EC3: zero Needs You / Decisions / Attention blocks above Pipeline');
+    assert.equal(nySnap.hasHealthTab, false, 'EC3: zero Health tab in Tasks');
+    assert.equal(nySnap.hasFlywheelEmbed, false, 'EC3: zero embedded Flywheel view in Tasks');
+    assert.deepEqual(nySnap.tabs, ['pipeline', 'explore'], 'EC3: strictly 2 Tasks tabs');
+    assert.equal(nySnap.approvals, 0, 'EC3: zero inline approval cards in Pipeline');
+    assert.equal(nySnap.dupInbox, 0, 'EC3: zero inline inbox cards in Pipeline');
+    assert.equal(nySnap.proposals, 0, 'EC3: zero inline proposal cards in Pipeline');
+    assert.equal(nySnap.peerToggleExists, false, 'EC3: zero peer triage toggle in Pipeline');
+    assert.equal(nySnap.peerCards, 0, 'EC3: zero peer triage cards in Pipeline');
+    assert.equal(nySnap.pipeTaskNavKey, 'task:task-1', 'EC5: single-space .tp-item-row uses canonical task:<id> navKey');
+    assert.equal(nySnap.hasStageCard, true, 'EC3: pipeline stage strip rendered');
+    assert.equal(nySnap.hasItemsCard, true, 'EC3: pipeline items table rendered');
+    assert.deepEqual(nySnap.flywheelReqs, [], 'EC3: zero /api/flywheel/* requests from Tasks Pipeline');
 
-    // Capture non-empty Needs You + collapsed peer triage PNGs across 1440 / 443 / 375 and themes!
+    // Capture pure Pipeline PNGs (even with non-zero attention summary) across 1440 / 443 / 375 and themes.
     await evalJs(`window.__tp.setTheme({ theme: 'terminal-one-dark', scheme: 'dark', density: 1, textScale: 1 })`);
-    await capture('tp_1440_terminal_dark_needs_you.png');
+    await capture('tp_1440_terminal_dark_clean.png');
     await evalJs(`window.__tp.setUserPrefs({ theme: 'default', colorScheme: 'light' })`);
-    await capture('tp_1440_default_light_needs_you.png');
+    await capture('tp_1440_default_light_clean.png');
     await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
     await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await evalJs(`window.__tp.setUserPrefs({ theme: 'terminal-one-dark', colorScheme: 'dark' })`);
-    await capture('tp_443_terminal_dark_needs_you.png');
+    await capture('tp_443_terminal_dark_clean.png');
     await evalJs(`window.__tp.setUserPrefs({ theme: 'default', colorScheme: 'light' })`);
-    await capture('tp_443_default_light_needs_you.png');
+    await capture('tp_443_default_light_clean.png');
     await evalJs(`window.__tp.setUserPrefs({ theme: 'default', colorScheme: 'dark' })`);
-    await capture('tp_443_default_dark_needs_you.png');
+    await capture('tp_443_default_dark_clean.png');
     await send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
     await evalJs(`window.__tp.setUserPrefs({ theme: 'terminal-one-dark', colorScheme: 'dark' })`);
-    await capture('tp_375_terminal_dark_needs_you.png');
+    await capture('tp_375_terminal_dark_clean.png');
 
-    // Symmetric open/close of collapsed peer triage + auto-expand on filter=reason:triage.
+    // Even filter=needs_you and filter=reason:triage render no Needs You header block and issue 0 view=needs_you GETs.
     await send('Emulation.setTouchEmulationEnabled', { enabled: false });
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await clickTrusted('[data-part="peer-triage-toggle"]');
-    await waitFor(`document.querySelector('[data-part="peer-triage-toggle"]')?.getAttribute('aria-expanded') === 'true' && document.querySelectorAll('[data-triage-id="tr-peer-1"]').length === 1`, 'EC3: peer triage 1st click expands');
-    await clickTrusted('[data-part="peer-triage-toggle"]');
-    await waitFor(`document.querySelector('[data-part="peer-triage-toggle"]')?.getAttribute('aria-expanded') === 'false' && document.querySelectorAll('[data-triage-id="tr-peer-1"]').length === 0`, 'EC3: peer triage 2nd click collapses symmetrically');
+    await evalJs(`window.__tp.navigate({ filter: 'needs_you' }, { replace: true })`);
+    await waitFor(`window.__tp.getParams().filter === 'needs_you'`, 'EC3: filter=needs_you applied');
     await evalJs(`window.__tp.navigate({ filter: 'reason:triage' }, { replace: true })`);
-    await waitFor(`document.querySelector('[data-part="peer-triage-toggle"]')?.getAttribute('aria-expanded') === 'true' && document.querySelectorAll('[data-triage-id="tr-peer-1"]').length === 1`, 'EC3: filter=reason:triage auto-expands peer triage');
+    await waitFor(`window.__tp.getParams().filter === 'reason:triage'`, 'EC3: filter=reason:triage applied');
+    assert.equal(await evalJs<boolean>(`Boolean(document.querySelector('[data-part="needs-you"], [data-part="peer-triage-toggle"]'))`), false);
+    assert.equal(needsYouGets, 0, 'EC3: 0 view=needs_you GETs under filter=needs_you / reason:triage');
     await evalJs(`window.__tp.navigate({ filter: '' }, { replace: true })`);
-    await waitFor(`document.querySelector('[data-part="peer-triage-toggle"]')?.getAttribute('aria-expanded') === 'false'`, 'EC3: clearing filter re-collapses peer triage');
+    await waitFor(`!window.__tp.getParams().filter && document.querySelectorAll('.tp-item-row').length >= 3`, 'EC3: filter cleared');
 
-    // --- EC5: Keyboard j/k across Needs You + .tp-item-row without looping, plus scroll & focus restore ---
+    // --- EC5: Keyboard j/k across .tp-item-row without looping, plus scroll & focus restore ---
     const visitedKeys: string[] = [];
-    for (let i = 0; i < 7; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       await evalJs(`window.__tp.runCmd('tasks.cursor.next')`);
       const k = await evalJs<string>(`document.querySelector('[data-cursor="true"]')?.dataset.navKey ?? ''`);
       visitedKeys.push(k);
     }
-    assert.ok(visitedKeys.includes('task:task-1'), 'EC5: j/k visits Needs You task card');
-    assert.ok(visitedKeys.some((k) => k.startsWith('pipe:')), 'EC5: j/k advances past Needs You into disambiguated .tp-item-row without looping');
+    assert.ok(visitedKeys.includes('task:task-1'), 'EC5: j/k visits task-1 .tp-item-row');
     assert.ok(visitedKeys.includes('task:task-2'), 'EC5: j/k reaches subsequent .tp-item-row');
     await evalJs(`window.__tp.runCmd('tasks.cursor.prev')`);
     const prevKey = await evalJs<string>(`document.querySelector('[data-cursor="true"]')?.dataset.navKey ?? ''`);
     assert.ok(prevKey.length > 0 && prevKey !== visitedKeys[visitedKeys.length - 1], 'EC5: cursor.prev moves backward');
 
-    // Scroll & focus restore on task detail open -> close (Fix 3 regression!).
+    // Scroll & focus restore on task detail open -> close (Fix 3 regression; compact height ensures overflow).
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 420, deviceScaleFactor: 1, mobile: false });
+    await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
     await evalJs(`(() => {
       const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
       sc.scrollTop = 180;
@@ -2544,6 +2567,7 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
     }))()`);
     assert.equal(restoreSnap.activeTaskId, 'task-2', 'EC5: closing detail restores focus to clicked .tp-item-row');
     assert.ok(restoreSnap.scrollTop >= scrollBeforeOpen - 20, `EC5: closing detail restores scrollTop (got ${restoreSnap.scrollTop}, expected ~${scrollBeforeOpen})`);
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 
     // Fix 1 regression: switching from Pipeline (after Needs You subset load) to Explore must fetch full Explore list (not stay on 1-task subset).
     await clickTrusted('#tb-tabs button[data-tab-id="explore"]');

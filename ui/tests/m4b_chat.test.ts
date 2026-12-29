@@ -10,6 +10,11 @@ import { gzipSync } from 'node:zlib';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@imp/')) {
+      const base = specifier.slice(5).replace(/\.js$/, '');
+      const p = resolve(dirname(fileURLToPath(import.meta.url)), '..', `${base}.ts`);
+      if (existsSync(p)) return { url: pathToFileURL(p).href, shortCircuit: true };
+    }
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
       const base = specifier.replace(/\.js$/, '');
       const p = resolve(dirname(fileURLToPath(context.parentURL)), `${base}.ts`);
@@ -42,6 +47,7 @@ const {
 const { ImpMessage, normalizeMessageTime } = await import('../components/message.ts');
 const { attachMessageSelectScope, attachSurfaceLongPress, isUnoccupiedSurface, selectMessageBody, syncMessageAuthor } = await import('../components/message_helpers.ts');
 const { hasIcon } = await import('../components/icon.ts');
+const { formatDate } = await import('../core/format.ts');
 const { eventToStroke } = await import('../core/key.ts');
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
@@ -2879,5 +2885,204 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.equal(providerQueries.length, 1, 'set target with open popup match must re-evaluate target-scoped providers');
     assert.equal(providerQueries[0]!.targetId, 'task:3');
     clearOmniboxPersistence();
+  });
+
+  it('stamps <imp-message> <time>.title lazily on pointerenter/focusin, refreshes/clears on timestamp mutation, and adds audit focusin without listener leaks', async () => {
+    // 1. Exercise real ImpMessage._ensureChrome + _sync + disconnectedCallback/reconnect.
+    type LFn = (ev?: Record<string, unknown>) => void;
+    class MiniEl {
+      readonly tagName: string;
+      readonly ownerDocument: MiniDoc;
+      className = '';
+      textContent = '';
+      title = '';
+      hidden = false;
+      dateTime = '';
+      type = '';
+      name = '';
+      src = '';
+      size = '';
+      tone = '';
+      variant = '';
+      streaming = false;
+      ariaHidden = '';
+      tabIndex = -1;
+      dataset: Record<string, string> = {};
+      style: Record<string, string> = {};
+      parentElement: MiniEl | null = null;
+      children: MiniEl[] = [];
+      readonly attrs = new Map<string, string>();
+      readonly listeners = new Map<string, Set<LFn>>();
+      constructor(tag: string, doc: MiniDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get firstChild(): MiniEl | null { return this.children[0] ?? null; }
+      get lastChild(): MiniEl | null { return this.children[this.children.length - 1] ?? null; }
+      get childNodes(): MiniEl[] { return this.children; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      toggleAttribute(k: string, f?: boolean): boolean {
+        const next = f === undefined ? !this.attrs.has(k) : Boolean(f);
+        if (next) this.attrs.set(k, ''); else this.attrs.delete(k);
+        return next;
+      }
+      insertBefore(c: MiniEl, ref: MiniEl | null): MiniEl {
+        if (c.parentElement) c.parentElement.children = c.parentElement.children.filter((x) => x !== c);
+        c.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, c); else this.children.push(c);
+        return c;
+      }
+      appendChild(c: MiniEl): MiniEl { return this.insertBefore(c, null); }
+      append(...nodes: MiniEl[]): void { for (const n of nodes) this.appendChild(n); }
+      addEventListener(type: string, fn: LFn, opts?: { signal?: AbortSignal; once?: boolean }): void {
+        if (opts?.signal?.aborted) return;
+        const wrapped: LFn = opts?.once
+          ? (ev) => { this.listeners.get(type)?.delete(wrapped); fn(ev); }
+          : fn;
+        let s = this.listeners.get(type);
+        if (!s) { s = new Set(); this.listeners.set(type, s); }
+        s.add(wrapped);
+        opts?.signal?.addEventListener('abort', () => { s!.delete(wrapped); if (!s!.size) this.listeners.delete(type); }, { once: true });
+      }
+      emit(type: string, ev: Record<string, unknown> = {}): void {
+        for (const fn of [...(this.listeners.get(type) ?? [])]) fn(ev);
+      }
+      querySelector(sel: string): MiniEl | null {
+        if (sel.includes('swarm-audit-time')) return this.children.find((c) => c.className.includes('swarm-audit-time')) ?? null;
+        return null;
+      }
+    }
+    class MiniDoc {
+      readonly listeners = new Map<string, Set<LFn>>();
+      createElement(tag: string): MiniEl { return new MiniEl(tag, this); }
+      createTextNode(t: string): MiniEl { const n = new MiniEl('#text', this); n.textContent = t; return n; }
+      addEventListener(type: string, fn: LFn, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let s = this.listeners.get(type);
+        if (!s) { s = new Set(); this.listeners.set(type, s); }
+        s.add(fn);
+        opts?.signal?.addEventListener('abort', () => { s!.delete(fn); if (!s!.size) this.listeners.delete(type); }, { once: true });
+      }
+    }
+
+    const doc = new MiniDoc();
+    const t1 = Date.UTC(2026, 11, 28, 14, 30, 0);
+    const t2 = Date.UTC(2026, 11, 27, 9, 15, 0);
+    const mkMsgHost = (): InstanceType<typeof ImpMessage> & MiniEl => {
+      const base = new MiniEl('imp-message', doc);
+      const host = Object.assign(Object.create(ImpMessage.prototype) as InstanceType<typeof ImpMessage> & MiniEl, base);
+      for (const k of ['setAttribute', 'getAttribute', 'hasAttribute', 'removeAttribute', 'toggleAttribute', 'insertBefore', 'appendChild', 'append', 'addEventListener', 'emit'] as const) {
+        (host as unknown as Record<string, unknown>)[k] = MiniEl.prototype[k].bind(host);
+      }
+      Object.defineProperty(host, 'firstChild', { get: () => host.children[0] ?? null, configurable: true });
+      return host;
+    };
+
+    const msg = mkMsgHost();
+    msg.author = 'Mira';
+    msg.timestamp = t1;
+    let ac = new AbortController();
+    (msg as unknown as Record<string, unknown>)['_ac'] = ac;
+    (msg as unknown as { _ensureChrome: (s: AbortSignal) => void; _sync: () => void })._ensureChrome(ac.signal);
+    (msg as unknown as { _sync: () => void })._sync();
+    const timeEl = (msg as unknown as Record<string, unknown>)['_timeEl'] as MiniEl;
+
+    // Zero eager Intl formatting on initial mount/render: title stays empty until pointerenter or focusin.
+    assert.equal(timeEl.title, '');
+    assert.equal(msg.listeners.get('pointerenter')?.size, 1);
+    assert.equal(msg.listeners.get('focusin')?.size, 1);
+
+    // Reconnect (abort + _ensureChrome) must not leak duplicate listeners.
+    ac.abort();
+    assert.equal(msg.listeners.get('pointerenter')?.size ?? 0, 0);
+    assert.equal(msg.listeners.get('focusin')?.size ?? 0, 0);
+    ac = new AbortController();
+    (msg as unknown as Record<string, unknown>)['_ac'] = ac;
+    (msg as unknown as { _ensureChrome: (s: AbortSignal) => void; _sync: () => void })._ensureChrome(ac.signal);
+    (msg as unknown as { _sync: () => void })._sync();
+    assert.equal(msg.listeners.get('pointerenter')?.size, 1);
+    assert.equal(msg.listeners.get('focusin')?.size, 1);
+    assert.equal(timeEl.title, '');
+
+    // pointerenter stamps full style:'long' title.
+    msg.emit('pointerenter');
+    assert.equal(timeEl.title, formatDate(t1, { style: 'long' }));
+
+    // Timestamp mutation after title was populated updates title immediately.
+    msg.timestamp = t2;
+    assert.equal(timeEl.title, formatDate(t2, { style: 'long' }));
+
+    // Clearing to literal ('just now') via attributeChangedCallback (which mirrors real custom-element setAttribute),
+    // empty (''), or out-of-range clears title cleanly.
+    const setAttr = msg.setAttribute.bind(msg);
+    const rmAttr = msg.removeAttribute.bind(msg);
+    msg.setAttribute = (k: string, v: string): void => {
+      const prev = msg.getAttribute(k);
+      setAttr(k, v);
+      if (ImpMessage.observedAttributes.includes(k as (typeof ImpMessage.observedAttributes)[number])) {
+        msg.attributeChangedCallback(k, prev, v);
+      }
+    };
+    msg.removeAttribute = (k: string): void => {
+      const prev = msg.getAttribute(k);
+      rmAttr(k);
+      if (ImpMessage.observedAttributes.includes(k as (typeof ImpMessage.observedAttributes)[number])) {
+        msg.attributeChangedCallback(k, prev, null);
+      }
+    };
+    msg.timestamp = 'just now';
+    assert.equal(timeEl.title, '');
+    msg.timestamp = t1;
+    // After clearing to non-date, title stays lazy again until next hover/focus.
+    assert.equal(timeEl.title, '');
+    msg.emit('focusin');
+    assert.equal(timeEl.title, formatDate(t1, { style: 'long' }));
+    msg.timestamp = '';
+    assert.equal(timeEl.title, '');
+    msg.timestamp = t2;
+    assert.equal(timeEl.title, '');
+    msg.emit('focusin');
+    assert.equal(timeEl.title, formatDate(t2, { style: 'long' }));
+    msg.timestamp = 1e16;
+    assert.equal(timeEl.title, '');
+    ac.abort();
+
+    // 2. Exercise real swarm renderStreamRow for audit-cluster focusin/pointerenter + message data-full-time parity.
+    const { renderStreamRow } = await import('../../packages/swarm/ui/message_body.ts');
+    const swarmBodySrc = readFileSync(join(ROOT_DIR, 'packages', 'swarm', 'ui', 'message_body.ts'), 'utf8');
+    assert.ok(!swarmBodySrc.includes('.imp-message-time'), 'swarm message_body.ts must not duplicate <imp-message> <time>.title stamping');
+    assert.ok(swarmBodySrc.includes("im.setAttribute('data-full-time'"), 'swarm message_body.ts must preserve data-full-time');
+    const auditAc = new AbortController();
+    const auditHooks = { signal: auditAc.signal, getKnowledge: () => new Map() } as unknown as Parameters<typeof renderStreamRow>[2];
+    const mkAuditMsg = (id: string, createdAt: number) => ({
+      id, author: 'system', authorKind: 'system' as const, body: 'Updated', createdAt,
+      status: 'sent' as const, pending: false, tainted: false, replyCount: 0, replyAuthors: [],
+      mentions: [], about: [], cites: [], attachments: [], reactions: [],
+    });
+    const clusterRow = renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'audit-cluster', key: 'ac-1', expanded: false, messages: [mkAuditMsg('a1', t1)] },
+      auditHooks,
+      { nowMs: Date.UTC(2026, 11, 29, 12, 0, 0) },
+    ) as unknown as MiniEl;
+    const clusterTime = clusterRow.children.find((c) => c.className === 'swarm-audit-time')!;
+    assert.equal(clusterRow.tabIndex, 0, 'audit-cluster row must be keyboard-focusable');
+    assert.equal(clusterTime.title, '', 'audit-cluster must avoid eager Intl formatting on mount');
+    clusterRow.emit('focusin');
+    assert.equal(clusterTime.title, formatDate(t1, { style: 'long' }), 'focusin on focusable audit-cluster row stamps auditTime.title');
+    assert.equal(clusterRow.listeners.get('focusin')?.size ?? 0, 0, 'once: true removes focusin listener after firing');
+
+    const singleAudit = renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'audit', key: 'a-2', message: mkAuditMsg('a2', t2) },
+      auditHooks,
+      { nowMs: Date.UTC(2026, 11, 29, 12, 0, 0) },
+    ) as unknown as MiniEl;
+    const singleTime = singleAudit.children.find((c) => c.className === 'swarm-audit-time')!;
+    assert.equal(singleTime.title, '');
+    singleAudit.emit('pointerenter');
+    assert.equal(singleTime.title, formatDate(t2, { style: 'long' }));
+    auditAc.abort();
   });
 });

@@ -30,16 +30,17 @@ usage() {
   cat <<'EOF'
 Usage: mobile/scripts/publish_ota_bundle.sh --site-dir <DIR> [options]
 
-Packs the exact full Impromptu Web UI (ui/ + packages/*/ui/dist/) via
-mobile/scripts/sync_bundle.sh, enforces fail-closed Ed25519 signing and
-imp-mobile-demo verify-bundle validation (Apple Guideline 2.5.2 interpreted-asset
-allowlist, exact per-file SHA-256 + byte lengths, canonical asset_manifest_hash,
-and min_app_version <= app_version), and atomically stages a single-origin static
-HTTPS site at <SITE_DIR>:
+Packs the exact full Impromptu Web UI (ui/ + packages/*/ui/dist/) and Zone A
+web shell (www/) via mobile/scripts/sync_bundle.sh, enforces fail-closed Ed25519
+signing and imp-mobile-demo verify-bundle validation (Apple Guideline 2.5.2
+interpreted-asset allowlist, exact per-file SHA-256 + byte lengths, canonical
+asset_manifest_hash, and min_app_version <= app_version), and atomically stages
+a single-origin static HTTPS site at <SITE_DIR>:
   - <SITE_DIR>/index.html
   - <SITE_DIR>/ui-bundle/ui-bundle-manifest.json
   - <SITE_DIR>/ui-bundle/ui/**
   - <SITE_DIR>/ui-bundle/plugins/**
+  - <SITE_DIR>/ui-bundle/www/**
 
 Options:
   --site-dir <DIR>                  Destination static site directory (required)
@@ -55,7 +56,7 @@ Options:
   --allow-unsigned                  Allow unsigned SHA-256-only staging when signing
                                     secret AND expected public key are both unset
   --skip-frontend-build             Reuse existing ui/dist/ + packages/*/ui/dist/
-  --skip-zone-a                     Skip staging mobile/www/ during sync_bundle.sh
+  --skip-zone-a                     Skip rebuilding mobile/www/ (packs pre-staged mobile/www/ if present)
   --skip-store                      Skip seeding/verifying demo.sqlite during staging
   --github-output <FILE>            Append structured key=value outputs for GitHub Actions
   -h, --help                        Show this help
@@ -270,6 +271,9 @@ if [[ "${SKIP_FRONTEND_BUILD}" == "1" ]]; then
 fi
 if [[ "${SKIP_ZONE_A}" == "1" ]]; then
   SYNC_ARGS+=(--skip-zone-a)
+else
+  # Stage Zone A into WORK_DIR so publishing never mutates <root>/mobile/{dist,www}.
+  SYNC_ARGS+=(--www "${WORK_DIR}/www")
 fi
 if [[ "${SKIP_STORE}" == "1" ]]; then
   SYNC_ARGS+=(--skip-store)
@@ -312,6 +316,7 @@ SUMMARY_FILE="${WORK_DIR}/summary.json"
   "${HAVE_SIGNING_KEY}" \
   "${DERIVED_PUBLIC_KEY_HEX}" \
   "${SKIP_STORE}" \
+  "${SKIP_ZONE_A}" \
   "${GITHUB_OUTPUT_PATH}" > "${SUMMARY_FILE}" <<'PY'
 from __future__ import annotations
 
@@ -330,7 +335,8 @@ app_version = sys.argv[4]
 signed = sys.argv[5] == "1"
 public_key_hex = sys.argv[6]
 skip_store = sys.argv[7] == "1"
-gh_out = sys.argv[8]
+skip_zone_a = sys.argv[8] == "1"
+gh_out = sys.argv[9]
 
 ALLOWED_EXTS = {
     "html", "js", "mjs", "css", "json", "svg", "png", "jpg", "jpeg",
@@ -368,6 +374,8 @@ for dirpath, dirnames, filenames in os.walk(stage_ui, followlinks=False):
         if rel == "ui-bundle-manifest.json":
             continue
         parts = rel.split("/")
+        if len(parts) < 2 or parts[0] not in ("ui", "plugins", "www"):
+            raise SystemExit(f"error: disallowed root directory in OTA ui-bundle: {rel}")
         is_plugin_toml = len(parts) == 3 and parts[0] == "plugins" and parts[2] == "plugin.toml"
         ext = name.rsplit(".", 1)[1].lower() if "." in name else ""
         if not is_plugin_toml and ext not in ALLOWED_EXTS:
@@ -378,6 +386,10 @@ for dirpath, dirnames, filenames in os.walk(stage_ui, followlinks=False):
 if actual != declared:
     diff = sorted(actual.symmetric_difference(declared))[:5]
     raise SystemExit(f"error: OTA ui-bundle file set mismatch: {diff}")
+
+zone_a_file_count = sum(1 for rel in declared if rel.startswith("www/"))
+if not skip_zone_a and "www/index.html" not in declared:
+    raise SystemExit("error: expected Zone A entry point www/index.html in OTA ui-bundle-manifest.json")
 
 ui_version = str(manifest["ui_version"])
 asset_manifest_hash = str(manifest["asset_manifest_hash"])
@@ -458,6 +470,7 @@ summary: dict[str, object] = {
     "site_dir": str(site_dir),
     "total_bytes": total_bytes,
     "ui_version": ui_version,
+    "zone_a_files": zone_a_file_count,
 }
 
 if gh_out:
@@ -471,6 +484,7 @@ if gh_out:
         fh.write(f"key_id={key_id}\n")
         fh.write(f"file_count={file_count}\n")
         fh.write(f"plugin_count={plugin_count}\n")
+        fh.write(f"zone_a_file_count={zone_a_file_count}\n")
         fh.write(f"total_bytes={total_bytes}\n")
         fh.write(f"demo_sqlite_bytes={demo_sqlite_bytes}\n")
         fh.write("manifest_relpath=ui-bundle/ui-bundle-manifest.json\n")

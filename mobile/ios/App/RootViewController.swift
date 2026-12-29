@@ -26,8 +26,23 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private lazy var ssoController = SSOAuthController(presenter: self)
     private var instanceManager: InstanceViewManager!
     private var demoController: EmbeddedDemoController!
+    private let bundledZoneARootURL = Bundle.main.resourceURL?
+        .appendingPathComponent(ImpromptuConstants.bundledZoneADirectory, isDirectory: true)
+        .standardizedFileURL
+    private var zoneASchemeHandler: ZoneASchemeHandler!
     private var zoneAWebView: WKWebView!
     private var zoneAReady = false
+    private var zoneAResolveGeneration: UInt64 = 0
+    private var zoneALoadGeneration: UInt64 = 0
+    private var zoneACurrentNavigation: WKNavigation?
+    private var zoneACurrentLoadCommitted = false
+    private var zoneALoadedSource: UIBundleSource = .bundled
+    private var zoneALoadedVersion: String?
+    private var zoneALoadedRootURL: URL?
+    private var zoneADidLoadRegistryForCurrentLoad = false
+    private var zoneAEnteredAutoOpenForCurrentLoad = false
+    private var zoneABootWatchdogTask: Task<Void, Never>?
+    private var zoneAReloadPendingOnShow = false
     private var pendingZoneAEvents: [ZoneANativeEvent] = []
     private var pendingIncomingURLs: [URL] = []
     private struct ActiveOpen {
@@ -161,8 +176,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         )
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.liveActivityManager.reconcileOnLaunch()
-            _ = await self.directStoreCoordinator.restoreSavedProfilesIfPresent()
+            await self.reloadZoneAForActiveBundle(force: true)
             let initialBundleStatus = await self.uiBundleManager.status()
             self.uiBundleUpdateCoordinator.recordExternalStatus(
                 initialBundleStatus,
@@ -170,8 +184,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 loadedVersion: self.demoController.loadedUIVersion
             )
             self.syncUIBundleBanner()
+            await self.liveActivityManager.reconcileOnLaunch()
+            _ = await self.directStoreCoordinator.restoreSavedProfilesIfPresent()
         }
-        loadZoneA()
     }
 
     override func viewSafeAreaInsetsDidChange() {
@@ -223,10 +238,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     // MARK: - Setup
 
     private func setupZoneA() {
-        let wwwRoot = Bundle.main.resourceURL?.appendingPathComponent("www", isDirectory: true)
+        let schemeHandler = ZoneASchemeHandler(wwwRoot: bundledZoneARootURL)
+        self.zoneASchemeHandler = schemeHandler
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
-        config.setURLSchemeHandler(ZoneASchemeHandler(wwwRoot: wwwRoot), forURLScheme: ImpromptuConstants.zoneAScheme)
+        config.setURLSchemeHandler(schemeHandler, forURLScheme: ImpromptuConstants.zoneAScheme)
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
         let ucc = WKUserContentController()
@@ -367,9 +383,202 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         ])
     }
 
-    private func loadZoneA() {
+    private func scheduleZoneAReloadForActiveBundle(force: Bool = false, yieldFirst: Bool = false) {
+        guard isViewLoaded else { return }
+        if !zoneBContainer.isHidden {
+            // Defer reloading Zone A while Zone B/Demo covers it so Zone A's
+            // auto_open_last_instance boot path cannot close Demo or prompt biometrics.
+            zoneAReloadPendingOnShow = true
+            return
+        }
+        Task { @MainActor [weak self] in
+            if yieldFirst {
+                await Task.yield()
+            }
+            guard let self else { return }
+            if !self.zoneBContainer.isHidden {
+                self.zoneAReloadPendingOnShow = true
+                return
+            }
+            await self.reloadZoneAForActiveBundle(force: force)
+        }
+    }
+
+    private func reloadZoneAForActiveBundle(force: Bool) async {
+        guard isViewLoaded else { return }
+        zoneAResolveGeneration &+= 1
+        let resolveGen = zoneAResolveGeneration
+        let resolution = await uiBundleManager.resolveZoneARoot(bundledFallback: bundledZoneARootURL)
+        guard zoneAResolveGeneration == resolveGen else { return }
+        if !force,
+           zoneALoadedVersion != nil,
+           zoneALoadedSource == resolution.source,
+           zoneALoadedVersion == resolution.version,
+           zoneALoadedRootURL == resolution.rootURL {
+            zoneAReloadPendingOnShow = false
+            return
+        }
+        if resolution.source == .hotReload {
+            try? await uiBundleManager.beginBootAttempt(uiVersion: resolution.version, surface: .zoneA)
+            guard zoneAResolveGeneration == resolveGen else { return }
+        }
+        loadZoneA(from: resolution)
+    }
+
+    private func loadZoneA(from resolution: ZoneARootResolution) {
         guard let url = URL(string: "capacitor://localhost/index.html") else { return }
-        zoneAWebView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        zoneALoadGeneration &+= 1
+        let gen = zoneALoadGeneration
+        zoneABootWatchdogTask?.cancel()
+        zoneABootWatchdogTask = nil
+        zoneAReady = false
+        zoneACurrentLoadCommitted = false
+        zoneADidLoadRegistryForCurrentLoad = false
+        zoneAEnteredAutoOpenForCurrentLoad = false
+        zoneAReloadPendingOnShow = false
+        zoneALoadedSource = resolution.source
+        zoneALoadedVersion = resolution.version
+        zoneALoadedRootURL = resolution.rootURL
+        zoneASchemeHandler.updateWWWRoot(resolution.rootURL)
+        zoneACurrentNavigation = zoneAWebView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+
+        guard resolution.source == .hotReload else { return }
+        let expectedVersion = resolution.version
+        let timeout = ImpromptuConstants.uiBundleBootTimeoutSeconds
+        zoneABootWatchdogTask = Task { @MainActor [weak self] in
+            let outcome = await UIBundleBootWatchdog.awaitReady(
+                timeoutSeconds: timeout,
+                isActive: { UIApplication.shared.applicationState == .active },
+                isCommitted: { [weak self] in
+                    guard let self else { return false }
+                    return self.zoneALoadGeneration == gen && self.zoneACurrentLoadCommitted
+                },
+                probeReady: { [weak self] in
+                    guard let self, self.zoneALoadGeneration == gen else { return false }
+                    return await self.probeZoneABootReady()
+                }
+            )
+            guard let self, !Task.isCancelled, self.zoneALoadGeneration == gen else { return }
+            self.zoneABootWatchdogTask = nil
+            switch outcome {
+            case .ready:
+                if let confirmed = try? await self.uiBundleManager.confirmBootReady(
+                    uiVersion: expectedVersion,
+                    surface: .zoneA
+                ) {
+                    guard self.zoneALoadGeneration == gen else { return }
+                    self.emitZoneAEvent(.uiBundleUpdated(status: confirmed))
+                    self.uiBundleUpdateCoordinator.recordExternalStatus(
+                        confirmed,
+                        isWebViewActive: self.demoController.isActive,
+                        loadedVersion: self.demoController.loadedUIVersion
+                    )
+                    self.syncUIBundleBanner()
+                }
+            case .timedOut:
+                self.handleZoneABootFailure(
+                    expectedVersion: expectedVersion,
+                    generation: gen,
+                    reason: "Zone A UI bundle '\(expectedVersion)' exceeded \(Int(timeout))s boot handshake timeout"
+                )
+            case .cancelled:
+                return
+            }
+        }
+    }
+
+    private func markZoneAAutoOpenProgressIfBooting() {
+        if zoneACurrentLoadCommitted, zoneADidLoadRegistryForCurrentLoad {
+            zoneAEnteredAutoOpenForCurrentLoad = true
+        }
+    }
+
+    private func probeZoneABootReady() async -> Bool {
+        guard let webView = zoneAWebView else { return false }
+        let probe = """
+        const root = document.getElementById('imp-root');
+        const main = root && root.querySelector('imp-shell[data-widget="zone-a.shell"] [data-slot="main"]');
+        if (document.readyState === 'loading' || !root || !main || main.childElementCount === 0) {
+          return 'pending';
+        }
+        return root.dataset.zoneAReady === '1' ? 'ready' : 'mounted';
+        """
+        do {
+            let result = try await webView.callAsyncJavaScript(probe, arguments: [:], in: nil, contentWorld: .page)
+            guard let state = result as? String else { return false }
+            if state == "ready" {
+                return true
+            }
+            // When auto_open_last_instance waits on Face ID or a slow server probe before
+            // main.ts sets data-zone-a-ready="1", a mounted shell that already finished
+            // registryLoad and invoked the auto-open bridge call has booted cleanly.
+            return state == "mounted" && zoneAEnteredAutoOpenForCurrentLoad
+        } catch {
+            return false
+        }
+    }
+
+    private func handleZoneABootFailure(expectedVersion: String, generation: UInt64, reason: String) {
+        guard zoneALoadGeneration == generation,
+              zoneALoadedSource == .hotReload,
+              zoneALoadedVersion == expectedVersion else { return }
+        zoneALoadGeneration &+= 1
+        let recoveryGen = zoneALoadGeneration
+        zoneAResolveGeneration &+= 1
+        let resolveGen = zoneAResolveGeneration
+        zoneABootWatchdogTask?.cancel()
+        zoneABootWatchdogTask = nil
+        zoneACurrentNavigation = nil
+        zoneACurrentLoadCommitted = false
+        zoneAReady = false
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.zoneALoadGeneration == recoveryGen,
+                  self.zoneAResolveGeneration == resolveGen else { return }
+            let current = await self.uiBundleManager.status()
+            guard self.zoneALoadGeneration == recoveryGen,
+                  self.zoneAResolveGeneration == resolveGen else { return }
+            var rolledBack: UIBundleStatus?
+            if current.activeSource == .hotReload, current.activeVersion == expectedVersion {
+                rolledBack = try? await self.uiBundleManager.rollback(reason: reason)
+                guard self.zoneALoadGeneration == recoveryGen,
+                      self.zoneAResolveGeneration == resolveGen else { return }
+            }
+            let nextResolution = await self.uiBundleManager.resolveZoneARoot(bundledFallback: self.bundledZoneARootURL)
+            guard self.zoneALoadGeneration == recoveryGen,
+                  self.zoneAResolveGeneration == resolveGen else { return }
+            if nextResolution.source == .hotReload, nextResolution.version == expectedVersion {
+                // Fail closed straight to immutable Bundle.main/www if rollback could not
+                // advance away from the failing version, so Zone A can never loop or brick.
+                self.loadZoneA(from: ZoneARootResolution(
+                    rootURL: self.bundledZoneARootURL,
+                    source: .bundled,
+                    version: current.bundledVersion
+                ))
+            } else {
+                if nextResolution.source == .hotReload {
+                    try? await self.uiBundleManager.beginBootAttempt(
+                        uiVersion: nextResolution.version,
+                        surface: .zoneA
+                    )
+                    guard self.zoneALoadGeneration == recoveryGen,
+                          self.zoneAResolveGeneration == resolveGen else { return }
+                }
+                self.loadZoneA(from: nextResolution)
+            }
+            if let rolledBack {
+                self.emitZoneAEvent(.uiBundleUpdated(status: rolledBack))
+                if self.demoController.isActive {
+                    await self.demoController.hotReloadActiveBundle(expectedVersion: rolledBack.activeVersion)
+                }
+                self.uiBundleUpdateCoordinator.recordExternalStatus(
+                    rolledBack,
+                    isWebViewActive: self.demoController.isActive,
+                    loadedVersion: self.demoController.loadedUIVersion
+                )
+                self.syncUIBundleBanner()
+            }
+        }
     }
 
     private func observeKeyboard() {
@@ -523,6 +732,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         syncUIBundleBanner()
         zoneAWebView.accessibilityElementsHidden = false
         updateZoneAInsets(currentSafeInsets())
+        if zoneAReloadPendingOnShow {
+            scheduleZoneAReloadForActiveBundle(force: false)
+        }
     }
 
     private func cancelActiveOpen(advanceToken: Bool) {
@@ -863,6 +1075,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                         self.emitZoneAEvent(.uiBundleUpdated(status: updated))
                         if updated.pinnedToBundled {
                             self.clearUIBundleBannerAndPendingReload()
+                            self.zoneASchemeHandler?.updateWWWRoot(self.bundledZoneARootURL)
+                            self.scheduleZoneAReloadForActiveBundle(force: false)
                             await self.demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
                         }
                     }
@@ -964,10 +1178,17 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             guard let self else { return }
             let applied = await self.uiBundleUpdateCoordinator.applyPendingUpdate { activated in
                 self.emitZoneAEvent(.uiBundleUpdated(status: activated))
-                if self.demoController.isActive {
+                if !self.zoneBContainer.isHidden {
+                    self.zoneAReloadPendingOnShow = true
                     self.syncUIBundleBanner()
-                    await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
+                    if self.demoController.isActive {
+                        await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
+                    }
                 } else {
+                    await self.reloadZoneAForActiveBundle(force: false)
+                    if self.demoController.isActive {
+                        await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
+                    }
                     self.showingManualUIBundleFeedback = true
                     self.scheduleTransientUIBundleBannerDismissIfNeeded()
                     self.syncUIBundleBanner()
@@ -1185,7 +1406,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func dispatchZoneA(_ request: ZoneARequest) async throws -> JSONValue {
         switch request {
         case .registryLoad:
+            let loadGen = zoneALoadGeneration
+            let wasCommitted = zoneACurrentLoadCommitted
             let snapshot = try await coordinator.loadReconciledRegistry()
+            if wasCommitted, zoneALoadGeneration == loadGen {
+                zoneADidLoadRegistryForCurrentLoad = true
+            }
             applyTheme(snapshot.registry.prefs.theme)
             if !snapshot.repairRequiredPairingIds.isEmpty {
                 Task { @MainActor [weak self] in
@@ -1210,6 +1436,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return .object(["ok": .bool(true)])
 
         case let .serverProbe(baseURL, timeoutMs):
+            markZoneAAutoOpenProgressIfBooting()
             let result = await coordinator.probeServer(rawBaseURL: baseURL, timeoutMs: timeoutMs)
             return result.toJSONValue()
 
@@ -1228,6 +1455,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return result.toJSONValue()
 
         case let .instanceOpen(pairingId, mode, route):
+            markZoneAAutoOpenProgressIfBooting()
             return try await openInstance(pairingId: pairingId, mode: mode, route: route).reply
 
         case let .instanceDisconnect(pairingId):
@@ -1272,6 +1500,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return .object(["submitted": .bool(submitted)])
 
         case let .biometricUnlock(reason):
+            markZoneAAutoOpenProgressIfBooting()
             let unlocked = await evaluateBiometric(reason: reason)
             return .object(["unlocked": .bool(unlocked)])
 
@@ -1304,9 +1533,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             emitZoneAEvent(.uiBundleUpdated(status: updated))
             if pinned {
                 clearUIBundleBannerAndPendingReload()
+                zoneASchemeHandler?.updateWWWRoot(bundledZoneARootURL)
                 if demoController.isActive {
                     await demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
                 }
+                scheduleZoneAReloadForActiveBundle(force: false, yieldFirst: true)
             }
             return updated.toJSONValue()
 
@@ -1314,9 +1545,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let updated = try await uiBundleManager.resetToBundled()
             emitZoneAEvent(.uiBundleUpdated(status: updated))
             clearUIBundleBannerAndPendingReload()
+            zoneASchemeHandler?.updateWWWRoot(bundledZoneARootURL)
             if demoController.isActive {
                 await demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
             }
+            scheduleZoneAReloadForActiveBundle(force: false, yieldFirst: true)
             return updated.toJSONValue()
         }
     }
@@ -1855,11 +2088,18 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let current = zoneACurrentNavigation, navigation == current {
+            zoneACurrentLoadCommitted = true
+        }
         updateZoneAInsets(currentSafeInsets())
         updateZoneAConstraints(networkMonitor.currentConstraints())
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let current = zoneACurrentNavigation, navigation == current else {
+            return
+        }
+        zoneACurrentLoadCommitted = true
         zoneAReady = true
         updateZoneAInsets(currentSafeInsets())
         let constraints = networkMonitor.currentConstraints()
@@ -1877,9 +2117,55 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
     }
 
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard shouldTreatZoneANavigationErrorAsBootFailure(navigation: navigation, error: error),
+              let expectedVersion = zoneALoadedVersion else { return }
+        handleZoneABootFailure(
+            expectedVersion: expectedVersion,
+            generation: zoneALoadGeneration,
+            reason: "Zone A provisional navigation failed: \(error.localizedDescription)"
+        )
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard shouldTreatZoneANavigationErrorAsBootFailure(navigation: navigation, error: error),
+              let expectedVersion = zoneALoadedVersion else { return }
+        handleZoneABootFailure(
+            expectedVersion: expectedVersion,
+            generation: zoneALoadGeneration,
+            reason: "Zone A navigation failed: \(error.localizedDescription)"
+        )
+    }
+
+    private func shouldTreatZoneANavigationErrorAsBootFailure(navigation: WKNavigation?, error: Error) -> Bool {
+        guard zoneALoadedSource == .hotReload, zoneABootWatchdogTask != nil else {
+            return false
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return false
+        }
+        guard let current = zoneACurrentNavigation, let navigation, navigation == current else {
+            return false
+        }
+        return true
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         zoneAReady = false
-        loadZoneA()
+        zoneACurrentLoadCommitted = false
+        if zoneALoadedSource == .hotReload,
+           zoneABootWatchdogTask != nil,
+           let expectedVersion = zoneALoadedVersion {
+            handleZoneABootFailure(
+                expectedVersion: expectedVersion,
+                generation: zoneALoadGeneration,
+                reason: "Zone A WebContent process terminated during UI boot"
+            )
+        } else {
+            zoneALoadedVersion = nil
+            scheduleZoneAReloadForActiveBundle(force: true)
+        }
     }
 
     func webView(
@@ -1929,6 +2215,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func embeddedDemoDidUpdateUIBundle(_ status: UIBundleStatus) {
+        if status.activeSource == .bundled, zoneALoadedSource == .hotReload {
+            zoneASchemeHandler?.updateWWWRoot(bundledZoneARootURL)
+            scheduleZoneAReloadForActiveBundle(force: false)
+        } else if status.activeSource == .hotReload, status.activeVersion != zoneALoadedVersion {
+            scheduleZoneAReloadForActiveBundle(force: false)
+        }
         emitZoneAEvent(.uiBundleUpdated(status: status))
         uiBundleUpdateCoordinator.recordExternalStatus(
             status,

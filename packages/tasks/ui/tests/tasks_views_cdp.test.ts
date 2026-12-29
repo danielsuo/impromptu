@@ -261,17 +261,15 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
   let origin = '';
   let seq = 0;
   let emptyNeedsYou = false;
-  let mockTriageItems: Array<Record<string, unknown>> = [];
-  let mockInboxItems: Array<Record<string, unknown>> = [];
-  let mockInboxItemsByStore: Record<string, Array<Record<string, unknown>>> | null = null;
-  let mockApprovals: Array<Record<string, unknown>> = [];
+  const mockTriageItems: Array<Record<string, unknown>> = [];
+  const mockInboxItems: Array<Record<string, unknown>> = [];
+  const mockInboxItemsByStore: Record<string, Array<Record<string, unknown>>> | null = null;
+  const mockApprovals: Array<Record<string, unknown>> = [];
   let mockExtraTasks: Array<Record<string, unknown>> = [];
   let mockPromoteState: Record<string, unknown> | null = null;
   let exploreChunkLoads = 0;
   let exploreApiCalls: string[] = [];
   let doneFetches = 0;
-  let holdStallPatch = false;
-  let releaseStallPatch: (() => void) | null = null;
   interface LargeFixture {
     active: Array<Record<string, unknown>>;
     done: Array<Record<string, unknown>>;
@@ -515,10 +513,6 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
         req.on('end', () => {
           const parsedBody = raw ? JSON.parse(raw) as Record<string, unknown> : {};
           mutations.push({ method: req.method!, path, body: parsedBody });
-          if (holdStallPatch && path === '/api/tasks/t-stall') {
-            releaseStallPatch = () => json(200, { ok: true, store_id: 'default', node_version: 2 });
-            return;
-          }
           if (holdMutationPaths.has(path)) {
             heldMutations.push({ path, body: parsedBody, reply: json });
             return;
@@ -624,7 +618,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
-  it('renders Pipeline Needs You 4 buckets, Explore Map/Flow/Asks, <imp-drawer>, keyboard nav, and mobile geometry', async () => {
+  it('renders pure Pipeline, Explore Map/Flow/Asks, <imp-drawer>, keyboard nav, and mobile geometry', async () => {
     const checkGeom = async (tag: string, mobile: boolean) => {
       const g = await evalJs<{ docOv: number; scOv: number; small: string[]; rawSelects: number }>(`(() => {
         const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
@@ -653,43 +647,37 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     // 1. Desktop 1440x900: legacy ?tab=attention redirects to pipeline; 2 tabs (Pipeline | Explore).
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await send('Page.navigate', { url: `${origin}/?tab=attention` });
-    await waitFor(`Boolean(document.querySelector('[data-bucket="stalled"]'))`, '4 Needs You buckets');
+    await waitFor(`Boolean(document.querySelector('.tp-item-row[data-task-id="t-dec"]'))`, 'Pipeline items rendered');
 
     const snap = await evalJs<{
-      tabs: string[]; tabParam: string; buckets: string[]; blast: string; autoInNy: boolean;
+      tabs: string[]; tabParam: string; buckets: string[]; hasNeedsYou: boolean; navKeys: string[];
     }>(`(() => ({
       tabs: [...document.querySelectorAll('#tb-tabs button')].map((b) => b.textContent),
       tabParam: window.__t183.getParams().tab,
       buckets: [...document.querySelectorAll('[data-bucket]')].map((b) => b.dataset.bucket),
-      blast: document.querySelector('[data-task-id="t-dec"] [data-part="blast-radius"]')?.textContent ?? '',
-      autoInNy: Boolean(document.querySelector('[data-part="needs-you"] [data-task-id="t-rev-auto"]')),
+      hasNeedsYou: Boolean(document.querySelector('[data-part="needs-you"], .tp-needs-you')),
+      navKeys: [...document.querySelectorAll('.tp-item-row[data-nav-key]')].map((e) => e.dataset.navKey),
     }))()`);
     assert.deepEqual(snap.tabs, ['Pipeline', 'Explore']);
     assert.equal(snap.tabParam, 'pipeline');
-    assert.deepEqual(snap.buckets, ['decision', 'review', 'triage', 'stalled']);
-    assert.equal(snap.blast, 'unblocks 3 tasks');
-    assert.equal(snap.autoInNy, false, 'autonomous reviewer wait excluded from Needs You');
+    assert.deepEqual(snap.buckets, []);
+    assert.equal(snap.hasNeedsYou, false, 'pure Pipeline omits Needs You / Decisions / triage clutter');
     assert.equal(doneFetches, 0, 'zero done rows fetched on initial load');
-    const stallSnap = await evalJs<{ stallHeadline: string; stallActions: string[] }>(`(() => {
-      const sc = document.querySelector('[data-task-id="t-stall"]');
-      return {
-        stallHeadline: sc?.querySelector('[data-part="stall-headline"]')?.textContent ?? '',
-        stallActions: [...(sc?.querySelectorAll('.imp-tasks-options-row imp-button') ?? [])].map((b) => b.textContent.trim()),
-      };
-    })()`);
-    assert.ok(stallSnap.stallHeadline.includes('Pulled from merge train 2 times'), stallSnap.stallHeadline);
-    assert.deepEqual(stallSnap.stallActions, ['Retry', 'Ping lead', 'Details', 'Park', 'Defer 4h']);
+    assert.ok(snap.navKeys.length >= 2, 'at least 2 navigable Pipeline rows');
     await checkGeom('pipeline-1440', false);
 
     // 2. Keyboard: j/k, Enter opens <imp-drawer> (change/diff, typed edges, thread), Escape restores focus & scroll, / opens search, 3 unbound.
     await evalJs(`document.activeElement?.blur()`);
     await pressKey('j', 'KeyJ');
-    assert.equal(await evalJs<string>(`document.querySelector('[data-cursor="true"]')?.dataset.navKey ?? ''`), 'task:t-dec');
+    assert.equal(await evalJs<string>(`document.querySelector('[data-cursor="true"]')?.dataset.navKey ?? ''`), snap.navKeys[0]);
     await pressKey('j', 'KeyJ');
-    assert.equal(await evalJs<string>(`document.querySelector('[data-cursor="true"]')?.dataset.navKey ?? ''`), 'task:t-rev');
+    assert.equal(await evalJs<string>(`document.querySelector('[data-cursor="true"]')?.dataset.navKey ?? ''`), snap.navKeys[1]);
     await pressKey('k', 'KeyK');
-    assert.equal(await evalJs<string>(`document.querySelector('[data-cursor="true"]')?.dataset.navKey ?? ''`), 'task:t-dec');
-    await evalJs(`document.querySelector('#pane-tasks .imp-tasks-scroll').scrollTop = 260`);
+    assert.equal(await evalJs<string>(`document.querySelector('[data-cursor="true"]')?.dataset.navKey ?? ''`), snap.navKeys[0]);
+    const decIdx = snap.navKeys.indexOf('task:t-dec');
+    assert.ok(decIdx >= 0, 't-dec present in Pipeline rows');
+    for (let i = 0; i < decIdx; i += 1) await pressKey('j', 'KeyJ');
+    const savedDesktopScroll = await evalJs<number>(`(() => { const sc = document.querySelector('#pane-tasks .imp-tasks-scroll'); sc.scrollTop = 260; return Math.round(sc.scrollTop); })()`);
     await pressKey('Enter', 'Enter');
     await waitFor(`Boolean(document.querySelector('#pane-task-detail imp-drawer[side="end"] .imp-tasks-change-card') && document.querySelector('#pane-task-detail .imp-tasks-thread-msg'))`, 'drawer loaded');
     assert.equal(await evalJs<boolean>(`document.querySelector('#pane-task-detail').textContent.includes('Should we dock above 1120px?')`), true);
@@ -716,7 +704,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     await pressKey('Escape', 'Escape');
     await waitFor(`document.querySelector('#pane-task-detail').hidden === true`, 'drawer closed');
     await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
-    assert.equal(await evalJs<number>(`Math.round(document.querySelector('#pane-tasks .imp-tasks-scroll').scrollTop)`), 260);
+    assert.equal(await evalJs<number>(`Math.round(document.querySelector('#pane-tasks .imp-tasks-scroll').scrollTop)`), savedDesktopScroll);
     assert.equal(await evalJs<string>(`document.activeElement?.dataset?.navKey ?? ''`), 'task:t-dec');
 
     await pressKey('/', 'Slash');
@@ -727,98 +715,8 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     await waitFor(`Boolean(document.querySelector('[data-workstream-id="ws-nav"]'))`, 'switched to Explore via key 2');
     assert.equal(await evalJs<string>(`window.__t183.board.getActiveTab()`), 'explore');
     await pressKey('1', 'Digit1');
-    await waitFor(`Boolean(document.querySelector('[data-task-id="t-stall"]'))`, 'back on Pipeline after key 1');
+    await waitFor(`Boolean(document.querySelector('.tp-item-row[data-task-id="t-dec"]'))`, 'back on Pipeline after key 1');
     assert.equal(await evalJs<string>(`window.__t183.board.getActiveTab()`), 'pipeline');
-
-    // 4. Inline Reply toggles in place, 1-tap stalled Retry locks only its own card (no click-through), and concurrent Approve succeeds.
-    holdStallPatch = true;
-    const decideSnap = await evalJs<{
-      sameStall: boolean; sameDec: boolean; sameProp: boolean; cleared: number;
-      expanded: string | null; collapsed: string | null; tapCard: string; tapBtn: string;
-      retryLoading: boolean; retryDisabled: boolean; inspectDisabled: boolean;
-      stallDisabled: string[]; otherDisabled: number;
-      deferPt: { x: number; y: number };
-    }>(`(() => {
-      const content = document.querySelector('#pane-tasks .imp-tasks-content');
-      const stall = document.querySelector('[data-task-id="t-stall"]');
-      const dec = document.querySelector('[data-task-id="t-dec"]');
-      const prop = document.querySelector('[data-proposal-id="prop-1"]');
-      let cleared = 0;
-      const mo = new MutationObserver(() => {});
-      mo.observe(content, { childList: true });
-      const decideBtn = dec.querySelector('imp-button[data-action="decide"]');
-      decideBtn.click();
-      const expanded = decideBtn.getAttribute('aria-expanded');
-      decideBtn.click();
-      const collapsed = decideBtn.getAttribute('aria-expanded');
-      stall.scrollIntoView({ block: 'center' });
-      const retryBtn = stall.querySelector('imp-button[data-action="retry"]');
-      retryBtn.click();
-      for (const r of mo.takeRecords()) if (r.removedNodes.length > 0) cleared += 1;
-      mo.disconnect();
-      const deferBtn = stall.querySelector('imp-button[data-action="defer"]');
-      const inspectBtn = stall.querySelector('imp-button[data-action="inspect"]');
-      const dr = deferBtn.getBoundingClientRect();
-      const others = [...document.querySelectorAll('[data-part="needs-you"] imp-button')].filter((b) => !stall.contains(b));
-      return {
-        sameStall: stall === document.querySelector('[data-task-id="t-stall"]'),
-        sameDec: dec === document.querySelector('[data-task-id="t-dec"]'),
-        sameProp: prop === document.querySelector('[data-proposal-id="prop-1"]'),
-        cleared,
-        expanded,
-        collapsed,
-        tapCard: getComputedStyle(stall).webkitTapHighlightColor,
-        tapBtn: getComputedStyle(retryBtn).webkitTapHighlightColor,
-        retryLoading: retryBtn.hasAttribute('loading'),
-        retryDisabled: retryBtn.hasAttribute('disabled'),
-        inspectDisabled: inspectBtn.hasAttribute('disabled'),
-        stallDisabled: [...stall.querySelectorAll('imp-button[disabled]')].map((b) => b.textContent.trim()).sort(),
-        otherDisabled: others.filter((b) => b.hasAttribute('disabled') || b.hasAttribute('loading')).length,
-        deferPt: { x: dr.left + dr.width / 2, y: dr.top + dr.height / 2 },
-      };
-    })()`);
-    assert.equal(decideSnap.sameStall, true);
-    assert.equal(decideSnap.sameDec, true);
-    assert.equal(decideSnap.sameProp, true);
-    assert.equal(decideSnap.cleared, 0, 'Reply toggle + Retry must not wipe contentEl');
-    assert.equal(decideSnap.expanded, 'true');
-    assert.equal(decideSnap.collapsed, 'false');
-    assert.equal(decideSnap.tapCard, 'rgba(0, 0, 0, 0)');
-    assert.equal(decideSnap.tapBtn, 'rgba(0, 0, 0, 0)');
-    assert.equal(decideSnap.retryLoading, true);
-    assert.equal(decideSnap.retryDisabled, false);
-    assert.equal(decideSnap.inspectDisabled, false);
-    assert.deepEqual(decideSnap.stallDisabled, ['Defer 4h', 'Park', 'Ping lead']);
-    assert.equal(decideSnap.otherDisabled, 0, 'sibling Needs You cards stay unlocked');
-
-    // Real pointer click on disabled Defer must not fall through to open the task drawer.
-    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: decideSnap.deferPt.x, y: decideSnap.deferPt.y, button: 'left', clickCount: 1 });
-    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: decideSnap.deferPt.x, y: decideSnap.deferPt.y, button: 'left', clickCount: 1 });
-    await evalJs(`new Promise((r) => requestAnimationFrame(r))`);
-    assert.equal(await evalJs<boolean>(`document.querySelector('#pane-task-detail').hidden`), true, 'disabled button click must not open drawer');
-
-    // Wait for held t-stall PATCH, trigger refresh, and confirm concurrent inline Approve on t-rev still works.
-    for (let i = 0; i < 30 && !releaseStallPatch; i += 1) await new Promise((r) => setTimeout(r, 20));
-    assert.ok(releaseStallPatch, 't-stall Retry PATCH reached server');
-    await evalJs(`window.__t183.board.refresh()`);
-    assert.equal(
-      await evalJs<number>(`(() => { const s = document.querySelector('[data-task-id="t-stall"]'); return [...document.querySelectorAll('[data-part="needs-you"] imp-button')].filter((b) => !s.contains(b) && b.hasAttribute('disabled')).length; })()`),
-      0,
-      'mid-flight refresh must not disable sibling cards',
-    );
-    await evalJs(`[...document.querySelectorAll('[data-task-id="t-rev"] imp-button')].find((b) => b.textContent.trim() === 'Approve').click()`);
-    for (let i = 0; i < 30 && !mutations.some((m) => m.path === '/api/tasks/t-rev'); i += 1) await new Promise((r) => setTimeout(r, 20));
-    const approveMut = mutations.find((m) => m.path === '/api/tasks/t-rev');
-    assert.equal(approveMut?.body['verdict'], 'approve');
-    const retryMut = mutations.find((m) => m.path === '/api/tasks/t-stall');
-    assert.deepEqual(retryMut?.body['remove_tags'], ['parked', 'circuit-open']);
-    assert.equal(retryMut?.body['parked_reason'], '');
-
-    holdStallPatch = false;
-    (releaseStallPatch as () => void)();
-    releaseStallPatch = null;
-    await waitFor(`!document.querySelector('[data-task-id="t-stall"] imp-button[loading]') && !document.querySelector('[data-task-id="t-stall"] [data-part="decide-panel"]')`, 't-stall Retry settled');
-    assert.equal(await evalJs<number>(`document.querySelectorAll('[data-part="needs-you"] imp-button[disabled]').length`), 0);
 
     // 5. Mobile 443x862 & 375x812 Global geometry + mobile drawer scroll restoration across display:none.
     for (const [w, h] of [[443, 862], [375, 812]] as const) {
@@ -826,13 +724,13 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       await checkGeom(`global-${w}`, true);
     }
-    await evalJs(`const sc = document.querySelector('#pane-tasks .imp-tasks-scroll'); sc.scrollTop = 320; document.querySelector('[data-task-id="t-dec"]').click();`);
+    const savedMobileScroll = await evalJs<number>(`(() => { const sc = document.querySelector('#pane-tasks .imp-tasks-scroll'); sc.scrollTop = 320; const v = Math.round(sc.scrollTop); document.querySelector('.tp-item-row[data-task-id="t-dec"]').click(); return v; })()`);
     await waitFor(`Boolean(document.querySelector('#pane-task-detail .imp-tasks-detail-title'))`, 'mobile drawer open');
     assert.equal(await evalJs<string>(`getComputedStyle(document.querySelector('#pane-tasks')).display`), 'none');
     await pressKey('Escape', 'Escape');
     await waitFor(`document.querySelector('#pane-task-detail').hidden === true`, 'mobile drawer closed');
     await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
-    assert.equal(await evalJs<number>(`Math.round(document.querySelector('#pane-tasks .imp-tasks-scroll').scrollTop)`), 320);
+    assert.equal(await evalJs<number>(`Math.round(document.querySelector('#pane-tasks .imp-tasks-scroll').scrollTop)`), savedMobileScroll);
 
     // 6. Key `2` -> Explore: lazy tasks_explore.js loads once, Map | Flow | Asks lenses, horizon popover, compact member rows.
     await pressKey('2', 'Digit2');
@@ -890,341 +788,6 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     assert.deepEqual(errors, []);
   });
 
-  it('renders expandable triage context cards with 0px overflow and >=44px mobile touch targets', async () => {
-    emptyNeedsYou = true;
-    errors.length = 0;
-    mutations.length = 0;
-    const now = Date.now();
-    mockTriageItems = [
-      {
-        id: 'fw-t-land',
-        title: '[health:runtime-efficiency/EFF-LAND-01] 3 error findings in 1 source: Landing stage promote',
-        ask: 'Promote p90=261.2m (> 45m, p50=54.5m, N=86)',
-        source: 'health:runtime-efficiency',
-        kind: 'health_finding',
-        author: 'health:runtime-efficiency',
-        trusted: true,
-        priority: 1,
-        areas: ['flywheel'],
-        action_path: '/api/flywheel/triage/fw-t-land',
-        expected_revision: 'rev-land-1',
-        updated_at: now - 8 * 3_600_000,
-        context: {
-          kind_label: 'Health check',
-          source_label: 'Runtime Efficiency',
-          source_description: 'Zero-LLM audit of recent Store telemetry covering KV-cache reuse, token waste, landing time, and provider quota balance.',
-          automated: true,
-          blocks_landing: false,
-          rule_id: 'EFF-LAND-01',
-          rule_label: 'Landing time',
-          severity: 'error',
-          headline: '3 landing stages over p90 target',
-          summary: "Landing stage 'promote' p90=261.2m (> 45m, p50=54.5m, N=86)",
-          why_it_matters: 'Slow tail stages (p90 = slowest 10% of tasks) delay changes reaching main and keep work queued longer.',
-          scope_label: 'Recent task history (store.db:tasks)',
-          finding_count: 3,
-          occurrence: 1,
-          findings: [
-            { summary: "Landing stage 'promote' p90=261.2m (> 45m, p50=54.5m, N=86)", detail: 'window=24h stage=promote est_p90_savings=216.2m/task' },
-            { summary: "Landing stage 'queue' p90=118.5m (> 45m, p50=0.2m, N=89)", detail: 'window=24h stage=queue est_p90_savings=73.5m/task' },
-            { summary: "Landing stage 'work' p90=195.6m (> 90m, p50=42.6m, N=96)", detail: 'window=24h stage=work est_p90_savings=105.6m/task' },
-          ],
-          file_scopes: ['store.db:tasks'],
-          related_tasks: [{ id: 'task-183', exists: true, title: 'Build Global and Explore UI', status: 'in_progress' }],
-          related_links: [{ label: 'Flywheel health', view: 'flywheel', plugin: 'flywheel' }],
-          last_seen_at: now - 2 * 3_600_000,
-          accept_hint: 'Creates a P1 task in imp::flywheel for a worker to investigate and fix.',
-          reject_hint: 'Closes this occurrence without creating a task (a new card opens if it clears and returns).',
-        },
-      },
-      {
-        id: 'fw-t-prov',
-        title: '[health:runtime-efficiency/EFF-PROV-01] Model slot-a concentrates 497.3% of alpha input',
-        ask: 'Model slot-a concentrates 497.3% of alpha input',
-        source: 'health:runtime-efficiency',
-        kind: 'health_finding',
-        author: 'health:runtime-efficiency',
-        trusted: true,
-        priority: 1,
-        areas: ['models'],
-        action_path: '/api/flywheel/triage/fw-t-prov',
-        expected_revision: 'rev-prov-1',
-        updated_at: now - 2 * 3_600_000,
-        context: {
-          kind_label: 'Health check',
-          source_label: 'Runtime Efficiency',
-          automated: true,
-          blocks_landing: false,
-          rule_id: 'EFF-PROV-01',
-          rule_label: 'Provider balance',
-          severity: 'error',
-          headline: "Model 'slot-a' concentrates 497.3% of alpha input (32594 calls) while 15 sibling(s) sit <10% used",
-          why_it_matters: 'Concentrating traffic on one model risks rate limits and quota exhaustion while healthy sibling models sit idle.',
-          caveat: 'Reported share exceeds 100% because an older audit summed one model across providers; re-run Runtime Efficiency before accepting.',
-          recommendation: 'Spread task assignments across healthy sibling slots/buckets.',
-          scope_label: 'Model catalog & usage telemetry',
-          finding_count: 1,
-          occurrence: 1,
-          detail: 'top_model=slot-a input=11039563791/2220091586 (497.3% of alpha)',
-          related_links: [
-            { label: 'Quota & models', view: 'quota', plugin: 'models' },
-            { label: 'Flywheel health', view: 'flywheel', plugin: 'flywheel' },
-          ],
-        },
-      },
-    ];
-
-    const checkTriageGeom = async (tag: string, mobile: boolean) => {
-      const g = await evalJs<{ docOv: number; scOv: number; small: string[]; actionRows: number }>(`(() => {
-        const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
-        const small = [];
-        if (${mobile}) {
-          const sels = '.imp-tasks-triage-card [data-part="triage-toggle"], .imp-tasks-triage-actions > imp-button, .imp-tasks-triage-chip, .imp-tasks-triage-task-row';
-          for (const el of document.querySelectorAll(sels)) {
-            const r = el.getBoundingClientRect();
-            if (r.width === 0 && r.height === 0) continue;
-            if (r.height < 43.5 || r.width < 43.5) small.push((el.getAttribute('data-part') || el.className) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
-          }
-        }
-        const tops = new Set([...document.querySelectorAll('[data-triage-id="fw-t-land"] .imp-tasks-triage-actions > imp-button')].map((b) => Math.round(b.getBoundingClientRect().top)));
-        return {
-          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-          scOv: sc ? sc.scrollWidth - sc.clientWidth : 0,
-          small,
-          actionRows: tops.size,
-        };
-      })()`);
-      assert.ok(g.docOv <= 0, `${tag} doc overflow=${g.docOv}`);
-      assert.ok(g.scOv <= 0, `${tag} scroll overflow=${g.scOv}`);
-      assert.deepEqual(g.small, [], `${tag} touch targets < 44px`);
-      assert.equal(g.actionRows, 1, `${tag} triage action buttons stay on one row`);
-    };
-
-    try {
-      await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
-      await send('Page.navigate', { url: `${origin}/?tab=pipeline&filter=needs_you` });
-      await waitFor(`Boolean(document.querySelector('[data-triage-id="fw-t-land"]'))`, 'triage card');
-
-      const collapsed = await evalJs<{ headline: string; why: string; hasDetails: boolean; hint: string }>(`(() => ({
-        headline: document.querySelector('[data-triage-id="fw-t-land"] [data-part="triage-headline"]')?.textContent ?? '',
-        why: document.querySelector('[data-triage-id="fw-t-land"] [data-part="triage-why"]')?.textContent ?? '',
-        hasDetails: Boolean(document.querySelector('[data-triage-id="fw-t-land"] [data-part="triage-details"]')),
-        hint: document.querySelector('[data-part="triage-hint"]')?.textContent ?? '',
-      }))()`);
-      assert.equal(collapsed.headline, '3 landing stages over p90 target');
-      assert.ok(collapsed.why.includes('slowest 10%'));
-      assert.equal(collapsed.hasDetails, false);
-      assert.ok(collapsed.hint.includes('4h'));
-      await checkTriageGeom('triage-collapsed-443', true);
-
-      // Keyboard j + Enter expands the triage card; selecting text inside details does not collapse it.
-      await evalJs(`document.activeElement?.blur()`);
-      await pressKey('j', 'KeyJ');
-      // On Pipeline, first nav entry is peer-triage-toggle; step once more to land on triage:fw-t-land.
-      if ((await evalJs<string>(`document.querySelector('[data-cursor="true"]')?.dataset.navKey ?? ''`)) === 'pill:peer-triage') {
-        await pressKey('j', 'KeyJ');
-      }
-      await pressKey('Enter', 'Enter');
-      await waitFor(`Boolean(document.querySelector('[data-triage-id="fw-t-land"] [data-part="triage-details"]'))`, 'triage expanded');
-      await evalJs(`(() => {
-        const det = document.querySelector('[data-triage-id="fw-t-land"] [data-part="triage-details"]');
-        const r = document.createRange();
-        r.selectNodeContents(det.firstElementChild);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(r);
-        det.click();
-      })()`);
-      assert.equal(await evalJs<boolean>(`Boolean(document.querySelector('[data-triage-id="fw-t-land"] [data-part="triage-details"]'))`), true, 'text selection does not collapse');
-      await evalJs(`window.getSelection()?.removeAllRanges()`);
-
-      await checkTriageGeom('triage-expanded-443', true);
-      await send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
-      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
-      await checkTriageGeom('triage-expanded-375', true);
-      await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
-      await checkTriageGeom('triage-expanded-1440', false);
-
-      // Clicking related task opens the drawer; clicking Defer posts expected_revision + defer_until_ms.
-      await evalJs(`document.querySelector('[data-triage-id="fw-t-land"] [data-task-link="task-183"]').click()`);
-      await waitFor(`Boolean(document.querySelector('#pane-task-detail .imp-tasks-detail-title'))`, 'related task drawer');
-      await evalJs(`document.querySelector('[data-triage-id="fw-t-land"] [data-action="defer"]').click()`);
-      for (let i = 0; i < 30 && mutations.length === 0; i += 1) await new Promise((r) => setTimeout(r, 20));
-      assert.equal(mutations[0]?.path, '/api/flywheel/triage/fw-t-land');
-      assert.equal(mutations[0]?.body['action'], 'defer');
-      assert.equal(mutations[0]?.body['expected_revision'], 'rev-land-1');
-      assert.equal(typeof mutations[0]?.body['defer_until_ms'], 'number');
-      assert.deepEqual(errors, []);
-    } finally {
-      mockTriageItems = [];
-      emptyNeedsYou = false;
-    }
-  });
-
-  it('renders shift-left triage Problem, Proposed guard & Downsides cleanly at 375/443/1440 LTR & RTL with symmetric toggle', async () => {
-    const now = Date.now();
-    emptyNeedsYou = true;
-    errors.length = 0;
-    const shotsDir = process.env['IMP_SHOTS_DIR'] || '';
-    if (shotsDir) mkdirSync(shotsDir, { recursive: true });
-    mockTriageItems = [
-      {
-        id: 'fw-sl-boundary',
-        kind: 'shift_left_ratchet',
-        source: 'shift_left',
-        trusted: true,
-        priority: 1,
-        title: '2 review rejections tagged "boundary"',
-        ask: 'task-159 (Plugin scaffold) · task-496 (Runtime audit)',
-        areas: ['verifiers'],
-        action_path: '/api/flywheel/triage/fw-sl-boundary',
-        expected_revision: 'shift_left:rev-1',
-        updated_at: now - 600_000,
-        context: {
-          kind_label: 'Recurring defect',
-          source_label: 'Shift-left',
-          source_description: 'Automated counter that flags repeated defect labels or landing failures in a 14-day window (no LLM calls; does not verify a shared root cause).',
-          automated: true,
-          blocks_landing: false,
-          rule_id: 'boundary',
-          rule_label: 'Boundary',
-          headline: '2 review rejections tagged "boundary"',
-          summary: 'task-159 (Plugin scaffold) · task-496 (Runtime audit)',
-          why_it_matters: '2 occurrences hit the threshold of 2 in 14 days. Boundary bugs let invalid inputs or drifted contracts cross module seams, though each rejection is often a distinct fix.',
-          caveat: 'No concrete guard is drafted yet. "boundary" is a broad tag; sampled tasks span disjoint areas (docs, verifiers vs. packages/agents, packages/acp, ui) and may be unrelated bugs. All 2 sampled tasks are already done.',
-          recommendation: 'First check whether the sampled rejections share one mechanically checkable contract or validation gap. Prefer a shared parser/type or targeted regression test over a broad verifiers/doctor.sh rule; if no shared mechanical cause remains, close with resolution="no_code" or resolution="already_shipped".',
-          downsides: 'Static heuristics over broad boundary bugs often cause false positives that block valid changes while missing rephrased bugs. Each new verifiers/doctor.sh rule also adds verifier bloat, runtime, maintenance, and merge friction across parallel tasks, and forcing a guard spends a P1 task and review when a static check is a poor fit.',
-          scope_label: 'Candidate targets: verifiers/doctor.sh, eval/',
-          finding_count: 2,
-          findings: [
-            {
-              summary: 'task-159 · Add top-level skills/create-plugin/ skill',
-              location: 'docs, verifiers · done',
-              detail: '(1) widget.toml.tmpl:3 emits dotted kind failing is_valid_plugin_ident; rename dispose() to destroy().',
-            },
-            {
-              summary: 'task-496 · Audit and verify packages/agents and packages/acp runtimes',
-              location: 'packages/agents, packages/acp, ui · done',
-              detail: '(P1-1) bare binary_path bypasses verify_auth_binary_identity\n(P1-2) detached peer.stop shutdown races teardown\n(P1-3) un-nonced MCP bearer slot leaks literal after crash',
-            },
-          ],
-          file_scopes: ['verifiers/doctor.sh', 'eval/'],
-          related_tasks: [
-            { id: 'task-159', exists: true, title: 'Add top-level skills/create-plugin/ skill', status: 'done' },
-            { id: 'task-496', exists: true, title: 'Audit and verify runtimes', status: 'done' },
-          ],
-          related_links: [{ label: 'Flywheel health', view: 'flywheel', plugin: 'flywheel' }],
-          accept_hint: 'Creates a P1 task in imp::flywheel to check for a shared mechanical root cause (may close as no_code or already_shipped).',
-          reject_hint: 'Closes this proposal without creating a task (7-day cooldown before re-proposing).',
-        },
-      },
-      {
-        id: 'fw-sl-untrusted',
-        kind: 'shift_left_ratchet',
-        source: 'external',
-        trusted: false,
-        priority: 2,
-        title: 'External proposal',
-        ask: 'External proposal',
-        areas: [],
-        action_path: '/api/flywheel/triage/fw-sl-untrusted',
-        expected_revision: 'ext-1',
-        updated_at: now - 300_000,
-        context: {
-          headline: 'External proposal',
-          downsides: '<img src=x onerror=alert(1)> \u202E',
-        },
-      },
-    ];
-    try {
-      await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
-      await send('Page.navigate', { url: `${origin}/?tab=pipeline&filter=needs_you` });
-      await waitFor(`Boolean(document.querySelector('[data-triage-id="fw-sl-boundary"]'))`, 'shift-left triage card');
-
-      // Symmetric open -> close -> reopen via toggle button (and inner chevron), verifying aria-expanded & focus restore.
-      const toggleStep = async (inner: boolean) => evalJs<{ expanded: string | null; open: boolean; focused: boolean }>(`(() => {
-        const btn = document.querySelector('[data-triage-id="fw-sl-boundary"] [data-part="triage-toggle"]');
-        const target = ${inner} ? (btn.querySelector('.imp-tasks-triage-chev') || btn) : btn;
-        target.click();
-        const next = document.querySelector('[data-triage-id="fw-sl-boundary"] [data-part="triage-toggle"]');
-        return {
-          expanded: next?.getAttribute('aria-expanded') ?? null,
-          open: Boolean(document.querySelector('[data-triage-id="fw-sl-boundary"] [data-part="triage-details"]')),
-          focused: document.activeElement === next,
-        };
-      })()`);
-      assert.deepEqual(await toggleStep(false), { expanded: 'true', open: true, focused: true });
-      assert.deepEqual(await toggleStep(true), { expanded: 'false', open: false, focused: true });
-      assert.deepEqual(await toggleStep(false), { expanded: 'true', open: true, focused: true });
-
-      const content = await evalJs<{
-        rec: string; down: string; text: string; untText: string; untImgs: number;
-      }>(`(() => {
-        document.querySelector('[data-triage-id="fw-sl-untrusted"] [data-part="triage-toggle"]')?.click();
-        const c = document.querySelector('[data-triage-id="fw-sl-boundary"]');
-        const u = document.querySelector('[data-triage-id="fw-sl-untrusted"]');
-        return {
-          rec: c.querySelector('[data-part="triage-recommendation"]')?.textContent ?? '',
-          down: c.querySelector('[data-part="triage-downsides"]')?.textContent ?? '',
-          text: c.textContent ?? '',
-          untText: u.querySelector('[data-part="triage-downsides"]')?.textContent ?? '',
-          untImgs: u.querySelectorAll('img').length,
-        };
-      })()`);
-      assert.ok(content.rec.includes('Proposed guard') && content.rec.includes('no_code'));
-      assert.ok(content.down.includes('Downsides & trade-offs') && content.down.includes('false positives'));
-      for (const banned of ['Audit key:', 'Signal:', 'Sample reviews:', 'Actors:', 'more file']) {
-        assert.equal(content.text.includes(banned), false, `unexpected ${banned}`);
-      }
-      assert.ok(content.untText.includes('<img src=x onerror=alert(1)>') && content.untText.includes('\\u{202E}'));
-      assert.equal(content.untImgs, 0);
-
-      for (const vp of [
-        { w: 443, h: 862, dpr: 2, mobile: true },
-        { w: 375, h: 812, dpr: 2, mobile: true },
-        { w: 1440, h: 900, dpr: 1, mobile: false },
-      ]) {
-        await send('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: vp.dpr, mobile: vp.mobile });
-        for (const dir of ['ltr', 'rtl'] as const) {
-          await evalJs(`(() => { document.documentElement.dir = '${dir}'; return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); })()`);
-          const g = await evalJs<{ docOv: number; scOv: number; small: string[]; actionRows: number }>(`(() => {
-            const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
-            const small = [];
-            if (${vp.mobile}) {
-              const sels = '.imp-tasks-triage-card [data-part="triage-toggle"], .imp-tasks-triage-actions > imp-button, .imp-tasks-triage-chip, .imp-tasks-triage-task-row';
-              for (const el of document.querySelectorAll(sels)) {
-                const r = el.getBoundingClientRect();
-                if (r.width === 0 && r.height === 0) continue;
-                if (r.height < 43.5 || r.width < 43.5) small.push((el.getAttribute('data-part') || el.className) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
-              }
-            }
-            const tops = new Set([...document.querySelectorAll('[data-triage-id="fw-sl-boundary"] .imp-tasks-triage-actions > imp-button')].map((b) => Math.round(b.getBoundingClientRect().top)));
-            return {
-              docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-              scOv: sc ? sc.scrollWidth - sc.clientWidth : 0,
-              small,
-              actionRows: tops.size,
-            };
-          })()`);
-          const tag = `sl-${vp.w}-${dir}`;
-          assert.ok(g.docOv <= 0, `${tag} docOv=${g.docOv}`);
-          assert.ok(g.scOv <= 0, `${tag} scOv=${g.scOv}`);
-          assert.deepEqual(g.small, [], `${tag} small=${g.small.join(',')}`);
-          assert.equal(g.actionRows, 1, `${tag} actionRows=${g.actionRows}`);
-          if (shotsDir && dir === 'ltr' && (vp.w === 443 || vp.w === 1440)) {
-            const { data } = await send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
-            writeFileSync(resolve(shotsDir, `tasks-${tag}.png`), Buffer.from(data, 'base64'));
-          }
-        }
-      }
-      assert.deepEqual(errors, []);
-    } finally {
-      await evalJs(`document.documentElement.dir = 'ltr'`);
-      mockTriageItems = [];
-      emptyNeedsYou = false;
-    }
-  });
 
   it('S6b: virtualizes 500+ tasks in Explore with DOM <= 1200, SWR 0-mutation, search/deep-link, hide-resize-show & CLS <= 0.01', async () => {
     errors.length = 0;
@@ -1573,173 +1136,6 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     }
   });
 
-  it('dismisses accepted triage card at 0ms, morphs one <imp-toast> in place (ok+Undo and 500 rollback), and stays hidden across refresh', async () => {
-    const now = Date.now();
-    emptyNeedsYou = true;
-    mutations.length = 0;
-    errors.length = 0;
-    heldMutations.length = 0;
-    holdMutationPaths = new Set(['/api/flywheel/triage/fw-opt-1', '/api/flywheel/triage/fw-opt-2']);
-    mockTriageItems = [
-      {
-        id: 'fw-opt-1',
-        kind: 'shift_left_ratchet',
-        source: 'shift_left',
-        trusted: true,
-        priority: 1,
-        title: 'Add deterministic safety verifier guard',
-        ask: 'Encode guard in doctor.sh',
-        areas: ['verifiers'],
-        updated_at: now - 120_000,
-        expected_revision: 'rev-opt-1',
-        action_path: '/api/flywheel/triage/fw-opt-1',
-        context: {
-          headline: 'Add deterministic safety verifier guard',
-          kind_label: 'Recurring defect',
-          source_label: 'Shift-left',
-          why_it_matters: 'Caught twice in review.',
-        },
-      },
-      {
-        id: 'fw-opt-2',
-        kind: 'health_finding',
-        source: 'health:coord',
-        trusted: true,
-        priority: 2,
-        title: 'Link missing task dependency',
-        ask: 'Add depends_on edge',
-        areas: ['tasks'],
-        updated_at: now - 60_000,
-        expected_revision: 'rev-opt-2',
-        action_path: '/api/flywheel/triage/fw-opt-2',
-        context: {
-          headline: 'Link missing task dependency',
-          kind_label: 'Health check',
-          source_label: 'Coordination Axioms',
-        },
-      },
-    ];
-    try {
-      await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
-      await send('Page.navigate', { url: `${origin}/?view=tasks&tab=pipeline&filter=needs_you` });
-      await waitFor(`Boolean(document.querySelector('[data-triage-id="fw-opt-1"]'))`, 'fw-opt-1 rendered');
-
-      // Synchronous 0ms click-frame check while POST is held open on the server.
-      const frame0 = await evalJs<{
-        card1Gone: boolean;
-        card2Present: boolean;
-        bucketBadge: string;
-        toastCount: number;
-        toastMsg: string;
-        toastTone: string;
-        toastDur: number;
-        regionOpen: boolean;
-        activeNavKey: string;
-        overflow: number;
-      }>(`(() => {
-        const btn = document.querySelector('[data-triage-id="fw-opt-1"] [data-action="accept"]');
-        btn.focus();
-        btn.click();
-        const toasts = [...document.querySelectorAll('imp-toast')].filter((t) => !t.dismissed);
-        const t = toasts[0] ?? null;
-        window.__optToast1 = t;
-        const reg = document.querySelector('[data-imp-toast-region]');
-        return {
-          card1Gone: !document.querySelector('[data-triage-id="fw-opt-1"]'),
-          card2Present: Boolean(document.querySelector('[data-triage-id="fw-opt-2"]')),
-          bucketBadge: document.querySelector('[data-bucket="triage"] [data-part="peer-triage-toggle"] imp-badge')?.textContent?.trim() ?? '',
-          toastCount: toasts.length,
-          toastMsg: t?.message ?? '',
-          toastTone: t?.tone ?? '',
-          toastDur: t?.duration ?? -1,
-          regionOpen: Boolean(reg && reg.matches(':popover-open')),
-          activeNavKey: document.activeElement?.dataset?.navKey ?? '',
-          overflow: document.documentElement.scrollWidth - window.innerWidth,
-        };
-      })()`);
-      assert.equal(frame0.card1Gone, true, 'accepted triage card disappears synchronously on click');
-      assert.equal(frame0.card2Present, true, 'sibling triage card stays visible');
-      assert.equal(frame0.bucketBadge, '1', 'bucket badge decrements at 0ms');
-      assert.equal(frame0.toastCount, 1, 'single working toast cued at 0ms');
-      assert.match(frame0.toastMsg, /Accepting/i);
-      assert.equal(frame0.toastTone, 'info');
-      assert.equal(frame0.toastDur, 0);
-      assert.equal(frame0.regionOpen, true, 'toast popover is open in top layer');
-      assert.equal(frame0.activeNavKey, 'triage:fw-opt-2', 'focus moves to next triage card');
-      assert.ok(frame0.overflow <= 0, `0px horizontal overflow, got ${frame0.overflow}`);
-
-      for (let i = 0; i < 40 && heldMutations.length < 1; i += 1) await new Promise((r) => setTimeout(r, 20));
-      assert.equal(heldMutations.length, 1);
-
-      // Mid-flight refresh while POST is still held must not resurrect fw-opt-1.
-      await evalJs(`window.__t183.board.refresh()`);
-      assert.equal(await evalJs<boolean>(`!document.querySelector('[data-triage-id="fw-opt-1"]')`), true);
-
-      // Resolve 200 with two-way receipt: same <imp-toast> morphs in place (no duplicate toast) with Undo.
-      mockTriageItems = mockTriageItems.filter((it) => it['id'] !== 'fw-opt-1');
-      heldMutations.shift()!.reply(200, {
-        ok: true,
-        receipt: {
-          door: 'two_way',
-          undo: {
-            action: 'reopen',
-            label: 'Undo triage',
-            endpoint: '/api/flywheel/triage/fw-opt-1',
-            payload: { action: 'reopen', expected_revision: 'rev-opt-1' },
-          },
-        },
-      });
-      await waitFor(`window.__optToast1?.tone === 'ok'`, 'toast morphed to ok');
-      const settled = await evalJs<{ sameNode: boolean; count: number; msg: string; hasUndo: boolean; dur: number }>(`(() => {
-        const toasts = [...document.querySelectorAll('imp-toast')].filter((t) => !t.dismissed);
-        const t = window.__optToast1;
-        return {
-          sameNode: toasts.length === 1 && toasts[0] === t,
-          count: toasts.length,
-          msg: t?.querySelector('.imp-toast-msg')?.textContent ?? '',
-          hasUndo: Boolean(t?.hasAttribute('undo') && !t.querySelector('[data-kind="undo"]')?.hidden),
-          dur: t?.duration ?? 0,
-        };
-      })()`);
-      assert.equal(settled.sameNode, true, 'working toast morphs in place without stacking');
-      assert.equal(settled.msg, 'Accepted \u2014 task queued');
-      assert.equal(settled.hasUndo, true);
-      assert.ok(settled.dur > 0);
-
-      // Accept last card fw-opt-2 -> bucket disappears at 0ms -> 500 rolls card back and morphs toast to danger + Retry.
-      const frame0b = await evalJs<{ bucketGone: boolean; tone: string }>(`(() => {
-        document.querySelector('[data-triage-id="fw-opt-2"] [data-action="accept"]').click();
-        const toasts = [...document.querySelectorAll('imp-toast')].filter((t) => !t.dismissed);
-        window.__optToast2 = toasts.at(-1) ?? null;
-        return {
-          bucketGone: !document.querySelector('[data-bucket="triage"]'),
-          tone: window.__optToast2?.tone ?? '',
-        };
-      })()`);
-      assert.equal(frame0b.bucketGone, true, 'empty triage bucket disappears at 0ms');
-      assert.equal(frame0b.tone, 'info');
-      for (let i = 0; i < 40 && heldMutations.length < 1; i += 1) await new Promise((r) => setTimeout(r, 20));
-      heldMutations.shift()!.reply(500, { ok: false, error: 'Temporary RPC failure' });
-      await waitFor(`Boolean(document.querySelector('[data-triage-id="fw-opt-2"]')) && window.__optToast2?.tone === 'danger'`, '500 rollback');
-      const rolled = await evalJs<{ role: string | null; action: string; desc: string }>(`(() => {
-        const t = window.__optToast2;
-        return {
-          role: t?.getAttribute('role') ?? null,
-          action: t?.querySelector('[data-kind="action"]')?.textContent ?? '',
-          desc: t?.querySelector('.imp-toast-desc')?.textContent ?? '',
-        };
-      })()`);
-      assert.equal(rolled.role, 'alert');
-      assert.equal(rolled.action, 'Retry');
-      assert.match(rolled.desc, /Temporary RPC failure/);
-      assert.deepEqual(errors.filter((e) => !e.includes('500')), []);
-    } finally {
-      while (heldMutations.length > 0) heldMutations.shift()!.reply(200, { ok: true });
-      holdMutationPaths = new Set();
-      mockTriageItems = [];
-      emptyNeedsYou = false;
-    }
-  });
 
   it('S7b: bounded 2-way P2 idle needs_you, 10+ row sweep, 80ms hover & j/k dwell, 0ms pointerdown coalescing, gates & wipe fencing', async () => {
     errors.length = 0;
@@ -1960,7 +1356,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       const ac = new AbortController();
       const subs = new Set();
       const localStore = new Map();
-      let params = { view: 'tasks', tab: 'pipeline', filter: 'needs_you' };
+      let params = { view: 'tasks', tab: 'pipeline' };
       const sync = reactive.signal({ phase: 'live', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, uiUpdateAvailable: null, storeId: 'default', authRequired: false });
       const mkCtx = (paneId) => ({
         paneId,
@@ -2016,27 +1412,20 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       const contentEl = boardSlot.querySelector('.imp-tasks-content');
       const isVirtual = scrollEl.dataset.hasVirtual === 'true';
 
-      // 2) Action-button exclusion + touch hover + 0ms triage dismiss.
+      // 2) Menu-control exclusion + touch hover (0 GETs) + pure Pipeline omits triage cards.
       const beforeAction = detReqs.length;
       const ny7 = boardSlot.querySelector('[data-task-id="ny-7"]');
-      const ip1 = boardSlot.querySelector('[data-task-id="ip-1"]');
-      const ip1Link = ip1?.querySelector('.imp-tasks-card-title-btn a');
-      const trAcc = boardSlot.querySelector('[data-triage-id="tr-1"] [data-action="accept"]');
-      for (const ctrl of [ny7.querySelector('[data-action="accept"]'), ny7.querySelector('[data-action="defer"]'), ip1Link, trAcc].filter(Boolean)) {
-        ctrl.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
-        await sleep(100);
-        ctrl.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
-      }
+      const menuEl = document.createElement('div');
+      menuEl.setAttribute('role', 'menu');
+      ny7.appendChild(menuEl);
+      menuEl.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+      await sleep(100);
+      menuEl.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
+      menuEl.remove();
       ny7.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'touch' }));
       await sleep(100);
       const actionGets = detReqs.length - beforeAction;
-      trAcc.click();
-      const triageDismissed0ms = !boardSlot.querySelector('[data-triage-id="tr-1"]');
-      triageItems = [];
-      resolveTriage?.(jsonRes({ ok: true }));
-      await sleep(80);
-      await waitUntil(() => curInFlight === 0, 'post-triage settle');
-
+      const triageDismissed0ms = !boardSlot.querySelector('[data-triage-id="tr-1"]') && !boardSlot.querySelector('[data-part="needs-you"]');
       // 3) Clear needs_you filter to show Pipeline .tp-item-row items (expand past page size 12 so >= 20 ip rows are live); 10+ row < 80ms pointer & j/k sweeps = 0 GETs.
       await waitUntil(() => curInFlight === 0, 'post-mutation settled');
       navigate({ filter: '' });
@@ -2285,66 +1674,18 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     assert.deepEqual(errors, []);
   });
 
-  it('task-353: applies 0ms optimistic approval, inbox, review Approve & detail mutations with 500/409 rollback and in-place toast morph', async () => {
-    const now = Date.now();
+
+  it('task-353: applies 0ms optimistic tasks.detail Approve with 500 rollback and in-place toast morph', async () => {
     emptyNeedsYou = false;
     mutations.length = 0;
     errors.length = 0;
     heldMutations.length = 0;
-    holdMutationPaths = new Set(['/api/tasks/t-rev', '/api/inbox/ap-opt-1/respond', '/api/inbox/ib-opt-1/respond']);
-    mockApprovals = [{
-      id: 'ap-opt-1', node_version: 1, kind: 'tool_access_request', inbox_kind: 'tool_access_request', status: 'pending',
-      agent: 'agent:w1', tool: 'run_shell_command', scope: 'net:example.com', action: 'net', target: 'example.com',
-      domain: 'example.com', command: 'curl https://example.com', reason: 'Read docs', ttl_secs: 1800,
-      task_id: null, task_title: null, updated_ms: now - 1000,
-    }];
-    mockInboxItems = [{
-      id: 'ib-opt-1', reason: 'decision', kind: 'question', title: 'Pick channel', ask: 'Use fast lane?',
-      options: ['Fast', 'Safe'], one_way: false, updated_at: now - 900,
-    }];
+    holdMutationPaths = new Set(['/api/tasks/t-rev']);
     try {
       await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       await send('Page.navigate', { url: `${origin}/?view=tasks&tab=pipeline` });
-      await waitFor(`Boolean(document.querySelector('[data-approval-id="ap-opt-1"]') && document.querySelector('[data-inbox-id="ib-opt-1"]') && document.querySelector('[data-task-id="t-rev"]'))`, 'cards rendered');
-
-      // 1. Approval Allow once -> 0ms dismiss + info toast -> 500 rollback + danger + Retry (same node).
-      const ap0 = await evalJs<{ gone: boolean; tone: string; dur: number }>(`(() => {
-        document.querySelector('[data-approval-id="ap-opt-1"] [data-decision="allow_once"]').click();
-        const t = [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1);
-        window.__tAp = t;
-        return { gone: !document.querySelector('[data-approval-id="ap-opt-1"]'), tone: t?.tone ?? '', dur: t?.duration ?? -1 };
-      })()`);
-      assert.deepEqual(ap0, { gone: true, tone: 'info', dur: 0 });
-      for (let i = 0; i < 40 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
-      heldMutations.shift()!.reply(500, { ok: false, error: 'RPC down' });
-      await waitFor(`Boolean(document.querySelector('[data-approval-id="ap-opt-1"]')) && window.__tAp?.tone === 'danger' && window.__tAp?.action === 'Retry'`, 'approval 500 rollback');
-
-      // 2. Review Approve -> 0ms dismiss -> 409 rollback + warn (same node).
-      const rev0 = await evalJs<{ gone: boolean; tone: string }>(`(() => {
-        document.querySelector('[data-part="needs-you"] [data-task-id="t-rev"] [data-action="approve"]').click();
-        const t = [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1);
-        window.__tRev = t;
-        return { gone: !document.querySelector('[data-part="needs-you"] [data-task-id="t-rev"]'), tone: t?.tone ?? '' };
-      })()`);
-      assert.deepEqual(rev0, { gone: true, tone: 'info' });
-      for (let i = 0; i < 40 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
-      heldMutations.shift()!.reply(409, { ok: false, error: 'stale version' });
-      await waitFor(`Boolean(document.querySelector('[data-part="needs-you"] [data-task-id="t-rev"]')) && window.__tRev?.tone === 'warn'`, 'review 409 rollback');
-
-      // 3. Inbox option -> 0ms dismiss -> 200 ok (same node).
-      const ib0 = await evalJs<{ gone: boolean; tone: string }>(`(() => {
-        document.querySelector('[data-inbox-id="ib-opt-1"] [data-action="option:0"]').click();
-        const t = [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1);
-        window.__tIb = t;
-        return { gone: !document.querySelector('[data-inbox-id="ib-opt-1"]'), tone: t?.tone ?? '' };
-      })()`);
-      assert.deepEqual(ib0, { gone: true, tone: 'info' });
-      for (let i = 0; i < 40 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
-      mockInboxItems = [];
-      heldMutations.shift()!.reply(200, { ok: true });
-      await waitFor(`window.__tIb?.tone === 'ok' && window.__tIb?.message === 'Response sent'`, 'inbox 200 settle');
-
-      // 4. tasks.detail Approve -> 0ms status=approved + info toast -> 500 rollback to in_review + danger.
+      await waitFor(`Boolean(window.__t183 && document.querySelector('.tp-item-row'))`, 'pipeline ready');
+      assert.equal(await evalJs<boolean>(`Boolean(document.querySelector('[data-part="needs-you"]'))`), false);
       await evalJs(`window.__t183.setParams({ view: 'tasks', tab: 'pipeline', task: 't-rev' })`);
       await waitFor(`[...document.querySelectorAll('#pane-task-detail imp-button')].some((b) => b.textContent.trim() === 'Approve')`, 'detail Approve ready');
       const det0 = await evalJs<{ status: string; tone: string }>(`(() => {
@@ -2361,12 +1702,10 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     } finally {
       while (heldMutations.length > 0) heldMutations.shift()!.reply(200, { ok: true });
       holdMutationPaths = new Set();
-      mockInboxItems = [];
-      mockApprovals = [];
     }
   });
 
-  it('task-fw-c4040adaa46c3252: renders Unblock lead-nudge on stalled/blocked cards & detail with 0ms morph, rollback, >=44px targets & 0px overflow', async () => {
+  it('task-fw-c4040adaa46c3252: renders Ping lead on blocked task detail with 0ms morph, 409 rollback & 0px overflow', async () => {
     const now = Date.now();
     emptyNeedsYou = false;
     mutations.length = 0;
@@ -2398,17 +1737,10 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       },
     ];
     try {
-      await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       await send('Page.navigate', { url: `${origin}/?view=tasks&tab=pipeline` });
-      await waitFor(`Boolean(document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]') && document.querySelector('[data-task-id="t-ext-blk"] [data-action="nudge-unblock"]'))`, 'nudge buttons rendered');
-
-      const labels = await evalJs<{ quiet: string[]; ext: string[] }>(`({
-        quiet: [...document.querySelectorAll('[data-task-id="t-quiet-rev"] .imp-tasks-options-row imp-button')].map((b) => b.textContent.trim()),
-        ext: [...document.querySelectorAll('[data-task-id="t-ext-blk"] .imp-tasks-options-row imp-button')].map((b) => b.textContent.trim()),
-      })`);
-      assert.deepEqual(labels.quiet, ['Details', 'Ping lead', 'Defer 4h', 'Park']);
-      assert.deepEqual(labels.ext, ['Resume', 'Ping lead', 'Retry', 'Details', 'Park', 'Defer 4h']);
-
+      await waitFor(`Boolean(document.querySelector('.tp-item-row'))`, 'pipeline rendered');
+      assert.equal(await evalJs<boolean>(`Boolean(document.querySelector('[data-part="needs-you"]'))`), false);
       const auditVp = async (width: number, height: number, mobile: boolean, tag: string) => {
         await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: mobile ? 2 : 1, mobile });
         await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
@@ -2435,52 +1767,6 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
         assert.deepEqual(g.small, [], `${tag} touch targets < 44px`);
         assert.ok(g.count >= 1, `${tag} visible nudge button`);
       };
-      await auditVp(375, 812, true, 'nudge-375');
-      await auditVp(443, 862, true, 'nudge-443');
-      if (process.env['IMP_NUDGE_SHOT_DIR']) {
-        mkdirSync(process.env['IMP_NUDGE_SHOT_DIR'], { recursive: true });
-        await evalJs(`document.querySelector('[data-task-id="t-quiet-rev"]').scrollIntoView({ block: 'start' })`);
-        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
-        const s = await send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
-        writeFileSync(`${process.env['IMP_NUDGE_SHOT_DIR']}/nudge-443.png`, Buffer.from(s.data, 'base64'));
-      }
-      await auditVp(1440, 900, false, 'nudge-1440');
-
-      // 0ms click -> Nudged + disabled + preserveDom + overlay intact -> 500 rollback -> danger -> retry 200 -> ok.
-      const n0 = await evalJs<{ sameCard: boolean; sameBtn: boolean; text: string; dis: boolean; hasOv: boolean; tone: string }>(`(() => {
-        const card = document.querySelector('[data-task-id="t-quiet-rev"]');
-        const btn = card.querySelector('[data-action="nudge-unblock"]');
-        btn.click();
-        btn.click();
-        const t = [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1);
-        window.__tNudge = t;
-        return {
-          sameCard: card === document.querySelector('[data-task-id="t-quiet-rev"]'),
-          sameBtn: btn === card.querySelector('[data-action="nudge-unblock"]'),
-          text: btn.textContent.trim(),
-          dis: btn.disabled,
-          hasOv: Boolean(btn.querySelector(':scope > [data-part="overlay"]')),
-          tone: t?.tone ?? '',
-        };
-      })()`);
-      assert.deepEqual(n0, { sameCard: true, sameBtn: true, text: 'Pinged lead', dis: true, hasOv: true, tone: 'info' });
-      for (let i = 0; i < 40 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
-      assert.equal(heldMutations.length, 1, 'double-tap sends 1 POST');
-      assert.ok(typeof heldMutations[0]!.body['client_op_id'] === 'string');
-      heldMutations.shift()!.reply(500, { ok: false, error: 'nudge boom' });
-      await waitFor(`document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]')?.textContent.trim() === 'Ping lead' && window.__tNudge?.tone === 'danger'`, 'nudge 500 rollback');
-
-      await evalJs(`(() => {
-        document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]').click();
-        window.__tNudge2 = [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1);
-      })()`);
-      for (let i = 0; i < 40 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
-      const nudgedAt = Date.now();
-      mockExtraTasks = mockExtraTasks.map((t) => t['id'] === 't-quiet-rev' ? { ...t, version: 5, last_nudged_at_ms: nudgedAt } : t);
-      heldMutations.shift()!.reply(200, { ok: true, nudged: true, cooldown: false, last_nudged_at_ms: nudgedAt, node_version: 5 });
-      await waitFor(`window.__tNudge2?.tone === 'ok' && document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]')?.textContent.trim() === 'Pinged lead'`, 'nudge 200 settle');
-      assert.equal(await evalJs<boolean>(`document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]').disabled`), true);
-
       // Detail drawer for blocked task exposes Ping lead and confirms at 0ms -> 409 warn rollback.
       await evalJs(`window.__t183.setParams({ view: 'tasks', tab: 'pipeline', task: 't-dep-blk' })`);
       await waitFor(`Boolean(document.querySelector('#pane-task-detail .imp-tasks-detail-blocker [data-action="nudge-unblock"]'))`, 'detail blocker Ping lead');
@@ -2508,7 +1794,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     }
   });
 
-  it('task-fw-e7dc8830aaba34c7: keeps halted tasks in Needs You Stalled / Failed and renders calm Auto-handling detail banner', async () => {
+  it('task-fw-e7dc8830aaba34c7: omits Pipeline stalled bucket and renders calm Auto-handling detail banner', async () => {
     const now = Date.now();
     errors.length = 0;
     mutations.length = 0;
@@ -2552,10 +1838,8 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     try {
       await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       await send('Page.navigate', { url: `${origin}/?view=tasks&tab=pipeline` });
-      await waitFor(`Boolean(document.querySelector('[data-bucket="stalled"] [data-task-id="t-halt-co"]'))`, 'halted bucket rendered');
-      const stalledIds = await evalJs<string[]>(`[...document.querySelectorAll('[data-bucket="stalled"] [data-task-id]')].map((e) => e.dataset.taskId).sort()`);
-      assert.deepEqual(stalledIds, ['t-halt-co', 't-halt-ext', 't-stall']);
-
+      await waitFor(`Boolean(document.querySelector('.tp-item-row'))`, 'pipeline rendered');
+      assert.equal(await evalJs<boolean>(`Boolean(document.querySelector('[data-bucket="stalled"]'))`), false);
       // Detail drawer for auto-rebasing task shows calm banner, 0 danger badges, 0 primary buttons.
       await evalJs(`window.__t183.setParams({ view: 'tasks', tab: 'pipeline', task: 't-ah-rebase' })`);
       await waitFor(`Boolean(document.querySelector('#pane-task-detail [data-part="auto-handling-banner"]'))`, 'auto-handling detail banner');
@@ -2578,16 +1862,6 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
         primaryBtns: 0,
       });
 
-      // Halted circuit-open task 1-tap Retry dispatches PATCH -> todo.
-      await evalJs(`window.__t183.setParams({ view: 'tasks', tab: 'pipeline', task: '' })`);
-      await evalJs(`document.querySelector('[data-bucket="stalled"] [data-task-id="t-halt-co"] [data-action="retry"]').click()`);
-      for (let i = 0; i < 40 && !mutations.some((m) => m.path === '/api/tasks/t-halt-co'); i++) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      const retryMut = mutations.find((m) => m.path === '/api/tasks/t-halt-co');
-      assert.ok(retryMut, 'halted task Retry sent PATCH');
-      assert.equal(retryMut.method, 'PATCH');
-      assert.equal(retryMut.body['status'], 'todo');
       assert.deepEqual(errors, []);
     } finally {
       mockExtraTasks = [];
@@ -3004,325 +2278,6 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     }
   });
 
-  it('gates one-way decision_request inbox cards behind confirmGate with full confirm_prompt, Approve/Deny answer payloads, and focus restore', async () => {
-    const now = Date.now();
-    const exp = now + 60_000;
-    const nonce = '0123456789abcdef0123456789abcdef';
-    const digest = 'a'.repeat(64);
-    const fullPrompt =
-      `Confirm sensitive computer action? | trigger: safety_decision_require_confirmation | ` +
-      `principal: agent:worker-1 | session_id: cs-0123456789ab | tool: computer_act | ` +
-      `args: {"note":"keep   spaces","pad":"${'x'.repeat(4_050)}"} | ` +
-      `challenge_nonce: ${nonce} | action_digest_sha256: ${digest} | expires_at_ms: ${exp}`;
-    const updatedPrompt = fullPrompt.replace('keep   spaces', 'updated   spaces');
-    const shortAsk = 'Confirm sensitive computer action? | trigger: safety_decision_require_confirmation | principal: agent:worker-1…';
-    assert.ok(fullPrompt.length > 4_096);
-    assert.ok(shortAsk.length <= 180);
-
-    const clickTrusted = async (sel: string): Promise<void> => {
-      await waitFor(`(() => {
-        const el = document.querySelector(${JSON.stringify(sel)});
-        if (!el) return false;
-        const surf = el.closest('.imp-dialog-surface');
-        if (surf && surf.dataset.state !== 'open') return false;
-        return getComputedStyle(el).pointerEvents !== 'none';
-      })()`, `clickable ${sel}`);
-      const pt = await evalJs<{ x: number; y: number; hit: boolean; hitDesc: string }>(`(async () => {
-        const el = document.querySelector(${JSON.stringify(sel)});
-        if (!el) throw new Error('missing ' + ${JSON.stringify(sel)});
-        const surf = el.closest('.imp-dialog-surface');
-        if (surf) await Promise.allSettled(surf.getAnimations().map((a) => a.finished));
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const r = el.getBoundingClientRect();
-        const x = r.left + r.width / 2;
-        const y = r.top + r.height / 2;
-        const top = document.elementFromPoint(x, y);
-        return { x, y, hit: Boolean(top && el.contains(top)), hitDesc: top ? (top.tagName + '.' + top.className) : 'null' };
-      })()`);
-      assert.equal(pt.hit, true, `expected ${sel} at (${pt.x}, ${pt.y}), got ${pt.hitDesc}`);
-      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
-      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
-      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
-    };
-
-    emptyNeedsYou = true;
-    mutations.length = 0;
-    errors.length = 0;
-    heldMutations.length = 0;
-    holdMutationPaths = new Set([
-      '/api/inbox/cu-cdp-1/respond',
-      '/api/inbox/cu-cdp-2/respond',
-      '/api/inbox/cu-cdp-sec/respond',
-      '/api/inbox/el-cdp-1/respond',
-    ]);
-    mockInboxItems = [
-      {
-        id: 'cu-cdp-1',
-        reason: 'decision',
-        kind: 'decision_request',
-        title: 'Confirm computer action (computer_act)',
-        ask: shortAsk,
-        confirm_prompt: fullPrompt,
-        trigger: 'safety_decision_require_confirmation',
-        expires_at_ms: exp,
-        options: ['approve', 'deny'],
-        requester: 'agent:worker-1',
-        since_ms: now - 1_000,
-        one_way: true,
-      },
-      {
-        id: 'cu-cdp-2',
-        reason: 'decision',
-        kind: 'decision_request',
-        title: 'Approve host desktop session',
-        ask: 'Allow native host desktop control?',
-        confirm_prompt: `Allow native host desktop control? | trigger: host_session_open | args: {"reason":"two  spaces"} | expires_at_ms: ${exp}`,
-        trigger: 'host_session_open',
-        expires_at_ms: exp,
-        options: ['approve', 'deny'],
-        requester: 'agent:worker-1',
-        since_ms: now - 900,
-        one_way: true,
-      },
-      {
-        id: 'el-cdp-1',
-        reason: 'decision',
-        kind: 'elevation_request',
-        title: 'Elevate scope',
-        ask: 'Need admin scope',
-        options: [],
-        requester: 'agent:worker-1',
-        since_ms: now - 800,
-        one_way: true,
-      },
-    ];
-    mockInboxItemsByStore = {
-      default: mockInboxItems,
-      secondary: [
-        {
-          id: 'cu-cdp-sec',
-          reason: 'decision',
-          kind: 'decision_request',
-          title: 'Confirm secondary store action',
-          ask: 'Run action in secondary store?',
-          confirm_prompt: 'Run action in secondary store? | store: secondary',
-          options: ['approve', 'deny'],
-          requester: 'agent:worker-1',
-          since_ms: now - 700,
-          one_way: true,
-        },
-      ],
-    };
-
-    try {
-      await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-      await send('Page.navigate', { url: `${origin}/?view=tasks&tab=pipeline` });
-      await waitFor(`Boolean(document.querySelector('[data-inbox-id="cu-cdp-1"]') && document.querySelector('[data-inbox-id="cu-cdp-2"]') && document.querySelector('[data-inbox-id="el-cdp-1"]'))`, 'one-way inbox cards rendered');
-
-      // Card stays compact (<= 180-char ask), shows Approve/Deny (not Allow once), and has no inline Decide form.
-      const cardInfo = await evalJs<{
-        promptText: string;
-        hasNonce: boolean;
-        approveLabel: string | null;
-        hasAllowOnce: boolean;
-        hasOptionBtn: boolean;
-        hasDecideBtn: boolean;
-        hasForm: boolean;
-        denyLabel: string | null;
-      }>(`(() => {
-        const c = document.querySelector('[data-inbox-id="cu-cdp-1"]');
-        return {
-          promptText: c.querySelector('.imp-tasks-card-prompt.is-oneline')?.textContent ?? '',
-          hasNonce: (c.textContent ?? '').includes(${JSON.stringify(nonce)}),
-          approveLabel: c.querySelector('[data-action="approve"]')?.textContent?.trim() ?? null,
-          hasAllowOnce: Boolean(c.querySelector('[data-action="allow_once"]')),
-          hasOptionBtn: Boolean(c.querySelector('[data-action^="option:"]')),
-          hasDecideBtn: Boolean(c.querySelector('[data-action="decide"]')),
-          hasForm: Boolean(c.querySelector('form, input, textarea, [data-part="decide-panel"]')),
-          denyLabel: c.querySelector('[data-action="deny"]')?.textContent?.trim() ?? null,
-        };
-      })()`);
-      assert.deepEqual(cardInfo, {
-        promptText: shortAsk,
-        hasNonce: false,
-        approveLabel: 'Approve',
-        hasAllowOnce: false,
-        hasOptionBtn: false,
-        hasDecideBtn: false,
-        hasForm: false,
-        denyLabel: 'Deny',
-      });
-
-      // Open confirmGate -> full confirm_prompt preserved; untrusted click rejected; Cancel sends 0 POSTs & restores focus.
-      const approveSel = '[data-inbox-id="cu-cdp-1"] [data-action="approve"]';
-      await evalJs(`document.querySelector(${JSON.stringify(approveSel)}).focus()`);
-      await clickTrusted(approveSel);
-      await waitFor(`Boolean(document.querySelector('imp-confirm-gate[open] [data-part="confirm"]'))`, 'confirm gate open');
-      const gateInfo = await evalJs<{
-        title: string;
-        dlgTitle: string;
-        desc: string;
-        dlgDesc: string;
-        confirmText: string;
-        reversibility: string;
-        stillOpenAfterUntrusted: boolean;
-      }>(`(() => {
-        const g = document.querySelector('imp-confirm-gate[open]');
-        const btn = g.querySelector('[data-part="confirm"]');
-        btn.click();
-        return {
-          title: g.title,
-          dlgTitle: g.querySelector('.imp-dialog-title')?.textContent ?? '',
-          desc: g.description,
-          dlgDesc: g.querySelector('.imp-dialog-desc')?.textContent ?? '',
-          confirmText: btn.textContent?.trim() ?? '',
-          reversibility: g.reversibility,
-          stillOpenAfterUntrusted: Boolean(document.querySelector('imp-confirm-gate[open]')),
-        };
-      })()`);
-      assert.equal(gateInfo.title, 'Confirm computer action (computer_act)');
-      assert.equal(gateInfo.dlgTitle, 'Confirm computer action (computer_act)');
-      assert.equal(gateInfo.desc, fullPrompt);
-      assert.equal(gateInfo.dlgDesc, fullPrompt);
-      assert.equal(gateInfo.confirmText, 'Approve');
-      assert.equal(gateInfo.reversibility, 'one-way');
-      assert.equal(gateInfo.stillOpenAfterUntrusted, true);
-      assert.equal(mutations.length, 0);
-
-      await clickTrusted('imp-confirm-gate[open] [data-part="cancel"]');
-      await waitFor(`!document.querySelector('imp-confirm-gate')`, 'confirm gate closed on Cancel');
-      const afterCancel = await evalJs<{ focused: boolean; inert: boolean; bodyOverflow: string }>(`(() => ({
-        focused: document.activeElement === document.querySelector(${JSON.stringify(approveSel)}),
-        inert: Boolean(document.getElementById('shell')?.inert),
-        bodyOverflow: document.body.style.overflow,
-      }))()`);
-      assert.deepEqual(afterCancel, { focused: true, inert: false, bodyOverflow: '' });
-      assert.equal(mutations.length, 0);
-
-      // Reopen and dismiss via Escape -> 0 POSTs & focus restored.
-      await clickTrusted(approveSel);
-      await waitFor(`Boolean(document.querySelector('imp-confirm-gate[open] [data-part="cancel"]'))`, 'confirm gate reopened');
-      await pressKey('Escape', 'Escape');
-      await waitFor(`!document.querySelector('imp-confirm-gate')`, 'confirm gate closed on Escape');
-      assert.equal(
-        await evalJs<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(approveSel)})`),
-        true,
-        'Escape restores focus to Approve trigger',
-      );
-      assert.equal(mutations.length, 0);
-
-      // Refresh with only confirm_prompt changed -> updated prompt shown; trusted confirm posts { answer: 'approve' }.
-      mockInboxItems = mockInboxItems.map((it) => (it['id'] === 'cu-cdp-1' ? { ...it, confirm_prompt: updatedPrompt } : it));
-      mockInboxItemsByStore['default'] = mockInboxItems;
-      await evalJs(`window.__t183.board.refresh()`);
-      await clickTrusted(approveSel);
-      await waitFor(`document.querySelector('imp-confirm-gate[open] [data-part="confirm"]')?.disabled === false`, 'updated confirm gate open');
-      assert.equal(
-        await evalJs<string>(`document.querySelector('imp-confirm-gate[open] .imp-dialog-desc')?.textContent ?? ''`),
-        updatedPrompt,
-      );
-      await clickTrusted('imp-confirm-gate[open] [data-part="confirm"]');
-      await waitFor(`!document.querySelector('imp-confirm-gate')`, 'confirm gate closed on confirm');
-      for (let i = 0; i < 40 && !heldMutations.length; i += 1) await new Promise((r) => setTimeout(r, 20));
-      assert.equal(heldMutations.length, 1);
-      const assertRespondBody = (body: Record<string, unknown>, expected: Record<string, unknown>) => {
-        const { client_op_id: opId, ...rest } = body;
-        assert.equal(typeof opId, 'string');
-        assert.ok((opId as string).length > 0);
-        assert.deepEqual(rest, expected);
-      };
-      const approveMut = heldMutations.shift()!;
-      assert.equal(approveMut.path, '/api/inbox/cu-cdp-1/respond');
-      assertRespondBody(approveMut.body, { answer: 'approve' });
-      mockInboxItems = mockInboxItems.filter((it) => it['id'] !== 'cu-cdp-1');
-      mockInboxItemsByStore['default'] = mockInboxItems;
-      approveMut.reply(200, { ok: true, item: { node_version: 2 } });
-      await waitFor(`!document.querySelector('[data-inbox-id="cu-cdp-1"]')`, 'approved card dismissed');
-
-      // Deny on mobile 375x812 (0px horizontal overflow) posts { answer: 'deny' }.
-      await send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
-      const mobileOverflow = await evalJs<number>(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
-      assert.ok(mobileOverflow <= 0, `unexpected mobile overflow: ${mobileOverflow}`);
-      await clickTrusted('[data-inbox-id="cu-cdp-2"] [data-action="deny"]');
-      for (let i = 0; i < 40 && !heldMutations.length; i += 1) await new Promise((r) => setTimeout(r, 20));
-      assert.equal(heldMutations.length, 1);
-      const denyMut = heldMutations.shift()!;
-      assert.equal(denyMut.path, '/api/inbox/cu-cdp-2/respond');
-      assertRespondBody(denyMut.body, { answer: 'deny' });
-      mockInboxItems = mockInboxItems.filter((it) => it['id'] !== 'cu-cdp-2');
-      mockInboxItemsByStore['default'] = mockInboxItems;
-      denyMut.reply(200, { ok: true, item: { node_version: 2 } });
-
-      // Sibling elevation_request keeps `Approve ${ib.title}?` and posts { decision: 'approve' }.
-      await clickTrusted('[data-inbox-id="el-cdp-1"] [data-action="approve"]');
-      await waitFor(`document.querySelector('imp-confirm-gate[open] [data-part="confirm"]')?.disabled === false`, 'elevation confirm gate open');
-      assert.equal(
-        await evalJs<string>(`document.querySelector('imp-confirm-gate[open] .imp-dialog-title')?.textContent ?? ''`),
-        'Approve Elevate scope?',
-      );
-
-      // Switching stores while confirmGate is open aborts its signal, closes/removes the modal, leaves 0 stuck inert/scroll-lock, and sends 0 POSTs.
-      const mutsBeforeSwitch = mutations.length;
-      await evalJs(`(() => {
-        const s = window.__t183.sync;
-        s.value = { ...s.peek(), storeId: 'secondary', lastSeq: 0 };
-      })()`);
-      await waitFor(`!document.querySelector('imp-confirm-gate')`, 'confirm gate auto-closed on store switch');
-      const afterSwitch = await evalJs<{ inert: boolean; htmlOverflow: string; bodyOverflow: string }>(`(() => ({
-        inert: Boolean(document.getElementById('shell')?.inert),
-        htmlOverflow: document.documentElement.style.overflow,
-        bodyOverflow: document.body.style.overflow,
-      }))()`);
-      assert.deepEqual(afterSwitch, { inert: false, htmlOverflow: '', bodyOverflow: '' });
-      assert.equal(mutations.length, mutsBeforeSwitch, 'store switch while confirmGate is open sends 0 POSTs');
-
-      // Reopening confirmGate on the new store gets a fresh non-aborted signal and completes normally.
-      await waitFor(`Boolean(document.querySelector('[data-inbox-id="cu-cdp-sec"]'))`, 'secondary store card rendered');
-      await clickTrusted('[data-inbox-id="cu-cdp-sec"] [data-action="approve"]');
-      await waitFor(`document.querySelector('imp-confirm-gate[open] [data-part="confirm"]')?.disabled === false`, 'secondary confirm gate open');
-      assert.equal(
-        await evalJs<string>(`document.querySelector('imp-confirm-gate[open] .imp-dialog-title')?.textContent ?? ''`),
-        'Confirm secondary store action',
-      );
-      await clickTrusted('imp-confirm-gate[open] [data-part="confirm"]');
-      await waitFor(`!document.querySelector('imp-confirm-gate')`, 'secondary confirm gate closed on confirm');
-      for (let i = 0; i < 40 && !heldMutations.length; i += 1) await new Promise((r) => setTimeout(r, 20));
-      assert.equal(heldMutations.length, 1);
-      const secMut = heldMutations.shift()!;
-      assert.equal(secMut.path, '/api/inbox/cu-cdp-sec/respond');
-      assertRespondBody(secMut.body, { answer: 'approve' });
-      mockInboxItemsByStore['secondary'] = [];
-      secMut.reply(200, { ok: true, item: { node_version: 2 } });
-
-      // Switch back to default store and verify elevation_request still confirms with { decision: 'approve' }.
-      await evalJs(`(() => {
-        const s = window.__t183.sync;
-        s.value = { ...s.peek(), storeId: 'default', lastSeq: 0 };
-      })()`);
-      await waitFor(`Boolean(document.querySelector('[data-inbox-id="el-cdp-1"]'))`, 'default store elevation card rendered');
-      await clickTrusted('[data-inbox-id="el-cdp-1"] [data-action="approve"]');
-      await waitFor(`document.querySelector('imp-confirm-gate[open] [data-part="confirm"]')?.disabled === false`, 'elevation confirm gate reopened');
-      await clickTrusted('imp-confirm-gate[open] [data-part="confirm"]');
-      for (let i = 0; i < 40 && !heldMutations.length; i += 1) await new Promise((r) => setTimeout(r, 20));
-      assert.equal(heldMutations.length, 1);
-      const elevMut = heldMutations.shift()!;
-      assert.equal(elevMut.path, '/api/inbox/el-cdp-1/respond');
-      assertRespondBody(elevMut.body, { decision: 'approve' });
-      mockInboxItems = [];
-      mockInboxItemsByStore['default'] = [];
-      elevMut.reply(200, { ok: true });
-
-      assert.deepEqual(errors, []);
-    } finally {
-      while (heldMutations.length > 0) heldMutations.shift()!.reply(200, { ok: true });
-      holdMutationPaths = new Set();
-      mockInboxItems = [];
-      mockInboxItemsByStore = null;
-      emptyNeedsYou = false;
-      await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }).catch(() => undefined);
-    }
-  });
 
   it('EX2 S1-S3: Explore Map, Flow, Asks (feedback walks, sized ?w=320 thumbs, true #main channels, 24h receipts), Compass & PNG captures', async () => {
     errors.length = 0;

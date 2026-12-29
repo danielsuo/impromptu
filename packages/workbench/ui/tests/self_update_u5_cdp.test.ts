@@ -904,6 +904,291 @@ describe('Self-Update U5 CDP (T-UPD-08 / T-UPD-09 / T-UPD-10)', { skip: SKIP_CDP
     })()`);
     assert.deepEqual(nonOwner, { applyHidden: true, rollbackHidden: true, pkgHidden: true, uiVisible: true });
 
+    // (b2) Multi-change pending delta UX: 12-change (Settings card + confirm gate in Light & Dark),
+    //      25-change (capped at 20 + "+5 earlier changes" + symmetric expand/collapse + mobile overflow/hit targets),
+    //      1-change (singular, no toggle), and missing-rev/zero-count fallback.
+    await setVp(1440, 900, false);
+    const delta12 = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const u = window.__u5;
+      u.updates.dismissRollbackAlert();
+      const logBtn = document.querySelector('[data-action="toggle-update-logs"]');
+      if (logBtn && logBtn.getAttribute('aria-expanded') === 'true') logBtn.click();
+      const changes12 = [
+        { id: 'rev/10000012', area: 'UI', summary: 'Show full multi-change scope in Rebuild & Restart dialog' },
+        { id: 'rev/10000011', area: 'Tasks', summary: 'Include in-window landed rows in direct-store Pipeline table' },
+        { id: 'rev/10000010', area: 'Store', summary: 'Preserve attachment sources across direct-store resync' },
+        { id: 'rev/10000009', area: 'Flywheel', summary: 'Forward read-only scope policy in scratch Store bridge' },
+        { id: 'rev/10000008', area: 'UI', summary: 'Tighten mobile toolbar spacing and submenu clipping' },
+        { id: 'rev/10000007', area: 'Brief', summary: 'Scope self-mention highlight to unread items only' },
+        { id: 'rev/10000006', area: 'UI', summary: 'Keep sticky settings disclosure corners flush on scroll' },
+        { id: 'rev/10000005', area: 'Store', summary: 'Enforce monotonic scope epoch on token revocation' },
+        { id: 'rev/10000004', area: 'Brief', summary: 'Deduplicate resolved decision badges on reconnect' },
+        { id: 'rev/10000003', area: 'UI', summary: 'Align badge tabular numerals across dark and light themes' },
+        { id: 'rev/10000002', area: 'Brief', summary: 'Collapse stale attention summaries after response' },
+        { id: 'rev/10000001', area: 'UI', summary: 'Fix empty-store table reads on static host boot' },
+      ];
+      u.updates.applyCatalog(u.makeCat({
+        server: {
+          configured: true,
+          status: 'update_available',
+          current_version: '0.0.2436',
+          current_rev: 'rev/10000000',
+          available_version: '0.0.2448',
+          available_rev: 'rev/10000012',
+          source_kind: 'remote_behind',
+          channel: 'head',
+          summary: 'rev/10000012: Show full multi-change scope in Rebuild & Restart dialog',
+          pending_changes: changes12,
+          total_pending_count: 12,
+          invasiveness: 'invasive_server_restart',
+          active_turns: 1,
+          can_check: true,
+          can_apply: true,
+        },
+      }));
+      u.updates.dismissPrompt();
+      document.documentElement.dataset.theme = 'default';
+      document.documentElement.dataset.scheme = 'light';
+      await u.raf2();
+      const d = document.querySelector('[data-part="version-server-delta"]');
+      const visItems = [...d.querySelectorAll('[data-part="update-delta-item"]')].filter((el) => !el.hidden && getComputedStyle(el).display !== 'none');
+      const chips = [...d.querySelectorAll('[data-part="update-delta-areas"] imp-badge')].map((b) => b.textContent.trim());
+      const toggle = d.querySelector('[data-action="toggle-pending-changes"]');
+      const more = d.querySelector('[data-part="update-delta-more"]');
+      const rowHeights = visItems.map((el) => Math.round(el.getBoundingClientRect().height));
+      return {
+        title: d.querySelector('[data-part="update-delta-title"]')?.textContent?.trim(),
+        range: d.querySelector('[data-part="update-delta-range"]')?.textContent?.trim(),
+        chips,
+        visCount: visItems.length,
+        maxRowH: Math.max(...rowHeights),
+        toggleText: toggle?.textContent?.trim(),
+        toggleExpanded: toggle?.getAttribute('aria-expanded'),
+        moreHidden: more?.hidden,
+        impact: d.querySelector('[data-part="update-delta-impact"]')?.textContent?.trim(),
+        leakedHidden: [...d.querySelectorAll('[hidden]')].filter((el) => getComputedStyle(el).display !== 'none').length,
+      };
+    })()`);
+    assert.equal(delta12['title'], '12 changes ready to deploy');
+    assert.equal(delta12['range'], 'rev/10000000 \u2192 rev/10000012 \u00b7 0.0.2436 \u2192 0.0.2448');
+    assert.deepEqual(delta12['chips'], ['UI (5)', 'Brief (3)', 'Store (2)', 'Flywheel (1)', 'Tasks (1)']);
+    assert.equal(delta12['visCount'], 4);
+    assert.ok((delta12['maxRowH'] as number) <= 40, `desktop delta row <= 40px (got ${delta12['maxRowH']})`);
+    assert.equal(delta12['toggleText'], 'Show all 12 changes');
+    assert.equal(delta12['toggleExpanded'], 'false');
+    assert.equal(delta12['moreHidden'], true);
+    assert.match(String(delta12['impact']), /Rebuilds binary and restarts server \(~15s\); live Store data preserved\. 1 active agent turn/);
+    assert.equal(delta12['leakedHidden'], 0);
+
+    await shot('u5_delta_card_12_light_1440x900');
+
+    // Open the Rebuild & Restart confirm gate and capture Light + Dark, then test symmetric expand/collapse.
+    const gate12 = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const u = window.__u5;
+      document.querySelector('[data-action="apply-server-update"]').click();
+      await u.raf2();
+      await new Promise((r) => setTimeout(r, 260));
+      const g = document.querySelector('imp-confirm-gate[open]');
+      const d = g.querySelector('[data-part="confirm-update-delta"]');
+      const acts = g.querySelector('[data-slot="actions"]');
+      const surf = g.querySelector('.imp-dialog-surface');
+      const dRect = d.getBoundingClientRect();
+      const aRect = acts.getBoundingClientRect();
+      const sRect = surf.getBoundingClientRect();
+      return {
+        title: g.title,
+        desc: g.description,
+        confirmLabel: g.confirmLabel,
+        cancelLabel: g.cancelLabel,
+        deltaAboveActions: dRect.bottom <= aRect.top + 1,
+        headHidden: d.querySelector('[data-part="update-delta-head"]')?.hidden,
+        visCount: [...d.querySelectorAll('[data-part="update-delta-item"]')].filter((el) => !el.hidden).length,
+        fitsViewport: sRect.top >= 0 && sRect.bottom <= window.innerHeight && sRect.left >= 0 && sRect.right <= window.innerWidth,
+        surfOv: surf.scrollWidth - surf.clientWidth,
+      };
+    })()`);
+    assert.equal(gate12['title'], '12 changes ready to deploy');
+    assert.equal(gate12['desc'], 'rev/10000000 \u2192 rev/10000012 \u00b7 0.0.2436 \u2192 0.0.2448');
+    assert.equal(gate12['confirmLabel'], 'Rebuild & Restart Server');
+    assert.equal(gate12['cancelLabel'], 'Later');
+    assert.equal(gate12['deltaAboveActions'], true, 'delta renders above dialog action buttons');
+    assert.equal(gate12['headHidden'], true, 'no duplicate header inside confirm gate');
+    assert.equal(gate12['visCount'], 4);
+    assert.equal(gate12['fitsViewport'], true);
+    assert.ok((gate12['surfOv'] as number) <= 1);
+
+    await shot('u5_delta_dialog_12_light_1440x900');
+
+    await cdp.evalJs(`(async () => {
+      document.documentElement.dataset.theme = 'terminal-one-dark';
+      document.documentElement.dataset.scheme = 'dark';
+      await window.__u5.raf2();
+    })()`);
+    await shot('u5_delta_dialog_12_dark_1440x900');
+
+    const toggleRoundtrip = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const u = window.__u5;
+      const g = document.querySelector('imp-confirm-gate[open]');
+      const d = g.querySelector('[data-part="confirm-update-delta"]');
+      const btn = d.querySelector('[data-action="toggle-pending-changes"]');
+      const countVis = () => [...d.querySelectorAll('[data-part="update-delta-item"]')].filter((el) => !el.hidden).length;
+      btn.click();
+      await u.raf2();
+      const open1 = { n: countVis(), exp: btn.getAttribute('aria-expanded'), txt: btn.textContent.trim() };
+      btn.click();
+      await u.raf2();
+      const closed = { n: countVis(), exp: btn.getAttribute('aria-expanded'), txt: btn.textContent.trim() };
+      btn.click();
+      await u.raf2();
+      const open2 = { n: countVis(), exp: btn.getAttribute('aria-expanded') };
+      const list = d.querySelector('[data-part="update-delta-list"]');
+      const listH = Math.round(list.getBoundingClientRect().height);
+      const surf = g.querySelector('.imp-dialog-surface').getBoundingClientRect();
+      return { open1, closed, open2, listH, fitsViewport: surf.bottom <= window.innerHeight };
+    })()`);
+    assert.deepEqual(toggleRoundtrip['open1'], { n: 12, exp: 'true', txt: 'Show fewer' });
+    assert.deepEqual(toggleRoundtrip['closed'], { n: 4, exp: 'false', txt: 'Show all 12 changes' });
+    assert.deepEqual(toggleRoundtrip['open2'], { n: 12, exp: 'true' });
+    assert.ok((toggleRoundtrip['listH'] as number) <= 260, `expanded list capped (got ${toggleRoundtrip['listH']})`);
+    assert.equal(toggleRoundtrip['fitsViewport'], true);
+    await cdp.trustedClick('imp-confirm-gate[open] [data-part="cancel"]');
+    await cdp.evalJs('window.__u5.raf2()');
+    await shot('u5_delta_card_12_dark_1440x900');
+
+    // 25-change delta (20 listed + "+5 earlier changes") at 1440x900 and 375x812 coarse touch.
+    const delta25 = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const u = window.__u5;
+      const changes20 = Array.from({ length: 20 }, (_, i) => {
+        const n = 25 - i;
+        const area = n > 15 ? 'UI' : n > 8 ? 'Store' : 'Brief';
+        return { id: 'rev/' + (10000000 + n), area, summary: 'Refine update item ' + n + ' with a reasonably long descriptive subject line for truncation' };
+      });
+      u.updates.applyCatalog(u.makeCat({
+        server: {
+          configured: true,
+          status: 'update_available',
+          current_version: '0.0.2436',
+          current_rev: 'rev/10000000',
+          available_version: '0.0.2461',
+          available_rev: 'rev/10000025',
+          channel: 'head',
+          pending_changes: changes20,
+          total_pending_count: 25,
+          area_counts: [
+            { area: 'UI', count: 10 },
+            { area: 'Store', count: 7 },
+            { area: 'Brief', count: 5 },
+            { area: 'Flywheel', count: 3 },
+          ],
+          invasiveness: 'invasive_server_restart',
+          active_turns: 0,
+          can_check: true,
+          can_apply: true,
+        },
+      }));
+      u.updates.dismissPrompt();
+      await u.raf2();
+      const d = document.querySelector('[data-part="version-server-delta"]');
+      const btn = d.querySelector('[data-action="toggle-pending-changes"]');
+      const more = d.querySelector('[data-part="update-delta-more"]');
+      const beforeTxt = btn.textContent.trim();
+      btn.click();
+      await u.raf2();
+      return {
+        title: d.querySelector('[data-part="update-delta-title"]').textContent.trim(),
+        beforeTxt,
+        afterCount: [...d.querySelectorAll('[data-part="update-delta-item"]')].filter((el) => !el.hidden).length,
+        moreTxt: more.hidden ? null : more.textContent.trim(),
+      };
+    })()`);
+    assert.deepEqual(delta25, {
+      title: '25 changes ready to deploy',
+      beforeTxt: 'Show latest 20 changes',
+      afterCount: 20,
+      moreTxt: '+5 earlier changes',
+    });
+    await shot('u5_delta_card_25_expanded_dark_1440x900');
+
+    await setVp(375, 812, true);
+    const delta25Mob = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      await window.__u5.raf2();
+      const d = document.querySelector('[data-part="version-server-delta"]');
+      const btn = d.querySelector('[data-action="toggle-pending-changes"]');
+      const r = btn.getBoundingClientRect();
+      const rows = [...d.querySelectorAll('[data-part="update-delta-item"]')].filter((el) => !el.hidden);
+      const maxRowH = Math.max(...rows.map((el) => Math.round(el.getBoundingClientRect().height)));
+      return {
+        docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        deltaOv: d.scrollWidth - d.clientWidth,
+        btnW: Math.round(r.width),
+        btnH: Math.round(r.height),
+        maxRowH,
+      };
+    })()`);
+    assert.ok((delta25Mob['docOv'] as number) <= 1, `delta 375x812 docOv=${delta25Mob['docOv']}`);
+    assert.ok((delta25Mob['deltaOv'] as number) <= 1, `delta 375x812 deltaOv=${delta25Mob['deltaOv']}`);
+    assert.ok((delta25Mob['btnW'] as number) >= 44 && (delta25Mob['btnH'] as number) >= 44, `toggle coarse hit >= 44x44: ${JSON.stringify(delta25Mob)}`);
+    assert.ok((delta25Mob['maxRowH'] as number) <= 56, `mobile delta row <= 56px (got ${delta25Mob['maxRowH']})`);
+
+    // 1-change delta (singular, no toggle, no redundant area chip) + missing-rev fallback (hidden delta, 0 "undefined").
+    await setVp(1440, 900, false);
+    const deltaEdges = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const u = window.__u5;
+      u.updates.applyCatalog(u.makeCat({
+        server: {
+          configured: true,
+          status: 'update_available',
+          current_version: '0.0.2461',
+          current_rev: 'rev/10000025',
+          available_version: '0.0.2462',
+          available_rev: 'rev/10000026',
+          channel: 'head',
+          pending_changes: [{ id: 'rev/10000026', area: 'Store', summary: 'Fix single-row CAS retry' }],
+          total_pending_count: 1,
+          invasiveness: 'invasive_server_restart',
+          active_turns: 0,
+          can_check: true,
+          can_apply: true,
+        },
+      }));
+      u.updates.dismissPrompt();
+      await u.raf2();
+      const d = document.querySelector('[data-part="version-server-delta"]');
+      const one = {
+        title: d.querySelector('[data-part="update-delta-title"]').textContent.trim(),
+        toggleHidden: d.querySelector('[data-action="toggle-pending-changes"]').hidden,
+        areasHidden: d.querySelector('[data-part="update-delta-areas"]').hidden,
+        moreHidden: d.querySelector('[data-part="update-delta-more"]').hidden,
+      };
+      u.updates.applyCatalog(u.makeCat({
+        server: {
+          configured: true,
+          status: 'update_available',
+          current_version: null,
+          current_rev: null,
+          available_version: '0.0.2463',
+          available_rev: null,
+          channel: 'git',
+          total_pending_count: 0,
+          invasiveness: 'invasive_server_restart',
+          active_turns: 0,
+          can_check: true,
+          can_apply: true,
+        },
+      }));
+      u.updates.dismissPrompt();
+      await u.raf2();
+      const sec = document.querySelector('[data-part="versions-updates"]');
+      const missing = {
+        deltaHidden: d.hidden,
+        hasUndefined: sec.textContent.includes('undefined'),
+        hasZeroChanges: sec.textContent.includes('0 changes'),
+      };
+      return { one, missing };
+    })()`);
+    assert.deepEqual(deltaEdges['one'], { title: '1 change ready to deploy', toggleHidden: true, areasHidden: true, moreHidden: true });
+    assert.deepEqual(deltaEdges['missing'], { deltaHidden: true, hasUndefined: false, hasZeroChanges: false });
+
     // (c) 3-step first-run onboarding sheet: open from Settings -> Providers "Setup guide",
     //     Step 1 (env-key auto-detect + 1-key paste & verify, zero secret echo) -> Step 2 (Choose Update Policy) -> Step 3 (Ready),
     //     overflow <= 1px at 1440x900 & 390x844, dismiss & revisit!

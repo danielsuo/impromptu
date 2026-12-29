@@ -516,8 +516,9 @@ const CLOUD_STYLES = `@layer widgets{
 .imp-wb-cloud-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(15rem,100%),1fr));gap:var(--imp-space-2);min-inline-size:0}
 .imp-wb-cloud-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(10.5rem,100%),1fr));gap:var(--imp-space-2);min-inline-size:0}
 .imp-wb-cloud-steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--imp-space-1);list-style:none;margin:0;padding:0;min-inline-size:0}
+.imp-wb-cloud-steps>li{display:flex;min-inline-size:0}
 .imp-wb-cloud-step-btn,.imp-wb-cloud-seg-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:var(--imp-space-1);min-inline-size:0;min-block-size:var(--imp-control-sm);padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-2);color:var(--imp-fg-muted);font-family:inherit;font-size:var(--imp-fs-2xs);font-weight:var(--imp-fw-medium);text-align:center;cursor:pointer;touch-action:manipulation;box-sizing:border-box;overflow-wrap:anywhere}
-.imp-wb-cloud-step-btn{inline-size:100%}
+.imp-wb-cloud-step-btn{inline-size:100%;block-size:100%}
 .imp-wb-cloud-step-btn[data-state='active'],.imp-wb-cloud-seg-btn[aria-pressed='true']{border-color:var(--imp-accent);background:var(--imp-accent-soft);color:var(--imp-on-accent-soft);font-weight:var(--imp-fw-semibold)}
 .imp-wb-cloud-step-btn[data-state='done']{border-color:var(--imp-ok);background:var(--imp-ok-soft);color:var(--imp-on-ok-soft)}
 .imp-wb-cloud-seg{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(9.5rem,100%),1fr));gap:var(--imp-space-1);min-inline-size:0}
@@ -534,8 +535,11 @@ const CLOUD_STYLES = `@layer widgets{
 .imp-wb-cloud-details{font-size:var(--imp-fs-2xs);color:var(--imp-fg-muted);min-inline-size:0}
 .imp-wb-cloud-details>summary{cursor:pointer;font-weight:var(--imp-fw-medium);color:var(--imp-fg);border-radius:var(--imp-radius-xs)}
 .imp-wb-cloud-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--imp-space-1);min-inline-size:0}
-.imp-wb-cloud-welcome{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--imp-space-2);padding:var(--imp-space-2) var(--imp-space-3);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);box-sizing:border-box}
-.imp-wb-cloud-pill{display:inline-flex;align-items:center;gap:var(--imp-space-1);min-inline-size:0}
+.imp-wb-cloud-welcome{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--imp-space-3);padding:var(--imp-space-3);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);box-sizing:border-box}
+.imp-wb-cloud-pill{display:inline-flex;align-items:center;gap:var(--imp-space-1);min-inline-size:0;max-inline-size:100%;flex-shrink:1}
+.imp-wb-cloud-pill>imp-button{white-space:nowrap;min-inline-size:0;gap:var(--imp-space-1)}
+.imp-wb-cloud-pill-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-inline-size:0}
+.imp-wb-cloud-pill-arrow{flex:0 0 auto;hanging-punctuation:none}
 @media (hover:hover) and (pointer:fine){
 .imp-wb-cloud-cta:hover{background:var(--imp-accent-hover);border-color:var(--imp-accent-hover)}
 }
@@ -552,6 +556,7 @@ const CLOUD_STYLES = `@layer widgets{
 .imp-wb-cloud-steps{grid-template-columns:repeat(2,minmax(0,1fr))}
 .imp-wb-cloud-seg{grid-template-columns:1fr}
 .imp-wb-cloud-row>imp-input{flex:1 1 100%;inline-size:100%}
+.imp-wb-cloud-pill-full{display:none}
 }
 @media (any-pointer:coarse){
 .imp-wb-cloud-step-btn,.imp-wb-cloud-seg-btn,.imp-wb-cloud-cta,.imp-wb-cloud-link,.imp-wb-cloud imp-button,.imp-wb-cloud-drawer imp-button,.imp-wb-cloud imp-input,.imp-wb-cloud-drawer imp-input,.imp-wb-cloud imp-select,.imp-wb-cloud-drawer imp-select{min-block-size:var(--imp-touch-min);min-inline-size:var(--imp-touch-min)}
@@ -1056,18 +1061,34 @@ export function mountCloudWelcomeCard(host: HTMLElement, opts: CloudWelcomeCardO
   return card;
 }
 
-/** Renders the quiet non-blocking demo topbar pill (`Demo · Set up on Cloud (Free Tier) ->`). */
+/** Renders the quiet non-blocking demo topbar pill (`Demo · Set up on Cloud (Free Tier) →`). */
 export function mountDemoCloudPill(host: HTMLElement, opts: DemoCloudPillOptions): HTMLElement {
   const doc = host.ownerDocument;
   defineButton();
   ensureCloudStyles(doc);
   const wrap = mkEl(doc, 'div', 'imp-wb-cloud-pill');
   wrap.dataset['part'] = 'demo-cloud-pill';
-  wrap.append(
-    mkBtn(doc, 'Demo \u00b7 Set up on Cloud (Free Tier) ->', 'outline', 'open-cloud-launcher', () => { void opts.onOpenCloudLauncher(); }, opts.signal),
+  const openBtn = mkBtn(doc, '', 'outline', 'open-cloud-launcher', () => { void opts.onOpenCloudLauncher(); }, opts.signal);
+  openBtn.setAttribute('aria-label', 'Demo \u00b7 Set up on Cloud (Free Tier)');
+  const openText = mkEl(doc, 'span', 'imp-wb-cloud-pill-text');
+  openText.append(
+    mkEl(doc, 'span', undefined, 'Demo'),
+    mkEl(doc, 'span', 'imp-wb-cloud-pill-full', ' \u00b7 Set up on Cloud (Free Tier)'),
   );
+  const openArrow = mkEl(doc, 'span', 'imp-wb-cloud-pill-arrow', '\u2192');
+  openArrow.setAttribute('aria-hidden', 'true');
+  openBtn.append(openText, openArrow);
+  wrap.append(openBtn);
   if (opts.onResetDemo) {
-    wrap.append(mkBtn(doc, 'Reset Demo', 'ghost', 'reset-demo', () => { void opts.onResetDemo?.(); }, opts.signal));
+    const resetBtn = mkBtn(doc, '', 'ghost', 'reset-demo', () => { void opts.onResetDemo?.(); }, opts.signal);
+    resetBtn.setAttribute('aria-label', 'Reset Demo');
+    const resetText = mkEl(doc, 'span', 'imp-wb-cloud-pill-text');
+    resetText.append(
+      mkEl(doc, 'span', undefined, 'Reset'),
+      mkEl(doc, 'span', 'imp-wb-cloud-pill-full', ' Demo'),
+    );
+    resetBtn.append(resetText);
+    wrap.append(resetBtn);
   }
   host.append(wrap);
   return wrap;
@@ -1089,12 +1110,14 @@ export function mountCloudWelcomeChrome(opts: CloudWelcomeChromeOptions): void {
   if (opts.signal?.aborted) return;
   const pinDemo = (): void => {
     if (opts.topbarHost.querySelector('[data-part="demo-cloud-pill"]')) return;
-    const slot = (opts.topbarHost.querySelector('.imp-wb-topbar-right') as HTMLElement | null) ?? opts.topbarHost;
-    mountDemoCloudPill(slot, {
+    const rightSlot = opts.topbarHost.querySelector('.imp-wb-topbar-right') as HTMLElement | null;
+    const slot = rightSlot ?? opts.topbarHost;
+    const pill = mountDemoCloudPill(slot, {
       onOpenCloudLauncher: opts.onOpenCloudLauncher,
       ...(opts.onResetDemo ? { onResetDemo: opts.onResetDemo } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
+    if (rightSlot) rightSlot.prepend(pill);
   };
   if (opts.demoMode) pinDemo();
   if (opts.showWelcome && !opts.viewsHost.querySelector('[data-part="cloud-welcome-card"]')) {

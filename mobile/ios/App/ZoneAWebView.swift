@@ -43,15 +43,31 @@ extension WKFrameInfo {
     }
 }
 
-/// Serves bundled Zone A static assets (`mobile/www/` copied into `<App>.app/www/`)
-/// on `capacitor://localhost` via `WKURLSchemeHandler` with strict path confinement.
+/// Serves Zone A static assets (either a verified, opted-in OTA release's `www/` directory
+/// or the bundled `<App>.app/www/` fallback) on `capacitor://localhost` via
+/// `WKURLSchemeHandler` with strict path confinement inside the active `www/` root.
 final class ZoneASchemeHandler: NSObject, WKURLSchemeHandler {
-    private let wwwRoot: URL?
+    private let rootLock = NSLock()
+    private var wwwRoot: URL?
     private var activeTasks = Set<ObjectIdentifier>()
 
     init(wwwRoot: URL?) {
-        self.wwwRoot = wwwRoot
+        self.wwwRoot = wwwRoot?.standardizedFileURL
         super.init()
+    }
+
+    var currentWWWRoot: URL? {
+        rootLock.lock()
+        defer { rootLock.unlock() }
+        return wwwRoot
+    }
+
+    /// Atomically swaps the confined `www/` root served on `capacitor://localhost`.
+    /// Callers must pass only the active `www/` directory itself (never a parent directory).
+    func updateWWWRoot(_ newRoot: URL?) {
+        rootLock.lock()
+        wwwRoot = newRoot?.standardizedFileURL
+        rootLock.unlock()
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
@@ -75,7 +91,7 @@ final class ZoneASchemeHandler: NSObject, WKURLSchemeHandler {
             )
             return
         }
-        guard let wwwRoot else {
+        guard let wwwRoot = currentWWWRoot else {
             sendResponse(
                 task: urlSchemeTask,
                 id: taskId,

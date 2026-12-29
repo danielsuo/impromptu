@@ -671,10 +671,18 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   }
 
   function openServerMenu(anchor: HTMLElement, inst: SavedInstance, status: InstanceStatus): void {
+    const testId = `server-menu-list-${inst.pairing_id}`;
+    const existing = overlayHost.querySelector<ImpMenu>(`imp-menu[data-testid="${testId}"][open]`);
+    if (existing) {
+      existing.hide();
+      existing.remove();
+      anchor.setAttribute('aria-expanded', 'false');
+      return;
+    }
     closeOverlays();
     const menu = doc.createElement('imp-menu') as ImpMenu;
     menu.placement = 'bottom-end';
-    menu.dataset['testid'] = `server-menu-list-${inst.pairing_id}`;
+    menu.dataset['testid'] = testId;
     const items: MenuItem[] = [];
     if (status === 'Re-pair required') {
       items.push({ id: 'repair', label: 'Re-pair server' });
@@ -762,10 +770,22 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     });
   }
 
+  function revealFocusedInScroll(): void {
+    const active = doc.activeElement;
+    if (!active || !mainSlot.contains(active)) return;
+    const scroller = active.closest?.('.imp-za-scroll');
+    if (!scroller) return;
+    const target = active.closest?.('.imp-za-qr-paste') ?? active.closest?.('imp-field') ?? active;
+    if (typeof (target as HTMLElement).scrollIntoView === 'function') {
+      (target as HTMLElement).scrollIntoView({ block: 'nearest' });
+    }
+  }
+
   function focusInputControl(testId: string): void {
     root
       .querySelector<HTMLElement>(`[data-testid="${testId}"] input, [data-testid="${testId}"] [data-part="control"]`)
       ?.focus();
+    revealFocusedInScroll();
   }
 
   function closeQrPaste(restoreFocus = true): void {
@@ -1101,6 +1121,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       },
       {
         variant: 'ghost',
+        size: 'sm',
         leadingIcon: 'link',
         ariaLabel: 'Paste pairing link',
         testId: 'toggle-qr-paste',
@@ -1113,12 +1134,14 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     urlActions.append(
       button(doc, ob.probe.kind === 'probing' ? 'Checking…' : 'Check server', () => void controller.probeUrl(), {
         variant: 'secondary',
+        size: 'sm',
         loading: ob.probe.kind === 'probing',
         disabled: ob.busy,
         testId: 'probe-server-btn',
       }),
       button(doc, 'Scan QR', () => void controller.scanQr(), {
         variant: 'outline',
+        size: 'sm',
         disabled: ob.busy,
         testId: 'scan-qr-btn',
       }),
@@ -1138,7 +1161,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       });
       const qrInp = input(doc, {
         value: ob.qrUriInput,
-        placeholder: 'https://home.example.ts.net/pair#code=…',
+        placeholder: 'https://…/pair#code=…',
         invalid: ob.qrError !== null,
         disabled: ob.busy,
         testId: 'qr-uri-input',
@@ -1245,7 +1268,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         leadingIcon: 'play',
         testId: 'try-demo-btn',
       }),
-      el(doc, 'span', 'imp-za-dock-hint', 'Offline · local sample store'),
+      el(doc, 'span', 'imp-za-dock-hint', 'Offline · sample store'),
     );
     dock.append(
       dockStart,
@@ -1442,6 +1465,8 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       ariaLabel: `Actions for ${name}`,
       testId: `server-menu-${inst.pairing_id}`,
     });
+    menuBtn.setAttribute('aria-haspopup', 'menu');
+    menuBtn.setAttribute('aria-expanded', 'false');
     head.append(row, menuBtn);
     entry.appendChild(head);
 
@@ -1799,7 +1824,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     const versionText = el(
       doc,
       'span',
-      'imp-za-tabular',
+      'imp-za-bundle-ver imp-za-mono imp-za-tabular',
       uiStatus
         ? isHot
           ? `${uiStatus.activeVersion} (bundled ${uiStatus.bundledVersion})`
@@ -1807,6 +1832,8 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         : 'bundled',
     );
     versionText.dataset['testid'] = 'settings-ui-bundle-version';
+    const bundleMeta = el(doc, 'div', 'imp-za-bundle-meta');
+    bundleMeta.append(sourceBadge, versionText);
 
     const bundleActions = el(doc, 'div', 'imp-za-btn-row');
     bundleActions.append(
@@ -1816,6 +1843,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         () => void controller.checkUiBundle(),
         {
           variant: 'outline',
+          size: 'sm',
           leadingIcon: 'refresh-cw',
           disabled: state.uiBundleBusy || Boolean(uiStatus?.pinnedToBundled),
           testId: 'settings-ui-bundle-check',
@@ -1827,6 +1855,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         () => void controller.resetUiBundle(),
         {
           variant: 'ghost',
+          size: 'sm',
           disabled: state.uiBundleBusy || !isHot,
           testId: 'settings-ui-bundle-reset',
         },
@@ -1847,11 +1876,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     demoActions.append(
       button(doc, 'Open Demo', () => void controller.enterDemo(), {
         variant: 'outline',
+        size: 'sm',
         disabled: state.demoSession.busy,
         testId: 'settings-open-demo',
       }),
       button(doc, 'Reset Demo Store', () => void controller.resetDemo(), {
         variant: 'ghost',
+        size: 'sm',
         leadingIcon: 'refresh-cw',
         disabled: state.demoSession.busy,
         testId: 'settings-reset-demo',
@@ -1865,7 +1896,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         uiStatus?.lastError
           ? `Last check kept current UI: ${uiStatus.lastError}`
           : 'Auto-synced with every app update; SHA-256 verified before activation.',
-        [sourceBadge, versionText, bundleActions],
+        [bundleMeta, bundleActions],
         isHot,
       ),
       settingRow(
@@ -1895,7 +1926,8 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     const reportRow = el(doc, 'div', 'imp-za-btn-row');
     reportRow.appendChild(
       button(doc, 'Report content or issue', () => openReportDialog(), {
-        variant: 'ghost',
+        variant: 'outline',
+        size: 'sm',
         leadingIcon: 'message-square-warning',
         testId: 'report-issue-btn',
       }),
@@ -2030,6 +2062,21 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   };
   doc.addEventListener('visibilitychange', checkHeldExpiry, { signal: ac.signal });
   win?.addEventListener('focus', checkHeldExpiry, { signal: ac.signal });
+
+  // Keep the focused input or expanded Paste-link panel visible when the soft keyboard shrinks mainSlot.
+  let lastMainHeight = 0;
+  const ResizeObs = win?.ResizeObserver ?? (typeof ResizeObserver === 'function' ? ResizeObserver : null);
+  const mainResizeObs = ResizeObs
+    ? new ResizeObs((entries) => {
+        const nextH = entries[0]?.contentRect.height ?? mainSlot.getBoundingClientRect().height;
+        if (lastMainHeight > 0 && nextH > 0 && nextH < lastMainHeight - 1) {
+          revealFocusedInScroll();
+        }
+        lastMainHeight = nextH;
+      })
+    : null;
+  mainResizeObs?.observe(mainSlot);
+  ac.signal.addEventListener('abort', () => mainResizeObs?.disconnect(), { once: true });
 
   const unsubTheme = onThemeChange(() => syncThemeColorMeta());
 

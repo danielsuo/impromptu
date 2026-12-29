@@ -135,6 +135,13 @@ private final class UIBundleTestClock: @unchecked Sendable {
 }
 
 @MainActor
+private final class UIBundleTestWatchdogProbeState {
+    var probeCountBeforeCommit = 0
+    var readyTicks = 0
+    var hungContinuation: CheckedContinuation<Bool, Never>?
+}
+
+@MainActor
 private final class UIBundleTestWebViewState {
     var isActive: Bool
     var loadedVersion: String?
@@ -1600,12 +1607,26 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertTrue(UIBundleManifest.isAllowedPath("ui/dist/theme.css"))
         XCTAssertTrue(UIBundleManifest.isAllowedPath("plugins/swarm/ui/dist/feed.js"))
         XCTAssertTrue(UIBundleManifest.isAllowedPath("plugins/swarm/plugin.toml"))
+        XCTAssertTrue(UIBundleManifest.isAllowedPath("www/index.html"))
+        XCTAssertTrue(UIBundleManifest.isAllowedPath("www/zone-a/app.js"))
+        XCTAssertTrue(UIBundleManifest.isAllowedPath("www/zone-a/zone_a.css"))
+        XCTAssertTrue(UIBundleManifest.isAllowedPath("www/assets/d611ba00b69c0092/ui/theme.css"))
+        XCTAssertTrue(UIBundleManifest.isAllowedPath("www/sync_manifest.json"))
         for bad in [
             "../ui/dist/theme.css",
             "ui/dist/.hidden.js",
             "ui/dist/payload.wasm",
             "ui/dist/libfoo.dylib",
             "ui/dist/run.sh",
+            "www",
+            "www/",
+            "www/../ui/dist/theme.css",
+            "www/.hidden.js",
+            "www/zone-a/payload.wasm",
+            "www/zone-a/run.sh",
+            "www/zone-a/app.js.map",
+            "www/plugin.toml",
+            "www/app%2ejs",
             "plugins/swarm/bin/plugin",
             "mobile/dist/main.js",
         ] {
@@ -1615,58 +1636,13 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         let signingKey = Curve25519.Signing.PrivateKey()
         let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
 
-        func sha256Hex(_ data: Data) -> String {
-            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        }
-
         func makePack(version: String, css: String, minApp: String = "0.0.1", sign: Bool = true) throws -> (Data, [String: Data]) {
-            let cssData = Data(css.utf8)
-            let cssSHA = sha256Hex(cssData)
-            var h = SHA256()
-            h.update(data: Data("ui/theme.css".utf8))
-            h.update(data: Data([0]))
-            h.update(data: Data(cssSHA.utf8))
-            h.update(data: Data([0]))
-            let amHash = h.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
-            let amJSON = """
-            {"schema_version":1,"asset_manifest_hash":"\(amHash)","ui_version":"\(amHash)","assets":{"ui/theme.css":{"bytes":\(cssData.count),"sha256":"\(cssSHA)"}}}
-            """
-            let amData = Data(amJSON.utf8)
-            let files: [String: UIBundleFileEntry] = [
-                "ui/dist/asset_manifest.json": UIBundleFileEntry(bytes: UInt64(amData.count), sha256: sha256Hex(amData)),
-                "ui/dist/theme.css": UIBundleFileEntry(bytes: UInt64(cssData.count), sha256: cssSHA),
-            ]
-            let unsigned = UIBundleManifest(
-                schemaVersion: 1,
-                uiVersion: version,
-                minAppVersion: minApp,
-                assetManifestHash: amHash,
-                files: files,
-                plugins: [:],
-                keyId: sign ? "test-key" : nil,
-                signature: nil
+            try Self.makeTestUIBundlePack(
+                version: version,
+                css: css,
+                minApp: minApp,
+                signingKey: sign ? signingKey : nil
             )
-            let sigHex: String?
-            if sign {
-                let sig = try signingKey.signature(for: unsigned.canonicalSigningPayload())
-                sigHex = sig.map { String(format: "%02x", $0) }.joined()
-            } else {
-                sigHex = nil
-            }
-            let finalManifest = UIBundleManifest(
-                schemaVersion: 1,
-                uiVersion: version,
-                minAppVersion: minApp,
-                assetManifestHash: amHash,
-                files: files,
-                plugins: [:],
-                keyId: unsigned.keyId,
-                signature: sigHex
-            )
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.sortedKeys]
-            let manifestBytes = try enc.encode(finalManifest)
-            return (manifestBytes, ["ui/dist/asset_manifest.json": amData, "ui/dist/theme.css": cssData])
         }
 
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("imp-ios-uib-\(UUID().uuidString)")
@@ -1860,27 +1836,35 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         version: String,
         css: String,
         minApp: String = "0.0.1",
-        signingKey: Curve25519.Signing.PrivateKey?
+        signingKey: Curve25519.Signing.PrivateKey?,
+        extraFiles: [String: Data] = [:]
     ) throws -> (Data, [String: Data]) {
         let cssData = Data(css.utf8)
         let cssSHA = UIBundleManifest.sha256Hex(cssData)
+        let cssSHA16 = String(cssSHA.prefix(16))
+        let cssMime = "text/css; charset=utf-8"
         var hasher = SHA256()
-        hasher.update(data: Data("ui/theme.css".utf8))
-        hasher.update(data: Data([0]))
-        hasher.update(data: Data(cssSHA.utf8))
-        hasher.update(data: Data([0]))
+        let record = "ui/theme.css\0\(cssSHA)\0\(cssSHA16)\0\(cssData.count)\0\(cssData.count)\0\(cssMime)\n"
+        hasher.update(data: Data(record.utf8))
         let amHash = hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
         let amJSON = """
-        {"schema_version":1,"asset_manifest_hash":"\(amHash)","ui_version":"\(amHash)","assets":{"ui/theme.css":{"bytes":\(cssData.count),"sha256":"\(cssSHA)"}}}
+        {"schema_version":1,"asset_manifest_hash":"\(amHash)","ui_version":"\(amHash)","assets":{"ui/theme.css":{"bytes":\(cssData.count),"gzip_bytes":\(cssData.count),"mime":"\(cssMime)","sha16":"\(cssSHA16)","sha256":"\(cssSHA)"}}}
         """
         let amData = Data(amJSON.utf8)
-        let files: [String: UIBundleFileEntry] = [
-            "ui/dist/asset_manifest.json": UIBundleFileEntry(
-                bytes: UInt64(amData.count),
-                sha256: UIBundleManifest.sha256Hex(amData)
-            ),
-            "ui/dist/theme.css": UIBundleFileEntry(bytes: UInt64(cssData.count), sha256: cssSHA),
+        var payloads: [String: Data] = [
+            "ui/dist/asset_manifest.json": amData,
+            "ui/dist/theme.css": cssData,
         ]
+        for (rel, data) in extraFiles {
+            payloads[rel] = data
+        }
+        var files: [String: UIBundleFileEntry] = [:]
+        for (rel, data) in payloads {
+            files[rel] = UIBundleFileEntry(
+                bytes: UInt64(data.count),
+                sha256: UIBundleManifest.sha256Hex(data)
+            )
+        }
         let unsigned = UIBundleManifest(
             schemaVersion: 1,
             uiVersion: version,
@@ -1911,7 +1895,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
         let manifestBytes = try enc.encode(finalManifest)
-        return (manifestBytes, ["ui/dist/asset_manifest.json": amData, "ui/dist/theme.css": cssData])
+        return (manifestBytes, payloads)
     }
 
     func testUIBundleFetcherConditionalETagRequestAndResponseHandling() throws {
@@ -2678,6 +2662,463 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             signature: "d" + String(sigHex.dropFirst())
         )
         XCTAssertThrowsError(try tampered.verifySignature(publicKeyHex: pubHex))
+    }
+
+    func testCrossLanguageAssetManifestHashVectorAndZoneABundleVerification() throws {
+        // Shared verbatim with `mobile/rust/tests/mobile_demo_test.rs` and `mobile_release_test.sh`.
+        let expectedAMHash = "d611ba00b69c0092"
+        let bootCSS = Data("body{margin:0}\n".utf8)
+        let themeCSS = Data(":root{--imp-v:1}\n".utf8)
+        let bootSHA = UIBundleManifest.sha256Hex(bootCSS)
+        let themeSHA = UIBundleManifest.sha256Hex(themeCSS)
+        let amJSON = """
+        {"schema_version":1,"asset_manifest_hash":"\(expectedAMHash)","ui_version":"\(expectedAMHash)","assets":{"ui/boot.css":{"bytes":\(bootCSS.count),"gzip_bytes":31,"mime":"text/css; charset=utf-8","sha16":"\(bootSHA.prefix(16))","sha256":"\(bootSHA)"},"ui/theme.css":{"bytes":\(themeCSS.count),"gzip_bytes":37,"mime":"text/css; charset=utf-8","sha16":"\(themeSHA.prefix(16))","sha256":"\(themeSHA)"}}}
+        """
+        let payloads: [String: Data] = [
+            "ui/dist/asset_manifest.json": Data(amJSON.utf8),
+            "ui/dist/theme.css": themeCSS,
+            "www/index.html": Data("<!doctype html><div id=\"imp-root\"></div>\n".utf8),
+            "www/zone-a/app.js": Data("export const mountZoneA = () => {};\n".utf8),
+            "www/zone-a/zone_a.css": Data(".imp-za { display: block; }\n".utf8),
+            "www/assets/\(expectedAMHash)/ui/theme.css": themeCSS,
+        ]
+        var entries: [String: UIBundleFileEntry] = [:]
+        for (rel, data) in payloads {
+            entries[rel] = UIBundleFileEntry(bytes: UInt64(data.count), sha256: UIBundleManifest.sha256Hex(data))
+        }
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let unsigned = UIBundleManifest(
+            schemaVersion: 1,
+            uiVersion: "ota-zone-a-v1",
+            minAppVersion: "0.2.0",
+            assetManifestHash: expectedAMHash,
+            files: entries,
+            plugins: [:],
+            keyId: "pages-ota-v1",
+            signature: nil
+        )
+        let sigHex = try signingKey.signature(for: unsigned.canonicalSigningPayload())
+            .map { String(format: "%02x", $0) }.joined()
+        let signed = UIBundleManifest(
+            schemaVersion: 1,
+            uiVersion: "ota-zone-a-v1",
+            minAppVersion: "0.2.0",
+            assetManifestHash: expectedAMHash,
+            files: entries,
+            plugins: [:],
+            keyId: "pages-ota-v1",
+            signature: sigHex
+        )
+
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("imp-ios-amvec-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: dir) }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(signed).write(to: dir.appendingPathComponent("ui-bundle-manifest.json"))
+        for (rel, data) in payloads {
+            let dst = dir.appendingPathComponent(rel)
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: dst)
+        }
+
+        let verified = try UIBundleManager.verifyBundleDirectory(
+            dir,
+            currentAppVersion: "0.2.0",
+            requiredPublicKeyHex: pubHex
+        )
+        XCTAssertTrue(verified.hasZoneAEntryPoint)
+        XCTAssertEqual(verified.assetManifestHash, expectedAMHash)
+
+        // Legacy `key\0sha\0`-only asset_manifest.json without sha16/gzip_bytes/mime fails closed.
+        var legacyHasher = SHA256()
+        legacyHasher.update(data: Data("ui/theme.css\0\(themeSHA)\0".utf8))
+        let legacyHash = legacyHasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+        let legacyAM = Data("""
+        {"schema_version":1,"asset_manifest_hash":"\(legacyHash)","ui_version":"\(legacyHash)","assets":{"ui/theme.css":{"bytes":\(themeCSS.count),"sha256":"\(themeSHA)"}}}
+        """.utf8)
+        let legacyDir = fm.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("imp-ios-amlegacy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: legacyDir) }
+        try fm.createDirectory(at: legacyDir.appendingPathComponent("ui/dist"), withIntermediateDirectories: true)
+        try legacyAM.write(to: legacyDir.appendingPathComponent("ui/dist/asset_manifest.json"))
+        try themeCSS.write(to: legacyDir.appendingPathComponent("ui/dist/theme.css"))
+        let legacyManifest = UIBundleManifest(
+            schemaVersion: 1,
+            uiVersion: "legacy-hash",
+            minAppVersion: "0.2.0",
+            assetManifestHash: legacyHash,
+            files: [
+                "ui/dist/asset_manifest.json": UIBundleFileEntry(
+                    bytes: UInt64(legacyAM.count),
+                    sha256: UIBundleManifest.sha256Hex(legacyAM)
+                ),
+                "ui/dist/theme.css": UIBundleFileEntry(bytes: UInt64(themeCSS.count), sha256: themeSHA),
+            ],
+            plugins: [:],
+            keyId: nil,
+            signature: nil
+        )
+        try JSONEncoder().encode(legacyManifest).write(to: legacyDir.appendingPathComponent("ui-bundle-manifest.json"))
+        XCTAssertThrowsError(
+            try UIBundleManager.verifyBundleDirectory(legacyDir, currentAppVersion: "0.2.0")
+        )
+    }
+
+    @MainActor
+    func testZoneAOTAResolutionOptInPersistenceTamperConfinementAndWatchdogRollback() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("imp-ios-zonea-ota-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let bundled = tmp.appendingPathComponent("bundled-ui", isDirectory: true)
+        let bundledWWW = tmp.appendingPathComponent("bundled-www", isDirectory: true).standardizedFileURL
+        let support = tmp.appendingPathComponent("support", isDirectory: true)
+        try fm.createDirectory(at: bundled.appendingPathComponent("ui/dist"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: bundledWWW, withIntermediateDirectories: true)
+        try Data("<!doctype html>bundled\n".utf8).write(to: bundledWWW.appendingPathComponent("index.html"))
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let (bMan, bFiles) = try Self.makeTestUIBundlePack(
+            version: "v1-bundled",
+            css: ":root{--v:1;}",
+            signingKey: nil
+        )
+        try bMan.write(to: bundled.appendingPathComponent("ui-bundle-manifest.json"))
+        for (rel, data) in bFiles {
+            try data.write(to: bundled.appendingPathComponent(rel))
+        }
+
+        func zoneAFiles(tag: String) -> [String: Data] {
+            [
+                "www/index.html": Data("<!doctype html><div id=\"imp-root\">\(tag)</div>\n".utf8),
+                "www/zone-a/app.js": Data("export const tag = '\(tag)';\n".utf8),
+                "www/zone-a/zone_a.css": Data(".imp-za { opacity: 1; }\n".utf8),
+                "www/assets/0123456789abcdef/ui/theme.css": Data(":root{--za:\(tag);}\n".utf8),
+            ]
+        }
+
+        let baseURL = "https://imp.example.com/ui-bundle"
+        let feedURL = "\(baseURL)/ui-bundle-manifest.json"
+        let fetcher = ConditionalMockUIBundleFetcher()
+        let channel = UIBundleChannelConfig(
+            defaultManifestURL: feedURL,
+            requiredPublicKeyHex: pubHex,
+            autoCheckEnabled: true
+        )
+        func makeManager() -> UIBundleManager {
+            UIBundleManager(
+                appSupportURL: support,
+                bundledURL: bundled,
+                bundledZoneAURL: bundledWWW,
+                appVersion: "0.0.1",
+                requiredPublicKeyHex: pubHex,
+                defaultManifestURL: feedURL,
+                fetcher: fetcher
+            )
+        }
+
+        let mgr = makeManager()
+        let initialRoot = await mgr.resolveZoneARoot()
+        XCTAssertEqual(initialRoot, ZoneARootResolution(rootURL: bundledWWW, source: .bundled, version: "v1-bundled"))
+        let initialURL = await mgr.resolveZoneARootURL()
+        XCTAssertEqual(initialURL, bundledWWW)
+
+        // Stage v2-za: never silently activates, even across a cold launch before user opt-in.
+        let (v2Man, v2Files) = try Self.makeTestUIBundlePack(
+            version: "v2-za",
+            css: ":root{--v:2;}",
+            signingKey: signingKey,
+            extraFiles: zoneAFiles(tag: "v2")
+        )
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v2Man, etag: "\"etag-v2\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v2Files)
+        let coord = UIBundleUpdateCoordinator(manager: mgr, channelConfig: channel)
+        let stagedDecision = await coord.triggerCheck(.manual, isWebViewActive: { false })
+        guard case let .completed(stagedRes, _, pendingV2) = stagedDecision else {
+            return XCTFail("Expected staged v2-za, got \(stagedDecision)")
+        }
+        XCTAssertEqual(stagedRes.outcome, .updated)
+        XCTAssertEqual(stagedRes.status.activeVersion, "v1-bundled")
+        XCTAssertEqual(pendingV2, "v2-za")
+        let preOptInRoot = await mgr.resolveZoneARootURL()
+        XCTAssertEqual(preOptInRoot, bundledWWW)
+
+        let coldBeforeOptIn = makeManager()
+        let coldPreStatus = try await coldBeforeOptIn.prepare()
+        XCTAssertEqual(coldPreStatus.activeSource, .bundled)
+        XCTAssertEqual(coldPreStatus.pendingUpdateVersion, "v2-za")
+        let coldPreRoot = await coldBeforeOptIn.resolveZoneARootURL()
+        XCTAssertEqual(coldPreRoot, bundledWWW)
+
+        // Explicit user opt-in activates & persists v2-za and resolves canonical releases/v2-za/www.
+        let coord2 = UIBundleUpdateCoordinator(manager: coldBeforeOptIn, channelConfig: channel)
+        coord2.recordExternalStatus(coldPreStatus, isWebViewActive: false, loadedVersion: nil)
+        let appliedV2 = await coord2.applyPendingUpdate { _ in }
+        XCTAssertEqual(appliedV2?.activeSource, .hotReload)
+        XCTAssertEqual(appliedV2?.activeVersion, "v2-za")
+        let expectedV2WWW = support
+            .appendingPathComponent("ui-bundles/releases/v2-za/www", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let v2Root = await coldBeforeOptIn.resolveZoneARoot()
+        XCTAssertEqual(v2Root, ZoneARootResolution(rootURL: expectedV2WWW, source: .hotReload, version: "v2-za"))
+
+        // ZoneAAssetResolver confines capacitor://localhost strictly inside the active OTA www/ root.
+        let secretFile = support.appendingPathComponent("secret.txt")
+        try Data("top-secret".utf8).write(to: secretFile)
+        let okIndex = ZoneAAssetResolver.resolve(
+            requestURL: try XCTUnwrap(URL(string: "capacitor://localhost/index.html")),
+            wwwRoot: expectedV2WWW
+        )
+        if case let .success(asset) = okIndex {
+            XCTAssertEqual(asset.fileURL, expectedV2WWW.appendingPathComponent("index.html").standardizedFileURL)
+        } else {
+            XCTFail("Expected OTA www/index.html to resolve, got \(okIndex)")
+        }
+        for escape in [
+            "capacitor://localhost/../ui-bundle-manifest.json",
+            "capacitor://localhost/%2e%2e/ui-bundle-manifest.json",
+            "capacitor://localhost/../../../../secret.txt",
+        ] {
+            let res = ZoneAAssetResolver.resolve(
+                requestURL: try XCTUnwrap(URL(string: escape)),
+                wwwRoot: expectedV2WWW
+            )
+            XCTAssertEqual(res, .failure(.forbiddenPath), "Expected forbidden for \(escape)")
+        }
+        let symlinkWWW = tmp.appendingPathComponent("symlink-www", isDirectory: true)
+        try fm.createDirectory(at: symlinkWWW, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: symlinkWWW.appendingPathComponent("leak.txt").path,
+            withDestinationPath: secretFile.path
+        )
+        XCTAssertEqual(
+            ZoneAAssetResolver.resolve(
+                requestURL: try XCTUnwrap(URL(string: "capacitor://localhost/leak.txt")),
+                wwwRoot: symlinkWWW
+            ),
+            .failure(.forbiddenPath)
+        )
+
+        // Confirm Zone A boot (Demo still closed): persists across cold launch without quarantine.
+        try await coldBeforeOptIn.beginBootAttempt(uiVersion: "v2-za", surface: .zoneA)
+        _ = try await coldBeforeOptIn.confirmBootReady(uiVersion: "v2-za", surface: .zoneA)
+        let coldAfterOptIn = makeManager()
+        let persistedV2Root = await coldAfterOptIn.resolveZoneARoot()
+        XCTAssertEqual(persistedV2Root, ZoneARootResolution(rootURL: expectedV2WWW, source: .hotReload, version: "v2-za"))
+
+        // Tampered and missing www/ files fail closed before staging.
+        let (badFetchMan, badFetchFiles) = try Self.makeTestUIBundlePack(
+            version: "v-bad-fetch",
+            css: ":root{--v:21;}",
+            signingKey: signingKey,
+            extraFiles: zoneAFiles(tag: "bad")
+        )
+        var tamperedFetchFiles = badFetchFiles
+        tamperedFetchFiles["www/zone-a/app.js"] = Data("tampered".utf8)
+        let badBase = "https://imp.example.com/bad-fetch"
+        await fetcher.setManifest(url: "\(badBase)/ui-bundle-manifest.json", stub: .response(data: badFetchMan, etag: nil))
+        await fetcher.setAssets(baseURL: badBase, files: tamperedFetchFiles)
+        let badFetchRes = await coldAfterOptIn.checkAndApply(
+            manifestURL: "\(badBase)/ui-bundle-manifest.json",
+            armBootWatchdog: false,
+            activateImmediately: false
+        )
+        XCTAssertEqual(badFetchRes.outcome, .rejected)
+        XCTAssertNil(badFetchRes.status.pendingUpdateVersion)
+
+        var missingFetchFiles = badFetchFiles
+        missingFetchFiles.removeValue(forKey: "www/zone-a/app.js")
+        let missingBase = "https://imp.example.com/missing-fetch"
+        await fetcher.setManifest(url: "\(missingBase)/ui-bundle-manifest.json", stub: .response(data: badFetchMan, etag: nil))
+        await fetcher.setAssets(baseURL: missingBase, files: missingFetchFiles)
+        let missingFetchRes = await coldAfterOptIn.checkAndApply(
+            manifestURL: "\(missingBase)/ui-bundle-manifest.json",
+            armBootWatchdog: false,
+            activateImmediately: false
+        )
+        XCTAssertEqual(missingFetchRes.outcome, .rejected)
+        XCTAssertNil(missingFetchRes.status.pendingUpdateVersion)
+
+        // Tampered www/ file inside a staged release fails closed on activateStagedUpdate.
+        let (diskMan, diskFiles) = try Self.makeTestUIBundlePack(
+            version: "v-tamper-disk",
+            css: ":root{--v:22;}",
+            signingKey: signingKey,
+            extraFiles: zoneAFiles(tag: "disk")
+        )
+        await fetcher.setManifest(url: feedURL, stub: .response(data: diskMan, etag: "\"etag-disk\""))
+        await fetcher.setAssets(baseURL: baseURL, files: diskFiles)
+        let stagedDisk = await coldAfterOptIn.checkAndApply(
+            manifestURL: feedURL,
+            armBootWatchdog: false,
+            activateImmediately: false
+        )
+        XCTAssertEqual(stagedDisk.status.pendingUpdateVersion, "v-tamper-disk")
+        try Data("corrupted-on-disk".utf8).write(
+            to: support.appendingPathComponent("ui-bundles/releases/v-tamper-disk/www/zone-a/app.js")
+        )
+        do {
+            _ = try await coldAfterOptIn.activateStagedUpdate(armBootWatchdog: false)
+            XCTFail("Expected activateStagedUpdate to reject tampered staged www/zone-a/app.js")
+        } catch {
+            // Expected fail-closed rejection.
+        }
+        let afterDiskRejectStatus = await coldAfterOptIn.status()
+        XCTAssertEqual(afterDiskRejectStatus.activeVersion, "v2-za")
+        XCTAssertNil(afterDiskRejectStatus.pendingUpdateVersion)
+        let afterDiskRejectRoot = await coldAfterOptIn.resolveZoneARootURL()
+        XCTAssertEqual(afterDiskRejectRoot, expectedV2WWW)
+
+        // Boot watchdog ignores pre-commit ready DOM, confirms after commit, and times out hung JS.
+        let probeState = UIBundleTestWatchdogProbeState()
+        let uncommittedOutcome = await UIBundleBootWatchdog.awaitReady(
+            timeoutSeconds: 0.05,
+            pollIntervalNanoseconds: 10_000_000,
+            isCommitted: { false },
+            probeReady: {
+                probeState.probeCountBeforeCommit += 1
+                return true
+            }
+        )
+        XCTAssertEqual(uncommittedOutcome, .timedOut)
+        XCTAssertEqual(probeState.probeCountBeforeCommit, 0)
+
+        let readyOutcome = await UIBundleBootWatchdog.awaitReady(
+            timeoutSeconds: 0.5,
+            pollIntervalNanoseconds: 10_000_000,
+            isCommitted: { true },
+            probeReady: {
+                probeState.readyTicks += 1
+                return probeState.readyTicks >= 2
+            }
+        )
+        XCTAssertEqual(readyOutcome, .ready)
+
+        let hungOutcome = await UIBundleBootWatchdog.awaitReady(
+            timeoutSeconds: 0.25,
+            pollIntervalNanoseconds: 5_000_000,
+            isCommitted: { true },
+            probeReady: {
+                await withCheckedContinuation { continuation in
+                    probeState.hungContinuation = continuation
+                }
+            }
+        )
+        XCTAssertEqual(hungOutcome, .timedOut)
+        XCTAssertNotNil(probeState.hungContinuation)
+        probeState.hungContinuation?.resume(returning: false)
+
+        // Broken v3-bad-za times out and rolls back to Zone A-confirmed LKG v2-za.
+        let (v3Man, v3Files) = try Self.makeTestUIBundlePack(
+            version: "v3-bad-za",
+            css: ":root{--v:3;}",
+            signingKey: signingKey,
+            extraFiles: zoneAFiles(tag: "v3")
+        )
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v3Man, etag: "\"etag-v3\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v3Files)
+        _ = await coldAfterOptIn.checkAndApply(manifestURL: feedURL, armBootWatchdog: false, activateImmediately: false)
+        _ = try await coldAfterOptIn.activateStagedUpdate(armBootWatchdog: false)
+        try await coldAfterOptIn.beginBootAttempt(uiVersion: "v3-bad-za", surface: .zoneA)
+        let v3Watchdog = await UIBundleBootWatchdog.awaitReady(
+            timeoutSeconds: 0.05,
+            pollIntervalNanoseconds: 10_000_000,
+            isCommitted: { true },
+            probeReady: { false }
+        )
+        XCTAssertEqual(v3Watchdog, .timedOut)
+        let rolledToV2 = try await coldAfterOptIn.rollback(reason: "Zone A v3-bad-za timeout")
+        XCTAssertEqual(rolledToV2.activeVersion, "v2-za")
+        let rolledV2Root = await coldAfterOptIn.resolveZoneARoot()
+        XCTAssertEqual(rolledV2Root, ZoneARootResolution(rootURL: expectedV2WWW, source: .hotReload, version: "v2-za"))
+
+        // Independent surfaces: confirming Demo does not clear a crashing Zone A boot attempt.
+        let (v4Man, v4Files) = try Self.makeTestUIBundlePack(
+            version: "v4-crash-za",
+            css: ":root{--v:4;}",
+            signingKey: signingKey,
+            extraFiles: zoneAFiles(tag: "v4")
+        )
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v4Man, etag: "\"etag-v4\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v4Files)
+        _ = await coldAfterOptIn.checkAndApply(manifestURL: feedURL, armBootWatchdog: false, activateImmediately: false)
+        _ = try await coldAfterOptIn.activateStagedUpdate(armBootWatchdog: false)
+        try await coldAfterOptIn.beginBootAttempt(uiVersion: "v4-crash-za", surface: .workbench)
+        _ = try await coldAfterOptIn.confirmBootReady(uiVersion: "v4-crash-za", surface: .workbench)
+        try await coldAfterOptIn.beginBootAttempt(uiVersion: "v4-crash-za", surface: .zoneA)
+        let afterV4Crash = makeManager()
+        let recoveredV2 = try await afterV4Crash.prepare()
+        XCTAssertEqual(recoveredV2.activeVersion, "v2-za")
+        let recoveredV2Root = await afterV4Crash.resolveZoneARootURL()
+        XCTAssertEqual(recoveredV2Root, expectedV2WWW)
+
+        // Second rollback (if LKG v2-za also fails) reaches immutable bundled www/ (never bricked).
+        let rolledToBundled = try await afterV4Crash.rollback(reason: "Zone A v2-za timeout")
+        XCTAssertEqual(rolledToBundled.activeSource, .bundled)
+        let bundledAfterRollback = await afterV4Crash.resolveZoneARoot()
+        XCTAssertEqual(bundledAfterRollback, ZoneARootResolution(rootURL: bundledWWW, source: .bundled, version: "v1-bundled"))
+
+        // Older OTA manifest without www/index.html falls back to bundled www/ while serving OTA Demo UI.
+        let (v5Man, v5Files) = try Self.makeTestUIBundlePack(
+            version: "v5-legacy",
+            css: ":root{--v:5;}",
+            signingKey: signingKey
+        )
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v5Man, etag: "\"etag-v5\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v5Files)
+        _ = await afterV4Crash.checkAndApply(manifestURL: feedURL, armBootWatchdog: false, activateImmediately: false)
+        let v5Status = try await afterV4Crash.activateStagedUpdate(armBootWatchdog: false)
+        XCTAssertEqual(v5Status?.activeSource, .hotReload)
+        XCTAssertEqual(v5Status?.activeVersion, "v5-legacy")
+        let v5ZoneARoot = await afterV4Crash.resolveZoneARoot()
+        XCTAssertEqual(v5ZoneARoot, ZoneARootResolution(rootURL: bundledWWW, source: .bundled, version: "v1-bundled"))
+        let v5AssetsPath = await afterV4Crash.activeAssetsRootPath()
+        let unwrappedV5Path = try XCTUnwrap(v5AssetsPath)
+        let v5ResolvedAssets = URL(fileURLWithPath: unwrappedV5Path, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL
+        XCTAssertEqual(
+            v5ResolvedAssets.path,
+            support.appendingPathComponent("ui-bundles/releases/v5-legacy", isDirectory: true)
+                .resolvingSymlinksInPath().standardizedFileURL.path
+        )
+
+        // Pin, reset, and post-activation www/ tamper all fall back cleanly to bundled www/.
+        let (v6Man, v6Files) = try Self.makeTestUIBundlePack(
+            version: "v6-za",
+            css: ":root{--v:6;}",
+            signingKey: signingKey,
+            extraFiles: zoneAFiles(tag: "v6")
+        )
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v6Man, etag: "\"etag-v6\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v6Files)
+        _ = await afterV4Crash.checkAndApply(manifestURL: feedURL, armBootWatchdog: false, activateImmediately: false)
+        _ = try await afterV4Crash.activateStagedUpdate(armBootWatchdog: false)
+        let v6BeforePin = await afterV4Crash.resolveZoneARoot()
+        XCTAssertEqual(v6BeforePin.source, .hotReload)
+        _ = try await afterV4Crash.setPinnedToBundled(true)
+        let pinnedRoot = await afterV4Crash.resolveZoneARootURL()
+        XCTAssertEqual(pinnedRoot, bundledWWW)
+
+        _ = try await afterV4Crash.setPinnedToBundled(false)
+        _ = await afterV4Crash.checkAndApply(manifestURL: feedURL, armBootWatchdog: false, activateImmediately: false)
+        _ = try await afterV4Crash.activateStagedUpdate(armBootWatchdog: false)
+        _ = try await afterV4Crash.resetToBundled()
+        let resetRoot = await afterV4Crash.resolveZoneARootURL()
+        XCTAssertEqual(resetRoot, bundledWWW)
+
+        _ = await afterV4Crash.checkAndApply(manifestURL: feedURL, armBootWatchdog: false, activateImmediately: false)
+        _ = try await afterV4Crash.activateStagedUpdate(armBootWatchdog: false)
+        let v6Index = support.appendingPathComponent("ui-bundles/releases/v6-za/www/index.html")
+        try Data("<!doctype html>tampered\n".utf8).write(to: v6Index)
+        let tamperedActiveRoot = await afterV4Crash.resolveZoneARoot()
+        XCTAssertEqual(tamperedActiveRoot, ZoneARootResolution(rootURL: bundledWWW, source: .bundled, version: "v1-bundled"))
     }
     // MARK: - S8 Optimistic Parallel Warmed Zone B Boot, Identity Isolation & Bridge
 

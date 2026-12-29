@@ -731,4 +731,35 @@ describe('M3b SSR-safe module evaluation, pure contracts, and gallery fixtures',
       for (const [k, v] of saved) { if (v === undefined) delete g[k]; else g[k] = v; }
     }
   });
+
+  it('keeps UI CSS free of hanging-punctuation and preserves WebKit-safe overlay stacking & select open state', () => {
+    const cssFiles: string[] = [];
+    const walk = (dir: string): void => {
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name === 'dist' || ent.name === 'node_modules') continue;
+        const p = resolve(dir, ent.name);
+        if (ent.isDirectory()) walk(p);
+        else if (ent.name.endsWith('.css')) cssFiles.push(p);
+      }
+    };
+    walk(UI_DIR);
+    const hanging: string[] = [];
+    for (const fp of cssFiles) {
+      const css = readFileSync(fp, 'utf8');
+      const m = css.match(/\bhanging-punctuation\s*:\s*([^;}\s][^;}]*)/i);
+      if (m && m[1]!.trim().toLowerCase() !== 'none') {
+        hanging.push(`${fp.slice(UI_DIR.length + 1)}: ${m[0].trim()}`);
+      }
+    }
+    assert.deepEqual(
+      hanging,
+      [],
+      'hanging-punctuation must stay off on UI chrome (WebKit hangs › into preceding breadcrumb labels and clips trailing ) in buttons/options)',
+    );
+    const selectCss = readFileSync(resolve(COMP_DIR, 'select.css'), 'utf8');
+    assert.match(selectCss, /\.imp-select-trigger\[aria-expanded='true'\]\s+\.imp-select-chevron\s*\{[^}]*rotate\(180deg\)/);
+    assert.match(selectCss, /z-index:\s*calc\(var\(--imp-z-sheet\)\s*\+\s*1\)/);
+    const popoverCss = readFileSync(resolve(COMP_DIR, 'popover.css'), 'utf8');
+    assert.match(popoverCss, /z-index:\s*calc\(var\(--imp-z-sheet\)\s*\+\s*1\)/);
+  });
 });

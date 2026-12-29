@@ -349,10 +349,105 @@ rc=0
 "${DEMO_TOOL}" verify-bundle --dir "${SITE_V2}/ui-bundle" --app-version "0.0.9" --public-key-hex "${PUB_A}" >/dev/null 2>&1 || rc=$?
 assert_ne "older v0.0.9 app rejects min_app_version=0.1.0 OTA bundle" "0" "${rc}"
 
-# 5. Real repository end-to-end dry-run: pack actual ui/ + plugins/*/ui/ + demo.sqlite, sign, & verify.
+# 4b. Signed Zone A www/** packaging: per-file SHA-256s, unchanged schema_version=1 keys,
+#     Zone A-only ui_version advance, and fail-closed rejection on tamper/wasm/symlink.
+mkdir -p \
+  "${FIXTURE}/mobile/www/zone-a" \
+  "${FIXTURE}/mobile/www/assets/${v1_am}/ui"
+printf '<!doctype html><div id="imp-root" data-imp-shell="zone-a"></div>\n' > "${FIXTURE}/mobile/www/index.html"
+printf 'export const mountZoneA = () => "za-v1";\n' > "${FIXTURE}/mobile/www/zone-a/app.js"
+printf '.imp-za { display: block; }\n' > "${FIXTURE}/mobile/www/zone-a/zone_a.css"
+cp -f "${FIXTURE}/ui/dist/theme.css" "${FIXTURE}/mobile/www/assets/${v1_am}/ui/theme.css"
+
+SITE_ZA1="${WORK_DIR}/site_za1"
+GH_ZA="${WORK_DIR}/gh_za"
+: > "${GH_ZA}"
+out_za1="$(env \
+  IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" \
+  IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  IMP_UI_BUNDLE_KEY_ID="release-2026-a" \
+  bash "${PUBLISH_OTA}" \
+    --root "${FIXTURE}" \
+    --site-dir "${SITE_ZA1}" \
+    --demo-tool "${DEMO_TOOL}" \
+    --skip-frontend-build \
+    --skip-zone-a \
+    --skip-store \
+    --github-output "${GH_ZA}")"
+assert_eq "Zone A fixture signed publish ok" "true" "$(json_get "${out_za1}" ok)"
+assert_eq "Zone A fixture zone_a_files count" "4" "$(json_get "${out_za1}" zone_a_files)"
+assert_contains "github-output has zone_a_file_count=4" "zone_a_file_count=4" "$(cat "${GH_ZA}")"
+v_za1="$(json_get "${out_za1}" ui_version)"
+assert_ne "adding Zone A www/** advances ui_version" "$(json_get "${out_v2}" ui_version)" "${v_za1}"
+"${PYTHON_BIN}" - "${SITE_ZA1}/ui-bundle" "${v1_am}" <<'PY'
+import hashlib, json, pathlib, sys
+bundle = pathlib.Path(sys.argv[1])
+am_hash = sys.argv[2]
+manifest = json.loads((bundle / "ui-bundle-manifest.json").read_text(encoding="utf-8"))
+assert manifest["schema_version"] == 1
+assert sorted(manifest.keys()) == [
+    "asset_manifest_hash", "files", "key_id", "min_app_version",
+    "plugins", "schema_version", "signature", "ui_version",
+], sorted(manifest.keys())
+for rel in (
+    "www/index.html",
+    "www/zone-a/app.js",
+    "www/zone-a/zone_a.css",
+    f"www/assets/{am_hash}/ui/theme.css",
+):
+    data = (bundle / rel).read_bytes()
+    entry = manifest["files"][rel]
+    assert entry["bytes"] == len(data), rel
+    assert entry["sha256"] == hashlib.sha256(data).hexdigest(), rel
+PY
+pass "Zone A fixture emits schema_version=1 signed manifest with exact www/** SHA-256s"
+"${DEMO_TOOL}" verify-bundle --dir "${SITE_ZA1}/ui-bundle" --app-version "0.1.0" --public-key-hex "${PUB_A}" >/dev/null
+pass "verify-bundle accepts signed OTA site containing www/**"
+
+printf 'export const mountZoneA = () => "za-v2";\n' > "${FIXTURE}/mobile/www/zone-a/app.js"
+SITE_ZA2="${WORK_DIR}/site_za2"
+out_za2="$(env \
+  IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" \
+  IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  bash "${PUBLISH_OTA}" \
+    --root "${FIXTURE}" \
+    --site-dir "${SITE_ZA2}" \
+    --demo-tool "${DEMO_TOOL}" \
+    --skip-frontend-build \
+    --skip-zone-a \
+    --skip-store)"
+assert_ne "Zone A-only edit advances ui_version" "${v_za1}" "$(json_get "${out_za2}" ui_version)"
+
+printf 'tampered\n' > "${SITE_ZA2}/ui-bundle/www/zone-a/app.js"
+rc=0
+"${DEMO_TOOL}" verify-bundle --dir "${SITE_ZA2}/ui-bundle" --app-version "0.1.0" --public-key-hex "${PUB_A}" >/dev/null 2>&1 || rc=$?
+assert_ne "verify-bundle rejects tampered www/zone-a/app.js" "0" "${rc}"
+
+printf 'forbidden\n' > "${FIXTURE}/mobile/www/zone-a/forbidden.wasm"
+rc=0
+err="$(env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${WORK_DIR}/bad_www_wasm" \
+    --demo-tool "${DEMO_TOOL}" --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
+rm -f "${FIXTURE}/mobile/www/zone-a/forbidden.wasm"
+assert_ne "disallowed www/*.wasm rejected fail-closed" "0" "${rc}"
+assert_contains "disallowed www/*.wasm cites Guideline 2.5.2" "2.5.2" "${err}"
+
+ln -s "${FIXTURE}/ui/theme.css" "${FIXTURE}/mobile/www/zone-a/link.css"
+rc=0
+env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${WORK_DIR}/bad_www_link" \
+    --demo-tool "${DEMO_TOOL}" --skip-frontend-build --skip-zone-a --skip-store >/dev/null 2>&1 || rc=$?
+rm -f "${FIXTURE}/mobile/www/zone-a/link.css"
+assert_ne "symlink inside www/ rejected fail-closed" "0" "${rc}"
+
+# 5. Real repository end-to-end dry-run: pack actual ui/ + plugins/*/ui/ + Zone A www/ + demo.sqlite, sign, & verify.
 if [[ -f "${REPO_ROOT}/ui/dist/asset_manifest.json" ]]; then
   REAL_SITE="${WORK_DIR}/real_site"
   REAL_BUNDLE="${WORK_DIR}/real_bundle"
+  had_repo_www=0
+  had_repo_dist=0
+  [[ -e "${REPO_ROOT}/mobile/www" ]] && had_repo_www=1
+  [[ -e "${REPO_ROOT}/mobile/dist" ]] && had_repo_dist=1
   real_out="$(env \
     IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" \
     IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
@@ -362,18 +457,40 @@ if [[ -f "${REPO_ROOT}/ui/dist/asset_manifest.json" ]]; then
       --site-dir "${REAL_SITE}" \
       --bundle-out "${REAL_BUNDLE}" \
       --demo-tool "${DEMO_TOOL}" \
-      --skip-frontend-build \
-      --skip-zone-a)"
+      --skip-frontend-build)"
   repo_ver="$("${PYTHON_BIN}" "${RELEASE_META}" read-version --root "${REPO_ROOT}" --source ios)"
   assert_eq "real-repo signed OTA dry-run ok" "true" "$(json_get "${real_out}" ok)"
   assert_eq "real-repo signed OTA dry-run signed" "true" "$(json_get "${real_out}" signed)"
+  assert_ne "real-repo signed OTA dry-run includes Zone A www/ files" "0" "$(json_get "${real_out}" zone_a_files)"
+  if [[ "${had_repo_www}" == "0" && -e "${REPO_ROOT}/mobile/www" ]]; then
+    fail "publish_ota_bundle keeps repo clean" "unexpectedly created ${REPO_ROOT}/mobile/www"
+  elif [[ "${had_repo_dist}" == "0" && -e "${REPO_ROOT}/mobile/dist" ]]; then
+    fail "publish_ota_bundle keeps repo clean" "unexpectedly created ${REPO_ROOT}/mobile/dist"
+  else
+    pass "publish_ota_bundle stages Zone A without mutating repo mobile/{dist,www}"
+  fi
   "${DEMO_TOOL}" verify-bundle --dir "${REAL_SITE}/ui-bundle" --app-version "${repo_ver}" --public-key-hex "${PUB_A}" >/dev/null
   "${DEMO_TOOL}" verify-store --db "${REAL_BUNDLE}/demo.sqlite" >/dev/null
-  "${PYTHON_BIN}" - "${REAL_SITE}/ui-bundle/ui-bundle-manifest.json" "${REPO_ROOT}" <<'PY'
-import json, pathlib, sys
-manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+  "${PYTHON_BIN}" - "${REAL_SITE}/ui-bundle" "${REPO_ROOT}" <<'PY'
+import hashlib, json, pathlib, sys
+bundle = pathlib.Path(sys.argv[1])
+manifest = json.loads((bundle / "ui-bundle-manifest.json").read_text(encoding="utf-8"))
 root = pathlib.Path(sys.argv[2])
 files = manifest["files"]
+am_hash = manifest["asset_manifest_hash"]
+for rel in (
+    "www/index.html",
+    "www/icon.svg",
+    "www/sync_manifest.json",
+    "www/zone-a/main.js",
+    "www/zone-a/app.js",
+    "www/zone-a/zone_a.css",
+    f"www/assets/{am_hash}/ui/theme.css",
+):
+    assert rel in files, f"missing Zone A asset in ui-bundle: {rel}"
+    data = (bundle / rel).read_bytes()
+    assert files[rel]["bytes"] == len(data), rel
+    assert files[rel]["sha256"] == hashlib.sha256(data).hexdigest(), rel
 for rel in (
     "plugins/flywheel/ui/glance.view.json",
     "plugins/flywheel/ui/views/flywheel.view.json",
@@ -382,7 +499,7 @@ for rel in (
     if (root / rel).is_file():
         assert rel in files, f"missing declarative spec_ref in ui-bundle: {rel}"
 PY
-  pass "real-repo signed OTA site + declarative *.view.json specs + seeded demo.sqlite pass imp-mobile-demo verification"
+  pass "real-repo signed OTA site + Zone A www/** + declarative *.view.json specs + seeded demo.sqlite pass imp-mobile-demo verification"
 fi
 
 echo "=== [ota_bundle_publish_test] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="

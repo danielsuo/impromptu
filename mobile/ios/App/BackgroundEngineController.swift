@@ -725,6 +725,8 @@ final class BackgroundEngineController: NSObject, UNUserNotificationCenterDelega
         )
         let bundledUIBundleURL = Bundle.main.resourceURL?
             .appendingPathComponent(ImpromptuConstants.bundledUIBundleDirectory, isDirectory: true)
+        let bundledZoneAURL = Bundle.main.resourceURL?
+            .appendingPathComponent(ImpromptuConstants.bundledZoneADirectory, isDirectory: true)
         let channelConfig = UIBundleManager.resolveChannelConfig(infoDictionary: Bundle.main.infoDictionary)
 
         self.credentialStore = credStore
@@ -758,6 +760,7 @@ final class BackgroundEngineController: NSObject, UNUserNotificationCenterDelega
         self.uiBundleManager = UIBundleManager(
             appSupportURL: appSupportURL,
             bundledURL: bundledUIBundleURL,
+            bundledZoneAURL: bundledZoneAURL,
             appVersion: configuration.appVersion,
             requiredPublicKeyHex: channelConfig.requiredPublicKeyHex,
             defaultManifestURL: channelConfig.defaultManifestURL

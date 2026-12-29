@@ -177,6 +177,32 @@ ${swCss}
   <style>
     html, body, #imp-root { margin: 0; padding: 0; inline-size: 100%; block-size: 100%; overflow: hidden; }
   </style>
+  <script>
+    (() => {
+      // Anchor the page clock to a deterministic same-year afternoon (2026-12-29T12:00:00Z)
+      // with a monotonic real-time offset so timers/dwell/backoff deltas advance normally while
+      // the seeded 2026-12-20..26 fixtures stay prior-day same-year across every calendar date
+      // and timezone (including Jan 1 rollovers).
+      const RealDate = globalThis.Date;
+      const baseReal = RealDate.now();
+      const delta = RealDate.UTC(2026, 11, 29, 12, 0, 0) - baseReal;
+      const shiftedNow = () => RealDate.now() + delta;
+      globalThis.Date = new Proxy(RealDate, {
+        construct(target, args, newTarget) {
+          return args.length === 0
+            ? Reflect.construct(target, [shiftedNow()], newTarget)
+            : Reflect.construct(target, args, newTarget);
+        },
+        apply() {
+          return new RealDate(shiftedNow()).toString();
+        },
+        get(target, prop, receiver) {
+          if (prop === 'now') return shiftedNow;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    })();
+  </script>
   <script type="importmap">${buildImportMap(origin)}</script>
 </head>
 <body>

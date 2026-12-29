@@ -54,8 +54,6 @@ const NESTED_VERTICAL_CHAIN_SCROLLERS: ReadonlyArray<readonly [string, string]> 
   ['packages/diff/ui/diff.css', '.df-fix-code'],
   ['packages/flywheel/ui/flywheel.css', '.fw-drawer-prose'],
   ['packages/tasks/ui/tasks.css', '.imp-tasks-blocker-pre'],
-  ['packages/tasks/ui/tasks.css', '.imp-tasks-approval-cmd'],
-  ['packages/tasks/ui/tasks.css', '.imp-tasks-triage-evidence'],
   ['packages/views/ui/views.css', '.vw-code'],
   ['packages/workbench/ui/settings.css', '.imp-wb-pair-uri'],
   ['packages/workbench/ui/shell.css', '.imp-wb-approval-cmd'],

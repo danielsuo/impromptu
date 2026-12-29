@@ -887,39 +887,35 @@ describe('One-tap network/tool-access approval card & Tasks Needs You (CDP)', { 
       '409 dismiss + Already resolved toast',
     );
 
-    // 6. Click linked task -> navigates to Tasks view; verify Needs You inline approval & geometry across viewports.
+    // 6. Click linked task -> navigates to Tasks view; Tasks Pipeline omits inline Needs You approvals while Workbench banner stays active.
     await evalJs(`document.querySelector('#imp-wb-approval [data-part="task-link"]').click();`);
     await waitFor(`window.__wb.params.peek().view === 'tasks' && window.__wb.params.peek().task === 'task-42'`, 'navigate to linked task');
     await evalJs(`window.__wb.setParams({ view: 'tasks', task: '', tab: 'pipeline' });`);
-    await waitFor(`Boolean(document.querySelector('.imp-tasks-approval[data-approval-id="inbox_aod1"]'))`, 'Tasks Needs You approval');
+    await waitFor(`Boolean(document.querySelector('.imp-tasks-shell[data-tab="pipeline"] .tp-root'))`, 'Tasks Pipeline mounted');
     for (const [width, height, mobile] of [[375, 812, true], [443, 862, true], [1440, 900, false]] as const) {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: mobile ? 2 : 1, mobile });
       await evalJs(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
-      const tg = await evalJs<{ docSw: number; docCw: number; dup: number; btns: Array<{ d: string; w: number; h: number }> }>(`
-        const box = document.querySelector('.imp-tasks-approval[data-approval-id="inbox_aod1"]');
+      const tg = await evalJs<{ docSw: number; docCw: number; inlineApprovals: number; needsYou: boolean; wbId: string | null }>(`
         return {
           docSw: document.documentElement.scrollWidth,
           docCw: document.documentElement.clientWidth,
-          dup: document.querySelectorAll('[data-inbox-id="inbox_aod1"]').length,
-          btns: [...box.querySelectorAll('[data-part="actions"] > imp-button')].map((b) => {
-            const r = b.getBoundingClientRect();
-            return { d: b.dataset.decision, w: r.width, h: r.height };
-          }),
+          inlineApprovals: document.querySelectorAll('.imp-tasks-approval, [data-inbox-id="inbox_aod1"]').length,
+          needsYou: Boolean(document.querySelector('.imp-tasks-shell [data-part="needs-you"]')),
+          wbId: document.getElementById('imp-wb-approval')?.dataset.approvalId ?? null,
         };
       `);
       assert.ok(tg.docSw <= tg.docCw, `tasks ${width}x${height} overflow ${tg.docSw} > ${tg.docCw}`);
-      assert.equal(tg.dup, 0, 'attached approval not duplicated as standalone card');
-      for (const b of tg.btns) {
-        assert.ok(b.h >= 44 && b.w >= 44, `tasks ${width}x${height} button ${b.d} ${b.w}x${b.h}`);
-      }
+      assert.equal(tg.inlineApprovals, 0, 'Tasks Pipeline omits inline approval cards');
+      assert.equal(tg.needsYou, false, 'Tasks Pipeline omits Needs You section');
+      assert.equal(tg.wbId, 'inbox_aod1', 'Workbench approval banner remains active on Tasks Pipeline');
       if (width === 443 || width === 1440) await maybeShot(`tasks-approval-${width}x${height}.png`);
     }
 
-    // 7. Approve inline from Tasks Needs You -> removes from BOTH Tasks & Workbench, clears nav badge.
-    await evalJs(`document.querySelector('.imp-tasks-approval[data-approval-id="inbox_aod1"] [data-decision="allow_session"]').click();`);
+    // 7. Approve from Workbench banner while on Tasks Pipeline -> hides banner & clears Tasks nav badge.
+    await evalJs(`document.querySelector('#imp-wb-approval [data-decision="allow_session"]').click();`);
     await waitFor(
-      `!document.querySelector('.imp-tasks-approval[data-approval-id="inbox_aod1"]') && document.getElementById('imp-wb-approval')?.hidden === true`,
-      'inline Tasks approval clears both surfaces',
+      `document.getElementById('imp-wb-approval')?.hidden === true && !document.querySelector('.imp-tasks-approval')`,
+      'Workbench approval clears banner on Tasks Pipeline',
     );
     await waitFor(
       `document.querySelector('[data-slot-id="tasks"] imp-badge[data-part="secondary-count"]')?.hidden === true`,
@@ -927,18 +923,18 @@ describe('One-tap network/tool-access approval card & Tasks Needs You (CDP)', { 
     );
     assert.deepEqual(respondCalls.at(-1)?.body['decision'], 'allow_session');
 
-    // 8. Live SSE `tool_access.resolved` clears both surfaces; `node.put` cancelled clears; reconnect `hello` catches up; `amend` works.
+    // 8. Live SSE `tool_access.resolved` clears Workbench banner (Tasks stays free of inline cards); reconnect `hello` catches up; `amend` works.
     approvals = [makeApproval('inbox_aod_remote', { domain: 'remote.example.org', target: 'remote.example.org', scope: 'net:remote.example.org', task_id: null, task_title: null })];
     await emitStoreEvent('tool_access.requested', 'inbox_aod_remote', { inbox_node_id: 'inbox_aod_remote' });
     await waitFor(
-      `document.getElementById('imp-wb-approval')?.dataset.approvalId === 'inbox_aod_remote' && Boolean(document.querySelector('.imp-tasks-approval[data-approval-id="inbox_aod_remote"]'))`,
-      'remote approval appears in both surfaces',
+      `document.getElementById('imp-wb-approval')?.dataset.approvalId === 'inbox_aod_remote' && !document.querySelector('.imp-tasks-approval')`,
+      'remote approval appears in Workbench banner only',
     );
     approvals = [];
     await emitStoreEvent('tool_access.resolved', 'inbox_aod_remote', { inbox_node_id: 'inbox_aod_remote', status: 'approved', decision: 'allow_once' });
     await waitFor(
-      `document.getElementById('imp-wb-approval')?.hidden === true && !document.querySelector('.imp-tasks-approval[data-approval-id="inbox_aod_remote"]')`,
-      'remote SSE resolve clears both surfaces',
+      `document.getElementById('imp-wb-approval')?.hidden === true && !document.querySelector('.imp-tasks-approval')`,
+      'remote SSE resolve clears Workbench banner',
     );
 
     // Reconnect catch-up (drop SSE stream after adding a pending item) + `amend`.

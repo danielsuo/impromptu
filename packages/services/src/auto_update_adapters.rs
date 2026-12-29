@@ -1,10 +1,14 @@
+use super::catalog::git_delta_log_args;
 use super::{
-    acquire_head_sync_lock_async, atomic_swap_binaries, build_version, ensure_executable_file,
-    is_valid_executable_header, parse_canonical_semver, probe_busy_live_agents, read_binary_stamp,
-    resolve_auth_token, run_command_streaming, sanitize_version_text, validate_release_url,
-    wait_for_readyz, Autoreloader, UpdateCandidate, UpdateCatalogSnapshot, UpdateDetector,
-    UpdateFuture, UpdateOutcome, Updater, DEFAULT_SYNC_LOCK_TIMEOUT_SECS,
-    MAX_VERSION_RELEASE_URL_LEN, MAX_VERSION_SUMMARY_CHARS,
+    acquire_head_sync_lock_async, atomic_swap_binaries, build_pending_change_delta, build_version,
+    ensure_executable_file, insert_pending_delta_metadata,
+    is_valid_executable_header, normalize_pending_delta_fields, parse_canonical_semver,
+    parse_git_change_log, probe_busy_live_agents, read_binary_stamp, resolve_auth_token,
+    run_command_streaming, sanitize_version_text, validate_release_url, validate_version_token,
+    wait_for_readyz, Autoreloader, PendingChangeAreaCount, PendingChangeDelta,
+    PendingUpdateChange, UpdateCandidate, UpdateCatalogSnapshot, UpdateDetector, UpdateFuture,
+    UpdateOutcome, Updater, DEFAULT_SYNC_LOCK_TIMEOUT_SECS, MAX_VERSION_RELEASE_URL_LEN,
+    MAX_VERSION_SUMMARY_CHARS,
 };
 use impromptu_core::pkg::runtime::is_loopback_host;
 use impromptu_core::lock_or_recover;
@@ -36,9 +40,19 @@ struct CheckCmdPayload {
     #[serde(default)]
     latest: Option<String>,
     #[serde(default)]
+    current_rev: Option<String>,
+    #[serde(default)]
+    available_rev: Option<String>,
+    #[serde(default)]
     summary: Option<String>,
     #[serde(default)]
     channel: Option<String>,
+    #[serde(default)]
+    pending_changes: Vec<PendingUpdateChange>,
+    #[serde(default)]
+    total_pending_count: Option<u32>,
+    #[serde(default)]
+    area_counts: Vec<PendingChangeAreaCount>,
 }
 
 pub struct CommandDetector {
@@ -57,7 +71,7 @@ impl UpdateDetector for CommandDetector {
             if code != 0 {
                 return Err(format!("check_cmd exited with status {code}"));
             }
-            let parsed: CheckCmdPayload = serde_json::from_str(stdout.trim())
+            let mut parsed: CheckCmdPayload = serde_json::from_str(stdout.trim())
                 .map_err(|e| format!("invalid check_cmd JSON: {e}"))?;
             if !parsed.available {
                 return Ok(None);
@@ -66,12 +80,45 @@ impl UpdateDetector for CommandDetector {
                 .latest
                 .clone()
                 .ok_or_else(|| "check_cmd reported available=true without latest".to_string())?;
+            normalize_pending_delta_fields(
+                &mut parsed.pending_changes,
+                &mut parsed.total_pending_count,
+                &mut parsed.area_counts,
+            );
+            let mut meta_map = serde_json::Map::new();
+            if let Some(cur_rev) = parsed
+                .current_rev
+                .as_deref()
+                .and_then(|v| validate_version_token(v).ok())
+            {
+                meta_map.insert("current_rev".into(), Value::String(cur_rev));
+            }
+            if let Some(avail_rev) = parsed
+                .available_rev
+                .as_deref()
+                .and_then(|v| validate_version_token(v).ok())
+            {
+                meta_map.insert("available_rev".into(), Value::String(avail_rev));
+            }
+            let mut metadata = if meta_map.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(meta_map)
+            };
+            insert_pending_delta_metadata(
+                &mut metadata,
+                &PendingChangeDelta {
+                    pending_changes: parsed.pending_changes,
+                    total_pending_count: parsed.total_pending_count,
+                    area_counts: parsed.area_counts,
+                },
+            );
             Ok(Some(UpdateCandidate {
                 source: parsed.channel.unwrap_or_else(|| "command".into()),
                 current_rev: parsed.current,
                 target_rev,
                 summary: parsed.summary,
-                metadata: Value::Null,
+                metadata,
             }))
         })
     }
@@ -126,12 +173,32 @@ impl UpdateDetector for GitRepoDetector {
                 .git(&["log", "-1", "--oneline", remote_sha])
                 .await
                 .ok();
+            let mut metadata = json!({ "repo": self.repo, "remote": self.remote, "ref": remote_ref });
+            if !local_sha.is_empty()
+                && local_sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && remote_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                let range = format!("{local_sha}..{remote_sha}");
+                let total = self
+                    .git(&["rev-list", "--count", &range])
+                    .await
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let log_args = git_delta_log_args(&range);
+                let log_refs: Vec<&str> = log_args.iter().map(String::as_str).collect();
+                let changes = match self.git(&log_refs).await {
+                    Ok(raw) => parse_git_change_log(&raw),
+                    Err(_) => Vec::new(),
+                };
+                let delta = build_pending_change_delta(changes, total);
+                insert_pending_delta_metadata(&mut metadata, &delta);
+            }
             Ok(Some(UpdateCandidate {
                 source: "git".into(),
                 current_rev: Some(local_sha),
                 target_rev: remote_sha.to_string(),
                 summary,
-                metadata: json!({ "repo": self.repo, "remote": self.remote, "ref": remote_ref }),
+                metadata,
             }))
         })
     }

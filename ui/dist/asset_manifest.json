@@ -1,12 +1,12 @@
 {
-  "asset_manifest_hash": "a6eb7d21407f572b",
+  "asset_manifest_hash": "31cf7281e536f41e",
   "assets": {
     "ui/boot.css": {
-      "bytes": 10767,
-      "gzip_bytes": 2826,
+      "bytes": 10726,
+      "gzip_bytes": 2800,
       "mime": "text/css; charset=utf-8",
-      "sha16": "fa296e96f585b02e",
-      "sha256": "fa296e96f585b02eee28bb9b719d1b80b7d9f592481c02bd9f4299e9db9462c7"
+      "sha16": "b6b57dca677b8034",
+      "sha256": "b6b57dca677b8034fb1c0ba64dca145c3ddd37c10c5eada57da1e34a6683173b"
     },
     "ui/boot.js": {
       "bytes": 3799,
@@ -254,11 +254,11 @@
       "sha256": "04a0ee5a617c4e4c2cce590e65003a5ed6c068ff344f409e89e75706b315faa7"
     },
     "ui/components/field.css": {
-      "bytes": 3909,
-      "gzip_bytes": 884,
+      "bytes": 3937,
+      "gzip_bytes": 891,
       "mime": "text/css; charset=utf-8",
-      "sha16": "41de610f9a6139cf",
-      "sha256": "41de610f9a6139cf03be251c912e9aad7d2b8cb53c72745ec8781c4bbd0f8030"
+      "sha16": "4f288518656aa272",
+      "sha256": "4f288518656aa272d0d8b1855223cd0eb5c6d47bcda4181cae40e5b1368aa0cf"
     },
     "ui/components/field.js": {
       "bytes": 6587,
@@ -429,11 +429,11 @@
       "sha256": "fddbe458b091df76446ebb2de25f2072bd959a0b4f1f327d28886fc8ca8778a9"
     },
     "ui/components/menu.css": {
-      "bytes": 5454,
-      "gzip_bytes": 1413,
+      "bytes": 5791,
+      "gzip_bytes": 1482,
       "mime": "text/css; charset=utf-8",
-      "sha16": "46bb76da24e48d93",
-      "sha256": "46bb76da24e48d931cdac66fcde5f3f53fd84708efaf8f2dd547ec7e9e9e0003"
+      "sha16": "5a06bb8152ffc62a",
+      "sha256": "5a06bb8152ffc62a4f9109fb38e0feddea3087934a064732d706fe5b3db3852a"
     },
     "ui/components/menu.js": {
       "bytes": 14744,
@@ -450,11 +450,11 @@
       "sha256": "9823ee18bcd52182ae8e6087ea7bee633b02bc17597720b5d9aae19525bb438c"
     },
     "ui/components/message.js": {
-      "bytes": 8336,
-      "gzip_bytes": 2865,
+      "bytes": 8832,
+      "gzip_bytes": 3044,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "0c6d7abcfca66463",
-      "sha256": "0c6d7abcfca664638260981ff08444a20a85470a3553c6e63cfdabd2edbea4e4"
+      "sha16": "e03f06e604207a08",
+      "sha256": "e03f06e604207a08a886f03d8a5310c22b7520dbb558a22f5786956ed858322d"
     },
     "ui/components/message_helpers.js": {
       "bytes": 22054,
@@ -555,11 +555,11 @@
       "sha256": "462161f1266ebd17a5a7b728b555a88293e230e76c69a90c0bd1d2c48ecce1f1"
     },
     "ui/components/popover.css": {
-      "bytes": 8822,
-      "gzip_bytes": 1838,
+      "bytes": 8867,
+      "gzip_bytes": 1860,
       "mime": "text/css; charset=utf-8",
-      "sha16": "21a7bc4c6be1fcff",
-      "sha256": "21a7bc4c6be1fcffd605bdef01861a735c016094b21f868d7f86932aeec3e5c0"
+      "sha16": "5445ee6356b22fd8",
+      "sha256": "5445ee6356b22fd8a04f4b5ee0afd4e0c7a7aaaf175cdad571ed86cd9c3f05ec"
     },
     "ui/components/popover.js": {
       "bytes": 14517,
@@ -639,11 +639,11 @@
       "sha256": "8ee7e30bcd71fa55bca0734ab3f8f649b3742a2e9fbd9778bd4b0110cf5002d5"
     },
     "ui/components/select.css": {
-      "bytes": 10311,
-      "gzip_bytes": 1952,
+      "bytes": 10394,
+      "gzip_bytes": 1969,
       "mime": "text/css; charset=utf-8",
-      "sha16": "ba87448de414351a",
-      "sha256": "ba87448de414351a79a52d0400abdbcdd85de1eb6bb8c21ff44f937aece5951c"
+      "sha16": "0dc1de18b42ba70f",
+      "sha256": "0dc1de18b42ba70f3bef9acd7c159611fc695786f8c95cd30b2bf955f0de60f5"
     },
     "ui/components/select.js": {
       "bytes": 15998,
@@ -1178,11 +1178,11 @@
       "sha256": "dc9833cd45d321eca7df9bd6e431843f0b3ddafa6889bfc6860879c01784df8d"
     },
     "ui/theme/reset.css": {
-      "bytes": 2903,
-      "gzip_bytes": 1036,
+      "bytes": 2856,
+      "gzip_bytes": 1011,
       "mime": "text/css; charset=utf-8",
-      "sha16": "119e299dc33855f8",
-      "sha256": "119e299dc33855f811d2318df8ac29cf5fde3d55401df492f91f631d3492370b"
+      "sha16": "834e794f3ce58849",
+      "sha256": "834e794f3ce588499652fde2767b522b02f824c8e0864827e97063f3ce6018df"
     },
     "ui/theme/scales.css": {
       "bytes": 5544,
@@ -1252,5 +1252,5 @@
   },
   "schema_version": 1,
   "theme_bootstrap": "(()=>{try{const r=document.documentElement;let s=null;try{s=localStorage.getItem(\"imp:theme\");}catch{}\nconst t=s?s.trim():'',d=!t?{}:t==='light'||t==='dark'?{theme:'default',scheme:t}:JSON.parse(t);if(!d||typeof d!=='object')return;\nconst id=typeof d.theme==='string'?d.theme:d.id,domTh=r.getAttribute('data-theme');if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);else if(!t&&!domTh)r.setAttribute('data-theme','terminal-one-dark');\nconst sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}else if(!domTh){r.setAttribute('data-scheme','dark');r.style.colorScheme='dark';}\nif(d.contrast==='more'||d.contrast==='normal')r.setAttribute('data-contrast',d.contrast);\nconst cl=(v,a,b)=>Math.round(Math.min(b,Math.max(a,v))*1e3)/1e3;\nif(typeof d.density==='number'&&Number.isFinite(d.density))r.style.setProperty('--imp-density',String(cl(d.density,0.8,1.25)));\nif(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));\nconst m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;\nif(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}\nconst b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';\n}catch{}})();",
-  "ui_version": "a6eb7d21407f572b"
+  "ui_version": "31cf7281e536f41e"
 }

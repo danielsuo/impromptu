@@ -78,7 +78,7 @@
       border-color: var(--imp-accent);
     }
 
-    :scope[open] .imp-select-trigger:not(:disabled):not([aria-invalid='true']) {
+    .imp-select-trigger[aria-expanded='true']:not(:disabled):not([aria-invalid='true']) {
       border-color: var(--imp-accent);
     }
 
@@ -121,7 +121,7 @@
       transition-timing-function: var(--imp-ease-standard);
     }
 
-    :scope[open] .imp-select-chevron {
+    .imp-select-trigger[aria-expanded='true'] .imp-select-chevron {
       transform: rotate(180deg);
     }
 
@@ -151,6 +151,7 @@
     .imp-select-popup {
       position: fixed;
       inset: auto;
+      z-index: calc(var(--imp-z-sheet) + 1);
       margin: 0;
       box-sizing: border-box;
       display: flex;

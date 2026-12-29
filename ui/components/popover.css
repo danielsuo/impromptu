@@ -3,6 +3,7 @@
     :scope {
       position: fixed;
       inset: auto;
+      z-index: calc(var(--imp-z-sheet) + 1);
       margin: 0;
       display: grid;
       grid-template-columns: minmax(0, 1fr);

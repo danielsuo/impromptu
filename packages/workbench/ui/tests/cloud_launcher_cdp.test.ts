@@ -113,11 +113,13 @@ import { signal } from '@imp/core/reactive.js';
 import * as themeMod from '@imp/theme';
 import * as settingsMod from '@plugin/workbench/settings.js';
 import * as cloudMod from '@plugin/workbench/cloud_launcher.js';
+import * as topbarMod from '@plugin/workbench/topbar.js';
+import * as onboardingMod from '@plugin/workbench/provider_onboarding.js';
 window.__cspViolations = [];
 document.addEventListener('securitypolicyviolation', (e) => {
   window.__cspViolations.push(e.violatedDirective + ':' + e.blockedURI);
 });
-window.__mod = { signal, themeMod, settingsMod, cloudMod };
+window.__mod = { signal, themeMod, settingsMod, cloudMod, topbarMod, onboardingMod };
 window.__ready = true;
 </script>
 </body>
@@ -1315,6 +1317,170 @@ describe('Settings -> Cloud & Migration & Launcher Drawer CDP (EC1-EC5)', { skip
     })()`);
     assert.equal(closeBtnState.isOpen, false, 'EC5: close button closes cloud launcher drawer');
     assert.equal(closeBtnState.activeAction, 'open-cloud-launcher', 'EC5: close button restores focus to opener trigger');
+
+    const csp = await cdp.evalJs<string[]>(`window.__cspViolations`);
+    assert.deepEqual(csp, [], '0 CSP violations');
+    assert.deepEqual(pageErrors, [], '0 page errors');
+    assert.deepEqual(consoleErrors, [], '0 console errors');
+  });
+
+  it('EC6: Welcome chrome top-right demo pill, drawer select popup & onboarding handoff stay unclipped @ 390x844 & 1440x900 (Dark & Light)', async () => {
+    const cases: readonly { w: number; h: number; coarse: boolean; scheme: 'dark' | 'light' }[] = [
+      { w: 390, h: 844, coarse: true, scheme: 'dark' },
+      { w: 390, h: 844, coarse: true, scheme: 'light' },
+      { w: 1440, h: 900, coarse: false, scheme: 'dark' },
+      { w: 1440, h: 900, coarse: false, scheme: 'light' },
+    ];
+    for (const c of cases) {
+      await setViewport(c.w, c.h, c.coarse, 1, 'terminal-one-dark', c.scheme, 'ltr');
+      const res = await cdp.evalJs<{
+        vw: number;
+        vh: number;
+        docOv: number;
+        crumbW: number;
+        arrowGap: number;
+        reloadLast: boolean;
+        badBtns: string[];
+      }>(`(async () => {
+        window.__ec6Ac?.abort();
+        window.__ec6Drw?.dispose();
+        const { signal, cloudMod, topbarMod } = window.__mod;
+        const ac = new AbortController();
+        window.__ec6Ac = ac;
+        const host = document.getElementById('host');
+        host.replaceChildren();
+        const tb = document.createElement('div');
+        const views = document.createElement('div');
+        views.style.padding = 'var(--imp-space-3)';
+        host.append(tb, views);
+        topbarMod.mountWorkbenchTopbar(tb, {
+          view: signal('chat'),
+          breadcrumbs: signal([{ label: 'Chat', viewId: 'chat' }, { label: 'main' }]),
+          slots: signal([]),
+          canGoBack: signal(false),
+          dispatcher: { dispatch: async () => {} },
+          signal: ac.signal,
+        });
+        const drw = cloudMod.mountCloudLauncherDrawer(document.body, { demoMode: true, signal: ac.signal });
+        window.__ec6Drw = drw;
+        cloudMod.mountCloudWelcomeChrome({
+          topbarHost: tb,
+          viewsHost: views,
+          demoMode: true,
+          showWelcome: true,
+          onOpenCloudLauncher: () => drw.open(1),
+          onTryDemo: () => {},
+          onResetDemo: () => {},
+          signal: ac.signal,
+        });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const vw = window.innerWidth, vh = window.innerHeight;
+        const right = tb.querySelector('.imp-wb-topbar-right');
+        const crumb = tb.querySelector('.imp-wb-topbar-title').getBoundingClientRect();
+        const txt = tb.querySelector('.imp-wb-cloud-pill-text').getBoundingClientRect();
+        const arr = tb.querySelector('.imp-wb-cloud-pill-arrow').getBoundingClientRect();
+        const badBtns = [];
+        for (const btn of tb.querySelectorAll('[data-part="demo-cloud-pill"] imp-button, [data-action="reload-ui"]')) {
+          const r = btn.getBoundingClientRect();
+          const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          const hit = (cx >= 0 && cx < vw && cy >= 0 && cy < vh) ? document.elementFromPoint(cx, cy) : null;
+          if (r.left < -0.5 || r.right > vw + 0.5 || r.top < -0.5 || r.bottom > vh + 0.5 || !hit || !(btn.contains(hit) || hit.contains(btn))) {
+            badBtns.push((btn.getAttribute('aria-label') || btn.textContent || '').trim() + ':' + JSON.stringify([Math.round(r.left), Math.round(r.right)]));
+          }
+        }
+        return {
+          vw, vh,
+          docOv: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+          crumbW: crumb.width,
+          arrowGap: arr.left - txt.right,
+          reloadLast: right.lastElementChild?.getAttribute('data-action') === 'reload-ui',
+          badBtns,
+        };
+      })()`);
+      const tag = `${c.w}x${c.h}-${c.scheme}`;
+      assert.equal(res.docOv, 0, `EC6 ${tag}: 0 horizontal overflow`);
+      assert.ok(res.crumbW >= 60, `EC6 ${tag}: breadcrumb must remain visible (got ${res.crumbW}px)`);
+      assert.ok(res.arrowGap >= 3, `EC6 ${tag}: explicit gap between pill label and arrow (got ${res.arrowGap}px)`);
+      assert.equal(res.reloadLast, true, `EC6 ${tag}: demo pill must prepend before trailing reload icon`);
+      assert.deepEqual(res.badBtns, [], `EC6 ${tag}: top-right buttons unclipped & unoccluded`);
+      await saveShot(`welcome_chrome_${c.w}_${c.scheme}`);
+
+      if (c.scheme === 'dark') {
+        await cdp.evalJs(`window.__ec6Drw.open(1)`);
+        await waitDrawerSettled();
+        const drwCheck = await cdp.evalJs<{
+          stepHeights: number[];
+          popRect: [number, number, number, number] | null;
+          vw: number;
+          vh: number;
+          chevTransform: string;
+          occluded: string[];
+        }>(`(async () => {
+          const drw = document.querySelector('[data-part="cloud-launcher-drawer"]');
+          const stepHeights = [...drw.querySelectorAll('.imp-wb-cloud-step-btn')].map((b) => Math.round(b.getBoundingClientRect().height));
+          const sel = drw.querySelector('imp-select');
+          sel.querySelector('.imp-select-trigger').click();
+          await new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 220));
+          const pop = sel.querySelector('.imp-select-popup:popover-open');
+          const vw = window.innerWidth, vh = window.innerHeight;
+          const occluded = [];
+          if (pop) {
+            for (const opt of pop.querySelectorAll('[role="option"]')) {
+              const r = opt.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              if (!hit || !(opt.contains(hit) || hit.contains(opt))) occluded.push(opt.textContent.trim());
+            }
+          }
+          const pr = pop ? pop.getBoundingClientRect() : null;
+          return {
+            stepHeights,
+            popRect: pr ? [pr.left, pr.top, pr.right, pr.bottom] : null,
+            vw, vh,
+            chevTransform: getComputedStyle(sel.querySelector('.imp-select-chevron')).transform,
+            occluded,
+          };
+        })()`);
+        assert.ok(Math.max(...drwCheck.stepHeights) - Math.min(...drwCheck.stepHeights) <= 1,
+          `EC6 ${tag}: drawer step pills must have equal height: ${JSON.stringify(drwCheck.stepHeights)}`);
+        assert.ok(drwCheck.popRect !== null, `EC6 ${tag}: drawer select popup must open`);
+        assert.ok(
+          drwCheck.popRect[0] >= -0.5 && drwCheck.popRect[1] >= -0.5
+            && drwCheck.popRect[2] <= drwCheck.vw + 0.5 && drwCheck.popRect[3] <= drwCheck.vh + 0.5,
+          `EC6 ${tag}: drawer select popup clipped: ${JSON.stringify(drwCheck.popRect)}`,
+        );
+        assert.notEqual(drwCheck.chevTransform, 'none', `EC6 ${tag}: select chevron rotates on open`);
+        assert.deepEqual(drwCheck.occluded, [], `EC6 ${tag}: drawer select options unoccluded`);
+        await saveShot(`welcome_drawer_sel_${c.w}_${c.scheme}`);
+      }
+    }
+
+    // Verify onboarding sheet -> Cloud Launcher handoff closes the modal sheet without persisting 'dismissed'.
+    const handoff = await cdp.evalJs<{ sheetOpen: boolean; drawerOpen: boolean; stored: string | null }>(`(async () => {
+      window.__ec6Drw?.close?.();
+      const { onboardingMod } = window.__mod;
+      const ac = new AbortController();
+      const mem = new Map();
+      const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v), removeItem: (k) => mem.delete(k) };
+      const ob = onboardingMod.mountFirstRunOnboardingSheet(document.body, {
+        api: { listSetup: async () => ({ plugins: [] }), togglePlugin: async () => ({}) },
+        storage,
+        storageKey: 'test:ob',
+        onOpenCloudLauncher: () => window.__ec6Drw.open(1),
+        signal: ac.signal,
+      });
+      ob.open(1);
+      await new Promise((r) => setTimeout(r, 80));
+      ob.element.querySelector('[data-action="open-cloud-launcher"]').click();
+      await new Promise((r) => setTimeout(r, 80));
+      const out = { sheetOpen: ob.isOpen(), drawerOpen: window.__ec6Drw.isOpen(), stored: mem.get('test:ob') ?? null };
+      ob.dispose();
+      ac.abort();
+      window.__ec6Drw?.dispose();
+      window.__ec6Ac?.abort();
+      return out;
+    })()`);
+    assert.deepEqual(handoff, { sheetOpen: false, drawerOpen: true, stored: null },
+      'EC6: launching Cloud Setup from Welcome sheet closes sheet without marking onboarding dismissed');
 
     const csp = await cdp.evalJs<string[]>(`window.__cspViolations`);
     assert.deepEqual(csp, [], '0 CSP violations');

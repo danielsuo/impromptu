@@ -15,6 +15,25 @@ public enum UIBundleSource: String, Codable, Equatable, Sendable {
     case hotReload = "hot_reload"
 }
 
+/// Web surface gated by an independent OTA boot-ready watchdog handshake.
+public enum UIBundleBootSurface: String, Codable, Equatable, Sendable {
+    case workbench
+    case zoneA = "zone_a"
+}
+
+/// Resolved Zone A (`www/`) root directory and its active provenance.
+public struct ZoneARootResolution: Equatable, Sendable {
+    public let rootURL: URL?
+    public let source: UIBundleSource
+    public let version: String
+
+    public init(rootURL: URL?, source: UIBundleSource, version: String) {
+        self.rootURL = rootURL
+        self.source = source
+        self.version = version
+    }
+}
+
 /// Outcome of a live UI hot-reload manifest check.
 public enum UIBundleCheckOutcome: String, Codable, Equatable, Sendable {
     case upToDate = "up_to_date"
@@ -106,6 +125,14 @@ public struct UIBundleManifest: Codable, Equatable, Sendable {
         case signature
     }
 
+    /// True when this manifest declares a non-empty Zone A `www/index.html` entry point.
+    public var hasZoneAEntryPoint: Bool {
+        guard let entry = files[ImpromptuConstants.uiBundleZoneAEntryPointPath] else {
+            return false
+        }
+        return entry.bytes > 0
+    }
+
     /// Apple App Store Guideline 2.5.2 allowlist: strictly interpreted web assets + plugin.toml metadata.
     public static let allowedExtensions: Set<String> = [
         "html", "js", "mjs", "css", "json", "svg", "png", "jpg", "jpeg",
@@ -157,7 +184,7 @@ public struct UIBundleManifest: Codable, Equatable, Sendable {
         if segs.count == 3, segs[0] == "plugins", isValidPluginId(segs[1]), segs[2] == "plugin.toml" {
             return true
         }
-        if segs[0] == "ui" {
+        if segs[0] == "ui" || segs[0] == "www" {
             return hasAllowedExtension(segs[segs.count - 1])
         }
         if segs.count >= 4, segs[0] == "plugins", isValidPluginId(segs[1]),
@@ -661,6 +688,38 @@ public struct UIBundleChannelConfig: Equatable, Sendable {
     }
 }
 
+/// Canonical `ui/dist/asset_manifest.json` entry (mirrors `mobile/rust/src/bundle.rs` 1:1).
+private struct CanonicalAssetManifestEntry: Decodable {
+    let sha256: String
+    let sha16: String
+    let bytes: UInt64
+    let gzipBytes: UInt64
+    let mime: String
+
+    enum CodingKeys: String, CodingKey {
+        case sha256
+        case sha16
+        case bytes
+        case gzipBytes = "gzip_bytes"
+        case mime
+    }
+}
+
+/// Canonical `ui/dist/asset_manifest.json` document (mirrors `mobile/rust/src/bundle.rs` 1:1).
+private struct CanonicalAssetManifest: Decodable {
+    let schemaVersion: UInt32
+    let assetManifestHash: String
+    let uiVersion: String
+    let assets: [String: CanonicalAssetManifestEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case assetManifestHash = "asset_manifest_hash"
+        case uiVersion = "ui_version"
+        case assets
+    }
+}
+
 /// Persisted state file stored at `<Application Support>/ui-bundles/state.json`.
 private struct UIBundlePersistedState: Codable, Equatable, Sendable {
     var schemaVersion: Int
@@ -674,6 +733,13 @@ private struct UIBundlePersistedState: Codable, Equatable, Sendable {
     /// while a bundle pre-staged while Demo Mode is closed (`false`) is not falsely
     /// quarantined if iOS terminates the app before Demo Mode is ever opened.
     var pendingBootStarted: Bool?
+    /// Independent Zone A (`www/`) boot-ready watchdog state for active OTA bundles that
+    /// include `www/index.html`, so confirming Zone A does not clear an unbooted Demo check
+    /// (and vice versa).
+    var pendingZoneABootVersion: String?
+    var pendingZoneABootStarted: Bool?
+    /// True once the active OTA release's `www/` shell passed its Zone A boot handshake.
+    var zoneABootConfirmed: Bool?
     /// Verified release version staged on disk (or `bundledVersion` for a remote rollback)
     /// awaiting explicit user opt-in before swapping `ui-bundles/current`.
     var stagedVersion: String?
@@ -696,6 +762,9 @@ private struct UIBundlePersistedState: Codable, Equatable, Sendable {
         case previousVersion = "previous_version"
         case pendingBootVersion = "pending_boot_version"
         case pendingBootStarted = "pending_boot_started"
+        case pendingZoneABootVersion = "pending_zone_a_boot_version"
+        case pendingZoneABootStarted = "pending_zone_a_boot_started"
+        case zoneABootConfirmed = "zone_a_boot_confirmed"
         case stagedVersion = "staged_version"
         case pinnedToBundled = "pinned_to_bundled"
         case quarantinedVersions = "quarantined_versions"
@@ -721,6 +790,7 @@ public actor UIBundleManager {
     public nonisolated let bundlesRootURL: URL
     public nonisolated let currentLinkURL: URL
     private let bundledURL: URL?
+    private let bundledZoneAURL: URL?
     private let appVersion: String
     private let requiredPublicKeyHex: String?
     private let defaultManifestURL: String?
@@ -741,6 +811,7 @@ public actor UIBundleManager {
     public init(
         appSupportURL: URL,
         bundledURL: URL?,
+        bundledZoneAURL: URL? = nil,
         appVersion: String,
         requiredPublicKeyHex: String? = nil,
         defaultManifestURL: String? = nil,
@@ -750,6 +821,7 @@ public actor UIBundleManager {
         self.bundlesRootURL = root
         self.currentLinkURL = root.appendingPathComponent("current", isDirectory: false)
         self.bundledURL = bundledURL
+        self.bundledZoneAURL = bundledZoneAURL
         self.appVersion = appVersion
         let normalizedKey = requiredPublicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.requiredPublicKeyHex = (normalizedKey?.isEmpty == false) ? normalizedKey : nil
@@ -766,6 +838,9 @@ public actor UIBundleManager {
             previousVersion: nil,
             pendingBootVersion: nil,
             pendingBootStarted: nil,
+            pendingZoneABootVersion: nil,
+            pendingZoneABootStarted: nil,
+            zoneABootConfirmed: nil,
             stagedVersion: nil,
             pinnedToBundled: false,
             quarantinedVersions: [],
@@ -852,7 +927,7 @@ public actor UIBundleManager {
         return candidate
     }
 
-    /// Resolves a validated relative bundle file path (`ui/...` or `plugins/...`) strictly
+    /// Resolves a validated relative bundle file path (`ui/...`, `plugins/...`, or `www/...`) strictly
     /// underneath the same origin and parent directory of `manifestURL` (handling subdirectory
     /// GitHub Pages URLs like `https://<owner>.github.io/<repo>/ui-bundle/ui-bundle-manifest.json`).
     public static func resolveAssetURL(relativePath rel: String, manifestURL: URL) -> URL? {
@@ -946,14 +1021,21 @@ public actor UIBundleManager {
 
         let assetManifestURL = canonDir.appendingPathComponent("ui/dist/asset_manifest.json")
         let amData = try Data(contentsOf: assetManifestURL)
-        guard let amObj = (try? JSONSerialization.jsonObject(with: amData)) as? [String: Any],
-              let amHash = amObj["asset_manifest_hash"] as? String,
-              amHash == manifest.assetManifestHash,
-              let assets = amObj["assets"] as? [String: [String: Any]] else {
-            throw UIBundleError.integrityFailure("ui/dist/asset_manifest.json hash mismatch")
+        let assetManifest: CanonicalAssetManifest
+        do {
+            assetManifest = try JSONDecoder().decode(CanonicalAssetManifest.self, from: amData)
+        } catch {
+            throw UIBundleError.integrityFailure("invalid ui/dist/asset_manifest.json: \(error.localizedDescription)")
         }
-        let computedAMHash = computeCanonicalAssetManifestHash(assets)
-        guard computedAMHash == manifest.assetManifestHash else {
+        let computedAMHash = computeCanonicalAssetManifestHash(assetManifest.assets)
+        guard assetManifest.schemaVersion == 1,
+              assetManifest.assetManifestHash == computedAMHash,
+              assetManifest.uiVersion == assetManifest.assetManifestHash else {
+            throw UIBundleError.integrityFailure(
+                "ui/dist/asset_manifest.json failed canonical digest verification (expected \(computedAMHash))"
+            )
+        }
+        guard assetManifest.assetManifestHash == manifest.assetManifestHash else {
             throw UIBundleError.integrityFailure(
                 "asset_manifest_hash mismatch: expected \(computedAMHash), got \(manifest.assetManifestHash)"
             )
@@ -985,6 +1067,64 @@ public actor UIBundleManager {
             return currentLinkURL.path
         }
         return bundledURL?.path
+    }
+
+    /// Resolves the active Zone A (`www/`) directory and provenance.
+    ///
+    /// Returns the canonical `releases/<activeVersion>/www` directory (never the mutable
+    /// `current` symlink or a parent directory) only when `activeSource == .hotReload`,
+    /// the release is unpinned and unquarantined, full signature/SHA-256 verification
+    /// succeeds, and `www/index.html` is a non-empty regular file. Otherwise falls back
+    /// cleanly to `bundledFallback ?? bundledZoneAURL` (including for older OTA manifests
+    /// that omit `www/` while still serving OTA Workbench/Demo UI).
+    public func resolveZoneARoot(bundledFallback: URL? = nil) -> ZoneARootResolution {
+        _ = status()
+        let fallbackURL = (bundledFallback ?? bundledZoneAURL)?.standardizedFileURL
+        let fallback = ZoneARootResolution(
+            rootURL: fallbackURL,
+            source: .bundled,
+            version: bundledVersion
+        )
+        guard initialized,
+              !state.pinnedToBundled,
+              state.activeSource == .hotReload,
+              UIBundleManifest.isValidUIVersion(state.activeVersion),
+              !state.quarantinedVersions.contains(state.activeVersion) else {
+            return fallback
+        }
+        let activeDir = releaseURL(for: state.activeVersion)
+        guard let verified = try? Self.verifyBundleDirectory(
+            activeDir,
+            currentAppVersion: appVersion,
+            requiredPublicKeyHex: requiredPublicKeyHex
+        ),
+              verified.uiVersion == state.activeVersion,
+              verified.hasZoneAEntryPoint else {
+            return fallback
+        }
+        let fm = FileManager.default
+        let wwwDir = activeDir
+            .resolvingSymlinksInPath()
+            .appendingPathComponent(ImpromptuConstants.bundledZoneADirectory, isDirectory: true)
+            .standardizedFileURL
+        let indexURL = wwwDir.appendingPathComponent(ImpromptuConstants.zoneAEntryPointFile, isDirectory: false)
+        guard let wwwAttrs = try? fm.attributesOfItem(atPath: wwwDir.path),
+              (wwwAttrs[.type] as? FileAttributeType) == .typeDirectory,
+              let indexAttrs = try? fm.attributesOfItem(atPath: indexURL.path),
+              (indexAttrs[.type] as? FileAttributeType) == .typeRegular else {
+            return fallback
+        }
+        return ZoneARootResolution(
+            rootURL: wwwDir,
+            source: .hotReload,
+            version: state.activeVersion
+        )
+    }
+
+    /// Returns the active verified OTA bundle's `www/` directory URL when present and
+    /// opted in, else falls back cleanly to `bundledFallback ?? bundledZoneAURL`.
+    public func resolveZoneARootURL(bundledFallback: URL? = nil) -> URL? {
+        resolveZoneARoot(bundledFallback: bundledFallback).rootURL
     }
 
     /// Returns the persisted verified manifest `ETag` (optionally scoped to `manifestURL`).
@@ -1100,6 +1240,7 @@ public actor UIBundleManager {
         let canUseETag = state.manifestETagURL == targetRaw
             && state.manifestETagAppVersion == appVersion
             && (state.pendingBootVersion == nil || state.pendingBootStarted == false)
+            && (state.pendingZoneABootVersion == nil || state.pendingZoneABootStarted == false)
             && (!activateImmediately || state.stagedVersion == nil)
         let sentETag = canUseETag ? URLSessionUIBundleFetcher.sanitizeETag(state.manifestETag) : nil
         do {
@@ -1149,8 +1290,9 @@ public actor UIBundleManager {
             if state.quarantinedVersions.contains(manifest.uiVersion) {
                 throw UIBundleError.quarantinedVersion(manifest.uiVersion)
             }
-            if manifest.uiVersion == state.activeVersion &&
-                (state.pendingBootVersion == nil || state.pendingBootStarted == false) {
+            let workbenchBootIdle = state.pendingBootVersion == nil || state.pendingBootStarted == false
+            let zoneABootIdle = state.pendingZoneABootVersion == nil || state.pendingZoneABootStarted == false
+            if manifest.uiVersion == state.activeVersion && workbenchBootIdle && zoneABootIdle {
                 let hadStaged = state.stagedVersion != nil
                 state.stagedVersion = nil
                 state.manifestURL = targetRaw
@@ -1192,8 +1334,7 @@ public actor UIBundleManager {
                 state.activeSource = .bundled
                 state.activeVersion = bundledVersion
                 state.previousVersion = nil
-                state.pendingBootVersion = nil
-                state.pendingBootStarted = nil
+                clearPendingBootState()
                 state.stagedVersion = nil
                 state.lastError = nil
                 state.manifestURL = targetRaw
@@ -1272,7 +1413,12 @@ public actor UIBundleManager {
             manifestBytes: manifestBytes,
             files: files
         )
-        try activateReleaseDirectory(destRelease, version: manifest.uiVersion, armBootWatchdog: armBootWatchdog)
+        try activateReleaseDirectory(
+            destRelease,
+            version: manifest.uiVersion,
+            hasZoneA: manifest.hasZoneAEntryPoint,
+            armBootWatchdog: armBootWatchdog
+        )
         clearManifestETag()
         try persistState()
         pruneUnusedReleases()
@@ -1294,8 +1440,7 @@ public actor UIBundleManager {
             state.activeSource = .bundled
             state.activeVersion = bundledVersion
             state.previousVersion = nil
-            state.pendingBootVersion = nil
-            state.pendingBootStarted = nil
+            clearPendingBootState()
             state.stagedVersion = nil
             state.lastError = nil
             try persistState()
@@ -1312,6 +1457,7 @@ public actor UIBundleManager {
             throw err
         }
         let stagedDir = releaseURL(for: staged)
+        let verifiedManifest: UIBundleManifest
         do {
             let verified = try Self.verifyBundleDirectory(
                 stagedDir,
@@ -1323,6 +1469,7 @@ public actor UIBundleManager {
                     "staged bundle version mismatch: expected '\(staged)', got '\(verified.uiVersion)'"
                 )
             }
+            verifiedManifest = verified
         } catch {
             state.stagedVersion = nil
             state.lastError = "\(error)"
@@ -1331,7 +1478,12 @@ public actor UIBundleManager {
             pruneUnusedReleases()
             throw error
         }
-        try activateReleaseDirectory(stagedDir, version: staged, armBootWatchdog: armBootWatchdog)
+        try activateReleaseDirectory(
+            stagedDir,
+            version: staged,
+            hasZoneA: verifiedManifest.hasZoneAEntryPoint,
+            armBootWatchdog: armBootWatchdog
+        )
         try persistState()
         pruneUnusedReleases()
         return currentStatus()
@@ -1397,14 +1549,21 @@ public actor UIBundleManager {
     private func activateReleaseDirectory(
         _ destRelease: URL,
         version: String,
+        hasZoneA: Bool,
         armBootWatchdog: Bool
     ) throws {
         // Only promote a boot-confirmed hot-reload release to `previousVersion` so repeated
-        // unconfirmed updates (e.g. while Demo is closed) never clobber or prune the LKG release.
+        // unconfirmed updates never clobber or prune the LKG release. A release whose Zone A
+        // shell is confirmed while Demo Mode was never opened also qualifies as LKG so
+        // Zone A-only users recover to their last working Zone A OTA bundle.
+        let fullyConfirmed = state.pendingBootVersion == nil && state.pendingZoneABootVersion == nil
+        let zoneAConfirmedBeforeDemo = state.pendingZoneABootVersion == nil &&
+            state.zoneABootConfirmed == true &&
+            state.pendingBootStarted == false
         let prevHot: String?
         if state.activeSource == .hotReload,
            state.activeVersion != version,
-           state.pendingBootVersion == nil {
+           fullyConfirmed || zoneAConfirmedBeforeDemo {
             prevHot = state.activeVersion
         } else {
             prevHot = state.previousVersion
@@ -1417,32 +1576,61 @@ public actor UIBundleManager {
         state.activeVersion = version
         state.pendingBootVersion = version
         state.pendingBootStarted = armBootWatchdog
+        state.pendingZoneABootVersion = hasZoneA ? version : nil
+        state.pendingZoneABootStarted = hasZoneA ? false : nil
+        state.zoneABootConfirmed = false
         state.stagedVersion = nil
         state.lastError = nil
     }
 
-    /// Arms the crash-recovery watchdog when `WKWebView` begins loading a pre-staged
-    /// `pendingBootVersion` so a crash mid-boot quarantines it on the next launch.
-    public func beginBootAttempt(uiVersion: String) throws {
+    /// Arms the crash-recovery watchdog when `WKWebView` begins loading a pending OTA
+    /// release on `surface` so a crash mid-boot quarantines it on the next launch.
+    public func beginBootAttempt(
+        uiVersion: String,
+        surface: UIBundleBootSurface = .workbench
+    ) throws {
         _ = try prepare()
-        if state.pendingBootVersion == uiVersion,
-           state.activeVersion == uiVersion,
-           state.pendingBootStarted != true {
-            state.pendingBootStarted = true
-            try persistState()
+        guard state.activeVersion == uiVersion else { return }
+        switch surface {
+        case .workbench:
+            if state.pendingBootVersion == uiVersion, state.pendingBootStarted != true {
+                state.pendingBootStarted = true
+                try persistState()
+            }
+        case .zoneA:
+            if state.pendingZoneABootVersion == uiVersion, state.pendingZoneABootStarted != true {
+                state.pendingZoneABootStarted = true
+                try persistState()
+            }
         }
     }
 
-    /// Marks the active hot-reload bundle as boot-verified once `WKWebView` completes
-    /// its boot-ready handshake within `uiBundleBootTimeoutSeconds` (5.0s).
-    public func confirmBootReady(uiVersion: String) throws -> UIBundleStatus {
+    /// Marks the active hot-reload bundle as boot-verified for `surface` once `WKWebView`
+    /// completes its boot-ready handshake within `uiBundleBootTimeoutSeconds` (5.0s).
+    public func confirmBootReady(
+        uiVersion: String,
+        surface: UIBundleBootSurface = .workbench
+    ) throws -> UIBundleStatus {
         _ = try prepare()
-        if state.pendingBootVersion == uiVersion && state.activeVersion == uiVersion {
-            state.pendingBootVersion = nil
-            state.pendingBootStarted = nil
-            state.lastError = nil
-            try persistState()
-            pruneUnusedReleases()
+        guard state.activeVersion == uiVersion else { return currentStatus() }
+        switch surface {
+        case .workbench:
+            if state.pendingBootVersion == uiVersion {
+                state.pendingBootVersion = nil
+                state.pendingBootStarted = nil
+                state.lastError = nil
+                try persistState()
+                pruneUnusedReleases()
+            }
+        case .zoneA:
+            if state.pendingZoneABootVersion == uiVersion {
+                state.pendingZoneABootVersion = nil
+                state.pendingZoneABootStarted = nil
+                state.zoneABootConfirmed = true
+                state.lastError = nil
+                try persistState()
+                pruneUnusedReleases()
+            }
         }
         return currentStatus()
     }
@@ -1457,13 +1645,14 @@ public actor UIBundleManager {
 
     @discardableResult
     private func performRollback(reason: String) throws -> UIBundleStatus {
-        let bad = state.pendingBootVersion ?? (state.activeSource == .hotReload ? state.activeVersion : nil)
+        let bad = state.pendingBootVersion
+            ?? state.pendingZoneABootVersion
+            ?? (state.activeSource == .hotReload ? state.activeVersion : nil)
         if let bad, bad != bundledVersion, !state.quarantinedVersions.contains(bad) {
             state.quarantinedVersions.append(bad)
             state.quarantinedVersions.sort()
         }
-        state.pendingBootVersion = nil
-        state.pendingBootStarted = nil
+        clearPendingBootState()
         if let bad, state.stagedVersion == bad {
             state.stagedVersion = nil
         }
@@ -1513,8 +1702,7 @@ public actor UIBundleManager {
             try pointCurrentToBundled()
             state.activeSource = .bundled
             state.activeVersion = bundledVersion
-            state.pendingBootVersion = nil
-            state.pendingBootStarted = nil
+            clearPendingBootState()
             state.stagedVersion = nil
             clearManifestETag()
         }
@@ -1532,8 +1720,7 @@ public actor UIBundleManager {
         state.activeSource = .bundled
         state.activeVersion = bundledVersion
         state.previousVersion = nil
-        state.pendingBootVersion = nil
-        state.pendingBootStarted = nil
+        clearPendingBootState()
         state.stagedVersion = nil
         state.quarantinedVersions = []
         state.lastError = nil
@@ -1581,8 +1768,7 @@ public actor UIBundleManager {
                 state.activeSource = .bundled
                 state.activeVersion = bundledVersion
                 state.previousVersion = nil
-                state.pendingBootVersion = nil
-                state.pendingBootStarted = nil
+                clearPendingBootState()
                 state.stagedVersion = nil
                 state.lastError = nil
                 clearManifestETag()
@@ -1604,8 +1790,13 @@ public actor UIBundleManager {
             state.activeSource = .bundled
         }
 
-        if state.pendingBootVersion != nil && state.pendingBootStarted != false {
-            _ = try performRollback(reason: "unconfirmed boot handshake on previous launch")
+        let unconfirmedWorkbench = state.pendingBootVersion != nil && state.pendingBootStarted != false
+        let unconfirmedZoneA = state.pendingZoneABootVersion != nil && state.pendingZoneABootStarted != false
+        if unconfirmedWorkbench || unconfirmedZoneA {
+            let reason = unconfirmedZoneA
+                ? "unconfirmed Zone A boot handshake on previous launch"
+                : "unconfirmed boot handshake on previous launch"
+            _ = try performRollback(reason: reason)
             return
         }
         if state.pinnedToBundled || state.activeSource == .bundled {
@@ -1647,6 +1838,14 @@ public actor UIBundleManager {
         } else {
             clearManifestETag()
         }
+    }
+
+    private func clearPendingBootState() {
+        state.pendingBootVersion = nil
+        state.pendingBootStarted = nil
+        state.pendingZoneABootVersion = nil
+        state.pendingZoneABootStarted = nil
+        state.zoneABootConfirmed = nil
     }
 
     private func clearManifestETag() {
@@ -1740,6 +1939,7 @@ public actor UIBundleManager {
         if state.activeSource == .hotReload { keep.insert(state.activeVersion) }
         if let prev = state.previousVersion { keep.insert(prev) }
         if let pending = state.pendingBootVersion { keep.insert(pending) }
+        if let pendingZoneA = state.pendingZoneABootVersion { keep.insert(pendingZoneA) }
         if let staged = state.stagedVersion, staged != bundledVersion { keep.insert(staged) }
         for name in entries where !keep.contains(name) {
             try? fm.removeItem(at: releasesDir.appendingPathComponent(name))
@@ -1774,18 +1974,136 @@ public actor UIBundleManager {
         return out
     }
 
-    /// Mirrors `impromptu_ui::asset_pack::compute_asset_manifest_hash` 1:1.
-    private static func computeCanonicalAssetManifestHash(_ assets: [String: [String: Any]]) -> String {
+    /// Mirrors `impromptu_ui::asset_pack::compute_asset_manifest_hash` and
+    /// `mobile/rust/src/bundle.rs::compute_asset_manifest_hash` 1:1.
+    private static func computeCanonicalAssetManifestHash(
+        _ assets: [String: CanonicalAssetManifestEntry]
+    ) -> String {
         var hasher = SHA256()
-        for key in assets.keys.sorted() {
-            let sha = (assets[key]?["sha256"] as? String) ?? ""
-            hasher.update(data: Data(key.utf8))
-            hasher.update(data: Data([0]))
-            hasher.update(data: Data(sha.utf8))
-            hasher.update(data: Data([0]))
+        let sortedKeys = assets.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+        for key in sortedKeys {
+            guard let entry = assets[key] else { continue }
+            let record = "\(key)\0\(entry.sha256)\0\(entry.sha16)\0\(entry.bytes)\0\(entry.gzipBytes)\0\(entry.mime)\n"
+            hasher.update(data: Data(record.utf8))
         }
         let digest = hasher.finalize()
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Outcome of a bounded OTA `WKWebView` boot-ready watchdog wait.
+public enum UIBundleBootWatchdogOutcome: Equatable, Sendable {
+    case ready
+    case timedOut
+    case cancelled
+}
+
+/// Bounded, commit-gated boot-ready watchdog for OTA web surfaces.
+///
+/// Races polling against an independent deadline sleep via unstructured tasks (rather
+/// than `withTaskGroup`, which waits for cancelled children to exit) so even a hung
+/// JavaScript probe that ignores cancellation resolves as `.timedOut` on schedule.
+public enum UIBundleBootWatchdog {
+    @MainActor
+    private final class Gate {
+        private var continuation: CheckedContinuation<UIBundleBootWatchdogOutcome, Never>?
+        private var pollTask: Task<Void, Never>?
+        private var deadlineTask: Task<Void, Never>?
+        private var finished = false
+
+        func install(
+            continuation: CheckedContinuation<UIBundleBootWatchdogOutcome, Never>,
+            pollTask: Task<Void, Never>,
+            deadlineTask: Task<Void, Never>
+        ) {
+            if finished {
+                pollTask.cancel()
+                deadlineTask.cancel()
+                continuation.resume(returning: .cancelled)
+                return
+            }
+            self.continuation = continuation
+            self.pollTask = pollTask
+            self.deadlineTask = deadlineTask
+        }
+
+        func finish(_ outcome: UIBundleBootWatchdogOutcome) {
+            guard !finished else { return }
+            finished = true
+            let cont = continuation
+            let poll = pollTask
+            let deadline = deadlineTask
+            continuation = nil
+            pollTask = nil
+            deadlineTask = nil
+            poll?.cancel()
+            deadline?.cancel()
+            cont?.resume(returning: outcome)
+        }
+    }
+
+    @MainActor
+    public static func awaitReady(
+        timeoutSeconds: TimeInterval = ImpromptuConstants.uiBundleBootTimeoutSeconds,
+        pollIntervalNanoseconds: UInt64 = 150_000_000,
+        isActive: @escaping @MainActor () -> Bool = { true },
+        isCommitted: @escaping @MainActor () -> Bool,
+        probeReady: @escaping @MainActor () async -> Bool
+    ) async -> UIBundleBootWatchdogOutcome {
+        if Task.isCancelled {
+            return .cancelled
+        }
+        let clampedTimeout = (timeoutSeconds.isNaN || timeoutSeconds <= 0) ? 0 : min(timeoutSeconds, 3_600)
+        let timeoutNs = UInt64((clampedTimeout * 1_000_000_000.0).rounded(.towardZero))
+        let intervalNs = max(UInt64(1_000_000), pollIntervalNanoseconds)
+        let gate = Gate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    gate.finish(.cancelled)
+                    continuation.resume(returning: .cancelled)
+                    return
+                }
+                let pollTask = Task { @MainActor in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: intervalNs)
+                        guard !Task.isCancelled else { return }
+                        // Never probe before the new navigation commits, or the
+                        // pre-reload DOM could mask a broken OTA bundle.
+                        guard isCommitted() else { continue }
+                        let ready = await probeReady()
+                        guard !Task.isCancelled, isCommitted() else { continue }
+                        if ready {
+                            gate.finish(.ready)
+                            return
+                        }
+                    }
+                }
+                let deadlineTask = Task { @MainActor in
+                    var elapsedNs: UInt64 = 0
+                    while !Task.isCancelled && elapsedNs < timeoutNs {
+                        let wasActive = isActive()
+                        let stepNs = min(intervalNs, timeoutNs - elapsedNs)
+                        try? await Task.sleep(for: .nanoseconds(stepNs), clock: SuspendingClock())
+                        guard !Task.isCancelled else { return }
+                        if wasActive && isActive() {
+                            elapsedNs += stepNs
+                        }
+                    }
+                    guard !Task.isCancelled else { return }
+                    gate.finish(.timedOut)
+                }
+                gate.install(
+                    continuation: continuation,
+                    pollTask: pollTask,
+                    deadlineTask: deadlineTask
+                )
+            }
+        } onCancel: {
+            Task { @MainActor in
+                gate.finish(.cancelled)
+            }
+        }
     }
 }
 

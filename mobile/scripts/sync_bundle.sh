@@ -31,6 +31,7 @@ Sudoku SQLite Store under <OUT_DIR> (default: mobile/bundle/):
       - ui-bundle-manifest.json   (SHA-256 per file + asset_manifest_hash + optional Ed25519 sig)
       - ui/dist/asset_manifest.json, ui/dist/shell.html, and all verified ui/* assets
       - plugins/<id>/plugin.toml and plugins/<id>/ui/dist/* interpreted assets
+      - www/*                     (Zone A shell assets when staged or pre-staged at --www)
   - <OUT_DIR>/demo.sqlite         (canonical impromptu_store Sudoku demo fixture)
   - <OUT_DIR>/demo.manifest.json  (deterministic fixture digest + entity counts)
   - mobile/www/                   (Zone A companion shell synced via sync_web.sh)
@@ -40,14 +41,14 @@ Options:
   --out <DIR>               Bundle output directory (default: <root>/mobile/bundle)
   --www <DIR>               Zone A www output directory (default: <root>/mobile/www)
   --demo-tool <BIN>         Prebuilt imp-mobile-demo binary (otherwise built via cargo)
-  --ui-version <VER>        Override ui_version (default: 16-hex digest over ui/* + packages/*/ui/*)
+  --ui-version <VER>        Override ui_version (default: 16-hex digest over ui/* + packages/*/ui/* + www/*)
   --min-app-version <VER>   Minimum compatible mobile app semver (default: current app version)
   --signing-key-env <ENV>   Env var holding optional 64-hex Ed25519 seed (never passed in argv)
   --signing-key-id <ID>     Optional key_id recorded when signing
   --expected-public-key-hex <HEX>  Optional pinned 64-hex Ed25519 public key (verified fail-closed)
   --require-signature       Fail closed if the Ed25519 signing seed env var is unset/empty
   --skip-frontend-build     Reuse existing ui/dist/ + packages/*/ui/dist/ without rebuilding
-  --skip-zone-a             Skip staging mobile/www/
+  --skip-zone-a             Skip running sync_web.sh (still packs pre-staged --www/index.html if present)
   --skip-store              Skip generating/verifying demo.sqlite (UI bundle only)
   --check                   Verify existing <OUT_DIR> matches deterministic output without mutating
   -h, --help                Show this help
@@ -137,11 +138,26 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${OUT_DIR}" ]] || OUT_DIR="${ROOT}/mobile/bundle"
-[[ -n "${WWW_DIR}" ]] || WWW_DIR="${ROOT}/mobile/www"
+WWW_EXPLICIT=0
+if [[ -n "${WWW_DIR}" ]]; then
+  WWW_EXPLICIT=1
+else
+  WWW_DIR="${ROOT}/mobile/www"
+fi
 PYTHON_BIN="${PYTHON3_BIN:-python3}"
 
 APP_VERSION="$("${PYTHON_BIN}" "${SCRIPT_DIR}/release_meta.py" read-version --root "${ROOT}" --source ios)"
 [[ -n "${MIN_APP_VERSION}" ]] || MIN_APP_VERSION="${APP_VERSION}"
+
+mkdir -p "$(dirname "${OUT_DIR}")"
+TMP_BASE="${TMPDIR:-/tmp}"
+WORK_TMP="$(mktemp -d "${TMP_BASE%/}/imp-mobile-bundle.XXXXXX")"
+WORK_STAGE="${WORK_TMP}/stage"
+UI_VERSION_FILE="${WORK_TMP}/ui_version.txt"
+cleanup() {
+  rm -rf "${WORK_TMP}"
+}
+trap cleanup EXIT
 
 if [[ "${SKIP_FRONTEND_BUILD}" == "0" && "${CHECK_ONLY}" == "0" ]]; then
   (cd "${ROOT}" && bash "${ROOT}/ui/scripts/build_frontend.sh") || exit $?
@@ -150,10 +166,17 @@ fi
 if [[ "${SKIP_ZONE_A}" == "0" ]]; then
   if [[ "${CHECK_ONLY}" == "1" ]]; then
     "${SCRIPT_DIR}/sync_web.sh" --root "${ROOT}" --out "${WWW_DIR}" --check
+  elif [[ "${WWW_EXPLICIT}" == "1" ]]; then
+    "${SCRIPT_DIR}/sync_web.sh" --root "${ROOT}" --dist "${WORK_TMP}/zone-a-dist" --out "${WWW_DIR}"
   else
     "${SCRIPT_DIR}/sync_web.sh" --root "${ROOT}" --out "${WWW_DIR}"
   fi
   "${PYTHON_BIN}" "${SCRIPT_DIR}/sync_theme.py" --root "${ROOT}" --check
+fi
+
+REQUIRE_ZONE_A=0
+if [[ "${SKIP_ZONE_A}" == "0" || "${WWW_EXPLICIT}" == "1" ]]; then
+  REQUIRE_ZONE_A=1
 fi
 
 resolve_demo_tool() {
@@ -174,23 +197,13 @@ resolve_demo_tool() {
   DEMO_TOOL="${target_dir}/debug/imp-mobile-demo"
 }
 
-mkdir -p "$(dirname "${OUT_DIR}")"
-TMP_BASE="${TMPDIR:-/tmp}"
-WORK_TMP="$(mktemp -d "${TMP_BASE%/}/imp-mobile-bundle.XXXXXX")"
-WORK_STAGE="${WORK_TMP}/stage"
-UI_VERSION_FILE="${WORK_TMP}/ui_version.txt"
-cleanup() {
-  rm -rf "${WORK_TMP}"
-}
-trap cleanup EXIT
-
 STAGE_UI="${WORK_STAGE}/ui-bundle"
 mkdir -p "${STAGE_UI}"
 
 # 1. Deterministically assemble ui-bundle/ and ui-bundle-manifest.json (zero symlinks,
 #    strictly interpreted HTML/JS/CSS/JSON/SVG/image/font/TOML assets per Guideline 2.5.2).
 #    Redirect outside $(...) because macOS Bash 3.2 mis-parses quotes in heredocs inside $(...).
-"${PYTHON_BIN}" - "${ROOT}" "${STAGE_UI}" "${UI_VERSION_OVERRIDE}" "${MIN_APP_VERSION}" > "${UI_VERSION_FILE}" <<'PY'
+"${PYTHON_BIN}" - "${ROOT}" "${STAGE_UI}" "${UI_VERSION_OVERRIDE}" "${MIN_APP_VERSION}" "${WWW_DIR}" "${REQUIRE_ZONE_A}" > "${UI_VERSION_FILE}" <<'PY'
 from __future__ import annotations
 
 import hashlib
@@ -204,6 +217,8 @@ root = Path(sys.argv[1]).resolve()
 stage_ui = Path(sys.argv[2]).resolve()
 ui_version_override = sys.argv[3].strip()
 min_app_version = sys.argv[4].strip()
+www_raw = Path(sys.argv[5])
+require_zone_a = sys.argv[6] == "1"
 
 ALLOWED_EXTS = {
     "html", "js", "mjs", "css", "json", "svg", "png", "jpg", "jpeg",
@@ -256,11 +271,17 @@ def sha256_hex(data: bytes) -> str:
 
 
 def is_allowed_file(rel: str) -> bool:
+    if "\\" in rel or "%" in rel or "//" in rel or any(ord(c) < 0x20 or ord(c) == 0x7F for c in rel):
+        return False
     parts = rel.split("/")
-    if any(not p or p.startswith(".") or p in (".", "..") for p in parts):
+    if len(parts) < 2 or any(not p or p.startswith(".") or p in (".", "..") for p in parts):
         return False
     if len(parts) == 3 and parts[0] == "plugins" and PLUGIN_RE.fullmatch(parts[1]) and parts[2] == "plugin.toml":
         return True
+    if parts[0] not in ("ui", "www") and not (
+        len(parts) >= 4 and parts[0] == "plugins" and PLUGIN_RE.fullmatch(parts[1]) and parts[2] in ("ui", "assets")
+    ):
+        return False
     name = parts[-1]
     if "." not in name:
         return False
@@ -366,12 +387,52 @@ if plugins_root.is_dir():
             "hash": h.hexdigest()[:16],
         }
 
-# Derive the default 16-hex ui_version across BOTH ui/* (asset_manifest_hash) and
-# every bundled plugins/*/ui/* + plugin.toml file so plugin-only UI changes always
-# advance ui_version and trigger live hot-reload on installed mobile clients.
+# Canonical Zone A web shell (www/**) staged by sync_web.sh, packed inside the same
+# schema_version=1 manifest so both Zone A and Workbench/Demo share one Ed25519
+# signature and per-file SHA-256 map. Under --skip-zone-a without explicit --www,
+# reuse an already-staged www/index.html (e.g. from sync_web_phase.sh) so the
+# in-IPA bundled ui_version matches the published OTA ui_version on the same commit.
+zone_a_count = 0
+if www_raw.is_symlink():
+    raise SystemExit(f"  ✗ Refusing symlinked Zone A www directory: {www_raw}")
+www_index = www_raw / "index.html"
+pack_zone_a = require_zone_a or (www_raw.is_dir() and (www_index.exists() or www_index.is_symlink()))
+if pack_zone_a:
+    if not www_raw.is_dir():
+        raise SystemExit(f"  ✗ Missing required Zone A www directory: {www_raw} (run mobile/scripts/sync_web.sh)")
+    if www_index.is_symlink() or not www_index.is_file() or www_index.stat().st_size == 0:
+        raise SystemExit(f"  ✗ Missing, empty, or symlinked Zone A entry point: {www_index}")
+    www_root = www_raw.resolve()
+    www_rels: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(www_root, followlinks=False):
+        cur = Path(dirpath)
+        dirnames.sort()
+        filenames.sort()
+        for d in dirnames:
+            dp = cur / d
+            if dp.is_symlink():
+                raise SystemExit(f"  ✗ Refusing symlinked directory in Zone A www bundle: {dp}")
+            if d.startswith("."):
+                raise SystemExit(f"  ✗ Disallowed hidden directory in Zone A www bundle (Apple Guideline 2.5.2 allowlist): {dp}")
+        for name in filenames:
+            fp = cur / name
+            if fp.is_symlink():
+                raise SystemExit(f"  ✗ Refusing symlink in Zone A www bundle: {fp}")
+            if not fp.is_file():
+                raise SystemExit(f"  ✗ Refusing non-regular file in Zone A www bundle: {fp}")
+            wrel = fp.relative_to(www_root).as_posix()
+            www_rels.append((f"www/{wrel}", fp))
+    www_rels.sort(key=lambda item: item[0])
+    for rel, fp in www_rels:
+        add_file(rel, fp.read_bytes())
+        zone_a_count += 1
+
+# Derive the default 16-hex ui_version across ui/* (asset_manifest_hash), every
+# bundled plugins/*/ui/* + plugin.toml file, and every bundled www/* file so
+# plugin-only and Zone A-only UI changes always advance ui_version.
 if ui_version_override:
     ui_version = ui_version_override
-elif not plugins:
+elif not plugins and zone_a_count == 0:
     ui_version = manifest_hash
 else:
     bundle_digest = hashlib.sha256()

@@ -115,7 +115,17 @@ pub struct UpdateStatus {
     pub status: String,
     pub current: Option<String>,
     pub latest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_rev: Option<String>,
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_changes: Vec<PendingUpdateChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_pending_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_counts: Vec<PendingChangeAreaCount>,
     pub channel: String,
     pub can_apply: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,7 +145,12 @@ impl Default for UpdateStatus {
             status: "unknown".into(),
             current: None,
             latest: None,
+            current_rev: None,
+            available_rev: None,
             summary: None,
+            pending_changes: Vec::new(),
+            total_pending_count: None,
+            area_counts: Vec::new(),
             channel: "default".into(),
             can_apply: false,
             disabled_reason: None,
@@ -981,8 +996,18 @@ pub struct ServerUpdateSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_version: Option<String>,
     pub available_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_rev: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_changes: Vec<PendingUpdateChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_pending_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_counts: Vec<PendingChangeAreaCount>,
     pub channel: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -1391,6 +1416,8 @@ pub fn read_manifest_versioning_file(
 pub fn summarize_server_update(st: &UpdateStatus, allow_actions: bool) -> ServerUpdateSummary {
     let current_version = st.current.as_deref().and_then(|v| validate_version_token(v).ok());
     let available_version = st.latest.as_deref().and_then(|v| validate_version_token(v).ok());
+    let current_rev = st.current_rev.as_deref().and_then(|v| validate_version_token(v).ok());
+    let available_rev = st.available_rev.as_deref().and_then(|v| validate_version_token(v).ok());
     let mut status = match st.status.trim() {
         "updating" | "restarting" => VersionUpdateState::Updating,
         "available" | "update_available" => VersionUpdateState::UpdateAvailable,
@@ -1402,21 +1429,43 @@ pub fn summarize_server_update(st: &UpdateStatus, allow_actions: bool) -> Server
     if status == VersionUpdateState::UpdateAvailable
         && current_version.is_some()
         && current_version == available_version
+        && (available_rev.is_none() || available_rev == current_rev)
     {
         status = VersionUpdateState::UpToDate;
     }
     let available = status == VersionUpdateState::UpdateAvailable
         || (status == VersionUpdateState::Updating && st.available);
+    let (mut pending_changes, mut total_pending_count, mut area_counts) = if available {
+        (
+            st.pending_changes.clone(),
+            st.total_pending_count,
+            st.area_counts.clone(),
+        )
+    } else {
+        (Vec::new(), None, Vec::new())
+    };
+    if available {
+        normalize_pending_delta_fields(
+            &mut pending_changes,
+            &mut total_pending_count,
+            &mut area_counts,
+        );
+    }
     ServerUpdateSummary {
         configured: true,
         available,
         status,
         current_version,
         available_version,
+        current_rev,
+        available_rev,
         summary: st
             .summary
             .as_deref()
             .and_then(|s| sanitize_version_text(s, MAX_VERSION_SUMMARY_CHARS)),
+        pending_changes,
+        total_pending_count,
+        area_counts,
         channel: validate_version_channel(&st.channel).unwrap_or_else(|_| "default".into()),
         stage: st.stage.as_deref().and_then(|s| validate_version_channel(s).ok()),
         can_check: allow_actions,

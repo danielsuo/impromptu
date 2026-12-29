@@ -1465,13 +1465,13 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
       list: s4bReqs.filter((r) => r.url.startsWith('/api/tasks?')).length,
       detail: s4bReqs.filter((r) => r.url === '/api/tasks/t-s4b-1').length,
     });
-    const hydratedExpr = `Boolean(window.__s4bReady && document.querySelector('.imp-tasks-detail [data-msg-id="m-t-s4b-1"]') && document.querySelector('.imp-tasks-shell [data-task-id="t-s4b-2"]') && document.querySelectorAll('[data-part="decision-packet"]').length === 2)`;
+    const hydratedExpr = `Boolean(window.__s4bReady && document.querySelector('.imp-tasks-detail [data-msg-id="m-t-s4b-1"]') && document.querySelector('.imp-tasks-shell [data-task-id="t-s4b-2"]') && !document.querySelector('[data-part="needs-you"]') && document.querySelectorAll('.imp-tasks-detail [data-part="decision-packet"]').length === 1)`;
 
     try {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
 
-      // Cold deep-link /?view=tasks&task=t-s4b-1: opens Pipeline default with <= 1 GET each.
+      // Cold deep-link /?view=tasks&task=t-s4b-1: opens pure Pipeline default (0 /api/tasks?view=needs_you list GET).
       s4bDelayMs = 40;
       s4bReqs = [];
       await evalJs(cdp, 'delete window.__s4bReady');
@@ -1479,8 +1479,8 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
       await waitReady(hydratedExpr, 'cold deep-link hydration');
       await new Promise((r) => setTimeout(r, 300));
       const coldCounts = tally();
-      assert.deepEqual(coldCounts, { summary: 1, pipeline: 1, list: 1, detail: 1 }, `cold deep-link GETs: ${JSON.stringify(s4bReqs)}`);
-      assert.equal(await evalJs<number>(cdp, `document.querySelectorAll('[data-part="decision-packet"]').length`), 2);
+      assert.deepEqual(coldCounts, { summary: 1, pipeline: 1, list: 0, detail: 1 }, `cold deep-link GETs: ${JSON.stringify(s4bReqs)}`);
+      assert.equal(await evalJs<number>(cdp, `document.querySelectorAll('[data-part="decision-packet"]').length`), 1);
 
       // Warm F5 deep-link reload: <= 1 GET each, summary/pipeline/detail 304 via persisted ETag, 0 loading/empty flashes.
       s4bReqs = [];
@@ -1491,11 +1491,17 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
       const warmF5Counts = { ...tally(), notModified: s4bReqs.filter((r) => r.status === 304).length };
       assert.equal(warmF5Counts.summary, 1, `warm F5 summary GETs: ${JSON.stringify(s4bReqs)}`);
       assert.equal(warmF5Counts.pipeline, 1, `warm F5 pipeline GETs: ${JSON.stringify(s4bReqs)}`);
+      assert.equal(warmF5Counts.list, 0, `warm F5 list GETs: ${JSON.stringify(s4bReqs)}`);
       assert.equal(warmF5Counts.detail, 1, `warm F5 detail GETs: ${JSON.stringify(s4bReqs)}`);
       assert.ok(warmF5Counts.notModified >= 3, `warm F5 304 count >= 3: ${JSON.stringify(s4bReqs)}`);
       assert.deepEqual(await evalJs<string[]>(cdp, 'window.__s4b.readFlashes()'), [], '0 flashes on warm F5');
 
-      // Seeded cold switch to t-s4b-3 with 220ms delay: frame-0 header/summary/owner, quiet 0-120ms, skeleton after 120ms, CLS <= 0.01.
+      // Populate Explore rows (board-row seed source), then test seeded cold switch to t-s4b-3 with 220ms delay:
+      // frame-0 header/summary/owner, quiet 0-120ms, skeleton after 120ms, CLS <= 0.01.
+      s4bDelayMs = 80;
+      await evalJs(cdp, `window.__s4b.navigate({ tab: 'explore' })`);
+      await waitReady(`Boolean(document.querySelector('.imp-tasks-workstream'))`, 'explore');
+      await new Promise((r) => setTimeout(r, 140));
       s4bDelayMs = 220;
       const seedRes = await evalJs<{
         frame0State: string; seeded: string; hasTitle: boolean; hasSummary: boolean; hasSkel0: boolean;
@@ -1615,7 +1621,7 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
         await waitReady(`!window.__s4b.getParams().task && document.getElementById('pane-task-detail').hidden`, `${tag} Escape close`);
 
         const pt = await evalJs<{ x: number; y: number }>(cdp, `(() => {
-          const btn = document.querySelector('[data-task-id="t-s4b-1"] .imp-tasks-card-title-btn');
+          const btn = document.querySelector('.tp-item-row[data-task-id="t-s4b-1"]');
           btn.scrollIntoView({ block: 'center' });
           const r = btn.getBoundingClientRect();
           window.__s4b.resetFlashes(true);

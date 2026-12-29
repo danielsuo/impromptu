@@ -2541,6 +2541,112 @@ assert_contains "stale sweep HTTP 429 summary counts match" \
 assert_contains "stale sweep HTTP 429 still runs EXIT-trap revocation" \
   "Revoked ephemeral DEVELOPMENT certificate (id=ID_RL_NEW, serial=a1b)." "${out}"
 
+# 15b. Zone A OTA bundle packing parity (sync_bundle.sh) & iOS scheme-handler/watchdog wiring.
+za_fx="${WORK_DIR}/zone_a_bundle_fx"
+mkdir -p "${za_fx}/mobile/ios/Config" "${za_fx}/ui/dist"
+cat > "${za_fx}/Cargo.toml" <<'TOML'
+[workspace]
+members = []
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+TOML
+cat > "${za_fx}/mobile/ios/Config/Signing.xcconfig" <<'XC'
+IMP_BUNDLE_IDENTIFIER = is.suo.impromptu
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+XC
+printf ':root{--imp-v:1}\n' > "${za_fx}/ui/dist/theme.css"
+za_am_hash_file="${WORK_DIR}/za_am_hash.txt"
+python3 - "${za_fx}" > "${za_am_hash_file}" <<'PY'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+data = (root / "ui/dist/theme.css").read_bytes()
+sha = hashlib.sha256(data).hexdigest()
+mime = "text/css; charset=utf-8"
+digest = hashlib.sha256(
+    f"ui/theme.css\0{sha}\0{sha[:16]}\0{len(data)}\0{len(data)}\0{mime}\n".encode("utf-8")
+).hexdigest()[:16]
+(root / "ui/dist/asset_manifest.json").write_text(json.dumps({
+    "asset_manifest_hash": digest,
+    "assets": {"ui/theme.css": {"bytes": len(data), "gzip_bytes": len(data), "mime": mime, "sha16": sha[:16], "sha256": sha}},
+    "schema_version": 1,
+    "ui_version": digest,
+}, sort_keys=True) + "\n", encoding="utf-8")
+(root / "ui/dist/embedded_assets.in").write_text(
+    '&[\n    EmbeddedUiAsset { path: "ui/theme.css", bytes: include_bytes!("theme.css") },\n]\n',
+    encoding="utf-8",
+)
+print(digest)
+PY
+za_am_hash="$(cat "${za_am_hash_file}")"
+env -u IMP_MOBILE_DEMO_BIN -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY \
+  bash "${REPO_ROOT}/mobile/scripts/sync_bundle.sh" \
+    --root "${za_fx}" --out "${WORK_DIR}/za_out_legacy" \
+    --skip-frontend-build --skip-zone-a --skip-store >/dev/null
+mkdir -p "${za_fx}/mobile/www/zone-a" "${za_fx}/mobile/www/assets/${za_am_hash}/ui"
+printf '<!doctype html><div id="imp-root"></div>\n' > "${za_fx}/mobile/www/index.html"
+printf 'export const v = 1;\n' > "${za_fx}/mobile/www/zone-a/app.js"
+printf '.imp-za { display: block; }\n' > "${za_fx}/mobile/www/zone-a/zone_a.css"
+cp -f "${za_fx}/ui/dist/theme.css" "${za_fx}/mobile/www/assets/${za_am_hash}/ui/theme.css"
+env -u IMP_MOBILE_DEMO_BIN -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY \
+  bash "${REPO_ROOT}/mobile/scripts/sync_bundle.sh" \
+    --root "${za_fx}" --out "${WORK_DIR}/za_out_www" \
+    --skip-frontend-build --skip-zone-a --skip-store >/dev/null
+env -u IMP_MOBILE_DEMO_BIN -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY \
+  bash "${REPO_ROOT}/mobile/scripts/sync_bundle.sh" \
+    --root "${za_fx}" --out "${WORK_DIR}/za_out_explicit" --www "${za_fx}/mobile/www" \
+    --skip-frontend-build --skip-zone-a --skip-store >/dev/null
+python3 - "${WORK_DIR}/za_out_legacy" "${WORK_DIR}/za_out_www" "${WORK_DIR}/za_out_explicit" "${za_am_hash}" <<'PY'
+import hashlib, json, pathlib, sys
+legacy_m = json.loads((pathlib.Path(sys.argv[1]) / "ui-bundle/ui-bundle-manifest.json").read_text())
+www_dir = pathlib.Path(sys.argv[2]) / "ui-bundle"
+www_m = json.loads((www_dir / "ui-bundle-manifest.json").read_text())
+exp_m = json.loads((pathlib.Path(sys.argv[3]) / "ui-bundle/ui-bundle-manifest.json").read_text())
+am_hash = sys.argv[4]
+assert not any(k.startswith("www/") for k in legacy_m["files"])
+assert legacy_m["ui_version"] == am_hash
+assert www_m["ui_version"] != legacy_m["ui_version"], "Zone A must advance ui_version even with 0 plugins"
+assert www_m == exp_m, "pre-staged mobile/www/ and explicit --www must produce identical manifests"
+for rel in ("www/index.html", "www/zone-a/app.js", "www/zone-a/zone_a.css", f"www/assets/{am_hash}/ui/theme.css"):
+    raw = (www_dir / rel).read_bytes()
+    assert www_m["files"][rel] == {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+PY
+pass "sync_bundle.sh packs pre-staged and explicit www/** with identical ui_version and SHA-256s (omits when absent)"
+
+rc=0
+env -u IMP_MOBILE_DEMO_BIN -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY \
+  bash "${REPO_ROOT}/mobile/scripts/sync_bundle.sh" \
+    --root "${za_fx}" --out "${WORK_DIR}/za_out_missing" --www "${WORK_DIR}/does-not-exist-www" \
+    --skip-frontend-build --skip-zone-a --skip-store >/dev/null 2>&1 || rc=$?
+assert_eq "sync_bundle.sh rejects missing explicit --www directory" "1" "${rc}"
+
+printf 'hidden\n' > "${za_fx}/mobile/www/.secret.js"
+rc=0
+env -u IMP_MOBILE_DEMO_BIN -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY \
+  bash "${REPO_ROOT}/mobile/scripts/sync_bundle.sh" \
+    --root "${za_fx}" --out "${WORK_DIR}/za_out_dot" \
+    --skip-frontend-build --skip-zone-a --skip-store >/dev/null 2>&1 || rc=$?
+rm -f "${za_fx}/mobile/www/.secret.js"
+assert_eq "sync_bundle.sh rejects hidden dotfile inside www/" "1" "${rc}"
+
+python3 - "${REPO_ROOT}" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+za_wv = (root / "mobile/ios/App/ZoneAWebView.swift").read_text(encoding="utf-8")
+rvc = (root / "mobile/ios/App/RootViewController.swift").read_text(encoding="utf-8")
+mgr = (root / "mobile/ios/Sources/ImpromptuIOSCore/UIBundleManager.swift").read_text(encoding="utf-8")
+bg = (root / "mobile/ios/App/BackgroundEngineController.swift").read_text(encoding="utf-8")
+assert "func updateWWWRoot(" in za_wv and "ZoneAAssetResolver.resolve(" in za_wv
+assert "loadFileURL" not in rvc and "loadFileURL" not in za_wv, "Zone A must stay on capacitor://localhost"
+assert "resolveZoneARoot(" in rvc and "func resolveZoneARootURL(" in mgr
+assert "updateWWWRoot(" in rvc and "UIBundleBootWatchdog.awaitReady(" in rvc
+assert "surface: .zoneA" in rvc and "handleZoneABootFailure(" in rvc
+assert "bundledZoneAURL:" in bg
+PY
+pass "iOS Zone A OTA keeps capacitor://localhost ZoneASchemeHandler confinement and wires boot watchdog"
+
 # 16. Ensure archive_testflight.sh and select_xcode.sh left no stray temp directories behind.
 stray="$(ls -d "${WORK_DIR}"/impromptu-asc.* "${WORK_DIR}"/impromptu-xcode.* 2>/dev/null || true)"
 assert_eq "scripts leave no stray temp directories" "" "${stray}"

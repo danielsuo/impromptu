@@ -599,4 +599,180 @@ describe('Self-Update U5 behavioral contracts', () => {
     store.setItem(ob.FIRST_RUN_ONBOARDING_KEY, 'dismissed');
     assert.equal(ob.shouldShowFirstRunOnboarding({ providers: [unconfigured], storage: store }), false);
   });
+
+  it('8. parses, scrubs, caps, and projects multi-change pending deltas (1, 12, 25+, git-SHA, and missing/zero fallback)', () => {
+    // 1-change delta: singular wording, no earlier count, toast + confirm gate + row subtitle.
+    const oneCat = ver.parseUpdateCatalogSnapshot(makeCatalog({
+      server: {
+        configured: true,
+        status: 'update_available',
+        current_version: '0.4.2',
+        current_rev: 'rev/1000',
+        available_version: '0.4.3',
+        available_rev: 'rev/1001',
+        channel: 'head',
+        summary: 'rev/1001: Tighten header spacing',
+        pending_changes: [{ id: 'rev/1001', summary: 'Tighten header spacing Bearer leakTok12345', area: 'UI' }],
+        total_pending_count: 1,
+        invasiveness: 'invasive_server_restart',
+        active_turns: 0,
+        can_check: true,
+        can_apply: true,
+      },
+    }));
+    assert.ok(oneCat);
+    assert.equal(oneCat.server.totalPendingCount, 1);
+    assert.equal(oneCat.server.pendingChanges?.length, 1);
+    assert.equal(oneCat.server.pendingChanges?.[0]?.summary.includes('leakTok12345'), false);
+    assert.deepEqual(oneCat.server.areaCounts, [{ area: 'UI', count: 1 }]);
+    const onePrompt = ver.buildUnifiedUpdatePrompt({ catalog: oneCat, isOwner: true, readOnly: false });
+    assert.equal(onePrompt?.title, '1 change ready to deploy');
+    assert.match(onePrompt?.description ?? '', /rev\/1000 -> rev\/1001 · UI \(1\)/);
+    const oneReq = ver.buildServerUpdateConfirmRequest({ mode: 'source_checkout', ...oneCat.server });
+    assert.equal(oneReq.title, '1 change ready to deploy');
+    assert.equal(oneReq.description, 'rev/1000 \u2192 rev/1001 \u00b7 0.4.2 \u2192 0.4.3');
+    assert.equal(oneReq.cancelLabel, 'Later');
+    assert.equal(oneReq.confirmLabel, 'Rebuild & Restart Server');
+    assert.equal(oneReq.changeScope?.earlierCount, 0);
+    assert.match(oneReq.changeScope?.restartNote ?? '', /Rebuilds binary and restarts server \(~15s\); live Store data preserved\. No active agent turns\./);
+
+    // 25+ delta (with duplicate + invalid path ID) via legacy /api/version server_update -> capped at 20 + earlierCount=5.
+    const raw25 = Array.from({ length: 25 }, (_, idx) => {
+      const n = 25 - idx;
+      const area = n > 15 ? 'UI' : n > 8 ? 'Store' : n > 3 ? 'Brief' : 'Flywheel';
+      return { id: `rev/${1000 + n}`, summary: `Change ${n}`, area };
+    });
+    const snap25 = ver.parseVersionPayload({
+      build_id: '0.4.2-aaaa',
+      server_version: '0.4.2',
+      ui_version: 'aaaa1111bbbb2222',
+      server_update: {
+        configured: true,
+        available: true,
+        status: 'update_available',
+        current_version: '0.4.2',
+        available_version: '0.4.27',
+        current_rev: 'rev/1000',
+        available_rev: 'rev/1025',
+        summary: 'rev/1025: Change 25',
+        pending_changes: [
+          ...raw25,
+          { id: 'rev/1025', summary: 'dup', area: 'UI' },
+          { id: '/etc/passwd', summary: 'bad', area: 'UI' },
+        ],
+        channel: 'head',
+        can_check: true,
+        can_apply: true,
+      },
+    });
+    assert.ok(snap25?.serverUpdate);
+    assert.equal(snap25.serverUpdate.currentRev, 'rev/1000');
+    assert.equal(snap25.serverUpdate.availableRev, 'rev/1025');
+    assert.equal(snap25.serverUpdate.totalPendingCount, 25);
+    assert.equal(snap25.serverUpdate.pendingChanges?.length, ver.MAX_PENDING_CHANGES);
+    assert.deepEqual(snap25.serverUpdate.areaCounts, [
+      { area: 'UI', count: 10 },
+      { area: 'Store', count: 7 },
+      { area: 'Brief', count: 5 },
+      { area: 'Flywheel', count: 3 },
+    ]);
+    const ctrl = ver.createUnifiedUpdateController();
+    ctrl.applyVersionPayload({
+      build_id: '0.4.2-aaaa',
+      server_version: '0.4.2',
+      ui_version: 'aaaa1111bbbb2222',
+      server_update: {
+        configured: true,
+        available: true,
+        status: 'update_available',
+        current_version: '0.4.2',
+        available_version: '0.4.27',
+        current_rev: 'rev/1000',
+        available_rev: 'rev/1025',
+        summary: 'rev/1025: Change 25',
+        pending_changes: raw25.slice(0, 20),
+        total_pending_count: 25,
+        area_counts: snap25.serverUpdate.areaCounts,
+        channel: 'head',
+        can_check: true,
+        can_apply: true,
+      },
+    });
+    assert.equal(ctrl.state.peek().prompt?.title, '25 changes ready to deploy');
+    assert.match(ctrl.state.peek().prompt?.description ?? '', /UI \(10\), Store \(7\), Brief \(5\) \+1 more/);
+    const req25 = ver.buildServerUpdateConfirmRequest({
+      mode: 'source_checkout',
+      ...ctrl.state.peek().catalog!.server,
+      activeTurns: 2,
+    });
+    assert.equal(req25.changeScope?.totalCount, 25);
+    assert.equal(req25.changeScope?.changes.length, 20);
+    assert.equal(req25.changeScope?.earlierCount, 5);
+    assert.match(req25.changeScope?.restartNote ?? '', /2 active agent turns will be safely paused/);
+    const view25 = ver.computeVersionsView({ snapshot: snap25, offline: false, loadError: false, readOnly: false });
+    assert.match(view25.server.subtitle, /25 changes ready/);
+    assert.equal(view25.server.subtitle.includes('Change 25'), false);
+
+    // OSS git-SHA mode shortens 12+ char hex SHAs and omits redundant identical version pair.
+    const gitScope = ver.buildUpdateChangeScope({
+      mode: 'source_checkout',
+      currentVersion: '0.4.2',
+      availableVersion: '0.4.2',
+      currentRev: '0123456789abcdef',
+      availableRev: 'fedcba9876543210',
+      pendingChanges: [
+        { id: 'fedcba9876543210', summary: 'Fix reconnect', area: 'Server' },
+        { id: 'aaaa1111bbbb2222', summary: 'Update badge', area: 'UI' },
+      ],
+    });
+    assert.equal(gitScope?.rangeLabel, '01234567 \u2192 fedcba98');
+    assert.equal(gitScope?.headline, '2 changes ready to deploy');
+
+    // Missing/unknown running rev or zero count: zero "undefined" and zero "0 changes".
+    const zeroCat = ver.parseUpdateCatalogSnapshot(makeCatalog({
+      server: {
+        configured: true,
+        status: 'update_available',
+        current_version: null,
+        current_rev: null,
+        available_version: null,
+        available_rev: null,
+        channel: 'git',
+        pending_changes: [],
+        total_pending_count: 0,
+        invasiveness: 'invasive_server_restart',
+        active_turns: 0,
+        can_check: true,
+        can_apply: true,
+      },
+    }));
+    assert.ok(zeroCat);
+    assert.equal(zeroCat.server.totalPendingCount, undefined);
+    const zeroPrompt = ver.buildUnifiedUpdatePrompt({ catalog: zeroCat, isOwner: true, readOnly: false });
+    assert.equal(zeroPrompt?.title, 'Server update available');
+    assert.equal(zeroPrompt?.description.includes('undefined'), false);
+    assert.equal(zeroPrompt?.description.includes('0 changes'), false);
+    const zeroReq = ver.buildServerUpdateConfirmRequest({ mode: 'source_checkout', ...zeroCat.server });
+    assert.equal(zeroReq.changeScope, undefined);
+    assert.equal(zeroReq.description.includes('undefined'), false);
+    assert.equal(zeroReq.description.includes('0 changes'), false);
+
+    // Up-to-date catalog drops stale pending delta fields.
+    const upCat = ver.parseUpdateCatalogSnapshot(makeCatalog({
+      server: {
+        configured: true,
+        status: 'up_to_date',
+        current_version: '0.4.3',
+        channel: 'git',
+        pending_changes: [{ id: 'rev/1001', summary: 'stale', area: 'UI' }],
+        total_pending_count: 1,
+        invasiveness: 'invasive_server_restart',
+        active_turns: 0,
+        can_check: true,
+        can_apply: false,
+      },
+    }));
+    assert.equal(upCat?.server.totalPendingCount, undefined);
+    assert.equal(upCat?.server.pendingChanges, undefined);
+  });
 });

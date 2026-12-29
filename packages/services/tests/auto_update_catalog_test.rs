@@ -220,6 +220,47 @@ async fn source_checkout_detector_distinguishes_clean_commit_dirty_and_ui_only()
         .as_deref()
         .unwrap_or("")
         .contains("feat: next server commit"));
+    assert_eq!(snap_ahead.server.total_pending_count, Some(1));
+    assert_eq!(snap_ahead.server.pending_changes.len(), 1);
+    assert_eq!(
+        snap_ahead.server.pending_changes[0].summary,
+        "feat: next server commit"
+    );
+
+    // (5) Multi-commit delta (> 20 commits) caps pending_changes at 20 while keeping full count
+    //     and grouped area_counts across all 25 commits, and unknown running SHA degrades cleanly.
+    for i in 2..=25 {
+        let (rel, msg) = match i % 4 {
+            0 => ("packages/tasks/ui/index.ts", format!("tasks/ui: refine stage row {i}")),
+            1 => ("packages/store/src/lib.rs", format!("store: tighten index check {i}")),
+            2 => ("packages/flywheel/src/lib.rs", format!("flywheel: guard bridge {i}")),
+            _ => ("packages/workbench/ui/app.ts", format!("ui: polish toolbar {i}")),
+        };
+        write_file(&repo.join(rel), &format!("// commit {i}\n"));
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", &msg]);
+    }
+    let snap_many = det.probe_catalog_sync(1_700_000_005_000).unwrap();
+    assert_eq!(snap_many.server.total_pending_count, Some(25));
+    assert_eq!(snap_many.server.pending_changes.len(), 20);
+    assert_eq!(
+        snap_many.server.pending_changes[0].summary,
+        "store: tighten index check 25"
+    );
+    assert_eq!(snap_many.server.pending_changes[0].area, "Store");
+    let area_sum: u32 = snap_many.server.area_counts.iter().map(|a| a.count).sum();
+    assert_eq!(area_sum, 25);
+    assert!(snap_many.validate().is_ok());
+
+    let mut unknown_build = det.build_info.clone();
+    unknown_build.git_sha = Some("deadbeefdeadbeef".into());
+    let snap_unknown = SourceCheckoutDetector::new(repo.clone(), unknown_build)
+        .probe_catalog_sync(1_700_000_006_000)
+        .unwrap();
+    assert_eq!(snap_unknown.server.status, VersionUpdateState::UpdateAvailable);
+    assert!(snap_unknown.server.pending_changes.is_empty());
+    assert_eq!(snap_unknown.server.total_pending_count, None);
+    assert!(snap_unknown.server.area_counts.is_empty());
 }
 
 fn make_signed_manifest(
@@ -414,6 +455,7 @@ fn update_catalog_snapshot_is_deterministic_and_denies_unknown_fields() {
                 can_check: true,
                 can_apply: true,
                 disabled_reason: None,
+                ..Default::default()
             },
             packages: pkgs,
         };
@@ -590,4 +632,238 @@ fn detector_config_wires_and_validates_source_checkout_and_release_manifest() {
     )
     .unwrap();
     assert!(load_upgrade_config(Some(&bad_rm_cfg)).is_err());
+}
+
+#[test]
+fn pending_change_delta_normalizes_scrubs_classifies_and_projects_through_probe() {
+    use impromptu_services::auto_update::{
+        build_catalog_snapshot_from_probe, build_pending_change_delta,
+        candidate_metadata_from_status, classify_change_area, parse_git_change_log,
+        summarize_server_update, CatalogProbeInput, PendingChangeAreaCount, PendingUpdateChange,
+        UpdateCandidate, UpdateStatus, UpgradeConfig, MAX_PENDING_CHANGES,
+    };
+
+    // Path classification ignores generated dist/ when non-dist paths exist.
+    assert_eq!(
+        classify_change_area(
+            &["packages/tasks/ui/index.ts", "ui/dist/a.js", "ui/dist/b.js"],
+            "misc tweak"
+        ),
+        "Tasks"
+    );
+    assert_eq!(
+        classify_change_area(&["packages/swarm/ui/brief.ts"], "refresh card"),
+        "Brief"
+    );
+    assert_eq!(
+        classify_change_area(&["packages/cos/src/lib.rs"], "add guard"),
+        "CoS"
+    );
+    assert_eq!(
+        classify_change_area(&["mobile/ios/App.swift"], "bump icon"),
+        "Mobile"
+    );
+    assert_eq!(
+        classify_change_area(&["specs/overview.md", "README.md"], "document flow"),
+        "Docs"
+    );
+    assert_eq!(
+        classify_change_area(&[], "flywheel: forward scope policy"),
+        "Flywheel"
+    );
+    assert_eq!(
+        classify_change_area(&[], "impromptu(ui): tighten spacing"),
+        "UI"
+    );
+    assert_eq!(classify_change_area(&[], "completely opaque change"), "Other");
+
+    // 25 unique entries + 1 duplicate + 1 invalid path ID + secret/path scrubbing.
+    let mut raw = Vec::new();
+    for i in (1..=25).rev() {
+        let area = if i > 15 {
+            "UI"
+        } else if i > 8 {
+            "Store"
+        } else if i > 3 {
+            "Brief"
+        } else {
+            "Flywheel"
+        };
+        let summary = if i == 25 {
+            format!("ui: fix {}-1234567890abcdef in /opt/private/repo", "sk-test")
+        } else {
+            format!("change {i}")
+        };
+        raw.push(PendingUpdateChange {
+            id: format!("rev/{i}"),
+            summary,
+            area: area.into(),
+        });
+    }
+    raw.push(PendingUpdateChange {
+        id: "rev/25".into(),
+        summary: "duplicate ignored".into(),
+        area: "UI".into(),
+    });
+    raw.push(PendingUpdateChange {
+        id: "/etc/passwd".into(),
+        summary: "bad id dropped".into(),
+        area: "UI".into(),
+    });
+
+    let delta = build_pending_change_delta(raw, None);
+    assert_eq!(delta.pending_changes.len(), MAX_PENDING_CHANGES);
+    assert_eq!(delta.total_pending_count, Some(25));
+    assert_eq!(delta.pending_changes[0].id, "rev/25");
+    assert!(!delta.pending_changes[0].summary.contains("1234567890abcdef"));
+    assert!(!delta.pending_changes[0].summary.contains("/opt/private"));
+    assert_eq!(
+        delta.area_counts,
+        vec![
+            PendingChangeAreaCount { area: "UI".into(), count: 10 },
+            PendingChangeAreaCount { area: "Store".into(), count: 7 },
+            PendingChangeAreaCount { area: "Brief".into(), count: 5 },
+            PendingChangeAreaCount { area: "Flywheel".into(), count: 3 },
+        ]
+    );
+
+    // Zero count without entries collapses to None (never "0 changes").
+    let empty = build_pending_change_delta(Vec::new(), Some(0));
+    assert_eq!(empty.total_pending_count, None);
+    assert!(empty.area_counts.is_empty());
+
+    // UpdateStatus -> summarize_server_update & UpdateCandidate -> UpdateCatalogSnapshot.
+    let st = UpdateStatus {
+        available: true,
+        status: "available".into(),
+        current: Some("0.4.2".into()),
+        latest: Some("0.4.27".into()),
+        current_rev: Some("rev/0".into()),
+        available_rev: Some("rev/25".into()),
+        summary: Some("rev/25: latest".into()),
+        pending_changes: delta.pending_changes.clone(),
+        total_pending_count: delta.total_pending_count,
+        area_counts: delta.area_counts.clone(),
+        channel: "head".into(),
+        can_apply: true,
+        ..Default::default()
+    };
+    let projected = summarize_server_update(&st, true);
+    assert_eq!(projected.current_rev.as_deref(), Some("rev/0"));
+    assert_eq!(projected.available_rev.as_deref(), Some("rev/25"));
+    assert_eq!(projected.total_pending_count, Some(25));
+    assert_eq!(projected.pending_changes.len(), 20);
+    assert_eq!(projected.area_counts, delta.area_counts);
+
+    let mut up_to_date = st.clone();
+    up_to_date.available = false;
+    up_to_date.status = "up_to_date".into();
+    let cleared = summarize_server_update(&up_to_date, true);
+    assert!(cleared.pending_changes.is_empty());
+    assert_eq!(cleared.total_pending_count, None);
+    assert!(cleared.area_counts.is_empty());
+
+    let cand = UpdateCandidate {
+        source: "head".into(),
+        current_rev: st.current.clone(),
+        target_rev: "0.4.27".into(),
+        summary: st.summary.clone(),
+        metadata: candidate_metadata_from_status(&st),
+    };
+    let cfg = UpgradeConfig { enabled: true, ..Default::default() };
+    let mut snap = build_catalog_snapshot_from_probe(
+        &cfg,
+        CatalogProbeInput {
+            detector_channel: Some("head"),
+            probed: true,
+            candidate: Some(&cand),
+            build_info: BuildInfo::current(1, None),
+            packages: Vec::new(),
+            checked_at_ms: 1_700_000_000_000,
+            read_only: false,
+        },
+    );
+    assert_eq!(snap.server.current_version.as_deref(), Some("0.4.2"));
+    assert_eq!(snap.server.available_version.as_deref(), Some("0.4.27"));
+    assert_eq!(snap.server.current_rev.as_deref(), Some("rev/0"));
+    assert_eq!(snap.server.available_rev.as_deref(), Some("rev/25"));
+    assert_eq!(snap.server.total_pending_count, Some(25));
+    assert_eq!(snap.server.pending_changes.len(), 20);
+    assert_eq!(snap.server.area_counts, delta.area_counts);
+    assert!(snap.validate().is_ok());
+
+    // deny_unknown_fields and validation bounds on nested delta structs.
+    let mut wire = serde_json::to_value(&snap).unwrap();
+    wire["server"]["pending_changes"][0]["extra"] = json!(1);
+    assert!(serde_json::from_value::<UpdateCatalogSnapshot>(wire).is_err());
+
+    snap.server.total_pending_count = Some(5);
+    assert!(snap.validate().is_err());
+    snap.server.status = VersionUpdateState::UpToDate;
+    snap.normalize();
+    assert!(snap.server.pending_changes.is_empty());
+    assert_eq!(snap.server.total_pending_count, None);
+
+    // Git log parser handles record/unit separators and empty-file commits.
+    let parsed_git = parse_git_change_log(
+        "\x1eabc1234\x1fPolish header\n\nui/components/button.ts\n\x1edef5678\x1fstore: empty commit\n",
+    );
+    assert_eq!(parsed_git.len(), 2);
+    assert_eq!(parsed_git[0].id, "abc1234");
+    assert_eq!(parsed_git[0].area, "UI");
+    assert_eq!(parsed_git[1].id, "def5678");
+    assert_eq!(parsed_git[1].area, "Store");
+}
+
+#[tokio::test]
+async fn command_detector_forwards_normalized_pending_delta_metadata() {
+    use impromptu_services::auto_update::{
+        build_catalog_snapshot_from_probe, CatalogProbeInput, CommandDetector, UpgradeConfig,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("check.sh");
+    let secret = format!("{}-9999999999abcdef", "sk-test");
+    let payload = json!({
+        "available": true,
+        "current": "0.5.0",
+        "latest": "0.5.3",
+        "current_rev": "rev/100",
+        "available_rev": "rev/103",
+        "summary": "rev/103: latest",
+        "channel": "head",
+        "total_pending_count": 3,
+        "pending_changes": [
+            { "id": "rev/103", "summary": format!("ui: hide {secret}"), "area": "UI" },
+            { "id": "rev/102", "summary": "store: compact log", "area": "Store" },
+            { "id": "rev/101", "summary": "brief: tighten row", "area": "Brief" }
+        ]
+    });
+    fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{payload}'\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let det = CommandDetector { argv: vec![script.display().to_string()] };
+    let cand = det.probe().await.unwrap().expect("candidate");
+    let cfg = UpgradeConfig { enabled: true, ..Default::default() };
+    let snap = build_catalog_snapshot_from_probe(
+        &cfg,
+        CatalogProbeInput {
+            detector_channel: Some("head"),
+            probed: true,
+            candidate: Some(&cand),
+            build_info: BuildInfo::current(1, None),
+            packages: Vec::new(),
+            checked_at_ms: 1_700_000_000_000,
+            read_only: false,
+        },
+    );
+    assert_eq!(snap.server.current_rev.as_deref(), Some("rev/100"));
+    assert_eq!(snap.server.available_rev.as_deref(), Some("rev/103"));
+    assert_eq!(snap.server.total_pending_count, Some(3));
+    assert_eq!(snap.server.pending_changes.len(), 3);
+    assert!(!snap.server.pending_changes[0].summary.contains("9999999999abcdef"));
+    assert_eq!(snap.server.area_counts.len(), 3);
 }

@@ -273,6 +273,27 @@ describe('ui/core/format.ts', () => {
       /^Sun,\s*Nov\s+1$/,
     );
 
+    // Local-tz fast path (`tz: undefined` and `tz: 'local'`): construct in local time so assertions hold under any host TZ.
+    const localNow = new Date(2026, 11, 29, 12, 0, 0).getTime();
+    const localSameDay = new Date(2026, 11, 29, 0, 0, 1).getTime();
+    const localPriorDay = new Date(2026, 11, 28, 23, 59, 59).getTime();
+    const localJan1Now = new Date(2026, 0, 1, 0, 0, 1).getTime();
+    const localPriorYear = new Date(2025, 11, 31, 23, 59, 59).getTime();
+    for (const tzOpt of [undefined, 'local'] as const) {
+      const base = tzOpt === undefined ? { locale: 'en-US' } : { locale: 'en-US', tz: tzOpt };
+      assert.equal(
+        formatDate(localSameDay, { ...base, style: 'message', now: localNow }),
+        formatDate(localSameDay, { ...base, style: 'time' }),
+      );
+      const localYest = formatDate(localPriorDay, { ...base, style: 'message', now: localNow });
+      assert.match(localYest, /^Mon,\s*Dec\s+28$/);
+      assert.ok(!localYest.includes('2026'), `local same-year prior-day stamp omits year: ${localYest}`);
+      assert.match(
+        formatDate(localPriorYear, { ...base, style: 'message', now: localJan1Now }),
+        /^Wed,\s*Dec\s+31,\s*2025$/,
+      );
+    }
+
     // Multi-locale output (en-GB, ja-JP, ar-EG), invalid tz fallback, and invalid/out-of-range inputs.
     const yestSample = Date.UTC(2026, 11, 28, 14, 43, 0);
     assert.match(

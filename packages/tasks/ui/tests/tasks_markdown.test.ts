@@ -737,44 +737,9 @@ describe('packages/tasks/ui markdown rendering & uniform typography contract', (
     });
     await board.refresh();
 
-    // Attention card in Pipeline Needs You strip: parent crumb, title (mention + link -> span[role=button]), prompt, options.
-    const nySec = host.querySelector('[data-part="needs-you"]')!;
-    assert.ok(nySec, 'Needs You strip mounted above Pipeline');
-    const attnCard = nySec.querySelector('[data-task-id="t-child"]')!;
-    assert.equal(attnCard.querySelector('.imp-tasks-card-parent')?.querySelector('code')?.textContent, 'core/api');
-    const titleCtl = attnCard.querySelector('.imp-tasks-card-title-btn')!;
-    assert.equal(titleCtl.tagName, 'SPAN');
-    assert.equal(titleCtl.getAttribute('role'), 'button');
-    assert.equal(titleCtl.querySelector('code')?.textContent, 'rpc.rs');
-    assert.equal(titleCtl.textContent.includes('`'), false);
-
-    const cardHits: string[] = [];
-    attnCard.addEventListener('click', () => cardHits.push('click'));
-    attnCard.addEventListener('pointerdown', () => cardHits.push('pointerdown'));
-    const titleAnchors = titleCtl.querySelectorAll('a');
-    assert.deepEqual(titleAnchors.map((a) => a.getAttribute('href')), [
-      '/?view=agents&agent=lead-f-12ab',
-      'https://example.com/spec',
-    ]);
-    titleAnchors[0]!.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, cancelable: true }));
-    titleAnchors[0]!.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true, button: 0 }));
-    titleAnchors[1]!.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true, button: 0 }));
-    assert.deepEqual(cardHits, [], 'link and @mention clicks must not bubble to card/title');
-    assert.deepEqual(navs, [{ view: 'agents', agent: 'lead-f-12ab', human: '', focus: '' }]);
-
-    const promptMd = attnCard.querySelector('.imp-tasks-card-prompt')!.querySelector('.imp-tasks-md')!;
-    assert.equal(promptMd.querySelectorAll('li').length, 2);
-    assert.equal(promptMd.querySelector('code')?.textContent, 'auth.rs');
-    assert.equal(promptMd.querySelector('a')?.getAttribute('href'), '/?view=agents&human=alice');
-
-    const optBtn = attnCard.querySelector('.imp-tasks-options-row')!.querySelector('imp-button')!;
-    assert.equal(optBtn.querySelector('.imp-tasks-btn-label')?.querySelector('code')?.textContent, 'auth.rs');
-    assert.equal(optBtn.querySelectorAll('a').length, 0);
-
-    // Proposal card title + member button.
-    const propCard = host.querySelector('[data-proposal-id="p-1"]')!;
-    assert.equal(propCard.querySelector('.imp-tasks-proposal-title')?.querySelector('code')?.textContent, 'tasks');
-    assert.equal(propCard.querySelector('.imp-tasks-chip-row')?.querySelector('code')?.textContent, 'auth.rs');
+    // Pipeline tab renders purely the pipeline (no Needs You / proposal strip above it).
+    assert.equal(host.querySelector('[data-part="needs-you"]'), null, 'Needs You strip omitted from Pipeline');
+    assert.equal(host.querySelector('[data-proposal-id="p-1"]'), null, 'proposal card omitted from Pipeline');
 
     // Pipeline tab: item row inline markdown (plain button, zero nested <a>) & SSE stability.
     const depRow = host.querySelector('[data-pipeline-item="t-dep"]')!;
@@ -791,25 +756,19 @@ describe('packages/tasks/ui markdown rendering & uniform typography contract', (
       scrollEl.scrollTop = 0;
     };
     scrollEl.scrollTop = 240;
-    const secBefore = host.querySelector('[data-part="needs-you"]')!;
-    const subAnchorBefore = attnCard.querySelector('.imp-tasks-card-prompt')!.querySelector('a')!;
+    const pipeRootBefore = host.querySelector('.tp-root')!;
     await board.refresh();
-    assert.equal(host.querySelector('[data-part="needs-you"]'), secBefore, 'unchanged SSE keeps Needs You section DOM');
+    assert.equal(host.querySelector('.tp-root'), pipeRootBefore, 'unchanged SSE keeps pipeline root DOM');
     assert.equal(host.querySelector('[data-pipeline-item="t-dep"]'), depRow, 'unchanged SSE keeps pipeline row DOM');
     activeForm = 'Reviewing with @pm-01a29bbc (2/2)';
     await board.refresh();
-    assert.equal(host.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-child"]'), attnCard, 'text-only SSE keeps Needs You card DOM');
-    assert.equal(attnCard.querySelector('.imp-tasks-card-prompt')!.querySelector('a'), subAnchorBefore, 'keeps @mention <a>');
+    assert.equal(host.querySelector('[data-part="needs-you"]'), null, 'SSE refresh keeps Needs You strip absent');
     assert.equal(host.querySelector('[data-pipeline-item="t-dep"]'), depRow, 'text-only SSE keeps pipeline row DOM');
     assert.equal(scrollEl.scrollTop, 240, 'preserves board scrollTop on same-view refresh');
 
-    // Filtered Pipeline view: Needs You ancestor trail + prereq chip (no nested <a>) & filtered .tp-item-row (no nested <a>).
+    // Filtered Pipeline view: filtered .tp-item-row (no nested <a>), still no Needs You strip.
     paramsSig.value = { tab: 'pipeline', scope: 'area:ui', q: 'Split' };
-    const filteredCard = host.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-child"]')!;
-    assert.equal(filteredCard.querySelector('.imp-tasks-card-parent')?.querySelector('code')?.textContent, 'core/api');
-    const depChip = filteredCard.querySelector('.imp-tasks-dep-chip')!;
-    assert.equal(depChip.querySelector('code')?.textContent, 'auth.rs');
-    assert.equal(depChip.querySelectorAll('a').length, 0);
+    assert.equal(host.querySelector('[data-part="needs-you"]'), null, 'filtered Pipeline omits Needs You strip');
     const filteredPipeRow = host.querySelector('[data-pipeline-item="t-child"]')!;
     assert.equal(filteredPipeRow.querySelector('.tp-item-title')?.querySelector('code')?.textContent, 'rpc.rs');
     assert.equal(filteredPipeRow.querySelectorAll('a').length, 0, 'zero nested <a> inside filtered .tp-item-row');
@@ -1020,7 +979,7 @@ describe('packages/tasks/ui markdown rendering & uniform typography contract', (
     assert.match(css, /@scope\s*\(\.imp-tasks-md\)\s+to\s+\(\[data-embed\]\)/);
     assert.match(css, /code\s*\{[^}]*padding-block:\s*0;[^}]*padding-inline:\s*var\(--imp-space-0h\);[^}]*border:\s*0;[^}]*font-size:\s*1em;[^}]*line-height:\s*1;/s);
     assert.match(css, /:is\(h1, h2, h3, h4, h5, h6\)\s*\{[^}]*font-size:\s*1em;[^}]*line-height:\s*inherit;[^}]*padding-block-end:\s*0;[^}]*border-block-end:\s*0;/s);
-    assert.match(css, /\.imp-tasks-card-title-btn,\s*\.imp-tasks-link-btn,\s*\.imp-tasks-crumb-btn\s*\{[^}]*display:\s*inline;[^}]*min-block-size:\s*0;/s);
+    assert.match(css, /\.imp-tasks-link-btn,\s*\.imp-tasks-crumb-btn\s*\{[^}]*display:\s*inline;[^}]*min-block-size:\s*0;/s);
     assert.match(css, /:scope\s*>\s*:where\(\[data-md-block\]\)\s*\+\s*:where\(\[data-md-block\]\)\s*\{[^}]*margin-block-start:\s*var\(--imp-space-2\);/s);
     assert.match(css, /:scope\s*>\s*:where\(\[data-md-block\]\)\s*\+\s*:is\(h1, h2, h3, h4, h5, h6\)\s*\{[^}]*margin-block-start:\s*var\(--imp-space-3\);/s);
     assert.match(css, /:scope\s*>\s*:is\(h1, h2, h3, h4, h5, h6\)\s*\+\s*:where\(\[data-md-block\]\)\s*\{[^}]*margin-block-start:\s*var\(--imp-space-1\);/s);

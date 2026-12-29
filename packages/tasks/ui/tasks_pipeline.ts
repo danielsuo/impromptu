@@ -33,8 +33,6 @@ import {
   ACTION_TASK_CREATE,
   ACTION_TASK_DECIDE,
   ACTION_TASK_UPDATE,
-  ATTENTION_BUCKET_META,
-  ATTENTION_REASONS,
   TASK_SEARCH_TAGS,
   TaskApiError,
   type TasksCacheScope,
@@ -43,18 +41,13 @@ import {
   type TasksOutboxState,
   type TasksSummarySnapshot,
   applyTasksOutboxOverlay,
-  buildTaskSearchItems,
-  buildTasksListUrl,
   buildTasksPipelineUrl,
   buildTasksSummaryUrl,
   collectTaskSearchTags,
-  createBadgeEl,
   createCommitBadgeEl,
   createSkeletonGate,
   ensureTasksComponents,
   fillSkeletonSlot,
-  filterNeedsYou,
-  formatTaskCompactDuration,
   getTasksCacheEpoch,
   getTasksPage,
   isTaskNetworkError,
@@ -66,7 +59,6 @@ import {
   parseStageCounts,
   parseTaskFilterTokens,
   parseTaskRow,
-  parseTasksListResponse,
   parseTasksSummaryPayload,
   parseWorkHoldCounts,
   peekTasksOutbox,
@@ -85,14 +77,12 @@ import {
 import {
   type ExternalHold,
   type NeedsYouBuckets,
-  type NeedsYouEntry,
   PIPELINE_STAGE_IDS,
   PIPELINE_WINDOWS,
   type StageCounts,
   TASKS_PIPELINE_CONTROL_PATH,
   type TaskRow,
   type TasksDegradedStore,
-  type TasksListResponse,
   type TasksPipelineStageId,
   type TasksPipelineWindow,
   type WorkHoldCounts,
@@ -472,14 +462,12 @@ export interface TasksPipelineMountOptions {
   readonly isMobile: () => boolean;
   readonly isActive: () => boolean;
   readonly getViewer?: () => string | undefined;
-  readonly getNeedsYou?: () => NeedsYouBuckets | null;
   readonly getOptimisticTasks?: () => readonly PipelineOptimisticTask[];
   readonly getOptimisticInput?: () => PipelineOptimisticInput;
   readonly getSummary?: () => TasksSummarySnapshot | null;
   readonly hasHostSummary?: () => boolean;
   readonly ensureHostSummary?: () => Promise<TasksSummarySnapshot | null> | null;
   readonly onSummary?: (summary: TasksSummarySnapshot) => boolean;
-  readonly onNeedsYouData?: (parsed: TasksListResponse | null) => void;
   readonly getStateSpaces?: () => readonly unknown[] | null | undefined;
   readonly onDegradedStores?: (
     degraded: readonly TasksDegradedStore[],
@@ -487,8 +475,6 @@ export interface TasksPipelineMountOptions {
   ) => void;
   readonly onClearFilters?: () => void;
   readonly onRevealTask?: (taskId: string) => HTMLElement | null;
-  readonly onRevealProposal?: (proposalId: string) => HTMLElement | null;
-  readonly onRevealPeer?: (navKey: string) => HTMLElement | null;
   readonly onNavigatePatch: (patch: Record<string, string>, replace?: boolean) => void;
   readonly onNavigateUrl: (url: string) => void;
   readonly onOpenTask: (taskId: string, navKey?: string, storeId?: string) => void;
@@ -497,21 +483,10 @@ export interface TasksPipelineMountOptions {
   readonly directStore?: boolean | TasksDirectStoreConfig | undefined;
 }
 
-export interface PipelineNeedsYouRenderInput {
-  readonly ny: NeedsYouBuckets;
-  readonly viewer: string | undefined;
-  readonly deferMs: number;
-  readonly renderEntry: (entry: NeedsYouEntry, viewer: string | undefined) => HTMLElement;
-  readonly anchorCollapse: (el: HTMLElement) => void;
-  readonly onToggle: () => void;
-}
-
 export interface TasksPipelineController {
   readonly root: HTMLElement;
   syncRoute(next: PipelineRouteInput, opts?: { readonly reload?: boolean }): void;
-  renderNeedsYou(input: PipelineNeedsYouRenderInput): HTMLElement | null;
   syncOverlay(): void;
-  syncNeedsYou(force?: boolean): void;
   refresh(opts?: { readonly force?: boolean; readonly bypassEtag?: boolean }): Promise<void>;
   resetForScopeChange(): void;
   stepEscape(): boolean;
@@ -2554,14 +2529,14 @@ export function projectPipelineItems(
       if (ft.needsYou) {
         const isNy = hasNyBuckets
           ? nyMap.has(it.id)
-          : (it.status === 'needs_decision' || it.status === 'blocked' || it.dispatch_parked);
+          : (it.status === 'needs_decision' || it.block_category === 'awaiting_decision' || it.status === 'blocked' || it.dispatch_parked);
         if (!isNy) continue;
       }
       if (ft.reasons.length > 0) {
         const reasonMatch = hasNyBuckets
           ? Boolean(nyEntry && ft.reasons.includes(nyEntry.reason as typeof ft.reasons[number]))
           : ft.reasons.some((r) =>
-              (r === 'decision' && it.status === 'needs_decision') ||
+              (r === 'decision' && (it.status === 'needs_decision' || it.block_category === 'awaiting_decision')) ||
               (r === 'review' && isInReviewItem(it)) ||
               (r === 'stalled' && (it.status === 'blocked' || it.dispatch_parked)),
             );
@@ -2952,22 +2927,8 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
   let reqSeq = 0;
   let inFlightKey = '';
   let inFlightPromise: Promise<void> | null = null;
-  let nyAc: AbortController | null = null;
-  let nyInFlight: Promise<void> | null = null;
-  let nyLoaded = false;
   let sumEtag: string | null = null;
   let sumRaw: JsonValue | undefined;
-  let peerTriageExpanded: boolean | null = null;
-  let lastForcePeerTriage = false;
-  let visibleNyTaskIds = new Set<string>();
-  let nySecEl: HTMLElement | null = null;
-  const nyBucketEls = new Map<string, HTMLElement>();
-  const nyHeadEls = new Map<string, HTMLElement>();
-  let nyTriageHintEl: HTMLElement | null = null;
-  let nyPeerToggleEl: HTMLButtonElement | null = null;
-  let nyPeerAnchorCb: ((el: HTMLElement) => void) | null = null;
-  let nyPeerToggleCb: (() => void) | null = null;
-  let nyPeerCurOpen = false;
   let busyKey: string | null = null;
   let armedKey: string | null = null;
   let itemsLimit = ITEMS_PAGE_SIZE;
@@ -3307,63 +3268,6 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     };
   };
   const getViewData = (): TasksPipelineData | null => resolveViewState().data;
-  const shouldFetchNeedsYou = (s: TasksSummarySnapshot | null): boolean => {
-    const ft = parseTaskFilterTokens(route.filter);
-    if (ft.needsYou || ft.reasons.length > 0) return true;
-    if (route.scope.trim().toLowerCase() === 'waiting:me') return true;
-    if (/(?:^|\s)#?(?:waiting(?::|$|\s)|needs_you\b|attention\b|reason:)/i.test(route.q)) return true;
-    const ny = opts.getNeedsYou?.();
-    if (ny && ny.total > 0) return true;
-    if (s) {
-      if ((s.needsYouCounts?.total ?? 0) > 0) return true;
-      if ((s.pendingToolAccessCount ?? 0) > 0 || (s.proposalCount ?? 0) > 0 || (s.attentionCount ?? 0) > 0 || (s.needsDecisionCount ?? 0) > 0) return true;
-      if (s.needsYouCounts === null && (s.preset === 'needs_decision' || s.preset === 'attention' || s.preset === 'needs_you') && (s.count ?? 0) > 0) return true;
-    }
-    return false;
-  };
-  const fetchNeedsYou = (scope: TasksCacheScope, cache: TasksOfflineCacheLike | null, bypassEtag = false): Promise<void> => {
-    if (!opts.onNeedsYouData || sig.aborted || !active || opts.isOffline() || opts.isAuthRequired?.()) {
-      return Promise.resolve();
-    }
-    if (nyInFlight && !bypassEtag) return nyInFlight;
-    nyAc?.abort();
-    const myAc = new AbortController();
-    nyAc = myAc;
-    const callSig = AbortSignal.any([sig, myAc.signal]);
-    const startedEpoch = getTasksCacheEpoch(client);
-    const effStore = (route.store ?? '').trim() || scope.storeId;
-    const run = (async (): Promise<void> => {
-      try {
-        const url = buildTasksListUrl({
-          view: 'needs_you',
-          includeProposals: true,
-          limit: 100,
-          ...(effStore && effStore !== 'default' ? { storeId: effStore } : {}),
-        });
-        const res = await singleFlightTasksGet(client, url, {
-          scope,
-          cache,
-          signal: callSig,
-          ...(bypassEtag ? { bypassEtag: true, bypassInFlight: true } : {}),
-          ...(opts.directStore !== undefined ? { directStore: opts.directStore } : {}),
-        });
-        if (callSig.aborted || !active || getTasksCacheEpoch(client) !== startedEpoch) return;
-        const parsed = parseTasksListResponse(res.raw);
-        if (!parsed) return;
-        nyLoaded = true;
-        opts.onNeedsYouData?.(parsed);
-      } catch {
-        // Non-fatal: Pipeline stages/items stay usable even if Needs You fetch fails.
-      } finally {
-        if (nyAc === myAc) {
-          nyAc = null;
-          nyInFlight = null;
-        }
-      }
-    })();
-    nyInFlight = run;
-    return run;
-  };
   const fetchSummaryIfNeeded = (
     scope: TasksCacheScope,
     cache: TasksOfflineCacheLike | null,
@@ -4414,7 +4318,6 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     if (showLeaf && d.stage_counts) renderLeafCountsSummary(leafStrip, formatLeafCountsSummary(d.stage_counts, d.hold_counts));
 
     // Band 2: Pipeline Items (1:1 phase tabs driven solely by route.stage)
-    const activeNy = opts.getNeedsYou?.() ?? null;
     const viewer = opts.getViewer?.();
     const itemsProj = projectPipelineItems(d, {
       stage: route.stage,
@@ -4423,7 +4326,6 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       ...(route.status ? { status: route.status } : {}),
       ...(route.filter ? { filter: route.filter } : {}),
       stages,
-      needsYou: activeNy,
       ...(viewer ? { viewer } : {}),
     });
     setTxt(itemsHeading, itemsProj.heading);
@@ -4448,7 +4350,6 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       }
     }
 
-    const visibleNyIds = visibleNyTaskIds;
     const bucketRows = itemsProj.rows;
     const shown = bucketRows.slice(0, itemsLimit);
     const rowEls: HTMLButtonElement[] = [];
@@ -4491,7 +4392,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
         ref = createdRef;
         itemDomCache.set(cacheKey, ref);
       }
-      const needPipeKey = Boolean(multiSpaceActive || it.storeId || visibleNyIds?.has(it.id));
+      const needPipeKey = Boolean(multiSpaceActive || it.storeId);
       const navKey = needPipeKey
         ? (it.storeId ? `pipe:${it.storeId}:${it.id}` : `pipe:${it.id}`)
         : `task:${it.id}`;
@@ -4668,20 +4569,10 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
 
     const stale = () => sig.aborted || myAc.signal.aborted || mySeq !== reqSeq || getTasksCacheEpoch(client) !== epochAtStart;
     const summaryPromise = fetchSummaryIfNeeded(scope, cache, Boolean(loadOpts.bypassEtag));
-    const eagerNy = shouldFetchNeedsYou(opts.getSummary?.() ?? null);
-    const eagerNyPromise = eagerNy ? fetchNeedsYou(scope, cache, Boolean(loadOpts.bypassEtag)) : Promise.resolve();
-    const reconcileSummaryAndNy = async (): Promise<void> => {
-      const [sumSnap] = await Promise.all([summaryPromise, eagerNyPromise]);
+    const reconcileSummary = async (): Promise<void> => {
+      const sumSnap = await summaryPromise;
       if (stale()) return;
-      if (sumSnap !== null && opts.onSummary?.(sumSnap)) return;
-      const effSum = opts.getSummary?.() ?? sumSnap;
-      const wantNy = shouldFetchNeedsYou(effSum);
-      if (wantNy && !eagerNy) {
-        await fetchNeedsYou(scope, cache, Boolean(loadOpts.bypassEtag));
-      } else if (!wantNy && nyLoaded && effSum !== null) {
-        nyLoaded = false;
-        opts.onNeedsYouData?.(null);
-      }
+      if (sumSnap !== null) opts.onSummary?.(sumSnap);
     };
     const run = (async (): Promise<void> => {
     try {
@@ -4756,7 +4647,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
           }
           render();
           opts.onSearchInvalidate?.();
-          await reconcileSummaryAndNy();
+          await reconcileSummary();
           return;
         }
         multiSpaceActive = false;
@@ -4805,7 +4696,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       errorMsg = null;
       render();
       opts.onSearchInvalidate?.();
-      await reconcileSummaryAndNy();
+      await reconcileSummary();
       stopWarm();
       if (baseData?.warming && active) {
         warmTimer = setTimeout(() => {
@@ -4850,7 +4741,6 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     if (hit) return hit;
     const d = getViewData();
     if (!d) return null;
-    const activeNy = opts.getNeedsYou?.() ?? null;
     const viewer = opts.getViewer?.();
     const stages = buildPipelineStages(d);
     let proj = projectPipelineItems(d, {
@@ -4860,7 +4750,6 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       ...(route.status ? { status: route.status } : {}),
       ...(route.filter ? { filter: route.filter } : {}),
       stages,
-      needsYou: activeNy,
       ...(viewer ? { viewer } : {}),
     });
     let idx = proj.rows.findIndex((r) => r.id === taskId);
@@ -4872,7 +4761,6 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
         ...(route.status ? { status: route.status } : {}),
         ...(route.filter ? { filter: route.filter } : {}),
         stages,
-        needsYou: activeNy,
         ...(viewer ? { viewer } : {}),
       });
       const allIdx = allProj.rows.findIndex((r) => r.id === taskId);
@@ -4925,136 +4813,16 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
         render();
       }
     },
-    renderNeedsYou(input) {
-      visibleNyTaskIds = new Set();
-      if (input.ny.total === 0) return null;
-      const nyFilter = {
-        scope: isClientOnlyPipelineScope(route.scope) ? route.scope : '',
-        status: route.status ?? '',
-        filter: route.filter ?? '',
-        q: route.q,
-      };
-      const filtered = filterNeedsYou(input.ny, nyFilter, input.viewer);
-      if (filtered.total === 0) return null;
-      const ft = parseTaskFilterTokens(route.filter);
-      const forcePeer = ft.needsYou || ft.reasons.includes('triage') || /(?:^|\s)#?reason:triage(?:\s|$)/i.test(route.q);
-      if (forcePeer !== lastForcePeerTriage) {
-        lastForcePeerTriage = forcePeer;
-        peerTriageExpanded = null;
-      }
-      const peerOpen = peerTriageExpanded ?? forcePeer;
-      nyPeerCurOpen = peerOpen;
-      nyPeerAnchorCb = input.anchorCollapse;
-      nyPeerToggleCb = input.onToggle;
-      const getTriageHint = (): HTMLElement => {
-        if (!nyTriageHintEl) {
-          nyTriageHintEl = mkEl(doc, 'p', 'imp-tasks-bucket-hint', undefined, 'triage-hint');
-        }
-        setTxt(nyTriageHintEl, `Proposed items awaiting your call. Accept creates a task \u00b7 Reject closes \u00b7 Defer snoozes ${formatTaskCompactDuration(input.deferMs)}.`);
-        return nyTriageHintEl;
-      };
-      if (!nySecEl) {
-        nySecEl = mkEl(doc, 'section', 'imp-tasks-section imp-tasks-needs-you', undefined, 'needs-you');
-        nySecEl.setAttribute('aria-label', 'Needs You');
-      }
-      const nyKids: HTMLElement[] = [];
-      for (const r of ATTENTION_REASONS) {
-        const items = filtered[r];
-        if (items.length === 0) continue;
-        const bm = ATTENTION_BUCKET_META[r];
-        let bucket = nyBucketEls.get(r);
-        if (!bucket) {
-          bucket = mkEl(doc, 'div', 'imp-tasks-bucket');
-          bucket.dataset['bucket'] = r;
-          bucket.dataset['impStickySection'] = '1';
-          nyBucketEls.set(r, bucket);
-        }
-        const peerItems = r === 'triage' ? items.filter((e) => e.kind === 'triage') : [];
-        const mainItems = peerItems.length > 0 ? items.filter((e) => e.kind !== 'triage') : items;
-        const bKids: HTMLElement[] = [];
-        if (mainItems.length > 0) {
-          let head = nyHeadEls.get(r);
-          if (!head) {
-            head = mkEl(doc, 'div', 'imp-tasks-bucket-head imp-section-sticky-head');
-            head.dataset['impStickyHead'] = '1';
-            head.append(mkEl(doc, 'h3', 'imp-tasks-section-label', bm.label), createBadgeEl(doc, String(mainItems.length), bm.tone));
-            if (r === 'stalled') head.append(mkEl(doc, 'span', 'imp-tasks-stage-note', '\u00b7 Action needed'));
-            nyHeadEls.set(r, head);
-          }
-          if (head.children[1]) setTxt(head.children[1], String(mainItems.length));
-          bKids.push(head);
-          for (const entry of mainItems) {
-            if (entry.kind === 'task') visibleNyTaskIds.add(entry.task.id);
-            bKids.push(input.renderEntry(entry, input.viewer));
-          }
-        }
-        if (peerItems.length > 0) {
-          if (!nyPeerToggleEl) {
-            const b = mkEl(doc, 'button', 'imp-tasks-stage-toggle imp-section-sticky-head', undefined, 'peer-triage-toggle');
-            b.dataset['navKey'] = 'pill:peer-triage';
-            b.dataset['impStickyHead'] = '1';
-            b.tabIndex = 0;
-            const chev = mkEl(doc, 'span', 'imp-tasks-chev', '\u25b8');
-            chev.setAttribute('aria-hidden', 'true');
-            b.append(
-              chev,
-              mkEl(doc, 'span', 'imp-tasks-section-label', 'Triage'),
-              createBadgeEl(doc, String(peerItems.length), 'warn', 'soft'),
-              mkEl(doc, 'span', 'imp-tasks-stage-note', '\u00b7 Proposed items'),
-            );
-            b.addEventListener('click', () => {
-              if (nyPeerCurOpen) nyPeerAnchorCb?.(b);
-              peerTriageExpanded = !nyPeerCurOpen;
-              nyPeerToggleCb?.();
-            }, lo);
-            nyPeerToggleEl = b;
-          }
-          setAttr(nyPeerToggleEl, 'aria-expanded', String(peerOpen));
-          if (nyPeerToggleEl.children[0]) setTxt(nyPeerToggleEl.children[0], peerOpen ? '\u25be' : '\u25b8');
-          if (nyPeerToggleEl.children[2]) setTxt(nyPeerToggleEl.children[2], String(peerItems.length));
-          bKids.push(nyPeerToggleEl);
-          if (peerOpen) {
-            bKids.push(getTriageHint());
-            for (const entry of peerItems) {
-              bKids.push(input.renderEntry(entry, input.viewer));
-            }
-          }
-        }
-        syncKids(bucket, bKids);
-        nyKids.push(bucket);
-      }
-      if (nyKids.length === 0) return null;
-      syncKids(nySecEl, nyKids);
-      return nySecEl;
-    },
     syncOverlay() {
       if (!active) return;
       render();
       opts.onSearchInvalidate?.();
-    },
-    syncNeedsYou(force) {
-      if (!active) return;
-      const s = opts.getSummary?.() ?? null;
-      const want = shouldFetchNeedsYou(s);
-      if (want && (force || !nyLoaded)) {
-        void fetchNeedsYou(opts.getScope(), opts.getOfflineCache());
-      } else if (!want && force && nyLoaded && s !== null) {
-        nyLoaded = false;
-        opts.onNeedsYouData?.(null);
-      }
     },
     async refresh(refOpts) {
       await loadPipeline({ force: refOpts?.force ?? true, ...(refOpts?.bypassEtag ? { bypassEtag: true } : {}) });
     },
     resetForScopeChange() {
       cancelReq();
-      nyAc?.abort();
-      nyAc = null;
-      nyInFlight = null;
-      nyLoaded = false;
-      peerTriageExpanded = null;
-      lastForcePeerTriage = false;
-      visibleNyTaskIds = new Set();
       sumEtag = null;
       sumRaw = undefined;
       reqSeq += 1;
@@ -5142,9 +4910,8 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     getSearchTags: () => PIPELINE_SEARCH_TAGS,
     getSearchItems(query) {
       const d = getViewData();
-      const activeNy = opts.getNeedsYou?.() ?? null;
+      if (!d) return [];
       const viewer = opts.getViewer?.();
-      if (!d && (!activeNy || activeNy.total === 0)) return [];
       const toks = tokenize(query);
       const matches = (hay: string, tags: readonly string[]): boolean => {
         if (toks.length === 0) return true;
@@ -5207,85 +4974,35 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
         }
       }
 
-      const nyMap = collectNeedsYouTaskMap(activeNy);
       const seenTaskIds = new Set<string>();
       const resolveTaskTarget = (tid: string): HTMLElement | null =>
         opts.onRevealTask ? opts.onRevealTask(tid) : revealTaskRowLocal(tid);
 
-      if (d) {
-        const inBatchIds = extractSubmitPrepTaskIds(d.lane_health.submit_lane);
-        let taskCount = 0;
-        for (const it of d.items) {
-          if (taskCount >= MAX_PIPELINE_SEARCH_ITEMS) break;
-          if (seenTaskIds.has(it.id)) continue;
-          const phase = resolvePipelineItemPhase(it.stage);
-          const inBatch = inBatchIds.has(it.id);
-          const badgeLbl = formatPipelineItemSearchLabel(it, inBatch);
-          const phaseLbl = describePipelineItemBadge(it, { activeTab: phase, inBatch }).label;
-          const itemTags = ['item', ...collectPipelineItemSearchTags(it, nyMap.get(it.id), viewer)];
-          const hay = `${it.id} ${it.title} ${phase} ${it.stage} ${it.stage_label} ${badgeLbl} ${phaseLbl} ${it.status} ${it.owner ?? ''} ${it.change_ref ?? ''} ${itemTags.join(' ')}`;
-          if (!matches(hay, itemTags)) continue;
-          seenTaskIds.add(it.id);
-          taskCount += 1;
-          out.push({
-            id: `item:${it.id}`,
-            label: it.title,
-            description: `${it.id} \u00b7 ${badgeLbl}`,
-            category: 'Pipeline Items',
-            icon: 'check-square',
-            badge: badgeLbl,
-            keywords: [it.id, phase, it.stage, it.status, badgeLbl.toLowerCase(), ...itemTags],
-            tags: itemTags,
-            resolveTarget: () => resolveTaskTarget(it.id),
-          });
-        }
-      }
-
-      if (activeNy && activeNy.total > 0) {
-        const extraTasks: Array<{ readonly task: TaskRow; readonly category: string }> = [];
-        const visProposals: Array<import('./tasks_model.js').TaskProposal> = [];
-        const visTriage: Array<import('./tasks_model.js').TaskTriageItem> = [];
-        const visInbox: Array<import('./tasks_model.js').TaskInboxItem> = [];
-        const bucketLists: ReadonlyArray<readonly [string, readonly import('./tasks_model.js').NeedsYouEntry[]]> = [
-          ['Decision', activeNy.decision],
-          ['Review', activeNy.review],
-          ['Triage', activeNy.triage],
-          ['Stalled', activeNy.stalled],
-        ];
-        for (const [cat, list] of bucketLists) {
-          for (const e of list) {
-            if (e.kind === 'task') {
-              if (!seenTaskIds.has(e.task.id)) {
-                seenTaskIds.add(e.task.id);
-                extraTasks.push({ task: e.task, category: cat });
-              }
-            } else if (e.kind === 'proposal') {
-              visProposals.push(e.proposal);
-            } else if (e.kind === 'triage') {
-              visTriage.push(e.item);
-            } else {
-              visInbox.push(e.item);
-            }
-          }
-        }
-        if (extraTasks.length > 0 || visProposals.length > 0 || visTriage.length > 0 || visInbox.length > 0) {
-          const built = buildTaskSearchItems(extraTasks, {
-            ...(viewer ? { viewerHandle: viewer } : {}),
-            ...(visProposals.length > 0 ? { proposals: visProposals } : {}),
-            ...(visTriage.length > 0 ? { triageItems: visTriage } : {}),
-            ...(visInbox.length > 0 ? { inboxItems: visInbox } : {}),
-            formatStatus: (st) => st,
-            resolveTaskTarget,
-            ...(opts.onRevealProposal ? { resolveProposalTarget: opts.onRevealProposal } : {}),
-            ...(opts.onRevealPeer ? { resolvePeerTarget: opts.onRevealPeer } : {}),
-          });
-          for (const item of built) {
-            const cleanTags = (item.tags ?? []).filter((t) => !t.startsWith('channel:'));
-            const hay = `${item.id} ${item.label} ${item.description ?? ''} ${(item.keywords ?? []).join(' ')} ${cleanTags.join(' ')}`;
-            if (!matches(hay, cleanTags)) continue;
-            out.push({ ...item, tags: cleanTags });
-          }
-        }
+      const inBatchIds = extractSubmitPrepTaskIds(d.lane_health.submit_lane);
+      let taskCount = 0;
+      for (const it of d.items) {
+        if (taskCount >= MAX_PIPELINE_SEARCH_ITEMS) break;
+        if (seenTaskIds.has(it.id)) continue;
+        const phase = resolvePipelineItemPhase(it.stage);
+        const inBatch = inBatchIds.has(it.id);
+        const badgeLbl = formatPipelineItemSearchLabel(it, inBatch);
+        const phaseLbl = describePipelineItemBadge(it, { activeTab: phase, inBatch }).label;
+        const itemTags = ['item', ...collectPipelineItemSearchTags(it, undefined, viewer)];
+        const hay = `${it.id} ${it.title} ${phase} ${it.stage} ${it.stage_label} ${badgeLbl} ${phaseLbl} ${it.status} ${it.owner ?? ''} ${it.change_ref ?? ''} ${itemTags.join(' ')}`;
+        if (!matches(hay, itemTags)) continue;
+        seenTaskIds.add(it.id);
+        taskCount += 1;
+        out.push({
+          id: `item:${it.id}`,
+          label: it.title,
+          description: `${it.id} \u00b7 ${badgeLbl}`,
+          category: 'Pipeline Items',
+          icon: 'check-square',
+          badge: badgeLbl,
+          keywords: [it.id, phase, it.stage, it.status, badgeLbl.toLowerCase(), ...itemTags],
+          tags: itemTags,
+          resolveTarget: () => resolveTaskTarget(it.id),
+        });
       }
       return out;
     },
@@ -5294,9 +5011,6 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       active = nextActive;
       if (!active) {
         cancelReq();
-        nyAc?.abort();
-        nyAc = null;
-        nyInFlight = null;
         stopWarm();
         closeOverlays();
       } else if (!baseData && !suppressedUntilReload && !errorMsg && !opts.isAuthRequired?.()) {
@@ -5312,8 +5026,6 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     },
     dispose() {
       cancelReq();
-      nyAc?.abort();
-      nyAc = null;
       clearTimers();
       workingToasts.clear();
       ac.abort();

@@ -796,6 +796,50 @@ assert m_ts and m_ts.group(1) == expected, m_ts
 PY
 pass "default OTA manifest URL matches across Signing.xcconfig, Constants.swift, and ui_bundle.ts (no 301 github.io origin)"
 
+# Zone A OTA workflow contract + cross-language asset_manifest_hash & www/ allowlist parity.
+"${PYTHON_BIN}" - "${REPO_ROOT}" <<'PY'
+import hashlib, json, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+wf = (root / ".github/workflows/ui-bundle.yml").read_text(encoding="utf-8")
+assert "--skip-zone-a" not in wf, "ui-bundle.yml must build and package Zone A www/**"
+assert "'mobile/src/**'" in wf, "ui-bundle.yml PR paths must include mobile/src/**"
+assert "'mobile/tsconfig.json'" in wf, "ui-bundle.yml PR paths must include mobile/tsconfig.json"
+assert "/www/index.html" in wf and 'ZONE_A_URL' in wf, "ui-bundle.yml must probe deployed www/index.html"
+
+rust_bundle = (root / "mobile/rust/src/bundle.rs").read_text(encoding="utf-8")
+swift_mgr = (root / "mobile/ios/Sources/ImpromptuIOSCore/UIBundleManager.swift").read_text(encoding="utf-8")
+assert '["ui" | "www", ..]' in rust_bundle, "Rust bundle.rs must allow www/** interpreted assets"
+assert 'segs[0] == "ui" || segs[0] == "www"' in swift_mgr, "Swift UIBundleManager must allow www/** interpreted assets"
+
+# Guard against Rust <-> Swift compute_asset_manifest_hash drift (6-field NUL-delimited + LF record).
+assert r'"{key}\0{}\0{}\0{}\0{}\0{}\n"' in rust_bundle
+assert r'"\(key)\0\(entry.sha256)\0\(entry.sha16)\0\(entry.bytes)\0\(entry.gzipBytes)\0\(entry.mime)\n"' in swift_mgr
+expected_vec = "d611ba00b69c0092"
+vec_entries = {
+    "ui/boot.css": (b"body{margin:0}\n", 31, "text/css; charset=utf-8"),
+    "ui/theme.css": (b":root{--imp-v:1}\n", 37, "text/css; charset=utf-8"),
+}
+vh = hashlib.sha256()
+for k in sorted(vec_entries):
+    data, gz, mime = vec_entries[k]
+    sha = hashlib.sha256(data).hexdigest()
+    vh.update(f"{k}\0{sha}\0{sha[:16]}\0{len(data)}\0{gz}\0{mime}\n".encode("utf-8"))
+assert vh.hexdigest()[:16] == expected_vec
+assert expected_vec in (root / "mobile/rust/tests/mobile_demo_test.rs").read_text(encoding="utf-8")
+assert expected_vec in (root / "mobile/ios/Tests/ImpromptuIOSCoreTests/ImpromptuIOSCoreTests.swift").read_text(encoding="utf-8")
+
+real_am_path = root / "ui/dist/asset_manifest.json"
+if real_am_path.is_file():
+    am = json.loads(real_am_path.read_text(encoding="utf-8"))
+    rh = hashlib.sha256()
+    for k in sorted(am["assets"]):
+        e = am["assets"][k]
+        rh.update(f"{k}\0{e['sha256']}\0{e['sha16']}\0{e['bytes']}\0{e['gzip_bytes']}\0{e['mime']}\n".encode("utf-8"))
+    assert rh.hexdigest()[:16] == am["asset_manifest_hash"], "real ui/dist/asset_manifest.json hash mismatch"
+PY
+pass "ui-bundle.yml packages/probes Zone A www/** and Rust/Swift/real asset_manifest_hash + www/ allowlist match"
+
 # Explicit --version mode for stamp-export (unified versioning + mobile bounds).
 "${PYTHON_BIN}" - "${RELEASE_META}" "${WORK_DIR}/explicit_ver" <<'PY'
 import json, pathlib, subprocess, sys

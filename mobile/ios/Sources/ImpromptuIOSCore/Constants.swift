@@ -8,7 +8,7 @@ import CoreFoundation
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
     public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.2499"
+    public static let defaultAppVersion = "0.0.2506"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
@@ -158,6 +158,9 @@ public enum ImpromptuConstants {
     /// Embedded Demo Mode & content-hashed live UI hot-reload constants (§2.5–§2.6).
     public static let bundledDemoStoreFile = "demo.sqlite"
     public static let bundledUIBundleDirectory = "ui-bundle"
+    public static let bundledZoneADirectory = "www"
+    public static let zoneAEntryPointFile = "index.html"
+    public static let uiBundleZoneAEntryPointPath = "www/index.html"
     public static let uiBundleManifestFile = "ui-bundle-manifest.json"
     public static let uiBundleSchemaVersion = 1
     public static let uiBundleBootTimeoutSeconds: TimeInterval = 5.0

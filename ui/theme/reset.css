@@ -10,7 +10,6 @@
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
     tab-size: 2;
-    hanging-punctuation: first allow-end last;
   }
 
   body,

@@ -9,7 +9,7 @@
       display: flex;
       flex-direction: column;
       gap: var(--imp-space-0h);
-      min-inline-size: 11rem;
+      min-inline-size: min(11rem, calc(100dvi - var(--imp-space-4)));
       padding-block: var(--imp-space-1);
       padding-inline: var(--imp-space-1);
       background-color: var(--imp-surface-overlay);
@@ -125,6 +125,17 @@
 
     .imp-menu-item[role='menuitemradio'][aria-checked='true'] > .imp-menu-mark::before {
       content: '•';
+    }
+
+    :scope:not(:has([aria-checked])) > .imp-menu-item {
+      grid-template-columns: minmax(0, 1fr);
+      grid-auto-flow: column;
+      grid-auto-columns: auto;
+    }
+
+    :scope:not(:has([aria-checked])) > .imp-menu-item > .imp-menu-mark,
+    .imp-menu-trail:empty {
+      display: none;
     }
 
     .imp-menu-label {

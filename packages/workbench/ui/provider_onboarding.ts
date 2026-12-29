@@ -2928,7 +2928,7 @@ export function mountFirstRunOnboardingSheet(
   let selectedPlugin: string | null = null;
   let keyDraft = '';
   let statusNotice: { readonly tone: CalloutTone; readonly text: string } | null = null;
-  let closeReason: 'dismiss' | 'complete' | null = null;
+  let closeReason: 'dismiss' | 'complete' | 'handoff' | null = null;
   let activeKeyInput: ImpInput | null = null;
   let disposed = false;
 
@@ -3009,7 +3009,13 @@ export function mountFirstRunOnboardingSheet(
       const cloudBtn = doc.createElement('imp-button') as ImpButton;
       cloudBtn.size = 'sm'; cloudBtn.variant = 'outline'; cloudBtn.dataset['action'] = 'open-cloud-launcher';
       cloudBtn.textContent = 'Set up on Cloud (Free Tier)';
-      cloudBtn.addEventListener('click', () => { opts.onOpenCloudLauncher?.(); }, { signal: sig });
+      cloudBtn.addEventListener('click', () => {
+        if (sheet.open) {
+          closeReason = 'handoff';
+          sheet.close('programmatic');
+        }
+        opts.onOpenCloudLauncher?.();
+      }, { signal: sig });
       actions.append(cloudBtn);
     }
     row.append(actions);

@@ -6,6 +6,7 @@
       grid-template-rows: auto auto minmax(var(--imp-lh-control), auto);
       column-gap: var(--imp-space-2);
       row-gap: var(--imp-space-1);
+      align-content: start;
       align-items: center;
       box-sizing: border-box;
       inline-size: 100%;

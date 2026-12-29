@@ -176,7 +176,7 @@ fn is_safe_segment(seg: &str) -> bool {
 }
 
 /// Validates a confined relative file path inside a UI hot-reload bundle.
-/// Rejects traversal, hidden segments, non-`ui/`/`plugins/` trees, and any
+/// Rejects traversal, hidden segments, non-`ui/`/`plugins/`/`www/` trees, and any
 /// native/executable/WASM/script extension (Apple Guideline 2.5.2).
 pub fn is_allowed_ui_bundle_path(rel: &str) -> bool {
     if rel.is_empty()
@@ -196,7 +196,7 @@ pub fn is_allowed_ui_bundle_path(rel: &str) -> bool {
         ["plugins", plugin, "plugin.toml"] => plugin
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')),
-        ["ui", ..] => has_allowed_extension(segs[segs.len() - 1]),
+        ["ui" | "www", ..] => has_allowed_extension(segs[segs.len() - 1]),
         ["plugins", plugin, sub, tail @ ..]
             if !tail.is_empty() && matches!(*sub, "ui" | "assets") =>
         {
