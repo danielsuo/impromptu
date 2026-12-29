@@ -73,7 +73,7 @@ pub(super) async fn cmd_test(
     if let Some(txt) = out.as_text().map(str::to_owned).as_deref().filter(|s| !s.is_empty()) {
         println!("{txt}");
     } else if !out.parts().is_empty() {
-        println!("{}", serde_json::to_string_pretty(&out.parts()).map_err(|e| e.to_string())?);
+        println!("{}", crate::cli::style::format_json(&out.parts())?);
     } else {
         println!("{}", json!({ "ok": true }));
     }

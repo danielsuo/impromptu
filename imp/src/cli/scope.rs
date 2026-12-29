@@ -264,11 +264,10 @@ fn validate_scope_flags(args: &ScopeArgs, engine: &EngineOpts) -> Result<(), Str
 
 fn format_descriptor(desc: &ScopeDescriptor, as_json: bool) -> Result<String, String> {
     if as_json {
-        serde_json::to_string_pretty(&ScopeDescriptorResponse {
+        super::style::format_json(&ScopeDescriptorResponse {
             ok: true,
             scope: desc.clone(),
         })
-        .map_err(|e| e.to_string())
     } else {
         Ok(format!(
             "scope={} epoch={} owner={}",
@@ -279,7 +278,7 @@ fn format_descriptor(desc: &ScopeDescriptor, as_json: bool) -> Result<String, St
 
 fn format_token_response(resp: &ScopeTokenResponse, as_json: bool) -> Result<String, String> {
     if as_json {
-        serde_json::to_string_pretty(resp).map_err(|e| e.to_string())
+        super::style::format_json(resp)
     } else {
         Ok(resp.token.clone())
     }
@@ -294,7 +293,7 @@ fn format_policy_output(
     as_json: bool,
 ) -> Result<String, String> {
     if as_json {
-        serde_json::to_string_pretty(&json!({
+        super::style::format_json(&json!({
             "ok": true,
             "id": node_id,
             "scope_id": scope_id,
@@ -302,9 +301,8 @@ fn format_policy_output(
             "version": version,
             "policy": body,
         }))
-        .map_err(|e| e.to_string())
     } else {
-        serde_json::to_string_pretty(body).map_err(|e| e.to_string())
+        super::style::format_json(body)
     }
 }
 

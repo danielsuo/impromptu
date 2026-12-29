@@ -119,7 +119,7 @@ pub struct PkgStatusArgs {
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum PkgCommand {
-    /// Validate `package.toml`, all 6 slots, schemas, UI specs, and `.d.ts` freshness.
+    /// Validate `package.toml`, slots, schemas, and `.d.ts` freshness.
     Validate {
         /// Installed package name or local package directory (defaults to `.`).
         target: Option<String>,
@@ -139,7 +139,7 @@ pub enum PkgCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Deterministically generate `ui/types.gen.d.ts` from JSON schemas and tool specs.
+    /// Generate `ui/types.gen.d.ts` from schemas and tool specs.
     Codegen {
         /// Package directory (defaults to `.`).
         path: Option<PathBuf>,
@@ -156,7 +156,7 @@ pub enum PkgCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Validate `--strict`, stamp sealed `imp-bundle.toml`, and write a `.tar.gz` archive.
+    /// Validate strictly and write a sealed `.tar.gz` bundle.
     Pack {
         /// Package directory (defaults to `.`).
         path: Option<PathBuf>,
@@ -180,7 +180,7 @@ pub enum PkgCommand {
     Install(PkgInstallArgs),
     /// Uninstall an installed package and clean `packages.lock.toml`.
     Uninstall(PkgUninstallArgs),
-    /// List installed packages, compiled-in `Ring1a` builtins, slots, and `[provides]`/`[requires]`.
+    /// List installed packages, builtins, slots, and providers.
     List {
         /// Show per-slot enable/disable breakdown.
         #[arg(long)]
@@ -192,7 +192,7 @@ pub enum PkgCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Enable a package (`race`), slot (`race/ui`), or `[[groups]]` group (with explicit `--scope`).
+    /// Enable a package, slot (`pkg/ui`), or scoped group.
     Enable {
         /// Target package, `<pkg>/<slot>` address, or plugin/group name (when `--scope` is set).
         target: String,
@@ -212,7 +212,7 @@ pub enum PkgCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Disable a package (`race`), slot (`race/ui`), or `[[groups]]` group (with explicit `--scope`).
+    /// Disable a package, slot (`pkg/ui`), or scoped group.
     Disable {
         /// Target package, `<pkg>/<slot>` address, or plugin/group name (when `--scope` is set).
         target: String,
@@ -235,7 +235,7 @@ pub enum PkgCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Verify installed package bytes and executable bits against `packages.lock.toml`.
+    /// Verify installed packages against `packages.lock.toml`.
     Verify {
         /// Installed package name (verifies all installed packages when omitted).
         name: Option<String>,
@@ -263,9 +263,9 @@ pub enum PkgCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Report declarative `[setup]` readiness (or installed package status for a locked package).
+    /// Report `[setup]` readiness or installed package status.
     Status(PkgStatusArgs),
-    /// Inspect or complete declarative `[setup]` steps (binaries, auth, secrets) for a plugin.
+    /// Inspect or run `[setup]` steps (binaries, auth, secrets).
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
     Setup(PluginSetupCliArgs),
     /// Inspect or complete declarative `[setup]` steps (requires `contract:agent_runtime@1`).
@@ -285,13 +285,13 @@ pub enum PkgCommand {
     /// Run one plugin tool call against an ephemeral temporary Store (requires `contract:agent_runtime@1`).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
     Test(DisabledCommandArgs),
-    /// Print the canonical JSON Schema for external plugin manifests and wire messages.
+    /// Print JSON Schema for plugin manifests and wire messages.
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
     Schema,
     /// Print the canonical JSON Schema for external plugin manifests (requires `contract:agent_runtime@1`).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
     Schema(DisabledCommandArgs),
-    /// Validate plugin.toml manifests, cross-plugin contracts (Agent + Store), and optional live tool schemas.
+    /// Validate `plugin.toml` manifests and cross-plugin contracts.
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
     Check {
         /// Configured plugin name or local plugin directory / plugin.toml path.
@@ -315,7 +315,7 @@ pub enum PkgCommand {
     /// Validate plugin.toml manifests and cross-plugin contracts (requires `contract:agent_runtime@1`).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
     Check(DisabledCommandArgs),
-    /// Synchronize `[[tools]]` parameters and door metadata in plugin.toml from live plugin metadata.
+    /// Sync `[[tools]]` metadata in `plugin.toml` from live plugins.
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
     SyncManifest {
         /// Configured plugin name or local plugin directory / plugin.toml path.
@@ -336,7 +336,7 @@ pub enum PkgCommand {
     /// Manage external plugin repositories in `registry.toml` (requires `contract:agent_runtime@1`).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
     Registry(DisabledCommandArgs),
-    /// Sweep manifests, registry entries, and MethodSpecs against `core::rpc` v1 and emit patches/issues.
+    /// Check manifests and registry against `core::rpc` v1.
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
     Compat {
         /// Configured plugin name or local plugin directory / plugin.toml path.
@@ -495,17 +495,32 @@ pub async fn run_pkg_command(
                 }));
             }
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?);
+                super::style::print_json(&reports)?;
             } else {
+                let t = super::style::Theme::stdout();
+                let g = t.glyphs();
                 for r in &reports {
-                    println!(
-                        "OK {} v{} (ns={}, ring={}, sha256={})",
-                        r["name"].as_str().unwrap_or(""),
-                        r["version"].as_str().unwrap_or(""),
-                        r["namespace"].as_str().unwrap_or(""),
-                        r["ring"].as_str().unwrap_or(""),
-                        r["package_sha256"].as_str().unwrap_or("")
-                    );
+                    let name = r["name"].as_str().unwrap_or("");
+                    let ver = r["version"].as_str().unwrap_or("");
+                    let ns = r["namespace"].as_str().unwrap_or("");
+                    let ring = r["ring"].as_str().unwrap_or("");
+                    let sha = r["package_sha256"].as_str().unwrap_or("");
+                    if t.is_human() {
+                        println!(
+                            "{} {} {} {} {} {} {} {} {}",
+                            t.ok(g.ok),
+                            t.bold(name),
+                            t.accent(&format!("v{ver}")),
+                            t.dim(g.dot),
+                            t.dim(&format!("ns={ns}")),
+                            t.dim(g.dot),
+                            t.dim(ring),
+                            t.dim(g.dot),
+                            t.dim(super::style::short_sha(sha)),
+                        );
+                    } else {
+                        println!("OK {name} v{ver} (ns={ns}, ring={ring}, sha256={sha})");
+                    }
                 }
             }
             Ok(())
@@ -532,16 +547,26 @@ pub async fn run_pkg_command(
                 reports.push(rep);
             }
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?);
+                super::style::print_json(&reports)?;
             } else {
+                let t = super::style::Theme::stdout();
                 for rep in &reports {
                     let action = if *check { "fresh" } else if rep.unchanged { "unchanged" } else { "wrote" };
+                    let sha = if t.is_human() {
+                        super::style::short_sha(&rep.source_sha256)
+                    } else {
+                        rep.source_sha256.as_str()
+                    };
                     println!(
-                        "{action} {} ({} schemas, {} tools, sha256={})",
-                        rep.out_path.display(),
-                        rep.schemas_processed,
-                        rep.tools_processed,
-                        rep.source_sha256
+                        "{}",
+                        t.ok_line(&format!(
+                            "{} {} ({} schemas, {} tools, sha256={})",
+                            t.bold(action),
+                            t.accent(&rep.out_path.display().to_string()),
+                            rep.schemas_processed,
+                            rep.tools_processed,
+                            t.dim(sha),
+                        ))
                     );
                 }
             }
@@ -562,6 +587,10 @@ pub async fn run_pkg_command(
             if target == "any" {
                 check_opts.host_target = None;
             }
+            let spinner = super::style::Spinner::start_if(
+                !as_json,
+                format!("Validating and packing {}...", dir.display()),
+            );
             let validated =
                 validate_package_dir(&dir, &check_opts, default_ui_validator(), None)
                     .map_err(|e| e.to_string())?;
@@ -578,16 +607,26 @@ pub async fn run_pkg_command(
                 },
             )
             .map_err(|e| e.to_string())?;
+            spinner.finish_clear();
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                super::style::print_json(&rep)?;
             } else {
+                let t = super::style::Theme::stdout();
+                let sha = if t.is_human() {
+                    super::style::short_sha(&rep.package_sha256)
+                } else {
+                    rep.package_sha256.as_str()
+                };
                 println!(
-                    "Packed {} v{} -> {} ({} files, sha256={})",
-                    rep.name,
-                    rep.version,
-                    rep.out_path.display(),
-                    rep.file_count,
-                    rep.package_sha256
+                    "{}",
+                    t.ok_line(&format!(
+                        "Packed {} v{} -> {} ({} files, sha256={})",
+                        t.bold(&rep.name),
+                        rep.version,
+                        t.accent(&rep.out_path.display().to_string()),
+                        rep.file_count,
+                        t.dim(sha),
+                    ))
                 );
             }
             Ok(())
@@ -598,30 +637,65 @@ pub async fn run_pkg_command(
             let as_json = *json || fmt == OutputFormat::Json;
             let rep = list_packages(&paths).map_err(|e| e.to_string())?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                super::style::print_json(&rep)?;
             } else {
+                let t = super::style::Theme::stdout();
+                let g = t.glyphs();
+                let mut shown = 0usize;
+                let builtin_count = rep.packages.iter().filter(|p| p.builtin).count();
                 for p in &rep.packages {
                     if p.builtin && !*slots && !*providers {
                         continue;
                     }
+                    shown += 1;
                     let state = if p.enabled { "enabled" } else { "disabled" };
-                    println!(
-                        "{} v{} [{}] ({state}, ns={})",
-                        p.name,
-                        p.version,
-                        p.ring.as_str(),
-                        p.namespace
-                    );
+                    if t.is_human() {
+                        let mark = if p.enabled { t.ok(g.ok) } else { t.dim(g.dot) };
+                        let st = if p.enabled { t.ok(state) } else { t.dim(state) };
+                        println!(
+                            "{mark} {} {} {} {} {} {st} {} {}",
+                            t.bold(&format!("{:<18}", p.name)),
+                            t.accent(&format!("v{}", p.version)),
+                            t.dim(g.dot),
+                            t.dim(p.ring.as_str()),
+                            t.dim(g.dot),
+                            t.dim(g.dot),
+                            t.dim(&format!("ns={}", p.namespace)),
+                        );
+                    } else {
+                        println!(
+                            "{} v{} [{}] ({state}, ns={})",
+                            p.name,
+                            p.version,
+                            p.ring.as_str(),
+                            p.namespace
+                        );
+                    }
                     if *slots && !p.slots.is_empty() {
                         for (addr, en) in &p.slots {
-                            println!("  slot {addr}: {}", if *en { "enabled" } else { "disabled" });
+                            let label = if *en { "enabled" } else { "disabled" };
+                            if t.is_human() {
+                                let styled = if *en { t.ok(label) } else { t.dim(label) };
+                                println!("  {} {} {styled}", t.dim(g.step), t.dim(addr));
+                            } else {
+                                println!("  slot {addr}: {label}");
+                            }
                         }
                     }
                 }
+                if shown == 0 && t.is_human() {
+                    println!(
+                        "{} {}",
+                        t.dim(g.dot),
+                        t.dim(&format!(
+                            "No external packages ({builtin_count} built-in; try --slots or --providers)."
+                        ))
+                    );
+                }
                 if *providers && !rep.providers.is_empty() {
-                    println!("Providers:");
+                    println!("{}", t.header("Providers:", None));
                     for (k, v) in &rep.providers {
-                        println!("  {k} = {v}");
+                        println!("  {} = {}", t.accent(k), t.bold(v));
                     }
                 }
             }
@@ -651,9 +725,10 @@ pub async fn run_pkg_command(
             )
             .map_err(|e| e.to_string())?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                super::style::print_json(&rep)?;
             } else {
-                println!("Enabled {}", rep.affected.join(", "));
+                let t = super::style::Theme::stdout();
+                println!("{}", t.ok_line(&format!("Enabled {}", t.bold(&rep.affected.join(", ")))));
             }
             Ok(())
         }
@@ -688,9 +763,10 @@ pub async fn run_pkg_command(
                 crate::builtins::sweep_cos_on_configured_store_if_present(cfg).await?;
             }
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                super::style::print_json(&rep)?;
             } else {
-                println!("Disabled {}", rep.affected.join(", "));
+                let t = super::style::Theme::stdout();
+                println!("{}", t.ok_line(&format!("Disabled {}", t.bold(&rep.affected.join(", ")))));
             }
             Ok(())
         }
@@ -707,18 +783,30 @@ pub async fn run_pkg_command(
                     .collect(),
             };
             let mut results = Vec::new();
+            let spinner = super::style::Spinner::start_if(
+                !as_json && !names.is_empty(),
+                format!("Verifying {} package(s)...", names.len()),
+            );
             for n in &names {
                 let sha = verify_installed_package(&paths, n).map_err(|e| e.to_string())?;
                 results.push(json!({ "name": n, "ok": true, "package_sha256": sha }));
             }
+            spinner.finish_clear();
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?);
+                super::style::print_json(&results)?;
             } else {
+                let t = super::style::Theme::stdout();
                 for r in &results {
+                    let name = r["name"].as_str().unwrap_or("");
+                    let sha = r["package_sha256"].as_str().unwrap_or("");
+                    let sha_disp = if t.is_human() { super::style::short_sha(sha) } else { sha };
                     println!(
-                        "VERIFIED {} (sha256={})",
-                        r["name"].as_str().unwrap_or(""),
-                        r["package_sha256"].as_str().unwrap_or("")
+                        "{}",
+                        t.ok_line(&format!(
+                            "VERIFIED {} (sha256={})",
+                            t.bold(name),
+                            t.dim(sha_disp)
+                        ))
                     );
                 }
             }
@@ -735,9 +823,17 @@ pub async fn run_pkg_command(
             })
             .map_err(|e| e.to_string())?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                super::style::print_json(&rep)?;
             } else {
-                println!("Initialized package '{}' in {}", rep.name, rep.root.display());
+                let t = super::style::Theme::stdout();
+                println!(
+                    "{}",
+                    t.ok_line(&format!(
+                        "Initialized package '{}' in {}",
+                        t.bold(&rep.name),
+                        t.accent(&rep.root.display().to_string())
+                    ))
+                );
             }
             Ok(())
         }
@@ -852,6 +948,11 @@ pub async fn run_install_command(
 ) -> Result<(), String> {
     let paths = PkgPaths::resolve(cfg);
     let as_json = args.json || fmt == OutputFormat::Json;
+    // Avoid animating while an interactive capability confirmation prompt may read stdin.
+    let spinner = super::style::Spinner::start_if(
+        !as_json && (args.yes || args.dry_run),
+        format!("Installing {}...", args.source),
+    );
     let rep = install_package(
         &paths,
         &InstallOpts {
@@ -873,11 +974,13 @@ pub async fn run_install_command(
     )
     .await
     .map_err(|e| e.to_string())?;
+    spinner.finish_clear();
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+        super::style::print_json(&rep)?;
     } else {
+        let te = super::style::Theme::stderr();
         for w in &rep.warnings {
-            eprintln!("{w}");
+            eprintln!("{}", te.warn_line(w));
         }
         let verb = if rep.already_installed {
             "Already installed"
@@ -886,13 +989,22 @@ pub async fn run_install_command(
         } else {
             "Installed"
         };
+        let t = super::style::Theme::stdout();
+        let sha = if t.is_human() {
+            super::style::short_sha(&rep.package_sha256)
+        } else {
+            rep.package_sha256.as_str()
+        };
         println!(
-            "{verb} {} v{} [{}] -> {} (sha256={})",
-            rep.name,
-            rep.version,
-            rep.ring.as_str(),
-            rep.installed_dir.display(),
-            rep.package_sha256
+            "{}",
+            t.ok_line(&format!(
+                "{verb} {} v{} [{}] -> {} (sha256={})",
+                t.bold(&rep.name),
+                rep.version,
+                t.dim(rep.ring.as_str()),
+                t.accent(&rep.installed_dir.display().to_string()),
+                t.dim(sha),
+            ))
         );
     }
     Ok(())
@@ -925,11 +1037,16 @@ pub async fn run_uninstall_command(
         crate::builtins::sweep_cos_on_configured_store_if_present(cfg).await?;
     }
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+        super::style::print_json(&rep)?;
     } else if rep.already_absent {
-        println!("Package '{}' is not installed.", rep.name);
+        let t = super::style::Theme::stdout();
+        println!("{}", t.dim(&format!("Package '{}' is not installed.", rep.name)));
     } else {
-        println!("Uninstalled {}", rep.removed_packages.join(", "));
+        let t = super::style::Theme::stdout();
+        println!(
+            "{}",
+            t.ok_line(&format!("Uninstalled {}", t.bold(&rep.removed_packages.join(", "))))
+        );
     }
     Ok(())
 }
@@ -988,18 +1105,71 @@ pub fn run_status_command(
         "providers": rep.providers,
     });
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+        super::style::print_json(&payload)?;
     } else {
-        println!("Config:   {}", paths.config_path.display());
-        println!("Packages: {} ({} installed)", paths.packages_dir.display(), installed.len());
-        for p in &installed {
-            println!(
-                "  {} v{} [{}] ({})",
-                p.name,
-                p.version,
-                p.ring.as_str(),
-                if p.enabled { "enabled" } else { "disabled" }
-            );
+        let t = super::style::Theme::stdout();
+        if t.is_human() {
+            let g = t.glyphs();
+            let path_max = t.columns.saturating_sub(30).max(20);
+            let cfg_str = paths.config_path.display().to_string();
+            let cfg_state = if paths.config_path.is_file() {
+                format!("{} {}", t.ok(g.ok), t.ok("exists"))
+            } else {
+                format!("{} {}", t.dim(g.dot), t.dim("not created"))
+            };
+            let pkg_str = paths.packages_dir.display().to_string();
+            let lock_str = paths.lockfile_path.display().to_string();
+            let lock_state = if paths.lockfile_path.is_file() {
+                format!("{} {}", t.ok(g.ok), t.ok("present"))
+            } else {
+                format!("{} {}", t.dim(g.dot), t.dim("none"))
+            };
+            let badge = t.dim(&format!("v{}", crate::build_version()));
+            let rows = [
+                ("Config", format!("{}  {cfg_state}", t.accent(&t.fit_path(&cfg_str, path_max)))),
+                (
+                    "Packages",
+                    format!(
+                        "{}  {}",
+                        t.accent(&t.fit_path(&pkg_str, path_max)),
+                        t.bold(&format!("{} installed", installed.len()))
+                    ),
+                ),
+                ("Lockfile", format!("{}  {lock_state}", t.dim(&t.fit_path(&lock_str, path_max)))),
+            ];
+            println!("{}", t.card("imp status", Some(&badge), &rows));
+            if installed.is_empty() {
+                println!(
+                    "  {} {}",
+                    t.dim(g.dot),
+                    t.dim("No external packages (try `imp install <path>` or `imp pkg list --slots`).")
+                );
+            } else {
+                for p in &installed {
+                    let mark = if p.enabled { t.ok(g.ok) } else { t.dim(g.dot) };
+                    let st = if p.enabled { t.ok("enabled") } else { t.dim("disabled") };
+                    println!(
+                        "  {mark} {} {} {} {} {} {st}",
+                        t.bold(&format!("{:<18}", p.name)),
+                        t.accent(&format!("v{}", p.version)),
+                        t.dim(g.dot),
+                        t.dim(p.ring.as_str()),
+                        t.dim(g.dot),
+                    );
+                }
+            }
+        } else {
+            println!("Config:   {}", paths.config_path.display());
+            println!("Packages: {} ({} installed)", paths.packages_dir.display(), installed.len());
+            for p in &installed {
+                println!(
+                    "  {} v{} [{}] ({})",
+                    p.name,
+                    p.version,
+                    p.ring.as_str(),
+                    if p.enabled { "enabled" } else { "disabled" }
+                );
+            }
         }
     }
     Ok(())

@@ -1318,7 +1318,11 @@ pub(super) async fn apply_prepared_update_to_triad(
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!("[imp upgrade] warning: failed pruning retired slots: {e}");
+                    eprintln!(
+                        "{}",
+                        crate::cli::style::Theme::stderr()
+                            .scoped_warning("imp upgrade", &format!("failed pruning retired slots: {e}"))
+                    );
                 }
             }
             let _ = prepared
@@ -1420,7 +1424,13 @@ pub(super) async fn apply_prepared_update_to_triad(
                 retain_slots,
                 rb.quarantined_slot.as_deref(),
             ) {
-                eprintln!("[imp upgrade] warning: failed pruning retired slots after rollback: {e}");
+                eprintln!(
+                    "{}",
+                    crate::cli::style::Theme::stderr().scoped_warning(
+                        "imp upgrade",
+                        &format!("failed pruning retired slots after rollback: {e}")
+                    )
+                );
             }
             let _ = prepared
                 .lease_guard
@@ -1439,7 +1449,13 @@ pub(super) async fn apply_prepared_update_to_triad(
             {
                 Ok(id) => Some(id),
                 Err(e) => {
-                    eprintln!("[imp upgrade] warning: failed recording rollback InboxNode: {e}");
+                    eprintln!(
+                        "{}",
+                        crate::cli::style::Theme::stderr().scoped_warning(
+                            "imp upgrade",
+                            &format!("failed recording rollback InboxNode: {e}")
+                        )
+                    );
                     None
                 }
             };

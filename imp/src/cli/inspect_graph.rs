@@ -270,7 +270,7 @@ fn render_json(
         "relays": graph.relays,
         "toggle_impacts": toggle_impacts,
     });
-    let mut s = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
+    let mut s = super::style::format_json(&body)?;
     s.push('\n');
     Ok(s)
 }

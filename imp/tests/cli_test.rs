@@ -2274,3 +2274,369 @@ fn copy_executable_resolves_symlinks_and_preserves_source_mode() {
     assert!(plain_out.status.success());
     assert_eq!(String::from_utf8_lossy(&plain_out.stdout), "plain-ok\n");
 }
+
+fn isolated_style_imp_cmd(tmp: &Path) -> std::process::Command {
+    let home = tmp.join("home");
+    let state = tmp.join("state");
+    let cfg = tmp.join("cfg");
+    for d in [&home, &state, &cfg] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut cmd = common::agent_cmd(&home, &state);
+    cmd.env("XDG_CONFIG_HOME", &cfg)
+        .env("TERM", "xterm-256color")
+        .env("LC_ALL", "C.UTF-8")
+        .env("COLUMNS", "80")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("FORCE_COLOR")
+        .env_remove("IMP_AGENT")
+        .env_remove("IMP_CONFIG");
+    cmd
+}
+
+#[test] // allow_core_test
+fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    for cols in ["80", "92"] {
+        let out = isolated_style_imp_cmd(tmp.path())
+            .env("COLUMNS", cols)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        let cmd_pos = text.find("Commands:").expect("missing Commands: heading");
+        let opt_pos = text.find("Options:").expect("missing Options: heading");
+        assert!(cmd_pos < opt_pos, "Commands: must precede Options:\n{text}");
+        let line_count = text.lines().count();
+        assert!(
+            line_count <= 45,
+            "imp --help at COLUMNS={cols} should fit in <= 45 lines, got {line_count}:\n{text}"
+        );
+        if cols == "80" {
+            for (idx, line) in text.lines().enumerate() {
+                let w = impromptu::cli::style::visible_width(line);
+                assert!(w <= 80, "line {} exceeds 80 cols ({w}): {line:?}", idx + 1);
+            }
+        }
+        for group in ["Core", "Packages", "Setup & Ops", "Services & Plumbing"] {
+            assert!(text.contains(group), "missing group `{group}` in:\n{text}");
+        }
+        assert!(text.contains("--agent"), "missing --agent in imp --help:\n{text}");
+        assert!(!text.contains("\x1b[") && !text.contains('\r'), "piped help leaked ANSI/CR");
+    }
+
+    // Subcommand help is also Commands-first and compact.
+    let pkg_help = isolated_style_imp_cmd(tmp.path()).args(["pkg", "--help"]).output().unwrap();
+    assert!(pkg_help.status.success());
+    let pkg_text = String::from_utf8_lossy(&pkg_help.stdout);
+    assert!(pkg_text.find("Commands:").unwrap() < pkg_text.find("Options:").unwrap());
+    assert!(
+        pkg_text.lines().count() <= 40,
+        "imp pkg --help too long ({}):\n{pkg_text}",
+        pkg_text.lines().count()
+    );
+
+    // `imp run --help` reveals all demoted global runtime flags, and `imp help` still works.
+    let run_help = isolated_style_imp_cmd(tmp.path()).args(["run", "--help"]).output().unwrap();
+    assert!(run_help.status.success());
+    let run_text = String::from_utf8_lossy(&run_help.stdout);
+    assert!(run_text.contains("Runtime Options:"), "missing Runtime Options:\n{run_text}");
+    for flag in [
+        "--stack",
+        "--timeout",
+        "--skills",
+        "--bashrc",
+        "--stores",
+        "--principal",
+        "--scope-id",
+        "--scope-token-env",
+        "--fork",
+        "--output-schema",
+        "--ui-port",
+        "--store-listen",
+        "--context-tokens",
+        "--role",
+        "--resume",
+    ] {
+        assert!(run_text.contains(flag), "imp run --help missing `{flag}`:\n{run_text}");
+    }
+    let help_sub = isolated_style_imp_cmd(tmp.path()).args(["help", "status"]).output().unwrap();
+    assert!(help_sub.status.success());
+
+    // Every demoted flag remains 100% parseable.
+    let parsed = AgentCli::try_parse_from([
+        "imp",
+        "--stack",
+        "base",
+        "--timeout",
+        "30",
+        "--skills",
+        "/tmp/skills.json",
+        "--bashrc",
+        "/tmp/rc",
+        "--stores",
+        "aux=/tmp/aux.db",
+        "--principal",
+        "lead",
+        "--scope-id",
+        "sc_1",
+        "--scope-token-env",
+        "IMP_SCOPE_TOK",
+        "--output-schema",
+        "{}",
+        "--ui-port",
+        "7711",
+        "--store-listen",
+        "--context-tokens",
+        "64000",
+        "--role",
+        "worker",
+        "--resume",
+        "sess-1",
+        "run",
+        "-p",
+        "hi",
+    ])
+    .expect("all legacy runtime flags must parse");
+    assert_eq!(parsed.context_tokens, Some(64000));
+    assert!(parsed.opts.store_listen);
+    assert_eq!(parsed.opts.ui_port, Some(7711));
+    assert_eq!(parsed.opts.scope_id.as_deref(), Some("sc_1"));
+}
+
+#[test] // allow_core_test
+fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
+    use serde_json::Value;
+    let tmp = tempfile::tempdir().unwrap();
+
+    // (b) NO_COLOR=1 overrides CLICOLOR_FORCE=1 and FORCE_COLOR=1 with zero ANSI/CR.
+    for args in [
+        &["--help"][..],
+        &["status"],
+        &["inspect"],
+        &["doctor"],
+        &["upgrade", "status"],
+        &["setup", "init", "--dry-run"],
+        &["upgrade", "check"],
+    ] {
+        let out = isolated_style_imp_cmd(tmp.path())
+            .env("NO_COLOR", "1")
+            .env("CLICOLOR_FORCE", "1")
+            .env("FORCE_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains("\x1b[") && !stdout.contains('\r'), "NO_COLOR stdout {args:?}: {stdout:?}");
+        assert!(!stderr.contains("\x1b[") && !stderr.contains('\r'), "NO_COLOR stderr {args:?}: {stderr:?}");
+    }
+
+    // (c) --agent and IMP_AGENT=1 emit compact, ANSI-free, valid JSON and beat CLICOLOR_FORCE=1.
+    let scope_db = tmp.path().join("scope.db").to_string_lossy().into_owned();
+    for args in [
+        vec!["--agent", "status"],
+        vec!["--agent", "pkg", "list"],
+        vec!["--agent", "pkg", "setup", "gemini"],
+        vec!["--agent", "inspect"],
+        vec!["--agent", "inspect", "graph"],
+        vec!["--agent", "doctor"],
+        vec!["--agent", "upgrade", "status"],
+        vec!["--agent", "setup", "init", "--dry-run"],
+        vec!["--agent", "pair", "list"],
+        vec!["--agent", "--store", &scope_db, "scope", "create", "demo"],
+    ] {
+        let out = isolated_style_imp_cmd(tmp.path())
+            .env("CLICOLOR_FORCE", "1")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains("\x1b[") && !stdout.contains('\r'), "agent stdout {args:?}: {stdout:?}");
+        assert!(!stderr.contains("\x1b[") && !stderr.contains('\r'), "agent stderr {args:?}: {stderr:?}");
+        assert_eq!(stdout.lines().count(), 1, "expected compact 1-line JSON for {args:?}: {stdout}");
+        let parsed: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}\n{stdout}"));
+        assert!(parsed.is_object(), "expected JSON object for {args:?}: {parsed}");
+    }
+    let secret_list = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .args(["--agent", "secret", "list"])
+        .output()
+        .unwrap();
+    assert!(secret_list.status.success(), "{}", String::from_utf8_lossy(&secret_list.stderr));
+    let secret_stdout = String::from_utf8_lossy(&secret_list.stdout);
+    assert_eq!(secret_stdout.lines().count(), 1, "got: {secret_stdout}");
+    assert!(serde_json::from_str::<Value>(secret_stdout.trim()).unwrap().is_array());
+
+    // IMP_AGENT=1 matches --agent and preserves schema parity with pretty `--json`.
+    let env_agent = isolated_style_imp_cmd(tmp.path())
+        .env("IMP_AGENT", "1")
+        .env("CLICOLOR_FORCE", "1")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(env_agent.status.success());
+    let env_stdout = String::from_utf8_lossy(&env_agent.stdout);
+    assert_eq!(env_stdout.lines().count(), 1);
+    let pretty_json = isolated_style_imp_cmd(tmp.path())
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(pretty_json.status.success());
+    let pretty_stdout = String::from_utf8_lossy(&pretty_json.stdout);
+    assert!(pretty_stdout.lines().count() > 1, "--json should stay pretty-printed");
+    assert_eq!(
+        serde_json::from_str::<Value>(env_stdout.trim()).unwrap(),
+        serde_json::from_str::<Value>(pretty_stdout.trim()).unwrap()
+    );
+
+    // Explicit `--output-format text` overrides `--agent` JSON promotion while staying ANSI-free.
+    let agent_text = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .args(["--agent", "--output-format", "text", "status"])
+        .output()
+        .unwrap();
+    assert!(agent_text.status.success());
+    let agent_text_out = String::from_utf8_lossy(&agent_text.stdout);
+    assert!(agent_text_out.starts_with("Config:"), "got: {agent_text_out:?}");
+    assert!(!agent_text_out.contains("\x1b["));
+
+    // Structured `imp.error@v1` envelopes for runtime and clap parse errors under `--agent`.
+    let rt_err = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .args(["--agent", "upgrade", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(rt_err.status.code(), Some(1));
+    let rt_stderr = String::from_utf8_lossy(&rt_err.stderr);
+    assert!(!rt_stderr.contains("\x1b[") && !rt_stderr.contains('\r'));
+    let rt_json: Value = serde_json::from_str(rt_stderr.trim()).expect("runtime error JSON");
+    assert_eq!(rt_json["ok"], false);
+    assert_eq!(rt_json["schema"], "imp.error@v1");
+    assert_eq!(rt_json["code"], "E_CONFIG");
+    assert_eq!(rt_json["exit_code"], 1);
+    assert!(rt_json["hint"].as_str().is_some_and(|h| !h.is_empty()));
+
+    let parse_err = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .args(["--agent", "no-such-subcmd"])
+        .output()
+        .unwrap();
+    assert_eq!(parse_err.status.code(), Some(2));
+    let parse_stderr = String::from_utf8_lossy(&parse_err.stderr);
+    assert!(!parse_stderr.contains("\x1b[") && !parse_stderr.contains('\r'));
+    let parse_json: Value = serde_json::from_str(parse_stderr.trim()).expect("parse error JSON");
+    assert_eq!(parse_json["ok"], false);
+    assert_eq!(parse_json["schema"], "imp.error@v1");
+    assert_eq!(parse_json["code"], "INVALID_INPUT");
+    assert_eq!(parse_json["exit_code"], 2);
+    assert!(parse_json["hint"].as_str().is_some_and(|h| !h.is_empty()));
+
+    // Missing required arg preserves `<SOURCE>` continuation line and targets `imp install --help`.
+    let missing_arg = isolated_style_imp_cmd(tmp.path())
+        .args(["--agent", "install"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_arg.status.code(), Some(2));
+    let ma_json: Value =
+        serde_json::from_slice(&missing_arg.stderr).expect("missing-arg error JSON");
+    assert!(
+        ma_json["message"].as_str().is_some_and(|m| m.contains("<SOURCE>")),
+        "expected <SOURCE> in message: {ma_json}"
+    );
+    assert!(
+        ma_json["hint"].as_str().is_some_and(|h| h.contains("install --help")),
+        "expected install --help hint: {ma_json}"
+    );
+
+    // Invalid enum value preserves `[possible values: ...]` continuation line.
+    let bad_fmt = isolated_style_imp_cmd(tmp.path())
+        .args(["--agent", "--output-format", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_fmt.status.code(), Some(2));
+    let bf_json: Value = serde_json::from_slice(&bad_fmt.stderr).expect("bad-fmt error JSON");
+    assert!(
+        bf_json["message"].as_str().is_some_and(|m| m.contains("[possible values:")),
+        "expected possible values in message: {bf_json}"
+    );
+
+    // Missing subcommand reports a missing subcommand (not the `about` text) and points to `<sub> --help`.
+    for sub in ["pkg", "secret", "upgrade", "scope"] {
+        let missing_sub = isolated_style_imp_cmd(tmp.path())
+            .args(["--agent", sub])
+            .output()
+            .unwrap();
+        assert_eq!(missing_sub.status.code(), Some(2), "sub={sub}");
+        let ms_json: Value =
+            serde_json::from_slice(&missing_sub.stderr).expect("missing-sub error JSON");
+        assert!(
+            ms_json["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("missing required subcommand") && m.contains(sub)),
+            "sub={sub}: {ms_json}"
+        );
+        assert!(
+            ms_json["hint"].as_str().is_some_and(|h| h.contains(&format!("{sub} --help"))),
+            "sub={sub}: {ms_json}"
+        );
+    }
+
+    // (d) Forced color emits styled ANSI + Unicode glyphs cleanly, still 0 `\r` on pipes.
+    let color_help = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .arg("--help")
+        .output()
+        .unwrap();
+    let ch = String::from_utf8_lossy(&color_help.stdout);
+    assert!(ch.contains("\x1b[") && ch.contains('◆') && ch.contains('▸'), "got:\n{ch}");
+    assert!(!ch.contains('\r'));
+
+    let color_status = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .arg("status")
+        .output()
+        .unwrap();
+    let cs = String::from_utf8_lossy(&color_status.stdout);
+    assert!(cs.contains("\x1b[") && cs.contains('╭') && cs.contains('◆') && cs.contains('╰'), "got:\n{cs}");
+    assert!(!cs.contains('\r') && !String::from_utf8_lossy(&color_status.stderr).contains('\r'));
+
+    let color_err = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .args(["upgrade", "check"])
+        .output()
+        .unwrap();
+    let ce = String::from_utf8_lossy(&color_err.stderr);
+    assert!(ce.contains("\x1b[") && ce.contains('✗') && ce.contains("hint:"), "got:\n{ce}");
+
+    // LC_ALL=C degrades cleanly to pure ASCII with aligned <= 80-col card borders.
+    let ascii_status = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .env("LC_ALL", "C")
+        .env("COLUMNS", "80")
+        .arg("status")
+        .output()
+        .unwrap();
+    let as_plain = impromptu::cli::style::strip_ansi(&String::from_utf8_lossy(&ascii_status.stdout));
+    assert!(as_plain.is_ascii(), "expected pure ASCII under LC_ALL=C:\n{as_plain}");
+    let card_lines: Vec<&str> = as_plain
+        .lines()
+        .filter(|l| l.starts_with('+') || l.starts_with('|'))
+        .collect();
+    assert!(card_lines.len() >= 4, "missing ASCII card:\n{as_plain}");
+    let w0 = card_lines[0].len();
+    assert!(w0 <= 80 && card_lines.iter().all(|l| l.len() == w0), "jagged ASCII card:\n{as_plain}");
+
+    let ascii_help = isolated_style_imp_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .arg("--help")
+        .output()
+        .unwrap();
+    let ah = String::from_utf8_lossy(&ascii_help.stdout);
+    assert!(ah.is_ascii(), "expected pure ASCII help under LC_ALL=C:\n{ah}");
+}

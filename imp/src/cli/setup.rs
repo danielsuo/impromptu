@@ -1593,11 +1593,7 @@ pub fn setup_service_uninstall(
 }
 
 pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
-    );
-    Ok(())
+    super::style::print_json(value)
 }
 
 pub async fn run_setup_args(
@@ -1653,18 +1649,65 @@ pub async fn run_setup_command(
             if *json || fmt == OutputFormat::Json {
                 return print_json(&report);
             }
-            let prefix = if report.dry_run { "[imp-setup] [dry-run]" } else { "[imp-setup]" };
             let cfg_action = if report.config_created {
                 if report.dry_run { "would create" } else { "created" }
             } else {
                 "preserved existing"
             };
-            println!("{prefix} Config ({cfg_action}): {}", report.config_path.display());
-            println!("{prefix} State directory: {}", report.state_dir.display());
-            if report.store_existed {
-                println!("{prefix} SQLite store (preserved existing): {}", report.store_path.display());
+            let t = super::style::Theme::stdout();
+            if t.is_human() {
+                let g = t.glyphs();
+                let badge = if report.dry_run {
+                    t.warn("[dry-run]")
+                } else {
+                    t.ok(&format!("{} ready", g.ok))
+                };
+                let path_max = t.columns.saturating_sub(36).max(20);
+                let cfg_tag = if report.config_created && !report.dry_run {
+                    t.ok(cfg_action)
+                } else if report.dry_run && report.config_created {
+                    t.warn(cfg_action)
+                } else {
+                    t.dim(cfg_action)
+                };
+                let store_tag = if report.store_existed {
+                    t.dim("preserved existing")
+                } else {
+                    t.dim("sqlite")
+                };
+                let rows = [
+                    (
+                        "Config",
+                        format!(
+                            "{}  {cfg_tag}",
+                            t.accent(&t.fit_path(&report.config_path.display().to_string(), path_max))
+                        ),
+                    ),
+                    (
+                        "State dir",
+                        t.accent(&t.fit_path(&report.state_dir.display().to_string(), path_max)),
+                    ),
+                    (
+                        "Store",
+                        format!(
+                            "{}  {store_tag}",
+                            t.accent(&t.fit_path(&report.store_path.display().to_string(), path_max))
+                        ),
+                    ),
+                ];
+                println!("{}", t.card("imp setup init", Some(&badge), &rows));
             } else {
-                println!("{prefix} SQLite store path: {}", report.store_path.display());
+                let prefix = if report.dry_run { "[imp-setup] [dry-run]" } else { "[imp-setup]" };
+                println!("{prefix} Config ({cfg_action}): {}", report.config_path.display());
+                println!("{prefix} State directory: {}", report.state_dir.display());
+                if report.store_existed {
+                    println!(
+                        "{prefix} SQLite store (preserved existing): {}",
+                        report.store_path.display()
+                    );
+                } else {
+                    println!("{prefix} SQLite store path: {}", report.store_path.display());
+                }
             }
             Ok(())
         }
@@ -1689,25 +1732,48 @@ pub async fn run_setup_command(
                 if as_json {
                     return print_json(&rep);
                 }
-                println!(
-                    "[imp-setup] Service {} ({}): installed={} state={}",
-                    rep.service_name, rep.manager, rep.installed, rep.active_state
-                );
-                println!("[imp-setup] Unit path: {}", rep.unit_path.display());
-                if let Some(p) = rep.configured_port {
-                    println!("[imp-setup] Configured port: {p}");
-                }
-                if let Some(ref b) = rep.configured_bin {
-                    println!("[imp-setup] Configured binary: {}", b.display());
-                }
-                if let Some(linger) = rep.linger_enabled {
+                let t = super::style::Theme::stdout();
+                if t.is_human() {
+                    let badge = format_service_status_badge(t, rep.installed, &rep.active_state);
+                    let path_max = t.columns.saturating_sub(20).max(20);
+                    let mut rows = vec![
+                        ("Service", format!("{} {}", t.bold(&rep.service_name), t.dim(&format!("({})", rep.manager)))),
+                        ("Unit", t.accent(&t.fit_path(&rep.unit_path.display().to_string(), path_max))),
+                    ];
+                    if let Some(p) = rep.configured_port {
+                        rows.push(("Port", t.code(&p.to_string())));
+                    }
+                    if let Some(ref b) = rep.configured_bin {
+                        rows.push(("Binary", t.dim(&t.fit_path(&b.display().to_string(), path_max))));
+                    }
+                    if let Some(linger) = rep.linger_enabled {
+                        rows.push(("Linger", if linger { t.ok("yes") } else { t.warn("no") }));
+                    }
+                    println!("{}", t.card("imp setup service", Some(&badge), &rows));
+                    for h in &rep.hints {
+                        println!("{}", t.hint_line(h));
+                    }
+                } else {
                     println!(
-                        "[imp-setup] Linux user linger: {}",
-                        if linger { "yes" } else { "no" }
+                        "[imp-setup] Service {} ({}): installed={} state={}",
+                        rep.service_name, rep.manager, rep.installed, rep.active_state
                     );
-                }
-                for h in &rep.hints {
-                    println!("[imp-setup] Hint: {h}");
+                    println!("[imp-setup] Unit path: {}", rep.unit_path.display());
+                    if let Some(p) = rep.configured_port {
+                        println!("[imp-setup] Configured port: {p}");
+                    }
+                    if let Some(ref b) = rep.configured_bin {
+                        println!("[imp-setup] Configured binary: {}", b.display());
+                    }
+                    if let Some(linger) = rep.linger_enabled {
+                        println!(
+                            "[imp-setup] Linux user linger: {}",
+                            if linger { "yes" } else { "no" }
+                        );
+                    }
+                    for h in &rep.hints {
+                        println!("[imp-setup] Hint: {h}");
+                    }
                 }
                 return Ok(());
             }
@@ -1740,8 +1806,9 @@ pub async fn run_setup_command(
                         rep.unit_path.display()
                     );
                 }
+                let te = super::style::Theme::stderr();
                 for w in &rep.warnings {
-                    eprintln!("[imp-setup] warning: {w}");
+                    eprintln!("{}", te.scoped_warning("imp-setup", w));
                 }
                 return Ok(());
             }
@@ -1802,6 +1869,52 @@ pub async fn run_setup_command(
                 dry_run: *dry_run,
             };
             run_tailscale_subcommand(&env, &opts, cfg, store, principal, as_json, ui).await
+        }
+    }
+}
+
+fn format_service_status_badge(
+    t: super::style::Theme,
+    installed: bool,
+    active_state: &str,
+) -> String {
+    if !installed {
+        return t.dim("not installed");
+    }
+    let g = t.glyphs();
+    match active_state {
+        "active" | "loaded" => t.ok(&format!("{} {active_state}", g.ok)),
+        "failed" => t.err(&format!("{} {active_state}", g.err)),
+        "activating" | "deactivating" | "reloading" | "unknown" => {
+            t.warn(&format!("{} {active_state}", g.warn))
+        }
+        "inactive" | "unloaded" => t.dim(&format!("{} {active_state}", g.dot)),
+        other => t.warn(&format!("{} {other}", g.warn)),
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::format_service_status_badge;
+    use crate::cli::style::{OutputMode, Theme};
+
+    #[test]
+    fn service_status_badge_maps_active_failed_transitional_and_stopped_states() {
+        let t = Theme::new(OutputMode::Human, true, 80, true);
+        assert_eq!(format_service_status_badge(t, false, "not_installed"), t.dim("not installed"));
+        for st in ["active", "loaded"] {
+            assert_eq!(format_service_status_badge(t, true, st), t.ok(&format!("✓ {st}")));
+        }
+        let failed = format_service_status_badge(t, true, "failed");
+        assert_eq!(failed, t.err("✗ failed"));
+        assert!(!failed.contains('✓'));
+        for st in ["activating", "deactivating", "reloading", "unknown", "maintenance"] {
+            assert_eq!(format_service_status_badge(t, true, st), t.warn(&format!("! {st}")));
+        }
+        for st in ["inactive", "unloaded"] {
+            let b = format_service_status_badge(t, true, st);
+            assert_eq!(b, t.dim(&format!("· {st}")));
+            assert!(!b.contains('✓'));
         }
     }
 }

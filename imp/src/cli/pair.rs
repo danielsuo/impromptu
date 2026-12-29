@@ -32,7 +32,6 @@ use zeroize::Zeroizing;
 pub const DEFAULT_PAIR_TTL_SECS: u64 = 300;
 /// Default poll interval for live TTY pairing-redemption confirmation.
 pub const DEFAULT_PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const MAX_TERMINAL_COLUMNS: usize = 1000;
 const TAILSCALE_DNS_SUFFIXES: [&str; 2] = [".ts.net", ".beta.tailscale.net"];
 const VIRTUAL_IFACE_PREFIXES: [&str; 7] =
     ["docker", "veth", "br-", "virbr", "cni", "flannel", "podman"];
@@ -614,31 +613,9 @@ pub struct TerminalCaps {
     pub columns: Option<usize>,
 }
 
-pub(crate) fn detect_utf8_locale(
-    lc_all: Option<&str>,
-    lc_ctype: Option<&str>,
-    lang: Option<&str>,
-) -> bool {
-    let chosen = [lc_all, lc_ctype, lang]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|s| !s.is_empty());
-    match chosen {
-        None => true,
-        Some(val) => {
-            let lc = val.to_ascii_lowercase();
-            lc.contains("utf-8") || lc.contains("utf8")
-        }
-    }
-}
-
-fn parse_columns(raw: &str) -> Option<usize> {
-    raw.trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|&c| (1..=MAX_TERMINAL_COLUMNS).contains(&c))
-}
+#[cfg(test)]
+use super::style::detect_utf8_locale;
+use super::style::parse_columns;
 
 fn detect_tty_columns_via_stty() -> Option<usize> {
     let stty = find_in_path("stty")?;
@@ -659,14 +636,9 @@ fn detect_tty_columns_via_stty() -> Option<usize> {
 impl TerminalCaps {
     pub fn detect() -> Self {
         let is_tty = std::io::stdout().is_terminal();
-        let dumb = std::env::var("TERM")
-            .ok()
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"));
-        let no_color = std::env::var_os("NO_COLOR").is_some();
-        let lc_all = std::env::var("LC_ALL").ok();
-        let lc_ctype = std::env::var("LC_CTYPE").ok();
-        let lang = std::env::var("LANG").ok();
-        let utf8 = detect_utf8_locale(lc_all.as_deref(), lc_ctype.as_deref(), lang.as_deref());
+        let dumb = super::style::env_is_dumb_term();
+        let no_color = super::style::env_no_color() || super::style::is_agent();
+        let utf8 = super::style::env_is_utf8();
         let columns = std::env::var("COLUMNS")
             .ok()
             .and_then(|s| parse_columns(&s))
@@ -950,15 +922,24 @@ fn create_and_render_pairing_with_caps(
             "opened_url": opened_url,
             "error": open_err,
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-        );
+        super::style::print_json(&payload)?;
     } else {
         if !out.device_auth_enabled {
-            eprintln!(
-                "[imp-pair] note: [ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp setup' / 'imp setup tailscale') so imp ui accepts paired devices."
-            );
+            let te = super::style::Theme::stderr();
+            if te.is_human() {
+                eprintln!(
+                    "{}",
+                    te.warn_line("[ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp setup' / 'imp setup tailscale') so imp ui accepts paired devices.")
+                );
+            } else {
+                eprintln!(
+                    "[imp-pair] note: [ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp setup' / 'imp setup tailscale') so imp ui accepts paired devices."
+                );
+            }
+        }
+        let t = super::style::Theme::stdout();
+        if t.is_human() {
+            println!("{}", t.header("Pair device", Some("single-use code")));
         }
         let card = render_pair_card_text(&out, &qr_display, tailnet_name, opened_url.as_deref());
         print!("{card}");
@@ -1270,17 +1251,22 @@ pub(crate) async fn create_render_and_maybe_wait_pairing(
     let (out, is_loopback) = create_and_render_pairing_with_caps(ui, render_opts, caps)?;
     let should_wait = caps.is_tty
         && !as_json
+        && !super::style::is_agent()
         && !no_wait
         && out.device_auth_enabled
         && (!is_loopback || force_qr || opened);
     if !should_wait {
         return Ok(out);
     }
-    println!(
-        "\nWaiting for phone to scan and pair (press Ctrl-C to stop waiting; code expires in {})...",
+    let wait_msg = format!(
+        "Waiting for phone to scan and pair (press Ctrl-C to stop waiting; code expires in {})...",
         format_ttl_human(out.expires_in)
     );
-    let _ = std::io::stdout().flush();
+    let spinner = super::style::Spinner::start(&wait_msg);
+    if !spinner.is_active() {
+        println!("\n{wait_msg}");
+        let _ = std::io::stdout().flush();
+    }
     let cancel = CancellationToken::new();
     let sig_cancel = cancel.clone();
     let sig_task = tokio::spawn(async move {
@@ -1303,8 +1289,15 @@ pub(crate) async fn create_render_and_maybe_wait_pairing(
     .await;
     sig_task.abort();
     let _ = sig_task.await;
+    spinner.finish_clear();
     let outcome = outcome?;
-    println!("{}", format_pair_wait_outcome(&out.pairing_id, &outcome));
+    let t = super::style::Theme::stdout();
+    let outcome_text = format_pair_wait_outcome(&out.pairing_id, &outcome);
+    if matches!(outcome, PairWaitOutcome::Paired(_)) {
+        println!("{}", t.ok_line(&outcome_text));
+    } else {
+        println!("{}", t.warn_line(&outcome_text));
+    }
     let _ = std::io::stdout().flush();
     Ok(out)
 }
@@ -1525,8 +1518,8 @@ fn print_cloud_bootstrap_output(
             "expires_at_ms": out.expires_at_ms,
         });
         let rendered = Zeroizing::new(
-            serde_json::to_string_pretty(&payload)
-                .map_err(|e| PairCliError::new(1, "E_PAIR_FAILED", e.to_string(), true))?,
+            super::style::format_json(&payload)
+                .map_err(|e| PairCliError::new(1, "E_PAIR_FAILED", e, true))?,
         );
         println!("{}", *rendered);
     } else {
@@ -1784,19 +1777,20 @@ pub fn run_pair_command_typed(
                 .map_err(PairCliError::plain)?;
             if as_json {
                 let payload = json!({ "ok": true, "devices": devices });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload)
-                        .map_err(|e| PairCliError::plain(e.to_string()))?
-                );
+                super::style::print_json(&payload).map_err(PairCliError::plain)?;
                 return Ok(());
             }
+            let t = super::style::Theme::stdout();
             if devices.is_empty() {
-                println!("No paired devices found.");
+                println!("{}", t.dim("No paired devices found."));
                 return Ok(());
+            }
+            if t.is_human() {
+                println!("{}", t.header("Paired devices", Some(&format!("{}", devices.len()))));
             }
             for dev in &devices {
-                let status = if dev.revoked_at_ms.is_some() { "revoked" } else { "active" };
+                let revoked = dev.revoked_at_ms.is_some();
+                let status = if revoked { "revoked" } else { "active" };
                 let scopes: Vec<&str> = dev.scopes.iter().map(|s| s.as_str()).collect();
                 let platform = dev.platform.as_deref().unwrap_or("-");
                 let ts_login = dev
@@ -1804,15 +1798,30 @@ pub fn run_pair_command_typed(
                     .as_deref()
                     .map(|l| format!(" ts={l}"))
                     .unwrap_or_default();
-                println!(
-                    "{}  {:<7}  {:<9}  {:<12}  {}{}",
-                    dev.device_id,
-                    status,
-                    scopes.join(","),
-                    platform,
-                    dev.label,
-                    ts_login
-                );
+                if t.is_human() {
+                    let g = t.glyphs();
+                    let mark = if revoked { t.dim(g.dot) } else { t.ok(g.ok) };
+                    let st_pad = format!("{status:<7}");
+                    let st = if revoked { t.dim(&st_pad) } else { t.ok(&st_pad) };
+                    println!(
+                        "  {mark} {}  {st}  {}  {}  {}{}",
+                        t.code(&dev.device_id),
+                        t.accent(&format!("{:<9}", scopes.join(","))),
+                        t.dim(&format!("{platform:<12}")),
+                        t.bold(&dev.label),
+                        t.dim(&ts_login)
+                    );
+                } else {
+                    println!(
+                        "{}  {:<7}  {:<9}  {:<12}  {}{}",
+                        dev.device_id,
+                        status,
+                        scopes.join(","),
+                        platform,
+                        dev.label,
+                        ts_login
+                    );
+                }
             }
             Ok(())
         }
@@ -1834,24 +1843,24 @@ pub fn run_pair_command_typed(
                     "already_revoked": res.already_revoked,
                     "revoked_count": res.revoked_count,
                 });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload)
-                        .map_err(|e| PairCliError::plain(e.to_string()))?
-                );
+                super::style::print_json(&payload).map_err(PairCliError::plain)?;
                 return Ok(());
             }
+            let t = super::style::Theme::stdout();
             if res.all {
                 if res.revoked_count == 0 {
-                    println!("No active paired devices to revoke.");
+                    println!("{}", t.dim("No active paired devices to revoke."));
                 } else {
-                    println!("Revoked {} active paired device(s).", res.revoked_count);
+                    println!(
+                        "{}",
+                        t.ok_line(&format!("Revoked {} active paired device(s).", res.revoked_count))
+                    );
                 }
             } else if let Some(ref id) = res.device_id {
                 if res.already_revoked {
-                    println!("Device {id} was already revoked.");
+                    println!("{}", t.dim(&format!("Device {id} was already revoked.")));
                 } else {
-                    println!("Revoked device {id}.");
+                    println!("{}", t.ok_line(&format!("Revoked device {}.", t.code(id))));
                 }
             }
             Ok(())

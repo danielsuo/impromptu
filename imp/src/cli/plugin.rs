@@ -16,9 +16,7 @@ pub fn target_config_path(explicit: Option<&Path>) -> PathBuf {
 }
 
 pub(super) fn cmd_schema() -> Result<(), String> {
-    let s = serde_json::to_string_pretty(&protocol_schema()).map_err(|e| e.to_string())?;
-    println!("{s}");
-    Ok(())
+    super::style::print_json(&protocol_schema())
 }
 
 pub(super) async fn cmd_test(

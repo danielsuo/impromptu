@@ -1116,9 +1116,14 @@ impl SuperviseRunner {
             }
         });
 
+        let spinner = crate::cli::style::Spinner::start_if(
+            self.output_format == OutputFormat::Text,
+            "Starting detached Impromptu supervisor...",
+        );
         let ready = match rx.recv_timeout(DETACH_READY_TIMEOUT) {
             Ok(v) => v,
             Err(e) => {
+                spinner.finish_clear();
                 let _ = group.kill_group();
                 let _ = group.wait();
                 return Err(format!(
@@ -1128,19 +1133,33 @@ impl SuperviseRunner {
             }
         };
         group.disarm();
+        spinner.finish_clear();
 
         match self.output_format {
             OutputFormat::Json | OutputFormat::Jsonl => {
                 println!("{ready}");
             }
             OutputFormat::Text => {
-                println!(
-                    "Impromptu detached supervisor started (pid={}, ui={}, store={}, sock={})",
-                    ready["supervisor_pid"],
-                    ready["ui_url"].as_str().unwrap_or(""),
-                    ready["store_url"].as_str().unwrap_or(""),
-                    self.layout.supervise_sock.display()
-                );
+                let t = crate::cli::style::Theme::stdout();
+                let ui_url = ready["ui_url"].as_str().unwrap_or("");
+                let store_url = ready["store_url"].as_str().unwrap_or("");
+                let sock = self.layout.supervise_sock.display().to_string();
+                if t.is_human() {
+                    let badge = t.ok(&format!("{} detached", t.glyphs().ok));
+                    let path_max = t.columns.saturating_sub(16).max(20);
+                    let rows = [
+                        ("UI", t.code(ui_url)),
+                        ("Store", t.accent(store_url)),
+                        ("PID", t.bold(&ready["supervisor_pid"].to_string())),
+                        ("Socket", t.dim(&t.fit_path(&sock, path_max))),
+                    ];
+                    println!("{}", t.card("Impromptu supervisor", Some(&badge), &rows));
+                } else {
+                    println!(
+                        "Impromptu detached supervisor started (pid={}, ui={}, store={}, sock={})",
+                        ready["supervisor_pid"], ui_url, store_url, sock
+                    );
+                }
             }
         }
         let _ = std::io::stdout().flush();
@@ -1255,8 +1274,13 @@ impl SuperviseRunner {
         )>,
     ) -> Result<(), String> {
         let mut triad = TriadChildren::new();
+        let spinner = crate::cli::style::Spinner::start_if(
+            self.output_format == OutputFormat::Text,
+            "Booting Impromptu triad (state, ui, lead)...",
+        );
         let (mut store_url, ui_url) =
             self.start_triad(&imp_bin, boot, &mut triad, status_state).await?;
+        spinner.finish_clear();
 
         let ready_json = json!({
             "event": "triad_ready",
@@ -1269,10 +1293,27 @@ impl SuperviseRunner {
         });
         match self.output_format {
             OutputFormat::Json | OutputFormat::Jsonl => println!("{ready_json}"),
-            OutputFormat::Text => println!(
-                "Impromptu triad ready: ui={ui_url} store={store_url} agent=lead (sock={})",
-                self.layout.supervise_sock.display()
-            ),
+            OutputFormat::Text => {
+                let t = crate::cli::style::Theme::stdout();
+                let sock = self.layout.supervise_sock.display().to_string();
+                if t.is_human() {
+                    let g = t.glyphs();
+                    let badge = t.ok(&format!("{} ready", g.ok));
+                    let path_max = t.columns.saturating_sub(16).max(20);
+                    let rows = [
+                        ("UI", t.code(&ui_url)),
+                        ("Store", t.accent(&store_url)),
+                        ("Agent", format!("{} {}", t.ok(g.ok), t.bold("lead"))),
+                        ("Socket", t.dim(&t.fit_path(&sock, path_max))),
+                    ];
+                    println!("{}", t.card("Impromptu triad", Some(&badge), &rows));
+                    println!("{}", t.dim("  Press Ctrl-C to stop all supervised processes."));
+                } else {
+                    println!(
+                        "Impromptu triad ready: ui={ui_url} store={store_url} agent=lead (sock={sock})"
+                    );
+                }
+            }
         }
         let _ = std::io::stdout().flush();
 

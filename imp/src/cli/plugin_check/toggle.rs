@@ -52,15 +52,22 @@ fn resolve_toggle_scope(
 }
 
 fn print_toggle_impact(impact: &ToggleImpact) {
+    let te = crate::cli::style::Theme::stderr();
+    let g = te.glyphs();
     let verb = if impact.enabled { "enable" } else { "disable" };
-    eprintln!("! contract impact for `{verb} {}` (scope '{}'):", impact.plugin, impact.scope);
+    eprintln!(
+        "{} contract impact for `{verb} {}` (scope '{}'):",
+        te.warn(g.warn),
+        te.bold(&impact.plugin),
+        impact.scope
+    );
     for f in impact
         .blocking_requires
         .iter()
         .chain(&impact.unowned_tables)
         .chain(&impact.duplicate_owners)
     {
-        eprintln!("  ✗ [blocking] {}", f.message);
+        eprintln!("  {} [blocking] {}", te.err(g.err), f.message);
     }
     for f in impact
         .dangling_on
@@ -68,21 +75,21 @@ fn print_toggle_impact(impact: &ToggleImpact) {
         .chain(&impact.orphan_emits)
         .chain(&impact.incomplete_state_pairs)
     {
-        eprintln!("  ! [warning] {}", f.message);
+        eprintln!("  {} [warning] {}", te.warn(g.warn), f.message);
     }
     if impact.connected_group.len() > 1 {
         eprintln!(
-            "  → connected group: {} (pass --with-connected to {verb} together, or --yes to force)",
+            "  {} connected group: {} (pass --with-connected to {verb} together, or --yes to force)",
+            te.accent(g.arrow),
             impact.connected_group.join(", ")
         );
     } else {
-        eprintln!("  → pass --yes to proceed despite contract impact");
+        eprintln!("  {} pass --yes to proceed despite contract impact", te.accent(g.arrow));
     }
 }
 
 fn emit_toggle_json(payload: &Value) -> Result<(), String> {
-    println!("{}", serde_json::to_string_pretty(payload).map_err(|e| e.to_string())?);
-    Ok(())
+    crate::cli::style::print_json(payload)
 }
 
 fn render_dry_run_toggle(
@@ -103,10 +110,12 @@ fn render_dry_run_toggle(
     if impact.requires_confirmation() {
         print_toggle_impact(impact);
     } else {
+        let t = crate::cli::style::Theme::stdout();
         let verb = if opts.enabled { "enable" } else { "disable" };
         println!(
-            "✓ dry-run: would {verb} [{}] in scope '{scope}' with 0 contract issues",
-            target_groups.join(", ")
+            "{} dry-run: would {verb} [{}] in scope '{scope}' with 0 contract issues",
+            t.ok(t.glyphs().ok),
+            t.bold(&target_groups.join(", "))
         );
     }
     Ok(())
@@ -177,8 +186,14 @@ pub(crate) fn cmd_toggle_group(opts: ToggleGroupOpts<'_>) -> Result<(), String> 
             "impact": impact,
         }))?;
     } else {
+        let t = crate::cli::style::Theme::stdout();
         let verb = if opts.enabled { "enabled" } else { "disabled" };
-        println!("✓ {verb} [{}] in scope '{scope}' ({})", target_groups.join(", "), cfg_path.display());
+        println!(
+            "{} {verb} [{}] in scope '{scope}' ({})",
+            t.ok(t.glyphs().ok),
+            t.bold(&target_groups.join(", ")),
+            t.dim(&cfg_path.display().to_string())
+        );
     }
     Ok(())
 }
@@ -287,7 +302,14 @@ pub(crate) async fn cmd_sync_manifest(
             .parse()
             .map_err(|e| format!("rendered invalid TOML for {}: {e}", manifest_path.display()))?;
         write_file_atomic(&manifest_path, rendered.as_bytes())?;
-        println!("✓ synced {} ({} tool(s)) -> {}", spec.name, live_tools.len(), manifest_path.display());
+        let t = crate::cli::style::Theme::stdout();
+        println!(
+            "{} synced {} ({} tool(s)) -> {}",
+            t.ok(t.glyphs().ok),
+            t.bold(&spec.name),
+            live_tools.len(),
+            t.accent(&manifest_path.display().to_string())
+        );
     }
     Ok(())
 }

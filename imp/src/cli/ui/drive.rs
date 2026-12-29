@@ -208,7 +208,7 @@ fn opt_str(m: &mut Map<String, Value>, k: &str, v: Option<&str>) {
 
 fn print_val(v: &Value, as_json: bool, summary: impl FnOnce(&Value)) -> Result<(), UiCliError> {
     if as_json {
-        let s = serde_json::to_string_pretty(v).map_err(|e| UiCliError::local("E_INTERNAL", e.to_string(), true))?;
+        let s = crate::cli::style::format_json(v).map_err(|e| UiCliError::local("E_INTERNAL", e, true))?;
         println!("{s}");
     } else {
         summary(v);
@@ -233,7 +233,7 @@ pub(super) async fn cmd_state(o: DriveStateOpts<'_>) -> Result<(), UiCliError> {
         let tab = b.get("tab_id").and_then(Value::as_str).unwrap_or("-");
         let taint = b.get("surface_tainted").and_then(Value::as_bool).unwrap_or(false);
         println!("tab={tab} surface_tainted={taint}");
-        if let Ok(s) = serde_json::to_string_pretty(b.get("state").unwrap_or(b)) { println!("{s}"); }
+        if let Ok(s) = crate::cli::style::format_json(b.get("state").unwrap_or(b)) { println!("{s}"); }
     })
 }
 
@@ -291,6 +291,6 @@ pub(super) async fn cmd_call(o: DriveCallOpts<'_>) -> Result<(), UiCliError> {
     if let Some(ep) = o.expect_epoch { m.insert("expect_epoch".into(), ep.into()); }
     let body = post_drive("/api/ui/call", o.url, o.store, m, o.timeout_ms, o.as_json).await?;
     print_val(&body, o.as_json, |b| {
-        if let Ok(s) = serde_json::to_string_pretty(b.get("result").unwrap_or(b)) { println!("{s}"); }
+        if let Ok(s) = crate::cli::style::format_json(b.get("result").unwrap_or(b)) { println!("{s}"); }
     })
 }

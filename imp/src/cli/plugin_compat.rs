@@ -187,24 +187,27 @@ fn resolve_local_targets(args: &CompatArgs, cfg: Option<&Path>) -> Result<Vec<Pa
 
 fn render_compat_sweep(sweep: &CompatSweepReport, json_out: bool) -> Result<(), String> {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(sweep).map_err(|e| e.to_string())?);
-        return Ok(());
+        return super::style::print_json(sweep);
     }
+    let t = super::style::Theme::stdout();
+    let te = super::style::Theme::stderr();
+    let g = t.glyphs();
+    let ge = te.glyphs();
     if sweep.schema_compatible {
-        println!("✓ core::rpc v{} schema compatibility verified", sweep.rpc_version);
+        println!("{} core::rpc v{} schema compatibility verified", t.ok(g.ok), sweep.rpc_version);
     } else {
         for e in &sweep.schema_errors {
-            eprintln!("✗ schema: {e}");
+            eprintln!("{} schema: {e}", te.err(ge.err));
         }
     }
     for p in &sweep.plugins {
         if p.findings.is_empty() {
-            println!("✓ {} — {}", p.plugin, p.manifest);
+            println!("{} {} {} {}", t.ok(g.ok), t.bold(&p.plugin), t.dim(g.dash), t.dim(&p.manifest));
         } else {
-            let marker = if p.ok { "⚠" } else { "✗" };
-            eprintln!("{marker} {} — {}", p.plugin, p.manifest);
+            let marker = if p.ok { te.warn(ge.warn) } else { te.err(ge.err) };
+            eprintln!("{marker} {} {} {}", te.bold(&p.plugin), te.dim(ge.dash), te.dim(&p.manifest));
             for f in &p.findings {
-                eprintln!("  - [{}] {}", f.path, f.message);
+                eprintln!("  - [{}] {}", te.accent(&f.path), f.message);
             }
         }
     }

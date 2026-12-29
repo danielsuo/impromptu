@@ -746,14 +746,22 @@ pub(super) fn cmd_check(path: &Path, cfg: Option<&Path>, strict: bool, as_json: 
     }
     report.ok = report.errors.is_empty();
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        crate::cli::style::print_json(&report)?;
     } else if report.ok {
+        let t = crate::cli::style::Theme::stdout();
+        let g = t.glyphs();
         println!(
-            "✓ {} ({}, {} widget(s), {} layout(s)) — static UI check OK",
-            report.target, report.kind, report.widgets_checked, report.layouts_checked
+            "{} {} ({}, {} widget(s), {} layout(s)) {} static UI check OK",
+            t.ok(g.ok),
+            t.bold(&report.target),
+            report.kind,
+            report.widgets_checked,
+            report.layouts_checked,
+            t.dim(g.dash)
         );
     } else {
-        eprintln!("✗ {} ({})", report.target, report.kind);
+        let te = crate::cli::style::Theme::stderr();
+        eprintln!("{} {} ({})", te.err(te.glyphs().err), te.bold(&report.target), report.kind);
         for err in &report.errors {
             eprintln!("  - {err}");
         }

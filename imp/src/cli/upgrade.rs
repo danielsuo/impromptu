@@ -182,9 +182,19 @@ fn spawn_stage_log_printer(
 ) -> (mpsc::UnboundedSender<UpdateStageEvent>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<UpdateStageEvent>();
     let handle = tokio::spawn(async move {
+        let t = super::style::Theme::stderr();
         while let Some(ev) = rx.recv().await {
             if stream_logs {
-                eprintln!("[upgrade:{:?}] {}", ev.stage, ev.message);
+                if t.is_human() {
+                    eprintln!(
+                        "{} {} {}",
+                        t.step(t.glyphs().step),
+                        t.dim(&format!("{:?}", ev.stage)),
+                        ev.message
+                    );
+                } else {
+                    eprintln!("[upgrade:{:?}] {}", ev.stage, ev.message);
+                }
             }
         }
     });
@@ -195,26 +205,39 @@ async fn run_upgrade_check(cfg_path: Option<&Path>, as_json: bool) -> Result<(),
     let cfg = load_upgrade_config(cfg_path)?;
     let det = build_detector(&cfg)
         .ok_or_else(|| "no [upgrade] detector or check_cmd configured".to_string())?;
+    let spinner = super::style::Spinner::start_if(
+        !as_json,
+        format!("Checking for updates ({})...", det.kind()),
+    );
     let cand = det.probe().await?;
+    spinner.finish_clear();
     if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "available": cand.is_some(),
-                "detector": det.kind(),
-                "candidate": cand,
-            }))
-            .map_err(|e| e.to_string())?
-        );
+        super::style::print_json(&json!({
+            "available": cand.is_some(),
+            "detector": det.kind(),
+            "candidate": cand,
+        }))?;
     } else if let Some(c) = cand {
-        println!(
-            "upgrade available ({}): {} -> {}",
-            c.source,
-            c.current_rev.as_deref().unwrap_or("unknown"),
-            c.target_rev
-        );
+        let t = super::style::Theme::stdout();
+        let cur = c.current_rev.as_deref().unwrap_or("unknown");
+        if t.is_human() {
+            let g = t.glyphs();
+            println!(
+                "{} {} {} {} {} {}",
+                t.warn(g.step),
+                t.bold("upgrade available"),
+                t.dim(&format!("({})", c.source)),
+                t.dim(cur),
+                t.dim(g.arrow),
+                t.code(&c.target_rev)
+            );
+            println!("{}", t.hint_line("run `imp upgrade sync` to install"));
+        } else {
+            println!("upgrade available ({}): {cur} -> {}", c.source, c.target_rev);
+        }
     } else {
-        println!("up-to-date ({})", det.kind());
+        let t = super::style::Theme::stdout();
+        println!("{}", t.ok_line(&format!("up-to-date ({})", det.kind())));
     }
     Ok(())
 }
@@ -232,52 +255,84 @@ async fn run_upgrade_sync(
     let runner = build_oss_pipeline(&cfg)
         .ok_or_else(|| "no [upgrade] pipeline configured (or [upgrade].enabled = false)".to_string())?;
     if dry_run {
+        let spinner = super::style::Spinner::start_if(!as_json, "Checking upgrade pipeline...");
         let cand = runner.detector.probe().await?;
+        spinner.finish_clear();
         if as_json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "dry_run": true,
-                    "detector": runner.detector.kind(),
-                    "updater": runner.updater.kind(),
-                    "autoreloader": runner.autoreloader.kind(),
-                    "candidate": cand,
-                }))
-                .map_err(|e| e.to_string())?
-            );
+            super::style::print_json(&json!({
+                "dry_run": true,
+                "detector": runner.detector.kind(),
+                "updater": runner.updater.kind(),
+                "autoreloader": runner.autoreloader.kind(),
+                "candidate": cand,
+            }))?;
         } else {
-            println!(
-                "[dry-run] upgrade sync ({} -> {} -> {}) available={}",
-                runner.detector.kind(),
-                runner.updater.kind(),
-                runner.autoreloader.kind(),
-                cand.is_some()
-            );
+            let t = super::style::Theme::stdout();
+            if t.is_human() {
+                let g = t.glyphs();
+                let avail = if cand.is_some() { t.warn("available") } else { t.ok("up-to-date") };
+                println!(
+                    "{} {} {} {} {} {} {} {} {avail}",
+                    t.warn("[dry-run]"),
+                    t.bold("upgrade sync"),
+                    t.accent(runner.detector.kind()),
+                    t.dim(g.arrow),
+                    t.accent(runner.updater.kind()),
+                    t.dim(g.arrow),
+                    t.accent(runner.autoreloader.kind()),
+                    t.dim(g.dot),
+                );
+            } else {
+                println!(
+                    "[dry-run] upgrade sync ({} -> {} -> {}) available={}",
+                    runner.detector.kind(),
+                    runner.updater.kind(),
+                    runner.autoreloader.kind(),
+                    cand.is_some()
+                );
+            }
         }
         return Ok(());
     }
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let stream_logs = !as_json;
     let log_task = tokio::spawn(async move {
+        let t = super::style::Theme::stderr();
         while let Some(line) = rx.recv().await {
             if stream_logs {
-                eprintln!("[upgrade] {line}");
+                if t.is_human() {
+                    eprintln!("{}", t.step_line(&line));
+                } else {
+                    eprintln!("[upgrade] {line}");
+                }
             }
         }
     });
     let report = runner.run_once(force, tx).await?;
     let _ = log_task.await;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        super::style::print_json(&report)?;
     } else if !report.changed {
-        println!("upgrade sync: up-to-date");
+        println!("{}", super::style::Theme::stdout().ok_line("upgrade sync: up-to-date"));
     } else if report.deferred_busy {
-        println!("upgrade sync: deferred (busy agents: {})", report.busy_agents.join(", "));
-    } else {
+        let t = super::style::Theme::stdout();
         println!(
-            "upgrade sync: applied rev={} reloaded={}",
-            report.new_rev.as_deref().unwrap_or("unknown"),
-            report.reloaded
+            "{}",
+            t.warn_line(&format!(
+                "upgrade sync: deferred (busy agents: {})",
+                report.busy_agents.join(", ")
+            ))
+        );
+    } else {
+        let t = super::style::Theme::stdout();
+        let rev = report.new_rev.as_deref().unwrap_or("unknown");
+        println!(
+            "{}",
+            t.ok_line(&format!(
+                "upgrade sync: applied rev={} reloaded={}",
+                t.code(rev),
+                report.reloaded
+            ))
         );
     }
     Ok(())
@@ -298,18 +353,48 @@ async fn run_upgrade_status(
     let snap =
         build_upgrade_status_snapshot(&layout, store_url, None, live_status.is_some()).await?;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?);
+        super::style::print_json(&snap)?;
     } else {
-        println!(
-            "upgrade status: current={} lkg={} lkg.prev={} supervisor_live={} head_sync_busy={}",
-            snap.current_slot.as_deref().unwrap_or("none"),
-            snap.lkg_slot.as_deref().unwrap_or("none"),
-            snap.lkg_prev_slot.as_deref().unwrap_or("none"),
-            snap.supervisor_live,
-            snap.head_sync_busy
-        );
-        if !snap.quarantined_slots.is_empty() {
-            println!("quarantined slots: {}", snap.quarantined_slots.join(", "));
+        let t = super::style::Theme::stdout();
+        if t.is_human() {
+            let g = t.glyphs();
+            let slot_fmt = |s: Option<&str>| match s {
+                Some(v) => t.code(v),
+                None => t.dim("none"),
+            };
+            let sup = if snap.supervisor_live {
+                format!("{} {}", t.ok(g.ok), t.ok("live"))
+            } else {
+                format!("{} {}", t.dim(g.dot), t.dim("offline"))
+            };
+            let sync = if snap.head_sync_busy {
+                format!("{} {}", t.warn(g.warn), t.warn("busy"))
+            } else {
+                t.dim("idle")
+            };
+            let mut rows = vec![
+                ("Current", slot_fmt(snap.current_slot.as_deref())),
+                ("LKG", slot_fmt(snap.lkg_slot.as_deref())),
+                ("Previous", slot_fmt(snap.lkg_prev_slot.as_deref())),
+                ("Supervisor", sup),
+                ("Head sync", sync),
+            ];
+            if !snap.quarantined_slots.is_empty() {
+                rows.push(("Quarantined", t.warn(&snap.quarantined_slots.join(", "))));
+            }
+            println!("{}", t.card("upgrade status", None, &rows));
+        } else {
+            println!(
+                "upgrade status: current={} lkg={} lkg.prev={} supervisor_live={} head_sync_busy={}",
+                snap.current_slot.as_deref().unwrap_or("none"),
+                snap.lkg_slot.as_deref().unwrap_or("none"),
+                snap.lkg_prev_slot.as_deref().unwrap_or("none"),
+                snap.supervisor_live,
+                snap.head_sync_busy
+            );
+            if !snap.quarantined_slots.is_empty() {
+                println!("quarantined slots: {}", snap.quarantined_slots.join(", "));
+            }
         }
     }
     Ok(())
@@ -409,14 +494,23 @@ async fn run_upgrade_stage(
 
     let report = stage_res?;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        super::style::print_json(&report)?;
     } else {
+        let t = super::style::Theme::stdout();
+        let sha = if t.is_human() {
+            super::style::short_sha(&report.bin_sha256)
+        } else {
+            report.bin_sha256.as_str()
+        };
         println!(
-            "staged slot={} dir={} sha256={} canary_passed={}",
-            report.slot_id,
-            report.staging_dir.display(),
-            report.bin_sha256,
-            report.canary_passed
+            "{}",
+            t.ok_line(&format!(
+                "staged slot={} dir={} sha256={} canary_passed={}",
+                t.code(&report.slot_id),
+                t.accent(&report.staging_dir.display().to_string()),
+                t.dim(sha),
+                report.canary_passed
+            ))
         );
     }
     Ok(())
@@ -472,9 +566,14 @@ async fn run_upgrade_apply(
                 soak_secs: *soak_secs,
                 force: *force,
             };
+            let spinner = super::style::Spinner::start_if(
+                !as_json,
+                "Applying update via live supervisor...",
+            );
             let resp = send_supervise_request(&layout.supervise_sock, &req).await?;
+            spinner.finish_clear();
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                super::style::print_json(&resp)?;
             }
             if !resp.ok {
                 if let Some(SelfUpdateOutcome::RolledBack {
@@ -491,10 +590,9 @@ async fn run_upgrade_apply(
                 return Err(resp.error.unwrap_or_else(|| "supervisor apply_update failed".into()));
             }
             if !as_json {
-                println!(
-                    "upgrade apply: active_slot={}",
-                    resp.active_slot.as_deref().unwrap_or("unknown")
-                );
+                let t = super::style::Theme::stdout();
+                let active = resp.active_slot.as_deref().unwrap_or("unknown");
+                println!("{}", t.ok_line(&format!("upgrade apply: active_slot={}", t.code(active))));
             }
             return Ok(());
         }
@@ -518,12 +616,16 @@ async fn run_upgrade_apply(
     let outcome = outcome?;
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())?);
+        super::style::print_json(&outcome)?;
     }
     match outcome {
         SelfUpdateOutcome::Applied { new_slot, .. } => {
             if !as_json {
-                println!("upgrade apply: applied slot={new_slot}");
+                let t = super::style::Theme::stdout();
+                println!(
+                    "{}",
+                    t.ok_line(&format!("upgrade apply: applied slot={}", t.code(&new_slot)))
+                );
             }
             Ok(())
         }
@@ -565,17 +667,17 @@ async fn run_upgrade_rollback(
         };
         let restored = rollback_binaries(dir, &names, dry_run)?;
         if as_json {
+            super::style::print_json(&json!({ "dry_run": dry_run, "restored": restored }))?;
+        } else {
+            let t = super::style::Theme::stdout();
+            let prefix = if dry_run { format!("{} ", t.warn("[dry-run]")) } else { String::new() };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({ "dry_run": dry_run, "restored": restored }))
-                    .map_err(|e| e.to_string())?
-            );
-        } else {
-            println!(
-                "{}rollback: restored {} binary(ies) in {}",
-                if dry_run { "[dry-run] " } else { "" },
-                restored.len(),
-                dir.display()
+                t.ok_line(&format!(
+                    "{prefix}rollback: restored {} binary(ies) in {}",
+                    t.bold(&restored.len().to_string()),
+                    t.accent(&dir.display().to_string())
+                ))
             );
         }
         return Ok(());
@@ -586,20 +688,18 @@ async fn run_upgrade_rollback(
         let current = read_slot_symlink(&layout.current_slot_link())?;
         let lkg = read_slot_symlink(&layout.lkg_slot_link())?;
         if as_json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "dry_run": true,
-                    "current_slot": current,
-                    "lkg_slot": lkg,
-                }))
-                .map_err(|e| e.to_string())?
-            );
+            super::style::print_json(&json!({
+                "dry_run": true,
+                "current_slot": current,
+                "lkg_slot": lkg,
+            }))?;
         } else {
+            let t = super::style::Theme::stdout();
             println!(
-                "[dry-run] slot rollback: current={} -> lkg={}",
-                current.as_deref().unwrap_or("none"),
-                lkg.as_deref().unwrap_or("none")
+                "{} slot rollback: current={} -> lkg={}",
+                t.warn("[dry-run]"),
+                t.code(current.as_deref().unwrap_or("none")),
+                t.code(lkg.as_deref().unwrap_or("none"))
             );
         }
         return Ok(());
@@ -619,15 +719,22 @@ async fn run_upgrade_rollback(
             obj.insert("supervisor_live".into(), json!(supervisor_live));
             obj.insert("supervisor_restart_required".into(), json!(supervisor_live));
         }
-        println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+        super::style::print_json(&val)?;
     } else {
+        let t = super::style::Theme::stdout();
         println!(
-            "rollback: restored slots/current -> {} (quarantined={})",
-            rep.restored_slot,
-            rep.quarantined_slot.as_deref().unwrap_or("none")
+            "{}",
+            t.ok_line(&format!(
+                "rollback: restored slots/current -> {} (quarantined={})",
+                t.code(&rep.restored_slot),
+                t.dim(rep.quarantined_slot.as_deref().unwrap_or("none"))
+            ))
         );
         if supervisor_live {
-            println!("note: supervisor is still running on the previous binary; restart `imp up` to switch live triad processes onto restored slots/lkg");
+            println!(
+                "{}",
+                t.warn_line("note: supervisor is still running on the previous binary; restart `imp up` to switch live triad processes onto restored slots/lkg")
+            );
         }
     }
     Ok(())

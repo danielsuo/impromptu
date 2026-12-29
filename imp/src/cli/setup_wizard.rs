@@ -956,22 +956,48 @@ pub(crate) async fn run_guided_setup(
     };
 
     if !as_json {
+        let t = super::style::Theme::stdout();
+        let te = super::style::Theme::stderr();
         if !updated_keys.is_empty() {
             let verb = if args.dry_run { "Would update" } else { "Updated" };
-            println!(
-                "[imp-setup] {verb} {} (0600): {}",
-                init.config_path.display(),
-                updated_keys.join(", ")
-            );
+            if t.is_human() {
+                println!(
+                    "{}",
+                    t.ok_line(&format!(
+                        "{verb} {} {}: {}",
+                        t.accent(&init.config_path.display().to_string()),
+                        t.dim("(0600)"),
+                        t.code(&updated_keys.join(", "))
+                    ))
+                );
+            } else {
+                println!(
+                    "[imp-setup] {verb} {} (0600): {}",
+                    init.config_path.display(),
+                    updated_keys.join(", ")
+                );
+            }
         }
         if auth_token_generated && !args.dry_run {
-            println!(
-                "[imp-setup] Generated [ui].auth_token in {} (0600).",
-                init.config_path.display()
-            );
+            if t.is_human() {
+                println!(
+                    "{}",
+                    t.ok_line(&format!(
+                        "Generated {} in {} {}",
+                        t.code("[ui].auth_token"),
+                        t.accent(&init.config_path.display().to_string()),
+                        t.dim("(0600)")
+                    ))
+                );
+            } else {
+                println!(
+                    "[imp-setup] Generated [ui].auth_token in {} (0600).",
+                    init.config_path.display()
+                );
+            }
         }
         for w in &warnings {
-            eprintln!("[imp-setup] warning: {w}");
+            eprintln!("{}", te.scoped_warning("imp-setup", w));
         }
     }
 

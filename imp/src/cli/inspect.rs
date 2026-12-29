@@ -233,13 +233,20 @@ pub async fn run_inspect_command(
                     "methods": crate::builtins::oss_builtin_contract_methods(),
                     "tables": [],
                 });
-                println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+                super::style::print_json(&payload)?;
             } else {
+                let t = super::style::Theme::stdout();
                 println!(
-                    "Impromptu minimal inspect: {} builtin(s), {} package(s) (config: {})",
-                    builtins.len(),
-                    plugins.len(),
-                    paths.config_path.display()
+                    "{}",
+                    t.header(
+                        &format!(
+                            "Impromptu minimal inspect: {} builtin(s), {} package(s) (config: {})",
+                            builtins.len(),
+                            plugins.len(),
+                            paths.config_path.display()
+                        ),
+                        None,
+                    )
                 );
             }
             Ok(())
@@ -320,7 +327,7 @@ pub async fn run_inspect_command(
             },
         )?;
         if as_json {
-            let rendered = serde_json::to_string_pretty(&report)
+            let rendered = super::style::format_json(&report)
                 .map_err(|e| format!("failed to serialize arch HealthReport: {e}"))?;
             println!("{rendered}");
         } else {
@@ -362,8 +369,13 @@ pub async fn run_inspect_command(
         );
     }
 
+    let spinner = super::style::Spinner::start_if(
+        !as_json && args.live,
+        "Probing live plugins and runtime state...",
+    );
     let (inspection, services) =
         collect_cli_inspection(cli, cfg, builtin_plugin_roots, args.live).await?;
+    spinner.finish_clear();
 
     match &args.command {
         None => render_overview(&inspection, as_json),
@@ -565,13 +577,20 @@ fn run_inspect_graph_schema(
             "backfill": backfill_report,
             "validation": validation,
         });
-        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        super::style::print_json(&out)?;
     } else {
+        let t = super::style::Theme::stdout();
         println!(
-            "Graph schema mode: {} ({} node schemas, {} edge schemas)",
-            mode.as_str(),
-            registry.node_schemas().len(),
-            registry.edge_schemas().len()
+            "{}",
+            t.header(
+                &format!(
+                    "Graph schema mode: {} ({} node schemas, {} edge schemas)",
+                    mode.as_str(),
+                    registry.node_schemas().len(),
+                    registry.edge_schemas().len()
+                ),
+                None,
+            )
         );
         if let Some(ref b) = backfill_report {
             println!(

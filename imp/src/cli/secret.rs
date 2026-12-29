@@ -265,7 +265,7 @@ pub fn run_secret_command(
                 if let Some(ref warn) = format_warning {
                     out["format_warning"] = json!(warn);
                 }
-                println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+                println!("{}", super::style::format_json(&out)?);
             } else {
                 println!(
                     "Stored {} [{}] in {} (fp:{})",
@@ -292,7 +292,7 @@ pub fn run_secret_command(
             };
             if as_json {
                 let out = json!({ "ok": true, "key": key, "scope": scope_str, "deleted": deleted });
-                println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+                println!("{}", super::style::format_json(&out)?);
             } else if deleted {
                 println!("Deleted {key} [{scope_str}].");
             } else {
@@ -312,7 +312,7 @@ pub fn run_secret_command(
                 });
             }
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?);
+                println!("{}", super::style::format_json(&items)?);
                 return Ok(());
             }
             render_secret_table(&items);
@@ -473,24 +473,29 @@ pub fn cmd_plugin_status(
             "plugins": reports,
             "secret_store": secret_store.check_health(),
         });
-        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
-        return Ok(());
+        return super::style::print_json(&out);
     }
+    let t = super::style::Theme::stdout();
     if reports.is_empty() {
-        println!("No plugins configured or installed.");
+        println!("{}", t.dim("No plugins configured or installed."));
         return Ok(());
     }
-    println!("{:<22} {:<9} {:<16} SUMMARY", "PLUGIN", "ENABLED", "SETUP");
+    println!(
+        "{}",
+        t.dim(&format!("{:<22} {:<9} {:<16} SUMMARY", "PLUGIN", "ENABLED", "SETUP"))
+    );
     for r in &reports {
+        let en = format!("{:<9}", if r.enabled { "yes" } else { "no" });
+        let en_styled = if r.enabled { t.ok(&en) } else { t.dim(&en) };
+        let st_pad = format!("{:<16}", r.state.as_str());
+        let (_, st_styled) = style_setup_state(t, r.state, &st_pad);
         println!(
-            "{:<22} {:<9} {:<16} {}",
-            r.plugin,
-            if r.enabled { "yes" } else { "no" },
-            r.state.as_str(),
+            "{} {en_styled} {st_styled} {}",
+            t.bold(&format!("{:<22}", r.plugin)),
             redact_secrets(&r.summary)
         );
         if let Some(ref next) = r.next_action {
-            println!("  next: {}", redact_secrets(next));
+            println!("  {} {}", t.accent("next:"), redact_secrets(next));
         }
     }
     Ok(())
@@ -584,7 +589,7 @@ pub async fn cmd_plugin_setup(
     }
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        println!("{}", super::style::format_json(&report)?);
         return Ok(());
     }
     render_plugin_setup_detail(&report);
@@ -715,7 +720,7 @@ fn print_recipe_result(
     as_json: bool,
 ) -> Result<(), String> {
     if as_json {
-        println!("{}", serde_json::to_string_pretty(res).map_err(|e| e.to_string())?);
+        println!("{}", super::style::format_json(res)?);
         return Ok(());
     }
     let verb = if res.executed { "Completed" } else { "Dry-run" };
@@ -749,9 +754,25 @@ async fn run_cli_verify(
     print_verify_result(&res, as_json)
 }
 
+fn style_setup_state(
+    t: super::style::Theme,
+    state: PluginSetupState,
+    padded: &str,
+) -> (String, String) {
+    let g = t.glyphs();
+    match state {
+        PluginSetupState::Ready => (t.ok(g.ok), t.ok(padded)),
+        PluginSetupState::Error => (t.err(g.err), t.err(padded)),
+        PluginSetupState::NeedsBinary
+        | PluginSetupState::Outdated
+        | PluginSetupState::NeedsAuth
+        | PluginSetupState::NeedsSecret => (t.warn(g.warn), t.warn(padded)),
+    }
+}
+
 fn print_verify_result(res: &SetupVerifyResponse, as_json: bool) -> Result<(), String> {
     if as_json {
-        println!("{}", serde_json::to_string_pretty(res).map_err(|e| e.to_string())?);
+        println!("{}", super::style::format_json(res)?);
     } else {
         let verdict = if res.ok { "PASS" } else { "FAIL" };
         println!(
@@ -905,36 +926,111 @@ pub fn run_doctor_command(
     } else {
         discover_plugins_for_setup(cfg)?
     };
+    let spinner = super::style::Spinner::start_if(
+        !as_json,
+        "Checking secret store and plugin readiness...",
+    );
     let report = run_doctor_setup_checks(&plugins, &secret_store, &probe);
+    spinner.finish_clear();
     let store_healthy = report.secret_store.issues.is_empty()
         && report.secret_store.vault_mode_ok
         && report.secret_store.vault_decrypt_ok;
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        super::style::print_json(&report)?;
     } else {
-        println!(
-            "Secret store: backend={} keychain={} vault_mode_ok={} vault_decrypt_ok={} stored={}",
-            backend_label(report.secret_store.default_backend),
-            if report.secret_store.keychain_available { "available" } else { "unavailable" },
-            report.secret_store.vault_mode_ok,
-            report.secret_store.vault_decrypt_ok,
-            report.secret_store.stored_count,
-        );
-        for issue in &report.secret_store.issues {
-            println!("  [issue] {}", redact_secrets(issue));
-        }
-        if report.plugins.is_empty() {
-            println!("Plugin setup: 0 plugins with [setup] configured.");
-        } else {
-            println!("Plugin setup ({} checked):", report.plugins.len());
-            for p in &report.plugins {
+        let t = super::style::Theme::stdout();
+        if t.is_human() {
+            let g = t.glyphs();
+            let dot = t.dim(g.dot);
+            let badge = if store_healthy {
+                t.ok(&format!("{} healthy", g.ok))
+            } else {
+                t.err(&format!("{} unhealthy", g.err))
+            };
+            let keychain = if report.secret_store.keychain_available {
+                t.ok(&format!("{} available", g.ok))
+            } else {
+                t.dim(&format!("{} unavailable", g.dot))
+            };
+            let mode_ok = if report.secret_store.vault_mode_ok {
+                t.ok(&format!("{} mode ok", g.ok))
+            } else {
+                t.err(&format!("{} bad mode", g.err))
+            };
+            let dec_ok = if report.secret_store.vault_decrypt_ok {
+                t.ok(&format!("{} decrypt ok", g.ok))
+            } else {
+                t.err(&format!("{} decrypt failed", g.err))
+            };
+            let rows = [
+                ("Backend", t.code(backend_label(report.secret_store.default_backend))),
+                ("Keychain", keychain),
+                ("Vault", format!("{mode_ok} {dot} {dec_ok}")),
+                ("Stored", t.bold(&format!("{} secret(s)", report.secret_store.stored_count))),
+            ];
+            println!("{}", t.card("Secret store", Some(&badge), &rows));
+            for issue in &report.secret_store.issues {
+                println!("  {} {}", t.err(g.err), redact_secrets(issue));
+            }
+            if report.plugins.is_empty() {
+                println!("  {} {}", t.dim(g.dot), t.dim("0 plugins with [setup] configured."));
+            } else {
                 println!(
-                    "  - {:<20} {:<14} {}",
-                    p.plugin,
-                    p.state.as_str(),
-                    redact_secrets(&p.summary)
+                    "\n{}",
+                    t.header("Plugin setup", Some(&format!("{} checked", report.plugins.len())))
                 );
+                let summary_max = t.columns.saturating_sub(38).max(24);
+                let mut any_not_ready = false;
+                for p in &report.plugins {
+                    if !p.state.is_ready() {
+                        any_not_ready = true;
+                    }
+                    let st_pad = format!("{:<14}", p.state.as_str());
+                    let (mark, st_styled) = style_setup_state(t, p.state, &st_pad);
+                    let summary = redact_secrets(&p.summary);
+                    let fitted = if matches!(p.state, PluginSetupState::Error) {
+                        summary
+                    } else {
+                        super::style::truncate_visible(&summary, summary_max)
+                    };
+                    println!(
+                        "  {mark} {} {st_styled} {}",
+                        t.bold(&format!("{:<16}", p.plugin)),
+                        t.dim(&fitted)
+                    );
+                }
+                if any_not_ready {
+                    println!(
+                        "{}",
+                        t.hint_line("Run `imp pkg setup <plugin>` for full details and fix steps.")
+                    );
+                }
+            }
+        } else {
+            println!(
+                "Secret store: backend={} keychain={} vault_mode_ok={} vault_decrypt_ok={} stored={}",
+                backend_label(report.secret_store.default_backend),
+                if report.secret_store.keychain_available { "available" } else { "unavailable" },
+                report.secret_store.vault_mode_ok,
+                report.secret_store.vault_decrypt_ok,
+                report.secret_store.stored_count,
+            );
+            for issue in &report.secret_store.issues {
+                println!("  [issue] {}", redact_secrets(issue));
+            }
+            if report.plugins.is_empty() {
+                println!("Plugin setup: 0 plugins with [setup] configured.");
+            } else {
+                println!("Plugin setup ({} checked):", report.plugins.len());
+                for p in &report.plugins {
+                    println!(
+                        "  - {:<20} {:<14} {}",
+                        p.plugin,
+                        p.state.as_str(),
+                        redact_secrets(&p.summary)
+                    );
+                }
             }
         }
     }

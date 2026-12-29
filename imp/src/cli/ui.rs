@@ -297,7 +297,5 @@ fn cmd_schema(section: Option<&str>) -> Result<(), String> {
             full.get(key).cloned().ok_or_else(|| format!("unknown schema section '{sec}'"))?
         }
     };
-    let out = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
-    println!("{out}");
-    Ok(())
+    super::style::print_json(&schema)
 }

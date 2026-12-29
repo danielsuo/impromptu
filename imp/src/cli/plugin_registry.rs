@@ -334,17 +334,25 @@ fn parse_contracts_arg(items: &[String]) -> Result<BTreeMap<String, u32>, String
 fn cmd_registry_list(path: &Path, as_json: bool) -> Result<(), String> {
     let reg = if path.is_file() { load_and_validate_registry(path)? } else { PluginRegistry::default() };
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&reg).map_err(|e| e.to_string())?);
-        return Ok(());
+        return super::style::print_json(&reg);
     }
+    let t = super::style::Theme::stdout();
     if reg.plugins.is_empty() {
-        println!("No external plugins registered in {}.", path.display());
+        println!("{}", t.dim(&format!("No external plugins registered in {}.", path.display())));
         return Ok(());
     }
     for e in &reg.plugins {
         let ref_s = e.git_ref.as_deref().map(|r| format!(" @{r}")).unwrap_or_default();
-        let issue_s = e.issue_target.as_deref().map(|t| format!(" (issues: {t})")).unwrap_or_default();
-        println!("{} [rpc_v{}] — {}{}{}", e.name, e.rpc_version, e.source, ref_s, issue_s);
+        let issue_s = e.issue_target.as_deref().map(|i| format!(" (issues: {i})")).unwrap_or_default();
+        println!(
+            "{} {} {} {}{}{}",
+            t.bold(&e.name),
+            t.dim(&format!("[rpc_v{}]", e.rpc_version)),
+            t.dim(t.glyphs().dash),
+            t.accent(&e.source),
+            t.dim(&ref_s),
+            t.dim(&issue_s)
+        );
     }
     Ok(())
 }
@@ -403,20 +411,18 @@ pub fn run_registry_command(
             let path = resolve_registry_path(registry.as_deref(), cfg);
             let reg = load_and_validate_registry(&path)?;
             if *json || fmt == OutputFormat::Json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "registry": path.display().to_string(),
-                        "schema_version": reg.schema_version,
-                        "plugins": reg.plugins.len(),
-                    }))
-                    .map_err(|e| e.to_string())?
-                );
+                super::style::print_json(&json!({
+                    "ok": true,
+                    "registry": path.display().to_string(),
+                    "schema_version": reg.schema_version,
+                    "plugins": reg.plugins.len(),
+                }))?;
             } else {
+                let t = super::style::Theme::stdout();
                 println!(
-                    "✓ registry {} valid (schema_version={}, {} plugin(s))",
-                    path.display(),
+                    "{} registry {} valid (schema_version={}, {} plugin(s))",
+                    t.ok(t.glyphs().ok),
+                    t.accent(&path.display().to_string()),
                     reg.schema_version,
                     reg.plugins.len()
                 );

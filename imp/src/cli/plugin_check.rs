@@ -338,14 +338,31 @@ fn render_check_report(
                 "findings": rep.findings,
             });
         }
-        println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+        super::style::print_json(&payload)?;
     } else {
+        let t = super::style::Theme::stdout();
+        let te = super::style::Theme::stderr();
+        let g = t.glyphs();
+        let ge = te.glyphs();
         for item in items {
             if item.ok {
                 let live_tag = if item.live_probed { " + live" } else { "" };
-                println!("✓ {} ({} tools{live_tag}) — {}", item.name, item.tools_checked, item.manifest);
+                println!(
+                    "{} {} ({} tools{live_tag}) {} {}",
+                    t.ok(g.ok),
+                    t.bold(&item.name),
+                    item.tools_checked,
+                    t.dim(g.dash),
+                    t.dim(&item.manifest)
+                );
             } else {
-                eprintln!("✗ {} — {}", item.name, item.manifest);
+                eprintln!(
+                    "{} {} {} {}",
+                    te.err(ge.err),
+                    te.bold(&item.name),
+                    te.dim(ge.dash),
+                    te.dim(&item.manifest)
+                );
                 for err in &item.errors {
                     eprintln!("  - {err}");
                 }
@@ -353,14 +370,20 @@ fn render_check_report(
         }
         if let Some((group_count, rep)) = contracts {
             if rep.is_clean() {
-                println!("✓ contracts clean ({group_count} plugin groups checked, 0 errors, 0 warnings)");
+                println!(
+                    "{} contracts clean ({group_count} plugin groups checked, 0 errors, 0 warnings)",
+                    t.ok(g.ok)
+                );
             } else {
                 for err in &rep.errors {
-                    eprintln!("✗ contract error: {err}");
+                    eprintln!("{} contract error: {err}", te.err(ge.err));
                 }
                 for warn in &rep.warnings {
-                    let prefix = if strict { "✗ contract warning (strict)" } else { "! contract warning" };
-                    eprintln!("{prefix}: {warn}");
+                    if strict {
+                        eprintln!("{} contract warning (strict): {warn}", te.err(ge.err));
+                    } else {
+                        eprintln!("{} contract warning: {warn}", te.warn(ge.warn));
+                    }
                 }
             }
         }
@@ -384,6 +407,10 @@ pub(super) async fn cmd_check(opts: CheckOpts<'_>) -> Result<(), String> {
     let mut loaded_specs = Vec::new();
     let mut any_failed = false;
 
+    let spinner = super::style::Spinner::start_if(
+        !json_out && !dirs.is_empty(),
+        format!("Checking {} plugin manifest(s)...", dirs.len()),
+    );
     for dir in dirs {
         let (item, spec_opt) = check_single_dir(&dir, live).await;
         if !item.ok {
@@ -413,6 +440,7 @@ pub(super) async fn cmd_check(opts: CheckOpts<'_>) -> Result<(), String> {
     } else {
         None
     };
+    spinner.finish_clear();
 
     render_check_report(&items, contracts.as_ref(), scope_filter, strict, json_out, any_failed)
 }
