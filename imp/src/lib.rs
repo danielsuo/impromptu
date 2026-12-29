@@ -403,6 +403,8 @@ pub use impromptu_turn::{
 };
 #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 pub use runner::RunOutcome;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
+pub use builtins::spawn_colocated_setup_worker;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub use store_server::{
     arm_parent_death_watch, ensure_set_cookie_secure, postgres_backend_entry,

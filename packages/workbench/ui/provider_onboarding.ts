@@ -26,6 +26,8 @@ export const HPKE_HOST_SEAL_INFO = 'imp-host-seal-v1' as const;
 export const HOST_SEAL_KEY_NODE_ID = 'system:host_seal_key' as const;
 /** Sole principal permitted to publish `system:host_seal_key`. */
 export const HOST_SEAL_KEY_WRITER_PRINCIPAL = 'agent:lead' as const;
+/** Direct-Store `agent_command` op for HPKE-sealed API-key writes. */
+export const OP_SETUP_SECRET_SET_SEALED = 'setup.secret_set_sealed' as const;
 /** Direct-Store `agent_command` op for HPKE-sealed OAuth callback / OOB code delivery. */
 export const OP_SETUP_AUTH_CALLBACK_SEALED = 'setup.auth_callback_sealed' as const;
 /** Maximum forward freshness window for HPKE-sealed envelopes (60 s). */
@@ -461,6 +463,16 @@ export interface ProviderVerifyOptions {
   readonly target?: ProviderVerifyTarget;
 }
 
+/** Optional activation receipt returned by `setup.toggle_plugin`. */
+export interface ProviderToggleResponse {
+  readonly ok: boolean;
+  readonly plugin?: string;
+  readonly enabled?: boolean;
+  readonly hot_reloaded?: boolean;
+  readonly activation?: 'hot_reloaded' | 'saved_for_next_run';
+  readonly setup?: ProviderSetupReport;
+}
+
 /** Typed client contract for provider setup, CLI auth, secrets, verify, mode, and toggle routes. */
 export interface ProviderSetupApi {
   listSetup(signal?: AbortSignal, opts?: { readonly refresh?: boolean }): Promise<ProviderSetupOverview>;
@@ -484,7 +496,7 @@ export interface ProviderSetupApi {
     signal?: AbortSignal,
   ): Promise<ProviderVerifyResponse>;
   setCredentialMode?(plugin: string, mode: ProviderCredentialMode, signal?: AbortSignal): Promise<void>;
-  togglePlugin(plugin: string, enabled: boolean, signal?: AbortSignal): Promise<void>;
+  togglePlugin(plugin: string, enabled: boolean, signal?: AbortSignal): Promise<ProviderToggleResponse | void>;
 }
 
 /** Partitioned, redacted cache slot backing frame-0 provider onboarding SWR. */
@@ -575,7 +587,7 @@ export interface FirstRunOnboardingOptions extends FirstRunOnboardingConfig {
   readonly api: ProviderSetupApi;
   readonly initialProviders?: readonly ProviderSetupReport[];
   readonly getMeta?: (plugin: string) => ProviderMeta | null;
-  readonly setEnabled?: (plugin: string, enabled: boolean) => Promise<boolean>;
+  readonly setEnabled?: (plugin: string, enabled: boolean) => Promise<boolean | ProviderToggleResponse>;
   readonly isOffline?: () => boolean;
   readonly onProviderChanged?: (report: ProviderSetupReport) => void;
   readonly signal: AbortSignal;
@@ -600,7 +612,7 @@ export interface ProviderOnboardingOptions {
   readonly getFilter: () => { readonly query: string; readonly modifiedOnly: boolean; readonly section: string };
   readonly isOffline: () => boolean;
   readonly getMeta?: (plugin: string) => ProviderMeta | null;
-  readonly setEnabled: (plugin: string, enabled: boolean) => Promise<boolean>;
+  readonly setEnabled: (plugin: string, enabled: boolean) => Promise<boolean | ProviderToggleResponse>;
   readonly setCredentialMode?: (plugin: string, mode: ProviderCredentialMode) => Promise<boolean>;
   readonly onVisibilityChange?: (visible: boolean) => void;
   readonly container?: HTMLElement;
@@ -639,9 +651,9 @@ type Rec = Record<string, unknown>;
 type ToastTone = 'ok' | 'warn' | 'danger' | 'info';
 
 const mkSet = (s: string): Set<string> => new Set(s.split(' '));
-const EXPLICIT_SECTIONS = mkSet(`${PROVIDERS_SECTION_ID} provider agent-runtimes agent_runtimes onboarding`);
+const EXPLICIT_SECTIONS = mkSet(`${PROVIDERS_SECTION_ID} provider packages package agent-runtimes agent_runtimes onboarding`);
 const BROAD_SECTIONS = new Set(['', ...EXPLICIT_SECTIONS, ...mkSet('plugins models runtimes setup')]);
-const SEARCH_TERMS = 'providers harness runtimes api keys secrets onboarding setup verify plugins models auth credential';
+const SEARCH_TERMS = 'providers packages harness runtimes api keys secrets onboarding setup verify plugins models auth credential';
 const SETUP_STATES = mkSet('ready needs_binary outdated needs_auth needs_secret error');
 const SECRET_BACKENDS = mkSet('keychain vault environment');
 const AUTH_SOURCES = new Set(['cli_auth', ...SECRET_BACKENDS]);
@@ -994,6 +1006,7 @@ export function filterProviders(
     const m = getMeta?.(p.plugin);
     return [
       p.plugin, formatProviderTitle(p.plugin, m), m?.description ?? '', p.summary,
+      ...(p.binaries ?? []).flatMap((b) => [b.binary, b.name]),
       ...(p.secrets ?? []).flatMap((s) => [s.key, s.label ?? '']),
       ...(p.onboarding?.steps ?? []).map((s) => s.title),
     ].some((v) => v.toLowerCase().includes(q));
@@ -1129,6 +1142,7 @@ const HPKE_SUITE = new Uint8Array([0x48, 0x50, 0x4b, 0x45, 0x00, 0x10, 0x00, 0x0
 const ZERO_SALT_32 = new Uint8Array(32);
 const DEFAULT_SEALED_TTL_MS = 30_000;
 const MAX_AAD_SEG_BYTES = 256;
+const MAX_SEALED_SECRET_CT_BYTES = 32 * 1024;
 const MAX_SEALED_CALLBACK_CT_BYTES = 16 * 1024;
 const P256_UNCOMPRESSED_LEN = 65;
 
@@ -1502,6 +1516,88 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
     const b = ds.getDirectStoreBinding(client) ?? (isStatic ? await ds.resolveDirectStoreBinding(client, { probe: true, basePath: client.baseUrl }, s) : null);
     return b ? { ds, b } : null;
   };
+  type DsCtx = NonNullable<Awaited<ReturnType<typeof getDs>>>;
+  const requireApprover = async (ctx: DsCtx, s?: AbortSignal): Promise<string> => {
+    const approvedBy = await ctx.ds.resolveDirectHumanPrincipal(client, ctx.b, undefined, s);
+    if (!approvedBy) {
+      throw Object.assign(new Error('Authenticated human owner required for this action in Direct-Store mode.'), { status: 403, code: 'E_APPROVAL_REQUIRED' });
+    }
+    return approvedBy;
+  };
+  const dispatchSealed = async <T>(
+    ctx: DsCtx,
+    op: string,
+    maxCiphertextBytes: number,
+    opPrefix: string,
+    noun: string,
+    buildPayload: (nowMs: number, nonce: string) => unknown,
+    s?: AbortSignal,
+  ): Promise<T> => {
+    const readSealNode = async () => {
+      const res = await ctx.ds.directStoreRead(
+        client,
+        ctx.b,
+        { Node: { id: HOST_SEAL_KEY_NODE_ID } },
+        { ...(s ? { signal: s } : {}) },
+      );
+      const node = isObj(res.result) && 'Node' in res.result ? res.result['Node'] : res.result;
+      if (!isObj(node) || node['deleted'] === true) {
+        throw Object.assign(new Error(`Host seal key (system:host_seal_key) is unavailable; refusing plaintext ${noun} in Direct-Store mode.`), { status: 400, code: 'E_SEALED_KEY_UNKNOWN' });
+      }
+      const owner = isStr(node['owner']) ? node['owner'].trim() : '';
+      if (owner !== HOST_SEAL_KEY_WRITER_PRINCIPAL) {
+        throw Object.assign(new Error('Host seal key owner is untrusted.'), { status: 403, code: 'E_SEALED_FORBIDDEN' });
+      }
+      return { res, node };
+    };
+    let { res: readRes, node: rawNode } = await readSealNode();
+    let nowMs = Date.now();
+    const expMs = isObj(rawNode['body']) ? rawNode['body']['expires_at_ms'] : undefined;
+    if (isNum(expMs) && expMs <= nowMs) {
+      await ctx.ds.dispatchAgentCommand(client, ctx.b, {
+        op: 'setup.list',
+        door: 'read',
+        params: { refresh: false },
+        targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
+        ...(s ? { signal: s } : {}),
+      });
+      ({ res: readRes, node: rawNode } = await readSealNode());
+      nowMs = Date.now();
+    }
+    let storeUid = readRes.headers.get('x-imp-store-uid')?.trim() ?? '';
+    if (!storeUid) {
+      const metaRes = await ctx.ds.directStoreRead(client, ctx.b, 'SyncMeta', { ...(s ? { signal: s } : {}) });
+      const metaObj = isObj(metaRes.result) && isObj(metaRes.result['SyncMeta']) ? metaRes.result['SyncMeta'] : null;
+      storeUid = (metaObj && isStr(metaObj['store_uid']) ? metaObj['store_uid'].trim() : '')
+        || (metaRes.headers.get('x-imp-store-uid')?.trim() ?? '');
+    }
+    if (!storeUid) {
+      throw Object.assign(new Error(`Unable to resolve store_uid for sealed ${noun} transport.`), { status: 400, code: 'E_SEALED_ENVELOPE_INVALID' });
+    }
+    const pubKey = parseHostSealPublicKey(rawNode['body'], nowMs);
+    const clientOpId = globalThis.crypto?.randomUUID?.() ?? `${opPrefix}-${mintSealedNonce()}`;
+    const pt = utf8Bytes(JSON.stringify(buildPayload(nowMs, mintSealedNonce())));
+    let envelope: HostSealEnvelope;
+    try {
+      envelope = await sealHostEnvelope(
+        pubKey,
+        { storeUid, clientOpId, op },
+        pt,
+        { nowMs, maxCiphertextBytes },
+      );
+    } finally {
+      pt.fill(0);
+    }
+    const out = await ctx.ds.dispatchAgentCommand<T>(client, ctx.b, {
+      op,
+      door: 'two_way',
+      params: { ...envelope },
+      clientOpId,
+      targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
+      ...(s ? { signal: s } : {}),
+    });
+    return out.result;
+  };
   const send = <T>(path: string, method: string, body?: unknown, signal?: AbortSignal, cache: RequestCache = 'no-store'): Promise<T> =>
     client.json<T>(path, {
       method, cache,
@@ -1513,27 +1609,89 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
       const ctx = await getDs(s);
       if (ctx) {
         if (o?.refresh) {
-          const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.list', door: 'read', params: { refresh: true }, ...(s ? { signal: s } : {}) });
+          const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.list', door: 'read', params: { refresh: true }, targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL, ...(s ? { signal: s } : {}) });
           return out.result as unknown as ProviderSetupOverview;
         }
-        return (await ctx.ds.fetchProviderSetupDirect(client, ctx.b, undefined, s)) as unknown as ProviderSetupOverview;
+        const direct = await ctx.ds.fetchProviderSetupDirect(client, ctx.b, undefined, s);
+        if (direct.plugins.length > 0) return direct as unknown as ProviderSetupOverview;
+        try {
+          const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.list', door: 'read', params: { refresh: false }, targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL, ...(s ? { signal: s } : {}) });
+          return out.result as unknown as ProviderSetupOverview;
+        } catch (err) {
+          const rec = err as { status?: unknown; code?: unknown } | null;
+          if (rec?.status === 403 || rec?.code === 'E_APPROVAL_REQUIRED') {
+            return direct as unknown as ProviderSetupOverview;
+          }
+          throw err;
+        }
       }
       return send(`/api/plugins/setup${o?.refresh ? '?refresh=1' : ''}`, 'GET', undefined, s, o?.refresh ? 'no-store' : 'no-cache');
     },
     async putSecret(p, req, s) {
       const ctx = await getDs(s);
-      if (ctx) throw new Error('Plaintext secret entry is disabled in Direct-Store mode; use the local host CLI.');
+      if (ctx) {
+        if (req.grant_existing) {
+          throw Object.assign(new Error(`Sharing an existing global secret is unavailable in Direct-Store mode; run \`imp secret set ${req.key} --plugin ${p} --grant\` on the host CLI.`), { status: 400, code: 'E_UNSUPPORTED_DIRECT_STORE' });
+        }
+        const val = typeof req.value === 'string' ? req.value : '';
+        if (!val.length) {
+          throw Object.assign(new Error('Provide a non-empty secret value.'), { status: 400, code: 'E_VALIDATION' });
+        }
+        try {
+          return await dispatchSealed<ProviderSecretMutationResponse>(
+            ctx,
+            OP_SETUP_SECRET_SET_SEALED,
+            MAX_SEALED_SECRET_CT_BYTES,
+            'sec',
+            'secret',
+            (nowMs, nonce) => ({
+              plugin: p,
+              key: req.key,
+              scope: req.global ? 'global' : 'plugin',
+              value: val,
+              exp_ms: nowMs + DEFAULT_SEALED_TTL_MS,
+              nonce,
+            }),
+            s,
+          );
+        } catch (err) {
+          const rec = err as { status?: unknown; code?: unknown } | null;
+          throw Object.assign(new Error(errMsg(err, val)), {
+            ...(isNum(rec?.status) ? { status: rec.status } : {}),
+            ...(isStr(rec?.code) ? { code: rec.code } : {}),
+          });
+        }
+      }
       return send(pp(p, '/secrets'), 'PUT', req, s);
     },
     async deleteSecret(p, k, s) {
       const ctx = await getDs(s);
-      if (ctx) throw new Error('Secret deletion is disabled in Direct-Store mode; use the local host CLI.');
+      if (ctx) {
+        const approvedBy = await requireApprover(ctx, s);
+        const out = await ctx.ds.dispatchAgentCommand<ProviderSecretMutationResponse>(client, ctx.b, {
+          op: 'setup.secret_delete',
+          door: 'one_way',
+          params: { plugin: p, key: k },
+          targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
+          approval: { approvedBy },
+          ...(s ? { signal: s } : {}),
+        });
+        return out.result;
+      }
       return send(pp(p, `/secrets?key=${enc(k)}`), 'DELETE', undefined, s);
     },
     async startAuth(p, req, s) {
       const ctx = await getDs(s);
       if (ctx) {
-        const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.auth', door: 'two_way', params: { plugin: p, ...req }, ...(s ? { signal: s } : {}) });
+        const approvedBy = await requireApprover(ctx, s);
+        const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, {
+          op: 'plugin.setup.auth',
+          door: 'one_way',
+          params: { plugin: p, ...req },
+          targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
+          approval: { approvedBy },
+          ...(s ? { signal: s } : {}),
+        });
         return out.result as unknown as ProviderAuthResponse;
       }
       return send(pp(p, '/setup/auth'), 'POST', req, s);
@@ -1541,7 +1699,7 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
     async getAuthStatus(p, s, o) {
       const ctx = await getDs(s);
       if (ctx) {
-        const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.auth_status', door: 'read', params: { plugin: p, ...(o?.refresh ? { refresh: true } : {}) }, ...(s ? { signal: s } : {}) });
+        const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.auth_status', door: 'read', params: { plugin: p, ...(o?.refresh ? { refresh: true } : {}) }, targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL, ...(s ? { signal: s } : {}) });
         return out.result as unknown as ProviderAuthResponse;
       }
       return send(pp(p, `/setup/auth${o?.refresh ? '?refresh=1' : ''}`), 'GET', undefined, s);
@@ -1561,62 +1719,23 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
       try {
         const ctx = await getDs(s);
         if (ctx) {
-          const readRes = await ctx.ds.directStoreRead(
-            client,
-            ctx.b,
-            { Node: { id: HOST_SEAL_KEY_NODE_ID } },
-            { ...(s ? { signal: s } : {}) },
+          return await dispatchSealed<ProviderAuthCallbackResponse>(
+            ctx,
+            OP_SETUP_AUTH_CALLBACK_SEALED,
+            MAX_SEALED_CALLBACK_CT_BYTES,
+            'cb',
+            'callback',
+            (nowMs, nonce): SealedAuthCallbackPayload => ({
+              plugin: p,
+              session_id: body.session_id,
+              ...(body.callback_url !== undefined ? { callback_url: body.callback_url } : {}),
+              ...(body.authorization_code !== undefined ? { authorization_code: body.authorization_code } : {}),
+              confirmed: body.confirmed,
+              exp_ms: nowMs + DEFAULT_SEALED_TTL_MS,
+              nonce,
+            }),
+            s,
           );
-          const rawNode = isObj(readRes.result) && 'Node' in readRes.result ? readRes.result['Node'] : readRes.result;
-          if (!isObj(rawNode) || rawNode['deleted'] === true) {
-            throw Object.assign(new Error('Host seal key (system:host_seal_key) is unavailable; refusing plaintext callback in Direct-Store mode.'), { status: 400, code: 'E_SEALED_KEY_UNKNOWN' });
-          }
-          const owner = isStr(rawNode['owner']) ? rawNode['owner'].trim() : '';
-          if (owner !== HOST_SEAL_KEY_WRITER_PRINCIPAL) {
-            throw Object.assign(new Error('Host seal key owner is untrusted.'), { status: 403, code: 'E_SEALED_FORBIDDEN' });
-          }
-          let storeUid = readRes.headers.get('x-imp-store-uid')?.trim() ?? '';
-          if (!storeUid) {
-            const metaRes = await ctx.ds.directStoreRead(client, ctx.b, 'SyncMeta', { ...(s ? { signal: s } : {}) });
-            const metaObj = isObj(metaRes.result) && isObj(metaRes.result['SyncMeta']) ? metaRes.result['SyncMeta'] : null;
-            storeUid = (metaObj && isStr(metaObj['store_uid']) ? metaObj['store_uid'].trim() : '')
-              || (metaRes.headers.get('x-imp-store-uid')?.trim() ?? '');
-          }
-          if (!storeUid) {
-            throw Object.assign(new Error('Unable to resolve store_uid for sealed callback transport.'), { status: 400, code: 'E_SEALED_ENVELOPE_INVALID' });
-          }
-          const nowMs = Date.now();
-          const pubKey = parseHostSealPublicKey(rawNode['body'], nowMs);
-          const clientOpId = globalThis.crypto?.randomUUID?.() ?? `cb-${mintSealedNonce()}`;
-          const payload: SealedAuthCallbackPayload = {
-            plugin: p,
-            session_id: body.session_id,
-            ...(body.callback_url !== undefined ? { callback_url: body.callback_url } : {}),
-            ...(body.authorization_code !== undefined ? { authorization_code: body.authorization_code } : {}),
-            confirmed: body.confirmed,
-            exp_ms: nowMs + DEFAULT_SEALED_TTL_MS,
-            nonce: mintSealedNonce(),
-          };
-          const pt = utf8Bytes(JSON.stringify(payload));
-          let envelope: HostSealEnvelope;
-          try {
-            envelope = await sealHostEnvelope(
-              pubKey,
-              { storeUid, clientOpId, op: OP_SETUP_AUTH_CALLBACK_SEALED },
-              pt,
-              { nowMs, maxCiphertextBytes: MAX_SEALED_CALLBACK_CT_BYTES },
-            );
-          } finally {
-            pt.fill(0);
-          }
-          const out = await ctx.ds.dispatchAgentCommand<ProviderAuthCallbackResponse>(client, ctx.b, {
-            op: OP_SETUP_AUTH_CALLBACK_SEALED,
-            door: 'two_way',
-            params: { ...envelope },
-            clientOpId,
-            ...(s ? { signal: s } : {}),
-          });
-          return out.result;
         }
         return await send<ProviderAuthCallbackResponse>(pp(p, '/setup/auth/callback'), 'POST', body, s);
       } catch (err) {
@@ -1635,7 +1754,15 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
     async cancelAuth(p, sid, s) {
       const ctx = await getDs(s);
       if (ctx) {
-        const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.auth_cancel', door: 'two_way', params: { plugin: p, confirmed: true, ...(sid ? { session_id: sid } : {}) }, ...(s ? { signal: s } : {}) });
+        const approvedBy = await requireApprover(ctx, s);
+        const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, {
+          op: 'plugin.setup.auth.cancel',
+          door: 'one_way',
+          params: { plugin: p, confirmed: true, ...(sid ? { session_id: sid } : {}) },
+          targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
+          approval: { approvedBy },
+          ...(s ? { signal: s } : {}),
+        });
         return out.result as unknown as ProviderAuthResponse;
       }
       return send(pp(p, '/setup/auth/cancel'), 'POST', { confirmed: true, ...(sid ? { session_id: sid } : {}) }, s);
@@ -1646,7 +1773,7 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
         : { ...(o?.target ? { target: o.target } : {}), ...(o?.secretKey ? { secret_key: o.secretKey } : {}) };
       const ctx = await getDs(s);
       if (ctx) {
-        const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.verify', door: 'read', params: { plugin: p, ...body }, ...(s ? { signal: s } : {}) });
+        const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'plugin.setup.verify', door: 'two_way', params: { plugin: p, ...body }, targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL, ...(s ? { signal: s } : {}) });
         return out.result as unknown as ProviderVerifyResponse;
       }
       return send(pp(p, '/setup/verify'), 'POST', body, s);
@@ -1654,9 +1781,14 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
     async setCredentialMode(p, mode, s) {
       const ctx = await getDs(s);
       if (ctx) {
-        const vals = await ctx.ds.fetchSettingsValuesDirect(client, ctx.b, undefined, s);
-        const res = await ctx.ds.patchSettingsDirect(client, ctx.b, vals.file.baseHash, [{ op: 'set', path: `plugins.${p}.credential_mode`, value: mode }], { ...(s ? { signal: s } : {}) });
-        if (!res.ok) throw new Error(res.error || 'Could not update credential mode.');
+        const out = await ctx.ds.dispatchAgentCommand<{ readonly ok?: boolean; readonly error?: string }>(client, ctx.b, {
+          op: 'plugin.group.config',
+          door: 'two_way',
+          params: { group: p, config: { credential_mode: mode } },
+          targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
+          ...(s ? { signal: s } : {}),
+        });
+        if (out.result?.ok === false) throw new Error(out.result.error || 'Could not update credential mode.');
         return;
       }
       const baseHash = (await send<{ readonly file?: { readonly baseHash?: string } }>('/api/settings?view=values', 'GET', undefined, s)).file?.baseHash;
@@ -1670,10 +1802,11 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
     async togglePlugin(p, enabled, s) {
       const ctx = await getDs(s);
       if (ctx) {
-        await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.toggle_plugin', door: 'two_way', params: { plugin: p, enabled }, ...(s ? { signal: s } : {}) });
-        return;
+        const out = await ctx.ds.dispatchAgentCommand<ProviderToggleResponse>(client, ctx.b, { op: 'setup.toggle_plugin', door: 'two_way', params: { plugin: p, enabled }, targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL, ...(s ? { signal: s } : {}) });
+        return out.result;
       }
       await send(pp(p, '/toggle'), 'POST', { enabled }, s);
+      return undefined;
     },
   };
 }
@@ -1719,9 +1852,11 @@ const focusFirst = (root: HTMLElement | null | undefined, ...sels: string[]): vo
 function quietSubtitle(r: ProviderSetupReport, d: ProviderDualTrackView, meta?: ProviderMeta | null): string {
   const { cli_access: c, api_access: a, effective_access: eff } = d, ad = r.onboarding?.auto_detected;
   if (!r.enabled) {
+    const presets = extractPresetCliRows(r);
+    const pfx = presets.length > 0 ? ` \u00b7 presets: ${presets.map((x) => x.binary).join(', ')}` : '';
     return c.authenticated || a.configured || ad?.already_authenticated
-      ? (a.has_stored_key ? 'Off \u00b7 saved key kept in vault. Enable to resume.' : 'Off \u00b7 existing credentials detected. Enable to use.')
-      : 'Off by default \u00b7 enable for guided setup.';
+      ? (a.has_stored_key ? `Off${pfx} \u00b7 saved key kept in vault. Enable to resume.` : `Off${pfx} \u00b7 existing credentials detected. Enable to use.`)
+      : `Off by default${pfx} \u00b7 enable for guided setup.`;
   }
   if (r.state === 'ready') {
     if (d.both_configured) {
@@ -1875,14 +2010,18 @@ export function mountProviderOnboarding(
   let loadingTimer: ReturnType<typeof setTimeout> | null = null, fetchAc: AbortController | null = null;
   let reqGen = 0, resetGen = 0, lastAutoSec = '', lastMatched = 0, lastSumKey = '';
   const expanded = new Set<string>(), openEditors = new Set<string>();
-  const busy = new Map<string, string>(), modeOv = new Map<string, ProviderCredentialMode>();
+  const busy = new Map<string, string>();
+  const modeOv = new Map<string, ProviderCredentialMode>();
+  const enabledOv = new Map<string, boolean>();
   // Ephemeral in-memory drafts & login challenges (never persisted to cache/storage/URL).
   const drafts = new Map<string, string>(), cbDrafts = new Map<string, string>(), authSess = new Map<string, ProviderAuthSessionView>();
   const authPolls = new Map<string, ReturnType<typeof setTimeout>>();
-  const authNotices = new Map<string, Notice>(), secNotices = new Map<string, Notice>();
+  const authNotices = new Map<string, Notice>();
+  const secNotices = new Map<string, Notice>();
+  const cardNotices = new Map<string, Notice>();
   const cardErrors = new Map<string, string>(), receipts = new Map<string, ProviderVerifyResponse>();
   const cardEls = new Map<string, HTMLElement>(), cardSigs = new Map<string, string>();
-  const ephemeral = [openEditors, drafts, cbDrafts, authSess, authNotices, modeOv, secNotices, receipts, cardEls, cardSigs];
+  const ephemeral = [openEditors, drafts, cbDrafts, authSess, authNotices, modeOv, enabledOv, secNotices, cardNotices, receipts, cardEls, cardSigs];
 
   const sk = (p: string, k: string): string => `${p}\0${k}`;
   const esc = (s: string): string => s.replace(/["\\]/g, '\\$&');
@@ -1955,11 +2094,11 @@ export function mountProviderOnboarding(
     const p = r.plugin, pfx = `${p}\0`, m = opts.getMeta?.(p), rec = receipts.get(p), s = authSess.get(p);
     return JSON.stringify([
       sanitizeProviderReport(r) ?? { ...r, checked_at_ms: 0 },
-      modeOv.get(p), m?.title, m?.description, off, expanded.has(p),
+      modeOv.get(p), enabledOv.get(p), m?.title, m?.description, off, expanded.has(p),
       [...busy].filter(([k]) => k.slice(2) === p || k.slice(2).startsWith(pfx)),
       [...openEditors].filter((k) => k.startsWith(pfx)),
       [...secNotices].filter(([k]) => k.startsWith(pfx)),
-      authNotices.get(p), cardErrors.get(p),
+      authNotices.get(p), cardNotices.get(p), cardErrors.get(p),
       s && [
         s.session_id, s.state, s.effective_action,
         s.challenge?.verification_url, s.challenge?.user_code,
@@ -2033,26 +2172,53 @@ export function mountProviderOnboarding(
   const handleToggle = async (p: string, next: boolean): Promise<void> => {
     const bk = `t:${p}`;
     if (busy.has(bk) || sig.aborted) return;
-    busy.set(bk, '1'); cardErrors.delete(p); replaceCard(p);
+    const title = formatProviderTitle(p, opts.getMeta?.(p));
+    const verb = next ? 'Enabled' : 'Disabled';
+    busy.set(bk, '1'); enabledOv.set(p, next); cardErrors.delete(p); cardNotices.delete(p); replaceCard(p);
+    const wt = toasts.open(`${next ? 'Enabling' : 'Disabling'} ${title}\u2026`);
     try {
-      const ok = await opts.setEnabled(p, next);
-      if (sig.aborted) return;
-      if (!ok) { cardErrors.set(p, `Could not ${next ? 'enable' : 'disable'} provider.`); return; }
+      const raw = await opts.setEnabled(p, next);
+      if (sig.aborted) { toasts.dismiss(wt); return; }
+      const resObj = isObj(raw) ? (raw as unknown as ProviderToggleResponse) : null;
+      const ok = resObj ? resObj.ok !== false : Boolean(raw);
+      if (!ok) {
+        const msg = `Could not ${next ? 'enable' : 'disable'} provider.`;
+        cardErrors.set(p, msg);
+        toasts.settle(wt, { title: msg, tone: 'danger', durationMs: 4500 });
+        return;
+      }
       const gen = cancelFetch(), cur = findRep(p);
       refreshBtn.disabled = isOffline();
-      if (cur) { upsert({ ...cur, enabled: next }); persist(); }
+      if (resObj?.setup) { upsert(resObj.setup); persist(); }
+      else if (cur) { upsert({ ...cur, enabled: next }); persist(); }
       if (next) expanded.add(p); else { expanded.delete(p); clearPlugin(p); }
-      try {
-        const fresh = await api.listSetup(sig);
-        if (!sig.aborted && gen === reqGen) { loaded = true; loadError = null; setOverview(fresh); }
-      } catch (err) {
-        const st = errStatus(err);
-        if (!sig.aborted && gen === reqGen && (st === 401 || st === 403)) cache?.clear(st);
+      const act = resObj?.activation;
+      const actMsg = act === 'hot_reloaded'
+        ? `${verb} ${title} \u00b7 active now.`
+        : act === 'saved_for_next_run'
+          ? `${verb} ${title} \u00b7 saved to config.toml (active for new runs; restart running agents to apply).`
+          : `${verb} ${title}.`;
+      const toastMsg = act === 'saved_for_next_run' ? `${verb} ${title} \u00b7 saved to config.toml.` : actMsg;
+      if (act && next) cardNotices.set(p, { tone: act === 'hot_reloaded' ? 'success' : 'info', text: actMsg });
+      toasts.settle(wt, { title: toastMsg, tone: 'ok', durationMs: 3600 });
+      if (!resObj?.setup) {
+        try {
+          const fresh = await api.listSetup(sig, { refresh: true });
+          if (!sig.aborted && gen === reqGen) { loaded = true; loadError = null; setOverview(fresh); }
+        } catch (err) {
+          const st = errStatus(err);
+          if (!sig.aborted && gen === reqGen && (st === 401 || st === 403)) cache?.clear(st);
+        }
       }
     } catch (err) {
-      if (!sig.aborted) cardErrors.set(p, errMsg(err));
+      if (sig.aborted) toasts.dismiss(wt);
+      else {
+        const msg = errMsg(err);
+        cardErrors.set(p, msg);
+        toasts.settle(wt, { title: msg, tone: 'danger', durationMs: 4500 });
+      }
     } finally {
-      busy.delete(bk);
+      busy.delete(bk); enabledOv.delete(p);
       if (!sig.aborted) {
         const anchored = !next && anchorCardCollapse(p);
         const card = replaceCard(p); emitSummary();
@@ -2443,7 +2609,7 @@ export function mountProviderOnboarding(
     const gBtn = r.enabled || isOpen ? btn(isOpen ? 'Hide' : r.state === 'ready' ? 'Manage' : 'Setup', 'ghost', 'toggle-provider-guide', () => setGuideOpen(p, !expanded.has(p))) : null;
     if (gBtn) { gBtn.setAttribute('aria-expanded', String(isOpen)); gBtn.setAttribute('aria-controls', guideId); }
     const sw = doc.createElement('imp-switch') as ImpSwitch;
-    sw.checked = r.enabled; sw.disabled = busy.has(`t:${p}`) || off;
+    sw.checked = enabledOv.get(p) ?? r.enabled; sw.disabled = busy.has(`t:${p}`) || off;
     Object.assign(sw.dataset, { action: 'toggle-provider', provider: p });
     sw.setAttribute('aria-label', `Enable ${title}`);
     sw.addEventListener('imp-change', () => { void handleToggle(p, sw.checked); });
@@ -2667,9 +2833,13 @@ export function mountProviderOnboarding(
     }
 
     const foot = div(P + 'foot', fr?.last_verified && span(`Instructions verified ${fr.last_verified}`), link(docs, 'Official docs', 'tlink', 'docs-link'));
+    const cNote = cardNotices.get(p);
+    const noteCo = cNote ? callout(cNote.tone, { part: 'provider-activation' }, [span(cNote.text)]) : null;
+    if (noteCo) noteCo.setAttribute('role', 'status');
     const guide = pdiv(
       'guide', { part: 'provider-guide' },
       errCo,
+      noteCo,
       off && h('p', P + 'hint', `Offline \u2014 actions disabled (${PROVIDER_OFFLINE_CODE}).`, { part: 'offline-note', code: PROVIDER_OFFLINE_CODE, tone: 'warn' }),
       inst && pdiv(
         'box', { part: 'install-section', stepKind: 'install' },
@@ -2704,7 +2874,11 @@ export function mountProviderOnboarding(
     const prevVis = !section.hidden, { query, modifiedOnly, section: sf } = opts.getFilter();
     const skey = sf.trim().toLowerCase(), off = isOffline();
     const matched = filterProviders(providers, query, modifiedOnly, sf, opts.getMeta);
-    const showEmpty = !modifiedOnly && (EXPLICIT_SECTIONS.has(skey) || (!!opts.container && !query.trim() && !skey));
+    const showEmpty = !modifiedOnly && (
+      EXPLICIT_SECTIONS.has(skey)
+      || (!query.trim() && (skey === 'models' || skey === 'plugins') && (!loaded || loading || loadError !== null))
+      || (!!opts.container && !query.trim() && !skey)
+    );
     const vis = matched.length > 0 || (showEmpty && (!loaded || loading || loadError !== null || !providers.length));
     section.hidden = !vis;
     refreshBtn.disabled = loading || off;
@@ -2732,8 +2906,8 @@ export function mountProviderOnboarding(
         if (isErr || !matched.length) {
           stateCard.hidden = !isErr && !loaded;
           stateCard.kind = isErr ? (off ? 'offline' : 'error') : 'empty';
-          stateCard.title = isErr ? (off ? 'Offline' : 'Could not load providers') : 'No provider plugins found';
-          stateCard.description = isErr ? loadError! : 'Install a provider plugin declaring setup metadata.';
+          stateCard.title = isErr ? (off ? 'Offline' : 'Could not load providers') : 'No provider packages found';
+          stateCard.description = isErr ? loadError! : 'Install a provider package declaring setup metadata.';
           retryBtn.hidden = !isErr; list.hidden = true;
         } else {
           stateCard.hidden = true; list.hidden = false;
@@ -3040,9 +3214,12 @@ export function mountFirstRunOnboardingSheet(
   };
 
   const enableProvider = async (plugin: string): Promise<boolean> => {
-    if (opts.setEnabled) return opts.setEnabled(plugin, true);
-    await opts.api.togglePlugin(plugin, true, sig);
-    return true;
+    if (opts.setEnabled) {
+      const res = await opts.setEnabled(plugin, true);
+      return isObj(res) ? res['ok'] !== false : Boolean(res);
+    }
+    const res = await opts.api.togglePlugin(plugin, true, sig);
+    return isObj(res) ? res['ok'] !== false : true;
   };
 
   const upsertProvider = (next: ProviderSetupReport): void => {

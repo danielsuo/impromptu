@@ -1088,7 +1088,7 @@ export class ImpModelsQuotaView extends ImpElement {
     statePrimary.addEventListener('imp-action', () => this.#w());
 
     const stateSecondary = mkActionBtn('open-settings', 'outline');
-    stateSecondary.textContent = 'Model settings';
+    stateSecondary.textContent = 'Enable providers';
     stateSecondary.addEventListener('click', () => {
       this.emit<QuotaNavigateDetail>('imp-quota-navigate', {
         url: '?view=settings&section=models',
@@ -1638,12 +1638,14 @@ export class ImpModelsQuotaView extends ImpElement {
         : 'No model providers configured';
       card.description = isErr
         ? (isOff ? (errMsg || 'Quota telemetry has not been cached on this device yet. Reconnect to load it.') : errMsg)
-        : 'Configure a model provider in Settings, or refresh to check current shared slots.';
+        : 'Enable a built-in provider package in Settings, or refresh to check current shared slots.';
       this.#an!.textContent = isErr ? 'Retry' : 'Refresh';
       const pb = this.#statePrimaryBtn!;
+      pb.variant = isErr ? 'primary' : 'outline';
       pb.disabled = isOff;
       pb.title = isOff ? OFF_MSG : '';
       pb.setAttribute('aria-label', isOff ? OFF_MSG : (isErr ? 'Retry loading quota' : 'Refresh quota'));
+      this.#ao!.variant = isErr ? 'outline' : 'primary';
       this.#ao!.hidden = isErr;
       return;
     }

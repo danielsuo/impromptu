@@ -239,8 +239,48 @@ describe('workbench Direct-Store adapter (Option B)', () => {
               },
             }, 200, { 'x-imp-store-seq': '55' });
           }
-          if (rd?.Nodes?.tags?.includes('actor')) {
-            return jsonRes({ result: { Nodes: [{ id: 'actor:gemini', tags: ['actor'], body: { plugin: 'gemini', setup_status: 'ready' }, version: 1, updated_at: 100 }] } });
+          if (rd?.Nodes?.tags?.includes('plugin_setup')) {
+            return jsonRes({
+              result: {
+                Nodes: [
+                  {
+                    id: 'plugin_setup:gemini',
+                    owner: 'agent:lead',
+                    tags: ['plugin_setup', 'system'],
+                    body: { plugin: 'gemini', enabled: false, has_setup: true, is_harness_provider: true, state: 'needs_secret', badge: 'Needs key', summary: 'Needs GEMINI_API_KEY' },
+                    version: 1,
+                    updated_at: 100,
+                  },
+                  {
+                    id: 'plugin_setup:spoof_owner',
+                    owner: 'agent:peer',
+                    tags: ['plugin_setup', 'system'],
+                    body: { plugin: 'spoof_owner', enabled: true, has_setup: true, is_harness_provider: true, state: 'ready' },
+                    version: 1,
+                    updated_at: 100,
+                  },
+                  {
+                    id: 'note:spoof_id',
+                    owner: 'agent:lead',
+                    tags: ['plugin_setup', 'system'],
+                    body: { plugin: 'spoof_id', enabled: true, has_setup: true, is_harness_provider: true, state: 'ready' },
+                    version: 1,
+                    updated_at: 100,
+                  },
+                  {
+                    id: 'plugin_setup:mismatch',
+                    owner: 'agent:lead',
+                    tags: ['plugin_setup', 'system'],
+                    body: { plugin: 'other', enabled: true, has_setup: true, is_harness_provider: true, state: 'ready' },
+                    version: 1,
+                    updated_at: 100,
+                  },
+                ],
+              },
+            });
+          }
+          if (rd?.Node?.id === 'system:host_seal_key') {
+            return jsonRes({ result: { Node: null } });
           }
           if (rd?.Node?.id === 'policy:store.settings') {
             return jsonRes({ result: { Node: { id: 'policy:store.settings', tags: ['policy'], body: { 'models.default': 'gemini-2.5-pro' }, version: 7, updated_at: 100 } } });
@@ -327,7 +367,7 @@ describe('workbench Direct-Store adapter (Option B)', () => {
 
       const provApi = createHttpProviderSetupApi(client);
       const setup = await provApi.listSetup();
-      assert.equal(setup.plugins[0]?.plugin, 'gemini');
+      assert.deepEqual(setup.plugins.map((p) => p.plugin), ['gemini'], 'rejects spoofed owner, id prefix, and mismatched plugin_setup nodes');
       await assert.rejects(() => provApi.putSecret('gemini', { key: 'k', value: 'secret' }), /Direct-Store/i);
       await assert.rejects(() => provApi.deleteSecret!('gemini', 'k'), /Direct-Store/i);
 
@@ -2041,5 +2081,146 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     assert.deepEqual(navs, ['/'], 'must never loop navigate()');
     const gate = (root as unknown as { children: Array<{ dataset: Record<string, string> }> }).children[0]!;
     assert.equal(gate.dataset['impAuthRequired'], '1');
+  });
+
+  it('routes Direct-Store provider setup ops, empty fallback, one-way approvals, and HPKE-sealed secrets', async () => {
+    const kp = await globalThis.crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+    const rawPub = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', kp.publicKey));
+    const pubB64 = Buffer.from(rawPub).toString('base64url');
+    let sealOwner = 'agent:lead';
+    let listForbidden = false;
+    const commits: Array<{ op: string; door: string; params: Record<string, unknown>; hasApproval: boolean; assignedTo: string | undefined; raw: string }> = [];
+    const results = new Map<string, Record<string, unknown>>();
+
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const raw = typeof init?.body === 'string' ? init.body : '';
+        const b = raw ? JSON.parse(raw) : null;
+        if (u === 'http://127.0.0.1:7712/api/auth/status') {
+          return jsonRes({ authenticated: true, principal: 'human:owner', scope: 'owner' });
+        }
+        if (u === 'http://127.0.0.1:7712/api/v1/read') {
+          const rd = b.read;
+          if (rd?.Nodes?.tags?.includes('plugin_setup')) {
+            return jsonRes({ result: { Nodes: [] } });
+          }
+          if (rd?.Node?.id === 'system:host_seal_key') {
+            return jsonRes({
+              result: {
+                Node: {
+                  id: 'system:host_seal_key',
+                  owner: sealOwner,
+                  tags: ['kind:system', 'kind:host_seal_key', 'visibility:owner_only'],
+                  body: {
+                    key_id: 'kid-1',
+                    boot_id: 'boot-1',
+                    alg: 'hpke-p256-hkdf-sha256-aes256gcm',
+                    public_key_b64: pubB64,
+                    expires_at_ms: Date.now() + 600_000,
+                  },
+                  version: 1,
+                  updated_at: Date.now(),
+                },
+              },
+            }, 200, { 'x-imp-store-uid': 'store-uid-7515' });
+          }
+          if (rd?.Node?.id?.startsWith('cmd:')) {
+            return jsonRes({
+              result: {
+                Node: {
+                  id: rd.Node.id,
+                  tags: ['agent_command', 'status:succeeded'],
+                  body: { result: results.get(rd.Node.id) ?? { ok: true } },
+                  version: 2,
+                  updated_at: Date.now(),
+                },
+              },
+            });
+          }
+          return jsonRes({ result: { Node: null } });
+        }
+        if (u === 'http://127.0.0.1:7712/api/v1/commit') {
+          const ops = (b.ops ?? []) as Array<{
+            PutNode?: { id: string; tags: string[]; body: Record<string, unknown> };
+            PutEdge?: { src: string; dst: string; kind?: string };
+          }>;
+          const cmdOp = ops.find((o) => o.PutNode?.id?.startsWith('cmd:'))?.PutNode;
+          const hasApproval = ops.some((o) => o.PutNode?.id?.startsWith('approval:') && o.PutNode.body['op'] === cmdOp?.body['op']);
+          const assignedTo = ops.find((o) => o.PutEdge?.src === cmdOp?.id && o.PutEdge?.kind === 'assigned_to')?.PutEdge?.dst;
+          if (cmdOp) {
+            const op = String(cmdOp.body['op']);
+            if (op === 'setup.list' && listForbidden) {
+              return jsonRes({ ok: false, code: 'E_APPROVAL_REQUIRED', error: 'forbidden' }, 403);
+            }
+            commits.push({ op, door: String(cmdOp.body['door']), params: cmdOp.body['params'] as Record<string, unknown>, hasApproval, assignedTo, raw });
+            if (op === 'setup.list') {
+              results.set(cmdOp.id, { plugins: [{ plugin: 'claude', enabled: false, has_setup: true, is_harness_provider: true, state: 'needs_binary', badge: 'Needs CLI', summary: 'Install claude' }] });
+            } else if (op === 'setup.toggle_plugin') {
+              results.set(cmdOp.id, { ok: true, plugin: 'claude', enabled: true, hot_reloaded: false, activation: 'saved_for_next_run' });
+            } else {
+              results.set(cmdOp.id, { ok: true, plugin: 'gemini', key: 'GEMINI_API_KEY' });
+            }
+          }
+          return jsonRes({ head_seq: commits.length + 1, nodes: [] }, 200);
+        }
+        return jsonRes({ error: `unexpected ${u}` }, 500);
+      },
+    });
+    const binding = bindDirectStoreConfig(client, { stores: [{ id: 'main', url: 'http://127.0.0.1:7712' }], activeStoreId: 'main' });
+    (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = binding.config;
+    try {
+      const api = createHttpProviderSetupApi(client);
+      const list = await api.listSetup();
+      assert.equal(list.plugins[0]?.plugin, 'claude');
+
+      listForbidden = true;
+      const empty = await api.listSetup();
+      assert.deepEqual(empty.plugins, []);
+      listForbidden = false;
+
+      const toggled = await api.togglePlugin('claude', true);
+      assert.equal(toggled?.activation, 'saved_for_next_run');
+      await api.verifySetup('gemini', { target: 'secret' });
+      await api.setCredentialMode!('claude', 'cli_login');
+      await api.startAuth!('codex', { action: 'device_login', confirmed: true });
+      await api.getAuthStatus!('codex', undefined, { refresh: true });
+      await api.cancelAuth!('codex', 'sess-1');
+      await api.deleteSecret!('gemini', 'GEMINI_API_KEY');
+
+      const secret = 'example-test-key-7515-never-leak';
+      await api.putSecret('gemini', { key: 'GEMINI_API_KEY', value: secret });
+      await assert.rejects(
+        () => api.putSecret('acp', { key: 'GEMINI_API_KEY', grant_existing: true, confirmed: true }),
+        /imp secret set GEMINI_API_KEY --plugin acp --grant/,
+      );
+      sealOwner = 'agent:worker1';
+      await assert.rejects(
+        () => api.putSecret('gemini', { key: 'GEMINI_API_KEY', value: secret }),
+        /untrusted/i,
+      );
+
+      assert.deepEqual(
+        commits.map((c) => [c.op, c.door, c.hasApproval, c.assignedTo]),
+        [
+          ['setup.list', 'read', false, 'agent:lead'],
+          ['setup.toggle_plugin', 'two_way', false, 'agent:lead'],
+          ['plugin.setup.verify', 'two_way', false, 'agent:lead'],
+          ['plugin.group.config', 'two_way', false, 'agent:lead'],
+          ['plugin.setup.auth', 'one_way', true, 'agent:lead'],
+          ['setup.auth_status', 'read', false, 'agent:lead'],
+          ['plugin.setup.auth.cancel', 'one_way', true, 'agent:lead'],
+          ['setup.secret_delete', 'one_way', true, 'agent:lead'],
+          ['setup.secret_set_sealed', 'two_way', false, 'agent:lead'],
+        ],
+      );
+      const modeCommit = commits.find((c) => c.op === 'plugin.group.config')!;
+      assert.deepEqual(modeCommit.params, { group: 'claude', config: { credential_mode: 'cli_login' } });
+      const sealedCommit = commits.find((c) => c.op === 'setup.secret_set_sealed')!;
+      assert.equal(sealedCommit.params['alg'], 'hpke-p256-hkdf-sha256-aes256gcm');
+      assert.equal(sealedCommit.raw.includes(secret), false, 'plaintext secret must never enter Store commit');
+    } finally {
+      delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+    }
   });
 });

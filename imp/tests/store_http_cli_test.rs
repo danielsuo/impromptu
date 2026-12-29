@@ -2529,3 +2529,701 @@ async fn spawn_signal_shutdown_returns_on_programmatic_cancel() {
         .expect("sig_task must exit promptly on programmatic cancel")
         .expect("sig_task must not panic");
 }
+
+#[tokio::test]
+async fn fresh_colocated_imp_ui_projects_opt_in_providers_and_persists_toggle() {
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let cfg = home.join("cfg").join("impromptu").join("config.toml");
+    let store = home.join("state").join("impromptu").join("store.db");
+    let empty_bin = home.join("empty-bin");
+    fs::create_dir_all(&empty_bin).expect("mkdir empty-bin");
+    let imp_bin = common::find_imp_binary();
+
+    let init = Command::new(&imp_bin)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("cfg"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("PATH", &empty_bin)
+        .env_remove("IMP_CONFIG")
+        .env_remove("IMP_STORE")
+        .env_remove("IMP_STORE_SOCKET")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .args(["setup", "init", "--config"])
+        .arg(&cfg)
+        .arg("--store")
+        .arg(&store)
+        .output()
+        .expect("run imp setup init");
+    assert!(
+        init.status.success(),
+        "imp setup init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let spawn_ui = || -> (ChildGuard, String) {
+        let mut child = Command::new(&imp_bin)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("cfg"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("PATH", &empty_bin)
+            .env_remove("IMP_CONFIG")
+            .env_remove("IMP_STORE")
+            .env_remove("IMP_STORE_SOCKET")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GEMINI_API_KEY")
+            .arg("--config")
+            .arg(&cfg)
+            .arg("--store")
+            .arg(&store)
+            .args(["ui", "--port", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn imp ui");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read banner");
+        let url = line
+            .trim()
+            .strip_prefix("store-ui listening on ")
+            .unwrap_or_else(|| panic!("unexpected imp ui banner: {line:?}"))
+            .to_string();
+        (ChildGuard(child), url)
+    };
+
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("http client");
+
+    let post_json = |base: &str, path: &str, body: Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header(header::ORIGIN, base)
+            .json(&body)
+            .send()
+    };
+
+    let (ui1, url1) = spawn_ui();
+
+    // 1. All four built-in opt-in provider packages and system:host_seal_key are projected.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let resp = post_json(
+            &url1,
+            "/stores/default/api/v1/read",
+            json!({ "op": "read", "read": { "Nodes": { "tags": ["plugin_setup"], "limit": 200 } } }),
+        )
+        .await
+        .expect("read plugin_setup");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: Value = resp.json().await.expect("json");
+        let nodes = val["result"]["Nodes"].as_array().cloned().unwrap_or_default();
+        let mut found_names: Vec<String> = nodes
+            .iter()
+            .filter_map(|n| n["body"]["plugin"].as_str().map(str::to_string))
+            .collect();
+        found_names.sort();
+        if ["acp", "claude", "codex", "gemini"]
+            .iter()
+            .all(|p| found_names.iter().any(|f| f == p))
+        {
+            for n in &nodes {
+                let name = n["body"]["plugin"].as_str().unwrap_or("");
+                if matches!(name, "acp" | "claude" | "codex" | "gemini") {
+                    assert_eq!(n["body"]["enabled"], false, "{name} must start disabled");
+                    assert_eq!(n["body"]["has_setup"], true, "{name} has_setup");
+                    assert_eq!(n["body"]["is_harness_provider"], true, "{name} is_harness_provider");
+                }
+            }
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for plugin_setup nodes; got {found_names:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let seal_resp: Value = post_json(
+        &url1,
+        "/stores/default/api/v1/read",
+        json!({ "op": "read", "read": { "Node": { "id": "system:host_seal_key" } } }),
+    )
+    .await
+    .expect("read seal key")
+    .json()
+    .await
+    .expect("seal json");
+    assert_eq!(seal_resp["result"]["Node"]["owner"], "agent:lead");
+    assert_eq!(
+        seal_resp["result"]["Node"]["body"]["alg"],
+        "hpke-p256-hkdf-sha256-aes256gcm"
+    );
+
+    // 2. Commit an unrelated op (agent.ping) and setup.toggle_plugin for gemini.
+    let commit_resp = post_json(
+        &url1,
+        "/stores/default/api/v1/commit",
+        json!({
+            "client_op_id": "ui-toggle-gemini",
+            "preconditions": [
+                { "NodeVersion": { "id": "cmd:ui-ping", "expected": 0 } },
+                { "NodeVersion": { "id": "cmd:ui-toggle-gemini", "expected": 0 } }
+            ],
+            "ops": [
+                {
+                    "PutNode": {
+                        "id": "cmd:ui-ping",
+                        "tags": ["agent_command", "status:queued", "op:agent.ping"],
+                        "body": { "op": "agent.ping", "door": "read", "params": {} }
+                    }
+                },
+                {
+                    "PutEdge": {
+                        "src": "cmd:ui-ping",
+                        "dst": "agent:lead",
+                        "kind": "assigned_to"
+                    }
+                },
+                {
+                    "PutNode": {
+                        "id": "cmd:ui-toggle-gemini",
+                        "tags": ["agent_command", "status:queued", "op:setup.toggle_plugin"],
+                        "body": {
+                            "op": "setup.toggle_plugin",
+                            "door": "two_way",
+                            "params": { "plugin": "gemini", "enabled": true },
+                            "client_op_id": "ui-toggle-gemini"
+                        }
+                    }
+                },
+                {
+                    "PutEdge": {
+                        "src": "cmd:ui-toggle-gemini",
+                        "dst": "agent:lead",
+                        "kind": "assigned_to"
+                    }
+                }
+            ]
+        }),
+    )
+    .await
+    .expect("commit commands");
+    assert_eq!(commit_resp.status(), StatusCode::OK);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let v: Value = post_json(
+            &url1,
+            "/stores/default/api/v1/read",
+            json!({ "op": "read", "read": { "Node": { "id": "cmd:ui-toggle-gemini" } } }),
+        )
+        .await
+        .expect("read cmd")
+        .json()
+        .await
+        .expect("cmd json");
+        let tags = v["result"]["Node"]["tags"].as_array().cloned().unwrap_or_default();
+        if tags.iter().any(|t| t == "status:succeeded") {
+            assert_eq!(v["result"]["Node"]["body"]["result"]["enabled"], true);
+            assert_eq!(
+                v["result"]["Node"]["body"]["result"]["activation"],
+                "saved_for_next_run"
+            );
+            break;
+        }
+        assert!(
+            !tags.iter().any(|t| t == "status:failed"),
+            "setup.toggle_plugin failed: {v}"
+        );
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for toggle: {v}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Unrelated op stays queued (never claimed or marked E_UNKNOWN_OP).
+    let ping_v: Value = post_json(
+        &url1,
+        "/stores/default/api/v1/read",
+        json!({ "op": "read", "read": { "Node": { "id": "cmd:ui-ping" } } }),
+    )
+    .await
+    .expect("read ping")
+    .json()
+    .await
+    .expect("ping json");
+    assert!(
+        ping_v["result"]["Node"]["tags"]
+            .as_array()
+            .is_some_and(|ts| ts.iter().any(|t| t == "status:queued")),
+        "unrelated agent.ping must remain queued: {ping_v}"
+    );
+
+    let cfg_txt = fs::read_to_string(&cfg).expect("read config.toml");
+    assert!(cfg_txt.contains("gemini") && cfg_txt.contains("enabled = true"), "{cfg_txt}");
+
+    // 3. Yield cleanly when an external lead holds an unexpired lease:actor:lead.
+    let far_future = impromptu_core::state::epoch_now_ms() + 60_000;
+    let lease_resp = post_json(
+        &url1,
+        "/stores/default/api/v1/commit",
+        json!({
+            "client_op_id": "ui-lead-lease",
+            "preconditions": [],
+            "ops": [
+                {
+                    "PutNode": {
+                        "id": "lease:actor:lead",
+                        "tags": ["lease"],
+                        "body": { "holder": "agent:lead", "expires_at_ms": far_future }
+                    }
+                },
+                {
+                    "PutNode": {
+                        "id": "cmd:ui-toggle-yield",
+                        "tags": ["agent_command", "status:queued", "op:setup.toggle_plugin"],
+                        "body": {
+                            "op": "setup.toggle_plugin",
+                            "door": "two_way",
+                            "params": { "plugin": "claude", "enabled": true }
+                        }
+                    }
+                },
+                {
+                    "PutEdge": {
+                        "src": "cmd:ui-toggle-yield",
+                        "dst": "agent:lead",
+                        "kind": "assigned_to"
+                    }
+                }
+            ]
+        }),
+    )
+    .await
+    .expect("commit lease + cmd");
+    assert_eq!(lease_resp.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let yield_v: Value = post_json(
+        &url1,
+        "/stores/default/api/v1/read",
+        json!({ "op": "read", "read": { "Node": { "id": "cmd:ui-toggle-yield" } } }),
+    )
+    .await
+    .expect("read yield cmd")
+    .json()
+    .await
+    .expect("yield json");
+    assert!(
+        yield_v["result"]["Node"]["tags"]
+            .as_array()
+            .is_some_and(|ts| ts.iter().any(|t| t == "status:queued")),
+        "colocated worker must yield while lease:actor:lead is live: {yield_v}"
+    );
+
+    // 4. Restart imp ui and confirm gemini remains enabled in plugin_setup:gemini.
+    drop(ui1);
+    let (_ui2, url2) = spawn_ui();
+    let gem_v: Value = post_json(
+        &url2,
+        "/stores/default/api/v1/read",
+        json!({ "op": "read", "read": { "Node": { "id": "plugin_setup:gemini" } } }),
+    )
+    .await
+    .expect("read gemini after restart")
+    .json()
+    .await
+    .expect("gemini json");
+    assert_eq!(gem_v["result"]["Node"]["body"]["enabled"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_lead_rotates_host_seal_key_over_store_http_across_boots() {
+    use impromptu_services::secrets::{
+        seal_host_envelope, HostSealPublicKey, SecretStore, HOST_SEAL_KEY_NODE_ID,
+        HOST_SEAL_KEY_WRITER_PRINCIPAL,
+    };
+    use impromptu_services::{
+        register_services_command_handlers, PluginCommandRuntime, OP_SETUP_SECRET_SET_SEALED,
+    };
+    use impromptu_core::state::DefaultCommandHandlerRegistry;
+    use impromptu_store::{
+        Caller, CommandExecutor, CommandExecutorConfig, CommandProcessOutcome, Store,
+        StoreCommandLeaseBackend,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let owner_tok = "tok-owner-7515-0123456789abcdef0123456789abcdef";
+    let lead_tok = "tok-lead-7515-0123456789abcdef0123456789abcdef";
+    let worker_tok = "tok-worker-7515-0123456789abcdef0123456789abcdef";
+    let auth_cfg = tmp.path().join("auth.toml");
+    fs::write(
+        &auth_cfg,
+        format!(
+            r#"instance_id = "inst_seal_rot_7515"
+
+[[tokens]]
+principal = "human:owner"
+scope = "owner"
+digest_sha256 = "{}"
+
+[[tokens]]
+principal = "agent:lead"
+scope = "peer"
+digest_sha256 = "{}"
+
+[[tokens]]
+principal = "agent:worker"
+scope = "peer"
+digest_sha256 = "{}"
+"#,
+            hex::encode(digest_bearer_token(owner_tok).unwrap()),
+            hex::encode(digest_bearer_token(lead_tok).unwrap()),
+            hex::encode(digest_bearer_token(worker_tok).unwrap()),
+        ),
+    )
+    .expect("write auth.toml");
+
+    let builtin_root = tmp.path().join("builtins");
+    let opt_dir = builtin_root.join("optprov");
+    fs::create_dir_all(&opt_dir).expect("mkdir optprov");
+    fs::write(
+        opt_dir.join("plugin.toml"),
+        r#"
+name = "optprov"
+version = "0.1.0"
+default_enabled = false
+description = "Opt-in provider for HTTP seal-key rotation test"
+
+[contracts]
+model_provider = 1
+
+[[groups]]
+name = "optprov"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+
+[[setup.secrets]]
+key = "OPTPROV_API_KEY"
+description = "Test API key"
+"#,
+    )
+    .expect("write plugin.toml");
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "[plugins.optprov]\nenabled = true\n").expect("write config.toml");
+    let server = start_store_http_server(StoreServerCliOpts {
+        http: Some("127.0.0.1:0"),
+        backend: Some("memory"),
+        auth_config: Some(&auth_cfg),
+        ..Default::default()
+    })
+    .await
+    .expect("start store_http server");
+    let base = server.base_url();
+    let client = http_client();
+    let post_as = |tok: &str, path: &str, body: Value| {
+        client
+            .post(format!("{base}{path}"))
+            .bearer_auth(tok)
+            .json(&body)
+            .send()
+    };
+
+    let make_rt = |state_name: &str| -> (Arc<PluginCommandRuntime>, Arc<SecretStore>) {
+        let ss = Arc::new(SecretStore::vault_only(tmp.path().join(state_name)));
+        let mut rt = PluginCommandRuntime::default()
+            .with_config_path(Some(cfg_path.clone()))
+            .with_secret_store(Arc::clone(&ss));
+        rt.builtin_plugin_roots = vec![builtin_root.clone()];
+        (Arc::new(rt), ss)
+    };
+
+    let lead_backend: Arc<dyn StoreBackend> =
+        Arc::new(connect_backend(&base, &[], lead_tok));
+    let lead_store = Store::from_backend(Arc::clone(&lead_backend));
+    let (rt1, _ss1) = make_rt("state-1");
+    let (rt2, ss2) = make_rt("state-2");
+
+    // 1. Boot 1 publishes v1; repeat call on boot 1 is idempotent (no 403, no version bump).
+    let (pub1, pub1_again, key1) = {
+        let b = Arc::clone(&lead_backend);
+        let rt = Arc::clone(&rt1);
+        let s = lead_store.clone();
+        tokio::task::spawn_blocking(move || {
+            let caller = Caller::new(HOST_SEAL_KEY_WRITER_PRINCIPAL);
+            let now = b.now_ms();
+            let p1 = rt
+                .ensure_host_seal_key_published(b.as_ref(), &caller, "boot-1", now)
+                .expect("boot-1 publish");
+            let p1_again = rt
+                .ensure_host_seal_key_published(b.as_ref(), &caller, "boot-1", now + 10)
+                .expect("boot-1 repeat publish");
+            let node = s
+                .node_get(HOST_SEAL_KEY_NODE_ID)
+                .expect("lead read boot-1 seal key")
+                .expect("seal key present");
+            assert_eq!(node.version, 1);
+            let pk: HostSealPublicKey = serde_json::from_value(node.body).unwrap();
+            (p1, p1_again, pk)
+        })
+        .await
+        .unwrap()
+    };
+    assert!(pub1, "boot-1 must publish v1");
+    assert!(!pub1_again, "boot-1 repeat must be idempotent");
+
+    // 2. Boot 2 (fresh runtime + distinct boot_id) reads & CAS-rotates v1 -> v2 over HTTP.
+    let (pub2, key2, store_uid) = {
+        let b = Arc::clone(&lead_backend);
+        let rt = Arc::clone(&rt2);
+        let s = lead_store.clone();
+        tokio::task::spawn_blocking(move || {
+            let caller = Caller::new(HOST_SEAL_KEY_WRITER_PRINCIPAL);
+            let now = b.now_ms();
+            let p2 = rt
+                .ensure_host_seal_key_published(b.as_ref(), &caller, "boot-2", now)
+                .expect("boot-2 rotate over store_http");
+            let node = s
+                .node_get(HOST_SEAL_KEY_NODE_ID)
+                .expect("lead read boot-2 seal key")
+                .expect("seal key present");
+            assert_eq!(node.version, 2);
+            let pk: HostSealPublicKey = serde_json::from_value(node.body).unwrap();
+            let uid = s.sync_meta().expect("sync_meta").store_uid;
+            (p2, pk, uid)
+        })
+        .await
+        .unwrap()
+    };
+    assert!(pub2, "boot-2 must rotate to v2");
+    assert_ne!(key1.key_id, key2.key_id, "boot-2 must publish a distinct key_id");
+
+    // 3. setup.secret_set_sealed sealed with boot 2's key unseals over HttpStoreBackend.
+    let secret_val = "http-rot-secret-7515-xyz";
+    let client_op_id = "http-rot-sec-1";
+    let now_ms = impromptu_core::state::epoch_now_ms();
+    let payload = serde_json::to_vec(&json!({
+        "plugin": "optprov",
+        "key": "OPTPROV_API_KEY",
+        "scope": "plugin",
+        "value": secret_val,
+        "exp_ms": now_ms + 30_000,
+        "nonce": "bm9uY2UtNzUxNS1yb3Qx",
+    }))
+    .unwrap();
+    let env = seal_host_envelope(
+        &key2,
+        &store_uid,
+        client_op_id,
+        OP_SETUP_SECRET_SET_SEALED,
+        &payload,
+    )
+    .expect("seal with boot-2 key");
+    let commit_sec = post_as(
+        owner_tok,
+        "/api/v1/commit",
+        json!({
+            "client_op_id": client_op_id,
+            "preconditions": [{ "NodeVersion": { "id": "cmd:http-rot-sec", "expected": 0 } }],
+            "ops": [
+                {
+                    "PutNode": {
+                        "id": "cmd:http-rot-sec",
+                        "tags": ["agent_command", "status:queued"],
+                        "body": {
+                            "op": OP_SETUP_SECRET_SET_SEALED,
+                            "door": "two_way",
+                            "params": env,
+                            "client_op_id": client_op_id,
+                            "created_at_ms": now_ms
+                        }
+                    }
+                },
+                {
+                    "PutEdge": {
+                        "src": "cmd:http-rot-sec",
+                        "dst": HOST_SEAL_KEY_WRITER_PRINCIPAL,
+                        "kind": "assigned_to"
+                    }
+                }
+            ]
+        }),
+    )
+    .await
+    .expect("commit sealed cmd");
+    assert_eq!(commit_sec.status(), StatusCode::OK);
+
+    let mut reg = DefaultCommandHandlerRegistry::new();
+    register_services_command_handlers(&mut reg, Arc::clone(&rt2)).expect("register handlers");
+    let exec = CommandExecutor::new(
+        CommandExecutorConfig::new(
+            "default",
+            "lead",
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+            Some("lead".into()),
+            "boot-2",
+        ),
+        Arc::new(StoreCommandLeaseBackend::new(
+            lead_store.clone(),
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+        )),
+        Arc::new(reg),
+    );
+    let out = exec
+        .process_command("cmd:http-rot-sec", &CancellationToken::new())
+        .await
+        .expect("process sealed cmd");
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    assert!(
+        ss2.list_secrets()
+            .expect("list secrets")
+            .iter()
+            .any(|m| m.key == "OPTPROV_API_KEY"),
+        "boot-2 runtime must persist unsealed secret"
+    );
+
+    // 4. Non-lead principal (agent:worker) still gets 403 reading or overwriting the seal key.
+    let worker_read = post_as(
+        worker_tok,
+        "/api/v1/read",
+        json!({ "op": "read", "read": { "Node": { "id": HOST_SEAL_KEY_NODE_ID } } }),
+    )
+    .await
+    .expect("worker read");
+    assert_eq!(worker_read.status(), StatusCode::FORBIDDEN);
+    let worker_write = post_as(
+        worker_tok,
+        "/api/v1/commit",
+        json!({
+            "client_op_id": "worker-spoof-seal",
+            "preconditions": [{ "NodeVersion": { "id": HOST_SEAL_KEY_NODE_ID, "expected": 2 } }],
+            "ops": [{
+                "PutNode": {
+                    "id": HOST_SEAL_KEY_NODE_ID,
+                    "tags": ["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+                    "body": { "spoof": true }
+                }
+            }]
+        }),
+    )
+    .await
+    .expect("worker write");
+    assert_eq!(worker_write.status(), StatusCode::FORBIDDEN);
+
+    // 5. agent:lead is still denied (403) on arbitrary owner_only nodes, even self-owned ones.
+    let owner_note = post_as(
+        owner_tok,
+        "/api/v1/commit",
+        json!({
+            "client_op_id": "owner-secret-note",
+            "preconditions": [],
+            "ops": [{
+                "PutNode": {
+                    "id": "note:owner-only-1",
+                    "tags": ["note", "visibility:owner_only"],
+                    "body": { "text": "private" }
+                }
+            }]
+        }),
+    )
+    .await
+    .expect("commit owner note");
+    assert_eq!(owner_note.status(), StatusCode::OK);
+    let lead_note = post_as(
+        lead_tok,
+        "/api/v1/commit",
+        json!({
+            "client_op_id": "lead-owner-only-note",
+            "preconditions": [],
+            "ops": [{
+                "PutNode": {
+                    "id": "note:lead-owner-only-1",
+                    "tags": ["note", "visibility:owner_only"],
+                    "body": { "text": "restricted" }
+                }
+            }]
+        }),
+    )
+    .await
+    .expect("commit lead owner_only note");
+    assert_eq!(lead_note.status(), StatusCode::OK);
+    for nid in ["note:owner-only-1", "note:lead-owner-only-1"] {
+        let r = post_as(
+            lead_tok,
+            "/api/v1/read",
+            json!({ "op": "read", "read": { "Node": { "id": nid } } }),
+        )
+        .await
+        .expect("lead read restricted note");
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "agent:lead must not read {nid}");
+    }
+
+    // 6. With active policy:rbac enabled, boot 3 still rotates v2 -> v3 while worker stays 403.
+    let enable_rbac = post_as(
+        owner_tok,
+        "/api/v1/commit",
+        json!({
+            "client_op_id": "enable-rbac-7515",
+            "preconditions": [],
+            "ops": [{
+                "PutNode": {
+                    "id": "policy:rbac",
+                    "tags": ["kind:policy"],
+                    "body": { "enabled": true, "enforce_owner_only_in_multi_user": true }
+                }
+            }]
+        }),
+    )
+    .await
+    .expect("enable policy:rbac");
+    assert_eq!(enable_rbac.status(), StatusCode::OK);
+    let (rt3, _ss3) = make_rt("state-3");
+    let key3 = {
+        let b = Arc::clone(&lead_backend);
+        let s = lead_store.clone();
+        tokio::task::spawn_blocking(move || {
+            let caller = Caller::new(HOST_SEAL_KEY_WRITER_PRINCIPAL);
+            let p3 = rt3
+                .ensure_host_seal_key_published(b.as_ref(), &caller, "boot-3", b.now_ms())
+                .expect("boot-3 rotate under active policy:rbac");
+            assert!(p3);
+            let node = s
+                .node_get(HOST_SEAL_KEY_NODE_ID)
+                .expect("lead read boot-3 seal key")
+                .expect("seal key present");
+            assert_eq!(node.version, 3);
+            serde_json::from_value::<HostSealPublicKey>(node.body).unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    assert_ne!(key2.key_id, key3.key_id);
+    let worker_read_rbac = post_as(
+        worker_tok,
+        "/api/v1/read",
+        json!({ "op": "read", "read": { "Node": { "id": HOST_SEAL_KEY_NODE_ID } } }),
+    )
+    .await
+    .expect("worker read under rbac");
+    assert_eq!(worker_read_rbac.status(), StatusCode::FORBIDDEN);
+
+    server.shutdown().await.expect("shutdown store_http");
+}

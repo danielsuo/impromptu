@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {createServer, type Server} from 'node:http';
+import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
@@ -134,11 +134,13 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
   let cdp: Cdp;
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
+  let dsHandler: ((req: IncomingMessage, res: ServerResponse, path: string) => boolean) | null = null;
 
   before(async () => {
     assert.ok(CHROME, 'Chrome binary required when IMP_REQUIRE_CDP=1');
     srv = createServer((req, res) => {
       const u = (req.url ?? '/').split('?')[0] ?? '/';
+      if (dsHandler?.(req, res, u)) return;
       if (u === '/') {
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
@@ -457,7 +459,7 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
           const url = new URL(String(input), location.origin).pathname;
           const method = init?.method ?? 'GET';
           if (url === '/api/hello') return jsonResp({ capabilities: [] });
-          if (url === '/api/plugins/setup' && method === 'GET') {
+          if (url.startsWith('/api/plugins/setup') && method === 'GET') {
             state.setupGets = (state.setupGets ?? 0) + 1;
             return jsonResp({ plugins: buildReports(), secret_store: { default_backend: 'vault' } });
           }
@@ -2063,5 +2065,468 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
     assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(consoleErrors, []);
+  });
+
+  it('task-7515: Direct-Store zero-provider fresh install discovers, enables, seals API key & persists claude/codex/gemini/acp across reload', async () => {
+    const kp = await globalThis.crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+    const pubB64 = Buffer.from(new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', kp.publicKey))).toString('base64url');
+    const secretVal = 'example-gemini-key-7515-never-echo';
+    const enabled: Record<string, boolean> = { acp: false, claude: false, codex: false, gemini: false };
+    let geminiKeySaved = false;
+    let seq = 10;
+    const cmdNodes = new Map<string, Record<string, unknown>>();
+    const legacyHits: string[] = [];
+    const seenOps: Array<{ op: string; door: string; assignedTo: string | undefined; raw: string }> = [];
+
+    const buildReports = (): Array<Record<string, unknown>> => [
+      {
+        plugin: 'acp',
+        enabled: enabled['acp'],
+        default_enabled: false,
+        has_setup: true,
+        is_harness_provider: true,
+        state: 'ready',
+        badge: 'Ready',
+        summary: 'ACP agent runtime (presets: agy, gemini, opencode, muse)',
+        binaries: [
+          { name: 'AGY ACP CLI (agy preset)', binary: 'agy', found: true, optional: true, resolved_path: '/usr/local/bin/agy', version: '1.0.0' },
+          { name: 'Gemini CLI', binary: 'gemini', found: false, optional: true },
+          { name: 'OpenCode CLI', binary: 'opencode', found: false, optional: true },
+          { name: 'Muse CLI', binary: 'muse', found: false, optional: true },
+        ],
+        secrets: [],
+        onboarding: {
+          docs_url: 'https://docs.example.com/acp',
+          freshness: { last_verified: '2026-12-29', stale: false },
+          steps: [{ id: 'detect', kind: 'detect', title: 'Detect ACP CLI', body: 'Checks agy, gemini, opencode, and muse on PATH.' }],
+        },
+      },
+      {
+        plugin: 'claude',
+        enabled: enabled['claude'],
+        default_enabled: false,
+        has_setup: true,
+        is_harness_provider: true,
+        state: 'ready',
+        badge: 'Ready',
+        summary: 'Claude Code CLI signed in',
+        credential_mode: 'auto',
+        effective_access: 'cli_login',
+        binaries: [{ name: 'Claude CLI', binary: 'claude', found: true, resolved_path: '/usr/local/bin/claude', version: '2.1.0' }],
+        auth: { label: 'Claude login', authenticated: true, status: 'authenticated', summary: 'Signed in via claude CLI', satisfies_secrets: ['ANTHROPIC_API_KEY'] },
+        secrets: [{ key: 'ANTHROPIC_API_KEY', label: 'Anthropic API Key', present: false, required: true, source: 'none', satisfied_by_auth: true }],
+        onboarding: {
+          docs_url: 'https://docs.example.com/claude',
+          freshness: { last_verified: '2026-12-29', stale: false },
+          steps: [
+            { id: 'detect', kind: 'detect', title: 'Detect Claude CLI', body: 'Uses existing claude login when present.' },
+            { id: 'secret', kind: 'secret', title: 'Add API key', body: 'Optional Anthropic API key.', secret_key: 'ANTHROPIC_API_KEY' },
+          ],
+        },
+      },
+      {
+        plugin: 'codex',
+        enabled: enabled['codex'],
+        default_enabled: false,
+        has_setup: true,
+        is_harness_provider: true,
+        state: 'needs_auth',
+        badge: 'Needs auth',
+        summary: 'Sign in with codex login or add OPENAI_API_KEY',
+        credential_mode: 'auto',
+        effective_access: 'none',
+        binaries: [{ name: 'Codex CLI', binary: 'codex', found: true, resolved_path: '/usr/local/bin/codex', version: '0.9.0' }],
+        auth: { label: 'Codex login', authenticated: false, status: 'unauthenticated', summary: 'Not signed in', login_cmd: ['codex', 'login'], satisfies_secrets: ['OPENAI_API_KEY'] },
+        secrets: [{ key: 'OPENAI_API_KEY', label: 'OpenAI API Key', present: false, required: true, source: 'none' }],
+        onboarding: {
+          docs_url: 'https://docs.example.com/codex',
+          freshness: { last_verified: '2026-12-29', stale: false },
+          steps: [
+            { id: 'detect', kind: 'detect', title: 'Detect Codex CLI', body: 'Checks codex CLI login.' },
+            { id: 'secret', kind: 'secret', title: 'Add API key', body: 'Paste OPENAI_API_KEY.', secret_key: 'OPENAI_API_KEY' },
+          ],
+        },
+      },
+      {
+        plugin: 'gemini',
+        enabled: enabled['gemini'],
+        default_enabled: false,
+        has_setup: true,
+        is_harness_provider: true,
+        state: geminiKeySaved ? 'ready' : 'needs_secret',
+        badge: geminiKeySaved ? 'Ready' : 'Needs key',
+        summary: geminiKeySaved ? 'GEMINI_API_KEY stored in vault' : 'Add GEMINI_API_KEY to connect',
+        binaries: [],
+        secrets: [{
+          key: 'GEMINI_API_KEY',
+          label: 'Gemini API Key',
+          present: geminiKeySaved,
+          required: true,
+          source: geminiKeySaved ? 'vault' : 'none',
+          ...(geminiKeySaved ? { backend: 'vault', fingerprint: 'sha256:abcd1234' } : {}),
+        }],
+        onboarding: {
+          docs_url: 'https://docs.example.com/gemini',
+          freshness: { last_verified: '2026-12-29', stale: false },
+          steps: [
+            { id: 'detect', kind: 'detect', title: 'Detect key', body: 'Checks secret store.' },
+            { id: 'secret', kind: 'secret', title: 'Add API key', body: 'Paste your Gemini API key.', url: 'https://keys.example.com/gemini', url_label: 'Get key', secret_key: 'GEMINI_API_KEY' },
+            { id: 'verify', kind: 'verify', title: 'Verify', body: 'Test API access.' },
+          ],
+        },
+      },
+    ];
+
+    const sendJson = (res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}) => {
+      res.writeHead(status, { 'content-type': 'application/json', 'x-imp-store-seq': String(seq), 'x-imp-store-uid': 'uid-cdp-7515', ...extra });
+      res.end(JSON.stringify(body));
+    };
+    const readBody = (req: IncomingMessage): Promise<string> =>
+      new Promise((r) => {
+        let out = '';
+        req.setEncoding('utf8');
+        req.on('data', (c: string) => { out += c; });
+        req.on('end', () => r(out));
+      });
+
+    dsHandler = (req, res, path) => {
+      if (path.startsWith('/api/plugins/') || path === '/api/settings') {
+        legacyHits.push(path);
+        sendJson(res, 404, { error: 'not found' });
+        return true;
+      }
+      if (path === '/stores/default/api/auth/status') {
+        sendJson(res, 200, { authenticated: true, principal: 'human:owner', scope: 'owner' });
+        return true;
+      }
+      if (path === '/stores/default/api/v1/read' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const rd = (JSON.parse(raw) as { read?: Record<string, unknown> }).read ?? {};
+          const nodesQ = rd['Nodes'] as { tags?: string[] } | undefined;
+          const nodeQ = rd['Node'] as { id?: string } | undefined;
+          if (nodesQ?.tags?.includes('plugin_setup')) {
+            sendJson(res, 200, {
+              result: {
+                Nodes: buildReports().map((rep) => ({
+                  id: `plugin_setup:${String(rep['plugin'])}`,
+                  tags: ['plugin_setup', 'system'],
+                  owner: 'agent:lead',
+                  body: rep,
+                  version: seq,
+                  updated_at: Date.now(),
+                })),
+              },
+            });
+            return;
+          }
+          if (nodeQ?.id === 'system:host_seal_key') {
+            sendJson(res, 200, {
+              result: {
+                Node: {
+                  id: 'system:host_seal_key',
+                  owner: 'agent:lead',
+                  tags: ['kind:system', 'kind:host_seal_key', 'visibility:owner_only'],
+                  body: {
+                    key_id: 'kid-cdp-1',
+                    boot_id: 'boot-cdp-1',
+                    alg: 'hpke-p256-hkdf-sha256-aes256gcm',
+                    public_key_b64: pubB64,
+                    expires_at_ms: Date.now() + 600_000,
+                  },
+                  version: 1,
+                  updated_at: Date.now(),
+                },
+              },
+            });
+            return;
+          }
+          if (nodeQ?.id && cmdNodes.has(nodeQ.id)) {
+            sendJson(res, 200, { result: { Node: cmdNodes.get(nodeQ.id) } });
+            return;
+          }
+          sendJson(res, 200, { result: nodeQ ? { Node: null } : { Nodes: [] } });
+        });
+        return true;
+      }
+      if (path === '/stores/default/api/v1/commit' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const parsed = JSON.parse(raw) as {
+            ops?: Array<{
+              PutNode?: { id: string; tags: string[]; body: Record<string, unknown> };
+              PutEdge?: { src: string; dst: string; kind?: string };
+            }>;
+          };
+          const ops = parsed.ops ?? [];
+          const cmd = ops.find((o) => o.PutNode?.id.startsWith('cmd:'))?.PutNode;
+          if (cmd) {
+            const op = String(cmd.body['op']);
+            const door = String(cmd.body['door']);
+            const params = (cmd.body['params'] ?? {}) as Record<string, unknown>;
+            const assignedTo = ops.find((o) => o.PutEdge?.src === cmd.id && o.PutEdge?.kind === 'assigned_to')?.PutEdge?.dst;
+            seenOps.push({ op, door, assignedTo, raw });
+            seq += 1;
+            if (assignedTo !== 'agent:lead') {
+              // Mirror CommandExecutor skipping unaddressed commands.
+              cmdNodes.set(cmd.id, { id: cmd.id, tags: ['agent_command', 'status:queued'], body: cmd.body, version: 1, updated_at: Date.now() });
+            } else if (op === 'setup.toggle_plugin') {
+              const p = String(params['plugin']);
+              enabled[p] = Boolean(params['enabled']);
+              const setup = buildReports().find((r) => r['plugin'] === p);
+              cmdNodes.set(cmd.id, {
+                id: cmd.id,
+                tags: ['agent_command', 'status:succeeded'],
+                body: { ...cmd.body, result: { ok: true, plugin: p, enabled: enabled[p], hot_reloaded: false, activation: 'saved_for_next_run', setup } },
+                version: 2,
+                updated_at: Date.now(),
+              });
+            } else if (op === 'setup.secret_set_sealed') {
+              assert.equal(params['alg'], 'hpke-p256-hkdf-sha256-aes256gcm');
+              assert.equal(raw.includes(secretVal), false, 'plaintext secret must never hit /api/v1/commit');
+              geminiKeySaved = true;
+              const setup = buildReports().find((r) => r['plugin'] === 'gemini');
+              cmdNodes.set(cmd.id, {
+                id: cmd.id,
+                tags: ['agent_command', 'status:succeeded'],
+                body: { ...cmd.body, result: { ok: true, plugin: 'gemini', key: 'GEMINI_API_KEY', setup } },
+                version: 2,
+                updated_at: Date.now(),
+              });
+            } else if (op === 'setup.list') {
+              cmdNodes.set(cmd.id, {
+                id: cmd.id,
+                tags: ['agent_command', 'status:succeeded'],
+                body: { ...cmd.body, result: { plugins: buildReports() } },
+                version: 2,
+                updated_at: Date.now(),
+              });
+            }
+          }
+          sendJson(res, 200, { head_seq: seq, nodes: [] });
+        });
+        return true;
+      }
+      return false;
+    };
+
+    const reloadAndMount = async (initialSection: string) => {
+      await cdp.send('Page.reload', { ignoreCache: true });
+      const readyDeadline = Date.now() + 10_000;
+      while (!(await cdp.evalJs<boolean>('Boolean(window.__ready)').catch(() => false))) {
+        assert.ok(Date.now() < readyDeadline, 'timed out waiting for window.__ready after reload');
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await cdp.evalJs(`(async () => {
+        const { signal, createImpClient, createHttpDeviceAuthApi, mountWorkbenchSettings } = window.__mod;
+        const { bindDirectStoreConfig } = await import('@plugin/workbench/direct_store.js');
+        const client = createImpClient();
+        const binding = bindDirectStoreConfig(client, {
+          stores: [{ id: 'default', url: location.origin + '/stores/default' }],
+          activeStoreId: 'default',
+        });
+        window.__impDirectStoreConfig = binding.config;
+        const emptySnap = {
+          file: { path: 'policy:store.settings', exists: false, writable: true, baseHash: 'v0', overrideCount: 0 },
+          pendingRestartKeys: [],
+          allowRestart: false,
+          unmodeledSections: [],
+          sections: [],
+        };
+        const snapSig = signal(emptySnap);
+        const querySig = signal('');
+        const modSig = signal(false);
+        const secSig = signal(${JSON.stringify(initialSection)});
+        const ac = new AbortController();
+        window.__dsSigs = { snapSig, querySig, modSig, secSig, ac };
+        const host = document.getElementById('host');
+        host.replaceChildren();
+        window.__dsMounted = mountWorkbenchSettings(host, {
+          api: {
+            ...createHttpDeviceAuthApi(client),
+            getSettings: async () => emptySnap,
+            getRawSettings: async () => ({ path: 'policy:store.settings', content: '', baseHash: 'v0', exists: false }),
+            patchSettings: async () => { throw new Error('unexpected patchSettings'); },
+            requestRestart: async () => true,
+          },
+          snapshot: snapSig,
+          query: querySig,
+          modifiedOnly: modSig,
+          section: secSig,
+          setQuery: (q) => { querySig.value = q; },
+          setModifiedOnly: (m) => { modSig.value = m; },
+          setSection: (s) => { secSig.value = s; },
+          onSnapshotCommitted: () => {},
+          signal: ac.signal,
+        });
+        window.__dsWait = (fn, label) => new Promise((r, j) => {
+          const t = setTimeout(() => j(new Error('timeout: ' + label)), 8000);
+          const tick = () => { const v = fn(); if (v) { clearTimeout(t); r(v); } else setTimeout(tick, 20); };
+          tick();
+        });
+        await window.__dsWait(() => document.querySelectorAll('article[data-provider]').length === 4, '4 provider cards');
+      })()`);
+    };
+
+    const viewports = [
+      { name: '1440x900_light', width: 1440, height: 900, mobile: false, theme: 'warm-paper', scheme: 'light' },
+      { name: '1440x900_dark', width: 1440, height: 900, mobile: false, theme: 'terminal-one-dark', scheme: 'dark' },
+      { name: '390x844_light', width: 390, height: 844, mobile: true, theme: 'warm-paper', scheme: 'light' },
+      { name: '390x844_dark', width: 390, height: 844, mobile: true, theme: 'terminal-one-dark', scheme: 'dark' },
+    ];
+    const checkAndShoot = async (phase: 'before' | 'after') => {
+      for (const vp of viewports) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile });
+        const ov = await cdp.evalJs<{ ok: boolean; details: string }>(`(async () => {
+          document.documentElement.dataset.theme = ${JSON.stringify(vp.theme)};
+          document.documentElement.dataset.scheme = ${JSON.stringify(vp.scheme)};
+          document.documentElement.dir = 'ltr';
+          const page = document.querySelector('.imp-wb-settings');
+          if (page) page.scrollTop = 0;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const de = document.documentElement;
+          const sec = document.querySelector('[data-part="provider-onboarding"]');
+          const cards = [...sec.querySelectorAll('article[data-provider]')];
+          const cardOver = cards.filter((c) => c.scrollWidth > c.clientWidth + 1).map((c) => c.dataset.provider + ':' + c.scrollWidth + '>' + c.clientWidth);
+          const ok = de.scrollWidth <= de.clientWidth + 1 && page.scrollWidth <= page.clientWidth + 1 && sec.scrollWidth <= sec.clientWidth + 1 && cardOver.length === 0;
+          return { ok, details: JSON.stringify({ de: [de.scrollWidth, de.clientWidth], page: [page.scrollWidth, page.clientWidth], sec: [sec.scrollWidth, sec.clientWidth], cardOver }) };
+        })()`);
+        assert.ok(ov.ok, `horizontal overflow (${phase} ${vp.name}): ${ov.details}`);
+        if (SHOT_DIR) {
+          const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+          writeFileSync(join(SHOT_DIR, `ds_providers_${phase}_${vp.name}.png`), Buffer.from(String(shot['data']), 'base64'));
+        }
+      }
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    };
+
+    try {
+      await reloadAndMount('models');
+      const initial = await cdp.evalJs<{
+        ids: string[];
+        badges: string[];
+        expanded: string | null;
+        packagesCount: number;
+        opencodeIds: string[];
+        agyIds: string[];
+        hasV2Copy: boolean;
+      }>(`(async () => {
+        const readIds = () => [...document.querySelectorAll('article[data-provider]')].map((c) => c.dataset.provider).sort();
+        const ids = readIds();
+        const badges = [...document.querySelectorAll('article[data-provider] [data-part="provider-status"]')].map((b) => b.textContent);
+        const expanded = document.querySelector('[data-disc-key="cat:providers"]')?.getAttribute('aria-expanded') ?? null;
+        window.__dsSigs.secSig.value = 'packages';
+        await new Promise((r) => setTimeout(r, 40));
+        const packagesCount = readIds().length;
+        window.__dsSigs.secSig.value = '';
+        window.__dsSigs.querySig.value = 'opencode';
+        await new Promise((r) => setTimeout(r, 40));
+        const opencodeIds = readIds();
+        window.__dsSigs.querySig.value = 'agy';
+        await new Promise((r) => setTimeout(r, 40));
+        const agyIds = readIds();
+        window.__dsSigs.querySig.value = '';
+        window.__dsSigs.secSig.value = 'models';
+        await window.__dsWait(() => readIds().length === 4, 'restore 4 cards');
+        const hasV2Copy = /\\bv2\\s+packages?\\b/i.test(document.body.textContent ?? '');
+        return { ids, badges, expanded, packagesCount, opencodeIds, agyIds, hasV2Copy };
+      })()`);
+      assert.deepEqual(initial.ids, ['acp', 'claude', 'codex', 'gemini']);
+      assert.deepEqual(initial.badges, ['Off', 'Off', 'Off', 'Off']);
+      assert.equal(initial.expanded, 'true');
+      assert.equal(initial.packagesCount, 4);
+      assert.deepEqual(initial.opencodeIds, ['acp']);
+      assert.deepEqual(initial.agyIds, ['acp']);
+      assert.equal(initial.hasV2Copy, false);
+
+      await checkAndShoot('before');
+
+      const afterEnable = await cdp.evalJs<{
+        statuses: Record<string, string>;
+        activations: Record<string, string>;
+        inputType: string;
+        geminiAfterSave: string;
+        leakedInDom: boolean;
+        leakedInStorage: boolean;
+      }>(`(async () => {
+        const wait = window.__dsWait;
+        const card = (id) => document.querySelector('article[data-provider="' + id + '"]');
+        for (const id of ['claude', 'codex', 'gemini', 'acp']) {
+          card(id).querySelector('imp-switch[data-action="toggle-provider"]').click();
+          await wait(() => card(id).querySelector('[data-part="provider-activation"]'), id + ' activation');
+        }
+        const statuses = {};
+        const activations = {};
+        for (const id of ['acp', 'claude', 'codex', 'gemini']) {
+          statuses[id] = card(id).querySelector('[data-part="provider-status"]')?.textContent ?? '';
+          activations[id] = card(id).querySelector('[data-part="provider-activation"]')?.textContent ?? '';
+        }
+        const gInp = card('gemini').querySelector('imp-input[data-secret="1"]').inputElement;
+        const inputType = gInp.type;
+        gInp.value = ${JSON.stringify(secretVal)};
+        gInp.dispatchEvent(new Event('input', { bubbles: true }));
+        card('gemini').querySelector('[data-action="save-secret"]').click();
+        await wait(() => card('gemini').querySelector('[data-action="update-key"]'), 'gemini key saved');
+        const geminiAfterSave = card('gemini').querySelector('[data-part="provider-status"]')?.textContent ?? '';
+        const leakedInDom = (document.body.textContent ?? '').includes(${JSON.stringify(secretVal)});
+        const leakedInStorage = JSON.stringify(Object.entries(localStorage)).includes(${JSON.stringify(secretVal)});
+        return { statuses, activations, inputType, geminiAfterSave, leakedInDom, leakedInStorage };
+      })()`);
+      assert.equal(afterEnable.statuses['claude'], 'CLI signed in');
+      assert.equal(afterEnable.statuses['gemini'], 'Needs API key');
+      assert.notEqual(afterEnable.statuses['codex'], 'Off');
+      assert.notEqual(afterEnable.statuses['acp'], 'Off');
+      for (const id of ['acp', 'claude', 'codex', 'gemini']) {
+        assert.match(afterEnable.activations[id] ?? '', /saved to config\.toml/);
+      }
+      assert.equal(afterEnable.inputType, 'password');
+      assert.equal(afterEnable.geminiAfterSave, 'API key saved');
+      assert.equal(afterEnable.leakedInDom, false);
+      assert.equal(afterEnable.leakedInStorage, false);
+
+      // Collapse ACP, Claude, and Codex guides and dismiss transient toasts so the AFTER
+      // screenshot frames all 4 enabled readiness badges alongside Gemini's expanded
+      // activation callout and saved-key row without overlay occlusion.
+      await cdp.evalJs(`(() => {
+        for (const id of ['acp', 'claude', 'codex']) {
+          document.querySelector('article[data-provider="' + id + '"] [data-action="toggle-provider-guide"]')?.click();
+        }
+        for (const btn of document.querySelectorAll('imp-toast button, .imp-toast-close, [aria-label="Dismiss notification"], [aria-label="Dismiss"]')) {
+          btn.click();
+        }
+      })()`);
+      await checkAndShoot('after');
+
+      // Full browser reload: all 4 remain enabled with persisted readiness from Direct-Store.
+      await reloadAndMount('models');
+      const reloaded = await cdp.evalJs<Record<string, string>>(`(() => {
+        const out = {};
+        for (const c of document.querySelectorAll('article[data-provider]')) {
+          out[c.dataset.provider] = c.querySelector('[data-part="provider-status"]')?.textContent ?? '';
+        }
+        return out;
+      })()`);
+      assert.equal(reloaded['claude'], 'CLI signed in');
+      assert.equal(reloaded['gemini'], 'API key saved');
+      assert.notEqual(reloaded['codex'], 'Off');
+      assert.notEqual(reloaded['acp'], 'Off');
+
+      assert.deepEqual(legacyHits, [], 'zero legacy /api/plugins/* or /api/settings requests in Direct-Store mode');
+      assert.deepEqual(
+        seenOps.map((o) => [o.op, o.door, o.assignedTo]),
+        [
+          ['setup.toggle_plugin', 'two_way', 'agent:lead'],
+          ['setup.toggle_plugin', 'two_way', 'agent:lead'],
+          ['setup.toggle_plugin', 'two_way', 'agent:lead'],
+          ['setup.toggle_plugin', 'two_way', 'agent:lead'],
+          ['setup.secret_set_sealed', 'two_way', 'agent:lead'],
+        ],
+      );
+      assert.ok(seenOps.every((o) => !o.raw.includes(secretVal)));
+      await cdp.evalJs(`window.__dsSigs.ac.abort();`);
+      assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+      assert.deepEqual(pageErrors, []);
+      assert.deepEqual(consoleErrors, []);
+    } finally {
+      dsHandler = null;
+    }
   });
 });

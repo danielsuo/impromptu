@@ -6,7 +6,8 @@
 
 use super::lease::{is_lease_node_id, lease_commit_normalizer, lease_commit_validator};
 use super::model::{
-    is_declarative_policy_node_id, is_policy_node_id, CompiledPolicyBundle,
+    is_declarative_policy_node_id, is_host_seal_key_self_access, is_policy_node_id,
+    CompiledPolicyBundle,
     PolicyProtectedWritesDoc, PolicyProvenance, PolicyRbacDoc, PolicyRole, PolicyTenancyMode,
     TablePolicyRule, ALL_POLICY_NODE_IDS,
 };
@@ -1718,7 +1719,7 @@ fn baseline_can_read_node(
     let (owner_only, private) = visibility_flags(&node_visibility_markers(&node.tags, &node.body));
     if p.is_empty() || (private && node.owner.trim() != p) {
         Ok(false)
-    } else if owner_only {
+    } else if owner_only && !is_host_seal_key_self_access(p, &node.id, &node.owner) {
         baseline_allows_owner_only(ctx, read)
     } else if is_policy_node_id(&node.id) {
         baseline_is_unrestricted(ctx, read)
@@ -1961,7 +1962,10 @@ fn eval_can_read_node(
     if subj.revoked {
         return Ok(false);
     }
-    if is_owner_only && subj.role != PolicyRole::Owner {
+    if is_owner_only
+        && subj.role != PolicyRole::Owner
+        && !is_host_seal_key_self_access(p, nid, &node.owner)
+    {
         return Ok(false);
     }
     if is_policy_node_id(nid) && subj.role == PolicyRole::Guest {

@@ -2167,7 +2167,7 @@ pub trait AgentCommandRunner: Send + Sync {
 /// built-in L1 `agent_command` handlers (`agent.ping`) and TTL sweep hooks,
 /// without booting UI assets, HTTP listeners, or direct SQLite/Postgres drivers.
 pub async fn run_agent_cli(opts: AgentCliOpts<'_>) -> Result<(), String> {
-    let runner = crate::builtins::default_agent_command_runner(opts.output_format)?;
+    let runner = crate::builtins::default_agent_command_runner(opts.output_format, opts.config_path)?;
     run_agent_cli_with_runner(opts, Some(runner)).await
 }
 

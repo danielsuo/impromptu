@@ -817,7 +817,10 @@ impl ReadAuthorizer for RbacReadAuthorizer {
         if matches!(subj.tier, SubjectTier::Revoked | SubjectTier::Unlisted) {
             return Ok(false);
         }
-        if is_owner_only && subj.tier != SubjectTier::Owner {
+        if is_owner_only
+            && subj.tier != SubjectTier::Owner
+            && !is_host_seal_key_self_access(p, nid, &node.owner)
+        {
             return Ok(false);
         }
         if subj.tier == SubjectTier::Guest && is_policy_node_target(nid, &node.tags) {
@@ -1391,13 +1394,22 @@ fn has_blob_ref_tag(node: &Node) -> bool {
         .any(|t| t.trim().eq_ignore_ascii_case(BLOB_REF_TAG))
 }
 
+fn is_host_seal_key_self_access(principal: &str, node_id: &str, node_owner: &str) -> bool {
+    principal.trim() == crate::secrets::HOST_SEAL_KEY_WRITER_PRINCIPAL
+        && node_id.trim() == crate::secrets::HOST_SEAL_KEY_NODE_ID
+        && node_owner.trim() == crate::secrets::HOST_SEAL_KEY_WRITER_PRINCIPAL
+}
+
 fn basic_node_visibility_allows(ctx: &ReadAuthContext, node: &Node) -> bool {
     let p = ctx.principal.trim();
     if p.is_empty() {
         return false;
     }
     let markers = node_visibility_markers(&node.tags, &node.body);
-    if markers.iter().any(|m| m == "owner_only") && !ctx.is_human {
+    if markers.iter().any(|m| m == "owner_only")
+        && !ctx.is_human
+        && !is_host_seal_key_self_access(p, &node.id, &node.owner)
+    {
         return false;
     }
     if markers.iter().any(|m| m == "private" || m == "self") && node.owner.trim() != p {

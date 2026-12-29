@@ -1266,7 +1266,8 @@ impl SessionReadPolicy {
             }
             InboxTargetKind::NotInbox => {}
         }
-        let owner_only = is_owner_only_node(node);
+        let owner_only = is_owner_only_node(node)
+            && !crate::policy::is_host_seal_key_self_access(bound, &node.id, &node.owner);
         if (owner_only && !*is_human)
             || ((has_visibility_marker(node, "private") || has_visibility_marker(node, "self"))
                 && node.owner != *bound)

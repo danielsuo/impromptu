@@ -29,12 +29,17 @@ use impromptu_services::plugin_bridge::upsert_plugin_spec;
 use impromptu_services::plugin_setup::{
     AuthProbeOutcome, BinaryProbeOutcome, RawRecipeOutput, RecipeExecutor, SetupProbe,
 };
-use impromptu_services::secrets::{SecretStore, SetSecretOptions};
+use impromptu_services::secrets::{
+    seal_host_envelope, HostSealPublicKey, SecretStore, SetSecretOptions, HOST_SEAL_KEY_NODE_ID,
+    HOST_SEAL_KEY_WRITER_PRINCIPAL,
+};
 use impromptu_services::{
-    register_services_command_handlers, PluginCommandRuntime, OP_PLUGIN_DELETE,
-    OP_PLUGIN_GROUP_CONFIG, OP_PLUGIN_GROUP_TOGGLE, OP_PLUGIN_RESTART, OP_PLUGIN_SETUP_AUTH,
-    OP_PLUGIN_SETUP_AUTH_CANCEL, OP_PLUGIN_SETUP_INSTALL, OP_PLUGIN_SETUP_UNINSTALL,
-    OP_PLUGIN_SETUP_VERIFY, OP_PLUGIN_TOGGLE,
+    plugin_setup_node_id, register_services_command_handlers, PluginCommandRuntime,
+    OP_PLUGIN_DELETE, OP_PLUGIN_GROUP_CONFIG, OP_PLUGIN_GROUP_TOGGLE, OP_PLUGIN_RESTART,
+    OP_PLUGIN_SETUP_AUTH, OP_PLUGIN_SETUP_AUTH_CANCEL, OP_PLUGIN_SETUP_INSTALL,
+    OP_PLUGIN_SETUP_UNINSTALL, OP_PLUGIN_SETUP_VERIFY, OP_PLUGIN_TOGGLE, OP_SETUP_AUTH_STATUS,
+    OP_SETUP_LIST, OP_SETUP_SECRET_DELETE, OP_SETUP_SECRET_SET_SEALED, OP_SETUP_TOGGLE_PLUGIN,
+    PLUGIN_SETUP_NODE_TAG,
 };
 use impromptu_store::{sha256_hex_json, Caller, CommitOp, Handle, MemoryBackend, NodeQuery, Store};
 use serde_json::{json, Value};
@@ -1182,6 +1187,11 @@ fn two_way_admin_ops() -> Vec<(&'static str, &'static str, Value)> {
             "gconfig",
             OP_PLUGIN_GROUP_CONFIG,
             json!({ "group": "demo", "config": { "mode": "safe" } }),
+        ),
+        (
+            "stoggle",
+            OP_SETUP_TOGGLE_PLUGIN,
+            json!({ "plugin": "demo", "enabled": true }),
         ),
     ]
 }
@@ -2522,4 +2532,432 @@ async fn m2_2a29_ec4_one_way_min_approver_role_quorum_and_direct_calls() {
         .await
         .unwrap();
     assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+}
+
+#[tokio::test]
+async fn direct_store_opt_in_setup_list_toggle_sealed_secret_delete_and_idempotency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Fresh install: config.toml does not exist yet (nor its parent directory).
+    let cfg_path = tmp.path().join("cfg").join("impromptu").join("config.toml");
+    let builtin_root = tmp.path().join("builtins");
+    let opt_dir = builtin_root.join("optprov");
+    fs::create_dir_all(&opt_dir).expect("mkdir optprov");
+    fs::write(
+        opt_dir.join("plugin.toml"),
+        r#"
+name = "optprov"
+version = "0.1.0"
+default_enabled = false
+description = "Opt-in test provider package"
+
+[contracts]
+model_provider = 1
+
+[[groups]]
+name = "optprov"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+description = "Opt-in test provider"
+
+[setup]
+docs_url = "https://example.com/docs"
+last_verified = "2026-12-29"
+
+[[setup.steps]]
+id = "detect"
+kind = "detect"
+title = "Detect credentials"
+body = "Checks existing key."
+
+[[setup.steps]]
+id = "secret"
+kind = "secret"
+title = "Add API key"
+body = "Paste your key."
+url = "https://example.com/keys"
+url_label = "Get key"
+secret_key = "OPTPROV_API_KEY"
+
+[[setup.steps]]
+id = "verify"
+kind = "verify"
+title = "Verify"
+body = "Verify access."
+
+[[setup.secrets]]
+key = "OPTPROV_API_KEY"
+label = "OptProv API Key"
+description = "Test API key"
+"#,
+    )
+    .expect("write optprov plugin.toml");
+
+    // Also register a built-in entry with default_enabled = false to verify
+    // collect_setup_entries does not hardcode enabled = true for registered built-ins.
+    const REG_MANIFEST: &str = r#"
+name = "optreg_7515"
+version = "0.1.0"
+default_enabled = false
+description = "Registered opt-in provider"
+
+[contracts]
+model_provider = 1
+
+[[groups]]
+name = "optreg_7515"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+
+[[setup.secrets]]
+key = "OPTREG_API_KEY"
+description = "Registered provider key"
+"#;
+    impromptu_core::plugin::inproc::register_builtin_plugin(
+        impromptu_core::plugin::BuiltinEntry::new(
+            "optreg_7515",
+            "impromptu-optreg-7515",
+            Some(REG_MANIFEST),
+            |_r, _w, _launch| Box::pin(async { Ok(()) }),
+        ),
+    );
+
+    let secret_store = Arc::new(SecretStore::vault_only(tmp.path().join("state")));
+    let mut rt = PluginCommandRuntime::default()
+        .with_config_path(Some(cfg_path.clone()))
+        .with_secret_store(Arc::clone(&secret_store))
+        .with_probe(Arc::new(FakeProbe::new("linux", false, false)))
+        .with_executor(Arc::new(FakeExec));
+    rt.builtin_plugin_roots = vec![builtin_root];
+    let rt = Arc::new(rt);
+
+    let mut reg = DefaultCommandHandlerRegistry::new();
+    register_services_command_handlers(&mut reg, Arc::clone(&rt)).expect("register");
+
+    let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store
+        .register_graph_schemas(register_agent_command_graph_schema)
+        .expect("agent schemas");
+    let backend = Arc::new(StoreCommandLeaseBackend::new(
+        store.clone(),
+        HOST_SEAL_KEY_WRITER_PRINCIPAL,
+    ));
+    let exec = CommandExecutor::new(
+        CommandExecutorConfig::new(
+            "default",
+            "lead",
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+            Some("lead".into()),
+            "boot-7515",
+        ),
+        backend,
+        Arc::new(reg),
+    );
+    let stop = CancellationToken::new();
+    let owner = Caller::new("human:owner");
+    let peer = Caller::new("agent:peer");
+
+    let queue_cmd = |caller: &Caller,
+                     id: &str,
+                     op: &str,
+                     door: &str,
+                     params: Value,
+                     client_op_id: Option<&str>,
+                     approval: Option<Value>| {
+        let mut body = json!({
+            "op": op,
+            "door": door,
+            "params": params,
+            "created_at_ms": store.now_ms(),
+        });
+        if let Some(cid) = client_op_id {
+            body["client_op_id"] = json!(cid);
+        }
+        if let Some(ap) = approval {
+            body["approval"] = ap;
+        }
+        store
+            .commit_as(
+                caller,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: vec!["agent_command".into(), "status:queued".into()],
+                        owner: caller.principal.clone(),
+                        body,
+                    },
+                    CommitOp::PutEdge {
+                        actor: caller.principal.clone(),
+                        src: id.into(),
+                        dst: Handle::parse(HOST_SEAL_KEY_WRITER_PRINCIPAL).unwrap(),
+                        kind: Some("assigned_to".into()),
+                    },
+                ],
+            )
+            .expect("queue cmd");
+    };
+    let cmd_result = |id: &str| -> Value {
+        store
+            .node_get(id)
+            .unwrap()
+            .unwrap()
+            .body
+            .get("result")
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let cmd_err_code = |id: &str| -> String {
+        store
+            .node_get(id)
+            .unwrap()
+            .unwrap()
+            .body
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // 1. Peer agent cannot invoke setup.list or setup.toggle_plugin.
+    queue_cmd(&peer, "cmd:peer-list", OP_SETUP_LIST, "read", json!({}), None, None);
+    let out = exec.process_command("cmd:peer-list", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Failed { .. }), "{out:?}");
+    assert_eq!(cmd_err_code("cmd:peer-list"), E_APPROVAL_REQUIRED);
+
+    queue_cmd(
+        &peer,
+        "cmd:peer-toggle",
+        OP_SETUP_TOGGLE_PLUGIN,
+        "two_way",
+        json!({ "plugin": "optprov", "enabled": true }),
+        None,
+        None,
+    );
+    let out = exec.process_command("cmd:peer-toggle", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Failed { .. }), "{out:?}");
+    assert_eq!(cmd_err_code("cmd:peer-toggle"), E_APPROVAL_REQUIRED);
+
+    // 2. Owner setup.list projects disabled opt-in packages, preserves secret_key metadata,
+    //    and publishes system:host_seal_key.
+    queue_cmd(
+        &owner,
+        "cmd:list-1",
+        OP_SETUP_LIST,
+        "read",
+        json!({ "refresh": true }),
+        None,
+        None,
+    );
+    let out = exec.process_command("cmd:list-1", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    let list_res = cmd_result("cmd:list-1");
+    let plugins = list_res["plugins"].as_array().expect("plugins array");
+    let opt = plugins.iter().find(|p| p["plugin"] == "optprov").expect("optprov");
+    assert_eq!(opt["enabled"], false);
+    assert_eq!(opt["default_enabled"], false);
+    assert_eq!(opt["has_setup"], true);
+    assert_eq!(opt["is_harness_provider"], true);
+    let secret_step = opt["onboarding"]["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["kind"] == "secret")
+        .expect("secret step");
+    assert_eq!(
+        secret_step["secret_key"], "OPTPROV_API_KEY",
+        "secret_key identifier metadata must not be redacted"
+    );
+    let optreg = plugins.iter().find(|p| p["plugin"] == "optreg_7515").expect("optreg_7515");
+    assert_eq!(optreg["enabled"], false, "registered built-in must honor default_enabled = false");
+
+    let node_id = plugin_setup_node_id("optprov");
+    let proj_v1 = store.node_get(&node_id).unwrap().expect("plugin_setup:optprov");
+    assert_eq!(proj_v1.version, 1);
+    assert_eq!(proj_v1.tags, vec![PLUGIN_SETUP_NODE_TAG.to_string(), "system".to_string()]);
+    assert_eq!(proj_v1.body["enabled"], false);
+
+    let seal_v1 = store
+        .node_get(HOST_SEAL_KEY_NODE_ID)
+        .unwrap()
+        .expect("system:host_seal_key");
+    assert_eq!(seal_v1.owner, HOST_SEAL_KEY_WRITER_PRINCIPAL);
+    assert!(seal_v1.tags.iter().any(|t| t == "visibility:owner_only"));
+    assert_eq!(seal_v1.version, 1);
+
+    // 3. Second setup.list is idempotent (no version bump on unchanged report or seal key).
+    queue_cmd(&owner, "cmd:list-2", OP_SETUP_LIST, "read", json!({}), None, None);
+    let out = exec.process_command("cmd:list-2", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    assert_eq!(store.node_get(&node_id).unwrap().unwrap().version, 1);
+    assert_eq!(store.node_get(HOST_SEAL_KEY_NODE_ID).unwrap().unwrap().version, 1);
+
+    // 4. setup.toggle_plugin rejects invalid params and unknown packages.
+    for (id, params) in [
+        ("cmd:bad-1", json!({ "plugin": "optprov" })),
+        ("cmd:bad-2", json!({ "plugin": "optprov", "enabled": true, "extra": 1 })),
+        ("cmd:bad-3", json!({ "plugin": "does_not_exist", "enabled": true })),
+    ] {
+        queue_cmd(&owner, id, OP_SETUP_TOGGLE_PLUGIN, "two_way", params, None, None);
+        let out = exec.process_command(id, &stop).await.unwrap();
+        assert!(matches!(out, CommandProcessOutcome::Failed { .. }), "{id}: {out:?}");
+        assert_eq!(cmd_err_code(id), E_INVALID_COMMAND, "{id}");
+    }
+
+    // 5. setup.toggle_plugin enables optprov, creating config.toml and updating projection.
+    queue_cmd(
+        &owner,
+        "cmd:enable-1",
+        OP_SETUP_TOGGLE_PLUGIN,
+        "two_way",
+        json!({ "plugin": "optprov", "enabled": true }),
+        None,
+        None,
+    );
+    let out = exec.process_command("cmd:enable-1", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    let en_res = cmd_result("cmd:enable-1");
+    assert_eq!(en_res["ok"], true);
+    assert_eq!(en_res["enabled"], true);
+    assert_eq!(en_res["hot_reloaded"], false);
+    assert_eq!(en_res["activation"], "saved_for_next_run");
+    assert_eq!(en_res["setup"]["enabled"], true);
+    let cfg_txt = fs::read_to_string(&cfg_path).expect("read created config.toml");
+    assert!(cfg_txt.contains("optprov") && cfg_txt.contains("enabled = true"), "{cfg_txt}");
+    let proj_v2 = store.node_get(&node_id).unwrap().unwrap();
+    assert_eq!(proj_v2.version, 2);
+    assert_eq!(proj_v2.body["enabled"], true);
+
+    // 6. setup.auth_status succeeds for owner.
+    queue_cmd(
+        &owner,
+        "cmd:auth-st",
+        OP_SETUP_AUTH_STATUS,
+        "read",
+        json!({ "plugin": "optprov", "refresh": false }),
+        None,
+        None,
+    );
+    let out = exec.process_command("cmd:auth-st", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    assert_eq!(cmd_result("cmd:auth-st")["ok"], true);
+    assert_eq!(cmd_result("cmd:auth-st")["plugin"], "optprov");
+
+    // 7. setup.secret_set_sealed writes to SecretStore via HPKE, syncs plugin_setup:optprov,
+    //    and leaks zero plaintext into config.toml or any Store node.
+    let pub_key: HostSealPublicKey = serde_json::from_value(seal_v1.body).expect("parse seal key");
+    let store_uid = store.sync_meta().expect("sync_meta").store_uid;
+    let secret_val = "optprov-secret-value-7515-xyz";
+    let client_op_id = "sec-op-7515-1";
+    let now_ms = store.now_ms();
+    let payload = serde_json::to_vec(&json!({
+        "plugin": "optprov",
+        "key": "OPTPROV_API_KEY",
+        "scope": "plugin",
+        "value": secret_val,
+        "exp_ms": now_ms + 30_000,
+        "nonce": "bm9uY2UtNzUxNS0wMDAx",
+    }))
+    .unwrap();
+    let env = seal_host_envelope(
+        &pub_key,
+        &store_uid,
+        client_op_id,
+        OP_SETUP_SECRET_SET_SEALED,
+        &payload,
+    )
+    .expect("seal envelope");
+    queue_cmd(
+        &owner,
+        "cmd:sec-put",
+        OP_SETUP_SECRET_SET_SEALED,
+        "two_way",
+        serde_json::to_value(&env).unwrap(),
+        Some(client_op_id),
+        None,
+    );
+    let out = exec.process_command("cmd:sec-put", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    let proj_v3 = store.node_get(&node_id).unwrap().unwrap();
+    assert_eq!(proj_v3.body["state"], "ready");
+    assert_eq!(proj_v3.body["secrets"][0]["present"], true);
+    assert!(!fs::read_to_string(&cfg_path).unwrap().contains(secret_val));
+    let all_nodes = store
+        .node_query(NodeQuery { limit: Some(200), ..Default::default() })
+        .expect("query nodes");
+    for n in &all_nodes {
+        assert!(
+            !serde_json::to_string(&n.body).unwrap().contains(secret_val),
+            "plaintext secret leaked into node {}",
+            n.id
+        );
+    }
+
+    // 8. setup.secret_delete requires pinned OneWay approval, then removes secret & syncs node.
+    let del_params = json!({ "plugin": "optprov", "key": "OPTPROV_API_KEY" });
+    queue_cmd(
+        &owner,
+        "cmd:sec-del-noap",
+        OP_SETUP_SECRET_DELETE,
+        "one_way",
+        del_params.clone(),
+        None,
+        None,
+    );
+    let out = exec.process_command("cmd:sec-del-noap", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Failed { .. }), "{out:?}");
+    assert_eq!(cmd_err_code("cmd:sec-del-noap"), E_APPROVAL_REQUIRED);
+
+    let del_sha = sha256_hex_json(&del_params);
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("approval:sec-del-ok".into()),
+                tags: vec!["approval".into(), "status:approved".into()],
+                owner: "human:owner".into(),
+                body: json!({
+                    "command_id": "cmd:sec-del-ok",
+                    "op": OP_SETUP_SECRET_DELETE,
+                    "params_sha256": del_sha,
+                    "approved_by": "human:owner",
+                    "approved_at_ms": store.now_ms(),
+                }),
+            }],
+        )
+        .expect("commit approval");
+    queue_cmd(
+        &owner,
+        "cmd:sec-del-ok",
+        OP_SETUP_SECRET_DELETE,
+        "one_way",
+        del_params,
+        None,
+        Some(json!({
+            "approved_by": "human:owner",
+            "approval_ref": "approval:sec-del-ok",
+        })),
+    );
+    let out = exec.process_command("cmd:sec-del-ok", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    assert_eq!(cmd_result("cmd:sec-del-ok")["deleted"], true);
+    let proj_v4 = store.node_get(&node_id).unwrap().unwrap();
+    assert_eq!(proj_v4.body["secrets"][0]["present"], false);
+
+    // 9. Disabling persists enabled = false in config.toml and plugin_setup:optprov.
+    queue_cmd(
+        &owner,
+        "cmd:disable-1",
+        OP_SETUP_TOGGLE_PLUGIN,
+        "two_way",
+        json!({ "plugin": "optprov", "enabled": false }),
+        None,
+        None,
+    );
+    let out = exec.process_command("cmd:disable-1", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    assert!(fs::read_to_string(&cfg_path).unwrap().contains("enabled = false"));
+    assert_eq!(store.node_get(&node_id).unwrap().unwrap().body["enabled"], false);
 }

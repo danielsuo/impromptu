@@ -256,7 +256,7 @@ describe('provider_onboarding pure contracts', () => {
 
   it('filterProviders handles broad sections, plugin-specific sections, modifiedOnly, and search', () => {
     const rows = [makeReport({ plugin: 'alpha' }), makeReport({ plugin: 'beta', summary: 'Beta runtime', secrets: [] })];
-    for (const sec of ['', 'providers', 'plugins', 'models', 'agent-runtimes', 'agent_runtimes', 'onboarding']) {
+    for (const sec of ['', 'providers', 'plugins', 'packages', 'package', 'models', 'agent-runtimes', 'agent_runtimes', 'onboarding']) {
       assert.equal(mod.filterProviders(rows, '', false, sec).length, 2, sec);
     }
     assert.equal(mod.filterProviders(rows, '', false, 'appearance').length, 0);
@@ -264,6 +264,20 @@ describe('provider_onboarding pure contracts', () => {
     assert.deepEqual(mod.filterProviders(rows, '', false, 'plugins.beta').map((r) => r.plugin), ['beta']);
     assert.deepEqual(mod.filterProviders(rows, 'ALPHA_API_KEY', false, '').map((r) => r.plugin), ['alpha']);
     assert.equal(mod.filterProviders(rows, 'api key', false, '').length, 2);
+    assert.equal(mod.filterProviders(rows, 'packages', false, '').length, 2);
+    const acp = makeReport({
+      plugin: 'acp',
+      summary: 'ACP agent runtime',
+      secrets: [],
+      binaries: [
+        { name: 'AGY ACP CLI (agy preset)', binary: 'agy', found: false, optional: true },
+        { name: 'Gemini CLI', binary: 'gemini', found: false, optional: true },
+        { name: 'OpenCode', binary: 'opencode', found: false, optional: true },
+      ],
+    });
+    for (const q of ['agy', 'opencode', 'gemini']) {
+      assert.deepEqual(mod.filterProviders([...rows, acp], q, false, '').map((r) => r.plugin), ['acp'], q);
+    }
   });
 
   it('formatProviderTitle and isProviderReport respect declarative metadata', () => {
@@ -460,6 +474,7 @@ describe('provider_onboarding pure contracts', () => {
     assert.match(src, /@container\s*\(\s*max-inline-size\s*:\s*40rem\s*\)/, 'split-pane container query present');
     assert.match(src, /forced-colors\s*:\s*active[\s\S]*GrayText/, 'forced-colors GrayText preserved for disabled seg-btn');
     assert.match(src, /imp-section-sticky-head/, 'sticky section head preserved');
+    assert.equal(/\bv2\s+packages?\b/i.test(src), false, 'no user-facing v2 package copy');
     const settingsDist = readFileSync(resolve(WB_UI, 'dist/settings.js'), 'utf8');
     assert.equal(/^import\s+.*provider_onboarding/m.test(settingsDist), false, 'must stay lazy-imported');
     assert.ok(settingsDist.includes("import('./provider_onboarding.js')"), 'must dynamically import lazy chunk');

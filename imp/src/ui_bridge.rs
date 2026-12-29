@@ -793,11 +793,18 @@ mod colocated {
         plugin_subdirs: Vec<PathBuf>,
     }
 
+    #[derive(Clone)]
+    struct ColocatedProxyState {
+        policy: impromptu::ColocatedProxyPolicy,
+        commit_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    }
+
     struct ColocatedUiHandle {
         addr: SocketAddr,
         primary_store_path: Option<PathBuf>,
         shutdown: CancellationToken,
         task: tokio::task::JoinHandle<Result<(), String>>,
+        setup_worker: Option<tokio::task::JoinHandle<()>>,
         colocated: impromptu::ColocatedStoreHttp,
     }
 
@@ -805,7 +812,18 @@ mod colocated {
         async fn stop(self) -> Result<(), String> {
             self.shutdown.cancel();
             self.colocated.cancel();
-            let (joined, ()) = tokio::join!(self.task, self.colocated.shutdown());
+            let stop_worker = async move {
+                if let Some(mut worker) = self.setup_worker {
+                    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut worker)
+                        .await
+                        .is_err()
+                    {
+                        worker.abort();
+                    }
+                }
+            };
+            let (joined, (), ()) =
+                tokio::join!(self.task, stop_worker, self.colocated.shutdown());
             joined.unwrap_or_else(|e| Err(format!("colocated UI server task failed: {e}")))
         }
     }
@@ -825,10 +843,13 @@ mod colocated {
     }
 
     async fn colocated_proxy_middleware(
-        State(policy): State<impromptu::ColocatedProxyPolicy>,
+        State(state): State<ColocatedProxyState>,
         mut req: Request,
         next: Next,
     ) -> Response {
+        let policy = &state.policy;
+        let is_commit = req.method() == axum::http::Method::POST
+            && req.uri().path().ends_with("/api/v1/commit");
         let action = {
             let headers = req.headers();
             let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
@@ -902,6 +923,11 @@ mod colocated {
         }
 
         let mut resp = next.run(req).await;
+        if is_commit && resp.status().is_success() {
+            if let Some(ref notify) = state.commit_notify {
+                notify.notify_one();
+            }
+        }
         if action.force_secure_cookie && resp.headers().contains_key(header::SET_COOKIE) {
             let rewritten: Vec<HeaderValue> = resp
                 .headers()
@@ -942,7 +968,10 @@ mod colocated {
         else {
             return Ok(app);
         };
-        Ok(app.layer(middleware::from_fn_with_state(policy, colocated_proxy_middleware)))
+        Ok(app.layer(middleware::from_fn_with_state(
+            ColocatedProxyState { policy, commit_notify: None },
+            colocated_proxy_middleware,
+        )))
     }
 
     async fn start_colocated_ui(
@@ -1021,8 +1050,22 @@ mod colocated {
             }
         };
         let primary_store_path = colocated.primary_store_path().map(Path::to_path_buf);
+        let (commit_notify, setup_worker) = match colocated.primary_local_store() {
+            Some(store) => {
+                let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+                let worker = impromptu::spawn_colocated_setup_worker(
+                    colocated.default_store().to_string(),
+                    store.clone(),
+                    launch.config_path.clone(),
+                    std::sync::Arc::clone(&notify),
+                    shutdown.child_token(),
+                );
+                (Some(notify), Some(worker))
+            }
+            None => (None, None),
+        };
         let app = host.router().layer(middleware::from_fn_with_state(
-            colocated.policy(),
+            ColocatedProxyState { policy: colocated.policy(), commit_notify },
             colocated_proxy_middleware,
         ));
         let stop = shutdown.clone();
@@ -1031,7 +1074,14 @@ mod colocated {
                 .await
                 .map_err(|e| format!("imp ui server error: {e}"))
         });
-        Ok(ColocatedUiHandle { addr, primary_store_path, shutdown, task, colocated })
+        Ok(ColocatedUiHandle {
+            addr,
+            primary_store_path,
+            shutdown,
+            task,
+            setup_worker,
+            colocated,
+        })
     }
 
     fn preset_store_path(preset: &impromptu_ui::Ui) -> Option<PathBuf> {
@@ -1099,6 +1149,9 @@ mod colocated {
             _ = shutdown.cancelled() => handle.stop().await,
             joined = &mut handle.task => {
                 shutdown.cancel();
+                if let Some(worker) = handle.setup_worker.take() {
+                    worker.abort();
+                }
                 handle.colocated.shutdown().await;
                 joined.unwrap_or_else(|e| Err(format!("colocated UI server task failed: {e}")))
             }

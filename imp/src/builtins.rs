@@ -2019,6 +2019,7 @@ struct RunnerRuntime {
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 struct BuiltinsAgentCommandRunner {
     fmt: crate::cli::OutputFormat,
+    config_path: Option<PathBuf>,
     explicit_commands: Option<Arc<dyn impromptu_agents::CommandHandlerRegistry>>,
     after_commit: Arc<impromptu_agents::AfterCommitRegistry>,
     state: std::sync::Mutex<Option<RunnerRuntime>>,
@@ -2028,11 +2029,13 @@ struct BuiltinsAgentCommandRunner {
 impl BuiltinsAgentCommandRunner {
     fn new(
         fmt: crate::cli::OutputFormat,
+        config_path: Option<PathBuf>,
         explicit_commands: Option<Arc<dyn impromptu_agents::CommandHandlerRegistry>>,
         after_commit: Arc<impromptu_agents::AfterCommitRegistry>,
     ) -> Self {
         Self {
             fmt,
+            config_path,
             explicit_commands,
             after_commit,
             state: std::sync::Mutex::new(None),
@@ -2133,36 +2136,40 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
         boot_id: &str,
         shutdown: &tokio_util::sync::CancellationToken,
     ) {
-        let commands: Arc<dyn impromptu_agents::CommandHandlerRegistry> =
-            match self.0.explicit_commands {
-                Some(ref explicit) => Arc::clone(explicit),
-                None => {
-                    let store = Arc::new(pool.primary().store().clone());
-                    let caller = impromptu_store::Caller::new(pool.agent_principal());
-                    let cfg_path = resolve_config_path(None);
-                    let ws_roots = resolve_default_diff_workspace_roots(cfg_path.as_deref());
-                    let built = tokio::task::spawn_blocking(move || {
-                        build_default_builtin_command_registry(store, caller, cfg_path, ws_roots)
-                    })
-                    .await
-                    .map_err(|e| format!("command registry init panicked: {e}"))
-                    .and_then(|r| r);
-                    match built {
-                        Ok(reg) => Arc::new(reg),
-                        Err(err) => {
-                            eprintln!(
-                                "[imp agent] failed to initialize builtin command handlers: {err}"
-                            );
-                            let mut fallback =
-                                impromptu_agents::DefaultCommandHandlerRegistry::new();
-                            let _ = impromptu_agents::register_builtin_agent_command_handlers(
-                                &mut fallback,
-                            );
-                            Arc::new(fallback)
-                        }
+        let (commands, services_rt): (
+            Arc<dyn impromptu_agents::CommandHandlerRegistry>,
+            Option<Arc<impromptu_services::PluginCommandRuntime>>,
+        ) = match self.0.explicit_commands {
+            Some(ref explicit) => (Arc::clone(explicit), None),
+            None => {
+                let store = Arc::new(pool.primary().store().clone());
+                let caller = impromptu_store::Caller::new(pool.agent_principal());
+                let cfg_path = resolve_config_path(self.0.config_path.as_deref());
+                let ws_roots = resolve_default_diff_workspace_roots(cfg_path.as_deref());
+                let built = tokio::task::spawn_blocking(move || {
+                    build_default_builtin_command_registry_with_services(
+                        store, caller, cfg_path, ws_roots,
+                    )
+                })
+                .await
+                .map_err(|e| format!("command registry init panicked: {e}"))
+                .and_then(|r| r);
+                match built {
+                    Ok((reg, svc)) => (Arc::new(reg), Some(svc)),
+                    Err(err) => {
+                        eprintln!(
+                            "[imp agent] failed to initialize builtin command handlers: {err}"
+                        );
+                        let mut fallback =
+                            impromptu_agents::DefaultCommandHandlerRegistry::new();
+                        let _ = impromptu_agents::register_builtin_agent_command_handlers(
+                            &mut fallback,
+                        );
+                        (Arc::new(fallback), None)
                     }
                 }
-            };
+            }
+        };
         let mut executors = std::collections::BTreeMap::new();
         let mut lease_backends: std::collections::BTreeMap<
             String,
@@ -2253,13 +2260,77 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                 }
             }
         });
+        let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        if let Some(svc) = services_rt {
+            let primary = pool.primary();
+            let principal = primary.caller_principal().trim().to_string();
+            if !primary.is_read_only()
+                && principal == impromptu_services::secrets::HOST_SEAL_KEY_WRITER_PRINCIPAL
+            {
+                let sync_store = primary.store().clone();
+                let sync_boot = boot_id.to_string();
+                let sync_stop = shutdown.clone();
+                let handle = tokio::spawn(async move {
+                    let mut published_initial = false;
+                    let mut tick = tokio::time::interval(HOST_SEAL_KEY_REFRESH_INTERVAL);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    tick.tick().await;
+                    loop {
+                        if sync_stop.is_cancelled() {
+                            break;
+                        }
+                        let t_svc = Arc::clone(&svc);
+                        let t_store = sync_store.clone();
+                        let t_principal = principal.clone();
+                        let t_boot = sync_boot.clone();
+                        let need_initial = !published_initial;
+                        let ok = tokio::task::spawn_blocking(move || {
+                            if need_initial {
+                                publish_setup_state_best_effort(
+                                    &t_svc,
+                                    &t_store,
+                                    &t_principal,
+                                    &t_boot,
+                                    "imp agent",
+                                )
+                            } else {
+                                let caller = impromptu_store::Caller::new(&t_principal);
+                                let backend = t_store.backend().as_ref();
+                                if let Err(err) = t_svc.ensure_host_seal_key_published(
+                                    backend,
+                                    &caller,
+                                    &t_boot,
+                                    backend.now_ms(),
+                                ) {
+                                    eprintln!("[imp agent] failed to refresh host seal key: {err}");
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if need_initial && ok {
+                            published_initial = true;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = sync_stop.cancelled() => break,
+                            _ = tick.tick() => {}
+                        }
+                    }
+                });
+                impromptu_core::lock_or_recover(&tasks).push(handle);
+            }
+        }
         {
             let mut guard = impromptu_core::lock_or_recover(&self.0.state);
             *guard = Some(RunnerRuntime {
                 executors,
                 in_flight: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
                 sem: Arc::new(tokio::sync::Semaphore::new(8)),
-                tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+                tasks,
                 shutdown: shutdown.clone(),
                 agent_name: pool.agent_name().to_string(),
                 after_tx,
@@ -2450,6 +2521,28 @@ pub fn build_default_builtin_command_registry(
     cfg_path: Option<PathBuf>,
     allowed_workspace_roots: Vec<PathBuf>,
 ) -> Result<impromptu_agents::DefaultCommandHandlerRegistry, String> {
+    build_default_builtin_command_registry_with_services(
+        store,
+        caller,
+        cfg_path,
+        allowed_workspace_roots,
+    )
+    .map(|(reg, _)| reg)
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+fn build_default_builtin_command_registry_with_services(
+    store: Arc<impromptu_store::Store>,
+    caller: impromptu_store::Caller,
+    cfg_path: Option<PathBuf>,
+    allowed_workspace_roots: Vec<PathBuf>,
+) -> Result<
+    (
+        impromptu_agents::DefaultCommandHandlerRegistry,
+        Arc<impromptu_services::PluginCommandRuntime>,
+    ),
+    String,
+> {
     use impromptu_agents::CommandHandlerRegistry;
     if allowed_workspace_roots.is_empty() {
         return Err(
@@ -2457,6 +2550,10 @@ pub fn build_default_builtin_command_registry(
                 .to_string(),
         );
     }
+    // `imp agent` enters via `try_run_subsystem_cli_from_env` before `main()` registers OSS
+    // built-ins; ensure embedded package manifests (including opt-in `[setup]` providers) are
+    // registered so `setup.*` and `plugin.*` commands discover them.
+    register_oss_builtins();
     let mut reg = impromptu_agents::DefaultCommandHandlerRegistry::new();
     let coordinator = Arc::new(impromptu_agents::AgentCoordinator::new(store, caller)?);
     impromptu_agents::register_agents_command_handlers(&mut reg, coordinator, None)?;
@@ -2505,9 +2602,13 @@ pub fn build_default_builtin_command_registry(
     #[cfg(feature = "pkg-knowledge")]
     impromptu_knowledge::register_knowledge_command_handlers(&mut reg)?;
 
-    let services_rt =
-        Arc::new(impromptu_services::PluginCommandRuntime::default().with_config_path(cfg_path.clone()));
-    impromptu_services::register_services_command_handlers(&mut reg, services_rt)?;
+    let services_cfg_path = cfg_path
+        .clone()
+        .or_else(|| Some(impromptu_core::config::default_config_path()));
+    let services_rt = Arc::new(
+        impromptu_services::PluginCommandRuntime::default().with_config_path(services_cfg_path),
+    );
+    impromptu_services::register_services_command_handlers(&mut reg, Arc::clone(&services_rt))?;
 
     #[cfg(feature = "pkg-skills")]
     {
@@ -2521,7 +2622,7 @@ pub fn build_default_builtin_command_registry(
     for &op in crate::host_commands::HOST_COMMAND_OPS {
         reg.register(Arc::new(BuiltinHostCommandHandler(op)))?;
     }
-    Ok(reg)
+    Ok((reg, services_rt))
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn", feature = "pkg-flywheel"))]
@@ -2569,10 +2670,13 @@ pub fn build_default_builtin_after_commit_registry_with_config(
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub(crate) fn default_agent_command_runner(
     fmt: crate::cli::OutputFormat,
+    config_path: Option<&std::path::Path>,
 ) -> Result<Arc<dyn crate::agent_cli::AgentCommandRunner>, String> {
-    let after = build_default_builtin_after_commit_registry()?;
+    let resolved = resolve_config_path(config_path);
+    let after = build_default_builtin_after_commit_registry_with_config(resolved.as_deref())?;
     Ok(Arc::new(RunnerHandle(Arc::new(BuiltinsAgentCommandRunner::new(
         fmt,
+        config_path.map(std::path::Path::to_path_buf),
         None,
         Arc::new(after),
     )))))
@@ -2587,9 +2691,199 @@ pub async fn run_agent_cli_with(
     after_commit: Arc<impromptu_agents::AfterCommitRegistry>,
 ) -> Result<(), String> {
     let runner: Arc<dyn crate::agent_cli::AgentCommandRunner> = Arc::new(RunnerHandle(Arc::new(
-        BuiltinsAgentCommandRunner::new(opts.output_format, Some(commands), after_commit),
+        BuiltinsAgentCommandRunner::new(
+            opts.output_format,
+            opts.config_path.map(std::path::Path::to_path_buf),
+            Some(commands),
+            after_commit,
+        ),
     )));
     crate::agent_cli::run_agent_cli_with_runner(opts, Some(runner)).await
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
+const LEAD_ACTOR_LEASE_NODE_ID: &str = "lease:actor:lead";
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
+const COLOCATED_SETUP_FALLBACK_POLL: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+const HOST_SEAL_KEY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
+fn has_live_external_lead(store: &impromptu_store::Store) -> bool {
+    let now_ms = store.backend().now_ms();
+    match store.node_get(LEAD_ACTOR_LEASE_NODE_ID) {
+        Ok(Some(node)) if !node.deleted => node
+            .body
+            .get("expires_at_ms")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|exp| now_ms < exp),
+        _ => false,
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
+fn publish_setup_state_best_effort(
+    svc: &impromptu_services::PluginCommandRuntime,
+    store: &impromptu_store::Store,
+    principal: &str,
+    boot_id: &str,
+    label: &str,
+) -> bool {
+    let caller = impromptu_store::Caller::new(principal);
+    let backend = store.backend().as_ref();
+    let now_ms = backend.now_ms();
+    let mut ok = true;
+    if let Err(err) = svc.ensure_host_seal_key_published(backend, &caller, boot_id, now_ms) {
+        eprintln!("[{label}] failed to publish host seal key: {err}");
+        ok = false;
+    }
+    if let Err(err) = svc.sync_all_setup_nodes(backend, &caller) {
+        eprintln!("[{label}] failed to sync package setup nodes: {err}");
+        ok = false;
+    }
+    ok
+}
+
+/// Spawns a lightweight, op-filtered background worker for standalone colocated `imp ui` that
+/// publishes `system:host_seal_key` and `plugin_setup:<name>` nodes and executes only
+/// `packages/services` `plugin.*` / `setup.*` `agent_command`s (never claiming unrelated ops).
+///
+/// Yields cleanly whenever an external `imp agent --name lead` holds an unexpired
+/// `lease:actor:lead` lease, and leaves `imp store --http` and static-only `imp ui --store`
+/// completely untouched.
+#[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
+pub fn spawn_colocated_setup_worker(
+    store_id: String,
+    store: impromptu_store::Store,
+    config_path: Option<PathBuf>,
+    notify: Arc<tokio::sync::Notify>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        use impromptu_core::state::{CommandHandlerRegistry, DefaultCommandHandlerRegistry};
+        register_oss_builtins();
+        let target_cfg = resolve_config_path(config_path.as_deref())
+            .unwrap_or_else(impromptu_core::config::default_config_path);
+        let svc = Arc::new(
+            impromptu_services::PluginCommandRuntime::default()
+                .with_config_path(Some(target_cfg)),
+        );
+        let mut reg = DefaultCommandHandlerRegistry::new();
+        if let Err(err) =
+            impromptu_services::register_services_command_handlers(&mut reg, Arc::clone(&svc))
+        {
+            eprintln!("[imp ui] failed to register package setup command handlers: {err}");
+            return;
+        }
+        let registry: Arc<dyn CommandHandlerRegistry> = Arc::new(reg);
+        let principal = impromptu_services::secrets::HOST_SEAL_KEY_WRITER_PRINCIPAL;
+        let boot_id = format!(
+            "ui-{}-{}",
+            std::process::id(),
+            impromptu_core::state::epoch_now_ms()
+        );
+        let lease_backend = Arc::new(impromptu_store::StoreCommandLeaseBackend::new(
+            store.clone(),
+            principal,
+        ));
+        let exec = Arc::new(impromptu_store::CommandExecutor::new(
+            impromptu_store::CommandExecutorConfig::new(
+                store_id,
+                "lead",
+                principal,
+                Some("lead".to_string()),
+                boot_id.clone(),
+            ),
+            lease_backend,
+            Arc::clone(&registry),
+        ));
+
+        let mut published_initial = false;
+        let mut tick = tokio::time::interval(COLOCATED_SETUP_FALLBACK_POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick; we run the initial pass unconditionally below.
+        tick.tick().await;
+
+        loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            let scan_store = store.clone();
+            let scan_svc = Arc::clone(&svc);
+            let scan_exec = Arc::clone(&exec);
+            let scan_reg = Arc::clone(&registry);
+            let scan_boot = boot_id.clone();
+            let need_initial = !published_initial;
+            let scan = tokio::task::spawn_blocking(move || {
+                if has_live_external_lead(&scan_store) {
+                    return (false, Vec::new());
+                }
+                let initial_ok = if need_initial {
+                    publish_setup_state_best_effort(
+                        &scan_svc,
+                        &scan_store,
+                        principal,
+                        &scan_boot,
+                        "imp ui",
+                    )
+                } else {
+                    let caller = impromptu_store::Caller::new(principal);
+                    let backend = scan_store.backend().as_ref();
+                    if let Err(err) = scan_svc.ensure_host_seal_key_published(
+                        backend,
+                        &caller,
+                        &scan_boot,
+                        backend.now_ms(),
+                    ) {
+                        eprintln!("[imp ui] failed to refresh host seal key: {err}");
+                    }
+                    true
+                };
+                let Ok(ids) = scan_exec.list_queued_command_ids() else {
+                    return (initial_ok, Vec::new());
+                };
+                let mut matched = Vec::new();
+                for id in ids {
+                    if let Ok(Some(node)) = scan_store.node_get(&id) {
+                        if !node.deleted
+                            && node
+                                .body
+                                .get("op")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|op| scan_reg.resolve(op).is_some())
+                        {
+                            matched.push(id);
+                        }
+                    }
+                }
+                (initial_ok, matched)
+            })
+            .await;
+
+            if let Ok((initial_ok, cmd_ids)) = scan {
+                if initial_ok {
+                    published_initial = true;
+                }
+                for cmd_id in cmd_ids {
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    if let Err(err) = exec.process_command(&cmd_id, &shutdown).await {
+                        eprintln!("[imp ui] setup command '{cmd_id}' error: {err}");
+                    }
+                }
+            }
+
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                () = notify.notified() => {}
+                _ = tick.tick() => {}
+            }
+        }
+    })
 }
 
 /// Summary returned by [`sync_cos_for_config`] after reconciling the opt-in

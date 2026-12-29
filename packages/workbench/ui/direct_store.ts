@@ -2292,7 +2292,8 @@ function validateUserNavRailPatch(
   return { ok: true, value: normalizeUserNavRailPref(entry.value) };
 }
 
-async function resolveDirectHumanPrincipal(
+/** Resolves the authenticated `human:*` principal from `/api/auth/status`, or `null` when absent. */
+export async function resolveDirectHumanPrincipal(
   client: ImpClient,
   binding: DirectStoreBinding,
   storeId?: string,
@@ -2751,33 +2752,41 @@ export async function fetchProviderSetupDirect(
   const { result } = await directStoreRead<Record<string, unknown>>(
     client,
     binding,
-    { Nodes: { tags: ['actor'], limit: 50 } },
+    { Nodes: { tags: ['plugin_setup'], limit: 200 } },
     { ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) },
   );
   const rawNodes = Array.isArray(result['Nodes']) ? result['Nodes'] : [];
   const plugins: Record<string, unknown>[] = [];
   for (const n of rawNodes) {
     if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;
+    if (asTrim(n['owner']) !== 'agent:lead') continue;
+    const id = asTrim(n['id']);
+    if (!id.startsWith('plugin_setup:')) continue;
+    const idName = id.slice('plugin_setup:'.length);
     const b = n['body'];
-    const name = asTrim(b['plugin']) || asTrim(b['name']);
-    if (!name) continue;
-    const status = asTrim(b['setup_status']) || (b['offline'] ? 'disabled' : 'ready');
+    const name = asTrim(b['plugin']) || idName;
+    if (!name || name !== idName) continue;
     plugins.push({
+      ...b,
       plugin: name,
-      enabled: b['disabled'] !== true,
-      status,
-      ...(isObj(b['setup']) ? b['setup'] : {}),
+      enabled: b['enabled'] === true,
     });
   }
+  plugins.sort((a, b) => {
+    const pa = String(a['plugin']);
+    const pb = String(b['plugin']);
+    return pa < pb ? -1 : pa > pb ? 1 : 0;
+  });
   let ready = 0;
   let needsSetup = 0;
   let disabled = 0;
   let failing = 0;
   for (const p of plugins) {
-    if (p['enabled'] === false || p['status'] === 'disabled') disabled++;
-    else if (p['status'] === 'failing' || p['status'] === 'error') failing++;
-    else if (p['status'] === 'needs_setup') needsSetup++;
-    else ready++;
+    const state = asTrim(p['state']);
+    if (p['enabled'] !== true) disabled++;
+    else if (state === 'error') failing++;
+    else if (state === 'ready') ready++;
+    else needsSetup++;
   }
   return {
     kind: 'setup_report',

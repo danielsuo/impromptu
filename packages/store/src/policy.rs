@@ -25,7 +25,8 @@ pub use lease::{
 pub use impromptu_core::pkg::PolicyOverlayEntry;
 pub use model::{
     apply_bundle_overlay_strict, apply_overlay_json_strict, commit_policy_bundle_cas,
-    is_deprecated_node_schema, is_policy_node_id, mark_node_schema_deprecated,
+    is_deprecated_node_schema, is_host_seal_key_self_access, is_policy_node_id,
+    mark_node_schema_deprecated,
     parse_policy_overlay_value, recompose_and_commit_policy_cas, recompose_policy_bundle_strict,
     store_has_live_namespace_data, validate_lock_globs, AclScopeColRule, AcyclicEdgeRule,
     AtomicTableOpCheck, BlobRefAclRule, BlockTagsWhileOpenEdgesRule, BodyFieldPrefixRoleRule,
@@ -221,6 +222,7 @@ fn check_node_visibility_write_priv(caller: &str, node: &Node, is_privileged: bo
     if (node_has_visibility_marker(node, "owner_only")
         || node_has_visibility_marker(node, "owner-only"))
         && !is_privileged
+        && !is_host_seal_key_self_access(caller, &node.id, &node.owner)
     {
         return Err(deny(format!(
             "caller '{caller}' cannot modify owner-only node '{}'",

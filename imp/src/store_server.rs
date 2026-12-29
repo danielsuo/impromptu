@@ -3319,6 +3319,7 @@ pub struct ColocatedStoreHttp {
     stores: Vec<StaticUiStoreConfig>,
     default_store: String,
     primary_store_path: Option<PathBuf>,
+    primary_local_store: Option<Store>,
     policy: ColocatedProxyPolicy,
 }
 
@@ -3336,6 +3337,13 @@ impl ColocatedStoreHttp {
     /// Resolved primary store path (when known), for `UiDiscoveryGuard` and `ui_construct`.
     pub fn primary_store_path(&self) -> Option<&Path> {
         self.primary_store_path.as_deref()
+    }
+
+    /// Writable, non-remote primary [`Store`] handle (when backed locally or via local socket),
+    /// allowing colocated `imp ui` to run host-side package setup commands without mutating
+    /// `imp store --http`'s passive `pure_store` contract.
+    pub fn primary_local_store(&self) -> Option<&Store> {
+        self.primary_local_store.as_ref()
     }
 
     /// Proxy auth/CSRF/DNS-rebinding policy for `/stores/<id>/*`.
@@ -3523,7 +3531,7 @@ async fn open_colocated_socket_store(
 async fn launch_single_colocated_store(
     ctx: &ColocatedLaunchCtx<'_>,
     spec: &ColocatedStoreSpec,
-) -> Result<(RunningStoreHttpServer, StaticUiStoreConfig, ColocatedProxyStore), String> {
+) -> Result<(RunningStoreHttpServer, StaticUiStoreConfig, ColocatedProxyStore, Option<Store>), String> {
     let cli_opts = StoreServerCliOpts {
         http: Some(COLOCATED_LOOPBACK_BIND),
         backend: spec.backend_override.as_deref(),
@@ -3670,6 +3678,9 @@ async fn launch_single_colocated_store(
         Arc::new(impromptu_store::DeclarativePolicyEngine::new()).read_authorizer()
     });
 
+    let local_store = (spec.id == ctx.default_store && !http_cfg.read_only && !has_http_target)
+        .then(|| store.clone());
+
     let mut builder = StoreHttpServer::from_store(store)
         .config(http_cfg)
         .server_auth(server_auth)
@@ -3709,7 +3720,7 @@ async fn launch_single_colocated_store(
         pinned_store_uid: spec.pinned_store_uid.clone(),
         proxy_auth_header,
     };
-    Ok((running, static_cfg, proxy_entry))
+    Ok((running, static_cfg, proxy_entry, local_store))
 }
 
 /// Starts loopback-only `store_http` servers for all configured/requested stores
@@ -3789,9 +3800,13 @@ pub async fn start_colocated_store_http(
     let mut servers = Vec::with_capacity(specs.len());
     let mut stores = Vec::with_capacity(specs.len());
     let mut proxy_stores = BTreeMap::new();
+    let mut primary_local_store = None;
     for spec in &specs {
         match launch_single_colocated_store(&ctx, spec).await {
-            Ok((srv, static_cfg, proxy_entry)) => {
+            Ok((srv, static_cfg, proxy_entry, local_store)) => {
+                if local_store.is_some() {
+                    primary_local_store = local_store;
+                }
                 proxy_stores.insert(spec.id.clone(), proxy_entry);
                 stores.push(static_cfg);
                 servers.push(srv);
@@ -3814,6 +3829,7 @@ pub async fn start_colocated_store_http(
         stores,
         default_store,
         primary_store_path,
+        primary_local_store,
         policy,
     })
 }
@@ -5096,7 +5112,7 @@ mod colocated_tests {
             server_mu: false,
             backends: &backends,
         };
-        let (running, _static_cfg, proxy_entry) =
+        let (running, _static_cfg, proxy_entry, _setup_store) =
             launch_single_colocated_store(&ctx, &specs[0]).await.expect("launch colocated over pg.sock");
         assert!(running.backend_kind().as_str().eq_ignore_ascii_case("postgres"));
         assert!(proxy_entry.auto_bearer.is_some());

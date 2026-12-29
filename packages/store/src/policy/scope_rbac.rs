@@ -6,7 +6,8 @@ use super::engine::{
     read_edges_state, read_node_state, read_table_row_state, resolve_read_subject,
 };
 use super::model::{
-    is_declarative_policy_node_id, is_policy_node_id, PolicyRbacDoc, PolicyRole, ScopeAclRule,
+    is_declarative_policy_node_id, is_host_seal_key_self_access, is_policy_node_id, PolicyRbacDoc,
+    PolicyRole, ScopeAclRule,
 };
 use super::tokens::{
     scope_id_tag, validate_scope_id, ScopeError, ScopeToken, DEFAULT_SCOPE_ID,
@@ -588,7 +589,10 @@ pub(super) fn is_target_id_read_authorized_sync(
         {
             return Ok(false);
         }
-        if markers.iter().any(|m| m == "owner_only") && role != PolicyRole::Owner {
+        if markers.iter().any(|m| m == "owner_only")
+            && role != PolicyRole::Owner
+            && !is_host_seal_key_self_access(principal, clean, &node.owner)
+        {
             return Ok(false);
         }
         for (kind, nrule) in &rbac.node_kind_rules {
@@ -747,7 +751,10 @@ async fn check_precondition_node_id(
         {
             return Err(opaque_deny());
         }
-        if markers.iter().any(|m| m == "owner_only") && role != PolicyRole::Owner {
+        if markers.iter().any(|m| m == "owner_only")
+            && role != PolicyRole::Owner
+            && !is_host_seal_key_self_access(principal, clean, &prev.owner)
+        {
             return Err(opaque_deny());
         }
         if !check_node_party_and_sender_assignee(
@@ -1075,7 +1082,10 @@ pub(super) fn check_prior_node_visible_for_write(
     if markers.iter().any(|m| m == "private" || m == "self") && prev.owner.trim() != principal {
         return Err(opaque_deny());
     }
-    if markers.iter().any(|m| m == "owner_only") && role != PolicyRole::Owner {
+    if markers.iter().any(|m| m == "owner_only")
+        && role != PolicyRole::Owner
+        && !is_host_seal_key_self_access(principal, &prev.id, &prev.owner)
+    {
         return Err(opaque_deny());
     }
     Ok(())

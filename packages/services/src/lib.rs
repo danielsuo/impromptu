@@ -43,12 +43,17 @@ pub use command_handlers::{
     PluginGroupConfigHandler, PluginGroupToggleHandler, PluginRestartHandler,
     PluginSetupAuthCancelHandler, PluginSetupAuthHandler, PluginSetupInstallHandler,
     PluginSetupUninstallHandler, PluginSetupVerifyHandler, PluginToggleHandler,
-    SetupAuthCallbackSealedHandler, SetupSecretSetSealedHandler, OP_PLUGIN_DELETE,
-    OP_PLUGIN_GROUP_CONFIG, OP_PLUGIN_GROUP_TOGGLE, OP_PLUGIN_RESTART, OP_PLUGIN_SETUP_AUTH,
-    OP_PLUGIN_SETUP_AUTH_CANCEL, OP_PLUGIN_SETUP_INSTALL, OP_PLUGIN_SETUP_UNINSTALL,
-    OP_PLUGIN_SETUP_VERIFY, OP_PLUGIN_TOGGLE,
+    SetupAuthCallbackSealedHandler, SetupAuthStatusHandler, SetupListHandler,
+    SetupSecretDeleteHandler, SetupSecretSetSealedHandler, SetupTogglePluginHandler,
+    OP_PLUGIN_DELETE, OP_PLUGIN_GROUP_CONFIG, OP_PLUGIN_GROUP_TOGGLE, OP_PLUGIN_RESTART,
+    OP_PLUGIN_SETUP_AUTH, OP_PLUGIN_SETUP_AUTH_CANCEL, OP_PLUGIN_SETUP_INSTALL,
+    OP_PLUGIN_SETUP_UNINSTALL, OP_PLUGIN_SETUP_VERIFY, OP_PLUGIN_TOGGLE, OP_SETUP_AUTH_STATUS,
+    OP_SETUP_LIST, OP_SETUP_SECRET_DELETE, OP_SETUP_TOGGLE_PLUGIN,
 };
-pub use plugin_setup::{OP_SETUP_AUTH_CALLBACK_SEALED, OP_SETUP_SECRET_SET_SEALED};
+pub use plugin_setup::{
+    plugin_setup_node_id, sync_plugin_setup_node, OP_SETUP_AUTH_CALLBACK_SEALED,
+    OP_SETUP_SECRET_SET_SEALED, PLUGIN_SETUP_NODE_TAG,
+};
 pub use contracts::*;
 pub use input::*;
 pub use inspect::*;

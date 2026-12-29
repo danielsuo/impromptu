@@ -2814,7 +2814,7 @@ const VERSIONS_EXPLICIT_SECTIONS = new Set([
   'versions', 'version', 'updates', 'update', 'about',
 ]);
 const PROVIDER_EXPLICIT_SECTIONS = new Set([
-  'providers', 'provider', 'agent-runtimes', 'agent_runtimes', 'onboarding',
+  'providers', 'provider', 'packages', 'package', 'agent-runtimes', 'agent_runtimes', 'onboarding',
 ]);
 const VERSIONS_EXCLUDED_SECTIONS = new Set([
   'appearance', 'ui',
@@ -11642,8 +11642,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           if (findSettingField(snap, path)) {
             return commitOps([{ op: 'set', path, value: enabled }]);
           }
-          await api.togglePlugin(plugin, enabled, opts.signal);
-          return true;
+          return (await api.togglePlugin(plugin, enabled, opts.signal)) ?? true;
         },
         onboarding: {
           isReadOnly: () => isReadOnlyDeviceCaller(devices),
@@ -11744,7 +11743,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       }
       return;
     }
-    const explicit = !modOnly && PROVIDER_EXPLICIT_SECTIONS.has(secKey);
+    const explicit = !modOnly && (
+      PROVIDER_EXPLICIT_SECTIONS.has(secKey)
+      || (!opts.query.peek().trim() && (secKey === 'models' || secKey === 'plugins'))
+    );
     const mayMatch = !modOnly && !PROVIDER_EXCLUDED_SECTIONS.has(secKey) && !secKey.startsWith('ui.');
     providersSection.hidden = !explicit;
     const open = explicit && isDiscOpen(DISC_KEY_PROVIDERS);

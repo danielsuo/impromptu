@@ -11,15 +11,21 @@ use crate::plugin_config::{set_plugin_group_config, set_plugin_groups_enabled};
 use crate::plugin_host::PluginHost;
 use crate::elevations::REVOKED_PRINCIPAL_TAGS;
 use crate::plugin_setup::{
-    api_cancel_setup_auth, api_install_plugin_binary, api_setup_auth_action,
+    api_cancel_setup_auth, api_delete_plugin_secret, api_get_setup_auth_status,
+    api_install_plugin_binary, api_list_plugins_setup, api_setup_auth_action,
     api_setup_auth_callback_sealed, api_setup_secret_set_sealed, api_uninstall_plugin_binary,
-    api_verify_plugin_setup, insert_registered_builtin_setup_specs, load_merged_config_root,
-    HostRecipeExecutor, HostSetupProbe, HttpSetupAuthBody, HttpSetupInstallBody,
-    HttpSetupUninstallBody, HttpSetupVerifyBody, RecipeExecutor, SealedCommandMeta, SetupApiEnv,
+    api_verify_plugin_setup, append_builtin_setup_entries, evaluate_plugin_setup,
+    load_merged_config_root, redact_setup_json, sync_plugin_setup_inbox_blocking,
+    sync_plugin_setup_node, sync_plugin_setup_node_blocking, HostRecipeExecutor, HostSetupProbe,
+    HttpDeleteSecretQuery, HttpSetupAuthBody, HttpSetupInstallBody, HttpSetupUninstallBody,
+    HttpSetupVerifyBody, PluginsSetupOverview, RecipeExecutor, SealedCommandMeta, SetupApiEnv,
     SetupApiError, SetupAuthCallbackOptions, SetupAuthExecOptions, SetupAuthManager, SetupProbe,
     SetupVerifyOptions, OP_SETUP_AUTH_CALLBACK_SEALED, OP_SETUP_SECRET_SET_SEALED,
 };
-use crate::secrets::{HostSealEnvelope, SecretStore, E_SEALED_ENVELOPE_INVALID, E_SEALED_FORBIDDEN};
+use crate::secrets::{
+    HostSealEnvelope, SecretStore, E_SEALED_ENVELOPE_INVALID, E_SEALED_FORBIDDEN,
+    HOST_SEAL_KEY_NODE_ID, HOST_SEAL_KEY_WRITER_PRINCIPAL,
+};
 use crate::settings::is_secret_setting_key;
 use crate::local_io::plugin_fs::{
     collect_disabled_group_names, discover_config_root_and_builtin_plugins_tolerant,
@@ -56,6 +62,10 @@ pub const OP_PLUGIN_RESTART: &str = "plugin.restart";
 pub const OP_PLUGIN_DELETE: &str = "plugin.delete";
 pub const OP_PLUGIN_GROUP_TOGGLE: &str = "plugin.group.toggle";
 pub const OP_PLUGIN_GROUP_CONFIG: &str = "plugin.group.config";
+pub const OP_SETUP_LIST: &str = "setup.list";
+pub const OP_SETUP_AUTH_STATUS: &str = "setup.auth_status";
+pub const OP_SETUP_TOGGLE_PLUGIN: &str = "setup.toggle_plugin";
+pub const OP_SETUP_SECRET_DELETE: &str = "setup.secret_delete";
 
 /// Host runtime dependencies supplied to `plugin.*` [`CommandHandler`]s.
 pub struct PluginCommandRuntime {
@@ -120,23 +130,111 @@ impl PluginCommandRuntime {
         self
     }
 
+    /// Ensures the volatile boot-scoped HPKE public key is published to `system:host_seal_key`
+    /// when `caller` is [`HOST_SEAL_KEY_WRITER_PRINCIPAL`] (`agent:lead`). Returns `Ok(false)`
+    /// for other callers or when the Store already holds this runtime's active, unexpired key.
+    pub fn ensure_host_seal_key_published(
+        &self,
+        store: &dyn StoreBackend,
+        caller: &Caller,
+        boot_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        if caller.principal.trim() != HOST_SEAL_KEY_WRITER_PRINCIPAL {
+            return Ok(false);
+        }
+        let keyring = self.setup_auth.seal_keyring();
+        if let Some(cur) = keyring.current_public_key(now_ms) {
+            if let Ok(Some(existing)) = store.node_get(HOST_SEAL_KEY_NODE_ID) {
+                if !existing.deleted
+                    && existing.owner.trim() == HOST_SEAL_KEY_WRITER_PRINCIPAL
+                    && existing.body.get("key_id").and_then(Value::as_str)
+                        == Some(cur.key_id.as_str())
+                    && existing
+                        .body
+                        .get("expires_at_ms")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|exp| now_ms < exp)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        keyring
+            .publish_to_store(store, caller, boot_id, now_ms)
+            .map(|_| true)
+            .map_err(|e| e.message)
+    }
+
+    /// Evaluates setup readiness for all discovered and registered built-in packages and
+    /// idempotently projects every `has_setup` report (including disabled opt-in packages)
+    /// onto `plugin_setup:<name>` Store nodes.
+    pub fn sync_all_setup_nodes(
+        &self,
+        store: &dyn StoreBackend,
+        caller: &Caller,
+    ) -> Result<PluginsSetupOverview, String> {
+        let entries = self
+            .collect_setup_entries(store)
+            .map_err(|e| e.message)?;
+        let env = SetupApiEnv {
+            is_untrusted: false,
+            plugins: &entries,
+            secret_store: self.secret_store.as_ref(),
+            probe: self.probe.as_ref(),
+            executor: self.executor.as_ref(),
+            store: Some((store, caller)),
+        };
+        let overview = api_list_plugins_setup(&env).map_err(|e| e.message().to_string())?;
+        for report in &overview.plugins {
+            if report.has_setup {
+                sync_plugin_setup_node(store, caller, report)?;
+            }
+        }
+        Ok(overview)
+    }
+
+    fn sync_setup_node_for_target(
+        &self,
+        store: &dyn StoreBackend,
+        caller: &Caller,
+        target: &str,
+        enabled_override: Option<bool>,
+    ) {
+        let Ok(entries) = self.collect_setup_entries(store) else {
+            return;
+        };
+        for (spec, enabled) in &entries {
+            if spec.name == target || spec.groups.iter().any(|g| g.name == target) {
+                if spec.setup.as_ref().is_none_or(|s| s.is_empty()) {
+                    continue;
+                }
+                let eff = enabled_override.unwrap_or(*enabled);
+                let rep = evaluate_plugin_setup(
+                    spec,
+                    eff,
+                    self.secret_store.as_ref(),
+                    self.probe.as_ref(),
+                );
+                sync_plugin_setup_inbox_blocking(store, &rep, caller);
+                let _ = sync_plugin_setup_node_blocking(store, caller, &rep);
+            }
+        }
+    }
+
     fn collect_setup_entries(&self, store: &dyn StoreBackend) -> Result<Vec<(PluginSpec, bool)>, AgentCommandError> {
         if let Some(ref ov) = self.plugins_override {
             return Ok(ov.clone());
         }
+        let cfg_p = self.config_path.as_deref().filter(|p| p.is_file());
+        let user_cfg_p = self.user_config_path.as_deref().filter(|p| p.is_file());
         let mut by_name: BTreeMap<String, (PluginSpec, bool)> = BTreeMap::new();
         if let Some(ref host) = self.plugin_host {
             for (spec, enabled) in host.setup_entries() {
                 by_name.insert(spec.name.clone(), (spec, enabled));
             }
         }
-        let mut builtin_specs = BTreeMap::new();
-        insert_registered_builtin_setup_specs(&mut builtin_specs);
-        for (name, spec) in builtin_specs {
-            by_name.entry(name).or_insert((spec, true));
-        }
 
-        let cfg_p = self.config_path.as_deref();
         if !self.plugin_roots.is_empty() || !self.builtin_plugin_roots.is_empty() || cfg_p.is_some()
         {
             let report = discover_config_root_and_builtin_plugins_tolerant(
@@ -149,18 +247,40 @@ impl PluginCommandRuntime {
             }
         }
 
+        let mut removed = BTreeSet::new();
+        let mut store_rows = Vec::new();
         if let Ok(rows) = list_plugins(store) {
             for row in rows {
                 if row.removed {
                     by_name.remove(&row.name);
-                    continue;
+                    removed.insert(row.name.clone());
+                } else {
+                    store_rows.push(row);
                 }
-                if let Some((_, enabled)) = by_name.get_mut(&row.name) {
+            }
+        }
+
+        let mut entries: Vec<(PluginSpec, bool)> = by_name.into_values().collect();
+        append_builtin_setup_entries(
+            &mut entries,
+            &self.builtin_plugin_roots,
+            cfg_p,
+            user_cfg_p,
+            &removed,
+        );
+        let mut by_name: BTreeMap<String, (PluginSpec, bool)> = entries
+            .into_iter()
+            .map(|(spec, enabled)| (spec.name.clone(), (spec, enabled)))
+            .collect();
+
+        for row in store_rows {
+            if let Some((_, enabled)) = by_name.get_mut(&row.name) {
+                if row.source != "builtin" {
                     *enabled = row.enabled;
-                } else if !row.path.trim().is_empty() {
-                    if let Ok(spec) = load_spec_from_path(Path::new(&row.path), cfg_p) {
-                        by_name.insert(spec.name.clone(), (spec, row.enabled));
-                    }
+                }
+            } else if !row.path.trim().is_empty() {
+                if let Ok(spec) = load_spec_from_path(Path::new(&row.path), cfg_p) {
+                    by_name.insert(spec.name.clone(), (spec, row.enabled));
                 }
             }
         }
@@ -1021,13 +1141,16 @@ impl CommandHandler for PluginSetupInstallHandler {
                 .await
                 .map_err(map_setup_err)?;
             if out.executed {
+                if let Some(ref rep) = out.setup {
+                    let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, rep);
+                }
                 emit_setup_updated(ctx_store.as_ref(), &caller, &name, "install");
                 if let Some(ref host) = self.runtime.plugin_host {
                     host.notify_reconcile();
                 }
             }
             let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
-            Ok(redact_json(&val))
+            Ok(redact_setup_json(&val))
         })
     }
 }
@@ -1074,13 +1197,16 @@ impl CommandHandler for PluginSetupUninstallHandler {
                 .await
                 .map_err(map_setup_err)?;
             if out.executed {
+                if let Some(ref rep) = out.setup {
+                    let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, rep);
+                }
                 emit_setup_updated(ctx_store.as_ref(), &caller, &name, "uninstall");
                 if let Some(ref host) = self.runtime.plugin_host {
                     host.notify_reconcile();
                 }
             }
             let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
-            Ok(redact_json(&val))
+            Ok(redact_setup_json(&val))
         })
     }
 }
@@ -1140,9 +1266,12 @@ impl CommandHandler for PluginSetupVerifyHandler {
             let out = api_verify_plugin_setup(&env, Arc::clone(&self.runtime.probe), &name, req, &opts)
                 .await
                 .map_err(map_setup_err)?;
+            if let Some(ref rep) = out.setup {
+                let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, rep);
+            }
             emit_setup_updated(ctx_store.as_ref(), &caller, &name, "verify");
             let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
-            Ok(redact_json(&val))
+            Ok(redact_setup_json(&val))
         })
     }
 }
@@ -1203,12 +1332,15 @@ impl CommandHandler for PluginSetupAuthHandler {
             )
             .await
             .map_err(map_setup_err)?;
+            if let Some(ref rep) = out.setup {
+                let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, rep);
+            }
             emit_setup_updated(ctx_store.as_ref(), &caller, &name, "auth");
             if let Some(ref host) = self.runtime.plugin_host {
                 host.notify_reconcile();
             }
             let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
-            Ok(redact_json(&val))
+            Ok(redact_setup_json(&val))
         })
     }
 }
@@ -1264,12 +1396,15 @@ impl CommandHandler for PluginSetupAuthCancelHandler {
             )
             .await
             .map_err(map_setup_err)?;
+            if let Some(ref rep) = out.setup {
+                let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, rep);
+            }
             emit_setup_updated(ctx_store.as_ref(), &caller, &name, "auth_cancel");
             if let Some(ref host) = self.runtime.plugin_host {
                 host.notify_reconcile();
             }
             let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
-            Ok(redact_json(&val))
+            Ok(redact_setup_json(&val))
         })
     }
 }
@@ -1335,6 +1470,13 @@ impl CommandHandler for PluginToggleHandler {
             let updated = set_plugin_enabled(ctx_store.as_ref(), &caller, &name, enabled)
                 .map_err(err_failed)?
                 .ok_or_else(|| err_invalid(format!("plugin '{name}' not found")))?;
+            let agent_caller = Caller::new(&ctx.agent_principal);
+            self.runtime.sync_setup_node_for_target(
+                ctx_store.as_ref(),
+                &agent_caller,
+                &name,
+                Some(updated.enabled),
+            );
             let mut plugin_json = serde_json::to_value(&updated).map_err(|e| err_failed(e.to_string()))?;
             if let Some(ref host) = self.runtime.plugin_host {
                 host.notify_reconcile();
@@ -1564,6 +1706,13 @@ impl CommandHandler for PluginGroupToggleHandler {
             })?;
             set_plugin_groups_enabled(cp, scope, &target_groups, enabled).map_err(err_failed)?;
             let caller = Caller::new(&ctx.agent_principal);
+            let override_en = (self.runtime.plugin_host.is_some()
+                || self.runtime.plugins_override.is_some())
+            .then_some(enabled);
+            for g in &target_groups {
+                self.runtime
+                    .sync_setup_node_for_target(ctx_store.as_ref(), &caller, g, override_en);
+            }
             let _ = ctx_store.emit_event(
                 &caller,
                 "plugin.group_toggled",
@@ -1667,6 +1816,8 @@ impl CommandHandler for PluginGroupConfigHandler {
                 set_plugin_group_config(cp, scope, group, &patch, schema).map_err(err_invalid)?;
 
             let caller = Caller::new(&ctx.agent_principal);
+            self.runtime
+                .sync_setup_node_for_target(ctx_store.as_ref(), &caller, group, None);
             let keys: Vec<&String> = patch.keys().collect();
             let _ = ctx_store.emit_event(
                 &caller,
@@ -1798,12 +1949,13 @@ impl CommandHandler for SetupSecretSetSealedHandler {
                 AgentCommandError::new(e.code, redact_secrets(&e.message))
                     .with_details(json!({ "status": e.status }))
             })?;
+            let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, &out.setup);
             emit_setup_updated(ctx_store.as_ref(), &caller, &out.plugin, "secret_put");
             if let Some(ref host) = self.runtime.plugin_host {
                 host.notify_reconcile();
             }
             let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
-            Ok(redact_json(&val))
+            Ok(redact_setup_json(&val))
         })
     }
 }
@@ -1870,18 +2022,359 @@ impl CommandHandler for SetupAuthCallbackSealedHandler {
                 AgentCommandError::new(e.code, redact_secrets(&e.message)).with_details(details)
             })?;
             if !out.pending {
+                if let Some(ref rep) = out.setup {
+                    let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, rep);
+                }
                 emit_setup_updated(ctx_store.as_ref(), &caller, &out.plugin, "auth_callback");
                 if let Some(ref host) = self.runtime.plugin_host {
                     host.notify_reconcile();
                 }
             }
             let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
-            Ok(redact_json(&val))
+            Ok(redact_setup_json(&val))
         })
     }
 }
 
-/// Registers all `plugin.*` and sealed `setup.*` `CommandHandler`s in `packages/services` on
+/// `setup.list` (`DoorClass::Read`, human `Owner`): refreshes package setup readiness,
+/// projects `plugin_setup:<name>` nodes, ensures `system:host_seal_key` is published when
+/// executed by `agent:lead`, and returns the plaintext-free [`PluginsSetupOverview`].
+pub struct SetupListHandler {
+    runtime: Arc<PluginCommandRuntime>,
+}
+
+impl CommandHandler for SetupListHandler {
+    fn op(&self) -> &str {
+        OP_SETUP_LIST
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::Read
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
+            verify_human_admin_command_provenance(
+                ctx_store.as_ref(),
+                ctx,
+                OP_SETUP_LIST,
+                &params,
+            )?;
+            if !params.is_null() {
+                let mut obj = parse_params_object(&params)?;
+                if let Some(v) = obj.remove("refresh") {
+                    if !v.is_boolean() {
+                        return Err(err_invalid("setup.list 'refresh' must be a boolean"));
+                    }
+                }
+                if let Some(extra) = obj.keys().next() {
+                    return Err(err_invalid(format!("unknown setup.list param '{extra}'")));
+                }
+            }
+            let rt = Arc::clone(&self.runtime);
+            let caller = Caller::new(&ctx.agent_principal);
+            let boot_id = ctx.boot_id.clone();
+            let now_ms = ctx.now_ms;
+            let overview = tokio::task::spawn_blocking(move || {
+                if let Err(err) =
+                    rt.ensure_host_seal_key_published(ctx_store.as_ref(), &caller, &boot_id, now_ms)
+                {
+                    eprintln!("[setup] failed to publish {HOST_SEAL_KEY_NODE_ID}: {err}");
+                }
+                rt.sync_all_setup_nodes(ctx_store.as_ref(), &caller)
+            })
+            .await
+            .map_err(|e| err_failed(format!("setup.list task panicked: {e}")))?
+            .map_err(err_failed)?;
+            let val = serde_json::to_value(&overview).map_err(|e| err_failed(e.to_string()))?;
+            Ok(redact_setup_json(&val))
+        })
+    }
+}
+
+/// `setup.auth_status` (`DoorClass::Read`, human `Owner`): polls an active or completed CLI
+/// auth session and syncs `plugin_setup:<name>` when a fresh setup report is evaluated.
+pub struct SetupAuthStatusHandler {
+    runtime: Arc<PluginCommandRuntime>,
+}
+
+impl CommandHandler for SetupAuthStatusHandler {
+    fn op(&self) -> &str {
+        OP_SETUP_AUTH_STATUS
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::Read
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
+            verify_human_admin_command_provenance(
+                ctx_store.as_ref(),
+                ctx,
+                OP_SETUP_AUTH_STATUS,
+                &params,
+            )?;
+            let mut obj = parse_params_object(&params)?;
+            let name = extract_plugin_name(&mut obj)?;
+            let force_refresh = match obj.remove("refresh") {
+                None | Some(Value::Null) => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| err_invalid("setup.auth_status 'refresh' must be a boolean"))?,
+            };
+            if let Some(extra) = obj.keys().next() {
+                return Err(err_invalid(format!(
+                    "unknown setup.auth_status param '{extra}'"
+                )));
+            }
+            let rt = Arc::clone(&self.runtime);
+            let caller = Caller::new(&ctx.agent_principal);
+            let out = tokio::task::spawn_blocking(move || {
+                let entries = rt.collect_setup_entries(ctx_store.as_ref())?;
+                let env = SetupApiEnv {
+                    is_untrusted: false,
+                    plugins: &entries,
+                    secret_store: rt.secret_store.as_ref(),
+                    probe: rt.probe.as_ref(),
+                    executor: rt.executor.as_ref(),
+                    store: Some((ctx_store.as_ref(), &caller)),
+                };
+                let res = api_get_setup_auth_status(&env, &rt.setup_auth, &name, force_refresh)
+                    .map_err(map_setup_err)?;
+                if let Some(ref rep) = res.setup {
+                    let _ = sync_plugin_setup_node(ctx_store.as_ref(), &caller, rep);
+                }
+                Ok::<_, AgentCommandError>(res)
+            })
+            .await
+            .map_err(|e| err_failed(format!("setup.auth_status task panicked: {e}")))??;
+            let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
+            Ok(redact_setup_json(&val))
+        })
+    }
+}
+
+/// `setup.toggle_plugin` (`DoorClass::TwoWay`, human `Owner`): enables or disables a built-in
+/// or installed setup package by persisting `[plugins.<group>].enabled` in `config.toml`,
+/// reconciling any attached [`PluginHost`], and projecting the fresh `plugin_setup:<name>` node.
+pub struct SetupTogglePluginHandler {
+    runtime: Arc<PluginCommandRuntime>,
+}
+
+impl CommandHandler for SetupTogglePluginHandler {
+    fn op(&self) -> &str {
+        OP_SETUP_TOGGLE_PLUGIN
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::TwoWay
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
+            let human_actor = verify_human_admin_command_provenance(
+                ctx_store.as_ref(),
+                ctx,
+                OP_SETUP_TOGGLE_PLUGIN,
+                &params,
+            )?;
+            let mut obj = parse_params_object(&params)?;
+            let name = extract_plugin_name(&mut obj)?;
+            if !is_valid_plugin_ident(&name) {
+                return Err(err_invalid("invalid package name"));
+            }
+            let enabled = obj
+                .remove("enabled")
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| err_invalid("setup.toggle_plugin requires boolean 'enabled'"))?;
+            if let Some(extra) = obj.keys().next() {
+                return Err(err_invalid(format!(
+                    "unknown setup.toggle_plugin param '{extra}'"
+                )));
+            }
+            let cp = self
+                .runtime
+                .config_path
+                .clone()
+                .ok_or_else(|| {
+                    err_invalid("config_path is not configured; cannot persist package toggle")
+                })?;
+
+            let rt = Arc::clone(&self.runtime);
+            let caller = Caller::new(&ctx.agent_principal);
+            let boot_id = ctx.boot_id.clone();
+            let now_ms = ctx.now_ms;
+            let (target_groups, hot_reloaded, rep) = tokio::task::spawn_blocking(move || {
+                let entries = rt.collect_setup_entries(ctx_store.as_ref())?;
+                let (spec, _) = entries
+                    .into_iter()
+                    .find(|(s, _)| s.name == name)
+                    .ok_or_else(|| err_invalid(format!("package '{name}' not found")))?;
+                let target_groups: Vec<String> = if spec.groups.is_empty() {
+                    vec![spec.name.clone()]
+                } else {
+                    spec.groups.iter().map(|g| g.name.clone()).collect()
+                };
+                if !enabled {
+                    let cg = build_contract_graph_from_runtime(&rt, ctx_store.as_ref())?;
+                    for g in &target_groups {
+                        match cg.simulate_group_toggle(EntityScope::Agent, g, false) {
+                            Err(ToggleCheckError::Pinned { plugin, scope }) => {
+                                return Err(err_approval(format!(
+                                    "package group '{plugin}' ({scope}) is pinned and cannot be disabled"
+                                )));
+                            }
+                            Ok(_) | Err(ToggleCheckError::NotFound { .. }) => {}
+                        }
+                    }
+                }
+                // Update any non-builtin Store registry row before mutating config.toml so a
+                // Store rejection never leaves config.toml partially updated. Table `plugins`
+                // requires a human or store caller (matching `PluginToggleHandler`).
+                if let Ok(rows) = list_plugins(ctx_store.as_ref()) {
+                    if rows
+                        .iter()
+                        .any(|r| r.name == name && !r.removed && r.source != "builtin")
+                    {
+                        let human_caller = Caller::new(&human_actor);
+                        set_plugin_enabled(
+                            ctx_store.as_ref(),
+                            &human_caller,
+                            &name,
+                            Some(enabled),
+                        )
+                        .map_err(err_failed)?;
+                    }
+                }
+                set_plugin_groups_enabled(&cp, EntityScope::Agent, &target_groups, enabled)
+                    .map_err(err_failed)?;
+                let hot_reloaded = if let Some(ref host) = rt.plugin_host {
+                    host.notify_reconcile();
+                    true
+                } else {
+                    false
+                };
+                let (fresh_spec, eff_enabled) =
+                    if rt.plugin_host.is_none() && rt.plugins_override.is_none() {
+                        rt.collect_setup_entries(ctx_store.as_ref())?
+                            .into_iter()
+                            .find(|(s, _)| s.name == name)
+                            .unwrap_or((spec, enabled))
+                    } else {
+                        (spec, enabled)
+                    };
+                let rep = evaluate_plugin_setup(
+                    &fresh_spec,
+                    eff_enabled,
+                    rt.secret_store.as_ref(),
+                    rt.probe.as_ref(),
+                );
+                if rep.has_setup {
+                    sync_plugin_setup_inbox_blocking(ctx_store.as_ref(), &rep, &caller);
+                    sync_plugin_setup_node(ctx_store.as_ref(), &caller, &rep)
+                        .map_err(err_failed)?;
+                }
+                if enabled {
+                    if let Err(err) = rt.ensure_host_seal_key_published(
+                        ctx_store.as_ref(),
+                        &caller,
+                        &boot_id,
+                        now_ms,
+                    ) {
+                        eprintln!("[setup] failed to publish {HOST_SEAL_KEY_NODE_ID}: {err}");
+                    }
+                }
+                emit_setup_updated(ctx_store.as_ref(), &caller, &name, "toggle");
+                Ok::<_, AgentCommandError>((target_groups, hot_reloaded, rep))
+            })
+            .await
+            .map_err(|e| err_failed(format!("setup.toggle_plugin task panicked: {e}")))??;
+
+            let activation = if hot_reloaded {
+                "hot_reloaded"
+            } else {
+                "saved_for_next_run"
+            };
+            Ok(redact_setup_json(&json!({
+                "ok": true,
+                "plugin": rep.plugin,
+                "enabled": rep.enabled,
+                "toggled_groups": target_groups,
+                "hot_reloaded": hot_reloaded,
+                "activation": activation,
+                "setup": rep,
+            })))
+        })
+    }
+}
+
+/// `setup.secret_delete` (`DoorClass::OneWay`, `op` + `params_sha256` pinned, human `Owner`):
+/// removes a stored secret (or revokes a package's global grant) from [`SecretStore`] without
+/// ever touching or echoing secret plaintext, then refreshes `plugin_setup:<name>`.
+pub struct SetupSecretDeleteHandler {
+    runtime: Arc<PluginCommandRuntime>,
+}
+
+impl CommandHandler for SetupSecretDeleteHandler {
+    fn op(&self) -> &str {
+        OP_SETUP_SECRET_DELETE
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::OneWay
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
+            verify_pinned_one_way_approval(ctx, OP_SETUP_SECRET_DELETE, &params)?;
+            let mut obj = parse_params_object(&params)?;
+            let name = extract_plugin_name(&mut obj)?;
+            let query: HttpDeleteSecretQuery = serde_json::from_value(Value::Object(obj))
+                .map_err(|e| err_invalid(format!("invalid setup.secret_delete params: {e}")))?;
+            let entries = self.runtime.collect_setup_entries(ctx_store.as_ref())?;
+            let caller = Caller::new(&ctx.agent_principal);
+            let env = SetupApiEnv {
+                is_untrusted: false,
+                plugins: &entries,
+                secret_store: self.runtime.secret_store.as_ref(),
+                probe: self.runtime.probe.as_ref(),
+                executor: self.runtime.executor.as_ref(),
+                store: Some((ctx_store.as_ref(), &caller)),
+            };
+            let out = api_delete_plugin_secret(&env, &name, query).map_err(map_setup_err)?;
+            let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, &out.setup);
+            emit_setup_updated(ctx_store.as_ref(), &caller, &out.plugin, "secret_delete");
+            if let Some(ref host) = self.runtime.plugin_host {
+                host.notify_reconcile();
+            }
+            let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
+            Ok(redact_setup_json(&val))
+        })
+    }
+}
+
+/// Registers all `plugin.*` and `setup.*` `CommandHandler`s in `packages/services` on
 /// `registry`.
 pub fn register_services_command_handlers(
     registry: &mut DefaultCommandHandlerRegistry,
@@ -1902,7 +2395,19 @@ pub fn register_services_command_handlers(
     registry.register(Arc::new(PluginSetupAuthCancelHandler {
         runtime: Arc::clone(&runtime),
     }))?;
+    registry.register(Arc::new(SetupListHandler {
+        runtime: Arc::clone(&runtime),
+    }))?;
+    registry.register(Arc::new(SetupAuthStatusHandler {
+        runtime: Arc::clone(&runtime),
+    }))?;
+    registry.register(Arc::new(SetupTogglePluginHandler {
+        runtime: Arc::clone(&runtime),
+    }))?;
     registry.register(Arc::new(SetupSecretSetSealedHandler {
+        runtime: Arc::clone(&runtime),
+    }))?;
+    registry.register(Arc::new(SetupSecretDeleteHandler {
         runtime: Arc::clone(&runtime),
     }))?;
     registry.register(Arc::new(SetupAuthCallbackSealedHandler {

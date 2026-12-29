@@ -78,7 +78,7 @@ use impromptu_core::plugin::{
     validate_plugin_name, ManifestSetup, PluginSpec, SetupAuthDecl, SetupAuthProbeFormat,
     SetupBinaryDecl, SetupOsRecipes, SetupRecipe,
 };
-use impromptu_core::redact::redact_secrets;
+use impromptu_core::redact::{is_sensitive_key_name, redact_secrets, REDACTED};
 use impromptu_core::state::{
     epoch_now_ms, Caller, CommitError, CommitOp, Node, NodeQuery, Precondition, StoreBackend,
     StoreBackendExt,
@@ -2458,6 +2458,150 @@ pub(crate) fn sync_plugin_setup_inbox_blocking(
         });
     } else {
         let _ = sync_plugin_setup_inbox(store, report, caller);
+    }
+}
+
+/// Canonical Store tag applied to projected, plaintext-free [`PluginSetupReport`] nodes.
+pub const PLUGIN_SETUP_NODE_TAG: &str = "plugin_setup";
+const MAX_PLUGIN_SETUP_SYNC_RETRIES: usize = 4;
+
+/// Canonical Store node ID (`plugin_setup:<plugin>`) for a projected [`PluginSetupReport`].
+pub fn plugin_setup_node_id(plugin: &str) -> String {
+    format!("{PLUGIN_SETUP_NODE_TAG}:{plugin}")
+}
+
+/// Scrubs secret literals and sensitive-key scalars from a serialized setup payload while
+/// preserving declared secret-slot identifier metadata (`secret_key` env-var names and
+/// `shareable_from` provider-name maps) needed by the declarative onboarding UI.
+pub(crate) fn redact_setup_json(val: &Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(redact_secrets(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_setup_json).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let rv = if k == "secret_key" {
+                    match v {
+                        Value::String(s) if validate_secret_key(s).is_ok() => {
+                            Value::String(redact_secrets(s))
+                        }
+                        Value::String(s) if !s.trim().is_empty() => Value::String(REDACTED.into()),
+                        _ => redact_setup_json(v),
+                    }
+                } else if k == "shareable_from" {
+                    match v {
+                        Value::Object(inner) => {
+                            let mut sm = serde_json::Map::with_capacity(inner.len());
+                            for (sk, sv) in inner {
+                                let clean = match sv {
+                                    Value::String(p) if validate_plugin_name(p).is_ok() => {
+                                        Value::String(redact_secrets(p))
+                                    }
+                                    Value::String(p) if !p.trim().is_empty() => {
+                                        Value::String(REDACTED.into())
+                                    }
+                                    _ => redact_setup_json(sv),
+                                };
+                                sm.insert(sk.clone(), clean);
+                            }
+                            Value::Object(sm)
+                        }
+                        _ => redact_setup_json(v),
+                    }
+                } else if is_sensitive_key_name(k) {
+                    match v {
+                        Value::String(s) if s.trim().is_empty() => v.clone(),
+                        Value::String(_) => Value::String(REDACTED.into()),
+                        Value::Object(_) | Value::Array(_) => redact_setup_json(v),
+                        _ => v.clone(),
+                    }
+                } else {
+                    redact_setup_json(v)
+                };
+                out.insert(k.clone(), rv);
+            }
+            Value::Object(out)
+        }
+        _ => val.clone(),
+    }
+}
+
+fn setup_body_eq_ignoring_timestamp(a: &Value, b: &Value) -> bool {
+    match (a.as_object(), b.as_object()) {
+        (Some(am), Some(bm)) => {
+            let mut keys_a = am.keys().filter(|k| k.as_str() != "checked_at_ms");
+            let keys_b = bm.keys().filter(|k| k.as_str() != "checked_at_ms");
+            keys_a.clone().count() == keys_b.count() && keys_a.all(|k| am.get(k) == bm.get(k))
+        }
+        _ => a == b,
+    }
+}
+
+/// Idempotently projects a plaintext-free [`PluginSetupReport`] onto `plugin_setup:<plugin>`
+/// (tagged `["plugin_setup", "system"]`) using `Precondition::NodeVersion` CAS.
+///
+/// Reports with `has_setup == false` are skipped (`Ok(false)`). Both enabled and disabled
+/// opt-in packages are projected so Direct-Store UIs can discover and enable them on a fresh
+/// install. Unchanged bodies (ignoring `checked_at_ms`) are skipped to avoid event churn.
+pub fn sync_plugin_setup_node(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    report: &PluginSetupReport,
+) -> Result<bool, String> {
+    if !report.has_setup {
+        return Ok(false);
+    }
+    let plugin = validate_plugin_name(&report.plugin)?;
+    let node_id = plugin_setup_node_id(&plugin);
+    let raw = serde_json::to_value(report)
+        .map_err(|e| format!("serialize PluginSetupReport for '{plugin}': {e}"))?;
+    let body = redact_setup_json(&raw);
+    let expected_tags = vec![PLUGIN_SETUP_NODE_TAG.to_string(), "system".to_string()];
+
+    for _ in 0..MAX_PLUGIN_SETUP_SYNC_RETRIES {
+        let existing = store
+            .node_get(&node_id)
+            .map_err(|e| format!("read {node_id}: {e}"))?;
+        if let Some(ref node) = existing {
+            if !node.deleted
+                && node.tags == expected_tags
+                && setup_body_eq_ignoring_timestamp(&node.body, &body)
+            {
+                return Ok(false);
+            }
+        }
+        let expected = existing.as_ref().map_or(0, |n| n.version);
+        let owner = existing
+            .as_ref()
+            .filter(|n| !n.deleted)
+            .map_or_else(|| caller.principal.clone(), |n| n.owner.clone());
+        let pre = [Precondition::NodeVersion { id: node_id.clone(), expected }];
+        let ops = [CommitOp::PutNode {
+            id: Some(node_id.clone()),
+            tags: expected_tags.clone(),
+            owner,
+            body: body.clone(),
+        }];
+        match store.commit_as(caller, &pre, &ops) {
+            Ok(_) => return Ok(true),
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(format!("commit {node_id}: {e}")),
+        }
+    }
+    Err(format!("concurrent conflict syncing {node_id}"))
+}
+
+pub(crate) fn sync_plugin_setup_node_blocking(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    report: &PluginSetupReport,
+) -> Result<bool, String> {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| sync_plugin_setup_node(store, caller, report))
+    } else {
+        sync_plugin_setup_node(store, caller, report)
     }
 }
 

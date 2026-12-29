@@ -54,6 +54,24 @@ pub fn is_declarative_policy_node_id(id: &str) -> bool {
     ALL_POLICY_NODE_IDS.contains(&id.trim())
 }
 
+/// Wire-compatible mirror of the host's volatile boot-scoped HPKE public-key node
+/// (`specs/cloud.md` §4.3 Path A; carries public-key material only, never secrets).
+const HOST_SEAL_KEY_NODE_ID: &str = "system:host_seal_key";
+/// Sole principal permitted to publish, read back, and CAS-rotate `system:host_seal_key`.
+const HOST_SEAL_KEY_WRITER_PRINCIPAL: &str = "agent:lead";
+
+/// Returns `true` strictly when `principal` is `agent:lead` accessing its own
+/// `system:host_seal_key` public-key node (`owner == "agent:lead"`).
+///
+/// Allows `agent:lead` to read back and CAS-rotate its `visibility:owner_only` seal key over
+/// `store_http` across restarts and TTL refreshes without granting access to any other
+/// `owner_only` node.
+pub fn is_host_seal_key_self_access(principal: &str, node_id: &str, node_owner: &str) -> bool {
+    principal.trim() == HOST_SEAL_KEY_WRITER_PRINCIPAL
+        && node_id.trim() == HOST_SEAL_KEY_NODE_ID
+        && node_owner.trim() == HOST_SEAL_KEY_WRITER_PRINCIPAL
+}
+
 fn default_true() -> bool {
     true
 }
