@@ -3518,6 +3518,7 @@ struct MockTrainHarness {
     submit_overlaps_observed: Mutex<Vec<(String, String)>>,
     submit_barrier: Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     diff_result: Mutex<BTreeMap<(u64, u64), DiffRangeResult>>,
+    diff_errors: Mutex<BTreeMap<(u64, u64), String>>,
     diff_calls: Mutex<Vec<(u64, u64)>>,
     failing_cls: Mutex<BTreeSet<u64>>,
     canary_entered: Option<(u64, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
@@ -3585,6 +3586,9 @@ impl PromoteRunner for MockTrainHarness {
     ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<DiffRangeResult, String>> {
         Box::pin(async move {
             self.diff_calls.lock().unwrap().push((from_rev, to_rev));
+            if let Some(err) = self.diff_errors.lock().unwrap().get(&(from_rev, to_rev)).cloned() {
+                return Err(err);
+            }
             Ok(self
                 .diff_result
                 .lock()
@@ -17805,6 +17809,352 @@ async fn promote_train_binary_cooldown_coalesces_batches_and_skips_ui_and_docs()
         restarted.run_promote_once().await.unwrap(),
         PromoteStepOutcome::Promoted { target_rev: 105, tier: BatchTier::Binary, .. }
     ));
+}
+
+#[tokio::test]
+async fn promote_train_binary_cooldown_diff_range_error_backs_off_and_dedups_events() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let now = Arc::new(AtomicI64::new(10_000_000));
+    let clock = Arc::clone(&now);
+    let backend: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || clock.load(Ordering::SeqCst))));
+
+    let mut cfg = train_test_cfg();
+    cfg.promotion.binary_promote_cooldown_secs = 1_800;
+    let store = store_with_flywheel_backend(cfg.clone(), backend);
+    let harness = MockTrainHarness::new();
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness.clone(),
+    );
+
+    let count_defer_events = |target_rev: u64| -> usize {
+        store
+            .events_since(0, None)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.kind == impromptu_flywheel::EVENT_TRACE_PROMOTE_TRAIN
+                    && e.payload["action"] == "binary_cooldown_deferred"
+                    && e.payload["target_rev"] == target_rev
+            })
+            .count()
+    };
+
+    // 1. Promote initial binary batch 100 to start the 1800s binary cooldown.
+    put_flywheel_task(
+        &store,
+        "t-100",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 100, "file_scopes": ["packages/a/**"] }),
+    );
+    assert!(matches!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted { target_rev: 100, tier: BatchTier::Binary, .. }
+    ));
+    let first_bin_ms = train
+        .load_state()
+        .unwrap()
+        .0
+        .last_binary_promoted_at_ms
+        .expect("binary timestamp persisted");
+    let expected_until_ms = first_bin_ms + 1_800_000;
+
+    // 2. Persistent diff_range error during cooldown (e.g. > 25-CL overflow):
+    //    emits binary_cooldown_deferred ONCE and suppresses diff_range inside retry backoff.
+    put_flywheel_task(
+        &store,
+        "t-101",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 101, "file_scopes": ["README.md"] }),
+    );
+    harness
+        .diff_errors
+        .lock()
+        .unwrap()
+        .insert((100, 101), "range exceeds max CL limit".into());
+    harness.diff_calls.lock().unwrap().clear();
+
+    let d1 = train.run_promote_once().await.unwrap();
+    assert_eq!(
+        d1,
+        PromoteStepOutcome::DeferredForCooldown {
+            target_rev: 101,
+            cooldown_until_ms: expected_until_ms,
+        }
+    );
+    assert_eq!(harness.diff_calls.lock().unwrap().as_slice(), &[(100, 101)]);
+    assert_eq!(count_defer_events(101), 1);
+
+    // Repeated polls within the backoff window (including backward clock skew) do not re-call
+    // diff_range and do not emit duplicate events.
+    now.fetch_add(10_000, Ordering::SeqCst);
+    assert_eq!(train.run_promote_once().await.unwrap(), d1);
+    now.fetch_sub(5_000, Ordering::SeqCst);
+    assert_eq!(train.run_promote_once().await.unwrap(), d1);
+    now.fetch_add(54_000, Ordering::SeqCst); // +59s from failure
+    assert_eq!(train.run_promote_once().await.unwrap(), d1);
+    assert_eq!(
+        harness.diff_calls.lock().unwrap().len(),
+        1,
+        "diff_range must not be re-called before retry backoff expires"
+    );
+    assert_eq!(
+        count_defer_events(101),
+        1,
+        "binary_cooldown_deferred must not be re-emitted during backoff"
+    );
+
+    // Also preserve AlreadyPromotedClosed on cache hits when an already-promoted task is closed.
+    put_flywheel_task(
+        &store,
+        "t-already-99",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 99, "file_scopes": ["README.md"] }),
+    );
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::AlreadyPromotedClosed {
+            closed_tasks: vec!["t-already-99".into()],
+        }
+    );
+    assert_eq!(
+        harness.diff_calls.lock().unwrap().len(),
+        1,
+        "cache hit with already_closed must still suppress diff_range"
+    );
+
+    // 3. After retry backoff elapses (still inside cooldown), diff_range runs again.
+    //    If it still fails, stays deferred WITHOUT emitting a duplicate trace event.
+    now.fetch_add(2_000, Ordering::SeqCst); // +61s from failure
+    assert_eq!(train.run_promote_once().await.unwrap(), d1);
+    assert_eq!(
+        harness.diff_calls.lock().unwrap().len(),
+        2,
+        "diff_range must retry once backoff expires"
+    );
+    assert_eq!(
+        count_defer_events(101),
+        1,
+        "still-failing retry for same defer_key and cooldown window must not re-emit event"
+    );
+
+    // Inside the second backoff window, diff_range is suppressed again.
+    now.fetch_add(30_000, Ordering::SeqCst);
+    assert_eq!(train.run_promote_once().await.unwrap(), d1);
+    assert_eq!(harness.diff_calls.lock().unwrap().len(), 2);
+    assert_eq!(count_defer_events(101), 1);
+
+    // 4. Transient diff_range recovery: once backoff elapses and diff_range returns DocsOnly,
+    //    the batch promotes immediately (not pinned for the 1800s cooldown) and clears cache.
+    harness.diff_errors.lock().unwrap().remove(&(100, 101));
+    harness.diff_result.lock().unwrap().insert(
+        (100, 101),
+        DiffRangeResult {
+            files: vec![RepoChangedFile::new("README.md", false)],
+            per_rev: BTreeMap::from([(101, vec![RepoChangedFile::new("README.md", false)])]),
+        },
+    );
+    now.fetch_add(31_000, Ordering::SeqCst); // +61s from second failure, still well inside 1800s
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted {
+            target_rev: 101,
+            max_binary_cl: 100,
+            tier: BatchTier::DocsOnly,
+            closed_tasks: vec!["t-101".into()],
+        }
+    );
+    assert_eq!(harness.diff_calls.lock().unwrap().len(), 3);
+    assert_eq!(harness.docs_calls.lock().unwrap().as_slice(), &[(100, 101)]);
+
+    // 5. Same for UiOnly recovery after transient diff_range error.
+    put_flywheel_task(
+        &store,
+        "t-102",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 102, "file_scopes": ["ui/**"] }),
+    );
+    harness
+        .diff_errors
+        .lock()
+        .unwrap()
+        .insert((101, 102), "transient diff_range failure".into());
+    harness.diff_calls.lock().unwrap().clear();
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::DeferredForCooldown {
+            target_rev: 102,
+            cooldown_until_ms: expected_until_ms,
+        }
+    );
+    assert_eq!(harness.diff_calls.lock().unwrap().as_slice(), &[(101, 102)]);
+    assert_eq!(count_defer_events(102), 1);
+
+    harness.diff_errors.lock().unwrap().remove(&(101, 102));
+    harness.diff_result.lock().unwrap().insert(
+        (101, 102),
+        DiffRangeResult {
+            files: vec![
+                RepoChangedFile::new("ui/core/app.ts", false),
+                RepoChangedFile::new("ui/core/dist/app.js", false),
+            ],
+            per_rev: BTreeMap::from([(
+                102,
+                vec![
+                    RepoChangedFile::new("ui/core/app.ts", false),
+                    RepoChangedFile::new("ui/core/dist/app.js", false),
+                ],
+            )]),
+        },
+    );
+    now.fetch_add(61_000, Ordering::SeqCst);
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted {
+            target_rev: 102,
+            max_binary_cl: 100,
+            tier: BatchTier::UiOnly,
+            closed_tasks: vec!["t-102".into()],
+        }
+    );
+    assert_eq!(harness.diff_calls.lock().unwrap().len(), 2);
+    assert_eq!(harness.ui_calls.lock().unwrap().as_slice(), &[(101, 102, 100)]);
+
+    // 6. Changing defer_key (new target_rev or culprit_floor) or cooldown_until_ms invalidates
+    //    the backoff immediately and retries diff_range without waiting.
+    put_flywheel_task(
+        &store,
+        "t-103",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 103, "file_scopes": ["packages/b/**"] }),
+    );
+    harness
+        .diff_errors
+        .lock()
+        .unwrap()
+        .insert((102, 103), "overflow".into());
+    harness.diff_calls.lock().unwrap().clear();
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::DeferredForCooldown {
+            target_rev: 103,
+            cooldown_until_ms: expected_until_ms,
+        }
+    );
+    assert_eq!(harness.diff_calls.lock().unwrap().as_slice(), &[(102, 103)]);
+    assert_eq!(count_defer_events(103), 1);
+
+    // 6a. New target_rev (104) invalidates immediately (0ms clock advance).
+    put_flywheel_task(
+        &store,
+        "t-104",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 104, "file_scopes": ["packages/c/**"] }),
+    );
+    harness
+        .diff_errors
+        .lock()
+        .unwrap()
+        .insert((102, 104), "overflow".into());
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::DeferredForCooldown {
+            target_rev: 104,
+            cooldown_until_ms: expected_until_ms,
+        }
+    );
+    assert_eq!(
+        harness.diff_calls.lock().unwrap().as_slice(),
+        &[(102, 103), (102, 104)]
+    );
+    assert_eq!(count_defer_events(104), 1);
+
+    // 6b. Changing culprit_floor (via prior blocked culprit with wait_tip < 104) invalidates
+    //     immediately and emits once for the new defer_key.
+    let (mut st, ver) = train.load_state().unwrap();
+    st.blocked_culprit_cl = Some(103);
+    st.blocked_batch_tip = Some(103);
+    st.blocked_culprit_tier = Some(BatchTier::Binary);
+    st.blocked_since_ms = Some(store.now_ms());
+    train.save_state(&st, ver).unwrap();
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::DeferredForCooldown {
+            target_rev: 104,
+            cooldown_until_ms: expected_until_ms,
+        }
+    );
+    assert_eq!(
+        harness.diff_calls.lock().unwrap().len(),
+        3,
+        "culprit_floor change must invalidate deferred cache immediately"
+    );
+    assert_eq!(count_defer_events(104), 2);
+    // Repeated poll with same culprit_floor is suppressed again.
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::DeferredForCooldown {
+            target_rev: 104,
+            cooldown_until_ms: expected_until_ms,
+        }
+    );
+    assert_eq!(harness.diff_calls.lock().unwrap().len(), 3);
+    assert_eq!(count_defer_events(104), 2);
+
+    // 6c. Bumping cooldown_until_ms (new last_binary_promoted_at_ms) invalidates immediately.
+    let bumped_bin_ms = first_bin_ms + 300_000;
+    let bumped_until_ms = bumped_bin_ms + 1_800_000;
+    let (mut st, ver) = train.load_state().unwrap();
+    st.last_binary_promoted_at_ms = Some(bumped_bin_ms);
+    train.save_state(&st, ver).unwrap();
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::DeferredForCooldown {
+            target_rev: 104,
+            cooldown_until_ms: bumped_until_ms,
+        }
+    );
+    assert_eq!(
+        harness.diff_calls.lock().unwrap().len(),
+        4,
+        "cooldown_until_ms change must invalidate deferred cache immediately"
+    );
+    assert_eq!(count_defer_events(104), 3);
+
+    // 7. Cooldown expiry clears cache and promotes immediately (even while diff_range errors,
+    //    defaulting fail-closed to Binary).
+    now.store(bumped_until_ms, Ordering::SeqCst);
+    assert_eq!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted {
+            target_rev: 104,
+            max_binary_cl: 104,
+            tier: BatchTier::Binary,
+            closed_tasks: vec!["t-103".into(), "t-104".into()],
+        }
+    );
+    assert_eq!(
+        harness.diff_calls.lock().unwrap().len(),
+        5,
+        "cooldown expiry must clear cache and retry diff_range immediately"
+    );
 }
 
 #[tokio::test]

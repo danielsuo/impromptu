@@ -114,6 +114,17 @@ const ACTION_SUBMIT_RECEIPT_SKIPPED: &str = "submit_receipt_skipped";
 pub(crate) const EDGE_REQUESTS_CHANGES: &str = "requests_changes";
 
 type DeferredBinaryKey = (u64, u64, Option<(u64, BatchTier)>);
+const DIFF_RANGE_ERROR_RETRY_BACKOFF_MS: i64 = 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredBinaryCacheEntry {
+    key: DeferredBinaryKey,
+    cooldown_until_ms: i64,
+    /// `None` when `diff_range` succeeded (cached for the full cooldown); `Some(ts)` when
+    /// `diff_range` failed so retries back off without pinning transient `DocsOnly`/`UiOnly`
+    /// batches for the entire binary cooldown.
+    retry_after_ms: Option<i64>,
+}
 pub const PROMOTER_DEPLOY_LOCK_FILENAME: &str = ".promoter_deploy.lock";
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1912,7 +1923,7 @@ pub struct PromoteTrain {
     batch_seq: Arc<AtomicU64>,
     candidate_cooldowns: Arc<std::sync::Mutex<BTreeMap<String, i64>>>,
     tempfail_streaks: Arc<std::sync::Mutex<BTreeMap<String, u32>>>,
-    deferred_binary_cooldown: Arc<std::sync::Mutex<Option<DeferredBinaryKey>>>,
+    deferred_binary_cooldown: Arc<std::sync::Mutex<Option<DeferredBinaryCacheEntry>>>,
     serving_rev_cache: Arc<std::sync::Mutex<ServingRevProbeCache>>,
     stop_token: CancellationToken,
     health_recheck: crate::health::PostFixRecheckScheduler,
@@ -3117,10 +3128,11 @@ impl PromoteTrain {
         let mut target_rev = *batch_cls.last().expect("batch_cls non-empty");
         let mut tip_task = batch_tasks.last().expect("batch_tasks non-empty").1.clone();
 
-        let cooldown_until_ms = binary_cooldown_until_ms(&state, &cfg, self.store.now_ms());
+        let cooldown_now_ms = self.store.now_ms();
+        let cooldown_until_ms = binary_cooldown_until_ms(&state, &cfg, cooldown_now_ms);
         let defer_key: DeferredBinaryKey = (state.last_promoted_rev, target_rev, culprit_floor);
         if let Some(until_ms) = cooldown_until_ms {
-            if self.is_deferred_binary_cached(defer_key) {
+            if self.is_deferred_binary_cached(defer_key, until_ms, cooldown_now_ms) {
                 return Ok(deferred_cooldown_outcome(
                     already_closed,
                     target_rev,
@@ -3143,25 +3155,37 @@ impl PromoteTrain {
             .await?;
 
         if tier == BatchTier::Binary {
-            if let Some(until_ms) = binary_cooldown_until_ms(&state, &cfg, self.store.now_ms()) {
-                // Only cache when `diff_range` succeeded so a transient error cannot pin a
-                // `UiOnly`/`DocsOnly` batch behind the binary cooldown.
-                if diff_ok {
-                    self.set_deferred_binary_cache(Some(defer_key));
+            let defer_now_ms = self.store.now_ms();
+            if let Some(until_ms) = binary_cooldown_until_ms(&state, &cfg, defer_now_ms) {
+                // Full-cooldown cache on `diff_ok == true`; bounded retry backoff on
+                // `diff_ok == false` so transient `diff_range` errors cannot pin a
+                // `UiOnly`/`DocsOnly` batch for the full cooldown while persistent errors
+                // (e.g. range overflow) avoid per-tick `diff_range` and trace-event churn.
+                let retry_after_ms = (!diff_ok).then(|| {
+                    defer_now_ms
+                        .saturating_add(DIFF_RANGE_ERROR_RETRY_BACKOFF_MS)
+                        .min(until_ms)
+                });
+                let already_emitted = self.record_deferred_binary_cache(DeferredBinaryCacheEntry {
+                    key: defer_key,
+                    cooldown_until_ms: until_ms,
+                    retry_after_ms,
+                });
+                if !already_emitted {
+                    let _ = self.emit_flywheel_event_pub(
+                        EVENT_TRACE_PROMOTE_TRAIN,
+                        &format!("rev:{target_rev}"),
+                        json!({
+                            "action": ACTION_BINARY_COOLDOWN_DEFERRED,
+                            "from_rev": state.last_promoted_rev,
+                            "target_rev": target_rev,
+                            "last_binary_promoted_at_ms": state.last_binary_promoted_at_ms,
+                            "cooldown_until_ms": until_ms,
+                            "cooldown_secs": cfg.promotion.binary_promote_cooldown_secs,
+                            "batch_cls": batch_cls,
+                        }),
+                    );
                 }
-                let _ = self.emit_flywheel_event_pub(
-                    EVENT_TRACE_PROMOTE_TRAIN,
-                    &format!("rev:{target_rev}"),
-                    json!({
-                        "action": ACTION_BINARY_COOLDOWN_DEFERRED,
-                        "from_rev": state.last_promoted_rev,
-                        "target_rev": target_rev,
-                        "last_binary_promoted_at_ms": state.last_binary_promoted_at_ms,
-                        "cooldown_until_ms": until_ms,
-                        "cooldown_secs": cfg.promotion.binary_promote_cooldown_secs,
-                        "batch_cls": batch_cls,
-                    }),
-                );
                 return Ok(deferred_cooldown_outcome(
                     already_closed,
                     target_rev,
@@ -4180,16 +4204,38 @@ impl PromoteTrain {
         let _ = self.save_state_in_place(state, state_ver);
     }
 
-    fn is_deferred_binary_cached(&self, key: DeferredBinaryKey) -> bool {
+    fn is_deferred_binary_cached(
+        &self,
+        key: DeferredBinaryKey,
+        cooldown_until_ms: i64,
+        now_ms: i64,
+    ) -> bool {
         self.deferred_binary_cooldown
             .lock()
             .ok()
-            .is_some_and(|g| *g == Some(key))
+            .is_some_and(|g| {
+                g.is_some_and(|entry| {
+                    entry.key == key
+                        && entry.cooldown_until_ms == cooldown_until_ms
+                        && entry.retry_after_ms.is_none_or(|retry_at| now_ms < retry_at)
+                })
+            })
     }
 
-    fn set_deferred_binary_cache(&self, key: Option<DeferredBinaryKey>) {
+    fn record_deferred_binary_cache(&self, entry: DeferredBinaryCacheEntry) -> bool {
+        let Ok(mut g) = self.deferred_binary_cooldown.lock() else {
+            return false;
+        };
+        let already_emitted = g.is_some_and(|prev| {
+            prev.key == entry.key && prev.cooldown_until_ms == entry.cooldown_until_ms
+        });
+        *g = Some(entry);
+        already_emitted
+    }
+
+    fn set_deferred_binary_cache(&self, entry: Option<DeferredBinaryCacheEntry>) {
         if let Ok(mut g) = self.deferred_binary_cooldown.lock() {
-            *g = key;
+            *g = entry;
         }
     }
 
