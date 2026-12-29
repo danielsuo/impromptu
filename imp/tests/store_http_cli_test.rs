@@ -2024,3 +2024,508 @@ async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_clos
     pg_srv.abort();
     let _ = pg_srv.await;
 }
+
+#[cfg(unix)]
+fn collect_child_pids(pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut kids = std::collections::BTreeSet::new();
+        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return Vec::new();
+        };
+        for entry in tasks.flatten() {
+            if let Ok(raw) = fs::read_to_string(entry.path().join("children")) {
+                for tok in raw.split_whitespace() {
+                    if let Ok(cpid) = tok.parse::<u32>() {
+                        kids.insert(cpid);
+                    }
+                }
+            }
+        }
+        kids.into_iter().collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
+#[cfg(unix)]
+fn assert_no_orphaned_children(kids: &[u32], label: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let alive: Vec<u32> = kids
+            .iter()
+            .copied()
+            .filter(|cpid| {
+                let Ok(stat) = fs::read_to_string(format!("/proc/{cpid}/stat")) else {
+                    return false;
+                };
+                let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next());
+                state != Some("Z")
+            })
+            .collect();
+        assert!(alive.is_empty(), "{label}: orphaned child PIDs still alive: {alive:?}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (kids, label);
+    }
+}
+
+#[cfg(unix)]
+async fn signal_and_wait_exit(
+    child: &mut Child,
+    sig: nix::sys::signal::Signal,
+    timeout: Duration,
+    label: &str,
+) -> (std::process::ExitStatus, Duration) {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+
+    let t0 = Instant::now();
+    kill(Pid::from_raw(child.id() as i32), sig)
+        .unwrap_or_else(|e| panic!("{label}: failed to send {sig:?}: {e}"));
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait child") {
+            return (status, t0.elapsed());
+        }
+        if t0.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{label}: did not exit within {timeout:?} after {sig:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn open_live_sse(
+    http: &Client,
+    url: &str,
+    token: &str,
+    label: &str,
+) -> reqwest::Response {
+    let mut resp = http
+        .get(url)
+        .bearer_auth(token)
+        .header(header::ACCEPT, "text/event-stream")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("{label}: GET {url} failed: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK, "{label}: {url}");
+    let mut acc = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !acc.contains("event: hello") {
+            let chunk = resp
+                .chunk()
+                .await
+                .unwrap_or_else(|e| panic!("{label}: read SSE chunk on {url}: {e}"))
+                .unwrap_or_else(|| {
+                    panic!("{label}: unexpected EOF before SSE hello on {url} (got {acc:?})")
+                });
+            acc.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label}: timed out waiting for SSE hello on {url} (got {acc:?})"));
+    resp
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_and_state_http_exit_promptly_on_sigint_and_sigterm() {
+    use nix::sys::signal::Signal;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let http = Client::builder().no_proxy().build().expect("http client");
+    let tok_env = "IMP_TEST_SIGINT_TOKEN";
+
+    let cases = [
+        ("store", Signal::SIGINT, false),
+        ("store", Signal::SIGTERM, false),
+        ("store", Signal::SIGINT, true),
+        ("store", Signal::SIGTERM, true),
+        ("state", Signal::SIGINT, true),
+        ("state", Signal::SIGTERM, false),
+    ];
+
+    for (idx, (subcmd, sig, with_sse)) in cases.into_iter().enumerate() {
+        let label = format!("imp {subcmd} --http sig={sig:?} sse={with_sse}");
+        let case_dir = tmp.path().join(format!("case-{idx}"));
+        let home = case_dir.join("home");
+        let state = case_dir.join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let db_path = case_dir.join("store.db");
+        let db_str = db_path.to_string_lossy().into_owned();
+        let mut srv = SpawnedStore::spawn(
+            &home,
+            &state,
+            case_dir.join("stderr.log"),
+            &[
+                "--output-format",
+                "json",
+                "--store",
+                &db_str,
+                subcmd,
+                "--http",
+                "127.0.0.1:0",
+                "--auth-token-env",
+                tok_env,
+            ],
+            &[(tok_env, ALICE_TOKEN)],
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let addr: std::net::SocketAddr = srv.banner["addr"].as_str().unwrap().parse().unwrap();
+
+        let mut streams = Vec::new();
+        if with_sse {
+            for path in ["/api/v1/events", "/api/v1/traces/stream", "/api/v1/relay/events"] {
+                let url = format!("{}{path}", srv.base_url);
+                streams.push(open_live_sse(&http, &url, ALICE_TOKEN, &label).await);
+            }
+        }
+
+        let kids = collect_child_pids(srv.child.id());
+        let (status, elapsed) =
+            signal_and_wait_exit(&mut srv.child, sig, Duration::from_secs(2), &label).await;
+        assert!(
+            status.success(),
+            "{label}: expected clean exit, got {status:?} | stderr: {}",
+            srv.stderr_text()
+        );
+        assert!(elapsed < Duration::from_secs(2), "{label}: took {elapsed:?}");
+        assert_no_orphaned_children(&kids, &label);
+        let rebound = std::net::TcpListener::bind(addr)
+            .unwrap_or_else(|e| panic!("{label}: port {addr} not immediately re-bindable: {e}"));
+        drop(rebound);
+        drop(streams);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_http_stalled_request_drains_bounded_and_second_signal_force_exits() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tok_env = "IMP_TEST_STALL_TOKEN";
+
+    let spawn_case = |name: &str| -> (SpawnedStore, std::net::SocketAddr) {
+        let case_dir = tmp.path().join(name);
+        let home = case_dir.join("home");
+        let state = case_dir.join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let db_str = case_dir.join("store.db").to_string_lossy().into_owned();
+        let srv = SpawnedStore::spawn(
+            &home,
+            &state,
+            case_dir.join("stderr.log"),
+            &[
+                "--output-format",
+                "json",
+                "--store",
+                &db_str,
+                "store",
+                "--http",
+                "127.0.0.1:0",
+                "--auth-token-env",
+                tok_env,
+            ],
+            &[(tok_env, ALICE_TOKEN)],
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let addr = srv.banner["addr"].as_str().unwrap().parse().unwrap();
+        (srv, addr)
+    };
+
+    // Single SIGINT/SIGTERM exits cleanly within < 2s despite a stalled partial request
+    // or incomplete POST body (cannot be expressed via reqwest).
+    for (name, sig, payload) in [
+        (
+            "partial-header-sigint",
+            Signal::SIGINT,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\n".to_string(),
+        ),
+        (
+            "incomplete-post-sigterm",
+            Signal::SIGTERM,
+            format!(
+                "POST /api/v1/read HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ALICE_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{"
+            ),
+        ),
+    ] {
+        let (mut srv, addr) = spawn_case(name);
+        let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stalled.write_all(payload.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let kids = collect_child_pids(srv.child.id());
+        let (status, elapsed) =
+            signal_and_wait_exit(&mut srv.child, sig, Duration::from_secs(2), name).await;
+        assert!(
+            status.success(),
+            "{name}: expected clean exit, got {status:?} | stderr: {}",
+            srv.stderr_text()
+        );
+        assert!(elapsed < Duration::from_secs(2), "{name}: took {elapsed:?}");
+        assert_no_orphaned_children(&kids, name);
+        let rebound = std::net::TcpListener::bind(addr)
+            .unwrap_or_else(|e| panic!("{name}: port {addr} not immediately re-bindable: {e}"));
+        drop(rebound);
+        drop(stalled);
+    }
+
+    // Second SIGINT during an active graceful drain forces immediate exit (130), while
+    // duplicate SIGTERM stays idempotent (clean exit 0 within the bounded < 2s drain) so
+    // repeated PR_SET_PDEATHSIG / supervisor SIGTERMs never skip cleanup guards.
+    for (name, sig, want_code, max_wait) in [
+        ("double-sigint", Signal::SIGINT, 130, Duration::from_millis(500)),
+        ("double-sigterm", Signal::SIGTERM, 0, Duration::from_secs(2)),
+    ] {
+        let (mut srv, addr) = spawn_case(name);
+        let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stalled.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let kids = collect_child_pids(srv.child.id());
+        kill(Pid::from_raw(srv.child.id() as i32), sig).expect("send first signal");
+
+        // Wait until the listener closes so we know the first signal entered graceful drain.
+        let drain_wait = Instant::now() + Duration::from_millis(600);
+        let mut listener_closed = false;
+        while Instant::now() < drain_wait {
+            if tokio::net::TcpStream::connect(addr).await.is_err() {
+                listener_closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(listener_closed, "{name}: listener did not close after first {sig:?}");
+        assert!(
+            srv.child.try_wait().unwrap().is_none(),
+            "{name}: expected server to still be draining before second signal"
+        );
+
+        let (status, elapsed) =
+            signal_and_wait_exit(&mut srv.child, sig, max_wait, name).await;
+        assert_eq!(
+            status.code(),
+            Some(want_code),
+            "{name}: expected exit code {want_code}, got {status:?} | stderr: {}",
+            srv.stderr_text()
+        );
+        assert!(elapsed < max_wait, "{name}: took {elapsed:?}");
+        assert_no_orphaned_children(&kids, name);
+        let rebound = std::net::TcpListener::bind(addr)
+            .unwrap_or_else(|e| panic!("{name}: port {addr} not immediately re-bindable: {e}"));
+        drop(rebound);
+        drop(stalled);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_and_state_stdio_serve_rpc_and_exit_promptly_on_signal_or_eof() {
+    use nix::sys::signal::Signal;
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cases = [
+        ("store", Some(Signal::SIGINT)),
+        ("store", Some(Signal::SIGTERM)),
+        ("state", Some(Signal::SIGINT)),
+        ("store", None),
+    ];
+
+    for (idx, (subcmd, sig)) in cases.into_iter().enumerate() {
+        let label = format!("imp {subcmd} stdio sig={sig:?}");
+        let case_dir = tmp.path().join(format!("stdio-{idx}"));
+        let home = case_dir.join("home");
+        let state = case_dir.join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let stderr_path = case_dir.join("stderr.log");
+        let stderr_file = fs::File::create(&stderr_path).unwrap();
+        let mut child = isolated_imp_cmd(&home, &state)
+            .arg(subcmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .unwrap_or_else(|e| panic!("{label}: spawn failed: {e}"));
+
+        let mut stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc/methods\"}\n")
+            .unwrap();
+        stdin.flush().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let res = reader.read_line(&mut line).map(|n| (n, line));
+            let _ = tx.send(res);
+        });
+        let (n, reply) = match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(pair)) => pair,
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!("{label}: rpc/methods failed ({other:?}) | stderr: {stderr}");
+            }
+        };
+        if !(n > 0 && reply.contains("\"id\":1")) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{label}: unexpected reply: {reply:?}");
+        }
+
+        let kids = collect_child_pids(child.id());
+        let (status, elapsed) = match sig {
+            Some(s) => {
+                // Keep stdin pipe open so the reader thread stays blocked in read(0).
+                let out =
+                    signal_and_wait_exit(&mut child, s, Duration::from_secs(2), &label).await;
+                drop(stdin);
+                out
+            }
+            None => {
+                let t0 = Instant::now();
+                drop(stdin);
+                loop {
+                    if let Some(st) = child.try_wait().unwrap() {
+                        break (st, t0.elapsed());
+                    }
+                    if t0.elapsed() >= Duration::from_secs(2) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("{label}: did not exit within 2s after stdin EOF");
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        assert!(status.success(), "{label}: expected clean exit, got {status:?} | stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(2), "{label}: took {elapsed:?}");
+        assert_no_orphaned_children(&kids, &label);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_ui_proxied_sse_exits_promptly_on_sigint() {
+    use nix::sys::signal::Signal;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let db_str = tmp.path().join("store.db").to_string_lossy().into_owned();
+    let tok_env = "IMP_TEST_UI_SIGINT_TOKEN";
+
+    let mut store = SpawnedStore::spawn(
+        &home,
+        &state,
+        tmp.path().join("store.stderr"),
+        &[
+            "--output-format",
+            "json",
+            "--store",
+            &db_str,
+            "store",
+            "--http",
+            "127.0.0.1:0",
+            "--auth-token-env",
+            tok_env,
+        ],
+        &[(tok_env, ALICE_TOKEN)],
+    )
+    .expect("spawn backing imp store --http");
+    let store_kv = format!("primary={}", store.base_url);
+    let mut ui = SpawnedStore::spawn(
+        &home,
+        &state,
+        tmp.path().join("ui.stderr"),
+        &[
+            "--output-format",
+            "jsonl",
+            "ui",
+            "--listen",
+            "127.0.0.1:0",
+            "--store",
+            &store_kv,
+            "--default-store",
+            "primary",
+            "--same-origin-proxy",
+        ],
+        &[],
+    )
+    .expect("spawn static imp ui");
+    let ui_addr: std::net::SocketAddr = ui.banner["addr"].as_str().unwrap().parse().unwrap();
+    let store_addr: std::net::SocketAddr = store.banner["addr"].as_str().unwrap().parse().unwrap();
+
+    let http = Client::builder().no_proxy().build().expect("http client");
+    let sse = open_live_sse(
+        &http,
+        &format!("{}/stores/primary/api/v1/events", ui.base_url),
+        ALICE_TOKEN,
+        "static-ui-proxied-sse",
+    )
+    .await;
+
+    let ui_kids = collect_child_pids(ui.child.id());
+    let (ui_status, ui_elapsed) = signal_and_wait_exit(
+        &mut ui.child,
+        Signal::SIGINT,
+        Duration::from_secs(2),
+        "static-ui-proxied-sse",
+    )
+    .await;
+    assert!(
+        ui_status.success(),
+        "static imp ui: expected clean exit, got {ui_status:?} | stderr: {}",
+        ui.stderr_text()
+    );
+    assert!(ui_elapsed < Duration::from_secs(2), "static imp ui took {ui_elapsed:?}");
+    assert_no_orphaned_children(&ui_kids, "static-ui-proxied-sse");
+    drop(std::net::TcpListener::bind(ui_addr).expect("ui port must be immediately re-bindable"));
+    drop(sse);
+
+    let store_kids = collect_child_pids(store.child.id());
+    let (store_status, store_elapsed) = signal_and_wait_exit(
+        &mut store.child,
+        Signal::SIGINT,
+        Duration::from_secs(2),
+        "backing-store-http",
+    )
+    .await;
+    assert!(store_status.success(), "backing store: got {store_status:?}");
+    assert!(store_elapsed < Duration::from_secs(2), "backing store took {store_elapsed:?}");
+    assert_no_orphaned_children(&store_kids, "backing-store-http");
+    drop(
+        std::net::TcpListener::bind(store_addr)
+            .expect("store port must be immediately re-bindable"),
+    );
+}
+
+#[tokio::test]
+async fn spawn_signal_shutdown_returns_on_programmatic_cancel() {
+    let shutdown = impromptu_core::CancellationToken::new();
+    let sig_task = impromptu::runtime::spawn_signal_shutdown(&shutdown);
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(1), sig_task)
+        .await
+        .expect("sig_task must exit promptly on programmatic cancel")
+        .expect("sig_task must not panic");
+}

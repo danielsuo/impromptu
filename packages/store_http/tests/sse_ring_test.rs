@@ -330,3 +330,118 @@ async fn sse_resume_overflow_resync_malformed_filter_and_heartbeat() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_closes_active_sse_streams_and_bounds_stalled_connections() {
+    use tokio::io::AsyncWriteExt;
+
+    let make_server = |rev_dir: Option<&std::path::Path>| {
+        let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+        let auth = Arc::new(DigestTokenAuthBackend::new("inst_sse_shutdown"));
+        auth.insert(
+            "owner",
+            TokenGrant::bearer(Principal::parse("human:owner").unwrap(), AuthScope::Owner),
+        )
+        .unwrap();
+        let mut builder = StoreHttpServer::builder(backend)
+            .auth_backend(auth)
+            .sse_ring_capacity(512)
+            .sse_heartbeat_interval(Duration::from_secs(30))
+            .rev_epoch("rev-shutdown-1");
+        if let Some(dir) = rev_dir {
+            builder = builder.rev_state_dir(dir);
+        }
+        builder.build().unwrap()
+    };
+
+    // 1. All three live SSE streams close cleanly and promptly on shutdown.
+    let handle = spawn(make_server(None)).await;
+    let addr = handle.local_addr();
+    let base = handle.base_url();
+    let http = client();
+
+    let mut readers = Vec::new();
+    for path in ["/api/v1/events", "/api/v1/traces/stream", "/api/v1/relay/events"] {
+        let resp = http
+            .get(format!("{base}{path}"))
+            .bearer_auth("owner")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+        let mut reader = SseReader::new(resp);
+        assert_eq!(reader.next_frame().await.unwrap().event, "hello", "path={path}");
+        readers.push((path, reader));
+    }
+
+    let t0 = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), handle.shutdown())
+        .await
+        .expect("shutdown with active SSE streams must finish promptly")
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(1), "elapsed={:?}", t0.elapsed());
+    for (path, mut reader) in readers {
+        while let Some(frame) = reader.next_frame().await {
+            assert_eq!(frame.event, "heartbeat", "unexpected frame on {path}: {frame:?}");
+        }
+    }
+    let rebound = TcpListener::bind(addr).await.expect("port must be immediately re-bindable");
+    drop(rebound);
+
+    // 2. Unread/backpressured SSE replay + stalled partial HTTP request + rev_state_dir
+    //    still finishes within the bounded drain budget (< 2s) and releases the port.
+    let rev_dir = tempfile::tempdir().unwrap();
+    let handle = spawn(make_server(Some(rev_dir.path()))).await;
+    let addr = handle.local_addr();
+    let base = handle.base_url();
+    let payload = "x".repeat(4096);
+    for batch in 0..8 {
+        let ops = (0..32)
+            .map(|i| CommitOp::PutNode {
+                id: Some(format!("bp:{batch}:{i}")),
+                tags: vec!["bp".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "p": payload }),
+            })
+            .collect();
+        let resp = http
+            .post(format!("{base}/api/v1/commit"))
+            .bearer_auth("owner")
+            .json(&CommitRequest { ops, ..Default::default() })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let unread_sse = http
+        .get(format!("{base}/api/v1/events?since_seq=0"))
+        .bearer_auth("owner")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unread_sse.status(), StatusCode::OK);
+
+    // Send a truncated HTTP header (cannot be expressed via reqwest) to hold a connection open.
+    let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let t1 = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown with stalled request must finish within 2s")
+        .unwrap();
+    assert!(t1.elapsed() < Duration::from_secs(2), "elapsed={:?}", t1.elapsed());
+    let rebound = TcpListener::bind(addr).await.expect("port must be immediately re-bindable");
+    drop(rebound);
+    assert!(
+        std::fs::read_dir(rev_dir.path()).unwrap().next().is_some(),
+        "rev_state_dir checkpoint must still be flushed on shutdown"
+    );
+    drop(unread_sse);
+    drop(stalled);
+}

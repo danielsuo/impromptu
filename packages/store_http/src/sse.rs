@@ -475,12 +475,14 @@ impl SseHub {
             return;
         }
         let hub = Arc::clone(self);
-        tokio::spawn(async move {
+        let tailer_shutdown = shutdown.clone();
+        let tailer = async move {
             let mut sub = store.subscribe_all().ok();
             let mut poll = tokio::time::interval(poll_interval);
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
+                    biased;
                     () = shutdown.cancelled() => break,
                     notif = async {
                         match sub.as_mut() {
@@ -504,6 +506,9 @@ impl SseHub {
                     }
                 }
             }
+        };
+        tokio::spawn(async move {
+            let _ = tailer_shutdown.run_until_cancelled(tailer).await;
         });
     }
 
@@ -1431,8 +1436,9 @@ pub(crate) async fn handle_events(
     let heartbeat_dur = Duration::from_millis(state.config.sse_heartbeat_ms);
     let revoke_poll_dur = Duration::from_millis(state.config.sse_revocation_poll_ms);
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
+    let stream_shutdown = state.shutdown.clone();
 
-    tokio::spawn(async move {
+    let producer = async move {
         if !is_scoped_store_live_async(scoped_store.as_ref()).await {
             return;
         }
@@ -1591,6 +1597,9 @@ pub(crate) async fn handle_events(
                 }
             }
         }
+    };
+    tokio::spawn(async move {
+        let _ = stream_shutdown.run_until_cancelled(producer).await;
     });
 
     let mut resp = Sse::new(ReceiverStream::new(rx)).into_response();

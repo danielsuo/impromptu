@@ -485,6 +485,8 @@ async fn run_static_ui_plan(
         .map_err(|e| format!("failed to bind static imp ui '{}': {e}", plan.listen))?;
     let local_addr = listener.local_addr().map_err(|e| format!("local_addr failed: {e}"))?;
     let url = format!("http://{local_addr}");
+    let shutdown = CancellationToken::new();
+    let sig_task = impromptu::runtime::spawn_signal_shutdown(&shutdown);
     match plan.output_format {
         impromptu::OutputFormat::Json | impromptu::OutputFormat::Jsonl => {
             println!(
@@ -509,20 +511,37 @@ async fn run_static_ui_plan(
     }
     let _ = std::io::stdout().flush();
 
-    let shutdown = CancellationToken::new();
-    let sig_task = impromptu::runtime::spawn_signal_shutdown(&shutdown);
-    let serve_res = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown.cancelled().await;
-    })
-    .await
-    .map_err(|e| format!("static imp ui server error: {e}"));
+    let serve_res = serve_ui_with_drain(listener, app, shutdown)
+        .await
+        .map_err(|e| format!("static imp ui server error: {e}"));
     sig_task.abort();
     let _ = sig_task.await;
     serve_res
+}
+
+const UI_SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+async fn serve_ui_with_drain(
+    listener: TcpListener,
+    app: axum::Router,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    use std::future::IntoFuture as _;
+    let serve_fut = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+    .into_future();
+    tokio::pin!(serve_fut);
+    tokio::select! {
+        res = &mut serve_fut => res,
+        () = shutdown.cancelled() => {
+            tokio::time::timeout(UI_SHUTDOWN_DRAIN_TIMEOUT, &mut serve_fut)
+                .await
+                .unwrap_or(Ok(()))
+        }
+    }
 }
 
 fn format_listen_addr(bind: &str, port: u16) -> String {
@@ -590,10 +609,7 @@ mod storeless {
         let app = host.router();
         let stop = shutdown.clone();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-                .with_graceful_shutdown(async move {
-                    stop.cancelled().await;
-                })
+            serve_ui_with_drain(listener, app, stop)
                 .await
                 .map_err(|e| format!("static imp ui server error: {e}"))
         });
@@ -981,10 +997,7 @@ mod colocated {
         ));
         let stop = shutdown.clone();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-                .with_graceful_shutdown(async move {
-                    stop.cancelled().await;
-                })
+            serve_ui_with_drain(listener, app, stop)
                 .await
                 .map_err(|e| format!("imp ui server error: {e}"))
         });
@@ -1048,10 +1061,10 @@ mod colocated {
             store_socket.as_deref(),
         );
         *impromptu_core::lock_or_recover(&preset.addr) = Some(handle.addr);
-        println!("store-ui listening on http://{}", handle.addr);
-        let _ = std::io::stdout().flush();
         impromptu::arm_parent_death_watch(&shutdown);
         let sig_task = impromptu::runtime::spawn_signal_shutdown(&shutdown);
+        println!("store-ui listening on http://{}", handle.addr);
+        let _ = std::io::stdout().flush();
         let res = tokio::select! {
             _ = shutdown.cancelled() => handle.stop().await,
             joined = &mut handle.task => {

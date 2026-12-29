@@ -1798,6 +1798,7 @@ pub async fn run_store_http_server(opts: StoreServerCliOpts<'_>) -> Result<(), S
     let fmt = opts.output_format;
     let running = start_store_http_server(opts).await?;
     let shutdown = running.shutdown_token();
+    arm_parent_death_watch(&shutdown);
     let sig_task = spawn_signal_shutdown(&shutdown);
     emit_listening_banner(&running, fmt);
     shutdown.cancelled().await;

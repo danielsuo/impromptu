@@ -980,16 +980,72 @@ pub(crate) mod local_io {
         }
     }
 
-    fn wait_shutdown_signal() -> impl std::future::Future<Output = ()> {
+    const EXIT_SIGINT: i32 = 130;
+
+    struct ShutdownSignals {
         #[cfg(unix)]
-        let sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        async move {
-            #[cfg(unix)]
-            if let Some(mut s) = sig {
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = s.recv() => {} }
-                return;
+        sigint: Option<tokio::signal::unix::Signal>,
+        #[cfg(unix)]
+        sigterm: Option<tokio::signal::unix::Signal>,
+    }
+
+    impl ShutdownSignals {
+        fn new() -> Self {
+            Self {
+                #[cfg(unix)]
+                sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .ok(),
+                #[cfg(unix)]
+                sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .ok(),
             }
-            let _ = tokio::signal::ctrl_c().await;
+        }
+
+        #[cfg(unix)]
+        async fn recv_sigint(sigint: &mut Option<tokio::signal::unix::Signal>) {
+            match sigint.as_mut() {
+                Some(s) => {
+                    if s.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => {
+                    if tokio::signal::ctrl_c().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
+
+        async fn recv_interrupt(&mut self) {
+            #[cfg(unix)]
+            Self::recv_sigint(&mut self.sigint).await;
+            #[cfg(not(unix))]
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        async fn recv_any(&mut self) {
+            #[cfg(unix)]
+            {
+                let term_fut = async {
+                    match self.sigterm.as_mut() {
+                        Some(s) => {
+                            if s.recv().await.is_none() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    () = Self::recv_sigint(&mut self.sigint) => {}
+                    () = term_fut => {}
+                }
+            }
+            #[cfg(not(unix))]
+            self.recv_interrupt().await;
         }
     }
 
@@ -1022,13 +1078,25 @@ pub(crate) mod local_io {
         let _ = shutdown;
     }
 
+    /// Arms `SIGINT` and (on Unix) `SIGTERM` synchronously, cancels `shutdown` on the first
+    /// signal, and force-exits (`130`) if a subsequent `SIGINT` (`Ctrl-C`) arrives while
+    /// draining. Duplicate `SIGTERM` stays idempotent so Linux `PR_SET_PDEATHSIG` (which can
+    /// deliver `SIGTERM` twice during multi-threaded parent `exit_group`) and supervisors do
+    /// not bypass socket/guard cleanup. Callers must abort the returned handle once graceful
+    /// shutdown completes.
     pub(crate) fn spawn_signal_shutdown(shutdown: &CancellationToken) -> JoinHandle<()> {
         let tok = shutdown.clone();
+        let mut signals = ShutdownSignals::new();
         tokio::spawn(async move {
             tokio::select! {
-                _ = tok.cancelled() => {}
-                _ = wait_shutdown_signal() => { tok.cancel(); }
+                biased;
+                () = tok.cancelled() => return,
+                () = signals.recv_any() => tok.cancel(),
             }
+            // `tokio::signal` keeps its OS handler installed after the first signal,
+            // so a second Ctrl-C during a stalled drain must force-exit explicitly.
+            signals.recv_interrupt().await;
+            std::process::exit(EXIT_SIGINT);
         })
     }
 

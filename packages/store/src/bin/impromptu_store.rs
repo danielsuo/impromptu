@@ -191,18 +191,19 @@ fn main() {
             std::process::exit(1);
         }
     };
-    rt.block_on(async {
+    let res = rt.block_on(async {
         let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
-        let res = match listen.as_deref() {
+        match listen.as_deref() {
             Some(sock) => {
                 run_unix_store_server("store", Some(env!("CARGO_PKG_VERSION")), opener, sock).await
             }
             None => run_stdio_store_server("store", Some(env!("CARGO_PKG_VERSION")), opener).await,
-        };
-        if let Err(e) = res {
-            eprintln!("[store] {e}");
-            std::process::exit(1);
         }
     });
+    rt.shutdown_timeout(std::time::Duration::from_millis(400));
+    if let Err(e) = res {
+        eprintln!("[store] {e}");
+        std::process::exit(1);
+    }
 }
 

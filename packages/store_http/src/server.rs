@@ -70,6 +70,7 @@ use impromptu_store::{
     generate_store_secret, ClockFn, CommitNormalizer, CommitValidator, GraphSchemaProvider,
     ReadAuthorizer, Store, StoreInitFn, StoreServerAuth,
 };
+use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -834,7 +835,8 @@ impl StoreHttpServer {
         ))
     }
 
-    /// Serves HTTP/SSE requests on `listener` until the shutdown token fires.
+    /// Serves HTTP/SSE requests on `listener` until the shutdown token fires,
+    /// bounding post-cancellation connection drain and checkpoint flush.
     pub async fn serve(self, listener: TcpListener) -> io::Result<()> {
         if let Ok(addr) = listener.local_addr() {
             self.state.bound_port.store(addr.port(), Ordering::Release);
@@ -847,25 +849,13 @@ impl StoreHttpServer {
             shutdown.clone(),
         );
         let router = self.router();
-        let serve_res = axum::serve(
+        let serve_fut = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(async move {
-            shutdown.cancelled().await;
-        })
-        .await;
-        if let Some(dir) = self.state.rev_state_dir.clone() {
-            let _ = self
-                .state
-                .sse_hub
-                .catchup(&self.state.store, self.state.server_auth.read_authorizer())
-                .await;
-            let hub = Arc::clone(&self.state.sse_hub);
-            let rev_epoch = self.state.rev_epoch.clone();
-            let _ = tokio::task::spawn_blocking(move || hub.flush_checkpoint(&dir, &rev_epoch)).await;
-        }
-        serve_res
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .into_future();
+        serve_with_bounded_shutdown(&self.state, serve_fut).await
     }
 
     /// Spawns [`Self::serve`] onto the current Tokio runtime and returns a
@@ -883,7 +873,8 @@ impl StoreHttpServer {
     }
 
     /// Serves HTTP/SSE requests on a [`TailscaleServeUnixListener`] (`SO_PEERCRED`
-    /// verified) until the shutdown token fires.
+    /// verified) until the shutdown token fires, bounding post-cancellation
+    /// connection drain and checkpoint flush.
     pub async fn serve_tailscale_unix(
         self,
         listener: TailscaleServeUnixListener,
@@ -896,25 +887,13 @@ impl StoreHttpServer {
             shutdown.clone(),
         );
         let router = self.router();
-        let serve_res = axum::serve(
+        let serve_fut = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<TailscaleUnixPeerCred>(),
         )
-        .with_graceful_shutdown(async move {
-            shutdown.cancelled().await;
-        })
-        .await;
-        if let Some(dir) = self.state.rev_state_dir.clone() {
-            let _ = self
-                .state
-                .sse_hub
-                .catchup(&self.state.store, self.state.server_auth.read_authorizer())
-                .await;
-            let hub = Arc::clone(&self.state.sse_hub);
-            let rev_epoch = self.state.rev_epoch.clone();
-            let _ = tokio::task::spawn_blocking(move || hub.flush_checkpoint(&dir, &rev_epoch)).await;
-        }
-        serve_res
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .into_future();
+        serve_with_bounded_shutdown(&self.state, serve_fut).await
     }
 
     /// Spawns [`Self::serve_tailscale_unix`] onto the current Tokio runtime.
@@ -931,6 +910,43 @@ impl StoreHttpServer {
             task,
         })
     }
+}
+
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const SHUTDOWN_TOTAL_BUDGET: Duration = Duration::from_millis(1_400);
+
+async fn serve_with_bounded_shutdown<F>(state: &AppState, serve_fut: F) -> io::Result<()>
+where
+    F: Future<Output = io::Result<()>>,
+{
+    let (serve_res, deadline) = {
+        tokio::pin!(serve_fut);
+        tokio::select! {
+            res = &mut serve_fut => (res, tokio::time::Instant::now() + SHUTDOWN_TOTAL_BUDGET),
+            () = state.shutdown.cancelled() => {
+                let deadline = tokio::time::Instant::now() + SHUTDOWN_TOTAL_BUDGET;
+                let res = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut serve_fut)
+                    .await
+                    .unwrap_or(Ok(()));
+                (res, deadline)
+            }
+        }
+    };
+    // `serve_fut` (and its bound listener) is dropped above before flushing the checkpoint.
+    if let Some(dir) = state.rev_state_dir.clone() {
+        let _ = tokio::time::timeout_at(deadline, async {
+            let _ = state
+                .sse_hub
+                .catchup(&state.store, state.server_auth.read_authorizer())
+                .await;
+            let hub = Arc::clone(&state.sse_hub);
+            let rev_epoch = state.rev_epoch.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || hub.flush_checkpoint(&dir, &rev_epoch)).await;
+        })
+        .await;
+    }
+    serve_res
 }
 
 /// Handle to a spawned Unix-socket [`StoreHttpServer`].

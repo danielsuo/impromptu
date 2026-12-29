@@ -1067,11 +1067,12 @@ pub(crate) async fn handle_traces_stream(
     let server_mu = state.server_auth.is_multi_user();
     let auth_backend = Arc::clone(&state.auth_backend);
     let shutdown = state.shutdown.clone();
+    let stream_shutdown = shutdown.clone();
     let heartbeat_dur = Duration::from_millis(state.config.sse_heartbeat_ms);
     let revocation_dur = Duration::from_millis(state.config.sse_revocation_poll_ms);
     let ttl_ms = state.config.traces.ttl_ms;
 
-    tokio::spawn(async move {
+    let producer = async move {
         let mut notify_rx = hub.notify_tx.subscribe();
         let rev_token = check_revocation(&auth_backend, &auth.identity);
         let now_ms = epoch_now_ms();
@@ -1234,6 +1235,9 @@ pub(crate) async fn handle_traces_stream(
                 }
             }
         }
+    };
+    tokio::spawn(async move {
+        let _ = stream_shutdown.run_until_cancelled(producer).await;
     });
 
     let mut resp = Sse::new(ReceiverStream::new(rx))

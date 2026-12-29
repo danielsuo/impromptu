@@ -4,8 +4,20 @@
 #[path = "../ui_bridge.rs"]
 mod ui_bridge;
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() -> Result<(), String> {
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+fn main() -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime init failed: {e}"))?;
+    let res = rt.block_on(run());
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    res
+}
+
+async fn run() -> Result<(), String> {
     impromptu::set_build_version(option_env!("IMP_BUILD_VERSION"));
     if let Some(res) = impromptu::try_run_subsystem_cli_from_env().await {
         return res;

@@ -119,6 +119,88 @@ pub async fn run_stdio_store_server_with_init(
     .await
 }
 
+const STDIO_READ_BUF_BYTES: usize = 8 * 1024;
+const STDIO_CHANNEL_CAPACITY: usize = 8;
+const STORE_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// `AsyncRead` backed by a detached OS thread reading `stdin` so an idle
+/// `read(0)` never stays pinned on Tokio's `spawn_blocking` pool and blocks
+/// runtime shutdown after `SIGINT`/`SIGTERM`.
+struct DetachedStdinReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl tokio::io::AsyncRead for DetachedStdinReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if self.pos < self.buf.len() {
+                let n = (self.buf.len() - self.pos).min(out.remaining());
+                out.put_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                if self.pos == self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            match self.rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+            }
+        }
+    }
+}
+
+fn spawn_detached_stdin_reader() -> Result<DetachedStdinReader, String> {
+    use std::io::{ErrorKind, Read};
+    let (tx, rx) = tokio::sync::mpsc::channel(STDIO_CHANNEL_CAPACITY);
+    std::thread::Builder::new()
+        .name("store-stdin".into())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; STDIO_READ_BUF_BYTES];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn stdio reader thread: {e}"))?;
+    Ok(DetachedStdinReader {
+        rx,
+        buf: Vec::new(),
+        pos: 0,
+    })
+}
+
 /// Variant of [`run_stdio_store_server`] allowing the host to customize the
 /// environment-loaded [`StoreServerAuth`] (e.g. `ReadAuthorizer`, `multi_user`,
 /// `CommitAuthResolver`, and `StoreInitFn`).
@@ -135,17 +217,37 @@ pub async fn run_stdio_store_server_with_auth(
     let res = if shutdown.is_cancelled() {
         Ok(())
     } else {
-        let reg = build_store_registry_with_auth(
+        match build_store_registry_with_auth(
             plugin_name,
             plugin_version,
             opener,
             auth,
             shutdown.clone(),
-        )?;
-        RpcPeer::serve_stdio(reg, Some(shutdown.clone())).await;
-        Ok(())
+        )
+        .and_then(|reg| spawn_detached_stdin_reader().map(|reader| (reg, reader)))
+        {
+            Ok((reg, reader)) => {
+                let serve = RpcPeer::serve(
+                    tokio::io::BufReader::new(reader),
+                    tokio::io::stdout(),
+                    reg,
+                    Some(shutdown.clone()),
+                );
+                tokio::pin!(serve);
+                tokio::select! {
+                    () = &mut serve => {}
+                    () = shutdown.cancelled() => {
+                        let _ =
+                            tokio::time::timeout(STORE_SHUTDOWN_DRAIN_TIMEOUT, &mut serve).await;
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     };
     shutdown.cancel();
+    sig_task.abort();
     let _ = sig_task.await;
     res
 }
@@ -402,6 +504,7 @@ pub async fn run_unix_store_server_with_opts_and_auth(
     let mut fatal_err: Option<String> = None;
     while !shutdown.is_cancelled() {
         tokio::select! {
+            biased;
             _ = shutdown.cancelled() => break,
             _ = watch.tick() => {
                 if socket_id.is_some() && file_identity(socket_path) != socket_id {
@@ -468,11 +571,12 @@ pub async fn run_unix_store_server_with_opts_and_auth(
     shutdown.cancel();
     drop(listener);
     drop(cleanup);
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+    let _ = tokio::time::timeout(STORE_SHUTDOWN_DRAIN_TIMEOUT, async {
         while conns.join_next().await.is_some() {}
     })
     .await;
     conns.abort_all();
+    sig_task.abort();
     let _ = sig_task.await;
     match fatal_err {
         Some(e) => Err(e),
