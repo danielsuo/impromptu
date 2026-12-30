@@ -2052,7 +2052,7 @@ fn role_tags(tags: &[String]) -> BTreeSet<String> {
 }
 
 pub(crate) fn check_self_owned_agent_tags(
-    tenancy: &Option<TenancyMode>,
+    is_human_admin: bool,
     caller: &str,
     id: &str,
     next_tags: &[String],
@@ -2072,8 +2072,7 @@ pub(crate) fn check_self_owned_agent_tags(
     if next_roles == prev_roles {
         return Ok(());
     }
-    let is_admin = tenancy.as_ref().is_some_and(|t| tenancy_has_human_admin(t, caller));
-    if !is_admin {
+    if !is_human_admin {
         return Err(format!(
             "caller '{caller}' cannot grant or alter role:* tags on user-owned agent '{id}' without Owner/Admin authority"
         ));
@@ -2278,7 +2277,9 @@ pub(crate) async fn check_rbac_owner_scoped_tables_async(
     let tg = crate::tool_access::TOOL_GRANTS_TABLE;
     for (op_idx, op) in ops.iter().enumerate() {
         let prior_ops = &ops[..op_idx];
-        let tg_ctx = ToolGrantCheckCtx { tenancy, caller, is_owner: true, state, prior_ops, ops };
+        let tg_ctx = ToolGrantCheckCtx {
+            tenancy, caller, is_owner: true, is_human_admin: false, state, prior_ops, ops,
+        };
         let elev_ctx = OwnerElevCheckCtx { tenancy, fallback, caller, state, prior_ops, ops };
         match op {
             CommitOp::TablePut { table, pk, values, .. } if table.trim().eq_ignore_ascii_case(tg) => {
@@ -2362,6 +2363,7 @@ pub(crate) struct AdminElevationApprovalCtx<'a> {
     pub tenancy: &'a Option<TenancyMode>,
     pub fallback: &'a ElevationApprovalPolicy,
     pub caller: &'a str,
+    pub is_human_admin: bool,
     pub pk_str: &'a str,
     pub prev: &'a Value,
     pub values: &'a BTreeMap<String, SqlVal>,
@@ -2400,7 +2402,8 @@ pub(crate) async fn state_principal_is_revoked(sf: &impromptu_core::StateFn, pri
 pub(crate) async fn check_admin_elevation_approval_async(
     ctx: &AdminElevationApprovalCtx<'_>,
 ) -> Result<(), String> {
-    let is_admin = matches!(ctx.tenancy, Some(TenancyMode::MultiUser { .. }))
+    let is_admin = ctx.is_human_admin
+        && matches!(ctx.tenancy, Some(TenancyMode::MultiUser { .. }))
         && ctx.tenancy.as_ref().is_some_and(|t| tenancy_has_human_admin(t, ctx.caller));
     if !is_admin {
         return Err(format!("caller '{}' cannot approve elevation '{}'", ctx.caller, ctx.pk_str));

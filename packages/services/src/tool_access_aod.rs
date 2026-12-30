@@ -1252,6 +1252,7 @@ pub(crate) struct ToolGrantCheckCtx<'a> {
     pub tenancy: &'a Option<TenancyMode>,
     pub caller: &'a str,
     pub is_owner: bool,
+    pub is_human_admin: bool,
     pub state: &'a Option<impromptu_core::StateFn>,
     pub prior_ops: &'a [CommitOp],
     pub ops: &'a [CommitOp],
@@ -1262,7 +1263,7 @@ async fn authorize_tool_grant_principal_async(
     raw_p: &str,
     granted_by: Option<&str>,
 ) -> Result<(), String> {
-    let ToolGrantCheckCtx { tenancy, caller, is_owner, state, ops, .. } = *ctx;
+    let ToolGrantCheckCtx { tenancy, caller, is_owner, is_human_admin, state, ops, .. } = *ctx;
     let is_multi_user = matches!(tenancy, Some(TenancyMode::MultiUser { .. }))
         || is_multi_user_state(state).await?;
     let ctrl = match canonical_caller_principal(raw_p) {
@@ -1302,7 +1303,8 @@ async fn authorize_tool_grant_principal_async(
         return Ok(());
     }
     if let Some(t @ TenancyMode::MultiUser { .. }) = tenancy.as_ref() {
-        if !raw_p.trim().is_empty()
+        if is_human_admin
+            && !raw_p.trim().is_empty()
             && is_human_principal(caller)
             && tenancy_has_human_admin(t, caller)
             && granted_by.is_none_or(|g| g.eq_ignore_ascii_case(caller))

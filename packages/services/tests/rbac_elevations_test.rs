@@ -13649,3 +13649,1142 @@ async fn rbac_reserves_non_meta_store_namespace_for_store_principal() {
         .await
         .expect("SU human:owner writes store:meta");
 }
+
+fn build_caller_priv_fixture(
+    now_ms: i64,
+    populate_members: bool,
+) -> (impromptu_store::Store, impromptu_services::Elevation) {
+    use impromptu_services::rbac::PROTECTED_ROOT_APPROVALS_NODE_ID;
+    use impromptu_services::tool_access::{ensure_tool_grant_table, ToolGrant};
+    use impromptu_services::{
+        ensure_channel_acl_table, ensure_elevations_table, ensure_store_members_table, Elevation,
+        StoreMember, StoreMemberRole, StoreMemberStatus, ELEVATIONS_POLICY_NODE_ID,
+    };
+    use impromptu_store::{
+        in_memory_store, ColSpec, ColType, CommitOp, Handle, TableSpec, STORE_PRINCIPAL,
+    };
+
+    let store = in_memory_store();
+    ensure_store_members_table(&store).unwrap();
+    ensure_channel_acl_table(&store).unwrap();
+    ensure_elevations_table(&store).unwrap();
+    ensure_tool_grant_table(&store).unwrap();
+    for tbl in ["reaction_catalog", "task_dispatch_entries"] {
+        store
+            .backend()
+            .ensure_table_spec(&TableSpec {
+                name: tbl.into(),
+                primary_key: "id".into(),
+                columns: vec![ColSpec::new("id", ColType::Text)],
+                indexes: vec![],
+                versioned: false,
+            })
+            .unwrap();
+    }
+
+    let mut seed = vec![
+        CommitOp::PutNode {
+            id: Some("agent:worker-1".into()),
+            tags: vec!["actor".into(), "agent".into(), "role:worker".into()],
+            owner: STORE_PRINCIPAL.into(),
+            body: json!({}),
+        },
+        CommitOp::PutNode {
+            id: Some("agent:triage".into()),
+            tags: vec!["actor".into(), "agent".into(), "role:worker".into()],
+            owner: STORE_PRINCIPAL.into(),
+            body: json!({}),
+        },
+        CommitOp::PutNode {
+            id: Some("msg-req".into()),
+            tags: vec!["message".into()],
+            owner: "human:alice".into(),
+            body: json!({ "body": "please" }),
+        },
+        CommitOp::PutNode {
+            id: Some("secret-owner-only".into()),
+            tags: vec!["note".into(), "visibility:owner_only".into()],
+            owner: "human:alice".into(),
+            body: json!({ "v": 1 }),
+        },
+        CommitOp::PutNode {
+            id: Some(ELEVATIONS_POLICY_NODE_ID.into()),
+            tags: vec!["kind:policy".into()],
+            owner: "human:alice".into(),
+            body: json!({
+                "lead_roles": ["lead"],
+                "self_serve_groups": [],
+                "admin_approval_groups": ["kanban_writes"],
+                "require_two_person_elevation": false,
+            }),
+        },
+        CommitOp::PutNode {
+            id: Some(PROTECTED_ROOT_APPROVALS_NODE_ID.into()),
+            tags: vec!["kind:policy".into()],
+            owner: "human:alice".into(),
+            body: json!({ "schema_version": 1, "grants": [] }),
+        },
+    ];
+    for bare in ["alice", "carol"] {
+        let human = format!("human:{bare}");
+        let agent = format!("agent:{bare}--w1");
+        seed.push(CommitOp::PutNode {
+            id: Some(agent.clone()),
+            tags: vec!["actor".into(), "agent".into(), "role:worker".into()],
+            owner: human.clone(),
+            body: json!({}),
+        });
+        seed.push(CommitOp::PutEdge {
+            actor: human,
+            src: agent,
+            dst: Handle::Human(bare.into()),
+            kind: Some("owned_by".into()),
+        });
+    }
+    if populate_members {
+        for (p, role) in [
+            ("human:alice", StoreMemberRole::Owner),
+            ("human:carol", StoreMemberRole::Admin),
+            ("human:bob", StoreMemberRole::Member),
+            ("human:dave", StoreMemberRole::Guest),
+        ] {
+            let m = StoreMember::new(p, role, StoreMemberStatus::Active, now_ms);
+            seed.push(CommitOp::table_put(STORE_PRINCIPAL, &m, false).unwrap());
+        }
+    }
+    let pending = Elevation {
+        id: "el-cp-1".into(),
+        principal: "agent:worker-1".into(),
+        initiating_principal: "human:alice".into(),
+        power_group: "kanban_writes".into(),
+        scopes: json!(["ops"]),
+        reason: "triage".into(),
+        status: "pending".into(),
+        ttl_ms: 60_000,
+        requested_by: "agent:worker-1".into(),
+        approved_by: None,
+        dropped_by: None,
+        drop_reason: None,
+        request_message_id: Some("msg-req".into()),
+        target_host: None,
+        one_shot_action: None,
+        created_at: now_ms,
+        approved_at: None,
+        expires_at: None,
+        dropped_at: None,
+        consumed_at: None,
+    };
+    seed.push(CommitOp::table_put("agent:worker-1", &pending, false).unwrap());
+    let team_grant = ToolGrant {
+        id: "tg-team-existing".into(),
+        principal: "agent:triage".into(),
+        scope: "net:team.example.com".into(),
+        target: Some("team.example.com".into()),
+        effect: "deny".into(),
+        granted_by: "human:alice".into(),
+        reason: Some("team rule".into()),
+        expires_at: None,
+        one_shot: false,
+        revoked: false,
+        created_at: now_ms,
+    };
+    seed.push(CommitOp::table_put("human:alice", &team_grant, false).unwrap());
+    store.backend().commit(&[], &seed).unwrap();
+    seed_origin_and_task(&store, "msg-cp-origin", "human:alice", "task-cp-1");
+    (store, pending)
+}
+
+fn caller_priv_tool_grant_put(
+    id: &str,
+    principal: &str,
+    actor: &str,
+    now_ms: i64,
+) -> impromptu_store::CommitOp {
+    use impromptu_services::tool_access::ToolGrant;
+    let g = ToolGrant {
+        id: id.into(),
+        principal: principal.into(),
+        scope: "net:example.com".into(),
+        target: Some("example.com".into()),
+        effect: "allow".into(),
+        granted_by: actor.into(),
+        reason: Some("test".into()),
+        expires_at: Some(now_ms + 60_000),
+        one_shot: false,
+        revoked: false,
+        created_at: now_ms,
+    };
+    impromptu_store::CommitOp::table_put(actor, &g, false).unwrap()
+}
+
+fn caller_priv_admin_ops(
+    caller: &str,
+    bare: &str,
+    now_ms: i64,
+    include_store_members: bool,
+) -> Vec<(&'static str, impromptu_store::CommitOp)> {
+    use impromptu_services::{StoreMember, StoreMemberRole, StoreMemberStatus};
+    use impromptu_store::{CommitOp, SqlVal, OMITTED_ACTOR};
+
+    let own_agent = format!("agent:{bare}--w1");
+    let acl = ChannelAcl {
+        channel: "ops".into(),
+        read_roles: json!(["member"]),
+        write_roles: json!(["member"]),
+        allow_principals: json!([]),
+        deny_principals: json!([]),
+        owner_only_write: false,
+        updated_by: caller.into(),
+    };
+    let mut ops = Vec::new();
+    if include_store_members {
+        let frank = StoreMember::new(
+            "human:frank",
+            StoreMemberRole::Member,
+            StoreMemberStatus::Active,
+            now_ms,
+        );
+        let grace = StoreMember::new(
+            "human:grace",
+            StoreMemberRole::Guest,
+            StoreMemberStatus::Active,
+            now_ms,
+        );
+        ops.push(("store_members_member", CommitOp::table_put(caller, &frank, false).unwrap()));
+        ops.push(("store_members_guest", CommitOp::table_put(caller, &grace, false).unwrap()));
+    }
+    ops.extend([
+        (
+            "dispatch_pause_policy",
+            CommitOp::PutNode {
+                id: Some("policy:swarm.task_dispatch.pause".into()),
+                tags: vec!["kind:policy".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "paused": true }),
+            },
+        ),
+        ("channel_acls", CommitOp::table_put(caller, &acl, false).unwrap()),
+        (
+            "reaction_catalog",
+            CommitOp::TablePut {
+                table: "reaction_catalog".into(),
+                pk: SqlVal::Text("rx-1".into()),
+                values: BTreeMap::from([("id".into(), SqlVal::Text("rx-1".into()))]),
+                actor: caller.into(),
+                silent: false,
+            },
+        ),
+        (
+            "team_table",
+            CommitOp::TablePut {
+                table: "task_dispatch_entries".into(),
+                pk: SqlVal::Text("td-1".into()),
+                values: BTreeMap::from([("id".into(), SqlVal::Text("td-1".into()))]),
+                actor: caller.into(),
+                silent: false,
+            },
+        ),
+        (
+            "protected_roots_imp",
+            put_approvals_grants_op(json!([approval_grant_json(
+                "task-cp-1",
+                "msg-cp-origin",
+                &["imp"],
+                caller,
+            )])),
+        ),
+        (
+            "own_agent_role_put",
+            CommitOp::PutNode {
+                id: Some(own_agent.clone()),
+                tags: vec![
+                    "actor".into(),
+                    "agent".into(),
+                    "role:worker".into(),
+                    "role:reviewer".into(),
+                ],
+                owner: caller.into(),
+                body: json!({}),
+            },
+        ),
+        (
+            "own_agent_role_add",
+            CommitOp::AddTags {
+                id: own_agent.clone(),
+                tags: vec!["role:reviewer".into()],
+                actor: caller.into(),
+            },
+        ),
+        (
+            "own_agent_role_remove",
+            CommitOp::RemoveTags {
+                id: own_agent.clone(),
+                tags: vec!["role:worker".into()],
+                actor: caller.into(),
+            },
+        ),
+        (
+            "tool_grant_team_new",
+            caller_priv_tool_grant_put("tg-team-new", "agent:triage", caller, now_ms),
+        ),
+        (
+            "tool_grant_team_overwrite_with_self",
+            caller_priv_tool_grant_put("tg-team-existing", &own_agent, caller, now_ms),
+        ),
+    ]);
+    ops
+}
+
+fn caller_priv_approve_elev_op(
+    pending: &impromptu_services::Elevation,
+    approver: &str,
+    now_ms: i64,
+) -> impromptu_store::CommitOp {
+    let mut el = pending.clone();
+    el.status = "active".into();
+    el.approved_by = Some(approver.into());
+    el.approved_at = Some(now_ms);
+    el.expires_at = Some(now_ms + 60_000);
+    impromptu_store::CommitOp::table_put(approver, &el, false).unwrap()
+}
+
+fn caller_priv_static_tenancy() -> TenancyMode {
+    TenancyMode::multi_user(
+        ["human:alice"],
+        BTreeMap::from([
+            ("human:carol".into(), PrincipalRole::Admin),
+            ("human:bob".into(), PrincipalRole::Member),
+            ("human:dave".into(), PrincipalRole::Guest),
+        ]),
+    )
+}
+
+#[tokio::test]
+async fn rbac_caller_privilege_clamps_admin_and_gates_initiator() {
+    use impromptu_services::{Rbac, RbacConfig, StoreMember, StoreMemberRole, StoreMemberStatus};
+    use impromptu_store::policy::STORE_META_NODE_ID;
+    use impromptu_store::{CommitOp, OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL};
+
+    let now_ms = 1_700_000_000_000_i64;
+    let (store, pending) = build_caller_priv_fixture(now_ms, true);
+    let sf = Some(store.scoped_state_fn(STORE_PRINCIPAL));
+    let rbac = Rbac::new(RbacConfig::default());
+
+    let admin_ops = caller_priv_admin_ops("human:carol", "carol", now_ms, true);
+    let approve_op = caller_priv_approve_elev_op(&pending, "human:carol", now_ms);
+    let denied_metas = [
+        ("priv_none", json!({ "caller_privilege": "none" })),
+        (
+            "priv_none_req",
+            json!({
+                "caller_privilege": "none",
+                "provenance": "request",
+                "initiating_principal": "human:carol",
+            }),
+        ),
+        ("init_mismatch", json!({ "initiating_principal": "human:bob" })),
+        ("init_int", json!({ "initiating_principal": 42 })),
+        ("init_bool", json!({ "initiating_principal": true })),
+        ("init_arr", json!({ "initiating_principal": ["human:carol"] })),
+        ("init_obj", json!({ "initiating_principal": {} })),
+    ];
+
+    for (mlabel, meta) in &denied_metas {
+        for (olabel, op) in &admin_ops {
+            let err = rbac
+                .validate_commit_at("human:carol", std::slice::from_ref(op), meta, &sf, now_ms)
+                .await
+                .expect_err(&format!("admin {mlabel} {olabel} must be denied"));
+            assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{mlabel} {olabel}: {err}");
+        }
+        let err = rbac
+            .validate_commit_at(
+                "human:carol",
+                std::slice::from_ref(&approve_op),
+                meta,
+                &sf,
+                now_ms,
+            )
+            .await
+            .expect_err(&format!("admin {mlabel} elevation approval must be denied"));
+        assert!(
+            err.starts_with(PERMISSION_DENIED_PREFIX)
+                && err.contains("cannot approve elevation")
+                && !err.contains("cannot drop elevation"),
+            "{mlabel}: unexpected elevation error: {err}"
+        );
+    }
+
+    // Clamped Admin retains Member-level writes on own agent and own tool_grants.
+    let member_ops = [
+        (
+            "own_agent_non_role_add",
+            CommitOp::AddTags {
+                id: "agent:carol--w1".into(),
+                tags: vec!["label:fast".into()],
+                actor: "human:carol".into(),
+            },
+        ),
+        (
+            "own_agent_non_role_put",
+            CommitOp::PutNode {
+                id: Some("agent:carol--w1".into()),
+                tags: vec![
+                    "actor".into(),
+                    "agent".into(),
+                    "role:worker".into(),
+                    "label:fast".into(),
+                ],
+                owner: "human:carol".into(),
+                body: json!({}),
+            },
+        ),
+        (
+            "own_agent_tool_grant",
+            caller_priv_tool_grant_put("tg-carol-own", "agent:carol--w1", "human:carol", now_ms),
+        ),
+    ];
+    for (olabel, op) in &member_ops {
+        rbac.validate_commit_at(
+            "human:carol",
+            std::slice::from_ref(op),
+            &json!({ "caller_privilege": "none", "provenance": "request" }),
+            &sf,
+            now_ms,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("clamped admin member write {olabel} failed: {e}"));
+    }
+
+    // Unclamped Admin succeeds on all Admin writes; "owner" never widens Admin to Owner.
+    let allowed_metas = [
+        ("absent", json!({})),
+        ("null", json!({ "caller_privilege": null })),
+        ("admin", json!({ "caller_privilege": "admin" })),
+        ("admin_ws_upper", json!({ "caller_privilege": " ADMIN " })),
+        ("owner_non_widening", json!({ "caller_privilege": "owner" })),
+    ];
+    for (mlabel, meta) in &allowed_metas {
+        for (olabel, op) in &admin_ops {
+            rbac.validate_commit_at("human:carol", std::slice::from_ref(op), meta, &sf, now_ms)
+                .await
+                .unwrap_or_else(|e| panic!("unclamped admin {mlabel} {olabel} failed: {e}"));
+        }
+        rbac.validate_commit_at(
+            "human:carol",
+            std::slice::from_ref(&approve_op),
+            meta,
+            &sf,
+            now_ms,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("unclamped admin {mlabel} approve failed: {e}"));
+    }
+
+    let promote_admin = StoreMember::new(
+        "human:bob",
+        StoreMemberRole::Admin,
+        StoreMemberStatus::Active,
+        now_ms,
+    );
+    let owner_only_ops = [
+        (
+            "policy_rbac",
+            CommitOp::PutNode {
+                id: Some("policy:rbac".into()),
+                tags: vec!["kind:policy".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({}),
+            },
+        ),
+        (
+            "store_meta",
+            CommitOp::PatchNode {
+                id: STORE_META_NODE_ID.into(),
+                patch: json!({ "note": "x" }),
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+        (
+            "promote_admin",
+            CommitOp::table_put("human:carol", &promote_admin, false).unwrap(),
+        ),
+        (
+            "protected_roots_core",
+            put_approvals_grants_op(json!([approval_grant_json(
+                "task-cp-1",
+                "msg-cp-origin",
+                &["core"],
+                "human:carol",
+            )])),
+        ),
+    ];
+    for (olabel, op) in &owner_only_ops {
+        let err = rbac
+            .validate_commit_at(
+                "human:carol",
+                std::slice::from_ref(op),
+                &json!({ "caller_privilege": "owner", "provenance": "directive" }),
+                &sf,
+                now_ms,
+            )
+            .await
+            .expect_err(&format!("admin with owner cap must not perform {olabel}"));
+        assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{olabel}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn rbac_caller_privilege_clamps_owner_and_dual_listed_owner() {
+    use impromptu_services::{Rbac, RbacConfig};
+    use impromptu_store::policy::STORE_META_NODE_ID;
+    use impromptu_store::{
+        CommitOp, Precondition, OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL,
+    };
+
+    let now_ms = 1_700_000_000_000_i64;
+    let (store, pending) = build_caller_priv_fixture(now_ms, true);
+    let sf = Some(store.scoped_state_fn(STORE_PRINCIPAL));
+    let rbac = Rbac::new(RbacConfig::default());
+
+    let admin_ops = caller_priv_admin_ops("human:alice", "alice", now_ms, true);
+    let approve_op = caller_priv_approve_elev_op(&pending, "human:alice", now_ms);
+    let owner_ops = [
+        (
+            "policy_custom",
+            CommitOp::PutNode {
+                id: Some("policy:custom".into()),
+                tags: vec!["kind:policy".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "v": 1 }),
+            },
+        ),
+        (
+            "store_meta",
+            CommitOp::PatchNode {
+                id: STORE_META_NODE_ID.into(),
+                patch: json!({ "note": "owner" }),
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+        (
+            "owner_only_node",
+            CommitOp::PutNode {
+                id: Some("secret-owner-only".into()),
+                tags: vec!["note".into(), "visibility:owner_only".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "v": 2 }),
+            },
+        ),
+    ];
+    let note_op = CommitOp::PutNode {
+        id: Some("note-alice-1".into()),
+        tags: vec!["note".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "ok": true }),
+    };
+    let own_tg_op =
+        caller_priv_tool_grant_put("tg-alice-own", "agent:alice--w1", "human:alice", now_ms);
+    let secret_pre = [Precondition::NodeVersion {
+        id: "secret-owner-only".into(),
+        expected: 1,
+    }];
+
+    let clamped_metas = [
+        ("none_omitted", json!({ "caller_privilege": "none" })),
+        ("none_dir", json!({ "caller_privilege": "none", "provenance": "directive" })),
+        ("admin_omitted", json!({ "caller_privilege": "admin" })),
+        ("admin_dir", json!({ "caller_privilege": "admin", "provenance": "directive" })),
+    ];
+    for (mlabel, meta) in &clamped_metas {
+        for (olabel, op) in owner_ops.iter().chain(admin_ops.iter()) {
+            let err = rbac
+                .validate_commit_at("human:alice", std::slice::from_ref(op), meta, &sf, now_ms)
+                .await
+                .expect_err(&format!("owner {mlabel} {olabel} must be denied"));
+            assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{mlabel} {olabel}: {err}");
+        }
+        let err = rbac
+            .validate_commit_at(
+                "human:alice",
+                std::slice::from_ref(&approve_op),
+                meta,
+                &sf,
+                now_ms,
+            )
+            .await
+            .expect_err(&format!("owner {mlabel} approve must be denied"));
+        assert!(
+            err.starts_with(PERMISSION_DENIED_PREFIX)
+                && err.contains("cannot approve elevation")
+                && !err.contains("cannot drop elevation"),
+            "{mlabel}: {err}"
+        );
+        let probe_err = rbac
+            .validate_commit_with_preconditions(
+                "human:alice",
+                &secret_pre,
+                std::slice::from_ref(&note_op),
+                meta,
+                &sf,
+            )
+            .await
+            .expect_err(&format!("owner {mlabel} owner_only precondition probe must fail"));
+        assert!(probe_err.starts_with(PERMISSION_DENIED_PREFIX), "{mlabel}: {probe_err}");
+
+        // Drops to Member, not Guest.
+        for (olabel, op) in [("note", &note_op), ("own_tool_grant", &own_tg_op)] {
+            rbac.validate_commit_at("human:alice", std::slice::from_ref(op), meta, &sf, now_ms)
+                .await
+                .unwrap_or_else(|e| panic!("clamped owner {mlabel} {olabel} failed: {e}"));
+        }
+    }
+
+    // Unclamped Owner retains Owner authority.
+    let owner_ok_metas = [
+        ("absent", json!({})),
+        ("null", json!({ "caller_privilege": null })),
+        (
+            "owner_dir",
+            json!({
+                "caller_privilege": "owner",
+                "provenance": "directive",
+                "initiating_principal": "human:alice",
+            }),
+        ),
+        ("owner_ws_upper", json!({ "caller_privilege": " OWNER " })),
+    ];
+    for (mlabel, meta) in &owner_ok_metas {
+        for (olabel, op) in owner_ops.iter().chain(admin_ops.iter()) {
+            rbac.validate_commit_at("human:alice", std::slice::from_ref(op), meta, &sf, now_ms)
+                .await
+                .unwrap_or_else(|e| panic!("unclamped owner {mlabel} {olabel} failed: {e}"));
+        }
+        rbac.validate_commit_with_preconditions(
+            "human:alice",
+            &secret_pre,
+            std::slice::from_ref(&note_op),
+            meta,
+            &sf,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("unclamped owner {mlabel} probe failed: {e}"));
+    }
+
+    // Static MultiUser dual-listing owners: ["human:alice"] and members: {"alice": Admin}
+    // must not fall back to Admin when is_owner is demoted.
+    let (dual_store, dual_pending) = build_caller_priv_fixture(now_ms, false);
+    let dual_sf = Some(dual_store.scoped_state_fn(STORE_PRINCIPAL));
+    let dual_rbac = Rbac::new(RbacConfig {
+        enabled: true,
+        tenancy: Some(TenancyMode::multi_user(
+            ["human:alice"],
+            BTreeMap::from([("alice".into(), PrincipalRole::Admin)]),
+        )),
+        ..RbacConfig::default()
+    });
+    let dual_admin_ops = caller_priv_admin_ops("human:alice", "alice", now_ms, false);
+    let dual_approve = caller_priv_approve_elev_op(&dual_pending, "human:alice", now_ms);
+    for (mlabel, meta) in [
+        ("request", json!({ "provenance": "request" })),
+        ("priv_admin", json!({ "caller_privilege": "admin" })),
+        ("priv_admin_dir", json!({ "caller_privilege": "admin", "provenance": "directive" })),
+        ("priv_none", json!({ "caller_privilege": "none" })),
+        ("priv_none_dir", json!({ "caller_privilege": "none", "provenance": "directive" })),
+    ] {
+        for (olabel, op) in &dual_admin_ops {
+            let err = dual_rbac
+                .validate_commit_at("human:alice", std::slice::from_ref(op), &meta, &dual_sf, now_ms)
+                .await
+                .expect_err(&format!("dual-listed owner {mlabel} {olabel} must be denied"));
+            assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{mlabel} {olabel}: {err}");
+        }
+        let err = dual_rbac
+            .validate_commit_at(
+                "human:alice",
+                std::slice::from_ref(&dual_approve),
+                &meta,
+                &dual_sf,
+                now_ms,
+            )
+            .await
+            .expect_err(&format!("dual-listed owner {mlabel} approve must be denied"));
+        assert!(
+            err.starts_with(PERMISSION_DENIED_PREFIX)
+                && err.contains("cannot approve elevation")
+                && !err.contains("cannot drop elevation"),
+            "dual {mlabel}: {err}"
+        );
+        dual_rbac
+            .validate_commit_at("human:alice", std::slice::from_ref(&note_op), &meta, &dual_sf, now_ms)
+            .await
+            .unwrap_or_else(|e| panic!("dual-listed owner {mlabel} note failed: {e}"));
+        dual_rbac
+            .validate_commit_at(
+                "human:alice",
+                std::slice::from_ref(&own_tg_op),
+                &meta,
+                &dual_sf,
+                now_ms,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("dual-listed owner {mlabel} own tool_grant failed: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn rbac_caller_privilege_malformed_fails_closed_and_never_widens() {
+    use impromptu_services::{Rbac, RbacConfig};
+    use impromptu_store::{CommitOp, OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL};
+
+    let now_ms = 1_700_000_000_000_i64;
+    let (store, _) = build_caller_priv_fixture(now_ms, true);
+    let sf = Some(store.scoped_state_fn(STORE_PRINCIPAL));
+    let rbac = Rbac::new(RbacConfig::default());
+
+    let pause_op = CommitOp::PutNode {
+        id: Some("policy:swarm.task_dispatch.pause".into()),
+        tags: vec!["kind:policy".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "paused": true }),
+    };
+    let owner_policy_op = CommitOp::PutNode {
+        id: Some("policy:custom".into()),
+        tags: vec!["kind:policy".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "v": 1 }),
+    };
+    let note_op = CommitOp::PutNode {
+        id: Some("note-malformed".into()),
+        tags: vec!["note".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "ok": true }),
+    };
+
+    let malformed = [
+        json!(""),
+        json!("bogus"),
+        json!("member"),
+        json!(123),
+        json!(true),
+        json!([]),
+        json!({}),
+    ];
+    for bad in &malformed {
+        let meta = json!({ "caller_privilege": bad });
+        for caller in ["human:alice", "human:carol"] {
+            for (olabel, op) in [("pause", &pause_op), ("owner_policy", &owner_policy_op)] {
+                let err = rbac
+                    .validate_commit_at(caller, std::slice::from_ref(op), &meta, &sf, now_ms)
+                    .await
+                    .expect_err(&format!("{caller} {olabel} with {bad} must fail closed"));
+                assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{caller} {bad}: {err}");
+            }
+            rbac.validate_commit_at(caller, std::slice::from_ref(&note_op), &meta, &sf, now_ms)
+                .await
+                .unwrap_or_else(|e| panic!("{caller} note with {bad} should stay Member: {e}"));
+        }
+    }
+
+    for caller in ["human:bob", "human:dave", "agent:worker-1"] {
+        for priv_str in ["owner", "admin"] {
+            let meta = json!({ "caller_privilege": priv_str });
+            for (olabel, op) in [("pause", &pause_op), ("owner_policy", &owner_policy_op)] {
+                let err = rbac
+                    .validate_commit_at(caller, std::slice::from_ref(op), &meta, &sf, now_ms)
+                    .await
+                    .expect_err(&format!("{caller} {olabel} must not widen with {priv_str}"));
+                assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{caller} {priv_str}: {err}");
+            }
+        }
+    }
+    // Listed Guest also remains barred from ordinary Member notes even with "owner"/"admin".
+    for priv_str in ["owner", "admin"] {
+        let err = rbac
+            .validate_commit_at(
+                "human:dave",
+                std::slice::from_ref(&note_op),
+                &json!({ "caller_privilege": priv_str }),
+                &sf,
+                now_ms,
+            )
+            .await
+            .expect_err(&format!("guest note must not widen with {priv_str}"));
+        assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "guest {priv_str}: {err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rbac_caller_privilege_store_hooks_and_oop_parity() {
+    use impromptu_core::plugin::{
+        EventParams, HelloParams, HelloReply, HostContext, StateGetParams, StateGetResult,
+        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+        METHOD_STATE_GET,
+    };
+    use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
+    use impromptu_core::state::EVENT_STORE_COMMIT_BEFORE;
+    use impromptu_core::Plugin;
+    use impromptu_services::rbac::{build_rbac_oop_plugin, RBAC_PRIORITY};
+    use impromptu_services::{Rbac, RbacConfig};
+    use impromptu_store::{
+        Caller, CommitAuthResolver, CommitError, CommitMeta, CommitOp, CommitPrivilege,
+        CommitProvenance, OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL,
+    };
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let now_ms = 1_700_000_000_000_i64;
+    let alice = Caller::human("alice").unwrap();
+    let carol = Caller::human("carol").unwrap();
+    let pause_op = |paused: bool| CommitOp::PutNode {
+        id: Some("policy:swarm.task_dispatch.pause".into()),
+        tags: vec!["kind:policy".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "paused": paused }),
+    };
+    let owner_policy_op = |v: i64| CommitOp::PutNode {
+        id: Some("policy:custom".into()),
+        tags: vec!["kind:policy".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "v": v }),
+    };
+    let assert_rbac_denied = |res: Result<_, CommitError>, label: &str| match res {
+        Err(CommitError::Vetoed { reason, .. } | CommitError::PermissionDenied(reason)) => {
+            assert!(
+                reason.starts_with(PERMISSION_DENIED_PREFIX) && reason.contains("rbac:"),
+                "{label}: expected rbac permission-denied veto, got: {reason}"
+            );
+        }
+        other => panic!("{label}: expected rbac veto, got: {other:?}"),
+    };
+
+    // 1. In-proc Rbac::register on populated store_members and static MultiUser stores.
+    for (mode, populate, tenancy) in [
+        ("populated", true, None),
+        ("static", false, Some(caller_priv_static_tenancy())),
+    ] {
+        let (store, _) = build_caller_priv_fixture(now_ms, populate);
+        let store = store.ensure_hooks(format!("mem-cp-{mode}")).unwrap();
+        let rbac = Rbac::new(RbacConfig { enabled: true, tenancy, ..RbacConfig::default() });
+        store.mutate_hook_context(|hctx| rbac.register(hctx)).unwrap();
+
+        let clamp_none = CommitMeta {
+            caller_privilege: Some(CommitPrivilege::None),
+            ..Default::default()
+        };
+        let clamp_admin = CommitMeta {
+            caller_privilege: Some(CommitPrivilege::Admin),
+            ..Default::default()
+        };
+        assert_rbac_denied(
+            store
+                .commit_async_with_meta(&carol, &[], &[pause_op(true)], clamp_none.clone())
+                .await,
+            &format!("{mode} carol pause none"),
+        );
+        assert_rbac_denied(
+            store
+                .commit_async_with_meta(&alice, &[], &[pause_op(true)], clamp_none.clone())
+                .await,
+            &format!("{mode} alice pause none"),
+        );
+        assert_rbac_denied(
+            store
+                .commit_async_with_meta(&alice, &[], &[owner_policy_op(1)], clamp_none)
+                .await,
+            &format!("{mode} alice owner_policy none"),
+        );
+        assert_rbac_denied(
+            store
+                .commit_async_with_meta(&alice, &[], &[pause_op(true)], clamp_admin.clone())
+                .await,
+            &format!("{mode} alice pause admin"),
+        );
+        store
+            .commit_async_with_meta(&carol, &[], &[pause_op(true)], clamp_admin)
+            .await
+            .unwrap_or_else(|e| panic!("{mode} carol pause admin failed: {e:?}"));
+        store
+            .commit_async_with_meta(&alice, &[], &[owner_policy_op(2)], CommitMeta::default())
+            .await
+            .unwrap_or_else(|e| panic!("{mode} alice owner_policy unclamped failed: {e:?}"));
+    }
+
+    // 2. Resolver-less static MultiUser Admin with empty store_members.
+    let (no_res_store, _) = build_caller_priv_fixture(now_ms, false);
+    let no_res_store = no_res_store.ensure_hooks("mem-cp-no-resolver").unwrap();
+    let static_rbac = Rbac::new(RbacConfig {
+        enabled: true,
+        tenancy: Some(caller_priv_static_tenancy()),
+        ..RbacConfig::default()
+    });
+    no_res_store
+        .mutate_hook_context(|hctx| {
+            static_rbac.register(hctx)?;
+            assert!(
+                hctx.extensions.remove::<CommitAuthResolver>().is_some(),
+                "Rbac::register must install CommitAuthResolver before removal"
+            );
+            Ok(())
+        })
+        .unwrap();
+    no_res_store
+        .commit_async_with_meta(
+            &carol,
+            &[],
+            &[pause_op(true)],
+            CommitMeta {
+                provenance: Some(CommitProvenance::Request),
+                caller_privilege: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("resolver-less static Admin with Request + None must succeed");
+    assert_rbac_denied(
+        no_res_store
+            .commit_async_with_meta(
+                &carol,
+                &[],
+                &[pause_op(false)],
+                CommitMeta {
+                    provenance: Some(CommitProvenance::Request),
+                    caller_privilege: Some(CommitPrivilege::None),
+                    ..Default::default()
+                },
+            )
+            .await,
+        "resolver-less static Admin with Request + Some(None)",
+    );
+
+    // 3. build_rbac_oop_plugin receiving StoreHooks payload["meta"] (no resolver, empty
+    //    store_members, so caller_privilege-only CommitMeta carries no provenance or initiator).
+    let (oop_store, _) = build_caller_priv_fixture(now_ms, false);
+    let oop_store = oop_store.ensure_hooks("mem-cp-oop").unwrap();
+    let (cw, sr) = tokio::io::duplex(64 * 1024);
+    let (sw, cr) = tokio::io::duplex(64 * 1024);
+    let srv = tokio::spawn(build_rbac_oop_plugin().serve_io(sr, sw));
+    let host_sf = oop_store.scoped_state_fn(STORE_PRINCIPAL);
+    let mut reg = RpcRegistry::new();
+    reg.register_rpc(METHOD_STATE_GET, move |params: StateGetParams| {
+        let sf = Arc::clone(&host_sf);
+        async move {
+            let value = sf(params.key)
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+            Ok(StateGetResult { value })
+        }
+    })
+    .unwrap();
+    let peer = RpcPeer::spawn(tokio::io::BufReader::new(cr), cw, reg);
+    let timeout = Some(Duration::from_secs(5));
+    let hello = HelloParams {
+        rpc_version: CORE_PLUGIN_RPC_VERSION,
+        agent_id: "store".into(),
+        host: HostContext {
+            principal: Some(STORE_PRINCIPAL.into()),
+            ..Default::default()
+        },
+        config: serde_json::to_value(RbacConfig {
+            enabled: true,
+            tenancy: Some(caller_priv_static_tenancy()),
+            ..RbacConfig::default()
+        })
+        .unwrap(),
+        ..Default::default()
+    };
+    let reply_val = peer
+        .call(METHOD_PLUGIN_HELLO, serde_json::to_value(hello).unwrap(), timeout, None)
+        .await
+        .expect("oop rbac hello");
+    let reply: HelloReply = serde_json::from_value(reply_val).unwrap();
+    assert!(reply.events.iter().any(|e| e.pattern == EVENT_STORE_COMMIT_BEFORE));
+
+    // Forward strictly inp.event.payload (never inp.event.meta) from StoreHooks to OOP Rbac.
+    let seen_meta: Arc<Mutex<Vec<Option<serde_json::Value>>>> = Arc::new(Mutex::new(Vec::new()));
+    let peer_hook = peer.clone();
+    let seen_hook = Arc::clone(&seen_meta);
+    oop_store
+        .mutate_hook_context(|hctx| {
+            hctx.extensions.remove::<CommitAuthResolver>();
+            hctx.func(
+                Func::on("oop_rbac_bridge", [EVENT_STORE_COMMIT_BEFORE], move |inp, _state| {
+                    let peer = peer_hook.clone();
+                    let seen = Arc::clone(&seen_hook);
+                    async move {
+                        seen.lock().unwrap().push(inp.event.payload.get("meta").cloned());
+                        let params = EventParams {
+                            kind: EVENT_STORE_COMMIT_BEFORE.into(),
+                            payload: inp.event.payload,
+                            ..Default::default()
+                        };
+                        peer.call(
+                            METHOD_EVENT_HANDLE,
+                            serde_json::to_value(params).unwrap(),
+                            Some(Duration::from_secs(5)),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| e.message)?;
+                        Ok(Output::default())
+                    }
+                })
+                .with_priority(RBAC_PRIORITY),
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    for (label, caller, op, cap) in [
+        ("oop carol pause none", &carol, pause_op(true), CommitPrivilege::None),
+        ("oop alice pause none", &alice, pause_op(true), CommitPrivilege::None),
+        ("oop alice owner_policy none", &alice, owner_policy_op(1), CommitPrivilege::None),
+        ("oop alice pause admin", &alice, pause_op(true), CommitPrivilege::Admin),
+    ] {
+        seen_meta.lock().unwrap().clear();
+        let res = oop_store
+            .commit_async_with_meta(
+                caller,
+                &[],
+                &[op],
+                CommitMeta {
+                    caller_privilege: Some(cap),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let captured = seen_meta.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1, "{label}: expected one forwarded payload");
+        let meta_obj = captured[0].as_ref().expect("StoreHooks must attach payload.meta");
+        assert_eq!(meta_obj.get("caller_privilege"), Some(&json!(cap.as_str())));
+        assert!(meta_obj.get("provenance").is_none(), "{label}: {meta_obj}");
+        assert!(meta_obj.get("initiating_principal").is_none(), "{label}: {meta_obj}");
+        assert_rbac_denied(res, label);
+    }
+
+    oop_store
+        .commit_async_with_meta(&carol, &[], &[pause_op(true)], CommitMeta::default())
+        .await
+        .expect("oop unclamped static Admin succeeds");
+    oop_store
+        .commit_async_with_meta(&alice, &[], &[owner_policy_op(2)], CommitMeta::default())
+        .await
+        .expect("oop unclamped static Owner succeeds");
+
+    // Direct OOP event/handle call also rejects caller_privilege: "none" with Forbidden.
+    let direct_err = peer
+        .call(
+            METHOD_EVENT_HANDLE,
+            serde_json::to_value(EventParams {
+                kind: EVENT_STORE_COMMIT_BEFORE.into(),
+                payload: json!({
+                    "caller": "human:carol",
+                    "ops": [pause_op(false)],
+                    "meta": { "caller_privilege": "none" },
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+            timeout,
+            None,
+        )
+        .await
+        .expect_err("direct OOP carol caller_privilege=none must fail");
+    assert_eq!(direct_err.code, RpcErrorCode::Forbidden.code());
+    assert!(direct_err.message.contains("rbac:"), "{}", direct_err.message);
+
+    peer.notify(METHOD_PLUGIN_SHUTDOWN, json!({ "reason": "done" }))
+        .await
+        .expect("oop rbac shutdown");
+    oop_store
+        .mutate_hook_context(|hctx| {
+            hctx.funcs.retain(|f| f.name != "oop_rbac_bridge");
+            Ok(())
+        })
+        .unwrap();
+    drop(peer);
+    let _ = tokio::time::timeout(Duration::from_secs(5), srv).await;
+}
+
+#[tokio::test]
+async fn rbac_caller_privilege_preserves_single_user_and_system_store_parity() {
+    use impromptu_services::{Rbac, RbacConfig, StoreMember, StoreMemberRole, StoreMemberStatus};
+    use impromptu_store::policy::STORE_META_NODE_ID;
+    use impromptu_store::{CommitOp, OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL};
+
+    let owner_policy_op = CommitOp::PutNode {
+        id: Some("policy:custom".into()),
+        tags: vec!["kind:policy".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "v": 1 }),
+    };
+    let store_meta_op = CommitOp::PatchNode {
+        id: STORE_META_NODE_ID.into(),
+        patch: json!({ "profile": "personal" }),
+        actor: OMITTED_ACTOR.into(),
+    };
+
+    for (label, tenancy) in [
+        ("tenancy_none", None),
+        ("single_user", Some(TenancyMode::single_user("human:owner"))),
+    ] {
+        let rbac = Rbac::new(RbacConfig { enabled: true, tenancy, ..RbacConfig::default() });
+        for cp in ["none", "admin", "bogus"] {
+            let meta = json!({
+                "caller_privilege": cp,
+                "initiating_principal": "human:owner",
+            });
+            for (olabel, op) in [("policy", &owner_policy_op), ("store_meta", &store_meta_op)] {
+                rbac.validate_commit("human:owner", std::slice::from_ref(op), &meta, &None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label} {cp} {olabel} must stay owner: {e}"));
+            }
+        }
+        for (mlabel, meta) in [
+            ("request", json!({ "provenance": "request" })),
+            ("request_owner_cap", json!({ "provenance": "request", "caller_privilege": "owner" })),
+            ("init_mismatch", json!({ "initiating_principal": "human:bob" })),
+            ("init_non_string", json!({ "initiating_principal": 7 })),
+        ] {
+            let err = rbac
+                .validate_commit("human:owner", std::slice::from_ref(&owner_policy_op), &meta, &None)
+                .await
+                .expect_err(&format!("{label} {mlabel} must still demote human:owner"));
+            assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{label} {mlabel}: {err}");
+        }
+    }
+
+    // system and store callers remain unchanged on MultiUser regardless of caller_privilege.
+    let now_ms = 1_700_000_000_000_i64;
+    let (store, _) = build_caller_priv_fixture(now_ms, true);
+    let sf = Some(store.scoped_state_fn(STORE_PRINCIPAL));
+    let mu_rbac = Rbac::new(RbacConfig::default());
+    let add_owner = StoreMember::new(
+        "human:dana",
+        StoreMemberRole::Owner,
+        StoreMemberStatus::Active,
+        now_ms,
+    );
+    let approvals_op = put_approvals_grants_op(json!([]));
+    for sys in ["system", STORE_PRINCIPAL] {
+        let member_op = CommitOp::table_put(sys, &add_owner, false).unwrap();
+        for cp in [json!("none"), json!("admin"), json!("bogus"), json!(123)] {
+            let meta = json!({ "caller_privilege": cp });
+            for (olabel, op) in [
+                ("policy", &owner_policy_op),
+                ("store_meta", &store_meta_op),
+                ("store_members", &member_op),
+            ] {
+                mu_rbac
+                    .validate_commit(sys, std::slice::from_ref(op), &meta, &sf)
+                    .await
+                    .unwrap_or_else(|e| panic!("{sys} {cp} {olabel} failed: {e}"));
+            }
+            let err = mu_rbac
+                .validate_commit(sys, std::slice::from_ref(&approvals_op), &meta, &sf)
+                .await
+                .expect_err(&format!("{sys} {cp} must still be denied protected_roots"));
+            assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{sys} {cp}: {err}");
+        }
+    }
+}

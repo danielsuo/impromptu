@@ -1592,6 +1592,7 @@ pub(super) async fn check_elevation_table_put(
                     tenancy: ctx.tenancy,
                     fallback: &rbac_cfg.elevation_approval_policy,
                     caller,
+                    is_human_admin: ctx.is_human_admin,
                     pk_str,
                     prev: &prev,
                     values,

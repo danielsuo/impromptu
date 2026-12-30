@@ -28,8 +28,9 @@ use commit_checks::{
 };
 use elev_match::{elevs_grant_group, elevs_grant_kind};
 use impromptu_core::state::{
-    is_multi_user_state, owned_agent_namespace_owner, StoreBackend, StoreBackendExt,
-    StoreRecord, TableQuery, VersionedRow, EVENT_STORE_COMMIT_BEFORE, PERMISSION_DENIED_PREFIX,
+    is_multi_user_state, owned_agent_namespace_owner, CommitPrivilege, StoreBackend,
+    StoreBackendExt, StoreRecord, TableQuery, VersionedRow, EVENT_STORE_COMMIT_BEFORE,
+    PERMISSION_DENIED_PREFIX,
 };
 use impromptu_core::store_table;
 use serde::{Deserialize, Serialize};
@@ -1204,13 +1205,22 @@ impl Rbac {
             return Err(rbac_deny("untrusted_data provenance cannot perform store writes"));
         }
         let initiator_matches_caller = members::meta_initiator_matches_caller(meta, caller);
+        let priv_cap = match meta.get("caller_privilege") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => {
+                Some(CommitPrivilege::parse(s).unwrap_or(CommitPrivilege::None))
+            }
+            Some(_) => Some(CommitPrivilege::None),
+        };
         let is_owner = raw_owner
             && eff_prov != Some(impromptu_core::state::CommitProvenance::Request)
-            && initiator_matches_caller;
+            && initiator_matches_caller
+            && (!is_multi_user || priv_cap.is_none_or(|cp| cp == CommitPrivilege::Owner));
         let is_human_admin = is_human
-            && !is_owner
+            && !raw_owner
             && eff_tenancy.as_ref().is_some_and(|t| crate::elevations::tenancy_has_human_admin(t, caller))
-            && initiator_matches_caller;
+            && initiator_matches_caller
+            && (!is_multi_user || priv_cap.is_none_or(|cp| cp >= CommitPrivilege::Admin));
         let mem_actor = if is_owner {
             members::MemberMutationActor::Owner
         } else if is_human_admin {
@@ -1356,7 +1366,7 @@ impl Rbac {
                 {
                     if is_self_owned_agent_human(tenancy, caller, id_str) {
                         check_self_owned_agent_tags(
-                            tenancy, caller, id_str, tags, &existing_tags,
+                            is_human_admin, caller, id_str, tags, &existing_tags,
                         )
                         .map_err(|e| rbac_deny(&e))?;
                     } else {
@@ -1553,7 +1563,7 @@ impl Rbac {
                         } else {
                             (&[][..], tags.as_slice())
                         };
-                        check_self_owned_agent_tags(tenancy, caller, id_str, next, prev)
+                        check_self_owned_agent_tags(is_human_admin, caller, id_str, next, prev)
                             .map_err(|e| rbac_deny(&e))?;
                     } else {
                         let only_runtime_presence = id_str == caller
@@ -1644,6 +1654,7 @@ impl Rbac {
                             tenancy,
                             caller,
                             is_owner: false,
+                            is_human_admin,
                             state,
                             prior_ops: &ctx.ops[..op_idx],
                             ops: ctx.ops,
