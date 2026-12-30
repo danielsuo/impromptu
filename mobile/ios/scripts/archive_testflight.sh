@@ -387,11 +387,12 @@ if [[ -s "${REPO_ROOT}/mobile/bundle/demo.sqlite" && -s "${REPO_ROOT}/mobile/bun
 fi
 
 # Shared App Store Connect API helper (ES256 JWT signed via openssl, zero pip deps).
-# Used to pre-register embedded extension child Bundle IDs and, on ephemeral GitHub
-# Actions runners (GITHUB_ACTIONS=true), to snapshot existing Development certificates,
-# sweep stale 'Created via API' DEVELOPMENT/IOS_DEVELOPMENT certificates before
-# archiving, and revoke strictly the newly-minted local 'Apple Development: Created
-# via API' certificate(s) on EXIT.
+# Used to pre-register host and embedded extension Bundle IDs, idempotently enable
+# APP_GROUPS and inspect provisioning profiles for App-Group-entitled targets, and,
+# on ephemeral GitHub Actions runners (GITHUB_ACTIONS=true), to snapshot existing
+# Development certificates, sweep stale 'Created via API' DEVELOPMENT/IOS_DEVELOPMENT
+# certificates before archiving, and revoke strictly the newly-minted local
+# 'Apple Development: Created via API' certificate(s) on EXIT.
 # Zero secrets or tokens touch argv or logs.
 asc_api_ready() {
   [[ -n "${KEY_ID:-}" && -n "${ISSUER_ID:-}" && -s "${KEY_FILE:-}" ]] || return 1
@@ -409,16 +410,22 @@ run_asc_helper() {
   local mode="$1"
   shift
   python3 - "${mode}" "${KEY_FILE}" "${KEY_ID}" "${ISSUER_ID}" ${1+"$@"} <<'PY'
-import base64, json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, binascii, json, os, pathlib, plistlib, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 mode, key_file, key_id, issuer_id = sys.argv[1:5]
 mode_args = sys.argv[5:]
 API_HOST = "api.appstoreconnect.apple.com"
 API_BASE = f"https://{API_HOST}/v1"
+PORTAL_BUNDLE_ID_EDIT_URL = "https://developer.apple.com/account/resources/identifiers/bundleId/edit"
+PORTAL_BUNDLE_ID_LIST_URL = "https://developer.apple.com/account/resources/identifiers/list/bundleId"
+APP_GROUPS_CAPABILITY = "APP_GROUPS"
+APP_GROUPS_ENTITLEMENT = "com.apple.security.application-groups"
+PROFILES_QUERY = "fields%5Bprofiles%5D=name,profileState,profileType,profileContent&limit=200"
+IOS_PROFILE_TYPES = frozenset({"IOS_APP_DEVELOPMENT", "IOS_APP_STORE"})
 DEV_CERTS_PATH = "/certificates?filter%5BcertificateType%5D=DEVELOPMENT,IOS_DEVELOPMENT&limit=200"
 ALLOWED_DEV_CERT_TYPES = frozenset({"DEVELOPMENT", "IOS_DEVELOPMENT"})
 MAX_CERT_PAGES = 20
-CERT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+ASC_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 HEX_RE = re.compile(r"^[0-9a-f]+$")
 PEM_CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----")
 SUBJECT_CN_SLASH_RE = re.compile(r"/CN\s*=\s*([^/]+)")
@@ -530,25 +537,213 @@ def err_summary(doc):
     return "; ".join(parts) or "no error detail"
 
 
-def cmd_ensure_bundle_id(ext_bundle_id, ext_name, ext_label, cap_hint):
+def extract_profile_app_groups(raw_b64):
+    """Extract com.apple.security.application-groups from a base64 CMS-wrapped .mobileprovision."""
+    if not isinstance(raw_b64, str):
+        return None
+    compact = "".join(raw_b64.split())
+    if not compact:
+        return None
+    try:
+        der = base64.b64decode(compact.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        return None
+    start = der.find(b"<?xml")
+    if start < 0:
+        start = der.find(b"<plist")
+    if start < 0:
+        return None
+    end = der.find(b"</plist>", start)
+    if end < 0:
+        return None
+    try:
+        doc = plistlib.loads(der[start : end + len(b"</plist>")], fmt=plistlib.FMT_XML)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    ents = doc.get("Entitlements")
+    if not isinstance(ents, dict):
+        return None
+    groups = ents.get(APP_GROUPS_ENTITLEMENT)
+    if groups is None:
+        return []
+    if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
+        return None
+    return groups
+
+
+def print_app_group_portal_note(resource_id, app_group_id, reason):
+    if resource_id and ASC_ID_RE.fullmatch(resource_id):
+        url = f"{PORTAL_BUNDLE_ID_EDIT_URL}/{urllib.parse.quote(resource_id, safe='')}"
+    else:
+        url = PORTAL_BUNDLE_ID_LIST_URL
+    print(
+        f"[testflight] note: {reason}. "
+        "Apple's App Store Connect REST API cannot attach an App Group container identifier with an API key; "
+        f"if provisioning fails, open {url} "
+        f"(App Groups -> Configure -> check '{app_group_id}' -> Continue -> Save -> Confirm)."
+    )
+
+
+def lookup_app_groups_capability(token, quoted_id):
+    status, doc = asc_call(token, "GET", f"/bundleIds/{quoted_id}/bundleIdCapabilities?limit=200")
+    if status != 200 or not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
+        return False, "", status, doc
+    for item in doc["data"]:
+        if not isinstance(item, dict):
+            continue
+        attrs = item.get("attributes")
+        if isinstance(attrs, dict) and attrs.get("capabilityType") == APP_GROUPS_CAPABILITY:
+            return True, sanitize_log_field(item.get("id"), "enabled"), 200, doc
+    return True, "", 200, doc
+
+
+def ensure_app_groups(token, bundle_id, resource_id, app_group_id, newly_created):
+    quoted_id = urllib.parse.quote(resource_id, safe="")
+    ok, cap_id, status, doc = lookup_app_groups_capability(token, quoted_id)
+    if not ok:
+        detail = "malformed response" if status == 200 else f"HTTP {status}: {err_summary(doc)}"
+        print(
+            f"[testflight] warning: could not query capabilities for {bundle_id} ({detail}); "
+            "proceeding with xcodebuild -allowProvisioningUpdates.",
+            file=sys.stderr,
+        )
+        print_app_group_portal_note(
+            resource_id, app_group_id, f"could not verify APP_GROUPS capability for {bundle_id}"
+        )
+        return
+
+    cap_newly_enabled = False
+    if cap_id:
+        print(f"[testflight] Verified APP_GROUPS capability on {bundle_id} (id={cap_id})")
+    else:
+        post_status, post_doc = asc_call(
+            token,
+            "POST",
+            "/bundleIdCapabilities",
+            {
+                "data": {
+                    "type": "bundleIdCapabilities",
+                    "attributes": {"capabilityType": APP_GROUPS_CAPABILITY},
+                    "relationships": {
+                        "bundleId": {"data": {"type": "bundleIds", "id": resource_id}}
+                    },
+                }
+            },
+        )
+        if post_status in (200, 201):
+            data = post_doc.get("data") if isinstance(post_doc, dict) else None
+            created_cap = sanitize_log_field(data.get("id") if isinstance(data, dict) else None, "enabled")
+            print(f"[testflight] Enabled APP_GROUPS capability on {bundle_id} (id={created_cap})")
+            cap_newly_enabled = True
+        elif post_status == 409:
+            r_ok, r_cap_id, _, _ = lookup_app_groups_capability(token, quoted_id)
+            if r_ok and r_cap_id:
+                print(f"[testflight] Verified APP_GROUPS capability on {bundle_id} (id={r_cap_id})")
+            else:
+                print(
+                    f"[testflight] warning: could not enable APP_GROUPS capability on {bundle_id} "
+                    f"(HTTP 409: {err_summary(post_doc)}); proceeding with xcodebuild -allowProvisioningUpdates.",
+                    file=sys.stderr,
+                )
+                print_app_group_portal_note(
+                    resource_id, app_group_id, f"APP_GROUPS capability is not confirmed on {bundle_id}"
+                )
+                return
+        else:
+            print(
+                f"[testflight] warning: could not enable APP_GROUPS capability on {bundle_id} "
+                f"(HTTP {post_status}: {err_summary(post_doc)}); proceeding with xcodebuild -allowProvisioningUpdates.",
+                file=sys.stderr,
+            )
+            print_app_group_portal_note(
+                resource_id, app_group_id, f"APP_GROUPS capability is not confirmed on {bundle_id}"
+            )
+            return
+
+    # Non-blocking check: a freshly saved portal binding invalidates old profiles until
+    # xcodebuild -allowProvisioningUpdates regenerates them.
+    p_status, p_doc = asc_call(token, "GET", f"/bundleIds/{quoted_id}/profiles?{PROFILES_QUERY}")
+    if p_status != 200 or not isinstance(p_doc, dict) or not isinstance(p_doc.get("data"), list):
+        detail = "malformed response" if p_status == 200 else f"HTTP {p_status}: {err_summary(p_doc)}"
+        print(
+            f"[testflight] warning: could not inspect provisioning profiles for {bundle_id} ({detail}); "
+            "proceeding with xcodebuild -allowProvisioningUpdates.",
+            file=sys.stderr,
+        )
+        print_app_group_portal_note(
+            resource_id, app_group_id, f"could not verify App Group '{app_group_id}' in profiles for {bundle_id}"
+        )
+        return
+
+    active_with = []
+    active_missing = []
+    observed = []
+    for item in p_doc["data"]:
+        if not isinstance(item, dict):
+            continue
+        attrs = item.get("attributes")
+        if not isinstance(attrs, dict) or attrs.get("profileType") not in IOS_PROFILE_TYPES:
+            continue
+        name = sanitize_log_field(attrs.get("name"), "unnamed")
+        state = sanitize_log_field(attrs.get("profileState"), "UNKNOWN")
+        groups = extract_profile_app_groups(attrs.get("profileContent"))
+        if groups is None:
+            observed.append(f"{name} [{state}]=<unreadable>")
+            if state == "ACTIVE":
+                active_missing.append(name)
+            continue
+        safe_groups = [sanitize_log_field(g, "") for g in groups]
+        observed.append(f"{name} [{state}]={safe_groups}")
+        if state == "ACTIVE":
+            if app_group_id in groups:
+                active_with.append(name)
+            else:
+                active_missing.append(name)
+
+    if active_with and not active_missing and not newly_created and not cap_newly_enabled:
+        print(
+            f"[testflight] Verified App Group '{app_group_id}' in ACTIVE provisioning profile "
+            f"for {bundle_id} ({active_with[0]})"
+        )
+        return
+
+    detail = f"observed: {', '.join(observed[:5])}" if observed else "no iOS provisioning profiles found yet"
+    if len(observed) > 5:
+        detail += f" (+{len(observed) - 5} more)"
+    print_app_group_portal_note(
+        resource_id,
+        app_group_id,
+        f"App Group '{app_group_id}' is not yet verified in all ACTIVE iOS provisioning profiles for {bundle_id} ({detail})",
+    )
+
+
+def cmd_ensure_bundle_id(bundle_id, display_name, label, app_group_id, id_map_path):
+    cap_hint = f"enable App Groups with {app_group_id}" if app_group_id else "zero extra capabilities needed"
+
     def lookup_id(token):
-        quoted = urllib.parse.quote(ext_bundle_id, safe="")
+        quoted = urllib.parse.quote(bundle_id, safe="")
         status, doc = asc_call(token, "GET", f"/bundleIds?filter%5Bidentifier%5D={quoted}&limit=200")
-        if status != 200:
+        if status != 200 or not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
             return status, "", doc
-        for item in doc.get("data") or []:
+        for item in doc["data"]:
+            if not isinstance(item, dict):
+                continue
             attrs = item.get("attributes") or {}
-            if attrs.get("identifier") == ext_bundle_id and attrs.get("platform") in ("IOS", "UNIVERSAL", None):
+            if attrs.get("identifier") == bundle_id and attrs.get("platform") in ("IOS", "UNIVERSAL", None):
                 return 200, str(item.get("id") or ""), doc
         return 200, "", doc
 
     try:
         jwt_token = sign_asc_jwt()
         status, existing_id, doc = lookup_id(jwt_token)
+        resource_id = ""
+        newly_created = False
         if status == 200 and existing_id:
-            print(f"[testflight] Verified {ext_label} Bundle ID: {ext_bundle_id} (id={existing_id})")
-            return
-        if status == 200:
+            resource_id = existing_id
+            print(f"[testflight] Verified {label} Bundle ID: {bundle_id} (id={sanitize_log_field(resource_id)})")
+        elif status == 200 and isinstance(doc, dict) and isinstance(doc.get("data"), list):
             create_status, create_doc = asc_call(
                 jwt_token,
                 "POST",
@@ -556,37 +751,53 @@ def cmd_ensure_bundle_id(ext_bundle_id, ext_name, ext_label, cap_hint):
                 {
                     "data": {
                         "type": "bundleIds",
-                        "attributes": {"identifier": ext_bundle_id, "name": ext_name, "platform": "IOS"},
+                        "attributes": {"identifier": bundle_id, "name": display_name, "platform": "IOS"},
                     }
                 },
             )
             if create_status in (200, 201):
-                created_id = str((create_doc.get("data") or {}).get("id") or "")
-                print(f"[testflight] Registered {ext_label} Bundle ID: {ext_bundle_id} (id={created_id})")
-                if created_id and "App Groups" in cap_hint:
-                    quoted_created = urllib.parse.quote(created_id, safe="")
-                    print(
-                        f"[testflight] note: if provisioning asks to bind App Groups for {ext_bundle_id}, "
-                        f"open https://developer.apple.com/account/resources/identifiers/bundleId/edit/{quoted_created} "
-                        f"({cap_hint}: Configure -> Continue -> Save -> Confirm)."
-                    )
-                return
-            if create_status == 409:
+                data = create_doc.get("data") if isinstance(create_doc, dict) else None
+                resource_id = str((data.get("id") if isinstance(data, dict) else "") or "")
+                newly_created = True
+                print(f"[testflight] Registered {label} Bundle ID: {bundle_id} (id={sanitize_log_field(resource_id)})")
+            elif create_status == 409:
                 _, raced_id, _ = lookup_id(jwt_token)
                 if raced_id:
-                    print(f"[testflight] Verified {ext_label} Bundle ID: {ext_bundle_id} (id={raced_id})")
+                    resource_id = raced_id
+                    print(f"[testflight] Verified {label} Bundle ID: {bundle_id} (id={sanitize_log_field(resource_id)})")
+                else:
+                    status, doc = create_status, create_doc
+            else:
+                status, doc = create_status, create_doc
+
+        if resource_id or newly_created:
+            if app_group_id:
+                if not ASC_ID_RE.fullmatch(resource_id):
+                    print(
+                        f"[testflight] warning: unexpected Bundle ID resource identifier for {bundle_id}; "
+                        "skipping APP_GROUPS API check.",
+                        file=sys.stderr,
+                    )
+                    print_app_group_portal_note(
+                        "", app_group_id, f"could not verify App Group '{app_group_id}' for {bundle_id}"
+                    )
                     return
-            status, doc = create_status, create_doc
+                if id_map_path:
+                    with open(id_map_path, "a", encoding="utf-8") as fh:
+                        fh.write(f"{bundle_id}\t{resource_id}\n")
+                ensure_app_groups(jwt_token, bundle_id, resource_id, app_group_id, newly_created)
+            return
+
         print(
-            f"[testflight] warning: could not pre-register {ext_bundle_id} via App Store Connect API "
+            f"[testflight] warning: could not pre-register {bundle_id} via App Store Connect API "
             f"(HTTP {status}: {err_summary(doc)}); proceeding with xcodebuild -allowProvisioningUpdates. "
-            f"If extension signing fails, register iOS App ID '{ext_bundle_id}' once at "
+            f"If signing fails, register iOS App ID '{bundle_id}' once at "
             f"https://developer.apple.com/account/resources/identifiers/list ({cap_hint}).",
             file=sys.stderr,
         )
     except Exception as exc:  # Non-fatal: let xcodebuild -allowProvisioningUpdates remain authoritative.
         print(
-            f"[testflight] warning: {ext_label} Bundle ID preflight skipped ({exc.__class__.__name__}); "
+            f"[testflight] warning: {label} Bundle ID preflight skipped ({exc.__class__.__name__}); "
             "proceeding with xcodebuild -allowProvisioningUpdates.",
             file=sys.stderr,
         )
@@ -725,7 +936,7 @@ def select_ephemeral_certs_to_revoke(pre_ids, local_serials, certs, pre_local_se
         if item_type is not None and item_type != "certificates":
             continue
         cert_id = item.get("id")
-        if not isinstance(cert_id, str) or not CERT_ID_RE.fullmatch(cert_id):
+        if not isinstance(cert_id, str) or not ASC_ID_RE.fullmatch(cert_id):
             continue
         if cert_id in pre_id_set or cert_id in seen_ids:
             continue
@@ -782,7 +993,7 @@ def select_stale_api_dev_certs(certs, pre_local_serials=()):
         if item_type is not None and item_type != "certificates":
             continue
         cert_id = item.get("id")
-        if not isinstance(cert_id, str) or not CERT_ID_RE.fullmatch(cert_id):
+        if not isinstance(cert_id, str) or not ASC_ID_RE.fullmatch(cert_id):
             continue
         if cert_id in seen_ids:
             continue
@@ -981,7 +1192,7 @@ def cmd_revoke_ephemeral_dev_certs(snapshot_file):
 
 
 if mode == "ensure-bundle-id":
-    cmd_ensure_bundle_id(*mode_args[:4])
+    cmd_ensure_bundle_id(*mode_args[:5])
 elif mode == "snapshot-dev-certs":
     cmd_snapshot_dev_certs(mode_args[0])
 elif mode == "revoke-ephemeral-dev-certs":
@@ -991,17 +1202,94 @@ else:
 PY
 }
 
-# Idempotently verify or register an embedded extension child Bundle ID in App Store Connect
-# before `xcodebuild archive` so headless automatic signing (`-allowProvisioningUpdates`) can
-# mint its distribution provisioning profile on the first TestFlight upload.
-ensure_extension_bundle_id() {
-  local ext_bundle_id="$1"
-  local ext_name="$2"
-  local ext_label="$3"
-  local cap_hint="$4"
+APP_GROUP_TARGETS_FILE="${WORK_DIR}/app_group_targets.tsv"
+APP_GROUP_BUNDLE_IDS_FILE="${WORK_DIR}/app_group_bundle_ids.tsv"
+: > "${APP_GROUP_TARGETS_FILE}"
+: > "${APP_GROUP_BUNDLE_IDS_FILE}"
+
+# Idempotently verify or register a host or extension Bundle ID in App Store Connect
+# (and, when app_group_id is set, enable APP_GROUPS and inspect iOS profiles for it)
+# before `xcodebuild archive -allowProvisioningUpdates`.
+ensure_asc_bundle_id() {
+  local bundle_id="$1"
+  local display_name="$2"
+  local label="$3"
+  local target_name="$4"
+  local app_group_id="${5:-}"
+  if [[ -n "${app_group_id}" ]]; then
+    printf '%s\t%s\t%s\n' "${bundle_id}" "${target_name}" "${app_group_id}" >> "${APP_GROUP_TARGETS_FILE}"
+  fi
   [[ "${IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT:-0}" != "1" ]] || return 0
   asc_api_ready || return 0
-  run_asc_helper ensure-bundle-id "${ext_bundle_id}" "${ext_name}" "${ext_label}" "${cap_hint}"
+  run_asc_helper ensure-bundle-id "${bundle_id}" "${display_name}" "${label}" "${app_group_id}" "${APP_GROUP_BUNDLE_IDS_FILE}"
+}
+
+print_app_group_failure_hint() {
+  local log_path="$1"
+  python3 - "${log_path}" "${APP_GROUP_TARGETS_FILE}" "${APP_GROUP_BUNDLE_IDS_FILE}" <<'PY'
+import pathlib, re, sys, urllib.parse
+
+log_path, targets_path, ids_path = (pathlib.Path(p) for p in sys.argv[1:4])
+id_re = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+ent_key = "com.apple.security.application-groups"
+edit_base = "https://developer.apple.com/account/resources/identifiers/bundleId/edit"
+list_url = "https://developer.apple.com/account/resources/identifiers/list/bundleId"
+
+targets = []
+if targets_path.is_file():
+    for ln in targets_path.read_text(encoding="utf-8").splitlines():
+        parts = ln.split("\t")
+        if len(parts) == 3 and parts[0] and parts[2]:
+            targets.append((parts[0], parts[1], parts[2]))
+if not targets:
+    raise SystemExit(0)
+
+id_map = {}
+if ids_path.is_file():
+    for ln in ids_path.read_text(encoding="utf-8").splitlines():
+        parts = ln.split("\t")
+        if len(parts) == 2 and id_re.fullmatch(parts[1]):
+            id_map[parts[0]] = parts[1]
+
+# Restrict to error lines so ProcessProductPackaging entitlement dumps do not trigger
+# a false-positive portal hint on an unrelated compile or link failure.
+err_lines = [
+    ln
+    for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if ent_key in ln and "error:" in ln.lower()
+]
+if not err_lines:
+    raise SystemExit(0)
+matched = []
+for bid, target_name, group_id in targets:
+    bid_pat = re.compile(rf"(?<![A-Za-z0-9.-]){re.escape(bid)}(?![A-Za-z0-9-])(?!\.[A-Za-z0-9-])")
+    if any(bid_pat.search(ln) or f"in target '{target_name}'" in ln for ln in err_lines):
+        matched.append((bid, group_id))
+if not matched:
+    matched = [(bid, group_id) for bid, _, group_id in targets]
+
+seen = set()
+for bid, group_id in matched:
+    if bid in seen:
+        continue
+    seen.add(bid)
+    res_id = id_map.get(bid, "")
+    if res_id:
+        id_suffix = f" (id={res_id})"
+        open_line = f"{edit_base}/{urllib.parse.quote(res_id, safe='')}"
+    else:
+        id_suffix = ""
+        open_line = f"{list_url} (select '{bid}')"
+    print(
+        f"[testflight] [action required] Provisioning failed on {ent_key} for {bid}{id_suffix}.\n"
+        "[testflight]   Apple's App Store Connect REST API (and xcodebuild -allowProvisioningUpdates with an API key)\n"
+        "[testflight]   can enable APP_GROUPS, but cannot attach a specific App Group container identifier to a Bundle ID.\n"
+        f"[testflight]   1. Open {open_line}\n"
+        f"[testflight]   2. Check App Groups -> Configure -> check '{group_id}' -> Continue\n"
+        "[testflight]   3. Click Save (top-right) -> Confirm on the popup, then re-run this archive.",
+        file=sys.stderr,
+    )
+PY
 }
 
 snapshot_ephemeral_dev_certs() {
@@ -1021,15 +1309,18 @@ revoke_ephemeral_dev_certs() {
   run_asc_helper revoke-ephemeral-dev-certs "${DEV_CERT_SNAPSHOT_FILE}"
 }
 
-ensure_extension_bundle_id "${LIVE_ACTIVITY_BUNDLE_ID}" "Impromptu Live Activity" "Live Activity" "zero extra capabilities needed"
-ensure_extension_bundle_id "${NSE_BUNDLE_ID}" "Impromptu Notification Service" "Notification Service" "enable App Groups with ${EFFECTIVE_APP_GROUP_ID}"
-ensure_extension_bundle_id "${SHARE_BUNDLE_ID}" "Impromptu Share" "Share" "enable App Groups with ${EFFECTIVE_APP_GROUP_ID}"
+ensure_asc_bundle_id "${EFFECTIVE_BUNDLE_ID}" "Impromptu" "Host App" "Impromptu" "${EFFECTIVE_APP_GROUP_ID}"
+ensure_asc_bundle_id "${LIVE_ACTIVITY_BUNDLE_ID}" "Impromptu Live Activity" "Live Activity" "ImpromptuLiveActivityExtension" ""
+ensure_asc_bundle_id "${NSE_BUNDLE_ID}" "Impromptu Notification Service" "Notification Service" "ImpromptuNotificationService" "${EFFECTIVE_APP_GROUP_ID}"
+ensure_asc_bundle_id "${SHARE_BUNDLE_ID}" "Impromptu Share" "Share" "ImpromptuShare" "${EFFECTIVE_APP_GROUP_ID}"
 snapshot_ephemeral_dev_certs
 
 mkdir -p "${OUTPUT_DIR}"
 rm -rf "${ARCHIVE_PATH}" "${EXPORT_PATH}"
 
+ARCHIVE_LOG="${WORK_DIR}/xcodebuild_archive.log"
 echo "[testflight] Archiving Impromptu (Release, generic/platform=iOS)..."
+set +e
 xcodebuild archive \
   -project "${PROJECT_PATH}" \
   -scheme Impromptu \
@@ -1041,7 +1332,19 @@ xcodebuild archive \
   -authenticationKeyID "${KEY_ID}" \
   -authenticationKeyIssuerID "${ISSUER_ID}" \
   IMP_SKIP_WEB_SYNC=1 \
-  "${BUILD_SETTINGS[@]}"
+  "${BUILD_SETTINGS[@]}" 2>&1 | tee "${ARCHIVE_LOG}"
+archive_status=("${PIPESTATUS[@]}")
+set -e
+archive_rc="${archive_status[0]}"
+if [[ "${archive_rc}" -eq 0 && "${archive_status[1]:-0}" -ne 0 ]]; then
+  archive_rc="${archive_status[1]}"
+fi
+if [[ "${archive_rc}" -ne 0 ]]; then
+  if [[ -s "${ARCHIVE_LOG}" ]] && grep -qF 'com.apple.security.application-groups' "${ARCHIVE_LOG}"; then
+    print_app_group_failure_hint "${ARCHIVE_LOG}" || true
+  fi
+  exit "${archive_rc}"
+fi
 
 ARCHIVED_APP="${ARCHIVE_PATH}/Products/Applications/Impromptu.app"
 ARCHIVED_LIVE_ACTIVITY="${ARCHIVED_APP}/PlugIns/ImpromptuLiveActivityExtension.appex"

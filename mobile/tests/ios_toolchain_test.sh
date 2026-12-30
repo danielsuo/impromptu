@@ -72,7 +72,7 @@ assert_not_contains() {
 # --dry-run tests stay hermetic on both Linux and macOS.
 NO_XCODE_BIN="${WORK_DIR}/no_xcode_bin"
 mkdir -p "${NO_XCODE_BIN}"
-for tool in bash python3 grep sed head tail tr cut sort mktemp mkdir rm cp chmod cat dirname basename env id ls readlink; do
+for tool in bash python3 grep sed head tail tr cut sort mktemp mkdir rm cp chmod cat dirname basename env id ls readlink tee; do
   tool_path="$(command -v "${tool}" 2>/dev/null || true)"
   if [[ -n "${tool_path}" ]]; then
     ln -sf "${tool_path}" "${NO_XCODE_BIN}/${tool}"
@@ -1573,6 +1573,10 @@ if command -v openssl >/dev/null 2>&1; then
     "is.suo.impromptu.NotificationService" "${out}"
   assert_contains "bootstrap_testflight.sh plans Share child Bundle ID" \
     "is.suo.impromptu.share" "${out}"
+  assert_contains "bootstrap_testflight.sh plans APP_GROUPS capability check" \
+    "bundleIdCapabilities (APP_GROUPS" "${out}"
+  assert_contains "bootstrap_testflight.sh plans default App Group identifier" \
+    "group.is.suo.impromptu" "${out}"
 fi
 
 # 15d-2. Share Extension (ImpromptuShare), Quick Actions, ImpNativeIntake wiring, and archive gates.
@@ -1810,8 +1814,23 @@ def _fake_urlopen(req, timeout=None):
     url = req.full_url
     jwt_ok, jwt_reason = _verify_jwt(req.get_header("Authorization"))
     entry = {"method": method, "url": url, "jwt_ok": jwt_ok, "jwt_reason": jwt_reason, "timeout": timeout}
+    if req.data is not None:
+        raw_req = req.data.decode("utf-8", errors="replace")
+        try:
+            entry["body"] = json.loads(raw_req)
+        except json.JSONDecodeError:
+            entry["body"] = raw_req
     req_log = os.environ.get("STUB_ASC_REQ_LOG", "")
+    prior_calls = 0
     if req_log:
+        log_path = pathlib.Path(req_log)
+        if log_path.exists():
+            for ln in log_path.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                prev = json.loads(ln)
+                if prev.get("method") == method and prev.get("url") == url:
+                    prior_calls += 1
         with open(req_log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
     stub_log = os.environ.get("STUB_LOG", "")
@@ -1823,6 +1842,8 @@ def _fake_urlopen(req, timeout=None):
     state = json.loads(pathlib.Path(os.environ["STUB_ASC_STATE_FILE"]).read_text(encoding="utf-8"))
     key = f"{method} {url}"
     spec = state.get("routes", {}).get(key)
+    if isinstance(spec, list):
+        spec = spec[min(prior_calls, len(spec) - 1)]
     if spec is None and method == "DELETE":
         spec = state.get("default_delete", {"status": 204, "body": ""})
     if spec is None:
@@ -2276,7 +2297,7 @@ done
 
 # 15e-7. Real openssl end-to-end: real EC P-256 ES256 JWT verification, real X.509 certs,
 # paginated pre-archive snapshot, pre-local/personal/Distribution/concurrent/traversal
-# exclusions, deduplication, ordering, and ensure_extension_bundle_id regression.
+# exclusions, deduplication, ordering, and ensure_asc_bundle_id regression.
 if [[ -n "${REAL_OPENSSL}" ]]; then
   cr="${ASC_TEST_DIR}/c7_real_openssl"
   mkdir -p "${cr}"
@@ -2308,22 +2329,68 @@ if [[ -n "${REAL_OPENSSL}" ]]; then
   append_real_cert "${cr}/post_keychain.pem" "0x00667788" "/CN=Apple Distribution: Created via API (DIST123)/OU=ABCDE12345/O=Example/C=US"
 
   p2_url="https://api.appstoreconnect.apple.com/v1/certificates?cursor=p2&filter%5BcertificateType%5D=DEVELOPMENT,IOS_DEVELOPMENT&limit=200"
-  la_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.LiveActivity&limit=200"
-  nse_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.NotificationService&limit=200"
-  share_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.share&limit=200"
+  asc_v1="https://api.appstoreconnect.apple.com/v1"
+  prof_qs="fields%5Bprofiles%5D=name,profileState,profileType,profileContent&limit=200"
+  host_url="${asc_v1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu&limit=200"
+  la_url="${asc_v1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.LiveActivity&limit=200"
+  nse_url="${asc_v1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.NotificationService&limit=200"
+  share_url="${asc_v1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.share&limit=200"
+  # Sign a real DER CMS-wrapped .mobileprovision fixture with openssl smime.
+  "${REAL_OPENSSL}" req -x509 -new -key "${cr}/key.p8" -sha256 -days 1 \
+    -subj "/CN=Test Profile Signer" -out "${cr}/signer.pem" >/dev/null 2>&1
+  "${REAL_PYTHON3}" - "${cr}/host_prof.plist" <<'PY'
+import pathlib, plistlib, sys
+data = {
+    "Name": "iOS Team Provisioning Profile: is.suo.impromptu",
+    "ProvisionedDevices": ["SECRET_UDID_SHOULD_NOT_LOG"],
+    "Entitlements": {
+        "application-identifier": "ABCDE12345.is.suo.impromptu",
+        "com.apple.security.application-groups": ["group.is.suo.impromptu"],
+    },
+}
+pathlib.Path(sys.argv[1]).write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML))
+PY
+  "${REAL_OPENSSL}" smime -sign -nodetach -binary -md sha256 \
+    -in "${cr}/host_prof.plist" -signer "${cr}/signer.pem" -inkey "${cr}/key.p8" \
+    -outform DER -out "${cr}/host_prof.mobileprovision" >/dev/null
+  "${REAL_PYTHON3}" - "${cr}/host_prof.mobileprovision" > "${cr}/host_prof.b64" <<'PY'
+import base64, pathlib, sys
+sys.stdout.write(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))
+PY
+  host_prof_b64="$(cat "${cr}/host_prof.b64")"
   cat > "${cr}/state.json" <<JSON
 {
   "routes": {
+    "GET ${host_url}": {
+      "status": 200,
+      "body": {"data": [{"id": "BID_HOST", "attributes": {"identifier": "is.suo.impromptu", "platform": "IOS"}}]}
+    },
+    "GET ${asc_v1}/bundleIds/BID_HOST/bundleIdCapabilities?limit=200": {
+      "status": 200,
+      "body": {"data": [{"id": "BID_HOST_APP_GROUPS", "attributes": {"capabilityType": "APP_GROUPS"}}]}
+    },
+    "GET ${asc_v1}/bundleIds/BID_HOST/profiles?${prof_qs}": {
+      "status": 200,
+      "body": {"data": [{"id": "PROF_HOST", "attributes": {"name": "iOS Team Provisioning Profile: is.suo.impromptu", "profileState": "ACTIVE", "profileType": "IOS_APP_DEVELOPMENT", "profileContent": "${host_prof_b64}"}}]}
+    },
     "GET ${la_url}": {
       "status": 200,
       "body": {"data": [{"id": "BID_LA", "attributes": {"identifier": "is.suo.impromptu.LiveActivity", "platform": "IOS"}}]}
     },
     "GET ${nse_url}": {"status": 200, "body": {"data": []}},
+    "GET ${asc_v1}/bundleIds/BID_NSE/bundleIdCapabilities?limit=200": {"status": 200, "body": {"data": []}},
+    "GET ${asc_v1}/bundleIds/BID_NSE/profiles?${prof_qs}": {"status": 200, "body": {"data": []}},
     "GET ${share_url}": {
       "status": 200,
       "body": {"data": [{"id": "BID_SHARE", "attributes": {"identifier": "is.suo.impromptu.share", "platform": "IOS"}}]}
     },
-    "POST https://api.appstoreconnect.apple.com/v1/bundleIds": {"status": 201, "body": {"data": {"id": "BID_NSE"}}},
+    "GET ${asc_v1}/bundleIds/BID_SHARE/bundleIdCapabilities?limit=200": {"status": 200, "body": {"data": []}},
+    "GET ${asc_v1}/bundleIds/BID_SHARE/profiles?${prof_qs}": {"status": 200, "body": {"data": []}},
+    "POST ${asc_v1}/bundleIds": {"status": 201, "body": {"data": {"id": "BID_NSE"}}},
+    "POST ${asc_v1}/bundleIdCapabilities": [
+      {"status": 201, "body": {"data": {"id": "BID_NSE_APP_GROUPS"}}},
+      {"status": 201, "body": {"data": {"id": "BID_SHARE_APP_GROUPS"}}}
+    ],
     "GET ${ASC_CERTS_URL}": {
       "status": 200,
       "body": {
@@ -2425,6 +2492,18 @@ PY
     "https://developer.apple.com/account/resources/identifiers/bundleId/edit/BID_NSE" "${out}"
   assert_contains "shared ASC helper verifies Share Extension Bundle ID" \
     "Verified Share Bundle ID: is.suo.impromptu.share (id=BID_SHARE)" "${out}"
+  assert_contains "shared ASC helper verifies real CMS-signed host App Group profile" \
+    "Verified App Group 'group.is.suo.impromptu' in ACTIVE provisioning profile for is.suo.impromptu" "${out}"
+  assert_not_contains "shared ASC helper omits portal URL when host ACTIVE profile has App Group" \
+    "bundleId/edit/BID_HOST" "${out}"
+  assert_contains "shared ASC helper enables APP_GROUPS on existing Share Bundle ID" \
+    "Enabled APP_GROUPS capability on is.suo.impromptu.share (id=BID_SHARE_APP_GROUPS)" "${out}"
+  assert_contains "shared ASC helper prints portal edit URL for existing unbound Share Bundle ID" \
+    "https://developer.apple.com/account/resources/identifiers/bundleId/edit/BID_SHARE" "${out}"
+  assert_not_contains "shared ASC helper hits zero unmapped routes in real-openssl preflight" \
+    "preflight skipped" "${out}"
+  assert_not_contains "shared ASC helper never logs raw profile UDIDs" \
+    "SECRET_UDID_SHOULD_NOT_LOG" "${out}"
   assert_not_contains "cert cleanup never logs Bearer header" "Bearer " "${out}"
   assert_not_contains "cert cleanup never logs JWT token" "eyJ" "${out}"
 fi
@@ -2735,6 +2814,592 @@ assert_contains "stale sweep HTTP 429 summary counts match" \
 assert_contains "stale sweep HTTP 429 still runs EXIT-trap revocation" \
   "Revoked ephemeral DEVELOPMENT certificate (id=ID_RL_NEW, serial=a1b)." "${out}"
 
+# 15e-12. APP_GROUPS capability, profile CMS plist inspection, archive-failure diagnostic,
+# and dynamic project.pbxproj <-> *.entitlements <-> archive/bootstrap parity.
+ASC_V1="https://api.appstoreconnect.apple.com/v1"
+ASC_PROF_QS="fields%5Bprofiles%5D=name,profileState,profileType,profileContent&limit=200"
+AG_DIR="${ASC_TEST_DIR}/c12_app_groups"
+mkdir -p "${AG_DIR}"
+AG_PARITY_PY="${AG_DIR}/ag_parity.py"
+cat > "${AG_PARITY_PY}" <<'PY'
+import base64, json, pathlib, plistlib, re, sys, urllib.parse
+
+ASC_V1 = "https://api.appstoreconnect.apple.com/v1"
+PROF_QS = "fields%5Bprofiles%5D=name,profileState,profileType,profileContent&limit=200"
+APP_GROUP_KEY = "com.apple.security.application-groups"
+
+
+def discover_targets(ios_dir, base_bundle_id="is.suo.impromptu"):
+    pbx = (ios_dir / "Impromptu.xcodeproj" / "project.pbxproj").read_text(encoding="utf-8")
+    on_disk = {
+        p.relative_to(ios_dir).as_posix()
+        for p in ios_dir.rglob("*.entitlements")
+        if p.is_file()
+    }
+    assert on_disk, "expected at least one .entitlements file under mobile/ios"
+    by_bundle = {}
+    referenced = set()
+    for m in re.finditer(r"buildSettings\s*=\s*\{([^{}]*)\};", pbx):
+        block = m.group(1)
+        ent_m = re.search(r'CODE_SIGN_ENTITLEMENTS\s*=\s*"?([^";]+)"?\s*;', block)
+        bid_m = re.search(r'PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([^";]+)"?\s*;', block)
+        if not ent_m and not bid_m:
+            continue
+        assert ent_m and bid_m, f"buildSettings must pair CODE_SIGN_ENTITLEMENTS and PRODUCT_BUNDLE_IDENTIFIER: {block!r}"
+        ent_rel = ent_m.group(1).strip()
+        bid = bid_m.group(1).strip().replace("$(IMP_BUNDLE_IDENTIFIER)", base_bundle_id)
+        assert "$(" not in bid, f"unexpanded PRODUCT_BUNDLE_IDENTIFIER: {bid!r}"
+        assert ent_rel in on_disk, f"missing entitlements file referenced by project.pbxproj: {ent_rel}"
+        prev = by_bundle.get(bid)
+        assert prev in (None, ent_rel), f"conflicting entitlements for {bid}: {prev} vs {ent_rel}"
+        by_bundle[bid] = ent_rel
+        referenced.add(ent_rel)
+    orphans = sorted(on_disk - referenced)
+    assert not orphans, f"orphan .entitlements files not wired in project.pbxproj: {orphans}"
+    with_ag = []
+    without_ag = []
+    for bid, ent_rel in sorted(by_bundle.items()):
+        data = plistlib.loads((ios_dir / ent_rel).read_bytes())
+        if APP_GROUP_KEY in data:
+            assert data[APP_GROUP_KEY] == ["$(IMP_APP_GROUP_IDENTIFIER)"], (
+                f"{ent_rel} must declare ['$(IMP_APP_GROUP_IDENTIFIER)'], got {data[APP_GROUP_KEY]!r}"
+            )
+            with_ag.append(bid)
+        else:
+            without_ag.append(bid)
+    return with_ag, without_ag
+
+
+def make_profile_b64(name, groups=None):
+    ents = {"application-identifier": "ABCDE12345.example"}
+    if groups is not None:
+        ents[APP_GROUP_KEY] = groups
+    xml = plistlib.dumps(
+        {"Name": name, "ProvisionedDevices": ["UDID_FIXTURE_DO_NOT_LOG"], "Entitlements": ents},
+        fmt=plistlib.FMT_XML,
+    )
+    # Wrap in synthetic non-XML DER-like prefix/suffix bytes to mimic a CMS envelope.
+    return base64.b64encode(b"\x30\x82\x01\x00\x04\x82\x00\x00" + xml + b"\x31\x00\x02\x01\x01").decode("ascii")
+
+
+def verify_reqs(ios_dir, req_log, id_map_json, expected_posts_csv):
+    with_ag, without_ag = discover_targets(ios_dir)
+    id_to_res = json.loads(pathlib.Path(id_map_json).read_text(encoding="utf-8"))
+    res_to_id = {v: k for k, v in id_to_res.items()}
+    rows = [
+        json.loads(ln)
+        for ln in pathlib.Path(req_log).read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    looked_up = set()
+    cap_gets = set()
+    prof_gets = set()
+    cap_posts = []
+    for r in rows:
+        method, url = r["method"], r["url"]
+        assert "/appGroups" not in url and "applicationGroup" not in url, f"unexpected non-ASC endpoint: {url}"
+        if method == "GET" and url.startswith(f"{ASC_V1}/bundleIds?filter%5Bidentifier%5D="):
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            looked_up.update(qs.get("filter[identifier]", []))
+        m_cap = re.fullmatch(rf"{re.escape(ASC_V1)}/bundleIds/([^/]+)/bundleIdCapabilities\?limit=200", url)
+        if method == "GET" and m_cap:
+            cap_gets.add(res_to_id[m_cap.group(1)])
+        m_prof = re.fullmatch(rf"{re.escape(ASC_V1)}/bundleIds/([^/]+)/profiles\?{re.escape(PROF_QS)}", url)
+        if method == "GET" and m_prof:
+            prof_gets.add(res_to_id[m_prof.group(1)])
+        if method == "POST" and url == f"{ASC_V1}/bundleIdCapabilities":
+            body = r.get("body")
+            res_id = (((body or {}).get("data") or {}).get("relationships") or {}).get("bundleId", {}).get("data", {}).get("id")
+            assert body == {
+                "data": {
+                    "type": "bundleIdCapabilities",
+                    "attributes": {"capabilityType": "APP_GROUPS"},
+                    "relationships": {"bundleId": {"data": {"type": "bundleIds", "id": res_id}}},
+                }
+            }, f"unexpected POST /bundleIdCapabilities payload: {body!r}"
+            cap_posts.append(res_to_id[res_id])
+    assert looked_up == set(with_ag) | set(without_ag), f"bundleId lookups {sorted(looked_up)} != {sorted(set(with_ag) | set(without_ag))}"
+    assert cap_gets == set(with_ag), f"bundleIdCapabilities GETs {sorted(cap_gets)} != entitled {with_ag}"
+    assert prof_gets == set(with_ag), f"profiles GETs {sorted(prof_gets)} != entitled {with_ag}"
+    assert not (cap_gets & set(without_ag)), f"non-entitled target queried for capabilities: {cap_gets & set(without_ag)}"
+    expected_posts = [x for x in expected_posts_csv.split(",") if x]
+    assert cap_posts == expected_posts, f"APP_GROUPS POSTs {cap_posts} != {expected_posts}"
+    print("ok")
+
+
+cmd = sys.argv[1]
+if cmd == "fixtures":
+    ios_dir = pathlib.Path(sys.argv[2])
+    out_dir = pathlib.Path(sys.argv[3])
+    with_ag, without_ag = discover_targets(ios_dir)
+    assert "is.suo.impromptu.share" in with_ag, with_ag
+    assert "is.suo.impromptu.LiveActivity" in without_ag, without_ag
+    (out_dir / "id_map.json").write_text(json.dumps({
+        "is.suo.impromptu": "BID_HOST",
+        "is.suo.impromptu.LiveActivity": "BID_LA",
+        "is.suo.impromptu.NotificationService": "BID_NSE",
+        "is.suo.impromptu.share": "BID_SHARE",
+    }), encoding="utf-8")
+    (out_dir / "prof_ok.b64").write_text(make_profile_b64("ok", ["group.is.suo.impromptu"]), encoding="ascii")
+    (out_dir / "prof_none.b64").write_text(make_profile_b64("none", None), encoding="ascii")
+    (out_dir / "prof_other.b64").write_text(make_profile_b64("other", ["group.other.example"]), encoding="ascii")
+    (out_dir / "prof_corrupt.b64").write_text(base64.b64encode(b"\x30\x00not-a-plist").decode("ascii"), encoding="ascii")
+    print(f"with={','.join(with_ag)} without={','.join(without_ag)}")
+elif cmd == "verify":
+    verify_reqs(pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5])
+else:
+    raise SystemExit(f"unknown cmd: {cmd}")
+PY
+
+"${REAL_PYTHON3}" "${AG_PARITY_PY}" fixtures "${REPO_ROOT}/mobile/ios" "${AG_DIR}" > "${AG_DIR}/discovered.txt"
+assert_eq "project.pbxproj and *.entitlements discover exact App Group target split" \
+  "with=is.suo.impromptu,is.suo.impromptu.NotificationService,is.suo.impromptu.share without=is.suo.impromptu.LiveActivity" \
+  "$(cat "${AG_DIR}/discovered.txt")"
+AG_PROF_OK="$(cat "${AG_DIR}/prof_ok.b64")"
+AG_PROF_NONE="$(cat "${AG_DIR}/prof_none.b64")"
+AG_PROF_OTHER="$(cat "${AG_DIR}/prof_other.b64")"
+AG_PROF_CORRUPT="$(cat "${AG_DIR}/prof_corrupt.b64")"
+
+# 15e-12a. archive_testflight.sh: idempotent APP_GROUPS (existing, 409 race, 201 create),
+# ACTIVE-vs-INVALID profile inspection, non-blocking on missing group (run 52651866402 shape),
+# and exact parity with project.pbxproj + *.entitlements.
+c12a="${AG_DIR}/c12a_archive_parity"
+mkdir -p "${c12a}"
+: > "${c12a}/keychain.pem"
+: > "${c12a}/reqs.jsonl"
+: > "${c12a}/security.log"
+cat > "${c12a}/state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_HOST", "attributes": {"identifier": "is.suo.impromptu", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_HOST/bundleIdCapabilities?limit=200": {
+      "status": 200, "body": {"data": [{"id": "CAP_HOST", "attributes": {"capabilityType": "APP_GROUPS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_HOST/profiles?${ASC_PROF_QS}": {
+      "status": 200,
+      "body": {"data": [
+        {"id": "P_HOST_OLD", "attributes": {"name": "iOS Team Provisioning Profile: is.suo.impromptu", "profileState": "INVALID", "profileType": "IOS_APP_DEVELOPMENT", "profileContent": "${AG_PROF_NONE}"}},
+        {"id": "P_HOST_STORE", "attributes": {"name": "iOS Team Store Provisioning Profile: is.suo.impromptu", "profileState": "ACTIVE", "profileType": "IOS_APP_STORE", "profileContent": "${AG_PROF_OK}"}}
+      ]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.LiveActivity&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_LA", "attributes": {"identifier": "is.suo.impromptu.LiveActivity", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.NotificationService&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_NSE", "attributes": {"identifier": "is.suo.impromptu.NotificationService", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_NSE/bundleIdCapabilities?limit=200": [
+      {"status": 200, "body": {"data": []}},
+      {"status": 200, "body": {"data": [{"id": "CAP_NSE", "attributes": {"capabilityType": "APP_GROUPS"}}]}}
+    ],
+    "GET ${ASC_V1}/bundleIds/BID_NSE/profiles?${ASC_PROF_QS}": {
+      "status": 200,
+      "body": {"data": [
+        {"id": "P_NSE_DEV", "attributes": {"name": "iOS Team Provisioning Profile: is.suo.impromptu.NotificationService", "profileState": "ACTIVE", "profileType": "IOS_APP_DEVELOPMENT", "profileContent": "${AG_PROF_OK}"}}
+      ]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.share&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_SHARE", "attributes": {"identifier": "is.suo.impromptu.share", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_SHARE/bundleIdCapabilities?limit=200": {
+      "status": 200, "body": {"data": []}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_SHARE/profiles?${ASC_PROF_QS}": {
+      "status": 200,
+      "body": {"data": [
+        {"id": "P_SHARE_INV", "attributes": {"name": "iOS Team Provisioning Profile: is.suo.impromptu.share", "profileState": "INVALID", "profileType": "IOS_APP_DEVELOPMENT", "profileContent": "${AG_PROF_NONE}"}}
+      ]}
+    },
+    "POST ${ASC_V1}/bundleIdCapabilities": [
+      {"status": 409, "body": {"errors": [{"title": "Conflict", "detail": "already enabled"}]}},
+      {"status": 201, "body": {"data": {"id": "CAP_SHARE"}}}
+    ]
+  }
+}
+JSON
+rc=0
+out="$(IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=0 run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c12a}")" || rc=$?
+assert_eq "archive APP_GROUPS preflight stays non-blocking and exits 0" "0" "${rc}"
+parity_out="$("${REAL_PYTHON3}" "${AG_PARITY_PY}" verify "${REPO_ROOT}/mobile/ios" "${c12a}/reqs.jsonl" "${AG_DIR}/id_map.json" "is.suo.impromptu.NotificationService,is.suo.impromptu.share" 2>&1)" || true
+assert_eq "archive_testflight.sh matches *.entitlements APP_GROUPS parity and POST payloads" "ok" "${parity_out}"
+assert_contains "archive verifies existing host APP_GROUPS capability" \
+  "Verified APP_GROUPS capability on is.suo.impromptu (id=CAP_HOST)" "${out}"
+assert_contains "archive verifies host App Group from ACTIVE store profile" \
+  "Verified App Group 'group.is.suo.impromptu' in ACTIVE provisioning profile for is.suo.impromptu" "${out}"
+assert_not_contains "archive omits portal note for verified host profile despite stale INVALID profile" \
+  "bundleId/edit/BID_HOST" "${out}"
+assert_contains "archive treats 409 APP_GROUPS race as verified after re-query" \
+  "Verified APP_GROUPS capability on is.suo.impromptu.NotificationService (id=CAP_NSE)" "${out}"
+assert_not_contains "archive omits portal note for verified NSE profile" \
+  "bundleId/edit/BID_NSE" "${out}"
+assert_contains "archive enables missing APP_GROUPS on existing Share Bundle ID" \
+  "Enabled APP_GROUPS capability on is.suo.impromptu.share (id=CAP_SHARE)" "${out}"
+assert_contains "archive prints direct portal edit URL for existing Share Bundle ID lacking group" \
+  "https://developer.apple.com/account/resources/identifiers/bundleId/edit/BID_SHARE" "${out}"
+assert_contains "archive reports observed empty groups on INVALID Share profile" \
+  "[INVALID]=[]" "${out}"
+assert_contains "archive portal note gives Configure -> Continue -> Save -> Confirm steps" \
+  "App Groups -> Configure -> check 'group.is.suo.impromptu' -> Continue -> Save -> Confirm" "${out}"
+assert_not_contains "archive omits portal note for LiveActivity" "bundleId/edit/BID_LA" "${out}"
+assert_not_contains "archive APP_GROUPS preflight hits zero unmapped routes" "preflight skipped" "${out}"
+assert_not_contains "archive APP_GROUPS preflight never logs profile UDIDs" "UDID_FIXTURE_DO_NOT_LOG" "${out}"
+assert_not_contains "archive APP_GROUPS preflight never logs JWTs" "eyJ" "${out}"
+
+# Verify the drift oracle itself fails if a non-entitled target gains application-groups.
+ag_drift="${AG_DIR}/drift_ios"
+mkdir -p "${ag_drift}/Impromptu.xcodeproj" "${ag_drift}/LiveActivity" "${ag_drift}/NotificationService" "${ag_drift}/Share"
+cp "${REPO_ROOT}/mobile/ios/Impromptu.xcodeproj/project.pbxproj" "${ag_drift}/Impromptu.xcodeproj/project.pbxproj"
+cp "${REPO_ROOT}/mobile/ios/Impromptu.entitlements" "${ag_drift}/Impromptu.entitlements"
+cp "${REPO_ROOT}/mobile/ios/NotificationService/ImpromptuNotificationService.entitlements" "${ag_drift}/NotificationService/ImpromptuNotificationService.entitlements"
+cp "${REPO_ROOT}/mobile/ios/Share/ImpromptuShare.entitlements" "${ag_drift}/Share/ImpromptuShare.entitlements"
+cp "${REPO_ROOT}/mobile/ios/Share/ImpromptuShare.entitlements" "${ag_drift}/LiveActivity/ImpromptuLiveActivity.entitlements"
+drift_rc=0
+"${REAL_PYTHON3}" "${AG_PARITY_PY}" verify "${ag_drift}" "${c12a}/reqs.jsonl" "${AG_DIR}/id_map.json" "is.suo.impromptu.NotificationService,is.suo.impromptu.share" >/dev/null 2>&1 || drift_rc=$?
+assert_eq "entitlements parity oracle rejects newly entitled uncovered target" "1" "${drift_rc}"
+
+# 15e-12b. archive_testflight.sh: xcodebuild exit 65 with com.apple.security.application-groups
+# emits [action required] for exact failing Bundle ID only (no prefix match on is.suo.impromptu),
+# flags mixed ACTIVE/missing & corrupt profileContent, preserves exit 65, and revokes dev cert.
+c12b="${AG_DIR}/c12b_archive_fail65"
+mkdir -p "${c12b}"
+: > "${c12b}/keychain.pem"
+: > "${c12b}/post_keychain.pem"
+: > "${c12b}/reqs.jsonl"
+: > "${c12b}/security.log"
+write_fake_pem "${c12b}/post_keychain.pem" "TOK_LIBRESSL"
+cat > "${c12b}/state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_HOST", "attributes": {"identifier": "is.suo.impromptu", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_HOST/bundleIdCapabilities?limit=200": {
+      "status": 200, "body": {"data": [{"id": "CAP_HOST", "attributes": {"capabilityType": "APP_GROUPS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_HOST/profiles?${ASC_PROF_QS}": {
+      "status": 200, "body": {"data": [{"id": "P_H", "attributes": {"name": "Host", "profileState": "ACTIVE", "profileType": "IOS_APP_DEVELOPMENT", "profileContent": "${AG_PROF_OK}"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.LiveActivity&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_LA", "attributes": {"identifier": "is.suo.impromptu.LiveActivity", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.NotificationService&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_NSE", "attributes": {"identifier": "is.suo.impromptu.NotificationService", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_NSE/bundleIdCapabilities?limit=200": {
+      "status": 200, "body": {"data": [{"id": "CAP_NSE", "attributes": {"capabilityType": "APP_GROUPS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_NSE/profiles?${ASC_PROF_QS}": {
+      "status": 200, "body": {"data": [{"id": "P_N", "attributes": {"name": "NSE", "profileState": "ACTIVE", "profileType": "IOS_APP_DEVELOPMENT", "profileContent": "${AG_PROF_OK}"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.share&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_SHARE", "attributes": {"identifier": "is.suo.impromptu.share", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_SHARE/bundleIdCapabilities?limit=200": {
+      "status": 200, "body": {"data": [{"id": "CAP_SHARE", "attributes": {"capabilityType": "APP_GROUPS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_SHARE/profiles?${ASC_PROF_QS}": {
+      "status": 200,
+      "body": {"data": [
+        {"id": "P_S_STORE", "attributes": {"name": "Share Store", "profileState": "ACTIVE", "profileType": "IOS_APP_STORE", "profileContent": "${AG_PROF_OK}"}},
+        {"id": "P_S_DEV", "attributes": {"name": "iOS Team Provisioning Profile: is.suo.impromptu.share", "profileState": "ACTIVE", "profileType": "IOS_APP_DEVELOPMENT", "profileContent": "${AG_PROF_OTHER}"}}
+      ]}
+    },
+    "GET ${ASC_CERTS_URL}": {"status": 200, "body": {"data": []}}
+  }
+}
+JSON
+cat > "${c12b}/post_state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {"data": [{"type": "certificates", "id": "ID_AG_FAIL_DEV", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "0A1B"}}]}
+    }
+  }
+}
+JSON
+cat > "${c12b}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${c12b}/post_keychain.pem" "${c12b}/keychain.pem"
+cp "${c12b}/post_state.json" "${c12b}/state.json"
+printf '%s\n' "Impromptu.xcodeproj: error: Provisioning profile \"iOS Team Provisioning Profile: is.suo.impromptu.share\" doesn't match the entitlements file's value for the com.apple.security.application-groups entitlement. (in target 'ImpromptuShare' from project 'Impromptu')" >&2
+EOF
+rc=0
+out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=0 \
+  STUB_ARCHIVE_HOOK="${c12b}/hook.sh" STUB_ARCHIVE_RC="65" \
+  run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c12b}")" || rc=$?
+summarize_asc_reqs "${c12b}/reqs.jsonl" deletes "${c12b}/deletes.txt"
+assert_eq "archive application-groups failure preserves exit 65" "65" "${rc}"
+assert_eq "archive application-groups failure still revokes ephemeral dev cert" \
+  "ID_AG_FAIL_DEV" "$(cat "${c12b}/deletes.txt")"
+parity_b="$("${REAL_PYTHON3}" "${AG_PARITY_PY}" verify "${REPO_ROOT}/mobile/ios" "${c12b}/reqs.jsonl" "${AG_DIR}/id_map.json" "" 2>&1)" || true
+assert_eq "archive sends 0 APP_GROUPS POSTs when all entitled targets already have it" "ok" "${parity_b}"
+assert_contains "archive flags mixed ACTIVE Share profile carrying wrong App Group" \
+  "group.other.example" "${out}"
+assert_contains "archive emits [action required] for failing Share Bundle ID" \
+  "[testflight] [action required] Provisioning failed on com.apple.security.application-groups for is.suo.impromptu.share (id=BID_SHARE)." "${out}"
+assert_contains "archive [action required] includes direct Share portal edit URL" \
+  "1. Open https://developer.apple.com/account/resources/identifiers/bundleId/edit/BID_SHARE" "${out}"
+assert_contains "archive [action required] includes expected App Group and Configure step" \
+  "Check App Groups -> Configure -> check 'group.is.suo.impromptu' -> Continue" "${out}"
+assert_contains "archive [action required] includes Save and Confirm step" \
+  "3. Click Save (top-right) -> Confirm on the popup" "${out}"
+assert_not_contains "archive [action required] does not prefix-match host Bundle ID" \
+  "bundleId/edit/BID_HOST" "${out}"
+assert_not_contains "archive [action required] does not include passing NSE Bundle ID" \
+  "bundleId/edit/BID_NSE" "${out}"
+
+# Unrelated exit 65 after ProcessProductPackaging dumps entitlements must not emit [action required].
+c12b_unrel="${AG_DIR}/c12b_unrelated_fail65"
+mkdir -p "${c12b_unrel}"
+: > "${c12b_unrel}/keychain.pem"
+: > "${c12b_unrel}/reqs.jsonl"
+: > "${c12b_unrel}/security.log"
+printf '{"routes": {}}\n' > "${c12b_unrel}/state.json"
+cat > "${c12b_unrel}/hook.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '    "com.apple.security.application-groups" =     (\n        "group.is.suo.impromptu"\n    );\n'
+printf 'App/Foo.swift:12:5: error: cannot find bar in scope\n' >&2
+EOF
+rc=0
+out="$(IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 \
+  STUB_ARCHIVE_HOOK="${c12b_unrel}/hook.sh" STUB_ARCHIVE_RC="65" \
+  run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c12b_unrel}")" || rc=$?
+assert_eq "unrelated archive failure preserves exit 65" "65" "${rc}"
+assert_not_contains "unrelated archive failure ignores ProcessProductPackaging entitlements dump" \
+  "[action required]" "${out}"
+
+# 15e-12c. archive_testflight.sh: traversal resource ID rejected, GET 500 does not blindly POST,
+# POST 403 warns non-fatally, and corrupt ACTIVE profileContent is not treated as verified.
+c12c="${AG_DIR}/c12c_archive_errors"
+mkdir -p "${c12c}"
+: > "${c12c}/keychain.pem"
+: > "${c12c}/reqs.jsonl"
+: > "${c12c}/security.log"
+cat > "${c12c}/state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu&limit=200": {
+      "status": 200, "body": {"data": [{"id": "../certificates/EVIL", "attributes": {"identifier": "is.suo.impromptu", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.LiveActivity&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_LA", "attributes": {"identifier": "is.suo.impromptu.LiveActivity", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.NotificationService&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_NSE", "attributes": {"identifier": "is.suo.impromptu.NotificationService", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_NSE/bundleIdCapabilities?limit=200": {
+      "status": 500, "body": {"errors": [{"title": "Server Error"}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.share&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_SHARE", "attributes": {"identifier": "is.suo.impromptu.share", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_SHARE/bundleIdCapabilities?limit=200": {
+      "status": 200, "body": {"data": []}
+    },
+    "POST ${ASC_V1}/bundleIdCapabilities": {
+      "status": 403, "body": {"errors": [{"title": "Forbidden"}]}
+    }
+  }
+}
+JSON
+rc=0
+out="$(IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=0 run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c12c}")" || rc=$?
+assert_eq "archive ASC capability errors stay non-fatal (exit 0)" "0" "${rc}"
+c12c_reqs="$(cat "${c12c}/reqs.jsonl")"
+assert_not_contains "archive never sends ASC request for traversal Bundle ID" "EVIL" "${c12c_reqs}"
+assert_not_contains "archive never emits portal edit URL for traversal Bundle ID" "bundleId/edit/.." "${out}"
+assert_not_contains "archive never blindly POSTs APP_GROUPS after GET 500" '"id": "BID_NSE"' "${c12c_reqs}"
+assert_contains "archive warns on GET 500 capabilities and prints NSE portal URL" \
+  "bundleId/edit/BID_NSE" "${out}"
+assert_contains "archive warns on POST 403 capabilities" "HTTP 403: Forbidden" "${out}"
+assert_contains "archive prints Share portal URL after POST 403" "bundleId/edit/BID_SHARE" "${out}"
+
+c12c_bad="${AG_DIR}/c12c_corrupt_profile"
+mkdir -p "${c12c_bad}"
+: > "${c12c_bad}/keychain.pem"
+: > "${c12c_bad}/reqs.jsonl"
+: > "${c12c_bad}/security.log"
+cat > "${c12c_bad}/state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_HOST", "attributes": {"identifier": "is.suo.impromptu", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_HOST/bundleIdCapabilities?limit=200": {
+      "status": 200, "body": {"data": [{"id": "CAP_HOST", "attributes": {"capabilityType": "APP_GROUPS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_HOST/profiles?${ASC_PROF_QS}": {
+      "status": 200, "body": {"data": [{"id": "P_BAD", "attributes": {"name": "Bad", "profileState": "ACTIVE", "profileType": "IOS_APP_DEVELOPMENT", "profileContent": "${AG_PROF_CORRUPT}"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.LiveActivity&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_LA", "attributes": {"identifier": "is.suo.impromptu.LiveActivity", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.NotificationService&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_NSE", "attributes": {"identifier": "is.suo.impromptu.NotificationService", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_NSE/bundleIdCapabilities?limit=200": {
+      "status": 200, "body": {"data": [{"id": "CAP_NSE", "attributes": {"capabilityType": "APP_GROUPS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_NSE/profiles?${ASC_PROF_QS}": {
+      "status": 500, "body": {"errors": [{"title": "Profiles Down"}]}
+    },
+    "GET ${ASC_V1}/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.share&limit=200": {
+      "status": 200, "body": {"data": [{"id": "BID_SHARE", "attributes": {"identifier": "is.suo.impromptu.share", "platform": "IOS"}}]}
+    },
+    "GET ${ASC_V1}/bundleIds/BID_SHARE/bundleIdCapabilities?limit=200": {
+      "status": 200, "body": {"data": []}
+    },
+    "POST ${ASC_V1}/bundleIdCapabilities": {
+      "status": 409, "body": {"errors": [{"title": "Entity Error", "detail": "rejected"}]}
+    }
+  }
+}
+JSON
+rc=0
+out="$(IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=0 run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c12c_bad}")" || rc=$?
+assert_eq "archive corrupt profile / profiles 500 / unresolved 409 exits 0" "0" "${rc}"
+assert_not_contains "archive does not verify corrupt ACTIVE profileContent" \
+  "Verified App Group 'group.is.suo.impromptu' in ACTIVE provisioning profile for is.suo.impromptu" "${out}"
+assert_contains "archive prints portal URL on corrupt ACTIVE profileContent" "bundleId/edit/BID_HOST" "${out}"
+assert_contains "archive warns on profiles GET 500" "HTTP 500: Profiles Down" "${out}"
+assert_contains "archive prints portal URL on profiles GET 500" "bundleId/edit/BID_NSE" "${out}"
+assert_contains "archive warns when 409 re-query still lacks APP_GROUPS" "HTTP 409: Entity Error: rejected" "${out}"
+assert_contains "archive prints portal URL on unresolved 409" "bundleId/edit/BID_SHARE" "${out}"
+
+# 15e-12d. bootstrap_testflight.sh: hermetic end-to-end APP_GROUPS parity, idempotency,
+# profile CMS plist check, traversal/error safety, and zero secret leaks in argv or logs.
+if [[ -n "${REAL_OPENSSL}" ]]; then
+  c12d="${AG_DIR}/c12d_bootstrap"
+  mkdir -p "${c12d}/bin"
+  "${REAL_OPENSSL}" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "${c12d}/key.p8" >/dev/null 2>&1
+  chmod 0600 "${c12d}/key.p8"
+  cat > "${c12d}/fake_curl.py" <<'PY'
+import json, os, pathlib, sys
+
+argv = sys.argv[1:]
+for a in argv:
+    assert "Bearer " not in a and "eyJ" not in a, "JWT leaked into curl argv"
+method = "GET"
+out_path = ""
+body_path = ""
+url = ""
+i = 0
+while i < len(argv):
+    arg = argv[i]
+    if arg == "-X":
+        method = argv[i + 1]; i += 2
+    elif arg == "-o":
+        out_path = argv[i + 1]; i += 2
+    elif arg == "--data-binary":
+        body_path = argv[i + 1].lstrip("@"); i += 2
+    elif arg in ("-K", "-H", "-w", "--connect-timeout", "--max-time"):
+        i += 2
+    elif arg.startswith("-"):
+        i += 1
+    else:
+        url = arg; i += 1
+
+entry = {"method": method, "url": url}
+if body_path:
+    entry["body"] = json.loads(pathlib.Path(body_path).read_text(encoding="utf-8"))
+log_path = pathlib.Path(os.environ["STUB_BOOT_REQ_LOG"])
+prior = 0
+if log_path.exists():
+    for ln in log_path.read_text(encoding="utf-8").splitlines():
+        if ln.strip():
+            prev = json.loads(ln)
+            if prev.get("method") == method and prev.get("url") == url:
+                prior += 1
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry) + "\n")
+
+state = json.loads(pathlib.Path(os.environ["STUB_BOOT_STATE_FILE"]).read_text(encoding="utf-8"))
+spec = state["routes"].get(f"{method} {url}")
+if isinstance(spec, list):
+    spec = spec[min(prior, len(spec) - 1)]
+if spec is None:
+    sys.stderr.write(f"unmapped stub curl route: {method} {url}\n")
+    raise SystemExit(22)
+body = spec.get("body", "")
+raw = body if isinstance(body, str) else json.dumps(body)
+pathlib.Path(out_path).write_text(raw, encoding="utf-8")
+sys.stdout.write(str(int(spec["status"])))
+PY
+  cat > "${c12d}/bin/curl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${REAL_PYTHON3}" "${c12d}/fake_curl.py" "\$@"
+EOF
+  cat > "${c12d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "secret" && "${2:-}" == "set" ]]; then
+  cat >/dev/null
+fi
+exit 0
+EOF
+  chmod +x "${c12d}/bin/curl" "${c12d}/bin/gh"
+  "${REAL_PYTHON3}" - "${c12a}/state.json" "${c12d}/state.json" "${c12c}/state.json" "${c12d}/err_state.json" "${ASC_V1}" <<'PY'
+import json, pathlib, sys
+ok_in, ok_out, err_in, err_out, asc_v1 = sys.argv[1:6]
+app_route = {
+    "status": 200,
+    "body": {"data": [{"id": "APP_1", "attributes": {"bundleId": "is.suo.impromptu", "name": "Impromptu"}}]},
+}
+for src, dst in ((ok_in, ok_out), (err_in, err_out)):
+    doc = json.loads(pathlib.Path(src).read_text(encoding="utf-8"))
+    doc["routes"][f"GET {asc_v1}/apps?filter%5BbundleId%5D=is.suo.impromptu&limit=20"] = app_route
+    pathlib.Path(dst).write_text(json.dumps(doc), encoding="utf-8")
+PY
+  : > "${c12d}/reqs.jsonl"
+  rc=0
+  out="$(env PATH="${c12d}/bin:${ASC_REAL_OSSL_BIN}:${NO_XCODE_BIN}" TMPDIR="${WORK_DIR}" \
+    STUB_BOOT_STATE_FILE="${c12d}/state.json" STUB_BOOT_REQ_LOG="${c12d}/reqs.jsonl" \
+    bash "${REPO_ROOT}/mobile/ios/scripts/bootstrap_testflight.sh" \
+      --team ABCDE12345 --key-id KEYID12345 \
+      --issuer-id 00000000-0000-4000-8000-000000000000 \
+      --key-path "${c12d}/key.p8" \
+      --skip-trigger --no-wait 2>&1)" || rc=$?
+  assert_eq "bootstrap_testflight.sh APP_GROUPS parity run exits 0" "0" "${rc}"
+  boot_parity="$("${REAL_PYTHON3}" "${AG_PARITY_PY}" verify "${REPO_ROOT}/mobile/ios" "${c12d}/reqs.jsonl" "${AG_DIR}/id_map.json" "is.suo.impromptu.NotificationService,is.suo.impromptu.share" 2>&1)" || true
+  assert_eq "bootstrap_testflight.sh matches *.entitlements APP_GROUPS parity and POST payloads" "ok" "${boot_parity}"
+  assert_contains "bootstrap verifies existing host APP_GROUPS and ACTIVE profile" \
+    "App Group 'group.is.suo.impromptu' verified in ACTIVE provisioning profile for is.suo.impromptu" "${out}"
+  assert_not_contains "bootstrap omits portal note for verified host profile" "bundleId/edit/BID_HOST" "${out}"
+  assert_not_contains "bootstrap omits portal note for verified NSE profile" "bundleId/edit/BID_NSE" "${out}"
+  assert_contains "bootstrap enables APP_GROUPS on existing Share Bundle ID" \
+    "Enabled APP_GROUPS capability on is.suo.impromptu.share (id=CAP_SHARE)" "${out}"
+  assert_contains "bootstrap prints direct portal edit URL for unbound Share Bundle ID" \
+    "https://developer.apple.com/account/resources/identifiers/bundleId/edit/BID_SHARE" "${out}"
+  assert_contains "bootstrap portal note gives Configure -> Continue -> Save -> Confirm steps" \
+    "App Groups -> Configure -> check 'group.is.suo.impromptu' -> Continue -> Save -> Confirm" "${out}"
+  assert_not_contains "bootstrap omits portal note for LiveActivity" "bundleId/edit/BID_LA" "${out}"
+  assert_not_contains "bootstrap never logs Bearer header" "Bearer " "${out}"
+  assert_not_contains "bootstrap never logs JWT token" "eyJ" "${out}"
+  assert_not_contains "bootstrap never logs profile UDIDs" "UDID_FIXTURE_DO_NOT_LOG" "${out}"
+
+  : > "${c12d}/err_reqs.jsonl"
+  rc=0
+  out="$(env PATH="${c12d}/bin:${ASC_REAL_OSSL_BIN}:${NO_XCODE_BIN}" TMPDIR="${WORK_DIR}" \
+    STUB_BOOT_STATE_FILE="${c12d}/err_state.json" STUB_BOOT_REQ_LOG="${c12d}/err_reqs.jsonl" \
+    bash "${REPO_ROOT}/mobile/ios/scripts/bootstrap_testflight.sh" \
+      --team ABCDE12345 --key-id KEYID12345 \
+      --issuer-id 00000000-0000-4000-8000-000000000000 \
+      --key-path "${c12d}/key.p8" \
+      --skip-trigger --no-wait 2>&1)" || rc=$?
+  assert_eq "bootstrap_testflight.sh capability errors stay non-fatal (exit 0)" "0" "${rc}"
+  c12d_err_reqs="$(cat "${c12d}/err_reqs.jsonl")"
+  assert_not_contains "bootstrap never sends ASC request for traversal Bundle ID" "EVIL" "${c12d_err_reqs}"
+  assert_not_contains "bootstrap never emits portal edit URL for traversal Bundle ID" "bundleId/edit/.." "${out}"
+  assert_not_contains "bootstrap never blindly POSTs APP_GROUPS after GET 500" '"id": "BID_NSE"' "${c12d_err_reqs}"
+  assert_contains "bootstrap prints NSE portal URL after GET 500" "bundleId/edit/BID_NSE" "${out}"
+  assert_contains "bootstrap prints Share portal URL after POST 403" "bundleId/edit/BID_SHARE" "${out}"
+fi
+
 # 15b. Zone A OTA bundle packing parity (sync_bundle.sh) & iOS scheme-handler/watchdog wiring.
 za_fx="${WORK_DIR}/zone_a_bundle_fx"
 mkdir -p "${za_fx}/mobile/ios/Config" "${za_fx}/ui/dist"
@@ -2842,7 +3507,7 @@ PY
 pass "iOS Zone A OTA keeps capacitor://localhost ZoneASchemeHandler confinement and wires boot watchdog"
 
 # 16. Ensure archive_testflight.sh and select_xcode.sh left no stray temp directories behind.
-stray="$(ls -d "${WORK_DIR}"/impromptu-asc.* "${WORK_DIR}"/impromptu-xcode.* 2>/dev/null || true)"
+stray="$(ls -d "${WORK_DIR}"/impromptu-asc.* "${WORK_DIR}"/impromptu-asc-bootstrap.* "${WORK_DIR}"/impromptu-xcode.* 2>/dev/null || true)"
 assert_eq "scripts leave no stray temp directories" "" "${stray}"
 
 echo "=== [ios_toolchain_test] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="

@@ -24,6 +24,10 @@ readonly DEFAULT_SHARE_NAME="Impromptu Share"
 readonly SHARE_BUNDLE_SUFFIX=".share"
 readonly DEFAULT_APP_SKU="impromptu-ios"
 readonly ASC_API_BASE="https://api.appstoreconnect.apple.com/v1"
+readonly ASC_PROFILES_QUERY="fields%5Bprofiles%5D=name,profileState,profileType,profileContent&limit=200"
+readonly APPLE_PORTAL_APP_GROUPS_URL="https://developer.apple.com/account/resources/identifiers/list/applicationGroup"
+readonly APPLE_PORTAL_BUNDLE_ID_EDIT_URL="https://developer.apple.com/account/resources/identifiers/bundleId/edit"
+readonly APPLE_PORTAL_BUNDLE_ID_LIST_URL="https://developer.apple.com/account/resources/identifiers/list/bundleId"
 readonly ASC_APPS_URL="https://appstoreconnect.apple.com/apps"
 readonly ASC_API_KEYS_URL="https://appstoreconnect.apple.com/access/integrations/api"
 
@@ -49,7 +53,9 @@ Usage: mobile/ios/scripts/bootstrap_testflight.sh \\
 
 Idempotently bootstrap Impromptu iOS TestFlight delivery:
   1. Sign a short-lived ES256 App Store Connect JWT locally (zero pip deps).
-  2. Verify or register the iOS Bundle ID via the App Store Connect REST API.
+  2. Verify or register the iOS Bundle IDs, enable APP_GROUPS on App-Group-entitled
+     targets, and inspect profiles via the App Store Connect REST API (printing
+     direct Apple Developer Portal links when App Group container binding is needed).
   3. Upload APPLE_DEVELOPMENT_TEAM, ASC_API_KEY_ID, ASC_API_ISSUER_ID, and
      ASC_API_KEY_P8_BASE64 to GitHub Actions secrets via stdin (plus
      IMP_IOS_BUNDLE_IDENTIFIER repo variable when a non-default bundle ID is used).
@@ -479,6 +485,8 @@ print_manual_trigger_cmd() {
 # Always validate local ES256 JWT generation (even in --dry-run, zero network).
 refresh_asc_jwt
 
+APP_GROUP_ID="group.${BUNDLE_ID}"
+
 if [[ "${DRY_RUN}" == "1" ]]; then
   cat <<EOF
 [bootstrap] Dry-run validation passed (zero network calls made, zero secrets printed).
@@ -486,11 +494,13 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   team:        ${TEAM_ID}
   key-id:      ${KEY_ID}
   bundle-id:   ${BUNDLE_ID}
+  app-group:   ${APP_GROUP_ID}
   version:     $(version_label)
   asc-jwt:     ES256 P-256 signature generated & staged in 0600 temp config
 
 Planned steps:
   1. GET/POST ${ASC_API_BASE}/bundleIds (identifier=${BUNDLE_ID} + ${BUNDLE_ID}${LIVE_ACTIVITY_BUNDLE_SUFFIX} + ${BUNDLE_ID}${NOTIFICATION_SERVICE_BUNDLE_SUFFIX} + ${BUNDLE_ID}${SHARE_BUNDLE_SUFFIX}, platform=IOS)
+     + GET /bundleIds/<id>/bundleIdCapabilities + POST ${ASC_API_BASE}/bundleIdCapabilities (APP_GROUPS) & GET /bundleIds/<id>/profiles (${APP_GROUP_ID}) for ${BUNDLE_ID}, ${BUNDLE_ID}${NOTIFICATION_SERVICE_BUNDLE_SUFFIX}, ${BUNDLE_ID}${SHARE_BUNDLE_SUFFIX}
   2. gh secret set --repo ${REPO} (via stdin): APPLE_DEVELOPMENT_TEAM, ASC_API_KEY_ID, ASC_API_ISSUER_ID, ASC_API_KEY_P8_BASE64
 EOF
   if [[ "${BUNDLE_ID}" != "${DEFAULT_BUNDLE_ID}" ]]; then
@@ -530,16 +540,258 @@ for item in doc.get("data") or []:
 PY
 }
 
+print_app_group_portal_note() {
+  local resource_id="$1"
+  local app_group_id="$2"
+  local reason="$3"
+  local url="${APPLE_PORTAL_BUNDLE_ID_LIST_URL}"
+  if [[ "${resource_id}" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
+    url="${APPLE_PORTAL_BUNDLE_ID_EDIT_URL}/${resource_id}"
+  fi
+  printf "  [note] %s. Apple's App Store Connect REST API cannot create or attach an App Group container identifier with an API key; ensure '%s' exists at %s, then open %s (App Groups -> Configure -> check '%s' -> Continue -> Save -> Confirm).\n" \
+    "${reason}" "${app_group_id}" "${APPLE_PORTAL_APP_GROUPS_URL}" "${url}" "${app_group_id}"
+}
+
+parse_app_groups_capability_resp() {
+  local out_file="$1"
+  python3 - "${RESP_BODY}" > "${out_file}" <<'PY'
+import json, pathlib, sys
+
+def sanitize(raw, default="enabled"):
+    if not isinstance(raw, str):
+        return default
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in raw).strip()
+    return cleaned[:128] if cleaned else default
+
+try:
+    doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"))
+except json.JSONDecodeError:
+    print("malformed")
+    raise SystemExit(0)
+data = doc.get("data") if isinstance(doc, dict) else None
+if not isinstance(data, list):
+    print("malformed")
+    raise SystemExit(0)
+for item in data:
+    if not isinstance(item, dict):
+        continue
+    attrs = item.get("attributes")
+    if isinstance(attrs, dict) and attrs.get("capabilityType") == "APP_GROUPS":
+        print(f"present\t{sanitize(item.get('id'))}")
+        raise SystemExit(0)
+print("absent")
+PY
+}
+
+ensure_app_groups_capability() {
+  local target_id="$1"
+  local resource_id="$2"
+  local app_group_id="$3"
+  local newly_created="$4"
+  if [[ ! "${resource_id}" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
+    printf '  [warn] Unexpected Bundle ID resource identifier for %s; skipping APP_GROUPS API check.\n' "${target_id}" >&2
+    print_app_group_portal_note "" "${app_group_id}" "could not verify App Group '${app_group_id}' for ${target_id}"
+    return 0
+  fi
+
+  local tab_char=$'\t'
+  local cap_out="${WORK_DIR}/asc_cap_status.txt"
+  local cap_state=""
+  local cap_id=""
+  local cap_newly_enabled=0
+
+  asc_request GET "/bundleIds/${resource_id}/bundleIdCapabilities?limit=200"
+  if [[ "${ASC_HTTP_STATUS}" != "200" ]]; then
+    printf '  [warn] Could not query capabilities for %s (HTTP %s: %s).\n' \
+      "${target_id}" "${ASC_HTTP_STATUS}" "$(asc_error_summary)" >&2
+    print_app_group_portal_note "${resource_id}" "${app_group_id}" "could not verify APP_GROUPS capability for ${target_id}"
+    return 0
+  fi
+  parse_app_groups_capability_resp "${cap_out}"
+  cap_state="$(cat "${cap_out}")"
+  if [[ "${cap_state}" == "malformed" ]]; then
+    printf '  [warn] Could not query capabilities for %s (malformed response).\n' "${target_id}" >&2
+    print_app_group_portal_note "${resource_id}" "${app_group_id}" "could not verify APP_GROUPS capability for ${target_id}"
+    return 0
+  elif [[ "${cap_state}" == "present${tab_char}"* ]]; then
+    cap_id="${cap_state#*"${tab_char}"}"
+    printf '  [ok] APP_GROUPS capability already enabled on %s (id=%s)\n' "${target_id}" "${cap_id}"
+  else
+    python3 - "${REQ_BODY}" "${resource_id}" <<'PY'
+import json, pathlib, sys
+out, bundle_res_id = sys.argv[1:3]
+payload = {
+    "data": {
+        "type": "bundleIdCapabilities",
+        "attributes": {"capabilityType": "APP_GROUPS"},
+        "relationships": {
+            "bundleId": {"data": {"type": "bundleIds", "id": bundle_res_id}}
+        },
+    }
+}
+pathlib.Path(out).write_text(json.dumps(payload), encoding="utf-8")
+PY
+    asc_request POST "/bundleIdCapabilities" "${REQ_BODY}"
+    if [[ "${ASC_HTTP_STATUS}" == "200" || "${ASC_HTTP_STATUS}" == "201" ]]; then
+      python3 - "${RESP_BODY}" > "${cap_out}" <<'PY'
+import json, pathlib, sys
+try:
+    doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"))
+except json.JSONDecodeError:
+    doc = {}
+data = doc.get("data") if isinstance(doc, dict) else None
+raw = data.get("id") if isinstance(data, dict) else None
+cleaned = "".join(ch if ch.isprintable() else " " for ch in raw).strip()[:128] if isinstance(raw, str) else ""
+print(cleaned or "enabled")
+PY
+      cap_id="$(cat "${cap_out}")"
+      cap_newly_enabled=1
+      printf '  [ok] Enabled APP_GROUPS capability on %s (id=%s)\n' "${target_id}" "${cap_id}"
+    elif [[ "${ASC_HTTP_STATUS}" == "409" ]]; then
+      local post_err
+      post_err="$(asc_error_summary)"
+      asc_request GET "/bundleIds/${resource_id}/bundleIdCapabilities?limit=200"
+      cap_state=""
+      if [[ "${ASC_HTTP_STATUS}" == "200" ]]; then
+        parse_app_groups_capability_resp "${cap_out}"
+        cap_state="$(cat "${cap_out}")"
+      fi
+      if [[ "${cap_state}" == "present${tab_char}"* ]]; then
+        cap_id="${cap_state#*"${tab_char}"}"
+        printf '  [ok] APP_GROUPS capability already enabled on %s (id=%s)\n' "${target_id}" "${cap_id}"
+      else
+        printf '  [warn] Could not enable APP_GROUPS capability on %s (HTTP 409: %s).\n' "${target_id}" "${post_err}" >&2
+        print_app_group_portal_note "${resource_id}" "${app_group_id}" "APP_GROUPS capability is not confirmed on ${target_id}"
+        return 0
+      fi
+    else
+      printf '  [warn] Could not enable APP_GROUPS capability on %s (HTTP %s: %s).\n' \
+        "${target_id}" "${ASC_HTTP_STATUS}" "$(asc_error_summary)" >&2
+      print_app_group_portal_note "${resource_id}" "${app_group_id}" "APP_GROUPS capability is not confirmed on ${target_id}"
+      return 0
+    fi
+  fi
+
+  asc_request GET "/bundleIds/${resource_id}/profiles?${ASC_PROFILES_QUERY}"
+  if [[ "${ASC_HTTP_STATUS}" != "200" ]]; then
+    printf '  [warn] Could not inspect provisioning profiles for %s (HTTP %s: %s).\n' \
+      "${target_id}" "${ASC_HTTP_STATUS}" "$(asc_error_summary)" >&2
+    print_app_group_portal_note "${resource_id}" "${app_group_id}" "could not verify App Group '${app_group_id}' in profiles for ${target_id}"
+    return 0
+  fi
+
+  local prof_out="${WORK_DIR}/asc_profile_status.txt"
+  python3 - "${RESP_BODY}" "${app_group_id}" "${newly_created}" "${cap_newly_enabled}" > "${prof_out}" <<'PY'
+import base64, binascii, json, pathlib, plistlib, sys
+
+resp_path, app_group_id, newly_created, cap_newly_enabled = sys.argv[1:5]
+ios_types = frozenset({"IOS_APP_DEVELOPMENT", "IOS_APP_STORE"})
+
+def sanitize(raw, default="unknown"):
+    if not isinstance(raw, str):
+        return default
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in raw).strip()
+    return cleaned[:128] if cleaned else default
+
+def extract_groups(raw_b64):
+    if not isinstance(raw_b64, str):
+        return None
+    compact = "".join(raw_b64.split())
+    if not compact:
+        return None
+    try:
+        der = base64.b64decode(compact.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        return None
+    start = der.find(b"<?xml")
+    if start < 0:
+        start = der.find(b"<plist")
+    if start < 0:
+        return None
+    end = der.find(b"</plist>", start)
+    if end < 0:
+        return None
+    try:
+        plist = plistlib.loads(der[start : end + len(b"</plist>")], fmt=plistlib.FMT_XML)
+    except Exception:
+        return None
+    ents = plist.get("Entitlements") if isinstance(plist, dict) else None
+    if not isinstance(ents, dict):
+        return None
+    groups = ents.get("com.apple.security.application-groups")
+    if groups is None:
+        return []
+    if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
+        return None
+    return groups
+
+try:
+    doc = json.loads(pathlib.Path(resp_path).read_text(encoding="utf-8", errors="replace"))
+except json.JSONDecodeError:
+    print("malformed")
+    raise SystemExit(0)
+data = doc.get("data") if isinstance(doc, dict) else None
+if not isinstance(data, list):
+    print("malformed")
+    raise SystemExit(0)
+
+active_with = []
+active_missing = []
+observed = []
+for item in data:
+    if not isinstance(item, dict):
+        continue
+    attrs = item.get("attributes")
+    if not isinstance(attrs, dict) or attrs.get("profileType") not in ios_types:
+        continue
+    name = sanitize(attrs.get("name"), "unnamed")
+    state = sanitize(attrs.get("profileState"), "UNKNOWN")
+    groups = extract_groups(attrs.get("profileContent"))
+    if groups is None:
+        observed.append(f"{name} [{state}]=<unreadable>")
+        if state == "ACTIVE":
+            active_missing.append(name)
+        continue
+    observed.append(f"{name} [{state}]={[sanitize(g, '') for g in groups]}")
+    if state == "ACTIVE":
+        if app_group_id in groups:
+            active_with.append(name)
+        else:
+            active_missing.append(name)
+
+if active_with and not active_missing and newly_created != "1" and cap_newly_enabled != "1":
+    print(f"verified\t{active_with[0]}")
+else:
+    detail = f"observed: {', '.join(observed[:5])}" if observed else "no iOS provisioning profiles found yet"
+    if len(observed) > 5:
+        detail += f" (+{len(observed) - 5} more)"
+    print(f"missing\t{detail}")
+PY
+  local prof_state
+  prof_state="$(cat "${prof_out}")"
+  if [[ "${prof_state}" == "verified${tab_char}"* ]]; then
+    printf "  [ok] App Group '%s' verified in ACTIVE provisioning profile for %s (%s)\n" \
+      "${app_group_id}" "${target_id}" "${prof_state#*"${tab_char}"}"
+  elif [[ "${prof_state}" == "malformed" ]]; then
+    printf '  [warn] Could not inspect provisioning profiles for %s (malformed response).\n' "${target_id}" >&2
+    print_app_group_portal_note "${resource_id}" "${app_group_id}" "could not verify App Group '${app_group_id}' in profiles for ${target_id}"
+  else
+    print_app_group_portal_note "${resource_id}" "${app_group_id}" \
+      "App Group '${app_group_id}' is not yet verified in all ACTIVE iOS provisioning profiles for ${target_id} (${prof_state#*"${tab_char}"})"
+  fi
+}
+
 ensure_bundle_id() {
   local target_id="$1"
   local display_name="$2"
+  local app_group_id="${3:-}"
   local resource_id
+  local newly_created=0
   resource_id="$(find_exact_bundle_id "${target_id}")"
   if [[ -n "${resource_id}" ]]; then
     printf '  [ok] Bundle ID already registered: %s (id=%s)\n' "${target_id}" "${resource_id}"
-    return 0
-  fi
-  python3 - "${REQ_BODY}" "${target_id}" "${display_name}" <<'PY'
+  else
+    python3 - "${REQ_BODY}" "${target_id}" "${display_name}" <<'PY'
 import json, pathlib, sys
 out, identifier, name = sys.argv[1:4]
 payload = {
@@ -554,27 +806,32 @@ payload = {
 }
 pathlib.Path(out).write_text(json.dumps(payload), encoding="utf-8")
 PY
-  asc_request POST "/bundleIds" "${REQ_BODY}"
-  if [[ "${ASC_HTTP_STATUS}" == "200" || "${ASC_HTTP_STATUS}" == "201" ]]; then
-    BUNDLE_ID_FILE="${WORK_DIR}/bundle_resource_id.txt"
-    python3 - "${RESP_BODY}" > "${BUNDLE_ID_FILE}" <<'PY'
+    asc_request POST "/bundleIds" "${REQ_BODY}"
+    if [[ "${ASC_HTTP_STATUS}" == "200" || "${ASC_HTTP_STATUS}" == "201" ]]; then
+      BUNDLE_ID_FILE="${WORK_DIR}/bundle_resource_id.txt"
+      python3 - "${RESP_BODY}" > "${BUNDLE_ID_FILE}" <<'PY'
 import json, pathlib, sys
 doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 print((doc.get("data") or {}).get("id") or "")
 PY
-    resource_id="$(cat "${BUNDLE_ID_FILE}")"
-    [[ -n "${resource_id}" ]] || die "Bundle ID creation succeeded for '${target_id}' but returned no resource ID."
-    printf '  [ok] Registered Bundle ID: %s (id=%s)\n' "${target_id}" "${resource_id}"
-  elif [[ "${ASC_HTTP_STATUS}" == "409" ]]; then
-    CREATE_ERR="$(asc_error_summary)"
-    resource_id="$(find_exact_bundle_id "${target_id}")"
-    if [[ -n "${resource_id}" ]]; then
-      printf '  [ok] Bundle ID already registered: %s (id=%s)\n' "${target_id}" "${resource_id}"
+      resource_id="$(cat "${BUNDLE_ID_FILE}")"
+      [[ -n "${resource_id}" ]] || die "Bundle ID creation succeeded for '${target_id}' but returned no resource ID."
+      newly_created=1
+      printf '  [ok] Registered Bundle ID: %s (id=%s)\n' "${target_id}" "${resource_id}"
+    elif [[ "${ASC_HTTP_STATUS}" == "409" ]]; then
+      CREATE_ERR="$(asc_error_summary)"
+      resource_id="$(find_exact_bundle_id "${target_id}")"
+      if [[ -n "${resource_id}" ]]; then
+        printf '  [ok] Bundle ID already registered: %s (id=%s)\n' "${target_id}" "${resource_id}"
+      else
+        die "Bundle ID '${target_id}' is unavailable (HTTP 409): ${CREATE_ERR}. Pass --bundle-id <your.reverse.dns> if another team owns it."
+      fi
     else
-      die "Bundle ID '${target_id}' is unavailable (HTTP 409): ${CREATE_ERR}. Pass --bundle-id <your.reverse.dns> if another team owns it."
+      asc_fail_with_hint "failed to register Bundle ID '${target_id}'"
     fi
-  else
-    asc_fail_with_hint "failed to register Bundle ID '${target_id}'"
+  fi
+  if [[ -n "${app_group_id}" ]]; then
+    ensure_app_groups_capability "${target_id}" "${resource_id}" "${app_group_id}" "${newly_created}"
   fi
 }
 
@@ -583,10 +840,10 @@ NOTIFICATION_SERVICE_BUNDLE_ID="${BUNDLE_ID}${NOTIFICATION_SERVICE_BUNDLE_SUFFIX
 SHARE_BUNDLE_ID="${BUNDLE_ID}${SHARE_BUNDLE_SUFFIX}"
 printf '[1/4] Checking Bundle IDs %s, %s, %s, and %s in App Store Connect...\n' \
   "${BUNDLE_ID}" "${LIVE_ACTIVITY_BUNDLE_ID}" "${NOTIFICATION_SERVICE_BUNDLE_ID}" "${SHARE_BUNDLE_ID}"
-ensure_bundle_id "${BUNDLE_ID}" "${DEFAULT_APP_NAME}"
-ensure_bundle_id "${LIVE_ACTIVITY_BUNDLE_ID}" "${DEFAULT_LIVE_ACTIVITY_NAME}"
-ensure_bundle_id "${NOTIFICATION_SERVICE_BUNDLE_ID}" "${DEFAULT_NOTIFICATION_SERVICE_NAME}"
-ensure_bundle_id "${SHARE_BUNDLE_ID}" "${DEFAULT_SHARE_NAME}"
+ensure_bundle_id "${BUNDLE_ID}" "${DEFAULT_APP_NAME}" "${APP_GROUP_ID}"
+ensure_bundle_id "${LIVE_ACTIVITY_BUNDLE_ID}" "${DEFAULT_LIVE_ACTIVITY_NAME}" ""
+ensure_bundle_id "${NOTIFICATION_SERVICE_BUNDLE_ID}" "${DEFAULT_NOTIFICATION_SERVICE_NAME}" "${APP_GROUP_ID}"
+ensure_bundle_id "${SHARE_BUNDLE_ID}" "${DEFAULT_SHARE_NAME}" "${APP_GROUP_ID}"
 
 printf '[2/4] Uploading 4 GitHub Actions signing secrets to %s (via stdin)...\n' "${REPO}"
 printf '%s' "${TEAM_ID}" | gh secret set APPLE_DEVELOPMENT_TEAM --repo "${REPO}"
