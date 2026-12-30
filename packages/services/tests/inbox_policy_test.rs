@@ -4716,10 +4716,12 @@ fn inbox_human_authority_enforces_symmetric_direct_initiator_and_privilege_clamp
         let dec_owner = seed_canonical_decision(store, &["role:owner"]);
         let dec_admin = seed_canonical_decision(store, &["role:admin"]);
         let dec_dave = seed_canonical_decision(store, &["human:dave"]);
+        let dec_human = seed_canonical_decision(store, &["role:human"]);
         let dec_answered = seed_answered_canonical_decision(store, &["role:owner"]);
         let leg_owner = seed_legacy_decision(store, "inbox:leg-owner", &["role:owner"]);
         let leg_admin = seed_legacy_decision(store, "inbox:leg-admin", &["role:admin"]);
         let leg_dave = seed_legacy_decision(store, "inbox:leg-dave", &["human:dave"]);
+        let leg_human = seed_legacy_decision(store, "inbox:leg-human", &["role:human"]);
 
         let inbox_v = InboxResponseValidator::new(tenancy);
         let sf = Some(store.scoped_state_fn(STORE_PRINCIPAL));
@@ -4857,6 +4859,174 @@ fn inbox_human_authority_enforces_symmetric_direct_initiator_and_privilege_clamp
             }
         }
 
+        let carol_owner_only: [(&str, Vec<CommitOp>); 5] = [
+            ("inbox/role:owner", legacy_decision_answer_ops(&leg_owner, "human:carol", None)),
+            (
+                "inbox/override",
+                legacy_decision_answer_ops(&leg_dave, "human:carol", Some("human:dave")),
+            ),
+            ("dec/role:owner", canonical_decision_answer_ops(&dec_owner, "human:carol", None)),
+            (
+                "dec/override",
+                canonical_decision_answer_ops(&dec_dave, "human:carol", Some("human:dave")),
+            ),
+            ("dec/awaits_answered", canonical_decision_awaits_ops(&dec_answered, "human:carol")),
+        ];
+        let carol_member_cases: [(&str, Vec<CommitOp>); 2] = [
+            ("inbox/role:human", legacy_decision_answer_ops(&leg_human, "human:carol", None)),
+            ("dec/role:human", canonical_decision_answer_ops(&dec_human, "human:carol", None)),
+        ];
+        let dave_admin_cases: [(&str, Vec<CommitOp>); 2] = [
+            ("inbox/role:admin", legacy_decision_answer_ops(&leg_admin, "human:dave", None)),
+            ("dec/role:admin", canonical_decision_answer_ops(&dec_admin, "human:dave", None)),
+        ];
+
+        // Request-provenance Admin honors downward meta.caller_privilege across all MultiUser
+        // branches: Some(None) drops a resolved non-guest to member authority, while Some(Admin),
+        // None, and Some(Owner) keep Admin (with direct initiator) without widening to Owner.
+        for (auth_prov, meta_prov) in [
+            (Some(CommitProvenance::Request), None),
+            (Some(CommitProvenance::Request), Some(CommitProvenance::Request)),
+            (Some(CommitProvenance::Directive), Some(CommitProvenance::Request)),
+        ] {
+            let mut clamped_req_admin = human_auth_ctx(
+                "human:carol",
+                auth_mu,
+                CommitPrivilege::Admin,
+                auth_prov,
+                (Some("human:carol"), Some("human:carol")),
+                Some(CommitPrivilege::None),
+            );
+            clamped_req_admin.meta.provenance = meta_prov;
+            for (case, ops) in &admin_cases {
+                let res = rt.block_on(inbox_v.validate(&clamped_req_admin, &[], ops, &sf));
+                assert!(
+                    matches!(res, Err(CommitError::PermissionDenied(_))),
+                    "{branch} {case} request admin ({auth_prov:?}/{meta_prov:?}) clamped to None must be denied, got {res:?}"
+                );
+            }
+            for (case, ops) in &carol_owner_only {
+                let res = rt.block_on(inbox_v.validate(&clamped_req_admin, &[], ops, &sf));
+                assert!(
+                    matches!(res, Err(CommitError::PermissionDenied(_))),
+                    "{branch} {case} request admin ({auth_prov:?}/{meta_prov:?}) clamped to None must be denied owner op, got {res:?}"
+                );
+            }
+            for (case, ops) in &carol_member_cases {
+                let res = rt.block_on(inbox_v.validate(&clamped_req_admin, &[], ops, &sf));
+                assert!(
+                    res.is_ok(),
+                    "{branch} {case} request admin ({auth_prov:?}/{meta_prov:?}) clamped to None must keep member access, got {res:?}"
+                );
+            }
+            for cap in [Some(CommitPrivilege::Admin), None, Some(CommitPrivilege::Owner)] {
+                let mut ctx = human_auth_ctx(
+                    "human:carol",
+                    auth_mu,
+                    CommitPrivilege::Admin,
+                    auth_prov,
+                    (Some("human:carol"), Some("human:carol")),
+                    cap,
+                );
+                ctx.meta.provenance = meta_prov;
+                for (case, ops) in &admin_cases {
+                    let res = rt.block_on(inbox_v.validate(&ctx, &[], ops, &sf));
+                    assert!(
+                        res.is_ok(),
+                        "{branch} {case} request admin ({auth_prov:?}/{meta_prov:?}) cap={cap:?} must succeed, got {res:?}"
+                    );
+                }
+                for (case, ops) in &carol_owner_only {
+                    let res = rt.block_on(inbox_v.validate(&ctx, &[], ops, &sf));
+                    assert!(
+                        matches!(res, Err(CommitError::PermissionDenied(_))),
+                        "{branch} {case} request admin ({auth_prov:?}/{meta_prov:?}) cap={cap:?} must not widen to owner, got {res:?}"
+                    );
+                }
+            }
+        }
+        // Some(Owner) never widens Admin to Owner even under Directive, and never widens a
+        // Member/None caller to Admin.
+        let dir_admin_owner_cap = human_auth_ctx(
+            "human:carol",
+            auth_mu,
+            CommitPrivilege::Admin,
+            Some(CommitProvenance::Directive),
+            (Some("human:carol"), Some("human:carol")),
+            Some(CommitPrivilege::Owner),
+        );
+        for (case, ops) in &carol_owner_only {
+            let res = rt.block_on(inbox_v.validate(&dir_admin_owner_cap, &[], ops, &sf));
+            assert!(
+                matches!(res, Err(CommitError::PermissionDenied(_))),
+                "{branch} {case} directive admin cap=Owner must not widen to owner, got {res:?}"
+            );
+        }
+        for prov in [CommitProvenance::Request, CommitProvenance::Directive] {
+            for cap in [Some(CommitPrivilege::Admin), Some(CommitPrivilege::Owner)] {
+                let dave_ctx = human_auth_ctx(
+                    "human:dave",
+                    auth_mu,
+                    CommitPrivilege::None,
+                    Some(prov),
+                    (Some("human:dave"), Some("human:dave")),
+                    cap,
+                );
+                for (case, ops) in &dave_admin_cases {
+                    let res = rt.block_on(inbox_v.validate(&dave_ctx, &[], ops, &sf));
+                    assert!(
+                        matches!(res, Err(CommitError::PermissionDenied(_))),
+                        "{branch} {case} member {prov:?} cap={cap:?} must not widen to admin, got {res:?}"
+                    );
+                }
+            }
+        }
+        // Owner + Directive + Some(Admin) stays clamped to Admin (p.min(cp)), while
+        // Owner + Request + Some(Admin) stays denied.
+        let owner_dir_admin = human_auth_ctx(
+            "human:alice",
+            auth_mu,
+            CommitPrivilege::Owner,
+            Some(CommitProvenance::Directive),
+            (Some("human:alice"), Some("human:alice")),
+            Some(CommitPrivilege::Admin),
+        );
+        for (case, ops) in [
+            ("inbox/role:admin", legacy_decision_answer_ops(&leg_admin, "human:alice", None)),
+            ("dec/role:admin", canonical_decision_answer_ops(&dec_admin, "human:alice", None)),
+        ] {
+            let res = rt.block_on(inbox_v.validate(&owner_dir_admin, &[], &ops, &sf));
+            assert!(
+                res.is_ok(),
+                "{branch} {case} owner directive cap=Admin must stay allowed, got {res:?}"
+            );
+        }
+        for (case, ops) in [
+            ("inbox/role:owner", legacy_decision_answer_ops(&leg_owner, "human:alice", None)),
+            ("dec/role:owner", canonical_decision_answer_ops(&dec_owner, "human:alice", None)),
+        ] {
+            let res = rt.block_on(inbox_v.validate(&owner_dir_admin, &[], &ops, &sf));
+            assert!(
+                matches!(res, Err(CommitError::PermissionDenied(_))),
+                "{branch} {case} owner directive cap=Admin must deny owner op, got {res:?}"
+            );
+        }
+        let owner_req_admin = human_auth_ctx(
+            "human:alice",
+            auth_mu,
+            CommitPrivilege::Owner,
+            Some(CommitProvenance::Request),
+            (Some("human:alice"), Some("human:alice")),
+            Some(CommitPrivilege::Admin),
+        );
+        for (case, ops) in &owner_cases {
+            let res = rt.block_on(inbox_v.validate(&owner_req_admin, &[], ops, &sf));
+            assert!(
+                matches!(res, Err(CommitError::PermissionDenied(_))),
+                "{branch} {case} owner request cap=Admin must be denied, got {res:?}"
+            );
+        }
+
         if branch == "tenancy_none_mu" {
             let clamped_owner = human_auth_ctx(
                 "human:alice",
@@ -4888,23 +5058,76 @@ fn inbox_human_authority_enforces_symmetric_direct_initiator_and_privilege_clamp
                     "tenancy_none_mu {case} non-request admin clamped to None must be denied, got {res:?}"
                 );
             }
-            // Request-provenance Admin keeps resolved auth.privilege when StoreHooks clears meta.
-            let req_admin = human_auth_ctx(
-                "human:carol",
-                true,
-                CommitPrivilege::Admin,
-                Some(CommitProvenance::Request),
-                (Some("human:carol"), Some("human:carol")),
-                Some(CommitPrivilege::None),
-            );
-            for (case, ops) in &admin_cases {
-                let res = rt.block_on(inbox_v.validate(&req_admin, &[], ops, &sf));
-                assert!(
-                    res.is_ok(),
-                    "tenancy_none_mu {case} request admin with meta None must stay allowed, got {res:?}"
-                );
-            }
         }
+    }
+}
+
+#[test]
+fn inbox_store_hooks_request_admin_honors_caller_privilege_clamp() {
+    use std::collections::BTreeSet;
+
+    let carol = Caller::new("human:carol");
+    let clamped_req = CommitMeta {
+        provenance: Some(CommitProvenance::Request),
+        caller_privilege: Some(CommitPrivilege::None),
+        ..Default::default()
+    };
+    let unclamped_req = CommitMeta {
+        provenance: Some(CommitProvenance::Request),
+        caller_privilege: None,
+        ..Default::default()
+    };
+
+    let roster_rbac = in_memory_store();
+    ensure_store_members_table(&roster_rbac).unwrap();
+    seed_roster_member(&roster_rbac, "human:alice", StoreMemberRole::Owner, StoreMemberStatus::Active);
+    seed_roster_member(&roster_rbac, "human:carol", StoreMemberRole::Admin, StoreMemberStatus::Active);
+    roster_rbac
+        .mutate_hook_context(|hctx| Plugin::register(&Rbac::new(RbacConfig::default()), hctx))
+        .unwrap();
+    roster_rbac
+        .register_commit_validator(Arc::new(InboxResponseValidator::default()))
+        .unwrap();
+
+    let static_no_resolver = in_memory_store();
+    let static_tenancy = TenancyMode::MultiUser {
+        owners: BTreeSet::from(["human:alice".to_string()]),
+        members: BTreeMap::from([("human:carol".to_string(), PrincipalRole::Admin)]),
+    };
+    static_no_resolver
+        .register_commit_validator(Arc::new(InboxResponseValidator::new(Some(static_tenancy))))
+        .unwrap();
+
+    for (label, store) in [
+        ("populated_roster_rbac", &roster_rbac),
+        ("static_multi_user_no_resolver", &static_no_resolver),
+    ] {
+        let dec_admin = seed_canonical_decision(store, &["role:admin"]);
+        let dec_human = seed_canonical_decision(store, &["role:human"]);
+        let leg_admin = seed_legacy_decision(store, "inbox:hook-leg-admin", &["role:admin"]);
+        let dec_ops = canonical_decision_answer_ops(&dec_admin, "human:carol", None);
+        let leg_ops = legacy_decision_answer_ops(&leg_admin, "human:carol", None);
+
+        for (case, ops) in [("dec/role:admin", &dec_ops), ("inbox/role:admin", &leg_ops)] {
+            let denied = store.commit_with_meta(&carol, &[], ops, clamped_req.clone());
+            assert!(
+                matches!(denied, Err(CommitError::PermissionDenied(_))),
+                "{label} {case} Request + Some(None) must be denied, got {denied:?}"
+            );
+            store
+                .commit_with_meta(&carol, &[], ops, unclamped_req.clone())
+                .unwrap_or_else(|e| panic!("{label} {case} Request + None must succeed: {e}"));
+        }
+        store
+            .commit_with_meta(
+                &carol,
+                &[],
+                &canonical_decision_answer_ops(&dec_human, "human:carol", None),
+                clamped_req.clone(),
+            )
+            .unwrap_or_else(|e| {
+                panic!("{label} dec/role:human Request + Some(None) must keep member access: {e}")
+            });
     }
 }
 

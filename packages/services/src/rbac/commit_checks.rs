@@ -421,23 +421,11 @@ pub(crate) async fn resolve_inbox_human_authority(
     };
     let direct_initiator = is_direct(ctx.meta.initiating_principal.as_deref())
         && is_direct(ctx.auth.initiating_principal.as_deref());
-    // StoreHooks sets meta.caller_privilege to None on Request provenance while keeping
-    // resolved Admin on auth.privilege unless the caller explicitly clamped it lower.
     let clamp = |p: CommitPrivilege| {
         if is_request && p == CommitPrivilege::Owner {
             return CommitPrivilege::None;
         }
-        match ctx.meta.caller_privilege {
-            Some(_)
-                if is_request
-                    && p == CommitPrivilege::Admin
-                    && ctx.auth.privilege >= CommitPrivilege::Admin =>
-            {
-                CommitPrivilege::Admin
-            }
-            Some(cp) => p.min(cp),
-            None => p,
-        }
+        ctx.meta.caller_privilege.map_or(p, |cp| p.min(cp))
     };
     let flags = match state.as_ref() {
         Some(sf) => read_human_actor_flags_state(sf, caller)
@@ -2480,5 +2468,10 @@ mod tests {
             assert!(matches!(g, Err(CommitError::PermissionDenied(_))), "{who}: {g:?}");
         }
         assert_eq!(resolve_inbox_human_authority(&mk_ctx("human:eve", true, adm, req), None, &sf).await.unwrap(), (false, true, true));
+        for (cap, want) in [(Some(none), (false, false, true)), (Some(adm), (false, true, true)), (None, (false, true, true)), (Some(own), (false, true, true))] {
+            let mut c = mk_ctx("human:alice", true, adm, req);
+            c.meta.caller_privilege = cap;
+            assert_eq!(resolve_inbox_human_authority(&c, None, &sf).await.unwrap(), want, "{cap:?}");
+        }
     }
 }

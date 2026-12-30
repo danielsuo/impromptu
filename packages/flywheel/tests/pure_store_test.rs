@@ -668,47 +668,53 @@ fn run_pure_store_parity(label: &str, store: &Store) {
         .unwrap_or_else(|e| panic!("[{label}] close with valid receipt: {e}"));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let sf = store.scoped_state_fn("store");
-    // Resolved Admin under Request provenance stays allowed when meta.caller_privilege is
-    // collapsed to Some(None), while explicit downgrade (auth.privilege = None) stays denied.
+    // Resolved Admin under Request provenance honors meta.caller_privilege: Some(None) is denied
+    // regardless of auth.privilege, while Some(Admin) and None succeed with direct initiator.
     let admin_patch = [CommitOp::PatchNode {
         id: "task-p1".into(),
         patch: json!({ "unpark_epoch": 3 }),
         actor: carol.principal.clone(),
     }];
-    let mk_admin_ctx = |privilege: CommitPrivilege| CommitValidateContext {
-        caller: carol.clone(),
-        auth: CommitCallerAuth {
-            multi_user: true,
-            privilege,
-            provenance: Some(CommitProvenance::Request),
-            initiating_principal: Some(carol.principal.clone()),
-        },
-        meta: CommitMeta {
-            provenance: Some(CommitProvenance::Request),
-            caller_privilege: Some(CommitPrivilege::None),
-            initiating_principal: Some(carol.principal.clone()),
+    let mk_admin_ctx = |privilege: CommitPrivilege, caller_privilege: Option<CommitPrivilege>| {
+        CommitValidateContext {
+            caller: carol.clone(),
+            auth: CommitCallerAuth {
+                multi_user: true,
+                privilege,
+                provenance: Some(CommitProvenance::Request),
+                initiating_principal: Some(carol.principal.clone()),
+            },
+            meta: CommitMeta {
+                provenance: Some(CommitProvenance::Request),
+                caller_privilege,
+                initiating_principal: Some(carol.principal.clone()),
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
+        }
     };
     let sf_opt = Some(sf.clone());
-    assert!(rt
-        .block_on(TaskUnparkValidator::new().validate(
-            &mk_admin_ctx(CommitPrivilege::Admin),
-            &[],
-            &admin_patch,
-            &sf_opt,
-        ))
-        .is_ok());
-    assert!(matches!(
-        rt.block_on(TaskUnparkValidator::new().validate(
-            &mk_admin_ctx(CommitPrivilege::None),
-            &[],
-            &admin_patch,
-            &sf_opt,
-        )),
-        Err(CommitError::PermissionDenied(_))
-    ));
+    for auth_priv in [CommitPrivilege::Admin, CommitPrivilege::None] {
+        assert!(matches!(
+            rt.block_on(TaskUnparkValidator::new().validate(
+                &mk_admin_ctx(auth_priv, Some(CommitPrivilege::None)),
+                &[],
+                &admin_patch,
+                &sf_opt,
+            )),
+            Err(CommitError::PermissionDenied(_))
+        ));
+    }
+    for cap in [Some(CommitPrivilege::Admin), None] {
+        assert!(rt
+            .block_on(TaskUnparkValidator::new().validate(
+                &mk_admin_ctx(CommitPrivilege::Admin, cap),
+                &[],
+                &admin_patch,
+                &sf_opt,
+            ))
+            .is_ok());
+    }
     let cl_out = rt
         .block_on(WorkspaceCleaner::new(cfg).on_after(
             &json!({ "kind": "node.put", "target": "task-p1" }),
@@ -1389,7 +1395,7 @@ async fn pure_store_multi_user_owner_and_admin_require_direct_init_without_maski
             "  HUMAN:Carol \t",
             CommitPrivilege::Admin,
             Some(CommitProvenance::Request),
-            Some(CommitPrivilege::None),
+            Some(CommitPrivilege::Admin),
         ),
         (
             "empty_auth_admin",
@@ -1691,6 +1697,254 @@ async fn landing_gate_rejects_malformed_initiating_principal_on_multi_user() {
     assert!(
         failures.is_empty(),
         "LandingGate initiating_principal checks failed:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn pure_store_caller_privilege_clamp_and_dual_role_tag_fallback() {
+    let unpark = TaskUnparkValidator::new();
+    let receipt = LandingReceiptValidator::new(vec!["agent:merge-bot".into()]).unwrap();
+    let cfg = FlywheelConfig::from_value(&json!({
+        "pure_store": true,
+        "landing": { "receipt_writers": ["agent:merge-bot"] }
+    }))
+    .unwrap();
+    let gate = LandingGate::new(cfg);
+
+    let populated = in_memory_store();
+    seed_store_members(&populated);
+    seed_raw_actor(&populated, "human:alice", &["human", "actor"]);
+    seed_raw_actor(&populated, "human:carol", &["human", "actor"]);
+    seed_raw_actor(&populated, "human:bob", &["human", "actor"]);
+    seed_raw_parked_task(&populated, "task-cp");
+    let populated_opt = Some(populated.scoped_state_fn(STORE_PRINCIPAL));
+
+    let empty_auth = in_memory_store();
+    ensure_empty_store_members(&empty_auth);
+    empty_auth.set_multi_user(true).expect("enable multi_user");
+    seed_raw_actor(&empty_auth, "human:alice", &["human", "actor"]);
+    seed_raw_actor(&empty_auth, "human:carol", &["human", "actor"]);
+    seed_raw_actor(&empty_auth, "human:bob", &["human", "actor"]);
+    seed_raw_parked_task(&empty_auth, "task-cp");
+    let empty_auth_opt = Some(empty_auth.scoped_state_fn(STORE_PRINCIPAL));
+
+    let (dir, req) = (Some(CommitProvenance::Directive), Some(CommitProvenance::Request));
+    let (own, adm, none) = (CommitPrivilege::Owner, CommitPrivilege::Admin, CommitPrivilege::None);
+    let mut failures = Vec::new();
+    let check_both = |failures: &mut Vec<String>,
+                      label: &str,
+                      expect_ok: bool,
+                      u: Result<(), CommitError>,
+                      r: Result<(), CommitError>| {
+        for (kind, res) in [("unpark", u), ("receipt", r)] {
+            if expect_ok {
+                if res.is_err() {
+                    failures.push(format!("{label} {kind} expected Ok, got {res:?}"));
+                }
+            } else if !matches!(res, Err(CommitError::PermissionDenied(_))) {
+                failures.push(format!("{label} {kind} expected PermissionDenied, got {res:?}"));
+            }
+        }
+    };
+
+    for (branch, sf) in [("populated", &populated_opt), ("empty_auth", &empty_auth_opt)] {
+        let cases = [
+            // Request-provenance Admin clamping and non-widening.
+            ("admin_req_none", "human:carol", adm, req, req, Some(none), false),
+            ("admin_req_admin", "human:carol", adm, req, req, Some(adm), true),
+            ("admin_req_unclamped", "human:carol", adm, req, req, None, true),
+            ("admin_req_owner_cap", "human:carol", adm, req, req, Some(own), true),
+            ("admin_meta_req_none", "human:carol", adm, dir, req, Some(none), false),
+            ("admin_dir_none", "human:carol", adm, dir, dir, Some(none), false),
+            ("admin_dir_admin", "human:carol", adm, dir, dir, Some(adm), true),
+            // Owner clamping across Directive and Request.
+            ("owner_dir_none", "human:alice", own, dir, dir, Some(none), false),
+            ("owner_dir_admin", "human:alice", own, dir, dir, Some(adm), true),
+            ("owner_dir_owner", "human:alice", own, dir, dir, Some(own), true),
+            ("owner_dir_unclamped", "human:alice", own, dir, dir, None, true),
+            ("owner_req_admin", "human:alice", own, req, req, Some(adm), false),
+            ("owner_req_owner", "human:alice", own, req, req, Some(own), false),
+            ("owner_req_none", "human:alice", own, req, req, Some(none), false),
+            ("owner_req_unclamped", "human:alice", own, req, req, None, false),
+            // Member / None callers are never widened by meta.caller_privilege.
+            ("member_req_owner_cap", "human:bob", none, req, req, Some(own), false),
+            ("member_req_admin_cap", "human:bob", none, req, req, Some(adm), false),
+            ("member_dir_owner_cap", "human:bob", none, dir, dir, Some(own), false),
+            ("member_dir_admin_cap", "human:bob", none, dir, dir, Some(adm), false),
+        ];
+        for (name, caller, auth_priv, auth_prov, meta_prov, meta_priv, expect_ok) in cases {
+            let ctx = CommitValidateContext {
+                caller: Caller::raw(caller.to_string()),
+                auth: CommitCallerAuth {
+                    multi_user: true,
+                    privilege: auth_priv,
+                    provenance: auth_prov,
+                    initiating_principal: Some(caller.to_string()),
+                },
+                meta: CommitMeta {
+                    provenance: meta_prov,
+                    caller_privilege: meta_priv,
+                    initiating_principal: Some(caller.to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let u = unpark.validate(&ctx, &[], &unpark_patch_for("task-cp", caller), sf).await;
+            let r = receipt
+                .validate(&ctx, &[], &receipt_put_for("task-cp", "rev-cp", caller), sf)
+                .await;
+            check_both(&mut failures, &format!("{branch}/{name}"), expect_ok, u, r);
+        }
+    }
+
+    // Empty store_members standalone tag fallback with store:meta { multi_user: true }.
+    let empty_tags = in_memory_store();
+    ensure_empty_store_members(&empty_tags);
+    empty_tags
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("store:meta".into()),
+                tags: vec!["kind:policy".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: json!({ "multi_user": true }),
+            }],
+        )
+        .expect("seed store:meta multi_user=true");
+    seed_raw_actor(&empty_tags, "human:dual", &["human", "actor", "role:owner", "role:admin"]);
+    seed_raw_actor(&empty_tags, "human:carol", &["human", "actor", "role:admin"]);
+    seed_raw_actor(&empty_tags, "human:bob", &["human", "actor"]);
+    seed_raw_parked_task(&empty_tags, "task-cp");
+    let empty_tags_sf = empty_tags.scoped_state_fn(STORE_PRINCIPAL);
+    let empty_tags_opt = Some(Arc::clone(&empty_tags_sf));
+
+    let tag_cases = [
+        ("dual_req_direct", "human:dual", req, Some("human:dual"), false),
+        ("dual_req_no_init", "human:dual", req, None, false),
+        ("dual_dir_direct", "human:dual", dir, Some("human:dual"), true),
+        ("dual_none_direct", "human:dual", None, Some("human:dual"), true),
+        ("dual_none_no_init", "human:dual", None, None, true),
+        ("dual_dir_bad_init", "human:dual", dir, Some("human:bob"), false),
+        ("admin_only_req_direct", "human:carol", req, Some("human:carol"), true),
+        ("admin_only_req_no_init", "human:carol", req, None, true),
+        ("admin_only_req_bad_init", "human:carol", req, Some("human:bob"), false),
+        ("admin_only_dir_direct", "human:carol", dir, Some("human:carol"), true),
+    ];
+    for (name, caller, meta_prov, init, expect_ok) in tag_cases {
+        for auth_mu in [false, true] {
+            let ctx = CommitValidateContext {
+                caller: Caller::raw(caller.to_string()),
+                auth: CommitCallerAuth {
+                    multi_user: auth_mu,
+                    privilege: CommitPrivilege::None,
+                    provenance: None,
+                    initiating_principal: None,
+                },
+                meta: CommitMeta {
+                    provenance: meta_prov,
+                    caller_privilege: None,
+                    initiating_principal: init.map(str::to_string),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let u = unpark
+                .validate(&ctx, &[], &unpark_patch_for("task-cp", caller), &empty_tags_opt)
+                .await;
+            let r = receipt
+                .validate(&ctx, &[], &receipt_put_for("task-cp", "rev-tag", caller), &empty_tags_opt)
+                .await;
+            check_both(&mut failures, &format!("tags/{name}/mu={auth_mu}"), expect_ok, u, r);
+        }
+
+        // OOP LandingGate meta adapter with multi_user omitted (relies on store:meta).
+        let mut meta_map = serde_json::Map::new();
+        if let Some(p) = meta_prov {
+            meta_map.insert("provenance".into(), json!(p.as_str()));
+        }
+        if let Some(i) = init {
+            meta_map.insert("initiating_principal".into(), json!(i));
+        }
+        let payload = json!({
+            "caller": caller,
+            "ops": receipt_put_for("task-cp", "rev-oop", caller),
+        });
+        let res = gate
+            .on_before_with_meta(&payload, &serde_json::Value::Object(meta_map), &empty_tags_sf)
+            .await;
+        if expect_ok != res.is_ok() {
+            failures.push(format!("oop/{name} expect_ok={expect_ok}, got {res:?}"));
+        }
+    }
+
+    // StoreHooks end-to-end: active Admin under Request succeeds when caller_privilege is None
+    // and is denied when caller_privilege is Some(None) (both with and without an explicit
+    // CommitAuthResolver).
+    let carol = Caller::new("human:carol");
+    let clamped_req = CommitMeta {
+        provenance: Some(CommitProvenance::Request),
+        caller_privilege: Some(CommitPrivilege::None),
+        ..Default::default()
+    };
+    let unclamped_req = CommitMeta {
+        provenance: Some(CommitProvenance::Request),
+        caller_privilege: None,
+        ..Default::default()
+    };
+    for with_resolver in [false, true] {
+        let store = in_memory_store();
+        seed_store_members(&store);
+        seed_raw_actor(&store, "human:carol", &["human", "actor"]);
+        seed_raw_parked_task(&store, "task-hook");
+        if with_resolver {
+            store
+                .mutate_hook_context(|hctx| {
+                    hctx.extensions.insert(impromptu_store::CommitAuthResolver::new(|_, p| {
+                        Ok(Some(CommitCallerAuth {
+                            multi_user: true,
+                            privilege: if p == "human:carol" {
+                                CommitPrivilege::Admin
+                            } else {
+                                CommitPrivilege::None
+                            },
+                            provenance: Some(CommitProvenance::Request),
+                            initiating_principal: Some(p.to_string()),
+                        }))
+                    }));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        store.register_commit_validator(Arc::new(TaskUnparkValidator::new())).unwrap();
+        let denied = store.commit_with_meta(
+            &carol,
+            &[],
+            &unpark_patch_for("task-hook", "human:carol"),
+            clamped_req.clone(),
+        );
+        if !matches!(denied, Err(CommitError::PermissionDenied(_))) {
+            failures.push(format!(
+                "hooks/resolver={with_resolver} clamped expected PermissionDenied, got {denied:?}"
+            ));
+        }
+        let allowed = store.commit_with_meta(
+            &carol,
+            &[],
+            &unpark_patch_for("task-hook", "human:carol"),
+            unclamped_req.clone(),
+        );
+        if allowed.is_err() {
+            failures.push(format!(
+                "hooks/resolver={with_resolver} unclamped expected Ok, got {allowed:?}"
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "caller_privilege clamp / dual-role checks failed:\n{}",
         failures.join("\n")
     );
 }

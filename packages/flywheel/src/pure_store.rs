@@ -439,19 +439,14 @@ pub(crate) async fn authorize_owner_or_admin_human(
                 "principal '{caller}' cannot {action} on multi-user store"
             )));
         }
-        let clamped_none = ctx.meta.caller_privilege == Some(CommitPrivilege::None)
-            && !(is_request && ctx.auth.privilege >= CommitPrivilege::Admin);
+        let allows_admin = ctx
+            .meta
+            .caller_privilege
+            .is_none_or(|cp| cp >= CommitPrivilege::Admin);
         if let Some(entry) = member_entry {
             let allowed = match entry {
-                Some(MemberTier::Owner) => {
-                    !is_request
-                        && direct_init
-                        && ctx
-                            .meta
-                            .caller_privilege
-                            .is_none_or(|cp| cp >= CommitPrivilege::Admin)
-                }
-                Some(MemberTier::Admin) => direct_init && !clamped_none,
+                Some(MemberTier::Owner) => !is_request && direct_init && allows_admin,
+                Some(MemberTier::Admin) => direct_init && allows_admin,
                 _ => false,
             };
             if allowed {
@@ -462,18 +457,20 @@ pub(crate) async fn authorize_owner_or_admin_human(
             )));
         }
 
-        if ctx.auth.privilege == CommitPrivilege::Owner && !is_request && direct_init {
+        if ctx.auth.privilege == CommitPrivilege::Owner && !is_request && direct_init && allows_admin
+        {
             return Ok(());
         }
-        if ctx.auth.privilege == CommitPrivilege::Admin && direct_init {
+        if ctx.auth.privilege == CommitPrivilege::Admin && direct_init && allows_admin {
             return Ok(());
         }
         // Standalone callers without pre-resolved CommitCallerAuth (e.g. OOP LandingGate) rely on
         // active role:owner/role:admin tags when store_members is empty and caller is not clamped.
         if ctx.auth.provenance.is_none() && ctx.meta.caller_privilege.is_none() {
             if let Some(ref node) = caller_node {
-                if (node.has_tag("role:owner") && !is_request && direct_init)
-                    || (node.has_tag("role:admin") && direct_init)
+                let is_owner_tag = node.has_tag("role:owner");
+                if (is_owner_tag && !is_request && direct_init)
+                    || (!is_owner_tag && node.has_tag("role:admin") && direct_init)
                 {
                     return Ok(());
                 }
