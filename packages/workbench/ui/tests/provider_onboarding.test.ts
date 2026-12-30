@@ -563,4 +563,121 @@ describe('provider_onboarding pure contracts', () => {
     assert.equal(/^import\s+.*provider_onboarding/m.test(settingsDist), false, 'must stay lazy-imported');
     assert.ok(settingsDist.includes("import('./provider_onboarding.js')"), 'must dynamically import lazy chunk');
   });
+
+  it('task-7591: parses custom ACP args/env, formats titles, filters by display_name/models, sanitizes cache, and wires updateModels/setCustomCommand', async () => {
+    assert.equal(mod.formatProviderTitle('opencode'), 'OpenCode');
+    assert.equal(mod.formatProviderTitle('agy'), 'AGY');
+
+    assert.deepEqual(mod.parseCommandArgs('acp --stdio --name "my agent" --flag \'a b\''), [
+      'acp', '--stdio', '--name', 'my agent', '--flag', 'a b',
+    ]);
+    assert.deepEqual(mod.parseCommandArgs('   '), []);
+    assert.deepEqual(mod.parseCommandArgs('--quote "hi \\"there\\""'), ['--quote', 'hi "there"']);
+
+    assert.deepEqual(mod.parseChildEnv('ACP_LOG=info, FOO_BAR=1\nBAZ=a=b'), {
+      env: { ACP_LOG: 'info', FOO_BAR: '1', BAZ: 'a=b' },
+    });
+    assert.match(mod.parseChildEnv('NO_EQUALS').error ?? '', /KEY=value/);
+    assert.match(mod.parseChildEnv('1BAD=val').error ?? '', /Invalid environment variable/);
+
+    const agy = makeReport({
+      plugin: 'agy',
+      display_name: 'AGY',
+      sort_order: 40,
+      transport: 'acp',
+      backing_plugin: 'acp',
+      enabled: true,
+      state: 'ready',
+      models_exposed: true,
+      models: [
+        { id: 'agy/default', label: 'AGY Default', source: 'builtin', is_default: true },
+        { id: 'agy/custom-1', label: 'custom-1', source: 'custom' },
+        { id: 'agy/bad', label: 'bad', source: 'bogus' as 'builtin' },
+      ],
+    });
+    const acp = makeReport({
+      plugin: 'acp',
+      display_name: 'Generic ACP',
+      sort_order: 70,
+      transport: 'acp',
+      state: 'needs_binary',
+      summary: "Custom ACP binary '/opt/custom/bin/private-acp' was not found.",
+      next_action: "Check '/opt/custom/bin/private-acp' and save again.",
+      binaries: [{ name: 'Custom ACP CLI', binary: '/opt/custom/bin/private-acp', state: 'needs_binary' }],
+      custom_command: { command: '/opt/custom/bin/private-acp', args: ['--stdio'], child_env: { FOO: 'bar' } },
+      models: [{ id: 'acp/default', label: 'Generic ACP Default', source: 'builtin', is_default: true }],
+    });
+    const acpReady = makeReport({
+      plugin: 'acp_ready',
+      display_name: 'Generic ACP',
+      enabled: true,
+      state: 'ready',
+      summary: "Custom ACP command '/opt/custom/bin/private-acp' ready.",
+      binaries: [{ name: 'Custom ACP CLI', binary: '/opt/custom/bin/private-acp', state: 'ready' }],
+      custom_command: { command: '/opt/custom/bin/private-acp', args: [] },
+    });
+
+    assert.deepEqual(
+      mod.filterProviders([agy, acp], 'custom-1', false, 'providers').map((p) => p.plugin),
+      ['agy'],
+    );
+    assert.deepEqual(
+      mod.filterProviders([agy, acp], 'generic acp', false, 'providers').map((p) => p.plugin),
+      ['acp'],
+    );
+
+    const clean = mod.sanitizeProviderSetupForCache({ plugins: [agy, acp, acpReady] });
+    assert.ok(clean);
+    const cleanAgy = clean.plugins.find((p) => p.plugin === 'agy')!;
+    assert.equal(cleanAgy.display_name, 'AGY');
+    assert.equal(cleanAgy.sort_order, 40);
+    assert.equal(cleanAgy.transport, 'acp');
+    assert.equal(cleanAgy.backing_plugin, 'acp');
+    assert.equal(cleanAgy.models_exposed, true);
+    assert.deepEqual(cleanAgy.models?.map((m) => m.id), ['agy/default', 'agy/custom-1']);
+    const cleanAcp = clean.plugins.find((p) => p.plugin === 'acp')!;
+    assert.deepEqual(cleanAcp.custom_command, {}, 'local executable path/args/env must not enter cache');
+    assert.deepEqual(cleanAcp.binaries, [{ name: 'Custom ACP CLI', binary: 'custom-acp', state: 'needs_binary' }]);
+    assert.equal(cleanAcp.summary, 'Configure a custom ACP command.');
+    assert.equal(cleanAcp.next_action, undefined);
+    const cleanAcpReady = clean.plugins.find((p) => p.plugin === 'acp_ready')!;
+    assert.equal(cleanAcpReady.summary, 'Custom ACP command configured.');
+    assert.equal(JSON.stringify(clean).includes('private-acp'), false);
+    assert.equal(JSON.stringify(clean).includes('/opt/custom'), false);
+
+    // HTTP fallback contract for setCustomCommand (preset='custom' + [] on save, unset all on clear) & updateModels.
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ url, method, body });
+        if (url === '/api/settings?view=values') {
+          return new Response(JSON.stringify({ file: { baseHash: 'h1' } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, plugin: 'agy', action: 'add', model: 'agy/x' }), { status: 200 });
+      },
+    });
+    const api = mod.createHttpProviderSetupApi(client);
+    await api.setCustomCommand!('acp', { command: ' my-agent-acp ', args: [], child_env: { ACP_LOG: 'info' } });
+    await api.setCustomCommand!('acp', { command: '  ', args: [], child_env: { ACP_LOG: 'warn' } });
+    await api.updateModels!('agy', { action: 'add', model: 'x' });
+    const patches = calls.filter((c) => c.url === '/api/settings' && c.method === 'PATCH').map((c) => c.body as { ops: unknown[] });
+    assert.deepEqual(patches[0]!.ops, [
+      { op: 'set', path: 'plugins.acp.preset', value: 'custom' },
+      { op: 'set', path: 'plugins.acp.command', value: 'my-agent-acp' },
+      { op: 'set', path: 'plugins.acp.args', value: [] },
+      { op: 'set', path: 'plugins.acp.child_env', value: { ACP_LOG: 'info' } },
+    ]);
+    assert.deepEqual(patches[1]!.ops, [
+      { op: 'unset', path: 'plugins.acp.preset' },
+      { op: 'unset', path: 'plugins.acp.command' },
+      { op: 'unset', path: 'plugins.acp.args' },
+      { op: 'set', path: 'plugins.acp.child_env', value: { ACP_LOG: 'warn' } },
+    ]);
+    const modCall = calls.find((c) => c.url === '/api/plugins/agy/setup/models')!;
+    assert.equal(modCall.method, 'POST');
+    assert.deepEqual(modCall.body, { action: 'add', model: 'x' });
+  });
 });

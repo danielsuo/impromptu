@@ -21127,4 +21127,121 @@ describe('Swarm thread post-rAF audit jump, route-unwind focus restore & activit
       'adjacent sibling + selector is broken by repliesTailEl between imp-feed and .swarm-thread-activity',
     );
   });
+
+  it('task-7591: agent_crud groups providers cleanly, exposes 1-click Configure Model Providers, and refreshes open modal on imp-domain-rev', async () => {
+    const { buildModelSelectEntries, createAgentCrudController, EMPTY_MODEL_CATALOG } = await import('../agent_crud.ts');
+    const built = buildModelSelectEntries([
+      { id: 'gemini/gemini-2.5-pro', label: 'Gemini 2.5 Pro', provider: 'Gemini', source_plugin: 'gemini', available: true },
+      { id: 'agy/gemini-2.5-pro', label: 'Gemini 2.5 Pro', provider: 'AGY', source_plugin: 'agy', available: true },
+      { id: 'acp/default', label: 'Generic ACP Default', provider: 'Generic ACP', source_plugin: 'acp', available: true },
+    ], '');
+    const groupLabels = built.entries
+      .filter((e): e is { label: string; options: ReadonlyArray<{ value: string; label: string }> } => 'options' in e)
+      .map((g) => g.label);
+    assert.deepEqual(groupLabels.sort(), ['AGY', 'Gemini', 'Generic ACP · acp']);
+
+    class FakeEl {
+      readonly tagName: string;
+      readonly dataset: Record<string, string> = {};
+      readonly children: unknown[] = [];
+      readonly listeners = new Map<string, Array<(ev: Event) => void>>();
+      hidden = false; disabled = false; loading = false; open = false; checked = false;
+      value = ''; textContent = ''; label = ''; hint = ''; error = ''; title = '';
+      description = ''; placeholder = ''; name = ''; size = ''; type = ''; variant = '';
+      tone = ''; noValidate = false; required = false; clearable = false; rows = 0;
+      direction = ''; gap = ''; justify = ''; wrap = false; placement = '';
+      anchor: unknown = null; items: unknown[] = []; options: readonly unknown[] = [];
+      constructor(tag: string) { this.tagName = tag.toUpperCase(); }
+      setAttribute(): void {}
+      appendChild(c: unknown): unknown { this.children.push(c); return c; }
+      append(...cs: unknown[]): void { this.children.push(...cs); }
+      addEventListener(t: string, fn: (ev: Event) => void): void {
+        const list = this.listeners.get(t) ?? [];
+        list.push(fn);
+        this.listeners.set(t, list);
+      }
+      dispatch(t: string): void {
+        const ev = { preventDefault() {}, stopPropagation() {} } as unknown as Event;
+        for (const fn of this.listeners.get(t) ?? []) fn(ev);
+      }
+    }
+    const els: FakeEl[] = [];
+    const docListeners = new Map<string, Array<(ev: Event) => void>>();
+    const fakeDoc = {
+      createElement(tag: string) { const el = new FakeEl(tag); els.push(el); return el; },
+      createTextNode(text: string) { return { text }; },
+      addEventListener(t: string, fn: (ev: Event) => void) {
+        const list = docListeners.get(t) ?? [];
+        list.push(fn);
+        docListeners.set(t, list);
+      },
+    } as unknown as Document;
+    const emitRev = (detail: unknown) => {
+      for (const fn of docListeners.get('imp-domain-rev') ?? []) fn({ detail } as unknown as Event);
+    };
+
+    let cat = EMPTY_MODEL_CATALOG;
+    let refreshes = 0;
+    let openedProviders = 0;
+    const ac = new AbortController();
+    const ctrl = createAgentCrudController(fakeDoc, ac.signal, {
+      api: {
+        getModelCatalog: async () => ({ ok: true, status: 200, data: cat }),
+        createAgent: async (i) => ({ ok: true, status: 201, data: { agent: { id: i.id } } }),
+        updateAgent: async (id) => ({ ok: true, status: 200, data: { agent: { id } } }),
+        setAgentModel: async (id, model) => ({ ok: true, status: 200, data: { agent: { id, spec: { model } } } }),
+        deleteAgent: async () => ({ ok: true, status: 200, data: { deleted: true } }),
+      },
+      getCatalog: () => cat,
+      refreshCatalog: async () => { refreshes += 1; return cat; },
+      getExistingIds: () => [],
+      getStoreId: () => 'default',
+      onUpserted: () => {},
+      onDeleted: () => {},
+      onInspect: () => {},
+      onMention: () => {},
+      onOpenQuota: () => {},
+      onOpenProviders: () => { openedProviders += 1; },
+    });
+    const dlg = els.find((e) => e.dataset['part'] === 'agent-form-dialog')!;
+    const sel = els.find((e) => e.dataset['field'] === 'model')!;
+    const cfgBtn = els.find((e) => e.dataset['action'] === 'configure-model-providers')!;
+    const flush = async () => { for (let i = 0; i < 4; i++) await Promise.resolve(); };
+
+    ctrl.openCreate();
+    await flush();
+    assert.equal(dlg.open, true);
+    assert.equal(cfgBtn.hidden, false);
+    assert.equal(cfgBtn.variant, 'secondary');
+    assert.equal(sel.dataset['emptyCatalog'], 'true');
+    assert.equal(refreshes, 1);
+
+    // 1-click Configure Model Providers closes the modal and invokes onOpenProviders.
+    cfgBtn.dispatch('click');
+    assert.equal(dlg.open, false);
+    assert.equal(openedProviders, 1);
+
+    // Reopen; unrelated domain and mismatched storeId are ignored; matching models rev refreshes live.
+    ctrl.openCreate();
+    await flush();
+    assert.equal(refreshes, 2);
+    emitRev({ storeId: 'default', domains: ['tasks'] });
+    emitRev({ storeId: 'other-store', domains: ['models'] });
+    await flush();
+    assert.equal(refreshes, 2);
+
+    cat = {
+      models: [{ id: 'agy/default', label: 'AGY Default', provider: 'AGY', source_plugin: 'agy', available: true }],
+      defaultModel: null,
+      sourcePlugins: ['agy'],
+      loaded: true,
+      error: null,
+    };
+    emitRev({ storeId: '', domains: ['models', 'plugins'] });
+    await flush();
+    assert.equal(refreshes, 3);
+    assert.equal(sel.dataset['emptyCatalog'], 'false');
+    assert.equal(cfgBtn.variant, 'ghost');
+    ac.abort();
+  });
 });

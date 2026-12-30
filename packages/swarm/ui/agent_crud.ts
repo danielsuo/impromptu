@@ -397,7 +397,7 @@ export function buildModelSelectEntries(
 
   const groups = new Map<string, SelectOption[]>();
   for (const m of matched) {
-    const g = m.provider && m.provider !== m.source_plugin
+    const g = m.provider && m.provider.toLowerCase() !== m.source_plugin.toLowerCase()
       ? `${m.provider} · ${m.source_plugin}`
       : (m.provider || m.source_plugin);
     const list = groups.get(g) ?? [];
@@ -845,6 +845,7 @@ export interface AgentCrudDeps {
   readonly onInspect: (agentId: string) => void;
   readonly onMention: (agentId: string) => void;
   readonly onOpenQuota: (model: string) => void;
+  readonly onOpenProviders?: () => void;
   readonly getLifecycleMenuItems?: (agent: ClassifiedAgent, rawNode: NodeRecord | null) => readonly MenuItem[];
 }
 
@@ -938,7 +939,24 @@ export function createAgentCrudController(
   modelSelect.size = 'sm';
   modelSelect.dataset['field'] = 'model';
   modelSelect.setAttribute('aria-label', 'Model');
-  modelStack.append(modelFilter, modelSelect);
+  const cfgProvidersBtn = doc.createElement('imp-button') as ImpButton;
+  cfgProvidersBtn.variant = 'secondary';
+  cfgProvidersBtn.size = 'sm';
+  cfgProvidersBtn.type = 'button';
+  cfgProvidersBtn.dataset['action'] = 'configure-model-providers';
+  cfgProvidersBtn.textContent = 'Configure Model Providers';
+  cfgProvidersBtn.hidden = !deps.onOpenProviders;
+  cfgProvidersBtn.addEventListener('click', () => {
+    if (busy || !deps.onOpenProviders) return;
+    formDlg.open = false;
+    deps.onOpenProviders();
+  }, { signal: sig });
+  const cfgProvidersRow = doc.createElement('imp-stack') as ImpStack;
+  cfgProvidersRow.direction = 'row';
+  cfgProvidersRow.justify = 'start';
+  cfgProvidersRow.hidden = !deps.onOpenProviders;
+  cfgProvidersRow.appendChild(cfgProvidersBtn);
+  modelStack.append(modelFilter, modelSelect, cfgProvidersRow);
   const modelField = mkField(doc, 'Model', modelStack);
 
   const nameInput = mkInput(doc, 'display_name', 'Optional human-friendly name');
@@ -1032,8 +1050,9 @@ export function createAgentCrudController(
       modelSelect.placeholder = 'No models registered';
       modelSelect.value = mode === 'create' ? '' : (editing?.model ?? '');
       modelField.hint = mode === 'create'
-        ? 'No enabled plugin registers models. Enable a model plugin to choose a model.'
-        : 'No enabled plugin registers models. Existing model is preserved.';
+        ? 'No provider models are ready yet. Enable and sign in to a provider to choose a model.'
+        : 'No provider models are ready yet. Existing model is preserved.';
+      cfgProvidersBtn.variant = 'secondary';
     } else {
       modelSelect.placeholder = 'Select a model';
       modelSelect.value = clampModelSelection(cat, preferred, mode, editing?.model ?? '');
@@ -1041,6 +1060,7 @@ export function createAgentCrudController(
       modelField.hint = built.hasCurrentUnregistered
         ? `Current model is no longer registered. ${srcNote}`.trim()
         : srcNote;
+      cfgProvidersBtn.variant = 'ghost';
     }
     if (mode === 'model') submitBtn.disabled = busy || built.emptyCatalog || Boolean(deps.isOffline?.());
   };
@@ -1053,6 +1073,7 @@ export function createAgentCrudController(
     submitBtn.disabled = next || off || (mode === 'model' && modelSelect.dataset['emptyCatalog'] === 'true');
     submitBtn.title = off ? 'Unavailable offline' : '';
     cancelBtn.disabled = next;
+    cfgProvidersBtn.disabled = next;
   };
 
   const openForm = (nextMode: FormMode, initial: AgentEditableFields | null, poolRole: string | null = null): void => {
@@ -1199,6 +1220,20 @@ export function createAgentCrudController(
   idInput.addEventListener('imp-input', () => { if (idField.error) idField.error = ''; }, { signal: sig });
   tagsInput.addEventListener('imp-input', () => { if (tagsField.error) tagsField.error = ''; }, { signal: sig });
   cancelBtn.addEventListener('click', () => { if (!busy) formDlg.open = false; }, { signal: sig });
+  doc.addEventListener?.('imp-domain-rev', (ev: Event) => {
+    if (sig.aborted || !formDlg.open) return;
+    const d = (ev as CustomEvent<{ readonly storeId?: string; readonly domains?: readonly string[]; readonly resync?: boolean } | null>).detail;
+    if (!d || typeof d !== 'object') return;
+    const evSid = typeof d.storeId === 'string' ? d.storeId.trim() : '';
+    if (evSid && evSid !== readStoreKey()) return;
+    if (d.resync !== true && !(Array.isArray(d.domains) && (d.domains.includes('models') || d.domains.includes('plugins')))) return;
+    const curSeq = specFetchSeq;
+    void deps.refreshCatalog().then((fresh) => {
+      if (!sig.aborted && formDlg.open && curSeq === specFetchSeq) {
+        applyModelOptions(fresh, modelSelect.value || editing?.model || '');
+      }
+    });
+  }, { signal: sig });
 
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();

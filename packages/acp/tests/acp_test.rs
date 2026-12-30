@@ -81,6 +81,9 @@ fn main() {
         ("manifest_contracts_setup_and_config_boundaries", || {
             Box::pin(manifest_contracts_setup_and_config_boundaries())
         }),
+        ("custom_inline_command_does_not_inherit_gemini_preset", || {
+            Box::pin(custom_inline_command_does_not_inherit_gemini_preset())
+        }),
         (
             "all_four_wave1_presets_custom_profile_and_env_scrubbing",
             || Box::pin(all_four_wave1_presets_custom_profile_and_env_scrubbing()),
@@ -4863,4 +4866,65 @@ async fn mcp_bearer_slot_isolation_and_concurrent_shutdown_reap() {
     assert!(!t1_alive, "first shutdown_all returned before pid {leader_pid} was reaped");
     assert!(!t2_alive, "second concurrent shutdown_all returned before pid {leader_pid} was reaped");
     assert_eq!(redact_secrets(tok_sd), tok_sd, "shutdown_all must drop bearer guard");
+}
+
+async fn custom_inline_command_does_not_inherit_gemini_preset() {
+    let spec = AgentSessionSpec {
+        session_id: "asess-custom-inline".into(),
+        agent_id: "worker-custom".into(),
+        runtime_id: PLUGIN_NAME.into(),
+        open_mode: SessionOpenMode::Create,
+        cwd: ".".into(),
+        model: None,
+        effort: None,
+        mcp_capabilities: Vec::new(),
+        mcp_mounts: Vec::new(),
+        subscribed_hooks: Vec::new(),
+        system_prompt_append: None,
+        isolation: Default::default(),
+        account_id: None,
+        task_id: None,
+        thread_id: None,
+        tool_policy: AgentToolPolicy::default(),
+        spawn_depth: 0,
+        max_stop_continuations: 1,
+        runtime_config: json!({}),
+        bridges: None,
+    };
+
+    // Matches the `[plugins.acp]` payload saved by Generic ACP `setCustomCommand` with blank args.
+    let cfg = AcpRuntimeConfig::parse_value(
+        &json!({
+            "preset": "custom",
+            "command": "my-agent-acp",
+            "args": [],
+            "child_env": { "ACP_LOG": "info" }
+        }),
+        "plugins.acp",
+    )
+    .expect("parse custom inline command");
+    let launch = cfg
+        .resolve_launch(&spec, b"test-salt", &|k| {
+            (k == "GEMINI_API_KEY").then(|| "ambient-gemini-key".to_string())
+        })
+        .expect("resolve custom inline command");
+    assert_eq!(launch.preset_id, "custom");
+    assert_eq!(launch.builtin_preset, None);
+    assert_eq!(launch.command, "my-agent-acp");
+    assert!(launch.args.is_empty(), "must not inherit --acp: {:?}", launch.args);
+    assert_eq!(launch.provider_family, "custom");
+    assert!(
+        !launch.env_passthrough.iter().any(|k| k == "GEMINI_API_KEY"),
+        "must not inherit GEMINI_API_KEY passthrough: {:?}",
+        launch.env_passthrough
+    );
+    assert_eq!(launch.matched_api_key_env, None);
+    assert_eq!(launch.env.get("ACP_LOG").map(String::as_str), Some("info"));
+
+    // Clearing preset, command, and args together remains valid (no orphaned preset='custom').
+    assert!(AcpRuntimeConfig::parse_value(&json!({ "child_env": {} }), "plugins.acp").is_ok());
+    assert!(
+        AcpRuntimeConfig::parse_value(&json!({ "preset": "custom", "child_env": {} }), "plugins.acp")
+            .is_err()
+    );
 }

@@ -1305,15 +1305,16 @@ export async function swarmDirectFetch(
       }));
     }
     if (path === '/api/models/catalog') {
-      const [mRes, rRes] = await Promise.all([
+      const [mRes, rRes, sRes] = await Promise.all([
         v1TableQuery(client, ds, 'models', sig, 1000, fx),
         v1QueryNodes(client, ds, ['agent_runtime'], sig, 200, fx),
+        v1QueryNodes(client, ds, ['plugin_setup'], sig, 200, fx),
       ]);
       if (!mRes.resp.ok && mRes.resp.status !== 400 && mRes.resp.status !== 404) {
         return jsonResp(mRes.resp.status, mRes.data);
       }
       if (!rRes.resp.ok) return jsonResp(rRes.resp.status, rRes.data);
-      return jsonResp(200, { ok: true, models: (await import('./brief_sources.js')).buildModelCatalog(mRes.rows, rRes.nodes) });
+      return jsonResp(200, { ok: true, models: (await import('./brief_sources.js')).buildModelCatalog(mRes.rows, rRes.nodes, sRes.resp.ok ? sRes.nodes : []) });
     }
     if (path.startsWith('/api/ops/')) {
       const opId = decodeURIComponent(path.slice('/api/ops/'.length));

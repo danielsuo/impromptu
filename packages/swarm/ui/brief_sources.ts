@@ -184,8 +184,29 @@ export function readBriefPlugins(): BriefPlugins {
 export function buildModelCatalog(
   rows: readonly Record<string, unknown>[],
   runtimes: readonly StoreRawNode[],
+  setups: readonly StoreRawNode[] = [],
 ): Record<string, unknown>[] {
   const byId = new Map<string, Record<string, unknown>>();
+  const disabledProviders = new Set<string>();
+  const readySetups: Array<{ readonly plugin: string; readonly provider: string; readonly models: readonly unknown[] }> = [];
+  for (const n of setups) {
+    if (n.owner.trim() !== 'agent:lead' || !n.id.startsWith('plugin_setup:')) continue;
+    const b = n.body;
+    if (b['body_truncated'] === true) continue;
+    const idName = n.id.slice('plugin_setup:'.length).trim();
+    const plugin = strOf(b['plugin'], idName).trim();
+    if (!plugin || plugin !== idName) continue;
+    if (b['enabled'] !== true) {
+      if (plugin !== 'models') disabledProviders.add(plugin);
+      continue;
+    }
+    if (b['state'] !== 'ready' || b['models_exposed'] === false || !Array.isArray(b['models'])) continue;
+    readySetups.push({ plugin, provider: strOf(b['display_name']).trim() || plugin, models: b['models'] });
+  }
+  const addSource = (prev: Record<string, unknown>, src: string): void => {
+    const srcs = Array.isArray(prev['sources']) ? prev['sources'] as string[] : [strOf(prev['source_plugin'], src)];
+    if (!srcs.includes(src)) prev['sources'] = [...srcs, src];
+  };
   for (const r of rows) {
     const id = strOf(r['id']).trim();
     if (!id) continue;
@@ -195,6 +216,7 @@ export function buildModelCatalog(
     const tier = strOf(r['tier']).trim();
     const status = strOf(r['status']).trim();
     const src = strOf(r['source_plugin']).trim() || strOf(meta?.['source_plugin']).trim() || 'models';
+    if (disabledProviders.has(src)) continue;
     const av = r['available'];
     byId.set(id, {
       id, label, source_plugin: src,
@@ -207,15 +229,28 @@ export function buildModelCatalog(
   }
   for (const n of runtimes) {
     const src = strOf(n.body['plugin_id'], 'agents').trim() || 'agents';
+    if (disabledProviders.has(src)) continue;
     for (const raw of strArr(n.body['models'])) {
       const id = raw.trim();
       if (!id) continue;
       const prev = byId.get(id);
+      if (prev) addSource(prev, src);
+      else byId.set(id, { id, label: id, source_plugin: src, available: true, sources: [src] });
+    }
+  }
+  for (const s of readySetups) {
+    for (const raw of s.models) {
+      if (!isRec(raw)) continue;
+      const id = strOf(raw['id']).trim();
+      if (!id) continue;
+      const label = strOf(raw['label']).trim() || id;
+      const prev = byId.get(id);
       if (prev) {
-        const srcs = Array.isArray(prev['sources']) ? prev['sources'] as string[] : [strOf(prev['source_plugin'], src)];
-        if (!srcs.includes(src)) prev['sources'] = [...srcs, src];
+        addSource(prev, s.plugin);
+        if (!prev['provider']) prev['provider'] = s.provider;
+        if (prev['label'] === id && label !== id) prev['label'] = label;
       } else {
-        byId.set(id, { id, label: id, source_plugin: src, available: true, sources: [src] });
+        byId.set(id, { id, label, provider: s.provider, source_plugin: s.plugin, available: true, sources: [s.plugin] });
       }
     }
   }

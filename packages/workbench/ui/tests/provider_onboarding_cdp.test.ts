@@ -19,6 +19,8 @@ const WB_UI_DIR = join(REPO_ROOT, 'packages', 'workbench', 'ui');
 const WB_DIST_DIR = join(WB_UI_DIR, 'dist');
 const AG_UI_DIR = join(REPO_ROOT, 'packages', 'agents', 'ui');
 const AG_DIST_DIR = join(AG_UI_DIR, 'dist');
+const SW_UI_DIR = join(REPO_ROOT, 'packages', 'swarm', 'ui');
+const SW_DIST_DIR = join(SW_UI_DIR, 'dist');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const SHOT_DIR = process.env['IMP_SAVE_SCREENSHOTS'] ?? '';
 const CHROME = findChromeBin();
@@ -68,6 +70,7 @@ function buildHtml(origin: string): string {
     '@imp/components/': `${base}/components/`,
     '@plugin/workbench/': `${origin}/plugin-assets/workbench/`,
     '@plugin/agents/': `${origin}/plugin-assets/agents/`,
+    '@plugin/swarm/': `${origin}/plugin-assets/swarm/`,
   };
   for (const k of Object.keys(MANIFEST.assets)) {
     if (k.startsWith('ui/core/') && k.endsWith('.js')) {
@@ -165,6 +168,11 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
       } else if (u.startsWith('/plugin-assets/agents/')) {
         const rel = u.slice('/plugin-assets/agents/'.length);
         const dir = rel.endsWith('.css') ? AG_UI_DIR : AG_DIST_DIR;
+        const cand = resolve(dir, rel);
+        if (cand.startsWith(`${dir}/`) && existsSync(cand)) fp = cand;
+      } else if (u.startsWith('/plugin-assets/swarm/')) {
+        const rel = u.slice('/plugin-assets/swarm/'.length);
+        const dir = rel.endsWith('.css') ? SW_UI_DIR : SW_DIST_DIR;
         const cand = resolve(dir, rel);
         if (cand.startsWith(`${dir}/`) && existsSync(cand)) fp = cand;
       }
@@ -3035,6 +3043,548 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
       assert.equal(embedded.clicked, 1);
 
       await cdp.evalJs(`window.__p7587.ac.abort();`);
+      assert.deepEqual(httpErrors, []);
+      assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+      assert.deepEqual(pageErrors, []);
+      assert.deepEqual(consoleErrors, []);
+    } finally {
+      dsHandler = null;
+    }
+  });
+
+  it('task-7591: renders 7 independent Model Providers (incl. AGY & Generic ACP) and auto-exposes models to Add agent modal live', async () => {
+    const DEFAULT_CAP = 16 * 1024;
+    const docPad = 'Rotate keys via the provider console and re-verify access. '.repeat(80);
+    interface ModelItem { id: string; label: string; source: 'builtin' | 'custom' | 'discovered'; is_default?: boolean; }
+    const order = ['claude', 'codex', 'gemini', 'agy', 'opencode', 'muse', 'acp'] as const;
+    type Pid = (typeof order)[number];
+    const enabled: Record<Pid, boolean> = {
+      claude: false, codex: false, gemini: false, agy: false, opencode: false, muse: false, acp: false,
+    };
+    const modes: Record<Pid, string> = {
+      claude: 'auto', codex: 'auto', gemini: 'auto', agy: 'auto', opencode: 'auto', muse: 'auto', acp: 'auto',
+    };
+    const acpCmd: { command?: string; args?: string[]; child_env?: Record<string, string> } = {};
+    let lastAcpPatch: Record<string, unknown> | null = null;
+    const modelsByProv: Record<Pid, ModelItem[]> = {
+      claude: [
+        { id: 'claude/sonnet', label: 'Claude Sonnet', source: 'builtin', is_default: true },
+        { id: 'claude/opus', label: 'Claude Opus', source: 'builtin' },
+      ],
+      codex: [{ id: 'codex/gpt-5.4', label: 'GPT-5.4', source: 'builtin', is_default: true }],
+      gemini: [
+        { id: 'gemini/gemini-2.5-flash', label: 'Gemini 2.5 Flash', source: 'builtin', is_default: true },
+        { id: 'gemini/gemini-2.5-pro', label: 'Gemini 2.5 Pro', source: 'builtin' },
+      ],
+      agy: [
+        { id: 'agy/default', label: 'AGY Default', source: 'builtin', is_default: true },
+        { id: 'agy/gemini-2.5-pro', label: 'Gemini 2.5 Pro', source: 'builtin' },
+      ],
+      opencode: [{ id: 'opencode/default', label: 'OpenCode Default', source: 'builtin', is_default: true }],
+      muse: [{ id: 'muse/muse-spark-1.2', label: 'Muse Spark 1.2', source: 'builtin', is_default: true }],
+      acp: [{ id: 'acp/default', label: 'Generic ACP Default', source: 'builtin', is_default: true }],
+    };
+    const meta: Record<Pid, { display: string; sort: number; transport?: string; backing?: string; secrets: string[]; cliReady: boolean; apiReady: boolean; binReady: boolean }> = {
+      claude: { display: 'Claude', sort: 10, secrets: ['ANTHROPIC_API_KEY'], cliReady: true, apiReady: false, binReady: true },
+      codex: { display: 'Codex', sort: 20, secrets: ['OPENAI_API_KEY'], cliReady: false, apiReady: false, binReady: true },
+      gemini: { display: 'Gemini', sort: 30, secrets: ['GEMINI_API_KEY'], cliReady: false, apiReady: true, binReady: true },
+      agy: { display: 'AGY', sort: 40, transport: 'acp', backing: 'acp', secrets: ['GEMINI_API_KEY'], cliReady: true, apiReady: false, binReady: true },
+      opencode: { display: 'OpenCode', sort: 50, transport: 'acp', backing: 'acp', secrets: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'], cliReady: false, apiReady: false, binReady: false },
+      muse: { display: 'Muse', sort: 60, transport: 'acp', backing: 'acp', secrets: ['META_API_KEY'], cliReady: false, apiReady: false, binReady: true },
+      acp: { display: 'Generic ACP', sort: 70, transport: 'acp', secrets: ['GEMINI_API_KEY', 'ANTHROPIC_API_KEY'], cliReady: false, apiReady: false, binReady: false },
+    };
+
+    let seq = 40;
+    const httpErrors: string[] = [];
+    const cmdNodes = new Map<string, Record<string, unknown>>();
+    const buildReports = (): Array<Record<string, unknown>> =>
+      // Intentionally return in reverse order to prove UI sorts by sort_order.
+      [...order].reverse().map((p) => {
+        const m = meta[p];
+        const isAcp = p === 'acp';
+        const isGem = p === 'gemini';
+        const ready = isAcp ? Boolean(acpCmd.command) : (m.cliReady || m.apiReady);
+        const state = ready ? 'ready' : (!m.binReady ? 'needs_binary' : (isGem ? 'needs_secret' : 'needs_auth'));
+        const badge = ready ? 'Ready' : (isAcp ? 'Needs command' : (!m.binReady ? 'Install CLI' : 'Sign in'));
+        const en = enabled[p];
+        return {
+          plugin: p,
+          display_name: m.display,
+          sort_order: m.sort,
+          ...(m.transport ? { transport: m.transport } : {}),
+          ...(m.backing ? { backing_plugin: m.backing } : {}),
+          enabled: en,
+          default_enabled: false,
+          has_setup: true,
+          is_harness_provider: true,
+          state,
+          badge,
+          summary: isAcp
+            ? (acpCmd.command ? `Custom ACP command ${acpCmd.command} ready.` : 'Set a custom ACP v1 stdio command.')
+            : (ready ? `${m.display} is ready.` : `Configure ${m.display} to expose models.`),
+          credential_mode: modes[p],
+          effective_access: m.cliReady ? 'cli_login' : (m.apiReady ? 'api_key' : 'unconfigured'),
+          both_configured: false,
+          cli_access: (!isGem && !isAcp)
+            ? { declared: true, authenticated: m.cliReady, has_login: true, has_device_login: false, has_logout: false }
+            : { declared: false, authenticated: false },
+          api_access: { declared: true, configured: m.apiReady, has_stored_key: m.apiReady },
+          binaries: isAcp
+            ? (acpCmd.command ? [{ name: 'Custom ACP command', binary: acpCmd.command, state: 'ready' }] : [])
+            : (isGem ? [] : [{ name: `${m.display} CLI`, binary: p, state: m.binReady ? 'ready' : 'missing' }]),
+          secrets: m.secrets.map((k) => {
+            const lbl = k === 'GEMINI_API_KEY' ? 'Gemini API Key'
+              : k === 'ANTHROPIC_API_KEY' ? 'Anthropic API Key'
+              : k === 'OPENAI_API_KEY' ? 'OpenAI API Key'
+              : 'Meta API Key';
+            return { key: k, label: lbl, present: m.apiReady, optional: !isGem, ...(m.apiReady ? { backend: 'vault' } : {}) };
+          }),
+          ...(isAcp ? { custom_command: { ...acpCmd } } : {}),
+          models: modelsByProv[p].map((x) => ({ ...x })),
+          models_exposed: en && ready,
+          onboarding: {
+            docs_url: `https://docs.example.com/${p}`,
+            update_instructions: docPad,
+            freshness: { status: 'fresh', last_verified: '2026-12-29', stale: false, max_age_days: 90 },
+            auto_detected: { already_authenticated: m.cliReady || m.apiReady, binaries_ready: isAcp ? Boolean(acpCmd.command) : m.binReady },
+            steps: [
+              ...(isAcp ? [{ id: 'acp_command', kind: 'install', title: 'Configure ACP command', body: 'Set command.', status: acpCmd.command ? 'complete' : 'action_required' }] : []),
+              { id: 'verify', kind: 'verify', title: 'Verify', body: 'Check provider readiness.', status: ready ? 'complete' : 'pending' },
+            ],
+          },
+        };
+      });
+    assert.ok(Buffer.byteLength(JSON.stringify({ plugins: buildReports() })) > 30_000);
+
+    const projectNode = (node: Record<string, unknown>, cap: number) => {
+      const bytes = Buffer.byteLength(JSON.stringify(node['body'] ?? {}));
+      return bytes > cap
+        ? { node: { ...node, body: { body_truncated: true, body_bytes: bytes } }, truncated: true }
+        : { node, truncated: false };
+    };
+    const sendJson = (res: ServerResponse, status: number, body: unknown, path = '') => {
+      if (status >= 400) httpErrors.push(`${status} ${path}`);
+      res.writeHead(status, { 'content-type': 'application/json', 'x-imp-store-seq': String(seq), 'x-imp-store-uid': 'uid-cdp-7591' });
+      res.end(JSON.stringify(body));
+    };
+    const readBody = (req: IncomingMessage): Promise<string> =>
+      new Promise((r) => { let out = ''; req.setEncoding('utf8'); req.on('data', (c: string) => { out += c; }); req.on('end', () => r(out)); });
+
+    dsHandler = (req, res, path) => {
+      if (path === '/stores/default/api/auth/status') {
+        sendJson(res, 200, { authenticated: true, principal: 'human:owner', scope: 'owner' }, path);
+        return true;
+      }
+      if (path === '/stores/default/api/v1/table_revs' && req.method === 'POST') {
+        sendJson(res, 200, { revs: {} }, path);
+        return true;
+      }
+      if (path === '/stores/default/api/v1/query' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const parsed = JSON.parse(raw) as { query?: { tag?: string }; max_body_bytes?: unknown };
+          const cap = typeof parsed.max_body_bytes === 'number' ? parsed.max_body_bytes : DEFAULT_CAP;
+          if (parsed.query?.tag === 'plugin_setup') {
+            const items = buildReports().map((rep) => ({
+              node: projectNode({
+                id: `plugin_setup:${String(rep['plugin'])}`,
+                tags: ['plugin_setup', 'system'],
+                owner: 'agent:lead',
+                body: rep,
+                version: seq,
+                updated_at: Date.now(),
+              }, cap).node,
+              out_edges: [],
+            }));
+            sendJson(res, 200, { result: { items, exhausted: true } }, path);
+            return;
+          }
+          sendJson(res, 200, { result: { items: [], exhausted: true } }, path);
+        });
+        return true;
+      }
+      if (path === '/stores/default/api/v1/read' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const parsed = JSON.parse(raw) as { read?: Record<string, unknown>; max_body_bytes?: unknown };
+          const cap = typeof parsed.max_body_bytes === 'number' ? parsed.max_body_bytes : DEFAULT_CAP;
+          const rd = parsed.read ?? {};
+          const nodesQ = rd['Nodes'] as { tags?: string[] } | undefined;
+          const nodeQ = rd['Node'] as { id?: string } | undefined;
+          if (nodesQ?.tags?.includes('plugin_setup')) {
+            const nodes = buildReports().map((rep) => projectNode({
+              id: `plugin_setup:${String(rep['plugin'])}`,
+              tags: ['plugin_setup', 'system'],
+              owner: 'agent:lead',
+              body: rep,
+              version: seq,
+              updated_at: Date.now(),
+            }, cap).node);
+            sendJson(res, 200, { result: { Nodes: nodes } }, path);
+            return;
+          }
+          if (nodeQ?.id && cmdNodes.has(nodeQ.id)) {
+            const p = projectNode(cmdNodes.get(nodeQ.id)!, cap);
+            sendJson(res, 200, { result: { Node: p.node }, ...(p.truncated ? { body_truncated: true } : {}) }, path);
+            return;
+          }
+          sendJson(res, 200, { result: nodeQ ? { Node: null } : { Nodes: [] } }, path);
+        });
+        return true;
+      }
+      if (path === '/stores/default/api/v1/commit' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const parsed = JSON.parse(raw) as { ops?: Array<{ PutNode?: { id: string; body: Record<string, unknown> } }> };
+          const cmd = (parsed.ops ?? []).find((o) => o.PutNode?.id.startsWith('cmd:'))?.PutNode;
+          if (cmd) {
+            const op = String(cmd.body['op']);
+            const params = (cmd.body['params'] ?? {}) as Record<string, unknown>;
+            seq += 1;
+            const finish = (result: Record<string, unknown>) => {
+              cmdNodes.set(cmd.id, {
+                id: cmd.id, tags: ['agent_command', 'status:succeeded'],
+                body: { ...cmd.body, result }, version: 2, updated_at: Date.now(),
+              });
+            };
+            if (op === 'setup.toggle_plugin') {
+              const p = String(params['plugin']) as Pid;
+              enabled[p] = Boolean(params['enabled']);
+              finish({ ok: true, plugin: p, enabled: enabled[p], activation: 'hot_reloaded', setup: buildReports().find((r) => r['plugin'] === p) });
+            } else if (op === 'plugin.group.config') {
+              const g = String(params['group']) as Pid;
+              const cfg = (params['config'] ?? {}) as Record<string, unknown>;
+              if (typeof cfg['credential_mode'] === 'string') modes[g] = cfg['credential_mode'];
+              if (g === 'acp') {
+                lastAcpPatch = { ...cfg };
+                if ('command' in cfg) { if (typeof cfg['command'] === 'string') acpCmd.command = cfg['command']; else delete acpCmd.command; }
+                if ('args' in cfg) { if (Array.isArray(cfg['args'])) acpCmd.args = cfg['args'].map(String); else delete acpCmd.args; }
+                if (cfg['child_env'] && typeof cfg['child_env'] === 'object') acpCmd.child_env = cfg['child_env'] as Record<string, string>;
+              }
+              finish({ ok: true, group: g, config: cfg });
+            } else if (op === 'setup.models') {
+              const p = String(params['plugin']) as Pid;
+              const action = String(params['action']);
+              let modelId: string | undefined;
+              let discoveredCount: number | undefined;
+              if (action === 'add') {
+                const rawM = String(params['model'] ?? '').trim();
+                const slug = rawM.startsWith(`${p}/`) ? rawM.slice(p.length + 1) : rawM;
+                modelId = `${p}/${slug}`;
+                if (!modelsByProv[p].some((m) => m.id === modelId)) {
+                  modelsByProv[p].push({ id: modelId, label: slug, source: 'custom' });
+                }
+              } else if (action === 'remove') {
+                modelId = String(params['model'] ?? '').trim();
+                modelsByProv[p] = modelsByProv[p].filter((m) => !(m.source === 'custom' && m.id === modelId));
+              } else if (action === 'refresh') {
+                const discId = `${p}/gemini-2.5-flash`;
+                if (p === 'agy' && !modelsByProv[p].some((m) => m.id === discId)) {
+                  modelsByProv[p].push({ id: discId, label: 'Gemini 2.5 Flash', source: 'discovered' });
+                }
+                discoveredCount = 1;
+              }
+              finish({
+                ok: true, plugin: p, action,
+                ...(modelId ? { model: modelId } : {}),
+                ...(discoveredCount !== undefined ? { discovered_count: discoveredCount } : {}),
+                setup: buildReports().find((r) => r['plugin'] === p),
+              });
+            } else if (op === 'setup.list') {
+              finish({ plugins: buildReports() });
+            }
+          }
+          sendJson(res, 200, { head_seq: seq, nodes: [] }, path);
+        });
+        return true;
+      }
+      return false;
+    };
+
+    const viewports = [
+      { name: '1440x900_light', width: 1440, height: 900, mobile: false, theme: 'warm-paper', scheme: 'light' },
+      { name: '1440x900_dark', width: 1440, height: 900, mobile: false, theme: 'terminal-one-dark', scheme: 'dark' },
+      { name: '390x844_light', width: 390, height: 844, mobile: true, theme: 'warm-paper', scheme: 'light' },
+      { name: '390x844_dark', width: 390, height: 844, mobile: true, theme: 'terminal-one-dark', scheme: 'dark' },
+    ];
+    const checkOverflowAndShoot = async (tag: string, scrollSel?: string) => {
+      for (const vp of viewports) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile });
+        const ov = await cdp.evalJs<{ ok: boolean; details: string }>(`(async () => {
+          document.documentElement.dataset.theme = ${JSON.stringify(vp.theme)};
+          document.documentElement.dataset.scheme = ${JSON.stringify(vp.scheme)};
+          const page = document.querySelector('.imp-wb-settings');
+          const target = ${scrollSel ? `document.querySelector(${JSON.stringify(scrollSel)})` : 'null'};
+          if (target) target.scrollIntoView({ block: 'start' });
+          else if (page) page.scrollTop = 0;
+          for (const b of document.querySelectorAll('imp-toast button, .imp-toast button, [aria-label="Dismiss notification"], [aria-label="Dismiss"]')) b.click();
+          const openSel = document.querySelector('imp-dialog[data-part="agent-form-dialog"][open] imp-select[data-field="model"]');
+          if (openSel && openSel.open) { openSel.open = false; openSel.open = true; }
+          await new Promise((r) => setTimeout(r, 220));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const de = document.documentElement;
+          const sec = document.querySelector('[data-part="provider-onboarding"]');
+          const ok = de.scrollWidth <= de.clientWidth + 1 && (!page || page.scrollWidth <= page.clientWidth + 1) && (!sec || sec.scrollWidth <= sec.clientWidth + 1);
+          return { ok, details: JSON.stringify({ de: [de.scrollWidth, de.clientWidth], page: page && [page.scrollWidth, page.clientWidth], sec: sec && [sec.scrollWidth, sec.clientWidth] }) };
+        })()`);
+        assert.ok(ov.ok, `horizontal overflow (${tag} ${vp.name}): ${ov.details}`);
+        if (SHOT_DIR) {
+          const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+          writeFileSync(join(SHOT_DIR, `t7591_${tag}_${vp.name}.png`), Buffer.from(String(shot['data']), 'base64'));
+        }
+      }
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    };
+
+    try {
+      await cdp.send('Page.reload', { ignoreCache: true });
+      const readyDeadline = Date.now() + 10_000;
+      while (!(await cdp.evalJs<boolean>('Boolean(window.__ready)').catch(() => false))) {
+        assert.ok(Date.now() < readyDeadline, 'timed out waiting for window.__ready');
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await cdp.evalJs(`(async () => {
+        const { signal, createImpClient, createHttpDeviceAuthApi, mountWorkbenchSettings } = window.__mod;
+        const { bindDirectStoreConfig } = await import('@plugin/workbench/direct_store.js');
+        const { createAgentCrudController, createHttpAgentsApi, EMPTY_MODEL_CATALOG } = await import('@plugin/swarm/agent_crud.js');
+        const { swarmDirectFetch } = await import('@plugin/swarm/swarm_direct.js');
+        const client = createImpClient();
+        const binding = bindDirectStoreConfig(client, {
+          stores: [{ id: 'default', url: location.origin + '/stores/default' }],
+          activeStoreId: 'default',
+        });
+        window.__impDirectStoreConfig = binding.config;
+        const swarmClient = {
+          baseUrl: '/stores/default',
+          directStore: { mode: 'direct', storeBaseUrl: location.origin + '/stores/default', storeId: 'default', principal: 'human:owner' },
+          fetch: (u, init) => fetch(u, init),
+        };
+        const agentsApi = createHttpAgentsApi({
+          fetch: async (u, init) => {
+            const url = String(u);
+            const path = url.startsWith('http') ? new URL(url).pathname + new URL(url).search : url;
+            const r = await swarmDirectFetch(swarmClient, path, init);
+            return r ?? fetch(u, init);
+          },
+          cache: null,
+          getStoreId: () => 'default',
+        });
+        let catalog = EMPTY_MODEL_CATALOG;
+        const refreshCatalog = async () => {
+          const res = await agentsApi.getModelCatalog();
+          if (res.ok) catalog = res.data;
+          return catalog;
+        };
+        const emptySnap = {
+          file: { path: 'policy:store.settings', exists: false, writable: true, baseHash: 'v0', overrideCount: 0 },
+          pendingRestartKeys: [], allowRestart: false, unmodeledSections: [], sections: [],
+        };
+        const secSig = signal('');
+        const querySig = signal('');
+        const modSig = signal(false);
+        const ac = new AbortController();
+        const host = document.getElementById('host');
+        host.replaceChildren();
+        mountWorkbenchSettings(host, {
+          api: {
+            ...createHttpDeviceAuthApi(client),
+            getSettings: async () => emptySnap,
+            getRawSettings: async () => ({ path: 'policy:store.settings', content: '', baseHash: 'v0', exists: false }),
+            patchSettings: async () => { throw new Error('unexpected patchSettings'); },
+            requestRestart: async () => true,
+          },
+          snapshot: signal(emptySnap),
+          query: querySig,
+          modifiedOnly: modSig,
+          section: secSig,
+          setQuery: (q) => { querySig.value = q; },
+          setModifiedOnly: (m) => { modSig.value = m; },
+          setSection: (s) => { secSig.value = s; },
+          onSnapshotCommitted: () => {},
+          signal: ac.signal,
+        });
+        const crud = createAgentCrudController(document, ac.signal, {
+          api: agentsApi,
+          getCatalog: () => catalog,
+          refreshCatalog,
+          getExistingIds: () => [],
+          getStoreId: () => 'default',
+          onUpserted: () => {},
+          onDeleted: () => {},
+          onInspect: () => {},
+          onMention: () => {},
+          onOpenQuota: () => {},
+          onOpenProviders: () => { secSig.value = 'providers'; },
+        });
+        for (const el of crud.elements) host.appendChild(el);
+        window.__p7591 = {
+          crud, secSig, ac,
+          wait: (fn, label) => new Promise((r, j) => {
+            const t = setTimeout(() => j(new Error('timeout: ' + label)), 8000);
+            const tick = () => { const v = fn(); if (v) { clearTimeout(t); r(v); } else setTimeout(tick, 20); };
+            tick();
+          }),
+        };
+      })()`);
+
+      // 1. Zero-provider Add agent modal -> 1-click Configure Model Providers jumps to Settings -> Model Providers.
+      const zeroOpen = await cdp.evalJs<{ empty: string | undefined; btnText: string }>(`(async () => {
+        const { crud, wait } = window.__p7591;
+        crud.openCreate();
+        const dlg = await wait(() => {
+          const d = document.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+          return d && d.open ? d : null;
+        }, 'agent modal open');
+        const sel = dlg.querySelector('imp-select[data-field="model"]');
+        const btn = dlg.querySelector('[data-action="configure-model-providers"]');
+        return { empty: sel.dataset.emptyCatalog, btnText: btn.textContent?.trim() ?? '' };
+      })()`);
+      assert.equal(zeroOpen.empty, 'true');
+      assert.equal(zeroOpen.btnText, 'Configure Model Providers');
+      await checkOverflowAndShoot('agent_modal_empty');
+      const zeroState = await cdp.evalJs<{ dlgClosed: boolean; section: string; cards: Array<[string, string]> }>(`(async () => {
+        const { secSig, wait } = window.__p7591;
+        const dlg = document.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        dlg.querySelector('[data-action="configure-model-providers"]').click();
+        await wait(() => document.querySelectorAll('article[data-provider]').length === 7, '7 provider cards');
+        const cards = [...document.querySelectorAll('article[data-provider]')].map((c) => [
+          c.dataset.provider,
+          c.querySelector('h4')?.textContent?.trim() ?? '',
+        ]);
+        return { dlgClosed: !dlg.open, section: secSig.peek(), cards };
+      })()`);
+      assert.equal(zeroState.dlgClosed, true);
+      assert.equal(zeroState.section, 'providers');
+      assert.deepEqual(zeroState.cards, [
+        ['claude', 'Claude'],
+        ['codex', 'Codex'],
+        ['gemini', 'Gemini'],
+        ['agy', 'AGY'],
+        ['opencode', 'OpenCode'],
+        ['muse', 'Muse'],
+        ['acp', 'Generic ACP'],
+      ]);
+
+      // 2. Enable claude, gemini, agy, and acp (keeping codex, opencode, muse disabled & isolated);
+      //    configure Generic ACP custom command/args/env; add + refresh AGY models.
+      const configured = await cdp.evalJs<{
+        enabledMap: Record<string, string>;
+        agyModels: string[];
+        agyExposed: string | undefined;
+        acpStatus: string;
+        acpExposed: string | undefined;
+        agySecrets: string[];
+        acpSecrets: string[];
+      }>(`(async () => {
+        const { wait } = window.__p7591;
+        const card = (p) => document.querySelector('article[data-provider="' + p + '"]');
+        for (const p of ['claude', 'gemini', 'agy', 'acp']) {
+          card(p).querySelector('imp-switch[data-action="toggle-provider"]').click();
+          await wait(() => card(p).dataset.enabled === 'true' && !card(p).querySelector('imp-switch[data-action="toggle-provider"]').disabled, p + ' enabled');
+        }
+        // Collapse claude and gemini guides so the 7-card overview + AGY & Generic ACP stay crisp.
+        for (const p of ['claude', 'gemini']) {
+          const g = card(p).querySelector('[data-action="toggle-provider-guide"]');
+          if (g && g.getAttribute('aria-expanded') === 'true') g.click();
+        }
+        // Add custom model & refresh inside AGY.
+        const addInp = card('agy').querySelector('imp-input[data-part="add-model-input"]');
+        addInp.value = 'custom-reasoning-1';
+        addInp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+        card('agy').querySelector('[data-action="add-provider-model"]').click();
+        await wait(() => card('agy').querySelector('[data-part="provider-model-row"][data-model-id="agy/custom-reasoning-1"]'), 'custom model added');
+        card('agy').querySelector('[data-action="refresh-provider-models"]').click();
+        await wait(() => card('agy').querySelector('[data-part="provider-model-row"][data-model-id="agy/gemini-2.5-flash"]'), 'refreshed model added');
+
+        // Configure Generic ACP custom command, args, and non-secret env.
+        const setInp = (part, val) => {
+          const el = card('acp').querySelector('imp-input[data-part="' + part + '"]');
+          el.value = val;
+          el.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+        };
+        setInp('acp-command-input', 'my-agent-acp');
+        setInp('acp-args-input', 'acp --stdio');
+        setInp('acp-env-input', 'ACP_LOG=info');
+        card('acp').querySelector('[data-action="save-acp-command"]').click();
+        await wait(() => card('acp').querySelector('[data-part="acp-command-status"]')?.textContent?.includes('Binary found'), 'acp command saved');
+
+        const enabledMap = Object.fromEntries([...document.querySelectorAll('article[data-provider]')].map((c) => [c.dataset.provider, c.dataset.enabled]));
+        const agyModels = [...card('agy').querySelectorAll('[data-part="provider-model-row"]')].map((r) => r.dataset.modelId);
+        const agySecrets = [...card('agy').querySelectorAll('[data-part="provider-secret"]')].map((r) => r.dataset.secretKey ?? '');
+        const acpSecrets = [...card('acp').querySelectorAll('[data-part="provider-secret"]')].map((r) => r.dataset.secretKey ?? '');
+        return {
+          enabledMap,
+          agyModels,
+          agyExposed: card('agy').querySelector('[data-part="models-section"]')?.dataset.exposed,
+          acpStatus: card('acp').querySelector('[data-part="acp-command-status"]')?.textContent?.trim() ?? '',
+          acpExposed: card('acp').querySelector('[data-part="models-section"]')?.dataset.exposed,
+          agySecrets,
+          acpSecrets,
+        };
+      })()`);
+      assert.deepEqual(configured.enabledMap, {
+        claude: 'true', codex: 'false', gemini: 'true', agy: 'true', opencode: 'false', muse: 'false', acp: 'true',
+      });
+      assert.deepEqual(configured.agyModels, [
+        'agy/default', 'agy/gemini-2.5-pro', 'agy/custom-reasoning-1', 'agy/gemini-2.5-flash',
+      ]);
+      assert.equal(configured.agyExposed, 'true');
+      assert.equal(configured.acpStatus, 'Binary found');
+      assert.equal(configured.acpExposed, 'true');
+      assert.ok(configured.agySecrets.some((s) => s.includes('GEMINI_API_KEY')), JSON.stringify(configured.agySecrets));
+      assert.equal(configured.agySecrets.some((s) => s.includes('ANTHROPIC_API_KEY')), false);
+      assert.ok(configured.acpSecrets.some((s) => s.includes('ANTHROPIC_API_KEY')), JSON.stringify(configured.acpSecrets));
+      assert.deepEqual(acpCmd, { command: 'my-agent-acp', args: ['acp', '--stdio'], child_env: { ACP_LOG: 'info' } });
+      assert.deepEqual(lastAcpPatch, { preset: 'custom', command: 'my-agent-acp', args: ['acp', '--stdio'], child_env: { ACP_LOG: 'info' } });
+
+      await checkOverflowAndShoot('providers_top');
+      await checkOverflowAndShoot('providers_agy_acp', 'article[data-provider="agy"]');
+      await checkOverflowAndShoot('providers_generic_acp', 'article[data-provider="opencode"]');
+
+      // 3. Open Add agent modal (zero reload/restart) -> grouped models from claude, gemini, agy, acp immediately selectable!
+      const modalGroups = await cdp.evalJs<Array<{ label: string; values: string[] }>>(`(async () => {
+        const { crud, wait } = window.__p7591;
+        crud.openCreate();
+        const dlg = document.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        const sel = dlg.querySelector('imp-select[data-field="model"]');
+        await wait(() => sel.dataset.emptyCatalog === 'false' && sel.options.length >= 4, 'modal catalog populated');
+        sel.value = 'agy/custom-reasoning-1';
+        sel.open = true;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return sel.options.filter((e) => Array.isArray(e.options)).map((g) => ({
+          label: g.label,
+          values: g.options.map((o) => o.value),
+        }));
+      })()`);
+      const byGroup = Object.fromEntries(modalGroups.map((g) => [g.label, g.values]));
+      assert.deepEqual(Object.keys(byGroup).sort(), ['AGY', 'Claude', 'Gemini', 'Generic ACP · acp']);
+      assert.ok(byGroup['AGY']!.includes('agy/custom-reasoning-1'));
+      assert.ok(byGroup['AGY']!.includes('agy/gemini-2.5-pro'));
+      assert.ok(byGroup['Gemini']!.includes('gemini/gemini-2.5-pro'));
+      assert.ok(byGroup['Claude']!.includes('claude/sonnet'));
+      assert.deepEqual(byGroup['Generic ACP · acp'], ['acp/default']);
+
+      await checkOverflowAndShoot('agent_modal_populated');
+
+      // 4. While modal stays open, disable claude and remove agy custom model -> modal updates live!
+      const afterLive = await cdp.evalJs<{ groups: string[]; agyValues: string[] }>(`(async () => {
+        const { wait } = window.__p7591;
+        const dlg = document.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        const sel = dlg.querySelector('imp-select[data-field="model"]');
+        sel.open = false;
+        document.querySelector('article[data-provider="claude"] imp-switch[data-action="toggle-provider"]').click();
+        await wait(() => !sel.options.some((e) => e.label === 'Claude'), 'claude removed live from open modal');
+        document.querySelector('article[data-provider="agy"] [data-action="remove-provider-model"][data-model-id="agy/custom-reasoning-1"]').click();
+        await wait(() => {
+          const g = sel.options.find((e) => e.label === 'AGY');
+          return g && !g.options.some((o) => o.value === 'agy/custom-reasoning-1');
+        }, 'custom model removed live from open modal');
+        return {
+          groups: sel.options.filter((e) => Array.isArray(e.options)).map((g) => g.label).sort(),
+          agyValues: sel.options.find((e) => e.label === 'AGY').options.map((o) => o.value),
+        };
+      })()`);
+      assert.deepEqual(afterLive.groups, ['AGY', 'Gemini', 'Generic ACP · acp']);
+      assert.equal(afterLive.agyValues.includes('agy/custom-reasoning-1'), false);
+
+      await cdp.evalJs(`window.__p7591.ac.abort();`);
       assert.deepEqual(httpErrors, []);
       assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
       assert.deepEqual(pageErrors, []);

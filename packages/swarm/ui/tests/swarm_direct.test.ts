@@ -2657,4 +2657,113 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.equal(await directMod.sha256HexCanonicalJson(payload), await coreHash(payload));
     assert.equal(await directMod.sha256HexCanonicalJson(payload), await coreHash({ a: 1, b: 2 }));
   });
+
+  it('task-7591: /api/models/catalog merges ready agent:lead plugin_setup models without collisions and drops disabled providers', async () => {
+    let agyEnabled = true;
+    const seenSetupMaxBytes: unknown[] = [];
+    const client = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:owner' },
+      async fetch(p: string, init?: RequestInit): Promise<Response> {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (p.endsWith('/api/v1/table_revs')) {
+          return new Response(JSON.stringify({ revs: { models: 3 } }), { status: 200 });
+        }
+        if (p.endsWith('/api/v1/read')) {
+          return new Response(JSON.stringify({
+            result: {
+              TableRows: [
+                { columns: { id: { Text: 'shared-cat-1' }, display_name: { Text: 'Shared 1' }, provider: { Text: 'gemini' }, available: { Bool: true } }, version: 1 },
+                { columns: { id: { Text: 'claude/stale' }, display_name: { Text: 'Stale' }, source_plugin: { Text: 'claude' }, available: { Bool: true } }, version: 1 },
+              ],
+            },
+          }), { status: 200 });
+        }
+        if (p.endsWith('/api/v1/query')) {
+          const tag = (body['query'] as { tag?: string } | undefined)?.tag;
+          if (tag === 'agent_runtime') {
+            return new Response(JSON.stringify({
+              result: {
+                items: [
+                  { node: { id: 'agent_runtime:claude', owner: 'agent:agents', tags: ['agent_runtime'], body: { plugin_id: 'claude', models: ['claude/rt-stale'] }, version: 1, updated_at: 1 }, out_edges: [] },
+                ],
+                exhausted: true,
+              },
+            }), { status: 200 });
+          }
+          if (tag === 'plugin_setup') {
+            seenSetupMaxBytes.push(body['max_body_bytes']);
+            const mk = (id: string, owner: string, b: Record<string, unknown>) => ({
+              node: { id, owner, tags: ['plugin_setup'], body: b, version: 1, updated_at: 1 },
+              out_edges: [],
+            });
+            return new Response(JSON.stringify({
+              result: {
+                items: [
+                  mk('plugin_setup:gemini', 'agent:lead', {
+                    plugin: 'gemini', display_name: 'Gemini', enabled: true, state: 'ready', models_exposed: true,
+                    models: [
+                      { id: 'gemini/gemini-2.5-flash', label: 'Gemini 2.5 Flash', source: 'builtin', is_default: true },
+                      { id: 'gemini/gemini-2.5-pro', label: 'Gemini 2.5 Pro', source: 'builtin' },
+                    ],
+                  }),
+                  mk('plugin_setup:agy', 'agent:lead', {
+                    plugin: 'agy', display_name: 'AGY', enabled: agyEnabled, state: 'ready', models_exposed: agyEnabled,
+                    models: [
+                      { id: 'agy/gemini-2.5-pro', label: 'Gemini 2.5 Pro', source: 'builtin' },
+                      { id: 'agy/custom-1', label: 'custom-1', source: 'custom' },
+                    ],
+                  }),
+                  mk('plugin_setup:claude', 'agent:lead', {
+                    plugin: 'claude', display_name: 'Claude', enabled: false, state: 'ready', models_exposed: false,
+                    models: [{ id: 'claude/sonnet', label: 'Claude Sonnet', source: 'builtin' }],
+                  }),
+                  mk('plugin_setup:muse', 'agent:lead', {
+                    plugin: 'muse', display_name: 'Muse', enabled: true, state: 'needs_auth', models_exposed: false,
+                    models: [{ id: 'muse/muse-spark-1.2', label: 'Muse Spark 1.2', source: 'builtin' }],
+                  }),
+                  mk('plugin_setup:opencode', 'agent:peer', {
+                    plugin: 'opencode', display_name: 'OpenCode', enabled: true, state: 'ready', models_exposed: true,
+                    models: [{ id: 'opencode/spoofed', label: 'Spoofed', source: 'custom' }],
+                  }),
+                  mk('plugin_setup:codex', 'agent:lead', {
+                    plugin: 'other', enabled: true, state: 'ready',
+                    models: [{ id: 'codex/mismatch', label: 'Mismatch', source: 'custom' }],
+                  }),
+                  mk('plugin_setup:acp', 'agent:lead', { body_truncated: true, body_bytes: 99999 }),
+                ],
+                exhausted: true,
+              },
+            }), { status: 200 });
+          }
+        }
+        return new Response(JSON.stringify({ error: `unexpected ${p}` }), { status: 404 });
+      },
+    } as unknown as Parameters<typeof directMod.swarmDirectFetch>[0];
+
+    const r1 = await directMod.swarmDirectFetch(client, '/api/models/catalog');
+    assert.equal(r1?.status, 200);
+    assert.deepEqual(seenSetupMaxBytes, [1_048_576]);
+    const j1 = await r1!.json() as { models: Array<{ id: string; provider?: string; source_plugin: string }> };
+    assert.deepEqual(
+      j1.models.map((m) => [m.id, m.provider, m.source_plugin]),
+      [
+        ['shared-cat-1', 'gemini', 'models'],
+        ['gemini/gemini-2.5-flash', 'Gemini', 'gemini'],
+        ['gemini/gemini-2.5-pro', 'Gemini', 'gemini'],
+        ['agy/gemini-2.5-pro', 'AGY', 'agy'],
+        ['agy/custom-1', 'AGY', 'agy'],
+      ],
+    );
+
+    // Disabling agy immediately removes its models while keeping gemini and shared models table rows.
+    agyEnabled = false;
+    const r2 = await directMod.swarmDirectFetch(client, '/api/models/catalog');
+    const j2 = await r2!.json() as { models: Array<{ id: string }> };
+    assert.deepEqual(j2.models.map((m) => m.id), [
+      'shared-cat-1',
+      'gemini/gemini-2.5-flash',
+      'gemini/gemini-2.5-pro',
+    ]);
+  });
 });

@@ -297,7 +297,7 @@ impl VerifyHttpTransport for ReqwestVerifyTransport {
     }
 }
 
-fn build_pinned_probe_client(
+pub(super) fn build_pinned_probe_client(
     host: &str,
     addrs: Vec<SocketAddr>,
     timeout: Duration,
@@ -587,7 +587,7 @@ impl CheckMeta {
     }
 }
 
-fn build_probe_headers(
+pub(super) fn build_probe_headers(
     spec: &SetupValidateSpec,
     secret_value: &str,
 ) -> Result<HeaderMap, SetupVerifyStatus> {
@@ -706,7 +706,7 @@ async fn resolve_secret_blocking(
         .map_err(|_| "secret lookup worker terminated".to_string())?
 }
 
-async fn resolve_public_addrs(
+pub(super) async fn resolve_public_addrs(
     host: &str,
     port: u16,
     opts: &SetupVerifyOptions,
@@ -1738,7 +1738,42 @@ pub fn append_builtin_setup_entries(
     for spec in registered_builtin_setup_specs() {
         consider(spec);
     }
+    drop(consider);
     entries.extend(extra.into_values());
+
+    if !removed.contains("acp") {
+        let acp_source = entries
+            .iter()
+            .find(|(s, _)| s.name == "acp")
+            .map(|(s, _)| s.clone());
+        if let Some(ref acp_spec) = acp_source {
+            let derived = super::providers::derive_acp_provider_specs(acp_spec);
+            if !derived.is_empty() {
+                for mut spec in derived {
+                    if seen.contains(&spec.name) || removed.contains(&spec.name) {
+                        continue;
+                    }
+                    let entry_enabled = match merged_res {
+                        Ok(ref merged_root) => {
+                            is_spec_enabled_in_config(&spec, merged_root.as_ref(), None, None)
+                        }
+                        Err(_) => false,
+                    };
+                    let enabled = apply_setup_overlay_enabled(
+                        &mut spec,
+                        entry_enabled,
+                        cfg_path,
+                        user_cfg_path,
+                    );
+                    seen.insert(spec.name.clone());
+                    entries.push((spec, enabled));
+                }
+                if let Some((acp_mut, _)) = entries.iter_mut().find(|(s, _)| s.name == "acp") {
+                    super::providers::shape_generic_acp_spec(acp_mut);
+                }
+            }
+        }
+    }
 }
 
 fn extract_probe_remediation(val: &Value) -> Option<&str> {

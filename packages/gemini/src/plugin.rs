@@ -354,7 +354,7 @@ pub async fn complete_gemini_rpc(
         .effective_config()
         .map_err(|err| RpcError::new(RpcErrorCode::InvalidParams, err))?;
     cfg.stream = Some(if cfg.stream == Some(false) { false } else { req.stream });
-    let default_model = cfg.effective_default_model().unwrap_or_default();
+    let default_model = cfg.resolved_default_model();
     let captured = Arc::new(Mutex::new(None::<GeminiUsageEvent>));
     let cap_c = Arc::clone(&captured);
     let extra_sink = runtime.usage_sink.clone();

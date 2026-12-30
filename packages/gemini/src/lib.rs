@@ -14,8 +14,8 @@ pub mod wire;
 
 pub use contract::*;
 pub use discover::{
-    discover_gemini_models, discover_gemini_models_with_scoped_secrets, DiscoveredGeminiModel,
-    GeminiDiscoveryReport,
+    default_gemini_catalog, discover_gemini_models, discover_gemini_models_with_scoped_secrets,
+    DiscoveredGeminiModel, GeminiDiscoveryReport, BUILTIN_GEMINI_MODELS, DEFAULT_GEMINI_MODEL,
 };
 pub use duration::{is_long_term_quota_exhausted, parse_go_duration, parse_quota_reset_delay};
 pub use oop_bin::{
@@ -329,6 +329,12 @@ impl GeminiConfig {
                     format!("{MODEL_PREFIX_SLASH}{m}")
                 }
             })
+    }
+
+    /// Returns the configured default model, falling back to [`DEFAULT_GEMINI_MODEL`] when unset.
+    pub fn resolved_default_model(&self) -> String {
+        self.effective_default_model()
+            .unwrap_or_else(|| format!("{MODEL_PREFIX_SLASH}{DEFAULT_GEMINI_MODEL}"))
     }
 
     fn merge_fallback(&mut self, fb: Self) {
@@ -1070,9 +1076,7 @@ pub(crate) fn apply_effort_to_gemini_config(
 
 impl Model for GeminiModel {
     fn model_id(&self) -> Option<String> {
-        self.cfg
-            .effective_default_model()
-            .and_then(|m| canonical_provider_model_id("gemini", None, &m))
+        canonical_provider_model_id("gemini", None, &self.cfg.resolved_default_model())
     }
 
     fn complete<'a>(
@@ -1112,10 +1116,7 @@ impl Model for GeminiModel {
             if cancel.is_cancelled() {
                 return Err("cancelled".to_string());
             }
-            let model = self
-                .cfg
-                .effective_default_model()
-                .ok_or_else(|| "gemini default_model not configured".to_string())?;
+            let model = self.cfg.resolved_default_model();
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err("cancelled".to_string()),

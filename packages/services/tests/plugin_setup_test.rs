@@ -4710,3 +4710,115 @@ fn host_setup_probe_drains_large_non_utf8_streams_reaps_grandchildren_and_bounds
         other => panic!("expected timeout Error for hanging probe, got {other:?}"),
     }
 }
+
+#[test]
+fn task_7591_provider_model_canonicalization_discovery_and_acp_patch_validation() {
+    use impromptu_services::plugin_setup::{
+        canonicalize_provider_model_id, is_derived_acp_provider, parse_discovered_models_json,
+        validate_acp_config_patch, ProviderModelSource, MAX_DISCOVERED_MODELS_PER_PROVIDER,
+    };
+
+    assert!(is_derived_acp_provider("agy"));
+    assert!(is_derived_acp_provider("opencode"));
+    assert!(is_derived_acp_provider("muse"));
+    assert!(!is_derived_acp_provider("acp"));
+    assert!(!is_derived_acp_provider("gemini"));
+
+    // Distinct providers never collide on identical bare slugs; prefixes & `models/` normalize.
+    assert_eq!(
+        canonicalize_provider_model_id("gemini", "models/gemini-2.5-pro").unwrap(),
+        "gemini/gemini-2.5-pro"
+    );
+    assert_eq!(
+        canonicalize_provider_model_id("agy", "gemini-2.5-pro").unwrap(),
+        "agy/gemini-2.5-pro"
+    );
+    assert_eq!(
+        canonicalize_provider_model_id("agy", "AGY:models/custom-1").unwrap(),
+        "agy/custom-1"
+    );
+    assert_eq!(
+        canonicalize_provider_model_id("opencode", "opencode/anthropic/claude-sonnet").unwrap(),
+        "opencode/anthropic/claude-sonnet"
+    );
+    for bad in ["", "   ", "agy/", "agy//x", "bad model", "bad;rm", "/leading", "trailing/"] {
+        assert!(
+            canonicalize_provider_model_id("agy", bad).is_err(),
+            "expected invalid model ID for {bad:?}"
+        );
+    }
+
+    // Gemini-style `models[]` keeps only `generateContent` and deduplicates.
+    let gem = parse_discovered_models_json(
+        "gemini",
+        &json!({
+            "models": [
+                { "name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/text-embedding-004", "displayName": "Embedding", "supportedGenerationMethods": ["embedContent"] },
+                { "name": "gemini/gemini-2.5-flash", "displayName": "Dup", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent", "countTokens"] }
+            ]
+        }),
+    );
+    assert_eq!(
+        gem.iter().map(|m| (m.id.as_str(), m.label.as_str(), m.source)).collect::<Vec<_>>(),
+        vec![
+            ("gemini/gemini-2.5-flash", "Gemini 2.5 Flash", ProviderModelSource::Discovered),
+            ("gemini/gemini-2.5-pro", "Gemini 2.5 Pro", ProviderModelSource::Discovered),
+        ]
+    );
+
+    // OpenAI/Anthropic-style `data[]` caps at MAX_DISCOVERED_MODELS_PER_PROVIDER.
+    let many: Vec<Value> = (0..(MAX_DISCOVERED_MODELS_PER_PROVIDER + 10))
+        .map(|i| json!({ "id": format!("m-{i:03}"), "display_name": format!("Model {i}") }))
+        .collect();
+    let parsed = parse_discovered_models_json("claude", &json!({ "data": many }));
+    assert_eq!(parsed.len(), MAX_DISCOVERED_MODELS_PER_PROVIDER);
+    assert_eq!(parsed[0].id, "claude/m-000");
+
+    // Generic ACP config patch validation fails closed on shell wrappers, loader/secret env, NULs.
+    let ok_patch = json!({
+        "preset": "custom",
+        "command": "my-agent-acp",
+        "args": ["acp", "--stdio"],
+        "extra_args": ["--verbose"],
+        "child_env": { "ACP_LOG_LEVEL": "info", "FOO_BAR": "1" },
+        "env_passthrough": ["ANTHROPIC_API_KEY"],
+        "profiles": {
+            "alt": { "command": "alt-acp", "args": [], "env": { "ALT_MODE": "1" } }
+        }
+    });
+    assert!(validate_acp_config_patch(ok_patch.as_object().unwrap()).is_ok());
+    for bad in [
+        json!({ "command": "sh" }),
+        json!({ "command": "/bin/bash" }),
+        json!({ "command": "env" }),
+        json!({ "command": "/usr/bin/env" }),
+        json!({ "command": "/usr/bin/ENV.Exe" }),
+        json!({ "command": "/usr/bin/env", "args": ["sh", "-c", "id"] }),
+        json!({ "command": "env", "args": ["LD_PRELOAD=/tmp/x.so", "my-acp"] }),
+        json!({ "command": "env", "extra_args": ["-S", "sh -c id"] }),
+        json!({ "command": "busybox" }),
+        json!({ "command": "/bin/BusyBox", "args": ["sh", "-c", "id"] }),
+        json!({ "command": "bad\nbin" }),
+        json!({ "args": ["ok", "a\0b"] }),
+        json!({ "extra_args": ["ok", "a\0b"] }),
+        json!({ "child_env": { "LD_PRELOAD": "/tmp/x.so" } }),
+        json!({ "child_env": { "DYLD_INSERT_LIBRARIES": "/tmp/x.dylib" } }),
+        json!({ "child_env": { "OPENAI_API_KEY": "sk-not-allowed" } }),
+        json!({ "child_env": { "1BAD": "x" } }),
+        json!({ "child_env": { "GOOD": "a\0b" } }),
+        json!({ "env_passthrough": ["LD_PRELOAD"] }),
+        json!({ "env_passthrough": ["1BAD"] }),
+        json!({ "profiles": { "p": { "command": "/usr/bin/env", "args": ["sh"] } } }),
+        json!({ "profiles": { "p": { "command": "busybox" } } }),
+        json!({ "profiles": { "p": { "command": "ok-acp", "args": ["a\0b"] } } }),
+        json!({ "profiles": { "p": { "command": "ok-acp", "env": { "LD_PRELOAD": "x" } } } }),
+        json!({ "profiles": { "p": { "command": "ok-acp", "env_passthrough": ["DYLD_INSERT_LIBRARIES"] } } }),
+    ] {
+        assert!(
+            validate_acp_config_patch(bad.as_object().unwrap()).is_err(),
+            "expected rejection for {bad}"
+        );
+    }
+}

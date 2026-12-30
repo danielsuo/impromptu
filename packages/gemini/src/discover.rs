@@ -13,6 +13,34 @@ use std::time::Duration;
 
 const MAX_CATALOG_PAGES: usize = 20;
 
+/// Built-in fallback Gemini model slug used when neither `default_model` nor `model` is set.
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+
+/// Built-in public Gemini model catalog `(bare_id, display_name, thinking_supported)` used as a
+/// baseline before live `GET /{version}/models` discovery runs.
+pub const BUILTIN_GEMINI_MODELS: &[(&str, &str, bool)] = &[
+    ("gemini-2.5-flash", "Gemini 2.5 Flash", true),
+    ("gemini-2.5-pro", "Gemini 2.5 Pro", true),
+    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", true),
+];
+
+/// Returns the built-in fallback Gemini model catalog for setups without live discovery yet.
+pub fn default_gemini_catalog() -> Vec<DiscoveredGeminiModel> {
+    BUILTIN_GEMINI_MODELS
+        .iter()
+        .map(|&(bare_id, display_name, thinking_supported)| DiscoveredGeminiModel {
+            id: format!("{MODEL_PREFIX_SLASH}{bare_id}"),
+            bare_id: bare_id.to_string(),
+            display_name: display_name.to_string(),
+            description: None,
+            input_token_limit: None,
+            output_token_limit: None,
+            supported_methods: vec!["generateContent".to_string()],
+            thinking_supported,
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DiscoveredGeminiModel {
     pub id: String,

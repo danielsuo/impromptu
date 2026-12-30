@@ -3592,3 +3592,56 @@ fn sanitize_now_fold_noops_on_non_matching_signed_colliding_non_object_and_orpha
     sanitize_gemini_contents_json(&mut compacted_orphan);
     assert_eq!(compacted_orphan, expected);
 }
+
+#[tokio::test]
+async fn default_model_fallback_and_builtin_catalog_when_unset() {
+    use impromptu_gemini::{default_gemini_catalog, DEFAULT_GEMINI_MODEL};
+
+    let catalog = default_gemini_catalog();
+    let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gemini/gemini-2.5-flash",
+            "gemini/gemini-2.5-pro",
+            "gemini/gemini-2.5-flash-lite",
+        ]
+    );
+    assert!(catalog.iter().all(|m| {
+        m.thinking_supported && m.supported_methods.iter().any(|s| s == "generateContent")
+    }));
+
+    let unset = GeminiConfig::default();
+    assert_eq!(unset.effective_default_model(), None);
+    assert_eq!(unset.resolved_default_model(), format!("gemini/{DEFAULT_GEMINI_MODEL}"));
+
+    let explicit = GeminiConfig {
+        default_model: Some("gemini-2.5-pro".into()),
+        ..Default::default()
+    };
+    assert_eq!(explicit.resolved_default_model(), "gemini/gemini-2.5-pro");
+
+    let body = json!({
+        "candidates": [{
+            "content": { "role": "model", "parts": [{ "text": "hello from fallback" }] }
+        }]
+    })
+    .to_string();
+    let srv = LoopbackServer::start(vec![jr(200, &body)]).await;
+    let model = GeminiModel::new(GeminiConfig {
+        default_model: None,
+        base_url: Some(srv.base_url.clone()),
+        api_key: Some("AIzaTestSecretKey1234567890".into()),
+        stream: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(model.model_id().as_deref(), Some("gemini/gemini-2.5-flash"));
+
+    let rep = model.complete(&[Message::user("ping")], &[], &mut |_| {}).await.unwrap();
+    assert_eq!(rep.text, "hello from fallback");
+    assert_eq!(
+        srv.recorded()[0].path,
+        format!("/v1beta/models/{DEFAULT_GEMINI_MODEL}:generateContent")
+    );
+}

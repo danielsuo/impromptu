@@ -376,9 +376,52 @@ export interface ProviderOnboardingReport {
   readonly steps?: readonly ProviderStepView[];
 }
 
+/** Origin of a model entry exposed by a provider setup report. */
+export type ProviderModelSource = 'builtin' | 'configured' | 'discovered' | 'custom';
+
+/** Plaintext-free model entry surfaced by a provider setup report. */
+export interface ProviderModelEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly source: ProviderModelSource;
+  readonly is_default?: boolean;
+}
+
+/** Non-secret custom ACP command configuration for the Generic ACP provider section. */
+export interface ProviderCustomCommandView {
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly child_env?: Readonly<Record<string, string>>;
+}
+
+/** Action requested by `setup.models`. */
+export type ProviderModelsAction = 'add' | 'remove' | 'refresh';
+
+/** Request payload for `ProviderSetupApi.updateModels`. */
+export interface ProviderModelsRequest {
+  readonly action: ProviderModelsAction;
+  readonly model?: string;
+  readonly label?: string;
+}
+
+/** Response returned by `ProviderSetupApi.updateModels`. */
+export interface ProviderModelsResponse {
+  readonly ok: boolean;
+  readonly plugin: string;
+  readonly action: ProviderModelsAction;
+  readonly model?: string;
+  readonly discovered_count?: number;
+  readonly note?: string;
+  readonly setup?: ProviderSetupReport;
+}
+
 /** Per-plugin readiness and onboarding report from `GET /api/plugins/setup`. */
 export interface ProviderSetupReport {
   readonly plugin: string;
+  readonly display_name?: string;
+  readonly sort_order?: number;
+  readonly transport?: string;
+  readonly backing_plugin?: string;
   readonly enabled: boolean;
   readonly default_enabled?: boolean;
   readonly is_harness_provider?: boolean;
@@ -398,6 +441,9 @@ export interface ProviderSetupReport {
   readonly effective_access?: ProviderEffectiveAccess;
   readonly precedence_note?: string;
   readonly onboarding?: ProviderOnboardingReport;
+  readonly custom_command?: ProviderCustomCommandView;
+  readonly models?: readonly ProviderModelEntry[];
+  readonly models_exposed?: boolean;
   readonly checked_at_ms?: number;
 }
 
@@ -496,6 +542,8 @@ export interface ProviderSetupApi {
     signal?: AbortSignal,
   ): Promise<ProviderVerifyResponse>;
   setCredentialMode?(plugin: string, mode: ProviderCredentialMode, signal?: AbortSignal): Promise<void>;
+  setCustomCommand?(plugin: string, cfg: ProviderCustomCommandView, signal?: AbortSignal): Promise<void>;
+  updateModels?(plugin: string, req: ProviderModelsRequest, signal?: AbortSignal): Promise<ProviderModelsResponse>;
   togglePlugin(plugin: string, enabled: boolean, signal?: AbortSignal): Promise<ProviderToggleResponse | void>;
 }
 
@@ -665,6 +713,8 @@ const STEP_KINDS = mkSet('detect install auth secret verify');
 const STEP_STATUSES = mkSet('complete skipped action_required optional pending');
 const FRESH_STATUSES = mkSet('fresh stale future missing invalid');
 const VALIDATE_KINDS = mkSet('http_get auth_probe rpc');
+const MODEL_SOURCES = mkSet('builtin configured discovered custom');
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const CMD_KEYS = ['login_cmd', 'device_login_cmd', 'logout_cmd'] as const;
 const REOPEN_STATUSES = mkSet('key_rejected invalid_secret_format missing_secret');
 const READY_CODES = mkSet('cli_ready api_ready both_ready');
@@ -778,6 +828,14 @@ section.imp-wb-prov{container-type:inline-size;inline-size:100%;box-sizing:borde
 .imp-wb-prov-checks{list-style:none;margin:var(--imp-space-1) 0 0;padding:0}
 .imp-wb-prov-rb{font-size:var(--imp-fs-xs);overflow-wrap:anywhere}
 .imp-wb-prov-foot{padding-block-start:var(--imp-space-2);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);font-size:var(--imp-fs-2xs);color:var(--imp-fg-subtle);font-variant-numeric:tabular-nums}
+.imp-wb-prov-models{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--imp-space-1);min-inline-size:0}
+.imp-wb-prov-model{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--imp-space-1) var(--imp-space-2);min-inline-size:0;min-block-size:var(--imp-control-sm);padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-xs);background:var(--imp-surface-1)}
+.imp-wb-prov-model-main{display:flex;align-items:center;flex-wrap:wrap;gap:var(--imp-space-1) var(--imp-space-2);min-inline-size:0;flex:1 1 auto}
+.imp-wb-prov-model-label{font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);color:var(--imp-fg);overflow-wrap:anywhere}
+.imp-wb-prov-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:var(--imp-space-2);min-inline-size:0}
+.imp-wb-prov-fld{display:flex;flex-direction:column;gap:var(--imp-space-0h);min-inline-size:0}
+.imp-wb-prov-fld imp-input{inline-size:100%}
+.imp-wb-prov-fld-lbl{font-size:var(--imp-fs-2xs);font-weight:var(--imp-fw-medium);color:var(--imp-fg-muted)}
 .imp-wb-ob-sheet{max-inline-size:min(40rem,100%);margin-inline:auto}
 .imp-wb-ob-sheet:is(:not([side]),[side='bottom']){block-size:auto;max-block-size:min(92dvb,calc(100dvb - var(--_sheet-top,0px) - var(--_sheet-bottom,0px)));padding-block-end:var(--imp-space-4);border-block-end-width:0}
 .imp-wb-ob-wrap{display:flex;flex-direction:column;gap:var(--imp-space-3);min-inline-size:0;inline-size:100%;max-inline-size:100%;box-sizing:border-box}
@@ -812,7 +870,7 @@ section.imp-wb-prov{container-type:inline-size;inline-size:100%;box-sizing:borde
 .imp-wb-prov-link,.imp-wb-prov-tlink,.imp-wb-prov-seg-btn,.imp-wb-prov imp-button,.imp-wb-ob-step-btn,.imp-wb-ob-opt,.imp-wb-ob-sheet imp-button{min-block-size:var(--imp-touch-min);min-inline-size:var(--imp-touch-min)}
 .imp-wb-prov imp-input,.imp-wb-ob-sheet imp-input{min-block-size:var(--imp-touch-min)}
 }
-@media (forced-colors:active){.imp-wb-prov-card,.imp-wb-prov-track,.imp-wb-prov-seg,.imp-wb-ob-step-btn,.imp-wb-ob-opt,.imp-wb-ob-card{border-color:CanvasText}.imp-wb-prov-seg-btn[aria-pressed='true']{background:Highlight;color:HighlightText}.imp-wb-prov-seg-btn:disabled,.imp-wb-prov-seg-btn[aria-pressed='true']:disabled{background:ButtonFace;color:GrayText;border-color:GrayText}}}`;
+@media (forced-colors:active){.imp-wb-prov-card,.imp-wb-prov-track,.imp-wb-prov-seg,.imp-wb-prov-model,.imp-wb-ob-step-btn,.imp-wb-ob-opt,.imp-wb-ob-card{border-color:CanvasText}.imp-wb-prov-seg-btn[aria-pressed='true']{background:Highlight;color:HighlightText}.imp-wb-prov-seg-btn:disabled,.imp-wb-prov-seg-btn[aria-pressed='true']:disabled{background:ButtonFace;color:GrayText;border-color:GrayText}}}`;
 
 const styledDocs = new WeakSet<Document>();
 function ensureProvStyles(doc: Document): void {
@@ -880,6 +938,7 @@ export const isProviderReport = (r: ProviderSetupReport): boolean =>
 
 const KNOWN_PROVIDER_WORDS: Readonly<Record<string, string>> = Object.freeze({
   openai: 'OpenAI',
+  opencode: 'OpenCode',
 });
 
 /** Formats a human-readable provider card title from metadata or plugin ID. */
@@ -891,6 +950,58 @@ export function formatProviderTitle(plugin: string, meta?: ProviderMeta | null):
         const known = KNOWN_PROVIDER_WORDS[w.toLowerCase()];
         return known ?? (w.length <= 3 ? w.toUpperCase() : w[0]!.toUpperCase() + w.slice(1));
       }).join(' ');
+}
+
+function providerTitle(r: ProviderSetupReport, meta?: ProviderMeta | null): string {
+  return r.display_name?.trim() || formatProviderTitle(r.plugin, meta);
+}
+
+/** Splits a shell-free custom ACP argument string honoring single and double quotes. */
+export function parseCommandArgs(raw: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quote = '';
+  let inTok = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote) quote = '';
+      else if (ch === '\\' && quote === '"' && i + 1 < raw.length) cur += raw[++i]!;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch; inTok = true;
+    } else if (/\s/.test(ch)) {
+      if (inTok) { out.push(cur); cur = ''; inTok = false; }
+    } else {
+      cur += ch; inTok = true;
+    }
+  }
+  if (inTok) out.push(cur);
+  return out;
+}
+
+function formatCommandArgs(args: readonly string[] | undefined): string {
+  return (args ?? []).map((a) => (/[\s"']/.test(a) || !a ? `"${a.replace(/(["\\])/g, '\\$1')}"` : a)).join(' ');
+}
+
+/** Parses comma/semicolon/newline-separated non-secret `KEY=value` pairs for Generic ACP. */
+export function parseChildEnv(raw: string): { readonly env: Record<string, string>; readonly error?: string } {
+  const env: Record<string, string> = {};
+  for (const part of raw.split(/[,;\r\n]+/)) {
+    const item = part.trim();
+    if (!item) continue;
+    const eq = item.indexOf('=');
+    if (eq <= 0) return { env: {}, error: `Expected KEY=value entry (got '${item}').` };
+    const k = item.slice(0, eq).trim();
+    const v = item.slice(eq + 1).trim();
+    if (!ENV_NAME_RE.test(k)) return { env: {}, error: `Invalid environment variable name '${k}'.` };
+    env[k] = v;
+  }
+  return { env };
+}
+
+function formatChildEnv(env: Readonly<Record<string, string>> | undefined): string {
+  return Object.entries(env ?? {}).map(([k, v]) => `${k}=${v}`).join(', ');
 }
 
 /** Formats detected authentication sources into concise plain-English text. */
@@ -1008,9 +1119,10 @@ export function filterProviders(
   return list.filter((p) => {
     const m = getMeta?.(p.plugin);
     return [
-      p.plugin, formatProviderTitle(p.plugin, m), m?.description ?? '', p.summary,
+      p.plugin, providerTitle(p, m), p.transport ?? '', m?.description ?? '', p.summary,
       ...(p.binaries ?? []).flatMap((b) => [b.binary, b.name]),
       ...(p.secrets ?? []).flatMap((s) => [s.key, s.label ?? '']),
+      ...(p.models ?? []).flatMap((md) => [md.id, md.label]),
       ...(p.onboarding?.steps ?? []).map((s) => s.title),
     ].some((v) => v.toLowerCase().includes(q));
   });
@@ -1019,8 +1131,9 @@ export function filterProviders(
 function sanitizeProviderReport(raw: unknown): ProviderSetupReport | null {
   if (!isObj(raw) || !nonEmpty(raw['plugin']) || !isBool(raw['enabled']) || raw['has_setup'] !== true || !inSet(raw['state'], SETUP_STATES) || !isStr(raw['badge']) || !isStr(raw['summary'])) return null;
   const out: Rec = { has_setup: true };
-  pick(raw, out, 'plugin state badge summary next_action precedence_note', isStr);
-  pick(raw, out, 'enabled default_enabled is_harness_provider require_any_binary both_configured', isBool);
+  pick(raw, out, 'plugin display_name transport backing_plugin state badge summary next_action precedence_note', isStr);
+  pick(raw, out, 'sort_order', isNum);
+  pick(raw, out, 'enabled default_enabled is_harness_provider require_any_binary both_configured models_exposed', isBool);
   if (inSet(raw['credential_mode'], CREDENTIAL_MODES)) out['credential_mode'] = raw['credential_mode'];
   if (inSet(raw['effective_access'], EFFECTIVE_ACCESSES)) out['effective_access'] = raw['effective_access'];
 
@@ -1113,6 +1226,34 @@ function sanitizeProviderReport(raw: unknown): ProviderSetupReport | null {
       out['onboarding'] = obo;
     }
   }
+
+  // Retain only the presence marker for custom_command and scrub binaries/summary/next_action so
+  // local executable paths or names never enter the client cache.
+  if (isObj(raw['custom_command'])) {
+    out['custom_command'] = {};
+    if (Array.isArray(out['binaries'])) {
+      out['binaries'] = (out['binaries'] as Rec[]).map((b) => ({
+        name: 'Custom ACP CLI',
+        binary: 'custom-acp',
+        state: b['state'],
+      }));
+    }
+    const st = raw['state'];
+    out['summary'] = st === 'ready'
+      ? 'Custom ACP command configured.'
+      : st === 'error'
+        ? 'Custom ACP command needs attention.'
+        : 'Configure a custom ACP command.';
+    delete out['next_action'];
+  }
+  const models = mapObj(raw['models'], (md) => {
+    if (!nonEmpty(md['id']) || !isStr(md['label']) || !inSet(md['source'], MODEL_SOURCES)) return null;
+    const mo: Rec = {};
+    pick(md, mo, 'id label source', isStr);
+    pick(md, mo, 'is_default', isBool);
+    return mo;
+  });
+  if (models) out['models'] = models;
 
   const rep = out as unknown as ProviderSetupReport;
   return isProviderReport(rep) ? rep : null;
@@ -1829,6 +1970,58 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
       }, s);
       if (res.ok === false) throw new Error(res.error || 'Could not update credential mode.');
     },
+    async setCustomCommand(p, cfg, s) {
+      const cmd = cfg.command?.trim() || null;
+      // Pin preset='custom' and explicit args (including []) when a command is set so TOML
+      // defaults never inherit the built-in gemini preset (--acp / GEMINI_API_KEY); clear all
+      // three together when removing the command so preset='custom' is never left orphaned.
+      const preset = cmd === null ? null : 'custom';
+      const args = cmd === null ? null : (cfg.args ? [...cfg.args] : []);
+      const childEnv = cfg.child_env ? { ...cfg.child_env } : {};
+      const ctx = await getDs(s);
+      if (ctx) {
+        const out = await ctx.ds.dispatchAgentCommand<{ readonly ok?: boolean; readonly error?: string }>(client, ctx.b, {
+          op: 'plugin.group.config',
+          door: 'two_way',
+          params: { group: p, config: { preset, command: cmd, args, child_env: childEnv } },
+          targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
+          ...(s ? { signal: s } : {}),
+        });
+        if (out.result?.ok === false) throw new Error(out.result.error || 'Could not save custom ACP command.');
+        return;
+      }
+      const baseHash = (await send<{ readonly file?: { readonly baseHash?: string } }>('/api/settings?view=values', 'GET', undefined, s)).file?.baseHash;
+      if (!baseHash) throw new Error('Settings baseHash unavailable.');
+      const res = await send<{ readonly ok?: boolean; readonly error?: string }>('/api/settings', 'PATCH', {
+        clientOpId: `prov-cmd-${p}-${Date.now().toString(36)}`, baseHash,
+        ops: [
+          preset === null ? { op: 'unset', path: `plugins.${p}.preset` } : { op: 'set', path: `plugins.${p}.preset`, value: preset },
+          cmd === null ? { op: 'unset', path: `plugins.${p}.command` } : { op: 'set', path: `plugins.${p}.command`, value: cmd },
+          args === null ? { op: 'unset', path: `plugins.${p}.args` } : { op: 'set', path: `plugins.${p}.args`, value: args },
+          { op: 'set', path: `plugins.${p}.child_env`, value: childEnv },
+        ],
+      }, s);
+      if (res.ok === false) throw new Error(res.error || 'Could not save custom ACP command.');
+    },
+    async updateModels(p, req, s) {
+      const body = {
+        action: req.action,
+        ...(req.model !== undefined ? { model: req.model } : {}),
+        ...(req.label !== undefined ? { label: req.label } : {}),
+      };
+      const ctx = await getDs(s);
+      if (ctx) {
+        const out = await ctx.ds.dispatchAgentCommand<ProviderModelsResponse>(client, ctx.b, {
+          op: 'setup.models',
+          door: 'two_way',
+          params: { plugin: p, ...body },
+          targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
+          ...(s ? { signal: s } : {}),
+        });
+        return out.result;
+      }
+      return send<ProviderModelsResponse>(pp(p, '/setup/models'), 'POST', body, s);
+    },
     async togglePlugin(p, enabled, s) {
       const ctx = await getDs(s);
       if (ctx) {
@@ -1855,7 +2048,11 @@ const errMsg = (e: unknown, sec?: string): string =>
 const trackLabel = (a: ProviderEffectiveAccess): string =>
   a === CLI_LOGIN ? 'CLI login (subscription)' : a === API_KEY ? 'API key (metered)' : 'none active';
 const sortProviders = (rows: readonly ProviderSetupReport[]): ProviderSetupReport[] =>
-  rows.filter((r) => isObj(r) && isProviderReport(r)).sort((a, b) => (a.plugin < b.plugin ? -1 : a.plugin > b.plugin ? 1 : 0));
+  rows.filter((r) => isObj(r) && isProviderReport(r)).sort((a, b) => {
+    const oa = isNum(a.sort_order) ? a.sort_order : Number.MAX_SAFE_INTEGER;
+    const ob = isNum(b.sort_order) ? b.sort_order : Number.MAX_SAFE_INTEGER;
+    return oa !== ob ? oa - ob : a.plugin < b.plugin ? -1 : a.plugin > b.plugin ? 1 : 0;
+  });
 const delPfx = (col: { keys(): Iterable<string>; delete(k: string): boolean }, pfx: string): void => {
   for (const k of [...col.keys()]) if (k.startsWith(pfx)) col.delete(k);
 };
@@ -1898,27 +2095,35 @@ export function appendInlineCode(doc: Document, host: HTMLElement, text: string)
   if (last < text.length) host.append(doc.createTextNode(text.slice(last)));
 }
 
+function isModelsExposed(r: ProviderSetupReport): boolean {
+  return r.enabled && r.state === 'ready' && r.models_exposed !== false && (r.models?.length ?? 0) > 0;
+}
+
 function quietSubtitle(r: ProviderSetupReport, d: ProviderDualTrackView, meta?: ProviderMeta | null): string {
   const { cli_access: c, api_access: a, effective_access: eff } = d, ad = r.onboarding?.auto_detected;
+  const via = r.transport === 'acp' && r.backing_plugin ? ' \u00b7 via ACP' : r.custom_command ? ' \u00b7 custom ACP CLI' : '';
   if (!r.enabled) {
     const presets = extractPresetCliRows(r);
-    const pfx = presets.length > 0 ? ` \u00b7 presets: ${presets.map((x) => x.binary).join(', ')}` : '';
+    const pfx = presets.length > 0 ? ` \u00b7 presets: ${presets.map((x) => x.binary).join(', ')}` : via;
     return c.authenticated || a.configured || ad?.already_authenticated
       ? (a.has_stored_key ? `Off${pfx} \u00b7 saved key kept in vault. Enable to resume.` : `Off${pfx} \u00b7 existing credentials detected. Enable to use.`)
       : `Off by default${pfx} \u00b7 enable for guided setup.`;
   }
   if (r.state === 'ready') {
+    const mc = isModelsExposed(r) ? r.models!.length : 0;
+    const tail = `${via}${mc > 0 ? ` \u00b7 ${mc} ${mc === 1 ? 'model' : 'models'} exposed` : ''}`;
     if (d.both_configured) {
-      return `CLI + API ready \u00b7 active: ${trackLabel(eff)}${a.has_env_key && !a.has_stored_key && eff === CLI_LOGIN ? ' \u00b7 ambient env overridden' : ''}.`;
+      return `CLI + API ready \u00b7 active: ${trackLabel(eff)}${a.has_env_key && !a.has_stored_key && eff === CLI_LOGIN ? ' \u00b7 ambient env overridden' : ''}${tail}.`;
     }
     if (c.authenticated) {
-      return eff === UNCONF ? 'CLI signed in \u00b7 API key mode selected (no key set).' : `Active: ${trackLabel(CLI_LOGIN)}.${a.declared ? ' API key optional.' : ''}`;
+      return eff === UNCONF ? `CLI signed in \u00b7 API key mode selected (no key set)${via}.` : `Active: ${trackLabel(CLI_LOGIN)}${a.declared ? '. API key optional' : ''}${tail}.`;
     }
     if (a.configured) {
       const src = a.has_stored_key ? 'saved in vault/keychain' : 'ambient env key';
-      return eff === UNCONF ? `API key (${src}) \u00b7 CLI login mode selected (not signed in).` : `Active: API key (${src}).${c.declared ? ' CLI sign-in also available.' : ''}`;
+      return eff === UNCONF ? `API key (${src}) \u00b7 CLI login mode selected (not signed in)${via}.` : `Active: API key (${src})${c.declared ? '. CLI sign-in also available' : ''}${tail}.`;
     }
-    if (ad?.already_authenticated) return `Authenticated via ${formatAuthSources(ad.sources)}.`;
+    if (r.custom_command?.command) return `Command: ${r.custom_command.command}${mc > 0 ? ` \u00b7 ${mc} ${mc === 1 ? 'model' : 'models'} exposed` : ''}.`;
+    if (ad?.already_authenticated) return `Authenticated via ${formatAuthSources(ad.sources)}${tail}.`;
   }
   return r.summary || meta?.description || '';
 }
@@ -2088,13 +2293,17 @@ export function mountProviderOnboarding(
   const enabledOv = new Map<string, boolean>();
   // Ephemeral in-memory drafts & login challenges (never persisted to cache/storage/URL).
   const drafts = new Map<string, string>(), cbDrafts = new Map<string, string>(), authSess = new Map<string, ProviderAuthSessionView>();
+  const modelDrafts = new Map<string, string>();
+  const cmdDrafts = new Map<string, { readonly command: string; readonly args: string; readonly env: string }>();
   const authPolls = new Map<string, ReturnType<typeof setTimeout>>();
   const authNotices = new Map<string, Notice>();
   const secNotices = new Map<string, Notice>();
   const cardNotices = new Map<string, Notice>();
+  const modelNotices = new Map<string, Notice>();
+  const cmdNotices = new Map<string, Notice>();
   const cardErrors = new Map<string, string>(), receipts = new Map<string, ProviderVerifyResponse>();
   const cardEls = new Map<string, HTMLElement>(), cardSigs = new Map<string, string>();
-  const ephemeral = [openEditors, drafts, cbDrafts, authSess, authNotices, modeOv, enabledOv, secNotices, cardNotices, receipts, cardEls, cardSigs];
+  const ephemeral = [openEditors, drafts, cbDrafts, modelDrafts, cmdDrafts, authSess, authNotices, modeOv, enabledOv, secNotices, cardNotices, modelNotices, cmdNotices, receipts, cardEls, cardSigs];
 
   const sk = (p: string, k: string): string => `${p}\0${k}`;
   const esc = (s: string): string => s.replace(/["\\]/g, '\\$&');
@@ -2128,12 +2337,24 @@ export function mountProviderOnboarding(
       if (k === undefined || inp.dataset['secretKey'] === k) inp.value = '';
     }
   };
-  const clearPlugin = (p: string): void => { scrubDraft(p); delPfx(openEditors, `${p}\0`); wipeAuth(p, true); };
+  const clearPlugin = (p: string): void => { scrubDraft(p); cmdDrafts.delete(p); modelDrafts.delete(p); delPfx(openEditors, `${p}\0`); wipeAuth(p, true); };
   const captureDrafts = (p: string, card: HTMLElement): void => {
     for (const inp of card.querySelectorAll<ImpInput>('imp-input[data-secret-key]')) {
       const k = inp.dataset['secretKey'];
       if (k) { if (inp.value) drafts.set(sk(p, k), inp.value); else drafts.delete(sk(p, k)); }
     }
+    const mInp = card.querySelector<ImpInput>('imp-input[data-part="add-model-input"]');
+    if (mInp) { if (mInp.value) modelDrafts.set(p, mInp.value); else modelDrafts.delete(p); }
+  };
+  const exposedDigest = (rows: readonly ProviderSetupReport[]): string =>
+    rows.map((r) => `${r.plugin}:${r.enabled ? 1 : 0}:${r.state}:${r.models_exposed === false ? 0 : 1}:${(r.models ?? []).map((m) => `${m.id}=${m.label}`).join(',')}`).join('|');
+  const notifyModelsChanged = (): void => {
+    if (sig.aborted || typeof CustomEvent !== 'function' || typeof doc.dispatchEvent !== 'function') return;
+    try {
+      doc.dispatchEvent(new CustomEvent('imp-domain-rev', {
+        detail: { storeId: '', storeUid: '', asOfSeq: 0, domains: ['models', 'plugins'], viewerDomains: [], resync: false },
+      }));
+    } catch { /* non-browser DOM shim */ }
   };
   const persist = (): void => {
     if (!cache || sig.aborted) return;
@@ -2150,7 +2371,9 @@ export function mountProviderOnboarding(
   };
   const setOverview = (ov: ProviderSetupOverview): void => {
     const valid = parseSetupOverview(ov);
+    const prev = loaded ? exposedDigest(providers) : null;
     providers = sortProviders(valid.plugins); storeMeta = valid.secret_store; persist();
+    if (prev !== null && prev !== exposedDigest(providers)) notifyModelsChanged();
   };
   const upsert = (rep: ProviderSetupReport): void => {
     const i = providers.findIndex((p) => p.plugin === rep.plugin);
@@ -2159,6 +2382,7 @@ export function mountProviderOnboarding(
   const applySetup = (setup?: ProviderSetupReport): void => {
     cancelFetch(); refreshBtn.disabled = isOffline();
     if (setup) { upsert(setup); persist(); } else cache?.clear();
+    notifyModelsChanged();
   };
   const applyOrReload = async (setup?: ProviderSetupReport): Promise<void> => {
     if (setup) { applySetup(setup); return; }
@@ -2188,11 +2412,13 @@ export function mountProviderOnboarding(
     const p = r.plugin, pfx = `${p}\0`, m = opts.getMeta?.(p), rec = receipts.get(p), s = authSess.get(p);
     return JSON.stringify([
       sanitizeProviderReport(r) ?? { ...r, checked_at_ms: 0 },
+      r.custom_command ?? null,
+      r.custom_command ? r.summary : null,
       modeOv.get(p), enabledOv.get(p), m?.title, m?.description, off, expanded.has(p),
       [...busy].filter(([k]) => k.slice(2) === p || k.slice(2).startsWith(pfx)),
       [...openEditors].filter((k) => k.startsWith(pfx)),
       [...secNotices].filter(([k]) => k.startsWith(pfx)),
-      authNotices.get(p), cardNotices.get(p), cardErrors.get(p),
+      authNotices.get(p), cardNotices.get(p), modelNotices.get(p), cmdNotices.get(p), cardErrors.get(p),
       s && [
         s.session_id, s.state, s.effective_action,
         s.challenge?.verification_url, s.challenge?.user_code,
@@ -2268,7 +2494,8 @@ export function mountProviderOnboarding(
   const handleToggle = async (p: string, next: boolean): Promise<void> => {
     const bk = `t:${p}`;
     if (busy.has(bk) || sig.aborted) return;
-    const title = formatProviderTitle(p, opts.getMeta?.(p));
+    const curRep = findRep(p);
+    const title = curRep ? providerTitle(curRep, opts.getMeta?.(p)) : formatProviderTitle(p, opts.getMeta?.(p));
     const verb = next ? 'Enabled' : 'Disabled';
     busy.set(bk, '1'); enabledOv.set(p, next); cardErrors.delete(p); cardNotices.delete(p); replaceCard(p);
     const wt = toasts.open(`${next ? 'Enabling' : 'Disabling'} ${title}\u2026`);
@@ -2285,7 +2512,7 @@ export function mountProviderOnboarding(
       }
       const gen = cancelFetch(), cur = findRep(p);
       refreshBtn.disabled = isOffline();
-      if (resObj?.setup) { upsert(resObj.setup); persist(); }
+      if (resObj?.setup) { upsert(resObj.setup); persist(); notifyModelsChanged(); }
       else if (cur) { upsert({ ...cur, enabled: next }); persist(); }
       if (next) expanded.add(p); else { expanded.delete(p); clearPlugin(p); }
       const act = resObj?.activation;
@@ -2300,7 +2527,7 @@ export function mountProviderOnboarding(
       if (!resObj?.setup) {
         try {
           const fresh = await api.listSetup(sig, { refresh: true });
-          if (!sig.aborted && gen === reqGen) { setOverview(fresh); loaded = true; loadError = null; loadErrorForced = false; }
+          if (!sig.aborted && gen === reqGen) { setOverview(fresh); loaded = true; loadError = null; loadErrorForced = false; notifyModelsChanged(); }
         } catch (err) {
           const st = errStatus(err);
           if (!sig.aborted && gen === reqGen) {
@@ -2592,6 +2819,75 @@ export function mountProviderOnboarding(
     }, (card) => { syncInlineErr(); focusFirst(card, `${actSel('set-credential-mode')}[data-mode="${next}"]`); });
   };
 
+  const handleSaveCustomCommand = (p: string, rawCmd: string, rawArgs: string, rawEnv: string): void => {
+    const bk = `c:${p}`;
+    if (busy.has(bk) || sig.aborted || rejectOff('Save ACP command') || !api.setCustomCommand) return;
+    cmdDrafts.set(p, { command: rawCmd, args: rawArgs, env: rawEnv });
+    const parsedEnv = parseChildEnv(rawEnv);
+    if (parsedEnv.error) {
+      cmdNotices.set(p, { tone: 'danger', text: parsedEnv.error });
+      replaceCard(p);
+      return;
+    }
+    const cmd = rawCmd.trim();
+    const args = parseCommandArgs(rawArgs);
+    cmdNotices.delete(p);
+    void runOp(p, bk, '1', 'Saving custom ACP command\u2026', async (dead) => {
+      await api.setCustomCommand!(p, {
+        ...(cmd ? { command: cmd } : {}),
+        args,
+        child_env: parsedEnv.env,
+      }, sig);
+      if (dead()) return null;
+      cmdDrafts.delete(p);
+      await applyOrReload();
+      notifyModelsChanged();
+      cmdNotices.set(p, { tone: 'success', text: cmd ? `Saved command \`${cmd}\`.` : 'Cleared custom ACP command.' });
+      return [cmd ? 'Saved custom ACP command' : 'Cleared custom ACP command', 'ok'];
+    }, (err) => {
+      const msg = errMsg(err);
+      cmdNotices.set(p, { tone: 'danger', text: msg });
+      return [msg, 'danger'];
+    }, (card) => { syncInlineErr(); emitSummary(); focusFirst(card, actSel('save-acp-command')); });
+  };
+
+  const handleUpdateModels = (p: string, req: ProviderModelsRequest, focusSel: string): void => {
+    const bk = `l:${p}`;
+    const label = req.action === 'add' ? 'Add model' : req.action === 'remove' ? 'Remove model' : 'Refresh models';
+    if (busy.has(bk) || sig.aborted || rejectOff(label) || !api.updateModels) return;
+    if (req.action === 'add' && !req.model?.trim()) {
+      modelNotices.set(p, { tone: 'warning', text: 'Enter a model ID before adding.' });
+      focusFirst(replaceCard(p), 'imp-input[data-part="add-model-input"]');
+      return;
+    }
+    modelNotices.delete(p);
+    const working = req.action === 'add' ? `Adding model ${req.model!.trim()}\u2026`
+      : req.action === 'remove' ? `Removing model ${req.model ?? ''}\u2026`
+      : 'Refreshing models\u2026';
+    void runOp(p, bk, req.action, working, async (dead) => {
+      const res = await api.updateModels!(p, req.action === 'add' ? { ...req, model: req.model!.trim() } : req, sig);
+      if (dead()) return null;
+      if (res.ok === false) throw new Error(res.note || `Could not ${label.toLowerCase()}.`);
+      if (req.action === 'add') {
+        modelDrafts.delete(p);
+        const inp = cardEls.get(p)?.querySelector<ImpInput>('imp-input[data-part="add-model-input"]');
+        if (inp) inp.value = '';
+      }
+      await applyOrReload(res.setup);
+      if (res.note) modelNotices.set(p, { tone: 'info', text: res.note });
+      const done = req.action === 'add' ? `Added ${res.model ?? req.model!.trim()}`
+        : req.action === 'remove' ? `Removed ${res.model ?? req.model ?? 'model'}`
+        : (typeof res.discovered_count === 'number' && res.discovered_count > 0
+          ? `Refreshed (${res.discovered_count} discovered)`
+          : 'Models refreshed');
+      return [done, 'ok'];
+    }, (err) => {
+      const msg = errMsg(err);
+      modelNotices.set(p, { tone: 'danger', text: msg });
+      return [msg, 'danger'];
+    }, (card) => { syncInlineErr(); focusFirst(card, focusSel); });
+  };
+
   const handleVerify = (p: string, target: ProviderVerifyTarget): void => {
     const bk = `v:${p}`, rep = findRep(p);
     if (busy.has(bk) || sig.aborted || rejectOff('Verify') || !rep) return;
@@ -2705,7 +3001,9 @@ export function mountProviderOnboarding(
 
   const buildCard = (raw: ProviderSetupReport): HTMLElement => {
     const r = effRep(raw), p = r.plugin, d = resolveDualTrack(r), { cli_access: cli, api_access: ap, effective_access: eff } = d;
-    const meta = opts.getMeta?.(p) ?? null, title = formatProviderTitle(p, meta), st = computeProviderStatus(r);
+    const meta = opts.getMeta?.(p) ?? null;
+    const title = providerTitle(r, meta);
+    const st = computeProviderStatus(r);
     const isOpen = expanded.has(p), off = isOffline(), vCur = busy.get(`v:${p}`), vDis = !!vCur || off;
     const guideId = `${P}guide-${p.replace(/[^a-zA-Z0-9_-]/g, '-')}`, fr = r.onboarding?.freshness, docs = r.onboarding?.docs_url;
     let fb: ImpBadge | null = null;
@@ -2751,7 +3049,7 @@ export function mountProviderOnboarding(
     const steps = r.onboarding?.steps ?? [], stepOf = (k: ProviderStepKind) => steps.find((s) => s.kind === k);
     const badBins = (r.binaries ?? []).filter((b) => b.state !== 'ready');
     const inst = steps.length
-      ? steps.find((s) => s.kind === 'install' && s.status !== 'complete' && s.status !== 'skipped')
+      ? steps.find((s) => s.kind === 'install' && s.status !== 'complete' && s.status !== 'skipped' && !(r.custom_command && s.id === 'acp_command'))
       : badBins.length ? { id: 'install', kind: 'install' as const, title: 'Install CLI', body: r.next_action ?? '', status: 'action_required' as const } : undefined;
     const authStep = stepOf('auth'), secStep = stepOf('secret'), verStep = stepOf('verify');
     const hasBoth = cli.declared && ap.declared, curMode = normMode(d.credential_mode);
@@ -2941,6 +3239,123 @@ export function mountProviderOnboarding(
       recCo.setAttribute('role', 'status');
     }
 
+    let customCmdBox: HTMLElement | null = null;
+    if (r.custom_command) {
+      const cc = r.custom_command;
+      const cd = cmdDrafts.get(p);
+      const cBusy = busy.has(`c:${p}`);
+      const cDis = cBusy || off || !api.setCustomCommand;
+      const mkCmdInp = (part: string, lbl: string, ph: string, val: string): readonly [HTMLElement, ImpInput] => {
+        const inp = doc.createElement('imp-input') as ImpInput;
+        inp.size = 'sm'; inp.disabled = cDis; inp.placeholder = ph; inp.value = val;
+        inp.dataset['part'] = part;
+        inp.setAttribute('aria-label', `${title} ${lbl}`);
+        inp.setAttribute('autocomplete', 'off');
+        return [div(P + 'fld', h('span', P + 'fld-lbl', lbl), inp), inp];
+      };
+      const [cmdFld, cmdInp] = mkCmdInp('acp-command-input', 'Command', 'e.g. my-agent-acp', cd?.command ?? cc.command ?? '');
+      const [argsFld, argsInp] = mkCmdInp('acp-args-input', 'Arguments', 'e.g. acp --stdio', cd?.args ?? formatCommandArgs(cc.args));
+      const [envFld, envInp] = mkCmdInp('acp-env-input', 'Environment (non-secret)', 'KEY=value, FOO=bar', cd?.env ?? formatChildEnv(cc.child_env));
+      const saveDraft = (): void => { cmdDrafts.set(p, { command: cmdInp.value, args: argsInp.value, env: envInp.value }); };
+      const submitCmd = (): void => handleSaveCustomCommand(p, cmdInp.value, argsInp.value, envInp.value);
+      for (const inp of [cmdInp, argsInp, envInp]) {
+        inp.addEventListener('imp-input', saveDraft);
+        inp.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229 && !cDis) { ev.preventDefault(); submitCmd(); }
+        });
+      }
+      const cmdBin = (r.binaries ?? [])[0];
+      const cmdBadge = cmdBin
+        ? badge(cmdBin.state === 'ready' ? 'Binary found' : 'Binary missing', cmdBin.state === 'ready' ? 'ok' : 'warn', 'acp-command-status')
+        : badge('Not configured', 'warn', 'acp-command-status');
+      const cn = cmdNotices.get(p);
+      const cnCo = cn ? callout(cn.tone, { part: 'acp-command-notice' }, [inlineSpan(cn.text)]) : null;
+      if (cnCo) cnCo.setAttribute('role', 'status');
+      customCmdBox = pdiv(
+        'box', { part: 'custom-command-section' },
+        div(P + 'sb', div(P + 'tr', h('h5', P + 'step-title', 'Custom ACP command'), cmdBadge)),
+        copy('Run any ACP v1 stdio executable. Save API keys in the API Key section below, never in environment overrides.'),
+        div(P + 'fields', cmdFld, argsFld, envFld),
+        div(P + 'row', btn(cBusy ? 'Saving\u2026' : 'Save command', 'secondary', 'save-acp-command', submitCmd, cDis)),
+        cnCo,
+      );
+    }
+
+    let modelsBox: HTMLElement | null = null;
+    if (r.models !== undefined || (r.is_harness_provider === true && !!api.updateModels)) {
+      const mList = r.models ?? [];
+      const exposed = isModelsExposed(r);
+      const lCur = busy.get(`l:${p}`);
+      const lDis = !!lCur || off || !api.updateModels;
+      const mBadge = exposed
+        ? badge(`${mList.length} exposed`, 'ok', 'provider-models-status')
+        : badge('Not exposed', 'neutral', 'provider-models-status');
+      const refBtn = btn(
+        lCur === 'refresh' ? 'Refreshing\u2026' : 'Refresh',
+        'ghost',
+        'refresh-provider-models',
+        () => handleUpdateModels(p, { action: 'refresh' }, actSel('refresh-provider-models')),
+        lDis,
+      );
+      refBtn.setAttribute('aria-label', `Refresh ${title} models`);
+      const addInp = doc.createElement('imp-input') as ImpInput;
+      addInp.size = 'sm'; addInp.disabled = lDis;
+      addInp.placeholder = 'Model ID (e.g. my-model)';
+      addInp.dataset['part'] = 'add-model-input';
+      addInp.setAttribute('aria-label', `Add custom model ID for ${title}`);
+      addInp.setAttribute('autocomplete', 'off');
+      const initMd = modelDrafts.get(p) ?? '';
+      if (initMd) addInp.value = initMd;
+      addInp.addEventListener('imp-input', () => {
+        if (addInp.value) modelDrafts.set(p, addInp.value); else modelDrafts.delete(p);
+      });
+      const submitAdd = (): void => handleUpdateModels(p, { action: 'add', model: addInp.value }, 'imp-input[data-part="add-model-input"]');
+      addInp.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229 && !lDis) { ev.preventDefault(); submitAdd(); }
+      });
+      const addBtn = btn(lCur === 'add' ? 'Adding\u2026' : '+ Add model', 'secondary', 'add-provider-model', submitAdd, lDis);
+      const rows = mList.map((md) => {
+        const tag = md.source === 'custom' ? 'Custom'
+          : md.is_default ? 'Default'
+          : md.source === 'discovered' ? 'Discovered'
+          : md.source === 'configured' ? 'Configured'
+          : '';
+        let rmBtn: ImpButton | null = null;
+        if (md.source === 'custom' && api.updateModels) {
+          rmBtn = btn('Remove', 'ghost', 'remove-provider-model', () => handleUpdateModels(p, { action: 'remove', model: md.id }, actSel('add-provider-model')), lDis, { modelId: md.id });
+          rmBtn.setAttribute('aria-label', `Remove model ${md.id}`);
+        }
+        return h(
+          'li', P + 'model', undefined, { part: 'provider-model-row', modelId: md.id, modelSource: md.source },
+          div(
+            P + 'model-main',
+            h('span', P + 'model-label', md.label || md.id),
+            md.label && md.label !== md.id && h('code', `${P}key ${P}key-muted`, md.id),
+            tag && badge(tag, md.source === 'custom' ? 'info' : 'neutral', 'provider-model-tag'),
+          ),
+          rmBtn,
+        );
+      });
+      const mn = modelNotices.get(p);
+      const mnCo = mn ? callout(mn.tone, { part: 'provider-models-notice' }, [inlineSpan(mn.text)]) : null;
+      if (mnCo) mnCo.setAttribute('role', 'status');
+      modelsBox = pdiv(
+        'box', { part: 'models-section', exposed: String(exposed) },
+        div(P + 'sb', div(P + 'tr', h('h5', P + 'step-title', 'Models'), mBadge), refBtn),
+        copy(
+          exposed
+            ? 'Automatically available in the Add agent model picker.'
+            : 'Enable and finish setup to expose these models in the Add agent model picker.',
+          'provider-models-hint',
+        ),
+        rows.length > 0
+          ? h('ul', P + 'models', undefined, { part: 'provider-models-list' }, ...rows)
+          : h('p', P + 'hint', 'No models listed yet. Refresh or add a custom model ID below.', { part: 'provider-models-empty' }),
+        div(P + 'row', addInp, addBtn),
+        mnCo,
+      );
+    }
+
     const foot = div(P + 'foot', fr?.last_verified && span(`Instructions verified ${fr.last_verified}`), link(docs, 'Official docs', 'tlink', 'docs-link'));
     const cNote = cardNotices.get(p);
     const noteCo = cNote ? callout(cNote.tone, { part: 'provider-activation' }, [span(cNote.text)]) : null;
@@ -2960,8 +3375,10 @@ export function mountProviderOnboarding(
         }),
         link(inst.url ?? docs, inst.url_label || 'Open documentation'),
       ),
+      customCmdBox,
       modeBar,
       (cliTrack || apiTrack) && pdiv('tracks', { part: 'provider-tracks' }, cliTrack, apiTrack),
+      modelsBox,
       pdiv('box', { part: 'verify-section', stepKind: 'verify' }, verStep?.body && copy(verStep.body), div(P + 'row', pBtn), recCo),
       foot.children.length > 0 && foot,
     );
@@ -3406,7 +3823,7 @@ export function mountFirstRunOnboardingSheet(
       const updated: ProviderSetupReport = { ...rep, enabled: true };
       upsertProvider(updated);
       selectedPlugin = rep.plugin;
-      statusNotice = { tone: 'success', text: `${formatProviderTitle(rep.plugin, opts.getMeta?.(rep.plugin))} is ready to use.` };
+      statusNotice = { tone: 'success', text: `${providerTitle(rep, opts.getMeta?.(rep.plugin))} is ready to use.` };
     } catch (err) {
       if (!sig.aborted) statusNotice = { tone: 'danger', text: errMsg(err) || 'Could not enable provider.' };
     } finally {
@@ -3444,7 +3861,7 @@ export function mountFirstRunOnboardingSheet(
       if (sig.aborted) return;
       if (ver.setup) nextRep = { ...ver.setup, enabled: nextRep.enabled || ver.setup.enabled };
       upsertProvider(nextRep);
-      const name = formatProviderTitle(rep.plugin, opts.getMeta?.(rep.plugin));
+      const name = providerTitle(rep, opts.getMeta?.(rep.plugin));
       statusNotice = ver.ok
         ? { tone: 'success', text: `${name} connected and verified.` }
         : { tone: 'warning', text: ver.message || 'Key saved, but verification did not succeed yet.' };
@@ -3529,7 +3946,7 @@ export function mountFirstRunOnboardingSheet(
     const list = mkEl('div', 'imp-wb-ob-list');
     list.dataset['part'] = 'onboarding-providers';
     for (const rep of providers) {
-      const title = formatProviderTitle(rep.plugin, opts.getMeta?.(rep.plugin));
+      const title = providerTitle(rep, opts.getMeta?.(rep.plugin));
       const connected = isProviderConnected(rep);
       const det = detectedSourceLabel(rep);
       const card = mkEl('div', 'imp-wb-ob-card');
@@ -3663,7 +4080,7 @@ export function mountFirstRunOnboardingSheet(
     };
     addLine(
       'Model provider',
-      conn ? formatProviderTitle(conn.plugin, opts.getMeta?.(conn.plugin)) : 'Set up later',
+      conn ? providerTitle(conn, opts.getMeta?.(conn.plugin)) : 'Set up later',
       conn ? 'ok' : 'neutral',
     );
     addLine('Update policy', pol.title, 'info');

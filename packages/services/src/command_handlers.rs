@@ -14,10 +14,11 @@ use crate::plugin_setup::{
     api_cancel_setup_auth, api_delete_plugin_secret, api_get_setup_auth_status,
     api_install_plugin_binary, api_list_plugins_setup, api_setup_auth_action,
     api_setup_auth_callback_sealed, api_setup_secret_set_sealed, api_uninstall_plugin_binary,
-    api_verify_plugin_setup, append_builtin_setup_entries, evaluate_plugin_setup,
-    load_merged_config_root, redact_setup_json, sync_plugin_setup_inbox_blocking,
-    sync_plugin_setup_node, sync_plugin_setup_node_blocking, HostRecipeExecutor, HostSetupProbe,
-    HttpDeleteSecretQuery, HttpSetupAuthBody, HttpSetupInstallBody, HttpSetupUninstallBody,
+    api_update_provider_models, api_verify_plugin_setup, append_builtin_setup_entries,
+    evaluate_plugin_setup, load_merged_config_root, redact_setup_json,
+    sync_plugin_setup_inbox_blocking, sync_plugin_setup_node, sync_plugin_setup_node_blocking,
+    validate_acp_config_patch, HostRecipeExecutor, HostSetupProbe, HttpDeleteSecretQuery,
+    HttpSetupAuthBody, HttpSetupInstallBody, HttpSetupModelsBody, HttpSetupUninstallBody,
     HttpSetupVerifyBody, PluginsSetupOverview, RecipeExecutor, SealedCommandMeta, SetupApiEnv,
     SetupApiError, SetupAuthCallbackOptions, SetupAuthExecOptions, SetupAuthManager, SetupProbe,
     SetupVerifyOptions, OP_SETUP_AUTH_CALLBACK_SEALED, OP_SETUP_SECRET_SET_SEALED,
@@ -66,6 +67,7 @@ pub const OP_SETUP_LIST: &str = "setup.list";
 pub const OP_SETUP_AUTH_STATUS: &str = "setup.auth_status";
 pub const OP_SETUP_TOGGLE_PLUGIN: &str = "setup.toggle_plugin";
 pub const OP_SETUP_SECRET_DELETE: &str = "setup.secret_delete";
+pub const OP_SETUP_MODELS: &str = "setup.models";
 
 /// Host runtime dependencies supplied to `plugin.*` [`CommandHandler`]s.
 pub struct PluginCommandRuntime {
@@ -1812,6 +1814,9 @@ impl CommandHandler for PluginGroupConfigHandler {
                 &declared_secrets,
                 &mut Vec::new(),
             )?;
+            if group == "acp" {
+                validate_acp_config_patch(&patch).map_err(err_invalid)?;
+            }
             let effective =
                 set_plugin_group_config(cp, scope, group, &patch, schema).map_err(err_invalid)?;
 
@@ -2374,6 +2379,72 @@ impl CommandHandler for SetupSecretDeleteHandler {
     }
 }
 
+/// `setup.models` (`DoorClass::TwoWay`, human `Owner`/admin): adds or removes a custom model ID or
+/// refreshes a provider's discovered model catalog (via its manifest-declared `https://` `/models`
+/// validation endpoint when an API key is configured), then projects `plugin_setup:<name>`.
+pub struct SetupModelsHandler {
+    runtime: Arc<PluginCommandRuntime>,
+}
+
+impl CommandHandler for SetupModelsHandler {
+    fn op(&self) -> &str {
+        OP_SETUP_MODELS
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::TwoWay
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
+            verify_human_admin_command_provenance(
+                ctx_store.as_ref(),
+                ctx,
+                OP_SETUP_MODELS,
+                &params,
+            )?;
+            let mut obj = parse_params_object(&params)?;
+            let name = extract_plugin_name(&mut obj)?;
+            if !is_valid_plugin_ident(&name) {
+                return Err(err_invalid("invalid package name"));
+            }
+            let req: HttpSetupModelsBody = serde_json::from_value(Value::Object(obj))
+                .map_err(|e| err_invalid(format!("invalid setup.models params: {e}")))?;
+
+            let entries = self.runtime.collect_setup_entries(ctx_store.as_ref())?;
+            let caller = Caller::new(&ctx.agent_principal);
+            let env = SetupApiEnv {
+                is_untrusted: false,
+                plugins: &entries,
+                secret_store: self.runtime.secret_store.as_ref(),
+                probe: self.runtime.probe.as_ref(),
+                executor: self.runtime.executor.as_ref(),
+                store: Some((ctx_store.as_ref(), &caller)),
+            };
+            let opts = SetupVerifyOptions::default();
+            let out = api_update_provider_models(
+                &env,
+                Arc::clone(&self.runtime.probe),
+                &name,
+                req,
+                &opts,
+            )
+            .await
+            .map_err(map_setup_err)?;
+            sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, &out.setup)
+                .map_err(err_failed)?;
+            emit_setup_updated(ctx_store.as_ref(), &caller, &out.plugin, "models");
+            let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
+            Ok(redact_setup_json(&val))
+        })
+    }
+}
+
 /// Registers all `plugin.*` and `setup.*` `CommandHandler`s in `packages/services` on
 /// `registry`.
 pub fn register_services_command_handlers(
@@ -2402,6 +2473,9 @@ pub fn register_services_command_handlers(
         runtime: Arc::clone(&runtime),
     }))?;
     registry.register(Arc::new(SetupTogglePluginHandler {
+        runtime: Arc::clone(&runtime),
+    }))?;
+    registry.register(Arc::new(SetupModelsHandler {
         runtime: Arc::clone(&runtime),
     }))?;
     registry.register(Arc::new(SetupSecretSetSealedHandler {

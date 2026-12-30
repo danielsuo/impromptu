@@ -163,6 +163,14 @@ oob_code_stdin = true
 provider_home = "opencode"
 provider_home_env = "XDG_CONFIG_HOME"
 
+[setup.auth.presets.muse]
+label = "Muse Code CLI OAuth"
+login_cmd = ["muse", "login"]
+loopback_callback = true
+oob_code_stdin = true
+provider_home = "muse"
+provider_home_env = "XDG_CONFIG_HOME"
+
 [[setup.secrets]]
 key = "GEMINI_API_KEY"
 label = "Gemini API Key"

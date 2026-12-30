@@ -6,6 +6,7 @@
 mod auth;
 mod loopback;
 mod onboarding;
+mod providers;
 mod sealed;
 mod verify;
 pub use auth::{
@@ -28,6 +29,17 @@ pub use loopback::{
     MAX_CALLBACK_CODE_BYTES, MAX_CALLBACK_PATH_BYTES, MAX_CALLBACK_RESPONSE_DRAIN_BYTES,
     MAX_CALLBACK_STATE_BYTES, MAX_CALLBACK_URL_BYTES, MAX_OOB_CODE_BYTES,
     MIN_CALLBACK_STATE_BYTES, MIN_OOB_CODE_BYTES, RESERVED_LOOPBACK_PORTS,
+};
+pub use providers::{
+    api_update_provider_models, canonicalize_provider_model_id, expand_models_list_url,
+    is_derived_acp_provider, parse_discovered_models_json, provider_models_path,
+    validate_acp_config_patch, HttpSetupModelsBody, ProviderCustomCommandView, ProviderModelEntry,
+    ProviderModelSource, SetupModelsAction, SetupModelsResponse, MAX_CUSTOM_MODELS_PER_PROVIDER,
+    MAX_DISCOVERED_MODELS_PER_PROVIDER, PROVIDER_MODELS_FILENAME,
+};
+use providers::{
+    evaluate_generic_acp_command, is_generic_acp_spec, probe_acp_preset_cli_auth,
+    provider_presentation, read_custom_command_view, resolve_provider_models,
 };
 pub use sealed::{
     api_setup_auth_callback_sealed, api_setup_secret_set_sealed, SealedAuthCallbackPayload,
@@ -133,7 +145,7 @@ fn probe_cancelled(cancel: Option<&CancellationToken>) -> bool {
 pub const SETUP_RECEIPTS_FILENAME: &str = "setup_receipts.json";
 pub const SETUP_INBOX_TAG_PREFIX: &str = "setup_plugin:";
 const RECEIPTS_SCHEMA_VERSION: u32 = 1;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_RECIPE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Closed 6-state readiness status of a plugin declaring `[setup]`.
@@ -269,6 +281,14 @@ pub struct AuthSetupStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginSetupReport {
     pub plugin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_plugin: Option<String>,
     pub enabled: bool,
     #[serde(default)]
     pub default_enabled: bool,
@@ -302,6 +322,12 @@ pub struct PluginSetupReport {
     pub precedence_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onboarding: Option<SetupOnboardingReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_command: Option<ProviderCustomCommandView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ProviderModelEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub models_exposed: bool,
     pub checked_at_ms: i64,
 }
 
@@ -441,9 +467,11 @@ impl SetupProbe for HostSetupProbe {
         if let Some(ref rpc) = decl.probe_rpc {
             return match &self.rpc_probe {
                 Some(f) => f(plugin, rpc),
-                None => AuthProbeOutcome::Unauthenticated {
-                    detail: Some(format!("sign-in not yet verified via '{rpc}'")),
-                },
+                None => probe_acp_preset_cli_auth(plugin, decl).unwrap_or_else(|| {
+                    AuthProbeOutcome::Unauthenticated {
+                        detail: Some(format!("sign-in not yet verified via '{rpc}'")),
+                    }
+                }),
             };
         }
         let Some((prog, args)) = decl.probe_cmd.split_first() else {
@@ -644,7 +672,7 @@ fn spawn_bounded_pipe_drain<R: Read + Send + 'static>(
     (buf, rx)
 }
 
-fn run_readonly_probe(
+pub(super) fn run_readonly_probe(
     program: &Path,
     args: &[&str],
     timeout: Duration,
@@ -930,6 +958,17 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
             return rep;
         }
     };
+    let generic_acp = is_generic_acp_spec(spec);
+    let custom_command = generic_acp.then(|| read_custom_command_view(spec));
+    let models_res = if harness_provider {
+        resolve_provider_models(spec, secret_store.state_dir())
+    } else {
+        Ok(Vec::new())
+    };
+    let (models, models_err) = match models_res {
+        Ok(list) => (list, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     let meta = |binaries_ready: bool| ReportMeta {
         plugin: &spec.name,
         enabled,
@@ -939,8 +978,25 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
         binaries_ready,
         credential_mode,
         headless_or_remote: is_headless_host_env(),
+        custom_command: custom_command.as_ref(),
+        models: &models,
         checked_at_ms,
     };
+    if let Some(e) = models_err {
+        let msg = redact_secrets(&e);
+        return build_report(
+            meta(false),
+            PluginSetupState::Error,
+            format!("Plugin '{}' provider model catalog check failed: {msg}", spec.name),
+            Some(format!(
+                "Inspect or remove {} and refresh provider setup.",
+                PROVIDER_MODELS_FILENAME
+            )),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+    }
 
     let receipts = match load_receipts(secret_store.state_dir()) {
         Ok(store) => store,
@@ -984,7 +1040,14 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
             Vec::new(),
         );
     }
-    let binary_gate = resolve_binary_gate(&spec.name, setup, &binaries);
+    let binary_gate = if generic_acp {
+        let (cmd_bins, gate) =
+            evaluate_generic_acp_command(spec, setup.docs_url.as_ref(), probe);
+        binaries = cmd_bins;
+        gate
+    } else {
+        resolve_binary_gate(&spec.name, setup, &binaries)
+    };
     let binaries_ready = binary_gate.is_none();
 
     let secrets = match secret_store.inspect_plugin_secrets(&spec.name, setup) {
@@ -1061,7 +1124,15 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
         auth_status = Some(ast);
         let defer_to_api_key =
             !allow_auth_for_secret && !auth_decl.satisfies_secrets.is_empty();
-        if let Some((st, summary, next)) = gate_err.filter(|_| !defer_to_api_key) {
+        // Custom ACP binaries in `auto` mode may manage their own local/stdio auth when no live
+        // RPC auth probe is attached; `api_key` and `cli_login` modes remain strictly gated.
+        let allow_generic_acp_self_auth = generic_acp
+            && credential_mode == CredentialMode::Auto
+            && !probe.has_rpc_auth_probe();
+        if let Some((st, summary, next)) = gate_err.filter(|(st, _, _)| {
+            !defer_to_api_key
+                && !(allow_generic_acp_self_auth && *st == PluginSetupState::NeedsAuth)
+        }) {
             return build_report(
                 meta(true),
                 st,
@@ -1126,8 +1197,13 @@ fn ready_report(
     has_setup: bool,
     ts: i64,
 ) -> PluginSetupReport {
+    let pres = if is_harness_provider { provider_presentation(plugin) } else { None };
     PluginSetupReport {
         plugin: plugin.to_string(),
+        display_name: pres.map(|p| p.display_name.to_string()),
+        sort_order: pres.map(|p| p.sort_order),
+        transport: pres.and_then(|p| p.transport.map(str::to_string)),
+        backing_plugin: pres.and_then(|p| p.backing_plugin.map(str::to_string)),
         enabled,
         default_enabled,
         is_harness_provider,
@@ -1147,6 +1223,9 @@ fn ready_report(
         effective_access: EffectiveAccess::Unconfigured,
         precedence_note: None,
         onboarding: None,
+        custom_command: None,
+        models: Vec::new(),
+        models_exposed: false,
         checked_at_ms: ts,
     }
 }
@@ -1160,6 +1239,8 @@ struct ReportMeta<'a> {
     binaries_ready: bool,
     credential_mode: CredentialMode,
     headless_or_remote: bool,
+    custom_command: Option<&'a ProviderCustomCommandView>,
+    models: &'a [ProviderModelEntry],
     checked_at_ms: i64,
 }
 
@@ -1195,8 +1276,19 @@ fn build_report(
         credential_mode: meta.credential_mode,
         checked_at_ms: meta.checked_at_ms,
     });
+    let pres = if meta.is_harness_provider {
+        provider_presentation(meta.plugin)
+    } else {
+        None
+    };
+    let models = meta.models.to_vec();
+    let models_exposed = meta.enabled && state == PluginSetupState::Ready && !models.is_empty();
     PluginSetupReport {
         plugin: meta.plugin.to_string(),
+        display_name: pres.map(|p| p.display_name.to_string()),
+        sort_order: pres.map(|p| p.sort_order),
+        transport: pres.and_then(|p| p.transport.map(str::to_string)),
+        backing_plugin: pres.and_then(|p| p.backing_plugin.map(str::to_string)),
         enabled: meta.enabled,
         default_enabled: meta.default_enabled,
         is_harness_provider: meta.is_harness_provider,
@@ -1216,6 +1308,9 @@ fn build_report(
         effective_access: dual.effective_access,
         precedence_note: dual.precedence_note,
         onboarding,
+        custom_command: meta.custom_command.cloned(),
+        models,
+        models_exposed,
         checked_at_ms: meta.checked_at_ms,
     }
 }

@@ -62,7 +62,7 @@ additionalProperties = false
 "x-order" = 45
 
 [config_schema.properties]
-default_model = { type = ["string", "null"], minLength = 1, title = "Default Gemini model", description = "Default Gemini model slug used when a bare gemini: model identifier is requested.", "x-reload" = "restart" }
+default_model = { type = ["string", "null"], minLength = 1, title = "Default Gemini model", description = "Default Gemini model slug used when a bare gemini: model identifier is requested (falls back to gemini-2.5-flash when unset).", "x-reload" = "restart" }
 model = { type = ["string", "null"], minLength = 1, title = "Model override", description = "Optional Gemini model slug alias when default_model is unset.", "x-reload" = "restart", "x-advanced" = true }
 base_url = { type = ["string", "null"], minLength = 1, title = "Base URL", description = "Optional Gemini API base URL override (HTTPS required for non-loopback hosts).", "x-reload" = "restart" }
 api_version = { type = ["string", "null"], minLength = 1, title = "API version", description = "Optional Gemini REST API version override (for example v1beta).", "x-reload" = "restart", "x-advanced" = true }

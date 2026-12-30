@@ -38,7 +38,8 @@ use impromptu_services::{
     OP_PLUGIN_DELETE, OP_PLUGIN_GROUP_CONFIG, OP_PLUGIN_GROUP_TOGGLE, OP_PLUGIN_RESTART,
     OP_PLUGIN_SETUP_AUTH, OP_PLUGIN_SETUP_AUTH_CANCEL, OP_PLUGIN_SETUP_INSTALL,
     OP_PLUGIN_SETUP_UNINSTALL, OP_PLUGIN_SETUP_VERIFY, OP_PLUGIN_TOGGLE, OP_SETUP_AUTH_STATUS,
-    OP_SETUP_LIST, OP_SETUP_SECRET_DELETE, OP_SETUP_SECRET_SET_SEALED, OP_SETUP_TOGGLE_PLUGIN,
+    OP_SETUP_LIST, OP_SETUP_MODELS, OP_SETUP_SECRET_DELETE, OP_SETUP_SECRET_SET_SEALED,
+    OP_SETUP_TOGGLE_PLUGIN,
     PLUGIN_SETUP_NODE_TAG,
 };
 use impromptu_store::{sha256_hex_json, Caller, CommitOp, Handle, MemoryBackend, NodeQuery, Store};
@@ -144,6 +145,9 @@ fn demo_spec(root: &Path) -> PluginSpec {
 name = "demo"
 version = "1.0.0"
 description = "Demo plugin"
+
+[contracts]
+model_provider = 1
 
 [config_schema]
 type = "object"
@@ -1192,6 +1196,11 @@ fn two_way_admin_ops() -> Vec<(&'static str, &'static str, Value)> {
             "stoggle",
             OP_SETUP_TOGGLE_PLUGIN,
             json!({ "plugin": "demo", "enabled": true }),
+        ),
+        (
+            "smodels",
+            OP_SETUP_MODELS,
+            json!({ "plugin": "demo", "action": "refresh" }),
         ),
     ]
 }
@@ -2960,4 +2969,563 @@ description = "Registered provider key"
     assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
     assert!(fs::read_to_string(&cfg_path).unwrap().contains("enabled = false"));
     assert_eq!(store.node_get(&node_id).unwrap().unwrap().body["enabled"], false);
+}
+
+#[tokio::test]
+async fn task_7591_per_provider_acp_split_isolation_and_setup_models_e2e() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("cfg").join("impromptu").join("config.toml");
+    let builtin_root = tmp.path().join("builtins");
+    let write_manifest = |name: &str, toml: &str| {
+        let dir = builtin_root.join(name);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("plugin.toml"), toml).expect("write plugin.toml");
+    };
+
+    write_manifest(
+        "acp",
+        r#"
+name = "acp"
+version = "0.1.0"
+default_enabled = false
+description = "ACP v1 stdio runtime"
+
+[contracts]
+agent_runtime = 1
+
+[[groups]]
+name = "acp"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+description = "ACP runtime"
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+preset = { type = ["string", "null"], minLength = 1, maxLength = 64, default = "gemini" }
+command = { type = ["string", "null"], minLength = 1 }
+args = { type = ["array", "null"], items = { type = "string" } }
+child_env = { type = "object", additionalProperties = { type = "string" }, default = {} }
+credential_mode = { type = "string", enum = ["auto", "cli_login", "api_key", "subscription", "enterprise"], default = "auto" }
+
+[setup]
+docs_url = "https://example.com/acp"
+last_verified = "2026-12-29"
+require_any_binary = true
+
+[[setup.requires_binaries]]
+name = "AGY CLI"
+binary = "agy"
+optional = true
+
+[[setup.requires_binaries]]
+name = "OpenCode CLI"
+binary = "opencode"
+optional = true
+
+[[setup.requires_binaries]]
+name = "Muse Code CLI"
+binary = "muse"
+optional = true
+
+[setup.auth]
+label = "ACP CLI account"
+login_cmd = ["agy", "acp", "--login"]
+
+[setup.auth.presets.agy]
+label = "AGY CLI OAuth"
+login_cmd = ["agy", "acp", "--login"]
+provider_home = "agy"
+
+[setup.auth.presets.opencode]
+label = "OpenCode CLI OAuth"
+login_cmd = ["opencode", "auth", "login"]
+provider_home = "opencode"
+
+[setup.auth.presets.muse]
+label = "Muse Code CLI OAuth"
+login_cmd = ["muse", "login"]
+provider_home = "muse"
+
+[[setup.secrets]]
+key = "GEMINI_API_KEY"
+label = "Gemini API Key"
+optional = true
+shared_with = ["gemini"]
+
+[[setup.secrets]]
+key = "ANTHROPIC_API_KEY"
+label = "Anthropic API Key"
+optional = true
+
+[[setup.secrets]]
+key = "OPENAI_API_KEY"
+label = "OpenAI API Key"
+optional = true
+
+[[setup.secrets]]
+key = "META_API_KEY"
+label = "Meta API Key"
+optional = true
+"#,
+    );
+    for (name, key) in [
+        ("claude", "ANTHROPIC_API_KEY"),
+        ("codex", "OPENAI_API_KEY"),
+        ("gemini", "GEMINI_API_KEY"),
+    ] {
+        write_manifest(
+            name,
+            &format!(
+                r#"
+name = "{name}"
+version = "0.1.0"
+default_enabled = false
+description = "{name} provider"
+
+[contracts]
+model_provider = 1
+
+[[groups]]
+name = "{name}"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+
+[setup]
+docs_url = "https://example.com/{name}"
+last_verified = "2026-12-29"
+
+[[setup.secrets]]
+key = "{key}"
+label = "{key}"
+"#
+            ),
+        );
+    }
+
+    write_manifest(
+        "helpertool",
+        r#"
+name = "helpertool"
+version = "0.1.0"
+default_enabled = false
+description = "Non-provider plugin with setup"
+
+[setup]
+docs_url = "https://example.com/helper"
+
+[[setup.secrets]]
+key = "HELPER_TOKEN"
+label = "Helper Token"
+"#,
+    );
+
+    // Use a per-binary probe: agy binary exists (unauthenticated), opencode missing, muse exists,
+    // and custom-acp-bin exists for Generic ACP.
+    struct SelectiveProbe;
+    impl SetupProbe for SelectiveProbe {
+        fn has_binary(&self, name: &str) -> bool {
+            matches!(name, "agy" | "muse" | "custom-acp-bin")
+        }
+        fn probe_binary(
+            &self,
+            decl: &impromptu_core::plugin::SetupBinaryDecl,
+            override_path: Option<&str>,
+        ) -> BinaryProbeOutcome {
+            let bin = override_path.unwrap_or_else(|| decl.effective_binary());
+            if matches!(bin, "agy" | "muse" | "custom-acp-bin") {
+                BinaryProbeOutcome::Found {
+                    path: format!("/usr/local/bin/{bin}"),
+                    version_output: format!("{bin} 1.0.0"),
+                }
+            } else {
+                BinaryProbeOutcome::Missing
+            }
+        }
+        fn probe_auth(
+            &self,
+            _plugin: &str,
+            _decl: &impromptu_core::plugin::SetupAuthDecl,
+        ) -> AuthProbeOutcome {
+            AuthProbeOutcome::Unauthenticated { detail: None }
+        }
+    }
+
+    let secret_store = Arc::new(SecretStore::vault_only(tmp.path().join("state")));
+    let mut rt = PluginCommandRuntime::default()
+        .with_config_path(Some(cfg_path.clone()))
+        .with_secret_store(Arc::clone(&secret_store))
+        .with_probe(Arc::new(SelectiveProbe))
+        .with_executor(Arc::new(FakeExec));
+    rt.builtin_plugin_roots = vec![builtin_root];
+    let rt = Arc::new(rt);
+
+    let mut reg = DefaultCommandHandlerRegistry::new();
+    register_services_command_handlers(&mut reg, Arc::clone(&rt)).expect("register");
+
+    let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store
+        .register_graph_schemas(register_agent_command_graph_schema)
+        .expect("agent schemas");
+    let backend = Arc::new(StoreCommandLeaseBackend::new(
+        store.clone(),
+        HOST_SEAL_KEY_WRITER_PRINCIPAL,
+    ));
+    let exec = CommandExecutor::new(
+        CommandExecutorConfig::new(
+            "default",
+            "lead",
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+            Some("lead".into()),
+            "boot-7591",
+        ),
+        backend,
+        Arc::new(reg),
+    );
+    let stop = CancellationToken::new();
+    let owner = Caller::new("human:owner");
+    let peer = Caller::new("agent:peer");
+
+    let queue = |caller: &Caller,
+                 id: &str,
+                 op: &str,
+                 door: &str,
+                 params: Value,
+                 client_op_id: Option<&str>| {
+        let mut body = json!({
+            "op": op,
+            "door": door,
+            "params": params,
+            "created_at_ms": store.now_ms(),
+        });
+        if let Some(cid) = client_op_id {
+            body["client_op_id"] = json!(cid);
+        }
+        store
+            .commit_as(
+                caller,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: vec!["agent_command".into(), "status:queued".into()],
+                        owner: caller.principal.clone(),
+                        body,
+                    },
+                    CommitOp::PutEdge {
+                        actor: caller.principal.clone(),
+                        src: id.into(),
+                        dst: Handle::parse(HOST_SEAL_KEY_WRITER_PRINCIPAL).unwrap(),
+                        kind: Some("assigned_to".into()),
+                    },
+                ],
+            )
+            .expect("queue");
+    };
+    let proj = |p: &str| -> Value {
+        store
+            .node_get(&format!("plugin_setup:{p}"))
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing plugin_setup:{p}"))
+            .body
+    };
+    let has_stored_secret = |p: &str, key: &str| -> bool {
+        proj(p)["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["key"] == key)
+            .is_some_and(|s| s["present"] == true && s["backend"] == "vault")
+    };
+
+    // 1. setup.list projects all 7 independent providers with distinct sort_order & display_name.
+    queue(&owner, "cmd:list-1", OP_SETUP_LIST, "read", json!({}), None);
+    let out = exec.process_command("cmd:list-1", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    let expected = [
+        ("claude", "Claude", 10),
+        ("codex", "Codex", 20),
+        ("gemini", "Gemini", 30),
+        ("agy", "AGY", 40),
+        ("opencode", "OpenCode", 50),
+        ("muse", "Muse", 60),
+        ("acp", "Generic ACP", 70),
+    ];
+    for (id, display, order) in expected {
+        let b = proj(id);
+        assert_eq!(b["display_name"], display, "{id}");
+        assert_eq!(b["sort_order"], order, "{id}");
+        assert_eq!(b["enabled"], false, "{id}");
+        assert!(!b["models_exposed"].as_bool().unwrap_or(false), "{id}");
+    }
+    assert_eq!(proj("agy")["transport"], "acp");
+    assert_eq!(proj("agy")["backing_plugin"], "acp");
+    assert_eq!(proj("agy")["binaries"][0]["binary"], "agy");
+    assert_eq!(proj("agy")["binaries"][0]["state"], "ready");
+    assert_eq!(proj("opencode")["binaries"][0]["state"], "needs_binary");
+    assert_eq!(proj("muse")["secrets"][0]["key"], "META_API_KEY");
+    assert_eq!(proj("muse")["secrets"].as_array().unwrap().len(), 1);
+    assert!(proj("acp")["custom_command"].is_object());
+    assert!(proj("acp")["binaries"].as_array().is_none_or(Vec::is_empty));
+
+    // 2. Enabling agy leaves opencode, muse, gemini, and acp disabled; saving a plugin-scoped
+    //    GEMINI_API_KEY on agy does NOT leak into opencode, gemini, or acp.
+    queue(
+        &owner,
+        "cmd:en-agy",
+        OP_SETUP_TOGGLE_PLUGIN,
+        "two_way",
+        json!({ "plugin": "agy", "enabled": true }),
+        None,
+    );
+    assert!(matches!(
+        exec.process_command("cmd:en-agy", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert_eq!(proj("agy")["enabled"], true);
+    for sib in ["opencode", "muse", "acp", "gemini"] {
+        assert_eq!(proj(sib)["enabled"], false, "sibling {sib} must stay disabled");
+    }
+
+    let seal_node = store.node_get("system:host_seal_key").unwrap().unwrap();
+    let pub_key: HostSealPublicKey = serde_json::from_value(seal_node.body).unwrap();
+    let store_uid = store.sync_meta().unwrap().store_uid;
+    let payload = serde_json::to_vec(&json!({
+        "plugin": "agy",
+        "key": "GEMINI_API_KEY",
+        "scope": "plugin",
+        "value": "AIzaAgyOnlySecret7591",
+        "exp_ms": store.now_ms() + 30_000,
+        "nonce": "bm9uY2UtNzU5MS0wMDAx",
+    }))
+    .unwrap();
+    let env = seal_host_envelope(
+        &pub_key,
+        &store_uid,
+        "sec-agy-7591",
+        OP_SETUP_SECRET_SET_SEALED,
+        &payload,
+    )
+    .unwrap();
+    queue(
+        &owner,
+        "cmd:sec-agy",
+        OP_SETUP_SECRET_SET_SEALED,
+        "two_way",
+        serde_json::to_value(&env).unwrap(),
+        Some("sec-agy-7591"),
+    );
+    let out = exec.process_command("cmd:sec-agy", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+
+    queue(&owner, "cmd:list-2", OP_SETUP_LIST, "read", json!({ "refresh": true }), None);
+    assert!(matches!(
+        exec.process_command("cmd:list-2", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert!(has_stored_secret("agy", "GEMINI_API_KEY"));
+    assert!(!has_stored_secret("opencode", "GEMINI_API_KEY"));
+    assert!(!has_stored_secret("acp", "GEMINI_API_KEY"));
+    assert!(!has_stored_secret("gemini", "GEMINI_API_KEY"));
+    assert_eq!(proj("agy")["state"], "ready");
+    assert_eq!(proj("agy")["models_exposed"], true);
+
+    // 3. Derived provider credential_mode updates independently via plugin.group.config.
+    queue(
+        &owner,
+        "cmd:mode-agy",
+        OP_PLUGIN_GROUP_CONFIG,
+        "two_way",
+        json!({ "group": "agy", "config": { "credential_mode": "api_key" } }),
+        None,
+    );
+    let out = exec.process_command("cmd:mode-agy", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    assert_eq!(proj("agy")["credential_mode"], "api_key");
+    assert_eq!(proj("acp")["credential_mode"], "auto");
+
+    // 4. setup.models rejects peer agent & non-provider plugins, adds/canonicalizes custom model,
+    //    persists, and removes.
+    queue(
+        &owner,
+        "cmd:nonprov-mod",
+        OP_SETUP_MODELS,
+        "two_way",
+        json!({ "plugin": "helpertool", "action": "add", "model": "orphan-1" }),
+        None,
+    );
+    assert!(matches!(
+        exec.process_command("cmd:nonprov-mod", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { .. }
+    ));
+    assert!(
+        !tmp.path().join("state").join("provider_models.json").exists(),
+        "non-provider setup.models must not create provider_models.json"
+    );
+    queue(
+        &peer,
+        "cmd:peer-mod",
+        OP_SETUP_MODELS,
+        "two_way",
+        json!({ "plugin": "agy", "action": "add", "model": "custom-1" }),
+        None,
+    );
+    assert!(matches!(
+        exec.process_command("cmd:peer-mod", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+
+    queue(
+        &owner,
+        "cmd:add-mod",
+        OP_SETUP_MODELS,
+        "two_way",
+        json!({ "plugin": "agy", "action": "add", "model": "custom-reasoning-1" }),
+        None,
+    );
+    let out = exec.process_command("cmd:add-mod", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    let agy_models: Vec<String> = proj("agy")["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(agy_models.contains(&"agy/custom-reasoning-1".to_string()), "{agy_models:?}");
+    assert!(agy_models.contains(&"agy/gemini-2.5-pro".to_string()), "{agy_models:?}");
+    let gem_models: Vec<String> = proj("gemini")["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(gem_models.contains(&"gemini/gemini-2.5-flash".to_string()), "{gem_models:?}");
+    assert!(gem_models.contains(&"gemini/gemini-2.5-pro".to_string()), "{gem_models:?}");
+    assert!(!gem_models.iter().any(|id| agy_models.contains(id)), "zero ID collision");
+
+    queue(
+        &owner,
+        "cmd:rm-mod",
+        OP_SETUP_MODELS,
+        "two_way",
+        json!({ "plugin": "agy", "action": "remove", "model": "agy/custom-reasoning-1" }),
+        None,
+    );
+    assert!(matches!(
+        exec.process_command("cmd:rm-mod", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert!(!proj("agy")["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "agy/custom-reasoning-1"));
+
+    // 5. Generic ACP rejects shell/env/busybox wrappers & secret child_env, accepts valid
+    //    preset='custom' + command/args/child_env, and keeps binaries[0].binary path-free.
+    for (cid, bad_cfg) in [
+        ("cmd:acp-bad", json!({ "command": "bash", "child_env": { "LD_PRELOAD": "x" } })),
+        ("cmd:acp-env", json!({ "command": "/usr/bin/env", "args": ["sh", "-c", "id"] })),
+        ("cmd:acp-busy", json!({ "command": "busybox" })),
+    ] {
+        queue(
+            &owner,
+            cid,
+            OP_PLUGIN_GROUP_CONFIG,
+            "two_way",
+            json!({ "group": "acp", "config": bad_cfg }),
+            None,
+        );
+        assert!(
+            matches!(
+                exec.process_command(cid, &stop).await.unwrap(),
+                CommandProcessOutcome::Failed { .. }
+            ),
+            "{cid} must fail closed"
+        );
+    }
+    queue(
+        &owner,
+        "cmd:acp-en",
+        OP_SETUP_TOGGLE_PLUGIN,
+        "two_way",
+        json!({ "plugin": "acp", "enabled": true }),
+        None,
+    );
+    assert!(matches!(
+        exec.process_command("cmd:acp-en", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    queue(
+        &owner,
+        "cmd:acp-ok",
+        OP_PLUGIN_GROUP_CONFIG,
+        "two_way",
+        json!({
+            "group": "acp",
+            "config": {
+                "preset": "custom",
+                "command": "custom-acp-bin",
+                "args": [],
+                "child_env": { "ACP_LOG": "info" }
+            }
+        }),
+        None,
+    );
+    let out = exec.process_command("cmd:acp-ok", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    let cfg_toml = fs::read_to_string(&cfg_path).unwrap();
+    assert!(cfg_toml.contains("preset = \"custom\""), "{cfg_toml}");
+    assert!(cfg_toml.contains("args = []"), "{cfg_toml}");
+    let acp_proj = proj("acp");
+    assert_eq!(acp_proj["custom_command"]["command"], "custom-acp-bin");
+    assert_eq!(acp_proj["custom_command"]["child_env"], json!({ "ACP_LOG": "info" }));
+    assert_eq!(acp_proj["binaries"][0]["binary"], "custom-acp");
+    assert_eq!(acp_proj["state"], "ready", "{acp_proj}");
+    assert_eq!(acp_proj["models_exposed"], true);
+
+    // 6. Disabling agy drops models_exposed to false while leaving Generic ACP enabled & ready.
+    queue(
+        &owner,
+        "cmd:dis-agy",
+        OP_SETUP_TOGGLE_PLUGIN,
+        "two_way",
+        json!({ "plugin": "agy", "enabled": false }),
+        None,
+    );
+    assert!(matches!(
+        exec.process_command("cmd:dis-agy", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert!(!proj("agy")["models_exposed"].as_bool().unwrap_or(false));
+    assert_eq!(proj("acp")["models_exposed"], true);
+
+    // 7. Clearing Generic ACP command removes preset, command, and args together.
+    queue(
+        &owner,
+        "cmd:acp-clear",
+        OP_PLUGIN_GROUP_CONFIG,
+        "two_way",
+        json!({
+            "group": "acp",
+            "config": {
+                "preset": null,
+                "command": null,
+                "args": null,
+                "child_env": {}
+            }
+        }),
+        None,
+    );
+    let out = exec.process_command("cmd:acp-clear", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    let cleared_toml = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!cleared_toml.contains("preset ="), "{cleared_toml}");
+    assert!(!cleared_toml.contains("command ="), "{cleared_toml}");
+    assert!(!cleared_toml.contains("args ="), "{cleared_toml}");
+    assert!(!proj("acp")["models_exposed"].as_bool().unwrap_or(false));
 }
