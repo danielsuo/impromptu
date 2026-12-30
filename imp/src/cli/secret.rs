@@ -16,10 +16,10 @@ use impromptu_core::plugin::{
 };
 use impromptu_core::redact::redact_secrets;
 use impromptu_services::plugin_setup::{
-    HostRecipeExecutor, HostSetupProbe, PluginSetupReport, PluginSetupState, SetupInstallRequest,
-    SetupProbe, SetupRecipeView, SetupUninstallRequest, SetupVerifyOptions, SetupVerifyRequest,
-    SetupVerifyResponse, check_secret_format_hint, evaluate_plugin_setup, execute_setup_install,
-    execute_setup_uninstall, execute_setup_verify, run_doctor_setup_checks,
+    DoctorSetupReport, HostRecipeExecutor, HostSetupProbe, PluginSetupReport, PluginSetupState,
+    SetupInstallRequest, SetupProbe, SetupRecipeView, SetupUninstallRequest, SetupVerifyOptions,
+    SetupVerifyRequest, SetupVerifyResponse, check_secret_format_hint, evaluate_plugin_setup,
+    execute_setup_install, execute_setup_uninstall, execute_setup_verify, run_doctor_setup_checks,
 };
 use impromptu_services::secrets::{
     OneWayGate, SecretBackend, SecretInput, SecretMetadata, SecretScope, SecretStore,
@@ -912,6 +912,52 @@ fn render_plugin_setup_detail(r: &PluginSetupReport) {
     }
 }
 
+/// Collects the secret-store and plugin `[setup]` readiness report shared by `imp doctor` and
+/// `imp status --check`.
+pub(crate) fn collect_doctor_report(
+    plugin: Option<&str>,
+    cfg: Option<&Path>,
+    show_spinner: bool,
+) -> Result<DoctorSetupReport, String> {
+    let secret_store = SecretStore::default_host();
+    let probe = HostSetupProbe::default();
+    let plugins = if let Some(p) = plugin {
+        vec![resolve_target_plugin(p, cfg)?]
+    } else {
+        discover_plugins_for_setup(cfg)?
+    };
+    let spinner = super::style::Spinner::start_if(
+        show_spinner,
+        "Checking secret store and plugin readiness...",
+    );
+    let report = run_doctor_setup_checks(&plugins, &secret_store, &probe);
+    spinner.finish_clear();
+    Ok(report)
+}
+
+pub(crate) fn doctor_store_healthy(report: &DoctorSetupReport) -> bool {
+    report.secret_store.issues.is_empty()
+        && report.secret_store.vault_mode_ok
+        && report.secret_store.vault_decrypt_ok
+}
+
+pub(crate) fn evaluate_doctor_report(
+    report: &DoctorSetupReport,
+    strict: bool,
+) -> Result<(), String> {
+    if !doctor_store_healthy(report) {
+        return Err("secret store health check failed".into());
+    }
+    if strict && !report.ok {
+        return Err(format!(
+            "doctor found {} unready enabled plugin(s): {}",
+            report.unready_enabled.len(),
+            report.unready_enabled.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// `imp doctor [--plugin <id>] [--strict] [--json]`.
 pub fn run_doctor_command(
     args: &DoctorArgs,
@@ -919,26 +965,18 @@ pub fn run_doctor_command(
     fmt: OutputFormat,
 ) -> Result<(), String> {
     let as_json = args.json || fmt == OutputFormat::Json;
-    let secret_store = SecretStore::default_host();
-    let probe = HostSetupProbe::default();
-    let plugins = if let Some(ref p) = args.plugin {
-        vec![resolve_target_plugin(p, cfg)?]
-    } else {
-        discover_plugins_for_setup(cfg)?
-    };
-    let spinner = super::style::Spinner::start_if(
-        !as_json,
-        "Checking secret store and plugin readiness...",
-    );
-    let report = run_doctor_setup_checks(&plugins, &secret_store, &probe);
-    spinner.finish_clear();
-    let store_healthy = report.secret_store.issues.is_empty()
-        && report.secret_store.vault_mode_ok
-        && report.secret_store.vault_decrypt_ok;
-
+    let report = collect_doctor_report(args.plugin.as_deref(), cfg, !as_json)?;
     if as_json {
         super::style::print_json(&report)?;
     } else {
+        print_doctor_report(&report);
+    }
+    evaluate_doctor_report(&report, args.strict)
+}
+
+pub(crate) fn print_doctor_report(report: &DoctorSetupReport) {
+    let store_healthy = doctor_store_healthy(report);
+    {
         let t = super::style::Theme::stdout();
         if t.is_human() {
             let g = t.glyphs();
@@ -1034,16 +1072,4 @@ pub fn run_doctor_command(
             }
         }
     }
-
-    if !store_healthy {
-        return Err("secret store health check failed".into());
-    }
-    if args.strict && !report.ok {
-        return Err(format!(
-            "doctor found {} unready enabled plugin(s): {}",
-            report.unready_enabled.len(),
-            report.unready_enabled.join(", ")
-        ));
-    }
-    Ok(())
 }

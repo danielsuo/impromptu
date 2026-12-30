@@ -1140,6 +1140,71 @@ fn require_agent_name_for_non_http_primary(
     Ok(())
 }
 
+/// Validates `imp agent` argv-secret rules, env-var names, and flag conflicts without
+/// reading runtime token environment variables or performing network/file I/O.
+pub(crate) fn validate_agent_cli_flags(opts: &AgentCliOpts<'_>) -> Result<(), String> {
+    if let Some(raw_url) = opts.store_url {
+        if is_remote_store_target(raw_url) || raw_url.contains("://") {
+            validate_argv_url_no_password("--store-url", raw_url, STORE_URL_SECRET_HINT)?;
+        }
+    }
+    if let Some(raw_var) = opts.store_token_env {
+        let _ = validate_env_var_name("--store-token-env", raw_var)?;
+    }
+    if let Some(raw_var) = opts.scope_token_env {
+        let _ = validate_env_var_name("--scope-token-env", raw_var)?;
+    }
+    let mut seen_lower = BTreeSet::new();
+    seen_lower.insert(PRIMARY_STORE_ID.to_string());
+    let mut sec_ids = BTreeSet::new();
+    for raw in opts.secondary_stores {
+        let (id, url) = parse_id_value_pair("--secondary-store", raw, "<url>")?;
+        if is_remote_store_target(url) || url.contains("://") {
+            validate_argv_url_no_password("--secondary-store", url, STORE_URL_SECRET_HINT)?;
+        }
+        let lower = id.to_ascii_lowercase();
+        if !seen_lower.insert(lower.clone()) {
+            return Err(format!("duplicate secondary store id '{id}'"));
+        }
+        sec_ids.insert(lower);
+    }
+    let mut seen_env_ids = BTreeSet::new();
+    for raw in opts.secondary_token_envs {
+        let (id, var) = parse_id_value_pair("--secondary-token-env", raw, "<VAR>")?;
+        let _ = validate_env_var_name("--secondary-token-env", var)?;
+        let lower = id.to_ascii_lowercase();
+        if !seen_env_ids.insert(lower.clone()) {
+            return Err(format!("duplicate --secondary-token-env for store '{id}'"));
+        }
+        if !sec_ids.contains(&lower) {
+            return Err(format!(
+                "--secondary-token-env provided for unknown secondary store '{id}' (missing --secondary-store {id}=<url>)"
+            ));
+        }
+    }
+    if opts.stores_config.is_some()
+        && (opts.store_url.is_some()
+            || opts.store_url_file.is_some()
+            || opts.store_password_file.is_some()
+            || opts.store_token_env.is_some()
+            || opts.store_uid.is_some()
+            || opts.scope_token_env.is_some()
+            || !opts.secondary_stores.is_empty()
+            || !opts.secondary_token_envs.is_empty())
+    {
+        return Err(
+            "--stores-config cannot be combined with --store-url, --store-url-file, --store-password-file, --store-token-env, --store-uid, --scope-token-env, --secondary-store, or --secondary-token-env"
+                .into(),
+        );
+    }
+    if opts.store_url.is_some() && opts.store_url_file.is_some() {
+        return Err("--store-url and --store-url-file are mutually exclusive".into());
+    }
+    let _ = opts.name.map(validate_agent_name).transpose()?;
+    let _ = opts.role.map(validate_agent_role).transpose()?;
+    Ok(())
+}
+
 /// Resolves and validates an [`AgentStorePoolConfig`] from [`AgentCliOpts`] without
 /// performing any network I/O or loading UI/DB subsystems.
 pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePoolConfig, String> {
@@ -2407,8 +2472,15 @@ pub async fn run_agent_cli_with_runner(
 /// UI assets, `AgentServices`, or LLM provider plugins.
 pub async fn try_run_agent_cli_from_env() -> Option<Result<(), String>> {
     let cli = AgentCli::try_parse().ok()?;
-    let EngineCommand::Agent(ref args) = *cli.command.as_ref()? else {
-        return None;
+    let args = match cli.command.as_ref()? {
+        EngineCommand::Agent(args) => args,
+        EngineCommand::Serve { command: Some(sub), .. } => match sub.as_ref() {
+            crate::cli::ServeSubcommand::Agent(serve_args) if !serve_args.service => {
+                &serve_args.agent
+            }
+            _ => return None,
+        },
+        _ => return None,
     };
     if cli.resume.is_some() && cli.opts.fork.is_some() {
         return Some(Err("--resume and --fork are mutually exclusive".into()));

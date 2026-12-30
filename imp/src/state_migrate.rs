@@ -178,6 +178,12 @@ pub async fn run_state_subcommand(
                     .map_err(|e| StateCliError::new(e, as_json)),
             )
         }
+        StateSubcommand::Scope(args) => {
+            if parent.has_server_flags() {
+                return Err("server-only state flags cannot be combined with `scope`".into());
+            }
+            crate::cli::scope::run_scope_command(args, engine).await
+        }
     }
 }
 

@@ -4,7 +4,8 @@
 //! add-ons (user-scoped `systemd`/`launchd` service and Tailscale Serve HTTPS).
 
 pub use crate::cli::setup_tailscale::{
-    setup_tailscale, setup_tailscale_async, setup_tailscale_off, setup_tailscale_status,
+    setup_tailscale, setup_tailscale_async, setup_tailscale_off, setup_tailscale_off_async,
+    setup_tailscale_status,
     TailscaleOffReport, TailscaleOpts, TailscaleReport, TailscaleStatusReport,
     DEFAULT_CERT_READY_RETRY_DELAY, DEFAULT_CERT_READY_TIMEOUT, DEFAULT_HTTPS_PORT,
 };
@@ -15,7 +16,7 @@ use crate::cli::OutputFormat;
 use crate::widgets::UiBackend;
 use clap::{Args, Subcommand};
 use crate::runtime::write_file_atomic;
-use impromptu_store::{is_memory_target, is_remote_store_target};
+use impromptu_store::{is_memory_target, is_remote_store_target, redact_store_uri};
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -29,6 +30,84 @@ pub const DEFAULT_LOCAL_PORT: u16 = 7700;
 pub const SYSTEMD_UNIT_NAME: &str = "impromptu.service";
 pub const LAUNCHD_LABEL: &str = "dev.impromptu.server";
 const LAUNCHD_PLIST_NAME: &str = "dev.impromptu.server.plist";
+
+/// Managed OS user-service role (full supervised triad or a standalone `imp serve <role>` unit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceRole {
+    Triad,
+    State,
+    Ui,
+    Agent,
+}
+
+impl ServiceRole {
+    pub const ALL: [Self; 4] = [Self::Triad, Self::State, Self::Ui, Self::Agent];
+    pub const STANDALONE: [Self; 3] = [Self::State, Self::Ui, Self::Agent];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Triad => "triad",
+            Self::State => "state",
+            Self::Ui => "ui",
+            Self::Agent => "agent",
+        }
+    }
+
+    pub fn systemd_unit_name(self) -> &'static str {
+        match self {
+            Self::Triad => SYSTEMD_UNIT_NAME,
+            Self::State => "impromptu-state.service",
+            Self::Ui => "impromptu-ui.service",
+            Self::Agent => "impromptu-agent.service",
+        }
+    }
+
+    pub fn launchd_label(self) -> &'static str {
+        match self {
+            Self::Triad => LAUNCHD_LABEL,
+            Self::State => "dev.impromptu.state",
+            Self::Ui => "dev.impromptu.ui",
+            Self::Agent => "dev.impromptu.agent",
+        }
+    }
+
+    fn launchd_plist_name(self) -> &'static str {
+        match self {
+            Self::Triad => LAUNCHD_PLIST_NAME,
+            Self::State => "dev.impromptu.state.plist",
+            Self::Ui => "dev.impromptu.ui.plist",
+            Self::Agent => "dev.impromptu.agent.plist",
+        }
+    }
+
+    fn log_stem(self) -> &'static str {
+        match self {
+            Self::Triad => "impromptu",
+            Self::State => "impromptu-state",
+            Self::Ui => "impromptu-ui",
+            Self::Agent => "impromptu-agent",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Triad => "Impromptu supervised triad (state, ui, and lead agent)",
+            Self::State => "Impromptu standalone state server",
+            Self::Ui => "Impromptu standalone UI server",
+            Self::Agent => "Impromptu standalone agent peer",
+        }
+    }
+
+    fn managed_by_cmd(self) -> &'static str {
+        match self {
+            Self::Triad => "imp setup service",
+            Self::State => "imp serve state --service",
+            Self::Ui => "imp serve ui --service",
+            Self::Agent => "imp serve agent --service",
+        }
+    }
+}
 pub(crate) const LOOPBACK_BIND: &str = "127.0.0.1";
 
 static INIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -389,6 +468,22 @@ pub struct ServiceUninstallReport {
     pub warnings: Vec<String>,
 }
 
+/// Summary returned when stopping a managed OS user service without uninstalling its unit/plist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceStopReport {
+    pub role: ServiceRole,
+    pub dry_run: bool,
+    pub platform: ServicePlatform,
+    pub manager: &'static str,
+    pub service_name: String,
+    pub unit_path: PathBuf,
+    pub installed: bool,
+    pub was_active: bool,
+    pub stopped: bool,
+    pub already_stopped: bool,
+    pub commands: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ExistingConfigHints {
     pub store_path: Option<String>,
@@ -602,7 +697,8 @@ pub(crate) fn resolve_store_file(
         let raw = p.to_string_lossy();
         if is_memory_target(&raw) || is_remote_store_target(&raw) {
             return Err(format!(
-                "local setup requires a filesystem SQLite store path, got '{raw}'"
+                "local setup requires a filesystem SQLite store path, got '{}'",
+                redact_store_uri(&raw)
             ));
         }
         return Ok(env.absolutize(p));
@@ -629,7 +725,7 @@ pub(crate) fn resolve_effective_port(
     validate_port(port)
 }
 
-fn path_to_utf8<'a>(path: &'a Path, label: &str) -> Result<&'a str, String> {
+pub(crate) fn path_to_utf8<'a>(path: &'a Path, label: &str) -> Result<&'a str, String> {
     let s = path
         .to_str()
         .ok_or_else(|| format!("{label} path is not valid UTF-8: {}", path.display()))?;
@@ -834,45 +930,39 @@ fn service_path_env(platform: ServicePlatform, imp_bin: &Path) -> String {
     }
 }
 
-pub fn render_systemd_unit(
+pub fn render_systemd_unit_for_role(
+    role: ServiceRole,
     imp_bin: &Path,
-    config_path: &Path,
-    store_path: &Path,
+    program_args: &[String],
     state_dir: &Path,
     home: &Path,
-    port: u16,
 ) -> Result<String, String> {
     let bin_s = path_to_utf8(imp_bin, "imp binary")?;
-    let cfg_s = path_to_utf8(config_path, "config")?;
-    let store_s = path_to_utf8(store_path, "store")?;
     let state_s = path_to_utf8(state_dir, "state directory")?;
     let home_s = path_to_utf8(home, "HOME")?;
     if state_s.ends_with(char::is_whitespace) {
         return Err(format!("state directory must not end with whitespace: {state_s}"));
     }
     let path_s = service_path_env(ServicePlatform::Linux, imp_bin);
-    let exec_start = [
-        format_systemd_arg(bin_s),
-        "up".to_string(),
-        "--supervised".to_string(),
-        "--config".to_string(),
-        format_systemd_arg(cfg_s),
-        "--store".to_string(),
-        format_systemd_arg(store_s),
-        "--data-dir".to_string(),
-        format_systemd_arg(state_s),
-        "--port".to_string(),
-        port.to_string(),
-    ]
-    .join(" ");
+    let mut tokens = Vec::with_capacity(1 + program_args.len());
+    tokens.push(format_systemd_arg(bin_s));
+    for arg in program_args {
+        if arg.chars().any(char::is_control) {
+            return Err("service argument must not contain control characters".into());
+        }
+        tokens.push(format_systemd_arg(arg));
+    }
+    let exec_start = tokens.join(" ");
     let work_dir = escape_systemd_specifiers(state_s);
     let env_home = format_systemd_env("HOME", home_s);
     let env_path = format_systemd_env("PATH", &path_s);
+    let managed_by = role.managed_by_cmd();
+    let desc = role.description();
 
     Ok(format!(
-        "# Managed by `imp setup service` (re-run safely to update).\n\
+        "# Managed by `{managed_by}` (re-run safely to update).\n\
          [Unit]\n\
-         Description=Impromptu supervised triad (state, ui, and lead agent)\n\
+         Description={desc}\n\
          After=network.target\n\
          \n\
          [Service]\n\
@@ -890,6 +980,41 @@ pub fn render_systemd_unit(
     ))
 }
 
+fn triad_program_args(
+    config_path: &Path,
+    store_path: &Path,
+    state_dir: &Path,
+    port: u16,
+) -> Result<Vec<String>, String> {
+    let cfg_s = path_to_utf8(config_path, "config")?;
+    let store_s = path_to_utf8(store_path, "store")?;
+    let state_s = path_to_utf8(state_dir, "state directory")?;
+    Ok(vec![
+        "up".to_string(),
+        "--supervised".to_string(),
+        "--config".to_string(),
+        cfg_s.to_string(),
+        "--store".to_string(),
+        store_s.to_string(),
+        "--data-dir".to_string(),
+        state_s.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ])
+}
+
+pub fn render_systemd_unit(
+    imp_bin: &Path,
+    config_path: &Path,
+    store_path: &Path,
+    state_dir: &Path,
+    home: &Path,
+    port: u16,
+) -> Result<String, String> {
+    let args = triad_program_args(config_path, store_path, state_dir, port)?;
+    render_systemd_unit_for_role(ServiceRole::Triad, imp_bin, &args, state_dir, home)
+}
+
 fn escape_xml(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -905,23 +1030,31 @@ fn escape_xml(raw: &str) -> String {
     out
 }
 
-pub fn render_launchd_plist(
+pub fn render_launchd_plist_for_role(
+    role: ServiceRole,
     imp_bin: &Path,
-    config_path: &Path,
-    store_path: &Path,
+    program_args: &[String],
     state_dir: &Path,
     home: &Path,
-    port: u16,
 ) -> Result<String, String> {
     let bin_s = escape_xml(path_to_utf8(imp_bin, "imp binary")?);
-    let cfg_s = escape_xml(path_to_utf8(config_path, "config")?);
-    let store_s = escape_xml(path_to_utf8(store_path, "store")?);
     let state_s = escape_xml(path_to_utf8(state_dir, "state directory")?);
     let home_s = escape_xml(path_to_utf8(home, "HOME")?);
     let log_dir = state_dir.join("logs");
-    let out_log = escape_xml(path_to_utf8(&log_dir.join("impromptu.out.log"), "stdout log")?);
-    let err_log = escape_xml(path_to_utf8(&log_dir.join("impromptu.err.log"), "stderr log")?);
+    let stem = role.log_stem();
+    let out_log = escape_xml(path_to_utf8(&log_dir.join(format!("{stem}.out.log")), "stdout log")?);
+    let err_log = escape_xml(path_to_utf8(&log_dir.join(format!("{stem}.err.log")), "stderr log")?);
     let path_s = escape_xml(&service_path_env(ServicePlatform::MacOs, imp_bin));
+    let label = role.launchd_label();
+    let mut arg_lines = Vec::with_capacity(1 + program_args.len());
+    arg_lines.push(format!("    <string>{bin_s}</string>"));
+    for arg in program_args {
+        if arg.chars().any(char::is_control) {
+            return Err("service argument must not contain control characters".into());
+        }
+        arg_lines.push(format!("    <string>{}</string>", escape_xml(arg)));
+    }
+    let args_xml = arg_lines.join("\n");
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -929,20 +1062,10 @@ pub fn render_launchd_plist(
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>{LAUNCHD_LABEL}</string>
+  <string>{label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{bin_s}</string>
-    <string>up</string>
-    <string>--supervised</string>
-    <string>--config</string>
-    <string>{cfg_s}</string>
-    <string>--store</string>
-    <string>{store_s}</string>
-    <string>--data-dir</string>
-    <string>{state_s}</string>
-    <string>--port</string>
-    <string>{port}</string>
+{args_xml}
   </array>
   <key>WorkingDirectory</key>
   <string>{state_s}</string>
@@ -972,11 +1095,66 @@ pub fn render_launchd_plist(
     ))
 }
 
+pub fn render_launchd_plist(
+    imp_bin: &Path,
+    config_path: &Path,
+    store_path: &Path,
+    state_dir: &Path,
+    home: &Path,
+    port: u16,
+) -> Result<String, String> {
+    let args = triad_program_args(config_path, store_path, state_dir, port)?;
+    render_launchd_plist_for_role(ServiceRole::Triad, imp_bin, &args, state_dir, home)
+}
+
+/// If `exe` points at a concrete `.../slots/<slot-id>/bin/<name>` binary (not `current`),
+/// returns the sibling `.../slots/current/bin/<name>` symlink path so service units survive
+/// later `retain_slots` pruning.
+fn slot_current_sibling(exe: &Path) -> Option<PathBuf> {
+    let file_name = exe.file_name()?;
+    let bin_dir = exe.parent()?;
+    if bin_dir.file_name()? != OsStr::new("bin") {
+        return None;
+    }
+    let slot_dir = bin_dir.parent()?;
+    if slot_dir.file_name()? == OsStr::new("current") {
+        return None;
+    }
+    let slots_dir = slot_dir.parent()?;
+    if slots_dir.file_name()? != OsStr::new("slots") {
+        return None;
+    }
+    Some(slots_dir.join("current").join("bin").join(file_name))
+}
+
 fn resolve_imp_binary(env: &SetupEnv, explicit: Option<&Path>, dry_run: bool) -> Result<PathBuf, String> {
     let bin = match explicit {
         Some(p) => env.absolutize(p),
-        None => std::env::current_exe()
-            .map_err(|e| format!("failed to locate running imp executable: {e}"))?,
+        None => {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("failed to locate running imp executable: {e}"))?;
+            if let Some(current_link) = slot_current_sibling(&exe) {
+                let argv0_stable = std::env::args_os()
+                    .next()
+                    .map(PathBuf::from)
+                    .filter(|p| p.components().count() > 1)
+                    .map(|p| env.absolutize(&p))
+                    .filter(|p| {
+                        slot_current_sibling(p).is_none()
+                            && is_executable_file(p)
+                            && fs::canonicalize(p).ok().as_deref() == Some(exe.as_path())
+                    });
+                if let Some(stable) = argv0_stable {
+                    stable
+                } else if is_executable_file(&current_link) {
+                    current_link
+                } else {
+                    exe
+                }
+            } else {
+                exe
+            }
+        }
     };
     if !dry_run && !is_executable_file(&bin) {
         return Err(format!(
@@ -1039,6 +1217,28 @@ fn sync_file_if_changed(path: &Path, content: &str) -> Result<(bool, bool), Stri
 }
 
 pub fn setup_service(env: &SetupEnv, opts: &ServiceOpts) -> Result<ServiceReport, String> {
+    setup_service_with_args(env, ServiceRole::Triad, opts, None, None)
+}
+
+/// Installs/updates and starts a dedicated OS user background service for a standalone
+/// `imp serve {state,ui,agent} --service` role.
+pub fn setup_service_for_role(
+    env: &SetupEnv,
+    role: ServiceRole,
+    opts: &ServiceOpts,
+    program_args: &[String],
+    listen_label: String,
+) -> Result<ServiceReport, String> {
+    setup_service_with_args(env, role, opts, Some(program_args), Some(listen_label))
+}
+
+fn setup_service_with_args(
+    env: &SetupEnv,
+    role: ServiceRole,
+    opts: &ServiceOpts,
+    custom_args: Option<&[String]>,
+    custom_listen: Option<String>,
+) -> Result<ServiceReport, String> {
     let home = env.require_home("user service directory")?.to_path_buf();
     let imp_bin = resolve_imp_binary(env, opts.imp_bin.as_deref(), opts.dry_run)?;
     let init = setup_init(
@@ -1051,40 +1251,33 @@ pub fn setup_service(env: &SetupEnv, opts: &ServiceOpts) -> Result<ServiceReport
         },
     )?;
 
-    let (service_name, unit_path, unit_content) = match env.platform {
-        ServicePlatform::Linux => {
-            let path = env.config_base_dir()?.join("systemd/user").join(SYSTEMD_UNIT_NAME);
-            let content = render_systemd_unit(
-                &imp_bin,
-                &init.config_path,
-                &init.store_path,
-                &init.state_dir,
-                &home,
-                init.port,
-            )?;
-            (SYSTEMD_UNIT_NAME.to_string(), path, content)
-        }
-        ServicePlatform::MacOs => {
-            let path = env.absolutize(&home.join("Library/LaunchAgents").join(LAUNCHD_PLIST_NAME));
-            let content = render_launchd_plist(
-                &imp_bin,
-                &init.config_path,
-                &init.store_path,
-                &init.state_dir,
-                &home,
-                init.port,
-            )?;
-            (LAUNCHD_LABEL.to_string(), path, content)
+    let owned_args;
+    let program_args = match custom_args {
+        Some(args) => args,
+        None => {
+            owned_args =
+                triad_program_args(&init.config_path, &init.store_path, &init.state_dir, init.port)?;
+            &owned_args
         }
     };
 
-    let listen_url = format!("http://{LOOPBACK_BIND}:{}", init.port);
+    let (service_name, unit_path) = resolve_service_unit_path_for_role(env, role)?;
+    let unit_content = match env.platform {
+        ServicePlatform::Linux => {
+            render_systemd_unit_for_role(role, &imp_bin, program_args, &init.state_dir, &home)?
+        }
+        ServicePlatform::MacOs => {
+            render_launchd_plist_for_role(role, &imp_bin, program_args, &init.state_dir, &home)?
+        }
+    };
+
+    let listen_url = custom_listen.unwrap_or_else(|| format!("http://{LOOPBACK_BIND}:{}", init.port));
     if opts.dry_run {
         let would_change = fs::read_to_string(&unit_path).map(|c| c != unit_content).unwrap_or(true);
         let commands = match env.platform {
             ServicePlatform::Linux => vec![
                 "systemctl --user daemon-reload".to_string(),
-                format!("systemctl --user enable --now {SYSTEMD_UNIT_NAME}"),
+                format!("systemctl --user enable --now {service_name}"),
             ],
             ServicePlatform::MacOs => vec![format!(
                 "launchctl bootstrap gui/{} {}",
@@ -1115,7 +1308,7 @@ pub fn setup_service(env: &SetupEnv, opts: &ServiceOpts) -> Result<ServiceReport
     match env.platform {
         ServicePlatform::Linux => {
             let manual = format!(
-                "Unit file written to {}. Start manually with: systemctl --user daemon-reload && systemctl --user enable --now {SYSTEMD_UNIT_NAME}",
+                "Unit file written to {}. Start manually with: systemctl --user daemon-reload && systemctl --user enable --now {service_name}",
                 unit_path.display()
             );
             let systemctl = env.find_executable("systemctl").ok_or_else(|| {
@@ -1123,17 +1316,17 @@ pub fn setup_service(env: &SetupEnv, opts: &ServiceOpts) -> Result<ServiceReport
             })?;
             run_checked(env, &systemctl, &["--user", "daemon-reload"], &manual)?;
             commands.push("systemctl --user daemon-reload".to_string());
-            run_checked(env, &systemctl, &["--user", "enable", "--now", SYSTEMD_UNIT_NAME], &manual)?;
-            commands.push(format!("systemctl --user enable --now {SYSTEMD_UNIT_NAME}"));
+            run_checked(env, &systemctl, &["--user", "enable", "--now", &service_name], &manual)?;
+            commands.push(format!("systemctl --user enable --now {service_name}"));
             if existed && unit_changed {
-                run_checked(env, &systemctl, &["--user", "restart", SYSTEMD_UNIT_NAME], &manual)?;
-                commands.push(format!("systemctl --user restart {SYSTEMD_UNIT_NAME}"));
+                run_checked(env, &systemctl, &["--user", "restart", &service_name], &manual)?;
+                commands.push(format!("systemctl --user restart {service_name}"));
             }
         }
         ServicePlatform::MacOs => {
             ensure_private_dir(&init.state_dir.join("logs"))?;
             let domain = format!("gui/{}", env.euid);
-            let service_target = format!("{domain}/{LAUNCHD_LABEL}");
+            let service_target = format!("{domain}/{service_name}");
             let plist_s = path_to_utf8(&unit_path, "LaunchAgent plist")?;
             let manual = format!(
                 "LaunchAgent written to {plist_s}. Load manually with: launchctl bootstrap {domain} {plist_s}"
@@ -1183,17 +1376,88 @@ fn unescape_xml(raw: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn resolve_service_unit_path(env: &SetupEnv) -> Result<(String, PathBuf), String> {
+pub fn resolve_service_unit_path_for_role(
+    env: &SetupEnv,
+    role: ServiceRole,
+) -> Result<(String, PathBuf), String> {
     let home = env.require_home("user service directory")?;
     match env.platform {
         ServicePlatform::Linux => Ok((
-            SYSTEMD_UNIT_NAME.to_string(),
-            env.config_base_dir()?.join("systemd/user").join(SYSTEMD_UNIT_NAME),
+            role.systemd_unit_name().to_string(),
+            env.config_base_dir()?.join("systemd/user").join(role.systemd_unit_name()),
         )),
         ServicePlatform::MacOs => Ok((
-            LAUNCHD_LABEL.to_string(),
-            env.absolutize(&home.join("Library/LaunchAgents").join(LAUNCHD_PLIST_NAME)),
+            role.launchd_label().to_string(),
+            env.absolutize(&home.join("Library/LaunchAgents").join(role.launchd_plist_name())),
         )),
+    }
+}
+
+/// Returns `true` when the installed unit/plist's `WorkingDirectory` matches `state_dir`
+/// (used by `imp down --data-dir <PATH>` so stopping an isolated sandbox never stops an
+/// unrelated installed user service).
+pub(crate) fn unit_matches_state_dir(
+    platform: ServicePlatform,
+    unit_path: &Path,
+    state_dir: &Path,
+) -> bool {
+    let Ok(raw) = fs::read_to_string(unit_path) else {
+        return false;
+    };
+    let parsed = match platform {
+        ServicePlatform::Linux => raw
+            .lines()
+            .find_map(|l| l.strip_prefix("WorkingDirectory="))
+            .map(|v| PathBuf::from(v.replace("%%", "%"))),
+        ServicePlatform::MacOs => {
+            let mut lines = raw.lines().map(str::trim);
+            let mut found = None;
+            while let Some(line) = lines.next() {
+                if line == "<key>WorkingDirectory</key>" {
+                    found = lines.next().and_then(|s| {
+                        s.strip_prefix("<string>")
+                            .and_then(|r| r.strip_suffix("</string>"))
+                            .map(|v| PathBuf::from(unescape_xml(v)))
+                    });
+                    break;
+                }
+            }
+            found
+        }
+    };
+    let Some(unit_dir) = parsed else {
+        return false;
+    };
+    if unit_dir == state_dir {
+        return true;
+    }
+    match (fs::canonicalize(&unit_dir), fs::canonicalize(state_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub(crate) fn resolve_devices_db_path(
+    env: &SetupEnv,
+    cfg: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let config_path = resolve_config_file(env, cfg)?;
+    let hints_cfg = read_existing_hints(&config_path)?;
+    Ok(devices_db_path_from_hints(env, &config_path, hints_cfg.as_ref()))
+}
+
+fn devices_db_path_from_hints(
+    env: &SetupEnv,
+    config_path: &Path,
+    hints_cfg: Option<&ExistingConfigHints>,
+) -> PathBuf {
+    if let Some(raw_auth_dir) = hints_cfg.and_then(|h| h.ui_auth_dir.as_deref()) {
+        env.absolutize(&env.expand_tilde(raw_auth_dir)).join("devices.db")
+    } else {
+        config_path
+            .parent()
+            .map(|p| p.join("auth/devices.db"))
+            .unwrap_or_else(|| PathBuf::from("devices.db"))
     }
 }
 
@@ -1306,10 +1570,18 @@ pub fn setup_service_status(
     env: &SetupEnv,
     opts: &ServiceOpts,
 ) -> Result<ServiceStatusReport, String> {
+    setup_service_status_for_role(env, ServiceRole::Triad, opts)
+}
+
+pub fn setup_service_status_for_role(
+    env: &SetupEnv,
+    role: ServiceRole,
+    opts: &ServiceOpts,
+) -> Result<ServiceStatusReport, String> {
     let config_path = resolve_config_file(env, opts.config.as_deref())?;
     let hints_cfg = read_existing_hints(&config_path)?;
     let store_path = resolve_store_file(env, opts.store.as_deref(), hints_cfg.as_ref())?;
-    let (service_name, unit_path) = resolve_service_unit_path(env)?;
+    let (service_name, unit_path) = resolve_service_unit_path_for_role(env, role)?;
     let installed = unit_path.is_file();
     let (configured_bin, configured_port) = if installed {
         let raw = fs::read_to_string(&unit_path)
@@ -1330,7 +1602,7 @@ pub fn setup_service_status(
             if let Some(systemctl) = env.find_executable("systemctl") {
                 if let Ok(out) = env
                     .command(&systemctl)
-                    .args(["--user", "is-active", SYSTEMD_UNIT_NAME])
+                    .args(["--user", "is-active", &service_name])
                     .output()
                 {
                     let st = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1343,7 +1615,7 @@ pub fn setup_service_status(
                 }
                 if let Ok(out) = env
                     .command(&systemctl)
-                    .args(["--user", "is-enabled", SYSTEMD_UNIT_NAME])
+                    .args(["--user", "is-enabled", &service_name])
                     .output()
                 {
                     let st = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1365,7 +1637,7 @@ pub fn setup_service_status(
             }
         }
         ServicePlatform::MacOs => {
-            let service_target = format!("gui/{}/{LAUNCHD_LABEL}", env.euid);
+            let service_target = format!("gui/{}/{service_name}", env.euid);
             if let Some(launchctl) = env.find_executable("launchctl") {
                 if let Ok(out) = env.command(&launchctl).args(["print", &service_target]).output() {
                     if out.status.success() {
@@ -1408,26 +1680,173 @@ pub fn setup_service_status(
     })
 }
 
+/// Stops an installed, active OS user service for `role` without removing its unit/plist.
+/// Returns `already_stopped: true` without invoking `systemctl`/`launchctl` when the unit file
+/// is not installed in `env`, so isolated `HOME` environments never touch host units.
+pub fn setup_service_stop_for_role(
+    env: &SetupEnv,
+    role: ServiceRole,
+    dry_run: bool,
+) -> Result<ServiceStopReport, String> {
+    let (service_name, unit_path) = resolve_service_unit_path_for_role(env, role)?;
+    let installed = path_exists_or_symlink(&unit_path);
+    if !installed {
+        return Ok(ServiceStopReport {
+            role,
+            dry_run,
+            platform: env.platform,
+            manager: env.platform.service_manager(),
+            service_name,
+            unit_path,
+            installed: false,
+            was_active: false,
+            stopped: false,
+            already_stopped: true,
+            commands: Vec::new(),
+        });
+    }
+
+    match env.platform {
+        ServicePlatform::Linux => {
+            let Some(systemctl) = env.find_executable("systemctl") else {
+                return Ok(ServiceStopReport {
+                    role,
+                    dry_run,
+                    platform: env.platform,
+                    manager: env.platform.service_manager(),
+                    service_name,
+                    unit_path,
+                    installed: true,
+                    was_active: false,
+                    stopped: false,
+                    already_stopped: true,
+                    commands: Vec::new(),
+                });
+            };
+            let was_active = env
+                .command(&systemctl)
+                .args(["--user", "is-active", &service_name])
+                .output()
+                .is_ok_and(|o| {
+                    o.status.success()
+                        || matches!(
+                            String::from_utf8_lossy(&o.stdout).trim(),
+                            "active" | "activating" | "reloading"
+                        )
+                });
+            if !was_active {
+                return Ok(ServiceStopReport {
+                    role,
+                    dry_run,
+                    platform: env.platform,
+                    manager: env.platform.service_manager(),
+                    service_name,
+                    unit_path,
+                    installed: true,
+                    was_active: false,
+                    stopped: false,
+                    already_stopped: true,
+                    commands: Vec::new(),
+                });
+            }
+            let cmd_desc = format!("systemctl --user stop {service_name}");
+            if !dry_run {
+                let hint = format!("Stop manually with: {cmd_desc}");
+                run_checked(env, &systemctl, &["--user", "stop", &service_name], &hint)?;
+            }
+            Ok(ServiceStopReport {
+                role,
+                dry_run,
+                platform: env.platform,
+                manager: env.platform.service_manager(),
+                service_name,
+                unit_path,
+                installed: true,
+                was_active: true,
+                stopped: !dry_run,
+                already_stopped: false,
+                commands: vec![cmd_desc],
+            })
+        }
+        ServicePlatform::MacOs => {
+            let Some(launchctl) = env.find_executable("launchctl") else {
+                return Ok(ServiceStopReport {
+                    role,
+                    dry_run,
+                    platform: env.platform,
+                    manager: env.platform.service_manager(),
+                    service_name,
+                    unit_path,
+                    installed: true,
+                    was_active: false,
+                    stopped: false,
+                    already_stopped: true,
+                    commands: Vec::new(),
+                });
+            };
+            let domain = format!("gui/{}", env.euid);
+            let service_target = format!("{domain}/{service_name}");
+            let was_active = env
+                .command(&launchctl)
+                .args(["print", &service_target])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !was_active {
+                return Ok(ServiceStopReport {
+                    role,
+                    dry_run,
+                    platform: env.platform,
+                    manager: env.platform.service_manager(),
+                    service_name,
+                    unit_path,
+                    installed: true,
+                    was_active: false,
+                    stopped: false,
+                    already_stopped: true,
+                    commands: Vec::new(),
+                });
+            }
+            let plist_s = path_to_utf8(&unit_path, "LaunchAgent plist")?;
+            let cmd_desc = format!("launchctl bootout {domain} {plist_s}");
+            if !dry_run {
+                let hint = format!("Stop manually with: {cmd_desc}");
+                run_checked(env, &launchctl, &["bootout", &domain, plist_s], &hint)?;
+            }
+            Ok(ServiceStopReport {
+                role,
+                dry_run,
+                platform: env.platform,
+                manager: env.platform.service_manager(),
+                service_name,
+                unit_path,
+                installed: true,
+                was_active: true,
+                stopped: !dry_run,
+                already_stopped: false,
+                commands: vec![cmd_desc],
+            })
+        }
+    }
+}
+
 pub fn setup_service_uninstall(
     env: &SetupEnv,
+    opts: &ServiceOpts,
+) -> Result<ServiceUninstallReport, String> {
+    setup_service_uninstall_for_role(env, ServiceRole::Triad, opts)
+}
+
+pub fn setup_service_uninstall_for_role(
+    env: &SetupEnv,
+    role: ServiceRole,
     opts: &ServiceOpts,
 ) -> Result<ServiceUninstallReport, String> {
     let config_path = resolve_config_file(env, opts.config.as_deref())?;
     let hints_cfg = read_existing_hints(&config_path)?;
     let store_path = resolve_store_file(env, opts.store.as_deref(), hints_cfg.as_ref())?;
-    let devices_db_path = if let Some(raw_auth_dir) = hints_cfg
-        .as_ref()
-        .and_then(|h| h.ui_auth_dir.as_deref())
-    {
-        env.absolutize(&env.expand_tilde(raw_auth_dir)).join("devices.db")
-    } else {
-        config_path
-            .parent()
-            .map(|p| p.join("auth/devices.db"))
-            .unwrap_or_else(|| PathBuf::from("devices.db"))
-    };
+    let devices_db_path = devices_db_path_from_hints(env, &config_path, hints_cfg.as_ref());
     let preserved_paths = vec![config_path, store_path, devices_db_path];
-    let (service_name, unit_path) = resolve_service_unit_path(env)?;
+    let (service_name, unit_path) = resolve_service_unit_path_for_role(env, role)?;
     let unit_existed = path_exists_or_symlink(&unit_path);
 
     if opts.dry_run {
@@ -1435,7 +1854,7 @@ pub fn setup_service_uninstall(
         if unit_existed {
             match env.platform {
                 ServicePlatform::Linux => {
-                    commands.push(format!("systemctl --user disable --now {SYSTEMD_UNIT_NAME}"));
+                    commands.push(format!("systemctl --user disable --now {service_name}"));
                     commands.push(format!("rm -f {}", unit_path.display()));
                     commands.push("systemctl --user daemon-reload".to_string());
                 }
@@ -1471,10 +1890,10 @@ pub fn setup_service_uninstall(
         ServicePlatform::Linux => {
             if let Some(systemctl) = env.find_executable("systemctl") {
                 if unit_existed {
-                    let cmd_desc = format!("systemctl --user disable --now {SYSTEMD_UNIT_NAME}");
+                    let cmd_desc = format!("systemctl --user disable --now {service_name}");
                     match env
                         .command(&systemctl)
-                        .args(["--user", "disable", "--now", SYSTEMD_UNIT_NAME])
+                        .args(["--user", "disable", "--now", &service_name])
                         .output()
                     {
                         Ok(out) if !out.status.success() => {
@@ -1520,7 +1939,7 @@ pub fn setup_service_uninstall(
         }
         ServicePlatform::MacOs => {
             let domain = format!("gui/{}", env.euid);
-            let service_target = format!("{domain}/{LAUNCHD_LABEL}");
+            let service_target = format!("{domain}/{service_name}");
             let mut booted_out = false;
             if let Some(launchctl) = env.find_executable("launchctl") {
                 let loaded = env

@@ -83,7 +83,7 @@ fn cli_upgrade_parses_stage_apply_rollback_and_status_preserving_legacy_flags() 
     .expect("parse imp upgrade stage");
     assert!(matches!(
         stage.command,
-        Some(EngineCommand::Upgrade { command: UpgradeCommand::Stage { .. } })
+        Some(EngineCommand::Upgrade(ref a)) if matches!(a.command, Some(UpgradeCommand::Stage { .. }))
     ));
 
     let apply = AgentCli::try_parse_from([
@@ -99,7 +99,8 @@ fn cli_upgrade_parses_stage_apply_rollback_and_status_preserving_legacy_flags() 
     .expect("parse imp upgrade apply");
     assert!(matches!(
         apply.command,
-        Some(EngineCommand::Upgrade { command: UpgradeCommand::Apply { force: true, .. } })
+        Some(EngineCommand::Upgrade(ref a))
+            if matches!(a.command, Some(UpgradeCommand::Apply { force: true, .. }))
     ));
 
     let legacy_rb = AgentCli::try_parse_from([
@@ -113,14 +114,16 @@ fn cli_upgrade_parses_stage_apply_rollback_and_status_preserving_legacy_flags() 
     .expect("parse legacy rollback --bin-dir");
     assert!(matches!(
         legacy_rb.command,
-        Some(EngineCommand::Upgrade { command: UpgradeCommand::Rollback { bin_dir: Some(_), .. } })
+        Some(EngineCommand::Upgrade(ref a))
+            if matches!(a.command, Some(UpgradeCommand::Rollback { bin_dir: Some(_), .. }))
     ));
 
     let status = AgentCli::try_parse_from(["imp", "upgrade", "status", "--json"])
         .expect("parse imp upgrade status");
     assert!(matches!(
         status.command,
-        Some(EngineCommand::Upgrade { command: UpgradeCommand::Status { json: true, .. } })
+        Some(EngineCommand::Upgrade(ref a))
+            if matches!(a.command, Some(UpgradeCommand::Status { json: true, .. }))
     ));
 }
 
@@ -973,4 +976,563 @@ fn upgrade_stage_status_and_manual_rollback_cli_smoke() {
         Some("slot-s2")
     );
     assert!(is_slot_quarantined(&layout, "slot-s3"));
+}
+
+#[test]
+fn ensure_initial_slot_seeded_refreshes_on_changed_exe_and_cli_sync_guards() {
+    use impromptu::supervise::{
+        ensure_initial_slot_seeded, ensure_initial_slot_seeded_from, read_slot_manifest,
+        resolve_cli_sync_target, sync_cli_binary_to_current_slot_at, CliBinSyncStatus,
+        INITIAL_SLOT_ID,
+    };
+
+    let tmp = TempDir::new().expect("tmp");
+    let layout = test_layout(tmp.path());
+    let v1 = tmp.path().join("bin-v1");
+    let v2 = tmp.path().join("bin-v2");
+    let v3 = tmp.path().join("bin-v3");
+    for (p, body) in [
+        (&v1, "#!/bin/sh\necho v1\n"),
+        (&v2, "#!/bin/sh\necho v2\n"),
+        (&v3, "#!/bin/sh\necho v3\n"),
+    ] {
+        fs::write(p, body).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Initial seed from v1.
+    assert_eq!(ensure_initial_slot_seeded_from(&layout, &v1).unwrap(), INITIAL_SLOT_ID);
+    let init_dir = layout.slots_dir.join(INITIAL_SLOT_ID);
+    let init_bin = init_dir.join("bin/imp");
+    assert_eq!(fs::read_to_string(&init_bin).unwrap(), "#!/bin/sh\necho v1\n");
+    let m1 = read_slot_manifest(&init_dir).unwrap().expect("manifest v1");
+
+    // Same hash is a no-op.
+    assert_eq!(ensure_initial_slot_seeded_from(&layout, &v1).unwrap(), INITIAL_SLOT_ID);
+    let m1_again = read_slot_manifest(&init_dir).unwrap().expect("manifest v1 again");
+    assert_eq!(m1_again.bin_sha256, m1.bin_sha256);
+
+    // Different hash refreshes slot-initial atomically, preserves 0755, and clears stale .failed.
+    fs::write(init_dir.join(".failed"), "stale").unwrap();
+    assert_eq!(ensure_initial_slot_seeded_from(&layout, &v2).unwrap(), INITIAL_SLOT_ID);
+    assert_eq!(fs::read_to_string(&init_bin).unwrap(), "#!/bin/sh\necho v2\n");
+    assert_eq!(fs::metadata(&init_bin).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(!init_dir.join(".failed").exists());
+    let m2 = read_slot_manifest(&init_dir).unwrap().expect("manifest v2");
+    assert_ne!(m2.bin_sha256, m1.bin_sha256);
+
+    // Running from inside slots_dir never triggers a self-overwrite.
+    let other_in_slot = create_slot_with_exe(&layout, "slot-other").join("bin/imp");
+    assert_eq!(
+        ensure_initial_slot_seeded_from(&layout, &other_in_slot).unwrap(),
+        INITIAL_SLOT_ID
+    );
+    assert_eq!(fs::read_to_string(&init_bin).unwrap(), "#!/bin/sh\necho v2\n");
+
+    // Direct `ensure_initial_slot_seeded()` refreshes stale slot-initial from `current_exe()`.
+    assert_eq!(ensure_initial_slot_seeded(&layout).unwrap(), INITIAL_SLOT_ID);
+    let cur_exe = std::env::current_exe().unwrap();
+    assert_eq!(
+        fs::metadata(&init_bin).unwrap().len(),
+        fs::metadata(&cur_exe).unwrap().len()
+    );
+    let m_exe = read_slot_manifest(&init_dir).unwrap().expect("manifest exe");
+    assert_ne!(m_exe.bin_sha256, m2.bin_sha256);
+
+    // Once promoted off slot-initial, neither slot-initial nor slot-other is touched.
+    atomic_symlink_replace(Path::new("slot-other"), &layout.current_slot_link()).unwrap();
+    assert_eq!(ensure_initial_slot_seeded_from(&layout, &v3).unwrap(), "slot-other");
+    assert_eq!(
+        read_slot_manifest(&init_dir).unwrap().unwrap().bin_sha256,
+        m_exe.bin_sha256
+    );
+    assert_eq!(fs::read_to_string(&other_in_slot).unwrap(), "#!/bin/sh\nexit 0\n");
+
+    // `resolve_cli_sync_target` isolates non-default `--data-dir` from ambient `install.toml`,
+    // `argv0`, and `current_exe`, while honoring explicit `--config` `install.toml` and
+    // `IMP_INSTALL_DIR`, and skips build outputs / non-`imp` names / `.runfiles` on default dir.
+    let dbg_dir = tmp.path().join("target/debug");
+    let runfiles_bin = tmp.path().join("foo.runfiles/bin");
+    let user_bin = tmp.path().join("home/.local/bin");
+    let meta_bin = tmp.path().join("meta/bin");
+    fs::create_dir_all(&dbg_dir).unwrap();
+    fs::create_dir_all(&runfiles_bin).unwrap();
+    fs::create_dir_all(&user_bin).unwrap();
+    fs::create_dir_all(&layout.config_dir).unwrap();
+    fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        layout.config_dir.join("install.toml"),
+        format!("channel = \"release\"\ninstall_dir = \"{}\"\n", meta_bin.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_cli_sync_target(
+            &layout,
+            None,
+            Some(&user_bin.join("imp")),
+            Some(&user_bin.join("imp")),
+            None
+        ),
+        None,
+        "non-default --data-dir must not touch ambient install.toml, argv0, or current_exe"
+    );
+    let explicit_cfg = layout.config_dir.join("config.toml");
+    assert_eq!(
+        resolve_cli_sync_target(&layout, Some(&explicit_cfg), Some(&user_bin.join("imp")), None, None),
+        Some(meta_bin.join("imp")),
+        "explicit --config install.toml remains honored"
+    );
+    let empty_cfg_dir = tmp.path().join("empty-cfg");
+    fs::create_dir_all(&empty_cfg_dir).unwrap();
+    let empty_cfg = empty_cfg_dir.join("config.toml");
+    fs::write(&empty_cfg, "").unwrap();
+    let default_layout = SuperviseLayout::resolve(Some(&empty_cfg), None, None, None).unwrap();
+    let expected_fallback = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/bin/imp"))
+        .filter(|p| fs::symlink_metadata(p).is_ok());
+    assert_eq!(
+        resolve_cli_sync_target(&default_layout, Some(&empty_cfg), Some(&dbg_dir.join("imp")), None, None),
+        expected_fallback
+    );
+    assert_eq!(
+        resolve_cli_sync_target(&default_layout, Some(&empty_cfg), Some(&user_bin.join("imp-vb-backing")), None, None),
+        expected_fallback
+    );
+    assert_eq!(
+        resolve_cli_sync_target(&default_layout, Some(&empty_cfg), Some(&runfiles_bin.join("imp")), None, None),
+        expected_fallback
+    );
+    assert_eq!(
+        resolve_cli_sync_target(&default_layout, Some(&empty_cfg), Some(&user_bin.join("imp")), None, None),
+        Some(user_bin.join("imp"))
+    );
+    let override_dir = tmp.path().join("custom-install");
+    assert_eq!(
+        resolve_cli_sync_target(
+            &layout,
+            None,
+            Some(&user_bin.join("imp")),
+            None,
+            Some(&override_dir)
+        ),
+        Some(override_dir.join("imp"))
+    );
+
+    // `sync_cli_binary_to_current_slot_at` atomically symlinks without chmodding parent dir.
+    let cli_target = user_bin.join("imp");
+    fs::write(&cli_target, "#!/bin/sh\necho old\n").unwrap();
+    let rep = sync_cli_binary_to_current_slot_at(&layout, &cli_target).unwrap();
+    assert_eq!(rep.status, CliBinSyncStatus::Synced);
+    assert!(rep.symlinked);
+    assert_eq!(fs::metadata(&user_bin).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(
+        fs::canonicalize(&cli_target).unwrap(),
+        fs::canonicalize(&other_in_slot).unwrap()
+    );
+    let rep2 = sync_cli_binary_to_current_slot_at(&layout, &cli_target).unwrap();
+    assert_eq!(rep2.status, CliBinSyncStatus::AlreadySynced);
+    let in_slot = sync_cli_binary_to_current_slot_at(&layout, &other_in_slot).unwrap();
+    assert_eq!(in_slot.status, CliBinSyncStatus::SkippedInSlot);
+    let dir_target = tmp.path().join("a-dir");
+    fs::create_dir_all(&dir_target).unwrap();
+    assert!(sync_cli_binary_to_current_slot_at(&layout, &dir_target).is_err());
+
+    // Unwritable parent dir returns SkippedUnwritable (never silently claims Synced).
+    let ro_bin = tmp.path().join("ro/bin");
+    fs::create_dir_all(&ro_bin).unwrap();
+    fs::write(ro_bin.join("imp"), "old").unwrap();
+    fs::set_permissions(&ro_bin, fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_rep = sync_cli_binary_to_current_slot_at(&layout, &ro_bin.join("imp")).unwrap();
+    fs::set_permissions(&ro_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(ro_rep.status, CliBinSyncStatus::SkippedUnwritable);
+    assert!(ro_rep.detail.as_deref().is_some_and(|d| d.contains("not writable")));
+}
+
+fn isolated_cli_cmd(bin: &Path, home: &Path, xdg_cfg: &Path, xdg_state: &Path, empty_path: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", xdg_cfg)
+        .env("XDG_STATE_HOME", xdg_state)
+        .env("XDG_DATA_HOME", home.join("d"))
+        .env("XDG_CACHE_HOME", home.join("k"))
+        .env("PATH", empty_path)
+        .env("NO_COLOR", "1");
+    for key in [
+        "IMP_CONFIG_PATH",
+        "IMP_STORE_PATH",
+        "IMP_STORE_TARGET",
+        "IMP_STORE_SOCKET",
+        "IMP_UI_TOKEN",
+        "IMP_UI_AUTH_TOKEN",
+        "IMP_AGENT",
+        "IMP_INSTALL_DIR",
+        "IMP_RELEASE_BASE_URL",
+        "IMP_TEST_SLOT_MARKER",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn proc_has_env_entry(pid: u32, needle: &[u8]) -> bool {
+    fs::read(format!("/proc/{pid}/environ"))
+        .map(|raw| raw.split(|&b| b == 0).any(|entry| entry == needle))
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn unified_upgrade_rollback_down_and_status_live_triad_zero_split_brain() {
+    let tmp = tempfile::Builder::new()
+        .prefix("imp-cl1-")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir for sun_path");
+    let home = tmp.path().join("h");
+    let xdg_cfg = tmp.path().join("c");
+    let xdg_state = tmp.path().join("s");
+    let data_dir = xdg_state.join("impromptu");
+    let install_bin_dir = home.join(".local/bin");
+    let installed_imp = install_bin_dir.join("imp");
+    let empty_path = tmp.path().join("p");
+    fs::create_dir_all(&install_bin_dir).unwrap();
+    fs::create_dir_all(&xdg_cfg).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    fs::create_dir_all(&empty_path).unwrap();
+
+    let src_imp = common::find_imp_binary();
+    fs::copy(&src_imp, &installed_imp).expect("copy vA imp");
+    fs::set_permissions(&installed_imp, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mk = || isolated_cli_cmd(&installed_imp, &home, &xdg_cfg, &xdg_state, &empty_path);
+
+    let va_ver = String::from_utf8(mk().arg("--version").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // `imp upgrade --help` shows unified flags and hides legacy subcommands + CI flags.
+    let upg_help = mk().args(["upgrade", "--help"]).output().unwrap();
+    assert!(upg_help.status.success());
+    let upg_help_s = String::from_utf8_lossy(&upg_help.stdout);
+    assert!(!upg_help_s.contains("Commands:"), "legacy subcommands leaked:\n{upg_help_s}");
+    for flag in ["--check", "--rollback", "--status", "--version", "--force", "--dry-run", "--data-dir", "--json"] {
+        assert!(upg_help_s.contains(flag), "missing {flag} in:\n{upg_help_s}");
+    }
+    for hidden in ["--bin", "--soak-secs", "--expected-version", "--ui-dir", "--repo"] {
+        assert!(!upg_help_s.contains(hidden), "hidden {hidden} leaked:\n{upg_help_s}");
+    }
+
+    // `imp down` is idempotent when nothing is running (text + `--agent`).
+    let down_idle = mk().args(["down", "--data-dir", data_dir.to_str().unwrap()]).output().unwrap();
+    assert!(down_idle.status.success(), "{}", String::from_utf8_lossy(&down_idle.stderr));
+    assert!(String::from_utf8_lossy(&down_idle.stdout).contains("already stopped"));
+
+    let down_agent = mk()
+        .args(["--agent", "down", "--data-dir", data_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(down_agent.status.success());
+    let down_agent_s = String::from_utf8_lossy(&down_agent.stdout);
+    assert_eq!(down_agent_s.lines().count(), 1, "expected 1-line JSON: {down_agent_s}");
+    assert!(!down_agent_s.contains("\x1b["));
+    let down_agent_v: Value = serde_json::from_str(down_agent_s.trim()).unwrap();
+    assert_eq!(down_agent_v["status"], "already_stopped");
+    assert_eq!(down_agent_v["already_stopped"], true);
+
+    // Boot live `imp up` from installed `~/.local/bin/imp`.
+    let stderr_log = tmp.path().join("up.stderr");
+    let stderr_file = fs::File::create(&stderr_log).unwrap();
+    let mut child = mk()
+        .args(["--output-format", "jsonl", "up", "--data-dir", data_dir.to_str().unwrap(), "--port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn imp up");
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                let _ = tx.send(v);
+            }
+        }
+    });
+    let ready = loop {
+        match rx.recv_timeout(Duration::from_secs(45)) {
+            Ok(v) if v["event"] == "triad_ready" => break v,
+            Ok(_) => continue,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("imp up failed: {e}; stderr={}", fs::read_to_string(&stderr_log).unwrap_or_default());
+            }
+        }
+    };
+    let sock_path = PathBuf::from(ready["supervise_sock"].as_str().unwrap());
+    let store_path = PathBuf::from(ready["store_path"].as_str().unwrap());
+    let slots_dir = data_dir.join("slots");
+
+    // `imp status --check --json` shows live triad, /readyz, zero drift, service, tailscale, devices, doctor.
+    let st_out = mk()
+        .args(["status", "--data-dir", data_dir.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success(), "stderr={}", String::from_utf8_lossy(&st_out.stderr));
+    let st_v: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_v["triad"]["running"], true);
+    assert_eq!(st_v["triad"]["ui_readyz"], true);
+    assert_eq!(st_v["triad"]["store_readyz"], true);
+    let va_procs = st_v["triad"]["processes"].as_array().expect("processes");
+    assert_eq!(va_procs.len(), 3);
+    let va_pids: Vec<u32> = va_procs.iter().map(|p| p["pid"].as_u64().unwrap() as u32).collect();
+    assert_eq!(st_v["slots"]["current_slot"], "slot-initial");
+    assert_eq!(st_v["slots"]["drifted"], false);
+    assert_eq!(st_v["slots"]["triad_slot_drift"], false);
+    assert_eq!(st_v["service"]["installed"], false);
+    assert_eq!(st_v["tailscale"]["installed"], false);
+    assert_eq!(st_v["paired_devices"]["active"], 0);
+    assert!(st_v["doctor"]["secret_store"].is_object());
+
+    // Build synthetic vB wrapper delegating to a separate backing copy of `imp`.
+    let cand_dir = tmp.path().join("cand");
+    fs::create_dir_all(&cand_dir).unwrap();
+    let backing = cand_dir.join("imp-vb-backing");
+    fs::copy(&src_imp, &backing).unwrap();
+    fs::set_permissions(&backing, fs::Permissions::from_mode(0o755)).unwrap();
+    let vb_bin = cand_dir.join("imp-vb");
+    let vb_script = format!(
+        "#!/bin/sh\nset -eu\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--version\" ]; then\n  echo 'imp 0.0.1+test-vb'\n  exit 0\nfi\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--build-info\" ]; then\n  echo '{{\"name\":\"imp\",\"version\":\"0.0.1+test-vb\",\"build_rev\":\"test-vb\"}}'\n  exit 0\nfi\nexport IMP_TEST_SLOT_MARKER=vb\nexec '{}' \"$@\"\n",
+        backing.display()
+    );
+    fs::write(&vb_bin, vb_script).unwrap();
+    fs::set_permissions(&vb_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // P1.2: upgrading/rolling back a non-default `--data-dir` sandbox must NOT clobber the
+    // ambient installed `~/.local/bin/imp` binary (even when invoked from `~/.local/bin/imp`).
+    let sandbox_dir = tmp.path().join("sb");
+    let sb_layout = layout_for_data_dir(&sandbox_dir);
+    create_slot_with_exe(&sb_layout, "slot-a");
+    create_slot_with_exe(&sb_layout, "slot-b");
+    atomic_symlink_replace(Path::new("slot-b"), &sb_layout.current_slot_link()).unwrap();
+    atomic_symlink_replace(Path::new("slot-a"), &sb_layout.lkg_slot_link()).unwrap();
+    let sb_rb = mk()
+        .args(["upgrade", "--rollback", "--data-dir", sandbox_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(sb_rb.status.success(), "sb rollback: {}", String::from_utf8_lossy(&sb_rb.stderr));
+    let sb_rb_v: Value = serde_json::from_slice(&sb_rb.stdout).unwrap();
+    assert_eq!(sb_rb_v["cli_sync"]["status"], "skipped_no_target");
+    assert!(
+        !fs::symlink_metadata(&installed_imp).unwrap().file_type().is_symlink(),
+        "non-default --data-dir must not replace ambient ~/.local/bin/imp"
+    );
+
+    // Bare unified `imp upgrade` (vA -> vB): zero cli_slot_mismatch, zero triad_slot_mismatch.
+    let upg_out = mk()
+        .args([
+            "upgrade",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--slot",
+            "slot-vb",
+            "--bin",
+            vb_bin.to_str().unwrap(),
+            "--soak-secs",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        upg_out.status.success(),
+        "upgrade failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&upg_out.stdout),
+        String::from_utf8_lossy(&upg_out.stderr)
+    );
+    let upg_v: Value = serde_json::from_slice(&upg_out.stdout).unwrap();
+    assert_eq!(upg_v["ok"], true);
+    assert_eq!(upg_v["canary_passed"], true);
+    assert_eq!(upg_v["active_slot"], "slot-vb");
+    assert_eq!(upg_v["cli_sync"]["status"], "synced");
+    assert_eq!(upg_v["cli_sync"]["symlinked"], true);
+    assert!(fs::symlink_metadata(&installed_imp).unwrap().file_type().is_symlink());
+    assert_eq!(
+        fs::canonicalize(&installed_imp).unwrap(),
+        fs::canonicalize(slots_dir.join("current/bin/imp")).unwrap()
+    );
+    let post_upg_ver = String::from_utf8(mk().arg("--version").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(post_upg_ver, "imp 0.0.1+test-vb");
+
+    let vb_status = send_supervise_request(&sock_path, &SuperviseRequest::Status).await.unwrap();
+    assert_eq!(vb_status.active_slot.as_deref(), Some("slot-vb"));
+    let vb_procs = vb_status.processes.expect("vb procs");
+    assert_eq!(vb_procs.len(), 3);
+    let vb_pids: Vec<u32> = vb_procs.iter().map(|p| p.pid.expect("vb pid")).collect();
+    for pid in &vb_pids {
+        assert!(!va_pids.contains(pid), "stale vA pid {pid} survived upgrade");
+        #[cfg(target_os = "linux")]
+        assert!(
+            proc_has_env_entry(*pid, b"IMP_TEST_SLOT_MARKER=vb"),
+            "triad pid {pid} missing vB marker"
+        );
+    }
+
+    // Unified `imp upgrade --rollback` (vB -> vA): reloads live triad AND keeps CLI on lkg!
+    let rb_out = mk()
+        .args([
+            "upgrade",
+            "--rollback",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--reason",
+            "test rollback",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rb_out.status.success(),
+        "rollback failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rb_out.stdout),
+        String::from_utf8_lossy(&rb_out.stderr)
+    );
+    let rb_v: Value = serde_json::from_slice(&rb_out.stdout).unwrap();
+    assert_eq!(rb_v["restored_slot"], "slot-initial");
+    assert_eq!(rb_v["quarantined_slot"], "slot-vb");
+    assert_eq!(rb_v["supervisor_live"], true);
+    assert_eq!(rb_v["supervisor_reloaded"], true);
+    assert_eq!(rb_v["supervisor_restart_required"], false);
+    assert_eq!(rb_v["active_slot"], "slot-initial");
+    assert_eq!(
+        fs::canonicalize(&installed_imp).unwrap(),
+        fs::canonicalize(slots_dir.join("slot-initial/bin/imp")).unwrap()
+    );
+    let post_rb_ver = String::from_utf8(mk().arg("--version").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(post_rb_ver, va_ver);
+
+    // P2.6: `imp up --service` invoked via symlinked `~/.local/bin/imp -> slots/current/bin/imp`
+    // records the stable symlink instead of baking the concrete `slots/slot-initial/bin/imp`.
+    let svc_dry = mk()
+        .args(["up", "--service", "--port", "7719", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(svc_dry.status.success(), "{}", String::from_utf8_lossy(&svc_dry.stderr));
+    let svc_dry_v: Value = serde_json::from_slice(&svc_dry.stdout).unwrap();
+    assert_eq!(svc_dry_v["imp_bin"].as_str(), Some(installed_imp.to_str().unwrap()));
+    assert!(!svc_dry_v["unit_content"].as_str().unwrap().contains("slot-initial"));
+
+    let rb_status = send_supervise_request(&sock_path, &SuperviseRequest::Status).await.unwrap();
+    assert_eq!(rb_status.active_slot.as_deref(), Some("slot-initial"));
+    assert_eq!(rb_status.ready, Some(true));
+    let rb_procs = rb_status.processes.expect("rb procs");
+    assert_eq!(rb_procs.len(), 3);
+    for proc_snap in &rb_procs {
+        let pid = proc_snap.pid.expect("rb pid");
+        assert!(!vb_pids.contains(&pid), "stale vB pid {pid} ({}) survived rollback", proc_snap.name);
+        #[cfg(target_os = "linux")]
+        assert!(
+            !proc_has_env_entry(pid, b"IMP_TEST_SLOT_MARKER=vb"),
+            "triad proc {} (pid {pid}) still running vB after rollback",
+            proc_snap.name
+        );
+    }
+
+    // `imp down --dry-run` leaves supervisor running.
+    let down_dry = mk()
+        .args(["down", "--data-dir", data_dir.to_str().unwrap(), "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(down_dry.status.success());
+    let down_dry_v: Value = serde_json::from_slice(&down_dry.stdout).unwrap();
+    assert_eq!(down_dry_v["status"], "would_stop");
+    assert_eq!(down_dry_v["supervisor_stopped"], false);
+    assert!(send_supervise_request(&sock_path, &SuperviseRequest::Status).await.unwrap().ok);
+
+    // `imp --agent down` stops supervisor + triad, frees port, preserves store.db (even before parent wait!).
+    let down_live = mk()
+        .args(["--agent", "down", "--data-dir", data_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        down_live.status.success(),
+        "down failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&down_live.stdout),
+        String::from_utf8_lossy(&down_live.stderr)
+    );
+    let down_live_s = String::from_utf8_lossy(&down_live.stdout);
+    assert_eq!(down_live_s.lines().count(), 1, "expected 1-line JSON: {down_live_s}");
+    assert!(!down_live_s.contains("\x1b["));
+    let down_live_v: Value = serde_json::from_slice(&down_live.stdout).unwrap();
+    assert_eq!(down_live_v["status"], "stopped");
+    assert_eq!(down_live_v["method"], "supervise_socket");
+    assert_eq!(down_live_v["supervisor_stopped"], true);
+    assert_eq!(down_live_v["port_released"], true);
+    assert!(!sock_path.exists(), "supervise.sock should be removed");
+    assert!(store_path.is_file() && fs::metadata(&store_path).unwrap().len() > 0);
+    let exit = child.wait().expect("wait supervisor");
+    assert!(exit.success(), "supervisor exit: {exit}");
+
+    // Second `imp down` is idempotent and keeps store.db intact.
+    let down_again = mk().args(["down", "--data-dir", data_dir.to_str().unwrap()]).output().unwrap();
+    assert!(down_again.status.success());
+    assert!(String::from_utf8_lossy(&down_again.stdout).contains("already stopped"));
+    assert!(store_path.is_file());
+}
+
+#[test]
+fn cli_status_flags_slot_drift_stays_read_only_and_supports_check_strict() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("h");
+    let xdg_cfg = tmp.path().join("c");
+    let xdg_state = tmp.path().join("s");
+    let data_dir = xdg_state.join("impromptu");
+    let empty_path = tmp.path().join("p");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(xdg_cfg.join("impromptu")).unwrap();
+    fs::create_dir_all(&empty_path).unwrap();
+
+    let layout = layout_for_data_dir(&data_dir);
+    create_slot_with_exe(&layout, "slot-stale");
+    atomic_symlink_replace(Path::new("slot-stale"), &layout.current_slot_link()).unwrap();
+    atomic_symlink_replace(Path::new("slot-stale"), &layout.lkg_slot_link()).unwrap();
+
+    let imp_bin = common::find_imp_binary();
+    let mk = || isolated_cli_cmd(&imp_bin, &home, &xdg_cfg, &xdg_state, &empty_path);
+
+    let out_json = mk()
+        .args(["--agent", "status", "--data-dir", data_dir.to_str().unwrap(), "--check"])
+        .output()
+        .unwrap();
+    assert!(out_json.status.success(), "stderr={}", String::from_utf8_lossy(&out_json.stderr));
+    let raw = String::from_utf8_lossy(&out_json.stdout);
+    assert_eq!(raw.lines().count(), 1, "expected 1-line JSON: {raw}");
+    let v: Value = serde_json::from_str(raw.trim()).unwrap();
+    assert_eq!(v["triad"]["running"], false);
+    assert_eq!(v["slots"]["current_slot"], "slot-stale");
+    assert_eq!(v["slots"]["drifted"], true);
+    assert!(v["slots"]["drift_reason"].as_str().is_some_and(|s| s.contains("differs")));
+    assert!(v["doctor"]["secret_store"].is_object());
+    assert!(
+        !xdg_cfg.join("impromptu/auth/devices.db").exists(),
+        "imp status must not create devices.db"
+    );
+
+    let out_text = mk()
+        .args(["status", "--data-dir", data_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_text.status.success());
+    let text = String::from_utf8_lossy(&out_text.stdout);
+    assert!(text.starts_with("Config:"), "got:\n{text}");
+    assert!(text.contains("DRIFT"), "expected DRIFT in:\n{text}");
 }

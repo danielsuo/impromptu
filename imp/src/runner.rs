@@ -501,7 +501,7 @@ pub async fn dispatch_engine_command(
             )
             .await
         }
-        EngineCommand::Serve { http, unix, bearer_token } => {
+        EngineCommand::Serve { command: None, http, unix, bearer_token } => {
             let mut nc = load_net_config(ctx);
             nc.http_listen = http.or(nc.http_listen);
             nc.unix_listen = unix.map(|u| u.display().to_string()).or(nc.unix_listen);

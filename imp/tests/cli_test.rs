@@ -157,7 +157,7 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
     ok("agent emit --stdio", |c| matches!(c, Emit { kind: None, stdio: true, .. }));
     ok("agent repl", |c| matches!(c, Repl));
     ok("agent serve --http 127.0.0.1:8 --unix /i.s --bearer-token k", |c| {
-        matches!(c, Serve { http: Some(_), unix: Some(_), bearer_token: Some(_) })
+        matches!(c, Serve { command: None, http: Some(_), unix: Some(_), bearer_token: Some(_) })
     });
     ok("agent store --listen /s.sock", |c| {
         matches!(
@@ -2567,7 +2567,8 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
     );
 
     // Missing subcommand reports a missing subcommand (not the `about` text) and points to `<sub> --help`.
-    for sub in ["pkg", "secret", "upgrade", "scope"] {
+    // (`upgrade` is intentionally excluded because bare `imp upgrade` is now a direct action.)
+    for sub in ["pkg", "secret", "scope"] {
         let missing_sub = isolated_style_imp_cmd(tmp.path())
             .args(["--agent", sub])
             .output()

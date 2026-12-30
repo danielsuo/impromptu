@@ -146,6 +146,8 @@ pub enum StateSubcommand {
     Migrate(Box<StateMigrateArgs>),
     /// Run a verified in-process PostgreSQL (`pg_dump`) or WAL-safe SQLite (`store.db.bak`) backup.
     Backup(Box<StateBackupArgs>),
+    /// Manage Store Scopes, epochs, tokens, and policy slices.
+    Scope(Box<crate::cli::ScopeArgs>),
 }
 
 /// CLI arguments for `imp state mirror` (`specs/cloud.md` §5.2).

@@ -1472,36 +1472,101 @@ pub(super) async fn apply_prepared_update_to_triad(
     }
 }
 
-/// Seeds `slots/current` from `resolve_active_imp_binary` if no `current` symlink exists yet,
-/// ensuring the very first update always has an LKG slot to roll back to (`INV-UPD-03`).
-pub fn ensure_initial_slot_seeded(layout: &SuperviseLayout) -> Result<String, String> {
-    if let Some(cur) = read_slot_symlink(&layout.current_slot_link())? {
-        return Ok(cur);
-    }
+/// Canonical initial slot identifier seeded on first `imp up` (`INV-UPD-03`).
+pub const INITIAL_SLOT_ID: &str = "slot-initial";
+
+fn write_initial_slot_from(
+    layout: &SuperviseLayout,
+    slot_dir: &Path,
+    exe: &Path,
+    version: Option<String>,
+) -> Result<(), String> {
     ensure_private_dir_strict(&layout.slots_dir)?;
-    let slot_id = "slot-initial".to_string();
-    let slot_dir = layout.slots_dir.join(&slot_id);
-    let exe = resolve_active_imp_binary(layout)?;
     let dest_bin = slot_dir.join("bin/imp");
-    copy_executable_0755(&exe, &dest_bin)?;
+    copy_executable_0755(exe, &dest_bin)?;
     let sha = sha256_file_hex(&dest_bin)?;
+    let _ = fs::remove_file(slot_dir.join(".failed"));
     write_slot_manifest(
-        &slot_dir,
+        slot_dir,
         &SlotManifest {
             schema_version: 1,
-            slot_id: slot_id.clone(),
-            version: None,
+            slot_id: INITIAL_SLOT_ID.to_string(),
+            version,
             git_sha: None,
             bin_sha256: sha.clone(),
             created_at_ms: now_epoch_ms(),
             files: BTreeMap::from([("bin/imp".to_string(), sha)]),
         },
-    )?;
-    atomic_symlink_replace(Path::new(&slot_id), &layout.current_slot_link())?;
-    if read_slot_symlink(&layout.lkg_slot_link())?.is_none() {
-        atomic_symlink_replace(Path::new(&slot_id), &layout.lkg_slot_link())?;
+    )
+}
+
+/// Seeds `slots/slot-initial` from `candidate_exe` when `slots/current` is absent, and refreshes
+/// `slots/slot-initial/bin/imp` atomically whenever `slots/current` still points to `slot-initial`
+/// and `candidate_exe` (outside `layout.slots_dir`) has different byte contents — preventing a
+/// stale `slot-initial` copy from shadowing manual `install.sh` or `cargo install` updates.
+pub fn ensure_initial_slot_seeded_from(
+    layout: &SuperviseLayout,
+    candidate_exe: &Path,
+) -> Result<String, String> {
+    ensure_initial_slot_seeded_inner(layout, candidate_exe, None)
+}
+
+fn ensure_initial_slot_seeded_inner(
+    layout: &SuperviseLayout,
+    candidate_exe: &Path,
+    version: Option<String>,
+) -> Result<String, String> {
+    if let Some(cur) = read_slot_symlink(&layout.current_slot_link())? {
+        if cur != INITIAL_SLOT_ID {
+            return Ok(cur);
+        }
+        let slot_dir = layout.slots_dir.join(INITIAL_SLOT_ID);
+        let dest_bin = slot_dir.join("bin/imp");
+        let canon_cand = fs::canonicalize(candidate_exe).ok();
+        let canon_dest = fs::canonicalize(&dest_bin).ok();
+        let cand_in_slots = super::slots::is_path_parent_inside_dir(candidate_exe, &layout.slots_dir)
+            || canon_cand
+                .as_deref()
+                .is_some_and(|p| super::slots::is_path_parent_inside_dir(p, &layout.slots_dir));
+        if !cand_in_slots && canon_cand.is_some() && canon_cand != canon_dest {
+            let matches_existing = dest_bin.is_file()
+                && super::slots::files_byte_equal(candidate_exe, &dest_bin).unwrap_or(false);
+            if !matches_existing {
+                write_initial_slot_from(layout, &slot_dir, candidate_exe, version)?;
+            }
+        }
+        if read_slot_symlink(&layout.lkg_slot_link())?.is_none() {
+            atomic_symlink_replace(Path::new(INITIAL_SLOT_ID), &layout.lkg_slot_link())?;
+        }
+        return Ok(cur);
     }
-    Ok(slot_id)
+    let slot_dir = layout.slots_dir.join(INITIAL_SLOT_ID);
+    write_initial_slot_from(layout, &slot_dir, candidate_exe, version)?;
+    atomic_symlink_replace(Path::new(INITIAL_SLOT_ID), &layout.current_slot_link())?;
+    if read_slot_symlink(&layout.lkg_slot_link())?.is_none() {
+        atomic_symlink_replace(Path::new(INITIAL_SLOT_ID), &layout.lkg_slot_link())?;
+    }
+    Ok(INITIAL_SLOT_ID.to_string())
+}
+
+/// Seeds `slots/current` from `resolve_active_imp_binary` if no `current` symlink exists yet,
+/// ensuring the very first update always has an LKG slot to roll back to (`INV-UPD-03`), and
+/// refreshes `slot-initial` when `slots/current -> slot-initial` and `current_exe()` changed.
+pub fn ensure_initial_slot_seeded(layout: &SuperviseLayout) -> Result<String, String> {
+    if let Some(cur) = read_slot_symlink(&layout.current_slot_link())? {
+        if cur != INITIAL_SLOT_ID {
+            return Ok(cur);
+        }
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed to locate running imp binary: {e}"))?;
+        return ensure_initial_slot_seeded_inner(
+            layout,
+            &exe,
+            Some(crate::build_version().to_string()),
+        );
+    }
+    let exe = resolve_active_imp_binary(layout)?;
+    ensure_initial_slot_seeded_inner(layout, &exe, Some(crate::build_version().to_string()))
 }
 
 /// Standalone end-to-end `U3` self-update runner (bootstraps zero-config if needed, seeds

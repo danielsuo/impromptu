@@ -90,10 +90,10 @@ pub use cli::{
     apply_subcommand_store, augment_non_ui_global_store, is_headless,
     parse_output_schema,
     AgentCli, AgentCliWith, EngineCommand, EngineOpts, InspectArgs, InspectCommand, OutputFormat,
-    PkgCommand, UiCommand,
+    PkgCommand, ServeSubcommand, ServeUiArgs, StatusArgs, UiCommand,
 };
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-pub use cli::UpArgs;
+pub use cli::{DownArgs, ServeStateArgs, UpArgs, UpgradeArgs};
 #[cfg(feature = "pkg-turn")]
 pub use event_router::EventRouter;
 #[cfg(feature = "pkg-services")]
@@ -674,18 +674,26 @@ impl Agent {
         let cli = self.cli.take().unwrap_or_else(AgentCli::parse);
         let bin = self.bin_name.as_deref().unwrap_or("imp");
         let cmd = cli.command.clone().unwrap_or_default();
+        let is_serve_subsystem = matches!(
+            cmd,
+            EngineCommand::Serve { command: Some(ref sub), .. }
+                if matches!(sub.as_ref(), ServeSubcommand::State(_) | ServeSubcommand::Agent(_))
+                    || matches!(sub.as_ref(), ServeSubcommand::Ui(ref u) if u.is_static_mode() || u.service)
+        );
         if !matches!(
             cmd,
             EngineCommand::State(_)
                 | EngineCommand::Store(_)
                 | EngineCommand::Scope(_)
                 | EngineCommand::Agent(_)
+                | EngineCommand::Down(_)
                 | EngineCommand::Pkg { .. }
                 | EngineCommand::Install(_)
                 | EngineCommand::Uninstall(_)
                 | EngineCommand::Init(_)
                 | EngineCommand::Status(_)
         ) && !matches!(cmd, EngineCommand::Ui(ref a) if a.is_static_mode())
+            && !is_serve_subsystem
         {
             register_oss_builtins();
         }
@@ -721,6 +729,20 @@ impl Agent {
                 ui_preset.as_deref(),
             )
             .await;
+        }
+        if let EngineCommand::Serve { command: Some(ref sub), .. } = cmd {
+            if let ServeSubcommand::Ui(ref u) = **sub {
+                let ui_args = u.to_ui_cli_args()?;
+                return widgets::run_subcommand(
+                    cli.opts.store.as_deref(),
+                    cfg,
+                    has_br,
+                    ui_args,
+                    cli.opts.output_format,
+                    ui_preset.as_deref(),
+                )
+                .await;
+            }
         }
         #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models")))]
         {
@@ -1031,7 +1053,14 @@ pub async fn execute_engine_command(
             .await;
         }
         EngineCommand::Status(args) => {
-            return cli::pkg::run_status_command(&args, opts.cfg_path, opts.output_format);
+            return cli::lifecycle::run_unified_status_command(
+                &args,
+                opts.cfg_path,
+                None,
+                opts.output_format,
+                None,
+            )
+            .await;
         }
         _ => {}
     }

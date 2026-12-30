@@ -2303,3 +2303,477 @@ fn bare_imp_setup_non_interactive_guards_loopback_dry_run_and_lan_opt_in() {
     let tok = doc["ui"]["auth_token"].as_str().expect("generated auth_token");
     assert!(!String::from_utf8_lossy(&lan.stdout).contains(tok), "stdout must not leak auth_token");
 }
+
+#[test]
+fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() {
+    use clap::CommandFactory;
+    use impromptu::cli::setup::{
+        setup_service_for_role, setup_service_stop_for_role, ServiceRole,
+    };
+    use impromptu::{is_headless, DownArgs, OutputFormat};
+
+    // Full clap graph sanity check (no `--version` or `serve ui --store` collisions).
+    AgentCli::command().debug_assert();
+    assert!(is_headless(&EngineCommand::Down(DownArgs::default()), OutputFormat::Text));
+    assert!(is_headless(&EngineCommand::Upgrade(Box::default()), OutputFormat::Text));
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("cfg");
+    let xdg_state = tmp.path().join("state");
+    let stub_bin = tmp.path().join("stubs");
+    let sys_log = tmp.path().join("systemctl.log");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_cfg).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    fs::create_dir_all(&stub_bin).unwrap();
+
+    write_exec(
+        &stub_bin.join("systemctl"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$2\" = \"is-active\" ]; then echo active; exit 0; fi\nexit 0\n",
+            sys_log.display()
+        ),
+    );
+    write_exec(
+        &stub_bin.join("launchctl"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n",
+            sys_log.display()
+        ),
+    );
+
+    let imp_bin = common::find_imp_binary();
+    let mk = || {
+        let mut cmd = Command::new(&imp_bin);
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("PATH", &stub_bin)
+            .env("NO_COLOR", "1")
+            .env_remove("IMP_CONFIG_PATH")
+            .env_remove("IMP_STORE_PATH")
+            .env_remove("IMP_AGENT")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS");
+        cmd
+    };
+
+    // `imp serve state {seed,mirror,migrate,backup,scope}` all resolve, and `scope create` runs.
+    for sub in ["seed", "mirror", "migrate", "backup", "scope"] {
+        let out = mk().args(["serve", "state", sub, "--help"]).output().unwrap();
+        assert!(out.status.success(), "serve state {sub} --help failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let scope_db = tmp.path().join("scope.db");
+    let sc = mk()
+        .args(["--agent", "--store", scope_db.to_str().unwrap(), "serve", "state", "scope", "create", "demo"])
+        .output()
+        .unwrap();
+    assert!(sc.status.success(), "serve state scope create failed: {}", String::from_utf8_lossy(&sc.stderr));
+
+    // `imp serve {state,ui,agent} --service --dry-run --json`
+    let st_dry = mk()
+        .args(["serve", "state", "--http", "127.0.0.1:7710", "--service", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_dry.status.success(), "{}", String::from_utf8_lossy(&st_dry.stderr));
+    let st_v: Value = serde_json::from_slice(&st_dry.stdout).unwrap();
+    assert_eq!(st_v["dry_run"], true);
+    assert!(st_v["service_name"].as_str().unwrap().contains("state"));
+    assert!(st_v["unit_content"].as_str().unwrap().contains("127.0.0.1:7710"));
+    assert!(!Path::new(st_v["unit_path"].as_str().unwrap()).exists());
+
+    let ui_emb = mk()
+        .args(["serve", "ui", "--store", scope_db.to_str().unwrap(), "--port", "7711", "--service", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(ui_emb.status.success(), "{}", String::from_utf8_lossy(&ui_emb.stderr));
+    let ui_emb_v: Value = serde_json::from_slice(&ui_emb.stdout).unwrap();
+    assert!(ui_emb_v["service_name"].as_str().unwrap().contains("ui"));
+    assert!(ui_emb_v["unit_content"].as_str().unwrap().contains("7711"));
+
+    let ui_static = mk()
+        .args([
+            "serve",
+            "ui",
+            "--listen",
+            "127.0.0.1:7712",
+            "--endpoint",
+            "primary=http://127.0.0.1:7710",
+            "--service",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ui_static.status.success(), "{}", String::from_utf8_lossy(&ui_static.stderr));
+    let ui_static_v: Value = serde_json::from_slice(&ui_static.stdout).unwrap();
+    assert!(ui_static_v["unit_content"].as_str().unwrap().contains("--endpoint"));
+    assert!(ui_static_v["unit_content"].as_str().unwrap().contains("primary=http://127.0.0.1:7710"));
+
+    // Reject mixing `--store <PATH>` + `--endpoint <ID=URL>` and raw `--auth-token` in service unit.
+    let ui_mix = mk()
+        .args(["serve", "ui", "--store", scope_db.to_str().unwrap(), "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!ui_mix.status.success());
+    let ui_tok = mk()
+        .args(["serve", "ui", "--port", "7711", "--auth-token", "raw-secret", "--service", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!ui_tok.status.success());
+
+    let ag_dry = mk()
+        .args(["serve", "agent", "--store-url", "http://127.0.0.1:7710", "--name", "lead", "--service", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(ag_dry.status.success(), "{}", String::from_utf8_lossy(&ag_dry.stderr));
+    let ag_v: Value = serde_json::from_slice(&ag_dry.stdout).unwrap();
+    assert!(ag_v["service_name"].as_str().unwrap().contains("agent"));
+    assert!(ag_v["unit_content"].as_str().unwrap().contains("http://127.0.0.1:7710"));
+    assert!(!mk().args(["serve", "agent", "--store-url", "http://127.0.0.1:7710", "--once", "--service", "--dry-run"]).output().unwrap().status.success());
+
+    // `imp up` flags: `--service`, `--setup --non-interactive`, `--pair`, `--tailscale` parse, `--port 0` rejected.
+    let up_svc_dry = mk()
+        .args(["up", "--service", "--port", "7713", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(up_svc_dry.status.success(), "{}", String::from_utf8_lossy(&up_svc_dry.stderr));
+    let up_pair_dry = mk().args(["up", "--pair", "--dry-run", "--json"]).output().unwrap();
+    assert!(up_pair_dry.status.success(), "{}", String::from_utf8_lossy(&up_pair_dry.stderr));
+    let up_setup_dry = mk()
+        .args(["up", "--setup", "--non-interactive", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(up_setup_dry.status.success(), "{}", String::from_utf8_lossy(&up_setup_dry.stderr));
+    assert!(!mk().args(["up", "--service", "--port", "0", "--dry-run"]).output().unwrap().status.success());
+    assert!(AgentCli::try_parse_from(["imp", "up", "--service", "--tailscale", "--https-port", "8443", "--pair", "--non-interactive"]).is_ok());
+
+    // Install triad + standalone state service via stubbed service manager, plus user data files.
+    let up_inst = mk().args(["up", "--service", "--port", "7713", "--json"]).output().unwrap();
+    assert!(up_inst.status.success(), "{}", String::from_utf8_lossy(&up_inst.stderr));
+    let triad_unit = PathBuf::from(serde_json::from_slice::<Value>(&up_inst.stdout).unwrap()["unit_path"].as_str().unwrap());
+    let st_inst = mk()
+        .args(["serve", "state", "--http", "127.0.0.1:7710", "--service", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_inst.status.success(), "{}", String::from_utf8_lossy(&st_inst.stderr));
+    let state_unit = PathBuf::from(serde_json::from_slice::<Value>(&st_inst.stdout).unwrap()["unit_path"].as_str().unwrap());
+    let store_db = xdg_state.join("impromptu/store.db");
+    let cfg_toml = xdg_cfg.join("impromptu/config.toml");
+    let dev_db = xdg_cfg.join("impromptu/auth/devices.db");
+    fs::create_dir_all(dev_db.parent().unwrap()).unwrap();
+    fs::write(&store_db, b"keep-store").unwrap();
+    fs::write(&dev_db, b"keep-devices").unwrap();
+
+    // `imp down --data-dir <unrelated>` must NOT stop units belonging to another WorkingDirectory.
+    let other_dir = tmp.path().join("other-state");
+    let down_other = mk()
+        .args(["down", "--data-dir", other_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(down_other.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&down_other.stdout).unwrap()["already_stopped"], true);
+
+    // `imp down` stops both installed active services WITHOUT uninstalling them.
+    let _ = fs::remove_file(&sys_log);
+    let down_stop = mk().args(["down", "--json"]).output().unwrap();
+    assert!(down_stop.status.success(), "{}", String::from_utf8_lossy(&down_stop.stderr));
+    let down_stop_v: Value = serde_json::from_slice(&down_stop.stdout).unwrap();
+    assert_eq!(down_stop_v["status"], "stopped");
+    assert_eq!(down_stop_v["method"], "service");
+    assert_eq!(down_stop_v["services_stopped"].as_array().unwrap().len(), 2);
+    assert!(triad_unit.is_file() && state_unit.is_file(), "units must remain installed without --uninstall-service");
+    let log_s = fs::read_to_string(&sys_log).unwrap();
+    assert!(log_s.contains("stop impromptu.service") || log_s.contains("bootout"), "log={log_s}");
+
+    // `imp down --uninstall-service` removes both units and preserves all user data.
+    let down_un = mk().args(["down", "--uninstall-service", "--json"]).output().unwrap();
+    assert!(down_un.status.success(), "{}", String::from_utf8_lossy(&down_un.stderr));
+    assert!(!triad_unit.exists() && !state_unit.exists());
+    assert_eq!(fs::read(&store_db).unwrap(), b"keep-store");
+    assert_eq!(fs::read(&dev_db).unwrap(), b"keep-devices");
+    assert!(cfg_toml.is_file());
+
+    // macOS `launchctl bootout` parity via `SetupEnv`.
+    let mac_tmp = TempDir::new().unwrap();
+    let mac_bin = mac_tmp.path().join("bin");
+    let mac_log = mac_tmp.path().join("launchctl.log");
+    let mac_env = test_env(&mac_tmp, ServicePlatform::MacOs, &mac_bin);
+    write_exec(
+        &mac_bin.join("launchctl"),
+        &format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n", mac_log.display()),
+    );
+    let mac_imp = fake_imp(&mac_tmp);
+    let mac_rep = setup_service_for_role(
+        &mac_env,
+        ServiceRole::Agent,
+        &ServiceOpts { imp_bin: Some(mac_imp), ..Default::default() },
+        &["serve".into(), "agent".into(), "--store-url".into(), "http://127.0.0.1:7710".into()],
+        "http://127.0.0.1:7710".into(),
+    )
+    .unwrap();
+    assert_eq!(mac_rep.service_name, "dev.impromptu.agent");
+    let stop_rep = setup_service_stop_for_role(&mac_env, ServiceRole::Agent, false).unwrap();
+    assert!(stop_rep.stopped);
+    assert!(mac_rep.unit_path.is_file());
+    assert!(stop_rep.commands[0].starts_with("launchctl bootout gui/501 "));
+}
+
+#[test]
+fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("cfg");
+    let xdg_state = tmp.path().join("state");
+    let stub_bin = tmp.path().join("stubs");
+    let rel_cwd = tmp.path().join("my-cfg");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(xdg_cfg.join("impromptu")).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    fs::create_dir_all(&stub_bin).unwrap();
+    fs::create_dir_all(rel_cwd.join("ui-dist")).unwrap();
+    fs::write(rel_cwd.join("db.url"), "postgres://localhost/app\n").unwrap();
+    fs::write(rel_cwd.join("auth.toml"), "").unwrap();
+    fs::write(rel_cwd.join("ui.toml"), "listen = \"127.0.0.1:7712\"\n").unwrap();
+    fs::write(rel_cwd.join("store.url"), "http://127.0.0.1:7710\n").unwrap();
+    fs::write(rel_cwd.join("store.pw"), "pw\n").unwrap();
+    fs::write(rel_cwd.join("stores.toml"), "").unwrap();
+
+    let imp_bin = common::find_imp_binary();
+    let mk = || {
+        let mut cmd = Command::new(&imp_bin);
+        cmd.current_dir(&rel_cwd)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("PATH", &stub_bin)
+            .env("NO_COLOR", "1")
+            .env_remove("IMP_CONFIG_PATH")
+            .env_remove("IMP_STORE_PATH")
+            .env_remove("IMP_AGENT");
+        cmd
+    };
+
+    // P1.1: reject raw secrets in argv across state/ui/agent --service without echoing them.
+    let secret_cases: &[(&[&str], &[&str])] = &[
+        (
+            &[
+                "serve", "state", "--http", "127.0.0.1:7710",
+                "--database-url", "postgres://u:s3cr3t@db/app",
+                "--auth-token-env", "sk-raw-secret",
+                "--service", "--dry-run", "--json",
+            ],
+            &["s3cr3t", "sk-raw-secret"],
+        ),
+        (
+            &[
+                "serve", "state", "--http", "127.0.0.1:7710",
+                "--auth-token-env", "sk-raw-secret",
+                "--service", "--dry-run", "--json",
+            ],
+            &["sk-raw-secret"],
+        ),
+        (
+            &[
+                "serve", "state", "--http", "127.0.0.1:7710",
+                "--store", "postgres://u:s3cr3t@db/app",
+                "--service", "--dry-run", "--json",
+            ],
+            &["s3cr3t"],
+        ),
+        (
+            &[
+                "serve", "ui", "--port", "7711",
+                "--store", "postgres://u:s3cr3t@db/app",
+                "--service", "--dry-run", "--json",
+            ],
+            &["s3cr3t"],
+        ),
+        (
+            &[
+                "serve", "ui", "--listen", "127.0.0.1:7712",
+                "--endpoint", "p=https://u:s3cr3t@h",
+                "--service", "--dry-run", "--json",
+            ],
+            &["s3cr3t"],
+        ),
+        (
+            &[
+                "serve", "ui", "--listen", "127.0.0.1:7712",
+                "--endpoint", "https://u:s3cr3t@h",
+                "--service", "--dry-run", "--json",
+            ],
+            &["s3cr3t"],
+        ),
+        (
+            &[
+                "serve", "agent",
+                "--store-url", "postgres://u:s3cr3t@db/app",
+                "--store-token-env", "sk-raw-secret",
+                "--service", "--dry-run", "--json",
+            ],
+            &["s3cr3t", "sk-raw-secret"],
+        ),
+        (
+            &[
+                "serve", "agent",
+                "--store-url", "http://127.0.0.1:7710",
+                "--store-token-env", "sk-raw-secret",
+                "--service", "--dry-run", "--json",
+            ],
+            &["sk-raw-secret"],
+        ),
+        (
+            &[
+                "serve", "agent",
+                "--store-url", "http://127.0.0.1:7710",
+                "--secondary-store", "s=https://u:s3cr3t@h",
+                "--service", "--dry-run", "--json",
+            ],
+            &["s3cr3t"],
+        ),
+        (
+            &[
+                "serve", "agent",
+                "--store-url", "http://127.0.0.1:7710",
+                "--secondary-store", "s=http://127.0.0.1:7711",
+                "--secondary-token-env", "s=sk-raw-secret",
+                "--service", "--dry-run", "--json",
+            ],
+            &["sk-raw-secret"],
+        ),
+    ];
+    for (args, needles) in secret_cases {
+        let out = mk().args(*args).output().unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "expected failure for {args:?}; got: {combined}");
+        for needle in *needles {
+            assert!(!combined.contains(needle), "leaked {needle} for {args:?}: {combined}");
+        }
+    }
+
+    // P1.1 + P2.5: reject conflicting / invalid flag combos before rendering units.
+    let invalid_cases: &[&[&str]] = &[
+        &["serve", "state", "--http", "127.0.0.1:7710", "--listen", "./s.sock", "--service", "--dry-run"],
+        &["serve", "state", "--http", "127.0.0.1:7710", "--database-url", "postgres://localhost/app", "--database-url-file", "./db.url", "--service", "--dry-run"],
+        &["serve", "state", "--http", "127.0.0.1:7710", "--auth-token-env", "IMP_TOK", "--auth-config", "./auth.toml", "--service", "--dry-run"],
+        &["serve", "state", "--listen", "./s.sock", "--auth-token-env", "IMP_TOK", "--service", "--dry-run"],
+        &["--store", "/tmp/a.db", "serve", "ui", "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"],
+        &["serve", "agent", "--store-url", "http://127.0.0.1:7710", "--secondary-token-env", "missing=IMP_TOK", "--service", "--dry-run"],
+        &["up", "--service", "--data-dir", "/tmp/other-state", "--dry-run"],
+    ];
+    for args in invalid_cases {
+        let out = mk().args(*args).output().unwrap();
+        assert!(!out.status.success(), "expected failure for {args:?}");
+    }
+
+    // P1.3: `imp serve state --service` omits `--store` when not explicitly passed (preserving
+    // `[store] backend = "postgres"` and `--database-url*`), and includes it when explicitly set.
+    let cfg_path = xdg_cfg.join("impromptu/config.toml");
+    fs::write(&cfg_path, "[store]\nbackend = \"postgres\"\n").unwrap();
+    let st_pg = mk()
+        .args(["serve", "state", "--http", "127.0.0.1:7710", "--service", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_pg.status.success(), "{}", String::from_utf8_lossy(&st_pg.stderr));
+    let st_pg_unit = serde_json::from_slice::<Value>(&st_pg.stdout).unwrap()["unit_content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!st_pg_unit.contains("--store"), "unexpected --store override:\n{st_pg_unit}");
+
+    let st_explicit = mk()
+        .args(["serve", "state", "--http", "127.0.0.1:7710", "--store", "./custom.db", "--service", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_explicit.status.success(), "{}", String::from_utf8_lossy(&st_explicit.stderr));
+    let st_exp_unit = serde_json::from_slice::<Value>(&st_explicit.stdout).unwrap()["unit_content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let canon_cwd = fs::canonicalize(&rel_cwd).unwrap();
+    assert!(st_exp_unit.contains(&canon_cwd.join("custom.db").display().to_string()), "{st_exp_unit}");
+
+    // P1.4: relative paths across all 3 `imp serve <role> --service` commands are absolutized.
+    let st_rel = mk()
+        .args([
+            "serve", "state", "--http", "127.0.0.1:7710",
+            "--database-url-file", "./db.url",
+            "--auth-config", "./auth.toml",
+            "--service", "--dry-run", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(st_rel.status.success(), "{}", String::from_utf8_lossy(&st_rel.stderr));
+    let st_rel_unit = serde_json::from_slice::<Value>(&st_rel.stdout).unwrap()["unit_content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!st_rel_unit.contains("--store"), "{st_rel_unit}");
+    assert!(st_rel_unit.contains(&canon_cwd.join("db.url").display().to_string()), "{st_rel_unit}");
+    assert!(st_rel_unit.contains(&canon_cwd.join("auth.toml").display().to_string()), "{st_rel_unit}");
+    assert!(!st_rel_unit.contains("./db.url") && !st_rel_unit.contains("./auth.toml"));
+
+    let st_sock = mk()
+        .args(["serve", "state", "--listen", "./state.sock", "--service", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_sock.status.success(), "{}", String::from_utf8_lossy(&st_sock.stderr));
+    let st_sock_unit = serde_json::from_slice::<Value>(&st_sock.stdout).unwrap()["unit_content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(st_sock_unit.contains(&canon_cwd.join("state.sock").display().to_string()), "{st_sock_unit}");
+
+    let ui_rel = mk()
+        .args([
+            "serve", "ui", "--listen", "127.0.0.1:7712",
+            "--endpoint", "p=http://127.0.0.1:7710",
+            "--ui-dir", "./ui-dist",
+            "--ui-config", "./ui.toml",
+            "--service", "--dry-run", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ui_rel.status.success(), "{}", String::from_utf8_lossy(&ui_rel.stderr));
+    let ui_rel_unit = serde_json::from_slice::<Value>(&ui_rel.stdout).unwrap()["unit_content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ui_rel_unit.contains(&canon_cwd.join("ui-dist").display().to_string()), "{ui_rel_unit}");
+    assert!(ui_rel_unit.contains(&canon_cwd.join("ui.toml").display().to_string()), "{ui_rel_unit}");
+
+    let ag_rel = mk()
+        .args([
+            "serve", "agent",
+            "--store-url-file", "./store.url",
+            "--store-password-file", "./store.pw",
+            "--store-token-env", "IMP_AGENT_TOKEN",
+            "--service", "--dry-run", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ag_rel.status.success(), "{}", String::from_utf8_lossy(&ag_rel.stderr));
+    let ag_rel_unit = serde_json::from_slice::<Value>(&ag_rel.stdout).unwrap()["unit_content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ag_rel_unit.contains(&canon_cwd.join("store.url").display().to_string()), "{ag_rel_unit}");
+    assert!(ag_rel_unit.contains(&canon_cwd.join("store.pw").display().to_string()), "{ag_rel_unit}");
+
+    let ag_cfg = mk()
+        .args(["serve", "agent", "--stores-config", "./stores.toml", "--service", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(ag_cfg.status.success(), "{}", String::from_utf8_lossy(&ag_cfg.stderr));
+    let ag_cfg_unit = serde_json::from_slice::<Value>(&ag_cfg.stdout).unwrap()["unit_content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ag_cfg_unit.contains(&canon_cwd.join("stores.toml").display().to_string()), "{ag_cfg_unit}");
+}

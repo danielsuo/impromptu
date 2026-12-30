@@ -609,7 +609,7 @@ impl StoreBackendRegistry {
     }
 }
 
-fn validate_store_cli_flags(opts: &StoreServerCliOpts<'_>) -> Result<(), String> {
+pub(crate) fn validate_store_cli_flags(opts: &StoreServerCliOpts<'_>) -> Result<(), String> {
     // Reject embedded passwords in argv before any other flag or backend error.
     if let Some(raw_url) = opts.database_url {
         validate_argv_url_no_password("--database-url", raw_url, DB_URL_ENV_HINT)?;
@@ -1982,6 +1982,27 @@ pub async fn try_run_store_cli_from_env() -> Option<Result<(), String>> {
             if let Some(ref sub) = args.command {
                 return Some(
                     crate::state_migrate::run_state_subcommand(sub, args, &cli.opts).await,
+                );
+            }
+            if args.http.is_none() {
+                crate::builtins::register_self_store_daemon();
+            }
+            Some(run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
+        }
+        EngineCommand::Serve { command: Some(sub), .. } => {
+            let crate::cli::ServeSubcommand::State(serve_args) = sub.as_ref() else {
+                return None;
+            };
+            if serve_args.service {
+                return None;
+            }
+            if cli.resume.is_some() && cli.opts.fork.is_some() {
+                return Some(Err("--resume and --fork are mutually exclusive".into()));
+            }
+            let args = &serve_args.state;
+            if let Some(ref st_sub) = args.command {
+                return Some(
+                    crate::state_migrate::run_state_subcommand(st_sub, args, &cli.opts).await,
                 );
             }
             if args.http.is_none() {

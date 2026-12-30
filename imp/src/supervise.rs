@@ -59,7 +59,7 @@ pub struct UpArgs {
     #[arg(long)]
     pub supervised: bool,
     /// Detach into the background once the triad reaches `/readyz == 200`.
-    #[arg(long, conflicts_with = "supervised")]
+    #[arg(short = 'd', long, conflicts_with = "supervised")]
     pub detach: bool,
     /// Local loopback TCP port for `imp ui` (defaults to [ui].port or 7700; 0 picks an ephemeral port).
     #[arg(long, value_name = "PORT")]
@@ -67,6 +67,30 @@ pub struct UpArgs {
     /// Override supervisor state/data directory (defaults to `$XDG_STATE_HOME/impromptu`).
     #[arg(long = "data-dir", value_name = "PATH")]
     pub data_dir: Option<PathBuf>,
+    /// Install/update and start the OS user background service (`systemd`/`launchd`).
+    #[arg(long, conflicts_with_all = ["supervised", "detach"])]
+    pub service: bool,
+    /// Expose loopback `imp ui` over private Tailscale HTTPS (`tailscale serve`).
+    #[arg(long)]
+    pub tailscale: bool,
+    /// Tailscale Serve HTTPS port used with `--tailscale` (defaults to 443).
+    #[arg(long = "https-port", value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub https_port: Option<u16>,
+    /// Mint and display a device pairing QR/short code once ready.
+    #[arg(long)]
+    pub pair: bool,
+    /// Run the guided first-run setup wizard.
+    #[arg(long, conflicts_with = "supervised")]
+    pub setup: bool,
+    /// Skip interactive prompts (and do not wait for pairing redemption).
+    #[arg(long = "non-interactive")]
+    pub non_interactive: bool,
+    /// Print planned actions without starting processes or modifying the host.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Resolved filesystem layout for `imp up`, zero-config bootstrap, slots, and WAL.
@@ -622,6 +646,9 @@ pub enum SuperviseRequest {
     Ps,
     Shutdown,
     ReloadReady,
+    /// Gracefully stop and restart all triad children (`state`, `ui`, `agent`) from the current
+    /// `slots/current/bin/imp` (used after `imp upgrade --rollback` and in-place slot refreshes).
+    Reload,
     ApplyUpdate {
         #[serde(default)]
         slot_id: Option<String>,
@@ -682,6 +709,8 @@ pub struct SuperviseResponse {
     pub shutting_down: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processes: Option<Vec<ManagedProcSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_outcome: Option<SelfUpdateOutcome>,
 }
@@ -774,11 +803,18 @@ pub async fn bind_supervise_socket(sock_path: &Path) -> Result<(UnixListener, u3
     Ok((listener, expected_uid))
 }
 
-type UpdateDispatchTx = tokio::sync::mpsc::UnboundedSender<(
-    PreparedSelfUpdate,
-    SelfUpdateOpts,
-    tokio::sync::oneshot::Sender<SuperviseResponse>,
-)>;
+enum SupervisorControlMsg {
+    ApplyUpdate {
+        prepared: Box<PreparedSelfUpdate>,
+        opts: Box<SelfUpdateOpts>,
+        reply: tokio::sync::oneshot::Sender<SuperviseResponse>,
+    },
+    Reload {
+        reply: tokio::sync::oneshot::Sender<SuperviseResponse>,
+    },
+}
+
+type UpdateDispatchTx = tokio::sync::mpsc::UnboundedSender<SupervisorControlMsg>;
 
 async fn handle_supervise_conn(
     mut stream: UnixStream,
@@ -869,6 +905,22 @@ async fn handle_supervise_conn(
                     ..Default::default()
                 }
             }
+            Ok(SuperviseRequest::Reload) => {
+                if let Some((_, _, tx)) = update_ctx {
+                    let (rtx, rrx) = tokio::sync::oneshot::channel();
+                    if tx.send(SupervisorControlMsg::Reload { reply: rtx }).is_err() {
+                        SuperviseResponse::err("supervisor loop is shutting down")
+                    } else {
+                        match tokio::time::timeout(Duration::from_secs(120), rrx).await {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(_)) => SuperviseResponse::err("supervisor dropped reload reply"),
+                            Err(_) => SuperviseResponse::err("supervisor reload timed out"),
+                        }
+                    }
+                } else {
+                    SuperviseResponse::err("live updates are disabled on this supervisor socket")
+                }
+            }
             Ok(SuperviseRequest::ApplyUpdate {
                 slot_id,
                 staging_dir,
@@ -915,11 +967,18 @@ async fn handle_supervise_conn(
                                 Err(e) => SuperviseResponse::err(e),
                                 Ok(prepared) => {
                                     let (rtx, rrx) = tokio::sync::oneshot::channel();
-                                    if let Err(tokio::sync::mpsc::error::SendError((
-                                        dropped_prepared,
-                                        dropped_opts,
-                                        _,
-                                    ))) = tx.send((prepared, opts, rtx))
+                                    let msg = SupervisorControlMsg::ApplyUpdate {
+                                        prepared: Box::new(prepared),
+                                        opts: Box::new(opts),
+                                        reply: rtx,
+                                    };
+                                    if let Err(tokio::sync::mpsc::error::SendError(
+                                        SupervisorControlMsg::ApplyUpdate {
+                                            prepared: dropped_prepared,
+                                            opts: dropped_opts,
+                                            ..
+                                        },
+                                    )) = tx.send(msg)
                                     {
                                         cleanup_staging_slot_dir(&dropped_prepared.staged.staging_dir);
                                         let _ = dropped_prepared
@@ -1066,8 +1125,9 @@ impl SuperviseRunner {
         })
     }
 
-    fn run_detached_parent(&self) -> Result<(), String> {
+    pub(crate) fn spawn_detached_until_ready(&self) -> Result<Value, String> {
         ensure_private_dir_strict(&self.layout.logs_dir)?;
+        let _ = ensure_initial_slot_seeded(&self.layout);
         let exe = resolve_active_imp_binary(&self.layout)?;
         let sup_log = open_log_file_0600(&self.layout.logs_dir.join("supervisor.log"))?;
 
@@ -1134,6 +1194,11 @@ impl SuperviseRunner {
         };
         group.disarm();
         spinner.finish_clear();
+        Ok(ready)
+    }
+
+    fn run_detached_parent(&self) -> Result<(), String> {
+        let ready = self.spawn_detached_until_ready()?;
 
         match self.output_format {
             OutputFormat::Json | OutputFormat::Jsonl => {
@@ -1209,7 +1274,13 @@ impl SuperviseRunner {
         status_state: &Arc<Mutex<SupervisorStatusState>>,
     ) -> Result<(String, String), String> {
         let (mut state_proc, store_url) = spawn_state_process(imp_bin, &self.layout, 0)?;
-        wait_for_readyz(&format!("{store_url}/readyz"), STATE_READYZ_TIMEOUT, None, None).await?;
+        if let Err(e) =
+            wait_for_readyz(&format!("{store_url}/readyz"), STATE_READYZ_TIMEOUT, None, None).await
+        {
+            triad.state = Some(state_proc);
+            triad.stop_all_reverse();
+            return Err(e);
+        }
         state_proc.ready = true;
         triad.state = Some(state_proc);
 
@@ -1267,11 +1338,7 @@ impl SuperviseRunner {
         boot: &BootstrappedSecrets,
         status_state: &Arc<Mutex<SupervisorStatusState>>,
         shutdown_notify: &Arc<Notify>,
-        mut update_rx: tokio::sync::mpsc::UnboundedReceiver<(
-            PreparedSelfUpdate,
-            SelfUpdateOpts,
-            tokio::sync::oneshot::Sender<SuperviseResponse>,
-        )>,
+        mut update_rx: tokio::sync::mpsc::UnboundedReceiver<SupervisorControlMsg>,
     ) -> Result<(), String> {
         let mut triad = TriadChildren::new();
         let spinner = crate::cli::style::Spinner::start_if(
@@ -1336,48 +1403,99 @@ impl SuperviseRunner {
                     break;
                 }
                 () = shutdown_notify.notified() => break,
-                Some((prepared, opts, reply_tx)) = update_rx.recv() => {
-                    let mut live_store = Some(store_url.clone());
-                    let resp = match apply_prepared_update_to_triad(
-                        &self.layout,
-                        prepared,
-                        TriadUpdateCtx {
-                            triad: &mut triad,
-                            boot,
-                            status_state,
-                            live_store_url: &mut live_store,
-                        },
-                        &opts,
-                        None,
-                    ).await {
-                        Ok(outcome) => {
-                            if let Some(u) = live_store {
-                                store_url = u;
+                Some(ctrl_msg) = update_rx.recv() => match ctrl_msg {
+                    SupervisorControlMsg::ApplyUpdate { prepared, opts, reply: reply_tx } => {
+                        let canary_passed = prepared.staged.canary_passed;
+                        let mut live_store = Some(store_url.clone());
+                        let resp = match apply_prepared_update_to_triad(
+                            &self.layout,
+                            *prepared,
+                            TriadUpdateCtx {
+                                triad: &mut triad,
+                                boot,
+                                status_state,
+                                live_store_url: &mut live_store,
+                            },
+                            &opts,
+                            None,
+                        ).await {
+                            Ok(outcome) => {
+                                if let Some(u) = live_store {
+                                    store_url = u;
+                                }
+                                if let Ok(next_bin) = resolve_active_imp_binary(&self.layout) {
+                                    imp_bin = next_bin;
+                                }
+                                state_restarts.clear();
+                                ui_restarts.clear();
+                                agent_restarts.clear();
+                                let st = lock_or_recover(status_state);
+                                SuperviseResponse {
+                                    ok: matches!(outcome, SelfUpdateOutcome::Applied { .. }),
+                                    op: Some("apply_update".into()),
+                                    phase: Some(st.phase.clone()),
+                                    supervisor_pid: Some(std::process::id()),
+                                    ui_url: st.ui_url.clone(),
+                                    store_url: st.store_url.clone(),
+                                    active_slot: st.active_slot.clone(),
+                                    ready: Some(st.is_ready()),
+                                    canary_passed: Some(canary_passed),
+                                    update_outcome: Some(outcome),
+                                    ..Default::default()
+                                }
                             }
-                            if let Ok(next_bin) = resolve_active_imp_binary(&self.layout) {
-                                imp_bin = next_bin;
+                            Err(e) => SuperviseResponse::err(e),
+                        };
+                        let _ = reply_tx.send(resp);
+                    }
+                    SupervisorControlMsg::Reload { reply: reply_tx } => {
+                        let resp = match resolve_active_imp_binary(&self.layout) {
+                            Err(e) => SuperviseResponse::err(e),
+                            Ok(next_bin) => {
+                                let next_slot =
+                                    read_slot_symlink(&self.layout.current_slot_link()).ok().flatten();
+                                {
+                                    let mut st = lock_or_recover(status_state);
+                                    st.phase = "restarting".to_string();
+                                }
+                                triad.stop_all_reverse();
+                                match self.start_triad(&next_bin, boot, &mut triad, status_state).await {
+                                    Ok((new_store_url, _)) => {
+                                        store_url = new_store_url;
+                                        imp_bin = next_bin;
+                                        state_restarts.clear();
+                                        ui_restarts.clear();
+                                        agent_restarts.clear();
+                                        let mut st = lock_or_recover(status_state);
+                                        st.active_slot = next_slot;
+                                        SuperviseResponse {
+                                            ok: true,
+                                            op: Some("reload".into()),
+                                            phase: Some(st.phase.clone()),
+                                            supervisor_pid: Some(std::process::id()),
+                                            ui_url: st.ui_url.clone(),
+                                            store_url: st.store_url.clone(),
+                                            active_slot: st.active_slot.clone(),
+                                            ready: Some(st.is_ready()),
+                                            processes: Some(st.procs.clone()),
+                                            ..Default::default()
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let mut st = lock_or_recover(status_state);
+                                        st.phase = "degraded".to_string();
+                                        st.procs = triad.snapshots();
+                                        SuperviseResponse::err(format!(
+                                            "failed reloading triad onto '{}': {e}",
+                                            next_bin.display()
+                                        ))
+                                    }
+                                }
                             }
-                            state_restarts.clear();
-                            ui_restarts.clear();
-                            agent_restarts.clear();
-                            let st = lock_or_recover(status_state);
-                            SuperviseResponse {
-                                ok: matches!(outcome, SelfUpdateOutcome::Applied { .. }),
-                                op: Some("apply_update".into()),
-                                phase: Some(st.phase.clone()),
-                                supervisor_pid: Some(std::process::id()),
-                                ui_url: st.ui_url.clone(),
-                                store_url: st.store_url.clone(),
-                                active_slot: st.active_slot.clone(),
-                                ready: Some(st.is_ready()),
-                                update_outcome: Some(outcome),
-                                ..Default::default()
-                            }
-                        }
-                        Err(e) => SuperviseResponse::err(e),
-                    };
-                    let _ = reply_tx.send(resp);
-                }
+                        };
+                        let _ = reply_tx.send(resp);
+                    }
+                },
                 _ = poll.tick() => {
                     if lock_or_recover(status_state).shutting_down {
                         break;

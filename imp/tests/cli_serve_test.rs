@@ -149,7 +149,7 @@ async fn serve_is_headless_omits_banner_and_console_observer() {
     tokio::spawn(async move {
         let _ = (wait_for_file(&sw, None).await, cancel.cancel());
     });
-    let cmd = EngineCommand::Serve { http: None, unix: Some(sock2), bearer_token: None };
+    let cmd = EngineCommand::Serve { command: None, http: None, unix: Some(sock2), bearer_token: None };
     let o = opts(tmp.path(), "serve-headless-test", false);
     execute_engine_command(cmd, &mut ctx, o).await.unwrap();
     assert!(!ctx.funcs.iter().any(|f| !f.on.is_empty() && f.name == "console"));
@@ -258,7 +258,7 @@ async fn serve_with_net_events_http_listen_in_config_does_not_double_bind() {
         let mut o = opts(&dir_srv, "serve-cfg-http", true);
         o.cfg_path = Some(&cfg_srv);
         execute_engine_command(
-            EngineCommand::Serve { http: None, unix: None, bearer_token: None },
+            EngineCommand::Serve { command: None, http: None, unix: None, bearer_token: None },
             &mut ctx,
             o,
         )

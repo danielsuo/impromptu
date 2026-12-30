@@ -1,0 +1,1902 @@
+//! Unified lifecycle CLI commands: `imp down`, `imp up` setup/service/Tailscale orchestration,
+//! `imp status [--check] [--strict]`, and `imp serve {state,ui,agent} [--service]`.
+
+use super::{pkg, style, OutputFormat};
+#[cfg(not(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents",
+    feature = "pkg-turn",
+)))]
+use super::DisabledCommandArgs;
+use crate::pkg::{list_packages, PkgPaths};
+use crate::widgets::UiCliArgs;
+use clap::{Args, Subcommand};
+use serde_json::{json, Value};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+use super::setup::{
+    resolve_devices_db_path, resolve_service_unit_path_for_role, setup_service_for_role,
+    setup_service_status_for_role, setup_tailscale_status, ServiceOpts, ServiceReport,
+    ServiceRole, SetupEnv, TailscaleOpts, DEFAULT_HTTPS_PORT,
+};
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+use std::time::Duration;
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+use super::setup::{
+    run_setup_args, run_setup_command, setup_service, setup_service_stop_for_role,
+    setup_service_uninstall_for_role, setup_tailscale_async, setup_tailscale_off_async,
+    unit_matches_state_dir, ServiceStopReport, ServiceUninstallReport, SetupArgs, SetupCommand,
+    TailscaleOffReport,
+};
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+use crate::supervise::{
+    inspect_cli_slot_drift, list_quarantined_slots, send_supervise_request, ManagedProcSnapshot,
+    SuperviseLayout, SuperviseRequest, SuperviseRunner, UpArgs,
+};
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+use serde::Serialize;
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+const IPC_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+const DOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+const DOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+// ---------------------------------------------------------------------------
+// `imp serve {state,ui,agent}`
+// ---------------------------------------------------------------------------
+
+/// Standalone triad service subcommands under `imp serve`.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum ServeSubcommand {
+    /// Run the standalone State server or seed/mirror/migrate/backup/scope state.
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    State(Box<ServeStateArgs>),
+    /// Run the standalone State server (needs store).
+    #[cfg(not(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    )))]
+    State(DisabledCommandArgs),
+    /// Run the standalone web UI server (embedded `--store <PATH>` or static `--endpoint <ID=URL>`).
+    Ui(Box<ServeUiArgs>),
+    /// Run a standalone outbound-only agent peer against State servers.
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+        feature = "pkg-agents",
+        feature = "pkg-turn",
+    ))]
+    Agent(Box<ServeAgentArgs>),
+    /// Run a standalone outbound-only agent peer (needs agent_runtime).
+    #[cfg(not(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+        feature = "pkg-agents",
+        feature = "pkg-turn",
+    )))]
+    Agent(DisabledCommandArgs),
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServeStateArgs {
+    #[command(flatten)]
+    pub state: super::StateArgs,
+    /// Install/update and start a dedicated OS user background service (`impromptu-state`).
+    #[arg(long)]
+    pub service: bool,
+    /// Preview the service unit/plist and commands without modifying the host.
+    #[arg(long = "dry-run", requires = "service")]
+    pub dry_run: bool,
+    /// Print machine-readable JSON output for `--service`.
+    #[arg(long, requires = "service")]
+    pub json: bool,
+}
+
+#[derive(Args, Clone, Default, PartialEq, Eq)]
+pub struct ServeUiArgs {
+    #[command(flatten)]
+    pub ui: UiCliArgs,
+    /// Repeatable discoverable State endpoint (`<id>=<url>`) for static-only UI hosting.
+    #[arg(long = "endpoint", value_name = "ID=URL")]
+    pub endpoint: Vec<String>,
+    /// Install/update and start a dedicated OS user background service (`impromptu-ui`).
+    #[arg(long)]
+    pub service: bool,
+    /// Preview the service unit/plist and commands without modifying the host.
+    #[arg(long = "dry-run", requires = "service")]
+    pub dry_run: bool,
+    /// Print machine-readable JSON output for `--service`.
+    #[arg(long, requires = "service")]
+    pub json: bool,
+}
+
+impl fmt::Debug for ServeUiArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted: Vec<String> = self
+            .endpoint
+            .iter()
+            .map(|raw| match raw.split_once('=') {
+                Some((id, url)) if !id.contains("://") && !id.contains('/') => {
+                    format!("{id}={}", crate::ui_static::redact_store_uri(url))
+                }
+                _ => crate::ui_static::redact_store_uri(raw),
+            })
+            .collect();
+        f.debug_struct("ServeUiArgs")
+            .field("ui", &self.ui)
+            .field("endpoint", &redacted)
+            .field("service", &self.service)
+            .field("dry_run", &self.dry_run)
+            .field("json", &self.json)
+            .finish()
+    }
+}
+
+impl ServeUiArgs {
+    /// Returns `true` when static-only UI hosting is requested (via `--endpoint` or static flags).
+    pub fn is_static_mode(&self) -> bool {
+        self.ui.command.is_none() && (self.ui.has_static_flags() || !self.endpoint.is_empty())
+    }
+
+    /// Converts into [`UiCliArgs`], merging validated `--endpoint <ID=URL>` entries into the
+    /// static-host endpoint list while rejecting mixed embedded `--store <PATH>` + `--endpoint`.
+    pub fn to_ui_cli_args(&self) -> Result<UiCliArgs, String> {
+        let mut out = self.ui.clone();
+        if self.endpoint.is_empty() {
+            return Ok(out);
+        }
+        if self.ui.command.is_some() {
+            return Err("static `--endpoint` cannot be combined with ui subcommands".into());
+        }
+        if self.ui.legacy_store_path().is_some()
+            || self.ui.store.iter().any(|s| {
+                let t = s.trim();
+                !t.contains('=')
+                    || t.starts_with('/')
+                    || t.starts_with("./")
+                    || t.starts_with("../")
+                    || t.starts_with("~/")
+            })
+        {
+            return Err(
+                "--store <PATH> cannot be combined with --endpoint <ID=URL> on static `imp serve ui`"
+                    .into(),
+            );
+        }
+        for raw in &self.endpoint {
+            let trimmed = raw.trim();
+            let valid_shape = trimmed
+                .split_once('=')
+                .is_some_and(|(id, url)| {
+                    !id.is_empty()
+                        && !id.contains("://")
+                        && !id.contains('/')
+                        && !url.trim().is_empty()
+                });
+            if !valid_shape {
+                return Err("invalid --endpoint value: expected <ID=URL>".into());
+            }
+            out.store.push(raw.clone());
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents",
+    feature = "pkg-turn",
+))]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServeAgentArgs {
+    #[command(flatten)]
+    pub agent: super::AgentArgs,
+    /// Install/update and start a dedicated OS user background service (`impromptu-agent`).
+    #[arg(long)]
+    pub service: bool,
+    /// Preview the service unit/plist and commands without modifying the host.
+    #[arg(long = "dry-run", requires = "service")]
+    pub dry_run: bool,
+    /// Print machine-readable JSON output for `--service`.
+    #[arg(long, requires = "service")]
+    pub json: bool,
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+fn push_opt_str(argv: &mut Vec<String>, flag: &str, val: Option<&str>) {
+    if let Some(v) = val {
+        argv.push(flag.to_string());
+        argv.push(v.to_string());
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+fn absolutize_clean(env: &SetupEnv, path: &Path) -> PathBuf {
+    env.absolutize(path)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+fn push_opt_path(
+    env: &SetupEnv,
+    argv: &mut Vec<String>,
+    flag: &str,
+    val: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(p) = val {
+        let abs = absolutize_clean(env, p);
+        let s = super::setup::path_to_utf8(&abs, flag)?;
+        argv.push(flag.to_string());
+        argv.push(s.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+fn emit_serve_service_report(
+    role: ServiceRole,
+    report: &ServiceReport,
+    as_json: bool,
+) -> Result<(), String> {
+    if as_json {
+        return style::print_json(report);
+    }
+    let t = style::Theme::stdout();
+    if report.dry_run {
+        if t.is_human() {
+            let badge = t.warn("dry-run");
+            let rows = [
+                ("Service", t.code(&report.service_name)),
+                ("Manager", t.dim(report.manager)),
+                ("Unit", t.accent(&report.unit_path.display().to_string())),
+                ("Target", t.dim(&report.listen_url)),
+            ];
+            println!("{}", t.card(&format!("imp serve {}", role.as_str()), Some(&badge), &rows));
+            for c in &report.commands {
+                println!("{}", t.step_line(&format!("would run: {c}")));
+            }
+            print!("\n{}", report.unit_content);
+        } else {
+            println!(
+                "[dry-run] service {} ({}): {}",
+                report.service_name,
+                report.manager,
+                report.unit_path.display()
+            );
+            println!("[dry-run] target: {}", report.listen_url);
+            for c in &report.commands {
+                println!("[dry-run] would run: {c}");
+            }
+            print!("\n{}", report.unit_content);
+        }
+    } else {
+        let state = if report.unit_changed { "installed/updated" } else { "already up-to-date" };
+        println!(
+            "{}",
+            t.ok_line(&format!(
+                "service {} ({}, {state}): {}",
+                t.code(&report.service_name),
+                report.manager,
+                t.accent(&report.unit_path.display().to_string())
+            ))
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+pub fn run_serve_state_service(
+    args: &ServeStateArgs,
+    opts: &super::EngineOpts,
+) -> Result<(), String> {
+    let st = &args.state;
+    if st.command.is_some() {
+        return Err("`--service` cannot be combined with an `imp serve state` subcommand".into());
+    }
+    if st.http.is_none() && st.listen.is_none() {
+        return Err(
+            "`imp serve state --service` requires `--http <ADDR>` or `--listen <SOCK>` (stdio cannot run as a background service)"
+                .into(),
+        );
+    }
+    // Validate argv-secret rules, env-var names, and flag conflicts before resolving paths
+    // or rendering any service unit.
+    crate::store_server::validate_store_cli_flags(&st.as_cli_opts(opts))?;
+    let env = SetupEnv::from_process()?;
+    let cfg_file = super::setup::resolve_config_file(&env, opts.config.as_deref())?;
+    let mut argv = vec!["serve".to_string(), "state".to_string()];
+    push_opt_path(&env, &mut argv, "--config", Some(&cfg_file))?;
+    // Emit `--store` only when explicitly passed so `[store]` in `config.toml` (e.g. Postgres
+    // or a plugin backend) and `--backend` / `--database-url*` are never silently overridden
+    // to local SQLite by `infer_http_backend_kind`.
+    if let Some(explicit_store) = opts.store.as_deref() {
+        let hints = super::setup::read_existing_hints(&cfg_file)?;
+        let store_file =
+            super::setup::resolve_store_file(&env, Some(explicit_store), hints.as_ref())?;
+        push_opt_path(&env, &mut argv, "--store", Some(&store_file))?;
+    }
+    push_opt_str(&mut argv, "--principal", opts.principal.as_deref());
+    push_opt_path(&env, &mut argv, "--listen", st.listen.as_deref())?;
+    push_opt_str(&mut argv, "--http", st.http.as_deref());
+    push_opt_str(&mut argv, "--backend", st.backend.as_deref());
+    push_opt_str(&mut argv, "--database-url", st.database_url.as_deref());
+    push_opt_path(&env, &mut argv, "--database-url-file", st.database_url_file.as_deref())?;
+    push_opt_str(&mut argv, "--scope", st.scope.as_deref());
+    push_opt_str(&mut argv, "--auth-token-env", st.auth_token_env.as_deref());
+    push_opt_path(&env, &mut argv, "--auth-config", st.auth_config.as_deref())?;
+    for origin in &st.cors_origins {
+        push_opt_str(&mut argv, "--cors-origin", Some(origin));
+    }
+    let listen_label = if let Some(ref addr) = st.http {
+        format!("http://{addr}")
+    } else if let Some(ref sock) = st.listen {
+        format!("unix://{}", absolutize_clean(&env, sock).display())
+    } else {
+        "state".to_string()
+    };
+    let report = setup_service_for_role(
+        &env,
+        ServiceRole::State,
+        &ServiceOpts {
+            config: opts.config.clone(),
+            store: opts.store.clone(),
+            port: None,
+            imp_bin: None,
+            dry_run: args.dry_run,
+        },
+        &argv,
+        listen_label,
+    )?;
+    emit_serve_service_report(
+        ServiceRole::State,
+        &report,
+        args.json || opts.output_format == OutputFormat::Json,
+    )
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Result<(), String> {
+    let ui = &args.ui;
+    if ui.command.is_some() {
+        return Err("`--service` cannot be combined with an `imp serve ui` subcommand".into());
+    }
+    if ui.auth_token.is_some() {
+        return Err(
+            "refusing to write raw `--auth-token` into a service unit; set IMP_UI_AUTH_TOKEN or [ui].auth_token in config.toml"
+                .into(),
+        );
+    }
+    let resolved_ui = args.to_ui_cli_args()?;
+    let env = SetupEnv::from_process()?;
+    let cfg_file = super::setup::resolve_config_file(&env, opts.config.as_deref())?;
+    let mut argv = vec!["serve".to_string(), "ui".to_string()];
+    push_opt_path(&env, &mut argv, "--config", Some(&cfg_file))?;
+    let mut embedded_store_src: Option<PathBuf> = None;
+    if args.is_static_mode() {
+        if opts.store.is_some() || !opts.stores.is_empty() {
+            return Err(
+                "root --store / --stores cannot be combined with static `imp serve ui`; use `--endpoint <ID=URL>`"
+                    .into(),
+            );
+        }
+        let _ = crate::ui_static::resolve_static_ui_plan(
+            &resolved_ui,
+            opts.output_format,
+            opts.fork.is_some(),
+        )?;
+        push_opt_str(&mut argv, "--listen", ui.listen.as_deref());
+        if ui.allow_remote {
+            argv.push("--allow-remote".into());
+        }
+        for s in &ui.store {
+            push_opt_str(&mut argv, "--store", Some(s));
+        }
+        for ep in &args.endpoint {
+            push_opt_str(&mut argv, "--endpoint", Some(ep));
+        }
+        push_opt_str(&mut argv, "--default-store", ui.default_store.as_deref());
+        push_opt_path(&env, &mut argv, "--ui-dir", ui.ui_dir.as_deref())?;
+        if ui.same_origin_proxy {
+            argv.push("--same-origin-proxy".into());
+        }
+        for origin in &ui.cors_origin {
+            push_opt_str(&mut argv, "--cors-origin", Some(origin));
+        }
+        push_opt_path(&env, &mut argv, "--ui-config", ui.ui_config.as_deref())?;
+        for cidr in &ui.trusted_proxy {
+            push_opt_str(&mut argv, "--trusted-proxy", Some(cidr));
+        }
+    } else {
+        if ui.port == 0 {
+            return Err("`imp serve ui --service` requires a non-zero `--port`".into());
+        }
+        let hints = super::setup::read_existing_hints(&cfg_file)?;
+        let store_src = opts.store.as_deref().or_else(|| ui.legacy_store_path());
+        embedded_store_src = store_src.map(Path::to_path_buf);
+        let store_file = super::setup::resolve_store_file(&env, store_src, hints.as_ref())?;
+        push_opt_path(&env, &mut argv, "--store", Some(&store_file))?;
+        push_opt_str(&mut argv, "--bind", Some(&ui.bind));
+        argv.push("--port".into());
+        argv.push(ui.port.to_string());
+        if ui.allow_remote {
+            argv.push("--allow-remote".into());
+        }
+        if ui.no_auth {
+            argv.push("--no-auth".into());
+        }
+        if ui.hot_reload {
+            argv.push("--hot-reload".into());
+        }
+        if ui.no_hot_reload {
+            argv.push("--no-hot-reload".into());
+        }
+    }
+    let listen_label = if let Some(ref addr) = ui.listen {
+        format!("http://{addr}")
+    } else {
+        format!("http://{}:{}", ui.bind, ui.port)
+    };
+    let report = setup_service_for_role(
+        &env,
+        ServiceRole::Ui,
+        &ServiceOpts {
+            config: opts.config.clone(),
+            store: embedded_store_src,
+            port: (!args.is_static_mode() && ui.port > 0).then_some(ui.port),
+            imp_bin: None,
+            dry_run: args.dry_run,
+        },
+        &argv,
+        listen_label,
+    )?;
+    emit_serve_service_report(
+        ServiceRole::Ui,
+        &report,
+        args.json || opts.output_format == OutputFormat::Json,
+    )
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents",
+    feature = "pkg-turn",
+))]
+pub fn run_serve_agent_service(
+    args: &ServeAgentArgs,
+    opts: &super::EngineOpts,
+    global_role: Option<&str>,
+) -> Result<(), String> {
+    let ag = &args.agent;
+    if ag.once {
+        return Err("`imp serve agent --service` cannot be combined with `--once`".into());
+    }
+    if ag.store_url.is_none() && ag.store_url_file.is_none() && ag.stores_config.is_none() {
+        return Err(
+            "`imp serve agent --service` requires `--store-url`, `--store-url-file`, or `--stores-config`"
+                .into(),
+        );
+    }
+    crate::agent_cli::validate_agent_cli_flags(&ag.as_cli_opts(opts, global_role))?;
+    let env = SetupEnv::from_process()?;
+    let cfg_file = super::setup::resolve_config_file(&env, opts.config.as_deref())?;
+    let mut argv = vec!["serve".to_string(), "agent".to_string()];
+    push_opt_path(&env, &mut argv, "--config", Some(&cfg_file))?;
+    push_opt_str(&mut argv, "--store-url", ag.store_url.as_deref());
+    push_opt_path(&env, &mut argv, "--store-url-file", ag.store_url_file.as_deref())?;
+    push_opt_path(&env, &mut argv, "--store-password-file", ag.store_password_file.as_deref())?;
+    push_opt_str(&mut argv, "--store-token-env", ag.store_token_env.as_deref());
+    push_opt_str(&mut argv, "--store-uid", ag.store_uid.as_deref());
+    for s in &ag.secondary_stores {
+        push_opt_str(&mut argv, "--secondary-store", Some(s));
+    }
+    for s in &ag.secondary_token_envs {
+        push_opt_str(&mut argv, "--secondary-token-env", Some(s));
+    }
+    push_opt_path(&env, &mut argv, "--stores-config", ag.stores_config.as_deref())?;
+    push_opt_str(&mut argv, "--name", ag.name.as_deref());
+    push_opt_str(&mut argv, "--role", ag.role.as_deref().or(global_role));
+    if ag.allow_insecure_http {
+        argv.push("--allow-insecure-http".into());
+    }
+    if ag.allow_insecure_tls {
+        argv.push("--allow-insecure-tls".into());
+    }
+    if ag.keep_alive {
+        argv.push("--keep-alive".into());
+    }
+    let target_label = ag
+        .store_url
+        .as_deref()
+        .map(crate::ui_static::redact_store_uri)
+        .or_else(|| ag.stores_config.as_ref().map(|p| absolutize_clean(&env, p).display().to_string()))
+        .or_else(|| ag.store_url_file.as_ref().map(|p| absolutize_clean(&env, p).display().to_string()))
+        .unwrap_or_else(|| "outbound".to_string());
+    let report = setup_service_for_role(
+        &env,
+        ServiceRole::Agent,
+        &ServiceOpts {
+            config: opts.config.clone(),
+            store: None,
+            port: None,
+            imp_bin: None,
+            dry_run: args.dry_run,
+        },
+        &argv,
+        target_label,
+    )?;
+    emit_serve_service_report(
+        ServiceRole::Agent,
+        &report,
+        args.json || opts.output_format == OutputFormat::Json,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// `imp up` (orchestrating `--setup`, `--service`, `--tailscale`, `--pair`)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn validate_nonzero_port(port: Option<u16>, flag: &str) -> Result<Option<u16>, String> {
+    match port {
+        Some(0) => Err(format!("`imp up {flag}` requires a non-zero `--port`")),
+        other => Ok(other),
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+pub async fn run_up_command(
+    args: &UpArgs,
+    cli: &super::AgentCli,
+    ui: Option<&dyn crate::UiBackend>,
+) -> Result<(), String> {
+    let cfg = cli.opts.config.as_deref();
+    let store = cli.opts.store.as_deref();
+    let principal = cli.opts.principal.as_deref();
+    let fmt = if args.json { OutputFormat::Json } else { cli.opts.output_format };
+    let as_json = fmt == OutputFormat::Json;
+
+    if args.setup {
+        let port = validate_nonzero_port(args.port, "--setup")?;
+        let setup_args = SetupArgs {
+            command: None,
+            port,
+            url: None,
+            non_interactive: args.non_interactive,
+            no_wait: args.non_interactive,
+            qr: false,
+            dry_run: args.dry_run,
+            json: as_json,
+        };
+        return run_setup_args(&setup_args, cfg, store, principal, fmt, ui).await;
+    }
+
+    let https_port = args.https_port.unwrap_or(DEFAULT_HTTPS_PORT);
+    if args.service {
+        if args.data_dir.is_some() {
+            return Err(
+                "`imp up --service` does not accept `--data-dir`; set `XDG_STATE_HOME` or `--store` to choose the service state directory"
+                    .into(),
+            );
+        }
+        let port = validate_nonzero_port(args.port, "--service")?;
+        if (args.tailscale || (args.pair && !args.dry_run)) && as_json {
+            let mut env = SetupEnv::from_process()?;
+            env.has_env_ui_token |= ui.is_some_and(crate::UiBackend::has_env_auth_token);
+            let svc = setup_service(
+                &env,
+                &ServiceOpts {
+                    config: cfg.map(Path::to_path_buf),
+                    store: store.map(Path::to_path_buf),
+                    port,
+                    imp_bin: None,
+                    dry_run: args.dry_run,
+                },
+            )?;
+            let mut out = json!({ "ok": true, "service": svc });
+            let mut pair_base_url: Option<String> = None;
+            let mut should_pair = args.pair && !args.dry_run;
+            if args.tailscale {
+                let ts = setup_tailscale_async(
+                    &env,
+                    &TailscaleOpts {
+                        config: cfg.map(Path::to_path_buf),
+                        store: store.map(Path::to_path_buf),
+                        port,
+                        https_port,
+                        pair: args.pair,
+                        dry_run: args.dry_run,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                should_pair = args.pair && ts.cert_ready == Some(true);
+                pair_base_url = Some(ts.https_url.clone());
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("tailscale".into(), serde_json::to_value(&ts).map_err(|e| e.to_string())?);
+                }
+            }
+            if should_pair {
+                let ui_backend = ui.ok_or_else(|| {
+                    "UI backend is not attached; --pair requires a UiBackend".to_string()
+                })?;
+                let effective_principal = principal
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| impromptu_store::human_caller().principal);
+                let pair_out = ui_backend.pair_create(crate::widgets::PairCreateRequest {
+                    config_path: crate::runtime::resolve_config_path(cfg),
+                    store_paths: super::pair::collect_store_paths(cfg, store),
+                    principal: effective_principal,
+                    scope: crate::widgets::PairScope::Owner,
+                    ttl_secs: super::pair::DEFAULT_PAIR_TTL_SECS,
+                    label: None,
+                    base_url_override: pair_base_url,
+                })?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("pairing".into(), serde_json::to_value(&pair_out).map_err(|e| e.to_string())?);
+                }
+            }
+            return style::print_json(&out);
+        }
+        run_setup_command(
+            &SetupCommand::Service {
+                port,
+                imp_bin: None,
+                status: false,
+                uninstall: false,
+                dry_run: args.dry_run,
+                json: as_json,
+            },
+            cfg,
+            store,
+            principal,
+            fmt,
+            ui,
+        )
+        .await?;
+        if args.tailscale {
+            run_setup_command(
+                &SetupCommand::Tailscale {
+                    port,
+                    https_port,
+                    pair: args.pair,
+                    force: false,
+                    status: false,
+                    off: false,
+                    dry_run: args.dry_run,
+                    json: as_json,
+                },
+                cfg,
+                store,
+                principal,
+                fmt,
+                ui,
+            )
+            .await?;
+        } else if args.pair && !args.dry_run {
+            run_up_pair(cfg, store, principal, fmt, args.non_interactive, ui).await?;
+        }
+        return Ok(());
+    }
+
+    if args.tailscale || args.pair {
+        let port = if args.tailscale {
+            validate_nonzero_port(args.port, "--tailscale")?
+        } else {
+            args.port
+        };
+        let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
+        let already_live = probe_supervisor_status(&layout.supervise_sock).await.is_some();
+        if !already_live && !args.dry_run {
+            let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+            runner.detach = true;
+            if as_json {
+                let _ = runner.spawn_detached_until_ready()?;
+            } else {
+                runner.run().await?;
+            }
+        }
+        if args.tailscale {
+            return run_setup_command(
+                &SetupCommand::Tailscale {
+                    port,
+                    https_port,
+                    pair: args.pair,
+                    force: false,
+                    status: false,
+                    off: false,
+                    dry_run: args.dry_run,
+                    json: as_json,
+                },
+                cfg,
+                store,
+                principal,
+                fmt,
+                ui,
+            )
+            .await;
+        }
+        if args.dry_run {
+            if as_json {
+                return style::print_json(&json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "already_running": already_live,
+                    "would_pair": true,
+                    "state_dir": layout.state_dir,
+                    "ui_port": layout.ui_port,
+                }));
+            }
+            let t = style::Theme::stdout();
+            println!(
+                "{} imp up --pair (already_running={already_live}, port={})",
+                t.warn("[dry-run]"),
+                layout.ui_port
+            );
+            return Ok(());
+        }
+        return run_up_pair(cfg, store, principal, fmt, args.non_interactive, ui).await;
+    }
+
+    let runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+    if args.dry_run {
+        let already_live = probe_supervisor_status(&runner.layout.supervise_sock).await.is_some();
+        if as_json {
+            return style::print_json(&json!({
+                "ok": true,
+                "dry_run": true,
+                "already_running": already_live,
+                "detach": runner.detach,
+                "supervised": runner.supervised,
+                "state_dir": runner.layout.state_dir,
+                "store_path": runner.layout.store_path,
+                "supervise_sock": runner.layout.supervise_sock,
+                "ui_bind": runner.layout.ui_bind,
+                "ui_port": runner.layout.ui_port,
+            }));
+        }
+        let t = style::Theme::stdout();
+        println!(
+            "{} imp up: {}:{} (state_dir={}, detach={}, already_running={already_live})",
+            t.warn("[dry-run]"),
+            runner.layout.ui_bind,
+            runner.layout.ui_port,
+            runner.layout.state_dir.display(),
+            runner.detach,
+        );
+        return Ok(());
+    }
+    runner.run().await
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn run_up_pair(
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    principal: Option<&str>,
+    fmt: OutputFormat,
+    no_wait: bool,
+    ui: Option<&dyn crate::UiBackend>,
+) -> Result<(), String> {
+    let pair_args = super::PairArgs {
+        no_wait,
+        json: fmt == OutputFormat::Json,
+        ..Default::default()
+    };
+    super::pair::run_pair_command_typed_async(&pair_args, cfg, store, principal, fmt, ui)
+        .await
+        .map_err(|e| e.message)
+}
+
+// ---------------------------------------------------------------------------
+// `imp down`
+// ---------------------------------------------------------------------------
+
+/// CLI arguments for `imp down` (`EngineCommand::Down`).
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownArgs {
+    /// Also disable and remove installed Impromptu user service unit(s)/plist(s) (preserves data).
+    #[arg(long = "uninstall-service")]
+    pub uninstall_service: bool,
+    /// Remove only Impromptu's Tailscale Serve mapping (preserves login and local state).
+    #[arg(long = "tailscale-off")]
+    pub tailscale_off: bool,
+    /// Tailscale Serve HTTPS port used with `--tailscale-off` (defaults to 443).
+    #[arg(long = "https-port", hide = true, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub https_port: Option<u16>,
+    /// Override supervisor state/data directory (defaults to `$XDG_STATE_HOME/impromptu`).
+    #[arg(long = "data-dir", value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
+    /// Preview planned stop actions without stopping processes or modifying files.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DownReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub status: String,
+    pub already_stopped: bool,
+    pub method: String,
+    pub supervisor_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supervisor_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_pids: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_released: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services_stopped: Vec<ServiceStopReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services_uninstalled: Vec<ServiceUninstallReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailscale_off: Option<TailscaleOffReport>,
+    pub preserved_paths: Vec<PathBuf>,
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn probe_supervisor_status(sock: &Path) -> Option<crate::supervise::SuperviseResponse> {
+    if !sock.exists() {
+        return None;
+    }
+    tokio::time::timeout(IPC_PROBE_TIMEOUT, send_supervise_request(sock, &SuperviseRequest::Status))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|r| r.ok)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn probe_supervisor_ps(sock: &Path) -> Option<Vec<ManagedProcSnapshot>> {
+    tokio::time::timeout(IPC_PROBE_TIMEOUT, send_supervise_request(sock, &SuperviseRequest::Ps))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|r| r.ok)
+        .and_then(|r| r.processes)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn is_ui_endpoint_closed(client: &reqwest::Client, ui_url: &str) -> bool {
+    let probe = format!("{}/readyz", ui_url.trim_end_matches('/'));
+    match client.get(&probe).send().await {
+        Err(e) => e.is_connect(),
+        Ok(_) => false,
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn wait_for_supervisor_exit(
+    sock: &Path,
+    pids: &[u32],
+    ui_url: Option<&str>,
+    timeout: Duration,
+) -> Result<Option<bool>, String> {
+    let client = ui_url.and_then(|_| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(150))
+            .build()
+            .ok()
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let lingering: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|&p| impromptu_swarm::is_live_non_zombie_pid(p))
+            .collect();
+        let sock_gone = !sock.exists()
+            || tokio::net::UnixStream::connect(sock).await.is_err();
+        let port_closed = match (ui_url, client.as_ref()) {
+            (Some(url), Some(c)) => Some(is_ui_endpoint_closed(c, url).await),
+            _ => None,
+        };
+        if lingering.is_empty() && sock_gone && port_closed.unwrap_or(true) {
+            return Ok(port_closed);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {}s waiting for Impromptu to stop (lingering_pids={lingering:?}, sock_gone={sock_gone}, port_released={port_closed:?})",
+                timeout.as_secs()
+            ));
+        }
+        tokio::time::sleep(DOWN_POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn collect_tracked_pids(
+    status: &crate::supervise::SuperviseResponse,
+    ps_procs: Option<&[ManagedProcSnapshot]>,
+) -> Vec<u32> {
+    let mut pids = std::collections::BTreeSet::new();
+    if let Some(pid) = status.supervisor_pid {
+        if pid != std::process::id() {
+            pids.insert(pid);
+        }
+    }
+    let procs = ps_procs.or(status.processes.as_deref()).unwrap_or(&[]);
+    for p in procs {
+        if let Some(pid) = p.pid {
+            if pid != std::process::id() {
+                pids.insert(pid);
+            }
+        }
+    }
+    pids.into_iter().collect()
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+pub async fn run_down_command(
+    args: &DownArgs,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    fmt: OutputFormat,
+) -> Result<(), String> {
+    let as_json = args.json || fmt == OutputFormat::Json;
+    let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), None)?;
+    let cfg_file = layout
+        .config_path
+        .clone()
+        .unwrap_or_else(|| layout.config_dir.join("config.toml"));
+    let mut preserved_paths = vec![cfg_file, layout.store_path.clone()];
+
+    let setup_env = SetupEnv::from_process().ok();
+    if let Some(ref env) = setup_env {
+        if let Ok(dev_db) = resolve_devices_db_path(env, cfg) {
+            preserved_paths.push(dev_db);
+        }
+    }
+
+    let mut services_stopped = Vec::new();
+    let mut services_uninstalled = Vec::new();
+    let mut triad_service_acted = false;
+
+    if let Some(ref env) = setup_env {
+        let svc_opts = ServiceOpts {
+            config: cfg.map(Path::to_path_buf),
+            store: store.map(Path::to_path_buf),
+            port: None,
+            imp_bin: None,
+            dry_run: args.dry_run,
+        };
+        for role in ServiceRole::ALL {
+            let Ok((_, unit_path)) = resolve_service_unit_path_for_role(env, role) else {
+                continue;
+            };
+            if std::fs::symlink_metadata(&unit_path).is_err() {
+                continue;
+            }
+            if args.data_dir.is_some()
+                && !unit_matches_state_dir(env.platform, &unit_path, &layout.state_dir)
+            {
+                continue;
+            }
+            if args.uninstall_service {
+                let rep = setup_service_uninstall_for_role(env, role, &svc_opts)?;
+                if role == ServiceRole::Triad && (rep.removed || (args.dry_run && rep.unit_existed))
+                {
+                    triad_service_acted = true;
+                }
+                services_uninstalled.push(rep);
+            } else {
+                let rep = setup_service_stop_for_role(env, role, args.dry_run)?;
+                if rep.was_active {
+                    if role == ServiceRole::Triad {
+                        triad_service_acted = true;
+                    }
+                    services_stopped.push(rep);
+                }
+            }
+        }
+    }
+
+    let mut supervisor_stopped = false;
+    let mut supervisor_would_stop = false;
+    let mut supervisor_pid = None;
+    let mut stopped_pids = Vec::new();
+    let mut port_released = None;
+
+    if triad_service_acted && !args.dry_run {
+        if let Some(st) = probe_supervisor_status(&layout.supervise_sock).await {
+            let ps = probe_supervisor_ps(&layout.supervise_sock).await;
+            let pids = collect_tracked_pids(&st, ps.as_deref());
+            if let Ok(pr) = wait_for_supervisor_exit(
+                &layout.supervise_sock,
+                &pids,
+                st.ui_url.as_deref(),
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                supervisor_pid = st.supervisor_pid;
+                stopped_pids = pids;
+                port_released = pr;
+            }
+        }
+    }
+
+    if !(triad_service_acted && args.dry_run) {
+        if let Some(st) = probe_supervisor_status(&layout.supervise_sock).await {
+            let ps = probe_supervisor_ps(&layout.supervise_sock).await;
+            let pids = collect_tracked_pids(&st, ps.as_deref());
+            supervisor_pid = st.supervisor_pid;
+            if args.dry_run {
+                supervisor_would_stop = true;
+                stopped_pids = pids;
+            } else {
+                let spinner = style::Spinner::start_if(!as_json, "Stopping Impromptu triad...");
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    send_supervise_request(&layout.supervise_sock, &SuperviseRequest::Shutdown),
+                )
+                .await
+                .map_err(|_| "timed out sending shutdown to supervise.sock".to_string())??;
+                if !resp.ok {
+                    spinner.finish_clear();
+                    return Err(resp
+                        .error
+                        .unwrap_or_else(|| "supervisor rejected shutdown request".into()));
+                }
+                let pr = wait_for_supervisor_exit(
+                    &layout.supervise_sock,
+                    &pids,
+                    st.ui_url.as_deref(),
+                    DOWN_WAIT_TIMEOUT,
+                )
+                .await?;
+                spinner.finish_clear();
+                supervisor_stopped = true;
+                stopped_pids = pids;
+                port_released = pr;
+            }
+        }
+    }
+
+    let tailscale_off = if args.tailscale_off {
+        let env = match setup_env {
+            Some(e) => e,
+            None => SetupEnv::from_process()?,
+        };
+        Some(
+            setup_tailscale_off_async(
+                &env,
+                &TailscaleOpts {
+                    config: cfg.map(Path::to_path_buf),
+                    store: store.map(Path::to_path_buf),
+                    https_port: args.https_port.unwrap_or(DEFAULT_HTTPS_PORT),
+                    off: true,
+                    dry_run: args.dry_run,
+                    ..Default::default()
+                },
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let any_svc_stop = !services_stopped.is_empty();
+    let any_svc_uninstall = services_uninstalled
+        .iter()
+        .any(|r| r.removed || (args.dry_run && r.unit_existed));
+    let any_ts = tailscale_off
+        .as_ref()
+        .is_some_and(|r| r.removed || (args.dry_run && !r.already_off));
+    let any_sup = supervisor_stopped || supervisor_would_stop;
+    let already_stopped = !any_svc_stop && !any_svc_uninstall && !any_sup && !any_ts;
+
+    let method = if any_svc_stop || any_svc_uninstall {
+        if any_sup { "service+supervise_socket" } else { "service" }
+    } else if any_sup {
+        "supervise_socket"
+    } else if any_ts {
+        "tailscale"
+    } else {
+        "none"
+    }
+    .to_string();
+
+    let status = if already_stopped {
+        "already_stopped"
+    } else if args.dry_run {
+        "would_stop"
+    } else {
+        "stopped"
+    }
+    .to_string();
+
+    let report = DownReport {
+        ok: true,
+        dry_run: args.dry_run,
+        status,
+        already_stopped,
+        method,
+        supervisor_stopped,
+        supervisor_pid,
+        stopped_pids,
+        port_released,
+        services_stopped,
+        services_uninstalled,
+        tailscale_off,
+        preserved_paths,
+    };
+
+    if as_json {
+        return style::print_json(&report);
+    }
+
+    let t = style::Theme::stdout();
+    let prefix = if report.dry_run { format!("{} ", t.warn("[dry-run]")) } else { String::new() };
+    if report.already_stopped {
+        println!("{}", t.ok_line(&format!("{prefix}Impromptu is already stopped.")));
+        return Ok(());
+    }
+    for s in &report.services_stopped {
+        let verb = if report.dry_run { "would stop" } else { "stopped" };
+        println!(
+            "{}",
+            t.ok_line(&format!("{prefix}{verb} service {} ({})", t.code(&s.service_name), s.manager))
+        );
+    }
+    for u in &report.services_uninstalled {
+        let verb = if report.dry_run { "would uninstall" } else { "uninstalled" };
+        println!(
+            "{}",
+            t.ok_line(&format!(
+                "{prefix}{verb} service {} ({})",
+                t.code(&u.service_name),
+                u.unit_path.display()
+            ))
+        );
+        let te = style::Theme::stderr();
+        for w in &u.warnings {
+            eprintln!("{}", te.scoped_warning("imp-down", w));
+        }
+    }
+    if any_sup {
+        let verb = if report.dry_run { "would stop" } else { "stopped" };
+        let pid_s = report
+            .supervisor_pid
+            .map(|p| format!(" (pid={p})"))
+            .unwrap_or_default();
+        println!(
+            "{}",
+            t.ok_line(&format!("{prefix}{verb} Impromptu supervisor{pid_s}; user data preserved."))
+        );
+    }
+    if let Some(ref ts) = report.tailscale_off {
+        let msg = if report.dry_run {
+            format!("would run: {}", ts.command)
+        } else if ts.removed {
+            format!("removed Tailscale Serve mapping on :{}{}", ts.https_port, ts.base_path)
+        } else {
+            format!("Tailscale Serve already off on :{}{}", ts.https_port, ts.base_path)
+        };
+        println!("{}", t.ok_line(&format!("{prefix}{msg}")));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `imp status [--check] [--strict]`
+// ---------------------------------------------------------------------------
+
+/// CLI arguments for unified `imp status` (`EngineCommand::Status`).
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusArgs {
+    /// Legacy positional installed package filter (kept for CL 1 `imp status <pkg>` parity).
+    #[arg(hide = true)]
+    pub target: Option<String>,
+    /// Run full secret-store and plugin `[setup]` readiness checks (same as `imp doctor`).
+    #[arg(long)]
+    pub check: bool,
+    /// Run readiness checks and exit non-zero on any unready enabled package.
+    #[arg(long)]
+    pub strict: bool,
+    /// Filter installed packages (and `--check` readiness) to a single package name.
+    #[arg(long = "pkg", value_name = "NAME")]
+    pub pkg: Option<String>,
+    /// Override supervisor state/data directory (defaults to `$XDG_STATE_HOME/impromptu`).
+    #[arg(long = "data-dir", value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn probe_readyz_bool(client: &reqwest::Client, base_url: Option<&str>) -> Option<bool> {
+    let url = base_url?;
+    let probe = format!("{}/readyz", url.trim_end_matches('/'));
+    Some(client.get(&probe).send().await.is_ok_and(|r| r.status().is_success()))
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+fn collect_service_summary(
+    env: &SetupEnv,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+) -> (Value, String) {
+    let opts = ServiceOpts {
+        config: cfg.map(Path::to_path_buf),
+        store: store.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let (triad_name, triad_path) = match resolve_service_unit_path_for_role(env, ServiceRole::Triad)
+    {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                json!({ "installed": false, "active": false, "active_state": "unavailable" }),
+                "unavailable".to_string(),
+            );
+        }
+    };
+    let (installed, active, active_state, enabled) = if triad_path.is_file() {
+        match setup_service_status_for_role(env, ServiceRole::Triad, &opts) {
+            Ok(rep) => (rep.installed, rep.active, rep.active_state, rep.enabled),
+            Err(_) => (true, false, "unknown".to_string(), None),
+        }
+    } else {
+        (false, false, "not_installed".to_string(), None)
+    };
+    let mut role_services = Vec::new();
+    for role in ServiceRole::STANDALONE {
+        if let Ok((name, path)) = resolve_service_unit_path_for_role(env, role) {
+            if path.is_file() {
+                let (r_active, r_state) = match setup_service_status_for_role(env, role, &opts) {
+                    Ok(rep) => (rep.active, rep.active_state),
+                    Err(_) => (false, "unknown".to_string()),
+                };
+                role_services.push(json!({
+                    "role": role.as_str(),
+                    "service_name": name,
+                    "unit_path": path,
+                    "installed": true,
+                    "active": r_active,
+                    "active_state": r_state,
+                }));
+            }
+        }
+    }
+    let label = if role_services.is_empty() {
+        format!("{active_state} ({triad_name})")
+    } else {
+        format!("{active_state} ({triad_name}, +{} role unit(s))", role_services.len())
+    };
+    (
+        json!({
+            "manager": env.platform.service_manager(),
+            "service_name": triad_name,
+            "unit_path": triad_path,
+            "installed": installed,
+            "active": active,
+            "active_state": active_state,
+            "enabled": enabled,
+            "role_services": role_services,
+        }),
+        label,
+    )
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+async fn collect_tailscale_summary(
+    env: &SetupEnv,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    live_port: Option<u16>,
+) -> (Value, String) {
+    if env.find_executable("tailscale").is_none() {
+        return (
+            json!({
+                "installed": false,
+                "state": "not_installed",
+                "serve_active": false,
+                "https_url": Value::Null,
+            }),
+            "not_installed".to_string(),
+        );
+    }
+    let opts = TailscaleOpts {
+        config: cfg.map(Path::to_path_buf),
+        store: store.map(Path::to_path_buf),
+        port: live_port,
+        status: true,
+        ..Default::default()
+    };
+    match tokio::time::timeout(TAILSCALE_STATUS_TIMEOUT, setup_tailscale_status(env, &opts)).await {
+        Ok(Ok(rep)) => {
+            let label = match rep.https_url.as_deref() {
+                Some(u) if rep.serve_active => format!("{} ({u})", rep.state),
+                _ => rep.state.clone(),
+            };
+            (
+                json!({
+                    "installed": rep.tailscale_installed,
+                    "state": rep.state,
+                    "serve_active": rep.serve_active,
+                    "https_url": rep.https_url,
+                    "public_url_drift": rep.public_url_drift,
+                }),
+                label,
+            )
+        }
+        _ => (
+            json!({
+                "installed": true,
+                "state": "unknown",
+                "serve_active": false,
+                "https_url": Value::Null,
+            }),
+            "unknown".to_string(),
+        ),
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+fn collect_paired_devices_summary(
+    env: &SetupEnv,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    ui: Option<&dyn crate::UiBackend>,
+) -> (usize, usize) {
+    let Some(backend) = ui else {
+        return (0, 0);
+    };
+    let Ok(dev_db) = resolve_devices_db_path(env, cfg) else {
+        return (0, 0);
+    };
+    if !dev_db.is_file() {
+        return (0, 0);
+    }
+    let store_paths: Vec<PathBuf> = store.into_iter().map(Path::to_path_buf).collect();
+    match backend.pair_list(cfg, &store_paths) {
+        Ok(devs) => {
+            let active = devs.iter().filter(|d| d.revoked_at_ms.is_none()).count();
+            (active, devs.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+/// Executes unified `imp status [--check] [--strict] [--pkg <NAME>] [--data-dir <PATH>] [--json]`.
+pub async fn run_unified_status_command(
+    args: &StatusArgs,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    fmt: OutputFormat,
+    ui: Option<&dyn crate::UiBackend>,
+) -> Result<(), String> {
+    if args.target.is_some()
+        && !args.check
+        && !args.strict
+        && args.pkg.is_none()
+        && args.data_dir.is_none()
+    {
+        return pkg::run_status_command(
+            &pkg::PkgStatusArgs { target: args.target.clone(), json: args.json },
+            cfg,
+            fmt,
+        );
+    }
+
+    let as_json = args.json || fmt == OutputFormat::Json;
+    let run_check = args.check || args.strict;
+    let pkg_filter = args.pkg.as_deref().or(args.target.as_deref());
+
+    let paths = PkgPaths::resolve(cfg);
+    let rep = list_packages(&paths).map_err(|e| e.to_string())?;
+    let installed: Vec<_> = rep
+        .packages
+        .into_iter()
+        .filter(|p| !p.builtin && pkg_filter.is_none_or(|t| t == p.name))
+        .collect();
+
+    let cli_version = crate::build_version();
+    let mut payload = json!({
+        "config_path": paths.config_path,
+        "packages_dir": paths.packages_dir,
+        "lockfile_path": paths.lockfile_path,
+        "installed_count": installed.len(),
+        "packages": installed,
+        "providers": rep.providers,
+        "cli_version": cli_version,
+    });
+
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    let (mut triad_running, triad_line, slots_line, slots_drifted, drift_note, mut proc_lines): (
+        bool,
+        String,
+        String,
+        bool,
+        Option<String>,
+        Vec<String>,
+    );
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    {
+        triad_running = false;
+        proc_lines = Vec::new();
+    }
+    #[cfg(not(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    )))]
+    let (triad_running, triad_line, slots_line, slots_drifted, drift_note, proc_lines): (
+        bool,
+        String,
+        String,
+        bool,
+        Option<String>,
+        Vec<String>,
+    ) = (false, "unavailable".to_string(), "none".to_string(), false, None, Vec::new());
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+    let mut live_ui_port: Option<u16> = None;
+
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    {
+        let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), None)?;
+        let st = probe_supervisor_status(&layout.supervise_sock).await;
+        let mut active_slot: Option<String> = None;
+        let triad_val = if let Some(ref s) = st {
+            triad_running = true;
+            active_slot = s.active_slot.clone();
+            let procs = probe_supervisor_ps(&layout.supervise_sock)
+                .await
+                .or_else(|| s.processes.clone())
+                .unwrap_or_default();
+            let (ui_readyz, store_readyz) = match reqwest::Client::builder()
+                .no_proxy()
+                .timeout(IPC_PROBE_TIMEOUT)
+                .build()
+            {
+                Ok(client) => (
+                    probe_readyz_bool(&client, s.ui_url.as_deref()).await,
+                    probe_readyz_bool(&client, s.store_url.as_deref()).await,
+                ),
+                Err(_) => (None, None),
+            };
+            live_ui_port = s
+                .ui_url
+                .as_deref()
+                .and_then(|u| reqwest::Url::parse(u).ok())
+                .and_then(|u| u.port());
+            let phase = s.phase.as_deref().unwrap_or("running");
+            let ui_s = s.ui_url.as_deref().unwrap_or("-");
+            let ready_s = match (ui_readyz, store_readyz) {
+                (Some(true), Some(true)) => "readyz=ok",
+                _ => "readyz=degraded",
+            };
+            triad_line = format!(
+                "{phase} pid={} ui={ui_s} {ready_s}",
+                s.supervisor_pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+            );
+            for p in &procs {
+                proc_lines.push(format!(
+                    "{} pid={} running={} ready={} restarts={}{}",
+                    p.name,
+                    p.pid.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                    p.running,
+                    p.ready,
+                    p.restarts,
+                    p.url.as_deref().map(|u| format!(" url={u}")).unwrap_or_default()
+                ));
+            }
+            json!({
+                "running": true,
+                "phase": phase,
+                "supervisor_pid": s.supervisor_pid,
+                "uptime_ms": s.uptime_ms,
+                "ui_url": s.ui_url,
+                "store_url": s.store_url,
+                "ui_readyz": ui_readyz,
+                "store_readyz": store_readyz,
+                "active_slot": s.active_slot,
+                "processes": procs,
+                "supervise_sock": layout.supervise_sock,
+            })
+        } else {
+            triad_line = "stopped".to_string();
+            json!({
+                "running": false,
+                "phase": "stopped",
+                "supervisor_pid": Value::Null,
+                "ui_url": Value::Null,
+                "store_url": Value::Null,
+                "ui_readyz": Value::Null,
+                "store_readyz": Value::Null,
+                "active_slot": Value::Null,
+                "processes": [],
+                "supervise_sock": layout.supervise_sock,
+            })
+        };
+
+        let drift = inspect_cli_slot_drift(&layout, cfg);
+        let triad_slot_drift = triad_running
+            && drift.current_slot.is_some()
+            && active_slot.as_deref() != drift.current_slot.as_deref();
+        let quarantined = list_quarantined_slots(&layout);
+        slots_drifted = drift.drifted || triad_slot_drift;
+        drift_note = if let Some(ref r) = drift.drift_reason {
+            Some(r.clone())
+        } else if triad_slot_drift {
+            Some(format!(
+                "live supervisor active_slot={} differs from slots/current={}",
+                active_slot.as_deref().unwrap_or("none"),
+                drift.current_slot.as_deref().unwrap_or("none")
+            ))
+        } else {
+            None
+        };
+        let drift_tag = if slots_drifted { " DRIFT" } else { "" };
+        slots_line = format!(
+            "current={} lkg={}{drift_tag}",
+            drift.current_slot.as_deref().unwrap_or("none"),
+            drift.lkg_slot.as_deref().unwrap_or("none"),
+        );
+        let mut slots_val = serde_json::to_value(&drift).map_err(|e| e.to_string())?;
+        if let Some(obj) = slots_val.as_object_mut() {
+            obj.insert("triad_slot_drift".into(), json!(triad_slot_drift));
+            obj.insert("quarantined_slots".into(), json!(quarantined));
+        }
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("triad".into(), triad_val);
+            obj.insert("slots".into(), slots_val);
+        }
+    }
+
+    let mut service_line = "unavailable".to_string();
+    let mut tailscale_line = "unavailable".to_string();
+    let mut devices_line = "0 active".to_string();
+
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+    {
+        if let Ok(mut env) = SetupEnv::from_process() {
+            env.has_env_ui_token |= ui.is_some_and(crate::UiBackend::has_env_auth_token);
+            let (svc_val, svc_s) = collect_service_summary(&env, cfg, store);
+            let (ts_val, ts_s) = collect_tailscale_summary(&env, cfg, store, live_ui_port).await;
+            let (active_devs, total_devs) = collect_paired_devices_summary(&env, cfg, store, ui);
+            service_line = svc_s;
+            tailscale_line = ts_s;
+            devices_line = format!("{active_devs} active ({total_devs} total)");
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("service".into(), svc_val);
+                obj.insert("tailscale".into(), ts_val);
+                obj.insert(
+                    "paired_devices".into(),
+                    json!({ "active": active_devs, "total": total_devs }),
+                );
+            }
+        }
+    }
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
+    {
+        let _ = (
+            store,
+            ui,
+            &mut payload,
+            &mut service_line,
+            &mut tailscale_line,
+            &mut devices_line,
+            Value::Null,
+        );
+    }
+
+    #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
+    let doctor_report = if run_check {
+        let doc = super::secret::collect_doctor_report(pkg_filter, cfg, !as_json)?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("doctor".into(), serde_json::to_value(&doc).map_err(|e| e.to_string())?);
+        }
+        Some(doc)
+    } else {
+        None
+    };
+    #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
+    if run_check {
+        return Err(super::emit_missing_provider(
+            "status --check",
+            "contract:agent_runtime@1",
+            "pkg-services, pkg-turn",
+            fmt,
+        ));
+    }
+
+    if as_json {
+        style::print_json(&payload)?;
+    } else {
+        let t = style::Theme::stdout();
+        if t.is_human() {
+            let g = t.glyphs();
+            let path_max = t.columns.saturating_sub(30).max(20);
+            let cfg_str = paths.config_path.display().to_string();
+            let cfg_state = if paths.config_path.is_file() {
+                format!("{} {}", t.ok(g.ok), t.ok("exists"))
+            } else {
+                format!("{} {}", t.dim(g.dot), t.dim("not created"))
+            };
+            let pkg_str = paths.packages_dir.display().to_string();
+            let lock_str = paths.lockfile_path.display().to_string();
+            let lock_state = if paths.lockfile_path.is_file() {
+                format!("{} {}", t.ok(g.ok), t.ok("present"))
+            } else {
+                format!("{} {}", t.dim(g.dot), t.dim("none"))
+            };
+            let triad_styled = if triad_running {
+                format!("{} {}", t.ok(g.ok), t.ok(&triad_line))
+            } else {
+                format!("{} {}", t.dim(g.dot), t.dim(&triad_line))
+            };
+            let slots_styled = if slots_drifted {
+                format!("{} {}", t.warn(g.warn), t.warn(&slots_line))
+            } else {
+                t.code(&slots_line)
+            };
+            let badge = t.dim(&format!("v{cli_version}"));
+            let rows = [
+                ("Triad", triad_styled),
+                ("Service", t.dim(&service_line)),
+                ("Tailscale", t.dim(&tailscale_line)),
+                ("Slots", slots_styled),
+                ("Devices", t.dim(&devices_line)),
+                ("Config", format!("{}  {cfg_state}", t.accent(&t.fit_path(&cfg_str, path_max)))),
+                (
+                    "Packages",
+                    format!(
+                        "{}  {}",
+                        t.accent(&t.fit_path(&pkg_str, path_max)),
+                        t.bold(&format!("{} installed", installed.len()))
+                    ),
+                ),
+                ("Lockfile", format!("{}  {lock_state}", t.dim(&t.fit_path(&lock_str, path_max)))),
+            ];
+            println!("{}", t.card("imp status", Some(&badge), &rows));
+            if let Some(ref note) = drift_note {
+                println!("{}", t.warn_line(note));
+            }
+            for pl in &proc_lines {
+                println!("  {} {}", t.ok(g.dot), t.dim(pl));
+            }
+            if installed.is_empty() {
+                println!(
+                    "  {} {}",
+                    t.dim(g.dot),
+                    t.dim("No external packages (try `imp install <path>` or `imp pkg list --slots`).")
+                );
+            } else {
+                for p in &installed {
+                    let mark = if p.enabled { t.ok(g.ok) } else { t.dim(g.dot) };
+                    let st = if p.enabled { t.ok("enabled") } else { t.dim("disabled") };
+                    println!(
+                        "  {mark} {} {} {} {} {} {st}",
+                        t.bold(&format!("{:<18}", p.name)),
+                        t.accent(&format!("v{}", p.version)),
+                        t.dim(g.dot),
+                        t.dim(p.ring.as_str()),
+                        t.dim(g.dot),
+                    );
+                }
+            }
+        } else {
+            println!("Config:    {}", paths.config_path.display());
+            println!("Packages:  {} ({} installed)", paths.packages_dir.display(), installed.len());
+            println!("Version:   {cli_version}");
+            println!("Triad:     {triad_line}");
+            for pl in &proc_lines {
+                println!("  proc {pl}");
+            }
+            println!("Service:   {service_line}");
+            println!("Tailscale: {tailscale_line}");
+            println!("Slots:     {slots_line}");
+            if let Some(ref note) = drift_note {
+                println!("  [drift] {note}");
+            }
+            println!("Devices:   {devices_line}");
+            for p in &installed {
+                println!(
+                    "  {} v{} [{}] ({})",
+                    p.name,
+                    p.version,
+                    p.ring.as_str(),
+                    if p.enabled { "enabled" } else { "disabled" }
+                );
+            }
+        }
+        #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
+        if let Some(ref doc) = doctor_report {
+            super::secret::print_doctor_report(doc);
+        }
+    }
+
+    #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
+    if let Some(ref doc) = doctor_report {
+        super::secret::evaluate_doctor_report(doc, args.strict)?;
+    }
+    Ok(())
+}

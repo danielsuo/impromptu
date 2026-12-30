@@ -322,8 +322,22 @@ pub fn oss_embedded_ui() -> EmbeddedUi {
 
 pub async fn try_run_static_ui_from_env() -> Option<Result<(), String>> {
     let cli = impromptu::AgentCli::try_parse().ok()?;
-    let Some(impromptu::EngineCommand::Ui(ref args)) = cli.command else {
-        return None;
+    let owned_args;
+    let args = match cli.command.as_ref()? {
+        impromptu::EngineCommand::Ui(args) => args.as_ref(),
+        impromptu::EngineCommand::Serve { command: Some(sub), .. } => match sub.as_ref() {
+            impromptu::ServeSubcommand::Ui(serve_args)
+                if !serve_args.service && serve_args.is_static_mode() =>
+            {
+                owned_args = match serve_args.to_ui_cli_args() {
+                    Ok(a) => a,
+                    Err(e) => return Some(Err(e)),
+                };
+                &owned_args
+            }
+            _ => return None,
+        },
+        _ => return None,
     };
     if !args.is_static_mode() {
         return None;

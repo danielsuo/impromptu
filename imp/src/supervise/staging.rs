@@ -11,16 +11,19 @@ use crate::runtime::{
     scrub_child_env, scrub_std_child_env, write_file_atomic_mode, ChildProcessGroup,
 };
 use flate2::read::GzDecoder;
-use impromptu_core::pkg::runtime::parse_toml_str;
+use impromptu_core::pkg::runtime::{is_loopback_host, parse_toml_str};
 use impromptu_core::redact::redact_secrets;
 use impromptu_postgres_store::{
     backup_postgres_env_file, run_backup, BackupOptions, BackupReport, DEFAULT_BACKUP_KEEP,
 };
 use impromptu_services::auto_update::{
-    current_release_archive_triple, download_and_verify_release_archive, is_valid_executable_header,
-    load_upgrade_config, wait_for_readyz, ReleaseDownloadSpec, UpgradeConfig,
-    DEFAULT_MAX_STAGING_DISK_MB, DEFAULT_RELEASE_BASE_URL, DEFAULT_SIGNING_PUBKEY_PATH,
+    current_release_archive_triple, download_and_verify_release_archive, extract_sha256sums_entry,
+    is_valid_executable_header, load_upgrade_config, release_archive_filename,
+    validate_release_base_url, validate_release_tag, wait_for_readyz, ReleaseDownloadSpec,
+    UpgradeConfig, VerifiedReleaseArchive, DEFAULT_MAX_STAGING_DISK_MB, DEFAULT_RELEASE_BASE_URL,
+    DEFAULT_SIGNING_PUBKEY_PATH, INSTALL_METADATA_FILENAME, MAX_SHA256SUMS_BYTES,
 };
+use impromptu_services::plugin_setup::is_blocked_probe_host;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -162,13 +165,18 @@ fn check_optional_config_file(path: &Path) -> Result<bool, String> {
 /// home directory.
 pub fn load_layout_upgrade_config(layout: &SuperviseLayout) -> Result<UpgradeConfig, String> {
     if let Some(ref p) = layout.config_path {
-        if check_optional_config_file(p)? {
+        let has_cfg = check_optional_config_file(p)?;
+        let has_meta = p.file_name().is_some()
+            && check_optional_config_file(&p.with_file_name(INSTALL_METADATA_FILENAME))?;
+        if has_cfg || has_meta {
             return load_upgrade_config(Some(p));
         }
         return Ok(UpgradeConfig::default());
     }
     let candidate = layout.config_dir.join("config.toml");
-    if check_optional_config_file(&candidate)? {
+    let has_cfg = check_optional_config_file(&candidate)?;
+    let has_meta = check_optional_config_file(&layout.config_dir.join(INSTALL_METADATA_FILENAME))?;
+    if has_cfg || has_meta {
         return load_upgrade_config(Some(&candidate));
     }
     Ok(UpgradeConfig::default())
@@ -996,6 +1004,389 @@ pub async fn stage_candidate_into_slot(
     .await;
 
     match staged_res {
+        Ok(manifest) => Ok((staging_dir, manifest)),
+        Err(e) => {
+            cleanup_staging_slot_dir(&staging_dir);
+            Err(e)
+        }
+    }
+}
+
+/// Environment variable overriding the GitHub Release base URL (matches `install.sh`).
+/// When explicitly set, loopback `http://` is permitted for hermetic local testing while
+/// non-loopback `http://` and private/internal hosts remain rejected.
+pub const ENV_IMP_RELEASE_BASE_URL: &str = "IMP_RELEASE_BASE_URL";
+const RELEASE_CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RELEASE_CHANNEL_REDIRECTS: usize = 5;
+
+/// Parameters for streaming SHA-256-verified (and optionally Ed25519-signed) GitHub Release
+/// channel downloads used by `imp upgrade`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseChannelDownloadSpec {
+    pub release_base_url: String,
+    pub tag: String,
+    pub target_triple: String,
+    /// When `Some`, delegates to [`download_and_verify_release_archive`] requiring a valid
+    /// 64-byte raw Ed25519 `SHA256SUMS.sig` (`INV-CLOUD-02`).
+    pub signing_pubkey_path: Option<PathBuf>,
+    pub max_archive_bytes: u64,
+    pub allow_loopback_http: bool,
+    pub timeout: Duration,
+}
+
+/// Normalizes a user- or detector-supplied release version (`0.1.2` or `v0.1.2`) into a validated
+/// `vMAJOR.MINOR.PATCH[-prerelease]` release tag.
+pub fn normalize_release_tag(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        validate_release_tag(&format!("v{trimmed}"))
+    } else {
+        validate_release_tag(trimmed)
+    }
+}
+
+/// Extracts the unique validated release tag for `target_triple` from a `SHA256SUMS` document
+/// containing `imp-<tag>-<target_triple>.tar.gz` (matching `install.sh`).
+pub fn extract_release_tag_from_sha256sums(
+    sha256sums: &[u8],
+    target_triple: &str,
+) -> Result<String, String> {
+    if sha256sums.is_empty() {
+        return Err("SHA256SUMS is empty".into());
+    }
+    if sha256sums.len() > MAX_SHA256SUMS_BYTES {
+        return Err(format!("SHA256SUMS exceeds {MAX_SHA256SUMS_BYTES} byte limit"));
+    }
+    let text =
+        std::str::from_utf8(sha256sums).map_err(|_| "SHA256SUMS is not valid UTF-8".to_string())?;
+    let suffix = format!("-{target_triple}.tar.gz");
+    let mut matched: Option<(String, String)> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if bytes.len() < 67 || bytes[64] != b' ' || !matches!(bytes[65], b' ' | b'*') {
+            return Err("malformed SHA256SUMS entry".into());
+        }
+        let name = &line[66..];
+        if let Some(tag_raw) = name.strip_prefix("imp-").and_then(|r| r.strip_suffix(&suffix)) {
+            let tag = validate_release_tag(tag_raw)?;
+            if matched.is_some() {
+                return Err(format!(
+                    "SHA256SUMS lists multiple archives for target '{target_triple}'"
+                ));
+            }
+            matched = Some((tag, name.to_string()));
+        }
+    }
+    let (tag, archive_name) = matched.ok_or_else(|| {
+        format!("SHA256SUMS does not list an archive for target '{target_triple}'")
+    })?;
+    // Reuse strict full-file digest/duplicate validation.
+    let _ = extract_sha256sums_entry(sha256sums, &archive_name)?;
+    Ok(tag)
+}
+
+fn validate_release_channel_redirect(url: &reqwest::Url) -> Result<(), String> {
+    let raw = url.as_str();
+    if raw.len() > 4096 || raw.contains('\\') {
+        return Err("redirect URL is oversized or contains backslash".into());
+    }
+    if url.scheme() != "https" {
+        return Err("redirect URL must stay on strict https://".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("redirect URL must not contain embedded credentials".into());
+    }
+    let host = url.host_str().ok_or_else(|| "redirect URL is missing a host".to_string())?;
+    if url.port_or_known_default().is_none_or(|p| p == 0) {
+        return Err("redirect URL port must be non-zero".into());
+    }
+    if is_blocked_probe_host(host) {
+        return Err("redirect URL host must not be loopback, private, or internal".into());
+    }
+    Ok(())
+}
+
+fn build_release_channel_client(
+    base_url: &str,
+    allow_loopback_http: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let parsed =
+        reqwest::Url::parse(base_url).map_err(|_| "invalid release_base_url".to_string())?;
+    let is_loopback_http = allow_loopback_http
+        && parsed.scheme() == "http"
+        && parsed.host_str().is_some_and(is_loopback_host);
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(timeout.min(RELEASE_CHANNEL_CONNECT_TIMEOUT))
+        .timeout(timeout);
+    if is_loopback_http {
+        builder = builder.no_proxy().redirect(reqwest::redirect::Policy::none());
+    } else {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_RELEASE_CHANNEL_REDIRECTS {
+                return attempt.error("too many release download redirects");
+            }
+            if let Err(err) = validate_release_channel_redirect(attempt.url()) {
+                return attempt.error(format!("blocked release download redirect: {err}"));
+            }
+            attempt.follow()
+        });
+        builder = builder.https_only(true).redirect(policy);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("failed building release download HTTP client: {e}"))
+}
+
+async fn fetch_bounded_release_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut resp = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, format!("impromptu/{}", crate::build_version()))
+        .send()
+        .await
+        .map_err(|e| format!("failed fetching {label}: {e}"))?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(format!("fetching {label} returned HTTP {}", resp.status().as_u16()));
+    }
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+        return Err(format!("{label} exceeds {max_bytes} byte limit"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading {label}: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label} exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn ct_eq_hex(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Resolves the latest release tag for `target_triple` by fetching
+/// `{release_base_url}/latest/download/SHA256SUMS`.
+pub async fn fetch_latest_release_tag_from_base_url(
+    release_base_url: &str,
+    target_triple: &str,
+    allow_loopback_http: bool,
+    timeout: Duration,
+) -> Result<String, String> {
+    let base = validate_release_base_url(release_base_url, allow_loopback_http)?;
+    let client = build_release_channel_client(&base, allow_loopback_http, timeout)?;
+    let sums = fetch_bounded_release_bytes(
+        &client,
+        &format!("{base}/latest/download/SHA256SUMS"),
+        "latest SHA256SUMS",
+        MAX_SHA256SUMS_BYTES,
+    )
+    .await?;
+    extract_release_tag_from_sha256sums(&sums, target_triple)
+}
+
+/// Downloads `SHA256SUMS` and streams `imp-<tag>-<target_triple>.tar.gz` to a `0600` temp file,
+/// verifying its SHA-256 digest before atomically finalizing. When `signing_pubkey_path` is set,
+/// delegates to [`download_and_verify_release_archive`] so Ed25519 `SHA256SUMS.sig` verification
+/// stays fail-closed (`INV-CLOUD-02`).
+pub async fn download_and_verify_release_channel_archive(
+    spec: &ReleaseChannelDownloadSpec,
+    dest_dir: &Path,
+) -> Result<VerifiedReleaseArchive, String> {
+    use tokio::io::AsyncWriteExt as _;
+
+    if let Some(ref signing_pubkey_path) = spec.signing_pubkey_path {
+        return download_and_verify_release_archive(
+            &ReleaseDownloadSpec {
+                release_base_url: spec.release_base_url.clone(),
+                tag: spec.tag.clone(),
+                target_triple: spec.target_triple.clone(),
+                signing_pubkey_path: signing_pubkey_path.clone(),
+                max_archive_bytes: spec.max_archive_bytes,
+                allow_loopback_http: spec.allow_loopback_http,
+                timeout: spec.timeout,
+            },
+            dest_dir,
+        )
+        .await;
+    }
+
+    if spec.max_archive_bytes == 0 {
+        return Err("max_archive_bytes must be > 0".into());
+    }
+    let base = validate_release_base_url(&spec.release_base_url, spec.allow_loopback_http)?;
+    let tag = validate_release_tag(&spec.tag)?;
+    let archive_name = release_archive_filename(&tag, &spec.target_triple)?;
+    let client = build_release_channel_client(&base, spec.allow_loopback_http, spec.timeout)?;
+
+    let dl_prefix = format!("{base}/download/{tag}");
+    let sums = fetch_bounded_release_bytes(
+        &client,
+        &format!("{dl_prefix}/SHA256SUMS"),
+        "SHA256SUMS",
+        MAX_SHA256SUMS_BYTES,
+    )
+    .await?;
+    let expected_sha256 = extract_sha256sums_entry(&sums, &archive_name)?;
+
+    let mut resp = client
+        .get(format!("{dl_prefix}/{archive_name}"))
+        .header(reqwest::header::USER_AGENT, format!("impromptu/{}", crate::build_version()))
+        .send()
+        .await
+        .map_err(|e| format!("failed fetching release archive '{archive_name}': {e}"))?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(format!(
+            "fetching release archive '{archive_name}' returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    if resp.content_length().is_some_and(|len| len > spec.max_archive_bytes) {
+        return Err(format!(
+            "release archive '{archive_name}' exceeds max_archive_bytes ({})",
+            spec.max_archive_bytes
+        ));
+    }
+
+    ensure_private_dir_strict(dest_dir)?;
+    let seq = super::TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dest_dir.join(format!(".{archive_name}.part.{}.{seq}", std::process::id()));
+    let final_path = dest_dir.join(&archive_name);
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut out = open_opts
+        .open(&tmp_path)
+        .await
+        .map_err(|e| format!("failed creating temp archive '{}': {e}", tmp_path.display()))?;
+
+    let stream_res: Result<(u64, String), String> = (async {
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("failed streaming release archive '{archive_name}': {e}"))?
+        {
+            total = total
+                .checked_add(chunk.len() as u64)
+                .filter(|&n| n <= spec.max_archive_bytes)
+                .ok_or_else(|| {
+                    format!(
+                        "release archive '{archive_name}' exceeds max_archive_bytes ({})",
+                        spec.max_archive_bytes
+                    )
+                })?;
+            hasher.update(&chunk);
+            out.write_all(&chunk)
+                .await
+                .map_err(|e| format!("failed writing temp archive: {e}"))?;
+        }
+        if total == 0 {
+            return Err(format!("release archive '{archive_name}' is empty"));
+        }
+        out.flush().await.map_err(|e| format!("failed flushing temp archive: {e}"))?;
+        out.sync_all().await.map_err(|e| format!("failed syncing temp archive: {e}"))?;
+        Ok((total, hex::encode(hasher.finalize())))
+    })
+    .await;
+    drop(out);
+
+    let (bytes, actual_sha256) = match stream_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+    if !ct_eq_hex(actual_sha256.as_bytes(), expected_sha256.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "release archive '{archive_name}' SHA-256 mismatch: got {actual_sha256}, expected {expected_sha256}"
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed finalizing verified archive '{}': {e}",
+            final_path.display()
+        ));
+    }
+    Ok(VerifiedReleaseArchive {
+        archive_name,
+        archive_path: final_path,
+        sha256: actual_sha256,
+        bytes,
+        tag,
+        target_triple: spec.target_triple.clone(),
+    })
+}
+
+/// Downloads, SHA-256-verifies, and two-pass-extracts a GitHub Release archive into an isolated
+/// `slots/staging-<run_id>/` directory ready for `ApplyUpdate { staging_dir }` or standalone apply.
+pub async fn stage_release_channel_archive(
+    layout: &SuperviseLayout,
+    run_id: &str,
+    slot_id: &str,
+    spec: &ReleaseChannelDownloadSpec,
+) -> Result<(PathBuf, SlotManifest), String> {
+    let clean_run = validate_run_id(run_id)?;
+    let clean_slot = validate_slot_id(slot_id)?;
+    let staging_dir = create_staging_slot_dir(layout, &clean_run)?;
+    let res: Result<SlotManifest, String> = (async {
+        let dl_dir = staging_dir.join(".download");
+        let verified = download_and_verify_release_channel_archive(spec, &dl_dir).await?;
+        let pkg_name = verified
+            .archive_name
+            .strip_suffix(".tar.gz")
+            .ok_or_else(|| "unexpected release archive suffix".to_string())?
+            .to_string();
+        let remaining_budget = spec.max_archive_bytes.saturating_sub(verified.bytes);
+        let archive_path = verified.archive_path.clone();
+        let stage_target = staging_dir.clone();
+        let mut files = tokio::task::spawn_blocking(move || {
+            extract_release_tar_gz_streaming(&archive_path, &pkg_name, &stage_target, remaining_budget)
+        })
+        .await
+        .map_err(|e| format!("release archive extraction task failed: {e}"))??;
+        let _ = fs::remove_dir_all(&dl_dir);
+        let bin_sha256 = sha256_file_hex(&staging_dir.join("bin/imp"))?;
+        files.insert("bin/imp".to_string(), bin_sha256.clone());
+        let manifest = SlotManifest {
+            schema_version: 1,
+            slot_id: clean_slot,
+            version: Some(verified.tag.trim_start_matches('v').to_string()),
+            git_sha: Some(verified.tag),
+            bin_sha256,
+            created_at_ms: now_epoch_ms(),
+            files,
+        };
+        write_slot_manifest(&staging_dir, &manifest)?;
+        Ok(manifest)
+    })
+    .await;
+    match res {
         Ok(manifest) => Ok((staging_dir, manifest)),
         Err(e) => {
             cleanup_staging_slot_dir(&staging_dir);

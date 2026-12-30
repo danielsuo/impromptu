@@ -1513,3 +1513,241 @@ async fn t_cloud_02_cloud_target_ssrf_pair_exchange_and_secret_in_uri_guards() {
     assert_eq!(exchange_req.body, json!({ "code": "PAIR-123", "device_label": "my-box" }));
 }
 
+#[tokio::test]
+async fn release_channel_bare_upgrade_check_download_sha256_and_mismatch() {
+    let tmp = tempfile::Builder::new()
+        .prefix("imp-rel-")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let home = tmp.path().join("h");
+    let xdg_cfg = tmp.path().join("c");
+    let cfg_dir = xdg_cfg.join("impromptu");
+    let xdg_state = tmp.path().join("s");
+    let data_dir = xdg_state.join("impromptu");
+    let install_dir = home.join(".local/bin");
+    let installed_imp = install_dir.join("imp");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+
+    let src_imp = common::find_imp_binary();
+    fs::copy(&src_imp, &installed_imp).unwrap();
+    fs::set_permissions(&installed_imp, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backing = tmp.path().join("imp-rel-backing");
+    fs::copy(&src_imp, &backing).unwrap();
+    fs::set_permissions(&backing, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let tag = "v9.9.9";
+    let triple = current_release_archive_triple().expect("triple");
+    let pkg_name = format!("imp-{tag}-{triple}");
+    let archive_name = format!("{pkg_name}.tar.gz");
+    let wrapper = format!(
+        "#!/bin/sh\nset -eu\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--version\" ]; then\n  echo 'imp 9.9.9'\n  exit 0\nfi\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--build-info\" ]; then\n  echo '{{\"name\":\"imp\",\"version\":\"9.9.9\",\"build_rev\":\"{tag}\"}}'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+        backing.display()
+    );
+    let entry_name = format!("{pkg_name}/bin/imp");
+    let tgz = build_tar_gz(&[TarEntry {
+        name: &entry_name,
+        mode: 0o755,
+        typeflag: b'0',
+        linkname: "",
+        data: wrapper.as_bytes(),
+    }]);
+    let good_sums = format!("{}  {archive_name}\n", sha256_hex(&tgz));
+    let bad_sums = format!("{}  {archive_name}\n", "0".repeat(64));
+
+    let assets = Arc::new(Mutex::new(HashMap::from([
+        ("/latest/download/SHA256SUMS".to_string(), good_sums.as_bytes().to_vec()),
+        (format!("/download/{tag}/SHA256SUMS"), bad_sums.as_bytes().to_vec()),
+        (format!("/download/{tag}/{archive_name}"), tgz),
+    ])));
+    let (base_url, srv_handle) = start_binary_release_server(Arc::clone(&assets)).await;
+
+    // Default `channel = "release"` install.toml (no explicit [upgrade.updater]) + ephemeral UI port.
+    fs::write(
+        cfg_dir.join("install.toml"),
+        format!(
+            "channel = \"release\"\nrepo = \"danielsuo/impromptu\"\ninstall_dir = \"{}\"\n",
+            install_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::write(cfg_dir.join("config.toml"), "[ui]\nport = 0\n").unwrap();
+
+    let run_imp = |args: Vec<String>| {
+        let bin = installed_imp.clone();
+        let home = home.clone();
+        let xdg_cfg = xdg_cfg.clone();
+        let xdg_state = xdg_state.clone();
+        let base_url = base_url.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(&bin);
+            cmd.env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &xdg_cfg)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("IMP_RELEASE_BASE_URL", &base_url)
+                .env("NO_COLOR", "1")
+                .env_remove("IMP_CONFIG_PATH")
+                .env_remove("IMP_STORE_PATH")
+                .env_remove("IMP_INSTALL_DIR")
+                .env_remove("IMP_AGENT")
+                .args(&args);
+            cmd.output().expect("run imp")
+        })
+    };
+
+    // 1. `imp upgrade --check --json` discovers v9.9.9.
+    let chk = run_imp(vec!["upgrade".into(), "--check".into(), "--json".into()])
+        .await
+        .unwrap();
+    assert!(chk.status.success(), "stderr={}", String::from_utf8_lossy(&chk.stderr));
+    let chk_v: Value = serde_json::from_slice(&chk.stdout).unwrap();
+    assert_eq!(chk_v["available"], true);
+    assert_eq!(chk_v["candidate"]["target_rev"], tag);
+
+    // 2. `imp upgrade --dry-run --json` uses `github_release` (never `manual_release`).
+    let dry = run_imp(vec!["upgrade".into(), "--dry-run".into(), "--json".into()])
+        .await
+        .unwrap();
+    assert!(dry.status.success(), "stderr={}", String::from_utf8_lossy(&dry.stderr));
+    let dry_v: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_v["dry_run"], true);
+    assert_eq!(dry_v["updater"], "github_release");
+    assert_eq!(dry_v["target_tag"], tag);
+
+    // 3. Corrupted SHA256SUMS fails closed and leaves zero `staging-*` dirs.
+    let bad = run_imp(vec![
+        "upgrade".into(),
+        "--version".into(),
+        tag.into(),
+        "--data-dir".into(),
+        data_dir.display().to_string(),
+        "--soak-secs".into(),
+        "0".into(),
+        "--json".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(!bad.status.success(), "corrupted SHA256SUMS must fail");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("SHA-256 mismatch"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let leftover_staging: Vec<_> = fs::read_dir(data_dir.join("slots"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("staging-"))
+        .collect();
+    assert!(leftover_staging.is_empty(), "leftover staging dirs: {leftover_staging:?}");
+
+    // 4. Valid SHA256SUMS: bare `imp upgrade` downloads, verifies, stages, applies, and syncs CLI.
+    assets
+        .lock()
+        .unwrap()
+        .insert(format!("/download/{tag}/SHA256SUMS"), good_sums.as_bytes().to_vec());
+    let ok = run_imp(vec![
+        "upgrade".into(),
+        "--data-dir".into(),
+        data_dir.display().to_string(),
+        "--soak-secs".into(),
+        "0".into(),
+        "--json".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(
+        ok.status.success(),
+        "bare upgrade failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let ok_v: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(ok_v["ok"], true);
+    assert_eq!(ok_v["canary_passed"], true);
+    assert_eq!(ok_v["new_slot"], "slot-v9.9.9");
+    assert_eq!(ok_v["cli_sync"]["status"], "synced");
+    assert_eq!(
+        fs::canonicalize(&installed_imp).unwrap(),
+        fs::canonicalize(data_dir.join("slots/current/bin/imp")).unwrap()
+    );
+    let ver = run_imp(vec!["--version".into()]).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "imp 9.9.9");
+
+    // 5. `[upgrade] enabled = false` blocks bare release upgrade without `--force`, and
+    //    `--version <current> --force` picks a fresh slot instead of colliding with `slot-v9.9.9`.
+    fs::write(cfg_dir.join("config.toml"), "[ui]\nport = 0\n[upgrade]\nenabled = false\n").unwrap();
+    let disabled = run_imp(vec![
+        "upgrade".into(),
+        "--data-dir".into(),
+        data_dir.display().to_string(),
+        "--dry-run".into(),
+        "--json".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(!disabled.status.success(), "enabled=false must block without --force");
+    assert!(String::from_utf8_lossy(&disabled.stderr).contains("enabled = false"));
+    let forced = run_imp(vec![
+        "upgrade".into(),
+        "--version".into(),
+        tag.into(),
+        "--data-dir".into(),
+        data_dir.display().to_string(),
+        "--soak-secs".into(),
+        "0".into(),
+        "--force".into(),
+        "--json".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(
+        forced.status.success(),
+        "forced reinstall failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&forced.stdout),
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let forced_v: Value = serde_json::from_slice(&forced.stdout).unwrap();
+    let forced_slot = forced_v["new_slot"].as_str().expect("new_slot");
+    assert!(forced_slot.starts_with("slot-v9.9.9-"), "expected fresh slot, got {forced_slot}");
+
+    // 6. Custom updater rejects `--version` instead of silently ignoring it.
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "[ui]\nport = 0\n[upgrade]\napply_cmd = [\"/bin/true\"]\n",
+    )
+    .unwrap();
+    let custom_ver = run_imp(vec!["upgrade".into(), "--version".into(), tag.into(), "--json".into()])
+        .await
+        .unwrap();
+    assert!(!custom_ver.status.success());
+    assert!(String::from_utf8_lossy(&custom_ver.stderr).contains("--version is not supported"));
+
+    // 7. Cloud `mode = "release_artifact"` still fails closed without signing key / sig (INV-CLOUD-02).
+    let missing_key = tmp.path().join("missing-key.pub");
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[ui]\nport = 0\n[upgrade]\nmode = \"release_artifact\"\nallow_source_build = false\nsigning_pubkey_path = \"{}\"\n",
+            missing_key.display()
+        ),
+    )
+    .unwrap();
+    let cloud_fail = run_imp(vec![
+        "upgrade".into(),
+        "--version".into(),
+        tag.into(),
+        "--data-dir".into(),
+        data_dir.display().to_string(),
+        "--force".into(),
+        "--json".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(!cloud_fail.status.success(), "release_artifact mode must require signing pubkey");
+
+    srv_handle.abort();
+}
+

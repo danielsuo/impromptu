@@ -73,6 +73,7 @@ fn cli_up_parses_supervised_detach_port_and_data_dir() {
             detach: false,
             port: Some(8899),
             data_dir: Some(PathBuf::from("/tmp/imp-state")),
+            ..Default::default()
         }))
     );
 
@@ -85,6 +86,7 @@ fn cli_up_parses_supervised_detach_port_and_data_dir() {
             detach: true,
             port: Some(0),
             data_dir: None,
+            ..Default::default()
         }))
     );
 

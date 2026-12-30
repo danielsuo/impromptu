@@ -187,6 +187,18 @@ description = "Sample API key"
     let doc_pre =
         run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--plugin", "sample", "--strict", "--json"], None);
     assert!(!doc_pre.status.success(), "doctor --strict must fail when setup incomplete");
+    let status_check_strict = run_imp(
+        &home,
+        &bin_dir,
+        &cfg_path,
+        &["status", "--check", "--strict", "--pkg", "sample", "--json"],
+        None,
+    );
+    assert!(
+        !status_check_strict.status.success(),
+        "status --check --strict must fail when setup incomplete: stdout={}",
+        String::from_utf8_lossy(&status_check_strict.stdout)
+    );
 
     // 3. `imp pkg setup sample --install --dry-run --json` previews without executing;
     //    `--install` without `--yes` on non-TTY refuses DoorClass::OneWay; `--install --yes` installs!
