@@ -56,9 +56,40 @@ pub fn is_declarative_policy_node_id(id: &str) -> bool {
 
 /// Wire-compatible mirror of the host's volatile boot-scoped HPKE public-key node
 /// (`specs/cloud.md` §4.3 Path A; carries public-key material only, never secrets).
-pub(super) const HOST_SEAL_KEY_NODE_ID: &str = "system:host_seal_key";
+pub(crate) const HOST_SEAL_KEY_NODE_ID: &str = "system:host_seal_key";
 /// Sole principal permitted to publish, read back, and CAS-rotate `system:host_seal_key`.
 pub(super) const HOST_SEAL_KEY_WRITER_PRINCIPAL: &str = "agent:lead";
+/// Prefix reserved for host/system nodes excluded from the `Guest` owner-read fallback.
+const SYSTEM_NODE_ID_PREFIX: &str = "system:";
+
+/// Returns `true` when `id` (trimmed) names a global control-plane node that no `ScopeToken` may
+/// mutate (`store:meta`, `system:maintenance`, `system:host_seal_key`, or [`ALL_POLICY_NODE_IDS`]).
+pub(crate) fn is_global_control_plane_node_id(id: &str) -> bool {
+    let clean = id.trim();
+    clean == super::STORE_META_NODE_ID
+        || clean == crate::command_loop::SYSTEM_MAINTENANCE_NODE_ID
+        || clean == HOST_SEAL_KEY_NODE_ID
+        || is_declarative_policy_node_id(clean)
+}
+
+/// Returns `true` when `table` (trimmed, ASCII case-insensitive) names `store_members`.
+pub(crate) fn is_store_members_table_name(table: &str) -> bool {
+    table
+        .trim()
+        .eq_ignore_ascii_case(crate::backend::STORE_MEMBERS_TABLE)
+}
+
+/// Returns `true` when a `Guest` with `guest_allow_read_own_node` enabled may read `node_id` via
+/// self-identity (`clean == principal`) or the `owner == principal` fallback (excluding
+/// `system:`-prefixed node IDs from the owner fallback).
+pub(super) fn guest_can_read_own_node(node_id: &str, node_owner: &str, principal: &str) -> bool {
+    let clean = node_id.trim();
+    if clean == principal {
+        return true;
+    }
+    let bare = clean.strip_prefix("node:").unwrap_or(clean).trim();
+    !bare.starts_with(SYSTEM_NODE_ID_PREFIX) && node_owner.trim() == principal
+}
 
 /// Returns `true` strictly when `principal` is `agent:lead` accessing its own
 /// `system:host_seal_key` public-key node (`owner == "agent:lead"`).

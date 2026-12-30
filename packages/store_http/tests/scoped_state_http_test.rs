@@ -3882,3 +3882,617 @@ async fn scoped_try_read_table_http_blocks_omitted_and_retyped_scope_id() {
 
     fx.handle.shutdown().await.expect("shutdown");
 }
+
+struct RemoteRpcSpyBackend {
+    inner: Arc<dyn StoreBackend>,
+    commits: std::sync::atomic::AtomicUsize,
+    ensures: std::sync::atomic::AtomicUsize,
+}
+
+impl RemoteRpcSpyBackend {
+    fn new(inner: Arc<dyn StoreBackend>) -> Self {
+        Self {
+            inner,
+            commits: std::sync::atomic::AtomicUsize::new(0),
+            ensures: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl StoreBackend for RemoteRpcSpyBackend {
+    fn ensure_table(&self, schema: &impromptu_store::TableSchema) -> Result<(), String> {
+        self.ensures.fetch_add(1, Ordering::SeqCst);
+        self.inner.ensure_table(schema)
+    }
+
+    fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        self.ensures.fetch_add(1, Ordering::SeqCst);
+        self.inner.ensure_table_spec(spec)
+    }
+
+    fn commit(
+        &self,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<impromptu_store::CommitResult, impromptu_store::CommitError> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.inner.commit(pre, ops)
+    }
+
+    fn commit_as_caller(
+        &self,
+        caller: &str,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+        delegated_tags: &[String],
+    ) -> Result<impromptu_store::CommitResult, impromptu_store::CommitError> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.inner.commit_as_caller(caller, pre, ops, delegated_tags)
+    }
+
+    fn commit_with_meta(
+        &self,
+        caller: &str,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+        meta: &impromptu_store::CommitMeta,
+    ) -> Result<impromptu_store::CommitResult, impromptu_store::CommitError> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.inner.commit_with_meta(caller, pre, ops, meta)
+    }
+
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        self.inner.read(req)
+    }
+
+    fn try_read_table(
+        &self,
+        schema: &impromptu_store::TableSchema,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.inner.try_read_table(schema, req)
+    }
+
+    fn try_read_table_spec(
+        &self,
+        spec: &TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.inner.try_read_table_spec(spec, req)
+    }
+
+    fn subscribe(&self, handles: &[Handle]) -> impromptu_store::StoreSubscription {
+        self.inner.subscribe(handles)
+    }
+
+    fn subscribe_all(&self) -> impromptu_store::StoreSubscription {
+        self.inner.subscribe_all()
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
+    }
+
+    fn is_remote_rpc(&self) -> bool {
+        true
+    }
+
+    fn deleted_node_tags(&self, id: &str) -> Option<Vec<String>> {
+        self.inner.deleted_node_tags(id)
+    }
+}
+
+fn http_node_mutation_ops(
+    target: &str,
+    tags: &[&str],
+    body: Value,
+    patch: Value,
+    remove_tag: &str,
+) -> Vec<(&'static str, CommitOp)> {
+    vec![
+        (
+            "PutNode",
+            CommitOp::PutNode {
+                id: Some(target.to_string()),
+                tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                owner: OMITTED_ACTOR.into(),
+                body,
+            },
+        ),
+        (
+            "PatchNode",
+            CommitOp::PatchNode {
+                id: target.to_string(),
+                patch,
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+        (
+            "DeleteNode",
+            CommitOp::DeleteNode {
+                id: target.to_string(),
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+        (
+            "AddTags",
+            CommitOp::AddTags {
+                id: target.to_string(),
+                tags: vec!["extra".into()],
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+        (
+            "RemoveTags",
+            CommitOp::RemoveTags {
+                id: target.to_string(),
+                tags: vec![remove_tag.to_string()],
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+    ]
+}
+
+async fn start_control_plane_http_fixture(
+    mode: &str,
+) -> (Fixture, Store, Option<Arc<RemoteRpcSpyBackend>>) {
+    let now = Arc::new(AtomicI64::new(BASE_NOW_MS));
+    let now_ref = Arc::clone(&now);
+    let clock: ClockFn = Arc::new(move || now_ref.load(Ordering::SeqCst));
+    let raw = Arc::new(MemoryBackend::new().with_clock(Arc::clone(&clock)));
+    let backing = Store::from_backend(raw.clone());
+    let (server_store, spy) = match mode {
+        "hooked" => (backing.clone(), None),
+        "unhooked" => (Store::from_backend_unhooked(raw), None),
+        "remote_rpc" => {
+            let spy = Arc::new(RemoteRpcSpyBackend::new(backing.as_hooked_backend()));
+            let st = Store::from_backend_unhooked(Arc::clone(&spy) as Arc<dyn StoreBackend>);
+            assert!(st.hooks().is_none() && st.backend().is_remote_rpc());
+            (st, Some(spy))
+        }
+        other => panic!("unknown mode {other}"),
+    };
+    let auth = make_auth(Some(Arc::clone(&clock)));
+    auth.insert(
+        "tok-agent-lead",
+        TokenGrant::bearer(Principal::parse("agent:lead").unwrap(), AuthScope::Peer),
+    )
+    .unwrap();
+    let store_uid = server_store.sync_meta().expect("sync_meta").store_uid;
+    let server = StoreHttpServer::from_store(server_store.clone())
+        .auth_backend(auth)
+        .auth_clock(clock)
+        .scope_token_secret(SECRET_A)
+        .sse_heartbeat_interval(Duration::from_secs(60))
+        .sse_revocation_poll_interval(Duration::from_secs(60))
+        .build()
+        .expect("build server");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let handle = server.spawn(listener).expect("spawn");
+    (
+        Fixture {
+            handle,
+            store: server_store,
+            store_uid,
+            now,
+            client: http_client(),
+        },
+        backing,
+        spy,
+    )
+}
+
+#[tokio::test]
+async fn scoped_http_blocks_global_control_plane_and_atomic_store_members_ensure() {
+    use impromptu_store::policy::{PolicyDocBundle, ALL_POLICY_NODE_IDS, STORE_META_NODE_ID};
+
+    const SEAL: &str = "system:host_seal_key";
+    const MAINT: &str = "system:maintenance";
+    const LEAD_TOKEN: &str = "tok-agent-lead";
+    let default_docs = PolicyDocBundle::default().to_raw_docs().unwrap();
+    let mut owner_targets: Vec<&str> = vec![STORE_META_NODE_ID, MAINT, SEAL];
+    owner_targets.extend_from_slice(&ALL_POLICY_NODE_IDS);
+
+    let sm_spec = |name: &str| {
+        TableSpec::new(
+            name,
+            "principal",
+            vec![
+                ColSpec::new("principal", ColType::Text),
+                ColSpec::new("role", ColType::Text),
+                ColSpec::new("status", ColType::Text),
+                ColSpec::nullable("scope_id", ColType::Text),
+            ],
+        )
+        .with_versioned(true)
+    };
+    let normal_spec = items_table_spec();
+
+    for mode in ["hooked", "unhooked", "remote_rpc"] {
+        let (fx, backing, spy) = start_control_plane_http_fixture(mode).await;
+        fx.create_scope(ALICE_TOKEN, "proj-a").await;
+        fx.create_scope(ALICE_TOKEN, "default").await;
+
+        let mut tokens = Vec::new();
+        for scope in ["proj-a", "default"] {
+            let lead_tok = fx
+                .mint_token(ALICE_TOKEN, "agent:lead", &[scope], &[scope], BASE_NOW_MS + TTL_MS)
+                .await
+                .token;
+            let owner_tok = fx
+                .mint_token(ALICE_TOKEN, "human:alice", &[scope], &[scope], BASE_NOW_MS + TTL_MS)
+                .await
+                .token;
+            let w1_tok = fx
+                .mint_token(ALICE_TOKEN, "agent:w1", &[scope], &[scope], BASE_NOW_MS + TTL_MS)
+                .await
+                .token;
+            tokens.push((scope, lead_tok, owner_tok, w1_tok));
+        }
+
+        // Atomic POST /api/v1/tables/ensure: [normal_table, store_members] (and padded/uppercase)
+        // returns 403 and leaves normal_table and store_members uncreated (0 DDL).
+        for (scope, _, owner_tok, w1_tok) in &tokens {
+            for (who, tok) in [("owner", owner_tok), ("agent", w1_tok)] {
+                for bad_name in ["store_members", " STORE_MEMBERS "] {
+                    if let Some(ref s) = spy {
+                        s.ensures.store(0, Ordering::SeqCst);
+                    }
+                    let resp = fx
+                        .client
+                        .post(fx.url("/api/v1/tables/ensure"))
+                        .bearer_auth(tok)
+                        .json(&json!({ "tables": [normal_spec, sm_spec(bad_name)] }))
+                        .send()
+                        .await
+                        .expect("tables/ensure");
+                    assert_eq!(
+                        resp.status(),
+                        StatusCode::FORBIDDEN,
+                        "{mode}/{scope}/{who}/{bad_name:?}"
+                    );
+                    let body: Value = resp.json().await.expect("json");
+                    assert_eq!(body["code"], "E_PERMISSION_DENIED");
+                    if let Some(ref s) = spy {
+                        assert_eq!(s.ensures.load(Ordering::SeqCst), 0);
+                    }
+                }
+            }
+        }
+        for spec in [&normal_spec, &sm_spec("store_members")] {
+            assert_eq!(
+                backing
+                    .try_read_table_spec(
+                        spec,
+                        StoreRead::TableQuery {
+                            table: spec.name.clone(),
+                            query: TableQuery::new(),
+                        },
+                    )
+                    .unwrap(),
+                None,
+                "{mode}: {} must remain uncreated after rejected mixed batch",
+                spec.name
+            );
+        }
+
+        // Global control-plane node ops via POST /api/v1/commit: identical 403 absent vs present.
+        let mut expected_403: Option<Value> = None;
+        for phase in ["absent", "present"] {
+            if phase == "present" {
+                let r = fx
+                    .commit_bearer(
+                        LEAD_TOKEN,
+                        &put_node_req(
+                            SEAL,
+                            &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+                            json!({ "key_id": "k1" }),
+                        ),
+                    )
+                    .await;
+                assert_eq!(r.status(), StatusCode::OK, "{mode}: unscoped lead seal key");
+                let mut ops = vec![
+                    CommitOp::PutNode {
+                        id: Some(STORE_META_NODE_ID.into()),
+                        tags: vec!["kind:policy".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({ "profile": "personal" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(MAINT.into()),
+                        tags: vec!["kind:system".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({ "draining": false }),
+                    },
+                ];
+                for pid in ALL_POLICY_NODE_IDS {
+                    ops.push(CommitOp::PutNode {
+                        id: Some(pid.into()),
+                        tags: vec!["policy".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: default_docs[pid].clone(),
+                    });
+                }
+                let r = fx
+                    .commit_bearer(
+                        ALICE_TOKEN,
+                        &CommitRequest {
+                            ops,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                assert_eq!(r.status(), StatusCode::OK, "{mode}: unscoped owner seed");
+            }
+
+            let head_before = backing.head_seq().unwrap();
+            if let Some(ref s) = spy {
+                s.commits.store(0, Ordering::SeqCst);
+            }
+
+            for (scope, lead_tok, owner_tok, _) in &tokens {
+                for target in [SEAL, " system:host_seal_key "] {
+                    for pre in [
+                        vec![],
+                        vec![Precondition::NodeVersion {
+                            id: target.into(),
+                            expected: 0,
+                        }],
+                        vec![Precondition::NodeVersion {
+                            id: target.into(),
+                            expected: 1,
+                        }],
+                    ] {
+                        for (op_name, op) in http_node_mutation_ops(
+                            target,
+                            &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+                            json!({ "key_id": "scoped" }),
+                            json!({ "key_id": "scoped" }),
+                            "kind:system",
+                        ) {
+                            let resp = fx
+                                .commit_bearer(
+                                    lead_tok,
+                                    &CommitRequest {
+                                        preconditions: pre.clone(),
+                                        ops: vec![op],
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                            assert_eq!(
+                                resp.status(),
+                                StatusCode::FORBIDDEN,
+                                "{mode}/{phase}/{scope}/lead/{op_name}/{target:?}"
+                            );
+                            let body: Value = resp.json().await.expect("json");
+                            assert_eq!(body["code"], "E_PERMISSION_DENIED");
+                            let want = expected_403.get_or_insert_with(|| body.clone());
+                            assert_eq!(&body, want, "{mode}/{phase}/{scope}/lead/{op_name}");
+                        }
+                    }
+                }
+                for &nid in &owner_targets {
+                    let padded = format!(" {nid} ");
+                    let (tags, body_val, patch_val, rm): (&[&str], Value, Value, &str) =
+                        if nid == SEAL {
+                            (
+                                &["kind:system", "visibility:owner_only"],
+                                json!({ "key_id": "scoped" }),
+                                json!({ "key_id": "scoped" }),
+                                "kind:system",
+                            )
+                        } else if nid == STORE_META_NODE_ID {
+                            (
+                                &["kind:policy"],
+                                json!({ "profile": "personal" }),
+                                json!({ "profile": "personal" }),
+                                "kind:policy",
+                            )
+                        } else if nid == MAINT {
+                            (
+                                &["kind:system"],
+                                json!({ "draining": true }),
+                                json!({ "draining": true }),
+                                "kind:system",
+                            )
+                        } else {
+                            (&["policy"], default_docs[nid].clone(), json!({}), "policy")
+                        };
+                    for target in [nid, padded.as_str()] {
+                        for pre in [
+                            vec![],
+                            vec![Precondition::NodeVersion {
+                                id: target.into(),
+                                expected: 0,
+                            }],
+                            vec![Precondition::NodeVersion {
+                                id: target.into(),
+                                expected: 1,
+                            }],
+                        ] {
+                            for (op_name, op) in http_node_mutation_ops(
+                                target,
+                                tags,
+                                body_val.clone(),
+                                patch_val.clone(),
+                                rm,
+                            ) {
+                                let resp = fx
+                                    .commit_bearer(
+                                        owner_tok,
+                                        &CommitRequest {
+                                            preconditions: pre.clone(),
+                                            ops: vec![op],
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await;
+                                assert_eq!(
+                                    resp.status(),
+                                    StatusCode::FORBIDDEN,
+                                    "{mode}/{phase}/{scope}/owner/{op_name}/{target:?}"
+                                );
+                                let body: Value = resp.json().await.expect("json");
+                                assert_eq!(
+                                    Some(&body),
+                                    expected_403.as_ref(),
+                                    "{mode}/{phase}/{scope}/owner/{op_name}/{target:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(backing.head_seq().unwrap(), head_before, "{mode}/{phase}: 0 writes");
+            if let Some(ref s) = spy {
+                assert_eq!(s.commits.load(Ordering::SeqCst), 0, "{mode}/{phase}: 0 forwarded");
+            }
+        }
+
+        // Scoped store_members Table{Put,Patch,Delete} over HTTP (even with scope_id column).
+        let r = fx
+            .client
+            .post(fx.url("/api/v1/tables/ensure"))
+            .bearer_auth(ALICE_TOKEN)
+            .json(&json!({ "tables": [sm_spec("store_members")] }))
+            .send()
+            .await
+            .expect("unscoped ensure store_members");
+        assert_eq!(r.status(), StatusCode::OK, "{mode}: unscoped ensure store_members");
+        let head_before = backing.head_seq().unwrap();
+        if let Some(ref s) = spy {
+            s.commits.store(0, Ordering::SeqCst);
+        }
+        for (scope, _, owner_tok, _) in &tokens {
+            for tbl in ["store_members", " STORE_MEMBERS "] {
+                for op in [
+                    CommitOp::TablePut {
+                        table: tbl.into(),
+                        pk: SqlVal::Text("human:eve".into()),
+                        values: BTreeMap::from([
+                            ("principal".into(), SqlVal::Text("human:eve".into())),
+                            ("role".into(), SqlVal::Text("owner".into())),
+                            ("status".into(), SqlVal::Text("active".into())),
+                            ("scope_id".into(), SqlVal::Text("proj-a".into())),
+                        ]),
+                        actor: OMITTED_ACTOR.into(),
+                        silent: false,
+                    },
+                    CommitOp::TablePatch {
+                        table: tbl.into(),
+                        pk: SqlVal::Text("human:eve".into()),
+                        fields: BTreeMap::from([("role".into(), SqlVal::Text("owner".into()))]),
+                        actor: OMITTED_ACTOR.into(),
+                        silent: false,
+                    },
+                    CommitOp::TableDelete {
+                        table: tbl.into(),
+                        pk: SqlVal::Text("human:eve".into()),
+                        actor: OMITTED_ACTOR.into(),
+                        silent: false,
+                    },
+                ] {
+                    let resp = fx
+                        .commit_bearer(
+                            owner_tok,
+                            &CommitRequest {
+                                ops: vec![op],
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{mode}/{scope}/{tbl:?}");
+                    let body: Value = resp.json().await.expect("json");
+                    assert_eq!(Some(&body), expected_403.as_ref());
+                }
+            }
+        }
+        assert_eq!(backing.head_seq().unwrap(), head_before, "{mode}: 0 store_members writes");
+        if let Some(ref s) = spy {
+            assert_eq!(s.commits.load(Ordering::SeqCst), 0);
+        }
+
+        // Allowed scoped writes + normal table ensure.
+        let proj_owner_tok = &tokens[0].2;
+        let proj_lead_tok = &tokens[0].1;
+        let r = fx
+            .client
+            .post(fx.url("/api/v1/tables/ensure"))
+            .bearer_auth(proj_owner_tok)
+            .json(&json!({ "tables": [normal_spec] }))
+            .send()
+            .await
+            .expect("ensure normal");
+        assert_eq!(r.status(), StatusCode::OK, "{mode}: scoped normal table ensure");
+        for (tok, id, tags, body) in [
+            (proj_owner_tok, "policy:scope:proj-a:pkg", &["policy"][..], json!({ "ok": true })),
+            (proj_owner_tok, "policy:app.setting", &["policy"][..], json!({ "v": 1 })),
+            (proj_lead_tok, "system:cloud_health", &["kind:system"][..], json!({ "ok": true })),
+        ] {
+            let r = fx.commit_bearer(tok, &put_node_req(id, tags, body)).await;
+            assert_eq!(r.status(), StatusCode::OK, "{mode}: allowed scoped write {id}");
+        }
+
+        // Precedence: actor mismatch (403), expired (401), epoch-revoked (403 E_EPOCH_REVOKED).
+        let cp_req = put_node_req(MAINT, &["kind:system"], json!({ "draining": true }));
+        let mismatch = fx
+            .client
+            .post(fx.url("/api/v1/commit"))
+            .bearer_auth(BOB_TOKEN)
+            .header(SCOPE_TOKEN_HEADER, proj_owner_tok)
+            .json(&cp_req)
+            .send()
+            .await
+            .expect("mismatch");
+        assert_eq!(mismatch.status(), StatusCode::FORBIDDEN);
+        let mismatch_body: Value = mismatch.json().await.expect("json");
+        assert_eq!(mismatch_body["error"], "scope token actor mismatch");
+
+        fx.now.store(BASE_NOW_MS + TTL_MS + 1, Ordering::SeqCst);
+        let exp_commit = fx.commit_bearer(proj_owner_tok, &cp_req).await;
+        assert_eq!(exp_commit.status(), StatusCode::UNAUTHORIZED, "{mode}: expired commit");
+        let exp_ensure = fx
+            .client
+            .post(fx.url("/api/v1/tables/ensure"))
+            .bearer_auth(proj_owner_tok)
+            .json(&json!({ "tables": [normal_spec, sm_spec("store_members")] }))
+            .send()
+            .await
+            .expect("expired ensure");
+        assert_eq!(exp_ensure.status(), StatusCode::UNAUTHORIZED, "{mode}: expired ensure");
+        fx.now.store(BASE_NOW_MS, Ordering::SeqCst);
+
+        // Scoped owner can still update policy:scope:proj-a (bumping epoch 1 -> 2).
+        let bump = fx
+            .commit_bearer(
+                proj_owner_tok,
+                &put_node_req(
+                    "policy:scope:proj-a",
+                    &["policy"],
+                    json!({ "scope_id": "proj-a", "epoch": 2, "owner": "human:alice" }),
+                ),
+            )
+            .await;
+        assert_eq!(bump.status(), StatusCode::OK, "{mode}: scoped owner bumps policy:scope:proj-a");
+
+        let rev_commit = fx.commit_bearer(proj_owner_tok, &cp_req).await;
+        assert_eq!(rev_commit.status(), StatusCode::FORBIDDEN, "{mode}: revoked commit");
+        let rev_commit_body: Value = rev_commit.json().await.expect("json");
+        assert_eq!(rev_commit_body["code"], "E_EPOCH_REVOKED");
+
+        let rev_ensure = fx
+            .client
+            .post(fx.url("/api/v1/tables/ensure"))
+            .bearer_auth(proj_owner_tok)
+            .json(&json!({ "tables": [normal_spec, sm_spec("store_members")] }))
+            .send()
+            .await
+            .expect("revoked ensure");
+        assert_eq!(rev_ensure.status(), StatusCode::FORBIDDEN, "{mode}: revoked ensure");
+        let rev_ensure_body: Value = rev_ensure.json().await.expect("json");
+        assert_eq!(rev_ensure_body["code"], "E_EPOCH_REVOKED");
+
+        fx.handle.shutdown().await.expect("shutdown");
+    }
+}

@@ -3606,3 +3606,1210 @@ fn scope_read_authorizer_can_read_target_covers_all_targeted_reads_iteratively()
         assert_single_epoch_read(calls, &seen, "bumped epoch");
     }
 }
+
+struct CountingProxyBackend {
+    inner: Arc<dyn StoreBackend>,
+    remote_rpc: bool,
+    commits: AtomicUsize,
+    ensures: AtomicUsize,
+    tag_overrides: Mutex<BTreeMap<String, Vec<String>>>,
+}
+
+impl CountingProxyBackend {
+    fn new(inner: Arc<dyn StoreBackend>, remote_rpc: bool) -> Self {
+        Self {
+            inner,
+            remote_rpc,
+            commits: AtomicUsize::new(0),
+            ensures: AtomicUsize::new(0),
+            tag_overrides: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn reset(&self) {
+        self.commits.store(0, Ordering::SeqCst);
+        self.ensures.store(0, Ordering::SeqCst);
+    }
+
+    fn commits(&self) -> usize {
+        self.commits.load(Ordering::SeqCst)
+    }
+
+    fn ensures(&self) -> usize {
+        self.ensures.load(Ordering::SeqCst)
+    }
+
+    fn set_raw_tags(&self, id: &str, tags: Vec<String>) {
+        self.tag_overrides.lock().unwrap().insert(id.to_string(), tags);
+    }
+}
+
+impl StoreBackend for CountingProxyBackend {
+    fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        self.ensures.fetch_add(1, Ordering::SeqCst);
+        self.inner.ensure_table(schema)
+    }
+
+    fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        self.ensures.fetch_add(1, Ordering::SeqCst);
+        self.inner.ensure_table_spec(spec)
+    }
+
+    fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.inner.commit(pre, ops)
+    }
+
+    fn commit_as_caller(
+        &self,
+        caller: &str,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+        delegated_tags: &[String],
+    ) -> Result<CommitResult, CommitError> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.inner.commit_as_caller(caller, pre, ops, delegated_tags)
+    }
+
+    fn commit_with_meta(
+        &self,
+        caller: &str,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+        meta: &CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.inner.commit_with_meta(caller, pre, ops, meta)
+    }
+
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        let mut res = self.inner.read(req)?;
+        if let StoreReadResult::Node(Some(ref mut node)) = res {
+            if let Some(tags) = self.tag_overrides.lock().unwrap().get(&node.id) {
+                node.tags = tags.clone();
+            }
+        }
+        Ok(res)
+    }
+
+    fn try_read_table(
+        &self,
+        schema: &TableSchema,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.inner.try_read_table(schema, req)
+    }
+
+    fn try_read_table_spec(
+        &self,
+        spec: &TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.inner.try_read_table_spec(spec, req)
+    }
+
+    fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+        self.inner.subscribe(handles)
+    }
+
+    fn subscribe_all(&self) -> StoreSubscription {
+        self.inner.subscribe_all()
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
+    }
+
+    fn is_remote_rpc(&self) -> bool {
+        self.remote_rpc
+    }
+
+    fn deleted_node_tags(&self, id: &str) -> Option<Vec<String>> {
+        self.inner.deleted_node_tags(id)
+    }
+}
+
+fn control_plane_node_ops(
+    target: &str,
+    tags: &[&str],
+    body: serde_json::Value,
+    patch: serde_json::Value,
+    remove_tag: &str,
+) -> Vec<(&'static str, CommitOp)> {
+    vec![
+        (
+            "PutNode",
+            CommitOp::PutNode {
+                id: Some(target.to_string()),
+                tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                owner: OMITTED_ACTOR.into(),
+                body,
+            },
+        ),
+        (
+            "PatchNode",
+            CommitOp::PatchNode {
+                id: target.to_string(),
+                patch,
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+        (
+            "DeleteNode",
+            CommitOp::DeleteNode {
+                id: target.to_string(),
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+        (
+            "AddTags",
+            CommitOp::AddTags {
+                id: target.to_string(),
+                tags: vec!["extra".into()],
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+        (
+            "RemoveTags",
+            CommitOp::RemoveTags {
+                id: target.to_string(),
+                tags: vec![remove_tag.to_string()],
+                actor: OMITTED_ACTOR.into(),
+            },
+        ),
+    ]
+}
+
+struct NodeOpSpec<'a> {
+    raw_id: &'a str,
+    tags: &'a [&'a str],
+    body: &'a serde_json::Value,
+    patch: &'a serde_json::Value,
+    remove_tag: &'a str,
+}
+
+fn assert_all_node_ops_opaque_denied(
+    label: &str,
+    view: &Store,
+    caller: &Caller,
+    spec: &NodeOpSpec<'_>,
+    counter: &CountingProxyBackend,
+) {
+    let want = CommitError::PermissionDenied(OPAQUE_PERMISSION_DENIED.to_string());
+    let padded = format!(" {} ", spec.raw_id);
+    for target in [spec.raw_id, padded.as_str()] {
+        let cas0 = [Precondition::NodeVersion {
+            id: target.to_string(),
+            expected: 0,
+        }];
+        let cas1 = [Precondition::NodeVersion {
+            id: target.to_string(),
+            expected: 1,
+        }];
+        for (pre_label, pre) in [("none", &[][..]), ("cas0", &cas0[..]), ("cas1", &cas1[..])] {
+            for (op_name, op) in control_plane_node_ops(
+                target,
+                spec.tags,
+                spec.body.clone(),
+                spec.patch.clone(),
+                spec.remove_tag,
+            ) {
+                counter.reset();
+                let err = view.commit_as(caller, pre, &[op]).expect_err(&format!(
+                    "{label} {op_name} {target:?} pre={pre_label} must fail"
+                ));
+                assert_eq!(
+                    err, want,
+                    "{label} {op_name} {target:?} pre={pre_label}"
+                );
+                assert_eq!(
+                    counter.commits(),
+                    0,
+                    "{label} {op_name} {target:?} pre={pre_label}: 0 forwarded commits"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scoped_tokens_block_global_control_plane_nodes_across_hooked_unhooked_and_remote_rpc() {
+    use impromptu_store::policy::{PolicyDocBundle, ALL_POLICY_NODE_IDS, STORE_META_NODE_ID};
+
+    const SEAL: &str = "system:host_seal_key";
+    const MAINT: &str = "system:maintenance";
+    let default_docs = PolicyDocBundle::default().to_raw_docs().unwrap();
+    let mut owner_targets: Vec<&str> = vec![STORE_META_NODE_ID, MAINT, SEAL];
+    owner_targets.extend_from_slice(&ALL_POLICY_NODE_IDS);
+    assert_eq!(ALL_POLICY_NODE_IDS.len(), 8);
+
+    for (name, base_store, now) in make_stores() {
+        let sec = secret_a();
+        let alice = Caller::human("alice").unwrap();
+        let bob = Caller::human("bob").unwrap();
+        let lead = Caller::agent("lead").unwrap();
+
+        let raw_counter = Arc::new(CountingProxyBackend::new(
+            Arc::clone(base_store.backend()),
+            false,
+        ));
+        let hooked = Store::from_backend(Arc::clone(&raw_counter) as Arc<dyn StoreBackend>);
+        let unhooked =
+            Store::from_backend_unhooked(Arc::clone(&raw_counter) as Arc<dyn StoreBackend>);
+        let remote_counter =
+            Arc::new(CountingProxyBackend::new(hooked.as_hooked_backend(), true));
+        let remote =
+            Store::from_backend_unhooked(Arc::clone(&remote_counter) as Arc<dyn StoreBackend>);
+        assert!(hooked.hooks().is_some());
+        assert!(unhooked.hooks().is_none());
+        assert!(remote.hooks().is_none());
+        assert!(remote.backend().is_remote_rpc());
+
+        hooked.create_scope(&alice, "proj-a", "human:alice").unwrap();
+        hooked
+            .create_scope(&alice, DEFAULT_SCOPE_ID, "human:alice")
+            .unwrap();
+
+        let modes: [(&str, &Store, &CountingProxyBackend); 3] = [
+            ("hooked", &hooked, raw_counter.as_ref()),
+            ("unhooked", &unhooked, raw_counter.as_ref()),
+            ("remote_rpc", &remote, remote_counter.as_ref()),
+        ];
+
+        for phase in ["absent", "present"] {
+            if phase == "present" {
+                // Unscoped agent:lead (with visibility:owner_only) and unscoped Owner succeed.
+                remote
+                    .commit_as(
+                        &lead,
+                        &[Precondition::NodeVersion {
+                            id: SEAL.into(),
+                            expected: 0,
+                        }],
+                        &[CommitOp::PutNode {
+                            id: Some(SEAL.into()),
+                            tags: vec![
+                                "kind:system".into(),
+                                "kind:host_seal_key".into(),
+                                "visibility:owner_only".into(),
+                            ],
+                            owner: OMITTED_ACTOR.into(),
+                            body: json!({ "key_id": "k1" }),
+                        }],
+                    )
+                    .expect("unscoped agent:lead publishes host_seal_key");
+                let mut seed_ops = vec![
+                    CommitOp::PutNode {
+                        id: Some(STORE_META_NODE_ID.into()),
+                        tags: vec!["kind:policy".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({ "profile": "personal" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(MAINT.into()),
+                        tags: vec!["kind:system".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({ "draining": false }),
+                    },
+                ];
+                for pid in ALL_POLICY_NODE_IDS {
+                    seed_ops.push(CommitOp::PutNode {
+                        id: Some(pid.into()),
+                        tags: vec!["policy".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: default_docs[pid].clone(),
+                    });
+                }
+                remote
+                    .commit_as(&alice, &[], &seed_ops)
+                    .expect("unscoped owner seeds global control-plane nodes");
+            }
+
+            let head_before = hooked.head_seq().unwrap();
+            for scope in ["proj-a", DEFAULT_SCOPE_ID] {
+                let lead_tok = hooked
+                    .mint_scope_token(
+                        &sec,
+                        "agent:lead",
+                        scopes(&[scope]),
+                        scopes(&[scope]),
+                        BASE_NOW_MS + TTL_MS,
+                    )
+                    .unwrap();
+                let owner_tok = hooked
+                    .mint_scope_token(
+                        &sec,
+                        "human:alice",
+                        scopes(&[scope]),
+                        scopes(&[scope]),
+                        BASE_NOW_MS + TTL_MS,
+                    )
+                    .unwrap();
+
+                for (mode, handle, counter) in modes {
+                    let lead_view = handle
+                        .clone()
+                        .with_signed_scope_token(&sec, lead_tok.as_str())
+                        .unwrap();
+                    let label = format!("{name}/{phase}/{scope}/{mode}/lead");
+                    let seal_body = json!({ "key_id": "scoped" });
+                    assert_all_node_ops_opaque_denied(
+                        &label,
+                        &lead_view,
+                        &lead,
+                        &NodeOpSpec {
+                            raw_id: SEAL,
+                            tags: &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+                            body: &seal_body,
+                            patch: &seal_body,
+                            remove_tag: "kind:system",
+                        },
+                        counter,
+                    );
+
+                    let owner_view = handle
+                        .clone()
+                        .with_signed_scope_token(&sec, owner_tok.as_str())
+                        .unwrap();
+                    for &nid in &owner_targets {
+                        let (tags, body, patch, rm): (&[&str], _, _, &str) = if nid == SEAL {
+                            (
+                                &["kind:system", "visibility:owner_only"],
+                                json!({ "key_id": "scoped" }),
+                                json!({ "key_id": "scoped" }),
+                                "kind:system",
+                            )
+                        } else if nid == STORE_META_NODE_ID {
+                            (
+                                &["kind:policy"],
+                                json!({ "profile": "personal" }),
+                                json!({ "profile": "personal" }),
+                                "kind:policy",
+                            )
+                        } else if nid == MAINT {
+                            (
+                                &["kind:system"],
+                                json!({ "draining": true }),
+                                json!({ "draining": true }),
+                                "kind:system",
+                            )
+                        } else {
+                            (
+                                &["policy"],
+                                default_docs[nid].clone(),
+                                json!({}),
+                                "policy",
+                            )
+                        };
+                        let label = format!("{name}/{phase}/{scope}/{mode}/owner");
+                        assert_all_node_ops_opaque_denied(
+                            &label,
+                            &owner_view,
+                            &alice,
+                            &NodeOpSpec {
+                                raw_id: nid,
+                                tags,
+                                body: &body,
+                                patch: &patch,
+                                remove_tag: rm,
+                            },
+                            counter,
+                        );
+                    }
+                }
+            }
+            assert_eq!(hooked.head_seq().unwrap(), head_before, "{name}/{phase}: 0 writes");
+        }
+
+        // Scoped Owner writes to policy:scope:proj-a:pkg, policy:app.setting, system:cloud_health,
+        // and policy:scope:proj-a (monotonic epoch bump) still succeed; also verify actor mismatch,
+        // expiry, and epoch revocation take precedence over OPAQUE_PERMISSION_DENIED.
+        let owner_tok = hooked
+            .mint_scope_token(
+                &sec,
+                "human:alice",
+                scopes(&["proj-a"]),
+                scopes(&["proj-a"]),
+                BASE_NOW_MS + TTL_MS,
+            )
+            .unwrap();
+        let lead_tok = hooked
+            .mint_scope_token(
+                &sec,
+                "agent:lead",
+                scopes(&["proj-a"]),
+                scopes(&["proj-a"]),
+                BASE_NOW_MS + TTL_MS,
+            )
+            .unwrap();
+        let views: Vec<(&str, Store, &CountingProxyBackend)> = modes
+            .iter()
+            .map(|(m, h, c)| {
+                (
+                    *m,
+                    (*h).clone()
+                        .with_signed_scope_token(&sec, owner_tok.as_str())
+                        .unwrap(),
+                    *c,
+                )
+            })
+            .collect();
+
+        let cp_op = CommitOp::PutNode {
+            id: Some(MAINT.into()),
+            tags: vec!["kind:system".into()],
+            owner: OMITTED_ACTOR.into(),
+            body: json!({ "draining": true }),
+        };
+        let want_mismatch: CommitError = ScopeError::ActorMismatch {
+            token_actor: "human:alice".into(),
+            caller: "human:bob".into(),
+        }
+        .into();
+        for (mode, view, counter) in &views {
+            counter.reset();
+            assert_eq!(
+                view.commit_as(&bob, &[], std::slice::from_ref(&cp_op)).unwrap_err(),
+                want_mismatch,
+                "{name}/{mode}: actor mismatch precedence"
+            );
+            assert_eq!(counter.commits(), 0);
+        }
+
+        let expired_now = BASE_NOW_MS + TTL_MS + 1;
+        now.store(expired_now, Ordering::SeqCst);
+        let want_expired: CommitError = ScopeError::Expired {
+            expires_at_ms: BASE_NOW_MS + TTL_MS,
+            now_ms: expired_now,
+        }
+        .into();
+        for (mode, view, counter) in &views {
+            counter.reset();
+            assert_eq!(
+                view.commit_as(&alice, &[], std::slice::from_ref(&cp_op)).unwrap_err(),
+                want_expired,
+                "{name}/{mode}: expiry precedence"
+            );
+            assert_eq!(
+                view.commit_as(&bob, &[], std::slice::from_ref(&cp_op)).unwrap_err(),
+                want_mismatch,
+                "{name}/{mode}: actor mismatch precedes expiry"
+            );
+            assert_eq!(counter.commits(), 0);
+        }
+        now.store(BASE_NOW_MS, Ordering::SeqCst);
+
+        // Allowed scoped writes on remote_rpc (and hooked for policy:scope:proj-a:pkg).
+        let remote_owner = remote
+            .clone()
+            .with_signed_scope_token(&sec, owner_tok.as_str())
+            .unwrap();
+        let remote_lead = remote
+            .clone()
+            .with_signed_scope_token(&sec, lead_tok.as_str())
+            .unwrap();
+        remote_owner
+            .put_scope_policy(&alice, "proj-a", "pkg", json!({ "ok": true }))
+            .expect("scoped owner writes policy:scope:proj-a:pkg");
+        remote_owner
+            .node_put(
+                &alice,
+                put_req("policy:app.setting", &["policy"], json!({ "v": 1 })),
+            )
+            .expect("scoped owner writes policy:app.setting");
+        remote_lead
+            .node_put(
+                &lead,
+                put_req("system:cloud_health", &["kind:system"], json!({ "ok": true })),
+            )
+            .expect("scoped non-guest writes system:cloud_health");
+        assert_eq!(
+            remote_owner.bump_scope_epoch(&alice, "proj-a").unwrap().epoch,
+            2,
+            "{name}: scoped owner updates policy:scope:proj-a"
+        );
+
+        let want_revoked: CommitError = ScopeError::EpochRevoked {
+            scope_id: "proj-a".into(),
+            token_epoch: 1,
+            current_epoch: 2,
+        }
+        .into();
+        for (mode, view, counter) in &views {
+            counter.reset();
+            assert_eq!(
+                view.commit_as(&alice, &[], std::slice::from_ref(&cp_op)).unwrap_err(),
+                want_revoked,
+                "{name}/{mode}: epoch revocation precedence"
+            );
+            assert_eq!(counter.commits(), 0);
+        }
+    }
+}
+
+const TEST_MEMBER_COLS: &[ColDef] = &[
+    ColDef::new("principal", ColType::Text),
+    ColDef::new("role", ColType::Text),
+    ColDef::new("status", ColType::Text),
+];
+
+struct TestStoreMemberRec {
+    principal: String,
+    role: String,
+    status: String,
+}
+
+impl impromptu_store::StoreRecord for TestStoreMemberRec {
+    const SCHEMA: TableSchema = TableSchema {
+        name: "store_members",
+        primary_key: "principal",
+        columns: TEST_MEMBER_COLS,
+        indexes: &[],
+        versioned: true,
+    };
+
+    fn primary_key_val(&self) -> SqlVal {
+        SqlVal::Text(self.principal.clone())
+    }
+
+    fn to_columns(&self) -> Result<BTreeMap<String, SqlVal>, String> {
+        Ok(BTreeMap::from([
+            ("principal".into(), SqlVal::Text(self.principal.clone())),
+            ("role".into(), SqlVal::Text(self.role.clone())),
+            ("status".into(), SqlVal::Text(self.status.clone())),
+        ]))
+    }
+
+    fn from_row(row: &RowData) -> Result<Self, String> {
+        let get = |k: &str| match row.columns.get(k) {
+            Some(SqlVal::Text(s)) => Ok(s.clone()),
+            other => Err(format!("missing text {k}: {other:?}")),
+        };
+        Ok(Self {
+            principal: get("principal")?,
+            role: get("role")?,
+            status: get("status")?,
+        })
+    }
+}
+
+struct TestPaddedStoreMemberRec;
+
+impl impromptu_store::StoreRecord for TestPaddedStoreMemberRec {
+    const SCHEMA: TableSchema = TableSchema {
+        name: " STORE_MEMBERS ",
+        primary_key: "principal",
+        columns: TEST_MEMBER_COLS,
+        indexes: &[],
+        versioned: true,
+    };
+
+    fn primary_key_val(&self) -> SqlVal {
+        SqlVal::Text(String::new())
+    }
+
+    fn to_columns(&self) -> Result<BTreeMap<String, SqlVal>, String> {
+        Ok(BTreeMap::new())
+    }
+
+    fn from_row(_row: &RowData) -> Result<Self, String> {
+        Ok(Self)
+    }
+}
+
+#[test]
+fn scoped_tokens_block_store_members_writes_and_ensure_table() {
+    use impromptu_store::{StoreRecord, PERMISSION_DENIED_PREFIX};
+
+    const NORMAL_COLS: &[ColDef] = &[
+        ColDef::new("id", ColType::Text),
+        ColDef::new("scope_id", ColType::Text),
+    ];
+    const NORMAL_SCHEMA: TableSchema = TableSchema {
+        name: "scoped_notes",
+        primary_key: "id",
+        columns: NORMAL_COLS,
+        indexes: &[],
+        versioned: true,
+    };
+
+    let want = CommitError::PermissionDenied(OPAQUE_PERMISSION_DENIED.to_string());
+    let sm_spec = TableSpec::from(&TestStoreMemberRec::SCHEMA);
+    let sm_padded_spec = TableSpec::from(&TestPaddedStoreMemberRec::SCHEMA);
+    let sm_with_scope = TableSpec::new(
+        "store_members",
+        "principal",
+        vec![
+            ColSpec::new("principal", ColType::Text),
+            ColSpec::new("role", ColType::Text),
+            ColSpec::new("status", ColType::Text),
+            ColSpec::nullable("scope_id", ColType::Text),
+        ],
+    )
+    .with_versioned(true);
+
+    for (name, base_store, now) in make_stores() {
+        let sec = secret_a();
+        let alice = Caller::human("alice").unwrap();
+        let bob = Caller::human("bob").unwrap();
+
+        let raw_counter = Arc::new(CountingProxyBackend::new(
+            Arc::clone(base_store.backend()),
+            false,
+        ));
+        let hooked = Store::from_backend(Arc::clone(&raw_counter) as Arc<dyn StoreBackend>);
+        let unhooked =
+            Store::from_backend_unhooked(Arc::clone(&raw_counter) as Arc<dyn StoreBackend>);
+        let remote_counter =
+            Arc::new(CountingProxyBackend::new(hooked.as_hooked_backend(), true));
+        let remote =
+            Store::from_backend_unhooked(Arc::clone(&remote_counter) as Arc<dyn StoreBackend>);
+
+        hooked.create_scope(&alice, "proj-a", "human:alice").unwrap();
+        hooked
+            .create_scope(&alice, DEFAULT_SCOPE_ID, "human:alice")
+            .unwrap();
+
+        let modes: [(&str, &Store, &CountingProxyBackend); 3] = [
+            ("hooked", &hooked, raw_counter.as_ref()),
+            ("unhooked", &unhooked, raw_counter.as_ref()),
+            ("remote_rpc", &remote, remote_counter.as_ref()),
+        ];
+
+        // SingleUser scoped agent and Owner cannot ensure store_members or " STORE_MEMBERS "
+        // via ensure_table, ensure_table_spec, ensure_record_table, or HookedStoreBackend.
+        for actor in ["agent:w1", "human:alice"] {
+            for scope in ["proj-a", DEFAULT_SCOPE_ID] {
+                let tok = hooked
+                    .mint_scope_token(
+                        &sec,
+                        actor,
+                        scopes(&[scope]),
+                        scopes(&[scope]),
+                        BASE_NOW_MS + TTL_MS,
+                    )
+                    .unwrap();
+                for (mode, handle, counter) in modes {
+                    let view = handle.clone().with_scope_token(&sec, &tok).unwrap();
+                    let hb = view.as_hooked_backend();
+                    counter.reset();
+                    for (call, res) in [
+                        ("ensure_table", view.ensure_table(&TestStoreMemberRec::SCHEMA)),
+                        (
+                            "ensure_table.padded",
+                            view.ensure_table(&TestPaddedStoreMemberRec::SCHEMA),
+                        ),
+                        ("ensure_table_spec", view.ensure_table_spec(&sm_spec)),
+                        ("ensure_table_spec.padded", view.ensure_table_spec(&sm_padded_spec)),
+                        ("ensure_table_spec.scoped", view.ensure_table_spec(&sm_with_scope)),
+                        ("ensure_record_table", view.ensure_record_table::<TestStoreMemberRec>()),
+                        (
+                            "ensure_record_table.padded",
+                            view.ensure_record_table::<TestPaddedStoreMemberRec>(),
+                        ),
+                        ("hooked_be.ensure_table", hb.ensure_table(&TestStoreMemberRec::SCHEMA)),
+                        (
+                            "hooked_be.ensure_table.padded",
+                            hb.ensure_table(&TestPaddedStoreMemberRec::SCHEMA),
+                        ),
+                        ("hooked_be.ensure_table_spec", hb.ensure_table_spec(&sm_spec)),
+                        (
+                            "hooked_be.ensure_table_spec.padded",
+                            hb.ensure_table_spec(&sm_padded_spec),
+                        ),
+                    ] {
+                        let err = res.expect_err(&format!("{name}/{actor}/{scope}/{mode}/{call}"));
+                        assert!(
+                            err.starts_with(PERMISSION_DENIED_PREFIX),
+                            "{name}/{actor}/{scope}/{mode}/{call}: {err}"
+                        );
+                    }
+                    assert_eq!(counter.ensures(), 0, "{name}/{actor}/{scope}/{mode}: 0 DDL");
+                    assert!(view
+                        .try_table_get::<TestStoreMemberRec>("human:alice")
+                        .unwrap()
+                        .is_none());
+                    assert_eq!(counter.ensures(), 0, "try_table_get stays DDL-free");
+                }
+            }
+        }
+
+        // Normal scoped table still succeeds on a scope-bound handle.
+        let proj_tok = hooked
+            .mint_scope_token(
+                &sec,
+                "human:alice",
+                scopes(&["proj-a"]),
+                scopes(&["proj-a"]),
+                BASE_NOW_MS + TTL_MS,
+            )
+            .unwrap();
+        let proj_view = hooked.clone().with_scope_token(&sec, &proj_tok).unwrap();
+        proj_view.ensure_table(&NORMAL_SCHEMA).unwrap();
+        assert_eq!(
+            hooked
+                .try_read_table_spec(
+                    &sm_spec,
+                    StoreRead::TableQuery {
+                        table: "store_members".into(),
+                        query: TableQuery::new(),
+                    },
+                )
+                .unwrap(),
+            None,
+            "{name}: store_members still absent"
+        );
+
+        // Unscoped handle ensures canonical store_members (no scope_id column), seeds alice,
+        // and verifies DDL-free try_table_* and default-scoped store_members reads stay intact.
+        hooked.ensure_table_spec(&sm_spec).unwrap();
+        hooked
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:alice".into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text("human:alice".into())),
+                        ("role".into(), SqlVal::Text("owner".into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                    ]),
+                    actor: OMITTED_ACTOR.into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+        let def_tok = hooked
+            .mint_scope_token(
+                &sec,
+                "human:alice",
+                scopes(&[DEFAULT_SCOPE_ID]),
+                scopes(&[DEFAULT_SCOPE_ID]),
+                BASE_NOW_MS + TTL_MS,
+            )
+            .unwrap();
+        let def_view = hooked.clone().with_scope_token(&sec, &def_tok).unwrap();
+        raw_counter.reset();
+        let got = def_view
+            .try_table_get::<TestStoreMemberRec>("human:alice")
+            .unwrap()
+            .expect("default-scoped try_table_get reads alice on canonical store_members");
+        assert_eq!(got.role, "owner");
+        let rows = def_view
+            .read(StoreRead::TableQuery {
+                table: "store_members".into(),
+                query: TableQuery::new(),
+            })
+            .unwrap();
+        assert!(matches!(rows, StoreReadResult::TableRows(r) if r.len() == 1));
+        assert_eq!(raw_counter.ensures(), 0);
+
+        // Even after an unscoped handle adds a scope_id column and seeds scoped rows, scoped
+        // writes fail and default-scoped reads of scope_id = "default" stay intact.
+        hooked.ensure_table_spec(&sm_with_scope).unwrap();
+        hooked
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[
+                    CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:alice".into()),
+                        values: BTreeMap::from([
+                            ("principal".into(), SqlVal::Text("human:alice".into())),
+                            ("role".into(), SqlVal::Text("owner".into())),
+                            ("status".into(), SqlVal::Text("active".into())),
+                            ("scope_id".into(), SqlVal::Text(DEFAULT_SCOPE_ID.into())),
+                        ]),
+                        actor: OMITTED_ACTOR.into(),
+                        silent: false,
+                    },
+                    CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:carol".into()),
+                        values: BTreeMap::from([
+                            ("principal".into(), SqlVal::Text("human:carol".into())),
+                            ("role".into(), SqlVal::Text("member".into())),
+                            ("status".into(), SqlVal::Text("active".into())),
+                            ("scope_id".into(), SqlVal::Text("proj-a".into())),
+                        ]),
+                        actor: OMITTED_ACTOR.into(),
+                        silent: false,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let head_before = hooked.head_seq().unwrap();
+        for scope in ["proj-a", DEFAULT_SCOPE_ID] {
+            let tok = hooked
+                .mint_scope_token(
+                    &sec,
+                    "human:alice",
+                    scopes(&[scope]),
+                    scopes(&[scope]),
+                    BASE_NOW_MS + TTL_MS,
+                )
+                .unwrap();
+            for (mode, handle, counter) in modes {
+                let view = handle.clone().with_scope_token(&sec, &tok).unwrap();
+                for tbl in ["store_members", " STORE_MEMBERS "] {
+                    let ops = [
+                        (
+                            "TablePut",
+                            CommitOp::TablePut {
+                                table: tbl.into(),
+                                pk: SqlVal::Text("human:eve".into()),
+                                values: BTreeMap::from([
+                                    ("principal".into(), SqlVal::Text("human:eve".into())),
+                                    ("role".into(), SqlVal::Text("owner".into())),
+                                    ("status".into(), SqlVal::Text("active".into())),
+                                    ("scope_id".into(), SqlVal::Text("proj-a".into())),
+                                ]),
+                                actor: OMITTED_ACTOR.into(),
+                                silent: false,
+                            },
+                        ),
+                        (
+                            "TablePatch",
+                            CommitOp::TablePatch {
+                                table: tbl.into(),
+                                pk: SqlVal::Text("human:carol".into()),
+                                fields: BTreeMap::from([
+                                    ("role".into(), SqlVal::Text("owner".into())),
+                                    ("scope_id".into(), SqlVal::Text("proj-a".into())),
+                                ]),
+                                actor: OMITTED_ACTOR.into(),
+                                silent: false,
+                            },
+                        ),
+                        (
+                            "TableDelete",
+                            CommitOp::TableDelete {
+                                table: tbl.into(),
+                                pk: SqlVal::Text("human:carol".into()),
+                                actor: OMITTED_ACTOR.into(),
+                                silent: false,
+                            },
+                        ),
+                    ];
+                    for (op_name, op) in ops {
+                        counter.reset();
+                        let err = view.commit_as(&alice, &[], &[op]).expect_err(&format!(
+                            "{name}/{scope}/{mode}/{tbl:?}/{op_name}"
+                        ));
+                        assert_eq!(err, want, "{name}/{scope}/{mode}/{tbl:?}/{op_name}");
+                        assert_eq!(counter.commits(), 0);
+                    }
+                }
+                // Precedence on padded table name as well (actor mismatch & expiry).
+                let padded_del = CommitOp::TableDelete {
+                    table: " STORE_MEMBERS ".into(),
+                    pk: SqlVal::Text("human:carol".into()),
+                    actor: OMITTED_ACTOR.into(),
+                    silent: false,
+                };
+                assert_eq!(
+                    view.commit_as(&bob, &[], std::slice::from_ref(&padded_del))
+                        .unwrap_err(),
+                    CommitError::from(ScopeError::ActorMismatch {
+                        token_actor: "human:alice".into(),
+                        caller: "human:bob".into(),
+                    }),
+                    "{name}/{scope}/{mode}: actor mismatch on padded store_members"
+                );
+                now.store(BASE_NOW_MS + TTL_MS + 1, Ordering::SeqCst);
+                assert_eq!(
+                    view.commit_as(&alice, &[], std::slice::from_ref(&padded_del))
+                        .unwrap_err(),
+                    CommitError::from(ScopeError::Expired {
+                        expires_at_ms: BASE_NOW_MS + TTL_MS,
+                        now_ms: BASE_NOW_MS + TTL_MS + 1,
+                    }),
+                    "{name}/{scope}/{mode}: expiry on padded store_members"
+                );
+                now.store(BASE_NOW_MS, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(hooked.head_seq().unwrap(), head_before, "{name}: 0 writes");
+
+        // DDL-free try_table_* and default-scoped store_members reads remain unchanged.
+        let def_tok = hooked
+            .mint_scope_token(
+                &sec,
+                "human:alice",
+                scopes(&[DEFAULT_SCOPE_ID]),
+                scopes(&[DEFAULT_SCOPE_ID]),
+                BASE_NOW_MS + TTL_MS,
+            )
+            .unwrap();
+        let def_view = hooked.clone().with_scope_token(&sec, &def_tok).unwrap();
+        raw_counter.reset();
+        let got = def_view
+            .try_table_get::<TestStoreMemberRec>("human:alice")
+            .unwrap()
+            .expect("default-scoped try_table_get reads alice");
+        assert_eq!(got.role, "owner");
+        assert_eq!(raw_counter.ensures(), 0);
+        let rows = def_view
+            .read(StoreRead::TableQuery {
+                table: "store_members".into(),
+                query: TableQuery::new(),
+            })
+            .unwrap();
+        assert!(matches!(rows, StoreReadResult::TableRows(r) if r.len() == 1));
+    }
+}
+
+#[test]
+fn empty_roster_multi_user_scoped_scope_policy_owner_checks() {
+    use impromptu_store::PERMISSION_DENIED_PREFIX;
+
+    for empty_table in [false, true] {
+        for (name, base_store, _) in make_stores() {
+            let sec = secret_a();
+            let owner = Caller::human("owner").unwrap();
+            let owner_upper = Caller::raw("human:OWNER");
+            let alice = Caller::human("alice").unwrap();
+            let bob = Caller::human("bob").unwrap();
+            let gary = Caller::human("gary").unwrap();
+            let gina = Caller::human("gina").unwrap();
+            let dana = Caller::human("dana").unwrap();
+
+            let proxy = Arc::new(CountingProxyBackend::new(
+                Arc::clone(base_store.backend()),
+                false,
+            ));
+            let store = Store::from_backend(Arc::clone(&proxy) as Arc<dyn StoreBackend>);
+            let remote_proxy =
+                Arc::new(CountingProxyBackend::new(store.as_hooked_backend(), true));
+            let remote =
+                Store::from_backend_unhooked(Arc::clone(&remote_proxy) as Arc<dyn StoreBackend>);
+
+            // SingleUser: human:owner still succeeds on scoped policy:scope:* writes.
+            store.create_scope(&owner, "su-scope", "human:owner").unwrap();
+            let su_tok = store
+                .mint_scope_token(
+                    &sec,
+                    "human:owner",
+                    scopes(&["su-scope"]),
+                    scopes(&["su-scope"]),
+                    BASE_NOW_MS + TTL_MS,
+                )
+                .unwrap();
+            store
+                .clone()
+                .with_scope_token(&sec, &su_tok)
+                .unwrap()
+                .put_scope_policy(&owner, "su-scope", "pkg", json!({ "su": true }))
+                .expect("SingleUser human:owner succeeds");
+
+            // Seed actor nodes and scopes owned by human:owner, human:OWNER, guest, member, untagged.
+            for (id, tags) in [
+                ("human:owner", vec!["role:owner"]),
+                ("human:OWNER", vec!["role:owner"]),
+                ("human:alice", vec!["role:owner"]),
+                ("human:bob", vec!["role:member"]),
+                ("human:gary", vec!["role:guest"]),
+                ("human:gina", vec![" Role:Guest "]),
+                ("human:dana", vec!["note"]),
+            ] {
+                store
+                    .node_put(&Caller::store(), put_req(id, &tags, json!({})))
+                    .unwrap();
+            }
+            // Also inject an unnormalized mixed-case/padded tag directly on read for human:gina.
+            proxy.set_raw_tags("human:gina", vec!["  RoLe:GuEsT \t".into()]);
+
+            store.create_scope(&Caller::store(), "own-a", "human:owner").unwrap();
+            store.create_scope(&Caller::store(), "own-u", "human:OWNER").unwrap();
+            store.create_scope(&Caller::store(), "guest-a", "human:gary").unwrap();
+            store.create_scope(&Caller::store(), "guest-b", "human:gina").unwrap();
+            store.create_scope(&Caller::store(), "bob-a", "human:bob").unwrap();
+            store.create_scope(&Caller::store(), "dana-a", "human:dana").unwrap();
+            store.create_scope(&Caller::store(), "alice-a", "human:alice").unwrap();
+
+            store.set_multi_user(true).unwrap();
+            if empty_table {
+                ensure_table(
+                    &store,
+                    "store_members",
+                    "principal",
+                    &[
+                        ("principal", ColType::Text),
+                        ("role", ColType::Text),
+                        ("status", ColType::Text),
+                    ],
+                );
+            }
+
+            // HUMAN:OWNER cannot even be minted as a canonical ScopeToken actor.
+            assert!(matches!(
+                store.mint_scope_token(
+                    &sec,
+                    "HUMAN:OWNER",
+                    scopes(&["own-a"]),
+                    scopes(&["own-a"]),
+                    BASE_NOW_MS + TTL_MS,
+                ),
+                Err(ScopeError::InvalidClaims(_))
+            ));
+
+            // human:owner and human:OWNER fail both with desc.is_some() and desc.is_none(),
+            // including before forwarding on remote_rpc (where prepare_commit_caller_and_ops is
+            // skipped, exercising check_human_scope_owner_sync directly).
+            for (who, caller, scope_with_desc) in [
+                ("human:owner", &owner, "own-a"),
+                ("human:OWNER", &owner_upper, "own-u"),
+            ] {
+                for scope in [scope_with_desc, "no-desc-owner"] {
+                    let tok = store
+                        .mint_scope_token(
+                            &sec,
+                            who,
+                            scopes(&[scope]),
+                            scopes(&[scope]),
+                            BASE_NOW_MS + TTL_MS,
+                        )
+                        .unwrap();
+                    for (mode, handle, counter) in [
+                        ("hooked", &store, proxy.as_ref()),
+                        ("remote_rpc", &remote, remote_proxy.as_ref()),
+                    ] {
+                        let view = handle.clone().with_scope_token(&sec, &tok).unwrap();
+                        counter.reset();
+                        let err = view
+                            .put_scope_policy(caller, scope, "pkg", json!({ "x": 1 }))
+                            .expect_err(&format!(
+                                "{name}/empty={empty_table}/{mode}/{who}/{scope}"
+                            ));
+                        match err {
+                            CommitError::PermissionDenied(ref msg) => {
+                                assert!(msg.starts_with(PERMISSION_DENIED_PREFIX), "{msg}");
+                                if mode == "remote_rpc" {
+                                    assert!(
+                                        msg.contains("cannot modify"),
+                                        "{name}/empty={empty_table}/{who}/{scope}: {msg}"
+                                    );
+                                }
+                            }
+                            other => panic!("{name}/{mode}/{who}/{scope}: {other:?}"),
+                        }
+                        assert_eq!(counter.commits(), 0, "{name}/{mode}/{who}/{scope}");
+                    }
+                }
+            }
+
+            // role:guest-tagged desc.owner (normalized and raw mixed-case/padded) fails with
+            // OwnerRequired for both desc.is_some() and desc.is_none() (incl. child scope).
+            for (who, caller, scope_with_desc, child_scope) in [
+                ("human:gary", &gary, "guest-a", "guest-a/sub"),
+                ("human:gina", &gina, "guest-b", "guest-b/sub"),
+            ] {
+                for scope in [scope_with_desc, child_scope] {
+                    let tok = store
+                        .mint_scope_token(
+                            &sec,
+                            who,
+                            scopes(&[scope]),
+                            scopes(&[scope]),
+                            BASE_NOW_MS + TTL_MS,
+                        )
+                        .unwrap();
+                    for (mode, handle, counter) in [
+                        ("hooked", &store, proxy.as_ref()),
+                        ("remote_rpc", &remote, remote_proxy.as_ref()),
+                    ] {
+                        let view = handle.clone().with_scope_token(&sec, &tok).unwrap();
+                        counter.reset();
+                        let err = view
+                            .put_scope_policy(caller, scope, "pkg", json!({ "x": 1 }))
+                            .expect_err(&format!(
+                                "{name}/empty={empty_table}/{mode}/{who}/{scope}"
+                            ));
+                        assert!(
+                            matches!(&err, CommitError::PermissionDenied(m) if m.starts_with(PERMISSION_DENIED_PREFIX) && m.contains("cannot modify")),
+                            "{name}/empty={empty_table}/{mode}/{who}/{scope}: {err:?}"
+                        );
+                        assert_eq!(counter.commits(), 0, "{name}/{mode}/{who}/{scope}");
+                    }
+                }
+            }
+
+            // Active role:owner human:alice (desc and no-desc), role:member human:bob, and
+            // untagged human:dana desc.owner succeed.
+            for (who, caller, scope) in [
+                ("human:alice", &alice, "alice-a"),
+                ("human:alice", &alice, "alice-new"),
+                ("human:bob", &bob, "bob-a"),
+                ("human:dana", &dana, "dana-a"),
+            ] {
+                let tok = store
+                    .mint_scope_token(
+                        &sec,
+                        who,
+                        scopes(&[scope]),
+                        scopes(&[scope]),
+                        BASE_NOW_MS + TTL_MS,
+                    )
+                    .unwrap();
+                store
+                    .clone()
+                    .with_scope_token(&sec, &tok)
+                    .unwrap()
+                    .put_scope_policy(caller, scope, "pkg", json!({ "ok": true }))
+                    .unwrap_or_else(|e| {
+                        panic!("{name}/empty={empty_table}/{who}/{scope} should succeed: {e:?}")
+                    });
+            }
+
+            // Populated store_members: active Member desc.owner with stale role:guest tag follows
+            // store_members and succeeds.
+            if !empty_table {
+                ensure_table(
+                    &store,
+                    "store_members",
+                    "principal",
+                    &[
+                        ("principal", ColType::Text),
+                        ("role", ColType::Text),
+                        ("status", ColType::Text),
+                    ],
+                );
+            }
+            store
+                .commit_as(
+                    &Caller::store(),
+                    &[],
+                    &[CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:gary".into()),
+                        values: BTreeMap::from([
+                            ("principal".into(), SqlVal::Text("human:gary".into())),
+                            ("role".into(), SqlVal::Text("member".into())),
+                            ("status".into(), SqlVal::Text("active".into())),
+                        ]),
+                        actor: OMITTED_ACTOR.into(),
+                        silent: false,
+                    }],
+                )
+                .unwrap();
+            let gary_tok = store
+                .mint_scope_token(
+                    &sec,
+                    "human:gary",
+                    scopes(&["guest-a"]),
+                    scopes(&["guest-a"]),
+                    BASE_NOW_MS + TTL_MS,
+                )
+                .unwrap();
+            store
+                .clone()
+                .with_scope_token(&sec, &gary_tok)
+                .unwrap()
+                .put_scope_policy(&gary, "guest-a", "pkg", json!({ "member": true }))
+                .expect("active Member in store_members overrides stale role:guest node tag");
+        }
+    }
+}

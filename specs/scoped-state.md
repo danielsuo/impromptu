@@ -68,7 +68,11 @@ edges, events, tags, and table rows (pushing down `scope_id` predicates before
 query limits and returning uniform denials or `None` on out-of-scope targets),
 verify actor, liveness, and in-scope contents before replaying deduplicated
 commits, and reject global export, sibling, scratch, file-action, prune, and
-drop-table operations.
+drop-table operations, as well as mutations to global control-plane nodes
+(`store:meta`, `system:maintenance`, `system:host_seal_key`, and the canonical
+declarative `policy:*` bundle nodes) and `store_members` writes or
+`ensure_table` DDL (including on `default`-scoped handles, returning a uniform
+denial before checking preconditions or forwarding to a remote RPC backend).
 
 ## 3. Per-Package Policy Contract (`policy:scope:<scope_id>:<pkg>`)
 
@@ -125,8 +129,13 @@ zeroized and never exposed via any getter or HTTP response).
     `auth/exchange`, admin/audit export, event pruning, `scratch`, blobs, raw
     `op_status`/op mutations, push, relay, and traces) return `403`. Note that a
     self-minted `human:*` `ScopeToken` retains the Store's in-scope owner write
-    rights on `policy:scope:*` via `POST /api/v1/commit` even though owner
-    control-plane routes return `403`.
+    rights on `policy:scope:*` and scoped non-declarative `policy:*` nodes via
+    `POST /api/v1/commit` even though owner control-plane routes return `403`,
+    while every `ScopeToken` (including `Owner`, `agent:lead`, and
+    `default`-scoped tokens) is denied (`403`) on `store:meta`,
+    `system:maintenance`, `system:host_seal_key`, canonical declarative
+    `policy:*` nodes, and `store_members` writes or `POST /api/v1/tables/ensure`
+    (mixed batches fail atomically with zero DDL).
 -   **Live SSE teardown:** `GET /api/v1/events` filters batches through the
     bound `Store` (dropping out-of-scope events without cross-scope `resync`
     noise), wakes immediately on `policy:scope:<scope_id>` descriptor changes,

@@ -576,13 +576,18 @@ fn check_bridge_principal_not_revoked(
 }
 
 fn is_bridge_control_plane_node_ref(raw: &str) -> bool {
+    use crate::command_loop::SYSTEM_MAINTENANCE_NODE_ID;
+    use crate::policy::model::HOST_SEAL_KEY_NODE_ID;
     use impromptu_core::state::{is_policy_node_id, POLICY_ID_PREFIX, STORE_META_NODE_ID};
     let trimmed = raw.trim();
     let bare = trimmed.strip_prefix("node:").unwrap_or(trimmed).trim();
-    let low = bare.to_ascii_lowercase();
+    let low_raw = trimmed.to_ascii_lowercase();
+    let low = low_raw.strip_prefix("node:").unwrap_or(&low_raw).trim();
     is_policy_node_id(bare)
         || low.starts_with(POLICY_ID_PREFIX)
         || low == STORE_META_NODE_ID
+        || low == SYSTEM_MAINTENANCE_NODE_ID
+        || low == HOST_SEAL_KEY_NODE_ID
         || low.starts_with("human:")
         || low.starts_with("agent:")
 }
@@ -809,7 +814,8 @@ fn clamp_bridge_event_limits(req: &mut impromptu_core::state::StoreRead) {
 /// the base store before opening any sibling (and again on the opened sibling). On `store/commit`,
 /// also enforces base-store principal revocation (and sibling authorization for
 /// `agent:plugin.<plugin>` when `caller` differs), denies graph mutations targeting `policy:*`,
-/// `store:meta`, `human:*`, or `agent:*`, rejects forged `PutNode::owner`, and runs
+/// `store:meta`, `system:maintenance`, `system:host_seal_key`, `human:*`, or `agent:*`, rejects
+/// forged `PutNode::owner`, and runs
 /// [`crate::SessionReadPolicy`] table checks on the base store before opening any sibling plus
 /// table/node commit checks on the target backend bound to the resolved caller.
 pub fn exec_store_bridge_rpc(
@@ -951,9 +957,14 @@ pub fn exec_store_bridge_rpc(
             if opened_sibling {
                 policy.authorize_ensure_table_for_backend(backend.as_ref(), &p.spec.name)?;
             }
-            backend
-                .ensure_table_spec(&p.spec)
-                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+            backend.ensure_table_spec(&p.spec).map_err(|e| {
+                let code = if e.contains(crate::policy::PERMISSION_DENIED_PREFIX) {
+                    RpcErrorCode::Forbidden
+                } else {
+                    RpcErrorCode::InternalError
+                };
+                RpcError::new(code, e)
+            })?;
             Ok(json!({ "ok": true }))
         }
         BridgeStoreRequest::OpenSibling(p) => {
@@ -4515,5 +4526,256 @@ mod tests {
             Store::from_backend_unhooked(Arc::new(SqliteBackend::open_read_only(&tel_path).unwrap()));
         assert!(reopened.is_multi_user().unwrap());
         assert_eq!(reopened.node_get(STORE_META_NODE_ID).unwrap().unwrap().version, 1);
+    }
+
+    #[test]
+    fn exec_store_bridge_rpc_blocks_system_control_plane_and_scoped_store_members_ensure() {
+        use crate::adapter::StoreAccessMode;
+        use crate::in_memory_store;
+        use crate::tools::StoreRouter;
+        use impromptu_core::state::{
+            Handle, StoreRead, BRIDGE_METHOD_STORE_COMMIT, BRIDGE_METHOD_STORE_ENSURE_TABLE,
+            OMITTED_ACTOR,
+        };
+        use std::collections::BTreeSet;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        let primary = in_memory_store();
+        let unhooked_stats = Arc::new(SpyStats::default());
+        let unhooked_peer = Store::from_backend_unhooked(Arc::new(SpyBackend {
+            inner: Arc::new(crate::MemoryBackend::new()),
+            remote_rpc: false,
+            sibling_mode: SpySiblingMode::None,
+            stats: Arc::clone(&unhooked_stats),
+        }));
+        assert!(unhooked_peer.hooks().is_none());
+        let router = StoreRouter::new(primary.clone(), Caller::new("lead"))
+            .with_store("unhooked_peer", unhooked_peer.clone(), Caller::new("lead"))
+            .unwrap()
+            .with_mode("unhooked_peer", StoreAccessMode::Rw);
+
+        let targets = [
+            "system:maintenance",
+            " system:maintenance ",
+            "node:system:maintenance",
+            " node: system:maintenance ",
+            "SYSTEM:MAINTENANCE",
+            "NODE:SYSTEM:MAINTENANCE",
+            "system:host_seal_key",
+            " system:host_seal_key ",
+            "node:system:host_seal_key",
+            " node: system:host_seal_key ",
+            "SYSTEM:HOST_SEAL_KEY",
+            "NODE:SYSTEM:HOST_SEAL_KEY",
+        ];
+
+        for (plugin, caller) in [("cron", None), ("lead", Some("agent:lead"))] {
+            for alias in [None, Some("unhooked_peer")] {
+                for target in targets {
+                    let ops = [
+                        CommitOp::PutNode {
+                            id: Some(target.into()),
+                            tags: vec!["kind:system".into(), "visibility:owner_only".into()],
+                            owner: OMITTED_ACTOR.into(),
+                            body: json!({ "key_id": "k1", "draining": true }),
+                        },
+                        CommitOp::PatchNode {
+                            id: target.into(),
+                            patch: json!({ "draining": true }),
+                            actor: OMITTED_ACTOR.into(),
+                        },
+                        CommitOp::DeleteNode { id: target.into(), actor: OMITTED_ACTOR.into() },
+                        CommitOp::AddTags {
+                            id: target.into(),
+                            tags: vec!["visibility:owner_only".into()],
+                            actor: OMITTED_ACTOR.into(),
+                        },
+                        CommitOp::RemoveTags {
+                            id: target.into(),
+                            tags: vec!["kind:system".into()],
+                            actor: OMITTED_ACTOR.into(),
+                        },
+                        CommitOp::PutEdge {
+                            src: target.into(),
+                            dst: Handle::Node("note:anchor".into()),
+                            kind: Some("relates_to".into()),
+                            actor: OMITTED_ACTOR.into(),
+                        },
+                        CommitOp::PutEdge {
+                            src: "note:anchor".into(),
+                            dst: Handle::Node(target.into()),
+                            kind: Some("relates_to".into()),
+                            actor: OMITTED_ACTOR.into(),
+                        },
+                        CommitOp::DeleteEdge {
+                            src: target.into(),
+                            dst: Handle::Node("note:anchor".into()),
+                            kind: Some("relates_to".into()),
+                            actor: OMITTED_ACTOR.into(),
+                        },
+                        CommitOp::DeleteEdge {
+                            src: "note:anchor".into(),
+                            dst: Handle::Node(target.into()),
+                            kind: Some("relates_to".into()),
+                            actor: OMITTED_ACTOR.into(),
+                        },
+                    ];
+                    let resolved_caller =
+                        caller.map_or_else(|| format!("agent:plugin.{plugin}"), str::to_string);
+                    for op in ops {
+                        // Direct check covers in-memory Handle::Node values containing whitespace
+                        // (which serialize as "node: <id>" and fail Handle::parse on the wire).
+                        let direct_err =
+                            validate_bridge_commit_ops(plugin, &resolved_caller, std::slice::from_ref(&op))
+                                .expect_err("validate_bridge_commit_ops must reject");
+                        assert_eq!(
+                            direct_err.code,
+                            RpcErrorCode::Forbidden.code(),
+                            "direct plugin={plugin} target={target:?}: {direct_err:?}"
+                        );
+                        let is_dst_with_ws = matches!(
+                            &op,
+                            CommitOp::PutEdge { dst: Handle::Node(d), .. }
+                                | CommitOp::DeleteEdge { dst: Handle::Node(d), .. }
+                                if d.chars().any(char::is_whitespace)
+                        );
+                        let mut body = json!({ "ops": [op] });
+                        if let Some(c) = caller {
+                            body["caller"] = json!(c);
+                        }
+                        if let Some(a) = alias {
+                            body["store"] = json!(a);
+                        }
+                        let err = exec_store_bridge_rpc(
+                            &primary,
+                            plugin,
+                            Some(&router),
+                            BRIDGE_METHOD_STORE_COMMIT,
+                            body,
+                        )
+                        .expect_err(&format!(
+                            "plugin={plugin} alias={alias:?} target={target:?} must fail"
+                        ));
+                        let want_code = if is_dst_with_ws {
+                            RpcErrorCode::InvalidParams.code()
+                        } else {
+                            RpcErrorCode::Forbidden.code()
+                        };
+                        assert_eq!(
+                            err.code,
+                            want_code,
+                            "plugin={plugin} alias={alias:?} target={target:?}: {err:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(primary.head_seq().unwrap(), 0);
+        assert_eq!(unhooked_stats.commits.load(Ordering::SeqCst), 0);
+
+        // Outer-padded wire Handle::Node dst strings (trimmed by Handle::parse) are Forbidden.
+        for padded_dst in [
+            " node:system:maintenance ",
+            " node:SYSTEM:MAINTENANCE ",
+            " node:system:host_seal_key ",
+            " node:SYSTEM:HOST_SEAL_KEY ",
+        ] {
+            for op_kind in ["PutEdge", "DeleteEdge"] {
+                let err = exec_store_bridge_rpc(
+                    &primary,
+                    "lead",
+                    Some(&router),
+                    BRIDGE_METHOD_STORE_COMMIT,
+                    json!({
+                        "caller": "agent:lead",
+                        "store": "unhooked_peer",
+                        "ops": [{
+                            op_kind: {
+                                "src": "note:anchor",
+                                "dst": padded_dst,
+                                "kind": "relates_to",
+                                "actor": OMITTED_ACTOR,
+                            }
+                        }]
+                    }),
+                )
+                .expect_err("outer-padded wire dst must fail");
+                assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "{padded_dst}: {err:?}");
+            }
+        }
+        assert_eq!(unhooked_stats.commits.load(Ordering::SeqCst), 0);
+
+        // system:cloud_health remains writable over the bridge (primary and unhooked alias).
+        for alias in [None, Some("unhooked_peer")] {
+            let mut body = json!({
+                "caller": "agent:lead",
+                "ops": [CommitOp::PutNode {
+                    id: Some("system:cloud_health".into()),
+                    tags: vec!["kind:system".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "ok": true }),
+                }]
+            });
+            if let Some(a) = alias {
+                body["store"] = json!(a);
+            }
+            exec_store_bridge_rpc(
+                &primary,
+                "lead",
+                Some(&router),
+                BRIDGE_METHOD_STORE_COMMIT,
+                body,
+            )
+            .expect("system:cloud_health remains unchanged");
+        }
+
+        // EnsureTable of store_members on a scope-bound SingleUser primary returns Forbidden
+        // (not InternalError), while normal plugin tables still succeed.
+        let sec = [0x77; 32];
+        let alice = Caller::human("alice").unwrap();
+        primary.create_scope(&alice, "proj-a", "human:alice").unwrap();
+        let sc = BTreeSet::from(["proj-a".to_string()]);
+        let tok = primary
+            .mint_scope_token(
+                &sec,
+                "agent:plugin.telemetry",
+                sc.clone(),
+                sc,
+                primary.backend().now_ms() + 60_000,
+            )
+            .unwrap();
+        let scoped_primary = primary.clone().with_scope_token(&sec, &tok).unwrap();
+        let sm_spec = store_members_bridge_spec();
+        let err = exec_store_bridge_rpc(
+            &scoped_primary,
+            "telemetry",
+            None,
+            BRIDGE_METHOD_STORE_ENSURE_TABLE,
+            json!({ "spec": sm_spec }),
+        )
+        .expect_err("scoped primary must reject store_members EnsureTable");
+        assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "{err:?}");
+        assert_eq!(
+            primary
+                .try_read_table_spec(
+                    &sm_spec,
+                    StoreRead::TableGet {
+                        table: sm_spec.name.clone(),
+                        pk: SqlVal::Text("human:alice".into()),
+                    },
+                )
+                .unwrap(),
+            None
+        );
+        let ok_spec = simple_bridge_spec("plugin_scoped_ok");
+        exec_store_bridge_rpc(
+            &scoped_primary,
+            "telemetry",
+            None,
+            BRIDGE_METHOD_STORE_ENSURE_TABLE,
+            json!({ "spec": ok_spec }),
+        )
+        .expect("normal plugin table still succeeds on scoped primary");
     }
 }

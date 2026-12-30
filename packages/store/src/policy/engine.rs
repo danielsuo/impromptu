@@ -6,8 +6,8 @@
 
 use super::lease::{is_lease_node_id, lease_commit_normalizer, lease_commit_validator};
 use super::model::{
-    is_declarative_policy_node_id, is_host_seal_key_self_access, is_policy_node_id,
-    CompiledPolicyBundle,
+    guest_can_read_own_node, is_declarative_policy_node_id, is_host_seal_key_self_access,
+    is_policy_node_id, is_store_members_table_name, CompiledPolicyBundle,
     PolicyProtectedWritesDoc, PolicyProvenance, PolicyRbacDoc, PolicyRole, PolicyTenancyMode,
     TablePolicyRule, ALL_POLICY_NODE_IDS,
 };
@@ -1024,7 +1024,7 @@ pub(super) async fn allows_legacy_default_human_owner(
 }
 
 fn is_store_members_table(table: Option<&str>) -> bool {
-    table.is_some_and(|t| t.trim().eq_ignore_ascii_case(STORE_MEMBERS_TABLE))
+    table.is_some_and(is_store_members_table_name)
 }
 
 fn default_provenance(role: PolicyRole) -> PolicyProvenance {
@@ -2049,7 +2049,7 @@ fn eval_can_read_node(
             .iter()
             .any(|t| node.has_tag(t));
         let own_ok = rbac.guest_allow_read_own_node
-            && (nid == subj.principal || node.owner.trim() == subj.principal);
+            && guest_can_read_own_node(nid, &node.owner, &subj.principal);
         if !tag_allowed && !own_ok {
             return Ok(false);
         }

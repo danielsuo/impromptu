@@ -40,7 +40,7 @@ use impromptu_core::state::{
     CommitPrivilege, CommitProvenance, CommitResult, IncomingTreeQuery, Node, OpCompletion,
     OpReserveResult, OpStatusKind, OpStatusRecord, Precondition, ScratchCommitRequest,
     StoreBackend, StoreExportRequest, StoreRead, StoreReadResult, StoreSyncMeta, TableSpec,
-    TaggedPageQuery, MAX_NODE_PUT_INLINE_BODY_BYTES, MAX_SNAPSHOT_READS,
+    TaggedPageQuery, MAX_NODE_PUT_INLINE_BODY_BYTES, MAX_SNAPSHOT_READS, STORE_MEMBERS_TABLE,
 };
 use impromptu_store::{rpc_error_to_commit, simulate_scratch_commit, SessionReadPolicy};
 use serde::{Deserialize, Serialize};
@@ -1632,7 +1632,10 @@ pub(crate) async fn handle_tables_ensure(
             check_scoped_store_live(scoped)?;
         }
         for spec in &req.tables {
-            if is_builtin_store_table(&spec.name) {
+            if is_builtin_store_table(&spec.name)
+                || (scoped_store.is_some()
+                    && spec.name.trim().eq_ignore_ascii_case(STORE_MEMBERS_TABLE))
+            {
                 return Err(ApiError::forbidden());
             }
             policy

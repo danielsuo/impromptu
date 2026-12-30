@@ -3345,3 +3345,257 @@ fn declarative_node_tag_entries_target_auth_and_unfiltered_parity() {
         }
     }
 }
+
+#[test]
+fn declarative_guest_owner_fallback_excludes_system_prefix_nodes() {
+    use impromptu_store::StoreBackend;
+
+    let nte = |id: &str| StoreRead::NodeTagEntries {
+        id: Some(id.to_string()),
+        tag: None,
+        before_ts: None,
+        before_id: None,
+        limit: Some(50),
+    };
+
+    let (store, mem) = make_store();
+    setup_members_and_scope_tables(&store);
+
+    let rbac_json = json!({
+        "enabled": true,
+        "members_table": "store_members",
+        "scope_acl_table": "scope_acls",
+        "scope_tag_prefix": "scope:",
+        "enforce_scope_acls": true,
+        "guest_allow_read_own_node": true,
+        "guest_read_allow_tags": ["public"],
+        "tenancy": { "mode": "single_user", "owner": "human:carol" }
+    });
+
+    // Seed human:gary as an Owner first so gary legitimately owns channel-less system:* nodes,
+    // store:meta, and msg-guest-owned, then demote gary to Guest.
+    commit_as(
+        &store,
+        "store",
+        CommitProvenance::Directive,
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some(STORE_META_NODE_ID.into()),
+                tags: vec!["meta".into()],
+                owner: "human:gary".into(),
+                body: json!({ "multi_user": true }),
+            },
+            CommitOp::PutNode {
+                id: Some(POLICY_RBAC.into()),
+                tags: vec!["policy".into()],
+                owner: "store".into(),
+                body: rbac_json,
+            },
+            member_row("human:carol", "owner"),
+            member_row("human:ada", "admin"),
+            member_row("human:mike", "member"),
+            member_row("human:gary", "owner"),
+            CommitOp::PutNode {
+                id: Some("human:gary".into()),
+                tags: vec!["human".into()],
+                owner: "store".into(),
+                body: json!({}),
+            },
+        ],
+    )
+    .expect("seed roster");
+
+    commit_as(
+        &store,
+        "human:gary",
+        CommitProvenance::Directive,
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("msg-guest-owned".into()),
+                tags: vec!["note".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "text": "mine" }),
+            },
+            CommitOp::PutNode {
+                id: Some("msg-public".into()),
+                tags: vec!["public".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "text": "pub" }),
+            },
+            CommitOp::PutNode {
+                id: Some("system:public_notice".into()),
+                tags: vec!["public".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "text": "notice" }),
+            },
+        ],
+    )
+    .expect("seed allowed nodes");
+
+    let authz = store.policy_engine().unwrap().read_authorizer();
+    let base_read = |req: StoreRead| mem.read(req);
+    let gary = read_ctx("human:gary", true);
+    let sys_ids = ["system:maintenance", "system:cloud_health", "system:custom"];
+
+    let check_sys_targets_denied = |phase: &str| {
+        for raw in sys_ids {
+            let variants = [
+                raw.to_string(),
+                format!(" {raw} "),
+                format!("node:{raw}"),
+                format!("  node:{raw}  "),
+                format!("node: {raw}"),
+            ];
+            for v in &variants {
+                for (kind, req) in [
+                    ("Node", StoreRead::Node { id: v.clone() }),
+                    ("NodeTagEntries", nte(v)),
+                    (
+                        "Edges.src",
+                        StoreRead::Edges {
+                            src: Some(v.clone()),
+                            dst: None,
+                            kind: None,
+                        },
+                    ),
+                    (
+                        "Edges.dst",
+                        StoreRead::Edges {
+                            src: None,
+                            dst: Some(v.clone()),
+                            kind: None,
+                        },
+                    ),
+                ] {
+                    assert_eq!(
+                        authz.can_read_target(&gary, &req, &base_read),
+                        Ok(false),
+                        "{phase} {kind}({v:?}) must return Ok(false)"
+                    );
+                }
+            }
+        }
+    };
+
+    // Absent phase as Guest.
+    commit_as(
+        &store,
+        "store",
+        CommitProvenance::Directive,
+        &[],
+        &[member_row("human:gary", "guest")],
+    )
+    .expect("demote absent");
+    check_sys_targets_denied("absent");
+
+    // Promote back to Owner, create owned channel-less system:* nodes, then demote to Guest.
+    commit_as(
+        &store,
+        "store",
+        CommitProvenance::Directive,
+        &[],
+        &[member_row("human:gary", "owner")],
+    )
+    .expect("promote");
+    commit_as(
+        &store,
+        "human:gary",
+        CommitProvenance::Directive,
+        &[],
+        &sys_ids
+            .iter()
+            .map(|id| CommitOp::PutNode {
+                id: Some((*id).into()),
+                tags: vec!["kind:system".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "draining": true }),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .expect("gary creates system nodes as owner");
+    commit_as(
+        &store,
+        "store",
+        CommitProvenance::Directive,
+        &[],
+        &[member_row("human:gary", "guest")],
+    )
+    .expect("demote present");
+
+    // Present phase: identical Ok(false) on can_read_node and can_read_target.
+    check_sys_targets_denied("present");
+    for raw in sys_ids {
+        let node = store.node_get(raw).unwrap().expect("present system node");
+        assert_eq!(node.owner, "human:gary");
+        assert_eq!(
+            authz.can_read_node(&gary, &node, Some(&base_read)),
+            Ok(false),
+            "present can_read_node({raw})"
+        );
+        let mut padded = node.clone();
+        padded.id = format!(" {raw} ");
+        assert_eq!(
+            authz.can_read_node(&gary, &padded, Some(&base_read)),
+            Ok(false),
+            "present can_read_node(padded {raw})"
+        );
+        let mut prefixed = node;
+        prefixed.id = format!(" node: {raw} ");
+        assert_eq!(
+            authz.can_read_node(&gary, &prefixed, Some(&base_read)),
+            Ok(false),
+            "present can_read_node(node: {raw})"
+        );
+    }
+
+    // Self node, owned msg-guest-owned, owned store:meta, and guest_read_allow_tags stay allowed.
+    for id in [
+        "human:gary",
+        "msg-guest-owned",
+        STORE_META_NODE_ID,
+        "msg-public",
+        "system:public_notice",
+    ] {
+        let node = store.node_get(id).unwrap().expect(id);
+        assert_eq!(
+            authz.can_read_node(&gary, &node, Some(&base_read)),
+            Ok(true),
+            "guest can_read_node({id})"
+        );
+        assert_eq!(
+            authz.can_read_target(&gary, &StoreRead::Node { id: id.into() }, &base_read),
+            Ok(true),
+            "guest can_read_target({id})"
+        );
+    }
+
+    // Owner, Admin, Member, and agent:* reads of system:maintenance stay allowed.
+    let maint = store.node_get("system:maintenance").unwrap().unwrap();
+    for (who, is_human) in [
+        ("human:carol", true),
+        ("human:ada", true),
+        ("human:mike", true),
+        ("agent:w1", false),
+        ("agent:lead", false),
+    ] {
+        let ctx = read_ctx(who, is_human);
+        assert_eq!(
+            authz.can_read_node(&ctx, &maint, Some(&base_read)),
+            Ok(true),
+            "{who} can_read_node(system:maintenance)"
+        );
+        assert_eq!(
+            authz.can_read_target(
+                &ctx,
+                &StoreRead::Node {
+                    id: "system:maintenance".into(),
+                },
+                &base_read,
+            ),
+            Ok(true),
+            "{who} can_read_target(system:maintenance)"
+        );
+    }
+}

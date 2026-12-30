@@ -6,7 +6,8 @@ use super::engine::{
     read_edges_state, read_node_state, read_table_row_state, resolve_read_subject,
 };
 use super::model::{
-    is_declarative_policy_node_id, is_host_seal_key_self_access, is_policy_node_id, PolicyRbacDoc,
+    guest_can_read_own_node, is_declarative_policy_node_id, is_global_control_plane_node_id,
+    is_host_seal_key_self_access, is_policy_node_id, is_store_members_table_name, PolicyRbacDoc,
     PolicyRole, ScopeAclRule,
 };
 use super::tokens::{
@@ -15,14 +16,15 @@ use super::tokens::{
 };
 use super::{effective_controller_state, node_visibility_markers};
 use crate::backend::{
-    apply_json_merge_patch, backend_node_is_revoked, epoch_now_ms, has_create_if_absent_node_pre,
-    is_actor_principal, is_human_principal, is_multi_user_backend, is_store_principal,
+    apply_json_merge_patch, epoch_now_ms, has_create_if_absent_node_pre, is_actor_principal,
+    is_human_principal, is_multi_user_backend, is_store_principal, node_has_tag_ci,
     node_is_active_owner, node_is_revoked, normalize_filter_tags, normalize_tags, opt_trimmed_str,
     read_active_backend_node, resolve_store_members_caller_auth_with_revocation, tags_match_query,
     validate_id, validate_snapshot_reads, ClockFn, CommitError, CommitOp, CommitPrivilege,
     CommitProvenance, CommitResult, Edge, EventQuery, Handle, Node, NodeTagEntry, Precondition,
     RowData, SqlVal, StoreBackend, StoreEvent, StoreEventKind, StoreNotification, StoreRead,
-    StoreReadResult, StoreSnapshot, StoreSubscription, TagCount, OMITTED_ACTOR,
+    StoreReadResult, StoreSnapshot, StoreSubscription, TagCount, DEFAULT_HUMAN_PRINCIPAL,
+    OMITTED_ACTOR,
 };
 use crate::orm::{ColSpec, ColType, Filter, TableQuery, TableSpec};
 use crate::pipeline::{ReadAuthContext, ReadAuthorizer, StoreReadFn};
@@ -629,7 +631,7 @@ pub(super) fn is_target_id_read_authorized_sync(
         } else if role == PolicyRole::Guest {
             let tag_allowed = rbac.guest_read_allow_tags.iter().any(|t| node.has_tag(t));
             let own_ok = rbac.guest_allow_read_own_node
-                && (clean == principal || node.owner.trim() == principal);
+                && guest_can_read_own_node(clean, &node.owner, principal);
             if !tag_allowed && !own_ok {
                 return Ok(false);
             }
@@ -2253,20 +2255,46 @@ fn check_human_scope_owner_sync(
             "caller '{caller}' cannot modify owner-protected policy node '{nid}' in scope '{scope_id}'"
         )));
     }
-    if backend_node_is_revoked(backend, caller).map_err(ScopeError::Backend)? {
+    let caller_node = read_active_backend_node(backend, caller).map_err(ScopeError::Backend)?;
+    if caller_node.as_ref().is_some_and(node_is_revoked) {
         return Err(ScopeError::OwnerRequired(format!(
             "revoked caller '{caller}' cannot modify policy node '{nid}'"
         )));
     }
     let member_auth = resolve_store_members_caller_auth_with_revocation(backend, caller)
         .map_err(ScopeError::Backend)?;
-    if let Some(ref a) = member_auth {
-        if a.provenance == Some(CommitProvenance::UntrustedData) {
-            return Err(ScopeError::OwnerRequired(format!(
-                "caller '{caller}' is not an active member and cannot modify '{nid}'"
-            )));
+    let store_owner = match member_auth {
+        Some(a) => {
+            if a.provenance == Some(CommitProvenance::UntrustedData) {
+                return Err(ScopeError::OwnerRequired(format!(
+                    "caller '{caller}' is not an active member and cannot modify '{nid}'"
+                )));
+            }
+            a.privilege == CommitPrivilege::Owner
         }
-    }
+        None => {
+            if is_multi_user_backend(backend).map_err(|e| ScopeError::Backend(e.to_string()))? {
+                if caller.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+                    return Err(ScopeError::OwnerRequired(format!(
+                        "caller '{caller}' cannot modify owner-protected policy node '{nid}' in scope '{scope_id}'"
+                    )));
+                }
+                let active_owner = caller_node.as_ref().is_some_and(node_is_active_owner);
+                if !active_owner
+                    && caller_node
+                        .as_ref()
+                        .is_some_and(|n| node_has_tag_ci(n, "role:guest"))
+                {
+                    return Err(ScopeError::OwnerRequired(format!(
+                        "caller '{caller}' is not an active member and cannot modify '{nid}'"
+                    )));
+                }
+                active_owner
+            } else {
+                true
+            }
+        }
+    };
     let read: &StoreReadFn<'_> = &|r| backend.read(r);
     let desc = match staged_descs.get(scope_id) {
         Some(d) => Some(d.clone()),
@@ -2286,19 +2314,6 @@ fn check_human_scope_owner_sync(
                 break;
             }
         }
-        let store_owner = match member_auth {
-            Some(a) => a.privilege == CommitPrivilege::Owner,
-            None => {
-                if is_multi_user_backend(backend).map_err(|e| ScopeError::Backend(e.to_string()))? {
-                    read_active_backend_node(backend, caller)
-                        .map_err(ScopeError::Backend)?
-                        .as_ref()
-                        .is_some_and(node_is_active_owner)
-                } else {
-                    true
-                }
-            }
-        };
         (anc, store_owner)
     };
     check_scope_owner_match(
@@ -3078,6 +3093,24 @@ impl<'a> ScopedCommitState<'a> {
     }
 }
 
+/// Returns `true` when `op` mutates a global control-plane node or the `store_members` table.
+pub(crate) fn op_mutates_global_control_plane(op: &CommitOp) -> bool {
+    match op {
+        CommitOp::PutNode { id: Some(id), .. }
+        | CommitOp::PatchNode { id, .. }
+        | CommitOp::DeleteNode { id, .. }
+        | CommitOp::AddTags { id, .. }
+        | CommitOp::RemoveTags { id, .. } => is_global_control_plane_node_id(id),
+        CommitOp::TablePut { table, .. }
+        | CommitOp::TablePatch { table, .. }
+        | CommitOp::TableDelete { table, .. } => is_store_members_table_name(table),
+        CommitOp::PutNode { id: None, .. }
+        | CommitOp::PutEdge { .. }
+        | CommitOp::DeleteEdge { .. }
+        | CommitOp::EmitEvent { .. } => false,
+    }
+}
+
 /// Verifies `token` actor/expiry/epochs, checks caller preconditions and anti-escape rules,
 /// enforces owner-only writes on `policy:*` nodes, and returns server-stamped `CommitOp`s plus
 /// `NodeVersion` CAS preconditions pinning every inspected scope descriptor and node.
@@ -3098,6 +3131,9 @@ pub(crate) fn prepare_scoped_commit(
         .into());
     }
     let epoch_pre = verify_scope_token_live(backend, token)?;
+    if ops.iter().any(op_mutates_global_control_plane) {
+        return Err(ScopeError::Unavailable.into());
+    }
     let mut pinned_nodes = BTreeSet::new();
     for p in &epoch_pre {
         if let Precondition::NodeVersion { id, .. } = p {
@@ -4341,4 +4377,85 @@ pub(crate) fn spawn_scoped_subscription(
         }
     });
     Ok(StoreSubscription::from_receiver(rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Caller, MemoryBackend, Store};
+
+    #[test]
+    fn check_human_scope_owner_sync_empty_roster_multi_user_direct() {
+        let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+        store.set_multi_user(true).unwrap();
+        for (id, tags) in [
+            ("human:owner", vec!["role:owner".to_string()]),
+            ("human:OWNER", vec!["role:owner".to_string()]),
+            ("human:gary", vec!["role:guest".to_string()]),
+            ("human:dual", vec!["role:owner".to_string(), "role:guest".to_string()]),
+        ] {
+            store
+                .commit_as(
+                    &Caller::store(),
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags,
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({}),
+                    }],
+                )
+                .unwrap();
+        }
+        let be = store.backend().as_ref();
+        for caller in ["human:owner", "human:OWNER", "HUMAN:OWNER", "human:gary"] {
+            let mut staged = BTreeMap::new();
+            assert!(
+                matches!(
+                    check_human_scope_owner_sync(
+                        be,
+                        caller,
+                        None,
+                        "proj-x",
+                        "policy:scope:proj-x:pkg",
+                        &staged,
+                    ),
+                    Err(ScopeError::OwnerRequired(_))
+                ),
+                "desc=None caller={caller}"
+            );
+            staged.insert(
+                "proj-x".into(),
+                ScopeDescriptor {
+                    scope_id: "proj-x".into(),
+                    epoch: 1,
+                    owner: caller.into(),
+                },
+            );
+            assert!(
+                matches!(
+                    check_human_scope_owner_sync(
+                        be,
+                        caller,
+                        None,
+                        "proj-x",
+                        "policy:scope:proj-x:pkg",
+                        &staged,
+                    ),
+                    Err(ScopeError::OwnerRequired(_))
+                ),
+                "desc=Some caller={caller}"
+            );
+        }
+        // Active role:owner wins over a co-present role:guest tag (matching rpc.rs / engine.rs).
+        assert!(check_human_scope_owner_sync(
+            be,
+            "human:dual",
+            None,
+            "proj-x",
+            "policy:scope:proj-x:pkg",
+            &BTreeMap::new(),
+        )
+        .is_ok());
+    }
 }

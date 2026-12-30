@@ -1269,6 +1269,38 @@ impl Store {
         }
         meta
     }
+    fn reject_scoped_control_plane_ops(
+        &self,
+        caller: &Caller,
+        ops: &[CommitOp],
+    ) -> Result<(), CommitError> {
+        let Some(ref token) = self.scope_token else {
+            return Ok(());
+        };
+        if !ops
+            .iter()
+            .any(crate::policy::scope_rbac::op_mutates_global_control_plane)
+        {
+            return Ok(());
+        }
+        // Reject before StoreHooks::commit_async runs validate_commit_inputs (so padded/uppercase
+        // `store_members` table ops return the same opaque denial as unhooked/remote-RPC handles),
+        // preserving actor-mismatch and token-liveness precedence and performing 0 reads on normal
+        // scoped commits.
+        if current_commit_meta().in_before {
+            return Ok(());
+        }
+        let caller_trim = caller.principal.trim();
+        if caller_trim != token.actor() {
+            return Err(ScopeError::ActorMismatch {
+                token_actor: token.actor().to_string(),
+                caller: caller_trim.to_string(),
+            }
+            .into());
+        }
+        verify_scope_token_live(self.backend.as_ref(), token)?;
+        Err(ScopeError::Unavailable.into())
+    }
     /// Asynchronous commit with optional [`CommitMeta`] (`client_op_id` idempotency +
     /// host-verified initial non-privileged `role:*` `delegated_tags`).
     pub async fn commit_async_with_meta(
@@ -1281,6 +1313,7 @@ impl Store {
         let commit_meta = self.merge_default_meta(commit_meta);
         match &self.hooks {
             Some(hooks) => {
+                self.reject_scoped_control_plane_ops(caller, ops)?;
                 let mut meta = current_commit_meta();
                 meta.apply_commit_meta(commit_meta);
                 if self.scope_token.is_some() {
@@ -1337,14 +1370,17 @@ impl Store {
     ) -> Result<CommitResult, CommitError> {
         let meta = self.merge_default_meta(meta);
         match &self.hooks {
-            Some(hooks) => hooks.commit_sync(
-                &self.backend,
-                caller,
-                preconditions,
-                ops,
-                meta,
-                self.scope_token.clone(),
-            ),
+            Some(hooks) => {
+                self.reject_scoped_control_plane_ops(caller, ops)?;
+                hooks.commit_sync(
+                    &self.backend,
+                    caller,
+                    preconditions,
+                    ops,
+                    meta,
+                    self.scope_token.clone(),
+                )
+            }
             None => self.commit_direct(caller, preconditions, ops, &meta),
         }
     }
@@ -2065,14 +2101,27 @@ impl Store {
         };
         first_of(self.c1(&caller, &[], op)?.events, "event")
     }
+    fn check_scoped_ensure_table(&self, table: &str) -> Result<(), String> {
+        if self.scope_token.is_some()
+            && crate::policy::model::is_store_members_table_name(table)
+        {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}ensure_table for '{}' is unavailable on a scope-bound Store",
+                crate::backend::STORE_MEMBERS_TABLE
+            ));
+        }
+        Ok(())
+    }
     pub fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        self.check_scoped_ensure_table(schema.name)?;
         self.backend.ensure_table(schema)
     }
     pub fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        self.check_scoped_ensure_table(&spec.name)?;
         self.backend.ensure_table_spec(spec)
     }
     pub fn ensure_record_table<R: StoreRecord>(&self) -> Result<(), String> {
-        self.backend.ensure_table(&R::SCHEMA)
+        self.ensure_table(&R::SCHEMA)
     }
     /// Drops a non-core table (if it exists) without emitting store events.
     pub fn drop_table(&self, table: &str) -> Result<bool, String> {
