@@ -2182,7 +2182,7 @@ fn format_wake_prompt(actor_id: &str, wake: &QueuedWake, thread_id: Option<&str>
     )
 }
 
-fn ensure_actor_body(val: Value) -> Map<String, Value> {
+pub(crate) fn ensure_actor_body(val: Value) -> Map<String, Value> {
     let mut map = match val {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -2196,7 +2196,7 @@ fn ensure_actor_body(val: Value) -> Map<String, Value> {
     map
 }
 
-fn ensure_obj_field<'a>(body: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+pub(crate) fn ensure_obj_field<'a>(body: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
     if !body.get(key).is_some_and(Value::is_object) {
         body.insert(key.into(), Value::Object(Map::new()));
     }
@@ -2205,7 +2205,7 @@ fn ensure_obj_field<'a>(body: &'a mut Map<String, Value>, key: &str) -> &'a mut 
         .expect("object inserted")
 }
 
-fn clear_active_turn_keys(meta: &mut Map<String, Value>) -> bool {
+pub(crate) fn clear_active_turn_keys(meta: &mut Map<String, Value>) -> bool {
     let mut changed = false;
     for key in ACTIVE_TURN_META_KEYS {
         changed |= meta.remove(*key).is_some();
@@ -2213,7 +2213,7 @@ fn clear_active_turn_keys(meta: &mut Map<String, Value>) -> bool {
     changed
 }
 
-fn node_is_manually_stopped(node: &Node) -> bool {
+pub(crate) fn node_is_manually_stopped(node: &Node) -> bool {
     node.body
         .get("meta")
         .and_then(|m| m.get(META_MANUALLY_STOPPED))
@@ -2230,7 +2230,7 @@ fn actor_is_manually_stopped(store: &dyn StoreBackend, actor_id: &str) -> bool {
         .is_some_and(|n| node_is_manually_stopped(&n))
 }
 
-fn privileged_sourced_tags(store: &dyn StoreBackend, actor_id: &str) -> BTreeSet<String> {
+pub(crate) fn privileged_sourced_tags(store: &dyn StoreBackend, actor_id: &str) -> BTreeSet<String> {
     store
         .tag_entries(Some(actor_id), None, None)
         .unwrap_or_default()
@@ -2240,7 +2240,7 @@ fn privileged_sourced_tags(store: &dyn StoreBackend, actor_id: &str) -> BTreeSet
         .collect()
 }
 
-fn try_remove_offline_as_store(store: &dyn StoreBackend, actor_id: &str) {
+pub(crate) fn try_remove_offline_as_store(store: &dyn StoreBackend, actor_id: &str) {
     let _ = store.commit_as(
         &Caller::store(),
         &[],
@@ -2587,7 +2587,7 @@ struct ActorMetaPatch {
     touch_heartbeat: bool,
 }
 
-fn touch_heartbeat(store: &dyn StoreBackend, caller: &Caller) -> Result<(), String> {
+pub(crate) fn touch_heartbeat(store: &dyn StoreBackend, caller: &Caller) -> Result<(), String> {
     apply_actor_meta_patch(
         store,
         caller,
@@ -2688,7 +2688,7 @@ fn apply_actor_meta_patch(
     Err(format!("CAS contention patching '{actor_id}'"))
 }
 
-fn mark_standing_actor_offline(store: &dyn StoreBackend, caller: &Caller) -> Result<(), String> {
+pub(crate) fn mark_standing_actor_offline(store: &dyn StoreBackend, caller: &Caller) -> Result<(), String> {
     let actor_id = &caller.principal;
     for _ in 0..MAX_CAS_RETRIES {
         let Some(cur) = store

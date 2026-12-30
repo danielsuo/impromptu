@@ -3,16 +3,16 @@
 
 use super::*;
 
-const MAIN_CHANNEL: &str = "main";
-const CHANNEL_TAG_PREFIX: &str = "channel:";
+pub(crate) const MAIN_CHANNEL: &str = "main";
+pub(crate) const CHANNEL_TAG_PREFIX: &str = "channel:";
 const TASKS_DAG_EPOCH_NODE_ID: &str = "tasks:dag_epoch";
 const MAX_TASK_DEPTH: usize = 8;
 const MAX_MCP_CAS_RETRIES: usize = 8;
-const MAX_THREAD_SCAN_NODES: usize = 1024;
+pub(crate) const MAX_THREAD_SCAN_NODES: usize = 1024;
 
 static MCP_MSG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn clean_node_id(label: &str, raw: &str) -> Result<String, String> {
+pub(crate) fn clean_node_id(label: &str, raw: &str) -> Result<String, String> {
     let s = raw.trim();
     let s = s.strip_prefix("node:").unwrap_or(s).trim();
     validate_id(label, s).map(str::to_string)
@@ -144,9 +144,9 @@ fn resolve_origin_message(store: &dyn StoreBackend, raw: &str) -> Result<(String
     Ok((id, root))
 }
 
-type TaskRelations = (Option<String>, Vec<String>, Vec<String>);
+pub(crate) type TaskRelations = (Option<String>, Vec<String>, Vec<String>);
 
-fn task_relations(store: &dyn StoreBackend, id: &str) -> Result<TaskRelations, String> {
+pub(crate) fn task_relations(store: &dyn StoreBackend, id: &str) -> Result<TaskRelations, String> {
     let parent_id = task_edge_targets(store, id, EDGE_SUBTASK_OF)?.into_iter().next();
     let depends_on = task_edge_targets(store, id, EDGE_DEPENDS_ON)?;
     let mut derived_from: Vec<String> = store
@@ -157,6 +157,260 @@ fn task_relations(store: &dyn StoreBackend, id: &str) -> Result<TaskRelations, S
     derived_from.sort();
     derived_from.dedup();
     Ok((parent_id, depends_on, derived_from))
+}
+
+pub(crate) fn exec_task_create(ctx: &McpCallContext, args: &Value) -> Result<Value, String> {
+    let title = req_arg_str(args, "title")?;
+    let status = opt_non_empty_str(args.get("status")).unwrap_or_else(|| "todo".into());
+    if !ALLOWED_TASK_STATUSES.contains(&status.as_str()) {
+        return Err(format!("invalid task status '{status}'"));
+    }
+    let priority = args.get("priority").and_then(Value::as_i64).unwrap_or(2);
+    let owner_actor = opt_non_empty_str(args.get("owner"))
+        .map(|raw| parse_actor_handle(&raw))
+        .transpose()?;
+    let channel = opt_non_empty_str(args.get("channel"))
+        .map(|raw| normalize_channel_slug(&raw))
+        .transpose()?;
+    let origin = opt_non_empty_str(args.get("origin_message_id"))
+        .map(|raw| resolve_origin_message(ctx.store.as_ref(), &raw))
+        .transpose()?;
+    let parent_id = opt_non_empty_str(args.get("parent_id"))
+        .map(|raw| require_live_task(ctx.store.as_ref(), "parent_id", &raw))
+        .transpose()?;
+    let mut depends_on = Vec::new();
+    for raw in dedup_preserve(opt_str_vec(args.get("depends_on"))) {
+        let dep = require_live_task(ctx.store.as_ref(), "depends_on", &raw)?;
+        if !depends_on.contains(&dep) {
+            depends_on.push(dep);
+        }
+    }
+    let acceptance = opt_str_vec(args.get("acceptance"));
+    let file_scopes = dedup_preserve(opt_str_vec(args.get("file_scopes")));
+    let id = format!("task-{}", &generate_store_uid()?[..12]);
+    let mut tags = vec![
+        NODE_KIND_TASK.into(),
+        format!("status:{status}"),
+        format!("priority:{priority}"),
+    ];
+    if let Some(ref ch) = channel {
+        tags.push(format!("{CHANNEL_TAG_PREFIX}{ch}"));
+    }
+    let user_tags = opt_str_vec(args.get("tags"));
+    check_not_reserved_node(&user_tags, None)?;
+    for raw in user_tags {
+        let norm = impromptu_core::state::normalize_tag(&raw)?;
+        if !norm.starts_with("status:")
+            && !norm.starts_with("priority:")
+            && (channel.is_none() || !norm.starts_with(CHANNEL_TAG_PREFIX))
+        {
+            tags.push(norm);
+        }
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("title".into(), json!(title));
+    body.insert(
+        "description".into(),
+        json!(opt_non_empty_str(args.get("description")).unwrap_or_default()),
+    );
+    body.insert("status".into(), json!(status));
+    body.insert("priority".into(), json!(priority));
+    if let Some(ref actor) = owner_actor {
+        body.insert("owner".into(), json!(actor.as_str()));
+    }
+    if let Some(ref ch) = channel {
+        body.insert("channel".into(), json!(ch));
+    }
+    if let Some((ref om, ref otid)) = origin {
+        body.insert("origin_message_id".into(), json!(om));
+        body.insert("origins".into(), json!([om]));
+        if let Some(root) = otid {
+            body.insert("origin_thread_id".into(), json!(root));
+        }
+    }
+    if !acceptance.is_empty() {
+        body.insert("acceptance".into(), json!(acceptance));
+    }
+    if !file_scopes.is_empty() {
+        body.insert("file_scopes".into(), json!(file_scopes));
+    }
+    let has_dag = parent_id.is_some() || !depends_on.is_empty();
+    let actor_p = ctx.caller.principal.clone();
+    let mut committed = false;
+    for _ in 0..MAX_MCP_CAS_RETRIES {
+        let ancestors = match parent_id.as_deref() {
+            Some(pid) => validate_subtask_parent(ctx.store.as_ref(), &id, pid)?,
+            None => BTreeSet::new(),
+        };
+        if !depends_on.is_empty() {
+            validate_depends_on_acyclic(ctx.store.as_ref(), &id, &depends_on, &ancestors)?;
+        }
+        let mut pre = vec![Precondition::NodeVersion {
+            id: id.clone(),
+            expected: 0,
+        }];
+        let mut ops = Vec::new();
+        if has_dag {
+            let (ep_pre, ep_op) =
+                dag_epoch_bump(ctx.store.as_ref(), &actor_p, ctx.store.now_ms())?;
+            pre.push(ep_pre);
+            ops.push(ep_op);
+        }
+        ops.push(CommitOp::PutNode {
+            id: Some(id.clone()),
+            tags: tags.clone(),
+            owner: actor_p.clone(),
+            body: Value::Object(body.clone()),
+        });
+        if let Some(ref actor) = owner_actor {
+            ops.push(CommitOp::PutEdge {
+                actor: actor_p.clone(),
+                src: id.clone(),
+                dst: actor.clone(),
+                kind: Some(EDGE_ASSIGNED_TO.into()),
+            });
+        }
+        if let Some(ref pid) = parent_id {
+            ops.push(CommitOp::PutEdge {
+                actor: actor_p.clone(),
+                src: id.clone(),
+                dst: Handle::Node(pid.clone()),
+                kind: Some(EDGE_SUBTASK_OF.into()),
+            });
+        }
+        for dep in &depends_on {
+            ops.push(CommitOp::PutEdge {
+                actor: actor_p.clone(),
+                src: id.clone(),
+                dst: Handle::Node(dep.clone()),
+                kind: Some(EDGE_DEPENDS_ON.into()),
+            });
+        }
+        if let Some((ref om, _)) = origin {
+            ops.push(CommitOp::PutEdge {
+                actor: actor_p.clone(),
+                src: id.clone(),
+                dst: Handle::Node(om.clone()),
+                kind: Some(EDGE_DERIVED_FROM.into()),
+            });
+        }
+        ops.push(CommitOp::EmitEvent {
+            kind: "task.created".into(),
+            actor: actor_p.clone(),
+            target: id.clone(),
+            payload: json!({
+                "task_id": id,
+                "title": title,
+                "status": status,
+                "parent_id": parent_id,
+            }),
+        });
+        match ctx.store.commit_as(&ctx.caller, &pre, &ops) {
+            Ok(_) => {
+                committed = true;
+                break;
+            }
+            Err(CommitError::PreconditionFailed(_)) if has_dag => continue,
+            Err(e) => return Err(format!("task_create: {e}")),
+        }
+    }
+    if !committed {
+        return Err(format!("task_create: CAS contention creating '{id}'"));
+    }
+    let task = ctx.store.node_get(&id)?;
+    let derived_from: Vec<String> = origin
+        .map(|(om, _)| vec![format!("node:{om}")])
+        .unwrap_or_default();
+    Ok(json!({
+        "task_id": id,
+        "task": task,
+        "parent_id": parent_id,
+        "depends_on": depends_on,
+        "derived_from": derived_from,
+    }))
+}
+
+pub(crate) fn query_tasks(
+    store: &dyn StoreBackend,
+    args: &Value,
+    scan_limit: usize,
+) -> Result<Vec<Node>, String> {
+    let status = opt_non_empty_str(args.get("status"));
+    let channel = opt_non_empty_str(args.get("channel"))
+        .map(|raw| normalize_channel_slug(&raw))
+        .transpose()?;
+    let parent_id = opt_non_empty_str(args.get("parent_id"))
+        .map(|raw| clean_node_id("parent_id", &raw))
+        .transpose()?;
+    let dep_id = opt_non_empty_str(args.get("depends_on"))
+        .map(|raw| clean_node_id("depends_on", &raw))
+        .transpose()?;
+    let origin_id = opt_non_empty_str(args.get("origin_message_id"))
+        .map(|raw| clean_node_id("origin_message_id", &raw))
+        .transpose()?;
+    let mut tags = vec![NODE_KIND_TASK.to_string()];
+    if let Some(ref s) = status {
+        tags.push(format!("status:{s}"));
+    }
+    if let Some(ref ch) = channel {
+        tags.push(format!("{CHANNEL_TAG_PREFIX}{ch}"));
+    }
+    let parent_set: Option<BTreeSet<String>> = parent_id
+        .as_deref()
+        .map(|pid| {
+            Ok::<_, String>(
+                store
+                    .edge_list_kind(None, Some(&format!("node:{pid}")), Some(EDGE_SUBTASK_OF))?
+                    .into_iter()
+                    .map(|e| e.src)
+                    .collect(),
+            )
+        })
+        .transpose()?;
+    let dep_set: Option<BTreeSet<String>> = dep_id
+        .as_deref()
+        .map(|did| {
+            Ok::<_, String>(
+                store
+                    .edge_list_kind(None, Some(&format!("node:{did}")), Some(EDGE_DEPENDS_ON))?
+                    .into_iter()
+                    .map(|e| e.src)
+                    .collect(),
+            )
+        })
+        .transpose()?;
+    let has_post_filter = parent_set.is_some() || dep_set.is_some() || origin_id.is_some();
+    let candidates = if let Some(ids) = parent_set.as_ref().or(dep_set.as_ref()) {
+        let mut out = Vec::new();
+        for cid in ids {
+            if let Some(n) = store.node_get(cid)?.filter(|n| !n.deleted) {
+                if tags.iter().all(|t| n.has_tag(t)) {
+                    out.push(n);
+                }
+            }
+        }
+        out
+    } else {
+        store.node_query(NodeQuery {
+            tags,
+            limit: Some(if has_post_filter {
+                MAX_THREAD_SCAN_NODES
+            } else {
+                scan_limit.min(MAX_THREAD_SCAN_NODES)
+            }),
+            ..Default::default()
+        })?
+    };
+    Ok(candidates
+        .into_iter()
+        .filter(|n| {
+            parent_set.as_ref().is_none_or(|s| s.contains(&n.id))
+                && dep_set.as_ref().is_none_or(|s| s.contains(&n.id))
+                && origin_id.as_deref().is_none_or(|om| {
+                    n.body.get("origin_message_id").and_then(Value::as_str) == Some(om)
+                })
+        })
+        .collect())
 }
 
 pub(super) fn task_tool_specs() -> Vec<McpToolSpec> {
@@ -185,173 +439,7 @@ pub(super) fn task_tool_specs() -> Vec<McpToolSpec> {
                     "tags": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } }
                 }
             }),
-            |ctx, args| {
-                let title = req_arg_str(&args, "title")?;
-                let status =
-                    opt_non_empty_str(args.get("status")).unwrap_or_else(|| "todo".into());
-                if !ALLOWED_TASK_STATUSES.contains(&status.as_str()) {
-                    return Err(format!("invalid task status '{status}'"));
-                }
-                let priority = args.get("priority").and_then(Value::as_i64).unwrap_or(2);
-                let owner_actor = opt_non_empty_str(args.get("owner"))
-                    .map(|raw| parse_actor_handle(&raw))
-                    .transpose()?;
-                let channel = opt_non_empty_str(args.get("channel"))
-                    .map(|raw| normalize_channel_slug(&raw))
-                    .transpose()?;
-                let origin = opt_non_empty_str(args.get("origin_message_id"))
-                    .map(|raw| resolve_origin_message(ctx.store.as_ref(), &raw))
-                    .transpose()?;
-                let parent_id = opt_non_empty_str(args.get("parent_id"))
-                    .map(|raw| require_live_task(ctx.store.as_ref(), "parent_id", &raw))
-                    .transpose()?;
-                let mut depends_on = Vec::new();
-                for raw in dedup_preserve(opt_str_vec(args.get("depends_on"))) {
-                    let dep = require_live_task(ctx.store.as_ref(), "depends_on", &raw)?;
-                    if !depends_on.contains(&dep) {
-                        depends_on.push(dep);
-                    }
-                }
-                let acceptance = opt_str_vec(args.get("acceptance"));
-                let file_scopes = dedup_preserve(opt_str_vec(args.get("file_scopes")));
-                let id = format!("task-{}", &generate_store_uid()?[..12]);
-                let mut tags = vec![
-                    NODE_KIND_TASK.into(),
-                    format!("status:{status}"),
-                    format!("priority:{priority}"),
-                ];
-                if let Some(ref ch) = channel {
-                    tags.push(format!("{CHANNEL_TAG_PREFIX}{ch}"));
-                }
-                let user_tags = opt_str_vec(args.get("tags"));
-                check_not_reserved_node(&user_tags, None)?;
-                tags.extend(user_tags.into_iter().filter(|t| {
-                    !t.starts_with("status:")
-                        && !t.starts_with("priority:")
-                        && (channel.is_none() || !t.starts_with(CHANNEL_TAG_PREFIX))
-                }));
-                let mut body = serde_json::Map::new();
-                body.insert("title".into(), json!(title));
-                body.insert(
-                    "description".into(),
-                    json!(opt_non_empty_str(args.get("description")).unwrap_or_default()),
-                );
-                body.insert("status".into(), json!(status));
-                body.insert("priority".into(), json!(priority));
-                if let Some(ref actor) = owner_actor {
-                    body.insert("owner".into(), json!(actor.as_str()));
-                }
-                if let Some(ref ch) = channel {
-                    body.insert("channel".into(), json!(ch));
-                }
-                if let Some((ref om, ref otid)) = origin {
-                    body.insert("origin_message_id".into(), json!(om));
-                    body.insert("origins".into(), json!([om]));
-                    if let Some(root) = otid {
-                        body.insert("origin_thread_id".into(), json!(root));
-                    }
-                }
-                if !acceptance.is_empty() {
-                    body.insert("acceptance".into(), json!(acceptance));
-                }
-                if !file_scopes.is_empty() {
-                    body.insert("file_scopes".into(), json!(file_scopes));
-                }
-                let has_dag = parent_id.is_some() || !depends_on.is_empty();
-                let actor_p = ctx.caller.principal.clone();
-                let mut committed = false;
-                for _ in 0..MAX_MCP_CAS_RETRIES {
-                    let ancestors = match parent_id.as_deref() {
-                        Some(pid) => validate_subtask_parent(ctx.store.as_ref(), &id, pid)?,
-                        None => BTreeSet::new(),
-                    };
-                    if !depends_on.is_empty() {
-                        validate_depends_on_acyclic(ctx.store.as_ref(), &id, &depends_on, &ancestors)?;
-                    }
-                    let mut pre = vec![Precondition::NodeVersion {
-                        id: id.clone(),
-                        expected: 0,
-                    }];
-                    let mut ops = Vec::new();
-                    if has_dag {
-                        let (ep_pre, ep_op) =
-                            dag_epoch_bump(ctx.store.as_ref(), &actor_p, ctx.store.now_ms())?;
-                        pre.push(ep_pre);
-                        ops.push(ep_op);
-                    }
-                    ops.push(CommitOp::PutNode {
-                        id: Some(id.clone()),
-                        tags: tags.clone(),
-                        owner: actor_p.clone(),
-                        body: Value::Object(body.clone()),
-                    });
-                    if let Some(ref actor) = owner_actor {
-                        ops.push(CommitOp::PutEdge {
-                            actor: actor_p.clone(),
-                            src: id.clone(),
-                            dst: actor.clone(),
-                            kind: Some(EDGE_ASSIGNED_TO.into()),
-                        });
-                    }
-                    if let Some(ref pid) = parent_id {
-                        ops.push(CommitOp::PutEdge {
-                            actor: actor_p.clone(),
-                            src: id.clone(),
-                            dst: Handle::Node(pid.clone()),
-                            kind: Some(EDGE_SUBTASK_OF.into()),
-                        });
-                    }
-                    for dep in &depends_on {
-                        ops.push(CommitOp::PutEdge {
-                            actor: actor_p.clone(),
-                            src: id.clone(),
-                            dst: Handle::Node(dep.clone()),
-                            kind: Some(EDGE_DEPENDS_ON.into()),
-                        });
-                    }
-                    if let Some((ref om, _)) = origin {
-                        ops.push(CommitOp::PutEdge {
-                            actor: actor_p.clone(),
-                            src: id.clone(),
-                            dst: Handle::Node(om.clone()),
-                            kind: Some(EDGE_DERIVED_FROM.into()),
-                        });
-                    }
-                    ops.push(CommitOp::EmitEvent {
-                        kind: "task.created".into(),
-                        actor: actor_p.clone(),
-                        target: id.clone(),
-                        payload: json!({
-                            "task_id": id,
-                            "title": title,
-                            "status": status,
-                            "parent_id": parent_id,
-                        }),
-                    });
-                    match ctx.store.commit_as(&ctx.caller, &pre, &ops) {
-                        Ok(_) => {
-                            committed = true;
-                            break;
-                        }
-                        Err(CommitError::PreconditionFailed(_)) if has_dag => continue,
-                        Err(e) => return Err(format!("task_create: {e}")),
-                    }
-                }
-                if !committed {
-                    return Err(format!("task_create: CAS contention creating '{id}'"));
-                }
-                let task = ctx.store.node_get(&id)?;
-                let derived_from: Vec<String> = origin
-                    .map(|(om, _)| vec![format!("node:{om}")])
-                    .unwrap_or_default();
-                Ok(json!({
-                    "task_id": id,
-                    "task": task,
-                    "parent_id": parent_id,
-                    "depends_on": depends_on,
-                    "derived_from": derived_from,
-                }))
-            },
+            |ctx, args| exec_task_create(&ctx, &args),
         )
         .expect("task_create"),
         McpToolSpec::new_blocking(
@@ -657,87 +745,7 @@ pub(super) fn task_tool_specs() -> Vec<McpToolSpec> {
             }),
             |ctx, args| {
                 let limit = clamp_limit(args.get("limit"));
-                let status = opt_non_empty_str(args.get("status"));
-                let channel = opt_non_empty_str(args.get("channel"))
-                    .map(|raw| normalize_channel_slug(&raw))
-                    .transpose()?;
-                let parent_id = opt_non_empty_str(args.get("parent_id"))
-                    .map(|raw| clean_node_id("parent_id", &raw))
-                    .transpose()?;
-                let dep_id = opt_non_empty_str(args.get("depends_on"))
-                    .map(|raw| clean_node_id("depends_on", &raw))
-                    .transpose()?;
-                let origin_id = opt_non_empty_str(args.get("origin_message_id"))
-                    .map(|raw| clean_node_id("origin_message_id", &raw))
-                    .transpose()?;
-                let mut tags = vec![NODE_KIND_TASK.to_string()];
-                if let Some(ref s) = status {
-                    tags.push(format!("status:{s}"));
-                }
-                if let Some(ref ch) = channel {
-                    tags.push(format!("{CHANNEL_TAG_PREFIX}{ch}"));
-                }
-                let parent_set: Option<BTreeSet<String>> = parent_id
-                    .as_deref()
-                    .map(|pid| {
-                        Ok::<_, String>(
-                            ctx.store
-                                .edge_list_kind(
-                                    None,
-                                    Some(&format!("node:{pid}")),
-                                    Some(EDGE_SUBTASK_OF),
-                                )?
-                                .into_iter()
-                                .map(|e| e.src)
-                                .collect(),
-                        )
-                    })
-                    .transpose()?;
-                let dep_set: Option<BTreeSet<String>> = dep_id
-                    .as_deref()
-                    .map(|did| {
-                        Ok::<_, String>(
-                            ctx.store
-                                .edge_list_kind(
-                                    None,
-                                    Some(&format!("node:{did}")),
-                                    Some(EDGE_DEPENDS_ON),
-                                )?
-                                .into_iter()
-                                .map(|e| e.src)
-                                .collect(),
-                        )
-                    })
-                    .transpose()?;
-                let has_post_filter =
-                    parent_set.is_some() || dep_set.is_some() || origin_id.is_some();
-                let candidates = if let Some(ids) = parent_set.as_ref().or(dep_set.as_ref()) {
-                    let mut out = Vec::new();
-                    for cid in ids {
-                        if let Some(n) = ctx.store.node_get(cid)?.filter(|n| !n.deleted) {
-                            if tags.iter().all(|t| n.has_tag(t)) {
-                                out.push(n);
-                            }
-                        }
-                    }
-                    out
-                } else {
-                    ctx.store.node_query(NodeQuery {
-                        tags,
-                        limit: Some(if has_post_filter { MAX_THREAD_SCAN_NODES } else { limit }),
-                        ..Default::default()
-                    })?
-                };
-                let mut tasks: Vec<Node> = candidates
-                    .into_iter()
-                    .filter(|n| {
-                        parent_set.as_ref().is_none_or(|s| s.contains(&n.id))
-                            && dep_set.as_ref().is_none_or(|s| s.contains(&n.id))
-                            && origin_id.as_deref().is_none_or(|om| {
-                                n.body.get("origin_message_id").and_then(Value::as_str) == Some(om)
-                            })
-                    })
-                    .collect();
+                let mut tasks = query_tasks(ctx.store.as_ref(), &args, limit)?;
                 tasks.truncate(limit);
                 Ok(json!({ "count": tasks.len(), "tasks": tasks }))
             },
@@ -746,7 +754,7 @@ pub(super) fn task_tool_specs() -> Vec<McpToolSpec> {
     ]
 }
 
-fn node_channel(node: &Node) -> Option<String> {
+pub(crate) fn node_channel(node: &Node) -> Option<String> {
     node.tags
         .iter()
         .find_map(|t| t.strip_prefix(CHANNEL_TAG_PREFIX))
@@ -759,20 +767,277 @@ fn node_channel(node: &Node) -> Option<String> {
         .and_then(|raw| normalize_channel_slug(raw).ok())
 }
 
-fn is_chat_msg(node: &Node) -> bool {
+pub(crate) fn is_chat_msg(node: &Node) -> bool {
     !node.deleted
         && !node.has_tag("diff_comment")
         && !node.has_tag("diff_review")
         && (node.has_tag(NODE_KIND_MESSAGE) || node.has_tag("post"))
 }
 
-fn msg_sort_key(node: &Node) -> (i64, String) {
+pub(crate) fn msg_sort_key(node: &Node) -> (i64, String) {
     let ts = node
         .body
         .get("created_at")
         .and_then(Value::as_i64)
         .unwrap_or(node.updated_at);
     (ts, node.id.clone())
+}
+
+pub(crate) struct StoreMessageInput {
+    pub text: String,
+    pub thread_id: Option<String>,
+    pub node_id: Option<String>,
+    pub channel: Option<String>,
+    pub to: Vec<String>,
+    pub waiting_on: Vec<String>,
+}
+
+pub(crate) struct CommittedStoreMessage {
+    pub message_id: String,
+    pub thread_id: String,
+    pub channel: String,
+    pub author: String,
+    pub head_seq: u64,
+}
+
+pub(crate) async fn commit_store_message(
+    ctx: &McpCallContext,
+    input: StoreMessageInput,
+) -> Result<CommittedStoreMessage, String> {
+    let StoreMessageInput {
+        text,
+        thread_id,
+        node_id,
+        channel: explicit_channel,
+        to,
+        waiting_on: raw_waits,
+    } = input;
+    let (channel, now) = {
+        let st = Arc::clone(&ctx.store);
+        let tid_c = thread_id.clone();
+        let nid_c = node_id.clone();
+        crate::run_store_blocking(move || {
+            let thread_node = match tid_c.as_deref() {
+                Some(tid) => st.node_get(tid)?.filter(|n| !n.deleted),
+                None => None,
+            };
+            let target_node = match nid_c.as_deref() {
+                Some(nid) => Some(
+                    st.node_get(nid)?
+                        .filter(|n| !n.deleted)
+                        .ok_or_else(|| format!("node_id: unknown node '{nid}'"))?,
+                ),
+                None => None,
+            };
+            let channel = if let Some(raw) = explicit_channel {
+                normalize_channel_slug(&raw)?
+            } else {
+                thread_node
+                    .as_ref()
+                    .and_then(node_channel)
+                    .or_else(|| {
+                        tid_c
+                            .as_deref()
+                            .and_then(|tid| crate::standing::resolve_thread_root(st.as_ref(), tid))
+                            .and_then(|rid| st.node_get(&rid).ok().flatten())
+                            .filter(|n| !n.deleted)
+                            .as_ref()
+                            .and_then(node_channel)
+                    })
+                    .or_else(|| target_node.as_ref().and_then(node_channel))
+                    .unwrap_or_else(|| MAIN_CHANNEL.into())
+            };
+            let now = st.now_ms();
+            Ok((channel, now))
+        })
+        .await?
+    };
+    let mut to_handles = Vec::new();
+    for raw in dedup_preserve(to) {
+        let h = parse_actor_handle(&raw)?;
+        if !to_handles.contains(&h) {
+            to_handles.push(h);
+        }
+    }
+    let to_strs: Vec<String> = to_handles.iter().map(Handle::as_str).collect();
+    let seq = MCP_MSG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!(
+        "msg-{:013}-{seq:06}-{}",
+        now.max(0),
+        &generate_store_uid()?[..8]
+    );
+    let planned_waits = if raw_waits.is_empty() {
+        PlannedWaitOps::default()
+    } else {
+        let handler = ctx.waiting_handler.as_ref().ok_or_else(|| {
+            "store_reply waiting_on unavailable on standalone bridge".to_string()
+        })?;
+        handler
+            .plan_initial_waits(&ctx.caller, &id, &raw_waits)
+            .await?
+    };
+    let eff_tid = thread_id.as_deref().unwrap_or(&id);
+    let mut tags = vec![
+        NODE_KIND_MESSAGE.into(),
+        format!("{CHANNEL_TAG_PREFIX}{channel}"),
+        format!("agent_session:{}", ctx.session_id),
+        format!("thread:{eff_tid}"),
+    ];
+    tags.extend(planned_waits.tags);
+    let actor = ctx.caller.principal.clone();
+    let mut msg_body = json!({
+        "text": text,
+        "body": text,
+        "author": actor,
+        "channel": channel,
+        "created_at": now,
+        "to": to_strs,
+    });
+    if let Some(ref tid) = thread_id {
+        msg_body["thread_id"] = json!(tid);
+    }
+    if let Some(ref nid) = node_id {
+        msg_body["node_id"] = json!(nid);
+    }
+    let mut ops = vec![CommitOp::PutNode {
+        id: Some(id.clone()),
+        tags: tags.clone(),
+        owner: actor.clone(),
+        body: msg_body,
+    }];
+    let mut edge_dsts = Vec::new();
+    if let Some(ref parent) = thread_id {
+        let h = Handle::Node(parent.clone());
+        edge_dsts.push(h.clone());
+        ops.push(CommitOp::PutEdge {
+            actor: actor.clone(),
+            src: id.clone(),
+            dst: h,
+            kind: Some(EDGE_REPLIES_TO.into()),
+        });
+    }
+    if let Some(ref nid) = node_id {
+        let h = Handle::Node(nid.clone());
+        if !edge_dsts.contains(&h) {
+            edge_dsts.push(h.clone());
+            ops.push(CommitOp::PutEdge {
+                actor: actor.clone(),
+                src: id.clone(),
+                dst: h,
+                kind: Some(EDGE_ABOUT.into()),
+            });
+        }
+    }
+    for h in &to_handles {
+        if !edge_dsts.contains(h) {
+            edge_dsts.push(h.clone());
+            ops.push(CommitOp::PutEdge {
+                actor: actor.clone(),
+                src: id.clone(),
+                dst: h.clone(),
+                kind: Some(EDGE_ABOUT.into()),
+            });
+        }
+    }
+    ops.extend(planned_waits.ops);
+    let mut ev_handles = to_strs.clone();
+    for h in edge_dsts.iter().map(Handle::as_str) {
+        if !ev_handles.contains(&h) {
+            ev_handles.push(h);
+        }
+    }
+    let mut pl = json!({
+        "tags": tags,
+        "message_id": id,
+        "author": actor,
+        "body": text,
+        "channel": channel,
+    });
+    if let Some(ref tid) = thread_id {
+        pl["thread_id"] = json!(tid);
+    }
+    if let Some(ref nid) = node_id {
+        pl["node_id"] = json!(nid);
+    }
+    if !to_strs.is_empty() {
+        pl["to"] = json!(to_strs);
+    }
+    if !ev_handles.is_empty() {
+        pl["handles"] = json!(ev_handles);
+    }
+    ops.push(CommitOp::EmitEvent {
+        kind: "message".into(),
+        actor: actor.clone(),
+        target: to_strs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.into()),
+        payload: pl,
+    });
+    let head_seq = {
+        let st = Arc::clone(&ctx.store);
+        let caller = ctx.caller.clone();
+        let pre_id = id.clone();
+        crate::run_store_blocking(move || {
+            st.commit_as(
+                &caller,
+                &[Precondition::NodeVersion {
+                    id: pre_id,
+                    expected: 0,
+                }],
+                &ops,
+            )
+            .map(|res| res.head_seq)
+            .map_err(|e| format!("store_reply: {e}"))
+        })
+        .await?
+    };
+    Ok(CommittedStoreMessage {
+        thread_id: thread_id.unwrap_or_else(|| id.clone()),
+        message_id: id,
+        channel,
+        author: actor,
+        head_seq,
+    })
+}
+
+pub(crate) fn collect_thread_messages(
+    store: &dyn StoreBackend,
+    tid: &str,
+    by_id: &mut BTreeMap<String, Node>,
+) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    let mut q = std::collections::VecDeque::new();
+    seen.insert(tid.to_string());
+    q.push_back(tid.to_string());
+    for n in store.node_query(NodeQuery {
+        tags: vec![NODE_KIND_MESSAGE.into(), format!("thread:{tid}")],
+        limit: Some(MAX_THREAD_SCAN_NODES),
+        ..Default::default()
+    })? {
+        if seen.insert(n.id.clone()) && seen.len() <= MAX_THREAD_SCAN_NODES {
+            q.push_back(n.id.clone());
+        }
+        if is_chat_msg(&n) {
+            by_id.insert(n.id.clone(), n);
+        }
+    }
+    while let Some(cur) = q.pop_front() {
+        if !by_id.contains_key(&cur) {
+            if let Some(n) = store.node_get(&cur)?.filter(is_chat_msg) {
+                by_id.insert(n.id.clone(), n);
+            }
+        }
+        for e in store.edge_list_kind(None, Some(&format!("node:{cur}")), Some(EDGE_REPLIES_TO))? {
+            if seen.len() >= MAX_THREAD_SCAN_NODES {
+                break;
+            }
+            if seen.insert(e.src.clone()) {
+                q.push_back(e.src);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Collects array string entries verbatim (preserving whitespace-only items so
@@ -822,187 +1087,22 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                 let node_id = opt_non_empty_str(args.get("node_id"))
                     .map(|r| clean_node_id("node_id", &r))
                     .transpose()?;
-                let explicit_channel = opt_non_empty_str(args.get("channel"));
-                let (channel, now) = {
-                    let st = Arc::clone(&ctx.store);
-                    let tid_c = thread_id.clone();
-                    let nid_c = node_id.clone();
-                    crate::run_store_blocking(move || {
-                        let thread_node = match tid_c.as_deref() {
-                            Some(tid) => st.node_get(tid)?.filter(|n| !n.deleted),
-                            None => None,
-                        };
-                        let target_node = match nid_c.as_deref() {
-                            Some(nid) => Some(
-                                st.node_get(nid)?
-                                    .filter(|n| !n.deleted)
-                                    .ok_or_else(|| format!("node_id: unknown node '{nid}'"))?,
-                            ),
-                            None => None,
-                        };
-                        let channel = if let Some(raw) = explicit_channel {
-                            normalize_channel_slug(&raw)?
-                        } else {
-                            thread_node
-                                .as_ref()
-                                .and_then(node_channel)
-                                .or_else(|| {
-                                    tid_c
-                                        .as_deref()
-                                        .and_then(|tid| {
-                                            crate::standing::resolve_thread_root(st.as_ref(), tid)
-                                        })
-                                        .and_then(|rid| st.node_get(&rid).ok().flatten())
-                                        .filter(|n| !n.deleted)
-                                        .as_ref()
-                                        .and_then(node_channel)
-                                })
-                                .or_else(|| target_node.as_ref().and_then(node_channel))
-                                .unwrap_or_else(|| MAIN_CHANNEL.into())
-                        };
-                        let now = st.now_ms();
-                        Ok((channel, now))
-                    })
-                    .await?
-                };
-                let mut to_handles = Vec::new();
-                for raw in dedup_preserve(opt_str_vec(args.get("to"))) {
-                    let h = parse_actor_handle(&raw)?;
-                    if !to_handles.contains(&h) {
-                        to_handles.push(h);
-                    }
-                }
-                let to_strs: Vec<String> = to_handles.iter().map(Handle::as_str).collect();
-                let raw_waits = raw_str_vec(args.get("waiting_on"));
-                let seq = MCP_MSG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let id = format!("msg-{:013}-{seq:06}-{}", now.max(0), &generate_store_uid()?[..8]);
-                let planned_waits = if raw_waits.is_empty() {
-                    PlannedWaitOps::default()
-                } else {
-                    let handler = ctx.waiting_handler.as_ref().ok_or_else(|| {
-                        "store_reply waiting_on unavailable on standalone bridge".to_string()
-                    })?;
-                    handler
-                        .plan_initial_waits(&ctx.caller, &id, &raw_waits)
-                        .await?
-                };
-                let eff_tid = thread_id.as_deref().unwrap_or(&id);
-                let mut tags = vec![
-                    NODE_KIND_MESSAGE.into(),
-                    format!("{CHANNEL_TAG_PREFIX}{channel}"),
-                    format!("agent_session:{}", ctx.session_id),
-                    format!("thread:{eff_tid}"),
-                ];
-                tags.extend(planned_waits.tags);
-                let actor = ctx.caller.principal.clone();
-                let mut msg_body = json!({
-                    "text": text,
-                    "body": text,
-                    "author": actor,
-                    "channel": channel,
-                    "created_at": now,
-                    "to": to_strs,
-                });
-                if let Some(ref tid) = thread_id {
-                    msg_body["thread_id"] = json!(tid);
-                }
-                if let Some(ref nid) = node_id {
-                    msg_body["node_id"] = json!(nid);
-                }
-                let mut ops = vec![CommitOp::PutNode {
-                    id: Some(id.clone()),
-                    tags: tags.clone(),
-                    owner: actor.clone(),
-                    body: msg_body,
-                }];
-                let mut edge_dsts = Vec::new();
-                if let Some(ref parent) = thread_id {
-                    let h = Handle::Node(parent.clone());
-                    edge_dsts.push(h.clone());
-                    ops.push(CommitOp::PutEdge {
-                        actor: actor.clone(),
-                        src: id.clone(),
-                        dst: h,
-                        kind: Some(EDGE_REPLIES_TO.into()),
-                    });
-                }
-                if let Some(ref nid) = node_id {
-                    let h = Handle::Node(nid.clone());
-                    if !edge_dsts.contains(&h) {
-                        edge_dsts.push(h.clone());
-                        ops.push(CommitOp::PutEdge {
-                            actor: actor.clone(),
-                            src: id.clone(),
-                            dst: h,
-                            kind: Some(EDGE_ABOUT.into()),
-                        });
-                    }
-                }
-                for h in &to_handles {
-                    if !edge_dsts.contains(h) {
-                        edge_dsts.push(h.clone());
-                        ops.push(CommitOp::PutEdge {
-                            actor: actor.clone(),
-                            src: id.clone(),
-                            dst: h.clone(),
-                            kind: Some(EDGE_ABOUT.into()),
-                        });
-                    }
-                }
-                ops.extend(planned_waits.ops);
-                let mut ev_handles = to_strs.clone();
-                for h in edge_dsts.iter().map(Handle::as_str) {
-                    if !ev_handles.contains(&h) {
-                        ev_handles.push(h);
-                    }
-                }
-                let mut pl = json!({
-                    "tags": tags,
-                    "message_id": id,
-                    "author": actor,
-                    "body": text,
-                    "channel": channel,
-                });
-                if let Some(ref tid) = thread_id {
-                    pl["thread_id"] = json!(tid);
-                }
-                if let Some(ref nid) = node_id {
-                    pl["node_id"] = json!(nid);
-                }
-                if !to_strs.is_empty() {
-                    pl["to"] = json!(to_strs);
-                }
-                if !ev_handles.is_empty() {
-                    pl["handles"] = json!(ev_handles);
-                }
-                ops.push(CommitOp::EmitEvent {
-                    kind: "message".into(),
-                    actor: actor.clone(),
-                    target: to_strs
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.into()),
-                    payload: pl,
-                });
-                {
-                    let st = Arc::clone(&ctx.store);
-                    let caller = ctx.caller.clone();
-                    let pre_id = id.clone();
-                    crate::run_store_blocking(move || {
-                        st.commit_as(
-                            &caller,
-                            &[Precondition::NodeVersion { id: pre_id, expected: 0 }],
-                            &ops,
-                        )
-                        .map(|_| ())
-                        .map_err(|e| format!("store_reply: {e}"))
-                    })
-                    .await?;
-                }
+                let committed = commit_store_message(
+                    &ctx,
+                    StoreMessageInput {
+                        text,
+                        thread_id,
+                        node_id,
+                        channel: opt_non_empty_str(args.get("channel")),
+                        to: opt_str_vec(args.get("to")),
+                        waiting_on: raw_str_vec(args.get("waiting_on")),
+                    },
+                )
+                .await?;
                 Ok(json!({
-                    "message_id": id,
-                    "thread_id": thread_id.unwrap_or_else(|| id.clone()),
-                    "channel": channel,
+                    "message_id": committed.message_id,
+                    "thread_id": committed.thread_id,
+                    "channel": committed.channel,
                 }))
             },
         )
@@ -1036,41 +1136,7 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                 let mut by_id: BTreeMap<String, Node> = BTreeMap::new();
                 let mut edge_matched_node_ids: BTreeSet<String> = BTreeSet::new();
                 if let Some(ref tid) = thread_id {
-                    let mut seen = BTreeSet::new();
-                    let mut q = std::collections::VecDeque::new();
-                    seen.insert(tid.clone());
-                    q.push_back(tid.clone());
-                    for n in ctx.store.node_query(NodeQuery {
-                        tags: vec![NODE_KIND_MESSAGE.into(), format!("thread:{tid}")],
-                        limit: Some(MAX_THREAD_SCAN_NODES),
-                        ..Default::default()
-                    })? {
-                        if seen.insert(n.id.clone()) && seen.len() <= MAX_THREAD_SCAN_NODES {
-                            q.push_back(n.id.clone());
-                        }
-                        if is_chat_msg(&n) {
-                            by_id.insert(n.id.clone(), n);
-                        }
-                    }
-                    while let Some(cur) = q.pop_front() {
-                        if !by_id.contains_key(&cur) {
-                            if let Some(n) = ctx.store.node_get(&cur)?.filter(is_chat_msg) {
-                                by_id.insert(n.id.clone(), n);
-                            }
-                        }
-                        for e in ctx.store.edge_list_kind(
-                            None,
-                            Some(&format!("node:{cur}")),
-                            Some(EDGE_REPLIES_TO),
-                        )? {
-                            if seen.len() >= MAX_THREAD_SCAN_NODES {
-                                break;
-                            }
-                            if seen.insert(e.src.clone()) {
-                                q.push_back(e.src);
-                            }
-                        }
-                    }
+                    collect_thread_messages(ctx.store.as_ref(), tid, &mut by_id)?;
                     if let Some(ref nid) = node_id {
                         let dst = format!("node:{nid}");
                         for kind in [EDGE_ABOUT, EDGE_REPLIES_TO] {

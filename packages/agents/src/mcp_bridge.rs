@@ -83,8 +83,8 @@ pub const EDGE_REPLIES_TO: &str = "replies_to";
 
 const MCP_TOKEN_FILE: &str = "mcp.token";
 const MCP_CONFIG_FILE: &str = "mcp.json";
-const MAX_LIST_LIMIT: usize = 200;
-const DEFAULT_LIST_LIMIT: usize = 50;
+pub(crate) const MAX_LIST_LIMIT: usize = 200;
+pub(crate) const DEFAULT_LIST_LIMIT: usize = 50;
 
 /// Native coding capabilities that MUST NEVER be exposed or duplicated over the loopback MCP bridge.
 pub const FORBIDDEN_MCP_CAPABILITIES: &[&str] =
@@ -168,7 +168,7 @@ fn verify_bearer_header(headers: &HeaderMap, expected_token: &str, revoked: &Ato
     bool::from(pass)
 }
 
-fn extract_bearer_token(auth: &str) -> Option<&str> {
+pub(crate) fn extract_bearer_token(auth: &str) -> Option<&str> {
     let (scheme, rest) = auth.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("Bearer") {
         return None;
@@ -179,7 +179,7 @@ fn extract_bearer_token(auth: &str) -> Option<&str> {
 
 pub const MAX_MCP_BEARER_TOKEN_BYTES: usize = 256;
 
-fn parse_http_host_port(rest: &str) -> Option<(&str, Option<u16>)> {
+pub(crate) fn parse_http_host_port(rest: &str) -> Option<(&str, Option<u16>)> {
     let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
     if host_port.is_empty() || host_port.contains('@') {
         return None;
@@ -207,7 +207,7 @@ fn parse_http_host_port(rest: &str) -> Option<(&str, Option<u16>)> {
     Some((host, port))
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
     let s = origin.trim().to_ascii_lowercase();
     let Some(rest) = s
         .strip_prefix("http://")
@@ -578,6 +578,9 @@ impl McpToolSpec {
             },
         )
     }
+    pub(crate) fn invoke(&self, ctx: McpCallContext, args: Value) -> BoxFut<Result<Value, String>> {
+        (self.handler)(ctx, args)
+    }
 }
 
 fn validate_tool_name(raw: &str) -> Result<String, String> {
@@ -702,7 +705,7 @@ impl McpToolRegistry {
             .collect()
     }
 
-    fn get(&self, name: &str) -> Option<McpToolSpec> {
+    pub(crate) fn get(&self, name: &str) -> Option<McpToolSpec> {
         self.tools
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1144,7 +1147,7 @@ impl Drop for McpBridge {
 // Axum Streamable-HTTP MCP handlers (constant-time auth + JSON-RPC 2.0)
 // ---------------------------------------------------------------------------
 
-fn unauthorized_response() -> Response {
+pub(crate) fn unauthorized_response() -> Response {
     let body = serde_json::to_vec(&json!({
         "error": "unauthorized",
         "message": "missing, invalid, or revoked session bearer token",
@@ -1192,7 +1195,7 @@ fn check_http_guards(headers: &HeaderMap, state: &McpServerState) -> Result<(), 
     Ok(())
 }
 
-fn json_response(status: StatusCode, mcp_session_id: &str, payload: Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, mcp_session_id: &str, payload: Value) -> Response {
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let mut resp = (
         status,
@@ -1209,7 +1212,7 @@ fn json_response(status: StatusCode, mcp_session_id: &str, payload: Value) -> Re
     resp
 }
 
-fn jsonrpc_ok(id: Value, result: Value) -> Value {
+pub(crate) fn jsonrpc_ok(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -1217,7 +1220,7 @@ fn jsonrpc_ok(id: Value, result: Value) -> Value {
     })
 }
 
-fn jsonrpc_err(id: Value, code: i64, message: String, literals: &[String]) -> Value {
+pub(crate) fn jsonrpc_err(id: Value, code: i64, message: String, literals: &[String]) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -1972,7 +1975,7 @@ impl CronTriggerRecord {
     }
 }
 
-fn opt_non_empty_str(v: Option<&Value>) -> Option<String> {
+pub(crate) fn opt_non_empty_str(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2310,5 +2313,5 @@ pub(crate) fn persist_cron_trigger(
 }
 
 #[path = "mcp_tools.rs"]
-mod mcp_tools;
+pub(crate) mod mcp_tools;
 use mcp_tools::builtin_tool_specs;

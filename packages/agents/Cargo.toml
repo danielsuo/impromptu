@@ -48,6 +48,10 @@ name = "decision_broker_test"
 path = "tests/decision_broker_test.rs"
 
 [[test]]
+name = "mcp_external_test"
+path = "tests/mcp_external_test.rs"
+
+[[test]]
 name = "oop_bridge_test"
 path = "tests/oop_bridge_test.rs"
 

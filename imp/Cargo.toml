@@ -202,6 +202,11 @@ path = "tests/agent_http_test.rs"
 required-features = ["default"]
 
 [[test]]
+name = "agent_mcp_cli_test"
+path = "tests/agent_mcp_cli_test.rs"
+required-features = ["default"]
+
+[[test]]
 name = "triad_e2e_test"
 path = "tests/triad_e2e_test.rs"
 required-features = ["default"]

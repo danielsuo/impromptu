@@ -128,6 +128,9 @@ pub struct AgentArgs {
     /// Keep running as a standing event-subscribing peer until SIGINT/SIGTERM (default when `--once` is omitted).
     #[arg(long = "keep-alive")]
     pub keep_alive: bool,
+    /// Optional `imp agent` subcommand (e.g. `mcp`).
+    #[command(subcommand)]
+    pub command: Option<crate::cli::agent::AgentSubcommand>,
 }
 
 fn debug_secondary_entry(raw: &str) -> String {
@@ -167,6 +170,7 @@ impl fmt::Debug for AgentArgs {
             .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("once", &self.once)
             .field("keep_alive", &self.keep_alive)
+            .field("command", &self.command)
             .finish()
     }
 }
@@ -229,6 +233,24 @@ impl fmt::Debug for AgentCliOpts<'_> {
 }
 
 impl AgentArgs {
+    /// Returns `true` when any direct `imp agent` peer flag was supplied alongside a subcommand.
+    pub(crate) fn has_peer_flags(&self) -> bool {
+        self.store_url.is_some()
+            || self.store_url_file.is_some()
+            || self.store_password_file.is_some()
+            || self.store_token_env.is_some()
+            || self.store_uid.is_some()
+            || !self.secondary_stores.is_empty()
+            || !self.secondary_token_envs.is_empty()
+            || self.stores_config.is_some()
+            || self.name.is_some()
+            || self.role.is_some()
+            || self.allow_insecure_http
+            || self.allow_insecure_tls
+            || self.once
+            || self.keep_alive
+    }
+
     /// Borrows these CLI arguments together with shared top-level [`EngineOpts`] and role.
     pub fn as_cli_opts<'a>(
         &'a self,
@@ -791,15 +813,26 @@ fn load_bearer_from_file(
     Ok((bearer, is_scope_token))
 }
 
-struct EndpointResolveCtx<'a> {
-    flag: &'a str,
-    token_flag: &'a str,
-    scope_token_flag: &'a str,
-    from_argv: bool,
-    allow_ambient_creds: bool,
-    allow_insecure_http: bool,
-    allow_insecure_tls: bool,
-    config_path: Option<&'a Path>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AmbientCreds {
+    /// Secondary stores stay strictly isolated from primary env/config credentials.
+    None,
+    /// Shared direct Postgres backend may read ambient password env/config, while
+    /// HTTP bearer tokens remain strictly per-agent (e.g. multi-agent `imp agent mcp`).
+    PostgresOnly,
+    /// Primary single-agent endpoint may read ambient HTTP or Postgres credentials.
+    All,
+}
+
+pub(crate) struct EndpointResolveCtx<'a> {
+    pub(crate) flag: &'a str,
+    pub(crate) token_flag: &'a str,
+    pub(crate) scope_token_flag: &'a str,
+    pub(crate) from_argv: bool,
+    pub(crate) ambient_creds: AmbientCreds,
+    pub(crate) allow_insecure_http: bool,
+    pub(crate) allow_insecure_tls: bool,
+    pub(crate) config_path: Option<&'a Path>,
 }
 
 fn reject_http_only_fields(id: &str, kind: &str, ep: &StoreEndpointConfig) -> Result<(), String> {
@@ -830,7 +863,7 @@ fn reject_postgres_only_fields(id: &str, kind: &str, ep: &StoreEndpointConfig) -
     Ok(())
 }
 
-fn resolve_endpoint_config(
+pub(crate) fn resolve_endpoint_config(
     id: String,
     ep: &StoreEndpointConfig,
     ctx: &EndpointResolveCtx<'_>,
@@ -915,7 +948,7 @@ fn resolve_endpoint_config(
             }
             (Some(var), None) => load_bearer_from_env(ctx.token_flag, &id, var)?,
             (None, Some(path)) => load_bearer_from_file(ctx.token_flag, &id, path)?,
-            (None, None) if ctx.allow_ambient_creds => {
+            (None, None) if ctx.ambient_creds == AmbientCreds::All => {
                 resolve_http_bearer_from_env_or_config(&url, ctx.config_path)?.ok_or_else(|| {
                     format!(
                         "imp agent requires {} <VAR> (or {STORE_ENV_TOKEN}, {STORE_ENV_TOKEN_FILE}, or [store.http].token_env/token_file) for HTTP store '{id}'",
@@ -959,7 +992,7 @@ fn resolve_endpoint_config(
                 "store '{id}': password_file and password_env are mutually exclusive"
             ));
         }
-        let mut pg_opts = if ctx.allow_ambient_creds {
+        let mut pg_opts = if matches!(ctx.ambient_creds, AmbientCreds::All | AmbientCreds::PostgresOnly) {
             let mut o = crate::builtins::postgres_options_from_process_env()
                 .with_config_path(ctx.config_path.map(Path::to_path_buf));
             // Explicit endpoint URL overrides ambient default_target so an explicit
@@ -1083,7 +1116,7 @@ fn resolve_endpoint_config(
     ))
 }
 
-fn require_http_scope_token_if_scoped(
+pub(crate) fn require_http_scope_token_if_scoped(
     store_id: &str,
     scope_id: Option<&str>,
     has_scope_token: bool,
@@ -1237,7 +1270,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
                 token_flag: "primary.token_env",
                 scope_token_flag: "primary.scope_token_env",
                 from_argv: false,
-                allow_ambient_creds: true,
+                ambient_creds: AmbientCreds::All,
                 allow_insecure_http: allow_http,
                 allow_insecure_tls: allow_tls,
                 config_path: opts.config_path,
@@ -1266,7 +1299,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
                     token_flag: &token_flag,
                     scope_token_flag: &scope_flag,
                     from_argv: false,
-                    allow_ambient_creds: false,
+                    ambient_creds: AmbientCreds::None,
                     allow_insecure_http: allow_http,
                     allow_insecure_tls: allow_tls,
                     config_path: opts.config_path,
@@ -1351,7 +1384,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
             token_flag: "--state-token-env",
             scope_token_flag: "--scope-token-env",
             from_argv: primary_from_argv,
-            allow_ambient_creds: true,
+            ambient_creds: AmbientCreds::All,
             allow_insecure_http: opts.allow_insecure_http,
             allow_insecure_tls: opts.allow_insecure_tls,
             config_path: opts.config_path,
@@ -1406,7 +1439,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
                 token_flag: "--secondary-token-env",
                 scope_token_flag: "--scope-token-env",
                 from_argv: true,
-                allow_ambient_creds: false,
+                ambient_creds: AmbientCreds::None,
                 allow_insecure_http: opts.allow_insecure_http,
                 allow_insecure_tls: opts.allow_insecure_tls,
                 config_path: opts.config_path,
@@ -2479,6 +2512,9 @@ pub async fn try_run_agent_cli_from_env() -> Option<Result<(), String>> {
     let args = &serve_args.agent;
     if cli.resume.is_some() && cli.opts.fork.is_some() {
         return Some(Err("--resume and --fork are mutually exclusive".into()));
+    }
+    if let Some(ref sub) = args.command {
+        return Some(crate::cli::agent::run_agent_subcommand(sub, args, &cli.opts).await);
     }
     Some(run_agent_cli(args.as_cli_opts(&cli.opts, cli.role.as_deref())).await)
 }

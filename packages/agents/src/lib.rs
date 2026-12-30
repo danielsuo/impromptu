@@ -13,6 +13,7 @@ pub mod inbox_broker;
 mod inbox_decision;
 pub mod maintenance_drain;
 pub mod mcp_bridge;
+pub mod mcp_external;
 pub mod queued_inputs;
 pub mod quota_wake;
 pub mod registry;

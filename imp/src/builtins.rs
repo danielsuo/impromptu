@@ -2828,6 +2828,20 @@ pub fn build_default_builtin_after_commit_registry_with_config(
     Ok(after)
 }
 
+/// Feature-gated facade exposing the external-agent MCP server from `packages/agents`
+/// solely through `imp/src/builtins.rs` for `imp agent mcp`.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub(crate) mod agent_mcp {
+    pub(crate) use impromptu_agents::mcp_external::{
+        format_mcp_endpoint_url, load_token_registry, mint_and_save_agent_entry,
+        parse_token_sha256_hex, render_http_client_config, render_stdio_client_config,
+        serve_external_mcp_stdio, validate_display_name, validate_external_agent_name,
+        ExternalMcpAgent, ExternalMcpConfig, ExternalMcpServer, ExternalMcpStdioConfig,
+        MintAgentEntryRequest, DEFAULT_EXTERNAL_MCP_BIND, DEFAULT_MCP_TOKENS_FILENAME,
+    };
+    pub(crate) use impromptu_agents::MCP_HTTP_PATH;
+}
+
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub(crate) fn default_agent_command_runner(
     fmt: crate::cli::OutputFormat,

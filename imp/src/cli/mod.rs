@@ -1,5 +1,7 @@
 //! Pure `clap` CLI surface and non-agent subcommands, isolated from `Agent` runtime loops.
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub mod agent;
 pub mod inspect;
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod inspect_graph;
@@ -39,6 +41,8 @@ pub use inspect::{InspectArgs, InspectCommand};
 pub use lifecycle::{ServeSubcommand, ServeUiArgs, StatusArgs};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub use lifecycle::{DownArgs, ServeStateArgs};
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub use agent::{AgentMcpArgs, AgentMcpConfigArgs, AgentMcpSubcommand, AgentSubcommand};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub use lifecycle::ServeAgentArgs;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
@@ -1418,7 +1422,15 @@ async fn dispatch_ui_command(
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 async fn dispatch_agent_command(args: &ServeAgentArgs, cli: &AgentCli) -> Option<Result<(), String>> {
     if args.service {
+        if args.agent.command.is_some() {
+            return Some(Err(
+                "`--service` cannot be combined with an `imp agent` subcommand".into(),
+            ));
+        }
         return Some(lifecycle::run_serve_agent_service(args, &cli.opts, cli.role.as_deref()));
+    }
+    if let Some(ref sub) = args.agent.command {
+        return Some(agent::run_agent_subcommand(sub, &args.agent, &cli.opts).await);
     }
     Some(crate::agent_cli::run_agent_cli(args.agent.as_cli_opts(&cli.opts, cli.role.as_deref())).await)
 }

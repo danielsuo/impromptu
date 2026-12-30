@@ -979,7 +979,14 @@ pub async fn execute_engine_command(
         }
         #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
         EngineCommand::Agent(a) if !a.service => {
-            let engine = EngineOpts { output_format: opts.output_format, ..EngineOpts::default() };
+            let engine = EngineOpts {
+                config: opts.cfg_path.map(Path::to_path_buf),
+                output_format: opts.output_format,
+                ..EngineOpts::default()
+            };
+            if let Some(ref sub) = a.agent.command {
+                return cli::agent::run_agent_subcommand(sub, &a.agent, &engine).await;
+            }
             return run_agent_cli(a.agent.as_cli_opts(&engine, None)).await;
         }
         #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]

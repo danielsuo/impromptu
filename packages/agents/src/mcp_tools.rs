@@ -3,21 +3,21 @@
 use super::*;
 
 #[path = "mcp_tools_lead.rs"]
-mod mcp_tools_lead;
+pub(crate) mod mcp_tools_lead;
 use mcp_tools_lead::{swarm_tool_specs, task_tool_specs};
 
 // ---------------------------------------------------------------------------
 // Built-in opt-in Impromptu host capability tools (0 fs/shell duplication)
 // ---------------------------------------------------------------------------
 
-fn clamp_limit(raw: Option<&Value>) -> usize {
+pub(crate) fn clamp_limit(raw: Option<&Value>) -> usize {
     raw.and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .map(|n| n.clamp(1, MAX_LIST_LIMIT))
         .unwrap_or(DEFAULT_LIST_LIMIT)
 }
 
-fn req_arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn req_arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -25,7 +25,7 @@ fn req_arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("'{key}' must be a non-empty string"))
 }
 
-fn opt_str_vec(v: Option<&Value>) -> Vec<String> {
+pub(crate) fn opt_str_vec(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .into_iter()
         .flatten()
