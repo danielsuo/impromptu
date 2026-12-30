@@ -1,6 +1,6 @@
 //! Unit and hermetic end-to-end integration tests for `impromptu-flywheel oss`.
 
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use impromptu_flywheel::cli::{FlywheelCli, FlywheelSubcommand};
@@ -675,6 +675,11 @@ fn fake_imp_entrypoint() {
                 write_out("Commands:\n  stage\n  apply\n  rollback\n  status\n");
             }
         }
+        ("status", _) if args.iter().any(|a| a == "--json") => {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let resp = rt.block_on(send_fake_ipc(&sock_path, json!({"op": "status"})));
+            write_out(&format!("{}\n", json!({"triad": resp})));
+        }
         ("status", _) => {
             if mode == "ansi_orphan" {
                 write_out("\x1b[31mstatus: ok\x1b[0m\n");
@@ -803,10 +808,35 @@ fn fake_imp_entrypoint() {
 async fn run_fake_supervisor(mode: String, port: u16, slots_dir: PathBuf, sock_path: PathBuf) {
     let boot_id = format!("boot-{}", std::process::id());
     let bid = boot_id.clone();
+    let cfg_path = PathBuf::from(std::env::var("XDG_CONFIG_HOME").expect("XDG_CONFIG_HOME"))
+        .join("impromptu/config.toml");
+    let cfg_for_http = cfg_path.clone();
+    let no_lead = mode == "unified_no_lead";
     let app = Router::new()
         .route("/readyz", get(move || {
             let b = bid.clone();
             async move { Json(json!({"ok": true, "boot_id": b})) }
+        }))
+        .route("/stores/primary/api/v1/query", post(move || {
+            let p = cfg_for_http.clone();
+            async move {
+                let has_model = !no_lead
+                    && fs::read_to_string(&p)
+                        .ok()
+                        .is_some_and(|s| s.contains("default = \"echo:flywheel\""));
+                let items = if has_model {
+                    json!([{
+                        "node": {
+                            "id": "agent:lead",
+                            "tags": ["actor", "agent", "role:lead"],
+                            "deleted": false,
+                        }
+                    }])
+                } else {
+                    json!([])
+                };
+                Json(json!({"result": {"items": items}}))
+            }
         }))
         .route("/", get(|| async { "<!doctype html><html><body>ok</body></html>" }));
     let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind fake ui");
@@ -851,6 +881,26 @@ async fn run_fake_supervisor(mode: String, port: u16, slots_dir: PathBuf, sock_p
                 let resp = match op {
                     "status" | "ps" => {
                         let g = state.lock().unwrap();
+                        let has_model = fs::read_to_string(&cfg_path)
+                            .ok()
+                            .is_some_and(|s| s.contains("default = \"echo:flywheel\""));
+                        let lead = if no_lead {
+                            Value::Null
+                        } else if has_model {
+                            json!({
+                                "state": "ready",
+                                "pid": g.1.id(),
+                                "provider": "echo",
+                                "model": "echo:flywheel",
+                                "restarts": 0,
+                            })
+                        } else {
+                            json!({
+                                "state": "waiting_for_provider",
+                                "reason": "no model provider enabled",
+                                "restarts": 0,
+                            })
+                        };
                         json!({
                             "ok": true,
                             "ready": true,
@@ -858,6 +908,7 @@ async fn run_fake_supervisor(mode: String, port: u16, slots_dir: PathBuf, sock_p
                             "ui_url": ui_url,
                             "active_slot": g.0,
                             "processes": [{"name": "ui", "pid": g.1.id(), "running": true}],
+                            "lead": lead,
                         })
                     }
                     "fake_reload" => {
@@ -922,6 +973,36 @@ async fn hermetic_oss_loop_unified_grammar_passes_all_five_stages() {
     assert!(report.sandbox_removed);
     assert!(report.kept_tmp_dir.is_none());
     assert_eq!(fs::read(&fake_imp).unwrap(), orig_bytes, "caller --imp-bin must never be mutated");
+}
+
+#[tokio::test]
+async fn oss_loop_fails_when_supervisor_omits_lead_agent() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let fake_imp = write_fake_imp(td.path(), "imp", "unified_no_lead", "0.1.0");
+    let cfg = OssLoopConfig {
+        imp_bin: Some(fake_imp),
+        skip_browser: true,
+        timeout: Duration::from_secs(60),
+        soak_secs: 0,
+        teardown_grace: Duration::from_secs(5),
+        ..OssLoopConfig::default()
+    };
+    let report = run_oss_loop_with_cancel(cfg, CancellationToken::new())
+        .await
+        .expect("run oss loop");
+    assert!(!report.passed, "expected failure when triad.lead is missing");
+    let stage = |id: OssStageId| report.stages.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(stage(OssStageId::FreshBringUp).status, OssStageStatus::Failed);
+    assert!(stage(OssStageId::FreshBringUp)
+        .failures
+        .iter()
+        .any(|f| f.contains("triad.lead")));
+    assert_eq!(stage(OssStageId::TeardownRestart).status, OssStageStatus::Failed);
+    assert!(stage(OssStageId::TeardownRestart)
+        .failures
+        .iter()
+        .any(|f| f.contains("triad.lead")));
+    assert_eq!(stage(OssStageId::Cleanup).status, OssStageStatus::Passed);
 }
 
 #[tokio::test]

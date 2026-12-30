@@ -2376,11 +2376,26 @@ impl<'a> CommitEvalContext<'a> {
             return Ok(());
         }
         let rules = pw.into_rules();
+        // Match `ProtectedWrites::check_tag_grant`: host-authorized spawn registration may
+        // grant a delegable, non-privileged protected tag strictly on the caller's own
+        // `agent:<id>` node; never on `protected_node_tags` or `non_delegable_tags`.
+        let is_delegated_self_grant = |node_id: Option<&str>, tag: &str| {
+            let lower = tag.trim().to_ascii_lowercase();
+            !lower.is_empty()
+                && !rules.protected_node_tags.contains(tag)
+                && rules.delegable_tag_prefixes.iter().any(|p| lower.starts_with(p.as_str()))
+                && !rules.non_delegable_tags.contains(&lower)
+                && node_id.is_some_and(|nid| {
+                    crate::backend::is_agent_principal(nid) && nid == self.subj.principal
+                })
+                && self.ctx.meta.delegated_tags.iter().any(|t| t == tag)
+        };
         for op in self.ops {
             match op {
                 CommitOp::PutNode { id, tags, .. } => {
                     let norm = normalize_tags_vec(tags)?;
                     let clean = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    let prev = clean.and_then(|nid| self.prior_nodes.get(nid)).and_then(Option::as_ref);
                     if let Some(nid) = clean {
                         if rules
                             .protected_node_id_prefixes
@@ -2392,7 +2407,7 @@ impl<'a> CommitEvalContext<'a> {
                                 self.subj.principal
                             )));
                         }
-                        if let Some(Some(prev)) = self.prior_nodes.get(nid) {
+                        if let Some(prev) = prev {
                             if prev.tags.iter().any(|t| rules.protected_node_tags.contains(t)) {
                                 return Err(deny(format!(
                                     "caller '{}' cannot modify protected node '{nid}'",
@@ -2402,16 +2417,38 @@ impl<'a> CommitEvalContext<'a> {
                         }
                     }
                     for tag in &norm {
-                        if rules
+                        let is_node_tag = rules.protected_node_tags.contains(tag);
+                        let is_prefix_tag = rules
                             .protected_tag_prefixes
                             .iter()
-                            .any(|p| tag.starts_with(p.as_str()))
-                            || rules.protected_node_tags.contains(tag)
-                        {
-                            return Err(deny(format!(
-                                "caller '{}' cannot assign protected tag '{tag}'",
-                                self.subj.principal
-                            )));
+                            .any(|p| tag.starts_with(p.as_str()));
+                        if is_node_tag || is_prefix_tag {
+                            let retained = !is_node_tag
+                                && prev.is_some_and(|p| !p.deleted && p.has_tag(tag));
+                            if !retained && !is_delegated_self_grant(clean, tag) {
+                                return Err(deny(format!(
+                                    "caller '{}' cannot assign protected tag '{tag}'",
+                                    self.subj.principal
+                                )));
+                            }
+                        }
+                    }
+                    // Empty `tags` on `PutNode` preserves existing tags (matching `ProtectedWrites`).
+                    if !norm.is_empty() {
+                        if let Some(prev) = prev.filter(|p| !p.deleted) {
+                            for old in &prev.tags {
+                                if rules
+                                    .protected_tag_prefixes
+                                    .iter()
+                                    .any(|p| old.starts_with(p.as_str()))
+                                    && !norm.iter().any(|t| t == old)
+                                {
+                                    return Err(deny(format!(
+                                        "caller '{}' cannot remove protected tag '{old}'",
+                                        self.subj.principal
+                                    )));
+                                }
+                            }
                         }
                     }
                 }
@@ -2435,7 +2472,28 @@ impl<'a> CommitEvalContext<'a> {
                         )));
                     }
                 }
-                CommitOp::AddTags { id, tags, .. } | CommitOp::RemoveTags { id, tags, .. } => {
+                CommitOp::AddTags { id, tags, .. } => {
+                    let nid = id.trim();
+                    let prev = self.prior_nodes.get(nid).and_then(Option::as_ref);
+                    for tag in normalize_tags_vec(tags)? {
+                        let is_node_tag = rules.protected_node_tags.contains(&tag);
+                        let is_prefix_tag = rules
+                            .protected_tag_prefixes
+                            .iter()
+                            .any(|p| tag.starts_with(p.as_str()));
+                        if is_node_tag || is_prefix_tag {
+                            let retained = !is_node_tag
+                                && prev.is_some_and(|p| !p.deleted && p.has_tag(&tag));
+                            if !retained && !is_delegated_self_grant(Some(nid), &tag) {
+                                return Err(deny(format!(
+                                    "caller '{}' cannot modify protected tag '{tag}' on '{nid}'",
+                                    self.subj.principal
+                                )));
+                            }
+                        }
+                    }
+                }
+                CommitOp::RemoveTags { id, tags, .. } => {
                     let nid = id.trim();
                     for tag in normalize_tags_vec(tags)? {
                         if rules

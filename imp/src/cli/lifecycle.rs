@@ -49,8 +49,8 @@ use super::setup::{
     feature = "pkg-swarm",
 ))]
 use crate::supervise::{
-    inspect_cli_slot_drift, list_quarantined_slots, send_supervise_request, ManagedProcSnapshot,
-    SuperviseLayout, SuperviseRequest, SuperviseRunner, UpArgs,
+    inspect_cli_slot_drift, list_quarantined_slots, send_supervise_request, LeadAgentState,
+    ManagedProcSnapshot, SuperviseLayout, SuperviseRequest, SuperviseRunner, UpArgs,
 };
 #[cfg(all(
     feature = "pkg-store",
@@ -1082,6 +1082,11 @@ fn collect_tracked_pids(
             }
         }
     }
+    if let Some(pid) = status.lead.as_ref().and_then(|l| l.pid) {
+        if pid != std::process::id() {
+            pids.insert(pid);
+        }
+    }
     pids.into_iter().collect()
 }
 
@@ -1594,6 +1599,14 @@ pub async fn run_unified_status_command(
         feature = "pkg-services",
         feature = "pkg-swarm",
     ))]
+    let (lead_line, lead_ok): (String, Option<bool>);
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
     {
         triad_running = false;
         proc_lines = Vec::new();
@@ -1613,6 +1626,14 @@ pub async fn run_unified_status_command(
         Option<String>,
         Vec<String>,
     ) = (false, "unavailable".to_string(), "none".to_string(), false, None, Vec::new());
+    #[cfg(not(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    )))]
+    let (lead_line, lead_ok): (String, Option<bool>) = ("unavailable".to_string(), None);
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
     let mut live_ui_port: Option<u16> = None;
 
@@ -1671,6 +1692,19 @@ pub async fn run_unified_status_command(
                     p.url.as_deref().map(|u| format!(" url={u}")).unwrap_or_default()
                 ));
             }
+            (lead_line, lead_ok) = match s.lead.as_ref() {
+                Some(lead) => (
+                    lead.format_summary(),
+                    match lead.state {
+                        LeadAgentState::Ready => Some(true),
+                        LeadAgentState::WaitingForProvider | LeadAgentState::Degraded => {
+                            Some(false)
+                        }
+                        LeadAgentState::Stopped => None,
+                    },
+                ),
+                None => ("unknown (not reported by supervisor)".to_string(), Some(false)),
+            };
             json!({
                 "running": true,
                 "phase": phase,
@@ -1682,10 +1716,13 @@ pub async fn run_unified_status_command(
                 "store_readyz": store_readyz,
                 "active_slot": s.active_slot,
                 "processes": procs,
+                "lead": s.lead,
                 "supervise_sock": layout.supervise_sock,
             })
         } else {
             triad_line = "stopped".to_string();
+            lead_line = "stopped".to_string();
+            lead_ok = None;
             json!({
                 "running": false,
                 "phase": "stopped",
@@ -1696,6 +1733,7 @@ pub async fn run_unified_status_command(
                 "store_readyz": Value::Null,
                 "active_slot": Value::Null,
                 "processes": [],
+                "lead": Value::Null,
                 "supervise_sock": layout.supervise_sock,
             })
         };
@@ -1821,9 +1859,15 @@ pub async fn run_unified_status_command(
             } else {
                 t.code(&slots_line)
             };
+            let lead_styled = match lead_ok {
+                Some(true) => format!("{} {}", t.ok(g.ok), t.ok(&lead_line)),
+                Some(false) => format!("{} {}", t.warn(g.warn), t.warn(&lead_line)),
+                None => format!("{} {}", t.dim(g.dot), t.dim(&lead_line)),
+            };
             let badge = t.dim(&format!("v{cli_version}"));
             let rows = [
                 ("Triad", triad_styled),
+                ("Lead", lead_styled),
                 ("Service", t.dim(&service_line)),
                 ("Tailscale", t.dim(&tailscale_line)),
                 ("Slots", slots_styled),
@@ -1874,6 +1918,7 @@ pub async fn run_unified_status_command(
             for pl in &proc_lines {
                 println!("  proc {pl}");
             }
+            println!("Lead:      {lead_line}");
             println!("Service:   {service_line}");
             println!("Tailscale: {tailscale_line}");
             println!("Slots:     {slots_line}");

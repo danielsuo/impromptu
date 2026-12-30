@@ -1047,3 +1047,298 @@ async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_resta
     );
     shutdown_imp_up(child2, &sock2).await;
 }
+
+fn pid_is_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn isolated_imp_cmd(
+    imp_bin: &Path,
+    home: &Path,
+    cfg_home: &Path,
+    state_home: &Path,
+    data_home: &Path,
+) -> Command {
+    let mut cmd = Command::new(imp_bin);
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", cfg_home)
+        .env("XDG_STATE_HOME", state_home)
+        .env("XDG_DATA_HOME", data_home)
+        .env("IMP_SECRET_BACKEND", "vault")
+        .env("NO_COLOR", "1");
+    for key in [
+        "IMP_CONFIG_PATH",
+        "IMP_STORE_PATH",
+        "IMP_STORE_TARGET",
+        "IMP_STORE_SOCKET",
+        "IMP_UI_TOKEN",
+        "IMP_UI_AUTH_TOKEN",
+        "IMP_MULTI_USER",
+        "IMP_SUPERVISOR_OWNER_TOKEN",
+        "IMP_SUPERVISOR_LOOPBACK_PROXY",
+        "IMP_SUPERVISOR_DEVICE_AUTH_DIR",
+        "IMP_SUPERVISOR_MANAGED_UI",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+async fn wait_for_lead_state(
+    sock_path: &Path,
+    expected: impromptu::supervise::LeadAgentState,
+    timeout: Duration,
+) -> impromptu::supervise::SuperviseResponse {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let resp = send_supervise_request(sock_path, &SuperviseRequest::Status).await.unwrap();
+        if resp.lead.as_ref().is_some_and(|l| l.state == expected) {
+            return resp;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for lead state {expected:?}; last={:?}",
+            resp.lead
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+async fn query_lead_actor_tags(client: &Client, ui_url: &str) -> Option<Vec<String>> {
+    let resp = client
+        .post(format!("{ui_url}/stores/primary/api/v1/query"))
+        .header("origin", ui_url)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({ "op": "tagged_page", "query": { "tag": "actor", "limit": 50 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let node = body
+        .pointer("/result/items")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|it| it.get("node"))
+        .find(|n| n["id"].as_str() == Some("agent:lead") && n["deleted"].as_bool() != Some(true))?;
+    Some(
+        node["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+async fn assert_lead_actor_offline_in_db(store_path: &Path) {
+    let store = impromptu::supervise::open_sqlite_store_at(store_path, true)
+        .await
+        .expect("open store.db");
+    let node = store
+        .node_get("agent:lead")
+        .expect("read agent:lead")
+        .expect("agent:lead must exist in store.db");
+    assert!(node.tags.iter().any(|t| t == "role:lead"), "tags={:?}", node.tags);
+    assert!(node.tags.iter().any(|t| t == "offline"), "expected offline tag, got {:?}", node.tags);
+}
+
+#[tokio::test]
+async fn imp_up_fresh_zero_provider_waits_then_autolaunches_lead_and_stops_cleanly() {
+    use impromptu::supervise::LeadAgentState;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("xdg_config");
+    let state_home = tmp.path().join("xdg_state");
+    let data_home = tmp.path().join("xdg_data");
+    let data_dir = state_home.join("impromptu");
+    for d in [&home, &cfg_home, &state_home, &data_home] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let imp_bin = common::find_imp_binary();
+    let client = http_client();
+
+    let (mut child, ready) = spawn_imp_up_ready(
+        &imp_bin,
+        &home,
+        &cfg_home,
+        &state_home,
+        &data_dir,
+        0,
+        &tmp.path().join("fresh.stderr.log"),
+    );
+    let ui_url = ready["ui_url"].as_str().unwrap().to_string();
+    let sock = PathBuf::from(ready["supervise_sock"].as_str().unwrap());
+    let store_path = PathBuf::from(ready["store_path"].as_str().unwrap());
+
+    assert_eq!(ready["lead"]["state"], "waiting_for_provider", "ready={ready}");
+    assert!(ready["lead"]["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    assert_eq!(query_lead_actor_tags(&client, &ui_url).await, None);
+
+    // `imp status --json` and plain text both report waiting_for_provider with healthy 3-proc triad.
+    let st_out = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success(), "{}", String::from_utf8_lossy(&st_out.stderr));
+    let st_json: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_json["triad"]["lead"]["state"], "waiting_for_provider");
+    let procs = st_json["triad"]["processes"].as_array().unwrap();
+    assert_eq!(procs.len(), 3);
+    let agent_proc = procs.iter().find(|p| p["name"] == "agent").unwrap();
+    assert_eq!(agent_proc["running"], true);
+    assert_eq!(agent_proc["ready"], true);
+    assert_eq!(agent_proc["restarts"], 0);
+
+    let st_txt = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert!(st_txt.status.success());
+    let txt = String::from_utf8_lossy(&st_txt.stdout);
+    assert!(txt.contains("Lead:      waiting_for_provider"), "status text:\n{txt}");
+
+    // Configuring a model launches `lead` live without restarting `imp up`.
+    let cfg_path = cfg_home.join("impromptu/config.toml");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(&cfg_path, "[models]\ndefault = \"echo:test\"\n").unwrap();
+
+    let live = wait_for_lead_state(&sock, LeadAgentState::Ready, Duration::from_secs(25)).await;
+    let lead = live.lead.unwrap();
+    let lead_pid1 = lead.pid.expect("live lead pid");
+    assert!(pid_is_alive(lead_pid1));
+    assert_eq!(lead.provider.as_deref(), Some("echo"));
+    assert_eq!(lead.model.as_deref(), Some("echo:test"));
+    let tags = query_lead_actor_tags(&client, &ui_url).await.expect("agent:lead actor in State");
+    assert!(tags.iter().any(|t| t == "actor"), "tags={tags:?}");
+    assert!(tags.iter().any(|t| t == "role:lead"), "tags={tags:?}");
+    assert!(!tags.iter().any(|t| t == "offline"), "tags={tags:?}");
+
+    // Malformed config degrades `lead` without crashing the 3-process triad; fixing recovers it.
+    fs::write(&cfg_path, "[models\ndefault = \"broken\"\n").unwrap();
+    let deg = wait_for_lead_state(&sock, LeadAgentState::Degraded, Duration::from_secs(15)).await;
+    assert_eq!(deg.ready, Some(true), "triad must stay ready when lead degrades");
+    assert_eq!(deg.processes.as_ref().map(Vec::len), Some(3));
+    assert!(!pid_is_alive(lead_pid1), "old lead pid should be stopped on degraded config");
+
+    fs::write(&cfg_path, "[models]\ndefault = \"echo:test\"\n").unwrap();
+    let rec = wait_for_lead_state(&sock, LeadAgentState::Ready, Duration::from_secs(25)).await;
+    let lead_pid2 = rec.lead.unwrap().pid.expect("recovered lead pid");
+    assert!(pid_is_alive(lead_pid2));
+
+    // `imp down` stops the supervisor and `lead` cleanly with zero orphans.
+    let down = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["down", "--data-dir", data_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(down.status.success(), "{}", String::from_utf8_lossy(&down.stderr));
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "expected clean exit, got {exit}");
+    assert!(!pid_is_alive(lead_pid2), "lead pid {lead_pid2} leaked after imp down");
+    assert_lead_actor_offline_in_db(&store_path).await;
+}
+
+#[tokio::test]
+async fn imp_up_upgraded_config_with_ui_enabled_and_gemini_secret_launches_lead() {
+    use impromptu::supervise::LeadAgentState;
+    use std::io::Write;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("xdg_config");
+    let state_home = tmp.path().join("xdg_state");
+    let data_home = tmp.path().join("xdg_data");
+    for d in [&home, &cfg_home, &state_home, &data_home] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let store_path = state_home.join("impromptu/store.db");
+    let cfg_path = cfg_home.join("impromptu/config.toml");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[ui]\nbind = \"127.0.0.1\"\nport = 0\nenabled = true\n\n[plugins.gemini]\nenabled = true\ndefault_model = \"gemini-2.5-flash\"\n",
+            store_path.display()
+        ),
+    )
+    .unwrap();
+
+    let imp_bin = common::find_imp_binary();
+    let client = http_client();
+
+    let up1 = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["up", "--detach", "--port", "0", "--json"])
+        .output()
+        .unwrap();
+    assert!(up1.status.success(), "{}", String::from_utf8_lossy(&up1.stderr));
+    let ready1: Value = serde_json::from_slice(&up1.stdout).unwrap();
+    let ui_url1 = ready1["ui_url"].as_str().unwrap().to_string();
+    let sock1 = PathBuf::from(ready1["supervise_sock"].as_str().unwrap());
+
+    assert_eq!(ready1["lead"]["state"], "waiting_for_provider", "ready1={ready1}");
+    let reason = ready1["lead"]["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("gemini") && reason.contains("needs_secret"), "reason={reason}");
+
+    // Storing the provider secret via stdin auto-launches `lead` without restarting `imp up`.
+    let mut set_cmd = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["secret", "set", "GEMINI_API_KEY", "--pkg", "gemini", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    set_cmd.stdin.take().unwrap().write_all(b"test-gemini-key-for-supervise-e2e\n").unwrap();
+    let set_out = set_cmd.wait_with_output().unwrap();
+    assert!(set_out.status.success(), "{}", String::from_utf8_lossy(&set_out.stderr));
+
+    let live1 = wait_for_lead_state(&sock1, LeadAgentState::Ready, Duration::from_secs(25)).await;
+    let lead1 = live1.lead.unwrap();
+    let lead_pid1 = lead1.pid.expect("gemini lead pid");
+    assert!(pid_is_alive(lead_pid1));
+    assert_eq!(lead1.provider.as_deref(), Some("gemini"));
+    assert_eq!(lead1.model.as_deref(), Some("gemini-2.5-flash"));
+    let tags1 = query_lead_actor_tags(&client, &ui_url1).await.expect("agent:lead actor");
+    assert!(tags1.iter().any(|t| t == "role:lead") && !tags1.iter().any(|t| t == "offline"));
+
+    let down1 = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["down", "--json"])
+        .output()
+        .unwrap();
+    assert!(down1.status.success(), "{}", String::from_utf8_lossy(&down1.stderr));
+    assert!(!pid_is_alive(lead_pid1), "lead pid {lead_pid1} leaked after imp down");
+    assert_lead_actor_offline_in_db(&store_path).await;
+
+    // Restarting with the upgraded config + persisted secret launches `lead` immediately on boot
+    // and re-registers `agent:lead` online (retaining `role:lead`, clearing `offline`).
+    let up2 = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["up", "--detach", "--port", "0", "--json"])
+        .output()
+        .unwrap();
+    assert!(up2.status.success(), "{}", String::from_utf8_lossy(&up2.stderr));
+    let ready2: Value = serde_json::from_slice(&up2.stdout).unwrap();
+    let ui_url2 = ready2["ui_url"].as_str().unwrap().to_string();
+    assert_eq!(ready2["lead"]["state"], "ready", "ready2={ready2}");
+    let lead_pid2 = ready2["lead"]["pid"].as_u64().unwrap() as u32;
+    assert!(pid_is_alive(lead_pid2));
+    let tags2 = query_lead_actor_tags(&client, &ui_url2).await.expect("agent:lead after restart");
+    assert!(tags2.iter().any(|t| t == "role:lead") && !tags2.iter().any(|t| t == "offline"));
+
+    let down2 = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["down", "--json"])
+        .output()
+        .unwrap();
+    assert!(down2.status.success(), "{}", String::from_utf8_lossy(&down2.stderr));
+    assert!(!pid_is_alive(lead_pid2), "lead pid {lead_pid2} leaked after second imp down");
+}

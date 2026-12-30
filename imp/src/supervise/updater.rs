@@ -1089,7 +1089,14 @@ async fn start_and_soak_triad(
     ui_proc.ready = true;
     triad.ui = Some(ui_proc);
 
-    let agent_proc = match spawn_agent_process(imp_bin, layout, &store_url, &boot.agent_token, 0) {
+    let agent_proc = match spawn_agent_process(
+        imp_bin,
+        layout,
+        &store_url,
+        &boot.agent_token,
+        0,
+        Some(Arc::clone(&triad.setup_notify)),
+    ) {
         Ok(a) => a,
         Err(e) => {
             triad.stop_all_reverse();

@@ -690,6 +690,83 @@ pub struct ManagedProcSnapshot {
     pub url: Option<String>,
 }
 
+/// Lifecycle state of the optional supervised `lead` agent runtime (`imp run --principal lead`).
+///
+/// Kept separate from the 3-process triad (`state`, `ui`, `agent`) so a fresh zero-provider
+/// install or a degraded `lead` runtime never breaks the 3-process triad readiness contract.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeadAgentState {
+    Ready,
+    WaitingForProvider,
+    Degraded,
+    #[default]
+    Stopped,
+}
+
+impl LeadAgentState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::WaitingForProvider => "waiting_for_provider",
+            Self::Degraded => "degraded",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// Snapshot of the supervised `lead` agent runtime exposed in `supervise.sock`,
+/// `triad_ready`, and `imp status [--json]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadAgentSnapshot {
+    pub state: LeadAgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub restarts: u64,
+}
+
+impl LeadAgentSnapshot {
+    /// Concise single-line plain-text summary for `imp status` and `imp up` output.
+    pub fn format_summary(&self) -> String {
+        match self.state {
+            LeadAgentState::Ready => {
+                let mut out = format!(
+                    "ready pid={}",
+                    self.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+                );
+                if let Some(ref p) = self.provider {
+                    out.push_str(&format!(" provider={p}"));
+                }
+                if let Some(ref m) = self.model {
+                    out.push_str(&format!(" model={m}"));
+                }
+                if self.restarts > 0 {
+                    out.push_str(&format!(" restarts={}", self.restarts));
+                }
+                out
+            }
+            LeadAgentState::WaitingForProvider => match self.reason {
+                Some(ref r) if !r.is_empty() => format!("waiting_for_provider ({r})"),
+                _ => "waiting_for_provider".to_string(),
+            },
+            LeadAgentState::Degraded => match self.reason {
+                Some(ref r) if !r.is_empty() => {
+                    format!("degraded restarts={} ({r})", self.restarts)
+                }
+                _ => format!("degraded restarts={}", self.restarts),
+            },
+            LeadAgentState::Stopped => "stopped".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuperviseResponse {
     pub ok: bool,
@@ -715,6 +792,8 @@ pub struct SuperviseResponse {
     pub shutting_down: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processes: Option<Vec<ManagedProcSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<LeadAgentSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canary_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -746,6 +825,7 @@ pub struct SupervisorStatusState {
     pub active_slot: Option<String>,
     pub shutting_down: bool,
     pub procs: Vec<ManagedProcSnapshot>,
+    pub lead: LeadAgentSnapshot,
 }
 
 impl SupervisorStatusState {
@@ -758,6 +838,7 @@ impl SupervisorStatusState {
             active_slot,
             shutting_down: false,
             procs: Vec::new(),
+            lead: LeadAgentSnapshot::default(),
         }
     }
 
@@ -866,6 +947,7 @@ async fn handle_supervise_conn(
                     ready: Some(st.is_ready()),
                     shutting_down: Some(st.shutting_down),
                     processes: Some(st.procs.clone()),
+                    lead: Some(st.lead.clone()),
                     ..Default::default()
                 }
             }
@@ -876,6 +958,7 @@ async fn handle_supervise_conn(
                     op: Some("ps".into()),
                     supervisor_pid: Some(std::process::id()),
                     processes: Some(st.procs.clone()),
+                    lead: Some(st.lead.clone()),
                     ..Default::default()
                 }
             }
@@ -1320,6 +1403,7 @@ impl SuperviseRunner {
             &store_url,
             &boot.agent_token,
             0,
+            Some(Arc::clone(&triad.setup_notify)),
         ) {
             Ok(a) => a,
             Err(e) => {
@@ -1348,14 +1432,20 @@ impl SuperviseRunner {
         mut update_rx: tokio::sync::mpsc::UnboundedReceiver<SupervisorControlMsg>,
     ) -> Result<(), String> {
         let mut triad = TriadChildren::new();
+        let setup_notify = Arc::clone(&triad.setup_notify);
+        let mut lead_sup = LeadSupervisor::new();
         let spinner = crate::cli::style::Spinner::start_if(
             self.output_format == OutputFormat::Text,
             "Booting Impromptu triad (state, ui, lead)...",
         );
         let (mut store_url, ui_url) =
             self.start_triad(&imp_bin, boot, &mut triad, status_state).await?;
+        lead_sup
+            .reset_and_reconcile(&imp_bin, &self.layout, &mut triad, status_state)
+            .await;
         spinner.finish_clear();
 
+        let lead_snap = lock_or_recover(status_state).lead.clone();
         let ready_json = json!({
             "event": "triad_ready",
             "supervised": self.supervised,
@@ -1364,6 +1454,7 @@ impl SuperviseRunner {
             "store_url": store_url,
             "supervise_sock": self.layout.supervise_sock,
             "store_path": self.layout.store_path,
+            "lead": lead_snap,
         });
         match self.output_format {
             OutputFormat::Json | OutputFormat::Jsonl => println!("{ready_json}"),
@@ -1374,17 +1465,26 @@ impl SuperviseRunner {
                     let g = t.glyphs();
                     let badge = t.ok(&format!("{} ready", g.ok));
                     let path_max = t.columns.saturating_sub(16).max(20);
+                    let lead_summary = lead_snap.format_summary();
+                    let lead_styled = match lead_snap.state {
+                        LeadAgentState::Ready => format!("{} {}", t.ok(g.ok), t.bold(&lead_summary)),
+                        LeadAgentState::WaitingForProvider | LeadAgentState::Degraded => {
+                            format!("{} {}", t.warn(g.warn), t.warn(&lead_summary))
+                        }
+                        LeadAgentState::Stopped => format!("{} {}", t.dim(g.dot), t.dim(&lead_summary)),
+                    };
                     let rows = [
                         ("UI", t.code(&ui_url)),
                         ("Store", t.accent(&store_url)),
-                        ("Agent", format!("{} {}", t.ok(g.ok), t.bold("lead"))),
+                        ("Lead", lead_styled),
                         ("Socket", t.dim(&t.fit_path(&sock, path_max))),
                     ];
                     println!("{}", t.card("Impromptu triad", Some(&badge), &rows));
                     println!("{}", t.dim("  Press Ctrl-C to stop all supervised processes."));
                 } else {
                     println!(
-                        "Impromptu triad ready: ui={ui_url} store={store_url} agent=lead (sock={sock})"
+                        "Impromptu triad ready: ui={ui_url} store={store_url} agent=lead lead={} (sock={sock})",
+                        lead_snap.state.as_str()
                     );
                 }
             }
@@ -1436,6 +1536,9 @@ impl SuperviseRunner {
                                 state_restarts.clear();
                                 ui_restarts.clear();
                                 agent_restarts.clear();
+                                lead_sup
+                                    .reset_and_reconcile(&imp_bin, &self.layout, &mut triad, status_state)
+                                    .await;
                                 let st = lock_or_recover(status_state);
                                 SuperviseResponse {
                                     ok: matches!(outcome, SelfUpdateOutcome::Applied { .. }),
@@ -1446,12 +1549,18 @@ impl SuperviseRunner {
                                     store_url: st.store_url.clone(),
                                     active_slot: st.active_slot.clone(),
                                     ready: Some(st.is_ready()),
+                                    lead: Some(st.lead.clone()),
                                     canary_passed: Some(canary_passed),
                                     update_outcome: Some(outcome),
                                     ..Default::default()
                                 }
                             }
-                            Err(e) => SuperviseResponse::err(e),
+                            Err(e) => {
+                                if triad.lead.is_none() {
+                                    lead_sup.mark_stopped(status_state);
+                                }
+                                SuperviseResponse::err(e)
+                            }
                         };
                         let _ = reply_tx.send(resp);
                     }
@@ -1473,6 +1582,14 @@ impl SuperviseRunner {
                                         state_restarts.clear();
                                         ui_restarts.clear();
                                         agent_restarts.clear();
+                                        lead_sup
+                                            .reset_and_reconcile(
+                                                &imp_bin,
+                                                &self.layout,
+                                                &mut triad,
+                                                status_state,
+                                            )
+                                            .await;
                                         let mut st = lock_or_recover(status_state);
                                         st.active_slot = next_slot;
                                         SuperviseResponse {
@@ -1485,10 +1602,12 @@ impl SuperviseRunner {
                                             active_slot: st.active_slot.clone(),
                                             ready: Some(st.is_ready()),
                                             processes: Some(st.procs.clone()),
+                                            lead: Some(st.lead.clone()),
                                             ..Default::default()
                                         }
                                     }
                                     Err(e) => {
+                                        lead_sup.mark_stopped(status_state);
                                         let mut st = lock_or_recover(status_state);
                                         st.phase = "degraded".to_string();
                                         st.procs = triad.snapshots();
@@ -1503,6 +1622,14 @@ impl SuperviseRunner {
                         let _ = reply_tx.send(resp);
                     }
                 },
+                () = setup_notify.notified() => {
+                    if lock_or_recover(status_state).shutting_down {
+                        break;
+                    }
+                    lead_sup
+                        .reconcile(&imp_bin, &self.layout, &mut triad, status_state, true)
+                        .await;
+                }
                 _ = poll.tick() => {
                     if lock_or_recover(status_state).shutting_down {
                         break;
@@ -1524,6 +1651,9 @@ impl SuperviseRunner {
                             let mut st = lock_or_recover(status_state);
                             st.procs = triad.snapshots();
                         }
+                        lead_sup
+                            .reset_and_reconcile(&imp_bin, &self.layout, &mut triad, status_state)
+                            .await;
                         continue;
                     }
                     if let Some((prev, st)) = check_child_exited(&mut triad.ui) {
@@ -1564,18 +1694,27 @@ impl SuperviseRunner {
                             &store_url,
                             &boot.agent_token,
                             prev + 1,
+                            Some(Arc::clone(&triad.setup_notify)),
                         )?);
                     }
+                    lead_sup
+                        .reconcile(&imp_bin, &self.layout, &mut triad, status_state, false)
+                        .await;
                     let snaps = triad.snapshots();
                     lock_or_recover(status_state).procs = snaps;
                 }
             }
         }
 
+        let stopped_lead_pid = triad.lead.as_ref().map(|c| c.group.id());
         triad.stop_all_reverse();
+        if let Some(pid) = stopped_lead_pid {
+            mark_lead_offline_if_pid(&self.layout.store_path, pid).await;
+        }
         let mut st = lock_or_recover(status_state);
         st.phase = "stopped".to_string();
         st.procs.clear();
+        st.lead = LeadAgentSnapshot::default();
         Ok(())
     }
 }

@@ -49,6 +49,35 @@ pub const DEFAULT_UPGRADE_SLOT_ID: &str = "slot-oss-vb";
 pub const INITIAL_SLOT_ID: &str = "slot-initial";
 
 const CLI_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+const LEAD_READY_TIMEOUT: Duration = Duration::from_secs(25);
+const LEAD_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const FLYWHEEL_ECHO_MODEL: &str = "echo:flywheel";
+
+fn append_flywheel_echo_model(config_path: &Path) -> Result<(), String> {
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create config dir '{}': {e}", parent.display()))?;
+    }
+    let existing = if config_path.is_file() {
+        fs::read_to_string(config_path)
+            .map_err(|e| format!("read '{}': {e}", config_path.display()))?
+    } else {
+        String::new()
+    };
+    if existing.lines().any(|l| l.trim() == "[models]") {
+        return Err(format!(
+            "'{}' already contains a [models] section",
+            config_path.display()
+        ));
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&format!("\n[models]\ndefault = \"{FLYWHEEL_ECHO_MODEL}\"\n"));
+    fs::write(config_path, updated)
+        .map_err(|e| format!("write '{}': {e}", config_path.display()))
+}
 const BOOT_TIMEOUT_MAX: Duration = Duration::from_secs(60);
 const TEARDOWN_GRACE: Duration = Duration::from_secs(15);
 const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -996,6 +1025,14 @@ impl LoopCtx {
             Err(e) => failures.push(format!("live `imp status`: {e}")),
         }
 
+        // Fresh zero-config boot must report `lead` cleanly waiting for a provider without
+        // crash-looping `proc agent`.
+        let mut lead_initial_json = Value::Null;
+        match self.verify_lead_waiting_for_provider(&bin).await {
+            Ok(v) => lead_initial_json = v,
+            Err(e) => failures.push(format!("fresh zero-config lead check: {e}")),
+        }
+
         let mut browser_json = Value::Null;
         if self.cfg.skip_browser {
             notes.push("headless Chromium CDP skipped (--skip-browser); verified HTTP GET /".to_string());
@@ -1028,6 +1065,20 @@ impl LoopCtx {
             }
         }
 
+        // Configure a local echo model and verify `lead` auto-launches live with zero restart
+        // and registers an online `agent:lead` actor node in State.
+        let mut lead_live_json = Value::Null;
+        match append_flywheel_echo_model(&self.guard.env.config_path) {
+            Ok(()) => match self
+                .wait_for_live_lead_agent(&bin, &boot.ui_url, self.remaining(LEAD_READY_TIMEOUT))
+                .await
+            {
+                Ok(v) => lead_live_json = v,
+                Err(e) => failures.push(format!("live lead auto-launch check: {e}")),
+            },
+            Err(e) => failures.push(format!("configure flywheel echo model: {e}")),
+        }
+
         let status = if failures.is_empty() { OssStageStatus::Passed } else { OssStageStatus::Failed };
         let summary = format!(
             "booted {} (slot={}, store_port={:?}, toggled={:?})",
@@ -1049,10 +1100,161 @@ impl LoopCtx {
                 "store_url": boot.store_url,
                 "boot_id": boot.boot_id,
                 "active_slot": boot.active_slot,
+                "lead_initial": lead_initial_json,
+                "lead_live": lead_live_json,
                 "browser": browser_json,
             })),
         });
         true
+    }
+
+    async fn read_status_json(&self, bin: &Path) -> Result<Value, String> {
+        let (code, out, err) = self
+            .run_imp_cli(
+                bin,
+                &["status", "--json"],
+                &[("NO_COLOR", "1")],
+                self.remaining(CLI_CMD_TIMEOUT),
+            )
+            .await?;
+        if code != 0 {
+            return Err(format!(
+                "`imp status --json` exited {code}: {}",
+                clip_text(&format!("{} {}", err.trim(), out.trim()), 240)
+            ));
+        }
+        serde_json::from_str(out.trim()).map_err(|e| {
+            format!("`imp status --json` invalid JSON ({e}): {}", clip_text(out.trim(), 200))
+        })
+    }
+
+    async fn verify_lead_waiting_for_provider(&self, bin: &Path) -> Result<Value, String> {
+        let status = self.read_status_json(bin).await?;
+        let triad = status.get("triad").ok_or("`imp status --json` missing `triad` object")?;
+        if let Some(procs) = triad.get("processes").and_then(Value::as_array) {
+            if let Some(agent) = procs.iter().find(|p| p["name"].as_str() == Some("agent")) {
+                let running = agent["running"].as_bool() == Some(true);
+                let ready = agent["ready"].as_bool() == Some(true);
+                let restarts = agent["restarts"].as_u64().unwrap_or(0);
+                if !running || !ready || restarts != 0 {
+                    return Err(format!(
+                        "proc agent unhealthy on zero-config boot: running={running} ready={ready} restarts={restarts}"
+                    ));
+                }
+            }
+        }
+        let lead = triad
+            .get("lead")
+            .filter(|v| v.is_object())
+            .ok_or("`imp status --json` missing `triad.lead` object")?;
+        let state = lead["state"].as_str().unwrap_or("");
+        if state != "waiting_for_provider" {
+            return Err(format!("expected triad.lead.state=waiting_for_provider, got {lead}"));
+        }
+        let reason = lead["reason"].as_str().map(str::trim).unwrap_or("");
+        if reason.is_empty() {
+            return Err(format!("triad.lead.reason must be non-empty when waiting: {lead}"));
+        }
+        Ok(lead.clone())
+    }
+
+    async fn wait_for_live_lead_agent(
+        &mut self,
+        bin: &Path,
+        ui_url: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err("cancelled while waiting for live lead agent".to_string());
+            }
+            match self.probe_live_lead_once(bin, ui_url).await {
+                Ok(receipt) => return Ok(receipt),
+                Err((err, fatal)) => {
+                    if fatal || Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                }
+            }
+            tokio::time::sleep(LEAD_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn probe_live_lead_once(
+        &mut self,
+        bin: &Path,
+        ui_url: &str,
+    ) -> Result<Value, (String, bool)> {
+        let status = self.read_status_json(bin).await.map_err(|e| (e, false))?;
+        let Some(lead) = status.pointer("/triad/lead").filter(|v| v.is_object()) else {
+            return Err(("`imp status --json` missing `triad.lead` object".to_string(), true));
+        };
+        let state = lead["state"].as_str().unwrap_or("");
+        if state == "degraded" {
+            return Err((format!("triad.lead entered degraded state: {lead}"), false));
+        }
+        if state != "ready" {
+            return Err((format!("expected triad.lead.state=ready, got {lead}"), false));
+        }
+        let Some(pid) = lead["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
+            return Err((format!("triad.lead missing valid pid: {lead}"), false));
+        };
+        if !is_pid_alive(pid) {
+            return Err((format!("triad.lead pid {pid} is not alive"), false));
+        }
+        self.guard.track_imp_pid(pid);
+
+        let resp = self
+            .http
+            .post(format!("{ui_url}/stores/primary/api/v1/query"))
+            .header("origin", ui_url)
+            .header("sec-fetch-site", "same-origin")
+            .json(&json!({ "op": "tagged_page", "query": { "tag": "actor", "limit": 50 } }))
+            .send()
+            .await
+            .map_err(|e| (format!("query State actors failed: {e}"), false))?;
+        if !resp.status().is_success() {
+            return Err((
+                format!("query State actors returned HTTP {}", resp.status().as_u16()),
+                false,
+            ));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| (format!("decode State actors response: {e}"), false))?;
+        let items = body
+            .pointer("/result/items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| (format!("State actors query missing result.items: {body}"), false))?;
+        let Some(node) = items
+            .iter()
+            .filter_map(|it| it.get("node"))
+            .find(|n| n["id"].as_str() == Some("agent:lead"))
+        else {
+            return Err(("State actors missing `agent:lead` node".to_string(), false));
+        };
+        if node["deleted"].as_bool() == Some(true) {
+            return Err(("State actor `agent:lead` is marked deleted".to_string(), false));
+        }
+        let tags: Vec<String> = node["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if !tags.iter().any(|t| t == "actor")
+            || !tags.iter().any(|t| t == "role:lead")
+            || tags.iter().any(|t| t == "offline")
+        {
+            return Err((
+                format!("State actor `agent:lead` not online with role:lead (tags={tags:?})"),
+                false,
+            ));
+        }
+        Ok(json!({ "lead": lead, "actor_tags": tags }))
     }
 
     async fn run_stage3_teardown_restart(&mut self) -> bool {
@@ -1154,6 +1356,18 @@ impl LoopCtx {
             }
         }
 
+        // Restarting with the persisted configured `config.toml` must relaunch `lead` and
+        // re-register `agent:lead` online (clearing `offline`, retaining `role:lead`).
+        let bin = self.guard.env.installed_imp_bin.clone();
+        let mut lead_restart_json = Value::Null;
+        match self
+            .wait_for_live_lead_agent(&bin, &reboot.ui_url, self.remaining(LEAD_READY_TIMEOUT))
+            .await
+        {
+            Ok(v) => lead_restart_json = v,
+            Err(e) => failures.push(format!("post-restart lead check: {e}")),
+        }
+
         let mut browser_json = Value::Null;
         if self.cfg.skip_browser {
             notes.push("browser reload skipped (--skip-browser); verified /readyz & state files".to_string());
@@ -1192,6 +1406,7 @@ impl LoopCtx {
                 "store_db_present": post_store_exists,
                 "prev_boot_id": prev_boot_id,
                 "new_boot_id": reboot.boot_id,
+                "lead_live": lead_restart_json,
                 "browser": browser_json,
             })),
         });

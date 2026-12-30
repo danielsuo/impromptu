@@ -346,6 +346,15 @@ pub(crate) struct SuperviseProcSnapshot {
     pub(crate) running: bool,
 }
 
+/// Optional supervised `lead` agent snapshot returned by `supervise.sock` `status` / `ps`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SuperviseLeadSnapshot {
+    #[serde(default)]
+    pub(crate) state: String,
+    #[serde(default)]
+    pub(crate) pid: Option<u32>,
+}
+
 /// Subset of the `supervise.sock` JSON-line response consumed by the black-box OSS loop.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub(crate) struct SuperviseIpcResponse {
@@ -364,6 +373,8 @@ pub(crate) struct SuperviseIpcResponse {
     pub(crate) ready: Option<bool>,
     #[serde(default)]
     pub(crate) processes: Option<Vec<SuperviseProcSnapshot>>,
+    #[serde(default)]
+    pub(crate) lead: Option<SuperviseLeadSnapshot>,
 }
 
 /// Sends a single `{"op":"<op>"}` request over `supervise.sock` with a bounded timeout and line cap.
@@ -749,6 +760,9 @@ impl OssSandboxGuard {
                     self.track_imp_pid(pid);
                 }
             }
+        }
+        if let Some(pid) = resp.lead.as_ref().and_then(|l| l.pid) {
+            self.track_imp_pid(pid);
         }
         Some(resp)
     }

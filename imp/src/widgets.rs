@@ -854,6 +854,26 @@ async fn spawn_and_wait_ui_peer(opts: SpawnUiPeerOpts<'_>) -> Result<(), String>
     Err(format!("timed out waiting for shared {} readiness", bin.display()))
 }
 
+/// Internal env marker set by `imp up` on its supervised `lead` `imp run` child so an
+/// upgraded `config.toml` with `[ui].enabled = true` does not spawn a second colliding UI.
+#[cfg(any(
+    all(
+        feature = "pkg-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+        feature = "pkg-turn",
+        feature = "pkg-models",
+    ),
+    all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ),
+))]
+pub(crate) const ENV_SUPERVISOR_MANAGED_UI: &str = "IMP_SUPERVISOR_MANAGED_UI";
+
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 pub(crate) async fn wire_ui(
     preset: Option<&dyn UiBackend>,
@@ -864,6 +884,12 @@ pub(crate) async fn wire_ui(
     ctx: &mut Context,
 ) -> Result<(bool, Option<Box<dyn UiHandle>>), String> {
     if is_child_agent_process(&ctx.trusted()) && opts.ui_port.is_none() {
+        return Ok((false, None));
+    }
+    if std::env::var_os(ENV_SUPERVISOR_MANAGED_UI).is_some_and(|v| v == "1")
+        && !opts.ui
+        && opts.ui_port.is_none()
+    {
         return Ok((false, None));
     }
     let cfg_p = config_path(&ctx.trusted());

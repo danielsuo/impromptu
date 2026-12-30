@@ -12106,3 +12106,186 @@ fn store_namespace_reserved_for_store_principal_sqlite() {
         "sqlite",
     );
 }
+
+fn assert_protected_writes_delegated_self_role_and_retained_tags(store: Store) {
+    let owner = Caller::new("human:owner");
+    let lead = Caller::new("agent:lead");
+
+    put_policy(
+        &store,
+        &owner,
+        POLICY_PROTECTED_WRITES,
+        json!({
+            "replace_defaults": false,
+            "protected_node_tags": ["policy"],
+            "protected_tag_prefixes": ["role:"],
+            "delegable_tag_prefixes": ["role:"],
+            "non_delegable_tags": ["role:owner", "role:admin", "role:editor"]
+        }),
+    )
+    .expect("seed policy:protected_writes");
+
+    let put_actor = |id: &str, tags: &[&str], body: serde_json::Value| CommitOp::PutNode {
+        id: Some(id.to_string()),
+        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+        owner: id.to_string(),
+        body,
+    };
+
+    // Undelegated self-grant of `role:lead` is rejected.
+    let err = store
+        .commit_as(
+            &lead,
+            &[],
+            &[put_actor("agent:lead", &["actor", "agent", "role:lead"], json!({ "v": 1 }))],
+        )
+        .expect_err("undelegated role:lead must fail");
+    assert!(err.to_string().contains("role:lead"), "{err}");
+
+    // Privileged non-delegable roles are rejected even when listed in `delegated_tags`.
+    for priv_role in ["role:owner", "role:admin", "role:editor"] {
+        let err = store
+            .commit_with_delegated_tags(
+                &lead,
+                &[],
+                &[put_actor("agent:lead", &["actor", "agent", priv_role], json!({ "v": 1 }))],
+                vec![priv_role.to_string()],
+            )
+            .expect_err("non-delegable role must fail");
+        assert!(err.to_string().contains(priv_role), "{err}");
+    }
+
+    // Delegated `role:lead` on another agent's node or a non-self node is rejected.
+    store
+        .commit_with_delegated_tags(
+            &lead,
+            &[],
+            &[put_actor("agent:other", &["actor", "agent", "role:lead"], json!({ "v": 1 }))],
+            vec!["role:lead".to_string()],
+        )
+        .expect_err("non-self delegated role:lead on agent:other must fail");
+    let err = store
+        .commit_with_delegated_tags(
+            &lead,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("note:other".to_string()),
+                tags: vec!["note".to_string(), "role:lead".to_string()],
+                owner: "agent:lead".to_string(),
+                body: json!({ "v": 1 }),
+            }],
+            vec!["role:lead".to_string()],
+        )
+        .expect_err("non-self delegated role:lead on note:other must fail");
+    assert!(err.to_string().contains("role:lead"), "{err}");
+
+    // Host-authorized delegated `role:lead` on caller's own `agent:lead` node succeeds.
+    store
+        .commit_with_delegated_tags(
+            &lead,
+            &[],
+            &[put_actor("agent:lead", &["actor", "agent", "role:lead"], json!({ "v": 1 }))],
+            vec!["role:lead".to_string()],
+        )
+        .expect("host-delegated self role:lead must succeed");
+
+    // Subsequent `PutNode` retaining `role:lead` (marking offline, then back online) succeeds
+    // without re-supplying `delegated_tags`.
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[put_actor(
+                "agent:lead",
+                &["actor", "agent", "offline", "role:lead"],
+                json!({ "v": 2 }),
+            )],
+        )
+        .expect("retaining role:lead while marking offline must succeed");
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[put_actor("agent:lead", &["actor", "agent", "role:lead"], json!({ "v": 3 }))],
+        )
+        .expect("retaining role:lead while clearing offline must succeed");
+    // Empty `tags` on `PutNode` preserves existing tags (used by heartbeats & offline meta cleanup).
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[put_actor("agent:lead", &[], json!({ "v": 3, "hb": 1 }))],
+        )
+        .expect("PutNode with empty tags must preserve role:lead");
+    let preserved = store.node_get("agent:lead").unwrap().unwrap();
+    assert!(preserved.has_tag("role:lead"), "tags={:?}", preserved.tags);
+
+    // No-op `AddTags` retaining `role:lead` succeeds; undelegated new role fails; delegated succeeds.
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::AddTags {
+                id: "agent:lead".into(),
+                tags: vec!["role:lead".into()],
+                actor: OMITTED_ACTOR.into(),
+            }],
+        )
+        .expect("re-adding already-present role:lead must succeed");
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::AddTags {
+                id: "agent:lead".into(),
+                tags: vec!["role:worker".into()],
+                actor: OMITTED_ACTOR.into(),
+            }],
+        )
+        .expect_err("undelegated AddTags role:worker must fail");
+    store
+        .commit_with_delegated_tags(
+            &lead,
+            &[],
+            &[CommitOp::AddTags {
+                id: "agent:lead".into(),
+                tags: vec!["role:worker".into()],
+                actor: OMITTED_ACTOR.into(),
+            }],
+            vec!["role:worker".into()],
+        )
+        .expect("delegated self AddTags role:worker must succeed");
+
+    // Removing a protected tag via `RemoveTags` or dropping it on `PutNode` is rejected.
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::RemoveTags {
+                id: "agent:lead".into(),
+                tags: vec!["role:lead".into()],
+                actor: OMITTED_ACTOR.into(),
+            }],
+        )
+        .expect_err("RemoveTags role:lead must fail");
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[put_actor("agent:lead", &["actor", "agent", "role:worker"], json!({ "v": 4 }))],
+        )
+        .expect_err("dropping role:lead via PutNode must fail");
+}
+
+#[test]
+fn policy_protected_writes_delegated_self_role_and_retained_tags() {
+    assert_protected_writes_delegated_self_role_and_retained_tags(in_memory_store());
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn policy_protected_writes_delegated_self_role_and_retained_tags_sqlite() {
+    assert_protected_writes_delegated_self_role_and_retained_tags(
+        impromptu_store::open_sqlite_in_memory().unwrap(),
+    );
+}
