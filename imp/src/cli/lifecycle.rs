@@ -38,7 +38,7 @@ use std::time::Duration;
 use super::setup::{
     has_service_manager, print_service_report, run_setup_args, run_setup_command, setup_service,
     setup_service_restart, setup_service_stop_for_role, setup_service_uninstall_for_role,
-    setup_tailscale_async, setup_tailscale_off_async, unit_configured_port, unit_matches_state_dir,
+    setup_tailscale_off_async, unit_configured_port, unit_matches_state_dir,
     ServiceStopReport, ServiceUninstallReport, SetupArgs, SetupCommand, TailscaleOffReport,
 };
 #[cfg(all(
@@ -1053,7 +1053,7 @@ pub async fn run_up_command(
             let mut pair_base_url: Option<String> = None;
             let mut should_pair = args.pair && !args.dry_run;
             if args.tailscale {
-                let ts = setup_tailscale_async(
+                let ts = super::setup_tailscale::setup_tailscale_cli_async(
                     &env,
                     &TailscaleOpts {
                         config: cfg.map(Path::to_path_buf),
@@ -1065,6 +1065,8 @@ pub async fn run_up_command(
                         dry_run: args.dry_run,
                         ..Default::default()
                     },
+                    false,
+                    false,
                 )
                 .await?;
                 should_pair = args.pair && ts.cert_ready == Some(true);
@@ -1099,21 +1101,20 @@ pub async fn run_up_command(
         }
         print_service_report(&svc, as_json, restarted)?;
         if args.tailscale {
-            run_setup_command(
-                &SetupCommand::Tailscale {
-                    port,
-                    https_port,
-                    pair: args.pair,
-                    force: args.force,
-                    status: false,
-                    off: false,
-                    dry_run: args.dry_run,
-                },
-                cfg,
-                store,
-                principal,
-                fmt,
-                ui,
+            let mut ts_env = setup_env_with_ui(ui)?;
+            ts_env.stdin_is_tty &= !args.non_interactive;
+            let ts_opts = TailscaleOpts {
+                config: cfg.map(Path::to_path_buf),
+                store: store.map(Path::to_path_buf),
+                port,
+                https_port,
+                pair: args.pair,
+                force: args.force,
+                dry_run: args.dry_run,
+                ..Default::default()
+            };
+            super::setup_tailscale::run_tailscale_subcommand(
+                &ts_env, &ts_opts, cfg, store, principal, as_json, ui,
             )
             .await?;
         } else if args.pair && !args.dry_run {
@@ -1129,14 +1130,29 @@ pub async fn run_up_command(
             args.port
         };
         if args.tailscale {
-            let ts_cmd = SetupCommand::Tailscale {
+            let ts_sub_opts = TailscaleOpts {
+                config: cfg.map(Path::to_path_buf),
+                store: store.map(Path::to_path_buf),
                 port,
                 https_port,
                 pair: args.pair,
                 force: args.force,
-                status: false,
-                off: false,
                 dry_run: args.dry_run,
+                ..Default::default()
+            };
+            let run_ts_sub = || async {
+                let mut ts_env = setup_env_with_ui(ui)?;
+                ts_env.stdin_is_tty &= !args.non_interactive;
+                super::setup_tailscale::run_tailscale_subcommand(
+                    &ts_env,
+                    &ts_sub_opts,
+                    cfg,
+                    store,
+                    principal,
+                    as_json,
+                    ui,
+                )
+                .await
             };
             if !args.dry_run && !args.init_only {
                 let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
@@ -1162,34 +1178,48 @@ pub async fn run_up_command(
                         dry_run: false,
                         ..Default::default()
                     };
-                    let (pre_ts, already_spawned) =
-                        match setup_tailscale_async(&env, &ts_opts).await {
-                            Ok(rep) => (rep, false),
-                            Err(err)
-                                if can_restart
-                                    && err.contains(
-                                        super::setup_tailscale::LIVE_UNAUTH_GATE_MARKER,
-                                    ) =>
-                            {
-                                // Setup hardened config.toml and hit the fail-closed live-auth
-                                // gate on the old UI; restart cleanly onto the hardened config
-                                // and retry once.
-                                let stopped =
-                                    prepare_restart_for_layout(&layout, cfg, store, fmt).await?;
-                                if !stopped {
-                                    return Err(err);
-                                }
-                                spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
-                                if args.pair {
-                                    return run_setup_command(
-                                        &ts_cmd, cfg, store, principal, fmt, ui,
-                                    )
-                                    .await;
-                                }
-                                (setup_tailscale_async(&env, &ts_opts).await?, true)
+                    let show_progress = fmt == OutputFormat::Text;
+                    let allow_interactive = !as_json && !args.non_interactive;
+                    let (pre_ts, already_spawned) = match super::setup_tailscale::setup_tailscale_cli_async(
+                        &env,
+                        &ts_opts,
+                        show_progress,
+                        allow_interactive,
+                    )
+                    .await
+                    {
+                        Ok(rep) => (rep, false),
+                        Err(err)
+                            if can_restart
+                                && err.contains(
+                                    super::setup_tailscale::LIVE_UNAUTH_GATE_MARKER,
+                                ) =>
+                        {
+                            // Setup hardened config.toml and hit the fail-closed live-auth
+                            // gate on the old UI; restart cleanly onto the hardened config
+                            // and retry once.
+                            let stopped =
+                                prepare_restart_for_layout(&layout, cfg, store, fmt).await?;
+                            if !stopped {
+                                return Err(err);
                             }
-                            Err(err) => return Err(err),
-                        };
+                            spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
+                            if args.pair {
+                                return run_ts_sub().await;
+                            }
+                            (
+                                super::setup_tailscale::setup_tailscale_cli_async(
+                                    &env,
+                                    &ts_opts,
+                                    show_progress,
+                                    allow_interactive,
+                                )
+                                .await?,
+                                true,
+                            )
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if !already_spawned {
                         if can_restart {
                             let _ = prepare_restart_for_layout(&layout, cfg, store, fmt).await?;
@@ -1197,7 +1227,7 @@ pub async fn run_up_command(
                         spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
                     }
                     if args.pair {
-                        return run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await;
+                        return run_ts_sub().await;
                     }
                     if as_json {
                         return style::print_json(&pre_ts);
@@ -1207,7 +1237,7 @@ pub async fn run_up_command(
                 }
                 // `--supervised` (or detached child) with a live supervisor: never stop or
                 // self-kill; if setup hit the fail-closed running-auth gate, reload once and retry.
-                match run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await {
+                match run_ts_sub().await {
                     Err(err) if err.contains(super::setup_tailscale::LIVE_UNAUTH_GATE_MARKER) => {
                         let reloaded = send_supervise_request(
                             &layout.supervise_sock,
@@ -1215,14 +1245,14 @@ pub async fn run_up_command(
                         )
                         .await;
                         if reloaded.is_ok_and(|r| r.ok) {
-                            return run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await;
+                            return run_ts_sub().await;
                         }
                         return Err(err);
                     }
                     other => return other,
                 }
             }
-            return run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await;
+            return run_ts_sub().await;
         }
         let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
         let already_live = probe_supervisor_status(&layout.supervise_sock).await.is_some();
@@ -3095,6 +3125,11 @@ mod tests {
                 user: Some("alice".into()),
                 has_env_ui_token: false,
                 macos_tailscale_app: root.join("no-tailscale.app"),
+                tailscale_known_sockets: Vec::new(),
+                tailscale_proc_dir: None,
+                tailscale_start_timeout: Duration::from_millis(100),
+                tailscale_start_retry_delay: Duration::from_millis(10),
+                stdin_is_tty: false,
                 https_probe_url_override: None,
                 https_probe_timeout: Duration::from_millis(100),
                 https_probe_retry_delay: Duration::from_millis(10),

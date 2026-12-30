@@ -130,7 +130,7 @@ impl Drop for ChildProcessGroup {
 }
 
 pub(crate) enum CommandRunOutcome {
-    Exited { code: i32, stdout: Vec<u8> },
+    Exited { code: i32, stdout: Vec<u8>, stderr: Vec<u8> },
     TimedOut,
     Cancelled,
 }
@@ -203,17 +203,17 @@ pub(crate) async fn run_command_pgid(
     // Reap any detached grandchildren remaining in this PGID after the leader exits.
     group.kill_group();
     group.disarm();
-    let stdout = match tokio::time::timeout(Duration::from_millis(500), async {
+    let (stdout, stderr) = match tokio::time::timeout(Duration::from_millis(500), async {
         tokio::join!(&mut out_task, &mut err_task)
     })
     .await
     {
-        Ok((o, _)) => o.unwrap_or_default(),
+        Ok((o, e)) => (o.unwrap_or_default(), e.unwrap_or_default()),
         Err(_) => {
             out_task.abort();
             err_task.abort();
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     };
-    Ok(CommandRunOutcome::Exited { code: exit_code.unwrap_or(1), stdout })
+    Ok(CommandRunOutcome::Exited { code: exit_code.unwrap_or(1), stdout, stderr })
 }

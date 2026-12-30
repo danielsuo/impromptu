@@ -48,6 +48,11 @@ fn test_env(tmp: &TempDir, platform: ServicePlatform, bin_dir: &Path) -> SetupEn
         user: Some("alice".into()),
         has_env_ui_token: false,
         macos_tailscale_app: tmp.path().join("Applications/Tailscale.app"),
+        tailscale_known_sockets: Vec::new(),
+        tailscale_proc_dir: None,
+        tailscale_start_timeout: Duration::from_millis(500),
+        tailscale_start_retry_delay: Duration::from_millis(20),
+        stdin_is_tty: false,
         https_probe_url_override: None,
         https_probe_timeout: Duration::from_millis(250),
         https_probe_retry_delay: Duration::from_millis(25),
@@ -3452,4 +3457,654 @@ fn imp_up_tailscale_and_no_tailscale_restart_running_supervisor() {
     assert_ne!(pid3, pid2);
     assert!(!common::is_pid_alive(pid2));
     assert!(fs::read_to_string(&ts_log).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn setup_tailscale_discovers_custom_socket_and_reports_permission_denied() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixListener;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    let sock_dir = tmp.path().join("custom");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let sock = sock_dir.join("ts.sock");
+    let _listener = UnixListener::bind(&sock).unwrap();
+    let real_uid = fs::metadata(&sock).unwrap().uid();
+    assert_eq!(SetupEnv::from_process().unwrap().euid, real_uid);
+
+    let ts_log = tmp.path().join("ts.log");
+    let serving = tmp.path().join("serving");
+    let open_log = tmp.path().join("open.log");
+    let port = unused_loopback_port();
+
+    write_exec(
+        &bin.join("ps"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '/opt/homebrew/bin/tailscaled --tun=userspace-networking --socket {} --state=/tmp/ts.state'\n",
+            sock.display()
+        ),
+    );
+    write_exec(
+        &bin.join("open"),
+        &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n", open_log.display()),
+    );
+    write_exec(
+        &bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             if [ \"$1\" != \"--socket\" ] || [ \"$2\" != '{sock}' ]; then\n\
+               printf '%s\\n' 'failed to connect to local Tailscale service; is Tailscale running?' >&2\n\
+               exit 1\n\
+             fi\n\
+             shift 2\n\
+             case \"$1\" in\n\
+               status) printf '%s\\n' '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"custom.tail42.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"tail42.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"custom.tail42.ts.net\"]}}' ;;\n\
+               lock) printf '%s\\n' '{{\"Enabled\":false}}' ;;\n\
+               serve)\n\
+                 if [ \"$2\" = \"status\" ]; then\n\
+                   if [ -f '{serving}' ]; then\n\
+                     printf '%s\\n' '{{\"TCP\":{{\"443\":{{\"HTTPS\":true}}}},\"Web\":{{\"custom.tail42.ts.net:443\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"http://127.0.0.1:{port}\"}}}}}}}}}}'\n\
+                   else\n\
+                     printf '%s\\n' '{{}}'\n\
+                   fi\n\
+                 else\n\
+                   case \"$*\" in\n\
+                     *\" off\") /bin/rm -f '{serving}' ;;\n\
+                     *) : > '{serving}' ;;\n\
+                   esac\n\
+                 fi\n\
+                 ;;\n\
+             esac\n",
+            log = ts_log.display(),
+            sock = sock.display(),
+            serving = serving.display(),
+        ),
+    );
+
+    let mut env = test_env(&tmp, ServicePlatform::MacOs, &bin);
+    env.euid = real_uid;
+    fs::create_dir_all(&env.macos_tailscale_app).unwrap();
+
+    let rep = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(port), ..Default::default() },
+    )
+    .await
+    .expect("custom socket setup");
+    assert_eq!(rep.https_url, "https://custom.tail42.ts.net");
+    assert_eq!(
+        rep.command,
+        format!("tailscale --socket {} serve --bg --https=443 http://127.0.0.1:{port}", sock.display())
+    );
+    assert!(serving.exists());
+    assert!(!open_log.exists(), "must not start Tailscale.app when custom socket is running");
+
+    let st = setup_tailscale_status(
+        &env,
+        &TailscaleOpts { port: Some(port), status: true, ..Default::default() },
+    )
+    .await
+    .expect("custom socket status");
+    assert_eq!(st.state, "active");
+    assert_eq!(st.https_url.as_deref(), Some("https://custom.tail42.ts.net"));
+
+    let off = impromptu::cli::setup::setup_tailscale_off_async(
+        &env,
+        &TailscaleOpts { port: Some(port), off: true, ..Default::default() },
+    )
+    .await
+    .expect("custom socket off");
+    assert!(off.removed);
+    assert!(!serving.exists());
+    let calls = fs::read_to_string(&ts_log).unwrap();
+    for expected in [
+        format!("--socket {} status --json", sock.display()),
+        format!("--socket {} serve status --json", sock.display()),
+        format!("--socket {} lock status --json", sock.display()),
+        format!("--socket {} serve --bg --https=443 http://127.0.0.1:{port}", sock.display()),
+        format!("--socket {} serve --https=443 off", sock.display()),
+    ] {
+        assert!(calls.lines().any(|l| l == expected), "missing '{expected}' in:\n{calls}");
+    }
+
+    // Known-socket fallback works without `ps`.
+    fs::remove_file(bin.join("ps")).unwrap();
+    env.tailscale_known_sockets = vec![sock.clone()];
+    let st_known = setup_tailscale_status(
+        &env,
+        &TailscaleOpts { port: Some(port), status: true, ..Default::default() },
+    )
+    .await
+    .expect("known socket status");
+    assert_eq!(st_known.backend_state.as_deref(), Some("Running"));
+
+    // Permission-denied socket on macOS surfaces exact operator remediation without launching daemon.
+    write_exec(
+        &bin.join("tailscale"),
+        "#!/bin/sh\nprintf '%s\\n' 'dial unix /var/run/tailscaled.socket: connect: permission denied' >&2\nexit 1\n",
+    );
+    env.tailscale_known_sockets.clear();
+    let err_perm = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(port), ..Default::default() },
+    )
+    .await
+    .expect_err("permission denied must fail");
+    assert!(
+        err_perm.contains("sudo tailscale set --operator=$USER"),
+        "expected operator hint, got: {err_perm}"
+    );
+    assert!(!open_log.exists(), "must not start daemon on permission-denied socket");
+
+    // Inaccessible directory containing a known socket also reports permission denied.
+    if real_uid != 0 {
+        let locked = tmp.path().join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        let locked_sock = locked.join("tailscaled.sock");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        write_exec(
+            &bin.join("tailscale"),
+            "#!/bin/sh\nprintf '%s\\n' 'failed to connect to local Tailscale service; is Tailscale running?' >&2\nexit 1\n",
+        );
+        env.tailscale_known_sockets = vec![locked_sock];
+        let err_locked = setup_tailscale_async(
+            &env,
+            &TailscaleOpts { port: Some(port), ..Default::default() },
+        )
+        .await
+        .expect_err("locked socket dir must fail");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            err_locked.contains("sudo tailscale set --operator=$USER"),
+            "expected operator hint for locked socket, got: {err_locked}"
+        );
+        assert!(!open_log.exists());
+    }
+}
+
+#[tokio::test]
+async fn setup_tailscale_autostarts_daemon_on_macos_and_linux_and_respects_dry_run() {
+    let write_polling_ts = |bin: &Path, started: &Path, count: &Path, serve_log: &Path, host: &str| {
+        write_exec(
+            &bin.join("tailscale"),
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   status)\n\
+                     if [ ! -f '{started}' ]; then\n\
+                       printf '%s\\n' 'failed to connect to local Tailscale service; is Tailscale running?' >&2\n\
+                       exit 1\n\
+                     fi\n\
+                     n=0\n\
+                     if [ -f '{count}' ]; then read -r n < '{count}'; fi\n\
+                     n=$((n + 1))\n\
+                     printf '%s\\n' \"$n\" > '{count}'\n\
+                     if [ \"$n\" -eq 1 ]; then\n\
+                       printf '%s\\n' 'failed to connect to local Tailscale service; is Tailscale running?' >&2\n\
+                       exit 1\n\
+                     fi\n\
+                     if [ \"$n\" -eq 2 ]; then\n\
+                       printf '%s\\n' '{{\"BackendState\":\"Starting\"}}'\n\
+                       exit 0\n\
+                     fi\n\
+                     printf '%s\\n' '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"{host}.\"}},\"CurrentTailnet\":{{\"Name\":\"tail1.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"{host}\"]}}'\n\
+                     ;;\n\
+                   lock) printf '%s\\n' '{{\"Enabled\":false}}' ;;\n\
+                   serve)\n\
+                     if [ \"$2\" = \"status\" ]; then printf '%s\\n' '{{}}'; else printf '%s\\n' \"$*\" >> '{serve}'; fi\n\
+                     ;;\n\
+                 esac\n",
+                started = started.display(),
+                count = count.display(),
+                serve = serve_log.display(),
+            ),
+        );
+    };
+
+    // 1. macOS Tailscale.app: dry-run never spawns; live runs `open -ga <app>` and polls to Running.
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let bin = tmp.path().join("bin");
+        let started = tmp.path().join("started");
+        let count = tmp.path().join("count");
+        let serve_log = tmp.path().join("serve.log");
+        let open_log = tmp.path().join("open.log");
+        let port = unused_loopback_port();
+        let mut env = test_env(&tmp, ServicePlatform::MacOs, &bin);
+        env.tailscale_start_timeout = Duration::from_secs(2);
+        fs::create_dir_all(&env.macos_tailscale_app).unwrap();
+        write_polling_ts(&bin, &started, &count, &serve_log, "mac-app.tail1.ts.net");
+        write_exec(
+            &bin.join("open"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n: > '{}'\nexit 0\n",
+                open_log.display(),
+                started.display()
+            ),
+        );
+
+        let dry = setup_tailscale_async(
+            &env,
+            &TailscaleOpts { port: Some(port), dry_run: true, ..Default::default() },
+        )
+        .await
+        .expect("dry-run");
+        assert!(!open_log.exists(), "dry-run must never launch Tailscale.app");
+        assert!(!serve_log.exists());
+        assert!(!dry.config_path.exists());
+
+        let rep = setup_tailscale_async(
+            &env,
+            &TailscaleOpts { port: Some(port), ..Default::default() },
+        )
+        .await
+        .expect("macOS app autostart");
+        assert_eq!(rep.https_url, "https://mac-app.tail1.ts.net");
+        assert_eq!(
+            fs::read_to_string(&open_log).unwrap().trim(),
+            format!("-ga {}", env.macos_tailscale_app.display())
+        );
+        assert!(
+            fs::read_to_string(&serve_log)
+                .unwrap()
+                .contains(&format!("serve --bg --https=443 http://127.0.0.1:{port}"))
+        );
+    }
+
+    // 2. macOS Homebrew `brew services start tailscale` + root-required sudo fallbacks.
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let bin = tmp.path().join("bin");
+        let started = tmp.path().join("started");
+        let count = tmp.path().join("count");
+        let serve_log = tmp.path().join("serve.log");
+        let brew_log = tmp.path().join("brew.log");
+        let sudo_log = tmp.path().join("sudo.log");
+        let brew_mode = tmp.path().join("brew.mode");
+        let sudo_mode = tmp.path().join("sudo.mode");
+        let port = unused_loopback_port();
+        let mut env = test_env(&tmp, ServicePlatform::MacOs, &bin);
+        env.tailscale_start_timeout = Duration::from_secs(2);
+        write_polling_ts(&bin, &started, &count, &serve_log, "mac-brew.tail1.ts.net");
+        write_exec(&bin.join("tailscaled"), "#!/bin/sh\nexit 0\n");
+        let brew_bin = write_exec(
+            &bin.join("brew"),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 read -r m < '{mode}'\n\
+                 if [ \"$m\" = \"ok\" ]; then : > '{started}'; exit 0; fi\n\
+                 printf 'Error: Formula tailscale requires root privileges to start\\n' >&2\n\
+                 exit 1\n",
+                log = brew_log.display(),
+                mode = brew_mode.display(),
+                started = started.display(),
+            ),
+        );
+        write_exec(
+            &bin.join("sudo"),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 read -r m < '{mode}'\n\
+                 if [ \"$1\" = \"-n\" ]; then\n\
+                   if [ \"$m\" = \"nopasswd\" ]; then : > '{started}'; exit 0; fi\n\
+                   printf 'sudo: a password is required\\n' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 if [ \"$m\" = \"tty\" ]; then : > '{started}'; exit 0; fi\n\
+                 exit 1\n",
+                log = sudo_log.display(),
+                mode = sudo_mode.display(),
+                started = started.display(),
+            ),
+        );
+
+        // 2a. Direct `brew services start tailscale` succeeds.
+        fs::write(&brew_mode, "ok\n").unwrap();
+        fs::write(&sudo_mode, "deny\n").unwrap();
+        let rep = setup_tailscale_async(
+            &env,
+            &TailscaleOpts { port: Some(port), ..Default::default() },
+        )
+        .await
+        .expect("brew start");
+        assert_eq!(rep.https_url, "https://mac-brew.tail1.ts.net");
+        assert_eq!(fs::read_to_string(&brew_log).unwrap().trim(), "services start tailscale");
+        assert!(!sudo_log.exists());
+
+        // 2b. Root required + non-interactive + no passwordless sudo -> exact 1-line command.
+        let _ = fs::remove_file(&started);
+        let _ = fs::remove_file(&count);
+        fs::write(&brew_mode, "need_root\n").unwrap();
+        let err = setup_tailscale_async(
+            &env,
+            &TailscaleOpts { port: Some(port), ..Default::default() },
+        )
+        .await
+        .expect_err("non-interactive root required must fail");
+        assert!(err.contains("sudo brew services start tailscale"), "got: {err}");
+        assert_eq!(
+            fs::read_to_string(&sudo_log).unwrap().trim(),
+            format!("-n {} services start tailscale", brew_bin.display())
+        );
+
+        // 2c. Root required + passwordless `sudo -n` succeeds.
+        fs::write(&sudo_log, "").unwrap();
+        fs::write(&sudo_mode, "nopasswd\n").unwrap();
+        let rep_np = setup_tailscale_async(
+            &env,
+            &TailscaleOpts { port: Some(port), ..Default::default() },
+        )
+        .await
+        .expect("sudo -n brew start");
+        assert_eq!(rep_np.https_url, "https://mac-brew.tail1.ts.net");
+
+        // 2d. Root required + interactive TTY falls back to interactive `sudo`.
+        let _ = fs::remove_file(&started);
+        let _ = fs::remove_file(&count);
+        fs::write(&sudo_log, "").unwrap();
+        fs::write(&sudo_mode, "tty\n").unwrap();
+        env.stdin_is_tty = true;
+        let rep_tty = setup_tailscale_async(
+            &env,
+            &TailscaleOpts { port: Some(port), ..Default::default() },
+        )
+        .await
+        .expect("interactive sudo brew start");
+        assert_eq!(rep_tty.https_url, "https://mac-brew.tail1.ts.net");
+        assert_eq!(
+            fs::read_to_string(&sudo_log).unwrap(),
+            format!(
+                "-n {b} services start tailscale\n{b} services start tailscale\n",
+                b = brew_bin.display()
+            )
+        );
+    }
+
+    // 3. Linux `systemctl start tailscaled` and `sudo -n systemctl start tailscaled` fallback.
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let bin = tmp.path().join("bin");
+        let started = tmp.path().join("started");
+        let count = tmp.path().join("count");
+        let serve_log = tmp.path().join("serve.log");
+        let sys_log = tmp.path().join("sys.log");
+        let sudo_log = tmp.path().join("sudo.log");
+        let sys_mode = tmp.path().join("sys.mode");
+        let port = unused_loopback_port();
+        let mut env = test_env(&tmp, ServicePlatform::Linux, &bin);
+        env.euid = 1000;
+        env.tailscale_start_timeout = Duration::from_secs(2);
+        write_polling_ts(&bin, &started, &count, &serve_log, "lin.tail1.ts.net");
+        write_exec(
+            &bin.join("systemctl"),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 read -r m < '{mode}'\n\
+                 if [ \"$m\" = \"ok\" ]; then : > '{started}'; exit 0; fi\n\
+                 printf 'Interactive authentication required.\\n' >&2\n\
+                 exit 1\n",
+                log = sys_log.display(),
+                mode = sys_mode.display(),
+                started = started.display(),
+            ),
+        );
+        write_exec(
+            &bin.join("sudo"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n: > '{}'\nexit 0\n",
+                sudo_log.display(),
+                started.display()
+            ),
+        );
+
+        fs::write(&sys_mode, "ok\n").unwrap();
+        let rep = setup_tailscale_async(
+            &env,
+            &TailscaleOpts { port: Some(port), ..Default::default() },
+        )
+        .await
+        .expect("systemctl start");
+        assert_eq!(rep.https_url, "https://lin.tail1.ts.net");
+        assert_eq!(fs::read_to_string(&sys_log).unwrap().trim(), "start tailscaled");
+        assert!(!sudo_log.exists());
+
+        let _ = fs::remove_file(&started);
+        let _ = fs::remove_file(&count);
+        fs::write(&sys_mode, "need_sudo\n").unwrap();
+        let rep_sudo = setup_tailscale_async(
+            &env,
+            &TailscaleOpts { port: Some(port), ..Default::default() },
+        )
+        .await
+        .expect("sudo -n systemctl start");
+        assert_eq!(rep_sudo.https_url, "https://lin.tail1.ts.net");
+        assert_eq!(
+            fs::read_to_string(&sudo_log).unwrap().trim(),
+            "-n systemctl start tailscaled"
+        );
+    }
+}
+
+#[tokio::test]
+async fn setup_tailscale_runs_tailscale_up_for_stopped_and_needs_login() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixListener;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    let state = tmp.path().join("state");
+    let ts_log = tmp.path().join("ts.log");
+    let open_log = tmp.path().join("open.log");
+    let sock = tmp.path().join("up.sock");
+    let _listener = UnixListener::bind(&sock).unwrap();
+    let real_uid = fs::metadata(&sock).unwrap().uid();
+    let port = unused_loopback_port();
+
+    write_exec(
+        &bin.join("open"),
+        &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n", open_log.display()),
+    );
+    write_exec(
+        &bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             if [ \"$1\" != \"--socket\" ] || [ \"$2\" != '{sock}' ]; then\n\
+               printf 'failed to connect to local Tailscale service; is Tailscale running?\\n' >&2\n\
+               exit 1\n\
+             fi\n\
+             shift 2\n\
+             case \"$1\" in\n\
+               status)\n\
+                 read -r st < '{state}'\n\
+                 printf '%s\\n' '{{\"BackendState\":\"'\"$st\"'\",\"Self\":{{\"DNSName\":\"up.tail1.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"tail1.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"up.tail1.ts.net\"]}}'\n\
+                 ;;\n\
+               up)\n\
+                 printf 'To authenticate, visit: https://login.tailscale.com/a/stream99\\n' >&2\n\
+                 printf 'Running\\n' > '{state}'\n\
+                 ;;\n\
+               lock) printf '%s\\n' '{{\"Enabled\":false}}' ;;\n\
+               serve)\n\
+                 if [ \"$2\" = \"status\" ]; then printf '%s\\n' '{{}}'; fi\n\
+                 ;;\n\
+             esac\n",
+            log = ts_log.display(),
+            sock = sock.display(),
+            state = state.display(),
+        ),
+    );
+
+    let mut env = test_env(&tmp, ServicePlatform::MacOs, &bin);
+    env.euid = real_uid;
+    env.tailscale_known_sockets = vec![sock.clone()];
+    env.tailscale_start_timeout = Duration::from_secs(2);
+
+    // Dry-run in Stopped state never invokes `tailscale up`.
+    fs::write(&state, "Stopped\n").unwrap();
+    setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(port), dry_run: true, ..Default::default() },
+    )
+    .await
+    .expect("dry-run stopped");
+    assert!(!fs::read_to_string(&ts_log).unwrap().contains(" up"));
+
+    // Live run in Stopped state (non-interactive) invokes `--socket <sock> up` without browser.
+    fs::write(&ts_log, "").unwrap();
+    let rep_stopped = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(port), ..Default::default() },
+    )
+    .await
+    .expect("stopped -> up -> running");
+    assert_eq!(rep_stopped.https_url, "https://up.tail1.ts.net");
+    assert!(fs::read_to_string(&ts_log)
+        .unwrap()
+        .lines()
+        .any(|l| l == format!("--socket {} up", sock.display())));
+    assert!(!open_log.exists(), "non-interactive run must not open browser");
+
+    // Live run in NeedsLogin state (interactive TTY) streams login URL, opens browser, and serves.
+    fs::write(&state, "NeedsLogin\n").unwrap();
+    fs::write(&ts_log, "").unwrap();
+    env.stdin_is_tty = true;
+    let rep_login = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(port), ..Default::default() },
+    )
+    .await
+    .expect("needs login -> up -> running");
+    assert_eq!(rep_login.https_url, "https://up.tail1.ts.net");
+    assert_eq!(
+        fs::read_to_string(&open_log).unwrap().trim(),
+        "https://login.tailscale.com/a/stream99"
+    );
+    let calls = fs::read_to_string(&ts_log).unwrap();
+    assert!(calls.lines().any(|l| l == format!("--socket {} up", sock.display())));
+    assert!(calls.lines().any(|l| {
+        l == format!("--socket {} serve --bg --https=443 http://127.0.0.1:{port}", sock.display())
+    }));
+}
+
+#[test]
+fn imp_up_tailscale_cli_autostart_json_and_dry_run_e2e() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    let bin = tmp.path().join("bin");
+    let fake_app = tmp.path().join("Tailscale.app");
+    for d in [&home, &cfg, &state_dir, &bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    if cfg!(target_os = "macos") {
+        fs::create_dir_all(&fake_app).unwrap();
+    }
+    let started = tmp.path().join("started");
+    let ts_state = tmp.path().join("ts.state");
+    let start_log = tmp.path().join("start.log");
+    let ts_log = tmp.path().join("ts.log");
+    fs::write(&ts_state, "Stopped\n").unwrap();
+
+    let starter_name = if cfg!(target_os = "macos") { "open" } else { "systemctl" };
+    write_exec(
+        &bin.join(starter_name),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n: > '{}'\nexit 0\n",
+            start_log.display(),
+            started.display()
+        ),
+    );
+    write_exec(
+        &bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$1\" in\n\
+               status)\n\
+                 if [ ! -f '{started}' ]; then\n\
+                   printf 'failed to connect to local Tailscale service; is Tailscale running?\\n' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 read -r st < '{state}'\n\
+                 printf '%s\\n' '{{\"BackendState\":\"'\"$st\"'\",\"Self\":{{\"DNSName\":\"cli.tail1.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"tail1.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"cli.tail1.ts.net\"]}}'\n\
+                 ;;\n\
+               up) printf 'Running\\n' > '{state}' ;;\n\
+               lock) printf '%s\\n' '{{\"Enabled\":false}}' ;;\n\
+               serve)\n\
+                 if [ \"$2\" = \"status\" ]; then printf '%s\\n' '{{}}'; fi\n\
+                 ;;\n\
+             esac\n",
+            log = ts_log.display(),
+            started = started.display(),
+            state = ts_state.display(),
+        ),
+    );
+
+    let imp = common::find_imp_binary();
+    let port = unused_loopback_port();
+    let mk = || {
+        let mut cmd = Command::new(&imp);
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("PATH", &bin)
+            .env("NO_COLOR", "1")
+            .env("IMP_TAILSCALE_APP", &fake_app)
+            .env("IMP_TAILSCALE_SOCKETS", "")
+            .env("IMP_TAILSCALE_PROC_DIR", "")
+            .env("IMP_TAILSCALE_START_TIMEOUT_MS", "2000")
+            .env("IMP_TAILSCALE_START_RETRY_MS", "20")
+            .env_remove("IMP_CONFIG_PATH")
+            .env_remove("IMP_STORE_PATH")
+            .env_remove("IMP_UI_TOKEN")
+            .env_remove("IMP_UI_AUTH_TOKEN")
+            .stdin(std::process::Stdio::null());
+        cmd
+    };
+
+    // 1. `--dry-run --json` emits valid JSON and never starts the daemon.
+    let dry = mk()
+        .args(["up", "--tailscale", "--init-only", "--dry-run", "--json", "--port", &port.to_string()])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).expect("valid dry-run JSON");
+    assert_eq!(dry_json["dry_run"], true);
+    assert!(!start_log.exists(), "--dry-run must never start daemon");
+
+    // 2. `--json` auto-starts daemon, runs `tailscale up`, and keeps stdout/stderr clean.
+    let live_json = mk()
+        .args(["up", "--tailscale", "--init-only", "--json", "--port", &port.to_string()])
+        .output()
+        .unwrap();
+    assert!(live_json.status.success(), "{}", String::from_utf8_lossy(&live_json.stderr));
+    let parsed: Value = serde_json::from_slice(&live_json.stdout).expect("clean JSON stdout");
+    assert_eq!(parsed["https_url"], "https://cli.tail1.ts.net");
+    assert!(
+        String::from_utf8_lossy(&live_json.stderr).trim().is_empty(),
+        "expected clean stderr in --json mode, got: {}",
+        String::from_utf8_lossy(&live_json.stderr)
+    );
+    assert!(start_log.exists());
+    assert!(fs::read_to_string(&ts_log).unwrap().lines().any(|l| l == "up"));
+
+    // 3. Text mode prints crisp progress to stderr when starting the daemon.
+    fs::remove_file(&started).unwrap();
+    fs::write(&ts_state, "Running\n").unwrap();
+    let live_text = mk()
+        .args(["up", "--tailscale", "--init-only", "--port", &port.to_string()])
+        .output()
+        .unwrap();
+    assert!(live_text.status.success(), "{}", String::from_utf8_lossy(&live_text.stderr));
+    let stderr_text = String::from_utf8_lossy(&live_text.stderr);
+    assert!(
+        stderr_text.contains("Starting Tailscale daemon"),
+        "expected progress line on stderr, got: {stderr_text}"
+    );
 }

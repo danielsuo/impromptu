@@ -138,11 +138,13 @@ pub use scopes::{
 pub use server::{StoreHttpHandle, StoreHttpServer, StoreHttpServerBuilder, StoreHttpUnixHandle};
 pub use sse::{classify_resync_reason, parse_last_event_id, ResyncReason, RingSlice, SseEventRing};
 pub use tailscale::{
-    classify_running_with_serve, probe_remote_access, read_tailscale_owner_pin,
-    validate_funnel_allow_path, RemoteAccessProbeOptions, RemoteAccessState, RemoteAccessStatus,
-    TailscaleOwnerPin, TailscaleServeUnixListener, TailscaleUnixPeerCred, TailscaleWhoisIdentity,
-    DEFAULT_WHOIS_TIMEOUT, MAX_FUNNEL_ALLOW_PATH_BYTES, MAX_REMOTE_ACCESS_PROBE_TIMEOUT,
-    TAILSCALE_OWNER_PIN_NODE_ID,
+    classify_running_with_serve, default_tailscale_socket_paths, discover_tailscale_sockets,
+    is_tailscale_daemon_unreachable, is_tailscale_permission_error, is_tailscale_socket_retryable,
+    probe_remote_access, read_tailscale_owner_pin, tailscale_operator_hint,
+    validate_funnel_allow_path, DiscoveredTailscaleSockets, RemoteAccessProbeOptions,
+    RemoteAccessState, RemoteAccessStatus, TailscaleOwnerPin, TailscaleServeUnixListener,
+    TailscaleSocketDiscovery, TailscaleUnixPeerCred, TailscaleWhoisIdentity, DEFAULT_WHOIS_TIMEOUT,
+    MAX_FUNNEL_ALLOW_PATH_BYTES, MAX_REMOTE_ACCESS_PROBE_TIMEOUT, TAILSCALE_OWNER_PIN_NODE_ID,
 };
 pub use traces::{
     TraceAppendItem, TraceAppendRequest, TraceConfig, TraceRecord, DEFAULT_TRACE_RING_CAPACITY,

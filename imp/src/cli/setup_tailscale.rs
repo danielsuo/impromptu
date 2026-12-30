@@ -13,24 +13,45 @@ use crate::runtime::{
     run_command_pgid, scrub_std_child_env, write_file_atomic_mode, CommandRunOutcome,
 };
 use impromptu_core::pkg::runtime::{is_loopback_host, strip_brackets};
+use impromptu_store_http::{
+    discover_tailscale_sockets, is_tailscale_daemon_unreachable, is_tailscale_permission_error,
+    is_tailscale_socket_retryable, tailscale_operator_hint, TailscaleSocketDiscovery,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub const DEFAULT_HTTPS_PORT: u16 = 443;
 pub const DEFAULT_CERT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_CERT_READY_RETRY_DELAY: Duration = Duration::from_millis(500);
+pub const DEFAULT_TAILSCALE_START_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_TAILSCALE_START_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_BASE_PATH_BYTES: usize = 128;
 const LOCAL_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
 const CERT_PROBE_REQ_TIMEOUT: Duration = Duration::from_secs(5);
 const TAILSCALE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const TAILSCALE_MUTATE_TIMEOUT: Duration = Duration::from_secs(15);
+const TAILSCALE_PS_TIMEOUT: Duration = Duration::from_secs(1);
+const TAILSCALE_INTERACTIVE_LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+const TAILSCALE_INTERACTIVE_SUDO_TIMEOUT: Duration = Duration::from_secs(60);
+const TAILSCALE_BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_STREAMED_UP_OUTPUT_BYTES: usize = 64 * 1024;
+const MACOS_TAILSCALED_LAUNCHD_PLIST: &str =
+    "/Library/LaunchDaemons/com.tailscale.tailscaled.plist";
+const MACOS_TAILSCALED_LAUNCHD_TARGET: &str = "system/com.tailscale.tailscaled";
+const STATUS_RANK_UNREACHABLE: u8 = 0;
+const STATUS_RANK_PERMISSION_DENIED: u8 = 1;
+const STATUS_RANK_REACHABLE: u8 = 2;
+const STATUS_RANK_RUNNING: u8 = 3;
 const MAX_WELL_KNOWN_BYTES: usize = 64 * 1024;
 const PLACEHOLDER_TS_HOST: &str = "<host>.<tailnet>.ts.net";
 const LOOPBACK_TRUSTED_PROXIES: [&str; 2] = ["127.0.0.1/32", "::1/128"];
@@ -426,8 +447,23 @@ fn build_serve_off_args(https_port: u16, base_path: &str) -> Vec<String> {
     args
 }
 
-fn format_tailscale_cmd(args: &[String]) -> String {
-    format!("tailscale {}", args.join(" "))
+fn shell_quote_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'-'))
+    {
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn format_tailscale_cmd(socket: Option<&Path>, args: &[String]) -> String {
+    match socket {
+        Some(sock) => format!("tailscale --socket {} {}", shell_quote_path(sock), args.join(" ")),
+        None => format!("tailscale {}", args.join(" ")),
+    }
 }
 
 fn is_valid_dns_hostname(host: &str) -> bool {
@@ -503,21 +539,34 @@ fn is_key_expired_now(status: &TailscaleStatus) -> bool {
     parse_rfc3339_epoch_secs(raw).is_some_and(|exp| exp <= now_epoch_secs())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TailscaleTarget {
+    bin: PathBuf,
+    socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TailscaleExecPolicy {
+    rollback_on_unopened: bool,
+    auto_start: bool,
+    show_progress: bool,
+    allow_interactive: bool,
+}
+
+fn emit_progress(policy: TailscaleExecPolicy, msg: &str) {
+    if policy.show_progress {
+        eprintln!("[imp-setup] {msg}");
+    }
+}
+
 struct TsCmdResult {
     code: i32,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
-/// Executes a `tailscale` subprocess in its own process group with scrubbed secret env vars and a
-/// bounded wall-clock timeout so a wedged `tailscaled` cannot hang setup or `install.sh --yes`.
-async fn run_tailscale_cmd(
-    env: &SetupEnv,
-    tailscale_bin: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<TsCmdResult, String> {
-    let mut cmd = std::process::Command::new(tailscale_bin);
+fn build_scrubbed_cmd(env: &SetupEnv, program: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
     scrub_std_child_env(&mut cmd, &[]);
     if let Some(ref home) = env.home {
         cmd.env("HOME", home);
@@ -533,18 +582,79 @@ async fn run_tailscale_cmd(
     } else {
         cmd.env_remove("PATH");
     }
+    cmd
+}
+
+/// Executes a helper subprocess in its own process group with scrubbed secret env vars and a
+/// bounded wall-clock timeout so a wedged daemon cannot hang setup or `install.sh --yes`.
+async fn run_env_cmd(
+    env: &SetupEnv,
+    program: &Path,
+    args: &[&OsStr],
+    label: &str,
+    timeout: Duration,
+) -> Result<TsCmdResult, String> {
+    let mut cmd = build_scrubbed_cmd(env, program);
     cmd.args(args);
     match run_command_pgid(cmd, None, timeout, None).await {
-        Ok(CommandRunOutcome::Exited { code, stdout, stderr }) => Ok(TsCmdResult { code, stdout, stderr }),
-        Ok(CommandRunOutcome::TimedOut) => Err(format!(
-            "timed out after {}s waiting for 'tailscale {}'",
-            timeout.as_secs().max(1),
-            args.join(" ")
-        )),
-        Ok(CommandRunOutcome::Cancelled) => {
-            Err(format!("cancelled 'tailscale {}'", args.join(" ")))
+        Ok(CommandRunOutcome::Exited { code, stdout, stderr }) => {
+            Ok(TsCmdResult { code, stdout, stderr })
         }
-        Err(e) => Err(format!("failed to run 'tailscale {}': {e}", args.join(" "))),
+        Ok(CommandRunOutcome::TimedOut) => Err(format!(
+            "timed out after {}s waiting for '{label}'",
+            timeout.as_secs().max(1),
+        )),
+        Ok(CommandRunOutcome::Cancelled) => Err(format!("cancelled '{label}'")),
+        Err(e) => Err(format!("failed to run '{label}': {e}")),
+    }
+}
+
+async fn run_tailscale_cmd(
+    env: &SetupEnv,
+    target: &TailscaleTarget,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<TsCmdResult, String> {
+    let mut full_args: Vec<&OsStr> = Vec::with_capacity(args.len() + 2);
+    if let Some(ref sock) = target.socket {
+        full_args.push(OsStr::new("--socket"));
+        full_args.push(sock.as_os_str());
+    }
+    for arg in args {
+        full_args.push(OsStr::new(arg));
+    }
+    let label = format!("tailscale {}", args.join(" "));
+    run_env_cmd(env, &target.bin, &full_args, &label, timeout).await
+}
+
+async fn run_interactive_cmd(
+    env: &SetupEnv,
+    program: &Path,
+    args: &[&OsStr],
+    label: &str,
+    timeout: Duration,
+) -> Result<i32, String> {
+    let mut std_cmd = build_scrubbed_cmd(env, program);
+    std_cmd
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run '{label}': {e}"))?;
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => Ok(status.code().unwrap_or(1)),
+        Ok(Err(e)) => Err(format!("failed waiting for '{label}': {e}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(format!(
+                "timed out after {}s waiting for '{label}'",
+                timeout.as_secs().max(1),
+            ))
+        }
     }
 }
 
@@ -570,12 +680,12 @@ fn check_status_tailnet_lock_unsigned(status: &TailscaleStatus) -> Option<String
 
 async fn check_cli_tailnet_lock_unsigned(
     env: &SetupEnv,
-    tailscale_bin: &Path,
+    target: &TailscaleTarget,
     fallback_key: Option<&str>,
 ) -> Option<String> {
     let out = run_tailscale_cmd(
         env,
-        tailscale_bin,
+        target,
         &["lock", "status", "--json"],
         TAILSCALE_QUERY_TIMEOUT,
     )
@@ -598,7 +708,7 @@ async fn check_cli_tailnet_lock_unsigned(
 
 async fn check_tailnet_lock_unsigned(
     env: &SetupEnv,
-    tailscale_bin: &Path,
+    target: &TailscaleTarget,
     status: &TailscaleStatus,
 ) -> Option<String> {
     if let Some(key) = check_status_tailnet_lock_unsigned(status) {
@@ -609,7 +719,7 @@ async fn check_tailnet_lock_unsigned(
         .as_ref()
         .map(|s| s.public_key.trim())
         .filter(|s| !s.is_empty());
-    check_cli_tailnet_lock_unsigned(env, tailscale_bin, self_key).await
+    check_cli_tailnet_lock_unsigned(env, target, self_key).await
 }
 
 fn macos_tailscale_app_present(env: &SetupEnv) -> bool {
@@ -1210,25 +1320,21 @@ fn inspect_serve_config(
 
 async fn query_tailscale_serve_status(
     env: &SetupEnv,
-    tailscale_bin: &Path,
+    target: &TailscaleTarget,
 ) -> Result<TsServeJson, String> {
     let out = run_tailscale_cmd(
         env,
-        tailscale_bin,
+        target,
         &["serve", "status", "--json"],
         TAILSCALE_QUERY_TIMEOUT,
     )
     .await?;
     if out.code != 0 {
         let detail = summarize_output(&out.stdout, &out.stderr);
-        let lower = detail.to_ascii_lowercase();
-        if env.platform == ServicePlatform::Linux
-            && (lower.contains("access denied")
-                || lower.contains("permission denied")
-                || lower.contains("operator"))
-        {
+        if is_tailscale_permission_error(&detail) {
             return Err(format!(
-                "'tailscale serve status --json' failed ({detail}). Grant your user Tailscale operator access with 'sudo tailscale set --operator=\"$USER\"' and retry."
+                "'tailscale serve status --json' failed ({detail}). {}",
+                tailscale_operator_hint(target.socket.as_deref())
             ));
         }
         let suffix = if detail.is_empty() {
@@ -1248,37 +1354,87 @@ async fn query_tailscale_serve_status(
         .map_err(|e| format!("failed to parse 'tailscale serve status --json': {e}"))
 }
 
+fn parsed_status_ok(res: &Result<TsCmdResult, String>) -> Option<TailscaleStatus> {
+    let out = res.as_ref().ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    serde_json::from_slice::<TailscaleStatus>(&out.stdout).ok()
+}
+
 fn tailscale_status_rank(res: &Result<TsCmdResult, String>) -> u8 {
     let Ok(out) = res else {
-        return 0;
+        return STATUS_RANK_UNREACHABLE;
     };
     if out.code != 0 {
-        return 0;
+        let detail = summarize_output(&out.stdout, &out.stderr);
+        return if is_tailscale_permission_error(&detail) {
+            STATUS_RANK_PERMISSION_DENIED
+        } else {
+            STATUS_RANK_UNREACHABLE
+        };
     }
     let Ok(status) = serde_json::from_slice::<TailscaleStatus>(&out.stdout) else {
-        return 0;
+        return STATUS_RANK_UNREACHABLE;
     };
     if matches!(
         TailscaleBackendState::parse(&status.backend_state),
         TailscaleBackendState::Running
     ) {
-        2
+        STATUS_RANK_RUNNING
     } else {
-        1
+        STATUS_RANK_REACHABLE
     }
 }
 
+fn is_status_daemon_unreachable(res: &Result<TsCmdResult, String>) -> bool {
+    let Ok(out) = res else {
+        return false;
+    };
+    if out.code == 0 {
+        return false;
+    }
+    let detail = summarize_output(&out.stdout, &out.stderr);
+    !is_tailscale_permission_error(&detail) && is_tailscale_daemon_unreachable(&detail)
+}
+
+fn is_status_socket_retryable(res: &Result<TsCmdResult, String>) -> bool {
+    let Ok(out) = res else {
+        return false;
+    };
+    out.code != 0 && is_tailscale_socket_retryable(&summarize_output(&out.stdout, &out.stderr))
+}
+
+fn is_status_transient_starting(res: &Result<TsCmdResult, String>, include_no_state: bool) -> bool {
+    parsed_status_ok(res).is_some_and(|st| match TailscaleBackendState::parse(&st.backend_state) {
+        TailscaleBackendState::Starting => true,
+        TailscaleBackendState::NoState => include_no_state,
+        _ => false,
+    })
+}
+
+fn is_daemon_settled(res: &Result<TsCmdResult, String>, include_no_state: bool) -> bool {
+    let rank = tailscale_status_rank(res);
+    rank == STATUS_RANK_RUNNING
+        || rank == STATUS_RANK_PERMISSION_DENIED
+        || (rank == STATUS_RANK_REACHABLE && !is_status_transient_starting(res, include_no_state))
+}
+
 /// Probes `env.tailscale_candidates()` (PATH `tailscale`, then macOS `Tailscale.app` CLI)
-/// and returns the candidate reporting `BackendState == "Running"`, else the first reachable
-/// daemon, else the primary candidate's result.
-async fn resolve_tailscale_bin_with_status(
+/// on their default sockets first, then discovers custom/known `tailscaled` Unix sockets
+/// when a candidate reports a connection or permission error. Returns the target reporting
+/// `BackendState == "Running"`, else the highest-ranked reachable/permission-denied target,
+/// else the primary candidate's result.
+async fn resolve_tailscale_target_with_status(
     env: &SetupEnv,
     timeout: Duration,
-) -> Option<(PathBuf, Result<TsCmdResult, String>)> {
+) -> Option<(TailscaleTarget, Result<TsCmdResult, String>)> {
     let candidates = env.tailscale_candidates();
+    let primary_bin = candidates.first()?.clone();
     let total = candidates.len();
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut best: Option<(u8, PathBuf, Result<TsCmdResult, String>)> = None;
+    let mut best: Option<(u8, TailscaleTarget, Result<TsCmdResult, String>)> = None;
+    let mut saw_socket_retryable = false;
     for (idx, cand) in candidates.into_iter().enumerate() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -1289,28 +1445,563 @@ async fn resolve_tailscale_bin_with_status(
         } else {
             remaining
         };
-        let res = run_tailscale_cmd(env, &cand, &["status", "--json"], per_probe).await;
+        let target = TailscaleTarget { bin: cand, socket: None };
+        let res = run_tailscale_cmd(env, &target, &["status", "--json"], per_probe).await;
         let rank = tailscale_status_rank(&res);
-        if rank == 2 {
-            return Some((cand, res));
+        if rank == STATUS_RANK_RUNNING {
+            return Some((target, res));
+        }
+        if is_status_socket_retryable(&res) {
+            saw_socket_retryable = true;
         }
         if best.as_ref().is_none_or(|(best_rank, _, _)| rank > *best_rank) {
-            best = Some((rank, cand, res));
+            best = Some((rank, target, res));
         }
     }
-    best.map(|(_, bin, res)| (bin, res))
+
+    if saw_socket_retryable {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !remaining.is_zero() {
+            let ps_budget = (remaining / 2)
+                .max(Duration::from_millis(1))
+                .min(remaining)
+                .min(TAILSCALE_PS_TIMEOUT);
+            let discovery = TailscaleSocketDiscovery {
+                ps_bin: env.find_executable("ps"),
+                path: env.path.clone(),
+                proc_dir: env.tailscale_proc_dir.clone(),
+                known_sockets: env.tailscale_known_sockets.clone(),
+                euid: env.euid,
+            };
+            let discovered = discover_tailscale_sockets(&discovery, ps_budget, None).await;
+            let sock_total = discovered.sockets.len();
+            for (idx, sock) in discovered.sockets.into_iter().enumerate() {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let per_probe = if idx + 1 < sock_total && rem > Duration::from_millis(2) {
+                    rem / 2
+                } else {
+                    rem
+                };
+                let target = TailscaleTarget {
+                    bin: primary_bin.clone(),
+                    socket: Some(sock),
+                };
+                let res = run_tailscale_cmd(env, &target, &["status", "--json"], per_probe).await;
+                let rank = tailscale_status_rank(&res);
+                if rank == STATUS_RANK_RUNNING {
+                    return Some((target, res));
+                }
+                if best.as_ref().is_none_or(|(best_rank, _, _)| rank > *best_rank) {
+                    best = Some((rank, target, res));
+                }
+            }
+            if let Some(denied) = discovered.permission_denied {
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_rank, _, _)| *best_rank < STATUS_RANK_PERMISSION_DENIED)
+                {
+                    let msg = format!("permission denied accessing {}", denied.display());
+                    best = Some((
+                        STATUS_RANK_PERMISSION_DENIED,
+                        TailscaleTarget { bin: primary_bin, socket: Some(denied) },
+                        Ok(TsCmdResult { code: 1, stdout: Vec::new(), stderr: msg.into_bytes() }),
+                    ));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, target, res)| (target, res))
 }
 
-/// Selects the active Tailscale CLI binary, skipping `status --json` when only one candidate
-/// exists.
-async fn resolve_tailscale_bin(env: &SetupEnv) -> Option<PathBuf> {
-    let mut candidates = env.tailscale_candidates();
-    if candidates.len() <= 1 {
-        return candidates.pop();
+async fn poll_tailscale_ready(
+    env: &SetupEnv,
+    include_no_state: bool,
+) -> Option<(TailscaleTarget, Result<TsCmdResult, String>)> {
+    let deadline = tokio::time::Instant::now() + env.tailscale_start_timeout;
+    let mut last = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let probe_budget = remaining.min(TAILSCALE_QUERY_TIMEOUT);
+        if let Some((target, res)) = resolve_tailscale_target_with_status(env, probe_budget).await {
+            if is_daemon_settled(&res, include_no_state) {
+                return Some((target, res));
+            }
+            last = Some((target, res));
+        }
+        let after = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if after.is_zero() {
+            break;
+        }
+        tokio::time::sleep(env.tailscale_start_retry_delay.min(after)).await;
     }
-    resolve_tailscale_bin_with_status(env, TAILSCALE_QUERY_TIMEOUT)
-        .await
-        .map(|(bin, _)| bin)
+    last
+}
+
+struct DaemonStartOutcome {
+    resolved: Option<(TailscaleTarget, Result<TsCmdResult, String>)>,
+    hint_override: Option<String>,
+}
+
+async fn run_start_and_poll(
+    env: &SetupEnv,
+    policy: TailscaleExecPolicy,
+    program: &Path,
+    args: &[&OsStr],
+    label: &str,
+    interactive: bool,
+) -> (bool, Option<(TailscaleTarget, Result<TsCmdResult, String>)>) {
+    emit_progress(policy, &format!("Starting Tailscale daemon ({label})..."));
+    let started = if interactive {
+        run_interactive_cmd(env, program, args, label, TAILSCALE_INTERACTIVE_SUDO_TIMEOUT)
+            .await
+            .is_ok_and(|code| code == 0)
+    } else {
+        run_env_cmd(env, program, args, label, TAILSCALE_MUTATE_TIMEOUT)
+            .await
+            .is_ok_and(|out| out.code == 0)
+    };
+    if !started {
+        return (false, None);
+    }
+    (true, poll_tailscale_ready(env, true).await)
+}
+
+fn outcome_is_settled(
+    resolved: &Option<(TailscaleTarget, Result<TsCmdResult, String>)>,
+) -> bool {
+    resolved
+        .as_ref()
+        .is_some_and(|(_, res)| tailscale_status_rank(res) >= STATUS_RANK_PERMISSION_DENIED)
+}
+
+async fn try_start_with_sudo_fallback(
+    env: &SetupEnv,
+    policy: TailscaleExecPolicy,
+    sudo_args: &[&OsStr],
+    label: &str,
+    last: &mut Option<(TailscaleTarget, Result<TsCmdResult, String>)>,
+) -> bool {
+    if env.euid == 0 {
+        return false;
+    }
+    let Some(sudo_bin) = env.find_executable("sudo") else {
+        return false;
+    };
+    let mut non_interactive_args = Vec::with_capacity(sudo_args.len() + 1);
+    non_interactive_args.push(OsStr::new("-n"));
+    non_interactive_args.extend_from_slice(sudo_args);
+    let (sudo_n_ok, res) = run_start_and_poll(
+        env,
+        policy,
+        &sudo_bin,
+        &non_interactive_args,
+        &format!("sudo -n {label}"),
+        false,
+    )
+    .await;
+    if res.is_some() {
+        *last = res;
+    }
+    if outcome_is_settled(last) {
+        return true;
+    }
+    if !sudo_n_ok && policy.allow_interactive {
+        let (_, res) = run_start_and_poll(
+            env,
+            policy,
+            &sudo_bin,
+            sudo_args,
+            &format!("sudo {label}"),
+            true,
+        )
+        .await;
+        if res.is_some() {
+            *last = res;
+        }
+        return outcome_is_settled(last);
+    }
+    false
+}
+
+async fn try_start_tailscale_daemon(
+    env: &SetupEnv,
+    policy: TailscaleExecPolicy,
+) -> DaemonStartOutcome {
+    let mut last = None;
+    let mut hint_override = None;
+    match env.platform {
+        ServicePlatform::MacOs => {
+            if macos_tailscale_app_present(env) {
+                if let Some(open_bin) = env.find_executable("open") {
+                    let app_display = env.macos_tailscale_app.display();
+                    let label = format!("open -ga {app_display}");
+                    let (_, res) = run_start_and_poll(
+                        env,
+                        policy,
+                        &open_bin,
+                        &[OsStr::new("-ga"), env.macos_tailscale_app.as_os_str()],
+                        &label,
+                        false,
+                    )
+                    .await;
+                    last = res;
+                }
+                if !outcome_is_settled(&last) {
+                    hint_override = Some(format!(
+                        "Start Tailscale with 'open -ga {}' and authenticate with 'tailscale up'",
+                        env.macos_tailscale_app.display()
+                    ));
+                }
+            } else if let (Some(brew_bin), Some(_)) =
+                (env.find_executable("brew"), env.find_executable("tailscaled"))
+            {
+                let brew_args = [
+                    OsStr::new("services"),
+                    OsStr::new("start"),
+                    OsStr::new("tailscale"),
+                ];
+                let (_, res) = run_start_and_poll(
+                    env,
+                    policy,
+                    &brew_bin,
+                    &brew_args,
+                    "brew services start tailscale",
+                    false,
+                )
+                .await;
+                if res.is_some() {
+                    last = res;
+                }
+                if !outcome_is_settled(&last) {
+                    let sudo_args = [
+                        brew_bin.as_os_str(),
+                        OsStr::new("services"),
+                        OsStr::new("start"),
+                        OsStr::new("tailscale"),
+                    ];
+                    if !try_start_with_sudo_fallback(
+                        env,
+                        policy,
+                        &sudo_args,
+                        "brew services start tailscale",
+                        &mut last,
+                    )
+                    .await
+                        && env.euid != 0
+                    {
+                        hint_override = Some(
+                            "tailscaled requires administrator privileges on macOS; run 'sudo brew services start tailscale'"
+                                .to_string(),
+                        );
+                    }
+                }
+            } else if env.find_executable("tailscaled").is_some() {
+                if Path::new(MACOS_TAILSCALED_LAUNCHD_PLIST).is_file() {
+                    if let Some(launchctl_bin) = env.find_executable("launchctl") {
+                        let args = [
+                            OsStr::new("kickstart"),
+                            OsStr::new("-k"),
+                            OsStr::new(MACOS_TAILSCALED_LAUNCHD_TARGET),
+                        ];
+                        if env.euid == 0 {
+                            let (_, res) = run_start_and_poll(
+                                env,
+                                policy,
+                                &launchctl_bin,
+                                &args,
+                                "launchctl kickstart -k system/com.tailscale.tailscaled",
+                                false,
+                            )
+                            .await;
+                            last = res;
+                        } else {
+                            let sudo_args = [
+                                launchctl_bin.as_os_str(),
+                                OsStr::new("kickstart"),
+                                OsStr::new("-k"),
+                                OsStr::new(MACOS_TAILSCALED_LAUNCHD_TARGET),
+                            ];
+                            let _ = try_start_with_sudo_fallback(
+                                env,
+                                policy,
+                                &sudo_args,
+                                "launchctl kickstart -k system/com.tailscale.tailscaled",
+                                &mut last,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                if !outcome_is_settled(&last) && env.euid != 0 {
+                    hint_override = Some(
+                        "tailscaled requires administrator privileges on macOS; run 'sudo tailscaled install-system-daemon'"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        ServicePlatform::Linux => {
+            if let Some(systemctl_bin) = env.find_executable("systemctl") {
+                let args = [OsStr::new("start"), OsStr::new("tailscaled")];
+                let (_, res) = run_start_and_poll(
+                    env,
+                    policy,
+                    &systemctl_bin,
+                    &args,
+                    "systemctl start tailscaled",
+                    false,
+                )
+                .await;
+                if res.is_some() {
+                    last = res;
+                }
+                if !outcome_is_settled(&last) {
+                    let sudo_args = [
+                        OsStr::new("systemctl"),
+                        OsStr::new("start"),
+                        OsStr::new("tailscaled"),
+                    ];
+                    let _ = try_start_with_sudo_fallback(
+                        env,
+                        policy,
+                        &sudo_args,
+                        "systemctl start tailscaled",
+                        &mut last,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    DaemonStartOutcome { resolved: last, hint_override }
+}
+
+fn extract_first_https_url(text: &str) -> Option<String> {
+    text.split_whitespace().find_map(clean_auth_url)
+}
+
+async fn try_open_browser(env: &SetupEnv, url: &str) {
+    let opener = match env.platform {
+        ServicePlatform::MacOs => "open",
+        ServicePlatform::Linux => "xdg-open",
+    };
+    let Some(bin) = env.find_executable(opener) else {
+        return;
+    };
+    let _ = run_env_cmd(
+        env,
+        &bin,
+        &[OsStr::new(url)],
+        opener,
+        TAILSCALE_BROWSER_OPEN_TIMEOUT,
+    )
+    .await;
+}
+
+fn append_bounded_line(buf: &mut Vec<u8>, line: &str) {
+    let remaining = MAX_STREAMED_UP_OUTPUT_BYTES.saturating_sub(buf.len());
+    if remaining == 0 {
+        return;
+    }
+    let bytes = line.as_bytes();
+    let take = bytes.len().min(remaining);
+    buf.extend_from_slice(&bytes[..take]);
+    if buf.len() < MAX_STREAMED_UP_OUTPUT_BYTES {
+        buf.push(b'\n');
+    }
+}
+
+async fn run_tailscale_up_streaming(
+    env: &SetupEnv,
+    target: &TailscaleTarget,
+    timeout: Duration,
+    policy: TailscaleExecPolicy,
+    opened_browser: &mut bool,
+) -> Result<TsCmdResult, String> {
+    let mut std_cmd = build_scrubbed_cmd(env, &target.bin);
+    if let Some(ref sock) = target.socket {
+        std_cmd.arg("--socket").arg(sock);
+    }
+    std_cmd
+        .arg("up")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run 'tailscale up': {e}"))?;
+    let mut out_lines = child.stdout.take().map(|s| BufReader::new(s).lines());
+    let mut err_lines = child.stderr.take().map(|s| BufReader::new(s).lines());
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    while out_lines.is_some() || err_lines.is_some() {
+        let next = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.kill().await;
+                return Err(format!(
+                    "timed out after {}s waiting for 'tailscale up'",
+                    timeout.as_secs().max(1)
+                ));
+            }
+            res = async {
+                match out_lines.as_mut() {
+                    Some(lines) => lines.next_line().await,
+                    None => std::future::pending().await,
+                }
+            } => (false, res),
+            res = async {
+                match err_lines.as_mut() {
+                    Some(lines) => lines.next_line().await,
+                    None => std::future::pending().await,
+                }
+            } => (true, res),
+        };
+        match next {
+            (is_err, Ok(Some(line))) => {
+                if policy.show_progress {
+                    eprintln!("{line}");
+                }
+                append_bounded_line(if is_err { &mut stderr_buf } else { &mut stdout_buf }, &line);
+                if !*opened_browser {
+                    if let Some(url) = extract_first_https_url(&line) {
+                        *opened_browser = true;
+                        try_open_browser(env, &url).await;
+                    }
+                }
+            }
+            (true, _) => err_lines = None,
+            (false, _) => out_lines = None,
+        }
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    match tokio::time::timeout(remaining, child.wait()).await {
+        Ok(Ok(status)) => Ok(TsCmdResult {
+            code: status.code().unwrap_or(1),
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        }),
+        Ok(Err(e)) => Err(format!("failed waiting for 'tailscale up': {e}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(format!(
+                "timed out after {}s waiting for 'tailscale up'",
+                timeout.as_secs().max(1)
+            ))
+        }
+    }
+}
+
+async fn try_bring_tailscale_up(
+    env: &SetupEnv,
+    policy: TailscaleExecPolicy,
+    target: &mut TailscaleTarget,
+    status: &TailscaleStatus,
+    is_needs_login: bool,
+) -> (Result<TsCmdResult, String>, Option<String>) {
+    let mut opened_browser = false;
+    if let Some(url) = clean_auth_url(&status.auth_url) {
+        emit_progress(policy, &format!("Authenticate Tailscale at: {url}"));
+        if is_needs_login && policy.allow_interactive {
+            opened_browser = true;
+            try_open_browser(env, &url).await;
+        }
+    }
+    let up_label = format_tailscale_cmd(target.socket.as_deref(), &["up".to_string()]);
+    emit_progress(policy, &format!("Running '{up_label}'..."));
+    let timeout = if is_needs_login
+        && policy.allow_interactive
+        && env.tailscale_start_timeout == DEFAULT_TAILSCALE_START_TIMEOUT
+    {
+        TAILSCALE_INTERACTIVE_LOGIN_TIMEOUT
+    } else {
+        env.tailscale_start_timeout
+    };
+
+    let mut up_res = if policy.allow_interactive {
+        run_tailscale_up_streaming(env, target, timeout, policy, &mut opened_browser).await
+    } else {
+        run_tailscale_cmd(env, target, &["up"], timeout).await
+    };
+
+    if env.euid != 0 {
+        let perm_denied = up_res.as_ref().is_ok_and(|out| {
+            out.code != 0 && is_tailscale_permission_error(&summarize_output(&out.stdout, &out.stderr))
+        });
+        if perm_denied {
+            if let Some(sudo_bin) = env.find_executable("sudo") {
+                let mut base_args: Vec<&OsStr> = vec![target.bin.as_os_str()];
+                if let Some(ref sock) = target.socket {
+                    base_args.push(OsStr::new("--socket"));
+                    base_args.push(sock.as_os_str());
+                }
+                base_args.push(OsStr::new("up"));
+                if policy.allow_interactive {
+                    emit_progress(policy, &format!("Running 'sudo {up_label}'..."));
+                    if let Ok(0) =
+                        run_interactive_cmd(env, &sudo_bin, &base_args, "sudo tailscale up", timeout)
+                            .await
+                    {
+                        up_res = Ok(TsCmdResult {
+                            code: 0,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                } else {
+                    let mut sudo_n_args = Vec::with_capacity(base_args.len() + 1);
+                    sudo_n_args.push(OsStr::new("-n"));
+                    sudo_n_args.extend_from_slice(&base_args);
+                    let sudo_n_res = run_env_cmd(
+                        env,
+                        &sudo_bin,
+                        &sudo_n_args,
+                        "sudo -n tailscale up",
+                        timeout,
+                    )
+                    .await;
+                    if sudo_n_res.as_ref().is_ok_and(|o| o.code == 0) {
+                        up_res = sudo_n_res;
+                    }
+                }
+            }
+        }
+    }
+
+    let up_note = match &up_res {
+        Ok(out) if out.code != 0 => {
+            let detail = summarize_output(&out.stdout, &out.stderr);
+            if is_tailscale_permission_error(&detail) {
+                Some(tailscale_operator_hint(target.socket.as_deref()))
+            } else if !detail.is_empty() {
+                Some(format!("(automatic 'tailscale up' failed: {detail})"))
+            } else {
+                None
+            }
+        }
+        Err(err) => Some(format!("(automatic 'tailscale up': {err})")),
+        Ok(_) => None,
+    };
+
+    let mut fresh = run_tailscale_cmd(env, target, &["status", "--json"], TAILSCALE_QUERY_TIMEOUT).await;
+    if is_status_transient_starting(&fresh, false) {
+        if let Some((polled_target, polled)) = poll_tailscale_ready(env, false).await {
+            *target = polled_target;
+            fresh = polled;
+        }
+    }
+    (fresh, up_note)
 }
 
 /// Bounded read-only check returning `true` when any candidate Tailscale CLI reports
@@ -1324,36 +2015,44 @@ pub(crate) async fn probe_tailscale_running(env: &SetupEnv, timeout: Duration) -
     if env.tailscale_candidates().is_empty() {
         return false;
     }
-    match tokio::time::timeout(timeout, resolve_tailscale_bin_with_status(env, timeout)).await {
-        Ok(Some((_, res))) => tailscale_status_rank(&res) == 2,
+    match tokio::time::timeout(timeout, resolve_tailscale_target_with_status(env, timeout)).await {
+        Ok(Some((_, res))) => tailscale_status_rank(&res) == STATUS_RANK_RUNNING,
         _ => false,
     }
 }
 
 fn parse_tailscale_status_output(
     env: &SetupEnv,
+    socket: Option<&Path>,
     out: Result<TsCmdResult, String>,
     port: u16,
     https_port: u16,
     base_path: &str,
+    daemon_hint_override: Option<&str>,
 ) -> Result<VerifiedTailscaleInfo, String> {
     let up_cmd = tailscale_up_cmd(env.platform);
     let out = out?;
     if out.code != 0 {
         let detail = summarize_output(&out.stdout, &out.stderr);
-        let daemon_hint = match env.platform {
+        let suffix = if detail.is_empty() {
+            format!("exit code {}", out.code)
+        } else {
+            detail.clone()
+        };
+        if is_tailscale_permission_error(&detail) {
+            return Err(format!(
+                "Tailscale socket permission denied ({suffix}). {} Then re-run 'imp up --tailscale --port {port}'.",
+                tailscale_operator_hint(socket)
+            ));
+        }
+        let daemon_hint = daemon_hint_override.unwrap_or(match env.platform {
             ServicePlatform::MacOs => {
                 "Open Tailscale.app (or start tailscaled) and authenticate with 'tailscale up'"
             }
             ServicePlatform::Linux => {
                 "Check 'systemctl status tailscaled', start tailscaled with 'sudo systemctl enable --now tailscaled', and authenticate with 'sudo tailscale up'"
             }
-        };
-        let suffix = if detail.is_empty() {
-            format!("exit code {}", out.code)
-        } else {
-            detail
-        };
+        });
         return Err(format!(
             "Tailscale is unavailable or daemon stopped ({suffix}). {daemon_hint}, \
              then re-run 'imp up --tailscale --port {port}'."
@@ -1850,7 +2549,7 @@ pub async fn setup_tailscale_status(
     }
 
     let Some((tailscale_bin, status_res)) =
-        resolve_tailscale_bin_with_status(env, TAILSCALE_QUERY_TIMEOUT).await
+        resolve_tailscale_target_with_status(env, TAILSCALE_QUERY_TIMEOUT).await
     else {
         report.state = "not_installed".into();
         report.hints.push(tailscale_missing_error(env, port));
@@ -1863,13 +2562,20 @@ pub async fn setup_tailscale_status(
         Ok(o) => {
             report.state = "daemon_stopped".into();
             let detail = summarize_output(&o.stdout, &o.stderr);
-            report.hints.push(format!(
-                "Tailscale daemon unavailable ({detail}). {}",
-                match env.platform {
-                    ServicePlatform::MacOs => "Open Tailscale.app and run 'tailscale up'.",
-                    ServicePlatform::Linux => "Run 'sudo systemctl enable --now tailscaled' and 'sudo tailscale up'.",
-                }
-            ));
+            if is_tailscale_permission_error(&detail) {
+                report.hints.push(format!(
+                    "Tailscale socket permission denied ({detail}). {}",
+                    tailscale_operator_hint(tailscale_bin.socket.as_deref())
+                ));
+            } else {
+                report.hints.push(format!(
+                    "Tailscale daemon unavailable ({detail}). {}",
+                    match env.platform {
+                        ServicePlatform::MacOs => "Open Tailscale.app and run 'tailscale up'.",
+                        ServicePlatform::Linux => "Run 'sudo systemctl enable --now tailscaled' and 'sudo tailscale up'.",
+                    }
+                ));
+            }
             return Ok(report);
         }
         Err(e) => {
@@ -2023,7 +2729,7 @@ pub async fn setup_tailscale_off_async(
             .unwrap_or(""),
     )?;
     let args = build_serve_off_args(https_port, &base_path);
-    let command = format_tailscale_cmd(&args);
+    let mut command = format_tailscale_cmd(None, &args);
 
     if opts.dry_run {
         return Ok(TailscaleOffReport {
@@ -2037,9 +2743,10 @@ pub async fn setup_tailscale_off_async(
         });
     }
 
-    let tailscale_bin = resolve_tailscale_bin(env)
+    let (tailscale_bin, _) = resolve_tailscale_target_with_status(env, TAILSCALE_QUERY_TIMEOUT)
         .await
         .ok_or_else(|| tailscale_missing_error(env, port))?;
+    command = format_tailscale_cmd(tailscale_bin.socket.as_deref(), &args);
     let serve_cfg = query_tailscale_serve_status(env, &tailscale_bin).await?;
     let insp = inspect_serve_config(&serve_cfg, https_port, port, &base_path, None);
 
@@ -2068,15 +2775,10 @@ pub async fn setup_tailscale_off_async(
     let out = run_tailscale_cmd(env, &tailscale_bin, &arg_refs, TAILSCALE_MUTATE_TIMEOUT).await?;
     if out.code != 0 {
         let detail = summarize_output(&out.stdout, &out.stderr);
-        let lower = detail.to_ascii_lowercase();
-        let extra = if env.platform == ServicePlatform::Linux
-            && (lower.contains("access denied")
-                || lower.contains("permission denied")
-                || lower.contains("operator"))
-        {
-            " Grant your user Tailscale operator access with 'sudo tailscale set --operator=\"$USER\"' (or run the command with sudo) and retry."
+        let extra = if is_tailscale_permission_error(&detail) {
+            format!(" {}", tailscale_operator_hint(tailscale_bin.socket.as_deref()))
         } else {
-            ""
+            String::new()
         };
         let suffix = if detail.is_empty() {
             format!("exit code {}", out.code)
@@ -2131,13 +2833,49 @@ pub async fn setup_tailscale_async(
     opts: &TailscaleOpts,
 ) -> Result<TailscaleReport, String> {
     let mut config_changed = false;
-    setup_tailscale_inner(env, opts, false, &mut config_changed).await
+    setup_tailscale_inner(
+        env,
+        opts,
+        TailscaleExecPolicy {
+            rollback_on_unopened: false,
+            auto_start: true,
+            show_progress: false,
+            allow_interactive: env.stdin_is_tty,
+        },
+        &mut config_changed,
+    )
+    .await
+}
+
+/// Runs explicit CLI `imp up --tailscale` / `imp setup tailscale` with progress output
+/// gated on text mode and interactive `sudo`/browser launch disabled in `--json` or
+/// `--non-interactive` runs.
+pub(crate) async fn setup_tailscale_cli_async(
+    env: &SetupEnv,
+    opts: &TailscaleOpts,
+    show_progress: bool,
+    allow_interactive: bool,
+) -> Result<TailscaleReport, String> {
+    let mut config_changed = false;
+    setup_tailscale_inner(
+        env,
+        opts,
+        TailscaleExecPolicy {
+            rollback_on_unopened: false,
+            auto_start: true,
+            show_progress,
+            allow_interactive: allow_interactive && env.stdin_is_tty,
+        },
+        &mut config_changed,
+    )
+    .await
 }
 
 /// Runs [`setup_tailscale_async`] for unrequested auto-Tailscale discovery, rolling back
 /// `config.toml` when no Serve route was opened (step-4b live-auth gate or non-zero
-/// `tailscale serve --bg` exit). On timeout/cancellation where `serve --bg` may have
-/// already applied, keeps the hardened config fail-closed and sets `config_changed = true`.
+/// `tailscale serve --bg` exit). Never starts daemons or runs `tailscale up`. On
+/// timeout/cancellation where `serve --bg` may have already applied, keeps the hardened
+/// config fail-closed and sets `config_changed = true`.
 #[cfg(any(
     test,
     all(
@@ -2153,15 +2891,27 @@ pub(crate) async fn setup_tailscale_auto_async(
     opts: &TailscaleOpts,
     config_changed: &mut bool,
 ) -> Result<TailscaleReport, String> {
-    setup_tailscale_inner(env, opts, true, config_changed).await
+    setup_tailscale_inner(
+        env,
+        opts,
+        TailscaleExecPolicy {
+            rollback_on_unopened: true,
+            auto_start: false,
+            show_progress: false,
+            allow_interactive: false,
+        },
+        config_changed,
+    )
+    .await
 }
 
 async fn setup_tailscale_inner(
     env: &SetupEnv,
     opts: &TailscaleOpts,
-    rollback_on_unopened: bool,
+    policy: TailscaleExecPolicy,
     config_changed_out: &mut bool,
 ) -> Result<TailscaleReport, String> {
+    let rollback_on_unopened = policy.rollback_on_unopened;
     let https_port = validate_https_port(opts.https_port)?;
     let config_path = resolve_config_file(env, opts.config.as_deref())?;
     let hints = read_existing_hints(&config_path)?;
@@ -2175,15 +2925,23 @@ async fn setup_tailscale_inner(
     let bind_host = validate_loopback_bind(hints.as_ref())?;
     let target_url = build_target_url(&bind_host, port, &base_path);
     let serve_args = build_serve_args(https_port, &base_path, &target_url);
-    let command = format_tailscale_cmd(&serve_args);
+    let mut command = format_tailscale_cmd(None, &serve_args);
 
     if opts.dry_run {
         let placeholder_url = build_https_url(PLACEHOLDER_TS_HOST, https_port, &base_path);
         let (https_url, concrete_url, tailnet_name) =
-            match resolve_tailscale_bin_with_status(env, TAILSCALE_QUERY_TIMEOUT).await {
-                Some((_, status_res)) => {
-                    match parse_tailscale_status_output(env, status_res, port, https_port, &base_path)
-                    {
+            match resolve_tailscale_target_with_status(env, TAILSCALE_QUERY_TIMEOUT).await {
+                Some((target, status_res)) => {
+                    command = format_tailscale_cmd(target.socket.as_deref(), &serve_args);
+                    match parse_tailscale_status_output(
+                        env,
+                        target.socket.as_deref(),
+                        status_res,
+                        port,
+                        https_port,
+                        &base_path,
+                        None,
+                    ) {
                         Ok(info) => {
                             (info.https_url.clone(), Some(info.https_url), info.tailnet_name)
                         }
@@ -2231,12 +2989,62 @@ async fn setup_tailscale_inner(
         ));
     }
 
-    // 2. Tailscale binary + daemon + auth + Tailnet Lock + MagicDNS + HTTPS certs preflight.
-    let (tailscale_bin, status_res) =
-        resolve_tailscale_bin_with_status(env, TAILSCALE_QUERY_TIMEOUT)
+    // 2. Tailscale binary/socket discovery, daemon auto-start, auth, MagicDNS & HTTPS preflight.
+    let (mut tailscale_bin, mut status_res) =
+        resolve_tailscale_target_with_status(env, TAILSCALE_QUERY_TIMEOUT)
             .await
             .ok_or_else(|| tailscale_missing_error(env, port))?;
-    let info = parse_tailscale_status_output(env, status_res, port, https_port, &base_path)?;
+    let mut daemon_hint_override = None;
+    let mut up_note = None;
+    if policy.auto_start {
+        if is_status_daemon_unreachable(&status_res) {
+            let started = try_start_tailscale_daemon(env, policy).await;
+            daemon_hint_override = started.hint_override;
+            if let Some((new_target, new_res)) = started.resolved {
+                tailscale_bin = new_target;
+                status_res = new_res;
+            }
+        } else if is_status_transient_starting(&status_res, false) {
+            emit_progress(policy, "Waiting for Tailscale daemon to finish starting...");
+            if let Some((new_target, new_res)) = poll_tailscale_ready(env, false).await {
+                tailscale_bin = new_target;
+                status_res = new_res;
+            }
+        }
+        if let Some(parsed) = parsed_status_ok(&status_res) {
+            match TailscaleBackendState::parse(&parsed.backend_state) {
+                TailscaleBackendState::NeedsLogin => {
+                    let (fresh, note) =
+                        try_bring_tailscale_up(env, policy, &mut tailscale_bin, &parsed, true)
+                            .await;
+                    status_res = fresh;
+                    up_note = note;
+                }
+                TailscaleBackendState::Stopped => {
+                    let (fresh, note) =
+                        try_bring_tailscale_up(env, policy, &mut tailscale_bin, &parsed, false)
+                            .await;
+                    status_res = fresh;
+                    up_note = note;
+                }
+                _ => {}
+            }
+        }
+    }
+    command = format_tailscale_cmd(tailscale_bin.socket.as_deref(), &serve_args);
+    let info = parse_tailscale_status_output(
+        env,
+        tailscale_bin.socket.as_deref(),
+        status_res,
+        port,
+        https_port,
+        &base_path,
+        daemon_hint_override.as_deref(),
+    )
+    .map_err(|err| match up_note {
+        Some(note) => format!("{err} {note}"),
+        None => err,
+    })?;
 
     // 3. Tailscale Serve / Funnel & Tailnet Lock fail-closed preflight.
     let serve_cfg = query_tailscale_serve_status(env, &tailscale_bin).await?;
@@ -2388,19 +3196,15 @@ async fn setup_tailscale_inner(
             }
             let detail = summarize_output(&out.stdout, &out.stderr);
             let lower = detail.to_ascii_lowercase();
-            let extra = if env.platform == ServicePlatform::Linux
-                && (lower.contains("access denied")
-                    || lower.contains("permission denied")
-                    || lower.contains("operator"))
-            {
-                " Grant your user Tailscale operator access with 'sudo tailscale set --operator=\"$USER\"' (or run the command with sudo) and retry."
+            let extra = if is_tailscale_permission_error(&detail) {
+                format!(" {}", tailscale_operator_hint(tailscale_bin.socket.as_deref()))
             } else if lower.contains("https")
                 || lower.contains("serve is not enabled")
                 || lower.contains("login.tailscale.com")
             {
-                " Enable MagicDNS and HTTPS Certificates in https://login.tailscale.com/admin/dns (or visit the Tailscale approval URL above) and retry."
+                " Enable MagicDNS and HTTPS Certificates in https://login.tailscale.com/admin/dns (or visit the Tailscale approval URL above) and retry.".to_string()
             } else {
-                ""
+                String::new()
             };
             let suffix = if detail.is_empty() {
                 format!("exit code {}", out.code)
@@ -2564,7 +3368,7 @@ pub(crate) async fn run_tailscale_subcommand(
         return Ok(());
     }
 
-    let report = setup_tailscale_async(env, opts).await?;
+    let report = setup_tailscale_cli_async(env, opts, !as_json, !as_json).await?;
     if as_json {
         if opts.pair && report.cert_ready == Some(true) {
             let ui_backend = ui.ok_or_else(|| {
@@ -2746,6 +3550,11 @@ mod rollback_tests {
             user: Some("tester".to_string()),
             has_env_ui_token: false,
             macos_tailscale_app: tmp.path().join("no-tailscale.app"),
+            tailscale_known_sockets: Vec::new(),
+            tailscale_proc_dir: None,
+            tailscale_start_timeout: Duration::from_millis(200),
+            tailscale_start_retry_delay: Duration::from_millis(20),
+            stdin_is_tty: false,
             https_probe_url_override: None,
             https_probe_timeout: Duration::from_millis(200),
             https_probe_retry_delay: Duration::from_millis(20),
@@ -2763,5 +3572,74 @@ mod rollback_tests {
         assert!(err.contains("access denied"), "{err}");
         assert!(!changed, "config_changed must reset to false after rollback");
         assert!(!cfg_path.exists(), "newly created config.toml must be removed on rollback");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_tailscale_auto_never_starts_daemon_or_runs_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let started = tmp.path().join("started");
+        let up_called = tmp.path().join("up_called");
+        let mode = tmp.path().join("mode");
+        fs::write(&mode, "down\n").unwrap();
+        let write_exe = |p: &Path, body: &str| {
+            fs::write(p, body).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_exe(
+            &bin.join("systemctl"),
+            &format!("#!/bin/sh\n: > '{}'\nexit 0\n", started.display()),
+        );
+        write_exe(
+            &bin.join("tailscale"),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"up\" ]; then : > '{up}'; exit 0; fi\n\
+                 read -r m < '{mode}'\n\
+                 if [ \"$m\" = \"down\" ]; then\n\
+                   printf 'failed to connect to local Tailscale service; is Tailscale running?\\n' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 printf '%s\\n' '{{\"BackendState\":\"Stopped\"}}'\n",
+                up = up_called.display(),
+                mode = mode.display(),
+            ),
+        );
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let env = SetupEnv {
+            platform: ServicePlatform::Linux,
+            home: Some(home),
+            xdg_config_home: None,
+            xdg_state_home: None,
+            path: Some(bin.into_os_string()),
+            cwd: tmp.path().to_path_buf(),
+            euid: 1000,
+            user: Some("tester".to_string()),
+            has_env_ui_token: false,
+            macos_tailscale_app: tmp.path().join("no-tailscale.app"),
+            tailscale_known_sockets: Vec::new(),
+            tailscale_proc_dir: None,
+            tailscale_start_timeout: Duration::from_millis(200),
+            tailscale_start_retry_delay: Duration::from_millis(20),
+            stdin_is_tty: false,
+            https_probe_url_override: None,
+            https_probe_timeout: Duration::from_millis(200),
+            https_probe_retry_delay: Duration::from_millis(20),
+        };
+        let mut changed = false;
+        let opts = TailscaleOpts { port: Some(port), ..Default::default() };
+        assert!(setup_tailscale_auto_async(&env, &opts, &mut changed).await.is_err());
+        assert!(!started.exists(), "auto discovery must never start tailscaled");
+        fs::write(&mode, "stopped\n").unwrap();
+        assert!(setup_tailscale_auto_async(&env, &opts, &mut changed).await.is_err());
+        assert!(!up_called.exists(), "auto discovery must never invoke tailscale up");
+        assert!(!changed);
     }
 }

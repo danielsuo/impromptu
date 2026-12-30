@@ -35,3 +35,60 @@ Re-running either command is safe and idempotent: it preserves `config.toml` and
 is already running, the installer automatically configures private HTTPS via
 `imp up --tailscale` (use `--no-tailscale` for localhost-only, or `--tailscale`
 to install or sign in); run `imp pair` anytime for a mobile pairing QR code.
+
+## CLI commands
+
+### Lifecycle
+
+-   `imp up` — (re)start the full Impromptu stack (`state`, `ui`, `agent`, and
+    `lead`; auto-configures on first run). Supports `--detach`, `--service`,
+    `--tailscale`, and `--pair`.
+-   `imp down` — stop Impromptu cleanly while preserving all data.
+-   `imp status` — show running processes, URLs, version, and health.
+-   `imp upgrade` — update Impromptu and reload cleanly if running.
+
+### Services
+
+For split-host, standalone, or cloud deployments (each also accepts `--service`
+to run as an OS user background service):
+
+-   `imp state` — run the State server, or manage data (`seed`, `backup`,
+    `migrate`, `mirror`, `scope`).
+-   `imp ui` — run the web UI server (embedded `--state <PATH>` or remote
+    `--endpoint <ID=URL>`).
+-   `imp agent` — run an outbound-only agent peer against State servers.
+
+### Configure
+
+-   `imp pair` — pair a phone or browser (prints a scannable terminal QR code by
+    default) and manage paired devices (`--list`, `--revoke <ID>`,
+    `--revoke-all`).
+-   `imp secret` — store, list, or delete API keys and secrets (`set`, `list`,
+    `delete`; reads values from a hidden prompt or `--stdin`).
+-   `imp pkg` — install, remove, and manage packages (including `install`,
+    `uninstall`, `list`, `enable`, `disable`, and `setup`).
+
+### Examples
+
+```sh
+# Start (or restart) in the background
+imp up --detach
+
+# Or run as an OS user service with Tailscale HTTPS and print a pairing QR code
+imp up --service --tailscale --pair
+
+# Check health, run readiness checks, update, or stop (preserves data)
+imp status
+imp status --check
+imp upgrade
+imp down
+
+# Pair a device, store an API key (hidden prompt), and list installed packages
+imp pair
+imp pair --list
+imp secret set ANTHROPIC_API_KEY
+imp pkg list
+```
+
+Global options: `--config <PATH>`, `--json`, `--agent`, and `-v`/`--verbose`.
+Run `imp <command> --help` for all flags and subcommands.

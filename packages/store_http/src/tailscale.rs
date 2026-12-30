@@ -28,10 +28,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -929,14 +930,451 @@ pub fn classify_running_with_serve(
     out
 }
 
+const TAILSCALE_OPERATOR_CMD: &str = "sudo tailscale set --operator=$USER";
+const MAX_TAILSCALE_SOCKET_PATH_BYTES: usize = 1024;
+const MAX_DISCOVERED_TAILSCALE_SOCKETS: usize = 8;
+const MAX_PROC_CMDLINE_BYTES: u64 = 64 * 1024;
+const MAX_ERROR_SCAN_BYTES: usize = 16 * 1024;
+const MAX_PS_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Returns `true` when `tailscale` output indicates a socket or operator permission failure.
+pub fn is_tailscale_permission_error(output: &str) -> bool {
+    let lc = output.to_ascii_lowercase();
+    lc.contains("permission denied")
+        || lc.contains("access denied")
+        || lc.contains("operation not permitted")
+        || lc.contains("operator")
+        || lc.contains("must be run as root")
+        || lc.contains("requires root")
+}
+
+/// Returns `true` when `tailscale` output indicates the local `tailscaled` daemon or socket
+/// could not be reached.
+pub fn is_tailscale_daemon_unreachable(output: &str) -> bool {
+    let lc = output.to_ascii_lowercase();
+    lc.contains("failed to connect to local tailscale")
+        || lc.contains("is tailscale running")
+        || lc.contains("is tailscaled running")
+        || lc.contains("daemon not running")
+        || lc.contains("tailscaled is not running")
+        || lc.contains("tailscale is not running")
+        || lc.contains("connection refused")
+        || lc.contains("no such file or directory")
+        || lc.contains("dial unix")
+        || lc.contains("cannot connect to")
+}
+
+/// Returns `true` when a failed `tailscale status --json` call warrants trying alternate
+/// binaries or discovered `tailscaled` Unix sockets.
+pub fn is_tailscale_socket_retryable(output: &str) -> bool {
+    is_tailscale_daemon_unreachable(output) || is_tailscale_permission_error(output)
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'-'))
+    {
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Formats the actionable remediation for a root-owned `tailscaled` socket or operator
+/// permission error.
+pub fn tailscale_operator_hint(socket: Option<&Path>) -> String {
+    match socket {
+        Some(sock) => {
+            let quoted = shell_quote_path(sock);
+            format!(
+                "Grant your user Tailscale operator access with `{TAILSCALE_OPERATOR_CMD}` \
+                 (for socket {quoted}: `sudo tailscale --socket {quoted} set --operator=$USER`) and retry."
+            )
+        }
+        None => format!(
+            "Grant your user Tailscale operator access with `{TAILSCALE_OPERATOR_CMD}` and retry."
+        ),
+    }
+}
+
+/// Returns the standard macOS and Linux `tailscaled` Unix socket paths in probe order.
+pub fn default_tailscale_socket_paths(xdg_runtime_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = vec![
+        PathBuf::from("/var/run/tailscaled.socket"),
+        PathBuf::from(crate::config::DEFAULT_TAILSCALED_SOCKET),
+        PathBuf::from("/run/tailscale/tailscaled.sock"),
+    ];
+    if let Some(dir) = xdg_runtime_dir.filter(|d| !d.as_os_str().is_empty()) {
+        out.push(dir.join("tailscale/tailscaled.sock"));
+    }
+    out
+}
+
+/// Inputs for bounded, read-only `tailscaled` Unix socket discovery.
+#[derive(Debug, Clone, Default)]
+pub struct TailscaleSocketDiscovery {
+    pub ps_bin: Option<PathBuf>,
+    pub path: Option<OsString>,
+    pub proc_dir: Option<PathBuf>,
+    pub known_sockets: Vec<PathBuf>,
+    pub euid: u32,
+}
+
+impl TailscaleSocketDiscovery {
+    fn from_process() -> Self {
+        let path = std::env::var_os("PATH");
+        let ps_bin = find_executable_in_path(path.as_deref(), "ps");
+        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty());
+        Self {
+            ps_bin,
+            path,
+            proc_dir: cfg!(target_os = "linux").then(|| PathBuf::from("/proc")),
+            known_sockets: default_tailscale_socket_paths(xdg_runtime.as_deref().map(Path::new)),
+            euid: current_euid(),
+        }
+    }
+}
+
+/// Verified `tailscaled` Unix sockets discovered from running processes and known paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscoveredTailscaleSockets {
+    pub sockets: Vec<PathBuf>,
+    pub permission_denied: Option<PathBuf>,
+}
+
+fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn find_executable_in_path(path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path_var?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|cand| is_executable_file(cand))
+}
+
+fn strip_matching_quotes(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    }
+}
+
+fn validate_tailscale_socket_path(raw: &str) -> Option<PathBuf> {
+    let clean = strip_matching_quotes(raw.trim()).trim();
+    if clean.is_empty()
+        || clean.len() > MAX_TAILSCALE_SOCKET_PATH_BYTES
+        || !clean.starts_with('/')
+        || clean.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let path = PathBuf::from(clean);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    Some(path)
+}
+
+fn is_tailscaled_executable(arg0: &str) -> bool {
+    let clean = strip_matching_quotes(arg0.trim());
+    Path::new(clean).file_name().and_then(OsStr::to_str) == Some("tailscaled")
+}
+
+fn parse_tailscaled_socket_from_argv<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+) -> Option<PathBuf> {
+    let mut iter = args.into_iter();
+    if !is_tailscaled_executable(iter.next()?) {
+        return None;
+    }
+    let mut found = None;
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--socket=")
+            .or_else(|| arg.strip_prefix("-socket="))
+        {
+            found = validate_tailscale_socket_path(val);
+        } else if arg == "--socket" || arg == "-socket" {
+            found = iter.next().and_then(validate_tailscale_socket_path);
+        }
+    }
+    found
+}
+
+fn parse_tailscaled_sockets_from_ps_line(line: &str) -> Vec<PathBuf> {
+    let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+    let Some(&first_tok) = tokens.first() else {
+        return Vec::new();
+    };
+    let flag_start = if is_tailscaled_executable(first_tok) {
+        1
+    } else if first_tok.starts_with('/') {
+        let Some(i) = tokens.iter().position(|t| t.starts_with('-')) else {
+            return Vec::new();
+        };
+        if i > 1
+            && tokens[1..i].iter().all(|t| !t.starts_with('/'))
+            && is_tailscaled_executable(&tokens[..i].join(" "))
+        {
+            i
+        } else {
+            return Vec::new();
+        }
+    } else {
+        return Vec::new();
+    };
+
+    let mut found = Vec::new();
+    let mut idx = flag_start;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "--" {
+            break;
+        }
+        let (val, next_idx) = if let Some(v) = tok
+            .strip_prefix("--socket=")
+            .or_else(|| tok.strip_prefix("-socket="))
+        {
+            (v, idx + 1)
+        } else if tok == "--socket" || tok == "-socket" {
+            let Some(&v) = tokens.get(idx + 1) else {
+                found.clear();
+                break;
+            };
+            (v, idx + 2)
+        } else {
+            idx += 1;
+            continue;
+        };
+        found.clear();
+        if let Some(p) = validate_tailscale_socket_path(val) {
+            found.push(p);
+        }
+        // `ps` emits unquoted spaces; also emit the span up to the next flag so
+        // socket paths under directories like `Application Support` are found.
+        let mut end_idx = next_idx;
+        while end_idx < tokens.len() && !tokens[end_idx].starts_with('-') {
+            end_idx += 1;
+        }
+        if end_idx > next_idx {
+            let mut joined = String::from(val);
+            for part in &tokens[next_idx..end_idx] {
+                joined.push(' ');
+                joined.push_str(part);
+            }
+            if let Some(p) = validate_tailscale_socket_path(&joined) {
+                if !found.contains(&p) {
+                    found.push(p);
+                }
+            }
+        }
+        idx = next_idx;
+    }
+    found
+}
+
+#[cfg(unix)]
+fn is_trusted_socket_uid(uid: u32, euid: u32) -> bool {
+    uid == 0 || uid == euid
+}
+
+fn scan_proc_tailscaled_sockets(proc_dir: &Path, euid: u32, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(proc_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !is_trusted_socket_uid(meta.uid(), euid) {
+                continue;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = euid;
+        let Ok(file) = std::fs::File::open(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if file.take(MAX_PROC_CMDLINE_BYTES).read_to_end(&mut buf).is_err() || buf.is_empty() {
+            continue;
+        }
+        let args = buf
+            .strip_suffix(b"\0")
+            .unwrap_or(&buf)
+            .split(|&b| b == 0)
+            .map(|part| std::str::from_utf8(part).unwrap_or(""));
+        if let Some(sock) = parse_tailscaled_socket_from_argv(args) {
+            out.push(sock);
+        }
+    }
+}
+
+enum SocketCheck {
+    Usable,
+    PermissionDenied,
+    Skip,
+}
+
+fn inspect_tailscale_socket(path: &Path, euid: u32) -> SocketCheck {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let sym_meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return SocketCheck::PermissionDenied;
+            }
+            Err(_) => return SocketCheck::Skip,
+        };
+        let meta = if sym_meta.file_type().is_symlink() {
+            if !is_trusted_socket_uid(sym_meta.uid(), euid) {
+                return SocketCheck::Skip;
+            }
+            match std::fs::metadata(path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    return SocketCheck::PermissionDenied;
+                }
+                Err(_) => return SocketCheck::Skip,
+            }
+        } else {
+            sym_meta
+        };
+        if meta.file_type().is_socket() && is_trusted_socket_uid(meta.uid(), euid) {
+            SocketCheck::Usable
+        } else {
+            SocketCheck::Skip
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, euid);
+        SocketCheck::Skip
+    }
+}
+
+/// Discovers deduplicated, trusted `tailscaled` Unix sockets (owned by root or `cfg.euid`)
+/// from running `tailscaled` processes (`ps` and optional Linux `/proc`) and known socket paths.
+pub async fn discover_tailscale_sockets(
+    cfg: &TailscaleSocketDiscovery,
+    ps_timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> DiscoveredTailscaleSockets {
+    let mut raw = Vec::new();
+    if let Some(ref ps_bin) = cfg.ps_bin {
+        if !ps_timeout.is_zero() {
+            let mut cmd = Command::new(ps_bin);
+            scrub_std_child_env(&mut cmd);
+            if let Some(ref path) = cfg.path {
+                cmd.env("PATH", path);
+            } else {
+                cmd.env_remove("PATH");
+            }
+            cmd.args(["-ww", "-eo", "args="]);
+            if let Ok(CommandRunOutcome::Exited { code: 0, stdout, .. }) =
+                run_command_pgid(cmd, ps_timeout, cancel).await
+            {
+                if stdout.len() <= MAX_PROBE_OUTPUT_BYTES {
+                    let text = String::from_utf8_lossy(&stdout);
+                    for line in text.lines() {
+                        raw.extend(parse_tailscaled_sockets_from_ps_line(line));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref proc_dir) = cfg.proc_dir {
+        scan_proc_tailscaled_sockets(proc_dir, cfg.euid, &mut raw);
+    }
+    raw.extend(cfg.known_sockets.iter().cloned());
+
+    let mut result = DiscoveredTailscaleSockets::default();
+    let mut seen_canon: Vec<PathBuf> = Vec::new();
+    for cand in raw {
+        if result.sockets.len() >= MAX_DISCOVERED_TAILSCALE_SOCKETS {
+            break;
+        }
+        if result.sockets.contains(&cand) {
+            continue;
+        }
+        match inspect_tailscale_socket(&cand, cfg.euid) {
+            SocketCheck::Usable => {
+                if let Ok(canon) = std::fs::canonicalize(&cand) {
+                    if seen_canon.contains(&canon) {
+                        continue;
+                    }
+                    seen_canon.push(canon);
+                }
+                result.sockets.push(cand);
+            }
+            SocketCheck::PermissionDenied => {
+                if result.permission_denied.is_none() {
+                    result.permission_denied = Some(cand);
+                }
+            }
+            SocketCheck::Skip => {}
+        }
+    }
+    result
+}
+
 enum ProbeCmdErr {
     NotInstalled,
     TimedOut,
+    PermissionDenied,
+    Unreachable,
     Failed,
+}
+
+fn classify_probe_failure(stdout: &[u8], stderr: &[u8]) -> ProbeCmdErr {
+    let err_slice = &stderr[..stderr.len().min(MAX_ERROR_SCAN_BYTES)];
+    let out_slice = &stdout[..stdout.len().min(MAX_ERROR_SCAN_BYTES)];
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(err_slice),
+        String::from_utf8_lossy(out_slice)
+    );
+    if is_tailscale_permission_error(&combined) {
+        ProbeCmdErr::PermissionDenied
+    } else if is_tailscale_daemon_unreachable(&combined) {
+        ProbeCmdErr::Unreachable
+    } else {
+        ProbeCmdErr::Failed
+    }
 }
 
 async fn run_tailscale_json(
     bin: &Path,
+    socket: Option<&Path>,
     args: &[&str],
     budget: Duration,
     cancel: Option<&CancellationToken>,
@@ -946,9 +1384,19 @@ async fn run_tailscale_json(
     }
     let mut cmd = Command::new(bin);
     scrub_std_child_env(&mut cmd);
+    if let Some(sock) = socket {
+        cmd.arg("--socket").arg(sock);
+    }
     cmd.args(args);
     match run_command_pgid(cmd, budget, cancel).await {
-        Ok(CommandRunOutcome::Exited { code: 0, stdout }) if stdout.len() <= MAX_PROBE_OUTPUT_BYTES => Ok(stdout),
+        Ok(CommandRunOutcome::Exited { code: 0, stdout, .. })
+            if stdout.len() <= MAX_PROBE_OUTPUT_BYTES =>
+        {
+            Ok(stdout)
+        }
+        Ok(CommandRunOutcome::Exited { code, stdout, stderr }) if code != 0 => {
+            Err(classify_probe_failure(&stdout, &stderr))
+        }
         Ok(CommandRunOutcome::TimedOut) => Err(ProbeCmdErr::TimedOut),
         Ok(_) => Err(ProbeCmdErr::Failed),
         Err(e) if e.kind() == ErrorKind::NotFound => Err(ProbeCmdErr::NotInstalled),
@@ -976,11 +1424,39 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn non_running_status_rank(state: &RemoteAccessState) -> u8 {
+fn non_running_status_rank(state: &RemoteAccessState, permission_denied: bool) -> u8 {
     match state {
         RemoteAccessState::NotInstalled => 0,
+        RemoteAccessState::DaemonStopped if permission_denied => 2,
         RemoteAccessState::DaemonStopped => 1,
-        _ => 2,
+        _ => 3,
+    }
+}
+
+fn status_for_probe_err(
+    opts: &RemoteAccessProbeOptions,
+    err: &ProbeCmdErr,
+    socket: Option<&Path>,
+) -> RemoteAccessStatus {
+    match err {
+        ProbeCmdErr::NotInstalled => {
+            make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints())
+        }
+        ProbeCmdErr::TimedOut => make_status(
+            opts,
+            RemoteAccessState::DaemonStopped,
+            daemon_stopped_hint(true),
+        ),
+        ProbeCmdErr::PermissionDenied => make_status(
+            opts,
+            RemoteAccessState::DaemonStopped,
+            vec![tailscale_operator_hint(socket)],
+        ),
+        ProbeCmdErr::Unreachable | ProbeCmdErr::Failed => make_status(
+            opts,
+            RemoteAccessState::DaemonStopped,
+            daemon_stopped_hint(false),
+        ),
     }
 }
 
@@ -1009,18 +1485,45 @@ pub async fn probe_remote_access(
 ) -> RemoteAccessStatus {
     let fallback = cfg!(target_os = "macos").then(|| Path::new(MACOS_TAILSCALE_APP_CLI));
     let candidates = tailscale_probe_candidates(opts.tailscale_bin.as_deref(), fallback);
-    probe_remote_access_with_candidates(opts, &candidates, cancel).await
+    let discovery = TailscaleSocketDiscovery::from_process();
+    probe_remote_access_with_discovery(opts, &candidates, &discovery, cancel).await
 }
 
+#[cfg(test)]
 pub(crate) async fn probe_remote_access_with_candidates(
     opts: &RemoteAccessProbeOptions,
     candidates: &[&Path],
     cancel: Option<&CancellationToken>,
 ) -> RemoteAccessStatus {
+    probe_remote_access_with_discovery(
+        opts,
+        candidates,
+        &TailscaleSocketDiscovery::default(),
+        cancel,
+    )
+    .await
+}
+
+pub(crate) async fn probe_remote_access_with_discovery(
+    opts: &RemoteAccessProbeOptions,
+    candidates: &[&Path],
+    discovery: &TailscaleSocketDiscovery,
+    cancel: Option<&CancellationToken>,
+) -> RemoteAccessStatus {
     let cap = opts.timeout.min(MAX_REMOTE_ACCESS_PROBE_TIMEOUT);
     let deadline = tokio::time::Instant::now() + cap;
     let mut best_early: Option<(u8, RemoteAccessStatus)> = None;
-    let mut selected: Option<(&Path, Vec<u8>, i64)> = None;
+    let mut selected: Option<(&Path, Option<PathBuf>, Vec<u8>, i64)> = None;
+    let mut first_installed: Option<&Path> = None;
+    let mut saw_socket_retryable = false;
+    let record_early = |best: &mut Option<(u8, RemoteAccessStatus)>,
+                        st: RemoteAccessStatus,
+                        perm_denied: bool| {
+        let rank = non_running_status_rank(&st.state, perm_denied);
+        if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+            *best = Some((rank, st));
+        }
+    };
     for (idx, &bin) in candidates.iter().enumerate() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         // Reserve half the remaining budget so a hung primary CLI (e.g. Homebrew tailscale
@@ -1030,66 +1533,124 @@ pub(crate) async fn probe_remote_access_with_candidates(
         } else {
             remaining
         };
-        let early = match run_tailscale_json(bin, &["status", "--json"], budget, cancel).await {
+        match run_tailscale_json(bin, None, &["status", "--json"], budget, cancel).await {
             Ok(b) => {
+                first_installed.get_or_insert(bin);
                 let now_ms = epoch_now_ms();
                 match classify_status_only(opts, &b, now_ms) {
                     StatusCheck::Running(_) => {
-                        selected = Some((bin, b, now_ms));
+                        selected = Some((bin, None, b, now_ms));
                         break;
                     }
-                    StatusCheck::Done(st) => st,
+                    StatusCheck::Done(st) => record_early(&mut best_early, st, false),
                 }
             }
-            Err(ProbeCmdErr::NotInstalled) => {
-                make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints())
+            Err(err) => {
+                if !matches!(err, ProbeCmdErr::NotInstalled) {
+                    first_installed.get_or_insert(bin);
+                }
+                let perm_denied = matches!(err, ProbeCmdErr::PermissionDenied);
+                if perm_denied || matches!(err, ProbeCmdErr::Unreachable) {
+                    saw_socket_retryable = true;
+                }
+                record_early(&mut best_early, status_for_probe_err(opts, &err, None), perm_denied);
             }
-            Err(ProbeCmdErr::TimedOut) => make_status(
-                opts,
-                RemoteAccessState::DaemonStopped,
-                daemon_stopped_hint(true),
-            ),
-            Err(ProbeCmdErr::Failed) => make_status(
-                opts,
-                RemoteAccessState::DaemonStopped,
-                daemon_stopped_hint(false),
-            ),
-        };
-        let rank = non_running_status_rank(&early.state);
-        if best_early.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
-            best_early = Some((rank, early));
         }
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
     }
-    let Some((bin, status_bytes, now_ms)) = selected else {
+
+    if selected.is_none()
+        && saw_socket_retryable
+        && !cancel.is_some_and(CancellationToken::is_cancelled)
+    {
+        if let Some(bin) = first_installed {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !remaining.is_zero() {
+                let ps_budget = (remaining / 2)
+                    .max(Duration::from_millis(1))
+                    .min(remaining)
+                    .min(MAX_PS_DISCOVERY_TIMEOUT);
+                let discovered = discover_tailscale_sockets(discovery, ps_budget, cancel).await;
+                let total = discovered.sockets.len();
+                for (idx, sock) in discovered.sockets.into_iter().enumerate() {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        break;
+                    }
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let budget = if idx + 1 < total && rem > Duration::from_millis(2) {
+                        rem / 2
+                    } else {
+                        rem
+                    };
+                    match run_tailscale_json(
+                        bin,
+                        Some(&sock),
+                        &["status", "--json"],
+                        budget,
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(b) => {
+                            let now_ms = epoch_now_ms();
+                            match classify_status_only(opts, &b, now_ms) {
+                                StatusCheck::Running(_) => {
+                                    selected = Some((bin, Some(sock), b, now_ms));
+                                    break;
+                                }
+                                StatusCheck::Done(st) => record_early(&mut best_early, st, false),
+                            }
+                        }
+                        Err(err) => {
+                            let perm_denied = matches!(err, ProbeCmdErr::PermissionDenied);
+                            record_early(
+                                &mut best_early,
+                                status_for_probe_err(opts, &err, Some(&sock)),
+                                perm_denied,
+                            );
+                        }
+                    }
+                }
+                if selected.is_none() {
+                    if let Some(ref denied) = discovered.permission_denied {
+                        record_early(
+                            &mut best_early,
+                            status_for_probe_err(
+                                opts,
+                                &ProbeCmdErr::PermissionDenied,
+                                Some(denied),
+                            ),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((bin, socket, status_bytes, now_ms)) = selected else {
         return best_early.map(|(_, st)| st).unwrap_or_else(|| {
             make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints())
         });
     };
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let serve_bytes =
-        match run_tailscale_json(bin, &["serve", "status", "--json"], remaining, cancel).await {
-            Ok(b) => b,
-            Err(ProbeCmdErr::NotInstalled) => {
-                return make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints());
-            }
-            Err(ProbeCmdErr::TimedOut) => {
-                return make_status(
-                    opts,
-                    RemoteAccessState::DaemonStopped,
-                    daemon_stopped_hint(true),
-                );
-            }
-            Err(ProbeCmdErr::Failed) => {
-                return make_status(
-                    opts,
-                    RemoteAccessState::DaemonStopped,
-                    daemon_stopped_hint(false),
-                );
-            }
-        };
+    let serve_bytes = match run_tailscale_json(
+        bin,
+        socket.as_deref(),
+        &["serve", "status", "--json"],
+        remaining,
+        cancel,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => return status_for_probe_err(opts, &err, socket.as_deref()),
+    };
     classify_running_with_serve(opts, &status_bytes, &serve_bytes, now_ms)
 }
 
@@ -2260,6 +2821,201 @@ mod tests {
             probe_remote_access_with_candidates(&opts, &[&app_cli, &primary], None).await;
         assert_eq!(running_first.state, RemoteAccessState::Active);
         assert!(!primary_log.exists());
+    }
+
+    #[test]
+    fn tailscaled_socket_parsing_handles_flag_forms_spaces_and_rejects_spoofs() {
+        assert_eq!(
+            parse_tailscaled_socket_from_argv(["/opt/homebrew/bin/tailscaled", "--socket", "/custom/ts.sock"]),
+            Some(PathBuf::from("/custom/ts.sock"))
+        );
+        assert_eq!(
+            parse_tailscaled_socket_from_argv(["tailscaled", "-socket=/custom/a.sock", "--socket=/custom/b.sock"]),
+            Some(PathBuf::from("/custom/b.sock"))
+        );
+        assert_eq!(
+            parse_tailscaled_socket_from_argv(["tailscaled", "-socket", "/custom/c.sock"]),
+            Some(PathBuf::from("/custom/c.sock"))
+        );
+        assert_eq!(
+            parse_tailscaled_socket_from_argv(["tailscaled", "--socket", "", "/custom/ignored.sock"]),
+            None
+        );
+        assert_eq!(
+            parse_tailscaled_socket_from_argv(["grep", "tailscaled", "--socket", "/custom/ts.sock"]),
+            None
+        );
+        assert_eq!(
+            parse_tailscaled_socket_from_argv(["tailscale", "--socket", "/custom/ts.sock", "status"]),
+            None
+        );
+        assert_eq!(
+            parse_tailscaled_socket_from_argv(["tailscaled", "--socket", "relative/ts.sock"]),
+            None
+        );
+        assert_eq!(
+            parse_tailscaled_socket_from_argv(["tailscaled", "--socket", "/tmp/../etc/ts.sock"]),
+            None
+        );
+        assert_eq!(
+            parse_tailscaled_socket_from_argv(["tailscaled", "--", "--socket", "/custom/ts.sock"]),
+            None
+        );
+
+        let spaced = parse_tailscaled_sockets_from_ps_line(
+            "/opt/homebrew/bin/tailscaled --socket /tmp/Library/Application Support/ts/tailscaled.sock --state=/tmp/s",
+        );
+        assert!(spaced.contains(&PathBuf::from(
+            "/tmp/Library/Application Support/ts/tailscaled.sock"
+        )));
+        assert!(parse_tailscaled_sockets_from_ps_line(
+            "grep /usr/sbin/tailscaled --socket /tmp/evil.sock"
+        )
+        .is_empty());
+        assert!(parse_tailscaled_sockets_from_ps_line(
+            "/usr/bin/grep /usr/sbin/tailscaled --socket /tmp/evil.sock"
+        )
+        .is_empty());
+        assert_eq!(
+            parse_tailscaled_sockets_from_ps_line(
+                "/Applications/My App/tailscaled -socket /tmp/app.sock"
+            ),
+            vec![PathBuf::from("/tmp/app.sock")]
+        );
+        let defaults = default_tailscale_socket_paths(Some(Path::new("/run/user/1000")));
+        assert_eq!(
+            defaults,
+            vec![
+                PathBuf::from("/var/run/tailscaled.socket"),
+                PathBuf::from("/var/run/tailscale/tailscaled.sock"),
+                PathBuf::from("/run/tailscale/tailscaled.sock"),
+                PathBuf::from("/run/user/1000/tailscale/tailscaled.sock"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn store_http_probe_discovers_custom_sockets_and_reports_permission_denied() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let write_exe = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // Keep Unix socket paths short to stay under sun_path limits.
+        let sock_dir = tmp.path().join("s d");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let ps_sock = sock_dir.join("ps.sock");
+        let _ps_listener = StdUnixListener::bind(&ps_sock).unwrap();
+        let proc_sock = tmp.path().join("proc.sock");
+        let _proc_listener = StdUnixListener::bind(&proc_sock).unwrap();
+        let known_sock = tmp.path().join("known.sock");
+        let _known_listener = StdUnixListener::bind(&known_sock).unwrap();
+        let sym_sock = tmp.path().join("sym.sock");
+        std::os::unix::fs::symlink(&ps_sock, &sym_sock).unwrap();
+        let not_a_sock = tmp.path().join("regular.sock");
+        std::fs::write(&not_a_sock, b"nope").unwrap();
+        let real_uid = std::fs::metadata(&ps_sock).unwrap().uid();
+
+        let bin_dir = tmp.path().join("bin");
+        let ps_bin = bin_dir.join("ps");
+        write_exe(
+            &ps_bin,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' '/opt/homebrew/bin/tailscaled --tun=userspace-networking --socket {} --state=/tmp/st'\nprintf '%s\\n' 'tailscaled --socket {}'\n",
+                ps_sock.display(),
+                not_a_sock.display(),
+            ),
+        );
+
+        let proc_dir = tmp.path().join("proc");
+        let pid_dir = proc_dir.join("4242");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        let cmdline = format!("/usr/sbin/tailscaled\0-socket\0{}\0", proc_sock.display());
+        std::fs::write(pid_dir.join("cmdline"), cmdline.as_bytes()).unwrap();
+
+        let discovery = TailscaleSocketDiscovery {
+            ps_bin: Some(ps_bin.clone()),
+            path: Some(bin_dir.clone().into_os_string()),
+            proc_dir: Some(proc_dir.clone()),
+            known_sockets: vec![sym_sock, known_sock.clone()],
+            euid: real_uid,
+        };
+        let found = discover_tailscale_sockets(&discovery, Duration::from_secs(1), None).await;
+        assert_eq!(found.sockets, vec![ps_sock.clone(), proc_sock, known_sock]);
+
+        if real_uid != 0 {
+            let untrusted = TailscaleSocketDiscovery {
+                euid: real_uid.saturating_add(1),
+                ..discovery.clone()
+            };
+            let rejected =
+                discover_tailscale_sockets(&untrusted, Duration::from_secs(1), None).await;
+            assert!(rejected.sockets.is_empty(), "must reject sockets owned by another non-root UID");
+        }
+
+        let ts_log = tmp.path().join("ts.log");
+        let ts_bin = bin_dir.join("tailscale");
+        write_exe(
+            &ts_bin,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 if [ \"$1\" = \"--socket\" ] && [ \"$2\" = '{sock}' ]; then\n\
+                   shift 2\n\
+                   case \"$1\" in\n\
+                     status) printf '%s\\n' '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"node.tail9.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"tail9.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"node.tail9.ts.net\"]}}' ;;\n\
+                     serve) printf '%s\\n' '{{\"TCP\":{{\"443\":{{\"HTTPS\":true}}}},\"Web\":{{\"node.tail9.ts.net:443\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"http://127.0.0.1:7710\"}}}}}}}}}}' ;;\n\
+                   esac\n\
+                   exit 0\n\
+                 fi\n\
+                 echo 'failed to connect to local Tailscale service; is Tailscale running?' >&2\n\
+                 exit 1\n",
+                log = ts_log.display(),
+                sock = ps_sock.display(),
+            ),
+        );
+
+        let opts = RemoteAccessProbeOptions {
+            tailscale_bin: None,
+            listen_port: 7710,
+            base_path: String::new(),
+            public_url: Some("https://node.tail9.ts.net".into()),
+            device_auth: true,
+            auth_configured: true,
+            trusted_proxies_configured: true,
+            allow_funnel: false,
+            funnel_allow_paths: Vec::new(),
+            timeout: MAX_REMOTE_ACCESS_PROBE_TIMEOUT,
+        };
+        let res =
+            probe_remote_access_with_discovery(&opts, &[&ts_bin], &discovery, None).await;
+        assert_eq!(res.state, RemoteAccessState::Active);
+        assert_eq!(res.https_url.as_deref(), Some("https://node.tail9.ts.net"));
+        assert_eq!(
+            std::fs::read_to_string(&ts_log).unwrap(),
+            format!(
+                "status --json\n--socket {s} status --json\n--socket {s} serve status --json\n",
+                s = ps_sock.display()
+            )
+        );
+
+        let denied_bin = bin_dir.join("tailscale_denied");
+        write_exe(
+            &denied_bin,
+            "#!/bin/sh\necho 'dial unix /var/run/tailscaled.socket: connect: permission denied' >&2\nexit 1\n",
+        );
+        let denied = probe_remote_access_with_candidates(&opts, &[&denied_bin], None).await;
+        assert_eq!(denied.state, RemoteAccessState::DaemonStopped);
+        assert!(
+            denied.hints.iter().any(|h| h.contains("sudo tailscale set --operator=$USER")),
+            "expected operator hint, got: {:?}",
+            denied.hints
+        );
     }
 
     fn make_mode_a_test_state(backend: std::sync::Arc<impromptu_store::MemoryBackend>) -> AppState {

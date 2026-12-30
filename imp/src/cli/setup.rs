@@ -8,6 +8,7 @@ pub use crate::cli::setup_tailscale::{
     setup_tailscale_status,
     TailscaleOffReport, TailscaleOpts, TailscaleReport, TailscaleStatusReport,
     DEFAULT_CERT_READY_RETRY_DELAY, DEFAULT_CERT_READY_TIMEOUT, DEFAULT_HTTPS_PORT,
+    DEFAULT_TAILSCALE_START_RETRY_DELAY, DEFAULT_TAILSCALE_START_TIMEOUT,
 };
 
 use crate::cli::setup_tailscale::run_tailscale_subcommand;
@@ -20,7 +21,7 @@ use impromptu_store::{is_memory_target, is_remote_store_target, redact_store_uri
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -238,6 +239,16 @@ pub struct SetupEnv {
     pub has_env_ui_token: bool,
     /// Path checked on macOS to detect `Tailscale.app` when `tailscale` is absent from `PATH`.
     pub macos_tailscale_app: PathBuf,
+    /// Known `tailscaled` Unix socket paths probed when the default socket is unreachable.
+    pub tailscale_known_sockets: Vec<PathBuf>,
+    /// Optional Linux `/proc` root scanned for running `tailscaled --socket` flags.
+    pub tailscale_proc_dir: Option<PathBuf>,
+    /// Bounded timeout waiting for an auto-started Tailscale daemon to respond (defaults to 15 s).
+    pub tailscale_start_timeout: Duration,
+    /// Retry delay between Tailscale daemon readiness polls (defaults to 250 ms).
+    pub tailscale_start_retry_delay: Duration,
+    /// True when stdin is an interactive TTY (gates interactive `sudo` and browser launch).
+    pub stdin_is_tty: bool,
     /// Optional override URL for the HTTPS `/.well-known/impromptu` cert-readiness probe (tests).
     pub https_probe_url_override: Option<String>,
     /// Bounded timeout for the HTTPS cert-readiness probe (defaults to 30 s).
@@ -251,6 +262,15 @@ fn resolve_macos_tailscale_app(raw: Option<&std::ffi::OsStr>) -> PathBuf {
         .map_or_else(|| PathBuf::from("/Applications/Tailscale.app"), PathBuf::from)
 }
 
+fn env_duration_ms(key: &str, min_ms: u64, max_ms: u64, default: Duration) -> Duration {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms >= min_ms)
+        .map(|ms| Duration::from_millis(ms.min(max_ms)))
+        .unwrap_or(default)
+}
+
 impl SetupEnv {
     pub fn from_process() -> Result<Self, String> {
         let non_empty_path = |key: &str| {
@@ -261,23 +281,43 @@ impl SetupEnv {
         let cwd = std::env::current_dir()
             .map_err(|e| format!("failed to determine current directory: {e}"))?;
         let platform = ServicePlatform::detect()?;
-        let euid = detect_euid(platform)?;
+        let euid = detect_euid();
         let user = std::env::var("USER")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let https_probe_timeout = std::env::var("IMP_TAILSCALE_CERT_TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&ms| ms >= 10)
-            .map(|ms| Duration::from_millis(ms.min(300_000)))
-            .unwrap_or(DEFAULT_CERT_READY_TIMEOUT);
-        let https_probe_retry_delay = std::env::var("IMP_TAILSCALE_CERT_RETRY_MS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&ms| ms >= 5)
-            .map(|ms| Duration::from_millis(ms.min(30_000)))
-            .unwrap_or(DEFAULT_CERT_READY_RETRY_DELAY);
+        let https_probe_timeout =
+            env_duration_ms("IMP_TAILSCALE_CERT_TIMEOUT_MS", 10, 300_000, DEFAULT_CERT_READY_TIMEOUT);
+        let https_probe_retry_delay = env_duration_ms(
+            "IMP_TAILSCALE_CERT_RETRY_MS",
+            5,
+            30_000,
+            DEFAULT_CERT_READY_RETRY_DELAY,
+        );
+        let tailscale_start_timeout = env_duration_ms(
+            "IMP_TAILSCALE_START_TIMEOUT_MS",
+            10,
+            300_000,
+            DEFAULT_TAILSCALE_START_TIMEOUT,
+        );
+        let tailscale_start_retry_delay = env_duration_ms(
+            "IMP_TAILSCALE_START_RETRY_MS",
+            5,
+            30_000,
+            DEFAULT_TAILSCALE_START_RETRY_DELAY,
+        );
+        let tailscale_known_sockets = match std::env::var_os("IMP_TAILSCALE_SOCKETS") {
+            Some(raw) => std::env::split_paths(&raw)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect(),
+            None => impromptu_store_http::default_tailscale_socket_paths(
+                non_empty_path("XDG_RUNTIME_DIR").as_deref(),
+            ),
+        };
+        let tailscale_proc_dir = match std::env::var_os("IMP_TAILSCALE_PROC_DIR") {
+            Some(raw) => (!raw.is_empty()).then(|| PathBuf::from(raw)),
+            None => (platform == ServicePlatform::Linux).then(|| PathBuf::from("/proc")),
+        };
         let https_probe_url_override = std::env::var("IMP_TAILSCALE_HTTPS_PROBE_URL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -295,6 +335,11 @@ impl SetupEnv {
             macos_tailscale_app: resolve_macos_tailscale_app(
                 std::env::var_os("IMP_TAILSCALE_APP").as_deref(),
             ),
+            tailscale_known_sockets,
+            tailscale_proc_dir,
+            tailscale_start_timeout,
+            tailscale_start_retry_delay,
+            stdin_is_tty: std::io::stdin().is_terminal(),
             https_probe_url_override,
             https_probe_timeout,
             https_probe_retry_delay,
@@ -517,22 +562,15 @@ pub(crate) struct ExistingConfigHints {
     pub ui_auth_dir: Option<String>,
 }
 
-fn detect_euid(platform: ServicePlatform) -> Result<u32, String> {
-    if platform != ServicePlatform::MacOs {
-        return Ok(0);
+fn detect_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().as_raw()
     }
-    let id_bin = if Path::new("/usr/bin/id").is_file() { "/usr/bin/id" } else { "id" };
-    let out = Command::new(id_bin)
-        .arg("-u")
-        .output()
-        .map_err(|e| format!("failed to run `{id_bin} -u` to resolve launchd domain: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("`{id_bin} -u` failed with status {}", out.status));
+    #[cfg(not(unix))]
+    {
+        0
     }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u32>()
-        .map_err(|e| format!("failed to parse effective UID from `{id_bin} -u`: {e}"))
 }
 
 fn validate_port(port: u16) -> Result<u16, String> {
