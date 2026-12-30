@@ -3408,9 +3408,23 @@
     .tp-lane-actions { justify-content: center; gap: 0; padding-inline: 0; }
     .tp-items-card > .tp-card-head { flex-direction: column; align-items: stretch; gap: 0; padding: var(--imp-space-2) 0 0; }
     .tp-items-tabs {
-      display: flex; inline-size: 100%; gap: 0; padding: 0; border: 0; border-radius: 0; background: transparent;
+      --_fade-s: 90deg; --_fade-e: 270deg;
+      display: flex; box-sizing: border-box; inline-size: 100%; gap: 0;
+      padding-block: 0; padding-inline: var(--imp-space-1) var(--imp-space-3);
+      scroll-padding-inline: var(--imp-space-5);
+      border: 0; border-radius: 0; background: transparent;
       overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; overscroll-behavior-y: auto;
       -webkit-overflow-scrolling: touch; touch-action: pan-x pan-y; scrollbar-width: none;
+    }
+    .tp-items-tabs:dir(rtl) { --_fade-s: 270deg; --_fade-e: 90deg; }
+    .tp-items-tabs[data-fade-start]:not([data-fade-end]) {
+      mask-image: linear-gradient(var(--_fade-s), transparent, CanvasText var(--imp-space-6));
+    }
+    .tp-items-tabs[data-fade-end]:not([data-fade-start]) {
+      mask-image: linear-gradient(var(--_fade-e), transparent, CanvasText var(--imp-space-6));
+    }
+    .tp-items-tabs[data-fade-start][data-fade-end] {
+      mask-image: linear-gradient(var(--_fade-s), transparent, CanvasText var(--imp-space-6), CanvasText calc(100% - var(--imp-space-6)), transparent);
     }
     .tp-items-tabs::-webkit-scrollbar { display: none; }
     .tp-items-tabs > .tp-seg-btn { flex: 1 0 auto; padding-inline: var(--imp-space-1); border: 0; border-radius: 0; font-size: var(--imp-fs-2xs); }

@@ -2471,6 +2471,23 @@ export function formatPipelineItemSearchLabel(it: PipelineItemRow, inBatch = fal
   return describePipelineItemBadge(it, { activeTab: 'all', inBatch }).label;
 }
 
+/** Updates `data-fade-start` / `data-fade-end` scroll-cue attributes on the horizontal Pipeline tab strip. */
+export function syncPipelineTabsFade(
+  el: Pick<HTMLElement, 'clientWidth' | 'scrollWidth' | 'scrollLeft' | 'removeAttribute' | 'toggleAttribute'>,
+): void {
+  const cw = el.clientWidth ?? 0;
+  const sw = el.scrollWidth ?? 0;
+  if (cw <= 0 || sw <= cw + 1) {
+    el.removeAttribute('data-fade-start');
+    el.removeAttribute('data-fade-end');
+    return;
+  }
+  const start = Math.abs(el.scrollLeft ?? 0);
+  const end = sw - cw - start;
+  el.toggleAttribute('data-fade-start', start > 1);
+  el.toggleAttribute('data-fade-end', end > 1);
+}
+
 /** Projects Pipeline Items tabs, reconciled chevron counts, sub-state breakdown/truncation note, and sorted rows. */
 export function projectPipelineItems(
   d: TasksPipelineData,
@@ -3135,6 +3152,14 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       if (e.defaultPrevented && ae && ae !== e.target && itemsTabs.contains(ae)) ae.click();
     }, lo);
   }, { capture: true, once: true, signal: sig });
+  const syncItemsTabsFade = (): void => { syncPipelineTabsFade(itemsTabs); };
+  itemsTabs.addEventListener('scroll', syncItemsTabsFade, { passive: true, signal: sig });
+  const TabsRo = doc.defaultView?.ResizeObserver;
+  if (typeof TabsRo === 'function' && !sig.aborted) {
+    const tabsRo = new TabsRo(syncItemsTabsFade);
+    tabsRo.observe(itemsTabs);
+    sig.addEventListener('abort', () => tabsRo.disconnect(), { once: true });
+  }
   itemsHead.append(itemsTitleWrap, itemsTabs);
   const itemsList = mkGroup('tp-items-list', 'group', 'Pipeline items');
   const itemsEmpty = mkEl(doc, 'div', 'tp-items-empty');
@@ -3235,7 +3260,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
   doc.defaultView?.addEventListener('resize', () => {
     if (!active) return;
     const next = opts.isMobile();
-    if (next === mobile) return;
+    if (next === mobile) { syncItemsTabsFade(); return; }
     mobile = next;
     render();
   }, lo);
@@ -4349,6 +4374,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
         activeTabEl.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
       }
     }
+    syncItemsTabsFade();
 
     const bucketRows = itemsProj.rows;
     const shown = bucketRows.slice(0, itemsLimit);

@@ -1644,4 +1644,56 @@ describe('tasks pipeline routing, omnibox, and pure projection', () => {
     assert.equal(wkNull.fullVal, '0/\u2014 \u00b7 \u2014 reviewers');
     assert.match(wkNull.detail, /live reviewer telemetry unavailable \(\u2014\); 3 tasks in review/);
   });
+
+  it('task-7684: syncPipelineTabsFade toggles LTR/RTL edge-fade cues and tasks.css adds flush end-padding + mask-image', () => {
+    const attrs = new Set<string>();
+    const fake = {
+      clientWidth: 360,
+      scrollWidth: 420,
+      scrollLeft: 0,
+      removeAttribute: (k: string) => { attrs.delete(k); },
+      toggleAttribute: (k: string, force?: boolean) => {
+        const next = force ?? !attrs.has(k);
+        if (next) attrs.add(k); else attrs.delete(k);
+        return next;
+      },
+    };
+    const state = () => [attrs.has('data-fade-start'), attrs.has('data-fade-end')];
+
+    pipeMod.syncPipelineTabsFade(fake);
+    assert.deepEqual(state(), [false, true], 'start of overflowing strip fades end only');
+
+    fake.scrollLeft = 24;
+    pipeMod.syncPipelineTabsFade(fake);
+    assert.deepEqual(state(), [true, true], 'mid-scroll fades both edges');
+
+    fake.scrollLeft = 60;
+    pipeMod.syncPipelineTabsFade(fake);
+    assert.deepEqual(state(), [true, false], 'end of strip clears end fade');
+
+    // RTL negative scrollLeft behaves symmetrically.
+    fake.scrollLeft = -60;
+    pipeMod.syncPipelineTabsFade(fake);
+    assert.deepEqual(state(), [true, false], 'RTL end clears end fade');
+
+    // Non-overflowing and hidden (0-width) strips clear both fades.
+    fake.scrollWidth = 361;
+    fake.scrollLeft = 0;
+    pipeMod.syncPipelineTabsFade(fake);
+    assert.deepEqual(state(), [false, false], 'within 1px tolerance clears both fades');
+
+    fake.clientWidth = 0;
+    fake.scrollWidth = 420;
+    attrs.add('data-fade-end');
+    pipeMod.syncPipelineTabsFade(fake);
+    assert.deepEqual(state(), [false, false], 'zero clientWidth clears both fades');
+
+    const tasksCss = readFileSync(resolve(TASKS_UI, 'tasks.css'), 'utf8');
+    assert.match(
+      tasksCss,
+      /\.tp-items-tabs\s*\{[^}]*box-sizing:\s*border-box;[^}]*padding-inline:\s*var\(--imp-space-1\)\s+var\(--imp-space-3\);[^}]*scroll-padding-inline:\s*var\(--imp-space-5\);/s,
+    );
+    assert.match(tasksCss, /\.tp-items-tabs:dir\(rtl\)\s*\{\s*--_fade-s:\s*270deg;\s*--_fade-e:\s*90deg;\s*\}/);
+    assert.match(tasksCss, /\.tp-items-tabs\[data-fade-end\]:not\(\[data-fade-start\]\)\s*\{[^}]*mask-image:\s*linear-gradient\(/s);
+  });
 });

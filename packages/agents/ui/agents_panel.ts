@@ -298,6 +298,36 @@ const wakeText = (a: number | string, m: number | string, cd: string | null): st
 const plural = (n: number, w: string): string => `${n} ${w}${n === 1 ? '' : 's'}`;
 const sessTitle = (s: AgentSessionRecord): string => s.title || s.agent_id || s.session_id;
 const sessRunning = (s: AgentSessionRecord): boolean => s.status === 'running' || s.status === 'waiting_interaction';
+function sessRtReady(s: AgentSessionRecord): boolean {
+  return s.status !== 'closed' && s.status !== 'failed' && s.status !== 'disconnected';
+}
+interface UnlistedSessionRuntime {
+  readonly id: string;
+  readonly ready: boolean;
+  readonly agents: readonly string[];
+}
+function collectUnlistedSessionRuntimes(
+  catalog: readonly RuntimeCatalogItem[],
+  sessions: readonly AgentSessionRecord[],
+): UnlistedSessionRuntime[] {
+  const known = new Set<string>();
+  for (const rt of catalog) {
+    if (rt.runtime_id) known.add(rt.runtime_id.trim());
+    if (rt.plugin_id) known.add(rt.plugin_id.trim());
+  }
+  const byId = new Map<string, { ready: boolean; agents: Set<string> }>();
+  for (const s of sessions) {
+    if (s.status === 'closed') continue;
+    const aid = (s.agent_id ?? '').trim();
+    const rid = (s.runtime_id ?? '').trim() || aid;
+    if (!rid || known.has(rid)) continue;
+    let ent = byId.get(rid);
+    if (!ent) { ent = { ready: false, agents: new Set() }; byId.set(rid, ent); }
+    if (sessRtReady(s)) ent.ready = true;
+    if (aid && aid !== rid && ent.agents.size < 3) ent.agents.add(aid);
+  }
+  return [...byId.entries()].map(([id, v]) => ({ id, ready: v.ready, agents: [...v.agents] }));
+}
 const isLive = (s?: SetupAuthSession): s is SetupAuthSession & { readonly state: 'running' | 'awaiting_user' } =>
   s?.state === 'running' || s?.state === 'awaiting_user';
 const sessSig = (s: SetupAuthSession): string =>
@@ -1092,7 +1122,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
     return drawer;
   };
 
-  const renderPicker = (): HTMLElement => {
+  const renderPicker = (unlistedRts: readonly UnlistedSessionRuntime[]): HTMLElement => {
     const act = activeRt() ?? null;
     const card = box(
       'section', 'ag-card', { 'aria-label': 'Runtime and model launcher', 'data-testid': 'agents-runtime-card', 'data-imp-sticky-section': '1' },
@@ -1107,6 +1137,24 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
       ),
     );
     if (!runtimes.length) {
+      if (unlistedRts.length) {
+        const readyCnt = unlistedRts.filter((r) => r.ready).length;
+        const labels = unlistedRts.map((r) => {
+          const base = r.agents.length ? `${r.id} (${r.agents.join(', ')})` : r.id;
+          return readyCnt > 0 && !r.ready ? `${base} \u2014 unavailable` : base;
+        }).join(', ');
+        const noun = unlistedRts.length === 1 ? 'runtime' : 'runtimes';
+        const copy = readyCnt === unlistedRts.length
+          ? `Active ${noun} running: ${labels}. Configure or add providers in Settings \u2192 Providers.`
+          : readyCnt > 0
+            ? `Session ${noun}: ${labels}. Configure or add providers in Settings \u2192 Providers.`
+            : `Session ${noun} disconnected or failed: ${labels}. Configure providers in Settings \u2192 Providers.`;
+        card.append(
+          el('p', 'ag-empty-copy', copy, { 'data-testid': 'agents-active-runtime-note' }),
+          setupLink('Manage providers', 'open-provider-setup'),
+        );
+        return card;
+      }
       card.append(el('p', 'ag-empty-copy', 'No agent runtime plugins enabled yet. Configure providers in Settings \u2192 Providers.'), setupLink('Set up providers', 'open-provider-setup'));
       return card;
     }
@@ -1367,7 +1415,10 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
     }
     const now = clock(), n = notice, pend = interactions.length, loading = loadCount > 0;
     const activeCnt = sessions.filter((s) => s.status !== 'closed').length;
-    const parts = [`${runtimes.filter(rtReady).length}/${runtimes.length} runtimes ready`, `${activeCnt} active ${activeCnt === 1 ? 'session' : 'sessions'}`];
+    const unlistedRts = collectUnlistedSessionRuntimes(runtimes, sessions);
+    const readyRtCnt = runtimes.filter(rtReady).length + unlistedRts.filter((r) => r.ready).length;
+    const totalRtCnt = runtimes.length + unlistedRts.length;
+    const parts = [`${readyRtCnt}/${totalRtCnt} ${totalRtCnt === 1 ? 'runtime' : 'runtimes'} ready`, `${activeCnt} active ${activeCnt === 1 ? 'session' : 'sessions'}`];
     if (pend) parts.push(`${pend} awaiting approval`);
     const qOv = quota && opt.size ? { ...quota, quota_wakes: (quota.quota_wakes ?? []).filter((w) => !opt.has(`w:${w.session_id}`)) } : quota;
     const pills = mergeQuotaPills(qOv, now);
@@ -1391,7 +1442,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
         'section', 'ag-quota-strip', { 'aria-label': 'Unified quota buckets', 'data-testid': 'agents-quota-strip' },
         ...(pills.length ? pills.map(renderQuotaPill) : [div('ag-quota-empty', el('span', 'ag-quota-label', 'Quota'), muted('No active quota buckets yet — usage appears by effective_bucket_key.'))]),
       ),
-      renderPicker(),
+      renderPicker(unlistedRts),
       div(
         'ag-workspace',
         box(

@@ -8025,4 +8025,17 @@ describe('Vendor-neutral ProviderQuotaReport v1 (task-7624)', () => {
     const claudeFresh = findAll(panel, 'provider-freshness').find((e) => e.dataset['providerId'] === 'claude');
     assert.equal(claudeFresh?.textContent, cardsLater[1]!.freshnessText);
   });
+
+  it('task-7684: quota.css clears desktop floating omnibox and prevents orphan wrapping of provider bucket values', () => {
+    const quotaCss = readFileSync(join(UI_DIR, 'quota.css'), 'utf8');
+    assert.match(
+      quotaCss,
+      /@media\s*\(width\s*>\s*768px\)\s*\{\s*:scope\[data-in-shell='true'\]:not\(\[data-omnibox-docked\] \*\)\s*\{[^}]*padding-block-end:\s*calc\(var\(--imp-space-8\)\s*\+\s*max\(var\(--imp-reserve-bottom,\s*0px\),\s*var\(--imp-space-16\)\)\);[^}]*scroll-padding-block-end:\s*calc\(var\(--imp-space-6\)\s*\+\s*max\(var\(--imp-reserve-bottom,\s*0px\),\s*var\(--imp-space-16\)\)\);/s,
+    );
+    assert.match(quotaCss, /\[data-part='provider-bucket-top'\]\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+    assert.match(quotaCss, /\[data-part='provider-bucket-lead'\]\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-inline-size:\s*0;/s);
+    assert.match(quotaCss, /\[data-part='provider-bucket-label'\]\s*\{[^}]*min-inline-size:\s*0;/s);
+    assert.match(quotaCss, /\[data-part='provider-bucket-values'\]\s*\{[^}]*flex-shrink:\s*0;[^}]*max-inline-size:\s*65%;/s);
+    assert.match(quotaCss, /\[data-part='provider-bucket-value'\]\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/s);
+  });
 });

@@ -2056,6 +2056,86 @@ describe('packages/agents/ui behavioral model & transport', () => {
         assert.equal(rReg.children.length, 0, 'explicit unmount cleans root');
         ac2.abort();
       }
+
+      // 7. task-7684: Active unlisted ACP/standing runtime sessions (e.g. lead-agy) count toward
+      //    the ready-runtimes header and suppress the misleading "No agent runtime plugins enabled yet." copy.
+      {
+        const renderCase = async (
+          rts: ReadonlyArray<ReturnType<typeof mkRt>>,
+          sess: ReadonlyArray<Record<string, unknown>>,
+        ) => {
+          const doc = new FakeDoc();
+          const root = doc.createElement('div');
+          doc.body.appendChild(root);
+          const m = mkCtx();
+          mountAgentsView(root as unknown as HTMLElement, m.ctx as unknown as Parameters<typeof mountAgentsView>[1], {
+            offlineCache: null,
+            transport: {
+              fetchRuntimes: async () => ({ ok: true, runtimes: rts }),
+              fetchPluginsSetup: async () => ({ ok: true, plugins: [] }),
+              fetchSessions: async () => ({ ok: true, sessions: sess, pending_interactions: [] }),
+              fetchSession: async (id: string) => ({
+                ok: true,
+                session: sess.find((s) => s['session_id'] === id) ?? sess[0],
+                file_checkpoints: [],
+                pending_interactions: [],
+                quota_wakes: [],
+              }),
+              fetchTape: async () => [],
+              fetchQuota: async () => mkQuota('agy:provider:quota'),
+            } as unknown as NonNullable<NonNullable<Parameters<typeof mountAgentsView>[2]>['transport']>,
+          });
+          await flush();
+          const headerText = root.querySelector('header')?.allText() ?? '';
+          const card = root.querySelector('[data-testid="agents-runtime-card"]');
+          const cardText = card?.allText() ?? '';
+          const noteText = root.querySelector('[data-testid="agents-active-runtime-note"]')?.allText() ?? null;
+          const setupText = root.querySelector('[data-testid="open-provider-setup"]')?.allText() ?? null;
+          const hasToggle = Boolean(root.querySelector('[data-testid="runtime-enable-toggle"]'));
+          m.ac.abort();
+          return { headerText, cardText, noteText, setupText, hasToggle };
+        };
+
+        const leadAgy = { ...mkSess('asess-1', 'acp', ''), agent_id: 'lead-agy', status: 'waiting_interaction' };
+        const c1 = await renderCase([], [leadAgy]);
+        assert.ok(c1.headerText.includes('1/1 runtime ready · 1 active session'), c1.headerText);
+        assert.equal(c1.cardText.includes('No agent runtime plugins enabled yet.'), false, c1.cardText);
+        assert.equal(c1.noteText, 'Active runtime running: acp (lead-agy). Configure or add providers in Settings \u2192 Providers.');
+        assert.equal(c1.setupText, 'Manage providers');
+        assert.equal(c1.hasToggle, false, 'unlisted session runtime must not render a synthetic plugin toggle');
+
+        // Two active sessions sharing the same runtime_id deduplicate to 1/1.
+        const workerAgy = { ...mkSess('asess-2', 'acp', ''), agent_id: 'worker-agy', status: 'running' };
+        const c2 = await renderCase([], [leadAgy, workerAgy]);
+        assert.ok(c2.headerText.includes('1/1 runtime ready · 2 active sessions'), c2.headerText);
+        assert.ok(c2.noteText?.includes('acp (lead-agy, worker-agy)'), String(c2.noteText));
+
+        // Catalog-present runtime is not double-counted; distinct unlisted runtime adds cleanly.
+        const claudeSess = { ...mkSess('asess-3', 'claude', ''), agent_id: 'claude', status: 'ready' };
+        const c3 = await renderCase([mkRt('claude', 'Claude')], [claudeSess, leadAgy]);
+        assert.ok(c3.headerText.includes('2/2 runtimes ready · 2 active sessions'), c3.headerText);
+        assert.equal(c3.noteText, null);
+
+        // Failed/disconnected non-closed session counts as 0/1 ready (not falsely ready).
+        const failedAgy = { ...leadAgy, status: 'failed' };
+        const c4 = await renderCase([], [failedAgy]);
+        assert.ok(c4.headerText.includes('0/1 runtime ready · 1 active session'), c4.headerText);
+        assert.equal(c4.cardText.includes('No agent runtime plugins enabled yet.'), false, c4.cardText);
+        assert.ok(c4.noteText?.includes('disconnected or failed: acp (lead-agy)'), String(c4.noteText));
+
+        // Mixed ready + disconnected unlisted runtimes label the unavailable one clearly.
+        const discCodex = { ...mkSess('asess-4', 'codex', ''), agent_id: 'codex', status: 'disconnected' };
+        const c5 = await renderCase([], [leadAgy, discCodex]);
+        assert.ok(c5.headerText.includes('1/2 runtimes ready · 2 active sessions'), c5.headerText);
+        assert.ok(c5.noteText?.includes('codex \u2014 unavailable'), String(c5.noteText));
+
+        // Closed-only session keeps 0/0 and the original empty-state copy.
+        const closedAgy = { ...leadAgy, status: 'closed' };
+        const c6 = await renderCase([], [closedAgy]);
+        assert.ok(c6.headerText.includes('0/0 runtimes ready · 0 active sessions'), c6.headerText);
+        assert.ok(c6.cardText.includes('No agent runtime plugins enabled yet.'), c6.cardText);
+        assert.equal(c6.setupText, 'Set up providers');
+      }
     } finally {
       for (const a of aborts) if (!a.signal.aborted) a.abort();
       if (prevGlobalCache === undefined) delete (globalThis as Record<symbol, unknown>)[CACHE_SYM];

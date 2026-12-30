@@ -445,6 +445,75 @@ export function isUserChatTask(n: StoreRawNode): boolean {
   return creator.startsWith('human:') && Boolean(originThread || threadId || isExplicitChat || ch);
 }
 
+function isInternalPermissionActor(raw: string): boolean {
+  const s = raw.trim().toLowerCase();
+  if (!s) return false;
+  if (s === 'system' || s.startsWith('system:')) return true;
+  const bare = s.startsWith('agent:') ? s.slice(6) : s;
+  return bare === 'system' || bare.startsWith('system:')
+    || bare === 'flywheel' || bare.startsWith('flywheel-') || bare.startsWith('flywheel:')
+    || bare === 'fw' || bare.startsWith('fw-')
+    || bare === 'lead-flywheel' || bare.startsWith('lead-flywheel-')
+    || bare === 'cos' || bare.startsWith('cos-') || bare.startsWith('cos:')
+    || bare === 'lead-cos' || bare.startsWith('lead-cos-');
+}
+
+function isStandingLeadActor(raw: string): boolean {
+  const s = raw.trim().toLowerCase();
+  if (!s || isInternalPermissionActor(s)) return false;
+  const bare = s.startsWith('agent:') ? s.slice(6) : (s.includes(':') ? '' : s);
+  return bare === 'lead' || bare.startsWith('lead-');
+}
+
+/** True for genuine tool-access / agent-permission inbox prompts eligible under `chat_tasks`. */
+function isChatPermissionInbox(n: StoreRawNode, kind: string, hasTaskId: boolean): boolean {
+  const b = n.body;
+  const m = isRec(b['metadata']) ? b['metadata'] : null;
+  const ik = (
+    strOf(b['inbox_kind']).trim()
+    || n.tags.find((t) => t.startsWith('inbox_kind:'))?.slice(11).trim()
+    || strOf(b['kind']).trim()
+    || ''
+  ).toLowerCase();
+  const bk = strOf(b['blocked_kind']).trim().toLowerCase();
+  const isPerm = (kind === 'decision' && ik === 'decision_request' && bk === 'tool_access_request')
+    || (kind === 'approval' && (ik === 'tool_access_request' || ik === 'agent_permission'));
+  if (!isPerm) return false;
+  if (b['synthetic'] === true || b['automated'] === true || b['external'] === true) return false;
+  if (isFlywheelTask(n) || isCosTask(n)) return false;
+  for (const rawSrc of [b['source'], b['source_plugin'], m?.['source']]) {
+    const s = strOf(rawSrc).trim().toLowerCase();
+    if (s && s !== 'inbox' && !CHAT_NATIVE_SOURCES.has(s)) return false;
+  }
+  for (const rawOrigin of [b['origin'], m?.['origin']]) {
+    const origin = strOf(rawOrigin).trim().toLowerCase();
+    // InboxBroker stamps `origin: "agent:<runtime_id>"` (e.g. `agent:acp`) on live session prompts.
+    if (origin && !CHAT_NATIVE_SOURCES.has(origin) && (!origin.startsWith('agent:') || origin.length <= 6 || isInternalPermissionActor(origin))) {
+      return false;
+    }
+  }
+  for (const t of n.tags) {
+    const l = t.toLowerCase();
+    if (AUTO_BARE_TAGS.has(l) || l.startsWith('channel:imp::')) return false;
+    if (l.startsWith('source:') || l.startsWith('origin:')) {
+      const v = l.slice(7).trim();
+      if (v && v !== 'inbox' && !CHAT_NATIVE_SOURCES.has(v)) return false;
+    }
+  }
+  const ch = chOf(n).toLowerCase();
+  if (ch.startsWith('imp::') || ch === 'flywheel' || ch === 'cos') return false;
+  const agentId = strOf(b['agent_id']).trim() || strOf(m?.['agent_id']).trim();
+  const reqBy = strOf(b['requested_by']).trim();
+  const requester = strOf(b['requester']).trim();
+  const principal = strOf(b['principal']).trim();
+  if ([agentId, strOf(m?.['agent_id']), reqBy, requester, principal, n.owner].some(isInternalPermissionActor)) return false;
+  if (hasTaskId) return true;
+  if (strOf(b['thread_id']).trim() || strOf(b['origin_thread_id']).trim() || strOf(b['origin_message_id']).trim() || ch) {
+    return true;
+  }
+  return isStandingLeadActor(agentId || reqBy || requester || principal || n.owner);
+}
+
 export function allowBriefInbox(
   sources: ReadonlySet<string>,
   chatTaskIds: ReadonlySet<string>,
@@ -458,9 +527,12 @@ export function allowBriefInbox(
   const b = n.body, srcLc = src.toLowerCase();
   const isFw = srcLc === 'flywheel' || Boolean(bindingId) || n.id.startsWith('inbox_decision_fw_') || targetRef.startsWith('lane:');
   const isCos = srcLc === 'cos' || Boolean(strOf(b['draft_id']) || strOf(b['loop_run_id'])) || targetRef.startsWith('cos:');
-  const gatesChat = kind === 'decision' && !isFw && !isCos
-    && (!srcLc || srcLc === 'inbox' || CHAT_NATIVE_SOURCES.has(srcLc))
-    && Boolean(taskId && chatTaskIds.has(taskId));
+  const chatSrc = !isFw && !isCos && (!srcLc || srcLc === 'inbox' || CHAT_NATIVE_SOURCES.has(srcLc));
+  const gatesChat = chatSrc && (
+    taskId
+      ? chatTaskIds.has(taskId) && (kind === 'decision' || isChatPermissionInbox(n, kind, true))
+      : isChatPermissionInbox(n, kind, false)
+  );
   return (sources.has('chat_tasks') && gatesChat)
     || (isFw && sources.has('flywheel'))
     || (isCos && sources.has('cos'))

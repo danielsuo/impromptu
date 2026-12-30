@@ -2881,6 +2881,216 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.ok(bInbox.decide.some((d) => d.id === 'decision:inbox:inb-reply-unbound'));
     assert.equal(bInbox.decide.some((d) => d.id === 'decision:inbox:inb-reply-cos-draft'), false);
   });
+
+  it('task-7684: allowBriefInbox surfaces standing lead and chat-thread tool_access_request prompts without leaking internal/flywheel/unbound noise', async () => {
+    const briefSrc = await import('../brief_sources.ts');
+    const NOW = Date.now();
+    const mkBrokerPerm = (
+      id: string,
+      extraBody: Record<string, unknown> = {},
+      extraTags: readonly string[] = [],
+      owner = 'agent:lead',
+    ): Record<string, unknown> => ({
+      id,
+      owner,
+      tags: [
+        'inbox',
+        'decision:v1',
+        'inbox_kind:decision_request',
+        'status:pending',
+        'attention:decision',
+        'agent_session:asess-000001',
+        'runtime:acp',
+        ...extraTags,
+      ],
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        attention_reason: 'decision',
+        blocked_kind: 'tool_access_request',
+        decision_kind: 'approval',
+        title: `Allow run_shell (${id})`,
+        prompt: `Allow run_shell (${id})`,
+        principal: owner,
+        requested_by: owner,
+        decision_status: 'open',
+        decision_packet: {
+          headline: `Allow run_shell (${id})`,
+          options: [
+            { id: 'allow_once', label: 'Allow once', door: 'one_way' },
+            { id: 'deny', label: 'Deny', door: 'two_way' },
+          ],
+        },
+        target_ref: 'asess-000001',
+        interaction_id: `ix-${id}`,
+        session_id: 'asess-000001',
+        agent_id: 'lead-agy',
+        runtime_id: 'acp',
+        origin: 'agent:acp',
+        metadata: {
+          interaction_id: `ix-${id}`,
+          interaction_kind: 'permission',
+          session_id: 'asess-000001',
+          agent_id: 'lead-agy',
+          runtime_id: 'acp',
+        },
+        ...extraBody,
+      },
+      version: 1,
+      updated_at: NOW - 100,
+    });
+
+    const nodes = new Map<string, Record<string, unknown>>([
+      ['task-chat', { id: 'task-chat', owner: 'human:alice', tags: ['task', 'status:in_progress', 'channel:main'], body: { title: 'Chat task', status: 'in_progress', created_by: 'human:alice', origin_message_id: 'msg-chat', thread_id: 'msg-chat', channel: 'main' }, version: 1, updated_at: NOW - 500 }],
+      ['task-fw', { id: 'task-fw', owner: 'human:alice', tags: ['task', 'status:in_progress', 'flywheel', 'channel:ops'], body: { title: 'FW task', status: 'in_progress', created_by: 'human:alice', origin_message_id: 'msg-fw' }, version: 1, updated_at: NOW - 400 }],
+      // Admitted under default ['chat_tasks']:
+      ['inb-lead-agy', mkBrokerPerm('inb-lead-agy')],
+      ['inb-lead-plugin-host', mkBrokerPerm('inb-lead-plugin-host', { agent_id: 'lead', metadata: { interaction_kind: 'permission', agent_id: 'lead' } }, [], 'agent:agents')],
+      ['inb-worker-thread', mkBrokerPerm('inb-worker-thread', { agent_id: 'worker-docs', thread_id: 'msg-123', metadata: { interaction_kind: 'permission', agent_id: 'worker-docs' } }, [], 'agent:worker-docs')],
+      ['inb-worker-channel', mkBrokerPerm('inb-worker-channel', { agent_id: 'worker-docs', channel: 'main', metadata: { interaction_kind: 'permission', agent_id: 'worker-docs' } }, ['channel:main'], 'agent:worker-docs')],
+      ['inb-aod-lead', {
+        id: 'inb-aod-lead',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'inbox_kind:tool_access_request'],
+        body: { kind: 'tool_access_request', inbox_kind: 'tool_access_request', blocked_kind: 'tool_access_request', status: 'pending', principal: 'agent:lead', tool: 'net', title: 'Allow net' },
+        version: 1,
+        updated_at: NOW - 90,
+      }],
+      ['inb-aod-chat-task', {
+        id: 'inb-aod-chat-task',
+        owner: 'agent:worker-1',
+        tags: ['inbox', 'status:pending', 'inbox_kind:agent_permission'],
+        body: { inbox_kind: 'agent_permission', status: 'pending', principal: 'agent:worker-1', task_id: 'task-chat', title: 'Allow exec on chat task' },
+        version: 1,
+        updated_at: NOW - 80,
+      }],
+      // Rejected under default ['chat_tasks']:
+      ['inb-lead-question', mkBrokerPerm('inb-lead-question', { blocked_kind: 'input_request', decision_kind: 'choice', metadata: { interaction_kind: 'question', agent_id: 'lead-agy' } })],
+      ['inb-lead-fw-task', mkBrokerPerm('inb-lead-fw-task', { task_id: 'task-fw' })],
+      ['inb-lead-fw-tag', mkBrokerPerm('inb-lead-fw-tag', {}, ['flywheel'])],
+      ['inb-lead-fw-ch', mkBrokerPerm('inb-lead-fw-ch', { channel: 'imp::flywheel', thread_id: 'msg-fw' }, ['channel:imp::flywheel'])],
+      ['inb-lead-cos-ch', mkBrokerPerm('inb-lead-cos-ch', { channel: 'cos', thread_id: 'msg-cos' })],
+      ['inb-fw-agent', mkBrokerPerm('inb-fw-agent', { agent_id: 'flywheel-runner', thread_id: 'msg-9', metadata: { agent_id: 'flywheel-runner' } })],
+      ['inb-lead-fw-actor', mkBrokerPerm('inb-lead-fw-actor', { agent_id: 'lead-flywheel', metadata: { agent_id: 'lead-flywheel' } })],
+      ['inb-cos-owner', mkBrokerPerm('inb-cos-owner', { thread_id: 'msg-10' }, [], 'agent:cos')],
+      ['inb-sys-actor', mkBrokerPerm('inb-sys-actor', { thread_id: 'msg-11' }, [], 'system:cron')],
+      ['inb-worker-unbound', mkBrokerPerm('inb-worker-unbound', { agent_id: 'worker-bg', metadata: { agent_id: 'worker-bg' } })],
+      ['inb-human-lead', {
+        id: 'inb-human-lead',
+        owner: 'human:lead',
+        tags: ['inbox', 'status:pending', 'inbox_kind:tool_access_request'],
+        body: { inbox_kind: 'tool_access_request', status: 'pending', principal: 'human:lead', title: 'Not an agent' },
+        version: 1,
+        updated_at: NOW - 70,
+      }],
+      ['inb-ext-src', mkBrokerPerm('inb-ext-src', { metadata: { source: 'swarm.cron', agent_id: 'lead-agy' } })],
+      ['inb-ext-origin', mkBrokerPerm('inb-ext-origin', { origin: 'ext_bridge' })],
+      ['inb-ext-tag', mkBrokerPerm('inb-ext-tag', {}, ['source:slack'])],
+      ['inb-synthetic', mkBrokerPerm('inb-synthetic', { synthetic: true })],
+      ['inb-aod-fw-task', {
+        id: 'inb-aod-fw-task',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'inbox_kind:tool_access_request'],
+        body: { inbox_kind: 'tool_access_request', status: 'pending', principal: 'agent:lead', task_id: 'task-fw', title: 'FW AoD' },
+        version: 1,
+        updated_at: NOW - 60,
+      }],
+      ['inb-elev-unbound', {
+        id: 'inb-elev-unbound',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'inbox_kind:elevation_request'],
+        body: { inbox_kind: 'elevation_request', status: 'pending', principal: 'agent:lead', title: 'Elevate' },
+        version: 1,
+        updated_at: NOW - 50,
+      }],
+    ]);
+
+    const chatOnly = new Set(['chat_tasks']);
+    const emptySources = new Set<string>();
+    const chatTaskIds = new Set(['task-chat']);
+    const asRaw = (id: string) => ({ ...(nodes.get(id)!), outEdges: [] }) as unknown as Parameters<typeof briefSrc.allowBriefInbox>[2];
+
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-agy'), 'decision', 'inbox', '', '', 'asess-000001'), true);
+    assert.equal(briefSrc.allowBriefInbox(emptySources, chatTaskIds, asRaw('inb-lead-agy'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-plugin-host'), 'decision', 'inbox', '', '', 'asess-000001'), true);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-worker-thread'), 'decision', 'inbox', '', '', 'asess-000001'), true);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-worker-channel'), 'decision', 'inbox', '', '', 'asess-000001'), true);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-aod-lead'), 'approval', 'inbox', '', '', ''), true);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-aod-chat-task'), 'approval', 'inbox', 'task-chat', '', ''), true);
+
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-question'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-fw-task'), 'decision', 'inbox', 'task-fw', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-fw-tag'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-fw-ch'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-cos-ch'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-fw-agent'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-fw-actor'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-cos-owner'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-sys-actor'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-worker-unbound'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-human-lead'), 'approval', 'inbox', '', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-ext-src'), 'decision', 'swarm.cron', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-ext-origin'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-ext-tag'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-synthetic'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-aod-fw-task'), 'approval', 'inbox', 'task-fw', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-elev-unbound'), 'approval', 'inbox', '', '', ''), false);
+    const wrapRaw = (n: Record<string, unknown>) => ({ ...n, outEdges: [] }) as unknown as Parameters<typeof briefSrc.allowBriefInbox>[2];
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, wrapRaw(mkBrokerPerm('inb-empty-origin', { origin: 'agent:' })), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, wrapRaw(mkBrokerPerm('inb-src-override', { source: 'github', metadata: { source: 'inbox', agent_id: 'lead-agy' } })), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, wrapRaw(mkBrokerPerm('inb-fw-prefix', { agent_id: 'lead-flywheel-2', metadata: { agent_id: 'lead-flywheel-2' } })), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, wrapRaw({
+      id: 'inb-tag-prec',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'inbox_kind:tool_access_request'],
+      body: { kind: 'inbox', status: 'pending', principal: 'agent:lead', title: 'Allow via tag' },
+      version: 1,
+      updated_at: NOW,
+    }), 'approval', 'inbox', '', '', ''), true);
+
+    // End-to-end /api/brief read path through swarm_aux -> allowBriefInbox.
+    const client = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(u: string, init?: RequestInit) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (u.endsWith('/api/v1/query')) {
+          const q = (body['query'] ?? {}) as Record<string, unknown>;
+          const tag = String(q['tag'] ?? '');
+          const reqTags = Array.isArray(q['require_tags']) ? q['require_tags'] as string[] : [];
+          const items = [...nodes.values()]
+            .filter((n) => { const ts = n['tags'] as string[]; return ts.includes(tag) && reqTags.every((rt) => ts.includes(rt)); })
+            .map((node) => ({ node, out_edges: [] }));
+          return new Response(JSON.stringify({ result: { items, exhausted: true } }), { status: 200 });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const rd = (body['read'] ?? {}) as Record<string, unknown>;
+          if (rd['Node']) return new Response(JSON.stringify({ result: { Node: nodes.get((rd['Node'] as { id: string }).id) ?? null } }), { status: 200 });
+          if (rd['Edges']) return new Response(JSON.stringify({ result: { Edges: [] } }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    };
+    const getBrief = async (qs = '') =>
+      (await (await directMod.swarmDirectFetch(client, `/api/brief${qs}`))!.json()) as {
+        decide: ReadonlyArray<{ id: string; decision?: { options: ReadonlyArray<{ id: string }> } }>;
+      };
+
+    const bDefault = await getBrief();
+    assert.deepEqual(bDefault.decide.map((d) => d.id).sort(), [
+      'approval:inbox:inb-aod-chat-task',
+      'approval:inbox:inb-aod-lead',
+      'decision:inbox:inb-lead-agy',
+      'decision:inbox:inb-lead-plugin-host',
+      'decision:inbox:inb-worker-channel',
+      'decision:inbox:inb-worker-thread',
+    ]);
+    const leadItem = bDefault.decide.find((d) => d.id === 'decision:inbox:inb-lead-agy');
+    assert.deepEqual(leadItem?.decision?.options.map((o) => o.id), ['allow_once', 'deny']);
+
+    const bNone = await getBrief('?sources=none');
+    assert.deepEqual(bNone.decide, []);
+  });
   it('hides disabled/hidden plugin channels from /api/channels while still excluding them from main feed (task-7622)', async () => {
     const nodes = new Map<string, Record<string, unknown>>([
       ['channel:ops', { id: 'channel:ops', owner: 'human:alice', tags: ['channel', 'user_channel', 'channel:ops'], body: { name: 'ops', label: 'ops', source: 'user' }, version: 1, updated_at: 10 }],
