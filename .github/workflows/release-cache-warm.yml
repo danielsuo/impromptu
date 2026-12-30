@@ -1,0 +1,465 @@
+name: Warm Release 3P Cargo Cache
+
+# Kept separate from release.yml so main-branch cache warming never blocks
+# release tag coalescing or shares release.yml's tag-only push trigger.
+# Tag-push runs in release.yml inherit exact-key caches saved on refs/heads/main.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Cargo.toml'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '!mobile/**'
+  workflow_dispatch:
+    inputs:
+      include_intel_macos:
+        description: 'Also warm the x86_64-apple-darwin (macos-26) 3P Cargo cache'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Lock Dependencies & Plan Missing 3P Caches
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    # Cancel superseded planning checks without killing an active warm-server
+    # job that is already building the exact same deps_hash after a version bump.
+    concurrency:
+      group: release-cache-warm-prepare-${{ github.ref }}
+      cancel-in-progress: true
+    outputs:
+      deps_hash: ${{ steps.lock.outputs.deps_hash }}
+      rust_cachekey: ${{ steps.rust.outputs.cachekey }}
+      has_missing: ${{ steps.plan.outputs.has_missing }}
+      warm_matrix: ${{ steps.plan.outputs.warm_matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        id: rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      # Must stay byte-for-byte identical to release.yml's prepare.lock step
+      # (enforced by verifiers/test_install.sh).
+      - name: Lock dependencies & compute version-normalized 3P cache key
+        id: lock
+        run: |
+          set -euo pipefail
+          if [[ ! -f Cargo.lock ]]; then
+            cargo generate-lockfile
+          fi
+          cd "${RUNNER_TEMP}"
+          DEPS_HASH="$(python3 - "${GITHUB_WORKSPACE}" <<'PY'
+          import glob, hashlib, json, pathlib, sys, tomllib
+
+          root = pathlib.Path(sys.argv[1]).resolve()
+          lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+          root_toml = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+
+          def strip_path_versions(obj):
+            if isinstance(obj, dict):
+              if "path" in obj and "version" in obj:
+                obj = {k: v for k, v in obj.items() if k != "version"}
+              return {k: strip_path_versions(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+              return [strip_path_versions(v) for v in obj]
+            return obj
+
+          # Hash only external (sourced) Cargo.lock entries so per-push
+          # [workspace.package].version bumps never invalidate the 3P cache key.
+          third_party = sorted(
+              (
+                  pkg["name"],
+                  pkg["version"],
+                  pkg["source"],
+                  pkg.get("checksum", ""),
+                  sorted(pkg.get("dependencies", [])),
+              )
+              for pkg in lock.get("package", [])
+              if pkg.get("source")
+          )
+
+          ws = root_toml.get("workspace", {})
+          excluded = {
+              pathlib.Path(p).resolve()
+              for pat in ws.get("exclude", [])
+              for p in glob.glob(str(root / pat))
+          }
+          member_dirs = sorted({
+              pathlib.Path(p).resolve()
+              for pat in ws.get("members", [])
+              for p in glob.glob(str(root / pat))
+              if pathlib.Path(p).resolve() not in excluded
+              and (pathlib.Path(p) / "Cargo.toml").is_file()
+          })
+          dep_keys = ("dependencies", "dev-dependencies", "build-dependencies", "target", "features")
+          members = {}
+          for mdir in member_dirs:
+            mdoc = tomllib.loads((mdir / "Cargo.toml").read_text(encoding="utf-8"))
+            entry = {k: strip_path_versions(mdoc[k]) for k in dep_keys if k in mdoc}
+            pkg_meta = mdoc.get("package", {})
+            for mk in ("edition", "rust-version", "resolver"):
+              if mk in pkg_meta:
+                entry[f"package.{mk}"] = pkg_meta[mk]
+            members[mdir.relative_to(root).as_posix()] = entry
+
+          ws_pkg = ws.get("package", {})
+          payload = {
+              "lock_version": lock.get("version"),
+              "third_party": third_party,
+              "resolver": ws.get("resolver"),
+              "workspace_package": {
+                  k: ws_pkg[k] for k in ("edition", "rust-version") if k in ws_pkg
+              },
+              "workspace_dependencies": strip_path_versions(ws.get("dependencies", {})),
+              "profile": root_toml.get("profile", {}),
+              "patch": strip_path_versions(root_toml.get("patch", {})),
+              "replace": strip_path_versions(root_toml.get("replace", {})),
+              "members": members,
+          }
+          raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          print(hashlib.sha256(raw).hexdigest()[:24])
+          PY
+          )"
+          printf 'deps_hash=%s\n' "${DEPS_HASH}" >> "${GITHUB_OUTPUT}"
+          echo "Computed version-normalized 3P deps_hash=${DEPS_HASH}."
+
+      - name: Select targets missing an exact-key 3P cache on main
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          DEPS_HASH: ${{ steps.lock.outputs.deps_hash }}
+          RUST_CACHEKEY: ${{ steps.rust.outputs.cachekey }}
+          INCLUDE_INTEL_MACOS: ${{ github.event_name == 'workflow_dispatch' && inputs.include_intel_macos || 'false' }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          repo = os.environ["GH_REPO"]
+          run_id = os.environ["RUN_ID"]
+          event_name = os.environ["EVENT_NAME"]
+          deps_hash = os.environ["DEPS_HASH"]
+          rust_key = os.environ["RUST_CACHEKEY"]
+          raw_intel = os.environ.get("INCLUDE_INTEL_MACOS", "")
+          out_path = os.environ["GITHUB_OUTPUT"]
+
+          if raw_intel not in ("true", "false"):
+            raise SystemExit(f"::error::Invalid INCLUDE_INTEL_MACOS boolean: {raw_intel!r}")
+          if not re.fullmatch(r"[0-9a-f]{24}", deps_hash):
+            raise SystemExit(f"::error::Invalid DEPS_HASH: {deps_hash!r}")
+          if not re.fullmatch(r"[0-9A-Za-z._-]+", rust_key):
+            raise SystemExit(f"::error::Invalid RUST_CACHEKEY: {rust_key!r}")
+
+          def gh_slurp(endpoint):
+            proc = subprocess.run(
+                ["gh", "api", "--paginate", "--slurp", endpoint],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+              raise SystemExit(
+                  f"::error::gh api {endpoint} failed (rc={proc.returncode}): {proc.stderr.strip()}"
+              )
+            return json.loads(proc.stdout)
+
+          candidates = [
+              {"os": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"},
+              {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu"},
+              {"os": "macos-26", "target": "aarch64-apple-darwin"},
+          ]
+          if raw_intel == "true":
+            candidates.append({"os": "macos-26", "target": "x86_64-apple-darwin"})
+
+          cache_pages = gh_slurp(
+              f"repos/{repo}/actions/caches?ref=refs/heads/main&per_page=100"
+          )
+          existing_keys = {
+              entry.get("key")
+              for page in cache_pages
+              for entry in page.get("actions_caches", [])
+              if entry.get("ref") == "refs/heads/main"
+          }
+
+          missing = []
+          for cand in candidates:
+            key = f"v1-release-3p-o1p2-{cand['os']}-{cand['target']}-{rust_key}-{deps_hash}"
+            if key in existing_keys:
+              print(f"Already warm on refs/heads/main: {key}")
+            else:
+              missing.append(cand)
+
+          # Every release-version bump touches Cargo.toml without changing
+          # deps_hash. On push, avoid cancelling an in-flight warmer that is
+          # already compiling the exact same (rust_key, deps_hash); stale-key
+          # warmers remain included and are cancelled by warm-server concurrency.
+          if missing and event_name == "push":
+            seen_runs = set()
+            active_jobs = set()
+            for status in ("in_progress", "queued"):
+              run_pages = gh_slurp(
+                  f"repos/{repo}/actions/workflows/release-cache-warm.yml/runs"
+                  f"?branch=main&status={status}&per_page=100"
+              )
+              for page in run_pages:
+                for run in page.get("workflow_runs", []):
+                  rid = str(run.get("id", ""))
+                  if not rid or rid == run_id or rid in seen_runs:
+                    continue
+                  seen_runs.add(rid)
+                  job_pages = gh_slurp(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100")
+                  for jpage in job_pages:
+                    for job in jpage.get("jobs", []):
+                      if job.get("status") in ("queued", "in_progress", "waiting"):
+                        active_jobs.add(job.get("name"))
+            filtered = []
+            for cand in missing:
+              jname = f"Warm 3P Cargo cache ({cand['os']}, {cand['target']}, {rust_key}-{deps_hash})"
+              if jname in active_jobs:
+                print(f"Already warming in another active run: {jname}")
+              else:
+                filtered.append(cand)
+            missing = filtered
+
+          has_missing = "true" if missing else "false"
+          matrix_json = json.dumps(missing, separators=(",", ":"))
+          with open(out_path, "a", encoding="utf-8") as fh:
+            fh.write(f"has_missing={has_missing}\n")
+            fh.write(f"warm_matrix={matrix_json}\n")
+          print(f"has_missing={has_missing} warm_matrix={matrix_json}")
+          PY
+
+      - name: Upload shared Cargo.lock
+        if: steps.plan.outputs.has_missing == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 1
+
+  warm-server:
+    name: Warm 3P Cargo cache (${{ matrix.os }}, ${{ matrix.target }}, ${{ needs.prepare.outputs.rust_cachekey }}-${{ needs.prepare.outputs.deps_hash }})
+    needs: [prepare]
+    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.has_missing == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    concurrency:
+      group: release-cache-warm-${{ github.ref }}-${{ matrix.os }}-${{ matrix.target }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.warm_matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download shared Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lock
+          path: .
+
+      - name: Install stable Rust toolchain
+        id: rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Check exact-key 3P Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &cargo_cache_paths |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: v1-release-3p-o1p2-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+          lookup-only: true
+
+      - name: Ensure native C/CMake build tools (Linux)
+        if: runner.os == 'Linux' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v cc >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential cmake pkg-config
+          fi
+
+      - name: Stub workspace crate entrypoints to compile only 3P dependencies
+        id: stub
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 > "${RUNNER_TEMP}/ws_meta.json"
+          cd "${RUNNER_TEMP}"
+          python3 - "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}/ws_meta.json" <<'PY'
+          import json, pathlib, sys
+
+          root = pathlib.Path(sys.argv[1]).resolve()
+          meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+          lib_kinds = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+          stubs = {}
+          for pkg in meta["packages"]:
+            for tgt in pkg["targets"]:
+              kinds = set(tgt.get("kind", []))
+              src = pathlib.Path(tgt["src_path"]).resolve()
+              if not src.is_relative_to(root):
+                raise SystemExit(f"::error::Refusing to stub target outside workspace: {src}")
+              if kinds & {"bin", "custom-build"}:
+                stubs[src] = "fn main() {}\n"
+              elif kinds & lib_kinds:
+                stubs.setdefault(src, "")
+          if not stubs:
+            raise SystemExit("::error::No workspace target entrypoints found to stub.")
+          for src, body in sorted(stubs.items()):
+            src.write_text(body, encoding="utf-8")
+          print(f"Stubbed {len(stubs)} workspace target entrypoints.")
+          PY
+
+      # Must stay byte-for-byte identical (env + run) to release.yml's
+      # build-server build step so Cargo fingerprints and feature unification
+      # match 100% (enforced by verifiers/test_install.sh).
+      - name: Build standalone imp server binary
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+          # Keep 1P crates at opt-level=1 without thin-local LTO (cgu=256) to
+          # cut compile CPU and peak RSS on 7 GB M1 runners while keeping 3P
+          # crates (SQLite, TLS/crypto, JS, regex, tokio) at opt-level=2 and
+          # preserving release defaults (no debug_assertions, panic=unwind).
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '256'
+        run: |
+          set -euo pipefail
+          if [[ "${TARGET}" == *-apple-darwin ]]; then
+            export MACOSX_DEPLOYMENT_TARGET="13.0"
+          fi
+          # `imp` embeds ui/dist/ (impromptu_ui_assets), manifest.webmanifest,
+          # built-in plugin manifests/UI packs, bundled SQLite (impromptu_store/sqlite),
+          # rustls TLS, and all first-party OSS plugins in-process.
+          cargo build --release --locked --target "${TARGET}" \
+            --config 'profile.release.package."*".opt-level=2' \
+            -p impromptu --features ui --bin imp
+
+      - name: Prune workspace crates before saving 3P Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo clean --workspace --release --target "${TARGET}"
+          cargo clean --workspace --release
+
+      - name: Verify zero workspace crates remain in target
+        id: verify-pruned
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          python3 - "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}/ws_meta.json" "${TARGET}" <<'PY'
+          import json, pathlib, re, sys
+
+          root = pathlib.Path(sys.argv[1]).resolve()
+          meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+          target = sys.argv[3]
+          pkg_names = {p["name"] for p in meta["packages"]}
+          crate_names = {
+              t["name"].replace("-", "_")
+              for p in meta["packages"]
+              for t in p["targets"]
+              if set(t.get("kind", [])) & {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro", "bin"}
+          } | {n.replace("-", "_") for n in pkg_names}
+          bin_names = {
+              t["name"]
+              for p in meta["packages"]
+              for t in p["targets"]
+              if "bin" in t.get("kind", [])
+          }
+
+          # Support both Cargo's per-package build/<pkg>/<hash> layout (1.101+)
+          # and the classic .fingerprint/<pkg>-<hash> + deps/lib<crate>-<hash> layout.
+          hash_re = re.compile(r"^(.+)-[0-9a-f]{16}$")
+          dep_re = re.compile(r"^(?:lib)?(.+)-[0-9a-f]{16}(?:\..+)?$")
+          ws_names = pkg_names | crate_names
+          leftovers = []
+          for rel_dir in (root / "target" / target / "release", root / "target" / "release"):
+            if not rel_dir.is_dir():
+              continue
+            for bname in bin_names:
+              for cand in (rel_dir / bname, rel_dir / f"{bname}.d"):
+                if cand.exists():
+                  leftovers.append(cand.relative_to(root).as_posix())
+            for sub in (".fingerprint", "build"):
+              sdir = rel_dir / sub
+              if not sdir.is_dir():
+                continue
+              for entry in sdir.iterdir():
+                if entry.name in ws_names:
+                  leftovers.append(entry.relative_to(root).as_posix())
+                  continue
+                m = hash_re.fullmatch(entry.name)
+                if m and m.group(1) in ws_names:
+                  leftovers.append(entry.relative_to(root).as_posix())
+            ddir = rel_dir / "deps"
+            if ddir.is_dir():
+              for entry in ddir.iterdir():
+                m = dep_re.fullmatch(entry.name)
+                if m and m.group(1) in crate_names:
+                  leftovers.append(entry.relative_to(root).as_posix())
+
+          if leftovers:
+            raise SystemExit(
+                "::error::Workspace artifacts remained after cargo clean --workspace: "
+                + ", ".join(sorted(leftovers)[:20])
+            )
+          trel = root / "target" / target / "release"
+          kept = []
+          for sub in ("build", ".fingerprint"):
+            sdir = trel / sub
+            if sdir.is_dir():
+              kept.extend(p for p in sdir.iterdir() if not p.is_dir() or any(p.iterdir()))
+          if not kept:
+            raise SystemExit(f"::error::No 3P build artifacts remain in {trel}; refusing to save empty cache.")
+          print(f"Verified 0 workspace artifacts remain; keeping {len(kept)} 3P build entries for {target}.")
+          PY
+
+      - name: Save 3P Cargo cache (default branch only)
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cargo_cache_paths
+          key: v1-release-3p-o1p2-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}

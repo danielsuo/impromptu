@@ -1735,7 +1735,7 @@ category = "workflow"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = [".github/workflows/release.yml"]
+paths = [".github/workflows/release.yml", ".github/workflows/release-cache-warm.yml"]
 owner_ref = "verifiers"
 [feature.test_layers]
 l1_unit = ["verifiers/test_install.sh"]

@@ -20,6 +20,11 @@ on:
         type: boolean
         required: false
         default: false
+      include_intel_macos:
+        description: 'Also build and publish the x86_64-apple-darwin (Intel macOS) archive'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +47,7 @@ jobs:
       tag: ${{ steps.validate.outputs.tag }}
       draft: ${{ steps.validate.outputs.draft }}
       prerelease: ${{ steps.validate.outputs.prerelease }}
+      include_intel_macos: ${{ steps.validate.outputs.include_intel_macos }}
       deps_hash: ${{ steps.lock.outputs.deps_hash }}
     steps:
       - name: Validate release inputs & check existing tag/release
@@ -52,6 +58,7 @@ jobs:
           RAW_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
           RAW_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || 'false' }}
           RAW_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || 'false' }}
+          RAW_INCLUDE_INTEL_MACOS: ${{ github.event_name == 'workflow_dispatch' && inputs.include_intel_macos || 'false' }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -67,6 +74,10 @@ jobs:
           case "${RAW_PRERELEASE}" in
             true|false) ;;
             *) echo "Invalid prerelease boolean: ${RAW_PRERELEASE}" >&2; exit 1 ;;
+          esac
+          case "${RAW_INCLUDE_INTEL_MACOS}" in
+            true|false) ;;
+            *) echo "Invalid include_intel_macos boolean: ${RAW_INCLUDE_INTEL_MACOS}" >&2; exit 1 ;;
           esac
           if [[ "${RAW_TAG}" == *-* && "${RAW_PRERELEASE}" == "false" ]]; then
             echo "::warning::Tag ${RAW_TAG} includes a prerelease suffix while prerelease=false."
@@ -112,6 +123,7 @@ jobs:
             printf 'tag=%s\n' "${RAW_TAG}"
             printf 'draft=%s\n' "${RAW_DRAFT}"
             printf 'prerelease=%s\n' "${RAW_PRERELEASE}"
+            printf 'include_intel_macos=%s\n' "${RAW_INCLUDE_INTEL_MACOS}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Checkout repository
@@ -250,6 +262,7 @@ jobs:
       tag: ${{ needs.prepare.outputs.tag }}
       draft: ${{ needs.prepare.outputs.draft }}
       prerelease: ${{ needs.prepare.outputs.prerelease }}
+      include_intel_macos: ${{ needs.prepare.outputs.include_intel_macos }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -351,10 +364,6 @@ jobs:
             target: aarch64-apple-darwin
             expected_arch: arm64
             artifact_name: release-aarch64-apple-darwin
-          - os: macos-26
-            target: x86_64-apple-darwin
-            expected_arch: x86_64
-            artifact_name: release-x86_64-apple-darwin
     steps: &build_server_steps
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -673,6 +682,28 @@ jobs:
           path: *cargo_cache_paths
           key: v1-release-3p-o1p2-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
 
+  # Intel macOS is opt-in via workflow_dispatch (include_intel_macos=true) to
+  # halve macOS runner queue demand on automatic v* tags. Kept as a separate
+  # job because GitHub Actions forbids `matrix` in `jobs.<id>.if` and
+  # `matrix.exclude` does not remove `matrix.include` entries.
+  build-macos-x64:
+    name: Build & Smoke-Test imp (${{ matrix.target }})
+    needs: [prepare]
+    if: needs.prepare.outputs.include_intel_macos == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-26
+            target: x86_64-apple-darwin
+            expected_arch: x86_64
+            artifact_name: release-x86_64-apple-darwin
+    steps: *build_server_steps
+
   # Standard GitHub-hosted macOS arm64 jobs can stall for 15m and cancel with
   # runner_id=0 and zero steps (actions/runner-images#15291). Healthy jobs start
   # `Set up job` within seconds, so stage fallback runners only when a macOS
@@ -688,6 +719,7 @@ jobs:
       checks: read
     env:
       WATCH_GROUPS_JSON: '{"need_arm64_fb1":["Build & Smoke-Test imp (aarch64-apple-darwin)"],"need_x64_fb1":["Build & Smoke-Test imp (x86_64-apple-darwin)"]}'
+      INCLUDE_INTEL_MACOS: ${{ needs.prepare.outputs.include_intel_macos }}
     outputs:
       need_arm64_fb1: ${{ steps.watch.outputs.need_arm64_fb1 }}
       need_x64_fb1: ${{ steps.watch.outputs.need_x64_fb1 }}
@@ -711,6 +743,12 @@ jobs:
           run_id = os.environ["RUN_ID"]
           attempt = os.environ["RUN_ATTEMPT"]
           groups = json.loads(os.environ["WATCH_GROUPS_JSON"])
+          if "need_x64_fb1" in groups:
+            raw_intel = os.environ.get("INCLUDE_INTEL_MACOS", "")
+            if raw_intel not in ("true", "false"):
+              raise SystemExit(f"::error::Invalid INCLUDE_INTEL_MACOS boolean: {raw_intel!r}")
+            if raw_intel == "false":
+              groups["need_x64_fb1"] = []
           timeout_s = float(os.environ.get("WATCH_TIMEOUT_SECS", "120"))
           poll_s = float(os.environ.get("WATCH_POLL_SECS", "10"))
           out_path = os.environ["GITHUB_OUTPUT"]
@@ -787,7 +825,7 @@ jobs:
             return "settled_no"
 
           deadline = time.monotonic() + timeout_s
-          last_states = {k: "pending_missing" for k in groups}
+          last_states = {k: ("pending_missing" if v else "settled_no") for k, v in groups.items()}
           while True:
             try:
               pages = gh_slurp(
@@ -874,7 +912,7 @@ jobs:
   build-macos-x64-fb1:
     name: Build & Smoke-Test imp (${{ matrix.target }}, fallback 1)
     needs: [prepare, watch-macos-1]
-    if: needs.watch-macos-1.outputs.need_x64_fb1 == 'true'
+    if: needs.prepare.outputs.include_intel_macos == 'true' && needs.watch-macos-1.outputs.need_x64_fb1 == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
@@ -894,6 +932,7 @@ jobs:
     needs:
       - prepare
       - build-server
+      - build-macos-x64
       - build-macos-arm64-fb1
       - build-macos-arm64-fb2
       - build-macos-x64-fb1
@@ -908,13 +947,15 @@ jobs:
       arm64_artifact: ${{ steps.check.outputs.arm64_artifact }}
       x64_artifact: ${{ steps.check.outputs.x64_artifact }}
     steps:
-      - name: Verify all 4 targets & select macOS artifacts (fail-closed)
+      - name: Verify required server targets & select macOS artifacts (fail-closed)
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          INCLUDE_INTEL_MACOS: ${{ needs.prepare.outputs.include_intel_macos }}
+          X64_RESULT: ${{ needs.build-macos-x64.result }}
           FB_ARM64_1_RESULT: ${{ needs.build-macos-arm64-fb1.result }}
           FB_ARM64_2_RESULT: ${{ needs.build-macos-arm64-fb2.result }}
           FB_X64_1_RESULT: ${{ needs.build-macos-x64-fb1.result }}
@@ -930,6 +971,10 @@ jobs:
           run_id = os.environ["RUN_ID"]
           attempt = os.environ["RUN_ATTEMPT"]
           out_path = os.environ["GITHUB_OUTPUT"]
+          raw_intel = os.environ.get("INCLUDE_INTEL_MACOS", "")
+          if raw_intel not in ("true", "false"):
+            raise SystemExit(f"::error::Invalid INCLUDE_INTEL_MACOS boolean: {raw_intel!r}")
+          include_intel = raw_intel == "true"
           ann_retries = max(1, int(os.environ.get("ANNOTATION_RETRIES", "3")))
           ann_sleep = float(os.environ.get("ANNOTATION_RETRY_SECS", "3"))
           needle = "not acquired by runner"
@@ -981,7 +1026,11 @@ jobs:
               ),
           ]
           x64_candidates = [
-              ("Build & Smoke-Test imp (x86_64-apple-darwin)", "release-x86_64-apple-darwin", None),
+              (
+                  "Build & Smoke-Test imp (x86_64-apple-darwin)",
+                  "release-x86_64-apple-darwin",
+                  os.environ["X64_RESULT"],
+              ),
               (
                   "Build & Smoke-Test imp (x86_64-apple-darwin, fallback 1)",
                   "release-x86_64-apple-darwin-fb1",
@@ -992,9 +1041,10 @@ jobs:
               f"Build & Smoke-Test imp ({t})"
               for t in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
           ]
+          active_candidates = arm64_candidates + (x64_candidates if include_intel else [])
           active_names = linux_names + [
               name
-              for name, _, needs_result in arm64_candidates + x64_candidates
+              for name, _, needs_result in active_candidates
               if needs_result != "skipped"
           ]
 
@@ -1069,11 +1119,35 @@ jobs:
             return selected
 
           arm64_artifact = select_macos("aarch64-apple-darwin", arm64_candidates)
-          x64_artifact = select_macos("x86_64-apple-darwin", x64_candidates)
+          if include_intel:
+            if os.environ["X64_RESULT"] == "skipped":
+              raise SystemExit(
+                  "::error::Primary x86_64-apple-darwin job was skipped while include_intel_macos=true."
+              )
+            x64_artifact = select_macos("x86_64-apple-darwin", x64_candidates)
+            target_count = 4
+          else:
+            for name, _, needs_result in x64_candidates:
+              if needs_result != "skipped":
+                raise SystemExit(
+                    f"::error::Intel macOS job {name!r} must be skipped when "
+                    f"include_intel_macos=false, got needs result {needs_result!r}."
+                )
+              for stray in by_name.get(name, []):
+                if stray.get("conclusion") != "skipped":
+                  raise SystemExit(
+                      f"::error::Intel macOS job {name!r} must be skipped when "
+                      f"include_intel_macos=false, got {stray.get('status')}/{stray.get('conclusion')} in Jobs API."
+                  )
+            x64_artifact = ""
+            target_count = 3
           with open(out_path, "a", encoding="utf-8") as fh:
             fh.write(f"arm64_artifact={arm64_artifact}\n")
             fh.write(f"x64_artifact={x64_artifact}\n")
-          print(f"Selected arm64_artifact={arm64_artifact}, x64_artifact={x64_artifact}.")
+          print(
+              f"Verified {target_count}/{target_count} targets; selected "
+              f"arm64_artifact={arm64_artifact}, x64_artifact={x64_artifact or '<skipped>'}."
+          )
           PY
 
   cloud-canary-gate:
@@ -1133,14 +1207,18 @@ jobs:
           path: ${{ runner.temp }}/dist
 
       - name: Download selected x86_64-apple-darwin release artifact
+        if: needs.verify.outputs.include_intel_macos == 'true' && needs.check-server-builds.outputs.x64_artifact != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.check-server-builds.outputs.x64_artifact }}
           path: ${{ runner.temp }}/dist
 
-      - name: Verify all 4 targets & assemble consolidated SHA256SUMS
+      - name: Verify required targets & assemble consolidated SHA256SUMS
+        id: assemble
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          INCLUDE_INTEL_MACOS: ${{ needs.verify.outputs.include_intel_macos }}
+          X64_ARTIFACT: ${{ needs.check-server-builds.outputs.x64_artifact }}
         run: |
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/dist"
@@ -1149,12 +1227,35 @@ jobs:
             --stage-release --tag "${RELEASE_TAG}" --out-dir "${DIST_DIR}"
 
           cd "${DIST_DIR}"
-          EXPECTED_TARGETS=(
-            aarch64-apple-darwin
-            aarch64-unknown-linux-gnu
-            x86_64-apple-darwin
-            x86_64-unknown-linux-gnu
-          )
+          case "${INCLUDE_INTEL_MACOS}" in
+            true)
+              if [[ -z "${X64_ARTIFACT}" ]]; then
+                echo "Missing selected x64_artifact when INCLUDE_INTEL_MACOS=true" >&2
+                exit 1
+              fi
+              EXPECTED_TARGETS=(
+                aarch64-apple-darwin
+                aarch64-unknown-linux-gnu
+                x86_64-apple-darwin
+                x86_64-unknown-linux-gnu
+              )
+              ;;
+            false)
+              if [[ -n "${X64_ARTIFACT}" ]]; then
+                echo "Unexpected x64_artifact '${X64_ARTIFACT}' when INCLUDE_INTEL_MACOS=false" >&2
+                exit 1
+              fi
+              EXPECTED_TARGETS=(
+                aarch64-apple-darwin
+                aarch64-unknown-linux-gnu
+                x86_64-unknown-linux-gnu
+              )
+              ;;
+            *)
+              echo "Invalid INCLUDE_INTEL_MACOS boolean: ${INCLUDE_INTEL_MACOS}" >&2
+              exit 1
+              ;;
+          esac
           ARCHIVES=()
           for target in "${EXPECTED_TARGETS[@]}"; do
             archive="imp-${RELEASE_TAG}-${target}.tar.gz"
@@ -1273,6 +1374,7 @@ jobs:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
           IS_DRAFT: ${{ needs.verify.outputs.draft }}
           IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          INCLUDE_INTEL_MACOS: ${{ needs.verify.outputs.include_intel_macos }}
           IS_SIGNED: ${{ steps.sign.outputs.signed }}
           TARGET_SHA: ${{ github.sha }}
         run: |
@@ -1318,10 +1420,17 @@ jobs:
           PY
           )"
 
+          INTEL_ASSET="imp-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz"
           ASSETS=(
             "imp-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
             "imp-${RELEASE_TAG}-aarch64-unknown-linux-gnu.tar.gz"
-            "imp-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz"
+          )
+          case "${INCLUDE_INTEL_MACOS}" in
+            true) ASSETS+=("${INTEL_ASSET}") ;;
+            false) ;;
+            *) echo "Invalid INCLUDE_INTEL_MACOS boolean: ${INCLUDE_INTEL_MACOS}" >&2; exit 1 ;;
+          esac
+          ASSETS+=(
             "imp-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
             install.sh
             azuredeploy.json
@@ -1340,6 +1449,19 @@ jobs:
 
           if [[ "${REL_STATE}" == "draft" ]]; then
             gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
+            if [[ "${INCLUDE_INTEL_MACOS}" == "false" ]]; then
+              HAS_STALE_INTEL="$(python3 - "${REL_JSON}" "${RELEASE_TAG}" "${INTEL_ASSET}" <<'PY'
+          import json, sys
+          pages = json.load(open(sys.argv[1], encoding="utf-8"))
+          tag, asset = sys.argv[2], sys.argv[3]
+          draft = next(r for page in pages for r in page if r.get("tag_name") == tag and r.get("draft"))
+          print("yes" if any(a.get("name") == asset for a in draft.get("assets", [])) else "no")
+          PY
+              )"
+              if [[ "${HAS_STALE_INTEL}" == "yes" ]]; then
+                gh release delete-asset "${RELEASE_TAG}" "${INTEL_ASSET}" --yes
+              fi
+            fi
             EDIT_ARGS=(
               --title "Impromptu ${RELEASE_TAG}"
               "--prerelease=${IS_PRERELEASE}"

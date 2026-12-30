@@ -1085,10 +1085,10 @@ class CloudTemplatesTest(unittest.TestCase):
         doc["jobs"]["publish-cloud-s3"]["permissions"],
         {"contents": "read", "id-token": "write"},
     )
-    targets = {
-        m["target"]
-        for m in doc["jobs"]["build-server"]["strategy"]["matrix"]["include"]
-    }
+    targets = set()
+    for jname in ("build-server", "build-macos-x64"):
+      for m in doc["jobs"][jname]["strategy"]["matrix"]["include"]:
+        targets.add(m["target"])
     self.assertEqual(
         targets, set(self.manifest["artifacts"]["release_targets"])
     )
