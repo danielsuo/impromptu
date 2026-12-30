@@ -670,7 +670,7 @@ for py_cand in python3 /usr/bin/python3; do
 done
 if [[ -n "${YAML_PY}" ]]; then
   "${YAML_PY}" - "${RELEASE_YML}" "${CACHE_WARM_YML}" "${INSTALL_SH}" "${TMP_ROOT}" <<'PY'
-import hashlib, json, os, pathlib, re, subprocess, sys, tempfile, time, yaml
+import hashlib, json, os, pathlib, posixpath, re, subprocess, sys, tempfile, time, yaml
 
 path = pathlib.Path(sys.argv[1])
 warm_path = pathlib.Path(sys.argv[2])
@@ -1016,11 +1016,137 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
     assert run_lock("0.0.2552", serde_ver="1.0.201") != h1, "3P bump must change deps_hash"
     assert run_lock("0.0.2552", extra_feat=', "rc"') != h1, "member feature change must change deps_hash"
 
-    # Verify the extracted Rosetta sysctl shim makes install.sh select x86_64-apple-darwin.
     smoke_script = next(
         s["run"] for s in jobs["build-server"]["steps"]
         if s.get("name") == "Smoke-test install.sh & installed imp server"
     )
+
+    # Under default [ui].device_auth = true, validate_auth_dir_outside_stores
+    # rejects any --state store whose parent directory contains auth_dir
+    # (${XDG_CONFIG_HOME:-$HOME/.config}/impromptu/auth).
+    def check_state_outside_auth_dir(script, label):
+        env_vars = {
+            "RUNNER_TEMP": "/runner_temp",
+            "GITHUB_WORKSPACE": "/workspace",
+        }
+        cwd = "/workspace"
+        var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+        assign_re = re.compile(
+            r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:\"([^\"]*)\"|'([^']*)'|([^\s#]+))$"
+        )
+        inline_env_re = re.compile(
+            r"\b(XDG_CONFIG_HOME|HOME)=(?:\"([^\"]*)\"|'([^']*)'|(\S+))"
+        )
+        cd_re = re.compile(r"^cd\s+(?:\"([^\"]*)\"|'([^']*)'|([^\s#;&|]+))$")
+        state_re = re.compile(
+            r"(?:^|\s)--state(?:=|\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\s;&|]+))"
+        )
+
+        def expand(val, mapping):
+            return var_re.sub(
+                lambda m: mapping.get(m.group(1) or m.group(2), m.group(0)),
+                val,
+            )
+
+        def unquote_expand(groups, mapping):
+            dq, sq, bare = groups
+            if sq is not None:
+                return sq
+            return expand(dq if dq is not None else (bare or ""), mapping)
+
+        checked = 0
+        errors = []
+        joined = re.sub(r"\\\n[ \t]*", " ", script)
+        for raw_line in joined.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            am = assign_re.match(line)
+            if am:
+                env_vars[am.group(1)] = unquote_expand(am.groups()[1:], env_vars)
+                continue
+            cm = cd_re.match(line)
+            if cm:
+                target = unquote_expand(cm.groups(), env_vars)
+                if "$" not in target:
+                    cwd = posixpath.normpath(posixpath.join(cwd, target))
+                continue
+            if re.search(r"\bgh\s+(?:issue|pr)\s+list\b", line):
+                continue
+            matches = list(state_re.finditer(line))
+            if not matches:
+                continue
+            cmd_env = dict(env_vars)
+            for im in inline_env_re.finditer(line):
+                cmd_env[im.group(1)] = unquote_expand(im.groups()[1:], env_vars)
+            for sm in matches:
+                raw_state = unquote_expand(sm.groups(), cmd_env)
+                if raw_state == ":memory:" or "://" in raw_state:
+                    continue
+                if "$" in raw_state:
+                    errors.append(f"{label}: unresolved variable in --state {raw_state!r}")
+                    continue
+                auth_candidates = []
+                if "XDG_CONFIG_HOME" in cmd_env:
+                    auth_candidates.append((
+                        "XDG_CONFIG_HOME",
+                        posixpath.join(cmd_env["XDG_CONFIG_HOME"], "impromptu", "auth"),
+                    ))
+                if "HOME" in cmd_env:
+                    auth_candidates.append((
+                        "HOME",
+                        posixpath.join(cmd_env["HOME"], ".config", "impromptu", "auth"),
+                    ))
+                if not auth_candidates:
+                    continue
+                checked += 1
+                store_parent = pathlib.PurePosixPath(
+                    posixpath.normpath(posixpath.join(cwd, raw_state))
+                ).parent
+                for src, raw_auth in auth_candidates:
+                    if "$" in raw_auth:
+                        errors.append(f"{label}: unresolved variable in {src} ({raw_auth!r})")
+                        continue
+                    auth_dir = pathlib.PurePosixPath(
+                        posixpath.normpath(posixpath.join(cwd, raw_auth))
+                    )
+                    if auth_dir.is_relative_to(store_parent) or store_parent.is_relative_to(auth_dir):
+                        errors.append(
+                            f"{label}: {src} auth_dir '{auth_dir}' overlaps --state parent '{store_parent}'"
+                        )
+        return checked, errors
+
+    smoke_checked = 0
+    state_errors = []
+    for wf_path in sorted(path.parent.glob("*.yml")):
+        wf_doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        for job_id, job in (wf_doc.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                run_body = step.get("run")
+                if not isinstance(run_body, str):
+                    continue
+                step_name = step.get("name", "<unnamed>")
+                cnt, errs = check_state_outside_auth_dir(
+                    run_body, f"{wf_path.name}:{job_id}:{step_name}"
+                )
+                if wf_path == path and step_name == "Smoke-test install.sh & installed imp server":
+                    smoke_checked += cnt
+                state_errors.extend(errs)
+    assert not state_errors, "workflow --state/auth_dir overlap:\n" + "\n".join(state_errors)
+    assert smoke_checked >= 1 + len(extra_build_expected), (
+        f"expected --state check in build-server and all fallback smoke steps, got {smoke_checked}"
+    )
+    for bad_state in (
+        '"${SMOKE_DIR}/store.db"',
+        '"store.db"',
+        '"${SMOKE_STATE}/../store.db"',
+        '"${SMOKE_CFG}/impromptu/auth/store.db"',
+    ):
+        bad_script = re.sub(r'--state\s+"[^"]+"', f"--state {bad_state}", smoke_script)
+        _, bad_errs = check_state_outside_auth_dir(bad_script, "negative")
+        assert bad_errs, f"expected overlap error for --state {bad_state}"
+
+    # Verify the extracted Rosetta sysctl shim makes install.sh select x86_64-apple-darwin.
     shim_m = re.search(r"<<'SHIM'\n(.*?)\nSHIM", smoke_script, re.S)
     assert shim_m is not None, "missing Rosetta sysctl shim in smoke-test step"
     shim_dir = tmp / "rosetta_shim"

@@ -628,7 +628,7 @@ jobs:
           IMP_DIE_WITH_PARENT=1 ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" serve ui \
             --bind 127.0.0.1 \
             --port "${PORT}" \
-            --state "${SMOKE_DIR}/store.db" \
+            --state "${SMOKE_STATE}/store.db" \
             --no-hot-reload >"${SMOKE_DIR}/ui.log" 2>&1 &
           SRV_PID=$!
           trap 'kill "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
