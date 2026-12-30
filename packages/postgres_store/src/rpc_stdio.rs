@@ -28,7 +28,8 @@ use impromptu_core::state::{
     has_registered_scratch_simulator, host_protected_writes_rules, is_actor_principal,
     is_agent_principal, is_authorized_self_target_caller, is_effective_multi_user_backend,
     is_human_principal, is_policy_node_id, is_remote_store_target, is_store_principal,
-    node_has_visibility_marker, node_tag_entries_backend, normalize_tag, normalize_tags,
+    node_has_visibility_marker, node_tag_entries_backend, node_visibility_markers, normalize_tag,
+    normalize_tags,
     owned_agent_namespace_owner, parse_actor_state_node_id, parse_owned_agent_id, redact_store_uri,
     redact_uri_passwords_in_text, resolve_store_members_caller_auth, rpc_error_to_commit,
     self_pk_op_matches_caller, simulate_scratch_with_registered, stamp_ops_for_caller,
@@ -1006,11 +1007,16 @@ fn is_mutable_tag(rules: &ProtectedWritesRules, tag: &str) -> bool {
 }
 
 const STORE_NODE_ID_PREFIX: &str = "store:";
+/// Wire-compatible mirror of the host's volatile boot-scoped HPKE public-key node ID.
+const HOST_SEAL_KEY_NODE_ID: &str = "system:host_seal_key";
+/// Sole principal permitted to publish and CAS-rotate `system:host_seal_key`.
+const HOST_SEAL_KEY_WRITER_PRINCIPAL: &str = "agent:lead";
 
 fn is_protected_node_id(rules: &ProtectedWritesRules, id: &str) -> bool {
     let clean = id.trim();
     !clean.is_empty()
         && (clean.starts_with(STORE_NODE_ID_PREFIX)
+            || clean == crate::migrate::SYSTEM_MAINTENANCE_NODE_ID
             || is_policy_node_id(clean)
             || rules
                 .protected_node_id_prefixes
@@ -1094,10 +1100,97 @@ fn is_self_or_owned_actor_node(caller: &str, nid: &str) -> bool {
             && owned_agent_namespace_owner(nid).is_some_and(|o| o.eq_ignore_ascii_case(caller)))
 }
 
+fn is_host_seal_key_self_access(principal: &str, node_id: &str, node_owner: &str) -> bool {
+    principal.trim() == HOST_SEAL_KEY_WRITER_PRINCIPAL
+        && node_id.trim() == HOST_SEAL_KEY_NODE_ID
+        && node_owner.trim() == HOST_SEAL_KEY_WRITER_PRINCIPAL
+}
+
+fn tags_have_owner_only(tags: &[String]) -> bool {
+    node_visibility_markers(tags, &Value::Null)
+        .iter()
+        .any(|m| m == "owner_only")
+}
+
+/// Requires an exact single-prefix `visibility:owner_only` or `visibility:owner-only` tag so
+/// malformed double-prefixed tags cannot satisfy the write gate while bypassing `Node::has_tag`.
+fn has_canonical_owner_only_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        normalize_tag(t)
+            .is_ok_and(|n| matches!(n.as_str(), "visibility:owner_only" | "visibility:owner-only"))
+    })
+}
+
+/// Denies any node mutation on `system:host_seal_key` from callers other than `agent:lead`,
+/// returning `OPAQUE_PERMISSION_DENIED` for unprivileged callers so absent and present denials
+/// match.
+fn check_host_seal_key_callers(
+    caller: &str,
+    is_privileged: bool,
+    ops: &[CommitOp],
+) -> Result<(), CommitError> {
+    if caller == HOST_SEAL_KEY_WRITER_PRINCIPAL {
+        return Ok(());
+    }
+    let touches = ops.iter().any(|op| {
+        let target = match op {
+            CommitOp::PutNode { id, .. } => id.as_deref().map(str::trim),
+            CommitOp::PatchNode { id, .. }
+            | CommitOp::DeleteNode { id, .. }
+            | CommitOp::AddTags { id, .. }
+            | CommitOp::RemoveTags { id, .. } => Some(id.trim()),
+            _ => None,
+        };
+        target == Some(HOST_SEAL_KEY_NODE_ID)
+    });
+    if !touches {
+        return Ok(());
+    }
+    if !is_privileged {
+        return Err(CommitError::PermissionDenied(
+            OPAQUE_PERMISSION_DENIED.to_string(),
+        ));
+    }
+    Err(deny(format!(
+        "caller '{caller}' cannot modify '{HOST_SEAL_KEY_NODE_ID}' (writable solely by {HOST_SEAL_KEY_WRITER_PRINCIPAL})"
+    )))
+}
+
+fn check_table_write_access(
+    rules: &ProtectedWritesRules,
+    table: &str,
+    silent: bool,
+    caller: &str,
+    is_privileged: bool,
+    multi_user: bool,
+) -> Result<String, CommitError> {
+    let t = table.trim().to_ascii_lowercase();
+    if silent && t == STORE_MEMBERS_TABLE {
+        return Err(deny(
+            "silent writes to 'store_members' are forbidden (table events are required for membership and ACL invalidation)"
+                .into(),
+        ));
+    }
+    if (t == STORE_MEMBERS_TABLE
+        || rules
+            .human_only_tables
+            .iter()
+            .any(|ht| ht.eq_ignore_ascii_case(&t)))
+        && !is_privileged
+    {
+        let req = if multi_user { "owner" } else { "human" };
+        return Err(deny(format!(
+            "table '{table}' requires {req} or store caller, got '{caller}'"
+        )));
+    }
+    Ok(t)
+}
+
 fn check_node_vis(caller: &str, node: &Node, is_privileged: bool) -> Result<(), CommitError> {
     if (node_has_visibility_marker(node, "owner_only")
         || node_has_visibility_marker(node, "owner-only"))
         && !is_privileged
+        && !is_host_seal_key_self_access(caller, &node.id, &node.owner)
     {
         return Err(deny(format!(
             "caller '{caller}' cannot modify owner-only node '{}'",
@@ -1455,12 +1548,35 @@ fn authorize_and_validate_commit(
         }
     }
 
+    // Reject silent or unprivileged `store_members` mutations before `validate_commit_inputs`
+    // (zero backend reads) so padded/mixed-case variants like `" STORE_MEMBERS "` fail with
+    // `PermissionDenied` instead of `Validation` (privileged non-silent variants still fail
+    // `validate_sql_ident` below).
+    for op in ops {
+        if let CommitOp::TablePut { table, silent, .. }
+        | CommitOp::TablePatch { table, silent, .. }
+        | CommitOp::TableDelete { table, silent, .. } = op
+        {
+            if table.trim().eq_ignore_ascii_case(STORE_MEMBERS_TABLE) {
+                check_table_write_access(
+                    &rules,
+                    table,
+                    *silent,
+                    &caller,
+                    is_privileged,
+                    multi_user,
+                )?;
+            }
+        }
+    }
+
     // Validate structural precondition/op syntax (and multi-user principal rules) before probing
     // `backend` so invalid IDs (e.g. `NodeVersion { id: "a b" }`) return `Validation`, not `Backend`.
     validate_commit_inputs(preconditions, &pre_stamped)?;
     if multi_user {
         validate_multi_user_commit(Some(&caller), &pre_stamped)?;
     }
+    check_host_seal_key_callers(&caller, is_privileged, ops)?;
 
     // Reject visibility probes in preconditions with opaque denial.
     for p in preconditions {
@@ -1502,6 +1618,9 @@ fn authorize_and_validate_commit(
                 let clean_id = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 if let Some(nid) = clean_id {
                     check_state_namespace(nid, &caller)?;
+                    if nid == HOST_SEAL_KEY_NODE_ID && !has_canonical_owner_only_tag(&norm_tags) {
+                        return Err(deny(format!("'{nid}' must carry visibility:owner_only")));
+                    }
                     if (nid.starts_with("human:") || nid.starts_with("agent:"))
                         && !is_privileged
                         && !is_self_or_owned_actor_node(&caller, nid)
@@ -1667,6 +1786,15 @@ fn authorize_and_validate_commit(
                 } else {
                     read_active_node(backend, nid)?
                 };
+                if nid == HOST_SEAL_KEY_NODE_ID
+                    && !existing
+                        .as_ref()
+                        .is_some_and(|cur| has_canonical_owner_only_tag(&cur.tags))
+                {
+                    return Err(deny(format!(
+                        "'{nid}' must exist and carry visibility:owner_only before patch"
+                    )));
+                }
                 match existing {
                     Some(mut cur) => {
                         check_node_vis_opaque(&caller, &cur, is_privileged)?;
@@ -1803,6 +1931,13 @@ fn authorize_and_validate_commit(
                 let nid = id.trim();
                 check_state_namespace(nid, &caller)?;
                 let norm = normalize_tags(tags).map_err(CommitError::Validation)?;
+                if nid == HOST_SEAL_KEY_NODE_ID
+                    && (tags_have_owner_only(&norm) || tags_have_owner_only(tags))
+                {
+                    return Err(deny(format!(
+                        "cannot strip visibility:owner_only from '{nid}'"
+                    )));
+                }
                 if (nid.starts_with("human:") || nid.starts_with("agent:"))
                     && !is_privileged
                     && !is_self_or_owned_actor_node(&caller, nid)
@@ -1914,24 +2049,14 @@ fn authorize_and_validate_commit(
             | CommitOp::TableDelete {
                 table, pk, silent, ..
             } => {
-                let t = table.trim().to_ascii_lowercase();
-                if *silent && t == STORE_MEMBERS_TABLE {
-                    return Err(deny(
-                        "silent writes to 'store_members' are forbidden (table events are required for membership and ACL invalidation)"
-                            .into(),
-                    ));
-                }
-                if rules
-                    .human_only_tables
-                    .iter()
-                    .any(|ht| ht.eq_ignore_ascii_case(&t))
-                    && !is_privileged
-                {
-                    let req = if multi_user { "owner" } else { "human" };
-                    return Err(deny(format!(
-                        "table '{table}' requires {req} or store caller, got '{caller}'"
-                    )));
-                }
+                let t = check_table_write_access(
+                    &rules,
+                    table,
+                    *silent,
+                    &caller,
+                    is_privileged,
+                    multi_user,
+                )?;
                 let enforce_self_pk = multi_user || !is_privileged;
                 if enforce_self_pk
                     && rules
