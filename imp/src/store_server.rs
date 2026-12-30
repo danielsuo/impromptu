@@ -1891,6 +1891,9 @@ pub async fn try_run_store_cli_from_env() -> Option<Result<(), String>> {
 pub const COLOCATED_STORE_UID_HEADER: &str = STORE_UID_HEADER;
 /// Header marking requests arriving through Tailscale Funnel (never stripped via `Connection`).
 pub const COLOCATED_TAILSCALE_FUNNEL_HEADER: &str = "tailscale-funnel-request";
+pub use crate::cli::setup_tailscale::{
+    COLOCATED_LOOPBACK_AUTO_AUTH_HEADER, COLOCATED_LOOPBACK_AUTO_AUTH_PROXY_GATED,
+};
 
 const COLOCATED_LOOPBACK_BIND: &str = "127.0.0.1:0";
 const COLOCATED_AUTH_COOKIES: [&str; 4] = [
@@ -2454,15 +2457,18 @@ pub struct SupervisedAuthMode {
     pub allow_remote: bool,
     /// Persistent `DeviceAuthStore` directory when `[ui].device_auth = true`.
     pub device_auth_dir: Option<PathBuf>,
-    /// Configured `[ui].trusted_proxies` (applied only when `allow_auto_bearer` is `false`).
+    /// Configured `[ui].trusted_proxies` (honored for forwarded `Origin` / `X-Forwarded-*` /
+    /// `; Secure` handling; forwarded requests never receive loopback-only `auto_bearer`).
     pub trusted_proxies: Vec<String>,
     /// Lowercased `[store.http.auth.proxy].header` when proxy identity auth is enabled.
     pub proxy_auth_header: Option<String>,
 }
 
-/// Resolves whether an `imp up` loopback triad may use same-origin loopback
-/// `auto_bearer` injection, failing closed whenever explicit auth, remote
-/// access, external Store auth, or multi-user tenancy is configured.
+/// Resolves whether an `imp up` triad may use direct, unforwarded, same-origin
+/// loopback `auto_bearer` injection, failing closed on explicit `allow_remote`,
+/// env UI auth tokens, standalone config `auth_token` without explicit
+/// `device_auth = true`, proxy/remote `public_url` without `device_auth`,
+/// external Store auth, or multi-user tenancy.
 pub fn resolve_supervised_auth_mode(
     config_path: Option<&Path>,
     default_config_dir: &Path,
@@ -2496,8 +2502,9 @@ pub(crate) fn resolve_supervised_auth_mode_with_env(
     };
     let allow_unauthenticated = ui_sec.allow_unauthenticated.unwrap_or(false);
     let device_auth = ui_sec.device_auth.unwrap_or(!allow_unauthenticated);
+    let explicit_device_auth = ui_sec.device_auth == Some(true);
     let allow_remote = ui_sec.allow_remote.unwrap_or(false);
-    let has_auth_token = env_has_ui_token || non_empty_trimmed(ui_sec.auth_token.as_deref()).is_some();
+    let has_config_auth_token = non_empty_trimmed(ui_sec.auth_token.as_deref()).is_some();
     let has_trusted_proxies = !ui_sec.trusted_proxies.is_empty();
     let has_remote_public_url = has_non_loopback_public_url(ui_sec.public_url.as_deref());
     let any_external_auth = http_cfg.auth.oidc.enabled
@@ -2522,12 +2529,22 @@ pub(crate) fn resolve_supervised_auth_mode_with_env(
         None
     };
     // `device_auth` defaults to `true` so `DeviceAuthStore` is mounted for `imp pair` out of
-    // the box; pure single-user loopback still keeps seamless `auto_bearer`, while any remote,
-    // proxy, public-URL, token, external-auth, or multi-user posture fails closed.
+    // the box, and `imp up` (via `setup_tailscale` / `converge_ui_pairing_config`) also writes
+    // `device_auth = true`, `trusted_proxies = ["127.0.0.1/32", "::1/128"]`, a non-loopback
+    // `public_url`, and a fallback `auth_token` (consumed only by standalone colocated `imp ui`;
+    // supervised `imp state` uses `run/store_auth.toml` + `DeviceAuthStore`). Keep seamless
+    // `auto_bearer` strictly for direct, unforwarded, same-origin loopback requests in single-user
+    // `imp up` when `device_auth` gates remote/forwarded traffic; fail closed on explicit
+    // `allow_remote`, env UI token, standalone config `auth_token` without explicit
+    // `device_auth = true`, proxy/remote `public_url` without `device_auth`, external auth,
+    // or multi-user tenancy.
+    let config_token_blocks_loopback = has_config_auth_token && !explicit_device_auth;
+    let remote_or_proxy_without_device_auth =
+        (has_trusted_proxies || has_remote_public_url) && !device_auth;
     let allow_auto_bearer = !allow_remote
-        && !has_auth_token
-        && !has_trusted_proxies
-        && !has_remote_public_url
+        && !env_has_ui_token
+        && !config_token_blocks_loopback
+        && !remote_or_proxy_without_device_auth
         && !any_external_auth
         && !server_mu;
     Ok(SupervisedAuthMode {
@@ -2678,11 +2695,12 @@ impl ColocatedProxyPolicy {
         trusted_proxies: &[String],
         proxy_auth_header: Option<String>,
     ) -> Result<Self, String> {
+        let effective_proxies = if auto_bearer.is_some() { &[][..] } else { trusted_proxies };
         Self::for_supervised_store(
             store_id,
             upstream_url,
             auto_bearer,
-            trusted_proxies,
+            effective_proxies,
             proxy_auth_header,
             ProxyOriginScope::LoopbackOnly,
         )
@@ -2707,19 +2725,16 @@ impl ColocatedProxyPolicy {
                 "supervised proxy upstream '{upstream_url}' must be a loopback http:// origin"
             ));
         }
-        let parsed_proxies = if let Some(ref tok) = auto_bearer {
+        if let Some(ref tok) = auto_bearer {
             BearerToken::new(tok.as_str())
                 .map_err(|e| format!("invalid supervised owner bearer token: {e}"))?;
-            Vec::new()
-        } else {
-            let mut out = Vec::with_capacity(trusted_proxies.len());
-            for raw in trusted_proxies {
-                let cidr = IpCidr::from_str(raw)
-                    .map_err(|e| format!("invalid trusted proxy CIDR '{raw}': {e}"))?;
-                out.push(cidr);
-            }
-            out
-        };
+        }
+        let mut parsed_proxies = Vec::with_capacity(trusted_proxies.len());
+        for raw in trusted_proxies {
+            let cidr = IpCidr::from_str(raw)
+                .map_err(|e| format!("invalid trusted proxy CIDR '{raw}': {e}"))?;
+            parsed_proxies.push(cidr);
+        }
         let mut stores = BTreeMap::new();
         stores.insert(
             store_id.to_string(),
@@ -2746,6 +2761,13 @@ impl ColocatedProxyPolicy {
             cidr.contains(IpAddr::V4(Ipv4Addr::LOCALHOST))
                 || cidr.contains(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
         })
+    }
+
+    /// Returns `true` when `auto_bearer` is restricted strictly to direct,
+    /// unforwarded loopback requests and a loopback reverse proxy CIDR is loaded
+    /// (so forwarded Tailscale Serve traffic is gated behind `device_auth`).
+    pub fn is_loopback_proxy_auth_gated(&self) -> bool {
+        self.0.auto_bearer_loopback_only && self.has_loopback_trusted_proxy()
     }
 
     fn match_store<'a>(&self, path: &'a str) -> Option<(&'a str, &'a str, &ColocatedProxyStore)> {
@@ -2810,14 +2832,17 @@ impl ColocatedProxyPolicy {
             Ok(https) => resolve_effective_origin(req, trusted_proxy, https),
             Err(_) => None,
         };
+        let is_forwarded = req.has_any_forwarded_header
+            || !req.x_forwarded_hosts.is_empty()
+            || !req.x_forwarded_protos.is_empty();
         let peer_is_loopback = req.peer_ip.is_some_and(is_loopback_ip);
         let is_direct_loopback = peer_is_loopback
             && expected.as_ref().is_some_and(|(_, h)| is_loopback_host(h))
-            && !(trusted_proxy && req.has_any_forwarded_header);
+            && !(trusted_proxy && is_forwarded);
         // Direct unforwarded cleartext LAN HTTP must omit `; Secure` so iOS WKWebView
         // (`SessionCookie.parse`) and mobile Safari/Chrome store session/device cookies.
         // HTTPS, forwarded, Tailscale, and public hosts always enforce `; Secure`.
-        let is_direct_lan = !req.has_any_forwarded_header
+        let is_direct_lan = !is_forwarded
             && req.peer_ip.is_some_and(is_local_cleartext_ip)
             && expected.as_ref().is_some_and(|(_, h)| is_lan_cleartext_host(h));
         let force_secure_cookie = is_https || (!is_direct_loopback && !is_direct_lan);
@@ -2869,8 +2894,18 @@ impl ColocatedProxyPolicy {
                 use crate::cli::pair::{classify_pair_host, PairHostKind};
                 matches!(classify_pair_host(h), PairHostKind::Lan | PairHostKind::Tailscale)
             });
+        let is_public_pair_exchange =
+            matches!(store_rest, "api/auth/pair/web" | "api/auth/pair/exchange");
         let auto_bearer_eligible = if self.0.auto_bearer_loopback_only {
-            peer_is_loopback && !host_is_local_non_loopback
+            // Forwarded requests from a trusted loopback proxy (e.g. Tailscale Serve)
+            // bypass `auto_bearer` completely and fall through to standard `device_auth`
+            // + same-origin `Origin` rewriting below. Unforwarded (or untrusted-proxy)
+            // unknown Hosts still enter `verify_same_origin(..., LoopbackOnly, false, ...)`
+            // so DNS-rebinding attempts fail 403, while `can_inject` requires `!is_forwarded`.
+            peer_is_loopback
+                && !(is_forwarded && trusted_proxy)
+                && !host_is_local_non_loopback
+                && !is_public_pair_exchange
         } else {
             true
         };
@@ -2887,23 +2922,31 @@ impl ColocatedProxyPolicy {
         let mut rewrite_origin = None;
         if wants_auto_bearer {
             proto_res?;
-            let bearer_scope = if self.0.auto_bearer_loopback_only {
-                ProxyOriginScope::LoopbackOnly
+            let (bearer_scope, bearer_trusted_proxy) = if self.0.auto_bearer_loopback_only {
+                (ProxyOriginScope::LoopbackOnly, false)
             } else {
-                self.0.origin_scope
+                (self.0.origin_scope, trusted_proxy)
             };
             let had_origin = verify_same_origin(
                 req,
                 expected.as_ref(),
                 bearer_scope,
-                trusted_proxy,
+                bearer_trusted_proxy,
                 !is_safe_method,
             )?;
-            if (!req.has_any_forwarded_header || trusted_proxy)
-                && (!self.0.auto_bearer_loopback_only
-                    || (peer_is_loopback
-                        && expected.as_ref().is_some_and(|(_, h)| is_loopback_host(h))))
-            {
+            let can_inject = if self.0.auto_bearer_loopback_only {
+                peer_is_loopback
+                    && !is_forwarded
+                    && !is_https
+                    && expected.as_ref().is_some_and(|(_, h)| is_loopback_host(h))
+            } else {
+                // Keep standalone colocated policy keyed on `has_any_forwarded_header`:
+                // live middleware folds `x-forwarded-{host,proto}` into it, while
+                // standalone adapters may clear it on a validated re-evaluation view
+                // that retains `x_forwarded_hosts`/`x_forwarded_protos`.
+                !req.has_any_forwarded_header || trusted_proxy
+            };
+            if can_inject {
                 inject_bearer = entry.auto_bearer.clone();
             }
             if had_origin {
@@ -4737,6 +4780,23 @@ mod colocated_tests {
         }).unwrap();
         assert!(untrusted_fwd_get.inject_bearer().is_none());
 
+        // Standalone colocated adapters may clear `has_any_forwarded_header` on a
+        // validated re-evaluation view while keeping `x_forwarded_{hosts,protos}` set;
+        // preserve `auto_bearer` injection there (unlike `auto_bearer_loopback_only`).
+        let remote_pol = test_policy("/imp", true, &[]);
+        let cleared_view = remote_pol.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/imp/stores/default/api/auth/status",
+            peer_ip: remote,
+            hosts: &[Some("ui.example.test")],
+            x_forwarded_hosts: &[Some("ui.example.test")],
+            x_forwarded_protos: &[Some("https")],
+            has_any_forwarded_header: false,
+            ..Default::default()
+        }).unwrap();
+        assert!(cleared_view.inject_bearer().is_some());
+        assert!(cleared_view.force_secure_cookie);
+
         // Spoofed Origin == upstream_origin rejected (even with Access-Control-Request-Method on POST).
         let spoof = p.evaluate(&ColocatedProxyReq {
             method: "POST",
@@ -5590,11 +5650,15 @@ mod colocated_tests {
             resolve_supervised_auth_mode_with_env(Some(&unauth_cfg), &cfg_dir, false, false).unwrap();
         assert!(unauth_mode.device_auth_dir.is_none());
 
-        // Every remote / proxy / public-URL / token / external-auth / multi-user config disables auto_bearer.
-        let cases = [
+        // Single-user `device_auth = true` configs hardened by Tailscale / `imp up --setup`
+        // (trusted_proxies, non-loopback public_url, and fallback config auth_token) KEEP
+        // direct-loopback `auto_bearer` while retaining `trusted_proxies` and `device_auth_dir`
+        // so `ColocatedProxyPolicy` gates all forwarded/LAN/Tailscale traffic behind `device_auth`.
+        let loopback_allowed_cases = [
             (
                 "device_auth_proxied",
                 "[ui]\ndevice_auth = true\ntrusted_proxies = [\"127.0.0.1/32\"]\n".to_string(),
+                cfg_dir.join("auth"),
             ),
             (
                 "device_auth_custom",
@@ -5602,6 +5666,40 @@ mod colocated_tests {
                     "[ui]\ndevice_auth = true\nauth_dir = {:?}\npublic_url = \"https://mac.tail1234.ts.net\"\n",
                     custom_auth.display().to_string()
                 ),
+                custom_auth.clone(),
+            ),
+            (
+                "tailscale_hardened",
+                format!(
+                    "[ui]\nport = 7700\ndevice_auth = true\ntrusted_proxies = [\"127.0.0.1/32\", \"::1/128\"]\npublic_url = \"https://mac.tail1234.ts.net\"\nauth_token = \"{}\"\n",
+                    "b".repeat(64)
+                ),
+                cfg_dir.join("auth"),
+            ),
+        ];
+        for (label, body, expected_dir) in loopback_allowed_cases {
+            let p = cfg_dir.join(format!("{label}.toml"));
+            std::fs::write(&p, body).unwrap();
+            let mode = resolve_supervised_auth_mode_with_env(Some(&p), &cfg_dir, false, false)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(mode.allow_auto_bearer, "{label} must keep direct-loopback auto_bearer");
+            assert_eq!(mode.device_auth_dir, Some(expected_dir), "{label}");
+        }
+
+        // Explicit allow_remote, standalone config auth_token (without explicit device_auth = true),
+        // proxy/remote public_url without device_auth, and external-auth configs disable auto_bearer.
+        let cases = [
+            (
+                "proxied_no_device_auth",
+                "[ui]\ndevice_auth = false\ntrusted_proxies = [\"127.0.0.1/32\"]\n".to_string(),
+            ),
+            (
+                "public_url_no_device_auth",
+                "[ui]\ndevice_auth = false\npublic_url = \"https://mac.tail1234.ts.net\"\n".to_string(),
+            ),
+            (
+                "auth_token_no_device_auth",
+                "[ui]\ndevice_auth = false\nauth_token = \"secret-token-value-123456\"\n".to_string(),
             ),
             ("allow_remote", "[ui]\nallow_remote = true\n".to_string()),
             ("auth_token", "[ui]\nauth_token = \"secret-token-value-123456\"\n".to_string()),
@@ -5615,11 +5713,7 @@ mod colocated_tests {
             let mode = resolve_supervised_auth_mode_with_env(Some(&p), &cfg_dir, false, false)
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert!(!mode.allow_auto_bearer, "{label} must disable auto_bearer");
-            if label == "device_auth_proxied" {
-                assert_eq!(mode.device_auth_dir, Some(cfg_dir.join("auth")));
-            } else if label == "device_auth_custom" {
-                assert_eq!(mode.device_auth_dir, Some(custom_auth.clone()));
-            } else if label == "proxy" {
+            if label == "proxy" {
                 assert_eq!(mode.proxy_auth_header.as_deref(), Some("x-remote-user"));
             }
         }
@@ -6039,17 +6133,119 @@ mod colocated_tests {
             }
         }
 
-        // Tailscale Serve via trusted loopback proxy propagates HTTPS origin & `; Secure`.
+        // Tailscale Serve via trusted loopback proxy with loopback-only auto_bearer active:
+        // direct unforwarded localhost/127.0.0.1 gets auto_bearer, while forwarded requests,
+        // spoofed-Host LAN/Tailscale peers, DNS rebinding, and pair/web NEVER get auto_bearer,
+        // and forwarded HTTPS origin + `; Secure` are still propagated.
         let ts_serve_pol = ColocatedProxyPolicy::for_supervised_store(
             "primary",
             "http://127.0.0.1:52342",
-            None,
+            Some(Zeroizing::new(tok.to_string())),
             &["127.0.0.1/32".to_string(), "::1/128".to_string()],
             None,
             ProxyOriginScope::LocalAndTailscale,
         )
         .unwrap();
         assert!(ts_serve_pol.has_loopback_trusted_proxy());
+        assert!(ts_serve_pol.is_loopback_proxy_auth_gated());
+        for host in ["localhost:7700", "127.0.0.1:7700"] {
+            let direct = ts_serve_pol
+                .evaluate(&ColocatedProxyReq {
+                    method: "GET",
+                    path: "/stores/primary/api/auth/status",
+                    peer_ip: lo,
+                    hosts: &[Some(host)],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(direct.inject_bearer(), Some(tok), "{host}");
+            // Public pairing exchange never receives auto_bearer even on direct loopback.
+            let lo_origin = format!("http://{host}");
+            let lo_pair = ts_serve_pol
+                .evaluate(&ColocatedProxyReq {
+                    method: "POST",
+                    path: "/stores/primary/api/auth/pair/web",
+                    peer_ip: lo,
+                    hosts: &[Some(host)],
+                    origins: &[Some(&lo_origin)],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(lo_pair.inject_bearer().is_none(), "{host}");
+            assert_eq!(lo_pair.rewrite_origin.as_deref(), Some("http://127.0.0.1:52342"));
+            // LAN/Tailscale peers spoofing a loopback Host NEVER receive auto_bearer.
+            for remote_peer in [lan_peer, ts_peer] {
+                let spoofed = ts_serve_pol
+                    .evaluate(&ColocatedProxyReq {
+                        method: "GET",
+                        path: "/stores/primary/api/auth/status",
+                        peer_ip: remote_peer,
+                        hosts: &[Some(host)],
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert!(spoofed.inject_bearer().is_none(), "{remote_peer:?} {host}");
+            }
+        }
+        // Unforwarded DNS rebinding is still rejected 403 even with 127.0.0.1/32 trusted.
+        assert!(matches!(
+            ts_serve_pol.evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("evil.example:7700")],
+                ..Default::default()
+            }),
+            Err(ColocatedProxyReject::Forbidden(_))
+        ));
+        // Any forwarded header from trusted 127.0.0.1 (even with rewritten loopback Host)
+        // withholds auto_bearer and enforces `; Secure`.
+        for fwd_req in [
+            ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                has_any_forwarded_header: true,
+                ..Default::default()
+            },
+            ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                x_forwarded_hosts: &[Some("localhost:7700")],
+                x_forwarded_protos: &[Some("https")],
+                ..Default::default()
+            },
+            ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("box.tail1234.ts.net")],
+                ..Default::default()
+            },
+        ] {
+            let act = ts_serve_pol.evaluate(&fwd_req).unwrap();
+            assert!(act.inject_bearer().is_none(), "{fwd_req:?}");
+            assert!(act.force_secure_cookie, "{fwd_req:?}");
+        }
+        let ts_pair_web = ts_serve_pol
+            .evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/auth/pair/web",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                origins: &[Some("https://box.tail1234.ts.net")],
+                x_forwarded_hosts: &[Some("box.tail1234.ts.net")],
+                x_forwarded_protos: &[Some("https")],
+                has_any_forwarded_header: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(ts_pair_web.inject_bearer().is_none());
+        assert_eq!(ts_pair_web.rewrite_origin.as_deref(), Some("http://127.0.0.1:52342"));
+        assert!(ts_pair_web.force_secure_cookie);
         let ts_serve_act = ts_serve_pol
             .evaluate(&ColocatedProxyReq {
                 method: "POST",

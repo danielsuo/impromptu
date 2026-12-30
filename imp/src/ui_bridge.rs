@@ -888,9 +888,13 @@ mod colocated {
             let store_uid_headers = collect_header(headers, impromptu::COLOCATED_STORE_UID_HEADER);
             let has_any_forwarded_header = !x_forwarded_hosts.is_empty()
                 || !x_forwarded_protos.is_empty()
-                || headers.contains_key("x-forwarded-for")
                 || headers.contains_key("forwarded")
-                || headers.contains_key("x-real-ip");
+                || headers.contains_key("x-real-ip")
+                || headers.contains_key("via")
+                || headers.keys().any(|k| {
+                    let n = k.as_str();
+                    n.starts_with("x-forwarded-") || n.starts_with("tailscale-")
+                });
             let view = impromptu::ColocatedProxyReq {
                 method: req.method().as_str(),
                 path: req.uri().path(),
@@ -950,7 +954,15 @@ mod colocated {
             req.headers_mut().remove(header::ACCEPT_ENCODING);
         }
 
+        let injected_bearer = action.inject_bearer().is_some();
         let mut resp = next.run(req).await;
+        resp.headers_mut().remove(impromptu::COLOCATED_LOOPBACK_AUTO_AUTH_HEADER);
+        if injected_bearer && policy.is_loopback_proxy_auth_gated() {
+            resp.headers_mut().insert(
+                HeaderName::from_static(impromptu::COLOCATED_LOOPBACK_AUTO_AUTH_HEADER),
+                HeaderValue::from_static(impromptu::COLOCATED_LOOPBACK_AUTO_AUTH_PROXY_GATED),
+            );
+        }
         if let Some(ref rewrite) = action.auth_rewrite {
             if resp.status() == StatusCode::OK
                 && !resp.headers().contains_key(header::CONTENT_ENCODING)

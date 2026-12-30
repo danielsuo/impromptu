@@ -412,6 +412,7 @@ pub use store_server::{
     ColocatedProxyReq, ColocatedStoreHttp, ColocatedStoreHttpOpts, ResolvedStoreBackend,
     RunningStoreHttpServer, StoreBackendCaps, StoreBackendEntry, StoreBackendOpenCtx,
     StoreBackendRegistry, StoreOpenerFactory, StoreServerCliOpts, UiDiscoveryGuard,
+    COLOCATED_LOOPBACK_AUTO_AUTH_HEADER, COLOCATED_LOOPBACK_AUTO_AUTH_PROXY_GATED,
     COLOCATED_STORE_UID_HEADER, COLOCATED_TAILSCALE_FUNNEL_HEADER, ENV_IMP_DATABASE_URL,
 };
 pub use ui_static::{

@@ -1227,6 +1227,52 @@ pub async fn send_supervise_request(
 // `SuperviseRunner` (`imp up`) Triad Process Orchestration
 // ---------------------------------------------------------------------------
 
+/// Controls the remote-device pairing section printed in `imp up`'s text ready banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpReadyPairMode {
+    /// Mint and print a non-blocking single-use QR + link + short code when 0 active
+    /// devices are paired; otherwise print the reachable URL + `Run imp pair to add another device`.
+    AutoWhenUnpaired,
+    /// Print the reachable URL + `Run imp pair to add another device` without minting a code.
+    CompactOnly,
+    /// Print only the local `This computer` line (e.g. when `--pair` output immediately follows).
+    LocalOnly,
+}
+
+/// Optional context for rendering `imp up`'s human-facing ready access banner.
+#[derive(Clone, Copy)]
+pub(crate) struct UpReadyBannerCtx<'a> {
+    pub ui: Option<&'a dyn crate::UiBackend>,
+    pub cfg: Option<&'a Path>,
+    pub store: Option<&'a Path>,
+    pub principal: Option<&'a str>,
+    pub mode: UpReadyPairMode,
+    pub allow_tailscale_probe: bool,
+}
+
+/// Formats a loopback or wildcard UI URL as `http://localhost:<port>` for human
+/// display while leaving explicit non-loopback URLs unchanged. Returns
+/// `(display_url, is_loopback)`.
+pub(crate) fn format_local_browser_url(ui_url: &str) -> (String, bool) {
+    let trimmed = ui_url.trim().trim_end_matches('/');
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        return (trimmed.to_string(), false);
+    };
+    let is_local = parsed.host_str().is_some_and(|h| {
+        if is_loopback_host(h) {
+            return true;
+        }
+        h.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified())
+    });
+    if is_local && parsed.set_host(Some("localhost")).is_ok() {
+        return (parsed.as_str().trim_end_matches('/').to_string(), true);
+    }
+    (trimmed.to_string(), is_local)
+}
+
 pub struct SuperviseRunner {
     pub layout: SuperviseLayout,
     pub supervised: bool,
@@ -1356,7 +1402,10 @@ impl SuperviseRunner {
         Ok(ready)
     }
 
-    fn run_detached_parent(&self) -> Result<(), String> {
+    pub(crate) async fn run_detached_parent(
+        &self,
+        banner: Option<UpReadyBannerCtx<'_>>,
+    ) -> Result<Value, String> {
         let ready = self.spawn_detached_until_ready()?;
 
         match self.output_format {
@@ -1366,13 +1415,15 @@ impl SuperviseRunner {
             OutputFormat::Text => {
                 let t = crate::cli::style::Theme::stdout();
                 let ui_url = ready["ui_url"].as_str().unwrap_or("");
+                let ui_bind = ready["ui_bind"].as_str().unwrap_or(&self.layout.ui_bind);
+                let (display_ui_url, _) = format_local_browser_url(ui_url);
                 let store_url = ready["store_url"].as_str().unwrap_or("");
                 let sock = self.layout.supervise_sock.display().to_string();
                 if t.is_human() {
                     let badge = t.ok(&format!("{} detached", t.glyphs().ok));
                     let path_max = t.columns.saturating_sub(16).max(20);
                     let rows = [
-                        ("UI", t.code(ui_url)),
+                        ("UI", t.code(&display_ui_url)),
                         ("Store", t.accent(store_url)),
                         ("PID", t.bold(&ready["supervisor_pid"].to_string())),
                         ("Socket", t.dim(&t.fit_path(&sock, path_max))),
@@ -1381,18 +1432,36 @@ impl SuperviseRunner {
                 } else {
                     println!(
                         "Impromptu detached supervisor started (pid={}, ui={}, store={}, sock={})",
-                        ready["supervisor_pid"], ui_url, store_url, sock
+                        ready["supervisor_pid"], display_ui_url, store_url, sock
                     );
+                }
+                if let Some(ctx) = banner.filter(|_| !self.supervised && !crate::cli::style::is_agent())
+                {
+                    crate::cli::lifecycle::print_up_ready_access_banner(
+                        &self.layout,
+                        ui_url,
+                        ui_bind,
+                        ctx,
+                    )
+                    .await;
                 }
             }
         }
         let _ = std::io::stdout().flush();
-        Ok(())
+        Ok(ready)
     }
 
     pub async fn run(&self) -> Result<(), String> {
+        self.run_with_ready_banner(None).await
+    }
+
+    pub(crate) async fn run_with_ready_banner(
+        &self,
+        banner: Option<UpReadyBannerCtx<'_>>,
+    ) -> Result<(), String> {
         if self.detach && std::env::var_os(ENV_SUPERVISE_DETACHED).is_none() {
-            return self.run_detached_parent();
+            let _ = self.run_detached_parent(banner).await?;
+            return Ok(());
         }
 
         let _recovery = recover_update_journal_on_boot(&self.layout)?;
@@ -1416,7 +1485,14 @@ impl SuperviseRunner {
         ));
 
         let res = self
-            .run_supervision_loop(imp_bin, &boot, &status_state, &shutdown_notify, update_rx)
+            .run_supervision_loop(
+                imp_bin,
+                &boot,
+                &status_state,
+                &shutdown_notify,
+                update_rx,
+                banner,
+            )
             .await;
 
         ipc_stop.cancel();
@@ -1506,6 +1582,7 @@ impl SuperviseRunner {
         status_state: &Arc<Mutex<SupervisorStatusState>>,
         shutdown_notify: &Arc<Notify>,
         mut update_rx: tokio::sync::mpsc::UnboundedReceiver<SupervisorControlMsg>,
+        banner: Option<UpReadyBannerCtx<'_>>,
     ) -> Result<(), String> {
         let mut triad = TriadChildren::new();
         let setup_notify = Arc::clone(&triad.setup_notify);
@@ -1552,6 +1629,7 @@ impl SuperviseRunner {
             OutputFormat::Json | OutputFormat::Jsonl => println!("{ready_json}"),
             OutputFormat::Text => {
                 let t = crate::cli::style::Theme::stdout();
+                let (display_ui_url, _) = format_local_browser_url(&ui_url);
                 let sock = self.layout.supervise_sock.display().to_string();
                 if t.is_human() {
                     let g = t.glyphs();
@@ -1566,18 +1644,30 @@ impl SuperviseRunner {
                         LeadAgentState::Stopped => format!("{} {}", t.dim(g.dot), t.dim(&lead_summary)),
                     };
                     let rows = [
-                        ("UI", t.code(&ui_url)),
+                        ("UI", t.code(&display_ui_url)),
                         ("Store", t.accent(&store_url)),
                         ("Lead", lead_styled),
                         ("Socket", t.dim(&t.fit_path(&sock, path_max))),
                     ];
                     println!("{}", t.card("Impromptu triad", Some(&badge), &rows));
-                    println!("{}", t.dim("  Press Ctrl-C to stop all supervised processes."));
                 } else {
                     println!(
-                        "Impromptu triad ready: ui={ui_url} store={store_url} agent=lead lead={} (sock={sock})",
+                        "Impromptu triad ready: ui={display_ui_url} store={store_url} agent=lead lead={} (sock={sock})",
                         lead_snap.state.as_str()
                     );
+                }
+                if let Some(ctx) = banner.filter(|_| !self.supervised && !crate::cli::style::is_agent())
+                {
+                    crate::cli::lifecycle::print_up_ready_access_banner(
+                        &self.layout,
+                        &ui_url,
+                        &active_ui_bind,
+                        ctx,
+                    )
+                    .await;
+                }
+                if t.is_human() {
+                    println!("{}", t.dim("  Press Ctrl-C to stop all supervised processes."));
                 }
             }
         }

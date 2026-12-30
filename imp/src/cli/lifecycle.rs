@@ -49,9 +49,10 @@ use super::setup::{
     feature = "pkg-swarm",
 ))]
 use crate::supervise::{
-    inspect_cli_slot_drift, list_quarantined_slots, remove_stale_supervise_socket,
-    send_supervise_request, LeadAgentState, ManagedProcSnapshot, SuperviseLayout, SuperviseRequest,
-    SuperviseRunner, UpArgs, ENV_SUPERVISE_DETACHED,
+    format_local_browser_url, inspect_cli_slot_drift, list_quarantined_slots,
+    remove_stale_supervise_socket, send_supervise_request, LeadAgentState, ManagedProcSnapshot,
+    SuperviseLayout, SuperviseRequest, SuperviseRunner, UpArgs, UpReadyBannerCtx, UpReadyPairMode,
+    ENV_SUPERVISE_DETACHED,
 };
 #[cfg(all(
     feature = "pkg-store",
@@ -793,10 +794,7 @@ fn print_tailscale_enabled_summary(
     }
     let t = style::Theme::stdout();
     let verb = if rep.already_configured { "active" } else { "enabled" };
-    let msg = format!(
-        "Tailscale HTTPS {verb}: {} -> {} (run 'imp pair' to show a pairing QR code)",
-        rep.https_url, rep.target_url
-    );
+    let msg = format!("Tailscale HTTPS {verb}: {} -> {}", rep.https_url, rep.target_url);
     if t.is_human() {
         println!("{}", t.ok_line(&msg));
     } else {
@@ -893,7 +891,7 @@ async fn maybe_prepare_first_run_and_tailscale(
     https_port: u16,
     fmt: OutputFormat,
     ui: Option<&dyn crate::UiBackend>,
-) -> Result<bool, String> {
+) -> Result<(bool, bool), String> {
     let env_flags = AutoUpEnvFlags::from_process();
     let cfg_exists = layout.config_path.is_some();
     let default_cfg = layout.config_dir.join("config.toml");
@@ -911,7 +909,7 @@ async fn maybe_prepare_first_run_and_tailscale(
         should_run_interactive_provider_setup(args, fmt, is_first_run, &env_flags);
     let want_auto_ts = should_auto_enable_tailscale(args, layout.ui_port, &env_flags);
     if !want_bootstrap && !want_migrate_bind && !want_walkthrough && !want_auto_ts {
-        return Ok(false);
+        return Ok((false, false));
     }
 
     let mut changed = false;
@@ -925,7 +923,7 @@ async fn maybe_prepare_first_run_and_tailscale(
         }
     }
     if !want_bootstrap && !want_walkthrough && !want_auto_ts {
-        return Ok(changed);
+        return Ok((changed, false));
     }
 
     let env = setup_env_with_ui(ui)?;
@@ -970,7 +968,7 @@ async fn maybe_prepare_first_run_and_tailscale(
         changed = true;
     }
 
-    Ok(changed)
+    Ok((changed, want_auto_ts))
 }
 
 #[cfg(all(
@@ -1206,7 +1204,17 @@ pub async fn run_up_command(
                     };
                     let show_progress = fmt == OutputFormat::Text;
                     let allow_interactive = !as_json && !args.non_interactive;
-                    let (pre_ts, already_spawned) = match super::setup_tailscale::setup_tailscale_cli_async(
+                    let ts_banner =
+                        resolve_up_ready_pair_mode(args, fmt, style::is_agent(), is_detached_child)
+                            .map(|mode| UpReadyBannerCtx {
+                                ui,
+                                cfg,
+                                store,
+                                principal,
+                                mode,
+                                allow_tailscale_probe: false,
+                            });
+                    let (pre_ts, retry_ready) = match super::setup_tailscale::setup_tailscale_cli_async(
                         &env,
                         &ts_opts,
                         show_progress,
@@ -1214,7 +1222,7 @@ pub async fn run_up_command(
                     )
                     .await
                     {
-                        Ok(rep) => (rep, false),
+                        Ok(rep) => (rep, None),
                         Err(err)
                             if can_restart
                                 && err.contains(
@@ -1229,7 +1237,15 @@ pub async fn run_up_command(
                             if !stopped {
                                 return Err(err);
                             }
-                            spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
+                            let ready = spawn_detached_for_up(
+                                args,
+                                cfg,
+                                store,
+                                fmt,
+                                as_json,
+                                ts_banner.filter(|_| args.pair),
+                            )
+                            .await?;
                             if args.pair {
                                 return run_ts_sub().await;
                             }
@@ -1241,17 +1257,18 @@ pub async fn run_up_command(
                                     allow_interactive,
                                 )
                                 .await?,
-                                true,
+                                Some(ready),
                             )
                         }
                         Err(err) => return Err(err),
                     };
-                    if !already_spawned {
+                    if retry_ready.is_none() {
                         if can_restart {
                             let _ =
                                 prepare_restart_for_layout(&runner.layout, cfg, store, fmt).await?;
                         }
-                        spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
+                        let _ =
+                            spawn_detached_for_up(args, cfg, store, fmt, as_json, ts_banner).await?;
                     }
                     if args.pair {
                         return run_ts_sub().await;
@@ -1260,6 +1277,15 @@ pub async fn run_up_command(
                         return style::print_json(&pre_ts);
                     }
                     print_tailscale_enabled_summary(&pre_ts, fmt);
+                    if let (Some(ready), Some(ctx)) = (retry_ready.as_ref(), ts_banner) {
+                        let fresh_layout =
+                            SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
+                        let ui_url = ready["ui_url"].as_str().unwrap_or("");
+                        let ui_bind = ready["ui_bind"]
+                            .as_str()
+                            .unwrap_or(&fresh_layout.ui_bind);
+                        print_up_ready_access_banner(&fresh_layout, ui_url, ui_bind, ctx).await;
+                    }
                     return Ok(());
                 }
                 // `--supervised` (or detached child) with a live supervisor: never stop or
@@ -1323,9 +1349,21 @@ pub async fn run_up_command(
                 args, &runner.layout, cfg, store, https_port, fmt, ui,
             )
             .await?;
-            spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
+            let pair_banner =
+                resolve_up_ready_pair_mode(args, fmt, style::is_agent(), is_detached_child).map(
+                    |mode| UpReadyBannerCtx {
+                        ui,
+                        cfg,
+                        store,
+                        principal,
+                        mode,
+                        allow_tailscale_probe: false,
+                    },
+                );
+            let _ = spawn_detached_for_up(args, cfg, store, fmt, as_json, pair_banner).await?;
         }
-        return run_up_pair(cfg, store, principal, fmt, args.non_interactive, ui).await;
+        return run_up_pair(cfg, store, principal, fmt, args.non_interactive || args.detach, ui)
+            .await;
     }
 
     let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
@@ -1366,8 +1404,9 @@ pub async fn run_up_command(
         ensure_ui_port_available(&runner.layout.ui_bind, runner.layout.ui_port, allow_non_loopback)
             .await?;
     }
-    if (can_restart || !already_live)
-        && maybe_prepare_first_run_and_tailscale(
+    let mut probed_tailscale = false;
+    if can_restart || !already_live {
+        let (changed, probed) = maybe_prepare_first_run_and_tailscale(
             args,
             &runner.layout,
             cfg,
@@ -1376,23 +1415,396 @@ pub async fn run_up_command(
             fmt,
             ui,
         )
-        .await?
-    {
-        let prev_bind = runner.layout.ui_bind.clone();
-        let prev_port = runner.layout.ui_port;
-        runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
-        if runner.layout.ui_bind != prev_bind || runner.layout.ui_port != prev_port {
-            let allow_non_loopback =
-                crate::supervise::validate_supervised_ui_bind(&runner.layout)?;
-            ensure_ui_port_available(
-                &runner.layout.ui_bind,
-                runner.layout.ui_port,
-                allow_non_loopback,
-            )
-            .await?;
+        .await?;
+        probed_tailscale = probed;
+        if changed {
+            let prev_bind = runner.layout.ui_bind.clone();
+            let prev_port = runner.layout.ui_port;
+            runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+            if runner.layout.ui_bind != prev_bind || runner.layout.ui_port != prev_port {
+                let allow_non_loopback =
+                    crate::supervise::validate_supervised_ui_bind(&runner.layout)?;
+                ensure_ui_port_available(
+                    &runner.layout.ui_bind,
+                    runner.layout.ui_port,
+                    allow_non_loopback,
+                )
+                .await?;
+            }
         }
     }
-    runner.run().await
+    let env_flags = AutoUpEnvFlags::from_process();
+    let ready_banner = resolve_up_ready_pair_mode(args, fmt, style::is_agent(), is_detached_child)
+        .map(|mode| UpReadyBannerCtx {
+            ui,
+            cfg,
+            store,
+            principal,
+            mode,
+            allow_tailscale_probe: should_probe_tailscale_for_ready_banner(
+                args,
+                &env_flags,
+                probed_tailscale,
+            ),
+        });
+    runner.run_with_ready_banner(ready_banner).await
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn resolve_up_ready_pair_mode(
+    args: &UpArgs,
+    fmt: OutputFormat,
+    is_agent: bool,
+    is_detached_child: bool,
+) -> Option<UpReadyPairMode> {
+    if fmt != OutputFormat::Text
+        || is_agent
+        || args.dry_run
+        || args.service
+        || args.supervised
+        || args.init_only
+        || is_detached_child
+    {
+        return None;
+    }
+    if args.pair {
+        return Some(UpReadyPairMode::LocalOnly);
+    }
+    if args.non_interactive {
+        return Some(UpReadyPairMode::CompactOnly);
+    }
+    Some(UpReadyPairMode::AutoWhenUnpaired)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn should_probe_tailscale_for_ready_banner(
+    args: &UpArgs,
+    env_flags: &AutoUpEnvFlags,
+    already_probed: bool,
+) -> bool {
+    !already_probed
+        && !args.tailscale
+        && !args.no_tailscale
+        && !args.localhost_only
+        && !env_flags.no_tailscale
+        && !env_flags.in_ci
+        && !env_flags.in_test
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn count_active_paired_devices(
+    devices: &[crate::widgets::PairedDeviceSummary],
+    now_ms: i64,
+) -> usize {
+    devices
+        .iter()
+        .filter(|d| d.revoked_at_ms.is_none() && now_ms < d.refresh_expires_at_ms)
+        .count()
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn build_up_pair_link(out: &crate::widgets::PairCreateOutput) -> String {
+    if let Some(ref web) = out.web_pair_url {
+        return web.clone();
+    }
+    let clean = out.base_url.trim_end_matches('/');
+    if super::pair::classify_pair_url(&out.base_url)
+        .is_some_and(|(_, kind)| kind == super::pair::PairHostKind::Lan)
+    {
+        return format!("{clean}/pair#code={}", out.qr_code);
+    }
+    format!("{clean}/pair")
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+enum UpReadyRemoteSection<'a> {
+    Hidden,
+    LocalOnlyHint,
+    Paired {
+        base_url: &'a str,
+    },
+    Offer {
+        pair_link: &'a str,
+        code: &'a str,
+        expires_in: u64,
+        qr: &'a super::pair::QrDisplay,
+    },
+    MintFailed {
+        base_url: &'a str,
+    },
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn render_up_ready_access_text(
+    local_url: &str,
+    local_no_pairing: bool,
+    remote: &UpReadyRemoteSection<'_>,
+) -> String {
+    let mut buf = if local_no_pairing {
+        format!("This computer (no pairing needed): {local_url}\n")
+    } else {
+        format!("This computer: {local_url}\n")
+    };
+    match remote {
+        UpReadyRemoteSection::Hidden => {}
+        UpReadyRemoteSection::LocalOnlyHint => {
+            buf.push_str(
+                "Phone / other device: local-only (run 'imp up --tailscale' or 'imp pair' to connect another device)\n",
+            );
+        }
+        UpReadyRemoteSection::Paired { base_url } => {
+            buf.push_str(&format!("Phone / other device: {base_url}\n"));
+            buf.push_str("Run imp pair to add another device\n");
+        }
+        UpReadyRemoteSection::MintFailed { base_url } => {
+            buf.push_str(&format!("Phone / other device: {base_url}\n"));
+            buf.push_str("Run imp pair to connect a phone or other device\n");
+        }
+        UpReadyRemoteSection::Offer { pair_link, code, expires_in, qr } => {
+            buf.push_str(&format!(
+                "Phone / other device (scan QR or open link): {pair_link}\n"
+            ));
+            buf.push_str(&format!(
+                "Short code: {code} (expires in {}; single use)\n",
+                super::pair::format_ttl_human(*expires_in)
+            ));
+            match qr {
+                super::pair::QrDisplay::Rendered { text, .. } => {
+                    buf.push('\n');
+                    buf.push_str(text);
+                    if !text.ends_with('\n') {
+                        buf.push('\n');
+                    }
+                }
+                super::pair::QrDisplay::SuppressedNarrow { cols, needed, is_ascii } => {
+                    let kind = if *is_ascii { "ASCII" } else { "UTF-8" };
+                    buf.push_str(&format!(
+                        "Terminal QR suppressed (terminal is {cols} cols wide; {kind} QR needs {needed} cols — widen the terminal or use the link and short code above).\n"
+                    ));
+                }
+                super::pair::QrDisplay::Unavailable => {}
+            }
+        }
+    }
+    buf
+}
+
+/// Prints the human-facing local/remote access lines (and, when `device_auth` is
+/// enabled with zero active paired devices, a non-blocking single-use pairing QR
+/// and link) inside `imp up`'s text ready banner. Never fails a running triad.
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+pub(crate) async fn print_up_ready_access_banner(
+    layout: &SuperviseLayout,
+    ui_url: &str,
+    ui_bind: &str,
+    ctx: UpReadyBannerCtx<'_>,
+) {
+    let (local_url, is_loopback) = format_local_browser_url(ui_url);
+    let auth_mode = crate::store_server::resolve_supervised_auth_mode(
+        layout.config_path.as_deref(),
+        &layout.config_dir,
+    );
+    let has_env_ui_token = ctx.ui.is_some_and(crate::UiBackend::has_env_auth_token);
+    let local_no_pairing = is_loopback
+        && !has_env_ui_token
+        && auth_mode.as_ref().is_ok_and(|m| m.allow_auto_bearer);
+    let device_auth_enabled = auth_mode.as_ref().is_ok_and(|m| m.device_auth_dir.is_some());
+    if ctx.mode == UpReadyPairMode::LocalOnly || !device_auth_enabled {
+        print!(
+            "{}",
+            render_up_ready_access_text(&local_url, local_no_pairing, &UpReadyRemoteSection::Hidden)
+        );
+        return;
+    }
+
+    let cfg_path = layout
+        .config_path
+        .clone()
+        .or_else(|| crate::runtime::resolve_config_path(ctx.cfg));
+    let live_ui = reqwest::Url::parse(ui_url)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .filter(|&p| p > 0)
+        .map(|port| super::pair::LiveUiEndpoint {
+            bind_host: ui_bind.to_string(),
+            port,
+            base_path: String::new(),
+        });
+    let reachable_url = super::pair::resolve_auto_pair_endpoint_for_ui_with_probe(
+        cfg_path.as_deref(),
+        live_ui.as_ref(),
+        None,
+        ctx.allow_tailscale_probe,
+    )
+    .await
+    .ok()
+    .and_then(|(url, _)| url)
+    .filter(|u| {
+        super::pair::classify_pair_url(u)
+            .is_some_and(|(_, kind)| kind != super::pair::PairHostKind::Loopback)
+    });
+    let Some(base_url) = reachable_url else {
+        print!(
+            "{}",
+            render_up_ready_access_text(
+                &local_url,
+                local_no_pairing,
+                &UpReadyRemoteSection::LocalOnlyHint,
+            )
+        );
+        return;
+    };
+    if ctx.mode == UpReadyPairMode::CompactOnly {
+        print!(
+            "{}",
+            render_up_ready_access_text(
+                &local_url,
+                local_no_pairing,
+                &UpReadyRemoteSection::Paired { base_url: &base_url },
+            )
+        );
+        return;
+    }
+
+    let Some(ui) = ctx.ui else {
+        print!(
+            "{}",
+            render_up_ready_access_text(
+                &local_url,
+                local_no_pairing,
+                &UpReadyRemoteSection::MintFailed { base_url: &base_url },
+            )
+        );
+        return;
+    };
+    let store_paths = super::pair::collect_store_paths(ctx.cfg, ctx.store);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let active_devices = match ui.pair_list(cfg_path.as_deref(), &store_paths) {
+        Ok(devices) => count_active_paired_devices(&devices, now_ms),
+        Err(_) => {
+            print!(
+                "{}",
+                render_up_ready_access_text(
+                    &local_url,
+                    local_no_pairing,
+                    &UpReadyRemoteSection::MintFailed { base_url: &base_url },
+                )
+            );
+            return;
+        }
+    };
+    if active_devices > 0 {
+        print!(
+            "{}",
+            render_up_ready_access_text(
+                &local_url,
+                local_no_pairing,
+                &UpReadyRemoteSection::Paired { base_url: &base_url },
+            )
+        );
+        return;
+    }
+
+    let effective_principal = ctx
+        .principal
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| impromptu_store::human_caller().principal);
+    let minted = ui
+        .pair_create(crate::widgets::PairCreateRequest {
+            config_path: cfg_path,
+            store_paths,
+            principal: effective_principal,
+            scope: crate::widgets::PairScope::Owner,
+            ttl_secs: super::pair::DEFAULT_PAIR_TTL_SECS,
+            label: None,
+            base_url_override: Some(base_url.clone()),
+        })
+        .and_then(|out| {
+            let (payload, _) = super::pair::select_qr_payload(&out, false);
+            let qr = super::pair::select_and_render_qr(
+                ui,
+                payload,
+                false,
+                super::pair::TerminalCaps::detect(),
+                Vec::new,
+            )?;
+            Ok((out, qr))
+        });
+    match minted {
+        Ok((out, qr)) => {
+            let pair_link = build_up_pair_link(&out);
+            print!(
+                "{}",
+                render_up_ready_access_text(
+                    &local_url,
+                    local_no_pairing,
+                    &UpReadyRemoteSection::Offer {
+                        pair_link: &pair_link,
+                        code: &out.code,
+                        expires_in: out.expires_in,
+                        qr: &qr,
+                    },
+                )
+            );
+        }
+        Err(_) => {
+            print!(
+                "{}",
+                render_up_ready_access_text(
+                    &local_url,
+                    local_no_pairing,
+                    &UpReadyRemoteSection::MintFailed { base_url: &base_url },
+                )
+            );
+        }
+    }
 }
 
 #[cfg(all(
@@ -1408,14 +1820,14 @@ async fn spawn_detached_for_up(
     store: Option<&Path>,
     fmt: OutputFormat,
     as_json: bool,
-) -> Result<(), String> {
+    banner: Option<UpReadyBannerCtx<'_>>,
+) -> Result<Value, String> {
     let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
     runner.detach = true;
     if as_json {
-        let _ = runner.spawn_detached_until_ready()?;
-        Ok(())
+        runner.spawn_detached_until_ready()
     } else {
-        runner.run().await
+        runner.run_detached_parent(banner).await
     }
 }
 
@@ -3287,5 +3699,152 @@ mod tests {
         let m3 = setup_service_restart(&mac_env, &opts(7755, &mac_imp)).unwrap();
         assert!(!m3.unit_changed);
         assert_eq!(m3.commands, vec![format!("launchctl bootstrap gui/501 {plist}")]);
+    }
+
+    #[test]
+    fn up_ready_banner_modes_urls_device_counts_and_rendering() {
+        let base = UpArgs::default();
+        assert_eq!(
+            resolve_up_ready_pair_mode(&base, OutputFormat::Text, false, false),
+            Some(UpReadyPairMode::AutoWhenUnpaired)
+        );
+        assert_eq!(
+            resolve_up_ready_pair_mode(
+                &UpArgs { detach: true, ..Default::default() },
+                OutputFormat::Text,
+                false,
+                false,
+            ),
+            Some(UpReadyPairMode::AutoWhenUnpaired)
+        );
+        assert_eq!(
+            resolve_up_ready_pair_mode(
+                &UpArgs { pair: true, ..Default::default() },
+                OutputFormat::Text,
+                false,
+                false,
+            ),
+            Some(UpReadyPairMode::LocalOnly)
+        );
+        assert_eq!(
+            resolve_up_ready_pair_mode(
+                &UpArgs { non_interactive: true, ..Default::default() },
+                OutputFormat::Text,
+                false,
+                false,
+            ),
+            Some(UpReadyPairMode::CompactOnly)
+        );
+        for fmt in [OutputFormat::Json, OutputFormat::Jsonl] {
+            assert_eq!(resolve_up_ready_pair_mode(&base, fmt, false, false), None);
+        }
+        assert_eq!(resolve_up_ready_pair_mode(&base, OutputFormat::Text, true, false), None);
+        assert_eq!(resolve_up_ready_pair_mode(&base, OutputFormat::Text, false, true), None);
+        for args in [
+            UpArgs { dry_run: true, ..Default::default() },
+            UpArgs { service: true, ..Default::default() },
+            UpArgs { supervised: true, ..Default::default() },
+            UpArgs { init_only: true, ..Default::default() },
+        ] {
+            assert_eq!(resolve_up_ready_pair_mode(&args, OutputFormat::Text, false, false), None);
+        }
+
+        let clean_env = AutoUpEnvFlags::default();
+        assert!(should_probe_tailscale_for_ready_banner(&base, &clean_env, false));
+        assert!(!should_probe_tailscale_for_ready_banner(&base, &clean_env, true));
+        for args in [
+            UpArgs { tailscale: true, ..Default::default() },
+            UpArgs { no_tailscale: true, ..Default::default() },
+            UpArgs { localhost_only: true, ..Default::default() },
+        ] {
+            assert!(!should_probe_tailscale_for_ready_banner(&args, &clean_env, false));
+        }
+        for env in [
+            AutoUpEnvFlags { no_tailscale: true, ..Default::default() },
+            AutoUpEnvFlags { in_ci: true, ..Default::default() },
+            AutoUpEnvFlags { in_test: true, ..Default::default() },
+        ] {
+            assert!(!should_probe_tailscale_for_ready_banner(&base, &env, false));
+        }
+
+        assert_eq!(
+            format_local_browser_url("http://127.0.0.1:7700"),
+            ("http://localhost:7700".to_string(), true)
+        );
+        assert_eq!(
+            format_local_browser_url("http://[::1]:7700/"),
+            ("http://localhost:7700".to_string(), true)
+        );
+        assert_eq!(
+            format_local_browser_url("http://0.0.0.0:7700"),
+            ("http://localhost:7700".to_string(), true)
+        );
+        assert_eq!(
+            format_local_browser_url("http://192.168.1.42:7700"),
+            ("http://192.168.1.42:7700".to_string(), false)
+        );
+
+        let mk_dev = |id: &str, revoked_at_ms: Option<i64>, refresh_expires_at_ms: i64| {
+            crate::widgets::PairedDeviceSummary {
+                device_id: id.to_string(),
+                label: id.to_string(),
+                platform: Some("ios".to_string()),
+                app_version: None,
+                tailscale_login: None,
+                principal: "human:owner".to_string(),
+                scopes: vec![crate::widgets::PairScope::Owner],
+                created_at_ms: 100,
+                last_seen_ms: 100,
+                refresh_expires_at_ms,
+                revoked_at_ms,
+                revoke_reason: None,
+                current: false,
+            }
+        };
+        assert_eq!(
+            count_active_paired_devices(
+                &[mk_dev("revoked", Some(500), 5_000), mk_dev("expired", None, 1_000)],
+                1_000,
+            ),
+            0
+        );
+        assert_eq!(
+            count_active_paired_devices(
+                &[mk_dev("revoked", Some(500), 5_000), mk_dev("active", None, 1_001)],
+                1_000,
+            ),
+            1
+        );
+
+        let qr = super::super::pair::QrDisplay::Rendered {
+            text: "█▀█\n".to_string(),
+            loopback_hints: None,
+        };
+        let offer = render_up_ready_access_text(
+            "http://localhost:7700",
+            true,
+            &UpReadyRemoteSection::Offer {
+                pair_link: "https://mac.tail1234.ts.net/pair#code=secret",
+                code: "K7M4-P9Q2",
+                expires_in: 300,
+                qr: &qr,
+            },
+        );
+        assert!(offer.contains("This computer (no pairing needed): http://localhost:7700\n"));
+        assert!(offer.contains(
+            "Phone / other device (scan QR or open link): https://mac.tail1234.ts.net/pair#code=secret\n"
+        ));
+        assert!(offer.contains("Short code: K7M4-P9Q2"));
+        assert!(offer.contains("█▀█\n"));
+
+        let paired = render_up_ready_access_text(
+            "http://localhost:7700",
+            false,
+            &UpReadyRemoteSection::Paired { base_url: "http://192.168.1.42:7700" },
+        );
+        assert_eq!(
+            paired,
+            "This computer: http://localhost:7700\nPhone / other device: http://192.168.1.42:7700\nRun imp pair to add another device\n"
+        );
     }
 }

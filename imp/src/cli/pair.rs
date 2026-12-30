@@ -1265,6 +1265,18 @@ pub(crate) async fn resolve_auto_pair_endpoint_for_ui(
     live_ui: Option<&LiveUiEndpoint>,
     request_origin: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), String> {
+    resolve_auto_pair_endpoint_for_ui_with_probe(cfg_path, live_ui, request_origin, true).await
+}
+
+/// Same as [`resolve_auto_pair_endpoint_for_ui`], optionally skipping the live
+/// `tailscale` subprocess probe (e.g. when `imp up` was given `--no-tailscale`,
+/// `IMP_NO_TAILSCALE=1`, or already ran Tailscale discovery).
+pub(crate) async fn resolve_auto_pair_endpoint_for_ui_with_probe(
+    cfg_path: Option<&Path>,
+    live_ui: Option<&LiveUiEndpoint>,
+    request_origin: Option<&str>,
+    allow_tailscale_probe: bool,
+) -> Result<(Option<String>, Option<String>), String> {
     let mut hints = read_pair_endpoint_hints(cfg_path)?;
     if let Some(live) = live_ui {
         hints.ui_bind = Some(live.bind_host.clone());
@@ -1286,12 +1298,17 @@ pub(crate) async fn resolve_auto_pair_endpoint_for_ui(
         loopback_configured = Some(norm);
     }
 
-    let mut targets = vec![(hints.ui_port, hints.ui_base_path.clone())];
-    if let Some(ref store_target) = hints.store_http_target {
-        if *store_target != targets[0] {
-            targets.push(store_target.clone());
+    let targets = if allow_tailscale_probe {
+        let mut t = vec![(hints.ui_port, hints.ui_base_path.clone())];
+        if let Some(ref store_target) = hints.store_http_target {
+            if *store_target != t[0] {
+                t.push(store_target.clone());
+            }
         }
-    }
+        t
+    } else {
+        Vec::new()
+    };
     let deadline = tokio::time::Instant::now() + MAX_REMOTE_ACCESS_PROBE_TIMEOUT;
     for (listen_port, base_path) in targets {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());

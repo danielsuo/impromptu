@@ -965,11 +965,13 @@ async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_resta
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(cfg_home.join("impromptu")).unwrap();
     fs::create_dir_all(&state_home).unwrap();
+    // Full Tailscale-hardened `[ui]` config (matching what `imp up` / `imp up --tailscale` writes).
     fs::write(
         cfg_home.join("impromptu/config.toml"),
         format!(
-            "[ui]\ndevice_auth = true\nauth_dir = {:?}\ntrusted_proxies = [\"127.0.0.1/32\"]\n",
-            auth_dir.display().to_string()
+            "[ui]\ndevice_auth = true\nauth_dir = {:?}\ntrusted_proxies = [\"127.0.0.1/32\", \"::1/128\"]\npublic_url = \"https://box.tail1234.ts.net\"\nauth_token = \"{}\"\n",
+            auth_dir.display().to_string(),
+            "c".repeat(64),
         ),
     )
     .unwrap();
@@ -989,25 +991,73 @@ async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_resta
     let sock1 = PathBuf::from(ready1["supervise_sock"].as_str().unwrap());
     let port: u16 = ui_url1.rsplit(':').next().unwrap().parse().unwrap();
 
-    // device_auth = true MUST NOT auto-inject owner_token.
+    // Direct, unforwarded localhost & 127.0.0.1 auto-authenticate seamlessly as owner
+    // (zero pairing wall) even with Tailscale-hardened config.toml.
+    assert_loopback_primary_authed(&client, &ui_url1, port).await;
+    let direct_st = client
+        .get(format!("{ui_url1}/stores/primary/api/auth/status"))
+        .header("host", format!("localhost:{port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_st.status(), StatusCode::OK);
+    assert_eq!(
+        direct_st
+            .headers()
+            .get(impromptu::COLOCATED_LOOPBACK_AUTO_AUTH_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some(impromptu::COLOCATED_LOOPBACK_AUTO_AUTH_PROXY_GATED)
+    );
+
+    // Every forwarded / Tailscale-proxied request (even with rewritten loopback Host)
+    // and every LAN/Tailscale Host MUST fail closed with 401 (no auto_bearer).
+    for (hdr, val) in [
+        ("x-forwarded-for", "100.64.0.5"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-host", "box.tail1234.ts.net"),
+        ("forwarded", "for=100.64.0.5;proto=https"),
+        ("x-real-ip", "100.64.0.5"),
+        ("via", "1.1 proxy"),
+        ("tailscale-user-login", "alice@example.com"),
+    ] {
+        let resp = client
+            .get(format!("{ui_url1}/stores/primary/api/auth/status"))
+            .header("host", format!("localhost:{port}"))
+            .header(hdr, val)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "header {hdr} must fail closed");
+        assert!(resp.headers().get(impromptu::COLOCATED_LOOPBACK_AUTO_AUTH_HEADER).is_none());
+    }
+    for remote_host in [format!("192.168.1.42:{port}"), "box.tail1234.ts.net".to_string()] {
+        let resp = client
+            .get(format!("{ui_url1}/stores/primary/api/auth/status"))
+            .header("host", &remote_host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "host {remote_host} must fail closed");
+    }
+    // Unforwarded DNS rebinding stays rejected 403.
     assert_eq!(
         client
             .get(format!("{ui_url1}/stores/primary/api/auth/status"))
-            .header("host", format!("localhost:{port}"))
+            .header("host", format!("evil.example:{port}"))
             .send()
             .await
             .unwrap()
             .status(),
-        StatusCode::UNAUTHORIZED
+        StatusCode::FORBIDDEN
     );
 
-    // Mint a pairing code and exchange it via same-origin /stores/primary/api/auth/pair/web.
+    // Mint a pairing code and exchange it via forwarded Tailscale Serve /api/auth/pair/web.
     let owner_secret = fs::read_to_string(data_dir.join("run/local_auth_secret")).unwrap();
     let start_res = client
         .post(format!("{ui_url1}/stores/primary/api/auth/pair/start"))
         .header("host", format!("localhost:{port}"))
         .bearer_auth(owner_secret.trim())
-        .json(&serde_json::json!({ "label": "Chrome localhost" }))
+        .json(&serde_json::json!({ "label": "Tailscale Safari" }))
         .send()
         .await
         .unwrap();
@@ -1022,33 +1072,40 @@ async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_resta
 
     let web_res = client
         .post(format!("{ui_url1}/stores/primary/api/auth/pair/web"))
-        .header("host", format!("localhost:{port}"))
-        .header("origin", format!("http://localhost:{port}"))
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("x-forwarded-for", "100.64.0.5")
+        .header("x-forwarded-host", "box.tail1234.ts.net")
+        .header("x-forwarded-proto", "https")
+        .header("origin", "https://box.tail1234.ts.net")
         .json(&serde_json::json!({
             "code": code,
-            "device_label": "Chrome localhost",
+            "device_label": "Tailscale Safari",
             "platform": "web"
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(web_res.status(), StatusCode::OK, "pair/web should succeed");
-    let cookie_pair = web_res
+    let raw_cookie = web_res
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .find(|s| s.starts_with("imp_ui_device="))
-        .expect("imp_ui_device Set-Cookie")
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+        .expect("imp_ui_device Set-Cookie");
+    assert!(
+        raw_cookie.to_ascii_lowercase().contains("; secure"),
+        "forwarded HTTPS pairing cookie must enforce Secure: {raw_cookie}"
+    );
+    let cookie_pair = raw_cookie.split(';').next().unwrap().to_string();
 
     assert_eq!(
         client
             .get(format!("{ui_url1}/stores/primary/api/auth/status"))
-            .header("host", format!("localhost:{port}"))
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("x-forwarded-for", "100.64.0.5")
+            .header("x-forwarded-host", "box.tail1234.ts.net")
+            .header("x-forwarded-proto", "https")
             .header("cookie", &cookie_pair)
             .send()
             .await
@@ -1059,7 +1116,8 @@ async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_resta
 
     shutdown_imp_up(child1, &sock1).await;
 
-    // Restart: paired browser cookie continues to authenticate with 0 401s.
+    // Restart: paired browser cookie continues to authenticate forwarded traffic with 0 401s,
+    // while unauthenticated forwarded traffic stays 401 and direct loopback stays 200.
     let (child2, ready2) = spawn_imp_up_ready(
         &imp_bin,
         &home,
@@ -1074,7 +1132,23 @@ async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_resta
     assert_eq!(
         client
             .get(format!("{ui_url2}/stores/primary/api/auth/status"))
-            .header("host", format!("localhost:{port}"))
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("x-forwarded-for", "100.64.0.5")
+            .header("x-forwarded-host", "box.tail1234.ts.net")
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{ui_url2}/stores/primary/api/auth/status"))
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("x-forwarded-for", "100.64.0.5")
+            .header("x-forwarded-host", "box.tail1234.ts.net")
+            .header("x-forwarded-proto", "https")
             .header("cookie", &cookie_pair)
             .send()
             .await
@@ -1085,8 +1159,11 @@ async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_resta
     assert_eq!(
         client
             .post(format!("{ui_url2}/stores/primary/api/v1/read"))
-            .header("host", format!("localhost:{port}"))
-            .header("origin", format!("http://localhost:{port}"))
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("x-forwarded-for", "100.64.0.5")
+            .header("x-forwarded-host", "box.tail1234.ts.net")
+            .header("x-forwarded-proto", "https")
+            .header("origin", "https://box.tail1234.ts.net")
             .header("cookie", &cookie_pair)
             .json(&serde_json::json!({ "op": "read", "read": "SyncMeta" }))
             .send()
@@ -1095,6 +1172,7 @@ async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_resta
             .status(),
         StatusCode::OK
     );
+    assert_loopback_primary_authed(&client, &ui_url2, port).await;
     shutdown_imp_up(child2, &sock2).await;
 }
 
@@ -2683,4 +2761,200 @@ async fn imp_up_main_chat_read_markers_reply_and_failure_surfacing_e2e() {
         .output()
         .unwrap();
     assert!(down.status.success(), "{}", String::from_utf8_lossy(&down.stderr));
+}
+
+#[tokio::test]
+async fn imp_up_ready_banner_auto_qr_when_unpaired_and_compact_after_pairing() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("cfg");
+    let state_home = tmp.path().join("state");
+    let data_home = tmp.path().join("data");
+    let stub_bin = tmp.path().join("bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    for (name, script) in [
+        (
+            "ip",
+            "#!/bin/sh\nprintf '2: wlan0 inet 192.168.1.42/24 scope global wlan0\\n'\n",
+        ),
+        (
+            "ifconfig",
+            "#!/bin/sh\nprintf 'en0: flags=8863<UP>\\n\\tinet 192.168.1.42 netmask 0xffffff00\\n'\n",
+        ),
+    ] {
+        let p = stub_bin.join(name);
+        fs::write(&p, script).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let imp_bin = common::find_imp_binary();
+    let _guard = IsolatedDownGuard {
+        imp_bin: imp_bin.clone(),
+        home: home.clone(),
+        cfg_home: cfg_home.clone(),
+        state_home: state_home.clone(),
+        data_home: data_home.clone(),
+    };
+    let mk = || {
+        let mut cmd = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home);
+        cmd.env_remove("IMP_SUPERVISE_DETACHED")
+            .env_remove("IMP_AGENT")
+            .env("PATH", &stub_bin)
+            .env("LC_ALL", "C.UTF-8")
+            .env("TERM", "xterm-256color")
+            .env("COLUMNS", "200")
+            .stdin(Stdio::null());
+        cmd
+    };
+    let has_qr_glyph = |s: &str| s.chars().any(|c| matches!(c, '█' | '▀' | '▄'));
+    let qr_line_count = |s: &str| s.lines().filter(|l| has_qr_glyph(l)).count();
+    let extract_prefix = |s: &str, prefix: &str| -> String {
+        s.lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("missing line starting with {prefix:?} in:\n{s}"))
+            .trim()
+            .to_string()
+    };
+    let no_redirect = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    // 1. Fresh `imp up --detach` (0 paired devices, text mode, LAN) prints the ready
+    //    `http://localhost:<port>` URL, LAN pairing link, 8-char short code, and compact QR.
+    let up_lan = mk().args(["up", "--detach", "--port", "0"]).output().unwrap();
+    assert!(up_lan.status.success(), "up_lan failed: {}", String::from_utf8_lossy(&up_lan.stderr));
+    let lan_out = String::from_utf8_lossy(&up_lan.stdout);
+    let local_url = extract_prefix(&lan_out, "This computer (no pairing needed): ");
+    assert!(local_url.starts_with("http://localhost:"), "got local_url={local_url}");
+    let lan_port = reqwest::Url::parse(&local_url).unwrap().port().unwrap();
+    let lan_link = extract_prefix(&lan_out, "Phone / other device (scan QR or open link): ");
+    let lan_prefix = format!("http://192.168.1.42:{lan_port}/pair#code=");
+    let lan_code = lan_link
+        .strip_prefix(&lan_prefix)
+        .unwrap_or_else(|| panic!("expected {lan_prefix}..., got {lan_link}"));
+    assert!(!lan_code.is_empty());
+    let short_line = extract_prefix(&lan_out, "Short code: ");
+    let short_code = short_line.split_whitespace().next().unwrap();
+    assert_eq!(short_code.len(), 9, "expected XXXX-XXXX short code, got {short_code}");
+    assert_eq!(short_code.as_bytes()[4], b'-');
+    assert!(qr_line_count(&lan_out) >= 10, "expected terminal QR in:\n{lan_out}");
+    assert!(!lan_out.contains('\x1b'), "NO_COLOR text mode must be ANSI-free");
+    assert!(!lan_out.contains("Run imp pair to add another device"));
+
+    // Verify `/` and `/api/hello` return 200 (no redirect to `/pair`) and owner auth works
+    // on both localhost and 127.0.0.1 while LAN stays 401.
+    let lan_ui_url = format!("http://127.0.0.1:{lan_port}");
+    for host in [format!("localhost:{lan_port}"), format!("127.0.0.1:{lan_port}")] {
+        let root = no_redirect.get(format!("{lan_ui_url}/")).header("host", &host).send().await.unwrap();
+        assert_eq!(root.status(), StatusCode::OK, "root for {host}");
+        let hello = no_redirect
+            .get(format!("{lan_ui_url}/api/hello"))
+            .header("host", &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hello.status(), StatusCode::OK, "/api/hello for {host}");
+    }
+    assert_loopback_primary_authed(&no_redirect, &lan_ui_url, lan_port).await;
+    assert_eq!(
+        no_redirect
+            .get(format!("{lan_ui_url}/stores/primary/api/auth/status"))
+            .header("host", format!("192.168.1.42:{lan_port}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. `--json` and `--agent` remain 100% pure JSON with zero QR glyphs (still 0 paired).
+    for flag in ["--json", "--agent"] {
+        let up_j = mk().args(["up", "--detach", "--port", "0", flag]).output().unwrap();
+        assert!(up_j.status.success(), "{flag} failed: {}", String::from_utf8_lossy(&up_j.stderr));
+        let raw = String::from_utf8_lossy(&up_j.stdout);
+        let val: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("{flag} must emit pure JSON ({e}), got:\n{raw}"));
+        assert_eq!(val["event"].as_str(), Some("triad_ready"));
+        assert!(!has_qr_glyph(&raw), "{flag} leaked QR glyphs: {raw}");
+        assert!(!raw.contains("This computer") && !raw.contains("Short code:"));
+    }
+
+    // 3. `--localhost-only` with no Tailscale/public_url skips auto-minting a loopback QR.
+    let up_lo = mk()
+        .args(["up", "--detach", "--port", "0", "--localhost-only"])
+        .output()
+        .unwrap();
+    assert!(up_lo.status.success(), "up_lo failed: {}", String::from_utf8_lossy(&up_lo.stderr));
+    let lo_out = String::from_utf8_lossy(&up_lo.stdout);
+    assert!(lo_out.contains("This computer (no pairing needed): http://localhost:"));
+    assert!(lo_out.contains("Phone / other device: local-only"));
+    assert!(!has_qr_glyph(&lo_out), "localhost-only must not print QR:\n{lo_out}");
+
+    // 4. Tailscale-hardened config (0 paired devices) prints Tailscale HTTPS pairing link + QR,
+    //    and the printed single-use code redeems directly without running `imp pair`.
+    let cfg_path = cfg_home.join("impromptu/config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[ui]\ndevice_auth = true\ntrusted_proxies = [\"127.0.0.1/32\", \"::1/128\"]\npublic_url = \"https://box.tail1234.ts.net\"\nauth_token = \"{}\"\n",
+            "d".repeat(64),
+        ),
+    )
+    .unwrap();
+    let up_ts = mk().args(["up", "--detach", "--port", "0"]).output().unwrap();
+    assert!(up_ts.status.success(), "up_ts failed: {}", String::from_utf8_lossy(&up_ts.stderr));
+    let ts_out = String::from_utf8_lossy(&up_ts.stdout);
+    let ts_local = extract_prefix(&ts_out, "This computer (no pairing needed): ");
+    let ts_port = reqwest::Url::parse(&ts_local).unwrap().port().unwrap();
+    let ts_link = extract_prefix(&ts_out, "Phone / other device (scan QR or open link): ");
+    let ts_code = ts_link
+        .strip_prefix("https://box.tail1234.ts.net/pair#code=")
+        .unwrap_or_else(|| panic!("expected Tailscale pair link, got {ts_link}"));
+    assert!(qr_line_count(&ts_out) >= 10, "expected Tailscale QR in:\n{ts_out}");
+    let redeem = no_redirect
+        .post(format!("http://127.0.0.1:{ts_port}/stores/primary/api/auth/pair/web"))
+        .header("host", format!("127.0.0.1:{ts_port}"))
+        .header("x-forwarded-for", "100.64.0.9")
+        .header("x-forwarded-host", "box.tail1234.ts.net")
+        .header("x-forwarded-proto", "https")
+        .header("origin", "https://box.tail1234.ts.net")
+        .json(&serde_json::json!({
+            "code": ts_code,
+            "device_label": "Owner iPhone",
+            "platform": "ios",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeem.status(), StatusCode::OK, "auto-printed pairing code must redeem");
+
+    // 5. Once >= 1 device is paired, subsequent `imp up` restarts stay compact (no QR spam).
+    let up_paired = mk().args(["up", "--detach", "--port", "0"]).output().unwrap();
+    assert!(
+        up_paired.status.success(),
+        "up_paired failed: {}",
+        String::from_utf8_lossy(&up_paired.stderr)
+    );
+    let paired_out = String::from_utf8_lossy(&up_paired.stdout);
+    assert!(paired_out.contains("This computer (no pairing needed): http://localhost:"));
+    assert!(paired_out.contains("Phone / other device: https://box.tail1234.ts.net\n"));
+    assert!(paired_out.contains("Run imp pair to add another device\n"));
+    assert!(!has_qr_glyph(&paired_out), "paired restart must not spam QR:\n{paired_out}");
+    assert!(!paired_out.contains("Short code:"), "paired restart must not mint code:\n{paired_out}");
+
+    // 6. Explicit `--pair` still prints a QR (once, non-blocking) even when already paired.
+    let up_force = mk().args(["up", "--detach", "--pair", "--port", "0"]).output().unwrap();
+    assert!(
+        up_force.status.success(),
+        "up_force failed: {}",
+        String::from_utf8_lossy(&up_force.stderr)
+    );
+    let force_out = String::from_utf8_lossy(&up_force.stdout);
+    assert!(force_out.contains("This computer (no pairing needed): http://localhost:"));
+    assert!(qr_line_count(&force_out) >= 10, "expected QR with --pair in:\n{force_out}");
+    assert_eq!(force_out.matches("Short code:").count(), 1, "must not double-print QR:\n{force_out}");
+    assert!(!force_out.contains("Run imp pair to add another device"));
 }

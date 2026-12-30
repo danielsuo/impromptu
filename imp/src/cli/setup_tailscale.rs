@@ -57,6 +57,14 @@ const PLACEHOLDER_TS_HOST: &str = "<host>.<tailnet>.ts.net";
 const LOOPBACK_TRUSTED_PROXIES: [&str; 2] = ["127.0.0.1/32", "::1/128"];
 const AUTH_TOKEN_BYTES: usize = 32;
 
+/// Response header emitted only on direct, unforwarded loopback requests that
+/// received supervised loopback-only `auto_bearer` while a loopback trusted
+/// reverse proxy CIDR is loaded (so forwarded/Tailscale traffic stays gated).
+pub const COLOCATED_LOOPBACK_AUTO_AUTH_HEADER: &str = "x-imp-loopback-auto-auth";
+/// Value of [`COLOCATED_LOOPBACK_AUTO_AUTH_HEADER`] indicating forwarded traffic
+/// is strictly withheld from `auto_bearer` and must be verified with a forwarded probe.
+pub const COLOCATED_LOOPBACK_AUTO_AUTH_PROXY_GATED: &str = "proxy-gated";
+
 #[derive(Debug, Clone)]
 pub struct TailscaleOpts {
     pub config: Option<PathBuf>,
@@ -903,12 +911,17 @@ fn origin_of_url(raw: &str) -> Result<String, String> {
 /// Resolves `(instance_id, auth_modes)` from an Impromptu `/.well-known/impromptu` payload.
 /// For `StaticUiHost` (`role: "ui"`), performs a single confined same-origin hop to each proxied
 /// `<base_path>/stores/<id>/.well-known/impromptu` and verifies `GET <mount>/api/auth/status`
-/// without credentials returns `401`/`403` (so colocated loopback `auto_bearer` injection, which
-/// returns `200` while advertising `["bearer_token"]`, is treated as unauthenticated).
+/// without credentials returns `401`/`403` (so unhardened colocated loopback `auto_bearer`
+/// injection, which returns `200` while advertising `["bearer_token"]`, is treated as
+/// unauthenticated). When `allow_loopback_proxy_gated` is `true` (direct local loopback probe
+/// only, never the HTTPS cert-readiness probe), a supervised `imp up` response carrying
+/// `x-imp-loopback-auto-auth: proxy-gated` with `device_pair` enabled is accepted only if a
+/// second forwarded probe (`X-Forwarded-For` + `X-Forwarded-Proto: https`) returns `401`/`403`.
 async fn resolve_impromptu_handshake(
     client: &reqwest::Client,
     probe_url: &str,
     body: &Value,
+    allow_loopback_proxy_gated: bool,
 ) -> Result<ResolvedHandshake, String> {
     if body.get("role").and_then(Value::as_str) != Some("ui") {
         return Ok(ResolvedHandshake {
@@ -971,12 +984,30 @@ async fn resolve_impromptu_handshake(
         }
         let modes = parse_auth_modes(&store_body);
         let status_url = format!("{origin}{mount}/api/auth/status");
+        let is_auth_rejected = |st: reqwest::StatusCode| {
+            matches!(st, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+        };
         let enforced = match client.get(&status_url).send().await {
-            Ok(sr) => matches!(
-                sr.status(),
-                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-            ),
-            Err(_) => false,
+            Ok(sr) if is_auth_rejected(sr.status()) => true,
+            Ok(sr)
+                if allow_loopback_proxy_gated
+                    && sr.status() == reqwest::StatusCode::OK
+                    && has_device_pair_auth_mode(&modes)
+                    && sr
+                        .headers()
+                        .get(COLOCATED_LOOPBACK_AUTO_AUTH_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        == Some(COLOCATED_LOOPBACK_AUTO_AUTH_PROXY_GATED) =>
+            {
+                client
+                    .get(&status_url)
+                    .header("x-forwarded-for", "100.64.0.1")
+                    .header("x-forwarded-proto", "https")
+                    .send()
+                    .await
+                    .is_ok_and(|fr| is_auth_rejected(fr.status()))
+            }
+            _ => false,
         };
         if !enforced || !has_device_or_token_auth_mode(&modes) {
             all_auth_enforced = false;
@@ -1048,11 +1079,17 @@ pub(crate) async fn probe_local_ui_port(
             }
             match read_bounded_json(resp).await {
                 Ok(body) if body.get("service").and_then(Value::as_str) == Some("impromptu") => {
-                    let (instance_id, auth_modes) =
-                        match resolve_impromptu_handshake(&client, &url, &body).await {
-                            Ok(hs) => (hs.instance_id, hs.auth_modes),
-                            Err(_) => (None, Vec::new()),
-                        };
+                    let (instance_id, auth_modes) = match resolve_impromptu_handshake(
+                        &client,
+                        &url,
+                        &body,
+                        is_loopback_host(bind_host),
+                    )
+                    .await
+                    {
+                        Ok(hs) => (hs.instance_id, hs.auth_modes),
+                        Err(_) => (None, Vec::new()),
+                    };
                     LocalUiProbe {
                         running: true,
                         foreign: false,
@@ -1143,7 +1180,9 @@ async fn wait_for_https_cert_ready(
                         if body.get("service").and_then(Value::as_str) != Some("impromptu") {
                             Err(format!("{probe_url} did not return service=\"impromptu\""))
                         } else {
-                            match resolve_impromptu_handshake(&client, &probe_url, &body).await {
+                            match resolve_impromptu_handshake(&client, &probe_url, &body, false)
+                                .await
+                            {
                                 Err(e) => Err(format!("{probe_url}: {e}")),
                                 Ok(hs) => {
                                     let got_id = hs.instance_id.as_deref().unwrap_or("");
