@@ -672,16 +672,15 @@ impl ProtectedWrites {
         let server_now_ms = cm.server_now_ms.unwrap_or_else(crate::backend::epoch_now_ms);
         let (_, bundle) = self.policy_engine.0.load_bundle_with_state(state).await?;
         let active_rbac = bundle.rbac.as_ref().filter(|r| r.enabled);
-        let (is_privileged, is_admin) = engine::resolve_effective_privilege(
-            caller,
-            multi_user,
-            priv_tier,
-            cm.provenance,
+        let subj_auth = engine::SubjectAuth {
+            ctx_multi_user: multi_user,
+            auth_priv: priv_tier,
+            priv_cap: cm.caller_privilege,
+            explicit_prov: cm.provenance,
             server_now_ms,
-            active_rbac,
-            state,
-        )
-        .await?;
+        };
+        let (is_privileged, is_admin) =
+            engine::resolve_effective_privilege(caller, subj_auth, active_rbac, state).await?;
         let merged_pw = bundle.protected_writes.as_ref().map(|pw| {
             let mut eff = if pw.replace_defaults {
                 Self::from(pw.into_rules())

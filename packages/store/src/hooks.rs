@@ -1498,7 +1498,12 @@ impl StoreHooks {
         }
         if let Some(ref a) = auth.caller_auth {
             ev_meta_map.insert("multi_user".into(), json!(a.multi_user));
-            ev_meta_map.insert("caller_privilege".into(), json!(a.privilege.as_str()));
+            let ev_priv = if a.multi_user {
+                a.privilege
+            } else {
+                auth.eff_priv.map_or(a.privilege, |cp| a.privilege.min(cp))
+            };
+            ev_meta_map.insert("caller_privilege".into(), json!(ev_priv.as_str()));
         } else if let Some(cp) = auth.eff_priv {
             ev_meta_map.insert("caller_privilege".into(), json!(cp.as_str()));
         }
@@ -1509,7 +1514,11 @@ impl StoreHooks {
             "preconditions": input.preconditions,
             "ops": input.ops,
         });
-        if auth.eff_prov.is_some() || auth.eff_init.is_some() || meta.wake_verified {
+        if auth.eff_prov.is_some()
+            || auth.eff_init.is_some()
+            || meta.wake_verified
+            || meta.caller_privilege.is_some()
+        {
             payload["meta"] = ev_meta.clone();
         }
         let event = Event::new(EVENT_STORE_COMMIT_BEFORE, payload).with_meta(ev_meta);
@@ -1695,10 +1704,14 @@ fn resolve_before_auth(
         (cp, Some(CommitProvenance::Request)) => {
             if let Some(a) = caller_auth.as_ref().filter(|a| a.multi_user) {
                 Some(a.privilege)
-            } else if cp == Some(CommitPrivilege::Admin) {
-                Some(CommitPrivilege::Admin)
             } else {
-                Some(CommitPrivilege::None)
+                match cp {
+                    None => None,
+                    Some(CommitPrivilege::Admin) => Some(CommitPrivilege::Admin),
+                    Some(CommitPrivilege::Owner | CommitPrivilege::None) => {
+                        Some(CommitPrivilege::None)
+                    }
+                }
             }
         }
         (cp, _) => cp,
@@ -2508,4 +2521,129 @@ fn filter_ungranted_missing_store_roots(
         }
     }
     Ok((kept, skipped_isolated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use impromptu_core::{Func, Output};
+
+    #[test]
+    fn before_event_meta_and_payload_honor_caller_privilege_ceiling() {
+        let make_recorded = |fixed_auth: Option<CommitPrivilege>| {
+            let s = crate::in_memory_store();
+            let events = Arc::new(Mutex::new(Vec::<(Value, Option<Value>)>::new()));
+            let ev_cb = Arc::clone(&events);
+            s.mutate_hook_context(move |ctx| {
+                if let Some(privilege) = fixed_auth {
+                    ctx.extensions.insert(CommitAuthResolver::new(move |_, _| {
+                        Ok(Some(CommitCallerAuth {
+                            multi_user: false,
+                            privilege,
+                            provenance: None,
+                            initiating_principal: None,
+                        }))
+                    }));
+                }
+                ctx.func(
+                    Func::on("rec_priv_ev", [EVENT_STORE_COMMIT_BEFORE], move |inp, _| {
+                        let ev_cb = Arc::clone(&ev_cb);
+                        async move {
+                            ev_cb.lock().unwrap().push((
+                                inp.event.meta.clone(),
+                                inp.event.payload.get("meta").cloned(),
+                            ));
+                            Ok(Output::default())
+                        }
+                    })
+                    .with_priority(-200),
+                );
+                Ok(())
+            })
+            .unwrap();
+            (s, events)
+        };
+        let note = |id: &str| {
+            [CommitOp::PutNode {
+                id: Some(id.into()),
+                tags: vec!["note".into()],
+                owner: "human:alice".into(),
+                body: json!({}),
+            }]
+        };
+        let req = Some(CommitProvenance::Request);
+        let untrusted = Some(CommitProvenance::UntrustedData);
+
+        let (s, events) = make_recorded(None);
+        for (idx, (prov, raw_cp, want_ev, want_payload)) in [
+            (req, None, None, true),
+            (req, Some(CommitPrivilege::Owner), Some("none"), true),
+            (req, Some(CommitPrivilege::Admin), Some("admin"), true),
+            (req, Some(CommitPrivilege::None), Some("none"), true),
+            (None, Some(CommitPrivilege::None), Some("none"), true),
+            (None, None, None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            events.lock().unwrap().clear();
+            s.commit_with_meta(
+                &Caller::new("human:alice"),
+                &[],
+                &note(&format!("n:noauth-{idx}")),
+                CommitMeta { provenance: prov, caller_privilege: raw_cp, ..Default::default() },
+            )
+            .unwrap();
+            let seen = events.lock().unwrap();
+            assert_eq!(seen.len(), 1, "noauth {idx}");
+            let (ref ev_meta, ref payload_meta) = seen[0];
+            assert_eq!(
+                ev_meta.get("caller_privilege").and_then(Value::as_str),
+                want_ev,
+                "noauth {idx} ev_meta: {ev_meta}"
+            );
+            if want_payload {
+                assert_eq!(payload_meta.as_ref(), Some(ev_meta), "noauth {idx} payload.meta");
+            } else {
+                assert!(payload_meta.is_none(), "noauth {idx} payload.meta must be omitted");
+            }
+        }
+
+        for base_priv in [CommitPrivilege::Owner, CommitPrivilege::Admin] {
+            let (s, events) = make_recorded(Some(base_priv));
+            for (idx, (prov, raw_cp, want_ev, want_payload)) in [
+                (None, Some(CommitPrivilege::None), "none", true),
+                (req, Some(CommitPrivilege::None), "none", true),
+                (untrusted, None, "none", true),
+                (req, None, base_priv.as_str(), true),
+                (None, Some(CommitPrivilege::Admin), "admin", true),
+                (None, None, base_priv.as_str(), false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                events.lock().unwrap().clear();
+                s.commit_with_meta(
+                    &Caller::new("human:alice"),
+                    &[],
+                    &note(&format!("n:su-{}-{idx}", base_priv.as_str())),
+                    CommitMeta { provenance: prov, caller_privilege: raw_cp, ..Default::default() },
+                )
+                .unwrap();
+                let seen = events.lock().unwrap();
+                let (ref ev_meta, ref payload_meta) = seen[0];
+                assert_eq!(ev_meta.get("multi_user"), Some(&json!(false)));
+                assert_eq!(
+                    ev_meta.get("caller_privilege").and_then(Value::as_str),
+                    Some(want_ev),
+                    "{base_priv:?} {idx} ev_meta: {ev_meta}"
+                );
+                if want_payload {
+                    assert_eq!(payload_meta.as_ref(), Some(ev_meta), "{base_priv:?} {idx} payload.meta");
+                } else {
+                    assert!(payload_meta.is_none(), "{base_priv:?} {idx} payload.meta omitted");
+                }
+            }
+        }
+    }
 }

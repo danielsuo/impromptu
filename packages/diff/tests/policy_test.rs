@@ -772,3 +772,185 @@ fn diff_policy_strict_author_or_admin_multi_user_parity() {
             .expect(name);
     }
 }
+
+#[test]
+fn diff_policy_empty_roster_request_fallback_rejects_owner_tag() {
+    use impromptu_core::state::{CommitCallerAuth, CommitPrivilege, STORE_PRINCIPAL};
+    use impromptu_store::hooks::store_read_state_fn;
+    use impromptu_store::CommitValidator;
+
+    let make_store = |multi_user: bool| {
+        let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+        backend.ensure_table_spec(&store_members_spec()).unwrap();
+        let pw = ProtectedWrites::default().with_rules(ProtectedWritesRules {
+            mutable_tag_prefixes: vec!["diff:".into(), "change:".into()],
+            store_mutable_tag_prefixes: vec!["diff:".into(), "change:".into()],
+            ..Default::default()
+        });
+        let hooks =
+            StoreHooks::with_default_policy("diff-empty-roster", Arc::clone(&backend), pw)
+                .unwrap();
+        let store = Store::from_backend_unhooked(backend).with_hooks(hooks);
+        store.register_schema_provider(&CoreSchemaProvider(DiffGraphSchemas)).unwrap();
+        store
+            .register_commit_validator(Arc::new(
+                DiffPolicy::default().with_require_author_or_reviewer_resolve(true),
+            ))
+            .unwrap();
+        if multi_user {
+            store.set_multi_user(true).unwrap();
+        }
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("human:alice".into()),
+                        tags: vec!["human".into(), "role:owner".into()],
+                        owner: STORE_PRINCIPAL.into(),
+                        body: json!({}),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("human:dual".into()),
+                        tags: vec!["human".into(), "role:owner".into(), "role:admin".into()],
+                        owner: STORE_PRINCIPAL.into(),
+                        body: json!({}),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("human:carol".into()),
+                        tags: vec!["human".into(), "role:admin".into()],
+                        owner: STORE_PRINCIPAL.into(),
+                        body: json!({}),
+                    },
+                ],
+            )
+            .unwrap();
+        store
+    };
+    let seed_comment = |store: &Store, cid: &str| {
+        store
+            .commit_as(
+                &Caller::new("human:bob"),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(cid.into()),
+                    tags: comment_tags("action", "open"),
+                    owner: "human:bob".into(),
+                    body: comment_body("action", "open", "bob"),
+                }],
+            )
+            .unwrap();
+    };
+
+    let req = Some(CommitProvenance::Request);
+    let dir = Some(CommitProvenance::Directive);
+    let validator = DiffPolicy::default().with_require_author_or_reviewer_resolve(true);
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+
+    for multi_user in [true, false] {
+        let store = make_store(multi_user);
+        seed_comment(&store, "dc-direct");
+        let sf = Some(store_read_state_fn(Arc::clone(store.backend()), STORE_PRINCIPAL));
+        let run_direct = |who: &str,
+                          auth_prov: Option<CommitProvenance>,
+                          meta_prov: Option<CommitProvenance>,
+                          cap: Option<CommitPrivilege>| {
+            let vctx = CommitValidateContext {
+                caller: Caller::new(who),
+                auth: CommitCallerAuth {
+                    multi_user,
+                    privilege: CommitPrivilege::None,
+                    provenance: auth_prov,
+                    initiating_principal: None,
+                },
+                meta: CommitMeta {
+                    provenance: meta_prov,
+                    caller_privilege: cap,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            rt.block_on(validator.validate(&vctx, &[], &resolve_ops("dc-direct", who), &sf))
+        };
+
+        // Direct validator: role:owner and dual role:owner + role:admin denied under Request
+        // (in either auth or meta provenance), allowed under Directive/None.
+        for who in ["human:alice", "human:dual"] {
+            for (ap, mp) in [(None, req), (req, None), (req, req)] {
+                let err = run_direct(who, ap, mp, None).unwrap_err();
+                assert!(
+                    matches!(err, CommitError::PermissionDenied(ref m) if m.contains("diff_policy:")),
+                    "mu={multi_user} direct {who} ({ap:?}, {mp:?}): {err:?}"
+                );
+            }
+            for prov in [dir, None] {
+                run_direct(who, None, prov, None)
+                    .unwrap_or_else(|e| panic!("mu={multi_user} direct {who} {prov:?}: {e:?}"));
+            }
+        }
+        run_direct("human:carol", None, req, None)
+            .unwrap_or_else(|e| panic!("mu={multi_user} direct carol req+None: {e:?}"));
+        let carol_clamped =
+            run_direct("human:carol", None, req, Some(CommitPrivilege::None)).unwrap_err();
+        assert!(
+            matches!(carol_clamped, CommitError::PermissionDenied(ref m) if m.contains("diff_policy:")),
+            "mu={multi_user} direct carol clamped: {carol_clamped:?}"
+        );
+
+        // Store::commit_with_meta (empty store_members, no resolver).
+        for (idx, (who, prov, cap, want_ok)) in [
+            ("human:alice", req, None, false),
+            ("human:dual", req, None, false),
+            ("human:alice", dir, None, true),
+            ("human:alice", None, None, true),
+            ("human:dual", dir, None, true),
+            ("human:dual", None, None, true),
+            ("human:carol", req, None, true),
+            ("human:carol", req, Some(CommitPrivilege::None), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cid = format!("dc-e2e-{idx}");
+            seed_comment(&store, &cid);
+            let res = store.commit_with_meta(
+                &Caller::new(who),
+                &[],
+                &resolve_ops(&cid, who),
+                CommitMeta { provenance: prov, caller_privilege: cap, ..Default::default() },
+            );
+            if want_ok {
+                res.unwrap_or_else(|e| {
+                    panic!("mu={multi_user} e2e {who} {prov:?} {cap:?}: {e:?}")
+                });
+            } else {
+                assert!(
+                    matches!(res, Err(CommitError::PermissionDenied(ref m)) if m.contains("diff_policy:")),
+                    "mu={multi_user} e2e {who} {prov:?} {cap:?}: {res:?}"
+                );
+            }
+        }
+
+        // SingleUser human:owner stays unchanged (resolves via ctx.auth.privilege).
+        if !multi_user {
+            for (tag, prov, cap) in [
+                ("req-none", req, None),
+                ("req-clamp", req, Some(CommitPrivilege::None)),
+                ("dir", dir, None),
+                ("none", None, None),
+            ] {
+                let cid = format!("dc-su-owner-{tag}");
+                seed_comment(&store, &cid);
+                store
+                    .commit_with_meta(
+                        &Caller::human_owner(),
+                        &[],
+                        &resolve_ops(&cid, "human:owner"),
+                        CommitMeta { provenance: prov, caller_privilege: cap, ..Default::default() },
+                    )
+                    .unwrap_or_else(|e| panic!("su human:owner {tag}: {e:?}"));
+            }
+        }
+    }
+}

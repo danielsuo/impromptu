@@ -324,10 +324,15 @@ impl DeclarativePolicyEngine {
                     .map_err(CommitError::Backend)?;
             }
             let prov = clamp_provenance(ctx.auth.provenance, ctx.meta.provenance);
-            let (is_owner, _) = resolve_effective_privilege(
-                caller, eff_mu, ctx.auth.privilege, prov, ctx.server_now_ms, precommit_rbac, state,
-            )
-            .await?;
+            let subj_auth = SubjectAuth {
+                ctx_multi_user: eff_mu,
+                auth_priv: ctx.auth.privilege,
+                priv_cap: ctx.meta.caller_privilege,
+                explicit_prov: prov,
+                server_now_ms: ctx.server_now_ms,
+            };
+            let (is_owner, _) =
+                resolve_effective_privilege(caller, subj_auth, precommit_rbac, state).await?;
             apply_policy_ops_preview(caller, is_owner, ops, &mut raw_docs, state).await?
         } else {
             false
@@ -1035,12 +1040,26 @@ fn default_provenance(role: PolicyRole) -> PolicyProvenance {
     }
 }
 
+fn role_ceiling_for_privilege(cap: CommitPrivilege) -> PolicyRole {
+    match cap {
+        CommitPrivilege::Owner => PolicyRole::Owner,
+        CommitPrivilege::Admin => PolicyRole::Admin,
+        CommitPrivilege::None => PolicyRole::Member,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SubjectAuth {
+    pub(crate) ctx_multi_user: bool,
+    pub(crate) auth_priv: CommitPrivilege,
+    pub(crate) priv_cap: Option<CommitPrivilege>,
+    pub(crate) explicit_prov: Option<CommitProvenance>,
+    pub(crate) server_now_ms: i64,
+}
+
 pub(crate) async fn resolve_effective_privilege(
     caller: &str,
-    ctx_multi_user: bool,
-    auth_priv: CommitPrivilege,
-    explicit_prov: Option<CommitProvenance>,
-    server_now_ms: i64,
+    auth: SubjectAuth,
     rbac: Option<&PolicyRbacDoc>,
     state: &Option<StateFn>,
 ) -> Result<(bool, bool), CommitError> {
@@ -1048,7 +1067,7 @@ pub(crate) async fn resolve_effective_privilege(
     if is_store_principal(caller) {
         return Ok((true, false));
     }
-    if !is_human_principal(caller) || explicit_prov == Some(CommitProvenance::UntrustedData) {
+    if !is_human_principal(caller) || auth.explicit_prov == Some(CommitProvenance::UntrustedData) {
         return Ok((false, false));
     }
     if let Some(r) = rbac.filter(|r| r.enabled) {
@@ -1057,31 +1076,35 @@ pub(crate) async fn resolve_effective_privilege(
                 "policy_engine: missing state reader for commit validation".into(),
             ));
         };
-        let subj = resolve_subject_parts(
-            caller, ctx_multi_user, auth_priv, explicit_prov, server_now_ms, Some(r), sf,
-        )
-        .await?;
+        let subj = resolve_subject_parts(caller, auth, Some(r), sf).await?;
         if subj.revoked || subj.provenance == PolicyProvenance::UntrustedData {
             return Ok((false, false));
         }
         return Ok((subj.role == PolicyRole::Owner, subj.role >= PolicyRole::Admin));
     }
-    if ctx_multi_user {
-        if auth_priv == CommitPrivilege::None
-            || (auth_priv == CommitPrivilege::Owner
-                && explicit_prov == Some(CommitProvenance::Request))
+    let mut eff_priv = auth.auth_priv;
+    if auth.ctx_multi_user {
+        if eff_priv == CommitPrivilege::None
+            || (eff_priv == CommitPrivilege::Owner
+                && auth.explicit_prov == Some(CommitProvenance::Request))
         {
             return Ok((false, false));
         }
+        if let Some(cap) = auth.priv_cap {
+            eff_priv = eff_priv.min(cap);
+            if eff_priv == CommitPrivilege::None {
+                return Ok((false, false));
+            }
+        }
         if is_default_human(caller)
-            && !allows_legacy_default_human_owner(caller, auth_priv, state).await?
+            && !allows_legacy_default_human_owner(caller, auth.auth_priv, state).await?
         {
             return Ok((false, false));
         }
     }
     Ok((
-        !ctx_multi_user || auth_priv == CommitPrivilege::Owner,
-        auth_priv >= CommitPrivilege::Admin,
+        !auth.ctx_multi_user || eff_priv == CommitPrivilege::Owner,
+        eff_priv >= CommitPrivilege::Admin,
     ))
 }
 
@@ -1090,27 +1113,29 @@ async fn resolve_subject_commit(
     rbac: Option<&PolicyRbacDoc>,
     sf: &StateFn,
 ) -> Result<SubjectInfo, CommitError> {
-    resolve_subject_parts(
-        ctx.caller.principal.trim(),
-        ctx.auth.multi_user,
-        ctx.auth.privilege,
-        clamp_provenance(ctx.auth.provenance, ctx.meta.provenance),
-        ctx.server_now_ms,
-        rbac,
-        sf,
-    )
-    .await
+    let auth = SubjectAuth {
+        ctx_multi_user: ctx.auth.multi_user,
+        auth_priv: ctx.auth.privilege,
+        priv_cap: ctx.meta.caller_privilege,
+        explicit_prov: clamp_provenance(ctx.auth.provenance, ctx.meta.provenance),
+        server_now_ms: ctx.server_now_ms,
+    };
+    resolve_subject_parts(ctx.caller.principal.trim(), auth, rbac, sf).await
 }
 
 async fn resolve_subject_parts(
     caller_raw: &str,
-    ctx_multi_user: bool,
-    auth_priv: CommitPrivilege,
-    explicit_prov: Option<CommitProvenance>,
-    server_now_ms: i64,
+    auth: SubjectAuth,
     rbac: Option<&PolicyRbacDoc>,
     sf: &StateFn,
 ) -> Result<SubjectInfo, CommitError> {
+    let SubjectAuth {
+        ctx_multi_user,
+        auth_priv,
+        priv_cap,
+        explicit_prov,
+        server_now_ms,
+    } = auth;
     let caller = caller_raw.trim().to_string();
     let is_store = is_store_principal(&caller);
     let is_human = is_human_principal(&caller);
@@ -1169,7 +1194,7 @@ async fn resolve_subject_parts(
         }
     }
 
-    let provenance = if explicit_prov == Some(CommitProvenance::UntrustedData) {
+    let mut provenance = if explicit_prov == Some(CommitProvenance::UntrustedData) {
         PolicyProvenance::UntrustedData
     } else if let Some(p) = explicit_prov {
         if role == PolicyRole::Guest {
@@ -1187,6 +1212,14 @@ async fn resolve_subject_parts(
         && provenance == PolicyProvenance::Request
     {
         role = PolicyRole::Member;
+    }
+    if multi_user == Some(true) {
+        if let Some(cap) = priv_cap {
+            role = role.min(role_ceiling_for_privilege(cap));
+            if explicit_prov.is_none() {
+                provenance = default_provenance(role);
+            }
+        }
     }
 
     let mut active_elevations = Vec::new();

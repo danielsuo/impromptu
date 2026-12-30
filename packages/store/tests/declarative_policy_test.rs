@@ -12289,3 +12289,685 @@ fn policy_protected_writes_delegated_self_role_and_retained_tags_sqlite() {
         impromptu_store::open_sqlite_in_memory().unwrap(),
     );
 }
+
+#[test]
+fn caller_privilege_ceiling_clamps_effective_multi_user_modes() {
+    use impromptu_store::{
+        CommitAuthResolver, CommitCallerAuth, CommitPrivilege, DeclarativePolicyEngine,
+        ProtectedWritesRules,
+    };
+
+    let make_store = || {
+        let pw = ProtectedWrites::default().with_rules(ProtectedWritesRules {
+            human_only_tables: ["reaction_catalog".into()].into_iter().collect(),
+            ..Default::default()
+        });
+        let s = in_memory_store().with_protected_writes(pw);
+        ensure_table(&s, "reaction_catalog", "id", &[("id", ColType::Text)]);
+        ensure_table(&s, "admin_cfg", "id", &[("id", ColType::Text)]);
+        s
+    };
+    let policy_op = |owner: &str| {
+        [CommitOp::PutNode {
+            id: Some(POLICY_EDGE_RULES.to_string()),
+            tags: vec!["policy".to_string()],
+            owner: owner.to_string(),
+            body: json!({ "rules": {} }),
+        }]
+    };
+    let id_put = |table: &str, id: &str, actor: &str| {
+        [CommitOp::TablePut {
+            table: table.into(),
+            pk: SqlVal::Text(id.into()),
+            values: BTreeMap::from([("id".into(), SqlVal::Text(id.into()))]),
+            actor: actor.into(),
+            silent: false,
+        }]
+    };
+    let member_put_op = |table: &str, who: &str, role: &str, actor: &str| {
+        [CommitOp::TablePut {
+            table: table.into(),
+            pk: SqlVal::Text(who.into()),
+            values: BTreeMap::from([
+                ("principal".into(), SqlVal::Text(who.into())),
+                ("role".into(), SqlVal::Text(role.into())),
+                ("status".into(), SqlVal::Text("active".into())),
+            ]),
+            actor: actor.into(),
+            silent: false,
+        }]
+    };
+    let ping_op = |id: &str, owner: &str| {
+        [CommitOp::PutNode {
+            id: Some(id.into()),
+            tags: vec!["note".into(), "ping:human:carol".into()],
+            owner: owner.into(),
+            body: json!({}),
+        }]
+    };
+    let ctx_with_cap = |who: &str,
+                        mu: bool,
+                        auth_priv: CommitPrivilege,
+                        prov: Option<CommitProvenance>,
+                        cap: Option<CommitPrivilege>| {
+        let mut c = make_validate_ctx(who, mu, auth_priv, None, prov);
+        if who == STORE_PRINCIPAL {
+            c.caller = Caller::store();
+        }
+        c.meta.caller_privilege = cap;
+        c
+    };
+    let commit_meta = |s: &Store,
+                       who: &str,
+                       prov: Option<CommitProvenance>,
+                       cap: Option<CommitPrivilege>,
+                       ops: &[CommitOp]| {
+        s.commit_with_meta(
+            &Caller::new(who),
+            &[],
+            ops,
+            CommitMeta {
+                provenance: prov,
+                caller_privilege: cap,
+                ..CommitMeta::default()
+            },
+        )
+        .map(|_| ())
+    };
+    let install_resolver = |s: &Store, multi_user: bool| {
+        s.hooks()
+            .unwrap()
+            .mutate_context(move |ctx| {
+                ctx.extensions.insert(CommitAuthResolver::new(move |_, p| {
+                    let (privilege, provenance) = match p {
+                        "human:alice" => {
+                            (CommitPrivilege::Owner, Some(CommitProvenance::Directive))
+                        }
+                        "human:bob" => (CommitPrivilege::Admin, Some(CommitProvenance::Request)),
+                        "human:carol" => (CommitPrivilege::None, Some(CommitProvenance::Request)),
+                        "agent:alice--w1" => {
+                            (CommitPrivilege::None, Some(CommitProvenance::Request))
+                        }
+                        _ => (CommitPrivilege::None, Some(CommitProvenance::UntrustedData)),
+                    };
+                    Ok(Some(CommitCallerAuth {
+                        multi_user,
+                        privilege,
+                        provenance,
+                        initiating_principal: Some(p.to_string()),
+                    }))
+                }));
+                Ok(())
+            })
+            .unwrap();
+    };
+    let seed_prov_rules = |s: &Store| {
+        put_policy(
+            s,
+            &Caller::store(),
+            POLICY_TAG_RULES,
+            json!({
+                "rules": [{
+                    "prefix": "ping:",
+                    "provenance_min_for_human_target": "directive",
+                    "allow_self_human_target": false
+                }]
+            }),
+        )
+        .unwrap();
+    };
+
+    let req = Some(CommitProvenance::Request);
+    let dir = Some(CommitProvenance::Directive);
+    let cap_none = Some(CommitPrivilege::None);
+    let cap_admin = Some(CommitPrivilege::Admin);
+    let cap_owner = Some(CommitPrivilege::Owner);
+
+    // 1. Seeded policy:rbac across all 6 effective MultiUser modes.
+    for (label, set_meta, members_tbl, ctx_mu, resolver_mu) in [
+        ("ctx_mu", false, None, true, Some(true)),
+        ("meta_strict_first", true, None, false, None),
+        ("meta_resolver_false", true, None, false, Some(false)),
+        ("store_members_only", false, Some("store_members"), false, None),
+        ("store_members_resolver_false", false, Some("store_members"), false, Some(false)),
+        ("custom_members_only", false, Some("custom_members"), false, None),
+    ] {
+        let s = make_store();
+        if set_meta {
+            s.set_multi_user(true).unwrap();
+        }
+        let mut rbac = if let Some(tbl) = members_tbl {
+            ensure_nullable_members_table(&s, tbl);
+            put_row_in_table(&s, tbl, "human:alice", "owner", "active");
+            put_row_in_table(&s, tbl, "human:bob", "admin", "active");
+            put_row_in_table(&s, tbl, "human:carol", "member", "active");
+            put_row_in_table(&s, tbl, "human:dave", "guest", "active");
+            json!({
+                "enabled": true,
+                "enforce_scope_acls": false,
+                "members_table": tbl,
+                "tenancy": { "mode": "single_user", "owner": "human:alice" }
+            })
+        } else {
+            json!({
+                "enabled": true,
+                "enforce_scope_acls": false,
+                "tenancy": {
+                    "mode": "multi_user",
+                    "owners": ["human:alice"],
+                    "members": {
+                        "human:bob": "admin",
+                        "human:carol": "member",
+                        "human:dave": "guest"
+                    }
+                }
+            })
+        };
+        if members_tbl != Some("store_members") {
+            ensure_nullable_members_table(&s, "store_members");
+        }
+        rbac["table_rules"] = json!({
+            "admin_cfg": { "write_min_role": "admin" },
+            "store_members": {
+                "write_min_role": "admin",
+                "admin_max_role_value": "member",
+                "role_col": "role",
+                "status_col": "status",
+                "last_owner_guard": true
+            }
+        });
+        rbac["node_kind_rules"] = json!({
+            "owner_doc": { "min_write_role": "owner" },
+            "admin_doc": { "min_write_role": "admin" },
+            "member_doc": { "min_write_role": "member" },
+            "agent_doc": { "min_write_role": "agent" }
+        });
+        rbac["reject_untrusted_writes"] = json!(true);
+        rbac["guest_write_allow_tags"] = json!(["comment"]);
+        put_policy(&s, &Caller::store(), POLICY_RBAC, rbac).unwrap();
+        seed_prov_rules(&s);
+        if let Some(rmu) = resolver_mu {
+            install_resolver(&s, rmu);
+        }
+
+        let eng = Arc::new(DeclarativePolicyEngine::new());
+        let run = |who: &str,
+                   ap: CommitPrivilege,
+                   prov: Option<CommitProvenance>,
+                   cap: Option<CommitPrivilege>,
+                   ops: &[CommitOp]| {
+            validate_commit_ctx_with_state(
+                &eng,
+                s.backend().clone(),
+                &ctx_with_cap(who, ctx_mu, ap, prov, cap),
+                ops,
+                |_| None,
+            )
+            .0
+        };
+        let is_denied = |r: &Result<_, CommitError>| matches!(r, Err(CommitError::PermissionDenied(_)));
+
+        // Admin + Request + (None | Some(Admin)) stays Admin.
+        for (tag, cap) in [("none", None), ("admin", cap_admin)] {
+            assert!(
+                commit_meta(&s, "human:bob", req, cap, &id_put("reaction_catalog", &format!("rc:b-{tag}"), "human:bob")).is_ok(),
+                "{label} bob req+{tag} reaction_catalog"
+            );
+            assert!(
+                commit_meta(&s, "human:bob", req, cap, &id_put("admin_cfg", &format!("ac:b-{tag}"), "human:bob")).is_ok(),
+                "{label} bob req+{tag} admin_cfg"
+            );
+            assert!(
+                run("human:bob", CommitPrivilege::Admin, req, cap, &member_put_op("store_members", "human:new1", "member", "human:bob")).is_ok(),
+                "{label} bob direct req+{tag} store_members"
+            );
+            if members_tbl == Some("store_members") {
+                assert!(
+                    commit_meta(&s, "human:bob", req, cap, &member_put_op("store_members", &format!("human:bm_{tag}"), "member", "human:bob")).is_ok(),
+                    "{label} bob e2e req+{tag} store_members"
+                );
+            }
+            assert!(
+                is_denied(&run("human:bob", CommitPrivilege::Admin, req, cap, &policy_op("human:bob"))),
+                "{label} bob req+{tag} policy"
+            );
+        }
+
+        // Admin + (Request | None) + Some(None) drops to Member.
+        for (tag, prov) in [("req", req), ("none", None)] {
+            assert!(
+                is_denied(&commit_meta(&s, "human:bob", prov, cap_none, &id_put("reaction_catalog", &format!("rc:bd-{tag}"), "human:bob"))),
+                "{label} bob {tag}+cap_none reaction_catalog"
+            );
+            assert!(
+                is_denied(&commit_meta(&s, "human:bob", prov, cap_none, &member_put_op("store_members", &format!("human:bd_{tag}"), "member", "human:bob"))),
+                "{label} bob {tag}+cap_none store_members"
+            );
+            assert!(
+                is_denied(&commit_meta(&s, "human:bob", prov, cap_none, &id_put("admin_cfg", &format!("ac:bd-{tag}"), "human:bob"))),
+                "{label} bob {tag}+cap_none admin_cfg"
+            );
+            assert!(
+                is_denied(&run("human:bob", CommitPrivilege::Admin, prov, cap_none, &member_put_op("store_members", "human:bd_dir", "member", "human:bob"))),
+                "{label} bob direct {tag}+cap_none store_members"
+            );
+            assert!(
+                is_denied(&run("human:bob", CommitPrivilege::Admin, prov, cap_none, &id_put("admin_cfg", "ac:bd_dir", "human:bob"))),
+                "{label} bob direct {tag}+cap_none admin_cfg"
+            );
+            assert!(
+                commit_meta(&s, "human:bob", prov, cap_none, &put_kind_op(&format!("m:b-{tag}"), "member_doc", OMITTED_ACTOR)).is_ok(),
+                "{label} bob {tag}+cap_none member_doc"
+            );
+        }
+
+        // Owner + (Directive | None) + Some(Admin) drops to Admin; explicit_prov = None
+        // refreshes provenance to Request so directive-minimum rules reject.
+        for (tag, prov) in [("dir", dir), ("none", None)] {
+            assert!(
+                is_denied(&run("human:alice", CommitPrivilege::Owner, prov, cap_admin, &policy_op("human:alice"))),
+                "{label} alice direct {tag}+cap_admin policy"
+            );
+            assert!(
+                is_denied(&commit_meta(&s, "human:alice", prov, cap_admin, &policy_op(OMITTED_ACTOR))),
+                "{label} alice e2e {tag}+cap_admin policy"
+            );
+            assert!(
+                is_denied(&run("human:alice", CommitPrivilege::Owner, prov, cap_admin, &put_kind_op("o:a", "owner_doc", "human:alice"))),
+                "{label} alice direct {tag}+cap_admin owner_doc"
+            );
+            assert!(
+                commit_meta(&s, "human:alice", prov, cap_admin, &id_put("reaction_catalog", &format!("rc:aa-{tag}"), "human:alice")).is_ok(),
+                "{label} alice e2e {tag}+cap_admin reaction_catalog"
+            );
+            assert!(
+                run("human:alice", CommitPrivilege::Owner, prov, cap_admin, &id_put("admin_cfg", "ac:aa", "human:alice")).is_ok(),
+                "{label} alice direct {tag}+cap_admin admin_cfg"
+            );
+            let ping_res = run("human:alice", CommitPrivilege::Owner, prov, cap_admin, &ping_op("n:pa", "human:alice"));
+            if prov.is_none() {
+                assert!(is_denied(&ping_res), "{label} alice none+cap_admin ping: {ping_res:?}");
+            } else {
+                assert!(ping_res.is_ok(), "{label} alice dir+cap_admin ping: {ping_res:?}");
+            }
+        }
+        assert!(
+            run("human:alice", CommitPrivilege::Owner, None, cap_owner, &ping_op("n:po", "human:alice")).is_ok(),
+            "{label} alice none+cap_owner ping"
+        );
+        assert!(
+            run("human:alice", CommitPrivilege::Owner, None, cap_owner, &policy_op("human:alice")).is_ok(),
+            "{label} alice none+cap_owner policy"
+        );
+
+        // Owner + (Directive | None) + Some(None) drops to Member.
+        for (tag, prov) in [("dir", dir), ("none", None)] {
+            assert!(
+                is_denied(&run("human:alice", CommitPrivilege::Owner, prov, cap_none, &policy_op("human:alice"))),
+                "{label} alice direct {tag}+cap_none policy"
+            );
+            assert!(
+                is_denied(&commit_meta(&s, "human:alice", prov, cap_none, &id_put("reaction_catalog", &format!("rc:an-{tag}"), "human:alice"))),
+                "{label} alice e2e {tag}+cap_none reaction_catalog"
+            );
+            assert!(
+                is_denied(&commit_meta(&s, "human:alice", prov, cap_none, &id_put("admin_cfg", &format!("ac:an-{tag}"), "human:alice"))),
+                "{label} alice e2e {tag}+cap_none admin_cfg"
+            );
+            assert!(
+                run("human:alice", CommitPrivilege::Owner, prov, cap_none, &put_kind_op("m:an", "member_doc", "human:alice")).is_ok(),
+                "{label} alice direct {tag}+cap_none member_doc"
+            );
+            if prov.is_none() {
+                assert!(
+                    is_denied(&run("human:alice", CommitPrivilege::Owner, prov, cap_none, &ping_op("n:pan", "human:alice"))),
+                    "{label} alice none+cap_none ping"
+                );
+            }
+        }
+
+        // Owner + Request + Some(Admin) drops to Member (never Admin).
+        assert!(
+            is_denied(&run("human:alice", CommitPrivilege::Owner, req, cap_admin, &id_put("admin_cfg", "ac:ara", "human:alice"))),
+            "{label} alice direct req+cap_admin admin_cfg"
+        );
+        assert!(
+            is_denied(&commit_meta(&s, "human:alice", req, cap_admin, &id_put("reaction_catalog", "rc:ara", "human:alice"))),
+            "{label} alice e2e req+cap_admin reaction_catalog"
+        );
+        assert!(
+            run("human:alice", CommitPrivilege::Owner, req, cap_admin, &put_kind_op("m:ara", "member_doc", "human:alice")).is_ok(),
+            "{label} alice direct req+cap_admin member_doc"
+        );
+
+        // Member and Guest + Some(Owner) never widen.
+        assert!(
+            is_denied(&run("human:carol", CommitPrivilege::None, dir, cap_owner, &id_put("admin_cfg", "ac:c", "human:carol"))),
+            "{label} carol cap_owner admin_cfg"
+        );
+        assert!(
+            is_denied(&commit_meta(&s, "human:carol", None, cap_owner, &id_put("reaction_catalog", "rc:c", "human:carol"))),
+            "{label} carol cap_owner reaction_catalog"
+        );
+        assert!(
+            is_denied(&run("human:dave", CommitPrivilege::None, dir, cap_owner, &put_kind_op("m:d", "member_doc", "human:dave"))),
+            "{label} dave cap_owner member_doc"
+        );
+        assert!(
+            is_denied(&run("human:dave", CommitPrivilege::None, None, cap_owner, &put_kind_op("a:d", "agent_doc", "human:dave"))),
+            "{label} dave cap_owner agent_doc"
+        );
+
+        // Owned agent (ctrl_role untouched) and Directive-provenance Agent + Some(None)
+        // keep Agent + Directive; Caller::store() is untouched.
+        assert!(
+            run("agent:alice--w1", CommitPrivilege::None, dir, cap_none, &put_kind_op("a:w1", "agent_doc", "agent:alice--w1")).is_ok(),
+            "{label} agent:alice--w1 dir+cap_none agent_doc"
+        );
+        assert!(
+            run("agent:alice--w1", CommitPrivilege::None, dir, cap_none, &ping_op("n:w1", "agent:alice--w1")).is_ok(),
+            "{label} agent:alice--w1 dir+cap_none ping"
+        );
+        assert!(
+            is_denied(&run("agent:alice--w1", CommitPrivilege::None, dir, cap_none, &put_kind_op("m:w1", "member_doc", "agent:alice--w1"))),
+            "{label} agent:alice--w1 stays Agent (not Member)"
+        );
+        assert!(
+            is_denied(&run("agent:dave--w1", CommitPrivilege::None, dir, cap_owner, &put_kind_op("a:dw1", "agent_doc", "agent:dave--w1"))),
+            "{label} agent:dave--w1 guest controller stays revoked"
+        );
+        assert!(
+            run("agent:team", CommitPrivilege::None, dir, cap_none, &ping_op("n:team", "agent:team")).is_ok(),
+            "{label} agent:team dir+cap_none ping"
+        );
+        assert!(
+            run(STORE_PRINCIPAL, CommitPrivilege::None, None, cap_none, &policy_op(STORE_PRINCIPAL)).is_ok(),
+            "{label} store direct cap_none policy"
+        );
+        assert!(
+            s.commit_with_meta(
+                &Caller::store(),
+                &[],
+                &policy_op(OMITTED_ACTOR),
+                CommitMeta { caller_privilege: cap_none, ..CommitMeta::default() },
+            )
+            .is_ok(),
+            "{label} store e2e cap_none policy"
+        );
+    }
+
+    // 2. Unseeded (and disabled) policy:rbac: direct validate_async (policy:* preview +
+    //    role-gated node_rules + directive tag_rules), including legacy human:owner on
+    //    non-shared empty-roster stores.
+    for disabled in [false, true] {
+        let s = make_store();
+        if disabled {
+            put_policy(&s, &Caller::store(), POLICY_RBAC, json!({ "enabled": false })).unwrap();
+        }
+        seed_prov_rules(&s);
+        put_policy(
+            &s,
+            &Caller::store(),
+            POLICY_NODE_RULES,
+            json!({
+                "rules": [{
+                    "selector": { "kinds": ["gated"] },
+                    "role_gated_fields": {
+                        "owner_f": "owner",
+                        "admin_f": "admin",
+                        "member_f": "member"
+                    }
+                }]
+            }),
+        )
+        .unwrap();
+        let gated_op = |field: &str, owner: &str| {
+            [CommitOp::PutNode {
+                id: Some(format!("g:{field}")),
+                tags: vec!["gated".into()],
+                owner: owner.into(),
+                body: json!({ field: true }),
+            }]
+        };
+        let eng = Arc::new(DeclarativePolicyEngine::new());
+        let run = |who: &str,
+                   ap: CommitPrivilege,
+                   prov: Option<CommitProvenance>,
+                   cap: Option<CommitPrivilege>,
+                   ops: &[CommitOp]| {
+            validate_commit_ctx_with_state(
+                &eng,
+                s.backend().clone(),
+                &ctx_with_cap(who, true, ap, prov, cap),
+                ops,
+                |_| None,
+            )
+            .0
+        };
+        let is_denied = |r: &Result<_, CommitError>| matches!(r, Err(CommitError::PermissionDenied(_)));
+
+        for owner in ["human:alice", "human:owner"] {
+            assert!(run(owner, CommitPrivilege::Owner, None, None, &policy_op(owner)).is_ok());
+            assert!(run(owner, CommitPrivilege::Owner, None, cap_owner, &policy_op(owner)).is_ok());
+            for prov in [dir, None] {
+                assert!(
+                    is_denied(&run(owner, CommitPrivilege::Owner, prov, cap_admin, &policy_op(owner))),
+                    "disabled={disabled} {owner} {prov:?}+cap_admin policy"
+                );
+                assert!(
+                    is_denied(&run(owner, CommitPrivilege::Owner, prov, cap_none, &policy_op(owner))),
+                    "disabled={disabled} {owner} {prov:?}+cap_none policy"
+                );
+                assert!(
+                    is_denied(&run(owner, CommitPrivilege::Owner, prov, cap_admin, &gated_op("owner_f", owner))),
+                    "disabled={disabled} {owner} {prov:?}+cap_admin owner_f"
+                );
+                assert!(
+                    run(owner, CommitPrivilege::Owner, prov, cap_admin, &gated_op("admin_f", owner)).is_ok(),
+                    "disabled={disabled} {owner} {prov:?}+cap_admin admin_f"
+                );
+                assert!(
+                    is_denied(&run(owner, CommitPrivilege::Owner, prov, cap_none, &gated_op("admin_f", owner))),
+                    "disabled={disabled} {owner} {prov:?}+cap_none admin_f"
+                );
+                assert!(
+                    run(owner, CommitPrivilege::Owner, prov, cap_none, &gated_op("member_f", owner)).is_ok(),
+                    "disabled={disabled} {owner} {prov:?}+cap_none member_f"
+                );
+                let ping_res = run(owner, CommitPrivilege::Owner, prov, cap_admin, &ping_op("n:u", owner));
+                assert_eq!(ping_res.is_ok(), prov.is_some(), "disabled={disabled} {owner} {prov:?} ping: {ping_res:?}");
+            }
+            assert!(
+                is_denied(&run(owner, CommitPrivilege::Owner, req, cap_admin, &gated_op("admin_f", owner))),
+                "disabled={disabled} {owner} req+cap_admin admin_f"
+            );
+            assert!(
+                run(owner, CommitPrivilege::Owner, req, cap_admin, &gated_op("member_f", owner)).is_ok(),
+                "disabled={disabled} {owner} req+cap_admin member_f"
+            );
+        }
+        // Unseeded Admin + Request + (None | Some(Admin)) vs Some(None), and Member never widens.
+        for cap in [None, cap_admin] {
+            assert!(run("human:bob", CommitPrivilege::Admin, req, cap, &gated_op("admin_f", "human:bob")).is_ok());
+        }
+        for prov in [req, None] {
+            assert!(is_denied(&run("human:bob", CommitPrivilege::Admin, prov, cap_none, &gated_op("admin_f", "human:bob"))));
+            assert!(run("human:bob", CommitPrivilege::Admin, prov, cap_none, &gated_op("member_f", "human:bob")).is_ok());
+        }
+        assert!(is_denied(&run("human:carol", CommitPrivilege::None, dir, cap_owner, &gated_op("admin_f", "human:carol"))));
+        assert!(is_denied(&run("human:carol", CommitPrivilege::None, dir, cap_owner, &policy_op("human:carol"))));
+        assert!(run(STORE_PRINCIPAL, CommitPrivilege::None, None, cap_none, &policy_op(STORE_PRINCIPAL)).is_ok());
+    }
+}
+
+#[test]
+fn hooks_caller_privilege_ceiling_meta_and_single_user_parity() {
+    use impromptu_store::{
+        CommitAuthResolver, CommitCallerAuth, CommitNormalizeContext, CommitNormalizer,
+        CommitPrivilege, CommitValidateContext, CommitValidator, DeclarativePolicyEngine,
+        PipelineFut, ProtectedWritesRules,
+    };
+    use std::sync::Mutex;
+
+    struct RecNorm(Arc<Mutex<Vec<Option<CommitPrivilege>>>>);
+    impl CommitNormalizer for RecNorm {
+        fn name(&self) -> &str {
+            "rec_priv_norm"
+        }
+        fn normalize<'a>(
+            &'a self,
+            ctx: &'a CommitNormalizeContext,
+            _state: &'a StubStateFn,
+            _ops: &'a mut [CommitOp],
+        ) -> PipelineFut<'a, Result<(), CommitError>> {
+            let log = Arc::clone(&self.0);
+            let cp = ctx.meta.caller_privilege;
+            Box::pin(async move {
+                log.lock().unwrap().push(cp);
+                Ok(())
+            })
+        }
+    }
+    struct RecVal(Arc<Mutex<Vec<Option<CommitPrivilege>>>>);
+    impl CommitValidator for RecVal {
+        fn name(&self) -> &str {
+            "rec_priv_val"
+        }
+        fn validate<'a>(
+            &'a self,
+            ctx: &'a CommitValidateContext,
+            _pre: &'a [Precondition],
+            _ops: &'a [CommitOp],
+            _state: &'a Option<StubStateFn>,
+        ) -> PipelineFut<'a, Result<(), CommitError>> {
+            let log = Arc::clone(&self.0);
+            let cp = ctx.meta.caller_privilege;
+            Box::pin(async move {
+                log.lock().unwrap().push(cp);
+                Ok(())
+            })
+        }
+    }
+
+    let make_recorded = |fixed_auth: Option<CommitPrivilege>| {
+        let s = in_memory_store();
+        let norm = Arc::new(Mutex::new(Vec::new()));
+        let val = Arc::new(Mutex::new(Vec::new()));
+        s.register_commit_normalizer(Arc::new(RecNorm(Arc::clone(&norm)))).unwrap();
+        s.register_commit_validator(Arc::new(RecVal(Arc::clone(&val)))).unwrap();
+        if let Some(privilege) = fixed_auth {
+            s.mutate_hook_context(move |ctx| {
+                ctx.extensions.insert(CommitAuthResolver::new(move |_, _| {
+                    Ok(Some(CommitCallerAuth {
+                        multi_user: false,
+                        privilege,
+                        provenance: None,
+                        initiating_principal: None,
+                    }))
+                }));
+                Ok(())
+            })
+            .unwrap();
+        }
+        (s, norm, val)
+    };
+    let note = |id: &str| {
+        [CommitOp::PutNode {
+            id: Some(id.into()),
+            tags: vec!["note".into()],
+            owner: "human:alice".into(),
+            body: json!({}),
+        }]
+    };
+    let req = Some(CommitProvenance::Request);
+    let untrusted = Some(CommitProvenance::UntrustedData);
+
+    // 1. caller_auth = None and Some(mu=false, Owner|Admin): Request preserves absent None;
+    //    explicit clamps stay distinct (ev_meta / payload["meta"] checked in hooks::tests).
+    for fixed_auth in [None, Some(CommitPrivilege::Owner), Some(CommitPrivilege::Admin)] {
+        let (s, norm, val) = make_recorded(fixed_auth);
+        for (idx, (prov, raw_cp, want_cp)) in [
+            (req, None, None),
+            (req, Some(CommitPrivilege::Owner), Some(CommitPrivilege::None)),
+            (req, Some(CommitPrivilege::Admin), Some(CommitPrivilege::Admin)),
+            (req, Some(CommitPrivilege::None), Some(CommitPrivilege::None)),
+            (untrusted, None, Some(CommitPrivilege::None)),
+            (None, Some(CommitPrivilege::None), Some(CommitPrivilege::None)),
+            (None, Some(CommitPrivilege::Admin), Some(CommitPrivilege::Admin)),
+            (None, None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            norm.lock().unwrap().clear();
+            val.lock().unwrap().clear();
+            s.commit_with_meta(
+                &Caller::new("human:alice"),
+                &[],
+                &note(&format!("n:auth-{idx}")),
+                CommitMeta { provenance: prov, caller_privilege: raw_cp, ..CommitMeta::default() },
+            )
+            .unwrap();
+            assert_eq!(*norm.lock().unwrap(), vec![want_cp], "{fixed_auth:?} {idx} norm");
+            assert_eq!(*val.lock().unwrap(), vec![want_cp], "{fixed_auth:?} {idx} val");
+        }
+    }
+
+    // 2. SingleUser Owner with caller_privilege: Some(None) still succeeds via strict-first
+    //    retry (with and without policy:rbac, Request and None provenance).
+    for with_rbac in [false, true] {
+        let pw = ProtectedWrites::default().with_rules(ProtectedWritesRules {
+            human_only_tables: ["reaction_catalog".into()].into_iter().collect(),
+            ..Default::default()
+        });
+        let s = in_memory_store().with_protected_writes(pw);
+        ensure_table(&s, "reaction_catalog", "id", &[("id", ColType::Text)]);
+        if with_rbac {
+            put_policy(
+                &s,
+                &Caller::store(),
+                POLICY_RBAC,
+                json!({
+                    "enabled": true,
+                    "enforce_scope_acls": false,
+                    "tenancy": { "mode": "single_user", "owner": "human:alice" }
+                }),
+            )
+            .unwrap();
+        }
+        let eng = Arc::new(DeclarativePolicyEngine::new());
+        for (tag, prov) in [("req", req), ("none", None)] {
+            let policy_op = [CommitOp::PutNode {
+                id: Some(POLICY_EDGE_RULES.to_string()),
+                tags: vec!["policy".to_string()],
+                owner: OMITTED_ACTOR.to_string(),
+                body: json!({ "rules": {} }),
+            }];
+            let mut vctx = make_validate_ctx("human:alice", false, CommitPrivilege::Owner, None, prov);
+            vctx.meta.caller_privilege = Some(CommitPrivilege::None);
+            let (direct, _) =
+                validate_commit_ctx_with_state(&eng, s.backend().clone(), &vctx, &policy_op, |_| None);
+            assert!(direct.is_ok(), "su rbac={with_rbac} {tag} direct: {direct:?}");
+            let meta = CommitMeta {
+                provenance: prov,
+                caller_privilege: Some(CommitPrivilege::None),
+                ..CommitMeta::default()
+            };
+            s.commit_with_meta(&Caller::new("human:alice"), &[], &policy_op, meta.clone())
+                .unwrap_or_else(|e| panic!("su rbac={with_rbac} {tag} policy: {e:?}"));
+            s.commit_with_meta(
+                &Caller::new("human:alice"),
+                &[],
+                &[CommitOp::TablePut {
+                    table: "reaction_catalog".into(),
+                    pk: SqlVal::Text(format!("rc:su-{tag}")),
+                    values: BTreeMap::from([("id".into(), SqlVal::Text(format!("rc:su-{tag}")))]),
+                    actor: "human:alice".into(),
+                    silent: false,
+                }],
+                meta,
+            )
+            .unwrap_or_else(|e| panic!("su rbac={with_rbac} {tag} reaction_catalog: {e:?}"));
+        }
+    }
+}

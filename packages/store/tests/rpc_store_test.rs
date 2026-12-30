@@ -15892,3 +15892,366 @@ fn m2_2a25_rpc_stamp_commit_meta_revocation_and_default_human() {
         assert!(matches!(err, CommitError::Backend(_)), "meta-only agent:team-bot: {err:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_stamp_commit_meta_honors_downward_caller_privilege_ceiling() {
+    use impromptu_store::policy::STORE_META_NODE_ID;
+    use impromptu_store::rpc_server::{
+        build_store_registry_with_auth, StoreServerAuth, StoreSessionAuth,
+    };
+    use impromptu_store::{
+        mint_store_auth_token, Caller, ColSpec, ColType, CommitMeta, CommitPrivilege,
+        CommitProvenance, ProtectedWrites, ProtectedWritesRules, SqlVal, StoreHooks, TableSchema,
+        OMITTED_ACTOR, POLICY_RBAC, STORE_PRINCIPAL,
+    };
+    use std::collections::BTreeMap;
+
+    struct ReadCountingBackend {
+        inner: MemoryBackend,
+        node_reads: Mutex<Vec<String>>,
+    }
+    impl ReadCountingBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { inner: MemoryBackend::new(), node_reads: Mutex::new(Vec::new()) })
+        }
+        fn reset_reads(&self) {
+            self.node_reads.lock().unwrap().clear();
+        }
+        fn actor_reads(&self) -> Vec<String> {
+            self.node_reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| id.as_str() != STORE_META_NODE_ID)
+                .cloned()
+                .collect()
+        }
+    }
+    impl StoreBackend for ReadCountingBackend {
+        fn ensure_table(&self, s: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(s)
+        }
+        fn ensure_table_spec(&self, s: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(s)
+        }
+        fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            if let StoreRead::Node { ref id } = req {
+                self.node_reads.lock().unwrap().push(id.clone());
+            }
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn subscribe(&self, h: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(h)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    let members_spec = TableSpec {
+        name: "store_members".into(),
+        primary_key: "principal".into(),
+        columns: vec![
+            ColSpec::new("principal", ColType::Text),
+            ColSpec::new("role", ColType::Text),
+            ColSpec::new("status", ColType::Text),
+        ],
+        indexes: Vec::new(),
+        versioned: true,
+    };
+    let member_put = |p: &str, r: &str, actor: &str| CommitOp::TablePut {
+        table: "store_members".into(),
+        pk: SqlVal::Text(p.into()),
+        values: BTreeMap::from([
+            ("principal".into(), SqlVal::Text(p.into())),
+            ("role".into(), SqlVal::Text(r.into())),
+            ("status".into(), SqlVal::Text("active".into())),
+        ]),
+        actor: actor.into(),
+        silent: false,
+    };
+    let secret = [0x66u8; 32];
+    let scope = "rpc-priv-ceiling";
+    let bound_sess = |auth: &StoreServerAuth, principal: &str| {
+        let s = StoreSessionAuth::new(auth.clone());
+        let tok = mint_store_auth_token(&secret, Some(scope), principal).unwrap();
+        s.verify_hello(Some(&tok), None).unwrap();
+        s
+    };
+    let admin_sess = |auth: &StoreServerAuth| {
+        let s = StoreSessionAuth::new(auth.clone());
+        s.verify_hello(Some(&hex::encode(secret)), None).unwrap();
+        s
+    };
+    let raw_meta = |prov: Option<CommitProvenance>, cp: Option<CommitPrivilege>| CommitMeta {
+        provenance: prov,
+        caller_privilege: cp,
+        ..Default::default()
+    };
+    let none = Some(CommitPrivilege::None);
+    let admin = Some(CommitPrivilege::Admin);
+    let owner = Some(CommitPrivilege::Owner);
+    let req = Some(CommitProvenance::Request);
+    let dir = Some(CommitProvenance::Directive);
+
+    // 1. SingleUser: raw = Some(None | Admin | Owner) stays None with 0 actor reads.
+    let su_be = ReadCountingBackend::new();
+    let su_store = Store::from_backend_unhooked(Arc::clone(&su_be) as Arc<dyn StoreBackend>);
+    let su_auth = StoreServerAuth::with_secret(secret, Some(scope.into()));
+    for create_empty in [false, true] {
+        if create_empty {
+            su_be.ensure_table_spec(&members_spec).unwrap();
+        }
+        su_be.reset_reads();
+        for prov in [None, req, dir] {
+            for cp in [None, none, admin, owner] {
+                let m = bound_sess(&su_auth, "human:alice")
+                    .stamp_commit_meta(&Caller::raw("human:alice"), &su_store, raw_meta(prov, cp))
+                    .unwrap();
+                assert_eq!(m.caller_privilege, None, "su empty={create_empty} {prov:?} {cp:?}");
+            }
+        }
+        assert!(su_be.actor_reads().is_empty(), "su reads: {:?}", su_be.actor_reads());
+    }
+
+    // 2. Populated store_members MultiUser (plus Admin/Unarmed passthrough).
+    let mu_be = Arc::new(MemoryBackend::new());
+    mu_be.ensure_table_spec(&members_spec).unwrap();
+    mu_be
+        .ensure_table_spec(&TableSpec {
+            name: "reaction_catalog".into(),
+            primary_key: "id".into(),
+            columns: vec![ColSpec::new("id", ColType::Text)],
+            indexes: Vec::new(),
+            versioned: true,
+        })
+        .unwrap();
+    mu_be
+        .commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(STORE_META_NODE_ID.into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({ "multi_user": true }),
+                },
+                member_put("human:alice", "owner", STORE_PRINCIPAL),
+                member_put("human:carol", "admin", STORE_PRINCIPAL),
+                member_put("human:bob", "member", STORE_PRINCIPAL),
+                CommitOp::PutNode {
+                    id: Some(POLICY_RBAC.into()),
+                    tags: vec!["policy".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({
+                        "enabled": true,
+                        "members_table": "store_members",
+                        "table_rules": {
+                            "store_members": {
+                                "write_min_role": "admin",
+                                "admin_max_role_value": "member",
+                                "role_col": "role",
+                                "status_col": "status",
+                                "last_owner_guard": true
+                            }
+                        }
+                    }),
+                },
+            ],
+        )
+        .unwrap();
+    let mu_store = Store::from_backend_unhooked(Arc::clone(&mu_be) as Arc<dyn StoreBackend>);
+    let mu_auth = StoreServerAuth::with_secret(secret, Some(scope.into())).with_multi_user(true);
+    for (who, prov, raw_cp, want_cp) in [
+        ("human:carol", None, none, none),
+        ("human:carol", req, none, none),
+        ("human:carol", None, owner, admin),
+        ("human:carol", req, owner, admin),
+        ("human:carol", req, None, admin),
+        ("human:alice", None, admin, admin),
+        ("human:alice", dir, admin, admin),
+        ("human:alice", None, none, none),
+        ("human:alice", dir, none, none),
+        ("human:alice", dir, owner, owner),
+        ("human:alice", req, admin, none),
+        ("human:bob", None, owner, none),
+        ("human:bob", None, admin, none),
+        ("human:bob", req, owner, none),
+        ("human:bob", req, admin, none),
+    ] {
+        let m = bound_sess(&mu_auth, who)
+            .stamp_commit_meta(&Caller::raw(who), &mu_store, raw_meta(prov, raw_cp))
+            .unwrap();
+        assert_eq!(m.caller_privilege, want_cp, "mu {who} {prov:?} {raw_cp:?}");
+    }
+
+    let unarmed_sess = StoreSessionAuth::new(StoreServerAuth::unarmed());
+    for (label, sess) in [("admin", admin_sess(&mu_auth)), ("unarmed", unarmed_sess)] {
+        for cp in [None, none, admin, owner] {
+            let m = sess
+                .stamp_commit_meta(&Caller::raw("human:bob"), &mu_store, raw_meta(dir, cp))
+                .unwrap();
+            assert_eq!(m.caller_privilege, cp, "{label} passthrough {cp:?}");
+            assert_eq!(m.provenance, dir, "{label} passthrough prov");
+        }
+    }
+
+    // 3. store:meta-only MultiUser (from_res == false).
+    let meta_be = Arc::new(MemoryBackend::new());
+    meta_be
+        .commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(STORE_META_NODE_ID.into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({ "multi_user": true }),
+                },
+                CommitOp::PutNode {
+                    id: Some("human:alice".into()),
+                    tags: vec!["human".into(), "role:owner".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("human:carol".into()),
+                    tags: vec!["human".into(), "role:admin".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({}),
+                },
+            ],
+        )
+        .unwrap();
+    let meta_store = Store::from_backend_unhooked(meta_be);
+    for (who, prov, raw_cp, want_cp) in [
+        ("human:alice", None, admin, admin),
+        ("human:alice", dir, admin, admin),
+        ("human:alice", None, none, none),
+        ("human:alice", dir, none, none),
+        ("human:alice", None, owner, None),
+        ("human:alice", dir, owner, None),
+        ("human:alice", None, None, None),
+        ("human:alice", req, admin, none),
+        ("human:carol", None, none, none),
+        ("human:carol", req, none, none),
+        ("human:carol", None, None, None),
+        ("human:carol", req, None, None),
+        ("human:carol", req, admin, None),
+        ("human:carol", dir, owner, None),
+        ("human:owner", dir, owner, None),
+    ] {
+        let m = bound_sess(&su_auth, who)
+            .stamp_commit_meta(&Caller::raw(who), &meta_store, raw_meta(prov, raw_cp))
+            .unwrap();
+        assert_eq!(m.caller_privilege, want_cp, "meta-only {who} {prov:?} {raw_cp:?}");
+    }
+
+    // 4. End-to-end principal-bound RPC hop: Admin + raw = Some(None) is rejected on seeded
+    //    policy:rbac reaction_catalog and store_members, while unclamped Admin succeeds.
+    let pw = ProtectedWrites::default().with_rules(ProtectedWritesRules {
+        human_only_tables: ["reaction_catalog".into()].into_iter().collect(),
+        ..Default::default()
+    });
+    let shared_be: Arc<dyn StoreBackend> = mu_be;
+    let shared_hooks =
+        StoreHooks::with_default_policy("rpc-priv-e2e", Arc::clone(&shared_be), pw).unwrap();
+    struct SharedMemOpener {
+        backend: Arc<dyn StoreBackend>,
+        hooks: Arc<StoreHooks>,
+    }
+    impl StoreServerOpener for SharedMemOpener {
+        fn open(&self, _p: &StoreOpenParams) -> Result<OpenedStore, RpcError> {
+            Ok(OpenedStore {
+                backend: Arc::clone(&self.backend),
+                backend_name: "memory".into(),
+                path: None,
+                shared_hooks: Some(Arc::clone(&self.hooks)),
+            })
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("priv_ceiling.sock");
+    let net_auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
+        .with_primary_target("memory")
+        .with_multi_user(true);
+    let opener = Arc::new(SharedMemOpener { backend: shared_be, hooks: shared_hooks });
+    let shutdown = CancellationToken::new();
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let sd_srv = shutdown.clone();
+    let srv_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = sd_srv.cancelled() => break,
+                acc = listener.accept() => {
+                    let Ok((stream, _)) = acc else { break };
+                    let r = build_store_registry_with_auth(
+                        "store",
+                        Some("0.1.0"),
+                        opener.clone(),
+                        net_auth.clone(),
+                        sd_srv.child_token(),
+                    )
+                    .unwrap();
+                    tokio::spawn(async move {
+                        let (sr, sw) = stream.into_split();
+                        RpcPeer::serve(BufReader::new(sr), sw, r, None).await;
+                    });
+                }
+            }
+        }
+    });
+    let tok = mint_store_auth_token(&secret, Some(scope), "human:carol").unwrap();
+    let sp = sock_path.clone();
+    let client_be = tokio::task::spawn_blocking(move || {
+        RpcStoreBackend::connect_unix_with_token(
+            &sp,
+            Some(tok),
+            StoreOpenParams { target: "memory".into(), ..Default::default() },
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let carol_store = Store::from_backend_unhooked(Arc::new(client_be));
+    let carol = Caller::human("carol").unwrap();
+    let rc_op = |id: &str| CommitOp::TablePut {
+        table: "reaction_catalog".into(),
+        pk: SqlVal::Text(id.into()),
+        values: BTreeMap::from([("id".into(), SqlVal::Text(id.into()))]),
+        actor: OMITTED_ACTOR.into(),
+        silent: false,
+    };
+    for (op_name, op) in [
+        ("reaction_catalog", rc_op("rx-clamped")),
+        ("store_members", member_put("human:eve", "member", OMITTED_ACTOR)),
+    ] {
+        let err = carol_store
+            .commit_with_meta(&carol, &[], &[op], raw_meta(req, none))
+            .unwrap_err();
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{op_name}: {err:?}");
+    }
+    carol_store
+        .commit_with_meta(&carol, &[], &[rc_op("rx-ok")], raw_meta(req, owner))
+        .expect("unclamped admin reaction_catalog");
+    carol_store
+        .commit_with_meta(
+            &carol,
+            &[],
+            &[member_put("human:eve", "member", OMITTED_ACTOR)],
+            raw_meta(req, None),
+        )
+        .expect("unclamped admin store_members");
+    shutdown.cancel();
+    let _ = srv_task.await;
+}

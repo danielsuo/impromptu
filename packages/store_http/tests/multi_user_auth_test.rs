@@ -11559,6 +11559,337 @@ mod peer_scoped_commit_and_ensure_clamp {
     }
 
     #[tokio::test]
+    async fn ec2_seeded_rbac_peer_and_scoped_admin_vs_unrestricted_admin_parity() {
+        let http = no_redirect_client();
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = DeviceAuthStore::open(tmp.path()).unwrap();
+        let spy = CommitEnsureSpyBackend::new(false);
+        ensure_full_members_table(&spy.inner);
+        upsert_full_member(&spy.inner, "human:founder", "owner", "active");
+        upsert_full_member(&spy.inner, "human:adm", "admin", "active");
+        upsert_full_member(&spy.inner, "human:bob", "member", "active");
+
+        let make_pw = || {
+            ProtectedWrites::default().with_rules(ProtectedWritesRules {
+                human_only_tables: ["reaction_catalog".into()].into_iter().collect(),
+                ..Default::default()
+            })
+        };
+        let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>)
+            .with_protected_writes(make_pw());
+        store.set_multi_user(true).unwrap();
+        store.ensure_table_spec(&simple_table_spec("reaction_catalog")).unwrap();
+        store.ensure_table_spec(&simple_table_spec("admin_cfg")).unwrap();
+        store
+            .ensure_table_spec(&TableSpec {
+                name: "tool_grants".into(),
+                primary_key: "id".into(),
+                columns: vec![
+                    ColSpec::new("id", ColType::Text),
+                    ColSpec::new("principal", ColType::Text),
+                    ColSpec::new("granted_by", ColType::Text),
+                ],
+                indexes: Vec::new(),
+                versioned: true,
+            })
+            .unwrap();
+        let mut rbac = seeded_rbac_doc();
+        rbac["table_rules"]["admin_cfg"] = json!({ "write_min_role": "admin" });
+        rbac["node_kind_rules"]["admin_doc"] = json!({ "min_write_role": "admin" });
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(POLICY_RBAC.into()),
+                    tags: vec!["policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: rbac,
+                }],
+            )
+            .unwrap();
+
+        let auth = make_bearer_auth(
+            dev.instance_id(),
+            &[
+                ("tok-founder", "human:founder", AuthScope::Owner),
+                ("tok-adm-peer", "human:adm", AuthScope::Peer),
+            ],
+        );
+        let adm_peer_dev = pair_device_token(&dev, "human:adm", DeviceScope::Peer);
+        let adm_full_dev = pair_device_token(&dev, "human:adm", DeviceScope::Full);
+        let adm_owner_dev = pair_device_token(&dev, "human:adm", DeviceScope::Owner);
+
+        let handle = spawn_server(
+            store.clone(),
+            proxy_config(DeviceScope::Peer),
+            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+            auth,
+            Some(dev.clone()),
+        )
+        .await;
+        let base = handle.base_url();
+        let (_, adm_imps1) = mint_imps1(&http, &base, "tok-founder", "human:adm").await;
+        let (bob_tok_id, _) = mint_imps1(&http, &base, "tok-founder", "human:bob").await;
+        let adm_st = store
+            .mint_scope_token(
+                &SERVER_SECRET,
+                "human:adm",
+                ["default".to_string()].into_iter().collect(),
+                ["default".to_string()].into_iter().collect(),
+                epoch_now_ms() + 60_000,
+            )
+            .expect("mint adm scope token")
+            .as_str()
+            .to_string();
+
+        let tool_grant_req = |id: &str, principal: &str| {
+            spoofed_req(
+                vec![Precondition::TableVersion {
+                    table: "tool_grants".into(),
+                    pk: SqlVal::Text(id.into()),
+                    expected: 0,
+                }],
+                vec![CommitOp::TablePut {
+                    table: "tool_grants".into(),
+                    pk: SqlVal::Text(id.into()),
+                    values: BTreeMap::from([
+                        ("id".into(), SqlVal::Text(id.into())),
+                        ("principal".into(), SqlVal::Text(principal.into())),
+                        ("granted_by".into(), SqlVal::Text("human:adm".into())),
+                    ]),
+                    actor: OMITTED_ACTOR.into(),
+                    silent: false,
+                }],
+            )
+        };
+        let simple_put = |table: &str, id: &str| CommitOp::TablePut {
+            table: table.into(),
+            pk: SqlVal::Text(id.into()),
+            values: BTreeMap::from([("id".into(), SqlVal::Text(id.into()))]),
+            actor: OMITTED_ACTOR.into(),
+            silent: false,
+        };
+        let admin_doc_op = |id: &str| CommitOp::PutNode {
+            id: Some(id.into()),
+            tags: vec!["admin_doc".into()],
+            owner: OMITTED_ACTOR.into(),
+            body: json!({ "k": id }),
+        };
+
+        // DeviceScope::Peer admin (paired device and proxy) and scope-bound st1.* admin.
+        for (label, cred) in [
+            ("adm-dev-peer", Cred::Bearer(&adm_peer_dev)),
+            ("adm-proxy-peer", Cred::Proxy("adm@example.com")),
+            ("adm-scope-token", Cred::Bearer(&adm_st)),
+        ] {
+            let denied = [
+                ("put-member", spoofed_req(vec![], vec![member_put_op("human:m1", "member")])),
+                ("put-guest", spoofed_req(vec![], vec![member_put_op("human:g1", "guest")])),
+                ("del-member", spoofed_req(vec![], vec![member_delete_op("human:bob")])),
+                ("reaction", spoofed_req(vec![], vec![simple_put("reaction_catalog", "rx-1")])),
+                ("team-grant", tool_grant_req(&format!("tg-team-{label}"), "agent:team")),
+                ("admin-cfg", spoofed_req(vec![], vec![simple_put("admin_cfg", "cfg-1")])),
+                ("admin-doc", spoofed_req(vec![], vec![admin_doc_op(&format!("ad:{label}"))])),
+            ];
+            for (op_name, req) in denied {
+                let head_before = store.head_seq().unwrap();
+                let resp = post_commit(&http, &base, cred, &req).await;
+                let status = resp.status();
+                let text = resp.text().await.unwrap();
+                assert_eq!(status, StatusCode::FORBIDDEN, "seeded {label}/{op_name}: {text}");
+                assert_eq!(store.head_seq().unwrap(), head_before, "seeded {label}/{op_name}");
+            }
+            assert!(token_is_active(&http, &base, "tok-founder", &bob_tok_id).await);
+
+            let own_resp = post_commit(
+                &http,
+                &base,
+                cred,
+                &tool_grant_req(&format!("tg-own-{label}"), "agent:adm--w1"),
+            )
+            .await;
+            let own_status = own_resp.status();
+            let own_hdr = prov_header(&own_resp);
+            let own_text = own_resp.text().await.unwrap();
+            assert_eq!(own_status, StatusCode::OK, "seeded {label}/own-grant: {own_text}");
+            assert_eq!(own_hdr.as_deref(), Some("request"), "seeded {label}/own-grant");
+
+            assert_note_emits_request(
+                &http,
+                &base,
+                cred,
+                &format!("seeded-{label}"),
+                &format!("note:ec2s-{label}"),
+            )
+            .await;
+        }
+
+        // Unrestricted admin credentials keep member/guest store_members, reaction_catalog,
+        // and policy:rbac-only admin targets, and stay 403 on policy:rbac and system:maintenance.
+        for (idx, (label, cred)) in [
+            ("adm-dev-full", Cred::Bearer(&adm_full_dev)),
+            ("adm-dev-owner", Cred::Bearer(&adm_owner_dev)),
+            ("adm-bearer-peer", Cred::Bearer("tok-adm-peer")),
+            ("adm-imps1", Cred::Bearer(&adm_imps1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (op_name, op) in [
+                ("member", member_put_op(&format!("human:smem{idx}"), "member")),
+                ("guest", member_put_op(&format!("human:sgst{idx}"), "guest")),
+                ("reaction", simple_put("reaction_catalog", &format!("rx-ok-{idx}"))),
+                ("admin-cfg", simple_put("admin_cfg", &format!("cfg-ok-{idx}"))),
+                ("admin-doc", admin_doc_op(&format!("ad:ok-{idx}"))),
+            ] {
+                let resp = post_commit(&http, &base, cred, &spoofed_req(vec![], vec![op])).await;
+                let status = resp.status();
+                let hdr = prov_header(&resp);
+                let text = resp.text().await.unwrap();
+                assert_eq!(status, StatusCode::OK, "seeded {label}/{op_name}: {text}");
+                assert_eq!(hdr.as_deref(), Some("request"), "seeded {label}/{op_name}");
+            }
+            for (op_name, op) in [
+                (
+                    "policy-rbac",
+                    CommitOp::PutNode {
+                        id: Some(POLICY_RBAC.into()),
+                        tags: vec!["policy".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({ "enabled": false }),
+                    },
+                ),
+                (
+                    "system-maintenance",
+                    CommitOp::PutNode {
+                        id: Some(MAINT.into()),
+                        tags: vec!["kind:system".into(), "maintenance".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({ "mode": "draining" }),
+                    },
+                ),
+            ] {
+                let resp = post_commit(&http, &base, cred, &spoofed_req(vec![], vec![op])).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "seeded {label}/{op_name}");
+            }
+        }
+        handle.shutdown().await.unwrap();
+
+        // store:meta-only static policy:rbac Admin over HTTP (no store_members roster):
+        // peer-scoped is 403, unrestricted is 200.
+        let static_tmp = tempfile::tempdir().unwrap();
+        let static_dev = DeviceAuthStore::open(static_tmp.path()).unwrap();
+        let static_spy = CommitEnsureSpyBackend::new(false);
+        let static_store = Store::from_backend(Arc::clone(&static_spy) as Arc<dyn StoreBackend>)
+            .with_protected_writes(make_pw());
+        static_store.set_multi_user(true).unwrap();
+        static_store.ensure_table_spec(&simple_table_spec("reaction_catalog")).unwrap();
+        static_store.ensure_table_spec(&simple_table_spec("admin_cfg")).unwrap();
+        static_store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(POLICY_RBAC.into()),
+                    tags: vec!["policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({
+                        "enabled": true,
+                        "enforce_scope_acls": false,
+                        "tenancy": {
+                            "mode": "multi_user",
+                            "owners": ["human:founder"],
+                            "members": { "human:adm": "admin" }
+                        },
+                        "table_rules": { "admin_cfg": { "write_min_role": "admin" } },
+                        "node_kind_rules": { "admin_doc": { "min_write_role": "admin" } }
+                    }),
+                }],
+            )
+            .unwrap();
+        let static_auth = make_bearer_auth(
+            static_dev.instance_id(),
+            &[("tok-adm-peer", "human:adm", AuthScope::Peer)],
+        );
+        let s_peer_dev = pair_device_token(&static_dev, "human:adm", DeviceScope::Peer);
+        let s_full_dev = pair_device_token(&static_dev, "human:adm", DeviceScope::Full);
+        let s_owner_dev = pair_device_token(&static_dev, "human:adm", DeviceScope::Owner);
+        let s_adm_st = static_store
+            .mint_scope_token(
+                &SERVER_SECRET,
+                "human:adm",
+                ["default".to_string()].into_iter().collect(),
+                ["default".to_string()].into_iter().collect(),
+                epoch_now_ms() + 60_000,
+            )
+            .expect("mint static adm scope token")
+            .as_str()
+            .to_string();
+        let sh = spawn_server(
+            static_store.clone(),
+            proxy_config(DeviceScope::Peer),
+            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+            static_auth,
+            Some(static_dev),
+        )
+        .await;
+        let sbase = sh.base_url();
+        // Empty-roster MultiUser rejects external proxy SSO before commit; exercise
+        // peer-scoped paired device and scope-bound st1.* tokens (plus proxy SSO 403).
+        for (label, cred, allow_note) in [
+            ("adm-dev-peer", Cred::Bearer(&s_peer_dev), true),
+            ("adm-scope-token", Cred::Bearer(&s_adm_st), true),
+            ("adm-proxy-peer", Cred::Proxy("adm@example.com"), false),
+        ] {
+            for (op_name, op) in [
+                ("reaction", simple_put("reaction_catalog", "rx-s-deny")),
+                ("admin-cfg", simple_put("admin_cfg", "cfg-s-deny")),
+                ("admin-doc", admin_doc_op(&format!("ad:s-deny-{label}"))),
+            ] {
+                let head_before = static_store.head_seq().unwrap();
+                let resp = post_commit(&http, &sbase, cred, &spoofed_req(vec![], vec![op])).await;
+                let status = resp.status();
+                let text = resp.text().await.unwrap();
+                assert_eq!(status, StatusCode::FORBIDDEN, "static {label}/{op_name}: {text}");
+                assert_eq!(static_store.head_seq().unwrap(), head_before);
+            }
+            if allow_note {
+                assert_note_emits_request(
+                    &http,
+                    &sbase,
+                    cred,
+                    &format!("static-{label}"),
+                    &format!("note:ec2st-{label}"),
+                )
+                .await;
+            }
+        }
+        for (idx, (label, cred)) in [
+            ("adm-dev-full", Cred::Bearer(&s_full_dev)),
+            ("adm-dev-owner", Cred::Bearer(&s_owner_dev)),
+            ("adm-bearer-peer", Cred::Bearer("tok-adm-peer")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (op_name, op) in [
+                ("reaction", simple_put("reaction_catalog", &format!("rx-s-ok-{idx}"))),
+                ("admin-cfg", simple_put("admin_cfg", &format!("cfg-s-ok-{idx}"))),
+                ("admin-doc", admin_doc_op(&format!("ad:s-ok-{idx}"))),
+            ] {
+                let resp = post_commit(&http, &sbase, cred, &spoofed_req(vec![], vec![op])).await;
+                let status = resp.status();
+                let hdr = prov_header(&resp);
+                let text = resp.text().await.unwrap();
+                assert_eq!(status, StatusCode::OK, "static {label}/{op_name}: {text}");
+                assert_eq!(hdr.as_deref(), Some("request"), "static {label}/{op_name}");
+            }
+        }
+        sh.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn ec3_owner_and_single_user_parity_untrusted_data_and_token_rejection() {
         let http = no_redirect_client();
         let tmp = tempfile::tempdir().unwrap();

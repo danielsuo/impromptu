@@ -441,8 +441,13 @@ struct DiffCallerCtx<'a> {
     strict_all_edges: bool,
 }
 
-fn node_has_active_owner_or_admin_tag(n: &Node) -> bool {
-    (n.has_tag("role:owner") || n.has_tag("role:admin"))
+fn node_has_active_owner_or_admin_tag(n: &Node, is_request: bool) -> bool {
+    let has_role = if is_request {
+        !n.has_tag("role:owner") && n.has_tag("role:admin")
+    } else {
+        n.has_tag("role:owner") || n.has_tag("role:admin")
+    };
+    has_role
         && !["disabled", "status:suspended", "role:revoked", "rbac:denied"]
             .iter()
             .any(|rev| n.has_tag(rev))
@@ -512,7 +517,7 @@ impl DiffPolicy {
                 && store
                     .node_get(trimmed)?
                     .filter(|n| !n.deleted)
-                    .is_some_and(|n| node_has_active_owner_or_admin_tag(&n)));
+                    .is_some_and(|n| node_has_active_owner_or_admin_tag(&n, false)));
         let ctx = DiffCallerCtx {
             caller: trimmed,
             caller_ctrl: caller_ctrl.as_deref(),
@@ -632,6 +637,8 @@ impl DiffPolicy {
         let caller = ctx.caller.principal.trim();
         let untrusted = ctx.auth.provenance == Some(CommitProvenance::UntrustedData)
             || ctx.meta.provenance == Some(CommitProvenance::UntrustedData);
+        let is_request = ctx.auth.provenance == Some(CommitProvenance::Request)
+            || ctx.meta.provenance == Some(CommitProvenance::Request);
         let is_human = is_human_principal(caller);
         let is_store = is_store_principal(caller);
         let touches_comment = projected.values().any(|n| {
@@ -678,7 +685,7 @@ impl DiffPolicy {
                             .map_err(CommitError::Backend)?;
                     is_priv = actor_node
                         .filter(|n| !n.deleted)
-                        .is_some_and(|n| node_has_active_owner_or_admin_tag(&n));
+                        .is_some_and(|n| node_has_active_owner_or_admin_tag(&n, is_request));
                 }
             }
         }

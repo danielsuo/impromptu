@@ -469,7 +469,12 @@ pub(crate) fn stamp_rpc_commit_meta(
         } else {
             pt
         };
-        (Some(bound), p, (is_mu && (from_res || eff_pt != pt)).then_some(eff_pt), false)
+        let clamped_pt = raw.caller_privilege.map_or(eff_pt, |cp| eff_pt.min(cp));
+        let emit_priv = is_mu
+            && (from_res
+                || clamped_pt != pt
+                || raw.caller_privilege == Some(CommitPrivilege::None));
+        (Some(bound), p, emit_priv.then_some(clamped_pt), false)
     } else if let Some(tok) = raw.wake_token.as_deref() {
         let (init, p) =
             verify_and_clamp_wake_token(ctx, store, &bound, tok, raw.provenance, is_mu, true)?;
