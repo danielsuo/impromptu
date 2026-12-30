@@ -23,7 +23,7 @@ pub const ACP_AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_AUTH_FILE_SCAN_BYTES: usize = 16 * 1024;
 const MAX_JSON_KEY_BYTES: usize = 64;
 const MAX_JSON_DEPTH: usize = 8;
-const MAX_PROBE_STDOUT_BYTES: usize = 4096;
+const MAX_PROBE_STDOUT_BYTES: usize = 16 * 1024;
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const EXTRA_SCRUBBED_AUTH_ENVS: &[&str] = &[
     "GOOGLE_API_KEY",
@@ -239,9 +239,20 @@ fn probe_preset_with_dirs(
                     GEMINI_ACCOUNT_KEYS,
                 )
         }
-        BuiltinPreset::Opencode => dirs
-            .data_dir()
-            .is_some_and(|d| json_file_has_non_empty_object_entry(&d.join("opencode/auth.json"))),
+        BuiltinPreset::Opencode => {
+            if dirs.data_dir().is_some_and(|d| {
+                json_file_has_non_empty_object_entry(&d.join("opencode/auth.json"))
+            }) {
+                return true;
+            }
+            // OpenCode v2 stores new credentials in its SQLite DB rather than legacy auth.json.
+            resolved_binary.is_some_and(|bin| {
+                matches!(
+                    run_status_probe(bin, &["auth", "list", "--format", "json"], dirs, deadline),
+                    StatusProbe::Authenticated
+                )
+            })
+        }
         BuiltinPreset::Muse => {
             if let Some(bin) = resolved_binary {
                 match run_status_probe(bin, &["auth", "status"], dirs, deadline) {
@@ -305,11 +316,11 @@ fn run_status_probe(
         true,
         Some(ChildStdio::Null),
         Some(ChildStdio::Piped),
-        Some(ChildStdio::Null),
+        Some(ChildStdio::Piped),
     ) else {
         return StatusProbe::Unauthenticated;
     };
-    let (_, stdout_opt, _) = group.take_std_pipes();
+    let (_, stdout_opt, stderr_opt) = group.take_std_pipes();
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let reader = stdout_opt.map(|mut out| {
         std::thread::spawn(move || {
@@ -328,6 +339,26 @@ fn run_status_probe(
                 }
             }
             let _ = tx.send(captured);
+        })
+    });
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    let err_reader = stderr_opt.map(|mut err| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::with_capacity(128);
+            let mut chunk = [0u8; 512];
+            loop {
+                match err.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = MAX_PROBE_STDOUT_BYTES.saturating_sub(captured.len());
+                        if room > 0 {
+                            captured.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                        chunk[..n].fill(0);
+                    }
+                }
+            }
+            let _ = err_tx.send(captured);
         })
     });
 
@@ -351,7 +382,13 @@ fn run_status_probe(
         if let Ok(mut buf) = rx.recv_timeout(Duration::from_millis(100)) {
             buf.fill(0);
         }
+        if let Ok(mut buf) = err_rx.recv_timeout(Duration::from_millis(100)) {
+            buf.fill(0);
+        }
         if let Some(h) = reader {
+            let _ = h.join();
+        }
+        if let Some(h) = err_reader {
             let _ = h.join();
         }
         return StatusProbe::TimedOut;
@@ -360,33 +397,95 @@ fn run_status_probe(
     let remaining = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_millis(200));
+    let mut killed = false;
     let mut stdout = match rx.recv_timeout(remaining) {
-        Ok(buf) => {
-            group.disarm();
-            buf
-        }
+        Ok(buf) => buf,
         Err(_) => {
             // Reap any lingering descendant holding the stdout pipe open.
             group.kill_group();
+            killed = true;
             Vec::new()
         }
     };
+    let mut stderr = match err_rx.recv_timeout(Duration::from_millis(50)) {
+        Ok(buf) => buf,
+        Err(_) => {
+            if !killed {
+                group.kill_group();
+                killed = true;
+            }
+            Vec::new()
+        }
+    };
+    if !killed {
+        group.disarm();
+    }
     if let Some(h) = reader {
+        let _ = h.join();
+    }
+    if let Some(h) = err_reader {
         let _ = h.join();
     }
 
     let outcome = if exit.success() {
-        match parse_status_stdout(&stdout) {
+        let parsed = if args == ["auth", "list", "--format", "json"] {
+            parse_opencode_auth_list_json(&stdout)
+        } else {
+            parse_status_stdout(&stdout)
+        };
+        match parsed {
             Some(true) => StatusProbe::Authenticated,
             Some(false) | None => StatusProbe::Unauthenticated,
         }
-    } else if exit.code() == Some(2) {
+    } else if exit.code() == Some(2)
+        || (exit.code() == Some(1)
+            && (looks_like_unknown_subcommand(&stderr) || looks_like_unknown_subcommand(&stdout)))
+    {
         StatusProbe::Unsupported
     } else {
         StatusProbe::Unauthenticated
     };
     stdout.fill(0);
+    stderr.fill(0);
     outcome
+}
+
+fn looks_like_unknown_subcommand(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    [
+        "unknown command",
+        "unknown subcommand",
+        "unrecognized command",
+        "unrecognized subcommand",
+        "no such command",
+        "no such subcommand",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+/// Parses OpenCode v2 `opencode auth list --format json`, treating only stored
+/// `type == "credential"` connections (not `environment` or `needs_auth`) as CLI login.
+fn parse_opencode_auth_list_json(stdout: &[u8]) -> Option<bool> {
+    let val: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    let items = val.as_array()?;
+    let authed = items.iter().any(|entry| {
+        entry
+            .get("connections")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|conns| {
+                conns.iter().any(|c| {
+                    c.get("type").and_then(serde_json::Value::as_str) == Some("credential")
+                        && c.pointer("/status/status")
+                            .and_then(serde_json::Value::as_str)
+                            != Some("needs_auth")
+                })
+            })
+    });
+    Some(authed)
 }
 
 fn parse_status_stdout(stdout: &[u8]) -> Option<bool> {

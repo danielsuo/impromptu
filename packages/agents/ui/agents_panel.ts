@@ -637,11 +637,17 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
     ab(v, txt, () => { void copyText(val).then((ok) => { if (ok) notify('info', `Copied ${lbl}`); }); }, tid, undefined, 'xs');
   const cmdCopy = (cmd: string, lbl: string): HTMLDivElement =>
     div('ag-cmd-row', code(cmd, 'ag-cmd-preview'), cpBtn(cmd, lbl, 'Copy', 'ghost'));
-  const ask = (title: string, description: string, confirmLabel: string, tone: 'warn' | 'danger'): Promise<boolean> => {
+  const ask = (
+    title: string,
+    description: string,
+    confirmLabel: string,
+    tone: 'warn' | 'danger',
+    reversibility: 'two-way' | 'one-way' = 'one-way',
+  ): Promise<boolean> => {
     if (offline()) { notify('warn', 'Unavailable offline', AGENTS_OFFLINE_CODE); return Promise.resolve(false); }
     defineConfirmGate();
     const s = sig();
-    return confirmGate({ title, description, confirmLabel, cancelLabel: 'Cancel', tone, reversibility: 'one-way', requireTrusted: true, ...(s ? { signal: s } : {}), host: doc().body ?? host });
+    return confirmGate({ title, description, confirmLabel, cancelLabel: 'Cancel', tone, reversibility, requireTrusted: true, ...(s ? { signal: s } : {}), host: doc().body ?? host });
   };
 
   const schedulePoll = (pid: string, sid: string): void => {
@@ -912,11 +918,12 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
     const runAuth = async (action: 'login' | 'device_login' | 'logout'): Promise<void> => {
       const isDev = action === DEV_LOGIN, isOut = action === 'logout', ep = epoch;
       const lbl = isDev ? 'Start device code' : isOut ? 'Sign out' : 'Sign in';
-      const desc = isOut
-        ? `Runs declared CLI sign-out for ${name}. Stored API keys stay intact.`
-        : `Runs declared CLI ${isDev ? 'device-code ' : ''}sign-in for ${name} with API keys scrubbed.`;
-      if (!(await ask(`${lbl} for ${name}?`, desc, lbl, isOut ? 'danger' : 'warn')) || aborted() || ep !== epoch) return;
-      if (isOut) wipeAuth(pid);
+      if (offline()) { notify('warn', 'Unavailable offline', AGENTS_OFFLINE_CODE); return; }
+      if (isOut) {
+        const desc = `Runs declared CLI sign-out for ${name}. Stored API keys stay intact, and you can sign back in anytime.`;
+        if (!(await ask(`${lbl} for ${name}?`, desc, lbl, 'warn', 'two-way')) || aborted() || ep !== epoch) return;
+        wipeAuth(pid);
+      }
       await runAction(ak, `${lbl} (${name})…`, async () => {
         const res = await transport.startAuth!(pid, { action, confirmed: true }), s = res.session;
         if (aborted() || ep !== epoch) return;
@@ -1008,6 +1015,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
                 ab('ghost', 'Cancel', () => cancelAuth(pid, name), 'auth-cancel-btn', { key: ak, sub: 'cancel', busy: 'Cancelling…' }, 'xs'),
               ),
             ),
+            cli.requires_terminal && !live && noteP('Requires an interactive terminal — run the command below in your terminal, then click Verify CLI.'),
             recDev && !live && noteP('Remote/headless host — Device code recommended.'),
             !!cli.login_cmd?.length && cmdCopy(cli.login_cmd.join(' '), 'CLI sign-in command'),
             !!cli.device_login_cmd?.length && cmdCopy(cli.device_login_cmd.join(' '), 'device-code command'),
@@ -1016,7 +1024,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
           ],
           !live && acts(
             recDev && devB,
-            canAuth && cli.has_login && ab(!cli.authenticated && !recDev ? 'primary' : 'secondary', cli.authenticated ? 'Re-authenticate' : 'Sign in', () => { void runAuth('login'); }, 'cli-sign-in', { key: ak, sub: 'login', busy: 'Signing in…', disabled: off }),
+            canAuth && cli.has_login && !cli.requires_terminal && ab(!cli.authenticated && !recDev ? 'primary' : 'secondary', cli.authenticated ? 'Re-authenticate' : 'Sign in', () => { void runAuth('login'); }, 'cli-sign-in', { key: ak, sub: 'login', busy: 'Signing in…', disabled: off }),
             !recDev && devB,
             canAuth && cli.authenticated && cli.has_logout && ab('ghost', 'Sign out', () => { void runAuth('logout'); }, 'cli-sign-out', { key: ak, sub: 'logout', busy: 'Signing out…', disabled: off }),
             canVer && vBtn('auth', 'Verify CLI', 'verify-cli-btn'),
@@ -1052,7 +1060,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
                 void runAction(sk, `Saving ${k}…`, () => transport.putSecret(pid, p).then(() => `Saved ${k} in Secret Vault.`), { sub: 'save' });
               }, `secret-save-${k}`, { key: sk, sub: 'save', busy: 'Saving…', disabled: off }),
               sec.grant_required && !sec.present && ab('secondary', `Share${from}`, () => {
-                void ask(`Share ${k}${from}?`, `Grant ${name} access to global ${k}${from}.`, 'Share key', 'warn').then((ok) => {
+                void ask(`Share ${k}${from}?`, `Grant ${name} access to global ${k}${from}.`, 'Share key', 'warn', 'two-way').then((ok) => {
                   if (ok && !aborted()) void runAction(sk, `Sharing ${k}…`, () => transport.putSecret(pid, buildSecretWriteRequest(k, '', { grantExisting: true })).then(() => `Granted shared ${k} to ${name}.`), { sub: 'grant' });
                 });
               }, `secret-grant-${k}`, { key: sk, sub: 'grant', busy: 'Sharing…', disabled: off }),
@@ -2245,8 +2253,7 @@ export function createDirectAgentsTransport(
       return { ok: true, plugin: p, key, present: false };
     },
     async startAuth(p, req) {
-      const door = req.action === 'logout' ? 'one_way' : 'two_way';
-      const cmd = await dispatchAgentsDirectCommand(client, ds, 'plugin.setup.auth', door, { plugin: p, ...req });
+      const cmd = await dispatchAgentsDirectCommand(client, ds, 'plugin.setup.auth', 'two_way', { plugin: p, ...req });
       const node = await v1ReadNode(client, ds, `plugin_auth_session:${p}`);
       const session = node && isPlainRecord(node.body['session'])
         ? node.body['session'] as unknown as SetupAuthSession

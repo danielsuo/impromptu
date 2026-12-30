@@ -3385,8 +3385,37 @@ optional = true
     let probe: Arc<dyn SetupProbe> = Arc::new(HostSetupProbe::default());
     let mgr = SetupAuthManager::default();
 
-    // 1. Unconfirmed OneWay gate fails closed.
-    let denied = mgr
+    // 1. Untrusted HTTP caller still fails closed; reversible TwoWay login needs no OneWay gate.
+    let untrusted_entries = vec![(spec.clone(), true)];
+    let untrusted_exec = HostRecipeExecutor;
+    let untrusted_env = SetupApiEnv {
+        is_untrusted: true,
+        plugins: &untrusted_entries,
+        secret_store: &secrets,
+        probe: probe.as_ref(),
+        executor: &untrusted_exec,
+        store: None,
+    };
+    let denied = impromptu_services::plugin_setup::api_setup_auth_action(
+        &untrusted_env,
+        Arc::clone(&probe),
+        &mgr,
+        "fakecli",
+        HttpSetupAuthBody {
+            action: SetupAuthAction::Login,
+            confirmed: false,
+            session_id: None,
+            headless: Some(false),
+            preset: None,
+        },
+        &SetupAuthExecOptions::default(),
+    )
+    .await;
+    assert!(matches!(denied, Err(SetupApiError::Forbidden(_))));
+
+    // 2. TwoWay login (even with `confirmed: false`) uses binary_path override, scrubs API keys,
+    //    and updates setup state.
+    let login_res = mgr
         .execute_action(
             SetupAuthExecRequest {
                 spec: &spec,
@@ -3398,30 +3427,6 @@ optional = true
                     headless: Some(false),
                     preset: None,
                 },
-                gate: &OneWayGate::unconfirmed(),
-                secret_store: &secrets,
-                probe: Arc::clone(&probe),
-            },
-            &SetupAuthExecOptions::default(),
-        )
-        .await;
-    assert!(matches!(denied, Err(SetupApiError::Forbidden(_))));
-
-    // 2. Confirmed login uses binary_path override, scrubs API keys, and updates setup state.
-    let gate = OneWayGate::confirmed(Some("human:owner".into()));
-    let login_res = mgr
-        .execute_action(
-            SetupAuthExecRequest {
-                spec: &spec,
-                enabled: true,
-                body: &HttpSetupAuthBody {
-                    action: SetupAuthAction::Login,
-                    confirmed: true,
-                    session_id: None,
-                    headless: Some(false),
-                    preset: None,
-                },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -3451,7 +3456,6 @@ optional = true
                     headless: None,
                     preset: None,
                 },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -3487,7 +3491,6 @@ optional = true
                     headless: Some(true),
                     preset: None,
                 },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -3499,7 +3502,7 @@ optional = true
     let grandchild_pid = wait_for_file_u32(&child_pid_file, Duration::from_secs(2)).await;
     assert!(pid_is_alive(grandchild_pid), "grandchild should be running before cancel");
     let cancel_res = mgr
-        .cancel_session("fakecli", Some(&sess.session_id), &gate)
+        .cancel_session("fakecli", Some(&sess.session_id))
         .await
         .expect("cancel session");
     assert_eq!(
@@ -3527,7 +3530,6 @@ optional = true
                     headless: Some(false),
                     preset: None,
                 },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -3561,7 +3563,6 @@ optional = true
                     headless: Some(true),
                     preset: None,
                 },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -3615,7 +3616,6 @@ optional = true
                     headless: Some(true),
                     preset: None,
                 },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -3650,7 +3650,6 @@ help = "Run your chosen preset login command."
                     headless: Some(false),
                     preset: None,
                 },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -3683,7 +3682,6 @@ key = "GEMINI_API_KEY"
                     headless: Some(false),
                     preset: None,
                 },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -3694,13 +3692,14 @@ key = "GEMINI_API_KEY"
     assert!(matches!(api_err, SetupApiError::Unsupported { .. }));
     assert!(api_err.guidance().unwrap().contains("GEMINI_API_KEY"));
 
-    // 7. Unconfirmed OneWay gate returns Forbidden even on a plugin with no [setup].
+    // 7. Plugin with no [setup] returns Unsupported (not a OneWay Forbidden) for trusted callers,
+    //    while untrusted HTTP still returns Forbidden.
     let no_setup_spec = load_fixture_spec(
         &dir.path().join("plugins"),
         "nosetup",
         "name = \"nosetup\"\nversion = \"0.1.0\"\n",
     );
-    let unconf_no_setup = mgr
+    let no_setup_res = mgr
         .execute_action(
             SetupAuthExecRequest {
                 spec: &no_setup_spec,
@@ -3712,14 +3711,16 @@ key = "GEMINI_API_KEY"
                     headless: Some(false),
                     preset: None,
                 },
-                gate: &OneWayGate::unconfirmed(),
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
             &SetupAuthExecOptions::default(),
         )
         .await;
-    assert!(matches!(unconf_no_setup, Err(SetupApiError::Forbidden(_))));
+    assert!(
+        matches!(no_setup_res, Err(SetupApiError::Unsupported { .. })),
+        "expected Unsupported, got {no_setup_res:?}"
+    );
 
     // 8. `shutdown()` reaps active PGID, skips `on_complete`, and rejects subsequent spawns.
     let _ = fs::remove_file(&child_pid_file);
@@ -3738,7 +3739,6 @@ key = "GEMINI_API_KEY"
                     headless: Some(true),
                     preset: None,
                 },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -3773,7 +3773,6 @@ key = "GEMINI_API_KEY"
                     headless: Some(false),
                     preset: None,
                 },
-                gate: &gate,
                 secret_store: &secrets,
                 probe: Arc::clone(&probe),
             },
@@ -4220,7 +4219,6 @@ body = "Store an API key."
                     session_id: None,
                     preset: None,
                 },
-                gate: &OneWayGate::confirmed(Some("human:owner".into())),
                 secret_store: &secrets,
                 probe: probe.clone(),
             },
@@ -4262,7 +4260,6 @@ body = "Store an API key."
                     session_id: None,
                     preset: None,
                 },
-                gate: &OneWayGate::confirmed(Some("human:owner".into())),
                 secret_store: &secrets,
                 probe: host_probe,
             },
@@ -4510,7 +4507,6 @@ optional = true
                     session_id: None,
                     preset: None,
                 },
-                gate: &OneWayGate::confirmed(Some("human:owner".into())),
                 secret_store: &secrets,
                 probe: Arc::clone(&host_probe),
             },

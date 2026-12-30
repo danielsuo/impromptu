@@ -284,6 +284,8 @@ struct DerivedAcpPreset {
     description: &'static str,
     auth_label: &'static str,
     fallback_login_cmd: &'static [&'static str],
+    logout_cmd: &'static [&'static str],
+    requires_terminal: bool,
     secret_keys: &'static [&'static str],
     login_hint: &'static str,
 }
@@ -295,9 +297,11 @@ const DERIVED_ACP_PRESETS: &[DerivedAcpPreset] = &[
         binary_label: "AGY CLI",
         description: "AGY CLI provider backed by ACP v1 stdio with isolated credentials.",
         auth_label: "AGY CLI account (OAuth)",
-        fallback_login_cmd: &["agy", "acp", "--login"],
+        fallback_login_cmd: &["agy", "login"],
+        logout_cmd: &["agy", "logout"],
+        requires_terminal: false,
         secret_keys: &["GEMINI_API_KEY"],
-        login_hint: "Sign in with `agy acp --login`, or save a dedicated GEMINI_API_KEY for AGY.",
+        login_hint: "Sign in with `agy login` (or `agy login --no-browser` on a headless/remote host), or save a dedicated GEMINI_API_KEY for AGY.",
     },
     DerivedAcpPreset {
         id: "opencode",
@@ -306,8 +310,10 @@ const DERIVED_ACP_PRESETS: &[DerivedAcpPreset] = &[
         description: "OpenCode CLI provider backed by ACP v1 stdio with isolated credentials.",
         auth_label: "OpenCode CLI account (OAuth)",
         fallback_login_cmd: &["opencode", "auth", "login"],
+        logout_cmd: &[],
+        requires_terminal: true,
         secret_keys: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
-        login_hint: "Sign in with `opencode auth login`, or save a dedicated provider API key for OpenCode.",
+        login_hint: "Run `opencode auth login` in an interactive terminal to pick a provider, then click Verify CLI — or save a dedicated provider API key for OpenCode.",
     },
     DerivedAcpPreset {
         id: "muse",
@@ -316,6 +322,8 @@ const DERIVED_ACP_PRESETS: &[DerivedAcpPreset] = &[
         description: "Meta Muse Code CLI provider backed by ACP v1 stdio with isolated credentials.",
         auth_label: "Muse Code CLI account",
         fallback_login_cmd: &["muse", "login"],
+        logout_cmd: &["muse", "logout"],
+        requires_terminal: false,
         secret_keys: &["META_API_KEY"],
         login_hint: "Sign in with `muse login`, or save a dedicated META_API_KEY for Muse.",
     },
@@ -325,6 +333,14 @@ const DERIVED_ACP_PRESETS: &[DerivedAcpPreset] = &[
 /// `packages/acp/plugin.toml` (`agy`, `opencode`, `muse`).
 pub fn is_derived_acp_provider(name: &str) -> bool {
     DERIVED_ACP_PRESETS.iter().any(|p| p.id == name)
+}
+
+/// Returns `true` when `plugin`'s declared CLI login command opens an interactive TTY picker
+/// that cannot run over non-TTY background pipes (e.g. bare `opencode auth login`).
+pub(super) fn provider_auth_requires_terminal(plugin: &str) -> bool {
+    DERIVED_ACP_PRESETS
+        .iter()
+        .any(|p| p.id == plugin && p.requires_terminal)
 }
 
 pub(super) fn provider_presentation(plugin: &str) -> Option<&'static ProviderPresentation> {
@@ -468,6 +484,7 @@ pub(super) fn derive_acp_provider_specs(acp_spec: &PluginSpec) -> Vec<PluginSpec
             ok_json_path: Some("authenticated".to_string()),
             login_cmd,
             device_login_cmd,
+            logout_cmd: desc.logout_cmd.iter().map(|s| (*s).to_string()).collect(),
             loopback_callback: preset_auth.is_some_and(|p| p.loopback_callback),
             oob_code_stdin: preset_auth.is_some_and(|p| p.oob_code_stdin),
             provider_home: preset_auth
@@ -1684,6 +1701,40 @@ fn resolve_cli_exe(decl: &SetupAuthDecl, fallback: &str) -> Option<PathBuf> {
     }
 }
 
+fn looks_like_unknown_subcommand(stdout: &str, stderr: &str) -> bool {
+    let markers = [
+        "unknown command",
+        "unknown subcommand",
+        "unrecognized command",
+        "unrecognized subcommand",
+        "no such command",
+        "no such subcommand",
+    ];
+    [stderr, stdout].iter().any(|s| {
+        let lower = s.to_ascii_lowercase();
+        markers.iter().any(|m| lower.contains(m))
+    })
+}
+
+/// Parses OpenCode v2 `opencode auth list --format json`, treating only stored
+/// `type == "credential"` connections (not `environment` or `needs_auth`) as CLI login.
+pub(super) fn parse_opencode_auth_list_json(stdout: &str) -> Option<bool> {
+    let val: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let items = val.as_array()?;
+    let authed = items.iter().any(|entry| {
+        entry
+            .get("connections")
+            .and_then(Value::as_array)
+            .is_some_and(|conns| {
+                conns.iter().any(|c| {
+                    c.get("type").and_then(Value::as_str) == Some("credential")
+                        && c.pointer("/status/status").and_then(Value::as_str) != Some("needs_auth")
+                })
+            })
+    });
+    Some(authed)
+}
+
 /// Direct read-only CLI auth probe for derived ACP-backed providers (`agy`, `opencode`, `muse`)
 /// when no live `PluginHost` RPC auth probe is attached.
 pub(super) fn probe_acp_preset_cli_auth(
@@ -1702,7 +1753,7 @@ pub(super) fn probe_acp_preset_cli_auth(
                     Some(AuthProbeOutcome::Authenticated { detail: None })
                 }
                 Ok(_) | Err(_) => Some(AuthProbeOutcome::Unauthenticated {
-                    detail: Some("Run `agy acp --login` to sign in.".to_string()),
+                    detail: Some("Run `agy login` to sign in.".to_string()),
                 }),
             }
         }
@@ -1711,14 +1762,26 @@ pub(super) fn probe_acp_preset_cli_auth(
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")));
-            let authed = data_dir
+            let mut authed = data_dir
                 .as_deref()
                 .is_some_and(|d| auth_json_has_non_empty_entry(&d.join("opencode/auth.json"), false));
+            // OpenCode v2 stores new credentials in SQLite rather than legacy auth.json.
+            if !authed {
+                if let Some(exe) = resolve_cli_exe(decl, "opencode") {
+                    if let Ok((0, stdout, _)) = run_readonly_probe(
+                        &exe,
+                        &["auth", "list", "--format", "json"],
+                        PROBE_TIMEOUT,
+                    ) {
+                        authed = parse_opencode_auth_list_json(&stdout) == Some(true);
+                    }
+                }
+            }
             Some(if authed {
                 AuthProbeOutcome::Authenticated { detail: None }
             } else {
                 AuthProbeOutcome::Unauthenticated {
-                    detail: Some("Run `opencode auth login` to sign in.".to_string()),
+                    detail: Some("Run `opencode auth login` in a terminal to sign in.".to_string()),
                 }
             })
         }
@@ -1729,6 +1792,7 @@ pub(super) fn probe_acp_preset_cli_auth(
                         return Some(AuthProbeOutcome::Authenticated { detail: None });
                     }
                     Ok((2, _, _)) => {}
+                    Ok((1, stdout, stderr)) if looks_like_unknown_subcommand(&stdout, &stderr) => {}
                     Ok(_) | Err(_) => {
                         return Some(AuthProbeOutcome::Unauthenticated {
                             detail: Some("Run `muse login` to sign in.".to_string()),
@@ -1848,5 +1912,25 @@ mod tests {
             full.discovered.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             vec!["opencode/c"]
         );
+    }
+
+    #[test]
+    fn parse_opencode_auth_list_json_and_unknown_subcommand_helpers() {
+        assert_eq!(
+            parse_opencode_auth_list_json(
+                r#"[{"id":"anthropic","connections":[{"type":"credential","status":{"status":"connected"}}]}]"#
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            parse_opencode_auth_list_json(
+                r#"[{"id":"openai","connections":[{"type":"environment"},{"type":"credential","status":{"status":"needs_auth"}}]}]"#
+            ),
+            Some(false)
+        );
+        assert_eq!(parse_opencode_auth_list_json("[]"), Some(false));
+        assert_eq!(parse_opencode_auth_list_json("not json"), None);
+        assert!(looks_like_unknown_subcommand("", "Error: unknown command \"auth\" for \"muse\""));
+        assert!(!looks_like_unknown_subcommand("", "Not logged in"));
     }
 }

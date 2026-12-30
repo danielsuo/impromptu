@@ -14,7 +14,7 @@ the official ACP v1 Registry
 
 - **`agy`** (`agy` ACP CLI): `agy acp` (supports optional
   `extra_args = ["--process-per-session"]` or `["--sandbox"]`), version
-  `agy --version`, auth via `agy acp --login` or `GEMINI_API_KEY`
+  `agy --version`, auth via `agy login` or `GEMINI_API_KEY`
   (`https://agentclientprotocol.com/`).
 - **`gemini`** (Gemini CLI, registry `gemini`): `gemini --acp`, version
   `gemini --version`, auth via interactive OAuth login or `GEMINI_API_KEY`

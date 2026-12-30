@@ -52,7 +52,7 @@ stored in Impromptu's secret vault (never passed in `argv` or shared across
 plugins):
 
 - **Option A — CLI-managed OAuth (recommended for subscriptions):** sign in
-  with `claude auth login` and `agy acp --login`.
+  with `claude auth login` and `agy login`.
 - **Option B — Plugin-scoped API keys** (hidden TTY prompt, or pass `--stdin`;
   never passed in `argv`):
 
@@ -128,7 +128,7 @@ sessions on the same workspace, approve tool requests in **Inbox**, stream
 turns, inspect or revert checkpoints, and collaborate over shared Swarm threads
 and tasks.
 
-> **Note (OAuth-only `agy`):** When using `agy acp --login` without a stored
+> **Note (OAuth-only `agy`):** When using `agy login` without a stored
 > `GEMINI_API_KEY`, `packages/acp` still starts and registers, but its
 > `setup.state` remains `needs_auth` (so the UI Launch button stays disabled).
 > Open the session via the API and then interact with it in the UI:

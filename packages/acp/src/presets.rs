@@ -5,7 +5,7 @@
 //! against upstream CLI documentation and the official ACP v1 Registry
 //! (`https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`):
 //! - `agy`: `agy` ACP CLI — `agy acp` (`https://agentclientprotocol.com/`; optional
-//!   `--process-per-session` via `extra_args`; auth via `agy acp --login` or `GEMINI_API_KEY`).
+//!   `--process-per-session` via `extra_args`; auth via `agy login` or `GEMINI_API_KEY`).
 //! - `gemini`: Gemini CLI — `gemini --acp` (`https://github.com/google-gemini/gemini-cli`,
 //!   registry `gemini`; auth via interactive OAuth or `GEMINI_API_KEY`).
 //! - `opencode`: OpenCode CLI — `opencode acp` (`https://opencode.ai/docs/cli/acp/`, registry
@@ -83,7 +83,7 @@ const PRESET_AGY: AcpPresetSpec = AcpPresetSpec {
     default_model: None,
     api_key_envs: &[("GEMINI_API_KEY", "google")],
     api_key_auth_method: Some("gemini-api-key"),
-    login_cmd: &["agy", "acp", "--login"],
+    login_cmd: &["agy", "login"],
     default_subscription_windows: &["window_5h", "window_7d"],
     docs_url: "https://agentclientprotocol.com/",
     notes: "Runs `agy acp` (ACP v1 stdio); add `extra_args = [\"--process-per-session\"]` for per-session worker isolation.",

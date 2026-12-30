@@ -411,48 +411,39 @@ async fn services_commands_via_real_command_executor_and_security_gates() {
         assert!(!n.body.to_string().contains(secret_literal));
     }
 
-    // 3. OneWay `plugin.setup.auth` & `plugin.setup.auth.cancel` require pinned OneWay approval.
+    // 3. `plugin.setup.auth` & `plugin.setup.auth.cancel` are reversible `DoorClass::TwoWay`
+    //    (no pinned OneWay approval node), still restricted to active human Owner provenance.
     let auth_params = json!({ "plugin": "demo", "action": "device_login" });
-    queue_one_way(
-        &store,
-        &peer,
-        "cmd:a0",
-        OP_PLUGIN_SETUP_AUTH,
-        &auth_params,
-        None,
-    );
+    queue_two_way(&store, &peer, "cmd:a0", OP_PLUGIN_SETUP_AUTH, auth_params.clone());
     assert!(matches!(
         exec.process_command("cmd:a0", &stop).await.unwrap(),
         CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
     ));
 
-    let auth_sha = sha256_hex_json(&auth_params);
-    queue_one_way(
-        &store,
-        &human,
-        "cmd:a-ok",
-        OP_PLUGIN_SETUP_AUTH,
-        &auth_params,
-        Some((OP_PLUGIN_SETUP_AUTH, &auth_sha, "approval:cmd:a-ok")),
-    );
+    queue_two_way(&store, &human, "cmd:a-ok", OP_PLUGIN_SETUP_AUTH, auth_params);
     assert!(matches!(
         exec.process_command("cmd:a-ok", &stop).await.unwrap(),
         CommandProcessOutcome::Executed { .. }
     ));
 
     let cancel_params = json!({ "plugin": "demo" });
-    let cancel_sha = sha256_hex_json(&cancel_params);
-    queue_one_way(
+    queue_two_way(
+        &store,
+        &peer,
+        "cmd:ac-peer",
+        OP_PLUGIN_SETUP_AUTH_CANCEL,
+        cancel_params.clone(),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:ac-peer", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+    queue_two_way(
         &store,
         &human,
         "cmd:ac-ok",
         OP_PLUGIN_SETUP_AUTH_CANCEL,
-        &cancel_params,
-        Some((
-            OP_PLUGIN_SETUP_AUTH_CANCEL,
-            &cancel_sha,
-            "approval:cmd:ac-ok",
-        )),
+        cancel_params,
     );
     match exec.process_command("cmd:ac-ok", &stop).await.unwrap() {
         CommandProcessOutcome::Executed { .. } => {}
@@ -3033,11 +3024,12 @@ optional = true
 
 [setup.auth]
 label = "ACP CLI account"
-login_cmd = ["agy", "acp", "--login"]
+login_cmd = ["agy", "login"]
 
 [setup.auth.presets.agy]
 label = "AGY CLI OAuth"
-login_cmd = ["agy", "acp", "--login"]
+login_cmd = ["agy", "login"]
+device_login_cmd = ["agy", "login", "--no-browser"]
 provider_home = "agy"
 
 [setup.auth.presets.opencode]

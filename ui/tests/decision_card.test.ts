@@ -76,12 +76,19 @@ class FakeText implements FakeNode {
   set textContent(v: string) { this.nodeValue = v; }
 }
 
+interface FakeDocState {
+  activeElement: FakeEl | null;
+  body: FakeEl | null;
+  documentElement: FakeEl | null;
+}
+
 class FakeEl implements FakeNode {
   readonly nodeType = 1;
   nodeValue: string | null = null;
   readonly tagName: string;
   className = '';
   hidden = false;
+  inert = false;
   title = '';
   id = '';
   type = '';
@@ -92,18 +99,28 @@ class FakeEl implements FakeNode {
   name = '';
   size = '';
   focused = 0;
+  lastFocusOpts: FocusOptions | undefined = undefined;
   blurred = 0;
+  disconnected = false;
   parentElement: FakeEl | null = null;
-  ownerDoc: { activeElement: FakeEl | null } | null = null;
+  ownerDoc: FakeDocState | null = null;
   dataset: Record<string, string> = {};
   childNodes: FakeNode[] = [];
   attrs = new Map<string, string>();
   listeners = new Map<string, Array<(ev: unknown) => void>>();
-  constructor(tag: string, ownerDoc: { activeElement: FakeEl | null } | null = null) {
+  constructor(tag: string, ownerDoc: FakeDocState | null = null) {
     this.tagName = tag.toUpperCase();
     this.ownerDoc = ownerDoc;
   }
-  get ownerDocument(): { activeElement: FakeEl | null } | null { return this.ownerDoc; }
+  get ownerDocument(): FakeDocState | null { return this.ownerDoc; }
+  get isConnected(): boolean {
+    let cur: FakeEl | null = this;
+    while (cur) {
+      if (cur.disconnected) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  }
   get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
   get children(): FakeEl[] { return this.childNodes.filter((n): n is FakeEl => n instanceof FakeEl); }
   get textContent(): string { return this.childNodes.map((n) => n.textContent).join(''); }
@@ -120,10 +137,21 @@ class FakeEl implements FakeNode {
     return node;
   }
   replaceChildren(...nodes: Array<FakeNode | string>): void {
+    for (const old of this.childNodes) {
+      if (old instanceof FakeEl && old.parentElement === this) old.parentElement = null;
+    }
     this.childNodes = nodes.map((n) => {
       if (n instanceof FakeEl) n.parentElement = this;
       return typeof n === 'string' ? new FakeText(n) : n;
     });
+  }
+  remove(): void {
+    this.disconnected = true;
+    if (this.parentElement) {
+      this.parentElement.childNodes = this.parentElement.childNodes.filter((c) => c !== this);
+      this.parentElement = null;
+    }
+    if (this.ownerDoc?.activeElement === this) this.ownerDoc.activeElement = this.ownerDoc.body;
   }
   contains(other: unknown): boolean {
     let cur: FakeEl | null = other instanceof FakeEl ? other : null;
@@ -146,13 +174,15 @@ class FakeEl implements FakeNode {
     this.dispatch(ev.type, ev);
     return true;
   }
-  focus(): void {
+  focus(opts?: FocusOptions): void {
+    if (this.disabled) return;
     this.focused += 1;
+    this.lastFocusOpts = opts;
     if (this.ownerDoc) this.ownerDoc.activeElement = this;
   }
   blur(): void {
     this.blurred += 1;
-    if (this.ownerDoc?.activeElement === this) this.ownerDoc.activeElement = null;
+    if (this.ownerDoc?.activeElement === this) this.ownerDoc.activeElement = this.ownerDoc.body;
   }
   setSelectionRange(): void {}
   findAll(pred: (el: FakeEl) => boolean): FakeEl[] {
@@ -171,7 +201,12 @@ class FakeEl implements FakeNode {
   setAttribute(k: string, v: string): void {
     this.attrs.set(k, v);
     if (k === 'title') this.title = v;
-    if (k === 'disabled') this.disabled = true;
+    if (k === 'disabled') {
+      this.disabled = true;
+      if (this.ownerDoc?.activeElement === this) this.ownerDoc.activeElement = this.ownerDoc.body;
+    }
+    if (k === 'hidden') this.hidden = true;
+    if (k === 'inert') this.inert = true;
   }
   getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
   hasAttribute(k: string): boolean { return this.attrs.has(k); }
@@ -179,6 +214,8 @@ class FakeEl implements FakeNode {
     this.attrs.delete(k);
     if (k === 'title') this.title = '';
     if (k === 'disabled') this.disabled = false;
+    if (k === 'hidden') this.hidden = false;
+    if (k === 'inert') this.inert = false;
   }
   toggleAttribute(k: string, force?: boolean): boolean {
     const on = force === undefined ? !this.attrs.has(k) : force;
@@ -188,9 +225,17 @@ class FakeEl implements FakeNode {
 }
 
 function makeFakeDoc(): Document {
-  const state: { activeElement: FakeEl | null } = { activeElement: null };
+  const state: FakeDocState = { activeElement: null, body: null, documentElement: null };
+  const docEl = new FakeEl('html', state);
+  const body = new FakeEl('body', state);
+  docEl.appendChild(body);
+  state.documentElement = docEl;
+  state.body = body;
+  state.activeElement = body;
   return {
     get activeElement() { return state.activeElement; },
+    get body() { return state.body; },
+    get documentElement() { return state.documentElement; },
     createElement: (tag: string) => new FakeEl(tag, state) as unknown as HTMLElement,
     createTextNode: (v: string) => new FakeText(v) as unknown as Text,
   } as unknown as Document;
@@ -2015,5 +2060,197 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
     );
     assertDoor(replay, 'one_way', true);
     if (replay.ok) assert.equal(replay.changed, false);
+  });
+
+  it('restores trigger focus after cancelled or rejected async onAction without stealing moved focus or focusing dead/disabled triggers', async () => {
+    const flush = async (): Promise<void> => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    const mkDec = (): CanonicalDecisionData => ({
+      decision_id: 'inb-dec-focus-1',
+      decision_status: 'open',
+      headline: 'Approve irreversible rollout?',
+      context: 'Confirms focus restoration when async one-way confirm gates are dismissed or fail.',
+      options: [
+        { id: 'opt-one-way', label: 'Roll out permanently', door: 'one_way' },
+        { id: 'opt-two-way', label: 'Keep staged', door: 'two_way' },
+      ],
+      recommended_option_id: 'opt-two-way',
+    });
+
+    // 1. Async cancel (false) when onAction synchronously steals focus into a modal confirm-gate
+    //    and restores while the option button is still disabled -> runCardSubmit restores focus
+    //    with { preventScroll: true } after syncCardBusy re-enables it; duplicate click ignored while pending.
+    {
+      const doc = makeFakeDoc();
+      const body = doc.body as unknown as FakeEl;
+      const modalBtn = doc.createElement('button') as unknown as FakeEl;
+      body.appendChild(modalBtn);
+      let calls = 0;
+      let resolveAct!: (ok: boolean) => void;
+      const host = renderCanonicalDecisionCard(doc, mkDec(), {
+        onAction: () => {
+          calls += 1;
+          // Simulate <imp-confirm-gate> synchronously taking focus before runCardSubmit runs.
+          modalBtn.focus();
+          return new Promise<boolean>((res) => {
+            resolveAct = (ok) => {
+              // Simulate confirmGate._onClosed() calling _restoreOpener() synchronously BEFORE res(false),
+              // while the triggering option button is still disabled (so focus falls back to document.body).
+              modalBtn.blur();
+              optBtn.focus(); // no-op while disabled
+              res(ok);
+            };
+          });
+        },
+      }) as unknown as FakeEl;
+      body.appendChild(host);
+      const optBtn = host.findAll((e) => e.dataset['action'] === 'choose-option')[0]!;
+      optBtn.focus();
+      const beforeFocus = optBtn.focused;
+      optBtn.dispatch('click');
+      assert.equal(optBtn.disabled, true, 'option button disabled while pending');
+      optBtn.dispatch('click');
+      assert.equal(calls, 1, 'duplicate click ignored while pending');
+
+      resolveAct(false);
+      assert.equal(doc.activeElement, doc.body, 'pre-then activeElement fell back to body while disabled');
+      await flush();
+      assert.equal(optBtn.disabled, false);
+      assert.equal(doc.activeElement, optBtn as unknown as Element, 'focus restored to invoking option trigger on cancel');
+      assert.equal(optBtn.focused, beforeFocus + 1);
+      assert.deepEqual(optBtn.lastFocusOpts, { preventScroll: true });
+    }
+
+    // 2. Async rejection restores focus when activeElement is null or documentElement.
+    for (const fallback of ['null', 'documentElement'] as const) {
+      const doc = makeFakeDoc();
+      const body = doc.body as unknown as FakeEl;
+      let rejectAct!: (err: Error) => void;
+      const host = renderCanonicalDecisionCard(doc, mkDec(), {
+        onAction: () => new Promise<boolean>((_, rej) => { rejectAct = rej; }),
+      }) as unknown as FakeEl;
+      body.appendChild(host);
+      const optBtn = host.findAll((e) => e.dataset['action'] === 'choose-option')[0]!;
+      optBtn.focus();
+      optBtn.dispatch('click');
+      if (fallback === 'null') optBtn.ownerDoc!.activeElement = null;
+      else optBtn.ownerDoc!.activeElement = optBtn.ownerDoc!.documentElement;
+      rejectAct(new Error('409 conflict'));
+      await flush();
+      assert.equal(optBtn.disabled, false);
+      assert.equal(doc.activeElement, optBtn as unknown as Element, `focus restored on rejection from ${fallback}`);
+      assert.deepEqual(optBtn.lastFocusOpts, { preventScroll: true });
+    }
+
+    // 3. User moved focus to another interactive element -> never steal focus.
+    {
+      const doc = makeFakeDoc();
+      const body = doc.body as unknown as FakeEl;
+      const otherInput = doc.createElement('input') as unknown as FakeEl;
+      body.appendChild(otherInput);
+      let resolveAct!: (ok: boolean) => void;
+      const host = renderCanonicalDecisionCard(doc, mkDec(), {
+        onAction: () => new Promise<boolean>((res) => { resolveAct = res; }),
+      }) as unknown as FakeEl;
+      body.appendChild(host);
+      const optBtn = host.findAll((e) => e.dataset['action'] === 'choose-option')[0]!;
+      optBtn.focus();
+      const beforeFocus = optBtn.focused;
+      optBtn.dispatch('click');
+      otherInput.focus();
+      resolveAct(false);
+      await flush();
+      assert.equal(doc.activeElement, otherInput as unknown as Element, 'must not steal focus from another active control');
+      assert.equal(optBtn.focused, beforeFocus);
+    }
+
+    // 4. Disconnected, hidden, inert, or still-busy-disabled trigger -> no throw and no focus.
+    for (const deadMode of ['disconnected', 'hidden', 'inert', 'still-busy'] as const) {
+      const doc = makeFakeDoc();
+      const body = doc.body as unknown as FakeEl;
+      let resolveAct!: (ok: boolean) => void;
+      const host = renderCanonicalDecisionCard(doc, mkDec(), {
+        onAction: () => new Promise<boolean>((res) => { resolveAct = res; }),
+      }) as unknown as FakeEl;
+      body.appendChild(host);
+      const optBtn = host.findAll((e) => e.dataset['action'] === 'choose-option')[0]!;
+      optBtn.focus();
+      const beforeFocus = optBtn.focused;
+      optBtn.dispatch('click');
+      if (deadMode === 'disconnected') {
+        optBtn.remove();
+      } else if (deadMode === 'hidden') {
+        host.hidden = true;
+      } else if (deadMode === 'inert') {
+        host.inert = true;
+      } else {
+        renderCanonicalDecisionCard(doc, mkDec(), {
+          host: host as unknown as HTMLElement,
+          busy: true,
+          onAction: () => false,
+        });
+      }
+      resolveAct(false);
+      await flush();
+      assert.equal(doc.activeElement, doc.body, `${deadMode} trigger must not receive focus`);
+      assert.equal(optBtn.focused, beforeFocus, `${deadMode} trigger must not call focus()`);
+    }
+
+    // 5. ok === true on option button does not refocus the option trigger; composer keepFocus still works.
+    {
+      const doc = makeFakeDoc();
+      const body = doc.body as unknown as FakeEl;
+      let resolveOpt!: (ok: boolean) => void;
+      let resolveComposer!: (ok: boolean) => void;
+      const host = renderCanonicalDecisionCard(doc, mkDec(), {
+        onAction: (sp) => new Promise<boolean>((res) => {
+          if (sp.body['action'] === 'decide' && typeof sp.body['option_id'] === 'string') resolveOpt = res;
+          else resolveComposer = res;
+        }),
+      }) as unknown as FakeEl;
+      body.appendChild(host);
+      const optBtn = host.findAll((e) => e.dataset['action'] === 'choose-option')[1]!;
+      optBtn.focus();
+      const beforeOptFocus = optBtn.focused;
+      optBtn.dispatch('click');
+      assert.equal(doc.activeElement, doc.body);
+      resolveOpt(true);
+      await flush();
+      assert.equal(doc.activeElement, doc.body, 'ok === true on option button must not yank focus back');
+      assert.equal(optBtn.focused, beforeOptFocus);
+
+      // Composer Enter submit with ok === true still delegates to settleComposerFocusAfterSend (retains input focus).
+      const inp = host.findPart('decision-note-input')!;
+      inp.value = 'Custom direction';
+      inp.dispatch('input');
+      inp.focus();
+      const beforeInpFocus = inp.focused;
+      inp.dispatch('keydown', { key: 'Enter', isComposing: false, preventDefault: () => {} });
+      assert.equal(inp.disabled, true);
+      assert.equal(doc.activeElement, doc.body);
+      resolveComposer(true);
+      await flush();
+      assert.equal(inp.value, '');
+      assert.equal(doc.activeElement, inp as unknown as Element, 'composer keepFocus still restores input focus on ok === true');
+      assert.equal(inp.focused, beforeInpFocus + 1);
+    }
+
+    // 6. Synchronous false return does not unexpectedly alter focus.
+    {
+      const doc = makeFakeDoc();
+      const body = doc.body as unknown as FakeEl;
+      const host = renderCanonicalDecisionCard(doc, mkDec(), {
+        onAction: () => false,
+      }) as unknown as FakeEl;
+      body.appendChild(host);
+      const optBtn = host.findAll((e) => e.dataset['action'] === 'choose-option')[0]!;
+      const beforeFocus = optBtn.focused;
+      optBtn.dispatch('click');
+      assert.equal(optBtn.disabled, false);
+      assert.equal(optBtn.focused, beforeFocus, 'synchronous false return leaves focus untouched');
+    }
   });
 });

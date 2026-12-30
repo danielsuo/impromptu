@@ -131,6 +131,8 @@ export interface ProviderAuthStatus {
   readonly label?: string;
   readonly authenticated: boolean;
   readonly satisfied_by_secret?: boolean;
+  readonly door?: 'read' | 'two_way' | 'one_way';
+  readonly requires_terminal?: boolean;
   readonly login_cmd?: readonly string[];
   readonly device_login_cmd?: readonly string[];
   readonly logout_cmd?: readonly string[];
@@ -152,6 +154,8 @@ export interface ProviderCliAccess {
   readonly has_device_login?: boolean;
   readonly has_logout?: boolean;
   readonly device_auth_recommended?: boolean;
+  readonly door?: 'read' | 'two_way' | 'one_way';
+  readonly requires_terminal?: boolean;
   readonly docs_url?: string;
   readonly help?: string;
   readonly diagnostic?: string;
@@ -696,7 +700,7 @@ export interface KeyFormatFeedback {
 
 type Kid = Node | null | undefined | false | '';
 type Ds = Readonly<Record<string, string>>;
-type Notice = { readonly tone: CalloutTone; readonly text: string; readonly extra?: string };
+interface Notice { readonly tone: CalloutTone; readonly text: string; readonly extra?: string; readonly output?: readonly string[]; }
 type Rec = Record<string, unknown>;
 type ToastTone = 'ok' | 'warn' | 'danger' | 'info';
 
@@ -817,6 +821,7 @@ section.imp-wb-prov{container-type:inline-size;inline-size:100%;box-sizing:borde
 .imp-wb-prov-card[data-enabled='false'] .imp-wb-prov-title,.imp-wb-prov-key-muted{color:var(--imp-fg-muted)}
 .imp-wb-prov-code{font-size:var(--imp-fs-sm);font-weight:var(--imp-fw-semibold);letter-spacing:.06em;background:var(--imp-surface-1);border:var(--imp-border-width) solid var(--imp-border)}
 .imp-wb-prov-cmd>code{overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;white-space:nowrap;min-inline-size:0;flex:1 1 auto}
+.imp-wb-prov-out{margin:var(--imp-space-1) 0 0;padding:var(--imp-space-1) var(--imp-space-2);border-radius:var(--imp-radius-xs);background:var(--imp-surface-2);border:var(--imp-border-width) solid var(--imp-border-subtle);font-family:var(--imp-font-mono);font-size:var(--imp-fs-2xs);color:var(--imp-fg);white-space:pre-wrap;overflow-wrap:anywhere;max-block-size:10rem;overflow-y:auto}
 .imp-wb-prov-row>imp-input{flex:1 1 200px;min-inline-size:0}
 .imp-wb-prov-link,.imp-wb-prov-tlink{display:inline-flex;align-items:center;color:var(--imp-accent-text);font-size:var(--imp-fs-xs);overflow-wrap:anywhere}
 .imp-wb-prov-track>.imp-wb-prov-link,.imp-wb-prov-box>.imp-wb-prov-link{align-self:flex-start}
@@ -1022,7 +1027,8 @@ export function resolveDualTrack(r: ProviderSetupReport): ProviderDualTrackView 
   } else {
     const co: Rec = { declared: !!a, authenticated: !!a?.authenticated, has_login: hl, has_device_login: hd, has_logout: ho, device_auth_recommended: hd && !hl };
     if (a) {
-      pick(a as unknown as Rec, co, 'label docs_url help diagnostic', nonEmpty);
+      pick(a as unknown as Rec, co, 'label docs_url help diagnostic door', nonEmpty);
+      if (a.requires_terminal) co['requires_terminal'] = true;
       for (const k of CMD_KEYS) if (a[k]?.length) co[k] = a[k];
     }
     cli = co as unknown as ProviderCliAccess;
@@ -1160,14 +1166,16 @@ function sanitizeProviderReport(raw: unknown): ProviderSetupReport | null {
     if (!isObj(src) || !isBool(src['authenticated']) || (needDecl && !isBool(src['declared']))) return null;
     const o: Rec = {};
     pick(src, o, 'label help', isStr);
+    const door = src['door'];
+    if (door === 'read' || door === 'two_way' || door === 'one_way') o['door'] = door;
     pick(src, o, bools, isBool);
     pickArrs(src, o, arrs);
     pickUrl(src, o, 'docs_url');
     return o;
   };
-  const ao = cleanAuth(raw['auth'], 'authenticated satisfied_by_secret', [...CMD_KEYS, 'satisfies_secrets']);
+  const ao = cleanAuth(raw['auth'], 'authenticated satisfied_by_secret requires_terminal', [...CMD_KEYS, 'satisfies_secrets']);
   if (ao) out['auth'] = ao;
-  const cao = cleanAuth(raw['cli_access'], 'declared authenticated has_login has_device_login has_logout device_auth_recommended', CMD_KEYS, true);
+  const cao = cleanAuth(raw['cli_access'], 'declared authenticated has_login has_device_login has_logout device_auth_recommended requires_terminal', CMD_KEYS, true);
   if (cao) out['cli_access'] = cao;
 
   const aa = raw['api_access'];
@@ -1328,6 +1336,29 @@ export function validateAuthCallbackInput(
   const mode = resolveCallbackMode(challenge, state) ?? 'loopback_url';
   const fail = (code: string, text: string): AuthCallbackValidation => ({ ok: false, tone: 'warn', mode, code, text });
   if (mode === 'oob_code') {
+    if (trimmed.startsWith('https://')) {
+      if (trimmed.length > 4096 || !VISIBLE_ASCII_RE.test(trimmed) || trimmed.includes('#')) {
+        return fail('E_CALLBACK_MALFORMED', 'Paste a single-line https:// callback URL without spaces or a URL fragment.');
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        return fail('E_CALLBACK_MALFORMED', 'Paste a valid https:// callback URL or authorization code.');
+      }
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+        return fail('E_CALLBACK_MALFORMED', 'Callback URL must be a plain https:// URL without credentials.');
+      }
+      if (parsed.searchParams.has('error')) {
+        return fail('E_CALLBACK_OAUTH_ERROR', 'The callback URL reports an OAuth error. Retry sign-in.');
+      }
+      const codes = parsed.searchParams.getAll('code');
+      const states = parsed.searchParams.getAll('state');
+      if (codes.length !== 1 || states.length > 1 || !OOB_CODE_RE.test(codes[0]!)) {
+        return fail('E_CALLBACK_MALFORMED', 'Callback URL must contain a single valid code parameter.');
+      }
+      return { ok: true, tone: 'ok', mode, text: 'Callback URL contains a valid authorization code.' };
+    }
     if (!OOB_CODE_RE.test(trimmed)) {
       return fail('E_CALLBACK_MALFORMED', 'Enter a single authorization code (8–1024 valid characters, no spaces or line breaks).');
     }
@@ -1854,13 +1885,11 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
     async startAuth(p, req, s) {
       const ctx = await getDs(s);
       if (ctx) {
-        const approvedBy = await requireApprover(ctx, s);
         const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, {
           op: 'plugin.setup.auth',
-          door: 'one_way',
+          door: 'two_way',
           params: { plugin: p, ...req },
           targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
-          approval: { approvedBy },
           ...(s ? { signal: s } : {}),
         });
         return out.result as unknown as ProviderAuthResponse;
@@ -1925,13 +1954,11 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
     async cancelAuth(p, sid, s) {
       const ctx = await getDs(s);
       if (ctx) {
-        const approvedBy = await requireApprover(ctx, s);
         const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, {
           op: 'plugin.setup.auth.cancel',
-          door: 'one_way',
+          door: 'two_way',
           params: { plugin: p, confirmed: true, ...(sid ? { session_id: sid } : {}) },
           targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
-          approval: { approvedBy },
           ...(s ? { signal: s } : {}),
         });
         return out.result as unknown as ProviderAuthResponse;
@@ -2457,11 +2484,24 @@ export function mountProviderOnboarding(
     toasts.emit({ title: `${label} unavailable offline`, description: `${PROVIDER_OFFLINE_CODE}: reconnect to continue.`, tone: 'warn', durationMs: 3600 });
     return true;
   };
-  const askConfirm = (title: string, description: string, confirmLabel: string, tone: 'warn' | 'danger'): Promise<boolean> =>
+  const askConfirm = (
+    title: string,
+    description: string,
+    confirmLabel: string,
+    tone: 'warn' | 'danger',
+    reversibility: 'two-way' | 'one-way' = 'one-way',
+  ): Promise<boolean> =>
     rejectOff(confirmLabel) ? Promise.resolve(false) : confirmGate({
       title, description, confirmLabel, cancelLabel: 'Cancel', tone,
-      reversibility: 'one-way', requireTrusted: true, signal: sig, host: doc.body ?? section,
+      reversibility, requireTrusted: true, signal: sig, host: doc.body ?? section,
     });
+  const authFailureOutput = (sess: ProviderAuthSessionView | null | undefined, msg: string): readonly string[] | undefined => {
+    const lines = (sess?.output_lines ?? [])
+      .map((l) => sanitizeCallbackMessage(l).trim())
+      .filter((l) => l && l !== '[oauth consent url]' && !l.startsWith('https://') && !l.startsWith('http://') && !msg.includes(l))
+      .slice(-6);
+    return lines.length ? lines : undefined;
+  };
   const setGuideOpen = (p: string, open: boolean): void => {
     if (open) expanded.add(p); else { expanded.delete(p); clearPlugin(p); }
     const anchored = !open && anchorCardCollapse(p);
@@ -2561,7 +2601,7 @@ export function mountProviderOnboarding(
     if (busy.has(bk) || sig.aborted || rejectOff(grant ? 'Share key' : 'Save key')) return;
     if (grant) {
       const from = s.shareable_from ? ` from ${s.shareable_from}` : '';
-      if (!(await askConfirm(`Share ${k}${from}?`, `Grant ${p} access to shared global ${k}${from}.`, 'Share key', 'warn')) || sig.aborted || rg !== resetGen) return;
+      if (!(await askConfirm(`Share ${k}${from}?`, `Grant ${p} access to shared global ${k}${from}.`, 'Share key', 'warn', 'two-way')) || sig.aborted || rg !== resetGen) return;
     } else if (!val.trim()) {
       secNotices.set(id, { tone: 'warning', text: `Paste a value for ${k} before saving.` });
       replaceCard(p); return;
@@ -2630,7 +2670,9 @@ export function mountProviderOnboarding(
       } else if (st === 'cancelled') {
         authNotices.set(p, { tone: 'info', text: sess?.message || 'CLI sign-in cancelled.' });
       } else {
-        authNotices.set(p, { tone: 'danger', text: sess?.message || res.message || `CLI sign-in ${st === 'timed_out' ? 'timed out' : 'failed'}.`, ...(g ? { extra: g } : {}) });
+        const text = sess?.message || res.message || `CLI sign-in ${st === 'timed_out' ? 'timed out' : 'failed'}.`;
+        const output = authFailureOutput(sess, text);
+        authNotices.set(p, { tone: 'danger', text, ...(g ? { extra: g } : {}), ...(output ? { output } : {}) });
       }
       sync();
     } catch (err) {
@@ -2646,12 +2688,16 @@ export function mountProviderOnboarding(
     if (busy.has(bk) || sig.aborted || !api.startAuth) return;
     const rep = findRep(p), cli = rep ? resolveDualTrack(rep).cli_access : null;
     const isDev = action === DEV_LOGIN, isOut = action === 'logout';
-    const cmd = (isDev ? cli?.device_login_cmd : isOut ? cli?.logout_cmd : cli?.login_cmd)?.join(' '), cs = cmd ? ` (${cmd})` : '';
-    const lbl = isDev ? 'Start device code' : isOut ? 'Sign out' : 'Sign in';
-    const title = isDev ? `Start ${p} device-code sign-in?` : isOut ? `Sign out of ${p} CLI?` : `Sign in to ${p} CLI?`;
-    const desc = isOut ? `Runs declared CLI sign-out${cs}. Stored API keys stay intact.` : `Runs declared CLI ${isDev ? 'device-code ' : ''}sign-in${cs} with API keys scrubbed.`;
-    if (!(await askConfirm(title, desc, lbl, isOut ? 'danger' : 'warn')) || sig.aborted || rg !== resetGen) return;
-    if (isOut) wipeAuth(p);
+    const isNoBrowser = Boolean(cli?.device_login_cmd?.includes('--no-browser'));
+    const lbl = isDev ? (isNoBrowser ? 'No-browser sign-in' : 'Start device code') : isOut ? 'Sign out' : 'Sign in';
+    if (rejectOff(lbl)) return;
+    if (isOut) {
+      const cmd = cli?.logout_cmd?.join(' ');
+      const cs = cmd ? ` (${cmd})` : '';
+      const desc = `Runs declared CLI sign-out${cs}. Stored API keys stay intact, and you can sign back in anytime.`;
+      if (!(await askConfirm(`Sign out of ${p} CLI?`, desc, lbl, 'warn', 'two-way')) || sig.aborted || rg !== resetGen) return;
+      wipeAuth(p);
+    }
     authNotices.delete(p);
     await runOp(p, bk, action, `${lbl} (${p})\u2026`, async (dead) => {
       const res = await api.startAuth!(p, { action, confirmed: true }, sig);
@@ -2660,12 +2706,13 @@ export function mountProviderOnboarding(
       if (isActive(sess)) {
         if (!expanded.has(p)) { cancelRemote(p, sess.session_id); return null; }
         authSess.set(p, sess); schedulePoll(p, sess.session_id);
-        return [isDev ? 'Device code ready' : 'CLI sign-in started', 'info'];
+        return [isDev ? (isNoBrowser ? 'Sign-in link ready' : 'Device code ready') : 'CLI sign-in started', 'info'];
       }
       wipeAuth(p); await applyOrReload(res.setup); if (dead()) return null; receipts.delete(p);
       const ok = res.ok && (!sess || sess.state === 'completed'), g = sess?.guidance ?? res.guidance;
       const msg = sess?.message || res.message || (ok ? (isOut ? 'Signed out of CLI. Stored API keys stay intact.' : 'Signed in to CLI.') : `CLI ${action.replace('_', ' ')} failed.`);
-      authNotices.set(p, { tone: ok ? 'success' : 'danger', text: msg, ...(!ok && g ? { extra: g } : {}) });
+      const output = ok ? undefined : authFailureOutput(sess, msg);
+      authNotices.set(p, { tone: ok ? 'success' : 'danger', text: msg, ...(!ok && g ? { extra: g } : {}), ...(output ? { output } : {}) });
       return [msg, ok ? 'ok' : 'danger'];
     }, (err) => {
       wipeAuth(p);
@@ -3135,7 +3182,7 @@ export function mountProviderOnboarding(
             { part: 'auth-callback-box', callbackMode: cbMode },
             copy(
               isOob
-                ? 'After approving in your browser, copy the one-time authorization code and paste it below.'
+                ? 'After approving in your browser, copy the one-time authorization code (or full https:// callback URL) and paste it below.'
                 : `After approving, your browser will redirect to ${expUrlHint} (which won\u2019t connect) \u2014 copy that full address bar URL and paste it below.`,
               'auth-callback-help',
             ),
@@ -3151,7 +3198,7 @@ export function mountProviderOnboarding(
         }
         bodyEl = pdiv(
           'challenge', { part: 'auth-challenge', sessionState: live.state, ...(cbMode ? { callbackMode: cbMode } : {}) },
-          h('span', P + 'step-title', `Complete ${live.effective_action === DEV_LOGIN ? 'device-code' : 'CLI'} sign-in`),
+          h('span', P + 'step-title', `Complete ${!isOob && live.effective_action === DEV_LOGIN ? 'device-code' : 'CLI'} sign-in`),
           live.message && copy(sanitizeCallbackMessage(live.message)),
           div(
             P + 'row',
@@ -3161,33 +3208,44 @@ export function mountProviderOnboarding(
             btn(aCur === 'cancel' ? 'Cancelling\u2026' : 'Cancel', 'ghost', 'cancel-auth', () => handleCancelAuth(p), aCur === 'cancel'),
           ),
           cbBox,
+          !cbBox && live.guidance && h('p', P + 'hint', sanitizeCallbackMessage(live.guidance), { part: 'auth-guidance' }),
         );
         bodyEl.setAttribute('role', 'status');
         onEsc(bodyEl, () => handleCancelAuth(p));
       } else {
+        const needsTerm = Boolean(cli.requires_terminal);
+        const canSignIn = canAuth && cli.has_login && !needsTerm;
+        const isNoBrowser = Boolean(cli.device_login_cmd?.includes('--no-browser'));
+        const devLabel = isNoBrowser ? 'No-browser sign-in' : 'Device code';
         const devPrimary = Boolean(canAuth && cli.has_device_login && recDev && !cli.authenticated);
-        const signInPrimary = Boolean(canAuth && cli.has_login && !cli.authenticated && !recDev);
+        const signInPrimary = Boolean(canSignIn && !cli.authenticated && !recDev);
         hasCliPrimary = devPrimary || signInPrimary;
-        const devB = canAuth && cli.has_device_login && btn(aCur === DEV_LOGIN ? 'Starting\u2026' : 'Device code', devPrimary ? 'primary' : recDev ? 'outline' : 'secondary', 'cli-device-login', () => { void handleAuth(p, DEV_LOGIN); }, aDis);
+        const devB = canAuth && cli.has_device_login && btn(aCur === DEV_LOGIN ? 'Starting\u2026' : devLabel, devPrimary ? 'primary' : recDev ? 'outline' : 'secondary', 'cli-device-login', () => { void handleAuth(p, DEV_LOGIN); }, aDis);
         bodyEl = div(
           P + 'row',
           recDev && devB,
-          canAuth && cli.has_login && btn(aCur === 'login' ? 'Signing in\u2026' : cli.authenticated ? 'Re-authenticate' : 'Sign in', signInPrimary ? 'primary' : 'outline', 'cli-sign-in', () => { void handleAuth(p, 'login'); }, aDis),
+          canSignIn && btn(aCur === 'login' ? 'Signing in\u2026' : cli.authenticated ? 'Re-authenticate' : 'Sign in', signInPrimary ? 'primary' : 'outline', 'cli-sign-in', () => { void handleAuth(p, 'login'); }, aDis),
           !recDev && devB,
           canAuth && cli.authenticated && cli.has_logout && btn(aCur === 'logout' ? 'Signing out\u2026' : 'Sign out', 'ghost', 'cli-sign-out', () => { void handleAuth(p, 'logout'); }, aDis),
           vBtn('auth', 'Verify CLI', 'verify-cli'),
         );
       }
+      const isNoBrowserCmd = Boolean(cli.device_login_cmd?.includes('--no-browser'));
       cliTrack = trackShell(
         'cli', 'CLI Sign-In (Subscription)', eff === CLI_LOGIN,
         live ? 'Awaiting sign-in' : cli.authenticated ? 'CLI signed in' : 'Not signed in',
         live ? 'info' : cli.authenticated ? 'ok' : 'warn',
         help && copy(help),
-        aNot && callout(aNot.tone, { part: 'auth-notice' }, [span(aNot.text), aNot.extra && span(aNot.extra)]),
+        aNot && callout(aNot.tone, { part: 'auth-notice' }, [
+          span(aNot.text),
+          aNot.extra && span(aNot.extra),
+          aNot.output?.length ? h('pre', P + 'out', aNot.output.join('\n'), { part: 'auth-output' }) : null,
+        ]),
         bodyEl,
-        recDev && !live && h('p', P + 'hint', 'Remote/headless host \u2014 Device code recommended.', { part: 'device-auth-hint' }),
+        cli.requires_terminal && !live && h('p', P + 'hint', 'Requires an interactive terminal \u2014 run the command below in your terminal, then click Verify CLI.', { part: 'terminal-auth-hint' }),
+        recDev && !live && h('p', P + 'hint', isNoBrowserCmd ? 'Remote/headless host \u2014 No-browser sign-in recommended.' : 'Remote/headless host \u2014 Device code recommended.', { part: 'device-auth-hint' }),
         cli.login_cmd?.length ? cmdRow(cli.login_cmd.join(' '), 'CLI sign-in command') : null,
-        cli.device_login_cmd?.length ? cmdRow(cli.device_login_cmd.join(' '), 'device-code command') : null,
+        cli.device_login_cmd?.length ? cmdRow(cli.device_login_cmd.join(' '), isNoBrowserCmd ? 'no-browser sign-in command' : 'device-code command') : null,
         presets.length > 0 && h('div', `${P}col ${P}g1`, undefined, { part: 'preset-cli-list' }, ...presets.map((pr) => pdiv(
           'preset', { presetBinary: pr.binary },
           div(P + 'tr', h('span', P + 'step-title', pr.name), h('span', `${P}key ${P}key-muted`, pr.binary), badge(pr.installed ? 'CLI installed' : 'Not installed', pr.installed ? 'ok' : 'neutral')),

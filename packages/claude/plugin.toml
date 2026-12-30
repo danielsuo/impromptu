@@ -24,7 +24,7 @@ description = "Native Claude Code peer agent runtime ([contracts] agent_runtime 
 
 [setup]
 docs_url = "https://code.claude.com/docs/en/setup"
-last_verified = "2026-12-25"
+last_verified = "2026-12-30"
 update_instructions = "CLI login and API key coexist independently. To switch CLI accounts, run `claude auth logout` then `claude auth login` (your stored API key stays intact). To rotate ANTHROPIC_API_KEY, create a new key in the Claude Console, save it here (or run `imp secret set ANTHROPIC_API_KEY --pkg claude`) to overwrite atomically without restarting, then revoke the old key. Choose which track runs via `credential_mode` (`auto`, `cli_login`, or `api_key`); disabling this plugin keeps stored keys intact."
 
 [[setup.steps]]
@@ -55,7 +55,7 @@ kind = "secret"
 secret_key = "ANTHROPIC_API_KEY"
 optional = true
 title = "Add an Anthropic API key (metered API, optional or both)"
-body = "Create a key in the Claude Console and save it here (or run `imp secret set ANTHROPIC_API_KEY --pkg claude`), or approve an explicit OneWay share grant with `acp`/`models`. In `credential_mode = \"auto\"`, a stored key wins, while an active CLI login beats an ambient shell env key. Set `credential_mode = \"api_key\"` to require the key with no CLI-login fallback. Keys are never written to config.toml."
+body = "Create a key in the Claude Console and save it here (or run `imp secret set ANTHROPIC_API_KEY --pkg claude`), or approve an explicit share grant with `acp`/`models`. In `credential_mode = \"auto\"`, a stored key wins, while an active CLI login beats an ambient shell env key. Set `credential_mode = \"api_key\"` to require the key with no CLI-login fallback. Keys are never written to config.toml."
 url = "https://platform.claude.com/keys/api-keys"
 url_label = "Open Claude Console API Keys"
 
@@ -115,7 +115,7 @@ help_url = "https://platform.claude.com/keys/api-keys"
 find_instructions = "Sign in to the Claude Console, open API Keys, choose a workspace, click Create Key, give it a name, and copy the key immediately (it is shown once)."
 update_instructions = "Create a replacement key in the Claude Console, save it via the Update key action or `imp secret set ANTHROPIC_API_KEY --pkg claude` (overwrites atomically with no restart; stored keys override ambient env vars), then disable or delete the old key. Run `imp secret delete ANTHROPIC_API_KEY --pkg claude` to remove the stored key."
 validate = { kind = "http_get", url = "https://api.anthropic.com/v1/models?limit=1", header = "x-api-key", extra_headers = { anthropic-version = "2023-06-01" } }
-description = "Optional when signed in via `claude auth login`; required for `credential_mode = \"api_key\"` and metered Anthropic API billing (scrubbed in `cli_login` mode). Shareable with `acp` and `models` via an explicit OneWay grant."
+description = "Optional when signed in via `claude auth login`; required for `credential_mode = \"api_key\"` and metered Anthropic API billing (scrubbed in `cli_login` mode). Shareable with `acp` and `models` via an explicit share grant."
 shared_with = ["acp", "models"]
 
 [config_schema]

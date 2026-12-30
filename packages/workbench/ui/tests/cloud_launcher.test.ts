@@ -1208,6 +1208,18 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
       assert.equal(res.text.includes('FRAG99'), false);
     }
     assert.equal(provMod.validateAuthCallbackInput('ABCD-1234-EFGH', { callback_mode: 'oob_code' })?.ok, true);
+    assert.equal(
+      provMod.validateAuthCallbackInput('https://auth.example.com/callback?code=4%2F0AbCdEfGhIj&state=ST1', { callback_mode: 'oob_code' })?.ok,
+      true,
+    );
+    assert.equal(
+      provMod.validateAuthCallbackInput('https://auth.example.com/callback?error=access_denied', { callback_mode: 'oob_code' })?.ok,
+      false,
+    );
+    assert.equal(
+      provMod.validateAuthCallbackInput('http://auth.example.com/callback?code=ABCD-1234-EFGH', { callback_mode: 'oob_code' })?.ok,
+      false,
+    );
     assert.equal(provMod.validateAuthCallbackInput('short', { callback_mode: 'oob_code' })?.ok, false);
     assert.equal(provMod.validateAuthCallbackInput('bad code\nline', { callback_mode: 'oob_code' })?.ok, false);
 
@@ -1276,7 +1288,7 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
           if (url.endsWith('/api/v1/commit')) {
             committedRaw = bodyStr;
             const ops = body['ops'] as Array<{ PutNode?: { id: string; body: Record<string, unknown> } }>;
-            lastCmdId = ops[ops.length - 1]!.PutNode!.id;
+            lastCmdId = ops.find((o) => o.PutNode)!.PutNode!.id;
             return new Response(JSON.stringify({ ok: true, head_seq: 2 }), { status: 200, headers: { 'content-type': 'application/json' } });
           }
           throw new Error(`unexpected ${url}`);
@@ -1417,13 +1429,10 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
       await flush(20);
       byAction(sec, 'toggle-provider-guide')?.click();
       await flush(10);
-      // Confirm gate created by provider_onboarding askConfirm().
+      // Sign-in is reversible (two-way): starts directly without a one-way confirm gate.
       byAction(sec, 'cli-sign-in')!.click();
-      await flush(10);
-      const cg = findAll(fdoc.body, (n) => n.localName === 'imp-confirm-gate')[0]!;
-      assert.ok(cg);
-      cg.resolveDecision(true);
       await flush(20);
+      assert.equal(findAll(fdoc.body, (n) => n.localName === 'imp-confirm-gate').length, 0);
 
       const cbInp = byPart(sec, 'auth-callback-input')!;
       assert.ok(cbInp, 'Path C callback input must render');

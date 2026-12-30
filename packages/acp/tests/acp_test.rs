@@ -1061,7 +1061,7 @@ async fn manifest_contracts_setup_and_config_boundaries() {
         assert!(entry.config_key.is_some());
         assert!(!entry.version_args.is_empty());
     }
-    assert_eq!(setup.last_verified.as_deref(), Some("2026-12-25"));
+    assert_eq!(setup.last_verified.as_deref(), Some("2026-12-30"));
     assert_eq!(setup.secrets.len(), 4);
     for sec in &setup.secrets {
         assert!(
@@ -4153,10 +4153,26 @@ exit 2
         &format!("#!/bin/sh\ntouch '{}'\nexit 99\n", gemini_called.display()),
     );
     let opencode_called = logs.join("opencode_called");
+    let opencode_v2_flag = logs.join("opencode_v2_authed");
     let opencode_bin = bin_dir.join("opencode");
     write_script(
         &opencode_bin,
-        &format!("#!/bin/sh\ntouch '{}'\nexit 99\n", opencode_called.display()),
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "auth" ] && [ "$2" = "list" ] && [ "$3" = "--format" ] && [ "$4" = "json" ]; then
+  if [ -f '{flag}' ]; then
+    echo '[{{"id":"anthropic","connections":[{{"type":"credential","status":{{"status":"connected"}}}}]}}]'
+  else
+    echo '[{{"id":"openai","connections":[{{"type":"environment"}},{{"type":"credential","status":{{"status":"needs_auth"}}}}]}}]'
+  fi
+  exit 0
+fi
+exit 99
+"#,
+            log = opencode_called.display(),
+            flag = opencode_v2_flag.display(),
+        ),
     );
 
     let make_env = || {
@@ -4215,7 +4231,7 @@ exit 2
     assert_eq!(rep0["api_key_present"], json!(false));
     assert_eq!(rep0["mode"], json!("none"));
     for (id, cmd) in [
-        ("agy", json!(["agy", "acp", "--login"])),
+        ("agy", json!(["agy", "login"])),
         ("gemini", json!(["gemini"])),
         ("opencode", json!(["opencode", "auth", "login"])),
         ("muse", json!(["muse", "login"])),
@@ -4227,7 +4243,17 @@ exit 2
         assert_eq!(p["mode"], json!("none"), "{id}: {p}");
     }
     assert!(!gemini_called.exists(), "gemini probe must not spawn CLI");
-    assert!(!opencode_called.exists(), "opencode probe must not spawn CLI");
+    assert_eq!(
+        fs::read_to_string(&opencode_called).unwrap_or_default().trim(),
+        "auth list --format json",
+        "opencode fallback probe may only invoke read-only `auth list --format json`"
+    );
+    // OpenCode v2 SQLite-backed credential reported via `auth list --format json` (empty auth.json).
+    fs::write(&opencode_v2_flag, b"1").unwrap();
+    let rep_oc_v2 = serde_json::to_value(rt_none.setup_report(&setup, &rt_none.search_dirs())).unwrap();
+    assert_eq!(preset_entry(&rep_oc_v2, "opencode")["cli_authenticated"], json!(true));
+    fs::remove_file(&opencode_v2_flag).unwrap();
+    fs::remove_file(&opencode_called).unwrap();
 
     // 2. Populate valid CLI auth for all 4 presets + mix ambient env & stored API keys.
     fs::write(
@@ -4258,6 +4284,10 @@ exit 2
     assert_eq!(rep1["state"], json!("ready"));
     assert_eq!(rep1["cli_authenticated"], json!(true));
     assert_eq!(rep1["api_key_present"], json!(true));
+    assert!(
+        !opencode_called.exists(),
+        "opencode probe must skip CLI when legacy auth.json is populated"
+    );
 
     // gemini & agy have ambient env GEMINI_API_KEY + active CLI login -> auto prefers cli_login!
     for id in ["gemini", "agy"] {

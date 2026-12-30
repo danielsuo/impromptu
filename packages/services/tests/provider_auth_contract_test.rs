@@ -24,13 +24,15 @@ mod spec_support;
 use impromptu_core::plugin::{validate_manifest_setup, PluginSpec};
 use impromptu_core::state::epoch_now_ms;
 use impromptu_services::plugin_setup::{
-    api_setup_auth_action, api_setup_auth_callback, audit_provider_onboarding,
-    evaluate_onboarding_freshness, validate_setup_onboarding, HostRecipeExecutor, HostSetupProbe,
-    HttpSetupAuthBody, HttpSetupAuthCallbackBody, OnboardingFreshnessStatus, SetupApiEnv,
-    SetupAuthAction, SetupAuthCallbackMode, SetupAuthCallbackOptions, SetupAuthExecOptions,
-    SetupAuthManager, SetupAuthSessionState, SetupAuthSessionView, SetupProbe,
+    api_list_plugins_setup, api_setup_auth_action, api_setup_auth_callback,
+    append_builtin_setup_entries, audit_provider_onboarding, evaluate_onboarding_freshness,
+    validate_setup_onboarding, AuthProbeOutcome, BinaryProbeOutcome, HostRecipeExecutor,
+    HostSetupProbe, HttpSetupAuthBody, HttpSetupAuthCallbackBody, OnboardingFreshnessStatus,
+    SetupApiEnv, SetupApiError, SetupAuthAction, SetupAuthCallbackMode, SetupAuthCallbackOptions,
+    SetupAuthExecOptions, SetupAuthManager, SetupAuthSessionState, SetupAuthSessionView,
+    SetupProbe,
 };
-use impromptu_services::secrets::{OneWayGate, SecretStore};
+use impromptu_services::secrets::SecretStore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -331,12 +333,24 @@ fn t_cloud_16_manifest_metadata_lock_parity_and_freshness() {
     assert_eq!(codex_auth.provider_home_env.as_deref(), Some("CODEX_HOME"));
 
     let acp_presets = &specs["acp"].setup.as_ref().unwrap().auth.as_ref().unwrap().presets;
-    assert!(acp_presets["agy"].loopback_callback && !acp_presets["agy"].oob_code_stdin);
+    assert!(acp_presets["agy"].loopback_callback && acp_presets["agy"].oob_code_stdin);
+    assert_eq!(acp_presets["agy"].login_cmd, vec!["agy", "login"]);
+    assert_eq!(
+        acp_presets["agy"].device_login_cmd,
+        vec!["agy", "login", "--no-browser"]
+    );
     assert!(acp_presets["gemini"].loopback_callback && acp_presets["gemini"].oob_code_stdin);
     assert!(acp_presets["opencode"].loopback_callback && acp_presets["opencode"].oob_code_stdin);
-    for pid in ["agy", "gemini", "opencode"] {
+    assert!(acp_presets["opencode"].device_login_cmd.is_empty());
+    assert!(acp_presets["muse"].loopback_callback && acp_presets["muse"].oob_code_stdin);
+    for (pid, want_env) in [
+        ("agy", "XDG_CONFIG_HOME"),
+        ("gemini", "XDG_CONFIG_HOME"),
+        ("opencode", "XDG_DATA_HOME"),
+        ("muse", "XDG_CONFIG_HOME"),
+    ] {
         assert_eq!(acp_presets[pid].provider_home.as_deref(), Some(pid));
-        assert_eq!(acp_presets[pid].provider_home_env.as_deref(), Some("XDG_CONFIG_HOME"));
+        assert_eq!(acp_presets[pid].provider_home_env.as_deref(), Some(want_env));
     }
 
     let lock: Value = serde_json::from_str(
@@ -846,13 +860,9 @@ async fn t_cloud_16_replay_all_provider_auth_golden_fixtures() {
                         .trim()
                         .parse()
                         .expect("pid");
-                    mgr.cancel_session(
-                        &fixture.plugin,
-                        Some(&sid),
-                        &OneWayGate::confirmed(Some("human:owner".into())),
-                    )
-                    .await
-                    .expect("cancel");
+                    mgr.cancel_session(&fixture.plugin, Some(&sid))
+                        .await
+                        .expect("cancel");
                     let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                     while pid_is_alive(pid) && tokio::time::Instant::now() < reap_deadline {
                         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -877,6 +887,17 @@ async fn t_cloud_16_replay_all_provider_auth_golden_fixtures() {
                             case.id,
                             done.output_lines
                         );
+                        let msg = done.message.as_deref().unwrap_or_default();
+                        assert!(
+                            msg.contains(want),
+                            "[{}] failure message must surface stderr `{want}`, got `{msg}`",
+                            case.id
+                        );
+                        assert!(
+                            done.guidance.as_deref().is_some_and(|g| !g.trim().is_empty()),
+                            "[{}] failure must include actionable guidance",
+                            case.id
+                        );
                     }
                     assert_scrubbed(&done, &scrub_refs, &case.id);
                 }
@@ -898,5 +919,447 @@ async fn t_cloud_16_replay_all_provider_auth_golden_fixtures() {
         .map(String::from)
         .collect();
     assert_eq!(seen_providers, want_providers);
-    assert_eq!(total_cases, 16, "expected all 16 golden fixture cases to run");
+    assert_eq!(total_cases, 17, "expected all 17 golden fixture cases to run");
+}
+
+struct StubReadyUnauthedProbe;
+
+impl SetupProbe for StubReadyUnauthedProbe {
+    fn has_binary(&self, _: &str) -> bool {
+        true
+    }
+    fn probe_binary(
+        &self,
+        decl: &impromptu_core::plugin::SetupBinaryDecl,
+        _: Option<&str>,
+    ) -> BinaryProbeOutcome {
+        let bin = decl.binary.as_deref().unwrap_or(&decl.name);
+        let ver = decl.min_version.as_deref().unwrap_or("1.0.0");
+        BinaryProbeOutcome::Found {
+            path: format!("/usr/local/bin/{bin}"),
+            version_output: format!("{bin} {ver}"),
+        }
+    }
+    fn probe_auth(
+        &self,
+        _: &str,
+        _: &impromptu_core::plugin::SetupAuthDecl,
+    ) -> AuthProbeOutcome {
+        AuthProbeOutcome::Unauthenticated { detail: None }
+    }
+}
+
+fn load_all_seven_provider_entries(root: &Path) -> Vec<(PluginSpec, bool)> {
+    let mut entries: Vec<(PluginSpec, bool)> = ["claude", "codex", "gemini", "acp"]
+        .into_iter()
+        .map(|name| (load_real_spec(root, name), true))
+        .collect();
+    append_builtin_setup_entries(&mut entries, &[], None, None, &BTreeSet::new());
+    entries
+}
+
+#[test]
+fn all_seven_providers_setup_list_json_is_two_way_with_exact_auth_commands() {
+    let root = repo_root();
+    let tmp = make_tempdir("imp-7620-setup-list-");
+    let entries = load_all_seven_provider_entries(&root);
+    let secrets = SecretStore::vault_only(tmp.path().join("secrets")).with_env_fallback(false);
+    let probe = StubReadyUnauthedProbe;
+    let exec = HostRecipeExecutor;
+    let env = SetupApiEnv {
+        is_untrusted: false,
+        plugins: &entries,
+        secret_store: &secrets,
+        probe: &probe,
+        executor: &exec,
+        store: None,
+    };
+    let overview = api_list_plugins_setup(&env).expect("setup.list");
+    let val = serde_json::to_value(&overview).expect("serialize setup.list");
+    let by_id: BTreeMap<String, &Value> = val["plugins"]
+        .as_array()
+        .expect("plugins array")
+        .iter()
+        .map(|p| (p["plugin"].as_str().expect("plugin id").to_string(), p))
+        .collect();
+
+    type ExpectedAuth = (&'static [&'static str], &'static [&'static str], &'static [&'static str], bool);
+    let expected: [(&str, Option<ExpectedAuth>); 7] = [
+        ("claude", Some((&["claude", "auth", "login"], &[], &["claude", "auth", "logout"], false))),
+        ("codex", Some((&["codex", "login"], &["codex", "login", "--device-auth"], &["codex", "logout"], false))),
+        ("gemini", None),
+        ("agy", Some((&["agy", "login"], &["agy", "login", "--no-browser"], &["agy", "logout"], false))),
+        ("opencode", Some((&["opencode", "auth", "login"], &[], &[], true))),
+        ("muse", Some((&["muse", "login"], &[], &["muse", "logout"], false))),
+        ("acp", Some((&[], &[], &[], false))),
+    ];
+    let as_vec = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    };
+    for (id, want_auth) in expected {
+        let rep = by_id.get(id).unwrap_or_else(|| panic!("missing provider {id}"));
+        match want_auth {
+            None => {
+                assert!(rep.get("auth").is_none_or(Value::is_null), "{id} must be API-only");
+                assert_eq!(rep["cli_access"]["declared"], json!(false), "{id}");
+            }
+            Some((login, dev, logout, req_term)) => {
+                assert_eq!(rep["auth"]["door"], json!("two_way"), "{id} auth.door");
+                assert_eq!(rep["cli_access"]["door"], json!("two_way"), "{id} cli_access.door");
+                assert_eq!(as_vec(&rep["auth"]["login_cmd"]), login, "{id} login_cmd");
+                assert_eq!(as_vec(&rep["auth"]["device_login_cmd"]), dev, "{id} device_login_cmd");
+                assert_eq!(as_vec(&rep["auth"]["logout_cmd"]), logout, "{id} logout_cmd");
+                assert_eq!(
+                    rep["cli_access"]["requires_terminal"].as_bool().unwrap_or(false),
+                    req_term,
+                    "{id} requires_terminal"
+                );
+            }
+        }
+        // Zero one-way / irreversible tags or copy across auth, steps, secrets, and summaries.
+        for field in [
+            "auth",
+            "cli_access",
+            "api_access",
+            "steps",
+            "secrets",
+            "summary",
+            "next_action",
+            "update_instructions",
+        ] {
+            if let Some(fv) = rep.get(field) {
+                let lower = fv.to_string().to_ascii_lowercase();
+                for bad in ["one-way", "one_way", "oneway", "one way", "irreversible", "acp --login"] {
+                    assert!(
+                        !lower.contains(bad),
+                        "provider `{id}` field `{field}` contains forbidden `{bad}`: {fv}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn derived_agy_muse_opencode_and_gemini_acp_stub_cli_flows() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = repo_root();
+    let tmp = make_tempdir("imp-7620-stubs-");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let write_stub = |name: &str, body: &str| -> PathBuf {
+        let p = bin_dir.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let agy_log = tmp.path().join("agy.log");
+    let agy_flag = tmp.path().join("agy.authed");
+    let agy_code = tmp.path().join("agy.code");
+    let agy_bin = write_stub(
+        "agy",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then echo "agy version 1.2.0"; exit 0; fi
+printf 'ARGS=%s|BR=%s|NB=%s|KEY=%s\n' "$*" "${{BROWSER-}}" "${{NO_BROWSER-}}" "${{GEMINI_API_KEY-<UNSET>}}" >> '{log}'
+if [ "${{1:-}}" = "login" ] && [ "${{2:-}}" = "--status" ]; then
+  if [ -f '{flag}' ]; then echo "Signed in as user@example.com (Google OAuth)."; exit 0; fi
+  echo "not signed in"; exit 1
+fi
+if [ "${{1:-}}" = "login" ] && [ "${{2:-}}" = "--no-browser" ]; then
+  echo "https://auth.example.com/o/oauth2/v2/auth?client_id=agy&state=AGY_HOSTED_STATE_99"
+  printf 'Paste authorization code or callback URL: '
+  IFS= read -r code
+  printf '%s' "$code" > '{code}'
+  touch '{flag}'
+  echo "Signed in."
+  exit 0
+fi
+if [ "${{1:-}}" = "logout" ]; then rm -f '{flag}'; echo "Signed out."; exit 0; fi
+echo "Error: unexpected args: $*" >&2
+exit 1
+"#,
+            log = agy_log.display(),
+            flag = agy_flag.display(),
+            code = agy_code.display(),
+        ),
+    );
+
+    let muse_log = tmp.path().join("muse.log");
+    let muse_flag = tmp.path().join("muse.authed");
+    let muse_fail = tmp.path().join("muse.fail");
+    let muse_bin = write_stub(
+        "muse",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then echo "muse 0.4.0"; exit 0; fi
+printf 'ARGS=%s|NB=%s\n' "$*" "${{NO_BROWSER-}}" >> '{log}'
+if [ "${{1:-}}" = "auth" ] && [ "${{2:-}}" = "status" ]; then
+  if [ -f '{flag}' ]; then echo '{{"loggedIn":true}}'; exit 0; fi
+  echo '{{"loggedIn":false}}'; exit 1
+fi
+if [ "${{1:-}}" = "login" ]; then
+  if [ -f '{fail}' ]; then echo "Error: OAuth consent cancelled by user" >&2; exit 1; fi
+  echo "https://auth.example.com/muse/oauth?state=MUSE_STATE_1"
+  IFS= read -r code
+  [ "$code" = "MUSE_CODE_123456" ]
+  touch '{flag}'
+  exit 0
+fi
+if [ "${{1:-}}" = "logout" ]; then rm -f '{flag}'; exit 0; fi
+echo "Error: unknown command \"$1\"" >&2
+exit 1
+"#,
+            log = muse_log.display(),
+            flag = muse_flag.display(),
+            fail = muse_fail.display(),
+        ),
+    );
+
+    let oc_bin = write_stub(
+        "opencode",
+        r#"#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "opencode 2.0.0"; exit 0; fi
+echo "Error: opencode auth login requires an interactive terminal (not a TTY)" >&2
+exit 1
+"#,
+    );
+
+    let mut entries = load_all_seven_provider_entries(&root);
+    for (spec, _) in &mut entries {
+        match spec.name.as_str() {
+            "agy" => spec.config = json!({ "binary_path": agy_bin.to_string_lossy() }),
+            "muse" => spec.config = json!({ "binary_path": muse_bin.to_string_lossy() }),
+            "opencode" => spec.config = json!({ "binary_path": oc_bin.to_string_lossy() }),
+            _ => {}
+        }
+    }
+    let secrets = SecretStore::vault_only(tmp.path().join("secrets")).with_env_fallback(false);
+    let probe: Arc<dyn SetupProbe> = Arc::new(HostSetupProbe::default());
+    let exec = HostRecipeExecutor;
+    let env = SetupApiEnv {
+        is_untrusted: false,
+        plugins: &entries,
+        secret_store: &secrets,
+        probe: probe.as_ref(),
+        executor: &exec,
+        store: None,
+    };
+    let mgr = SetupAuthManager::default();
+
+    // 1. Derived `agy` headless login with `confirmed: false` (TwoWay) -> `agy login --no-browser`,
+    //    accepts full hosted https:// callback URL, writes extracted code to stdin, verifies via
+    //    `agy login --status`, then signs out via `agy logout`.
+    let start = api_setup_auth_action(
+        &env,
+        Arc::clone(&probe),
+        &mgr,
+        "agy",
+        HttpSetupAuthBody {
+            action: SetupAuthAction::Login,
+            confirmed: false,
+            session_id: None,
+            headless: Some(true),
+            preset: None,
+        },
+        &SetupAuthExecOptions { headless_or_remote: true, on_complete: None },
+    )
+    .await
+    .expect("agy start");
+    let sid = start.session.unwrap().session_id;
+    let awaiting = wait_for_session(
+        &mgr,
+        "agy",
+        |v| v.state == SetupAuthSessionState::AwaitingCode,
+        Duration::from_secs(5),
+        "agy awaiting_code",
+    )
+    .await;
+    assert_eq!(
+        awaiting.challenge.as_ref().unwrap().callback_mode,
+        Some(SetupAuthCallbackMode::OobCode)
+    );
+    let cb = api_setup_auth_callback(
+        &env,
+        Arc::clone(&probe),
+        &mgr,
+        "agy",
+        HttpSetupAuthCallbackBody {
+            session_id: sid,
+            callback_url: None,
+            authorization_code: Some(Zeroizing::new(
+                "https://auth.example.com/callback?code=4%2F0AGY_HOSTED_CODE_77&state=AGY_HOSTED_STATE_99".into(),
+            )),
+            confirmed: true,
+        },
+        &SetupAuthCallbackOptions::default(),
+    )
+    .await
+    .expect("agy callback");
+    assert!(cb.ok, "agy callback failed: {cb:?}");
+    assert_eq!(fs::read_to_string(&agy_code).unwrap(), "4/0AGY_HOSTED_CODE_77");
+    let agy_done = wait_for_session(&mgr, "agy", |v| !v.state.is_active(), Duration::from_secs(5), "agy done").await;
+    assert_eq!(agy_done.state, SetupAuthSessionState::Completed);
+    assert!(cb.setup.as_ref().and_then(|s| s.auth.as_ref()).is_some_and(|a| a.authenticated));
+
+    let out = api_setup_auth_action(
+        &env,
+        Arc::clone(&probe),
+        &mgr,
+        "agy",
+        HttpSetupAuthBody {
+            action: SetupAuthAction::Logout,
+            confirmed: false,
+            session_id: None,
+            headless: Some(false),
+            preset: None,
+        },
+        &SetupAuthExecOptions::default(),
+    )
+    .await
+    .expect("agy logout");
+    assert!(out.ok);
+    let agy_log_txt = fs::read_to_string(&agy_log).unwrap();
+    assert!(
+        agy_log_txt.contains("ARGS=login --no-browser|BR=/bin/false|NB=true|KEY=<UNSET>"),
+        "{agy_log_txt}"
+    );
+    assert!(agy_log_txt.contains("ARGS=logout|"), "{agy_log_txt}");
+
+    // 2. Derived `muse` login (OOB stdin) + logout + exit-1 stderr surfacing.
+    let m_start = api_setup_auth_action(
+        &env,
+        Arc::clone(&probe),
+        &mgr,
+        "muse",
+        HttpSetupAuthBody {
+            action: SetupAuthAction::Login,
+            confirmed: false,
+            session_id: None,
+            headless: Some(true),
+            preset: None,
+        },
+        &SetupAuthExecOptions::default(),
+    )
+    .await
+    .expect("muse start");
+    let m_sid = m_start.session.unwrap().session_id;
+    wait_for_session(&mgr, "muse", |v| v.state == SetupAuthSessionState::AwaitingCode, Duration::from_secs(5), "muse code").await;
+    let m_cb = api_setup_auth_callback(
+        &env,
+        Arc::clone(&probe),
+        &mgr,
+        "muse",
+        HttpSetupAuthCallbackBody {
+            session_id: m_sid,
+            callback_url: None,
+            authorization_code: Some(Zeroizing::new("MUSE_CODE_123456".into())),
+            confirmed: true,
+        },
+        &SetupAuthCallbackOptions::default(),
+    )
+    .await
+    .expect("muse cb");
+    assert!(m_cb.ok, "muse callback failed: {m_cb:?}");
+    wait_for_session(&mgr, "muse", |v| !v.state.is_active(), Duration::from_secs(5), "muse done").await;
+    api_setup_auth_action(
+        &env,
+        Arc::clone(&probe),
+        &mgr,
+        "muse",
+        HttpSetupAuthBody {
+            action: SetupAuthAction::Logout,
+            confirmed: false,
+            session_id: None,
+            headless: Some(false),
+            preset: None,
+        },
+        &SetupAuthExecOptions::default(),
+    )
+    .await
+    .expect("muse logout");
+    wait_for_session(&mgr, "muse", |v| !v.state.is_active(), Duration::from_secs(5), "muse logout done").await;
+    fs::write(&muse_fail, b"1").unwrap();
+    api_setup_auth_action(
+        &env,
+        Arc::clone(&probe),
+        &mgr,
+        "muse",
+        HttpSetupAuthBody {
+            action: SetupAuthAction::Login,
+            confirmed: false,
+            session_id: None,
+            headless: Some(false),
+            preset: None,
+        },
+        &SetupAuthExecOptions::default(),
+    )
+    .await
+    .expect("muse fail start");
+    let m_failed = wait_for_session(&mgr, "muse", |v| !v.state.is_active(), Duration::from_secs(5), "muse failed").await;
+    assert_eq!(m_failed.state, SetupAuthSessionState::Failed);
+    assert!(
+        m_failed.message.as_deref().is_some_and(|m| m.contains("OAuth consent cancelled by user")),
+        "{m_failed:?}"
+    );
+    assert!(fs::read_to_string(&muse_log).unwrap().contains("ARGS=login|NB=true"));
+    assert!(fs::read_to_string(&muse_log).unwrap().contains("ARGS=logout|"));
+
+    // 3. Derived `opencode` exit-1 TTY failure surfaces interactive-terminal diagnostic & fix.
+    api_setup_auth_action(
+        &env,
+        Arc::clone(&probe),
+        &mgr,
+        "opencode",
+        HttpSetupAuthBody {
+            action: SetupAuthAction::Login,
+            confirmed: false,
+            session_id: None,
+            headless: Some(true),
+            preset: None,
+        },
+        &SetupAuthExecOptions::default(),
+    )
+    .await
+    .expect("opencode start");
+    let oc_failed = wait_for_session(&mgr, "opencode", |v| !v.state.is_active(), Duration::from_secs(5), "oc failed").await;
+    assert_eq!(oc_failed.state, SetupAuthSessionState::Failed);
+    assert!(
+        oc_failed.message.as_deref().is_some_and(|m| m.contains("requires an interactive terminal")),
+        "{oc_failed:?}"
+    );
+    assert!(
+        oc_failed.guidance.as_deref().is_some_and(|g| g.contains("interactive terminal") && g.contains("Verify CLI")),
+        "{oc_failed:?}"
+    );
+
+    // 4. `gemini` (API-only) and generic `acp` (no preset) return Unsupported with clear guidance.
+    for (id, want) in [("gemini", "GEMINI_API_KEY"), ("acp", "custom ACP CLI")] {
+        let err = api_setup_auth_action(
+            &env,
+            Arc::clone(&probe),
+            &mgr,
+            id,
+            HttpSetupAuthBody {
+                action: SetupAuthAction::Login,
+                confirmed: false,
+                session_id: None,
+                headless: Some(false),
+                preset: None,
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect_err(id);
+        assert!(matches!(err, SetupApiError::Unsupported { .. }), "{id}: {err:?}");
+        let g = err.guidance().unwrap_or_default();
+        assert!(g.contains(want) && !g.contains("acp --login"), "{id}: {g}");
+    }
 }

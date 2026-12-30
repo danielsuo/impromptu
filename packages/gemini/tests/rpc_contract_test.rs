@@ -356,7 +356,7 @@ fn gemini_setup_manifest_is_api_only_with_explicit_shared_with() {
     .expect("parse gemini plugin.toml");
     assert!(!enabled, "gemini must remain default-OFF");
     let setup = manifest.setup.as_ref().expect("gemini [setup]");
-    assert_eq!(setup.last_verified.as_deref(), Some("2026-12-25"));
+    assert_eq!(setup.last_verified.as_deref(), Some("2026-12-30"));
     assert!(
         setup.auth.is_none(),
         "gemini is API-only and must not declare [setup.auth]"
@@ -372,8 +372,11 @@ fn gemini_setup_manifest_is_api_only_with_explicit_shared_with() {
     assert_eq!(sec.shared_with, vec!["acp", "models"]);
     let desc = sec.description.as_deref().unwrap_or("");
     assert!(
-        desc.contains("API-only") && desc.contains("acp") && desc.contains("OneWay"),
-        "expected API-only + explicit OneWay acp sharing guidance in description, got: {desc}"
+        desc.contains("API-only")
+            && desc.contains("acp")
+            && desc.contains("explicit share grant")
+            && !desc.contains("OneWay"),
+        "expected API-only + explicit share grant acp guidance (no OneWay) in description, got: {desc}"
     );
     let detect_body = setup
         .steps

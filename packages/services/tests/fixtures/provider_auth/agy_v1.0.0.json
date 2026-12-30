@@ -14,8 +14,8 @@
       "id": "agy_loopback_stderr_ansi",
       "mode": "loopback",
       "action": "login",
-      "headless": true,
-      "expected_args": ["acp", "--login"],
+      "headless": false,
+      "expected_args": ["login"],
       "redirect_host": "localhost",
       "redirect_path": "/oauth2callback",
       "state": "AGY_STATE_FIXTURE_0123456789AB",
@@ -29,17 +29,33 @@
       "must_scrub": ["FIXTURE_SCRUB_AGY_TOK", "AGY_STATE_FIXTURE_0123456789AB"]
     },
     {
+      "id": "agy_no_browser_oob_stdin",
+      "mode": "oob",
+      "action": "login",
+      "headless": true,
+      "expected_args": ["login", "--no-browser"],
+      "stdout_lines": [
+        "Open this URL in your browser to sign in:",
+        "https://auth.example.com/o/oauth2/v2/auth?client_id=fixture-agy&response_type=code&redirect_uri=https%3A%2F%2Fauth.example.com%2Fcallback&state=AGY_OOB_STATE_0123456789",
+        "Paste the authorization code (or full callback URL):"
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://auth.example.com/o/oauth2/v2/auth?client_id=fixture-agy&response_type=code&redirect_uri=https%3A%2F%2Fauth.example.com%2Fcallback&state=AGY_OOB_STATE_0123456789",
+      "oob_code": "AGY_OOB_FIXTURE_CODE_42",
+      "must_scrub": ["AGY_OOB_FIXTURE_CODE_42"]
+    },
+    {
       "id": "agy_error_banner",
       "mode": "error",
       "action": "login",
       "headless": true,
-      "expected_args": ["acp", "--login"],
-      "exit_code": 2,
+      "expected_args": ["login", "--no-browser"],
+      "exit_code": 1,
       "stdout_lines": [],
       "stderr_lines": [
-        "Error: unknown flag: --login"
+        "Error: unknown flag: --no-browser"
       ],
-      "expected_output_contains": "unknown flag: --login",
+      "expected_output_contains": "unknown flag: --no-browser",
       "must_scrub": []
     }
   ]

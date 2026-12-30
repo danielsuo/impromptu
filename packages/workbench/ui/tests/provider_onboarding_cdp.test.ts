@@ -1067,10 +1067,17 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
       assert.deepEqual(st, { gates: 0, inert: [], locks: [], bodyPe: '', hostPe: '', bodyOv: '', docOv: '' }, `${label}: stuck overlay state`);
     };
 
-    const confirmGateTrusted = async (expectedTitlePart: string): Promise<void> => {
+    const confirmGateTrusted = async (expectedTitlePart: string, expectedRev: 'two-way' | 'one-way' = 'one-way'): Promise<void> => {
       await waitExpr(`document.querySelector('imp-confirm-gate[open]')`, `confirm gate (${expectedTitlePart})`);
-      const title = await cdp.evalJs<string>(`document.querySelector('imp-confirm-gate[open]').title`);
-      assert.ok(title.includes(expectedTitlePart), `expected gate title containing "${expectedTitlePart}", got "${title}"`);
+      const meta = await cdp.evalJs<{ title: string; rev: string; text: string }>(`(() => {
+        const g = document.querySelector('imp-confirm-gate[open]');
+        return { title: g.title, rev: g.reversibility, text: g.textContent || '' };
+      })()`);
+      assert.ok(meta.title.includes(expectedTitlePart), `expected gate title containing "${expectedTitlePart}", got "${meta.title}"`);
+      assert.equal(meta.rev, expectedRev, `expected reversibility "${expectedRev}" for "${meta.title}", got "${meta.rev}"`);
+      if (expectedRev === 'two-way') {
+        assert.equal(/one[-_ ]?way|cannot undo|irreversible/i.test(meta.text), false, `unexpected one-way copy in "${meta.text}"`);
+      }
       await trustedClick('imp-confirm-gate[open] [data-part="confirm"]');
       await waitExpr(`!document.querySelector('imp-confirm-gate[open]')`, `confirm gate closed (${expectedTitlePart})`);
       await assertNoStuckOverlay(`after confirm ${expectedTitlePart}`);
@@ -1582,20 +1589,15 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
       { bin: 'muse', cmd: 'muse login', badge: 'Not installed' },
     ]);
 
-    // 2. Sign in <imp-confirm-gate>: synthetic click rejected, Cancel aborts & restores focus,
-    //    trusted confirm rejects non-HTTPS challenge URL, Escape cancels & wipes challenge.
+    // 2. Sign in is reversible (two-way): zero one-way confirm gate or badge in DOM,
+    //    rejects non-HTTPS challenge URL, Escape cancels & wipes challenge.
+    assert.equal(
+      await cdp.evalJs<boolean>(`/one[-_ ]?way|irreversible/i.test([...document.querySelectorAll('article[data-provider]')].map((e) => e.textContent || '').join(' '))`),
+      false,
+      'provider cards must carry zero one-way/irreversible tags',
+    );
     await trustedClick('article[data-provider="codex"] [data-action="cli-sign-in"]');
-    await waitExpr(`document.querySelector('imp-confirm-gate[open]')`, 'sign-in confirm gate');
-    await cdp.evalJs(`document.querySelector('imp-confirm-gate[open] [data-part="confirm"]').click()`);
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(await cdp.evalJs<number>('window.__dt.authPosts.length'), 0, 'untrusted confirm click must be rejected');
-    await trustedClick('imp-confirm-gate[open] [data-part="cancel"]');
-    await waitExpr(`!document.querySelector('imp-confirm-gate[open]')`, 'sign-in gate cancelled');
-    await assertNoStuckOverlay('after sign-in cancel');
-    assert.equal(await cdp.evalJs<number>('window.__dt.authPosts.length'), 0);
-
-    await trustedClick('article[data-provider="codex"] [data-action="cli-sign-in"]');
-    await confirmGateTrusted('Sign in to codex');
+    assert.equal(await cdp.evalJs<number>(`document.querySelectorAll('imp-confirm-gate[open]').length`), 0, 'sign-in must not open a confirm gate');
     await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="auth-challenge"]')`, 'insecure challenge shown');
     assert.equal(
       await cdp.evalJs<boolean>(`Boolean(document.querySelector('article[data-provider="codex"] [data-part="auth-challenge-link"]'))`),
@@ -1619,8 +1621,13 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
     //    preserveDom across refresh & active poll (no ?refresh=1), auto-refresh to CLI + API ready.
     await cdp.evalJs(`window.__dt.nextAuthMode = 'device';`);
     await trustedClick('article[data-provider="codex"] [data-action="cli-device-login"]');
-    await confirmGateTrusted('device-code');
+    assert.equal(await cdp.evalJs<number>(`document.querySelectorAll('imp-confirm-gate[open]').length`), 0, 'device-code sign-in must not open a confirm gate');
     await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="auth-user-code"]')?.textContent === 'WXYZ-9876'`, 'device code shown');
+    if (SHOT_DIR) {
+      await new Promise((r) => setTimeout(r, 120));
+      const sh = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(SHOT_DIR, 'after_signin_no_gate.png'), Buffer.from(String(sh['data']), 'base64'));
+    }
     const chAudit = await cdp.evalJs<Record<string, unknown>>(`(async () => {
       const c = document.querySelector('article[data-provider="codex"]');
       const a = c.querySelector('[data-part="auth-challenge-link"]');
@@ -1700,7 +1707,6 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
 
     await cdp.evalJs(`window.__dt.nextAuthMode = 'collapse';`);
     await trustedClick('article[data-provider="codex"] [data-action="cli-device-login"]');
-    await confirmGateTrusted('device-code');
     await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="auth-user-code"]')?.textContent === 'COLL-2222'`, 'collapse challenge shown');
     const sym = await cdp.evalJs<Record<string, unknown>>(`(() => {
       const c = () => document.querySelector('article[data-provider="codex"]');
@@ -1716,9 +1722,9 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
     assert.deepEqual(sym, { e1: 'true', e2: 'false', e3: 'true', goneClosed: true, goneReopen: true });
     await waitExpr(`window.__dt.cancelPosts.length === 2`, 'collapse cancelled remote auth session');
 
-    // 5. Share from <plugin> behind <imp-confirm-gate>.
+    // 5. Share from <plugin> behind reversible (two-way) <imp-confirm-gate>.
     await trustedClick('article[data-provider="acp"] [data-action="grant-secret"][data-secret-key="ANTHROPIC_API_KEY"]');
-    await confirmGateTrusted('Share ANTHROPIC_API_KEY from claude');
+    await confirmGateTrusted('Share ANTHROPIC_API_KEY from claude', 'two-way');
     await waitExpr(`document.querySelector('article[data-provider="acp"] [data-secret-key="ANTHROPIC_API_KEY"] [data-part="secret-status"]')?.textContent?.includes('Saved')`, 'shared key saved');
     assert.deepEqual(await cdp.evalJs('window.__dt.putCalls'), [
       { plugin: 'acp', body: { key: 'ANTHROPIC_API_KEY', grant_existing: true, confirmed: true } },
@@ -2032,20 +2038,30 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
     assert.ok(splitProv.headAlign === 'flex-start' || splitProv.headAlign === 'flow-start', `600px split pane aligns provider head start via @container (got ${splitProv.headAlign})`);
     assert.ok(splitProv.secOv <= 0, `600px split pane provider overflow: ${splitProv.secOv}`);
 
-    // 10. Sign out leaves stored API key intact; Delete key leaves CLI sign-in intact.
+    // 10. Sign out (two-way) leaves stored API key intact; Delete key (one-way) rejects synthetic
+    //     clicks, supports Cancel, and leaves CLI sign-in intact.
     await trustedClick('article[data-provider="codex"] [data-action="cli-sign-out"]');
-    await confirmGateTrusted('Sign out of codex');
+    await confirmGateTrusted('Sign out of codex', 'two-way');
     await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="cli-track-status"]')?.textContent === 'Not signed in'`, 'signed out of CLI');
     assert.equal(await cdp.evalJs<string>(`document.querySelector('article[data-provider="codex"] [data-part="api-track-status"]').textContent`), 'API key saved');
     assert.equal(await cdp.evalJs<number>('window.__dt.deleteCalls.length'), 0);
 
     await cdp.evalJs(`window.__dt.nextAuthMode = 'immediate_ok';`);
     await trustedClick('article[data-provider="codex"] [data-action="cli-sign-in"]');
-    await confirmGateTrusted('Sign in to codex');
     await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="provider-status"]')?.textContent === 'CLI + API ready'`, 're-signed in');
 
     await trustedClick('article[data-provider="codex"] [data-action="delete-secret"][data-secret-key="OPENAI_API_KEY"]');
-    await confirmGateTrusted('Delete OPENAI_API_KEY');
+    await waitExpr(`document.querySelector('imp-confirm-gate[open]')`, 'delete confirm gate');
+    await cdp.evalJs(`document.querySelector('imp-confirm-gate[open] [data-part="confirm"]').click()`);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(await cdp.evalJs<number>('window.__dt.deleteCalls.length'), 0, 'untrusted confirm click must be rejected');
+    await trustedClick('imp-confirm-gate[open] [data-part="cancel"]');
+    await waitExpr(`!document.querySelector('imp-confirm-gate[open]')`, 'delete gate cancelled');
+    await assertNoStuckOverlay('after delete cancel');
+    assert.equal(await cdp.evalJs<number>('window.__dt.deleteCalls.length'), 0);
+
+    await trustedClick('article[data-provider="codex"] [data-action="delete-secret"][data-secret-key="OPENAI_API_KEY"]');
+    await confirmGateTrusted('Delete OPENAI_API_KEY', 'one-way');
     await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="api-track-status"]')?.textContent === 'Not configured'`, 'deleted API key');
     assert.equal(await cdp.evalJs<string>(`document.querySelector('article[data-provider="codex"] [data-part="cli-track-status"]').textContent`), 'CLI signed in');
     assert.deepEqual(await cdp.evalJs('window.__dt.deleteCalls'), [
@@ -2055,7 +2071,6 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
     // 11. Sign-out / resetRemoteState wipes active challenge and stops polling.
     await cdp.evalJs(`window.__dt.nextAuthMode = 'wipe';`);
     await trustedClick('article[data-provider="codex"] [data-action="cli-device-login"]');
-    await confirmGateTrusted('device-code');
     await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="auth-user-code"]')?.textContent === 'WIPE-5555'`, 'wipe challenge shown');
     const pollsBefore = await cdp.evalJs<number>(`(() => {
       window.__dtMounted.resetRemoteState();
@@ -3592,5 +3607,170 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
     } finally {
       dsHandler = null;
     }
+  });
+
+  it('task-7620: all 7 providers render zero one-way sign-in tags, agy no-browser OOB + stderr output, opencode terminal hint', async () => {
+    pageErrors.length = 0;
+    consoleErrors.length = 0;
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp.send('Page.navigate', { url: origin });
+    await cdp.evalJs(`new Promise((r, j) => {
+      const t = setTimeout(() => j(new Error('boot timeout')), 15000);
+      const tick = () => window.__ready ? (clearTimeout(t), r(true)) : setTimeout(tick, 20);
+      tick();
+    })`);
+
+    const audit = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const { signal, createImpClient, createHttpDeviceAuthApi, mountWorkbenchSettings } = window.__mod;
+      localStorage.clear();
+      const now = Date.now();
+      const mk = (plugin, display, cli, secretKey) => ({
+        plugin, display_name: display, enabled: true, default_enabled: false,
+        has_setup: true, is_harness_provider: true, state: 'needs_auth', badge: 'Needs auth',
+        summary: 'Sign in or add an API key.', credential_mode: 'auto',
+        effective_access: 'unconfigured', both_configured: false,
+        cli_access: cli,
+        api_access: { declared: true, configured: false, has_stored_key: false },
+        binaries: cli.declared && plugin !== 'acp' ? [{ name: display + ' CLI', binary: plugin, state: 'ready' }] : [],
+        secrets: [{ key: secretKey, label: secretKey, present: false, optional: plugin !== 'gemini' }],
+      });
+      const plugins = [
+        mk('agy', 'AGY', { declared: true, authenticated: false, door: 'two_way', has_login: true, has_device_login: true, has_logout: true, device_auth_recommended: true, login_cmd: ['agy', 'login'], device_login_cmd: ['agy', 'login', '--no-browser'], logout_cmd: ['agy', 'logout'] }, 'GEMINI_API_KEY'),
+        mk('opencode', 'OpenCode', { declared: true, authenticated: false, door: 'two_way', requires_terminal: true, has_login: true, has_device_login: false, has_logout: false, login_cmd: ['opencode', 'auth', 'login'] }, 'ANTHROPIC_API_KEY'),
+        mk('muse', 'Muse', { declared: true, authenticated: false, door: 'two_way', has_login: true, has_device_login: false, has_logout: true, login_cmd: ['muse', 'login'], logout_cmd: ['muse', 'logout'] }, 'META_API_KEY'),
+        mk('claude', 'Claude', { declared: true, authenticated: false, door: 'two_way', has_login: true, has_device_login: false, has_logout: true, login_cmd: ['claude', 'auth', 'login'], logout_cmd: ['claude', 'auth', 'logout'] }, 'ANTHROPIC_API_KEY'),
+        mk('codex', 'Codex', { declared: true, authenticated: false, door: 'two_way', has_login: true, has_device_login: true, has_logout: true, login_cmd: ['codex', 'login'], device_login_cmd: ['codex', 'login', '--device-auth'], logout_cmd: ['codex', 'logout'] }, 'OPENAI_API_KEY'),
+        mk('gemini', 'Gemini', { declared: false, authenticated: false }, 'GEMINI_API_KEY'),
+        mk('acp', 'Generic ACP', { declared: true, authenticated: false, door: 'two_way', has_login: false, has_device_login: false, has_logout: false }, 'GEMINI_API_KEY'),
+      ];
+      const agySess = {
+        session_id: 'agy-s1', plugin: 'agy', action: 'device_login', effective_action: 'device_login',
+        state: 'awaiting_code', command: 'agy login --no-browser',
+        started_at_ms: now, updated_at_ms: now, expires_at_ms: now + 60000,
+        message: 'Open the sign-in link, then paste the one-time authorization code.',
+        challenge: { verification_url: 'https://auth.example.com/o/oauth2/v2/auth?state=ST1', callback_mode: 'oob_code', remaining_attempts: 3 },
+      };
+      const jsonRes = (b, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
+      const client = createImpClient({
+        baseUrl: location.origin,
+        fetch: async (input, init) => {
+          const u = new URL(String(input), location.origin).pathname;
+          const m = (init?.method || 'GET').toUpperCase();
+          if (u === '/api/plugins/setup') return jsonRes({ plugins });
+          if (u === '/api/plugins/agy/setup/auth' && m === 'POST') {
+            return jsonRes({ ok: true, plugin: 'agy', session: agySess });
+          }
+          if (u === '/api/plugins/agy/setup/auth' && m === 'GET') {
+            return jsonRes({ ok: true, plugin: 'agy', session: agySess });
+          }
+          if (u === '/api/plugins/muse/setup/auth' && m === 'POST') {
+            return jsonRes({
+              ok: false, plugin: 'muse',
+              session: {
+                session_id: 'muse-s1', plugin: 'muse', action: 'login', effective_action: 'login',
+                state: 'failed', command: 'muse login', exit_code: 1,
+                started_at_ms: now, updated_at_ms: now, finished_at_ms: now, expires_at_ms: now + 60000,
+                message: 'CLI login exited with status 1: Error: OAuth consent cancelled by user',
+                guidance: 'Retry sign-in and finish approving in your browser, or run \`muse login\` directly in a terminal.',
+                output_lines: ['Opening browser for Muse OAuth...', 'Error: OAuth consent cancelled by user'],
+              },
+            });
+          }
+          if (u.startsWith('/api/plugins/') && u.endsWith('/setup/auth/cancel')) return jsonRes({ ok: true });
+          return jsonRes({}, 404);
+        },
+      });
+      const snap = { file: { path: '/tmp/config.toml', exists: true, writable: true, baseHash: 'bh-1', overrideCount: 0 }, pendingRestartKeys: [], allowRestart: true, unmodeledSections: [], sections: [] };
+      const ac = new AbortController();
+      window.__t7620Ac = ac;
+      const mounted = mountWorkbenchSettings(document.getElementById('host'), {
+        api: {
+          ...createHttpDeviceAuthApi(client),
+          getSettings: async () => snap,
+          getRawSettings: async () => ({ path: '/tmp/config.toml', content: '', baseHash: 'bh-1', exists: true }),
+          patchSettings: async () => ({ ok: true, snapshot: snap, changedPaths: [], requiresRestart: [] }),
+          requestRestart: async () => true,
+        },
+        snapshot: signal(snap), query: signal(''), modifiedOnly: signal(false),
+        section: signal('providers'), offline: signal(false),
+        setQuery: () => {}, setModifiedOnly: () => {}, onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      await mounted.refreshProviders();
+      const wait = async (fn, lbl) => {
+        const dl = Date.now() + 5000;
+        while (Date.now() < dl) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 20)); }
+        throw new Error('timeout: ' + lbl);
+      };
+      await wait(() => document.querySelectorAll('article[data-provider]').length === 7, '7 cards');
+      for (const p of plugins) {
+        document.querySelector('article[data-provider="' + p.plugin + '"] [data-action="toggle-provider-guide"]')?.click();
+      }
+      await wait(() => document.querySelector('article[data-provider="agy"] [data-action="cli-device-login"]'), 'agy guide');
+      const card = (id) => document.querySelector('article[data-provider="' + id + '"]');
+      const agyDevLabel = card('agy').querySelector('[data-action="cli-device-login"]').textContent;
+      const ocHasSignIn = Boolean(card('opencode').querySelector('[data-action="cli-sign-in"]'));
+      const ocTermHint = card('opencode').querySelector('[data-part="terminal-auth-hint"]')?.textContent || '';
+      const ocHasVerify = Boolean(card('opencode').querySelector('[data-action="verify-cli"]'));
+      const allTextBefore = [...document.querySelectorAll('article[data-provider]')].map((e) => e.textContent || '').join(' ');
+
+      // Click AGY No-browser sign-in -> opens OOB challenge directly (0 confirm gates) with
+      // visible paste input + Complete Sign-In button accepting raw code or full callback URL.
+      card('agy').querySelector('[data-action="cli-device-login"]').click();
+      const gatesAfterAgy = document.querySelectorAll('imp-confirm-gate[open]').length;
+      const cbInp = await wait(() => card('agy').querySelector('[data-part="auth-callback-input"]'), 'agy oob input');
+      const cbBtn = card('agy').querySelector('[data-action="submit-auth-callback"]');
+      const inpRect = cbInp.getBoundingClientRect();
+      const btnRect = cbBtn?.getBoundingClientRect() || { width: 0, height: 0 };
+      cbInp.inputElement.value = '4/0AbCdEfGhIjKlMnOp';
+      cbInp.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+      const rawCodeValid = card('agy').querySelector('[data-part="auth-callback-hint"]')?.dataset?.valid;
+      cbInp.inputElement.value = 'https://auth.example.com/callback?code=4%2F0AbCdEfGhIj&state=ST1';
+      cbInp.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+      const cbValid = card('agy').querySelector('[data-part="auth-callback-hint"]')?.dataset?.valid;
+
+      // Click Muse Sign in -> surfaces exit-1 stderr diagnostic, guidance & extra output_lines.
+      card('muse').querySelector('[data-action="cli-sign-in"]').click();
+      const museNotice = await wait(() => card('muse').querySelector('[data-part="auth-notice"]'), 'muse notice');
+      const museOut = card('muse').querySelector('[data-part="auth-output"]')?.textContent || '';
+      card('agy').scrollIntoView({ block: 'start' });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return {
+        agyDevLabel, ocHasSignIn, ocTermHint, ocHasVerify, gatesAfterAgy, rawCodeValid, cbValid,
+        cbInpVisible: inpRect.width > 0 && inpRect.height > 0,
+        cbBtnVisible: btnRect.width > 0 && btnRect.height > 0,
+        cbBtnLabel: cbBtn?.textContent || '',
+        hasOneWayBefore: /one[-_ ]?way|irreversible/i.test(allTextBefore),
+        hasOneWayAfter: /one[-_ ]?way|irreversible/i.test([...document.querySelectorAll('article[data-provider]')].map((e) => e.textContent || '').join(' ')),
+        museNoticeText: museNotice.textContent || '',
+        museOut,
+      };
+    })()`);
+
+    assert.equal(audit['agyDevLabel'], 'No-browser sign-in');
+    assert.equal(audit['ocHasSignIn'], false, 'opencode requires_terminal must hide piped Sign in button');
+    assert.ok(String(audit['ocTermHint']).includes('interactive terminal'));
+    assert.equal(audit['ocHasVerify'], true);
+    assert.equal(audit['gatesAfterAgy'], 0, 'AGY sign-in must not open a one-way confirm gate');
+    assert.equal(audit['cbInpVisible'], true, 'AGY OOB paste input must be visibly rendered');
+    assert.equal(audit['cbBtnVisible'], true, 'AGY OOB submit button must be visibly rendered');
+    assert.equal(audit['cbBtnLabel'], 'Complete Sign-In');
+    assert.equal(audit['rawCodeValid'], 'true', 'raw authorization code must validate in OOB mode');
+    assert.equal(audit['cbValid'], 'true', 'hosted https:// callback URL must validate in OOB mode');
+    assert.equal(audit['hasOneWayBefore'], false);
+    assert.equal(audit['hasOneWayAfter'], false);
+    assert.ok(String(audit['museNoticeText']).includes('OAuth consent cancelled by user'));
+    assert.ok(String(audit['museNoticeText']).includes('Retry sign-in'));
+    assert.ok(String(audit['museOut']).includes('Opening browser for Muse OAuth...'));
+
+    if (SHOT_DIR) {
+      const sh = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(SHOT_DIR, 'after_agy_oob_and_opencode.png'), Buffer.from(String(sh['data']), 'base64'));
+    }
+    await cdp.evalJs(`window.__t7620Ac.abort();`);
+    assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
   });
 });

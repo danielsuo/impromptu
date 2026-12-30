@@ -1,5 +1,6 @@
 // <imp-decision-card> — Shared lazy Light-DOM decision/triage card primitive and pure DOM helpers.
 
+import { isElementInert, isElementVisible } from '../core/focus';
 import {
   PROTECTED_ROOT_APPROVALS_NODE_ID,
   type PolicyGrantSpec,
@@ -835,13 +836,25 @@ function syncCardBusy(st: CanonicalCardState): void {
   syncCardDictation(st);
 }
 
+function restoreSubmitTriggerFocus(trigger: HTMLElement | null | undefined): void {
+  if (!trigger || !trigger.isConnected) return;
+  const doc = trigger.ownerDocument;
+  if (!doc) return;
+  const ae = doc.activeElement;
+  if (ae && ae !== doc.body && ae !== doc.documentElement) return;
+  if ((trigger as HTMLButtonElement).disabled || trigger.hasAttribute('disabled')) return;
+  if (isElementInert(trigger) || !isElementVisible(trigger)) return;
+  trigger.focus?.({ preventScroll: true });
+}
+
 function runCardSubmit(
   st: CanonicalCardState,
   res: void | boolean | Promise<boolean>,
   clearOnOk: boolean,
   keepFocus?: boolean,
+  trigger?: HTMLElement | null,
 ): void {
-  const finish = (ok: boolean): void => {
+  const finish = (ok: boolean, asyncSettled: boolean): void => {
     if (clearOnOk && ok) {
       st.draft = '';
       if (st.input) st.input.value = '';
@@ -851,21 +864,23 @@ function runCardSubmit(
     syncCardBusy(st);
     if (clearOnOk && ok && keepFocus !== undefined) {
       settleComposerFocusAfterSend(st.input, st.sendBtn, keepFocus);
+    } else if (asyncSettled && !ok) {
+      restoreSubmitTriggerFocus(trigger);
     }
   };
   if (res && typeof (res as Promise<boolean>).then === 'function') {
     st.pending = true;
     syncCardBusy(st);
     void (res as Promise<boolean>).then(
-      (ok) => { st.pending = false; finish(ok === true); },
-      () => { st.pending = false; syncCardBusy(st); },
+      (ok) => { st.pending = false; finish(ok === true, true); },
+      () => { st.pending = false; syncCardBusy(st); restoreSubmitTriggerFocus(trigger); },
     );
   } else if (res === true) {
-    finish(true);
+    finish(true, false);
   }
 }
 
-function submitCardText(st: CanonicalCardState, keepFocus: boolean): void {
+function submitCardText(st: CanonicalCardState, keepFocus: boolean, trigger?: HTMLElement | null): void {
   if (st.pending || st.opts.busy || st.composing) return;
   const mode = resolveComposerMode(st.opts, st.isOpen, st.discTid);
   if (!mode) return;
@@ -879,12 +894,14 @@ function submitCardText(st: CanonicalCardState, keepFocus: boolean): void {
   text = (st.input ? st.input.value : st.draft).trim();
   if (!text) return;
   setCardErr(st, '');
+  const ae = st.doc.activeElement as HTMLElement | null;
+  const trig = trigger ?? (ae && (ae === st.input || ae === st.sendBtn) ? ae : null);
   const res = mode === 'discuss'
     ? st.opts.onDiscuss?.(text)
     : mode === 'other'
       ? st.opts.onOtherDirection?.(text)
       : st.opts.onAskQuestion?.(text);
-  runCardSubmit(st, res, true, mode === 'discuss' ? false : keepFocus);
+  runCardSubmit(st, res, true, mode === 'discuss' ? false : keepFocus, trig);
 }
 
 /**
@@ -1321,7 +1338,7 @@ export function renderCanonicalDecisionCard(
           if (cur.pending || cur.opts.busy || !cur.opts.onChoose) return;
           stopCardDictationOnSend(cur);
           const note = (cur.input ? cur.input.value : cur.draft).trim();
-          runCardSubmit(cur, cur.opts.onChoose(opt, note), true);
+          runCardSubmit(cur, cur.opts.onChoose(opt, note), true, undefined, btn);
         }, opts.signal);
         busyBtns.push(btn);
       }
@@ -1362,7 +1379,7 @@ export function renderCanonicalDecisionCard(
           inp!.blur?.();
         } else if (ke.key === 'Enter' && !isImeComposing(ke, cur.composing)) {
           ke.preventDefault?.();
-          submitCardText(cur, true);
+          submitCardText(cur, true, inp);
         }
       }, opts.signal);
       bindEv(inp, 'compositionstart', () => { cur.composing = true; }, opts.signal);
@@ -1390,7 +1407,7 @@ export function renderCanonicalDecisionCard(
     const takeFocus = attachSendFocusGuard(send, () => cur.input, compAc.signal);
     bindEv(send, 'click', (ev) => {
       const keep = takeFocus() && (ev as MouseEvent).detail !== 0;
-      submitCardText(cur, keep);
+      submitCardText(cur, keep, keep ? cur.input : send);
     }, compAc.signal);
 
     const meta = el(doc, 'div', 'imp-decision-card-composer-meta', 'decision-composer-meta');

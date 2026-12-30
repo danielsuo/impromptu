@@ -942,7 +942,7 @@ optional = true
     let sid2 = start2.session.unwrap().session_id;
     let gc2: u32 = wait_for_file(&gc_pid_file, Duration::from_secs(2)).await.trim().parse().unwrap();
     assert!(pid_is_alive(gc2));
-    mgr.cancel_session("codex", Some(&sid2), &OneWayGate::confirmed(Some("human:owner".into())))
+    mgr.cancel_session("codex", Some(&sid2))
         .await
         .expect("cancel");
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -2042,8 +2042,9 @@ fn provider_manifests_declare_expected_setup_auth_metadata() {
     let acp = parse("acp");
     let aa = acp.setup.unwrap().auth.expect("acp auth");
     let agy = aa.presets.get("agy").expect("agy preset");
-    assert_eq!(agy.login_cmd, vec!["agy", "acp", "--login"]);
-    assert!(agy.loopback_callback && !agy.oob_code_stdin);
+    assert_eq!(agy.login_cmd, vec!["agy", "login"]);
+    assert_eq!(agy.device_login_cmd, vec!["agy", "login", "--no-browser"]);
+    assert!(agy.loopback_callback && agy.oob_code_stdin);
     assert_eq!(agy.provider_home.as_deref(), Some("agy"));
     assert_eq!(agy.provider_home_env.as_deref(), Some("XDG_CONFIG_HOME"));
 
@@ -2054,9 +2055,10 @@ fn provider_manifests_declare_expected_setup_auth_metadata() {
 
     let oc = aa.presets.get("opencode").expect("opencode preset");
     assert_eq!(oc.login_cmd, vec!["opencode", "auth", "login"]);
-    assert_eq!(oc.device_login_cmd, vec!["opencode", "auth", "login"]);
+    assert!(oc.device_login_cmd.is_empty());
     assert!(oc.loopback_callback && oc.oob_code_stdin);
     assert_eq!(oc.provider_home.as_deref(), Some("opencode"));
+    assert_eq!(oc.provider_home_env.as_deref(), Some("XDG_DATA_HOME"));
 
     // Negative manifest validation checks.
     let tmp = make_tempdir("imp-c3-bad-manifest-");

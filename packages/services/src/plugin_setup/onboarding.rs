@@ -14,6 +14,7 @@ use impromptu_core::plugin::{
     SetupStepKind, SetupValidateKind,
 };
 use impromptu_core::redact::redact_secrets;
+use impromptu_core::tool::DoorClass;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -98,6 +99,12 @@ pub struct CliAccessStatus {
     pub has_logout: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_auth_recommended: bool,
+    /// Reversibility classification for CLI sign-in/sign-out (`two_way` when declared).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door: Option<DoorClass>,
+    /// `true` when `login_cmd` requires an interactive TTY picker (cannot run over piped stdio).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_terminal: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +201,8 @@ pub(super) fn build_dual_track_projection(
                 has_device_login,
                 has_logout,
                 device_auth_recommended: has_device_login && (headless_or_remote || !has_login),
+                door: Some(a.door),
+                requires_terminal: a.requires_terminal,
                 docs_url: a.docs_url.clone(),
                 help: a.help.clone(),
                 diagnostic: a.diagnostic.clone(),
@@ -1435,6 +1444,8 @@ mod tests {
             label: Some("CLI OAuth".into()),
             authenticated,
             satisfied_by_secret: false,
+            door: DoorClass::TwoWay,
+            requires_terminal: false,
             login_cmd: vec!["demo".into(), "login".into()],
             device_login_cmd: vec!["demo".into(), "login".into(), "--device-auth".into()],
             logout_cmd: vec!["demo".into(), "logout".into()],

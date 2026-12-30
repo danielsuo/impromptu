@@ -1654,10 +1654,11 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
       await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
       await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
     };
-    const confirmTrusted = async (part: string): Promise<void> => {
+    const confirmTrusted = async (part: string, expectedRev: 'two-way' | 'one-way' = 'one-way'): Promise<void> => {
       await waitFor("Boolean(document.querySelector('imp-confirm-gate[open]'))", `confirm gate ${part}`);
-      const title = await evalJs<string>("document.querySelector('imp-confirm-gate[open]').title");
-      assert.ok(title.includes(part), `expected "${part}" in "${title}"`);
+      const meta = await evalJs<{ title: string; rev: string }>("(() => { const g = document.querySelector('imp-confirm-gate[open]'); return { title: g.title, rev: g.reversibility }; })()");
+      assert.ok(meta.title.includes(part), `expected "${part}" in "${meta.title}"`);
+      assert.equal(meta.rev, expectedRev, `expected reversibility "${expectedRev}" for "${meta.title}"`);
       await trustedClick('imp-confirm-gate[open] [data-part="confirm"]');
       await waitFor("!document.querySelector('imp-confirm-gate[open]')", `gate closed ${part}`);
       assert.equal(await evalJs<number>("[...document.querySelectorAll('[inert]')].filter((e) => !e.hidden && !e.closest('[hidden]') && getComputedStyle(e).display !== 'none' && !e.matches('imp-toast[data-state=\"exiting\"]')).length"), 0, '0 stuck inert');
@@ -1713,18 +1714,9 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
     })()`);
     assert.deepEqual(sym, { e1: 'true', e2: 'false', e3: 'true', draftAfter: '' }, 'collapse must wipe secret draft');
 
-    // Sign in confirm-gate: untrusted click rejected, Cancel aborts, trusted rejects non-HTTPS, Escape cancels.
+    // Sign in is reversible (two-way): no confirm-gate, rejects non-HTTPS, Escape cancels.
     await trustedClick('[data-testid="cli-sign-in"]');
-    await waitFor("Boolean(document.querySelector('imp-confirm-gate[open]'))", 'sign-in gate');
-    await evalJs("document.querySelector('imp-confirm-gate[open] [data-part=\"confirm\"]').click()");
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(authPosts.length, 0, 'untrusted click must not confirm');
-    await trustedClick('imp-confirm-gate[open] [data-part="cancel"]');
-    await waitFor("!document.querySelector('imp-confirm-gate[open]')", 'gate cancelled');
-    assert.equal(authPosts.length, 0);
-
-    await trustedClick('[data-testid="cli-sign-in"]');
-    await confirmTrusted('Sign in');
+    assert.equal(await evalJs<boolean>("Boolean(document.querySelector('imp-confirm-gate[open]'))"), false, 'sign-in must not open a confirm gate');
     await waitFor("Boolean(document.querySelector('[data-testid=\"setup-auth-challenge\"]'))", 'insecure challenge');
     assert.equal(await evalJs<boolean>("Boolean(document.querySelector('[data-testid=\"auth-challenge-link\"]'))"), false, 'non-HTTPS link dropped');
     await evalJs("document.querySelector('[data-testid=\"auth-cancel-btn\"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
@@ -1734,7 +1726,7 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
     // Device-code flow + SSE preserveDom (draft + focus + challenge) + poll without ?refresh=1 -> completed.
     codexNextAuthMode = 'device';
     await trustedClick('[data-testid="cli-device-login"]');
-    await confirmTrusted('Start device code');
+    assert.equal(await evalJs<boolean>("Boolean(document.querySelector('imp-confirm-gate[open]'))"), false, 'device-code must not open a confirm gate');
     await waitFor("document.querySelector('[data-testid=\"auth-user-code\"]')?.textContent === 'AGCD-4321'", 'device code');
     assert.equal(await evalJs<string | null>("document.querySelector('[data-testid=\"auth-challenge-link\"]')?.getAttribute('href')"), 'https://auth.example.com/device');
     assert.equal(await evalJs<boolean>("JSON.stringify(Object.entries(localStorage)).includes('AGCD-4321') || location.href.includes('AGCD-4321')"), false);
@@ -1868,28 +1860,36 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
 
     // Sign out keeps API key; Delete key keeps CLI sign-in; Share from <plugin> grants key.
     await trustedClick('[data-testid="cli-sign-out"]');
-    await confirmTrusted('Sign out');
+    await confirmTrusted('Sign out', 'two-way');
     await waitFor("document.querySelector('.ag-setup-pill')?.textContent === 'API key saved'", 'sign out keeps API key');
     assert.equal(secretDeletes.length, 0);
 
     codexNextAuthMode = 'immediate_ok';
     await trustedClick('[data-testid="cli-sign-in"]');
-    await confirmTrusted('Sign in');
     await waitFor("document.querySelector('.ag-setup-pill')?.textContent === 'CLI + API ready'", 're-signed in');
 
+    // Delete key stays one-way: untrusted click rejected, Cancel aborts, trusted deletes.
     await trustedClick('[data-testid="secret-delete-OPENAI_API_KEY"]');
-    await confirmTrusted('Delete OPENAI_API_KEY');
+    await waitFor("Boolean(document.querySelector('imp-confirm-gate[open]'))", 'delete gate');
+    await evalJs("document.querySelector('imp-confirm-gate[open] [data-part=\"confirm\"]').click()");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(secretDeletes.length, 0, 'untrusted click must not confirm');
+    await trustedClick('imp-confirm-gate[open] [data-part="cancel"]');
+    await waitFor("!document.querySelector('imp-confirm-gate[open]')", 'delete gate cancelled');
+    assert.equal(secretDeletes.length, 0);
+
+    await trustedClick('[data-testid="secret-delete-OPENAI_API_KEY"]');
+    await confirmTrusted('Delete OPENAI_API_KEY', 'one-way');
     await waitFor("document.querySelector('.ag-setup-pill')?.textContent === 'CLI signed in'", 'delete key keeps CLI');
     assert.equal(secretDeletes.length, 1);
 
     await trustedClick('[data-testid="secret-grant-OPENAI_API_KEY"]');
-    await confirmTrusted('Share OPENAI_API_KEY from models');
+    await confirmTrusted('Share OPENAI_API_KEY from models', 'two-way');
     await waitFor("document.querySelector('.ag-setup-pill')?.textContent === 'CLI + API ready'", 'share grant restored key');
 
     // Sign-out (authRequired) wipes active challenge AND secret draft from DOM immediately.
     codexNextAuthMode = 'wipe';
     await trustedClick('[data-testid="cli-device-login"]');
-    await confirmTrusted('Start device code');
     await waitFor("document.querySelector('[data-testid=\"auth-user-code\"]')?.textContent === 'AGWP-9999'", 'wipe challenge');
     const wiped = await evalJs<{ hasCh: boolean; leaked: boolean; draft: string }>(`(() => {
       const inp = document.querySelector('[data-testid="secret-input-OPENAI_API_KEY"]');

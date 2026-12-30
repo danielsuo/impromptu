@@ -218,7 +218,7 @@ describe('provider_onboarding pure contracts', () => {
         cli_access: {
           declared: true,
           authenticated: false,
-          help: 'Sign in with your selected ACP CLI (`agy acp --login`, `gemini`, `opencode auth login`, or `muse login`).',
+          help: 'Sign in with your selected ACP CLI (`agy login`, `gemini`, `opencode auth login`, or `muse login`).',
         },
       }),
     );
@@ -679,5 +679,53 @@ describe('provider_onboarding pure contracts', () => {
     const modCall = calls.find((c) => c.url === '/api/plugins/agy/setup/models')!;
     assert.equal(modCall.method, 'POST');
     assert.deepEqual(modCall.body, { action: 'add', model: 'x' });
+  });
+
+  it('preserves two_way auth door and requires_terminal across cache sanitization and resolveDualTrack', () => {
+    const ov = mod.sanitizeProviderSetupForCache({
+      plugins: [
+        {
+          plugin: 'opencode',
+          enabled: true,
+          has_setup: true,
+          is_harness_provider: true,
+          state: 'needs_auth',
+          badge: 'Needs auth',
+          summary: 'Sign in.',
+          auth: {
+            authenticated: false,
+            door: 'two_way',
+            requires_terminal: true,
+            login_cmd: ['opencode', 'auth', 'login'],
+          },
+        },
+        {
+          plugin: 'agy',
+          enabled: true,
+          has_setup: true,
+          is_harness_provider: true,
+          state: 'needs_auth',
+          badge: 'Needs auth',
+          summary: 'Sign in.',
+          cli_access: {
+            declared: true,
+            authenticated: false,
+            door: 'bogus',
+            requires_terminal: false,
+            login_cmd: ['agy', 'login'],
+            device_login_cmd: ['agy', 'login', '--no-browser'],
+            logout_cmd: ['agy', 'logout'],
+          },
+        },
+      ],
+    });
+    assert.ok(ov);
+    const oc = mod.resolveDualTrack(ov.plugins[0]!);
+    assert.equal(oc.cli_access.door, 'two_way');
+    assert.equal(oc.cli_access.requires_terminal, true);
+    const agy = mod.resolveDualTrack(ov.plugins[1]!);
+    assert.equal(agy.cli_access.door, undefined);
+    assert.equal(agy.cli_access.requires_terminal, false);
+    assert.deepEqual(agy.cli_access.device_login_cmd, ['agy', 'login', '--no-browser']);
   });
 });

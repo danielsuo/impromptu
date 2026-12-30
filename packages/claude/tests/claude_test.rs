@@ -643,7 +643,7 @@ async fn ac1_manifest_descriptor_setup_and_config_schema_contract() {
     assert_eq!(typed_setup.secrets.len(), 1);
     assert_eq!(typed_setup.secrets[0].key, ANTHROPIC_API_KEY_ENV);
     assert!(typed_setup.secrets[0].optional);
-    assert_eq!(typed_setup.last_verified.as_deref(), Some("2026-12-25"));
+    assert_eq!(typed_setup.last_verified.as_deref(), Some("2026-12-30"));
     assert_eq!(typed_setup.secrets[0].shared_with, vec!["acp", "models"]);
 
     // Exact 1:1 parity between `plugin.toml` `[config_schema]` and `claude_config_schema()`.

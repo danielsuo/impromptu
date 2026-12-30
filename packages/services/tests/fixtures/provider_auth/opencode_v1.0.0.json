@@ -8,12 +8,12 @@
   "cli_version": "1.0.5",
   "version_output": "opencode 1.0.5",
   "provider_home": "opencode",
-  "provider_home_env": "XDG_CONFIG_HOME",
+  "provider_home_env": "XDG_DATA_HOME",
   "cases": [
     {
       "id": "opencode_device_code_standalone",
       "mode": "device_code",
-      "action": "device_login",
+      "action": "login",
       "headless": true,
       "expected_args": ["auth", "login"],
       "stdout_lines": [
@@ -59,7 +59,7 @@
     {
       "id": "opencode_error_banner",
       "mode": "error",
-      "action": "device_login",
+      "action": "login",
       "headless": true,
       "expected_args": ["auth", "login"],
       "exit_code": 2,

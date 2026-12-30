@@ -39,7 +39,8 @@ pub use providers::{
 };
 use providers::{
     evaluate_generic_acp_command, is_generic_acp_spec, probe_acp_preset_cli_auth,
-    provider_presentation, read_custom_command_view, resolve_provider_models,
+    provider_auth_requires_terminal, provider_presentation, read_custom_command_view,
+    resolve_provider_models,
 };
 pub use sealed::{
     api_setup_auth_callback_sealed, api_setup_secret_set_sealed, SealedAuthCallbackPayload,
@@ -254,13 +255,21 @@ pub struct BinarySetupStatus {
     pub uninstall_recipes: Vec<SetupRecipeView>,
 }
 
-/// Evaluated status of `[setup.auth]`.
+const fn default_auth_door() -> DoorClass {
+    DoorClass::TwoWay
+}
+
+/// Evaluated status of `[setup.auth]` (CLI sign-in/sign-out is reversible `DoorClass::TwoWay`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuthSetupStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub authenticated: bool,
     pub satisfied_by_secret: bool,
+    #[serde(default = "default_auth_door")]
+    pub door: DoorClass,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_terminal: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub login_cmd: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1073,7 +1082,7 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
     if let Some((bin_state, summary, next)) = binary_gate {
         let auth = setup.auth.as_ref().map(|a| {
             let resolved = resolve_auth_decl(a, spec, &setup.requires_binaries);
-            unprobed_auth_status(&resolved, &secrets, allow_secret_for_auth)
+            unprobed_auth_status(&spec.name, &resolved, &secrets, allow_secret_for_auth)
         });
         return build_report(
             meta(false),
@@ -1151,7 +1160,7 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
         }
         let summary = if sec.grant_required {
             format!(
-                "Plugin '{}' requires a DoorClass::OneWay grant (or dedicated key) for secret '{}'",
+                "Plugin '{}' requires an explicit share grant (or dedicated key) for secret '{}'",
                 spec.name, sec.key
             )
         } else {
@@ -1728,6 +1737,7 @@ fn evaluate_any_of_group(
 }
 
 fn unprobed_auth_status(
+    plugin: &str,
     decl: &SetupAuthDecl,
     secrets: &[PluginSecretStatus],
     allow_secret_for_auth: bool,
@@ -1737,6 +1747,8 @@ fn unprobed_auth_status(
         label: decl.label.clone(),
         authenticated: false,
         satisfied_by_secret: sat,
+        door: DoorClass::TwoWay,
+        requires_terminal: provider_auth_requires_terminal(plugin),
         login_cmd: decl.login_cmd.clone(),
         device_login_cmd: decl.device_login_cmd.clone(),
         logout_cmd: decl.logout_cmd.clone(),
@@ -1803,6 +1815,8 @@ fn evaluate_auth(
         label: decl.label.clone(),
         authenticated: false,
         satisfied_by_secret: alt_keys_satisfied,
+        door: DoorClass::TwoWay,
+        requires_terminal: provider_auth_requires_terminal(plugin),
         login_cmd: decl.login_cmd.clone(),
         device_login_cmd: decl.device_login_cmd.clone(),
         logout_cmd: decl.logout_cmd.clone(),

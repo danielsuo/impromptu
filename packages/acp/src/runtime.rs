@@ -428,7 +428,7 @@ impl AcpRuntime {
                 AcpCredentialMode::CliLogin | AcpCredentialMode::Subscription => {
                     "credential_mode = \"cli_login\" requires an active CLI login for an \
                      installed ACP preset (`gemini`, `opencode auth login`, `muse login`, or \
-                     `agy acp --login`)"
+                     `agy login`)"
                         .into()
                 }
                 AcpCredentialMode::Enterprise => {

@@ -13,8 +13,8 @@ model_provider = 1
 
 [setup]
 docs_url = "https://aistudio.google.com/docs/api-key"
-last_verified = "2026-12-25"
-update_instructions = "This plugin is API-only (no CLI login). To rotate or override GEMINI_API_KEY, create a new key in Google AI Studio, save it here (or run `imp secret set GEMINI_API_KEY --pkg gemini`) to overwrite atomically without restarting, then delete the old key in AI Studio. Sharing a global key with `acp` or `models` requires an explicit OneWay grant. Disabling this plugin keeps your stored key intact."
+last_verified = "2026-12-30"
+update_instructions = "This plugin is API-only (no CLI login). To rotate or override GEMINI_API_KEY, create a new key in Google AI Studio, save it here (or run `imp secret set GEMINI_API_KEY --pkg gemini`) to overwrite atomically without restarting, then delete the old key in AI Studio. Sharing a global key with `acp` or `models` requires an explicit share grant. Disabling this plugin keeps your stored key intact."
 
 [[setup.steps]]
 id = "detect"
@@ -27,7 +27,7 @@ id = "secret"
 kind = "secret"
 secret_key = "GEMINI_API_KEY"
 title = "Get and save your Gemini API key"
-body = "Open Google AI Studio, click Create API key, copy it, and paste it here (or run `imp secret set GEMINI_API_KEY --pkg gemini`). Stored keys override environment variables and are never written to config.toml. To reuse one key across `acp` or `models`, save it globally and approve an explicit OneWay share grant."
+body = "Open Google AI Studio, click Create API key, copy it, and paste it here (or run `imp secret set GEMINI_API_KEY --pkg gemini`). Stored keys override environment variables and are never written to config.toml. To reuse one key across `acp` or `models`, save it globally and approve an explicit share grant."
 url = "https://aistudio.google.com/apikey"
 url_label = "Open Google AI Studio API keys"
 
@@ -49,7 +49,7 @@ help_url = "https://aistudio.google.com/apikey"
 find_instructions = "Sign in to Google AI Studio, open API keys, click Create API key, select or create a project, and copy the generated key."
 update_instructions = "Create a new key in Google AI Studio, save it via the Update key action or `imp secret set GEMINI_API_KEY --pkg gemini` (overwrites atomically with no restart; stored keys override ambient env vars), then delete the old key in AI Studio. Run `imp secret delete GEMINI_API_KEY --pkg gemini` to remove the stored key."
 validate = { kind = "http_get", url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", header = "x-goog-api-key" }
-description = "API-only Gemini Developer API key for `gemini/*` completions and `gemini_discover` (stored in OS keychain or 0600 vault, or read from GEMINI_API_KEY env). Shareable with `acp` and `models` only via an explicit OneWay grant; never uses Gemini CLI OAuth."
+description = "API-only Gemini Developer API key for `gemini/*` completions and `gemini_discover` (stored in OS keychain or 0600 vault, or read from GEMINI_API_KEY env). Shareable with `acp` and `models` only via an explicit share grant; never uses Gemini CLI OAuth."
 shared_with = ["acp", "models"]
 
 [config_schema]
@@ -66,7 +66,7 @@ default_model = { type = ["string", "null"], minLength = 1, title = "Default Gem
 model = { type = ["string", "null"], minLength = 1, title = "Model override", description = "Optional Gemini model slug alias when default_model is unset.", "x-reload" = "restart", "x-advanced" = true }
 base_url = { type = ["string", "null"], minLength = 1, title = "Base URL", description = "Optional Gemini API base URL override (HTTPS required for non-loopback hosts).", "x-reload" = "restart" }
 api_version = { type = ["string", "null"], minLength = 1, title = "API version", description = "Optional Gemini REST API version override (for example v1beta).", "x-reload" = "restart", "x-advanced" = true }
-api_key = { type = "string", minLength = 1, title = "API key", description = "Gemini API key credential (prefer GEMINI_API_KEY in environment when possible).", "x-secret" = true, "x-reload" = "restart", "x-door" = "one-way", "x-env" = ["GEMINI_API_KEY", "GOOGLE_API_KEY"] }
+api_key = { type = "string", minLength = 1, title = "API key", description = "Gemini API key credential (prefer GEMINI_API_KEY in environment when possible).", "x-secret" = true, "x-reload" = "restart", "x-door" = "two-way", "x-env" = ["GEMINI_API_KEY", "GOOGLE_API_KEY"] }
 api_key_env = { type = ["string", "null"], minLength = 1, title = "API key env var", description = "Environment variable name read for the Gemini API key (defaults to GEMINI_API_KEY).", "x-reload" = "restart" }
 allow_unauthenticated = { type = "boolean", default = false, title = "Allow unauthenticated loopback", description = "Allow unauthenticated requests to local loopback Gemini proxies.", "x-reload" = "restart", "x-door" = "one-way" }
 headers = { type = "object", additionalProperties = { type = "string", "x-secret" = true }, default = {}, title = "Extra HTTP headers", description = "Additional HTTP headers attached to outgoing Gemini API requests.", "x-reload" = "restart", "x-door" = "one-way", "x-advanced" = true }

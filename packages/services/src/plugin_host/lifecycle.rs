@@ -563,7 +563,7 @@ impl PluginHost {
                 // A plugin whose only auth check is `[setup.auth] probe_rpc` (no `probe_cmd`)
                 // cannot be verified before it spawns when the host probe has no pre-spawn RPC
                 // callback; allow it to start (keeping the Inbox diagnostic synced) so its RPC
-                // probe and CLI-managed OAuth sessions (e.g. `agy acp --login`) can run, provided
+                // probe and CLI-managed OAuth sessions (e.g. `agy login`) can run, provided
                 // no unrelated required secret is missing.
                 let defer_rpc_auth = report.state
                     == crate::plugin_setup::PluginSetupState::NeedsAuth

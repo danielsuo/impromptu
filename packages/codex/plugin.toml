@@ -24,7 +24,7 @@ description = "Native OpenAI Codex peer agent runtime over pooled codex app-serv
 
 [setup]
 docs_url = "https://learn.chatgpt.com/docs/auth"
-last_verified = "2026-12-25"
+last_verified = "2026-12-30"
 update_instructions = "CLI login and API key coexist independently. To switch ChatGPT accounts, run `codex logout` then `codex login` (or `codex login --device-auth` on a headless host); your stored API key stays intact. To rotate OPENAI_API_KEY, create a new secret key in OpenAI Platform, save it here (or run `imp secret set OPENAI_API_KEY --pkg codex`) to overwrite atomically without restarting, then revoke the old key. Choose which track runs via `credential_mode` (`auto`, `cli_login`, or `api_key`); disabling keeps stored keys intact."
 
 [[setup.steps]]
@@ -55,7 +55,7 @@ kind = "secret"
 secret_key = "OPENAI_API_KEY"
 optional = true
 title = "Add an OpenAI API key (metered API, optional or both)"
-body = "Create a secret key in OpenAI Platform and save it here (or run `imp secret set OPENAI_API_KEY --pkg codex`), or approve an explicit OneWay share grant with `acp`/`models`. In `credential_mode = \"auto\"`, a stored key wins, while an active CLI login beats an ambient shell env key. Set `credential_mode = \"api_key\"` to require the key in an isolated CODEX_HOME with no CLI-login fallback. Keys are never written to config.toml."
+body = "Create a secret key in OpenAI Platform and save it here (or run `imp secret set OPENAI_API_KEY --pkg codex`), or approve an explicit share grant with `acp`/`models`. In `credential_mode = \"auto\"`, a stored key wins, while an active CLI login beats an ambient shell env key. Set `credential_mode = \"api_key\"` to require the key in an isolated CODEX_HOME with no CLI-login fallback. Keys are never written to config.toml."
 url = "https://platform.openai.com/api-keys"
 url_label = "Open OpenAI API keys"
 
@@ -121,7 +121,7 @@ help_url = "https://platform.openai.com/api-keys"
 find_instructions = "Sign in to OpenAI Platform, open API keys, click Create new secret key, pick a project and name, and copy the key immediately (it cannot be viewed again)."
 update_instructions = "Create a new secret key in OpenAI Platform, save it via the Update key action or `imp secret set OPENAI_API_KEY --pkg codex` (overwrites atomically with no restart; stored keys override ambient env vars), then revoke the old key. Run `imp secret delete OPENAI_API_KEY --pkg codex` to remove the stored key."
 validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header = "Authorization: Bearer" }
-description = "Optional when signed in with `codex login`; required for `credential_mode = \"api_key\"` and headless API-key billing (scrubbed in `cli_login` mode, merged via irreversible key_fp8). Shareable with `acp` and `models` via an explicit OneWay grant."
+description = "Optional when signed in with `codex login`; required for `credential_mode = \"api_key\"` and headless API-key billing (scrubbed in `cli_login` mode, merged via hashed key_fp8). Shareable with `acp` and `models` via an explicit share grant."
 shared_with = ["acp", "models"]
 
 [config_schema]

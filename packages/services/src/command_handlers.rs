@@ -15,7 +15,7 @@ use crate::plugin_setup::{
     api_install_plugin_binary, api_list_plugins_setup, api_setup_auth_action,
     api_setup_auth_callback_sealed, api_setup_secret_set_sealed, api_uninstall_plugin_binary,
     api_update_provider_models, api_verify_plugin_setup, append_builtin_setup_entries,
-    evaluate_plugin_setup, load_merged_config_root, redact_setup_json,
+    evaluate_plugin_setup, is_derived_acp_provider, load_merged_config_root, redact_setup_json,
     sync_plugin_setup_inbox_blocking, sync_plugin_setup_node, sync_plugin_setup_node_blocking,
     validate_acp_config_patch, HostRecipeExecutor, HostSetupProbe, HttpDeleteSecretQuery,
     HttpSetupAuthBody, HttpSetupInstallBody, HttpSetupModelsBody, HttpSetupUninstallBody,
@@ -1256,14 +1256,19 @@ impl CommandHandler for PluginSetupVerifyHandler {
                 store: Some((ctx_store.as_ref(), &caller)),
             };
             let mut opts = SetupVerifyOptions::default();
-            if let Some(ref host) = self.runtime.plugin_host {
-                let host = Arc::clone(host);
-                opts = opts.with_rpc(Arc::new(move |plugin, method, timeout| {
-                    let host = Arc::clone(&host);
-                    Box::pin(async move {
-                        Box::pin(host.call_rpc(&plugin, &method, json!({}), Some(timeout))).await
-                    })
-                }));
+            // Derived ACP providers (`agy`, `opencode`, `muse`) are not registered as standalone
+            // `PluginHost` instances; verify them via `HostSetupProbe`'s direct CLI auth probe.
+            if !is_derived_acp_provider(&name) {
+                if let Some(ref host) = self.runtime.plugin_host {
+                    let host = Arc::clone(host);
+                    opts = opts.with_rpc(Arc::new(move |plugin, method, timeout| {
+                        let host = Arc::clone(&host);
+                        Box::pin(async move {
+                            Box::pin(host.call_rpc(&plugin, &method, json!({}), Some(timeout)))
+                                .await
+                        })
+                    }));
+                }
             }
             let out = api_verify_plugin_setup(&env, Arc::clone(&self.runtime.probe), &name, req, &opts)
                 .await
@@ -1278,7 +1283,7 @@ impl CommandHandler for PluginSetupVerifyHandler {
     }
 }
 
-/// `plugin.setup.auth` (`DoorClass::OneWay`, `op` + `params_sha256` pinned).
+/// `plugin.setup.auth` (`DoorClass::TwoWay`, active human `Owner` only).
 pub struct PluginSetupAuthHandler {
     runtime: Arc<PluginCommandRuntime>,
 }
@@ -1289,7 +1294,7 @@ impl CommandHandler for PluginSetupAuthHandler {
     }
 
     fn min_door(&self) -> DoorClass {
-        DoorClass::OneWay
+        DoorClass::TwoWay
     }
 
     fn execute<'a>(
@@ -1299,7 +1304,12 @@ impl CommandHandler for PluginSetupAuthHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         Box::pin(async move {
             let ctx_store = resolve_command_backend(&ctx.store);
-            verify_pinned_one_way_approval(ctx, OP_PLUGIN_SETUP_AUTH, &params)?;
+            verify_human_admin_command_provenance(
+                ctx_store.as_ref(),
+                ctx,
+                OP_PLUGIN_SETUP_AUTH,
+                &params,
+            )?;
             let mut obj = parse_params_object(&params)?;
             let name = extract_plugin_name(&mut obj)?;
             let headless_or_remote = obj
@@ -1347,7 +1357,7 @@ impl CommandHandler for PluginSetupAuthHandler {
     }
 }
 
-/// `plugin.setup.auth.cancel` (`DoorClass::OneWay`, `op` + `params_sha256` pinned).
+/// `plugin.setup.auth.cancel` (`DoorClass::TwoWay`, active human `Owner` only).
 pub struct PluginSetupAuthCancelHandler {
     runtime: Arc<PluginCommandRuntime>,
 }
@@ -1358,7 +1368,7 @@ impl CommandHandler for PluginSetupAuthCancelHandler {
     }
 
     fn min_door(&self) -> DoorClass {
-        DoorClass::OneWay
+        DoorClass::TwoWay
     }
 
     fn execute<'a>(
@@ -1368,7 +1378,12 @@ impl CommandHandler for PluginSetupAuthCancelHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         Box::pin(async move {
             let ctx_store = resolve_command_backend(&ctx.store);
-            verify_pinned_one_way_approval(ctx, OP_PLUGIN_SETUP_AUTH_CANCEL, &params)?;
+            verify_human_admin_command_provenance(
+                ctx_store.as_ref(),
+                ctx,
+                OP_PLUGIN_SETUP_AUTH_CANCEL,
+                &params,
+            )?;
             let mut obj = parse_params_object(&params)?;
             let name = extract_plugin_name(&mut obj)?;
             let session_id = obj
@@ -1394,7 +1409,6 @@ impl CommandHandler for PluginSetupAuthCancelHandler {
                 &self.runtime.setup_auth,
                 &name,
                 session_id.as_deref(),
-                true,
             )
             .await
             .map_err(map_setup_err)?;

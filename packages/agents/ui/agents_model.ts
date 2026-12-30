@@ -96,6 +96,8 @@ export interface CliAccessStatus {
   readonly has_device_login?: boolean;
   readonly has_logout?: boolean;
   readonly device_auth_recommended?: boolean;
+  readonly door?: 'read' | 'two_way' | 'one_way';
+  readonly requires_terminal?: boolean;
   readonly docs_url?: string;
   readonly help?: string;
   readonly diagnostic?: string;

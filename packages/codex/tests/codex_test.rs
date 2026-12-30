@@ -981,7 +981,7 @@ fn manifest_setup_config_schema_and_fail_closed_validation() {
     assert_eq!(live_setup.secrets[0].key, "OPENAI_API_KEY");
     assert_eq!(live_setup.secrets[0].effective_env_var(), "OPENAI_API_KEY");
     assert!(live_setup.secrets[0].optional);
-    assert_eq!(live_setup.last_verified.as_deref(), Some("2026-12-25"));
+    assert_eq!(live_setup.last_verified.as_deref(), Some("2026-12-30"));
     assert_eq!(live_setup.secrets[0].shared_with, vec!["acp", "models"]);
     assert_eq!(live_setup.declared_env_vars(), vec!["OPENAI_API_KEY"]);
 

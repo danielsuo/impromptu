@@ -9,7 +9,7 @@ use super::loopback::{
     LoopbackCandidate, ReplayTarget, SetupAuthCallbackError, ValidatedCallback,
     CALLBACK_BIND_RETRY_MAX, CALLBACK_EXCHANGE_WAIT, E_CALLBACK_EXPIRED, E_CALLBACK_FORBIDDEN,
     E_CALLBACK_INVALID_STATE, E_CALLBACK_MALFORMED, E_CALLBACK_NOT_FOUND, E_CALLBACK_OAUTH_ERROR,
-    MAX_CALLBACK_ATTEMPTS,
+    E_CALLBACK_STATE_MISMATCH, MAX_CALLBACK_ATTEMPTS,
 };
 use super::onboarding::{is_headless_host_env, verify_auth_binary_identity};
 use super::verify::{
@@ -23,7 +23,7 @@ use super::{
 };
 use crate::secrets::{
     ensure_provider_home_dir, find_on_path, is_executable_file, normalize_provider_home_modes,
-    HostSealKeyring, OneWayGate, SecretInput, SecretStore,
+    HostSealKeyring, SecretInput, SecretStore,
 };
 use crate::local_io::child::{scrub_std_child_env, ChildProcessGroup};
 use impromptu_core::tool::ChildStdio;
@@ -44,6 +44,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -60,6 +61,8 @@ const MAX_AUTH_OUTPUT_LINES: usize = 32;
 const MAX_AUTH_LINE_CHARS: usize = 240;
 const INITIAL_SETTLE_WAIT: Duration = Duration::from_millis(450);
 const CHALLENGE_COALESCE_WAIT: Duration = Duration::from_millis(100);
+const PARTIAL_LINE_FLUSH_WAIT: Duration = Duration::from_millis(150);
+const MAX_HOSTED_CALLBACK_URL_BYTES: usize = 4096;
 const TERM_GRACE_WAIT: Duration = Duration::from_millis(80);
 const CANCEL_REAP_WAIT: Duration = Duration::from_secs(2);
 
@@ -349,12 +352,11 @@ pub type AuthCompleteHook = Arc<
     dyn Fn(String, SetupAuthAction, SetupAuthSessionState) -> BoxFut<()> + Send + Sync,
 >;
 
-/// Bundled inputs for [`SetupAuthManager::execute_action`].
+/// Bundled inputs for [`SetupAuthManager::execute_action`] (`DoorClass::TwoWay`).
 pub struct SetupAuthExecRequest<'a> {
     pub spec: &'a PluginSpec,
     pub enabled: bool,
     pub body: &'a HttpSetupAuthBody,
-    pub gate: &'a OneWayGate,
     pub secret_store: &'a SecretStore,
     pub probe: Arc<dyn SetupProbe>,
 }
@@ -370,7 +372,10 @@ pub struct SetupAuthExecOptions {
 struct SessionBridgeState {
     child_pgid: Option<u32>,
     loopback_enabled: bool,
+    loopback_bridge_supported: bool,
+    headless: bool,
     oob_code_stdin: bool,
+    awaiting_user_code_line: bool,
     child_stdin: Option<tokio::process::ChildStdin>,
     loopback_binding: Option<LoopbackCallbackBinding>,
     loopback_bind_started: bool,
@@ -379,6 +384,7 @@ struct SessionBridgeState {
     oob_redeemed: bool,
     oob_failed_attempts: u8,
     terminal_override: Option<(SetupAuthSessionState, String)>,
+    terminal_guidance: Option<String>,
     reserved_ports: BTreeSet<u16>,
     scrubbed_secrets: Vec<SecretInput>,
 }
@@ -512,17 +518,14 @@ impl SetupAuthManager {
         }
     }
 
-    /// Cancels an active auth session for `plugin` (requires `DoorClass::OneWay` confirmation) and
-    /// waits until its PGID is terminated and reaped.
+    /// Cancels an active auth session for `plugin` (`DoorClass::TwoWay`) and waits until its PGID
+    /// is terminated and reaped.
     pub async fn cancel_session(
         &self,
         plugin_id: &str,
         session_id: Option<&str>,
-        gate: &OneWayGate,
     ) -> Result<SetupAuthResponse, SetupApiError> {
         let plugin = validate_plugin_name(plugin_id).map_err(SetupApiError::BadRequest)?;
-        gate.require(&format!("cancel CLI auth session for plugin '{plugin}'"))
-            .map_err(SetupApiError::classify)?;
         let (cancel_tok, done_tok, already_done) = {
             let g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let Some(sess) = g.get(&plugin) else {
@@ -562,8 +565,8 @@ impl SetupAuthManager {
         })
     }
 
-    /// Executes a manifest-declared `login`, `device_login`, `logout`, or `cancel` action under
-    /// `DoorClass::OneWay` confirmation.
+    /// Executes a manifest-declared `login`, `device_login`, `logout`, or `cancel` action
+    /// (`DoorClass::TwoWay`; callers enforce trusted-HTTP and active human Owner provenance).
     pub async fn execute_action(
         &self,
         req: SetupAuthExecRequest<'_>,
@@ -573,25 +576,18 @@ impl SetupAuthManager {
             spec,
             enabled,
             body,
-            gate,
             secret_store,
             probe,
         } = req;
         let plugin = validate_plugin_name(&spec.name).map_err(SetupApiError::BadRequest)?;
         if body.action == SetupAuthAction::Cancel {
             let mut res = self
-                .cancel_session(&plugin, body.session_id.as_deref(), gate)
+                .cancel_session(&plugin, body.session_id.as_deref())
                 .await?;
             res.setup =
                 evaluate_setup_blocking(spec.clone(), enabled, secret_store.clone(), probe).await;
             return Ok(res);
         }
-
-        gate.require(&format!(
-            "run CLI {} for plugin '{plugin}'",
-            body.action.as_str()
-        ))
-        .map_err(SetupApiError::classify)?;
 
         let setup = spec
             .setup
@@ -687,8 +683,13 @@ impl SetupAuthManager {
             output_lines: Vec::new(),
             message: Some(format!("Running `{cmd_display}`...")),
             guidance: (effective_action == SetupAuthAction::DeviceLogin).then(|| {
-                "Open the https:// verification URL and enter the one-time code to finish sign-in."
-                    .to_string()
+                if selected.oob_code_stdin {
+                    "Open the https:// sign-in URL and paste the authorization code (or enter the one-time code) to finish sign-in."
+                        .to_string()
+                } else {
+                    "Open the https:// verification URL and enter the one-time code to finish sign-in."
+                        .to_string()
+                }
             }),
         };
 
@@ -725,6 +726,8 @@ impl SetupAuthManager {
                     bridge: SessionBridgeState {
                         loopback_enabled: effective_action != SetupAuthAction::Logout
                             && selected.loopback_callback,
+                        loopback_bridge_supported: cfg!(target_os = "linux"),
+                        headless,
                         oob_code_stdin: effective_action != SetupAuthAction::Logout
                             && selected.oob_code_stdin,
                         reserved_ports: self.reserved_ports.clone(),
@@ -760,6 +763,7 @@ impl SetupAuthManager {
         let mut cmd = build_scrubbed_auth_command(&exe, &args, setup);
         if headless || effective_action == SetupAuthAction::DeviceLogin {
             cmd.env("BROWSER", "/bin/false");
+            cmd.env("NO_BROWSER", "true");
         }
         if let Some((ref home_dir, ref home_env)) = scoped_provider_home {
             cmd.env(home_env, home_dir);
@@ -844,13 +848,12 @@ impl SetupAuthManager {
             };
             let is_done = done.is_cancelled() || cur.as_ref().is_some_and(|v| !v.state.is_active());
             let has_full_challenge = cur.as_ref().is_some_and(|v| {
-                matches!(
-                    v.state,
-                    SetupAuthSessionState::AwaitingCallback | SetupAuthSessionState::AwaitingCode
-                ) || v
-                    .challenge
-                    .as_ref()
-                    .is_some_and(|c| c.verification_url.is_some() && c.user_code.is_some())
+                v.state == SetupAuthSessionState::AwaitingCallback
+                    || (v.state == SetupAuthSessionState::AwaitingCode
+                        && v.effective_action != SetupAuthAction::DeviceLogin)
+                    || v.challenge
+                        .as_ref()
+                        .is_some_and(|c| c.verification_url.is_some() && c.user_code.is_some())
             });
             let has_partial_challenge =
                 !bind_pending && cur.as_ref().and_then(|v| v.challenge.as_ref()).is_some();
@@ -909,13 +912,19 @@ impl SetupAuthManager {
         &self,
         plugin_id: &str,
         body: HttpSetupAuthCallbackBody,
-        gate: &OneWayGate,
         opts: &SetupAuthCallbackOptions,
     ) -> Result<SetupAuthCallbackResponse, SetupAuthCallbackError> {
         let plugin = validate_plugin_name(plugin_id)
             .map_err(|e| SetupAuthCallbackError::new(400, E_CALLBACK_MALFORMED, e))?;
-        gate.require(&format!("submit OAuth callback for plugin '{plugin}'"))
-            .map_err(|e| SetupAuthCallbackError::new(403, E_CALLBACK_FORBIDDEN, e))?;
+        if !body.confirmed {
+            return Err(SetupAuthCallbackError::new(
+                403,
+                E_CALLBACK_FORBIDDEN,
+                format!(
+                    "explicit confirmation is required to submit OAuth callback for plugin '{plugin}'"
+                ),
+            ));
+        }
         let req_session_id = body.session_id.trim();
         if req_session_id.is_empty() || req_session_id != body.session_id {
             return Err(SetupAuthCallbackError::new(
@@ -1053,8 +1062,15 @@ impl SetupAuthManager {
                     }
                 }
                 SetupAuthSessionState::AwaitingCode => {
+                    let expected_url = sess
+                        .view
+                        .challenge
+                        .as_ref()
+                        .and_then(|c| c.verification_url.as_deref());
                     let validation = match (&body.callback_url, &body.authorization_code) {
-                        (None, Some(code)) => validate_oob_code(code.as_str()).map(|()| code.clone()),
+                        (None, Some(code)) => {
+                            resolve_oob_authorization_code(code.as_str(), expected_url)
+                        }
                         _ => Err(SetupAuthCallbackError::new(
                             400,
                             E_CALLBACK_MALFORMED,
@@ -1755,6 +1771,7 @@ async fn supervise_auth_session(args: SuperviseArgs) {
         ),
     };
 
+    let mut had_terminal_override = false;
     if let Some((ov_state, ov_msg)) = {
         let g = sessions.lock().unwrap_or_else(|e| e.into_inner());
         g.get(&plugin)
@@ -1763,6 +1780,7 @@ async fn supervise_auth_session(args: SuperviseArgs) {
     } {
         final_state = ov_state;
         msg = ov_msg;
+        had_terminal_override = true;
     }
 
     if final_state == SetupAuthSessionState::Completed {
@@ -1792,12 +1810,36 @@ async fn supervise_auth_session(args: SuperviseArgs) {
             if sess.view.session_id == session_id {
                 let now = epoch_now_ms();
                 scrub_session_output_lines(sess);
+                let ov_guidance = sess.bridge.terminal_guidance.take();
+                if had_terminal_override {
+                    if let Some(g_text) = ov_guidance {
+                        sess.view.guidance =
+                            Some(redact_secrets(&sess.bridge.scrub_line(&g_text)));
+                    }
+                } else if final_state == SetupAuthSessionState::Failed {
+                    if let Some(code) = exit_code.filter(|c| *c != 0) {
+                        let (diag_msg, diag_guidance) = format_auth_failure_diagnostic(
+                            effective_action,
+                            code,
+                            &sess.view.command,
+                            &sess.view.output_lines,
+                        );
+                        msg = diag_msg;
+                        sess.view.guidance =
+                            Some(redact_secrets(&sess.bridge.scrub_line(&diag_guidance)));
+                    }
+                } else if final_state == SetupAuthSessionState::TimedOut {
+                    sess.view.guidance = Some(format!(
+                        "Run `{}` in a terminal to complete sign-in, then click Verify CLI.",
+                        sess.view.command
+                    ));
+                }
                 sess.view.state = final_state;
                 sess.view.updated_at_ms = now;
                 sess.view.finished_at_ms = Some(now);
                 sess.view.exit_code = exit_code;
                 sess.view.challenge = None;
-                sess.view.message = Some(redact_secrets(&msg));
+                sess.view.message = Some(redact_secrets(&sess.bridge.scrub_line(&msg)));
                 sess.bridge.child_stdin.take();
                 sess.bridge.loopback_bind_pending = false;
                 if let Some(ref mut b) = sess.bridge.loopback_binding {
@@ -1841,7 +1883,31 @@ async fn drain_auth_stream<R: AsyncRead + Unpin>(
     let mut dropping_overflow_line = false;
 
     loop {
-        let n = match limited.read(&mut chunk).await {
+        let read_res = if line_buf.is_empty() {
+            limited.read(&mut chunk).await
+        } else {
+            match tokio::time::timeout(PARTIAL_LINE_FLUSH_WAIT, limited.read(&mut chunk)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    // Flush trailing-newline-less interactive prompts (e.g. `Paste code: `)
+                    // while the child blocks on stdin instead of waiting until EOF.
+                    let line = String::from_utf8_lossy(&line_buf);
+                    if let Some(pending) =
+                        record_auth_output_line(&sessions, &plugin, &session_id, &line)
+                    {
+                        spawn_loopback_bind(
+                            Arc::clone(&sessions),
+                            plugin.clone(),
+                            session_id.clone(),
+                            pending,
+                        );
+                    }
+                    line_buf.clear();
+                    continue;
+                }
+            }
+        };
+        let n = match read_res {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
@@ -1977,13 +2043,18 @@ fn record_auth_output_line(
 ) -> Option<PendingLoopbackBind> {
     let full_clean = sanitize_auth_line_uncapped(raw_line)?;
     let url = extract_https_verification_url(&full_clean);
-    let code = extract_user_code(&full_clean);
     let mut notify: Option<Arc<Notify>> = None;
     let mut pending_bind: Option<PendingLoopbackBind> = None;
+    let mut cancel_to_reap: Option<CancellationToken> = None;
     {
         let mut g = sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sess) = g.get_mut(plugin) {
             if sess.view.session_id == session_id && sess.view.state.is_active() {
+                let after_code_label = std::mem::take(&mut sess.bridge.awaiting_user_code_line);
+                let code = extract_user_code_with_context(&full_clean, after_code_label);
+                if code.is_none() && line_has_user_code_label(&full_clean) {
+                    sess.bridge.awaiting_user_code_line = true;
+                }
                 let mut display_src = full_clean.clone();
                 let mut new_loopback: Option<LoopbackCandidate> = None;
                 if sess.view.effective_action != SetupAuthAction::Logout
@@ -2041,14 +2112,45 @@ fn record_auth_output_line(
                             // Close unused piped stdin once a loopback redirect_uri is captured.
                             sess.bridge.child_stdin.take();
                             sess.bridge.loopback_bind_started = true;
-                            sess.bridge.loopback_bind_pending = true;
-                            pending_bind = Some(PendingLoopbackBind { candidate, child_pgid });
+                            if sess.bridge.loopback_bridge_supported {
+                                sess.bridge.loopback_bind_pending = true;
+                                pending_bind = Some(PendingLoopbackBind { candidate, child_pgid });
+                            } else if !sess.bridge.headless {
+                                // Local desktop without `/proc` (e.g. macOS/Windows): the user's
+                                // browser reaches the CLI's loopback listener directly, so keep
+                                // the session alive without offering unverified callback replay.
+                                ch.callback_mode = None;
+                                ch.remaining_attempts = None;
+                                sess.view.state = SetupAuthSessionState::AwaitingUser;
+                                sess.view.message = Some(
+                                    "Complete sign-in in your browser using the link below; sign-in finishes automatically."
+                                        .into(),
+                                );
+                                sess.view.guidance = Some(
+                                    "If your browser did not open automatically, click the sign-in link above."
+                                        .into(),
+                                );
+                            } else {
+                                // Remote/headless host without `/proc`: keep callback replay
+                                // fail-closed with an actionable diagnostic instead of a
+                                // misleading listener-ownership timeout.
+                                sess.view.challenge = None;
+                                sess.bridge.terminal_override = Some((
+                                    SetupAuthSessionState::Failed,
+                                    "Remote loopback OAuth callback replay is not supported on this OS because listener ownership cannot be verified."
+                                        .into(),
+                                ));
+                                sess.bridge.terminal_guidance = Some(format!(
+                                    "Run `{}` in a local terminal with browser access, use a headless/no-browser sign-in command, or save an API key instead.",
+                                    sess.view.command
+                                ));
+                                cancel_to_reap = Some(sess.cancel.clone());
+                            }
                             challenge_changed = true;
                         }
                     } else if !sess.bridge.loopback_bind_started
                         && ch.verification_url.is_some()
                         && ch.user_code.is_none()
-                        && sess.view.effective_action != SetupAuthAction::DeviceLogin
                         && sess.bridge.oob_code_stdin
                         && sess.bridge.child_stdin.is_some()
                     {
@@ -2067,6 +2169,7 @@ fn record_auth_output_line(
                             || sess.view.effective_action == SetupAuthAction::DeviceLogin
                         {
                             ch.callback_mode = Some(SetupAuthCallbackMode::DeviceCode);
+                            ch.remaining_attempts = None;
                         }
                         sess.view.state = SetupAuthSessionState::AwaitingUser;
                         sess.view.message =
@@ -2079,6 +2182,9 @@ fn record_auth_output_line(
                 }
             }
         }
+    }
+    if let Some(c) = cancel_to_reap {
+        c.cancel();
     }
     if let Some(n) = notify {
         n.notify_waiters();
@@ -2222,10 +2328,30 @@ fn is_valid_user_code_token(tok: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 
+const USER_CODE_LABELS: &[&str] = &[
+    "one-time code",
+    "verification code",
+    "device code",
+    "user code",
+    "enter code",
+    "code:",
+    "code is",
+];
+
+fn line_has_user_code_label(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    USER_CODE_LABELS.iter().any(|label| low.contains(label))
+}
+
 /// Extracts a short one-time device-auth user code (e.g. `ABCD-1234`) from a sanitized output line,
 /// skipping URL tokens so same-line `Visit https://... and enter code: ABCD-1234` works while
 /// URL path/query segments are never misclassified as user codes.
+#[cfg(test)]
 pub(crate) fn extract_user_code(line: &str) -> Option<String> {
+    extract_user_code_with_context(line, false)
+}
+
+fn extract_user_code_with_context(line: &str, after_code_label: bool) -> Option<String> {
     let stripped: String = line
         .split_whitespace()
         .filter(|tok| !is_url_like_token(tok))
@@ -2235,15 +2361,7 @@ pub(crate) fn extract_user_code(line: &str) -> Option<String> {
         return None;
     }
     let low = stripped.to_ascii_lowercase();
-    for label in [
-        "one-time code",
-        "verification code",
-        "device code",
-        "user code",
-        "enter code",
-        "code:",
-        "code is",
-    ] {
+    for label in USER_CODE_LABELS {
         if let Some(pos) = low.find(label) {
             let after = &stripped[pos + label.len()..];
             for raw_tok in after.split_whitespace().take(4) {
@@ -2254,20 +2372,234 @@ pub(crate) fn extract_user_code(line: &str) -> Option<String> {
             }
         }
     }
-    // Fallback: standalone hyphenated RFC 8628 style code token (e.g. `ABCD-1234`, `WXYZ-9876`).
+    // Fallback: standalone hyphenated RFC 8628 style code token (e.g. `ABCD-1234`, `WXYZ-9876`,
+    // or all-letter `ABCD-EFGHJ` on the line directly after a `one-time code` prompt).
+    let single_token = !stripped.contains(char::is_whitespace);
     for raw_tok in stripped.split_whitespace() {
         let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
         if tok.contains('-') && (7..=19).contains(&tok.len()) && is_valid_user_code_token(tok) {
             let segs: Vec<&str> = tok.split('-').collect();
             if (2..=3).contains(&segs.len())
                 && segs.iter().all(|s| (3..=6).contains(&s.len()))
-                && tok.bytes().any(|b| b.is_ascii_digit())
+                && (tok.bytes().any(|b| b.is_ascii_digit()) || (after_code_label && single_token))
             {
                 return Some(tok.to_string());
             }
         }
     }
     None
+}
+
+/// Validates an OOB `authorization_code`, or extracts and validates `code` (checking `state` in
+/// constant time against `expected_verification_url` when present) when a user pastes a full
+/// hosted `https://` OAuth callback URL (e.g. `agy login --no-browser`).
+fn resolve_oob_authorization_code(
+    raw: &str,
+    expected_verification_url: Option<&str>,
+) -> Result<Zeroizing<String>, SetupAuthCallbackError> {
+    if !raw.starts_with("https://") {
+        validate_oob_code(raw)?;
+        return Ok(Zeroizing::new(raw.to_string()));
+    }
+    if raw.len() > MAX_HOSTED_CALLBACK_URL_BYTES
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(SetupAuthCallbackError::new(
+            400,
+            E_CALLBACK_MALFORMED,
+            "authorization callback URL is malformed",
+        ));
+    }
+    let parsed = Url::parse(raw).map_err(|_| {
+        SetupAuthCallbackError::new(
+            400,
+            E_CALLBACK_MALFORMED,
+            "authorization callback URL is malformed",
+        )
+    })?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(SetupAuthCallbackError::new(
+            400,
+            E_CALLBACK_MALFORMED,
+            "authorization callback URL must be a plain https:// URL without credentials or fragment",
+        ));
+    }
+    let mut code: Option<Zeroizing<String>> = None;
+    let mut state: Option<String> = None;
+    let mut has_error = false;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "error" => has_error = true,
+            "code" => {
+                if code.is_some() {
+                    return Err(SetupAuthCallbackError::new(
+                        400,
+                        E_CALLBACK_MALFORMED,
+                        "authorization callback URL contains duplicate code parameter",
+                    ));
+                }
+                code = Some(Zeroizing::new(v.into_owned()));
+            }
+            "state" => {
+                if state.is_some() {
+                    return Err(SetupAuthCallbackError::new(
+                        400,
+                        E_CALLBACK_MALFORMED,
+                        "authorization callback URL contains duplicate state parameter",
+                    ));
+                }
+                state = Some(v.into_owned());
+            }
+            _ => {}
+        }
+    }
+    if let Some(expected_state) = expected_verification_url
+        .and_then(|u| Url::parse(u).ok())
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned())
+        })
+        .filter(|s| !s.is_empty())
+    {
+        let matches = state
+            .as_deref()
+            .is_some_and(|got| bool::from(got.as_bytes().ct_eq(expected_state.as_bytes())));
+        if !matches {
+            return Err(SetupAuthCallbackError::new(
+                400,
+                E_CALLBACK_STATE_MISMATCH,
+                "authorization callback URL state does not match the active sign-in session",
+            ));
+        }
+    }
+    if has_error {
+        return Err(SetupAuthCallbackError::new(
+            400,
+            E_CALLBACK_OAUTH_ERROR,
+            "OAuth provider returned an error in the callback URL",
+        ));
+    }
+    let code = code.ok_or_else(|| {
+        SetupAuthCallbackError::new(
+            400,
+            E_CALLBACK_MALFORMED,
+            "authorization callback URL is missing a code parameter",
+        )
+    })?;
+    validate_oob_code(code.as_str())?;
+    Ok(code)
+}
+
+/// Builds a redacted, human-readable failure summary and next-step guidance from the already
+/// scrubbed `output_lines` of a CLI auth session that exited non-zero.
+fn format_auth_failure_diagnostic(
+    action: SetupAuthAction,
+    code: i32,
+    command: &str,
+    output_lines: &[String],
+) -> (String, String) {
+    const ERROR_MARKERS: &[&str] = &[
+        "error",
+        "failed",
+        "cancelled",
+        "canceled",
+        "denied",
+        "unknown",
+        "unrecognized",
+        "invalid",
+        "not found",
+        "interactive terminal",
+        "not a tty",
+        "raw mode",
+        "couldn't",
+        "cannot",
+        "refused",
+        "no such",
+        "expired",
+        "revoked",
+        "no authorization code",
+        "no input was entered",
+        "flag provided but not defined",
+    ];
+    let usable: Vec<&str> = output_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| {
+            !l.is_empty()
+                && *l != "[oauth consent url]"
+                && !l.starts_with("https://")
+                && !l.starts_with("http://")
+                && !l.contains(REDACTED)
+        })
+        .collect();
+    let detail = usable
+        .iter()
+        .rev()
+        .copied()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            ERROR_MARKERS.iter().any(|m| lower.contains(m))
+        })
+        .or_else(|| usable.last().copied());
+    let message = match detail {
+        Some(line) => format!("CLI {} exited with status {code}: {line}", action.as_str()),
+        None => format!(
+            "CLI {} exited with status {code} (no diagnostic output).",
+            action.as_str()
+        ),
+    };
+    let any_has = |needles: &[&str]| {
+        usable.iter().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            needles.iter().any(|n| lower.contains(n))
+        })
+    };
+    let guidance = if any_has(&[
+        "interactive terminal",
+        "not a tty",
+        "raw mode",
+        "select a plan",
+        "enter plan number",
+        "no input was entered",
+        "select provider",
+    ]) {
+        format!(
+            "This step needs an interactive terminal. Run `{command}` in your terminal, then click Verify CLI (or save an API key instead)."
+        )
+    } else if any_has(&[
+        "unknown flag",
+        "unknown command",
+        "unknown subcommand",
+        "unrecognized",
+        "unexpected argument",
+        "no such command",
+        "no such option",
+        "flag provided but not defined",
+    ]) {
+        format!(
+            "The installed CLI did not recognize `{command}`. Update the CLI to the latest version and retry, or save an API key instead."
+        )
+    } else if any_has(&["no authorization code", "cancelled", "canceled", "denied"]) {
+        format!(
+            "Retry sign-in and finish approving in your browser, or run `{command}` directly in a terminal."
+        )
+    } else if any_has(&["not found", "no such file"]) {
+        format!(
+            "Verify the CLI is installed on PATH (or set `binary_path`), then retry `{command}`."
+        )
+    } else {
+        format!(
+            "Run `{command}` directly in a terminal to complete or inspect sign-in, then click Verify CLI."
+        )
+    };
+    (message, guidance)
 }
 
 async fn evaluate_setup_blocking(
@@ -2283,7 +2615,7 @@ async fn evaluate_setup_blocking(
     .ok()
 }
 
-/// Shared service handler for `POST /api/plugins/{name}/setup/auth`.
+/// Shared service handler for `POST /api/plugins/{name}/setup/auth` (`DoorClass::TwoWay`).
 pub async fn api_setup_auth_action(
     env: &SetupApiEnv<'_>,
     probe: Arc<dyn SetupProbe>,
@@ -2294,19 +2626,12 @@ pub async fn api_setup_auth_action(
 ) -> Result<SetupAuthResponse, SetupApiError> {
     require_trusted_http(env.is_untrusted, "POST /api/plugins/:id/setup/auth")?;
     let (spec, enabled) = find_plugin_entry(env.plugins, plugin_id)?;
-    let actor = env.store.map(|(_, c)| c.principal.clone());
-    let gate = if body.confirmed {
-        OneWayGate::confirmed(actor)
-    } else {
-        OneWayGate::unconfirmed()
-    };
     let res = manager
         .execute_action(
             SetupAuthExecRequest {
                 spec,
                 enabled: *enabled,
                 body: &body,
-                gate: &gate,
                 secret_store: env.secret_store,
                 probe,
             },
@@ -2356,24 +2681,17 @@ pub fn api_get_setup_auth_status(
 }
 
 /// Shared service handler for `DELETE /api/plugins/{name}/setup/auth` and
-/// `POST /api/plugins/{name}/setup/auth/cancel`.
+/// `POST /api/plugins/{name}/setup/auth/cancel` (`DoorClass::TwoWay`).
 pub async fn api_cancel_setup_auth(
     env: &SetupApiEnv<'_>,
     probe: Arc<dyn SetupProbe>,
     manager: &SetupAuthManager,
     plugin_id: &str,
     session_id: Option<&str>,
-    confirmed: bool,
 ) -> Result<SetupAuthResponse, SetupApiError> {
     require_trusted_http(env.is_untrusted, "DELETE /api/plugins/:id/setup/auth")?;
     let (spec, enabled) = find_plugin_entry(env.plugins, plugin_id)?;
-    let actor = env.store.map(|(_, c)| c.principal.clone());
-    let gate = if confirmed {
-        OneWayGate::confirmed(actor)
-    } else {
-        OneWayGate::unconfirmed()
-    };
-    let mut res = manager.cancel_session(&spec.name, session_id, &gate).await?;
+    let mut res = manager.cancel_session(&spec.name, session_id).await?;
     let rep = evaluate_setup_blocking(spec.clone(), *enabled, env.secret_store.clone(), probe).await;
     if let (Some((st, caller)), Some(ref report)) = (env.store, &rep) {
         crate::plugin_setup::sync_plugin_setup_inbox_blocking(st, report, caller);
@@ -2399,15 +2717,7 @@ pub async fn api_setup_auth_callback(
         SetupApiError::NotFound(m) => SetupAuthCallbackError::new(404, E_CALLBACK_NOT_FOUND, m),
         other => SetupAuthCallbackError::new(400, E_CALLBACK_MALFORMED, other.message()),
     })?;
-    let actor = env.store.map(|(_, c)| c.principal.clone());
-    let gate = if body.confirmed {
-        OneWayGate::confirmed(actor)
-    } else {
-        OneWayGate::unconfirmed()
-    };
-    let mut res = manager
-        .submit_callback(&spec.name, body, &gate, opts)
-        .await?;
+    let mut res = manager.submit_callback(&spec.name, body, opts).await?;
     if !res.pending {
         let completed = res
             .session
@@ -2659,6 +2969,258 @@ mod tests {
         let g = sessions.lock().unwrap();
         assert_eq!(g["demo"].view.state, SetupAuthSessionState::Running);
         assert!(g["demo"].view.challenge.is_none());
+    }
+
+    fn insert_test_session(
+        action: SetupAuthAction,
+        command: &str,
+        bridge: SessionBridgeState,
+    ) -> (Arc<Mutex<BTreeMap<String, ManagedAuthSession>>>, CancellationToken) {
+        let sessions = Arc::new(Mutex::new(BTreeMap::new()));
+        let cancel = CancellationToken::new();
+        let now = epoch_now_ms();
+        sessions.lock().unwrap().insert(
+            "demo".into(),
+            ManagedAuthSession {
+                view: SetupAuthSessionView {
+                    session_id: "s1".into(),
+                    plugin: "demo".into(),
+                    action,
+                    effective_action: action,
+                    state: SetupAuthSessionState::Running,
+                    command: command.into(),
+                    started_at_ms: now,
+                    updated_at_ms: now,
+                    finished_at_ms: None,
+                    expires_at_ms: now + 60_000,
+                    exit_code: None,
+                    challenge: None,
+                    output_lines: Vec::new(),
+                    message: None,
+                    guidance: None,
+                },
+                cancel: cancel.clone(),
+                progress: Arc::new(Notify::new()),
+                reaped: CancellationToken::new(),
+                done: CancellationToken::new(),
+                bridge,
+            },
+        );
+        (sessions, cancel)
+    }
+
+    #[test]
+    fn non_linux_local_loopback_stays_awaiting_user_without_killing_cli() {
+        let (sessions, cancel) = insert_test_session(
+            SetupAuthAction::Login,
+            "agy login",
+            SessionBridgeState {
+                child_pgid: Some(4242),
+                loopback_enabled: true,
+                loopback_bridge_supported: false,
+                headless: false,
+                oob_code_stdin: true,
+                ..SessionBridgeState::default()
+            },
+        );
+        let url = "https://auth.example.com/o/oauth2/v2/auth?client_id=c&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A45678%2Foauth2callback&code_challenge=PKCE_TEST_12345&code_challenge_method=S256&state=STATE_LOCAL_0123456789";
+        let pending = record_auth_output_line(&sessions, "demo", "s1", &format!("Open: {url}"));
+        assert!(pending.is_none(), "must not spawn /proc loopback bind on non-Linux");
+        assert!(!cancel.is_cancelled(), "must not kill local desktop CLI on non-Linux");
+        let g = sessions.lock().unwrap();
+        let sess = &g["demo"];
+        assert_eq!(sess.view.state, SetupAuthSessionState::AwaitingUser);
+        assert!(sess.bridge.terminal_override.is_none());
+        let ch = sess.view.challenge.as_ref().expect("challenge");
+        assert_eq!(ch.verification_url.as_deref(), Some(url));
+        assert_eq!(ch.callback_mode, None, "must not offer unverified callback replay");
+        assert!(sess.view.output_lines.iter().all(|l| !l.contains("STATE_LOCAL_0123456789")));
+    }
+
+    #[test]
+    fn non_linux_headless_loopback_fails_closed_with_actionable_guidance() {
+        let (sessions, cancel) = insert_test_session(
+            SetupAuthAction::Login,
+            "claude auth login",
+            SessionBridgeState {
+                child_pgid: Some(4242),
+                loopback_enabled: true,
+                loopback_bridge_supported: false,
+                headless: true,
+                ..SessionBridgeState::default()
+            },
+        );
+        let url = "https://auth.example.com/oauth/authorize?client_id=c&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge=PKCE_TEST_12345&code_challenge_method=S256&state=STATE_REMOTE_0123456789";
+        let pending = record_auth_output_line(&sessions, "demo", "s1", url);
+        assert!(pending.is_none());
+        assert!(cancel.is_cancelled(), "headless non-Linux loopback must fail closed");
+        let g = sessions.lock().unwrap();
+        let sess = &g["demo"];
+        assert!(sess.view.challenge.is_none());
+        let (st, msg) = sess.bridge.terminal_override.as_ref().expect("override");
+        assert_eq!(*st, SetupAuthSessionState::Failed);
+        assert!(msg.contains("not supported on this OS"), "{msg}");
+        assert!(
+            sess.bridge
+                .terminal_guidance
+                .as_deref()
+                .is_some_and(|t| t.contains("claude auth login"))
+        );
+    }
+
+    #[test]
+    fn multiline_all_letter_user_code_captured_only_after_label() {
+        let (sessions, _) = insert_test_session(
+            SetupAuthAction::DeviceLogin,
+            "codex login --device-auth",
+            SessionBridgeState::default(),
+        );
+        record_auth_output_line(&sessions, "demo", "s1", "   ABCD-EFGHJ   ");
+        assert!(sessions.lock().unwrap()["demo"].view.challenge.is_none());
+
+        record_auth_output_line(&sessions, "demo", "s1", "1. Open https://auth.openai.com/codex/device");
+        record_auth_output_line(
+            &sessions,
+            "demo",
+            "s1",
+            "2. Enter this one-time code (expires in 15 minutes)",
+        );
+        record_auth_output_line(&sessions, "demo", "s1", "   ABCD-EFGHJ");
+        let g = sessions.lock().unwrap();
+        let ch = g["demo"].view.challenge.as_ref().expect("challenge");
+        assert_eq!(ch.user_code.as_deref(), Some("ABCD-EFGHJ"));
+        assert_eq!(ch.callback_mode, Some(SetupAuthCallbackMode::DeviceCode));
+    }
+
+    #[test]
+    fn resolve_oob_authorization_code_extracts_hosted_https_url_and_checks_state() {
+        let auth_url = "https://auth.example.com/o/oauth2/v2/auth?state=EXPECTED_STATE_123";
+        assert_eq!(
+            resolve_oob_authorization_code("4/0AbCdEfGhIjKlMnOp", Some(auth_url))
+                .unwrap()
+                .as_str(),
+            "4/0AbCdEfGhIjKlMnOp"
+        );
+        assert_eq!(
+            resolve_oob_authorization_code(
+                "https://auth.example.com/callback?code=4%2F0AbCdEfGhIjKlMnOp&state=EXPECTED_STATE_123",
+                Some(auth_url),
+            )
+            .unwrap()
+            .as_str(),
+            "4/0AbCdEfGhIjKlMnOp"
+        );
+        assert_eq!(
+            resolve_oob_authorization_code(
+                "https://auth.example.com/callback?code=4%2F0AbCdEfGhIjKlMnOp&state=WRONG_STATE",
+                Some(auth_url),
+            )
+            .unwrap_err()
+            .code,
+            E_CALLBACK_STATE_MISMATCH
+        );
+        assert_eq!(
+            resolve_oob_authorization_code(
+                "https://auth.example.com/callback?code=4%2F0AbCdEfGhIjKlMnOp",
+                Some(auth_url),
+            )
+            .unwrap_err()
+            .code,
+            E_CALLBACK_STATE_MISMATCH
+        );
+        assert_eq!(
+            resolve_oob_authorization_code(
+                "https://auth.example.com/callback?error=access_denied&state=EXPECTED_STATE_123",
+                Some(auth_url),
+            )
+            .unwrap_err()
+            .code,
+            E_CALLBACK_OAUTH_ERROR
+        );
+        for bad in [
+            "http://auth.example.com/callback?code=ABCDEFGH1234&state=EXPECTED_STATE_123",
+            "https://user:pass@auth.example.com/callback?code=ABCDEFGH1234&state=EXPECTED_STATE_123",
+            "https://auth.example.com/callback?code=ABCDEFGH1234&state=EXPECTED_STATE_123#frag",
+            "https://auth.example.com/callback?code=ABCDEFGH1234&code=ZZZZZZZZ9999&state=EXPECTED_STATE_123",
+            "https://auth.example.com/callback?state=EXPECTED_STATE_123",
+            "https://auth.example.com/callback?code=short&state=EXPECTED_STATE_123",
+        ] {
+            assert_eq!(
+                resolve_oob_authorization_code(bad, Some(auth_url))
+                    .unwrap_err()
+                    .code,
+                E_CALLBACK_MALFORMED,
+                "expected malformed for {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_auth_stream_flushes_partial_prompt_without_newline() {
+        use tokio::io::AsyncWriteExt;
+        let (sessions, _) = insert_test_session(
+            SetupAuthAction::DeviceLogin,
+            "agy login --no-browser",
+            SessionBridgeState::default(),
+        );
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let s_clone = Arc::clone(&sessions);
+        let drain = tokio::spawn(async move {
+            drain_auth_stream(reader, s_clone, "demo".into(), "s1".into()).await;
+        });
+        writer.write_all(b"Paste authorization code: ").await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if sessions.lock().unwrap()["demo"]
+                .view
+                .output_lines
+                .iter()
+                .any(|l| l.contains("Paste authorization code:"))
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "partial prompt was not flushed before EOF");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        writer.shutdown().await.unwrap();
+        drain.await.unwrap();
+    }
+
+    #[test]
+    fn format_auth_failure_diagnostic_surfaces_error_and_actionable_guidance() {
+        let (msg, g) = format_auth_failure_diagnostic(
+            SetupAuthAction::Login,
+            1,
+            "opencode auth login",
+            &[
+                "Starting login".into(),
+                "Error: requires an interactive terminal (not a TTY)".into(),
+                format!("api_key={REDACTED}"),
+            ],
+        );
+        assert_eq!(
+            msg,
+            "CLI login exited with status 1: Error: requires an interactive terminal (not a TTY)"
+        );
+        assert!(g.contains("interactive terminal") && g.contains("opencode auth login"), "{g}");
+
+        let (msg, g) = format_auth_failure_diagnostic(
+            SetupAuthAction::DeviceLogin,
+            2,
+            "codex login --device-auth",
+            &["error: unexpected argument '--device-auth' found".into()],
+        );
+        assert!(msg.contains("unexpected argument '--device-auth' found"), "{msg}");
+        assert!(g.contains("Update the CLI"), "{g}");
+
+        let (msg, g) = format_auth_failure_diagnostic(
+            SetupAuthAction::Login,
+            1,
+            "agy login",
+            &["[oauth consent url]".into(), format!("token={REDACTED}")],
+        );
+        assert_eq!(msg, "CLI login exited with status 1 (no diagnostic output).");
+        assert!(g.contains("agy login"), "{g}");
     }
 }
 

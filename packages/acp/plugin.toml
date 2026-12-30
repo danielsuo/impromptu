@@ -18,7 +18,7 @@ allow_in_subagent = false
 [setup]
 require_any_binary = true
 docs_url = "https://agentclientprotocol.com/"
-last_verified = "2026-12-25"
+last_verified = "2026-12-30"
 update_instructions = "Re-run your chosen ACP CLI's login command to switch accounts (leaving stored API keys intact), or rotate any preset API key by creating a replacement in its provider console, saving it here (or running `imp secret set <KEY> --pkg acp`) to overwrite atomically without restarting, and revoking the old key. Both CLI login and API keys can coexist; set `credential_mode` (`auto`, `cli_login`, `api_key`, `subscription`, or `enterprise`) globally or per agent. Disabling this plugin keeps stored keys intact."
 
 [[setup.steps]]
@@ -39,7 +39,7 @@ url_label = "ACP documentation"
 id = "auth"
 kind = "auth"
 title = "Sign in with your chosen ACP CLI (subscription / OAuth)"
-body = "Sign in once using your preset's CLI (`gemini`, `opencode auth login`, `muse login`, or `agy acp --login`). You can also add an API key below and run both side-by-side: set `credential_mode = \"cli_login\"` to scrub API keys and never bill API, `\"api_key\"` to require a key without cached-OAuth fallback, or `\"auto\"` (stored key > active CLI login > ambient env key)."
+body = "Sign in once using your preset's CLI (`gemini`, `opencode auth login`, `muse login`, or `agy login`). You can also add an API key below and run both side-by-side: set `credential_mode = \"cli_login\"` to scrub API keys and never bill API, `\"api_key\"` to require a key without cached-OAuth fallback, or `\"auto\"` (stored key > active CLI login > ambient env key)."
 url = "https://agentclientprotocol.com/"
 url_label = "ACP documentation"
 
@@ -48,7 +48,7 @@ id = "secret"
 kind = "secret"
 optional = true
 title = "Add or share a provider API key (metered / headless)"
-body = "Add only the key your selected preset needs (GEMINI_API_KEY, META_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY), or approve an explicit OneWay grant from a global key shared with `gemini`, `claude`, `codex`, or `models`. Stored keys take precedence in `auto` (ambient env keys never override an active CLI login) and are never written to config.toml."
+body = "Add only the key your selected preset needs (GEMINI_API_KEY, META_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY), or approve an explicit share grant from a global key shared with `gemini`, `claude`, `codex`, or `models`. Stored keys take precedence in `auto` (ambient env keys never override an active CLI login) and are never written to config.toml."
 
 [[setup.steps]]
 id = "verify"
@@ -137,12 +137,14 @@ probe_format = "json"
 ok_json_path = "authenticated"
 satisfies_secrets = ["GEMINI_API_KEY", "META_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
 docs_url = "https://agentclientprotocol.com/"
-help = "Sign in with your selected ACP CLI (`agy acp --login`, `gemini`, `opencode auth login`, or `muse login`), store/share a provider API key, or configure both and select `credential_mode` (`auto`, `cli_login`, or `api_key`)."
+help = "Sign in with your selected ACP CLI (`agy login`, `gemini`, `opencode auth login`, or `muse login`), store/share a provider API key, or configure both and select `credential_mode` (`auto`, `cli_login`, or `api_key`)."
 
 [setup.auth.presets.agy]
 label = "AGY CLI OAuth"
-login_cmd = ["agy", "acp", "--login"]
+login_cmd = ["agy", "login"]
+device_login_cmd = ["agy", "login", "--no-browser"]
 loopback_callback = true
+oob_code_stdin = true
 provider_home = "agy"
 provider_home_env = "XDG_CONFIG_HOME"
 
@@ -157,11 +159,10 @@ provider_home_env = "XDG_CONFIG_HOME"
 [setup.auth.presets.opencode]
 label = "OpenCode CLI OAuth"
 login_cmd = ["opencode", "auth", "login"]
-device_login_cmd = ["opencode", "auth", "login"]
 loopback_callback = true
 oob_code_stdin = true
 provider_home = "opencode"
-provider_home_env = "XDG_CONFIG_HOME"
+provider_home_env = "XDG_DATA_HOME"
 
 [setup.auth.presets.muse]
 label = "Muse Code CLI OAuth"
