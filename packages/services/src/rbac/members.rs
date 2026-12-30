@@ -1675,7 +1675,7 @@ pub(super) async fn validate_guest_commit_batch(
             let nid = id.as_deref().map(str::trim).unwrap_or("");
             if nid.is_empty()
                 || nid == STORE_META_NODE_ID
-                || ["human:", "agent:", "policy:", "rbac:", "elev:", "channel:", "channel_acl:", "service:", "tool:", "state:", "node:", "blob:"]
+                || ["human:", "agent:", "policy:", "rbac:", "elev:", "channel:", "channel_acl:", "service:", "system:", "tool:", "state:", "node:", "blob:"]
                     .iter()
                     .any(|p| nid.starts_with(p))
                 || super::commit_checks::has_owner_only_visibility(tags, Some(body))

@@ -10893,3 +10893,746 @@ fn lease_validator_clamps_multi_user_admin_delete_lazily() {
         );
     }
 }
+
+fn seed_multi_user_system_store(mode: &str) -> Store {
+    let sc = Caller::store();
+    let store = match mode {
+        "empty" => in_memory_store().with_protected_writes(ProtectedWrites::empty()),
+        _ => in_memory_store(),
+    };
+    store.set_multi_user(true).unwrap();
+    ensure_table(
+        &store,
+        "store_members",
+        "principal",
+        &[
+            ("principal", ColType::Text),
+            ("role", ColType::Text),
+            ("status", ColType::Text),
+        ],
+    );
+    for (p, r) in [
+        ("human:alice", "owner"),
+        ("human:alice2", "owner"),
+        ("human:bob", "admin"),
+        ("human:carol", "member"),
+        ("human:guest1", "guest"),
+    ] {
+        store
+            .commit_as(
+                &sc,
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(p.into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text(p.into())),
+                        ("role".into(), SqlVal::Text(r.into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                    ]),
+                    actor: OMITTED_ACTOR.into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+    }
+    if mode == "replace_defaults" {
+        put_policy(
+            &store,
+            &sc,
+            POLICY_PROTECTED_WRITES,
+            json!({
+                "replace_defaults": true,
+                "protected_node_id_prefixes": []
+            }),
+        )
+        .unwrap();
+    }
+    store
+}
+
+fn system_node_mutation_ops(
+    id: &str,
+    put_tags: &[&str],
+    body: serde_json::Value,
+    patch: serde_json::Value,
+    remove_tag: &str,
+) -> [(&'static str, CommitOp); 5] {
+    [
+        (
+            "PutNode",
+            CommitOp::PutNode {
+                id: Some(id.to_string()),
+                tags: put_tags.iter().map(|t| (*t).to_string()).collect(),
+                owner: OMITTED_ACTOR.to_string(),
+                body,
+            },
+        ),
+        (
+            "PatchNode",
+            CommitOp::PatchNode {
+                id: id.to_string(),
+                patch,
+                actor: OMITTED_ACTOR.to_string(),
+            },
+        ),
+        (
+            "DeleteNode",
+            CommitOp::DeleteNode {
+                id: id.to_string(),
+                actor: OMITTED_ACTOR.to_string(),
+            },
+        ),
+        (
+            "AddTags",
+            CommitOp::AddTags {
+                id: id.to_string(),
+                tags: vec!["extra".to_string()],
+                actor: OMITTED_ACTOR.to_string(),
+            },
+        ),
+        (
+            "RemoveTags",
+            CommitOp::RemoveTags {
+                id: id.to_string(),
+                tags: vec![remove_tag.to_string()],
+                actor: OMITTED_ACTOR.to_string(),
+            },
+        ),
+    ]
+}
+
+#[test]
+fn system_maintenance_protected_writes_matrix_and_readability() {
+    use impromptu_store::is_store_maintenance_draining;
+
+    const MAINT: &str = "system:maintenance";
+    for pw in [ProtectedWrites::default(), ProtectedWrites::empty()] {
+        assert!(pw.is_protected_node_id(MAINT));
+        assert!(pw.is_protected_node_id(" system:maintenance "));
+        assert!(!pw.is_protected_node_id("system:host_seal_key"));
+        assert!(!pw.is_protected_node_id("system:cloud_health"));
+        assert!(!pw.is_protected_node_id("system:other"));
+    }
+
+    let req_meta = || CommitMeta {
+        provenance: Some(CommitProvenance::Request),
+        ..Default::default()
+    };
+    let denied_callers: &[(&str, bool)] = &[
+        ("human:bob", false),
+        ("human:carol", false),
+        ("human:guest1", false),
+        ("human:alice", true), // Request-clamped Owner
+        ("agent:lead", false),
+        ("agent:worker", false),
+        ("agent:alice--lead", false),
+    ];
+
+    for mode in ["default", "empty", "replace_defaults"] {
+        let store = seed_multi_user_system_store(mode);
+        let sc = Caller::store();
+        let owner = Caller::new("human:alice");
+        assert!(!is_store_maintenance_draining(&store));
+
+        // Absent: all 5 ops (with no precondition and expected: 0 create-if-absent CAS) fail closed.
+        for &(who, clamp_req) in denied_callers {
+            let caller = Caller::new(who);
+            for target in [MAINT, " system:maintenance "] {
+                let cas0 = [Precondition::NodeVersion {
+                    id: target.to_string(),
+                    expected: 0,
+                }];
+                for pre in [&[][..], &cas0[..]] {
+                    for (op_name, op) in system_node_mutation_ops(
+                        target,
+                        &["message", "channel:intake"],
+                        json!({ "mode": "draining" }),
+                        json!({ "mode": "draining" }),
+                        "maintenance",
+                    ) {
+                        let meta = if clamp_req { req_meta() } else { CommitMeta::default() };
+                        let err = store
+                            .commit_with_meta(&caller, pre, &[op], meta)
+                            .expect_err(&format!(
+                                "{mode} absent {who} req={clamp_req} {op_name} {target:?} pre={}",
+                                pre.len()
+                            ));
+                        assert!(
+                            matches!(err, CommitError::PermissionDenied(_)),
+                            "{mode} absent {who} req={clamp_req} {op_name} {target:?}: {err:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(!is_store_maintenance_draining(&store));
+        assert!(store.node_get(MAINT).unwrap().is_none());
+
+        // `store` creates draining node; denied callers cannot flip draining -> live or mutate it.
+        store
+            .commit_as(
+                &sc,
+                &[Precondition::NodeVersion {
+                    id: MAINT.into(),
+                    expected: 0,
+                }],
+                &[CommitOp::PutNode {
+                    id: Some(MAINT.into()),
+                    tags: vec!["state".into(), "maintenance".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "mode": "draining", "updated_at_ms": 1 }),
+                }],
+            )
+            .unwrap();
+        assert!(is_store_maintenance_draining(&store));
+
+        for &(who, clamp_req) in denied_callers {
+            let caller = Caller::new(who);
+            for target in [MAINT, " system:maintenance "] {
+                for (op_name, op) in system_node_mutation_ops(
+                    target,
+                    &["state", "maintenance"],
+                    json!({ "mode": "live" }),
+                    json!({ "mode": "live" }),
+                    "maintenance",
+                ) {
+                    let meta = if clamp_req { req_meta() } else { CommitMeta::default() };
+                    let err = store
+                        .commit_with_meta(&caller, &[], &[op], meta)
+                        .expect_err(&format!(
+                            "{mode} draining {who} req={clamp_req} {op_name} {target:?}"
+                        ));
+                    assert!(
+                        matches!(err, CommitError::PermissionDenied(_)),
+                        "{mode} draining {who} req={clamp_req} {op_name} {target:?}: {err:?}"
+                    );
+                }
+            }
+        }
+        assert!(is_store_maintenance_draining(&store));
+
+        // Active MultiUser Owner flips draining -> live; denied callers cannot flip live -> draining.
+        store
+            .commit_as(
+                &owner,
+                &[Precondition::NodeVersion {
+                    id: MAINT.into(),
+                    expected: 1,
+                }],
+                &[CommitOp::PatchNode {
+                    id: MAINT.into(),
+                    patch: json!({ "mode": "live", "updated_at_ms": 2 }),
+                    actor: OMITTED_ACTOR.into(),
+                }],
+            )
+            .unwrap();
+        assert!(!is_store_maintenance_draining(&store));
+
+        for &(who, clamp_req) in denied_callers {
+            let caller = Caller::new(who);
+            let meta = if clamp_req { req_meta() } else { CommitMeta::default() };
+            let err = store
+                .commit_with_meta(
+                    &caller,
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: MAINT.into(),
+                        patch: json!({ "mode": "draining" }),
+                        actor: OMITTED_ACTOR.into(),
+                    }],
+                    meta,
+                )
+                .expect_err(&format!("{mode} live->draining {who} req={clamp_req}"));
+            assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+        }
+        assert!(!is_store_maintenance_draining(&store));
+
+        // Owner/Admin/Member/agent:* can still read system:maintenance via declarative read authz.
+        let authz = store.declarative_policy_read_authorizer().unwrap();
+        let node = store.node_get(MAINT).unwrap().unwrap();
+        let be = store.backend();
+        let read = |r: StoreRead| be.read(r);
+        for who in ["human:alice", "human:bob", "human:carol", "agent:lead", "agent:worker"] {
+            let ctx = ReadAuthContext {
+                principal: who.into(),
+                is_human: who.starts_with("human:"),
+                multi_user: true,
+            };
+            assert_eq!(authz.can_read_node(&ctx, &node, Some(&read)), Ok(true), "{mode} {who}");
+        }
+
+        // system:cloud_health remains writable by agent:lead and human:alice.
+        store
+            .commit_as(
+                &Caller::new("agent:lead"),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("system:cloud_health".into()),
+                    tags: vec!["kind:system".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "ok": true }),
+                }],
+            )
+            .unwrap();
+        store
+            .commit_as(
+                &owner,
+                &[],
+                &[CommitOp::PatchNode {
+                    id: "system:cloud_health".into(),
+                    patch: json!({ "ok": false }),
+                    actor: OMITTED_ACTOR.into(),
+                }],
+            )
+            .unwrap();
+    }
+
+    // SingleUser parity: store and human:* succeed; agents fail closed.
+    let su = in_memory_store();
+    su.commit_as(
+        &Caller::new("human:alice"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some(MAINT.into()),
+            tags: vec!["state".into(), "maintenance".into()],
+            owner: OMITTED_ACTOR.into(),
+            body: json!({ "mode": "draining" }),
+        }],
+    )
+    .unwrap();
+    assert!(is_store_maintenance_draining(&su));
+    let err = su
+        .commit_as(
+            &Caller::new("agent:lead"),
+            &[],
+            &[CommitOp::PatchNode {
+                id: MAINT.into(),
+                patch: json!({ "mode": "live" }),
+                actor: OMITTED_ACTOR.into(),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+    su.commit_as(
+        &Caller::store(),
+        &[],
+        &[CommitOp::PatchNode {
+            id: MAINT.into(),
+            patch: json!({ "mode": "live" }),
+            actor: OMITTED_ACTOR.into(),
+        }],
+    )
+    .unwrap();
+    assert!(!is_store_maintenance_draining(&su));
+}
+
+#[test]
+fn system_host_seal_key_protected_writes_caller_and_tag_invariants() {
+    use impromptu_store::policy::OPAQUE_PERMISSION_DENIED;
+    use impromptu_store::{ReadAuthorizerHandle, SessionReadPolicy};
+    use std::collections::BTreeSet;
+
+    const SEAL: &str = "system:host_seal_key";
+    let lead = Caller::new("agent:lead");
+    let secret = [0x42u8; 32];
+    let default_scope = || BTreeSet::from(["default".to_string()]);
+
+    let store = seed_multi_user_system_store("default");
+    let non_lead: &[(&str, bool)] = &[
+        ("human:alice", true),
+        ("human:alice2", true),
+        (STORE_PRINCIPAL, true),
+        ("human:bob", false),
+        ("human:carol", false),
+        ("human:guest1", false),
+        ("agent:worker", false),
+        ("agent:alice--lead", false),
+    ];
+
+    let scoped_tok = store
+        .mint_scope_token(
+            &secret,
+            "agent:lead",
+            default_scope(),
+            default_scope(),
+            store.backend().now_ms() + 60_000,
+        )
+        .unwrap();
+    let scoped_lead = store.clone().with_scope_token(&secret, &scoped_tok).unwrap();
+
+    // 1. Absent: deny all non-lead callers (incl. Owner, store) and scoped agent:lead across 5 ops.
+    for &(who, is_priv) in non_lead {
+        let caller = if who == STORE_PRINCIPAL {
+            Caller::store()
+        } else {
+            Caller::new(who)
+        };
+        for target in [SEAL, " system:host_seal_key "] {
+            let cas0 = [Precondition::NodeVersion {
+                id: target.to_string(),
+                expected: 0,
+            }];
+            for pre in [&[][..], &cas0[..]] {
+                for (op_name, op) in system_node_mutation_ops(
+                    target,
+                    &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+                    json!({ "key_id": "squat" }),
+                    json!({ "key_id": "squat" }),
+                    "visibility:owner_only",
+                ) {
+                    let err = store
+                        .commit_as(&caller, pre, &[op])
+                        .expect_err(&format!("absent {who} {op_name} {target:?} pre={}", pre.len()));
+                    match err {
+                        CommitError::PermissionDenied(msg) => {
+                            if !is_priv {
+                                assert_eq!(
+                                    msg, OPAQUE_PERMISSION_DENIED,
+                                    "absent {who} {op_name} {target:?} must be opaque"
+                                );
+                            }
+                        }
+                        other => panic!("absent {who} {op_name} {target:?}: {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+    for target in [SEAL, " system:host_seal_key "] {
+        let cas0 = [Precondition::NodeVersion {
+            id: target.to_string(),
+            expected: 0,
+        }];
+        for pre in [&[][..], &cas0[..]] {
+            for (op_name, op) in system_node_mutation_ops(
+                target,
+                &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+                json!({ "key_id": "scoped-squat" }),
+                json!({ "key_id": "scoped-squat" }),
+                "visibility:owner_only",
+            ) {
+                let err = scoped_lead
+                    .commit_as(&lead, pre, &[op])
+                    .expect_err(&format!("absent scoped lead {op_name} {target:?}"));
+                assert!(
+                    matches!(err, CommitError::PermissionDenied(_)),
+                    "absent scoped lead {op_name} {target:?}: {err:?}"
+                );
+            }
+        }
+    }
+    assert!(store.node_get(SEAL).unwrap().is_none());
+
+    // 2. Absent agent:lead tag invariants: empty tags, missing owner_only, body-only,
+    //    and missing/create-if-absent PatchNode all fail closed.
+    for (label, tags, body) in [
+        ("empty", vec![], json!({ "key_id": "k0" })),
+        ("missing", vec!["kind:system".to_string()], json!({ "key_id": "k0" })),
+        (
+            "body-only",
+            vec!["kind:system".to_string()],
+            json!({ "key_id": "k0", "visibility": "owner_only" }),
+        ),
+        (
+            "body-tags-only",
+            vec!["kind:system".to_string()],
+            json!({ "key_id": "k0", "tags": ["visibility:owner_only"] }),
+        ),
+        (
+            "space-after-colon",
+            vec!["visibility: owner_only".to_string()],
+            json!({ "key_id": "k0" }),
+        ),
+        (
+            "double-prefix",
+            vec!["visibility:visibility:owner_only".to_string()],
+            json!({ "key_id": "k0" }),
+        ),
+    ] {
+        let err = store
+            .commit_as(
+                &lead,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(SEAL.into()),
+                    tags,
+                    owner: OMITTED_ACTOR.into(),
+                    body,
+                }],
+            )
+            .expect_err(&format!("absent lead PutNode {label}"));
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{label}: {err:?}");
+    }
+    let cas0 = [Precondition::NodeVersion {
+        id: SEAL.into(),
+        expected: 0,
+    }];
+    for pre in [&[][..], &cas0[..]] {
+        let err = store
+            .commit_as(
+                &lead,
+                pre,
+                &[CommitOp::PatchNode {
+                    id: SEAL.into(),
+                    patch: json!({ "key_id": "k0", "visibility": "owner_only" }),
+                    actor: OMITTED_ACTOR.into(),
+                }],
+            )
+            .expect_err(&format!("absent lead PatchNode pre={}", pre.len()));
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+    }
+
+    // 3. Unscoped agent:lead initial publish (v1).
+    store
+        .commit_as(
+            &lead,
+            &cas0,
+            &[CommitOp::PutNode {
+                id: Some(SEAL.into()),
+                tags: vec![
+                    "kind:system".into(),
+                    "kind:host_seal_key".into(),
+                    "visibility:owner_only".into(),
+                ],
+                owner: "agent:lead".into(),
+                body: json!({ "key_id": "k1" }),
+            }],
+        )
+        .unwrap();
+    let v1 = store.node_get(SEAL).unwrap().unwrap();
+    assert_eq!((v1.version, v1.owner.as_str()), (1, "agent:lead"));
+
+    // 4. Present (v1): deny all non-lead callers (incl. multi-Owner OMITTED_ACTOR swap & store)
+    //    and scoped agent:lead; verify OPAQUE_PERMISSION_DENIED parity with absent & authorizer.
+    let authz_handle =
+        ReadAuthorizerHandle::new(store.declarative_policy_read_authorizer().unwrap());
+    for &(who, is_priv) in non_lead {
+        let caller = if who == STORE_PRINCIPAL {
+            Caller::store()
+        } else {
+            Caller::new(who)
+        };
+        for target in [SEAL, " system:host_seal_key "] {
+            for (op_name, op) in system_node_mutation_ops(
+                target,
+                &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+                json!({ "key_id": "swapped" }),
+                json!({ "key_id": "swapped" }),
+                "visibility:owner_only",
+            ) {
+                let err = store
+                    .commit_as(&caller, &[], std::slice::from_ref(&op))
+                    .expect_err(&format!("present {who} {op_name} {target:?}"));
+                match err {
+                    CommitError::PermissionDenied(msg) => {
+                        if !is_priv {
+                            assert_eq!(
+                                msg, OPAQUE_PERMISSION_DENIED,
+                                "present {who} {op_name} {target:?} must match absent opaque denial"
+                            );
+                        }
+                    }
+                    other => panic!("present {who} {op_name} {target:?}: {other:?}"),
+                }
+                if !is_priv && target == SEAL && op_name == "PutNode" {
+                    let pol = SessionReadPolicy::Principal {
+                        bound: who.to_string(),
+                        is_human: who.starts_with("human:"),
+                        restricted_tables: BTreeSet::new(),
+                        multi_user: true,
+                        authorizer: Some(authz_handle.clone()),
+                    };
+                    assert_eq!(
+                        pol.authorize_commit_nodes(store.backend().as_ref(), &[], &[op]),
+                        Err(CommitError::PermissionDenied(OPAQUE_PERMISSION_DENIED.to_string())),
+                        "authorize_commit_nodes parity with authorizer for {who}"
+                    );
+                }
+            }
+        }
+    }
+    for target in [SEAL, " system:host_seal_key "] {
+        for (op_name, op) in system_node_mutation_ops(
+            target,
+            &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+            json!({ "key_id": "scoped-swap" }),
+            json!({ "key_id": "scoped-swap" }),
+            "kind:system",
+        ) {
+            let err = scoped_lead
+                .commit_as(&lead, &[], &[op])
+                .expect_err(&format!("present scoped lead {op_name} {target:?}"));
+            assert!(
+                matches!(err, CommitError::PermissionDenied(_)),
+                "present scoped lead {op_name} {target:?}: {err:?}"
+            );
+        }
+    }
+
+    // 5. Present agent:lead: reject empty-tag PutNode, RemoveTags stripping owner_only variants,
+    //    and intra-batch [DeleteNode, PatchNode].
+    let err = store
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(SEAL.into()),
+                tags: vec![],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "key_id": "k-empty" }),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+    for strip in [
+        "visibility:owner_only",
+        "visibility:owner-only",
+        " VISIBILITY:OWNER_ONLY ",
+        "  Visibility:Owner-Only\t",
+        "visibility:owner only",
+    ] {
+        let err = store
+            .commit_as(
+                &lead,
+                &[],
+                &[CommitOp::RemoveTags {
+                    id: SEAL.into(),
+                    tags: vec![strip.into()],
+                    actor: OMITTED_ACTOR.into(),
+                }],
+            )
+            .expect_err(&format!("RemoveTags {strip:?}"));
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{strip:?}: {err:?}");
+    }
+    let err = store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::DeleteNode {
+                    id: SEAL.into(),
+                    actor: OMITTED_ACTOR.into(),
+                },
+                CommitOp::PatchNode {
+                    id: SEAL.into(),
+                    patch: json!({ "key_id": "after-del" }),
+                    actor: OMITTED_ACTOR.into(),
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+    assert_eq!(store.node_get(SEAL).unwrap().unwrap().body, json!({ "key_id": "k1" }));
+
+    // 6. Unscoped agent:lead CAS rotation (v2, owner-only accepted), PatchNode (v3), DeleteNode,
+    //    and intra-batch [PutNode(owner_only), PatchNode] succeed.
+    store
+        .commit_as(
+            &lead,
+            &[Precondition::NodeVersion {
+                id: SEAL.into(),
+                expected: 1,
+            }],
+            &[CommitOp::PutNode {
+                id: Some(SEAL.into()),
+                tags: vec!["kind:system".into(), "visibility:owner-only".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "key_id": "k2" }),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &lead,
+            &[Precondition::NodeVersion {
+                id: SEAL.into(),
+                expected: 2,
+            }],
+            &[CommitOp::PatchNode {
+                id: SEAL.into(),
+                patch: json!({ "expires_at_ms": 999 }),
+                actor: OMITTED_ACTOR.into(),
+            }],
+        )
+        .unwrap();
+    let v3 = store.node_get(SEAL).unwrap().unwrap();
+    assert_eq!(v3.version, 3);
+    assert_eq!(v3.body, json!({ "key_id": "k2", "expires_at_ms": 999 }));
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::DeleteNode {
+                id: SEAL.into(),
+                actor: OMITTED_ACTOR.into(),
+            }],
+        )
+        .unwrap();
+    assert!(store.node_get(SEAL).unwrap().is_none());
+
+    let fresh = in_memory_store().with_protected_writes(ProtectedWrites::empty());
+    fresh
+        .commit_as(
+            &lead,
+            &cas0,
+            &[
+                CommitOp::PutNode {
+                    id: Some(SEAL.into()),
+                    tags: vec!["kind:system".into(), "visibility:owner_only".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "key_id": "k-batch" }),
+                },
+                CommitOp::PatchNode {
+                    id: SEAL.into(),
+                    patch: json!({ "rotated": true }),
+                    actor: OMITTED_ACTOR.into(),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        fresh.node_get(SEAL).unwrap().unwrap().body,
+        json!({ "key_id": "k-batch", "rotated": true })
+    );
+    // SingleUser Owner is also denied on ProtectedWrites::empty().
+    let err = fresh
+        .commit_as(
+            &Caller::new("human:owner"),
+            &[],
+            &[CommitOp::PatchNode {
+                id: SEAL.into(),
+                patch: json!({ "key_id": "hijack" }),
+                actor: OMITTED_ACTOR.into(),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+
+    // 7. PatchNode on a pre-existing untagged system:host_seal_key (seeded via raw backend) fails.
+    let untagged = in_memory_store();
+    untagged
+        .backend()
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(SEAL.into()),
+                tags: vec!["kind:system".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "key_id": "legacy", "visibility": "owner_only" }),
+            }],
+        )
+        .unwrap();
+    let err = untagged
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::PatchNode {
+                id: SEAL.into(),
+                patch: json!({ "key_id": "legacy-2" }),
+                actor: OMITTED_ACTOR.into(),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+}

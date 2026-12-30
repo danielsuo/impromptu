@@ -1108,6 +1108,9 @@ impl Rbac {
                     "caller '{caller}' cannot modify '{PROTECTED_ROOT_APPROVALS_NODE_ID}'"
                 )));
             }
+            for op in ops {
+                check_host_seal_key_op(caller, op)?;
+            }
             members::validate_store_members_batch(
                 caller, members::MemberMutationActor::System, ops, &member_rows, state.is_some(),
             )?;
@@ -1246,9 +1249,7 @@ impl Rbac {
         .await
         .map_err(|e| rbac_deny(&e))?;
 
-        for op in ops {
-            check_host_seal_key_op(caller, op)?;
-        }
+        check_host_seal_key_batch(caller, preconditions, ops, state).await?;
 
         if is_owner {
             return check_rbac_owner_scoped_tables_async(
@@ -1699,7 +1700,7 @@ impl Rbac {
             })
             .collect();
 
-        if id == crate::secrets::HOST_SEAL_KEY_NODE_ID {
+        if id.trim() == crate::secrets::HOST_SEAL_KEY_NODE_ID {
             if caller != crate::secrets::HOST_SEAL_KEY_WRITER_PRINCIPAL {
                 return Err(rbac_deny(&format!(
                     "caller '{caller}' cannot modify '{id}' (writable solely by {})",
@@ -1707,6 +1708,12 @@ impl Rbac {
                 )));
             }
             return Ok(());
+        }
+        if id.trim() == impromptu_core::agent::SYSTEM_MAINTENANCE_NODE_ID {
+            return Err(rbac_deny(&format!(
+                "caller '{caller}' cannot modify '{}' (owner-only)",
+                impromptu_core::agent::SYSTEM_MAINTENANCE_NODE_ID
+            )));
         }
 
         if is_multi_user && has_owner_only_visibility(tags, body) {
@@ -1950,7 +1957,7 @@ fn check_host_seal_key_op(
         )));
     }
     match op {
-        CommitOp::PutNode { tags, .. } if !has_owner_only_visibility(tags, None) => {
+        CommitOp::PutNode { tags, .. } if !has_normalized_owner_only_tag(tags) => {
             Err(rbac_deny(&format!(
                 "'{HOST_SEAL_KEY_NODE_ID}' must carry visibility:owner_only"
             )))
@@ -1962,6 +1969,80 @@ fn check_host_seal_key_op(
         }
         _ => Ok(()),
     }
+}
+
+fn has_normalized_owner_only_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        impromptu_core::state::normalize_tag(t)
+            .is_ok_and(|n| matches!(n.as_str(), "visibility:owner_only" | "visibility:owner-only"))
+    })
+}
+
+/// Validates all `system:host_seal_key` node mutations in a batch, rejecting `PatchNode` when
+/// the node is absent (including create-if-absent, `state: None`, or after an intra-batch
+/// `DeleteNode`) or lacks a `visibility:owner_only` tag.
+async fn check_host_seal_key_batch(
+    caller: &str,
+    preconditions: &[impromptu_core::state::Precondition],
+    ops: &[impromptu_core::state::CommitOp],
+    state: &Option<impromptu_core::StateFn>,
+) -> Result<(), String> {
+    use crate::secrets::HOST_SEAL_KEY_NODE_ID;
+    use impromptu_core::state::{has_create_if_absent_node_pre, CommitOp};
+    // `None` = not yet staged in this batch; `Some(has_owner_only_tag)` = staged state.
+    let mut staged_owner_only: Option<bool> = None;
+    let create_if_absent = has_create_if_absent_node_pre(preconditions, HOST_SEAL_KEY_NODE_ID);
+    let read_live = || async {
+        let Some(sf) = state.as_ref() else {
+            return Ok::<_, String>(None);
+        };
+        Ok(sf(format!("node:{HOST_SEAL_KEY_NODE_ID}"))
+            .await
+            .map_err(|e| {
+                rbac_deny(&format!(
+                    "failed to read existing node '{HOST_SEAL_KEY_NODE_ID}': {e}"
+                ))
+            })?
+            .filter(|n| n.get("deleted").and_then(serde_json::Value::as_bool) != Some(true)))
+    };
+    for op in ops {
+        check_host_seal_key_op(caller, op)?;
+        match op {
+            CommitOp::PutNode { id: Some(id), .. } if id.trim() == HOST_SEAL_KEY_NODE_ID => {
+                staged_owner_only = Some(true);
+            }
+            CommitOp::DeleteNode { id, .. } if id.trim() == HOST_SEAL_KEY_NODE_ID => {
+                staged_owner_only = Some(false);
+            }
+            CommitOp::AddTags { id, tags, .. }
+                if id.trim() == HOST_SEAL_KEY_NODE_ID
+                    && staged_owner_only.is_none()
+                    && !create_if_absent
+                    && has_normalized_owner_only_tag(tags) =>
+            {
+                if read_live().await?.is_some() {
+                    staged_owner_only = Some(true);
+                }
+            }
+            CommitOp::PatchNode { id, .. } if id.trim() == HOST_SEAL_KEY_NODE_ID => {
+                let ok = match staged_owner_only {
+                    Some(v) => v,
+                    None if create_if_absent => false,
+                    None => read_live()
+                        .await?
+                        .is_some_and(|n| has_normalized_owner_only_tag(&json_node_tags(&n))),
+                };
+                if !ok {
+                    return Err(rbac_deny(&format!(
+                        "'{HOST_SEAL_KEY_NODE_ID}' must exist and carry visibility:owner_only before patch"
+                    )));
+                }
+                staged_owner_only = Some(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn rbac_deny(msg: &str) -> String {

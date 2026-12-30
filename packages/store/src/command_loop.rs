@@ -40,7 +40,7 @@ pub use impromptu_core::state::{
     LOCK_NODE_KIND, MAX_COMMAND_ERROR_BYTES, MAX_COMMAND_SCAN_LIMIT, MAX_COMMAND_TIMEOUT_MS,
 };
 
-const SYSTEM_MAINTENANCE_NODE_ID: &str = "system:maintenance";
+pub(crate) const SYSTEM_MAINTENANCE_NODE_ID: &str = "system:maintenance";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

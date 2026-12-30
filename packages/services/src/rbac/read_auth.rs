@@ -1468,6 +1468,7 @@ fn is_guest_restricted_owner_fallback_id(id: &str, principal: &str) -> bool {
         "channel:",
         "channel_acl:",
         "service:",
+        "system:",
         "tool:",
         "agent:",
         "human:",

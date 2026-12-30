@@ -245,6 +245,65 @@ fn check_node_vis_opaque(caller: &str, node: &Node, is_privileged: bool) -> Resu
         .map_err(|_| CommitError::PermissionDenied(super::policy::OPAQUE_PERMISSION_DENIED.to_string()))
 }
 
+fn tags_have_owner_only(tags: &[String]) -> bool {
+    node_visibility_markers(tags, &serde_json::Value::Null)
+        .iter()
+        .any(|m| m == "owner_only")
+}
+
+/// Requires an exact single-prefix `visibility:owner_only` or `visibility:owner-only` tag so
+/// malformed double-prefixed tags cannot satisfy the write gate while bypassing `Node::has_tag`.
+fn has_canonical_owner_only_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        normalize_tag(t)
+            .is_ok_and(|n| matches!(n.as_str(), "visibility:owner_only" | "visibility:owner-only"))
+    })
+}
+
+/// Denies any node mutation on `system:host_seal_key` from callers other than unscoped
+/// `agent:lead` (returning [`OPAQUE_PERMISSION_DENIED`] for unprivileged non-`agent:lead` callers
+/// so absent and present denials match).
+fn check_host_seal_key_callers(
+    caller: &str,
+    is_privileged: bool,
+    has_scope_token: bool,
+    ops: &[CommitOp],
+) -> Result<(), CommitError> {
+    if caller == model::HOST_SEAL_KEY_WRITER_PRINCIPAL && !has_scope_token {
+        return Ok(());
+    }
+    let touches = ops.iter().any(|op| {
+        let target = match op {
+            CommitOp::PutNode { id, .. } => id.as_deref().map(str::trim),
+            CommitOp::PatchNode { id, .. }
+            | CommitOp::DeleteNode { id, .. }
+            | CommitOp::AddTags { id, .. }
+            | CommitOp::RemoveTags { id, .. } => Some(id.trim()),
+            _ => None,
+        };
+        target == Some(model::HOST_SEAL_KEY_NODE_ID)
+    });
+    if !touches {
+        return Ok(());
+    }
+    if !is_privileged && caller != model::HOST_SEAL_KEY_WRITER_PRINCIPAL {
+        return Err(CommitError::PermissionDenied(
+            OPAQUE_PERMISSION_DENIED.to_string(),
+        ));
+    }
+    if has_scope_token && caller == model::HOST_SEAL_KEY_WRITER_PRINCIPAL {
+        return Err(deny(format!(
+            "scope-bound caller '{caller}' cannot modify '{}'",
+            model::HOST_SEAL_KEY_NODE_ID
+        )));
+    }
+    Err(deny(format!(
+        "caller '{caller}' cannot modify '{}' (writable solely by {})",
+        model::HOST_SEAL_KEY_NODE_ID,
+        model::HOST_SEAL_KEY_WRITER_PRINCIPAL
+    )))
+}
+
 impl From<ProtectedWritesRules> for ProtectedWrites {
     fn from(r: ProtectedWritesRules) -> Self {
         Self {
@@ -441,6 +500,7 @@ impl ProtectedWrites {
         let clean = id.trim();
         !clean.is_empty()
             && (clean == STORE_META_NODE_ID
+                || clean == crate::command_loop::SYSTEM_MAINTENANCE_NODE_ID
                 || model::is_declarative_policy_node_id(clean)
                 || self
                     .protected_node_id_prefixes
@@ -622,6 +682,7 @@ impl ProtectedWrites {
             eff
         });
         let core_rules = merged_pw.as_ref().unwrap_or(self);
+        check_host_seal_key_callers(caller, is_privileged, cm.scope_token.is_some(), ops)?;
         core_rules
             .validate_core_rules(
                 caller,
@@ -759,6 +820,13 @@ impl ProtectedWrites {
                     let clean_id = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                     if let Some(nid) = clean_id {
                         self.check_state_namespace(nid, caller)?;
+                        if nid == model::HOST_SEAL_KEY_NODE_ID
+                            && !has_canonical_owner_only_tag(&norm_tags)
+                        {
+                            return Err(deny(format!(
+                                "'{nid}' must carry visibility:owner_only"
+                            )));
+                        }
                     }
                     // Symmetric actor identity isolation: non-privileged callers can only
                     // create/update their own `agent:<id>` actor node and never a `human:*` node.
@@ -991,6 +1059,15 @@ impl ProtectedWrites {
                     } else {
                         lookup_active_node(nid, &staged_nodes, state).await?
                     };
+                    if nid == model::HOST_SEAL_KEY_NODE_ID
+                        && !existing
+                            .as_ref()
+                            .is_some_and(|cur| has_canonical_owner_only_tag(&cur.tags))
+                    {
+                        return Err(deny(format!(
+                            "'{nid}' must exist and carry visibility:owner_only before patch"
+                        )));
+                    }
                     match existing {
                         None => {
                             if self.is_protected_node_id(nid) && !is_privileged {
@@ -1217,6 +1294,13 @@ impl ProtectedWrites {
                     let nid = id.trim();
                     self.check_state_namespace(nid, caller)?;
                     let norm_tags = normalize_tags(tags).map_err(CommitError::Validation)?;
+                    if nid == model::HOST_SEAL_KEY_NODE_ID
+                        && (tags_have_owner_only(&norm_tags) || tags_have_owner_only(tags))
+                    {
+                        return Err(deny(format!(
+                            "cannot strip visibility:owner_only from '{nid}'"
+                        )));
+                    }
                     if (nid.starts_with("human:") || nid.starts_with("agent:"))
                         && !is_privileged
                         && !crate::backend::is_self_or_owned_actor_node(caller, nid)

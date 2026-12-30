@@ -4937,3 +4937,429 @@ async fn devices_db_persists_is_external_sso_loads_legacy_false_and_rejects_non_
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn pure_store_http_protects_system_maintenance_and_host_seal_key_without_rbac() {
+    use impromptu_store::{is_store_maintenance_draining, Precondition, OMITTED_ACTOR};
+
+    const MAINT: &str = "system:maintenance";
+    const SEAL: &str = "system:host_seal_key";
+
+    let backend = MemoryBackend::new();
+    ensure_and_upsert_member(&backend, "human:alice", "owner", "active");
+    ensure_and_upsert_member(&backend, "human:alice2", "owner", "active");
+    ensure_and_upsert_member(&backend, "human:bob", "admin", "active");
+    ensure_and_upsert_member(&backend, "human:carol", "member", "active");
+    ensure_and_upsert_member(&backend, "human:dave", "guest", "active");
+
+    let store = Store::from_backend(Arc::new(backend.clone()));
+    store.set_multi_user(true).unwrap();
+    let auth = make_bearer_auth(
+        "sys-nodes-mu",
+        &[
+            ("tok-alice", "human:alice", AuthScope::Owner),
+            ("tok-alice2", "human:alice2", AuthScope::Owner),
+            ("tok-bob", "human:bob", AuthScope::Owner),
+            ("tok-carol", "human:carol", AuthScope::Owner),
+            ("tok-dave", "human:dave", AuthScope::Owner),
+            ("tok-lead", "agent:lead", AuthScope::Peer),
+            ("tok-worker", "agent:worker", AuthScope::Peer),
+            ("tok-alice-lead", "agent:alice--lead", AuthScope::Peer),
+        ],
+    );
+    let server_auth = StoreServerAuth::with_secret([0x55u8; 32], None);
+    let handle = spawn_blob_server(store.clone(), server_auth, auth).await;
+    let base = handle.base_url();
+    let http = no_redirect_client();
+
+    let post_commit = |tok: &'static str,
+                       scope_tok: Option<String>,
+                       pre: Vec<Precondition>,
+                       ops: Vec<CommitOp>,
+                       prov: Option<&'static str>| {
+        let mut body = json!({ "preconditions": pre, "ops": ops });
+        if let Some(p) = prov {
+            body["provenance"] = json!(p);
+        }
+        let mut req = http
+            .post(format!("{base}/api/v1/commit"))
+            .bearer_auth(tok)
+            .json(&body);
+        if let Some(st) = scope_tok {
+            req = req.header(SCOPE_TOKEN_HEADER, st);
+        }
+        req.send()
+    };
+
+    let make_ops = |id: &str,
+                    tags: &[&str],
+                    body: Value,
+                    patch: Value,
+                    rm_tag: &str| {
+        [
+            (
+                "PutNode",
+                CommitOp::PutNode {
+                    id: Some(id.to_string()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    owner: OMITTED_ACTOR.to_string(),
+                    body,
+                },
+            ),
+            (
+                "PatchNode",
+                CommitOp::PatchNode {
+                    id: id.to_string(),
+                    patch,
+                    actor: OMITTED_ACTOR.to_string(),
+                },
+            ),
+            (
+                "DeleteNode",
+                CommitOp::DeleteNode {
+                    id: id.to_string(),
+                    actor: OMITTED_ACTOR.to_string(),
+                },
+            ),
+            (
+                "AddTags",
+                CommitOp::AddTags {
+                    id: id.to_string(),
+                    tags: vec!["extra".to_string()],
+                    actor: OMITTED_ACTOR.to_string(),
+                },
+            ),
+            (
+                "RemoveTags",
+                CommitOp::RemoveTags {
+                    id: id.to_string(),
+                    tags: vec![rm_tag.to_string()],
+                    actor: OMITTED_ACTOR.to_string(),
+                },
+            ),
+        ]
+    };
+
+    // 1. system:maintenance over POST /api/v1/commit (no Rbac installed).
+    let maint_denied: &[(&str, Option<&str>)] = &[
+        ("tok-bob", None),
+        ("tok-carol", None),
+        ("tok-dave", None),
+        ("tok-alice", Some("request")),
+        ("tok-lead", None),
+        ("tok-worker", None),
+        ("tok-alice-lead", None),
+    ];
+    for &(tok, prov) in maint_denied {
+        for target in [MAINT, " system:maintenance "] {
+            for (op_name, op) in make_ops(
+                target,
+                &["message", "channel:intake"],
+                json!({ "mode": "draining" }),
+                json!({ "mode": "draining" }),
+                "maintenance",
+            ) {
+                let pre = if op_name == "PatchNode" {
+                    vec![Precondition::NodeVersion {
+                        id: target.into(),
+                        expected: 0,
+                    }]
+                } else {
+                    vec![]
+                };
+                let resp = post_commit(tok, None, pre, vec![op], prov).await.unwrap();
+                assert_opaque_403(
+                    resp,
+                    false,
+                    &[MAINT],
+                    &format!("maint absent {tok} {op_name} {target:?}"),
+                )
+                .await;
+            }
+        }
+    }
+    assert!(!is_store_maintenance_draining(&store));
+
+    // Active Owner sets draining; denied callers cannot flip draining -> live; Member/lead can read.
+    let resp = post_commit(
+        "tok-alice",
+        None,
+        vec![Precondition::NodeVersion {
+            id: MAINT.into(),
+            expected: 0,
+        }],
+        vec![CommitOp::PutNode {
+            id: Some(MAINT.into()),
+            tags: vec!["state".into(), "maintenance".into()],
+            owner: OMITTED_ACTOR.into(),
+            body: json!({ "mode": "draining", "updated_at_ms": 1 }),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "owner creates system:maintenance");
+    assert!(is_store_maintenance_draining(&store));
+
+    for &(tok, prov) in maint_denied {
+        for (op_name, op) in make_ops(
+            MAINT,
+            &["state", "maintenance"],
+            json!({ "mode": "live" }),
+            json!({ "mode": "live" }),
+            "maintenance",
+        ) {
+            let resp = post_commit(tok, None, vec![], vec![op], prov).await.unwrap();
+            assert_opaque_403(resp, false, &[MAINT], &format!("maint present {tok} {op_name}"))
+                .await;
+        }
+    }
+    assert!(is_store_maintenance_draining(&store));
+
+    let read_maint = ReadRequest::Read {
+        read: StoreRead::Node { id: MAINT.into() },
+        opts: ReadProjectionOpts::default(),
+    };
+    for tok in ["tok-alice", "tok-bob", "tok-carol", "tok-lead", "tok-worker"] {
+        let resp = http
+            .post(format!("{base}/api/v1/read"))
+            .bearer_auth(tok)
+            .json(&read_maint)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "read system:maintenance {tok}");
+    }
+
+    let resp = post_commit(
+        "tok-alice",
+        None,
+        vec![Precondition::NodeVersion {
+            id: MAINT.into(),
+            expected: 1,
+        }],
+        vec![CommitOp::PatchNode {
+            id: MAINT.into(),
+            patch: json!({ "mode": "live", "updated_at_ms": 2 }),
+            actor: OMITTED_ACTOR.into(),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "owner clears system:maintenance");
+    assert!(!is_store_maintenance_draining(&store));
+
+    // 2. system:host_seal_key over POST /api/v1/commit: absent vs. present identical opaque 403,
+    //    including multi-Owner OMITTED_ACTOR swap and agent:lead carrying a ScopeToken.
+    let mint_resp = http
+        .post(format!("{base}/api/v1/scope-tokens"))
+        .bearer_auth("tok-alice")
+        .json(&json!({
+            "actor": "agent:lead",
+            "read_scopes": ["default"],
+            "write_scopes": ["default"],
+            "expires_at_ms": epoch_now_ms() + 60_000,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mint_resp.status(), StatusCode::OK, "mint default scope token for agent:lead");
+    let lead_scope: ScopeTokenResponse = mint_resp.json().await.unwrap();
+
+    let seal_denied = [
+        "tok-alice",
+        "tok-alice2",
+        "tok-bob",
+        "tok-carol",
+        "tok-dave",
+        "tok-worker",
+        "tok-alice-lead",
+    ];
+    for tok in seal_denied {
+        for target in [SEAL, " system:host_seal_key "] {
+            for (op_name, op) in make_ops(
+                target,
+                &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+                json!({ "key_id": "squat" }),
+                json!({ "key_id": "squat" }),
+                "visibility:owner_only",
+            ) {
+                for pre in [
+                    vec![],
+                    vec![Precondition::NodeVersion {
+                        id: target.into(),
+                        expected: 0,
+                    }],
+                ] {
+                    let resp = post_commit(tok, None, pre, vec![op.clone()], None)
+                        .await
+                        .unwrap();
+                    assert_opaque_403(
+                        resp,
+                        false,
+                        &[SEAL, "agent:lead"],
+                        &format!("seal absent {tok} {op_name} {target:?}"),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    for (op_name, op) in make_ops(
+        SEAL,
+        &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+        json!({ "key_id": "scoped" }),
+        json!({ "key_id": "scoped" }),
+        "visibility:owner_only",
+    ) {
+        let resp = post_commit("tok-lead", Some(lead_scope.token.clone()), vec![], vec![op], None)
+            .await
+            .unwrap();
+        assert_opaque_403(resp, false, &[SEAL], &format!("seal absent scoped lead {op_name}"))
+            .await;
+    }
+    assert!(store.node_get(SEAL).unwrap().is_none());
+
+    // Unscoped agent:lead cannot omit visibility:owner_only, can publish v1.
+    let bad_put = post_commit(
+        "tok-lead",
+        None,
+        vec![],
+        vec![CommitOp::PutNode {
+            id: Some(SEAL.into()),
+            tags: vec!["kind:system".into()],
+            owner: OMITTED_ACTOR.into(),
+            body: json!({ "key_id": "k0", "visibility": "owner_only" }),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_opaque_403(bad_put, false, &[SEAL], "lead body-only owner_only").await;
+
+    let pub_v1 = post_commit(
+        "tok-lead",
+        None,
+        vec![Precondition::NodeVersion {
+            id: SEAL.into(),
+            expected: 0,
+        }],
+        vec![CommitOp::PutNode {
+            id: Some(SEAL.into()),
+            tags: vec![
+                "kind:system".into(),
+                "kind:host_seal_key".into(),
+                "visibility:owner_only".into(),
+            ],
+            owner: "agent:lead".into(),
+            body: json!({ "key_id": "k1" }),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pub_v1.status(), StatusCode::OK, "lead publishes v1");
+
+    for tok in seal_denied {
+        for target in [SEAL, " system:host_seal_key "] {
+            for (op_name, op) in make_ops(
+                target,
+                &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+                json!({ "key_id": "swap" }),
+                json!({ "key_id": "swap" }),
+                "visibility:owner_only",
+            ) {
+                let resp = post_commit(tok, None, vec![], vec![op], None).await.unwrap();
+                assert_opaque_403(
+                    resp,
+                    false,
+                    &[SEAL, "agent:lead"],
+                    &format!("seal present {tok} {op_name} {target:?}"),
+                )
+                .await;
+            }
+        }
+    }
+    for (op_name, op) in make_ops(
+        SEAL,
+        &["kind:system", "kind:host_seal_key", "visibility:owner_only"],
+        json!({ "key_id": "scoped-swap" }),
+        json!({ "key_id": "scoped-swap" }),
+        "kind:system",
+    ) {
+        let resp = post_commit("tok-lead", Some(lead_scope.token.clone()), vec![], vec![op], None)
+            .await
+            .unwrap();
+        assert_opaque_403(resp, false, &[SEAL], &format!("seal present scoped lead {op_name}"))
+            .await;
+    }
+
+    // Unscoped agent:lead CAS-rotates v2, patches v3, deletes, and writes system:cloud_health.
+    let rot_v2 = post_commit(
+        "tok-lead",
+        None,
+        vec![Precondition::NodeVersion {
+            id: SEAL.into(),
+            expected: 1,
+        }],
+        vec![CommitOp::PutNode {
+            id: Some(SEAL.into()),
+            tags: vec!["kind:system".into(), "visibility:owner_only".into()],
+            owner: OMITTED_ACTOR.into(),
+            body: json!({ "key_id": "k2" }),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rot_v2.status(), StatusCode::OK, "lead rotates v2");
+    let patch_v3 = post_commit(
+        "tok-lead",
+        None,
+        vec![Precondition::NodeVersion {
+            id: SEAL.into(),
+            expected: 2,
+        }],
+        vec![CommitOp::PatchNode {
+            id: SEAL.into(),
+            patch: json!({ "expires_at_ms": 1234 }),
+            actor: OMITTED_ACTOR.into(),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(patch_v3.status(), StatusCode::OK, "lead patches v3");
+    let del = post_commit(
+        "tok-lead",
+        None,
+        vec![],
+        vec![CommitOp::DeleteNode {
+            id: SEAL.into(),
+            actor: OMITTED_ACTOR.into(),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(del.status(), StatusCode::OK, "lead deletes seal key");
+
+    let health = post_commit(
+        "tok-lead",
+        None,
+        vec![],
+        vec![CommitOp::PutNode {
+            id: Some("system:cloud_health".into()),
+            tags: vec!["kind:system".into()],
+            owner: OMITTED_ACTOR.into(),
+            body: json!({ "ok": true }),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(health.status(), StatusCode::OK, "lead writes system:cloud_health");
+
+    handle.shutdown().await.unwrap();
+}

@@ -1599,6 +1599,8 @@ fn demoted_guest_cannot_read_owned_policy_or_privileged_nodes_and_events() {
         ("elev:1", &["kind:elevation"], true),
         ("channel_acl:sec", &["kind:channel_acl"], true),
         ("service:x", &["service_descriptor"], true),
+        ("system:maintenance", &["state", "maintenance"], true),
+        ("system:cloud_health", &["kind:system"], true),
         ("tool:y", &["tool"], true),
         ("agent:carol--bot", &["agent"], true),
         ("human:bob", &["kind:human"], true),
@@ -1823,6 +1825,7 @@ fn demoted_guest_cannot_read_owned_policy_or_privileged_nodes_and_events() {
         "elev:gone",
         "channel_acl:gone",
         "service:gone",
+        "system:gone",
         "tool:gone",
         "agent:gone",
         "human:gone",
@@ -2718,6 +2721,18 @@ fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
                     owner: "human:alice".into(),
                     body: json!({ "channel": "exec" }),
                 },
+                CommitOp::PutNode {
+                    id: Some("system:maintenance".into()),
+                    tags: vec!["state".into(), "maintenance".into()],
+                    owner: "human:dave".into(),
+                    body: json!({ "mode": "live" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("system:cloud_health".into()),
+                    tags: vec!["kind:system".into()],
+                    owner: "human:dave".into(),
+                    body: json!({ "ok": true }),
+                },
             ],
         )
         .expect("seed nodes");
@@ -2735,9 +2750,13 @@ fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
         ("human:alice", "msg:exec", true),
         ("human:alice", "channel:exec", true),
         ("human:alice", "channel_acl:exec", true),
+        ("human:alice", "system:maintenance", true),
+        ("human:alice", "system:cloud_health", true),
         // Active Member
         ("human:bob", "msg:intake", true),
         ("human:bob", "channel:intake", true),
+        ("human:bob", "system:maintenance", true),
+        ("human:bob", "system:cloud_health", true),
         ("human:bob", "msg:exec", false),
         ("human:bob", "channel:exec", false),
         ("human:bob", "channel_acl:exec", false),
@@ -2754,6 +2773,10 @@ fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
         ("human:dave", "rbac:absent", false),
         ("human:dave", "elev:absent", false),
         ("human:dave", "service:absent", false),
+        ("human:dave", "system:maintenance", false),
+        ("human:dave", "system:cloud_health", false),
+        ("human:dave", "system:absent", false),
+        ("human:dave", "system:host_seal_key", false),
         ("human:dave", "tool:absent", false),
         ("human:dave", "agent:absent", false),
         ("human:dave", "human:alice", false),
@@ -2796,6 +2819,21 @@ fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
                 "{who} Snapshot(NodeTagEntries({form:?}))"
             );
         }
+    }
+
+    // Team agent reads channel-less system:maintenance and system:cloud_health (not in intake ACL).
+    let lead_ctx = ctx_for("agent:lead", true);
+    for sys_id in ["system:maintenance", "system:cloud_health"] {
+        assert_eq!(
+            authz.can_read_target(&lead_ctx, &StoreRead::Node { id: sys_id.into() }, &read),
+            Ok(true),
+            "agent:lead Node({sys_id})"
+        );
+        assert_eq!(
+            authz.can_read_target(&lead_ctx, &nte(Some(sys_id), None), &read),
+            Ok(true),
+            "agent:lead NodeTagEntries({sys_id})"
+        );
     }
 
     // `Some("node:")` (and padded) is non-blank and strips to empty -> Ok(false),

@@ -56,9 +56,9 @@ pub fn is_declarative_policy_node_id(id: &str) -> bool {
 
 /// Wire-compatible mirror of the host's volatile boot-scoped HPKE public-key node
 /// (`specs/cloud.md` §4.3 Path A; carries public-key material only, never secrets).
-const HOST_SEAL_KEY_NODE_ID: &str = "system:host_seal_key";
+pub(super) const HOST_SEAL_KEY_NODE_ID: &str = "system:host_seal_key";
 /// Sole principal permitted to publish, read back, and CAS-rotate `system:host_seal_key`.
-const HOST_SEAL_KEY_WRITER_PRINCIPAL: &str = "agent:lead";
+pub(super) const HOST_SEAL_KEY_WRITER_PRINCIPAL: &str = "agent:lead";
 
 /// Returns `true` strictly when `principal` is `agent:lead` accessing its own
 /// `system:host_seal_key` public-key node (`owner == "agent:lead"`).

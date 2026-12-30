@@ -12868,3 +12868,479 @@ async fn state_is_human_owner_empty_roster_store_meta_and_default_principal() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn rbac_protects_system_maintenance_host_seal_key_and_guest_system_prefix() {
+    use impromptu_core::agent::SYSTEM_MAINTENANCE_NODE_ID;
+    use impromptu_services::secrets::{HOST_SEAL_KEY_NODE_ID, HOST_SEAL_KEY_WRITER_PRINCIPAL};
+    use impromptu_services::{
+        ensure_channel_acl_table, ensure_store_members_table, Rbac, RbacConfig, StoreMember,
+        StoreMemberRole, StoreMemberStatus,
+    };
+    use impromptu_store::{
+        in_memory_store, CommitOp, Precondition, OMITTED_ACTOR, PERMISSION_DENIED_PREFIX,
+        STORE_PRINCIPAL,
+    };
+
+    let make_ops = |id: &str,
+                    tags: &[&str],
+                    body: serde_json::Value,
+                    patch: serde_json::Value,
+                    rm_tag: &str| {
+        [
+            (
+                "PutNode",
+                CommitOp::PutNode {
+                    id: Some(id.to_string()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    owner: OMITTED_ACTOR.to_string(),
+                    body,
+                },
+            ),
+            (
+                "PatchNode",
+                CommitOp::PatchNode {
+                    id: id.to_string(),
+                    patch,
+                    actor: OMITTED_ACTOR.to_string(),
+                },
+            ),
+            (
+                "DeleteNode",
+                CommitOp::DeleteNode {
+                    id: id.to_string(),
+                    actor: OMITTED_ACTOR.to_string(),
+                },
+            ),
+            (
+                "AddTags",
+                CommitOp::AddTags {
+                    id: id.to_string(),
+                    tags: vec!["extra".to_string()],
+                    actor: OMITTED_ACTOR.to_string(),
+                },
+            ),
+            (
+                "RemoveTags",
+                CommitOp::RemoveTags {
+                    id: id.to_string(),
+                    tags: vec![rm_tag.to_string()],
+                    actor: OMITTED_ACTOR.to_string(),
+                },
+            ),
+        ]
+    };
+
+    let store = in_memory_store().with_multi_user(true).unwrap();
+    ensure_channel_acl_table(&store).unwrap();
+    ensure_store_members_table(&store).unwrap();
+    let mut intake = ChannelAcl::new(
+        "intake",
+        vec![PrincipalRole::Guest],
+        vec![PrincipalRole::Guest],
+        vec![],
+        vec![],
+        false,
+    );
+    intake.updated_by = "human:alice".into();
+    let mut seed = vec![CommitOp::table_put(STORE_PRINCIPAL, &intake, false).unwrap()];
+    for (p, role) in [
+        ("human:alice", StoreMemberRole::Owner),
+        ("human:bob", StoreMemberRole::Admin),
+        ("human:carol", StoreMemberRole::Member),
+        ("human:dave", StoreMemberRole::Guest),
+    ] {
+        let row = StoreMember::new(p, role, StoreMemberStatus::Active, 1);
+        seed.push(CommitOp::table_put(STORE_PRINCIPAL, &row, false).unwrap());
+    }
+    store.backend().commit(&[], &seed).unwrap();
+
+    let rbac = Rbac::new(RbacConfig {
+        enabled: true,
+        enforce_channel_acls: true,
+        ..RbacConfig::default()
+    });
+    let sf = Some(store.scoped_state_fn(STORE_PRINCIPAL));
+
+    // 1. Guest in a write_roles=[Guest] channel is denied PutNode on all system:* IDs,
+    //    while normal msg:* replies succeed.
+    for sys_id in [
+        SYSTEM_MAINTENANCE_NODE_ID,
+        " system:maintenance ",
+        HOST_SEAL_KEY_NODE_ID,
+        " system:host_seal_key ",
+        "system:cloud_health",
+        "system:future",
+    ] {
+        let op = CommitOp::PutNode {
+            id: Some(sys_id.into()),
+            tags: vec!["message".into(), "channel:intake".into()],
+            owner: "human:dave".into(),
+            body: json!({ "body": "hi", "channel": "intake", "mode": "draining" }),
+        };
+        let err = rbac
+            .validate_commit("human:dave", &[op], &json!({}), &sf)
+            .await
+            .expect_err(&format!("guest PutNode {sys_id:?} must fail"));
+        assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{sys_id:?}: {err}");
+    }
+    rbac.validate_commit(
+        "human:dave",
+        &[CommitOp::PutNode {
+            id: Some("msg:guest-ok".into()),
+            tags: vec!["message".into(), "channel:intake".into()],
+            owner: "human:dave".into(),
+            body: json!({ "body": "hello", "channel": "intake" }),
+        }],
+        &json!({}),
+        &sf,
+    )
+    .await
+    .expect("guest msg:* reply in writable channel stays allowed");
+
+    // 2. system:maintenance: deny Admin, Member, Guest, Request-clamped Owner, and all agents
+    //    across all 5 ops (absent and existing draining, exact and padded IDs).
+    let maint_denied: &[(&str, serde_json::Value)] = &[
+        ("human:bob", json!({})),
+        ("human:carol", json!({})),
+        ("human:dave", json!({})),
+        ("human:alice", json!({ "provenance": "request" })),
+        ("agent:lead", json!({})),
+        ("agent:worker", json!({})),
+        ("agent:alice--lead", json!({})),
+    ];
+    for present in [false, true] {
+        if present {
+            store
+                .backend()
+                .commit(
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(SYSTEM_MAINTENANCE_NODE_ID.into()),
+                        tags: vec!["state".into(), "maintenance".into()],
+                        owner: STORE_PRINCIPAL.into(),
+                        body: json!({ "mode": "draining" }),
+                    }],
+                )
+                .unwrap();
+        }
+        let target_mode = if present { "live" } else { "draining" };
+        for (who, meta) in maint_denied {
+            for target in [SYSTEM_MAINTENANCE_NODE_ID, " system:maintenance "] {
+                let cas0 = [Precondition::NodeVersion {
+                    id: target.into(),
+                    expected: 0,
+                }];
+                let pre = if present { &[][..] } else { &cas0[..] };
+                for (op_name, op) in make_ops(
+                    target,
+                    &["state", "maintenance"],
+                    json!({ "mode": target_mode }),
+                    json!({ "mode": target_mode }),
+                    "maintenance",
+                ) {
+                    let err = rbac
+                        .validate_commit_with_preconditions(who, pre, &[op], meta, &sf)
+                        .await
+                        .expect_err(&format!(
+                            "maint present={present} {who} {op_name} {target:?}"
+                        ));
+                    assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{who} {op_name}: {err}");
+                }
+            }
+        }
+        for allowed in ["human:alice", STORE_PRINCIPAL, "system"] {
+            let op = CommitOp::PutNode {
+                id: Some(SYSTEM_MAINTENANCE_NODE_ID.into()),
+                tags: vec!["state".into(), "maintenance".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "mode": target_mode }),
+            };
+            rbac.validate_commit(allowed, &[op], &json!({}), &sf)
+                .await
+                .unwrap_or_else(|e| panic!("maint present={present} {allowed}: {e}"));
+        }
+    }
+
+    // SingleUser parity: human:owner and SingleUser owner succeed; agent:lead denied.
+    let su_rbac = Rbac::new(RbacConfig {
+        enabled: true,
+        tenancy: Some(TenancyMode::single_user("human:alice")),
+        ..RbacConfig::default()
+    });
+    let su_maint = CommitOp::PutNode {
+        id: Some(SYSTEM_MAINTENANCE_NODE_ID.into()),
+        tags: vec!["state".into(), "maintenance".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "mode": "draining" }),
+    };
+    su_rbac
+        .validate_commit("human:alice", std::slice::from_ref(&su_maint), &json!({}), &None)
+        .await
+        .expect("SingleUser owner writes system:maintenance");
+    Rbac::new(RbacConfig::default())
+        .validate_commit("human:owner", std::slice::from_ref(&su_maint), &json!({}), &None)
+        .await
+        .expect("default SingleUser human:owner writes system:maintenance");
+    assert!(su_rbac
+        .validate_commit("agent:lead", &[su_maint], &json!({}), &None)
+        .await
+        .is_err());
+
+    // 3. system:host_seal_key: deny Owner, Admin, Member, Guest, other agents, store, and system
+    //    across all 5 ops (absent and present, exact and padded IDs).
+    let seal_denied = [
+        "human:alice",
+        "human:bob",
+        "human:carol",
+        "human:dave",
+        "agent:worker",
+        "agent:alice--lead",
+        STORE_PRINCIPAL,
+        "system",
+    ];
+    let seal_cas0 = [Precondition::NodeVersion {
+        id: HOST_SEAL_KEY_NODE_ID.into(),
+        expected: 0,
+    }];
+    for who in seal_denied {
+        for target in [HOST_SEAL_KEY_NODE_ID, " system:host_seal_key "] {
+            for pre in [&[][..], &seal_cas0[..]] {
+                for (op_name, op) in make_ops(
+                    target,
+                    &["kind:system", "visibility:owner_only"],
+                    json!({ "key_id": "bad" }),
+                    json!({ "key_id": "bad" }),
+                    "visibility:owner_only",
+                ) {
+                    let err = rbac
+                        .validate_commit_with_preconditions(who, pre, &[op], &json!({}), &sf)
+                        .await
+                        .expect_err(&format!("seal absent {who} {op_name} {target:?}"));
+                    assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{who} {op_name}: {err}");
+                }
+            }
+        }
+    }
+
+    // Absent / create-if-absent / state: None / untagged PatchNode & bad PutNode for agent:lead.
+    let patch_seal = CommitOp::PatchNode {
+        id: HOST_SEAL_KEY_NODE_ID.into(),
+        patch: json!({ "key_id": "k-patch", "visibility": "owner_only" }),
+        actor: OMITTED_ACTOR.into(),
+    };
+    for pre in [&[][..], &seal_cas0[..]] {
+        let err = rbac
+            .validate_commit_with_preconditions(
+                HOST_SEAL_KEY_WRITER_PRINCIPAL,
+                pre,
+                std::slice::from_ref(&patch_seal),
+                &json!({}),
+                &sf,
+            )
+            .await
+            .expect_err(&format!("seal absent PatchNode pre={}", pre.len()));
+        assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{err}");
+    }
+    let err = Rbac::new(RbacConfig::default())
+        .validate_commit(
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+            std::slice::from_ref(&patch_seal),
+            &json!({}),
+            &None,
+        )
+        .await
+        .expect_err("seal PatchNode with state: None must fail closed");
+    assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{err}");
+
+    for (label, tags, body) in [
+        ("empty", vec![], json!({ "key_id": "k0" })),
+        ("missing", vec!["kind:system".to_string()], json!({ "key_id": "k0" })),
+        (
+            "body-only",
+            vec!["kind:system".to_string()],
+            json!({ "key_id": "k0", "visibility": "owner_only" }),
+        ),
+        (
+            "space-after-colon",
+            vec!["visibility: owner_only".to_string()],
+            json!({ "key_id": "k0" }),
+        ),
+        (
+            "double-prefix",
+            vec!["visibility:visibility:owner_only".to_string()],
+            json!({ "key_id": "k0" }),
+        ),
+    ] {
+        let err = rbac
+            .validate_commit(
+                HOST_SEAL_KEY_WRITER_PRINCIPAL,
+                &[CommitOp::PutNode {
+                    id: Some(HOST_SEAL_KEY_NODE_ID.into()),
+                    tags,
+                    owner: OMITTED_ACTOR.into(),
+                    body,
+                }],
+                &json!({}),
+                &sf,
+            )
+            .await
+            .expect_err(&format!("seal PutNode {label}"));
+        assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{label}: {err}");
+    }
+
+    // Intra-batch [PutNode(owner_only), PatchNode] succeeds (even with expected: 0 and state: None in SU).
+    let put_seal = CommitOp::PutNode {
+        id: Some(HOST_SEAL_KEY_NODE_ID.into()),
+        tags: vec!["kind:system".into(), "visibility:owner_only".into()],
+        owner: HOST_SEAL_KEY_WRITER_PRINCIPAL.into(),
+        body: json!({ "key_id": "k1" }),
+    };
+    rbac.validate_commit_with_preconditions(
+        HOST_SEAL_KEY_WRITER_PRINCIPAL,
+        &seal_cas0,
+        &[put_seal.clone(), patch_seal.clone()],
+        &json!({}),
+        &sf,
+    )
+    .await
+    .expect("[PutNode(owner_only), PatchNode] must succeed");
+    Rbac::new(RbacConfig::default())
+        .validate_commit_with_preconditions(
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+            &seal_cas0,
+            &[put_seal.clone(), patch_seal.clone()],
+            &json!({}),
+            &None,
+        )
+        .await
+        .expect("[PutNode(owner_only), PatchNode] with state: None in SU must succeed");
+
+    // Untagged existing node: PatchNode fails closed.
+    store
+        .backend()
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(HOST_SEAL_KEY_NODE_ID.into()),
+                tags: vec!["kind:system".into()],
+                owner: HOST_SEAL_KEY_WRITER_PRINCIPAL.into(),
+                body: json!({ "key_id": "untagged", "visibility": "owner_only" }),
+            }],
+        )
+        .unwrap();
+    let err = rbac
+        .validate_commit(
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+            std::slice::from_ref(&patch_seal),
+            &json!({}),
+            &sf,
+        )
+        .await
+        .expect_err("seal PatchNode on untagged existing node must fail");
+    assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{err}");
+
+    // Tagged existing node: non-lead denied, create-if-absent PatchNode denied,
+    // [DeleteNode, PatchNode] denied, RemoveTags variants denied; lead PatchNode/PutNode/DeleteNode ok.
+    store.backend().commit(&[], std::slice::from_ref(&put_seal)).unwrap();
+    for who in seal_denied {
+        for (op_name, op) in make_ops(
+            HOST_SEAL_KEY_NODE_ID,
+            &["kind:system", "visibility:owner_only"],
+            json!({ "key_id": "swap" }),
+            json!({ "key_id": "swap" }),
+            "visibility:owner_only",
+        ) {
+            let err = rbac
+                .validate_commit(who, &[op], &json!({}), &sf)
+                .await
+                .expect_err(&format!("seal present {who} {op_name}"));
+            assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{who} {op_name}: {err}");
+        }
+    }
+    let err = rbac
+        .validate_commit_with_preconditions(
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+            &seal_cas0,
+            std::slice::from_ref(&patch_seal),
+            &json!({}),
+            &sf,
+        )
+        .await
+        .expect_err("create-if-absent PatchNode on existing seal key must fail");
+    assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{err}");
+    let err = rbac
+        .validate_commit(
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+            &[
+                CommitOp::DeleteNode {
+                    id: HOST_SEAL_KEY_NODE_ID.into(),
+                    actor: OMITTED_ACTOR.into(),
+                },
+                patch_seal.clone(),
+            ],
+            &json!({}),
+            &sf,
+        )
+        .await
+        .expect_err("[DeleteNode, PatchNode] must fail");
+    assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{err}");
+    for strip in [
+        "visibility:owner_only",
+        "visibility:owner-only",
+        " VISIBILITY:OWNER_ONLY ",
+        "  Visibility:Owner-Only\t",
+        "visibility:owner only",
+    ] {
+        let err = rbac
+            .validate_commit(
+                HOST_SEAL_KEY_WRITER_PRINCIPAL,
+                &[CommitOp::RemoveTags {
+                    id: HOST_SEAL_KEY_NODE_ID.into(),
+                    tags: vec![strip.into()],
+                    actor: OMITTED_ACTOR.into(),
+                }],
+                &json!({}),
+                &sf,
+            )
+            .await
+            .expect_err(&format!("RemoveTags {strip:?}"));
+        assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{strip:?}: {err}");
+    }
+    rbac.validate_commit(
+        HOST_SEAL_KEY_WRITER_PRINCIPAL,
+        std::slice::from_ref(&patch_seal),
+        &json!({}),
+        &sf,
+    )
+    .await
+    .expect("lead PatchNode on existing owner_only seal key succeeds");
+    rbac.validate_commit(
+        HOST_SEAL_KEY_WRITER_PRINCIPAL,
+        &[CommitOp::DeleteNode {
+            id: HOST_SEAL_KEY_NODE_ID.into(),
+            actor: OMITTED_ACTOR.into(),
+        }],
+        &json!({}),
+        &sf,
+    )
+    .await
+    .expect("lead DeleteNode on seal key succeeds");
+
+    // 4. system:cloud_health stays writable by agent:lead, MultiUser non-Guest, and SU human:owner.
+    let health_op = CommitOp::PutNode {
+        id: Some("system:cloud_health".into()),
+        tags: vec!["kind:system".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "status": "healthy" }),
+    };
+    for who in ["agent:lead", "human:alice", "human:bob", "human:carol"] {
+        rbac.validate_commit(who, std::slice::from_ref(&health_op), &json!({}), &sf)
+            .await
+            .unwrap_or_else(|e| panic!("cloud_health {who}: {e}"));
+    }
+    Rbac::new(RbacConfig::default())
+        .validate_commit("human:owner", &[health_op], &json!({}), &None)
+        .await
+        .expect("SU human:owner writes system:cloud_health");
+}
