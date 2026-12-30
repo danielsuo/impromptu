@@ -3,7 +3,8 @@
 //! `*scratch*`, and owner-only admin routes.
 
 use crate::auth::{
-    compose_read_authorizers, AuthContext, AuthScope, AuthTransport, Principal, PrincipalKind,
+    compose_read_authorizers, is_multi_user_store_meta, AuthContext, AuthScope, AuthTransport,
+    Principal, PrincipalKind,
 };
 use crate::config::{
     ApiError, ErrorCode, HelloLimits, HelloPush, HelloResponse, BASE_DISCOVERY_CAPABILITIES,
@@ -20,8 +21,8 @@ use crate::query_sync::{
 };
 use crate::rev_index::{collect_incoming_descendant_ids, RevScope, RevSource};
 use crate::scoped_tokens::{
-    single_header_str, sync_revoked_members_after_commit, TokenStoreCtx, DIRECTIVE_TOKEN_HEADER,
-    EFFECTIVE_PROVENANCE_HEADER,
+    require_active_owner_or_admin, single_header_str, sync_revoked_members_after_commit,
+    TokenStoreCtx, DIRECTIVE_TOKEN_HEADER, EFFECTIVE_PROVENANCE_HEADER,
 };
 use crate::scopes::{
     check_scoped_store_live, event_touches_scope_descriptor, map_scoped_commit_err,
@@ -42,6 +43,7 @@ use impromptu_core::state::{
     StoreBackend, StoreExportRequest, StoreRead, StoreReadResult, StoreSyncMeta, TableSpec,
     TaggedPageQuery, MAX_NODE_PUT_INLINE_BODY_BYTES, MAX_SNAPSHOT_READS, STORE_MEMBERS_TABLE,
 };
+use impromptu_store::backend::store_members_is_populated;
 use impromptu_store::{rpc_error_to_commit, simulate_scratch_commit, SessionReadPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1176,6 +1178,26 @@ fn provenance_header_value(prov: CommitProvenance) -> &'static str {
     }
 }
 
+fn clamp_provenance_to_request(prov: Option<CommitProvenance>) -> CommitProvenance {
+    prov.map_or(CommitProvenance::Request, |p| {
+        p.min(CommitProvenance::Request)
+    })
+}
+
+fn clamp_human_commit_meta(
+    meta: &mut CommitMeta,
+    clamp_human: bool,
+    drop_admin_privilege: bool,
+) {
+    if !clamp_human {
+        return;
+    }
+    meta.provenance = Some(clamp_provenance_to_request(meta.provenance));
+    if drop_admin_privilege || meta.caller_privilege == Some(CommitPrivilege::Owner) {
+        meta.caller_privilege = Some(CommitPrivilege::None);
+    }
+}
+
 /// Executes an authorized commit through the Store's single-hook pipeline,
 /// shared by `POST /api/v1/commit`, fenced leases, and blob pointer commits.
 pub(crate) async fn execute_authorized_commit(
@@ -1261,6 +1283,15 @@ async fn execute_authorized_commit_with_directive(
 
     let raw_wake_token = req.wake_token.clone();
     let requested_provenance = req.provenance;
+    let is_human = matches!(auth.identity.principal, Principal::Human(_));
+    let human_drop_admin =
+        is_human && (auth.identity.has_peer_or_ro_ceiling() || auth.scoped_store.is_some());
+    let clamp_human = is_human && (!auth.identity.scope.is_owner() || human_drop_admin);
+    let (pre_provenance, pre_caller_privilege) = if clamp_human {
+        (Some(clamp_provenance_to_request(req.provenance)), None)
+    } else {
+        (req.provenance, req.caller_privilege)
+    };
     let mut meta = auth
         .session
         .stamp_commit_meta_for_store(
@@ -1272,9 +1303,9 @@ async fn execute_authorized_commit_with_directive(
                 request_hash: None,
                 delegated_tags: allowed_roles,
                 initiating_principal: req.initiating_principal,
-                provenance: req.provenance,
+                provenance: pre_provenance,
                 wake_token: req.wake_token,
-                caller_privilege: req.caller_privilege,
+                caller_privilege: pre_caller_privilege,
                 wake_verified: false,
             },
         )
@@ -1324,11 +1355,12 @@ async fn execute_authorized_commit_with_directive(
         }
     } else if matches!(auth.identity.principal, Principal::Agent(_)) {
         // Remote agent HTTP calls without a valid Directive/wake token are clamped <= Request.
-        let ceil = CommitProvenance::Request;
-        let clamped = meta.provenance.map_or(ceil, |p| p.min(ceil));
-        meta.provenance = Some(clamped);
+        meta.provenance = Some(clamp_provenance_to_request(meta.provenance));
         meta.caller_privilege = Some(CommitPrivilege::None);
     }
+    // Re-apply the human credential ceiling unconditionally so neither post-stamp
+    // resolution nor `wake_verified` can widen a non-owner, restricted, or scoped human.
+    clamp_human_commit_meta(&mut meta, clamp_human, human_drop_admin);
 
     // `wake_verified` is `#[serde(skip)]`; re-attach the verified token across
     // an authoritative remote RPC backend strictly when verification succeeded.
@@ -1626,17 +1658,41 @@ pub(crate) async fn handle_tables_ensure(
     let policy = auth.session.read_policy();
     let backend = Arc::clone(state.store.backend());
     let scoped_store = auth.scoped_store.clone();
+    let identity = auth.identity.clone();
+    let server_mu = state.server_auth.is_multi_user();
     let count = req.tables.len();
     run_blocking(move || {
         if let Some(ref scoped) = scoped_store {
             check_scoped_store_live(scoped)?;
         }
+        let mut store_members_checked = false;
         for spec in &req.tables {
-            if is_builtin_store_table(&spec.name)
-                || (scoped_store.is_some()
-                    && spec.name.trim().eq_ignore_ascii_case(STORE_MEMBERS_TABLE))
-            {
+            let is_store_members = spec.name.trim().eq_ignore_ascii_case(STORE_MEMBERS_TABLE);
+            if is_builtin_store_table(&spec.name) || (scoped_store.is_some() && is_store_members) {
                 return Err(ApiError::forbidden());
+            }
+            if is_store_members && !store_members_checked {
+                let effective_mu = server_mu
+                    || store_members_is_populated(backend.as_ref())
+                        .map_err(|_| ApiError::internal())?
+                    || is_multi_user_store_meta(backend.as_ref())?;
+                if effective_mu {
+                    require_active_owner_or_admin(
+                        backend.as_ref(),
+                        true,
+                        &identity,
+                        "permission denied",
+                        None,
+                    )
+                    .map_err(|e| {
+                        if e.status == StatusCode::FORBIDDEN {
+                            ApiError::forbidden()
+                        } else {
+                            e
+                        }
+                    })?;
+                }
+                store_members_checked = true;
             }
             policy
                 .authorize_ensure_table_for_backend(backend.as_ref(), &spec.name)
@@ -1739,4 +1795,454 @@ pub(crate) async fn handle_admin_prune_events(
     );
     stamp_sync_headers(&mut resp, &meta);
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthenticatedIdentity, DigestTokenAuthBackend};
+    use crate::config::{ServerRole, StoreHttpConfig};
+    use crate::device_auth::DeviceScope;
+    use crate::invites::InviteStore;
+    use crate::relay::RelayHub;
+    use crate::scoped_tokens::{
+        full_store_members_table_spec, ScopedTokenConfig, ScopedTokenStore, TokenAccessMode,
+    };
+    use crate::sse::SseHub;
+    use crate::traces::TraceHub;
+    use impromptu_core::state::{
+        epoch_now_ms, ColSpec, ColType, Handle, SqlVal, StoreSubscription, TableSchema,
+        OMITTED_ACTOR,
+    };
+    use impromptu_store::{
+        mint_wake_token, MemoryBackend, Store, StoreServerAuth, StoreSessionAuth, WakeTokenClaims,
+    };
+    use std::sync::atomic::AtomicU16;
+    use std::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+    use zeroize::Zeroizing;
+
+    struct RecordingRemoteBackend {
+        inner: MemoryBackend,
+        metas: Mutex<Vec<CommitMeta>>,
+        store_members_reads: Mutex<usize>,
+        store_meta_reads: Mutex<usize>,
+    }
+
+    impl RecordingRemoteBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryBackend::new(),
+                metas: Mutex::new(Vec::new()),
+                store_members_reads: Mutex::new(0),
+                store_meta_reads: Mutex::new(0),
+            })
+        }
+
+        fn take_last_meta(&self) -> CommitMeta {
+            self.metas.lock().unwrap().pop().expect("recorded commit meta")
+        }
+
+        fn reset_read_counts(&self) {
+            *self.store_members_reads.lock().unwrap() = 0;
+            *self.store_meta_reads.lock().unwrap() = 0;
+        }
+
+        fn read_counts(&self) -> (usize, usize) {
+            (
+                *self.store_members_reads.lock().unwrap(),
+                *self.store_meta_reads.lock().unwrap(),
+            )
+        }
+    }
+
+    impl StoreBackend for RecordingRemoteBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+
+        fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+
+        fn commit_with_meta(
+            &self,
+            caller: &str,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+            meta: &CommitMeta,
+        ) -> Result<CommitResult, CommitError> {
+            self.metas.lock().unwrap().push(meta.clone());
+            self.inner.commit_with_meta(caller, pre, ops, meta)
+        }
+
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            if matches!(&req, StoreRead::Node { id } if id.trim() == "store:meta") {
+                *self.store_meta_reads.lock().unwrap() += 1;
+            }
+            self.inner.read(req)
+        }
+
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            if spec.name.trim().eq_ignore_ascii_case(STORE_MEMBERS_TABLE) {
+                *self.store_members_reads.lock().unwrap() += 1;
+            }
+            self.inner.try_read_table_spec(spec, req)
+        }
+
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+
+        fn now_ms(&self) -> i64 {
+            self.inner.now_ms()
+        }
+
+        fn is_remote_rpc(&self) -> bool {
+            true
+        }
+    }
+
+    fn seed_member(backend: &MemoryBackend, principal: &str, role: &str) {
+        backend
+            .ensure_table_spec(&full_store_members_table_spec())
+            .unwrap();
+        let now = epoch_now_ms();
+        let values = BTreeMap::from([
+            ("principal".into(), SqlVal::Text(principal.into())),
+            ("external_iss".into(), SqlVal::Null),
+            ("external_sub".into(), SqlVal::Null),
+            ("role".into(), SqlVal::Text(role.into())),
+            ("status".into(), SqlVal::Text("active".into())),
+            ("invited_by".into(), SqlVal::Null),
+            ("joined_at_ms".into(), SqlVal::Int(now)),
+            ("updated_at_ms".into(), SqlVal::Int(now)),
+        ]);
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: STORE_MEMBERS_TABLE.into(),
+                    pk: SqlVal::Text(principal.into()),
+                    values,
+                    actor: "store".into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+    }
+
+    fn make_test_state(
+        backend: Arc<RecordingRemoteBackend>,
+        secret: [u8; 32],
+        multi_user: bool,
+    ) -> AppState {
+        let store = Store::from_backend_unhooked(backend);
+        let uid = store.sync_meta().unwrap().store_uid;
+        let config = StoreHttpConfig::default();
+        let scoped_tokens =
+            ScopedTokenStore::in_memory("inst_handlers_ut", &uid, ScopedTokenConfig::default())
+                .unwrap();
+        let invites = InviteStore::in_memory(&uid).unwrap();
+        AppState {
+            store,
+            server_auth: StoreServerAuth::with_secret(secret, None).with_multi_user(multi_user),
+            auth_backend: Arc::new(DigestTokenAuthBackend::new("inst_handlers_ut")),
+            device_auth: None,
+            scoped_tokens,
+            invites,
+            tailscale_bin: None,
+            bound_port: Arc::new(AtomicU16::new(0)),
+            op_renew_handler: None,
+            exchange_secret: [0x11u8; 32],
+            scope_token_secret: Arc::new(Zeroizing::new([0x22u8; 32])),
+            role: ServerRole::store(),
+            display_name: None,
+            server_version: "test".into(),
+            min_protocol_version: 1,
+            extra_capabilities: Arc::new(Vec::new()),
+            boot_id: "boot_test".into(),
+            rev_epoch: "rev_test".into(),
+            rev_state_dir: None,
+            sse_hub: Arc::new(SseHub::new(16, 16)),
+            trace_hub: Arc::new(TraceHub::new(&config.traces)),
+            relay_hub: Arc::new(RelayHub::new()),
+            push: None,
+            oidc: None,
+            shutdown: CancellationToken::new(),
+            config: Arc::new(config),
+        }
+    }
+
+    fn note_commit_req(
+        id: &str,
+        provenance: Option<CommitProvenance>,
+        caller_privilege: Option<CommitPrivilege>,
+    ) -> CommitRequest {
+        CommitRequest {
+            ops: vec![CommitOp::PutNode {
+                id: Some(id.to_string()),
+                tags: vec!["note".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "ok": true }),
+            }],
+            provenance,
+            caller_privilege,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_human_commit_clamps_owner_scope_with_peer_or_ro_ceiling_and_wake_verified() {
+        let secret = [0x77u8; 32];
+        let spy = RecordingRemoteBackend::new();
+        seed_member(&spy.inner, "human:alice", "owner");
+        seed_member(&spy.inner, "human:adm", "admin");
+        let state = make_test_state(Arc::clone(&spy), secret, true);
+
+        let cases = [
+            ("owner-dev-peer", "human:alice", Some(DeviceScope::Peer), None, false),
+            ("owner-dev-ro", "human:alice", Some(DeviceScope::ReadOnly), None, false),
+            ("owner-tok-ro", "human:alice", None, Some(TokenAccessMode::Ro), false),
+            ("owner-scoped", "human:alice", None, None, true),
+            ("admin-dev-peer", "human:adm", Some(DeviceScope::Peer), None, false),
+            ("admin-tok-ro", "human:adm", None, Some(TokenAccessMode::Ro), false),
+            ("admin-scoped", "human:adm", None, None, true),
+        ];
+        for (label, principal, dev_scope, tok_mode, is_scoped) in cases {
+            let mut identity = AuthenticatedIdentity::new(
+                Principal::parse(principal).unwrap(),
+                AuthScope::Owner,
+                AuthTransport::Bearer,
+            );
+            identity.device_scope = dev_scope;
+            identity.token_mode = tok_mode;
+            let session =
+                StoreSessionAuth::for_principal(state.server_auth.clone(), principal).unwrap();
+            let auth = AuthContext {
+                identity,
+                session,
+                scoped_store: is_scoped.then(|| state.store.clone()),
+            };
+            let (_, eff_prov) = execute_authorized_commit_with_directive(
+                &state,
+                &auth,
+                note_commit_req(
+                    &format!("note:{label}"),
+                    Some(CommitProvenance::Directive),
+                    Some(CommitPrivilege::Owner),
+                ),
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let meta = spy.take_last_meta();
+            assert_eq!(eff_prov, Some(CommitProvenance::Request), "{label}");
+            assert_eq!(
+                (meta.provenance, meta.caller_privilege),
+                (Some(CommitProvenance::Request), Some(CommitPrivilege::None)),
+                "{label}"
+            );
+
+            // Explicit UntrustedData is never widened to Request.
+            let (_, untrusted_prov) = execute_authorized_commit_with_directive(
+                &state,
+                &auth,
+                note_commit_req(
+                    &format!("note:{label}-u"),
+                    Some(CommitProvenance::UntrustedData),
+                    Some(CommitPrivilege::Owner),
+                ),
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label} untrusted: {e:?}"));
+            let umeta = spy.take_last_meta();
+            assert_eq!(untrusted_prov, Some(CommitProvenance::UntrustedData), "{label}");
+            assert_eq!(
+                (umeta.provenance, umeta.caller_privilege),
+                (Some(CommitProvenance::UntrustedData), Some(CommitPrivilege::None)),
+                "{label}"
+            );
+        }
+
+        // Unscoped AuthScope::Owner without ceiling stays Directive/Owner; non-restricted
+        // AuthScope::Peer admin keeps Request/Admin.
+        for (label, principal, scope, dev_scope, want) in [
+            (
+                "owner-full",
+                "human:alice",
+                AuthScope::Owner,
+                Some(DeviceScope::Full),
+                (Some(CommitProvenance::Directive), Some(CommitPrivilege::Owner)),
+            ),
+            (
+                "admin-peer-full",
+                "human:adm",
+                AuthScope::Peer,
+                Some(DeviceScope::Full),
+                (Some(CommitProvenance::Request), Some(CommitPrivilege::Admin)),
+            ),
+        ] {
+            let mut identity = AuthenticatedIdentity::new(
+                Principal::parse(principal).unwrap(),
+                scope,
+                AuthTransport::Bearer,
+            );
+            identity.device_scope = dev_scope;
+            let session =
+                StoreSessionAuth::for_principal(state.server_auth.clone(), principal).unwrap();
+            let auth = AuthContext {
+                identity,
+                session,
+                scoped_store: None,
+            };
+            let (_, eff_prov) = execute_authorized_commit_with_directive(
+                &state,
+                &auth,
+                note_commit_req(&format!("note:{label}"), None, None),
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let meta = spy.take_last_meta();
+            assert_eq!(eff_prov, want.0, "{label}");
+            assert_eq!((meta.provenance, meta.caller_privilege), want, "{label}");
+        }
+
+        // Even if a session verifies a Directive wake_token (meta.wake_verified == true),
+        // a restricted Principal::Human identity stays clamped to (Request, None).
+        for (idx, (label, scope, dev_scope, tok_mode)) in [
+            ("wake-peer", AuthScope::Peer, None, None),
+            ("wake-owner-dev-peer", AuthScope::Owner, Some(DeviceScope::Peer), None),
+            ("wake-owner-tok-ro", AuthScope::Owner, None, Some(TokenAccessMode::Ro)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut identity = AuthenticatedIdentity::new(
+                Principal::parse("human:alice").unwrap(),
+                scope,
+                AuthTransport::Bearer,
+            );
+            identity.device_scope = dev_scope;
+            identity.token_mode = tok_mode;
+            let session = StoreSessionAuth::new(state.server_auth.clone());
+            session
+                .verify_hello(Some(&hex::encode(secret)), None)
+                .unwrap();
+            let auth = AuthContext {
+                identity,
+                session,
+                scoped_store: None,
+            };
+            let wt = mint_wake_token(
+                &secret,
+                None,
+                &WakeTokenClaims {
+                    agent_principal: "agent:alice--w1".into(),
+                    initiating_principal: "human:alice".into(),
+                    provenance: CommitProvenance::Directive,
+                    event_seq: 100 + idx as u64,
+                    expires_at_ms: spy.now_ms() + 60_000,
+                },
+            )
+            .unwrap();
+            let mut req = note_commit_req(
+                &format!("note:{label}"),
+                None,
+                Some(CommitPrivilege::Owner),
+            );
+            req.caller = Some("agent:alice--w1".into());
+            req.wake_token = Some(wt);
+            let (_, eff_prov) =
+                execute_authorized_commit_with_directive(&state, &auth, req, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let meta = spy.take_last_meta();
+            assert!(meta.wake_verified, "{label}: expected wake_verified branch");
+            assert_eq!(eff_prov, Some(CommitProvenance::Request), "{label}");
+            assert_eq!(
+                (meta.provenance, meta.caller_privilege),
+                (Some(CommitProvenance::Request), Some(CommitPrivilege::None)),
+                "{label}"
+            );
+        }
+
+        // Direct post-stamp helper check: even when a stamped meta arrives with
+        // wake_verified=true and Directive/Owner, clamping drops it to Request/None
+        // (and preserves Admin only when drop_admin_privilege is false).
+        let mut synthetic = CommitMeta {
+            provenance: Some(CommitProvenance::Directive),
+            caller_privilege: Some(CommitPrivilege::Owner),
+            wake_verified: true,
+            ..Default::default()
+        };
+        clamp_human_commit_meta(&mut synthetic, true, false);
+        assert_eq!(
+            (synthetic.provenance, synthetic.caller_privilege),
+            (Some(CommitProvenance::Request), Some(CommitPrivilege::None))
+        );
+        let mut synthetic_admin = CommitMeta {
+            provenance: Some(CommitProvenance::Directive),
+            caller_privilege: Some(CommitPrivilege::Admin),
+            wake_verified: true,
+            ..Default::default()
+        };
+        clamp_human_commit_meta(&mut synthetic_admin, true, false);
+        assert_eq!(
+            (synthetic_admin.provenance, synthetic_admin.caller_privilege),
+            (Some(CommitProvenance::Request), Some(CommitPrivilege::Admin))
+        );
+        clamp_human_commit_meta(&mut synthetic_admin, true, true);
+        assert_eq!(
+            (synthetic_admin.provenance, synthetic_admin.caller_privilege),
+            (Some(CommitProvenance::Request), Some(CommitPrivilege::None))
+        );
+
+        // Direct handle_tables_ensure for non-store_members incurs 0 store_members/store:meta reads.
+        let su_spy = RecordingRemoteBackend::new();
+        let su_state = make_test_state(Arc::clone(&su_spy), secret, false);
+        let su_id = AuthenticatedIdentity::new(
+            Principal::parse("human:owner").unwrap(),
+            AuthScope::Owner,
+            AuthTransport::Bearer,
+        );
+        let su_auth = AuthContext {
+            identity: su_id,
+            session: StoreSessionAuth::for_principal(su_state.server_auth.clone(), "human:owner")
+                .unwrap(),
+            scoped_store: None,
+        };
+        su_spy.reset_read_counts();
+        let resp = handle_tables_ensure(
+            State(su_state),
+            Extension(su_auth),
+            Ok(Json(EnsureTablesRequest {
+                tables: vec![TableSpec {
+                    name: "plain_notes".into(),
+                    primary_key: "id".into(),
+                    columns: vec![ColSpec::new("id", ColType::Text)],
+                    indexes: Vec::new(),
+                    versioned: true,
+                }],
+            })),
+        )
+        .await
+        .expect("ensure plain_notes");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(su_spy.read_counts(), (0, 0));
+    }
 }
