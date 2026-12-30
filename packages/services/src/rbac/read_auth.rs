@@ -654,6 +654,45 @@ impl RbacReadAuthorizer {
         ))
     }
 
+    fn check_targeted_node_id(
+        &self,
+        ctx: &ReadAuthContext,
+        subj: &ResolvedSubject,
+        id: &str,
+        read: &StoreReadFn<'_>,
+    ) -> Result<bool, String> {
+        let bare = strip_node_prefix(id);
+        if bare.is_empty() || validate_id("node id", bare).is_err() {
+            return Ok(false);
+        }
+        let node = match read(StoreRead::Node { id: bare.to_string() })? {
+            StoreReadResult::Node(n) => n,
+            other => {
+                return Err(format!(
+                    "rbac read authorizer: unexpected node read result for '{bare}': {other:?}"
+                ))
+            }
+        };
+        if let Some(ref n) = node.filter(|n| !n.deleted) {
+            return self.can_read_node(ctx, n, Some(read));
+        }
+        if subj.tier == SubjectTier::Guest
+            && (is_policy_node_target(bare, &[])
+                || is_guest_restricted_owner_fallback_id(bare, &subj.principal))
+        {
+            return Ok(false);
+        }
+        if let Some(ch) = bare
+            .strip_prefix("channel:")
+            .or_else(|| bare.strip_prefix("channel_acl:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return self.can_read_channel(subj, ch, Some(read));
+        }
+        Ok(true)
+    }
+
     fn check_targeted_read(
         &self,
         ctx: &ReadAuthContext,
@@ -665,46 +704,13 @@ impl RbacReadAuthorizer {
             return Ok(false);
         }
         match req {
-            StoreRead::Node { id } => {
-                let bare = strip_node_prefix(id);
-                if bare.is_empty() || validate_id("node id", bare).is_err() {
-                    return Ok(false);
-                }
-                let node = match read(StoreRead::Node { id: bare.to_string() })? {
-                    StoreReadResult::Node(n) => n,
-                    other => {
-                        return Err(format!(
-                            "rbac read authorizer: unexpected node read result for '{bare}': {other:?}"
-                        ))
-                    }
-                };
-                if let Some(ref n) = node.filter(|n| !n.deleted) {
-                    return self.can_read_node(ctx, n, Some(read));
-                }
-                if subj.tier == SubjectTier::Guest
-                    && (is_policy_node_target(bare, &[])
-                        || is_guest_restricted_owner_fallback_id(bare, &subj.principal))
-                {
-                    return Ok(false);
-                }
-                if let Some(ch) = bare
-                    .strip_prefix("channel:")
-                    .or_else(|| bare.strip_prefix("channel_acl:"))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return self.can_read_channel(subj, ch, Some(read));
-                }
-                Ok(true)
+            StoreRead::Node { id } => self.check_targeted_node_id(ctx, subj, id, read),
+            StoreRead::NodeTagEntries { id: Some(id), .. } if !id.trim().is_empty() => {
+                self.check_targeted_node_id(ctx, subj, id, read)
             }
             StoreRead::Edges { src, dst, .. } => {
                 for id in [src.as_deref(), dst.as_deref()].into_iter().flatten() {
-                    if !self.check_targeted_read(
-                        ctx,
-                        subj,
-                        &StoreRead::Node { id: id.to_string() },
-                        read,
-                    )? {
+                    if !self.check_targeted_node_id(ctx, subj, id, read)? {
                         return Ok(false);
                     }
                 }

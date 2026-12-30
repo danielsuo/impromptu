@@ -2621,3 +2621,291 @@ fn read_authorizer_ctx_multi_user_single_user_tenancy_denies_tagged_default_owne
         assert_eq!(authz.can_read_table(&agent_ctx, STORE_MEMBERS_TABLE, Some(&read)), Ok(true));
     }
 }
+
+#[test]
+fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
+    use std::cell::RefCell;
+
+    let nte = |id: Option<&str>, tag: Option<&str>| StoreRead::NodeTagEntries {
+        id: id.map(str::to_string),
+        tag: tag.map(str::to_string),
+        before_ts: None,
+        before_id: None,
+        limit: Some(25),
+    };
+
+    let store = in_memory_store();
+    ensure_store_members_table(&store).expect("ensure store_members");
+    ensure_channel_acl_table(&store).expect("ensure channel_acls");
+    let now = store.now_ms();
+    let boot = TenancyMode::multi_user(["human:alice"], BTreeMap::new());
+    let alice_tctx = TrustedContext::for_turn("human:alice", "human:alice", None, false, boot);
+    for (principal, role, status) in [
+        ("human:alice", StoreMemberRole::Owner, StoreMemberStatus::Active),
+        ("human:bob", StoreMemberRole::Member, StoreMemberStatus::Active),
+        ("human:dave", StoreMemberRole::Guest, StoreMemberStatus::Active),
+        ("human:eve", StoreMemberRole::Member, StoreMemberStatus::Revoked),
+    ] {
+        upsert_store_member(
+            &store,
+            &alice_tctx,
+            StoreMember::new(principal, role, status, now),
+            None,
+            now,
+        )
+        .expect("seed member");
+    }
+    upsert_channel_acl(
+        &store,
+        &alice_tctx,
+        ChannelAcl::new(
+            "intake",
+            vec![
+                PrincipalRole::Owner,
+                PrincipalRole::Admin,
+                PrincipalRole::Member,
+                PrincipalRole::Guest,
+            ],
+            vec![PrincipalRole::Owner, PrincipalRole::Member, PrincipalRole::Guest],
+            vec![],
+            vec![],
+            false,
+        ),
+        now,
+    )
+    .expect("seed intake ACL");
+    upsert_channel_acl(
+        &store,
+        &alice_tctx,
+        ChannelAcl::new(
+            "exec",
+            vec![PrincipalRole::Owner, PrincipalRole::Admin],
+            vec![PrincipalRole::Owner],
+            vec![],
+            vec![],
+            false,
+        ),
+        now,
+    )
+    .expect("seed exec ACL");
+
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(STORE_META_NODE_ID.into()),
+                    tags: vec!["meta".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({ "multi_user": true }),
+                },
+                CommitOp::PutNode {
+                    id: Some("policy:rbac".into()),
+                    tags: vec!["policy".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({ "enabled": true }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg:intake".into()),
+                    tags: vec!["message".into(), "channel:intake".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "channel": "intake" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg:exec".into()),
+                    tags: vec!["message".into(), "channel:exec".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "channel": "exec" }),
+                },
+            ],
+        )
+        .expect("seed nodes");
+
+    let authz = Arc::new(RbacReadAuthorizer::new(RbacConfig {
+        enabled: true,
+        ..RbacConfig::default()
+    }));
+    let backend: &dyn StoreBackend = store.backend().as_ref();
+    let read = |req: StoreRead| backend.read(req);
+
+    let cases: &[(&str, &str, bool)] = &[
+        // Owner
+        ("human:alice", "msg:intake", true),
+        ("human:alice", "msg:exec", true),
+        ("human:alice", "channel:exec", true),
+        ("human:alice", "channel_acl:exec", true),
+        // Active Member
+        ("human:bob", "msg:intake", true),
+        ("human:bob", "channel:intake", true),
+        ("human:bob", "msg:exec", false),
+        ("human:bob", "channel:exec", false),
+        ("human:bob", "channel_acl:exec", false),
+        ("human:bob", "bad id", false),
+        ("human:bob", "bad\nid", false),
+        // Active Guest
+        ("human:dave", "msg:intake", true),
+        ("human:dave", "human:dave", true),
+        ("human:dave", "msg:exec", false),
+        ("human:dave", "channel:exec", false),
+        ("human:dave", "channel_acl:exec", false),
+        ("human:dave", "policy:rbac", false),
+        ("human:dave", "policy:absent", false),
+        ("human:dave", "rbac:absent", false),
+        ("human:dave", "elev:absent", false),
+        ("human:dave", "service:absent", false),
+        ("human:dave", "tool:absent", false),
+        ("human:dave", "agent:absent", false),
+        ("human:dave", "human:alice", false),
+        ("human:dave", "state:human:alice:prefs", false),
+        ("human:dave", "bad id", false),
+        // Revoked & Unlisted
+        ("human:eve", "msg:intake", false),
+        ("human:mallory", "msg:intake", false),
+    ];
+
+    for &(who, raw_id, want) in cases {
+        let ctx = ctx_for(who, true);
+        let forms = [
+            raw_id.to_string(),
+            format!(" {raw_id} "),
+            format!("node:{raw_id}"),
+        ];
+        for form in &forms {
+            let node_req = StoreRead::Node { id: form.clone() };
+            let nte_req = nte(Some(form), None);
+            let nte_tagged = nte(Some(form), Some("message"));
+            let snap_req = StoreRead::Snapshot {
+                reads: vec![nte(Some("msg:intake"), None), nte_req.clone()],
+            };
+            let node_res = authz.can_read_target(&ctx, &node_req, &read);
+            assert_eq!(node_res, Ok(want), "{who} Node({form:?})");
+            assert_eq!(
+                authz.can_read_target(&ctx, &nte_req, &read),
+                node_res,
+                "{who} NodeTagEntries({form:?})"
+            );
+            assert_eq!(
+                authz.can_read_target(&ctx, &nte_tagged, &read),
+                node_res,
+                "{who} tagged NodeTagEntries({form:?})"
+            );
+            assert_eq!(
+                authz.can_read_target(&ctx, &snap_req, &read),
+                Ok(want),
+                "{who} Snapshot(NodeTagEntries({form:?}))"
+            );
+        }
+    }
+
+    // `Some("node:")` (and padded) is non-blank and strips to empty -> Ok(false),
+    // and `StoreRead::Node { id: "" }` stays Ok(false).
+    for who in ["human:alice", "human:bob", "human:dave"] {
+        let ctx = ctx_for(who, true);
+        for empty_prefixed in ["node:", " node: ", "node:   "] {
+            assert_eq!(
+                authz.can_read_target(&ctx, &nte(Some(empty_prefixed), None), &read),
+                Ok(false),
+                "{who} NodeTagEntries({empty_prefixed:?})"
+            );
+            assert_eq!(
+                authz.can_read_target(
+                    &ctx,
+                    &StoreRead::Snapshot {
+                        reads: vec![nte(Some(empty_prefixed), Some("message"))],
+                    },
+                    &read,
+                ),
+                Ok(false),
+                "{who} Snapshot(NodeTagEntries({empty_prefixed:?}))"
+            );
+        }
+        assert_eq!(
+            authz.can_read_target(&ctx, &StoreRead::Node { id: String::new() }, &read),
+            Ok(false),
+            "{who} Node(\"\")"
+        );
+        assert_eq!(
+            authz.can_read_target(&ctx, &StoreRead::Node { id: "   ".into() }, &read),
+            Ok(false),
+            "{who} Node(\"   \")"
+        );
+    }
+
+    // Blank / None NodeTagEntries IDs stay unfiltered with 0 target-node lookups for active
+    // Member/Guest, while Revoked/Unlisted remain Ok(false).
+    for who in ["human:bob", "human:dave"] {
+        let ctx = ctx_for(who, true);
+        // Warm subject/member cache before counting reads.
+        assert_eq!(authz.can_read_target(&ctx, &StoreRead::HeadSeq, &read), Ok(true));
+        for blank in [None, Some(""), Some("   ")] {
+            for tag in [None, Some("message")] {
+                let node_reads = RefCell::new(Vec::new());
+                let counting = |req: StoreRead| {
+                    if let StoreRead::Node { ref id } = req {
+                        node_reads.borrow_mut().push(id.clone());
+                    }
+                    backend.read(req)
+                };
+                assert_eq!(
+                    authz.can_read_target(&ctx, &nte(blank, tag), &counting),
+                    Ok(true),
+                    "{who} blank={blank:?} tag={tag:?}"
+                );
+                assert!(
+                    node_reads.borrow().is_empty(),
+                    "{who} blank={blank:?} tag={tag:?} unexpected node reads: {:?}",
+                    node_reads.borrow()
+                );
+            }
+        }
+    }
+    for who in ["human:eve", "human:mallory"] {
+        let ctx = ctx_for(who, true);
+        for blank in [None, Some(""), Some("   ")] {
+            for tag in [None, Some("message")] {
+                assert_eq!(
+                    authz.can_read_target(&ctx, &nte(blank, tag), &read),
+                    Ok(false),
+                    "{who} blank={blank:?} tag={tag:?}"
+                );
+            }
+        }
+    }
+
+    // Backend read errors and unexpected StoreReadResult propagate Err fail-closed.
+    let bob_ctx = ctx_for("human:bob", true);
+    let err_read = |req: StoreRead| match &req {
+        StoreRead::Node { id } if id == "msg:boom" => Err("injected io error".into()),
+        _ => backend.read(req),
+    };
+    let err = authz
+        .can_read_target(&bob_ctx, &nte(Some(" node:msg:boom "), None), &err_read)
+        .expect_err("backend error must propagate");
+    assert_eq!(err, "injected io error");
+
+    let weird_read = |req: StoreRead| match &req {
+        StoreRead::Node { id } if id == "msg:weird" => Ok(StoreReadResult::HeadSeq(7)),
+        _ => backend.read(req),
+    };
+    let err = authz
+        .can_read_target(&bob_ctx, &nte(Some("msg:weird"), Some("message")), &weird_read)
+        .expect_err("unexpected variant must propagate");
+    assert!(err.contains("unexpected node read result for 'msg:weird'"), "got: {err}");
+
+    // Disabled RbacReadAuthorizer (enabled: false) stays unchanged.
+    let disabled = RbacReadAuthorizer::new(RbacConfig {
+        enabled: false,
+        ..RbacConfig::default()
+    });
+    for who in ["human:bob", "human:dave", "human:eve", "human:mallory"] {
+        let ctx = ctx_for(who, true);
+        for id in [None, Some("   "), Some("msg:exec"), Some("policy:rbac"), Some("node:")] {
+            assert_eq!(
+                disabled.can_read_target(&ctx, &nte(id, None), &read),
+                Ok(true),
+                "disabled {who} id={id:?}"
+            );
+        }
+    }
+}

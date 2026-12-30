@@ -3002,3 +3002,346 @@ fn inbox_and_ring_emit_fail_closed_regressions() {
         .authorize_commit_nodes(mem.as_ref(), &[], &[emit_op("agent:race_ok", absent)])
         .is_ok());
 }
+
+#[test]
+fn declarative_node_tag_entries_target_auth_and_unfiltered_parity() {
+    use impromptu_store::policy::{check_backend_targeted_read, PolicyRbacDoc};
+    use impromptu_store::{ReadAuthContext, ReadAuthorizerHandle, SqlVal, StoreBackend};
+    use std::cell::RefCell;
+
+    let nte = |id: Option<&str>, tag: Option<&str>| StoreRead::NodeTagEntries {
+        id: id.map(str::to_string),
+        tag: tag.map(str::to_string),
+        before_ts: None,
+        before_id: None,
+        limit: Some(50),
+    };
+
+    let (store, mem) = make_store();
+    setup_members_and_scope_tables(&store);
+
+    let rbac_json = json!({
+        "enabled": true,
+        "members_table": "store_members",
+        "scope_acl_table": "scope_acls",
+        "scope_tag_prefix": "scope:",
+        "scope_node_id_prefix": "secret:",
+        "enforce_scope_acls": true,
+        "guest_allow_read_own_node": true,
+        "guest_read_allow_tags": ["public"],
+        "node_id_prefix_rules": {
+            "admin:": {
+                "min_read_role": "admin",
+                "min_write_role": "admin"
+            },
+            "state:human:": {
+                "min_read_role": "member",
+                "min_write_role": "member",
+                "self_owned_human_allowed": true
+            }
+        },
+        "tenancy": { "mode": "single_user", "owner": "human:carol" }
+    });
+    let rbac: PolicyRbacDoc = serde_json::from_value(rbac_json.clone()).expect("rbac doc");
+
+    commit_as(
+        &store,
+        "store",
+        CommitProvenance::Directive,
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some(STORE_META_NODE_ID.into()),
+                tags: vec!["meta".into()],
+                owner: "store".into(),
+                body: json!({ "multi_user": true }),
+            },
+            CommitOp::PutNode {
+                id: Some(POLICY_RBAC.into()),
+                tags: vec!["policy".into(), "shared".into()],
+                owner: "store".into(),
+                body: rbac_json,
+            },
+            member_row("human:carol", "owner"),
+            member_row("human:alice", "member"),
+            member_row("human:bob", "member"),
+            member_row("human:gary", "guest"),
+            row_put(
+                "store_members",
+                "human:revoked",
+                &[
+                    ("principal", SqlVal::Text("human:revoked".into())),
+                    ("role", SqlVal::Text("member".into())),
+                    ("status", SqlVal::Text("revoked".into())),
+                ],
+            ),
+            scope_acl_row("eng", None, false, json!(["guest", "member", "admin"]), json!([])),
+            scope_acl_row("ops", None, false, json!(["member", "admin"]), json!([])),
+            scope_acl_row("vault", None, true, json!(["owner"]), json!([])),
+            CommitOp::PutNode {
+                id: Some("doc:pub".into()),
+                tags: vec!["public".into(), "shared".into()],
+                owner: "human:carol".into(),
+                body: json!({ "ok": true }),
+            },
+            CommitOp::PutNode {
+                id: Some("doc:owner-only".into()),
+                tags: vec!["shared".into(), "visibility:owner_only".into()],
+                owner: "human:carol".into(),
+                body: json!({ "secret": 1 }),
+            },
+            CommitOp::PutNode {
+                id: Some("doc:alice-priv".into()),
+                tags: vec!["shared".into(), "visibility:private".into()],
+                owner: "human:alice".into(),
+                body: json!({ "secret": 2 }),
+            },
+            CommitOp::PutNode {
+                id: Some("doc:ops".into()),
+                tags: vec!["shared".into(), "scope:ops".into()],
+                owner: "human:carol".into(),
+                body: json!({}),
+            },
+            CommitOp::PutNode {
+                id: Some("doc:vault".into()),
+                tags: vec!["shared".into(), "scope:vault".into()],
+                owner: "human:carol".into(),
+                body: json!({}),
+            },
+            CommitOp::PutNode {
+                id: Some("secret:vault".into()),
+                tags: vec!["shared".into(), "scope:vault".into()],
+                owner: "human:carol".into(),
+                body: json!({}),
+            },
+            CommitOp::PutNode {
+                id: Some("admin:cfg".into()),
+                tags: vec!["shared".into()],
+                owner: "human:carol".into(),
+                body: json!({}),
+            },
+            CommitOp::PutNode {
+                id: Some("state:human:gary:prefs".into()),
+                tags: vec!["shared".into()],
+                owner: "human:gary".into(),
+                body: json!({}),
+            },
+            CommitOp::PutNode {
+                id: Some("doc:gary-own".into()),
+                tags: vec!["shared".into()],
+                owner: "human:gary".into(),
+                body: json!({}),
+            },
+        ],
+    )
+    .expect("seed");
+
+    let authz = store
+        .declarative_policy_read_authorizer()
+        .expect("declarative authorizer");
+    let base_read = |req: StoreRead| mem.read(req);
+    let pol_for = |principal: &str| SessionReadPolicy::Principal {
+        bound: principal.into(),
+        is_human: true,
+        restricted_tables: Default::default(),
+        multi_user: true,
+        authorizer: Some(ReadAuthorizerHandle::new(Arc::clone(&authz))),
+    };
+
+    let cases: &[(&str, &str, bool)] = &[
+        // Owner (human:carol)
+        ("human:carol", "doc:pub", true),
+        ("human:carol", "doc:owner-only", true),
+        ("human:carol", "doc:vault", true),
+        ("human:carol", "secret:vault", true),
+        ("human:carol", "admin:cfg", true),
+        ("human:carol", POLICY_RBAC, true),
+        ("human:carol", "doc:alice-priv", false),
+        // Member (human:alice) — owns doc:alice-priv
+        ("human:alice", "doc:pub", true),
+        ("human:alice", "doc:alice-priv", true),
+        ("human:alice", "doc:ops", true),
+        ("human:alice", "doc:owner-only", false),
+        ("human:alice", "doc:vault", false),
+        ("human:alice", "secret:vault", false),
+        ("human:alice", "secret:absent", false),
+        ("human:alice", "admin:cfg", false),
+        ("human:alice", "admin:absent", false),
+        // Member (human:bob) — foreign private node
+        ("human:bob", "doc:alice-priv", false),
+        // Guest (human:gary)
+        ("human:gary", "doc:pub", true),
+        ("human:gary", "doc:gary-own", true),
+        ("human:gary", "doc:owner-only", false),
+        ("human:gary", "doc:alice-priv", false),
+        ("human:gary", "doc:ops", false),
+        ("human:gary", "doc:vault", false),
+        ("human:gary", "secret:vault", false),
+        ("human:gary", "secret:absent", false),
+        ("human:gary", "admin:cfg", false),
+        ("human:gary", "state:human:gary:prefs", false),
+        ("human:gary", POLICY_RBAC, false),
+        ("human:gary", "policy:absent", false),
+        ("human:gary", "doc:absent", false),
+        // Revoked member
+        ("human:revoked", "doc:pub", false),
+    ];
+
+    for &(who, raw_id, want) in cases {
+        let ctx = read_ctx(who, true);
+        let pol = pol_for(who);
+        let forms = [
+            raw_id.to_string(),
+            format!(" {raw_id} "),
+            format!("node:{raw_id}"),
+        ];
+        for form in &forms {
+            let node_req = StoreRead::Node { id: form.clone() };
+            let nte_req = nte(Some(form), None);
+            let nte_tagged = nte(Some(form), Some("shared"));
+            let snap_req = StoreRead::Snapshot {
+                reads: vec![nte(Some("doc:pub"), None), nte_req.clone()],
+            };
+            let node_res = authz.can_read_target(&ctx, &node_req, &base_read);
+            assert_eq!(node_res, Ok(want), "{who} Node({form:?})");
+            assert_eq!(
+                authz.can_read_target(&ctx, &nte_req, &base_read),
+                node_res,
+                "{who} NodeTagEntries({form:?})"
+            );
+            assert_eq!(
+                authz.can_read_target(&ctx, &nte_tagged, &base_read),
+                node_res,
+                "{who} tagged NodeTagEntries({form:?})"
+            );
+            assert_eq!(
+                authz.can_read_target(&ctx, &snap_req, &base_read),
+                Ok(want),
+                "{who} Snapshot(NodeTagEntries({form:?}))"
+            );
+            assert_eq!(
+                check_backend_targeted_read(mem.as_ref(), &rbac, who, true, true, &nte_req),
+                Ok(want),
+                "{who} check_backend_targeted_read({form:?})"
+            );
+            if !want {
+                let node_err = pol.execute_read(mem.as_ref(), node_req).expect_err("node deny");
+                let nte_err = pol.execute_read(mem.as_ref(), nte_req).expect_err("nte deny");
+                let snap_err = pol.execute_read(mem.as_ref(), snap_req).expect_err("snap deny");
+                assert_eq!(nte_err.code, node_err.code, "{who} {form:?}");
+                assert_eq!(nte_err.message, OPAQUE_PERMISSION_DENIED, "{who} {form:?}");
+                assert_eq!(snap_err.code, node_err.code, "{who} snap {form:?}");
+                assert_eq!(snap_err.message, OPAQUE_PERMISSION_DENIED, "{who} snap {form:?}");
+            }
+        }
+    }
+
+    // Present vs. absent unauthorized policy:* and scope_node_id_prefix errors are identical.
+    for (who, present, absent) in [
+        ("human:gary", POLICY_RBAC, "policy:absent"),
+        ("human:gary", "secret:vault", "secret:absent"),
+        ("human:alice", "secret:vault", "secret:absent"),
+        ("human:alice", "admin:cfg", "admin:absent"),
+    ] {
+        let pol = pol_for(who);
+        let ep = pol.execute_read(mem.as_ref(), nte(Some(present), None)).unwrap_err();
+        let ea = pol.execute_read(mem.as_ref(), nte(Some(absent), None)).unwrap_err();
+        assert_eq!((ep.code, ep.message), (ea.code, ea.message), "{who} {present} vs {absent}");
+    }
+
+    // Unfiltered NodeTagEntries (None / "" / "   ") stay allowed for non-revoked callers
+    // with zero blank target-node lookups and per-node filtering intact; revoked stays denied.
+    for (who, want_ids) in [
+        (
+            "human:alice",
+            vec!["doc:alice-priv", "doc:gary-own", "doc:ops", "doc:pub", POLICY_RBAC, "state:human:gary:prefs"],
+        ),
+        // `eval_can_read_node` permits `state:human:gary:prefs` via `self_owned_human_allowed`
+        // (`node.owner == principal`), whereas `is_target_id_read_authorized_sync` checks
+        // `clean == principal` on targeted reads (pre-existing, matching `StoreRead::Node`).
+        ("human:gary", vec!["doc:gary-own", "doc:pub", "state:human:gary:prefs"]),
+    ] {
+        let ctx = read_ctx(who, true);
+        let pol = pol_for(who);
+        for blank in [None, Some(""), Some("   ")] {
+            for tag in [None, Some("shared")] {
+                let seen_blank = RefCell::new(Vec::new());
+                let counting = |req: StoreRead| {
+                    if let StoreRead::Node { ref id } = req {
+                        if id.trim().is_empty() {
+                            seen_blank.borrow_mut().push(id.clone());
+                        }
+                    }
+                    mem.read(req)
+                };
+                assert_eq!(
+                    authz.can_read_target(&ctx, &nte(blank, tag), &counting),
+                    Ok(true),
+                    "{who} blank={blank:?} tag={tag:?}"
+                );
+                assert!(seen_blank.borrow().is_empty(), "{who} blank lookup");
+            }
+            let StoreReadResult::NodeTagEntries(entries) = pol
+                .execute_read(mem.as_ref(), nte(blank, Some("shared")))
+                .expect("unfiltered scan")
+            else {
+                panic!("expected NodeTagEntries");
+            };
+            let mut got: Vec<&str> = entries.iter().map(|e| e.node_id.as_str()).collect();
+            got.sort_unstable();
+            let mut expected = want_ids.clone();
+            expected.sort_unstable();
+            assert_eq!(got, expected, "{who} filtered scan blank={blank:?}");
+        }
+    }
+    let revoked_ctx = read_ctx("human:revoked", true);
+    let revoked_pol = pol_for("human:revoked");
+    for blank in [None, Some(""), Some("   ")] {
+        for tag in [None, Some("shared")] {
+            let req = nte(blank, tag);
+            assert_eq!(authz.can_read_target(&revoked_ctx, &req, &base_read), Ok(false));
+            let err = revoked_pol.execute_read(mem.as_ref(), req).expect_err("revoked deny");
+            assert_eq!(err.message, OPAQUE_PERMISSION_DENIED);
+        }
+    }
+
+    // Absent and disabled policy:rbac (and SingleUser) stay unchanged.
+    for seed_disabled in [false, true] {
+        let (su_store, su_mem) = make_store();
+        let mut ops = vec![CommitOp::PutNode {
+            id: Some("doc:owner-only".into()),
+            tags: vec!["shared".into(), "visibility:owner_only".into()],
+            owner: "human:owner".into(),
+            body: json!({}),
+        }];
+        if seed_disabled {
+            ops.push(CommitOp::PutNode {
+                id: Some(POLICY_RBAC.into()),
+                tags: vec!["policy".into()],
+                owner: "store".into(),
+                body: json!({ "enabled": false }),
+            });
+        }
+        commit_as(&su_store, "store", CommitProvenance::Directive, &[], &ops).expect("seed su");
+        let su_authz = su_store.declarative_policy_read_authorizer().unwrap();
+        let su_read = |req: StoreRead| su_mem.read(req);
+        for (principal, is_human, multi_user) in [
+            ("human:owner", true, false),
+            ("agent:w1", false, false),
+            ("human:gary", true, true),
+        ] {
+            let ctx = ReadAuthContext {
+                principal: principal.into(),
+                is_human,
+                multi_user,
+            };
+            for id in [None, Some("   "), Some("doc:owner-only"), Some(POLICY_RBAC)] {
+                assert_eq!(
+                    su_authz.can_read_target(&ctx, &nte(id, Some("shared")), &su_read),
+                    Ok(true),
+                    "disabled={seed_disabled} {principal} id={id:?}"
+                );
+            }
+        }
+    }
+}

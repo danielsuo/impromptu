@@ -2798,3 +2798,585 @@ async fn forged_etag_304_enforces_target_auth_try_read_validation_and_snapshot_o
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn declarative_policy_node_tag_entries_blocks_node_rev_etag_oracle() {
+    use impromptu_store::policy::{
+        register_declarative_policy_pipeline, POLICY_RBAC, STORE_META_NODE_ID,
+    };
+    use impromptu_store::{Caller, CommitMeta, CommitProvenance, Store};
+
+    let nte = |id: Option<&str>, tag: Option<&str>| StoreRead::NodeTagEntries {
+        id: id.map(str::to_string),
+        tag: tag.map(str::to_string),
+        before_ts: None,
+        before_id: None,
+        limit: Some(50),
+    };
+    let row_put = |table: &str, pk: &str, cols: &[(&str, SqlVal)]| CommitOp::TablePut {
+        table: table.to_string(),
+        pk: SqlVal::Text(pk.to_string()),
+        actor: OMITTED_ACTOR.into(),
+        values: cols
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect(),
+        silent: false,
+    };
+    let member_row = |p: &str, role: &str, status: &str| {
+        row_put(
+            "store_members",
+            p,
+            &[
+                ("principal", SqlVal::Text(p.into())),
+                ("role", SqlVal::Text(role.into())),
+                ("status", SqlVal::Text(status.into())),
+            ],
+        )
+    };
+    let scope_row = |scope: &str, isolated: bool, read_roles: Value| {
+        row_put(
+            "scope_acls",
+            scope,
+            &[
+                ("scope", SqlVal::Text(scope.into())),
+                ("parent_scope_id", SqlVal::Null),
+                ("isolated", SqlVal::Bool(isolated)),
+                ("read_roles", SqlVal::Json(read_roles)),
+                ("write_roles", SqlVal::Json(json!(["admin"]))),
+                ("member_roles", SqlVal::Json(json!({}))),
+                ("deny_principals", SqlVal::Json(json!([]))),
+                ("allow_principals", SqlVal::Json(json!([]))),
+            ],
+        )
+    };
+
+    let mem = Arc::new(MemoryBackend::new());
+    let store = Store::from_backend(Arc::clone(&mem) as Arc<dyn StoreBackend>);
+    register_declarative_policy_pipeline(&store).expect("register pipeline");
+    store
+        .ensure_table_spec(
+            &TableSpec::new(
+                "store_members",
+                "principal",
+                vec![
+                    ColSpec::new("principal", ColType::Text),
+                    ColSpec::new("role", ColType::Text),
+                    ColSpec::new("status", ColType::Text),
+                ],
+            )
+            .with_versioned(true),
+        )
+        .unwrap();
+    store
+        .ensure_table_spec(
+            &TableSpec::new(
+                "scope_acls",
+                "scope",
+                vec![
+                    ColSpec::new("scope", ColType::Text),
+                    ColSpec::nullable("parent_scope_id", ColType::Text),
+                    ColSpec::new("isolated", ColType::Bool),
+                    ColSpec::new("read_roles", ColType::Json),
+                    ColSpec::new("write_roles", ColType::Json),
+                    ColSpec::nullable("member_roles", ColType::Json),
+                    ColSpec::new("deny_principals", ColType::Json),
+                    ColSpec::new("allow_principals", ColType::Json),
+                    ColSpec::nullable("read_party", ColType::Json),
+                    ColSpec::nullable("write_party", ColType::Json),
+                ],
+            )
+            .with_versioned(true),
+        )
+        .unwrap();
+
+    let directive = || CommitMeta {
+        provenance: Some(CommitProvenance::Directive),
+        ..Default::default()
+    };
+    store
+        .commit_with_meta(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(STORE_META_NODE_ID.into()),
+                    tags: vec!["meta".into()],
+                    owner: "store".into(),
+                    body: json!({ "multi_user": true }),
+                },
+                CommitOp::PutNode {
+                    id: Some(POLICY_RBAC.into()),
+                    tags: vec!["policy".into(), "shared".into()],
+                    owner: "store".into(),
+                    body: json!({
+                        "enabled": true,
+                        "members_table": "store_members",
+                        "scope_acl_table": "scope_acls",
+                        "scope_tag_prefix": "scope:",
+                        "scope_node_id_prefix": "secret:",
+                        "enforce_scope_acls": true,
+                        "guest_allow_read_own_node": true,
+                        "guest_read_allow_tags": ["public"],
+                        "node_id_prefix_rules": {
+                            "admin:": {
+                                "min_read_role": "admin",
+                                "min_write_role": "admin"
+                            },
+                            "state:human:": {
+                                "min_read_role": "member",
+                                "min_write_role": "member",
+                                "self_owned_human_allowed": true
+                            }
+                        },
+                        "tenancy": { "mode": "single_user", "owner": "human:carol" }
+                    }),
+                },
+                member_row("human:carol", "owner", "active"),
+                member_row("human:alice", "member", "active"),
+                member_row("human:bob", "member", "active"),
+                member_row("human:gary", "guest", "active"),
+                member_row("human:revoked", "member", "revoked"),
+                scope_row("ops", false, json!(["member", "admin"])),
+                scope_row("vault", true, json!(["owner"])),
+                CommitOp::PutNode {
+                    id: Some("doc:pub".into()),
+                    tags: vec!["public".into(), "shared".into()],
+                    owner: "human:carol".into(),
+                    body: json!({ "v": 1 }),
+                },
+                CommitOp::PutNode {
+                    id: Some("doc:owner-only".into()),
+                    tags: vec!["shared".into(), "visibility:owner_only".into()],
+                    owner: "human:carol".into(),
+                    body: json!({ "v": 1 }),
+                },
+                CommitOp::PutNode {
+                    id: Some("doc:alice-priv".into()),
+                    tags: vec!["shared".into(), "visibility:private".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "v": 1 }),
+                },
+                CommitOp::PutNode {
+                    id: Some("doc:ops".into()),
+                    tags: vec!["shared".into(), "scope:ops".into()],
+                    owner: "human:carol".into(),
+                    body: json!({ "v": 1 }),
+                },
+                CommitOp::PutNode {
+                    id: Some("doc:vault".into()),
+                    tags: vec!["shared".into(), "scope:vault".into()],
+                    owner: "human:carol".into(),
+                    body: json!({ "v": 1 }),
+                },
+                CommitOp::PutNode {
+                    id: Some("secret:vault".into()),
+                    tags: vec!["shared".into(), "scope:vault".into()],
+                    owner: "human:carol".into(),
+                    body: json!({ "v": 1 }),
+                },
+                CommitOp::PutNode {
+                    id: Some("admin:cfg".into()),
+                    tags: vec!["shared".into()],
+                    owner: "human:carol".into(),
+                    body: json!({ "v": 1 }),
+                },
+                CommitOp::PutNode {
+                    id: Some("state:human:gary:prefs".into()),
+                    tags: vec!["shared".into()],
+                    owner: "human:gary".into(),
+                    body: json!({ "v": 1 }),
+                },
+            ],
+            directive(),
+        )
+        .expect("seed");
+
+    let authz = store
+        .declarative_policy_read_authorizer()
+        .expect("declarative authorizer");
+    let auth = Arc::new(DigestTokenAuthBackend::new("inst_decl_nte_etag"));
+    for (tok, principal, scope) in [
+        ("carol", "human:carol", AuthScope::Owner),
+        ("alice", "human:alice", AuthScope::Peer),
+        ("bob", "human:bob", AuthScope::Peer),
+        ("gary", "human:gary", AuthScope::Peer),
+        ("revoked", "human:revoked", AuthScope::Peer),
+    ] {
+        auth.insert(
+            tok,
+            TokenGrant::bearer(Principal::parse(principal).unwrap(), scope),
+        )
+        .unwrap();
+    }
+
+    let rev_epoch = "epoch-decl-nte-1";
+    let server = StoreHttpServer::from_store(store.clone())
+        .server_auth(StoreServerAuth::with_secret([0x63u8; 32], None).with_read_authorizer(authz))
+        .auth_backend(auth)
+        .rev_epoch(rev_epoch)
+        .build()
+        .unwrap();
+    let handle = spawn(server).await;
+    let read_url = format!("{}/api/v1/read", handle.base_url());
+    let http = client();
+    let opts = ReadProjectionOpts::default();
+
+    let probe_rev = |bearer: &str, req: ReadRequest| {
+        let http = http.clone();
+        let read_url = read_url.clone();
+        let bearer = bearer.to_string();
+        async move {
+            let (st, etag, body) = post_read_with_inm(&http, &read_url, &bearer, &req, None).await;
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "{bearer} probe failed: {}",
+                String::from_utf8_lossy(&body)
+            );
+            parse_weak_etag(&etag.expect("probe etag"))
+                .expect("parse probe etag")
+                .domain_rev
+        }
+    };
+
+    // Derive each viewer's exact ForgeEtagCtx from an allowed public read, then verify
+    // anti-vacuously that a forged ETag hits 304 on an allowed NodeTagEntries read.
+    let meta = mem.sync_meta().unwrap();
+    let pub_nte = nte(Some("doc:pub"), None);
+    let pub_nte_req = ReadRequest::Read {
+        read: pub_nte.clone(),
+        opts: opts.clone(),
+    };
+    let pub_nte_rev = probe_rev("carol", pub_nte_req.clone()).await;
+    let mut forges = BTreeMap::new();
+    for bearer in ["carol", "alice", "bob", "gary"] {
+        let (st, etag, body) = post_read_with_inm(
+            &http,
+            &read_url,
+            bearer,
+            &ReadRequest::Read {
+                read: StoreRead::Node {
+                    id: "doc:pub".into(),
+                },
+                opts: opts.clone(),
+            },
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{bearer} prime: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let parsed = parse_weak_etag(&etag.expect("prime etag")).unwrap();
+        let forge = ForgeEtagCtx {
+            rev_epoch: rev_epoch.into(),
+            meta: meta.clone(),
+            viewer: parsed.viewer,
+            acl_epoch: parsed.viewer_rev,
+        };
+        let forged_pub = forge.read_etag(
+            "read",
+            "scoped",
+            &serde_json::to_value((&pub_nte, &opts)).unwrap(),
+            "",
+            pub_nte_rev,
+        );
+        let (st304, _, _) =
+            post_read_with_inm(&http, &read_url, bearer, &pub_nte_req, Some(&forged_pub)).await;
+        assert_eq!(st304, StatusCode::NOT_MODIFIED, "{bearer} anti-vacuous 304");
+        forges.insert(bearer, forge);
+    }
+
+    // Authorized callers (Owner, node owner, visible public node) get 200 + ETag -> 304.
+    for (bearer, id) in [
+        ("carol", "doc:owner-only"),
+        ("carol", "doc:vault"),
+        ("carol", "secret:vault"),
+        ("carol", "admin:cfg"),
+        ("alice", "doc:alice-priv"),
+        ("alice", "doc:ops"),
+        ("gary", "doc:pub"),
+    ] {
+        let req = ReadRequest::Read {
+            read: nte(Some(id), None),
+            opts: opts.clone(),
+        };
+        let (st, etag, _) = post_read_with_inm(&http, &read_url, bearer, &req, None).await;
+        assert_eq!(st, StatusCode::OK, "{bearer} allowed {id}");
+        let etag = etag.expect("allowed etag");
+        let (st304, _, _) = post_read_with_inm(&http, &read_url, bearer, &req, Some(&etag)).await;
+        assert_eq!(st304, StatusCode::NOT_MODIFIED, "{bearer} allowed 304 {id}");
+    }
+
+    // Unauthorized NodeTagEntries (standalone & Snapshot, raw/padded/node:-prefixed)
+    // return identical 403 E_PERMISSION_DENIED with no ETag across no/exact/wrong/sweep INM.
+    let denied_cases: &[(&str, &str, &str)] = &[
+        ("alice", "carol", "doc:owner-only"),
+        ("alice", "carol", "doc:vault"),
+        ("alice", "carol", "secret:vault"),
+        ("alice", "carol", "secret:absent"),
+        ("alice", "carol", "admin:cfg"),
+        ("alice", "carol", "admin:absent"),
+        ("bob", "alice", "doc:alice-priv"),
+        ("carol", "alice", "doc:alice-priv"),
+        ("gary", "carol", "doc:owner-only"),
+        ("gary", "alice", "doc:alice-priv"),
+        ("gary", "carol", "doc:ops"),
+        ("gary", "carol", "secret:vault"),
+        ("gary", "carol", "secret:absent"),
+        ("gary", "carol", "state:human:gary:prefs"),
+        ("gary", "carol", POLICY_RBAC),
+        ("gary", "carol", "policy:absent"),
+        ("gary", "carol", "doc:absent"),
+    ];
+    let mut canonical_403: Option<(StatusCode, Option<String>, Vec<u8>)> = None;
+    for &(caller, oracle, raw_id) in denied_cases {
+        let forge = &forges[caller];
+        for form in [
+            raw_id.to_string(),
+            format!(" {raw_id} "),
+            format!("node:{raw_id}"),
+        ] {
+            let reads = [
+                ("standalone", nte(Some(&form), None)),
+                (
+                    "snapshot",
+                    StoreRead::Snapshot {
+                        reads: vec![nte(Some("doc:pub"), None), nte(Some(&form), None)],
+                    },
+                ),
+            ];
+            for (kind, read) in reads {
+                let req = ReadRequest::Read {
+                    read: read.clone(),
+                    opts: opts.clone(),
+                };
+                let exact_rev = probe_rev(oracle, req.clone()).await;
+                let req_val = serde_json::to_value((&read, &opts)).unwrap();
+                let exact = forge.read_etag("read", "scoped", &req_val, "", exact_rev);
+                let wrong = forge.read_etag("read", "scoped", &req_val, "", exact_rev + 9_999);
+                let sweep = forge.sweep_etag("read", "scoped", &req_val, "", meta.head_seq);
+
+                let no_inm = post_read_with_inm(&http, &read_url, caller, &req, None).await;
+                let with_exact =
+                    post_read_with_inm(&http, &read_url, caller, &req, Some(&exact)).await;
+                let with_wrong =
+                    post_read_with_inm(&http, &read_url, caller, &req, Some(&wrong)).await;
+                let with_sweep =
+                    post_read_with_inm(&http, &read_url, caller, &req, Some(&sweep)).await;
+
+                assert_eq!(
+                    no_inm.0,
+                    StatusCode::FORBIDDEN,
+                    "{caller} {kind} {form:?}: no INM (etag={:?})",
+                    no_inm.1
+                );
+                assert!(no_inm.1.is_none(), "{caller} {kind} {form:?}: leaked ETag");
+                let err_json: Value = serde_json::from_slice(&no_inm.2).unwrap();
+                assert_eq!(err_json["code"], "E_PERMISSION_DENIED");
+                assert_eq!(with_exact, no_inm, "{caller} {kind} {form:?}: exact INM");
+                assert_eq!(with_wrong, no_inm, "{caller} {kind} {form:?}: wrong INM");
+                assert_eq!(with_sweep, no_inm, "{caller} {kind} {form:?}: sweep INM");
+                match &canonical_403 {
+                    Some(prev) => assert_eq!(
+                        &no_inm, prev,
+                        "{caller} {kind} {form:?}: 403 must be indistinguishable"
+                    ),
+                    None => canonical_403 = Some(no_inm),
+                }
+            }
+        }
+    }
+
+    // Mutate a hidden node so its node_rev strictly advances; unauthorized 403 stays
+    // byte-identical with no ETag and no 304 on the new exact/wrong/sweep forged ETags.
+    let hidden_read = nte(Some("doc:owner-only"), None);
+    let hidden_req = ReadRequest::Read {
+        read: hidden_read.clone(),
+        opts: opts.clone(),
+    };
+    let rev_before = probe_rev("carol", hidden_req.clone()).await;
+    let mutate = http
+        .post(format!("{}/api/v1/commit", handle.base_url()))
+        .bearer_auth("carol")
+        .json(&CommitRequest {
+            ops: vec![CommitOp::PatchNode {
+                id: "doc:owner-only".into(),
+                patch: json!({ "v": 2 }),
+                actor: OMITTED_ACTOR.into(),
+            }],
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mutate.status(), StatusCode::OK, "mutate hidden node");
+    let rev_after = probe_rev("carol", hidden_req.clone()).await;
+    assert!(rev_after > rev_before, "hidden node_rev must advance");
+    let absent_rev = probe_rev(
+        "carol",
+        ReadRequest::Read {
+            read: nte(Some("doc:absent"), None),
+            opts: opts.clone(),
+        },
+    )
+    .await;
+    assert_ne!(rev_after, absent_rev, "hidden node_rev differs from absent");
+    let meta_after = mem.sync_meta().unwrap();
+    let hidden_val = serde_json::to_value((&hidden_read, &opts)).unwrap();
+    let alice_forge = ForgeEtagCtx {
+        rev_epoch: rev_epoch.into(),
+        meta: meta_after.clone(),
+        viewer: forges["alice"].viewer.clone(),
+        acl_epoch: forges["alice"].acl_epoch,
+    };
+    let exact_after = alice_forge.read_etag("read", "scoped", &hidden_val, "", rev_after);
+    let wrong_after = alice_forge.read_etag("read", "scoped", &hidden_val, "", rev_after + 9_999);
+    let sweep_after =
+        alice_forge.sweep_etag("read", "scoped", &hidden_val, "", meta_after.head_seq);
+    let want_403 = canonical_403.expect("canonical 403");
+    for inm in [
+        None,
+        Some(exact_after.as_str()),
+        Some(wrong_after.as_str()),
+        Some(sweep_after.as_str()),
+    ] {
+        let got = post_read_with_inm(&http, &read_url, "alice", &hidden_req, inm).await;
+        assert_eq!(got, want_403, "post-mutation hidden read inm={inm:?}");
+    }
+
+    // Unfiltered NodeTagEntries (None / "" / "   ") return 200 with filtered results
+    // for non-revoked callers; revoked callers remain denied (403, no ETag).
+    for (bearer, want_ids) in [
+        (
+            "alice",
+            vec!["doc:alice-priv", "doc:ops", "doc:pub", POLICY_RBAC, "state:human:gary:prefs"],
+        ),
+        // `eval_can_read_node` permits `state:human:gary:prefs` via `self_owned_human_allowed`
+        // (`node.owner == principal`), whereas `is_target_id_read_authorized_sync` checks
+        // `clean == principal` on targeted reads (pre-existing, matching `StoreRead::Node`).
+        ("gary", vec!["doc:pub", "state:human:gary:prefs"]),
+    ] {
+        for blank in [None, Some(""), Some("   ")] {
+            let req = ReadRequest::Read {
+                read: nte(blank, Some("shared")),
+                opts: opts.clone(),
+            };
+            let (st, etag, body) = post_read_with_inm(&http, &read_url, bearer, &req, None).await;
+            assert_eq!(st, StatusCode::OK, "{bearer} blank={blank:?}");
+            assert!(etag.is_some(), "{bearer} blank={blank:?} etag");
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            let res: impromptu_store::StoreReadResult =
+                serde_json::from_value(parsed["result"].clone()).unwrap();
+            let impromptu_store::StoreReadResult::NodeTagEntries(entries) = res else {
+                panic!("expected NodeTagEntries, got {res:?}");
+            };
+            let mut got: Vec<&str> = entries.iter().map(|e| e.node_id.as_str()).collect();
+            got.sort_unstable();
+            let mut expected = want_ids.clone();
+            expected.sort_unstable();
+            assert_eq!(got, expected, "{bearer} blank={blank:?}");
+        }
+    }
+    for blank in [None, Some(""), Some("   "), Some("doc:pub")] {
+        let req = ReadRequest::Read {
+            read: nte(blank, Some("shared")),
+            opts: opts.clone(),
+        };
+        let (st, etag, _) = post_read_with_inm(&http, &read_url, "revoked", &req, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "revoked id={blank:?}");
+        assert!(etag.is_none(), "revoked id={blank:?} etag");
+    }
+
+    handle.shutdown().await.unwrap();
+
+    // SingleUser parity with absent and disabled policy:rbac stays unchanged (200 + ETag,
+    // with per-node filtering still hiding owner_only entries from an agent).
+    for seed_disabled in [false, true] {
+        let su_mem = Arc::new(MemoryBackend::new());
+        let su_store = Store::from_backend(Arc::clone(&su_mem) as Arc<dyn StoreBackend>);
+        register_declarative_policy_pipeline(&su_store).expect("register su pipeline");
+        let mut ops = vec![
+            CommitOp::PutNode {
+                id: Some("doc:pub".into()),
+                tags: vec!["shared".into()],
+                owner: "human:owner".into(),
+                body: json!({ "v": 1 }),
+            },
+            CommitOp::PutNode {
+                id: Some("doc:owner-only".into()),
+                tags: vec!["shared".into(), "visibility:owner_only".into()],
+                owner: "human:owner".into(),
+                body: json!({ "v": 1 }),
+            },
+        ];
+        if seed_disabled {
+            ops.push(CommitOp::PutNode {
+                id: Some(POLICY_RBAC.into()),
+                tags: vec!["policy".into()],
+                owner: "store".into(),
+                body: json!({ "enabled": false }),
+            });
+        }
+        su_store
+            .commit_with_meta(&Caller::store(), &[], &ops, directive())
+            .expect("seed su");
+        let su_authz = su_store.declarative_policy_read_authorizer().unwrap();
+        let su_auth = Arc::new(DigestTokenAuthBackend::new("inst_decl_nte_su"));
+        su_auth
+            .insert(
+                "owner",
+                TokenGrant::bearer(Principal::parse("human:owner").unwrap(), AuthScope::Owner),
+            )
+            .unwrap();
+        su_auth
+            .insert(
+                "agent",
+                TokenGrant::bearer(Principal::parse("agent:w1").unwrap(), AuthScope::Peer),
+            )
+            .unwrap();
+        let su_handle = spawn(
+            StoreHttpServer::from_store(su_store)
+                .server_auth(
+                    StoreServerAuth::with_secret([0x64u8; 32], None)
+                        .with_read_authorizer(su_authz),
+                )
+                .auth_backend(su_auth)
+                .build()
+                .unwrap(),
+        )
+        .await;
+        let su_url = format!("{}/api/v1/read", su_handle.base_url());
+        for (bearer, id, want_ids) in [
+            ("owner", None, vec!["doc:owner-only", "doc:pub"]),
+            ("owner", Some("   "), vec!["doc:owner-only", "doc:pub"]),
+            ("owner", Some("doc:owner-only"), vec!["doc:owner-only"]),
+            ("agent", None, vec!["doc:pub"]),
+            ("agent", Some("   "), vec!["doc:pub"]),
+            ("agent", Some("doc:owner-only"), vec![]),
+        ] {
+            let req = ReadRequest::Read {
+                read: nte(id, Some("shared")),
+                opts: opts.clone(),
+            };
+            let (st, etag, body) = post_read_with_inm(&http, &su_url, bearer, &req, None).await;
+            assert_eq!(st, StatusCode::OK, "disabled={seed_disabled} {bearer} {id:?}");
+            let etag = etag.expect("su etag");
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            let res: impromptu_store::StoreReadResult =
+                serde_json::from_value(parsed["result"].clone()).unwrap();
+            let impromptu_store::StoreReadResult::NodeTagEntries(entries) = res else {
+                panic!("expected NodeTagEntries, got {res:?}");
+            };
+            let mut got: Vec<&str> = entries.iter().map(|e| e.node_id.as_str()).collect();
+            got.sort_unstable();
+            assert_eq!(got, want_ids, "disabled={seed_disabled} {bearer} {id:?}");
+            let (st304, _, _) = post_read_with_inm(&http, &su_url, bearer, &req, Some(&etag)).await;
+            assert_eq!(st304, StatusCode::NOT_MODIFIED);
+        }
+        su_handle.shutdown().await.unwrap();
+    }
+}

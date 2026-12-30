@@ -3343,3 +3343,266 @@ fn scoped_try_read_table_sqlite_refreshes_peer_added_scope_id_and_preserves_json
         None
     );
 }
+
+#[test]
+fn scope_read_authorizer_can_read_target_covers_all_targeted_reads_iteratively() {
+    let nte = |id: Option<&str>, tag: Option<&str>| StoreRead::NodeTagEntries {
+        id: id.map(str::to_string),
+        tag: tag.map(str::to_string),
+        before_ts: None,
+        before_id: None,
+        limit: Some(10),
+    };
+    let drop_iteratively = |root: StoreRead| {
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if let StoreRead::Snapshot { reads } = cur {
+                stack.extend(reads);
+            }
+        }
+    };
+
+    for (name, store, now) in make_stores() {
+        let sec = secret_a();
+        let alice = Caller::human("alice").unwrap();
+        store.create_scope(&alice, "proj-a", "human:alice").unwrap();
+        store.create_scope(&alice, "proj-b", "human:alice").unwrap();
+        store
+            .node_put(
+                &alice,
+                put_req(
+                    "policy:scope:proj-a:shell",
+                    &["policy", "scope_id:proj-a"],
+                    json!({ "allow": true }),
+                ),
+            )
+            .unwrap();
+        store
+            .node_put(
+                &alice,
+                put_req(
+                    "policy:scope:proj-b:shell",
+                    &["policy", "scope_id:proj-b"],
+                    json!({ "allow": false }),
+                ),
+            )
+            .unwrap();
+        store
+            .node_put(
+                &alice,
+                put_req("note:b-live", &["note", "scope_id:proj-b"], json!({ "secret": true })),
+            )
+            .unwrap();
+
+        let tok = store
+            .mint_scope_token(
+                &sec,
+                "agent:w1",
+                scopes(&["proj-a"]),
+                BTreeSet::new(),
+                BASE_NOW_MS + TTL_MS,
+            )
+            .unwrap();
+        let scoped = store.clone().with_scope_token(&sec, &tok).unwrap();
+        let authz = scoped.scope_read_authorizer().expect("scope authorizer");
+        let rctx = ReadAuthContext {
+            principal: "agent:w1".into(),
+            is_human: false,
+            multi_user: false,
+        };
+
+        let check_counted = |ctx: &ReadAuthContext, req: &StoreRead| {
+            let calls = AtomicUsize::new(0);
+            let seen = Mutex::new(Vec::new());
+            let read_fn = |r: StoreRead| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                seen.lock().unwrap().push(r.clone());
+                store.backend().read(r)
+            };
+            let res = authz.can_read_target(ctx, req, &read_fn);
+            (res, calls.load(Ordering::SeqCst), seen.into_inner().unwrap())
+        };
+        let assert_single_epoch_read = |calls: usize, seen: &[StoreRead], label: &str| {
+            assert_eq!(calls, 1, "{name} {label}: expected 1 live epoch read, got {seen:?}");
+            assert_eq!(
+                seen,
+                &[StoreRead::Node {
+                    id: "policy:scope:proj-a".into(),
+                }],
+                "{name} {label}: must only read policy:scope:proj-a descriptor"
+            );
+        };
+
+        let denied_ids = [
+            "policy:scope:proj-b",
+            "policy:scope:proj-b:shell",
+            "policy:scope:BAD",
+            "policy:scope:",
+            "node:policy:scope:proj-b",
+            "node:policy:scope:proj-b:shell",
+            "node:policy:scope:BAD",
+            "node:policy:scope:",
+            "  policy:scope:proj-b  ",
+            "  policy:scope:proj-b:shell\t",
+            "  node:policy:scope:proj-b  ",
+            "  policy:scope:BAD ",
+            " policy:scope: ",
+        ];
+        for id in denied_ids {
+            let reqs = [
+                ("Node", StoreRead::Node { id: id.into() }),
+                ("NodeTagEntries", nte(Some(id), Some("policy"))),
+                (
+                    "Edges.src",
+                    StoreRead::Edges {
+                        src: Some(id.into()),
+                        dst: Some("policy:scope:proj-a".into()),
+                        kind: None,
+                    },
+                ),
+                (
+                    "Edges.dst",
+                    StoreRead::Edges {
+                        src: Some("note:b-live".into()),
+                        dst: Some(id.into()),
+                        kind: None,
+                    },
+                ),
+                (
+                    "Snapshot.mixed",
+                    StoreRead::Snapshot {
+                        reads: vec![
+                            StoreRead::Node {
+                                id: "policy:scope:proj-a".into(),
+                            },
+                            nte(Some("note:b-live"), None),
+                            StoreRead::Node { id: id.into() },
+                        ],
+                    },
+                ),
+                (
+                    "Snapshot.nested",
+                    StoreRead::Snapshot {
+                        reads: vec![
+                            StoreRead::Node {
+                                id: "policy:scope:proj-a:shell".into(),
+                            },
+                            StoreRead::Snapshot {
+                                reads: vec![
+                                    nte(Some("   "), None),
+                                    StoreRead::Snapshot {
+                                        reads: vec![nte(Some(id), None)],
+                                    },
+                                ],
+                            },
+                            StoreRead::Node {
+                                id: "note:absent".into(),
+                            },
+                        ],
+                    },
+                ),
+            ];
+            for (kind, req) in reqs {
+                let (res, calls, seen) = check_counted(&rctx, &req);
+                assert_eq!(res, Ok(false), "{name} {kind}({id:?}) must be denied");
+                assert_single_epoch_read(calls, &seen, &format!("{kind}({id:?})"));
+            }
+        }
+
+        let allowed_ids = [
+            "policy:scope:proj-a",
+            "policy:scope:proj-a:shell",
+            "node:policy:scope:proj-a",
+            "  node:policy:scope:proj-a:shell  ",
+            "policy:rbac",
+            "note:b-live",
+            "node:note:b-live",
+            "note:absent",
+            "node:",
+            "",
+            "   ",
+        ];
+        for id in allowed_ids {
+            let reqs = [
+                ("Node", StoreRead::Node { id: id.into() }),
+                ("NodeTagEntries", nte(Some(id), None)),
+                (
+                    "Edges.both",
+                    StoreRead::Edges {
+                        src: Some(id.into()),
+                        dst: Some("note:b-live".into()),
+                        kind: None,
+                    },
+                ),
+            ];
+            for (kind, req) in reqs {
+                let (res, calls, seen) = check_counted(&rctx, &req);
+                assert_eq!(res, Ok(true), "{name} {kind}({id:?}) must be allowed");
+                assert_single_epoch_read(calls, &seen, &format!("{kind}({id:?})"));
+            }
+        }
+        let allowed_batch = StoreRead::Snapshot {
+            reads: vec![
+                nte(None, None),
+                nte(None, Some("note")),
+                nte(Some(""), Some("note")),
+                nte(Some("   "), Some("note")),
+                StoreRead::Edges {
+                    src: None,
+                    dst: None,
+                    kind: None,
+                },
+                StoreRead::Snapshot {
+                    reads: vec![
+                        StoreRead::Node {
+                            id: "policy:scope:proj-a".into(),
+                        },
+                        StoreRead::Node {
+                            id: "note:b-live".into(),
+                        },
+                        nte(Some("policy:scope:proj-a:shell"), None),
+                    ],
+                },
+            ],
+        };
+        let (res, calls, seen) = check_counted(&rctx, &allowed_batch);
+        assert_eq!(res, Ok(true), "{name} allowed nested snapshot");
+        assert_single_epoch_read(calls, &seen, "allowed nested snapshot");
+
+        // Deeply nested Snapshot (past typical recursive stack depth) without overflow.
+        for (leaf, want, label) in [
+            (nte(Some("node:policy:scope:proj-b:shell"), None), false, "deep-denied"),
+            (StoreRead::Node { id: "note:b-live".into() }, true, "deep-allowed"),
+        ] {
+            let mut deep = leaf;
+            for _ in 0..20_000 {
+                deep = StoreRead::Snapshot { reads: vec![deep] };
+            }
+            let (res, calls, seen) = check_counted(&rctx, &deep);
+            drop_iteratively(deep);
+            assert_eq!(res, Ok(want), "{name} {label}");
+            assert_single_epoch_read(calls, &seen, label);
+        }
+
+        // Actor mismatch, expiry, and bumped epoch still fail closed.
+        let wrong_ctx = ReadAuthContext {
+            principal: "agent:w2".into(),
+            is_human: false,
+            multi_user: false,
+        };
+        let (res, calls, _) = check_counted(&wrong_ctx, &nte(None, None));
+        assert!(res.is_err(), "{name}: actor mismatch must fail closed");
+        assert_eq!(calls, 0, "{name}: actor mismatch rejects before reading");
+
+        now.store(BASE_NOW_MS + TTL_MS + 1, Ordering::SeqCst);
+        let (res, calls, _) = check_counted(&rctx, &nte(None, None));
+        assert!(res.is_err(), "{name}: expired token must fail closed");
+        assert_eq!(calls, 0, "{name}: expiry rejects before reading");
+
+        now.store(BASE_NOW_MS, Ordering::SeqCst);
+        store.bump_scope_epoch(&alice, "proj-a").unwrap();
+        let (res, calls, seen) = check_counted(&rctx, &allowed_batch);
+        assert!(res.is_err(), "{name}: bumped epoch must fail closed");
+        assert_single_epoch_read(calls, &seen, "bumped epoch");
+    }
+}

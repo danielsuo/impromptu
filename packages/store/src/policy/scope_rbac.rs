@@ -643,8 +643,9 @@ pub(super) fn is_target_id_read_authorized_sync(
     Ok(true)
 }
 
-/// Checks whether a targeted `StoreRead` (`Node`, `Edges`, `TableGet`, `TableQuery`, `Snapshot`)
-/// targets an unauthorized scope/node/table before revealing `Node(None)` or empty `Edges([])`.
+/// Checks whether a targeted `StoreRead` (`Node`, non-blank `NodeTagEntries`, `Edges`, `TableGet`,
+/// `TableQuery`, `Snapshot`) targets an unauthorized scope/node/table before revealing `Node(None)`
+/// or empty results.
 pub(super) fn check_targeted_read_authorized_sync(
     rbac: &PolicyRbacDoc,
     subj: ScopeSubject<'_>,
@@ -658,6 +659,9 @@ pub(super) fn check_targeted_read_authorized_sync(
     }
     match req {
         StoreRead::Node { id } => {
+            is_target_id_read_authorized_sync(rbac, subj, revoked, id, read)
+        }
+        StoreRead::NodeTagEntries { id: Some(id), .. } if !id.trim().is_empty() => {
             is_target_id_read_authorized_sync(rbac, subj, revoked, id, read)
         }
         StoreRead::Edges { src, dst, .. } => {
@@ -2122,9 +2126,34 @@ impl ReadAuthorizer for ScopeReadAuthorizer {
         read: &StoreReadFn<'_>,
     ) -> Result<bool, String> {
         self.check_ctx_and_live(ctx, Some(read))?;
-        if let StoreRead::Node { id } = req {
-            if let Some(parsed) = parse_scope_policy_node_id(bare_node_id(id)) {
-                return Ok(parsed.is_ok_and(|r| self.token.can_read(r.scope_id())));
+        let allows_id = |id: &str| {
+            parse_scope_policy_node_id(bare_node_id(id))
+                .is_none_or(|parsed| parsed.is_ok_and(|r| self.token.can_read(r.scope_id())))
+        };
+        let mut stack = vec![req];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                StoreRead::Node { id } => {
+                    if !allows_id(id) {
+                        return Ok(false);
+                    }
+                }
+                StoreRead::NodeTagEntries { id: Some(id), .. } if !id.trim().is_empty() => {
+                    if !allows_id(id) {
+                        return Ok(false);
+                    }
+                }
+                StoreRead::Edges { src, dst, .. } => {
+                    if [src.as_deref(), dst.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|id| !allows_id(id))
+                    {
+                        return Ok(false);
+                    }
+                }
+                StoreRead::Snapshot { reads } => stack.extend(reads.iter().rev()),
+                _ => {}
             }
         }
         Ok(true)
