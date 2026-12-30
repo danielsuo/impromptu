@@ -1782,3 +1782,95 @@ fn quota_reset_source_kind_enum_round_trips_and_matches_persisted_cron_trigger()
     bad_node.body["spec"]["source_kind"] = json!("bogus_source");
     assert!(CronTriggerRecord::from_node(&bad_node).is_err());
 }
+
+#[test]
+fn checkpoints_reject_unscoped_roots_and_skip_host_secret_and_cache_dirs() {
+    use impromptu_agents::is_unscoped_checkpoint_root;
+    use std::path::Path;
+
+    let outer = TempDir::new().unwrap();
+    let fake_home = outer.path().join("home");
+    let fake_tmp = outer.path().join("tmp");
+    let project = fake_home.join("projects").join("demo");
+    let tmp_project = fake_tmp.join("scratch");
+    let ckpt_root = outer.path().join("ckpts");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&tmp_project).unwrap();
+
+    assert!(is_unscoped_checkpoint_root(Path::new("/"), None, None));
+    assert!(is_unscoped_checkpoint_root(
+        &fake_home,
+        Some(&fake_home),
+        Some(&fake_tmp)
+    ));
+    assert!(is_unscoped_checkpoint_root(
+        &fake_tmp,
+        Some(&fake_home),
+        Some(&fake_tmp)
+    ));
+    #[cfg(unix)]
+    {
+        let home_link = outer.path().join("home-link");
+        std::os::unix::fs::symlink(&fake_home, &home_link).unwrap();
+        assert!(is_unscoped_checkpoint_root(
+            &home_link,
+            Some(&fake_home),
+            None
+        ));
+    }
+    assert!(!is_unscoped_checkpoint_root(
+        &project,
+        Some(&fake_home),
+        Some(&fake_tmp)
+    ));
+    assert!(!is_unscoped_checkpoint_root(
+        &tmp_project,
+        Some(&fake_home),
+        Some(&fake_tmp)
+    ));
+    assert!(!is_unscoped_checkpoint_root(
+        &outer.path().join("does-not-exist"),
+        Some(&fake_home),
+        Some(&fake_tmp)
+    ));
+
+    // Host secret/cache top-level dotdirs are skipped; repo-local files and .config/.cargo remain.
+    for skipped in [
+        ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".cache", ".local", ".rustup", ".npm",
+    ] {
+        let d = project.join(skipped);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("sentinel"), b"must-not-snapshot").unwrap();
+    }
+    fs::create_dir_all(project.join(".config")).unwrap();
+    fs::write(project.join(".config").join("nextest.toml"), b"[store]\n").unwrap();
+    fs::create_dir_all(project.join(".cargo")).unwrap();
+    fs::write(project.join(".cargo").join("config.toml"), b"[build]\n").unwrap();
+    fs::write(project.join("README.md"), b"hello\n").unwrap();
+
+    let store = in_memory_store();
+    let caller = Caller::agent("lead").unwrap();
+    let mgr = CheckpointManager::new(&ckpt_root, CheckpointConfig::default());
+    let manifest = mgr
+        .capture(
+            &store,
+            &caller,
+            CaptureCheckpointParams {
+                session_id: "sess-skip-1",
+                checkpoint_id: "ckpt-0",
+                turn_seq: 0,
+                turn_id: "init",
+                runtime_ref: None,
+                label: Some("baseline"),
+                workspace_root: &project,
+                tracked_paths: &[],
+                created_at_ms: 1_700_000_000_000,
+            },
+        )
+        .unwrap();
+    let captured: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        captured,
+        vec![".cargo/config.toml", ".config/nextest.toml", "README.md"]
+    );
+}

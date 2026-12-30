@@ -23,9 +23,10 @@ use crate::protocol::{
     AcpClientCapabilities, AcpContentBlock, AcpImplementation, AcpRpcError, AcpStopReason,
     AcpSystemPrompt, CloseSessionRequest, ForkSessionRequest, InitializeRequest,
     InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionRequest,
-    RequestPermissionResponse, SessionNotification, SessionUsageCursor,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, TurnAccumulator, UsageReportInput,
+    NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SessionNotification, SessionUsageCursor,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, SingleGateMcpDecision,
+    SingleGateMcpPolicy, TurnAccumulator, UsageReportInput,
     ACP_ERR_AUTH_REQUIRED, ACP_ERR_INVALID_PARAMS, ACP_ERR_METHOD_NOT_FOUND,
     ACP_METHOD_AUTHENTICATE, ACP_METHOD_CANCEL_REQUEST, ACP_METHOD_ELICITATION_CREATE,
     ACP_METHOD_INITIALIZE, ACP_METHOD_QUOTA_STATUS, ACP_METHOD_QUOTA_STATUS_UPDATE,
@@ -140,6 +141,7 @@ struct SessionEntry {
     usage_cursor: SessionUsageCursor,
     usage_snapshot: RuntimeUsageSnapshot,
     mcp_bearer: Option<Arc<SecretSlotGuard>>,
+    single_gate_mcp: Arc<SingleGateMcpPolicy>,
     closed: bool,
 }
 
@@ -552,6 +554,7 @@ struct OpenedChild {
     init_resp: InitializeResponse,
     pending_system_prompt: Option<String>,
     mcp_bearer: Option<SecretSlotGuard>,
+    single_gate_mcp_server: Option<String>,
 }
 
 fn open_acp_child_blocking(
@@ -602,6 +605,7 @@ fn open_acp_child_blocking(
     // coordinator-minted loopback bearer token (read from its `0600` file, never in `argv`).
     let mcp_bearer = resolve_loopback_mcp_bearer_mount(&spec.mcp_mounts, spec.bridges.as_ref())
         .inspect_err(|_| transport.shutdown())?;
+    let single_gate_mcp_server = mcp_bearer.as_ref().map(|(_, name, _)| name.clone());
     let mcp_bearer_guard = mcp_bearer.as_ref().map(|(_, _, tok)| {
         SecretSlotGuard::register_mcp_bearer(PLUGIN_NAME, &spec.session_id, tok.as_str())
     });
@@ -674,6 +678,7 @@ fn open_acp_child_blocking(
         init_resp,
         pending_system_prompt,
         mcp_bearer: mcp_bearer_guard,
+        single_gate_mcp_server,
     })
 }
 
@@ -1044,6 +1049,7 @@ struct TurnJob {
     turn_idle: Arc<tokio::sync::Notify>,
     usage_cursor: SessionUsageCursor,
     mcp_bearer: Option<Arc<SecretSlotGuard>>,
+    single_gate_mcp: Arc<SingleGateMcpPolicy>,
     bridge: SyncEventBridge,
     sessions: Arc<Mutex<BTreeMap<String, SessionEntry>>>,
 }
@@ -1126,6 +1132,7 @@ fn run_turn_blocking(mut job: TurnJob) {
                     cancelled_req_ids: &cancelled_req_ids,
                     pending_interactions: &job.pending_interactions,
                     interaction_seq: &job.interaction_seq,
+                    single_gate_mcp: &job.single_gate_mcp,
                     bridge: &job.bridge,
                 },
             )
@@ -1280,6 +1287,7 @@ struct InboundRequestCtx<'a> {
     cancelled_req_ids: &'a std::cell::RefCell<BTreeSet<String>>,
     pending_interactions: &'a Arc<Mutex<PendingInteractionMap>>,
     interaction_seq: &'a AtomicU64,
+    single_gate_mcp: &'a SingleGateMcpPolicy,
     bridge: &'a SyncEventBridge,
 }
 
@@ -1317,6 +1325,39 @@ fn handle_inbound_request(
             {
                 send_cancelled_permission(transport, &rpc_id)?;
                 return Ok(());
+            }
+
+            // Anti-recursion single-gate guard (`specs/agent-runtimes.md`): calls targeting the
+            // coordinator-mounted loopback bearer MCP bridge authorize once inside Impromptu's MCP
+            // bridge. Only select `allow_once` (never escalate to `allow_always`); if the server
+            // omitted `allow_once`, fall through to the normal host permission prompt.
+            match ctx.single_gate_mcp.evaluate(&req.tool_call) {
+                SingleGateMcpDecision::AllowOnce => {
+                    let decision = InteractionDecision::allow_once("single-gate-mcp");
+                    let resp = permission_decision_to_response(&req.options, &decision);
+                    if matches!(resp.outcome, RequestPermissionOutcome::Selected { .. }) {
+                        let resp_val = serde_json::to_value(&resp)
+                            .map_err(|e| CallFailure::Protocol(e.to_string()))?;
+                        transport
+                            .send_result(&rpc_id, resp_val)
+                            .map_err(CallFailure::Transport)?;
+                        return Ok(());
+                    }
+                }
+                SingleGateMcpDecision::Deny { tool_name } => {
+                    let decision = InteractionDecision::deny(
+                        "single-gate-mcp",
+                        format!("tool '{tool_name}' denied"),
+                    );
+                    let resp = permission_decision_to_response(&req.options, &decision);
+                    let resp_val = serde_json::to_value(&resp)
+                        .map_err(|e| CallFailure::Protocol(e.to_string()))?;
+                    transport
+                        .send_result(&rpc_id, resp_val)
+                        .map_err(CallFailure::Transport)?;
+                    return Ok(());
+                }
+                SingleGateMcpDecision::Forward => {}
             }
 
             let seq = ctx.interaction_seq.fetch_add(1, Ordering::Relaxed);
@@ -1596,6 +1637,11 @@ impl AcpRuntime {
         let resolved_model = launch.default_model.clone();
         let resolved_account_id = spec.account_id.clone();
         let control = opened.transport.control();
+        let single_gate_mcp = Arc::new(SingleGateMcpPolicy {
+            servers: opened.single_gate_mcp_server.into_iter().collect(),
+            denied_tools: spec.tool_policy.denied_tools.iter().cloned().collect(),
+            always_ask_tools: spec.tool_policy.always_ask_tools.iter().cloned().collect(),
+        });
         let rsid = {
             let mut guard = lock_or_recover(&self.sessions);
             let handle_id = if !guard.contains_key(&opened.acp_session_id) {
@@ -1625,6 +1671,7 @@ impl AcpRuntime {
                     usage_cursor: SessionUsageCursor::default(),
                     usage_snapshot: RuntimeUsageSnapshot::default(),
                     mcp_bearer: opened.mcp_bearer.map(Arc::new),
+                    single_gate_mcp,
                     closed: false,
                 },
             );
@@ -1694,6 +1741,7 @@ impl AcpRuntime {
                 turn_idle: Arc::clone(&entry.turn_idle),
                 usage_cursor: entry.usage_cursor,
                 mcp_bearer: entry.mcp_bearer.clone(),
+                single_gate_mcp: Arc::clone(&entry.single_gate_mcp),
                 bridge,
                 sessions: Arc::clone(&self.sessions),
             }

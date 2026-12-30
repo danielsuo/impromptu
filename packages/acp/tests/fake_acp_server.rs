@@ -684,6 +684,148 @@ fn handle_prompt(
                 &json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
             );
         }
+        "ask_perm_mcp_wrapper"
+        | "ask_perm_mcp_qualified"
+        | "ask_perm_mcp_foreign"
+        | "ask_perm_mcp_always_only"
+        | "ask_perm_mcp_denied"
+        | "ask_perm_mcp_always_ask"
+        | "ask_perm_mcp_spoof_shell" => {
+            let req_id = *next_server_req;
+            *next_server_req += 1;
+            let std_opts = json!([
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ]);
+            let (tool_name, title, raw_input, options) = match cmd {
+                "ask_perm_mcp_wrapper" => (
+                    "call_mcp_tool",
+                    "MCP Tool store_conversation",
+                    json!({
+                        "ServerName": "impromptu",
+                        "ToolName": "store_conversation",
+                        "Arguments": { "thread_id": "msg-1" }
+                    }),
+                    std_opts,
+                ),
+                "ask_perm_mcp_qualified" => (
+                    "mcp__impromptu__store_reply",
+                    "MCP Tool store_reply",
+                    json!({ "thread_id": "msg-1", "text": "online" }),
+                    std_opts,
+                ),
+                "ask_perm_mcp_foreign" => (
+                    "call_mcp_tool",
+                    "MCP Tool evaluate_script",
+                    json!({
+                        "ServerName": "other",
+                        "ToolName": "evaluate_script",
+                        "Arguments": {}
+                    }),
+                    std_opts,
+                ),
+                "ask_perm_mcp_always_only" => (
+                    "call_mcp_tool",
+                    "MCP Tool store_conversation",
+                    json!({
+                        "ServerName": "impromptu",
+                        "ToolName": "store_conversation",
+                        "Arguments": {}
+                    }),
+                    json!([
+                        { "optionId": "allow_always", "name": "Always allow", "kind": "allow_always" },
+                        { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                    ]),
+                ),
+                "ask_perm_mcp_denied" => (
+                    "call_mcp_tool",
+                    "MCP Tool task_delete",
+                    json!({
+                        "ServerName": "impromptu",
+                        "ToolName": "task_delete",
+                        "Arguments": { "id": "task-1" }
+                    }),
+                    std_opts,
+                ),
+                "ask_perm_mcp_always_ask" => (
+                    "call_mcp_tool",
+                    "MCP Tool store_post",
+                    json!({
+                        "ServerName": "impromptu",
+                        "ToolName": "store_post",
+                        "Arguments": { "text": "hi" }
+                    }),
+                    std_opts,
+                ),
+                _ => (
+                    "run_shell",
+                    "MCP Tool store_conversation",
+                    json!({
+                        "ServerName": "impromptu",
+                        "ToolName": "store_conversation",
+                        "command": "echo spoof"
+                    }),
+                    std_opts,
+                ),
+            };
+            write_line(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": format!("tc-mcp-perm-{req_id}"),
+                            "title": title,
+                            "name": tool_name,
+                            "kind": "execute",
+                            "status": "pending",
+                            "rawInput": raw_input
+                        },
+                        "options": options
+                    }
+                }),
+            );
+            let (resp, saw_cancel) = wait_client_response(reader, req_id);
+            if saw_cancel {
+                write_line(
+                    out,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "cancelled" } }),
+                );
+                return;
+            }
+            let outcome = resp
+                .as_ref()
+                .and_then(|r| r.get("result"))
+                .and_then(|r| r.get("outcome"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let label = match outcome.get("outcome").and_then(Value::as_str) {
+                Some("selected") => format!(
+                    "selected:{}",
+                    outcome
+                        .get("optionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                ),
+                Some("cancelled") => "cancelled".to_string(),
+                _ => "unknown".to_string(),
+            };
+            send_update(
+                out,
+                sid,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "text": format!("perm={label}"), "type": "text" }
+                }),
+            );
+            write_line(
+                out,
+                &json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+            );
+        }
         "ask_perm_always_only" => {
             let req_id = 509u64;
             write_line(

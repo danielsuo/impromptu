@@ -20,7 +20,7 @@ use impromptu_core::redact::{is_sensitive_key_name, redact_json, redact_secrets,
 use impromptu_core::rpc::{RpcId, JSONRPC_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Supported ACP major protocol version (`uint16`, `schema/v1/meta.json`).
 pub const ACP_PROTOCOL_VERSION: u16 = 1;
@@ -1614,6 +1614,125 @@ impl RequestPermissionResponse {
             outcome: RequestPermissionOutcome::Cancelled,
             meta: None,
         }
+    }
+}
+
+/// Prefix used by ACP servers that expose MCP tools as `mcp__<server>__<tool>`.
+const MCP_QUALIFIED_TOOL_PREFIX: &str = "mcp__";
+/// Wrapper tool name used by ACP servers (such as `agy`) that dispatch MCP calls via
+/// `rawInput` `{ ServerName, ToolName, Arguments }`.
+const MCP_WRAPPER_TOOL_NAME: &str = "call_mcp_tool";
+const MCP_SERVER_INPUT_KEYS: &[&str] = &["ServerName", "serverName", "server_name"];
+const MCP_TOOL_INPUT_KEYS: &[&str] = &["ToolName", "toolName", "tool_name"];
+
+/// Per-session anti-recursion single-gate policy (`specs/agent-runtimes.md`) for calls targeting
+/// the coordinator-mounted loopback bearer MCP bridge, which authorizes each call once inside
+/// Impromptu's MCP bridge using the tool's real `DoorClass` and `AgentToolPolicy`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SingleGateMcpPolicy {
+    pub servers: BTreeSet<String>,
+    pub denied_tools: BTreeSet<String>,
+    pub always_ask_tools: BTreeSet<String>,
+}
+
+/// Outcome of evaluating an ACP `session/request_permission` tool call against
+/// [`SingleGateMcpPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SingleGateMcpDecision {
+    /// Target is a verified single-gate loopback MCP mount not blocked by `denied_tools` or
+    /// `always_ask_tools`; the caller may reply with `allow_once` only (never `allow_always`).
+    AllowOnce,
+    /// Target is a verified single-gate loopback MCP mount explicitly listed in `denied_tools`.
+    Deny { tool_name: String },
+    /// Not eligible for single-gate bypass; forward to the normal host permission flow.
+    Forward,
+}
+
+fn extract_unique_exact_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    let mut found: Option<&'a str> = None;
+    for key in keys {
+        let Some(val) = obj.get(*key) else {
+            continue;
+        };
+        let s = val.as_str()?;
+        if s.is_empty() || s != s.trim() {
+            return None;
+        }
+        if let Some(prev) = found {
+            if prev != s {
+                return None;
+            }
+        } else {
+            found = Some(s);
+        }
+    }
+    found
+}
+
+/// Extracts `(server, tool)` from an ACP tool call's explicit `name` (never `title`).
+///
+/// Recognizes `mcp__<server>__<tool>` and `call_mcp_tool` with unambiguous `ServerName`/`ToolName`
+/// (or camelCase/snake_case equivalents) in `raw_input`. Fails closed (`None`) on missing, empty,
+/// whitespace-padded, non-string, conflicting, or ambiguous (`__` inside qualified `tool`) fields.
+pub fn extract_mcp_tool_target(tool_call: &AcpToolCallPayload) -> Option<(&str, &str)> {
+    let raw_name = tool_call.name.as_deref()?;
+    if raw_name.is_empty() || raw_name != raw_name.trim() {
+        return None;
+    }
+    if let Some(rest) = raw_name.strip_prefix(MCP_QUALIFIED_TOOL_PREFIX) {
+        let (server, tool) = rest.split_once("__")?;
+        if server.is_empty()
+            || tool.is_empty()
+            || server != server.trim()
+            || tool != tool.trim()
+            || tool.contains("__")
+        {
+            return None;
+        }
+        return Some((server, tool));
+    }
+    if raw_name == MCP_WRAPPER_TOOL_NAME {
+        let obj = tool_call.raw_input.as_ref()?.as_object()?;
+        let server = extract_unique_exact_str(obj, MCP_SERVER_INPUT_KEYS)?;
+        let tool = extract_unique_exact_str(obj, MCP_TOOL_INPUT_KEYS)?;
+        return Some((server, tool));
+    }
+    None
+}
+
+impl SingleGateMcpPolicy {
+    /// Evaluates whether `tool_call` targets a mounted single-gate loopback MCP server.
+    pub fn evaluate(&self, tool_call: &AcpToolCallPayload) -> SingleGateMcpDecision {
+        if self.servers.is_empty() {
+            return SingleGateMcpDecision::Forward;
+        }
+        let Some(raw_name) = tool_call
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return SingleGateMcpDecision::Forward;
+        };
+        let Some((server, tool)) = extract_mcp_tool_target(tool_call) else {
+            return SingleGateMcpDecision::Forward;
+        };
+        if !self.servers.contains(server) {
+            return SingleGateMcpDecision::Forward;
+        }
+        let qualified = format!("{MCP_QUALIFIED_TOOL_PREFIX}{server}__{tool}");
+        let matches_set = |set: &BTreeSet<String>| {
+            set.contains(raw_name) || set.contains(&qualified) || set.contains(tool)
+        };
+        if matches_set(&self.denied_tools) {
+            return SingleGateMcpDecision::Deny {
+                tool_name: qualified,
+            };
+        }
+        if matches_set(&self.always_ask_tools) {
+            return SingleGateMcpDecision::Forward;
+        }
+        SingleGateMcpDecision::AllowOnce
     }
 }
 

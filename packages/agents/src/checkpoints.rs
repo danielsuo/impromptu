@@ -38,6 +38,15 @@ const SKIPPED_TOP_DIRS: &[&str] = &[
     "agent_checkpoints",
     "node_modules",
     "target",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".cache",
+    ".local",
+    ".rustup",
+    ".npm",
 ];
 const SKIPPED_ANY_DEPTH_DIRS: &[&str] = &[
     ".git",
@@ -49,6 +58,27 @@ const SKIPPED_ANY_DEPTH_DIRS: &[&str] = &[
 ];
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Returns `true` when `workspace_root` resolves to a broad, non-project root (filesystem root,
+/// the user's home directory, or the system temp directory) where automatic full-tree checkpoint
+/// snapshots would copy unrelated host files/dotfiles and stall session startup.
+pub fn is_unscoped_checkpoint_root(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    temp_dir: Option<&Path>,
+) -> bool {
+    let Ok(canon) = fs::canonicalize(workspace_root) else {
+        return false;
+    };
+    if canon.parent().is_none() {
+        return true;
+    }
+    [home_dir, temp_dir]
+        .into_iter()
+        .flatten()
+        .filter(|p| !p.as_os_str().is_empty())
+        .any(|root| fs::canonicalize(root).is_ok_and(|c| c == canon))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckpointConfig {

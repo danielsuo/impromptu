@@ -40,6 +40,17 @@ pub(super) fn register_shared_edge_schemas(sink: &mut dyn GraphSchemaSink) -> Re
     Ok(())
 }
 
+fn should_skip_auto_checkpoint(ws: &std::path::Path) -> bool {
+    if !ws.is_dir() {
+        return true;
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let tmp = std::env::temp_dir();
+    crate::checkpoints::is_unscoped_checkpoint_root(ws, home.as_deref(), Some(&tmp))
+}
+
 impl AgentCoordinator {
     pub(super) async fn capture_baseline_checkpoint(
         &self,
@@ -58,7 +69,7 @@ impl AgentCoordinator {
         let runtime_ref = ck.and_then(|c| c.runtime_ref.clone());
         let created_at_ms = ready.updated_at_ms;
         let _ = tokio::task::spawn_blocking(move || {
-            if !ws.is_dir() {
+            if should_skip_auto_checkpoint(&ws) {
                 return;
             }
             let _ = mgr.capture(
@@ -99,7 +110,7 @@ impl AgentCoordinator {
         let label = c.label.clone();
         let created_at_ms = c.created_at_ms;
         let captured = tokio::task::spawn_blocking(move || {
-            if !ws.is_dir() {
+            if should_skip_auto_checkpoint(&ws) {
                 return None;
             }
             mgr.capture(

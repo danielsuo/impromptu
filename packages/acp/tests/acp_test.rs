@@ -97,6 +97,10 @@ fn main() {
             || Box::pin(bidirectional_permissions_allow_always_deny_timeout_and_cancel()),
         ),
         (
+            "single_gate_loopback_mcp_permissions_and_fail_closed_guards",
+            || Box::pin(single_gate_loopback_mcp_permissions_and_fail_closed_guards()),
+        ),
+        (
             "malformed_frames_version_mismatch_crash_cancel_timeout_zero_zombies",
             || Box::pin(malformed_frames_version_mismatch_crash_cancel_timeout_zero_zombies()),
         ),
@@ -2161,6 +2165,266 @@ async fn full_acp_v1_lifecycle_streaming_diffs_mcp_resume_and_fork() {
 // ---------------------------------------------------------------------------
 // 4. Bidirectional `session/request_permission` + `elicitation/create` (Edge Case 3)
 // ---------------------------------------------------------------------------
+
+async fn single_gate_loopback_mcp_permissions_and_fail_closed_guards() {
+    use impromptu_acp::protocol::{
+        extract_mcp_tool_target, AcpToolCallPayload, SingleGateMcpDecision, SingleGateMcpPolicy,
+    };
+
+    let mk_call = |name: Option<&str>, title: Option<&str>, raw_input: Option<Value>| {
+        AcpToolCallPayload {
+            tool_call_id: "tc-1".into(),
+            name: name.map(str::to_string),
+            title: title.map(str::to_string),
+            raw_input,
+            ..Default::default()
+        }
+    };
+
+    let policy = SingleGateMcpPolicy {
+        servers: BTreeSet::from(["impromptu".to_string()]),
+        denied_tools: BTreeSet::from([
+            "mcp__impromptu__task_delete".to_string(),
+            "bare_denied".to_string(),
+        ]),
+        always_ask_tools: BTreeSet::from([
+            "mcp__impromptu__store_post".to_string(),
+            "bare_denied".to_string(),
+            "bare_ask".to_string(),
+        ]),
+    };
+
+    assert_eq!(
+        policy.evaluate(&mk_call(
+            Some("mcp__impromptu__store_conversation"),
+            None,
+            None
+        )),
+        SingleGateMcpDecision::AllowOnce
+    );
+    for input in [
+        json!({ "ServerName": "impromptu", "ToolName": "store_conversation", "Arguments": {} }),
+        json!({ "serverName": "impromptu", "toolName": "store_conversation" }),
+        json!({ "server_name": "impromptu", "tool_name": "store_conversation" }),
+    ] {
+        assert_eq!(
+            policy.evaluate(&mk_call(Some("call_mcp_tool"), None, Some(input))),
+            SingleGateMcpDecision::AllowOnce
+        );
+    }
+    // Conflicting, padded, empty, or non-string alias fields fail closed.
+    for bad_input in [
+        json!({ "ServerName": "impromptu", "server_name": "evil", "ToolName": "store_reply" }),
+        json!({ "ServerName": "impromptu", "ToolName": "store_reply", "toolName": "task_delete" }),
+        json!({ "ServerName": "impromptu ", "ToolName": "store_reply" }),
+        json!({ "ServerName": "impromptu", "ToolName": "" }),
+        json!({ "ServerName": 123, "ToolName": "store_reply" }),
+        json!({ "ServerName": "other", "ToolName": "store_reply" }),
+    ] {
+        assert_eq!(
+            policy.evaluate(&mk_call(Some("call_mcp_tool"), None, Some(bad_input))),
+            SingleGateMcpDecision::Forward
+        );
+    }
+    // Never extract MCP target from title alone or from non-wrapper tools.
+    let valid_input = Some(json!({ "ServerName": "impromptu", "ToolName": "store_conversation" }));
+    assert_eq!(
+        extract_mcp_tool_target(&mk_call(None, Some("call_mcp_tool"), valid_input.clone())),
+        None
+    );
+    assert_eq!(
+        extract_mcp_tool_target(&mk_call(
+            None,
+            Some("mcp__impromptu__store_conversation"),
+            None
+        )),
+        None
+    );
+    assert_eq!(
+        extract_mcp_tool_target(&mk_call(Some("run_shell"), None, valid_input.clone())),
+        None
+    );
+    for bad_name in ["mcp____foo", "mcp__impromptu__", "mcp__impromptu", "mcp__impromptu __foo"] {
+        assert_eq!(extract_mcp_tool_target(&mk_call(Some(bad_name), None, None)), None);
+    }
+    // denied_tools (qualified, bare, or wrapper) beats always_ask_tools; always_ask forwards.
+    assert_eq!(
+        policy.evaluate(&mk_call(
+            Some("call_mcp_tool"),
+            None,
+            Some(json!({ "ServerName": "impromptu", "ToolName": "task_delete" }))
+        )),
+        SingleGateMcpDecision::Deny {
+            tool_name: "mcp__impromptu__task_delete".into()
+        }
+    );
+    assert_eq!(
+        policy.evaluate(&mk_call(Some("mcp__impromptu__bare_denied"), None, None)),
+        SingleGateMcpDecision::Deny {
+            tool_name: "mcp__impromptu__bare_denied".into()
+        }
+    );
+    assert_eq!(
+        policy.evaluate(&mk_call(Some("mcp__impromptu__bare_ask"), None, None)),
+        SingleGateMcpDecision::Forward
+    );
+    // Ambiguous `__` in qualified tool name (e.g. foreign server `impromptu__evil`) and
+    // outer-whitespace-padded tool names must fail closed.
+    assert_eq!(
+        policy.evaluate(&mk_call(Some("mcp__impromptu__evil__run_cmd"), None, None)),
+        SingleGateMcpDecision::Forward
+    );
+    assert_eq!(
+        policy.evaluate(&mk_call(Some("mcp__impromptu__store_reply "), None, None)),
+        SingleGateMcpDecision::Forward
+    );
+    assert_eq!(
+        policy.evaluate(&mk_call(
+            Some(" call_mcp_tool "),
+            None,
+            valid_input.clone()
+        )),
+        SingleGateMcpDecision::Forward
+    );
+    let deny_wrapper = SingleGateMcpPolicy {
+        servers: BTreeSet::from(["impromptu".to_string()]),
+        denied_tools: BTreeSet::from(["call_mcp_tool".to_string()]),
+        always_ask_tools: BTreeSet::new(),
+    };
+    assert_eq!(
+        deny_wrapper.evaluate(&mk_call(Some("call_mcp_tool"), None, valid_input.clone())),
+        SingleGateMcpDecision::Deny {
+            tool_name: "mcp__impromptu__store_conversation".into()
+        }
+    );
+    assert_eq!(
+        SingleGateMcpPolicy::default().evaluate(&mk_call(
+            Some("call_mcp_tool"),
+            None,
+            valid_input
+        )),
+        SingleGateMcpDecision::Forward
+    );
+
+    // End-to-end stdio ACP session with a coordinator-mounted loopback bearer MCP bridge.
+    let tmp = TempDir::new().expect("tempdir");
+    let (coord, _rt) = new_rpc_harness().await;
+    let mut cfg = AgentsConfigSet::default();
+    cfg.agents.insert(
+        "acp-mcp-sg".into(),
+        AgentProfileConfig {
+            runtime: "acp".into(),
+            mcp_capabilities: Some(vec!["store".into(), "swarm".into()]),
+            tool_policy: Some(AgentToolPolicy {
+                read_only: PolicyAction::Allow,
+                two_way: PolicyAction::Allow,
+                one_way: PolicyAction::Ask,
+                denied_tools: vec!["mcp__impromptu__task_delete".into()],
+                always_ask_tools: vec!["mcp__impromptu__store_post".into()],
+            }),
+            runtime_config: json!({
+                "preset": "agy",
+                "command": fake_server_exe(),
+                "args": ["acp"],
+                "interaction_timeout_ms": 5000,
+                "child_env": { ENV_MODE: "full", ENV_CAPS: "http" }
+            }),
+            ..AgentProfileConfig::default()
+        },
+    );
+    coord.apply_config(cfg).unwrap();
+
+    let sess = coord
+        .create_session(CreateSessionRequest::new(
+            "acp-mcp-sg",
+            tmp.path().to_string_lossy().into_owned(),
+        ))
+        .await
+        .unwrap();
+    let sid = sess.session_id.clone();
+
+    // Wrapper (`call_mcp_tool`) and qualified (`mcp__impromptu__*`) auto-allow once without Inbox.
+    for prompt in ["ask_perm_mcp_wrapper", "ask_perm_mcp_qualified"] {
+        let turn = coord.start_turn(&sid, ti(prompt)).await.unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(5), turn.wait())
+            .await
+            .expect("single-gate MCP call must not block on Inbox")
+            .unwrap();
+        assert_eq!(out.message.as_deref(), Some("perm=selected:allow"), "{prompt}");
+        assert!(coord.pending_for_session(&sid).is_empty());
+    }
+
+    // Explicitly denied MCP tool rejects immediately without opening an Inbox prompt.
+    let denied_turn = coord.start_turn(&sid, ti("ask_perm_mcp_denied")).await.unwrap();
+    let denied_out = tokio::time::timeout(Duration::from_secs(5), denied_turn.wait())
+        .await
+        .expect("denied MCP call must reject immediately")
+        .unwrap();
+    assert_eq!(denied_out.message.as_deref(), Some("perm=selected:deny"));
+
+    // Foreign MCP server and spoofed non-wrapper tool still require Inbox approval.
+    for prompt in ["ask_perm_mcp_foreign", "ask_perm_mcp_spoof_shell"] {
+        let turn = coord.start_turn(&sid, ti(prompt)).await.unwrap();
+        let iid = wait_for_pending_inbox(&coord, &sid).await;
+        coord
+            .resolve_interaction(&iid, InteractionDecision::deny(&iid, "blocked"))
+            .await
+            .unwrap();
+        let out = turn.wait().await.unwrap();
+        assert_eq!(out.message.as_deref(), Some("perm=selected:deny"), "{prompt}");
+    }
+
+    // Missing `allow_once` option must never escalate to `allow_always`.
+    let always_only = coord
+        .start_turn(&sid, ti("ask_perm_mcp_always_only"))
+        .await
+        .unwrap();
+    let iid_ao = wait_for_pending_inbox(&coord, &sid).await;
+    coord
+        .resolve_interaction(&iid_ao, InteractionDecision::allow_once(&iid_ao))
+        .await
+        .unwrap();
+    let out_ao = always_only.wait().await.unwrap();
+    assert_eq!(out_ao.message.as_deref(), Some("perm=cancelled"));
+
+    // `always_ask_tools` forwards to Inbox instead of bypassing.
+    let ask_turn = coord
+        .start_turn(&sid, ti("ask_perm_mcp_always_ask"))
+        .await
+        .unwrap();
+    let iid_ask = wait_for_pending_inbox(&coord, &sid).await;
+    coord
+        .resolve_interaction(&iid_ask, InteractionDecision::allow_once(&iid_ask))
+        .await
+        .unwrap();
+    let out_ask = ask_turn.wait().await.unwrap();
+    assert_eq!(out_ask.message.as_deref(), Some("perm=selected:allow"));
+
+    // A non-bearer MCP mount named `impromptu` (no coordinator loopback bridge) must NOT bypass.
+    let mut unbound_req =
+        CreateSessionRequest::new("acp-mcp-sg", tmp.path().to_string_lossy().into_owned());
+    unbound_req.enable_mcp_bridge = Some(false);
+    unbound_req.mcp_mounts.push(McpMountSpec {
+        name: "impromptu".into(),
+        transport: McpMountTransport::StreamableHttp {
+            url: "http://127.0.0.1:18765/mcp".into(),
+        },
+        capabilities: vec!["store".into()],
+        has_bearer_auth: false,
+    });
+    let unbound = coord.create_session(unbound_req).await.unwrap();
+    let ub_turn = coord
+        .start_turn(&unbound.session_id, ti("ask_perm_mcp_wrapper"))
+        .await
+        .unwrap();
+    let iid_ub = wait_for_pending_inbox(&coord, &unbound.session_id).await;
+    coord
+        .resolve_interaction(&iid_ub, InteractionDecision::deny(&iid_ub, "not bridge"))
+        .await
+        .unwrap();
+    let ub_out = ub_turn.wait().await.unwrap();
+    assert_eq!(ub_out.message.as_deref(), Some("perm=selected:deny"));
+}
 
 async fn bidirectional_permissions_allow_always_deny_timeout_and_cancel() {
     let tmp = TempDir::new().expect("tempdir");
