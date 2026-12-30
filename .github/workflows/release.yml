@@ -350,6 +350,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: true
       matrix:
@@ -367,12 +368,163 @@ jobs:
             expected_arch: arm64
             artifact_name: release-aarch64-apple-darwin
     steps: &build_server_steps
+      # GitHub Actions has no per-job cancel REST API, and cancelling a single
+      # job marks the whole workflow run failed. Instead, macOS candidates
+      # yield cooperatively in strict priority order (primary 0 < fb1 1 < fb2 2):
+      # any rank yields once a sibling completes a verified upload, and a
+      # fallback (rank > 0) also yields to an active strictly higher-priority
+      # sibling. Primary never yields to an in-progress fallback, preventing
+      # mutual yield.
+      - name: Claim macOS build slot
+        id: claim
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+          YIELD_IN_PROGRESS_MAX_SECS: '600'
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          cat > "${RUNNER_TEMP}/macos_yield_check.py" <<'PY'
+          import argparse, json, os, subprocess, sys
+
+          CANDIDATES = {
+              "aarch64-apple-darwin": [
+                  ("release-aarch64-apple-darwin", "Build & Smoke-Test imp (aarch64-apple-darwin)"),
+                  ("release-aarch64-apple-darwin-fb1", "Build & Smoke-Test imp (aarch64-apple-darwin, fallback 1)"),
+                  ("release-aarch64-apple-darwin-fb2", "Build & Smoke-Test imp (aarch64-apple-darwin, fallback 2)"),
+              ],
+              "x86_64-apple-darwin": [
+                  ("release-x86_64-apple-darwin", "Build & Smoke-Test imp (x86_64-apple-darwin)"),
+                  ("release-x86_64-apple-darwin-fb1", "Build & Smoke-Test imp (x86_64-apple-darwin, fallback 1)"),
+              ],
+          }
+          CHECKOUT_STEP = "Checkout repository"
+          BUILD_STEP = "Build standalone imp server binary"
+          STAGE_STEP = "Stage server archive, verify linkage/codesign & checksum"
+          SMOKE_STEP = "Smoke-test install.sh & installed imp server"
+          UPLOAD_STEP = "Upload server archive artifact"
+          VERIFIED_STEPS = (BUILD_STEP, STAGE_STEP, SMOKE_STEP, UPLOAD_STEP)
+
+          def steps_by_name(job):
+            return {s.get("name"): s for s in (job.get("steps") or []) if s.get("name")}
+
+          def is_verified_winner(job):
+            if job.get("status") != "completed" or job.get("conclusion") != "success":
+              return False
+            smap = steps_by_name(job)
+            return all(
+                smap.get(n, {}).get("status") == "completed"
+                and smap.get(n, {}).get("conclusion") == "success"
+                for n in VERIFIED_STEPS
+            )
+
+          def is_yielding(job):
+            smap = steps_by_name(job)
+            return any(
+                smap.get(n, {}).get("conclusion") == "skipped"
+                for n in (CHECKOUT_STEP, STAGE_STEP, SMOKE_STEP, UPLOAD_STEP)
+            )
+
+          def has_started_step(job):
+            return any(
+                s.get("status") in ("in_progress", "completed")
+                for s in (job.get("steps") or [])
+            )
+
+          def has_started_build(job):
+            if is_yielding(job):
+              return False
+            bs = steps_by_name(job).get(BUILD_STEP, {})
+            return bs.get("status") == "in_progress" or (
+                bs.get("status") == "completed" and bs.get("conclusion") == "success"
+            )
+
+          def main():
+            ap = argparse.ArgumentParser()
+            ap.add_argument("--phase", choices=("claim", "build"), required=True)
+            ap.add_argument("--elapsed", type=float, default=0.0)
+            args = ap.parse_args()
+
+            target = os.environ["TARGET"]
+            my_art = os.environ["ARTIFACT_NAME"]
+            cands = CANDIDATES.get(target)
+            if not cands:
+              raise SystemExit(f"::error::Unsupported macOS yield target: {target!r}")
+            ranks = {art: idx for idx, (art, _) in enumerate(cands)}
+            if my_art not in ranks:
+              raise SystemExit(f"::error::Unknown macOS artifact {my_art!r} for {target!r}")
+            my_rank = ranks[my_art]
+            max_in_prog = float(os.environ.get("YIELD_IN_PROGRESS_MAX_SECS", "600"))
+
+            repo = os.environ["GH_REPO"]
+            run_id = os.environ["RUN_ID"]
+            attempt = os.environ["RUN_ATTEMPT"]
+            try:
+              proc = subprocess.run(
+                  [
+                      "gh", "api", "--paginate", "--slurp",
+                      f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+                  timeout=20,
+              )
+              if proc.returncode != 0:
+                raise RuntimeError(f"rc={proc.returncode}: {proc.stderr.strip()}")
+              pages = json.loads(proc.stdout)
+              by_name = {}
+              for page in pages:
+                for job in page.get("jobs", []):
+                  by_name.setdefault(job.get("name"), []).append(job)
+            except Exception as exc:  # noqa: BLE001
+              print(f"::warning::macOS yield poll error: {exc}", file=sys.stderr)
+              print("KEEP")
+              return
+
+            for rank, (art, name) in enumerate(cands):
+              if art == my_art:
+                continue
+              matches = by_name.get(name, [])
+              if len(matches) != 1:
+                continue
+              job = matches[0]
+              if is_verified_winner(job):
+                print(f"YIELD: {name} (completed verified upload)")
+                return
+              if rank < my_rank and job.get("status") == "in_progress" and not is_yielding(job):
+                if args.phase == "claim" and has_started_step(job):
+                  print(f"YIELD: {name} (higher-priority runner active)")
+                  return
+                if args.phase == "build" and args.elapsed < max_in_prog and has_started_build(job):
+                  print(f"YIELD: {name} (higher-priority build active)")
+                  return
+            print("KEEP")
+
+          if __name__ == "__main__":
+            main()
+          PY
+          DECISION="$(python3 "${RUNNER_TEMP}/macos_yield_check.py" --phase claim --elapsed 0)"
+          if [[ "${DECISION}" == YIELD:* ]]; then
+            echo "::notice::Yielded duplicate macOS build (${ARTIFACT_NAME}) before checkout to ${DECISION#YIELD: }."
+            printf 'yielded=true\n' >> "${GITHUB_OUTPUT}"
+          else
+            printf 'yielded=false\n' >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Checkout repository
+        if: steps.claim.outputs.yielded != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download shared Cargo.lock
+        if: steps.claim.outputs.yielded != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cargo-lock
@@ -380,6 +532,7 @@ jobs:
 
       - name: Install stable Rust toolchain
         id: rust
+        if: steps.claim.outputs.yielded != 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -387,21 +540,453 @@ jobs:
 
       - name: Restore 3P Cargo cache
         id: cargo-cache
+        if: steps.claim.outputs.yielded != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *cargo_cache_paths
-          key: v1-release-3p-o1p2-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+          key: v1-release-3p-o1p2${{ runner.os == 'Linux' && '-lld' || '' }}-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
 
-      - name: Ensure native C/CMake build tools (Linux)
-        if: runner.os == 'Linux'
+      # Tag-push GitHub Actions caches (including SCCACHE_GHA_ENABLED) are
+      # isolated to refs/tags/v* and invisible to future tags. Persist a
+      # zstd-compressed local 1P sccache directory as a cross-run release.yml
+      # artifact instead so v0.0.N+1 reuses unchanged 1P crates from v0.0.N
+      # without burning extra macOS runners or the 10 GB repo cache quota.
+      - name: Install sccache
+        id: sccache-install
+        if: steps.claim.outputs.yielded != 'true'
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.23.0
+          disable_annotations: 'true'
+
+      - name: Locate prior 1P sccache artifact
+        id: sccache-find
+        if: steps.claim.outputs.yielded != 'true' && steps.sccache-install.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SCCACHE_ARTIFACT_NAME: sccache-1p-v1-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+          SCCACHE_MAX_ARTIFACT_BYTES: '2147483648'
         run: |
           set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          python3 - <<'PY'
+          from datetime import datetime, timezone
+          import json, os, re, subprocess, sys
+
+          repo = os.environ["GH_REPO"]
+          cur_run_id = str(os.environ["RUN_ID"])
+          art_name = os.environ["SCCACHE_ARTIFACT_NAME"]
+          max_bytes = int(os.environ.get("SCCACHE_MAX_ARTIFACT_BYTES", str(2 * 1024**3)))
+          out_path = os.environ["GITHUB_OUTPUT"]
+          if not re.fullmatch(r"[A-Za-z0-9._-]+", art_name):
+            raise SystemExit(f"::error::Invalid SCCACHE_ARTIFACT_NAME: {art_name!r}")
+
+          def gh_json(endpoint):
+            proc = subprocess.run(
+                ["gh", "api", endpoint],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=20,
+            )
+            if proc.returncode != 0:
+              raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {proc.stderr.strip()}")
+            return json.loads(proc.stdout)
+
+          def write_out(**kv):
+            with open(out_path, "a", encoding="utf-8") as fh:
+              for k, v in kv.items():
+                fh.write(f"{k}={v}\n")
+
+          try:
+            data = gh_json(f"repos/{repo}/actions/artifacts?name={art_name}&per_page=20")
+          except Exception as exc:  # noqa: BLE001
+            print(f"::warning::1P sccache artifact lookup failed: {exc}", file=sys.stderr)
+            write_out(found="false")
+            sys.exit(0)
+
+          cands = []
+          for art in data.get("artifacts") or []:
+            if art.get("name") != art_name or art.get("expired") is not False:
+              continue
+            sz = art.get("size_in_bytes") or 0
+            if not isinstance(sz, int) or sz <= 0 or sz > max_bytes:
+              continue
+            wrun = art.get("workflow_run") or {}
+            rid = wrun.get("id")
+            repo_id = wrun.get("repository_id")
+            head_repo_id = wrun.get("head_repository_id")
+            if not rid or str(rid) == cur_run_id:
+              continue
+            if not repo_id or repo_id != head_repo_id:
+              continue
+            cands.append(art)
+          cands.sort(key=lambda a: a.get("created_at") or "", reverse=True)
+
+          now = datetime.now(timezone.utc)
+          for art in cands[:5]:
+            rid = art["workflow_run"]["id"]
+            try:
+              run = gh_json(f"repos/{repo}/actions/runs/{rid}")
+            except Exception as exc:  # noqa: BLE001
+              print(f"::warning::skipping sccache candidate run {rid}: {exc}", file=sys.stderr)
+              continue
+            # Do not require run.conclusion == "success": a sibling 0-step macOS
+            # runner drop marks the run failed even after verified target jobs
+            # upload their post-smoke-test sccache artifact.
+            head_branch = run.get("head_branch") or ""
+            trusted_ref = head_branch == "main" or bool(
+                re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", head_branch)
+            )
+            if (
+                run.get("path") != ".github/workflows/release.yml"
+                or run.get("status") != "completed"
+                or run.get("event") not in ("push", "workflow_dispatch")
+                or not trusted_ref
+                or (run.get("repository") or {}).get("full_name") != repo
+                or (run.get("head_repository") or {}).get("full_name") != repo
+            ):
+              continue
+            age_secs = 0
+            created = art.get("created_at") or ""
+            if created:
+              try:
+                dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                age_secs = max(0, int((now - dt).total_seconds()))
+              except ValueError:
+                age_secs = 0
+            print(f"Selected 1P sccache artifact {art_name} (id={art.get('id')}, run={rid}, age={age_secs}s, bytes={art.get('size_in_bytes')}).")
+            write_out(found="true", run_id=str(rid), age_secs=str(age_secs))
+            sys.exit(0)
+
+          print(f"No eligible prior 1P sccache artifact found for {art_name}.")
+          write_out(found="false")
+          PY
+
+      - name: Download prior 1P sccache artifact
+        id: sccache-restore
+        if: steps.claim.outputs.yielded != 'true' && steps.sccache-find.outputs.found == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sccache-1p-v1-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+          run-id: ${{ steps.sccache-find.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/sccache
+          digest-mismatch: error
+
+      - name: Ensure native C/CMake build tools (Linux)
+        if: runner.os == 'Linux' && steps.claim.outputs.yielded != 'true'
+        run: |
+          set -euo pipefail
+          PKGS=()
           if ! command -v cc >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential cmake pkg-config
+            PKGS+=(build-essential cmake pkg-config)
           fi
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            PKGS+=(lld)
+          fi
+          if [[ "${#PKGS[@]}" -gt 0 ]]; then
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"
+          fi
+          ld.lld --version
+
+      # Cargo hashes each package's version into `-C metadata`, so per-release
+      # [workspace.package].version bumps would otherwise invalidate all 1P
+      # sccache entries. For canonical X.Y.Z builds, temporarily pin workspace
+      # library crates to 0.0.1 while keeping `impromptu` and `impromptu_ui` at
+      # the exact release version and stamping IMP_BUILD_VERSION for the leaf
+      # binary (imp/src/bin/imp.rs -> set_build_version). Skip when saving a
+      # fresh 3P cache on main so `cargo clean --workspace` matches Cargo.toml.
+      - name: Prepare 1P sccache & normalize library versions
+        id: prep-1p
+        if: steps.claim.outputs.yielded != 'true'
+        env:
+          SCCACHE_INSTALL_OUTCOME: ${{ steps.sccache-install.outcome }}
+          RESTORE_OUTCOME: ${{ steps.sccache-restore.outcome }}
+          SKIP_NORMALIZE: ${{ github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          SCCACHE_DIR="${RUNNER_TEMP}/sccache"
+          if [[ "${RESTORE_OUTCOME}" != "success" ]]; then
+            rm -rf "${SCCACHE_DIR}"
+          fi
+          mkdir -p "${SCCACHE_DIR}"
+
+          python3 - "${SCCACHE_DIR}" "${RUNNER_TEMP}/sccache.cutoff" <<'PY'
+          import os, pathlib, sys, time
+
+          sdir = pathlib.Path(sys.argv[1])
+          cutoff_path = pathlib.Path(sys.argv[2])
+          now = time.time()
+          old_ts = int(now) - 120
+          cutoff = int(now) - 60
+          restored = 0
+          for root, dirs, files in os.walk(sdir, followlinks=False):
+            rpath = pathlib.Path(root)
+            for d in list(dirs):
+              dp = rpath / d
+              if dp.is_symlink():
+                dp.unlink()
+                dirs.remove(d)
+            for f in files:
+              fp = rpath / f
+              if fp.is_symlink() or not fp.is_file():
+                fp.unlink(missing_ok=True)
+                continue
+              os.utime(fp, (old_ts, old_ts))
+              if f != "CACHEDIR.TAG":
+                restored += 1
+          cutoff_path.write_text(f"{cutoff}\n", encoding="ascii")
+          print(f"Prepared 1P sccache dir with {restored} restored entries (cutoff={cutoff}).")
+          PY
+
+          SCCACHE_READY="false"
+          if [[ "${SCCACHE_INSTALL_OUTCOME}" == "success" ]] && command -v sccache >/dev/null 2>&1; then
+            unset SCCACHE_GHA_ENABLED SCCACHE_GHA_VERSION SCCACHE_REDIS SCCACHE_BUCKET SCCACHE_GCS_BUCKET SCCACHE_SERVER_UDS || true
+            export SCCACHE_DIR
+            export SCCACHE_CACHE_SIZE="4G"
+            export SCCACHE_CACHE_ZSTD_LEVEL="3"
+            export SCCACHE_IDLE_TIMEOUT="0"
+            sccache --stop-server >/dev/null 2>&1 || true
+            if sccache --start-server; then
+              WRAP="${RUNNER_TEMP}/sccache-1p-wrap.sh"
+              cat > "${WRAP}" <<'SH'
+          #!/bin/sh
+          # Bypass sccache for the two version-pinned leaf crates so one-shot
+          # per-tag rlibs are not compressed, uploaded, or counted as misses.
+          prev=""
+          for arg in "$@"; do
+            case "${arg}" in
+              --crate-name=imp|--crate-name=impromptu|--crate-name=impromptu_ui) exec "$@" ;;
+              --crate-name=*) break ;;
+            esac
+            if [ "${prev}" = "--crate-name" ]; then
+              case "${arg}" in
+                imp|impromptu|impromptu_ui) exec "$@" ;;
+              esac
+              break
+            fi
+            prev="${arg}"
+          done
+          exec sccache "$@"
+          SH
+              chmod 0755 "${WRAP}"
+              {
+                printf 'SCCACHE_DIR=%s\n' "${SCCACHE_DIR}"
+                printf 'SCCACHE_CACHE_SIZE=4G\n'
+                printf 'SCCACHE_CACHE_ZSTD_LEVEL=3\n'
+                printf 'SCCACHE_IDLE_TIMEOUT=0\n'
+                printf 'RUSTC_WORKSPACE_WRAPPER=%s\n' "${WRAP}"
+              } >> "${GITHUB_ENV}"
+              SCCACHE_READY="true"
+            else
+              echo "::warning::sccache failed to start; continuing without 1P cache."
+            fi
+          fi
+          printf 'sccache_ready=%s\n' "${SCCACHE_READY}" >> "${GITHUB_OUTPUT}"
+
+          python3 - "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}/manifest-bak" <<'PY'
+          import glob, os, pathlib, re, shutil, sys, tomllib
+
+          root = pathlib.Path(sys.argv[1]).resolve()
+          bak = pathlib.Path(sys.argv[2])
+          skip = os.environ.get("SKIP_NORMALIZE", "false") == "true"
+          out_path = os.environ["GITHUB_OUTPUT"]
+          env_path = os.environ["GITHUB_ENV"]
+          base_ver = "0.0.1"
+          pinned_rel = {"impromptu": "imp/Cargo.toml", "impromptu_ui": "ui/Cargo.toml"}
+          # Matches parse_canonical_semver in packages/services/src/auto_update.rs.
+          canon_re = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
+
+          def emit(orig_ver, normalized, cacheable, stamp_env):
+            if not isinstance(orig_ver, str) or "\r" in orig_ver or "\n" in orig_ver:
+              raise SystemExit(f"::error::Invalid Cargo.toml workspace version: {orig_ver!r}")
+            with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"orig_version={orig_ver}\n")
+              fh.write(f"normalized={'true' if normalized else 'false'}\n")
+              fh.write(f"cacheable_versions={'true' if cacheable else 'false'}\n")
+            if stamp_env:
+              with open(env_path, "a", encoding="utf-8") as fh:
+                fh.write(f"IMP_BUILD_VERSION={orig_ver}\n")
+
+          def has_versioned_path_dep(obj):
+            if isinstance(obj, dict):
+              if "path" in obj and "version" in obj:
+                return True
+              return any(has_versioned_path_dep(v) for v in obj.values())
+            if isinstance(obj, list):
+              return any(has_versioned_path_dep(v) for v in obj)
+            return False
+
+          def replace_in_section(text, section, line_pat, repl):
+            lines = text.splitlines(keepends=True)
+            in_sec = False
+            hits = 0
+            for i, ln in enumerate(lines):
+              s = ln.strip()
+              if s.startswith("[") and not s.startswith("[[") and s.endswith("]"):
+                in_sec = s == f"[{section}]"
+                continue
+              if s.startswith("[["):
+                in_sec = False
+                continue
+              if in_sec and line_pat.fullmatch(ln.rstrip("\r\n")):
+                nl = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "")
+                lines[i] = repl + nl
+                hits += 1
+            return "".join(lines), hits
+
+          root_path = root / "Cargo.toml"
+          lock_path = root / "Cargo.lock"
+          root_text = root_path.read_text(encoding="utf-8")
+          root_doc = tomllib.loads(root_text)
+          orig_ver = root_doc["workspace"]["package"]["version"]
+          is_canon = len(orig_ver) <= 18 and bool(canon_re.fullmatch(orig_ver))
+
+          if not is_canon:
+            print(f"::notice::Skipping 1P version normalization for non-canonical version {orig_ver!r}.")
+            emit(orig_ver, False, False, False)
+            sys.exit(0)
+          if orig_ver == base_ver:
+            emit(orig_ver, False, True, True)
+            sys.exit(0)
+          if skip:
+            print("::notice::Skipping 1P version normalization while warming 3P cache on main.")
+            emit(orig_ver, False, False, True)
+            sys.exit(0)
+
+          ws = root_doc.get("workspace", {})
+          excluded = {
+              pathlib.Path(p).resolve()
+              for pat in ws.get("exclude", [])
+              for p in glob.glob(str(root / pat))
+          }
+          member_dirs = sorted({
+              pathlib.Path(p).resolve()
+              for pat in ws.get("members", [])
+              for p in glob.glob(str(root / pat))
+              if pathlib.Path(p).resolve() not in excluded
+              and (pathlib.Path(p) / "Cargo.toml").is_file()
+          })
+          dep_keys = ("dependencies", "dev-dependencies", "build-dependencies", "target")
+          if has_versioned_path_dep(ws.get("dependencies", {})):
+            print("::warning::Skipping 1P version normalization: versioned path dep in Cargo.toml.")
+            emit(orig_ver, False, False, True)
+            sys.exit(0)
+
+          norm_pkgs = set()
+          for mdir in member_dirs:
+            mdoc = tomllib.loads((mdir / "Cargo.toml").read_text(encoding="utf-8"))
+            if any(has_versioned_path_dep(mdoc.get(k, {})) for k in dep_keys):
+              print(f"::warning::Skipping 1P version normalization: versioned path dep in {mdir.relative_to(root)}.")
+              emit(orig_ver, False, False, True)
+              sys.exit(0)
+            pkg = mdoc.get("package", {})
+            pname = pkg.get("name")
+            if pname and pname not in pinned_rel and pkg.get("version") == {"workspace": True}:
+              norm_pkgs.add(pname)
+
+          new_root, hits = replace_in_section(
+              root_text,
+              "workspace.package",
+              re.compile(rf'version\s*=\s*"{re.escape(orig_ver)}"'),
+              f'version = "{base_ver}"',
+          )
+          if hits != 1 or tomllib.loads(new_root)["workspace"]["package"]["version"] != base_ver:
+            print("::warning::Skipping 1P version normalization: could not rewrite Cargo.toml version cleanly.")
+            emit(orig_ver, False, False, True)
+            sys.exit(0)
+
+          new_pinned = {}
+          for pname, rel in pinned_rel.items():
+            pp = root / rel
+            ptext = pp.read_text(encoding="utf-8")
+            pdoc = tomllib.loads(ptext)
+            if pdoc.get("package", {}).get("name") != pname or pdoc.get("package", {}).get("version") != {"workspace": True}:
+              print(f"::warning::Skipping 1P version normalization: {rel} does not inherit workspace version.")
+              emit(orig_ver, False, False, True)
+              sys.exit(0)
+            rewritten, phits = replace_in_section(
+                ptext,
+                "package",
+                re.compile(r"version\.workspace\s*=\s*true"),
+                f'version = "{orig_ver}"',
+            )
+            if phits != 1 or tomllib.loads(rewritten)["package"]["version"] != orig_ver:
+              print(f"::warning::Skipping 1P version normalization: could not pin {rel} cleanly.")
+              emit(orig_ver, False, False, True)
+              sys.exit(0)
+            new_pinned[rel] = rewritten
+
+          lock_text = lock_path.read_text(encoding="utf-8")
+          lock_before = tomllib.loads(lock_text)
+          for pkg in lock_before.get("package", []):
+            for dep in pkg.get("dependencies", []):
+              parts = dep.split(" ")
+              if len(parts) >= 2 and parts[0] in norm_pkgs:
+                print(f"::warning::Skipping 1P version normalization: version-qualified lock dep {dep!r}.")
+                emit(orig_ver, False, False, True)
+                sys.exit(0)
+
+          chunks = re.split(r"(?m)(?=^\[\[package\]\]\r?$)", lock_text)
+          name_re = re.compile(r'(?m)^name = "([^"]+)"\r?$')
+          src_re = re.compile(r"(?m)^source = ")
+          ver_re = re.compile(rf'(?m)^version = "{re.escape(orig_ver)}"(?=\r?$)')
+          rewritten_chunks = []
+          changed_lock = 0
+          for ch in chunks:
+            if ch.startswith("[[package]]") and not src_re.search(ch):
+              nm = name_re.search(ch)
+              if nm and nm.group(1) in norm_pkgs:
+                ch, nsub = ver_re.subn(f'version = "{base_ver}"', ch, count=1)
+                changed_lock += nsub
+            rewritten_chunks.append(ch)
+          new_lock = "".join(rewritten_chunks)
+          lock_after = tomllib.loads(new_lock)
+          sourced_before = [p for p in lock_before.get("package", []) if "source" in p]
+          sourced_after = [p for p in lock_after.get("package", []) if "source" in p]
+          if sourced_before != sourced_after:
+            raise SystemExit("::error::Refusing Cargo.lock normalization that altered a sourced 3P entry.")
+          unsourced_after = {
+              p["name"]: p["version"]
+              for p in lock_after.get("package", [])
+              if "source" not in p
+          }
+          for pname in pinned_rel:
+            if unsourced_after.get(pname) != orig_ver:
+              raise SystemExit(f"::error::Pinned crate {pname} lost version {orig_ver} in Cargo.lock.")
+          for pname in norm_pkgs:
+            if unsourced_after.get(pname) != base_ver:
+              raise SystemExit(f"::error::Normalized crate {pname} missing version {base_ver} in Cargo.lock.")
+
+          shutil.rmtree(bak, ignore_errors=True)
+          bak.mkdir(parents=True)
+          shutil.copy2(root_path, bak / "Cargo.toml")
+          shutil.copy2(lock_path, bak / "Cargo.lock")
+          shutil.copy2(root / "imp/Cargo.toml", bak / "imp_Cargo.toml")
+          shutil.copy2(root / "ui/Cargo.toml", bak / "ui_Cargo.toml")
+
+          root_path.write_text(new_root, encoding="utf-8")
+          for rel, body in new_pinned.items():
+            (root / rel).write_text(body, encoding="utf-8")
+          lock_path.write_text(new_lock, encoding="utf-8")
+          print(
+              f"Normalized {changed_lock} workspace library crates to {base_ver}; "
+              f"pinned {sorted(pinned_rel)} and IMP_BUILD_VERSION={orig_ver}."
+          )
+          emit(orig_ver, True, True, True)
+          PY
 
       - name: Build standalone imp server binary
+        id: build
+        if: steps.claim.outputs.yielded != 'true'
         env:
           TARGET: ${{ matrix.target }}
           # Keep 1P crates at opt-level=1 without thin-local LTO (cgu=256) to
@@ -411,19 +996,138 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '256'
+          CARGO_INCREMENTAL: '0'
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+          YIELD_POLL_SECS: '15'
+          YIELD_IN_PROGRESS_MAX_SECS: '600'
         run: |
           set -euo pipefail
           if [[ "${TARGET}" == *-apple-darwin ]]; then
             export MACOSX_DEPLOYMENT_TARGET="13.0"
+            if [[ "${RUSTFLAGS:-} ${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-} ${CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS:-}" == *"-ld_classic"* ]]; then
+              echo "::error::Refusing legacy -ld_classic on ${TARGET}; use default Xcode ld-prime." >&2
+              exit 1
+            fi
+            ld -v 2>&1 || true
           fi
           # `imp` embeds ui/dist/ (impromptu_ui_assets), manifest.webmanifest,
           # built-in plugin manifests/UI packs, bundled SQLite (impromptu_store/sqlite),
           # rustls TLS, and all first-party OSS plugins in-process.
-          cargo build --release --locked --target "${TARGET}" \
-            --config 'profile.release.package."*".opt-level=2' \
+          CARGO_CMD=(
+            cargo build --release --locked --target "${TARGET}"
+            --config 'profile.release.package."*".opt-level=2'
             -p impromptu --features ui --bin imp
+          )
+          YIELD_CHECK="${RUNNER_TEMP}/macos_yield_check.py"
+          if [[ "${TARGET}" == *-apple-darwin && -f "${YIELD_CHECK}" ]]; then
+            python3 - "${YIELD_CHECK}" "${CARGO_CMD[@]}" <<'PY'
+          import os, signal, subprocess, sys, time
+
+          checker = sys.argv[1]
+          cmd = sys.argv[2:]
+          poll_s = max(0.01, float(os.environ.get("YIELD_POLL_SECS", "15")))
+          out_path = os.environ["GITHUB_OUTPUT"]
+          art = os.environ["ARTIFACT_NAME"]
+
+          def check_yield(elapsed):
+            res = subprocess.run(
+                [sys.executable, checker, "--phase", "build", "--elapsed", f"{elapsed:.1f}"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if res.stderr:
+              sys.stderr.write(res.stderr)
+              sys.stderr.flush()
+            if res.returncode != 0:
+              print(f"::warning::macOS yield checker exited {res.returncode}; continuing build.", file=sys.stderr)
+              return None
+            line = res.stdout.strip()
+            return line[len("YIELD: "):] if line.startswith("YIELD: ") else None
+
+          def record_yield(reason):
+            print(f"::notice::Yielded duplicate macOS build ({art}) to {reason}.", flush=True)
+            with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write("yielded=true\n")
+
+          reason = check_yield(0.0)
+          if reason is not None:
+            record_yield(reason)
+            sys.exit(0)
+
+          cargo_env = dict(os.environ)
+          cargo_env.pop("GH_TOKEN", None)
+          cargo_env.pop("GITHUB_TOKEN", None)
+          cargo_env.pop("ACTIONS_RUNTIME_TOKEN", None)
+          t0 = time.monotonic()
+          proc = subprocess.Popen(cmd, env=cargo_env, stdin=subprocess.DEVNULL, start_new_session=True)
+          while True:
+            try:
+              rc = proc.wait(timeout=poll_s)
+              with open(out_path, "a", encoding="utf-8") as fh:
+                fh.write("yielded=false\n")
+              sys.exit(rc)
+            except subprocess.TimeoutExpired:
+              pass
+            reason = check_yield(time.monotonic() - t0)
+            if reason is None:
+              continue
+            done_rc = proc.poll()
+            if done_rc is not None:
+              if done_rc != 0 or "(completed verified upload)" not in reason:
+                with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write("yielded=false\n")
+                sys.exit(done_rc)
+              record_yield(reason)
+              sys.exit(0)
+            try:
+              os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+              pass
+            try:
+              proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+              try:
+                os.killpg(proc.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                pass
+              proc.wait()
+            record_yield(reason)
+            sys.exit(0)
+          PY
+          else
+            env -u GH_TOKEN -u GITHUB_TOKEN -u ACTIONS_RUNTIME_TOKEN "${CARGO_CMD[@]}"
+            printf 'yielded=false\n' >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Restore workspace manifests
+        id: restore-manifests
+        if: always() && steps.prep-1p.outputs.normalized == 'true'
+        env:
+          ORIG_VERSION: ${{ steps.prep-1p.outputs.orig_version }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          BAK="${RUNNER_TEMP}/manifest-bak"
+          cp -p "${BAK}/Cargo.toml" "${GITHUB_WORKSPACE}/Cargo.toml"
+          cp -p "${BAK}/Cargo.lock" "${GITHUB_WORKSPACE}/Cargo.lock"
+          cp -p "${BAK}/imp_Cargo.toml" "${GITHUB_WORKSPACE}/imp/Cargo.toml"
+          cp -p "${BAK}/ui_Cargo.toml" "${GITHUB_WORKSPACE}/ui/Cargo.toml"
+          python3 - "${GITHUB_WORKSPACE}/Cargo.toml" "${ORIG_VERSION}" <<'PY'
+          import pathlib, sys, tomllib
+          actual = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if actual != sys.argv[2]:
+            raise SystemExit(f"::error::Restored Cargo.toml version {actual!r} != expected {sys.argv[2]!r}")
+          PY
 
       - name: Stage server archive, verify linkage/codesign & checksum
+        if: steps.claim.outputs.yielded != 'true' && steps.build.outputs.yielded != 'true'
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
@@ -466,6 +1170,14 @@ jobs:
               exit 1
             fi
           else
+            if command -v readelf >/dev/null 2>&1; then
+              COMMENT="$(readelf -p .comment "${SRC_BIN}" 2>/dev/null || true)"
+              if ! printf '%s\n' "${COMMENT}" | grep -qE 'Linker: (.* )?LLD'; then
+                echo "::error::Expected ${SRC_BIN} to be linked with LLD; .comment was: ${COMMENT}" >&2
+                exit 1
+              fi
+              printf '%s\n' "${COMMENT}" | grep -E 'Linker: (.* )?LLD'
+            fi
             strip --strip-all "${BIN}"
             DEPS="$(ldd "${BIN}")"
             printf '%s\n' "${DEPS}"
@@ -533,7 +1245,9 @@ jobs:
           )
 
       - name: Smoke-test install.sh & installed imp server
+        if: steps.claim.outputs.yielded != 'true' && steps.build.outputs.yielded != 'true'
         env:
+          EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
           EXPECTED_ARCH: ${{ matrix.expected_arch }}
@@ -608,7 +1322,21 @@ jobs:
           export XDG_STATE_HOME="${SMOKE_STATE}"
           export XDG_CONFIG_HOME="${SMOKE_CFG}"
 
-          ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --version
+          EXPECTED_VERSION="$(python3 - "${GITHUB_WORKSPACE}/Cargo.toml" <<'PY'
+          import pathlib, sys, tomllib
+          print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["workspace"]["package"]["version"])
+          PY
+          )"
+          if [[ "${EVENT_NAME}" == "push" && "${EXPECTED_VERSION}" != "${RELEASE_TAG#v}" ]]; then
+            echo "Restored Cargo.toml version '${EXPECTED_VERSION}' != release tag '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
+          VER_OUT="$(${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --version)"
+          printf '%s\n' "${VER_OUT}"
+          if [[ "${VER_OUT}" != "imp ${EXPECTED_VERSION}" ]]; then
+            echo "Unexpected imp --version '${VER_OUT}' (expected 'imp ${EXPECTED_VERSION}')" >&2
+            exit 1
+          fi
           HELP_OUT="$(${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --help)"
           SUBCMDS=(up down status upgrade state ui agent pair secret pkg)
           for subcmd in "${SUBCMDS[@]}"; do
@@ -666,12 +1394,25 @@ jobs:
           fi
 
           curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null
+          curl -fsS -o "${SMOKE_DIR}/version.json" "http://127.0.0.1:${PORT}/api/version"
+          python3 - "${SMOKE_DIR}/version.json" "${EXPECTED_VERSION}" <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected = sys.argv[2]
+          sv = data.get("server_version")
+          bid = data.get("build_id")
+          if sv != expected:
+            raise SystemExit(f"/api/version server_version {sv!r} != expected {expected!r}")
+          if not isinstance(bid, str) or not bid.startswith(f"{expected}-"):
+            raise SystemExit(f"/api/version build_id {bid!r} missing expected prefix '{expected}-'")
+          PY
           curl -fsS "http://127.0.0.1:${PORT}/manifest.webmanifest" >/dev/null
           curl -fsS -o "${SMOKE_DIR}/index.html" "http://127.0.0.1:${PORT}/"
           test -s "${SMOKE_DIR}/index.html"
           echo "Smoke-tested installed imp server (${TARGET}) on 127.0.0.1:${PORT}."
 
       - name: Upload server archive artifact
+        if: steps.claim.outputs.yielded != 'true' && steps.build.outputs.yielded != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
@@ -681,8 +1422,130 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Prune & report 1P sccache
+        id: sccache-prune
+        if: >-
+          steps.claim.outputs.yielded != 'true' &&
+          steps.build.outputs.yielded != 'true' &&
+          steps.prep-1p.outputs.sccache_ready == 'true'
+        continue-on-error: true
+        env:
+          RESTORE_OUTCOME: ${{ steps.sccache-restore.outcome }}
+          RESTORED_AGE_SECS: ${{ steps.sccache-find.outputs.age_secs || '0' }}
+          CACHEABLE_VERSIONS: ${{ steps.prep-1p.outputs.cacheable_versions }}
+          SCCACHE_MAX_PRUNED_BYTES: '1610612736'
+          SCCACHE_REFRESH_AGE_SECS: '172800'
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          STATS_JSON="${RUNNER_TEMP}/sccache-stats.json"
+          sccache --show-stats || true
+          sccache --show-stats --stats-format=json > "${STATS_JSON}" 2>/dev/null || rm -f "${STATS_JSON}"
+          sccache --stop-server >/dev/null 2>&1 || true
+
+          python3 - "${RUNNER_TEMP}/sccache" "${RUNNER_TEMP}/sccache.cutoff" "${STATS_JSON}" <<'PY'
+          import json, os, pathlib, sys
+
+          sdir = pathlib.Path(sys.argv[1])
+          cutoff_path = pathlib.Path(sys.argv[2])
+          stats_path = pathlib.Path(sys.argv[3])
+          out_path = os.environ["GITHUB_OUTPUT"]
+          max_bytes = int(os.environ.get("SCCACHE_MAX_PRUNED_BYTES", str(1536 * 1024 * 1024)))
+          refresh_age = int(os.environ.get("SCCACHE_REFRESH_AGE_SECS", "172800"))
+          restored_ok = os.environ.get("RESTORE_OUTCOME") == "success"
+          cacheable = os.environ.get("CACHEABLE_VERSIONS") == "true"
+          try:
+            age_secs = int(os.environ.get("RESTORED_AGE_SECS") or "0")
+          except ValueError:
+            age_secs = refresh_age
+
+          hits = 0
+          misses = 1
+          if stats_path.is_file():
+            try:
+              st = json.loads(stats_path.read_text(encoding="utf-8"))["stats"]
+              hits = sum(int(v) for v in st["cache_hits"]["counts"].values())
+              misses = sum(int(v) for v in st["cache_misses"]["counts"].values())
+            except Exception as exc:  # noqa: BLE001
+              print(f"::warning::Could not parse sccache stats JSON ({exc}); forcing upload.", file=sys.stderr)
+              misses = 1
+
+          cutoff = float(cutoff_path.read_text(encoding="ascii").strip()) if cutoff_path.is_file() else 0.0
+          kept = []
+          pruned_stale = 0
+          if sdir.is_dir():
+            for root, dirs, files in os.walk(sdir, followlinks=False):
+              rpath = pathlib.Path(root)
+              for d in list(dirs):
+                dp = rpath / d
+                if dp.is_symlink():
+                  dp.unlink()
+                  dirs.remove(d)
+              for f in files:
+                fp = rpath / f
+                if fp.is_symlink() or not fp.is_file():
+                  fp.unlink(missing_ok=True)
+                  continue
+                if f == "CACHEDIR.TAG" and rpath == sdir:
+                  continue
+                info = fp.stat()
+                if info.st_mtime <= cutoff:
+                  fp.unlink(missing_ok=True)
+                  pruned_stale += 1
+                else:
+                  kept.append((info.st_mtime, info.st_size, fp))
+
+          # Enforce hard size cap by evicting oldest entries first.
+          kept.sort(key=lambda item: item[0])
+          total_bytes = sum(sz for _, sz, _ in kept)
+          pruned_cap = 0
+          while kept and total_bytes > max_bytes:
+            _, sz, fp = kept.pop(0)
+            fp.unlink(missing_ok=True)
+            total_bytes -= sz
+            pruned_cap += 1
+
+          if sdir.is_dir():
+            for root, dirs, _ in os.walk(sdir, topdown=False, followlinks=False):
+              for d in dirs:
+                dp = pathlib.Path(root) / d
+                try:
+                  dp.rmdir()
+                except OSError:
+                  pass
+
+          should_upload = (
+              cacheable
+              and len(kept) > 0
+              and (misses > 0 or not restored_ok or age_secs >= refresh_age)
+          )
+          print(
+              f"1P sccache summary: hits={hits} misses={misses} kept={len(kept)} "
+              f"bytes={total_bytes} pruned_stale={pruned_stale} pruned_cap={pruned_cap} "
+              f"cacheable={cacheable} should_upload={should_upload}"
+          )
+          with open(out_path, "a", encoding="utf-8") as fh:
+            fh.write(f"should_upload={'true' if should_upload else 'false'}\n")
+          PY
+
+      - name: Upload 1P sccache artifact
+        if: >-
+          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+          steps.claim.outputs.yielded != 'true' &&
+          steps.build.outputs.yielded != 'true' &&
+          steps.sccache-prune.outputs.should_upload == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sccache-1p-v1-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+          path: ${{ runner.temp }}/sccache
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: warn
+          retention-days: 5
+
       - name: Prune workspace crates before saving 3P Cargo cache
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' && steps.claim.outputs.yielded != 'true' && steps.build.outputs.yielded != 'true'
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -691,11 +1554,11 @@ jobs:
           cargo clean --workspace --release
 
       - name: Save 3P Cargo cache (default branch only)
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' && steps.claim.outputs.yielded != 'true' && steps.build.outputs.yielded != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *cargo_cache_paths
-          key: v1-release-3p-o1p2-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+          key: v1-release-3p-o1p2${{ runner.os == 'Linux' && '-lld' || '' }}-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
 
   # Intel macOS is opt-in via workflow_dispatch (include_intel_macos=true) to
   # halve macOS runner queue demand on automatic v* tags. Kept as a separate
@@ -709,6 +1572,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: true
       matrix:
@@ -880,6 +1744,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: true
       matrix:
@@ -914,6 +1779,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: true
       matrix:
@@ -932,6 +1798,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: true
       matrix:
@@ -1063,6 +1930,37 @@ jobs:
               if needs_result != "skipped"
           ]
 
+          claim_step = "Claim macOS build slot"
+          build_step = "Build standalone imp server binary"
+          stage_step = "Stage server archive, verify linkage/codesign & checksum"
+          smoke_step = "Smoke-test install.sh & installed imp server"
+          upload_step = "Upload server archive artifact"
+          post_build_steps = (stage_step, smoke_step, upload_step)
+          verified_steps = (build_step,) + post_build_steps
+
+          def step_state(job, step_name):
+            matches = [s for s in (job.get("steps") or []) if s.get("name") == step_name]
+            if len(matches) != 1:
+              return (None, None)
+            return (matches[0].get("status"), matches[0].get("conclusion"))
+
+          def is_verified_build(job):
+            return all(step_state(job, n) == ("completed", "success") for n in verified_steps)
+
+          def is_yielded_duplicate(job):
+            return (
+                step_state(job, claim_step) == ("completed", "success")
+                and step_state(job, build_step) in (("completed", "skipped"), ("completed", "success"))
+                and all(step_state(job, n) == ("completed", "skipped") for n in post_build_steps)
+            )
+
+          def is_job_settled(job):
+            if job.get("status") != "completed":
+              return False
+            if job.get("conclusion") == "success":
+              return all(step_state(job, s)[0] == "completed" for s in verified_steps)
+            return True
+
           by_name = {}
           for idx in range(ann_retries):
             pages = gh_slurp(
@@ -1073,7 +1971,7 @@ jobs:
               for job in page.get("jobs", []):
                 by_name.setdefault(job.get("name"), []).append(job)
             if all(
-                len(by_name.get(n, [])) == 1 and by_name[n][0].get("status") == "completed"
+                len(by_name.get(n, [])) == 1 and is_job_settled(by_name[n][0])
                 for n in active_names
             ):
               break
@@ -1092,6 +1990,11 @@ jobs:
               raise SystemExit(
                   f"::error::Required job {name!r} (id={job.get('id')}) ended "
                   f"{job.get('status')}/{job.get('conclusion')}."
+              )
+            if not is_verified_build(job):
+              raise SystemExit(
+                  f"::error::Required Linux job {name!r} (id={job.get('id')}) succeeded "
+                  "without completing all build/stage/smoke/upload steps."
               )
 
           def select_macos(target, candidates):
@@ -1113,9 +2016,20 @@ jobs:
                   raise SystemExit(
                       f"::error::Job {name!r} succeeded in Jobs API but needs result is {needs_result!r}."
                   )
-                if selected is None:
-                  selected = artifact
-                continue
+                if is_verified_build(job):
+                  if selected is None:
+                    selected = artifact
+                  continue
+                if is_yielded_duplicate(job):
+                  print(
+                      f"::notice::Ignoring yielded duplicate macOS build "
+                      f"{name!r} (id={job.get('id')})."
+                  )
+                  continue
+                raise SystemExit(
+                    f"::error::Job {name!r} (id={job.get('id')}) succeeded with unexpected "
+                    "build/stage/smoke/upload step states; refusing to select or ignore."
+                )
               if is_unacquired_drop(job):
                 print(
                     f"::notice::Ignoring 0-step runner-acquisition cancellation for "

@@ -328,7 +328,7 @@ describe('M2a static purity & state.ts 1:1 structural contract', () => {
     // Keep the 5 core sync/transport modules tightly bounded; sw.ts stays a single
     // zero-import root-served module covering cache, push, delta pre-warm, and sync.
     assert.ok(syncLines <= 1_500, `expected <= 1500 non-SW sync LOC, got ${syncLines}`);
-    assert.ok(swLines <= 880, `expected <= 880 sw.ts LOC, got ${swLines}`);
+    assert.ok(swLines <= 940, `expected <= 940 sw.ts LOC, got ${swLines}`);
     assert.equal(/\bimport\s/.test(readFileSync(resolve(CORE_DIR, 'dist/sw.js'), 'utf8')), false, 'dist/sw.js must have zero runtime imports');
     // Gallery isolation: dist/memory.js must be zero-runtime-import (never pull store.js/sse_worker.js).
     const memDist = readFileSync(resolve(CORE_DIR, 'transports/dist/memory.js'), 'utf8');
@@ -1444,20 +1444,44 @@ describe('ui/core/sw.ts', () => {
     const origin = 'https://imp.example.test';
     const navReq = (path: string, headers?: HeadersInit): Request =>
       Object.defineProperty(new Request(`${origin}${path}`, headers ? { headers } : undefined), 'mode', { value: 'navigate' });
-    const makeStreamResponse = (text: string, onCancel: () => void, status = 200): Response => {
+    const makeStreamResponse = (
+      text: string,
+      opts: { status?: number; contentType?: string } = {},
+    ): {
+      readonly response: Response;
+      readonly drained: boolean;
+      readonly canceled: boolean;
+    } => {
       const bytes = new TextEncoder().encode(text);
-      let pushed = false;
-      return new Response(new ReadableStream<Uint8Array>({
+      let stage: 0 | 1 | 2 = 0;
+      let drained = false;
+      let canceled = false;
+      const response = new Response(new ReadableStream<Uint8Array>({
         pull(c) {
-          if (!pushed) {
-            pushed = true;
+          if (stage === 0) {
+            stage = 1;
             c.enqueue(bytes);
+          } else if (stage === 1) {
+            stage = 2;
+            drained = true;
+            c.close();
           }
         },
         cancel() {
-          onCancel();
+          canceled = true;
         },
-      }), { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=0, must-revalidate' } });
+      }), {
+        status: opts.status ?? 200,
+        headers: {
+          'content-type': opts.contentType ?? 'text/html; charset=utf-8',
+          'cache-control': 'public, max-age=0, must-revalidate',
+        },
+      });
+      return {
+        response,
+        get drained() { return drained; },
+        get canceled() { return canceled; },
+      };
     };
 
     const unhandled: unknown[] = [];
@@ -1465,8 +1489,9 @@ describe('ui/core/sw.ts', () => {
     process.on('unhandledRejection', onUnhandled);
     try {
       // 1. navigationPreload: miss consumes preload in 1 hop (no duplicate fetch), undefined/reject/absent fall back
-      //    to fetch(req), 401/403 pass through, warm cache hit returns 0-RTT and cancels/settles unused preload,
-      //    and PURGE_AUTH / AUTH_EXPIRED / CLEAR_CACHES mid-navigation discard pre-epoch preload responses.
+      //    to fetch(req), 401/403 pass through, warm cache hit returns 0-RTT and drains unused HTML preload to EOF
+      //    (cancelling SSE immediately), and PURGE_AUTH / AUTH_EXPIRED / CLEAR_CACHES mid-navigation discard and
+      //    drain pre-epoch preload responses without returning or caching them.
       const caches = makeFakeCaches();
       let netCalls = 0;
       const netFetch: typeof fetch = async (input) => {
@@ -1536,28 +1561,45 @@ describe('ui/core/sw.ts', () => {
       assert.equal(sw.handleFetch(navReq('/imp/', { authorization: 'Bearer s' }), '', '', Promise.resolve(undefined)), null);
       assert.equal(sw.handleFetch(navReq('/imp/', { range: 'bytes=0-4' }), '', '', Promise.resolve(undefined)), null);
 
-      // Warm /shell.html hit returns 0-RTT before a slow preload resolves, cancels the preload body once it arrives,
+      // Warm /shell.html hit returns 0-RTT before a slow preload resolves, drains unused HTML preload bodies
+      // cleanly to EOF once they arrive (without cancelling prematurely), cancels unused SSE preloads immediately,
       // and swallows a rejected preload with 0 unhandled rejections.
       const H1 = '1111111111111111';
       const ack1 = await sw.precache('v1', [`/imp/assets/${H1}/ui/boot.js`], '/imp/shell.html', 'c1');
       assert.equal(ack1.type === 'PRECACHE_ACK' && ack1.ok && ack1.active, true);
       const callsAfterPrecache = netCalls;
-      let warmPreCanceled = false;
       let resolveWarmPre!: (r: Response | undefined) => void;
       const warmPre = new Promise<Response | undefined>((r) => { resolveWarmPre = r; });
       const warmNav = await sw.handleFetch(navReq('/imp/tasks'), '', 'c-warm', warmPre);
       assert.equal(await warmNav?.text(), '<html>cached-shell-v1</html>');
       assert.equal(netCalls, callsAfterPrecache);
-      resolveWarmPre(makeStreamResponse('<html>unused-preload</html>', () => { warmPreCanceled = true; }));
+      const warmStream = makeStreamResponse('<html>unused-preload</html>');
+      assert.equal(warmStream.drained, false, 'preload stream must not drain vacuously before reader pulls');
+      resolveWarmPre(warmStream.response);
       await sleep(10);
-      assert.equal(warmPreCanceled, true, 'unused warm-hit preloadResponse body must be cancelled');
+      assert.equal(warmStream.drained, true, 'unused warm-hit HTML preloadResponse body must drain to EOF');
+      assert.equal(warmStream.canceled, false, 'unused warm-hit HTML preloadResponse must not be cancelled early');
+      assert.equal(warmStream.response.bodyUsed, true);
+      assert.equal(netCalls, callsAfterPrecache);
+
+      // Unused text/event-stream preload on warm hit cancels immediately without waiting for EOF or a 5 s timer.
+      let resolveWarmSse!: (r: Response | undefined) => void;
+      const warmSsePre = new Promise<Response | undefined>((r) => { resolveWarmSse = r; });
+      const warmSseNav = await sw.handleFetch(navReq('/imp/tasks'), '', 'c-warm-sse', warmSsePre);
+      assert.equal(await warmSseNav?.text(), '<html>cached-shell-v1</html>');
+      const warmSseStream = makeStreamResponse('data: ping\n\n', { contentType: 'text/event-stream; charset=utf-8' });
+      resolveWarmSse(warmSseStream.response);
+      await sleep(10);
+      assert.equal(warmSseStream.canceled, true, 'unused text/event-stream preloadResponse must be cancelled immediately');
+      assert.equal(warmSseStream.drained, false);
+      assert.equal(netCalls, callsAfterPrecache);
 
       const warmRejNav = await sw.handleFetch(navReq('/imp/tasks'), '', 'c-warm2', Promise.reject(new Error('preload reset')));
       assert.equal(await warmRejNav?.text(), '<html>cached-shell-v1</html>');
       assert.equal(netCalls, callsAfterPrecache);
 
       // Warm cache-read + PURGE_AUTH mid-navigation: increments epoch before cache match completes, never leaks stale
-      // cached shell bytes, cancels racing preloadResponse, and falls back to fresh post-purge fetch(req).
+      // cached shell bytes, drains racing HTML preloadResponse to EOF, and falls back to fresh post-purge fetch(req).
       let releaseWarmMatch: (() => void) | null = null;
       const origHas = caches.has.bind(caches);
       caches.has = async (name: string): Promise<boolean> => {
@@ -1565,7 +1607,6 @@ describe('ui/core/sw.ts', () => {
         return origHas(name);
       };
       releaseWarmMatch = () => {};
-      let warmPurgeCanceled = false;
       let resolveWarmPurgePre!: (r: Response | undefined) => void;
       const warmPurgePre = new Promise<Response | undefined>((r) => { resolveWarmPurgePre = r; });
       const warmBefore = netCalls;
@@ -1579,17 +1620,20 @@ describe('ui/core/sw.ts', () => {
       releaseWarmMatch = null;
       caches.has = origHas;
       unblock();
-      resolveWarmPurgePre(makeStreamResponse('<html>stale-pre-logout</html>', () => { warmPurgeCanceled = true; }));
+      const warmPurgeStream = makeStreamResponse('<html>stale-pre-logout</html>');
+      assert.equal(warmPurgeStream.drained, false);
+      resolveWarmPurgePre(warmPurgeStream.response);
       const warmRaceRes = await warmRaceP;
-      await sleep(5);
-      assert.equal(warmPurgeCanceled, true);
+      await sleep(10);
+      assert.equal(warmPurgeStream.drained, true, 'warm-purge racing HTML preloadResponse must drain to EOF');
+      assert.equal(warmPurgeStream.canceled, false);
+      assert.equal(warmPurgeStream.response.bodyUsed, true);
       assert.equal(await warmRaceRes.text(), `<html>net:${warmBefore + 1}</html>`);
       assert.deepEqual(await caches.keys(), []);
 
-      // Miss preload + PURGE_AUTH, CLEAR_CACHES, and AUTH_EXPIRED while preloadResponse is in flight drop & cancel
-      // the pre-epoch preload, never cache stale shell bytes, and finish <= 100 ms.
+      // Miss preload + PURGE_AUTH, CLEAR_CACHES, and AUTH_EXPIRED while preloadResponse is in flight drop & drain
+      // the pre-epoch HTML preload to EOF, never cache stale shell bytes, and finish <= 100 ms.
       for (const mode of ['purgeAuth', 'clearCaches', 'authExpired'] as const) {
-        let raceCanceled = false;
         let resolveRace!: (r: Response | undefined) => void;
         const racePre = new Promise<Response | undefined>((r) => { resolveRace = r; });
         const beforeCalls = netCalls;
@@ -1601,10 +1645,14 @@ describe('ui/core/sw.ts', () => {
         else await sw.authExpired();
         const elapsed = performance.now() - t0;
         assert.ok(elapsed <= 100, `${mode} exceeded 100 ms (${elapsed.toFixed(1)} ms)`);
-        resolveRace(makeStreamResponse('<html>stale-pre-logout</html>', () => { raceCanceled = true; }));
+        const raceStream = makeStreamResponse('<html>stale-pre-logout</html>');
+        assert.equal(raceStream.drained, false);
+        resolveRace(raceStream.response);
         const raceRes = await navP;
-        await sleep(5);
-        assert.equal(raceCanceled, true, `${mode} must cancel racing pre-epoch preloadResponse`);
+        await sleep(10);
+        assert.equal(raceStream.drained, true, `${mode} must drain racing pre-epoch HTML preloadResponse to EOF`);
+        assert.equal(raceStream.canceled, false, `${mode} must not prematurely cancel HTML preloadResponse`);
+        assert.equal(raceStream.response.bodyUsed, true);
         assert.equal(await raceRes.text(), `<html>net:${beforeCalls + 1}</html>`);
         assert.deepEqual(await caches.keys(), []);
         if (mode === 'authExpired') {

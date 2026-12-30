@@ -714,7 +714,7 @@ assert jobs["prepare"]["permissions"] == {"contents": "read"}
 assert jobs["verify"]["permissions"] == {"contents": "read"}
 assert jobs["verify"]["needs"] == ["prepare"]
 assert jobs["verify"]["env"]["CARGO_PROFILE_DEV_DEBUG"] == "0"
-assert jobs["build-server"]["permissions"] == {"contents": "read"}
+assert jobs["build-server"]["permissions"] == {"contents": "read", "actions": "read"}
 assert jobs["build-server"]["needs"] == ["prepare"], "build-server must run in parallel with verify"
 assert jobs["publish"]["permissions"] == {"contents": "write"}
 assert jobs["build-server"]["strategy"]["fail-fast"] is True
@@ -740,7 +740,7 @@ extra_build_expected = {
 }
 for fb_id, (fb_os, fb_target, fb_arch, fb_art) in extra_build_expected.items():
     fb = jobs[fb_id]
-    assert fb["permissions"] == {"contents": "read"}
+    assert fb["permissions"] == {"contents": "read", "actions": "read"}
     assert fb["timeout-minutes"] >= 90
     # Matrix job name must reference ${{ matrix.target }} so GitHub Actions does
     # not append all matrix keys to the Jobs API display name.
@@ -818,10 +818,17 @@ all_artifacts = [m["artifact_name"] for m in matrix_inc] + [v[3] for v in extra_
 assert len(all_artifacts) == len(set(all_artifacts)), f"duplicate artifact names: {all_artifacts}"
 
 build_step = next(s for s in jobs["build-server"]["steps"] if s.get("name") == "Build standalone imp server binary")
+assert build_step["id"] == "build"
 assert build_step["env"]["CARGO_PROFILE_RELEASE_OPT_LEVEL"] == "1"
 assert build_step["env"]["CARGO_PROFILE_RELEASE_LTO"] == "off"
 assert build_step["env"]["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] == "256"
+assert build_step["env"]["CARGO_INCREMENTAL"] == "0"
+assert build_step["env"]["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] == "-C link-arg=-fuse-ld=lld"
+assert build_step["env"]["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] == "-C link-arg=-fuse-ld=lld"
 assert "profile.release.package.\"*\".opt-level=2" in build_step["run"]
+assert "-ld_classic" in build_step["run"] and "ld -v" in build_step["run"]
+stage_step = next(s for s in jobs["build-server"]["steps"] if s.get("name") == "Stage server archive, verify linkage/codesign & checksum")
+assert "Linker: (.* )?LLD" in stage_step["run"], "Linux stage step must verify LLD linkage"
 
 # verify must run build_frontend.sh --check exactly once (via pre_push_audit.sh --skip-tests).
 verify_runs = "\n".join(s.get("run", "") for s in jobs["verify"]["steps"])
@@ -894,23 +901,117 @@ assert warm_restore["with"]["path"] == rel_restore["with"]["path"]
 assert warm_restore["with"]["key"] == rel_restore["with"]["key"]
 assert warm_restore["with"].get("lookup-only") is True
 
+rel_linux_tools = step_by_name(jobs["build-server"], "Ensure native C/CMake build tools (Linux)")
+warm_linux_tools = step_by_name(wsrv, "Ensure native C/CMake build tools (Linux)")
+assert warm_linux_tools["run"] == rel_linux_tools["run"], "cache-warmer Linux tools step drifted from release.yml"
+assert "ld.lld" in rel_linux_tools["run"] and "PKGS+=(lld)" in rel_linux_tools["run"]
+
+def extract_cargo_cmd(script):
+    m = re.search(r"CARGO_CMD=\((.*?)\n\)", script, re.DOTALL)
+    assert m is not None, f"missing CARGO_CMD=(...) in build step:\n{script}"
+    return m.group(1)
+
 warm_build = step_by_name(wsrv, "Build standalone imp server binary")
 assert warm_build["if"] == "steps.cargo-cache.outputs.cache-hit != 'true'"
-assert warm_build["env"] == build_step["env"], "cache-warmer build env drifted from release.yml"
-assert warm_build["run"] == build_step["run"], "cache-warmer build run drifted from release.yml"
+yield_only_env = {
+    "GH_TOKEN",
+    "GH_REPO",
+    "RUN_ID",
+    "RUN_ATTEMPT",
+    "ARTIFACT_NAME",
+    "YIELD_POLL_SECS",
+    "YIELD_IN_PROGRESS_MAX_SECS",
+}
+rel_cargo_env = {k: v for k, v in build_step["env"].items() if k not in yield_only_env}
+assert warm_build["env"] == rel_cargo_env, (
+    f"cache-warmer Cargo build env drifted from release.yml: {warm_build['env']!r} vs {rel_cargo_env!r}"
+)
+assert "GH_TOKEN" not in warm_build["env"]
+assert extract_cargo_cmd(warm_build["run"]) == extract_cargo_cmd(build_step["run"]), (
+    "cache-warmer CARGO_CMD drifted from release.yml"
+)
+assert 'export MACOSX_DEPLOYMENT_TARGET="13.0"' in warm_build["run"]
+assert 'export MACOSX_DEPLOYMENT_TARGET="13.0"' in build_step["run"]
 
+yield_guard = "steps.claim.outputs.yielded != 'true' && steps.build.outputs.yielded != 'true'"
 rel_prune = step_by_name(jobs["build-server"], "Prune workspace crates before saving 3P Cargo cache")
 warm_prune = step_by_name(wsrv, "Prune workspace crates before saving 3P Cargo cache")
-assert (warm_prune["if"], warm_prune["env"], warm_prune["run"]) == (
-    rel_prune["if"], rel_prune["env"], rel_prune["run"]
+assert rel_prune["if"] == f"{warm_prune['if']} && {yield_guard}", (rel_prune["if"], warm_prune["if"])
+assert (warm_prune["env"], warm_prune["run"]) == (
+    rel_prune["env"], rel_prune["run"]
 ), "cache-warmer prune step drifted from release.yml"
 assert "cargo clean --workspace" in warm_prune["run"]
 
 rel_save = step_by_name(jobs["build-server"], "Save 3P Cargo cache (default branch only)")
 warm_save = step_by_name(wsrv, "Save 3P Cargo cache (default branch only)")
-assert (warm_save["if"], warm_save["uses"], warm_save["with"]) == (
-    rel_save["if"], rel_save["uses"], rel_save["with"]
+assert rel_save["if"] == f"{warm_save['if']} && {yield_guard}", (rel_save["if"], warm_save["if"])
+assert (warm_save["uses"], warm_save["with"]) == (
+    rel_save["uses"], rel_save["with"]
 ), "cache-warmer save step drifted from release.yml"
+
+# Cross-tag 1P sccache & cooperative macOS yield structural invariants.
+bsrv = jobs["build-server"]
+bsrv_steps = bsrv["steps"]
+claim_step = step_by_id(bsrv, "claim")
+assert bsrv_steps[0] is claim_step and claim_step["if"] == "runner.os == 'macOS'"
+restore_manifests_step = step_by_id(bsrv, "restore-manifests")
+assert restore_manifests_step["if"] == "always() && steps.prep-1p.outputs.normalized == 'true'"
+sc_install = step_by_id(bsrv, "sccache-install")
+assert sc_install["uses"].startswith("mozilla-actions/sccache-action@")
+assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", sc_install["with"]["version"])
+assert sc_install["with"]["disable_annotations"] == "true"
+assert sc_install.get("continue-on-error") is True
+sc_find = step_by_id(bsrv, "sccache-find")
+sc_restore = step_by_id(bsrv, "sccache-restore")
+sc_prune = step_by_id(bsrv, "sccache-prune")
+sc_upload = step_by_name(bsrv, "Upload 1P sccache artifact")
+for sc_step in (sc_find, sc_restore, sc_prune, sc_upload):
+    assert sc_step.get("continue-on-error") is True, f"{sc_step['name']} must be continue-on-error"
+sc_art_tpl = sc_find["env"]["SCCACHE_ARTIFACT_NAME"]
+assert sc_art_tpl.startswith("sccache-1p-v1-")
+assert sc_restore["with"]["name"] == sc_art_tpl
+assert sc_upload["with"]["name"] == sc_art_tpl
+assert sc_restore["with"]["digest-mismatch"] == "error"
+assert sc_restore["with"]["run-id"] == "${{ steps.sccache-find.outputs.run_id }}"
+assert sc_upload["with"]["compression-level"] == 0
+assert sc_upload["with"]["overwrite"] is True
+assert sc_upload["with"]["retention-days"] == 5
+all_os_targets = [(m["os"], m["target"]) for m in matrix_inc] + [
+    (v[0], v[1]) for v in extra_build_expected.values()
+]
+assert len(all_os_targets) == len(set(all_os_targets)), f"duplicate (os, target) for 1P sccache: {all_os_targets}"
+for gha_var in ("SCCACHE_GHA_ENABLED", "SCCACHE_GHA_VERSION"):
+    assert gha_var not in (doc.get("env") or {})
+    assert gha_var not in (bsrv.get("env") or {})
+    for s in bsrv_steps:
+        assert gha_var not in (s.get("env") or {}), (
+            f"{s.get('name')} must not enable tag-isolated {gha_var}"
+        )
+assert "github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')" in sc_upload["if"]
+bsrv_order = [
+    bsrv_steps.index(claim_step),
+    bsrv_steps.index(step_by_name(bsrv, "Checkout repository")),
+    bsrv_steps.index(sc_install),
+    bsrv_steps.index(sc_find),
+    bsrv_steps.index(sc_restore),
+    bsrv_steps.index(step_by_id(bsrv, "prep-1p")),
+    bsrv_steps.index(build_step),
+    bsrv_steps.index(restore_manifests_step),
+    bsrv_steps.index(stage_step),
+    bsrv_steps.index(step_by_name(bsrv, "Smoke-test install.sh & installed imp server")),
+    bsrv_steps.index(step_by_name(bsrv, "Upload server archive artifact")),
+    bsrv_steps.index(sc_prune),
+    bsrv_steps.index(sc_upload),
+]
+assert bsrv_order == sorted(bsrv_order), f"unexpected build-server step order: {bsrv_order}"
+restore_idx = bsrv_steps.index(restore_manifests_step)
+for idx, s in enumerate(bsrv_steps[1:], start=1):
+    if s is restore_manifests_step:
+        continue
+    cond = " ".join(str(s.get("if", "")).split())
+    assert "steps.claim.outputs.yielded != 'true'" in cond, f"{s['name']} missing claim yield guard: {cond!r}"
+    if idx > restore_idx:
+        assert "steps.build.outputs.yielded != 'true'" in cond, f"{s['name']} missing build yield guard: {cond!r}"
 
 wsrv_steps = wsrv["steps"]
 wsrv_order = [
@@ -965,6 +1066,16 @@ for wf_label, wf_jobs in (("release.yml", jobs), ("release-cache-warm.yml", warm
                     assert re.search(r"(?m)^\s*export\s+TSC_BIN=", prefix), (
                         f"{loc} must export TSC_BIN before {gate}"
                     )
+
+# Validate YAML syntax and bash -n on every shell block across all workflows.
+for wf_file in sorted(path.parent.glob("*.yml")):
+    wf_doc = yaml.safe_load(wf_file.read_text(encoding="utf-8"))
+    assert isinstance(wf_doc, dict), f"{wf_file.name} must parse as mapping"
+    for jname, job in (wf_doc.get("jobs") or {}).items():
+        for idx, step in enumerate(job.get("steps") or []):
+            if "run" in step and step.get("shell", "bash") in ("bash", "sh"):
+                proc = subprocess.run(["bash", "-n"], input=step["run"], text=True, capture_output=True)
+                assert proc.returncode == 0, f"{wf_file.name}:{jname}[{idx}] bash -n failed: {proc.stderr}"
 
 def parse_kv(text):
     out = {}
@@ -1047,6 +1158,12 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
     )
     assert '"${IMP_BIN}" ui \\' in smoke_script and '"${IMP_BIN}" serve ui' not in smoke_script, (
         "smoke step must launch top-level `imp ui`, not `imp serve ui`"
+    )
+    assert '[[ "${VER_OUT}" != "imp ${EXPECTED_VERSION}" ]]' in smoke_script, (
+        "smoke step must assert exact imp --version to prevent stale-version bleed"
+    )
+    assert "/api/version" in smoke_script and 'data.get("server_version")' in smoke_script and 'data.get("build_id")' in smoke_script, (
+        "smoke step must assert /api/version server_version and build_id match EXPECTED_VERSION"
     )
 
     # Under default [ui].device_auth = true, validate_auth_dir_outside_stores
@@ -1227,11 +1344,19 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
         "elif '/actions/caches?' in ep:\n"
         "    caches = state.get('caches', [])\n"
         "    print(json.dumps([{'total_count': len(caches), 'actions_caches': caches}]))\n"
+        "elif '/actions/artifacts?' in ep:\n"
+        "    if state.get('fail_artifacts'):\n"
+        "        print('boom', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        "    print(json.dumps({'artifacts': state.get('artifacts', [])}))\n"
         "elif '/actions/workflows/' in ep and '/runs?' in ep:\n"
         "    st = ep.split('status=')[1].split('&')[0]\n"
         "    runs = state.get('runs_by_status', {}).get(st, [])\n"
         "    print(json.dumps([{'total_count': len(runs), 'workflow_runs': runs}]))\n"
         "elif '/jobs?' in ep:\n"
+        "    if state.get('fail_jobs'):\n"
+        "        print('boom', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
         "    rid = ep.split('/actions/runs/')[1].split('/')[0]\n"
         "    if 'jobs_by_run' in state and rid in state['jobs_by_run']:\n"
         "        jobs = state['jobs_by_run'][rid]\n"
@@ -1242,6 +1367,12 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
         "    else:\n"
         "        jobs = state['jobs']\n"
         "    print(json.dumps([{'total_count': len(jobs), 'jobs': jobs}]))\n"
+        "elif '/actions/runs/' in ep and '/attempts/' not in ep:\n"
+        "    rid = ep.split('/actions/runs/')[1].split('?')[0]\n"
+        "    run_obj = state.get('runs_by_id', {}).get(rid)\n"
+        "    if run_obj is None:\n"
+        "        sys.exit(1)\n"
+        "    print(json.dumps(run_obj))\n"
         "elif '/annotations?' in ep:\n"
         "    jid = ep.split('/check-runs/')[1].split('/')[0]\n"
         "    aseq = state.get('ann_seq', {}).get(jid)\n"
@@ -1267,9 +1398,30 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
     n_mx = "Build & Smoke-Test imp (x86_64-apple-darwin)"
     n_mx1 = "Build & Smoke-Test imp (x86_64-apple-darwin, fallback 1)"
 
+    s_claim = "Claim macOS build slot"
+    s_checkout = "Checkout repository"
+    s_build = "Build standalone imp server binary"
+    s_stage = "Stage server archive, verify linkage/codesign & checksum"
+    s_smoke = "Smoke-test install.sh & installed imp server"
+    s_upload = "Upload server archive artifact"
+    def mk_verified_steps():
+        return [
+            {"name": n, "status": "completed", "conclusion": "success"}
+            for n in ("Set up job", s_checkout, s_build, s_stage, s_smoke, s_upload)
+        ]
+    def mk_yielded_steps(mid_build=False):
+        return [
+            {"name": "Set up job", "status": "completed", "conclusion": "success"},
+            {"name": s_claim, "status": "completed", "conclusion": "success"},
+            {"name": s_checkout, "status": "completed", "conclusion": "success" if mid_build else "skipped"},
+            {"name": s_build, "status": "completed", "conclusion": "success" if mid_build else "skipped"},
+            {"name": s_stage, "status": "completed", "conclusion": "skipped"},
+            {"name": s_smoke, "status": "completed", "conclusion": "skipped"},
+            {"name": s_upload, "status": "completed", "conclusion": "skipped"},
+        ]
     def mk_job(jid, name, status="completed", concl="success", rid=100, rname="runner", steps=None):
         if steps is None:
-            steps = [{"name": "Set up job", "status": "completed"}] if status == "completed" and concl == "success" else []
+            steps = mk_verified_steps() if status == "completed" and concl == "success" else []
         return {"id": jid, "name": name, "status": status, "conclusion": concl, "runner_id": rid, "runner_name": rname, "steps": steps}
 
     def run_step(script, state, extra_env):
@@ -1519,6 +1671,339 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
         "annotations": {"1": [{"message": unacq_msg}]},
     }, a1="failure")
     assert res.returncode != 0, "must fail closed on needs/API mismatch"
+    # Cooperative yield: primary verified + fb1 yielded (pre-checkout & mid-build) -> primary.
+    for mid in (False, True):
+        res, kv = run_check({"jobs": base_linux + [
+            mk_job(1, n_ma),
+            mk_job(3, n_ma1, steps=mk_yielded_steps(mid_build=mid)),
+        ]}, a1="success", intel="false")
+        assert res.returncode == 0 and kv["arm64_artifact"] == "release-aarch64-apple-darwin", (mid, res.stderr, kv)
+    # Primary yielded after fb1 completed verified upload -> selects fb1.
+    res, kv = run_check({"jobs": base_linux + [
+        mk_job(1, n_ma, steps=mk_yielded_steps(mid_build=False)),
+        mk_job(3, n_ma1),
+    ]}, a1="success", intel="false")
+    assert res.returncode == 0 and kv["arm64_artifact"] == "release-aarch64-apple-darwin-fb1", (res.stderr, kv)
+    # Step-state lag on a completed/success job retries before classifying.
+    lag_steps = [dict(s, status="in_progress", conclusion=None) if s["name"] == s_upload else s for s in mk_verified_steps()]
+    res, kv = run_check({
+        "jobs_seq": [base_linux + [mk_job(1, n_ma, steps=lag_steps)], base_linux + [mk_job(1, n_ma)]],
+    }, intel="false")
+    assert res.returncode == 0 and kv["arm64_artifact"] == "release-aarch64-apple-darwin", (res.stderr, kv)
+    # Fail closed: all yielded, partial/skipped smoke with upload, or Linux yielded.
+    res, _ = run_check({"jobs": base_linux + [
+        mk_job(1, n_ma, steps=mk_yielded_steps(False)),
+        mk_job(3, n_ma1, steps=mk_yielded_steps(True)),
+    ]}, a1="success", intel="false")
+    assert res.returncode != 0, "must fail closed when all macOS candidates yielded"
+    bad_steps = [dict(s, conclusion="skipped") if s["name"] == s_smoke else s for s in mk_verified_steps()]
+    res, _ = run_check({"jobs": base_linux + [mk_job(1, n_ma), mk_job(3, n_ma1, steps=bad_steps)]}, a1="success", intel="false")
+    assert res.returncode != 0, "must fail closed when smoke step skipped alongside upload"
+    res, _ = run_check({"jobs": [mk_job(10, n_lx, steps=mk_yielded_steps(False)), mk_job(11, n_la), mk_job(1, n_ma)]}, intel="false")
+    assert res.returncode != 0, "must fail closed when Linux job did not complete build/stage/smoke/upload"
+
+    # Execute Claim macOS build slot + macos_yield_check.py (strict acyclic yield).
+    claim_script = claim_step["run"]
+    def run_claim(state, art, target="aarch64-apple-darwin"):
+        return run_step(claim_script, state, {"TARGET": target, "ARTIFACT_NAME": art, "YIELD_IN_PROGRESS_MAX_SECS": "600"})
+    def run_yield_phase(state, art, phase, elapsed, target="aarch64-apple-darwin"):
+        rt = pathlib.Path(tempfile.mkdtemp(dir=tmp))
+        sp = rt / "state.json"
+        sp.write_text(json.dumps({"jobs": []}), encoding="utf-8")
+        gh_out = rt / "out"
+        gh_out.write_text("", encoding="utf-8")
+        env = dict(os.environ, PATH=f"{fbin}:{os.environ['PATH']}", GH_STUB_STATE=str(sp),
+                   GH_REPO="danielsuo/impromptu", RUN_ID="42", RUN_ATTEMPT="1",
+                   RUNNER_TEMP=str(rt), GITHUB_OUTPUT=str(gh_out),
+                   TARGET=target, ARTIFACT_NAME=art, YIELD_IN_PROGRESS_MAX_SECS="600")
+        assert subprocess.run(["bash", "-c", claim_script], cwd=rt, env=env, capture_output=True).returncode == 0
+        sp.write_text(json.dumps(state), encoding="utf-8")
+        r = subprocess.run(["python3", str(rt / "macos_yield_check.py"), "--phase", phase, "--elapsed", str(elapsed)],
+                           cwd=rt, env=env, text=True, capture_output=True)
+        assert r.returncode == 0, r.stderr
+        return r.stdout.strip()
+
+    fb1_building = mk_job(3, n_ma1, "in_progress", None, 12, "r2", [
+        {"name": s_checkout, "status": "completed", "conclusion": "success"},
+        {"name": s_build, "status": "in_progress", "conclusion": None},
+    ])
+    pri_setup = mk_job(1, n_ma, "in_progress", None, 10, "r1", [{"name": "Set up job", "status": "in_progress"}])
+    pri_checkout = mk_job(1, n_ma, "in_progress", None, 10, "r1", [{"name": s_checkout, "status": "in_progress"}])
+    pri_building = mk_job(1, n_ma, "in_progress", None, 10, "r1", [
+        {"name": s_checkout, "status": "completed", "conclusion": "success"},
+        {"name": s_build, "status": "in_progress", "conclusion": None},
+    ])
+    pri_yielding = mk_job(1, n_ma, "in_progress", None, 10, "r1", [
+        {"name": s_checkout, "status": "completed", "conclusion": "skipped"},
+    ])
+    # Primary never yields to in-progress or yielded fallback, only to verified winner.
+    assert run_claim({"jobs": [fb1_building]}, "release-aarch64-apple-darwin")[1] == {"yielded": "false"}
+    assert run_yield_phase({"jobs": [fb1_building]}, "release-aarch64-apple-darwin", "build", 10) == "KEEP"
+    assert run_claim({"jobs": [mk_job(3, n_ma1, steps=mk_yielded_steps(False))]}, "release-aarch64-apple-darwin")[1] == {"yielded": "false"}
+    assert run_claim({"jobs": [mk_job(3, n_ma1)]}, "release-aarch64-apple-darwin")[1] == {"yielded": "true"}
+    # Fallback yields at claim to active primary, keeps going on queued/yielding/API error.
+    assert run_claim({"jobs": [pri_setup]}, "release-aarch64-apple-darwin-fb1")[1] == {"yielded": "true"}
+    assert run_claim({"jobs": [mk_job(1, n_ma, "queued", None, 0, "", [])]}, "release-aarch64-apple-darwin-fb1")[1] == {"yielded": "false"}
+    assert run_claim({"jobs": [pri_yielding]}, "release-aarch64-apple-darwin-fb1")[1] == {"yielded": "false"}
+    assert run_claim({"fail_jobs": True}, "release-aarch64-apple-darwin-fb1")[1] == {"yielded": "false"}
+    # Fallback mid-build waits until primary enters Build, honors 600s cutoff, always yields to verified winner.
+    assert run_yield_phase({"jobs": [pri_checkout]}, "release-aarch64-apple-darwin-fb1", "build", 30) == "KEEP"
+    assert run_yield_phase({"jobs": [pri_building]}, "release-aarch64-apple-darwin-fb1", "build", 599).startswith("YIELD: ")
+    assert run_yield_phase({"jobs": [pri_building]}, "release-aarch64-apple-darwin-fb1", "build", 600) == "KEEP"
+    assert run_yield_phase({"jobs": [mk_job(1, n_ma)]}, "release-aarch64-apple-darwin-fb1", "build", 900).startswith("YIELD: ")
+    assert run_yield_phase({"jobs": [fb1_building]}, "release-aarch64-apple-darwin-fb2", "build", 15).startswith("YIELD: ")
+    x_pri_setup = mk_job(2, n_mx, "in_progress", None, 11, "rx", [{"name": "Set up job", "status": "in_progress"}])
+    assert run_claim({"jobs": [x_pri_setup]}, "release-x86_64-apple-darwin-fb1", "x86_64-apple-darwin")[1] == {"yielded": "true"}
+
+    # Execute build step supervisor: mid-build yield kills cargo, strips tokens, preserves real failure, rejects -ld_classic.
+    ybin = tmp / "yield_bin"
+    ybin.mkdir()
+    (ybin / "ld").write_text("#!/bin/sh\necho 'PROJECT:dyld-1200'\n", encoding="utf-8")
+    (ybin / "ld").chmod(0o755)
+    (ybin / "cargo").write_text(
+        "#!/bin/sh\n"
+        "printf 'GH=%s GITHUB=%s ART=%s\\n' \"${GH_TOKEN-unset}\" \"${GITHUB_TOKEN-unset}\" \"${ACTIONS_RUNTIME_TOKEN-unset}\" > \"$CARGO_ENV_OUT\"\n"
+        "if [ \"${CARGO_MODE:-sleep}\" = fail ]; then exit 101; fi\n"
+        "if [ \"${CARGO_MODE:-sleep}\" = ok ]; then exit 0; fi\n"
+        "sleep 30\n",
+        encoding="utf-8",
+    )
+    (ybin / "cargo").chmod(0o755)
+    def run_build_sup(jobs_seq, mode="sleep", extra=None):
+        rt = pathlib.Path(tempfile.mkdtemp(dir=tmp))
+        sp = rt / "state.json"
+        sp.write_text(json.dumps({"jobs": []}), encoding="utf-8")
+        gh_out = rt / "out"
+        gh_out.write_text("", encoding="utf-8")
+        env_out = rt / "cargo_env"
+        env = dict(os.environ, PATH=f"{ybin}:{fbin}:{os.environ['PATH']}", GH_STUB_STATE=str(sp),
+                   GH_REPO="danielsuo/impromptu", RUN_ID="42", RUN_ATTEMPT="1",
+                   RUNNER_TEMP=str(rt), GITHUB_OUTPUT=str(gh_out),
+                   TARGET="aarch64-apple-darwin", ARTIFACT_NAME="release-aarch64-apple-darwin-fb1",
+                   YIELD_POLL_SECS="0.2", YIELD_IN_PROGRESS_MAX_SECS="600",
+                   GH_TOKEN="secret-gh", GITHUB_TOKEN="secret-github",
+                   ACTIONS_RUNTIME_TOKEN="secret-art",
+                   CARGO_ENV_OUT=str(env_out), CARGO_MODE=mode)
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
+        if extra:
+            env.update(extra)
+        assert subprocess.run(["bash", "-c", claim_script], cwd=rt, env=env, capture_output=True).returncode == 0
+        gh_out.write_text("", encoding="utf-8")
+        sp.write_text(json.dumps({"jobs_seq": jobs_seq}), encoding="utf-8")
+        r = subprocess.run(["bash", "-c", build_step["run"]], cwd=rt, env=env, text=True, capture_output=True, timeout=10)
+        return r, parse_kv(gh_out.read_text(encoding="utf-8")), (env_out.read_text(encoding="utf-8").strip() if env_out.is_file() else "")
+
+    t0 = time.monotonic()
+    r, kv, cenv = run_build_sup([[], [pri_building]], mode="sleep")
+    assert r.returncode == 0 and kv == {"yielded": "true"} and time.monotonic() - t0 < 5.0, (r.returncode, r.stderr, kv)
+    assert cenv == "GH=unset GITHUB=unset ART=unset", f"tokens leaked to cargo: {cenv!r}"
+    r, kv, _ = run_build_sup([[], []], mode="fail")
+    assert r.returncode == 101 and kv == {"yielded": "false"}, (r.returncode, kv)
+    r, kv, _ = run_build_sup([[], []], mode="ok", extra={"RUSTFLAGS": "-C link-arg=-ld_classic"})
+    assert r.returncode != 0 and "ld_classic" in r.stderr, (r.returncode, r.stderr)
+
+    # Execute sccache-find: selects newest valid release.yml artifact (even if run conclusion=failure),
+    # rejects expired/oversized/current-run/fork/wrong-workflow/PR/in-progress, degrades on API error.
+    sc_name = "sccache-1p-v1-macos-26-aarch64-apple-darwin-202612224fe8-943369759a657bdc174278aa"
+    def mk_art(aid, rid, ts, expired=False, sz=1024, repo_id=7, head_repo_id=7):
+        return {"id": aid, "name": sc_name, "expired": expired, "size_in_bytes": sz, "created_at": ts,
+                "workflow_run": {"id": rid, "repository_id": repo_id, "head_repository_id": head_repo_id}}
+    def mk_run(path=".github/workflows/release.yml", status="completed", event="push",
+               concl="success", head_repo="danielsuo/impromptu", head_branch="v0.0.2606"):
+        return {"path": path, "status": status, "event": event, "conclusion": concl,
+                "head_branch": head_branch,
+                "repository": {"full_name": "danielsuo/impromptu"}, "head_repository": {"full_name": head_repo}}
+    res, kv = run_step(sc_find["run"], {
+        "artifacts": [
+            mk_art(1, 42, "2026-12-30T10:09:00Z"),
+            mk_art(2, 50, "2026-12-30T10:08:00Z", expired=True),
+            mk_art(3, 51, "2026-12-30T10:07:00Z", sz=3 * 1024**3),
+            mk_art(4, 52, "2026-12-30T10:06:00Z", head_repo_id=8),
+            mk_art(5, 53, "2026-12-30T10:05:00Z"),
+            mk_art(6, 54, "2026-12-30T10:04:00Z"),
+            mk_art(7, 55, "2026-12-30T10:03:00Z"),
+            mk_art(8, 56, "2026-12-30T10:02:00Z"),
+            mk_art(9, 57, "2026-12-30T10:01:00Z"),
+        ],
+        "runs_by_id": {
+            "53": mk_run(path=".github/workflows/ci.yml"),
+            "54": mk_run(event="pull_request"),
+            "55": mk_run(status="in_progress"),
+            "56": mk_run(head_repo="fork/impromptu"),
+            "57": mk_run(concl="failure"),
+        },
+    }, {"SCCACHE_ARTIFACT_NAME": sc_name, "SCCACHE_MAX_ARTIFACT_BYTES": str(2 * 1024**3)})
+    assert res.returncode == 0 and kv["found"] == "true" and kv["run_id"] == "57", (res.stderr, kv)
+    res, kv = run_step(sc_find["run"], {
+        "artifacts": [mk_art(10, 60, "2026-12-30T10:10:00Z"), mk_art(11, 61, "2026-12-30T10:09:00Z")],
+        "runs_by_id": {
+            "60": mk_run(event="workflow_dispatch", head_branch="scratch/test"),
+            "61": mk_run(event="workflow_dispatch", head_branch="main"),
+        },
+    }, {"SCCACHE_ARTIFACT_NAME": sc_name})
+    assert res.returncode == 0 and kv["found"] == "true" and kv["run_id"] == "61", (res.stderr, kv)
+    res, kv = run_step(sc_find["run"], {"fail_artifacts": True}, {"SCCACHE_ARTIFACT_NAME": sc_name})
+    assert res.returncode == 0 and kv == {"found": "false"}, (res.stderr, kv)
+    res, _ = run_step(sc_find["run"], {"artifacts": []}, {"SCCACHE_ARTIFACT_NAME": "bad/name"})
+    assert res.returncode != 0, "sccache-find must reject invalid artifact name"
+
+    # Execute prep-1p, sccache-1p-wrap.sh, restore-manifests, and sccache-prune.
+    import tomllib
+    prep_script = step_by_id(bsrv, "prep-1p")["run"]
+    restore_script = restore_manifests_step["run"]
+    prune_script = sc_prune["run"]
+    scbin = tmp / "sc_bin"
+    scbin.mkdir()
+    (scbin / "sccache").write_text(
+        "#!/bin/sh\n"
+        "case \"${1:-}\" in\n"
+        "  --stop-server|--start-server) exit 0 ;;\n"
+        "  --show-stats)\n"
+        "    if [ \"${2:-}\" = '--stats-format=json' ]; then\n"
+        "      if [ \"${SC_BAD_JSON:-0}\" = 1 ]; then echo '{}'; exit 0; fi\n"
+        "      printf '{\"stats\":{\"cache_hits\":{\"counts\":{\"Rust\":%s}},\"cache_misses\":{\"counts\":{\"Rust\":%s}}}}\\n' \"${SC_HITS:-0}\" \"${SC_MISSES:-0}\"\n"
+        "    else echo 'stats ok'; fi; exit 0 ;;\n"
+        "  *) echo \"SCCACHE $*\" ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    (scbin / "sccache").chmod(0o755)
+    (scbin / "fake-rustc").write_text("#!/bin/sh\necho \"DIRECT $*\"\n", encoding="utf-8")
+    (scbin / "fake-rustc").chmod(0o755)
+
+    def make_norm_ws(ver, versioned_path_dep=False):
+        ws = pathlib.Path(tempfile.mkdtemp(dir=tmp))
+        for d in ("core", "packages/a", "ui", "imp"):
+            (ws / d).mkdir(parents=True)
+        vdep = f', version = "{ver}"' if versioned_path_dep else ""
+        (ws / "Cargo.toml").write_text(
+            '[workspace]\nresolver = "2"\nmembers = ["core", "packages/*", "ui", "imp"]\n'
+            f'[workspace.package]\nversion = "{ver}"\nedition = "2021"\n'
+            f'[workspace.dependencies]\nimpromptu_core = {{ path = "core"{vdep} }}\n',
+            encoding="utf-8",
+        )
+        for rel, nm in (("core", "impromptu_core"), ("packages/a", "impromptu_a"), ("ui", "impromptu_ui"), ("imp", "impromptu")):
+            (ws / rel / "Cargo.toml").write_text(
+                f'[package]\nname = "{nm}"\nversion.workspace = true\nedition.workspace = true\n',
+                encoding="utf-8",
+            )
+        (ws / "Cargo.lock").write_text(
+            'version = 4\n\n'
+            + "".join(f'[[package]]\nname = "{nm}"\nversion = "{ver}"\n\n' for nm in ("impromptu", "impromptu_a", "impromptu_core", "impromptu_ui"))
+            + f'[[package]]\nname = "serde"\nversion = "{ver}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "cafe"\n',
+            encoding="utf-8",
+        )
+        return ws
+
+    def run_prep(ws, install_ok="success", restore_ok="success", skip="false", seed_cache=False):
+        rt = pathlib.Path(tempfile.mkdtemp(dir=tmp))
+        if seed_cache:
+            (rt / "sccache" / "a" / "b").mkdir(parents=True)
+            (rt / "sccache" / "a" / "b" / "old").write_bytes(b"x" * 100)
+            (rt / "sccache" / "CACHEDIR.TAG").write_text("tag\n", encoding="ascii")
+            (rt / "sccache" / "badlink").symlink_to(ws / "Cargo.toml")
+        gh_out, gh_env = rt / "out", rt / "env"
+        gh_out.write_text("", encoding="utf-8")
+        gh_env.write_text("", encoding="utf-8")
+        env = dict(os.environ, PATH=f"{scbin}:{os.environ['PATH']}", GITHUB_WORKSPACE=str(ws),
+                   RUNNER_TEMP=str(rt), GITHUB_OUTPUT=str(gh_out), GITHUB_ENV=str(gh_env),
+                   SCCACHE_INSTALL_OUTCOME=install_ok, RESTORE_OUTCOME=restore_ok, SKIP_NORMALIZE=skip)
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
+        r = subprocess.run(["bash", "-c", prep_script], cwd=ws, env=env, text=True, capture_output=True)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        return rt, env, parse_kv(gh_out.read_text(encoding="utf-8")), parse_kv(gh_env.read_text(encoding="utf-8"))
+
+    ws = make_norm_ws("0.0.2606")
+    snap = {rel: (ws / rel).read_bytes() for rel in ("Cargo.toml", "Cargo.lock", "imp/Cargo.toml", "ui/Cargo.toml")}
+    rt, penv, out_kv, env_kv = run_prep(ws, seed_cache=True)
+    assert out_kv == {"sccache_ready": "true", "orig_version": "0.0.2606", "normalized": "true", "cacheable_versions": "true"}, out_kv
+    assert env_kv["IMP_BUILD_VERSION"] == "0.0.2606" and "SCCACHE_GHA_ENABLED" not in env_kv
+    assert not (rt / "sccache" / "badlink").exists() and not (rt / "sccache" / "badlink").is_symlink()
+    cutoff = float((rt / "sccache.cutoff").read_text(encoding="ascii").strip())
+    assert (rt / "sccache" / "a" / "b" / "old").stat().st_mtime < cutoff
+    assert tomllib.loads((ws / "Cargo.toml").read_text())["workspace"]["package"]["version"] == "0.0.1"
+    assert tomllib.loads((ws / "imp/Cargo.toml").read_text())["package"]["version"] == "0.0.2606"
+    assert tomllib.loads((ws / "ui/Cargo.toml").read_text())["package"]["version"] == "0.0.2606"
+    lock_pkgs = {p["name"]: p["version"] for p in tomllib.loads((ws / "Cargo.lock").read_text())["package"]}
+    assert lock_pkgs == {
+        "impromptu": "0.0.2606", "impromptu_ui": "0.0.2606",
+        "impromptu_core": "0.0.1", "impromptu_a": "0.0.1",
+        "serde": "0.0.2606",
+    }, lock_pkgs
+    # Wrapper bypasses version-pinned leaf crates and routes shared 1P libs through sccache.
+    wrap = env_kv["RUSTC_WORKSPACE_WRAPPER"]
+    for args, prefix in (
+        (["--crate-name", "imp"], "DIRECT "),
+        (["--crate-name", "impromptu"], "DIRECT "),
+        (["--crate-name=impromptu_ui"], "DIRECT "),
+        (["--crate-name", "impromptu_core"], "SCCACHE "),
+        (["--crate-name=impromptu_a"], "SCCACHE "),
+    ):
+        wr = subprocess.run([wrap, "fake-rustc"] + args, env=penv, text=True, capture_output=True, check=True)
+        assert wr.stdout.startswith(prefix), (args, wr.stdout)
+    # Restore manifests byte-for-byte.
+    rr = subprocess.run(["bash", "-c", restore_script], cwd=ws, env=dict(penv, ORIG_VERSION="0.0.2606"), text=True, capture_output=True)
+    assert rr.returncode == 0, rr.stderr
+    for rel, raw in snap.items():
+        assert (ws / rel).read_bytes() == raw, f"{rel} not restored byte-for-byte"
+    # Failed restore wipes partial cache; failed install ignores PATH sccache.
+    rt_bad, _, out_bad, _ = run_prep(make_norm_ws("0.0.1"), install_ok="failure", restore_ok="failure", seed_cache=True)
+    assert out_bad == {"sccache_ready": "false", "orig_version": "0.0.1", "normalized": "false", "cacheable_versions": "true"}, out_bad
+    assert not (rt_bad / "sccache" / "a" / "b" / "old").exists()
+    # Non-canonical prerelease, SKIP_NORMALIZE, and versioned path dep leave manifests untouched.
+    ws_rc = make_norm_ws("0.0.2606-rc.1")
+    rc_before = (ws_rc / "Cargo.toml").read_bytes()
+    _, _, out_rc, env_rc = run_prep(ws_rc, install_ok="failure")
+    assert out_rc["normalized"] == "false" and out_rc["cacheable_versions"] == "false" and "IMP_BUILD_VERSION" not in env_rc
+    assert (ws_rc / "Cargo.toml").read_bytes() == rc_before
+    _, _, out_sk, env_sk = run_prep(make_norm_ws("0.0.2606"), install_ok="failure", skip="true")
+    assert out_sk["normalized"] == "false" and out_sk["cacheable_versions"] == "false" and env_sk["IMP_BUILD_VERSION"] == "0.0.2606"
+    _, _, out_vp, _ = run_prep(make_norm_ws("0.0.2606", versioned_path_dep=True), install_ok="failure")
+    assert out_vp["normalized"] == "false" and out_vp["cacheable_versions"] == "false"
+
+    # sccache-prune: drops stale entries, enforces byte cap (oldest first), preserves CACHEDIR.TAG, gates upload.
+    def run_prune(hits, misses, restore_ok="success", age="100", cacheable="true", max_bytes="150", fresh=True, bad_json=False):
+        prt = pathlib.Path(tempfile.mkdtemp(dir=tmp))
+        sd = prt / "sccache"
+        (sd / "s" / "1").mkdir(parents=True)
+        (sd / "CACHEDIR.TAG").write_text("tag\n", encoding="ascii")
+        now = time.time()
+        (prt / "sccache.cutoff").write_text(f"{now - 60}\n", encoding="ascii")
+        stale = sd / "s" / "1" / "stale"
+        stale.write_bytes(b"z" * 50)
+        os.utime(stale, (now - 120, now - 120))
+        if fresh:
+            (sd / "f" / "1").mkdir(parents=True)
+            f1 = sd / "f" / "1" / "older"
+            f2 = sd / "f" / "1" / "newer"
+            f1.write_bytes(b"a" * 100)
+            f2.write_bytes(b"b" * 100)
+            os.utime(f1, (now - 10, now - 10))
+            os.utime(f2, (now - 1, now - 1))
+        gh_out = prt / "out"
+        gh_out.write_text("", encoding="utf-8")
+        env = dict(os.environ, PATH=f"{scbin}:{os.environ['PATH']}", RUNNER_TEMP=str(prt),
+                   GITHUB_OUTPUT=str(gh_out), SC_HITS=str(hits), SC_MISSES=str(misses),
+                   SC_BAD_JSON="1" if bad_json else "0",
+                   RESTORE_OUTCOME=restore_ok, RESTORED_AGE_SECS=age, CACHEABLE_VERSIONS=cacheable,
+                   SCCACHE_MAX_PRUNED_BYTES=max_bytes, SCCACHE_REFRESH_AGE_SECS="172800")
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
+        pr = subprocess.run(["bash", "-c", prune_script], cwd=prt, env=env, text=True, capture_output=True)
+        assert pr.returncode == 0, pr.stderr
+        return sd, parse_kv(gh_out.read_text(encoding="utf-8"))["should_upload"]
+
+    sd, up = run_prune(35, 1, max_bytes="150")
+    assert up == "true" and (sd / "CACHEDIR.TAG").is_file()
+    assert not (sd / "s").exists() and not (sd / "f" / "1" / "older").exists() and (sd / "f" / "1" / "newer").is_file()
+    assert run_prune(36, 0, age="100")[1] == "false"
+    assert run_prune(36, 0, age="100", bad_json=True)[1] == "true"
+    assert run_prune(36, 0, age="172800")[1] == "true"
+    assert run_prune(36, 0, restore_ok="skipped", age="0")[1] == "true"
+    assert run_prune(0, 36, cacheable="false")[1] == "false"
+    assert run_prune(0, 1, fresh=False)[1] == "false"
 
     # Execute publish.assemble (SHA256SUMS) for 3-target and 4-target modes.
     assemble_script = step_by_id(jobs["publish"], "assemble")["run"]
@@ -1606,13 +2091,18 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
     rk = "202612224fe8"
     dh = "943369759a657bdc174278aa"
     def render_rel_key(os_name, tgt, rust_key=rk, deps_hash=dh):
+        lld_suffix = "-lld" if tgt.endswith("-unknown-linux-gnu") else ""
         return (
             rel_restore["with"]["key"]
+            .replace("${{ runner.os == 'Linux' && '-lld' || '' }}", lld_suffix)
             .replace("${{ matrix.os }}", os_name)
             .replace("${{ matrix.target }}", tgt)
             .replace("${{ steps.rust.outputs.cachekey }}", rust_key)
             .replace("${{ needs.prepare.outputs.deps_hash }}", deps_hash)
         )
+    assert "-o1p2-lld-" in render_rel_key("ubuntu-24.04", "x86_64-unknown-linux-gnu")
+    assert "-o1p2-lld-" in render_rel_key("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu")
+    assert "-o1p2-macos-26-" in render_rel_key("macos-26", "aarch64-apple-darwin")
     def render_warm_name(os_name, tgt, rust_key=rk, deps_hash=dh):
         return (
             wsrv["name"]

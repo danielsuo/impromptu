@@ -211,7 +211,8 @@ jobs:
 
           missing = []
           for cand in candidates:
-            key = f"v1-release-3p-o1p2-{cand['os']}-{cand['target']}-{rust_key}-{deps_hash}"
+            lld_suffix = "-lld" if cand["target"].endswith("-unknown-linux-gnu") else ""
+            key = f"v1-release-3p-o1p2{lld_suffix}-{cand['os']}-{cand['target']}-{rust_key}-{deps_hash}"
             if key in existing_keys:
               print(f"Already warm on refs/heads/main: {key}")
             else:
@@ -311,17 +312,25 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: v1-release-3p-o1p2-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+          key: v1-release-3p-o1p2${{ runner.os == 'Linux' && '-lld' || '' }}-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
           lookup-only: true
 
       - name: Ensure native C/CMake build tools (Linux)
         if: runner.os == 'Linux' && steps.cargo-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          PKGS=()
           if ! command -v cc >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential cmake pkg-config
+            PKGS+=(build-essential cmake pkg-config)
           fi
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            PKGS+=(lld)
+          fi
+          if [[ "${#PKGS[@]}" -gt 0 ]]; then
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"
+          fi
+          ld.lld --version
 
       - name: Stub workspace crate entrypoints to compile only 3P dependencies
         id: stub
@@ -354,9 +363,9 @@ jobs:
           print(f"Stubbed {len(stubs)} workspace target entrypoints.")
           PY
 
-      # Must stay byte-for-byte identical (env + run) to release.yml's
-      # build-server build step so Cargo fingerprints and feature unification
-      # match 100% (enforced by verifiers/test_install.sh).
+      # Cargo env, MACOSX_DEPLOYMENT_TARGET, and CARGO_CMD must stay in exact
+      # parity with release.yml's build-server build step so Cargo fingerprints
+      # and feature unification match 100% (enforced by verifiers/test_install.sh).
       - name: Build standalone imp server binary
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         env:
@@ -368,6 +377,9 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '256'
+          CARGO_INCREMENTAL: '0'
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
         run: |
           set -euo pipefail
           if [[ "${TARGET}" == *-apple-darwin ]]; then
@@ -376,9 +388,12 @@ jobs:
           # `imp` embeds ui/dist/ (impromptu_ui_assets), manifest.webmanifest,
           # built-in plugin manifests/UI packs, bundled SQLite (impromptu_store/sqlite),
           # rustls TLS, and all first-party OSS plugins in-process.
-          cargo build --release --locked --target "${TARGET}" \
-            --config 'profile.release.package."*".opt-level=2' \
+          CARGO_CMD=(
+            cargo build --release --locked --target "${TARGET}"
+            --config 'profile.release.package."*".opt-level=2'
             -p impromptu --features ui --bin imp
+          )
+          "${CARGO_CMD[@]}"
 
       - name: Prune workspace crates before saving 3P Cargo cache
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -469,4 +484,4 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *cargo_cache_paths
-          key: v1-release-3p-o1p2-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+          key: v1-release-3p-o1p2${{ runner.os == 'Linux' && '-lld' || '' }}-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
