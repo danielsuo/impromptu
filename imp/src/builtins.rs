@@ -1036,6 +1036,7 @@ pub(crate) fn open_sqlite_http_store_blocking(
         .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e.message))?;
     let store = crate::store_server::wrap_opened_http_store(opened, &server_auth, read_only)?;
     if let Some((wake_router, attention_cap)) = wake_hooks {
+        impromptu_swarm::ensure_read_marker_table(&store)?;
         store.install_hook_plugin(&wake_router)?;
         store.install_hook_plugin(&attention_cap)?;
         if let Some(hooks) = store.hooks() {
@@ -1090,7 +1091,12 @@ pub(crate) fn open_sqlite_http_store_blocking(
     };
     let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, _open_cfg| {
         configure_pure_split_sqlite_http_store(store, apply_mu)?;
+        if !read_only {
+            let seed_store = store.clone().with_caller(impromptu_store_sqlite::store_caller());
+            crate::store_seed::migrate_legacy_seeded_table_rules(&seed_store)?;
+        }
         if let Some((ref wake_router, ref attention_cap)) = wake_hooks {
+            impromptu_swarm::ensure_read_marker_table(store)?;
             store.install_hook_plugin(wake_router)?;
             store.install_hook_plugin(attention_cap)?;
             if let Some(hooks) = store.hooks() {
@@ -4487,6 +4493,57 @@ fn build_standing_lead_config(
     cfg.agents.retain(|aid, prof| {
         prof.runtime == runtime_id || (aid == "lead" && prof.runtime == provider)
     });
+    // Default standing `lead` to `two_way = allow` so loopback MCP coordination tools
+    // (`store_reply`, `set_waiting_on`, `task_create`, `task_update`) never deadlock on a
+    // 5-minute Inbox approval while replying, while keeping `one_way` and native shell/file-edit
+    // tools gated on `ask`. Explicit `[agents.lead.tool_policy]` overrides always win.
+    let default_lead_tool_policy = || impromptu_agents::wire::AgentToolPolicy {
+        read_only: impromptu_agents::wire::PolicyAction::Allow,
+        two_way: impromptu_agents::wire::PolicyAction::Allow,
+        one_way: impromptu_agents::wire::PolicyAction::Ask,
+        always_ask_tools: [
+            "Bash",
+            "Edit",
+            "MultiEdit",
+            "Write",
+            "NotebookEdit",
+            "CronDelete",
+            "command_execution",
+            "file_change",
+            "permissions",
+            "bash",
+            "shell",
+            "run_command",
+            "run_shell_command",
+            "execute_command",
+            "edit",
+            "edit_file",
+            "multiedit",
+            "multi_edit",
+            "write",
+            "write_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "sed_file",
+            "client_create_file",
+            "client_edit_file",
+            "notebook_edit",
+            "notebookedit",
+            "memory_write",
+            "apply_patch",
+            "patch_file",
+            "create_file",
+            "ask_permission",
+            "ask_custom_permission",
+            "ask_fg_permission",
+            "acp_tool",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        ..Default::default()
+    };
     let lead_agent_id = if let Some(prof) = cfg.agents.get_mut("lead") {
         prof.runtime = runtime_id.to_string();
         prof.enabled = true;
@@ -4495,6 +4552,9 @@ fn build_standing_lead_config(
         }
         if prof.mcp_capabilities.is_none() {
             prof.mcp_capabilities = Some(allowed_caps);
+        }
+        if prof.tool_policy.is_none() {
+            prof.tool_policy = Some(default_lead_tool_policy());
         }
         "lead".to_string()
     } else {
@@ -4508,6 +4568,7 @@ fn build_standing_lead_config(
                 model: normalized_model.clone(),
                 mcp_capabilities: Some(allowed_caps),
                 isolation: Some(impromptu_agents::wire::SessionIsolation::Shared),
+                tool_policy: Some(default_lead_tool_policy()),
                 ..Default::default()
             },
         );
@@ -4942,6 +5003,102 @@ mod standing_lead_config_tests {
             .mcp_capabilities
             .as_ref()
             .is_some_and(|c| c.iter().any(|k| k == "store") && c.iter().any(|k| k == "tasks")));
+    }
+
+    #[test]
+    fn standing_lead_defaults_two_way_allow_for_mcp_replies_and_preserves_explicit_policy() {
+        use impromptu_agents::wire::{
+            DoorClass, InteractionPayload, InteractionRequest, InteractionVerdict, PolicyAction,
+        };
+        use impromptu_agents::{InboxBroker, PolicyEvaluation};
+
+        let (cfg, _) = build_standing_lead_config("claude", "claude", None, None, None).unwrap();
+        let policy = cfg
+            .agents
+            .get("lead-claude")
+            .and_then(|p| p.tool_policy.as_ref())
+            .expect("synthesized standing lead must set tool_policy");
+        assert_eq!(policy.read_only, PolicyAction::Allow);
+        assert_eq!(policy.two_way, PolicyAction::Allow);
+        assert_eq!(policy.one_way, PolicyAction::Ask);
+
+        let broker = InboxBroker::new(
+            std::sync::Arc::new(impromptu_store::in_memory_store()),
+            impromptu_store::Caller::agent("lead").unwrap(),
+            300_000,
+        );
+        let mk_req = |tool: &str, door: DoorClass| InteractionRequest {
+            interaction_id: format!("ix-{tool}"),
+            title: format!("Allow {tool}?"),
+            timeout_ms: None,
+            payload: InteractionPayload::Permission {
+                tool_name: tool.to_string(),
+                door,
+                scope: Some("mcp:swarm".to_string()),
+                input_preview: json!({}),
+                reason: None,
+            },
+        };
+        for (tool, door) in [
+            ("store_conversation", DoorClass::Read),
+            ("store_reply", DoorClass::TwoWay),
+            ("set_waiting_on", DoorClass::TwoWay),
+            ("task_create", DoorClass::TwoWay),
+            ("task_update", DoorClass::TwoWay),
+        ] {
+            match broker.evaluate_policy("sid-1", policy, &mk_req(tool, door)) {
+                PolicyEvaluation::Immediate(dec) => {
+                    assert_eq!(dec.verdict, InteractionVerdict::AllowOnce, "tool={tool}");
+                }
+                PolicyEvaluation::RequiresInbox => {
+                    panic!("standing lead MCP tool '{tool}' must not block on Inbox");
+                }
+            }
+        }
+        for (tool, door) in [
+            ("cron_trigger_delete", DoorClass::OneWay),
+            ("Bash", DoorClass::TwoWay),
+            ("Edit", DoorClass::TwoWay),
+            ("command_execution", DoorClass::TwoWay),
+            ("file_change", DoorClass::TwoWay),
+            ("permissions", DoorClass::TwoWay),
+            ("edit_file", DoorClass::TwoWay),
+            ("acp_tool", DoorClass::TwoWay),
+        ] {
+            assert!(
+                matches!(
+                    broker.evaluate_policy("sid-1", policy, &mk_req(tool, door)),
+                    PolicyEvaluation::RequiresInbox
+                ),
+                "tool '{tool}' must remain gated on Inbox"
+            );
+        }
+
+        // Explicit [agents.lead] without tool_policy also gets the default; explicit tool_policy wins.
+        let root_no_pol = json!({ "agents": { "lead": { "runtime": "claude" } } });
+        let (cfg_no_pol, _) =
+            build_standing_lead_config("claude", "claude", root_no_pol.as_object(), None, None)
+                .unwrap();
+        assert_eq!(
+            cfg_no_pol.agents["lead"].tool_policy.as_ref().unwrap().two_way,
+            PolicyAction::Allow
+        );
+
+        let root_explicit = json!({
+            "agents": {
+                "lead": {
+                    "runtime": "claude",
+                    "tool_policy": { "read_only": "allow", "two_way": "ask", "one_way": "deny" }
+                }
+            }
+        });
+        let (cfg_exp, _) =
+            build_standing_lead_config("claude", "claude", root_explicit.as_object(), None, None)
+                .unwrap();
+        let exp = cfg_exp.agents["lead"].tool_policy.as_ref().unwrap();
+        assert_eq!(exp.two_way, PolicyAction::Ask);
+        assert_eq!(exp.one_way, PolicyAction::Deny);
+        assert!(exp.always_ask_tools.is_empty());
     }
 }
 

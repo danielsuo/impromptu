@@ -26,8 +26,9 @@ use impromptu_store::policy::{
     POLICY_TABLE_RULES, POLICY_TAG_RULES,
 };
 use impromptu_store::{
-    is_human_principal, normalize_tag, validate_id, Caller, CommitOp, EdgeKind, EdgeSchema,
-    FieldType, NodeKind, Precondition, Store, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
+    is_human_principal, normalize_tag, validate_id, Caller, CommitError, CommitOp, EdgeKind,
+    EdgeSchema, FieldType, NodeKind, Precondition, Store, StoreBackend, StoreBackendExt,
+    DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
 };
 use impromptu_swarm::waiting::{ATTENTION_TAG_PREFIX, EDGE_KIND_AWAITS, WAITING_TAG_PREFIX};
 use impromptu_swarm::{EDGE_KIND_CLAIMS, EDGE_KIND_DERIVED_FROM, EDGE_KIND_FORKED_FROM};
@@ -702,53 +703,8 @@ pub fn build_oss_policy_bundle() -> PolicyDocBundle {
     };
 
     let mut tables = BTreeMap::new();
-    tables.insert(
-        "watcher_cursors".to_string(),
-        TablePolicyRule {
-            pk_format: Some(TablePkFormat::CompositeDelimited {
-                delimiter: ":".to_string(),
-                parts: vec![
-                    TablePkPart { col: "agent".to_string(), kind: PkPartKind::Caller },
-                    TablePkPart { col: "channel".to_string(), kind: PkPartKind::NonEmpty },
-                ],
-            }),
-            caller_col: Some("agent".to_string()),
-            acl_scope_col: Some(AclScopeColRule {
-                col: "channel".to_string(),
-                strip_prefix: Some("channel:".to_string()),
-                require_read: true,
-                require_write: false,
-            }),
-            non_negative_cols: svec(&["last_seq"]),
-            monotonic_max_cols: svec(&["last_seq"]),
-            stamp_now_cols: svec(&["updated_at_ms"]),
-            ..Default::default()
-        },
-    );
-    tables.insert(
-        "ui_read_markers".to_string(),
-        TablePolicyRule {
-            pk_format: Some(TablePkFormat::SelfLengthPrefixed {
-                prefix: "rm:".to_string(),
-                principal_col: Some("principal".to_string()),
-                scope_col: Some("scope".to_string()),
-                id_col: Some("target_id".to_string()),
-                max_scope_bytes: Some(256),
-            }),
-            caller_col: Some("principal".to_string()),
-            target_node_checks: vec![TableTargetNodeCheck {
-                col: "target_id".to_string(),
-                must_exist: true,
-                check_scope_acl_read: true,
-                check_scope_acl_write: false,
-                required_tags: Vec::new(),
-            }],
-            non_negative_cols: svec(&["last_seq"]),
-            monotonic_max_cols: svec(&["last_seq"]),
-            stamp_now_cols: svec(&["updated_at_ms"]),
-            ..Default::default()
-        },
-    );
+    tables.insert("watcher_cursors".to_string(), watcher_cursors_table_rule());
+    tables.insert("ui_read_markers".to_string(), ui_read_markers_table_rule());
     tables.insert(
         "message_reactions".to_string(),
         TablePolicyRule {
@@ -1775,4 +1731,154 @@ pub fn seed_policy_docs_into_store(
         unchanged,
         items,
     })
+}
+
+fn watcher_cursors_table_rule() -> TablePolicyRule {
+    TablePolicyRule {
+        pk_format: Some(TablePkFormat::CallerSelf),
+        caller_col: Some("id".to_string()),
+        allowed_columns: Some(sset(&["id", "last_seq", "updated_at"])),
+        require_silent: Some(true),
+        non_negative_cols: svec(&["last_seq"]),
+        monotonic_max_cols: svec(&["last_seq"]),
+        stamp_now_cols: svec(&["updated_at"]),
+        ..Default::default()
+    }
+}
+
+fn ui_read_markers_table_rule() -> TablePolicyRule {
+    TablePolicyRule {
+        pk_format: Some(TablePkFormat::SelfLengthPrefixed {
+            prefix: "rm:".to_string(),
+            principal_col: Some("principal".to_string()),
+            scope_col: Some("scope_key".to_string()),
+            id_col: Some("id".to_string()),
+            max_scope_bytes: Some(impromptu_swarm::MAX_READ_MARKER_SCOPE_KEY_BYTES),
+        }),
+        caller_col: Some("principal".to_string()),
+        allowed_ops: Some(vec![TableOpKind::Put]),
+        allowed_columns: Some(sset(&["id", "principal", "scope_key", "last_read_seq"])),
+        require_silent: Some(true),
+        non_negative_cols: svec(&["last_read_seq"]),
+        monotonic_max_cols: svec(&["last_read_seq"]),
+        ..Default::default()
+    }
+}
+
+fn legacy_watcher_cursors_table_rule() -> TablePolicyRule {
+    TablePolicyRule {
+        pk_format: Some(TablePkFormat::CompositeDelimited {
+            delimiter: ":".to_string(),
+            parts: vec![
+                TablePkPart { col: "agent".to_string(), kind: PkPartKind::Caller },
+                TablePkPart { col: "channel".to_string(), kind: PkPartKind::NonEmpty },
+            ],
+        }),
+        caller_col: Some("agent".to_string()),
+        acl_scope_col: Some(AclScopeColRule {
+            col: "channel".to_string(),
+            strip_prefix: Some("channel:".to_string()),
+            require_read: true,
+            require_write: false,
+        }),
+        non_negative_cols: svec(&["last_seq"]),
+        monotonic_max_cols: svec(&["last_seq"]),
+        stamp_now_cols: svec(&["updated_at_ms"]),
+        ..Default::default()
+    }
+}
+
+fn legacy_ui_read_markers_table_rule() -> TablePolicyRule {
+    TablePolicyRule {
+        pk_format: Some(TablePkFormat::SelfLengthPrefixed {
+            prefix: "rm:".to_string(),
+            principal_col: Some("principal".to_string()),
+            scope_col: Some("scope".to_string()),
+            id_col: Some("target_id".to_string()),
+            max_scope_bytes: Some(256),
+        }),
+        caller_col: Some("principal".to_string()),
+        target_node_checks: vec![TableTargetNodeCheck {
+            col: "target_id".to_string(),
+            must_exist: true,
+            check_scope_acl_read: true,
+            check_scope_acl_write: false,
+            required_tags: Vec::new(),
+        }],
+        non_negative_cols: svec(&["last_seq"]),
+        monotonic_max_cols: svec(&["last_seq"]),
+        stamp_now_cols: svec(&["updated_at_ms"]),
+        ..Default::default()
+    }
+}
+
+/// Rewrites exact legacy-seeded `ui_read_markers` and `watcher_cursors` entries in a
+/// `policy:table_rules` body (which injected a nonexistent `updated_at_ms` column) to match their
+/// canonical ORM schemas, preserving all other and customized table rules.
+pub fn migrate_legacy_table_rules_body(body: &Value) -> Option<Value> {
+    let tables = body.get("tables")?.as_object()?;
+    let mut updated_tables = None;
+    let replacements = [
+        ("ui_read_markers", legacy_ui_read_markers_table_rule(), ui_read_markers_table_rule()),
+        ("watcher_cursors", legacy_watcher_cursors_table_rule(), watcher_cursors_table_rule()),
+    ];
+    for (name, legacy, canonical) in replacements {
+        let Some(raw) = tables.get(name) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_value::<TablePolicyRule>(raw.clone()) else {
+            continue;
+        };
+        if parsed != legacy {
+            continue;
+        }
+        let Ok(next_val) = serde_json::to_value(&canonical) else {
+            continue;
+        };
+        updated_tables
+            .get_or_insert_with(|| tables.clone())
+            .insert(name.to_string(), next_val);
+    }
+    let next_tables = updated_tables?;
+    let mut next_body = body.clone();
+    next_body.as_object_mut()?.insert("tables".to_string(), Value::Object(next_tables));
+    Some(next_body)
+}
+
+/// Idempotently upgrades an existing `policy:table_rules` node in place when it still carries the
+/// exact legacy-seeded `ui_read_markers` or `watcher_cursors` rules (zero writes on unseeded,
+/// already-migrated, or customized stores).
+pub fn migrate_legacy_seeded_table_rules(store: &dyn StoreBackend) -> Result<bool, String> {
+    let caller = Caller::store();
+    for _ in 0..4 {
+        let Some(node) = store
+            .node_get(POLICY_TABLE_RULES)
+            .map_err(|e| format!("node_get('{POLICY_TABLE_RULES}') failed: {e}"))?
+            .filter(|n| !n.deleted)
+        else {
+            return Ok(false);
+        };
+        let Some(updated) = migrate_legacy_table_rules_body(&node.body) else {
+            return Ok(false);
+        };
+        CompiledPolicyBundle::compile_policy_node(POLICY_TABLE_RULES, &updated)?;
+        match store.commit_as(
+            &caller,
+            &[Precondition::NodeVersion {
+                id: POLICY_TABLE_RULES.to_string(),
+                expected: node.version,
+            }],
+            &[CommitOp::PutNode {
+                id: Some(POLICY_TABLE_RULES.to_string()),
+                tags: node.tags,
+                owner: OMITTED_ACTOR.to_string(),
+                body: updated,
+            }],
+        ) {
+            Ok(_) => return Ok(true),
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(format!("legacy {POLICY_TABLE_RULES} migration failed: {e}")),
+        }
+    }
+    Err(format!("CAS contention migrating legacy {POLICY_TABLE_RULES}"))
 }

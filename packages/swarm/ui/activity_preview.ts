@@ -1328,11 +1328,13 @@ export function applyEntryQueue(
   }
   const pill = (slot.querySelector<HTMLElement>('[data-part="agent-queue-pill"]') ?? slot.firstElementChild) as HTMLElement;
   const lbl = (pill.firstElementChild as HTMLElement | null) ?? pill;
-  const tone = fmt.offline ? 'warn' : 'info';
+  const b = fmt.blockedKind;
+  const tone = b === 'error' ? 'danger' : b || fmt.offline ? 'warn' : 'info';
   c = setAttr(pill, 'tone', tone) || c;
   c = setData(pill, 'tone', tone) || c;
   c = setData(pill, 'ahead', String(fmt.ahead)) || c;
   c = setData(pill, 'offline', fmt.offline ? 'true' : '') || c;
+  c = setData(pill, 'blocked', b ?? '') || c;
   c = setAttr(pill, 'title', fmt.label) || c;
   c = setAttr(pill, 'aria-label', fmt.label) || c;
   c = setText(lbl, fmt.text) || c;

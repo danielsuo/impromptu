@@ -1415,8 +1415,15 @@ printf '%s\n' "${{ANTHROPIC_API_KEY:-unset}}" >> "$LOG_DIR/keys"
 printf '{{"type":"system","subtype":"init","session_id":"stub-lead-sid","model":"sonnet"}}\n'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$LOG_DIR/stdin"
-  printf '{{"type":"assistant","requestId":"req_stub","message":{{"id":"msg_stub","model":"sonnet","content":[{{"type":"text","text":"ack from stub claude lead"}}]}}}}\n'
-  printf '{{"type":"result","subtype":"success","is_error":false,"result":"ack from stub claude lead","usage":{{"input_tokens":10,"output_tokens":5}}}}\n'
+  case "$line" in
+    *TRIGGER_PROVIDER_FAIL*)
+      printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"result":"stub provider auth failed"}}\n'
+      ;;
+    *)
+      printf '{{"type":"assistant","requestId":"req_stub","message":{{"id":"msg_stub","model":"sonnet","content":[{{"type":"text","text":"ack from stub claude lead"}}]}}}}\n'
+      printf '{{"type":"result","subtype":"success","is_error":false,"result":"ack from stub claude lead","usage":{{"input_tokens":10,"output_tokens":5}}}}\n'
+      ;;
+  esac
 done
 "#,
         log_dir = log_dir.display()
@@ -2316,4 +2323,243 @@ async fn imp_up_default_lan_bind_and_pairing_never_leaks_store_port() {
     assert!(!up_bad.status.success(), "0.0.0.0 with device_auth=false must fail closed");
     let bad_err = String::from_utf8_lossy(&up_bad.stderr);
     assert!(bad_err.contains("device_auth"), "expected device_auth error, got: {bad_err}");
+}
+
+#[tokio::test]
+async fn imp_up_main_chat_read_markers_reply_and_failure_surfacing_e2e() {
+    use impromptu::supervise::LeadAgentState;
+    use impromptu_store::{CommitOp, SqlVal};
+    use std::collections::BTreeMap;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("xdg_config");
+    let state_home = tmp.path().join("xdg_state");
+    let data_home = tmp.path().join("xdg_data");
+    let data_dir = state_home.join("impromptu");
+    let stub_logs = tmp.path().join("claude_logs");
+    for d in [&home, &cfg_home, &state_home, &data_home] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let stub_bin = write_stub_claude_cli(tmp.path(), &stub_logs);
+    let cfg_path = cfg_home.join("impromptu/config.toml");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cfg_path,
+        format!("[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\n", stub_bin.display()),
+    )
+    .unwrap();
+
+    let imp_bin = common::find_imp_binary();
+    let client = http_client();
+    let up = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["up", "--detach", "--data-dir", data_dir.to_str().unwrap(), "--port", "0", "--json"])
+        .output()
+        .unwrap();
+    assert!(up.status.success(), "imp up failed: {}", String::from_utf8_lossy(&up.stderr));
+    let ready: Value = serde_json::from_slice(&up.stdout).unwrap();
+    let ui_url = ready["ui_url"].as_str().unwrap().to_string();
+    let sock = PathBuf::from(ready["supervise_sock"].as_str().unwrap());
+    let store_path = PathBuf::from(ready["store_path"].as_str().unwrap());
+    assert_eq!(ready["lead"]["state"], "ready", "ready={ready}");
+
+    let commit_url = format!("{ui_url}/stores/primary/api/v1/commit");
+
+    // 1. Exact UI `ui_read_markers` TablePut succeeds on a fresh AgentRuntime-only `imp up`
+    //    (zero `unknown column 'updated_at_ms'`, zero unregistered-table error) and clamps monotonically.
+    let principal = "human:owner";
+    let scope_key = "thread:msg-01a2c810-b312-7eff-93e4-997f2706ff77";
+    let pk = format!("rm:{}:{principal}:{scope_key}", principal.len());
+    for (idx, seq) in [12_i64, 4_i64].into_iter().enumerate() {
+        let op = CommitOp::TablePut {
+            table: "ui_read_markers".into(),
+            pk: SqlVal::Text(pk.clone()),
+            values: BTreeMap::from([
+                ("id".into(), SqlVal::Text(pk.clone())),
+                ("principal".into(), SqlVal::Text(principal.into())),
+                ("scope_key".into(), SqlVal::Text(scope_key.into())),
+                ("last_read_seq".into(), SqlVal::Int(seq)),
+            ]),
+            actor: principal.into(),
+            silent: true,
+        };
+        let resp = client
+            .post(&commit_url)
+            .header("origin", &ui_url)
+            .header("sec-fetch-site", "same-origin")
+            .json(&serde_json::json!({
+                "client_op_id": format!("ui-rm-e2e-{idx}"),
+                "preconditions": [],
+                "ops": [op],
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "ui_read_markers seq={seq} failed: {body}");
+    }
+    {
+        use impromptu_store::{StoreRead, StoreReadResult};
+        let ro = impromptu::supervise::open_sqlite_store_at(&store_path, true).await.unwrap();
+        let pk_q = pk.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            ro.read(StoreRead::TableGet { table: "ui_read_markers".into(), pk: SqlVal::Text(pk_q) })
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        match res {
+            StoreReadResult::TableRow(Some(row)) => {
+                assert_eq!(row.columns.get("last_read_seq"), Some(&SqlVal::Int(12)), "row={row:?}");
+            }
+            other => panic!("expected ui_read_markers row, got {other:?}"),
+        }
+    }
+
+    // 2. Post an unmentioned human message in `#main` matching the exact UI `swarm_direct.ts`
+    //    payload (no `@lead` mention, no `channel:main` tag) and verify `@lead` replies in-thread.
+    let post_main = |id: &str, text: &str| {
+        let op_id = format!("ui-post-{id}");
+        let op = CommitOp::PutNode {
+            id: Some(id.into()),
+            tags: vec!["message".into()],
+            owner: principal.into(),
+            body: serde_json::json!({
+                "text": text,
+                "body": text,
+                "author": principal,
+                "channel": "main",
+                "created_at": 1_798_652_700_000_i64,
+            }),
+        };
+        let client = client.clone();
+        let commit_url = commit_url.clone();
+        let ui_url = ui_url.clone();
+        async move {
+            let resp = client
+                .post(&commit_url)
+                .header("origin", &ui_url)
+                .header("sec-fetch-site", "same-origin")
+                .json(&serde_json::json!({
+                    "client_op_id": op_id,
+                    "preconditions": [],
+                    "ops": [op],
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "post failed: {body}");
+        }
+    };
+    let read_lead = || {
+        let store_path = store_path.clone();
+        async move {
+            let store = impromptu::supervise::open_sqlite_store_at(&store_path, true).await.unwrap();
+            tokio::task::spawn_blocking(move || store.node_get("agent:lead").unwrap().unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let read_replies = |root_id: String| {
+        let store_path = store_path.clone();
+        async move {
+            let store = impromptu::supervise::open_sqlite_store_at(&store_path, true).await.unwrap();
+            tokio::task::spawn_blocking(move || {
+                let dst = format!("node:{root_id}");
+                store
+                    .edge_list_kind(None, Some(&dst), Some("replies_to"))
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|e| store.node_get(&e.src).unwrap())
+                    .filter(|n| !n.deleted)
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    let hello_id = "msg-main-hello-e2e";
+    post_main(hello_id, "Hello! Testing, testing").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let lead = read_lead().await;
+        let consumed = lead.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0);
+        if consumed > 0
+            && lead.body["meta"]["last_turn_status"] == "completed"
+            && !read_replies(hello_id.into()).await.is_empty()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for #main reply; lead={lead:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let hello_replies = read_replies(hello_id.into()).await;
+    assert_eq!(hello_replies.len(), 1, "expected 1 #main reply, got {hello_replies:?}");
+    assert_eq!(hello_replies[0].owner, "agent:lead");
+    assert_eq!(hello_replies[0].body["body"], "ack from stub claude lead");
+
+    // 3. Provider failure on an unmentioned `#main` message surfaces `meta.last_turn_error` AND
+    //    an inline `replies_to` error reply instead of stalling silently.
+    let fail_id = "msg-main-fail-e2e";
+    post_main(fail_id, "TRIGGER_PROVIDER_FAIL").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let lead = read_lead().await;
+        let status = lead.body["meta"]["last_turn_status"].as_str().unwrap_or("");
+        let err = lead.body["meta"]["last_turn_error"].as_str().unwrap_or("");
+        if status == "failed"
+            && err.contains("stub provider auth failed")
+            && !read_replies(fail_id.into()).await.is_empty()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for failed turn state; lead={lead:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let fail_replies = read_replies(fail_id.into()).await;
+    assert_eq!(fail_replies.len(), 1, "expected 1 inline error reply, got {fail_replies:?}");
+    assert_eq!(fail_replies[0].body["error"], true);
+    let fail_text = fail_replies[0].body["body"].as_str().unwrap_or("");
+    assert!(
+        fail_text.contains("could not respond") && fail_text.contains("stub provider auth failed"),
+        "unexpected error reply: {fail_text}"
+    );
+
+    // 4. Disabling the only provider publishes `supervisor_state = "waiting_for_provider"` +
+    //    `offline` on `agent:lead`; re-enabling clears both supervisor fields.
+    fs::write(
+        &cfg_path,
+        format!("[plugins.claude]\nenabled = false\nbinary_path = \"{}\"\n", stub_bin.display()),
+    )
+    .unwrap();
+    wait_for_lead_state(&sock, LeadAgentState::WaitingForProvider, Duration::from_secs(20)).await;
+    let waiting_lead = read_lead().await;
+    assert_eq!(waiting_lead.body["meta"]["supervisor_state"], "waiting_for_provider");
+    assert!(
+        waiting_lead.body["meta"]["supervisor_reason"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "missing supervisor_reason: {waiting_lead:?}"
+    );
+    assert!(waiting_lead.has_tag("offline"), "expected offline tag: {waiting_lead:?}");
+
+    fs::write(
+        &cfg_path,
+        format!("[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\n", stub_bin.display()),
+    )
+    .unwrap();
+    wait_for_lead_state(&sock, LeadAgentState::Ready, Duration::from_secs(20)).await;
+    let ready_lead = read_lead().await;
+    assert!(ready_lead.body["meta"].get("supervisor_state").is_none(), "lead={ready_lead:?}");
+    assert!(ready_lead.body["meta"].get("supervisor_reason").is_none(), "lead={ready_lead:?}");
+
+    let down = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["down", "--data-dir", data_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(down.status.success(), "{}", String::from_utf8_lossy(&down.stderr));
 }

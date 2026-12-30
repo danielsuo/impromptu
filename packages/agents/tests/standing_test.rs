@@ -56,6 +56,7 @@ struct FakeStandingRuntime {
     hold_gate: Arc<Notify>,
     interaction_waiters: Mutex<BTreeMap<String, oneshot::Sender<InteractionDecision>>>,
     fail_next_quota: Mutex<bool>,
+    fail_turns: Mutex<VecDeque<String>>,
 }
 
 impl FakeStandingRuntime {
@@ -101,6 +102,7 @@ impl FakeStandingRuntime {
             hold_gate: Arc::new(Notify::new()),
             interaction_waiters: Mutex::new(BTreeMap::new()),
             fail_next_quota: Mutex::new(false),
+            fail_turns: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -112,6 +114,9 @@ impl FakeStandingRuntime {
     }
     fn push_open_error(&self, err: impl Into<String>) {
         self.open_errors.lock().unwrap().push_back(err.into());
+    }
+    fn push_turn_error(&self, err: impl Into<String>) {
+        self.fail_turns.lock().unwrap().push_back(err.into());
     }
 }
 
@@ -191,6 +196,25 @@ impl AgentRuntime for FakeStandingRuntime {
                                 TurnFailureCode::QuotaBlocked,
                                 "rate limit reached",
                             )),
+                            usage: None,
+                            checkpoint: None,
+                        },
+                    )
+                    .await;
+            });
+            return Ok(());
+        }
+        if let Some(err_msg) = self.fail_turns.lock().unwrap().pop_front() {
+            tokio::spawn(async move {
+                let _ = sink
+                    .emit(
+                        Some(&tid),
+                        AgentEvent::TurnCompleted {
+                            turn_id: tid.clone(),
+                            status: TurnCompletionStatus::Failed,
+                            message: None,
+                            stop_reason: Some("error".into()),
+                            error: Some(TurnFailure::new(TurnFailureCode::RuntimeError, err_msg)),
                             usage: None,
                             checkpoint: None,
                         },
@@ -883,4 +907,285 @@ restart = {{ policy = "on_failure", min_backoff_ms = 40, max_backoff_ms = 160 }}
     }).await;
     assert_eq!(rt3.opens()[0].open_mode, SessionOpenMode::Create);
     sup3.shutdown().await;
+}
+
+#[tokio::test]
+async fn standing_lead_posts_fallback_reply_dedups_store_reply_and_surfaces_errors_once() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let store = make_store();
+    let human = Caller::human("owner").unwrap();
+    let worker = Caller::agent("worker1").unwrap();
+    let router = Caller::agent("wake-router").unwrap();
+
+    for (id, caller, body) in [
+        ("msg-h1", &human, "Hello! Testing, testing"),
+        ("msg-h2", &human, "Explicit reply please"),
+        ("msg-h3", &human, "Retry me"),
+        ("msg-a1", &worker, "Internal agent ping"),
+    ] {
+        store
+            .commit_as(
+                caller,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["message".into()],
+                    owner: caller.principal.clone(),
+                    body: json!({ "body": body, "channel": "main", "created_at": 1000 }),
+                }],
+            )
+            .unwrap();
+    }
+
+    let toml_cfg = format!(
+        r#"
+[plugins.agents]
+file_checkpoints_enabled = false
+
+[agents.lead-profile]
+runtime = "alpha"
+display_name = "Alpha Lead"
+mcp_capabilities = ["store", "swarm", "tasks"]
+
+[agents.lead-profile.tool_policy]
+two_way = "allow"
+
+[deploy.alpha-lead]
+type = "lead-profile"
+principal = "peer-lead"
+handles = ["role:lead"]
+cwd = "{}"
+lifecycle = "standing"
+restart = {{ policy = "on_failure", min_backoff_ms = 60, max_backoff_ms = 120 }}
+"#,
+        work.display()
+    );
+    let cfg = AgentsConfigSet::from_toml_str(&toml_cfg).unwrap();
+    let rt = FakeStandingRuntime::new("alpha", true);
+    let coord = make_coord(store.clone(), &tmp.path().join("rt"));
+    coord.register_runtime(rt.clone()).unwrap();
+    coord.apply_config(cfg.clone()).unwrap();
+    let sup = StandingSupervisor::new(coord, fast_sup_cfg(tmp.path()));
+    assert!(sup.reconcile(&cfg.deployments).await.is_empty());
+    wait_until("session opened", || !rt.opens().is_empty()).await;
+    let mcp = rt.opens()[0].mcp.clone().expect("MCP bridge attached");
+
+    let replies_to = |root_id: &str| {
+        let dst = format!("node:{root_id}");
+        store
+            .edge_list_kind(None, Some(&dst), Some("replies_to"))
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| store.node_get(&e.src).unwrap())
+            .filter(|n| !n.deleted)
+            .collect::<Vec<_>>()
+    };
+
+    // 1. Human wake without store_reply posts outcome.message as a fallback thread reply.
+    let w1 = emit_wake(
+        &store,
+        &router,
+        "agent:peer-lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-h1", "summary": "Hello! Testing, testing" }),
+    );
+    wait_until("w1 completed", || {
+        store
+            .node_get("agent:peer-lead")
+            .unwrap()
+            .is_some_and(|n| n.body["meta"]["consumed_wake_seq"] == json!(w1.seq))
+    })
+    .await;
+    let r1 = replies_to("msg-h1");
+    assert_eq!(r1.len(), 1, "expected 1 fallback reply, got {r1:?}");
+    assert_eq!(r1[0].owner, "agent:peer-lead");
+    assert_eq!(r1[0].body["body"], "ok");
+    assert_eq!(r1[0].body["channel"], "main");
+
+    // 2. Non-human wake never auto-posts outcome.message.
+    let wa = emit_wake(
+        &store,
+        &router,
+        "agent:peer-lead",
+        json!({ "actor": "agent:worker1", "reason": "mention", "node_id": "msg-a1", "summary": "ping" }),
+    );
+    wait_until("wa completed", || {
+        store
+            .node_get("agent:peer-lead")
+            .unwrap()
+            .is_some_and(|n| n.body["meta"]["consumed_wake_seq"] == json!(wa.seq))
+    })
+    .await;
+    assert!(replies_to("msg-a1").is_empty(), "non-human wake must not auto-post");
+
+    // 3. Human wake where the agent calls store_reply mid-turn does NOT double-post.
+    let w2 = emit_wake(
+        &store,
+        &router,
+        "agent:peer-lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-h2", "summary": "HOLD_TURN" }),
+    );
+    wait_until("w2 started", || rt.turns().len() == 3).await;
+    let client = Client::builder().no_proxy().build().unwrap();
+    let _ = mcp_call(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({ "body": "explicit reply", "thread_id": "msg-h2" }),
+    )
+    .await;
+    rt.hold_gate.notify_waiters();
+    wait_until("w2 completed", || {
+        store
+            .node_get("agent:peer-lead")
+            .unwrap()
+            .is_some_and(|n| n.body["meta"]["consumed_wake_seq"] == json!(w2.seq))
+    })
+    .await;
+    let r2 = replies_to("msg-h2");
+    assert_eq!(r2.len(), 1, "store_reply must suppress fallback reply: {r2:?}");
+    assert_eq!(r2[0].body["body"], "explicit reply");
+
+    // 4. Repeated failures on the same human wake set last_turn_status/last_turn_error, keep the
+    //    wake unconsumed, post strictly ONE error reply, then recover and clear error metadata.
+    rt.push_turn_error("provider boom 503");
+    rt.push_turn_error("provider boom 503");
+    let w3 = emit_wake(
+        &store,
+        &router,
+        "agent:peer-lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-h3", "summary": "Retry me" }),
+    );
+    wait_until("w3 first failure recorded with wake unconsumed", || {
+        store.node_get("agent:peer-lead").unwrap().is_some_and(|n| {
+            let consumed = n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0);
+            n.body["meta"]["last_turn_status"] == json!("failed")
+                && n.body["meta"]["last_turn_error"] == json!("provider boom 503")
+                && consumed < w3.seq
+        })
+    })
+    .await;
+
+    wait_until("w3 recovered after 2 retries", || {
+        store
+            .node_get("agent:peer-lead")
+            .unwrap()
+            .is_some_and(|n| n.body["meta"]["consumed_wake_seq"] == json!(w3.seq))
+    })
+    .await;
+    let r3 = replies_to("msg-h3");
+    let err_replies: Vec<_> = r3
+        .iter()
+        .filter(|n| n.body.get("error").and_then(Value::as_bool) == Some(true))
+        .collect();
+    let ok_replies: Vec<_> = r3
+        .iter()
+        .filter(|n| n.body.get("error").and_then(Value::as_bool) != Some(true))
+        .collect();
+    assert_eq!(err_replies.len(), 1, "expected strictly 1 deduplicated error reply: {r3:?}");
+    let err_text = err_replies[0].body["body"].as_str().unwrap_or("");
+    assert!(
+        err_text.contains("@peer-lead")
+            && err_text.contains("could not respond")
+            && err_text.contains("provider boom 503"),
+        "unexpected error reply: {err_text}"
+    );
+    assert_eq!(ok_replies.len(), 1, "expected 1 recovered reply: {r3:?}");
+    assert_eq!(ok_replies[0].body["body"], "ok");
+    let recovered = store.node_get("agent:peer-lead").unwrap().unwrap();
+    assert_eq!(recovered.body["meta"]["last_turn_status"], "completed");
+    assert!(recovered.body["meta"].get("last_turn_error").is_none());
+    assert!(recovered.body["meta"].get("standing_diagnostic").is_none());
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn standing_lead_times_out_stalled_turn_and_clears_thinking_state() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let store = make_store();
+    let human = Caller::human("owner").unwrap();
+    let router = Caller::agent("wake-router").unwrap();
+
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("msg-stall".into()),
+                tags: vec!["message".into()],
+                owner: human.principal.clone(),
+                body: json!({ "body": "HOLD_TURN", "channel": "main", "created_at": 1000 }),
+            }],
+        )
+        .unwrap();
+
+    let toml_cfg = format!(
+        r#"
+[plugins.agents]
+file_checkpoints_enabled = false
+
+[agents.lead-profile]
+runtime = "alpha"
+display_name = "Alpha Lead"
+mcp_capabilities = ["store", "swarm", "tasks"]
+
+[deploy.alpha-lead]
+type = "lead-profile"
+principal = "peer-lead"
+handles = ["role:lead"]
+cwd = "{}"
+lifecycle = "standing"
+restart = {{ policy = "on_failure", min_backoff_ms = 5000, max_backoff_ms = 5000 }}
+"#,
+        work.display()
+    );
+    let cfg = AgentsConfigSet::from_toml_str(&toml_cfg).unwrap();
+    let rt = FakeStandingRuntime::new("alpha", true);
+    let coord = make_coord(store.clone(), &tmp.path().join("rt"));
+    coord.register_runtime(rt.clone()).unwrap();
+    coord.apply_config(cfg.clone()).unwrap();
+    let sup = StandingSupervisor::new(coord, fast_sup_cfg(tmp.path()))
+        .with_turn_timeout(Some(Duration::from_millis(120)));
+    assert!(sup.reconcile(&cfg.deployments).await.is_empty());
+    wait_until("session opened", || !rt.opens().is_empty()).await;
+
+    let w = emit_wake(
+        &store,
+        &router,
+        "agent:peer-lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-stall", "summary": "HOLD_TURN" }),
+    );
+    wait_until("stalled turn timed out and surfaced error", || {
+        let actor_ok = store.node_get("agent:peer-lead").unwrap().is_some_and(|n| {
+            n.body["meta"].get("active_turn").and_then(Value::as_bool) != Some(true)
+                && n.body["meta"]["last_turn_status"] == json!("failed")
+                && n.body["meta"]["last_turn_error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("timed out"))
+        });
+        let has_reply = !store
+            .edge_list_kind(None, Some("node:msg-stall"), Some("replies_to"))
+            .unwrap()
+            .is_empty();
+        actor_ok && has_reply
+    })
+    .await;
+
+    let actor = store.node_get("agent:peer-lead").unwrap().unwrap();
+    assert!(actor.body["meta"].get("active_phase").is_none(), "actor={actor:?}");
+    let consumed = actor.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0);
+    assert!(consumed < w.seq, "timed-out wake must remain unconsumed");
+    let replies: Vec<_> = store
+        .edge_list_kind(None, Some("node:msg-stall"), Some("replies_to"))
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| store.node_get(&e.src).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 1, "replies={replies:?}");
+    assert_eq!(replies[0].body["error"], true);
+    assert!(replies[0].body["body"].as_str().unwrap_or("").contains("timed out"));
+    sup.shutdown().await;
 }

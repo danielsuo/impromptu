@@ -20267,6 +20267,106 @@ describe('Live Waiting on agent queue chip, uncapped active_nodes & feed wake se
     for (const id of fortyIds) {
       assert.deepEqual(pForty.byThread.get(id), { phase: 'working', agents: ['lead'] });
     }
+
+    // 6. task-7623: actionable blocked/error states replace stuck `@lead looking…` / `Waiting on agent · next`.
+    const freshWake = [mkWake('agent:lead', [{ node_id: 'm-1', source_seq: 10, at_ms: NOW - 1_000, human: true }])];
+    const longErr = `upstream provider rejected request: ${'x'.repeat(120)}`;
+    const pErrStr = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', { role: 'lead', meta: { last_turn_status: 'failed', last_turn_error: longErr } })],
+      wakeNodes: freshWake,
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.equal(pErrStr.byThread.size, 0, 'failed standing lead must not stay stuck on looking…');
+    assert.equal(pErrStr.waitingByThread.get('m-1')?.blockedKind, 'error');
+    const fmtErrStr = msgStatus.formatThreadWaiting(pErrStr.waitingByThread.get('m-1'))!;
+    assert.match(fmtErrStr.text, /^@lead error \u00b7 upstream provider rejected request: x+\u2026$/);
+    assert.ok(fmtErrStr.text.length <= '@lead error \u00b7 '.length + 96);
+    assert.equal(fmtErrStr.label, `@lead could not respond: ${longErr}`);
+
+    // Structured escalation.rs `last_turn_error` object: immediate when fresh/matching, deferred while stale & fresh.
+    const pErrObjFresh = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', {
+        role: 'lead',
+        meta: { last_turn_error: { error: '401 invalid api key', status: 'error', node_id: 'm-1', at: NOW - 500 } },
+      })],
+      wakeNodes: freshWake,
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.equal(msgStatus.formatThreadWaiting(pErrObjFresh.waitingByThread.get('m-1'))?.text, '@lead error \u00b7 401 invalid api key');
+
+    const staleErrActor = mkActor('lead', {
+      role: 'lead',
+      meta: { last_turn_error: { error: 'old boom', status: 'error', node_id: 'm-9', at: NOW - 5_000 } },
+    });
+    const pErrStaleFresh = msgStatus.projectThreadActivity({
+      actors: [staleErrActor], wakeNodes: freshWake, messagesById: msgs, nowMs: NOW,
+    });
+    assert.deepEqual(pErrStaleFresh.byThread.get('m-1'), { phase: 'looking', agents: ['lead'] });
+    const pErrStaleExpired = msgStatus.projectThreadActivity({
+      actors: [staleErrActor], wakeNodes: freshWake, messagesById: msgs, nowMs: NOW, pendingWakeTtlMs: 0,
+    });
+    assert.equal(msgStatus.formatThreadWaiting(pErrStaleExpired.waitingByThread.get('m-1'))?.text, '@lead error \u00b7 old boom');
+
+    // Missing model error string & supervisor_state=waiting_for_provider -> unconfigured guidance.
+    const pNoModel = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', { role: 'lead', meta: { last_turn_error: 'no model configured on Context' } })],
+      wakeNodes: freshWake,
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.equal(
+      msgStatus.formatThreadWaiting(pNoModel.waitingByThread.get('m-1'))?.text,
+      '@lead has no model configured \u2014 open Settings \u2192 Model Providers',
+    );
+    const pSupWait = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', {
+        role: 'lead',
+        tags: ['actor', 'agent', 'role:lead', 'offline'],
+        meta: { supervisor_state: 'waiting_for_provider', supervisor_reason: 'no enabled provider with credentials' },
+      })],
+      wakeNodes: freshWake,
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    const fmtSupWait = msgStatus.formatThreadWaiting(pSupWait.waitingByThread.get('m-1'))!;
+    assert.equal(fmtSupWait.blockedKind, 'unconfigured');
+    assert.equal(fmtSupWait.text, '@lead has no model configured \u2014 open Settings \u2192 Model Providers');
+    assert.match(fmtSupWait.label, /no enabled provider with credentials/);
+
+    // supervisor_state=degraded & quota_blocked -> error pill; active_turn suppresses stale error.
+    const pSupDeg = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', {
+        role: 'lead',
+        meta: { supervisor_state: 'degraded', supervisor_reason: 'lead exited with code 1' },
+      })],
+      wakeNodes: freshWake,
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.equal(msgStatus.formatThreadWaiting(pSupDeg.waitingByThread.get('m-1'))?.text, '@lead error \u00b7 lead exited with code 1');
+    const pQuota = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', {
+        role: 'lead',
+        meta: { last_turn_status: 'quota_blocked', standing_diagnostic: 'rate limit reached' },
+      })],
+      wakeNodes: freshWake,
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.equal(msgStatus.formatThreadWaiting(pQuota.waitingByThread.get('m-1'))?.text, '@lead error \u00b7 rate limit reached');
+    const pActive = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', {
+        role: 'lead',
+        meta: { active_turn: true, active_phase: 'thinking', active_node: 'm-1', active_turn_started_ms: NOW - 200, last_turn_error: 'stale' },
+      })],
+      wakeNodes: freshWake,
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.deepEqual(pActive.byThread.get('m-1'), { phase: 'thinking', agents: ['lead'] });
+    assert.equal(pActive.waitingByThread.has('m-1'), false);
   });
 
   it('task-587: seeds bus.liveWakes from /api/feed queued_wakes across reload/resync with version/delete guards, bodyOmitted hydration, and human-wake eviction protection', async () => {
@@ -20457,6 +20557,18 @@ describe('Live Waiting on agent queue chip, uncapped active_nodes & feed wake se
       provMod.applyEntryProvenance(art as unknown as HTMLElement, null, () => {});
       waitMod.applyEntryWaiting(art as unknown as HTMLElement, null, () => {});
       assert.equal(art.querySelector('[data-part="agent-queue-pill"]'), pill);
+      // Blocked states apply warn/danger tones and clear cleanly when recovered.
+      assert.equal(actPreview.applyEntryQueue(art as unknown as HTMLElement, { agent: 'lead', ahead: 0, offline: true, sinceMs: 1000, blockedKind: 'unconfigured', reason: 'no provider' }), true);
+      assert.equal(pill.getAttribute('tone'), 'warn');
+      assert.equal(pill.dataset['blocked'], 'unconfigured');
+      assert.equal(pill.textContent, '@lead has no model configured \u2014 open Settings \u2192 Model Providers');
+      assert.equal(actPreview.applyEntryQueue(art as unknown as HTMLElement, { agent: 'lead', ahead: 0, offline: false, sinceMs: 1000, blockedKind: 'error', reason: 'auth failed' }), true);
+      assert.equal(pill.getAttribute('tone'), 'danger');
+      assert.equal(pill.dataset['blocked'], 'error');
+      assert.equal(pill.textContent, '@lead error \u00b7 auth failed');
+      assert.equal(actPreview.applyEntryQueue(art as unknown as HTMLElement, { agent: 'lead', ahead: 0, offline: false, sinceMs: 1000 }), true);
+      assert.equal(pill.getAttribute('tone'), 'info');
+      assert.equal(pill.dataset['blocked'] ?? '', '');
       // Pending / failed rows never show queue chip.
       art.dataset['pending'] = 'true';
       assert.equal(actPreview.applyEntryQueue(art as unknown as HTMLElement, { agent: 'lead', ahead: 0, offline: false, sinceMs: 1000 }), true);

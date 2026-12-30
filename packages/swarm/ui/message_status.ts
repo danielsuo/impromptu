@@ -52,6 +52,8 @@ export const ACTIVITY_META_KEYS = Object.freeze({
   lastTurnStatus: 'last_turn_status',
 } as const);
 
+const MISSING_MODEL_RE = /\bno (?:oop )?model\b.*\b(?:configured|registered|enabled|matched)\b/i;
+
 /** Executing actor metadata for correlating live trace progress with a single active thread. */
 export interface ActiveTurnRef {
   readonly actorId: string;
@@ -72,12 +74,17 @@ export interface ThreadActivity {
   readonly agents: readonly string[];
 }
 
+/** Actionable non-running reason preventing an agent from answering a queued human wake. */
+export type ThreadWaitingBlockedKind = 'unconfigured' | 'error';
+
 /** Compact live queue summary for an unconsumed, unclaimed human message wake waiting on an agent. */
 export interface ThreadWaiting {
   readonly agent: string;
   readonly ahead: number;
   readonly offline: boolean;
   readonly sinceMs: number;
+  readonly blockedKind?: ThreadWaitingBlockedKind;
+  readonly reason?: string;
 }
 
 /** Rendered inline status text plus full accessible tooltip/ARIA label. */
@@ -95,6 +102,8 @@ export interface FormattedThreadWaiting {
   readonly agent: string;
   readonly ahead: number;
   readonly offline: boolean;
+  readonly blockedKind?: ThreadWaitingBlockedKind;
+  readonly reason?: string;
 }
 
 /** Minimal message-to-root lookup entry consumed by `projectThreadActivity`. */
@@ -439,6 +448,27 @@ function finalizeBuckets(
   return out;
 }
 
+type ActorBlockedState = readonly [ThreadWaitingBlockedKind, string, number?, (string | null)?];
+
+const UNCFG: ThreadWaitingBlockedKind = 'unconfigured';
+const collapseWs = (v: unknown): string => (asStr(v) ?? '').replace(/\s+/g, ' ');
+
+function readActorBlockedState(body: PlainObj, meta: PlainObj | null): ActorBlockedState | null {
+  const str = (k: string): string => collapseWs(pickField(body, meta, k));
+  const sup = str('supervisor_state').toLowerCase();
+  const supR = str('supervisor_reason');
+  if (sup === 'waiting_for_provider') return [UNCFG, supR];
+  const raw = pickField(body, meta, 'last_turn_error');
+  const obj = asObj(raw);
+  const err = collapseWs(obj ? obj['error'] : raw);
+  const deg = sup === 'degraded';
+  const r = deg ? (supR || err || 'failed to start') : err;
+  if (r) return [MISSING_MODEL_RE.test(r) ? UNCFG : 'error', r, deg ? 0 : (asNum(obj?.['at']) ?? 0), deg ? null : normalizeNodeRef(obj?.['node_id'])];
+  return str(ACTIVITY_META_KEYS.lastTurnStatus).toLowerCase() === 'quota_blocked'
+    ? ['error', str('standing_diagnostic') || 'quota blocked']
+    : null;
+}
+
 interface TargetAgentMeta {
   readonly handle: string;
   readonly consumedWakeSeq: number;
@@ -448,6 +478,7 @@ interface TargetAgentMeta {
   readonly wakeable: boolean;
   readonly offline: boolean;
   readonly busy: boolean;
+  readonly blocked: ActorBlockedState | null;
   readonly activeRoots: Set<string>;
   readonly activeMsgs: Set<string>;
 }
@@ -460,15 +491,15 @@ interface QueuedHumanWake {
   readonly sourceSeq: number;
   readonly queuedAtMs: number;
   readonly urgent: boolean;
+  readonly blocked: ActorBlockedState | null;
 }
 
 function upsertWaiting(buckets: Map<string, ThreadWaiting>, key: string, cand: ThreadWaiting): void {
   const cur = buckets.get(key);
-  if (!cur) { buckets.set(key, cand); return; }
-  if (cand.offline !== cur.offline) { if (!cand.offline) buckets.set(key, cand); return; }
-  if (cand.ahead !== cur.ahead) { if (cand.ahead < cur.ahead) buckets.set(key, cand); return; }
-  if (cand.sinceMs !== cur.sinceMs) { if (cand.sinceMs < cur.sinceMs) buckets.set(key, cand); return; }
-  if (cand.agent < cur.agent) buckets.set(key, cand);
+  const d = cur
+    ? (+cand.offline - +cur.offline) || (+!!cand.blockedKind - +!!cur.blockedKind) || (cand.ahead - cur.ahead) || (cand.sinceMs - cur.sinceMs)
+    : -1;
+  if (d < 0 || (!d && cand.agent < cur!.agent)) buckets.set(key, cand);
 }
 
 interface FinishedForkWake {
@@ -813,6 +844,7 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
         wakeable,
         offline: !online,
         busy: online && activeTurn,
+        blocked: online && activeTurn ? null : readActorBlockedState(body, meta),
         activeRoots: claimedRoots,
         activeMsgs: claimedMsgs,
       });
@@ -867,7 +899,9 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
         const visibleMsgId = nodeTarget?.messageId
           ?? ((!rawNodeId || hasLiveLookupNode(rawNodeId)) ? (threadTarget?.messageId ?? null) : null);
         const busyOtherThread = agent.busy && !agent.activeRoots.has(dedupKey);
-        if (agent.wakeable && fresh && !busyOtherThread) {
+        const b = human ? agent.blocked : null;
+        const wakeBlocked = !!b && (!fresh || !(b[2]! > 0) || b[2]! >= atMs || (!!b[3] && (b[3] === rawNodeId || b[3] === dedupKey)));
+        if (agent.wakeable && fresh && !busyOtherThread && !wakeBlocked) {
           if (resolvedRootId) {
             const entry: LiveAgentEntry = { handle: agent.handle, phase: ACTIVITY_PHASE.looking, startedMs: atMs };
             upsertEntry(byThreadRaw, resolvedRootId, entry);
@@ -892,6 +926,7 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
               sourceSeq,
               queuedAtMs,
               urgent: w['urgent'] === true,
+              blocked: wakeBlocked ? agent.blocked : null,
             });
             waitingByAgent.set(canonicalTarget, list);
           }
@@ -921,22 +956,14 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
         slot = { ahead: nextSlot++, sinceMs: q.queuedAtMs };
         slotByRoot.set(q.dedupKey, slot);
       }
-      if (q.rootId && !byThread.has(q.rootId)) {
-        upsertWaiting(waitingByThread, q.rootId, {
-          agent: agent.handle,
-          ahead: slot.ahead,
-          offline: agent.offline,
-          sinceMs: slot.sinceMs,
-        });
-      }
-      if (q.msgId && !byMessage.has(q.msgId)) {
-        upsertWaiting(waitingByMessage, q.msgId, {
-          agent: agent.handle,
-          ahead: slot.ahead,
-          offline: agent.offline,
-          sinceMs: q.queuedAtMs,
-        });
-      }
+      const base = {
+        agent: agent.handle,
+        ahead: slot.ahead,
+        offline: agent.offline,
+        ...(q.blocked ? { blockedKind: q.blocked[0], ...(q.blocked[1] ? { reason: q.blocked[1] } : {}) } : {}),
+      };
+      if (q.rootId && !byThread.has(q.rootId)) upsertWaiting(waitingByThread, q.rootId, { ...base, sinceMs: slot.sinceMs });
+      if (q.msgId && !byMessage.has(q.msgId)) upsertWaiting(waitingByMessage, q.msgId, { ...base, sinceMs: q.queuedAtMs });
     }
   }
 
@@ -1003,14 +1030,23 @@ export function formatThreadWaiting(waiting: ThreadWaiting | null | undefined): 
   const agent = stripAgentHandle(waiting.agent);
   if (!agent) return null;
   const ahead = Math.max(0, Math.floor(waiting.ahead));
-  const text = waiting.offline
-    ? (ahead > 0 ? `Waiting on agent \u00b7 offline \u00b7 ${ahead} ahead` : 'Waiting on agent \u00b7 offline')
-    : (ahead > 0 ? `Waiting on agent \u00b7 ${ahead} ahead` : 'Waiting on agent \u00b7 next');
-  const countLabel = ahead === 0 ? 'next in queue' : `${ahead} ${ahead === 1 ? 'message' : 'messages'} ahead`;
-  const label = waiting.offline
-    ? `Waiting on @${agent} (offline, ${countLabel})`
-    : `Waiting on @${agent} (${countLabel})`;
-  return { text, label, agent, ahead, offline: waiting.offline };
+  const { offline, blockedKind } = waiting;
+  const base = { agent, ahead, offline };
+  if (blockedKind) {
+    const raw = collapseWs(waiting.reason);
+    const isU = blockedKind === UNCFG;
+    const reason = isU ? raw : (raw || 'could not respond');
+    const text = isU
+      ? `@${agent} has no model configured \u2014 open Settings \u2192 Model Providers`
+      : `@${agent} error \u00b7 ${reason.length > 96 ? `${reason.slice(0, 95).trimEnd()}\u2026` : reason}`;
+    const label = isU
+      ? (reason && reason !== text ? `${text} (${reason})` : text)
+      : `@${agent} could not respond: ${reason}`;
+    return { ...base, text, label, blockedKind, ...(reason ? { reason } : {}) };
+  }
+  const text = `Waiting on agent${offline ? ' \u00b7 offline' : ''}${ahead ? ` \u00b7 ${ahead} ahead` : offline ? '' : ' \u00b7 next'}`;
+  const countLabel = ahead ? `${ahead} message${ahead === 1 ? '' : 's'} ahead` : 'next in queue';
+  return { ...base, text, label: `Waiting on @${agent} (${offline ? 'offline, ' : ''}${countLabel})` };
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,7 +1340,7 @@ function cursorMapEquals(
   if (ak.length !== bk.length) return false;
   for (let i = 0; i < ak.length; i++) {
     const k = ak[i]!;
-    if (!Object.prototype.hasOwnProperty.call(b!, k) || !cursorEquals(a![k]!, b![k]!)) return false;
+    if (!Object.hasOwn(b!, k) || !cursorEquals(a![k]!, b![k]!)) return false;
   }
   return true;
 }
@@ -1479,7 +1515,7 @@ export function createThreadReadStore(): ThreadReadStore {
   };
 
   const ownCursor = (rec: Readonly<Record<string, ThreadReadCursor>> | undefined, k: string): ThreadReadCursor | undefined =>
-    rec && isSafeKey(k) && Object.prototype.hasOwnProperty.call(rec, k) ? rec[k] : undefined;
+    rec && isSafeKey(k) && Object.hasOwn(rec, k) ? rec[k] : undefined;
 
   const lookupCursor = (
     st: PersistedThreadReadState | null,

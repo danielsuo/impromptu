@@ -1103,6 +1103,10 @@ pub(crate) fn wrap_opened_http_store(
         return Err("read-only store is not configured for multi_user tenancy".into());
     }
     apply_pure_store_http_substrate(&store, server_auth.auth_resolver())?;
+    if !read_only {
+        let seed_store = store.clone().with_caller(store_caller());
+        crate::store_seed::migrate_legacy_seeded_table_rules(&seed_store)?;
+    }
     Ok(store)
 }
 

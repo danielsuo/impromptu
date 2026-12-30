@@ -1233,6 +1233,133 @@ pub(super) async fn mark_lead_offline_if_pid(store_path: &Path, expected_pid: u3
     .await;
 }
 
+const META_SUPERVISOR_STATE: &str = "supervisor_state";
+const META_SUPERVISOR_REASON: &str = "supervisor_reason";
+
+fn is_recorded_pid_alive(pid: u64) -> bool {
+    #[cfg(unix)]
+    {
+        i32::try_from(pid).is_ok_and(impromptu_core::child::is_pid_alive)
+    }
+    #[cfg(not(unix))]
+    {
+        pid > 0
+    }
+}
+
+/// Mirrors `LeadSupervisor`'s `waiting_for_provider` / `degraded` state onto an already-existing
+/// `agent:lead` actor node (clearing it on `Ready` / `Stopped`) so chat surfaces an actionable
+/// reason instead of waiting silently. Never creates `agent:lead` on a fresh zero-provider store,
+/// never refreshes `heartbeat_ms`, and never clobbers a live external `lead` PID.
+async fn sync_lead_supervisor_state(
+    store_path: &Path,
+    state: LeadAgentState,
+    reason: Option<&str>,
+) -> bool {
+    if !store_path.is_file() {
+        return true;
+    }
+    let Ok(store) = super::open_sqlite_store_at(store_path, false).await else {
+        return false;
+    };
+    let desired: Option<(&'static str, Option<String>)> = match state {
+        LeadAgentState::WaitingForProvider | LeadAgentState::Degraded => {
+            Some((state.as_str(), reason.map(str::to_string)))
+        }
+        LeadAgentState::Ready | LeadAgentState::Stopped => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        use impromptu_store::{Caller, CommitError, CommitOp, Precondition};
+        let Ok(caller) = Caller::agent("lead") else {
+            return false;
+        };
+        if desired.is_some() {
+            let Ok(opt) = store.node_get("agent:lead") else {
+                return false;
+            };
+            let Some(node) = opt.filter(|n| !n.deleted) else {
+                return true;
+            };
+            if !node.has_tag("offline") {
+                let recorded_pid = node.body.pointer("/meta/pid").and_then(Value::as_u64);
+                if recorded_pid.is_some_and(|p| p > 0 && is_recorded_pid_alive(p)) {
+                    return true;
+                }
+                impromptu_swarm::mark_actor_offline(&store, "lead");
+            }
+        }
+        for _ in 0..4 {
+            let Ok(opt) = store.node_get("agent:lead") else {
+                return false;
+            };
+            let Some(node) = opt.filter(|n| !n.deleted) else {
+                return true;
+            };
+            let cur_state = node
+                .body
+                .pointer("/meta/supervisor_state")
+                .and_then(Value::as_str);
+            let cur_reason = node
+                .body
+                .pointer("/meta/supervisor_reason")
+                .and_then(Value::as_str);
+            let want_state = desired.as_ref().map(|(s, _)| *s);
+            let want_reason = desired.as_ref().and_then(|(_, r)| r.as_deref());
+            if cur_state == want_state && cur_reason == want_reason {
+                return true;
+            }
+            let mut body = match node.body {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            let meta = body
+                .entry("meta".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !meta.is_object() {
+                *meta = Value::Object(Map::new());
+            }
+            if let Some(obj) = meta.as_object_mut() {
+                match want_state {
+                    Some(s) => {
+                        obj.insert(META_SUPERVISOR_STATE.to_string(), json!(s));
+                    }
+                    None => {
+                        obj.remove(META_SUPERVISOR_STATE);
+                    }
+                }
+                match want_reason {
+                    Some(r) => {
+                        obj.insert(META_SUPERVISOR_REASON.to_string(), json!(r));
+                    }
+                    None => {
+                        obj.remove(META_SUPERVISOR_REASON);
+                    }
+                }
+            }
+            match store.commit_as(
+                &caller,
+                &[Precondition::NodeVersion {
+                    id: "agent:lead".to_string(),
+                    expected: node.version,
+                }],
+                &[CommitOp::PutNode {
+                    id: Some("agent:lead".to_string()),
+                    tags: Vec::new(),
+                    owner: node.owner,
+                    body: Value::Object(body),
+                }],
+            ) {
+                Ok(_) => return true,
+                Err(CommitError::PreconditionFailed(_)) => continue,
+                Err(_) => return false,
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
 async fn stop_lead_and_mark_offline(slot: &mut Option<ManagedChild>, store_path: &Path) {
     if let Some(mut old) = slot.take() {
         let pid = old.group.id();
@@ -1250,6 +1377,7 @@ pub(super) struct LeadSupervisor {
     restart_times: VecDeque<Instant>,
     pending_restart: Option<(u64, Instant)>,
     snapshot: LeadAgentSnapshot,
+    last_synced_store_state: Option<(LeadAgentState, Option<String>)>,
 }
 
 impl LeadSupervisor {
@@ -1263,6 +1391,7 @@ impl LeadSupervisor {
             restart_times: VecDeque::new(),
             pending_restart: None,
             snapshot: LeadAgentSnapshot::default(),
+            last_synced_store_state: None,
         }
     }
 
@@ -1271,10 +1400,26 @@ impl LeadSupervisor {
         lock_or_recover(status_state).lead = snap;
     }
 
+    async fn publish_and_sync(
+        &mut self,
+        status_state: &Arc<Mutex<SupervisorStatusState>>,
+        store_path: &Path,
+        snap: LeadAgentSnapshot,
+    ) {
+        let key = (snap.state, snap.reason.clone());
+        if self.last_synced_store_state.as_ref() != Some(&key)
+            && sync_lead_supervisor_state(store_path, key.0, key.1.as_deref()).await
+        {
+            self.last_synced_store_state = Some(key);
+        }
+        self.publish(status_state, snap);
+    }
+
     pub fn mark_stopped(&mut self, status_state: &Arc<Mutex<SupervisorStatusState>>) {
         self.active_target = None;
         self.pending_restart = None;
         self.has_enabled_unready = false;
+        self.last_synced_store_state = None;
         self.publish(status_state, LeadAgentSnapshot::default());
     }
 
@@ -1307,6 +1452,12 @@ impl LeadSupervisor {
         if triad.state.is_none() {
             if triad.lead.is_some() {
                 stop_lead_and_mark_offline(&mut triad.lead, &layout.store_path).await;
+                let _ = sync_lead_supervisor_state(
+                    &layout.store_path,
+                    LeadAgentState::Stopped,
+                    None,
+                )
+                .await;
                 self.mark_stopped(status_state);
             }
             return;
@@ -1321,8 +1472,9 @@ impl LeadSupervisor {
             if !config_changed && !force && !record_restart_within_window(&mut self.restart_times) {
                 self.degraded_until_change = true;
                 self.pending_restart = None;
-                self.publish(
+                self.publish_and_sync(
                     status_state,
+                    &layout.store_path,
                     LeadAgentSnapshot {
                         state: LeadAgentState::Degraded,
                         pid: None,
@@ -1333,13 +1485,15 @@ impl LeadSupervisor {
                         )),
                         restarts: next_restarts,
                     },
-                );
+                )
+                .await;
                 return;
             }
             eprintln!("[imp up] lead agent exited unexpectedly ({st}); scheduling restart");
             self.pending_restart = Some((next_restarts, Instant::now() + LEAD_RESTART_BACKOFF));
-            self.publish(
+            self.publish_and_sync(
                 status_state,
+                &layout.store_path,
                 LeadAgentSnapshot {
                     state: LeadAgentState::Degraded,
                     pid: None,
@@ -1348,7 +1502,8 @@ impl LeadSupervisor {
                     reason: Some(format!("lead agent exited ({st}); restarting")),
                     restarts: next_restarts,
                 },
-            );
+            )
+            .await;
         }
 
         if config_changed || force {
@@ -1398,29 +1553,33 @@ impl LeadSupervisor {
                 self.degraded_until_change = true;
                 self.active_target = None;
                 stop_lead_and_mark_offline(&mut triad.lead, &layout.store_path).await;
-                self.publish(
+                self.publish_and_sync(
                     status_state,
+                    &layout.store_path,
                     LeadAgentSnapshot {
                         state: LeadAgentState::Degraded,
                         reason: Some(sanitize_lead_reason(&err)),
                         restarts: next_restarts,
                         ..Default::default()
                     },
-                );
+                )
+                .await;
             }
             LeadReadiness::Waiting { reason, has_enabled_unready } => {
                 self.has_enabled_unready = has_enabled_unready;
                 self.active_target = None;
                 stop_lead_and_mark_offline(&mut triad.lead, &layout.store_path).await;
-                self.publish(
+                self.publish_and_sync(
                     status_state,
+                    &layout.store_path,
                     LeadAgentSnapshot {
                         state: LeadAgentState::WaitingForProvider,
                         reason: Some(sanitize_lead_reason(&reason)),
                         restarts: next_restarts,
                         ..Default::default()
                     },
-                );
+                )
+                .await;
             }
             LeadReadiness::Ready(target) => {
                 self.has_enabled_unready = false;
@@ -1428,8 +1587,9 @@ impl LeadSupervisor {
                     if let Some(ref mut child) = triad.lead {
                         let snap = child.snapshot();
                         if snap.running {
-                            self.publish(
+                            self.publish_and_sync(
                                 status_state,
+                                &layout.store_path,
                                 LeadAgentSnapshot {
                                     state: LeadAgentState::Ready,
                                     pid: snap.pid,
@@ -1438,7 +1598,8 @@ impl LeadSupervisor {
                                     reason: None,
                                     restarts: snap.restarts,
                                 },
-                            );
+                            )
+                            .await;
                             return;
                         }
                     }
@@ -1466,8 +1627,9 @@ impl LeadSupervisor {
                         let pid = child.group.id();
                         triad.lead = Some(child);
                         self.active_target = Some(target.clone());
-                        self.publish(
+                        self.publish_and_sync(
                             status_state,
+                            &layout.store_path,
                             LeadAgentSnapshot {
                                 state: LeadAgentState::Ready,
                                 pid: Some(pid),
@@ -1476,15 +1638,17 @@ impl LeadSupervisor {
                                 reason: None,
                                 restarts: next_restarts,
                             },
-                        );
+                        )
+                        .await;
                     }
                     Err(err) => {
                         let reason = sanitize_lead_reason(&err);
                         eprintln!("[imp up] lead agent failed to start (triad stays healthy): {reason}");
                         self.active_target = None;
                         self.degraded_until_change = true;
-                        self.publish(
+                        self.publish_and_sync(
                             status_state,
+                            &layout.store_path,
                             LeadAgentSnapshot {
                                 state: LeadAgentState::Degraded,
                                 pid: None,
@@ -1493,7 +1657,8 @@ impl LeadSupervisor {
                                 reason: Some(reason),
                                 restarts: next_restarts,
                             },
-                        );
+                        )
+                        .await;
                     }
                 }
             }

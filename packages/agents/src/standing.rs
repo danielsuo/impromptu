@@ -16,15 +16,15 @@ use crate::coordinator::{
     AgentCoordinator, AgentSessionRecord, CreateSessionRequest, ResumeSessionRequest, TurnOutcome,
     EDGE_LEADS,
 };
-use crate::mcp_bridge::EDGE_REPLIES_TO;
-use crate::wire::{SessionStatus, TurnCompletionStatus, TurnFailureCode, TurnInput};
+use crate::mcp_bridge::{EDGE_REPLIES_TO, NODE_KIND_MESSAGE};
+use crate::wire::{CancelReason, SessionStatus, TurnCompletionStatus, TurnFailureCode, TurnInput};
 use impromptu_core::lock_or_recover;
 use impromptu_core::redact::{redact_json, redact_secrets};
 use crate::generate_random_uid as generate_store_uid;
 use impromptu_core::state::{
     epoch_now_ms, format_state_node_id, is_human_principal, is_store_principal, normalize_tag,
     normalize_tags, Caller, CommitError, CommitMeta, CommitOp, Handle, Node, Precondition,
-    StoreBackend, StoreBackendExt, StoreEvent, STORE_PRINCIPAL,
+    StoreBackend, StoreBackendExt, StoreEvent, DEFAULT_HUMAN_PRINCIPAL, STORE_PRINCIPAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -45,6 +45,9 @@ pub const MANAGED_BY_AGENTS: &str = "agents";
 pub const DEFAULT_STANDING_POLL_INTERVAL: Duration = Duration::from_millis(200);
 pub const DEFAULT_STANDING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_STANDING_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on a single standing wake turn (above the 300s default Inbox interaction timeout)
+/// so a stalled peer runtime cannot hold `active_turn = true` (`thinking…`) forever.
+pub const DEFAULT_STANDING_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 
 const TAG_ACTOR: &str = "actor";
 const TAG_AGENT: &str = "agent";
@@ -303,6 +306,7 @@ struct SupervisorState {
 pub struct StandingSupervisor {
     coord: Arc<AgentCoordinator>,
     cfg: StandingSupervisorConfig,
+    turn_timeout: Option<Duration>,
     gate: Arc<AsyncMutex<()>>,
     state: Arc<Mutex<SupervisorState>>,
 }
@@ -318,12 +322,19 @@ impl StandingSupervisor {
                 default_cwd: cfg.default_cwd,
                 config_dir: cfg.config_dir,
             },
+            turn_timeout: Some(DEFAULT_STANDING_TURN_TIMEOUT),
             gate: Arc::new(AsyncMutex::new(())),
             state: Arc::new(Mutex::new(SupervisorState {
                 closed: false,
                 workers: BTreeMap::new(),
             })),
         }
+    }
+
+    /// Overrides the per-turn timeout applied to newly spawned standing workers (`None` disables).
+    pub fn with_turn_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.turn_timeout = timeout.map(|d| d.max(Duration::from_millis(10)));
+        self
     }
 
     /// Returns a snapshot of currently supervised standing deployments sorted by name.
@@ -413,6 +424,7 @@ impl StandingSupervisor {
             let worker_ctx = WorkerContext {
                 coord: Arc::clone(&self.coord),
                 cfg: self.cfg.clone(),
+                turn_timeout: self.turn_timeout,
                 spec: spec.clone(),
                 profile: profile.clone(),
                 cancel: cancel.clone(),
@@ -456,6 +468,7 @@ impl StandingSupervisor {
 struct WorkerContext {
     coord: Arc<AgentCoordinator>,
     cfg: StandingSupervisorConfig,
+    turn_timeout: Option<Duration>,
     spec: StandingDeployConfig,
     profile: ComposedAgentProfile,
     cancel: CancellationToken,
@@ -470,6 +483,18 @@ struct QueuedWake {
     created_at: i64,
 }
 
+#[derive(Debug, Clone)]
+struct WakeReplyCtx {
+    node_ids: Vec<String>,
+    thread_id: Option<String>,
+    turn_start_seq: u64,
+    turn_started_ms: i64,
+}
+
+const MAX_STANDING_ERROR_SUMMARY_CHARS: usize = 240;
+const REPLY_SCAN_BATCH: usize = 500;
+const MAX_REPLY_SCAN_PAGES: usize = 4;
+
 struct WorkerLoop {
     ctx: WorkerContext,
     caller: Caller,
@@ -481,6 +506,7 @@ struct WorkerLoop {
     scan_cursor: u64,
     last_suppressed_seq: u64,
     queue: VecDeque<QueuedWake>,
+    reported_error_wakes: BTreeSet<u64>,
     manually_stopped: bool,
     retry_blocked: bool,
     backoff_until: Option<Instant>,
@@ -581,6 +607,7 @@ async fn run_standing_worker(ctx: WorkerContext) {
         scan_cursor,
         last_suppressed_seq: scan_cursor,
         queue: VecDeque::new(),
+        reported_error_wakes: BTreeSet::new(),
         manually_stopped: stopped,
         retry_blocked: false,
         backoff_until: None,
@@ -646,6 +673,11 @@ impl WorkerLoop {
                         break;
                     }
                     self.record_failure(&err, false).await;
+                    if let Some(wake) = self.queue.front().cloned() {
+                        let sid = self.state.session_id.clone();
+                        self.maybe_surface_wake_error(sid.as_deref(), &wake, None, &err)
+                            .await;
+                    }
                     continue;
                 }
             };
@@ -782,12 +814,14 @@ impl WorkerLoop {
         let store = Arc::clone(self.ctx.coord.store());
         let caller = self.caller.clone();
         let touch = patch.touch_heartbeat;
-        if run_blocking(move || apply_actor_meta_patch(store.as_ref(), &caller, patch))
-            .await
-            .is_ok()
-            && touch
-        {
-            self.last_heartbeat = Instant::now();
+        match run_blocking(move || apply_actor_meta_patch(store.as_ref(), &caller, patch)).await {
+            Ok(()) if touch => {
+                self.last_heartbeat = Instant::now();
+            }
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("[standing] failed to patch actor '{}': {err}", self.actor_id);
+            }
         }
     }
 
@@ -1172,20 +1206,32 @@ impl WorkerLoop {
     async fn dispatch_wake(&mut self, session_id: &str, wake: QueuedWake) {
         let store = Arc::clone(self.ctx.coord.store());
         let payload_c = wake.payload.clone();
-        let (node_ids, thread_id) =
-            run_blocking(move || Ok(extract_wake_targets(store.as_ref(), &payload_c)))
-                .await
-                .unwrap_or_default();
+        let wake_seq = wake.seq;
+        let (node_ids, thread_id, turn_start_seq) = run_blocking(move || {
+            let (nids, tid) = extract_wake_targets(store.as_ref(), &payload_c);
+            let head = store.head_seq().unwrap_or(wake_seq);
+            Ok((nids, tid, head))
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), None, wake_seq));
+        let now_ms = epoch_now_ms();
+        let reply_ctx = WakeReplyCtx {
+            node_ids: node_ids.clone(),
+            thread_id: thread_id.clone(),
+            turn_start_seq,
+            turn_started_ms: now_ms,
+        };
         let uid = match generate_store_uid() {
             Ok(u) => u,
             Err(e) => {
                 self.record_failure(&e, false).await;
+                self.maybe_surface_wake_error(Some(session_id), &wake, Some(&reply_ctx), &e)
+                    .await;
                 return;
             }
         };
         let turn_id = format!("wake-{}-{}", wake.seq, &uid[..10]);
         let prompt = format_wake_prompt(&self.actor_id, &wake, thread_id.as_deref());
-        let now_ms = epoch_now_ms();
         let mut set = vec![
             (META_ACTIVE_TURN.into(), json!(true)),
             (META_ACTIVE_PHASE.into(), json!("thinking")),
@@ -1216,12 +1262,22 @@ impl WorkerLoop {
         })
         .await;
 
-        let handle = match self
-            .ctx
-            .coord
-            .start_turn(session_id, TurnInput::new(turn_id, prompt))
-            .await
-        {
+        let turn_timeout = self.ctx.turn_timeout;
+        let coord = Arc::clone(&self.ctx.coord);
+        let sid_owned = session_id.to_string();
+        let input = TurnInput::new(turn_id, prompt);
+        let start_fut = async move {
+            match turn_timeout {
+                Some(limit) => tokio::time::timeout(limit, coord.start_turn(&sid_owned, input))
+                    .await
+                    .unwrap_or_else(|_| Err(format_turn_timeout_msg("starting turn", limit))),
+                None => coord.start_turn(&sid_owned, input).await,
+            }
+        };
+        let Some(start_res) = self.await_with_maintenance(start_fut).await else {
+            return;
+        };
+        let handle = match start_res {
             Ok(h) => h,
             Err(err) => {
                 self.active_turn = false;
@@ -1241,17 +1297,52 @@ impl WorkerLoop {
                     .disconnect_session_async(session_id, "standing_start_turn_failed")
                     .await;
                 self.record_failure(&err, false).await;
+                self.maybe_surface_wake_error(Some(session_id), &wake, Some(&reply_ctx), &err)
+                    .await;
                 return;
             }
         };
 
-        let Some(wait_res) = self.await_with_maintenance(handle.wait()).await else {
+        let wait_fut = async move {
+            match turn_timeout {
+                Some(limit) => tokio::time::timeout(limit, handle.wait()).await.ok(),
+                None => Some(handle.wait().await),
+            }
+        };
+        let Some(timed_res) = self.await_with_maintenance(wait_fut).await else {
             return;
         };
         self.active_turn = false;
+        let Some(wait_res) = timed_res else {
+            let limit = turn_timeout.unwrap_or(DEFAULT_STANDING_TURN_TIMEOUT);
+            let cancel_ok = tokio::time::timeout(
+                self.close_timeout,
+                self.ctx.coord.cancel_turn(session_id, CancelReason::Timeout),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok());
+            if !cancel_ok {
+                self.ctx
+                    .coord
+                    .disconnect_session_async(session_id, "standing_turn_timeout")
+                    .await;
+            }
+            let msg = format_turn_timeout_msg("turn", limit);
+            self.record_failure(&msg, false).await;
+            self.maybe_surface_wake_error(Some(session_id), &wake, Some(&reply_ctx), &msg)
+                .await;
+            return;
+        };
         match wait_res {
-            Ok(outcome) => self.handle_turn_outcome(session_id, &wake, outcome).await,
-            Err(err) => self.record_failure(&err, false).await,
+            Ok(outcome) => {
+                self.handle_turn_outcome(session_id, &wake, &reply_ctx, outcome)
+                    .await;
+            }
+            Err(err) => {
+                self.record_failure(&err, false).await;
+                self.maybe_surface_wake_error(Some(session_id), &wake, Some(&reply_ctx), &err)
+                    .await;
+            }
         }
     }
 
@@ -1287,6 +1378,7 @@ impl WorkerLoop {
         &mut self,
         session_id: &str,
         wake: &QueuedWake,
+        reply_ctx: &WakeReplyCtx,
         outcome: TurnOutcome,
     ) {
         if self.ctx.cancel.is_cancelled() || self.manually_stopped {
@@ -1294,6 +1386,10 @@ impl WorkerLoop {
         }
         match outcome.status {
             TurnCompletionStatus::Completed => {
+                if let Some(ref msg) = outcome.message {
+                    self.maybe_post_fallback_reply(session_id, wake, reply_ctx, msg)
+                        .await;
+                }
                 if self.queue.front().is_some_and(|w| w.seq == wake.seq) {
                     self.queue.pop_front();
                 }
@@ -1314,6 +1410,8 @@ impl WorkerLoop {
                         .as_deref()
                         .unwrap_or("turn interrupted before completion");
                     self.record_failure(why, false).await;
+                    self.maybe_surface_wake_error(Some(session_id), wake, Some(reply_ctx), why)
+                        .await;
                 }
             }
             TurnCompletionStatus::Failed => {
@@ -1337,39 +1435,140 @@ impl WorkerLoop {
                         let safe = redact_secrets(msg);
                         self.state.pending_quota_wake_seq = Some(wake.seq);
                         self.state.quota_paused_turn_count = Some(turn_count);
-                        self.state.last_diagnostic =
-                            Some(format!("paused on quota exhaustion: {safe}"));
+                        let diag = format!("paused on quota exhaustion: {safe}");
+                        self.state.last_diagnostic = Some(diag.clone());
                         self.persist_state().await;
                         self.patch_meta(ActorMetaPatch {
                             clear_active_turn: true,
                             set: vec![
                                 (META_LAST_TURN_STATUS.into(), json!("quota_blocked")),
                                 (META_LAST_TURN_ERROR.into(), json!(safe)),
-                                (
-                                    META_STANDING_DIAGNOSTIC.into(),
-                                    json!(self.state.last_diagnostic),
-                                ),
+                                (META_STANDING_DIAGNOSTIC.into(), json!(diag)),
                             ],
                             touch_heartbeat: true,
                             ..Default::default()
                         })
                         .await;
+                        self.maybe_surface_wake_error(
+                            Some(session_id),
+                            wake,
+                            Some(reply_ctx),
+                            &diag,
+                        )
+                        .await;
                     }
                     TurnFailureCode::OneWayDenied => {
                         let safe = redact_secrets(msg);
+                        let diag = format!("one-way action denied: {safe}");
+                        self.maybe_surface_wake_error(
+                            Some(session_id),
+                            wake,
+                            Some(reply_ctx),
+                            &diag,
+                        )
+                        .await;
                         if self.queue.front().is_some_and(|w| w.seq == wake.seq) {
                             self.queue.pop_front();
                         }
-                        self.state.last_diagnostic = Some(format!("one-way action denied: {safe}"));
+                        self.state.last_diagnostic = Some(diag);
                         self.advance_cursor_after_wake(wake.seq, "failed").await;
                     }
                     TurnFailureCode::AuthRequired | TurnFailureCode::BillingExhausted => {
                         self.record_failure(msg, true).await;
+                        self.maybe_surface_wake_error(Some(session_id), wake, Some(reply_ctx), msg)
+                            .await;
                     }
                     _ => {
                         self.record_failure(msg, false).await;
+                        self.maybe_surface_wake_error(Some(session_id), wake, Some(reply_ctx), msg)
+                            .await;
                     }
                 }
+            }
+        }
+    }
+
+    async fn maybe_post_fallback_reply(
+        &self,
+        session_id: &str,
+        wake: &QueuedWake,
+        reply_ctx: &WakeReplyCtx,
+        raw_message: &str,
+    ) {
+        let trimmed = raw_message.trim();
+        if trimmed.is_empty() || !is_human_wake(&wake.payload) {
+            return;
+        }
+        let store = Arc::clone(self.ctx.coord.store());
+        let caller = self.caller.clone();
+        let wake_c = wake.clone();
+        let ctx_c = reply_ctx.clone();
+        let sid = session_id.to_string();
+        let text = redact_secrets(trimmed);
+        if let Err(err) = run_blocking(move || {
+            post_standing_wake_reply(
+                store.as_ref(),
+                &caller,
+                Some(&sid),
+                &wake_c,
+                Some(&ctx_c),
+                StandingReplyKind::Assistant(text),
+            )
+        })
+        .await
+        {
+            eprintln!(
+                "[standing] failed to post fallback reply for '{}' wake {}: {err}",
+                self.actor_id, wake.seq
+            );
+        }
+    }
+
+    async fn maybe_surface_wake_error(
+        &mut self,
+        session_id: Option<&str>,
+        wake: &QueuedWake,
+        reply_ctx: Option<&WakeReplyCtx>,
+        raw_err: &str,
+    ) {
+        if self.reported_error_wakes.contains(&wake.seq) || !is_human_wake(&wake.payload) {
+            return;
+        }
+        let store = Arc::clone(self.ctx.coord.store());
+        let caller = self.caller.clone();
+        let wake_c = wake.clone();
+        let ctx_c = reply_ctx.cloned();
+        let sid = session_id.map(str::to_string);
+        let summary = summarize_standing_error(raw_err);
+        let bare = self.ctx.spec.principal.trim();
+        let body = format!("⚠️ **@{bare}** could not respond ({summary})");
+        match run_blocking(move || {
+            post_standing_wake_reply(
+                store.as_ref(),
+                &caller,
+                sid.as_deref(),
+                &wake_c,
+                ctx_c.as_ref(),
+                StandingReplyKind::Error(body),
+            )
+        })
+        .await
+        {
+            Ok(true) => {
+                while self.reported_error_wakes.len() >= MAX_QUEUED_WAKES {
+                    let Some(&oldest) = self.reported_error_wakes.iter().next() else {
+                        break;
+                    };
+                    self.reported_error_wakes.remove(&oldest);
+                }
+                self.reported_error_wakes.insert(wake.seq);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!(
+                    "[standing] failed to surface turn error for '{}' wake {}: {err}",
+                    self.actor_id, wake.seq
+                );
             }
         }
     }
@@ -1380,6 +1579,7 @@ impl WorkerLoop {
             next_cursor = next_cursor.max(self.last_suppressed_seq);
         }
         self.state.wake_cursor = next_cursor;
+        self.reported_error_wakes.retain(|&seq| seq > next_cursor);
         self.persist_state().await;
         let now_ms = epoch_now_ms();
         let mut set = vec![
@@ -1387,16 +1587,19 @@ impl WorkerLoop {
             (META_LAST_TURN_MS.into(), json!(now_ms)),
             (META_LAST_TURN_STATUS.into(), json!(status)),
         ];
+        let mut remove = vec![META_LAST_TURN_ERROR.into()];
         if status == "failed" {
             if let Some(ref d) = self.state.last_diagnostic {
                 set.push((META_STANDING_DIAGNOSTIC.into(), json!(d)));
             }
+        } else if status == "completed" {
+            remove.push(META_STANDING_DIAGNOSTIC.into());
         }
         self.patch_meta(ActorMetaPatch {
             clear_active_turn: true,
             consumed_wake_seq: Some(wake_seq),
             set,
-            remove: vec![META_LAST_TURN_ERROR.into()],
+            remove,
             clear_offline: true,
             touch_heartbeat: true,
         })
@@ -1428,6 +1631,7 @@ impl WorkerLoop {
         self.patch_meta(ActorMetaPatch {
             clear_active_turn: true,
             set: vec![
+                (META_LAST_TURN_STATUS.into(), json!("failed")),
                 (META_LAST_TURN_ERROR.into(), json!(safe)),
                 (META_STANDING_DIAGNOSTIC.into(), json!(safe)),
             ],
@@ -1599,6 +1803,357 @@ pub(crate) fn resolve_thread_root(store: &dyn StoreBackend, start_id: &str) -> O
         return None;
     }
     Some(cur)
+}
+
+enum StandingReplyKind {
+    Assistant(String),
+    Error(String),
+}
+
+fn is_human_wake_entry(v: &Value) -> bool {
+    v.get("human").and_then(Value::as_bool) == Some(true)
+        || v.get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("human_post"))
+        || value_actor(v).is_some_and(is_human_principal)
+}
+
+fn is_human_wake(payload: &Value) -> bool {
+    is_human_wake_entry(payload)
+        || payload
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(is_human_wake_entry))
+}
+
+fn summarize_standing_error(raw: &str) -> String {
+    let redacted = redact_secrets(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "turn failed".to_string();
+    }
+    if collapsed.chars().count() <= MAX_STANDING_ERROR_SUMMARY_CHARS {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(MAX_STANDING_ERROR_SUMMARY_CHARS - 1)
+        .collect();
+    out.push('…');
+    out
+}
+
+fn resolve_standing_reply_channel(root: &Node) -> String {
+    let raw = root
+        .tags
+        .iter()
+        .find_map(|t| t.strip_prefix("channel:"))
+        .or_else(|| root.body.get("channel").and_then(Value::as_str))
+        .or_else(|| {
+            root.has_tag("branch")
+                .then(|| root.body.get("origin_channel").and_then(Value::as_str))
+                .flatten()
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    let slug = raw.strip_prefix("channel:").unwrap_or(raw).to_ascii_lowercase();
+    let valid = !slug.is_empty()
+        && slug.len() <= 120
+        && slug.as_bytes()[0].is_ascii_alphanumeric()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+    if valid {
+        slug
+    } else {
+        "main".to_string()
+    }
+}
+
+fn actor_already_replied_in_thread(
+    store: &dyn StoreBackend,
+    actor_id: &str,
+    root_id: &str,
+    node_ids: &[String],
+    since_seq: u64,
+    since_ms: i64,
+) -> bool {
+    let mut targets = BTreeSet::new();
+    targets.insert(root_id.to_string());
+    for nid in node_ids {
+        targets.insert(nid.clone());
+    }
+    let mut cursor = since_seq;
+    let mut truncated = false;
+    for page in 0..MAX_REPLY_SCAN_PAGES {
+        let Ok(batch) = store.events_since(cursor, Some(REPLY_SCAN_BATCH)) else {
+            truncated = true;
+            break;
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let full = batch.len() >= REPLY_SCAN_BATCH;
+        for ev in batch {
+            cursor = cursor.max(ev.seq);
+            if ev.actor.trim() != actor_id {
+                continue;
+            }
+            if ev.kind == "message" {
+                if ev.payload.get("error").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let matches_target = non_empty_field(&ev.payload, "thread_id")
+                    .is_some_and(|t| targets.contains(&t))
+                    || non_empty_field(&ev.payload, "node_id")
+                        .is_some_and(|n| targets.contains(&n));
+                if matches_target {
+                    return true;
+                }
+            } else if ev.kind == "node.put" {
+                let nid = ev.target.trim();
+                if targets.contains(nid) {
+                    continue;
+                }
+                if let Some(node) = store.node_get(nid).ok().flatten().filter(|n| !n.deleted) {
+                    if node.owner == actor_id
+                        && (node.has_tag(NODE_KIND_MESSAGE) || node.has_tag("post"))
+                        && node.body.get("error").and_then(Value::as_bool) != Some(true)
+                        && (non_empty_field(&node.body, "thread_id")
+                            .is_some_and(|t| targets.contains(&t))
+                            || non_empty_field(&node.body, EDGE_REPLIES_TO)
+                                .is_some_and(|t| targets.contains(&t)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !full {
+            break;
+        }
+        if page + 1 == MAX_REPLY_SCAN_PAGES {
+            truncated = true;
+        }
+    }
+    if !truncated {
+        return false;
+    }
+    targets.iter().any(|tid| {
+        let dst = Handle::Node(tid.clone()).as_str();
+        store
+            .edge_list_kind(None, Some(&dst), Some(EDGE_REPLIES_TO))
+            .unwrap_or_default()
+            .into_iter()
+            .any(|e| {
+                store.node_get(&e.src).ok().flatten().is_some_and(|n| {
+                    !n.deleted
+                        && n.owner == actor_id
+                        && n.updated_at >= since_ms
+                        && n.body.get("error").and_then(Value::as_bool) != Some(true)
+                })
+            })
+    })
+}
+
+fn format_turn_timeout_msg(phase: &str, limit: Duration) -> String {
+    if limit.as_secs() >= 1 {
+        format!("{phase} timed out after {}s", limit.as_secs())
+    } else {
+        format!("{phase} timed out after {}ms", limit.as_millis())
+    }
+}
+
+fn has_error_reply_for_wake(
+    store: &dyn StoreBackend,
+    actor_id: &str,
+    root_id: &str,
+    wake_seq: u64,
+) -> Result<bool, String> {
+    let dst = Handle::Node(root_id.to_string()).as_str();
+    for e in store.edge_list_kind(None, Some(&dst), Some(EDGE_REPLIES_TO))? {
+        if let Some(n) = store.node_get(&e.src)? {
+            if !n.deleted
+                && n.owner == actor_id
+                && n.body.get("error").and_then(Value::as_bool) == Some(true)
+                && n.body.get("error_wake_seq").and_then(Value::as_u64) == Some(wake_seq)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn post_standing_wake_reply(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    session_id: Option<&str>,
+    wake: &QueuedWake,
+    reply_ctx: Option<&WakeReplyCtx>,
+    kind: StandingReplyKind,
+) -> Result<bool, String> {
+    if !is_human_wake(&wake.payload) {
+        return Ok(false);
+    }
+    let (node_ids, thread_id, since_seq, since_ms) = match reply_ctx {
+        Some(c) => (
+            c.node_ids.clone(),
+            c.thread_id.clone(),
+            c.turn_start_seq,
+            c.turn_started_ms,
+        ),
+        None => {
+            let (nids, tid) = extract_wake_targets(store, &wake.payload);
+            (nids, tid, wake.seq, wake.created_at)
+        }
+    };
+    let human_items = wake
+        .payload
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|it| is_human_wake_entry(it));
+    let human_item_root = if is_human_wake_entry(&wake.payload) {
+        None
+    } else {
+        human_items.clone().find_map(|it| {
+            let (nids, tid) = extract_wake_targets(store, it);
+            tid.or_else(|| nids.into_iter().next())
+        })
+    };
+    let Some(root_id) = human_item_root
+        .or(thread_id)
+        .or_else(|| node_ids.first().cloned())
+    else {
+        return Ok(false);
+    };
+    let Some(root) = store.node_get(&root_id)?.filter(|n| !n.deleted) else {
+        return Ok(false);
+    };
+    if root.has_tag("diff_comment")
+        || root.has_tag("diff_review")
+        || !(root.has_tag(NODE_KIND_MESSAGE) || root.has_tag("post") || root.has_tag("branch"))
+    {
+        return Ok(false);
+    }
+    let actor = caller.principal.clone();
+    if actor_already_replied_in_thread(store, &actor, &root_id, &node_ids, since_seq, since_ms) {
+        return Ok(false);
+    }
+    let (text, is_error) = match kind {
+        StandingReplyKind::Assistant(t) => (t, false),
+        StandingReplyKind::Error(t) => {
+            if has_error_reply_for_wake(store, &actor, &root_id, wake.seq)? {
+                return Ok(true);
+            }
+            (t, true)
+        }
+    };
+    let isolated_branch = root.has_tag("branch")
+        && root
+            .body
+            .get("isolated")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+    let channel = resolve_standing_reply_channel(&root);
+    let now = store.now_ms();
+    let id = format!("msg-{:013}-{}", now.max(0), &generate_store_uid()?[..12]);
+    let mut raw_tags = vec![NODE_KIND_MESSAGE.to_string(), format!("thread:{root_id}")];
+    if !isolated_branch {
+        raw_tags.push(format!("channel:{channel}"));
+    }
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        raw_tags.push(format!("agent_session:{sid}"));
+    }
+    let tags = normalize_tags(raw_tags)?;
+    let target_human = value_actor(&wake.payload)
+        .map(str::trim)
+        .filter(|a| is_human_principal(a))
+        .or_else(|| {
+            human_items
+                .filter_map(value_actor)
+                .map(str::trim)
+                .find(|a| is_human_principal(a))
+        })
+        .or_else(|| is_human_principal(&root.owner).then_some(root.owner.as_str()))
+        .unwrap_or(DEFAULT_HUMAN_PRINCIPAL)
+        .to_string();
+    let to_strs = if isolated_branch {
+        Vec::new()
+    } else {
+        vec![target_human.clone()]
+    };
+    let mut msg_body = json!({
+        "text": text,
+        "body": text,
+        "author": actor,
+        "created_at": now,
+        "thread_id": root_id,
+        "to": to_strs,
+    });
+    if !isolated_branch {
+        msg_body["channel"] = json!(channel);
+    }
+    if is_error {
+        msg_body["error"] = json!(true);
+        msg_body["error_wake_seq"] = json!(wake.seq);
+    }
+    let parent_handle = Handle::Node(root_id.clone());
+    let mut ev_handles = to_strs.clone();
+    ev_handles.push(parent_handle.as_str());
+    let mut pl = json!({
+        "tags": tags,
+        "message_id": id,
+        "author": actor,
+        "body": text,
+        "thread_id": root_id,
+        "handles": ev_handles,
+    });
+    if !isolated_branch {
+        pl["channel"] = json!(channel);
+    }
+    if !to_strs.is_empty() {
+        pl["to"] = json!(to_strs);
+    }
+    if is_error {
+        pl["error"] = json!(true);
+    }
+    let ev_target = if isolated_branch {
+        parent_handle.as_str()
+    } else {
+        target_human
+    };
+    let ops = [
+        CommitOp::PutNode {
+            id: Some(id.clone()),
+            tags,
+            owner: actor.clone(),
+            body: msg_body,
+        },
+        CommitOp::PutEdge {
+            actor: actor.clone(),
+            src: id.clone(),
+            dst: parent_handle,
+            kind: Some(EDGE_REPLIES_TO.into()),
+        },
+        CommitOp::EmitEvent {
+            kind: "message".into(),
+            actor,
+            target: ev_target,
+            payload: pl,
+        },
+    ];
+    store
+        .commit_as(
+            caller,
+            &[Precondition::NodeVersion { id, expected: 0 }],
+            &ops,
+        )
+        .map(|_| true)
+        .map_err(|e| e.to_string())
 }
 
 fn format_wake_prompt(actor_id: &str, wake: &QueuedWake, thread_id: Option<&str>) -> String {

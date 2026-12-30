@@ -2485,3 +2485,306 @@ fn seeded_oss_enforces_all_multiplayer_durability_and_settings_invariants_withou
         }
     }
 }
+
+fn read_marker_put_op(principal: &str, scope_key: &str, last_read_seq: i64) -> CommitOp {
+    let pk = impromptu_swarm::read_marker_row_pk(principal, scope_key);
+    CommitOp::TablePut {
+        table: impromptu_swarm::TABLE_UI_READ_MARKERS.into(),
+        pk: SqlVal::Text(pk.clone()),
+        values: std::collections::BTreeMap::from([
+            ("id".into(), SqlVal::Text(pk)),
+            ("principal".into(), SqlVal::Text(principal.into())),
+            ("scope_key".into(), SqlVal::Text(scope_key.into())),
+            ("last_read_seq".into(), SqlVal::Int(last_read_seq)),
+        ]),
+        actor: principal.into(),
+        silent: true,
+    }
+}
+
+fn assert_table_rule_columns_in_schema(
+    rule: &impromptu_store::policy::TablePolicyRule,
+    schema: &impromptu_store::TableSchema,
+) {
+    use impromptu_store::policy::TablePkFormat;
+    let cols: BTreeSet<&str> = schema.columns.iter().map(|c| c.name).collect();
+    let check = |col: &str, field: &str| {
+        assert!(
+            cols.contains(col),
+            "policy:table_rules.{} references unknown column '{col}' in {field} (schema: {cols:?})",
+            schema.name
+        );
+    };
+    if let Some(ref c) = rule.caller_col {
+        check(c, "caller_col");
+    }
+    if let Some(ref allowed) = rule.allowed_columns {
+        for c in allowed {
+            check(c, "allowed_columns");
+        }
+    }
+    for c in &rule.monotonic_max_cols {
+        check(c, "monotonic_max_cols");
+    }
+    for c in &rule.non_negative_cols {
+        check(c, "non_negative_cols");
+    }
+    for c in &rule.stamp_now_cols {
+        check(c, "stamp_now_cols");
+    }
+    for t in &rule.target_node_checks {
+        check(&t.col, "target_node_checks");
+    }
+    if let Some(ref acl) = rule.acl_scope_col {
+        check(&acl.col, "acl_scope_col");
+    }
+    match &rule.pk_format {
+        Some(TablePkFormat::SelfLengthPrefixed { principal_col, scope_col, id_col, .. }) => {
+            if let Some(c) = principal_col {
+                check(c, "pk_format.principal_col");
+            }
+            if let Some(c) = scope_col {
+                check(c, "pk_format.scope_col");
+            }
+            if let Some(c) = id_col {
+                check(c, "pk_format.id_col");
+            }
+        }
+        Some(TablePkFormat::CompositeDelimited { parts, .. }) => {
+            for p in parts {
+                check(&p.col, "pk_format.parts");
+            }
+        }
+        Some(TablePkFormat::CallerSelf) | None => {}
+    }
+}
+
+#[tokio::test]
+async fn seeded_ui_read_markers_and_watcher_cursors_match_schema_and_migrate_legacy_sqlite() {
+    use impromptu::store_seed::{
+        build_oss_policy_bundle, migrate_legacy_seeded_table_rules,
+        migrate_legacy_table_rules_body,
+    };
+    use impromptu::supervise::open_sqlite_store_at;
+    use impromptu_store::policy::POLICY_TABLE_RULES;
+    use impromptu_swarm::{
+        ensure_read_marker_table, read_marker_row_pk, watcher_cursor_get, watcher_cursor_set,
+        UiReadMarker, WatcherCursor,
+    };
+
+    // 1. Structural schema parity for seeded ui_read_markers and watcher_cursors rules.
+    let bundle = build_oss_policy_bundle();
+    let rm_rule = bundle.table_rules.tables.get("ui_read_markers").expect("ui_read_markers rule");
+    assert_table_rule_columns_in_schema(rm_rule, &UiReadMarker::SCHEMA);
+    assert!(rm_rule.stamp_now_cols.is_empty(), "ui_read_markers has no timestamp column");
+    let wc_rule = bundle.table_rules.tables.get("watcher_cursors").expect("watcher_cursors rule");
+    assert_table_rule_columns_in_schema(wc_rule, &WatcherCursor::SCHEMA);
+
+    // Unseeded store is a zero-commit no-op.
+    let unseeded = in_memory_store();
+    assert!(!migrate_legacy_seeded_table_rules(&unseeded).unwrap());
+    assert!(unseeded.node_get(POLICY_TABLE_RULES).unwrap().is_none());
+
+    // Customized ui_read_markers rule is never overwritten.
+    let custom_body = json!({
+        "tables": {
+            "ui_read_markers": {
+                "allowed_columns": ["id", "principal", "scope_key", "last_read_seq", "custom_col"],
+                "stamp_now_cols": ["custom_col"]
+            }
+        }
+    });
+    assert!(migrate_legacy_table_rules_body(&custom_body).is_none());
+
+    // 2. Fresh seeded SQLite store accepts exact UI ui_read_markers TablePut, clamps monotonically,
+    //    and persists watcher_cursors cleanly.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let fresh_db = tmp.path().join("fresh.db");
+    let seed_fresh = isolated_imp_cmd(&home, &state)
+        .args(["state", "--state", fresh_db.to_str().unwrap(), "seed", "--json"])
+        .output()
+        .expect("seed fresh sqlite db");
+    assert!(seed_fresh.status.success(), "{}", String::from_utf8_lossy(&seed_fresh.stderr));
+    let fresh = open_sqlite_store_at(&fresh_db, false).await.unwrap();
+    let owner = Caller::human("owner").unwrap();
+    let scope = "thread:msg-01a2c810-b312-7eff-93e4-997f2706ff77";
+    let pk = read_marker_row_pk(DEFAULT_HUMAN_PRINCIPAL, scope);
+    tokio::task::spawn_blocking({
+        let fresh = fresh.clone();
+        let owner = owner.clone();
+        let pk = pk.clone();
+        move || {
+            ensure_read_marker_table(&fresh).unwrap();
+            for seq in [10, 5, 25] {
+                fresh
+                    .commit_as(&owner, &[], &[read_marker_put_op(DEFAULT_HUMAN_PRINCIPAL, scope, seq)])
+                    .expect("fresh ui_read_markers TablePut must succeed");
+                let got = fresh.table_get::<UiReadMarker>(pk.as_str()).unwrap().unwrap();
+                let expected = if seq == 5 { 10 } else { seq };
+                assert_eq!(got.last_read_seq, expected, "monotonic clamp after seq={seq}");
+            }
+            watcher_cursor_set(&fresh, "lead", 42).expect("fresh watcher_cursor_set must succeed");
+            assert_eq!(watcher_cursor_get(&fresh, "lead").unwrap(), Some(42));
+        }
+    })
+    .await
+    .unwrap();
+    drop(fresh);
+
+    // 3. Pre-existing legacy policy:table_rules reproduces `unknown column 'updated_at_ms'` before
+    //    upgrade, stays untouched on read-only SQLite open, then migrates in place on read-write
+    //    SQLite reopen WITHOUT re-running `imp state seed`, preserving unrelated overlay rules.
+    let legacy_overlay_path = tmp.path().join("legacy_overlay.json");
+    let legacy_overlay = json!({
+        "policy:table_rules": {
+            "tables": {
+                "ui_read_markers": {
+                    "pk_format": {
+                        "kind": "self_length_prefixed",
+                        "prefix": "rm:",
+                        "principal_col": "principal",
+                        "scope_col": "scope",
+                        "id_col": "target_id",
+                        "max_scope_bytes": 256
+                    },
+                    "caller_col": "principal",
+                    "target_node_checks": [{
+                        "col": "target_id",
+                        "must_exist": true,
+                        "check_scope_acl_read": true,
+                        "check_scope_acl_write": false,
+                        "required_tags": []
+                    }],
+                    "non_negative_cols": ["last_seq"],
+                    "monotonic_max_cols": ["last_seq"],
+                    "stamp_now_cols": ["updated_at_ms"]
+                },
+                "watcher_cursors": {
+                    "pk_format": {
+                        "kind": "composite_delimited",
+                        "delimiter": ":",
+                        "parts": [
+                            { "col": "agent", "kind": "caller" },
+                            { "col": "channel", "kind": "non_empty" }
+                        ]
+                    },
+                    "caller_col": "agent",
+                    "acl_scope_col": {
+                        "col": "channel",
+                        "strip_prefix": "channel:",
+                        "require_read": true,
+                        "require_write": false
+                    },
+                    "non_negative_cols": ["last_seq"],
+                    "monotonic_max_cols": ["last_seq"],
+                    "stamp_now_cols": ["updated_at_ms"]
+                },
+                "alpha_custom": { "reject_untrusted_provenance": true }
+            }
+        }
+    });
+    fs::write(&legacy_overlay_path, serde_json::to_vec(&legacy_overlay).unwrap()).unwrap();
+    let legacy_docs =
+        compose_policy_docs(DEFAULT_SEED_PROFILE, std::slice::from_ref(&legacy_overlay_path))
+            .unwrap();
+    let legacy_mem = in_memory_store();
+    seed_policy_docs_into_store(
+        &legacy_mem,
+        &store_caller(),
+        &legacy_docs,
+        &SeedApplyOpts {
+            profile: DEFAULT_SEED_PROFILE.into(),
+            dry_run: false,
+            multi_user: None,
+            owner: None,
+        },
+    )
+    .unwrap();
+    ensure_read_marker_table(&legacy_mem).unwrap();
+    let err = legacy_mem
+        .commit_as(&owner, &[], &[read_marker_put_op(DEFAULT_HUMAN_PRINCIPAL, scope, 7)])
+        .expect_err("legacy policy must reproduce updated_at_ms failure");
+    assert!(
+        err.to_string().contains("unknown column 'updated_at_ms' for table 'ui_read_markers'"),
+        "unexpected legacy error: {err}"
+    );
+    let wc_err = watcher_cursor_set(&legacy_mem, "lead", 11)
+        .expect_err("legacy watcher_cursors policy must fail");
+    assert!(
+        wc_err.contains("updated_at_ms") || wc_err.contains("cannot modify row"),
+        "unexpected legacy watcher_cursors error: {wc_err}"
+    );
+    assert!(migrate_legacy_seeded_table_rules(&legacy_mem).unwrap());
+    assert!(!migrate_legacy_seeded_table_rules(&legacy_mem).unwrap());
+
+    let legacy_db = tmp.path().join("legacy.db");
+    let seed_legacy = isolated_imp_cmd(&home, &state)
+        .args([
+            "state",
+            "--state",
+            legacy_db.to_str().unwrap(),
+            "seed",
+            "--extra-policy-file",
+            legacy_overlay_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("seed legacy sqlite db");
+    assert!(seed_legacy.status.success(), "{}", String::from_utf8_lossy(&seed_legacy.stderr));
+
+    let legacy_ro = open_sqlite_store_at(&legacy_db, true).await.unwrap();
+    let ver_before = tokio::task::spawn_blocking(move || {
+        let node = legacy_ro.node_get(POLICY_TABLE_RULES).unwrap().unwrap();
+        assert_eq!(
+            node.body["tables"]["ui_read_markers"]["stamp_now_cols"],
+            json!(["updated_at_ms"]),
+            "read-only open must not mutate legacy policy:table_rules"
+        );
+        node.version
+    })
+    .await
+    .unwrap();
+
+    let upgraded = open_sqlite_store_at(&legacy_db, false).await.unwrap();
+    let ver_after = tokio::task::spawn_blocking(move || {
+        let policy_node = upgraded.node_get(POLICY_TABLE_RULES).unwrap().unwrap();
+        assert_eq!(policy_node.version, ver_before + 1, "expected single migration commit");
+        assert_eq!(
+            policy_node.body["tables"]["alpha_custom"]["reject_untrusted_provenance"],
+            json!(true),
+            "unrelated overlay rule must be preserved"
+        );
+        assert!(
+            policy_node.body["tables"]["ui_read_markers"]["stamp_now_cols"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "migrated ui_read_markers must drop updated_at_ms: {}",
+            policy_node.body["tables"]["ui_read_markers"]
+        );
+        ensure_read_marker_table(&upgraded).unwrap();
+        for (seq, expected) in [(15, 15), (3, 15), (30, 30)] {
+            upgraded
+                .commit_as(&owner, &[], &[read_marker_put_op(DEFAULT_HUMAN_PRINCIPAL, scope, seq)])
+                .expect("migrated ui_read_markers TablePut must succeed");
+            let got = upgraded.table_get::<UiReadMarker>(pk.as_str()).unwrap().unwrap();
+            assert_eq!(got.last_read_seq, expected);
+        }
+        watcher_cursor_set(&upgraded, "lead", 77).expect("migrated watcher_cursor_set must succeed");
+        assert_eq!(watcher_cursor_get(&upgraded, "lead").unwrap(), Some(77));
+        policy_node.version
+    })
+    .await
+    .unwrap();
+
+    // Second read-write reopen is a zero-commit no-op.
+    let reopened = open_sqlite_store_at(&legacy_db, false).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(reopened.node_get(POLICY_TABLE_RULES).unwrap().unwrap().version, ver_after);
+    })
+    .await
+    .unwrap();
+}
