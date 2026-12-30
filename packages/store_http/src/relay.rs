@@ -1,10 +1,13 @@
 //! Authenticated, principal-isolated ephemeral WebMCP UI-drive relay
 //! (`/api/v1/relay/*`, `specs/service-topology.md` §5.4).
 
-use crate::auth::{AuthContext, Principal};
+use crate::auth::{
+    check_auth_backend_active, identity_revocation_token, is_store_member_active_async,
+    AuthContext, Principal,
+};
 use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
 use crate::handlers::json_no_store;
-use crate::server::{run_blocking, AppState};
+use crate::server::AppState;
 use axum::body::to_bytes;
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -1753,7 +1756,9 @@ pub(crate) async fn handle_relay_events(
     let backend = Arc::clone(state.store.backend());
     let server_mu = state.server_auth.is_multi_user();
     let auth_backend = Arc::clone(&state.auth_backend);
-    let rev_token = auth_backend.revocation_token(&auth.identity);
+    let rev_token = identity_revocation_token(auth_backend.as_ref(), &auth.identity);
+    let mut acl_epoch_rx = state.sse_hub.subscribe_acl_epoch();
+    let _ = *acl_epoch_rx.borrow_and_update();
     let hb_dur = Duration::from_millis(state.config.sse_heartbeat_ms);
     let rev_dur = Duration::from_millis(state.config.sse_revocation_poll_ms);
     let principal = auth.identity.principal.as_str().to_string();
@@ -1777,6 +1782,7 @@ pub(crate) async fn handle_relay_events(
         rev.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown.cancelled() => return,
                 _ = tx.closed() => return,
                 _ = async {
@@ -1786,6 +1792,34 @@ pub(crate) async fn handle_relay_events(
                         std::future::pending::<()>().await;
                     }
                 } => return,
+                acl_res = acl_epoch_rx.changed() => {
+                    if acl_res.is_err() || auth.identity.is_expired_at(epoch_now_ms()) {
+                        return;
+                    }
+                    if !is_store_member_active_async(&backend, server_mu, &auth.identity, false)
+                        .await
+                    {
+                        return;
+                    }
+                }
+                _ = rev.tick() => {
+                    let now_ms = epoch_now_ms();
+                    if auth.identity.is_expired_at(now_ms) {
+                        return;
+                    }
+                    if !matches!(
+                        check_auth_backend_active(auth_backend.as_ref(), &auth.identity, now_ms)
+                            .await,
+                        Ok(true)
+                    ) {
+                        return;
+                    }
+                    if !is_store_member_active_async(&backend, server_mu, &auth.identity, false)
+                        .await
+                    {
+                        return;
+                    }
+                }
                 maybe = drive_rx.recv() => {
                     let Some(frame) = maybe else { return; };
                     let data = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".into());
@@ -1797,28 +1831,6 @@ pub(crate) async fn handle_relay_events(
                 _ = hb.tick() => {
                     let ev = Event::default().event("heartbeat").data("{}");
                     if tx.send(Ok(ev)).await.is_err() {
-                        return;
-                    }
-                }
-                _ = rev.tick() => {
-                    if auth.identity.is_expired_at(epoch_now_ms()) {
-                        return;
-                    }
-                    if let Ok(false) | Err(_) = auth_backend.is_active(&auth.identity).await {
-                        return;
-                    }
-                    let backend_check = Arc::clone(&backend);
-                    let id_check = auth.identity.clone();
-                    let member_active = run_blocking(move || {
-                        crate::auth::is_store_member_active_for_identity(
-                            backend_check.as_ref(),
-                            server_mu,
-                            &id_check,
-                        )
-                        .map_err(|_| ApiError::internal())
-                    })
-                    .await;
-                    if let Ok(false) | Err(_) = member_active {
                         return;
                     }
                 }

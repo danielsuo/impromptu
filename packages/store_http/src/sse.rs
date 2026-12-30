@@ -1,7 +1,10 @@
 //! Bounded shared SSE event ring, single-tailer fanout hub, batched per-viewer
 //! ACL filtering, `Last-Event-ID` resume, and `resync` gap recovery.
 
-use crate::auth::AuthContext;
+use crate::auth::{
+    check_auth_backend_active, identity_revocation_token, is_store_member_active_async,
+    AuthContext, AuthenticatedIdentity,
+};
 use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
 use crate::handlers::QueryRequest;
 use crate::rev_index::{write_rev_checkpoint_atomic, RevIndex, RevScope};
@@ -270,6 +273,7 @@ pub(crate) struct SseHub {
     catchup_gate: AsyncMutex<()>,
     gen_tx: watch::Sender<u64>,
     scope_epoch_tx: watch::Sender<u64>,
+    acl_epoch_tx: watch::Sender<u64>,
     acl_epoch: AtomicU64,
     acl_floor_seq: AtomicU64,
     seen_acl_event_seqs: Mutex<BTreeSet<u64>>,
@@ -299,8 +303,10 @@ impl SseHub {
         acl_floor_seq: u64,
         rev_index: RevIndex,
     ) -> Self {
+        let initial_acl_epoch = acl_epoch.max(1);
         let (gen_tx, _) = watch::channel(0u64);
         let (scope_epoch_tx, _) = watch::channel(0u64);
+        let (acl_epoch_tx, _) = watch::channel(initial_acl_epoch);
         let mut seen = BTreeSet::new();
         for seq in seen_acl_seqs {
             if seq > 0 {
@@ -317,7 +323,8 @@ impl SseHub {
             catchup_gate: AsyncMutex::new(()),
             gen_tx,
             scope_epoch_tx,
-            acl_epoch: AtomicU64::new(acl_epoch.max(1)),
+            acl_epoch_tx,
+            acl_epoch: AtomicU64::new(initial_acl_epoch),
             acl_floor_seq: AtomicU64::new(acl_floor_seq),
             seen_acl_event_seqs: Mutex::new(seen),
             tailer_started: AtomicBool::new(false),
@@ -400,8 +407,20 @@ impl SseHub {
 
     pub(crate) fn bump_acl_epoch(&self) -> u64 {
         let next = self.acl_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify_acl_epoch(next);
         self.bump_gen();
         next
+    }
+
+    fn notify_acl_epoch(&self, next: u64) {
+        self.acl_epoch_tx.send_if_modified(|cur| {
+            if next > *cur {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Bumps the ACL epoch at most once per recently committed event sequence
@@ -441,6 +460,10 @@ impl SseHub {
 
     pub(crate) fn subscribe_scope_epoch(&self) -> watch::Receiver<u64> {
         self.scope_epoch_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_acl_epoch(&self) -> watch::Receiver<u64> {
+        self.acl_epoch_tx.subscribe()
     }
 
     /// Wakes all open `ScopeToken`-bound SSE streams to immediately re-verify
@@ -557,12 +580,13 @@ impl SseHub {
         // `drained.meta.head_seq` so any reader observing `is_rev_caught_up`
         // is guaranteed to observe the updated `acl_epoch`.
         let mut bumped = self.record_acl_events(&acl_seqs);
+        let mut skipped_acl_epoch = None;
         let rev_skipped = {
             let mut idx = lock_or_recover(&self.rev_index);
             let skipped =
                 idx.apply_catchup(&drained.meta, drained.reset_start_after, &drained.events);
             if skipped && authorizer.is_some() && !bumped {
-                self.acl_epoch.fetch_add(1, Ordering::AcqRel);
+                skipped_acl_epoch = Some(self.acl_epoch.fetch_add(1, Ordering::AcqRel) + 1);
                 bumped = true;
             }
             skipped
@@ -572,6 +596,9 @@ impl SseHub {
             || drained.events.iter().any(event_touches_scope_descriptor);
         if scope_desc_changed {
             self.notify_scope_epoch_change();
+        }
+        if let Some(next) = skipped_acl_epoch {
+            self.notify_acl_epoch(next);
         }
         if rev_skipped && bumped {
             self.bump_gen();
@@ -1089,6 +1116,7 @@ struct SubscriberCursor {
     expected_schema: u64,
     acl_epoch: u64,
     cache: HashMap<String, bool>,
+    identity: AuthenticatedIdentity,
     scoped_store: Option<Store>,
     scope_epoch_rx: Option<watch::Receiver<u64>>,
 }
@@ -1100,6 +1128,22 @@ async fn is_scoped_store_live_async(scoped: Option<&Store>) -> bool {
     run_blocking(move || check_scoped_store_live(&store))
         .await
         .is_ok()
+}
+
+async fn is_subscriber_member_live(
+    state: &AppState,
+    identity: &AuthenticatedIdentity,
+    scoped: Option<&Store>,
+) -> bool {
+    !identity.is_expired_at(state.store.backend().now_ms())
+        && is_scoped_store_live_async(scoped).await
+        && is_store_member_active_async(
+            state.store.backend(),
+            state.server_auth.is_multi_user(),
+            identity,
+            scoped.is_some(),
+        )
+        .await
 }
 
 fn scope_expiry_sleep_dur(scoped: Option<&Store>) -> Option<Duration> {
@@ -1141,10 +1185,14 @@ async fn drain_subscriber_once(
             else {
                 return false;
             };
-            if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+            let observed_acl = state.sse_hub.acl_epoch();
+            if !is_subscriber_member_live(state, &sub.identity, sub.scoped_store.as_ref()).await {
                 return false;
             }
-            sub.acl_epoch = state.sse_hub.acl_epoch();
+            if state.sse_hub.acl_epoch() != observed_acl {
+                continue;
+            }
+            sub.acl_epoch = observed_acl;
             let req_since = sub.cursor;
             sub.cursor = meta.head_seq;
             sub.expected_uid = meta.store_uid.clone();
@@ -1295,6 +1343,9 @@ async fn drain_subscriber_once(
 
         if batch.is_empty() {
             sub.cursor = covered_through;
+            if state.sse_hub.acl_epoch() != sub.acl_epoch {
+                continue;
+            }
             return true;
         }
 
@@ -1336,14 +1387,19 @@ async fn drain_subscriber_once(
         sub.cache = next_cache;
         match outcome {
             FilteredBatch::AclChanged => {
-                if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                let observed_acl = state.sse_hub.acl_epoch();
+                if !is_subscriber_member_live(state, &sub.identity, sub.scoped_store.as_ref()).await
+                {
                     return false;
+                }
+                if state.sse_hub.acl_epoch() != observed_acl {
+                    continue;
                 }
                 let req_since = sub.cursor;
                 sub.cursor = meta.head_seq;
                 sub.expected_uid = meta.store_uid.clone();
                 sub.expected_schema = meta.schema_version;
-                sub.acl_epoch = state.sse_hub.acl_epoch();
+                sub.acl_epoch = observed_acl;
                 return send_resync(
                     tx,
                     &meta,
@@ -1355,7 +1411,26 @@ async fn drain_subscriber_once(
                 .await;
             }
             FilteredBatch::Events(visible) => {
+                let mut checked_acl = sub.acl_epoch;
                 for ev in &visible {
+                    loop {
+                        let observed_acl = state.sse_hub.acl_epoch();
+                        if observed_acl == checked_acl {
+                            break;
+                        }
+                        if sub.identity.is_expired_at(state.store.backend().now_ms())
+                            || !is_store_member_active_async(
+                                state.store.backend(),
+                                state.server_auth.is_multi_user(),
+                                &sub.identity,
+                                sub.scoped_store.is_some(),
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                        checked_acl = observed_acl;
+                    }
                     if let Some(ref scoped) = sub.scoped_store {
                         let expired = scoped
                             .scope_token()
@@ -1379,7 +1454,7 @@ async fn drain_subscriber_once(
                     }
                 }
                 sub.cursor = covered_through;
-                if sub.cursor >= meta.head_seq {
+                if sub.cursor >= meta.head_seq && state.sse_hub.acl_epoch() == sub.acl_epoch {
                     return true;
                 }
             }
@@ -1406,14 +1481,10 @@ pub(crate) async fn handle_events(
         .sse_hub
         .catchup(&state.store, state.server_auth.read_authorizer())
         .await?;
-    let initial_acl_epoch = state.sse_hub.acl_epoch();
     let _ = *gen_rx.borrow_and_update();
+    let initial_acl_epoch = state.sse_hub.acl_epoch();
 
-    let revoke_token = if auth.identity.from_scope_token_only {
-        None
-    } else {
-        state.auth_backend.revocation_token(&auth.identity)
-    };
+    let revoke_token = identity_revocation_token(state.auth_backend.as_ref(), &auth.identity);
     if revoke_token
         .as_ref()
         .is_some_and(CancellationToken::is_cancelled)
@@ -1439,7 +1510,7 @@ pub(crate) async fn handle_events(
     let stream_shutdown = state.shutdown.clone();
 
     let producer = async move {
-        if !is_scoped_store_live_async(scoped_store.as_ref()).await {
+        if !is_subscriber_member_live(&state, &identity, scoped_store.as_ref()).await {
             return;
         }
         // `hello` intentionally omits `id:` so a disconnect mid-replay never
@@ -1465,6 +1536,7 @@ pub(crate) async fn handle_events(
                 .unwrap_or(initial_meta.schema_version),
             acl_epoch: initial_acl_epoch,
             cache: HashMap::new(),
+            identity,
             scoped_store,
             scope_epoch_rx,
         };
@@ -1530,43 +1602,29 @@ pub(crate) async fn handle_events(
                     }
                 }
                 _ = revoke_poll.tick() => {
-                    if identity.is_expired_at(state.store.backend().now_ms()) {
+                    let now_ms = state.store.backend().now_ms();
+                    if sub.identity.is_expired_at(now_ms) {
                         break;
                     }
                     if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
                         break;
                     }
-                    if !identity.from_scope_token_only {
-                        match state.auth_backend.is_active(&identity).await {
-                            Ok(true) => {}
-                            Ok(false) | Err(_) => break,
-                        }
+                    if !matches!(
+                        check_auth_backend_active(state.auth_backend.as_ref(), &sub.identity, now_ms)
+                            .await,
+                        Ok(true)
+                    ) {
+                        break;
                     }
-                    let backend = Arc::clone(state.store.backend());
-                    let server_mu = state.server_auth.is_multi_user();
-                    let id_check = identity.clone();
-                    let check_node_rev = sub.scoped_store.is_some();
-                    let member_active = run_blocking(move || {
-                        if check_node_rev
-                            && crate::auth::principal_node_revoked_reason(
-                                backend.as_ref(),
-                                &id_check.principal,
-                            )?
-                            .is_some()
-                        {
-                            return Ok(false);
-                        }
-                        crate::auth::is_store_member_active_for_identity(
-                            backend.as_ref(),
-                            server_mu,
-                            &id_check,
-                        )
-                        .map_err(|_| ApiError::internal())
-                    })
-                    .await;
-                    match member_active {
-                        Ok(true) => {}
-                        Ok(false) | Err(_) => break,
+                    if !is_store_member_active_async(
+                        state.store.backend(),
+                        state.server_auth.is_multi_user(),
+                        &sub.identity,
+                        sub.scoped_store.is_some(),
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
                 changed = gen_rx.changed() => {
@@ -1761,5 +1819,77 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["acl_epoch"].as_u64(), Some(hub.acl_epoch()));
         assert_eq!(hub.acl_epoch(), 1 + 8 * 15);
+    }
+
+    #[tokio::test]
+    async fn acl_epoch_watch_is_monotonic_and_notifies_on_catchup_rev_skip() {
+        struct SilentAcl;
+        impl ReadAuthorizer for SilentAcl {
+            fn name(&self) -> &str {
+                "silent-acl"
+            }
+            fn can_read_node(
+                &self,
+                _ctx: &impromptu_store::ReadAuthContext,
+                _node: &impromptu_core::state::Node,
+                _read: Option<&impromptu_store::StoreReadFn<'_>>,
+            ) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn on_event(&self, _ev: &StoreEvent) -> bool {
+                false
+            }
+        }
+
+        let hub = Arc::new(SseHub::with_rev_state(
+            16,
+            16,
+            0,
+            Vec::new(),
+            0,
+            RevIndex::with_limits(crate::rev_index::RevIndexLimits::default()),
+        ));
+        let mut rx = hub.subscribe_acl_epoch();
+        assert_eq!(*rx.borrow_and_update(), 1);
+        assert!(!rx.has_changed().unwrap());
+
+        // Out-of-order lower/equal notifications must not regress or wake subscribers.
+        let bumped = hub.bump_acl_epoch();
+        assert_eq!(bumped, 2);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), 2);
+        hub.notify_acl_epoch(1);
+        hub.notify_acl_epoch(2);
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow(), 2);
+
+        // Concurrent bumps leave watch value monotonically equal to final atomic acl_epoch.
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let h = Arc::clone(&hub);
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    h.bump_acl_epoch();
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let expected = 2 + 8 * 25;
+        assert_eq!(hub.acl_epoch(), expected);
+        assert_eq!(*rx.borrow_and_update(), expected);
+
+        // catchup rev_skipped (store switch) with a ReadAuthorizer whose on_event returns false
+        // bumps acl_epoch and notifies acl_epoch_tx.
+        let authz: Arc<dyn ReadAuthorizer> = Arc::new(SilentAcl);
+        let store_a = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
+        let store_b = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
+        hub.catchup(&store_a, Some(&authz)).await.unwrap();
+        assert!(!rx.has_changed().unwrap());
+        hub.catchup(&store_b, Some(&authz)).await.unwrap();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(hub.acl_epoch(), expected + 1);
+        assert_eq!(*rx.borrow_and_update(), expected + 1);
     }
 }

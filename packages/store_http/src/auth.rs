@@ -309,6 +309,10 @@ pub struct AuthenticatedIdentity {
     /// True when authenticated solely by a signed `st1.*` `ScopeToken` (no
     /// underlying `AuthBackend` session to poll on SSE).
     pub(crate) from_scope_token_only: bool,
+    /// True when authenticated by a sessionless ambient SSO transport (trusted
+    /// reverse-proxy header or Tailscale Serve Unix socket), with no underlying
+    /// `AuthBackend` session to poll.
+    pub(crate) from_ambient_auth: bool,
 }
 
 impl AuthenticatedIdentity {
@@ -330,11 +334,18 @@ impl AuthenticatedIdentity {
             is_scoped_token: false,
             token_mode: None,
             from_scope_token_only: false,
+            from_ambient_auth: false,
         }
     }
 
     pub fn is_expired_at(&self, now_ms: i64) -> bool {
         self.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+    }
+
+    /// Returns `true` when this identity is backed by an [`AuthBackend`]
+    /// session whose `is_active` and `revocation_token` must be consulted.
+    pub(crate) fn has_auth_backend_session(&self) -> bool {
+        !self.from_scope_token_only && !self.from_ambient_auth
     }
 }
 
@@ -413,6 +424,32 @@ pub trait AuthBackend: Send + Sync + 'static {
     fn revocation_token(&self, _identity: &AuthenticatedIdentity) -> Option<CancellationToken> {
         None
     }
+}
+
+/// Checks live credential validity, skipping `auth_backend` (and checking only
+/// `is_expired_at`) for sessionless ambient or `ScopeToken`-only identities,
+/// while forwarding backend-backed identities directly without short-circuiting.
+pub(crate) async fn check_auth_backend_active(
+    auth_backend: &dyn AuthBackend,
+    identity: &AuthenticatedIdentity,
+    now_ms: i64,
+) -> Result<bool, AuthError> {
+    if !identity.has_auth_backend_session() {
+        return Ok(!identity.is_expired_at(now_ms));
+    }
+    auth_backend.is_active(identity).await
+}
+
+/// Returns `auth_backend`'s live revocation token only for identities backed by
+/// an [`AuthBackend`] session.
+pub(crate) fn identity_revocation_token(
+    auth_backend: &dyn AuthBackend,
+    identity: &AuthenticatedIdentity,
+) -> Option<CancellationToken> {
+    if !identity.has_auth_backend_session() {
+        return None;
+    }
+    auth_backend.revocation_token(identity)
 }
 
 /// Default fail-closed [`AuthBackend`] that rejects every credential with `401`.
@@ -822,6 +859,7 @@ impl AuthBackend for DigestTokenAuthBackend {
             is_scoped_token: false,
             token_mode: None,
             from_scope_token_only: false,
+            from_ambient_auth: false,
         })
     }
 
@@ -2195,6 +2233,30 @@ pub(crate) fn is_store_member_active_for_identity(
     }
 }
 
+/// Runs [`is_store_member_active_for_identity`] (and optionally
+/// [`principal_node_revoked_reason`]) off the async runtime thread, failing
+/// closed (`false`) on inactive status or any backend/join error.
+pub(crate) async fn is_store_member_active_async(
+    backend: &Arc<dyn StoreBackend>,
+    server_multi_user: bool,
+    identity: &AuthenticatedIdentity,
+    check_node_rev: bool,
+) -> bool {
+    let backend = Arc::clone(backend);
+    let id_check = identity.clone();
+    let res = run_blocking(move || {
+        if check_node_rev
+            && principal_node_revoked_reason(backend.as_ref(), &id_check.principal)?.is_some()
+        {
+            return Ok(false);
+        }
+        is_store_member_active_for_identity(backend.as_ref(), server_multi_user, &id_check)
+            .map_err(|_| ApiError::internal())
+    })
+    .await;
+    matches!(res, Ok(true))
+}
+
 fn authenticate_proxy_header(
     headers: &HeaderMap,
     proxy_cfg: &ProxyAuthConfig,
@@ -2224,6 +2286,7 @@ fn authenticate_proxy_header(
     );
     identity.device_scope = Some(proxy_cfg.default_scope);
     identity.is_external_sso = true;
+    identity.from_ambient_auth = true;
     Ok(identity)
 }
 
@@ -2394,6 +2457,7 @@ async fn auth_middleware_inner(
         );
         id.device_scope = Some(outcome.device_scope);
         id.is_external_sso = true;
+        id.from_ambient_auth = true;
         id
     } else if trusted_proxy && !is_funnel && state.config.auth.proxy.enabled {
         let proxy_hdr = state.config.auth.proxy.header.trim();
@@ -3642,5 +3706,323 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ambient_provenance_skips_auth_backend_and_backend_sso_stays_polled() {
+        use crate::scoped_tokens::{ScopedTokenConfig, ScopedTokenStore};
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let stub = StubActiveAuth::with_opts(
+            Err(AuthError::Internal("secret-stub-err".into())),
+            None,
+            Some(cancelled.clone()),
+        );
+        let stub_dyn: &dyn AuthBackend = stub.as_ref();
+        let deny = DenyAllAuthBackend::new("inst_amb");
+        let digest = Arc::new(DigestTokenAuthBackend::new("inst_amb"));
+
+        // Proxy-header ambient identity sets from_ambient_auth = true and skips AuthBackend.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-auth-request-email", HeaderValue::from_static("alice@example.com"));
+        let proxy_cfg = ProxyAuthConfig {
+            enabled: true,
+            header: "x-auth-request-email".into(),
+            allowed_domains: vec!["example.com".into()],
+            default_scope: DeviceScope::Owner,
+        };
+        let mut proxy_id = authenticate_proxy_header(&headers, &proxy_cfg, true).unwrap();
+        assert!(proxy_id.from_ambient_auth);
+        assert!(proxy_id.is_external_sso);
+        assert!(!proxy_id.from_scope_token_only);
+        assert!(!proxy_id.has_auth_backend_session());
+        assert_eq!(check_auth_backend_active(stub_dyn, &proxy_id, 1_000).await, Ok(true));
+        assert_eq!(check_auth_backend_active(&deny, &proxy_id, 1_000).await, Ok(true));
+        assert_eq!(check_auth_backend_active(digest.as_ref(), &proxy_id, 1_000).await, Ok(true));
+        assert!(identity_revocation_token(stub_dyn, &proxy_id).is_none());
+        proxy_id.expires_at_ms = Some(1_000);
+        assert_eq!(check_auth_backend_active(stub_dyn, &proxy_id, 999).await, Ok(true));
+        assert_eq!(check_auth_backend_active(stub_dyn, &proxy_id, 1_000).await, Ok(false));
+        assert_eq!(check_auth_backend_active(stub_dyn, &proxy_id, 1_001).await, Ok(false));
+        assert_eq!((stub.calls(), stub.token_calls()), (0, 0));
+
+        // Scope-token-only identity also skips AuthBackend and checks expiry.
+        let mut scope_only = mk_id("human:alice", AuthScope::Peer, None, None);
+        scope_only.from_scope_token_only = true;
+        scope_only.expires_at_ms = Some(500);
+        assert!(!scope_only.from_ambient_auth);
+        assert!(!scope_only.has_auth_backend_session());
+        assert_eq!(check_auth_backend_active(stub_dyn, &scope_only, 499).await, Ok(true));
+        assert_eq!(check_auth_backend_active(stub_dyn, &scope_only, 500).await, Ok(false));
+        assert!(identity_revocation_token(stub_dyn, &scope_only).is_none());
+        assert_eq!((stub.calls(), stub.token_calls()), (0, 0));
+
+        // Backend-backed identity forwards directly without short-circuiting on now_ms expiry.
+        let mut expired_backend = mk_sso_id("human:alice", AuthScope::Owner, None, None);
+        expired_backend.expires_at_ms = Some(1);
+        assert!(!expired_backend.from_ambient_auth);
+        assert!(expired_backend.has_auth_backend_session());
+        assert_eq!(
+            check_auth_backend_active(stub_dyn, &expired_backend, 9_999).await,
+            Err(AuthError::Internal("secret-stub-err".into()))
+        );
+        assert!(identity_revocation_token(stub_dyn, &expired_backend).unwrap().is_cancelled());
+        assert_eq!((stub.calls(), stub.token_calls()), (1, 1));
+
+        // DigestTokenAuthBackend (primary) and OIDC (ChainAuthBackend secondary, is_external_sso).
+        let now = epoch_now_ms();
+        let pri_sid = digest
+            .insert(
+                "pri-tok",
+                TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+            )
+            .unwrap();
+        let pri_id = digest
+            .authenticate(&AuthCredential::Bearer(Zeroizing::new("pri-tok".into())))
+            .await
+            .unwrap();
+        assert!(!pri_id.from_ambient_auth && pri_id.has_auth_backend_session());
+        let pri_tok = identity_revocation_token(digest.as_ref(), &pri_id).unwrap();
+        assert_eq!(check_auth_backend_active(digest.as_ref(), &pri_id, now).await, Ok(true));
+        assert!(digest.revoke_session(&pri_sid));
+        assert!(pri_tok.is_cancelled());
+        assert_eq!(check_auth_backend_active(digest.as_ref(), &pri_id, now).await, Ok(false));
+
+        let oidc = Arc::new(DigestTokenAuthBackend::new("inst_amb"));
+        let mut oidc_grant =
+            TokenGrant::session_cookie(Principal::parse("human:alice").unwrap(), AuthScope::Owner);
+        oidc_grant.is_external_sso = true;
+        let oidc_sid = oidc.insert("oidc-tok", oidc_grant).unwrap();
+        let chain = ChainAuthBackend::new(Arc::new(deny), oidc.clone());
+        let oidc_id = chain
+            .authenticate(&AuthCredential::SessionCookie(Zeroizing::new("oidc-tok".into())))
+            .await
+            .unwrap();
+        assert!(oidc_id.is_external_sso && oidc_id.from_chain_secondary);
+        assert!(!oidc_id.from_ambient_auth && oidc_id.has_auth_backend_session());
+        let oidc_tok = identity_revocation_token(&chain, &oidc_id).unwrap();
+        assert_eq!(check_auth_backend_active(&chain, &oidc_id, now).await, Ok(true));
+        assert!(oidc.revoke_session(&oidc_sid));
+        assert!(oidc_tok.is_cancelled());
+        assert_eq!(check_auth_backend_active(&chain, &oidc_id, now).await, Ok(false));
+
+        // SSO-minted DeviceAuthStore bearer and Tailscale-style web cookies.
+        let dir = tempfile::TempDir::new().unwrap();
+        let dev = Arc::new(DeviceAuthStore::open(dir.path()).unwrap());
+        let comp = CompositeAuthBackend::new(
+            Arc::new(DenyAllAuthBackend::new(dev.instance_id())),
+            Arc::clone(&dev),
+        );
+        let pair = dev
+            .issue_direct_sso_device_tokens(
+                "human:alice",
+                DeviceScope::Owner,
+                Some("phone"),
+                None,
+                None,
+                dev.instance_id(),
+            )
+            .unwrap();
+        let dev_id = comp
+            .authenticate(&AuthCredential::Bearer(Zeroizing::new(pair.access_token)))
+            .await
+            .unwrap();
+        assert!(dev_id.is_external_sso && dev_id.from_device_auth);
+        assert!(!dev_id.from_ambient_auth && dev_id.has_auth_backend_session());
+        let dev_tok = identity_revocation_token(&comp, &dev_id).unwrap();
+        assert_eq!(check_auth_backend_active(&comp, &dev_id, now).await, Ok(true));
+        dev.revoke_device(&pair.device_id).unwrap();
+        assert!(dev_tok.is_cancelled());
+        assert_eq!(check_auth_backend_active(&comp, &dev_id, now).await, Ok(false));
+
+        let bundle = dev
+            .issue_direct_web_cookies(
+                "human:alice",
+                DeviceScope::Owner,
+                Some("ts-web"),
+                None,
+                Some("alice@example.com".into()),
+            )
+            .unwrap();
+        let web_sess = comp
+            .authenticate(&AuthCredential::SessionCookie(bundle.session_token.clone()))
+            .await
+            .unwrap();
+        let web_dev = comp
+            .authenticate(&AuthCredential::DeviceCookie(bundle.device_token.clone()))
+            .await
+            .unwrap();
+        for wid in [&web_sess, &web_dev] {
+            assert!(wid.from_device_auth && !wid.from_ambient_auth && wid.has_auth_backend_session());
+            assert_eq!(check_auth_backend_active(&comp, wid, now).await, Ok(true));
+        }
+        let web_tok = identity_revocation_token(&comp, &web_dev).unwrap();
+        dev.revoke_device(&bundle.device_id).unwrap();
+        assert!(web_tok.is_cancelled());
+        assert_eq!(check_auth_backend_active(&comp, &web_sess, now).await, Ok(false));
+        assert_eq!(check_auth_backend_active(&comp, &web_dev, now).await, Ok(false));
+
+        // ScopedTokenStore identity stays backend-backed.
+        let scoped = Arc::new(
+            ScopedTokenStore::in_memory(
+                "inst_amb",
+                "0123456789abcdef0123456789abcdef",
+                ScopedTokenConfig::default(),
+            )
+            .unwrap(),
+        );
+        let issued = scoped
+            .issue_member_tokens("human:alice", "member", TokenAccessMode::Rw, None)
+            .unwrap();
+        let sc_chain = ScopedChainAuthBackend::new(
+            Arc::clone(&scoped),
+            Arc::new(DenyAllAuthBackend::new("inst_amb")),
+        );
+        let sc_id = sc_chain
+            .authenticate(&AuthCredential::Bearer(Zeroizing::new(issued.access_token)))
+            .await
+            .unwrap();
+        assert!(sc_id.is_scoped_token && !sc_id.from_ambient_auth && sc_id.has_auth_backend_session());
+        let sc_tok = identity_revocation_token(&sc_chain, &sc_id).unwrap();
+        assert_eq!(check_auth_backend_active(&sc_chain, &sc_id, now).await, Ok(true));
+        scoped.revoke_member("human:alice").unwrap();
+        assert!(sc_tok.is_cancelled());
+        assert_eq!(check_auth_backend_active(&sc_chain, &sc_id, now).await, Ok(false));
+
+        // is_store_member_active_async: check_node_rev toggle in SingleUser + fail-closed errors.
+        let fb = Arc::new(AuthFaultBackend::new());
+        let fb_dyn: Arc<dyn StoreBackend> = fb.clone();
+        let peer = mk_id("human:peer", AuthScope::Peer, None, None);
+        fb.inner
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("human:peer".into()),
+                    tags: vec!["disabled".into()],
+                    owner: "human:peer".into(),
+                    body: json!({}),
+                }],
+            )
+            .unwrap();
+        assert!(is_store_member_active_async(&fb_dyn, false, &peer, false).await);
+        assert!(!is_store_member_active_async(&fb_dyn, false, &peer, true).await);
+        assert!(!is_store_member_active_async(&fb_dyn, true, &peer, false).await);
+        fb.set(Some(("human:peer", NodeOverride::Err("boom"))));
+        assert!(!is_store_member_active_async(&fb_dyn, false, &peer, true).await);
+        assert!(!is_store_member_active_async(&fb_dyn, true, &peer, false).await);
+    }
+
+    #[tokio::test]
+    async fn handle_audit_export_ambient_expiry_and_unscoped_guard() {
+        use crate::config::{ServerRole, StoreHttpConfig};
+        use crate::invites::InviteStore;
+        use crate::relay::RelayHub;
+        use crate::scoped_tokens::{ScopedTokenConfig, ScopedTokenStore};
+        use crate::sse::SseHub;
+        use crate::traces::TraceHub;
+        use axum::extract::{Extension, Query};
+        use impromptu_store::StoreServerAuth;
+        use std::sync::atomic::AtomicU16;
+
+        let backend = Arc::new(MemoryBackend::new());
+        seed_owner(&backend, "human:alice");
+        let store = Store::from_backend(backend.clone());
+        let uid = store.sync_meta().unwrap().store_uid;
+        let config = StoreHttpConfig::default();
+        let stub = StubActiveAuth::with_opts(
+            Err(AuthError::Internal("should-not-poll".into())),
+            None,
+            None,
+        );
+        let state = AppState {
+            store: store.clone(),
+            server_auth: StoreServerAuth::default().with_multi_user(true),
+            auth_backend: stub.clone(),
+            device_auth: None,
+            scoped_tokens: ScopedTokenStore::in_memory("inst_ae", &uid, ScopedTokenConfig::default())
+                .unwrap(),
+            invites: InviteStore::in_memory(&uid).unwrap(),
+            tailscale_bin: None,
+            bound_port: Arc::new(AtomicU16::new(0)),
+            op_renew_handler: None,
+            exchange_secret: [0x11u8; 32],
+            scope_token_secret: Arc::new(Zeroizing::new([0x22u8; 32])),
+            role: ServerRole::store(),
+            display_name: None,
+            server_version: "test".into(),
+            min_protocol_version: 1,
+            extra_capabilities: Arc::new(Vec::new()),
+            boot_id: "boot_test".into(),
+            rev_epoch: "rev_test".into(),
+            rev_state_dir: None,
+            sse_hub: Arc::new(SseHub::new(16, 16)),
+            trace_hub: Arc::new(TraceHub::new(&config.traces)),
+            relay_hub: Arc::new(RelayHub::new()),
+            push: None,
+            oidc: None,
+            shutdown: CancellationToken::new(),
+            config: Arc::new(config),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-auth-request-email", HeaderValue::from_static("alice@example.com"));
+        let proxy_cfg = ProxyAuthConfig {
+            enabled: true,
+            header: "x-auth-request-email".into(),
+            allowed_domains: vec!["example.com".into()],
+            default_scope: DeviceScope::Owner,
+        };
+        let mut id = authenticate_proxy_header(&headers, &proxy_cfg, true).unwrap();
+        let session =
+            StoreSessionAuth::for_principal(state.server_auth.clone(), "human:alice").unwrap();
+
+        // Active ambient owner succeeds with 0 is_active calls.
+        let ok = crate::audit_export::handle_audit_export(
+            State(state.clone()),
+            Extension(AuthContext {
+                identity: id.clone(),
+                session: session.clone(),
+                scoped_store: None,
+            }),
+            Query(Vec::new()),
+            HeaderMap::new(),
+        )
+        .await
+        .expect("active ambient owner audit export");
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(stub.calls(), 0);
+
+        // Scope-bound ambient owner is rejected by require_unscoped with 403 and 0 is_active calls.
+        let scoped_err = crate::audit_export::handle_audit_export(
+            State(state.clone()),
+            Extension(AuthContext {
+                identity: id.clone(),
+                session: session.clone(),
+                scoped_store: Some(store),
+            }),
+            Query(Vec::new()),
+            HeaderMap::new(),
+        )
+        .await
+        .expect_err("scoped ambient owner rejected");
+        assert_eq!(scoped_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(scoped_err.message, "route is unavailable with a scope token");
+        assert_eq!(stub.calls(), 0);
+
+        // Expired ambient owner gets 403 with 0 is_active calls.
+        id.expires_at_ms = Some(backend.now_ms());
+        let exp_err = crate::audit_export::handle_audit_export(
+            State(state),
+            Extension(AuthContext {
+                identity: id,
+                session,
+                scoped_store: None,
+            }),
+            Query(Vec::new()),
+            HeaderMap::new(),
+        )
+        .await
+        .expect_err("expired ambient owner rejected");
+        assert_eq!(exp_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(stub.calls(), 0);
     }
 }

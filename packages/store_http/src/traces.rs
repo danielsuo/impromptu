@@ -2,7 +2,10 @@
 //! (`POST /api/v1/traces`, `GET /api/v1/traces`, `GET /api/v1/traces/stream`),
 //! strictly isolated from Store `events.seq` (`INV-TOPO-13`, `OD-5`).
 
-use crate::auth::AuthContext;
+use crate::auth::{
+    check_auth_backend_active, identity_revocation_token, is_store_member_active_async,
+    AuthContext,
+};
 use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
 use crate::handlers::{extract_json, json_no_store};
 use crate::server::{run_blocking, AppState};
@@ -26,7 +29,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::sync::CancellationToken;
 
 /// Default maximum number of entries held in [`TraceRing`].
 pub const DEFAULT_TRACE_RING_CAPACITY: usize = 2_000;
@@ -980,13 +982,6 @@ pub(crate) async fn handle_traces_get(
     ))
 }
 
-fn check_revocation(
-    auth_backend: &Arc<dyn crate::auth::AuthBackend>,
-    identity: &crate::auth::AuthenticatedIdentity,
-) -> Option<CancellationToken> {
-    auth_backend.revocation_token(identity)
-}
-
 async fn filter_visible_traces(
     auth: &AuthContext,
     backend: &Arc<dyn StoreBackend>,
@@ -1066,6 +1061,8 @@ pub(crate) async fn handle_traces_stream(
     let backend = Arc::clone(state.store.backend());
     let server_mu = state.server_auth.is_multi_user();
     let auth_backend = Arc::clone(&state.auth_backend);
+    let mut acl_epoch_rx = state.sse_hub.subscribe_acl_epoch();
+    let _ = *acl_epoch_rx.borrow_and_update();
     let shutdown = state.shutdown.clone();
     let stream_shutdown = shutdown.clone();
     let heartbeat_dur = Duration::from_millis(state.config.sse_heartbeat_ms);
@@ -1074,7 +1071,7 @@ pub(crate) async fn handle_traces_stream(
 
     let producer = async move {
         let mut notify_rx = hub.notify_tx.subscribe();
-        let rev_token = check_revocation(&auth_backend, &auth.identity);
+        let rev_token = identity_revocation_token(auth_backend.as_ref(), &auth.identity);
         let now_ms = epoch_now_ms();
         let (head_seq, oldest_seq) = hub.head_and_oldest(now_ms);
         let hello = json!({
@@ -1115,6 +1112,12 @@ pub(crate) async fn handle_traces_stream(
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut rev_poll = tokio::time::interval(revocation_dur);
         rev_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        if auth.identity.is_expired_at(epoch_now_ms())
+            || !is_store_member_active_async(&backend, server_mu, &auth.identity, false).await
+        {
+            return;
+        }
 
         loop {
             loop {
@@ -1170,6 +1173,26 @@ pub(crate) async fn handle_traces_stream(
                                     Err(_) => return,
                                 };
                             for rec in visible {
+                                loop {
+                                    match acl_epoch_rx.has_changed() {
+                                        Ok(false) => break,
+                                        Err(_) => return,
+                                        Ok(true) => {
+                                            let _ = *acl_epoch_rx.borrow_and_update();
+                                            if auth.identity.is_expired_at(epoch_now_ms())
+                                                || !is_store_member_active_async(
+                                                    &backend,
+                                                    server_mu,
+                                                    &auth.identity,
+                                                    false,
+                                                )
+                                                .await
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
                                 let seq = rec.seq;
                                 let payload = serde_json::to_value(&rec).unwrap_or(Value::Null);
                                 if tx
@@ -1190,6 +1213,7 @@ pub(crate) async fn handle_traces_stream(
             }
 
             tokio::select! {
+                biased;
                 _ = shutdown.cancelled() => return,
                 _ = tx.closed() => return,
                 _ = async {
@@ -1199,6 +1223,34 @@ pub(crate) async fn handle_traces_stream(
                         std::future::pending::<()>().await;
                     }
                 } => return,
+                acl_res = acl_epoch_rx.changed() => {
+                    if acl_res.is_err() || auth.identity.is_expired_at(epoch_now_ms()) {
+                        return;
+                    }
+                    if !is_store_member_active_async(&backend, server_mu, &auth.identity, false)
+                        .await
+                    {
+                        return;
+                    }
+                }
+                _ = rev_poll.tick() => {
+                    let now_ms = epoch_now_ms();
+                    if auth.identity.is_expired_at(now_ms) {
+                        return;
+                    }
+                    if !matches!(
+                        check_auth_backend_active(auth_backend.as_ref(), &auth.identity, now_ms)
+                            .await,
+                        Ok(true)
+                    ) {
+                        return;
+                    }
+                    if !is_store_member_active_async(&backend, server_mu, &auth.identity, false)
+                        .await
+                    {
+                        return;
+                    }
+                }
                 changed = notify_rx.changed() => {
                     if changed.is_err() {
                         return;
@@ -1208,28 +1260,6 @@ pub(crate) async fn handle_traces_stream(
                     let (h, _) = hub.head_and_oldest(epoch_now_ms());
                     let payload = json!({ "head_seq": h });
                     if tx.send(sse_json_frame("heartbeat", None, &payload)).await.is_err() {
-                        return;
-                    }
-                }
-                _ = rev_poll.tick() => {
-                    if auth.identity.is_expired_at(epoch_now_ms()) {
-                        return;
-                    }
-                    if let Ok(false) | Err(_) = auth_backend.is_active(&auth.identity).await {
-                        return;
-                    }
-                    let backend_check = Arc::clone(&backend);
-                    let id_check = auth.identity.clone();
-                    let member_active = run_blocking(move || {
-                        crate::auth::is_store_member_active_for_identity(
-                            backend_check.as_ref(),
-                            server_mu,
-                            &id_check,
-                        )
-                        .map_err(|_| ApiError::internal())
-                    })
-                    .await;
-                    if let Ok(false) | Err(_) = member_active {
                         return;
                     }
                 }

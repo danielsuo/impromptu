@@ -3,7 +3,8 @@
 //! / `limit` pagination.
 
 use crate::auth::{
-    ct_eq, AuthContext, AuthError, Principal, DEVICE_COOKIE_NAME, SESSION_COOKIE_NAME,
+    check_auth_backend_active, ct_eq, AuthContext, AuthError, Principal, DEVICE_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
 };
 use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
 use crate::device_auth::{DeviceScope, DeviceSummary};
@@ -814,8 +815,15 @@ pub(crate) async fn handle_audit_export(
     Query(pairs): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     auth.require_owner()?;
-    match state.auth_backend.is_active(&auth.identity).await {
+    match check_auth_backend_active(
+        state.auth_backend.as_ref(),
+        &auth.identity,
+        state.store.backend().now_ms(),
+    )
+    .await
+    {
         Ok(true) => {}
         Err(AuthError::Internal(_)) => return Err(ApiError::internal()),
         Ok(false) | Err(_) => return Err(ApiError::forbidden()),

@@ -6208,7 +6208,7 @@ mod oidc_revocation_and_chain_isolation {
             .unwrap()
     }
 
-    async fn mint_oidc_cookie_as(
+    pub(super) async fn mint_oidc_cookie_as(
         http: &Client,
         base: &str,
         idp: &MockIdpState,
@@ -6327,7 +6327,7 @@ mod oidc_revocation_and_chain_isolation {
             .unwrap()
     }
 
-    async fn spawn_slow_poll_server(
+    pub(super) async fn spawn_slow_poll_server(
         backend: Arc<dyn StoreBackend>,
         auth_backend: Arc<dyn AuthBackend>,
         dev: Option<&DeviceAuthStore>,
@@ -9057,6 +9057,1495 @@ mod oidc_subject_binding {
                 }
             }
             handle.shutdown().await.unwrap();
+        }
+    }
+}
+
+mod ambient_sso_liveness_and_acl_epoch_sse {
+    use super::oidc_revocation_and_chain_isolation::{mint_oidc_cookie_as, spawn_slow_poll_server};
+    use super::*;
+    use async_trait::async_trait;
+    use impromptu_core::state::StoreEvent;
+    use impromptu_store::{mint_store_auth_token, Caller, StoreReadResult};
+    use impromptu_store_http::{
+        AuthBackend, AuthCredential, AuthError, AuthenticatedIdentity, DenyAllAuthBackend,
+        HmacTokenAuthBackend, StoreHttpUnixHandle,
+    };
+    use reqwest::header;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread::ThreadId;
+    use tokio_util::sync::CancellationToken;
+
+    const PROXY_HDR: &str = "x-auth-request-email";
+    const SECRET: [u8; 32] = [0x61u8; 32];
+
+    struct CountingFailAuth {
+        instance_id: String,
+        active_calls: AtomicUsize,
+        token_calls: AtomicUsize,
+        cancelled: CancellationToken,
+    }
+
+    impl CountingFailAuth {
+        fn new(instance_id: &str) -> Arc<Self> {
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            Arc::new(Self {
+                instance_id: instance_id.to_string(),
+                active_calls: AtomicUsize::new(0),
+                token_calls: AtomicUsize::new(0),
+                cancelled,
+            })
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.active_calls.load(Ordering::SeqCst),
+                self.token_calls.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl AuthBackend for CountingFailAuth {
+        fn instance_id(&self) -> &str {
+            &self.instance_id
+        }
+
+        async fn authenticate(
+            &self,
+            _credential: &AuthCredential,
+        ) -> Result<AuthenticatedIdentity, AuthError> {
+            Err(AuthError::InvalidCredential)
+        }
+
+        async fn is_active(&self, _identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+            self.active_calls.fetch_add(1, Ordering::SeqCst);
+            Err(AuthError::Internal("secret-counting-auth-err".into()))
+        }
+
+        fn revocation_token(&self, _identity: &AuthenticatedIdentity) -> Option<CancellationToken> {
+            self.token_calls.fetch_add(1, Ordering::SeqCst);
+            Some(self.cancelled.clone())
+        }
+    }
+
+    struct MemberFaultBackend {
+        inner: MemoryBackend,
+        fail_members_read: AtomicBool,
+        record_threads: AtomicBool,
+        member_read_threads: Mutex<Vec<ThreadId>>,
+    }
+
+    impl MemberFaultBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryBackend::new(),
+                fail_members_read: AtomicBool::new(false),
+                record_threads: AtomicBool::new(false),
+                member_read_threads: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn start_recording_threads(&self) {
+            self.member_read_threads.lock().unwrap().clear();
+            self.record_threads.store(true, Ordering::SeqCst);
+        }
+
+        fn take_threads(&self) -> Vec<ThreadId> {
+            self.record_threads.store(false, Ordering::SeqCst);
+            std::mem::take(&mut *self.member_read_threads.lock().unwrap())
+        }
+    }
+
+    impl StoreBackend for MemberFaultBackend {
+        fn ensure_table(&self, schema: &impromptu_store::TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+
+        fn commit(
+            &self,
+            preconditions: &[impromptu_store::Precondition],
+            ops: &[CommitOp],
+        ) -> Result<impromptu_store::CommitResult, impromptu_store::CommitError> {
+            self.inner.commit(preconditions, ops)
+        }
+
+        fn commit_with_meta(
+            &self,
+            caller: &str,
+            preconditions: &[impromptu_store::Precondition],
+            ops: &[CommitOp],
+            meta: &impromptu_store::CommitMeta,
+        ) -> Result<impromptu_store::CommitResult, impromptu_store::CommitError> {
+            self.inner.commit_with_meta(caller, preconditions, ops, meta)
+        }
+
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.inner.read(req)
+        }
+
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            if spec.name == "store_members" {
+                if self.record_threads.load(Ordering::SeqCst) {
+                    self.member_read_threads
+                        .lock()
+                        .unwrap()
+                        .push(std::thread::current().id());
+                }
+                if self.fail_members_read.load(Ordering::SeqCst) {
+                    return Err("secret-store-members-io-error".into());
+                }
+            }
+            self.inner.try_read_table_spec(spec, req)
+        }
+
+        fn subscribe(
+            &self,
+            handles: &[impromptu_store::Handle],
+        ) -> impromptu_store::StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+
+        fn subscribe_all(&self) -> impromptu_store::StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    struct TargetAclAuthorizer {
+        needle: &'static str,
+    }
+
+    impl ReadAuthorizer for TargetAclAuthorizer {
+        fn name(&self) -> &str {
+            "target-acl"
+        }
+
+        fn can_read_node(
+            &self,
+            _ctx: &ReadAuthContext,
+            _node: &Node,
+            _read: Option<&StoreReadFn<'_>>,
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        fn on_event(&self, ev: &StoreEvent) -> bool {
+            ev.target.contains(self.needle)
+        }
+    }
+
+    fn full_member_values(principal: &str, role: &str, status: &str) -> BTreeMap<String, SqlVal> {
+        let now_ms = epoch_now_ms();
+        BTreeMap::from([
+            ("principal".into(), SqlVal::Text(principal.into())),
+            ("external_iss".into(), SqlVal::Null),
+            ("external_sub".into(), SqlVal::Null),
+            ("role".into(), SqlVal::Text(role.into())),
+            ("status".into(), SqlVal::Text(status.into())),
+            ("invited_by".into(), SqlVal::Text(principal.into())),
+            ("joined_at_ms".into(), SqlVal::Int(now_ms)),
+            ("updated_at_ms".into(), SqlVal::Int(now_ms)),
+        ])
+    }
+
+    struct AmbientOpts<'a> {
+        backend: Arc<dyn StoreBackend>,
+        auth_backend: Arc<dyn AuthBackend>,
+        server_mu: bool,
+        proxy_scope: DeviceScope,
+        poll_ms: u64,
+        heartbeat_ms: u64,
+        ts_sock: &'a std::path::Path,
+        serve_sock: &'a std::path::Path,
+        uid: u32,
+        read_only_users: Vec<String>,
+        authorizer: Option<Arc<dyn ReadAuthorizer>>,
+    }
+
+    async fn spawn_ambient_pair(opts: AmbientOpts<'_>) -> (StoreHttpHandle, StoreHttpUnixHandle) {
+        let cfg = StoreHttpConfig {
+            trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+            sse_revocation_poll_ms: opts.poll_ms,
+            sse_heartbeat_ms: opts.heartbeat_ms,
+            sse_catchup_poll_ms: 50,
+            auth: AuthConfig {
+                proxy: ProxyAuthConfig {
+                    enabled: true,
+                    header: PROXY_HDR.into(),
+                    allowed_domains: vec!["example.com".into()],
+                    default_scope: opts.proxy_scope,
+                },
+                tailscale: TailscaleIdentityConfig {
+                    identity_auth: true,
+                    serve_socket: opts.serve_sock.display().to_string(),
+                    tailscaled_socket: opts.ts_sock.display().to_string(),
+                    expected_daemon_uid: Some(opts.uid),
+                    allow_users: vec![
+                        "alice@example.com".into(),
+                        "bob@example.com".into(),
+                        "stranger@example.com".into(),
+                    ],
+                    read_only_users: opts.read_only_users,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut sa = StoreServerAuth::with_secret(SECRET, None).with_multi_user(opts.server_mu);
+        if let Some(authz) = opts.authorizer {
+            sa = sa.with_read_authorizer(authz);
+        }
+        let srv = StoreHttpServer::builder(opts.backend)
+            .config(cfg)
+            .server_auth(sa)
+            .auth_backend(opts.auth_backend)
+            .build()
+            .unwrap();
+        let tcp = srv
+            .clone()
+            .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
+        let unix = srv
+            .spawn_tailscale_unix(
+                TailscaleServeUnixListener::bind(opts.serve_sock, opts.uid).unwrap(),
+            )
+            .unwrap();
+        (tcp, unix)
+    }
+
+    enum SseConn {
+        Http(reqwest::Response),
+        Unix { stream: UnixStream, tail: String },
+    }
+
+    impl SseConn {
+        async fn next_text(&mut self) -> Option<String> {
+            match self {
+                Self::Http(resp) => match resp.chunk().await {
+                    Ok(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                    Ok(None) | Err(_) => None,
+                },
+                Self::Unix { stream, tail } => {
+                    if tail.ends_with("\r\n0\r\n\r\n") || tail.as_str() == "0\r\n\r\n" {
+                        return None;
+                    }
+                    let mut buf = [0u8; 4096];
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => None,
+                        Ok(n) => {
+                            let s = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            tail.push_str(&s);
+                            if tail.len() > 32 {
+                                let keep = tail.len() - 16;
+                                let start = (keep..=tail.len())
+                                    .find(|&i| tail.is_char_boundary(i))
+                                    .unwrap_or(tail.len());
+                                tail.drain(..start);
+                            }
+                            Some(s)
+                        }
+                    }
+                }
+            }
+        }
+
+        async fn stay_open_collect(&mut self, dur: Duration, ctx: &str) -> String {
+            let mut acc = String::new();
+            let deadline = tokio::time::Instant::now() + dur;
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return acc;
+                }
+                match tokio::time::timeout(rem, self.next_text()).await {
+                    Err(_) => return acc,
+                    Ok(Some(chunk)) => acc.push_str(&chunk),
+                    Ok(None) => panic!("SSE closed early ({ctx}); received: {acc:?}"),
+                }
+            }
+        }
+
+        async fn read_until(&mut self, needle: &str, dur: Duration, ctx: &str) -> String {
+            let mut acc = String::new();
+            let deadline = tokio::time::Instant::now() + dur;
+            while !acc.contains(needle) {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for {needle:?} ({ctx}); got {acc:?}");
+                match tokio::time::timeout(rem, self.next_text()).await {
+                    Err(_) => panic!("timed out waiting for {needle:?} ({ctx}); got {acc:?}"),
+                    Ok(Some(chunk)) => acc.push_str(&chunk),
+                    Ok(None) => panic!("SSE closed before {needle:?} ({ctx}); got {acc:?}"),
+                }
+            }
+            acc
+        }
+
+        async fn drain_until_closed(mut self, dur: Duration, ctx: &str) -> String {
+            let mut acc = String::new();
+            let res = tokio::time::timeout(dur, async {
+                while let Some(chunk) = self.next_text().await {
+                    acc.push_str(&chunk);
+                }
+            })
+            .await;
+            assert!(res.is_ok(), "SSE stayed open past {dur:?} ({ctx}); got {acc:?}");
+            acc
+        }
+    }
+
+    async fn open_http_sse(
+        http: &Client,
+        base: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        ctx: &str,
+    ) -> SseConn {
+        let mut req = http.get(format!("{base}{path}"));
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "open {ctx}");
+        let mut conn = SseConn::Http(resp);
+        let _ = conn.read_until("event: hello", Duration::from_secs(2), ctx).await;
+        conn
+    }
+
+    async fn open_unix_sse(
+        sock: &std::path::Path,
+        path: &str,
+        ip: &str,
+        login: &str,
+        extra_headers: &str,
+        ctx: &str,
+    ) -> SseConn {
+        let mut stream = UnixStream::connect(sock).await.unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {ip}\r\nTailscale-User-Login: {login}\r\n{extra_headers}Connection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut conn = SseConn::Unix {
+            stream,
+            tail: String::new(),
+        };
+        let init = conn.read_until("event: hello", Duration::from_secs(2), ctx).await;
+        assert!(init.starts_with("HTTP/1.1 200"), "open unix {ctx}: {init:?}");
+        conn
+    }
+
+    async fn post_proxy_trace(http: &Client, base: &str, email: &str, marker: &str) {
+        let resp = http
+            .post(format!("{base}/api/v1/traces"))
+            .header(PROXY_HDR, email)
+            .header(header::ORIGIN, base)
+            .json(&json!({
+                "entries": [{
+                    "agent_id": "w1",
+                    "kind": "tool.call",
+                    "payload": { "summary": marker }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "post trace {marker}");
+    }
+
+    async fn post_proxy_commit(http: &Client, base: &str, email: &str, ops: Vec<CommitOp>) {
+        let resp = http
+            .post(format!("{base}/api/v1/commit"))
+            .header(PROXY_HDR, email)
+            .header(header::ORIGIN, base)
+            .json(&json!({ "preconditions": [], "ops": ops }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "proxy commit");
+    }
+
+    #[tokio::test]
+    async fn ec1_ambient_sse_survives_fast_polls_with_zero_auth_backend_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let ts_sock = dir.path().join("ts.sock");
+        spawn_mock_tailscaled(&ts_sock);
+        let http = no_redirect_client();
+
+        let mut idx = 0usize;
+        for server_mu in [true, false] {
+            for kind in ["deny", "digest", "counting"] {
+                idx += 1;
+                let ctx = format!("mu={server_mu} auth={kind}");
+                let backend = Arc::new(MemoryBackend::new());
+                if server_mu {
+                    ensure_full_members_table(&backend);
+                    upsert_full_member(&backend, "human:alice", "member", "active");
+                }
+                let counting = (kind == "counting").then(|| CountingFailAuth::new("inst_ec1"));
+                let auth_backend: Arc<dyn AuthBackend> = match kind {
+                    "deny" => Arc::new(DenyAllAuthBackend::new("inst_ec1")),
+                    "digest" => Arc::new(DigestTokenAuthBackend::new("inst_ec1")),
+                    "counting" => counting.clone().unwrap(),
+                    _ => unreachable!(),
+                };
+                let serve_sock = dir.path().join(format!("s{idx}.sock"));
+                let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
+                    backend: backend.clone(),
+                    auth_backend,
+                    server_mu,
+                    proxy_scope: DeviceScope::Full,
+                    poll_ms: 50,
+                    heartbeat_ms: 100,
+                    ts_sock: &ts_sock,
+                    serve_sock: &serve_sock,
+                    uid,
+                    read_only_users: Vec::new(),
+                    authorizer: None,
+                })
+                .await;
+                let base = tcp.base_url();
+                let ph = [(PROXY_HDR, "alice@example.com")];
+
+                let mut p_ev =
+                    open_http_sse(&http, &base, "/api/v1/events", &ph, &format!("{ctx} p-ev"))
+                        .await;
+                let mut p_rel = open_http_sse(
+                    &http,
+                    &base,
+                    "/api/v1/relay/events?tab_id=tab-p",
+                    &ph,
+                    &format!("{ctx} p-rel"),
+                )
+                .await;
+                let mut p_tr = open_http_sse(
+                    &http,
+                    &base,
+                    "/api/v1/traces/stream",
+                    &ph,
+                    &format!("{ctx} p-tr"),
+                )
+                .await;
+                let mut u_ev = open_unix_sse(
+                    &serve_sock,
+                    "/api/v1/events",
+                    "100.64.0.1",
+                    "alice@example.com",
+                    "",
+                    &format!("{ctx} u-ev"),
+                )
+                .await;
+                let mut u_rel = open_unix_sse(
+                    &serve_sock,
+                    "/api/v1/relay/events?tab_id=tab-u",
+                    "100.64.0.1",
+                    "alice@example.com",
+                    "",
+                    &format!("{ctx} u-rel"),
+                )
+                .await;
+                let mut u_tr = open_unix_sse(
+                    &serve_sock,
+                    "/api/v1/traces/stream",
+                    "100.64.0.1",
+                    "alice@example.com",
+                    "",
+                    &format!("{ctx} u-tr"),
+                )
+                .await;
+
+                let wait = Duration::from_millis(260);
+                let (c_pe, c_pr, c_pt, c_ue, c_ur, c_ut) = (
+                    format!("{ctx} p-ev"),
+                    format!("{ctx} p-rel"),
+                    format!("{ctx} p-tr"),
+                    format!("{ctx} u-ev"),
+                    format!("{ctx} u-rel"),
+                    format!("{ctx} u-tr"),
+                );
+                let (pe, pr, pt, ue, ur, ut) = tokio::join!(
+                    p_ev.stay_open_collect(wait, &c_pe),
+                    p_rel.stay_open_collect(wait, &c_pr),
+                    p_tr.stay_open_collect(wait, &c_pt),
+                    u_ev.stay_open_collect(wait, &c_ue),
+                    u_rel.stay_open_collect(wait, &c_ur),
+                    u_tr.stay_open_collect(wait, &c_ut),
+                );
+                for (name, buf) in [
+                    ("p-ev", &pe),
+                    ("p-rel", &pr),
+                    ("p-tr", &pt),
+                    ("u-ev", &ue),
+                    ("u-rel", &ur),
+                    ("u-tr", &ut),
+                ] {
+                    assert!(buf.contains("event: heartbeat"), "{ctx} {name} missing hb: {buf:?}");
+                }
+
+                // Live event and trace frames arrive after multiple 50ms poll ticks.
+                let node_id = format!("n:live-{idx}");
+                put_node(&backend, &node_id, &["pub"], json!({ "ok": true }));
+                let trace_marker = format!("trace-live-{idx}");
+                post_proxy_trace(&http, &base, "alice@example.com", &trace_marker).await;
+                let (l_pe, l_ue, l_pt, l_ut) = (
+                    format!("{ctx} p-ev live"),
+                    format!("{ctx} u-ev live"),
+                    format!("{ctx} p-tr live"),
+                    format!("{ctx} u-tr live"),
+                );
+                tokio::join!(
+                    p_ev.read_until(&node_id, Duration::from_secs(2), &l_pe),
+                    u_ev.read_until(&node_id, Duration::from_secs(2), &l_ue),
+                    p_tr.read_until(&trace_marker, Duration::from_secs(2), &l_pt),
+                    u_tr.read_until(&trace_marker, Duration::from_secs(2), &l_ut),
+                );
+
+                if let Some(c) = counting {
+                    assert_eq!(c.counts(), (0, 0), "{ctx} unexpected AuthBackend calls");
+                }
+                drop((p_ev, p_rel, p_tr, u_ev, u_rel, u_tr));
+                tcp.shutdown().await.unwrap();
+                unix.shutdown().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ec2_ambient_audit_export_owner_allowed_and_restricted_callers_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let ts_sock = dir.path().join("ts.sock");
+        spawn_mock_tailscaled(&ts_sock);
+        let http = no_redirect_client();
+
+        for (idx, kind) in ["deny", "digest", "counting"].into_iter().enumerate() {
+            let backend = Arc::new(MemoryBackend::new());
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            upsert_full_member(&backend, "human:bob", "admin", "active");
+            let counting = (kind == "counting").then(|| CountingFailAuth::new("inst_ec2"));
+            let auth_backend: Arc<dyn AuthBackend> = match kind {
+                "deny" => Arc::new(DenyAllAuthBackend::new("inst_ec2")),
+                "digest" => Arc::new(DigestTokenAuthBackend::new("inst_ec2")),
+                "counting" => counting.clone().unwrap(),
+                _ => unreachable!(),
+            };
+            let serve_sock = dir.path().join(format!("ae{idx}.sock"));
+            let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
+                backend: backend.clone(),
+                auth_backend,
+                server_mu: true,
+                proxy_scope: DeviceScope::Owner,
+                poll_ms: 2_000,
+                heartbeat_ms: 1_000,
+                ts_sock: &ts_sock,
+                serve_sock: &serve_sock,
+                uid,
+                read_only_users: Vec::new(),
+                authorizer: None,
+            })
+            .await;
+            let base = tcp.base_url();
+
+            let r = http
+                .get(format!("{base}/api/v1/audit/export"))
+                .header(PROXY_HDR, "alice@example.com")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "proxy owner {kind}");
+
+            let (u_st, u_body) = send_raw_unix_http(
+                &serve_sock,
+                "GET /api/v1/audit/export HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 100.64.0.1\r\nTailscale-User-Login: alice@example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(u_st, 200, "unix owner {kind}: {u_body}");
+
+            // Non-owner roles (admin, member, guest) -> 403.
+            for role in ["admin", "member", "guest"] {
+                upsert_full_member(&backend, "human:bob", role, "active");
+                let r = http
+                    .get(format!("{base}/api/v1/audit/export"))
+                    .header(PROXY_HDR, "bob@example.com")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "proxy {role} {kind}");
+            }
+
+            // Revoked, suspended, and 4-tag-revoked owner -> 403.
+            for status in ["revoked", "suspended"] {
+                upsert_full_member(&backend, "human:bob", "owner", status);
+                let r = http
+                    .get(format!("{base}/api/v1/audit/export"))
+                    .header(PROXY_HDR, "bob@example.com")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "proxy {status} {kind}");
+            }
+            upsert_full_member(&backend, "human:bob", "owner", "active");
+            for tag in ["disabled", "status:suspended", "role:revoked", "rbac:denied"] {
+                put_node(&backend, "human:bob", &[tag], json!({}));
+                let r = http
+                    .get(format!("{base}/api/v1/audit/export"))
+                    .header(PROXY_HDR, "bob@example.com")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "proxy tag {tag} {kind}");
+                delete_node(&backend, "human:bob");
+            }
+
+            // Unlisted MultiUser -> 403.
+            let r = http
+                .get(format!("{base}/api/v1/audit/export"))
+                .header(PROXY_HDR, "stranger@example.com")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "proxy unlisted {kind}");
+            let (u_unlisted, _) = send_raw_unix_http(
+                &serve_sock,
+                "GET /api/v1/audit/export HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 100.64.0.4\r\nTailscale-User-Login: stranger@example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(u_unlisted, 403, "unix unlisted {kind}");
+
+            // Scope-bound ambient owner -> 403.
+            let store = Store::from_backend(backend.clone());
+            store
+                .create_scope(&Caller::new("human:alice"), "proj-ae", "human:alice")
+                .unwrap();
+            let scopes = BTreeSet::from(["proj-ae".to_string()]);
+            let stok = store
+                .mint_scope_token(
+                    &SECRET,
+                    "human:alice",
+                    scopes.clone(),
+                    scopes,
+                    store.now_ms() + 60_000,
+                )
+                .unwrap();
+            let r = http
+                .get(format!("{base}/api/v1/audit/export"))
+                .header(PROXY_HDR, "alice@example.com")
+                .header(SCOPE_TOKEN_HEADER, stok.as_str())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "proxy scoped {kind}");
+
+            if let Some(c) = counting {
+                assert_eq!(c.counts(), (0, 0), "audit export {kind} polled AuthBackend");
+            }
+            tcp.shutdown().await.unwrap();
+            unix.shutdown().await.unwrap();
+        }
+
+        // DeviceScope::{Peer, ReadOnly} on active owner -> 403 (and Tailscale read_only_users).
+        for (idx, ds) in [DeviceScope::Peer, DeviceScope::ReadOnly]
+            .into_iter()
+            .enumerate()
+        {
+            let backend = Arc::new(MemoryBackend::new());
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            let serve_sock = dir.path().join(format!("ds{idx}.sock"));
+            let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
+                backend,
+                auth_backend: Arc::new(DenyAllAuthBackend::new("inst_ec2_ds")),
+                server_mu: true,
+                proxy_scope: ds,
+                poll_ms: 2_000,
+                heartbeat_ms: 1_000,
+                ts_sock: &ts_sock,
+                serve_sock: &serve_sock,
+                uid,
+                read_only_users: vec!["alice@example.com".into()],
+                authorizer: None,
+            })
+            .await;
+            let r = http
+                .get(format!("{}/api/v1/audit/export", tcp.base_url()))
+                .header(PROXY_HDR, "alice@example.com")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "proxy scope {ds:?}");
+            let (u_ro, _) = send_raw_unix_http(
+                &serve_sock,
+                "GET /api/v1/audit/export HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 100.64.0.1\r\nTailscale-User-Login: alice@example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(u_ro, 403, "unix read_only {ds:?}");
+            tcp.shutdown().await.unwrap();
+            unix.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ec3_backend_sso_revocation_and_ambient_plus_scope_token_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let ts_sock = dir.path().join("ts.sock");
+        spawn_mock_tailscaled(&ts_sock);
+        let http = no_redirect_client();
+
+        // 1. Tailscale first-owner claimed DeviceAuthStore cookies still close immediately on
+        //    device revocation under 60s poll while the ambient Tailscale-Unix stream stays open.
+        {
+            let auth_dir = dir.path().join("ts_auth");
+            let dev = DeviceAuthStore::open(&auth_dir).unwrap();
+            let backend = Arc::new(MemoryBackend::new());
+            let serve_sock = dir.path().join("claim.sock");
+            let cfg = StoreHttpConfig {
+                sse_revocation_poll_ms: 60_000,
+                sse_heartbeat_ms: 100,
+                auth: AuthConfig {
+                    tailscale: TailscaleIdentityConfig {
+                        identity_auth: true,
+                        serve_socket: serve_sock.display().to_string(),
+                        tailscaled_socket: ts_sock.display().to_string(),
+                        expected_daemon_uid: Some(uid),
+                        auto_claim_owner: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let srv = StoreHttpServer::builder(backend)
+                .config(cfg)
+                .server_auth(StoreServerAuth::with_secret(SECRET, None).with_multi_user(true))
+                .device_auth(dev.clone())
+                .build()
+                .unwrap();
+            let unix = srv
+                .clone()
+                .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&serve_sock, uid).unwrap())
+                .unwrap();
+            let tcp = srv
+                .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+                .unwrap();
+            let base = tcp.base_url();
+
+            let (st, raw_hdrs, body) = send_raw_unix_http_full(
+                &serve_sock,
+                "GET /api/auth/status HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 100.64.0.1\r\nTailscale-User-Login: alice@example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(st, 200, "claim: {body}");
+            let sess_cookie = extract_raw_set_cookie(&raw_hdrs, HOST_SESSION_COOKIE_NAME);
+            let dev_cookie = extract_raw_set_cookie(&raw_hdrs, HOST_DEVICE_COOKIE_NAME);
+            let device_id = dev.list_devices(None).unwrap()[0].device_id.clone();
+
+            let c_ev = open_http_sse(
+                &http,
+                &base,
+                "/api/v1/events",
+                &[("cookie", &dev_cookie)],
+                "claimed dev ev",
+            )
+            .await;
+            let c_rel = open_http_sse(
+                &http,
+                &base,
+                "/api/v1/relay/events?tab_id=tab-c",
+                &[("cookie", &sess_cookie)],
+                "claimed sess rel",
+            )
+            .await;
+            let c_tr = open_http_sse(
+                &http,
+                &base,
+                "/api/v1/traces/stream",
+                &[("cookie", &dev_cookie)],
+                "claimed dev tr",
+            )
+            .await;
+            let mut amb_rel = open_unix_sse(
+                &serve_sock,
+                "/api/v1/relay/events?tab_id=tab-amb",
+                "100.64.0.1",
+                "alice@example.com",
+                "",
+                "ambient ts rel",
+            )
+            .await;
+            let (ae_st, ae_body) = send_raw_unix_http(
+                &serve_sock,
+                "GET /api/v1/audit/export HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 100.64.0.1\r\nTailscale-User-Login: alice@example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(ae_st, 200, "claimed ambient owner audit export: {ae_body}");
+
+            dev.revoke_device(&device_id).unwrap();
+            tokio::join!(
+                c_ev.drain_until_closed(Duration::from_secs(2), "claimed dev ev close"),
+                c_rel.drain_until_closed(Duration::from_secs(2), "claimed sess rel close"),
+                c_tr.drain_until_closed(Duration::from_secs(2), "claimed dev tr close"),
+            );
+            let _ = amb_rel
+                .stay_open_collect(Duration::from_millis(180), "ambient ts rel survives")
+                .await;
+            drop(amb_rel);
+            tcp.shutdown().await.unwrap();
+            unix.shutdown().await.unwrap();
+        }
+
+        // 2. OIDC session (is_external_sso + from_chain_secondary) still closes immediately on
+        //    logout across all 3 SSE endpoints under 60s poll.
+        {
+            let (issuer, idp) = spawn_mock_idp().await;
+            let backend = Arc::new(MemoryBackend::new());
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            let handle = spawn_slow_poll_server(
+                backend,
+                Arc::new(DenyAllAuthBackend::new("inst_ec3_oidc")),
+                None,
+                Some(&issuer),
+                true,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+            let (cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "alice").await;
+            let ch = [("cookie", cookie.as_str())];
+            let o_ev = open_http_sse(&http, &base, "/api/v1/events", &ch, "oidc ev").await;
+            let o_rel =
+                open_http_sse(&http, &base, "/api/v1/relay/events?tab_id=t-o", &ch, "oidc rel")
+                    .await;
+            let o_tr = open_http_sse(&http, &base, "/api/v1/traces/stream", &ch, "oidc tr").await;
+            let out = http
+                .post(format!("{base}/api/auth/logout"))
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, &base)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(out.status(), StatusCode::OK);
+            tokio::join!(
+                o_ev.drain_until_closed(Duration::from_secs(2), "oidc ev close"),
+                o_rel.drain_until_closed(Duration::from_secs(2), "oidc rel close"),
+                o_tr.drain_until_closed(Duration::from_secs(2), "oidc tr close"),
+            );
+            handle.shutdown().await.unwrap();
+        }
+
+        // 3. Ambient caller + X-Imp-Scope-Token on DenyAllAuthBackend (SingleUser so
+        //    principal_node_revoked_reason is strictly exercised via check_node_rev = true).
+        {
+            let backend = Arc::new(MemoryBackend::new());
+            let store = Store::from_backend(backend.clone());
+            store
+                .create_scope(&Caller::new("human:alice"), "proj-s", "human:alice")
+                .unwrap();
+            let scopes = BTreeSet::from(["proj-s".to_string()]);
+            let serve_sock = dir.path().join("scope.sock");
+            let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
+                backend: backend.clone(),
+                auth_backend: Arc::new(DenyAllAuthBackend::new("inst_ec3_scope")),
+                server_mu: false,
+                proxy_scope: DeviceScope::Owner,
+                poll_ms: 50,
+                heartbeat_ms: 100,
+                ts_sock: &ts_sock,
+                serve_sock: &serve_sock,
+                uid,
+                read_only_users: Vec::new(),
+                authorizer: None,
+            })
+            .await;
+            let base = tcp.base_url();
+
+            let long_tok = store
+                .mint_scope_token(
+                    &SECRET,
+                    "human:alice",
+                    scopes.clone(),
+                    scopes.clone(),
+                    store.now_ms() + 60_000,
+                )
+                .unwrap();
+            for denied_path in [
+                "/api/v1/relay/events?tab_id=t-s",
+                "/api/v1/traces/stream",
+                "/api/v1/audit/export",
+            ] {
+                let r = http
+                    .get(format!("{base}{denied_path}"))
+                    .header(PROXY_HDR, "alice@example.com")
+                    .header(SCOPE_TOKEN_HEADER, long_tok.as_str())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "scoped {denied_path}");
+            }
+
+            // Stays open past multiple 50ms polls, then closes on scope epoch revocation.
+            let mut rev_sse = open_http_sse(
+                &http,
+                &base,
+                "/api/v1/events",
+                &[
+                    (PROXY_HDR, "alice@example.com"),
+                    (SCOPE_TOKEN_HEADER, long_tok.as_str()),
+                ],
+                "amb+scope rev",
+            )
+            .await;
+            let _ = rev_sse
+                .stay_open_collect(Duration::from_millis(200), "amb+scope survives poll")
+                .await;
+            let bump = http
+                .post(format!("{base}/api/v1/scopes/proj-s/epoch"))
+                .header(PROXY_HDR, "alice@example.com")
+                .header(header::ORIGIN, &base)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bump.status(), StatusCode::OK, "bump scope epoch");
+            let _ = rev_sse
+                .drain_until_closed(Duration::from_secs(2), "amb+scope epoch close")
+                .await;
+
+            // Closes on scope expiry.
+            let short_tok = store
+                .mint_scope_token(
+                    &SECRET,
+                    "human:alice",
+                    scopes.clone(),
+                    scopes.clone(),
+                    store.now_ms() + 250,
+                )
+                .unwrap();
+            let exp_sse = open_http_sse(
+                &http,
+                &base,
+                "/api/v1/events",
+                &[
+                    (PROXY_HDR, "alice@example.com"),
+                    (SCOPE_TOKEN_HEADER, short_tok.as_str()),
+                ],
+                "amb+scope exp",
+            )
+            .await;
+            let _ = exp_sse
+                .drain_until_closed(Duration::from_secs(2), "amb+scope expiry close")
+                .await;
+
+            // Closes on principal_node_revoked_reason (SingleUser disabled tag).
+            let node_tok = store
+                .mint_scope_token(
+                    &SECRET,
+                    "human:alice",
+                    scopes.clone(),
+                    scopes,
+                    store.now_ms() + 60_000,
+                )
+                .unwrap();
+            let mut node_sse = open_http_sse(
+                &http,
+                &base,
+                "/api/v1/events",
+                &[
+                    (PROXY_HDR, "alice@example.com"),
+                    (SCOPE_TOKEN_HEADER, node_tok.as_str()),
+                ],
+                "amb+scope node",
+            )
+            .await;
+            let _ = node_sse
+                .stay_open_collect(Duration::from_millis(120), "amb+scope node alive")
+                .await;
+            put_node(&backend, "human:alice", &["disabled"], json!({}));
+            let _ = node_sse
+                .drain_until_closed(Duration::from_secs(2), "amb+scope node revoked close")
+                .await;
+
+            tcp.shutdown().await.unwrap();
+            unix.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ec4_acl_epoch_drops_revoked_and_downgraded_sse_immediately_under_slow_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let ts_sock = dir.path().join("ts.sock");
+        spawn_mock_tailscaled(&ts_sock);
+        let http = no_redirect_client();
+
+        let mutations = [
+            ("revoke_endpoint", "member"),
+            ("put_revoked", "member"),
+            ("patch_suspended", "member"),
+            ("delete_member", "member"),
+            ("downgrade_owner_to_member", "owner"),
+            ("downgrade_member_to_guest", "member"),
+        ];
+
+        let mut idx = 0usize;
+        for (mut_kind, initial_role) in mutations {
+            for auth_kind in ["digest", "hmac"] {
+                idx += 1;
+                let ctx = format!("{mut_kind}/{auth_kind}");
+                let backend = Arc::new(MemoryBackend::new());
+                ensure_full_members_table(&backend);
+                upsert_full_member(&backend, "human:alice", "owner", "active");
+                upsert_full_member(&backend, "human:bob", initial_role, "active");
+
+                let (auth_backend, bob_bearer): (Arc<dyn AuthBackend>, String) =
+                    if auth_kind == "digest" {
+                        let d = Arc::new(DigestTokenAuthBackend::new("inst_ec4"));
+                        d.insert(
+                            "tok-bob",
+                            TokenGrant::bearer(
+                                Principal::parse("human:bob").unwrap(),
+                                AuthScope::Owner,
+                            ),
+                        )
+                        .unwrap();
+                        (d, "Bearer tok-bob".into())
+                    } else {
+                        let h = Arc::new(
+                            HmacTokenAuthBackend::new("inst_ec4", SECRET, None)
+                                .with_default_scope(AuthScope::Owner),
+                        );
+                        let tok = mint_store_auth_token(&SECRET, None, "human:bob").unwrap();
+                        (h, format!("Bearer {tok}"))
+                    };
+
+                let serve_sock = dir.path().join(format!("ec4_{idx}.sock"));
+                let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
+                    backend: backend.clone(),
+                    auth_backend,
+                    server_mu: true,
+                    proxy_scope: DeviceScope::Owner,
+                    poll_ms: 60_000,
+                    heartbeat_ms: 100,
+                    ts_sock: &ts_sock,
+                    serve_sock: &serve_sock,
+                    uid,
+                    read_only_users: Vec::new(),
+                    authorizer: None,
+                })
+                .await;
+                let base = tcp.base_url();
+
+                let mut bob_streams: Vec<(String, SseConn)> = Vec::new();
+                // Always open bearer (primary-Digest or HMAC); also open proxy + Tailscale-Unix
+                // on the digest pass so all 4 caller kinds are tested on every mutation.
+                let bh = [("authorization", bob_bearer.as_str())];
+                for (tag, path) in [
+                    ("ev", "/api/v1/events"),
+                    ("rel", "/api/v1/relay/events?tab_id=tb-b"),
+                    ("tr", "/api/v1/traces/stream"),
+                ] {
+                    bob_streams.push((
+                        format!("{ctx} {auth_kind}-{tag}"),
+                        open_http_sse(&http, &base, path, &bh, &format!("{ctx} {auth_kind}-{tag}"))
+                            .await,
+                    ));
+                }
+                if auth_kind == "digest" {
+                    let ph = [(PROXY_HDR, "bob@example.com")];
+                    for (tag, path) in [
+                        ("ev", "/api/v1/events"),
+                        ("rel", "/api/v1/relay/events?tab_id=tb-p"),
+                        ("tr", "/api/v1/traces/stream"),
+                    ] {
+                        bob_streams.push((
+                            format!("{ctx} proxy-{tag}"),
+                            open_http_sse(&http, &base, path, &ph, &format!("{ctx} proxy-{tag}"))
+                                .await,
+                        ));
+                    }
+                    for (tag, path) in [
+                        ("ev", "/api/v1/events"),
+                        ("rel", "/api/v1/relay/events?tab_id=tb-u"),
+                        ("tr", "/api/v1/traces/stream"),
+                    ] {
+                        bob_streams.push((
+                            format!("{ctx} unix-{tag}"),
+                            open_unix_sse(
+                                &serve_sock,
+                                path,
+                                "100.64.0.2",
+                                "bob@example.com",
+                                "",
+                                &format!("{ctx} unix-{tag}"),
+                            )
+                            .await,
+                        ));
+                    }
+                }
+
+                // Active peer alice stays open and receives resync(acl_changed).
+                let ah = [(PROXY_HDR, "alice@example.com")];
+                let mut alice_ev =
+                    open_http_sse(&http, &base, "/api/v1/events", &ah, &format!("{ctx} a-ev"))
+                        .await;
+                let mut alice_rel = open_http_sse(
+                    &http,
+                    &base,
+                    "/api/v1/relay/events?tab_id=ta",
+                    &ah,
+                    &format!("{ctx} a-rel"),
+                )
+                .await;
+                let mut alice_tr = open_http_sse(
+                    &http,
+                    &base,
+                    "/api/v1/traces/stream",
+                    &ah,
+                    &format!("{ctx} a-tr"),
+                )
+                .await;
+
+                match mut_kind {
+                    "revoke_endpoint" => {
+                        let r = http
+                            .post(format!("{base}/api/v1/members/human:bob/revoke"))
+                            .header(PROXY_HDR, "alice@example.com")
+                            .header(header::ORIGIN, &base)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(r.status(), StatusCode::OK, "{ctx} revoke");
+                    }
+                    "put_revoked" => {
+                        post_proxy_commit(
+                            &http,
+                            &base,
+                            "alice@example.com",
+                            vec![CommitOp::TablePut {
+                                table: "store_members".into(),
+                                pk: SqlVal::Text("human:bob".into()),
+                                values: full_member_values("human:bob", "member", "revoked"),
+                                actor: "human:alice".into(),
+                                silent: false,
+                            }],
+                        )
+                        .await;
+                    }
+                    "patch_suspended" => {
+                        post_proxy_commit(
+                            &http,
+                            &base,
+                            "alice@example.com",
+                            vec![CommitOp::TablePatch {
+                                table: "store_members".into(),
+                                pk: SqlVal::Text("human:bob".into()),
+                                fields: BTreeMap::from([(
+                                    "status".into(),
+                                    SqlVal::Text("suspended".into()),
+                                )]),
+                                actor: "human:alice".into(),
+                                silent: false,
+                            }],
+                        )
+                        .await;
+                    }
+                    "delete_member" => {
+                        post_proxy_commit(
+                            &http,
+                            &base,
+                            "alice@example.com",
+                            vec![CommitOp::TableDelete {
+                                table: "store_members".into(),
+                                pk: SqlVal::Text("human:bob".into()),
+                                actor: "human:alice".into(),
+                                silent: false,
+                            }],
+                        )
+                        .await;
+                    }
+                    "downgrade_owner_to_member" => {
+                        post_proxy_commit(
+                            &http,
+                            &base,
+                            "alice@example.com",
+                            vec![CommitOp::TablePatch {
+                                table: "store_members".into(),
+                                pk: SqlVal::Text("human:bob".into()),
+                                fields: BTreeMap::from([(
+                                    "role".into(),
+                                    SqlVal::Text("member".into()),
+                                )]),
+                                actor: "human:alice".into(),
+                                silent: false,
+                            }],
+                        )
+                        .await;
+                    }
+                    "downgrade_member_to_guest" => {
+                        post_proxy_commit(
+                            &http,
+                            &base,
+                            "alice@example.com",
+                            vec![CommitOp::TablePatch {
+                                table: "store_members".into(),
+                                pk: SqlVal::Text("human:bob".into()),
+                                fields: BTreeMap::from([(
+                                    "role".into(),
+                                    SqlVal::Text("guest".into()),
+                                )]),
+                                actor: "human:alice".into(),
+                                silent: false,
+                            }],
+                        )
+                        .await;
+                    }
+                    _ => unreachable!(),
+                }
+
+                // Emit post-revocation store event, trace, and relay probe right after mutation.
+                let post_node = format!("n:post-secret-{idx}");
+                let post_trace = format!("trace-post-secret-{idx}");
+                put_node(&backend, &post_node, &["secret"], json!({ "v": 1 }));
+                post_proxy_trace(&http, &base, "alice@example.com", &post_trace).await;
+                if mut_kind == "downgrade_owner_to_member" {
+                    let http_d = http.clone();
+                    let base_d = base.clone();
+                    let bearer_d = bob_bearer.clone();
+                    tokio::spawn(async move {
+                        let _ = http_d
+                            .post(format!("{base_d}/api/v1/relay/state"))
+                            .header("authorization", bearer_d)
+                            .json(&json!({ "tab_id": "tb-b", "timeout_ms": 50 }))
+                            .send()
+                            .await;
+                    });
+                }
+
+                for (label, conn) in bob_streams {
+                    let body = conn.drain_until_closed(Duration::from_secs(2), &label).await;
+                    assert!(!body.contains("acl_changed"), "{label} leaked acl_changed: {body:?}");
+                    assert!(!body.contains(&post_node), "{label} leaked post node: {body:?}");
+                    assert!(!body.contains(&post_trace), "{label} leaked post trace: {body:?}");
+                    assert!(
+                        !body.contains("ui_drive_req"),
+                        "{label} leaked relay frame: {body:?}"
+                    );
+                }
+
+                let _ = alice_ev
+                    .read_until("acl_changed", Duration::from_secs(2), &format!("{ctx} a-ev"))
+                    .await;
+                let _ = alice_tr
+                    .read_until(&post_trace, Duration::from_secs(2), &format!("{ctx} a-tr"))
+                    .await;
+                let _ = alice_rel
+                    .stay_open_collect(Duration::from_millis(120), &format!("{ctx} a-rel"))
+                    .await;
+
+                drop((alice_ev, alice_rel, alice_tr));
+                tcp.shutdown().await.unwrap();
+                unix.shutdown().await.unwrap();
+            }
+        }
+
+        // FilteredBatch::AclChanged path: per-identity ReadAuthorizer (server ReadAuthorizer is
+        // None) observes a direct backend commit after bob is revoked out-of-band without bumping
+        // SseHub::acl_epoch; bob's stream must close without emitting resync(acl_changed).
+        {
+            let backend = Arc::new(MemoryBackend::new());
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            upsert_full_member(&backend, "human:bob", "member", "active");
+            let digest = Arc::new(DigestTokenAuthBackend::new("inst_ec4_fb"));
+            let mut bob_grant =
+                TokenGrant::bearer(Principal::parse("human:bob").unwrap(), AuthScope::Peer);
+            bob_grant.read_authorizer = Some(Arc::new(TargetAclAuthorizer {
+                needle: "acl-trigger",
+            }));
+            digest.insert("tok-bob-fb", bob_grant).unwrap();
+            let handle =
+                spawn_slow_poll_server(backend.clone(), digest, None, None, true, None).await;
+            let base = handle.base_url();
+            let bob_ev = open_http_sse(
+                &http,
+                &base,
+                "/api/v1/events",
+                &[("authorization", "Bearer tok-bob-fb")],
+                "fb bob ev",
+            )
+            .await;
+            upsert_full_member(&backend, "human:bob", "member", "revoked");
+            put_node(&backend, "n:acl-trigger", &["acl"], json!({}));
+            let body = bob_ev
+                .drain_until_closed(Duration::from_secs(2), "fb bob close")
+                .await;
+            assert!(!body.contains("acl_changed"), "fb leaked acl_changed: {body:?}");
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ec5_peer_continuity_single_user_parity_and_fail_closed_member_read_error() {
+        let rt_thread = std::thread::current().id();
+        let dir = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let ts_sock = dir.path().join("ts.sock");
+        spawn_mock_tailscaled(&ts_sock);
+        let http = no_redirect_client();
+
+        // 1. admin -> member and channel_acls ACL bump keep active peer open on all 3 SSE
+        //    endpoints and emit resync(acl_changed); store_members read error closes fail-closed
+        //    and runs off the async runtime thread.
+        {
+            let fb = MemberFaultBackend::new();
+            ensure_full_members_table(&fb.inner);
+            upsert_full_member(&fb.inner, "human:alice", "owner", "active");
+            upsert_full_member(&fb.inner, "human:bob", "admin", "active");
+            let serve_sock = dir.path().join("ec5_mu.sock");
+            let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
+                backend: fb.clone(),
+                auth_backend: Arc::new(DenyAllAuthBackend::new("inst_ec5")),
+                server_mu: true,
+                proxy_scope: DeviceScope::Owner,
+                poll_ms: 60_000,
+                heartbeat_ms: 100,
+                ts_sock: &ts_sock,
+                serve_sock: &serve_sock,
+                uid,
+                read_only_users: Vec::new(),
+                authorizer: Some(Arc::new(TargetAclAuthorizer {
+                    needle: "channel_acls",
+                })),
+            })
+            .await;
+            let base = tcp.base_url();
+            let bh = [(PROXY_HDR, "bob@example.com")];
+            let mut b_ev = open_http_sse(&http, &base, "/api/v1/events", &bh, "ec5 b-ev").await;
+            let mut b_rel =
+                open_http_sse(&http, &base, "/api/v1/relay/events?tab_id=tb", &bh, "ec5 b-rel")
+                    .await;
+            let mut b_tr =
+                open_http_sse(&http, &base, "/api/v1/traces/stream", &bh, "ec5 b-tr").await;
+
+            // admin -> member stays Peer (no scope downgrade).
+            post_proxy_commit(
+                &http,
+                &base,
+                "alice@example.com",
+                vec![CommitOp::TablePatch {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:bob".into()),
+                    fields: BTreeMap::from([("role".into(), SqlVal::Text("member".into()))]),
+                    actor: "human:alice".into(),
+                    silent: false,
+                }],
+            )
+            .await;
+            let _ = b_ev
+                .read_until("acl_changed", Duration::from_secs(2), "admin->member resync")
+                .await;
+
+            // channel_acls event bumps acl_epoch; bob stays open and gets resync(acl_changed).
+            fb.start_recording_threads();
+            put_node(&fb.inner, "n:channel_acls:1", &["acl"], json!({}));
+            let _ = b_ev
+                .read_until("acl_changed", Duration::from_secs(2), "channel_acls resync")
+                .await;
+            tokio::join!(
+                b_rel.stay_open_collect(Duration::from_millis(180), "ec5 b-rel alive"),
+                b_tr.stay_open_collect(Duration::from_millis(180), "ec5 b-tr alive"),
+            );
+            let threads = fb.take_threads();
+            assert!(!threads.is_empty(), "expected acl_epoch member reads");
+            assert!(
+                !threads.contains(&rt_thread),
+                "acl_epoch member read ran on async runtime thread"
+            );
+
+            // Normal non-ACL event triggers 0 extra store_members reads while acl_epoch is steady.
+            fb.start_recording_threads();
+            put_node(&fb.inner, "n:plain-1", &["pub"], json!({}));
+            let _ = b_ev
+                .read_until("n:plain-1", Duration::from_secs(2), "plain event")
+                .await;
+            assert!(fb.take_threads().is_empty(), "unexpected member read on non-ACL event");
+
+            // store_members read error during acl_epoch bump closes all 3 streams fail-closed.
+            fb.fail_members_read.store(true, Ordering::SeqCst);
+            fb.start_recording_threads();
+            tcp.invalidate_acl();
+            let (ev_body, _, _) = tokio::join!(
+                b_ev.drain_until_closed(Duration::from_secs(2), "ec5 err b-ev"),
+                b_rel.drain_until_closed(Duration::from_secs(2), "ec5 err b-rel"),
+                b_tr.drain_until_closed(Duration::from_secs(2), "ec5 err b-tr"),
+            );
+            assert!(!ev_body.contains("acl_changed"), "err leaked acl_changed: {ev_body:?}");
+            assert!(!ev_body.contains("secret-store-members-io-error"));
+            let err_threads = fb.take_threads();
+            assert!(!err_threads.is_empty() && !err_threads.contains(&rt_thread));
+
+            tcp.shutdown().await.unwrap();
+            unix.shutdown().await.unwrap();
+        }
+
+        // 2. SingleUser disabled-tagged human:peer (non-ambient) stays open across
+        //    invalidate_acl() and receives resync(acl_changed) on /api/v1/events.
+        {
+            let backend = Arc::new(MemoryBackend::new());
+            let digest = Arc::new(DigestTokenAuthBackend::new("inst_ec5_su"));
+            digest
+                .insert(
+                    "tok-peer",
+                    TokenGrant::bearer(Principal::parse("human:peer").unwrap(), AuthScope::Peer),
+                )
+                .unwrap();
+            let serve_sock = dir.path().join("ec5_su.sock");
+            let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
+                backend: backend.clone(),
+                auth_backend: digest,
+                server_mu: false,
+                proxy_scope: DeviceScope::Peer,
+                poll_ms: 50,
+                heartbeat_ms: 100,
+                ts_sock: &ts_sock,
+                serve_sock: &serve_sock,
+                uid,
+                read_only_users: Vec::new(),
+                authorizer: None,
+            })
+            .await;
+            let base = tcp.base_url();
+            let ph = [("authorization", "Bearer tok-peer")];
+            let mut p_ev = open_http_sse(&http, &base, "/api/v1/events", &ph, "su p-ev").await;
+            let mut p_rel =
+                open_http_sse(&http, &base, "/api/v1/relay/events?tab_id=tp", &ph, "su p-rel")
+                    .await;
+            let mut p_tr =
+                open_http_sse(&http, &base, "/api/v1/traces/stream", &ph, "su p-tr").await;
+            put_node(&backend, "human:peer", &["disabled"], json!({}));
+            tcp.invalidate_acl();
+            let _ = p_ev
+                .read_until("acl_changed", Duration::from_secs(2), "su p-ev resync")
+                .await;
+            tokio::join!(
+                p_ev.stay_open_collect(Duration::from_millis(180), "su p-ev alive"),
+                p_rel.stay_open_collect(Duration::from_millis(180), "su p-rel alive"),
+                p_tr.stay_open_collect(Duration::from_millis(180), "su p-tr alive"),
+            );
+            drop((p_ev, p_rel, p_tr));
+            tcp.shutdown().await.unwrap();
+            unix.shutdown().await.unwrap();
         }
     }
 }
