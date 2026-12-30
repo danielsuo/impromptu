@@ -1391,6 +1391,7 @@ pub(super) struct LeadSupervisor {
     pending_restart: Option<(u64, Instant)>,
     snapshot: LeadAgentSnapshot,
     last_synced_store_state: Option<(LeadAgentState, Option<String>)>,
+    notice_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl LeadSupervisor {
@@ -1405,7 +1406,12 @@ impl LeadSupervisor {
             pending_restart: None,
             snapshot: LeadAgentSnapshot::default(),
             last_synced_store_state: None,
+            notice_tx: None,
         }
+    }
+
+    pub fn set_notice_sender(&mut self, tx: Option<tokio::sync::mpsc::UnboundedSender<String>>) {
+        self.notice_tx = tx;
     }
 
     fn publish(&mut self, status_state: &Arc<Mutex<SupervisorStatusState>>, snap: LeadAgentSnapshot) {
@@ -1502,7 +1508,11 @@ impl LeadSupervisor {
                 .await;
                 return;
             }
-            eprintln!("[imp up] lead agent exited unexpectedly ({st}); scheduling restart");
+            super::repl::emit_supervisor_notice(
+                layout,
+                self.notice_tx.as_ref(),
+                &format!("[imp up] lead agent exited unexpectedly ({st}); scheduling restart"),
+            );
             self.pending_restart = Some((next_restarts, Instant::now() + LEAD_RESTART_BACKOFF));
             self.publish_and_sync(
                 status_state,
@@ -1656,7 +1666,13 @@ impl LeadSupervisor {
                     }
                     Err(err) => {
                         let reason = sanitize_lead_reason(&err);
-                        eprintln!("[imp up] lead agent failed to start (triad stays healthy): {reason}");
+                        super::repl::emit_supervisor_notice(
+                            layout,
+                            self.notice_tx.as_ref(),
+                            &format!(
+                                "[imp up] lead agent failed to start (triad stays healthy): {reason}"
+                            ),
+                        );
                         self.active_target = None;
                         self.degraded_until_change = true;
                         self.publish_and_sync(

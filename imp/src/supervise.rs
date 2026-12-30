@@ -647,6 +647,12 @@ pub async fn bootstrap_zero_config(layout: &SuperviseLayout) -> Result<Bootstrap
 
 mod preview;
 pub use preview::*;
+mod repl;
+pub(crate) use repl::UpReplMode;
+pub use repl::{
+    build_dispatch_argv, format_unknown_command, parse_repl_line, render_repl_help, ReplCommand,
+    ReplDispatchEnv, ReplSubcommand, UpReplIo, UP_REPL_COMMAND_BAR, UP_REPL_PROMPT,
+};
 mod slots;
 pub use slots::*;
 mod staging;
@@ -1248,6 +1254,13 @@ pub(crate) struct UpReadyBannerCtx<'a> {
     pub principal: Option<&'a str>,
     pub mode: UpReadyPairMode,
     pub allow_tailscale_probe: bool,
+    pub interactive_repl: bool,
+}
+
+/// Optional banner and interactive REPL configuration for foreground `imp up`.
+pub(crate) struct UpForegroundOpts<'a> {
+    pub banner: Option<UpReadyBannerCtx<'a>>,
+    pub repl: UpReplMode,
 }
 
 /// Formats a loopback or wildcard UI URL as `http://localhost:<port>` for human
@@ -1452,15 +1465,29 @@ impl SuperviseRunner {
     }
 
     pub async fn run(&self) -> Result<(), String> {
-        self.run_with_ready_banner(None).await
+        self.run_with_foreground_opts(UpForegroundOpts {
+            banner: None,
+            repl: UpReplMode::Disabled,
+        })
+        .await
     }
 
-    pub(crate) async fn run_with_ready_banner(
+    /// Runs the foreground supervisor with an injected interactive `imp>` REPL
+    /// reader/writer pair (for embedded callers and integration tests).
+    pub async fn run_with_repl_io(&self, repl_io: UpReplIo) -> Result<(), String> {
+        self.run_with_foreground_opts(UpForegroundOpts {
+            banner: None,
+            repl: UpReplMode::Injected(repl_io),
+        })
+        .await
+    }
+
+    pub(crate) async fn run_with_foreground_opts(
         &self,
-        banner: Option<UpReadyBannerCtx<'_>>,
+        opts: UpForegroundOpts<'_>,
     ) -> Result<(), String> {
         if self.detach && std::env::var_os(ENV_SUPERVISE_DETACHED).is_none() {
-            let _ = self.run_detached_parent(banner).await?;
+            let _ = self.run_detached_parent(opts.banner).await?;
             return Ok(());
         }
 
@@ -1491,7 +1518,7 @@ impl SuperviseRunner {
                 &status_state,
                 &shutdown_notify,
                 update_rx,
-                banner,
+                opts,
             )
             .await;
 
@@ -1582,8 +1609,13 @@ impl SuperviseRunner {
         status_state: &Arc<Mutex<SupervisorStatusState>>,
         shutdown_notify: &Arc<Notify>,
         mut update_rx: tokio::sync::mpsc::UnboundedReceiver<SupervisorControlMsg>,
-        banner: Option<UpReadyBannerCtx<'_>>,
+        opts: UpForegroundOpts<'_>,
     ) -> Result<(), String> {
+        let UpForegroundOpts { banner, repl } = opts;
+        let repl_enabled = repl.is_enabled()
+            && !self.supervised
+            && self.output_format == OutputFormat::Text
+            && !crate::cli::style::is_agent();
         let mut triad = TriadChildren::new();
         let setup_notify = Arc::clone(&triad.setup_notify);
         let mut lead_sup = LeadSupervisor::new();
@@ -1666,18 +1698,53 @@ impl SuperviseRunner {
                     )
                     .await;
                 }
-                if t.is_human() {
+                if repl_enabled {
+                    if t.is_human() {
+                        println!();
+                    }
+                    println!("{}", repl::render_repl_command_bar(t));
+                } else if t.is_human() {
                     println!("{}", t.dim("  Press Ctrl-C to stop all supervised processes."));
                 }
             }
         }
         let _ = std::io::stdout().flush();
 
+        let repl_stop = CancellationToken::new();
+        let _repl_stop_guard = repl_stop.clone().drop_guard();
+        let (notice_tx, repl_task) = if repl_enabled {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mk_session = |bin: PathBuf| repl::UpReplSession {
+                imp_bin: bin,
+                dispatch_env: ReplDispatchEnv::from_layout(&self.layout),
+                fallback_ui_url: ui_url.clone(),
+                status_state: Arc::clone(status_state),
+                shutdown_notify: Arc::clone(shutdown_notify),
+                stop: repl_stop.clone(),
+                notice_rx: rx,
+            };
+            match repl {
+                UpReplMode::Disabled => (None, None),
+                UpReplMode::Stdio => {
+                    let bin = std::env::current_exe().unwrap_or_else(|_| imp_bin.clone());
+                    (Some(tx), Some(tokio::spawn(repl::run_up_repl_stdio(mk_session(bin)))))
+                }
+                UpReplMode::Injected(io) => {
+                    let bin = io.imp_bin.clone().unwrap_or_else(|| imp_bin.clone());
+                    (Some(tx), Some(tokio::spawn(repl::run_up_repl_injected(io, mk_session(bin)))))
+                }
+            }
+        } else {
+            (None, None)
+        };
+        lead_sup.set_notice_sender(notice_tx.clone());
+
         let mut poll = tokio::time::interval(Duration::from_millis(150));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut state_restarts = VecDeque::new();
         let mut ui_restarts = VecDeque::new();
         let mut agent_restarts = VecDeque::new();
+        let mut loop_res: Result<(), String> = Ok(());
 
         let sig_fut = wait_shutdown_signal();
         tokio::pin!(sig_fut);
@@ -1831,22 +1898,30 @@ impl SuperviseRunner {
                     }
                     if let Some((prev, st)) = check_child_exited(&mut triad.state) {
                         if !record_restart_within_window(&mut state_restarts) {
-                            let prev_lead_pid = triad.lead.as_ref().map(|c| c.group.id());
-                            triad.stop_all_reverse();
-                            if let Some(pid) = prev_lead_pid {
-                                mark_lead_offline_if_pid(&self.layout.store_path, pid).await;
-                            }
-                            return Err(format!("imp state exited repeatedly ({st}); giving up"));
+                            loop_res =
+                                Err(format!("imp state exited repeatedly ({st}); giving up"));
+                            break;
                         }
-                        eprintln!("[imp up] imp state exited unexpectedly ({st}); restarting triad");
+                        repl::emit_supervisor_notice(
+                            &self.layout,
+                            notice_tx.as_ref(),
+                            &format!(
+                                "[imp up] imp state exited unexpectedly ({st}); restarting triad"
+                            ),
+                        );
                         let prev_lead_pid = triad.lead.as_ref().map(|c| c.group.id());
                         triad.stop_all_reverse();
                         if let Some(pid) = prev_lead_pid {
                             mark_lead_offline_if_pid(&self.layout.store_path, pid).await;
                         }
                         tokio::time::sleep(Duration::from_millis(250)).await;
-                        (store_url, _) =
-                            self.start_triad(&imp_bin, boot, &mut triad, status_state).await?;
+                        match self.start_triad(&imp_bin, boot, &mut triad, status_state).await {
+                            Ok((next_store_url, _)) => store_url = next_store_url,
+                            Err(err) => {
+                                loop_res = Err(err);
+                                break;
+                            }
+                        }
                         if let Some(ref mut c) = triad.state {
                             c.restarts = prev + 1;
                         }
@@ -1861,22 +1936,43 @@ impl SuperviseRunner {
                     }
                     if let Some((prev, st)) = check_child_exited(&mut triad.ui) {
                         if !record_restart_within_window(&mut ui_restarts) {
-                            triad.stop_all_reverse();
-                            return Err(format!("imp ui exited repeatedly ({st}); giving up"));
+                            loop_res = Err(format!("imp ui exited repeatedly ({st}); giving up"));
+                            break;
                         }
-                        eprintln!("[imp up] imp ui exited unexpectedly ({st}); restarting ui");
+                        repl::emit_supervisor_notice(
+                            &self.layout,
+                            notice_tx.as_ref(),
+                            &format!("[imp up] imp ui exited unexpectedly ({st}); restarting ui"),
+                        );
                         if let Some(mut old_ui) = triad.ui.take() {
                             old_ui.stop_reverse_graceful();
                         }
                         tokio::time::sleep(Duration::from_millis(200)).await;
-                        let (mut new_ui, new_ui_url) = spawn_ui_process(
+                        let (mut new_ui, new_ui_url) = match spawn_ui_process(
                             &imp_bin,
                             &self.layout,
                             &store_url,
                             Some(boot.owner_token.as_str()),
                             prev + 1,
-                        )?;
-                        wait_for_readyz(&format!("{new_ui_url}/readyz"), UI_READYZ_TIMEOUT, None, None).await?;
+                        ) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                loop_res = Err(err);
+                                break;
+                            }
+                        };
+                        if let Err(err) = wait_for_readyz(
+                            &format!("{new_ui_url}/readyz"),
+                            UI_READYZ_TIMEOUT,
+                            None,
+                            None,
+                        )
+                        .await
+                        {
+                            triad.ui = Some(new_ui);
+                            loop_res = Err(err);
+                            break;
+                        }
                         let new_ui_bind = new_ui.bind_host.clone();
                         new_ui.ready = true;
                         triad.ui = Some(new_ui);
@@ -1890,22 +1986,35 @@ impl SuperviseRunner {
                     }
                     if let Some((prev, st)) = check_child_exited(&mut triad.agent) {
                         if !record_restart_within_window(&mut agent_restarts) {
-                            triad.stop_all_reverse();
-                            return Err(format!("imp agent exited repeatedly ({st}); giving up"));
+                            loop_res =
+                                Err(format!("imp agent exited repeatedly ({st}); giving up"));
+                            break;
                         }
-                        eprintln!("[imp up] imp agent exited unexpectedly ({st}); restarting lead agent");
+                        repl::emit_supervisor_notice(
+                            &self.layout,
+                            notice_tx.as_ref(),
+                            &format!(
+                                "[imp up] imp agent exited unexpectedly ({st}); restarting lead agent"
+                            ),
+                        );
                         if let Some(mut old_agent) = triad.agent.take() {
                             old_agent.stop_reverse_graceful();
                         }
                         tokio::time::sleep(Duration::from_millis(200)).await;
-                        triad.agent = Some(spawn_agent_process(
+                        match spawn_agent_process(
                             &imp_bin,
                             &self.layout,
                             &store_url,
                             &boot.agent_token,
                             prev + 1,
                             Some(Arc::clone(&triad.setup_notify)),
-                        )?);
+                        ) {
+                            Ok(agent) => triad.agent = Some(agent),
+                            Err(err) => {
+                                loop_res = Err(err);
+                                break;
+                            }
+                        }
                     }
                     lead_sup
                         .reconcile(&imp_bin, &self.layout, &mut triad, status_state, false)
@@ -1916,6 +2025,10 @@ impl SuperviseRunner {
             }
         }
 
+        repl_stop.cancel();
+        if let Some(task) = repl_task {
+            let _ = task.await;
+        }
         let stopped_lead_pid = triad.lead.as_ref().map(|c| c.group.id());
         triad.stop_all_reverse();
         if let Some(pid) = stopped_lead_pid {
@@ -1925,6 +2038,6 @@ impl SuperviseRunner {
         st.phase = "stopped".to_string();
         st.procs.clear();
         st.lead = LeadAgentSnapshot::default();
-        Ok(())
+        loop_res
     }
 }

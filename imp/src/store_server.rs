@@ -2902,8 +2902,9 @@ impl ColocatedProxyPolicy {
             // + same-origin `Origin` rewriting below. Unforwarded (or untrusted-proxy)
             // unknown Hosts still enter `verify_same_origin(..., LoopbackOnly, false, ...)`
             // so DNS-rebinding attempts fail 403, while `can_inject` requires `!is_forwarded`.
+            let forwarded_via_trusted_proxy = is_forwarded && trusted_proxy;
             peer_is_loopback
-                && !(is_forwarded && trusted_proxy)
+                && !forwarded_via_trusted_proxy
                 && !host_is_local_non_loopback
                 && !is_public_pair_exchange
         } else {

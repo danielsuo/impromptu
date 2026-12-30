@@ -232,11 +232,16 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|cand| crate::cli::setup::is_executable_file(cand))
 }
 
-fn open_local_pair_page(local_base_url: &str) -> Result<String, String> {
-    let clean_base = local_base_url.trim_end_matches('/');
-    let pair_page = format!("{clean_base}/pair");
-    debug_assert!(!pair_page.contains("#code=") && !pair_page.contains("?code="));
+/// Why no desktop browser opener could be resolved for the current host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowserOpenerError {
+    NoDisplay,
+    NotFound(&'static str),
+}
 
+/// Resolves the platform default browser opener (`open` on macOS, `xdg-open` on
+/// Linux with an active `DISPLAY` or `WAYLAND_DISPLAY`) from `PATH`.
+pub(crate) fn resolve_browser_opener() -> Result<(&'static str, PathBuf), BrowserOpenerError> {
     let (opener_name, need_gui_env) = if cfg!(target_os = "macos") {
         ("open", false)
     } else {
@@ -246,15 +251,30 @@ fn open_local_pair_page(local_base_url: &str) -> Result<String, String> {
         let has_gui = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
             || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         if !has_gui {
+            return Err(BrowserOpenerError::NoDisplay);
+        }
+    }
+    let opener = find_in_path(opener_name).ok_or(BrowserOpenerError::NotFound(opener_name))?;
+    Ok((opener_name, opener))
+}
+
+fn open_local_pair_page(local_base_url: &str) -> Result<String, String> {
+    let clean_base = local_base_url.trim_end_matches('/');
+    let pair_page = format!("{clean_base}/pair");
+    debug_assert!(!pair_page.contains("#code=") && !pair_page.contains("?code="));
+
+    let (opener_name, opener) = match resolve_browser_opener() {
+        Ok(pair) => pair,
+        Err(BrowserOpenerError::NoDisplay) => {
             return Err(format!(
                 "no desktop display (DISPLAY/WAYLAND_DISPLAY) available for --open; open {pair_page} manually and enter the 8-character code"
             ));
         }
-    }
-    let Some(opener) = find_in_path(opener_name) else {
-        return Err(format!(
-            "browser opener '{opener_name}' was not found in PATH; open {pair_page} manually and enter the 8-character code"
-        ));
+        Err(BrowserOpenerError::NotFound(name)) => {
+            return Err(format!(
+                "browser opener '{name}' was not found in PATH; open {pair_page} manually and enter the 8-character code"
+            ));
+        }
     };
     let status = Command::new(&opener)
         .arg(&pair_page)

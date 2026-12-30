@@ -2958,3 +2958,306 @@ async fn imp_up_ready_banner_auto_qr_when_unpaired_and_compact_after_pairing() {
     assert_eq!(force_out.matches("Short code:").count(), 1, "must not double-print QR:\n{force_out}");
     assert!(!force_out.contains("Run imp pair to add another device"));
 }
+
+async fn read_repl_until(
+    rx: &mut tokio::io::DuplexStream,
+    buf: &mut String,
+    pred: impl Fn(&str) -> bool,
+    timeout: Duration,
+    label: &str,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !pred(buf) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for {label}; got:\n{buf}");
+        let n = tokio::time::timeout(rem, rx.read(&mut chunk))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label}; got:\n{buf}"))
+            .expect("read repl output");
+        assert!(n > 0, "unexpected EOF waiting for {label}; got:\n{buf}");
+        buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+}
+
+#[tokio::test]
+async fn imp_up_repl_e2e_executes_status_pair_and_down_against_live_triad() {
+    use impromptu::cli::OutputFormat;
+    use impromptu::supervise::{SuperviseRunner, UpReplIo, UP_REPL_COMMAND_BAR, UP_REPL_PROMPT};
+
+    const CHILD_ENV: &str = "IMP_TEST_UP_REPL_E2E_CHILD";
+    const IMP_BIN_ENV: &str = "IMP_TEST_UP_REPL_IMP_BIN";
+    const ROOT_ENV: &str = "IMP_TEST_UP_REPL_ROOT";
+
+    // Re-exec this single test in a subprocess with isolated HOME/XDG/PATH so
+    // `SuperviseRunner::run_with_repl_io` stays hermetic alongside parallel tests.
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let cfg_home = tmp.path().join("cfg");
+        let state_home = tmp.path().join("state");
+        let data_home = tmp.path().join("data");
+        let empty_bin = tmp.path().join("bin");
+        for d in [&home, &cfg_home, &state_home, &data_home, &empty_bin] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let raw_imp_bin = common::find_imp_binary();
+        let imp_bin = if raw_imp_bin.is_absolute() {
+            raw_imp_bin
+        } else {
+            std::env::current_dir().expect("cwd").join(raw_imp_bin)
+        };
+        let self_exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = isolated_imp_cmd(&self_exe, &home, &cfg_home, &state_home, &data_home);
+        cmd.args([
+            "--exact",
+            "imp_up_repl_e2e_executes_status_pair_and_down_against_live_triad",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, "1")
+        .env(IMP_BIN_ENV, &imp_bin)
+        .env(ROOT_ENV, tmp.path())
+        .env("PATH", &empty_bin)
+        .env("IMP_NO_TAILSCALE", "1")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env("COLUMNS", "200")
+        .env_remove("IMP_SUPERVISE_DETACHED")
+        .env_remove("IMP_AGENT")
+        .stdin(Stdio::null());
+        let out = cmd.output().expect("spawn hermetic repl e2e child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "repl e2e child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        assert!(
+            stdout.contains(UP_REPL_COMMAND_BAR),
+            "expected interactive command bar in ready output:\n{stdout}"
+        );
+        return;
+    }
+
+    let root = PathBuf::from(std::env::var_os(ROOT_ENV).expect("root env"));
+    let imp_bin = PathBuf::from(std::env::var_os(IMP_BIN_ENV).expect("imp bin env"));
+    let cfg_dir = root.join("cfg/impromptu");
+    let data_dir = root.join("state/impromptu");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[ui]\nbind = \"127.0.0.1\"\ndevice_auth = true\ntrusted_proxies = [\"127.0.0.1/32\", \"::1/128\"]\npublic_url = \"https://box.tail1234.ts.net\"\n",
+    )
+    .unwrap();
+
+    let runner = SuperviseRunner::from_args(
+        &UpArgs {
+            port: Some(0),
+            data_dir: Some(data_dir),
+            no_tailscale: true,
+            ..Default::default()
+        },
+        Some(&cfg_path),
+        None,
+        OutputFormat::Text,
+    )
+    .expect("build SuperviseRunner");
+
+    // Seed `slots/current` to the real `imp` binary so the in-process supervisor
+    // spawns `imp` rather than the `supervise_test` executable.
+    let slot_bin_dir = runner.layout.slots_dir.join("slot-test/bin");
+    fs::create_dir_all(&slot_bin_dir).unwrap();
+    std::os::unix::fs::symlink(&imp_bin, slot_bin_dir.join("imp")).unwrap();
+    std::os::unix::fs::symlink("slot-test", runner.layout.current_slot_link()).unwrap();
+
+    let sock_path = runner.layout.supervise_sock.clone();
+    let store_path = runner.layout.store_path.clone();
+    let (mut in_tx, in_rx) = tokio::io::duplex(4096);
+    let (out_tx, mut out_rx) = tokio::io::duplex(64 * 1024);
+    let repl_io = UpReplIo::new(TokioBufReader::new(in_rx), out_tx).with_imp_bin(imp_bin);
+
+    let sup_task = tokio::spawn(async move { runner.run_with_repl_io(repl_io).await });
+
+    let mut out = String::new();
+    read_repl_until(
+        &mut out_rx,
+        &mut out,
+        |s| s.ends_with(UP_REPL_PROMPT),
+        Duration::from_secs(45),
+        "initial imp> prompt",
+    )
+    .await;
+
+    let live = send_supervise_request(&sock_path, &SuperviseRequest::Status)
+        .await
+        .expect("live status");
+    assert!(live.ok);
+    assert_eq!(live.phase.as_deref(), Some("running"));
+
+    out.clear();
+    in_tx.write_all(b"status\n").await.unwrap();
+    read_repl_until(
+        &mut out_rx,
+        &mut out,
+        |s| s.ends_with(UP_REPL_PROMPT),
+        Duration::from_secs(30),
+        "status output + prompt",
+    )
+    .await;
+    assert!(out.contains("Triad:"), "expected Triad line in status output:\n{out}");
+    assert!(out.contains("running"), "expected running status in:\n{out}");
+
+    out.clear();
+    in_tx.write_all(b"pair\n").await.unwrap();
+    read_repl_until(
+        &mut out_rx,
+        &mut out,
+        |s| s.ends_with(UP_REPL_PROMPT),
+        Duration::from_secs(30),
+        "pair output + prompt",
+    )
+    .await;
+    assert!(out.contains("Short code:"), "expected Short code in pair output:\n{out}");
+    assert!(
+        out.contains("https://box.tail1234.ts.net"),
+        "expected configured pairing URL in pair output:\n{out}"
+    );
+    assert!(
+        out.chars().any(|c| matches!(c, '█' | '▀' | '▄')),
+        "expected terminal QR glyphs in pair output:\n{out}"
+    );
+
+    out.clear();
+    in_tx.write_all(b"unknowncmd\n").await.unwrap();
+    read_repl_until(
+        &mut out_rx,
+        &mut out,
+        |s| s.ends_with(UP_REPL_PROMPT),
+        Duration::from_secs(10),
+        "unknown command hint + prompt",
+    )
+    .await;
+    assert!(
+        out.contains("Unknown command 'unknowncmd'. Type 'help' for available commands."),
+        "got:\n{out}"
+    );
+
+    out.clear();
+    in_tx.write_all(b"down\n").await.unwrap();
+    read_repl_until(
+        &mut out_rx,
+        &mut out,
+        |s| s.contains("Stopping Impromptu (data preserved)..."),
+        Duration::from_secs(15),
+        "shutdown message",
+    )
+    .await;
+
+    let res = tokio::time::timeout(Duration::from_secs(20), sup_task)
+        .await
+        .expect("supervisor shuts down cleanly on down")
+        .expect("supervisor task join");
+    assert!(res.is_ok(), "supervisor returned error: {res:?}");
+    assert!(!sock_path.exists(), "supervise.sock must be removed after shutdown");
+    assert!(store_path.is_file(), "store.db must be preserved after shutdown");
+}
+
+#[tokio::test]
+async fn imp_up_non_tty_pipe_never_starts_repl_or_blocks_on_stdin() {
+    use impromptu::supervise::{UP_REPL_COMMAND_BAR, UP_REPL_PROMPT};
+    use std::io::Write;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("cfg");
+    let state_home = tmp.path().join("state");
+    let data_home = tmp.path().join("data");
+    let empty_bin = tmp.path().join("bin");
+    let data_dir = state_home.join("impromptu");
+    for d in [&home, &cfg_home, &state_home, &data_home, &empty_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let imp_bin = common::find_imp_binary();
+    let mut cmd = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home);
+    cmd.args(["up", "--port", "0", "--no-tailscale", "--localhost-only", "--data-dir"])
+        .arg(&data_dir)
+        .env("PATH", &empty_bin)
+        .env("IMP_NO_TAILSCALE", "1")
+        .env_remove("IMP_SUPERVISE_DETACHED")
+        .env_remove("IMP_AGENT")
+        // Clear CI/test markers so this test strictly exercises non-TTY pipe gating.
+        .env_remove("CI")
+        .env_remove("TEST_TMPDIR")
+        .env_remove("CARGO_MANIFEST_DIR")
+        .env_remove("NEXTEST")
+        .env_remove("IMP_DIE_WITH_PARENT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn foreground imp up");
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let out_thread = std::thread::spawn(move || {
+        let mut collected = String::new();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut signaled = false;
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if !signaled && line.contains("Impromptu triad ready:") {
+                signaled = true;
+                let _ = ready_tx.send(());
+            }
+            collected.push_str(&line);
+            line.clear();
+        }
+        collected
+    });
+
+    if ready_rx.recv_timeout(Duration::from_secs(45)).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let seen = out_thread.join().unwrap_or_default();
+        panic!("foreground imp up did not become ready on piped stdin; stdout:\n{seen}");
+    }
+
+    // Sending `down\n` and closing stdin (EOF) must be completely ignored.
+    let _ = stdin.write_all(b"down\n");
+    drop(stdin);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(child.try_wait().unwrap().is_none(), "non-TTY imp up must ignore piped down/EOF");
+
+    let sock_path = data_dir.join("run/supervise.sock");
+    let status = send_supervise_request(&sock_path, &SuperviseRequest::Status)
+        .await
+        .expect("status after piped EOF");
+    assert!(status.ok);
+    assert_eq!(status.phase.as_deref(), Some("running"));
+
+    let sd = send_supervise_request(&sock_path, &SuperviseRequest::Shutdown)
+        .await
+        .expect("shutdown");
+    assert!(sd.ok);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exit = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("non-TTY imp up did not exit after Shutdown");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(exit.success(), "expected clean exit, got {exit}");
+    let collected = out_thread.join().expect("join stdout reader");
+    assert!(!collected.contains(UP_REPL_PROMPT), "non-TTY printed prompt:\n{collected}");
+    assert!(!collected.contains(UP_REPL_COMMAND_BAR), "non-TTY printed command bar:\n{collected}");
+}

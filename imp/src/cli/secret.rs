@@ -132,6 +132,39 @@ fn read_secret_stdin() -> Result<SecretInput, String> {
     Ok(buf)
 }
 
+/// RAII guard that snapshots `stdin` terminal attributes on Unix and restores them on
+/// [`Self::restore`] or drop (for example after a hidden-echo prompt or an interrupted child).
+#[cfg(unix)]
+pub(crate) struct StdinTermiosGuard(nix::sys::termios::Termios);
+
+#[cfg(unix)]
+impl StdinTermiosGuard {
+    /// Captures the current `stdin` terminal attributes.
+    pub(crate) fn capture() -> Result<Self, String> {
+        use std::os::fd::AsFd;
+        nix::sys::termios::tcgetattr(std::io::stdin().as_fd())
+            .map(Self)
+            .map_err(|e| format!("read terminal settings: {e}"))
+    }
+
+    /// Restores the captured `stdin` terminal attributes immediately.
+    pub(crate) fn restore(&self) {
+        use std::os::fd::AsFd;
+        let _ = nix::sys::termios::tcsetattr(
+            std::io::stdin().as_fd(),
+            nix::sys::termios::SetArg::TCSANOW,
+            &self.0,
+        );
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StdinTermiosGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 /// Prompts on stderr and reads a single secret line from an interactive TTY with terminal echo
 /// disabled via an RAII `termios` guard (always restoring the original mode on return or drop).
 fn prompt_secret_tty(prompt: &str) -> Result<SecretInput, String> {
@@ -149,29 +182,20 @@ fn prompt_secret_tty(prompt: &str) -> Result<SecretInput, String> {
     }
     #[cfg(unix)]
     {
-        use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
+        use nix::sys::termios::{LocalFlags, SetArg, tcsetattr};
         use std::os::fd::AsFd;
-
-        struct NoEchoGuard(Termios);
-        impl Drop for NoEchoGuard {
-            fn drop(&mut self) {
-                let _ = tcsetattr(std::io::stdin().as_fd(), SetArg::TCSANOW, &self.0);
-            }
-        }
 
         let mut stderr = std::io::stderr().lock();
         write!(stderr, "{prompt}").map_err(|e| e.to_string())?;
         stderr.flush().map_err(|e| e.to_string())?;
         drop(stderr);
 
-        let orig = tcgetattr(stdin.as_fd())
-            .map_err(|e| format!("read terminal settings: {e}"))?;
-        let mut next = orig.clone();
+        let guard = StdinTermiosGuard::capture()?;
+        let mut next = guard.0.clone();
         next.local_flags.remove(LocalFlags::ECHO);
         next.local_flags.insert(LocalFlags::ECHONL);
         tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &next)
             .map_err(|e| format!("disable terminal echo: {e}"))?;
-        let _guard = NoEchoGuard(orig);
 
         let mut buf = SecretInput::new(String::new());
         stdin

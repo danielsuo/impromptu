@@ -51,8 +51,8 @@ use super::setup::{
 use crate::supervise::{
     format_local_browser_url, inspect_cli_slot_drift, list_quarantined_slots,
     remove_stale_supervise_socket, send_supervise_request, LeadAgentState, ManagedProcSnapshot,
-    SuperviseLayout, SuperviseRequest, SuperviseRunner, UpArgs, UpReadyBannerCtx, UpReadyPairMode,
-    ENV_SUPERVISE_DETACHED,
+    SuperviseLayout, SuperviseRequest, SuperviseRunner, UpArgs, UpForegroundOpts, UpReadyBannerCtx,
+    UpReadyPairMode, UpReplMode, ENV_SUPERVISE_DETACHED,
 };
 #[cfg(all(
     feature = "pkg-store",
@@ -1213,6 +1213,7 @@ pub async fn run_up_command(
                                 principal,
                                 mode,
                                 allow_tailscale_probe: false,
+                                interactive_repl: false,
                             });
                     let (pre_ts, retry_ready) = match super::setup_tailscale::setup_tailscale_cli_async(
                         &env,
@@ -1358,6 +1359,7 @@ pub async fn run_up_command(
                         principal,
                         mode,
                         allow_tailscale_probe: false,
+                        interactive_repl: false,
                     },
                 );
             let _ = spawn_detached_for_up(args, cfg, store, fmt, as_json, pair_banner).await?;
@@ -1434,7 +1436,10 @@ pub async fn run_up_command(
         }
     }
     let env_flags = AutoUpEnvFlags::from_process();
-    let ready_banner = resolve_up_ready_pair_mode(args, fmt, style::is_agent(), is_detached_child)
+    let is_agent = style::is_agent();
+    let interactive_repl =
+        should_run_up_repl(args, fmt, is_agent, is_detached_child, &env_flags);
+    let ready_banner = resolve_up_ready_pair_mode(args, fmt, is_agent, is_detached_child)
         .map(|mode| UpReadyBannerCtx {
             ui,
             cfg,
@@ -1446,8 +1451,51 @@ pub async fn run_up_command(
                 &env_flags,
                 probed_tailscale,
             ),
+            interactive_repl,
         });
-    runner.run_with_ready_banner(ready_banner).await
+    runner
+        .run_with_foreground_opts(UpForegroundOpts {
+            banner: ready_banner,
+            repl: if interactive_repl {
+                UpReplMode::Stdio
+            } else {
+                UpReplMode::Disabled
+            },
+        })
+        .await
+}
+
+/// Returns `true` only when foreground `imp up` should open the interactive
+/// `imp>` command REPL (human text mode on a real interactive TTY, never in
+/// detached/service/supervised/agent/non-interactive/CI/test runs).
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn should_run_up_repl(
+    args: &UpArgs,
+    fmt: OutputFormat,
+    is_agent: bool,
+    is_detached_child: bool,
+    env_flags: &AutoUpEnvFlags,
+) -> bool {
+    fmt == OutputFormat::Text
+        && !is_agent
+        && !is_detached_child
+        && !args.detach
+        && !args.service
+        && !args.supervised
+        && !args.init_only
+        && !args.dry_run
+        && !args.non_interactive
+        && !args.pair
+        && !args.setup
+        && env_flags.is_tty
+        && !env_flags.in_ci
+        && !env_flags.in_test
 }
 
 #[cfg(all(
@@ -1575,34 +1623,82 @@ fn render_up_ready_access_text(
     local_url: &str,
     local_no_pairing: bool,
     remote: &UpReadyRemoteSection<'_>,
+    interactive_repl: bool,
+    theme: style::Theme,
 ) -> String {
-    let mut buf = if local_no_pairing {
-        format!("This computer (no pairing needed): {local_url}\n")
+    let human = theme.is_human();
+    let pad = if human { "  " } else { "" };
+    let mut buf = if human { String::from("\n") } else { String::new() };
+    let local_label = if local_no_pairing {
+        "This computer (no pairing needed):"
     } else {
-        format!("This computer: {local_url}\n")
+        "This computer:"
     };
+    buf.push_str(&format!("{pad}{} {}\n", theme.bold(local_label), theme.code(local_url)));
     match remote {
         UpReadyRemoteSection::Hidden => {}
         UpReadyRemoteSection::LocalOnlyHint => {
-            buf.push_str(
-                "Phone / other device: local-only (run 'imp up --tailscale' or 'imp pair' to connect another device)\n",
-            );
+            let hint = if interactive_repl {
+                "local-only (run 'pair' or 'imp up --tailscale' to connect another device)"
+            } else {
+                "local-only (run 'imp up --tailscale' or 'imp pair' to connect another device)"
+            };
+            buf.push_str(&format!(
+                "{pad}{} {}\n",
+                theme.bold("Phone / other device:"),
+                theme.dim(hint),
+            ));
         }
         UpReadyRemoteSection::Paired { base_url } => {
-            buf.push_str(&format!("Phone / other device: {base_url}\n"));
-            buf.push_str("Run imp pair to add another device\n");
+            if interactive_repl {
+                buf.push_str(&format!(
+                    "{pad}{} {} {}\n",
+                    theme.bold("Phone / other device:"),
+                    theme.code(base_url),
+                    theme.dim("— run 'pair' (or 'imp pair') to add a device"),
+                ));
+            } else {
+                buf.push_str(&format!(
+                    "{pad}{} {}\n",
+                    theme.bold("Phone / other device:"),
+                    theme.code(base_url),
+                ));
+                buf.push_str(&format!("{pad}{}\n", theme.dim("Run imp pair to add another device")));
+            }
         }
         UpReadyRemoteSection::MintFailed { base_url } => {
-            buf.push_str(&format!("Phone / other device: {base_url}\n"));
-            buf.push_str("Run imp pair to connect a phone or other device\n");
+            if interactive_repl {
+                buf.push_str(&format!(
+                    "{pad}{} {} {}\n",
+                    theme.bold("Phone / other device:"),
+                    theme.code(base_url),
+                    theme.dim("— run 'pair' (or 'imp pair') to connect a device"),
+                ));
+            } else {
+                buf.push_str(&format!(
+                    "{pad}{} {}\n",
+                    theme.bold("Phone / other device:"),
+                    theme.code(base_url),
+                ));
+                buf.push_str(&format!(
+                    "{pad}{}\n",
+                    theme.dim("Run imp pair to connect a phone or other device"),
+                ));
+            }
         }
         UpReadyRemoteSection::Offer { pair_link, code, expires_in, qr } => {
             buf.push_str(&format!(
-                "Phone / other device (scan QR or open link): {pair_link}\n"
+                "{pad}{} {}\n",
+                theme.bold("Phone / other device (scan QR or open link):"),
+                theme.code(pair_link),
             ));
+            let ttl_note =
+                format!("(expires in {}; single use)", super::pair::format_ttl_human(*expires_in));
             buf.push_str(&format!(
-                "Short code: {code} (expires in {}; single use)\n",
-                super::pair::format_ttl_human(*expires_in)
+                "{pad}{} {} {}\n",
+                theme.bold("Short code:"),
+                theme.code(code),
+                theme.dim(&ttl_note),
             ));
             match qr {
                 super::pair::QrDisplay::Rendered { text, .. } => {
@@ -1615,7 +1711,7 @@ fn render_up_ready_access_text(
                 super::pair::QrDisplay::SuppressedNarrow { cols, needed, is_ascii } => {
                     let kind = if *is_ascii { "ASCII" } else { "UTF-8" };
                     buf.push_str(&format!(
-                        "Terminal QR suppressed (terminal is {cols} cols wide; {kind} QR needs {needed} cols — widen the terminal or use the link and short code above).\n"
+                        "{pad}Terminal QR suppressed (terminal is {cols} cols wide; {kind} QR needs {needed} cols — widen the terminal or use the link and short code above).\n"
                     ));
                 }
                 super::pair::QrDisplay::Unavailable => {}
@@ -1651,11 +1747,21 @@ pub(crate) async fn print_up_ready_access_banner(
         && !has_env_ui_token
         && auth_mode.as_ref().is_ok_and(|m| m.allow_auto_bearer);
     let device_auth_enabled = auth_mode.as_ref().is_ok_and(|m| m.device_auth_dir.is_some());
-    if ctx.mode == UpReadyPairMode::LocalOnly || !device_auth_enabled {
+    let theme = style::Theme::stdout();
+    let emit = |remote: &UpReadyRemoteSection<'_>| {
         print!(
             "{}",
-            render_up_ready_access_text(&local_url, local_no_pairing, &UpReadyRemoteSection::Hidden)
+            render_up_ready_access_text(
+                &local_url,
+                local_no_pairing,
+                remote,
+                ctx.interactive_repl,
+                theme,
+            )
         );
+    };
+    if ctx.mode == UpReadyPairMode::LocalOnly || !device_auth_enabled {
+        emit(&UpReadyRemoteSection::Hidden);
         return;
     }
 
@@ -1686,37 +1792,16 @@ pub(crate) async fn print_up_ready_access_banner(
             .is_some_and(|(_, kind)| kind != super::pair::PairHostKind::Loopback)
     });
     let Some(base_url) = reachable_url else {
-        print!(
-            "{}",
-            render_up_ready_access_text(
-                &local_url,
-                local_no_pairing,
-                &UpReadyRemoteSection::LocalOnlyHint,
-            )
-        );
+        emit(&UpReadyRemoteSection::LocalOnlyHint);
         return;
     };
     if ctx.mode == UpReadyPairMode::CompactOnly {
-        print!(
-            "{}",
-            render_up_ready_access_text(
-                &local_url,
-                local_no_pairing,
-                &UpReadyRemoteSection::Paired { base_url: &base_url },
-            )
-        );
+        emit(&UpReadyRemoteSection::Paired { base_url: &base_url });
         return;
     }
 
     let Some(ui) = ctx.ui else {
-        print!(
-            "{}",
-            render_up_ready_access_text(
-                &local_url,
-                local_no_pairing,
-                &UpReadyRemoteSection::MintFailed { base_url: &base_url },
-            )
-        );
+        emit(&UpReadyRemoteSection::MintFailed { base_url: &base_url });
         return;
     };
     let store_paths = super::pair::collect_store_paths(ctx.cfg, ctx.store);
@@ -1727,26 +1812,12 @@ pub(crate) async fn print_up_ready_access_banner(
     let active_devices = match ui.pair_list(cfg_path.as_deref(), &store_paths) {
         Ok(devices) => count_active_paired_devices(&devices, now_ms),
         Err(_) => {
-            print!(
-                "{}",
-                render_up_ready_access_text(
-                    &local_url,
-                    local_no_pairing,
-                    &UpReadyRemoteSection::MintFailed { base_url: &base_url },
-                )
-            );
+            emit(&UpReadyRemoteSection::MintFailed { base_url: &base_url });
             return;
         }
     };
     if active_devices > 0 {
-        print!(
-            "{}",
-            render_up_ready_access_text(
-                &local_url,
-                local_no_pairing,
-                &UpReadyRemoteSection::Paired { base_url: &base_url },
-            )
-        );
+        emit(&UpReadyRemoteSection::Paired { base_url: &base_url });
         return;
     }
 
@@ -1780,30 +1851,14 @@ pub(crate) async fn print_up_ready_access_banner(
     match minted {
         Ok((out, qr)) => {
             let pair_link = build_up_pair_link(&out);
-            print!(
-                "{}",
-                render_up_ready_access_text(
-                    &local_url,
-                    local_no_pairing,
-                    &UpReadyRemoteSection::Offer {
-                        pair_link: &pair_link,
-                        code: &out.code,
-                        expires_in: out.expires_in,
-                        qr: &qr,
-                    },
-                )
-            );
+            emit(&UpReadyRemoteSection::Offer {
+                pair_link: &pair_link,
+                code: &out.code,
+                expires_in: out.expires_in,
+                qr: &qr,
+            });
         }
-        Err(_) => {
-            print!(
-                "{}",
-                render_up_ready_access_text(
-                    &local_url,
-                    local_no_pairing,
-                    &UpReadyRemoteSection::MintFailed { base_url: &base_url },
-                )
-            );
-        }
+        Err(_) => emit(&UpReadyRemoteSection::MintFailed { base_url: &base_url }),
     }
 }
 
@@ -3820,6 +3875,7 @@ mod tests {
             text: "█▀█\n".to_string(),
             loopback_hints: None,
         };
+        let plain = style::Theme::new(style::OutputMode::Plain, true, 100, false);
         let offer = render_up_ready_access_text(
             "http://localhost:7700",
             true,
@@ -3829,6 +3885,8 @@ mod tests {
                 expires_in: 300,
                 qr: &qr,
             },
+            false,
+            plain,
         );
         assert!(offer.contains("This computer (no pairing needed): http://localhost:7700\n"));
         assert!(offer.contains(
@@ -3841,10 +3899,88 @@ mod tests {
             "http://localhost:7700",
             false,
             &UpReadyRemoteSection::Paired { base_url: "http://192.168.1.42:7700" },
+            false,
+            plain,
         );
         assert_eq!(
             paired,
             "This computer: http://localhost:7700\nPhone / other device: http://192.168.1.42:7700\nRun imp pair to add another device\n"
         );
+
+        let paired_repl = render_up_ready_access_text(
+            "http://localhost:7700",
+            true,
+            &UpReadyRemoteSection::Paired { base_url: "https://mac.tail1234.ts.net" },
+            true,
+            plain,
+        );
+        assert_eq!(
+            paired_repl,
+            "This computer (no pairing needed): http://localhost:7700\nPhone / other device: https://mac.tail1234.ts.net — run 'pair' (or 'imp pair') to add a device\n"
+        );
+        let human = style::Theme::new(style::OutputMode::Human, true, 100, true);
+        let paired_human = render_up_ready_access_text(
+            "http://localhost:7700",
+            true,
+            &UpReadyRemoteSection::Paired { base_url: "https://mac.tail1234.ts.net" },
+            true,
+            human,
+        );
+        assert!(paired_human.starts_with("\n  "));
+        assert!(paired_human.contains("run 'pair' (or 'imp pair') to add a device"));
+    }
+
+    #[test]
+    fn up_repl_gating_requires_foreground_interactive_tty_and_excludes_automation() {
+        let base = UpArgs::default();
+        let tty_env = AutoUpEnvFlags { is_tty: true, ..Default::default() };
+        assert!(should_run_up_repl(&base, OutputFormat::Text, false, false, &tty_env));
+        assert!(should_run_up_repl(
+            &UpArgs {
+                port: Some(7799),
+                data_dir: Some(PathBuf::from("/tmp/custom")),
+                no_tailscale: true,
+                localhost_only: true,
+                ..Default::default()
+            },
+            OutputFormat::Text,
+            false,
+            false,
+            &tty_env,
+        ));
+
+        for fmt in [OutputFormat::Json, OutputFormat::Jsonl] {
+            assert!(!should_run_up_repl(&base, fmt, false, false, &tty_env), "fmt={fmt:?}");
+        }
+        assert!(!should_run_up_repl(&base, OutputFormat::Text, true, false, &tty_env), "--agent");
+        assert!(
+            !should_run_up_repl(&base, OutputFormat::Text, false, true, &tty_env),
+            "detached child"
+        );
+        for args in [
+            UpArgs { detach: true, ..Default::default() },
+            UpArgs { service: true, ..Default::default() },
+            UpArgs { supervised: true, ..Default::default() },
+            UpArgs { init_only: true, ..Default::default() },
+            UpArgs { dry_run: true, ..Default::default() },
+            UpArgs { non_interactive: true, ..Default::default() },
+            UpArgs { pair: true, ..Default::default() },
+            UpArgs { setup: true, ..Default::default() },
+        ] {
+            assert!(
+                !should_run_up_repl(&args, OutputFormat::Text, false, false, &tty_env),
+                "args={args:?}"
+            );
+        }
+        for env in [
+            AutoUpEnvFlags { is_tty: false, ..Default::default() },
+            AutoUpEnvFlags { is_tty: true, in_ci: true, ..Default::default() },
+            AutoUpEnvFlags { is_tty: true, in_test: true, ..Default::default() },
+        ] {
+            assert!(
+                !should_run_up_repl(&base, OutputFormat::Text, false, false, &env),
+                "env={env:?}"
+            );
+        }
     }
 }
