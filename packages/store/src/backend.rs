@@ -138,10 +138,29 @@ pub fn verify_wake_token(
     Ok(claims)
 }
 
+/// Returns `true` when `role` is a valid non-privileged `store_members` role (`member` or `guest`),
+/// evaluated independently of row status so suspended/revoked `owner` and `admin` roles stay
+/// privileged and unknown roles fail closed.
+pub(crate) fn is_non_privileged_member_role(role: &str) -> bool {
+    matches!(member_tier_from_role_status(role, "active"), Ok((CommitPrivilege::None, _)))
+}
+
+/// Returns `true` when `table:store_members?limit=1` reports at least one row, returning
+/// `Ok(false)` when absent/empty and failing closed on read errors or non-array payloads.
+pub(crate) async fn store_members_is_populated_state(
+    sf: &impromptu_core::StateFn,
+) -> Result<bool, String> {
+    match sf(format!("table:{STORE_MEMBERS_TABLE}?limit=1")).await? {
+        None => Ok(false),
+        Some(Value::Array(rows)) => Ok(!rows.is_empty()),
+        Some(_) => Err("invalid store_members state payload".into()),
+    }
+}
+
 /// Returns `true` when a non-owner human on a `MultiUser` Store may pass `ProtectedWrites`
 /// for a narrow `human_only_table` write (Admin curation of `reaction_catalog`, non-privileged
 /// Admin `store_members` writes, or scoped create-only `tool_grants` writes, further enforced
-/// by RBAC).
+/// by `ProtectedWrites` state checks and RBAC).
 pub(crate) fn allows_scoped_human_only_table(
     table: &str,
     caller: &str,
@@ -156,10 +175,9 @@ pub(crate) fn allows_scoped_human_only_table(
     if low == "reaction_catalog" {
         return is_admin;
     }
-    if low == "store_members" {
-        let is_non_priv = |v: &SqlVal| {
-            matches!(v, SqlVal::Text(r) if matches!(r.trim().to_ascii_lowercase().as_str(), "member" | "guest"))
-        };
+    if low == STORE_MEMBERS_TABLE {
+        let is_non_priv =
+            |v: &SqlVal| matches!(v, SqlVal::Text(r) if is_non_privileged_member_role(r));
         let non_priv_role = match op {
             CommitOp::TablePut { values, .. } => values.get("role").is_some_and(is_non_priv),
             CommitOp::TablePatch { fields, .. } => fields.get("role").is_none_or(is_non_priv),
@@ -293,50 +311,40 @@ pub(crate) async fn resolve_human_auth_from_state(
     let c = caller.trim();
     let ineligible = c.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) || !is_human_principal(c);
     if let Some(sf) = state.as_ref() {
-        match sf(format!("table:{STORE_MEMBERS_TABLE}?limit=1"))
-            .await
-            .map_err(CommitError::Backend)?
-        {
-            None => {}
-            Some(Value::Array(rows)) if rows.is_empty() => {}
-            Some(Value::Array(_)) => {
-                if ineligible {
-                    return Ok((true, CommitPrivilege::None));
-                }
-                let pk_key = format!(
-                    "table:{STORE_MEMBERS_TABLE}?pk={}",
-                    crate::policy::engine::percent_encode(c)
-                );
-                let row = match sf(pk_key).await.map_err(CommitError::Backend)? {
-                    None => return Ok((true, CommitPrivilege::None)),
-                    Some(Value::Object(row)) => row,
-                    Some(_) => {
-                        return Err(CommitError::Backend(
-                            "invalid store_members row state payload".into(),
-                        ));
-                    }
-                };
-                let role = row.get("role").and_then(Value::as_str).unwrap_or("");
-                let status = row.get("status").and_then(Value::as_str).unwrap_or("");
-                let (priv_tier, _) =
-                    member_tier_from_role_status(role, status).map_err(CommitError::Backend)?;
-                if priv_tier == CommitPrivilege::None {
-                    return Ok((true, CommitPrivilege::None));
-                }
-                let node: Option<Node> =
-                    impromptu_core::state_get_typed(state, &format!("node:{c}"))
-                        .await
-                        .map_err(CommitError::Backend)?;
-                let eff = if node.as_ref().is_some_and(node_is_revoked) {
-                    CommitPrivilege::None
-                } else {
-                    priv_tier
-                };
-                return Ok((true, eff));
+        if store_members_is_populated_state(sf).await.map_err(CommitError::Backend)? {
+            if ineligible {
+                return Ok((true, CommitPrivilege::None));
             }
-            Some(_) => {
-                return Err(CommitError::Backend("invalid store_members state payload".into()));
+            let pk_key = format!(
+                "table:{STORE_MEMBERS_TABLE}?pk={}",
+                crate::policy::engine::percent_encode(c)
+            );
+            let row = match sf(pk_key).await.map_err(CommitError::Backend)? {
+                None => return Ok((true, CommitPrivilege::None)),
+                Some(Value::Object(row)) => row,
+                Some(_) => {
+                    return Err(CommitError::Backend(
+                        "invalid store_members row state payload".into(),
+                    ));
+                }
+            };
+            let role = row.get("role").and_then(Value::as_str).unwrap_or("");
+            let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+            let (priv_tier, _) =
+                member_tier_from_role_status(role, status).map_err(CommitError::Backend)?;
+            if priv_tier == CommitPrivilege::None {
+                return Ok((true, CommitPrivilege::None));
             }
+            let node: Option<Node> =
+                impromptu_core::state_get_typed(state, &format!("node:{c}"))
+                    .await
+                    .map_err(CommitError::Backend)?;
+            let eff = if node.as_ref().is_some_and(node_is_revoked) {
+                CommitPrivilege::None
+            } else {
+                priv_tier
+            };
+            return Ok((true, eff));
         }
     }
     let is_mu = crate::policy::is_multi_user_state(state)

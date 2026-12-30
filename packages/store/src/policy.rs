@@ -535,7 +535,9 @@ impl ProtectedWrites {
 
     pub fn is_human_only_table(&self, table: &str) -> bool {
         let clean = table.trim().to_ascii_lowercase();
-        !clean.is_empty() && self.human_only_tables.contains(&clean)
+        !clean.is_empty()
+            && (clean == crate::backend::STORE_MEMBERS_TABLE
+                || self.human_only_tables.contains(&clean))
     }
 
     pub fn is_self_pk_table(&self, table: &str) -> bool {
@@ -1472,16 +1474,25 @@ impl ProtectedWrites {
                 | CommitOp::TablePatch { table, pk, actor, silent, .. }
                 | CommitOp::TableDelete { table, pk, actor, silent, .. } => {
                     check_op_actor(caller, actor, is_store)?;
-                    if *silent && table.trim().eq_ignore_ascii_case("store_members") {
+                    let is_members = model::is_store_members_table_name(table);
+                    if *silent && is_members {
                         return Err(deny(
                             "silent writes to 'store_members' are forbidden (table events are required for membership and ACL invalidation)".into(),
                         ));
                     }
-                    if self.is_human_only_table(table) && !is_privileged
-                        && !crate::backend::allows_scoped_human_only_table(table, caller, is_admin, preconditions, op)
-                    {
-                        let req = if multi_user { "owner" } else { "human" };
-                        return Err(deny(format!("table '{table}' requires {req} or store caller, got '{caller}'")));
+                    if self.is_human_only_table(table) && !is_privileged {
+                        if !crate::backend::allows_scoped_human_only_table(table, caller, is_admin, preconditions, op) {
+                            let req = if multi_user { "owner" } else { "human" };
+                            return Err(deny(format!("table '{table}' requires {req} or store caller, got '{caller}'")));
+                        }
+                        if is_members {
+                            if let Err(err) = validate_admin_store_members_op(caller, pk, op, state).await {
+                                if matches!(err, CommitError::Backend(_)) {
+                                    crate::hooks::set_validator_error(Some(err.clone()));
+                                }
+                                return Err(err);
+                            }
+                        }
                     }
                     let enforce_self_pk = if multi_user { !is_store } else { !is_privileged };
                     if self.is_self_pk_table(table) && enforce_self_pk {
@@ -1772,16 +1783,116 @@ fn is_structural_event_kind(kind: &str) -> bool {
     low.starts_with("node.") || low.starts_with("table.") || low.starts_with("edge.")
 }
 
+async fn validate_admin_store_members_op(
+    caller: &str,
+    pk: &SqlVal,
+    op: &CommitOp,
+    state: &Option<StateFn>,
+) -> Result<(), CommitError> {
+    use crate::backend::{
+        is_non_privileged_member_role, member_status_is_active, store_members_is_populated_state,
+        STORE_MEMBERS_TABLE,
+    };
+    let Some(sf) = state.as_ref() else {
+        return Err(deny(format!(
+            "caller '{caller}' cannot modify '{STORE_MEMBERS_TABLE}' without state verification"
+        )));
+    };
+    let pk_str = match pk {
+        SqlVal::Text(s) if !s.is_empty() && s == s.trim() => s.as_str(),
+        SqlVal::Text(s) => {
+            return Err(deny(format!(
+                "{STORE_MEMBERS_TABLE} primary key '{s}' must be non-empty without leading or trailing whitespace"
+            )));
+        }
+        _ => return Err(deny(format!("{STORE_MEMBERS_TABLE} primary key must be text"))),
+    };
+    let incoming = match op {
+        CommitOp::TablePut { values, .. } => Some((values, true)),
+        CommitOp::TablePatch { fields, .. } => Some((fields, false)),
+        CommitOp::TableDelete { .. } => None,
+        _ => return Err(deny(format!("unsupported {STORE_MEMBERS_TABLE} write for '{caller}'"))),
+    };
+    if let Some((cols, is_put)) = incoming {
+        if engine::is_default_human(pk_str) {
+            return Err(deny(format!(
+                "caller '{caller}' cannot write reserved principal '{pk_str}' in '{STORE_MEMBERS_TABLE}'"
+            )));
+        }
+        if is_put && !is_human_principal(pk_str) {
+            return Err(deny(format!(
+                "{STORE_MEMBERS_TABLE} primary key '{pk_str}' must be a canonical human principal"
+            )));
+        }
+        if let Some(p) = cols.get("principal") {
+            if !matches!(p, SqlVal::Text(s) if s == pk_str) {
+                return Err(deny(format!(
+                    "{STORE_MEMBERS_TABLE} row principal must match primary key '{pk_str}'"
+                )));
+            }
+        }
+        match cols.get("status") {
+            Some(SqlVal::Text(st)) => {
+                member_status_is_active(st).map_err(deny)?;
+            }
+            None if !is_put => {}
+            _ => return Err(deny(format!("{STORE_MEMBERS_TABLE} requires a valid text status"))),
+        }
+    }
+    let existing = match engine::read_table_row_state(sf, STORE_MEMBERS_TABLE, pk_str).await? {
+        None => None,
+        Some(serde_json::Value::Object(row)) => Some(row),
+        Some(_) => {
+            return Err(CommitError::Backend("invalid store_members row state payload".into()));
+        }
+    };
+    match existing {
+        Some(row) => {
+            let role_ok = row
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(is_non_privileged_member_role);
+            if !role_ok {
+                return Err(deny(format!(
+                    "caller '{caller}' cannot modify or remove '{STORE_MEMBERS_TABLE}' row '{pk_str}' (owner-only)"
+                )));
+            }
+            if let Some((cols, is_put)) = incoming {
+                for col in ["external_iss", "external_sub"] {
+                    let Some(prev) = row.get(col).filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    let same = match cols.get(col) {
+                        None => !is_put,
+                        Some(SqlVal::Text(next)) => prev.as_str() == Some(next.as_str()),
+                        Some(_) => false,
+                    };
+                    if !same {
+                        return Err(deny(format!(
+                            "{col} binding on '{pk_str}' in '{STORE_MEMBERS_TABLE}' is immutable"
+                        )));
+                    }
+                }
+            }
+        }
+        None if matches!(incoming, Some((_, true))) => {
+            if !store_members_is_populated_state(sf).await.map_err(CommitError::Backend)? {
+                return Err(deny(format!(
+                    "caller '{caller}' cannot seed empty '{STORE_MEMBERS_TABLE}' (owner-only)"
+                )));
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 async fn is_effective_multi_user_state(state: &Option<StateFn>) -> Result<bool, String> {
     if is_multi_user_state(state).await? {
         return Ok(true);
     }
     let Some(sf) = state.as_ref() else { return Ok(false) };
-    match sf("table:store_members?limit=1".to_string()).await? {
-        None => Ok(false),
-        Some(serde_json::Value::Array(rows)) => Ok(!rows.is_empty()),
-        Some(_) => Err("invalid store_members state payload".into()),
-    }
+    crate::backend::store_members_is_populated_state(sf).await
 }
 
 /// Authoritative `O(1)` `controller_of(p)` using strictly the direct `owned_by -> human:<x>` edge
@@ -2237,4 +2348,108 @@ async fn validate_actor_write_op_async(
         }
     }
     check_parent_ownership_inheritance(id, tags, body.get("meta"), batch.ops, state).await
+}
+
+#[cfg(test)]
+mod store_members_guard_tests {
+    use super::*;
+    use crate::backend::CommitPrivilege;
+    use impromptu_core::BoxFut;
+    use serde_json::Value;
+
+    fn member_put(pk: &str) -> CommitOp {
+        CommitOp::TablePut {
+            table: "store_members".into(),
+            pk: SqlVal::Text(pk.into()),
+            values: BTreeMap::from([
+                ("principal".into(), SqlVal::Text(pk.into())),
+                ("role".into(), SqlVal::Text("member".into())),
+                ("status".into(), SqlVal::Text("active".into())),
+            ]),
+            actor: "human:bob".into(),
+            silent: false,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn admin_store_members_rejects_missing_state_and_bad_limit_probe() {
+        let pw = ProtectedWrites::default();
+        let tags = BTreeSet::new();
+        let ops = [
+            member_put("human:eve"),
+            CommitOp::TablePatch {
+                table: "store_members".into(),
+                pk: SqlVal::Text("human:eve".into()),
+                fields: BTreeMap::from([("status".into(), SqlVal::Text("suspended".into()))]),
+                actor: "human:bob".into(),
+                silent: false,
+            },
+            CommitOp::TableDelete {
+                table: "store_members".into(),
+                pk: SqlVal::Text("human:eve".into()),
+                actor: "human:bob".into(),
+                silent: false,
+            },
+        ];
+        for op in &ops {
+            let res = pw
+                .validate_commit_inner(
+                    "human:bob",
+                    &[],
+                    std::slice::from_ref(op),
+                    &tags,
+                    &None,
+                    (true, CommitPrivilege::Admin),
+                )
+                .await;
+            assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{op:?}: {res:?}");
+        }
+        // Owner and SingleUser remain unaffected when state is absent.
+        for auth in [(true, CommitPrivilege::Owner), (false, CommitPrivilege::Owner)] {
+            pw.validate_commit_inner("human:alice", &[], &[CommitOp::TableDelete {
+                table: "store_members".into(),
+                pk: SqlVal::Text("human:eve".into()),
+                actor: "human:alice".into(),
+                silent: false,
+            }], &tags, &None, auth)
+                .await
+                .unwrap();
+        }
+        // Absent/empty limit=1 denies Admin insert; non-array or error propagates as Backend.
+        for (probe, want_backend) in [
+            (Ok(None), false),
+            (Ok(Some(json!([]))), false),
+            (Ok(Some(json!({}))), true),
+            (Ok(Some(json!("bad"))), true),
+            (Ok(Some(Value::Null)), true),
+            (Ok(Some(json!(7))), true),
+            (Err("limit probe failed".to_string()), true),
+        ] {
+            let sf: Option<StateFn> = Some(Arc::new(
+                move |key: String| -> BoxFut<Result<Option<Value>, String>> {
+                    let out = if key == "table:store_members?limit=1" {
+                        probe.clone()
+                    } else {
+                        Ok(None)
+                    };
+                    Box::pin(async move { out })
+                },
+            ));
+            let res = pw
+                .validate_commit_inner(
+                    "human:bob",
+                    &[],
+                    &[member_put("human:eve")],
+                    &tags,
+                    &sf,
+                    (true, CommitPrivilege::Admin),
+                )
+                .await;
+            if want_backend {
+                assert!(matches!(res, Err(CommitError::Backend(_))), "{res:?}");
+            } else {
+                assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{res:?}");
+            }
+        }
+    }
 }

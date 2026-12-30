@@ -7980,3 +7980,1227 @@ mod m2_2a25_store_auth_tests {
         assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
     }
 }
+
+mod m2_2a64_store_members_guard_tests {
+    use impromptu_core::{BoxFut, StateFn};
+    use impromptu_store::backend::{
+        resolve_store_members_caller_auth, CommitAuthResolver, CommitCallerAuth,
+    };
+    use impromptu_store::policy::{POLICY_PROTECTED_WRITES, POLICY_RBAC, STORE_META_NODE_ID};
+    use impromptu_store::{
+        store_read_state_fn, Caller, ColSpec, ColType, CommitError, CommitOp, CommitPrivilege,
+        CommitProvenance, CommitResult, Handle, MemoryBackend, Precondition, ProtectedWrites,
+        ProtectedWritesRules, RowData, SqlVal, SqliteBackend, Store, StoreBackend, StoreRead,
+        StoreReadResult, StoreSubscription, TableQuery, TableSchema, TableSpec, OMITTED_ACTOR,
+        STORE_PRINCIPAL,
+    };
+    use serde_json::{json, Value};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn make_stores(tmp: &tempfile::TempDir, tag: &str) -> Vec<(&'static str, Store)> {
+        let mem = Store::from_backend(Arc::new(MemoryBackend::new()));
+        let db = tmp.path().join(format!("{tag}.db"));
+        let sq = Store::from_backend(Arc::new(SqliteBackend::open(&db).unwrap()));
+        vec![("memory", mem), ("sqlite", sq)]
+    }
+
+    fn ensure_full_members(store: &Store, name: &str) {
+        store
+            .backend()
+            .ensure_table_spec(&TableSpec {
+                name: name.into(),
+                primary_key: "principal".into(),
+                columns: vec![
+                    ColSpec::new("principal", ColType::Text),
+                    ColSpec::nullable("role", ColType::Text),
+                    ColSpec::nullable("status", ColType::Text),
+                    ColSpec::nullable("external_iss", ColType::Text),
+                    ColSpec::nullable("external_sub", ColType::Text),
+                    ColSpec::nullable("invited_by", ColType::Text),
+                ],
+                indexes: Vec::new(),
+                versioned: true,
+            })
+            .unwrap();
+    }
+
+    fn ensure_minimal_members(store: &Store) {
+        store
+            .backend()
+            .ensure_table_spec(&TableSpec {
+                name: "store_members".into(),
+                primary_key: "principal".into(),
+                columns: vec![
+                    ColSpec::new("principal", ColType::Text),
+                    ColSpec::new("role", ColType::Text),
+                    ColSpec::new("status", ColType::Text),
+                ],
+                indexes: Vec::new(),
+                versioned: true,
+            })
+            .unwrap();
+    }
+
+    fn put_op(table: &str, pk: &str, fields: &[(&str, SqlVal)], actor: &str) -> CommitOp {
+        CommitOp::TablePut {
+            table: table.into(),
+            pk: SqlVal::Text(pk.into()),
+            values: fields.iter().map(|(k, v)| ((*k).into(), v.clone())).collect(),
+            actor: actor.into(),
+            silent: false,
+        }
+    }
+
+    fn member_put(table: &str, pk: &str, role: &str, status: &str, actor: &str) -> CommitOp {
+        put_op(
+            table,
+            pk,
+            &[
+                ("principal", SqlVal::Text(pk.into())),
+                ("role", SqlVal::Text(role.into())),
+                ("status", SqlVal::Text(status.into())),
+            ],
+            actor,
+        )
+    }
+
+    fn patch_op(table: &str, pk: &str, fields: &[(&str, SqlVal)], actor: &str) -> CommitOp {
+        CommitOp::TablePatch {
+            table: table.into(),
+            pk: SqlVal::Text(pk.into()),
+            fields: fields.iter().map(|(k, v)| ((*k).into(), v.clone())).collect(),
+            actor: actor.into(),
+            silent: false,
+        }
+    }
+
+    fn del_op(table: &str, pk: &str, actor: &str) -> CommitOp {
+        CommitOp::TableDelete {
+            table: table.into(),
+            pk: SqlVal::Text(pk.into()),
+            actor: actor.into(),
+            silent: false,
+        }
+    }
+
+    fn put_policy(store: &Store, id: &str, body: Value) {
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body,
+                }],
+            )
+            .unwrap();
+    }
+
+    fn snapshot_rows(store: &Store, table: &str) -> Vec<RowData> {
+        match store
+            .backend()
+            .read(StoreRead::TableQuery { table: table.into(), query: TableQuery::new().limit(100) })
+            .unwrap()
+        {
+            StoreReadResult::TableRows(rows) => rows,
+            other => panic!("unexpected rows: {other:?}"),
+        }
+    }
+
+    fn get_row(store: &Store, pk: &str) -> Option<RowData> {
+        match store
+            .backend()
+            .read(StoreRead::TableGet {
+                table: "store_members".into(),
+                pk: SqlVal::Text(pk.into()),
+            })
+            .unwrap()
+        {
+            StoreReadResult::TableRow(row) => row,
+            other => panic!("unexpected row: {other:?}"),
+        }
+    }
+
+    fn attach_static_resolver(store: &Store, multi_user: bool, privilege: CommitPrivilege) {
+        store
+            .hooks()
+            .unwrap()
+            .mutate_context(move |ctx| {
+                ctx.extensions.insert(CommitAuthResolver::new(move |_, p| {
+                    Ok(Some(CommitCallerAuth {
+                        multi_user,
+                        privilege,
+                        provenance: Some(if privilege == CommitPrivilege::Owner {
+                            CommitProvenance::Directive
+                        } else {
+                            CommitProvenance::Request
+                        }),
+                        initiating_principal: Some(p.to_string()),
+                    }))
+                }));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn spy_state_fn<F>(
+        base: StateFn,
+        keys: Arc<Mutex<Vec<String>>>,
+        intercept: F,
+    ) -> Option<StateFn>
+    where
+        F: Fn(&str) -> Option<Result<Option<Value>, String>> + Send + Sync + 'static,
+    {
+        let intercept = Arc::new(intercept);
+        Some(Arc::new(move |key: String| -> BoxFut<Result<Option<Value>, String>> {
+            keys.lock().unwrap().push(key.clone());
+            if let Some(res) = intercept(&key) {
+                return Box::pin(async move { res });
+            }
+            base(key)
+        }))
+    }
+
+    fn table_keys(keys: &[String]) -> Vec<String> {
+        keys.iter().filter(|k| k.starts_with("table:")).cloned().collect()
+    }
+
+    struct RecordingMembersBackend {
+        inner: Arc<MemoryBackend>,
+        distributed: bool,
+        recorded_pre: Mutex<Vec<Vec<Precondition>>>,
+        member_reads: Mutex<Vec<String>>,
+        before_commit_once: Mutex<Option<CommitOp>>,
+        fail_table_get_pk: Mutex<Option<(String, String)>>,
+        fail_table_query: Mutex<Option<String>>,
+        unexpected_table_get_pk: Mutex<Option<String>>,
+    }
+
+    impl RecordingMembersBackend {
+        fn new(distributed: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(MemoryBackend::new()),
+                distributed,
+                recorded_pre: Mutex::new(Vec::new()),
+                member_reads: Mutex::new(Vec::new()),
+                before_commit_once: Mutex::new(None),
+                fail_table_get_pk: Mutex::new(None),
+                fail_table_query: Mutex::new(None),
+                unexpected_table_get_pk: Mutex::new(None),
+            })
+        }
+
+        fn clear_logs(&self) {
+            self.recorded_pre.lock().unwrap().clear();
+            self.member_reads.lock().unwrap().clear();
+        }
+    }
+
+    impl StoreBackend for RecordingMembersBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+        fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+            self.recorded_pre.lock().unwrap().push(pre.to_vec());
+            if let Some(race_op) = self.before_commit_once.lock().unwrap().take() {
+                self.inner.commit(&[], &[race_op]).unwrap();
+            }
+            self.inner.commit(pre, ops)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            match &req {
+                StoreRead::TableGet { table, pk } if table.eq_ignore_ascii_case("store_members") => {
+                    let pk_s = match pk {
+                        SqlVal::Text(s) => s.clone(),
+                        other => format!("{other:?}"),
+                    };
+                    self.member_reads.lock().unwrap().push(format!("get:{table}:{pk_s}"));
+                    if let Some((want, msg)) = self.fail_table_get_pk.lock().unwrap().clone() {
+                        if want == pk_s {
+                            return Err(msg);
+                        }
+                    }
+                    if self.unexpected_table_get_pk.lock().unwrap().as_deref() == Some(pk_s.as_str())
+                    {
+                        return Ok(StoreReadResult::TableRows(Vec::new()));
+                    }
+                }
+                StoreRead::TableQuery { table, .. }
+                    if table.eq_ignore_ascii_case("store_members") =>
+                {
+                    self.member_reads.lock().unwrap().push(format!("query:{table}"));
+                    if let Some(msg) = self.fail_table_query.lock().unwrap().clone() {
+                        return Err(msg);
+                    }
+                }
+                _ => {}
+            }
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            if spec.name.eq_ignore_ascii_case("store_members") {
+                self.member_reads.lock().unwrap().push("try_spec:store_members".into());
+            }
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn is_distributed(&self) -> bool {
+            self.distributed
+        }
+    }
+
+    #[test]
+    fn ec1_admin_cannot_mutate_owner_or_admin_rows_across_rbac_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sc = Caller::store();
+        let bob = Caller::new("human:bob");
+        let modes = [
+            ("unseeded", None),
+            ("disabled", Some(json!({ "enabled": false }))),
+            ("custom_members", Some(json!({ "enabled": true, "members_table": "team_members" }))),
+            (
+                "loose_omitted",
+                Some(json!({
+                    "enabled": true,
+                    "members_table": "store_members",
+                    "table_rules": {
+                        "store_members": { "write_min_role": "admin", "last_owner_guard": true }
+                    }
+                })),
+            ),
+            (
+                "loose_owner",
+                Some(json!({
+                    "enabled": true,
+                    "members_table": "store_members",
+                    "table_rules": {
+                        "store_members": {
+                            "write_min_role": "admin",
+                            "admin_max_role_value": "owner",
+                            "last_owner_guard": true
+                        }
+                    }
+                })),
+            ),
+        ];
+        let roster = [
+            ("human:alice", "owner", "active"),
+            ("human:owner_susp", "owner", "suspended"),
+            ("human:owner_rev", "owner", "revoked"),
+            ("human:bob", "admin", "active"),
+            ("human:peer_act", "admin", "active"),
+            ("human:peer_susp", "admin", "suspended"),
+            ("human:peer_rev", "admin", "revoked"),
+            ("human:dave", "member", "active"),
+        ];
+        for (mode, rbac_doc) in &modes {
+            for (kind, store) in make_stores(&tmp, &format!("ec1_{mode}")) {
+                // Intentionally omit store:meta to exercise dynamic store_members-only MultiUser.
+                ensure_full_members(&store, "store_members");
+                let seed: Vec<CommitOp> = roster
+                    .iter()
+                    .map(|(p, r, s)| {
+                        put_op(
+                            "store_members",
+                            p,
+                            &[
+                                ("principal", SqlVal::Text((*p).into())),
+                                ("role", SqlVal::Text((*r).into())),
+                                ("status", SqlVal::Text((*s).into())),
+                                ("external_iss", SqlVal::Text("https://idp.example".into())),
+                                ("external_sub", SqlVal::Text(format!("sub-{p}"))),
+                                ("invited_by", SqlVal::Text("human:alice".into())),
+                            ],
+                            STORE_PRINCIPAL,
+                        )
+                    })
+                    .collect();
+                store.commit_as(&sc, &[], &seed).unwrap();
+                if *mode == "custom_members" {
+                    ensure_full_members(&store, "team_members");
+                    store
+                        .commit_as(
+                            &sc,
+                            &[],
+                            &[
+                                member_put("team_members", "human:alice", "owner", "active", STORE_PRINCIPAL),
+                                member_put("team_members", "human:bob", "admin", "active", STORE_PRINCIPAL),
+                            ],
+                        )
+                        .unwrap();
+                }
+                if let Some(doc) = rbac_doc {
+                    put_policy(&store, POLICY_RBAC, doc.clone());
+                }
+                let before = snapshot_rows(&store, "store_members");
+                for (target, _, _) in &roster[..7] {
+                    let attacks = [
+                        (
+                            "put_member",
+                            put_op(
+                                "store_members",
+                                target,
+                                &[
+                                    ("principal", SqlVal::Text((*target).into())),
+                                    ("role", SqlVal::Text("member".into())),
+                                    ("status", SqlVal::Text("active".into())),
+                                    ("external_iss", SqlVal::Text("https://idp.example".into())),
+                                    ("external_sub", SqlVal::Text(format!("sub-{target}"))),
+                                ],
+                                OMITTED_ACTOR,
+                            ),
+                        ),
+                        (
+                            "put_guest",
+                            member_put("store_members", target, "guest", "active", OMITTED_ACTOR),
+                        ),
+                        (
+                            "patch_role_member",
+                            patch_op("store_members", target, &[("role", SqlVal::Text("member".into()))], OMITTED_ACTOR),
+                        ),
+                        (
+                            "patch_role_guest",
+                            patch_op("store_members", target, &[("role", SqlVal::Text("guest".into()))], OMITTED_ACTOR),
+                        ),
+                        (
+                            "patch_suspend",
+                            patch_op("store_members", target, &[("status", SqlVal::Text("suspended".into()))], OMITTED_ACTOR),
+                        ),
+                        (
+                            "patch_revoke",
+                            patch_op("store_members", target, &[("status", SqlVal::Text("revoked".into()))], OMITTED_ACTOR),
+                        ),
+                        (
+                            "patch_iss",
+                            patch_op("store_members", target, &[("external_iss", SqlVal::Text("https://evil.example".into()))], OMITTED_ACTOR),
+                        ),
+                        (
+                            "patch_sub",
+                            patch_op("store_members", target, &[("external_sub", SqlVal::Text("evil-sub".into()))], OMITTED_ACTOR),
+                        ),
+                        (
+                            "patch_meta",
+                            patch_op("store_members", target, &[("invited_by", SqlVal::Text("human:bob".into()))], OMITTED_ACTOR),
+                        ),
+                        ("delete", del_op("store_members", target, OMITTED_ACTOR)),
+                    ];
+                    for (label, op) in attacks {
+                        let res = store.commit_as(&bob, &[], &[op]);
+                        assert!(
+                            matches!(res, Err(CommitError::PermissionDenied(_))),
+                            "{kind}/{mode}/{target}/{label}: {res:?}"
+                        );
+                    }
+                }
+                // Single-batch delete-all (including sole active owner and member) fails atomically.
+                let wipe: Vec<CommitOp> = roster
+                    .iter()
+                    .rev()
+                    .map(|(p, _, _)| del_op("store_members", p, OMITTED_ACTOR))
+                    .collect();
+                let wipe_res = store.commit_as(&bob, &[], &wipe);
+                assert!(
+                    matches!(wipe_res, Err(CommitError::PermissionDenied(_))),
+                    "{kind}/{mode}/wipe: {wipe_res:?}"
+                );
+                assert_eq!(snapshot_rows(&store, "store_members"), before, "{kind}/{mode}");
+                let auth = resolve_store_members_caller_auth(store.backend().as_ref(), "human:bob")
+                    .unwrap()
+                    .expect("store remains populated dynamic multi-user");
+                assert!(auth.multi_user && auth.privilege == CommitPrivilege::Admin);
+            }
+        }
+    }
+
+    #[test]
+    fn ec2_admin_member_guest_lifecycle_external_id_immutability_and_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sc = Caller::store();
+        let bob = Caller::new("human:bob");
+        for (kind, store) in make_stores(&tmp, "ec2_full") {
+            ensure_full_members(&store, "store_members");
+            store
+                .commit_as(
+                    &sc,
+                    &[],
+                    &[
+                        member_put("store_members", "human:alice", "owner", "active", STORE_PRINCIPAL),
+                        member_put("store_members", "human:bob", "admin", "active", STORE_PRINCIPAL),
+                    ],
+                )
+                .unwrap();
+
+            // Insert member without external_iss/external_sub, then suspend/revoke/reactivate/guest.
+            store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[member_put("store_members", "human:eve", "member", "active", OMITTED_ACTOR)],
+                )
+                .expect(kind);
+            for st in ["suspended", "revoked", "active"] {
+                store
+                    .commit_as(
+                        &bob,
+                        &[],
+                        &[patch_op("store_members", "human:eve", &[("status", SqlVal::Text(st.into()))], OMITTED_ACTOR)],
+                    )
+                    .expect(kind);
+            }
+            store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[patch_op("store_members", "human:eve", &[("role", SqlVal::Text("guest".into()))], OMITTED_ACTOR)],
+                )
+                .expect(kind);
+
+            // None/Null -> Some is permitted in ProtectedWrites when no stricter policy:rbac runs.
+            store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[patch_op(
+                        "store_members",
+                        "human:eve",
+                        &[
+                            ("external_iss", SqlVal::Text("https://idp.example".into())),
+                            ("external_sub", SqlVal::Text("sub-eve".into())),
+                        ],
+                        OMITTED_ACTOR,
+                    )],
+                )
+                .expect(kind);
+
+            // Changing, clearing (Null), or omitting (on TablePut) either non-null binding is denied.
+            let eve_before = get_row(&store, "human:eve").unwrap();
+            let bad_ops = [
+                ("patch_iss_change", patch_op("store_members", "human:eve", &[("external_iss", SqlVal::Text("https://evil.example".into()))], OMITTED_ACTOR)),
+                ("patch_iss_null", patch_op("store_members", "human:eve", &[("external_iss", SqlVal::Null)], OMITTED_ACTOR)),
+                ("patch_iss_int", patch_op("store_members", "human:eve", &[("external_iss", SqlVal::Int(1))], OMITTED_ACTOR)),
+                ("patch_sub_change", patch_op("store_members", "human:eve", &[("external_sub", SqlVal::Text("sub-other".into()))], OMITTED_ACTOR)),
+                ("patch_sub_null", patch_op("store_members", "human:eve", &[("external_sub", SqlVal::Null)], OMITTED_ACTOR)),
+                ("put_omit_both", member_put("store_members", "human:eve", "member", "active", OMITTED_ACTOR)),
+                (
+                    "put_omit_sub",
+                    put_op(
+                        "store_members",
+                        "human:eve",
+                        &[
+                            ("principal", SqlVal::Text("human:eve".into())),
+                            ("role", SqlVal::Text("member".into())),
+                            ("status", SqlVal::Text("active".into())),
+                            ("external_iss", SqlVal::Text("https://idp.example".into())),
+                        ],
+                        OMITTED_ACTOR,
+                    ),
+                ),
+                (
+                    "put_null_iss",
+                    put_op(
+                        "store_members",
+                        "human:eve",
+                        &[
+                            ("principal", SqlVal::Text("human:eve".into())),
+                            ("role", SqlVal::Text("member".into())),
+                            ("status", SqlVal::Text("active".into())),
+                            ("external_iss", SqlVal::Null),
+                            ("external_sub", SqlVal::Text("sub-eve".into())),
+                        ],
+                        OMITTED_ACTOR,
+                    ),
+                ),
+                (
+                    "put_change_sub",
+                    put_op(
+                        "store_members",
+                        "human:eve",
+                        &[
+                            ("principal", SqlVal::Text("human:eve".into())),
+                            ("role", SqlVal::Text("member".into())),
+                            ("status", SqlVal::Text("active".into())),
+                            ("external_iss", SqlVal::Text("https://idp.example".into())),
+                            ("external_sub", SqlVal::Text("sub-eve ".into())),
+                        ],
+                        OMITTED_ACTOR,
+                    ),
+                ),
+            ];
+            for (label, op) in bad_ops {
+                let res = store.commit_as(&bob, &[], &[op]);
+                assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{kind}/{label}: {res:?}");
+            }
+            assert_eq!(get_row(&store, "human:eve").unwrap(), eve_before);
+
+            // Preserving exact strings on Put and Patch (or omitting on Patch) succeeds, then delete.
+            store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[put_op(
+                        "store_members",
+                        "human:eve",
+                        &[
+                            ("principal", SqlVal::Text("human:eve".into())),
+                            ("role", SqlVal::Text("member".into())),
+                            ("status", SqlVal::Text("active".into())),
+                            ("external_iss", SqlVal::Text("https://idp.example".into())),
+                            ("external_sub", SqlVal::Text("sub-eve".into())),
+                            ("invited_by", SqlVal::Text("human:bob".into())),
+                        ],
+                        OMITTED_ACTOR,
+                    )],
+                )
+                .expect(kind);
+            store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[patch_op(
+                        "store_members",
+                        "human:eve",
+                        &[
+                            ("external_iss", SqlVal::Text("https://idp.example".into())),
+                            ("status", SqlVal::Text("suspended".into())),
+                        ],
+                        OMITTED_ACTOR,
+                    )],
+                )
+                .expect(kind);
+            store.commit_as(&bob, &[], &[del_op("store_members", "human:eve", OMITTED_ACTOR)]).expect(kind);
+            assert!(get_row(&store, "human:eve").is_none());
+
+            // Same-batch TablePut(member) + TablePatch(status) succeeds.
+            store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[
+                        member_put("store_members", "human:batch", "member", "active", OMITTED_ACTOR),
+                        patch_op("store_members", "human:batch", &[("status", SqlVal::Text("suspended".into()))], OMITTED_ACTOR),
+                    ],
+                )
+                .expect(kind);
+            assert_eq!(
+                get_row(&store, "human:batch").unwrap().columns.get("status"),
+                Some(&SqlVal::Text("suspended".into()))
+            );
+
+            // Seeded policy:rbac still enforces stricter Patch immutability (Null -> Some) and
+            // preserves Conflict (PreconditionFailed) on standalone missing-row TablePatch.
+            put_policy(
+                &store,
+                POLICY_RBAC,
+                json!({
+                    "enabled": true,
+                    "members_table": "store_members",
+                    "table_rules": {
+                        "store_members": {
+                            "write_min_role": "admin",
+                            "admin_max_role_value": "member",
+                            "immutable_cols": ["external_iss", "external_sub"],
+                            "last_owner_guard": true
+                        }
+                    }
+                }),
+            );
+            let strict_iss = store.commit_as(
+                &bob,
+                &[],
+                &[patch_op("store_members", "human:batch", &[("external_iss", SqlVal::Text("https://idp.example".into()))], OMITTED_ACTOR)],
+            );
+            assert!(matches!(strict_iss, Err(CommitError::PermissionDenied(_))), "{kind}: {strict_iss:?}");
+            let missing_patch = store.commit_as(
+                &bob,
+                &[],
+                &[patch_op("store_members", "human:missing", &[("status", SqlVal::Text("suspended".into()))], OMITTED_ACTOR)],
+            );
+            assert!(matches!(missing_patch, Err(CommitError::PreconditionFailed(_))), "{kind}: {missing_patch:?}");
+        }
+
+        // Tables lacking external_iss/external_sub columns keep working for Admin.
+        for (kind, store) in make_stores(&tmp, "ec2_min") {
+            ensure_minimal_members(&store);
+            store
+                .commit_as(
+                    &sc,
+                    &[],
+                    &[
+                        member_put("store_members", "human:alice", "owner", "active", STORE_PRINCIPAL),
+                        member_put("store_members", "human:bob", "admin", "active", STORE_PRINCIPAL),
+                    ],
+                )
+                .unwrap();
+            store
+                .commit_as(&bob, &[], &[member_put("store_members", "human:frank", "guest", "active", OMITTED_ACTOR)])
+                .expect(kind);
+            store
+                .commit_as(&bob, &[], &[member_put("store_members", "human:frank", "member", "suspended", OMITTED_ACTOR)])
+                .expect(kind);
+            store
+                .commit_as(&bob, &[], &[del_op("store_members", "human:frank", OMITTED_ACTOR)])
+                .expect(kind);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ec3_pk_case_column_corrupt_row_empty_roster_and_state_errors_fail_closed() {
+        let sc = Caller::store();
+        let bob = Caller::new("human:bob");
+        let mem = Arc::new(MemoryBackend::new());
+        let store = Store::from_backend(Arc::clone(&mem) as Arc<dyn StoreBackend>);
+        ensure_full_members(&store, "store_members");
+        store
+            .commit_as(
+                &sc,
+                &[],
+                &[
+                    member_put("store_members", "human:alice", "owner", "active", STORE_PRINCIPAL),
+                    member_put("store_members", "human:bob", "admin", "active", STORE_PRINCIPAL),
+                    member_put("store_members", "human:dave", "member", "active", STORE_PRINCIPAL),
+                ],
+            )
+            .unwrap();
+
+        let pw = ProtectedWrites::default();
+        let tags = BTreeSet::new();
+        let base_sf = store_read_state_fn(Arc::clone(&mem) as Arc<dyn StoreBackend>, STORE_PRINCIPAL);
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let sf = spy_state_fn(Arc::clone(&base_sf), Arc::clone(&keys), |_| None);
+
+        // Non-text, empty, and whitespace-padded PKs across Put/Patch/Delete.
+        for bad_pk in [
+            SqlVal::Null,
+            SqlVal::Int(42),
+            SqlVal::Bool(true),
+            SqlVal::Text(String::new()),
+            SqlVal::Text("   ".into()),
+            SqlVal::Text(" human:alice ".into()),
+            SqlVal::Text("human:dave ".into()),
+            SqlVal::Text(" human:new".into()),
+        ] {
+            for op in [
+                CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: bad_pk.clone(),
+                    values: BTreeMap::from([
+                        ("role".into(), SqlVal::Text("member".into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                    ]),
+                    actor: "human:bob".into(),
+                    silent: false,
+                },
+                CommitOp::TablePatch {
+                    table: "store_members".into(),
+                    pk: bad_pk.clone(),
+                    fields: BTreeMap::from([("status".into(), SqlVal::Text("suspended".into()))]),
+                    actor: "human:bob".into(),
+                    silent: false,
+                },
+                CommitOp::TableDelete {
+                    table: "store_members".into(),
+                    pk: bad_pk.clone(),
+                    actor: "human:bob".into(),
+                    silent: false,
+                },
+            ] {
+                let res = pw.validate_commit_async("human:bob", &[], &[op], &tags, &sf).await;
+                assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{bad_pk:?}: {res:?}");
+            }
+        }
+
+        // Mixed-case/padded table name is guarded and queries canonical store_members.
+        for op in [
+            member_put(" STORE_MEMBERS ", "human:alice", "member", "active", "human:bob"),
+            patch_op(" Store_Members\t", "human:alice", &[("invited_by", SqlVal::Text("x".into()))], "human:bob"),
+            del_op(" STORE_MEMBERS ", "human:alice", "human:bob"),
+        ] {
+            keys.lock().unwrap().clear();
+            let res = pw.validate_commit_async("human:bob", &[], &[op], &tags, &sf).await;
+            assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{res:?}");
+            let got = table_keys(&keys.lock().unwrap());
+            assert!(got.contains(&"table:store_members?pk=human%3Aalice".to_string()), "{got:?}");
+            assert!(got.iter().all(|k| k.starts_with("table:store_members?")), "{got:?}");
+        }
+
+        // Mismatched principal, DEFAULT_HUMAN_PRINCIPAL (CI), non-human PK on Put, invalid status.
+        let bad_field_ops = [
+            (
+                "put_principal_mismatch",
+                put_op("store_members", "human:eve", &[("principal", SqlVal::Text("human:alice".into())), ("role", SqlVal::Text("member".into())), ("status", SqlVal::Text("active".into()))], "human:bob"),
+            ),
+            (
+                "put_principal_null",
+                put_op("store_members", "human:eve", &[("principal", SqlVal::Null), ("role", SqlVal::Text("member".into())), ("status", SqlVal::Text("active".into()))], "human:bob"),
+            ),
+            (
+                "patch_principal_mismatch",
+                patch_op("store_members", "human:dave", &[("principal", SqlVal::Text("human:alice".into()))], "human:bob"),
+            ),
+            (
+                "patch_principal_int",
+                patch_op("store_members", "human:dave", &[("principal", SqlVal::Int(1))], "human:bob"),
+            ),
+            ("put_default_lower", member_put("store_members", "human:owner", "member", "active", "human:bob")),
+            ("put_default_upper", member_put("store_members", "human:OWNER", "guest", "active", "human:bob")),
+            ("put_default_mixed", member_put("store_members", "HUMAN:Owner", "member", "active", "human:bob")),
+            ("patch_default_lower", patch_op("store_members", "human:owner", &[("status", SqlVal::Text("active".into()))], "human:bob")),
+            ("patch_default_upper", patch_op("store_members", "human:OWNER", &[("status", SqlVal::Text("active".into()))], "human:bob")),
+            ("patch_default_mixed", patch_op("store_members", "HUMAN:Owner", &[("status", SqlVal::Text("active".into()))], "human:bob")),
+            ("put_agent_pk", member_put("store_members", "agent:bot", "member", "active", "human:bob")),
+            ("put_store_pk", member_put("store_members", "store", "member", "active", "human:bob")),
+            ("put_bare_pk", member_put("store_members", "eve", "member", "active", "human:bob")),
+            ("put_colon_pk", member_put("store_members", "human:a:b", "member", "active", "human:bob")),
+            ("put_missing_status", put_op("store_members", "human:eve", &[("principal", SqlVal::Text("human:eve".into())), ("role", SqlVal::Text("member".into()))], "human:bob")),
+            ("put_null_status", put_op("store_members", "human:eve", &[("principal", SqlVal::Text("human:eve".into())), ("role", SqlVal::Text("member".into())), ("status", SqlVal::Null)], "human:bob")),
+            ("put_int_status", put_op("store_members", "human:eve", &[("principal", SqlVal::Text("human:eve".into())), ("role", SqlVal::Text("member".into())), ("status", SqlVal::Int(1))], "human:bob")),
+            ("put_bad_status", member_put("store_members", "human:eve", "member", "pending", "human:bob")),
+            ("put_empty_status", member_put("store_members", "human:eve", "member", "", "human:bob")),
+            ("patch_null_status", patch_op("store_members", "human:dave", &[("status", SqlVal::Null)], "human:bob")),
+            ("patch_bool_status", patch_op("store_members", "human:dave", &[("status", SqlVal::Bool(true))], "human:bob")),
+            ("patch_bad_status", patch_op("store_members", "human:dave", &[("status", SqlVal::Text("disabled".into()))], "human:bob")),
+        ];
+        for (label, op) in bad_field_ops {
+            let res = pw.validate_commit_async("human:bob", &[], &[op], &tags, &sf).await;
+            assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{label}: {res:?}");
+        }
+        // Omitting principal on Put (or matching principal on Patch) is permitted by ProtectedWrites.
+        pw.validate_commit_async(
+            "human:bob",
+            &[],
+            &[put_op("store_members", "human:eve", &[("role", SqlVal::Text("member".into())), ("status", SqlVal::Text("active".into()))], "human:bob")],
+            &tags,
+            &sf,
+        )
+        .await
+        .unwrap();
+
+        // Existing rows with missing/null/non-string/unknown role fail closed (PermissionDenied).
+        for (label, row) in [
+            ("missing", json!({ "principal": "human:bad", "status": "active" })),
+            ("null", json!({ "principal": "human:bad", "role": null, "status": "active" })),
+            ("int", json!({ "principal": "human:bad", "role": 7, "status": "active" })),
+            ("superadmin", json!({ "principal": "human:bad", "role": "superadmin", "status": "active" })),
+            ("agent", json!({ "principal": "human:bad", "role": "agent", "status": "active" })),
+            ("empty", json!({ "principal": "human:bad", "role": "", "status": "active" })),
+        ] {
+            let bad_sf = spy_state_fn(Arc::clone(&base_sf), Arc::clone(&keys), move |k| {
+                (k == "table:store_members?pk=human%3Abad").then(|| Ok(Some(row.clone())))
+            });
+            for op in [
+                member_put("store_members", "human:bad", "member", "active", "human:bob"),
+                patch_op("store_members", "human:bad", &[("status", SqlVal::Text("suspended".into()))], "human:bob"),
+                del_op("store_members", "human:bad", "human:bob"),
+            ] {
+                let res = pw.validate_commit_async("human:bob", &[], &[op], &tags, &bad_sf).await;
+                assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{label}: {res:?}");
+            }
+        }
+
+        // StateFn errors and non-object row payloads propagate as CommitError::Backend.
+        for bad_row in [
+            Err("row read boom".to_string()),
+            Ok(Some(json!([]))),
+            Ok(Some(json!("row"))),
+            Ok(Some(Value::Null)),
+            Ok(Some(json!(9))),
+        ] {
+            let bad_sf = spy_state_fn(Arc::clone(&base_sf), Arc::clone(&keys), move |k| {
+                (k == "table:store_members?pk=human%3Adave").then(|| bad_row.clone())
+            });
+            let res = pw
+                .validate_commit_async(
+                    "human:bob",
+                    &[],
+                    &[del_op("store_members", "human:dave", "human:bob")],
+                    &tags,
+                    &bad_sf,
+                )
+                .await;
+            assert!(matches!(res, Err(CommitError::Backend(_))), "{res:?}");
+        }
+
+        // Non-array / error limit=1 payload on the guard's absent-row Put probe (after auth lookup).
+        for bad_limit in [
+            Err("limit boom".to_string()),
+            Ok(Some(json!({}))),
+            Ok(Some(json!("bad"))),
+            Ok(Some(Value::Null)),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let bad_sf = spy_state_fn(Arc::clone(&base_sf), Arc::clone(&keys), move |k| {
+                if k == "table:store_members?limit=1" && calls.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    return Some(bad_limit.clone());
+                }
+                None
+            });
+            let res = pw
+                .validate_commit_async(
+                    "human:bob",
+                    &[],
+                    &[member_put("store_members", "human:eve", "member", "active", "human:bob")],
+                    &tags,
+                    &bad_sf,
+                )
+                .await;
+            assert!(matches!(res, Err(CommitError::Backend(_))), "{res:?}");
+        }
+
+        // Store::commit_as also preserves CommitError::Backend on TableGet/TableQuery failures.
+        let rec = RecordingMembersBackend::new(false);
+        let rec_store = Store::from_backend(Arc::clone(&rec) as Arc<dyn StoreBackend>);
+        ensure_full_members(&rec_store, "store_members");
+        rec_store
+            .commit_as(&sc, &[], &[member_put("store_members", "human:alice", "owner", "active", STORE_PRINCIPAL)])
+            .unwrap();
+        attach_static_resolver(&rec_store, true, CommitPrivilege::Admin);
+        *rec.fail_table_get_pk.lock().unwrap() = Some(("human:dave".into(), "disk io error".into()));
+        let err = rec_store.commit_as(&bob, &[], &[del_op("store_members", "human:dave", OMITTED_ACTOR)]);
+        assert!(matches!(err, Err(CommitError::Backend(_))), "table_get err: {err:?}");
+        *rec.fail_table_get_pk.lock().unwrap() = None;
+        *rec.unexpected_table_get_pk.lock().unwrap() = Some("human:dave".into());
+        let err = rec_store.commit_as(&bob, &[], &[del_op("store_members", "human:dave", OMITTED_ACTOR)]);
+        assert!(matches!(err, Err(CommitError::Backend(_))), "unexpected row: {err:?}");
+        *rec.unexpected_table_get_pk.lock().unwrap() = None;
+        *rec.fail_table_query.lock().unwrap() = Some("query io error".into());
+        let err = rec_store.commit_as(&bob, &[], &[member_put("store_members", "human:eve", "member", "active", OMITTED_ACTOR)]);
+        assert!(matches!(err, Err(CommitError::Backend(_))), "table_query err: {err:?}");
+
+        // Static CommitAuthResolver Admin cannot seed an absent or empty store_members table.
+        for create_empty in [false, true] {
+            let empty = Store::from_backend(Arc::new(MemoryBackend::new()));
+            if create_empty {
+                ensure_full_members(&empty, "store_members");
+            }
+            attach_static_resolver(&empty, true, CommitPrivilege::Admin);
+            for role in ["member", "guest"] {
+                let res = empty.commit_as(
+                    &bob,
+                    &[],
+                    &[member_put("store_members", "human:eve", role, "active", OMITTED_ACTOR)],
+                );
+                assert!(
+                    matches!(res, Err(CommitError::PermissionDenied(_))),
+                    "create_empty={create_empty} role={role}: {res:?}"
+                );
+            }
+            if create_empty {
+                assert!(snapshot_rows(&empty, "store_members").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn ec4_table_version_cas_pins_against_concurrent_owner_promotion_and_insert() {
+        let sc = Caller::store();
+        let bob = Caller::new("human:bob");
+        for distributed in [false, true] {
+            let seed = || {
+                let rec = RecordingMembersBackend::new(distributed);
+                let store = Store::from_backend(Arc::clone(&rec) as Arc<dyn StoreBackend>);
+                ensure_full_members(&store, "store_members");
+                store
+                    .commit_as(
+                        &sc,
+                        &[],
+                        &[
+                            member_put("store_members", "human:alice", "owner", "active", STORE_PRINCIPAL),
+                            member_put("store_members", "human:bob", "admin", "active", STORE_PRINCIPAL),
+                            member_put("store_members", "human:dave", "member", "active", STORE_PRINCIPAL),
+                        ],
+                    )
+                    .unwrap();
+                // Bump dave to version 2 so expected: v is verified distinctly from 1.
+                store
+                    .commit_as(
+                        &sc,
+                        &[],
+                        &[patch_op("store_members", "human:dave", &[("invited_by", SqlVal::Text("human:alice".into()))], STORE_PRINCIPAL)],
+                    )
+                    .unwrap();
+                rec.clear_logs();
+                (rec, store)
+            };
+
+            // Concurrent member -> owner promotion during Admin TablePatch and TableDelete.
+            for (label, op) in [
+                ("patch", patch_op("store_members", "human:dave", &[("external_sub", SqlVal::Text("evil".into()))], OMITTED_ACTOR)),
+                ("delete", del_op("store_members", "human:dave", OMITTED_ACTOR)),
+            ] {
+                let (rec, store) = seed();
+                *rec.before_commit_once.lock().unwrap() = Some(patch_op(
+                    "store_members",
+                    "human:dave",
+                    &[("role", SqlVal::Text("owner".into()))],
+                    STORE_PRINCIPAL,
+                ));
+                let res = store.commit_as(&bob, &[], &[op]);
+                if distributed {
+                    assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{label}: {res:?}");
+                } else {
+                    assert!(matches!(res, Err(CommitError::PreconditionFailed(_))), "{label}: {res:?}");
+                }
+                let attempts = rec.recorded_pre.lock().unwrap().clone();
+                assert_eq!(attempts.len(), 1, "dist={distributed}/{label}: {attempts:?}");
+                assert!(
+                    attempts[0].contains(&Precondition::TableVersion {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:dave".into()),
+                        expected: 2,
+                    }),
+                    "dist={distributed}/{label}: {attempts:?}"
+                );
+                let dave = get_row(&store, "human:dave").expect("promoted owner must survive");
+                assert_eq!(dave.columns.get("role"), Some(&SqlVal::Text("owner".into())));
+                assert_eq!(dave.columns.get("external_sub"), Some(&SqlVal::Null));
+            }
+
+            // Concurrent owner insert during Admin TablePut on an absent PK (expected: 0).
+            let (rec, store) = seed();
+            *rec.before_commit_once.lock().unwrap() = Some(member_put(
+                "store_members",
+                "human:zoe",
+                "owner",
+                "active",
+                STORE_PRINCIPAL,
+            ));
+            let res = store.commit_as(
+                &bob,
+                &[],
+                &[member_put("store_members", "human:zoe", "member", "active", OMITTED_ACTOR)],
+            );
+            if distributed {
+                assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "put: {res:?}");
+            } else {
+                assert!(matches!(res, Err(CommitError::PreconditionFailed(_))), "put: {res:?}");
+            }
+            let attempts = rec.recorded_pre.lock().unwrap().clone();
+            assert_eq!(attempts.len(), 1, "dist={distributed}/put: {attempts:?}");
+            assert!(
+                attempts[0].contains(&Precondition::TableVersion {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:zoe".into()),
+                    expected: 0,
+                }),
+                "dist={distributed}/put: {attempts:?}"
+            );
+            let zoe = get_row(&store, "human:zoe").expect("inserted owner must survive");
+            assert_eq!(zoe.columns.get("role"), Some(&SqlVal::Text("owner".into())));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ec5_unconditional_protection_zero_extra_reads_and_strict_first_retry() {
+        let empty_pw = ProtectedWrites::empty();
+        assert!(empty_pw.human_only_tables.is_empty());
+        assert!(empty_pw.is_human_only_table("store_members"));
+        assert!(empty_pw.is_human_only_table(" STORE_MEMBERS "));
+        assert!(!empty_pw.is_human_only_table("tool_grants"));
+        let custom_pw = ProtectedWrites::from(ProtectedWritesRules {
+            human_only_tables: ["custom_admin".into()].into_iter().collect(),
+            ..Default::default()
+        });
+        assert_eq!(custom_pw.human_only_tables, BTreeSet::from(["custom_admin".to_string()]));
+        assert!(custom_pw.is_human_only_table(" STORE_MEMBERS "));
+
+        let sc = Caller::store();
+        let alice = Caller::new("human:alice");
+        let bob = Caller::new("human:bob");
+        let carol = Caller::new("human:carol");
+        let guest = Caller::new("human:guest");
+        let agent = Caller::new("agent:w1");
+
+        for mode in ["empty", "replace_defaults"] {
+            let base = Store::from_backend(Arc::new(MemoryBackend::new()));
+            let store = if mode == "empty" {
+                base.with_protected_writes(ProtectedWrites::empty())
+            } else {
+                base
+            };
+            ensure_full_members(&store, "store_members");
+            store
+                .commit_as(
+                    &sc,
+                    &[],
+                    &[
+                        member_put("store_members", "human:alice", "owner", "active", STORE_PRINCIPAL),
+                        member_put("store_members", "human:bob", "admin", "active", STORE_PRINCIPAL),
+                        member_put("store_members", "human:carol", "member", "active", STORE_PRINCIPAL),
+                        member_put("store_members", "human:guest", "guest", "active", STORE_PRINCIPAL),
+                    ],
+                )
+                .unwrap();
+            if mode == "replace_defaults" {
+                put_policy(
+                    &store,
+                    POLICY_PROTECTED_WRITES,
+                    json!({ "replace_defaults": true, "human_only_tables": ["custom_admin"] }),
+                );
+            }
+            for who in [&agent, &carol, &guest] {
+                for op in [
+                    member_put("store_members", &who.principal, "owner", "active", OMITTED_ACTOR),
+                    member_put("store_members", "human:eve", "member", "active", OMITTED_ACTOR),
+                    patch_op("store_members", "human:carol", &[("status", SqlVal::Text("suspended".into()))], OMITTED_ACTOR),
+                    del_op("store_members", "human:carol", OMITTED_ACTOR),
+                ] {
+                    let res = store.commit_as(who, &[], &[op]);
+                    assert!(
+                        matches!(res, Err(CommitError::PermissionDenied(_))),
+                        "{mode}/{}: {res:?}",
+                        who.principal
+                    );
+                }
+            }
+            // Admin stays guarded against Owner/self while able to insert a member.
+            for op in [
+                del_op("store_members", "human:alice", OMITTED_ACTOR),
+                patch_op("store_members", "human:bob", &[("status", SqlVal::Text("revoked".into()))], OMITTED_ACTOR),
+            ] {
+                let res = store.commit_as(&bob, &[], &[op]);
+                assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{mode}: {res:?}");
+            }
+            store
+                .commit_as(&bob, &[], &[member_put("store_members", "human:eve", "member", "active", OMITTED_ACTOR)])
+                .expect(mode);
+        }
+
+        // Owner, Caller::store(), and SingleUser human retain full writes (seeding empty,
+        // repairing corrupt/padded rows) with 0 extra store_members reads.
+        let rec = RecordingMembersBackend::new(false);
+        let store = Store::from_backend(Arc::clone(&rec) as Arc<dyn StoreBackend>);
+        ensure_full_members(&store, "store_members");
+        store
+            .backend()
+            .ensure_table_spec(&TableSpec {
+                name: "notes".into(),
+                primary_key: "id".into(),
+                columns: vec![ColSpec::new("id", ColType::Text), ColSpec::new("body", ColType::Text)],
+                indexes: Vec::new(),
+                versioned: true,
+            })
+            .unwrap();
+        // SingleUser human seeding empty store_members via static resolver (0 guard reads).
+        attach_static_resolver(&store, false, CommitPrivilege::Owner);
+        rec.clear_logs();
+        store
+            .commit_as(&alice, &[], &[member_put("store_members", "human:alice", "owner", "active", OMITTED_ACTOR)])
+            .unwrap();
+        assert!(rec.member_reads.lock().unwrap().is_empty(), "single-user: {:?}", rec.member_reads);
+
+        // Caller::store() seeding corrupt & padded rows (0 store_members reads).
+        rec.clear_logs();
+        store
+            .commit_as(
+                &sc,
+                &[],
+                &[
+                    member_put("store_members", "human:corrupt", "superadmin", "bogus", STORE_PRINCIPAL),
+                    member_put("store_members", " human:pad ", "member", "active", STORE_PRINCIPAL),
+                ],
+            )
+            .unwrap();
+        assert!(rec.member_reads.lock().unwrap().is_empty(), "store: {:?}", rec.member_reads);
+
+        // MultiUser Owner repairing corrupt & padded rows (0 store_members reads).
+        attach_static_resolver(&store, true, CommitPrivilege::Owner);
+        rec.clear_logs();
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    member_put("store_members", "human:corrupt", "member", "active", OMITTED_ACTOR),
+                    del_op("store_members", " human:pad ", OMITTED_ACTOR),
+                ],
+            )
+            .unwrap();
+        assert!(rec.member_reads.lock().unwrap().is_empty(), "owner: {:?}", rec.member_reads);
+
+        // Non-admin store_members rejection and Admin non-store_members write perform 0 reads.
+        attach_static_resolver(&store, true, CommitPrivilege::None);
+        rec.clear_logs();
+        let denied = store.commit_as(&carol, &[], &[del_op("store_members", "human:corrupt", OMITTED_ACTOR)]);
+        assert!(matches!(denied, Err(CommitError::PermissionDenied(_))));
+        assert!(rec.member_reads.lock().unwrap().is_empty(), "member: {:?}", rec.member_reads);
+        attach_static_resolver(&store, true, CommitPrivilege::Admin);
+        rec.clear_logs();
+        store
+            .commit_as(
+                &bob,
+                &[],
+                &[put_op("notes", "n1", &[("id", SqlVal::Text("n1".into())), ("body", SqlVal::Text("hi".into()))], OMITTED_ACTOR)],
+            )
+            .unwrap();
+        assert!(rec.member_reads.lock().unwrap().is_empty(), "non-members: {:?}", rec.member_reads);
+
+        // Strict-first validate_commit_async retry: policy:rbac enabled with tenancy: None and no
+        // members_table. Pass 1 runs (true, None), ignores role:owner, sees role:admin -> Admin
+        // guard rejects with PermissionDenied (not Validation), so pass 2 resolves Owner and allows.
+        let retry_mem = Arc::new(MemoryBackend::new());
+        let retry_store = Store::from_backend(Arc::clone(&retry_mem) as Arc<dyn StoreBackend>);
+        ensure_full_members(&retry_store, "store_members");
+        retry_store
+            .commit_as(
+                &sc,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(STORE_META_NODE_ID.into()),
+                        tags: vec!["kind:policy".into()],
+                        owner: STORE_PRINCIPAL.into(),
+                        body: json!({ "multi_user": true }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("human:alice".into()),
+                        tags: vec!["human".into(), "role:owner".into(), "role:admin".into()],
+                        owner: STORE_PRINCIPAL.into(),
+                        body: json!({}),
+                    },
+                    member_put("store_members", "human:alice", "owner", "active", STORE_PRINCIPAL),
+                    member_put("store_members", "human:bob", "admin", "active", STORE_PRINCIPAL),
+                    member_put("store_members", "human:corrupt", "superadmin", "bogus", STORE_PRINCIPAL),
+                    member_put("store_members", " human:pad ", "member", "active", STORE_PRINCIPAL),
+                ],
+            )
+            .unwrap();
+        put_policy(&retry_store, POLICY_RBAC, json!({ "enabled": true }));
+        let pw = ProtectedWrites::default();
+        let tags = BTreeSet::new();
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let sf = spy_state_fn(
+            store_read_state_fn(Arc::clone(&retry_mem) as Arc<dyn StoreBackend>, STORE_PRINCIPAL),
+            Arc::clone(&keys),
+            |_| None,
+        );
+        for op in [
+            del_op("store_members", "human:bob", "human:alice"),
+            member_put("store_members", "human:corrupt", "member", "active", "human:alice"),
+            del_op("store_members", " human:pad ", "human:alice"),
+        ] {
+            keys.lock().unwrap().clear();
+            pw.validate_commit_async("human:alice", &[], &[op], &tags, &sf).await.unwrap();
+            let got = table_keys(&keys.lock().unwrap());
+            assert!(
+                got.contains(&"table:store_members?pk=human%3Aalice".to_string()),
+                "expected pass-1 Admin denial to trigger pass-2 Owner resolution, got {got:?}"
+            );
+        }
+    }
+}
