@@ -114,7 +114,7 @@ fn set_cloud_bootstrap_multi_user(
 ) -> Result<(), ApiError> {
     match state.store.set_multi_user(true) {
         Ok(true) => {
-            state.sse_hub.bump_acl_epoch();
+            state.invalidate_and_bump_acl();
             Ok(())
         }
         Ok(false) => Ok(()),
@@ -182,7 +182,7 @@ fn check_populated_bootstrap_roster(
 /// Validates and records the Mode B cloud bootstrap owner in the Store before
 /// burning the offer, without forcing multi-user mode when `principal` is the
 /// single-user `human:owner` default (preserving immediate `Owner` cookie access).
-fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) -> Result<(), ApiError> {
+pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) -> Result<(), ApiError> {
     let parsed = Principal::parse(principal)
         .ok()
         .filter(Principal::is_human)
@@ -256,7 +256,7 @@ fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) -> Result<(),
         ];
         return match state.store.commit_as(&Caller::store(), &pre, &ops) {
             Ok(_) => {
-                state.sse_hub.bump_acl_epoch();
+                state.invalidate_and_bump_acl();
                 set_cloud_bootstrap_multi_user(state, backend)
             }
             Err(err @ CommitError::PreconditionFailed(_)) => {

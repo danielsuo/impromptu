@@ -1873,7 +1873,7 @@ fn verify_against_pin(
     ))
 }
 
-fn resolve_or_claim_tailscale_owner(
+pub(crate) fn resolve_or_claim_tailscale_owner(
     state: &AppState,
     identity: &TailscaleWhoisIdentity,
 ) -> Result<TailscaleAuthOutcome, ApiError> {
@@ -2044,10 +2044,10 @@ fn resolve_or_claim_tailscale_owner(
 
     match state.store.commit_as(&Caller::store(), &pre, &ops) {
         Ok(_) => {
-            state.sse_hub.bump_acl_epoch();
+            state.invalidate_and_bump_acl();
             match state.store.set_multi_user(true) {
                 Ok(true) => {
-                    state.sse_hub.bump_acl_epoch();
+                    state.invalidate_and_bump_acl();
                 }
                 Ok(false) => {}
                 Err(err) => return Err(ApiError::from_commit_error(err)),

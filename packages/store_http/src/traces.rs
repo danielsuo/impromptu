@@ -1059,6 +1059,9 @@ async fn settle_trace_acl_epoch(
         }
         must_check = false;
         changed = true;
+        if let Some(authz) = ctx.auth.identity.read_authorizer.as_ref() {
+            authz.invalidate_all();
+        }
         if ctx.auth.identity.is_expired_at(epoch_now_ms())
             || !is_store_member_active_async(
                 ctx.backend,
@@ -1264,6 +1267,12 @@ pub(crate) async fn handle_traces_stream(
     let scope_node_id = filter.scope_node_id;
     let limit = filter.limit;
 
+    state.sse_hub.ensure_tailer(
+        state.store.clone(),
+        state.server_auth.read_authorizer().cloned(),
+        Duration::from_millis(state.config.sse_catchup_poll_ms),
+        state.shutdown.clone(),
+    );
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(TRACE_SSE_CHANNEL_CAPACITY);
     let hub = Arc::clone(&state.trace_hub);
     let backend = Arc::clone(state.store.backend());
@@ -1357,11 +1366,11 @@ pub(crate) async fn handle_traces_stream(
                     }
                 } => return,
                 acl_res = acl_epoch_rx.changed() => {
-                    if acl_res.is_err() || auth.identity.is_expired_at(epoch_now_ms()) {
-                        return;
-                    }
-                    if !is_store_member_active_async(&backend, server_mu, &auth.identity, false)
-                        .await
+                    if acl_res.is_err()
+                        || matches!(
+                            settle_trace_acl_epoch(&drain_ctx, &mut acl_epoch_rx, true).await,
+                            TraceAclState::Closed
+                        )
                     {
                         return;
                     }
@@ -2023,5 +2032,157 @@ pub(crate) mod tests {
             ids.push(decode_event(ev.unwrap()).await.1.unwrap());
         }
         assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn ec4_traces_invalidates_identity_authorizer_on_mid_batch_second_bump_and_idle() {
+        use crate::auth::{DigestTokenAuthBackend, Principal, TokenGrant};
+        use crate::server::tests::RecordingAcl;
+        use crate::server::StoreHttpServer;
+        use std::net::SocketAddr;
+        use tokio::net::TcpListener;
+
+        let make_cached_fixture = |scope_ids: &[&str]| {
+            let (be, _srv, hub, mut auth) = setup_trace_fixture(scope_ids);
+            let id_acl = Arc::new(RecordingAcl::new("id"));
+            auth.identity.read_authorizer = Some(id_acl.clone());
+            let sa = StoreServerAuth::default()
+                .with_multi_user(true)
+                .with_read_authorizer(id_acl.clone());
+            auth.session = StoreSessionAuth::for_principal(sa, "human:alice").unwrap();
+            (be, id_acl, hub, auth)
+        };
+
+        // (a) Unchanged acl_epoch: 0 invalidate_all calls.
+        let (be, id_acl, hub, auth) = make_cached_fixture(&["n:1", "n:2"]);
+        let (_acl_tx, acl_rx) = watch::channel(1u64);
+        let (tx, mut rx) = mpsc::channel(4);
+        let (ok, cursor) = spawn_drain(hub, be, auth, acl_rx, tx, 16).await.unwrap();
+        assert!(ok && cursor == 2);
+        assert!(id_acl.invalidations().is_empty());
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(1));
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(2));
+
+        // (b) Mid-batch bump + second bump during is_store_member_active_async: re-prime stale
+        // cache while the first liveness check is gated; second bump must invalidate again before
+        // re-filtering so n:2 and n:3 are both hidden and n:4 is delivered.
+        let (be, id_acl, hub, auth) = make_cached_fixture(&["n:1", "n:2", "n:3", "n:4"]);
+        let (acl_tx, acl_rx) = watch::channel(1u64);
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_drain(hub, be.clone(), auth, acl_rx, tx, 16);
+        wait_until_full(&rx, 1).await;
+        assert!(id_acl.check_cached("n:2"));
+        assert!(id_acl.check_cached("n:3"));
+        let (gate, entered, release) = make_gate();
+        *be.post_member_get_gate.lock().unwrap() = Some(gate);
+        id_acl.set_hidden(&["n:2"]);
+        acl_tx.send(2).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("first bump triggers liveness check")
+            .unwrap();
+        assert_eq!(id_acl.invalidations().len(), 1);
+        // Simulate a concurrent reader warming n:3 = true before the second ACL change.
+        assert!(id_acl.check_cached("n:3"));
+        id_acl.set_hidden(&["n:2", "n:3"]);
+        acl_tx.send(3).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(1));
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(4));
+        let (ok, cursor) = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ok && cursor == 4 && rx.recv().await.is_none());
+        assert_eq!(id_acl.invalidations().len(), 2);
+
+        // (c) Idle acl_epoch_rx.changed() wakeup in handle_traces_stream invalidates the caching
+        // per-identity authorizer before the next trace arrives (even though changed() consumed
+        // the tick before the next drain).
+        let be = Arc::new(HookBackend::new(epoch_now_ms()));
+        seed_member(&be.inner, "human:alice", "owner", "active");
+        put_node(&be.inner, "n:sec", &["doc"]);
+        put_node(&be.inner, "n:pub", &["doc"]);
+        let id_acl = Arc::new(RecordingAcl::new("id-idle"));
+        id_acl.prime_cached("n:sec", true);
+        let auth_be = Arc::new(DigestTokenAuthBackend::new("inst_idle_trace"));
+        let mut grant =
+            TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner);
+        grant.read_authorizer = Some(id_acl.clone());
+        auth_be.insert("tok", grant).unwrap();
+        auth_be
+            .insert(
+                "writer",
+                TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+            )
+            .unwrap();
+        let server = StoreHttpServer::builder(Arc::clone(&be) as Arc<dyn StoreBackend>)
+            .server_auth(StoreServerAuth::default().with_multi_user(true))
+            .auth_backend(auth_be)
+            .sse_heartbeat_interval(Duration::from_secs(30))
+            .sse_revocation_poll_interval(Duration::from_secs(60))
+            .sse_catchup_poll_interval(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        let shutdown = server.shutdown_token();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = server.router();
+        let sd = shutdown.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(sd.cancelled_owned())
+                .await;
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut resp = http
+            .get(format!("http://{addr}/api/v1/traces/stream"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap();
+        let mut buf = String::new();
+        async fn read_until(resp: &mut reqwest::Response, buf: &mut String, needle: &str) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !buf.contains(needle) {
+                    let chunk = resp.chunk().await.unwrap().expect("stream open");
+                    buf.push_str(std::str::from_utf8(&chunk).unwrap());
+                }
+            })
+            .await
+            .expect("expected sse frame");
+        }
+        read_until(&mut resp, &mut buf, "event: hello").await;
+        // Wait for initial rev_poll tick + heartbeat tick to settle so the stream is idle.
+        read_until(&mut resp, &mut buf, "event: heartbeat").await;
+        assert!(id_acl.invalidations().is_empty());
+        let (gate, entered, release) = make_gate();
+        *be.post_member_get_gate.lock().unwrap() = Some(gate);
+        id_acl.set_hidden(&["n:sec"]);
+        server.invalidate_acl();
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("idle acl_epoch_rx.changed() must run liveness check")
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(id_acl.invalidations().len(), 1);
+        let post = http
+            .post(format!("http://{addr}/api/v1/traces"))
+            .bearer_auth("writer")
+            .json(&json!({
+                "entries": [
+                    { "kind": "step", "scope_node_id": "n:sec", "payload": { "n": "n:sec" } },
+                    { "kind": "step", "scope_node_id": "n:pub", "payload": { "n": "n:pub" } }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), reqwest::StatusCode::CREATED);
+        read_until(&mut resp, &mut buf, "\"n:pub\"").await;
+        assert!(!buf.contains("\"n:sec\""), "stale cached trace must be filtered: {buf}");
+        drop(resp);
+        shutdown.cancel();
+        let _ = srv_task.await;
     }
 }

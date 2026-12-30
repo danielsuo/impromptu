@@ -18,7 +18,7 @@ use crate::scoped_tokens::{
     full_store_members_table_spec, parse_member_status, visit_store_members_pages,
     STORE_MEMBERS_PAGE_SIZE,
 };
-use crate::server::{run_blocking, AppState};
+use crate::server::{invalidate_and_bump_acl, run_blocking, AppState};
 use crate::sse::SseHub;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Query, State};
@@ -34,7 +34,7 @@ use impromptu_core::state::{
     StoreRead, StoreReadResult,
 };
 use impromptu_store::backend::store_members_is_populated;
-use impromptu_store::{generate_store_secret, hmac_sha256, Store};
+use impromptu_store::{generate_store_secret, hmac_sha256, ReadAuthorizer, Store};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::EncodedPoint;
@@ -138,6 +138,7 @@ struct VerifiedOidcSubject {
 struct OidcResolveParams<'a> {
     store: &'a Store,
     sse_hub: &'a SseHub,
+    authorizer: Option<&'a Arc<dyn ReadAuthorizer>>,
     server_multi_user: bool,
     read_only: bool,
     subject: &'a VerifiedOidcSubject,
@@ -711,7 +712,7 @@ impl OidcRuntime {
             }];
             match params.store.commit_as(&Caller::store(), &pre, &ops) {
                 Ok(_) => {
-                    params.sse_hub.bump_acl_epoch();
+                    invalidate_and_bump_acl(params.sse_hub, params.authorizer);
                     return Ok(ResolvedOidcIdentity {
                         identity,
                         bound: true,
@@ -1326,6 +1327,7 @@ pub(crate) async fn handle_oidc_callback(
     let oidc_clone = Arc::clone(oidc);
     let store_clone = state.store.clone();
     let sse_hub = Arc::clone(&state.sse_hub);
+    let authorizer = state.server_auth.read_authorizer().cloned();
     let server_mu = state.server_auth.is_multi_user();
     let read_only = state.config.read_only;
     let subject_for_resolve = subject.clone();
@@ -1333,6 +1335,7 @@ pub(crate) async fn handle_oidc_callback(
         oidc_clone.resolve_and_bind_member(&OidcResolveParams {
             store: &store_clone,
             sse_hub: &sse_hub,
+            authorizer: authorizer.as_ref(),
             server_multi_user: server_mu,
             read_only,
             subject: &subject_for_resolve,
@@ -1549,6 +1552,7 @@ pub(crate) async fn handle_oidc_exchange(
     let oidc_clone = Arc::clone(oidc);
     let store_clone = state.store.clone();
     let sse_hub = Arc::clone(&state.sse_hub);
+    let authorizer = state.server_auth.read_authorizer().cloned();
     let server_mu = state.server_auth.is_multi_user();
     let read_only = state.config.read_only;
     let checked = run_blocking(move || {
@@ -1556,6 +1560,7 @@ pub(crate) async fn handle_oidc_exchange(
             .resolve_and_bind_member(&OidcResolveParams {
                 store: &store_clone,
                 sse_hub: &sse_hub,
+                authorizer: authorizer.as_ref(),
                 server_multi_user: server_mu,
                 read_only,
                 subject: &subject,
@@ -2207,12 +2212,18 @@ mod tests {
         };
 
         // Version 0 and None fail closed (500) with 0 commits.
+        let rec = Arc::new(crate::server::tests::RecordingAcl::new("oidc"));
+        rec.attach_hub(Arc::clone(&sse));
+        rec.prime_cached("n:doc", true);
+        rec.set_hidden(&["n:doc"]);
+        let authz: Arc<dyn ReadAuthorizer> = rec.clone();
         for bad_ver in [None, Some(0)] {
             *be.version_override.lock().unwrap() = Some(bad_ver);
             let err = rt
                 .resolve_and_bind_member(&OidcResolveParams {
                     store: &store,
                     sse_hub: &sse,
+                    authorizer: Some(&authz),
                     server_multi_user: true,
                     read_only: false,
                     subject: &alice_sub,
@@ -2227,6 +2238,7 @@ mod tests {
         }
         *be.version_override.lock().unwrap() = None;
         assert_eq!(be.commit_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(rec.invalidations().is_empty());
 
         // 3 transient PreconditionFailed errors succeed on the 4th attempt and bump acl_epoch once;
         // flows, mobile_codes, and sessions remain unlocked while bind_lock is held.
@@ -2243,6 +2255,7 @@ mod tests {
             .resolve_and_bind_member(&OidcResolveParams {
                 store: &store,
                 sse_hub: &sse,
+                authorizer: Some(&authz),
                 server_multi_user: true,
                 read_only: false,
                 subject: &alice_sub,
@@ -2257,6 +2270,8 @@ mod tests {
         assert_eq!(resolved.identity.principal.as_str(), "human:alice");
         assert_eq!(be.commit_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
         assert_eq!(sse.acl_epoch(), epoch0 + 1);
+        assert_eq!(rec.invalidations(), vec![(epoch0, None)]);
+        assert!(!rec.check_cached("n:doc"));
 
         // Concurrent threads racing to bind the same (iss, sub) to human:bob commit only once.
         be.commit_calls.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -2279,6 +2294,7 @@ mod tests {
                     rt_c.resolve_and_bind_member(&OidcResolveParams {
                         store: &store_c,
                         sse_hub: &sse_c,
+                        authorizer: None,
                         server_multi_user: true,
                         read_only: false,
                         subject: &subj,

@@ -431,6 +431,7 @@ impl SseHub {
     /// so a commit handler and the shared SSE tailer do not emit duplicate
     /// resyncs, while still bumping when concurrent writers complete
     /// `on_event` out of sequence order (for example `seq = 11` before `10`).
+    #[cfg(test)]
     pub(crate) fn record_acl_event(&self, seq: u64) -> bool {
         self.record_acl_events(std::slice::from_ref(&seq))
     }
@@ -556,12 +557,19 @@ impl SseHub {
             run_blocking(move || drain_ring_delta(backend.as_ref(), prev_meta, capacity)).await?;
 
         let prev_ring_meta = lock_or_recover(&self.ring).meta().cloned();
-        let rev_reset = {
+        let (rev_reset, rev_will_skip) = {
             let idx = lock_or_recover(&self.rev_index);
-            idx.is_initialized()
-                && (idx.store_uid() != drained.meta.store_uid
+            if idx.is_initialized() {
+                let reset = idx.store_uid() != drained.meta.store_uid
                     || idx.schema_version() != drained.meta.schema_version
-                    || drained.meta.head_seq < idx.as_of_seq())
+                    || drained.meta.head_seq < idx.as_of_seq();
+                let skip = reset
+                    || idx.as_of_seq() < drained.meta.events_floor_seq
+                    || drained.reset_start_after.is_some_and(|s| s > idx.as_of_seq());
+                (reset, skip)
+            } else {
+                (false, drained.reset_start_after > Some(0))
+            }
         };
         let seq_reset = rev_reset
             || prev_ring_meta.as_ref().is_some_and(|prev| {
@@ -576,6 +584,9 @@ impl SseHub {
         let acl_floor = self.acl_floor_seq.load(Ordering::Acquire);
         let mut acl_seqs = Vec::new();
         if let Some(authz) = authorizer {
+            if seq_reset || rev_will_skip {
+                authz.invalidate_all();
+            }
             for ev in &drained.events {
                 if ev.seq > acl_floor && authz.on_event(ev) {
                     acl_seqs.push(ev.seq);
@@ -1120,15 +1131,15 @@ async fn send_resync(
     send_sse(tx, Some(meta.head_seq), "resync", &payload).await
 }
 
-struct SubscriberCursor {
-    cursor: u64,
-    expected_uid: String,
-    expected_schema: u64,
-    acl_epoch: u64,
-    cache: HashMap<String, bool>,
-    identity: AuthenticatedIdentity,
-    scoped_store: Option<Store>,
-    scope_epoch_rx: Option<watch::Receiver<u64>>,
+pub(crate) struct SubscriberCursor {
+    pub(crate) cursor: u64,
+    pub(crate) expected_uid: String,
+    pub(crate) expected_schema: u64,
+    pub(crate) acl_epoch: u64,
+    pub(crate) cache: HashMap<String, bool>,
+    pub(crate) identity: AuthenticatedIdentity,
+    pub(crate) scoped_store: Option<Store>,
+    pub(crate) scope_epoch_rx: Option<watch::Receiver<u64>>,
 }
 
 async fn is_scoped_store_live_async(scoped: Option<&Store>) -> bool {
@@ -1315,7 +1326,7 @@ async fn send_fenced_store_event(
     }
 }
 
-async fn drain_subscriber_once(
+pub(crate) async fn drain_subscriber_once(
     state: &AppState,
     policy: &SessionReadPolicy,
     handles: &[Handle],
@@ -1345,6 +1356,9 @@ async fn drain_subscriber_once(
             }
             if state.sse_hub.acl_epoch() != observed_acl {
                 continue;
+            }
+            if let Some(authz) = sub.identity.read_authorizer.as_ref() {
+                authz.invalidate_all();
             }
             sub.acl_epoch = observed_acl;
             let req_since = sub.cursor;

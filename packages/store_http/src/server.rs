@@ -112,6 +112,25 @@ pub(crate) struct AppState {
     pub(crate) shutdown: CancellationToken,
 }
 
+/// Invalidates cached read-authorization state strictly before advancing
+/// `sse_hub`'s ACL epoch so readers and streams woken by the new epoch never
+/// evaluate against a stale authorizer cache.
+pub(crate) fn invalidate_and_bump_acl(
+    sse_hub: &SseHub,
+    authorizer: Option<&Arc<dyn ReadAuthorizer>>,
+) -> u64 {
+    if let Some(authz) = authorizer {
+        authz.invalidate_all();
+    }
+    sse_hub.bump_acl_epoch()
+}
+
+impl AppState {
+    pub(crate) fn invalidate_and_bump_acl(&self) -> u64 {
+        invalidate_and_bump_acl(&self.sse_hub, self.server_auth.read_authorizer())
+    }
+}
+
 pub(crate) async fn run_blocking<T, F>(f: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
@@ -659,10 +678,7 @@ impl StoreHttpServer {
     /// weak ETags invalidate and open SSE streams emit `resync`
     /// (`reason: "acl_changed"`).
     pub fn invalidate_acl(&self) {
-        if let Some(authz) = self.state.server_auth.read_authorizer() {
-            authz.invalidate_all();
-        }
-        self.state.sse_hub.bump_acl_epoch();
+        self.state.invalidate_and_bump_acl();
         if let Some(ref dir) = self.state.rev_state_dir {
             let _ = self.state.sse_hub.flush_checkpoint(dir, &self.state.rev_epoch);
         }
@@ -1000,5 +1016,822 @@ impl StoreHttpHandle {
     pub async fn shutdown(self) -> io::Result<()> {
         self.server.shutdown_token().cancel();
         self.task.await.map_err(io::Error::other)?
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::auth::{AuthContext, AuthScope, Principal, TokenGrant};
+    use crate::device_auth_handlers::record_cloud_bootstrap_owner;
+    use crate::handlers::CommitRequest;
+    use crate::invites::{CreateInviteInput, RedeemInviteInput};
+    use crate::rev_index::RevIndex;
+    use crate::scoped_tokens::{
+        full_store_members_table_spec, sync_revoked_members_after_commit,
+    };
+    use crate::sse::{drain_subscriber_once, SubscriberCursor};
+    use crate::tailscale::{resolve_or_claim_tailscale_owner, TailscaleWhoisIdentity};
+    use crate::traces::tests::fence_support::{
+        decode_event, make_state, peer_id, put_node, seed_member,
+    };
+    use axum::extract::{Extension, Path as AxumPath, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::Json;
+    use impromptu_core::state::{
+        CommitError, CommitOp, CommitResult, Handle, Node, Precondition, SqlVal, StoreEvent,
+        StoreRead, StoreReadResult, StoreSubscription, StoreSyncMeta, TableSchema, TableSpec,
+    };
+    use impromptu_store::{
+        MemoryBackend, ReadAuthContext, StoreReadFn, StoreSessionAuth, OMITTED_ACTOR,
+    };
+    use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum AclTrace {
+        Invalidate {
+            label: &'static str,
+            epoch: u64,
+            rev: Option<(bool, u64)>,
+        },
+        Event {
+            label: &'static str,
+            epoch: u64,
+            matched: bool,
+        },
+        Marker(&'static str),
+    }
+
+    type InvalidateHook = Box<dyn Fn() + Send + Sync>;
+
+    pub(crate) struct RecordingAcl {
+        label: &'static str,
+        hub: Mutex<Option<Arc<SseHub>>>,
+        probe_meta: Mutex<Option<StoreSyncMeta>>,
+        hidden: Mutex<BTreeSet<String>>,
+        cache: Mutex<HashMap<String, bool>>,
+        match_prefixes: Mutex<Vec<String>>,
+        on_invalidate: Mutex<Option<InvalidateHook>>,
+        pub(crate) log: Arc<Mutex<Vec<AclTrace>>>,
+    }
+
+    impl RecordingAcl {
+        pub(crate) fn new(label: &'static str) -> Self {
+            Self::with_log(label, Arc::new(Mutex::new(Vec::new())))
+        }
+
+        pub(crate) fn with_log(label: &'static str, log: Arc<Mutex<Vec<AclTrace>>>) -> Self {
+            Self {
+                label,
+                hub: Mutex::new(None),
+                probe_meta: Mutex::new(None),
+                hidden: Mutex::new(BTreeSet::new()),
+                cache: Mutex::new(HashMap::new()),
+                match_prefixes: Mutex::new(Vec::new()),
+                on_invalidate: Mutex::new(None),
+                log,
+            }
+        }
+
+        pub(crate) fn attach_hub(&self, hub: Arc<SseHub>) {
+            *self.hub.lock().unwrap() = Some(hub);
+        }
+
+        pub(crate) fn set_probe_meta(&self, meta: Option<StoreSyncMeta>) {
+            *self.probe_meta.lock().unwrap() = meta;
+        }
+
+        pub(crate) fn set_match_prefixes(&self, prefixes: &[&str]) {
+            *self.match_prefixes.lock().unwrap() =
+                prefixes.iter().map(|s| (*s).to_string()).collect();
+        }
+
+        pub(crate) fn set_hidden(&self, ids: &[&str]) {
+            *self.hidden.lock().unwrap() = ids.iter().map(|s| (*s).to_string()).collect();
+        }
+
+        pub(crate) fn prime_cached(&self, id: &str, allowed: bool) {
+            self.cache.lock().unwrap().insert(id.to_string(), allowed);
+        }
+
+        pub(crate) fn check_cached(&self, id: &str) -> bool {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(&v) = cache.get(id) {
+                return v;
+            }
+            let allowed = !self.hidden.lock().unwrap().contains(id);
+            cache.insert(id.to_string(), allowed);
+            allowed
+        }
+
+        pub(crate) fn set_on_invalidate(&self, cb: impl Fn() + Send + Sync + 'static) {
+            *self.on_invalidate.lock().unwrap() = Some(Box::new(cb));
+        }
+
+        pub(crate) fn clear_log(&self) {
+            self.log.lock().unwrap().clear();
+        }
+
+        pub(crate) fn invalidations(&self) -> Vec<(u64, Option<(bool, u64)>)> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| match entry {
+                    AclTrace::Invalidate { label, epoch, rev } if *label == self.label => {
+                        Some((*epoch, *rev))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl ReadAuthorizer for RecordingAcl {
+        fn name(&self) -> &str {
+            self.label
+        }
+
+        fn can_read_node(
+            &self,
+            _ctx: &ReadAuthContext,
+            node: &Node,
+            _read: Option<&StoreReadFn<'_>>,
+        ) -> Result<bool, String> {
+            Ok(self.check_cached(&node.id))
+        }
+
+        fn on_event(&self, ev: &StoreEvent) -> bool {
+            let matched = self
+                .match_prefixes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| ev.target.contains(p));
+            let epoch = self.hub.lock().unwrap().as_ref().map_or(0, |h| h.acl_epoch());
+            self.log.lock().unwrap().push(AclTrace::Event {
+                label: self.label,
+                epoch,
+                matched,
+            });
+            matched
+        }
+
+        fn invalidate_all(&self) {
+            self.cache.lock().unwrap().clear();
+            let hub = self.hub.lock().unwrap().clone();
+            let probe = self.probe_meta.lock().unwrap().clone();
+            let epoch = hub.as_ref().map_or(0, |h| h.acl_epoch());
+            let rev = match (hub.as_ref(), probe.as_ref()) {
+                (Some(h), Some(m)) => Some(h.is_rev_caught_up(m)),
+                _ => None,
+            };
+            if let Some(cb) = self.on_invalidate.lock().unwrap().as_ref() {
+                cb();
+            }
+            self.log.lock().unwrap().push(AclTrace::Invalidate {
+                label: self.label,
+                epoch,
+                rev,
+            });
+        }
+    }
+
+    type TraceLog = Arc<Mutex<Vec<AclTrace>>>;
+
+    struct MetaBackend {
+        inner: MemoryBackend,
+        uid_override: Mutex<Option<String>>,
+        schema_override: Mutex<Option<u64>>,
+        head_cap: Mutex<Option<u64>>,
+        fail_store_meta_commit: AtomicBool,
+        log_member_query: Mutex<Option<TraceLog>>,
+    }
+
+    impl MetaBackend {
+        fn new() -> Self {
+            Self {
+                inner: MemoryBackend::new(),
+                uid_override: Mutex::new(None),
+                schema_override: Mutex::new(None),
+                head_cap: Mutex::new(None),
+                fail_store_meta_commit: AtomicBool::new(false),
+                log_member_query: Mutex::new(None),
+            }
+        }
+
+        fn patch_meta(&self, m: &mut StoreSyncMeta) {
+            if let Some(ref uid) = *self.uid_override.lock().unwrap() {
+                m.store_uid = uid.clone();
+            }
+            if let Some(sv) = *self.schema_override.lock().unwrap() {
+                m.schema_version = sv;
+            }
+            if let Some(cap) = *self.head_cap.lock().unwrap() {
+                m.head_seq = cap;
+            }
+        }
+    }
+
+    impl StoreBackend for MetaBackend {
+        fn ensure_table(&self, s: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(s)
+        }
+        fn ensure_table_spec(&self, s: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(s)
+        }
+        fn commit(&self, p: &[Precondition], o: &[CommitOp]) -> Result<CommitResult, CommitError> {
+            if self.fail_store_meta_commit.load(Ordering::Acquire)
+                && o.iter()
+                    .any(|op| matches!(op, CommitOp::PutNode { id: Some(id), .. } if id == "store:meta"))
+            {
+                return Err(CommitError::Backend("injected store:meta failure".into()));
+            }
+            self.inner.commit(p, o)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            let mut res = self.inner.read(req)?;
+            match &mut res {
+                StoreReadResult::SyncMeta(m) => self.patch_meta(m),
+                StoreReadResult::Snapshot(snap) => {
+                    let cap = *self.head_cap.lock().unwrap();
+                    if let Some(ref uid) = *self.uid_override.lock().unwrap() {
+                        snap.store_uid = uid.clone();
+                    }
+                    if let Some(sv) = *self.schema_override.lock().unwrap() {
+                        snap.schema_version = sv;
+                    }
+                    if let Some(c) = cap {
+                        snap.seq = c;
+                    }
+                    for item in &mut snap.results {
+                        match item {
+                            StoreReadResult::SyncMeta(m) => self.patch_meta(m),
+                            StoreReadResult::Events(evs) => {
+                                if let Some(c) = cap {
+                                    evs.retain(|e| e.seq <= c);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(res)
+        }
+        fn try_read_table_spec(
+            &self,
+            s: &TableSpec,
+            r: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            if s.name == "store_members" && matches!(r, StoreRead::TableQuery { .. }) {
+                if let Some(log) = self.log_member_query.lock().unwrap().as_ref() {
+                    log.lock().unwrap().push(AclTrace::Marker("member_query"));
+                }
+            }
+            self.inner.try_read_table_spec(s, r)
+        }
+        fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
+            self.inner.prune_events_through(through_seq)
+        }
+        fn subscribe(&self, h: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(h)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn now_ms(&self) -> i64 {
+            self.inner.now_ms()
+        }
+    }
+
+    fn make_auth_ctx(
+        state: &AppState,
+        principal: &str,
+        scope: AuthScope,
+        id_authz: Option<Arc<dyn ReadAuthorizer>>,
+    ) -> AuthContext {
+        let mut identity = peer_id(principal, scope);
+        identity.read_authorizer = id_authz.clone();
+        let mut sa = state.server_auth.clone();
+        if let Some(a) = id_authz {
+            let combined = compose_read_authorizers(sa.read_authorizer().cloned(), a);
+            sa = sa.with_read_authorizer(combined);
+        }
+        let session = StoreSessionAuth::for_principal(sa, principal).unwrap();
+        AuthContext {
+            identity,
+            session,
+            scoped_store: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ec1_catchup_invalidates_before_epoch_and_rev_index_on_gaps_and_resets() {
+        let be = Arc::new(MetaBackend::new());
+        let store = Store::from_backend(Arc::clone(&be) as Arc<dyn StoreBackend>);
+        let hub = Arc::new(SseHub::new(2, 2));
+        let rec = Arc::new(RecordingAcl::new("srv"));
+        rec.attach_hub(Arc::clone(&hub));
+        rec.set_match_prefixes(&["acl:"]);
+        let authz: Arc<dyn ReadAuthorizer> = rec.clone();
+
+        // Contiguous initial catchup (reset_start_after == Some(0)) and contiguous delta: 0 calls.
+        put_node(&be.inner, "n:1", &["doc"]);
+        hub.catchup(&store, Some(&authz)).await.unwrap();
+        put_node(&be.inner, "n:2", &["doc"]);
+        hub.catchup(&store, Some(&authz)).await.unwrap();
+        assert!(rec.invalidations().is_empty());
+        assert_eq!(hub.acl_epoch(), 1);
+
+        // (a) Ring-gap overflow (> capacity 2) with only non-ACL trailing events (!bumped).
+        put_node(&be.inner, "acl:evicted", &["policy"]);
+        put_node(&be.inner, "n:3", &["doc"]);
+        put_node(&be.inner, "n:4", &["doc"]);
+        let target = store.sync_meta().unwrap();
+        rec.clear_log();
+        rec.set_probe_meta(Some(target.clone()));
+        rec.prime_cached("n:sec", true);
+        rec.set_hidden(&["n:sec"]);
+        hub.catchup(&store, Some(&authz)).await.unwrap();
+        assert_eq!(hub.acl_epoch(), 2);
+        assert_eq!(rec.invalidations(), vec![(1, Some((false, 1)))]);
+        assert!(matches!(rec.log.lock().unwrap().first(), Some(AclTrace::Invalidate { .. })));
+        assert!(!rec.check_cached("n:sec"));
+        assert_eq!(hub.is_rev_caught_up(&target), (true, 2));
+
+        // (b) Ring-gap overflow ending with a different ACL event (bumped == true).
+        put_node(&be.inner, "acl:evicted2", &["policy"]);
+        put_node(&be.inner, "n:5", &["doc"]);
+        put_node(&be.inner, "acl:tail", &["policy"]);
+        let target = store.sync_meta().unwrap();
+        rec.clear_log();
+        rec.set_probe_meta(Some(target.clone()));
+        rec.prime_cached("n:sec", true);
+        hub.catchup(&store, Some(&authz)).await.unwrap();
+        assert_eq!(hub.acl_epoch(), 3);
+        assert_eq!(rec.invalidations(), vec![(2, Some((false, 2)))]);
+        {
+            let entries = rec.log.lock().unwrap();
+            assert!(matches!(entries.first(), Some(AclTrace::Invalidate { .. })));
+            assert!(entries.iter().any(|e| matches!(e, AclTrace::Event { matched: true, .. })));
+        }
+        assert!(!rec.check_cached("n:sec"));
+
+        // (c) as_of_seq < events_floor_seq prune (within capacity).
+        let s_pruned = put_node(&be.inner, "acl:pruned", &["policy"]);
+        put_node(&be.inner, "n:6", &["doc"]);
+        be.prune_events_through(s_pruned).unwrap();
+        let target = store.sync_meta().unwrap();
+        rec.clear_log();
+        rec.set_probe_meta(Some(target.clone()));
+        hub.catchup(&store, Some(&authz)).await.unwrap();
+        assert_eq!(hub.acl_epoch(), 4);
+        assert_eq!(rec.invalidations(), vec![(3, Some((false, 3)))]);
+        assert!(matches!(rec.log.lock().unwrap().first(), Some(AclTrace::Invalidate { .. })));
+
+        // (d) seq_reset: store_uid change, schema_version change, and head_seq regression.
+        let mut expected_ep = 4u64;
+        *be.uid_override.lock().unwrap() = Some("0123456789abcdef0123456789abcdef".into());
+        for step in 0..3 {
+            if step == 1 {
+                *be.schema_override.lock().unwrap() = Some(target.schema_version + 1);
+            } else if step == 2 {
+                *be.head_cap.lock().unwrap() = Some(target.head_seq - 1);
+            }
+            let m = store.sync_meta().unwrap();
+            rec.clear_log();
+            rec.set_probe_meta(Some(m.clone()));
+            let watch_rx = hub.subscribe_acl_epoch();
+            rec.set_on_invalidate(move || {
+                assert_eq!(*watch_rx.borrow(), expected_ep);
+            });
+            hub.catchup(&store, Some(&authz)).await.unwrap();
+            assert_eq!(rec.invalidations(), vec![(expected_ep, Some((false, expected_ep)))]);
+            expected_ep += 1;
+            assert_eq!(hub.acl_epoch(), expected_ep);
+            assert_eq!(hub.is_rev_caught_up(&m), (true, expected_ep));
+        }
+
+        // (d2) Ring-gap with authorizer: None preserves unchanged acl_epoch bump rule.
+        let hub_none = Arc::new(SseHub::new(2, 2));
+        let be_n = Arc::new(MemoryBackend::new());
+        let store_n = Store::from_backend(Arc::clone(&be_n) as Arc<dyn StoreBackend>);
+        put_node(be_n.as_ref(), "n:0", &["doc"]);
+        hub_none.catchup(&store_n, None).await.unwrap();
+        for i in 1..=4 {
+            put_node(be_n.as_ref(), &format!("n:{i}"), &["doc"]);
+        }
+        hub_none.catchup(&store_n, None).await.unwrap();
+        assert_eq!(hub_none.acl_epoch(), 1);
+
+        // (e) Uninitialized first catchup with reset_start_after > Some(0): invalidates, no bump.
+        let be_u = Arc::new(MemoryBackend::new());
+        let store_u = Store::from_backend(Arc::clone(&be_u) as Arc<dyn StoreBackend>);
+        for i in 0..4 {
+            put_node(be_u.as_ref(), &format!("u:{i}"), &["doc"]);
+        }
+        let hub_u = Arc::new(SseHub::new(2, 2));
+        let rec_u = Arc::new(RecordingAcl::new("uninit"));
+        rec_u.attach_hub(Arc::clone(&hub_u));
+        let meta_u = store_u.sync_meta().unwrap();
+        rec_u.set_probe_meta(Some(meta_u.clone()));
+        let authz_u: Arc<dyn ReadAuthorizer> = rec_u.clone();
+        hub_u.catchup(&store_u, Some(&authz_u)).await.unwrap();
+        assert_eq!(rec_u.invalidations(), vec![(1, Some((false, 1)))]);
+        assert_eq!(hub_u.acl_epoch(), 1);
+        assert_eq!(hub_u.is_rev_caught_up(&meta_u), (true, 1));
+
+        // Checkpoint-initialized catchup with reset_start_after <= as_of_seq: 0 invalidations.
+        let cp_meta = StoreSyncMeta {
+            head_seq: meta_u.head_seq - 1,
+            ..meta_u.clone()
+        };
+        let cp_idx = RevIndex::fresh_at(&cp_meta, RevIndexLimits::default());
+        let hub_cp = Arc::new(SseHub::with_rev_state(2, 2, 5, Vec::new(), cp_meta.head_seq, cp_idx));
+        let rec_cp = Arc::new(RecordingAcl::new("cp"));
+        rec_cp.attach_hub(Arc::clone(&hub_cp));
+        let authz_cp: Arc<dyn ReadAuthorizer> = rec_cp.clone();
+        hub_cp.catchup(&store_u, Some(&authz_cp)).await.unwrap();
+        assert!(rec_cp.invalidations().is_empty());
+        assert_eq!(hub_cp.acl_epoch(), 5);
+        // Also verify checkpointed boot with reset_start_after == as_of_seq: 0 invalidations.
+        let cp_eq_meta = StoreSyncMeta {
+            head_seq: meta_u.head_seq - 2,
+            ..meta_u.clone()
+        };
+        let cp_eq_idx = RevIndex::fresh_at(&cp_eq_meta, RevIndexLimits::default());
+        let hub_eq =
+            Arc::new(SseHub::with_rev_state(2, 2, 5, Vec::new(), cp_eq_meta.head_seq, cp_eq_idx));
+        let rec_eq = Arc::new(RecordingAcl::new("cp-eq"));
+        rec_eq.attach_hub(Arc::clone(&hub_eq));
+        let authz_eq: Arc<dyn ReadAuthorizer> = rec_eq.clone();
+        hub_eq.catchup(&store_u, Some(&authz_eq)).await.unwrap();
+        assert!(rec_eq.invalidations().is_empty());
+        assert_eq!(hub_eq.acl_epoch(), 5);
+    }
+
+    #[tokio::test]
+    async fn ec2_commit_orders_on_event_before_epoch_bump_and_member_sync() {
+        let be = Arc::new(MetaBackend::new());
+        seed_member(&be.inner, "human:alice", "owner", "active");
+        seed_member(&be.inner, "human:bob", "admin", "active");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let srv = Arc::new(RecordingAcl::with_log("srv", Arc::clone(&log)));
+        let id_acl = Arc::new(RecordingAcl::with_log("id", Arc::clone(&log)));
+        srv.set_match_prefixes(&["acl:", "store_members"]);
+        id_acl.set_match_prefixes(&["acl:", "store_members"]);
+        let state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, srv.clone());
+        srv.attach_hub(Arc::clone(&state.sse_hub));
+        id_acl.attach_hub(Arc::clone(&state.sse_hub));
+        *be.log_member_query.lock().unwrap() = Some(Arc::clone(&log));
+        let auth = make_auth_ctx(&state, "human:alice", AuthScope::Owner, Some(id_acl.clone()));
+
+        // Multi-op non-store_members commit with two ACL events: both authorizers observe both
+        // events at pre-commit epoch 1, then record_acl_events bumps once to 2.
+        let req = CommitRequest {
+            ops: vec![
+                CommitOp::PutNode {
+                    id: Some("acl:one".into()),
+                    tags: vec!["policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("acl:two".into()),
+                    tags: vec!["policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({}),
+                },
+            ],
+            ..Default::default()
+        };
+        let resp = handle_commit(
+            State(state.clone()),
+            Extension(auth.clone()),
+            HeaderMap::new(),
+            Ok(Json(req)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.sse_hub.acl_epoch(), 2);
+        {
+            let entries = log.lock().unwrap();
+            let evs: Vec<_> = entries
+                .iter()
+                .filter_map(|e| match e {
+                    AclTrace::Event { label, epoch, matched } => Some((*label, *epoch, *matched)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                evs,
+                vec![("srv", 1, true), ("srv", 1, true), ("id", 1, true), ("id", 1, true)]
+            );
+        }
+        assert!(srv.invalidations().is_empty());
+
+        // store_members demotion (admin -> member): both authorizers observe on_event at epoch 2
+        // before record_acl_events (-> 3) and before sync_revoked_members_after_commit (invalidate
+        // at 3 -> bump to 4 -> member_query).
+        log.lock().unwrap().clear();
+        let demote_vals = BTreeMap::from([
+            ("principal".into(), SqlVal::Text("human:bob".into())),
+            ("external_iss".into(), SqlVal::Null),
+            ("external_sub".into(), SqlVal::Null),
+            ("role".into(), SqlVal::Text("member".into())),
+            ("status".into(), SqlVal::Text("active".into())),
+            ("invited_by".into(), SqlVal::Null),
+            ("joined_at_ms".into(), SqlVal::Int(1)),
+            ("updated_at_ms".into(), SqlVal::Int(2)),
+        ]);
+        let demote = CommitRequest {
+            ops: vec![CommitOp::TablePut {
+                table: "store_members".into(),
+                pk: SqlVal::Text("human:bob".into()),
+                values: demote_vals,
+                actor: "human:alice".into(),
+                silent: false,
+            }],
+            ..Default::default()
+        };
+        let resp = handle_commit(
+            State(state.clone()),
+            Extension(auth),
+            HeaderMap::new(),
+            Ok(Json(demote)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let entries = log.lock().unwrap().clone();
+        let first_inv = entries
+            .iter()
+            .position(|e| matches!(e, AclTrace::Invalidate { .. }))
+            .expect("sync_revoked_members_after_commit must invalidate");
+        let last_ev = entries
+            .iter()
+            .rposition(|e| matches!(e, AclTrace::Event { .. }))
+            .expect("on_event must fire");
+        assert!(last_ev < first_inv, "on_event must precede sync invalidate: {entries:?}");
+        let evs: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match e {
+                AclTrace::Event { label, epoch, matched } => Some((*label, *epoch, *matched)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(evs, vec![("srv", 2, true), ("id", 2, true)]);
+        assert_eq!(srv.invalidations(), vec![(3, None)]);
+        assert_eq!(state.sse_hub.acl_epoch(), 4);
+        assert!(
+            entries[first_inv + 1..].contains(&AclTrace::Marker("member_query")),
+            "sync roster query must follow invalidate: {entries:?}"
+        );
+
+        // Direct sync_revoked_members_after_commit: unrelated event is a no-op; store_members
+        // event invalidates strictly before bumping acl_epoch.
+        log.lock().unwrap().clear();
+        let unrelated = StoreEvent {
+            seq: 90,
+            kind: "node.put".into(),
+            target: "node:n:1".into(),
+            actor: "human:alice".into(),
+            payload: json!({}),
+            created_at: 1,
+            client_op_id: None,
+        };
+        sync_revoked_members_after_commit(&state, &[unrelated]);
+        assert!(srv.invalidations().is_empty());
+        assert_eq!(state.sse_hub.acl_epoch(), 4);
+
+        let member_ev = StoreEvent {
+            seq: 91,
+            kind: "table.put".into(),
+            target: "table:store_members:human:bob".into(),
+            actor: "human:alice".into(),
+            payload: json!({ "table": "store_members", "pk": "human:bob" }),
+            created_at: 2,
+            client_op_id: None,
+        };
+        sync_revoked_members_after_commit(&state, &[member_ev]);
+        assert_eq!(srv.invalidations(), vec![(4, None)]);
+        assert_eq!(state.sse_hub.acl_epoch(), 5);
+    }
+
+    #[tokio::test]
+    async fn ec3_direct_bump_sites_invalidate_before_epoch_increment() {
+        // 1. handle_revoke_member with has_members == true: invalidates before cleanup_res
+        // (observed via ScopedTokenStore clock) and again at the single acl_epoch bump.
+        for has_members in [true, false] {
+            let be = Arc::new(MemoryBackend::new());
+            if has_members {
+                seed_member(be.as_ref(), "human:alice", "owner", "active");
+                seed_member(be.as_ref(), "human:bob", "member", "active");
+            }
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let rec = Arc::new(RecordingAcl::with_log("srv", Arc::clone(&log)));
+            let mut state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, rec.clone());
+            let uid = state.store.sync_meta().unwrap().store_uid;
+            let log_c = Arc::clone(&log);
+            let hub_c = Arc::clone(&state.sse_hub);
+            let cleanup_epochs = Arc::new(Mutex::new(Vec::new()));
+            let ce = Arc::clone(&cleanup_epochs);
+            state.scoped_tokens = ScopedTokenStore::in_memory_with_clock(
+                "inst_rev",
+                &uid,
+                ScopedTokenConfig::default(),
+                Arc::new(move || {
+                    ce.lock().unwrap().push(hub_c.acl_epoch());
+                    log_c.lock().unwrap().push(AclTrace::Marker("cleanup"));
+                    epoch_now_ms()
+                }),
+            )
+            .unwrap();
+            rec.attach_hub(Arc::clone(&state.sse_hub));
+            rec.prime_cached("n:doc", true);
+            rec.set_hidden(&["n:doc"]);
+            let auth = make_auth_ctx(&state, "human:alice", AuthScope::Owner, None);
+            let resp = handle_revoke_member(
+                State(state.clone()),
+                Extension(auth),
+                AxumPath("human:bob".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(state.sse_hub.acl_epoch(), 2);
+            assert_eq!(*cleanup_epochs.lock().unwrap(), vec![1]);
+            assert!(!rec.check_cached("n:doc"));
+            let inv = AclTrace::Invalidate {
+                label: "srv",
+                epoch: 1,
+                rev: None,
+            };
+            let expected = if has_members {
+                vec![inv.clone(), AclTrace::Marker("cleanup"), inv]
+            } else {
+                vec![AclTrace::Marker("cleanup"), inv]
+            };
+            assert_eq!(*log.lock().unwrap(), expected, "has_members={has_members}");
+        }
+
+        // 2. Invite redemption (both store_members commit and set_multi_user Ok(true)).
+        let be = Arc::new(MemoryBackend::new());
+        let rec = Arc::new(RecordingAcl::new("srv"));
+        let state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, rec.clone());
+        rec.attach_hub(Arc::clone(&state.sse_hub));
+        let inv = state
+            .invites
+            .create_invite(CreateInviteInput {
+                role: "owner".into(),
+                ttl_secs: 300,
+                max_uses: 1,
+                allowed_domain: None,
+                bound_principal: None,
+                label: None,
+                base_url: None,
+                created_by: "human:alice".into(),
+            })
+            .unwrap();
+        rec.prime_cached("n:doc", true);
+        rec.set_hidden(&["n:doc"]);
+        state
+            .invites
+            .redeem_invite(
+                &state,
+                RedeemInviteInput {
+                    raw_invite: &inv.invite_token,
+                    raw_principal: "human:alice",
+                    expected_store_uid: None,
+                    verified_email_domain: None,
+                    external_identity: None,
+                    requested_mode: None,
+                    requested_ttl_secs: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rec.invalidations(), vec![(1, None), (2, None)]);
+        assert_eq!(state.sse_hub.acl_epoch(), 3);
+        assert!(!rec.check_cached("n:doc"));
+
+        // 3. Cloud bootstrap (store_members commit at epoch 1, then set_multi_user Ok(true) at 2).
+        let be = Arc::new(MetaBackend::new());
+        let rec = Arc::new(RecordingAcl::new("srv"));
+        let state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, rec.clone());
+        rec.attach_hub(Arc::clone(&state.sse_hub));
+        be.fail_store_meta_commit.store(true, Ordering::Release);
+        rec.prime_cached("n:doc", true);
+        rec.set_hidden(&["n:doc"]);
+        assert!(record_cloud_bootstrap_owner(&state, "human:alice").is_err());
+        assert_eq!(rec.invalidations(), vec![(1, None)]);
+        assert_eq!(state.sse_hub.acl_epoch(), 2);
+        assert!(!rec.check_cached("n:doc"));
+        be.fail_store_meta_commit.store(false, Ordering::Release);
+        rec.prime_cached("n:doc", true);
+        record_cloud_bootstrap_owner(&state, "human:alice").unwrap();
+        assert_eq!(rec.invalidations(), vec![(1, None), (2, None)]);
+        assert_eq!(state.sse_hub.acl_epoch(), 3);
+        assert!(!rec.check_cached("n:doc"));
+
+        // 4. Tailscale first-owner claim (commit at epoch 1, set_multi_user Ok(true) at 2).
+        let be = Arc::new(MemoryBackend::new());
+        let rec = Arc::new(RecordingAcl::new("srv"));
+        let state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, rec.clone());
+        rec.attach_hub(Arc::clone(&state.sse_hub));
+        rec.prime_cached("n:doc", true);
+        rec.set_hidden(&["n:doc"]);
+        let whois = TailscaleWhoisIdentity {
+            login_name: "alice@example.com".into(),
+            display_name: Some("Alice".into()),
+            user_id: Some(1),
+            node_id: Some(2),
+            node_stable_id: None,
+            node_name: None,
+            tags: Vec::new(),
+        };
+        resolve_or_claim_tailscale_owner(&state, &whois).unwrap();
+        assert_eq!(rec.invalidations(), vec![(1, None), (2, None)]);
+        assert_eq!(state.sse_hub.acl_epoch(), 3);
+        assert!(!rec.check_cached("n:doc"));
+        // Second claim when already pinned/multi-user does not bump or invalidate.
+        resolve_or_claim_tailscale_owner(&state, &whois).unwrap();
+        assert_eq!(rec.invalidations().len(), 2);
+        assert_eq!(state.sse_hub.acl_epoch(), 3);
+
+        // 5. authorizer: None parity for StoreHttpServer::invalidate_acl and cloud bootstrap.
+        let be = Arc::new(MemoryBackend::new());
+        be.ensure_table_spec(&full_store_members_table_spec()).unwrap();
+        let auth = Arc::new(DigestTokenAuthBackend::new("inst_none"));
+        auth.insert(
+            "tok",
+            TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+        )
+        .unwrap();
+        let server = StoreHttpServer::builder(be)
+            .auth_backend(auth)
+            .build()
+            .unwrap();
+        assert_eq!(server.state.sse_hub.acl_epoch(), 1);
+        server.invalidate_acl();
+        assert_eq!(server.state.sse_hub.acl_epoch(), 2);
+        record_cloud_bootstrap_owner(&server.state, "human:alice").unwrap();
+        assert_eq!(server.state.sse_hub.acl_epoch(), 4);
+    }
+
+    #[tokio::test]
+    async fn ec4_sse_drain_invalidates_identity_authorizer_before_send_resync() {
+        let be = Arc::new(MemoryBackend::new());
+        seed_member(be.as_ref(), "human:alice", "member", "active");
+        let srv = Arc::new(RecordingAcl::new("srv"));
+        let id_acl = Arc::new(RecordingAcl::new("id"));
+        let state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, srv.clone());
+        let base = state
+            .sse_hub
+            .catchup(&state.store, state.server_auth.read_authorizer())
+            .await
+            .unwrap();
+        let auth = make_auth_ctx(&state, "human:alice", AuthScope::Peer, Some(id_acl.clone()));
+        let mut sub = SubscriberCursor {
+            cursor: base.head_seq,
+            expected_uid: base.store_uid,
+            expected_schema: base.schema_version,
+            acl_epoch: state.sse_hub.acl_epoch(),
+            cache: HashMap::new(),
+            identity: auth.identity.clone(),
+            scoped_store: None,
+            scope_epoch_rx: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        // Unchanged acl_epoch: 0 invalidations.
+        assert!(
+            drain_subscriber_once(&state, &auth.session.read_policy(), &[], &[], None, &mut sub, &tx)
+                .await
+        );
+        assert!(id_acl.invalidations().is_empty());
+
+        // Bump acl_epoch: invalidate_all runs while tx is still empty (strictly before send_resync).
+        let tx_probe = tx.clone();
+        id_acl.attach_hub(Arc::clone(&state.sse_hub));
+        id_acl.set_on_invalidate(move || {
+            assert_eq!(tx_probe.capacity(), 4, "resync must not be queued before invalidate_all");
+        });
+        id_acl.prime_cached("n:sec", true);
+        id_acl.set_hidden(&["n:sec"]);
+        state.sse_hub.bump_acl_epoch();
+        assert!(
+            drain_subscriber_once(&state, &auth.session.read_policy(), &[], &[], None, &mut sub, &tx)
+                .await
+        );
+        assert_eq!(id_acl.invalidations(), vec![(2, None)]);
+        assert!(!id_acl.check_cached("n:sec"));
+        let (name, _, data) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!(name, "resync");
+        assert_eq!(data["reason"], "acl_changed");
     }
 }

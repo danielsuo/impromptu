@@ -680,3 +680,416 @@ async fn sse_topic_since_alias_inbox_isolation_ring_emit_and_fanout_cap() {
     drop(after_sse);
     handle.shutdown().await.unwrap();
 }
+
+struct CachingTestAuthz {
+    hidden: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    cache: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    match_substrings: Vec<String>,
+    invalidate_count: std::sync::atomic::AtomicUsize,
+    on_event_count: std::sync::atomic::AtomicUsize,
+    clear_on_event: bool,
+    shared_log: Option<(&'static str, Arc<std::sync::Mutex<Vec<String>>>)>,
+}
+
+impl CachingTestAuthz {
+    fn new(match_substrings: &[&str], clear_on_event: bool) -> Self {
+        Self {
+            hidden: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            match_substrings: match_substrings.iter().map(|s| (*s).to_string()).collect(),
+            invalidate_count: std::sync::atomic::AtomicUsize::new(0),
+            on_event_count: std::sync::atomic::AtomicUsize::new(0),
+            clear_on_event,
+            shared_log: None,
+        }
+    }
+
+    fn set_hidden(&self, ids: &[&str]) {
+        *self.hidden.lock().unwrap() = ids.iter().map(|s| (*s).to_string()).collect();
+    }
+
+    fn prime(&self, id: &str, allowed: bool) {
+        self.cache.lock().unwrap().insert(id.to_string(), allowed);
+    }
+
+    fn check(&self, id: &str) -> bool {
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(&v) = cache.get(id) {
+            return v;
+        }
+        let allowed = !self.hidden.lock().unwrap().contains(id);
+        cache.insert(id.to_string(), allowed);
+        allowed
+    }
+}
+
+impl ReadAuthorizer for CachingTestAuthz {
+    fn name(&self) -> &str {
+        "caching_test_authz"
+    }
+
+    fn can_read_node(
+        &self,
+        _ctx: &ReadAuthContext,
+        node: &Node,
+        _read: Option<&StoreReadFn<'_>>,
+    ) -> Result<bool, String> {
+        Ok(self.check(&node.id))
+    }
+
+    fn on_event(&self, ev: &StoreEvent) -> bool {
+        self.on_event_count.fetch_add(1, Ordering::AcqRel);
+        let matched = self.match_substrings.iter().any(|s| ev.target.contains(s));
+        if matched && self.clear_on_event {
+            self.cache.lock().unwrap().clear();
+        }
+        if let Some((label, ref log)) = self.shared_log {
+            log.lock()
+                .unwrap()
+                .push(format!("{label}:ev:{}", ev.seq));
+        }
+        matched
+    }
+
+    fn invalidate_all(&self) {
+        self.cache.lock().unwrap().clear();
+        self.invalidate_count.fetch_add(1, Ordering::AcqRel);
+        if let Some((label, ref log)) = self.shared_log {
+            log.lock().unwrap().push(format!("{label}:inv"));
+        }
+    }
+}
+
+async fn spawn_router_only(
+    server: &StoreHttpServer,
+) -> (
+    String,
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let shutdown = server.shutdown_token();
+    let sd = shutdown.clone();
+    let router = server.router();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(sd.cancelled_owned())
+        .await;
+    });
+    (format!("http://{addr}"), shutdown, task)
+}
+
+async fn read_node_status(http: &Client, base: &str, token: &str, id: &str) -> (StatusCode, u64) {
+    use impromptu_store::StoreRead;
+    use impromptu_store_http::{parse_weak_etag, ReadProjectionOpts, ReadRequest};
+    let resp = http
+        .post(format!("{base}/api/v1/read"))
+        .bearer_auth(token)
+        .json(&ReadRequest::Read {
+            read: StoreRead::Node { id: id.into() },
+            opts: ReadProjectionOpts::default(),
+        })
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let epoch = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_weak_etag)
+        .map_or(0, |e| e.viewer_rev);
+    (status, epoch)
+}
+
+#[tokio::test]
+async fn http_ring_gap_invalidates_cached_authorizer_and_commit_batches_acl_events() {
+    let backend = Arc::new(MemoryBackend::new());
+    let auth = Arc::new(DigestTokenAuthBackend::new("inst_gap"));
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut id_raw = CachingTestAuthz::new(&["acl:"], false);
+    id_raw.shared_log = Some(("id", Arc::clone(&log)));
+    let id_authz = Arc::new(id_raw);
+    let mut owner_grant =
+        TokenGrant::bearer(Principal::parse("human:owner").unwrap(), AuthScope::Owner);
+    owner_grant.read_authorizer = Some(id_authz.clone());
+    auth.insert("owner", owner_grant).unwrap();
+    auth.insert(
+        "peer",
+        TokenGrant::bearer(Principal::parse("agent:peer").unwrap(), AuthScope::Peer),
+    )
+    .unwrap();
+    let mut srv_raw = CachingTestAuthz::new(&["acl:"], false);
+    srv_raw.shared_log = Some(("srv", Arc::clone(&log)));
+    let srv_authz = Arc::new(srv_raw);
+
+    let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
+        .auth_backend(auth)
+        .read_authorizer(srv_authz.clone())
+        .sse_ring_capacity(2)
+        .sse_heartbeat_interval(Duration::from_secs(30))
+        .sse_catchup_poll_interval(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let (base, shutdown, task) = spawn_router_only(&server).await;
+    let http = client();
+
+    // Seed secret + public node and warm the server authorizer cache via HTTP read.
+    put_node(&http, &base, "owner", "n:sec", &["doc"]).await;
+    put_node(&http, &base, "owner", "n:pub", &["doc"]).await;
+    let (st, ep0) = read_node_status(&http, &base, "peer", "n:sec").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(srv_authz.invalidate_count.load(Ordering::Acquire), 0);
+
+    // Multi-op commit with two ACL events bumps acl_epoch exactly once (ep0 -> ep0 + 1).
+    let resp = http
+        .post(format!("{base}/api/v1/commit"))
+        .bearer_auth("owner")
+        .json(&CommitRequest {
+            ops: vec![
+                CommitOp::PutNode {
+                    id: Some("acl:a".into()),
+                    tags: vec!["policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("acl:b".into()),
+                    tags: vec!["policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({}),
+                },
+            ],
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (st, ep1) = read_node_status(&http, &base, "peer", "n:pub").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ep1, ep0 + 1);
+
+    // Overflow ring (capacity 2) with an evicted ACL event followed by 2 non-ACL events.
+    srv_authz.set_hidden(&["n:sec"]);
+    assert!(srv_authz.check("n:sec"), "cache stays stale before catchup");
+    backend
+        .commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("acl:evicted".into()),
+                    tags: vec!["policy".into()],
+                    owner: "human:owner".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("n:pad1".into()),
+                    tags: vec!["doc".into()],
+                    owner: "human:owner".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("n:pad2".into()),
+                    tags: vec!["doc".into()],
+                    owner: "human:owner".into(),
+                    body: json!({}),
+                },
+            ],
+        )
+        .unwrap();
+    let (st, _) = read_node_status(&http, &base, "peer", "n:sec").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(srv_authz.invalidate_count.load(Ordering::Acquire), 1);
+
+    // Per-identity SSE authorizer is invalidated before resync(acl_changed) is emitted.
+    let mut sse = SseReader::new(
+        http.get(format!("{base}/api/v1/events"))
+            .bearer_auth("owner")
+            .send()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(sse.next_frame().await.unwrap().event, "hello");
+    id_authz.prime("n:pub", true);
+    id_authz.set_hidden(&["n:pub"]);
+    server.invalidate_acl();
+    let resync = sse.next_frame().await.unwrap();
+    assert_eq!(resync.event, "resync");
+    assert_eq!(resync.data["reason"], "acl_changed");
+    assert_eq!(id_authz.invalidate_count.load(Ordering::Acquire), 1);
+    assert!(!id_authz.check("n:pub"));
+
+    drop(sse);
+    shutdown.cancel();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn http_invite_revoke_and_router_only_traces_stream_invalidate_immediately() {
+    use impromptu_core::state::{ColSpec, ColType, SqlVal, TableSpec};
+    use impromptu_store::StoreServerAuth;
+    use std::collections::BTreeMap;
+
+    let backend = Arc::new(MemoryBackend::new());
+    let nullable_text = |name: &str| ColSpec {
+        name: name.into(),
+        ty: ColType::Text,
+        nullable: true,
+    };
+    backend
+        .ensure_table_spec(&TableSpec {
+            name: "store_members".into(),
+            primary_key: "principal".into(),
+            columns: vec![
+                ColSpec::new("principal", ColType::Text),
+                nullable_text("external_iss"),
+                nullable_text("external_sub"),
+                ColSpec::new("role", ColType::Text),
+                ColSpec::new("status", ColType::Text),
+                nullable_text("invited_by"),
+                ColSpec::new("joined_at_ms", ColType::Int),
+                ColSpec::new("updated_at_ms", ColType::Int),
+            ],
+            indexes: Vec::new(),
+            versioned: true,
+        })
+        .unwrap();
+    let put_member = |principal: &str, role: &str, status: &str, silent: bool| {
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(principal.into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text(principal.into())),
+                        ("external_iss".into(), SqlVal::Null),
+                        ("external_sub".into(), SqlVal::Null),
+                        ("role".into(), SqlVal::Text(role.into())),
+                        ("status".into(), SqlVal::Text(status.into())),
+                        ("invited_by".into(), SqlVal::Null),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(2)),
+                    ]),
+                    actor: "store".into(),
+                    silent,
+                }],
+            )
+            .unwrap();
+    };
+    put_member("human:alice", "owner", "active", true);
+    put_member("human:carol", "member", "active", true);
+
+    let auth = Arc::new(DigestTokenAuthBackend::new("inst_router_trace"));
+    auth.insert(
+        "alice",
+        TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+    )
+    .unwrap();
+    let carol_acl = Arc::new(CachingTestAuthz::new(&[], false));
+    let mut carol_grant =
+        TokenGrant::bearer(Principal::parse("human:carol").unwrap(), AuthScope::Peer);
+    carol_grant.read_authorizer = Some(carol_acl.clone());
+    auth.insert("carol", carol_grant).unwrap();
+    let srv_authz = Arc::new(CachingTestAuthz::new(&["store_members", "acl:"], true));
+
+    let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
+        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .auth_backend(auth)
+        .read_authorizer(srv_authz.clone())
+        .sse_heartbeat_interval(Duration::from_secs(30))
+        .sse_revocation_poll_interval(Duration::from_secs(60))
+        .sse_catchup_poll_interval(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let (base, shutdown, task) = spawn_router_only(&server).await;
+    let http = client();
+
+    // Without calling serve() or /api/v1/events (no tailer yet), invite redeem and member revoke
+    // invalidate the cached server authorizer immediately on 200 OK.
+    let inv_resp = http
+        .post(format!("{base}/api/v1/invites"))
+        .bearer_auth("alice")
+        .json(&json!({ "role": "member", "ttl_secs": 300, "max_uses": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inv_resp.status(), StatusCode::OK);
+    let inv_json: Value = inv_resp.json().await.unwrap();
+    let inv_tok = inv_json["invite_token"].as_str().unwrap();
+
+    srv_authz.prime("n:after-invite", true);
+    srv_authz.set_hidden(&["n:after-invite"]);
+    let redeem = http
+        .post(format!("{base}/api/v1/invites/redeem"))
+        .json(&json!({ "invite_token": inv_tok, "principal": "human:bob" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeem.status(), StatusCode::OK);
+    assert_eq!(srv_authz.on_event_count.load(Ordering::Acquire), 0);
+    assert!(!srv_authz.check("n:after-invite"));
+
+    srv_authz.prime("n:after-revoke", true);
+    srv_authz.set_hidden(&["n:after-revoke"]);
+    let revoke = http
+        .post(format!("{base}/api/v1/members/human:bob/revoke"))
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke.status(), StatusCode::OK);
+    assert_eq!(srv_authz.on_event_count.load(Ordering::Acquire), 0);
+    assert!(!srv_authz.check("n:after-revoke"));
+
+    // router()-only GET /api/v1/traces/stream (no serve(), no /api/v1/events) starts the tailer
+    // and closes promptly on a direct backend revocation (revocation poll is 60s).
+    let mut trace_sse = SseReader::new(
+        http.get(format!("{base}/api/v1/traces/stream"))
+            .bearer_auth("carol")
+            .send()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(trace_sse.next_frame().await.unwrap().event, "hello");
+    assert_eq!(trace_sse.next_frame().await.unwrap().event, "heartbeat");
+
+    // Direct backend ACL event wakes the tailer and invalidates carol's per-identity authorizer.
+    let before_inv = carol_acl.invalidate_count.load(Ordering::Acquire);
+    carol_acl.prime("n:carol", true);
+    carol_acl.set_hidden(&["n:carol"]);
+    backend
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("acl:direct".into()),
+                tags: vec!["policy".into()],
+                owner: "human:alice".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while carol_acl.invalidate_count.load(Ordering::Acquire) == before_inv {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("router()-only traces/stream tailer must observe direct ACL event");
+    assert!(!carol_acl.check("n:carol"));
+
+    // Direct backend revocation of carol closes the stream via tailer -> acl_epoch.
+    put_member("human:carol", "member", "revoked", false);
+    assert!(
+        trace_sse.next_frame().await.is_none(),
+        "router()-only traces/stream must close on direct backend revocation"
+    );
+
+    shutdown.cancel();
+    let _ = task.await;
+}

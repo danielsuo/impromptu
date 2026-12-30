@@ -1091,10 +1091,10 @@ impl InviteStore {
             let _ = self.persist_locked(&mut guard);
             return Err(ApiError::from_commit_error(err));
         }
-        state.sse_hub.bump_acl_epoch();
+        state.invalidate_and_bump_acl();
         match state.store.set_multi_user(true) {
             Ok(true) => {
-                state.sse_hub.bump_acl_epoch();
+                state.invalidate_and_bump_acl();
             }
             Ok(false) => {}
             Err(err) => return Err(ApiError::from_commit_error(err)),

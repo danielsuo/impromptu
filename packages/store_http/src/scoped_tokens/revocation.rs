@@ -554,6 +554,7 @@ pub(crate) async fn handle_revoke_member(
     let caller_identity = auth.identity.clone();
     let server_multi_user = state.server_auth.is_multi_user();
     let target_id = target.clone();
+    let authorizer = state.server_auth.read_authorizer().cloned();
     let live_uid = run_blocking(move || {
         let backend = store.backend().as_ref();
         let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
@@ -566,6 +567,9 @@ pub(crate) async fn handle_revoke_member(
         )?;
         if has_members {
             commit_member_revocation(&store, &caller_id, &caller_role, &target_id)?;
+            if let Some(authz) = authorizer.as_ref() {
+                authz.invalidate_all();
+            }
         }
         Ok(meta.store_uid)
     })
@@ -592,7 +596,7 @@ pub(crate) async fn handle_revoke_member(
         Ok((token_epoch, revoked_families, revoked_tokens, revoked_devices))
     })
     .await;
-    state.sse_hub.bump_acl_epoch();
+    state.invalidate_and_bump_acl();
     let (token_epoch, revoked_families, revoked_tokens, revoked_devices) = cleanup_res?;
 
     Ok(json_no_store(
@@ -652,7 +656,7 @@ pub(crate) fn sync_revoked_members_after_commit(state: &AppState, events: &[Stor
     if matching.is_empty() {
         return;
     }
-    state.sse_hub.bump_acl_epoch();
+    state.invalidate_and_bump_acl();
     let Ok(Some(roster)) =
         classify_store_members(state.store.backend().as_ref(), STORE_MEMBERS_PAGE_SIZE)
     else {

@@ -1396,6 +1396,22 @@ async fn execute_authorized_commit_with_directive(
         state.sse_hub.notify_scope_epoch_change();
     }
 
+    let mut acl_seqs = Vec::new();
+    for authz in [
+        state.server_auth.read_authorizer(),
+        auth.identity.read_authorizer.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for ev in &result.events {
+            if authz.on_event(ev) {
+                acl_seqs.push(ev.seq);
+            }
+        }
+    }
+    state.sse_hub.record_acl_events(&acl_seqs);
+
     let st_for_rev = state.clone();
     let events_for_rev = result.events.clone();
     let _ = run_blocking(move || {
@@ -1403,21 +1419,6 @@ async fn execute_authorized_commit_with_directive(
         Ok(())
     })
     .await;
-
-    if let Some(authz) = state.server_auth.read_authorizer() {
-        for ev in &result.events {
-            if authz.on_event(ev) {
-                state.sse_hub.record_acl_event(ev.seq);
-            }
-        }
-    }
-    if let Some(authz) = auth.identity.read_authorizer.as_ref() {
-        for ev in &result.events {
-            if authz.on_event(ev) {
-                state.sse_hub.record_acl_event(ev.seq);
-            }
-        }
-    }
     Ok((result, effective_provenance))
 }
 
