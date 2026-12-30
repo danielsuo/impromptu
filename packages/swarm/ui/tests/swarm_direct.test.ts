@@ -2766,4 +2766,115 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       'gemini/gemini-2.5-pro',
     ]);
   });
+
+  it('task-1059: allowBriefInbox admits store_reply metadata.source swarm.reply only for chat-native tasks without bypassing Flywheel/CoS/unbound policy', async () => {
+    const briefSrc = await import('../brief_sources.ts');
+    const NOW = Date.now();
+    const mkDecision = (
+      id: string,
+      source: string,
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      id,
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:human:alice'],
+      body: {
+        title: `Decision ${id}`,
+        status: 'pending',
+        inbox_kind: 'decision_request',
+        decision_status: 'open',
+        metadata: { source, message_id: `msg-${id}` },
+        decision_packet: { headline: `Decide ${id}`, options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+        ...extra,
+      },
+      version: 1,
+      updated_at: NOW - 100,
+    });
+
+    const nodes = new Map<string, Record<string, unknown>>([
+      ['task-chat', { id: 'task-chat', owner: 'human:alice', tags: ['task', 'status:needs_decision', 'channel:ops'], body: { title: 'Chat task', status: 'needs_decision', created_by: 'human:alice', origin_message_id: 'msg-chat', thread_id: 'msg-chat', channel: 'ops' }, version: 1, updated_at: NOW - 500 }],
+      ['task-fw-tag', { id: 'task-fw-tag', owner: 'human:alice', tags: ['task', 'status:needs_decision', 'flywheel', 'channel:ops'], body: { title: 'FW tagged task', status: 'needs_decision', created_by: 'human:alice', origin_message_id: 'msg-fw1' }, version: 1, updated_at: NOW - 400 }],
+      ['task-fw-ch', { id: 'task-fw-ch', owner: 'human:alice', tags: ['task', 'status:needs_decision', 'channel:imp::flywheel'], body: { title: 'FW channel task', status: 'needs_decision', created_by: 'human:alice', origin_message_id: 'msg-fw2', channel: 'imp::flywheel' }, version: 1, updated_at: NOW - 350 }],
+      ['task-cos', { id: 'task-cos', owner: 'human:alice', tags: ['task', 'status:needs_decision', 'cos', 'channel:ops'], body: { title: 'CoS task', status: 'needs_decision', created_by: 'human:alice', origin_message_id: 'msg-cos' }, version: 1, updated_at: NOW - 300 }],
+      // (a) swarm.reply gating a user-from-chat task -> admitted under default ['chat_tasks'].
+      ['inb-reply-chat', mkDecision('inb-reply-chat', 'swarm.reply', { task_id: 'task-chat', thread_id: 'msg-chat' })],
+      // (b) swarm.reply pointing at flywheel-tagged, channel:imp::flywheel, CoS task, or CoS draft -> excluded under ['chat_tasks'].
+      ['inb-reply-fw-tag', mkDecision('inb-reply-fw-tag', 'swarm.reply', { task_id: 'task-fw-tag' })],
+      ['inb-reply-fw-ch', mkDecision('inb-reply-fw-ch', 'swarm.reply', { task_id: 'task-fw-ch' })],
+      ['inb-reply-cos-task', mkDecision('inb-reply-cos-task', 'swarm.reply', { task_id: 'task-cos' })],
+      ['inb-reply-cos-draft', mkDecision('inb-reply-cos-draft', 'swarm.reply', { task_id: 'task-chat', draft_id: 'cos:draft:a:d1' })],
+      // (c) swarm.reply unbound (no task_id) -> excluded under ['chat_tasks'], admitted under ['inbox'].
+      ['inb-reply-unbound', mkDecision('inb-reply-unbound', 'swarm.reply')],
+      // (d) non-allowlisted swarm.* / cos.draft sources even on a chat task -> excluded under ['chat_tasks'].
+      ['inb-swarm-other', mkDecision('inb-swarm-other', 'swarm.other', { task_id: 'task-chat' })],
+      ['inb-swarm-cron', mkDecision('inb-swarm-cron', 'swarm.cron', { task_id: 'task-chat' })],
+      ['inb-cos-draft-src', mkDecision('inb-cos-draft-src', 'cos.draft', { task_id: 'task-chat' })],
+    ]);
+
+    const chatOnly = new Set(['chat_tasks']);
+    const emptySources = new Set<string>();
+    const inboxOnly = new Set(['inbox']);
+    const chatTaskIds = new Set(['task-chat']);
+    const asRaw = (id: string) => ({ ...(nodes.get(id)!), outEdges: [] }) as unknown as Parameters<typeof briefSrc.allowBriefInbox>[2];
+
+    // Direct allowBriefInbox contract checks.
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-chat'), 'decision', 'swarm.reply', 'task-chat', '', ''), true);
+    assert.equal(briefSrc.allowBriefInbox(emptySources, chatTaskIds, asRaw('inb-reply-chat'), 'decision', 'swarm.reply', 'task-chat', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(inboxOnly, chatTaskIds, asRaw('inb-reply-chat'), 'decision', 'swarm.reply', 'task-chat', '', ''), true);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-fw-tag'), 'decision', 'swarm.reply', 'task-fw-tag', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-fw-ch'), 'decision', 'swarm.reply', 'task-fw-ch', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-cos-task'), 'decision', 'swarm.reply', 'task-cos', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-cos-draft'), 'decision', 'swarm.reply', 'task-chat', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-unbound'), 'decision', 'swarm.reply', '', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(emptySources, chatTaskIds, asRaw('inb-reply-unbound'), 'decision', 'swarm.reply', '', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(inboxOnly, chatTaskIds, asRaw('inb-reply-unbound'), 'decision', 'swarm.reply', '', '', ''), true);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-swarm-other'), 'decision', 'swarm.other', 'task-chat', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-swarm-cron'), 'decision', 'swarm.cron', 'task-chat', '', ''), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-cos-draft-src'), 'decision', 'cos.draft', 'task-chat', '', ''), false);
+
+    // End-to-end /api/brief read path through swarm_aux meta.source -> allowBriefInbox.
+    const client = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(u: string, init?: RequestInit) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (u.endsWith('/api/v1/query')) {
+          const q = (body['query'] ?? {}) as Record<string, unknown>;
+          const tag = String(q['tag'] ?? '');
+          const reqTags = Array.isArray(q['require_tags']) ? q['require_tags'] as string[] : [];
+          const items = [...nodes.values()]
+            .filter((n) => { const ts = n['tags'] as string[]; return ts.includes(tag) && reqTags.every((rt) => ts.includes(rt)); })
+            .map((node) => ({ node, out_edges: [] }));
+          return new Response(JSON.stringify({ result: { items, exhausted: true } }), { status: 200 });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const rd = (body['read'] ?? {}) as Record<string, unknown>;
+          if (rd['Node']) return new Response(JSON.stringify({ result: { Node: nodes.get((rd['Node'] as { id: string }).id) ?? null } }), { status: 200 });
+          if (rd['Edges']) return new Response(JSON.stringify({ result: { Edges: [] } }), { status: 200 });
+          if (rd['Snapshot']) {
+            const reads = (rd['Snapshot'] as { reads: Array<Record<string, unknown>> }).reads;
+            const results = reads.map((r) => r['Node'] ? { Node: nodes.get((r['Node'] as { id: string }).id) ?? null } : { Edges: [] });
+            return new Response(JSON.stringify({ result: { Snapshot: { results } } }), { status: 200 });
+          }
+        }
+        return new Response('{}', { status: 404 });
+      },
+    };
+    const getBrief = async (qs = '') =>
+      (await (await directMod.swarmDirectFetch(client, `/api/brief${qs}`))!.json()) as import('../brief.ts').BriefSnapshot;
+
+    const bDefault = await getBrief();
+    assert.deepEqual(bDefault.sources, ['chat_tasks']);
+    assert.deepEqual(bDefault.decide.map((d) => d.id), ['decision:inbox:inb-reply-chat']);
+
+    const bNone = await getBrief('?sources=none');
+    assert.deepEqual(bNone.sources, []);
+    assert.deepEqual(bNone.decide, []);
+
+    const bInbox = await getBrief('?sources=inbox');
+    assert.deepEqual(bInbox.sources, ['inbox']);
+    assert.ok(bInbox.decide.some((d) => d.id === 'decision:inbox:inb-reply-chat'));
+    assert.ok(bInbox.decide.some((d) => d.id === 'decision:inbox:inb-reply-unbound'));
+    assert.equal(bInbox.decide.some((d) => d.id === 'decision:inbox:inb-reply-cos-draft'), false);
+  });
 });

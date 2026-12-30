@@ -106,7 +106,7 @@ function getRegistry(): Map<string, BriefSourceRegistration> {
 const notifyRegistry = (): void => { for (const fn of registrySubs) fn(); };
 
 const CHAT_NATIVE_SOURCES = new Set(
-  'chat user_chat chat_tasks swarm tasks human user manual thread message ui web brief'.split(' '),
+  'chat user_chat chat_tasks swarm swarm.reply tasks human user manual thread message ui web brief'.split(' '),
 );
 const AUTO_BARE_TAGS = new Set(['flywheel', 'cos', 'synthetic', 'automated', 'health_finding']);
 const NON_BINDING_SOURCES = new Set(['chat_tasks', 'inbox', 'cos', 'tasks', 'all_tasks']);
