@@ -234,6 +234,7 @@ impl TraceRingInner {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct TraceSliceQuery<'a> {
     pub(crate) agent_id: Option<&'a str>,
     pub(crate) session_id: Option<&'a str>,
@@ -1016,6 +1017,213 @@ fn sse_json_frame(event_name: &str, id: Option<u64>, payload: &Value) -> Result<
     Ok(ev)
 }
 
+struct TraceDrainCtx<'a> {
+    hub: &'a TraceHub,
+    backend: &'a Arc<dyn StoreBackend>,
+    server_mu: bool,
+    auth: &'a AuthContext,
+    query: TraceSliceQuery<'a>,
+}
+
+enum TraceAclState {
+    Unchanged,
+    Changed,
+    Closed,
+}
+
+/// Drains any pending `acl_epoch_rx` advances (or starts immediately when
+/// `must_check` is `true`, e.g. after `acl_epoch_rx.changed()` already marked
+/// the new epoch seen) and re-verifies identity expiry and store membership
+/// until `acl_epoch_rx` settles.
+async fn settle_trace_acl_epoch(
+    ctx: &TraceDrainCtx<'_>,
+    acl_epoch_rx: &mut watch::Receiver<u64>,
+    mut must_check: bool,
+) -> TraceAclState {
+    let mut changed = false;
+    loop {
+        if !must_check {
+            match acl_epoch_rx.has_changed() {
+                Ok(false) => {
+                    return if changed {
+                        TraceAclState::Changed
+                    } else {
+                        TraceAclState::Unchanged
+                    };
+                }
+                Err(_) => return TraceAclState::Closed,
+                Ok(true) => {
+                    let _ = *acl_epoch_rx.borrow_and_update();
+                }
+            }
+        }
+        must_check = false;
+        changed = true;
+        if ctx.auth.identity.is_expired_at(epoch_now_ms())
+            || !is_store_member_active_async(
+                ctx.backend,
+                ctx.server_mu,
+                &ctx.auth.identity,
+                false,
+            )
+            .await
+        {
+            return TraceAclState::Closed;
+        }
+    }
+}
+
+enum TraceFencedSend {
+    Sent,
+    AclChanged { already_seen: bool },
+    Closed,
+}
+
+/// Enqueues one pre-filtered `trace` frame only while `acl_epoch_rx` has not
+/// advanced or closed, re-checking synchronously right before `permit.send`.
+async fn send_fenced_trace_frame(
+    acl_epoch_rx: &mut watch::Receiver<u64>,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    frame: Result<Event, Infallible>,
+) -> TraceFencedSend {
+    match acl_epoch_rx.has_changed() {
+        Ok(false) => {}
+        Ok(true) => {
+            return TraceFencedSend::AclChanged {
+                already_seen: false,
+            };
+        }
+        Err(_) => return TraceFencedSend::Closed,
+    }
+    let permit = match tx.try_reserve() {
+        Ok(permit) => permit,
+        Err(mpsc::error::TrySendError::Closed(())) => return TraceFencedSend::Closed,
+        Err(mpsc::error::TrySendError::Full(())) => {
+            tokio::select! {
+                biased;
+                acl_res = acl_epoch_rx.changed() => {
+                    return match acl_res {
+                        Ok(()) => TraceFencedSend::AclChanged { already_seen: true },
+                        Err(_) => TraceFencedSend::Closed,
+                    };
+                }
+                res = tx.reserve() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => return TraceFencedSend::Closed,
+                },
+            }
+        }
+    };
+    match acl_epoch_rx.has_changed() {
+        Ok(false) => {
+            permit.send(frame);
+            TraceFencedSend::Sent
+        }
+        Ok(true) => TraceFencedSend::AclChanged {
+            already_seen: false,
+        },
+        Err(_) => TraceFencedSend::Closed,
+    }
+}
+
+async fn drain_traces_once(
+    ctx: &TraceDrainCtx<'_>,
+    cursor: &mut u64,
+    acl_epoch_rx: &mut watch::Receiver<u64>,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> bool {
+    loop {
+        if matches!(
+            settle_trace_acl_epoch(ctx, acl_epoch_rx, false).await,
+            TraceAclState::Closed
+        ) {
+            return false;
+        }
+        let slice = ctx.hub.slice_since(*cursor, ctx.query, epoch_now_ms());
+        match slice {
+            TraceSlice::Ahead {
+                head_seq,
+                oldest_seq,
+            } => {
+                let frame = json!({
+                    "reason": "cursor_ahead",
+                    "requested_since": *cursor,
+                    "head_seq": head_seq,
+                    "oldest_seq": oldest_seq,
+                });
+                let _ = tx.send(sse_json_frame("resync", None, &frame)).await;
+                return false;
+            }
+            TraceSlice::Behind {
+                head_seq,
+                oldest_seq,
+            } => {
+                let frame = json!({
+                    "reason": "gap_exceeded",
+                    "requested_since": *cursor,
+                    "head_seq": head_seq,
+                    "oldest_seq": oldest_seq,
+                });
+                let _ = tx.send(sse_json_frame("resync", None, &frame)).await;
+                return false;
+            }
+            TraceSlice::Hit {
+                covered_through,
+                has_more,
+                entries,
+                ..
+            } => {
+                if !entries.is_empty() {
+                    let visible =
+                        match filter_visible_traces(ctx.auth, ctx.backend, entries).await {
+                            Ok(v) => v,
+                            Err(_) => return false,
+                        };
+                    match settle_trace_acl_epoch(ctx, acl_epoch_rx, false).await {
+                        TraceAclState::Unchanged => {}
+                        TraceAclState::Changed => continue,
+                        TraceAclState::Closed => return false,
+                    }
+                    let mut acl_changed = false;
+                    for rec in visible {
+                        let seq = rec.seq;
+                        let payload = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                        let frame = sse_json_frame("trace", Some(seq), &payload);
+                        match send_fenced_trace_frame(acl_epoch_rx, tx, frame).await {
+                            TraceFencedSend::Sent => {
+                                *cursor = (*cursor).max(seq);
+                            }
+                            TraceFencedSend::AclChanged { already_seen } => {
+                                if matches!(
+                                    settle_trace_acl_epoch(ctx, acl_epoch_rx, already_seen).await,
+                                    TraceAclState::Closed
+                                ) {
+                                    return false;
+                                }
+                                acl_changed = true;
+                                break;
+                            }
+                            TraceFencedSend::Closed => return false,
+                        }
+                    }
+                    if acl_changed {
+                        continue;
+                    }
+                    match settle_trace_acl_epoch(ctx, acl_epoch_rx, false).await {
+                        TraceAclState::Unchanged => {}
+                        TraceAclState::Changed => continue,
+                        TraceAclState::Closed => return false,
+                    }
+                }
+                *cursor = covered_through;
+                if !has_more {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
 /// `GET /api/v1/traces/stream` — ACL-filtered SSE stream over the short-TTL
 /// trace ring buffer (`hello`, `trace`, `resync`, `heartbeat`).
 pub(crate) async fn handle_traces_stream(
@@ -1120,96 +1328,21 @@ pub(crate) async fn handle_traces_stream(
         }
 
         loop {
-            loop {
-                let batch_limit = limit.min(TRACE_SSE_BATCH_CAP);
-                let slice = hub.slice_since(
-                    cursor,
-                    TraceSliceQuery {
-                        agent_id: agent_id.as_deref(),
-                        session_id: session_id.as_deref(),
-                        kinds: kinds.as_deref(),
-                        scope_node_id: scope_node_id.as_deref(),
-                        limit: batch_limit,
-                    },
-                    epoch_now_ms(),
-                );
-                match slice {
-                    TraceSlice::Ahead {
-                        head_seq,
-                        oldest_seq,
-                    } => {
-                        let frame = json!({
-                            "reason": "cursor_ahead",
-                            "requested_since": cursor,
-                            "head_seq": head_seq,
-                            "oldest_seq": oldest_seq,
-                        });
-                        let _ = tx.send(sse_json_frame("resync", None, &frame)).await;
-                        return;
-                    }
-                    TraceSlice::Behind {
-                        head_seq,
-                        oldest_seq,
-                    } => {
-                        let frame = json!({
-                            "reason": "gap_exceeded",
-                            "requested_since": cursor,
-                            "head_seq": head_seq,
-                            "oldest_seq": oldest_seq,
-                        });
-                        let _ = tx.send(sse_json_frame("resync", None, &frame)).await;
-                        return;
-                    }
-                    TraceSlice::Hit {
-                        covered_through,
-                        has_more,
-                        entries,
-                        ..
-                    } => {
-                        if !entries.is_empty() {
-                            let visible =
-                                match filter_visible_traces(&auth, &backend, entries).await {
-                                    Ok(v) => v,
-                                    Err(_) => return,
-                                };
-                            for rec in visible {
-                                loop {
-                                    match acl_epoch_rx.has_changed() {
-                                        Ok(false) => break,
-                                        Err(_) => return,
-                                        Ok(true) => {
-                                            let _ = *acl_epoch_rx.borrow_and_update();
-                                            if auth.identity.is_expired_at(epoch_now_ms())
-                                                || !is_store_member_active_async(
-                                                    &backend,
-                                                    server_mu,
-                                                    &auth.identity,
-                                                    false,
-                                                )
-                                                .await
-                                            {
-                                                return;
-                                            }
-                                        }
-                                    }
-                                }
-                                let seq = rec.seq;
-                                let payload = serde_json::to_value(&rec).unwrap_or(Value::Null);
-                                if tx
-                                    .send(sse_json_frame("trace", Some(seq), &payload))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        cursor = covered_through;
-                        if !has_more {
-                            break;
-                        }
-                    }
-                }
+            let drain_ctx = TraceDrainCtx {
+                hub: &hub,
+                backend: &backend,
+                server_mu,
+                auth: &auth,
+                query: TraceSliceQuery {
+                    agent_id: agent_id.as_deref(),
+                    session_id: session_id.as_deref(),
+                    kinds: kinds.as_deref(),
+                    scope_node_id: scope_node_id.as_deref(),
+                    limit: limit.min(TRACE_SSE_BATCH_CAP),
+                },
+            };
+            if !drain_traces_once(&drain_ctx, &mut cursor, &mut acl_epoch_rx, &tx).await {
+                return;
             }
 
             tokio::select! {
@@ -1284,4 +1417,611 @@ pub(crate) async fn handle_traces_stream(
         HeaderValue::from(DISCOVERY_PROTOCOL_VERSION),
     );
     Ok(resp)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::auth::AuthScope;
+    use fence_support::{
+        decode_event, make_gate, peer_id, put_node, seed_member, wait_until_full, HookBackend,
+        ToggleAcl,
+    };
+    use impromptu_store::{StoreServerAuth, StoreSessionAuth};
+    use std::sync::atomic::Ordering;
+
+    pub(crate) mod fence_support {
+        use super::*;
+        use crate::auth::{AuthTransport, AuthenticatedIdentity, DenyAllAuthBackend, Principal};
+        use crate::config::{ServerRole, StoreHttpConfig};
+        use crate::invites::InviteStore;
+        use crate::relay::RelayHub;
+        use crate::scoped_tokens::{
+            full_store_members_table_spec, ScopedTokenConfig, ScopedTokenStore,
+        };
+        use crate::sse::SseHub;
+        use impromptu_core::state::{
+            CommitError, CommitOp, CommitResult, Handle, Node, Precondition, SqlVal,
+            StoreSubscription, TableSchema, TableSpec,
+        };
+        use impromptu_store::{MemoryBackend, ReadAuthContext, ReadAuthorizer, Store, StoreReadFn};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicUsize};
+        use tokio_util::sync::CancellationToken;
+        use zeroize::Zeroizing;
+
+        pub(crate) type Gate = (
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        );
+
+        pub(crate) fn make_gate() -> (
+            Gate,
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            ((entered_tx, release_rx), entered_rx, release_tx)
+        }
+
+        pub(crate) struct HookBackend {
+            pub(crate) inner: MemoryBackend,
+            pub(crate) now_override: AtomicI64,
+            pub(crate) member_reads: AtomicUsize,
+            pub(crate) fail_member_reads: AtomicBool,
+            pub(crate) node_gate: Mutex<Option<(String, Gate)>>,
+            /// Fires right after reading a `store_members` `TableGet` row (returning
+            /// the pre-gate snapshot) so tests can mutate membership and bump
+            /// `acl_epoch` before the first liveness check returns.
+            pub(crate) post_member_get_gate: Mutex<Option<Gate>>,
+            pub(crate) on_now_ms: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        }
+
+        impl HookBackend {
+            pub(crate) fn new(now_ms: i64) -> Self {
+                Self {
+                    inner: MemoryBackend::new(),
+                    now_override: AtomicI64::new(now_ms),
+                    member_reads: AtomicUsize::new(0),
+                    fail_member_reads: AtomicBool::new(false),
+                    node_gate: Mutex::new(None),
+                    post_member_get_gate: Mutex::new(None),
+                    on_now_ms: Mutex::new(None),
+                }
+            }
+        }
+
+        impl StoreBackend for HookBackend {
+            fn ensure_table(&self, s: &TableSchema) -> Result<(), String> {
+                self.inner.ensure_table(s)
+            }
+            fn commit(
+                &self,
+                p: &[Precondition],
+                o: &[CommitOp],
+            ) -> Result<CommitResult, CommitError> {
+                self.inner.commit(p, o)
+            }
+            fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+                if let StoreRead::Node { ref id } = req {
+                    let gate = {
+                        let mut slot = self.node_gate.lock().unwrap();
+                        if slot.as_ref().is_some_and(|(t, _)| t == id) {
+                            slot.take().map(|(_, g)| g)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        let _ = release.recv();
+                    }
+                }
+                self.inner.read(req)
+            }
+            fn try_read_table_spec(
+                &self,
+                s: &TableSpec,
+                r: StoreRead,
+            ) -> Result<Option<StoreReadResult>, String> {
+                let is_member_get =
+                    s.name == "store_members" && matches!(r, StoreRead::TableGet { .. });
+                if s.name == "store_members" {
+                    self.member_reads.fetch_add(1, Ordering::AcqRel);
+                    if self.fail_member_reads.load(Ordering::Acquire) {
+                        return Err("injected member read failure".into());
+                    }
+                }
+                let res = self.inner.try_read_table_spec(s, r);
+                if is_member_get {
+                    if let Some((entered, release)) =
+                        self.post_member_get_gate.lock().unwrap().take()
+                    {
+                        let _ = entered.send(());
+                        let _ = release.recv();
+                    }
+                }
+                res
+            }
+            fn subscribe(&self, h: &[Handle]) -> StoreSubscription {
+                self.inner.subscribe(h)
+            }
+            fn subscribe_all(&self) -> StoreSubscription {
+                self.inner.subscribe_all()
+            }
+            fn now_ms(&self) -> i64 {
+                if let Some(cb) = self.on_now_ms.lock().unwrap().as_ref() {
+                    cb();
+                }
+                self.now_override.load(Ordering::Acquire)
+            }
+        }
+
+        pub(crate) struct ToggleAcl {
+            pub(crate) hidden: Mutex<BTreeSet<String>>,
+            pub(crate) gate: Mutex<Option<(String, Gate)>>,
+        }
+
+        impl ToggleAcl {
+            pub(crate) fn new() -> Self {
+                Self {
+                    hidden: Mutex::new(BTreeSet::new()),
+                    gate: Mutex::new(None),
+                }
+            }
+            pub(crate) fn set_hidden(&self, ids: &[&str]) {
+                *self.hidden.lock().unwrap() = ids.iter().map(|s| (*s).to_string()).collect();
+            }
+        }
+
+        impl ReadAuthorizer for ToggleAcl {
+            fn name(&self) -> &str {
+                "toggle-acl"
+            }
+            fn can_read_node(
+                &self,
+                _ctx: &ReadAuthContext,
+                node: &Node,
+                _read: Option<&StoreReadFn<'_>>,
+            ) -> Result<bool, String> {
+                let before = !self.hidden.lock().unwrap().contains(&node.id);
+                let gate = {
+                    let mut slot = self.gate.lock().unwrap();
+                    if slot.as_ref().is_some_and(|(t, _)| t == &node.id) {
+                        slot.take().map(|(_, g)| g)
+                    } else {
+                        None
+                    }
+                };
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                Ok(before)
+            }
+            fn on_event(&self, _ev: &StoreEvent) -> bool {
+                false
+            }
+        }
+
+        pub(crate) fn seed_member(
+            backend: &dyn StoreBackend,
+            principal: &str,
+            role: &str,
+            status: &str,
+        ) {
+            backend
+                .ensure_table_spec(&full_store_members_table_spec())
+                .unwrap();
+            let values = BTreeMap::from([
+                ("principal".into(), SqlVal::Text(principal.into())),
+                ("external_iss".into(), SqlVal::Null),
+                ("external_sub".into(), SqlVal::Null),
+                ("role".into(), SqlVal::Text(role.into())),
+                ("status".into(), SqlVal::Text(status.into())),
+                ("invited_by".into(), SqlVal::Null),
+                ("joined_at_ms".into(), SqlVal::Int(1)),
+                ("updated_at_ms".into(), SqlVal::Int(1)),
+            ]);
+            backend
+                .commit(
+                    &[],
+                    &[CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text(principal.into()),
+                        values,
+                        actor: "store".into(),
+                        silent: true,
+                    }],
+                )
+                .unwrap();
+        }
+
+        pub(crate) fn put_node(backend: &dyn StoreBackend, id: &str, tags: &[&str]) -> u64 {
+            backend
+                .commit(
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                        owner: "human:alice".into(),
+                        body: json!({ "id": id }),
+                    }],
+                )
+                .unwrap()
+                .events
+                .last()
+                .unwrap()
+                .seq
+        }
+
+        pub(crate) fn peer_id(principal: &str, scope: AuthScope) -> AuthenticatedIdentity {
+            AuthenticatedIdentity::new(
+                Principal::parse(principal).unwrap(),
+                scope,
+                AuthTransport::Bearer,
+            )
+        }
+
+        pub(crate) fn make_state(
+            backend: Arc<dyn StoreBackend>,
+            authz: Arc<dyn ReadAuthorizer>,
+        ) -> AppState {
+            let store = Store::from_backend(backend);
+            let uid = store.sync_meta().unwrap().store_uid;
+            let config = StoreHttpConfig::default();
+            AppState {
+                store,
+                server_auth: StoreServerAuth::default()
+                    .with_multi_user(true)
+                    .with_read_authorizer(authz),
+                auth_backend: Arc::new(DenyAllAuthBackend::new("inst_fence")),
+                device_auth: None,
+                scoped_tokens: ScopedTokenStore::in_memory(
+                    "inst_fence",
+                    &uid,
+                    ScopedTokenConfig::default(),
+                )
+                .unwrap(),
+                invites: InviteStore::in_memory(&uid).unwrap(),
+                tailscale_bin: None,
+                bound_port: Arc::new(AtomicU16::new(0)),
+                op_renew_handler: None,
+                exchange_secret: [0x11; 32],
+                scope_token_secret: Arc::new(Zeroizing::new([0x22; 32])),
+                role: ServerRole::store(),
+                display_name: None,
+                server_version: "test".into(),
+                min_protocol_version: 1,
+                extra_capabilities: Arc::new(Vec::new()),
+                boot_id: "boot_fence".into(),
+                rev_epoch: "rev_fence".into(),
+                rev_state_dir: None,
+                sse_hub: Arc::new(SseHub::new(32, 32)),
+                trace_hub: Arc::new(TraceHub::new(&config.traces)),
+                relay_hub: Arc::new(RelayHub::new()),
+                push: None,
+                oidc: None,
+                shutdown: CancellationToken::new(),
+                config: Arc::new(config),
+            }
+        }
+
+        pub(crate) async fn decode_event(ev: Event) -> (String, Option<u64>, Value) {
+            let resp = Sse::new(tokio_stream::once(Ok::<_, Infallible>(ev))).into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            let (mut name, mut id, mut data) = (String::new(), None, String::new());
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("event:") {
+                    name = v.trim().to_string();
+                } else if let Some(v) = line.strip_prefix("id:") {
+                    id = Some(v.trim().parse().unwrap());
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data.push_str(v.trim());
+                }
+            }
+            (name, id, serde_json::from_str(&data).unwrap())
+        }
+
+        pub(crate) async fn wait_until_full(
+            rx: &mpsc::Receiver<Result<Event, Infallible>>,
+            cap: usize,
+        ) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while rx.len() < cap {
+                    tokio::task::yield_now().await;
+                }
+                tokio::task::yield_now().await;
+            })
+            .await
+            .expect("channel should fill");
+        }
+    }
+
+    fn setup_trace_fixture(
+        scope_ids: &[&str],
+    ) -> (
+        Arc<HookBackend>,
+        Arc<ToggleAcl>,
+        Arc<TraceHub>,
+        AuthContext,
+    ) {
+        let be = Arc::new(HookBackend::new(epoch_now_ms()));
+        seed_member(&be.inner, "human:alice", "admin", "active");
+        let acl = Arc::new(ToggleAcl::new());
+        let hub = Arc::new(TraceHub::new(&TraceConfig::default()));
+        let mut seeds = Vec::with_capacity(scope_ids.len());
+        for (i, sid) in scope_ids.iter().enumerate() {
+            put_node(&be.inner, sid, &["doc"]);
+            seeds.push(TraceRecordSeed {
+                agent_id: "agent:bot".into(),
+                session_id: None,
+                turn: 1,
+                step: i as u32,
+                kind: "step".into(),
+                payload: json!({ "n": sid }),
+                scope_node_id: Some((*sid).to_string()),
+                owner_only: false,
+                owner_principal: "human:alice".into(),
+                ttl_ms: None,
+                approx_bytes: 64,
+            });
+        }
+        if !seeds.is_empty() {
+            hub.append(seeds, epoch_now_ms()).unwrap();
+        }
+        let server_auth = StoreServerAuth::default()
+            .with_multi_user(true)
+            .with_read_authorizer(acl.clone());
+        let session = StoreSessionAuth::for_principal(server_auth, "human:alice").unwrap();
+        let auth = AuthContext {
+            identity: peer_id("human:alice", AuthScope::Peer),
+            session,
+            scoped_store: None,
+        };
+        (be, acl, hub, auth)
+    }
+
+    fn all_query(limit: usize) -> TraceSliceQuery<'static> {
+        TraceSliceQuery {
+            agent_id: None,
+            session_id: None,
+            kinds: None,
+            scope_node_id: None,
+            limit,
+        }
+    }
+
+    fn spawn_drain(
+        hub: Arc<TraceHub>,
+        backend: Arc<dyn StoreBackend>,
+        auth: AuthContext,
+        mut acl_rx: watch::Receiver<u64>,
+        tx: mpsc::Sender<Result<Event, Infallible>>,
+        limit: usize,
+    ) -> tokio::task::JoinHandle<(bool, u64)> {
+        tokio::spawn(async move {
+            let mut cursor = 0u64;
+            let ctx = TraceDrainCtx {
+                hub: &hub,
+                backend: &backend,
+                server_mu: true,
+                auth: &auth,
+                query: all_query(limit),
+            };
+            let ok = drain_traces_once(&ctx, &mut cursor, &mut acl_rx, &tx).await;
+            (ok, cursor)
+        })
+    }
+
+    #[tokio::test]
+    async fn ec3_traces_refilters_mid_batch_and_during_filter_without_duplicates() {
+        // (a) Bump while rec2 is backpressured on capacity-1 channel (admin -> member):
+        // rec1 delivered once, rec2 hidden and never enqueued, rec3 delivered, cursor == 3.
+        let (be, acl, hub, auth) = setup_trace_fixture(&["n:1", "n:2", "n:3"]);
+        let (acl_tx, acl_rx) = watch::channel(1u64);
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_drain(hub, be.clone(), auth, acl_rx, tx, 16);
+        wait_until_full(&rx, 1).await;
+        seed_member(&be.inner, "human:alice", "member", "active");
+        acl.set_hidden(&["n:2"]);
+        acl_tx.send(2).unwrap();
+        let (n1, id1, _) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n1.as_str(), id1), ("trace", Some(1)));
+        let (n2, id2, _) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n2.as_str(), id2), ("trace", Some(3)));
+        let (ok, cursor) = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ok && rx.recv().await.is_none());
+        assert_eq!(cursor, 3);
+
+        // (b) Bump during filter_visible_traces (after n:2 was already checked visible):
+        // re-slices from 0, hides rec2, delivers rec1 and rec3 only.
+        let (be, acl, hub, auth) = setup_trace_fixture(&["n:1", "n:2", "n:3"]);
+        let (gate, entered, release) = make_gate();
+        *acl.gate.lock().unwrap() = Some(("n:3".into(), gate));
+        let (acl_tx, acl_rx) = watch::channel(1u64);
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = spawn_drain(hub, be.clone(), auth, acl_rx, tx, 16);
+        entered.await.unwrap();
+        acl.set_hidden(&["n:2"]);
+        acl_tx.send(2).unwrap();
+        release.send(()).unwrap();
+        let (ok, cursor) = handle.await.unwrap();
+        assert!(ok);
+        assert_eq!(cursor, 3);
+        let mut ids = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let (name, id, _) = decode_event(ev.unwrap()).await;
+            assert_eq!(name, "trace");
+            ids.push(id.unwrap());
+        }
+        assert_eq!(ids, vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn ec3_traces_empty_batch_bump_does_not_skip_or_keep_revoked() {
+        // (a) Active member: filter returns Ok(vec![]), acl_epoch bumps revealing n:1 -> re-sliced.
+        let (be, acl, hub, auth) = setup_trace_fixture(&["n:1"]);
+        acl.set_hidden(&["n:1"]);
+        let (gate, entered, release) = make_gate();
+        *acl.gate.lock().unwrap() = Some(("n:1".into(), gate));
+        let (acl_tx, acl_rx) = watch::channel(1u64);
+        let (tx, mut rx) = mpsc::channel(4);
+        let handle = spawn_drain(hub, be.clone(), auth, acl_rx, tx, 16);
+        entered.await.unwrap();
+        acl.set_hidden(&[]);
+        acl_tx.send(2).unwrap();
+        release.send(()).unwrap();
+        let (ok, cursor) = handle.await.unwrap();
+        assert!(ok);
+        assert_eq!(cursor, 1);
+        let (name, id, _) = decode_event(rx.recv().await.expect("newly visible rec1").unwrap()).await;
+        assert_eq!((name.as_str(), id), ("trace", Some(1)));
+        assert!(rx.recv().await.is_none());
+
+        // (b) Revoked member: filter returns Ok(vec![]), acl_epoch bumps -> closes, cursor stays 0.
+        let (be, acl, hub, auth) = setup_trace_fixture(&["n:1"]);
+        acl.set_hidden(&["n:1"]);
+        let (gate, entered, release) = make_gate();
+        *acl.gate.lock().unwrap() = Some(("n:1".into(), gate));
+        let (acl_tx, acl_rx) = watch::channel(1u64);
+        let (tx, mut rx) = mpsc::channel(4);
+        let handle = spawn_drain(hub, be.clone(), auth, acl_rx, tx, 16);
+        entered.await.unwrap();
+        seed_member(&be.inner, "human:alice", "member", "revoked");
+        acl_tx.send(2).unwrap();
+        release.send(()).unwrap();
+        let (ok, cursor) = handle.await.unwrap();
+        assert!(!ok);
+        assert_eq!(cursor, 0);
+        assert!(rx.recv().await.is_none());
+
+        // (c) Pre-slice pending acl_epoch bump with empty ring closes revoked member immediately.
+        let (be, _acl, hub, auth) = setup_trace_fixture(&[]);
+        seed_member(&be.inner, "human:alice", "member", "revoked");
+        let (acl_tx, acl_rx) = watch::channel(1u64);
+        acl_tx.send(2).unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (ok, cursor) = spawn_drain(hub, be, auth, acl_rx, tx, 16).await.unwrap();
+        assert!(!ok);
+        assert_eq!(cursor, 0);
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ec3_traces_closes_on_full_tx_and_second_bump_during_liveness() {
+        for case in ["dropped_tx", "expired", "revoked", "downgraded", "backend_err"] {
+            let (be, _acl, hub, mut auth) = setup_trace_fixture(&["n:1", "n:2"]);
+            if case == "expired" {
+                auth.identity.expires_at_ms = Some(0);
+            }
+            let (acl_tx, acl_rx) = watch::channel(1u64);
+            let (tx, mut rx) = mpsc::channel(1);
+            let handle = spawn_drain(hub, be.clone(), auth, acl_rx, tx, 16);
+            wait_until_full(&rx, 1).await;
+            match case {
+                "dropped_tx" => drop(acl_tx),
+                "expired" => {
+                    acl_tx.send(2).unwrap();
+                }
+                "revoked" => {
+                    seed_member(&be.inner, "human:alice", "member", "revoked");
+                    acl_tx.send(2).unwrap();
+                }
+                "downgraded" => {
+                    seed_member(&be.inner, "human:alice", "guest", "active");
+                    acl_tx.send(2).unwrap();
+                }
+                "backend_err" => {
+                    be.fail_member_reads.store(true, Ordering::Release);
+                    acl_tx.send(2).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let (ok, cursor) = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: hung waiting on full tx"))
+                .unwrap();
+            assert!(!ok, "{case}: expected close");
+            assert_eq!(cursor, 1, "{case}: cursor must stay at rec1");
+            assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(1));
+            assert!(rx.recv().await.is_none(), "{case}: rec2 must not be enqueued");
+        }
+
+        // Second acl_epoch bump while is_store_member_active_async is in flight
+        // (after the first TableGet already read "active") re-checks and closes
+        // immediately while tx is still full.
+        let (be, _acl, hub, auth) = setup_trace_fixture(&["n:1", "n:2"]);
+        let (acl_tx, acl_rx) = watch::channel(1u64);
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_drain(hub, be.clone(), auth, acl_rx, tx, 16);
+        wait_until_full(&rx, 1).await;
+        let (gate, entered, release) = make_gate();
+        *be.post_member_get_gate.lock().unwrap() = Some(gate);
+        acl_tx.send(2).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("first acl bump must trigger liveness check while tx is full")
+            .unwrap();
+        seed_member(&be.inner, "human:alice", "member", "revoked");
+        acl_tx.send(3).unwrap();
+        release.send(()).unwrap();
+        let (ok, cursor) = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("second acl bump must re-check and close without draining rec1")
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(cursor, 1);
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(1));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ec4_traces_fast_path_trailing_invisible_and_closed_tx() {
+        let (be, acl, hub, auth) = setup_trace_fixture(&["n:1", "n:2", "n:3"]);
+        acl.set_hidden(&["n:3"]);
+        be.member_reads.store(0, Ordering::Release);
+        let (acl_tx, acl_rx) = watch::channel(1u64);
+        let (tx, mut rx) = mpsc::channel(4);
+        let (ok, cursor) = spawn_drain(hub.clone(), be.clone(), auth.clone(), acl_rx, tx, 16)
+            .await
+            .unwrap();
+        assert!(ok);
+        assert_eq!(cursor, 3);
+        assert_eq!(be.member_reads.load(Ordering::Acquire), 0);
+        assert_eq!(acl_tx.receiver_count(), 0);
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(1));
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(2));
+        assert!(rx.recv().await.is_none());
+
+        // Closed receiver exits cleanly with cursor unchanged.
+        let acl_rx2 = acl_tx.subscribe();
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        let (ok, cursor) = spawn_drain(hub, be, auth, acl_rx2, tx, 16).await.unwrap();
+        assert!(!ok);
+        assert_eq!(cursor, 0);
+
+        // Multi-page drain (limit = 2) with unchanged epoch delivers all frames in order.
+        let (be, _acl, hub, auth) = setup_trace_fixture(&["n:1", "n:2", "n:3"]);
+        be.member_reads.store(0, Ordering::Release);
+        let (acl_tx, acl_rx) = watch::channel(1u64);
+        let (tx, mut rx) = mpsc::channel(4);
+        let (ok, cursor) = spawn_drain(hub, be.clone(), auth, acl_rx, tx, 2).await.unwrap();
+        assert!(ok && cursor == 3);
+        assert_eq!(be.member_reads.load(Ordering::Acquire), 0);
+        drop(acl_tx);
+        let mut ids = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            ids.push(decode_event(ev.unwrap()).await.1.unwrap());
+        }
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
 }

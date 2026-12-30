@@ -278,6 +278,8 @@ pub(crate) struct SseHub {
     acl_floor_seq: AtomicU64,
     seen_acl_event_seqs: Mutex<BTreeSet<u64>>,
     tailer_started: AtomicBool,
+    #[cfg(test)]
+    acl_subscribe_count: AtomicU64,
     capacity: usize,
     max_gap: u64,
 }
@@ -325,6 +327,8 @@ impl SseHub {
             scope_epoch_tx,
             acl_epoch_tx,
             acl_epoch: AtomicU64::new(initial_acl_epoch),
+            #[cfg(test)]
+            acl_subscribe_count: AtomicU64::new(0),
             acl_floor_seq: AtomicU64::new(acl_floor_seq),
             seen_acl_event_seqs: Mutex::new(seen),
             tailer_started: AtomicBool::new(false),
@@ -463,6 +467,8 @@ impl SseHub {
     }
 
     pub(crate) fn subscribe_acl_epoch(&self) -> watch::Receiver<u64> {
+        #[cfg(test)]
+        self.acl_subscribe_count.fetch_add(1, Ordering::AcqRel);
         self.acl_epoch_tx.subscribe()
     }
 
@@ -1073,17 +1079,21 @@ fn parse_sse_params(
     })
 }
 
+fn build_sse_frame(id: Option<u64>, name: &str, payload: &impl Serialize) -> Option<Event> {
+    let mut ev = Event::default().event(name);
+    if let Some(seq) = id {
+        ev = ev.id(seq.to_string());
+    }
+    ev.json_data(payload).ok()
+}
+
 async fn send_sse(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     id: Option<u64>,
     name: &str,
     payload: &impl Serialize,
 ) -> bool {
-    let mut ev = Event::default().event(name);
-    if let Some(seq) = id {
-        ev = ev.id(seq.to_string());
-    }
-    let Ok(frame) = ev.json_data(payload) else {
+    let Some(frame) = build_sse_frame(id, name, payload) else {
         return false;
     };
     tx.send(Ok(frame)).await.is_ok()
@@ -1158,6 +1168,150 @@ fn scope_expiry_sleep_dur(scoped: Option<&Store>) -> Option<Duration> {
         Some(Duration::from_millis(
             rem_ms.min(MAX_SCOPE_EXPIRY_SLEEP_MS) as u64,
         ))
+    }
+}
+
+enum FencedSend {
+    Sent,
+    AclChanged,
+    Closed,
+}
+
+enum ScopeFence {
+    Ok,
+    Recheck,
+    Closed,
+}
+
+/// Synchronously inspects `scoped_store` expiry and `scope_epoch_rx` without
+/// awaiting; consumes a pending `scope_epoch_rx` tick when returning `Recheck`.
+fn poll_scope_fence(
+    scoped: Option<&Store>,
+    scope_epoch_rx: Option<&mut watch::Receiver<u64>>,
+) -> ScopeFence {
+    let Some(scoped) = scoped else {
+        return ScopeFence::Ok;
+    };
+    if scoped
+        .scope_token()
+        .is_some_and(|t| t.is_expired(scoped.backend().now_ms()))
+    {
+        return ScopeFence::Closed;
+    }
+    match scope_epoch_rx.map(|rx| (rx.has_changed(), rx)) {
+        None | Some((Ok(false), _)) => ScopeFence::Ok,
+        Some((Err(_), _)) => ScopeFence::Closed,
+        Some((Ok(true), rx)) => {
+            let _ = *rx.borrow_and_update();
+            ScopeFence::Recheck
+        }
+    }
+}
+
+/// Enqueues one pre-filtered `store_event` frame only while `acl_epoch` still
+/// matches `sub.acl_epoch` and any bound `scoped_store` remains live.
+///
+/// The uncontended `try_reserve()` path avoids subscribing to `acl_epoch_tx`
+/// or issuing Store reads. On backpressure, `acl_epoch_rx` is subscribed lazily
+/// and `tx.reserve()` races against ACL epoch changes, scope epoch changes, and
+/// scope token expiry; any acquired permit is dropped before awaiting an async
+/// scope liveness check, and all fences are re-checked synchronously before
+/// `permit.send`.
+async fn send_fenced_store_event(
+    hub: &SseHub,
+    sub: &mut SubscriberCursor,
+    acl_epoch_rx: &mut Option<watch::Receiver<u64>>,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    frame: Event,
+) -> FencedSend {
+    loop {
+        if hub.acl_epoch() != sub.acl_epoch {
+            return FencedSend::AclChanged;
+        }
+        match poll_scope_fence(sub.scoped_store.as_ref(), sub.scope_epoch_rx.as_mut()) {
+            ScopeFence::Ok => {}
+            ScopeFence::Closed => return FencedSend::Closed,
+            ScopeFence::Recheck => {
+                if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                    return FencedSend::Closed;
+                }
+                continue;
+            }
+        }
+        let permit = match tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Closed(())) => return FencedSend::Closed,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                let acl_rx = acl_epoch_rx.get_or_insert_with(|| hub.subscribe_acl_epoch());
+                if hub.acl_epoch() != sub.acl_epoch {
+                    return FencedSend::AclChanged;
+                }
+                let expiry_sleep = scope_expiry_sleep_dur(sub.scoped_store.as_ref());
+                if expiry_sleep == Some(Duration::ZERO) {
+                    return FencedSend::Closed;
+                }
+                let has_scoped = sub.scoped_store.is_some();
+                tokio::select! {
+                    biased;
+                    acl_res = acl_rx.changed() => {
+                        if acl_res.is_err() {
+                            return FencedSend::Closed;
+                        }
+                        if hub.acl_epoch() != sub.acl_epoch {
+                            return FencedSend::AclChanged;
+                        }
+                        continue;
+                    }
+                    () = async {
+                        match expiry_sleep {
+                            Some(dur) => tokio::time::sleep(dur).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                            return FencedSend::Closed;
+                        }
+                        continue;
+                    }
+                    epoch_res = async {
+                        match sub.scope_epoch_rx.as_mut() {
+                            Some(rx) if has_scoped => rx.changed().await,
+                            _ => std::future::pending().await,
+                        }
+                    } => {
+                        if epoch_res.is_err()
+                            || !is_scoped_store_live_async(sub.scoped_store.as_ref()).await
+                        {
+                            return FencedSend::Closed;
+                        }
+                        continue;
+                    }
+                    res = tx.reserve() => match res {
+                        Ok(permit) => permit,
+                        Err(_) => return FencedSend::Closed,
+                    },
+                }
+            }
+        };
+        if acl_epoch_rx.as_ref().is_some_and(|rx| rx.has_changed().is_err()) {
+            return FencedSend::Closed;
+        }
+        if hub.acl_epoch() != sub.acl_epoch {
+            return FencedSend::AclChanged;
+        }
+        match poll_scope_fence(sub.scoped_store.as_ref(), sub.scope_epoch_rx.as_mut()) {
+            ScopeFence::Ok => {}
+            ScopeFence::Closed => return FencedSend::Closed,
+            ScopeFence::Recheck => {
+                drop(permit);
+                if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                    return FencedSend::Closed;
+                }
+                continue;
+            }
+        }
+        permit.send(Ok(frame));
+        return FencedSend::Sent;
     }
 }
 
@@ -1411,47 +1565,36 @@ async fn drain_subscriber_once(
                 .await;
             }
             FilteredBatch::Events(visible) => {
-                let mut checked_acl = sub.acl_epoch;
+                if state.sse_hub.acl_epoch() != sub.acl_epoch {
+                    continue;
+                }
+                let mut acl_epoch_rx: Option<watch::Receiver<u64>> = None;
+                let mut acl_changed = false;
                 for ev in &visible {
-                    loop {
-                        let observed_acl = state.sse_hub.acl_epoch();
-                        if observed_acl == checked_acl {
+                    let Some(frame) = build_sse_frame(Some(ev.seq), "store_event", ev) else {
+                        return false;
+                    };
+                    match send_fenced_store_event(
+                        &state.sse_hub,
+                        sub,
+                        &mut acl_epoch_rx,
+                        tx,
+                        frame,
+                    )
+                    .await
+                    {
+                        FencedSend::Sent => {
+                            sub.cursor = sub.cursor.max(ev.seq);
+                        }
+                        FencedSend::AclChanged => {
+                            acl_changed = true;
                             break;
                         }
-                        if sub.identity.is_expired_at(state.store.backend().now_ms())
-                            || !is_store_member_active_async(
-                                state.store.backend(),
-                                state.server_auth.is_multi_user(),
-                                &sub.identity,
-                                sub.scoped_store.is_some(),
-                            )
-                            .await
-                        {
-                            return false;
-                        }
-                        checked_acl = observed_acl;
+                        FencedSend::Closed => return false,
                     }
-                    if let Some(ref scoped) = sub.scoped_store {
-                        let expired = scoped
-                            .scope_token()
-                            .is_some_and(|t| t.is_expired(scoped.backend().now_ms()));
-                        if expired {
-                            return false;
-                        }
-                        let epoch_changed = sub.scope_epoch_rx.as_mut().is_some_and(|rx| {
-                            let changed = rx.has_changed().unwrap_or(true);
-                            if changed {
-                                let _ = *rx.borrow_and_update();
-                            }
-                            changed
-                        });
-                        if epoch_changed && !is_scoped_store_live_async(Some(scoped)).await {
-                            return false;
-                        }
-                    }
-                    if !send_sse(tx, Some(ev.seq), "store_event", ev).await {
-                        return false;
-                    }
+                }
+                if acl_changed || state.sse_hub.acl_epoch() != sub.acl_epoch {
+                    continue;
                 }
                 sub.cursor = covered_through;
                 if sub.cursor >= meta.head_seq && state.sse_hub.acl_epoch() == sub.acl_epoch {
@@ -1891,5 +2034,441 @@ mod tests {
         assert!(rx.has_changed().unwrap());
         assert_eq!(hub.acl_epoch(), expected + 1);
         assert_eq!(*rx.borrow_and_update(), expected + 1);
+    }
+
+    use crate::traces::tests::fence_support;
+
+    async fn setup_sse_fixture(
+        now_ms: i64,
+        role: &str,
+        scope: crate::auth::AuthScope,
+        ids: &[&str],
+        tags: &[&str],
+    ) -> (
+        Arc<fence_support::HookBackend>,
+        Arc<fence_support::ToggleAcl>,
+        AppState,
+        SessionReadPolicy,
+        SubscriberCursor,
+        Vec<u64>,
+    ) {
+        use fence_support::*;
+        let be = Arc::new(HookBackend::new(now_ms));
+        seed_member(&be.inner, "human:alice", role, "active");
+        let acl = Arc::new(ToggleAcl::new());
+        let state = make_state(be.clone(), acl.clone());
+        let base = state
+            .sse_hub
+            .catchup(&state.store, state.server_auth.read_authorizer())
+            .await
+            .unwrap();
+        let seqs: Vec<u64> = ids.iter().map(|id| put_node(&be.inner, id, tags)).collect();
+        state
+            .sse_hub
+            .catchup(&state.store, state.server_auth.read_authorizer())
+            .await
+            .unwrap();
+        let session =
+            impromptu_store::StoreSessionAuth::for_principal(state.server_auth.clone(), "human:alice")
+                .unwrap();
+        let sub = SubscriberCursor {
+            cursor: base.head_seq,
+            expected_uid: base.store_uid,
+            expected_schema: base.schema_version,
+            acl_epoch: state.sse_hub.acl_epoch(),
+            cache: HashMap::from([("stale:key".into(), true)]),
+            identity: peer_id("human:alice", scope),
+            scoped_store: None,
+            scope_epoch_rx: None,
+        };
+        (be, acl, state, session.read_policy(), sub, seqs)
+    }
+
+    fn spawn_sse_drain(
+        state: &AppState,
+        pol: SessionReadPolicy,
+        mut sub: SubscriberCursor,
+        tx: mpsc::Sender<Result<Event, Infallible>>,
+    ) -> tokio::task::JoinHandle<(bool, SubscriberCursor)> {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let ok = drain_subscriber_once(&st, &pol, &[], &[], None, &mut sub, &tx).await;
+            (ok, sub)
+        })
+    }
+
+    #[tokio::test]
+    async fn ec1_sse_fences_mid_batch_and_filter_acl_bumps_for_active_member() {
+        use crate::auth::AuthScope;
+        use fence_support::*;
+        // (a) Mid-batch bump while ev2 is backpressured on capacity-1 channel (admin -> member).
+        let (be, acl, state, pol, sub, seqs) =
+            setup_sse_fixture(1_000, "admin", AuthScope::Peer, &["n:1", "n:2", "n:3"], &["doc"])
+                .await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_sse_drain(&state, pol, sub, tx);
+        wait_until_full(&rx, 1).await;
+        assert_eq!(state.sse_hub.acl_subscribe_count.load(Ordering::Acquire), 1);
+        seed_member(&be.inner, "human:alice", "member", "active");
+        acl.set_hidden(&["n:2", "n:3"]);
+        let new_epoch = state.sse_hub.bump_acl_epoch();
+        let (n1, id1, _) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n1.as_str(), id1), ("store_event", Some(seqs[0])));
+        let (n2, id2, d2) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n2.as_str(), id2), ("resync", Some(seqs[2])));
+        assert_eq!(d2["reason"], "acl_changed");
+        assert_eq!(d2["requested_since"], seqs[0]);
+        let (ok, sub) = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ok && sub.cache.is_empty() && rx.recv().await.is_none());
+        assert_eq!((sub.cursor, sub.acl_epoch), (seqs[2], new_epoch));
+
+        // (b) Bump during filter_watch_batch (before ev1): 0 store_event frames, pre-batch cursor.
+        for hide_all in [false, true] {
+            let (_be, acl, state, pol, sub, seqs) =
+                setup_sse_fixture(1_000, "member", AuthScope::Peer, &["n:1", "n:2"], &["doc"])
+                    .await;
+            let pre = sub.cursor;
+            if hide_all {
+                acl.set_hidden(&["n:1", "n:2"]);
+            }
+            let (gate, entered, release) = make_gate();
+            *acl.gate.lock().unwrap() = Some(("n:1".into(), gate));
+            let (tx, mut rx) = mpsc::channel(4);
+            let handle = spawn_sse_drain(&state, pol, sub, tx);
+            entered.await.unwrap();
+            let ep = state.sse_hub.bump_acl_epoch();
+            release.send(()).unwrap();
+            let (ok, sub) = handle.await.unwrap();
+            let (name, id, data) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+            assert_eq!((name.as_str(), id), ("resync", Some(seqs[1])), "hide_all={hide_all}");
+            assert_eq!((data["reason"].as_str(), data["requested_since"].as_u64()), (Some("acl_changed"), Some(pre)));
+            assert!(ok && sub.cache.is_empty() && rx.recv().await.is_none());
+            assert_eq!((sub.cursor, sub.acl_epoch), (seqs[1], ep));
+        }
+
+        // (c) Single-event batch: bump after ev1 is delivered emits resync on the next drain.
+        let (_be, _acl, state, pol, mut sub, seqs) =
+            setup_sse_fixture(1_000, "member", AuthScope::Peer, &["n:1"], &["doc"]).await;
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(drain_subscriber_once(&state, &pol, &[], &[], None, &mut sub, &tx).await);
+        let (n1, id1, _) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n1.as_str(), id1), ("store_event", Some(seqs[0])));
+        let ep = state.sse_hub.bump_acl_epoch();
+        assert!(drain_subscriber_once(&state, &pol, &[], &[], None, &mut sub, &tx).await);
+        let (n2, id2, d2) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n2.as_str(), id2), ("resync", Some(seqs[0])));
+        assert_eq!((d2["reason"].as_str(), d2["requested_since"].as_u64()), (Some("acl_changed"), Some(seqs[0])));
+        assert_eq!((sub.cursor, sub.acl_epoch), (seqs[0], ep));
+
+        // (d) Single-event batch backpressured on full tx: bump while ev1 waits skips ev1 and
+        // emits resync(AclChanged) with pre-batch requested_since.
+        let (_be, _acl, state, pol, sub, seqs) =
+            setup_sse_fixture(1_000, "member", AuthScope::Peer, &["n:1"], &["doc"]).await;
+        let pre = sub.cursor;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Ok(build_sse_frame(None, "hello", &json!({})).unwrap()))
+            .unwrap();
+        let handle = spawn_sse_drain(&state, pol, sub, tx);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.sse_hub.acl_subscribe_count.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("ev1 should block on full tx and subscribe to acl_epoch");
+        let ep = state.sse_hub.bump_acl_epoch();
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.0, "hello");
+        let (nr, idr, dr) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((nr.as_str(), idr), ("resync", Some(seqs[0])));
+        assert_eq!((dr["reason"].as_str(), dr["requested_since"].as_u64()), (Some("acl_changed"), Some(pre)));
+        let (ok, sub) = handle.await.unwrap();
+        assert!(ok && sub.cache.is_empty() && rx.recv().await.is_none());
+        assert_eq!((sub.cursor, sub.acl_epoch), (seqs[0], ep));
+    }
+
+    #[tokio::test]
+    async fn ec2_sse_wakes_and_closes_inactive_subscriber_while_backpressured() {
+        use crate::auth::AuthScope;
+        use fence_support::*;
+        for case in ["suspended", "revoked", "expired", "downgraded"] {
+            let (be, _acl, state, pol, mut sub, seqs) =
+                setup_sse_fixture(1_000, "member", AuthScope::Peer, &["n:1", "n:2"], &["doc"])
+                    .await;
+            sub.identity.expires_at_ms = Some(2_000);
+            let (tx, mut rx) = mpsc::channel(1);
+            let handle = spawn_sse_drain(&state, pol, sub, tx);
+            wait_until_full(&rx, 1).await;
+            match case {
+                "suspended" => seed_member(&be.inner, "human:alice", "member", "suspended"),
+                "revoked" => seed_member(&be.inner, "human:alice", "member", "revoked"),
+                "expired" => be.now_override.store(2_000, Ordering::Release),
+                "downgraded" => seed_member(&be.inner, "human:alice", "guest", "active"),
+                _ => unreachable!(),
+            }
+            state.sse_hub.bump_acl_epoch();
+            // Must return false WITHOUT draining ev1 from rx.
+            let (ok, sub) = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: hung waiting on full tx"))
+                .unwrap();
+            assert!(!ok && sub.cursor == seqs[0], "{case}: expected false at ev1");
+            let (n1, id1, _) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+            assert_eq!((n1.as_str(), id1), ("store_event", Some(seqs[0])));
+            assert!(rx.recv().await.is_none(), "{case}: neither ev2 nor resync allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn ec2_sse_scoped_store_races_and_ec4_fast_path() {
+        use crate::auth::AuthScope;
+        use fence_support::*;
+        use impromptu_store::Caller;
+        let mk_scoped = |expires_at_ms: i64| async move {
+            let (be, acl, state, pol, mut sub, _) =
+                setup_sse_fixture(1_000, "owner", AuthScope::Owner, &[], &[]).await;
+            let caller = Caller::new("human:alice");
+            state.store.create_scope(&caller, "proj-a", "human:alice").unwrap();
+            let base = state.sse_hub.catchup(&state.store, state.server_auth.read_authorizer()).await.unwrap();
+            let s1 = put_node(&be.inner, "n:1", &["doc", "scope_id:proj-a"]);
+            let s2 = put_node(&be.inner, "n:2", &["doc", "scope_id:proj-a"]);
+            state.sse_hub.catchup(&state.store, state.server_auth.read_authorizer()).await.unwrap();
+            let secret: &[u8; 32] = &state.scope_token_secret;
+            let tok = state
+                .store
+                .mint_scope_token(secret, "human:alice", BTreeSet::from(["proj-a".into()]), BTreeSet::new(), expires_at_ms)
+                .unwrap();
+            let scoped = state.store.clone().with_scope_token(secret, &tok).unwrap();
+            let mut srx = state.sse_hub.subscribe_scope_epoch();
+            let _ = *srx.borrow_and_update();
+            sub.cursor = base.head_seq;
+            sub.scoped_store = Some(scoped);
+            sub.scope_epoch_rx = Some(srx);
+            (be, acl, state, pol, sub, [s1, s2])
+        };
+
+        // (a) acl_epoch bumps during is_scoped_store_live_async; permit is NOT held during await.
+        let (be, _acl, state, pol, sub, seqs) = mk_scoped(10_000).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let tx_probe = tx.clone();
+        let handle = spawn_sse_drain(&state, pol, sub, tx);
+        wait_until_full(&rx, 1).await;
+        let (gate, entered, release) = make_gate();
+        *be.node_gate.lock().unwrap() = Some(("policy:scope:proj-a".into(), gate));
+        state.sse_hub.notify_scope_epoch_change();
+        let (n1, id1, _) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n1.as_str(), id1), ("store_event", Some(seqs[0])));
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("scope epoch check must run before ev2")
+            .unwrap();
+        // Permit must be dropped before awaiting is_scoped_store_live_async.
+        assert_eq!(tx_probe.capacity(), 1);
+        drop(tx_probe);
+        state.sse_hub.bump_acl_epoch();
+        release.send(()).unwrap();
+        assert!(handle.await.unwrap().0);
+        let (n2, id2, d2) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n2.as_str(), id2), ("resync", Some(seqs[1])));
+        assert_eq!(d2["requested_since"], seqs[0]);
+        assert!(rx.recv().await.is_none());
+
+        // (a2) Post-permit scope_epoch_rx change drops permit before awaiting liveness.
+        let (be, _acl, state, _pol, mut sub, _seqs) = mk_scoped(10_000).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let tx_probe = tx.clone();
+        let (gate, entered, release) = make_gate();
+        *be.node_gate.lock().unwrap() = Some(("policy:scope:proj-a".into(), gate));
+        let hub_cb = Arc::clone(&state.sse_hub);
+        let calls = AtomicU64::new(0);
+        *be.on_now_ms.lock().unwrap() = Some(Box::new(move || {
+            // 1st call: pre-reserve poll_scope_fence; 2nd call: post-permit poll_scope_fence.
+            if calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                hub_cb.notify_scope_epoch_change();
+            }
+        }));
+        let hub = Arc::clone(&state.sse_hub);
+        let handle = tokio::spawn(async move {
+            let mut slot = None;
+            let frame = build_sse_frame(Some(9), "store_event", &json!({})).unwrap();
+            matches!(
+                send_fenced_store_event(&hub, &mut sub, &mut slot, &tx, frame).await,
+                FencedSend::Sent
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered).await.unwrap().unwrap();
+        assert_eq!(tx_probe.capacity(), 1);
+        drop(tx_probe);
+        release.send(()).unwrap();
+        assert!(handle.await.unwrap());
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(9));
+        assert!(rx.recv().await.is_none());
+
+        // (a3) Post-subscribe re-check catches an acl_epoch bump between pre-check and subscribe.
+        let (be, _acl, state, _pol, mut sub, _seqs) = mk_scoped(10_000).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Ok(build_sse_frame(Some(1), "store_event", &json!({})).unwrap()))
+            .unwrap();
+        let hub_cb = Arc::clone(&state.sse_hub);
+        let bumped = AtomicBool::new(false);
+        *be.on_now_ms.lock().unwrap() = Some(Box::new(move || {
+            if !bumped.swap(true, Ordering::AcqRel) {
+                hub_cb.bump_acl_epoch();
+            }
+        }));
+        let mut slot = None;
+        let frame = build_sse_frame(Some(2), "store_event", &json!({})).unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_fenced_store_event(&state.sse_hub, &mut sub, &mut slot, &tx, frame),
+        )
+        .await
+        .expect("must not hang waiting on acl_rx.changed() after pre-subscribe bump");
+        assert!(matches!(res, FencedSend::AclChanged));
+        assert_eq!(state.sse_hub.acl_subscribe_count.load(Ordering::Acquire), 1);
+        drop(tx);
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(1));
+        assert!(rx.recv().await.is_none());
+
+        // (a4) Single-event batch where acl_epoch bumps right as ev1 finishes sending
+        // still loops and emits resync(AclChanged) with requested_since == ev1.seq.
+        let (be, _acl, state, pol, mut sub, seqs) = mk_scoped(10_000).await;
+        sub.cursor = seqs[0];
+        let hub_cb = Arc::clone(&state.sse_hub);
+        let fired = AtomicBool::new(false);
+        let (tx, mut rx) = mpsc::channel(1);
+        let tx_obs = tx.clone();
+        *be.on_now_ms.lock().unwrap() = Some(Box::new(move || {
+            // Fires only inside the post-permit poll_scope_fence (permit held, capacity == 0),
+            // after the pre-send acl_epoch check, so ev is sent and the post-loop check runs.
+            if tx_obs.capacity() == 0 && !fired.swap(true, Ordering::AcqRel) {
+                hub_cb.bump_acl_epoch();
+            }
+        }));
+        let handle = spawn_sse_drain(&state, pol, sub, tx);
+        let (n1, id1, _) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n1.as_str(), id1), ("store_event", Some(seqs[1])));
+        let (n2, id2, d2) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((n2.as_str(), id2), ("resync", Some(seqs[1])));
+        assert_eq!((d2["reason"].as_str(), d2["requested_since"].as_u64()), (Some("acl_changed"), Some(seqs[1])));
+        let (ok, sub) = tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap();
+        assert!(ok && sub.cache.is_empty());
+        assert_eq!((sub.cursor, sub.acl_epoch), (seqs[1], state.sse_hub.acl_epoch()));
+        *be.on_now_ms.lock().unwrap() = None;
+        assert!(rx.recv().await.is_none());
+
+        // (b) scope_epoch_rx revoked while ev2 waits on full tx -> closes without draining ev1.
+        let (_be, _acl, state, pol, sub, seqs) = mk_scoped(10_000).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_sse_drain(&state, pol, sub, tx);
+        wait_until_full(&rx, 1).await;
+        state.store.bump_scope_epoch(&Caller::new("human:alice"), "proj-a").unwrap();
+        state.sse_hub.notify_scope_epoch_change();
+        let (ok, _) = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("revoked scope must wake full tx")
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(seqs[0]));
+        assert!(rx.recv().await.is_none());
+
+        // (c) scoped_store expires while ev2 waits on tx.reserve() -> ev2 not enqueued on drain.
+        let (be, _acl, state, pol, sub, seqs) = mk_scoped(5_000).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_sse_drain(&state, pol, sub, tx);
+        wait_until_full(&rx, 1).await;
+        be.now_override.store(5_000, Ordering::Release);
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(seqs[0]));
+        assert!(!handle.await.unwrap().0);
+        assert!(rx.recv().await.is_none());
+
+        // (c2) dropped scope_epoch_rx sender while ev2 waits on full tx -> closes without draining.
+        let (_be, _acl, state, pol, mut sub, seqs) = mk_scoped(10_000).await;
+        let (scope_tx, scope_rx) = watch::channel(0u64);
+        sub.scope_epoch_rx = Some(scope_rx);
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_sse_drain(&state, pol, sub, tx);
+        wait_until_full(&rx, 1).await;
+        drop(scope_tx);
+        let (ok, _) = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("dropped scope_epoch_rx sender must wake full tx")
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(seqs[0]));
+        assert!(rx.recv().await.is_none());
+
+        // (c3) dropped acl_epoch_rx sender while waiting on full tx -> closes without enqueueing.
+        let (_be, _acl, state, _pol, mut sub, _seqs) =
+            setup_sse_fixture(1_000, "member", AuthScope::Peer, &[], &[]).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Ok(build_sse_frame(Some(1), "store_event", &json!({})).unwrap()))
+            .unwrap();
+        let (acl_tx, acl_rx) = watch::channel(state.sse_hub.acl_epoch());
+        let hub = Arc::clone(&state.sse_hub);
+        let handle = tokio::spawn(async move {
+            let mut slot = Some(acl_rx);
+            let frame = build_sse_frame(Some(2), "store_event", &json!({})).unwrap();
+            matches!(
+                send_fenced_store_event(&hub, &mut sub, &mut slot, &tx, frame).await,
+                FencedSend::Closed
+            )
+        });
+        tokio::task::yield_now().await;
+        drop(acl_tx);
+        assert!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap());
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(1));
+        assert!(rx.recv().await.is_none());
+
+        // (c4) scope expiry timer wakes full tx without receiver draining ev1.
+        let (be, _acl, state, pol, sub, seqs) = mk_scoped(1_020).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_sse_drain(&state, pol, sub, tx);
+        wait_until_full(&rx, 1).await;
+        be.now_override.store(1_020, Ordering::Release);
+        let (ok, _) = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("scope expiry timer must wake full tx")
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(seqs[0]));
+        assert!(rx.recv().await.is_none());
+
+        // (c5) scope_epoch_rx bump for a still-live scope while ev2 waits delivers ev2 once.
+        let (_be, _acl, state, pol, sub, seqs) = mk_scoped(10_000).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_sse_drain(&state, pol, sub, tx);
+        wait_until_full(&rx, 1).await;
+        state.sse_hub.notify_scope_epoch_change();
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(seqs[0]));
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(seqs[1]));
+        assert!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().0);
+        assert!(rx.recv().await.is_none());
+
+        // (d) EC4: unchanged-epoch fast path (trailing invisible, 0 member reads, 0 watch subs) + closed tx.
+        let (be, acl, state, pol, mut sub, seqs) =
+            setup_sse_fixture(1_000, "member", AuthScope::Peer, &["n:1", "n:2", "n:3"], &["doc"])
+                .await;
+        acl.set_hidden(&["n:3"]);
+        be.member_reads.store(0, Ordering::Release);
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(drain_subscriber_once(&state, &pol, &[], &[], None, &mut sub, &tx).await);
+        assert_eq!(be.member_reads.load(Ordering::Acquire), 0);
+        assert_eq!(state.sse_hub.acl_subscribe_count.load(Ordering::Acquire), 0);
+        assert_eq!(state.sse_hub.acl_epoch_tx.receiver_count(), 0);
+        assert_eq!(sub.cursor, seqs[2]);
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(seqs[0]));
+        assert_eq!(decode_event(rx.recv().await.unwrap().unwrap()).await.1, Some(seqs[1]));
+        assert!(rx.try_recv().is_err());
+
+        let (_be, _acl, state, pol, mut sub, _seqs) =
+            setup_sse_fixture(1_000, "member", AuthScope::Peer, &["n:1"], &["doc"]).await;
+        let pre = sub.cursor;
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        assert!(!drain_subscriber_once(&state, &pol, &[], &[], None, &mut sub, &tx).await);
+        assert_eq!(sub.cursor, pre);
     }
 }
