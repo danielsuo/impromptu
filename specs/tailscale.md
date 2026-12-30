@@ -1,8 +1,8 @@
 ---
 title: Tailscale Private HTTPS Access & Phone Onboarding
-status: review
+status: active
 summary: Private Tailscale HTTPS setup, Rex UX analysis, and phone onboarding.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Tailscale Private HTTPS Access & Phone Onboarding
@@ -14,11 +14,12 @@ through the native iOS and Android companion app — with zero open firewall
 ports, zero public internet exposure by default, zero embedded VPN daemon in
 Impromptu, and **zero lines of code in `core/`**.
 
-Status: **Review** — grounds the design in a primary-source audit of Rex's
-Tailscale and phone-pairing flow (§1), audits Impromptu's shipped baseline and
-current gaps (§2), and defines the security contract, host setup, phone
+Status: **Active** — M1–M2 shipped (`imp up --tailscale`, `imp pair`,
+Workbench Remote Access & Pairing Mode); grounds the design in a primary-source
+audit of Rex's Tailscale and phone-pairing flow (§1), preserves the initial
+baseline audit (§2), and defines the security contract, host setup, phone
 onboarding, edge-case handling, verification plan, and M0–M3 rollout (§3–§8).
-All items marked `[planned]` are proposed and do not ship with this document.
+Remaining items marked `[planned]` are proposed and not yet shipped.
 
 Pair with [`concentric-trust-rings.md`](./concentric-trust-rings.md),
 [`mobile-native.md`](./mobile-native.md), [`offline.md`](./offline.md),
@@ -58,7 +59,7 @@ Pair with [`concentric-trust-rings.md`](./concentric-trust-rings.md),
     optional passwordless Tailscale identity mode (M3) requires a dedicated Unix
     domain socket with peer-UID verification matching `tailscaled`.
 4.  **One QR code for both PWA and native companion:** Once Tailscale HTTPS is
-    verified live, `imp pair` (or `imp setup tailscale --pair` and Workbench
+    verified live, `imp pair` (or `imp up --tailscale --pair` and Workbench
     Settings) renders a QR code for
     `https://<host>.<tailnet>.ts.net/pair#code=<one-time-secret>` plus an
     8-character short code (`K7M4-P9Q2`). The URL fragment never crosses the
@@ -239,11 +240,11 @@ Additional Rex server mechanisms verified from the binary and reference pages:
 
 | Rex Design Choice | Decision | Impromptu Rationale |
 |---|---|---|
-| Local-only default listener; Tailscale strictly opt-in; zero telemetry | **Adopt** | Matches `ui/src/lib.rs` (`127.0.0.1:7700`) and opt-in `imp setup tailscale`. |
+| Local-only default listener; Tailscale strictly opt-in; zero telemetry | **Adopt** | Matches `ui/src/lib.rs` (`127.0.0.1:7700`) and opt-in `imp up --tailscale`. |
 | Extract Tailscale out of core (`rex-net-tailscale`); server stays up if Tailscale fails | **Adopt** | `0 LOC` in `core/`; `imp ui` runs independently of `tailscaled` and never blocks boot on VPN state. |
 | Hard-reject `Tailscale-Funnel-Request` on Serve listeners | **Adopt** | Prevents accidental public exposure even if an operator runs `tailscale funnel` instead of `tailscale serve`. |
 | Distinguish `unix://` from `tailnet-serve://` (verify `tailscaled` peer UID before trusting identity headers) | **Adopt** | Over TCP `127.0.0.1`, `Tailscale-User-*` is advisory only; M3 identity auth requires a dedicated Unix socket + `tailscaled` UID check. |
-| Separate serving on/off from Tailscale sign-out | **Adopt** | `imp setup tailscale --off` removes only Impromptu's Serve mapping, keeping `tailscaled` signed in and `imp ui` running. |
+| Separate serving on/off from Tailscale sign-out | **Adopt** | `imp down --tailscale-off` removes only Impromptu's Serve mapping, keeping `tailscaled` signed in and `imp ui` running. |
 | Block QR code until HTTPS cert is issued (`https.state == "available"`) | **Adopt** | Eliminates first-scan TLS timeouts while Let's Encrypt issues the node's initial `*.ts.net` certificate. |
 | State-by-state diagnostics (`NeedsLogin`, `NeedsMachineAuth`, Tailnet Lock, MagicDNS/HTTPS off, port conflict) with exact URLs/commands | **Adopt** | Turns every host and phone failure mode (§5) into a single copy-pasteable fix. |
 | Never accept secrets in `argv` or log pairing URLs; restrict pairing start to trusted local/owner callers | **Adopt** | Preserves zero-secret-in-`argv`/history/logs and `devices.db` SHA-256-only storage. |
@@ -266,7 +267,7 @@ Additional Rex server mechanisms verified from the binary and reference pages:
 
 -   **`specs/tailscale.md` (this spec):** Private tailnet transport setup via
     `tailscale serve`, fail-closed Funnel and `Tailscale-User-*` header
-    boundary, `imp setup tailscale` CLI and Workbench Remote Access
+    boundary, `imp up --tailscale` CLI and Workbench Remote Access
     status/pairing UX, unified browser/PWA + native phone onboarding over
     Tailscale, and Tailscale-specific failure and roaming recovery.
 -   **[`mobile-native.md`](./mobile-native.md):** Public iOS/Android Capacitor
@@ -277,7 +278,8 @@ Additional Rex server mechanisms verified from the binary and reference pages:
     causal outbox (`client_op_id`), and reconnect replay used identically across
     Wi-Fi, cellular, and Tailscale transitions.
 -   **[`web.md`](./web.md):** Agent **outbound** HTTP and shell egress
-    governance (`plugins/web` `[planned]`, `web_policy`). Strictly orthogonal to
+    governance (`packages/web` `[planned]`, `web_policy`). Strictly orthogonal
+    to
     inbound operator access: enabling Tailscale never loosens agent egress or
     SSRF rules, and private/reserved IP blocking continues to deny agent fetches
     to `127.0.0.1`, Tailscale IPv4 CGNAT (`100.64.0.0/10`, including Quad100
@@ -289,7 +291,7 @@ Additional Rex server mechanisms verified from the binary and reference pages:
 -   **[`concentric-trust-rings.md`](./concentric-trust-rings.md):** Inward-only
     four-ring placement (`Ring 0` `core/` untouched; `Ring 1` `ui/` handles
     vendor-neutral proxy/auth guards; `imp/` composition root owns thin
-    `imp setup tailscale` and `imp pair` CLIs via `UiBackend`; `Ring 2` 3P
+    `imp up --tailscale` and `imp pair` CLIs via `UiBackend`; `Ring 2` 3P
     plugins stay sandboxed in `<imp-frame>` (`/api/frame/{cap}`) with zero token
     or `tailscaled` access; `Ring 3a` `~/.config/impromptu/config.toml` holds
     operator `[ui]` policy, never overridable by `Ring 3b` workspace files).
@@ -299,8 +301,11 @@ Additional Rex server mechanisms verified from the binary and reference pages:
 Checked directly against the repository on `2026-12-22`:
 
 -   **Already shipped:**
-    -   `ui/src/lib.rs` & `ui/src/server.rs`: Defaults to `bind = "127.0.0.1"`,
-        `port = 7700`, `device_auth = false`, `trusted_proxies = []`; serves
+    -   `ui/src/lib.rs`, `ui/src/static_host.rs` &
+        `packages/store_http/src/server.rs`: Defaults to `bind = "127.0.0.1"`,
+        `port = 7700`, `device_auth = true` (on loopback, so `imp pair` and
+        Settings Pairing Mode work out of the box), `trusted_proxies = []`;
+        serves
         unauthenticated `GET /.well-known/impromptu`, `GET /api/hello`,
         `GET /healthz`, `GET /readyz`, and installable PWA assets
         (`/manifest.webmanifest`, `/sw.js`, `/apple-touch-icon.png`,
@@ -329,28 +334,34 @@ Checked directly against the repository on `2026-12-22`:
         `*.ts.net` and `*.beta.tailscale.net` (`tailscale_dns`) plus
         `100.64.0.0/10` and `fd7a:115c:a1e0::/48` (`tailscale_cgnat`) and
         rejects cleartext `http://` on all four forms with an
-        `imp setup tailscale` + `imp pair` hint; Zone A (with `ImpromptuURI`)
+        `imp up --tailscale` + `imp pair` hint; Zone A (with `ImpromptuURI`)
         accepts both `impromptu://pair?v=1&...` and `https://.../pair#code=...`
         pairing links, and Zone A holds unconsumed codes strictly in memory on a
         Tailscale-unreachable **Retry** / **Cancel** card.
 -   **Shipped M0 + M1 CLI & installer (`install.sh`, `scripts/install.sh`,
     `imp/src/cli/{pair,setup,setup_tailscale}.rs`):** Opt-in `--with-service`,
     `--with-tailscale`, `--https-port`, and `--pair` installer flags;
-    `imp setup {init, service [--status|--uninstall], tailscale
-    [--https-port|--pair|--force|--status|--off]}` with loopback-bind &
+    `imp up [--setup|--service|--tailscale|--no-tailscale|--https-port|--pair]`
+    and `imp down [--uninstall-service|--tailscale-off]` (with `imp status` for
+    read-only inspection; replacing the retired `imp setup` subcommand) with
+    loopback-bind &
     foreign-port preflight, full §5 diagnostics, fail-closed Funnel/conflict
     checks, `--set-path` subpath preservation, zero-clobber `0600` `[ui]`
     convergence, and bounded HTTPS cert-readiness gating; and `imp pair
-    [--scope|--ttl|--label|--native-qr|--qr|--open|--json]` + `list` + `revoke
-    (<DEVICE_ID> | --all)` delegating offline `devices.db` and QR helpers
-    through `UiBackend`.
+    [--read-only | --ttl | --label | --url | --native-qr | --qr | --no-qr |
+    --no-wait | --open | --json]`
+    (printing a terminal QR code by default in text mode) plus `--list`,
+    `--revoke <ID>`, and `--revoke-all` delegating offline `devices.db` and QR
+    helpers through `UiBackend`.
 -   **Concrete gaps closed by M1–M3 of this spec:**
-    1.  *Unauthenticated loopback-behind-Serve trap (closed in M1):* When
-        `imp ui` binds `127.0.0.1:7700` with defaults (`device_auth = false`,
-        `auth_token = None`, `trusted_proxies = []`), `is_auth_required` is
-        `false`, while browser mutations fail `csrf_origin_middleware` because
-        `X-Forwarded-Host` is stripped without `trusted_proxies`.
-        `imp setup tailscale` converges `0600` `[ui]` (`device_auth`,
+    1.  *Unauthenticated loopback-behind-Serve trap (closed in M1):* Previously,
+        when `imp ui` bound `127.0.0.1:7700` without auth
+        (`device_auth = false`,
+        `auth_token = None`, `trusted_proxies = []`), `is_auth_required` was
+        `false`, while browser mutations failed `csrf_origin_middleware` because
+        `X-Forwarded-Host` is stripped without `trusted_proxies`. Today
+        `[ui].device_auth` defaults to `true` on loopback, and
+        `imp up --tailscale` converges `0600` `[ui]` (`device_auth`,
         `auth_token`, `trusted_proxies`, `public_url`) before invoking
         `tailscale serve`.
     2.  *Runtime Funnel guard & `Tailscale-User-*` stripping (shipped in M1):*
@@ -373,9 +384,9 @@ Checked directly against the repository on `2026-12-22`:
         in M2):* `POST /api/auth/pair/start`, read-only
         `GET /api/auth/remote-access`, zero-dep ISO/IEC 18004 QR helpers
         (`encode_qr`, `render_qr_terminal`), offline `DeviceAuthStore` helpers,
-        and `imp pair {list, revoke}` ship across `ui/src/{tailscale,
+        and `imp pair` (`--list`, `--revoke`) ship across `ui/src/{tailscale,
         device_auth}.rs` and `imp/src/cli/pair.rs`; Workbench *Settings ->
-        Remote Access* (`plugins/workbench/ui/settings.{ts,css}`) wires the
+        Remote Access* (`packages/workbench/ui/settings.{ts,css}`) wires the
         read-only status row, unified `/pair#code=` Connect Phone QR dialog,
         and compact Paired Devices list on top.
     5.  *Mobile Tailscale classification & retry (shipped in M2):*
@@ -408,14 +419,14 @@ Checked directly against the repository on `2026-12-22`:
 
 ### 3.2 Mandatory Security Invariants
 
-1.  **Loopback-only listener (`127.0.0.1` / `::1`):** `imp setup tailscale`
+1.  **Loopback-only listener (`127.0.0.1` / `::1`):** `imp up --tailscale`
     never sets `bind = "0.0.0.0"`, never binds `100.x.y.z` directly, never
-    passes `--allow-remote`, and never exposes `imp serve` (`plugins/net`) or
+    passes `--allow-remote`, and never exposes `imp serve` (`packages/net`) or
     the `Store` Unix socket. Even if the host joins an untrusted café Wi-Fi
     LAN, zero TCP ports are reachable outside loopback except through
     `tailscaled`'s authenticated WireGuard interface.
 2.  **Tailscale Funnel disabled & fail-closed at two layers:**
-    -   *Setup & status layer:* `imp setup tailscale` invokes only
+    -   *Setup & status layer:* `imp up --tailscale` invokes only
         `tailscale serve`, never `tailscale funnel`, and inspects
         `tailscale serve status --json` to fail closed if `AllowFunnel` is
         `true` for the target listener (unless `[ui].allow_funnel = true`).
@@ -432,7 +443,7 @@ Checked directly against the repository on `2026-12-22`:
         never matches `"/mcp-admin"`), and still return `403` on `/`,
         `/api/auth`, `/api/auth/*` (even under a broader prefix), and all other
         Workbench routes.
-3.  **Fail-closed auth before tailnet exposure:** `imp setup tailscale` ensures
+3.  **Fail-closed auth before tailnet exposure:** `imp up --tailscale` ensures
     `[ui].device_auth = true` (unless `[ui].auth_token` is already configured),
     `[ui].trusted_proxies = ["127.0.0.1/32", "::1/128"]` (preserving any
     existing operator CIDRs), and
@@ -508,17 +519,17 @@ Checked directly against the repository on `2026-12-22`:
         `100.x.y.z` / `fd7a:...` source IP for `pair/exchange` and `pair/web`
         rate limiting (plus the 5-attempt per-code burn).
 6.  **Public CT hostname hygiene:** Because Let's Encrypt publishes issued
-    `*.ts.net` names to Certificate Transparency logs, `imp setup tailscale`
+    `*.ts.net` names to Certificate Transparency logs, `imp up --tailscale`
     notes once on first enable that the hostname (not traffic or endpoints) is
     public in CT and that the service remains unreachable outside the tailnet.
 7.  **Instant revocation & clean teardown:**
-    -   *Per-device:* `imp pair revoke <device_id>` (or Workbench *Settings ->
+    -   *Per-device:* `imp pair --revoke <device_id>` (or Workbench *Settings ->
         Remote Access -> Paired Devices -> Revoke*, calling
         `DELETE /api/auth/devices/{device_id}`) immediately invalidates both
         native tokens/`imp_ui_session` and browser `imp_ui_device` cookies and
         terminates active SSE streams within `2 s`
         (`SSE_REVOCATION_POLL_INTERVAL`). Use `--all` to revoke every device.
-    -   *Transport:* `imp setup tailscale --off` removes the `tailscale serve`
+    -   *Transport:* `imp down --tailscale-off` removes the `tailscale serve`
         mapping immediately (dropping all tailnet ingress while preserving
         `devices.db`, `tailscaled` login, and running agents).
     -   *Tailnet layer:* Removing or expiring a lost phone's key in the
@@ -533,7 +544,7 @@ Checked directly against the repository on `2026-12-22`:
 
 Supported via one-shot install
 (`./install.sh --with-service --with-tailscale [--https-port 443] [--pair]`),
-post-install CLI (`imp setup tailscale --pair`), or existing running `imp ui`:
+post-install CLI (`imp up --tailscale --pair`), or existing running `imp ui`:
 
 1.  **Preflight (read-only, zero side effects):**
     -   Resolve target config (`--config` / `XDG_CONFIG_HOME`), loopback UI port
@@ -562,7 +573,7 @@ post-install CLI (`imp setup tailscale --pair`), or existing running `imp ui`:
         `"::1/128"` to `trusted_proxies`, and set `public_url` to
         `https://<dns_name>` (plus `:<https_port>` if non-`443`, plus
         `base_path`). If a supervised `imp ui` is running with stale auth/proxy
-        settings, reload or prompt/restart cleanly (`imp setup service`).
+        settings, reload or prompt/restart cleanly (`imp up --service`).
 3.  **Configure `tailscale serve` (idempotent):**
     -   Execute `tailscale serve --bg --https=<https_port>
         [--set-path=<base_path>] http://127.0.0.1:<port>[<base_path>]` via
@@ -579,7 +590,7 @@ post-install CLI (`imp setup tailscale --pair`), or existing running `imp ui`:
         responds (with a clear fallback note if `imp ui` is not started yet).
 5.  **Print outcome & optional pairing card (`--pair`):**
     -   Print the verified `https://<dns_name>[:<https_port>][<base_path>]` URL,
-        one-line teardown command (`imp setup tailscale --off`), and next step
+        one-line teardown command (`imp down --tailscale-off`), and next step
         (`imp pair`). When `--pair` is passed on an interactive TTY, immediately
         mint a 5-minute single-use pairing and render:
         -   1-line phone prerequisite:
@@ -708,15 +719,15 @@ phone is already on the tailnet, onboarding is a single scan:
 | HTTPS certs or Serve disabled on tailnet | Empty `CertDomains` or `tailscale serve` stderr indicates HTTPS/Serve disabled | Exit non-zero; point to `https://login.tailscale.com/admin/dns` (*DNS -> HTTPS Certificates*) and surface any Tailscale enablement URL verbatim. |
 | Linux non-root Serve permission denied | `tailscale serve` stderr `Access denied` / operator check | Exit non-zero; print `sudo tailscale set --operator="$USER"` and re-run (no root daemon for `imp ui`). |
 | Initial Let's Encrypt cert pending / slow | HTTPS probe to `/.well-known/impromptu` pending after `tailscale serve` | Show `Waiting for Tailscale HTTPS certificate…` with bounded 30 s retry; withhold QR until TLS succeeds; on timeout print `tailscale cert <dns_name>` diagnostic + retry command. |
-| Tailscale Serve `:443` already mapped elsewhere | `tailscale serve status --json` shows different upstream on target port/path | Refuse to overwrite existing service; print current target and offer `imp setup tailscale --https-port 8443` (or `[ui].base_path` subpath mount, or `--force`). |
-| Local UI port `:7700` conflict or `imp ui` down | TCP connect + `GET http://127.0.0.1:<port>/.well-known/impromptu` (`service == "impromptu"`) | If foreign service holds `<port>`, abort before configuring Serve (never expose a non-Impromptu local port!) and suggest `--port <free>`. If nothing listens, configure Serve and suggest `imp setup service` / `imp ui`. |
-| Linux SSH logout kills daemon / macOS sleep | `imp setup service` / `--status` checks `loginctl show-user` `Linger` on Linux | Suggest `loginctl enable-linger "$USER"` on Linux; note macOS sleep pauses connections until wake (sessions and SQLite Store persist). |
+| Tailscale Serve `:443` already mapped elsewhere | `tailscale serve status --json` shows different upstream on target port/path | Refuse to overwrite existing service; print current target and offer `imp up --tailscale --https-port 8443` (or `[ui].base_path` subpath mount). |
+| Local UI port `:7700` conflict or `imp ui` down | TCP connect + `GET http://127.0.0.1:<port>/.well-known/impromptu` (`service == "impromptu"`) | If foreign service holds `<port>`, abort before configuring Serve (never expose a non-Impromptu local port!) and suggest `--port <free>`. If nothing listens, configure Serve and suggest `imp up --service` / `imp ui`. |
+| Linux SSH logout kills daemon / macOS sleep | `imp up --service` / `imp status` checks `loginctl show-user` `Linger` on Linux | Suggest `loginctl enable-linger "$USER"` on Linux; note macOS sleep pauses connections until wake (sessions and SQLite Store persist). |
 | Tailscale Funnel accidentally enabled | `AllowFunnel` true in `tailscale serve status --json`, or `Tailscale-Funnel-Request` header at runtime | CLI flags error with `tailscale funnel --https=<port> off`; `ui/src/auth.rs` rejects every Funnel request with `403 Forbidden` while `[ui].allow_funnel = false`. |
-| Host MagicDNS rename / tailnet change | `[ui].public_url` differs from `Self.DNSName` on re-run or `--status` | Update `[ui].public_url` on `imp setup tailscale`; `--status` reports drift; phones pair the new origin explicitly (Zone A never silently follows cross-origin redirects). |
+| Host MagicDNS rename / tailnet change | `[ui].public_url` differs from `Self.DNSName` on re-run or `imp status` | Update `[ui].public_url` on `imp up --tailscale`; `imp status` reports drift; phones pair the new origin explicitly (Zone A never silently follows cross-origin redirects). |
 | Self-hosted control server (Headscale) | Non-`*.ts.net` `Self.DNSName` in `tailscale status --json` | Accept any valid DNS name returned by `Self.DNSName` (no hardcoded `.ts.net` requirement); verify HTTPS probe and explain custom CA / ACME requirements if TLS fails. |
 | Corporate/managed device policy, split-VPN, or low MTU | Host/phone MDM blocks Tailscale, second VPN conflicts on routing/DNS, or tunnel MTU `< 1280` stalls large SSE responses | Stay strictly opt-in (never alter OS firewall, routing, or MDM state); advise checking organization VPN/tunnel policy before installing or enabling Tailscale; keep SSE heartbeat + response compression active across constrained/DERP paths, and point non-Tailscale hosts to standard HTTPS reverse-proxy options (`mobile-native.md` §4.3). |
 | Phone off-tailnet, wrong account, ACL deny, or second VPN | `*.ts.net` DNS/connect failure; Zone A `hostKind` is `tailscale_dns` or `tailscale_cgnat` | Keep unconsumed pairing code in memory; show Tailscale install / toggle / same-account / ACL / single-VPN-slot checklist + **Retry**; never wipe existing paired sessions. |
-| Bare `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or `http://*.ts.net` entered | `mobile/src/discovery.ts` `classifyHost` (`*.ts.net`, `*.beta.tailscale.net`, CGNAT, Tailscale ULA) | Reject cleartext HTTP (ATS/NSC clean) and show `imp setup tailscale` + `imp pair` guidance. |
+| Bare `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or `http://*.ts.net` entered | `mobile/src/discovery.ts` `classifyHost` (`*.ts.net`, `*.beta.tailscale.net`, CGNAT, Tailscale ULA) | Reject cleartext HTTP (ATS/NSC clean) and show `imp up --tailscale` + `imp pair` guidance. |
 | Expired, used, 5-attempt-burned, or wrong QR code | `pair/exchange` or `pair/web` typed error; Zone A URI validator detects non-pairing URLs | Surface specific reason (expired vs. used vs. rate-limited vs. non-pairing download QR) and prompt `imp pair` for a fresh code. |
 
 <!-- mdformat on -->
@@ -727,29 +738,31 @@ phone is already on the tailnet, onboarding is a single scan:
 
 ## 6. CLI, Config & UI Surface
 
-All commands remain 100% opt-in and preserve full compatibility with the M0
-`install.sh` and `imp setup {init, service, tailscale}` surface:
+All Tailscale and service flows live under the unified `imp up`, `imp down`,
+`imp status`, and `imp pair` CLI surface (plus `install.sh`, which accepts
+`--tailscale` / `--with-tailscale` and `--no-tailscale`):
 
 ```sh
 # 1. Core install + optional service + Tailscale HTTPS + interactive pairing
-./install.sh --with-service --with-tailscale [--https-port 443] [--pair]
+./install.sh --with-service --tailscale [--https-port 443] [--pair]
 
-# 2. User service install, read-only status (incl. Linux Linger) & uninstall
-imp setup service [--port 7700] [--imp-bin PATH] [--dry-run] [--json]
-imp setup service --status [--json]
-imp setup service --uninstall [--dry-run] [--json]
+# 2. User service install/start, read-only status & uninstall (preserves data)
+imp up --service [--port 7700] [--dry-run] [--json]
+imp status [--check] [--json]
+imp down --uninstall-service [--dry-run] [--json]
 
 # 3. Idempotent Tailscale HTTPS setup, pairing, status & teardown (M0 + M1)
-imp setup tailscale [--port 7700] [--https-port 443] [--pair] [--force] \
+imp up --tailscale [--port 7700] [--https-port 443] [--pair] \
   [--dry-run] [--json]
-imp setup tailscale --status [--json]   # read-only preflight + Serve + auth
-imp setup tailscale --off [--https-port 443] [--json]   # remove Serve mapping
+imp status [--json]                     # running processes, URLs & health
+imp down --tailscale-off [--dry-run] [--json]   # remove Serve mapping only
 
-# 4. Device pairing & revocation (M1, shared across Tailscale, LAN & HTTPS)
-imp pair [--scope owner|read-only] [--ttl 300] [--label NAME] \
-  [--native-qr] [--qr] [--open] [--json]
-imp pair list [--json]
-imp pair revoke (<DEVICE_ID> | --all) [--json]
+# 4. Device pairing & revocation (terminal QR rendered by default in text mode)
+imp pair [--read-only] [--ttl 300] [--label NAME] [--url URL] \
+  [--native-qr] [--no-qr] [--no-wait] [--open] [--json]
+imp pair --list [--json]
+imp pair --revoke <DEVICE_ID> [--json]
+imp pair --revoke-all [--json]
 ```
 
 **Configuration contract (`~/.config/impromptu/config.toml`, mode `0600`):**
@@ -758,7 +771,7 @@ imp pair revoke (<DEVICE_ID> | --all) [--json]
 [ui]
 bind = "127.0.0.1"
 port = 7700
-device_auth = true                              # shipped; auto-enabled by M1 setup
+device_auth = true                              # shipped; default on loopback
 public_url = "https://studio.tail1234.ts.net"   # shipped; set from Self.DNSName
 trusted_proxies = ["127.0.0.1/32", "::1/128"]   # shipped; set by M1 setup
 allow_funnel = false                            # shipped; fail-closed default
@@ -791,14 +804,15 @@ funnel_allow_paths = []                         # shipped; scoped paths only
 **Workbench UI surface (`Settings -> Remote Access`, shipped in M2):**
 
 -   Unified single-section disclosure in
-    `plugins/workbench/ui/settings.{ts,css}` (preserving `#paired-devices` /
+    `packages/workbench/ui/settings.{ts,css}` (preserving `#paired-devices` /
     `PAIRED_DEVICES_SECTION_ID` deep-links and `cat:paired-devices` selectors,
     lazy chunk only) hydrating `GET /api/auth/remote-access` (secret-free SWR,
     `preserveDom`, sign-out/`401` wipe, offline-safe, graceful omission on
     `403`/`404`). Displays the Tailscale Serve status badge (`Off`,
     `Needs sign-in`, `Certificate pending`, `Active`, or `Funnel warning`),
     copyable `https://<host>.<tailnet>.ts.net` URL, copyable non-mutating CLI
-    command (`imp setup tailscale` / `--off`), prominent `funnel_warning` and
+    command (`imp up --tailscale` / `imp down --tailscale-off`), prominent
+    `funnel_warning` and
     `cert_pending` callouts, **Connect Phone** `<imp-dialog>` (defaulting the
     ISO/IEC 18004 QR to `offer.web_pair_url` `/pair#code=...` with an optional
     native `impromptu://` switch, `cert_pending` QR gate, 8-char code + Copy,
@@ -808,8 +822,9 @@ funnel_allow_paths = []                         # shipped; scoped paths only
     `tailscale_login`, relative last-seen with em-dash fallback, and
     `<imp-confirm-gate>`-guarded **Revoke** with `0 ms` optimistic toast morph,
     rollback on error, and `E_OFFLINE_ONE_WAY` offline disablement). Changing
-    transport settings remains a local CLI action (`imp setup tailscale` /
-    `--off`) so a remote browser session cannot mutate host `tailscaled`.
+    transport settings remains a local CLI action (`imp up --tailscale` /
+    `imp down --tailscale-off`) so a remote browser session cannot mutate host
+    `tailscaled`.
 
 --------------------------------------------------------------------------------
 
@@ -856,14 +871,15 @@ funnel_allow_paths = []                         # shipped; scoped paths only
     Screen 8-char code step) and pair native companion -> toggle Wi-Fi to
     cellular and airplane mode -> queue offline message -> reconnect and confirm
     single causal commit -> revoke device and confirm immediate sign-out ->
-    `imp setup tailscale --off`.
+    `imp down --tailscale-off`.
 
 ### 7.2 Phased Milestones (`0 LOC` in `core/` Across Every Phase)
 
--   **M0 — Opt-in host bootstrap (shipped):** `install.sh --with-tailscale`
-    (with `--https-port` and `--pair`) and `imp setup {init, service,
-    tailscale}` with `--port`, `--dry-run`, `--json`, and service `--status` /
-    `--uninstall`.
+-   **M0 — Opt-in host bootstrap (shipped):** `install.sh --tailscale`
+    (alias `--with-tailscale`, with `--https-port` and `--pair`) and
+    `imp up [--setup|--service|--tailscale]` / `imp down
+    [--uninstall-service|--tailscale-off]` / `imp status` (with `--port`,
+    `--dry-run`, `--json`).
 -   **M1 — Fail-closed auth, Funnel guard, `imp pair` & PWA phone flow
     (shipped):**
     *Backend/PWA slice:* runtime `Tailscale-Funnel-Request` `403` guard,
@@ -873,17 +889,19 @@ funnel_allow_paths = []                         # shipped; scoped paths only
     `POST /api/auth/pair/web` `imp_ui_device` cookie, and 8-char code tab on the
     sign-in card; read-only `GET /api/auth/remote-access`, `encode_qr` /
     `render_qr_terminal`, and offline `DeviceAuthStore` helpers. *CLI slice:*
-    `imp pair {list, revoke}` with terminal QR (`--qr`, `--native-qr`,
-    `--open`, `--json`) via `UiBackend`; and `imp setup tailscale` convergence
+    `imp pair` (`--list`, `--revoke`, `--revoke-all`) with terminal QR by
+    default (`--qr`, `--no-qr`, `--native-qr`, `--open`, `--json`) via
+    `UiBackend`; and `imp up --tailscale` convergence
     for `[ui].{device_auth, trusted_proxies, public_url}`, loopback-bind and
     foreign-port checks, `:443` conflict checks, Funnel audit, `--set-path`
-    subpath preservation, cert-readiness gate, `--https-port`, `--pair`,
-    `--force`, `--status`, and `--off`.
+    subpath preservation, cert-readiness gate, `--https-port`, and `--pair`
+    (with `imp status` and `imp down --tailscale-off`).
 -   **M2 — Workbench Remote Access panel & native companion polish (shipped):**
     *Settings -> Remote Access* section in
-    `plugins/workbench/ui/settings.{ts,css}` (read-only status badge, copyable
+    `packages/workbench/ui/settings.{ts,css}` (read-only status badge, copyable
     HTTPS URL and non-mutating CLI command, Funnel/`cert_pending` callouts,
-    unified `/pair#code=` *Connect Phone* QR dialog with optional native
+    unified `/pair#code=` one-click *Pairing Mode* QR dialog with optional
+    native
     `impromptu://` switch and `cert_pending` gate, and compact *Paired Devices*
     rows with advisory `tailscale_login`, relative last-seen, and
     `<imp-confirm-gate>` revoke); mobile companion slice:
@@ -893,7 +911,8 @@ funnel_allow_paths = []                         # shipped; scoped paths only
 -   **M3 — Optional Unix-socket Tailscale identity auth (multi-user teams):**
     `[ui.tailscale]` `serve_socket` + `SO_PEERCRED`/`LOCAL_PEERCRED`
     `tailscaled` UID verification + `allow_users`/`read_only_users` principal
-    mapping, plus `imp setup tailscale --unix-socket` for zero-code team access
+    mapping, plus `imp up --tailscale --unix-socket` `[planned]` for zero-code
+    team access
     on shared tailnets without shared-loopback header-spoofing risk.
 
 --------------------------------------------------------------------------------

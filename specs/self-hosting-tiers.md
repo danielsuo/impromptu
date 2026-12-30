@@ -2,7 +2,7 @@
 title: Self-Hosting Tiers (dev, daily driver, deployed)
 status: landed
 summary: Three-tier self-hosting lifecycle and anti-brick promotion invariants.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Self-Hosting Tiers: `dev` / `daily driver` / `deployed` (RFC)
@@ -63,7 +63,7 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
         `daily driver` or `deployed` binaries and databases.
 2.  **`daily driver` (Personal LKG Install)**:
     -   The user's everyday self-hosted Impromptu running personal branches and
-        Ring 3a customizations (`config.toml`, `skills/`, `plugins/`, `ui/`).
+        Ring 3a customizations (`config.toml`, `skills/`, `packages/`, `ui/`).
     -   Every promotion from `dev` (or upstream rebase) passes candidate smoke
         and an isolated ephemeral canary before swapping, preserves
         SHA-256-verified `.lkg/` and `.lkg.prev/` snapshots, auto-rolls back on
@@ -84,7 +84,7 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
 2.  **Disjoint Runtime Boundaries per Tier**: Every tier owns separate binary
     roots, `IMP_STATE_DIR`, `store.path`, `traces.db`, `telemetry.jsonl`,
     `<store>.sock`/`.pid`/`.lock`, `.ui.json` discovery descriptors, and HTTP
-    ports (`ui/src/bin/impromptu_ui.rs`, `plugins/store/src/daemon.rs`).
+    ports (`ui/src/bin/impromptu_ui.rs`, `packages/store/src/daemon.rs`).
 3.  **Health-Gated Promotion Before Live Swap**: Candidate executables must pass
     header/CLI smoke (`--help`, `--build-info`), isolated ephemeral canary
     probes (`/healthz`, `/readyz`, `/api/state`, `/api/models`, `/`), optional
@@ -110,11 +110,11 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
 |---|---|---|---|
 | **Source / VCS** | Git worktree on feature branch (`imp-dev/<topic>`) | Personal integration branch rebased atop upstream tags/HEAD | Clean upstream release tag or verified main HEAD |
 | **Binaries & Assets** | Worktree `target/` or `$XDG_STATE_HOME/impromptu/tiers/dev/bin/` | `$XDG_STATE_HOME/impromptu/tiers/daily/bin/` + `.lkg/` + `.lkg.prev/` (or `~/.cargo/bin`) | Shared release `bin/` + `.lkg/` + `.lkg.prev/` + staged frontend assets |
-| **Config & Overlays** | Base `config.toml` + `tiers/dev.toml` overlay + worktree Ring 3b (`trust.json`) | `$XDG_CONFIG_HOME/impromptu/config.toml` + `tiers/daily.toml` + Ring 3a `skills/`/`plugins/`/`ui/` | Distribution Ring 1 `BundleCatalog` + service config (zero personal Ring 3a leaks) |
+| **Config & Overlays** | Base `config.toml` + `tiers/dev.toml` overlay + worktree Ring 3b (`trust.json`) | `$XDG_CONFIG_HOME/impromptu/config.toml` + `tiers/daily.toml` + Ring 3a `skills/`/`packages/`/`ui/` | Distribution Ring 1 `BundleCatalog` + service config (zero personal Ring 3a leaks) |
 | **`Store`, `Tape` & Telemetry** | Ephemeral temp DB, `:memory:`, or `VACUUM INTO` scrubbed clone of `daily` | Durable personal `store.db` + `traces.db` + `telemetry.jsonl` + pre-promote snapshots | Durable shared `store.db` + `traces.db`; staging canary uses scrubbed `VACUUM INTO` snapshot |
 | **Sockets & Locks** | Isolated `<dev-store>.sock`/`.pid`/`.lock` + `.ui.json` (never live paths) | Isolated `<daily-store>.sock`/`.pid`/`.lock` + `head_sync.lock` | Isolated `<prod-store>.sock`/`.pid`/`.lock` + release sync lock |
 | **Ports & Supervision** | Dynamic/sandbox port (e.g. `:7702+` or ephemeral `:0`), foreground/hot-reload | Personal daemon/unit (e.g. `:7700`) with `wait-ready --rollback-on-fail` | Staging canary (`:7701`) + shared live (`:7700`) with `ExecStartPost` rollback |
-| **Iteration & Promotion** | `--hot-reload` / `[dev].rebuild_cmd` + `doctor.sh --strict` + tests | `imp upgrade sync` / `imp tier promote dev daily` (canary-gated swap) | Upstream CI + staging canary + busy-agent defer + atomic promote |
+| **Iteration & Promotion** | `--hot-reload` / `[dev].rebuild_cmd` + `doctor.sh --strict` + tests | `imp upgrade` / `imp tier promote dev daily` (canary-gated swap) | Upstream CI + staging canary + busy-agent defer + atomic promote |
 
 <!-- mdformat on -->
 
@@ -126,7 +126,7 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
 
 ### Promotion Pipeline (`UpdateDetector -> Updater -> Autoreloader`)
 
-The OSS pipeline in `plugins/services/src/auto_update.rs`
+The OSS pipeline in `packages/services/src/auto_update.rs`
 (`UpdateDetector -> Updater -> Autoreloader` via `AutoUpdateRunner`) already
 defines the core three-stage abstraction. Extending it with the `.lkg/` +
 `.lkg.prev/` manifest and multi-gate canary model proven in downstream deploy
@@ -173,7 +173,7 @@ solves both:
     -   Restores `.lkg/` (which still holds `v1`, since `v2` is not committed to
         `.lkg/` until probes pass) or falls back to `*.prev` if `.lkg/` is
         corrupt or missing.
-2.  **Manual One-Command Rollback (`imp upgrade rollback` / `.lkg.prev/`)**:
+2.  **Manual One-Command Rollback (`imp upgrade --rollback` / `.lkg.prev/`)**:
     -   Even after `v2` passes initial boot probes and commits to `.lkg/` (while
         rotating `v1` into `.lkg.prev/`), running manual rollback detects that
         live binary SHA-256 hashes match `.lkg/` and restores `.lkg.prev/`
@@ -197,7 +197,7 @@ Users improve Impromptu at two distinct layers:
     survive upstream `deployed` upgrades automatically with zero merge
     conflicts.
 -   **Personal source branches (`dev` -> `daily driver`)**: When modifying
-    `plugins/*`, `ui/`, `host/`, or `imp/`, users develop on feature branches in
+    `packages/*`, `ui/`, or `imp/`, users develop on feature branches in
     an isolated git worktree (`dev`), merge into a personal integration branch
     (`daily`), and rebase `daily` onto upstream tags/commits
     (`git rebase --onto upstream/main`). Shared `deployed` builds remain
@@ -216,7 +216,7 @@ and Ring 1 free of tier hacks while enforcing strict isolation:
         `ui.port`, `dev.enabled = true`, `dev.rebuild_cmd`, and disables
         `[upgrade].auto_apply` so upstream sync never overwrites a `dev` sandbox
         mid-hack).
-    -   CLI/env override precedence: `--config` / `--store` / `--ui-port` /
+    -   CLI/env override precedence: `--config` / `--state` / `--ui-port` /
         `IMP_TIER` > `tiers/<tier>.toml` > `config.toml` > tier-scoped defaults.
 -   **Tier-Scoped State & Fail-Closed Collision Guard**:
     -   Default `IMP_STATE_DIR` and `store.path` derive from the active tier
@@ -249,7 +249,7 @@ and Ring 1 free of tier hacks while enforcing strict isolation:
         `store.path` parent directory so trace and blob writes stay isolated.
 -   **`N-1` Additive Schema Compatibility Window**:
     -   Record `schema_version` inside `store_meta` (alongside `after_cursor` in
-        `plugins/store/src/sqlite.rs`), and apply the same per-DB
+        `packages/store/src/sqlite.rs`), and apply the same per-DB
         `schema_version` tracking to plugin-owned sibling SQLite DBs
         (`traces.db`, telemetry, and catalog DBs under `store.path`'s parent
         directory).
@@ -274,7 +274,7 @@ and Ring 1 free of tier hacks while enforcing strict isolation:
         `VACUUM INTO` scrubbed store snapshots) map directly onto the `deployed`
         staging canary and `dev` store-cloning workflow.
     -   The same `[dev]` / canary lock serialization prevents
-        `[dev].rebuild_cmd` or `imp upgrade sync` from racing active audits or
+        `[dev].rebuild_cmd` or `imp upgrade` from racing active audits or
         mid-turn agents.
 -   **`specs/concentric-trust-rings.md`**:
     -   `TierProfile` plugs cleanly into `HostAssembly::resolve` at the Ring 0 /
@@ -286,7 +286,7 @@ and Ring 1 free of tier hacks while enforcing strict isolation:
     -   The verified `.lkg/` + `.lkg.prev/` manifest, pre-swap executable/smoke
         validation, ephemeral canary HTTP probe, fail-closed auth-aware busy
         check, and `wait-ready --rollback-on-fail` lifecycle belong in OSS
-        `plugins/services/src/auto_update*.rs` and `imp upgrade`, so downstream
+        `packages/services/src/auto_update*.rs` and `imp upgrade`, so downstream
         distribution tools become thin adapters supplying only build commands
         and service-manager restart hooks.
 
@@ -297,13 +297,13 @@ and Ring 1 free of tier hacks while enforcing strict isolation:
 1.  **Tier Workspace & CLI Ergonomics (`imp tier` vs. Manual Profiles)**:
     -   *Option A (Managed `imp tier`, recommended)*: Add a thin tier subcommand
         (`imp tier {status, dev, promote, rollback, snapshot}`) in `imp/` +
-        `plugins/services/` that manages `tiers/<tier>` roots, git worktrees,
+        `packages/services/` that manages `tiers/<tier>` roots, git worktrees,
         `VACUUM INTO` scrubbed `dev` clones, and `.lkg`/`.lkg.prev` promotion.
     -   *Option B (Env + Manual Flags Only)*: Rely solely on `--config`,
-        `--store`, `--ui-port`, and `IMP_STATE_DIR` with documented shell
+        `--state`, `--ui-port`, and `IMP_STATE_DIR` with documented shell
         recipes (zero CLI scaffolding, higher risk of user port/store mistakes).
 2.  **Where `.lkg`/`.lkg.prev` & Canary Gating Lives**:
-    -   *Option A (OSS-First in `plugins/services/auto_update`, recommended)*:
+    -   *Option A (OSS-First in `packages/services/auto_update`, recommended)*:
         Generalize SHA-256 `.lkg`/`.lkg.prev` manifests, candidate smoke,
         ephemeral canary probing, and two-level rollback inside OSS
         `impromptu_services::auto_update` and `imp upgrade`, shrinking
@@ -346,7 +346,7 @@ Each slice is scoped to disjoint crate boundaries and can execute independently
 after owner sign-off:
 
 1.  **Slice 1 — OSS `.lkg` / `.lkg.prev` & Ephemeral Canary
-    (`plugins/services/`, `imp/src/cli/upgrade.rs`)**:
+    (`packages/services/`, `imp/src/cli/upgrade.rs`)**:
     -   Promote SHA-256-verified `.lkg/` + `.lkg.prev/` manifest management,
         pre-swap candidate validation (`--help`/`--build-info`), ephemeral
         canary probes (`/healthz`, `/readyz`, `/api/state`, `/api/models`, `/`),
@@ -355,7 +355,7 @@ after owner sign-off:
     -   Shrink downstream deploy wrappers to thin adapters calling the shared
         OSS pipeline.
 2.  **Slice 2 — `TierProfile` Overlay & Collision Guard (`core/src/config.rs`,
-    `imp/src/wiring.rs`, `plugins/store/`)**:
+    `imp/src/wiring.rs`, `packages/store/`)**:
     -   Add `TierProfile` (`Dev | Daily | Deployed`), `tiers/<tier>.toml` sparse
         overlay loading, and fail-closed startup validation rejecting
         overlapping `store.path`, `<store>.sock`, or `ui.port` across active
@@ -363,7 +363,7 @@ after owner sign-off:
     -   Add a reusable `SQLITE_OPEN_READ_ONLY` + `VACUUM INTO` snapshot/scrub
         helper (shared with `flywheel.md` Pillar 2).
 3.  **Slice 3 — Store Schema Versioning & Pre-Migration Snapshots
-    (`plugins/store/`, `plugins/tape/`)**:
+    (`packages/store/`, `packages/tape/`)**:
     -   Add `schema_version` tracking in `store_meta` (and `traces.db`), take
         automatic pre-migration `VACUUM INTO` backups before version bumps, and
         add a regression test verifying an `N-1` binary boots cleanly against an

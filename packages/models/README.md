@@ -15,14 +15,14 @@ and normalized Store catalog/quota ORM (`models`, `quota_profiles`,
     `has_active_models_for_provider`, `pick_default_model`,
     `upsert_models_for_provider`, `record_model_status`,
     `active_models_snapshot`, `model_from_json`, and `model_to_ui_json`.
--   **Compositional Quota Profiles, Snapshots & Adapters (`src/quota_io.rs`,
-    `src/provider_quota.rs`)**: Store I/O for `QuotaProfile`
+-   **Compositional Quota Profiles, Snapshots & Scoping (`src/quota_io.rs`,
+    `src/quota_scope.rs`)**: Store I/O for `QuotaProfile`
     (`Vec<QuotaConstraint>`) and `QuotaSnapshot`
     (`(bucket_key, constraint_id, ts_ms)` PK) with reset-epoch burn rate and
     `local_mine` / `account_mine` / `pool_total` guardrail separation, plus
-    `ModelEndpoint` / `ModelMeta` / `ModelProbe` and provider adapters (OpenAI
-    `x-ratelimit-*`, Anthropic `anthropic-ratelimit-*` + `5m`/`1h` cache +
-    `>200k`, Gemini API, OpenRouter, vLLM/Ollama/SGLang `/metrics` & `/api/ps`).
+    multi-user `QuotaScope` enforcement and `ModelEndpoint` / `ModelMeta` /
+    `ModelProbe` in `src/models.rs` (provider rate-limit header/metric adapters
+    live in `packages/telemetry/src/provider_quota.rs`).
 -   **Unified `CatalogDelta` Applier (`src/catalog.rs`)**:
     `apply_catalog_delta`, `apply_catalog_delta_value`, `CatalogApplyStats`,
     `CATALOG_DELTA_EVENT`, and `MODELS_REFRESH_EVENT`.

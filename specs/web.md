@@ -2,13 +2,13 @@
 title: Replaceable Web Plugin & Network-Policy Governance
 status: draft
 summary: Replaceable OOP web plugin and swappable network-policy egress.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Replaceable Web Plugin & Network-Policy Governance
 
 Architecture, wire-contract, and security specification for a first-party
-out-of-process (OOP) `plugins/web` plugin (`Web`, `core::rpc` v1) and a
+out-of-process (OOP) `packages/web` plugin (`Web`, `core::rpc` v1) and a
 decoupled, user-replaceable `web_policy` network-policy group. Operators can
 tune declarative egress rules live in config/Settings or swap out `web_policy`,
 `web`, or both with any OOP `plugin.toml` in any language, with **zero edits or
@@ -20,23 +20,23 @@ ships with this draft.
 
 Pair with `specs/concentric-trust-rings.md`, `specs/trust.md`,
 `specs/tool-access.md`, `specs/self-hosting-tiers.md`, `specs/agent-types.md`,
-`specs/flywheel-media.md`, and `skills/create-plugin/SKILL.md`.
+`specs/flywheel-media.md`, and `skills/create-package/SKILL.md`.
 
 --------------------------------------------------------------------------------
 
 ## Executive Summary
 
 1.  **Why now:** Shell commands currently default to a binary
-    `network_namespace = true` (`plugins/shell/src/sandbox.rs`) that blocks all
+    `network_namespace = true` (`packages/shell/src/sandbox.rs`) that blocks all
     network interfaces (including `lo`), while no general read-only web tool
     exists. Flipping `network_namespace = false` unblocks research and builds
     but leaves shell egress wide open to exfiltration and unintended writes.
-2.  **Capability != policy:** `plugins/web` (`impromptu_web`, binary
+2.  **Capability != policy:** `packages/web` (`impromptu_web`, binary
     `impromptu-web`) ships two independently toggleable `[[groups]]`: `web`
     (`kind = "capability"`, `pub struct Web`: `web_fetch`, pluggable
     `web_search`, and opt-in `web_request`) and `web_policy` (`kind = "policy"`,
     `pub struct WebPolicy`, `requires = []`, `Func`-only hook). It stays
-    strictly distinct from `plugins/net` (inbound `/events` webhooks and
+    strictly distinct from `packages/net` (inbound `/events` webhooks and
     outbound `core::emit` event transport).
 3.  **One replaceable egress contract:** Every outbound hop from `web` and (in
     M3) the `safe_shell` host egress proxy evaluates the same versioned
@@ -52,9 +52,11 @@ Pair with `specs/concentric-trust-rings.md`, `specs/trust.md`,
 5.  **On-demand elevation & shell parity:** Un-allowlisted domains return
     `escalate` and flow into
     `request_tool_access(action="net", target="<domain>", ttl_secs=...)` (fixing
-    five verified gaps across `plugins/services/` (§5.2)). `safe_shell` moves to
+    five verified gaps across `packages/services/` (§5.2)). `safe_shell` moves
+    to
     tiered `egress = "none" | "policy" | "full"`, and
-    `plugins/services/src/wait_race.rs` adopts the exact same `SafeShell` guards
+    `packages/services/src/wait_race.rs` adopts the exact same `SafeShell`
+    guards
     and sandbox wrapper so `wait(commands=...)` cannot bypass egress.
 
 --------------------------------------------------------------------------------
@@ -65,47 +67,48 @@ Pair with `specs/concentric-trust-rings.md`, `specs/trust.md`,
 
 Checked directly against the repository on `2026-12-22`:
 
--   **`plugins/net/` (event transport, not web browsing):**
-    `plugins/net/plugin.toml` defines `net` (`kind = "capability"`,
+-   **`packages/net/` (event transport, not web browsing):**
+    `packages/net/plugin.toml` defines `net` (`kind = "capability"`,
     `emit_schemes = ["http", "https", "ws", "wss"]`, inbound HTTP `/events` and
     Unix-socket listener, outbound `emit_event` with `emit_tool = false`) and
     `safe_net` (`kind = "policy"`, `requires = ["net"]`, priority `-50` on
-    `tool.call` and `net.request.before`). `plugins/net/src/policy.rs`
+    `tool.call` and `net.request.before`). `packages/net/src/policy.rs`
     implements `SafeNet::check_target`, `SafeNet::check_ip`, and
     `SafeNet::resolve_and_check_target` (including IPv4-mapped, `::/96`, NAT64
     `64:ff9b::/96`, and 6to4 `2002::/16` unwrapping). On `net.request.before`,
     `SafeNet` checks only the lexical URL, treats empty `allow_hosts = []` as
-    allow-all-public, and `plugins/net/src/plugin.rs` disables `safe_net`
+    allow-all-public, and `packages/net/src/plugin.rs` disables `safe_net`
     whenever `net` is disabled.
--   **`plugins/flywheel/src/media/http.rs` (prior art):** `SafeMediaHttp`
+-   **`packages/flywheel/src/media/http.rs` (prior art):** `SafeMediaHttp`
     already uses `reqwest::Client::builder()` with `redirect(Policy::none())`,
     `no_proxy()`, and a custom `dns_resolver` (`PinnedOnlyResolver`), plus
     per-host semaphores and `HttpRequestBudget`.
-    `plugins/flywheel/src/media/distill.rs` wraps external text in CSPRNG-nonced
+    `packages/flywheel/src/media/distill.rs` wraps external text in
+    CSPRNG-nonced
     `<untrusted_media nonce="...">` tags.
--   **`plugins/shell/` (blunt binary netns):** `SandboxConfig`
-    (`plugins/shell/src/sandbox.rs`) defaults to `network_namespace = true`,
+-   **`packages/shell/` (blunt binary netns):** `SandboxConfig`
+    (`packages/shell/src/sandbox.rs`) defaults to `network_namespace = true`,
     `require_network_namespace = false`, `strict = false`, wrapping commands in
     `unshare --user [--map-current-user] --net`. When `network_namespace_ok` is
     `false` (non-Linux or restricted containers), it calls
     `warn_ring3b_fallback_once` (`ring3b_network_namespace_fallback`) and runs
     without `CLONE_NEWNET` unless `require_network_namespace || strict`.
-    `SafeShell` (`plugins/shell/src/policy.rs`) exposes `would_refuse` and
+    `SafeShell` (`packages/shell/src/policy.rs`) exposes `would_refuse` and
     `ShellSandbox::wrap` (kill guard, credential guard, `workspace_jail`,
     `allow_prefixes`, `deny_prefixes`, `sandbox`).
--   **`plugins/services/src/wait_race.rs` (containment gap):**
+-   **`packages/services/src/wait_race.rs` (containment gap):**
     `validate_command` checks only non-empty text and `check_credential_path`.
     `wait_race` then spawns `Command::new("bash").args(["-c", &cmd_str])`
     directly via `run_command_pgid`, bypassing `SafeShell`'s `kill_guard`,
     `workspace_jail`, prefix lists, and `SandboxConfig` (no `unshare --net`, no
     `prlimit`). `extract_tool_resource_access` also ignores `wait`.
-    `plugins/services/Cargo.toml` already depends on `impromptu_shell`, so
+    `packages/services/Cargo.toml` already depends on `impromptu_shell`, so
     closing this gap adds zero sibling crate edges.
--   **`plugins/services/` (policy, AoD, RBAC, `AutoMode`, contracts):**
-    -   `ToolPolicy` (`plugins/services/src/policy/plugin.rs`) runs at priority
+-   **`packages/services/` (policy, AoD, RBAC, `AutoMode`, contracts):**
+    -   `ToolPolicy` (`packages/services/src/policy/plugin.rs`) runs at priority
         `-100`, tracks `STATE_POLICY_TAINT` (`"policy.taint"`), and blocks all
         non-`Read` tools (except `return_output`) when `app.tainted` is `true`
-        (`plugins/services/src/policy/mod.rs`).
+        (`packages/services/src/policy/mod.rs`).
     -   `policy_resources.rs` already maps `web_fetch` (not `web_search` or
         `web_request`) to `ResourceAction::Net` and parses `net:<domain>` in
         `ResourceScopeRule::parse`, but `extract_host` is lexical and
@@ -122,32 +125,32 @@ Checked directly against the repository on `2026-12-22`:
     -   `policy/auto_mode.rs` lists `web_fetch` in `EXTERNAL_READ_TOOLS` (not
         `web_search` or `web_request`), reads `policy.untrusted_sources`,
         supports `never_auto_approve_tools`, and writes append-only
-        `policy_audit` rows (enforced in `plugins/services/src/rbac.rs`).
+        `policy_audit` rows (enforced in `packages/services/src/rbac.rs`).
     -   `contracts/` (`ContractGraph::check`, `check_event_schemas`,
         `arch_gates.rs`) enforces `duplicate_owner` (enabled groups only),
         `missing_requires`, `dangling_on`, `orphan_emit` (skipping `trace.*` and
         `lifecycle_emits`), `SchemaMismatch`, **G1** (L2 plugins depend only on
         `impromptu_core` and `L1_SUBSTRATE_CRATES`: `impromptu_turn`,
         `impromptu_store`, `impromptu_workspace`), and **G2/G9** (every OSS
-        `plugins/<name>/plugin.toml` is either in `imp/src/builtins.rs` or sets
+        `packages/<name>/plugin.toml` is either in `imp/src/builtins.rs` or sets
         `distribution = "external-only"`).
--   **`core/src/plugin/` & `plugins/turn/` (RPC & manifest seams):**
+-   **`core/src/plugin/` & `packages/turn/` (RPC & manifest seams):**
     -   `canonical_tool_ui_family` (`core/src/plugin/protocol.rs`) already maps
         `web_fetch` -> `"fetch"` and `web_search` -> `"web_search"`.
     -   `event/emit` is a one-way notification (`core/src/plugin/mod.rs`),
         whereas `RuntimeBridge::host_rpc_registrar()` (`HostBridges.extra_rpcs`)
-        lets `TurnRuntimeBridge` (`plugins/turn/src/plugin/bridge.rs`) register
+        lets `TurnRuntimeBridge` (`packages/turn/src/plugin/bridge.rs`) register
         synchronous host reverse-RPCs with zero `core/` or `imp/` edits.
     -   `RpcPeer` (`core/src/rpc/transport/mod.rs`, `loop_io.rs`) is full-duplex
         and dispatches requests concurrently in a `JoinSet`.
-    -   `plugins/turn/src/plugin/rpc.rs` types `EventHandleResult.decision` as
+    -   `packages/turn/src/plugin/rpc.rs` types `EventHandleResult.decision` as
         `Option<StepDecision>` (unlike `core`'s raw `Option<Value>`), while
         `EventHandleResult.emit` (`Vec<EmitMsg>`) passes arbitrary
         `emit_allow`-checked JSON payloads into `Output.emit`
-        (`plugins/turn/src/plugin/emit.rs`).
+        (`packages/turn/src/plugin/emit.rs`).
     -   `EventEnvelope.trusted` forwards `FORWARDED_TRUSTED_KEYS` (`principal`,
         `agent_id`, `spawn_id`, `role`, `trace_id`, etc.) out of band from
-        `Context::trusted()` (`plugins/turn/src/plugin/runtime/tool_proxy.rs`).
+        `Context::trusted()` (`packages/turn/src/plugin/runtime/tool_proxy.rs`).
     -   `PluginManifest` (`core/src/plugin/manifest.rs`) already supports
         `contracts: BTreeMap<String, u32>` and `event_schemas`. Because
         `plugin_level_disabled_in_config` returns `false` when a `[[groups]]`
@@ -155,14 +158,14 @@ Checked directly against the repository on `2026-12-22`:
         `web` group and keeps `web_policy` enabled.
     -   `scoped_overlay_entry` (`core/src/plugin/manifest.rs`) overlays
         `[roles.<role>.plugins.<group>]` (not `[agents.<id>.plugins.<group>]`),
-        while `plugins/services/src/policy/mod.rs` resolves
+        while `packages/services/src/policy/mod.rs` resolves
         `[agents.<id>.tool_policy]` with monotonic `narrow_with` and rejects
         same-ID `[roles.<id>]` + `[agents.<id>]` pairs.
     -   `PluginPolicyConfig` defaults `grant_manifest = false` and has no
         `replace` field yet (proposed in `specs/concentric-trust-rings.md` §2).
--   **`plugins/tape/` & `Cargo.toml`:** `plugins/tape/plugin.toml` already
+-   **`packages/tape/` & `Cargo.toml`:** `packages/tape/plugin.toml` already
     subscribes to `trace.*` and records into `TraceDb` (`agent_traces` in
-    `plugins/tape/src/trace_db.rs`). `Cargo.toml` already ships `reqwest`
+    `packages/tape/src/trace_db.rs`). `Cargo.toml` already ships `reqwest`
     `0.13`, `axum` `0.8`, `flate2` `1`, `sha2` `0.10`, `nix` `0.31`, and `tokio`
     `1`; `verifiers/doctor.sh` enforces `MAX_WORKSPACE_EXTERNAL_CRATES = 38`.
 
@@ -182,19 +185,19 @@ Checked directly against the repository on `2026-12-22`:
 -   **No hand-rolled HTTP or socket stacks:** Implementations use `reqwest`,
     `axum`, and audited HTTP crates (e.g., `hyper`/`hyper-util`) — never raw
     `TcpStream`/`TcpListener` HTTP/1.1 parsers or `curl` subprocess wrappers.
--   **No replacing `plugins/net`:** Inbound `/events` listeners, Unix-socket
+-   **No replacing `packages/net`:** Inbound `/events` listeners, Unix-socket
     ingress, `SourceWatchdog`, and `core::emit` `http(s)://`/`ws(s)://` schemes
-    stay owned by `plugins/net`.
+    stay owned by `packages/net`.
 
 --------------------------------------------------------------------------------
 
 ## 2. Architecture & Trust-Ring Placement
 
-### 2.1 `plugins/web` vs. `plugins/net`
+### 2.1 `packages/web` vs. `packages/net`
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Aspect | `plugins/net` | `plugins/web` (proposed) |
+| Aspect | `packages/net` | `packages/web` (proposed) |
 |---|---|---|
 | Role | Event ingress & `emit` bus | Agent web I/O & egress policy |
 | Groups | `net`, `safe_net` | `web`, `web_policy` |
@@ -213,7 +216,7 @@ Future consolidation is tracked in §8.
 
 ### 2.2 Plugin Layout, Groups & DAG
 
-`plugins/web/` follows `skills/create-plugin/SKILL.md`:
+`packages/web/` follows `skills/create-package/SKILL.md`:
 
 -   Crate `impromptu_web` (`[features] default = []`), binary `impromptu-web`,
     built on `impromptu_turn::plugin::PluginBuilder` (no custom `src/rpc.rs`).
@@ -238,7 +241,7 @@ Future consolidation is tracked in §8.
         `on = ["web.egress.before"]`, `emits = ["web.egress.decision"]`,
         `lifecycle_emits = ["web.egress.decision"]`, and a blocking callback
         (`priority = -50`, `timeout_ms = 2000`, `state = "none"`,
-        `on_timeout = "fail_closed"`). Unlike `plugins/net/src/plugin.rs`,
+        `on_timeout = "fail_closed"`). Unlike `packages/net/src/plugin.rs`,
         `impromptu-web` initializes `web_policy` **independently** of whether
         `web` is enabled, and returns only active groups' tools/callbacks in
         `HelloReply` and `ConfigReloadResult` (matching
@@ -246,7 +249,8 @@ Future consolidation is tracked in §8.
 -   **Capabilities:** `allow = ["tools", "events.blocking", "events.emit"]`,
     `emit_allow = ["web.egress.before", "web.egress.decision",
     "web.search.before", "trace.web_egress"]`, `allow_in_subagent = true`.
-    `plugins/web` deliberately does **not** request `tools.invoke`, `tables`, or
+    `packages/web` deliberately does **not** request `tools.invoke`, `tables`,
+    or
     `state = "full"`.
 
 ### 2.3 Concentric Trust-Ring Mapping
@@ -256,10 +260,11 @@ Aligned with `specs/concentric-trust-rings.md`:
 -   **Ring 0 (`core/`):** Untouched. Provides `core::rpc` v1,
     `HostBridges.extra_rpcs`, `EventEnvelope`, `PluginPolicyConfig`, and
     `CapabilitySet`.
--   **Ring 1 (1P plugins):** `plugins/turn` exposes a generic, domain-free
-    `event/preflight` reverse-RPC; `plugins/services` installs the host egress
-    coordinator (RBAC/grant stamping, deterministic merge, audit); `plugins/web`
-    supplies default `web` and `web_policy`; `plugins/shell` supplies the
+-   **Ring 1 (1P plugins):** `packages/turn` exposes a generic, domain-free
+    `event/preflight` reverse-RPC; `packages/services` installs the host egress
+    coordinator (RBAC/grant stamping, deterministic merge, audit);
+    `packages/web`
+    supplies default `web` and `web_policy`; `packages/shell` supplies the
     `safe_shell` egress proxy. Downstream distributions (Ring 1b) may ship
     custom `web` or `web_policy` bundles in their `BundleCatalog`.
 -   **Ring 2 (3P plugins):** External drop-in OOP `plugin.toml` replacements
@@ -278,7 +283,7 @@ Aligned with `specs/concentric-trust-rings.md`:
 ### 2.4 Data Flow & Synchronous `event/preflight` Bridge
 
 Because `core`'s `event/emit` is fire-and-forget, `TurnRuntimeBridge`
-(`plugins/turn/src/plugin/bridge.rs`) registers one generic, domain-free
+(`packages/turn/src/plugin/bridge.rs`) registers one generic, domain-free
 reverse-RPC, `event/preflight`, via `host_rpc_registrar()` (zero `core/` or
 `imp/` edits):
 
@@ -286,7 +291,7 @@ reverse-RPC, `event/preflight`, via `host_rpc_registrar()` (zero `core/` or
     `.before`, and `kind` matching `spec.emit_allow` (reusing
     `validate_emit_allowed`). Uses a lightweight `ContextPreflightBridge` scoped
     to the active tool session (never granting `tools.invoke`).
--   **Coordinator hook:** `plugins/services` registers an `EventPreflightHook`
+-   **Coordinator hook:** `packages/services` registers an `EventPreflightHook`
     for `web.egress.before` on `Context` inside `AgentServices::init`. It
     overwrites `caller` and `grants` from trusted host state, enforces the
     priority `-100` floor, invokes all matching `Func`s in ascending `priority`
@@ -343,7 +348,7 @@ reverse-RPC, `event/preflight`, via `host_rpc_registrar()` (zero `core/` or
     (optional filter hint). Impromptu ships zero baked-in vendor search keys;
     `[plugins.web.search].provider` selects:
     1.  `"none"` (default): `tools/call` fails closed with
-        `RpcErrorCode::Forbidden` (`-32001`). Because `imp plugin check --live`
+        `RpcErrorCode::Forbidden` (`-32001`). Because `imp pkg check --live`
         (`imp/src/cli/plugin_check.rs`, `diff_tools`) enforces bidirectional
         parity between `plugin.toml` `[[tools]]` and `tools/list`,
         `impromptu-web` always returns all declared `[[tools]]` from
@@ -391,7 +396,7 @@ in a replacement (or stacked) OOP `plugin.toml` in any language.
 ### 3.1 Declarative Config & Hot-Reloadable Overrides
 
 Both groups expose `[groups.config_schema]` with `additionalProperties = false`
-so Settings (`plugins/services/src/settings.rs`) renders typed controls and
+so Settings (`packages/services/src/settings.rs`) renders typed controls and
 `config/reload` applies changes live without restarting agents. All `web_policy`
 fields carry `"x-reload" = "hot"`; security-widening fields carry
 `"x-door" = "one-way"`; secrets in `[plugins.web]` carry `"x-secret" = true`.
@@ -483,7 +488,7 @@ taint_mode = "strict_turn"
     replaces arrays rather than unioning `deny_hosts`, and (2) `core` does not
     yet parse `[agents.<id>.plugins.<group>]`, while defining both
     `[roles.<id>]` and `[agents.<id>]` is rejected by
-    `plugins/services/src/policy/mod.rs`. Prefer
+    `packages/services/src/policy/mod.rs`. Prefer
     `[plugins.web_policy.{roles,agents}.*]` above; pair with
     `[agents.<id>.tool_policy]` (`allow_resources` / `deny_resources` with
     `net:<domain>`, `max_door`) for monotonically narrowed agent-type ceilings
@@ -517,7 +522,7 @@ plugin claiming `web_fetch`/`web_search` will also set `replace = true` in Ring
 
 <!-- mdformat on -->
 
-Remember: because `plugins/web` has a group named `web`, setting
+Remember: because `packages/web` has a group named `web`, setting
 `[plugins.web] enabled = false` leaves `web_policy` running
 (`core/src/plugin/manifest.rs`). Disable **both** `web` and `web_policy` when
 replacing the entire package.
@@ -634,7 +639,7 @@ are `null`; `body_preview` is `null`/omitted unless `dlp_preview_bytes > 0`;
 #### `web.egress.decision` — `EgressDecision`
 
 Returned inside `EventHandleResult.emit` as at most one `EmitMsg` with
-`kind = "web.egress.decision"` (avoiding `plugins/turn`'s `StepDecision`-typed
+`kind = "web.egress.decision"` (avoiding `packages/turn`'s `StepDecision`-typed
 `EventHandleResult.decision` field with zero `core/` changes). Minimal veto-only
 plugins may instead return JSON-RPC `error` (`code = -32001`,
 `RpcErrorCode::Forbidden`), which always maps to a hard `deny`.
@@ -727,7 +732,7 @@ Standard `reason_code` values: `allowlist_match`, `open_mode_allow`,
 
 ### 3.4 Composition Precedence
 
-1.  **Host floor (priority `-100`, `plugins/services`):** Rejects malformed
+1.  **Host floor (priority `-100`, `packages/services`):** Rejects malformed
     requests, missing trusted `Context`, `ToolPolicy` `deny` / `deny_resources`
     / `allow_resource_ceilings` / `max_door` violations, `UntrustedProvenance`
     or `TaintedTurn` on non-`Read` tools, and explicit `Deny` `ToolGrant`s.
@@ -778,7 +783,8 @@ Standard `reason_code` values: `allowlist_match`, `open_mode_allow`,
 
 <!-- mdformat on -->
 
-Two subtle cases are caught structurally: (1) `plugins/turn` records any enabled
+Two subtle cases are caught structurally: (1) `packages/turn` records any
+enabled
 manifest claiming `web.egress.before` that failed to prepare, so a crashed
 stacked DLP plugin cannot silently drop out while `web_policy` allows traffic;
 (2) if a custom policy omits `allow_in_subagent = true`, subagents hit
@@ -1029,15 +1035,15 @@ Live reload (`config/reload` reply) and shutdown notification (omit `id`):
 ```
 
 Validate any replacement before enabling it (policy-only plugins should also
-reply `{"tools": []}` to `tools/list`, which `imp plugin check --live` probes on
+reply `{"tools": []}` to `tools/list`, which `imp pkg check --live` probes on
 every runnable manifest via `probe_live_tools`; run `--strict` with `--all` so
 `ContractGraph` sees the enabled `web` or `safe_shell` producer of
 `web.egress.before` rather than flagging a standalone `dangling_on` warning):
 
 ```bash
-imp plugin check ~/.config/impromptu/plugins/acme-egress --live
-imp plugin compat ~/.config/impromptu/plugins/acme-egress --live
-imp plugin check --all --strict
+imp pkg check ~/.config/impromptu/plugins/acme-egress --live
+imp pkg compat ~/.config/impromptu/plugins/acme-egress --live
+imp pkg check --all --strict
 ```
 
 --------------------------------------------------------------------------------
@@ -1073,7 +1079,7 @@ imp plugin check --all --strict
 2.  **`post_dns` (prevents DNS rebinding):** Resolves all addresses, unwraps
     IPv4-mapped (`::ffff:0:0/96`), deprecated IPv4-compatible (`::/96`), NAT64
     (`64:ff9b::/96`), and 6to4 (`2002::/16`) addresses (matching
-    `plugins/net/src/policy.rs`), and validates **every** address:
+    `packages/net/src/policy.rs`), and validates **every** address:
     -   **IPv4 blocked:** `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT),
         `127.0.0.0/8` (also shields sibling self-hosting tiers `:7700`, `:7701`,
         `:7702+` per `specs/self-hosting-tiers.md`), `169.254.0.0/16`
@@ -1143,12 +1149,13 @@ imp plugin check --all --strict
     fresh CSPRNG nonce per call, preceded by an explicit header stating the
     content is untrusted external data and never instructions. Any embedded
     `<untrusted_web` or `</untrusted_web` tag is escaped case-insensitively
-    (matching `plugins/knowledge/src/memory.rs` and `distill.rs`), and NUL /
+    (matching `packages/knowledge/src/memory.rs` and `distill.rs`), and NUL /
     non-whitespace ASCII control bytes are stripped.
 -   **Taint (`source_only` vs. `strict_turn`):** Setting
     `TurnState.tainted = true` blocks *every* non-`Read` tool (including
     `edit_file`, `store_reply`, and `request_tool_access`). Therefore:
-    -   `"source_only"` (default): `plugins/services` appends the tool/origin to
+    -   `"source_only"` (default): `packages/services` appends the tool/origin
+        to
         `policy.untrusted_sources` (read by `AutoMode` in `policy/auto_mode.rs`)
         and exposes it in `caller.taint_sources`. Subsequent `web_policy` checks
         tighten query-length caps, clamp `open` mode to `allow_hosts`, and block
@@ -1158,7 +1165,7 @@ imp plugin check --all --strict
         sets `STATE_POLICY_TAINT` and `TurnState.tainted = true`, clamping the
         remainder of the turn to `DoorClass::Read` (Rung 0 in `specs/trust.md`).
 -   **`TraceDb` audit:** The coordinator (and `web`/proxy on hop completion)
-    emits `trace.web_egress`, automatically captured by `plugins/tape`
+    emits `trace.web_egress`, automatically captured by `packages/tape`
     (`trace.*`) into `TraceDb` (`agent_traces`) with zero sibling dependency.
     Fields: `request_id`, `phase`, `origin`, `tool`, `method`, `scheme`, `host`,
     `port`, `path`, `query_bytes`, `query_sha256`, `hop`, `pinned_ip`,
@@ -1211,7 +1218,7 @@ telling the agent the exact call to make (and wrapping hard `deny` in
     Note: when `web_fetch` runs in a `strict_turn`-tainted turn,
     `request_tool_access` stays refused (`tool_access_aod.rs`).
 
-### 5.2 Required Fixes in `plugins/services` (M2.1)
+### 5.2 Required Fixes in `packages/services` (M2.1)
 
 Five verified gaps in `tool_access_aod.rs`, `policy_resources.rs`, and
 `policy/auto_mode.rs` must land for `action = "net"` to work end to end:
@@ -1233,7 +1240,7 @@ Five verified gaps in `tool_access_aod.rs`, `policy_resources.rs`, and
     with `anti_circumvention_denial`; prompt the human on `escalate`.
 3.  **Clamp `ttl_secs` and `allow_once`:** `record_aod_grant` and
     `resolve_tool_access_inbox_node` currently apply `.max(1)` with no upper
-    bound. Clamp `net:` TTLs in `plugins/services` to
+    bound. Clamp `net:` TTLs in `packages/services` to
     `MAX_ELEVATION_TTL_MS / 1000` (`14400` s / 4 h) without reading
     `[plugins.web_policy]`; `web_policy` independently caps `suggested_ttl_secs`
     and ignores grants whose remaining TTL exceeds its own
@@ -1261,7 +1268,7 @@ Five verified gaps in `tool_access_aod.rs`, `policy_resources.rs`, and
 
 ### 6.1 Tiered `safe_shell` Egress (`none | policy | full`)
 
-`SandboxConfig` (`plugins/shell/src/sandbox.rs`, configured under
+`SandboxConfig` (`packages/shell/src/sandbox.rs`, configured under
 `[plugins.safe_shell.sandbox]`, `"x-reload" = "hot"`, `"x-door" = "one-way"`)
 adds `egress: ShellEgressMode`:
 
@@ -1282,7 +1289,7 @@ validation (matching today's conflict check).
 
 ### 6.2 Host Egress Proxy & `CLONE_NEWNET` Bridge
 
-The proxy lives in `plugins/shell` (zero new G1 sibling edges; works even when
+The proxy lives in `packages/shell` (zero new G1 sibling edges; works even when
 the `web` capability group is disabled or replaced) and declares
 `emits = ["web.egress.before", "trace.web_egress"]` and
 `lifecycle_emits = ["web.egress.before"]` on `safe_shell` (so `none`/`full`
@@ -1340,7 +1347,7 @@ still fails closed at runtime with `no_active_policy`):
 
 ### 6.3 Closing the `wait_race.rs` Containment Gap
 
-`plugins/services/src/wait_race.rs` already imports `impromptu_shell`. In M3.1
+`packages/services/src/wait_race.rs` already imports `impromptu_shell`. In M3.1
 (and wired to the proxy in M3.2):
 
 -   Replace `wait_race`'s standalone `validate_command` + raw
@@ -1355,7 +1362,7 @@ still fails closed at runtime with `no_active_policy`):
     `deny_resources`) against every command in `wait.commands`. Keep
     `wait_store_tool` (`DoorClass::Read`) strictly rejecting `commands`.
 -   Audit inline/drop-in `[[tools]]` and `[[sources]]` in
-    `plugins/shell/src/runtime.rs` and `backend.rs` to ensure they traverse the
+    `packages/shell/src/runtime.rs` and `backend.rs` to ensure they traverse the
     same `ShellSandbox` wrapper when `safe_shell` is enabled.
 
 ### 6.4 Must-Handle Edge Cases
@@ -1388,36 +1395,36 @@ Each item below is one disjoint, independently verifiable PR/CL with zero
 
 ### M1 — Egress Contract, Read-Only `web_fetch` & `web_policy`
 
--   **M1.1 (`plugins/turn`):** Add generic `event/preflight` reverse-RPC in
+-   **M1.1 (`packages/turn`):** Add generic `event/preflight` reverse-RPC in
     `TurnRuntimeBridge::host_rpc_registrar()` (gated by `events.emit` +
     `emit_allow` + `*.before`), `EventPreflightHook` extension trait, and
     failed-subscriber tracking for enabled `*.before` manifests. *Gate:* unit
     tests for auth, timeout, concurrent duplex call, and failed-subscriber
     recording.
--   **M1.2 (`plugins/services`):** Install the `web.egress.before`
+-   **M1.2 (`packages/services`):** Install the `web.egress.before`
     `EventPreflightHook` in `AgentServices::init` (host-stamped `caller` and
     `grants`, priority `-100` floor, §3.4 merger, §3.5 fail-closed rules,
     redacted `trace.web_egress`), plus a `ContractGraph` check rejecting
     `on_timeout = "fail_open"` on `web.egress.before`. *Gate:* contract and
     composition-lattice tests (incl. spoofed `caller`/`grants` overwrite).
--   **M1.3 (`plugins/web`, `plugins/README.md`):** Add `impromptu_web`
+-   **M1.3 (`packages/web`, `packages/README.md`):** Add `impromptu_web`
     (`distribution = "external-only"`, `impromptu-web`) with `Web` (`web_fetch`
     `GET`/`HEAD`, `reqwest` + `PinnedOnlyResolver`, streaming wire/decompressed
     caps, `<untrusted_web>` framing) and `WebPolicy` (`web_policy`,
     `requires = []`, hot-reloadable config, per-role/per-agent overrides).
-    *Gate:* `imp plugin check --strict --live`, `imp plugin compat --live`,
+    *Gate:* `imp pkg check --strict --live`, `imp pkg compat --live`,
     SSRF/rebinding/DNS-leak/gzip-bomb tests, and a conformance test swapping
     `web_policy` for a minimal OOP script.
 
 ### M2 — On-Demand `net` Elevation, Search & Opt-In Mutations
 
--   **M2.1 (`plugins/services`):** Land the five §5.2 fixes in
+-   **M2.1 (`packages/services`):** Land the five §5.2 fixes in
     `tool_access_aod.rs`, `policy_resources.rs`, and `policy/auto_mode.rs`, plus
     `policy.untrusted_sources` and `taint_mode` (`source_only` / `strict_turn`)
     wiring. *Gate:* AoD tests covering `net:<domain>` grant, `amend` scope
     rewrite, `dry_run` preflight (no false `already_allowed`), 4 h TTL clamp,
     `one_shot` consumption, and `Deny`-grant precedence.
--   **M2.2 (`plugins/web`):** Add pluggable `web_search`
+-   **M2.2 (`packages/web`):** Add pluggable `web_search`
     (`none | http_json | hook`), opt-in `web_request` (`DoorClass::OneWay`,
     `enable_mutations = false`), and operator-configured
     `allowed_upstream_proxies`, `tls_profiles`, and `auth_profiles`. *Gate:*
@@ -1426,26 +1433,27 @@ Each item below is one disjoint, independently verifiable PR/CL with zero
 
 ### M3 — `wait_race` Parity, Shell Proxy & Default Migration
 
--   **M3.1 (`plugins/services`, `plugins/shell`):** Close the `wait_race.rs` gap
+-   **M3.1 (`packages/services`, `packages/shell`):** Close the `wait_race.rs`
+    gap
     (§6.3) by routing every `wait.commands` entry through shared
     `SafeShell::would_refuse`, `ShellSandbox::wrap`, and `ResourceAction::Exec`
     checks (plus auditing `[[tools]]`/`[[sources]]`). *Gate:* `wait_race_test`
     verifying kill guard, jail, prefix rules, and netns parity with
     `run_shell_command`.
--   **M3.2 (`plugins/shell`, `plugins/services`):** Add
+-   **M3.2 (`packages/shell`, `packages/services`):** Add
     `SandboxConfig.egress = "none" | "policy" | "full"` (default still `"none"`
     for canary soak), the `axum`/`hyper` host `AF_UNIX` egress proxy, and the
     in-netns `lo` shim wired to `web.egress.before` for both `run_shell_command`
     and `wait_race`. *Gate:* Linux netns integration tests (allowed `CONNECT`,
     denied host, upload-cap abort, `env -u HTTP_PROXY` blocked, swapped
     `web_policy` governing shell, degraded-kernel fallback).
--   **M3.3 (`plugins/shell` + configs):** After `dev` -> staging canary ->
+-   **M3.3 (`packages/shell` + configs):** After `dev` -> staging canary ->
     `daily driver`/`deployed` soak (`specs/self-hosting-tiers.md`), migrate
     `safe_shell` off the blunt `network_namespace = true` default onto
     `egress = "policy"`. Migrate all in-repo configs/callers; reject conflicting
     `egress` + `network_namespace`; retain deprecated `network_namespace`
     (`true` -> `"none"`, `false` -> `"full"`) with a warning for one `N-1`
-    rollback window, then delete it in a follow-up CL. *Note:* If `plugins/web`
+    rollback window, then delete it in a follow-up CL. *Note:* If `packages/web`
     is not yet bundled in `imp/src/builtins.rs` (see §8 Q3), stock installs
     without `web_policy` loaded safely fail closed to `no_active_policy` (never
     open) with a diagnostic pointing to `[plugins]`; coordinate bundling before
@@ -1464,12 +1472,12 @@ Each item below is one disjoint, independently verifiable PR/CL with zero
     `store_reply` after `web_fetch`, relying on framing, `allow_hosts` clamping,
     and `AutoMode` scrutiny) or default `"strict_turn"` for non-interactive
     roles?
-3.  **Default bundling in `imp/`:** Approve registering `plugins/web` in
+3.  **Default bundling in `imp/`:** Approve registering `packages/web` in
     `imp/src/builtins.rs` and `imp/src/default_config.rs` (`OSS_PLUGINS`, gated
     by `IMPROMPTU_OWNER_APPROVED_CORE=1`) prior to M3.3, or keep it
     `distribution = "external-only"` and opt-in via `[plugins].paths`?
-4.  **Unifying `SafeNet` & `SafeMediaHttp`:** After M1, should `plugins/net`'s
-    `net.request.before` and `plugins/flywheel`'s `SafeMediaHttp` migrate onto
+4.  **Unifying `SafeNet` & `SafeMediaHttp`:** After M1, should `packages/net`'s
+    `net.request.before` and `packages/flywheel`'s `SafeMediaHttp` migrate onto
     `web.egress.before` (and share one IP-classification helper in an L1 crate
     without violating G1) to eliminate duplicate SSRF tables?
 5.  **Non-HTTP shell traffic & non-Linux hosts:** Should a post-M3 slice add

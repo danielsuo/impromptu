@@ -1,26 +1,26 @@
 ---
 title: External Workflows Guide
 status: landed
-summary: Composing multi-step workflows externally over imp spawn and Context.
-updated: 2026-12-22
+summary: Composing multi-step workflows externally over imp run and Context.
+updated: 2026-12-30
 ---
 
 # Impromptu Workflows Guide
 
 **Workflows sit outside `impromptu/` as external scripts (or sets of scripts
-wrapped in skills) calling `imp spawn` / `impromptu::spawn`.**
+wrapped in skills) calling `imp run` / `impromptu::spawn`.**
 
-`impromptu/` contains **only** `core/` (pure minimal core + `impromptu::spawn`),
-`plugins/` (`plugins/*`), `imp/` (`impromptu` + `:imp`), `ui/` (`impromptu_ui`
-library exposed via `imp ui` / `imp --ui`), and `eval/` (`impromptu_eval` +
-`:eval`). Multi-step workflows, DAGs, verification pipelines, and visual UIs are
-**not** built into `imp/`—there is no `workflow/` crate, workflow DSL,
-`workflow` CLI binary, `verify` crate, embedded `imp ui`, or control plane
-inside `imp/`. Workflows compose externally above `imp/` as ordinary scripts (or
-scripts wrapped in `SKILL.md` skills) calling `imp spawn` / `impromptu::spawn`,
-and UIs sit out-of-process over `Store` and `imp serve`.
+`impromptu/` separates `core/` (event microkernel + pure slot ABI contracts),
+`packages/` (`packages/*`), `imp/` (`impromptu` + `imp`), `ui/` (`impromptu_ui`
+static PWA host exposed via `imp ui`), and `eval/` (`impromptu_eval` + `eval`).
+Multi-step workflows, DAGs, and verification pipelines are **not** built into
+`imp/`—there is no `workflow/` crate, workflow DSL, `workflow` CLI binary, or
+`verify` crate inside `imp/`. Workflows compose externally above `imp/` as
+ordinary scripts (or scripts wrapped in `SKILL.md` skills) calling `imp run`
+(hidden CLI, alias `spawn`) / `imp agent` / `impromptu::spawn`, and UIs sit
+decoupled over `Store` via `imp state` and `imp ui`.
 
-For the plugin authoring guide, see `plugins/README.md`. For the standalone
+For the plugin authoring guide, see `packages/README.md`. For the standalone
 agent runtime CLI, see `imp/README.md`. For the repository roadmap and shipped
 `impromptu::spawn` + `Context` surface, see `specs/README.md` and
 `specs/architecture-roadmap.md`.
@@ -31,16 +31,17 @@ agent runtime CLI, see `imp/README.md`. For the repository roadmap and shipped
 
 Rather than embedding a workflow engine inside `imp`, external scripts or host
 code (shell, Python, TypeScript, or Rust) orchestrate bounded agent invocations
-over one typed boundary (`imp/src/spawn.rs`, `specs/architecture-roadmap.md`):
+over one typed boundary (`packages/swarm/src/spawn/`,
+`specs/architecture-roadmap.md`):
 
 ```rust
 impromptu::spawn::<In, Out>(&ctx, input) -> Result<Out, String>
-// or via transport-agnostic Target / `imp spawn` CLI:
+// or via transport-agnostic Target / `imp run` CLI:
 impromptu::spawn_target::<In, Out>(&target, input, ctx?) -> Result<Out, String>
 ```
 
 -   **Typed I/O via `JsonSchema`**: `schemars::JsonSchema` and `schema_for`
-    (`imp/src/tool.rs`) generate standard inline JSON Schemas for tool
+    (`core/src/tool/`) generate standard inline JSON Schemas for tool
     contracts. `impromptu::spawn` uses that same `JsonSchema` machinery to
     inject a terminal `return_output(Out)` tool so multi-turn tool use and
     validated structured output compose without ad-hoc text parsing.
@@ -52,23 +53,25 @@ impromptu::spawn_target::<In, Out>(&target, input, ctx?) -> Result<Out, String>
     or human-specific spawn wrapper is needed.
 -   **Optional `Context` carrier**: Bare `impromptu::spawn` takes no ceremony
     for one-offs. Pass an optional `Context` when cross-cutting policy spans
-    multiple spawns: linked trajectory `Tape`s (`plugins/tape/src/lib.rs`) under
+    multiple spawns: linked trajectory `Tape`s (`packages/tape/src/lib.rs`)
+    under
     a shared `trace_id`, shared token/cost budgets, deadlines, cancellation
     tokens, `source_factory` watchers, or host persistence plugins.
 -   **`Tape` stays per-agent, not per-workflow**: `Tape`
-    (`plugins/tape/src/lib.rs`) records one execution for debugging and
-    deterministic `imp replay`. Workflow durability—if a host ever wants
+    (`packages/tape/src/lib.rs`) records one execution for debugging and
+    deterministic `impromptu_tape::replay`. Workflow durability—if a host ever
+    wants
     crash-resume across hours—lives in the caller's own ledger, keeping `imp`
     stateless across one-shot spawns (and letting persistent `keep_alive: true`
     agents coordinate via shared `Store` and `agent://<id>` `emit_event`
     messages).
 -   **Transport-agnostic targeting**: Local ephemeral spawns run in-process or
     as `stdio` subprocesses with zero port allocation, server lifecycle, or
-    local auth overhead (making `imp spawn -p` a thin CLI caller over
+    local auth overhead (making `imp run -p` a thin CLI caller over
     `impromptu::spawn`, while `Context::run` (`ctx.run()`) and
     `keep_alive: true` spawns serve long-lived daemon/actor loops). Persistent
     or remote agents use `http://`, `https://`, or `unix://` (`NetEvents` in
-    `plugins/net/src/lib.rs`, plus optional `imp serve`).
+    `packages/net/src/lib.rs`, plus `imp state` / `imp agent`).
 -   **Polyglot bindings over JSON Schema**: Non-Rust callers keep full static
     typing across the boundary by sending JSON Schema derived from host types
     (for example, a Python `BaseModel` or `dataclass`), letting
@@ -79,27 +82,24 @@ impromptu::spawn_target::<In, Out>(&target, input, ctx?) -> Result<Out, String>
     on top of the code API instead of forcing general control flow into YAML or
     TOML.
 
-> **Status note**: Today, `imp/` ships `Context`, `Context::run`,
-> `impromptu::spawn`, transport-agnostic `Target` / `impromptu::spawn_target`
-> (`local`, `stdio://`, `http(s)://`, `unix://`), `JsonSchema` / `schema_for`
-> (`imp/src/lib.rs`), `keep_alive` + `agent://<id>` persistent actors, and
-> `ctx.route` (`imp/src/lib.rs`); `plugins/` ships `ShellTools` and
-> `LoopBreaker` (`plugins/shell/src/lib.rs`), `Skills`
-> (`plugins/skills/src/lib.rs`), `NetEvents` (`plugins/net/src/lib.rs`,
-> including `/spawn` alongside `/events`), `StoreAdapter` / `StoreRouter`
-> (`plugins/store/src/lib.rs`), `CompactingModel` / `Compaction`
-> (`plugins/compaction/src/lib.rs`), and `Tape` / standalone tape replay
-> (`plugins/tape/src/lib.rs`); and `imp/` exposes
-> `imp spawn [--target ... | --stdio] [--keep-alive]`, `imp serve`,
-> `--store <PATH>`, `--output-format json|jsonl`, and `--output-schema`. All
-> multi-step workflows (scripts or sets of scripts wrapped in skills) and any
-> visual UIs or control planes sit outside `impromptu/`.
+> **Status note**: Today, `core/` ships `Context`, `Context::run`, and
+> `core::emit` (`EmitRouter`); `packages/` ships `Turn`
+> (`packages/turn/src/lib.rs`), `Spawn` (`packages/swarm/src/lib.rs`), `Shell`
+> and `LoopBreaker` (`packages/shell/src/lib.rs`), `Skills`
+> (`packages/skills/src/lib.rs`), `NetEvents` (`packages/net/src/lib.rs`),
+> `StoreAdapter` / `StoreRouter` (`packages/store/src/lib.rs`),
+> `CompactionRuntime` (`packages/compaction/src/lib.rs`), and `Tape` /
+> `impromptu_tape::replay` (`packages/tape/src/lib.rs`); and `imp/` exposes the
+> top-level `imp {state, ui, agent}` services plus hidden
+> `imp run [-p <PROMPT>] [--keep-alive] [--state <PATH>] [--json]
+> [--output-schema <SPEC>]` (alias `spawn`). All multi-step workflows (scripts
+> or sets of scripts wrapped in skills) sit outside `imp/`.
 
 --------------------------------------------------------------------------------
 
 ## 2. `SKILL.md` Checklists vs. Code Workflows
 
-Strong models follow `SKILL.md` checklists (`plugins/skills/src/lib.rs`)
+Strong models follow `SKILL.md` checklists (`packages/skills/src/lib.rs`)
 reliably for everyday engineering tasks, so most workflows should **not** be
 rewritten in code prematurely. Promote a checklist to a code workflow over
 `impromptu::spawn` only when you need hard guarantees that prompt checklists
@@ -126,9 +126,9 @@ cannot hold:
 -   **Keep exploratory and adaptive tasks in `SKILL.md`**: Anytime judgment,
     ad-hoc troubleshooting, or frequent prose iteration dominates, a skill is
     faster to maintain and more resilient to surprises.
--   **Promote to external scripts + `imp spawn` / `impromptu::spawn` for gates,
+-   **Promote to external scripts + `imp run` / `impromptu::spawn` for gates,
     isolation, or concurrency**: Use an external script (or set of scripts)
-    calling `imp spawn` / `impromptu::spawn` when a sequence must enforce strict
+    calling `imp run` / `impromptu::spawn` when a sequence must enforce strict
     step-gating, isolate auditor/fixer context, parallelize checks, or run
     headlessly in CI.
 -   **Wrap the external workflow scripts in a thin `SKILL.md`**: You get both
@@ -142,7 +142,7 @@ cannot hold:
 ## 3. Illustrative External Pattern: `verify`
 
 Verification (`verify`) illustrates how external scripts (wrapped in a thin
-`SKILL.md`) compose deterministic stages with `imp spawn` / `impromptu::spawn`
+`SKILL.md`) compose deterministic stages with `imp run` / `impromptu::spawn`
 outside `impromptu/`:
 
 1.  **Deterministic shell stages (`0` LLM tokens)**: An external script executes
@@ -151,14 +151,14 @@ outside `impromptu/`:
     spent steering shell commands or parsing exit codes, and zero chance of
     skipping a stage or advancing past a failure.
 2.  **Bounded fix loop with fresh context**: When stage `N` fails, a bounded
-    loop (`for _ in 0..5`) invokes `imp spawn` /
+    loop (`for _ in 0..5`) invokes `imp run` /
     `impromptu::spawn::<FailureReport, FixSummary>` with only the failing log
     slice, current diff, and prior attempt notes, then re-runs from the failing
     stage. Fresh context avoids context rot from hundreds of kilobytes of
     compiler output (while `Context` can still link `Tape`s under one `trace_id`
     or pass a `Tape` explicitly if continuity is needed).
 3.  **Parallel audit gate with independent judgment**: Once every deterministic
-    stage is green, the script fans out concurrent `imp spawn` /
+    stage is green, the script fans out concurrent `imp run` /
     `impromptu::spawn::<Diff, Audit>` checks (principles adherence, boundary
     hygiene, test-oracle strength). Each auditor sees only the clean diff, stage
     receipts, and rubric—never the coder's debugging history.
@@ -168,7 +168,7 @@ outside `impromptu/`:
 
 Illustrative external caller shape over `impromptu::spawn` + `Context` (the same
 boundary is exposed over CLI as
-`imp spawn --output-schema ... --output-format json -p ...`):
+`imp run --output-schema ... --json -p ...`):
 
 ```rust
 let mut ctx = Context::new(model);

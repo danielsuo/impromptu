@@ -46,9 +46,7 @@ reconstruction, deterministic zero-I/O [`replay`], and retention pruning for
     telemetry-preserving `step.done` payload compaction + indexed `skill_usage`
     tables) alongside the coalescing `TapeTrajectory` runtime observer
     (`src/trace_db.rs`, priority `i32::MAX`) decoupled from `packages/skills` and
-    coordination `store.db`, plus the `trajectory` UI widget
-    (`assets/widget.ts`) with `All` / `Errors & Tools` / `Responses` trace
-    filter chips.
+    coordination `store.db`.
 
 ## Usage
 
@@ -73,10 +71,11 @@ assert!(report.mismatches.is_empty());
 ## Build & Test
 
 -   Library & binary targets: `:impromptu_tape` + `:impromptu-tape`
-    (`plugin.toml`, `impromptu_core`, `impromptu_store`, `rusqlite`, `chrono`,
+    (`plugin.toml`, `impromptu_core`, optional `rusqlite`, `chrono`,
     `hex`, `serde`, `serde_json`, `sha2`, `tokio`, `tokio_util`, `walkdir`)
 -   Behavioral tests: `:tape_test` (`tests/tape_test.rs`,
-    `tests/friction_test.rs`, `tests/oop_tape_test.rs`,
+    `tests/context_deltas_test.rs`, `tests/oop_tape_test.rs`,
     `tests/replay_events_test.rs`, `tests/retention_test.rs`,
-    `tests/spawn_replay_test.rs`, `tests/trace_db_test.rs`,
-    `tests/trace_test.rs`)
+    `tests/rpc_contract_test.rs`, `tests/spawn_replay_test.rs`,
+    `tests/trace_db_test.rs`, `tests/trace_test.rs`; friction tests moved to
+    `packages/insights/tests/friction_test.rs`)

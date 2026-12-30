@@ -21,8 +21,9 @@ Filesystem tools (`read_file`, `edit_file`, `glob`, `grep`) and general
     `would_refuse_fs_tool_call`) pre-checks.
 -   `src/fs.rs`: Path-jailed `read_file`, `edit_file`, `glob`, `grep`, and
     head+tail `50 KB` / `2,000`-line `0o600` temp-file spillover.
--   `src/guard.rs`: Root-jail resolution, credential path denylist, sensitive
-    glob checks, and `SearchScopePolicy`.
+-   `src/policy.rs` (with `core/src/tool/guard.rs` and `SearchScopePolicy` in
+    `src/fs.rs`): Decoupled `SafeFs` root-jail resolution, credential path
+    denylist, sensitive glob checks, and `require_read_before_edit`.
 -   `src/watcher.rs`: `notify::RecommendedWatcher` manager, `120ms` debouncer,
     `fs.changed` event emission, and `watched_paths` `Store` table sync.
 -   `src/runtime.rs`, `src/lib.rs`, `src/bin/fs.rs`: `Fs` + dual-transport

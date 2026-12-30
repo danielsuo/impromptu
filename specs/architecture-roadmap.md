@@ -2,53 +2,44 @@
 title: Core Architecture, Runtime & Harness Evolution
 status: active
 summary: Approved runtime architecture queue and human-gated harness backlog.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Core Architecture, Runtime & Harness Evolution
 
 Architectural boundaries, approved/queued runtime designs, atomic transaction
-models, and cross-harness runtime ideas across `core/`, `host/`, `plugins/*`,
-`imp/`, and `ui/`.
+models, and cross-harness runtime ideas across `core/`, `packages/*`, `imp/`,
+and `ui/`.
 
 --------------------------------------------------------------------------------
 
 ## Architectural Scope & Design Boundary
 
-**`impromptu/` separates a minimal non-LLM event kernel, host contracts,
-composable plugins, a thin CLI, and an out-of-process UI/eval plane across six
-top-level workspace directories (`core/`, `host/`, `plugins/`, `imp/`, `ui/`,
-and `eval/`):**
+**`impromptu/` separates a minimal event kernel and zero-I/O slot contracts,
+composable packages, a thin CLI, and a decoupled UI/eval plane across five
+Cargo workspace roots (`core/`, `packages/`, `imp/`, `ui/`, and `eval/`):**
 
--   `core/`: Pure, non-LLM async event kernel (`impromptu_core`: `lib.rs`,
-    `kernel.rs`, `types.rs`, `emit.rs`) with only six primitives — `Context`
-    (typed copy-on-write `Extensions`, `RunDriver`, `ForkHook`, `StateFn` /
+-   `core/`: Async event microkernel (`impromptu_core`: `lib.rs`, `kernel.rs`,
+    `types.rs`, `emit.rs`) with six primitives — `Context` (typed
+    copy-on-write `Extensions`, `RunDriver`, `ForkHook`, `StateFn` /
     `StatePutFn`), `Event` (`EventQueue`), `Func` (`Input`, `Output`, `FuncFn`
     with `on` `OR` pattern dispatch and deterministic priority ordering),
     `Source`, `emit` (`EmitRouter`, `SchemeRouter`, `EmitStatus`,
-    `EmitReceipt`), and fallible `Plugin`. Zero `Model` / `Message` / `Tool` /
-    `DoorClass` types, RPC transport, config loader, subprocess wrapper,
-    workflow engine, or UI.
--   `host/`: Shared agent host and plugin substrate (`impromptu_host`) owning
-    turn/model/tool contracts (`Model`, `ModelSlot`, `Message`, `TurnDirective`,
-    `InputHandler`, `Resources`), JSON-RPC 2.0 + MCP wire and additive v1 schema
-    lock (`core::rpc`, `core/tests/rpc_schema_v1.json`), layered config loading,
-    secret redaction, and `ConfigWatch` (`host::config`), PGID-tracked
-    subprocess isolation (`host::process`), `plugin.toml` out-of-process
-    discovery, supervision, inline hot-reload, and `RuntimeInspection`
-    (`PluginHost`, `PluginBuilder`, `Inproc`, `ExecPlugins` in `host::plugin`),
-    and fail-closed `DoorClass` / `ToolPolicy` / `ToolAuthorizer` with resource
-    scoping and untrusted-input taint clamping (`host::policy`,
-    `policy_resources`).
--   `plugins/<name>/`: Self-contained `impromptu_<name>` open-source plugin
-    crates (`compaction`, `cron`, `fs`, `gemini`, `mcp`, `models`, `net`,
-    `services`, `shell`, `skills`, `store`, `swarm`, `tape`, `telemetry`, `turn`
-    in `plugins/README.md`) exposing plain domain `core::Plugin` structs (zero
-    `*Plugin` wrapper structs, zero cross-plugin imports outside helper leaves,
-    and zero boilerplate `src/rpc.rs` outside `store`) alongside `plugin.toml`
-    out-of-process binaries over `host::rpc`. `Turn` (`plugins/turn/`) executes
-    the LLM step loop via `core::RunDriver`.
--   `plugins/store/`: Unified coordination graph and generic ORM `Store`
+    `EmitReceipt`), and fallible `Plugin` — plus the domain-free substrate
+    promoted from the deleted `host/` crate (`core::rpc` +
+    `core/tests/rpc_schema_v1.json`, `core::config`, `core::redact`,
+    `core::watch`, `core::child`, `core::plugin`, `core::stack`,
+    `core::contracts`) and pure zero-I/O slot ABI contracts
+    (`core::{agent,pkg,protocol,state,tool}`). Zero SQL/storage engines,
+    workflow engine, domain policy, or UI.
+-   `packages/<name>/`: Self-contained `impromptu_<name>` open-source crates
+    (34 `plugin.toml` crates plus 4 v2 `package.toml` packages — see
+    `packages/README.md`) exposing plain domain `core::Plugin` structs (zero
+    `*Plugin` wrapper structs, zero L2 sibling imports) alongside `plugin.toml`
+    out-of-process binaries over `core::rpc`. `Turn` (`packages/turn/`) executes
+    the LLM step loop via `core::RunDriver`, and `packages/services/` owns
+    `PluginHost`, `ToolPolicy`, `Rbac`, `settings_patch`, and `auto_update`.
+-   `packages/store/`: Unified coordination graph and generic ORM `Store`
     (`impl core::Plugin`; tag-native `Node.tags` replacing `Node.kind` and
     absorbing the retired `plugins/tags/` crate, directed `Edge`s, append-only
     `StoreEvent`s, content-addressed blobs, and plugin-owned typed tables via
@@ -64,7 +55,7 @@ and `eval/`):**
     simulation, multi-store `StoreAdapter` / `AttachedStore` / `StoreSlot`,
     `StoreRouter`, and `StoreWatcher` — converging to a strictly domain-free
     substrate as remaining domain helpers relocate to owning plugins.
--   `plugins/swarm/`: Store-free agent spawning (`Spawn`, `SpawnLimits`, PGID
+-   `packages/swarm/`: Store-free agent spawning (`Spawn`, `SpawnLimits`, PGID
     `process` lifecycle, rolling `agent_reload`, and `turn.error` /
     `loop_breaker.escalate` escalation; `default = []`, zero `rusqlite`) plus
     opt-in `store`-feature symmetric `N`-human + `M`-agent Store coordination
@@ -73,21 +64,20 @@ and `eval/`):**
     `impromptu-swarm`), absorbing multi-agent supervision and lifecycle rules
     out of `imp/`.
 -   `imp/`: Thin open-source `imp` CLI binary and runtime composer (`impromptu`)
-    assembling `core/` + `host/` + `plugins/*` (`run`, `emit`, `serve`, `repl`,
-    `ui`, `plugin`, `inspect`, `upgrade`, unified `AgentServices::init`, and
-    detached `impromptu-store` / `impromptu-ui` peer daemon helpers — zero
-    `rusqlite`, `nix`, embedded supervisor/lifecycle, or UI crate dependency).
--   `ui/` & `ui/tmux/`: Standalone, out-of-process HTTP + SSE Store and Agent
-    inspector (`impromptu-ui`: `@imp/*` SDK, zero-dep `<imp-*>` Web Components,
-    `ui/layouts/*.tmux` presets and floating widgets, Store-persisted
-    `TmuxState`, `SharedWorker` SSE mux, Aux Pane, unified `Inbox`, Runtime
-    Inspector, Onboarding, proactive learning, `pet UI`, Command Palette with
-    LLM fallback, `[[themes]]` plugins, Selection Bus, strict-CSP `<imp-frame>`
-    (`/api/frame/{cap}`) with capability-gated `window.impFrame` (`dispatch` /
-    `state`), remote `--auth-token` gating, opt-in hot reload, 1-click `[dev]`
-    rebuild, `[upgrade]` / `UpstreamUpdateChecker`, live `TraceDb` SSE turn
-    deltas, and separated `Conversation` vs. `Tape` views) above minimal
-    domain-free `ui/tmux/` (`EventQueue`, zero `core/` coupling).
+    assembling `core/` + `packages/*` + `impromptu_ui` with 10 top-level
+    commands (`Lifecycle:` `up`, `down`, `status`, `upgrade`; `Services:`
+    `state`, `ui`, `agent`; `Configure:` `pair`, `secret`, `pkg`), hidden `run`
+    and `inspect` commands, the `imp up` triad supervisor (`state`, `ui`, and
+    live `lead` agent), and zero direct `rusqlite` dependency.
+-   `ui/`: Stateless static PWA host (`impromptu_ui` / `impromptu-ui`,
+    `ui/src/static_host.rs`, `ui/manifest/`, `ui/embedded_assets/`, zero normal
+    `packages/*` deps) and 3-layer `@imp/{theme,core,components}` ES2022
+    frontend engine (zero-dep Light-DOM `<imp-*>` Web Components, strict-CSP
+    `<imp-frame>` at `/api/frame/{cap}` with capability-gated
+    `window.impFrame`, remote `--auth-token-env` gating, `[ui].device_auth =
+    true` loopback default, and default-on hot reload), serving the canonical
+    Workbench shell (`packages/workbench/ui/`) and peer `packages/*/ui/`
+    bundles against `packages/store_http/`.
 -   `eval/`: Generic isolated `tasks × candidates × trials` sparse-grid runner
     (`impromptu_eval` + `eval`). *(Downstream adapters live outside the OSS
     workspace and are tracked separately.)*
@@ -96,10 +86,10 @@ and `eval/`):**
     `workflow/` crate, workflow DSL, `workflow` CLI, or UI inside `core/`.
     Workflows sit outside `impromptu/` as plain code or scripts (wrapped in
     skills) composing `imp run` / `Spawn` and `Store` (see
-    `specs/workflows.md`), and `ui/` / `ui/tmux/` sit out-of-process as
-    symmetric peers alongside `imp` and `impromptu-store`.
+    `specs/workflows.md`), and `ui/` sits decoupled as a static host peer
+    alongside `imp state` and `imp agent`.
 
--   **Strict OSS purity**: Nothing under `core/`, `host/`, `imp/`, `plugins/`,
+-   **Strict OSS purity**: Nothing under `core/`, `imp/`, `packages/`,
     `ui/`, `eval/`, `skills/`, or `specs/` may reference downstream tools,
     private hosts, proprietary RPCs, non-OSS paths, or private symbols
     (`verifiers/doctor.sh` and `verifiers/pre_push_audit.sh` enforce zero
@@ -121,7 +111,7 @@ hierarchies:
 -   **Symmetry**: `EmitRouter` exposes uniform local and remote URI dispatch;
     humans (`human:<id>`) and agents (`agent:<id>`) participate as symmetric
     actors on `Store`; `Plugin`s run identically in-process and out-of-process
-    over `host::rpc` (and `Store` commit hooks run identically in-process and in
+    over `core::rpc` (and `Store` commit hooks run identically in-process and in
     standalone `impromptu-store`); and multi-agent swarms emerge symmetrically
     from `Context` + `Store` + `Spawn` with no privileged orchestrator object.
 
@@ -133,10 +123,10 @@ hierarchies:
 leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
 
 1.  **General `Turn` step recovery, `ModelSlot` / `ModelRouter` hot-swap, shared
-    `QuotaGuard` marks & spare-quota scheduling (`plugins/turn/`,
-    `plugins/models/`, `plugins/gemini/`, `plugins/swarm/`, `host/`)**:
+    `QuotaGuard` marks & spare-quota scheduling (`packages/turn/`,
+    `packages/models/`, `packages/gemini/`, `packages/swarm/`, `imp/`)**:
     -   Unify `model.call`, `model.error`, `tool.error`, and `turn.error` in
-        `plugins/turn/` under three generic step directives —
+        `packages/turn/` under three generic step directives —
         `Retry { after_ms }`, `Park { reason, wake_on, wake_after_ms }`, and
         `Fail` — keeping `core/` untouched and `Turn` swap-free while keeping
         in-memory tape and tool results intact across retries and parked wakes
@@ -146,7 +136,7 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
         on every step, a `model.swap` `Func` swaps `ModelSlot(new_model)` via
         `Output.extensions` (persisting session model metadata via `StateFn` and
         waking parked turns) even with a bare `Model` and no router required.
-    -   Layer `ModelRouter` (`impl host::Model` in `plugins/models/`) as a
+    -   Layer `ModelRouter` (`impl host::Model` in `packages/models/`) as a
         purely additive combinator for multi-endpoint routing across quota,
         cost, and task policies, in-call `429` failover without pausing `Turn`
         unless all eligible tiers fail, and hedged stream racing via
@@ -158,22 +148,23 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
         bare-`Model` `ModelSlot` swaps, `ModelRouter` failover, `Context::fork`,
         and session reloads.
     -   Have `QuotaGuard` (`impl core::Plugin` on `model.{call,error,done}` in
-        `plugins/models/`) own shared `quota.mark.*` state in `StateFn` /
+        `packages/models/`) own shared `quota.mark.*` state in `StateFn` /
         `Store`, budget/usage caps, proactive pre-call `Park` when sibling
         agents mark a pool throttled, post-error `Retry` / `Park` directives,
         and jittered `quota.cleared` recovery; add spare-quota backlog
-        scheduling near quota reset windows in `plugins/swarm/`.
+        scheduling near quota reset windows in `packages/swarm/`.
 2.  **URI-inferred `EmitRouter` actor topology, configurable warm `inproc://`
-    forks, ephemeral `Store` & domain-free `plugins/store/` (`core::emit`,
-    `plugins/swarm/`, `plugins/store/`, `plugins/net/`, `plugins/tape/`,
-    `host/`, `ui/`)**:
-    -   Collapse `ActorEndpoint` (`plugins/swarm/src/actors.rs`) and `SpawnMode`
-        (`plugins/swarm/src/spawn.rs`) enums into plain URI strings
+    forks, ephemeral `Store` & domain-free `packages/store/` (`core::emit`,
+    `packages/swarm/`, `packages/store/`, `packages/net/`, `packages/tape/`,
+    `imp/`, `ui/`)**:
+    -   Collapse `ActorEndpoint` (`packages/swarm/src/actors.rs`) and
+        `SpawnMode`
+        (`packages/swarm/src/spawn.rs`) enums into plain URI strings
         (`inproc://`, `proc://`, `stdio://`, `unix://`, `http(s)://`, `ui://`,
         `store://`, `agent://`). Owning plugins register scheme handlers on
-        `core::EmitRouter` (`plugins/net/` for `http(s)://`, `plugins/swarm/`
+        `core::EmitRouter` (`packages/net/` for `http(s)://`, `packages/swarm/`
         for `inproc://`, `proc://`, `stdio://`, `unix://`, and `agent://`,
-        `plugins/store/` for `store://`, and `ui/` for `ui://`), while `Spawn`
+        `packages/store/` for `store://`, and `ui/` for `ui://`), while `Spawn`
         executes spawnable schemes (`inproc://`, `proc://`) without mode enums
         and external actors join the same `Store` with zero local process
         supervision.
@@ -187,36 +178,37 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
     -   Default to a zero-setup ephemeral `Store` (`:memory:` or auto-temp
         `store.db`) when unconfigured, and ignore `@mention` tokens inside
         Markdown code blocks in `WakeRouter`.
-    -   Relocate remaining domain modules and defaults out of `plugins/store/`
+    -   Relocate remaining domain modules and defaults out of `packages/store/`
         (actors, conversation and steer helpers, dependency-cycle and readiness
         rules, external source connectors, UI widget and plugin-registry
         schemas, node/tag dedup merges, and domain-specific `ProtectedWrites` /
-        spawn-role defaults) into owning crates (`plugins/swarm/`,
-        `plugins/tape/`, `host/`, `ui/`, and out-of-tree adapter plugins) so
+        spawn-role defaults) into owning crates (`packages/swarm/`,
+        `packages/tape/`, `packages/services/`, `ui/`, and out-of-tree adapter
+        plugins) so
         `Store` stays strictly domain-free (`Node`, `Edge`, `StoreEvent`,
         `Precondition` / `CommitOp` CAS, `StateFn`, `StoreWatcher`, generic ORM
         tables, and generic principal/HMAC/ACL enforcement).
-3.  **Standalone non-prescriptive `plugins/workspace/` (`plugins/workspace/`,
-    `plugins/swarm/`)**:
-    -   Create `plugins/workspace/` (`Workspace` implementing `core::Plugin`)
+3.  **Standalone non-prescriptive `packages/workspace/` (`packages/workspace/`,
+    `packages/swarm/`)**:
+    -   Create `packages/workspace/` (`Workspace` implementing `core::Plugin`)
         with a pluggable `WorkspaceBackend` trait (`GitWorktree` and `TempDir`
         in-tree, with additional VCS backends supplied by out-of-tree plugins)
         and generic workspace lifecycle tools (`create` / `fork`, `list`,
         `diff`, `sync`, `merge`, and `gc` refusing dirty deletion unless
         `force: true`).
     -   Decouple workspace management from `Spawn` so single-agent, CLI, and
-        multi-agent runs invoke it on equal footing and `plugins/swarm/` calls
+        multi-agent runs invoke it on equal footing and `packages/swarm/` calls
         `WorkspaceBackend` optionally — with zero prescriptive auto-isolation or
         forced merge rules (the model/agent chooses whether to inherit `cwd`,
         fork a workspace, sync, or merge).
 4.  **In-turn `advisor` consultation tool & branch-local cache-sticky
-    virtual-model state (`plugins/models/`, `plugins/tape/`)**:
+    virtual-model state (`packages/models/`, `packages/tape/`)**:
     -   Add a mid-turn `advisor` consultation tool enabling a fast/cheap
         executor model to query a stronger advisor model with current
         `TurnState` message and tool context without mutating `ModelSlot` or
         losing turn-loop state.
     -   Layer branch-local virtual-model router state onto `ModelRouter` with
-        `(session, branch)`-keyed `StateFn` persistence in `plugins/tape/` /
+        `(session, branch)`-keyed `StateFn` persistence in `packages/tape/` /
         `Store`, separating logical model selection on the session tape from
         per-message physical dispatch using cache-sticky routing reasons (`user`
         | `continuation` | `retry` | `direct`) that survive `Context::fork`
@@ -240,9 +232,9 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
     direct plugin dependencies (`impromptu_services`, `impromptu_store`,
     `impromptu_swarm`, and `impromptu_turn` in `imp/`, plus `models`,
     `services`, `skills`, `store`, and `telemetry` in `ui/`) onto pure
-    `[plugins]` `host::rpc` configuration (including streaming `store/watch` and
+    `[plugins]` `core::rpc` configuration (including streaming `store/watch` and
     `impromptu-turn`).
--   **`[P2]` Automated release-channel packaging (`imp/`, `plugins/services/`,
+-   **`[P2]` Automated release-channel packaging (`imp/`, `packages/services/`,
     `ui/`)**: Package versioned prebuilt release artifacts and channel manifests
     to feed the shipped `[upgrade]` / `AutoUpdateRunner` pipeline.
 -   **`[P2]` Content-addressed CoW workspaces, `snapshot_session` transcript
@@ -273,8 +265,8 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
     (KV-cache-stable) or single-turn `transient: true` `<system-reminder>`
     injections and pipeline `errorProcessors` steer budgets and provider-error
     recovery without polluting visible transcripts. Decide whether to implement
-    these strictly via `state_patch` / `TurnDirective` in `plugins/skills/` and
-    `plugins/turn/` `Func`s, or avoid automatic mid-turn prompt injection in
+    these strictly via `state_patch` / `TurnDirective` in `packages/skills/` and
+    `packages/turn/` `Func`s, or avoid automatic mid-turn prompt injection in
     favor of explicit skill loading.
 
 ### Atomic Multi-Event Transactions
@@ -283,13 +275,13 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
     `Store::commit` runs `Precondition`s and multi-op `CommitOp` batches
     atomically with `store.commit.before` read-recording / write-overlay
     `StateFn` checks and post-commit `store.commit.after` replay
-    (`plugins/store/src/hooks.rs`), whereas `core/` pops one `Event` at a time
+    (`packages/store/src/hooks.rs`), whereas `core/` pops one `Event` at a time
     from `EventQueue` (`BTreeMap` priority/sequence order) and
     `Context::dispatch_event` eagerly calls `apply_output` after each matching
     `Func` — allowing partial single-event mutation if a later `Func` errors,
     interleaving across separate queued events, and no multi-event rollback:
     -   *Case A — Shared durable multi-mutation (`Store::commit`)*: Shipped in
-        `plugins/store/src/hooks.rs` (atomic CAS `Precondition`s, multi-op
+        `packages/store/src/hooks.rs` (atomic CAS `Precondition`s, multi-op
         `CommitOp`s, `store.commit.before` read-recorded CAS checks and folded
         `state_patch` writes, and monotonic post-commit `store.commit.after`
         outbox with `store.commit.apply` follow-up commits).
@@ -342,14 +334,14 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
     `accept` / `discard`), git-diff-driven Phase-2 memory consolidation that
     audits workspace deltas instead of full blobs, automated prompt/skill audits
     flagging stale or contradicting instructions, and 3-way hash drift tracking
-    on forked skills (`plugins/compaction/`, `plugins/skills/`).
+    on forked skills (`packages/compaction/`, `packages/skills/`).
 -   **`[P1]` Adaptive `auto:N` tool-schema deferral, batch/denial lifecycle
     hooks & turn critical-path probes** *(Sources: Claude Code tool search and
     hooks; Pi BM25 `searchTools`; Rust swarm harness; OpenAI Codex
     `MilestoneWatches`)*: Defer non-core MCP and plugin tool schemas behind
     on-demand search (e.g., BM25 lookup with `alwaysLoad` pins) once tool
     definitions exceed a configurable `auto:N` context-budget threshold
-    (`plugins/mcp/`, `plugins/turn/`); explore subcommand-filtered lifecycle
+    (`packages/mcp/`, `packages/turn/`); explore subcommand-filtered lifecycle
     hooks (`if` matchers, `PostToolBatch` running once after a parallel tool
     batch, `PermissionDenied` with `retry: true`, `PreSkillShellCommand`, and
     `FileChanged`), bounded-parallel read-tool waves with grace-period
@@ -375,7 +367,7 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
 -   **`[P2]` Workspace `Spotlight` hot-swap, per-workspace port blocks &
     selective worktree seeding** *(Sources: Conductor; Claude Code
     `WorktreeCreate` / `WorktreeRemove` and `.worktreeinclude`)*: Optional
-    extensions atop `plugins/workspace/`: checkpointed one-way worktree-to-root
+    extensions atop `packages/workspace/`: checkpointed one-way worktree-to-root
     `Spotlight` syncing so heavy singletons (build daemons, container stacks,
     single-port databases, hot-reload dev servers) stay warm in the repo root
     across parallel agent worktrees, deterministic per-workspace port-range

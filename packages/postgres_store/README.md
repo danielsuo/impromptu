@@ -1,8 +1,9 @@
 # `postgres_store` (`impromptu_postgres_store`)
 
 Pure-Rust PostgreSQL `StoreBackend` plugin and `core::rpc` server
-(`impromptu-postgres-store`) built strictly atop `impromptu_store`
-(`default = []`, zero `rusqlite` dependency) and `impromptu_core`. Implements
+(`impromptu-postgres-store`) built strictly atop `impromptu_core`
+(`impromptu_core::state`; zero `rusqlite` and zero normal `impromptu_store`
+dependency; `impromptu_store` is dev-only for conformance tests). Implements
 the canonical `[contracts] store = 1` surface alongside the zero-config
 SQLite/memory reference implementations; follow
 `packages/store/skills/store/SKILL.md` when changing backend semantics or public
@@ -50,7 +51,7 @@ APIs.
   server-hostname verification (`verify-full` fail-closed semantics) for
   `sslmode=require`, `verify-ca`, and `verify-full`.
 - **CLI & config wiring (`src/server.rs`):** Serve via
-  `IMP_POSTGRES_URL="postgres://..." imp store --backend postgres` (prefer
+  `IMP_POSTGRES_URL="postgres://..." imp state --backend postgres` (prefer
   `IMP_POSTGRES_URL` over `--database-url` when the URI contains a password so
   credentials stay out of process `argv`), `impromptu-postgres-store --config`,
   or configure `[store] backend = "postgres"` (or `"postgres_store"`) with

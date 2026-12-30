@@ -2,7 +2,7 @@
 title: Plugin Setup, Secret Storage & Proactive Readiness
 status: active
 summary: Declarative plugin.toml [setup], DoorClass::OneWay install recipes, keychain/vault secrets, and readiness UX.
-updated: 2026-12-23
+updated: 2026-12-30
 ---
 
 # Plugin Setup, Secret Storage & Proactive Readiness
@@ -14,7 +14,7 @@ recipes, non-interactive auth probes and OAuth/device-code login, three-tier
 environment fallback) governed by seven hard security invariants, the six-state
 `PluginSetupState` machine, proactive Workbench Setup Banner and auto-clearing
 `INBOX_KIND_SETUP_REQUIRED` `Inbox` cards, fail-closed write-only HTTP API, and
-`imp plugin {setup,status}`, `imp secret`, and `imp doctor` CLI commands.
+`imp pkg setup`, `imp secret`, and `imp status --check` CLI commands.
 
 Companion specs: [`specs/agent-runtimes.md`](agent-runtimes.md),
 [`specs/tool-access.md`](tool-access.md), [`specs/trust.md`](trust.md),
@@ -23,17 +23,17 @@ Companion specs: [`specs/agent-runtimes.md`](agent-runtimes.md),
 ## 1. Scope & Kernel Boundaries
 
 `[setup]` is a general plugin-platform contract shared identically by API-only
-model providers (`plugins/gemini` using `GEMINI_API_KEY` at
-`plugins/models/src/gemini/contract.rs:66`, `openai`, `anthropic`), peer agent
-runtimes (`claude`, `codex`, `acp`, `muse`), SaaS connectors (`plugins/github`
-using `GITHUB_TOKEN` at `plugins/github/plugin.toml:45`), local-binary tools
-(`plugins/speech2text`), downstream overlay plugins, and third-party
+model providers (`packages/gemini` using `GEMINI_API_KEY` at
+`packages/models/src/gemini/contract.rs:66`, `openai`, `anthropic`), peer agent
+runtimes (`claude`, `codex`, `acp`, `muse`), SaaS connectors (`packages/github`
+using `GITHUB_TOKEN` at `packages/github/plugin.toml:45`), local-binary tools
+(`packages/speech2text`), downstream overlay plugins, and third-party
 out-of-process (OOP) plugins:
 
 1. **L0 `core/` (declarative schema, redaction & child-env boundary only):**
    - `core/src/plugin/manifest.rs:286` (`PluginManifest`) adds `setup:
      Option<ManifestSetup>`, validated at parse time in
-     `core/src/plugin/validate.rs:39` and exported in `imp plugin schema`.
+     `core/src/plugin/validate.rs:39` and exported in `imp pkg schema`.
    - `core/src/redact.rs:69,90,99` extends `redact_secrets`, `redact_json`, and
      `redact_json_with_extra_keys` with an in-memory `Zeroizing` exact-literal
      secret registry.
@@ -42,17 +42,17 @@ out-of-process (OOP) plugins:
      child-environment injection for a single spawn call.
    - Zero keychain, AEAD vault I/O, installer execution, `Inbox`, or HTTP code
      lives in `core/`.
-2. **`plugins/services` (secret storage, readiness evaluation & receipts):**
+2. **`packages/services` (secret storage, readiness evaluation & receipts):**
    Owns `SecretStore`, `SetupEvaluator` (extending `PluginRuntimeStatus` and
    `compute_spawn_hash` at
-   `plugins/services/src/plugin_host/types.rs:21,167`), `DoorClass::OneWay`
-   (`plugins/turn/src/turn/model.rs:312`) recipe execution with
+   `packages/services/src/plugin_host/types.rs:21,167`), `DoorClass::OneWay`
+   (`packages/turn/src/turn/model.rs:312`) recipe execution with
    `state_dir()/setup_receipts.json` (`core/src/config.rs:293`), and 1:1
    deduplicated `INBOX_KIND_SETUP_REQUIRED` lifecycle
-   (`plugins/services/src/inbox.rs:41`).
+   (`packages/services/src/inbox.rs:41`).
 3. **Workbench (`ui/src/`) & CLI (`imp/src/cli/`):** Render one schema across
    `/api/plugins` (`ui/src/api.rs:522`), `/api/settings` (`:457`, extending
-   `"x-secret"` and `"x-door"` in `plugins/services/src/settings.rs:643,794`),
+   `"x-secret"` and `"x-door"` in `packages/services/src/settings.rs:643,794`),
    `/api/inbox` (`:574`), `/api/onboarding` (`:593`), and `imp` subcommands.
 
 ## 2. Declarative `plugin.toml [setup]` Contract
@@ -64,8 +64,8 @@ out-of-process (OOP) plugins:
 
 | Stanza | Fields | Runtime & Validation Semantics |
 |---|---|---|
-| **`[setup]`** | `require_any_binary: bool` (default `false`), `docs_url?: String` (HTTPS), `last_verified?: String` (`YYYY-MM-DD`), `update_instructions?: String` (`1..=1024` bytes) | Top-level setup and onboarding metadata (`deny_unknown_fields`). When `require_any_binary = true`, at least one `[[setup.requires_binaries]]` entry MUST be installed and satisfy `min_version` / `identity_match`, even when individual entries set `optional = true` (used by multi-preset plugins such as `plugins/acp` so a fresh enable with zero preset CLIs installed evaluates to `NeedsBinary` rather than falling through to `NeedsAuth`). For harness provider plugins (`[contracts]` `agent_runtime` or `model_provider`), `docs_url`, `last_verified` (fresh within `<= 90` UTC days), and `update_instructions` are required (§2.4). |
-| **`[[setup.steps]]`** | `id: String` (unique plugin ident, `<= 64`), `kind: "detect" \| "install" \| "auth" \| "secret" \| "verify"`, `title: String` (`1..=128` bytes), `body: String` (`1..=1024` bytes), `url?: String` (HTTPS), `url_label?: String` (`1..=64` bytes, requires `url`), `secret_key?: String` (must match a declared `[[setup.secrets]].key`), `optional: bool` (default `false`) | Ordered simplest-happy-path onboarding flow (at most 12 steps, `deny_unknown_fields`), served as the single source of truth over `GET /api/plugins/setup` and `imp plugin setup <id>`. Evaluated into `SetupStepStatus` (`complete \| skipped \| action_required \| optional \| pending`) plus `can_override` and non-secret `detail`. |
+| **`[setup]`** | `require_any_binary: bool` (default `false`), `docs_url?: String` (HTTPS), `last_verified?: String` (`YYYY-MM-DD`), `update_instructions?: String` (`1..=1024` bytes) | Top-level setup and onboarding metadata (`deny_unknown_fields`). When `require_any_binary = true`, at least one `[[setup.requires_binaries]]` entry MUST be installed and satisfy `min_version` / `identity_match`, even when individual entries set `optional = true` (used by multi-preset plugins such as `packages/acp` so a fresh enable with zero preset CLIs installed evaluates to `NeedsBinary` rather than falling through to `NeedsAuth`). For harness provider plugins (`[contracts]` `agent_runtime` or `model_provider`), `docs_url`, `last_verified` (fresh within `<= 90` UTC days), and `update_instructions` are required (§2.4). |
+| **`[[setup.steps]]`** | `id: String` (unique plugin ident, `<= 64`), `kind: "detect" \| "install" \| "auth" \| "secret" \| "verify"`, `title: String` (`1..=128` bytes), `body: String` (`1..=1024` bytes), `url?: String` (HTTPS), `url_label?: String` (`1..=64` bytes, requires `url`), `secret_key?: String` (must match a declared `[[setup.secrets]].key`), `optional: bool` (default `false`) | Ordered simplest-happy-path onboarding flow (at most 12 steps, `deny_unknown_fields`), served as the single source of truth over `GET /api/plugins/setup` and `imp pkg setup <id>`. Evaluated into `SetupStepStatus` (`complete \| skipped \| action_required \| optional \| pending`) plus `can_override` and non-secret `detail`. |
 | **`[[setup.requires_binaries]]`** | `name: String`, `binary: String`, `config_key?: String` (e.g. `"binary_path"`), `version_args: Vec<String>` (default `["--version"]`), `version_regex?: String`, `identity_match?: String` (regex rejecting PATH collisions such as a non-OpenAI `codex`), `min_version?: String` (SemVer), `optional: bool` (default `false`), `any_of?: String` (named group requiring `>= 1` present member), `docs_url?: String` (HTTPS), `install.<os>?: Vec<InstallRecipe>`, `uninstall.<os>?: Vec<InstallRecipe>`, `manual_uninstall_instructions?: String` (`<os>` in `macos \| linux \| windows`) | **Probe (`DoorClass::Read`):** Resolves `[plugins.<id>].<config_key>` override or `PATH`, executes direct `argv` (`version_args`, no shell, `<= 3s` timeout, scrubbed env), checks `identity_match` then `version_regex` against `min_version`. **Install / Uninstall (`DoorClass::OneWay`):** Never auto-runs on `plugin enable`, `plugin add`, or startup; always requires explicit human confirmation after previewing the exact command, package manager, and `docs_url` (plus `[Copy command]`; fails closed with `E_OFFLINE_ONE_WAY` when offline). |
 | **`InstallRecipe`** *(element of `install.<os>` / `uninstall.<os>`)* | `id: String` (`^[a-z][a-z0-9_-]{0,31}$`), `label?: String` (required on `install`), `manager?: String` (`"brew" \| "npm" \| "winget" \| "apt" \| "dnf" \| "pacman" \| "cargo" \| "pipx" \| "uv" \| "script"`), `cmd?: Vec<String>`, `shell?: String`, `requires_bin?: String`, `docs_url?: String` (HTTPS) | `cmd` and `shell` are strictly mutually exclusive (exactly one required). Direct package-manager `cmd` recipes rank ahead of `shell` recipes whenever `requires_bin` is on `PATH`. Every `install.<os>` recipe `id` MUST have a matching `uninstall.<os>` recipe `id` or non-empty `manual_uninstall_instructions`. |
 | **`[setup.auth]`** | `label: String`, `probe_cmd?: Vec<String>`, `probe_rpc?: String` (e.g. `"agent_runtime/auth_status"`), `probe_format: "exit_code" \| "json"` (default `"exit_code"`), `ok_json_path?: String` (required when `probe_format = "json"` and exit code alone is insufficient), `login_cmd?: Vec<String>`, `device_login_cmd?: Vec<String>`, `logout_cmd?: Vec<String>`, `satisfies_secrets: Vec<String>` (default `[]`), `docs_url?: String` (HTTPS), `help?: String` | `probe_cmd` and `probe_rpc` are mutually exclusive (exactly one required); probes run non-interactively (`<= 3s`, zero browser launches, scrubbed env). Models **"OAuth login OR API key"** symmetrically: a passing auth probe satisfies every secret in `satisfies_secrets` declared with `required = "unless_auth"`; conversely, a present valid `"unless_auth"` secret satisfies `[setup.auth]` without forcing OAuth. Remote/headless sessions prefer `device_login_cmd` and stream the verification URL and one-time code. |
@@ -76,9 +76,9 @@ out-of-process (OOP) plugins:
 
 ### 2.2 Mandatory Static Validation & Anti-Bypass Rules
 
-`core/src/plugin/validate.rs`, `imp plugin check --strict`
-(`imp/src/cli/plugin_check.rs:49`), and
-`skills/create-plugin/scripts/scaffold.py` fail closed (zero silent
+`core/src/plugin/validate.rs`, `imp pkg check --strict`
+(`imp/src/cli/plugin_check.rs`), and `imp pkg init`
+(`skills/create-package/SKILL.md`) fail closed (zero silent
 `unwrap_or_default()`) on any of the following:
 
 1. **Shell-in-`cmd` anti-bypass:** Any recipe `cmd` (or `probe_cmd` /
@@ -94,15 +94,15 @@ out-of-process (OOP) plugins:
 2. **Paired uninstall & receipt integrity:** Every `install.<os>` recipe `id`
    must pair with an `uninstall.<os>` recipe of the same `id` or explicit
    `manual_uninstall_instructions`. When an install recipe succeeds,
-   `plugins/services` appends an entry to `state_dir()/setup_receipts.json`
+   `packages/services` appends an entry to `state_dir()/setup_receipts.json`
    (`0600` mode); `uninstall` executes only the receipt-matched `recipe_id` and
    refuses to remove pre-existing user-installed binaries unless `--force` is
-   confirmed under `DoorClass::OneWay`. `imp plugin disable` leaves binaries
-   and secrets intact; `imp plugin remove` prompts separately for
+   confirmed under `DoorClass::OneWay`. `imp pkg disable` leaves binaries
+   and secrets intact; `imp pkg uninstall` prompts separately for
    receipt-matched binary uninstall and secret deletion.
 3. **Optional-only binary guard:** If `[[setup.requires_binaries]]` is
    non-empty and every entry has `optional = true` with no `any_of` group and
-   `require_any_binary = false`, `imp plugin check --strict` emits a warning
+   `require_any_binary = false`, `imp pkg check --strict` emits a warning
    prompting `require_any_binary = true` unless the binaries are genuinely
    auxiliary accelerators.
 4. **Secret key, URL & interpolation hygiene:** Reject duplicate `key` or
@@ -141,7 +141,7 @@ Receipt file format (`state_dir()/setup_receipts.json`, zero secrets):
 
 ### 2.3 Normative `plugin.toml [setup]` Examples
 
-#### Example A — `plugins/claude/plugin.toml` (CLI + OAuth or API key + internal `[config_schema]`)
+#### Example A — `packages/claude/plugin.toml` (CLI + OAuth or API key + internal `[config_schema]`)
 
 ```toml
 name = "claude"
@@ -222,7 +222,7 @@ max_budget_usd = { type = ["number", "null"], minimum = 0 }
 disable_native_cron = { type = "boolean", default = false, description = "Set CLAUDE_CODE_DISABLE_CRON=1 for ephemeral or sandboxed sessions." }
 ```
 
-#### Example B — `plugins/codex/plugin.toml` (Binary identity check + device-code login)
+#### Example B — `packages/codex/plugin.toml` (Binary identity check + device-code login)
 
 ```toml
 name = "codex"
@@ -287,7 +287,7 @@ help_url = "https://platform.openai.com/api-keys"
 description = "Optional when signed in with `codex login`; required for headless API-key billing."
 ```
 
-#### Example C — `plugins/acp/plugin.toml` (Multi-preset `require_any_binary = true`)
+#### Example C — `packages/acp/plugin.toml` (Multi-preset `require_any_binary = true`)
 
 ```toml
 name = "acp"
@@ -367,7 +367,7 @@ description = "Shared with the peer `gemini` model provider plugin when granted.
 #### Example D — Plain API-Only Model Provider (`ModelDecl.schemes`, Zero Binaries)
 
 Uses `ModelDecl.schemes` (`core/src/plugin/protocol.rs:278-286`) and works
-identically for `plugins/gemini`, `openai`, `anthropic`, `plugins/github`, and
+identically for `packages/gemini`, `openai`, `anthropic`, `packages/github`, and
 third-party OOP connectors:
 
 ```toml
@@ -403,8 +403,8 @@ validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header
 
 Harness provider plugins are identified structurally by declaring
 `agent_runtime` or `model_provider` in `[contracts]`
-(`PROVIDER_CONTRACTS` in `plugins/services/src/plugin_setup/onboarding.rs`).
-L1 coordinator plugins (`plugins/agents`, `plugins/models`) omit those
+(`PROVIDER_CONTRACTS` in `packages/services/src/plugin_setup/onboarding.rs`).
+L1 coordinator plugins (`packages/agents`, `packages/models`) omit those
 provider contracts and remain enabled by default. (For live, authoritative
 onboarding text and URLs, read each provider's `plugin.toml` directly; the
 snippets in §2.3 are abbreviated schema illustrations.)
@@ -413,11 +413,11 @@ snippets in §2.3 are abbreviated schema illustrations.)
    manifest MUST explicitly declare `default_enabled = false` at the top level
    and on every `[[groups]]` entry. Disabled providers are not spawned or
    probed during `PluginHost` startup, produce zero `setup_required` Inbox
-   cards, and report zero `imp doctor` issues. User config
+   cards, and report zero `imp status --check` issues. User config
    (`[plugins.<id>] enabled = true`) overrides the default without mutating
    the reported manifest `default_enabled`. Disabling a provider never deletes
    stored `SecretStore` keys; rotating a key via
-   `PUT /api/plugins/{id}/secrets` or `imp secret set <KEY> --plugin <id>`
+   `PUT /api/plugins/{id}/secrets` or `imp secret set <KEY> --pkg <id>`
    overwrites atomically with no server restart.
 2. **Single source of truth:** Each provider's `[setup]` MUST declare
    `docs_url`, `last_verified`, `update_instructions`, and ordered
@@ -431,7 +431,7 @@ snippets in §2.3 are abbreviated schema illustrations.)
    NOT hardcode duplicate provider console URLs or verbatim onboarding copy
    outside `plugin.toml`.
 3. **API & CLI projection:** `GET /api/plugins/setup` (and
-   `imp plugin setup <id>` in text and `--json` modes) returns
+   `imp pkg setup <id>` in text and `--json` modes) returns
    `PluginSetupReport` with `default_enabled`, `is_harness_provider`,
    enriched `secrets[]` (`label`, `key_prefix`, `format_hint`,
    `find_instructions`, `update_instructions`, `validate`,
@@ -456,13 +456,13 @@ snippets in §2.3 are abbreviated schema illustrations.)
      — never rejecting custom/enterprise keys and never echoing any byte,
      prefix, suffix, or length of the submitted secret.
    - Semantic onboarding validation (`validate_setup_onboarding` in
-     `plugins/services/src/plugin_setup/onboarding.rs`, complementing
+     `packages/services/src/plugin_setup/onboarding.rs`, complementing
      `core`'s `deny_unknown_fields` schema and `validate_manifest_setup`)
      runs during discovery (`append_discovery_contract_checks`),
      `evaluate_plugin_setup` (failing closed with `PluginSetupState::Error`
      and `onboarding: None` so unvalidated URLs/steps are never served), and
      `audit_provider_onboarding`.
-   - Note for API-only `plugins/gemini`: `GEMINI_API_KEY` is declared with
+   - Note for API-only `packages/gemini`: `GEMINI_API_KEY` is declared with
      `optional = false` so enabling `gemini` without a stored or ambient
      `GEMINI_API_KEY` surfaces `needs_secret` in `PluginHost` rather than
      falsely reporting `ready`. Caveat: `PluginHost` checks only the declared
@@ -483,7 +483,7 @@ snippets in §2.3 are abbreviated schema illustrations.)
 
 ### 3.1 Storage Hierarchy & Deterministic Precedence
 
-`plugins/services` implements `SecretStore` with three backends and strict
+`packages/services` implements `SecretStore` with three backends and strict
 per-plugin lookup precedence:
 
 1. **Tier 1 — OS Keychain (primary on interactive macOS & Linux):** Stores
@@ -521,7 +521,7 @@ per-plugin lookup precedence:
 
 1. **Zero plaintext outside `SecretStore`:** Secret values MUST NOT be written
    to `config.toml` (`default_config_path` at `core/src/config.rs:287`;
-   `patch_user_config_toml` at `plugins/services/src/settings_patch.rs:573`
+   `patch_user_config_toml` at `packages/services/src/settings_patch.rs:573`
    rejects any key matching a declared `[[setup.secrets]].key` or `inject_env`
    with a pointer to `imp secret set` and the write-only secrets API), `Store`
    nodes/edges/tables, `traces.db`, `telemetry.db`, `setup_receipts.json`,
@@ -549,7 +549,8 @@ per-plugin lookup precedence:
    diagnostic bundles — scrubbing custom tokens regardless of prefix format.
 5. **Invisibility to agent and MCP tools:** No model-callable or MCP-bridged
    tool may read or enumerate secret values. `imp inspect config`,
-   `/api/settings` (`"x-secret"` in `plugins/services/src/settings.rs:643`), and
+   `/api/settings` (`"x-secret"` in `packages/services/src/settings.rs:643`),
+   and
    `/api/plugins/setup` expose strictly boolean presence, backend kind, grant
    list, and verification timestamps.
 6. **Irreversible quota-bucket fingerprinting:** Cross-runtime bucket
@@ -560,7 +561,7 @@ per-plugin lookup precedence:
 7. **Atomic one-step rotate, revoke & uninstall:** Updating or deleting a
    secret mixes an updated keyed digest (never plaintext) into the affected
    plugins' `compute_spawn_hash`
-   (`plugins/services/src/plugin_host/types.rs:167`), restarts only affected
+   (`packages/services/src/plugin_host/types.rs:167`), restarts only affected
    plugin processes, swaps the literal-redaction entry (retaining the retired
    literal in-memory until affected children exit), and re-runs `SetupEvaluator`
    immediately.
@@ -572,7 +573,7 @@ per-plugin lookup precedence:
 Every enabled plugin evaluates to one of six closed `PluginSetupState` variants
 (`#[serde(rename_all = "snake_case")]`): `Ready`, `NeedsBinary`, `Outdated`,
 `NeedsAuth`, `NeedsSecret`, or `Error`. Disabled plugins are not probed unless
-explicitly targeted by `imp plugin status <id>` or `imp plugin setup <id>`.
+explicitly targeted by `imp status --check --pkg <id>` or `imp pkg setup <id>`.
 
 Evaluation triggers on: (a) startup (cached with bounded TTL, default `60s`),
 (b) `plugin enable` / `plugin add`, (c) user selecting an agent or model backed
@@ -611,7 +612,7 @@ re-check. Precedence is strictly deterministic:
    over SSE when `PluginSetupState` becomes `Ready`.
 2. **Auto-clearing `INBOX_KIND_SETUP_REQUIRED` card:** Registers
    `INBOX_KIND_SETUP_REQUIRED = "setup_required"` and adds `"plugin"` to
-   `INBOX_SUBJECT_NODE_KINDS` (`plugins/services/src/inbox.rs:41`).
+   `INBOX_SUBJECT_NODE_KINDS` (`packages/services/src/inbox.rs:41`).
    - Opened whenever an enabled plugin evaluates to any state `!= Ready`
      (including `Ready -> NeedsAuth | NeedsSecret | Error` credential expiry).
    - **Strictly 1:1 deduplicated** on deterministic key `plugin:<id>:setup`
@@ -674,8 +675,8 @@ both independently:
   `can_override: true` once either track is configured so users can still add
   or switch the second track.
 - **Settings & Runtimes dual-track UI:**
-  `plugins/workbench/ui/provider_onboarding.ts` (lazy chunk) and
-  `plugins/agents/ui/` (thin `index.ts`, `agents_model.ts`, lazy
+  `packages/workbench/ui/provider_onboarding.ts` (lazy chunk) and
+  `packages/agents/ui/` (thin `index.ts`, `agents_model.ts`, lazy
   `agents_panel.ts`, `agents.css`)
   render independent **CLI Sign-In (Subscription)** and **API Key (Metered)**
   tracks without cross-track masking, surface a compact `credential_mode`
@@ -777,29 +778,25 @@ Example `GET /api/plugins/setup` payload (metadata-only, zero secrets):
 }
 ```
 
-## 6. CLI Contract (`imp plugin {setup,status}`, `imp secret`, `imp doctor`)
+## 6. CLI Contract (`imp pkg setup`, `imp secret`, `imp status --check`)
 
-Extends `EngineCommand` (`imp/src/cli/mod.rs:105`), `PluginCommand`
-(`imp/src/cli/mod.rs:227`), `InspectCommand` (`imp/src/cli/inspect.rs:41`),
-`imp setup` (`imp/src/cli/setup.rs:18`), `imp plugin init`
-(`imp/src/cli/plugin/scaffold.rs:13`), and `imp plugin check`
-(`imp/src/cli/plugin_check.rs:49`):
+Wired through `EngineCommand` (`imp/src/cli/mod.rs`), `PkgCommand`
+(`imp/src/cli/pkg.rs`), `SecretCommand` (`imp/src/cli/secret.rs`),
+`StatusArgs` (`imp/src/cli/lifecycle.rs`), `imp/src/cli/setup.rs`,
+`imp/src/cli/plugin/scaffold.rs`, and `imp/src/cli/plugin_check.rs`:
 
 <!-- disableFinding(LINE_OVER_80) -->
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
 | Command | Behavior & Safety Contract |
 |---|---|
-| `imp plugin status [id] [--json]` | Evaluates `[setup]` across enabled plugins (or a specific plugin `id`, enabled or disabled) and prints a concise readiness table (`plugin`, `state`, binary versions, auth status, secret presence/backend, next action). Exits `0` when reporting status (`--require-ready` exits `1` if any target plugin is not `Ready`). |
-| `imp plugin setup <id> [--check-only] [--json]` | Interactive one-command onboarding: runs binary probes -> offers ranked `DoorClass::OneWay` install/update recipes with verbatim command preview and `y/N` confirmation -> runs `[setup.auth]` login/device-code or silent secret prompt -> runs `validate` probe -> prints final `Ready` summary and clears `INBOX_KIND_SETUP_REQUIRED`. `--check-only` performs read-only probes only and never invokes installers or prompts. |
-| `imp plugin enable <id>` *(extended)* | Enables `<id>` immediately and **never** runs install recipes automatically; if `PluginSetupState != Ready`, prints the missing checklist and `Next: imp plugin setup <id>`. |
-| `imp secret set <KEY> [--plugin <id>] [--stdin] [--verify]` | Stores `<KEY>` in `SecretStore` (keychain primary, `0600` AEAD vault fallback). Reads exclusively from a silent no-echo TTY prompt or `--stdin` (trailing `\r?\n` stripped, zero echo). **A `--value` flag MUST NOT exist** and MUST fail CLI parsing so secrets never enter `argv`, `/proc/<pid>/cmdline`, or shell history. |
-| `imp secret list [--plugin <id>] [--json]` | Prints metadata only (`key`, `scope`, `backend`, `granted_plugins`, `updated_ms`, `last_verified_ok`) — never secret values, lengths, or prefixes. |
-| `imp secret test <KEY> [--plugin <id>] [--json]` | Executes the declared `validate` (or `[setup.auth]`) probe (`<= 5s`) and reports literal-redacted pass/fail status. |
-| `imp secret rotate <KEY> [--plugin <id>] [--stdin]` | Atomically replaces `<KEY>` (silent TTY prompt or `--stdin`), triggers affected-plugin restart via `compute_spawn_hash`, runs `validate` when declared, and re-evaluates readiness. |
-| `imp secret unset <KEY> [--plugin <id>]` *(alias: `delete`)* | Removes `<KEY>` (or revokes `--plugin <id>`'s grant on a shared global key), restarts affected plugins, and updates readiness + `Inbox`. |
-| `imp doctor [--json]` *(alias of `imp inspect doctor`)* | Runs local health diagnostics including enabled-plugin `[setup]` readiness, keychain reachability, `secrets.vault` `0600` permissions and header integrity, orphaned `setup_receipts.json` entries, and ungranted/missing required secrets (never printing secret values). |
-| `imp plugin {schema,check,init}` *(extended)* | `imp plugin schema` includes `[setup]`; `imp plugin check --strict` enforces all §2.2 rules; `imp plugin init` and `skills/create-plugin/` (`--requires-bin`, `--secret`, `--with-auth-probe`, `--contract`, `--with-config-schema`) emit valid `[setup]` manifests and tests out of the box. |
+| `imp status --check [--pkg <NAME>] [--strict] [--json]` | Evaluates secret-store integrity/permissions (keychain reachability, `secrets.vault` `0600` mode/header, orphaned `setup_receipts.json` entries, ungranted/missing required secrets) and `[setup]` readiness across enabled packages (or a single `--pkg <NAME>`), never printing secret values. `--strict` exits non-zero on any unready enabled package. (Replaces the retired `imp doctor` and `imp plugin status` commands.) |
+| `imp pkg setup <TARGET> [--install <BIN> \| --uninstall <BIN>] [--verify [--key <KEY>]] [--recipe <ID>] [--force] [--dry-run] [-y] [--json]` | Inspects or runs `[setup]` steps (binaries, auth, secrets) for a package ID or manifest path: runs binary probes, executes confirmed install/uninstall recipes (`--uninstall` is receipt-checked unless `--force`), or runs the declared live connection/credential probe via `--verify` (optionally scoped to `--key <KEY>`; never echoes secrets). |
+| `imp pkg enable <id>` | Enables `<id>` immediately and **never** runs install recipes automatically; if `PluginSetupState != Ready`, follow with `imp pkg setup <id>`. |
+| `imp secret set <KEY> [--pkg <NAME> \| --global] [--grant] [--stdin] [-y]` | Stores or atomically rotates `<KEY>` in `SecretStore` (keychain primary, `0600` AEAD vault fallback), or with `--grant` allows `--pkg` to read an existing global secret (requires confirmation). Reads exclusively from a silent no-echo TTY prompt or `--stdin` (trailing `\r?\n` stripped, zero echo). **A `--value` flag MUST NOT exist** and MUST fail CLI parsing so secrets never enter `argv`, `/proc/<pid>/cmdline`, or shell history. |
+| `imp secret list [--pkg <NAME>] [--json]` | Prints metadata only (`key`, `scope`, `backend`, fingerprint) — never secret values, lengths, or prefixes. |
+| `imp secret delete <KEY> [--pkg <NAME> \| --global]` | Removes `<KEY>` (or revokes `--pkg <NAME>`'s grant on a shared global key). |
+| `imp pkg {schema,check,init}` | `imp pkg schema` includes `[setup]`; `imp pkg check --strict` enforces all §2.2 rules; `imp pkg init` and `skills/create-package/SKILL.md` scaffold validated package directories. |
 
 <!-- mdformat on -->
 <!-- enableFinding(LINE_OVER_80) -->

@@ -2,7 +2,7 @@
 title: Agent-Facing Documentation
 status: draft
 summary: Roles, context budgets, and drift checks for agent-facing docs.
-updated: 2026-12-21
+updated: 2026-12-30
 ---
 
 # Agent-Facing Documentation
@@ -43,11 +43,11 @@ Pair with [`user-docs.md`](user-docs.md) for human-facing documentation and
 |---|---|---|---|
 | `AGENTS.md` | Tier 0 (always loaded; role-scoped via `scope_agents_md_to_role`) | Minimal repo contract: kernel/store primitives, protected roots (`core/`, `imp/`), OSS purity, gate commands, pointer to `flywheel` skill | Step-by-step workflows, crate inventories, full specs, or user tutorials |
 | `agents/*/AGENT.md` (e.g., `agents/cos/AGENT.md`) | Tier 0 (for that agent type only) | Agent identity, mandate, decision posture, scope limits, and optional composable capabilities | Repo-wide invariants from `AGENTS.md`, tool schemas, or reusable `SKILL.md` playbooks |
-| `ARCHITECTURE.md` | Tier 1 (on demand) | Acyclic crate DAG (Layers 0–4), crate inventory, size caps, and "Touch X -> Update Y" sync matrix | Full feature specs, CLI manuals, or per-component UI docs |
-| `skills/*/SKILL.md` (+ `skills/references/principles/`) | Tier 1 (lazy via `plugins/skills/`) | Reusable, repo-neutral procedural playbooks (`explain`, `hacking-impromptu`, `research`, `review`, `specify`, `verify`, `wayfinder`) and engineering principles | Repo-specific flywheel rules or downstream/internal paths |
-| `plugins/*/skills/*/SKILL.md` & `ui/skills/*/SKILL.md` | Tier 1 (lazy; `references/` at Tier 2) | Plugin- or UI-scoped workflows (e.g., `plugins/flywheel/skills/flywheel/`, bundled `ui/skills/construct-view/` registered by `ui/src/api_skills.rs`, and disk-only `ui/skills/design-ui/`) | Shared `AGENTS.md` rules or raw component schemas already in CEM/`llms.txt` |
+| `ARCHITECTURE.md` | Tier 1 (on demand) | Acyclic crate DAG (Layers 0–4), crate inventory, boundary invariants, and "Touch X -> Update Y" sync matrix | Full feature specs, CLI manuals, or per-component UI docs |
+| `skills/*/SKILL.md` (+ `skills/references/principles/`) | Tier 1 (lazy via `packages/skills/`) | Reusable, repo-neutral procedural playbooks (`create-package`, `explain`, `hacking-impromptu`, `research`, `review`, `specify`, `verify`, `wayfinder`) and engineering principles | Repo-specific flywheel rules or downstream/internal paths |
+| `packages/*/skills/*/SKILL.md` & `ui/skills/*/SKILL.md` | Tier 1 (lazy; `references/` at Tier 2) | Plugin- or UI-scoped workflows (e.g., `packages/flywheel/skills/flywheel/`, bundled `ui/skills/construct-view/` registered by `ui/src/bundled_skills.rs`, and disk-only `ui/skills/design-ui/`) | Shared `AGENTS.md` rules or raw component schemas already in CEM/`llms.txt` |
 | `specs/` (`README.md` + `<slug>.md`) | Tier 1 (index) / Tier 2 (spec body) | Living design specs, RFCs, contracts, and roadmap state (`draft` / `review` / `active` / `landed`) | Turn-by-turn coding SOPs or end-user how-to tutorials |
-| `ui/dist/llms.txt` & `ui/dist/custom-elements.json` | Tier 1 (`llms.txt`) / Tier 2 (CEM) | Deterministic UI component catalog, semantic theme tokens, and CEM `2.1.0` manifest (from `ui/scripts/gen_cem.ts`, served at `/llms.txt` and `/custom-elements.json` in `ui/src/server.rs`) | Hand-edited copies; always regenerated via `ui/scripts/build_frontend.sh` |
+| `ui/dist/llms.txt` & `ui/dist/custom-elements.json` | Tier 1 (`llms.txt`) / Tier 2 (CEM) | Deterministic UI component catalog, semantic theme tokens, and CEM `2.1.0` manifest (from `ui/scripts/gen_cem.ts`, served at `/llms.txt` and `/custom-elements.json` in `ui/src/static_host.rs`) | Hand-edited copies; always regenerated via `ui/scripts/build_frontend.sh` |
 | Runtime introspection (`imp inspect --json`, `plugin.toml`, `JsonSchema`) | Tier 2 (queried live) | Active plugins, hooks, tools, RPC `MethodSpec`s, tables, config provenance, and dry-run checks | Static Markdown dumps of live tool/RPC catalogs |
 
 <!-- mdformat on -->
@@ -55,9 +55,10 @@ Pair with [`user-docs.md`](user-docs.md) for human-facing documentation and
 <!-- enableFinding(LINE_OVER_80) -->
 
 Downstream or per-channel instructions (`[[stack]]` overlays,
-`ChannelPromptFiles`, and `PinnedSkillConfig` in `plugins/skills/`) layer on top
+`ChannelPromptFiles`, and `PinnedSkillConfig` in `packages/skills/`) layer on
+top
 without placing vendor-specific hosts, paths, or handles into OSS files. Live,
-session-scoped artifacts belong in `plugins/knowledge/`, not committed prompts.
+session-scoped artifacts belong in `packages/knowledge/`, not committed prompts.
 
 ## 3. How Agents Consume `specs/`
 
@@ -78,7 +79,7 @@ session-scoped artifacts belong in `plugins/knowledge/`, not committed prompts.
 
 ## 4. Context-Budget Discipline
 
-`plugins/skills/` (`Skills`, `discover_agents_md_sections_from`,
+`packages/skills/` (`Skills`, `discover_agents_md_sections_from`,
 `match_turn_skills`) keeps `turn.start` prompt updates prefix-stable via
 coalesced deltas. Agent docs should preserve that property:
 
@@ -88,9 +89,9 @@ coalesced deltas. Agent docs should preserve that property:
         zero ISO timestamps (`cem-llms-and-fixture-parity`).
     -   `SKILL.md` and `AGENT.md` (single source of truth in
         `eval/src/skill_suite.rs` `InstructionBudgets` / `DEFAULT_*`, enforced
-        across `skills/**`, `ui/skills/**`, `plugins/*/skills/**`, `agents/**`,
-        `plugins/*/agents/**`, `ui/agents/**`, and any present downstream
-        `<layer>/{skills,agents,plugins/*/skills,plugins/*/agents}/**` roots):
+        across `skills/**`, `ui/skills/**`, `packages/*/skills/**`, `agents/**`,
+        `packages/*/agents/**`, `ui/agents/**`, and any present downstream
+        `<layer>/{skills,agents,packages/*/skills,packages/*/agents}/**` roots):
 
         | Surface | Warn lines | Hard max lines | Warn bytes | Hard max bytes |
         | --- | ---: | ---: | ---: | ---: |
@@ -104,8 +105,8 @@ coalesced deltas. Agent docs should preserve that property:
         Exceeding a warning threshold prints a non-fatal advisory to split deep
         tables, examples, or runbooks into on-demand `references/` subfiles;
         exceeding a hard max or failing frontmatter parsing fails the check.
--   **Memory hydration & provisional TTL (`plugins/knowledge/`,
-    `plugins/skills/`):**
+-   **Memory hydration & provisional TTL (`packages/knowledge/`,
+    `packages/skills/`):**
     -   `HydrationProfile::PullOnly` (`"pull_only"`, configurable per agent via
         `[plugins.knowledge].hydration_profile` or per role via
         `[roles.<role>.plugins.knowledge].hydration_profile`) is the default for
@@ -125,8 +126,8 @@ coalesced deltas. Agent docs should preserve that property:
         decisions (`provenance:owner-approved:<ref>` or `permanent`) are exempt
         unless `expires_at_ms` is explicitly set. Once
         `now_ms >= expires_at_ms`, items stop auto-hydrating across both
-        `plugins/knowledge/src/memory.rs` and
-        `plugins/skills/src/store_decisions.rs` and are marked `expired: true`
+        `packages/knowledge/src/memory.rs` and
+        `packages/skills/src/store_decisions.rs` and are marked `expired: true`
         in `knowledge_search`/`knowledge_read` metadata while retaining all
         historical revisions for auditability.
 -   **Budget & pruning rules:**
@@ -153,14 +154,14 @@ coalesced deltas. Agent docs should preserve that property:
 -   `verifiers/doctor.sh`:
     -   `agents-md-sync`: `<= 100`-line cap, cited-path existence, zero dead
         legacy refs, OSS-purity scan, and primitive/protected-root parity with
-        `plugins/flywheel/skills/flywheel/SKILL.md`.
+        `packages/flywheel/skills/flywheel/SKILL.md`.
     -   `docs-skill-paths`: verifies repo-relative paths cited in
-        `plugins/flywheel/skills/flywheel/` and `ui/skills/**/*.md`, and blocks
+        `packages/flywheel/skills/flywheel/` and `ui/skills/**/*.md`, and blocks
         re-creating consolidated legacy skill folders.
     -   `ui-skills-inventory-sync` & `feature-map-sync`: keeps `ui/skills/` and
-        `plugins/flywheel/skills/flywheel/references/ui-feature-map.md` aligned
-        with `ui/components/`, `ui/core/`, `plugins/*/ui/`, and
-        `ui/src/api_skills.rs`.
+        `packages/flywheel/skills/flywheel/references/ui-feature-map.md` aligned
+        with `ui/components/`, `ui/core/`, `packages/*/ui/`, and
+        `ui/src/bundled_skills.rs`.
     -   `cem-llms-and-fixture-parity`: enforces the 1:1:1:1 bijection across
         `ui/components/<stem>.{ts,css}`, `ui/dist/custom-elements.json` (CEM
         `2.1.0`), `ui/dist/llms.txt` (including semantic theme tokens), and
@@ -175,7 +176,7 @@ coalesced deltas. Agent docs should preserve that property:
     `ablate-skills` (paired baseline-vs-candidate overlay staging,
     zero-regression scoring, and token/step overhead gating; downstream eval
     wrappers supply vendor-layer roots without polluting OSS trees).
--   `plugins/tape/` (`plugins/tape/src/skill_telemetry.rs`): structured
+-   `packages/tape/` (`packages/tape/src/skill_telemetry.rs`): structured
     hinted-vs-explicitly-read `SKILL.md` telemetry (`tape/skill_telemetry` RPC
     and `impromptu-tape skill-telemetry`) plus the `SkillPruneAudit`
     periodic/on-demand pruning audit hook (`tape/skill_prune_audit`,
@@ -201,8 +202,8 @@ coalesced deltas. Agent docs should preserve that property:
     `skills/README.md` / `ui/README.md` / `ui/skills/` parity against disk and
     `ui/dist/llms.txt`).
 4.  **`ARCHITECTURE.md` crate-DAG sync (closed):** `crate-inventory-sync`
-    checks `ARCHITECTURE.md` and `plugins/README.md` 1:1 against workspace
-    members in `Cargo.toml` so newly added `plugins/*` crates are not
+    checks `ARCHITECTURE.md` and `packages/README.md` 1:1 against workspace
+    members in `Cargo.toml` so newly added `packages/*` crates are not
     omitted.
 5.  **`AGENT.md` extended schema check:** Frontmatter `name`/`description`,
     OSS purity, and line/byte budgets are now enforced; validating optional
@@ -221,10 +222,11 @@ coalesced deltas. Agent docs should preserve that property:
     `specs/*.md`, and whether `ui/dist/llms.txt` should stay capped at `16 KiB`
     as components grow or split into a core index plus per-domain manifests.
 3.  **Co-located specs & skill references:** Should `ui/SPEC.md` and
-    `plugins/flywheel/skills/flywheel/references/{kernel,store,swarm,ui}.md`
+    `packages/flywheel/skills/flywheel/references/{kernel,store,swarm,ui}.md`
     stay co-located with their crates/skills, or consolidate normative sections
     into `specs/` with thin pointers left behind?
-4.  **Measuring doc usefulness *(resolved for skills/agents)*:** `plugins/tape/`
+4.  **Measuring doc usefulness *(resolved for skills/agents)*:**
+    `packages/tape/`
     tracks `<skill_hint>` injections separately from explicit `read_file` opens
     across recorded `Tape` JSONL logs and `TraceDb` sessions, surfaces
     invocation frequency, hint-to-read ratio, and zero-read/unused skills
@@ -234,8 +236,8 @@ coalesced deltas. Agent docs should preserve that property:
     when `model_generation` advances. Candidate edits and removals are verified
     with `eval ablate-skills` on held-out tasks before promotion. Still open:
     extending read telemetry to `specs/*.md` and `ARCHITECTURE.md`.
-5.  **`specs/` vs. `plugins/knowledge/` *(resolved — graduate or expire)*:**
-    Provisional coding decisions and `kb:lessons` items in `plugins/knowledge/`
+5.  **`specs/` vs. `packages/knowledge/` *(resolved — graduate or expire)*:**
+    Provisional coding decisions and `kb:lessons` items in `packages/knowledge/`
     are temporary (`30`-day default `expires_at_ms` TTL), never a permanent
     parallel rulebook. Before expiry, graduate any durable coding lesson into
     the strongest deterministic home — in priority order: (1) a **type or API
@@ -246,7 +248,7 @@ coalesced deltas. Agent docs should preserve that property:
     the source `kn-*` item `retired` or `superseded` (e.g.,
     `superseded_by:<path-or-id>`) in the same change so no stale mirror remains.
     Human preferences, commitments, and non-code operational directives remain
-    in `plugins/knowledge/` for standing `cos`/`lead` agents (promoted via
+    in `packages/knowledge/` for standing `cos`/`lead` agents (promoted via
     `provenance:owner-approved:<ref>` or `permanent`, or explicitly renewed via
     `expires_at_ms` / cleared via `clear_expires_at`). Un-graduated provisional
     items simply expire out of auto-hydration at `now_ms >= expires_at_ms` while

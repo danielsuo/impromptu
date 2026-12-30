@@ -2,10 +2,18 @@
 title: Unified Blocks, Paradigms & Interactive UI
 status: review
 summary: Peer-actor blocks, negotiated UI paradigms, widgets, and UX backlog.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Unified Blocks, Paradigms & Interactive UI
+
+> **Architecture note (2026-12-30):** Following the Option B cutover
+> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
+> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> `imp/src/store_server.rs`); all LOC caps/ratchets (including
+> `ui_domain_api_loc`) are removed. Citations below to
+> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 Clean-room architecture, protocol, security, and UX specification unifying
 Impromptu's glanceable widgets, Workbench panes, inline chat embeds, MCP Apps,
@@ -52,10 +60,11 @@ Pair with `ui/SPEC.md`, [`workbench.md`](workbench.md),
 2.  **One microkernel substrate, not two.** Impromptu eliminated the monolithic
     agent harness via `imp = core + plugins`: an LLM-free six-primitive kernel,
     one typed wire (`core::rpc` v1), and one domain-free `Store`. Even `Turn` is
-    a `Plugin` plus `RunDriver` (`plugins/turn/src/lib.rs`). The UI layer
+    a `Plugin` plus `RunDriver` (`packages/turn/src/lib.rs`). The UI layer
     already ships a domain-free rendering engine
     (`ui/theme -> ui/core -> ui/components`), yet its workbench plane remains
-    hardcoded and client-centric (`plugins/workbench/ui/shell.ts`). Blocks apply
+    hardcoded and client-centric (`packages/workbench/ui/shell.ts`). Blocks
+    apply
     the exact same microkernel pattern to the UI plane without inventing a
     second runtime or giving first-party blocks private APIs.
 3.  **What a Block is (and how it absorbs widgets).** A **Block** is a durable,
@@ -83,13 +92,13 @@ Pair with `ui/SPEC.md`, [`workbench.md`](workbench.md),
     capability-widening diffs, `ProofReceipt`, `imp-ui-v2` IndexedDB (IDB)
     read-through, causal outbox, and fail-closed `E_OFFLINE_ONE_WAY`.
 5.  **Zero `core/` or `imp/` edits and strict budget discipline.** Every runtime
-    mechanism composes existing `core/` and `plugins/store/` seams (§2.4).
+    mechanism composes existing `core/` and `packages/store/` seams (§2.4).
     Updating `imp ui` CLI scaffolding after retiring `/widget_frame` is the sole
     optional follow-up, isolated to a separate owner-approved PR/CL
     (`IMPROMPTU_OWNER_APPROVED_CORE=1`). Because at audit `@imp/core` had `39 B`
     of gzip headroom, `state.js` had `17 B`, and `ui/dist/llms.txt` had `206 B`
-    (§2.6), block orchestration lives in `plugins/services/`, `ui/src/`, and
-    `plugins/workbench/ui/`, and live discovery uses authenticated endpoints
+    (§2.6), block orchestration lives in `packages/services/`, `ui/src/`, and
+    `packages/workbench/ui/`, and live discovery uses authenticated endpoints
     instead of inflating `ui/dist/llms.txt`.
 
 ### 1.2 Product Bar (Revealed Preferences)
@@ -103,8 +112,8 @@ held to three non-negotiable product standards:
     everywhere with crisp visual craft (typography, spacing, cohesive themes,
     smooth transitions) and signature, genuinely delightful UI interactions —
     with **`pet UI`** shipped as a flagship favorite UI feature
-    (`swarm.agents_pet` in `plugins/swarm/ui/agents_pet.{ts,css}` and
-    `plugins/swarm/plugin.toml`, succeeding retired `ui/widgets/pet/`; see
+    (`swarm.agents_pet` in `packages/swarm/ui/agents_pet.{ts,css}` and
+    `packages/swarm/plugin.toml`, succeeding retired `ui/widgets/pet/`; see
     [`workbench.md`](workbench.md) §5.5).
 3.  **Intuitive & Unambiguous Feedback:** Zero hunting for controls and zero
     wondering how an action works or whether it succeeded — clear affordances,
@@ -164,15 +173,15 @@ human:carol    <-- imp.markdown@1 + voice (AT)   ---+     ToolPolicy,
 
 | Actor Dimension | Software Actor (`agent:<id>`) | Human Actor (`human:<id>`) | Symmetry / Boundary |
 |---|---|---|---|
-| **Identity & graph node** | `Handle::Agent`, `Actor` node `agent:<id>` (`plugins/swarm/src/actors.rs`), `ActorHandleKind::Agent` (`plugins/store/src/orm.rs`) | `Handle::Human`, `Actor` node `human:<id>`, `ActorHandleKind::Human`, `is_actor_principal` (`plugins/store/src/backend.rs`) | **Symmetric** (same `Node` and edge kinds). |
-| **Logical address & endpoint** | `agent://<id>` (`AGENT_SCHEME`, `plugins/swarm/src/spawn/mod.rs`) -> `inproc://`, `proc://`, `stdio://`, `unix://`, `http(s)://` | `human://<id>` (`HUMAN_SCHEME`, `plugins/swarm/src/actor_bridge/{mod,relay}.rs`) & `ui://human:<id>` (`ui_emit_func`, `ui/src/lib.rs`) -> `ActorBody.endpoints` | **Symmetric** over `EmitRouter`. |
+| **Identity & graph node** | `Handle::Agent`, `Actor` node `agent:<id>` (`packages/swarm/src/actors.rs`), `ActorHandleKind::Agent` (`packages/store/src/orm.rs`) | `Handle::Human`, `Actor` node `human:<id>`, `ActorHandleKind::Human`, `is_actor_principal` (`packages/store/src/backend.rs`) | **Symmetric** (same `Node` and edge kinds). |
+| **Logical address & endpoint** | `agent://<id>` (`AGENT_SCHEME`, `packages/swarm/src/spawn/mod.rs`) -> `inproc://`, `proc://`, `stdio://`, `unix://`, `http(s)://` | `human://<id>` (`HUMAN_SCHEME`, `packages/swarm/src/actor_bridge/{mod,relay}.rs`) & `ui://human:<id>` (`ui_emit_func`, `ui/src/lib.rs`) -> `ActorBody.endpoints` | **Symmetric** over `EmitRouter`. |
 | **Native transducer** | `Model` (`model/complete`), JSON-Schema `tools/*`, `actor-v1` NDJSON/HTTP | Negotiated UI paradigms (visual/spatial, touch, keyboard, ARIA/AT, `Speech2Text`/`TranscribeBackend`, `ImpHost`, OS widgets) | **Dual** (both speak bilateral contracts). |
 | **Outbound API** *(actor acts)* | `block_call`, `Store` commits, `emit`, `store_reply` | `CommandSpec` / `dispatch()`, `blocks/call`, `OutboxEntry`, `store_reply`, `isTrusted` confirms, `Inbox` replies | **Symmetric** typed intents via `DoorClass`. |
 | **Inbound API** *(others call actor)* | `agent_send`, `steer`, `Event`, `rpc/methods` | `ActorInterface`: typed `ui/prompt` / `get_input`, `BlockKind.affordances[]`, `OneWay`/AoD gates, `digest`, `human://<id>` | **Symmetric** — the mounted UI is the human's callable API (§4.4). |
 | **Discovery descriptor** | `rpc/methods`, `tools/list`, `ActorBody.spec`, `tool_search` | Host-derived `GET /api/actors/{principal}/interface` (durable `Inbox` + live `ViewAttachment`s, filtered by RBAC & `privacy_policy`) | **Dual** (never exposed pre-auth). |
-| **Async wait, park & wake** | `waiting:agent:<id>`, `turn.parked` / `TurnParkedPayload` (`plugins/turn/src/contract.rs`), `store/watch` | `waiting:human:<id>` (`wait.opened`/`wait.resolved`, `plugins/swarm/src/waiting.rs`), `Inbox` + SSE + E2EE/`wake` push ([`mobile-native.md`](mobile-native.md)) | **Symmetric** (`0`-token caller park). |
-| **Liveness & scarce budget** | `heartbeat_ms`, `offline`; token/model quota and rate limits | Principal-keyed `PresenceLease` (coarse `active \| idle \| away \| offline \| dnd`); **human attention** (`AttentionCap`, `plugins/swarm/src/attention_cap.rs`, `interrupt_class`) | **Dual** (attention is budgeted, not free). |
-| **Authority, provenance & consent** | `PrincipalRole::Agent`; `InstructionProvenance::UntrustedData` when initiating; no Tier 3; cannot forge `isTrusted` | `TenancyMode::{SingleUser,MultiUser}`, `Owner` -> `Directive`, `Member` -> `Request`, unknown/`Guest` -> `UntrustedData` (`plugins/services/src/rbac.rs`); Tier 3 owner-only; `isTrusted` + `350 ms`; `E_HUMAN_ACTIVE` | **Deliberately asymmetric** (human vs. agent *and* human vs. human). |
+| **Async wait, park & wake** | `waiting:agent:<id>`, `turn.parked` / `TurnParkedPayload` (`packages/turn/src/contract.rs`), `store/watch` | `waiting:human:<id>` (`wait.opened`/`wait.resolved`, `packages/swarm/src/waiting.rs`), `Inbox` + SSE + E2EE/`wake` push ([`mobile-native.md`](mobile-native.md)) | **Symmetric** (`0`-token caller park). |
+| **Liveness & scarce budget** | `heartbeat_ms`, `offline`; token/model quota and rate limits | Principal-keyed `PresenceLease` (coarse `active \| idle \| away \| offline \| dnd`); **human attention** (`AttentionCap`, `packages/swarm/src/attention_cap.rs`, `interrupt_class`) | **Dual** (attention is budgeted, not free). |
+| **Authority, provenance & consent** | `PrincipalRole::Agent`; `InstructionProvenance::UntrustedData` when initiating; no Tier 3; cannot forge `isTrusted` | `TenancyMode::{SingleUser,MultiUser}`, `Owner` -> `Directive`, `Member` -> `Request`, unknown/`Guest` -> `UntrustedData` (`packages/services/src/rbac.rs`); Tier 3 owner-only; `isTrusted` + `350 ms`; `E_HUMAN_ACTIVE` | **Deliberately asymmetric** (human vs. agent *and* human vs. human). |
 
 <!-- mdformat on -->
 
@@ -211,17 +220,17 @@ first-party units.
 | Kernel / Substrate Primitive | UI Block Layer Counterpart | Relationship |
 |---|---|---|
 | **`Context`** (`core/src/lib.rs`: `funcs`, `sources`, `extensions`, `cancel`, `seq`, `state_fn`/`state_put`, `emit_router`) | **Server:** `EntityScope::Store` host context + per-`BlockInstance` scope (`instance_id`, `params`, `state`, `cancel`). **Client:** `BlockContext` extending `WidgetContext` (`ui/core/widgets.ts`). | **Isomorphic.** `Context::install` atomic rollback mirrors atomic block mount; `CancellationToken` mirrors `AbortSignal`. |
-| **`Event`** (`core/src/types.rs`: `kind`, `payload`, `priority`, `meta`) | `block.created`, `block.selection_changed`, `block.catalog_changed`, `block.error`, `input.requested`, `StoreEvent` (`plugins/store/src/backend.rs`), and client `imp-*` `CustomEvent`s / `UiPatch`es. | **Same type** on server; projected over SSE and `MessageChannel` to clients. |
+| **`Event`** (`core/src/types.rs`: `kind`, `payload`, `priority`, `meta`) | `block.created`, `block.selection_changed`, `block.catalog_changed`, `block.error`, `input.requested`, `StoreEvent` (`packages/store/src/backend.rs`), and client `imp-*` `CustomEvent`s / `UiPatch`es. | **Same type** on server; projected over SSE and `MessageChannel` to clients. |
 | **`Func`** (`core/src/lib.rs`: `Input -> Output { value, emit, state_patch }`) | **Server:** block methods, `blocks/open_probe`, policy hooks (`store.commit.before`, `ToolPolicy`), `block_*` tools. **Client:** `CommandSpec` (`ui/core/dispatch.ts`) & `DeclarativeCommand` (`ui/core/mount.ts`). | **Isomorphic.** C0-atomic write-before-emit (`dispatch_event_with`, `core/src/kernel.rs`) mirrors `Store` CAS commit before SSE emit and `UiPatch` `doc.commit`. |
-| **`Source`** (`core/src/lib.rs`: `EventQueue` + `CancellationToken`) | `StoreWatcher` / SSE subscriptions, `plugins/fs` `fs.changed`, `CronTriggerNode` pollers, `PluginBuilder::source` (`core/src/plugin/builder.rs`), and client DOM/pointer/keyboard/gesture listeners. | **Same primitive** on server; bound to `BlockInstance` lifecycle (auto-sleep unviewed, auto-reap on close). |
+| **`Source`** (`core/src/lib.rs`: `EventQueue` + `CancellationToken`) | `StoreWatcher` / SSE subscriptions, `packages/fs` `fs.changed`, `CronTriggerNode` pollers, `PluginBuilder::source` (`core/src/plugin/builder.rs`), and client DOM/pointer/keyboard/gesture listeners. | **Same primitive** on server; bound to `BlockInstance` lifecycle (auto-sleep unviewed, auto-reap on close). |
 | **`emit`** (`core/src/emit.rs`: `EmitRouter` / `SchemeRouter<Func>`, `DEFAULT_MAX_EVENT_DEPTH = 16`) | Outbound routing to `block://<instance_id>`, `agent://<principal>`, `human://<id>`, `store://`, `ui://<target>` / `ui://human:<id>`, plus `blocks/request_open` and client `dispatch()`. | **Same primitive.** `block://` registers on `EmitRouter` without touching `core/` and avoids colliding with MCP Apps `ui://` resource URIs. |
 | **`Plugin`** (`core/src/lib.rs`) + `[[groups]]` (`PluginGroupKind`, `core/src/contracts.rs`) | Block **provider** (`plugin.toml` + `[[ui.blocks]]`). One plugin contributes `0..N` `BlockKind`s alongside `[[tools]]` and `[[skills]]`; capability and policy groups stay decoupled. | **Identical unit.** A Block is a *contribution* of a `Plugin` (or zero-code `local` bundle), never a sibling of `Plugin`. |
-| **`RunDriver`** (`core/src/lib.rs`; `Turn` in `plugins/turn/src/lib.rs`) | `BlockHost` / `Workbench` (and client `createState` + `ui/core/queue.ts` rAF loop). | **Structural dual.** Neither belongs in `core/`. |
-| **`Model` / `model/complete` + `tools/*`** (`plugins/turn/src/turn/model.rs`) | **UI Paradigm** (`imp.module@1`, `imp.frame@1`, `mcp.app@2026-01-26`, `imp.doc@1`, `imp.view@1`, `imp.markdown@1`, `imp.stream.{pty,bytes}@1`). | **Structural dual.** Bilateral versioned contract; `core::rpc` + JSON Schema is the "zeroth" (headless) paradigm for agents. |
+| **`RunDriver`** (`core/src/lib.rs`; `Turn` in `packages/turn/src/lib.rs`) | `BlockHost` / `Workbench` (and client `createState` + `ui/core/queue.ts` rAF loop). | **Structural dual.** Neither belongs in `core/`. |
+| **`Model` / `model/complete` + `tools/*`** (`packages/turn/src/turn/model.rs`) | **UI Paradigm** (`imp.module@1`, `imp.frame@1`, `mcp.app@2026-01-26`, `imp.doc@1`, `imp.view@1`, `imp.markdown@1`, `imp.stream.{pty,bytes}@1`). | **Structural dual.** Bilateral versioned contract; `core::rpc` + JSON Schema is the "zeroth" (headless) paradigm for agents. |
 | **`Actor` & `waiting:<target>`** (`actors.rs`, `waiting.rs`, `contract.rs`) | `human:<id>` + `HumanSurfaceProfile` + host-derived `ActorInterface` (dual of `rpc/methods` / `tools/list`); `waiting:human:<id>` paired with `Inbox` and `turn.parked`. | **Same actor graph.** Zero new actor primitive. |
 | **`core::rpc` v1** (`core/src/rpc/{mod,schema}.rs`, `InprocFactory`, `HostRpcRegistrar`) | `blocks/*` control plane (1P in-proc and 3P OOP share one wire), `blocks/render` streaming (`done: false`), reverse RPCs (`blocks/state_patch`, `blocks/request_open`, `ui/prompt`), `rpc/methods`, `rpc/cancel`. | **Same protocol**, reusing `MethodSpec`, `validate_json_schema`, and `check_schema_compatible`. |
-| **Typed `Store`** (`plugins/store/`, [`store.md`](store.md)) | `block`, `workbench`, and `actor_profile` `TypedNode`s; `placed_in`, `opened_from`, `owns_trigger`, `follows_selection`, `aggregates`, `derived_from` `TypedEdge`s; CAS `version`; `op_dedupe`; `ProtectedWrites`; `*scratch*`. | **Same substrate.** Zero new domain files in `plugins/store/src/`. |
-| **`Tape`** (`plugins/tape/`) | Execution traces, `block.error` / friction telemetry, repair-turn diagnostics, and replay — never mixed into `block.state` or chat nodes ([`app-host-contract.md`](app-host-contract.md) §4). | **Same separation.** |
+| **Typed `Store`** (`packages/store/`, [`store.md`](store.md)) | `block`, `workbench`, and `actor_profile` `TypedNode`s; `placed_in`, `opened_from`, `owns_trigger`, `follows_selection`, `aggregates`, `derived_from` `TypedEdge`s; CAS `version`; `op_dedupe`; `ProtectedWrites`; `*scratch*`. | **Same substrate.** Zero new domain files in `packages/store/src/`. |
+| **`Tape`** (`packages/tape/`) | Execution traces, `block.error` / friction telemetry, repair-turn diagnostics, and replay — never mixed into `block.state` or chat nodes ([`app-host-contract.md`](app-host-contract.md) §4). | **Same separation.** |
 | **`core::stack`** (`[[stack]]`, `core/src/stack.rs`) | Layered `base -> org -> user` block manifests, layouts, themes, and opener overrides delivered server-side with zero mobile app rebuild ([`mobile-native.md`](mobile-native.md)). | **Same mechanism.** |
 
 <!-- mdformat on -->
@@ -231,9 +240,9 @@ first-party units.
 ### 2.3 Six Distinct Human-Facing Transducer Concerns
 
 Just as tokenization, compaction, and retry/backoff are the physics of
-LLM-facing transducers (kept in `plugins/{turn,compaction,models}/`, never in
+LLM-facing transducers (kept in `packages/{turn,compaction,models}/`, never in
 `core/`), six concerns are the physics of **human-facing transducers**. They
-belong strictly in `ui/`, `plugins/workbench/`, and `mobile/`:
+belong strictly in `ui/`, `packages/workbench/`, and `mobile/`:
 
 1.  **Spatial composition & responsive layout:** Bounded 2D + z-order splits,
     tabs, drawers, `nav-stack`, anchored/free floats (`MAX_FREE_FLOATS = 3`),
@@ -287,12 +296,12 @@ belong strictly in `ui/`, `plugins/workbench/`, and `mobile/`:
 
 | `core/` or `imp/` Seam | Observed Constraint | Zero-Edit Resolution |
 |---|---|---|
-| `PluginManifest` (`core/src/plugin/manifest.rs`) | Uses `#[serde(default)]` without `deny_unknown_fields`. | Parse `[[ui.blocks]]` and `[[ui.openers]]` in `plugins/services/` + `ui/src/` with strict `deny_unknown_fields` on those sub-structs, mirroring `[[ui.attachment_sources]]` (`ui/src/api_attachments.rs`). |
+| `PluginManifest` (`core/src/plugin/manifest.rs`) | Uses `#[serde(default)]` without `deny_unknown_fields`. | Parse `[[ui.blocks]]` and `[[ui.openers]]` in `packages/services/` + `ui/src/` with strict `deny_unknown_fields` on those sub-structs, mirroring `[[ui.attachment_sources]]` (`ui/src/api_attachments.rs`). |
 | `PluginManifest.contracts` (`core/src/plugin/manifest_parse.rs`) | Rejects any entry where `*ver != CORE_PLUGIN_RPC_VERSION` (`1`). | **Never** place paradigm versions in top-level `contracts`; version paradigms (`min_version`/`max_version`) inside `[[ui.blocks.representations]]` and `blocks/catalog`. |
-| `Capability` (`core/src/plugin/protocol.rs`) | Closed enum containing `Capability::Widgets` (`"widgets"`), no `"blocks"`. | Gate OOP block registration on `Capability::Widgets` (plus `EventsEmit`, `Tables`, `ToolsInvoke` as needed); enforce fine-grained `CapabilityManifest` rules in `plugins/services/` + `ui/src/`. |
+| `Capability` (`core/src/plugin/protocol.rs`) | Closed enum containing `Capability::Widgets` (`"widgets"`), no `"blocks"`. | Gate OOP block registration on `Capability::Widgets` (plus `EventsEmit`, `Tables`, `ToolsInvoke` as needed); enforce fine-grained `CapabilityManifest` rules in `packages/services/` + `ui/src/`. |
 | `EntityScope` (`core/src/contracts.rs`) | Closed enum `{ Agent, Store }`. | Attach server-resident block providers at `EntityScope::Store` (outliving any single turn); attach agent-facing `block_*` tools and `block://` emit routing at `EntityScope::Agent`. |
 | `is_reserved_core_table` (`core/src/plugin/validate.rs`) | Reserves `windows`, `panes`, `oop_widgets`, `oop_layouts`, `plugins` (not `blocks`). | Store `block`, `workbench`, and `actor_profile` as `TypedNode`s in `nodes` (already reserved, indexed, CAS-versioned, `PatchNode`-capable, `GraphSchemaRegistry`-validated, and IDB-synced). |
-| `PluginBuilder` / `PluginChildHandle` / `HostRpcRegistrar` (`core/src/plugin/{builder,supervisor}.rs`) | Already exposes `rpc_{method,stream_method,notify_method}`, `request_stream`, and `HostBridges.extra_rpcs`. | Wrap `request_stream` in `PluginHost::call_rpc_stream` and register `blocks/state_patch`, `blocks/request_open`, and `ui/prompt` in `plugins/services/src/plugin_host/lifecycle.rs`. |
+| `PluginBuilder` / `PluginChildHandle` / `HostRpcRegistrar` (`core/src/plugin/{builder,supervisor}.rs`) | Already exposes `rpc_{method,stream_method,notify_method}`, `request_stream`, and `HostBridges.extra_rpcs`. | Wrap `request_stream` in `PluginHost::call_rpc_stream` and register `blocks/state_patch`, `blocks/request_open`, and `ui/prompt` in `packages/services/src/plugin_host/lifecycle.rs`. |
 | `validate_hello_methods_against` (`core/src/rpc/schema.rs`) | Checks `HelloReply.methods` via `check_schema_compatible(base, cur, dir)` (note argument ordering). | Reuse `MethodSpec` and `validate_json_schema` directly; pin `check_schema_compatible` parameter-order directionality in unit tests for block-method evolution. |
 | `imp/src/cli/ui*` (`ui.rs`, `ui/check.rs`, `ui/init.rs`, `imp/tests/cli_ui_test.rs`) | References `/widget_frame` and `window.IMP_WIDGET` in `imp ui schema`/`check`/`init-widget`. | Runtime `/widget_frame` removal in `ui/` needs `0` `imp/` edits. Updating CLI schema/check/scaffolding (or adding `imp ui block`) is a **separate, optional** owner-approved PR/CL (`IMPROMPTU_OWNER_APPROVED_CORE=1`). |
 
@@ -334,9 +343,10 @@ open standards, open-source systems, or published literature:
 
 -   **Offline M1 & typed `Store`:** `imp-ui-v2` IDB with
     `formatIdbName(principalHash, storeId, instanceId)` (`ui/core/idb.ts`),
-    `plugins/workbench/ui/offline_cache.ts` (`purgeInstance`,
+    `packages/workbench/ui/offline_cache.ts` (`purgeInstance`,
     `purgeServiceWorkerCaches`), `createIdbStorage` / `createLeaderLock` /
-    `registerServiceWorker` wired in `plugins/workbench/ui/shell.ts`, and static
+    `registerServiceWorker` wired in `packages/workbench/ui/shell.ts`, and
+    static
     `GET /shell.html` (`ui/src/asset_pack.rs`, `ui/src/server.rs`,
     `ui/src/auth.rs`). Offline M2's `OutboxAction` / `MergePolicy`
     ([`offline.md`](offline.md)) are **not yet landed** in `ui/core/`.
@@ -345,18 +355,18 @@ open standards, open-source systems, or published literature:
     ([`store.md`](store.md)).
 -   **Services, prompts, cron & MCP:** `PluginHost` supervision
     (`PluginRunState`, `compute_spawn_hash`, `BackoffState`, `call_rpc`,
-    `subscribe_status` in `plugins/services/src/plugin_host/`),
-    `METHOD_UI_PROMPT = "ui/prompt"` (`plugins/services/src/input_bridge.rs`),
-    `Inbox` (`plugins/services/src/inbox.rs`), `DEFAULT_MAX_BLOB_BYTES = 2 MiB`
-    (`plugins/services/src/blobs.rs`), `CronTriggerNode` with
+    `subscribe_status` in `packages/services/src/plugin_host/`),
+    `METHOD_UI_PROMPT = "ui/prompt"` (`packages/services/src/input_bridge.rs`),
+    `Inbox` (`packages/services/src/inbox.rs`), `DEFAULT_MAX_BLOB_BYTES = 2 MiB`
+    (`packages/services/src/blobs.rs`), `CronTriggerNode` with
     `store_set_trigger_status` and `store_delete_trigger`
-    (`plugins/cron/src/trigger.rs`), and MCP
-    `resources/{list,read,subscribe,unsubscribe}` (`plugins/mcp/src/`).
+    (`packages/cron/src/trigger.rs`), and MCP
+    `resources/{list,read,subscribe,unsubscribe}` (`packages/mcp/src/`).
 -   **UI engine & server seams:** `54` Light-DOM `<imp-*>` components (`59`
     `.ts` files and `54` paired `.css` files in `ui/components/`), `44`
     `--imp-*` OKLCH tokens across `4` themes, `6` plugins with `ui/`
     (`flywheel`, `models`, `speech2text`, `swarm`, `tasks`, `workbench`),
-    `plugins/workbench/ui/*.ts` at `25,967` LOC (`shell.ts` = `9,330` LOC),
+    `packages/workbench/ui/*.ts` at `25,967` LOC (`shell.ts` = `9,330` LOC),
     `ui/src/ui_construct.rs` and `ui/src/surface_verify.rs`,
     `ui/src/api_attachments.rs` (`[[ui.attachment_sources]]` pattern),
     `blob:`-free `/api/frame` + `/api/frame/{cap}` (`ui/src/frame.rs`; note
@@ -366,9 +376,9 @@ open standards, open-source systems, or published literature:
     (`mobile/ios/App/InstanceViewManager.swift`,
     `mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift`).
 -   **Baseline drift notes:** `DoorClass` lives in
-    `plugins/turn/src/turn/model.rs` (`core/` holds only `VALID_DOOR_SLUGS` in
+    `packages/turn/src/turn/model.rs` (`core/` holds only `VALID_DOOR_SLUGS` in
     `core/src/plugin/protocol.rs`); `enum TrustRing` is not yet defined in Rust
-    source (`0` matches across `core/`, `plugins/`, `ui/src/`); and legacy
+    source (`0` matches across `core/`, `packages/`, `ui/src/`); and legacy
     `ui/tmux/`, `ui/src/api_windows.rs`, `ui/core/view_spec.ts`, and
     `ui/core/selection_bus` were deleted and are banned from recreation by
     `verifiers/doctor.sh`.
@@ -400,17 +410,17 @@ open standards, open-source systems, or published literature:
 
 | ID | Severity | Gap / Drift | Evidence | Closed In |
 |---|---|---|---|---|
-| **G1** | **P0 (Security)** | **Main-frame `import()` ignores plugin trust ring.** `discover_mvp_plugin_bundles` loads enabled non-builtin disk plugins; `is_verified_plugin_dir` checks only non-symlink dir, `plugin.toml` name, and `!disabled` (not `is_builtin`, `Capability::Widgets`, or `grant_manifest`). `serialize_mvp_plugins_json` omits `is_builtin`. `shell.ts` executes same-origin `import(entry.entryUrl)` and passes `v2Widgets` configured with `allowFirstParty: true`. | `ui/src/asset_pack.rs`; `plugins/workbench/ui/shell.ts` (vs. `ui/SPEC.md`, [`concentric-trust-rings.md`](concentric-trust-rings.md) §2). | M1 |
-| **G2** | **P0 (Wiring)** | **Split & orphaned declarative IRs.** `ui_construct` validates 12-atom `ViewSpec`, writes `<ui_dir>/widgets/<id>.view.json`, stores `ui_construction`, and emits SSE `ui_construct`, yet the only frontend reference excludes `'ui_construction'` from chat. `mount.ts` renders `UiDocument`, which `ui_construct` never emits. `DeclarativeCommand.op` accepts only a single `CommitOp` (cannot call a block method). `surface_verify.rs` enforces no 1-source cap, still allows `@imp/sdk`, and hints `'bad'` tone. | `ui/src/ui_construct.rs`; `ui/src/sse.rs`; `plugins/swarm/ui/graph.ts`; `ui/core/mount.ts`; `ui/src/surface_verify.rs`. | M1 |
+| **G1** | **P0 (Security)** | **Main-frame `import()` ignores plugin trust ring.** `discover_mvp_plugin_bundles` loads enabled non-builtin disk plugins; `is_verified_plugin_dir` checks only non-symlink dir, `plugin.toml` name, and `!disabled` (not `is_builtin`, `Capability::Widgets`, or `grant_manifest`). `serialize_mvp_plugins_json` omits `is_builtin`. `shell.ts` executes same-origin `import(entry.entryUrl)` and passes `v2Widgets` configured with `allowFirstParty: true`. | `ui/src/asset_pack.rs`; `packages/workbench/ui/shell.ts` (vs. `ui/SPEC.md`, [`concentric-trust-rings.md`](concentric-trust-rings.md) §2). | M1 |
+| **G2** | **P0 (Wiring)** | **Split & orphaned declarative IRs.** `ui_construct` validates 12-atom `ViewSpec`, writes `<ui_dir>/widgets/<id>.view.json`, stores `ui_construction`, and emits SSE `ui_construct`, yet the only frontend reference excludes `'ui_construction'` from chat. `mount.ts` renders `UiDocument`, which `ui_construct` never emits. `DeclarativeCommand.op` accepts only a single `CommitOp` (cannot call a block method). `surface_verify.rs` enforces no 1-source cap, still allows `@imp/sdk`, and hints `'bad'` tone. | `ui/src/ui_construct.rs`; `ui/src/sse.rs`; `packages/swarm/ui/graph.ts`; `ui/core/mount.ts`; `ui/src/surface_verify.rs`. | M1 |
 | **G3** | **P0 (Wiring)** | **Incompatible `<imp-frame>` wire envelopes & partial MCP Apps.** `transports/frame.ts` speaks `{ p: 'imp-frame-v1', t }` (`0` callers of `attachFrameHost`), `frame.rs` keeps `port2` inside a closure exposing `window.impFrame`, and `<imp-frame>` accepts only `{ v: 1, type }` or `jsonrpc: '2.0'` (quarantining the former as `bad_envelope`). `frame.state` lacks `probeOp`/`sub`/`unsub`. Bootstrap forwards only `F6`/`Shift+F6`/`Escape` (not `Mod+Shift+p`/`Mod+Shift+f`). `_mcpInit` flips on `ui/initialize` before `ui/notifications/initialized`; `ui/message` is a no-op; `ui/update-model-context`, `ui/open-link`, `ui/request-display-mode`, `ui/resource-teardown`, `tool-input*`, `tool-result`, and `tool-cancelled` are absent. | `ui/core/transports/frame.ts`; `ui/src/frame.rs`; `ui/components/frame.ts`. | M1 / M3 |
-| **G4** | **P0 (Wiring)** | **Unserved sandboxed frame asset prefixes & legacy `/widget_frame`.** `validate_cap_prefix` expects `/plugin-assets/<plugin>/<sha16>/<cap>/` or `/user-assets/<sha16>/<cap>/`, yet `handle_immutable_plugin_asset` has no `<cap>` segment, sits behind `auth_middleware`, sets `CORP: same-origin` with no CORS header (blocking opaque `origin: null` iframes), and `/user-assets/` has `0` routes. `shell.ts` omits `frameFactory` (throwing `E_NO_FRAME_HOST`), and legacy auth-exempt `/widget_frame` remains with `blob:`/`'unsafe-inline'`, no `sandbox`/`worker-src`/`frame-src`/`object-src`, `postMessage(..., '*')`, and `IMP_WIDGET.confirmOneWay`. | `ui/src/frame.rs`; `ui/src/asset_pack.rs`; `ui/src/server.rs`; `ui/src/auth.rs`; `ui/src/sse.rs`; `plugins/workbench/ui/shell.ts`; `ui/core/widgets.ts`. | M1 |
-| **G5** | **P0 (Arch)** | **Hardcoded 6-view singleton shell & `default.layout.json` drift.** `shell.ts` hardcodes `WorkbenchViewId` (mirrored in `WorkbenchView` and `plugin.toml`), `VIEW_WIDGET_OWNERS` (7 widgets), `KEEP_INACTIVE_FILTER_WIDGETS`, `VALID_AGENT_STATUS_FILTERS`, imperative slots, `pluginPriority`, and `paneId = slot:${kind}`. `default.layout.json` uses keys (`document`, `ratios`, `minSizesPx`, `primaryChildId`, `persistKey`, `chrome`, `surface`, `bind`, `when: { "$ne": ... }`) incompatible with `layout.ts`'s strict keys and `mount.ts`'s `{ $fn, args }`. | `plugins/workbench/ui/shell.ts`; `plugins/workbench/src/lib.rs`; `plugins/workbench/plugin.toml`; `plugins/workbench/ui/layouts/default.layout.json`; `ui/core/layout.ts`. | M2 |
-| **G6** | **P1 (Arch)** | **Three divergent `plugin.toml` widget schemas (ignored by `asset_pack.rs`).** *(a)* Legacy `[[widgets]]` (`0` production `plugin.toml` users), *(b)* `[ui] widgets = [...]` string array (5 plugins), *(c)* `[[ui.widgets]]` table array (`swarm`). `asset_pack.rs` parses none of them. | `core/src/plugin/protocol.rs`; `plugins/{workbench,flywheel,models,speech2text,tasks,swarm}/plugin.toml`; `ui/src/asset_pack.rs`. | M1 |
-| **G7** | **P1 (Arch)** | **Tab-bound UI-drive vs. untyped, dot-rejecting widget actions.** `api_ui_drive.rs` returns `503 E_NO_UI_CLIENT` without a live tab and caps `MAX_UI_DRIVE_BODY_BYTES` at `64 KiB` vs. `MAX_REPLY_BYTES` (`256 KiB`). `webmcp/` and `ImpHost` are unwired in `shell.ts`. `POST /api/plugins/widgets/{plugin}/{kind}/action` has no `instance_id`, untyped `payload`, calls `is_valid_plugin_ident(&kind)` (rejecting `.`, hence every `<plugin>.<name>` kind), and passes `ToolPolicy::default()` instead of configured role policy. `PluginHost` omits `call_rpc_stream` and does not attach `ui/prompt` in `HostBridges`. | `ui/src/api_ui_drive.rs`; `ui/core/webmcp/server.ts`; `ui/src/api_ops.rs`; `core/src/plugin/validate.rs`; `plugins/services/src/plugin_host/{mod,lifecycle}.rs`. | M3 |
-| **G8** | **P1 (State)** | **Kind-scoped `local()` collision, blanking `wipe()`, and narrow `plugin_status`.** `wrapCapabilityState` namespaces `local()` by `widget:${req.kind}` (not instance ID), so two instances collide; `widgets.ts` calls `wipe()` on error and *before* `await boot()` on `reload()`. `shell.ts` handles SSE `plugin_status` only to refresh attachment sources. `guardState` requires `rd(['*'])` for `node()`/`edges()`, which `widgets.ts` bans for all `sandboxed` widgets. | `ui/core/widgets.ts`; `ui/core/mount.ts`; `plugins/workbench/ui/shell.ts`. | M2 |
-| **G9** | **P1 (Types)** | **Five `DoorClass` definitions & `ui://` overload.** `turn::DoorClass` (3, `snake_case`), `surface_verify::DoorClass` (2, `snake_case`), `surface_verify::UiDoorClass` (3, `kebab-case`), `UiConstructDoor` (2, `snake_case`), and `ui/core/doors.ts` (3, `kebab-case`). Also `ui://` is overloaded between `EmitRouter` and MCP Apps resource URIs. | `plugins/turn/src/turn/model.rs`; `ui/src/surface_verify.rs`; `ui/src/ui_construct.rs`; `ui/core/doors.ts`; `ui/src/lib.rs`; `ui/components/frame.ts`. | M1 / M3 |
+| **G4** | **P0 (Wiring)** | **Unserved sandboxed frame asset prefixes & legacy `/widget_frame`.** `validate_cap_prefix` expects `/plugin-assets/<plugin>/<sha16>/<cap>/` or `/user-assets/<sha16>/<cap>/`, yet `handle_immutable_plugin_asset` has no `<cap>` segment, sits behind `auth_middleware`, sets `CORP: same-origin` with no CORS header (blocking opaque `origin: null` iframes), and `/user-assets/` has `0` routes. `shell.ts` omits `frameFactory` (throwing `E_NO_FRAME_HOST`), and legacy auth-exempt `/widget_frame` remains with `blob:`/`'unsafe-inline'`, no `sandbox`/`worker-src`/`frame-src`/`object-src`, `postMessage(..., '*')`, and `IMP_WIDGET.confirmOneWay`. | `ui/src/frame.rs`; `ui/src/asset_pack.rs`; `ui/src/server.rs`; `ui/src/auth.rs`; `ui/src/sse.rs`; `packages/workbench/ui/shell.ts`; `ui/core/widgets.ts`. | M1 |
+| **G5** | **P0 (Arch)** | **Hardcoded 6-view singleton shell & `default.layout.json` drift.** `shell.ts` hardcodes `WorkbenchViewId` (mirrored in `WorkbenchView` and `plugin.toml`), `VIEW_WIDGET_OWNERS` (7 widgets), `KEEP_INACTIVE_FILTER_WIDGETS`, `VALID_AGENT_STATUS_FILTERS`, imperative slots, `pluginPriority`, and `paneId = slot:${kind}`. `default.layout.json` uses keys (`document`, `ratios`, `minSizesPx`, `primaryChildId`, `persistKey`, `chrome`, `surface`, `bind`, `when: { "$ne": ... }`) incompatible with `layout.ts`'s strict keys and `mount.ts`'s `{ $fn, args }`. | `packages/workbench/ui/shell.ts`; `packages/workbench/src/lib.rs`; `packages/workbench/plugin.toml`; `packages/workbench/ui/layouts/default.layout.json`; `ui/core/layout.ts`. | M2 |
+| **G6** | **P1 (Arch)** | **Three divergent `plugin.toml` widget schemas (ignored by `asset_pack.rs`).** *(a)* Legacy `[[widgets]]` (`0` production `plugin.toml` users), *(b)* `[ui] widgets = [...]` string array (5 plugins), *(c)* `[[ui.widgets]]` table array (`swarm`). `asset_pack.rs` parses none of them. | `core/src/plugin/protocol.rs`; `packages/{workbench,flywheel,models,speech2text,tasks,swarm}/plugin.toml`; `ui/src/asset_pack.rs`. | M1 |
+| **G7** | **P1 (Arch)** | **Tab-bound UI-drive vs. untyped, dot-rejecting widget actions.** `api_ui_drive.rs` returns `503 E_NO_UI_CLIENT` without a live tab and caps `MAX_UI_DRIVE_BODY_BYTES` at `64 KiB` vs. `MAX_REPLY_BYTES` (`256 KiB`). `webmcp/` and `ImpHost` are unwired in `shell.ts`. `POST /api/plugins/widgets/{plugin}/{kind}/action` has no `instance_id`, untyped `payload`, calls `is_valid_plugin_ident(&kind)` (rejecting `.`, hence every `<plugin>.<name>` kind), and passes `ToolPolicy::default()` instead of configured role policy. `PluginHost` omits `call_rpc_stream` and does not attach `ui/prompt` in `HostBridges`. | `ui/src/api_ui_drive.rs`; `ui/core/webmcp/server.ts`; `ui/src/api_ops.rs`; `core/src/plugin/validate.rs`; `packages/services/src/plugin_host/{mod,lifecycle}.rs`. | M3 |
+| **G8** | **P1 (State)** | **Kind-scoped `local()` collision, blanking `wipe()`, and narrow `plugin_status`.** `wrapCapabilityState` namespaces `local()` by `widget:${req.kind}` (not instance ID), so two instances collide; `widgets.ts` calls `wipe()` on error and *before* `await boot()` on `reload()`. `shell.ts` handles SSE `plugin_status` only to refresh attachment sources. `guardState` requires `rd(['*'])` for `node()`/`edges()`, which `widgets.ts` bans for all `sandboxed` widgets. | `ui/core/widgets.ts`; `ui/core/mount.ts`; `packages/workbench/ui/shell.ts`. | M2 |
+| **G9** | **P1 (Types)** | **Five `DoorClass` definitions & `ui://` overload.** `turn::DoorClass` (3, `snake_case`), `surface_verify::DoorClass` (2, `snake_case`), `surface_verify::UiDoorClass` (3, `kebab-case`), `UiConstructDoor` (2, `snake_case`), and `ui/core/doors.ts` (3, `kebab-case`). Also `ui://` is overloaded between `EmitRouter` and MCP Apps resource URIs. | `packages/turn/src/turn/model.rs`; `ui/src/surface_verify.rs`; `ui/src/ui_construct.rs`; `ui/core/doors.ts`; `ui/src/lib.rs`; `ui/components/frame.ts`. | M1 / M3 |
 | **G10** | **P1 (Budget)** | **Near-zero gzip & `llms.txt` headroom; `0` WebSocket transport.** At audit, `@imp/core` had `39 B` left, `state.js` had `17 B` left, `ui/dist/llms.txt` had `206 B` left, and `WebSocketUpgrade` had `0` hits in `ui/src/`. | `verifiers/doctor.sh`; `ui/scripts/gen_cem.ts`; `ui/src/`. | M1–M4 |
-| **G11** | **P1 (Security / Multi-Human)** | **Single-human prompt, inbox, UI-drive & presence seams.** *(a)* `InputRequest` and `UiPromptRequest` (`deny_unknown_fields`) lack recipient/affordance fields; `request_prompt_via_inbox` hardcodes `handles: ["role:human", "agent:{eff_principal}"]`. *(b)* `handle_post_inbox_respond` omits `HeaderMap` and hardcodes `human_caller()` (`DEFAULT_HUMAN_PRINCIPAL`) without checking recipient/role eligibility (incl. `tool_access_request`); `handle_get_inbox` also omits `HeaderMap`. *(c)* `api_ui_drive.rs` records `TabEntry.principal` and checks attach/remove/reply, yet `UiTabInfo` omits `principal`, `live_tabs()`/`get_clients` returns all tabs, and `dispatch()`/`select_tab()` can auto-select another human's sole visible tab. *(d)* `PresenceLease` and `handle_post_presence` omit `HeaderMap`, `principal`, and surface/paradigm metadata. *(e)* `ActorBody` has no typed surface profile, and `DeviceScope` is binary (`Owner \| ReadOnly`). | `plugins/services/src/{input,input_bridge}.rs`; `ui/src/api_inbox.rs`; `plugins/store/src/store.rs`; `ui/src/api_ui_drive.rs`; `ui/src/api_presence.rs`; `plugins/swarm/src/actors.rs`; `ui/src/device_auth.rs`. | M3 *(M1 if `MultiUser` early)* |
+| **G11** | **P1 (Security / Multi-Human)** | **Single-human prompt, inbox, UI-drive & presence seams.** *(a)* `InputRequest` and `UiPromptRequest` (`deny_unknown_fields`) lack recipient/affordance fields; `request_prompt_via_inbox` hardcodes `handles: ["role:human", "agent:{eff_principal}"]`. *(b)* `handle_post_inbox_respond` omits `HeaderMap` and hardcodes `human_caller()` (`DEFAULT_HUMAN_PRINCIPAL`) without checking recipient/role eligibility (incl. `tool_access_request`); `handle_get_inbox` also omits `HeaderMap`. *(c)* `api_ui_drive.rs` records `TabEntry.principal` and checks attach/remove/reply, yet `UiTabInfo` omits `principal`, `live_tabs()`/`get_clients` returns all tabs, and `dispatch()`/`select_tab()` can auto-select another human's sole visible tab. *(d)* `PresenceLease` and `handle_post_presence` omit `HeaderMap`, `principal`, and surface/paradigm metadata. *(e)* `ActorBody` has no typed surface profile, and `DeviceScope` is binary (`Owner \| ReadOnly`). | `packages/services/src/{input,input_bridge}.rs`; `ui/src/api_inbox.rs`; `packages/store/src/store.rs`; `ui/src/api_ui_drive.rs`; `ui/src/api_presence.rs`; `packages/swarm/src/actors.rs`; `ui/src/device_auth.rs`. | M3 *(M1 if `MultiUser` early)* |
 
 <!-- mdformat on -->
 
@@ -646,7 +656,7 @@ Widgets preserve all four core design choices inside the unified Block model:
     §6.3).
 3.  **Zero-token default refresh + lifecycle-bound background tasks:** Refresh
     `imp.view@1` widgets via deterministic `StoreReadFilter` / `/api/events` SSE
-    updates (`0` LLM tokens) by default. Gate optional agent or `plugins/cron/`
+    updates (`0` LLM tokens) by default. Gate optional agent or `packages/cron/`
     refreshes behind explicit per-block token/run budgets and auto-reap owned
     `CronTriggerNode`s on delete via `owns_trigger` (§5.3).
 4.  **1-source-per-widget discipline & promotion ladder:** Cap direct
@@ -749,7 +759,7 @@ Static declarations live in `[[ui.blocks]]` and `[[ui.openers]]` inside
 | Host -> `blocks/stream_open` | Unary (M4) | `{ instance_id, paradigm, version, mode }` -> host-local stream handle | Never exposed directly to any client; brokered via stream ticket (§4.2). |
 | Block -> `blocks/state_patch` | Reverse RPC | `{ instance_id, expected_version, patch }` -> `{ version, seq }` | CAS RFC 7396 patch strictly on the plugin's *own* instance (`state`, `selection`, `label`, `receipt`, monotone-up `tainted`); else `RpcErrorCode::Forbidden`. |
 | Block -> `blocks/request_open` | Reverse RPC | `OpenIntent` -> `{ instance_id?, decision }` | Submits a decoupled open intent (§4.3). |
-| Block -> `ui/prompt` | Reverse RPC | Extended `UiPromptRequest` -> `UiPromptResponse` | Reuses `plugins/services/src/input_bridge.rs`; adds optional `instance_id`, `target` (`human:<id>` \| `role:<r>`), `affordance`, `fallback`, `requires_paradigm`, `interrupt_class`; pairs with `waiting:<target>`; returns authenticated `responder_principal` + `provenance`. |
+| Block -> `ui/prompt` | Reverse RPC | Extended `UiPromptRequest` -> `UiPromptResponse` | Reuses `packages/services/src/input_bridge.rs`; adds optional `instance_id`, `target` (`human:<id>` \| `role:<r>`), `affordance`, `fallback`, `requires_paradigm`, `interrupt_class`; pairs with `waiting:<target>`; returns authenticated `responder_principal` + `provenance`. |
 
 <!-- mdformat on -->
 
@@ -806,7 +816,7 @@ ordered input; *(b)* bounded concurrent lane for `read` calls and
         plus `frame.open`, `frame.selection`, `host.params`,
         `host.availability`, and `Mod+Shift+p`/`Mod+Shift+f` chord forwarding in
         `ui/src/frame.rs` (retiring the bespoke `escapeToken` wrapper in
-        `plugins/swarm/ui/message_body.ts`). Keep `frame.confirm` strictly
+        `packages/swarm/ui/message_body.ts`). Keep `frame.confirm` strictly
         forbidden (quarantined as `forbidden_confirm`).
     -   Serve immutable capability-scoped assets at
         `/plugin-assets/<plugin>/<sha16>/<cap>/<rel...>` and
@@ -860,7 +870,7 @@ ordered input; *(b)* bounded concurrent lane for `read` calls and
         fallback on policy refusal); zero matches returns `E_NO_OPENER`. Nothing
         flashes in the workbench until accepted. First migration target: replace
         `swarm.feed`'s bespoke `aux://` reader dialog
-        (`plugins/swarm/ui/message_body.ts`) with a `knowledge.viewer` opener.
+        (`packages/swarm/ui/message_body.ts`) with a `knowledge.viewer` opener.
 2.  **Two-tier selection & shared context (zero `Store` spam):**
     -   *Committed semantic selection:* bounded (`<= 4 KiB` per principal)
         `SelectionRef[]` (`{ ref, kind, mime?, label?, range? }`), updated on
@@ -1061,7 +1071,7 @@ and taint clamp — never bypassing `ToolPolicy`), `block_open`, and `block_clos
 3.  **`BlockInstance` (`blk_<uuidv7>`, or `blk_sys_<slug>` for seeded
     defaults):** `TypedNode` (`NodeKind = "block"`) in `Store`, excluded from
     chat posts alongside `workbench` and `actor_profile` in
-    `EXCLUDED_CHAT_POST_TAGS` (`plugins/swarm/ui/graph.ts`).
+    `EXCLUDED_CHAT_POST_TAGS` (`packages/swarm/ui/graph.ts`).
 4.  **`ViewAttachment` (`(principal, client_id, pane_id, block_id)`):**
     Ephemeral, principal-bound binding of a pane, inline chat slot, float,
     voice/CLI session, or OS widget to a `BlockInstance`. Holds authenticated
@@ -1140,7 +1150,7 @@ preview / constructing (shell -> skeleton -> controls -> live)
 -   **Lifecycle-bound background tasks:** Every block-owned `CronTriggerNode` is
     linked by an `owns_trigger` `TypedEdge` (`block -> cron_trigger`). On
     `soft_closed`, the host pauses it via `store_set_trigger_status`
-    (`plugins/cron/src/trigger.rs`); on `restore`, it resumes; on `closed`, a
+    (`packages/cron/src/trigger.rs`); on `restore`, it resumes; on `closed`, a
     `store.commit.after` reaper deletes it via `store_delete_trigger` so
     orphaned jobs never burn quota silently. Enforce explicit per-block
     token/run/CPU/timeout budgets and auto-sleep unviewed watchers when
@@ -1170,7 +1180,7 @@ preview / constructing (shell -> skeleton -> controls -> live)
         `surface_verify` / `block.error` / `block.csp_violation` JSON,
         superseding `widget.error` / `widget.csp_violation`), logging structured
         friction events into reliability counters
-        (`plugins/tape/src/friction.rs`).
+        (`packages/insights/src/friction.rs`).
     -   *Memory bound:* Cap live parked background views (`maxKeepAlive: 6`,
         matching `default.layout.json`). CSS-grid park active `<imp-frame>`s
         across resizes, and evict LRU hidden frames cleanly after
@@ -1230,7 +1240,7 @@ preview / constructing (shell -> skeleton -> controls -> live)
 | Ring | Provenance | Browser `WidgetTrust` | Allowed Paradigms | Default Capabilities & Isolation |
 |---|---|---|---|---|
 | **Ring 0** | `core/`, `ui/{theme,core,components}`, `ui/src/` host | TCB | Mechanism only (no domain blocks) | Frozen substrate; owns `sealConfirmHandler`, CSP, `FrameRegistry`, `ProtectedWrites`. |
-| **Ring 1a / 1b** | Compiled-in OSS `plugins/*` & distro 1P (`is_builtin && !cmd_overridden`) | `first-party` | All (`imp.module@1`, `frame`, `mcp.app`, `doc`, `view`, `markdown`, `stream.*`) | `grant_manifest = true` only from compiled bundle; reserved namespace (anti-shadowing unless Ring 3a `replace = true`); main-frame `ImpHost` in Zone B. |
+| **Ring 1a / 1b** | Compiled-in OSS `packages/*` & distro 1P (`is_builtin && !cmd_overridden`) | `first-party` | All (`imp.module@1`, `frame`, `mcp.app`, `doc`, `view`, `markdown`, `stream.*`) | `grant_manifest = true` only from compiled bundle; reserved namespace (anti-shadowing unless Ring 3a `replace = true`); main-frame `ImpHost` in Zone B. |
 | **Ring 2** | External 3P OOP `plugin.toml`, MCP servers / MCP Apps | `sandboxed` | `imp.frame@1`, `mcp.app@2026-01-26`, `imp.doc@1`, `imp.view@1`, `imp.markdown@1`, `stream.*` *(explicit host-granted stream cap)* — **no `imp.module@1`** | `grant_manifest = false`, `allow_in_subagent = false`; browser `sandboxed` manifests forbid `agent.spawn`, `shell`, and wildcard `reads`/`writes`/`plugin.action:*`; **no `ImpHost`**. |
 | **Ring 3a** | Operator `~/.config/impromptu/` & human-pinned `ui_construct` blocks | `sandboxed` *(OD-5)* | `imp.frame@1`, `mcp.app@2026-01-26`, `imp.doc@1`, `imp.view@1`, `imp.markdown@1`, `stream.*` *(explicit host-granted stream cap)* — **no `imp.module@1`** | Explicit per-block `granted_manifest` approved via `[Allow & Pin]` or `config.toml`; **no `ImpHost`**. |
 | **Ring 3b** | Untrusted repo-local `.impromptu/` & unpinned/tainted block previews | `sandboxed` + `tainted: true` | **Declarative only:** `imp.view@1`, `imp.doc@1`, `imp.markdown@1` *(+ optional M4 `a2ui@1`)* | Clamped to `DoorClass::Read` (`clampTaintedManifest`); executable `cmd` and `imp.frame@1` disabled until explicit `trust.json` or human `[Allow & Pin]`. |
@@ -1240,7 +1250,7 @@ preview / constructing (shell -> skeleton -> controls -> live)
 <!-- enableFinding(LINE_OVER_80) -->
 
 (*Note on inline chat HTML:* existing `<html-inline>` / `<html-widget>` message
-embeds in `plugins/swarm/ui/message_body.ts` are host-wrapped, zero-capability
+embeds in `packages/swarm/ui/message_body.ts` are host-wrapped, zero-capability
 `<imp-frame>` previews with `display_mode = "inline"`, `capabilities: []`,
 `connect-src 'none'`, and `tainted: true`; they are distinct from Ring 3b block
 manifests, which remain strictly declarative-only until trusted.)
@@ -1373,7 +1383,7 @@ manifests, which remain strictly declarative-only until trusted.)
     `imp-ui-v2` IDB partitioned by `(instance_id, principalHash, storeId)`
     (inside per-`pairing_id` `WKWebsiteDataStore(forIdentifier:)` / Android
     `Profile`), hydrating from the `<= 512 KiB` CRC32 `boot_snapshot` +
-    `records` + `pages` (`plugins/workbench/ui/offline_cache.ts`). Views never
+    `records` + `pages` (`packages/workbench/ui/offline_cache.ts`). Views never
     blank on disconnect; uncached blocks render
     `<imp-state-card kind="offline">`; staleness anchors to `sync.lastSyncedAt`.
 -   **Causal write queue:**
@@ -1390,7 +1400,7 @@ manifests, which remain strictly declarative-only until trusted.)
         optimistic projection. The server executes under `reserve_op` +
         `InflightOpGuard` + `GET /api/ops/{client_op_id}` with a 6-day resend
         margin inside the 7-day `OP_DEDUPE_TTL_MS`
-        (`plugins/store/src/backend.rs`).
+        (`packages/store/src/backend.rs`).
 -   **Fail-closed offline gating (`E_OFFLINE_ONE_WAY`):** While
     `phase !== 'live'`, every `one_way` method, `offline = "online_only"`
     method, `imp.stream.*@1`, cold `POST /api/frame`, `blocks/open` requiring an
@@ -1422,7 +1432,7 @@ manifest shapes (G6). It is parsed outside `core/` with strict
 layouts, themes, and opener overrides server-side.
 
 ```toml
-# Inside plugin.toml (parsed by plugins/services/ + ui/src/, not core/).
+# Inside plugin.toml (parsed by packages/services/ + ui/src/, not core/).
 [[ui.blocks]]
 kind = "knowledge.viewer"
 title = "Knowledge Viewer"
@@ -1492,7 +1502,7 @@ node_kinds = ["knowledge"]
 | Tier 3 / v2 `mode = "module"` | `imp.module@1` (Ring 1a/1b `first-party` only) | Enforce `trust === 'first-party'` gate (close G1). |
 | `[[widgets]]` (`core`), `[ui].widgets` (`string[]`), `[[ui.widgets]]` (table[]) | Single `[[ui.blocks]]` table array in `plugin.toml` | Migrate 6 1P plugins; adapt legacy `[[widgets]]` read-only as `sandboxed` `imp.frame@1`/`imp.view@1` (no `core/` edit). |
 | `[[ui.chrome]]` & `[[ui.attachment_sources]]` | Keep `[[ui.chrome]]` (`display_mode = "chrome"` blocks such as `models.quota_pill`, `swarm.agents_pet`); keep `[[ui.attachment_sources]]` as-is | Avoid gratuitous churn; `[[ui.openers]]` mirrors `[[ui.attachment_sources]]`. |
-| Inline chat `<html-inline>` / `<html-widget>` (`plugins/swarm/ui/message_body.ts`) | `imp.frame@1` (`display_mode = "inline"`, `capabilities: []`, `tainted: true`) | Reuse unified `<imp-frame>` + chord forwarding. |
+| Inline chat `<html-inline>` / `<html-widget>` (`packages/swarm/ui/message_body.ts`) | `imp.frame@1` (`display_mode = "inline"`, `capabilities: []`, `tainted: true`) | Reuse unified `<imp-frame>` + chord forwarding. |
 
 <!-- mdformat on -->
 
@@ -1546,7 +1556,8 @@ dashboards and high-craft generation loops remain tracked in §10.2.
     `ui/src/frame.rs`), close `G4` (cap-scoped CORS
     `/plugin-assets/<plugin>/<sha16>/<cap>/` and `/user-assets/<sha16>/<cap>/`),
     wire `frameFactory` (plus `transport` and `webmcp` on `frameBridge`) in
-    `plugins/workbench/ui/shell.ts`, and update `ui/src/widget_sandbox.d.ts` and
+    `packages/workbench/ui/shell.ts`, and update `ui/src/widget_sandbox.d.ts`
+    and
     `ui/src/surface_verify.rs` (drop `@imp/sdk`; target `window.impFrame`
     instead of `window.IMP_WIDGET`).
 2.  **Delete `/widget_frame` route & HTML:** Remove `WIDGET_FRAME_CSP_TEMPLATE`,
@@ -1568,12 +1579,10 @@ dashboards and high-craft generation loops remain tracked in §10.2.
     `specs/{app-host-contract,concentric-trust-rings,mobile-native}.md`,
     `specs/{offline,self-hosting-tiers,architecture-roadmap}.md`,
     `specs/{agent-types,user-docs,visual-style}.md`,
-    `ui/skills/{create-layout,ui-construct}/SKILL.md`,
-    `ui/skills/{ui-interactions,ui-widgets}/SKILL.md`,
-    `skills/{hacking-impromptu,create-plugin}/SKILL.md`, `skills/README.md`,
-    `skills/create-plugin/templates/shared/widget.toml.tmpl`,
-    `plugins/flywheel/skills/flywheel/references/ui-architecture.md`, and
-    `plugins/flywheel/skills/flywheel/references/ui-feature-map.md`.
+    `ui/skills/{construct-view,design-ui}/SKILL.md`,
+    `skills/{hacking-impromptu,create-package}/SKILL.md`, `skills/README.md`,
+    `packages/flywheel/skills/flywheel/references/ui-architecture.md`, and
+    `packages/flywheel/skills/flywheel/references/ui-feature-map.md`.
 5.  **Separate owner-approved `imp/` PR/CL**
     (`IMPROMPTU_OWNER_APPROVED_CORE=1`): Update `imp/src/cli/ui.rs`,
     `imp/src/cli/ui/check.rs`, `imp/src/cli/ui/init.rs`, and
@@ -1585,7 +1594,7 @@ dashboards and high-craft generation loops remain tracked in §10.2.
 Every milestone holds `CORE_TOTAL_BUDGET_GZ = 124 KiB` (`@imp/core`),
 `CORE_MODULE_BUDGET_GZ = 12 KiB` (notably `state.js` and every component
 `.js`/`.css`), and `ui/dist/llms.txt <= 16 KiB` by placing orchestration in
-`plugins/services/`, `ui/src/`, and `plugins/workbench/ui/` (mirroring
+`packages/services/`, `ui/src/`, and `packages/workbench/ui/` (mirroring
 `offline_cache.ts`) and reclaiming bytes from `transports/frame.ts` (`3,583 B`)
 before considering any explicit budget bump (OD-2). If `TenancyMode::MultiUser`
 is enabled before M3, pull **G11** (`M3(h)` isolation fixes) forward into M1.
@@ -1618,8 +1627,8 @@ is enabled before M3, pull **G11** (`M3(h)` isolation fixes) forward into M1.
 | ID | Decision | Options | Recommended Default |
 |---|---|---|---|
 | **OD-1** | **`ViewSpec` vs. `UiDocument` canonical IR** | (A) Keep `imp.view@1`, lower in Rust to `imp.doc@1` (1 web renderer `mount.ts`). (B) Delete `ViewSpec`; use a `UiDocument` portable subset. (C) Adopt A2UI v1.0 as canonical IR. | **(A).** Keeps `unit`/`explain`/`empty_label` & native `WidgetKit`/TUI portability, adds `0` `@imp/core` bytes, keeps 1 web renderer; optional `a2ui@1` in M4. |
-| **OD-2** | **`@imp/core` `118 KiB` gzip budget** | (A) Keep orchestration in `plugins/workbench/ui/` + `ui/src/` and reclaim bytes by collapsing `transports/frame.ts` (`3,583 B`). (B) Raise `CORE_TOTAL_BUDGET_GZ` in `ui/SPEC.md` + `doctor.sh`. | **(A) first.** Raise the budget explicitly only if `DeclarativeCommand.call` + `blockId` + `OutboxAction` still exceed `118 KiB` after deduplication. |
-| **OD-3** | **`BlockHost` Rust crate placement** | (A) Headless core in `plugins/services/` + thin HTTP/SSE/compiler in `ui/src/`. (B) New `plugins/blocks/` crate. (C) All in `ui/src/`. | **(A)** (or (B) if `plugins/services/` grows too large). Keeps headless `blocks/*` callable with `0` HTTP UI server running; avoid (C). |
+| **OD-2** | **`@imp/core` `118 KiB` gzip budget** | (A) Keep orchestration in `packages/workbench/ui/` + `ui/src/` and reclaim bytes by collapsing `transports/frame.ts` (`3,583 B`). (B) Raise `CORE_TOTAL_BUDGET_GZ` in `ui/SPEC.md` + `doctor.sh`. | **(A) first.** Raise the budget explicitly only if `DeclarativeCommand.call` + `blockId` + `OutboxAction` still exceed `118 KiB` after deduplication. |
+| **OD-3** | **`BlockHost` Rust crate placement** | (A) Headless core in `packages/services/` + thin HTTP/SSE/compiler in `ui/src/`. (B) New `packages/blocks/` crate. (C) All in `ui/src/`. | **(A)** (or (B) if `packages/services/` grows too large). Keeps headless `blocks/*` callable with `0` HTTP UI server running; avoid (C). |
 | **OD-4** | **Committed `selection` keying & default lookup** | (A) Single shared slot *(rejected by multi-human axiom)*. (B) Map keyed by `principal`, defaulting to `initiating_principal` (else `last_active` in `SingleUser`) + optional `client_id` sub-key. (C) Require explicit `principal` on every read. | **(B).** Zero-friction in `SingleUser`, no cross-human clobbering in `MultiUser`, always filtered by `privacy_policy`. |
 | **OD-5** | **Ring 3a (operator) `imp.module@1`** | (A) Strictly forbid `imp.module@1` outside compiled Ring 1. (B) Allow Tier 3 owner-only `allow_same_origin_module = true` in `config.toml`. | **(A).** Preserves the strict 2-tier browser-origin boundary and keeps `ImpHost` isolated; revisit (B) only on a proven `<imp-frame>` ceiling. |
 | **OD-6** | **Canonical `DoorClass` wire spelling** | (A) `snake_case` (`read \| two_way \| one_way`) on Rust/`core::rpc`/HTTP, `kebab-case` in TS mapped at boundary. (B) Migrate TS to `snake_case` or RPC to `kebab-case`. | **(A)** with one Rust enum (`impromptu_turn::DoorClass`, deleting `surface_verify::DoorClass` and `UiConstructDoor`) and strict boundary mapping. |
@@ -1662,7 +1671,7 @@ deferred.*
     prompts (`trust.json`) separating declarative `AGENTS.md` guidance from
     executable project plugins, MCP servers, skills, and prompt overrides —
     deciding whether to keep `DoorClass::OneWay` minimal and enforce prompt
-    locks (`prompt_lock`, §6.2) purely in `plugins/services/` and `ui/` (zero
+    locks (`prompt_lock`, §6.2) purely in `packages/services/` and `ui/` (zero
     `core/` change) or model an explicit `OneWayMode` *(backend `prefix_rule`,
     static capability audits, and sink permits live in [`trust.md`](trust.md))*.
 -   **`[P1]` Closed-loop multimodal UI self-testing & deterministic UI replay**
@@ -1671,7 +1680,8 @@ deferred.*
     `--ui_trace` / `--snapshot_path` pixel regression replay, and zero-copy
     shared-memory (`memfd` / `SCM_RIGHTS`) sandboxed GUI remoting.
 -   **`[P1]` Vibe-authored live dashboards paired with watchers & data sources
-    (`ui/`, `plugins/cron/`)** *(Substrate subsumed by Blocks §§4.3, 5.3, M4(c);
+    (`ui/`, `packages/cron/`)** *(Substrate subsumed by Blocks §§4.3, 5.3,
+    M4(c);
     authoring UX deferred)*: Let users spin up a custom, live-updating dashboard
     from natural language — e.g., tracking long-running multi-stage experiment
     or benchmark runs, build/test sweeps, or ongoing project metrics — together
@@ -1689,7 +1699,8 @@ deferred.*
         legible.
     -   *Data-source & freshness contracts:* Standardize pull and push bindings
         (`Store` / `/api/events` SSE subscriptions, file/log watchers,
-        deterministic commands, and budgeted `plugins/cron/` pollers or `Source`
+        deterministic commands, and budgeted `packages/cron/` pollers or
+        `Source`
         listeners) with explicit cadence, coalescing/backpressure, LKG
         snapshots, visible staleness and error badges, last-updated timestamps,
         and source provenance (reusing `ProofReceipt` and §5.3 error recovery).

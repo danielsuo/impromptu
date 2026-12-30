@@ -4,7 +4,7 @@ Zero-npm OSS workspace for the trusted bundled Zone A companion shell described
 in `specs/mobile-native.md` and `specs/offline.md`. It lives outside the Cargo
 workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 `@imp/components` with zero `package.json`, lockfiles, or `node_modules`.
-`core/`, `imp/`, `plugins/`, and `ui/` must never import from `mobile/`.
+`core/`, `imp/`, `packages/`, and `ui/` must never import from `mobile/`.
 
 ## Layout
 
@@ -67,7 +67,7 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
   checks/stamping (`Cargo.toml`, `mobile/rust/Cargo.toml`,
   `mobile/ios/Config/Signing.xcconfig`, `mobile/src/discovery.ts`,
   `mobile/ios/Sources/ImpromptuIOSCore/Constants.swift`, and
-  `mobile/android/gradle.properties` [planned]), dual-track iOS change
+  `mobile/android/gradle.properties`), dual-track iOS change
   classification (`ui-only` live OTA publish vs `native-ios` TestFlight archive
   + OTA publish), and compatible `ota_min_app_version` derivation.
 - `mobile/scripts/build_android.sh` — validates Zone A web sync and runs
@@ -149,7 +149,7 @@ physical devices; `--simulator` builds unsigned with zero signing secrets.
 ## Pairing iOS With a Local OSS Host
 
 1. **Expose the host securely:**
-   - **Tailscale HTTPS (recommended):** run `imp setup tailscale` (or configure
+   - **Tailscale HTTPS (recommended):** run `imp up --tailscale` (or configure
      `tailscale serve --bg 7700`) so the server stays bound to loopback behind
      an HTTPS `*.ts.net` URL with `[ui].device_auth = true`, `[ui].auth_token`,
      `[ui].public_url`, and `[ui].trusted_proxies` configured. Plain `http://`
@@ -163,8 +163,10 @@ physical devices; `--simulator` builds unsigned with zero signing secrets.
      `--allow-remote` and auth (`auth_token` or `device_auth`) fail closed;
      `auth_token` is required to sign into the web UI and mint the first pairing
      code.
-2. **Pair from the web UI:** open **Settings -> Paired Devices** on the host to
-   mint a 5-minute QR code (`impromptu://pair?v=1&url=...&code=...&iid=...`) or
+2. **Pair from the web UI or CLI:** open **Settings -> Paired Devices**
+   (Pairing Mode) on the host — or run `imp pair` (prints a terminal QR code by
+   default; `[ui].device_auth` defaults to `true` on loopback) — to mint a
+   5-minute QR code (`impromptu://pair?v=1&url=...&code=...&iid=...`) or
    8-character Crockford Base32 code (`owner` or `read_only` scope). In the iOS
    app, scan a QR code or paste a pairing link (accepting both
    `impromptu://pair?v=1&...` and unified

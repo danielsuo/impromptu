@@ -2,7 +2,7 @@
 title: Work Calculus over the Pure 6-Primitive Store
 status: review
 summary: Formal agentic version control, causal work memory, and concurrency protocol over Option B Store primitives.
-updated: 2026-12-27
+updated: 2026-12-30
 ---
 
 # Work Calculus over the Pure 6-Primitive Store
@@ -14,7 +14,7 @@ Impromptu's Option B pure 6-primitive `Store` (`Node`, `Edge`, `Event`, `Table`,
 `Lease`, `Blob`) and its data-driven `policy:*` engine defined in
 [`service-topology.md`](./service-topology.md) and [`store.md`](./store.md),
 without adding domain plugins, `--dialect` flags, or version-control endpoints
-to `imp store`.
+to `imp state`.
 
 **Status:** Review (proposed specification; no runtime code or configuration
 keys ship with this document). \
@@ -56,7 +56,7 @@ Pair with [`store.md`](./store.md),
 | **Idempotent** | A property of an operation whereby executing it multiple times with the same request identifier and payload produces the same state and outcome as executing it once. | Enforced via `client_op_id` and `Store`'s `op_dedupe` table. |
 | **Access control list (ACL) / RBAC** | An ACL specifies which principals may read or write a specific resource or scope; **role-based access control (RBAC)** assigns permissions through ordered roles (`Guest`, `Agent`, `Member`, `Admin`, `Owner`). | Enforced by `DeclarativePolicyEngine` and `SessionReadPolicy` `[HEAD]`. |
 | **CQRS (Command Query Responsibility Segregation)** | An architecture that separates an authoritative append-only write model from disposable, rebuildable read-index tables optimized for queries. | Plane 2 is the write model; Plane 3 index tables are rebuildable read views. |
-| **SSE / OOP / RPC** | **SSE** (Server-Sent Events) is a one-way HTTP stream pushing server events to clients; **OOP** (out-of-process) denotes a plugin running in a separate OS process; **RPC** (remote procedure call) is a typed request/response call across a process or network boundary. | `imp store` exposes HTTP/SSE and `core::rpc` v1. |
+| **SSE / OOP / RPC** | **SSE** (Server-Sent Events) is a one-way HTTP stream pushing server events to clients; **OOP** (out-of-process) denotes a plugin running in a separate OS process; **RPC** (remote procedure call) is a typed request/response call across a process or network boundary. | `imp state` exposes HTTP/SSE and `core::rpc` v1. |
 | **Tombstone / Existence oracle** | A **tombstone** is a stored marker recording that a node was deleted. An **existence oracle** is a response difference (such as HTTP `403` vs. `404`) that reveals to an unauthorized caller whether a hidden record exists. | Plane 2 forbids deletion; Plane 1b returns uniform opaque denials. |
 | **Fast-forward / Criss-cross merge** | A **fast-forward** update moves a `Label` only to an `Entry` whose `parent_ancestors` contain the previous head. A **criss-cross merge** is a DAG merge in which two branches share two or more incomparable deepest common ancestors (because each previously merged the other). | Handled in `LabelPredicate` (§4.6) and `join` (§5.3). |
 | **GC / Taint (silo-tainted)** | **GC** (garbage collection) reclaims unreferenced or expired objects. A **taint label** (including **silo-tainted** data derived from an isolated, restricted-access data source) marks a trace blob as bound to a strict ACL scope and non-extendable TTL. | Defined in `RetentionClass` (§4.8). |
@@ -72,11 +72,13 @@ Pair with [`store.md`](./store.md),
 ### 1.1 Problem Statement: Relaxing Both Versioning and Control
 
 Today, Impromptu stores coordination messages, tasks, and leases in `Store`
-(`plugins/store/`), records agent turn transcripts separately in `Tape`
-(`plugins/tape/`), provisions checkouts separately in `plugins/workspace/`, and
-batches, verifies, and lands changes in `plugins/flywheel/` (with proof receipts
+(`packages/store/`), records agent turn transcripts separately in `Tape`
+(`packages/tape/`), provisions checkouts separately in `packages/workspace/`,
+and
+batches, verifies, and lands changes in `packages/flywheel/` (with proof
+receipts
 cached on local disk in `ProofReceiptStore`). Those subsystems communicate
-through loose prose conventions in `plugins/swarm/` and disconnected string
+through loose prose conventions in `packages/swarm/` and disconnected string
 identifiers (branch names, revision strings, task IDs, and local file paths).
 Because the rules linking file state, reasoning history, verification proofs,
 and concurrency are not encoded in one typed schema, agents spend tokens
@@ -160,8 +162,8 @@ academic measurement with its exact sample and scope:
 
 -   **`GOAL-1` (Option B purity):** Express 100% of Work Calculus persistence
     over `Store`'s 6 existing primitives and declarative `policy:*` documents,
-    adding zero domain logic to `core/`, `plugins/store/`,
-    `plugins/store_http/`, or `imp store`.
+    adding zero domain logic to `core/`, `packages/store/`,
+    `packages/store_http/`, or `imp state`.
 -   **`GOAL-2` (Minimal agentic surface):** Move all deterministic mechanics
     (snapshotting, isolation, overlap detection, merging, proof caching,
     bisection, indexing, export, trajectory extraction) into zero-LLM code,
@@ -181,7 +183,7 @@ academic measurement with its exact sample and scope:
     `[contracts] store = 1` backends (single-host embedded or multi-host
     distributed).
 -   **`GOAL-6` (Zero-disruption adoption):** Migrate incrementally from
-    `plugins/{workspace,tape,swarm,flywheel,git}` with additive namespaces,
+    `packages/{workspace,tape,swarm,flywheel,git}` with additive namespaces,
     shadow mode, canary labels, and single-flag rollback while a live `imp ui`
     instance (default port `7700`) continues serving.
 
@@ -215,10 +217,10 @@ academic measurement with its exact sample and scope:
 
 ### 1.5 Strict Non-Goals
 
--   **`NG1` — No domain logic in `imp store`:** No Work Calculus `NodeKind`
+-   **`NG1` — No domain logic in `imp state`:** No Work Calculus `NodeKind`
     names, `--dialect` flags, `/api/v1/work/*` HTTP routes, server-side
     projections, merge drivers, or filesystem/VCS/subprocess calls inside
-    `plugins/store/`, `plugins/store_http/`, or `imp store`. Any missing
+    `packages/store/`, `packages/store_http/`, or `imp state`. Any missing
     capability in `Store` MUST be a generic, domain-free primitive (§3.4).
 -   **`NG2` — No `core/` or `imp/` policy edits:** Zero changes to
     `impromptu_core` (`core/`) and zero baked-in Work Calculus policy in `imp/`.
@@ -237,11 +239,11 @@ academic measurement with its exact sample and scope:
     (evaluated in §6, Tension 4).
 -   **`NG7` — No rollback of irreversible external effects:** `revert` restores
     POSIX artifact state only. Outbound `DoorClass::OneWay` actions (defined in
-    `plugins/turn/src/turn/model.rs`: network writes, emails, remote pushes,
+    `packages/turn/src/turn/model.rs`: network writes, emails, remote pushes,
     deployments) are recorded with `op_dedupe` and surfaced as
     `unreversed_effects`, never silently undone or replayed.
 -   **`NG8` — No inline model invocation in `Store` or `join`:** Neither
-    `imp store` nor the `join` operation invokes an LLM.
+    `imp state` nor the `join` operation invokes an LLM.
 
 ### 1.6 Boundaries with Sibling Specifications
 
@@ -252,7 +254,7 @@ academic measurement with its exact sample and scope:
 | Sibling Spec | Owns | Work Calculus Consumes / Extends (No Duplication) |
 |---|---|---|
 | [`store.md`](./store.md) | `StoreBackend`, `Node`/`Edge`/`StoreEvent`/`Table`, `GraphSchemaRegistry`, `op_dedupe`, `table_revs`, conformance. | Persists all records via `Store`; proposes 6 generic, opt-in enhancements (`GAP-01`..`GAP-06`). |
-| [`service-topology.md`](./service-topology.md) | `imp {store, agent, ui}` triad, Option B purity, `store_http` HTTP/SSE, `lease:*` pattern, Capability Servers. | Runs Plane 4 inside `imp agent` / client libraries; uses Capability Server pointers for blobs `> 16 MiB`. |
+| [`service-topology.md`](./service-topology.md) | `imp {state, agent, ui}` triad, Option B purity, `store_http` HTTP/SSE, `lease:*` pattern, Capability Servers. | Runs Plane 4 inside `imp agent` / client libraries; uses Capability Server pointers for blobs `> 16 MiB`. |
 | [`multiplayer-and-durable-turns.md`](./multiplayer-and-durable-turns.md) | `turn_checkpoint` / `lease:turn:*` intra-turn crash safety, `CompactionCheckpointRecord`, `ContextEditRecord`, upward-cap RBAC, quorum approvals. | Binds `step` boundaries to completed/interrupted turns; indexes `Tape` compaction into `Summarize`; reuses quorum/RBAC for `OneWay` `export` and protected-path reviews. |
 | [`flywheel-publish.md`](./flywheel-publish.md) | User-stack prototype slots, scrub gate, `PatchBundle`, `[flywheel.publish]` adapters. | `export` emits `PatchBundle`-compatible payloads and reuses the fail-closed scrub and `DoorClass::OneWay` review contract. |
 | [`tasks.md`](./tasks.md) | Recursive task planning DAG, status lifecycle, assignment. | Tasks stay planning/dispatch records; a task MAY reference a `StrandId`, `EntryId`, or target `LabelName` without duplicating artifact history. |
@@ -381,28 +383,28 @@ records. For any $e \in \mathcal{E}$:
 
 | ID | Law / Scope | Invariant Statement | Enforcement Layer | Test Oracle |
 |---|---|---|---|---|
-| `INV-WC-01` | `GOAL-1` / Option B | `core/`, `plugins/store/`, `plugins/store_http/`, and `imp store` contain zero Work Calculus crate imports, `wc.*` constants, `--dialect` flags, domain HTTP routes, or server-side projections. | Build graph + `verifiers/doctor.sh` | `T-WC-20` |
-| `INV-WC-02` | Law 1 | `StateId` is a deterministic SHA-256 of canonical `(tree_mode, tree)` (excluding author, time, `repo_id`, and `trace_blob_ref`). `EntryId` is a canonical lowercase RFC 9562 UUIDv7; two retries with identical inputs produce distinct `EntryId`s and identical `StateId`s. | `plugins/work` `model` + `policy:graph_schema` `id_regex` | `T-WC-08`, `T-WC-18` |
-| `INV-WC-03` | Law 1 | Every `wc.entry` references an existing `wc.state` whose manifest and file blobs are durably written before the `wc.entry` commit. Boundary ops (`step`, `revert`, `summarize`, `join`) auto-snapshot dirty workspace bytes before committing; no dirty byte is silently dropped. | `plugins/work` engine + `EdgePolicyRule::require_dst_exists` `[HEAD]` | `T-WC-01`, `T-WC-11` |
+| `INV-WC-01` | `GOAL-1` / Option B | `core/`, `packages/store/`, `packages/store_http/`, and `imp state` contain zero Work Calculus crate imports, `wc.*` constants, `--dialect` flags, domain HTTP routes, or server-side projections. | Build graph + `verifiers/doctor.sh` | `T-WC-20` |
+| `INV-WC-02` | Law 1 | `StateId` is a deterministic SHA-256 of canonical `(tree_mode, tree)` (excluding author, time, `repo_id`, and `trace_blob_ref`). `EntryId` is a canonical lowercase RFC 9562 UUIDv7; two retries with identical inputs produce distinct `EntryId`s and identical `StateId`s. | `packages/work` `model` + `policy:graph_schema` `id_regex` | `T-WC-08`, `T-WC-18` |
+| `INV-WC-03` | Law 1 | Every `wc.entry` references an existing `wc.state` whose manifest and file blobs are durably written before the `wc.entry` commit. Boundary ops (`step`, `revert`, `summarize`, `join`) auto-snapshot dirty workspace bytes before committing; no dirty byte is silently dropped. | `packages/work` engine + `EdgePolicyRule::require_dst_exists` `[HEAD]` | `T-WC-01`, `T-WC-11` |
 | `INV-WC-04` | Law 3 | Every `inputs(e)` target exists prior to the commit or at a strictly earlier `PutNode` index in the same atomic commit. The DAG is acyclic at unbounded depth (including depth `> 64`), and every committed prefix is closed. | `GAP-02` (`require_src_new`, `require_dst_prior_or_earlier`) + client check | `T-WC-01`, `T-WC-10` |
 | `INV-WC-05` | Law 2 | `wc.state`, `wc.entry`, and `wc.tag` nodes and their causal/tag edges reject `PutNode` overwrite, `PatchNode`, `AddTags`, `RemoveTags`, `DeleteNode`, and `DeleteEdge` for all callers (preventing tombstone reset of `NodeVersion` to `0`). | `GAP-01` (`create_only`, `forbid_delete`, `immutable_tags`); v0 partial via `immutable_fields_for_non_human` `[HEAD]` | `T-WC-09` |
-| `INV-WC-06` | Law 2 | `Revert` requires `reverts_to ∈ parent_ancestors(head)`, sets `parents = [head]`, `context_parent = Some(head)`, `state_id = state(reverts_to)`, records all `OneWay` `effects` in `span(reverts_to, head)` inside `unreversed_effects` (spilling to Plane 1a `ArtifactPermanent` `unreversed_effects_blob_ref` when `> 32`), and leaves failed entries and `Tag`s queryable. | `plugins/work` engine + `GAP-01`/`GAP-02` | `T-WC-11` |
-| `INV-WC-07` | Law 3 | `Summarize` satisfies `state_id == state(parents[0])` and `anchor ∈ context(parents[0]) ∪ {None}`, sets `context_parent = anchor`, and emits `wc.constructed_from` whenever `constructed_from` is `Some`. | `plugins/work` engine + `GAP-03` (`field_eq_self` on `state_id`) | `T-WC-12`, `T-WC-14` |
-| `INV-WC-08` | Law 3 / `P7` | `join` is deterministic, total (never fails on overlapping edits), and makes zero LLM, network, or verifier calls. Every `TreeMerge` satisfies `adds.len() == removes.len() + 1`, `adds.len() >= 1`, and `conflict_count == 0` iff `adds.len() == 1 && removes.is_empty()`. | `plugins/work` `algebra` + `policy:graph_schema` | `T-WC-02`, `T-WC-13` |
+| `INV-WC-06` | Law 2 | `Revert` requires `reverts_to ∈ parent_ancestors(head)`, sets `parents = [head]`, `context_parent = Some(head)`, `state_id = state(reverts_to)`, records all `OneWay` `effects` in `span(reverts_to, head)` inside `unreversed_effects` (spilling to Plane 1a `ArtifactPermanent` `unreversed_effects_blob_ref` when `> 32`), and leaves failed entries and `Tag`s queryable. | `packages/work` engine + `GAP-01`/`GAP-02` | `T-WC-11` |
+| `INV-WC-07` | Law 3 | `Summarize` satisfies `state_id == state(parents[0])` and `anchor ∈ context(parents[0]) ∪ {None}`, sets `context_parent = anchor`, and emits `wc.constructed_from` whenever `constructed_from` is `Some`. | `packages/work` engine + `GAP-03` (`field_eq_self` on `state_id`) | `T-WC-12`, `T-WC-14` |
+| `INV-WC-08` | Law 3 / `P7` | `join` is deterministic, total (never fails on overlapping edits), and makes zero LLM, network, or verifier calls. Every `TreeMerge` satisfies `adds.len() == removes.len() + 1`, `adds.len() >= 1`, and `conflict_count == 0` iff `adds.len() == 1 && removes.is_empty()`. | `packages/work` `algebra` + `policy:graph_schema` | `T-WC-02`, `T-WC-13` |
 | `INV-WC-09` | Law 2 / Law 3 | State-bound `Tag`s link only to `wc.state` (`wc.tags_state`); entry-bound `Tag`s link only to `wc.entry` (`wc.tags_entry`, plus `wc.reviews_entry` for `ReviewVerdict`). No `Entry` edge targets `wc.tag`, so late-arriving tags never alter `Entry` causality. Revocation/supersession appends a new `wc.tag` with `wc.supersedes_tag`. | `EdgeSchema` `from_kinds`/`to_kinds` `[HEAD]` + `GAP-01` | `T-WC-08`, `T-WC-09` |
-| `INV-WC-10` | Law 4 | A `ProofReceipt` authorizes promotion only when `(state_id, suite_hash, env_hash)` matches exactly, `verdict == Pass`, `checks_skipped == 0` (or `allow_skipped_checks == true`), pre-run and post-run workspace `StateId`s match, `verified_at_ms <= server_now_ms + max_clock_skew_ms`, `server_now_ms - verified_at_ms <= max_age_ms`, `server_now_ms < expires_at_ms`, and no `ProofRevocation` supersedes it (checked atomically via `Precondition::NoIncomingEdge`). Raw environment variable values are never serialized. | `plugins/work` engine + `GAP-03` | `T-WC-08` |
+| `INV-WC-10` | Law 4 | A `ProofReceipt` authorizes promotion only when `(state_id, suite_hash, env_hash)` matches exactly, `verdict == Pass`, `checks_skipped == 0` (or `allow_skipped_checks == true`), pre-run and post-run workspace `StateId`s match, `verified_at_ms <= server_now_ms + max_clock_skew_ms`, `server_now_ms - verified_at_ms <= max_age_ms`, `server_now_ms < expires_at_ms`, and no `ProofRevocation` supersedes it (checked atomically via `Precondition::NoIncomingEdge`). Raw environment variable values are never serialized. | `packages/work` engine + `GAP-03` | `T-WC-08` |
 | `INV-WC-11` | Law 4 | `Tag` attestor identity equals server-stamped `Node.owner`. Only configured attestor principals may emit promotion-eligible `ProofReceipt`s; only a tag's owner or `Admin`+ may emit `wc.supersedes_tag` onto it. `ReviewVerdict::Approved` forbids self-approval and shared-controller approval (bidirectional), binds `bound_state_id`, and is invalidated whenever a `Step(Resolve)` adds edits after a `Join`. Under `MechanicalJoinOfApproved`, every externally submitted candidate requires `DirectOnHead` approval and only a `Join` authored by `allowed_promoters` (constructed/recomputed by `converge`) inherits constituent approvals. | `ProtectedWrites` `[HEAD]` + `EdgePolicyRule` `[HEAD]` + `GAP-03` | `T-WC-09`, `T-WC-13` |
 | `INV-WC-12` | Law 4 | Advancing a guarded `wc.label` requires `conflict_count == 0`, all `LabelPredicate` proof/review/protected-path clauses, fast-forward ancestry (`prev_entry_id ∈ parent_ancestors(head_entry_id)`, unless `non_ff_override_role` is held), atomic `Precondition::NodeVersion`, and a policy-mandated active `lease:wc_label:<repo>:<name>` fence. Non-`Admin` callers cannot modify `wc.label.predicate` or add/remove `wc_guarded`. | `NodePolicyRule::{role_gated_fields, role_gated_tags}` `[HEAD]` + `GAP-03` + `GAP-04` | `T-WC-03`, `T-WC-09`, `T-WC-19` |
-| `INV-WC-13` | Law 4 / `P4` | When a combined `converge` batch fails check $c$, `converge` probes `base.state` on $c$ before peeling any candidate. If `base.state` fails $c$, it halts with `BaselineRed` and peels zero candidates. Otherwise it isolates single culprits and pairwise/multi-way interactions and runs the full required suite on the winning `StateId` before advancing `Label`. | `plugins/work` `converge` state machine | `T-WC-03`, `T-WC-04` |
+| `INV-WC-13` | Law 4 / `P4` | When a combined `converge` batch fails check $c$, `converge` probes `base.state` on $c$ before peeling any candidate. If `base.state` fails $c$, it halts with `BaselineRed` and peels zero candidates. Otherwise it isolates single culprits and pairwise/multi-way interactions and runs the full required suite on the winning `StateId` before advancing `Label`. | `packages/work` `converge` state machine | `T-WC-03`, `T-WC-04` |
 | `INV-WC-14` | Law 5 | `Strand` cursor moves, heartbeats, advisory claims, queue updates, and derived index writes create zero `wc.entry`/`wc.state`/`wc.tag` nodes and emit zero `StoreEvent`s (`silent: true`). Sub-second live progress uses `/api/v1/traces` (isolated from `events.seq`). | `TablePolicyRule::require_silent` `[HEAD]` + `GAP-04` (`TableDelete` & silent lease renew) | `T-WC-15` |
-| `INV-WC-15` | Law 5 | Dropping and rebuilding `wc_touch_index`, `wc_attempt_index`, `wc_proof_index`, and `wc_external_refs` from Plane 2 (plus Plane 1a `ArtifactPermanent` `footprint_blob_ref` when `touched_count > 64`) produces the exact same logical row sets (excluding `updated_at_ms`). | `plugins/work` indexer | `T-WC-15` |
+| `INV-WC-15` | Law 5 | Dropping and rebuilding `wc_touch_index`, `wc_attempt_index`, `wc_proof_index`, and `wc_external_refs` from Plane 2 (plus Plane 1a `ArtifactPermanent` `footprint_blob_ref` when `touched_count > 64`) produces the exact same logical row sets (excluding `updated_at_ms`). | `packages/work` indexer | `T-WC-15` |
 | `INV-WC-16` | Law 5 / `P3` | Any `fork`, `step`, `revert`, `summarize`, `join`, or crash on `Strand A` leaves `Strand B`'s `wc_strands` row, workspace directory, `context()`, and `history()` unchanged. Mutating `Strand A` requires a policy-mandated active `lease:wc_strand:<A>` held by `caller`. | `wc_strands` per-strand PK + `Precondition::TableVersion` + `GAP-04` (`require_lease_prefix`) | `T-WC-06` |
 | `INV-WC-17` | Law 5 / `P3` | Every `lease:wc_*:<key>` clamps TTL to `[5_000, 300_000]` ms on the server clock, increments `fencing_token` strictly on acquire/steal, releases in place (`expires_at_ms = 0`, `holder_boot_id = ""`), and rejects peer `DeleteNode`. Stale and expired-but-unstolen holders fail fenced commits. Multi-scope claims acquire in ascending `scope_hash` order and release all on partial failure. | `LeaseNormalizer`/`LeaseValidator` `[HEAD]` + `GAP-04` + client sort | `T-WC-07`, `T-WC-19` |
-| `INV-WC-18` | `GOAL-3` / Security | `trace_blob_ref` is excluded from `StateId` and stored as a non-edge JSON handle. Expiring or redacting a trace blob never invalidates `StateId`, `wc.entry`, `history()`, `context()` summaries, or `ProofReceipt`s. `TraceRestricted` blobs use scope-partitioned keys (zero cross-ACL deduplication), reject `304 Not Modified` after expiry, return uniform opaque denial to unauthorized callers, and cannot be promoted directly to `TracePinned`. | `plugins/work` + `GAP-05` | `T-WC-05` |
-| `INV-WC-19` | `NG7` / Safety | Every `DoorClass::OneWay` external effect executes under 2-phase `op_dedupe` (`reserve_op` -> `renew_op` -> `complete_op` / `fail_op_unknown`). On crash or lease expiry (`OpStatusKind::Unknown`), recovery MUST NOT auto-replay the effect; `revert` never removes or reverses `ExternalEffectRef` records. Overflow `effects` spill strictly to Plane 1a `ArtifactPermanent` blobs (never expiring Plane 1b traces) and are lifted onto two-tier shared milestones. | `StoreBackend` `op_dedupe` `[HEAD]` + `plugins/work` | `T-WC-01`, `T-WC-11`, `T-WC-14`, `T-WC-17` |
-| `INV-WC-20` | Law 3 / `GOAL-3` | Publishing a local `Entry` to the shared `Store` uploads all referenced `StateId` blobs/manifests and ensures every `inputs(e)` target exists in the shared `Store`, or fails with `MissingAncestor`. When `local_lineage` is attached, its `segment_sha256` matches the compressed local sub-DAG bytes; if that blob later expires, hydration returns `LineageExpired` without breaking shared `history()`. | `plugins/work` replicator + `EdgePolicyRule::require_dst_exists` `[HEAD]` | `T-WC-14` |
+| `INV-WC-18` | `GOAL-3` / Security | `trace_blob_ref` is excluded from `StateId` and stored as a non-edge JSON handle. Expiring or redacting a trace blob never invalidates `StateId`, `wc.entry`, `history()`, `context()` summaries, or `ProofReceipt`s. `TraceRestricted` blobs use scope-partitioned keys (zero cross-ACL deduplication), reject `304 Not Modified` after expiry, return uniform opaque denial to unauthorized callers, and cannot be promoted directly to `TracePinned`. | `packages/work` + `GAP-05` | `T-WC-05` |
+| `INV-WC-19` | `NG7` / Safety | Every `DoorClass::OneWay` external effect executes under 2-phase `op_dedupe` (`reserve_op` -> `renew_op` -> `complete_op` / `fail_op_unknown`). On crash or lease expiry (`OpStatusKind::Unknown`), recovery MUST NOT auto-replay the effect; `revert` never removes or reverses `ExternalEffectRef` records. Overflow `effects` spill strictly to Plane 1a `ArtifactPermanent` blobs (never expiring Plane 1b traces) and are lifted onto two-tier shared milestones. | `StoreBackend` `op_dedupe` `[HEAD]` + `packages/work` | `T-WC-01`, `T-WC-11`, `T-WC-14`, `T-WC-17` |
+| `INV-WC-20` | Law 3 / `GOAL-3` | Publishing a local `Entry` to the shared `Store` uploads all referenced `StateId` blobs/manifests and ensures every `inputs(e)` target exists in the shared `Store`, or fails with `MissingAncestor`. When `local_lineage` is attached, its `segment_sha256` matches the compressed local sub-DAG bytes; if that blob later expires, hydration returns `LineageExpired` without breaking shared `history()`. | `packages/work` replicator + `EdgePolicyRule::require_dst_exists` `[HEAD]` | `T-WC-14` |
 | `INV-WC-21` | `P7` / Safety | Retrying any mutating operation with the same `client_op_id` and identical payload returns the original outcome (`deduped: true`); a differing payload returns `CommitError::IdempotencyConflict`. `import` deduplicates on `(repo_id, adapter, external_rev)` under `Precondition::TableVersion { expected: 0 }`; `export` holds `lease:wc_export:<key>` and `op_dedupe` to prevent duplicate external submissions. | `Store` `client_op_id` / `op_dedupe` `[HEAD]` + `wc_external_refs` | `T-WC-17` |
-| `INV-WC-22` | `P1` / `P2` | Every `StoreRead::Edges` specifies a non-empty `src` or `dst`; `StoreRead::Snapshot` contains `<= 64` reads (`MAX_SNAPSHOT_READS`); `query_prior_attempts` enforces `limit <= 100`, `max_tokens_budget`, deterministic ordering, `ReadAuthorizer` hydration, and returns zero raw transcript bytes. | `StoreRead::validate_bounded_edges` `[HEAD]` + `plugins/work` | `T-WC-02`, `T-WC-16` |
+| `INV-WC-22` | `P1` / `P2` | Every `StoreRead::Edges` specifies a non-empty `src` or `dst`; `StoreRead::Snapshot` contains `<= 64` reads (`MAX_SNAPSHOT_READS`); `query_prior_attempts` enforces `limit <= 100`, `max_tokens_budget`, deterministic ordering, `ReadAuthorizer` hydration, and returns zero raw transcript bytes. | `StoreRead::validate_bounded_edges` `[HEAD]` + `packages/work` | `T-WC-02`, `T-WC-16` |
 
 <!-- mdformat on -->
 
@@ -417,7 +419,7 @@ records. For any $e \in \mathcal{E}$:
 The Work Calculus presents one logical model while separating storage and
 execution across four physical planes with distinct mutability, retention,
 latency, and consistency properties. Planes 1–3 map directly onto `Store`'s six
-primitives; Plane 4 executes strictly outside `imp store`.
+primitives; Plane 4 executes strictly outside `imp state`.
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -429,7 +431,7 @@ primitives; Plane 4 executes strictly outside `imp store`.
 | **Plane 1b — Cold Trace & Segment Store** | Raw `TapeRecord` transcripts, tool outputs, full verifier logs, and compressed `local_lineage` entry segments. | `Blob` (partitioned `blob_ref` or external Capability Server) | Same `Blob` surface with `BlobLocator::{StoreInline, ExternalObject, LocalOnly}` and `BlobRefAclRule`; independent `acl_scope` and `expires_at_ms`. | Immutable until TTL expiry or explicit redaction delete. `TraceStandard` (30 d), `TraceRestricted` (14 d hard cap), `TracePinned` (scrubbed). | Content-addressed within ACL partition; read-time ACL + TTL check. |
 | **Plane 2 — Causal Entry & Tag DAG** | Compact immutable headers for `ArtifactState`, `Entry`, and post-hoc `Tag`, plus typed causal and annotation links. | `Node` + `Edge` | Nodes: `wc.state`, `wc.entry`, `wc.tag` (each body `<= 16 KiB`, `MAX_NODE_PUT_INLINE_BODY_BYTES`). Edges: `wc.parent`, `wc.context_parent`, `wc.reverts_to`, `wc.constructed_from`, `wc.has_state`, `wc.tags_state`, `wc.tags_entry`, `wc.reviews_entry`, `wc.supersedes_tag`. | Strictly append-only, write-once, non-deletable (Law 2). | Atomic per-commit prefix-closed DAG; monotonic (no global lock across independent `Strand`s). |
 | **Plane 3 — Control Plane & Read Indexes** | Guarded `Label` refs, coordination policy, per-actor `Strand` cursors, scope claims, convergence queue, rebuildable CQRS indexes, fenced locks, wakeups, and 2-phase idempotency. | `Table` + `Lease` + `Event` (+ low-churn `Node` for `wc.label`, `wc.coord_policy`) | Tables (`silent: true`, `table_revs`): `wc_strands`, `wc_claims`, `wc_converge_queue`, `wc_touch_index`, `wc_attempt_index`, `wc_proof_index`, `wc_external_refs`. Leases: `lease:wc_{scope,label,strand,export}:<key>`. Nodes: `wc.label`, `wc.coord_policy` (+ `wc.label_head` edge). Events: `CommitOp::EmitEvent` + `GET /api/v1/events` SSE. Ephemeral progress: `/api/v1/traces`. Dedupe: `op_dedupe`. | Mutable, in-place CAS. Derived indexes disposable/rebuildable. Leases expire in place (never deleted). Events prunable via `prune_events_through`. | Linearizable CAS per `Node`/`Table` row and per `Lease` via `Store` transaction and server clock. |
-| **Plane 4 — Materializer, Merge/Verify Engine & Edge Sync** | Mounts `StateId` as a POSIX directory, snapshots dirty files, runs merge-tree drift checks and 3-way/AST merge, runs `converge` batch-and-bisect, and executes `export`/`import`. | **None inside `imp store`** (client of `/api/v1/*` or `core::rpc`) | `plugins/work` `[planned]` running inside `imp agent` or CLI, invoking `Materializer`, `MergeDriver`, `Verifier`, and `EdgeAdapter` traits. | Local ephemeral working directories and warm build caches; TTL-reclaimed on `Strand` retirement. | Stateless with respect to authority; all durable transitions commit through Planes 1–3. |
+| **Plane 4 — Materializer, Merge/Verify Engine & Edge Sync** | Mounts `StateId` as a POSIX directory, snapshots dirty files, runs merge-tree drift checks and 3-way/AST merge, runs `converge` batch-and-bisect, and executes `export`/`import`. | **None inside `imp state`** (client of `/api/v1/*` or `core::rpc`) | `packages/work` `[planned]` running inside `imp agent` or CLI, invoking `Materializer`, `MergeDriver`, `Verifier`, and `EdgeAdapter` traits. | Local ephemeral working directories and warm build caches; TTL-reclaimed on `Strand` retirement. | Stateless with respect to authority; all durable transitions commit through Planes 1–3. |
 
 <!-- mdformat on -->
 
@@ -444,7 +446,7 @@ and `node.put` SSE wakeups directly without duplicating node-policy semantics
 onto `Table`s.
 
 **Why `wc.entry`, `wc.state`, and `wc.tag` bodies stay `<= 16 KiB`:**
-`plugins/store/src/backend.rs` defines `MAX_NODE_PUT_INLINE_BODY_BYTES = 16 *
+`packages/store/src/backend.rs` defines `MAX_NODE_PUT_INLINE_BODY_BYTES = 16 *
 1024`. Keeping every Plane 2 node body at or below 16 KiB ensures `node.put`
 `StoreEvent` payloads inline the full body (never setting `body_omitted: true`),
 so SSE subscribers update local caches and indexes with zero follow-up
@@ -509,7 +511,7 @@ that write.
     Plane 1b `TraceRestricted` uses `tr_<sha256(acl_scope)>` (with
     `blobs/<partition>/<sha256>`, which already satisfies
     `validate_store_relative_path`'s `2..=16` component, `<= 512`-byte,
-    no-colon rule in `plugins/store/src/backend.rs`). Deleting a trace
+    no-colon rule in `packages/store/src/backend.rs`). Deleting a trace
     partition's object never touches a `pub` or `a_*` artifact object.
 4.  **Summary hygiene:** `Entry.summary` and `Footprint` MUST be scrubbed before
     writing when a step reads restricted data; if a summary itself is
@@ -523,7 +525,7 @@ A `ProofReceipt` `Tag` binds `(state_id, suite_hash, env_hash)` plus
 running a suite, the verifier snapshots `s_before`; after the suite exits, it
 re-snapshots `s_after` and discards the run if `s_before != s_after` (preventing
 mid-run workspace mutation from tainting a receipt, matching
-`plugins/flywheel/src/proof_receipt.rs`). Any 1-bit change to a file's bytes,
+`packages/flywheel/src/proof_receipt.rs`). Any 1-bit change to a file's bytes,
 path, executable bit, symlink target, or untracked-file set changes `state_id`;
 any change to check commands, arguments, or ordering changes `suite_hash`; any
 change to toolchain fingerprint or tracked environment variable (distinguishing
@@ -546,18 +548,18 @@ cannot satisfy Law 4.
 
 | Capability | Verified `[HEAD]` Symbol / Surface | File |
 |---|---|---|
-| Typed `Node` and `Edge` kinds (`wc.*`) | `NodeKind`, `EdgeKind`, `GRAPH_KIND_PATTERN` (`^[a-z]([a-z0-9_.:-]*[a-z0-9_.])?$`), `MAX_GRAPH_KIND_LEN = 64`, `TypedNode`, `TypedEdge`, `GraphSchemaRegistry` | `plugins/store/src/orm.rs` |
-| Node IDs & Store index tags | `validate_id` (`1..=256` bytes, no `://`, no whitespace), `normalize_tag`, `MAX_TAG_LEN = 128` | `plugins/store/src/backend.rs` |
-| Atomic multi-primitive CAS commits | `StoreBackend::commit_with_meta`, `CommitOp` (11 variants), `Precondition::{NodeVersion, EdgeExists, TableVersion}`, `CommitError` | `plugins/store/src/backend.rs` |
-| Bounded reads & repeatable-read batches | `StoreRead` (13 variants), `StoreRead::validate_bounded_edges`, `MAX_SNAPSHOT_READS = 64`, `query_tagged_page`, `query_incoming_tree`, `query_events_page` | `plugins/store/src/backend.rs` |
-| Silent high-churn tables & `O(1)` revisions | `TableSpec`, `ColType::{Text, Int, Real, Bool, Blob, Json}`, `FilterOp` (prefix scan via `Gte` + `Lt`), `CommitOp::{TablePut, TablePatch, TableDelete}` with `silent: true`, `StoreBackend::table_revs` | `plugins/store/src/{orm,backend}.rs` |
-| Data-driven declarative `policy:*` engine | `DeclarativePolicyEngine`, `CompiledPolicyBundle`, `ALL_POLICY_NODE_IDS` (8 docs: `policy:protected_writes`, `policy:rbac`, `policy:graph_schema`, `policy:table_rules`, `policy:tag_rules`, `policy:node_rules`, `policy:edge_rules`, `policy:state_machine`) | `plugins/store/src/policy/{model,engine,engine_rules}.rs` |
-| Server-clock fenced TTL leases | `LeaseGraphNode`, `LeaseNormalizer`, `LeaseValidator`, `MIN_LEASE_TTL_MS = 5_000`, `MAX_LEASE_TTL_MS = 300_000`, `DEFAULT_LEASE_TTL_MS = 60_000`, `parse_lease_node_id`, `verify_lease_fence`, `POST /api/v1/leases/{acquire,renew,release}` | `plugins/store/src/policy/lease.rs`, `plugins/store/src/backend.rs`, `plugins/store_http/src/leases_blobs.rs` |
-| 2-phase leased external-effect idempotency | `reserve_op`, `renew_op`, `complete_op`, `fail_op_unknown`, `op_status`, `OP_DEDUPE_LEASE_TTL_MS = 60_000`, `OP_DEDUPE_TTL_MS` (7 d), `POST /api/v1/ops/{reserve,renew,complete,fail-unknown}`, `GET /api/v1/ops/{client_op_id}` | `plugins/store/src/backend.rs`, `plugins/store_http/src/server.rs` |
-| Small content-addressed blobs (`<= 16 MiB`) | `StoreBackend::file_action`, `StoreFileAction::{Write, Read, Delete, Exists}`, `MAX_STORE_FILE_ACTION_BYTES` (16 MiB), `validate_store_relative_path`, `POST /api/v1/blobs`, `GET/HEAD/PUT /api/v1/blobs/{sha256}`, `BlobRefAclRule` | `plugins/store/src/backend.rs`, `plugins/store_http/src/leases_blobs.rs`, `plugins/store/src/policy/model.rs` |
-| Ephemeral progress ring & event pruning | `POST/GET /api/v1/traces`, `GET /api/v1/traces/stream` (isolated from `events.seq`), `StoreBackend::prune_events_through` | `plugins/store_http/src/traces.rs`, `plugins/store/src/backend.rs` |
-| Protecting `wc.label.predicate` & self-approval | `NodePolicyRule::{role_gated_fields, role_gated_tags, immutable_fields_for_non_human, unique_active_lock}`, `EdgePolicyRule::{require_src_exists, require_dst_exists, forbid_self_target_owner, check_controller_conflict}`, `RbacNodeRule::{min_write_role, allowed_elevation}` | `plugins/store/src/policy/model.rs` |
-| Multi-backend conformance suite | `run_conformance`, `run_conformance_with_clock`, `BackendCapabilities`, `plugins/store/verifiers/contract_matrix.toml` | `plugins/store/src/conformance.rs` |
+| Typed `Node` and `Edge` kinds (`wc.*`) | `NodeKind`, `EdgeKind`, `GRAPH_KIND_PATTERN` (`^[a-z]([a-z0-9_.:-]*[a-z0-9_.])?$`), `MAX_GRAPH_KIND_LEN = 64`, `TypedNode`, `TypedEdge`, `GraphSchemaRegistry` | `packages/store/src/orm.rs` |
+| Node IDs & Store index tags | `validate_id` (`1..=256` bytes, no `://`, no whitespace), `normalize_tag`, `MAX_TAG_LEN = 128` | `packages/store/src/backend.rs` |
+| Atomic multi-primitive CAS commits | `StoreBackend::commit_with_meta`, `CommitOp` (11 variants), `Precondition::{NodeVersion, EdgeExists, TableVersion}`, `CommitError` | `packages/store/src/backend.rs` |
+| Bounded reads & repeatable-read batches | `StoreRead` (13 variants), `StoreRead::validate_bounded_edges`, `MAX_SNAPSHOT_READS = 64`, `query_tagged_page`, `query_incoming_tree`, `query_events_page` | `packages/store/src/backend.rs` |
+| Silent high-churn tables & `O(1)` revisions | `TableSpec`, `ColType::{Text, Int, Real, Bool, Blob, Json}`, `FilterOp` (prefix scan via `Gte` + `Lt`), `CommitOp::{TablePut, TablePatch, TableDelete}` with `silent: true`, `StoreBackend::table_revs` | `packages/store/src/{orm,backend}.rs` |
+| Data-driven declarative `policy:*` engine | `DeclarativePolicyEngine`, `CompiledPolicyBundle`, `ALL_POLICY_NODE_IDS` (8 docs: `policy:protected_writes`, `policy:rbac`, `policy:graph_schema`, `policy:table_rules`, `policy:tag_rules`, `policy:node_rules`, `policy:edge_rules`, `policy:state_machine`) | `packages/store/src/policy/{model,engine,engine_rules}.rs` |
+| Server-clock fenced TTL leases | `LeaseGraphNode`, `LeaseNormalizer`, `LeaseValidator`, `MIN_LEASE_TTL_MS = 5_000`, `MAX_LEASE_TTL_MS = 300_000`, `DEFAULT_LEASE_TTL_MS = 60_000`, `parse_lease_node_id`, `verify_lease_fence`, `POST /api/v1/leases/{acquire,renew,release}` | `packages/store/src/policy/lease.rs`, `packages/store/src/backend.rs`, `packages/store_http/src/leases_blobs.rs` |
+| 2-phase leased external-effect idempotency | `reserve_op`, `renew_op`, `complete_op`, `fail_op_unknown`, `op_status`, `OP_DEDUPE_LEASE_TTL_MS = 60_000`, `OP_DEDUPE_TTL_MS` (7 d), `POST /api/v1/ops/{reserve,renew,complete,fail-unknown}`, `GET /api/v1/ops/{client_op_id}` | `packages/store/src/backend.rs`, `packages/store_http/src/server.rs` |
+| Small content-addressed blobs (`<= 16 MiB`) | `StoreBackend::file_action`, `StoreFileAction::{Write, Read, Delete, Exists}`, `MAX_STORE_FILE_ACTION_BYTES` (16 MiB), `validate_store_relative_path`, `POST /api/v1/blobs`, `GET/HEAD/PUT /api/v1/blobs/{sha256}`, `BlobRefAclRule` | `packages/store/src/backend.rs`, `packages/store_http/src/leases_blobs.rs`, `packages/store/src/policy/model.rs` |
+| Ephemeral progress ring & event pruning | `POST/GET /api/v1/traces`, `GET /api/v1/traces/stream` (isolated from `events.seq`), `StoreBackend::prune_events_through` | `packages/store_http/src/traces.rs`, `packages/store/src/backend.rs` |
+| Protecting `wc.label.predicate` & self-approval | `NodePolicyRule::{role_gated_fields, role_gated_tags, immutable_fields_for_non_human, unique_active_lock}`, `EdgePolicyRule::{require_src_exists, require_dst_exists, forbid_self_target_owner, check_controller_conflict}`, `RbacNodeRule::{min_write_role, allowed_elevation}` | `packages/store/src/policy/model.rs` |
+| Multi-backend conformance suite | `run_conformance`, `run_conformance_with_clock`, `BackendCapabilities`, `packages/store/verifiers/contract_matrix.toml` | `packages/store/src/conformance.rs` |
 
 <!-- mdformat on -->
 
@@ -566,7 +568,7 @@ cannot satisfy Law 4.
 ### 3.4 Generic `Store` Primitive Gaps (`GAP-01`–`GAP-06`) `[planned]`
 
 Every gap below is a small, strictly **domain-free**, backward-compatible
-(default-off) addition to `plugins/store/` or `plugins/store_http/`. None
+(default-off) addition to `packages/store/` or `packages/store_http/`. None
 mentions Work Calculus concepts. Each includes the exact `[HEAD]` limitation and
 the zero-change interim workaround used before the gap lands.
 
@@ -578,7 +580,7 @@ the zero-change interim workaround used before the gap lands.
 |---|---|---|---|---|
 | `GAP-01` | `[P0]` | `NodePolicyRule::immutable_fields_for_non_human` allows human edits, ignores `AddTags`/`RemoveTags`, and `validate_node_rules` skips `DeleteNode` (when staged node is `None`). `validate_edge_rules` inspects only `added_edges`, ignoring `DeleteEdge`. Deleting a node resets `Precondition::NodeVersion` to `0`, permitting ID reuse. `RbacTableRule::append_only` rejects `Patch`/`Delete` but not `Put` overwriting an existing primary key. | Add `create_only: bool`, `forbid_delete: bool`, and `immutable_tags: bool` (all default `false`) to `NodePolicyRule`; add `forbid_delete: bool` to `EdgePolicyRule`; add `reject_overwrite: bool` (or require `expected: 0`) on `RbacTableRule::append_only`. Enforced for all non-`store` callers (including humans) and `DeleteNode` checked against `prior_nodes`. | Client sends `Precondition::NodeVersion { expected: 0 }` on create and sets `immutable_fields_for_non_human` on all fields. Blocks accidental agent edits, NOT owner `DeleteNode`, `DeleteEdge`, or human edits. |
 | `GAP-02` | `[P0]` | `AcyclicEdgeRule` defaults to `max_depth = 64`, `max_visited = 2048`, and `check_edge_acyclic` performs a breadth-first search (BFS) that fails closed once a chain reaches depth 64. Raising the cap still costs $O(\text{DAG})$ reads per commit. | Add `require_src_new: bool` and `require_dst_prior_or_earlier: bool` (default `false`) to `EdgePolicyRule`. Reject `PutEdge` unless `src` is absent from `prior_nodes` (created in this commit) and `dst` is either active in `prior_nodes` or created at a strictly earlier `PutNode` index in the same commit. | Omit `AcyclicEdgeRule` on `wc.parent` in shadow mode; validate `require_src_exists` + `require_dst_exists` server-side and check creation order client-side. |
-| `GAP-03` | `[P0]` | (a) `RbacNodeRule` gates writes by `PolicyRole` or `allowed_elevation`, not a named principal allowlist, so distinguishing `agent:verifier` or `agent:promoter` from `agent:worker-*` requires `Admin` or an elevation row; `PolicyRole` also does not derive `JsonSchema` at `[HEAD]`. (b) `RequireLinkedNodeOrFieldRule::linked_match_field` checks only `json_field_non_empty`, not cross-node field equality, literal equality, owner allowlist, cardinality, or server-clock expiry. (c) Raw `PutNode` commits can omit optional Store index tags or companion edges, and `EdgePolicyRule` cannot restrict who may target another actor's node with a superseding edge. (d) `check_controller_conflict` checks `caller.controller == dst.owner` (one direction) and omits `dst.controller == caller` and `caller.controller == dst.controller`. (e) **TOCTOU** (time-of-check to time-of-use race): `DeclarativePolicyEngine` validates before `commit_with_meta` (`plugins/store/src/hooks.rs`), and `PutEdge` does not bump `dst`'s `NodeVersion` while `Precondition::EdgeExists` requires an exact `(src, dst, kind)`, so a concurrent revocation edge could slip past `NodeVersion` alone. | (a) Add `allowed_write_principals: Option<BTreeSet<String>>` to `RbacNodeRule`, `field_equals_caller: Vec<String>` to `NodePolicyRule`, and `#[derive(JsonSchema)]` to `PolicyRole`. (b) Add `body_field_bindings` on `NodePolicyRule` (when an RFC 6901 JSON Pointer equals a value, require matching Store index tag(s) and/or a same-commit outgoing edge `(kind, dst_id_prefix + dst_ptr)`), and add `require_caller_owns_dst_or_role: Option<PolicyRole>` on `EdgePolicyRule` (allowing only `dst.owner` or `role >= min_role` to attach an edge such as `wc.supersedes_tag`). (c) Add `RequireReferencedNodeRule` on `NodePolicyRule` (RFC 6901 JSON Pointers, bounded total `<= 64` referenced nodes per commit matching `MAX_SNAPSHOT_READS`): `id_prefix: Option<String>`, `distinct: bool`, `min_count` / `min_count_from_self_ptr`, `cover_self_array` (every item in a self array is matched by at least one distinct witness node), `required_kind`, `required_tags`, `require_outgoing_edge_kind`, `field_eq_self`, `field_eq_const`, `owner_in` / `owner_in_self_ptr`, `owner_ne_ptr` (with bidirectional controller check), `not_expired_ms_ptr` (`> server_now_ms`), `max_age_ms_ptr`, `max_future_skew_ms_ptr`, and `forbid_incoming_edge_kind`. (d) Add generic `Precondition::NoIncomingEdge { dst: Handle, kind: String }` (evaluated atomically inside `commit_with_meta`, propagated via `contract_matrix.toml`, auto-recorded alongside `Precondition::NodeVersion` whenever `forbid_incoming_edge_kind` is checked). (e) Make `check_controller_conflict` bidirectional. | Gate `wc_label:*` and attested `wc_tag:*` writes via `RbacNodeRule` (`min_write_role: Admin` or `allowed_elevation`) to the trusted promoter/verifier; promoter evaluates `LabelPredicate` client-side before CAS commit. |
+| `GAP-03` | `[P0]` | (a) `RbacNodeRule` gates writes by `PolicyRole` or `allowed_elevation`, not a named principal allowlist, so distinguishing `agent:verifier` or `agent:promoter` from `agent:worker-*` requires `Admin` or an elevation row; `PolicyRole` also does not derive `JsonSchema` at `[HEAD]`. (b) `RequireLinkedNodeOrFieldRule::linked_match_field` checks only `json_field_non_empty`, not cross-node field equality, literal equality, owner allowlist, cardinality, or server-clock expiry. (c) Raw `PutNode` commits can omit optional Store index tags or companion edges, and `EdgePolicyRule` cannot restrict who may target another actor's node with a superseding edge. (d) `check_controller_conflict` checks `caller.controller == dst.owner` (one direction) and omits `dst.controller == caller` and `caller.controller == dst.controller`. (e) **TOCTOU** (time-of-check to time-of-use race): `DeclarativePolicyEngine` validates before `commit_with_meta` (`packages/store/src/hooks.rs`), and `PutEdge` does not bump `dst`'s `NodeVersion` while `Precondition::EdgeExists` requires an exact `(src, dst, kind)`, so a concurrent revocation edge could slip past `NodeVersion` alone. | (a) Add `allowed_write_principals: Option<BTreeSet<String>>` to `RbacNodeRule`, `field_equals_caller: Vec<String>` to `NodePolicyRule`, and `#[derive(JsonSchema)]` to `PolicyRole`. (b) Add `body_field_bindings` on `NodePolicyRule` (when an RFC 6901 JSON Pointer equals a value, require matching Store index tag(s) and/or a same-commit outgoing edge `(kind, dst_id_prefix + dst_ptr)`), and add `require_caller_owns_dst_or_role: Option<PolicyRole>` on `EdgePolicyRule` (allowing only `dst.owner` or `role >= min_role` to attach an edge such as `wc.supersedes_tag`). (c) Add `RequireReferencedNodeRule` on `NodePolicyRule` (RFC 6901 JSON Pointers, bounded total `<= 64` referenced nodes per commit matching `MAX_SNAPSHOT_READS`): `id_prefix: Option<String>`, `distinct: bool`, `min_count` / `min_count_from_self_ptr`, `cover_self_array` (every item in a self array is matched by at least one distinct witness node), `required_kind`, `required_tags`, `require_outgoing_edge_kind`, `field_eq_self`, `field_eq_const`, `owner_in` / `owner_in_self_ptr`, `owner_ne_ptr` (with bidirectional controller check), `not_expired_ms_ptr` (`> server_now_ms`), `max_age_ms_ptr`, `max_future_skew_ms_ptr`, and `forbid_incoming_edge_kind`. (d) Add generic `Precondition::NoIncomingEdge { dst: Handle, kind: String }` (evaluated atomically inside `commit_with_meta`, propagated via `contract_matrix.toml`, auto-recorded alongside `Precondition::NodeVersion` whenever `forbid_incoming_edge_kind` is checked). (e) Make `check_controller_conflict` bidirectional. | Gate `wc_label:*` and attested `wc_tag:*` writes via `RbacNodeRule` (`min_write_role: Admin` or `allowed_elevation`) to the trusted promoter/verifier; promoter evaluates `LabelPredicate` client-side before CAS commit. |
 | `GAP-04` | `[P1]` | (a) `Precondition` has only `NodeVersion`, `EdgeExists`, and `TableVersion`. `NodeVersion` on a lease misses an *expired-but-unstolen* lease and spuriously fails when the *same* holder renews mid-operation; moreover, a caller-supplied precondition alone can be omitted on a raw `/api/v1/commit`. (b) `CommitOp::PatchNode` unconditionally emits `node.put` on lease renewal. (c) `normalize_table_ops` applies `TablePolicyRule::require_silent` to `TablePut` and `TablePatch`, omitting `TableDelete`. (d) `TablePolicyRule::monotonic_max_cols` clamps rather than rejects stale integers. | (a) Add `Precondition::LeaseHeld { id, holder_principal, fencing_token }` reusing `verify_lease_fence` plus `holder_principal` equality across all `StoreBackend`s (propagated via `contract_matrix.toml`), **plus** declarative `require_lease_prefix` (`{ lease_prefix, strip_id_prefix?, token_field }`) on `TablePolicyRule` and `NodePolicyRule` rejecting any write that omits `Precondition::LeaseHeld` for `holder_principal == caller` matching `token_field` (or, on initial creation, a same-commit `PutNode` lease acquire validated by `LeaseValidator`). (b) Add optional `silent_renew: bool` on `LeaseRenewRequest` / `silent: bool` on `PatchNode` (permitted only when policy allows, e.g., `lease:*` renew). (c) Apply `require_silent` to `TableDelete`. (d) Add `reject_stale_monotonic_cols: Vec<String>` (rejects `< cur` instead of clamping). | Include a same-commit `PatchNode` lease renew (`fencing_token` + `holder_boot_id`) alongside `Precondition::NodeVersion`: `LeaseValidator` `[HEAD]` rejects `now_ms >= prev.expires_at_ms` and holder/token mismatch (protects honest clients; raw-commit omission is closed by `require_lease_prefix`). Pass `silent: true` explicitly on `TableDelete`; prune lease `node.put` events via `prune_events_through`. |
 | `GAP-05` | `[P0]` | (a) `MAX_STORE_FILE_ACTION_BYTES` is 16 MiB (base64-encoded over `core::rpc`). (b) `store_http` has no `DELETE /api/v1/blobs/*`, no `expires_at_ms` check or TTL sweeper, and no `service_id`/`object_key` signed-URL redirect (already `[planned]` in `service-topology.md` §2.4). (c) `handle_blob_post`/`handle_blob_put` create `blob:<sha256>` with no `visibility`/scope tags at creation time (brief unrestricted window before patching) and key globally by raw SHA-256 (cross-ACL deduplication collision). (d) `read_visible_node` returns `403` for invisible vs. `404` for absent (existence oracle), and `If-None-Match` returns `304` before checking blob existence/expiry. | (a) Support atomic `visibility`, `scope`, `partition`, and `expires_at_ms` on blob upload; store under `blobs/<partition>/<sha256>` with pointer `blob:<partition>:<sha256>` (updating `validate_blob_rel_path` and `BlobRefAclRule` while keeping legacy `blob:<sha256>` for `pub`). (b) Enforce `server_now_ms < expires_at_ms` and `Exists` *before* `If-None-Match` `304`. (c) Return uniform opaque status (`403` or `404`, matching `multiplayer-and-durable-turns.md`) on invisible/missing restricted blobs. (d) Add admin/retention-gated `DELETE` + background TTL sweeper calling `StoreFileAction::Delete`. (e) Implement `service_id`/`object_key` short-TTL signed-URL redirect for `> 16 MiB` payloads. | Store `TraceRestricted` and `> 16 MiB` blobs strictly as `BlobLocator::LocalOnly` or in an external ACL/TTL-enforcing object-storage Capability Server (`ExternalObject`), never in unpartitioned `store_http` `blob:<sha256>`. |
 | `GAP-06` | `[P2]` | (a) `ReadAuthorizer` gates `Table` reads at whole-table granularity (`is_table_readable`), not per row. (b) No batch blob-existence HTTP endpoint for replicating trees with hundreds of blobs. | (a) Add optional `row_scope_col: Option<String>` on `RbacTableRule` to filter `TableGet`/`TableQuery` rows by caller scope ACL. (b) Add `POST /api/v1/blobs/missing` accepting `<= 1_024` `(partition, sha256)` pairs and returning missing digests (scoped by caller read ACL). | Store zero summary text or restricted paths in shared index tables for private scopes (keep private-scope index rows in `wc_entry` tags queried via `query_tagged_page`, or store only `(scope_id, entry_id)` and hydrate via `ReadAuthorizer`); batch up to `64` `blob_ref` reads via `StoreRead::Snapshot`. |
@@ -603,7 +605,8 @@ $O(1)$ time and zero ancestor reads per edge.
 All Rust structs below use `#[serde(deny_unknown_fields)]` and derive
 `Serialize, Deserialize, JsonSchema` so `NodeSchema::for_type` and
 `policy:graph_schema` validate payloads at the `Store` boundary (note:
-`PolicyRole` in `plugins/store/src/policy/model.rs` does not derive `JsonSchema`
+`PolicyRole` in `packages/store/src/policy/model.rs` does not derive
+`JsonSchema`
 at `[HEAD]`, unlike `DoorClass`; `M1` adds it under `GAP-03`, and if `M0` runs
 ahead of `M1` it uses a `#[schemars(with = ...)]` wrapper removed once `M1`
 lands). All proposed
@@ -618,7 +621,7 @@ tags satisfy `normalize_tag` (`1..=128` bytes, lowercase `[a-z0-9:._/-]`, no
 **Hash algorithm choice (SHA-256 in v1):** Every digest is algorithm-tagged as
 `sha256:<64-lower-hex>` (71 bytes). v1 standardizes on SHA-256 rather than
 BLAKE3 because Impromptu's `Cargo.toml` already ships `sha2 = "0.10"`, and
-`store_http` (`blob:<sha256>`), `plugins/services/src/blobs.rs`, `TreeDigest`,
+`store_http` (`blob:<sha256>`), `packages/services/src/blobs.rs`, `TreeDigest`,
 and `VerifyProofReceipt` all use SHA-256. Using SHA-256 avoids a new dependency
 and avoids hashing every file twice on upload. The explicit `sha256:` prefix
 keeps the wire format forward-compatible if profiling later justifies adding
@@ -1000,7 +1003,7 @@ pub enum ProofVerdict {
 
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StateTagPayload {
-    /// Aligns with `VerifyProofReceipt` (`plugins/flywheel/src/proof_receipt.rs`).
+    /// Aligns with `VerifyProofReceipt` (`packages/flywheel/src/proof_receipt.rs`).
     /// Also records `Fail` so negative proof results are shared across strands.
     /// `Timeout` and `InfraError` never authorize promotion and never mark a
     /// state as permanently failed.
@@ -1231,7 +1234,7 @@ pub struct CoordPolicyNode {
     locally without blocking and serializes only when entering `converge`.
 
 **Plane 3 `TableSpec` definitions** (all use `ColType` from
-`plugins/store/src/orm.rs` and `require_silent: true` in `policy:table_rules`):
+`packages/store/src/orm.rs` and `require_silent: true` in `policy:table_rules`):
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -1353,7 +1356,7 @@ pub struct LabelNode {
 
 ### 4.7 Fenced TTL `Lease` Namespaces
 
-Work Calculus reuses `LeaseGraphNode` (`plugins/store/src/policy/lease.rs`)
+Work Calculus reuses `LeaseGraphNode` (`packages/store/src/policy/lease.rs`)
 verbatim with zero schema changes (`holder_principal`, `holder_boot_id`,
 `fencing_token`, `acquired_at_ms`, `expires_at_ms`, `ttl_ms`,
 `completed_at_ms`). Because `LeaseGraphNode` sets `deny_unknown_fields`,
@@ -1442,7 +1445,7 @@ pub enum TraceEncoding {
 }
 
 /// Inclusive tape sequence span (`start <= end`); mirrors `TapeSeqRange` in
-/// `plugins/flywheel/src/proof_receipt.rs` without importing `impromptu_flywheel`.
+/// `packages/flywheel/src/proof_receipt.rs` without importing `impromptu_flywheel`.
 pub struct SeqRange {
     pub start: u64,
     pub end: u64,
@@ -1487,8 +1490,9 @@ pub enum TraceReadOutcome {
 
 ### 4.9 Declarative `policy:*` Overlay (`policy_overlay_work_calculus.json` `[planned]`)
 
-Following the `[HEAD]` overlay pattern (`plugins/swarm/policy_overlay_side_chat.json`,
-`plugins/agents/policy_overlay_durable_turns.json`), Work Calculus installs all
+Following the `[HEAD]` overlay pattern
+(`packages/swarm/policy_overlay_side_chat.json`,
+`packages/agents/policy_overlay_durable_turns.json`), Work Calculus installs all
 server-side rules as data across the eight `ALL_POLICY_NODE_IDS` documents:
 
 <!-- disableFinding(LINE_OVER_80) -->
@@ -1497,7 +1501,7 @@ server-side rules as data across the eight `ALL_POLICY_NODE_IDS` documents:
 
 | Policy Document ID | Work Calculus Rules | Status |
 |---|---|---|
-| `policy:protected_writes` | `enforce_leases: true`. Intentionally omits `wc_coord:` and `wc_guarded` because `validate_protected_writes_extras` (`plugins/store/src/policy/engine.rs`) exempts only `STORE_PRINCIPAL` and `PolicyRole::Owner` (not `Admin`); both are gated to `Admin`+ via `policy:rbac` and `role_gated_tags` below. | `[HEAD]` |
+| `policy:protected_writes` | `enforce_leases: true`. Intentionally omits `wc_coord:` and `wc_guarded` because `validate_protected_writes_extras` (`packages/store/src/policy/engine.rs`) exempts only `STORE_PRINCIPAL` and `PolicyRole::Owner` (not `Admin`); both are gated to `Admin`+ via `policy:rbac` and `role_gated_tags` below. | `[HEAD]` |
 | `policy:rbac` | `node_kind_rules` and `node_id_prefix_rules` for `wc.coord_policy` / `wc_coord:` (`min_write_role: admin`), `wc.label` (`allowed_write_principals` or `allowed_elevation` for promoter, combined as `OR` with `min_write_role: admin` for `predicate`/`wc_guarded` administration while holding `lease:wc_label`), `wc_tag_kind:proof_receipt` and `wc_tag_kind:proof_revocation` (matched via `Node.tags`; `allowed_write_principals` for attested verifiers, combined as `OR` with `min_write_role: admin`); `blob_ref` with `check_scope_acls: true, check_visibility: true`; `table_rules` for all 7 `wc_*` tables (`row_scope_col` on `wc_touch_index`/`wc_attempt_index`/`wc_claims`). | `[HEAD]` + `GAP-03`, `GAP-05`, `GAP-06` |
 | `policy:graph_schema` | `DeclarativeNodeSchema` (`deny_unknown_fields: true`, `id_prefix`, `id_regex`, `field_equals_id_suffix`, `json_schema`) for `wc.state`, `wc.entry`, `wc.tag`, `wc.label`, `wc.coord_policy`; `EdgeSchema` `from_kinds`/`to_kinds` for all 10 `wc.*` edge kinds (9 Plane 2 + `wc.label_head`; forbidding any `wc.entry -> wc.tag` edge). | `[HEAD]` |
 | `policy:table_rules` | `require_silent: true`, `allowed_columns`, `stamp_now_cols: ["updated_at_ms"]`, `non_negative_cols` (`last_fencing_token`, `local_unpushed_count`, `attempt`), `reject_stale_monotonic_cols: ["last_fencing_token"]` on `wc_strands`, `require_lease_prefix: { lease_prefix: "lease:wc_strand:", token_field: "last_fencing_token" }` on `wc_strands`, `target_node_checks` (`wc_strands.head_entry_id` and `base_entry_id`, stored as full `wc_entry:<EntryId>` node IDs, must exist with tag `wc.entry`), `reject_untrusted_provenance: true`. | `[HEAD]` + `GAP-04` |
@@ -1511,7 +1515,7 @@ server-side rules as data across the eight `ALL_POLICY_NODE_IDS` documents:
 <!-- enableFinding(LINE_OVER_80) -->
 
 **`LabelPredicate` enforcement split (`Store` vs. promoter):** To keep
-`imp store` $O(1)$ and domain-free (no unbounded graph walks, globbing over
+`imp state` $O(1)$ and domain-free (no unbounded graph walks, globbing over
 file blobs, or 3-way merge recomputation), promotion checks partition cleanly
 between `DeclarativePolicyEngine` (enforced on every raw `/api/v1/commit`) and
 the `allowed_write_principals`-gated `converge` promoter:
@@ -1520,7 +1524,7 @@ the `allowed_write_principals`-gated `converge` promoter:
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| `LabelPredicate` Clause | Enforced in `imp store` (`policy:*` + `GAP-03`/`GAP-04`) | Enforced by `converge` Promoter (`allowed_write_principals`) |
+| `LabelPredicate` Clause | Enforced in `imp state` (`policy:*` + `GAP-03`/`GAP-04`) | Enforced by `converge` Promoter (`allowed_write_principals`) |
 |---|---|---|
 | Caller authorization & active `lease:wc_label` fence | **Yes** (`allowed_write_principals` + `require_lease_prefix`) | Yes |
 | `predicate` & `wc_guarded` immutability for non-`Admin` | **Yes** (`role_gated_fields`, `role_gated_tags`) | N/A |
@@ -1530,7 +1534,7 @@ the `allowed_write_principals`-gated `converge` promoter:
 | `MechanicalJoinOfApproved` `Join` author in `allowed_promoters` & `parents[0] == prev_entry_id` | **Yes** (`owner_in_self_ptr` on `head_entry` when `kind.type == "join"` and not directly approved) | **Yes** (also enforces `DirectOnHead` on every candidate `c_i` and constructs/recomputes the 3-way merge `state_id`) |
 | `require_fast_forward` (unbounded `parent_ancestors` walk) | No (avoids unbounded BFS in `Store`) | **Yes** |
 | `ProtectedPathRule` (glob match over full `diff(prev, head)`) | No (requires Plane 1a tree diff) | **Yes** |
-| `block_on_changes_requested` & `collapse_by_controller` across all incoming reviews | No (requires scanning/grouping all `wc.reviews_entry` tags + `owned_agent_controller` identities; `pub(super)` in `plugins/store/src/policy/engine.rs` at `[HEAD]`, expose `pub` in `M1` if called directly) | **Yes** |
+| `block_on_changes_requested` & `collapse_by_controller` across all incoming reviews | No (requires scanning/grouping all `wc.reviews_entry` tags + `owned_agent_controller` identities; `pub(super)` in `packages/store/src/policy/engine.rs` at `[HEAD]`, expose `pub` in `M1` if called directly) | **Yes** |
 
 <!-- mdformat on -->
 
@@ -1694,7 +1698,7 @@ pub struct TagReq {
 pub struct PriorAttemptsQuery {
     pub repo_id: RepoId,
     pub base_entry_id: Option<EntryId>, // enables merge-base lineage-union overlap
-    pub paths: Vec<String>,             // exact or directory prefix ("plugins/foo/")
+    pub paths: Vec<String>,             // exact or directory prefix ("packages/foo/")
     pub symbols: Vec<String>,
     pub outcomes: Vec<AttemptOutcome>,  // empty => all outcomes
     pub since_ms: Option<i64>,
@@ -2229,9 +2233,9 @@ and the rejected alternatives.
 ### T5 — Impromptu-Native vs. Standalone Crate Seam
 
 -   **Decision:** **One new, zero-SQLite, zero-LLM workspace crate
-    `plugins/work` (`impromptu_work` `[planned]`, bare-noun `core::Plugin`
+    `packages/work` (`impromptu_work` `[planned]`, bare-noun `core::Plugin`
     struct `Work`)** layered strictly *above* `impromptu_store` (`default = []`)
-    — neither inside `plugins/store/` nor in a separate external repository —
+    — neither inside `packages/store/` nor in a separate external repository —
     split internally into two strict layers:
     1.  `impromptu_work::{model, algebra}`: pure types, canonical hashing,
         `DirObject` HAMT, `TreeMerge`, `LabelPredicate` evaluator, and the
@@ -2243,28 +2247,28 @@ and the rejected alternatives.
         `#[schemars(with = ...)]` if `M0` lands ahead of `M1`) and `DoorClass`
         from `impromptu_turn` (already derives `JsonSchema` at `[HEAD]`). Makes
         zero `StoreBackend` calls, zero direct `tokio` usage (note:
-        `plugins/turn/Cargo.toml` transitively pulls `tokio`/`tokio-util`),
+        `packages/turn/Cargo.toml` transitively pulls `tokio`/`tokio-util`),
         zero SQLite, and zero filesystem I/O, so it can be extracted into a
         standalone crate by replacing those two enums if an external host later
         requires it.
     2.  `impromptu_work::{store_adapter, engine}`: implements `WorkCalculus`
         over `impromptu_store::Store` plus four narrow traits (`Materializer`,
         `MergeDriver`, `Verifier`, `EdgeAdapter`). Imports **zero** symbols from
-        `plugins/swarm`, `plugins/flywheel`, `plugins/tape`, or
-        `plugins/workspace`, keeping the workspace crate DAG strictly acyclic
+        `packages/swarm`, `packages/flywheel`, `packages/tape`, or
+        `packages/workspace`, keeping the workspace crate DAG strictly acyclic
         (those plugins implement the adapter traits or depend on
         `impromptu_work`, never the reverse).
--   **Why:** Putting Work Calculus inside `plugins/store/` violates Option B
+-   **Why:** Putting Work Calculus inside `packages/store/` violates Option B
     (`NG1`). Starting in a separate external repository delays real validation
     against `Store`, `Tape`, `WorkspaceBackend`, `VerifyProofReceipt`, and
     `MergeTrainCoordinator` and duplicates `LeaseGraphNode`, `op_dedupe`, and
-    `DeclarativePolicyEngine`. The two-layer `plugins/work` crate achieves both
+    `DeclarativePolicyEngine`. The two-layer `packages/work` crate achieves both
     immediate reuse and a clean, extractable pure core.
 -   **Falsifiable revisit trigger:** Split `model` + `algebra` into an
     independent published crate only when a second non-Impromptu consumer
     commits to importing it without `impromptu_store`.
 -   **Alternatives rejected:**
-    -   *Embed directly in `plugins/store/` or `imp store`:* Violates Option B
+    -   *Embed directly in `packages/store/` or `imp state`:* Violates Option B
         purity (`INV-WC-01`) and couples every `Store` backend to VCS semantics.
     -   *Separate out-of-repo standalone crate first:* Duplicates storage,
         lease, RBAC, and conformance infrastructure and stalls integration with
@@ -2282,19 +2286,19 @@ and the rejected alternatives.
 
 | `[HEAD]` Plugin & Symbol | Current Role | Target Role in Work Calculus | Disposition |
 |---|---|---|---|
-| `plugins/store/` (`DeclarativePolicyEngine`, `LeaseGraphNode`, `StoreBackend`) | Pure 6-primitive Store + 8 `policy:*` docs + `store.lease` | Unchanged substrate + opt-in generic `GAP-01`..`GAP-04`, `GAP-06` | Extend generically (0 domain code) |
-| `plugins/store_http/` (`leases_blobs.rs`, `traces.rs`) | HTTP/SSE, `/api/v1/leases/*`, `/api/v1/blobs/*`, `/api/v1/traces` | Unchanged + opt-in generic `GAP-05`, `GAP-06` | Extend generically (0 domain code) |
-| `plugins/workspace/` (`WorkspaceBackend`, `GitWorktree`, `TempDir`, `WorkspaceInfo`, `RuntimeCwd`) | Workspace creation, diff, sync, merge, removal | Implements `Materializer` trait (adds snapshot/materialize by `StateId`) | Retain & adapt |
-| `plugins/tape/` (`TapeRecord`, `TapeNode`, `TapeHeader`, `CompactionCheckpointRecord`, `ContextEditRecord`, `TapeRetentionConfig`) | Fast local per-event turn recording, compaction deltas, retention | Remains local per-event recorder; emits gzipped `TraceBlobRef` chunks (`TapeSeqRange`) and triggers `summarize` on compaction | Retain & bridge |
-| `plugins/swarm/` (`plugins/swarm/src/lease.rs`, `swarm.lease`) | Duplicate `LeaseGraphNode`/`LeaseNormalizer`/`LeaseValidator` | Replaced by `plugins/store/src/policy/lease.rs` (`store.lease`) | Delete in `M6` |
-| `plugins/swarm/` (`PathLocks`, `LockLease`, `LockMode`, `STATE_LOCKS_INDEX`) | Opt-in single-index-node file/glob lock | Replaced by `claim`/`release` + `lease:wc_scope:*` + `wc_claims` | Delete in `M6` |
-| `plugins/swarm/` (`ScopeHoldPolicy`, `extract_task_file_scopes`) | Dispatch-time static file-scope deferral | Reads `wc.coord_policy`, `wc_claims`, and `query_prior_attempts` | Adapt in `M4` |
-| `plugins/swarm/` (`PauseCheckpoint`, `ReviewGate`) | Crash/pause metadata; review-approval gate | `PauseCheckpoint` links to `StrandId`/`EntryId`; `ReviewGate` emits/reads `ReviewVerdict` `wc.tag` | Adapt in `M3`–`M4` |
-| `plugins/flywheel/` (`TreeDigest`, `VerifyProofReceipt`, `ProofReceiptStore`) | Local-disk `(tree_sha256, suite_sha256, tool_env_sha256)` cache | `VerifyProofReceipt` maps to shared `StateTagPayload::ProofReceipt` + `wc_proof_index` | Dual-write `M4`; drop disk-primary in `M6` |
-| `plugins/flywheel/` (`MergeTrainCoordinator`, `IntegrationWorkspaceOps`, `ActivePrepState`) | Batch-and-bisect landing with local PID prep recovery | Replaced by `converge` (holding `lease:wc_label:*`) + `Verifier` adapter | Canary `M5`; delete legacy path in `M6` |
-| `plugins/flywheel/` (`PrewarmedWorkspacePool`, `WorkspaceCleaner`) | Prewarmed checkout slots and post-done GC | Backs `Materializer` fast `fork` and TTL-aware retired-`Strand` cleanup | Retain & adapt |
-| `plugins/flywheel/` (`LandingGate`, `LandingVerificationReceipt`, `PromoteTrain`) | Landing receipt validation; binary/stage promotion | `LandingGate` maps to `LabelPredicate` + `ExternalRef`; `PromoteTrain` watches `wc_label:<repo>:main` | Adapt in `M5` |
-| `plugins/git/` (`StoredSnapshot`, `RawFormatPatch`) | Git snapshot and `format-patch` serialization | Backs OSS `GitEdgeAdapter` (`export`/`import`) | Retain & adapt |
+| `packages/store/` (`DeclarativePolicyEngine`, `LeaseGraphNode`, `StoreBackend`) | Pure 6-primitive Store + 8 `policy:*` docs + `store.lease` | Unchanged substrate + opt-in generic `GAP-01`..`GAP-04`, `GAP-06` | Extend generically (0 domain code) |
+| `packages/store_http/` (`leases_blobs.rs`, `traces.rs`) | HTTP/SSE, `/api/v1/leases/*`, `/api/v1/blobs/*`, `/api/v1/traces` | Unchanged + opt-in generic `GAP-05`, `GAP-06` | Extend generically (0 domain code) |
+| `packages/workspace/` (`WorkspaceBackend`, `GitWorktree`, `TempDir`, `WorkspaceInfo`, `RuntimeCwd`) | Workspace creation, diff, sync, merge, removal | Implements `Materializer` trait (adds snapshot/materialize by `StateId`) | Retain & adapt |
+| `packages/tape/` (`TapeRecord`, `TapeNode`, `TapeHeader`, `CompactionCheckpointRecord`, `ContextEditRecord`, `TapeRetentionConfig`) | Fast local per-event turn recording, compaction deltas, retention | Remains local per-event recorder; emits gzipped `TraceBlobRef` chunks (`TapeSeqRange`) and triggers `summarize` on compaction | Retain & bridge |
+| `packages/swarm/` (`packages/swarm/src/lease.rs`, `swarm.lease`) | Duplicate `LeaseGraphNode`/`LeaseNormalizer`/`LeaseValidator` | Replaced by `packages/store/src/policy/lease.rs` (`store.lease`) | Delete in `M6` |
+| `packages/swarm/` (`PathLocks`, `LockLease`, `LockMode`, `STATE_LOCKS_INDEX`) | Opt-in single-index-node file/glob lock | Replaced by `claim`/`release` + `lease:wc_scope:*` + `wc_claims` | Delete in `M6` |
+| `packages/swarm/` (`ScopeHoldPolicy`, `extract_task_file_scopes`) | Dispatch-time static file-scope deferral | Reads `wc.coord_policy`, `wc_claims`, and `query_prior_attempts` | Adapt in `M4` |
+| `packages/swarm/` (`PauseCheckpoint`, `ReviewGate`) | Crash/pause metadata; review-approval gate | `PauseCheckpoint` links to `StrandId`/`EntryId`; `ReviewGate` emits/reads `ReviewVerdict` `wc.tag` | Adapt in `M3`–`M4` |
+| `packages/flywheel/` (`TreeDigest`, `VerifyProofReceipt`, `ProofReceiptStore`) | Local-disk `(tree_sha256, suite_sha256, tool_env_sha256)` cache | `VerifyProofReceipt` maps to shared `StateTagPayload::ProofReceipt` + `wc_proof_index` | Dual-write `M4`; drop disk-primary in `M6` |
+| `packages/flywheel/` (`MergeTrainCoordinator`, `IntegrationWorkspaceOps`, `ActivePrepState`) | Batch-and-bisect landing with local PID prep recovery | Replaced by `converge` (holding `lease:wc_label:*`) + `Verifier` adapter | Canary `M5`; delete legacy path in `M6` |
+| `packages/flywheel/` (`PrewarmedWorkspacePool`, `WorkspaceCleaner`) | Prewarmed checkout slots and post-done GC | Backs `Materializer` fast `fork` and TTL-aware retired-`Strand` cleanup | Retain & adapt |
+| `packages/flywheel/` (`LandingGate`, `LandingVerificationReceipt`, `PromoteTrain`) | Landing receipt validation; binary/stage promotion | `LandingGate` maps to `LabelPredicate` + `ExternalRef`; `PromoteTrain` watches `wc_label:<repo>:main` | Adapt in `M5` |
+| `packages/git/` (`StoredSnapshot`, `RawFormatPatch`) | Git snapshot and `format-patch` serialization | Backs OSS `GitEdgeAdapter` (`export`/`import`) | Retain & adapt |
 
 <!-- mdformat on -->
 
@@ -2303,9 +2307,9 @@ and the rejected alternatives.
 ### 7.2 Ordered Migration Slices (`M0`–`M6`)
 
 All slices preserve a running live `imp ui` instance (default port `7700`) and
-its backing `imp store` with zero downtime. `M0` is strictly file-disjoint from
+its backing `imp state` with zero downtime. `M0` is strictly file-disjoint from
 `M1` and `M2`; `M1` and `M2` MAY execute in parallel by keeping `GAP-04`'s HTTP
-`silent_renew` edit in `plugins/store_http/src/leases_blobs.rs` sequenced after
+`silent_renew` edit in `packages/store_http/src/leases_blobs.rs` sequenced after
 `M2` (or splitting lease and blob handlers into separate files first).
 
 <!-- disableFinding(LINE_OVER_80) -->
@@ -2314,13 +2318,13 @@ its backing `imp store` with zero downtime. `M0` is strictly file-disjoint from
 
 | Slice | Scope & Touched Paths | Depends On | Live `:7700` Impact & Rollback | Exit Gate (Verifiable) |
 |---|---|---|---|---|
-| `M0` | Create `plugins/work` pure core (`model`, `algebra`: `Digest`, `DirObject` HAMT, `TreeMerge` incl. `TreeEntryKind::Tombstone`, `EntryNode` with 16 KiB Plane 1a spill, `TagRecord` with RFC 8785 JCS, `LabelPredicate` evaluator with `max_batch_size <= 16`, symmetric `effective_mode`, `converge` bisect state machine). Add `uuid` (`v7`) to root `Cargo.toml` (or workspace-approved RFC 9562 UUIDv7 generator); use a temporary `#[schemars(with = ...)]` wrapper for `PolicyRole` if landing before `M1`. | None | **Zero** (not wired into live binary or `Store`). Rollback: revert slice. | Unit + property tests for `T-WC-02`, `T-WC-03`, `T-WC-04`, `T-WC-08` (pure), `T-WC-12`, `T-WC-13`, `T-WC-18`; `T-WC-20` purity check; clippy `-D warnings`. |
-| `M1` | Generic `Store` hardening: `GAP-01`, `GAP-02`, `GAP-03` (incl. `PolicyRole: JsonSchema`, `body_field_bindings`, `require_caller_owns_dst_or_role`, `Precondition::NoIncomingEdge`), `GAP-04` (incl. `Precondition::LeaseHeld`, `require_lease_prefix`) in `plugins/store/`, `plugins/postgres_store/`, `plugins/store_http/` (all fields `default = false` / `None`), plus `contract_matrix.toml` and `run_conformance`. | None | **Zero behavior change** for existing `policy:*` docs. Rollback: keep new policy fields unset / revert binary. | `run_conformance` + `run_conformance_with_clock` green on `MemoryBackend`, `SqliteBackend`, `PostgresBackend`, and `store_http`; `T-WC-06` (policy fence), `T-WC-07`, `T-WC-09`, `T-WC-10`, `T-WC-15`; `doctor.sh --strict`. |
-| `M2` | Generic blob hardening: `GAP-05` (partitioned `blob:<partition>:<sha256>`, atomic ACL/TTL upload, pre-`304` expiry check, opaque denial, `DELETE` + TTL sweeper, `service_id`/`object_key` signed-URL redirect) and optional `GAP-06` in `plugins/store_http/` and `plugins/services/src/blobs.rs`. | None (coordinate `store_http` files with `M1`) | Backward-compatible (legacy `blob:<sha256>` stays readable as `pub`). Rollback: stop issuing partitioned uploads. | `T-WC-05` and `T-WC-16` (if `GAP-06` included) green across HTTP & `StoreBackend::file_action`. |
-| `M3` | `plugins/work` `store_adapter` + `engine` + `policy_overlay_work_calculus.json` + `workspace`/`tape` adapters (`fork`, `step`, `revert`, `summarize`, `tag`, `query_prior_attempts`, `extract_trajectory`). Add `[work] mode = "off" \| "shadow" \| "active"` (default `"off"`). | `M0` (`M1`, `M2` required for `active`; `shadow` MAY start on `M0` via §3.4 v0 workarounds per `OD-WC-02`) | **Additive only:** register `wc.*` schemas *before* enabling `shadow` so `enforce_registered_schemas: true` stays valid. Zero writes to existing `swarm`/`tasks` nodes. Rollback: set `[work] mode = "off"`. | `T-WC-01`, `T-WC-06`, `T-WC-11`, `T-WC-14`, `T-WC-15`, `T-WC-16` green; 48 h shadow soak on `:7700` with `0` `Store` commit errors and `< 5%` p99 commit-latency regression. |
+| `M0` | Create `packages/work` pure core (`model`, `algebra`: `Digest`, `DirObject` HAMT, `TreeMerge` incl. `TreeEntryKind::Tombstone`, `EntryNode` with 16 KiB Plane 1a spill, `TagRecord` with RFC 8785 JCS, `LabelPredicate` evaluator with `max_batch_size <= 16`, symmetric `effective_mode`, `converge` bisect state machine). Add `uuid` (`v7`) to root `Cargo.toml` (or workspace-approved RFC 9562 UUIDv7 generator); use a temporary `#[schemars(with = ...)]` wrapper for `PolicyRole` if landing before `M1`. | None | **Zero** (not wired into live binary or `Store`). Rollback: revert slice. | Unit + property tests for `T-WC-02`, `T-WC-03`, `T-WC-04`, `T-WC-08` (pure), `T-WC-12`, `T-WC-13`, `T-WC-18`; `T-WC-20` purity check; clippy `-D warnings`. |
+| `M1` | Generic `Store` hardening: `GAP-01`, `GAP-02`, `GAP-03` (incl. `PolicyRole: JsonSchema`, `body_field_bindings`, `require_caller_owns_dst_or_role`, `Precondition::NoIncomingEdge`), `GAP-04` (incl. `Precondition::LeaseHeld`, `require_lease_prefix`) in `packages/store/`, `packages/postgres_store/`, `packages/store_http/` (all fields `default = false` / `None`), plus `contract_matrix.toml` and `run_conformance`. | None | **Zero behavior change** for existing `policy:*` docs. Rollback: keep new policy fields unset / revert binary. | `run_conformance` + `run_conformance_with_clock` green on `MemoryBackend`, `SqliteBackend`, `PostgresBackend`, and `store_http`; `T-WC-06` (policy fence), `T-WC-07`, `T-WC-09`, `T-WC-10`, `T-WC-15`; `doctor.sh --strict`. |
+| `M2` | Generic blob hardening: `GAP-05` (partitioned `blob:<partition>:<sha256>`, atomic ACL/TTL upload, pre-`304` expiry check, opaque denial, `DELETE` + TTL sweeper, `service_id`/`object_key` signed-URL redirect) and optional `GAP-06` in `packages/store_http/` and `packages/services/src/blobs.rs`. | None (coordinate `store_http` files with `M1`) | Backward-compatible (legacy `blob:<sha256>` stays readable as `pub`). Rollback: stop issuing partitioned uploads. | `T-WC-05` and `T-WC-16` (if `GAP-06` included) green across HTTP & `StoreBackend::file_action`. |
+| `M3` | `packages/work` `store_adapter` + `engine` + `policy_overlay_work_calculus.json` + `workspace`/`tape` adapters (`fork`, `step`, `revert`, `summarize`, `tag`, `query_prior_attempts`, `extract_trajectory`). Add `[work] mode = "off" \| "shadow" \| "active"` (default `"off"`). | `M0` (`M1`, `M2` required for `active`; `shadow` MAY start on `M0` via §3.4 v0 workarounds per `OD-WC-02`) | **Additive only:** register `wc.*` schemas *before* enabling `shadow` so `enforce_registered_schemas: true` stays valid. Zero writes to existing `swarm`/`tasks` nodes. Rollback: set `[work] mode = "off"`. | `T-WC-01`, `T-WC-06`, `T-WC-11`, `T-WC-14`, `T-WC-15`, `T-WC-16` green; 48 h shadow soak on `:7700` with `0` `Store` commit errors and `< 5%` p99 commit-latency regression. |
 | `M4` | Shared `ProofReceipt` `Tag`s + `claim`/`release` coordination: dual-write `VerifyProofReceipt` to `wc.tag` + `wc_proof_index`; wire `ScopeHoldPolicy`, `PathLocks`, and `ReviewGate` to `wc.coord_policy`, `wc_claims`, and `ReviewVerdict` tags. | `M3` | Dual-write first; verify 100% cache-hit/reject agreement between `ProofReceiptStore` and `wc_proof_index` before flipping reads. Rollback: flip read flag back to local `ProofReceiptStore` / `PathLocks`. | `T-WC-07`, `T-WC-08`, `T-WC-09` green; `>= 100` consecutive live proof lookups with `0` false-positive mismatches. |
-| `M5` | `join` + `converge` + `GitEdgeAdapter` (and downstream `EdgeAdapter`s) for `export`/`import`. Run first on `wc_label:<repo>:canary`, then cut over `wc_label:<repo>:main`. | `M1`, `M2`, `M4`, plus `service-topology.md` `S2` (or wire `MergeTrainCoordinator` to acquire `lease:flywheel:submit` `[planned]` first in `M5`) | **Dual-promoter exclusion:** at `[HEAD]`, `PromoteTrain` and `MergeTrainCoordinator` serialize only via an in-process `submit_lock: Arc<Mutex<()>>` (`plugins/flywheel/src/promote_train.rs`, `plugins/flywheel/src/merge_train.rs`) and do **not** yet acquire `lease:flywheel:submit` (`[planned]` in `service-topology.md` `S2`). Before enabling `main` cutover, `MergeTrainCoordinator` MUST first acquire `lease:flywheel:submit` (via `S2` or a prerequisite `M5` commit); during cutover, `converge` then acquires *both* `lease:wc_label:<repo>:main` and `lease:flywheel:submit` (in fixed order) so `MergeTrainCoordinator` and `converge` can never advance or submit concurrently. Rollback: set `[work] mode = "shadow"` to return authority to `MergeTrainCoordinator`. | `T-WC-02`, `T-WC-03`, `T-WC-04`, `T-WC-13`, `T-WC-17`, `T-WC-19` green; `>= 20` consecutive canary batches landed with `0` unverified promotions and `0` duplicate exports. |
-| `M6` | Legacy subtraction: delete duplicate `plugins/swarm/src/lease.rs`, `PathLocks` `STATE_LOCKS_INDEX`, disk-primary `ProofReceiptStore` path, and legacy PID-based `MergeTrainCoordinator` `ActivePrepState`; drop `lease:flywheel:submit` bridge once zero legacy callers remain. | `M5` (after 7-day clean soak) | Removes dead code only after `active` mode is verified across all live loops. Rollback: revert subtraction slice. | Full `./verifiers/doctor.sh --strict`, `./verifiers/compile.sh`, `./verifiers/test.sh`, `./verifiers/pre_push_audit.sh --skip-tests`, and `T-WC-20` green. |
+| `M5` | `join` + `converge` + `GitEdgeAdapter` (and downstream `EdgeAdapter`s) for `export`/`import`. Run first on `wc_label:<repo>:canary`, then cut over `wc_label:<repo>:main`. | `M1`, `M2`, `M4`, plus `service-topology.md` `S2` (or wire `MergeTrainCoordinator` to acquire `lease:flywheel:submit` `[planned]` first in `M5`) | **Dual-promoter exclusion:** at `[HEAD]`, `PromoteTrain` and `MergeTrainCoordinator` serialize only via an in-process `submit_lock: Arc<Mutex<()>>` (`packages/flywheel/src/promote_train.rs`, `packages/flywheel/src/merge_train.rs`) and do **not** yet acquire `lease:flywheel:submit` (`[planned]` in `service-topology.md` `S2`). Before enabling `main` cutover, `MergeTrainCoordinator` MUST first acquire `lease:flywheel:submit` (via `S2` or a prerequisite `M5` commit); during cutover, `converge` then acquires *both* `lease:wc_label:<repo>:main` and `lease:flywheel:submit` (in fixed order) so `MergeTrainCoordinator` and `converge` can never advance or submit concurrently. Rollback: set `[work] mode = "shadow"` to return authority to `MergeTrainCoordinator`. | `T-WC-02`, `T-WC-03`, `T-WC-04`, `T-WC-13`, `T-WC-17`, `T-WC-19` green; `>= 20` consecutive canary batches landed with `0` unverified promotions and `0` duplicate exports. |
+| `M6` | Legacy subtraction: delete duplicate `packages/swarm/src/lease.rs`, `PathLocks` `STATE_LOCKS_INDEX`, disk-primary `ProofReceiptStore` path, and legacy PID-based `MergeTrainCoordinator` `ActivePrepState`; drop `lease:flywheel:submit` bridge once zero legacy callers remain. | `M5` (after 7-day clean soak) | Removes dead code only after `active` mode is verified across all live loops. Rollback: revert subtraction slice. | Full `./verifiers/doctor.sh --strict`, `./verifiers/compile.sh`, `./verifiers/test.sh`, `./verifiers/pre_push_audit.sh --skip-tests`, and `T-WC-20` green. |
 
 <!-- mdformat on -->
 
@@ -2351,7 +2355,7 @@ external behavioral seams (never asserting on private struct fields):
     Runs across `MemoryBackend`, `SqliteBackend`, `PostgresBackend`, and raw
     `POST /api/v1/commit` + `/api/v1/{leases,blobs}/*` (reusing
     `run_conformance_with_clock`) to prove untrusted callers cannot bypass
-    invariants by skipping `plugins/work`.
+    invariants by skipping `packages/work`.
 3.  **Seam S3 — `WorkCalculus` trait integration:** Real `Store` +
     deterministic fake `Materializer`, `MergeDriver`, `Verifier`, `EdgeAdapter`,
     and injectable server clock (zero sleeps, deterministic fault injection).
@@ -2386,7 +2390,7 @@ external behavioral seams (never asserting on private struct fields):
 | `T-WC-17` | **`export` / `import` idempotency & crash recovery:** (a) Retry `export` with same `client_op_id` and same vs. different payload, and export `Draft` then advance the same `(repo, adapter, entry, target)` to `Landed`. (b) Simulate timeout after `EdgeAdapter::export` sent remotely (no response). (c) Run `import(repo = "r1", rev = "abc")` twice concurrently targeting distinct `target_label`s (`upstream`, `mirror`), plus `import(repo = "r2", rev = "abc")`. (d) Attempt `export` containing a secret token or `TraceRestricted` payload. | S3, S4 | `INV-WC-19`, `INV-WC-21` | (a) Same payload returns `deduped: true` (1 remote call); different payload returns `IdempotencyConflict`; `Draft` releases `lease:wc_export` in place without `status:completed`, allowing `Landed` to acquire and mark `status:completed`. (b) Returns `EffectOutcomeUnknown`; retry polls `status` and attaches `ExternalRef` without creating a second remote PR/commit. (c) Exactly 1 `Step(ExternalImport)` and 1 `wc_external_refs` row created in `r1` (loser sees `TableVersion` conflict, re-reads, returns `created: false`); `r2` gets its own non-colliding `wc_external_refs` row. (d) Rejected with `ScrubFailed`/`TaintViolation` (0 remote calls). |
 | `T-WC-18` | **Wide-directory canonical HAMT hashing:** Insert `2_000` files into one directory in ascending, descending, and 10 random shuffled orders; then modify 1 file; then delete `976` files (back to `1_024`). | S1 | `INV-WC-02` | All 12 insertion orders yield the identical `DirObject::Sharded` `TreeId`. Modifying 1 file writes `<= 3` new `DirObject` blobs (not all 2,000 entries). Shrinking to `1_024` collapses canonically back to `DirObject::Flat` matching a freshly built 1,024-entry directory. |
 | `T-WC-19` | **Concurrent `converge` & `Label` CAS race:** (a) Two promoters call `converge` on `main` simultaneously. (b) While promoter verifies `A` on `base`, `main` advances externally (simulated via `Label` CAS after lease expiry/override) to `base'`. | S3 | `INV-WC-12`, `INV-WC-17` | (a) Exactly one acquires `lease:wc_label:<repo>:main`; loser fails cleanly without running duplicate verification. (b) Stale `Label` commit fails with `409` `PreconditionFailed`; promoter retries from stage 1 against `base'`, reusing any cached `ProofReceipt` whose `StateId` is unchanged. |
-| `T-WC-20` | **Option B purity & OSS audit gate:** Inspect crate dependency graph, `plugins/store/`, `plugins/store_http/`, `core/`, `imp/`, and `specs/work-calculus.md`. | S2 / CI | `INV-WC-01` | `impromptu_work` is absent from dependencies of `core`, `impromptu_store`, `impromptu_store_http`; zero `wc.`/`wc_` literals in those crates; `./verifiers/doctor.sh --strict` and `./verifiers/pre_push_audit.sh` exit `0` with zero findings. |
+| `T-WC-20` | **Option B purity & OSS audit gate:** Inspect crate dependency graph, `packages/store/`, `packages/store_http/`, `core/`, `imp/`, and `specs/work-calculus.md`. | S2 / CI | `INV-WC-01` | `impromptu_work` is absent from dependencies of `core`, `impromptu_store`, `impromptu_store_http`; zero `wc.`/`wc_` literals in those crates; `./verifiers/doctor.sh --strict` and `./verifiers/pre_push_audit.sh` exit `0` with zero findings. |
 
 <!-- mdformat on -->
 

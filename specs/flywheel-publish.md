@@ -2,7 +2,7 @@
 title: User-Stack Live Prototyping & One-Click Send Patch
 status: draft
 summary: Live user-stack prototyping and pluggable one-click patch publishing.
-updated: 2026-12-21
+updated: 2026-12-30
 ---
 
 # User-Stack Live Prototyping & One-Click Send Patch (`[flywheel.publish]`)
@@ -10,7 +10,7 @@ updated: 2026-12-21
 Design draft for live customization inside a user-scoped `[[stack]]` layer and
 one-click, receipt-backed upstream patch publishing through a pluggable
 `[flywheel.publish]` contract. It builds on existing `core/src/stack.rs`,
-`plugins/flywheel/`, and `plugins/workspace/` seams with zero `core/` changes.
+`packages/flywheel/`, and `packages/workspace/` seams with zero `core/` changes.
 
 All new commands, UI controls, `.proto.json` metadata, `PatchBundle` artifacts,
 and `[flywheel.publish]` keys below are **proposed**; no runtime code or config
@@ -59,7 +59,8 @@ records `StackProvenance` (`winning_label`, `shadowed_labels`, `cmd_overridden`,
 `merge_config_leaf_keys` merges layer configs leaf-by-leaf. Co-located assets
 are discovered via `discover_colocated_panes` (`panes/`, `widgets/`),
 `discover_colocated_themes` (`themes/`), and `discover_colocated_windows`
-(`windows/`, `layouts/`), standalone `skills/` directories via `plugins/skills/`
+(`windows/`, `layouts/`), standalone `skills/` directories via
+`packages/skills/`
 (`load_skills_with_roots`), and TypeScript overlays via content-addressed
 Node >= 22 `node:module.stripTypeScriptTypes` (`strip_typescript_str`,
 `strip_typescript_cached`, `IMPROMPTU_NODE`).
@@ -68,8 +69,8 @@ To keep concurrent experiments separate from permanent personal preferences in
 `~/.config/impromptu/config.toml`:
 
 -   **Prototype slots:** `~/.config/impromptu/prototypes/<slug>/` (validated
-    with `sanitize_slug` in `plugins/flywheel/src/config.rs`) mirrors the
-    canonical stack layout (`plugins/<name>/`, `panes/`, `windows/`, `themes/`,
+    with `sanitize_slug` in `packages/flywheel/src/config.rs`) mirrors the
+    canonical stack layout (`packages/<name>/`, `panes/`, `windows/`, `themes/`,
     `skills/`, plus optional `config.patch.toml`) alongside a `.proto.json`
     manifest:
 
@@ -79,7 +80,7 @@ To keep concurrent experiments separate from permanent personal preferences in
       "target_layer": "oss",
       "base_rev": "abc1234",
       "forked_files": {
-        "plugins/swarm/ui/feed.ts": "sha256:..."
+        "packages/swarm/ui/feed.ts": "sha256:..."
       },
       "capture_hints": {
         "paths": ["/?channel=main"],
@@ -103,7 +104,7 @@ To keep concurrent experiments separate from permanent personal preferences in
         `core/src/plugin/mod.rs`, controller in `core/src/plugin/reload.rs`),
         with zero kernel rebuild.
     -   *In-process Rust plugin changes:* The prototype slot points at a
-        `plugins/workspace/`-managed checkout staged onto the user's local dev
+        `packages/workspace/`-managed checkout staged onto the user's local dev
         or daily-driver binary, leaving lower-layer pinned policies intact.
 
 -   **Pinned-policy & mutation invariants:** Lower-layer `kind = "policy"`
@@ -126,7 +127,8 @@ Collection runs **fail-closed** before testing or publishing:
         target-layer-relative paths (e.g., `oss` -> repository root, `org` ->
         downstream vendor directory).
     -   Follows local relative imports, `plugin.toml` asset entries, co-located
-        tests, and generated frontend outputs (`ui/dist/`, `plugins/*/ui/dist/`,
+        tests, and generated frontend outputs (`ui/dist/`,
+        `packages/*/ui/dist/`,
         `ui/dist/asset_manifest.json`, `ui/dist/custom-elements.json`,
         `ui/dist/llms.txt`) so incomplete patches are not sent.
     -   If a prototype spans both `oss` and `org`, refuses a mixed patch and
@@ -148,7 +150,7 @@ Collection runs **fail-closed** before testing or publishing:
         flagged for owner/operator review.
 3.  **Clean 3-way rebase check:** Materializes an ephemeral clean checkout at
     current upstream `HEAD` via `workspace_create` (`WorkspaceCreateReq` in
-    `plugins/workspace/src/backend.rs`, or `prepare_workspace_cmd`) and applies
+    `packages/workspace/src/backend.rs`, or `prepare_workspace_cmd`) and applies
     the patch with a 3-way merge (`git apply --3way` or `jj`). Conflicts fail
     immediately before spending test time. Note that `workspace_diff` caps
     output at `DEFAULT_DIFF_MAX_BYTES` (256 KiB) for inspection; full
@@ -167,9 +169,9 @@ prototypes fail fast:
 
 | Touched surface | Deterministic checks run | Visual receipts |
 |---|---|---|
-| `ui/**`, `plugins/*/ui/**`, `themes/`, `panes/`, `windows/` | `verifiers/doctor.sh --strict`, frontend build/check, fast TS unit tests, targeted CDP tests (zero Rust compile) | Ephemeral server capture at `443x862` and `1440x900` (before/after PNGs) + `0` console/page/HTTP/network/overflow gate |
+| `ui/**`, `packages/*/ui/**`, `themes/`, `panes/`, `windows/` | `verifiers/doctor.sh --strict`, frontend build/check, fast TS unit tests, targeted CDP tests (zero Rust compile) | Ephemeral server capture at `443x862` and `1440x900` (before/after PNGs) + `0` console/page/HTTP/network/overflow gate |
 | Animation, gesture, overlay, transition, streaming UI (or `--video` / recorded flow) | Above + motion and reduced-motion checks | Above + short headless CDP `.mp4` screen capture and keyframe contact sheet |
-| `plugins/**/*.rs`, `Cargo.toml`, `plugin.toml`, or downstream build manifests | `verifiers/doctor.sh --strict`, purity audit, touched-package `cargo test` (OSS) or diff-scoped downstream `verify_cmd` | Added automatically when the plugin also ships UI or widgets |
+| `packages/**/*.rs`, `Cargo.toml`, `plugin.toml`, or downstream build manifests | `verifiers/doctor.sh --strict`, purity audit, touched-package `cargo test` (OSS) or diff-scoped downstream `verify_cmd` | Added automatically when the plugin also ships UI or widgets |
 | `skills/**`, `specs/**`, and Markdown-only changes | `verifiers/doctor.sh --strict`, `verifiers/pre_push_audit.sh --fast`, Markdown/schema lint | Skipped (recorded explicitly in receipt) |
 
 <!-- mdformat on -->
@@ -194,7 +196,7 @@ behind a mandatory visual preview gate before sending.
 Verification emits a self-contained, immutable `PatchBundle` recorded in `Store`
 as a `patch` node with content-addressed blob references (`StoredBlob` /
 `StoredBlobMeta` under `<state_dir>/blobs/<sha256>`, pointer node
-`blob:<sha256>` tagged `blob_ref` in `plugins/services/src/blobs.rs`, served at
+`blob:<sha256>` tagged `blob_ref` in `packages/services/src/blobs.rs`, served at
 `GET /api/blobs/{id}` by `ui/src/api_blobs.rs`) and mirrored to disk for CLI
 adapters:
 
@@ -213,14 +215,14 @@ PatchBundle (bundle_sha256)
                          # contact_sheet.png
 ```
 
-Because `DEFAULT_MAX_BLOB_BYTES` in `plugins/services/src/blobs.rs` is 2 MiB,
+Because `DEFAULT_MAX_BLOB_BYTES` in `packages/services/src/blobs.rs` is 2 MiB,
 larger `.mp4` captures either stay referenced from the on-disk bundle directory
 and `upload_artifacts_cmd` URLs or require an explicit per-media size cap and
 streaming policy before persisting as `StoredBlob` entries.
 
 ### Pluggable `[flywheel.publish]` Configuration
 
-`plugins/flywheel/src/config.rs` stays 100% OSS-pure by adding a proposed
+`packages/flywheel/src/config.rs` stays 100% OSS-pure by adding a proposed
 `PublishConfig` (`[flywheel.publish]`, `#[serde(default, deny_unknown_fields)]`)
 to `FlywheelConfig`, leaf-merged across `[[stack]]` layers via
 `FlywheelConfig::from_merged_layers` (`merge_config_leaf_keys`) and validated by
@@ -239,7 +241,7 @@ require_preview_confirm = true  # false = auto-send once all gates are green
 capture_viewports = ["443x862", "1440x900"]
 
 # Optional argv hooks (omit to use defaults; non-empty argv[0] when set):
-# prepare_workspace_cmd = ["..."]  # defaults to plugins/workspace
+# prepare_workspace_cmd = ["..."]  # defaults to packages/workspace
 # verify_cmd = ["..."]             # falls back to [flywheel.verify]
 # capture_cmd = ["..."]            # headless CDP screenshot + video runner
 # upload_artifacts_cmd = ["..."]   # optional receipt/media host
@@ -248,7 +250,7 @@ capture_viewports = ["443x862", "1440x900"]
 ```
 
 Invoking `send_cmd` is an outbound `DoorClass::OneWay` boundary
-(`plugins/turn/src/turn/model.rs`): it sends a patch for review and never
+(`packages/turn/src/turn/model.rs`): it sends a patch for review and never
 silently auto-submits.
 
 ### Adapter Matrix
@@ -259,8 +261,8 @@ silently auto-submits.
 
 | Adapter | Workspace & diff | Verify & media | Publish & review contract |
 |---|---|---|---|
-| **OSS default (Git / GitHub)** | `GitWorktree` (`plugins/workspace/src/git_worktree.rs`); creates a branch and applies `patch.diff` | `[flywheel.verify]` + `capture_cmd`; attaches or uploads receipt media | Opens a PR (e.g., `gh pr create`) with diffstat, verbatim test table, and before/after images or video; writes `{id, url, status}` to the `patch` node |
-| **OSS offline / no remote** | `GitWorktree` or `TempDir` (`plugins/workspace/src/tempdir.rs`) | Same local checks and ephemeral capture | Exports `patch-bundle.tar.gz` or `git format-patch` plus receipts for manual sharing or email |
+| **OSS default (Git / GitHub)** | `GitWorktree` (`packages/workspace/src/git_worktree.rs`); creates a branch and applies `patch.diff` | `[flywheel.verify]` + `capture_cmd`; attaches or uploads receipt media | Opens a PR (e.g., `gh pr create`) with diffstat, verbatim test table, and before/after images or video; writes `{id, url, status}` to the `patch` node |
+| **OSS offline / no remote** | `GitWorktree` or `TempDir` (`packages/workspace/src/tempdir.rs`) | Same local checks and ephemeral capture | Exports `patch-bundle.tar.gz` or `git format-patch` plus receipts for manual sharing or email |
 | **Downstream changelist-mailing overlay** | Downstream `WorkspaceBackend` (`Workspace::with_backend`) or `prepare_workspace_cmd` synced to `HEAD`; maps `oss` vs. `org` paths into the downstream repository layout | Diff-scoped remote test runner (`verify_cmd`) + fast hygiene audit + ephemeral `capture_cmd` (PNGs + `.mp4`); `upload_artifacts_cmd` publishes media to review-ACL-safe storage (e.g., test-invocation artifact outputs or a shared artifact bucket) | Formats description with summary and structured verification block (commands, exit codes, test-run URL, `0`-error capture receipt, visual links), structurally rejects any review-bypass tag/flag, uploads a snapshot, triggers presubmit, mails the changelist to selected/owner reviewers (comment publishing configurable), and records `{id, url, status: "mailed"}` |
 
 <!-- mdformat on -->
@@ -277,9 +279,9 @@ silently auto-submits.
     change is merged or submitted and included in the user's synced base stack
     revision, flywheel marks the prototype `landed`, archives or removes
     `prototypes/<slug>/`, cleans ephemeral checkouts via `workspace_gc` and
-    `WorkspaceCleaner` (`plugins/flywheel/src/cleanup.rs`, honoring
+    `WorkspaceCleaner` (`packages/flywheel/src/cleanup.rs`, honoring
     `CleanupConfig::preserve_dirty`), and posts a one-line receipt in
-    `FLYWHEEL_CHANNEL` (`imp::flywheel`, `plugins/flywheel/src/channel.rs`). If
+    `FLYWHEEL_CHANNEL` (`imp::flywheel`, `packages/flywheel/src/channel.rs`). If
     the user kept editing after sending, dirty local deltas are preserved rather
     than deleted.
 
@@ -293,7 +295,8 @@ silently auto-submits.
     "Auto-send when green" toggle on the confirmation sheet for repeat users.
 2.  **Interactive capture scripts:** Auto-capturing modified routes covers
     static UI. For menus, gestures, or transitions, should Workbench add a
-    lightweight "Record demo" control (reusing `plugins/feedback/`'s capture and
+    lightweight "Record demo" control (reusing `packages/feedback/`'s capture
+    and
     `/api/blobs/{id}` patterns) that saves replayable DOM action steps or a
     user-approved clip into the prototype slot?
 3.  **Media hosting & size caps:** For downstream changelist-mailing adapters,
@@ -306,11 +309,11 @@ silently auto-submits.
     plugins), then add v2 worktree-backed in-process Rust plugin patches?
 5.  **Receipt trust & `LandingGate`:** Should user-generated `PatchBundle`
     receipts remain advisory until re-verified in a clean CI/sandbox environment
-    before `LandingGate` (`plugins/flywheel/src/landing_gate.rs`) accepts
+    before `LandingGate` (`packages/flywheel/src/landing_gate.rs`) accepts
     `dev_verified`?
 6.  **Hook & CLI surface:** Keep `[flywheel.publish]` hooks as `argv` command
     slots (matching `[flywheel.landing]`) or expose a typed plugin/RPC contract
-    on `Flywheel` (`plugins/flywheel/src/lib.rs`)? Similarly, route CLI actions
+    on `Flywheel` (`packages/flywheel/src/lib.rs`)? Similarly, route CLI actions
     through `plugin.toml` `[[commands]]` / `impromptu-flywheel` RPCs so
     protected `imp/` needs no new subcommand wiring, and define the operator
     approval UX for activating a prototype slot in `[[stack]]`.
@@ -318,7 +321,7 @@ silently auto-submits.
 ## 7. Non-Goals
 
 -   Modifying `core/` or adding vendor-specific VCS, CI, or code-review logic to
-    `plugins/flywheel/` or `plugins/workspace/`.
+    `packages/flywheel/` or `packages/workspace/`.
 -   Silent auto-submit or bypassing pre-submit review, `PinnedPolicyGroup`
     enforcement, or protected-root (`core/`, `imp/`) checks.
 -   Replacing full multi-task agent workflows or `LandingGate` promotion.

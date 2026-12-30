@@ -2,7 +2,7 @@
 title: UI Execution Backlog (M0–M9)
 status: active
 summary: Phased M0–M9 execution backlog for the domain-free UI engine.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Impromptu UI — Execution Backlog (`M0-M9`)
@@ -16,7 +16,7 @@ updated: 2026-12-22
 -   **Core invariant:** `ui/` ships strictly three domain-free production
     folders (`theme → core → components`, zero 3P dependencies, zero bundlers,
     zero domain imports) plus dev-only `ui/gallery/`; all domain widgets and
-    domain API endpoints live in `plugins/<name>/ui/` and
+    domain API endpoints live in `packages/<name>/ui/` and
     `~/.config/impromptu/ui/` (`ui/SPEC.md` §1, §8.1).
 
 ## Dependency DAG & 4-Lane Parallelism
@@ -294,16 +294,17 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
 
 -   [x] **`M5` — 3-Plugin MVP Workbench Build (`workbench` · `models` · `swarm`,
     `ui/SPEC.md` §6.2, §8.1–§8.2, [`workbench.md`](workbench.md))**
-    -   [x] **Lane A:** `plugins/workbench/ui/` — icon-only eyes-top /
+    -   [x] **Lane A:** `packages/workbench/ui/` — icon-only eyes-top /
         hands-bottom shell, rolled-up sparse `settings`, `default.layout.json`,
         and `minimal` 2-shortcut default (`Mod+Shift+P`, `Mod+Shift+F`).
-    -   [x] **Lane B:** `plugins/workbench/ui/feedback` (bottom-bar `!` trigger,
+    -   [x] **Lane B:** `packages/workbench/ui/feedback` (bottom-bar `!`
+        trigger,
         silent secret-masked viewport capture + `<imp-canvas-annotator>`) +
-        `plugins/feedback/`.
-    -   [x] **Lane C:** `plugins/models/ui/` (`models.quota`
+        `packages/feedback/`.
+    -   [x] **Lane C:** `packages/models/ui/` (`models.quota`
         `<imp-plot>`/`<imp-table>` + `models.quota_pill` + observatory/models
         endpoints).
-    -   [x] **Lane D:** `plugins/swarm/ui/` — single chronological Omni-Chat
+    -   [x] **Lane D:** `packages/swarm/ui/` — single chronological Omni-Chat
         `swarm.feed`, collapsible `swarm.thread`, animated cat pet
         `swarm.agents_pet`, and `swarm.agents`.
 -   [x] **`M6` — Default Route Cutover & Legacy Subtraction (`ui/SPEC.md`
@@ -313,7 +314,7 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         `ui/presets/`, `ui/assets/`, `ui/widgets/`, `ui/components/legacy_*.ts`,
         `ui/components/feedback_{fab,modal}.ts`,
         `ui/core/{workspace,view_spec,store_client,sse_mux,selection_bus}*`,
-        `compat.css`, dead `plugins/*/assets/`, dead
+        `compat.css`, dead `packages/*/assets/`, dead
         `ui/src/{api_windows,command_palette_widget,models_widget}.rs`, and dead
         legacy tests (`W5b`), and enforced retired-path assertions in
         `verifiers/doctor.sh --strict`.
@@ -327,7 +328,7 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
 
 -   [ ] **`M7` — Complete 1P Plugin Migration & Pure `ui/` Zero-Exception Gate
     (`ui/SPEC.md` §8.1, §8.3)**
-    -   [ ] Migrate `plugins/{store,knowledge,agent,skills,tape,feedback}/ui/`
+    -   [ ] Migrate `packages/{store,knowledge,agent,skills,tape,feedback}/ui/`
         plus `swarm.{board,inbox}` and `workbench.inspector` (4 parallel lanes);
         extract all remaining domain `ui/src/api_*.rs` files; remove all
         transitional exceptions in `doctor.sh #10a-#10h`.
@@ -347,4 +348,4 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         events + `500` frames), full WCAG 2.2 AA + `data-contrast="more"` AAA +
         `forced-colors` + `dir="rtl"` + `200%` zoom + mobile/VK matrix, security
         penetration suite, and sync `ui/README.md`, `specs/visual-style.md`, and
-        `plugins/flywheel/skills/flywheel/`.
+        `packages/flywheel/skills/flywheel/`.

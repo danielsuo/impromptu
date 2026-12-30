@@ -2,7 +2,7 @@
 title: External App Host Contract
 status: landed
 summary: Typed boundaries for external hosts composing Impromptu cleanly.
-updated: 2026-12-23
+updated: 2026-12-30
 ---
 
 # Impromptu External App Host Contract
@@ -14,7 +14,7 @@ orchestration scripts, and custom UI surfaces on top of Impromptu (`imp`) with
 For workflow composition patterns over `impromptu::spawn`, see
 `specs/workflows.md`. For crate DAG boundaries and the "Touch X -> Update Y"
 matrix, see `ARCHITECTURE.md`. For authoring plugins (`plugin.toml`), see
-`plugins/README.md`.
+`packages/README.md`.
 
 --------------------------------------------------------------------------------
 
@@ -29,9 +29,9 @@ boundaries:
 
 | Surface | Transport / Entry | Ownership & Invariant |
 |---|---|---|
-| **Agent Execution** | `impromptu_turn::run_single_turn_prompt`, `imp run`, `imp emit`, `imp serve` | One bounded turn/session per call or persistent `keep_alive` actor; host owns durable workflow state. |
-| **Plugin & Tool Extensions** | `plugin.toml` + `core::rpc` v1 NDJSON (`[plugins].paths`) | Supervised child processes; default-deny `[capabilities]` and explicit table ACLs. |
-| **Shared State & HTTP+SSE** | `plugins/store/` SQLite WAL, `imp ui`, `/api/*`, `/api/events` | Host reads/commits `nodes`, `edges`, `events`, `windows`, `artifacts`, `blobs`; `Tape` stays separate for traces. |
+| **Agent Execution** | `impromptu_turn::run_single_turn_prompt`, `imp agent`, `imp run` (hidden) | One bounded turn/session per call or persistent `keep_alive` actor; host owns durable workflow state. |
+| **Plugin & Tool Extensions** | `plugin.toml` / `package.toml` + `core::rpc` v1 NDJSON (`[plugins].paths`) | Supervised child processes; default-deny `[capabilities]` and explicit table ACLs. |
+| **Shared State & HTTP+SSE** | `packages/store/`, `packages/store_http/`, `imp state`, `imp ui`, `/api/v1/*` | Host reads/commits `nodes`, `edges`, `events`, `tables`, `leases`, `blobs`; `Tape` stays separate for traces. |
 | **UI Extensions (Tiers 1–3)** | `[windows].paths`, `ViewSpec`, `ui_construct`, `<imp-frame>` (`/api/frame`), `@imp/*` | Declarative Tier 1/2 surfaces require zero JS; Tier 3 iframes run under strict CSP (`default-src 'none'`). |
 
 <!-- mdformat on -->
@@ -44,7 +44,7 @@ boundaries:
 
 External hosts invoke Impromptu agents without embedding internal runtime loops:
 
--   **Typed Rust Boundary (`core/src/emit.rs`, `plugins/turn/`,
+-   **Typed Rust Boundary (`core/src/emit.rs`, `packages/turn/`,
     `imp/src/lib.rs`)**:
     -   `Context::emit` / `Context::emit_delayed` / `Context::fork` +
         `EmitRouter`
@@ -53,16 +53,21 @@ External hosts invoke Impromptu agents without embedding internal runtime loops:
         `--output-schema` / `validate_json_schema` driving `return_output`
         validation).
 -   **Polyglot CLI & Daemon Endpoints (`imp/src/cli/mod.rs`)**:
-    -   One-shot / targeted invocation:
-        `imp run -p <PROMPT> [--output-format json|jsonl]`
-        `[--output-schema <JSON_OR_PATH>]` and
-        `imp emit [--kind <KIND>] [--target self|http(s)://...|unix://...]`
-        `[--targets <URI>...] [--delay-ms <MS>] [--stdio]`
-    -   Long-lived actor loop: `imp run --keep-alive [--idle-timeout-ms <MS>]`
-        coordinated over `Store` and `agent://<id>` `emit_event` messages.
-    -   Remote/IPC endpoint host:
-        `imp serve --http <ADDR> | --unix <SOCK> [--bearer-token <TOK>]`
-        (`plugins/net/`).
+    -   Full local triad (`Lifecycle:`): `imp up` (`(re)start`, `--detach`,
+        `--service`, `--tailscale`, `--pair`), `imp down`, `imp status`
+        (`--check`, `--strict`), and `imp upgrade`.
+    -   Standalone triad services (`Services:`): `imp state` (`--http`,
+        `--listen`, or stdio, plus `seed`/`mirror`/`migrate`/`backup`/`scope`),
+        `imp ui` (`--state <PATH>` or `--endpoint <ID=URL>`), and `imp agent`
+        (`--state-url <URL>`, `--once` / `--keep-alive`).
+    -   One-shot / keep-alive turn loop (hidden):
+        `imp run -p <PROMPT> [--json] [--output-schema <JSON_OR_PATH>]` and
+        `imp run --keep-alive [--idle-timeout-ms <MS>]` coordinated over
+        `Store` and `agent://<id>` `emit_event` messages (outbound events route
+        through `core::emit` / `packages/net/`; the legacy `imp emit` CLI was
+        removed, and `imp serve --http <ADDR> | --unix <SOCK>
+        [--bearer-token-env <VAR>]` remains only as a hidden compatibility
+        shim).
 -   **Side-Effect-Free Introspection (`imp/src/cli/inspect.rs`)**: External
     hosts and CI verify contracts without mutating live stores:
     -   `imp inspect plugins|hooks [event]|tools [name] [--schema]|methods
@@ -90,28 +95,31 @@ containing `plugin.toml` under `[plugins].paths` or `[plugins].roots`
     `quota_samples`, `blobs`, etc. — see `is_reserved_core_table` in
     `core/src/plugin/manifest.rs`) cannot be re-declared as plugin-owned.
     Plugins declare their own `[[tables]]` or request explicit `table_access`.
--   **Lifecycle & Compatibility CLI (`imp/src/cli/plugin.rs`)**: `imp plugin
-    {init,add,remove,update,list,sync,test,check,sync-manifest,share,registry,compat,schema}`.
-    Run `imp plugin check --live` and `imp plugin compat` in host CI to validate
-    manifests and `core::rpc` v1 `MethodSpec` compatibility before release.
+-   **Lifecycle & Compatibility CLI (`imp/src/cli/pkg.rs`)**: `imp pkg
+    {install,uninstall,list,enable,disable,init,setup,check,codegen,pack,test,
+    schema,sync-manifest,compat}`. Run `imp pkg check --live` and
+    `imp pkg compat` in host CI to validate manifests and `core::rpc` v1
+    `MethodSpec` compatibility before release.
 
 --------------------------------------------------------------------------------
 
-## 4. Store, Trace & HTTP+SSE Substrate (`plugins/store/`, `ui/`)
+## 4. Store, Trace & HTTP+SSE Substrate (`packages/store/`, `ui/`)
 
 When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
 
 -   **`Store` vs. `Tape` Separation**:
-    -   `Store` (`plugins/store/`) owns durable coordination state (`nodes`,
+    -   `Store` (`packages/store/`) owns durable coordination state (`nodes`,
         `edges`, `events`, `agents`, `windows`, `blobs`, `artifacts`, `inbox`)
         with optimistic CAS
         (`Precondition::{NodeVersion, EdgeExists, TableVersion}`).
-    -   `Tape` (`plugins/tape/`) owns append-only execution traces (`trace.*`,
+    -   `Tape` (`packages/tape/`) owns append-only execution traces (`trace.*`,
         model thoughts/chunks, tool deltas) queried read-only via
         `impromptu-tape` `core::rpc` (`tape/latest_seq`, `tape/since_seq`,
         `tape/rewind`). Hosts never mix raw trace streams into user-facing Store
         conversation nodes.
--   **Key HTTP+SSE Endpoints (`ui/src/server.rs`, `ui/src/api.rs`)**:
+-   **Key HTTP+SSE Endpoints (`packages/store_http/src/server.rs`,
+    `ui/src/static_host.rs`; legacy `/api/*` paths below predate Option B
+    `/api/v1/*` cutover)**:
     -   Health & live stream: `GET /healthz`, `GET /readyz`, `GET /api/events`
         (SSE), `GET /api/agents/{id}/trajectory`.
     -   Store & coordination: `GET /api/state`, `POST /api/read`,
@@ -128,24 +136,26 @@ When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
         `GET /api/plugins/widgets/{plugin}/{kind}/tables`,
         `POST /api/plugins/widgets/{plugin}/{kind}/{store,action}`.
 -   **Loopback & Remote Auth (`imp/src/widgets.rs`, `ui/src/auth.rs`)**:
-    `imp ui` binds `127.0.0.1:7700` by default. Non-loopback `--allow-remote`
-    requires `--auth-token` (or `IMP_UI_TOKEN` / `IMP_UI_AUTH_TOKEN` /
-    `[ui].auth_token`) unless `--no-auth` is explicitly passed for trusted
-    networks; CSRF origin checks protect mutating endpoints.
+    `imp ui` binds `127.0.0.1:7700` by default, with `[ui].device_auth = true`
+    on loopback so `imp pair` and Settings Pairing Mode work out of the box.
+    Non-loopback `--allow-remote` requires `--auth-token-env <VAR>` (or
+    `IMP_UI_TOKEN` / `IMP_UI_AUTH_TOKEN` / `[ui].auth_token` / explicit
+    `[ui].device_auth = true`) unless `--no-auth` is explicitly passed for
+    trusted networks; CSRF origin checks protect mutating endpoints.
 
 --------------------------------------------------------------------------------
 
 ## 5. Three-Tier UI Extension & `<imp-frame>` Contract
 
-Hosts extend the UI cleanly without modifying `ui/tmux/` or `ui/src/`:
+Hosts extend the UI cleanly without modifying `ui/src/`:
 
-1.  **Tier 1 — Zero-JS Layouts & Windows (`ui/skills/design-ui/SKILL.md`)**:
-    Configure `.tmux` / `.json` / `.jsonc` layouts under `[windows].paths` or
-    manage declarative Store windows dynamically via `POST /api/windows` +
-    `POST /api/windows/activate` (`ui/src/api_windows.rs`), including `store_id`
-    scoping for multi-store views (`?stores=all`).
+1.  **Tier 1 — Zero-JS Layouts & Pages (`ui/skills/design-ui/SKILL.md`)**:
+    Declare `*.layout.json` shells and `[[ui.pages]]` / `[[ui.blocks]]`
+    contributions in `plugin.toml` (validated via `imp ui check`), or manage
+    declarative Store views via `packages/views/` (`specs/views.md`).
 2.  **Tier 2 — Zero-JS Declarative `ViewSpec` & `ui_construct`**: Compose live
-    Store-SSE-bound views (`ui/core/view_spec.ts`) from the closed atom set
+    Store-SSE-bound views (`ui/src/view_compiler.rs`, `ui/src/ui_construct.rs`,
+    `ui/skills/construct-view/SKILL.md`) from the closed atom set
     (`feed`, `list`, `table`, `board`, `kv`, `sparkline`, `chart`, `filter_bar`,
     `metric_chip`, `text`, `button`, `confirm_gate`) with zero `eval` and zero
     `innerHTML`. Servers validate payloads via `surface_verify` before SSE
@@ -169,7 +179,7 @@ Hosts extend the UI cleanly without modifying `ui/tmux/` or `ui/src/`:
     -   `imp.module@1` (first-party `trust = "first-party"` plugins only) loads
         TypeScript-compiled ES2022 modules (`ui/dist/*.js`) importing
         `@imp/{theme,core,components}` (see
-        `plugins/flywheel/skills/flywheel/references/ui-architecture.md`).
+        `packages/flywheel/skills/flywheel/references/ui-architecture.md`).
 
 --------------------------------------------------------------------------------
 

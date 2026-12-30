@@ -2,7 +2,7 @@
 title: Contributing Workflow
 status: draft
 summary: Local dev-server stack testing and flywheel PR or CL submission.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Contributing Workflow
@@ -24,7 +24,7 @@ Pair with [`self-hosting-tiers.md`](self-hosting-tiers.md),
 [`flywheel.md`](flywheel.md), [`flywheel-publish.md`](flywheel-publish.md),
 [`code-style.md`](code-style.md), [`user-docs.md`](user-docs.md),
 [`swarm-and-pm.md`](swarm-and-pm.md), `skills/hacking-impromptu/SKILL.md`, and
-`plugins/flywheel/skills/flywheel/SKILL.md`.
+`packages/flywheel/skills/flywheel/SKILL.md`.
 
 ## 1. Goal & End-to-End Shape
 
@@ -67,7 +67,7 @@ defers detailed invariants and schemas to sibling specs:
 | `dev` / `daily driver` / `deployed` isolation, LKG snapshots, and rollback | [`self-hosting-tiers.md`](self-hosting-tiers.md) |
 | Live `user`-stack prototype slots, `PatchBundle`, and `[flywheel.publish]` *(proposed)* | [`flywheel-publish.md`](flywheel-publish.md) |
 | Isolated demo/canary server, scrubbed `VACUUM INTO` snapshots, and audit loop | [`flywheel.md`](flywheel.md) |
-| Fast-landing loop, `[flywheel]` config, and operational review rules | `plugins/flywheel/skills/flywheel/SKILL.md` |
+| Fast-landing loop, `[flywheel]` config, and operational review rules | `packages/flywheel/skills/flywheel/SKILL.md` |
 | Rust/TS standards, trust-ring boundaries, verifiers, and `P0`–`P3` rubric | [`code-style.md`](code-style.md), [`visual-style.md`](visual-style.md), [`concentric-trust-rings.md`](concentric-trust-rings.md) |
 | Multi-human `human:<id>` identity, ACLs, and collaboration model | [`swarm-and-pm.md`](swarm-and-pm.md) |
 | Shipped-only human docs and progressive-disclosure surfaces | [`user-docs.md`](user-docs.md) |
@@ -93,7 +93,7 @@ layers add missing units, shadow matching plugin units as a whole (recorded in
         [`flywheel-publish.md`](flywheel-publish.md) §2 for **proposed**
         per-experiment prototype slots.
     -   *In-process Rust or compiled workspace changes:* work inside an isolated
-        source checkout (for example via `plugins/workspace/`), keeping the
+        source checkout (for example via `packages/workspace/`), keeping the
         `user` layer strictly for local dev config rather than mixing edits into
         a shared checkout.
 -   **Toggle and inspect layers:** Select active layers explicitly with
@@ -118,7 +118,7 @@ instance:
 -   **Launch flags (shipped):** Start `imp ui` (or pass `--ui` and `--ui-port`
     alongside an agent run) bound to loopback (`--bind 127.0.0.1`) on a
     dedicated sandbox port (such as `:7702+` or ephemeral `:0`, leaving `:7700`
-    and `:7701` alone), with explicit `--config`, `--store`, and `--stack`
+    and `:7701` alone), with explicit `--config`, `--state`, and `--stack`
     (`imp/src/cli/mod.rs`, `imp/src/widgets.rs`). Hot reload is enabled by
     default (`--hot-reload` / `--no-hot-reload`).
 -   **Disjoint runtime state:** Follow the isolation boundaries in
@@ -150,7 +150,7 @@ directly:
 -   **Principal & tenancy:** Without explicit tenancy config, the UI falls back
     to `single_user` with `human:owner` (`ui/src/api.rs`). Under
     `[plugins.rbac]` (`RbacConfig` and `TenancyMode` in
-    `plugins/services/src/rbac.rs`), a dev config can set:
+    `packages/services/src/rbac.rs`), a dev config can set:
 
     -   `single_user` with `owner = "human:<id>"` for solo local testing, or
     -   `multi_user` with `owners` and `members` mapped to `PrincipalRole`
@@ -189,12 +189,13 @@ change:
 
 -   Start with side-effect-free inspection (`imp inspect stack`,
     `imp inspect config`, `imp inspect plugins`, and scratch dry-runs in
-    `skills/hacking-impromptu/SKILL.md`), plus `imp plugin check --live` for
+    `skills/hacking-impromptu/SKILL.md`), plus `imp pkg check --live` for
     external `plugin.toml` bundles.
 -   Run checks scaled to the edit (full stage definitions live in
     [`code-style.md`](code-style.md) §5.4): `./ui/scripts/build_frontend.sh` or
-    `imp flywheel ui-fast` (isolated `127.0.0.1:0` UI build, checks, and CDP
-    capture for pure-UI diffs; `plugins/flywheel/README.md`),
+    `impromptu-flywheel ui-fast` (isolated `127.0.0.1:0` UI build, checks, and
+    CDP
+    capture for pure-UI diffs; `packages/flywheel/README.md`),
     `./verifiers/doctor.sh --strict`, scoped `./verifiers/compile.sh` and
     `./verifiers/test.sh`, and `./verifiers/pre_push_audit.sh --fast`.
 -   Treat personal-stack passes as exploratory only. Because a `user` layer can
@@ -212,7 +213,7 @@ one of two complementary paths:
 
 | Path | Status | Best for | Primary contract |
 |---|---|---|---|
-| **Workspace / task-driven** | Shipped seams | Planned fixes, Rust/backend edits, multi-file UI work, and agent-assisted tasks | `[flywheel.{workspace,verify,landing,promotion,cleanup}]` (`plugins/flywheel/src/config.rs`) + `plugins/flywheel/skills/flywheel/SKILL.md` |
+| **Workspace / task-driven** | Shipped seams | Planned fixes, Rust/backend edits, multi-file UI work, and agent-assisted tasks | `[flywheel.{workspace,verify,landing,promotion,cleanup}]` (`packages/flywheel/src/config.rs`) + `packages/flywheel/skills/flywheel/SKILL.md` |
 | **Overlay-first ("Send Patch")** | Proposed | Promoting a live `user`-stack tweak or prototype slot directly with minimal ceremony | `[flywheel.publish]` + `PatchBundle` ([`flywheel-publish.md`](flywheel-publish.md)) |
 
 <!-- mdformat on -->
@@ -224,7 +225,8 @@ Both paths follow the same five-step graduation lifecycle:
 1.  **Slice & isolate into a clean workspace:** Scope one cohesive concern per
     PR or CL, and split changes that cross open-source (`oss`) and downstream
     (`org`) layers into separate patches. Materialize a clean checkout synced to
-    upstream `HEAD` via `plugins/workspace/` (`WorkspaceBackend`: `GitWorktree`,
+    upstream `HEAD` via `packages/workspace/` (`WorkspaceBackend`:
+    `GitWorktree`,
     `TempDir`, or a downstream backend via `Workspace::with_backend`) or
     `[flywheel.workspace].create_cmd`. Carry over only the intended change —
     never personal `config.toml`, dev auth/tokens, `Store` databases, or
@@ -240,11 +242,13 @@ Both paths follow the same five-step graduation lifecycle:
     [`flywheel-publish.md`](flywheel-publish.md) §4). For UI or server changes,
     stage to a dev/staging target (`[flywheel.promotion].stage_dev_cmd` /
     `dev_url`) or an isolated ephemeral loopback server (`127.0.0.1:0`, e.g.,
-    `imp flywheel ui-fast`) and capture visual receipts (screenshots, plus video
+    `impromptu-flywheel ui-fast`) and capture visual receipts (screenshots, plus
+    video
     only when motion/interaction changes) against a clean fixture or scrubbed
     snapshot so private `Store` data never leaks into review artifacts. Skip dev
     staging for pure docs, test-only, and offline-CLI changes.
-3.  **Publish via pluggable VCS adapters (PR or CL):** `plugins/flywheel/` stays
+3.  **Publish via pluggable VCS adapters (PR or CL):** `packages/flywheel/`
+    stays
     vendor-neutral. Downstream `[[stack]]` layers customize concrete commands by
     leaf-merging `[flywheel.landing]` (`upload_draft_cmd`, `submit_cmd`,
     `verify_submitted_cmd`) — and, once implemented, `[flywheel.publish]`
@@ -264,16 +268,17 @@ Both paths follow the same five-step graduation lifecycle:
     pre-submit review, never adds review-bypass flags, and never silently
     auto-submits.
 4.  **Review & iterate:** Self-audit the full diff (using
-    `imp flywheel diff-stat` where helpful) against
+    `impromptu-flywheel diff-stat` where helpful) against
     [`code-style.md`](code-style.md) §6 (and
     [`visual-style.md`](visual-style.md) for UI), attach verbatim `exit 0`
     receipts, and run risk-tiered review (default `1/1` single-pass approval in
-    `plugins/flywheel/skills/flywheel/SKILL.md`, blocking only on `P0`/`P1`
+    `packages/flywheel/skills/flywheel/SKILL.md`, blocking only on `P0`/`P1`
     defects without re-running identical passing suites). After any edit,
     re-sync (`workspace_sync`), re-run affected checks/staging, and update the
     same PR or CL snapshot.
 5.  **Land, promote, and clean up:** For tracked code tasks, `LandingGate`
-    (`plugins/flywheel/src/landing_gate.rs`) fails closed on `status:done` until
+    (`packages/flywheel/src/landing_gate.rs`) fails closed on `status:done`
+    until
     `pending_cl` has a verified `submitted_cl` (and `dev_verified` when
     `require_dev_gate` and `promotion.dev_url` are set), while allowing
     `hold_pending`, exempt resolutions, and non-code tasks. Promoting a landed
@@ -315,16 +320,17 @@ Both paths follow the same five-step graduation lifecycle:
 5.  **Ephemeral vs. shared staging server:** With multiple concurrent
     contributors, should pre-review staging default strictly to isolated
     ephemeral loopback servers (`127.0.0.1:0`, as in
-    [`flywheel.md`](flywheel.md) §6 and `imp flywheel ui-fast`) or to a shared
+    [`flywheel.md`](flywheel.md) §6 and `impromptu-flywheel ui-fast`) or to a
+    shared
     lease-guarded staging server with ephemeral fallback (as in
-    `plugins/flywheel/skills/flywheel/SKILL.md`), and how should those two docs
+    `packages/flywheel/skills/flywheel/SKILL.md`), and how should those two docs
     be aligned?
 6.  **Unifying `[flywheel.landing]` and `[flywheel.publish]` (and change IDs):**
     Should task-driven landing and overlay-first publishing converge on one
     adapter contract or stay separate? Should `LandingGate`'s `pending_cl` /
     `submitted_cl` fields continue to hold PR numbers/commit SHAs or migrate to
     VCS-neutral change-ID names, and should OSS PR publishing live in an
-    external CLI hook (e.g., `gh`) or alongside `plugins/github/` (currently
+    external CLI hook (e.g., `gh`) or alongside `packages/github/` (currently
     GitHub Issues only)?
 7.  **Plain-VCS escape hatch & protected-root proposals:** Should `flywheel` be
     the recommended fast path while still accepting plain Git PRs or manual CLs
@@ -341,7 +347,7 @@ Both paths follow the same five-step graduation lifecycle:
 -   Shipping runtime code, new CLI subcommands, config keys, fixture generators,
     or a top-level `CONTRIBUTING.md` in this draft.
 -   Modifying `core/` or `imp/`, or placing vendor-specific VCS, CI, auth, or
-    code-review logic inside OSS `specs/` or `plugins/flywheel/`.
+    code-review logic inside OSS `specs/` or `packages/flywheel/`.
 -   Duplicating the tier isolation/rollback matrix
     ([`self-hosting-tiers.md`](self-hosting-tiers.md)), the `PatchBundle` or
     `[flywheel.publish]` schema ([`flywheel-publish.md`](flywheel-publish.md)),

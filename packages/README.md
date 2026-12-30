@@ -10,15 +10,16 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 
 ## 1. How to Extend Impromptu
 
--   **Core kernel (`core/src/`)**: LLM-free substrate owning the 6 event
-    primitives (`Context`, `Event`, `Func`, `Source`, `emit`, `Plugin`),
+-   **Core kernel (`core/src/`)**: Event microkernel and substrate owning the 6
+    event primitives (`Context`, `Event`, `Func`, `Source`, `emit`, `Plugin`),
     `EventQueue`, `core::config` (TOML/JSON5/JSONC section & asset helpers),
     `core::redact` (secret redaction), `core::watch` (`ConfigWatch`),
     `core::child` (`core/src/child.rs`: PGID tracking, `PR_SET_PDEATHSIG` +
     signal shutdown), `core::emit` (`EmitRouter`, `SchemeRouter`), `core::rpc`,
-    and `core::plugin` (manifest, discovery, supervision, `RuntimeBridge`).
-    `Model` and turn-typed `ExecPlugins` live in `packages/turn/`; zero LLM,
-    tool-policy, domain-plugin, or UI types live in `core/`.
+    `core::plugin` (manifest, discovery, supervision, `RuntimeBridge`), and
+    pure zero-I/O slot ABI contracts (`core::{agent,pkg,protocol,state,tool}`).
+    The turn loop lives in `packages/turn/`; zero SQL/storage-engine,
+    domain-plugin, or UI implementations live in `core/`.
 -   **Two-tier plugin architecture (`core/` + `packages/`)**: Impromptu has
     strictly two top-level code tiers (`core/` + `packages/`, with zero separate
     top-level contract or bundle directories; `specs/agent-runtimes.md`). Every
@@ -49,12 +50,13 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     optional `[contracts]`, `[config_schema]`, and `[setup]`
     (`specs/plugin-setup.md`), plus an optional `cmd` process (`tools`,
     `events` / `callbacks`, `emit`) in `plugin.toml`. `core::plugin` owns
-    manifest/wire (`imp plugin schema`), discovery, and supervision,
-    `packages/turn/` owns turn-typed `ExecPlugins`, `packages/services/` owns
+    manifest/wire (`imp pkg schema`), discovery, and supervision,
+    `imp/src/runtime/exec_plugins.rs` and `packages/turn/` wire turn execution,
+    `packages/services/` owns
     `PluginHost`, `StorePluginBridge`, `AgentServices`, & `[setup]` readiness,
     `packages/models/` owns `models` & `quota` tables, `packages/swarm/` owns
     `Spawn` + Store-scoped coordination plugins, `imp/` owns
-    `imp/recipes/store_swarm.toml`, and `ui/` wires `PluginHost` to
+    `imp/recipes/store_swarm.toml`, and `imp/` + `ui/` wire plugin discovery to
     `Settings -> Plugins` + `/api/plugins*` + `/widgets/plugins/*`.
 
 ## 2. In-Process `register(&mut Context)` Guide
@@ -83,14 +85,14 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 
 -   **Discovery**: `[plugins].paths` / `[plugins].roots` and `[plugins.*]`
     `allow` / `tables_allow` ACLs (`core/src/plugin/`).
--   **CI Compat**: `imp plugin compat` checks manifests and `MethodSpec`s
+-   **CI Compat**: `imp pkg compat` checks manifests and `MethodSpec`s
     against `core::rpc` v1 and emits dry-run patches / issue payloads.
 -   **Modalities**: `blocking` (awaited `Result`), `async` (background +
     `emit`), and `observe` (fire-and-forget bounded `try_send`).
 -   **Invocation**: Persistent NDJSON child (default) or one-shot `cmd`.
 -   **Service contracts (`[contracts]`)**: Multi-provider `core::rpc` v1 seams
     such as `diff_provider = 1` and `agent_runtime = 1` (typed Rust `::wire`
-    modules + Draft 2020-12 JSON Schema export via `imp plugin schema`;
+    modules + Draft 2020-12 JSON Schema export via `imp pkg schema`;
     `specs/agent-runtimes.md`).
 -   **Setup, secrets & readiness (`[setup]`)**: Declarative
     `[[setup.requires_binaries]]` (with `DoorClass::OneWay` install/uninstall
@@ -101,8 +103,8 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     exact-literal `core::redact` scrubbing, zero plaintext in `config.toml` /
     `Store` / logs / `argv`). Evaluates to 6-state `PluginSetupState`, drives
     the Workbench Setup Banner and auto-clearing `INBOX_KIND_SETUP_REQUIRED`
-    `Inbox` card, and integrates with `imp plugin {setup,status}`, `imp secret`
-    (TTY prompt or `--stdin`, never `--value`), `imp doctor`, and
+    `Inbox` card, and integrates with `imp pkg setup`, `imp secret`
+    (TTY prompt or `--stdin`, never `--value`), `imp status --check`, and
     `skills/create-package/SKILL.md` (`specs/plugin-setup.md`).
 
 ## 4. Current Plugin Catalog (`packages/*`)
@@ -217,14 +219,14 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     tables (`JSONB` + GIN containment, atomic single-transaction CAS, keyset
     pagination, advisory-locked idempotent migrations, and live
     `LISTEN`/`NOTIFY` push with poll catch-up). Activated via `[store] backend
-    = "postgres"`, `postgres://` / `postgresql://` URLs, or `imp store
+    = "postgres"`, `postgres://` / `postgresql://` URLs, or `imp state
     --backend postgres --database-url <url>`.
 -   **`services`** (`packages/services/`): Shared headless runtime bootstrap
     (`AgentServices`, `StartupDiagnostic`), `PluginHost`, `plugin_config`,
     `ToolPolicy` (`packages/services/src/policy/mod.rs`), `get_input`
     (`packages/services/src/input.rs`), `Rbac`, `settings_patch`, `auto_update`,
     and the Store-backed OOP plugin bridge (`StorePluginBridge`,
-    `PluginRecord`) shared by `imp/` and `ui/`.
+    `PluginRecord`) used by `imp/` (and dev-only by `ui/` tests).
 -   **`skills`** (`packages/skills/`): Non-native `impromptu-skills`
     (`plugin.toml`) + `Skills` discovery (`SKILL.md` / `[skills].paths`),
     `BundledSkills`, `SkillsSyncState`, `allowed_tools`, and `Store` sync
@@ -237,8 +239,9 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 -   **`store`** (`packages/store/`): Unified tag-native coordination graph &
     `core::Plugin` (`default = []` zero-`rusqlite`/zero-`clap` client +
     `MemoryBackend`; opt-in `sqlite` feature enabling SQLite WAL
-    `SqliteBackend`, `impromptu-store`, and `store_cli`), symmetric `Human` /
-    `Agent` `Actor` nodes (`src/actors.rs`), first-class `Node.tags` +
+    `SqliteBackend`, `impromptu-store`, and `store_cli`), canonical
+    human/agent principal helpers (`src/backend.rs`; `Actor` nodes live in
+    `packages/swarm/src/actors.rs`), first-class `Node.tags` +
     `AddTags`/`RemoveTags` + structural node/tag merge (`src/tags.rs`),
     `store.commit.before` / `store.commit.after` hook pipeline + `StateFn`
     adapter + `StoreMeta.after_cursor` (`src/hooks.rs`), `ProtectedWrites` +
@@ -290,7 +293,8 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     icon-only eyes-top/hands-bottom chrome, context-targeted Omnibox with
     per-target
     drafts and FIFO outbox, secret-masked Feedback with lazy canvas annotator,
-    unified sparse Settings, strict 3-shortcut default keymap, and domain-free
+    unified sparse Settings (including Pairing Mode QR and 7 independent Model
+    Provider sections), plugin-owned `[[ui.shortcuts]]` keymap, and domain-free
     peer-plugin view/slot contributions (zero sibling plugin dependencies).
 -   **`workspace`** (`packages/workspace/`): Standalone, non-prescriptive
     `plugin.toml` (`impromptu-workspace`) and `Workspace` plugin exposing
@@ -298,5 +302,23 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `WorkspaceBackend` trait (`GitWorktree` and `TempDir`), refusing dirty or
     unmerged deletion unless `force: true`.
 
-Keep Sections 1-4 synced with `core/src/` and `packages/<name>/`, and keep this
+## 5. First-Party v2 Packages (`package.toml`)
+
+Alongside the 34 `plugin.toml` crates in Section 4, `packages/` houses four
+six-slot v2 `package.toml` packages (`specs/packages.md`):
+
+-   **`cos`** (`packages/cos/`, `impromptu_cos`): Opt-in Chief of Staff
+    protocol (cross-package event triggers, durable loops, commitments, and
+    staged drafts; `specs/cos.md`).
+-   **`insights`** (`packages/insights/`, `impromptu_insights`): Proactive
+    friction diagnosis, `Lightbulb` idea generation, dream-observation
+    distillation, and `SKILL.md` read-telemetry pruning audits.
+-   **`media`** (`packages/media/`, `impromptu_media`): Opt-in public-only
+    external media acquisition, two-stage distillation, outbound leak firewall,
+    and human-triaged proposal filing.
+-   **`imp`** (`packages/imp/`, non-Cargo manifest package): Optional
+    agent-callable Impromptu inspection, isolated preview sandbox, and
+    Owner-gated update/package tools.
+
+Keep Sections 1-5 synced with `core/src/` and `packages/<name>/`, and keep this
 file strictly `<= 80` columns and open-source pure.

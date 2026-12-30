@@ -2,25 +2,33 @@
 title: Unified Tasks Plugin, Provenance, Navigation & Self-Organizing DAG
 status: review
 summary: Unified recursive tasks plugin, provenance, nav tab, badge, and DAG.
-updated: 2026-12-23
+updated: 2026-12-30
 ---
 
-# Unified Tasks (`plugins/tasks`)
+# Unified Tasks (`packages/tasks`)
+
+> **Architecture note (2026-12-30):** Following the Option B cutover
+> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
+> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> `imp/src/store_server.rs`); all LOC caps/ratchets (including
+> `ui_domain_api_loc`) are removed. Citations below to
+> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 Living specification for elevating outcomes to a first-class citizen in
-Impromptu: extracting a standalone `plugins/tasks` plugin (`pub struct Tasks`)
+Impromptu: extracting a standalone `packages/tasks` plugin (`pub struct Tasks`)
 that merges split `goal` and `task` nodes into one recursive `task` model over
-`plugins/store`'s domain-agnostic typed nodes and edges
+`packages/store`'s domain-agnostic typed nodes and edges
 ([`store.md`](store.md)), linking messages and tasks through bidirectional
 `derived_from` provenance, preserving the unified `waiting:<target>` node-tag
-contract (solely owned by `plugins/swarm`) while projecting human-only triage
+contract (solely owned by `packages/swarm`) while projecting human-only triage
 into four typed `Needs You` buckets (`decision`, `review`, `triage`, `stalled`),
 placing `Tasks` immediately to the right of `Chat` with a calm configurable
 badge, organizing `Tasks` navigation into two non-overlapping tabs
 (`Pipeline | Explore`, with `Pipeline` as default) paired with a list-detail
 right drawer and keyboard navigation (`1`/`2`, `j`/`k`, `Enter`, `/`, `Escape`)
 while keeping `Project Health` (suites, triaging, and autofixing) in
-`plugins/flywheel`'s standalone `Flywheel` view, and growing a hybrid,
+`packages/flywheel`'s standalone `Flywheel` view, and growing a hybrid,
 reversible self-organizing DAG.
 
 All changes keep `0 LOC` in `core/` and `imp/` and obey
@@ -37,12 +45,12 @@ TOML vs. bounded `AGENT.md`/`SKILL.md` prompts).
     replaces both `goal` and `task`. A multi-week initiative and a one-line fix
     are both `task` nodes, oriented around the outcome to make true rather than
     a rigid `Epic -> Project -> Task -> Subtask` taxonomy.
-2.  **Standalone plugin, zero kernel or assembly bloat:** `plugins/tasks` sits
+2.  **Standalone plugin, zero kernel or assembly bloat:** `packages/tasks` sits
     on `impromptu_core` and `impromptu_store` (plus `impromptu_turn` solely for
     tool and `DoorClass` registration), registering its typed node and edge
     schemas on `impromptu_store`'s generic `GraphSchemaRegistry`. It has zero
     dependency on `swarm`, `flywheel`, `pulse`, `workbench`, or `ui`, adds zero
-    `Store` ORM tables, keeps `plugins/store` 100% domain-free, and requires
+    `Store` ORM tables, keeps `packages/store` 100% domain-free, and requires
     `0 LOC` in `core/` and `imp/` (`"tasks"` is already registered in
     `imp/src/builtins.rs`).
 3.  **Typed `Needs You` buckets & calm badge (strict noise rule):** Coarse
@@ -53,16 +61,17 @@ TOML vs. bounded `AGENT.md`/`SKILL.md` prompts).
     the badge unless they cross a configured stall/failure threshold. When
     empty, `Needs You` collapses cleanly to `0px` at the top of `Pipeline`, and
     `[plugins.tasks.badge]` hides at `0`.
-4.  **Unified `waiting:<target>` tags, solely owned by `plugins/swarm`:**
+4.  **Unified `waiting:<target>` tags, solely owned by `packages/swarm`:**
     Durable principal-wait state ("who has the ball right now") lives strictly
     as canonical `waiting:<target>` tags on *any* `Store` node, orthogonal to
-    `TaskStatus`, `attention_reason`, and `depends_on` edges. `plugins/swarm` is
+    `TaskStatus`, `attention_reason`, and `depends_on` edges. `packages/swarm`
+    is
     the sole owner, reader, writer, formatter, parser, and commit-time validator
     of `waiting:*` via typed `WaitTarget` (`Human | Agent | Role | External`),
     exposing `set_waiting_on` alongside `set_working_on` and pairing tag flips
     with `wait.opened` / `wait.resolved` events. Sibling plugins (`services`,
     `tasks`, `flywheel`, `pulse`, `feedback`, `knowledge`), plus
-    `plugins/store`, `core/`, `imp/`, and `ui/` tag-string paths, contain zero
+    `packages/store`, `core/`, `imp/`, and `ui/` tag-string paths, contain zero
     `"waiting:"` strings and decouple via events, typed `WaitTarget`
     projections, and optional hooks — zero per-agent mailbox, zero new plugin
     crate, and zero separate `needs_decision` task status.
@@ -75,21 +84,23 @@ TOML vs. bounded `AGENT.md`/`SKILL.md` prompts).
 6.  **Nav slot right of `Chat` & standalone `Flywheel` boundary:** `Tasks` sits
     immediately to the right of `Chat` on both the mobile bottom bar and the
     desktop start rail, while `Flywheel` (`/?view=flywheel`) stays an
-    independent, plugin-owned page declared by `plugins/flywheel` (aligning with
+    independent, plugin-owned page declared by `packages/flywheel` (aligning
+    with
     [`workbench.md`](workbench.md) §7 `[[ui.pages]]`). Primary navigation reads
     `Chat · Tasks · Flywheel · Agents · Quota · Settings` (preceded by the fixed
-    `Back` slot) when `plugins/flywheel` is loaded, and omits `Flywheel` cleanly
-    (`Chat · Tasks · Agents · Quota · Settings`) when `plugins/flywheel` is
+    `Back` slot) when `packages/flywheel` is loaded, and omits `Flywheel`
+    cleanly
+    (`Chat · Tasks · Agents · Quota · Settings`) when `packages/flywheel` is
     absent or disabled. `Project Health` (suites, triaging, and autofixing)
     stays owned by standalone `Flywheel`, while task execution `Pipeline`
     (stages, 1:1 lanes and controls, pipeline items, and trends and dwell) lives
-    as a first-class tab in `Tasks` owned by `plugins/tasks`.
+    as a first-class tab in `Tasks` owned by `packages/tasks`.
 7.  **Two non-overlapping tabs (`Pipeline | Explore`) + drawer:**
-    `Tasks` (`plugins/tasks`) owns `Pipeline` (default: *What needs me right
+    `Tasks` (`packages/tasks`) owns `Pipeline` (default: *What needs me right
     now, and how are tasks flowing through stages and lanes?*,
     `/?view=tasks` or `/?view=tasks&tab=pipeline`, `tasks.pipeline`,
     `/tasks pipeline`, and `>` omnibox entry, lazy-loaded via
-    `plugins/tasks/ui/tasks_pipeline.ts` with zero `plugins/flywheel/ui`
+    `packages/tasks/ui/tasks_pipeline.ts` with zero `packages/flywheel/ui`
     imports) — pinning the four typed `Needs You` buckets (collapsing to `0px`
     when empty) above five interlocking RTL-aware stage chevrons (`Queued`,
     `In Flight`, `Approved`, `Promoting`, `Landed`) with problem-only
@@ -100,13 +111,13 @@ TOML vs. bounded `AGENT.md`/`SKILL.md` prompts).
     preserving `tab=pipeline`, `window`, and `stage`), and a
     collapsed-by-default `6h|24h|4d|7d` `Trends & Dwell` `<imp-section>`
     (auto-expanded on `section=trends`) — and `Explore` (*How does all the work
-    relate?*, lazy-loaded via `plugins/tasks/ui/tasks_explore.ts`) — providing
+    relate?*, lazy-loaded via `packages/tasks/ui/tasks_explore.ts`) — providing
     the live `Map | Flow | Asks` lenses, `Now | 24h | 7d | All` horizon,
     `Task Compass`, and page-scoped `/` search. `Pipeline` fetches
     `GET /api/tasks/pipeline` (viewer/store-scoped private weak `ETag`/`304`,
     `Vary: Cookie`, partitioned frame-0 `peekPage` SWR) and dispatches
     direct-human/owner-gated lane actions via
-    `POST /api/tasks/pipeline/control`. When `plugins/flywheel` is disabled,
+    `POST /api/tasks/pipeline/control`. When `packages/flywheel` is disabled,
     `Pipeline` stays error-free with live task stages/items/dwell, swarm
     `Breaker`/`Workers` lanes, and calm unconfigured `Submit`/`Promote` states
     (never fake `0`s). Clicking any task opens the list-detail right drawer
@@ -127,15 +138,15 @@ Read-only audit of the repository at the time of authoring:
 
 | Area | Verified Baseline | Concrete Gap |
 |---|---|---|
-| `plugins/swarm/` (workflow & tasks) | `src/workflow.rs`: `task_create`, `task_update`, `task_review`, `TaskStatus` (`todo`, `in_progress`, `in_review`, `approved`, `blocked`, `done`), `TASK_SEQ_NODE_ID` (`swarm:task_seq`), `MAX_ACTIVE_FORM_CHARS` (160), `MAX_TASK_STEPS` (20), `MAX_TASK_STEP_CHARS` (200), `is_quiet_progress_only`, `FORCE_OVERRIDE_ROLES`. `src/goal_sync.rs`: `GoalSync`, `goal_upsert`, `goal_steps`, `goal_timeline`, legacy `GoalStatus` (`active`, `waiting_on_human`, `shipped`, `archived`), `GoalDirective`, `EDGE_KIND_STEP_OF` (`step_of`), `auto_goal_id` (`goal-auto-<seg>` / `goal-autoh-<32-hex>`), `body.origin_task_id`, `MAX_GOAL_TITLE_CHARS` (160), `MAX_GOAL_SUMMARY_CHARS` (1024). | Work graph is fused into the multi-agent runtime. `GoalSync` auto-creates 1:1 `goal-auto-*` wrappers for standalone tasks and never transitions them to `shipped` when `step_of` tasks finish, leaving orphaned active wrappers. Legacy `waiting_on_human` is goal-only and conflates wait state with status; tasks and other nodes lack a unified `waiting:<target>` tag. |
-| `plugins/swarm/` (DAG, review, dispatch) | `src/edges.rs`: `EDGE_KIND_DEPENDS_ON` (`depends_on`), `EDGE_KIND_BLOCKS` (`blocks`), `EDGE_KIND_SUBTASK_OF` (`subtask_of`), `EDGE_KIND_CHILD_OF` (`child_of`), `EDGE_KIND_STEP_OF` (`step_of`), `EDGE_KIND_DERIVED_FROM` (`derived_from`), `EDGE_KIND_RELATES_TO` (`relates_to`), `EDGE_KIND_SUPERSEDED_BY` (`superseded_by`), `EDGE_KIND_ASSIGNED_TO` (`assigned_to`), `EDGE_KIND_WORKING_ON` (`working_on`), `EDGE_KIND_REVIEW_BY` (`review_by`), `EDGE_KIND_APPROVES` (`approves`), `EDGE_KIND_REQUESTS_CHANGES` (`requests_changes`), `dependency_pair`, `detect_dependency_cycle`, `node_readiness`, `BlockingDepState::{Missing, Unresolved}`, `NON_POST_NODE_TAGS`. `src/task_dag.rs`: `TaskDag`, `EVENT_TASK_UNBLOCKED`, `NodeWatch`. `src/review_gate.rs`: `ReviewGate`, `ReviewMode`, `EVENT_TASK_APPROVED`, `EVENT_REVIEW_CHANGES_REQUESTED`. `src/task_dispatch.rs`: `TaskDispatcher`, `TaskDispatchConfig` (`max_consecutive_failures`, `max_canary_failures`, `max_global_canary_failures`, `timeout_secs`), `dispatch_attempts`, `TAG_PARKED`, `TAG_CIRCUIT_OPEN`, `TAG_MANUAL`, `RESOLUTION_ALREADY_SHIPPED`, `extract_task_file_scopes`. `src/actor_bridge/watchdog.rs`: `stall_checkpoint_secs` (900), `stall_escalate_secs` (1800). `src/dedup.rs`: `node_merge`, `node_tag_jaccard`, `TAG_SUPERSEDED`. | Legacy `TaskDag` and `GoalSync` shims coexist during cutover with `plugins/tasks`'s fail-closed `task_dag`. `resolve_node_watch_enabled` and `FORCE_OVERRIDE_ROLES` still hardcode role names. Retry-cap, stall-escalation, and review-round projections are not yet surfaced as structured `attention_reason` and `In Review` fields on `/api/tasks*`. |
-| `plugins/swarm/` (chat & wakes) | `Cargo.toml`: sits on `impromptu_core`, `impromptu_turn`, and optional `impromptu_store` (plus optional `impromptu_knowledge`; zero runtime dependency on `services`, `tasks`, `pulse`, or `feedback`). `plugin.toml`: declares `owns_tags = ["waiting:"]` and `lifecycle_emits = ["wait.opened", "wait.resolved"]`. `src/waiting.rs`: `WaitTarget`, `WaitTargetKind` (`Human \| Agent \| Role \| External`), `WaitTargetView` (`{ kind, id, wait_target, since_ms? }`), `WAIT_REASON_{CLOSED,CLEARED,REPLACED,REPLIED,REVIEW_REQUESTED,REVIEWED,CHANGES_REQUESTED}`, `set_waiting_on` (with optional `reason`), `validate_waiting_before_commit{,_async}`, `reconcile_waiting_after_commit`, `collect_waiting_for_pulse`. `src/conversation.rs`: `MESSAGE_TAG`, `BRANCH_TAG`, `EDGE_KIND_FORKED_FROM`, `EXCLUDED_CHAT_POST_TAGS`, `is_chat_message_node`, `walk_to_thread_root` (`MAX_THREAD_ROOT_HOPS = 32`). `src/actors.rs` & `src/actor_bridge/store_wiring.rs`: `set_working_on`. `src/tools.rs`: `store_reply` (with `waiting_on`), `set_waiting_on`, and optional non-tool `pulse.collect.waiting`. `src/wake_router.rs`: `WakeRouter` (`wait.opened` / `wait.resolved` wakes + `reconcile_waiting_after_commit`). `ui/`: `feed.ts`, `thread.ts`, `message_status.ts`, `agents_pet.ts`, `index.ts` (`swarm.omnibox.store` on `?`). | `append_audit_post_ops` tags `[task] ...` audit posts with `MESSAGE_TAG` and emits `message` events; `is_chat_message_node` accepts every `MESSAGE_TAG` node unconditionally, and `wake_router.rs` filters `[task] ` / `[goal] ` by string prefix. Backend `waiting:<target>` sole ownership and `EDGE_KIND_DERIVED_FROM` are landed; `Global` still needs typed `Needs You` classification on top of `WaitTarget` so autonomous agent handoffs never leak into human attention. |
-| `plugins/services/` (inbox & input) | `src/inbox.rs`: `INBOX_NODE_KIND` (`inbox`), `input_request`, `tool_access_request`, `review_request`, `digest`, `elevation_request`, `create_inbox_node_and_emit`, `resolve_review_inbox_node`, `acknowledge_digest_inbox_node`, `review.responded`, `task.reviewed`, `digest.acknowledged` (zero `"waiting:"` strings and zero `swarm` dependency). `src/input.rs` & `src/input_bridge.rs`: `get_input`, `store_get_input_handler`, `input.requested` / `input.responded`. `src/tool_access.rs` & `src/tool_access_aod.rs`: `tool_access.requested` / `tool_access.resolved`. `src/elevations.rs`: `elevation.{requested,approved,dropped,expired,consumed}` (carrying `inbox_node_id`, plus owner `handles` on pending `elevation.requested`). | Direct `waiting:*` helpers are removed from `src/inbox.rs`; `plugins/swarm` observes `services` lifecycle commit events and terminal inbox transitions to attach and clear durable `waiting:human:<id>` tags while standalone `services` works unchanged without `swarm`. |
-| `plugins/store/` | `src/orm.rs` & `src/store.rs` ([`store.md`](store.md)): domain-agnostic `NodeKind` & `EdgeKind` (`GRAPH_KIND_PATTERN`, `MAX_GRAPH_KIND_LEN = 64`), `TypedNode`, `VersionedNode<T>`, `TypedEdge`, `TypedEdgeRecord<E>`, `NodeSchema`, `EdgeSchema`, `ActorHandleKind::{Human, Agent, Role}`, O(1) `GraphSchemaRegistry` & `GraphSchemaProvider` (enforced inside `ProtectedWrites` at `store.commit.before` priority `-100`), `Store::{put_typed, put_typed_cas, get_typed, query_typed, link_typed, unlink_typed, edges_typed, edge_put_typed}`, and idempotent `backfill_typed_edges` (`EdgeBackfillRule`, `EdgeBackfillReport`). `src/backend.rs`: `Node`, `Edge`, `NodeQuery`, `Handle`, `normalize_tag` (`MAX_TAG_LEN = 128`), `Precondition::{NodeVersion, EdgeExists, TableVersion}`, `CommitOp` (incl. RFC 7396 `PatchNode`), `StoreEvent`, `StoreRead`. `src/tags.rs`: `query_tags`, `node_tag_entries`. `src/hooks.rs`: `EVENT_STORE_COMMIT_{BEFORE,AFTER,APPLY}`, `StoreAfterCommit`, `commit_gate`, `DEFAULT_MAX_COMMIT_DEPTH = 16`. `src/pubsub.rs`: `isolate_edge_kind`. `src/watcher.rs`: `TagPredicate`. | Already enforces typed node/edge schemas and indexes `waiting:<target>` tags with zero domain policy (stays 100% domain-free and untouched). `StoreRead::Nodes` clamps `limit` to `1..=500` with no cursor, whereas `StoreRead::NodeTagEntries` supports `(before_ts, before_id)` cursor pagination clamped to `1..=5000`. `plugins/tasks` should register its `TypedNode`/`TypedEdge` schemas via `GraphSchemaProvider` and consume typed edges in `Explore` and the detail drawer. |
-| `plugins/tasks/` | `src/{types,config,badge,dag,engine,migrate,organize,pulse,tools}.rs` & `plugin.toml` (registered in `imp/src/builtins.rs`): `Tasks`, `EDGE_KIND_{SUBTASK_OF,DEPENDS_ON,DERIVED_FROM,RELATES_TO,SUPERSEDED_BY,ASSIGNED_TO,REVIEW_BY}`, `MAX_TASK_DEPTH = 8`, `TaskRollup`, `TaskBadgeSummary`, `TaskListReq`, `task_link`, `task_organize`, `task_readiness`, `task_migrate`, `pulse.collect.tasks`, `isolated_edge_kinds = ["derived_from"]`, `DEFAULT_STALE_AFTER_MS = 3_600_000`. `ui/`: `index.ts` (eager badge), `tasks_board.ts` (`createFilterBoxDisclosure`, topbar `search` + `+` actions), `tasks_detail.ts`, `tasks_model.ts`, `tasks.css`. | Ships legacy two-tab `attention \| global` board (`default_tab = "auto"`), retains pre-cutover `TaskStatus::NeedsDecision` / `task_decide`, lacks typed `AttentionReason` (`decision \| review \| triage \| stalled`) and `[plugins.tasks.sla]`, expands `approved` as flat rows, lacks `Explore` workstream cards/mini-DAG/facets, and lacks `1`/`2`, `j`/`k`, `Enter`, `/`, `Escape` keyboard navigation. |
-| `plugins/workbench/` & `plugins/models/` | `plugins/workbench/src/lib.rs`: `WorkbenchView`, `WorkbenchConfig`. `ui/bottombar.{ts,css}`: `RAIL_BREAKPOINT_PX = 600`, `formatNavBadgeCount`, `selectNavSlots`, always-mounted `back`. `ui/topbar.{ts,css}`: `ChromeSlotContribution`, `ChromeIndicator`, `VIEW_TITLES`, `TopbarViewTabs`, `TopbarViewAction`. `ui/shell.ts`: `WorkbenchViewId`, `WorkbenchParams` (`view`, `channel`, `thread`, `task`, `tab`, `scope`, `executor`, `source`, `window`, `focus`, `agent`, `human`, `pool`, `model`, `section`, `status`, `q`, `filter`, `modified`), `bindPageSearchViewActions`, `hasDetailRoute`, `goBack`. `ui/omnibox.ts`: `WorkbenchOmniboxTarget`, `createWorkbenchPageSearch` (`PAGE_SEARCH_OMNIBOX_ID = "imp-wb-page-search"`, `collectPageSearchItems`, `revealPageSearchTarget` over `<imp-omnibox mode="search">`). `ui/layouts/default.layout.json`: `tasks` `imp-split` (`pane-tasks` + `pane-task-detail` when `param.task != ""`, `ratios: [0.58, 0.42]`, `minSizesPx: [340, 320]`, `belowPx: 1120` `drawer-trail`, `belowPx: 768` `nav-stack`, `edgePeek: true`) and standalone `flywheel` pane (`maxKeepAlive: 6`). | `tasks` (`order = 30`) and standalone `flywheel` (`order = 35`) both remain distinct plugin-owned pages (transitioning to declarative `[[ui.pages]]` per [`workbench.md`](workbench.md) §7 so omitting a plugin omits its slot, pane, and routes completely). Page-scoped `<imp-omnibox mode="search">` is wired to topbar `icon: 'search'` actions; `tasks.board` still needs a view-owned `PageSearchSource` (`registerPageSearch`) indexing collapsed workstreams/batches and a `/` shortcut in `Tasks`. |
-| `plugins/flywheel/` | `src/merge_train.rs`: `MergeTrainCoordinator`, `ActivePrepState` (`batch_id`, `base_rev`, `phase`, `candidate_task_ids`, `pid`, `started_at_ms`), `ActivePromoteBatch`, `EVENT_BATCH_{ASSEMBLED,PEELED,VERIFIED,SUBMITTED,PROMOTED}` (target `batch:<id>`; `flywheel.batch.peeled` carries `batch_id`, `task_id`, `conflict_files`, `error`). `src/promote_train.rs`: `PromoteTrain`, `MergeTrainState` (`flywheel.merge_train.state`), `PromoteTrainState` (`flywheel.promote_train.state`: `last_promoted_rev`, `last_promoted_binary_rev`, `consecutive_canary_failures`, `blocked_culprit_cl`, `blocked_batch_tip`, `last_batch_tier`, `last_error`), `BatchTier` (`docs_only \| ui_only \| binary`), `PromoteTier` (`docs_only \| ui_assets_only \| full_binary`), `EVENT_TASK_PROMOTED` (`task.promoted`), `build_submit_rebound_patch`. `src/config.rs`: `LandingConfig`, `PromotionConfig` (`canary_timeout_secs`, `max_canary_failures`), `ShiftLeftConfig`. `src/shift_left.rs`: `ShiftLeftSubscriber` (`SHIFT_LEFT_SOURCE_NAME = "shift_left"`, `EVENT_REVIEW_SHIFT_LEFT`). `src/pipeline.rs` & `src/triage.rs`: `FlywheelPipeline`, `FlywheelTriage` (`accept \| reject \| defer`). `src/health.rs`: Project Health suites/ratchets. `src/diff_stat.rs`: `DiffStatReport`. `src/{landing_gate,cleanup,channel}.rs`. `ui/`: `index.ts`, `flywheel_render.ts` (`bottom-nav` `id = "flywheel"`, `order = 35`). | Owns and retains standalone `/?view=flywheel` for self-hosting `Pipeline` (operational flow, merge/promote trains, canary/LKG health, lead-time/throughput telemetry) and `Project Health`, omitting cleanly when `plugins/flywheel` is not loaded ([`workbench.md`](workbench.md) §7). For decoupled `Tasks` cooperation, still needs optional `tasks.attention` (`Needs You -> Triage`) registration and cumulative `peel_count` increments in `build_submit_rebound_patch` (alongside `last_submit_error`, `submit_consecutive_failures`, and `conflict_files`) for `stalled` detection. `LandingGate` must skip container rollups only when the node has live `subtask_of` children and no own pending change. |
-| Optional `pulse` seam & `plugins/feedback/` | The unmounted `plugins/pulse` crate is currently absent from the workspace; optional zero-dependency cooperation uses the `pulse.collect.<source>` (`{ items, cursor }`), `pulse.collected`, and `pulse.signal` (`silent` / `digest` / `urgent`) wire contract (`pulse.collect.tasks` in `plugins/tasks`, `pulse.collect.waiting` in `plugins/swarm`). `plugins/feedback/`: `feedback_promote` creates `P0` tasks with `promotes`/`addresses` edges and `source:human_feedback` (zero `"waiting:"` strings). | `GoalSync` sends its own `cron.tick` nudges; `feedback_promote` targets legacy `task` nodes and `promoted_task_id`. |
+| `packages/swarm/` (workflow & tasks) | `src/workflow.rs`: `task_create`, `task_update`, `task_review`, `TaskStatus` (`todo`, `in_progress`, `in_review`, `approved`, `blocked`, `done`), `TASK_SEQ_NODE_ID` (`swarm:task_seq`), `MAX_ACTIVE_FORM_CHARS` (160), `MAX_TASK_STEPS` (20), `MAX_TASK_STEP_CHARS` (200), `is_quiet_progress_only`, `FORCE_OVERRIDE_ROLES`. `src/goal_sync.rs`: `GoalSync`, `goal_upsert`, `goal_steps`, `goal_timeline`, legacy `GoalStatus` (`active`, `waiting_on_human`, `shipped`, `archived`), `GoalDirective`, `EDGE_KIND_STEP_OF` (`step_of`), `auto_goal_id` (`goal-auto-<seg>` / `goal-autoh-<32-hex>`), `body.origin_task_id`, `MAX_GOAL_TITLE_CHARS` (160), `MAX_GOAL_SUMMARY_CHARS` (1024). | Work graph is fused into the multi-agent runtime. `GoalSync` auto-creates 1:1 `goal-auto-*` wrappers for standalone tasks and never transitions them to `shipped` when `step_of` tasks finish, leaving orphaned active wrappers. Legacy `waiting_on_human` is goal-only and conflates wait state with status; tasks and other nodes lack a unified `waiting:<target>` tag. |
+| `packages/swarm/` (DAG, review, dispatch) | `src/edges.rs`: `EDGE_KIND_DEPENDS_ON` (`depends_on`), `EDGE_KIND_BLOCKS` (`blocks`), `EDGE_KIND_SUBTASK_OF` (`subtask_of`), `EDGE_KIND_CHILD_OF` (`child_of`), `EDGE_KIND_STEP_OF` (`step_of`), `EDGE_KIND_DERIVED_FROM` (`derived_from`), `EDGE_KIND_RELATES_TO` (`relates_to`), `EDGE_KIND_SUPERSEDED_BY` (`superseded_by`), `EDGE_KIND_ASSIGNED_TO` (`assigned_to`), `EDGE_KIND_WORKING_ON` (`working_on`), `EDGE_KIND_REVIEW_BY` (`review_by`), `EDGE_KIND_APPROVES` (`approves`), `EDGE_KIND_REQUESTS_CHANGES` (`requests_changes`), `dependency_pair`, `detect_dependency_cycle`, `node_readiness`, `BlockingDepState::{Missing, Unresolved}`, `NON_POST_NODE_TAGS`. `src/task_dag.rs`: `TaskDag`, `EVENT_TASK_UNBLOCKED`, `NodeWatch`. `src/review_gate.rs`: `ReviewGate`, `ReviewMode`, `EVENT_TASK_APPROVED`, `EVENT_REVIEW_CHANGES_REQUESTED`. `src/task_dispatch.rs`: `TaskDispatcher`, `TaskDispatchConfig` (`max_consecutive_failures`, `max_canary_failures`, `max_global_canary_failures`, `timeout_secs`), `dispatch_attempts`, `TAG_PARKED`, `TAG_CIRCUIT_OPEN`, `TAG_MANUAL`, `RESOLUTION_ALREADY_SHIPPED`, `extract_task_file_scopes`. `src/actor_bridge/watchdog.rs`: `stall_checkpoint_secs` (900), `stall_escalate_secs` (1800). `src/dedup.rs`: `node_merge`, `node_tag_jaccard`, `TAG_SUPERSEDED`. | Legacy `TaskDag` and `GoalSync` shims coexist during cutover with `packages/tasks`'s fail-closed `task_dag`. `resolve_node_watch_enabled` and `FORCE_OVERRIDE_ROLES` still hardcode role names. Retry-cap, stall-escalation, and review-round projections are not yet surfaced as structured `attention_reason` and `In Review` fields on `/api/tasks*`. |
+| `packages/swarm/` (chat & wakes) | `Cargo.toml`: sits on `impromptu_core`, `impromptu_turn`, and optional `impromptu_store` (plus optional `impromptu_knowledge`; zero runtime dependency on `services`, `tasks`, `pulse`, or `feedback`). `plugin.toml`: declares `owns_tags = ["waiting:"]` and `lifecycle_emits = ["wait.opened", "wait.resolved"]`. `src/waiting.rs`: `WaitTarget`, `WaitTargetKind` (`Human \| Agent \| Role \| External`), `WaitTargetView` (`{ kind, id, wait_target, since_ms? }`), `WAIT_REASON_{CLOSED,CLEARED,REPLACED,REPLIED,REVIEW_REQUESTED,REVIEWED,CHANGES_REQUESTED}`, `set_waiting_on` (with optional `reason`), `validate_waiting_before_commit{,_async}`, `reconcile_waiting_after_commit`, `collect_waiting_for_pulse`. `src/conversation.rs`: `MESSAGE_TAG`, `BRANCH_TAG`, `EDGE_KIND_FORKED_FROM`, `EXCLUDED_CHAT_POST_TAGS`, `is_chat_message_node`, `walk_to_thread_root` (`MAX_THREAD_ROOT_HOPS = 32`). `src/actors.rs` & `src/actor_bridge/store_wiring.rs`: `set_working_on`. `src/tools.rs`: `store_reply` (with `waiting_on`), `set_waiting_on`, and optional non-tool `pulse.collect.waiting`. `src/wake_router.rs`: `WakeRouter` (`wait.opened` / `wait.resolved` wakes + `reconcile_waiting_after_commit`). `ui/`: `feed.ts`, `thread.ts`, `message_status.ts`, `agents_pet.ts`, `index.ts` (`swarm.omnibox.store` on `?`). | `append_audit_post_ops` tags `[task] ...` audit posts with `MESSAGE_TAG` and emits `message` events; `is_chat_message_node` accepts every `MESSAGE_TAG` node unconditionally, and `wake_router.rs` filters `[task] ` / `[goal] ` by string prefix. Backend `waiting:<target>` sole ownership and `EDGE_KIND_DERIVED_FROM` are landed; `Global` still needs typed `Needs You` classification on top of `WaitTarget` so autonomous agent handoffs never leak into human attention. |
+| `packages/services/` (inbox & input) | `src/inbox.rs`: `INBOX_NODE_KIND` (`inbox`), `input_request`, `tool_access_request`, `review_request`, `digest`, `elevation_request`, `create_inbox_node_and_emit`, `resolve_review_inbox_node`, `acknowledge_digest_inbox_node`, `review.responded`, `task.reviewed`, `digest.acknowledged` (zero `"waiting:"` strings and zero `swarm` dependency). `src/input.rs` & `src/input_bridge.rs`: `get_input`, `store_get_input_handler`, `input.requested` / `input.responded`. `src/tool_access.rs` & `src/tool_access_aod.rs`: `tool_access.requested` / `tool_access.resolved`. `src/elevations.rs`: `elevation.{requested,approved,dropped,expired,consumed}` (carrying `inbox_node_id`, plus owner `handles` on pending `elevation.requested`). | Direct `waiting:*` helpers are removed from `src/inbox.rs`; `packages/swarm` observes `services` lifecycle commit events and terminal inbox transitions to attach and clear durable `waiting:human:<id>` tags while standalone `services` works unchanged without `swarm`. |
+| `packages/store/` | `src/orm.rs` & `src/store.rs` ([`store.md`](store.md)): domain-agnostic `NodeKind` & `EdgeKind` (`GRAPH_KIND_PATTERN`, `MAX_GRAPH_KIND_LEN = 64`), `TypedNode`, `VersionedNode<T>`, `TypedEdge`, `TypedEdgeRecord<E>`, `NodeSchema`, `EdgeSchema`, `ActorHandleKind::{Human, Agent, Role}`, O(1) `GraphSchemaRegistry` & `GraphSchemaProvider` (enforced inside `ProtectedWrites` at `store.commit.before` priority `-100`), `Store::{put_typed, put_typed_cas, get_typed, query_typed, link_typed, unlink_typed, edges_typed, edge_put_typed}`, and idempotent `backfill_typed_edges` (`EdgeBackfillRule`, `EdgeBackfillReport`). `src/backend.rs`: `Node`, `Edge`, `NodeQuery`, `Handle`, `normalize_tag` (`MAX_TAG_LEN = 128`), `Precondition::{NodeVersion, EdgeExists, TableVersion}`, `CommitOp` (incl. RFC 7396 `PatchNode`), `StoreEvent`, `StoreRead`. `src/tags.rs`: `query_tags`, `node_tag_entries`. `src/hooks.rs`: `EVENT_STORE_COMMIT_{BEFORE,AFTER,APPLY}`, `StoreAfterCommit`, `commit_gate`, `DEFAULT_MAX_COMMIT_DEPTH = 16`. `src/pubsub.rs`: `isolate_edge_kind`. `src/watcher.rs`: `TagPredicate`. | Already enforces typed node/edge schemas and indexes `waiting:<target>` tags with zero domain policy (stays 100% domain-free and untouched). `StoreRead::Nodes` clamps `limit` to `1..=500` with no cursor, whereas `StoreRead::NodeTagEntries` supports `(before_ts, before_id)` cursor pagination clamped to `1..=5000`. `packages/tasks` should register its `TypedNode`/`TypedEdge` schemas via `GraphSchemaProvider` and consume typed edges in `Explore` and the detail drawer. |
+| `packages/tasks/` | `src/{types,config,badge,dag,engine,migrate,organize,pulse,tools}.rs` & `plugin.toml` (registered in `imp/src/builtins.rs`): `Tasks`, `EDGE_KIND_{SUBTASK_OF,DEPENDS_ON,DERIVED_FROM,RELATES_TO,SUPERSEDED_BY,ASSIGNED_TO,REVIEW_BY}`, `MAX_TASK_DEPTH = 8`, `TaskRollup`, `TaskBadgeSummary`, `TaskListReq`, `task_link`, `task_organize`, `task_readiness`, `task_migrate`, `pulse.collect.tasks`, `isolated_edge_kinds = ["derived_from"]`, `DEFAULT_STALE_AFTER_MS = 3_600_000`. `ui/`: `index.ts` (eager badge), `tasks_board.ts` (`createFilterBoxDisclosure`, topbar `search` + `+` actions), `tasks_detail.ts`, `tasks_model.ts`, `tasks.css`. | Ships legacy two-tab `attention \| global` board (`default_tab = "auto"`), retains pre-cutover `TaskStatus::NeedsDecision` / `task_decide`, lacks typed `AttentionReason` (`decision \| review \| triage \| stalled`) and `[plugins.tasks.sla]`, expands `approved` as flat rows, lacks `Explore` workstream cards/mini-DAG/facets, and lacks `1`/`2`, `j`/`k`, `Enter`, `/`, `Escape` keyboard navigation. |
+| `packages/workbench/` & `packages/models/` | `packages/workbench/src/lib.rs`: `WorkbenchView`, `WorkbenchConfig`. `ui/bottombar.{ts,css}`: `RAIL_BREAKPOINT_PX = 600`, `formatNavBadgeCount`, `selectNavSlots`, always-mounted `back`. `ui/topbar.{ts,css}`: `ChromeSlotContribution`, `ChromeIndicator`, `VIEW_TITLES`, `TopbarViewTabs`, `TopbarViewAction`. `ui/shell.ts`: `WorkbenchViewId`, `WorkbenchParams` (`view`, `channel`, `thread`, `task`, `tab`, `scope`, `executor`, `source`, `window`, `focus`, `agent`, `human`, `pool`, `model`, `section`, `status`, `q`, `filter`, `modified`), `bindPageSearchViewActions`, `hasDetailRoute`, `goBack`. `ui/omnibox.ts`: `WorkbenchOmniboxTarget`, `createWorkbenchPageSearch` (`PAGE_SEARCH_OMNIBOX_ID = "imp-wb-page-search"`, `collectPageSearchItems`, `revealPageSearchTarget` over `<imp-omnibox mode="search">`). `ui/layouts/default.layout.json`: `tasks` `imp-split` (`pane-tasks` + `pane-task-detail` when `param.task != ""`, `ratios: [0.58, 0.42]`, `minSizesPx: [340, 320]`, `belowPx: 1120` `drawer-trail`, `belowPx: 768` `nav-stack`, `edgePeek: true`) and standalone `flywheel` pane (`maxKeepAlive: 6`). | `tasks` (`order = 30`) and standalone `flywheel` (`order = 35`) both remain distinct plugin-owned pages (transitioning to declarative `[[ui.pages]]` per [`workbench.md`](workbench.md) §7 so omitting a plugin omits its slot, pane, and routes completely). Page-scoped `<imp-omnibox mode="search">` is wired to topbar `icon: 'search'` actions; `tasks.board` still needs a view-owned `PageSearchSource` (`registerPageSearch`) indexing collapsed workstreams/batches and a `/` shortcut in `Tasks`. |
+| `packages/flywheel/` | `src/merge_train.rs`: `MergeTrainCoordinator`, `ActivePrepState` (`batch_id`, `base_rev`, `phase`, `candidate_task_ids`, `pid`, `started_at_ms`), `ActivePromoteBatch`, `EVENT_BATCH_{ASSEMBLED,PEELED,VERIFIED,SUBMITTED,PROMOTED}` (target `batch:<id>`; `flywheel.batch.peeled` carries `batch_id`, `task_id`, `conflict_files`, `error`). `src/promote_train.rs`: `PromoteTrain`, `MergeTrainState` (`flywheel.merge_train.state`), `PromoteTrainState` (`flywheel.promote_train.state`: `last_promoted_rev`, `last_promoted_binary_rev`, `consecutive_canary_failures`, `blocked_culprit_cl`, `blocked_batch_tip`, `last_batch_tier`, `last_error`), `BatchTier` (`docs_only \| ui_only \| binary`), `PromoteTier` (`docs_only \| ui_assets_only \| full_binary`), `EVENT_TASK_PROMOTED` (`task.promoted`), `build_submit_rebound_patch`. `src/config.rs`: `LandingConfig`, `PromotionConfig` (`canary_timeout_secs`, `max_canary_failures`), `ShiftLeftConfig`. `src/shift_left.rs`: `ShiftLeftSubscriber` (`SHIFT_LEFT_SOURCE_NAME = "shift_left"`, `EVENT_REVIEW_SHIFT_LEFT`). `src/pipeline.rs` & `src/triage.rs`: `FlywheelPipeline`, `FlywheelTriage` (`accept \| reject \| defer`). `src/health.rs`: Project Health suites/ratchets. `src/diff_stat.rs`: `DiffStatReport`. `src/{landing_gate,cleanup,channel}.rs`. `ui/`: `index.ts`, `flywheel_render.ts` (`bottom-nav` `id = "flywheel"`, `order = 35`). | Owns and retains standalone `/?view=flywheel` for self-hosting `Pipeline` (operational flow, merge/promote trains, canary/LKG health, lead-time/throughput telemetry) and `Project Health`, omitting cleanly when `packages/flywheel` is not loaded ([`workbench.md`](workbench.md) §7). For decoupled `Tasks` cooperation, still needs optional `tasks.attention` (`Needs You -> Triage`) registration and cumulative `peel_count` increments in `build_submit_rebound_patch` (alongside `last_submit_error`, `submit_consecutive_failures`, and `conflict_files`) for `stalled` detection. `LandingGate` must skip container rollups only when the node has live `subtask_of` children and no own pending change. |
+| Optional `pulse` seam & `packages/feedback/` | The unmounted `packages/pulse` crate is currently absent from the workspace; optional zero-dependency cooperation uses the `pulse.collect.<source>` (`{ items, cursor }`), `pulse.collected`, and `pulse.signal` (`silent` / `digest` / `urgent`) wire contract (`pulse.collect.tasks` in `packages/tasks`, `pulse.collect.waiting` in `packages/swarm`). `packages/feedback/`: `feedback_promote` creates `P0` tasks with `promotes`/`addresses` edges and `source:human_feedback` (zero `"waiting:"` strings). | `GoalSync` sends its own `cron.tick` nudges; `feedback_promote` targets legacy `task` nodes and `promoted_task_id`. |
 | `ui/` & `imp/` | `ui/Cargo.toml` (depends on `impromptu_swarm` and `impromptu_tasks`). `ui/src/api_tasks.rs` (`/api/tasks*`), `api_feed.rs`, `api_inbox.rs`, `api_threads.rs`, `api_flywheel_hot.rs` (`GET /api/flywheel/dashboard`), `api_flywheel_health_hot.rs` (`/api/flywheel/health*`), `flywheel_rpc.rs` (`/api/flywheel/triage*`), `flywheel_index.rs` & `flywheel_snapshot.rs` (`PipelineStage`, `STALE_SNAPSHOT_AFTER_MS = 300_000`, incremental `EventsSince` indexer). `ui/components/drawer.ts`: `<imp-drawer>` (`side = "start" \| "end"`, `pin = "none" \| "docked"`, `modal`, `size`, `width`, `dismissible`, `DrawerCloseReason`, 0-reparent slot, focus restore, edge-swipe). `ui/components/omnibox{,_helpers}.ts`: `<imp-omnibox>` (`OmniboxMode = "dock" \| "modal" \| "search"`, `PageSearchSource`, `PageSearchItem`, `registerPageSearch`, `findPageSearch`). `ui/components/{split,filter_box,select,plot,badge,icon}.ts`. `ui/core/{key,dispatch,widgets,state}.ts` (`KeyEngine`, `WidgetRegistry.list(slot)`, `StateStorage`). `imp/src/builtins.rs`: `OSS_BUILTIN_PLUGIN_NAMES` (includes `"tasks"`). | `/api/tasks` and `/api/tasks/summary` still lack typed `attention_reason` (`decision \| review \| triage \| stalled`), `done_30m_count`/`done_24h_count`, optional decoupled `merge_train` batch summary, and full typed-edge & review-round projections. `/api/flywheel/dashboard` and `/api/flywheel/health*` continue serving standalone `/?view=flywheel` (`Pipeline` and `Project Health`) rather than a `Tasks` endpoint. |
 | Agent types & `cos` | `specs/agent-types.md` (open-ended `AgentTypeId`, `[agents.<id>]` stack layers, dual-Store `cos` topology) and `agents/cos/AGENT.md` (optional `pulse`, `store`, `swarm`, `knowledge`, `cron`). | Solo users and `cos` need tasks without loading `swarm` or `flywheel`, without role-name hardcoding, and without coding dispatchers claiming personal or planning tasks. |
 
@@ -188,8 +199,8 @@ strictly *where the work is*:
 | `in_review` | Outcome submitted for review (optional; skipped when `required_approvals == 0`). | No | N/A |
 | `approved` | Review quorum met; awaiting landing/promotion or close. | No | N/A |
 | `blocked` | Cannot proceed due to unresolved `depends_on`, external hold, owner hold, `parked`, or `circuit-open`. | No | Only when `blocked_kind == "dependency"` and no `parked`/`circuit-open` tag (never clears `waiting:*`) |
-| `done` | Outcome achieved (or closed with an exempt `resolution`); `plugins/swarm` strips leftover `waiting:*` tags. | Yes | N/A |
-| `archived` | Retired, cancelled, ungrouped wrapper, or superseded (`body.resolution` explains why); `plugins/swarm` strips leftover `waiting:*` tags. | Yes | N/A |
+| `done` | Outcome achieved (or closed with an exempt `resolution`); `packages/swarm` strips leftover `waiting:*` tags. | Yes | N/A |
+| `archived` | Retired, cancelled, ungrouped wrapper, or superseded (`body.resolution` explains why); `packages/swarm` strips leftover `waiting:*` tags. | Yes | N/A |
 
 <!-- mdformat on -->
 
@@ -226,22 +237,24 @@ node schema is added.
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-`plugins/store` stays 100% domain-free: it holds zero `waiting:` policy and
+`packages/store` stays 100% domain-free: it holds zero `waiting:` policy and
 simply normalizes (`normalize_tag`, `1..=128` bytes, lowercase `[a-z0-9:._/-]`,
 no leading/trailing `:`, no `:::` or `://`), stores, and indexes tags for
 existing `node_query`, `tags_query(prefix="waiting:")`, `TagPredicate`, and
-`StoreRead::NodeTagEntries` lookups executed by `plugins/swarm`.
+`StoreRead::NodeTagEntries` lookups executed by `packages/swarm`.
 
--   **Sole ownership in `plugins/swarm` (zero sibling `"waiting:"` strings):**
-    Because `plugins/swarm` coordinates principals and carries zero runtime
+-   **Sole ownership in `packages/swarm` (zero sibling `"waiting:"` strings):**
+    Because `packages/swarm` coordinates principals and carries zero runtime
     dependency on `services`, `tasks`, `pulse`, or `feedback`, it is the
     **sole** owner, reader, writer, formatter, parser, and validator of
     `waiting:*` tags via its single typed `WaitTarget`
-    (`Human | Agent | Role | External`), declared in `plugins/swarm/plugin.toml`
+    (`Human | Agent | Role | External`), declared in
+    `packages/swarm/plugin.toml`
     via `owns_tags = ["waiting:"]` and
     `lifecycle_emits = ["wait.opened", "wait.resolved"]`. Sibling plugins
-    (`plugins/services`, `plugins/tasks`, any optional `pulse` plugin,
-    `plugins/feedback`, `plugins/knowledge`), plus `plugins/store`, `core/`, and
+    (`packages/services`, `packages/tasks`, any optional `pulse` plugin,
+    `packages/feedback`, `packages/knowledge`), plus `packages/store`, `core/`,
+    and
     `imp/`, contain zero `"waiting:"` tag construction or parsing and decouple
     purely via events and optional hooks (no unchecked cross-plugin string
     conventions, no new crate, and no DAG cycles). `ui/src` already depends
@@ -249,7 +262,8 @@ existing `node_query`, `tags_query(prefix="waiting:")`, `TagPredicate`, and
     project structured `waiting_on` (`WaitTargetView`:
     `{ kind, id, wait_target, since_ms? }`) API fields on `/api/feed`,
     `/api/inbox`, `/api/threads/*`, and `/api/tasks*` instead of hand-parsing
-    raw tags; `plugins/swarm/ui` owns Chat/Threads, and `plugins/tasks/ui` reads
+    raw tags; `packages/swarm/ui` owns Chat/Threads, and `packages/tasks/ui`
+    reads
     those typed API fields rather than parsing raw `waiting:*` tags.
 -   **Durable open-interval projection (no per-agent mailbox):** An event is a
     point in time; a `waiting:<target>` tag is the materialized open interval
@@ -263,15 +277,16 @@ existing `node_query`, `tags_query(prefix="waiting:")`, `TagPredicate`, and
     any principal's queue is simply a `WaitTarget` filter. Routine status
     changes (such as moving to `done`) emit plain `task.*` events and never open
     a wait.
--   **`set_waiting_on` & commit-time validation (`plugins/swarm`):** Rather than
-    relying on raw `node_tag`, `plugins/swarm` exposes `set_waiting_on`
+-   **`set_waiting_on` & commit-time validation (`packages/swarm`):** Rather
+    than
+    relying on raw `node_tag`, `packages/swarm` exposes `set_waiting_on`
     alongside `set_working_on` (supporting `add`, `remove`, `set`, and `clear`
     on any existing `Store` node, with optional `reason`, `expected_version`
     CAS, and `store` alias). It parses targets strictly through `WaitTarget`
     (rejecting empty, malformed, or spoofed values so typos never miss filters)
     and mutates **only** `waiting:*` tags — never granting blanket edits to
     non-`waiting:*` or reserved `wl:*` tags on other principals' nodes. In
-    addition, a `plugins/swarm` `store.commit.before` validator rejects any
+    addition, a `packages/swarm` `store.commit.before` validator rejects any
     malformed `waiting:*` tag (e.g. `waiting:`, `waiting:human:`, unknown kind,
     or invalid segments) from any caller — including RPC, UI, and out-of-process
     writes across node puts, tag ops, and merges — while preserving valid
@@ -284,30 +299,31 @@ existing `node_query`, `tags_query(prefix="waiting:")`, `TagPredicate`, and
     an active target is an idempotent no-op (no duplicate `wait.opened`), and
     clearing one target leaves sibling `waiting:*` tags intact.
 -   **Convenience `waiting_on` delegation:** `store_reply` (and pre-extraction
-    `task_create`, `task_update`, and `goal_upsert`) in `plugins/swarm` accept
+    `task_create`, `task_update`, and `goal_upsert`) in `packages/swarm` accept
     optional `waiting_on` delegating directly to the same `WaitTarget` /
     `set_waiting_on` helper (zero duplicate logic). Post-extraction
-    `task_update` in `plugins/tasks` accepts optional `waiting_on` strictly as a
+    `task_update` in `packages/tasks` accepts optional `waiting_on` strictly as
+    a
     convenience that invokes `swarm`'s registered `set_waiting_on` tool/hook
     (keeping zero compile-time dependency on `swarm` and zero `"waiting:"`
-    strings or duplicate parser in `plugins/tasks`); if `swarm` is absent,
+    strings or duplicate parser in `packages/tasks`); if `swarm` is absent,
     passing `waiting_on` fails with an explicit unavailable error rather than
     silently dropping it or writing raw tags. Agents may also call
     `set_waiting_on(node_id=...)` directly on any node. Unlike blocking mid-turn
     `get_input`, setting `waiting_on` lets an agent ask once, yield at zero
     tokens and worker slots, and resume on `wait.resolved`.
--   **Automatic cleanup & event-driven runtime wiring (in `plugins/swarm`):**
-    -   *Terminal close:* `plugins/swarm` observes terminal status transitions
+-   **Automatic cleanup & event-driven runtime wiring (in `packages/swarm`):**
+    -   *Terminal close:* `packages/swarm` observes terminal status transitions
         (`done`, `archived`, `closed`, `cancelled`) on task, legacy goal,
         feedback, or request nodes, strips all leftover `waiting:*` tags, and
         emits `wait.resolved` (`reason: "closed"`) only for targets that were
         actually open. Sibling plugins never strip `waiting:*` tags themselves.
-    -   *Review handoffs (`plugins/swarm`):* Entering `in_review` sets
+    -   *Review handoffs (`packages/swarm`):* Entering `in_review` sets
         `waiting:agent:<reviewer>` (or `waiting:role:reviewer` when no specific
         reviewer is assigned); submitting `task_review` clears that reviewer's
         wait and sets `waiting:agent:<owner>` on `changes`.
-    -   *Approvals & `get_input` (`plugins/services` -> `plugins/swarm`):*
-        `plugins/services` keeps zero dependency on `swarm` and zero
+    -   *Approvals & `get_input` (`packages/services` -> `packages/swarm`):*
+        `packages/services` keeps zero dependency on `swarm` and zero
         `"waiting:"` strings. It emits its own lifecycle commit events —
         `input.requested` / `input.responded`, `tool_access.requested` /
         `tool_access.resolved`, `elevation.requested` / `elevation.approved` /
@@ -315,12 +331,12 @@ existing `node_query`, `tags_query(prefix="waiting:")`, `TagPredicate`, and
         (carrying `inbox_node_id`, plus owner `handles` on pending
         `elevation.requested`), `review.requested` / `review.responded`,
         `digest.created` / `digest.acknowledged`, and `task.reviewed` (clearing
-        only `waiting:human:*` on `task` nodes) — and `plugins/swarm` observes
+        only `waiting:human:*` on `task` nodes) — and `packages/swarm` observes
         them (plus terminal request transitions) via `store.commit.after` to
         idempotently attach `waiting:human:<id>` on open and clear it on
         respond, approve, deny, drop, expire, consume, or cancel (surviving
         restarts, staying active even when `wake_router` is disabled, and
-        retiring redundant `plugins/services/src/inbox.rs` wait-tag helpers
+        retiring redundant `packages/services/src/inbox.rs` wait-tag helpers
         rather than duplicating them). Standalone `services` works unchanged
         without `swarm`.
 
@@ -346,18 +362,18 @@ existing `node_query`, `tags_query(prefix="waiting:")`, `TagPredicate`, and
     `submitted_change` (aliasing legacy `submitted_cl`), `promotion_receipt`,
     `last_submit_error`, `submit_consecutive_failures`, `peel_count`, and
     `conflict_files`.
--   **Managed tags:** `plugins/tasks` strips/owns `task`, `task:container`,
+-   **Managed tags:** `packages/tasks` strips/owns `task`, `task:container`,
     `status:*`, `priority:*`, `channel:*`, `auto_grouped`, and `superseded` (and
     `Store` owns `wl:*`). `waiting:*` is owned and enforced solely by
-    `plugins/swarm` via `set_waiting_on` and its `store.commit.before` guard;
+    `packages/swarm` via `set_waiting_on` and its `store.commit.before` guard;
     `task_update` mutates only its own topic/managed tags (preserving peer-owned
     tags via incremental `AddTags`/`RemoveTags` and `swarm`'s commit guard,
-    without hardcoding `"waiting:"` in `plugins/tasks`) so waits cannot be
+    without hardcoding `"waiting:"` in `packages/tasks`) so waits cannot be
     dropped silently or bypass `WaitTarget` validation and `wait.opened` /
     `wait.resolved` emission.
 -   **Cross-cutting facet tags:** Area/plugin (`area:<slug>` and plugin/topic
     tags such as `ui`, `swarm`, `store`, `flywheel`, `tasks`, `mobile`, `specs`,
-    augmented at read time from leading `plugins/<slug>/` or `<slug>/`
+    augmented at read time from leading `packages/<slug>/` or `<slug>/`
     `file_scopes`), channel (`channel:<c>`), origin
     (`origin:{human,agent,pulse,cron,feedback,external}`), execution hints
     (`manual`, `parked`, `circuit-open`, `triage`, `exec:<target>`), and
@@ -386,7 +402,7 @@ existing `node_query`, `tags_query(prefix="waiting:")`, `TagPredicate`, and
 agents, roles, and external systems; they are too coarse to render directly as
 the human's top-of-page queue. At read time, `/api/tasks*` (composing
 `impromptu_tasks` with `impromptu_swarm::WaitTarget` — zero raw `"waiting:"`
-parsing outside `plugins/swarm`) projects each human-actionable item into one
+parsing outside `packages/swarm`) projects each human-actionable item into one
 typed `attention_reason` (`"decision" | "review" | "triage" | "stalled"`, else
 `null`) and structured `attention` object
 (`{ reason, ask, unblocks_count, since_ms, stall_kind?, inline_actions }`). When
@@ -399,9 +415,9 @@ multiple predicates match one item, deterministic precedence is
 
 | `attention_reason` | Bucket Label | Qualifying Signals (non-deleted, non-terminal, non-`superseded`, not snoozed past `now_ms`) | Row Context & Blast Radius | Inline Quick Actions |
 |---|---|---|---|---|
-| `decision` | `Decision` | Task (leaf or container) or provenance-linked question message carrying viewer `WaitTarget` (`waiting:human:<id>`) that does not match `review` or `triage` (including `blocked_kind == "owner"` scope/trade-off holds, or `blocked_kind == "owner"` when `swarm` is absent); plus `plugins/services` `input_request` (`get_input`), `tool_access_request`, and `elevation_request` nodes carrying viewer `waiting:human:<id>`. | 1-line ask (wait reason / question / `blocked_reason`), **blast radius** (`unblocks N tasks` from exact transitive non-terminal dependents when `N > 0`), `TaskStatus` badge, workstream/parent chip, and wait age. | `Decide` (inline 1-line reply or option/approve/deny clearing viewer `waiting:human:<id>` via `PATCH /api/tasks/{id}` / `POST /api/inbox/{id}/respond`; `one-way` approvals keep `<imp-confirm-gate>`) and `Defer`. |
-| `review` | `Review` | Task carrying viewer `WaitTarget` (`waiting:human:<id>`) with explicit human sign-off intent — `status == "in_review"`, a typed `review_by -> human:<id>` edge, or `wait.opened` reason `"review_requested"` (covering code/PR `pending_change`, spec, and UX deliverables, while an `in_progress` task with an early draft `pending_change` asking a scope question stays in `decision`); plus `plugins/services` `review_request` nodes carrying viewer `waiting:human:<id>`. | 1-line review ask, deliverable chip (spec path, UX surface, or change/PR ref + compact diffstat), blast radius (`unblocks N tasks` when `N > 0`), round, and wait age. | `Approve` (records human sign-off via `task_review` / `POST /api/inbox/{id}/respond` and clears viewer `waiting:human:<id>`), `Decide` (request changes with 1-line note), and `Defer`. |
-| `triage` | `Triage` | Pending `task_proposal` nodes (`group \| depends_on \| merge`); untrusted/external or feedback intake `todo` tasks tagged `triage` (carrying viewer `waiting:human:<id>` when `swarm` is active); plus optional decoupled `tasks.attention` peer intake items (when `plugins/flywheel` is enabled and in scope: pending external issues, PRs, health findings, and `shift_left` recurring-defect proposals from `GET /api/flywheel/triage?status=pending`). | 1-line intake summary, source & trust badge (`issue`, `pr`, `shift-left`, `proposal`, author/trust), target area/scope, priority, and age. | `Accept`, `Reject` (or `Dismiss` for proposals), and `Defer` (routing to `POST /api/tasks/proposals/{id}/resolve`, `PATCH /api/tasks/{id}`, or peer `POST /api/flywheel/triage/{binding_id}`). |
+| `decision` | `Decision` | Task (leaf or container) or provenance-linked question message carrying viewer `WaitTarget` (`waiting:human:<id>`) that does not match `review` or `triage` (including `blocked_kind == "owner"` scope/trade-off holds, or `blocked_kind == "owner"` when `swarm` is absent); plus `packages/services` `input_request` (`get_input`), `tool_access_request`, and `elevation_request` nodes carrying viewer `waiting:human:<id>`. | 1-line ask (wait reason / question / `blocked_reason`), **blast radius** (`unblocks N tasks` from exact transitive non-terminal dependents when `N > 0`), `TaskStatus` badge, workstream/parent chip, and wait age. | `Decide` (inline 1-line reply or option/approve/deny clearing viewer `waiting:human:<id>` via `PATCH /api/tasks/{id}` / `POST /api/inbox/{id}/respond`; `one-way` approvals keep `<imp-confirm-gate>`) and `Defer`. |
+| `review` | `Review` | Task carrying viewer `WaitTarget` (`waiting:human:<id>`) with explicit human sign-off intent — `status == "in_review"`, a typed `review_by -> human:<id>` edge, or `wait.opened` reason `"review_requested"` (covering code/PR `pending_change`, spec, and UX deliverables, while an `in_progress` task with an early draft `pending_change` asking a scope question stays in `decision`); plus `packages/services` `review_request` nodes carrying viewer `waiting:human:<id>`. | 1-line review ask, deliverable chip (spec path, UX surface, or change/PR ref + compact diffstat), blast radius (`unblocks N tasks` when `N > 0`), round, and wait age. | `Approve` (records human sign-off via `task_review` / `POST /api/inbox/{id}/respond` and clears viewer `waiting:human:<id>`), `Decide` (request changes with 1-line note), and `Defer`. |
+| `triage` | `Triage` | Pending `task_proposal` nodes (`group \| depends_on \| merge`); untrusted/external or feedback intake `todo` tasks tagged `triage` (carrying viewer `waiting:human:<id>` when `swarm` is active); plus optional decoupled `tasks.attention` peer intake items (when `packages/flywheel` is enabled and in scope: pending external issues, PRs, health findings, and `shift_left` recurring-defect proposals from `GET /api/flywheel/triage?status=pending`). | 1-line intake summary, source & trust badge (`issue`, `pr`, `shift-left`, `proposal`, author/trust), target area/scope, priority, and age. | `Accept`, `Reject` (or `Dismiss` for proposals), and `Defer` (routing to `POST /api/tasks/proposals/{id}/resolve`, `PATCH /api/tasks/{id}`, or peer `POST /api/flywheel/triage/{binding_id}`). |
 | `stalled` | `Stalled / Failed` | Non-`parked` task hitting any failure/SLA ceiling without an open `decision`/`review`/`triage` ask and **not** actively handled by automation (`auto_handling == null`): (a) `retry_capped` (`circuit-open`, `blocked_kind == "external"`, `dispatch_attempts >= max_attempts` / `max_consecutive_failures`, or `submit_consecutive_failures >= max_consecutive_failures`), (b) `conflict_peeled` (`peel_count >= [plugins.tasks.sla].peel_threshold`, default `2`), or (c) `idle_past_sla` (`in_progress`, `in_review`, or `approved` — including autonomous agent/role/merge-train waits — with `now_ms - last_progress_ms >= stage_sla_ms`, where `last_progress_ms = max(updated_at_ms, active_form_at_ms, stage_entered_ms)` and no healthy `waiting:external:*` wait is active). | Plain-English diagnosis via `attention.stall` (headline + attempt/SLA threshold, summarized failure cause or conflicting paths while keeping raw `last_*_error` stripped from lists, host-supplied worker/reviewer liveness when `swarm` is enabled, step progress, and 1-line decision guidance), blast radius (`unblocks N tasks` when `N > 0`), `TaskStatus`, and stall age. | Direct contextual 1-tap `Retry` / `Resume` / `Unblock` / `Details` / `Park` / `Defer <dur>` (`Retry` omitted on already-submitted changes and idle `in_review`/`approved` tasks; `Resume` returns a `blocked` task to `in_progress`; when `swarm` is enabled, `Unblock` posts an idempotent, 5-minute-cooldown structured `[unblock]` nudge to `role:lead` via `POST /api/tasks/{id}/nudge` on the task's canonical `activity_thread_id` — never a human-authored origin thread — without resetting `last_progress_ms`, also shown on blocked rows and the task detail drawer). |
 
 <!-- mdformat on -->
@@ -443,20 +459,20 @@ multiple predicates match one item, deterministic precedence is
 
 ### 3.4 Typed Graph Schema, Orthogonal Edges & Atomic Cycle Prevention
 
-`plugins/tasks` (`src/schema.rs`, `TasksSchemaProvider`) defines concrete
+`packages/tasks` (`src/schema.rs`, `TasksSchemaProvider`) defines concrete
 `TypedNode` schemas (`TaskGraphNode` -> `task`, `ReviewGraphNode` -> `review`,
 `TaskProposalGraphNode` -> `task_proposal`, plus internal state nodes
 `task_seq`, `task_dag_epoch`, and `defect_rollup`) and thirteen `TypedEdge`
 schemas (`about`, `depends_on`, `blocks`, `subtask_of`, `derived_from`,
 `relates_to`, `superseded_by`, `assigned_to`, `review_by`, `working_on`,
 `claims`, `approves`, `requests_changes`) implementing `GraphSchemaProvider`
-over `plugins/store`'s domain-agnostic typed graph registry (`NodeKind`,
+over `packages/store`'s domain-agnostic typed graph registry (`NodeKind`,
 `EdgeKind`, `NodeSchema`, `EdgeSchema`, `ActorHandleKind`, and O(1)
-`GraphSchemaRegistry` in `plugins/store/src/orm.rs`; [`store.md`](store.md)
+`GraphSchemaRegistry` in `packages/store/src/orm.rs`; [`store.md`](store.md)
 §§1–4). Registration enforces non-empty canonical edge kinds (never untyped `""`
 or retired `reply_to`), allowed endpoint kinds, and single `status:*` tags
 inside `ProtectedWrites` (priority `-100`, zero extra `store.commit.before`
-hooks) while keeping `plugins/store` 100% domain-free (and preserving opaque
+hooks) while keeping `packages/store` 100% domain-free (and preserving opaque
 sibling body keys via non-denying `additionalProperties`). Containment
 (altitude), dependency (time/frontier), assignment/review (`ActorHandleKind`),
 and `waiting:<target>` tags (who has the ball; no `waiting_on` edge) stay
@@ -517,19 +533,19 @@ existing plus staged batch edges, it vetoes:
     via `set_waiting_on` / `waiting_on` remains allowed without changing
     `status`).
 6.  **No prose-only task blockers (`depends_on` DAG invariant):**
-    `validate_reason_task_deps` (`plugins/tasks/src/types.rs`) rejects any
+    `validate_reason_task_deps` (`packages/tasks/src/types.rs`) rejects any
     `parked_reason` or `blocked_reason` on `task_create` / `task_update` that
     cites a `task-*` ID without a corresponding typed `depends_on` DAG edge.
     Task-to-task prerequisites live exclusively in `depends_on` edges so
     `TaskDag` computes readiness and emits `task.unblocked` deterministically;
     `parked_reason` and `blocked_reason` are reserved for non-task `human:<id>`
     and `external:<label>` waits (audited continuously in background by
-    `plugins/flywheel`'s `builtin:coordination_axioms` health sweep and paired
+    `packages/flywheel`'s `builtin:coordination_axioms` health sweep and paired
     with `verifiers/doctor.sh` static edge-write and hook-cap ratchets).
 
 **CAS atomicity across single-node and distributed stores:** Single-node
 backends serialize `store.commit.before` under `commit_gate`
-(`plugins/store/src/hooks.rs`). Because distributed backends skip `commit_gate`
+(`packages/store/src/hooks.rs`). Because distributed backends skip `commit_gate`
 and only record `Precondition::EdgeExists` for exact `(src, dst)` queries, every
 `subtask_of` or `depends_on` mutation also carries `Precondition::NodeVersion`
 on the touched endpoints and atomically increments a shared `tasks:dag_epoch`
@@ -542,7 +558,7 @@ and bounded caller CAS retry).
 **Automatic DAG unlock & recovery reconciliation:** Projected prerequisite
 entries report `state` (`done | submitted | unresolved | missing`) plus boolean
 `resolved` (honoring `requires:promoted`). When `TaskDispatcher` is enabled,
-`plugins/swarm/src/dag_reconcile.rs` (`[swarm.task_dispatch.dag_reconcile]`,
+`packages/swarm/src/dag_reconcile.rs` (`[swarm.task_dispatch.dag_reconcile]`,
 default `interval_secs = 300`, `wake_cooldown_secs = 3600`,
 `min_free_disk_mib = 256`, `min_free_mem_mib = 256`) runs an idempotent,
 zero-token sweep immediately on boot (after persisted-child and role-slot
@@ -588,12 +604,12 @@ it stores both `direct_counts` and recursive `leaf_counts` (keyed by
 copied from descendants onto an ancestor's `tags` (so direct `WaitTarget`
 queries never double-count a parent and child). A container's own waits live on
 its own `waiting:*` tags; if a container rolls up to `done` or `archived`,
-`plugins/swarm` observes the terminal transition and strips any leftover
+`packages/swarm` observes the terminal transition and strips any leftover
 `waiting:*` tags with `wait.resolved` (`reason: "closed"`), so sign-offs that
 must gate completion live on an open or `in_review` leaf task. Typed
 `waiting_on` and `descendant_waiting` (map of `WaitTarget` to count of distinct
 non-terminal descendants carrying that wait, plus waiting-leaf highlights in the
-projected frontier) are computed at read time from `plugins/swarm`'s
+projected frontier) are computed at read time from `packages/swarm`'s
 `WaitTarget` query — directly in `ui/src/api_tasks.rs` and via an optional
 `swarm` read hook for `task_get` / `task_list` (empty when `swarm` is absent),
 walking `subtask_of` ancestors at most `MAX_TASK_DEPTH = 8` hops from the open
@@ -604,7 +620,7 @@ walks the `subtask_of` ancestor chain bottom-up (at most `MAX_TASK_DEPTH = 8`
 hops) and writes **all** changed ancestors in **one** batched `StoreAfterCommit`
 guarded by each ancestor's `Precondition::NodeVersion`, skipping unchanged
 ancestors. This finishes in `+1` commit depth instead of `+depth`, staying far
-below `DEFAULT_MAX_COMMIT_DEPTH = 16` (`plugins/store/src/hooks.rs`). Reopening
+below `DEFAULT_MAX_COMMIT_DEPTH = 16` (`packages/store/src/hooks.rs`). Reopening
 a `done` child or attaching a new `todo` child automatically reopens a `done`
 ancestor and emits `task.reopened`.
 
@@ -631,7 +647,7 @@ by walking `reply_to`/`thread_id`/`replies_to` up to 32 hops, stopping at any
 `branch` node, matching `walk_to_thread_root` without depending on `swarm`).
 Updates accept `add_origins` / `remove_origins` without overwriting the primary
 `origin_message_id`. This matches the immediate provenance slice 1:1 so edges
-created before full `plugins/tasks` extraction require zero rewriting.
+created before full `packages/tasks` extraction require zero rewriting.
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -679,12 +695,12 @@ the returned page's message IDs via incoming `derived_from` edge lookups
     `Working`, plus `waiting:me` (the current user's `waiting:human:<id>`),
     `waiting:@<agent>` (`waiting:agent:<id>`), `waiting:role:<name>`, and
     `waiting:external:<label>` (or `waiting:external:` prefix) queries. All
-    resolve through `plugins/swarm`'s single typed `WaitTarget` query over
+    resolve through `packages/swarm`'s single typed `WaitTarget` query over
     `waiting:<target>` tags. A message/thread matches when the message or thread
     itself carries the tag (catching standalone `1:0` questions), when a linked
     non-`superseded`, non-terminal task reachable via `derived_from` (or
     `body.node_id`, including `swarm` review waits) carries it, or when a linked
-    `plugins/services` approval/`get_input` request node carries it (tagged by
+    `packages/services` approval/`get_input` request node carries it (tagged by
     `swarm` from `services` events).
 -   **Provenance rollup without double-counting:** Never mirror a child's or
     linked node's `waiting:<target>` tag onto an ancestor container or origin
@@ -719,7 +735,7 @@ Every task separates two streams cleanly:
     active, internal worker/reviewer coordination in `channel:imp::flywheel`
     (`activity_thread_id`).
 
-`plugins/tasks` never calls `append_audit_post_ops` with `MESSAGE_TAG` into a
+`packages/tasks` never calls `append_audit_post_ops` with `MESSAGE_TAG` into a
 human thread. This fixes the `is_chat_message_node` leak structurally and lets
 `wake_router.rs` drop its `[task] ` / `[goal] ` string-prefix heuristic in M3.2.
 
@@ -735,12 +751,12 @@ human thread. This fixes the `is_chat_message_node` leak structurally and lets
 -   The human can answer or clear from **either** Chat (replying in the thread
     or tapping clear/respond) **or** Tasks (`Pipeline`'s `Needs You` inline
     actions or the Task Detail right drawer). Both paths clear the same
-    `waiting:human:<id>` tag through `plugins/swarm` (`set_waiting_on`, or
+    `waiting:human:<id>` tag through `packages/swarm` (`set_waiting_on`, or
     `task_update(waiting_on=...)` delegating to it) — or, for `get_input`,
-    one-way approval, and elevation nodes, via the `plugins/services`
+    one-way approval, and elevation nodes, via the `packages/services`
     respond/approve/deny handler, whose resolution event (`input.responded`,
     `tool_access.resolved`, or `elevation.{approved,dropped,expired}`) triggers
-    `plugins/swarm` to clear `waiting:human:<id>` — emitting `wait.resolved`,
+    `packages/swarm` to clear `waiting:human:<id>` — emitting `wait.resolved`,
     waking the requester/owner/author, and updating the nav badge and message
     chip in one round trip. If both a task and its paired question message
     carried the same target, resolving clears both via `swarm` so neither side
@@ -758,7 +774,7 @@ human thread. This fixes the `is_chat_message_node` leak structurally and lets
 
 ## 5. Configurable Badge Semantics (`[plugins.tasks]`)
 
-`plugins/tasks` exposes a typed, hot-reloadable (`"x-reload" = "hot"`),
+`packages/tasks` exposes a typed, hot-reloadable (`"x-reload" = "hot"`),
 `deny_unknown_fields` configuration schema under `[plugins.tasks]` (surfaced
 automatically in Workbench Settings and leaf-merged across `[[stack]]` layers
 and per-agent bundles via `merge_config_leaf_keys`):
@@ -814,7 +830,7 @@ normalizes to `"needs_you"` (while legacy `"needs_decision"` normalizes to
 | Preset | What It Counts (non-deleted, non-`superseded`, non-`archived`, non-snoozed) | Default `tone` | Example `aria-label` (`count = 2`) |
 |---|---|---|---|
 | `needs_you` (default; alias `attention`) | Exact sum of the four typed `Needs You` buckets (`decision + review + triage + stalled`, §3.3), deduplicated per §4.2 — strictly excluding autonomous worker/reviewer/merge-train waits below `[plugins.tasks.sla]`, normal `dependency` blocks, `parked`, and standalone `1:0` chat messages (which stay in Chat's `Waiting on me` filter). Includes pending `task_proposal`s when `include_proposals` and optional peer `triage` count when mounted. | `warn` (`danger` when `stalled > 0`) | `Tasks · 2 need you` |
-| `waiting_on_me` | Strict human-wait subset (`decision + review`, plus `triage` items when `include_proposals`) from `plugins/swarm`'s typed `WaitTarget` (`waiting:human:<id>`) query, omitting non-human-waiting `stalled` items. | `warn` | `Tasks · 2 waiting on you` |
+| `waiting_on_me` | Strict human-wait subset (`decision + review`, plus `triage` items when `include_proposals`) from `packages/swarm`'s typed `WaitTarget` (`waiting:human:<id>`) query, omitting non-human-waiting `stalled` items. | `warn` | `Tasks · 2 waiting on you` |
 | `active` | Tasks in `in_progress`, `in_review`, or `approved` (respecting `scope`). | `accent` | `Tasks · 2 active` |
 | `open` | All non-terminal tasks (`todo`..`blocked`, respecting `scope`). | `neutral` | `Tasks · 2 open` |
 | `custom` | Tasks matching `statuses` (if non-empty) AND `tags` (`TagPredicate`), respecting `scope`. | `accent` | `Tasks · 2 matching` |
@@ -826,10 +842,10 @@ normalizes to `"needs_you"` (while legacy `"needs_decision"` normalizes to
 
 **No double-counting & eager loading:**
 
--   `plugins/tasks` evaluates only task-domain counts (`active`, `open`,
+-   `packages/tasks` evaluates only task-domain counts (`active`, `open`,
     `custom`, `stalled` thresholds, and pending `task_proposal`s) with zero
     `"waiting:"` strings; viewer `waiting:human:<id>` membership for `decision`
-    and `review` is supplied by `plugins/swarm`'s typed `WaitTarget` query
+    and `review` is supplied by `packages/swarm`'s typed `WaitTarget` query
     (composed in `ui/src/api_tasks.rs`, or via an optional `swarm` read hook;
     `0` principal waits when `swarm` is absent, while `triage` proposals and
     `stalled` still work).
@@ -843,14 +859,14 @@ normalizes to `"needs_you"` (while legacy `"needs_decision"` normalizes to
     `waiting:role:{worker,reviewer,merge-train}` handoffs increment neither
     `needs_you` nor `waiting_on_me` unless the task enters `stalled`.
 -   At `0`, the badge is `hidden` and `aria-label` is `Tasks`.
--   `plugins/tasks` registers its `bottom-nav` slot with an extended
+-   `packages/tasks` registers its `bottom-nav` slot with an extended
     `ChromeIndicator` (`readonly count?: number`) in
-    `plugins/workbench/ui/topbar.ts`. In `bottombar.ts`, `buildNavSlot` wraps
+    `packages/workbench/ui/topbar.ts`. In `bottombar.ts`, `buildNavSlot` wraps
     the slot icon in `.imp-wb-icon-wrap` and mounts `<imp-badge variant="solid"
     size="sm" data-corner="top-end" data-part="count">` formatted with
     `formatNavBadgeCount` — identical to `chat`, with zero custom `mountWidget`
     boilerplate.
--   The badge signal initializes eagerly in `plugins/tasks/ui/index.ts` from
+-   The badge signal initializes eagerly in `packages/tasks/ui/index.ts` from
     `GET /api/tasks/summary` and updates from SSE `wait.opened` /
     `wait.resolved` events (refreshing/applying typed `waiting_on` projections,
     never parsing raw `waiting:*` tags), task/proposal deltas, and settings
@@ -869,7 +885,7 @@ normalizes to `"needs_you"` (while legacy `"needs_decision"` normalizes to
 by ascending `order` / `nav_order` ([`workbench.md`](workbench.md) §7
 `[[ui.pages]]`), and pins `settings` last. `Tasks` sits immediately after `Chat`
 at `order = 30`, and standalone `Flywheel` stays mounted right after `Tasks` at
-`order = 35` whenever `plugins/flywheel` is enabled:
+`order = 35` whenever `packages/flywheel` is enabled:
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -880,7 +896,7 @@ at `order = 30`, and standalone `Flywheel` stays mounted right after `Tasks` at
 | 0 | `back` | `workbench` (built-in) | `arrow-left` | `10` (`10`) | `workbench.nav.back` (disabled, mounted when `!canGoBack`) |
 | 1 | `chat` | `swarm` / `workbench` | `message-circle` | `20` (`20`) | `view = "chat"` |
 | 2 | `tasks` | `tasks` (`[[ui.pages]]` / `[[ui.chrome]]`) | `target` (or `check-square`) | `30` (new) | `view = "tasks"` |
-| 3 | `flywheel` *(when `plugins/flywheel` loaded)* | `flywheel` (`[[ui.pages]]` / `[[ui.chrome]]`) | `pinwheel` | `35` (`35`) | `view = "flywheel"` |
+| 3 | `flywheel` *(when `packages/flywheel` loaded)* | `flywheel` (`[[ui.pages]]` / `[[ui.chrome]]`) | `pinwheel` | `35` (`35`) | `view = "flywheel"` |
 | 4 | `swarm.agents_pet` | `swarm` (`[[ui.pages]]` / `[[ui.chrome]]`) | `cat` / pet widget | `40` (`20`) | `view = "agents"` |
 | 5 | `quota` | `models` (`[[ui.pages]]` / `[[ui.chrome]]`) | `gauge` / `models.quota_pill` | `50` (`10`) | `view = "quota"` |
 | 6 | `settings` | `workbench` (built-in) | `settings` | `100` (`100`) | `view = "settings"` |
@@ -889,28 +905,28 @@ at `order = 30`, and standalone `Flywheel` stays mounted right after `Tasks` at
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-Because each non-shell page is owned by its declaring plugin (`plugins/tasks`
-for `tasks`, `plugins/flywheel` for `flywheel`, aligning with
+Because each non-shell page is owned by its declaring plugin (`packages/tasks`
+for `tasks`, `packages/flywheel` for `flywheel`, aligning with
 [`workbench.md`](workbench.md) §7 `[[ui.pages]]`), disabling or omitting
-`plugins/tasks` cleanly removes the `tasks` nav slot, split pane, routes, and
+`packages/tasks` cleanly removes the `tasks` nav slot, split pane, routes, and
 commands without leaving a dead button, and disabling or omitting
-`plugins/flywheel` likewise omits `flywheel` completely — collapsing primary
+`packages/flywheel` likewise omits `flywheel` completely — collapsing primary
 navigation cleanly to `Chat · Tasks · Agents · Quota · Settings`
 (`maxKeepAlive: 6` when `flywheel` is loaded; 5 active views without it).
 
 **Keep standalone `Flywheel` (`/?view=flywheel`) for health, triage &
 autofix:** `Project Health` (repo-generic health suites and monotonic
-ratchets), triaging, and autofixing remain inside `plugins/flywheel`'s
+ratchets), triaging, and autofixing remain inside `packages/flywheel`'s
 standalone `Flywheel` page (`flywheel.dashboard`, `/?view=flywheel`,
 `default_view = "flywheel"`, and `/flywheel` / `workbench.view.flywheel`).
 Task execution `Pipeline` (5-stage chevrons, 1:1 lanes and controls, pipeline
-items, and trends and dwell) is owned by `plugins/tasks` as the `Pipeline` tab
+items, and trends and dwell) is owned by `packages/tasks` as the `Pipeline` tab
 at `/?view=tasks&tab=pipeline` (§6.3, §7.3).
 
 ### 6.2 Responsive Fit & Breakpoint Contract
 
 `back` stays mounted when disabled (`0.0px` shift), giving **6 equal columns**
-when `plugins/flywheel` is not loaded
+when `packages/flywheel` is not loaded
 (`Chat · Tasks · Agents · Quota · Settings` + `Back`) and **7 equal columns**
 when standalone `Flywheel` is also enabled
 (`grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); column-gap: 0`). At
@@ -983,7 +999,7 @@ edge-swipe; `ui/components/split.ts` `drawer-trail` / `nav-stack`), with
     `pane-tasks` scroll/filter state at `< 768px`)
 
 **Canonical URL contract:** Reuses existing `WorkbenchParams` keys in
-`plugins/workbench/ui/shell.ts` and `default.layout.json` (zero new top-level
+`packages/workbench/ui/shell.ts` and `default.layout.json` (zero new top-level
 URL param names required):
 
 <!-- disableFinding(LINE_OVER_80) -->
@@ -1103,7 +1119,7 @@ Default tab (`/?view=tasks` or `/?view=tasks&tab=pipeline`), combining the
 pinned **Top — `Needs You` (4 Typed Human-Action Buckets)** strip (`0px` when
 empty, `0` `/api/tasks?view=needs_you` GETs when summary attention counts are
 `0`) with the lazy-loaded execution `Pipeline`
-(`plugins/tasks/ui/tasks_pipeline.ts`, `0` loads on `Explore`, §7.3). The
+(`packages/tasks/ui/tasks_pipeline.ts`, `0` loads on `Explore`, §7.3). The
 retired `Global` split-stage view has been deleted; backend
 `GET /api/tasks?view=global` and the `task_list` tool's `view: "global"` enum
 remain supported for API/agent callers.
@@ -1131,7 +1147,7 @@ Pinned directly under the topbar and partitioned strictly by `attention_reason`
     (`group | depends_on | merge`), untrusted/external intake tasks, and
     decoupled `tasks.attention` peer items (external issues, PRs, health
     findings, and recurring-defect `shift-left` proposals from
-    `/api/flywheel/triage` when `plugins/flywheel` is enabled and in scope;
+    `/api/flywheel/triage` when `packages/flywheel` is enabled and in scope;
     terminal `landed`/`cancelled` bindings are excluded and expired deferrals
     re-surface with `defer_expired`). Displays a plain-English headline and
     summary, source/kind/trust and landing-impact badges, `Why it matters` (plus
@@ -1169,7 +1185,7 @@ Pinned directly under the topbar and partitioned strictly by `attention_reason`
 
 ### 7.2 Tab 2 — `Explore` (*How does all the work relate?*)
 
-Lazy-loaded via `plugins/tasks/ui/tasks_explore.ts` (`<= 80 KiB` gz, `0` loads
+Lazy-loaded via `packages/tasks/ui/tasks_explore.ts` (`<= 80 KiB` gz, `0` loads
 on `Pipeline`, passive `pointerdown` prefetch, module-scoped warm
 frame-0 cache). Provides all three live lenses (`Map | Flow | Asks`, `Map`
 default, zero placeholder or `"coming soon"` tabs), a `Now | 24h | 7d | All`
@@ -1298,7 +1314,7 @@ horizon selector, and the single-task `Task Compass` hourglass
 
 `Tasks` owns the default `Pipeline` tab (`/?view=tasks` or
 `/?view=tasks&tab=pipeline`, lazy-loaded via
-`plugins/tasks/ui/tasks_pipeline.ts`, `<= 80 KiB` gz, exposed via
+`packages/tasks/ui/tasks_pipeline.ts`, `<= 80 KiB` gz, exposed via
 `tasks.pipeline`, `/tasks pipeline`, and the `>` omnibox) backed by
 `GET /api/tasks/pipeline` and `POST /api/tasks/pipeline/control`.
 `packages/flywheel` stays a separate standalone plugin (`nav = "none"`, no
@@ -1310,10 +1326,10 @@ deep links, never embedded as a `Tasks` tab):
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Surface | Owning Plugin & Route | What It Answers & Owns | When `plugins/flywheel` Is Not Loaded |
+| Surface | Owning Plugin & Route | What It Answers & Owns | When `packages/flywheel` Is Not Loaded |
 |---|---|---|---|
-| **`Tasks`** (`Pipeline \| Explore` + list-detail drawer) | `plugins/tasks` — `/?view=tasks` (`tab=pipeline \| explore`, `task=<id>`, `store_id=<id>`, `tasks.board` + `tasks.detail`, `/api/tasks`, `/api/tasks/summary`, `/api/tasks/pipeline{,/control}`, `/api/tasks/{id}`) | *What outcomes need me, how are tasks flowing, and how does work relate?* Owns `Pipeline` (pinned 4 typed `Needs You` buckets collapsing to `0px` when empty, 5 interlocking RTL-aware chevrons with problem-only `--imp-warn`/`--imp-danger` cues, 1:1 `Breaker`/`Workers`/`Submit`/`Promote`/`Cycle` lanes with always-visible inline actions, folded `Submit` batch history + `lane:train` alias, `Pipeline Items`, and `6h\|24h\|4d\|7d` `Trends & Dwell`), `Explore` (live `Map \| Flow \| Asks` lenses, `Now \| 24h \| 7d \| All` horizon, `Task Compass`, and unified `?` facet search, §7.2), list-detail right drawer, and `1`/`2`, `j`/`k`, `Enter`, `/`, `Escape` keyboard nav (`3` unbound). | **100% functional.** `merge_train` is `null`, `Pipeline` stays error-free with live task stages/items/dwell, `0px` empty `Needs You` strip, swarm `Breaker`/`Workers` telemetry and local dispatch/unpark controls, and calm unconfigured/disabled `Submit`/`Promote` lanes (honest "—", never fake `0`s; train POSTs return `409 train_unconfigured`). |
-| **`Flywheel`** (standalone `Project Health`, `Sources & Executors`) | `plugins/flywheel` — standalone `/?view=flywheel` & `/flywheel` (`flywheel.dashboard`, `nav = "none"`, forwarding only legacy pipeline and `task:` targets via `replace` to `tab=pipeline` / `task=<id>` when `Tasks` is enabled; `/api/flywheel/*`, `/api/flywheel/health*`; [`flywheel.md`](flywheel.md), [`workbench.md`](workbench.md) §7 `[[ui.pages]]`) | *Is the project healthy, and how are intake sources and executors operating?* Owns `Project Health` (repo-generic health suites, monotonic ratchets, `?include_retired=1` retired-suite toggle, finding detail, on-demand runs, and linked open tasks navigating to `/?view=tasks&task=<id>`), `Sources & Executors` (with circuit-breaker controls; `reset_breaker` confirmation-gated), and backend signal/triage/autofix automation (without a duplicate `Needs You` queue or `Auto-Fixing` list in the dashboard), plus backend `MergeTrain`/`PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. | **Omitted cleanly.** Zero nav slot, zero mounted dashboard pane, and zero `/?view=flywheel` or `/flywheel` route/command ([`workbench.md`](workbench.md) §7.3). |
+| **`Tasks`** (`Pipeline \| Explore` + list-detail drawer) | `packages/tasks` — `/?view=tasks` (`tab=pipeline \| explore`, `task=<id>`, `store_id=<id>`, `tasks.board` + `tasks.detail`, `/api/tasks`, `/api/tasks/summary`, `/api/tasks/pipeline{,/control}`, `/api/tasks/{id}`) | *What outcomes need me, how are tasks flowing, and how does work relate?* Owns `Pipeline` (pinned 4 typed `Needs You` buckets collapsing to `0px` when empty, 5 interlocking RTL-aware chevrons with problem-only `--imp-warn`/`--imp-danger` cues, 1:1 `Breaker`/`Workers`/`Submit`/`Promote`/`Cycle` lanes with always-visible inline actions, folded `Submit` batch history + `lane:train` alias, `Pipeline Items`, and `6h\|24h\|4d\|7d` `Trends & Dwell`), `Explore` (live `Map \| Flow \| Asks` lenses, `Now \| 24h \| 7d \| All` horizon, `Task Compass`, and unified `?` facet search, §7.2), list-detail right drawer, and `1`/`2`, `j`/`k`, `Enter`, `/`, `Escape` keyboard nav (`3` unbound). | **100% functional.** `merge_train` is `null`, `Pipeline` stays error-free with live task stages/items/dwell, `0px` empty `Needs You` strip, swarm `Breaker`/`Workers` telemetry and local dispatch/unpark controls, and calm unconfigured/disabled `Submit`/`Promote` lanes (honest "—", never fake `0`s; train POSTs return `409 train_unconfigured`). |
+| **`Flywheel`** (standalone `Project Health`, `Sources & Executors`) | `packages/flywheel` — standalone `/?view=flywheel` & `/flywheel` (`flywheel.dashboard`, `nav = "none"`, forwarding only legacy pipeline and `task:` targets via `replace` to `tab=pipeline` / `task=<id>` when `Tasks` is enabled; `/api/flywheel/*`, `/api/flywheel/health*`; [`flywheel.md`](flywheel.md), [`workbench.md`](workbench.md) §7 `[[ui.pages]]`) | *Is the project healthy, and how are intake sources and executors operating?* Owns `Project Health` (repo-generic health suites, monotonic ratchets, `?include_retired=1` retired-suite toggle, finding detail, on-demand runs, and linked open tasks navigating to `/?view=tasks&task=<id>`), `Sources & Executors` (with circuit-breaker controls; `reset_breaker` confirmation-gated), and backend signal/triage/autofix automation (without a duplicate `Needs You` queue or `Auto-Fixing` list in the dashboard), plus backend `MergeTrain`/`PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. | **Omitted cleanly.** Zero nav slot, zero mounted dashboard pane, and zero `/?view=flywheel` or `/flywheel` route/command ([`workbench.md`](workbench.md) §7.3). |
 
 <!-- mdformat on -->
 
@@ -1344,8 +1360,8 @@ deep links, never embedded as a `Tasks` tab):
     `scroll-padding-block-start` plus virtualizer `scrollToKey` clearance so
     `j`/`k`, `Tab`, `scrollIntoView`, and `?` omnibox jumps stay unoccluded
     (WCAG 2.4.11).
--   **Strict coupling boundary:** `plugins/tasks` carries zero crate dependency
-    on `plugins/flywheel`, zero `plugins/tasks/ui -> plugins/flywheel/ui`
+-   **Strict coupling boundary:** `packages/tasks` carries zero crate dependency
+    on `packages/flywheel`, zero `packages/tasks/ui -> packages/flywheel/ui`
     import, and zero `flywheel_*` tag/state read. When both plugins are loaded,
     cooperation is limited to §9.2's optional peer `triage_items`
     (`tasks.attention` seam) and `merge_train` batch summary assembled in
@@ -1409,7 +1425,7 @@ Ordered top-to-bottom for fast scanning and action:
     threads with 1-tap `Show full thread`). While the drawer is open, the
     Workbench Omnibox (or drawer reply action) targets
     `{ kind: 'task', taskId, threadId, shortId }` (extending
-    `WorkbenchOmniboxTarget` in `plugins/workbench/ui/omnibox.ts`), posting to
+    `WorkbenchOmniboxTarget` in `packages/workbench/ui/omnibox.ts`), posting to
     `discussion_thread_id` or lazily creating it on first send for `0:1` tasks.
 6.  **Activity trail (collapsed by default):** Single summary line expanding
     `task.*`, `wait.opened` / `wait.resolved`, and batch/promote `StoreEvent`s,
@@ -1417,7 +1433,7 @@ Ordered top-to-bottom for fast scanning and action:
 
 #### Keyboard Navigation (`Tasks`-Scoped)
 
-Declared in `plugins/tasks/plugin.toml` `[[ui.shortcuts]]` and dispatched as
+Declared in `packages/tasks/plugin.toml` `[[ui.shortcuts]]` and dispatched as
 `CommandSpec`s over the single shared Workbench `KeyEngine` and `Dispatcher`
 (`ui/core/{key,dispatch}.ts`; zero private `createKeyEngine`), editable live in
 Settings -> Keyboard Shortcuts (`[ui.shortcuts.plugins.tasks]`). Every default
@@ -1465,7 +1481,7 @@ stay local non-remappable accessibility mechanics:
 -   **Page-scoped `/` search omnibox (`<imp-omnibox mode="search">`):**
     `tasks.board` registers a typed `PageSearchSource` via `registerPageSearch`
     (`ui/components/omnibox_helpers.ts`, discovered automatically by
-    `findPageSearch` inside `plugins/workbench/ui/omnibox.ts`'s
+    `findPageSearch` inside `packages/workbench/ui/omnibox.ts`'s
     `createWorkbenchPageSearch` with zero cross-plugin imports). Its `version`
     signal bumps on task/summary refreshes and tab changes, and `getItems()`
     indexes the active tab's full loaded dataset — including `Pipeline` (stages,
@@ -1511,7 +1527,7 @@ stay local non-remappable accessibility mechanics:
 -   **HTTP API (`ui/src/api_tasks.rs`):** Thin, authenticated, multi-store-aware
     (`extract_store_id_param`), `client_op_id`-idempotent routes over
     `impromptu_tasks` and `impromptu_swarm::WaitTarget` (zero raw `"waiting:"`
-    parsing in `ui/src` or `plugins/tasks/ui`, zero
+    parsing in `ui/src` or `packages/tasks/ui`, zero
     `impromptu_tasks -> impromptu_flywheel` dependency):
     -   `GET /api/tasks` — accepts `view=global|explore|needs_you|all` (legacy
         `attention` aliases `needs_you`), `scope` (`leaves|roots|all` or facet
@@ -1552,7 +1568,7 @@ stay local non-remappable accessibility mechanics:
         non-container tasks across the 5 stages, 1:1 lanes, `Pipeline Items`,
         and `Trends & Dwell`, cached client-side under
         `(instanceId, principalHash, storeId)` with frame-0 `peekPage` SWR and
-        `<= 100 ms` sign-out wipe. When `plugins/flywheel` is disabled, returns
+        `<= 100 ms` sign-out wipe. When `packages/flywheel` is disabled, returns
         `200` with live task/swarm telemetry, `merge_train: null`, and
         `configured: false` `Submit`/`Promote` lanes (no fake `0`s).
     -   `POST /api/tasks/pipeline/control`: direct-human, untrusted/taint-free,
@@ -1597,7 +1613,7 @@ filing or mandatory LLM calls:
         events from `swarm`/`flywheel`).
     -   *Facet similarity:* Shared `channel`, `area:*`, and topic-tag Jaccard
         similarity (matching `node_tag_jaccard` in
-        `plugins/swarm/src/dedup.rs`).
+        `packages/swarm/src/dedup.rs`).
     -   *Impact:* Exact transitive `unblocks_count` recomputed on dependency
         changes to display blast radius (`unblocks N tasks`) and rank
         `Pipeline`'s `Needs You` buckets and `Explore`'s critical-path blocker
@@ -1640,9 +1656,9 @@ the exclusion fingerprint onto each child, and archives the empty container with
 
 ## 9. Extraction, Plugin Cooperation & Live Migration
 
-### 9.1 `plugins/tasks` Surface & Dependencies
+### 9.1 `packages/tasks` Surface & Dependencies
 
-`plugins/tasks/` (`impromptu_tasks`, binary `impromptu-tasks`, `plugin.toml`)
+`packages/tasks/` (`impromptu_tasks`, binary `impromptu-tasks`, `plugin.toml`)
 defines capability group `tasks` and policy groups `task_dag` (default on),
 `task_organize` (default on, `mode = "hybrid"`), and `task_freshness` (optional
 bounded `trace.task_nudge` fallback when `pulse` is absent), registering its
@@ -1660,7 +1676,7 @@ with `0 LOC` in `core/` and `imp/` (`"tasks"` is already wired in
 | `task_update` | `TwoWay` | `task_update`, `goal_upsert` (update) | CAS update (`expected_version`, `claim_if_unassigned`, quiet `active_form`/`steps`, `add_origins`/`remove_origins`, optional `waiting_on` delegating to `swarm`'s `set_waiting_on` hook). |
 | `task_get` | `Read` | `node_get` + `goal_steps` + `goal_timeline` | Fetch task, rollup, children, readiness, provenance, optional timeline, and projected `waiting_on` / `descendant_waiting` (via optional `swarm` hook). |
 | `task_list` | `Read` | ad-hoc `node_query` | Query `global` (staged), `explore` (workstreams, typed edges, and waves), or `needs_you` (4 typed `attention_reason` buckets; with `scope`, `area`, `owner`, `role`, `status`, `q`, cursor, and optional `waiting` delegated to `swarm`'s hook). |
-| `task_review` | `TwoWay` | legacy `swarm` `task_review` | Record structured `approve` / `changes` review nodes and typed `approves` / `requests_changes` edges under single-owner `plugins/tasks`. |
+| `task_review` | `TwoWay` | legacy `swarm` `task_review` | Record structured `approve` / `changes` review nodes and typed `approves` / `requests_changes` edges under single-owner `packages/tasks`. |
 | `task_link` | `TwoWay` | `goal_upsert` `add_steps`/`remove_steps`, `edge_put` | Atomic CAS reparent/ungroup (`pin_parent`), `depends_on`, `derived_from`, `relates_to`. |
 | `task_decide` | `TwoWay` | — | Structured task decision request/response (converging onto `waiting:<target>` per Axiom 4). |
 | `task_organize` | `TwoWay` | — | Dry-run/run clustering or `accept`/`dismiss` a `task_proposal`. |
@@ -1673,13 +1689,14 @@ with `0 LOC` in `core/` and `imp/` (`"tasks"` is already wired in
 
 Every tool lives under the single canonical `[plugins.tasks]` TOML namespace and
 accepts optional `store` alias for multi-Store agents such as `cos`.
-`plugins/tasks` is the sole owner of the entire `task_*` tool surface (including
-`task_review`), while `ReviewGate` in `plugins/swarm` consumes typed `review`,
+`packages/tasks` is the sole owner of the entire `task_*` tool surface
+(including
+`task_review`), while `ReviewGate` in `packages/swarm` consumes typed `review`,
 `approves`, and `requests_changes` records as an optional `O(1)` quorum gate.
 `WaitTarget` and `set_waiting_on` (alongside `set_working_on` and optional
-`waiting_on` on `store_reply`) live solely in `plugins/swarm` because
+`waiting_on` on `store_reply`) live solely in `packages/swarm` because
 `waiting:<target>` coordinates principals across any `Store` node, keeping zero
-`"waiting:"` strings in `plugins/tasks`.
+`"waiting:"` strings in `packages/tasks`.
 
 ### 9.2 Optional Vim-Style Cooperation
 
@@ -1695,12 +1712,12 @@ hooks, `Func` naming, and passive events (`task.created`, `task.updated`,
 
 | Peer | Integration Seam | Behavior When Absent |
 |---|---|---|
-| `plugins/swarm` | Sole owner, reader, writer, and `store.commit.before` validator of `waiting:*` via typed `WaitTarget` (`owns_tags = ["waiting:"]` and `lifecycle_emits = ["wait.opened", "wait.resolved", "task_dispatch.dag_reconcile"]` in `plugins/swarm/plugin.toml`). Exposes `set_waiting_on` (plus optional `waiting_on` on `store_reply` and pre-extraction `task_create`, `task_update`, and `goal_upsert`) and an optional wait-query hook, pairs tag flips with `wait.opened` / `wait.resolved`, observes terminal close transitions and `services` request/resolve events to attach/clear waits, toggles review waits (`in_review` sets `waiting:agent:<reviewer>` / `waiting:role:reviewer`; `task_review` clears that reviewer's wait and sets `waiting:agent:<owner>` on `changes`), and registers the optional non-tool `pulse.collect.waiting` pull `Func`. `TaskDispatcher` dispatches **only** ready **leaf** tasks (0 `subtask_of` children) matching any configured `[swarm.dispatch]` selector (`channel`/`channels` and typed `namespace:value` tags such as `exec:swarm`), excluding PM-owned tasks, `status:needs_decision`, `manual`, `parked`, `circuit-open`, active human-wait (`waiting:human:*` / `waiting:role:{human,owner,admin}`), and `superseded` — keeping freeform tags inert for search and filtering (hold non-dispatched shared-Store tasks with `manual` or an explicit `[swarm.dispatch]` selector). `ReviewGate` skips containers (checking `subtask_of` edges directly) and keeps `approves`/`requests_changes`. `WakeRouter` consumes `task.unblocked`, `wait.opened` (excluding `external:*`), and `wait.resolved` (suppressing self-wakes). | Solo users and `cos` use `tasks` directly with zero actors, pools, review gates, or wait tags; projected `waiting_on` / `descendant_waiting` are empty, `waiting_on_me` contributes `0` waits, and `task_update(waiting_on=...)` / `task_list(waiting=...)` return an explicit unavailable error instead of touching raw `waiting:*` strings. |
-| `plugins/services` | Zero dependency on `swarm` and zero `"waiting:"` strings. Emits `input.requested` / `input.responded`, `tool_access.requested` / `tool_access.resolved`, `elevation.{requested,approved,dropped,expired,consumed}` (with `inbox_node_id`, plus owner `handles` on pending open), `review.{requested,responded}`, `digest.{created,acknowledged}`, and `task.reviewed`; `plugins/swarm` observes those commit events (plus terminal request transitions) to attach/clear `waiting:human:<id>` and emit paired `wait.opened` / `wait.resolved`, with redundant `src/inbox.rs` wait-tag helpers removed. | Tasks and `swarm` wait queries run normally with zero `get_input` or approval request nodes (and standalone `services` works without `swarm`). |
-| `plugins/flywheel` | Owns its standalone `Flywheel` view (`/?view=flywheel`, `flywheel.dashboard`, `nav = "none"`, [`workbench.md`](workbench.md) §7 `[[ui.pages]]`, reachable via `/flywheel`, omnibox, Views catalog, and direct deep links; forwarding only legacy pipeline and `task:` targets to `tab=pipeline` / `task=<id>` when `Tasks` is enabled) for `Project Health` suites/ratchets and `Sources & Executors`, plus backend signal/triage/autofix automation and `MergeTrain` / `PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. On the `Store`, `LandingGate`, `WorkspaceCleaner`, and `ChannelPopulator` match `task` (and legacy `goal` during cutover); `LandingGate` skips container rollups **only** when the node has live `subtask_of` children **and** carries no `pending_change`/`pending_cl` of its own (closing child-attachment bypasses). `MergeTrainCoordinator` / `PromoteTrain` maintain decoupled `flywheel.merge_train.state` & `flywheel.promote_train.state` snapshots, increment `peel_count` alongside `conflict_files` on conflict peels, and emit `flywheel.batch.{assembled,peeled,verified,submitted,promoted}` + `task.promoted`; `ShiftLeftSubscriber` feeds recurring-defect triage bindings. `ChannelPopulator` writes execution threads to `activity_thread_id` (`imp::flywheel`). `CleanupReq` accepts `task_id`. | Standalone `Flywheel` (`/?view=flywheel`, pane, and `/flywheel` command) omits cleanly with zero stubs; tasks close directly to `done` without landing/dev-gate checks or workspace cleanup; and `Tasks` (`Pipeline \| Explore` + list-detail drawer) runs at full fidelity with `merge_train: null`, empty peer `triage_items`, a `0px` empty `Needs You` strip, live task stages/items/dwell, swarm `Breaker`/`Workers` telemetry, and calm unconfigured `Submit`/`Promote` lanes (honest "—", never fake `0`s; train POSTs return `409 train_unconfigured`). |
-| Optional `pulse` consumer | Zero `"waiting:"` strings in any `pulse` consumer or `tasks` (the unmounted `plugins/pulse` crate is currently absent from the workspace). `plugins/tasks` registers `pulse.collect.tasks` (pull, `door = "read"`, returning stale active tasks — consulting `swarm`'s optional wait hook to skip normal external waits when loaded — and pending proposals with stable `dedup_key`s) and emits `pulse.signal` (`digest` for stalls/proposals). `plugins/swarm` registers `pulse.collect.waiting` (non-tool pull `Func`, `on = []`, `door = "read"`, returning open `waiting:human:<id>` waits — or an explicit non-external `config.target` — via `WaitTarget` with `urgent` for P0 human waits and `digest` otherwise, skipping `waiting:external:*` and terminal nodes). | `pulse.collect.*` stays idle with zero dangling contract edges and `pulse.signal` is a safe no-op; optional `task_freshness` emits bounded `trace.task_nudge` on `cron.tick`. |
-| `plugins/feedback` | Zero `"waiting:"` strings (matching `plugins/knowledge`). `feedback_promote` creates a leaf `task` with `derived_from -> node:<feedback_id>` (retaining `promotes`/`addresses` and `promoted_task_id` alias during cutover). Agents may attach `waiting:<target>` to feedback nodes via `swarm`'s `set_waiting_on`, and `swarm` auto-clears leftover `waiting:*` on terminal `closed`/`archived`/`cancelled` status. | Feedback promotion simply does not run. |
-| `cos` & custom `AgentTypeId`s | Zero hardcoded `"lead"`/`"worker"`/`"reviewer"` checks in `plugins/tasks` (aligning with `specs/agent-types.md`). `cos` keeps private tasks in its isolated `cos` Store and reads/coordinates shared tasks in `main` via `store`, overriding `[plugins.tasks.badge]` in its own stack layer. | Standard single-Store defaults apply. |
+| `packages/swarm` | Sole owner, reader, writer, and `store.commit.before` validator of `waiting:*` via typed `WaitTarget` (`owns_tags = ["waiting:"]` and `lifecycle_emits = ["wait.opened", "wait.resolved", "task_dispatch.dag_reconcile"]` in `packages/swarm/plugin.toml`). Exposes `set_waiting_on` (plus optional `waiting_on` on `store_reply` and pre-extraction `task_create`, `task_update`, and `goal_upsert`) and an optional wait-query hook, pairs tag flips with `wait.opened` / `wait.resolved`, observes terminal close transitions and `services` request/resolve events to attach/clear waits, toggles review waits (`in_review` sets `waiting:agent:<reviewer>` / `waiting:role:reviewer`; `task_review` clears that reviewer's wait and sets `waiting:agent:<owner>` on `changes`), and registers the optional non-tool `pulse.collect.waiting` pull `Func`. `TaskDispatcher` dispatches **only** ready **leaf** tasks (0 `subtask_of` children) matching any configured `[swarm.dispatch]` selector (`channel`/`channels` and typed `namespace:value` tags such as `exec:swarm`), excluding PM-owned tasks, `status:needs_decision`, `manual`, `parked`, `circuit-open`, active human-wait (`waiting:human:*` / `waiting:role:{human,owner,admin}`), and `superseded` — keeping freeform tags inert for search and filtering (hold non-dispatched shared-Store tasks with `manual` or an explicit `[swarm.dispatch]` selector). `ReviewGate` skips containers (checking `subtask_of` edges directly) and keeps `approves`/`requests_changes`. `WakeRouter` consumes `task.unblocked`, `wait.opened` (excluding `external:*`), and `wait.resolved` (suppressing self-wakes). | Solo users and `cos` use `tasks` directly with zero actors, pools, review gates, or wait tags; projected `waiting_on` / `descendant_waiting` are empty, `waiting_on_me` contributes `0` waits, and `task_update(waiting_on=...)` / `task_list(waiting=...)` return an explicit unavailable error instead of touching raw `waiting:*` strings. |
+| `packages/services` | Zero dependency on `swarm` and zero `"waiting:"` strings. Emits `input.requested` / `input.responded`, `tool_access.requested` / `tool_access.resolved`, `elevation.{requested,approved,dropped,expired,consumed}` (with `inbox_node_id`, plus owner `handles` on pending open), `review.{requested,responded}`, `digest.{created,acknowledged}`, and `task.reviewed`; `packages/swarm` observes those commit events (plus terminal request transitions) to attach/clear `waiting:human:<id>` and emit paired `wait.opened` / `wait.resolved`, with redundant `src/inbox.rs` wait-tag helpers removed. | Tasks and `swarm` wait queries run normally with zero `get_input` or approval request nodes (and standalone `services` works without `swarm`). |
+| `packages/flywheel` | Owns its standalone `Flywheel` view (`/?view=flywheel`, `flywheel.dashboard`, `nav = "none"`, [`workbench.md`](workbench.md) §7 `[[ui.pages]]`, reachable via `/flywheel`, omnibox, Views catalog, and direct deep links; forwarding only legacy pipeline and `task:` targets to `tab=pipeline` / `task=<id>` when `Tasks` is enabled) for `Project Health` suites/ratchets and `Sources & Executors`, plus backend signal/triage/autofix automation and `MergeTrain` / `PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. On the `Store`, `LandingGate`, `WorkspaceCleaner`, and `ChannelPopulator` match `task` (and legacy `goal` during cutover); `LandingGate` skips container rollups **only** when the node has live `subtask_of` children **and** carries no `pending_change`/`pending_cl` of its own (closing child-attachment bypasses). `MergeTrainCoordinator` / `PromoteTrain` maintain decoupled `flywheel.merge_train.state` & `flywheel.promote_train.state` snapshots, increment `peel_count` alongside `conflict_files` on conflict peels, and emit `flywheel.batch.{assembled,peeled,verified,submitted,promoted}` + `task.promoted`; `ShiftLeftSubscriber` feeds recurring-defect triage bindings. `ChannelPopulator` writes execution threads to `activity_thread_id` (`imp::flywheel`). `CleanupReq` accepts `task_id`. | Standalone `Flywheel` (`/?view=flywheel`, pane, and `/flywheel` command) omits cleanly with zero stubs; tasks close directly to `done` without landing/dev-gate checks or workspace cleanup; and `Tasks` (`Pipeline \| Explore` + list-detail drawer) runs at full fidelity with `merge_train: null`, empty peer `triage_items`, a `0px` empty `Needs You` strip, live task stages/items/dwell, swarm `Breaker`/`Workers` telemetry, and calm unconfigured `Submit`/`Promote` lanes (honest "—", never fake `0`s; train POSTs return `409 train_unconfigured`). |
+| Optional `pulse` consumer | Zero `"waiting:"` strings in any `pulse` consumer or `tasks` (the unmounted `packages/pulse` crate is currently absent from the workspace). `packages/tasks` registers `pulse.collect.tasks` (pull, `door = "read"`, returning stale active tasks — consulting `swarm`'s optional wait hook to skip normal external waits when loaded — and pending proposals with stable `dedup_key`s) and emits `pulse.signal` (`digest` for stalls/proposals). `packages/swarm` registers `pulse.collect.waiting` (non-tool pull `Func`, `on = []`, `door = "read"`, returning open `waiting:human:<id>` waits — or an explicit non-external `config.target` — via `WaitTarget` with `urgent` for P0 human waits and `digest` otherwise, skipping `waiting:external:*` and terminal nodes). | `pulse.collect.*` stays idle with zero dangling contract edges and `pulse.signal` is a safe no-op; optional `task_freshness` emits bounded `trace.task_nudge` on `cron.tick`. |
+| `packages/feedback` | Zero `"waiting:"` strings (matching `packages/knowledge`). `feedback_promote` creates a leaf `task` with `derived_from -> node:<feedback_id>` (retaining `promotes`/`addresses` and `promoted_task_id` alias during cutover). Agents may attach `waiting:<target>` to feedback nodes via `swarm`'s `set_waiting_on`, and `swarm` auto-clears leftover `waiting:*` on terminal `closed`/`archived`/`cancelled` status. | Feedback promotion simply does not run. |
+| `cos` & custom `AgentTypeId`s | Zero hardcoded `"lead"`/`"worker"`/`"reviewer"` checks in `packages/tasks` (aligning with `specs/agent-types.md`). `cos` keeps private tasks in its isolated `cos` Store and reads/coordinates shared tasks in `main` via `store`, overriding `[plugins.tasks.badge]` in its own stack layer. | Standard single-Store defaults apply. |
 
 <!-- mdformat on -->
 
@@ -1708,10 +1725,10 @@ hooks, `Func` naming, and passive events (`task.created`, `task.updated`,
 
 **Decoupled UI & snapshot extension seams (peer `triage_items` /
 `tasks.attention` and `merge_train` summary; standalone `Flywheel` kept
-separate):** `plugins/tasks` integrates with optional peers with zero
-`plugins/tasks -> plugins/flywheel` crate dependency, zero cross-plugin
-`plugins/<a>/ui -> plugins/<b>/ui` imports, and zero hidden peer tag, body, or
-state-key reads inside `plugins/tasks`. When `plugins/flywheel` is enabled, it
+separate):** `packages/tasks` integrates with optional peers with zero
+`packages/tasks -> packages/flywheel` crate dependency, zero cross-plugin
+`packages/<a>/ui -> packages/<b>/ui` imports, and zero hidden peer tag, body, or
+state-key reads inside `packages/tasks`. When `packages/flywheel` is enabled, it
 retains its own standalone `Flywheel` page (`/?view=flywheel`,
 `flywheel.dashboard`, `slot: "view"`, `nav = "none"`, owning `Project Health`
 suites/ratchets and `Sources & Executors` via `/api/flywheel/*` and
@@ -1721,7 +1738,7 @@ standalone `Flywheel`, `ui/src` optionally supplies: (1) peer `triage_items` on
 `GET /api/tasks` (folded into `needs_you_counts.triage` on
 `GET /api/tasks/summary`, gated on `flywheel_active && include_peers` in
 `ui/src/api_tasks_view.rs` via `read_pending_triage_items` — currently no
-separate `tasks.attention` widget slot is registered in `plugins/flywheel/ui`)
+separate `tasks.attention` widget slot is registered in `packages/flywheel/ui`)
 for `Pipeline -> Needs You -> Triage` (external issues, PRs, health findings,
 and `shift_left` proposals with inline `Accept` / `Reject` / `Defer` via
 `/api/flywheel/triage/<id>`, collapsed under the compact peer-triage toggle
@@ -1730,8 +1747,8 @@ unless filtered by `needs_you` or `reason:triage`, and filtered against
 the optional `merge_train` batch summary field on `GET /api/tasks/summary` (plus
 capability-gated `Submit` / `Promote` lane telemetry on
 `GET /api/tasks/pipeline`) assembled in `ui/src` from cached train state without
-coupling `plugins/tasks` to `plugins/flywheel`.
-When `plugins/flywheel` is absent or disabled, standalone `/?view=flywheel` and
+coupling `packages/tasks` to `packages/flywheel`.
+When `packages/flywheel` is absent or disabled, standalone `/?view=flywheel` and
 `/flywheel` omit completely, peer
 `triage_items` stays empty, `merge_train` is `null`, and `Pipeline` (with `0px`
 empty `Needs You` strip and calm unconfigured `Submit`/`Promote` lanes),
@@ -1776,7 +1793,7 @@ on re-run:
         `relates_to` / `depends_on` edges onto the surviving `task-*` node
         (transferring any open waits onto a non-terminal surviving child via
         `swarm`'s optional wait hook / `set_waiting_on` when registered, never
-        parsing `"waiting:"` in `plugins/tasks`); remove `step_of`; archive the
+        parsing `"waiting:"` in `packages/tasks`); remove `step_of`; archive the
         wrapper (never hard-delete; `swarm` strips its `waiting:*` tags) with
         `superseded`, `resolution = "superseded"`, and
         `<wrapper> --superseded_by--> node:<task_id>`.
@@ -1788,7 +1805,7 @@ on re-run:
     `manual`, `blocked_reason` seeded from `summary`/`title` if absent, if
     childless). When the resulting status is non-terminal and `swarm` is
     registered, invoke `swarm`'s `set_waiting_on` (never formatting a raw
-    `"waiting:"` string in `plugins/tasks`) to add `human:<id>` for the
+    `"waiting:"` string in `packages/tasks`) to add `human:<id>` for the
     owning/configured human principal (default `human:owner`) only when no human
     wait is already open; if `swarm` is absent, record the deferred wait in
     `tasks:migration_v1` while keeping `blocked_kind = "owner"`. Map
@@ -1818,12 +1835,12 @@ on re-run:
 
 | Slice | Scope (Primary Paths) | Verification Gate |
 |---|---|---|
-| **M1.1** Provenance | `derived_from` edge (`isolated_edge_kinds`), `origin_message_id`/`origin_thread_id`/`add_origins` on `task_*` & `goal_upsert`, `O(page_size)` `derived_tasks` in `ui/src/api_feed.rs`, live message chip + Chat `Working` filter hook in `plugins/swarm/ui/`. | Rust + TS tests for `1:0`, `0:1`, `1:1`, `1:N`, `N:1`, deleted origin, no raw `msg-*` chips, no spurious pub/sub wake; live `443x862` & `1440x900` capture; `doctor.sh --strict` & `pre_push_audit.sh --fast`. |
-| **M1.1b** Unified `waiting:<target>` | Sole-owner `WaitTarget` + `store.commit.before` validator + `set_waiting_on` + paired `wait.opened`/`wait.resolved` + optional `waiting_on` on `store_reply`/`task_*`/`goal_upsert` + review and terminal-close auto-clear + event-driven `services` observer + `pulse.collect.waiting` in `plugins/swarm`; retire redundant `src/inbox.rs` helpers in `plugins/services` with zero `"waiting:"` strings outside `plugins/swarm` (`plugins/store` untouched); typed `WaitTarget` `waiting_on` projections in `ui/src` (`/api/feed`, `/api/inbox`, `/api/threads/*`, `/api/tasks*`) and follow-on Chat `Waiting on me` toggle, `waiting:me`/`waiting:@<agent>` filter, provenance rollup, and one-tap clear in `plugins/swarm/ui/`. | Rust + TS tests for `WaitTarget` and commit-time rejection of malformed `waiting:*` (incl. RPC/UI/OOP), multi-target CAS idempotency, `wait.opened`/`wait.resolved` wakes (`external:*` and self-wake suppression), review/terminal auto-clear, event-driven `services` `get_input`/approval/elevation lifecycle (incl. fast resolve & standalone `services` without `swarm`), zero raw `"waiting:"` parsing outside `plugins/swarm`, restart durability, and deduplicated Chat provenance rollup; `doctor.sh --strict` & `pre_push_audit.sh --fast`. |
-| **M1.2** `plugins/tasks` core | New `plugins/tasks/` (`Tasks`, 7-variant `TaskStatus`, `tasks:seq`, `tasks:dag_epoch`, fail-closed `task_dag`, batched domain rollup, `task_*` tools incl. `task_update(waiting_on=...)` delegating to `swarm`'s optional `set_waiting_on` hook, `[plugins.tasks]` + `waiting_on_me` badge evaluator, `plugin.toml`, `impromptu-tasks`), plus `OSS_BUILTIN_PLUGIN_NAMES` and `BuiltinEntry` registration in `imp/src/builtins.rs`. | Unit/integration tests (memory + SQLite + OOP parity): cycles, cross-axis deadlocks, concurrent `dag_epoch` CAS race, depth-8 single-commit rollup, reopen, last-child removal, `waiting:*` orthogonality & explicit error on `waiting_on` without `swarm`, badge presets & no double-count, zero `"waiting:"` strings, zero `swarm`/`flywheel` deps. |
-| **M1.3** Migration & dual-read | `task_migrate` + `tasks/migrate` RPC; delegating `task_*`/`goal_upsert`/`node_readiness` shims & disable `GoalSync` auto-wrappers in `plugins/swarm`; leaf-only + selector dispatch in `TaskDispatcher`; leaf-only `ReviewGate`; dual-read in `plugins/flywheel` & `plugins/feedback`. | Snapshot migration tests (0/1/`>=2`-child `goal-auto-*`, `goal-autoh-*`, `waiting_on_human` via `set_waiting_on` + `swarm` terminal `waiting:*` cleanup + deferred record without `swarm`, multi-parent `step_of`, `blocks`, `> 500` nodes, 2nd-run 0-diff idempotency, live concurrent update CAS retry, dummy-child `LandingGate` bypass veto). |
-| **M1.4** API & `pulse` | `ui/src/api_tasks.rs` (`/api/tasks*`, typed `waiting_on` & `descendant_waiting` via `impromptu_swarm`'s `WaitTarget`, `waiting` filter, `PATCH` `waiting_on`, cursor pagination, `client_op_id`, `store_id`), `pulse.collect.tasks` + `pulse.signal` in `plugins/tasks`. | API integration tests (multi-store, pagination, `waiting_on` patch, deduplicated `services` approval/`get_input` and provenance rollup, zero raw `"waiting:"` parsing in `ui/src`) and `pulse` pull/push tests (incl. `pulse.collect.waiting` and external-wait stall skip, with and without `Pulse`/`Swarm` installed). |
-| **M2.1** Nav tab & badge | `ChromeIndicator.count` + `buildNavSlot` badge (`topbar.ts`, `bottombar.ts`), `badge.css` solid `warn` fix, `target` in `icon.ts`, `WorkbenchView::Tasks` (`[[ui.pages]]` `order = 30`, keeping standalone `flywheel` at `order = 35` when `plugins/flywheel` is loaded), `default.layout.json` (`tasks` split, `maxKeepAlive: 6`, `task` param), `order` `30/35/40/50` across `tasks`/`flywheel`/`swarm`/`models`, `hasDetailRoute`/`goBack`, eager badge in `plugins/tasks/ui/index.ts`. | Unit + live headless captures at `375x812`, `443x862`, `768x1024`, and `1440x900` with `Chat`, `Tasks`, and `Agents` all at `99+` and at `0` (with and without `plugins/flywheel` loaded), `Back` enabled/disabled, safe-area insets, `>= 44px` tap targets, 0 overflow, gzip budgets green. |
+| **M1.1** Provenance | `derived_from` edge (`isolated_edge_kinds`), `origin_message_id`/`origin_thread_id`/`add_origins` on `task_*` & `goal_upsert`, `O(page_size)` `derived_tasks` in `ui/src/api_feed.rs`, live message chip + Chat `Working` filter hook in `packages/swarm/ui/`. | Rust + TS tests for `1:0`, `0:1`, `1:1`, `1:N`, `N:1`, deleted origin, no raw `msg-*` chips, no spurious pub/sub wake; live `443x862` & `1440x900` capture; `doctor.sh --strict` & `pre_push_audit.sh --fast`. |
+| **M1.1b** Unified `waiting:<target>` | Sole-owner `WaitTarget` + `store.commit.before` validator + `set_waiting_on` + paired `wait.opened`/`wait.resolved` + optional `waiting_on` on `store_reply`/`task_*`/`goal_upsert` + review and terminal-close auto-clear + event-driven `services` observer + `pulse.collect.waiting` in `packages/swarm`; retire redundant `src/inbox.rs` helpers in `packages/services` with zero `"waiting:"` strings outside `packages/swarm` (`packages/store` untouched); typed `WaitTarget` `waiting_on` projections in `ui/src` (`/api/feed`, `/api/inbox`, `/api/threads/*`, `/api/tasks*`) and follow-on Chat `Waiting on me` toggle, `waiting:me`/`waiting:@<agent>` filter, provenance rollup, and one-tap clear in `packages/swarm/ui/`. | Rust + TS tests for `WaitTarget` and commit-time rejection of malformed `waiting:*` (incl. RPC/UI/OOP), multi-target CAS idempotency, `wait.opened`/`wait.resolved` wakes (`external:*` and self-wake suppression), review/terminal auto-clear, event-driven `services` `get_input`/approval/elevation lifecycle (incl. fast resolve & standalone `services` without `swarm`), zero raw `"waiting:"` parsing outside `packages/swarm`, restart durability, and deduplicated Chat provenance rollup; `doctor.sh --strict` & `pre_push_audit.sh --fast`. |
+| **M1.2** `packages/tasks` core | New `packages/tasks/` (`Tasks`, 7-variant `TaskStatus`, `tasks:seq`, `tasks:dag_epoch`, fail-closed `task_dag`, batched domain rollup, `task_*` tools incl. `task_update(waiting_on=...)` delegating to `swarm`'s optional `set_waiting_on` hook, `[plugins.tasks]` + `waiting_on_me` badge evaluator, `plugin.toml`, `impromptu-tasks`), plus `OSS_BUILTIN_PLUGIN_NAMES` and `BuiltinEntry` registration in `imp/src/builtins.rs`. | Unit/integration tests (memory + SQLite + OOP parity): cycles, cross-axis deadlocks, concurrent `dag_epoch` CAS race, depth-8 single-commit rollup, reopen, last-child removal, `waiting:*` orthogonality & explicit error on `waiting_on` without `swarm`, badge presets & no double-count, zero `"waiting:"` strings, zero `swarm`/`flywheel` deps. |
+| **M1.3** Migration & dual-read | `task_migrate` + `tasks/migrate` RPC; delegating `task_*`/`goal_upsert`/`node_readiness` shims & disable `GoalSync` auto-wrappers in `packages/swarm`; leaf-only + selector dispatch in `TaskDispatcher`; leaf-only `ReviewGate`; dual-read in `packages/flywheel` & `packages/feedback`. | Snapshot migration tests (0/1/`>=2`-child `goal-auto-*`, `goal-autoh-*`, `waiting_on_human` via `set_waiting_on` + `swarm` terminal `waiting:*` cleanup + deferred record without `swarm`, multi-parent `step_of`, `blocks`, `> 500` nodes, 2nd-run 0-diff idempotency, live concurrent update CAS retry, dummy-child `LandingGate` bypass veto). |
+| **M1.4** API & `pulse` | `ui/src/api_tasks.rs` (`/api/tasks*`, typed `waiting_on` & `descendant_waiting` via `impromptu_swarm`'s `WaitTarget`, `waiting` filter, `PATCH` `waiting_on`, cursor pagination, `client_op_id`, `store_id`), `pulse.collect.tasks` + `pulse.signal` in `packages/tasks`. | API integration tests (multi-store, pagination, `waiting_on` patch, deduplicated `services` approval/`get_input` and provenance rollup, zero raw `"waiting:"` parsing in `ui/src`) and `pulse` pull/push tests (incl. `pulse.collect.waiting` and external-wait stall skip, with and without `Pulse`/`Swarm` installed). |
+| **M2.1** Nav tab & badge | `ChromeIndicator.count` + `buildNavSlot` badge (`topbar.ts`, `bottombar.ts`), `badge.css` solid `warn` fix, `target` in `icon.ts`, `WorkbenchView::Tasks` (`[[ui.pages]]` `order = 30`, keeping standalone `flywheel` at `order = 35` when `packages/flywheel` is loaded), `default.layout.json` (`tasks` split, `maxKeepAlive: 6`, `task` param), `order` `30/35/40/50` across `tasks`/`flywheel`/`swarm`/`models`, `hasDetailRoute`/`goBack`, eager badge in `packages/tasks/ui/index.ts`. | Unit + live headless captures at `375x812`, `443x862`, `768x1024`, and `1440x900` with `Chat`, `Tasks`, and `Agents` all at `99+` and at `0` (with and without `packages/flywheel` loaded), `Back` enabled/disabled, safe-area insets, `>= 44px` tap targets, 0 overflow, gzip budgets green. |
 | **M2.2** `Global`, `Explore`, list-detail drawer & keyboard | Replace legacy `attention \| global` board (`0 LOC` in `core/` and `imp/`) with strictly two-tab `Global \| Explore` (keeping `Pipeline` & `Project Health` in standalone `/?view=flywheel`): `Global` (default: 4 typed `Needs You` buckets `decision \| review \| triage \| stalled` with 1-line ask, blast radius `unblocks N tasks`, inline `Decide` / `Approve` / `Accept` / `Reject` / `Defer`, optional `tasks.attention` peer triage, strict autonomous-handoff noise rule, and empty "Nothing needs you — N running, M in merge train" strip; collapsible `Blocked / Stalled`, `In Progress` with owner + live `active_form` + age, `In Review` with reviewer + round, `Approved -> Merge Train` collapsed into expandable `batch:<id> · K <phase>` pill with graceful non-flywheel fallback, compact `Todo`, and collapsed `Done` "N landed (30m) · M (24h) — expand"; legacy `tab=attention` and unknown `tab` values incl. `tab=pipeline` -> `tab=global`), `Explore` (active-by-default Goal/Epic/Thread workstream cards with `k/N done` progress bar, active agents, critical-path blocker badge, show-completed toggle, expandable inline dependency chain/mini-DAG over typed `depends_on`/`blocks` and `subtask_of`/`child_of` edges, and `Area / Plugin`, `Attention Reason`, `Owner / Role` facets), list-detail right drawer (`tasks.detail`: quick actions, thread, change/diff card, typed edges, preserved scroll/filter state), `PageSearchSource` for `<imp-omnibox mode="search">`, `1`/`2`, `j`/`k`, `Enter`, `/`, `Escape` keyboard navigation (no key `3`, no `/api/tasks/pipeline`, and standalone `/?view=flywheel` untouched), and `/api/tasks` + `/api/tasks/summary` + `[plugins.tasks.sla]` projections (plus `peel_count` stamping on conflict peel). | Rust + TS tests for all 4 `attention_reason` buckets, autonomous worker/reviewer/merge-train exclusion + stall promotion, empty `Needs You` strip, `Merge Train` batch pill + non-flywheel fallback, `Done` 30m/24h counter + cursor expand, workstream grouping + mini-DAG + facets + show-completed, unknown/`attention`/`pipeline` tab -> `tab=global` normalization, standalone `/?view=flywheel` untouched & omitted cleanly when `flywheel` absent, drawer scroll/filter preservation, `1`/`2`/`j`/`k`/`Enter`/`/`/`Escape` (no `3`, incl. editable/IME guard), zero raw `"waiting:"` outside `swarm`, zero `tasks -> flywheel` coupling + live `375x812`, `443x862`, `1440x900` captures (0 overflow); `doctor.sh --strict` & `pre_push_audit.sh --fast`. |
 | **M2.3** `tasks.detail` chat parity & omnibox polish | Shared `discussion_thread_id` parity with Chat, lazy `0:1` thread creation, `1:N` scoping + `Show full thread`, `WorkbenchOmniboxTarget` `task`, `tasks.omnibox` (`?`), `/tasks` & `/task`, and Chat provenance chip deep-link into the `Tasks` right drawer (`/?view=tasks&task=<id>`). | Unit + live E2E checks: bidirectional Chat <-> drawer replies, inline `Decide`/`Approve` clearing `waiting:human:<id>` in both views, `0:1` creates no post until first send, mobile non-autofocus, `Back` unwinds `task -> focus -> root`. |
 | **M3.1** Self-organizing DAG | `task_organize`, deterministic signals, `task_proposal` nodes, `parent_lock` & `grouping_exclusions`, 1-tap `Ungroup`/`Rename` & proposal `Accept`/`Dismiss` (ship `propose_only` verification, enable `hybrid`). | Tests: `min_cluster_size = 3`, threshold bands, zero silent heuristic `depends_on`, sticky human ungroup/reparent across repeated sweeps, dismissed proposal never returns, `max_open_proposals` cap. |
@@ -1835,20 +1852,22 @@ on re-run:
 <!-- enableFinding(LINE_OVER_80) -->
 
 **M3 cutover status note:** Canonical CRUD/DAG ownership and `M3.3` shim
-retirement are complete: `plugins/tasks` (`impromptu_tasks`) is the sole owner
+retirement are complete: `packages/tasks` (`impromptu_tasks`) is the sole owner
 of `task_*` CRUD/review tools (`expose_task_crud = true` by default, `[ui]`
 enabled, and `x-section` manifest contracts declared on `tasks`, `task_dag`,
 `task_organize`, and `task_freshness`) and `TaskDag`, with zero `swarm` or
 `flywheel` dependencies and zero raw `"waiting:"` strings in
-`plugins/tasks/src/`. `review_task_in_store` emits `task.reviewed`, and
-`plugins/swarm` (`src/waiting.rs`) solely reconciles `waiting:*`, `attention:*`,
+`packages/tasks/src/`. `review_task_in_store` emits `task.reviewed`, and
+`packages/swarm` (`src/waiting.rs`) solely reconciles `waiting:*`,
+`attention:*`,
 `awaits` edges, and `wait.{opened,resolved}` events (with `ui/src/api_inbox.rs`
 clearing the responding human's wait via `set_waiting_on_typed` when `Swarm`
-after-commit hooks are absent). Legacy `plugins/swarm` `goal_sync`,
+after-commit hooks are absent). Legacy `packages/swarm` `goal_sync`,
 `goal_upsert`, duplicate `task_create`/`task_update`/`TaskDag`/`task_dag`/
 `TaskStatus`/`detect_dependency_cycle`/defect-rollup definitions, and
 `goal_pm.rs` (`goal_pm_test.rs`) are deleted; scoped PM shepherding lives in
-`plugins/swarm/src/task_shepherd.rs` (`tests/task_shepherd_test.rs`), preserving
+`packages/swarm/src/task_shepherd.rs` (`tests/task_shepherd_test.rs`),
+preserving
 legacy `goal`/`step_of`/`blocks` read-compatibility and persisted
 `binding = "goal_shepherd"` / `goal.pm_receipt` wire names. The `M3.2`
 audit-noise cutover (removing the `wake_router.rs` `[task] ` / `[goal] ` prefix
@@ -1880,11 +1899,11 @@ filter) remains tracked separately before flipping this spec's overall status to
 | Task in both `Needs You` and a lifecycle stage (or matching `> 1` bucket) | Precedence `decision > review > triage > stalled` assigns at most one bucket; when unfiltered, rendered once in `Needs You` with its explicit `TaskStatus` badge while its stage header keeps the true total (`· K in Needs You`) matching `/api/tasks/summary`; filtering to a single `status` or `filter=stage:*` lists every matching task in its stage. |
 | `approved` leaf inside a partially done container or multi-task batch | Parent rolls up to `in_progress` (§3.5 rule 7), yet `Pipeline` counts the leaf in the `Approved` stage chevron and `Submit` lane batch history (`focus=batch:<id>` / `lane:train`, degrading cleanly to an unconfigured `Submit` lane when `flywheel` is absent) and `Explore`'s workstream progress bar keeps `approved` distinct. |
 | Inline `Defer` snooze vs. fresh escalation | Setting `deferred_until_ms > now_ms` suppresses the item from `Needs You` and `needs_you` badge until `now_ms >= deferred_until_ms` or a strictly newer `wait.opened`, `review.requested`, `circuit-open`, or conflict peel arrives. |
-| Legacy `tab=global` / `tab=attention` / `tab=auto` / `tab=health`, unknown `tab`, or `/?view=flywheel` link | In `Tasks`, legacy `tab=global`, `tab=attention`, `tab=auto`, and any unknown `tab` normalize via `replace` to `/?view=tasks&tab=pipeline` preserving `task`, `store_id`, `focus`, `scope`, `status`, `filter`, and `q` (no extra history entry, so `Back` never loops); retired `tab=health` also normalizes via `replace` to `/?view=tasks&tab=pipeline`, clearing stale `focus`, `section`, `executor`, and `source` while preserving `task`, `store_id`, and `window` without loading `flywheel`; `tab=pipeline` and `tab=explore` open directly. `/?view=flywheel` and `/flywheel` (`nav = "none"`) open standalone `Flywheel` directly when `plugins/flywheel` is enabled (forwarding only legacy pipeline and `task:` targets via `replace` to `tab=pipeline` / `task=<id>` when `Tasks` is enabled), and omit cleanly when `plugins/flywheel` is absent ([`workbench.md`](workbench.md) §7.3). |
+| Legacy `tab=global` / `tab=attention` / `tab=auto` / `tab=health`, unknown `tab`, or `/?view=flywheel` link | In `Tasks`, legacy `tab=global`, `tab=attention`, `tab=auto`, and any unknown `tab` normalize via `replace` to `/?view=tasks&tab=pipeline` preserving `task`, `store_id`, `focus`, `scope`, `status`, `filter`, and `q` (no extra history entry, so `Back` never loops); retired `tab=health` also normalizes via `replace` to `/?view=tasks&tab=pipeline`, clearing stale `focus`, `section`, `executor`, and `source` while preserving `task`, `store_id`, and `window` without loading `flywheel`; `tab=pipeline` and `tab=explore` open directly. `/?view=flywheel` and `/flywheel` (`nav = "none"`) open standalone `Flywheel` directly when `packages/flywheel` is enabled (forwarding only legacy pipeline and `task:` targets via `replace` to `tab=pipeline` / `task=<id>` when `Tasks` is enabled), and omit cleanly when `packages/flywheel` is absent ([`workbench.md`](workbench.md) §7.3). |
 | Remembered per-view filter matches `0` tasks on return | Restores the saved filter and active topbar `filter` indicator via `replace` and renders a calm filtered-empty `<imp-state-card>` with one-tap `Clear filter` (never looking like lost data); explicit clear or sign-out wipes the saved entry. |
 | `Explore` typed-edge aliases, missing `focus`, or cross-workstream blocker | Dual-reads `subtask_of`/`child_of` (and cutover `step_of`) plus `depends_on` and inverted `blocks` without duplicating tasks across workstreams; cross-workstream blockers appear in the critical-path badge and as clickable `↗` stub pills; missing/deleted `focus` shows a calm state with 1-tap return to root. |
 | Drawer open + keyboard `1`/`2`/`j`/`k`/`Enter`/`/`/`Escape` during text input | Opening/closing `tasks.detail` preserves exact `<imp-scroll>` offset, expanded batches/workstreams, and facets; single-key shortcuts (`1`/`2` for `Pipeline`/`Explore`, `j`/`k`, `/`, leaving `3` unbound) are suppressed whenever focus is editable, IME is composing, modifiers are held, or a modal/search overlay is open. |
-| `plugins/flywheel` absent, disabled, or out of scope | Standalone `Flywheel` (`/?view=flywheel`) and `/flywheel` omit completely with zero nav icon, mounted dashboard pane, or `/api/flywheel/*` errors; `Tasks` (`Pipeline \| Explore` + list-detail drawer) operates cleanly with `merge_train: null`, empty peer `triage_items` (and non-matching peer `triage_items` filtered out under `area:*`/`channel:*`/`tag:*`/`waiting:me` `scope` when enabled), a `0px` empty `Needs You` strip, and calm unconfigured `Submit`/`Promote` lanes in `Pipeline`. |
+| `packages/flywheel` absent, disabled, or out of scope | Standalone `Flywheel` (`/?view=flywheel`) and `/flywheel` omit completely with zero nav icon, mounted dashboard pane, or `/api/flywheel/*` errors; `Tasks` (`Pipeline \| Explore` + list-detail drawer) operates cleanly with `merge_train: null`, empty peer `triage_items` (and non-matching peer `triage_items` filtered out under `area:*`/`channel:*`/`tag:*`/`waiting:me` `scope` when enabled), a `0px` empty `Needs You` strip, and calm unconfigured `Submit`/`Promote` lanes in `Pipeline`. |
 | Personal / `cos` task in shared `main` Store | Freeform `personal` / `cos` tags stay inert for search and filtering; exclude a shared-Store task from `TaskDispatcher` explicitly via `manual` (or another lifecycle hold) or a configured `[swarm.dispatch]` `channel`/`channels` or typed `namespace:value` tag selector. Visible in `Tasks` (`Pipeline \| Explore`), and `area:`/`channel:`/`tag:`-scoped views (e.g. `area:cos` or `channel:cos`) filter out non-matching `flywheel` peer `triage_items`. |
 
 <!-- mdformat on -->
@@ -1899,7 +1918,7 @@ filter) remains tracked separately before flipping this spec's overall status to
     horizontal across the full `<= 768px` `nav-stack` range? *Recommended:* keep
     `600` unless tablet dogfooding prefers a bottom bar at `600-768px`; both
     render `Tasks` immediately after `Chat` (and keep standalone `Flywheel` at
-    `order = 35` when `plugins/flywheel` is loaded) with `>= 44px` targets on
+    `order = 35` when `packages/flywheel` is loaded) with `>= 44px` targets on
     `375px`+ viewports.
 2.  **`include_proposals` in default `needs_you` badge:** Count pending
     `task_proposal`s (under `triage`) in the default badge (`true`, so ambiguous
@@ -1917,16 +1936,16 @@ filter) remains tracked separately before flipping this spec's overall status to
 4.  **`pending_change` vs. `pending_cl`:** Standardize new `task_update` input
     on vendor-neutral `pending_change` / `submitted_change` with `serde(alias)`
     for `pending_cl` / `submitted_cl` during cutover? *Recommended:* yes,
-    keeping `plugins/tasks` VCS-agnostic while staying compatible with
+    keeping `packages/tasks` VCS-agnostic while staying compatible with
     `LandingGate` and `TaskDispatcher`.
 5.  **Manifest-level tag-prefix contracts (`owns_tags` / `reads_tags`):** With
-    `plugins/swarm` locked in as sole owner of `waiting:*` via `WaitTarget`,
+    `packages/swarm` locked in as sole owner of `waiting:*` via `WaitTarget`,
     should `plugin.toml` and `verifiers/doctor.sh` also declare and audit
     `owns_tags` / `reads_tags` (alongside `emits` / `consumes` and
     `isolated_edge_kinds`) across all shared tag prefixes (`status:*`,
     `channel:*`, `role:*`, `waiting:*`), plus generic plugin-declared
     `mutable_tag_prefixes` for remote OOP stores? *Recommended:* evaluate in a
-    separate cross-plugin contract follow-up, keeping `plugins/store`
+    separate cross-plugin contract follow-up, keeping `packages/store`
     domain-free.
 6.  **`Explore` workstream grouping (resolved):** Group by Workstream across
     container Goal/Epic tasks, shared `origin_thread_id` (`derived_from`) thread
@@ -1939,24 +1958,25 @@ filter) remains tracked separately before flipping this spec's overall status to
 
 -   Embedding `Project Health` (suites, ratchets, triaging, and autofixing)
     inside `Tasks` or retiring standalone `/?view=flywheel` (owned by
-    `plugins/flywheel`, §6.1 & §7.3).
+    `packages/flywheel`, §6.1 & §7.3).
 -   Interactive 2D force-directed graph canvas, Kanban board, Gantt timeline, or
     sprint/OKR ceremony in v1 (future lenses can layer over the same graph).
 -   Surfacing routine autonomous agent/reviewer/merge-train handoffs inside
     `Needs You` before they cross a configured stall or failure threshold.
--   Renaming the backend `plugins/flywheel` crate/plugin, merging code-landing
-    or merge-train policy into `plugins/tasks`, or adding any
-    `plugins/tasks -> plugins/flywheel` dependency or cross-plugin `ui/` import.
+-   Renaming the backend `packages/flywheel` crate/plugin, merging code-landing
+    or merge-train policy into `packages/tasks`, or adding any
+    `packages/tasks -> packages/flywheel` dependency or cross-plugin `ui/`
+    import.
 -   Multi-parent containment DAGs or rigid fixed-depth `Epic/Project/Task`
     schemas.
--   A separate `plugins/inbox` or `plugins/waiting` crate, per-agent mailbox
+-   A separate `packages/inbox` or `packages/waiting` crate, per-agent mailbox
     queue, `waiting_on` edge, task-only `needs_decision` status, bespoke
     `task_decide` tool, raw `"waiting:"` tag formatting/parsing outside
-    `plugins/swarm`, or any task/`waiting:` domain policy inside
-    `plugins/store`.
+    `packages/swarm`, or any task/`waiting:` domain policy inside
+    `packages/store`.
 -   Any edits to `core/` or `imp/` (`0 LOC`), new `Store` ORM tables, or
-    mandatory LLM calls inside `plugins/tasks`.
+    mandatory LLM calls inside `packages/tasks`.
 -   Silent heuristic `depends_on` edges or auto-merging duplicate tasks without
     approval.
--   Any runtime edits to `core/`, `imp/`, `plugins/`, `ui/`, or `verifiers/` in
+-   Any runtime edits to `core/`, `imp/`, `packages/`, `ui/`, or `verifiers/` in
     this spec change.

@@ -1,8 +1,8 @@
 ---
 title: Unified UI, Package, and All-Process Hot Reload & Self-Update
-status: review
+status: active
 summary: Unified update detection, opt-in prompts with defer-to-Settings, single-command supervision, zero-config bootstrap, isolated LKG self-rebuild, and durable-turn pause/stop/restart/rehydrate across UI, packages, and server processes.
-updated: 2026-12-27
+updated: 2026-12-30
 ---
 
 # Unified UI, Package, and All-Process Hot Reload & Self-Update
@@ -12,24 +12,24 @@ opt-in user prompting with persistent defer-to-Settings actionability,
 single-command local supervision (`imp` / `imp up`), zero-config first-run
 bootstrap, isolated self-rebuild/artifact staging, and crash-safe
 **Pause -> Stop -> Atomic Swap -> Restart -> Rehydrate -> Rollback** across
-Impromptu's decoupled triad (`imp state` [alias `imp store`], `imp ui`,
+Impromptu's decoupled triad (`imp state`, `imp ui`,
 `imp agent`) and out-of-process (`OOP`) package children.
 
-**Status:** Review (authoritative contract anchored to `HEAD` primitives in
-`ui/src/{hot_reload,upgrade,api_ops,server}.rs`,
-`plugins/services/src/auto_update*.rs`,
-`plugins/workbench/ui/{shell,versions,provider_onboarding}.ts`,
-`plugins/turn/src/durable_journal.rs`,
-`plugins/agents/src/{command_loop,queued_inputs}.rs`,
-`imp/src/{host_commands,ui_static,store_server}.rs`,
-`imp/src/cli/{mod,setup,upgrade}.rs`, and `mobile/src/ui_bundle.ts`). All types,
-endpoints, CLI flags, and Store nodes not yet present at `HEAD` are marked
-`[planned]`.
+**Status:** Active (`imp up` triad supervision, clean `(re)start`,
+`imp/src/supervise/`, LKG slots, and `imp upgrade` are landed; anchored to
+`packages/services/src/auto_update*.rs`,
+`packages/workbench/ui/{shell,versions,provider_onboarding}.ts`,
+`packages/turn/src/durable_journal.rs`,
+`packages/agents/src/{command_loop,queued_inputs}.rs`,
+`imp/src/{supervise,host_commands,ui_static,store_server}.rs`,
+`imp/src/cli/{mod,lifecycle,setup,upgrade}.rs`, and `mobile/src/ui_bundle.ts`;
+references below to pre-cutover `ui/src/{hot_reload,upgrade,api_ops,server}.rs`
+are historical). Remaining unshipped items are marked `[planned]`.
 
 **Conventions:** `MUST`, `MUST NOT`, `SHOULD`, and `MAY` follow RFC 2119.
-Terminology aligns with both current `HEAD` (`imp store`, `plugins/`) and the
-5-directory open-source layout (`core/`, `imp/`, `ui/`, `skills/`, `packages/`,
-with `imp state` and `imp pkg` aliases).
+Terminology follows the current `HEAD` layout (`core/`, `imp/`, `ui/`,
+`skills/`, `packages/`) and 10-command CLI (`imp {up,down,status,upgrade}`,
+`imp {state,ui,agent}`, `imp {pair,secret,pkg}`).
 
 Pair with [`service-topology.md`](./service-topology.md),
 [`multiplayer-and-durable-turns.md`](./multiplayer-and-durable-turns.md),
@@ -46,10 +46,11 @@ Today Impromptu already possesses strong building blocks for updates and hot
 reload, yet four structural gaps prevent a seamless end-to-end user experience:
 
 1.  **UI updates and server/package updates are disconnected:**
-    `createHotReloadController` (`plugins/workbench/ui/shell.ts`) prompts with a
+    `createHotReloadController` (`packages/workbench/ui/shell.ts`) prompts with
+    a
     floating `"Update available"` toast on `ui_build_id` / Service Worker
     changes, while server updates live silently inside `Settings -> Versions &
-    Updates` (`plugins/workbench/ui/versions.ts`) behind `GET /api/version`
+    Updates` (`packages/workbench/ui/versions.ts`) behind `GET /api/version`
     without a unified opt-in prompt, invasiveness label, or server apply button.
 2.  **Legacy monolithic `ui/src/upgrade.rs` vs. decoupled Option B triad:**
     `ui/src/api_ops.rs` (`POST /api/upgrade`, `POST /api/restart`,
@@ -59,10 +60,10 @@ reload, yet four structural gaps prevent a seamless end-to-end user experience:
     `imp/src/host_commands.rs` routes `upgrade.status` / `upgrade.plan` /
     `upgrade.apply` through `imp agent` (`DoorClass::OneWay` with verified
     human `approval_ref`). Notice also a live `HEAD` mismatch:
-    `plugins/workbench/ui/versions.ts:458` dispatches `op: 'upgrade.check'`
+    `packages/workbench/ui/versions.ts:458` dispatches `op: 'upgrade.check'`
     whereas `imp/src/host_commands.rs:76` registers `upgrade.status`.
 3.  **Busy-agent deferral instead of pause -> checkpoint -> rehydrate:**
-    `AutoUpdateRunner` (`plugins/services/src/auto_update.rs`) checks
+    `AutoUpdateRunner` (`packages/services/src/auto_update.rs`) checks
     `probe_busy_live_agents` (`auto_update_ops.rs`) and merely aborts/defers
     whenever any agent is active, rather than draining new starts, parking
     in-flight turns onto `goal-1481`'s `turn_checkpoint:<turn_id>` journal,
@@ -81,7 +82,7 @@ reload, yet four structural gaps prevent a seamless end-to-end user experience:
     guides first-run setup in three quick Web UI steps.
 2.  **Three-Tier Unified Update Classification & Detection:** Detect updates in
     both **source-checkout mode** (`git`/local tree) and **release-artifact
-    mode** (`GitHub Release` + signed OTA UI bundle + `imp pkg update`),
+    mode** (`GitHub Release` + signed OTA UI bundle + `imp pkg install`),
     classified into **Tier 1 (Seamless UI Reload)**, **Tier 2 (Package Slot
     Reload)**, and **Tier 3 (Invasive Server / Triad Restart)**.
 3.  **One Opt-In UX + Persistent Defer-to-Settings:** Surface UI, Package, and
@@ -98,10 +99,10 @@ reload, yet four structural gaps prevent a seamless end-to-end user experience:
 
 ### Non-Goals & Guardrails
 
--   **`imp state` (`imp store`) remains strictly passive (`INV-TOPO-01`):**
+-   **`imp state` remains strictly passive (`INV-TOPO-01`):**
     `imp state` MUST NOT spawn processes, invoke `cargo build`, or supervise
     workers. Process orchestration lives strictly in `imp` / `imp up`
-    (`imp supervise` `[planned]`), `systemd`/`launchd`, and `imp agent`'s
+    (`imp/src/supervise.rs`), `systemd`/`launchd`, and `imp agent`'s
     host-command boundary (`upgrade.*`).
 -   **`imp ui` never holds Store/DB credentials or build authority:** Static
     `imp ui` serves assets and optional blind `/stores/<id>/*` pass-through
@@ -120,21 +121,22 @@ reload, yet four structural gaps prevent a seamless end-to-end user experience:
 
 ## 2. Single-Command Supervision & Zero-Config First-Run Bootstrap
 
-### 2.1 Built-In Triad Supervisor (`imp` / `imp up` + `imp service install`)
+### 2.1 Built-In Triad Supervisor (`imp up` + `imp up --service`)
 
 Users MUST NOT have to start three terminal windows or wire ports/tokens by
 hand to run Impromptu locally:
 
--   **Single-command hardcoded quick-start (`imp` or `imp up` `[planned]`):**
-    Running bare `imp` (or `imp up`) executes a **deliberately simple, hardcoded
-    quick-start supervisor** (`SuperviseRunner` `[planned]` inside `imp/`,
-    strictly external to `imp state`) with **zero fleet-config DSL**. It always
-    launches the exact three-process personal stack (`state`, **one `lead` agent
-    speaking `packages/swarm`**, and `ui`):
+-   **Single-command hardcoded quick-start (`imp up`, clean `(re)start`):**
+    Running `imp up` executes a **deliberately simple, hardcoded
+    quick-start supervisor** (`imp/src/supervise.rs`, strictly external to
+    `imp state`) with **zero fleet-config DSL**, cleanly restarting an
+    already-running instance. It always launches the exact three-process
+    personal stack (`state`, **one live `lead` agent speaking
+    `packages/swarm`**, and `ui`):
     1.  **Idempotent bootstrap:** Ensures `$XDG_CONFIG_HOME/impromptu/` and
         `$XDG_STATE_HOME/impromptu/{slots,run,backups}/` exist without
-        overwriting any existing `config.toml` or `store.db` (`imp setup init`
-        semantics in `imp/src/cli/setup.rs`).
+        overwriting any existing `config.toml` or `store.db` (auto-configured
+        on first run; `imp/src/cli/setup.rs`, or `imp up --setup`).
     2.  **Slot resolution:** Resolves `$XDG_STATE_HOME/impromptu/slots/current`
         (if initialized via self-update/installer) or the running executable
         path as the active binary root.
@@ -155,13 +157,14 @@ hand to run Impromptu locally:
         Web UI URL (or prints the loopback/Tailscale URL). Additional worker
         agents or custom fleets stay outside `imp up` (spawned dynamically by
         `packages/swarm` / `packages/imp` or explicit process invocations).
-    5.  **Unified CLI surface (`EngineCommand::Upgrade`):** Reuses existing
-        `imp upgrade {check, sync, rollback}` (`imp/src/cli/mod.rs:181`) and
-        `imp setup {init, service, tailscale}` (`imp/src/cli/setup.rs`) rather
-        than creating parallel top-level update verbs (`imp service install`
-        `[planned]` MAY be exposed as an ergonomic alias for
-        `imp setup service`).
--   **Always-on OS service (`imp setup service` `[HEAD]`):** Generates a user
+    5.  **Unified CLI surface (`Lifecycle:`):** Exposes
+        `imp upgrade [--check | --rollback | --status | --version <TAG> |
+        --force | --dry-run]` (`imp/src/cli/upgrade.rs`),
+        `imp up [--setup | --service | --tailscale | --pair]`,
+        `imp down [--uninstall-service|--tailscale-off]`, and
+        `imp status [--check|--strict]` rather than parallel top-level setup or
+        service verbs.
+-   **Always-on OS service (`imp up --service`):** Generates a user
     `systemd --user` unit (`impromptu.service`) or macOS `launchd` plist
     (`dev.impromptu.server`) whose `ExecStart` / `ProgramArguments` invokes the
     same supervisor entrypoint (`<slots>/current/bin/imp up --supervised`) so
@@ -182,7 +185,7 @@ First-run startup MUST succeed with **zero hand-authored `config.toml`**:
         auto-minted local `Owner` session cookie/token for loopback browser
         boot.
 2.  **Minimal 3-Step Guided Web UI Onboarding (`[planned]` extension to
-    `plugins/workbench/ui/provider_onboarding.ts`):** On first visit when zero
+    `packages/workbench/ui/provider_onboarding.ts`):** On first visit when zero
     model providers are configured, the Web UI opens a compact 3-step onboarding
     sheet (all steps skippable once one provider is ready):
     -   **Step 1 — Model Provider (Auto-Detect or 1-Key Paste):** Queries
@@ -244,7 +247,7 @@ invasiveness tier required or allows applying lower-tier updates independently):
 | Tier | Component Scope | User Disruption | Mechanism | Auth Required |
 |---|---|---|---|---|
 | **Tier 1: Seamless UI Reload** | CSS-only (`cssOnly`), Web UI JS/HTML/SW (`ui_build_id`), or iOS Zone B signed OTA bundle (`ui-bundle-manifest.json`) | **None / Minimal:** CSS swaps in-place (`0 ms`); JS/HTML reloads tab while preserving route, scroll, and unsent composer drafts; zero agent pause. | `createHotReloadController` (`shell.ts`), SW precache swap, `mobile/src/ui_bundle.ts` | Any signed-in UI client (asset reload is client-local) |
-| **Tier 2: Package Slot Reload** | `imp.view@1` (`*.view.json`), `skills/` (`SKILL.md`), or OOP `package` child (`tool`, `protocol`, `agent` slot) | **Scoped:** Live views/skills patch via Store CAS (`0` restart); OOP child drains in-flight calls and restarts **only** that child PID; `imp state` & `imp ui` stay up. | `PluginReloadHandle` (`core/src/plugin/reload.rs`), `imp pkg update` / `imp install` | `Owner` (`DoorClass::OneWay` when `policy_overlay` or binaries change) |
+| **Tier 2: Package Slot Reload** | `imp.view@1` (`*.view.json`), `skills/` (`SKILL.md`), or OOP `package` child (`tool`, `protocol`, `agent` slot) | **Scoped:** Live views/skills patch via Store CAS (`0` restart); OOP child drains in-flight calls and restarts **only** that child PID; `imp state` & `imp ui` stay up. | `PluginReloadHandle` (`core/src/plugin/reload.rs`), `imp pkg install` | `Owner` (`DoorClass::OneWay` when `policy_overlay` or binaries change) |
 | **Tier 3: Invasive Server / Triad Restart** | `imp` binary (`imp state`, `imp ui`, `imp agent`), compiled-in core/packages, or Store schema migration | **Invasive (Brief Pause):** Builds/stages candidate slot -> pauses new turns -> checkpoints active turns -> stops triad -> swaps `current` symlink -> restarts & rehydrates all processes. | `UpdateCatalog` + `upgrade.apply` (`DoorClass::OneWay`) + `SuperviseRunner` + `StoreTurnJournal` | Strictly `Owner` (`human:<owner>`) + verified `approval_ref` |
 
 <!-- mdformat on -->
@@ -253,7 +256,7 @@ invasiveness tier required or allows applying lower-tier updates independently):
 
 ### 3.2 Dual-Mode Update Detection (`SourceCheckout` vs. `ReleaseArtifact`)
 
-`UpdateDetector` (`plugins/services/src/auto_update.rs`) runs on a unified
+`UpdateDetector` (`packages/services/src/auto_update.rs`) runs on a unified
 cadence (startup + foreground resume throttled to `>= 60 s` + periodic
 background poll `poll_secs`, default `1800 s`, plus local FS watch when
 `[ui].hot_reload = true` in source mode):
@@ -289,7 +292,8 @@ background poll `poll_secs`, default `1800 s`, plus local FS watch when
         `mobile/src/ui_bundle.ts` (`validateUiBundleManifest` +
         `min_app_version` + Ed25519 signature + per-file SHA-256) so
         Web/Desktop/iOS Zone B all share one signed UI bundle contract.
-    -   **Packages (`imp pkg update --dry-run`):** Checks installed
+    -   **Packages (`imp pkg check --lock` / `imp pkg install`):** Checks
+        installed
         `packages.lock.toml` entries against their configured Git/registry
         sources and surfaces available updates through `PluginVersionRegistry`.
 
@@ -362,7 +366,8 @@ standalone/legacy callers.
 
 Both UI updates and Server/Package updates MUST flow through **one** unified
 client controller (`createHotReloadController` extended into
-`createUnifiedUpdateController` `[planned]` in `plugins/workbench/ui/shell.ts`):
+`createUnifiedUpdateController` `[planned]` in
+`packages/workbench/ui/shell.ts`):
 
 -   **CSS-only (`Tier 1`, `cssOnly == true`):** Swaps `<link>` stylesheets
     silently in place (`0` toast, `0` reload) unless a higher-tier update is
@@ -413,7 +418,7 @@ rules:
     -   Only a **newer** `ui_build_id` or `server.available_rev` clears the
         dismissal and prompts again.
 2.  **Persistent Actionability in `Settings -> Updates`
-    (`plugins/workbench/ui/versions.ts`):**
+    (`packages/workbench/ui/versions.ts`):**
     Even when dismissed, **both** pending UI and pending Server/Package updates
     remain persistently visible and one-click actionable inside `Settings ->
     Updates`:
@@ -577,7 +582,7 @@ sequenceDiagram
         and checkpoint writes remain open).
     -   Every active `imp agent` turn enters cooperative drain (`drain_timeout`,
         default `15 s`, configurable `5..=60 s`) using `goal-1481`'s
-        `StoreTurnJournal` (`plugins/turn/src/durable_journal.rs`):
+        `StoreTurnJournal` (`packages/turn/src/durable_journal.rs`):
         -   **`DoorClass::Read` / `ToolReplaySafety::Safe` tools:** Cancel via
             `CancellationToken` or allow quick completion within drain budget;
             persist checkpoint phase.
@@ -662,7 +667,7 @@ sequenceDiagram
         schema compatibility), and commits an `InboxNode`
         (`attention:update_rolled_back`) + `UpdateCatalogSnapshot` failure
         summary visible in `Settings -> Updates`.
-    -   Manual recovery remains available via `imp upgrade rollback`.
+    -   Manual recovery remains available via `imp upgrade --rollback`.
 
 --------------------------------------------------------------------------------
 
@@ -682,7 +687,7 @@ sequenceDiagram
 | `INV-UPD-06` | **Remote & transport safety:** Release artifact downloads and update checks MUST enforce strict `https://` (loopback `http://` in tests only), verify Ed25519 signatures + SHA-256 digests, reject path traversal/symlinks, and honor `[upgrade].allow_remote = false` by default. | `validate_release_url`, `ui_bundle.ts`, `upgrade.rs` |
 | `INV-UPD-07` | **Zero-secret logs & errors:** Build logs, `UpdateCatalogSnapshot`, and `InboxNode` rollback alerts MUST scrub secrets, URL userinfo, and private host paths via `redact_secrets` / `sanitize_version_text`. | `auto_update.rs` |
 | `INV-UPD-08` | **Single unified notification & defer-to-Settings:** UI, Package, and Server updates MUST surface through one coalesced prompt mechanism with explicit server-restart invasiveness copy, and every dismissed update MUST stay actionable in `Settings -> Updates` until applied or superseded. | `shell.ts`, `versions.ts` |
-| `INV-UPD-09` | **Backward-compatible `N-1` Store window:** Store migrations MUST take a `VACUUM INTO` snapshot before altering schema and remain readable by `slots/lkg` (`N-1`) so automatic rollback boots cleanly without data loss. | `plugins/store/`, `self-hosting-tiers.md` |
+| `INV-UPD-09` | **Backward-compatible `N-1` Store window:** Store migrations MUST take a `VACUUM INTO` snapshot before altering schema and remain readable by `slots/lkg` (`N-1`) so automatic rollback boots cleanly without data loss. | `packages/store/`, `self-hosting-tiers.md` |
 | `INV-UPD-10` | **Passive `imp state` boundary (`INV-TOPO-01`):** `imp state` MUST NOT spawn processes or run builds; `imp` / `imp up` supervises the triad externally via `supervise.sock` or OS units. | `imp/src/store_server.rs`, `SuperviseRunner` |
 | `INV-UPD-11` | **Isolated `packages/imp` preview bounds:** `packages/imp` `two_way` `start_*`/`stop` tools MUST enforce isolated ports + temp data dirs + owner/TTL tracking (never touching primary triad paths/ports); primary `restart`/`update_apply`/`pkg_*` MUST stay `one_way` + `Owner`-only, and disabling `packages/imp` removes all process tools cleanly. | `packages/imp`, `policy:rbac`, `SuperviseRunner` |
 
@@ -704,7 +709,7 @@ Every invariant above pairs 1:1 with an automated deterministic test oracle:
 |---|---|---|
 | `T-UPD-01` | `INV-UPD-01` | Submit `upgrade.apply` as `Member`, `Guest`, `agent:worker`, and `Owner` without `approval_ref` or with mismatched `target_rev` `params_sha256` -> assert `403`/`E_APPROVAL_REQUIRED` and `0` build processes spawned. |
 | `T-UPD-02` | `INV-UPD-02` | Inject a failing `cargo build` or corrupted artifact SHA-256 -> assert `upgrade_failed` event, `slots/staging-*` removed, live `imp state`/`imp ui`/`imp agent` PIDs and `boot_id` unchanged, and `0` dropped SSE/HTTP requests. |
-| `T-UPD-03` | `INV-UPD-03` | Run two consecutive promotions `v1 -> v2 -> v3`, then trigger rollback -> assert `slots/lkg` (`v2`) and `slots/lkg.prev` (`v1`) remain intact, `slots/current` restores `v2`, and `imp upgrade rollback` stays idempotent. |
+| `T-UPD-03` | `INV-UPD-03` | Run two consecutive promotions `v1 -> v2 -> v3`, then trigger rollback -> assert `slots/lkg` (`v2`) and `slots/lkg.prev` (`v1`) remain intact, `slots/current` restores `v2`, and `imp upgrade --rollback` stays idempotent. |
 | `T-UPD-04` | `INV-UPD-04` | Start an active turn executing a `Safe` tool and a `OneWay` tool plus a queued follow-up `queued_input`, trigger `upgrade.apply` -> assert turn parks with `clean_shutdown: true`, `crash_restarts == 0`, `OneWay` tool executes at most once (`op_dedupe` / `E_EXECUTION_UNKNOWN`), and turn + queued input resume cleanly after triad restart. |
 | `T-UPD-05` | `INV-UPD-05` | Dispatch two simultaneous `upgrade.apply` commands -> assert exactly one acquires `lease:system:self_update` and `HeadSyncLock`, and the second returns `409 Conflict` (`E_UPDATE_IN_PROGRESS`). |
 | `T-UPD-06` | `INV-UPD-06` | Serve release manifest with tampered Ed25519 signature, `http://` non-loopback URL, or `../` tar entry -> assert `Staging` rejects fail-closed before touching `slots/current`; verify `[upgrade].allow_remote = false` blocks remote triggers. |
@@ -730,35 +735,35 @@ Each slice owns disjoint files aligned with the 5-directory layout (`core/`,
     `imp/src/cli/mod.rs`):**
     Implement `imp` / `imp up` (`SuperviseRunner`), `supervise.sock` IPC,
     `slots/{current,lkg,lkg.prev,staging-*}` layout, `update_journal.json` crash
-    WAL, and `imp setup service` unit pointing at `imp up --supervised`.
+    WAL, and `imp up --service` unit pointing at `imp up --supervised`.
 2.  **`U2` — Unified Update Catalog & Source/Release Detectors
-    (`packages/services/` or `plugins/services/src/auto_update*.rs`,
+    (`packages/services/src/auto_update*.rs`,
     `imp/src/host_commands.rs`):** Add `BuildInfo` (`git_sha`, `dirty_sha256`,
     `schema_version`), `source` vs `release` unified `UpdateCatalogSnapshot`,
     Ed25519 release-manifest verification, `upgrade.check` alias, and
     `system_update_status` Store node sync.
 3.  **`U3` — Isolated Self-Rebuild, Canary Gate & Atomic Swap/Rollback
-    (`imp/src/supervise.rs`, `imp/src/cli/upgrade.rs`, `plugins/services/`):**
+    (`imp/src/supervise.rs`, `imp/src/cli/upgrade.rs`, `packages/services/`):**
     Wire `lease:system:self_update`, isolated `cargo` / frontend build +
     redacted log streaming, ephemeral canary probe, atomic symlink flip,
     `/readyz` + `60 s` soak gate, `.failed` quarantine, and automatic LKG
     rollback + `attention:update_rolled_back` `InboxNode`.
 4.  **`U4` — Durable Turn Maintenance Drain & Rehydration Hook
-    (`plugins/turn/src/durable_journal.rs`,
-    `plugins/agents/src/{command_loop,queued_inputs}.rs`):**
+    (`packages/turn/src/durable_journal.rs`,
+    `packages/agents/src/{command_loop,queued_inputs}.rs`):**
     Add `system:maintenance` (`draining`) awareness, `drain_timeout` /
     `unsafe_tool_grace_secs` cooperative pause (`park_reason =
     "self_update_drain"`, `clean_shutdown: true`), preservation of
     `status:queued` human inputs, and startup rehydration scan.
 5.  **`U5` — Unified Opt-In Prompt, `Settings -> Updates`, & 3-Step Onboarding
-    (`plugins/workbench/ui/{shell,versions,provider_onboarding}.ts`):** Unify
+    (`packages/workbench/ui/{shell,versions,provider_onboarding}.ts`):** Unify
     `createHotReloadController` + server/package update prompts with
     invasiveness copy, sticky per-revision dismissal, persistent `Settings ->
     Updates` (`Update UI`, `Rebuild & Restart Server`, `Update Package`, live
     progress/log drawer), `"Updating server - reconnecting..."` pill, and
     3-step onboarding sheet.
 6.  **`U6` — Optional `packages/imp` Tools & End-to-End Triad Update Suite
-    (`packages/imp/`, `imp/tests/`, `plugins/workbench/ui/tests/`):**
+    (`packages/imp/`, `imp/tests/`, `packages/workbench/ui/tests/`):**
     Implement optional `packages/imp` (`[[slots.tools]]` across
     `read`/`two_way`/`one_way` with isolated sandbox tracking & TTL reap) and
     `T-UPD-01` .. `T-UPD-11` covering real multi-process triad spawn, mid-turn

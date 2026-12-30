@@ -92,7 +92,7 @@ UI stays on WebMCP (`packages/store_http/src/server.rs` `/api/v1/relay/*`).
         enforced on `tool.call`, CDP `Fetch.requestPaused` (including HTTP and
         JS redirects and `Content-Disposition: attachment`), and downloads.
     -   Read-only `net:<domain>` grant lookup against `tool_grants` via
-        zero-SQLite L1 `impromptu_store` (`packages/services` remains sole
+        `impromptu_core::state` (`packages/services` remains sole
         owner/writer; deny always wins; unapproved public hosts return a
         `[computer_policy:network_blocked]` hint for
         `request_tool_access(action="net")`).
@@ -244,7 +244,7 @@ enabled = true
 allow_hosts = ["example.com"]
 ```
 
-Run `imp plugin setup computer` (or inspect `computer/setup_probe` in Settings)
+Run `imp pkg setup computer` (or inspect `computer/setup_probe` in Settings)
 to check optional Chromium, `Xvfb`/`bwrap`, Wayland (`sway`/`cage`, `grim`,
 `wtype`), and `busctl` readiness.
 

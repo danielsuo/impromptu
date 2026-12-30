@@ -2,7 +2,7 @@
 title: Agentic Calculus over the Pure 6-Primitive Store
 status: review
 summary: Stratified operational calculus, scoped protocols, Rosetta KB index, and five operating regimes over Option B Store primitives.
-updated: 2026-12-27
+updated: 2026-12-30
 ---
 
 <!-- disableFinding(LINE_OVER_80) -->
@@ -33,8 +33,8 @@ Option B pure 6-primitive `Store` (`Node`, `Edge`, `Event`, `Table`, `Lease`,
 `Blob`) and its data-driven `policy:*` engine defined in
 [`service-topology.md`](./service-topology.md) and [`store.md`](./store.md). It
 adds zero domain plugins, zero `--dialect` flags, zero `ac.*` or `wc.*` code,
-and zero server-side domain projections to `imp state` (compatibility alias
-`imp store`), and it adds zero embedded workflow engines, custom JSON protocol
+and zero server-side domain projections to `imp state`, and it adds zero
+embedded workflow engines, custom JSON protocol
 DSLs, or orchestration languages to `imp/` (preserving
 [`workflows.md`](./workflows.md)).
 
@@ -100,9 +100,9 @@ Pair with [`store.md`](./store.md),
 ### 1.1 Problem Statement: Tight Invariants, Relaxed Exploration
 
 Impromptu already separates its passive, domain-agnostic storage substrate
-(`imp state`, compatibility alias `imp store`; six primitives plus eight declarative `policy:*` documents) from
-client-side coordination plugins such as `plugins/swarm`, `plugins/tasks`,
-`plugins/knowledge`, `plugins/tape`, and `plugins/flywheel`. However, today's
+(`imp state`; six primitives plus eight declarative `policy:*` documents) from
+client-side coordination plugins such as `packages/swarm`, `packages/tasks`,
+`packages/knowledge`, `packages/tape`, and `packages/flywheel`. However, today's
 coordination layer relies heavily on loose natural-language conventions,
 ad-hoc prompt instructions, and one-size-fits-all chat-oriented loops. That
 creates two opposite failure modes across seven recurring problems:
@@ -162,7 +162,7 @@ reference advancement, budget decrements, external side effects, and erasure).
 multi-agent framework, or a built-in workflow DSL. Most required runtime
 mechanisms already exist in the repository (`Store`, `DeclarativePolicyEngine`,
 `scope_rbac`, `TurnJournal`, `preserve_wire_tool_specs`, `CachePreserving`,
-`CodeMode`, `Tape`, `plugins/knowledge`, `ProofReceipt`, and `cron_trigger`).
+`CodeMode`, `Tape`, `packages/knowledge`, `ProofReceipt`, and `cron_trigger`).
 The missing piece is a single small, formal **Agentic Calculus** over the
 existing 6-primitive `Store`—plus four strictly domain-free `Store` safety gaps
 (`GAP-08`, `GAP-09`, `GAP-11`, `GAP-12`; see §7.4) atop
@@ -202,7 +202,7 @@ flowchart TB
     C2["8+1 Primitives: commit · query · redact · transform · infer · actuate · yield · scope/spawn/cancel + emit"]
     C3["Frame: with_scope(principal, model, context_mode, capabilities, linear_global_budget, protocol_ref)"]
   end
-  subgraph L0["Layer 0: Option B Pure 6-Primitive Store (imp state, alias imp store)"]
+  subgraph L0["Layer 0: Option B Pure 6-Primitive Store (imp state)"]
     S0["Node · Edge · Event (transactional outbox) · Table · Lease · Blob + 8 policy:* + GAP-01..06,08,09,11,12"]
   end
   L3 --> L2 --> L1 --> L0
@@ -212,10 +212,10 @@ flowchart TB
 
 | Layer | Formal Role | Repository Location (`[HEAD]` → [`packages.md`](./packages.md) target) | Contains Domain Logic? | Optional? |
 |---|---|---|---|---|
-| **Layer 0** | Externalized state TCB, transactional outbox pub/sub, reference monitor, retention, ephemeral trace ring | `core/src/state/` (traits) + `plugins/{store,postgres_store,store_http}/` → `packages/{store,postgres-store}`, `imp state` | **No** (Option B: zero `ac.*`/`wc.*` symbols, zero `--dialect`) | No (foundation) |
-| **Layer 1** | Operational semantics (`8+1` primitives, `with_scope`, IFC, budgets, `trait Protocol`, `trait Agent`, `INV-AC-01..22`) | Pure traits/types in `core/src/types.rs` & `core/src/{state,agent,protocol,tool}/` + `imp/` binder/dispatcher + `plugins/turn/` → `packages/agent` (`RT-01`–`RT-03`) | Generic traits and runtime only; zero workflow or JSON protocol DSL in `imp/` | No (contract) |
-| **Layer 2** | Algebras, `trait Protocol` packages, `N × 1` KB index, ergonomic macros | `packages/work-calculus` ([`work-calculus.md`](./work-calculus.md)), `packages/swarm` (sole default protocol), `plugins/knowledge/` → `packages/knowledge`, `ac.protocol` snapshots & `ac.rosetta` nodes | Yes, as real-code equal-peer packages and data-driven `policy:*` overlays | `work-calculus.md` is optional for non-file scopes; `PROTOCOL.md` snapshot is optional in `Solo` |
-| **Layer 3** | Composed operating regimes and task workflows (programs) | External scripts, `skills/` (`SKILL.md`), `plugins/{swarm,flywheel,tasks,cron}/` → `packages/*` | Yes (user/task-specific) | Chosen per task (`Solo` = Swarm of 1 default) |
+| **Layer 0** | Externalized state TCB, transactional outbox pub/sub, reference monitor, retention, ephemeral trace ring | `core/src/state/` (traits) + `packages/{store,postgres_store,store_http}/` → `packages/{store,postgres-store}`, `imp state` | **No** (Option B: zero `ac.*`/`wc.*` symbols, zero `--dialect`) | No (foundation) |
+| **Layer 1** | Operational semantics (`8+1` primitives, `with_scope`, IFC, budgets, `trait Protocol`, `trait Agent`, `INV-AC-01..22`) | Pure traits/types in `core/src/types.rs` & `core/src/{state,agent,protocol,tool}/` + `imp/` binder/dispatcher + `packages/turn/` → `packages/agent` (`RT-01`–`RT-03`) | Generic traits and runtime only; zero workflow or JSON protocol DSL in `imp/` | No (contract) |
+| **Layer 2** | Algebras, `trait Protocol` packages, `N × 1` KB index, ergonomic macros | `packages/work-calculus` ([`work-calculus.md`](./work-calculus.md)), `packages/swarm` (sole default protocol), `packages/knowledge`, `ac.protocol` snapshots & `ac.rosetta` nodes | Yes, as real-code equal-peer packages and data-driven `policy:*` overlays | `work-calculus.md` is optional for non-file scopes; `PROTOCOL.md` snapshot is optional in `Solo` |
+| **Layer 3** | Composed operating regimes and task workflows (programs) | External scripts, `skills/` (`SKILL.md`), `packages/{swarm,flywheel,tasks,cron}/` → `packages/*` | Yes (user/task-specific) | Chosen per task (`Solo` = Swarm of 1 default) |
 
 <!-- mdformat on -->
 
@@ -224,8 +224,8 @@ flowchart TB
 -   **`GOAL-1` (Option B & kernel purity):** Express every server-side rule as
     data inside the eight `ALL_POLICY_NODE_IDS` documents `[HEAD]` using only
     generic, default-off, domain-free extensions (`GAP-01`–`GAP-06`, `GAP-08`,
-    `GAP-09`, `GAP-11`, `GAP-12`). Keep `core/`, `plugins/store/`,
-    `plugins/store_http/` (target `packages/store`), and `imp state` free of
+    `GAP-09`, `GAP-11`, `GAP-12`). Keep `core/`, `packages/store/`,
+    `packages/store_http/` (target `packages/store`), and `imp state` free of
     `ac.*`/`wc.*` identifiers, and keep `imp/` free of any workflow or JSON
     protocol DSL.
 -   **`GOAL-2` (Minimal, stratified, honest calculus):** Replace the informal
@@ -255,7 +255,7 @@ flowchart TB
     predicates, integrate [`work-calculus.md`](./work-calculus.md) and
     [`packages.md`](./packages.md) cleanly without duplication, and roll out in
     seven rollback-safe slices (`A0`–`A6`) that preserve a running live `imp ui`
-    (default port `7700`) and `imp state` (alias `imp store`).
+    (default port `7700`) and `imp state`.
 
 ### 1.4 Strict Non-Goals
 
@@ -339,9 +339,9 @@ another:
 
 | Sibling Specification | Status | Owned by Sibling | Seam with `specs/agentic-calculus.md` |
 |---|---|---|---|
-| [`service-topology.md`](./service-topology.md) | `active` | Option B `imp {store, agent, ui}`, HTTP/SSE contract, Capability Servers | Layer 0 boundary; `imp state` (alias `imp store`) hosts domain-free `GAP-08`, `GAP-09`, `GAP-11`, `GAP-12` and transactional-outbox SSE. |
+| [`service-topology.md`](./service-topology.md) | `active` | Option B `imp {state, agent, ui}`, HTTP/SSE contract, Capability Servers | Layer 0 boundary; `imp state` hosts domain-free `GAP-08`, `GAP-09`, `GAP-11`, `GAP-12` and transactional-outbox SSE. |
 | [`store.md`](./store.md) | `landed` | Typed `Node`/`Edge` schemas, `GraphSchemaRegistry`, `policy:graph_schema` | `ac.*` node/edge kinds register declaratively under `GRAPH_KIND_PATTERN`. |
-| [`workflows.md`](./workflows.md) | `landed` | External workflow composition over `imp spawn` and `Context`; no DSL in `imp/` | Layer 3 Rung-2 scripts live outside `imp/`; `A6` fixes stale `imp/src/{spawn,tool}.rs` doc refs. |
+| [`workflows.md`](./workflows.md) | `landed` | External workflow composition over `imp run` and `Context`; no DSL in `imp/` | Layer 3 Rung-2 scripts live outside `imp/`; `A6` fixes stale `imp/src/{spawn,tool}.rs` doc refs. |
 | [`multiplayer-and-durable-turns.md`](./multiplayer-and-durable-turns.md) | `review` | `TurnJournal` crash-safe turns, `scope_rbac` upward-cap RBAC, `ApprovalPolicy` quorum, side-chat, `INV-MP-*` | Reused directly for `yield`, `actuate` effect sandwich, `HITL ≠ MPA`, `blinded_until`, and `OPAQUE_PERMISSION_DENIED`. |
 | [`multi-user.md`](./multi-user.md) | `review` | Personal/shared Stores, `PolicyTenancyMode`, `PolicyRole`, multi-Store routing | Defines `SingleUser` vs. `MultiUser` (gating `MpaQuorum`) and cross-Store taint. |
 | [`concentric-trust-rings.md`](./concentric-trust-rings.md) | `landed` | Four inward-only trust rings and single composition root | Pure traits live in `core/`; every `packages/*` implementation depends strictly on `core/` (depth-1 star; zero sibling imports). |
@@ -349,7 +349,7 @@ another:
 | [`tasks.md`](./tasks.md) | `review` | Recursive task CRUD, DAG, and review UI/plugin | Tasks are Layer 3 work items (`packages/tasks`) that MAY bind an `ac.scope` and `Protocol` (`protocol_ref`); zero `tasks` schema rewrite. |
 | [`agent-runtimes.md`](./agent-runtimes.md) | `active` | Peer agent runtimes and `agent_runtime = 1` wire seam | External/peer runtimes execute inside an `ac.scope` as untrusted endpoints monitored at `Store`. |
 | [`model-usage-quota.md`](./model-usage-quota.md) | `active` | Canonical usage events and quota rollups | Feeds observed token/cost debits into `ac_budgets` (§2.5). |
-| [`packages.md`](./packages.md) | `review` | 5-dir depth-1 star root (`core/`, `imp/`, `ui/`, `skills/`, `packages/`), six-slot `package.toml`, `imp state`/`ui`/`agent`/`pkg` + `imp install`/`uninstall`, `W0`–`W5` | Houses `core::{state,agent,protocol,tool,pkg}` (with `[slots.ui]` and `SkillMeta` manifest structs inside `core::pkg`; `ui/` and `skills/` stay outside `core/`), `trait Agent`, `trait Compactor`, `packages/swarm` (sole default), and `packages/rag`; aligns `A0`–`A6` with `W0`–`W5`. |
+| [`packages.md`](./packages.md) | `review` | 5-dir depth-1 star root (`core/`, `imp/`, `ui/`, `skills/`, `packages/`), six-slot `package.toml`, `imp state`/`ui`/`agent`/`pkg` (`imp pkg install`/`uninstall`), `W0`–`W5` | Houses `core::{state,agent,protocol,tool,pkg}` (with `[slots.ui]` and `SkillMeta` manifest structs inside `core::pkg`; `ui/` and `skills/` stay outside `core/`), `trait Agent`, `trait Compactor`, `packages/swarm` (sole default), and `packages/rag`; aligns `A0`–`A6` with `W0`–`W5`. |
 | [`work-calculus.md`](./work-calculus.md) | `review` | Layer 2 `ArtifactState`, `wc.*` DAG, 10-op algebra, `converge`, `GAP-01`–`GAP-06`, `M0`–`M6` | Optional file-backed companion (`packages/work-calculus`); `GAP-08`, `GAP-09`, `GAP-11`, `GAP-12` extend `GAP-01`–`GAP-06` with zero overlap. |
 
 <!-- mdformat on -->
@@ -616,7 +616,7 @@ commit fails closed rather than dropping a compartment.
     whenever `observed.provenance == PolicyProvenance::UntrustedData`. However,
     a stateless `Store` cannot detect that an agent *read* a tainted node
     earlier in its turn and intentionally *omitted* it from `derived_from` on a
-    raw `/api/v1/commit`. Therefore, the runtime harness (`plugins/turn`,
+    raw `/api/v1/commit`. Therefore, the runtime harness (`packages/turn`,
     `RT-02`) MUST maintain a sticky per-session read-set high-water mark
     `hwm: IfcLabel`, join every `query` and `actuate` result's label into
     `hwm`, join `hwm` into every outbound `commit` and `return_output`, and
@@ -643,11 +643,11 @@ streaming primitive (`+1`)**:
 | **1** | T1 / T2 · Store Write | `commit(ops, preconds, meta) -> Ok(CommitResult) \| Err(CommitError)` — stratified into **`commit.append`** (fresh UUIDv7 / idempotent content-addressed `Node`+`Edge`+`Blob`, no competing-key/absence precondition) and **`commit.cas`** (conditional `Precondition`, incl. deterministic-key `expected: 0`, `Label`, `Table`, `seal`, and clock-fenced `Lease`). | `append`: **Yes**; `cas`: **No** | `append`: `1`; `cas`: `∞` (+ server clock for `Lease`) | `append`: idempotent via `client_op_id`, safe to fork. `cas`: journal outcome; never blindly re-apply. Atomic `CommitOp::EmitEvent` provides durable outbox (WCP-24). | `StoreBackend::commit_with_meta`, `POST /api/v1/commit`, `/api/v1/leases/*` `[HEAD]` |
 | **2** | T1 / T2 · Store Read | `query(mode, bounded_req) -> Page` — stratified into **`query.mono`** (immutable `create_only` IDs/blobs or repeatable-read `StoreRead::Snapshot`) and **`query.live`** (latest `Cursor`, unrevoked/absence checks). | `mono`: **Yes** (on fixed immutable set); `live`: **No** | `1` | Memoize returned versions/values in journal on replay. `query.live` MUST be re-validated via `commit.cas` before irrevocable writes (Laddad et al. 2022, `arXiv:2210.12605`). | `StoreRead` (13 variants, `MAX_SNAPSHOT_READS = 64`), `POST /api/v1/{read,query,table_revs}` `[HEAD]` |
 | **3** | T0 · Privileged Erasure | `redact(target, phase: Hide \| Unhide \| Purge, redaction_id) -> RedactReceipt` — **not an agent verb** (`Admin`/`Owner`/`STORE_PRINCIPAL` only; agents emit value-free `request_forget`). | **No** | `∞` (linearizable lifecycle) | Never replayed by agents; `Purge` is irreversible and retains a `NodeVersion > 0` value-free tombstone stub. Cascades across reverse `ac.derived_from`. | `GAP-11` + `GAP-05` (`StoreFileAction::Delete` `[HEAD]`) |
-| **4** | Host · 0-Effect | `transform(fn, values) -> Value` — pure, deterministic, bounded, zero-I/O, taint-join-preserving compute; includes `diff`, `TreeMerge`, `argmax`, schema validation, and **`project(dag, scope, epoch) -> Prompt`**. | N/A (pure) | `0` | Re-run freely; zero journal entry; safe to fork $k$-way. Excludes POSIX `materialize`. | Pure Rust host functions; `plugins/compaction` `align_cut_backward` / `tool_pairing_is_valid` `[HEAD]` |
+| **4** | Host · 0-Effect | `transform(fn, values) -> Value` — pure, deterministic, bounded, zero-I/O, taint-join-preserving compute; includes `diff`, `TreeMerge`, `argmax`, schema validation, and **`project(dag, scope, epoch) -> Prompt`**. | N/A (pure) | `0` | Re-run freely; zero journal entry; safe to fork $k$-way. Excludes POSIX `materialize`. | Pure Rust host functions; `packages/compaction` `align_cut_backward` / `tool_pairing_is_valid` `[HEAD]` |
 | **5** | T3 · Stochastic | `infer(prompt, model, grammar, cache_mode, budget_slice) -> InferOutput` *(also written `sample` in statistical literature)* — stochastic, token-billed, non-world-mutating model generation. | N/A (stochastic) | `0` (local) | **Memoize** on replay; **safe to fork $k$-way** (multi-shot). Preserves `signature` and token usage. Output has `AdvisoryMemory` and `trust_class = max(ModelGenerated, ⊔ inputs)`. | `Model::complete_cancellable` / `complete_with_effort`, `TurnPhase::{ModelCalling, ModelCompleted}` `[HEAD]` |
 | **6** | T3 · External Effect | `actuate(cap, class, call_id, payload, comp?) -> Ok(v) \| Err(e) \| Unknown` where `class ∈ {Sandboxed, Compensable(C), OneWay}`. | **No** (external) | External | **One-shot** (never fork across uncommitted `OneWay`). Structural `call_id` + `payload_digest`; 2-phase `op_dedupe`; `OneWay` staged in outbox; never auto-retry `Unknown`. | `reserve_op`/`renew_op`/`complete_op`/`fail_op_unknown`, `DoorClass`, `ToolReplaySafety` `[HEAD]` |
 | **7** | T2 · Suspension | `yield(guards: NonEmpty<[Guard]>) -> GuardHit` — crash-safe, dehydratable wait over `Threshold \| Event(filter, since_seq) \| ChildDone(h) \| Elicit(spec) \| Timer(deadline_ms)`. | Single `Threshold`: **Yes**; `⊕` / `Timer`: **No** | `1` (threshold) / `∞` (paired with `commit.cas`) | Record winning `GuardHit` in journal on replay. Every `yield` MUST include a `Timer` or live `cancel` escape. | `TurnPhase::Parked`, `ParkReleaseOutcome`, `TurnSignalKind`, `cron_trigger:` `[HEAD]` |
-| **8** | T3 · Lifecycle | `scope(νs, frame) { spawn(spec, child_frame) -> Handle; seal(s); }` and `cancel(s)` — structured nursery with monotonic `members` set, non-monotonic `seal`, typed `ac.completion`, and cascading region cancel. | `spawn` (add member): **Yes** (while unsealed); `seal`/`cancel`: **No** | `∞` (via `commit.cas` on `ac_sstate`/`ac_members`) | `cancel(s)` cascades to all descendants, revokes child leases/grants, and runs registered `Compensable` handlers `C_i` in reverse completion order. | `core::protocol` + `imp/` / `packages/swarm` `[planned]` + `imp spawn` + `CancellationToken` `[HEAD]` |
+| **8** | T3 · Lifecycle | `scope(νs, frame) { spawn(spec, child_frame) -> Handle; seal(s); }` and `cancel(s)` — structured nursery with monotonic `members` set, non-monotonic `seal`, typed `ac.completion`, and cascading region cancel. | `spawn` (add member): **Yes** (while unsealed); `seal`/`cancel`: **No** | `∞` (via `commit.cas` on `ac_sstate`/`ac_members`) | `cancel(s)` cascades to all descendants, revokes child leases/grants, and runs registered `Compensable` handlers `C_i` in reverse completion order. | `core::protocol` + `imp/` / `packages/swarm` `[planned]` + `imp run` + `CancellationToken` `[HEAD]` |
 | **`+1`** | Ephemeral | `emit(scope_node_id, trace_item) -> ()` — best-effort, non-durable, lossy live progress/token streaming (transient trigger, WCP-23). | N/A (lossy) | `0` | Dropped / no-op on replay; **zero** DAG growth and **zero** `events.seq` increment; never relied on for safety or wakeups. | `POST/GET /api/v1/traces`, `GET /api/v1/traces/stream` (`TraceAppendItem` `[HEAD]`) |
 
 <!-- mdformat on -->
@@ -719,9 +719,9 @@ loses a claimed work item.
     `yield(Elicit(spec) ⊕ Timer(ttl))` awaiting directly authenticated
     `human says` records, reusing `ApprovalPolicy`, `ApprovalRule`,
     `ApprovalVoteBody`, `compute_effective_eligible`, and
-    `evaluate_approval_tally` in `plugins/store/src/policy/scope_rbac.rs`
+    `evaluate_approval_tally` in `packages/store/src/policy/scope_rbac.rs`
     `[HEAD]` (wired into `verify_one_way_approval` in
-    `plugins/agents/src/command_approval.rs` `[HEAD]`):
+    `packages/agents/src/command_approval.rs` `[HEAD]`):
     -   `HitlConfirm` (1-party supervisory): confirms that one directly
         authenticated `human:*` intended a unilateral action matching
         `params_sha256`. In `SingleUser` mode, the owner confirms directly. In
@@ -1048,7 +1048,7 @@ tests).
 
 | ID | Scope | Invariant Statement | Enforcement Layer | Test Oracle |
 |---|---|---|---|---|
-| `INV-AC-01` | Option B / Kernel | `core/` holds strictly pure traits and wire types (zero I/O, zero heavy deps, zero cross-imports among `core::protocol`, `core::state`, and `core::agent`). `core/`, `plugins/store/`, `plugins/store_http/` (target `packages/store`), and `imp state` contain zero `packages/*` domain imports, zero `ac.*`/`wc.*` constants, zero `--dialect` flags, and zero domain HTTP routes or projections; `imp/` contains zero workflow or JSON protocol DSL and no `workflow/` crate. | Build graph + `verifiers/doctor.sh` + `pre_push_audit.sh` | `T-AC-20` |
+| `INV-AC-01` | Option B / Kernel | `core/` holds strictly pure traits and wire types (zero I/O, zero heavy deps, zero cross-imports among `core::protocol`, `core::state`, and `core::agent`). `core/`, `packages/store/`, `packages/store_http/` (target `packages/store`), and `imp state` contain zero `packages/*` domain imports, zero `ac.*`/`wc.*` constants, zero `--dialect` flags, and zero domain HTTP routes or projections; `imp/` contains zero workflow or JSON protocol DSL and no `workflow/` crate. | Build graph + `verifiers/doctor.sh` + `pre_push_audit.sh` | `T-AC-20` |
 | `INV-AC-02` | Sorts & Trust | Every `Record` has exactly one `RecordClass` (`AttestedEvidence`, `NormativePolicy`, `AdvisoryMemory`). `AdvisoryMemory` NEVER satisfies a hard gate; `NormativePolicy` is NEVER stored in or silently promoted from `AdvisoryMemory`. A valid SHA-256 `Value` digest NEVER resets or upgrades `TrustClass`. | `policy:graph_schema` `[HEAD]` + `GAP-03` + `GAP-08` + `core::types` | `T-AC-01`, `T-AC-12` |
 | `INV-AC-03` | Immutability & DAG | `ac.protocol`, `ac.scope`, `ac.move`, `ac.blind_move`, `ac.blind_slot`, `ac.reveal`, `ac.completion`, `ac.reclassify`, `ac.rosetta`, `ac.forget`, and `ac.elicit` reject overwrite, `PatchNode`, tag mutation, and `DeleteNode` for all non-`store` callers. Causal edges are acyclic at unbounded depth (`> 64`) in $O(1)$; non-parentable tags accept zero outgoing-from-occurrence parent edges. `Purged` tombstones retain `NodeVersion > 0`. | `GAP-01` + `GAP-02` + `GAP-11` + `EdgeSchema` `[HEAD]` | `T-AC-01`, `T-AC-15` |
 | `INV-AC-04` | CALM & Isolation | `query.live` NEVER authorizes an irrevocable write without atomic `commit.cas` preconditions (`NodeVersion`, `TableVersion`, `NoIncomingEdge`, or `LeaseHeld`). `select` sets `winner_move_id` at most once via `commit.cas`. Concurrent phase changes and revocations abort stale commits (blocking *stale-generation* and *causal-cascade*). | `StoreBackend` + `monotonic_min_enum` `[HEAD]` + `GAP-03` + `GAP-04` | `T-AC-02`, `T-AC-17` |
@@ -1061,13 +1061,13 @@ tests).
 | `INV-AC-11` | Caps & Budgets | Delegated `spawn` satisfies $E_{\text{child}} \subseteq E_{\text{parent}}$; cross-principal invocation transfers only budget and input, never `says`. Every additive budget satisfies `0 <= spent + reserved <= limit` (checked `i64`), `limit` immutable, `spent` non-decreasing, `reclaimed` flipped at most once; `deadline_ms` is non-increasing and `max_depth` strictly decreases. `global_repairs` is global across all cycles and enforced inside attempts. | `RbacTableRule::immutable_cols` `[HEAD]` + `GAP-04` + `GAP-09` + `RT-02` | `T-AC-08`, `T-AC-11` |
 | `INV-AC-12` | Child KB & Traces | Delegated child scopes are read-only to shared `ac.rosetta` by default (enforced at both harness and `Store`). Separate agent conversations are NEVER flattened into one transcript; exports preserve `driver: conversation \| engine` and tag `Race` forks `unhinted` vs. `Revert`-with-hint retries `hinted`. | `policy:rbac` + `GAP-03` + `RT-02` + `RT-04` | `T-AC-04`, `T-AC-14` |
 | `INV-AC-13` | Separation of Duty | Protocol capability limits are enforced by physical tool stripping (`Binding.tools`) / `ToolAuthorizer` plus `Store` `policy:*`, never prompt prose alone. Review, endorsement, and gate edges enforce `forbid_self_target_owner` and unconditional bidirectional controller conflict (including two sibling agents sharing one controller). Gated protocols forbid author == test-writer and judge == candidate-writer and require positive non-vacuity witnesses (`checks_run > 0`). | `ToolAuthorizer` + `EdgePolicyRule` + `scope_rbac` `[HEAD]` + `GAP-03(e)` + §4.7 | `T-AC-06`, `T-AC-11` |
-| `INV-AC-14` | Pinned `Protocol` | Active `Binding.pinned_instructions` (archived as `ac.protocol` snapshot) sits in `system[1]` (separate from `system[0]` and outside `PinnedNotes`'s 16 KiB eviction pool), stays byte-identical within a compaction epoch, and survives repeated compactions verbatim. Mutable scope state is appended at the `messages` tail. Execution/security hooks and `policy:*` remain live mid-epoch. `ac.protocol` `> 16_384` bytes fails loud (never truncated). | `NodePolicyRule::max_body_bytes` + `plugins/compaction` `[HEAD]` + `RT-01` | `T-AC-09` |
+| `INV-AC-14` | Pinned `Protocol` | Active `Binding.pinned_instructions` (archived as `ac.protocol` snapshot) sits in `system[1]` (separate from `system[0]` and outside `PinnedNotes`'s 16 KiB eviction pool), stays byte-identical within a compaction epoch, and survives repeated compactions verbatim. Mutable scope state is appended at the `messages` tail. Execution/security hooks and `policy:*` remain live mid-epoch. `ac.protocol` `> 16_384` bytes fails loud (never truncated). | `NodePolicyRule::max_body_bytes` + `packages/compaction` `[HEAD]` + `RT-01` | `T-AC-09` |
 | `INV-AC-15` | Tool Prefix & Revision | Wire `tools` and `tool_choice` stay byte-identical mid-epoch via startup `Protocol::bind()` (single or multi-protocol, namespaced) or `preserve_wire_tool_specs = true` + call-time gating (zero *phantom-tool* anomaly). Unconstrained reasoning precedes typed move emission. Mid-run protocol edits publish an immutable `v2` snapshot in a successor scope and freeze committed `(client_op_id, request_hash)` calls. | `TurnState::preserve_wire_tool_specs` `[HEAD]` + `RT-01` + `imp/` | `T-AC-09`, `T-AC-10` |
 | `INV-AC-16` | Outbox Pub/Sub & Errors | Overlay-free `ac.protocol` snapshot writes cause zero `policy:node_rules` writes and zero `CompiledPolicyBundle` invalidations. `ac.move.protocol_ref` MUST equal `ac.scope.protocol_ref` (narrowing-only authority; opaque denial on invisible `ref_id`). Every outbox `EmitEvent` commits atomically with its `Store` write; `topic=inbox:<ns>:<agent_id>` filters strictly server-side with exact match (0 bytes to idle/prefix-sibling agents) and direct fan-out `<= 32` (broadcasts use `channel:<id>`). `TerminalDeny` omits all bypass/retry hints and hidden-node details. | `CommitOp::EmitEvent` `[HEAD]` + `store_http` SSE + `GAP-03` + `GAP-12` + `RT-02` | `T-AC-10` |
 | `INV-AC-17` | Protocol Safety & BSPL | `Protocol::bind()` mints a protocol-scoped `AgentId` with zero `&StoreView` in `trait Protocol`; `ac.protocol` snapshots match their canonical SHA-256 digest. `Store` rejects `visibility_state` (`open -> blinded`) and `seal_state` (`true -> false`) regressions (`monotonic_min_enum` `[HEAD]`), unauthorized `ac.scope_state` writes (`GAP-03`/`GAP-04`), and competing BSPL `out`/`nil` bindings (`GAP-01` `ac_bindings` + `GAP-03` `NoIncomingEdge`). Protocol code and harness enforce sorted ascending multi-lease acquisition, positive non-vacuity gates, and bounded `global_repairs` (§4.7). | `monotonic_min_enum` `[HEAD]` + `GAP-01` + `GAP-03` + `GAP-04` + `Protocol` tests | `T-AC-11` |
-| `INV-AC-18` | Rosetta `6+1` & Cap | `ac.rosetta` uses `Option<StateId>`, incremental `deltas` (never monolithic overwrite), `<= 8_192` B split target, and `12_288` B hard `max_body_bytes`. `outcome = proven` requires an unrevoked, unexpired `AttestedEvidence` `evidence_ref`. `derived_from` (`1..=32`) and `protocol_ref` stay preserved; `sources_elided > 0` forces `trust_class = UntrustedExternal`, tag `ac_lineage:partial`, and conservative scope-level redaction quarantine. | `NodePolicyRule::max_body_bytes` `[HEAD]` + `GAP-03` + `GAP-08` + `plugins/knowledge` | `T-AC-12`, `T-AC-13` |
-| `INV-AC-19` | Validity & Consolidation | Every `ac.rosetta` carries bitemporal validity (`observed.record_time_ms` + `valid_from_ms`/`invalid_at_ms?`/`expires_at_ms?`/`aspect`) and optional `verbatim_quote`. Expired, invalidated, or superseded entries never rank as current. Corroboration deduplicates by `provenance_roots`. Consolidators run with `NormativePolicy` read-only, `no_recurse = true`, and audience-partitioned inputs. | `plugins/knowledge` + `GAP-03` + `GAP-08` | `T-AC-13`, `T-AC-14` |
-| `INV-AC-20` | Cascading `redact` | `redact` follows `Visible -> Hidden -> Purging -> Purged` (`Unhide` only from `Hidden`). `request_forget` and `node.redacted` are value-free. `Hide` blocks reads immediately and quarantines transitive reverse-`ac.derived_from` dependents plus `ac_lineage:partial` nodes in `deletion_scope`. `Purge` scrubs `body`, tags, prior inline `node.put` payloads, blobs, and traces while keeping `NodeVersion > 0`. Unauthorized callers receive uniform opaque denial. User-owned core memory has no forced default TTL; taint-bounded traces keep hard TTL. | `GAP-05` + `GAP-11` + `plugins/knowledge` + `plugins/tape` | `T-AC-15` |
+| `INV-AC-18` | Rosetta `6+1` & Cap | `ac.rosetta` uses `Option<StateId>`, incremental `deltas` (never monolithic overwrite), `<= 8_192` B split target, and `12_288` B hard `max_body_bytes`. `outcome = proven` requires an unrevoked, unexpired `AttestedEvidence` `evidence_ref`. `derived_from` (`1..=32`) and `protocol_ref` stay preserved; `sources_elided > 0` forces `trust_class = UntrustedExternal`, tag `ac_lineage:partial`, and conservative scope-level redaction quarantine. | `NodePolicyRule::max_body_bytes` `[HEAD]` + `GAP-03` + `GAP-08` + `packages/knowledge` | `T-AC-12`, `T-AC-13` |
+| `INV-AC-19` | Validity & Consolidation | Every `ac.rosetta` carries bitemporal validity (`observed.record_time_ms` + `valid_from_ms`/`invalid_at_ms?`/`expires_at_ms?`/`aspect`) and optional `verbatim_quote`. Expired, invalidated, or superseded entries never rank as current. Corroboration deduplicates by `provenance_roots`. Consolidators run with `NormativePolicy` read-only, `no_recurse = true`, and audience-partitioned inputs. | `packages/knowledge` + `GAP-03` + `GAP-08` | `T-AC-13`, `T-AC-14` |
+| `INV-AC-20` | Cascading `redact` | `redact` follows `Visible -> Hidden -> Purging -> Purged` (`Unhide` only from `Hidden`). `request_forget` and `node.redacted` are value-free. `Hide` blocks reads immediately and quarantines transitive reverse-`ac.derived_from` dependents plus `ac_lineage:partial` nodes in `deletion_scope`. `Purge` scrubs `body`, tags, prior inline `node.put` payloads, blobs, and traces while keeping `NodeVersion > 0`. Unauthorized callers receive uniform opaque denial. User-owned core memory has no forced default TTL; taint-bounded traces keep hard TTL. | `GAP-05` + `GAP-11` + `packages/knowledge` + `packages/tape` | `T-AC-15` |
 | `INV-AC-21` | Blinded Scopes | While `ac_sstate.visibility_state == "blinded"`, sibling `worker_j` cannot read `worker_i`'s `ac.blind_move`, its `node.put`/`edge.put` events, or its `scope_node_id`-bound `/api/v1/traces`. `worker_i` cannot emit public `ac.move` or redirect `coordinator`. `coordinator` cannot mutate `ac.blind_move` or forge `ac.reveal` payload/author. `ac.reveal` fails if any `derived_from` source is `Hidden`/`Purging`/`Purged`. | `sender_and_assignee_only` + `ScopeAclEntry` + `traces.rs` `[HEAD]` + `GAP-01` + `GAP-03` + `GAP-08` + `GAP-11` | `T-AC-16` |
 | `INV-AC-22` | Regimes & L2 Seam | `Solo` (Swarm of 1 in `packages/swarm`) is the default regime. Transitions require observable predicates, minimum dwell/cooldown hysteresis, and `<= max_regime_transitions`; `Factory`/`Race` → `Lab` spawns a fresh `Clear` scope. Non-file scopes emit zero `wc.*` writes. File-backed scopes preserve `INV-WC-01`–`INV-WC-22`, disjoint `ac.*`/`wc.*`/`swarm` namespaces, `silent: true` `ac_*` tables, and `<= 64` `MAX_SNAPSHOT_READS` per commit. | `packages/swarm` + `packages/work-calculus` `[planned]` + `policy:*` | `T-AC-17`, `T-AC-18`, `T-AC-19` |
 
@@ -1114,7 +1114,7 @@ completion or peer message use the same causal shape: the new `Record` links
 the active `context_parent` (rewound to the pre-error record on retry, or kept
 at the recipient's tip on message receipt) while attaching `ac.derived_from`
 edges to the failed attempt or source peer records. Compaction likewise records
-a `CompactionCheckpointRecord` (`plugins/tape/src/context_deltas.rs` `[HEAD]`)
+a `CompactionCheckpointRecord` (`packages/tape/src/context_deltas.rs` `[HEAD]`)
 with a `constructed_from` pointer (`RT-04`) to the summarization call so
 neither causal provenance nor the active token window is conflated.
 
@@ -1156,8 +1156,8 @@ Context-Folding (Sun et al. 2025, `arXiv:2510.11967`) matched or beat ReAct
 with a `10×` smaller active context, and Recursive Language Models (Zhang,
 Kraska & Khattab 2025, `arXiv:2512.24601`) outperformed compaction by a median
 `26%` on GPT-5 across four long-context benchmarks by keeping long inputs
-outside the window as a queryable environment. Accordingly, `plugins/turn` and
-`plugins/compaction` apply compaction in strict order:
+outside the window as a queryable environment. Accordingly, `packages/turn` and
+`packages/compaction` apply compaction in strict order:
 
 1.  **Tier 1 — Deterministic offload & observation masking (0 LLM tokens):**
     Offload large tool outputs to partitioned `Blob`s (or local `Tape` spill
@@ -1196,7 +1196,7 @@ sibling-agent cross-approval on any edge with `check_controller_conflict: true`
 
 To keep multi-agent and compacted runs cleanly exportable for evaluation,
 debugging, or downstream supervised/preference/RL dataset construction without
-corrupting training semantics (`RT-04`, extending `plugins/tape/`):
+corrupting training semantics (`RT-04`, extending `packages/tape/`):
 
 1.  **One record stream per conversation (zero flattening):** Every `scope`
     with its own `messages` history writes a distinct `Tape` (`trajectory_id`).
@@ -1220,7 +1220,7 @@ corrupting training semantics (`RT-04`, extending `plugins/tape/`):
     workspace snapshot rollbacks (never exporting a `Hinted` or
     `Compensable`-reverted workspace jump as an unexplained single-agent step).
     Keeping `UiTranscript` distinct from `ModelContext`
-    (`plugins/tape/src/context_deltas.rs` `[HEAD]`) ensures human-only UI
+    (`packages/tape/src/context_deltas.rs` `[HEAD]`) ensures human-only UI
     annotations never leak into exported model trajectories.
 
 --------------------------------------------------------------------------------
@@ -1433,7 +1433,7 @@ pub struct OperationalProfile {
     package upgrades, the overlay defines a tiny `create_only`, `forbid_delete`,
     `immutable_tags` `Record` (`RecordClass::NormativePolicy`) with ID
     `ac_proto:sha256:<64-lower-hex>` (`80` bytes, matching
-    `canonical_json_sha256` in `plugins/turn/src/durable_journal.rs` `[HEAD]`
+    `canonical_json_sha256` in `packages/turn/src/durable_journal.rs` `[HEAD]`
     over the body with `id` and `observed` omitted). It stores **only**
     `{ schema_version, id, deletion_scope, namespace, version, package_sha256?,
     extends?, regime, visibility, operational_profile, pinned_instructions,
@@ -1456,9 +1456,9 @@ and `Store`'s `policy:rbac` still block any unauthorized caller.
 
 Storing an active protocol in compactable chat history loses it on compaction.
 Storing it inside Impromptu's `PinnedNotes`
-(`plugins/compaction/src/strategies.rs` `[HEAD]`) is also **unsafe**:
+(`packages/compaction/src/strategies.rs` `[HEAD]`) is also **unsafe**:
 `PinnedNotes` lives inside `MAX_CHECKPOINT_SUMMARY_BYTES = 16 * 1024`
-(`plugins/compaction/src/contract.rs` `[HEAD]`) and omits older notes with a
+(`packages/compaction/src/contract.rs` `[HEAD]`) and omits older notes with a
 `PINNED_OMITTED_SUFFIX` marker when full. Conversely, re-rendering a pinned
 protocol block live from `Store` on every turn with timestamps, retry counts,
 or mutable status destroys KV-cache reuse: in Anthropic's prompt-caching
@@ -1474,9 +1474,9 @@ cost; Manus 2025; Reprise, Liu et al. 2026, `arXiv:2612.25827`).
 | Slot | Wire Position | Content | Stability / Refresh Rule | `[HEAD]` Seam |
 |---|---|---|---|---|
 | **Slot 0** | `tools` (+ constant `tool_choice`) | Deterministically sorted tool declarations (`sort_tool_specs` `[HEAD]`) + namespaced `Binding.tools` returned by `Protocol::bind()` (or static `protocol_move` envelope). | **Frozen per compaction epoch / agent lifetime.** Never add/remove tools or flip `tool_choice` mid-epoch on hosted APIs without cache-preserving masking. | `TurnState::tool_specs`, `TurnState::preserve_wire_tool_specs` `[HEAD]`. |
-| **Slot 1** | `system[0]` | Base safety, identity, and instruction-provenance prompt (cache breakpoint 1). **Never** mingled with task-authored `PROTOCOL.md` text. | **Frozen globally** for the agent session. | `TurnState::system_prompt` → `msgs[0]` (`plugins/turn/src/engine.rs` `[HEAD]`). |
-| **Slot 2** | `system[1]` | Dedicated `TurnState::active_scope: Option<FrozenScopeSlot>` `[planned]`: immutable `Binding.pinned_instructions` (`PROTOCOL.md` snapshot, `protocol_ref` digest, subordinate-protocol provenance fence; cache breakpoint 2). **Zero** live timestamps, counters, or mutable status. | **Frozen per compaction epoch.** Refreshed *only* at spawn, compaction (`EVENT_COMPACTION_DONE`), restart, or explicit scope switch. Unpinned on scope exit. | `plugins/compaction/src/lib.rs` `[HEAD]` *already* counts `take_while(\|m\| m.role == "system")` and sums all leading system messages via `sys_text` into `fixed_floor_bytes`, keeping `system[1]` completely outside `PinnedNotes` and compaction! |
-| **Slot 3** | `messages[2..]` | Append-only, compactable conversation history. **Mutable scope-state deltas** (current `phase`, `legal_moves`, remaining `ScopeBudget`, active `Lease`s, mid-epoch policy notices) are appended as compact **tail** updates (and re-materialized once at the head of `messages[2..]` immediately after compaction). | Append-only within epoch; compacted per §3.3. | `TurnState::messages` `[HEAD]`; `SystemCheckpointRecord` / `SystemDeltaRecord` (`plugins/tape/src/context_deltas.rs` `[HEAD]`). |
+| **Slot 1** | `system[0]` | Base safety, identity, and instruction-provenance prompt (cache breakpoint 1). **Never** mingled with task-authored `PROTOCOL.md` text. | **Frozen globally** for the agent session. | `TurnState::system_prompt` → `msgs[0]` (`packages/turn/src/engine.rs` `[HEAD]`). |
+| **Slot 2** | `system[1]` | Dedicated `TurnState::active_scope: Option<FrozenScopeSlot>` `[planned]`: immutable `Binding.pinned_instructions` (`PROTOCOL.md` snapshot, `protocol_ref` digest, subordinate-protocol provenance fence; cache breakpoint 2). **Zero** live timestamps, counters, or mutable status. | **Frozen per compaction epoch.** Refreshed *only* at spawn, compaction (`EVENT_COMPACTION_DONE`), restart, or explicit scope switch. Unpinned on scope exit. | `packages/compaction/src/lib.rs` `[HEAD]` *already* counts `take_while(\|m\| m.role == "system")` and sums all leading system messages via `sys_text` into `fixed_floor_bytes`, keeping `system[1]` completely outside `PinnedNotes` and compaction! |
+| **Slot 3** | `messages[2..]` | Append-only, compactable conversation history. **Mutable scope-state deltas** (current `phase`, `legal_moves`, remaining `ScopeBudget`, active `Lease`s, mid-epoch policy notices) are appended as compact **tail** updates (and re-materialized once at the head of `messages[2..]` immediately after compaction). | Append-only within epoch; compacted per §3.3. | `TurnState::messages` `[HEAD]`; `SystemCheckpointRecord` / `SystemDeltaRecord` (`packages/tape/src/context_deltas.rs` `[HEAD]`). |
 
 <!-- mdformat on -->
 
@@ -1486,16 +1486,16 @@ freeze. `ToolAuthorizer::check_call`, `Store` `policy:*`, `ScopeAclEntry`,
 revoked credentials, `TurnState.tainted`, `hwm: IfcLabel`, `ac_sstate.phase`,
 and `ac_budgets` remain **100% live on every single call**. If a permission is
 revoked or an MCP server emits `notifications/tools/list_changed`
-(`EVENT_MCP_TOOLS_CHANGED` in `plugins/mcp/src/plugin.rs` `[HEAD]`) mid-epoch,
+(`EVENT_MCP_TOOLS_CHANGED` in `packages/mcp/src/plugin.rs` `[HEAD]`) mid-epoch,
 call-time gating enforces the revocation immediately, a compact notice is
 appended at the `messages` tail, and the wire `tools` array updates only at the
 next compaction/spawn epoch.
 
-*Provider-adapter note:* At `[HEAD]`, `plugins/turn/src/engine.rs` updates only
+*Provider-adapter note:* At `[HEAD]`, `packages/turn/src/engine.rs` updates only
 `msgs[0]` (`first_mut().filter(|m| m.role == "system")`). `RT-01` inserts/keeps
 `system[1]` as the second contiguous `role: "system"` `Message` tagged by
-`active_scope.protocol_ref`. Provider adapters (`plugins/models/`,
-`plugins/{claude,gemini,codex}/`) emit `system[0]` and `system[1]` as separate
+`active_scope.protocol_ref`. Provider adapters (`packages/models/`,
+`packages/{claude,gemini,codex}/`) emit `system[0]` and `system[1]` as separate
 ordered system blocks with cache breakpoints where supported (or pass
 `pinned_instructions` via an appended system prompt on external agent CLIs), or
 concatenate them deterministically with an explicit subordinate-scope delimiter
@@ -1529,7 +1529,7 @@ caches or causing `phantom-tool` anomalies (Khan 2026, `arXiv:2606.17182`):
     byte-identical across phases and taint transitions, and expose either one
     static `protocol_move(move_kind, payload)` dispatcher or deferred discovery
     via `ToolAuthorizer::filter_visible_tool_names` `[HEAD]` and
-    `plugins/codemode` (`CodeMode`, `tool_search`, `tool_execute` `[HEAD]`;
+    `packages/codemode` (`CodeMode`, `tool_search`, `tool_execute` `[HEAD]`;
     cf. CodeAct, Wang et al. 2024, `arXiv:2402.01030`, and Anthropic's deferred
     tool search cutting token use by `85%` and programmatic tool calling
     cutting average tokens by `37%`). Enforce phase, capability, and parameter
@@ -1577,7 +1577,7 @@ immediately on `node.redacted` per `INV-AC-20`; see
 **Transactional-outbox pub/sub (zero central broker, zero client-side
 scanning):** Every `Store` commit is atomic with `EmitEvent(topic, payload)`,
 mapped directly onto `[HEAD]` `CommitOp::EmitEvent { kind, actor, target: topic,
-payload }` (`plugins/store/src/backend.rs`) with zero new `Store` primitive.
+payload }` (`packages/store/src/backend.rs`) with zero new `Store` primitive.
 Each `imp` agent process calls `protocol.bind()`, receives its protocol-scoped
 `agent_id`, and opens a **server-side filtered** durable subscription strictly
 to its own inbox topic — feeding one local ordered event queue in `agent/loop`
@@ -1585,7 +1585,7 @@ to its own inbox topic — feeding one local ordered event queue in `agent/loop`
 
 -   **Subscription endpoint:** `GET /api/v1/events?topic=inbox:<ns>:<agent_id>&since=last_seq`
     `[planned]`. *(At `[HEAD]`, `parse_sse_params` in
-    `plugins/store_http/src/sse.rs` accepts `since_seq`, `Last-Event-ID`,
+    `packages/store_http/src/sse.rs` accepts `since_seq`, `Last-Event-ID`,
     `handle`/`handles`, and `WatchFilter`
     `include_prefix`/`exclude_prefix`/`include_tag`/`exclude_tag` and rejects
     unknown query parameters. The `[planned]` `topic` parameter and `since`
@@ -1598,7 +1598,7 @@ to its own inbox topic — feeding one local ordered event queue in `agent/loop`
     events on that agent's own topic (zero lost wakes).
 -   **Topic visibility & read/write RBAC (no silent drop, no cross-inbox
     leak):** At `[HEAD]`, `is_event_visible_observed`
-    (`plugins/store/src/rpc_server/read_policy.rs`) calls `backend_node_visible`
+    (`packages/store/src/rpc_server/read_policy.rs`) calls `backend_node_visible`
     on every non-empty `ev.target`, and `is_non_node_handle` allows only `*`,
     `STORE_PRINCIPAL`, `table:`, `role:`, `supervisor:`, and
     `is_actor_principal(t)` — not `inbox:<ns>:<agent_id>` or `<ns>.*` — so an
@@ -1612,7 +1612,7 @@ to its own inbox topic — feeding one local ordered event queue in `agent/loop`
     principal (or `Admin`/`Owner`) may read or subscribe; any other principal
     receives `0` events / uniform `OPAQUE_PERMISSION_DENIED`. Coordinator
     `<ns>.*` and shared `channel:<id>` topics remain gated by `policy:rbac` /
-    `can_read_event` (`plugins/store/src/policy/engine.rs` `[HEAD]`) and
+    `can_read_event` (`packages/store/src/policy/engine.rs` `[HEAD]`) and
     channel/scope membership. `inbox:` payloads MUST carry only minimal wake
     references/metadata (node ID, kind, scope ID, `seq`) — **never** blinded
     `ac.blind_move` bodies or hidden payloads. On write, `imp/` and `Store`
@@ -1653,7 +1653,7 @@ Protocol`):** All four bottlenecks sit strictly underneath `Store` and `imp/`;
 snapshots cause **zero** `policy:node_rules` writes and **zero**
 `CompiledPolicyBundle` invalidations (avoiding the `is_owner`-only write gate
 and global `invalidate()` on the 8 `ALL_POLICY_NODE_IDS` documents in
-`plugins/store/src/policy/{model,engine}.rs` `[HEAD]`). `ac.move` and
+`packages/store/src/policy/{model,engine}.rs` `[HEAD]`). `ac.move` and
 `ac.blind_move` use `GAP-03` `RequireReferencedNodeRule` to enforce
 `move.protocol_ref == ac_scope.protocol_ref` (where `ac.scope` is
 `create_only`), returning `OPAQUE_PERMISSION_DENIED` `[HEAD]` if a referenced
@@ -1769,7 +1769,7 @@ Yoshida 2026, `arXiv:2607.27964`):
         `protocol_ref` links remain self-describing.
     3.  *Rung 2 — Reusable `SKILL.md` + external script:* Only after a Rung-1
         protocol succeeds repeatedly, promote it to a named skill and external
-        script composing `imp spawn` and Layer 1 macros (keeping `imp/` free of
+        script composing `imp run` and Layer 1 macros (keeping `imp/` free of
         a workflow DSL). Prune unused skills so the catalog stays small.
     4.  *Rung 3 — Tested `trait Protocol` package:* Only when measured
         telemetry shows high coordination-token overhead or tight concurrency
@@ -1976,7 +1976,7 @@ cost/query) specifically when queries are predictable (see also Complementary
 Learning Systems, McClelland, McNaughton & O'Reilly 1995,
 `10.1037/0033-295X.102.3.419`; MemGPT, `arXiv:2310.08560`; Generative Agents,
 `arXiv:2304.03442`; Reflexion, `arXiv:2303.11366`; A-MEM, `arXiv:2502.12110`;
-Mem0, `arXiv:2504.19413`). Extending `plugins/knowledge/src/dream.rs`
+Mem0, `arXiv:2504.19413`). Extending `packages/knowledge/src/dream.rs`
 (`plan_dream_consolidation`, `METHOD_KNOWLEDGE_DREAM_CONSOLIDATE`,
 `DreamObservationKind::{TapeFriction, ResolvedDefect, DismissedProposal}`,
 `DREAM_DISMISSED_TAG_PREFIX` `[HEAD]`):
@@ -2015,7 +2015,7 @@ Mem0, `arXiv:2504.19413`). Extending `plugins/knowledge/src/dream.rs`
     (default `14` days, configurable downward only) and `TraceStandard`
     (default `30` days) follow [`work-calculus.md`](./work-calculus.md) §4.8 and
     `GAP-05`. Note a `[HEAD]` mismatch: `TapeRetentionConfig::max_age_secs`
-    (`plugins/tape/src/retention.rs` `[HEAD]`) defaults to `7 * 86_400` (7
+    (`packages/tape/src/retention.rs` `[HEAD]`) defaults to `7 * 86_400` (7
     days, `512 MiB` caps for `max_trajectories_bytes` and `max_blobs_bytes`),
     which is shorter than `DEFAULT_PROVISIONAL_TTL_MS` (30 days `[HEAD]`).
     `A5` / `OD-AC-04` promotes referenced non-restricted raw transcripts to
@@ -2074,7 +2074,7 @@ stateDiagram-v2
     -   **Zero-window read guard during `sweeping`:** While any
         `ac_redaction_queue` row is `sweeping` for a node's `deletion_scope`
         (or any row is `sweeping` for a node tagged `ac_cross_scope_lineage`),
-        `plugins/knowledge` suppresses `ac.rosetta` reads in that scope (or
+        `packages/knowledge` suppresses `ac.rosetta` reads in that scope (or
         verifies all transitive `derived_from` ancestors are `Visible` before
         returning the node). Once marked `Hidden`, `Store` itself blocks raw
         `/api/v1/read` of the quarantined node.
@@ -2107,7 +2107,7 @@ stateDiagram-v2
     -   **Active sessions & local `Tape`:** Harnesses subscribing to
         `node.redacted` check their session read-set; if an active turn
         already read a redacted ID, it restarts into a fresh `Clear` scope,
-        and `plugins/tape` scrubs or evicts matching local `Tape` files.
+        and `packages/tape` scrubs or evicts matching local `Tape` files.
     -   **Reconciliation with `INV-WC-18`:** Passive TTL expiry of a Plane 1b
         `TraceBlobRef` returns `Expired(digest)` and does **not** quarantine
         `wc.entry`, `StateId`, `ProofReceipt`, or summaries (`INV-WC-18`).
@@ -2195,8 +2195,8 @@ new scope's `PROTOCOL.md` snapshot or exit delta.
 
 `blinded_until(barrier)` reuses `RbacNodeRule::{sender_and_assignee_only,
 assignee_field}` and `ScopeAclEntry`
-(`plugins/store/src/policy/scope_rbac.rs` `[HEAD]`) plus
-`TraceAppendItem::scope_node_id` (`plugins/store_http/src/traces.rs` `[HEAD]`):
+(`packages/store/src/policy/scope_rbac.rs` `[HEAD]`) plus
+`TraceAppendItem::scope_node_id` (`packages/store_http/src/traces.rs` `[HEAD]`):
 
 1.  **Setup:** Coordinator creates immutable `ac_scope:<S>`
     (`initial_visibility = "blinded"`, `coordinator = C`), mutable
@@ -2304,7 +2304,7 @@ Layer 2 Artifact Algebra and Merge-Train companion across four narrow seams
 **External protocols as untrusted edge adapters:** MCP (spec `2026-07-28`,
 stateless, removing protocol-level sessions and moving tasks to an extension),
 A2A (spec `v1.0.0`, repo release `v1.0.1`), and Agent Client Protocol (ACP)
-remain strictly **edge adapters** (`plugins/mcp/`, `plugins/acp/`), never the
+remain strictly **edge adapters** (`packages/mcp/`, `packages/acp/`), never the
 internal trust boundary. In PCM (Ghosh 2026, `arXiv:2610.39109`), plain A2A
 accepted `712/712` fabricated claims across 16 classes (vs. `10/712`, `1.4%`,
 all stale evidence, with signed Merkle-log proofs). All inbound MCP/A2A claims
@@ -2337,27 +2337,27 @@ until verified by an independent attestor or gated `ac.reclassify`.
 
 | Calculus Concern | Verified `[HEAD]` Symbol / Surface | File(s) | Remaining Delta |
 |---|---|---|---|
-| **Pure Layer 0 substrate** | `StoreBackend::commit_with_meta`, `CommitOp` (11 variants), `StoreRead` (13 variants), `Precondition::{NodeVersion, EdgeExists, TableVersion}`, `CommitError` (7 variants), `CommitMeta`, `MAX_SNAPSHOT_READS = 64`, `MAX_NODE_PUT_INLINE_BODY_BYTES = 16 * 1024`, `MAX_TAG_LEN = 128`, `MAX_CLIENT_OP_ID_LEN = 128`, `validate_id`, `prune_events_through`, `NodeKind`, `EdgeKind`, `GRAPH_KIND_PATTERN`, `GraphSchemaRegistry`, `ColType`, `TableSpec` | `plugins/store/src/{backend,orm}.rs` | `GAP-01`–`GAP-06` ([`work-calculus.md`](./work-calculus.md)) + `GAP-08`, `GAP-09`, `GAP-11`, `GAP-12` (§7.4). |
-| **Declarative policy & scopes** | `DeclarativePolicyEngine`, `CompiledPolicyBundle`, `ALL_POLICY_NODE_IDS` (8 docs), `PolicyRole`, `PolicyProvenance`, `PolicyTenancyMode`, `PartyThresholds`, `ScopeAclRule`, `ScopeAclEntry`, `MAX_SCOPE_INHERITANCE_HOPS = 16`, `OPAQUE_PERMISSION_DENIED`, `eval_scope_access_sync`, `validate_commit_preconditions_opaque`, `RbacNodeRule::{sender_and_assignee_only, assignee_field, read_party, write_party}`, `RbacTableRule::immutable_cols`, `TablePolicyRule::{allowed_ops, non_negative_cols, monotonic_max_cols, require_silent, stamp_now_cols}`, `NodePolicyRule::{max_body_bytes, role_gated_fields, role_gated_tags, monotonic_min_enum, forbid_proto_keys, schema_from_field, json_schema}`, `EdgePolicyRule::{forbid_self_target_owner, check_controller_conflict}`, `StateMachineRule`, `RequireIncomingEdgesRule::collapse_by_controller` | `plugins/store/src/policy/{model,engine,engine_rules,scope_rbac}.rs` | `GAP-03(e)` (unconditional sibling-agent controller check), `GAP-08`, `GAP-09`. |
-| **JSON Schema validator** | `validate_schema_definition`, `validate_json_schema`, `resolve_ref` (local `#` only), `RefVisitSet`, `MAX_SCHEMA_DEPTH = 64` | `core/src/rpc/schema.rs` | Reused in `imp pkg validate` / `codegen` with `max_depth <= 16`, `max_eval_steps <= 4_096`, and unsupported-keyword rejection ([`packages.md`](./packages.md) §4.2). |
-| **Leases & 2-phase `op_dedupe`** | `LeaseGraphNode`, `LeaseNormalizer`, `LeaseValidator`, `verify_lease_fence`, `reserve_op`, `renew_op`, `complete_op`, `fail_op_unknown`, `op_status`, `OpStatusKind`, `OP_DEDUPE_LEASE_TTL_MS = 60_000`, `OP_DEDUPE_TTL_MS` (7 d), `POST /api/v1/ops/{reserve,renew,complete,fail-unknown}`, `POST /api/v1/leases/{acquire,renew,release}` | `plugins/store/src/policy/lease.rs`, `plugins/store/src/backend.rs`, `plugins/store_http/src/{server,leases_blobs}.rs` | `GAP-04` (`Precondition::LeaseHeld`, `require_lease_prefix`, `silent_renew`). |
-| **Ephemeral `emit` ring & HTTP errors** | `POST/GET /api/v1/traces`, `GET /api/v1/traces/stream`, `TraceAppendItem`, `TraceRecord` (`scope_node_id`, `owner_only`), `MAX_TRACE_ENTRY_BYTES = 64 * 1024`, `DEFAULT_TRACE_RING_CAPACITY = 2_000`, `DEFAULT_TRACE_TTL_MS` (24 h), `ErrorCode` | `plugins/store_http/src/{traces,server,config}.rs` | `GAP-11` (trace eviction on `Purge`), `GAP-12` (`CommitDiagnostic` + `RejectionDisposition`). |
-| **Durable turns & effect sandwich** | `TurnJournal`, `TurnPhase` (**11** variants: 8 non-terminal + `Done`, `Aborted`, `Failed`; note its doc comment still reads "9-phase"), `ToolReplaySafety::{Safe, Unsafe}`, `validate_for_door`, `ParkReleaseOutcome`, `TurnSignalKind`, `E_EXECUTION_UNKNOWN`, `E_LEASE_LOST`, `DEFAULT_MAX_TURN_CRASH_RESTARTS = 3`, `DEFAULT_TURN_LEASE_TTL_MS = 30_000`, `canonical_json_sha256` | `plugins/turn/src/durable_journal.rs` | `RT-03` (multi-agent `barrier` + hierarchical `Elicit` / `OobUrl`). |
-| **Prefix-stable tools, taint & model** | `TurnState::{tainted, preserve_wire_tool_specs, system_prompt, tool_specs, messages}`, `ToolAuthorizer::{filter_tool_names, filter_visible_tool_names, check_call, check_call_dry_run}`, `DefaultTaintAuthorizer`, `cross_store_read_taint_source`, `DoorClass::{Read, TwoWay, OneWay}`, `Model::{complete, complete_cancellable, complete_with_effort}`, `Message`, `ToolCall`, `ModelReply` (`signature`), `StreamDeadline`, `DEFAULT_MAX_STEPS_PER_TURN = 200` | `plugins/turn/src/{tools,config,engine}.rs`, `plugins/turn/src/turn/{state,model}.rs` | `RT-01` (`active_scope` `system[1]` + `PromptCacheMode`), `RT-02` (`hwm: IfcLabel` + `RejectionDisposition` + in-attempt budget). |
-| **Typed exit tool, code mode & MCP** | `build_return_output_tool`, `RunOpts::output_schema`, `CodeMode` (`tool_search`, `tool_execute`, `boa_engine = "0.21"`), `EVENT_MCP_TOOLS_CHANGED` | `imp/src/runner.rs`, `plugins/codemode/src/lib.rs`, `plugins/mcp/src/plugin.rs` | `imp/` `Protocol::bind()` tool wiring + `protocol_move` dispatcher (`A4`). |
-| **Compaction** | `CompactionStrategy::{StructuredCheckpoint, ObservationalMemory, TokenBudgetEviction, CachePreserving}`, `align_cut_backward`, `tool_pairing_is_valid`, `compact_slice_with_strategy_and_pinned`, `sys_text`, `fixed_floor_bytes`, `PinnedNotes`, `PINNED_OMITTED_SUFFIX`, `MAX_CHECKPOINT_SUMMARY_BYTES = 16 * 1024`, `MAX_COMPACTED_HEAD_BYTES = 32 * 1024`, `EVENT_COMPACTION_DONE` | `plugins/compaction/src/{lib,contract,strategies}.rs` | `RT-01` (epoch-boundary refresh & post-compaction live-state block; leading `system` preservation already works). |
-| **Causal trace, UUIDv7 & retention** | `mint_uuid_v7`, `is_uuid_v7`, `ToolDeclDigest`, `SystemCheckpointRecord`, `SystemDeltaRecord`, `CompactionCheckpointRecord`, `ContextEditRecord`, `UiTranscript`, `ModelContext`, `BranchResume`, `extract_branch`, `rewind_tape_turns`, `TapeRetentionConfig` (`7 * 86_400` s, `512 MiB`) | `plugins/tape/src/{context_deltas,branch_ops,retention}.rs` | `RT-04` (cross-agent `Join` refs, `constructed_from`, `ForkHint`, `driver` manifest, `redact` scrub). |
-| **KB & offline consolidation** | `plan_dream_consolidation`, `METHOD_KNOWLEDGE_DREAM_CONSOLIDATE`, `DreamObservationKind`, `KB_INDEX_NODE_ID` (`kn-kb-index`), `KB_INDEX_MAX_BYTES = 2048`, `KB_BUDGET_DEFAULT_BYTES = 8 * 1024`, `KB_BUDGET_LEAD_BYTES = 16 * 1024`, `DEFAULT_PROVISIONAL_TTL_MS` (30 d), `OWNER_APPROVED_PROVENANCE_PREFIX`, `KB_CANDIDATE_TAG`, `KB_PAGE_TAGS`, `DREAM_DISMISSED_TAG_PREFIX`, `MIN_LESSON_EVIDENCE_SESSIONS = 2`, `KB_FENCE_OPEN`, `KB_FENCE_CLOSE`, `DECISIONS_DELTA_OPEN`, `HydrationProfile` | `plugins/knowledge/src/{dream,memory}.rs` | `A5` (`ac.rosetta`, child RO default, `8 KiB` split, `idle`/`event`/`overlap` triggers, `no_recurse`, `provenance_roots` dedup, cascade sweeper). |
-| **Approvals, proofs & triggers** | `ApprovalPolicy`, `ApprovalRule::{First, Quorum, Majority, Everyone}`, `ApprovalVerdict`, `ApprovalVoteBody`, `ApprovalTallyOutcome`, `approval_vote_node_id`, `compute_effective_eligible`, `evaluate_approval_tally`, `verify_one_way_approval`, `EDGE_DERIVED_FROM`, `ForkSessionRequest`, `ProofReceipt` (re-exported as `VerifyProofReceipt` in `plugins/flywheel/src/lib.rs`), `ProofReceiptStore`, `MAX_PROOF_RECEIPT_MAX_AGE_SECS` (7 d), `CRON_TRIGGER_KIND`, `CRON_TRIGGER_ID_PREFIX` (`cron_trigger:`) | `plugins/store/src/policy/scope_rbac.rs`, `plugins/agents/src/{command_approval,coordinator}.rs`, `plugins/flywheel/src/{proof_receipt,lib}.rs`, `plugins/cron/src/trigger.rs` | `RT-03` (`MpaQuorum` `SingleUser` fail-closed + `OobUrl`; `JsonSchema` derives on `Approval*` if embedded in `TypedNode`), `RT-05` (`max_consecutive_failures` circuit breaker). |
-| **Conformance & backends** | `run_conformance`, `run_conformance_with_clock`, `BackendCapabilities`, `MemoryBackend`, `SqliteBackend`, `PostgresBackend`, `plugins/store/verifiers/contract_matrix.toml` | `plugins/store/src/conformance.rs`, `plugins/postgres_store/` | Extend for `GAP-08`, `GAP-09`, `GAP-11`, `GAP-12` in `A1`–`A2`. |
+| **Pure Layer 0 substrate** | `StoreBackend::commit_with_meta`, `CommitOp` (11 variants), `StoreRead` (13 variants), `Precondition::{NodeVersion, EdgeExists, TableVersion}`, `CommitError` (7 variants), `CommitMeta`, `MAX_SNAPSHOT_READS = 64`, `MAX_NODE_PUT_INLINE_BODY_BYTES = 16 * 1024`, `MAX_TAG_LEN = 128`, `MAX_CLIENT_OP_ID_LEN = 128`, `validate_id`, `prune_events_through`, `NodeKind`, `EdgeKind`, `GRAPH_KIND_PATTERN`, `GraphSchemaRegistry`, `ColType`, `TableSpec` | `packages/store/src/{backend,orm}.rs` | `GAP-01`–`GAP-06` ([`work-calculus.md`](./work-calculus.md)) + `GAP-08`, `GAP-09`, `GAP-11`, `GAP-12` (§7.4). |
+| **Declarative policy & scopes** | `DeclarativePolicyEngine`, `CompiledPolicyBundle`, `ALL_POLICY_NODE_IDS` (8 docs), `PolicyRole`, `PolicyProvenance`, `PolicyTenancyMode`, `PartyThresholds`, `ScopeAclRule`, `ScopeAclEntry`, `MAX_SCOPE_INHERITANCE_HOPS = 16`, `OPAQUE_PERMISSION_DENIED`, `eval_scope_access_sync`, `validate_commit_preconditions_opaque`, `RbacNodeRule::{sender_and_assignee_only, assignee_field, read_party, write_party}`, `RbacTableRule::immutable_cols`, `TablePolicyRule::{allowed_ops, non_negative_cols, monotonic_max_cols, require_silent, stamp_now_cols}`, `NodePolicyRule::{max_body_bytes, role_gated_fields, role_gated_tags, monotonic_min_enum, forbid_proto_keys, schema_from_field, json_schema}`, `EdgePolicyRule::{forbid_self_target_owner, check_controller_conflict}`, `StateMachineRule`, `RequireIncomingEdgesRule::collapse_by_controller` | `packages/store/src/policy/{model,engine,engine_rules,scope_rbac}.rs` | `GAP-03(e)` (unconditional sibling-agent controller check), `GAP-08`, `GAP-09`. |
+| **JSON Schema validator** | `validate_schema_definition`, `validate_json_schema`, `resolve_ref` (local `#` only), `RefVisitSet`, `MAX_SCHEMA_DEPTH = 64` | `core/src/rpc/schema.rs` | Reused in `imp pkg check` / `codegen` with `max_depth <= 16`, `max_eval_steps <= 4_096`, and unsupported-keyword rejection ([`packages.md`](./packages.md) §4.2). |
+| **Leases & 2-phase `op_dedupe`** | `LeaseGraphNode`, `LeaseNormalizer`, `LeaseValidator`, `verify_lease_fence`, `reserve_op`, `renew_op`, `complete_op`, `fail_op_unknown`, `op_status`, `OpStatusKind`, `OP_DEDUPE_LEASE_TTL_MS = 60_000`, `OP_DEDUPE_TTL_MS` (7 d), `POST /api/v1/ops/{reserve,renew,complete,fail-unknown}`, `POST /api/v1/leases/{acquire,renew,release}` | `packages/store/src/policy/lease.rs`, `packages/store/src/backend.rs`, `packages/store_http/src/{server,leases_blobs}.rs` | `GAP-04` (`Precondition::LeaseHeld`, `require_lease_prefix`, `silent_renew`). |
+| **Ephemeral `emit` ring & HTTP errors** | `POST/GET /api/v1/traces`, `GET /api/v1/traces/stream`, `TraceAppendItem`, `TraceRecord` (`scope_node_id`, `owner_only`), `MAX_TRACE_ENTRY_BYTES = 64 * 1024`, `DEFAULT_TRACE_RING_CAPACITY = 2_000`, `DEFAULT_TRACE_TTL_MS` (24 h), `ErrorCode` | `packages/store_http/src/{traces,server,config}.rs` | `GAP-11` (trace eviction on `Purge`), `GAP-12` (`CommitDiagnostic` + `RejectionDisposition`). |
+| **Durable turns & effect sandwich** | `TurnJournal`, `TurnPhase` (**11** variants: 8 non-terminal + `Done`, `Aborted`, `Failed`; note its doc comment still reads "9-phase"), `ToolReplaySafety::{Safe, Unsafe}`, `validate_for_door`, `ParkReleaseOutcome`, `TurnSignalKind`, `E_EXECUTION_UNKNOWN`, `E_LEASE_LOST`, `DEFAULT_MAX_TURN_CRASH_RESTARTS = 3`, `DEFAULT_TURN_LEASE_TTL_MS = 30_000`, `canonical_json_sha256` | `packages/turn/src/durable_journal.rs` | `RT-03` (multi-agent `barrier` + hierarchical `Elicit` / `OobUrl`). |
+| **Prefix-stable tools, taint & model** | `TurnState::{tainted, preserve_wire_tool_specs, system_prompt, tool_specs, messages}`, `ToolAuthorizer::{filter_tool_names, filter_visible_tool_names, check_call, check_call_dry_run}`, `DefaultTaintAuthorizer`, `cross_store_read_taint_source`, `DoorClass::{Read, TwoWay, OneWay}`, `Model::{complete, complete_cancellable, complete_with_effort}`, `Message`, `ToolCall`, `ModelReply` (`signature`), `StreamDeadline`, `DEFAULT_MAX_STEPS_PER_TURN = 200` | `packages/turn/src/{tools,config,engine}.rs`, `packages/turn/src/turn/{state,model}.rs` | `RT-01` (`active_scope` `system[1]` + `PromptCacheMode`), `RT-02` (`hwm: IfcLabel` + `RejectionDisposition` + in-attempt budget). |
+| **Typed exit tool, code mode & MCP** | `build_return_output_tool`, `RunOpts::output_schema`, `CodeMode` (`tool_search`, `tool_execute`, `boa_engine = "0.21"`), `EVENT_MCP_TOOLS_CHANGED` | `imp/src/runner.rs`, `packages/codemode/src/lib.rs`, `packages/mcp/src/plugin.rs` | `imp/` `Protocol::bind()` tool wiring + `protocol_move` dispatcher (`A4`). |
+| **Compaction** | `CompactionStrategy::{StructuredCheckpoint, ObservationalMemory, TokenBudgetEviction, CachePreserving}`, `align_cut_backward`, `tool_pairing_is_valid`, `compact_slice_with_strategy_and_pinned`, `sys_text`, `fixed_floor_bytes`, `PinnedNotes`, `PINNED_OMITTED_SUFFIX`, `MAX_CHECKPOINT_SUMMARY_BYTES = 16 * 1024`, `MAX_COMPACTED_HEAD_BYTES = 32 * 1024`, `EVENT_COMPACTION_DONE` | `packages/compaction/src/{lib,contract,strategies}.rs` | `RT-01` (epoch-boundary refresh & post-compaction live-state block; leading `system` preservation already works). |
+| **Causal trace, UUIDv7 & retention** | `mint_uuid_v7`, `is_uuid_v7`, `ToolDeclDigest`, `SystemCheckpointRecord`, `SystemDeltaRecord`, `CompactionCheckpointRecord`, `ContextEditRecord`, `UiTranscript`, `ModelContext`, `BranchResume`, `extract_branch`, `rewind_tape_turns`, `TapeRetentionConfig` (`7 * 86_400` s, `512 MiB`) | `packages/tape/src/{context_deltas,branch_ops,retention}.rs` | `RT-04` (cross-agent `Join` refs, `constructed_from`, `ForkHint`, `driver` manifest, `redact` scrub). |
+| **KB & offline consolidation** | `plan_dream_consolidation`, `METHOD_KNOWLEDGE_DREAM_CONSOLIDATE`, `DreamObservationKind`, `KB_INDEX_NODE_ID` (`kn-kb-index`), `KB_INDEX_MAX_BYTES = 2048`, `KB_BUDGET_DEFAULT_BYTES = 8 * 1024`, `KB_BUDGET_LEAD_BYTES = 16 * 1024`, `DEFAULT_PROVISIONAL_TTL_MS` (30 d), `OWNER_APPROVED_PROVENANCE_PREFIX`, `KB_CANDIDATE_TAG`, `KB_PAGE_TAGS`, `DREAM_DISMISSED_TAG_PREFIX`, `MIN_LESSON_EVIDENCE_SESSIONS = 2`, `KB_FENCE_OPEN`, `KB_FENCE_CLOSE`, `DECISIONS_DELTA_OPEN`, `HydrationProfile` | `packages/knowledge/src/{dream,memory}.rs` | `A5` (`ac.rosetta`, child RO default, `8 KiB` split, `idle`/`event`/`overlap` triggers, `no_recurse`, `provenance_roots` dedup, cascade sweeper). |
+| **Approvals, proofs & triggers** | `ApprovalPolicy`, `ApprovalRule::{First, Quorum, Majority, Everyone}`, `ApprovalVerdict`, `ApprovalVoteBody`, `ApprovalTallyOutcome`, `approval_vote_node_id`, `compute_effective_eligible`, `evaluate_approval_tally`, `verify_one_way_approval`, `EDGE_DERIVED_FROM`, `ForkSessionRequest`, `ProofReceipt` (re-exported as `VerifyProofReceipt` in `packages/flywheel/src/lib.rs`), `ProofReceiptStore`, `MAX_PROOF_RECEIPT_MAX_AGE_SECS` (7 d), `CRON_TRIGGER_KIND`, `CRON_TRIGGER_ID_PREFIX` (`cron_trigger:`) | `packages/store/src/policy/scope_rbac.rs`, `packages/agents/src/{command_approval,coordinator}.rs`, `packages/flywheel/src/{proof_receipt,lib}.rs`, `packages/cron/src/trigger.rs` | `RT-03` (`MpaQuorum` `SingleUser` fail-closed + `OobUrl`; `JsonSchema` derives on `Approval*` if embedded in `TypedNode`), `RT-05` (`max_consecutive_failures` circuit breaker). |
+| **Conformance & backends** | `run_conformance`, `run_conformance_with_clock`, `BackendCapabilities`, `MemoryBackend`, `SqliteBackend`, `PostgresBackend`, `packages/store/verifiers/contract_matrix.toml` | `packages/store/src/conformance.rs`, `packages/postgres_store/` | Extend for `GAP-08`, `GAP-09`, `GAP-11`, `GAP-12` in `A1`–`A2`. |
 
 <!-- mdformat on -->
 
 *Two subtle `[HEAD]` notes:* (1) `finalize_merged_ops`
-(`plugins/store/src/hooks.rs` `[HEAD]`) stamps `owner = caller` on `PutNode`
+(`packages/store/src/hooks.rs` `[HEAD]`) stamps `owner = caller` on `PutNode`
 (preserving `prev.owner` on updates) and stamps `CommitProvenance` /
 `initiating_principal` only on `CommitOp::EmitEvent`, **not** on `Node`—hence
-`GAP-08(a)`. (2) `plugins/swarm/policy_overlay_side_chat.json` `[HEAD]` already
+`GAP-08(a)`. (2) `packages/swarm/policy_overlay_side_chat.json` `[HEAD]` already
 uses the `audience:` tag prefix on `message` nodes, so Agentic Calculus uses
 `ac_comp:` / `ac_*` prefixes exclusively to stay disjoint.
 
@@ -2409,12 +2409,12 @@ another agent's node requires `Admin`+), `ac.reveals` (`ac.reveal` → `ac.blind
 
 ### 7.3 Declarative `policy:*` Overlay and `Store` vs. Harness Enforcement Split
 
-Following `plugins/swarm/policy_overlay_side_chat.json` and
-`plugins/agents/policy_overlay_durable_turns.json` `[HEAD]`,
+Following `packages/swarm/policy_overlay_side_chat.json` and
+`packages/agents/policy_overlay_durable_turns.json` `[HEAD]`,
 `policy_overlay_agentic_calculus.json` `[planned]` installs rules across all
 eight `ALL_POLICY_NODE_IDS` documents. Note that `policy:protected_writes` sets
 only `enforce_leases: true` and intentionally omits `ac_*` prefixes because
-`validate_protected_writes_extras` (`plugins/store/src/policy/engine.rs`
+`validate_protected_writes_extras` (`packages/store/src/policy/engine.rs`
 `[HEAD]`) exempts only `STORE_PRINCIPAL` and `PolicyRole::Owner` (not `Admin`).
 
 <!-- mdformat off -->
@@ -2469,7 +2469,7 @@ pre-`304` `Exists`+expiry check, uniform opaque denial, `DELETE` + sweeper,
 `RbacTableRule` + `POST /api/v1/blobs/missing`).
 
 *`[HEAD]` status update on `GAP-03(e)`:* `check_edge_controller_conflict_async`
-(`plugins/store/src/policy/scope_rbac.rs` `[HEAD]`) already checks
+(`packages/store/src/policy/scope_rbac.rs` `[HEAD]`) already checks
 `caller.controller == dst.owner`, human-caller `dst.controller == caller`, and
 `proposed_by`/`proposed_controller` body fields; however, for two *agent*
 callers sharing one controller, it checks `dst.owner`'s controller only when
@@ -2493,10 +2493,10 @@ across companion specs and rollout slices:
 
 | Gap ID | Priority | Target Crate(s) | Exact `[HEAD]` Limitation | Proposed Generic Enhancement `[planned]` |
 |---|---|---|---|---|
-| **`GAP-08`** | `[P0]` | `plugins/store` | `finalize_merged_ops` stamps `owner` on `PutNode` and provenance only on `EmitEvent` (not on `Node`). `PolicyProvenance` lacks `JsonSchema`. `NodePolicyRule` has `monotonic_min_enum` (same-node only), with no cross-node lattice-join rule over referenced inputs. | (a) Add `stamp_observed_field: Option<String>` (and `reject_client_observed: bool`) on `NodePolicyRule`, populated in normalization before `validate_node_rules` (zero `Node` column migration): `caller` and `record_time_ms` (`server_now_ms`) from `CommitNormalizeContext`, `provenance`/`initiating_principal` from verified `caller_auth` (never raw client `meta.provenance`; `None` → `UntrustedData`), `controller` via `resolve_principal_controller_async` (`StateFn`), and `is_human` via `is_human_principal`; derive `JsonSchema` on `PolicyProvenance`. (b) Add `inherit_max_enum_from_refs` (optional `default_by_ref_kind` / `default_by_ref_tag` for unlabeled sibling schemas; missing/unknown otherwise fails closed to highest rank), `inherit_union_set_from_refs` (with `max_len` fail-closed, or optional `elided_count_ptr` for non-security sets), and `inherit_intersect_set_from_refs` (`wildcard_token: Option<String>`, `allow_empty_intersection: bool` default `false`), each with optional `when_tag` and per-rule `bypass_via_ref_kind: { kind, required_any_tag }` (requiring caller read-visibility and substituting `to_label` **only** for the single ref matching `source_id`, joining all remaining refs; overlay binds `endorse`/`endorse_schema` to `max_enum` and `declassify` to `union`/`intersect`). Auto-records `Precondition::NodeVersion` on all refs; shares `MAX_SNAPSHOT_READS = 64`. |
-| **`GAP-09`** | `[P1]` | `plugins/store` | `TablePolicyRule` has `non_negative_cols` and clamping `monotonic_max_cols`, and `RbacTableRule` has `immutable_cols`, but no non-increasing column rule, no column-pair/sum bound, and no `allowed_write_principals` on `RbacTableRule`. | Add `reject_increasing_cols: Vec<String>` (with `exempt_min_role: Option<PolicyRole>`, default `None`), `col_lte_bounds: Vec<(String, String)>`, and `col_sum_lte_bounds: Vec<(Vec<String>, String)>` (checked `i64` addition, rejecting overflow) on `TablePolicyRule`, evaluated against the **merged** post-patch row on `TablePatch` and auto-recording `Precondition::TableVersion`. Add `allowed_write_principals: Option<BTreeSet<String>>` on `RbacTableRule` (mirroring `GAP-03(a)`). |
-| **`GAP-11`** | `[P1]` | `plugins/store`, `plugins/postgres_store`, `plugins/store_http` | `Node` has only `deleted: bool` (which resets `NodeVersion` to `0` and leaves prior inline `node.put` event payloads intact); no two-phase `Hide → Purge`, no reverse-edge quarantine, and no trace-ring eviction on purge. | Add generic `NodeVisibilityState::{Visible, Hidden, Purging, Purged}` and privileged `Admin`/`Owner`/`store` lifecycle transition (`Visible <-> Hidden -> Purging -> Purged`), configured with generic `cascade_edge_kinds: Vec<String>`, `cascade_ref_ptrs: Vec<{ kind, ref_array_ptr, cross_scope_tag? }>` (server-side `StoreBackend` scan for `sender_and_assignee_only` nodes in `deletion_scope` plus `cross_scope_tag`, tracking matched hidden nodes server-side by `redaction_id` and returning counts only—never bodies), `retain_tags: Vec<String>`, and `tombstone_tag: Option<String>`. `Hide` synchronously hides up to `64` 1-hop incoming dependents, rejects new `GAP-03`/`GAP-08` refs to non-`Visible` nodes, and emits value-free `node.redacted`. `Purge` (also purging all still-`Hidden` `cascade_ref_ptrs`-hidden nodes tracked under `redaction_id` server-side, since `Hide` returns counts only) sets `body = {}`, strips non-retained tags, increments `version` (`> 0`), scrubs inline `body`/`title`/`tags` from prior `node.put`/`node.tags_added`/`node.tags_removed` `events` rows (preserving `seq`), deletes owned partitioned blobs (`GAP-05`), and evicts matching `scope_node_id` from `/api/v1/traces` (unifying absent/invisible `scope_node_id` to `403`). Uniform opaque denial for unauthorized callers; typed `Redacted` stub for authorized callers. Propagate via `contract_matrix.toml`. |
-| **`GAP-12`** | `[P1]` | `core`, `plugins/store`, `plugins/store_http` | `CommitError::Validation(String)` and `PreconditionFailed(String)` return flat strings with no machine-readable disposition or JSON Pointer; `store_http` maps `PermissionDenied(_)` to opaque `forbidden()` without an explicit `disposition` tag. | Define generic `RejectionDisposition::{Repairable, NeedsElicitation, TerminalDeny}` in `core/` (preserving `INV-AC-01`) and optional `CommitDiagnostic` (§4.6) alongside `CommitError` and `store_http` `ErrorCode` HTTP/RPC error responses. Strictly clear `rule_id`, `target_id`, `ref_id`, `json_pointer`, `expected`, `actual_summary`, and `allowed_next` on opaque `PermissionDenied` / `TerminalDeny` (zero existence oracle, zero bypass hints). |
+| **`GAP-08`** | `[P0]` | `packages/store` | `finalize_merged_ops` stamps `owner` on `PutNode` and provenance only on `EmitEvent` (not on `Node`). `PolicyProvenance` lacks `JsonSchema`. `NodePolicyRule` has `monotonic_min_enum` (same-node only), with no cross-node lattice-join rule over referenced inputs. | (a) Add `stamp_observed_field: Option<String>` (and `reject_client_observed: bool`) on `NodePolicyRule`, populated in normalization before `validate_node_rules` (zero `Node` column migration): `caller` and `record_time_ms` (`server_now_ms`) from `CommitNormalizeContext`, `provenance`/`initiating_principal` from verified `caller_auth` (never raw client `meta.provenance`; `None` → `UntrustedData`), `controller` via `resolve_principal_controller_async` (`StateFn`), and `is_human` via `is_human_principal`; derive `JsonSchema` on `PolicyProvenance`. (b) Add `inherit_max_enum_from_refs` (optional `default_by_ref_kind` / `default_by_ref_tag` for unlabeled sibling schemas; missing/unknown otherwise fails closed to highest rank), `inherit_union_set_from_refs` (with `max_len` fail-closed, or optional `elided_count_ptr` for non-security sets), and `inherit_intersect_set_from_refs` (`wildcard_token: Option<String>`, `allow_empty_intersection: bool` default `false`), each with optional `when_tag` and per-rule `bypass_via_ref_kind: { kind, required_any_tag }` (requiring caller read-visibility and substituting `to_label` **only** for the single ref matching `source_id`, joining all remaining refs; overlay binds `endorse`/`endorse_schema` to `max_enum` and `declassify` to `union`/`intersect`). Auto-records `Precondition::NodeVersion` on all refs; shares `MAX_SNAPSHOT_READS = 64`. |
+| **`GAP-09`** | `[P1]` | `packages/store` | `TablePolicyRule` has `non_negative_cols` and clamping `monotonic_max_cols`, and `RbacTableRule` has `immutable_cols`, but no non-increasing column rule, no column-pair/sum bound, and no `allowed_write_principals` on `RbacTableRule`. | Add `reject_increasing_cols: Vec<String>` (with `exempt_min_role: Option<PolicyRole>`, default `None`), `col_lte_bounds: Vec<(String, String)>`, and `col_sum_lte_bounds: Vec<(Vec<String>, String)>` (checked `i64` addition, rejecting overflow) on `TablePolicyRule`, evaluated against the **merged** post-patch row on `TablePatch` and auto-recording `Precondition::TableVersion`. Add `allowed_write_principals: Option<BTreeSet<String>>` on `RbacTableRule` (mirroring `GAP-03(a)`). |
+| **`GAP-11`** | `[P1]` | `packages/store`, `packages/postgres_store`, `packages/store_http` | `Node` has only `deleted: bool` (which resets `NodeVersion` to `0` and leaves prior inline `node.put` event payloads intact); no two-phase `Hide → Purge`, no reverse-edge quarantine, and no trace-ring eviction on purge. | Add generic `NodeVisibilityState::{Visible, Hidden, Purging, Purged}` and privileged `Admin`/`Owner`/`store` lifecycle transition (`Visible <-> Hidden -> Purging -> Purged`), configured with generic `cascade_edge_kinds: Vec<String>`, `cascade_ref_ptrs: Vec<{ kind, ref_array_ptr, cross_scope_tag? }>` (server-side `StoreBackend` scan for `sender_and_assignee_only` nodes in `deletion_scope` plus `cross_scope_tag`, tracking matched hidden nodes server-side by `redaction_id` and returning counts only—never bodies), `retain_tags: Vec<String>`, and `tombstone_tag: Option<String>`. `Hide` synchronously hides up to `64` 1-hop incoming dependents, rejects new `GAP-03`/`GAP-08` refs to non-`Visible` nodes, and emits value-free `node.redacted`. `Purge` (also purging all still-`Hidden` `cascade_ref_ptrs`-hidden nodes tracked under `redaction_id` server-side, since `Hide` returns counts only) sets `body = {}`, strips non-retained tags, increments `version` (`> 0`), scrubs inline `body`/`title`/`tags` from prior `node.put`/`node.tags_added`/`node.tags_removed` `events` rows (preserving `seq`), deletes owned partitioned blobs (`GAP-05`), and evicts matching `scope_node_id` from `/api/v1/traces` (unifying absent/invisible `scope_node_id` to `403`). Uniform opaque denial for unauthorized callers; typed `Redacted` stub for authorized callers. Propagate via `contract_matrix.toml`. |
+| **`GAP-12`** | `[P1]` | `core`, `packages/store`, `packages/store_http` | `CommitError::Validation(String)` and `PreconditionFailed(String)` return flat strings with no machine-readable disposition or JSON Pointer; `store_http` maps `PermissionDenied(_)` to opaque `forbidden()` without an explicit `disposition` tag. | Define generic `RejectionDisposition::{Repairable, NeedsElicitation, TerminalDeny}` in `core/` (preserving `INV-AC-01`) and optional `CommitDiagnostic` (§4.6) alongside `CommitError` and `store_http` `ErrorCode` HTTP/RPC error responses. Strictly clear `rule_id`, `target_id`, `ref_id`, `json_pointer`, `expected`, `actual_summary`, and `allowed_next` on opaque `PermissionDenied` / `TerminalDeny` (zero existence oracle, zero bypass hints). |
 
 <!-- mdformat on -->
 
@@ -2506,18 +2506,18 @@ across companion specs and rollout slices:
 
 | ID | Target Plugin(s) | Enhancement `[planned]` |
 |---|---|---|
-| **`RT-01`** | `plugins/turn`, `plugins/compaction`, `plugins/models` | Add `TurnState::active_scope: Option<FrozenScopeSlot>` rendered as epoch-frozen `system[1]` (outside `PinnedNotes`, refreshed only at spawn/`EVENT_COMPACTION_DONE`/restart/scope switch), post-compaction deterministic live-state block, constant `tool_choice`, and `PromptCacheMode::{Default, ReadOnlyPrefix, Disable}`. |
-| **`RT-02`** | `plugins/turn` | Add monotonic session read-set `hwm: IfcLabel` (using pure `IfcLabel`/`TrustClass` in `core::types`; joining `query`/`actuate` outputs and projected errors into outbound `commit`/`return_output`; setting `tainted = true` on `UntrustedExternal`), `impromptu_core::RejectionDisposition` on `ToolAuthorizer` denials (attaching `gate_kind`/`params_sha256` on `NeedsElicitation`; stripping bypass hints on `TerminalDeny`), sequential `Compensable`/`OneWay` ordering, failed-tool non-grounding, and in-attempt budget cancellation. |
-| **`RT-03`** | `plugins/turn`, `plugins/agents` | Add `MpaQuorum` wrapper over `ApprovalPolicy`/`evaluate_approval_tally` (failing closed in `SingleUser`, enforcing `effective_eligible.len() >= k` and `approves >= k` even under `Majority`/`Everyone`, `k >= 2` distinct humans, and `params_sha256`), hierarchical `Elicit` bubble-up, and `OobUrl` isolation outside `ModelContext`. |
-| **`RT-04`** | `plugins/tape` | Add cross-agent `Join` source refs, `constructed_from` on `CompactionCheckpointRecord`, `ForkHint` (`Unhinted \| Hinted \| NotApplicable`), per-conversation JSONL run manifest (`driver: conversation \| engine`), and local `Tape` scrub/evict on `node.redacted`. |
-| **`RT-05`** | `plugins/cron` | Add `max_consecutive_failures` circuit breaker (default `3`, pausing trigger and emitting a durable alert event) and credential-renewal hook on `cron_trigger:` jobs. |
+| **`RT-01`** | `packages/turn`, `packages/compaction`, `packages/models` | Add `TurnState::active_scope: Option<FrozenScopeSlot>` rendered as epoch-frozen `system[1]` (outside `PinnedNotes`, refreshed only at spawn/`EVENT_COMPACTION_DONE`/restart/scope switch), post-compaction deterministic live-state block, constant `tool_choice`, and `PromptCacheMode::{Default, ReadOnlyPrefix, Disable}`. |
+| **`RT-02`** | `packages/turn` | Add monotonic session read-set `hwm: IfcLabel` (using pure `IfcLabel`/`TrustClass` in `core::types`; joining `query`/`actuate` outputs and projected errors into outbound `commit`/`return_output`; setting `tainted = true` on `UntrustedExternal`), `impromptu_core::RejectionDisposition` on `ToolAuthorizer` denials (attaching `gate_kind`/`params_sha256` on `NeedsElicitation`; stripping bypass hints on `TerminalDeny`), sequential `Compensable`/`OneWay` ordering, failed-tool non-grounding, and in-attempt budget cancellation. |
+| **`RT-03`** | `packages/turn`, `packages/agents` | Add `MpaQuorum` wrapper over `ApprovalPolicy`/`evaluate_approval_tally` (failing closed in `SingleUser`, enforcing `effective_eligible.len() >= k` and `approves >= k` even under `Majority`/`Everyone`, `k >= 2` distinct humans, and `params_sha256`), hierarchical `Elicit` bubble-up, and `OobUrl` isolation outside `ModelContext`. |
+| **`RT-04`** | `packages/tape` | Add cross-agent `Join` source refs, `constructed_from` on `CompactionCheckpointRecord`, `ForkHint` (`Unhinted \| Hinted \| NotApplicable`), per-conversation JSONL run manifest (`driver: conversation \| engine`), and local `Tape` scrub/evict on `node.redacted`. |
+| **`RT-05`** | `packages/cron` | Add `max_consecutive_failures` circuit breaker (default `3`, pausing trigger and emitting a durable alert event) and credential-renewal hook on `cron_trigger:` jobs. |
 
 <!-- mdformat on -->
 
 ### 7.6 Rollback-Safe Implementation Slices (`A0`–`A6`)
 
 All slices preserve a running live `imp ui` (default port `7700`) and its
-backing `imp state` (alias `imp store`) with zero downtime and zero rewrites of existing `swarm`,
+backing `imp state` with zero downtime and zero rewrites of existing `swarm`,
 `tasks`, `views`, `diff`, or `flywheel` schemas.
 
 <!-- mdformat off -->
@@ -2525,11 +2525,11 @@ backing `imp state` (alias `imp store`) with zero downtime and zero rewrites of 
 | Slice | Scope & Touched Paths | Depends On | Live `:7700` Impact & Rollback | Verifiable Exit Gate |
 |---|---|---|---|---|
 | **`A0`** | Aligned with [`packages.md`](./packages.md) `W2`: place pure, zero-I/O `AgentId`, `RejectionDisposition`, `IfcLabel`, `TrustClass`, `RecordClass`, and `is_uuid_v7` (keeping clock/RNG `mint_uuid_v7` outside pure `core/`, in `imp/` / `packages/agent`) in `core/src/types.rs`; place `trait Protocol { bind, on }`, `Binding`, `Event`, `Action`, `ScopeBudget`, `EffectClass`, `VisibilityMode`, and `OperationalProfile` in `core/src/protocol/` (zero imports from `core::state` or `core::agent`); add `MarkdownProtocol` and `ProtocolSnapshot` digest/size helpers in `imp/` (zero `ac.*` constants in `core/`). | None (coordinates with `packages.md` `W2`) | **Zero** (not wired into live binary or `Store`). Rollback: revert slice. | Pure unit/property tests for `T-AC-03` (lattice), `T-AC-08` (budget math), `T-AC-11` (`Protocol` contracts & digest), `T-AC-12` (byte cap), `T-AC-18`, `T-AC-20`; clippy `-D warnings`. |
-| **`A1`** | Generic `Store` provenance/IFC/diagnostic gaps `GAP-08` and `GAP-12` (reusing `impromptu_core::RejectionDisposition`) plus server-side SSE `topic=` exact/`<ns>.*` filtering and `since` alias on `GET /api/v1/events` (§4.5) in `plugins/store/` and `plugins/store_http/` (target `packages/store`; all default-off / additive). | `A0`, [`work-calculus.md`](./work-calculus.md) `M1` (`GAP-01`–`GAP-03`) | **Zero behavior change** for existing `policy:*` docs and `since_seq`/`WatchFilter` callers. Rollback: leave new fields unset / revert binary. | `run_conformance` green across `MemoryBackend`, `SqliteBackend`, `PostgresBackend`, `store_http`; `T-AC-01`, `T-AC-02`, `T-AC-03` (Store), `T-AC-10`, `T-AC-11` (Store); `doctor.sh --strict`. |
-| **`A2`** | Generic `Store` budget & redaction gaps: `GAP-09`, `GAP-11` in `plugins/store/`, `plugins/postgres_store/`, `plugins/store_http/`, `contract_matrix.toml`, `run_conformance` (sequence `engine_rules.rs` edits with `A1`). | `work-calculus.md` `M1` (`GAP-01`, `GAP-04`) and `M2` (`GAP-05`) | **Zero behavior change** while unconfigured; `GAP-09` may land ahead of `M2` if split. Rollback: revert binary (do not run `Purge` during canary). | `run_conformance` + `run_conformance_with_clock` green; `T-AC-08` (Store budget), `T-AC-15` (Store `Hide`/`Unhide`/`Purge`); `doctor.sh --strict`. |
-| **`A3`** | Client-side runtime upgrades `RT-01`–`RT-05` in `plugins/turn/`, `plugins/compaction/`, `plugins/models/`, `plugins/agents/`, `plugins/tape/`, `plugins/cron/` (file-disjoint from `A1`/`A2`). | `A0` | Backward-compatible (`active_scope: None` preserves single `system[0]` behavior). Rollback: revert slice. | `T-AC-04`, `T-AC-05`, `T-AC-06` (harness/MPA; `S2` sibling-agent `GAP-03(e)` verified in `A4` after `M1`), `T-AC-07`, `T-AC-09` green. |
+| **`A1`** | Generic `Store` provenance/IFC/diagnostic gaps `GAP-08` and `GAP-12` (reusing `impromptu_core::RejectionDisposition`) plus server-side SSE `topic=` exact/`<ns>.*` filtering and `since` alias on `GET /api/v1/events` (§4.5) in `packages/store/` and `packages/store_http/` (target `packages/store`; all default-off / additive). | `A0`, [`work-calculus.md`](./work-calculus.md) `M1` (`GAP-01`–`GAP-03`) | **Zero behavior change** for existing `policy:*` docs and `since_seq`/`WatchFilter` callers. Rollback: leave new fields unset / revert binary. | `run_conformance` green across `MemoryBackend`, `SqliteBackend`, `PostgresBackend`, `store_http`; `T-AC-01`, `T-AC-02`, `T-AC-03` (Store), `T-AC-10`, `T-AC-11` (Store); `doctor.sh --strict`. |
+| **`A2`** | Generic `Store` budget & redaction gaps: `GAP-09`, `GAP-11` in `packages/store/`, `packages/postgres_store/`, `packages/store_http/`, `contract_matrix.toml`, `run_conformance` (sequence `engine_rules.rs` edits with `A1`). | `work-calculus.md` `M1` (`GAP-01`, `GAP-04`) and `M2` (`GAP-05`) | **Zero behavior change** while unconfigured; `GAP-09` may land ahead of `M2` if split. Rollback: revert binary (do not run `Purge` during canary). | `run_conformance` + `run_conformance_with_clock` green; `T-AC-08` (Store budget), `T-AC-15` (Store `Hide`/`Unhide`/`Purge`); `doctor.sh --strict`. |
+| **`A3`** | Client-side runtime upgrades `RT-01`–`RT-05` in `packages/turn/`, `packages/compaction/`, `packages/models/`, `packages/agents/`, `packages/tape/`, `packages/cron/` (file-disjoint from `A1`/`A2`). | `A0` | Backward-compatible (`active_scope: None` preserves single `system[0]` behavior). Rollback: revert slice. | `T-AC-04`, `T-AC-05`, `T-AC-06` (harness/MPA; `S2` sibling-agent `GAP-03(e)` verified in `A4` after `M1`), `T-AC-07`, `T-AC-09` green. |
 | **`A4`** | `imp/` `Protocol` binder/inbox subscriber (`inbox:<ns>:<agent_id>`) + per-scope lease-held `protocol.on` coordinator loop + `packages/swarm` `SwarmProtocol` (sole default; Solo = Swarm of 1) + `policy_overlay_agentic_calculus.json` + structured `scope` nursery (`ac.protocol` snapshot, `ac.scope`, `ac.scope_state`, `ac_budgets`, `ac_members`, `ac_bindings`, `ac.move`, `ac.blind_slot`, `ac.blind_move`, `ac.reveal`, `ac.completion`, `ac.reclassify`, `ac.elicit`) + Pattern A/B `Binding.tools` wiring. Add `[calculus] mode = "off" \| "shadow" \| "active"` (default `"off"`). | `A0`, `A1`, `A2`, `A3` (`shadow` MAY start on `A0`, `A1`, `A3` before `A2`) | **Additive only:** register `ac.*` schemas before enabling `shadow`; `ac_*` tables use `silent: true`. Rollback: set `[calculus] mode = "off"`. | `T-AC-08`, `T-AC-10`, `T-AC-16`, `T-AC-17` green; 48 h shadow soak on `:7700` with `0` `Store` commit errors and `< 5%` p99 commit-latency regression. |
-| **`A5`** | Rosetta Stone KB Index & lazy consolidation in `plugins/knowledge/` (`ac.rosetta`, `ac.forget`, `ac_rosetta_index`, `ac_redaction_queue`, child RO default, `8 KiB` split, triggers, `no_recurse` consolidator, cascade sweeper) + 5-regime Rung-0 `PROTOCOL.md` guidance + `packages/work-calculus` Layer 2 bridge (via `[requires]` and `Store`, zero sibling code imports). | `A4` (plus `work-calculus.md` `M3`–`M5` for file-backed `Factory`/`Race` cutover) | Dual-write `ac.rosetta` alongside existing `kb:*` nodes first; verify recall/ACL parity before flipping reads. Rollback: flip read flag back to legacy `kb:*`. | `T-AC-12`, `T-AC-13`, `T-AC-14`, `T-AC-15` (end-to-end), `T-AC-18`, `T-AC-19` green. |
+| **`A5`** | Rosetta Stone KB Index & lazy consolidation in `packages/knowledge/` (`ac.rosetta`, `ac.forget`, `ac_rosetta_index`, `ac_redaction_queue`, child RO default, `8 KiB` split, triggers, `no_recurse` consolidator, cascade sweeper) + 5-regime Rung-0 `PROTOCOL.md` guidance + `packages/work-calculus` Layer 2 bridge (via `[requires]` and `Store`, zero sibling code imports). | `A4` (plus `work-calculus.md` `M3`–`M5` for file-backed `Factory`/`Race` cutover) | Dual-write `ac.rosetta` alongside existing `kb:*` nodes first; verify recall/ACL parity before flipping reads. Rollback: flip read flag back to legacy `kb:*`. | `T-AC-12`, `T-AC-13`, `T-AC-14`, `T-AC-15` (end-to-end), `T-AC-18`, `T-AC-19` green. |
 | **`A6`** | Legacy subtraction & doc cleanup (after 7-day clean soak): retire ad-hoc prompt-only protocol injection, unstructured subagent spawns lacking `ac.scope`, and `A5` dual-write shims; fix stale `imp/src/{spawn,tool}.rs` refs in `specs/workflows.md` and the "9-phase" doc comment on `TurnPhase`. | `A5` | Deletes superseded paths only after `active` mode soak completes. Rollback: revert subtraction slice. | `./verifiers/doctor.sh --strict`, `./verifiers/compile.sh`, `./verifiers/test.sh`, `./verifiers/pre_push_audit.sh --skip-tests`, and `T-AC-20` green. |
 
 <!-- mdformat on -->
@@ -2547,13 +2547,13 @@ backing `imp state` (alias `imp store`) with zero downtime and zero rewrites of 
     against `MemoryBackend`, `SqliteBackend`, `PostgresBackend`, and
     `store_http` with `policy_overlay_agentic_calculus.json` loaded (bypassing
     client helpers to prove server-side enforcement).
--   **`S3` (Harness & fake `Model`):** `plugins/turn` + `plugins/compaction` +
-    `plugins/tape` + `plugins/cron` with a deterministic recording `Model`,
+-   **`S3` (Harness & fake `Model`):** `packages/turn` + `packages/compaction` +
+    `packages/tape` + `packages/cron` with a deterministic recording `Model`,
     fake clock, and crash/restart fault injection.
 -   **`S4` (Multi-agent & Layer 2 integration):** Concurrent scopes,
-    `plugins/knowledge` (target `packages/knowledge`) consolidator/sweeper, and
+    `packages/knowledge` consolidator/sweeper, and
     `packages/work-calculus` `[planned]` against a live `imp state --http`
-    (alias `imp store --http`) instance.
+    instance.
 
 ### 8.2 Adversarial Behavioral Test Matrix (`T-AC-01`–`T-AC-20`)
 
@@ -2578,12 +2578,12 @@ invariants covered; all 20 tests mapped; zero orphans).
 | `T-AC-12` | **Rosetta `6+1`, gated `proven` & size cap:** Commit `ac.rosetta` with `state_id: None`; commit `outcome = proven` with missing, `AdvisoryMemory`, expired, or revoked `evidence_ref`; attempt to use `ac.rosetta` to satisfy a `wc.label` gate; submit `12_289` B node; grow a topic past `8_192` B. | `S1`, `S2`, `S4` | `INV-AC-02`, `INV-AC-18` | `state_id: None` succeeds; all 4 invalid `proven` writes and the `wc.label` gate attempt fail; `12_289` B rejected (`Repairable`); consolidator splits `> 8_192` B topic into `< 8 KiB` subtopics using incremental `deltas`. |
 | `T-AC-13` | **Consolidation failure modes & `sources_elided`:** Consolidate an `UntrustedExternal` note, a `transient` note with `verbatim_quote`, and 5 echoes sharing 1 `provenance_root`; submit `sources_elided = 1` with `trust_class = internal_tool` or missing `ac_lineage:partial`; query after `expires_at_ms` and after `ac.supersedes`. | `S2`, `S4` | `INV-AC-05`, `INV-AC-18`, `INV-AC-19` | Output stays `AdvisoryMemory` + `UntrustedExternal`; `aspect = transient` and `verbatim_quote` retained; 5 echoes count as `1` root (`< MIN_LESSON_EVIDENCE_SESSIONS`); malformed `sources_elided = 1` rejected; expired/superseded nodes excluded from current-rank results. |
 | `T-AC-14` | **Child KB read-only & lazy consolidator safety:** Delegated child attempts `ac.rosetta` write via tool and raw `/api/v1/commit` (then returns `rosetta_draft` in `ac.completion`); trigger consolidator via `idle_duration_ms` and `event_count` with `overlap_event_count`; test `NormativePolicy` write, recursive self-trigger, `comp:eval-1` + `private` mixing, and 7-day `Tape` vs. 30-day KB retention. | `S2`, `S4` | `INV-AC-12`, `INV-AC-19` | Child tool & raw write fail (`TerminalDeny`); `rosetta_draft` promoted only by root/consolidator; overlap events do not double-count; consolidator cannot write `NormativePolicy`, triggers `0` recursive passes, excludes `comp:eval-1`/`private` from shared pass, and flags/promotes raw archive past 7 d. |
-| `T-AC-15` | **Two-phase cascading `redact` & zero zombie summaries:** Build a 4-hop `ac.derived_from` chain (`raw -> m1 -> r1 -> r2`) plus an `ac_lineage:partial` node and unrevealed same-scope & `ac_cross_scope_lineage` `ac.blind_move` nodes; test `Hide -> Unhide`, then `Hide` (read `r2` mid-sweep and post-sweep) → `Purge`; inspect `events` log, blobs, `/api/v1/traces`, `NodeVersion`, and unauthorized vs. authorized reads; check user-owned core `ac.rosetta` `expires_at_ms`. | `S2`, `S4` | `INV-AC-03`, `INV-AC-20` | `raw` and 1-hop `m1` are blocked immediately on raw `/api/v1/read`; `r2` and `ac_lineage:partial` are suppressed mid-sweep by the `plugins/knowledge` `sweeping` guard and blocked on raw `/api/v1/read` post-sweep; `Purge` scrubs `body`, tags, unrevealed `ac.blind_move`s (via `cascade_ref_ptrs`, zero body leak), `ac_rosetta_index.scope_keys`, prior inline `node.put`/`node.tags_added`/`node.tags_removed` payloads, blobs, and traces; `Node.version` increments (`expected: 0` still fails); unauthorized gets opaque denial, authorized gets value-free `Redacted`; `ac.forget`/`node.redacted` contain zero secret bytes; core memory has `expires_at_ms == None`. |
+| `T-AC-15` | **Two-phase cascading `redact` & zero zombie summaries:** Build a 4-hop `ac.derived_from` chain (`raw -> m1 -> r1 -> r2`) plus an `ac_lineage:partial` node and unrevealed same-scope & `ac_cross_scope_lineage` `ac.blind_move` nodes; test `Hide -> Unhide`, then `Hide` (read `r2` mid-sweep and post-sweep) → `Purge`; inspect `events` log, blobs, `/api/v1/traces`, `NodeVersion`, and unauthorized vs. authorized reads; check user-owned core `ac.rosetta` `expires_at_ms`. | `S2`, `S4` | `INV-AC-03`, `INV-AC-20` | `raw` and 1-hop `m1` are blocked immediately on raw `/api/v1/read`; `r2` and `ac_lineage:partial` are suppressed mid-sweep by the `packages/knowledge` `sweeping` guard and blocked on raw `/api/v1/read` post-sweep; `Purge` scrubs `body`, tags, unrevealed `ac.blind_move`s (via `cascade_ref_ptrs`, zero body leak), `ac_rosetta_index.scope_keys`, prior inline `node.put`/`node.tags_added`/`node.tags_removed` payloads, blobs, and traces; `Node.version` increments (`expected: 0` still fails); unauthorized gets opaque denial, authorized gets value-free `Redacted`; `ac.forget`/`node.redacted` contain zero secret bytes; core memory has `expires_at_ms == None`. |
 | `T-AC-16` | **`blinded_until(barrier)` isolation & reveal:** In a 2-worker blinded `Lab`, `worker_2` reads `worker_1`'s `ac_blind`, SSE `node.put`/`edge.put`, and `/api/v1/traces`; `worker_1` tries public `ac.move`, pre- and post-barrier `ac.reveal`, and `coordinator = worker_2`; `C` tries overwriting `ac_blind`, forging `ac.reveal.payload`/`original_author`, omitting `ac.reveals`/`ac.derived_from`, duplicate `ac.reveal`, dropping a `derived_from` entry, and revealing after a source is `Hidden`; then run valid reveal of a `15_360` B `ac_blind`. | `S2`, `S4` | `INV-AC-21` | Every unauthorized read, leak, pre-barrier/non-coordinator/duplicate/edgeless reveal, overwrite, forgery, and redacted-source reveal fails; valid `15_360` B reveal fits `<= 16_384` B, transitions `blinded -> open` irreversibly, and strips `original_author` in `project` when `anonymize_on_project == true`. |
 | `T-AC-17` | **`Race` atomic `select(1)` & mid-flight pruning:** Spawn 4 `unhinted` blinded `Race` branches; prune branch 4 mid-flight; race two `select` commits for branches 1 and 2; let branch 3 finish late after winner commit. | `S4` | `INV-AC-04`, `INV-AC-22` | Exactly one winner commits in `ac_sstate.winner_move_id`; late branch 3 cannot overwrite winner; losers are cancelled cleanly and indexed as `rejected_alt`/`failed` `ac.rosetta` entries. |
 | `T-AC-18` | **Regime defaults & hysteresis:** Launch unmarked task; feed 3 `InfraError`/`BaselineRed` failures, then 3 shared-premise failures; attempt immediate `Lab -> Factory` re-tighten with unchanged `protocol_ref` inside `cooldown_ms`; trigger 2 pairwise interactions (`Factory -> Solo`); hit `max_regime_transitions = 4`. | `S1`, `S4` | `INV-AC-22` | Default is `Solo`; `InfraError`/`BaselineRed` do not loosen; 3 shared-premise failures spawn a fresh `Clear` `Lab` scope; immediate re-tighten blocked by cooldown; coupled pair collapses to `Solo`; reaching `regime_transitions == 4` blocks a 5th transition and escalates to human. |
 | `T-AC-19` | **Layer 2 `work-calculus.md` seam & live `:7700` coexistence:** Run a non-file `Lab` scope and a file-backed `Factory` scope alongside existing `swarm`/`tasks` traffic; inspect `wc.*` writes, `ac_*` table SSE events, tag collisions (incl. `audience:`), and combined referenced-node count per commit. | `S4` | `INV-AC-22` | Non-file `Lab` emits `0` `wc.*` writes; `Factory` satisfies `INV-WC-01`–`INV-WC-22`; `ac_*` tables emit `0` `StoreEvent`s; zero namespace/tag collisions; every commit reads `<= 64` referenced nodes. |
-| `T-AC-20` | **Option B purity, kernel purity & OSS audit:** Inspect crate dependency graph, `core/`, `plugins/store/`, `plugins/store_http/`, `imp/`, and `specs/agentic-calculus.md`. | `S2` / CI | `INV-AC-01` | Zero `packages/*` imports in `core`, `impromptu_store`, `impromptu_store_http`, `impromptu_turn` (target depth-1 star: every package depends only on `core/`; `core::protocol`, `core::state`, and `core::agent` have zero cross-imports; `core/` has zero I/O or heavy deps post-`W5`); zero `ac.`/`ac_`/`wc.`/`wc_` literals and zero `--dialect` flags in `core/`, `packages/store`, and `packages/agent`; no `workflow/` crate or JSON protocol DSL in `imp/`; `doctor.sh --strict` and `pre_push_audit.sh` exit `0`. |
+| `T-AC-20` | **Option B purity, kernel purity & OSS audit:** Inspect crate dependency graph, `core/`, `packages/store/`, `packages/store_http/`, `imp/`, and `specs/agentic-calculus.md`. | `S2` / CI | `INV-AC-01` | Zero `packages/*` imports in `core`, `impromptu_store`, `impromptu_store_http`, `impromptu_turn` (target depth-1 star: every package depends only on `core/`; `core::protocol`, `core::state`, and `core::agent` have zero cross-imports; `core/` has zero I/O or heavy deps post-`W5`); zero `ac.`/`ac_`/`wc.`/`wc_` literals and zero `--dialect` flags in `core/`, `packages/store`, and `packages/agent`; no `workflow/` crate or JSON protocol DSL in `imp/`; `doctor.sh --strict` and `pre_push_audit.sh` exit `0`. |
 
 <!-- mdformat on -->
 

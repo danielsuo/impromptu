@@ -18,7 +18,8 @@ guards, bounded spill output, declarative `[tools]` / `[[sources]]`, and
     argv), `shell_dry_run` (`would_refuse` policy, workspace-jail, backend, and
     capability pre-checks without spawning shells), and configurable Linux
     namespace (`unshare`) + resource-cap (`prlimit` `RLIMIT_*`) isolation around
-    `core::process::run_command_pgid` (`IMP_BASHRC` support, `HeadTail`
+    crate-local `run_command_pgid` (`src/local_io.rs`; `IMP_BASHRC` support,
+    `HeadTail`
     `0o600` spill output via `src/shell_output.rs`, env scrubbing +
     `env_passthrough`, and credential/kill guards via `src/guard.rs`).
 -   **`LoopBreaker` (`src/loop_breaker.rs`)**: Replay-safe failure-streak

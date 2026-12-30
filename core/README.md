@@ -2,29 +2,31 @@
 
 **Reliable systems from unreliable parts**
 
-`impromptu_core` (under `core/src/`, LLM-free microkernel + promoted substrate,
-`<= 16,000` LOC) is the single-lane Tokio event microkernel built around **flat
-event primitives** (`Context`, `Event`, `Func`, `Source`, `EventQueue`,
-`Plugin`, `StateFn`/`StatePutFn`, `Extensions`), C0-atomic single-event dispatch
-(`ctx.on` and `Output.state_patch` write-before-emit), a pluggable `RunDriver`
-seam, and domain-free substrate modules (`child`, `config`, `contracts`,
-`plugin`, `redact`, `rpc`, `stack`, `watch`).
+`impromptu_core` (under `core/src/`, event microkernel + promoted substrate and
+pure zero-I/O slot ABI contracts) is the single-lane Tokio event microkernel
+built around **flat event primitives** (`Context`, `Event`, `Func`, `Source`,
+`EventQueue`, `Plugin`, `StateFn`/`StatePutFn`, `Extensions`), C0-atomic
+single-event dispatch (`ctx.on` and `Output.state_patch` write-before-emit), a
+pluggable `RunDriver` seam, domain-free substrate modules (`child`, `config`,
+`contracts`, `plugin`, `redact`, `rpc`, `stack`, `watch`), and pure zero-I/O
+contract modules (`agent`, `pkg`, `protocol`, `state`, `tool`).
 
-`core/` contains **zero** LLM/model/tool-policy types (`Model`, `Message`,
-`Part`, `ToolCall`, `DoorClass`, `DoorVerdict`, `Llm`, `Token`, `Prompt`,
-`Completion`, `StatePatch`, `TurnDriver`, `ToolAuthorizer`), zero
-store/SQL/policy/UI/vendor/Google code, zero sibling crate dependencies, and
-**zero** test doubles in production code. `core::Plugin` (`name` + fallible
+`core/` contains **zero** SQL/storage-engine implementations, domain policy,
+UI, or vendor-specific code, zero sibling crate dependencies, and **zero** test
+doubles in production code. `core::Plugin` (`name` + fallible
 `register(&self, &mut Context) -> Result<(), String>`) and transactional
 `Context::install` (stamping `Func.meta["plugin"]`) provide the minimal plugin
 registration seam, `Context::extensions` (`Extensions` + `ExtMergeFn`) holds
 typed copy-on-write runtime capabilities and extension hooks, `ForkHook`
 customizes `Context::fork`, and `core::emit` hosts pure `Func`-backed outbound
 event routing (`EmitRouter`, `SchemeRouter`, `EmitStatus`, `EmitReceipt`,
-`EmitAttachGuard`). Turn/model/tool types live in `packages/turn/`
-(`impromptu_turn`), and `PluginHost`/settings/policy services live in
-`packages/services/` (`impromptu_services`); the former `host/` crate is
-permanently deleted.
+`EmitAttachGuard`). Pure ABI traits and wire types for single-agent execution,
+tools (`DoorClass`, `ToolSpec`, `ToolAuthorizer`), six-primitive `Store`
+contracts, `Protocol`, and six-slot packages live in `core::{agent, tool,
+state, protocol, pkg}` so `packages/*` stay decoupled; the turn loop and
+`Turn` runtime live in `packages/turn/` (`impromptu_turn`), `Store` backends
+live in `packages/store/` (`impromptu_store`), and `PluginHost`/settings/policy
+services live in `packages/services/` (`impromptu_services`).
 
 -   **Batteries-included open-source plugins (`packages/`)**: See
     `../packages/README.md` (`Shell`, `Fs`, `Cron`, `NetEvents`,
@@ -75,9 +77,16 @@ than special-cased hierarchies or asymmetrical ad-hoc protocols.
     `Output` with `value: Value`, `emit: Vec<Event>`, single
     `state_patch: BTreeMap<String, Option<Value>>`, and typed `extensions`).
 -   `src/config.rs`, `src/child.rs`, `src/contracts.rs`, `src/redact.rs`,
-    `src/watch.rs`, `src/rpc/`: LLM-free config loading/path resolution,
-    process-group supervision, contract metadata, secret redaction, file
-    watching, and JSON-RPC 2.0 transport/schema validation.
+    `src/stack.rs`, `src/watch.rs`, `src/rpc/`: config loading/path resolution,
+    process-group supervision, contract metadata, secret redaction, `[[stack]]`
+    layer merging, file watching, and JSON-RPC 2.0 transport/schema validation.
+-   `src/agent/`, `src/pkg/`, `src/protocol/`, `src/state/`, `src/tool/`: pure
+    zero-I/O ABI traits and wire types for single-agent execution (`Agent`,
+    `Compactor`, `InboxQueue`, `TurnJournal`, model/usage wire types), six-slot
+    `package.toml` / `imp-bundle.toml` manifests and hooks, two-method
+    `Protocol` (`bind`, `on`), six-primitive `Store` / `StoreBackend` / ORM /
+    policy seams, and tool contracts (`DoorClass`, `ToolSpec`, `ToolAuthorizer`,
+    path/lexical guards).
 -   `src/plugin/`: LLM-free plugin runtime substrate
     (`IMP_BUILD_REV`/`build_rev` via `format_build_info_json`) — `protocol.rs`
     (DTOs, `ToolDecl` with validated `door` slug, `EmitMsg` with raw JSON

@@ -2,7 +2,7 @@
 title: Scoped State
 status: active
 summary: Minimal domain-free Store Scope primitive, ScopeToken HTTP/SSE transport, and per-package policy contract.
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Scoped State
@@ -189,12 +189,12 @@ authenticated `HttpStoreBackend` HTTP request and SSE subscription (or callers
 may pass the `st1.*` token directly as `HttpStoreClientConfig::auth`), with no
 protocol-version change.
 
-## 5. Runner Binding, `imp scope` CLI & Remaining Rollout
+## 5. Runner Binding, `imp state scope` CLI & Remaining Rollout
 
 -   **Runner & seeded-store reconciliation (`imp/`):** Turns bind to a Scope via
-    global `--scope-id <SCOPE_ID>` and/or `--scope-token-env <VAR>` (outbound
+    `--scope-id <SCOPE_ID>` and/or `--scope-token-env <VAR>` (outbound
     `imp agent` peers also accept per-endpoint `scope_token_env` in
-    `--stores-config`, failing closed on unscoped endpoints when `--scope-id` or
+    `--states-config`, failing closed on unscoped endpoints when `--scope-id` or
     `--scope-token-env` is set). Scope-bound turns route sub-agents through
     `inproc://` with strictly attenuated live-epoch child tokens, and
     `IMP_STORE_SCOPE_TOKEN` is scrubbed alongside `IMP_STORE_ADMIN_TOKEN` and
@@ -205,23 +205,22 @@ protocol-version change.
     `policy:scope:` writes to active human `Member+` callers matching the
     existing `ScopeDescriptor` owner (or nearest ancestor owner); top-level
     scope creation remains store-owner-only.
--   **Owner CLI (`imp scope`, `imp/src/cli/scope.rs`):** Targets local SQLite
-    via global `--store <PATH>` (with optional `--principal <ID>`) or remote
-    `store_http` via `--url <URL>` (mutually exclusive with `--store` and
-    `--stores`) plus required `--auth-token-env <VAR>` and optional
-    `--allow-insecure-http` for non-loopback plaintext `http://`. Raw secrets
-    are never accepted in `argv`. Subcommands:
-    -   `imp scope create <ID> [--owner <PRINCIPAL>] [--json]`
-    -   `imp scope show <ID> [--json]`
-    -   `imp scope bump-epoch <ID> [--json]`
-    -   `imp scope mint --actor <ACTOR> [--read <SCOPES>] [--write <SCOPES>]
-        [--ttl-secs <N>] [--secret-env <VAR> | --secret-file <PATH>] [--json]`
+-   **Owner CLI (`imp state scope`, `imp/src/cli/scope.rs`):** Targets local
+    SQLite via `--state <PATH>` or remote `imp state --http` via `--url <URL>`
+    (mutually exclusive with `--state`) plus required `--auth-token-env <VAR>`
+    and optional `--allow-insecure-http` for non-loopback plaintext `http://`.
+    Raw secrets are never accepted in `argv`. Subcommands:
+    -   `imp state scope create <ID> [--owner <PRINCIPAL>] [--json]`
+    -   `imp state scope show <ID> [--json]`
+    -   `imp state scope bump-epoch <ID> [--json]`
+    -   `imp state scope mint --actor <ACTOR> [--read <SCOPES>]
+        [--write <SCOPES>] [--ttl-secs <N>]
+        [--secret-env <VAR> | --secret-file <PATH>] [--json]`
         (comma-separated scopes; `--ttl-secs` is `1..=86400`, default `3600`;
-        `--secret-env` and `--secret-file` apply only to local `--store`)
-    -   `imp scope set-policy <ID> <PKG> --json <JSON_OR_@FILE> [--json-output]`
-        (machine-readable output via `--json-output` or global
-        `--output-format json`)
-    -   `imp scope get-policy <ID> <PKG> [--json]`
+        `--secret-env` and `--secret-file` apply only to local `--state`)
+    -   `imp state scope set-policy <ID> <PKG> --policy <JSON_OR_@FILE>
+        [--json]`
+    -   `imp state scope get-policy <ID> <PKG> [--json]`
 -   **Package policy propagation (`packages/`):** Fail-closed
     `policy:scope:<scope_id>:<pkg>` readers are wired in `shell`, `github`, and
     `cos`; extend to remaining packages as needed (for example `flywheel`).

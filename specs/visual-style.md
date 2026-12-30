@@ -2,21 +2,21 @@
 title: Visual Style, Component Reference & Evaluation Rubric
 status: landed
 summary: Calm operational workbench tokens, component rules, and UI rubric.
-updated: 2026-12-24
+updated: 2026-12-30
 ---
 
 # Impromptu Visual Style, Component Reference & Evaluation Rubric
 
 Authoritative visual design philosophy, token and component specification,
 behavioral interaction floor, and evaluation rubric for Impromptu web surfaces
-(`ui/`, `plugins/*/ui/`, `ViewSpec` presets, and sandboxed `<imp-frame>`
+(`ui/`, `packages/*/ui/`, `ViewSpec` presets, and sandboxed `<imp-frame>`
 embeds). Both human authors and automated visual/UI auditors must evaluate
 against this single reference so aesthetic direction, component usage, and
 defect severity converge to a deterministic fixed point.
 
 For compositional plumbing (`@imp/*` layers, `.layout.json` layouts,
 `ui/core/`), pair with
-`plugins/flywheel/skills/flywheel/references/ui-architecture.md` and
+`packages/flywheel/skills/flywheel/references/ui-architecture.md` and
 `ui/skills/design-ui/SKILL.md` (plus `ui/skills/construct-view/SKILL.md` for
 declarative Views and `ui_construct`). For Rust and TypeScript code standards,
 see [`code-style.md`](code-style.md).
@@ -212,7 +212,7 @@ and read-only badges across every view:
     `gap` over child margins.
 -   **Numeric high-density & vertical budgets** (at `--imp-density: 1`,
     `--imp-text-scale: 1`; enforced by `ui/tests/density_audit.ts`,
-    `plugins/workbench/ui/tests/layout_density_cdp.test.ts`,
+    `packages/workbench/ui/tests/layout_density_cdp.test.ts`,
     `ui/skills/construct-view/scripts/validate_view.py`, and
     `verifiers/doctor.sh`
     `#10d-density`):
@@ -302,7 +302,7 @@ and read-only badges across every view:
         `<imp-scroll>` (`ui/components/scroll.ts`) for pull-to-refresh; mount
         progressive `ui_construct` surfaces via `mountDocument`
         (`ui/core/mount.ts`) and `createWorkbenchConstructHost`
-        (`plugins/workbench/ui/construct_host.ts`).
+        (`packages/workbench/ui/construct_host.ts`).
     -   Under `@media (prefers-reduced-motion: reduce)`,
         `[data-motion="reduce"|"reduced"|"none"]`, or `--imp-motion-scale: 0`,
         pane slides settle synchronously in `0ms` and transitions collapse while
@@ -466,12 +466,12 @@ emitted as `.js` under the `@imp/components/` and `@imp/core/` import map
 `mountDocument` (`ui/core/mount.ts`).
 
 Apply the **rule of two** via the mandatory 2-line UI Generalization Check
-(`AGENTS.md`): scan all `plugins/*/ui/` before editing; when `>= 2` views share
+(`AGENTS.md`): scan all `packages/*/ui/` before editing; when `>= 2` views share
 a concern, reuse/extend its owner below or extract a new primitive into
 `ui/components/` or `ui/core/` (updating this table in the same change). Keep a
 single genuinely domain-unique surface local with a 1-line rationale — never add
-speculative 1-caller wrappers or cross-plugin `plugins/<a>/ui` ->
-`plugins/<b>/ui` imports. Split large migrations into a shared-primitive-first
+speculative 1-caller wrappers or cross-plugin `packages/<a>/ui` ->
+`packages/<b>/ui` imports. Split large migrations into a shared-primitive-first
 slice plus an immediately queued sibling-adoption slice, and graduate any
 `2x`-repeated UI feedback into a shared primitive + verifier check.
 
@@ -558,7 +558,7 @@ change disturbs the UI.
 | **`layout`** | `ui/tests/density_audit.ts`: `overflow`, `cls` (`<= 0.01`), `content_ratio` (`>= 65%` mobile / `>= 75%` desktop), `row_height` (`<= 40px` desktop / `<= 56px` mobile), `above_fold`, `badge_height` (`<= 24px`), `hit_target` (`>= 44px` coarse), `hit_overlap`, `font_floor` (`>= 11px` `--imp-fs-2xs`), `contrast` (WCAG AA `4.5:1`/`3.0:1`), `kicker`, `hidden_leak`; `verifiers/doctor.sh`: `ui-density-budget`, `ui-scroll-contract`, `v2-component-css`, `token-and-primitive-purity`; `ui/tests/scroll_contract.test.ts` & `ui/tests/craft_tier_a.ts` *(visual/screenshot audit covers general text overlap, wrapped toolbars, clipped placeholders, and floating-bar clearance until hoisted into shared CDP)* | Clipped/truncated labels or placeholders lacking tooltips, overlapping pills/badges/controls, awkward toolbar/tab wrapping onto extra rows, multi-line metadata sprawl, nested cards, kickers/eyebrows, oversized chrome pushing primary content below the fold, horizontal overflow, broken SVGs/charts/images, unreadable light/dark contrast, misaligned grid/flex columns. | **`P0`**: Broken SVG/chart/img or unreachable obscured primary CTA.<br>**`P1`**: Overlap, wrapped toolbar/tab row, row-height/content-ratio density breach, nested card or kicker, clipped placeholder, vertical clip, contrast below WCAG AA (`4.5:1`/`3.0:1`), coarse hit target `< 44px`, CLS `> 0.01`.<br>**`P2`**: Minor label clip without tooltip (`> 4px`) or excess micro-text. |
 | **`messy_ui`** | `verifiers/doctor.sh`: `ui-primitive-drift` (`<= 250ms` transition ceiling, no raw `<select>`/`<dialog>`), `ui-interaction-contract`, `ui-decision-card-contract`, `ui-skills-inventory-sync`, `cem-llms-and-fixture-parity`; `ui/tests/invariants.test.ts` & `ui/tests/pane_slide.test.ts` *(visual/screenshot audit covers raw-syntax/ID leaks and frame pacing)* | Unrendered Markdown (`**`, `###`, `\| col \|`), raw HTML tags/entities, `undefined`/`NaN`/`[object Object]`, bare internal IDs (`art-`, raw UUIDs) in chrome/pills, desktop `"Pull to refresh"` idle leaks, jarring scale jumps, jank (`> 50ms` rAF delta), crowded/garbled spacing. | **`P0`**: Raw `undefined`/`NaN`/`[object Object]` or panic text.<br>**`P1`**: Raw Markdown/entity leak, bare internal ID in user chrome, desktop PTR leak.<br>**`P2`**: Motion restraint (`< 0.985`), frame hitch (`> 50ms`), or minor alignment polish. |
 | **`unpopulated`** | `ui/tests/density_audit.ts`: `row_empty`; `ui/skills/construct-view/scripts/validate_view.py` (mandatory `label`/`unit`/`explain`/`empty_label`); `ui/tests/interaction_roundtrip.ts` & per-view CDP suites *(visual/screenshot audit covers placeholder markers, stuck loading, and API-vs-UI count parity)* | `TODO`/`TBD`/`FIXME`/`coming soon`, blank KPIs, empty open Aux drawer, stuck skeletons/spinners after settle, empty panels/charts or `"0 reqs · 0 tok"` when backing data exists, all-stale/offline seeded rosters, contradictory API vs. UI numbers. | **`P0`**: Stuck spinner/skeleton after settle or contradictory API vs. UI data.<br>**`P1`**: Placeholder markers, blank KPI/Aux/tab body despite backing data, or all-offline seeded roster.<br>**`P2`**: Secondary detail sub-panel unpopulated or missing telemetry sample in non-primary card. |
-| **`errors`** | `ui/tests/interaction_roundtrip.ts`, `plugins/workbench/ui/tests/layout_density_cdp.test.ts`, `plugins/workbench/ui/tests/ui_consistency_all_views_cdp.test.ts`, and `verifiers/doctor.sh` `ui-cdp-coverage-and-guard` (console/pageerror/HTTP `>= 400` assertions in CDP) | JS console/runtime errors, HTTP `>= 400` asset/API responses, visible error banners or error toasts, disconnected SSE/SharedWorker stream. | **`P0`**: Any runtime exception, HTTP `>= 400`, visible error banner, or disconnected SSE stream. |
+| **`errors`** | `ui/tests/interaction_roundtrip.ts`, `packages/workbench/ui/tests/layout_density_cdp.test.ts`, `packages/workbench/ui/tests/ui_consistency_all_views_cdp.test.ts`, and `verifiers/doctor.sh` `ui-cdp-coverage-and-guard` (console/pageerror/HTTP `>= 400` assertions in CDP) | JS console/runtime errors, HTTP `>= 400` asset/API responses, visible error banners or error toasts, disconnected SSE/SharedWorker stream. | **`P0`**: Any runtime exception, HTTP `>= 400`, visible error banner, or disconnected SSE stream. |
 
 <!-- mdformat on -->
 

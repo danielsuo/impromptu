@@ -1,24 +1,32 @@
 ---
 title: Views Plugin, Data Modeling & Lifecycle
-status: review
+status: active
 summary: Views plugin architecture, dashboard grammar, data modeling, and class/instance lifecycle.
-updated: 2026-12-23
+updated: 2026-12-30
 ---
 
-# Views Plugin, Data Modeling & Lifecycle (`plugins/views`)
+# Views Plugin, Data Modeling & Lifecycle (`packages/views`)
+
+> **Architecture note (2026-12-30):** Following the Option B cutover
+> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
+> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> `imp/src/store_server.rs`); all LOC caps/ratchets (including
+> `ui_domain_api_loc`) are removed. Citations below to
+> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 First-principles specification formalizing **Views** in Impromptu — graduating
 the existing live widget-construction choreography (`ui/src/ui_construct.rs`,
 `ui/skills/construct-view/SKILL.md`) from transient build chrome into a
-complete, plugin-owned **`plugins/views`** architecture, dashboard UX rubric,
+complete, plugin-owned **`packages/views`** architecture, dashboard UX rubric,
 data-modeling methodology, three-layer visual/data/logic grammar, symmetric
 human/agent **View Class vs. View Instance** lifecycle, and companion authoring
 skill contract — with **zero edits in `core/` or `imp/`**.
 
-Status: **In Progress (`M0`–`M3` shipped; `M4` planned)** — `M0` companion
-skill (`ui/skills/construct-view/`), `M1` `plugins/views`
+Status: **Active (`M0`–`M3` shipped; `M4` planned)** — `M0` companion
+skill (`ui/skills/construct-view/`), `M1` `packages/views`
 schema/registry/safe-deletion & `<ui_dir>/widgets/<slug>.view.json` mirror, `M2`
-runtime host/catalog/dashboard (`plugins/views/ui/`), decoupled
+runtime host/catalog/dashboard (`packages/views/ui/`), decoupled
 `ui_construct(stage="live")` auto-graduation via `PluginHost` RPC
 (`ui/src/{ui_construct,views_rpc}.rs`), and
 dynamic `/?view=v_<slug>` (`page_nav = "primary" | "none"`) page promotion and
@@ -56,7 +64,7 @@ Pair with `ui/SPEC.md`, [`blocks.md`](blocks.md),
     *how a widget looks while being built*, not what a **View** is as a durable,
     composable, queryable, evolvable, and safely deletable object.
 2.  **One canonical rendering & hosting substrate, zero parallel stacks.**
-    `plugins/views` adds **zero** new browser renderers and **zero** LOC in
+    `packages/views` adds **zero** new browser renderers and **zero** LOC in
     `core/` or `imp/`. Every View compiles onto the exact canonical substrate
     already shipped or specified in [`blocks.md`](blocks.md) and
     [`workbench.md`](workbench.md):
@@ -83,9 +91,10 @@ Pair with `ui/SPEC.md`, [`blocks.md`](blocks.md),
         `mode = "frame"` pages with effective `Capability::Widgets` project as
         `imp.frame@1`), every enabled plugin's prebuilt declarative views
         (`[[ui.views]]` manifest-declared `imp.view@1` / `imp.doc@1` views such
-        as `plugins/flywheel/ui/views/flywheel.view.json` -> `flywheel.flywheel`
+        as `packages/flywheel/ui/views/flywheel.view.json` ->
+        `flywheel.flywheel`
         with `origin = "plugin"`, `[[ui.blocks]]` `spec_ref` such as
-        `plugins/flywheel/ui/glance.view.json` -> `flywheel.glance`, confined
+        `packages/flywheel/ui/glance.view.json` -> `flywheel.glance`, confined
         `ui/views/*.view.json` & `widgets/*.view.json`, and `mode = "spec"`
         `[[widgets]]`, all verified fail-closed with `<= 32 KiB` / symlink /
         traversal / taint checks),
@@ -113,7 +122,7 @@ Pair with `ui/SPEC.md`, [`blocks.md`](blocks.md),
         `plugins` enablement deltas, and fail-closed rejection of all
         user/agent/repo/Ring 2/Ring 3/tainted `imp.module@1` or
         `origin = "builtin" | "plugin"` saves.
-    -   Dynamic **`[[ui.blocks]]`** (`plugins/services/src/blocks.rs`) and
+    -   Dynamic **`[[ui.blocks]]`** (`packages/services/src/blocks.rs`) and
         **`[[ui.pages]]`** (`ui/src/mvp_pages.rs`,
         [`workbench.md`](workbench.md) §7) for placement into Workbench with
         zero hardcoded shell branches.
@@ -140,14 +149,14 @@ Pair with `ui/SPEC.md`, [`blocks.md`](blocks.md),
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Capability | Verified `@HEAD` Substrate | Gap Closed by `specs/views.md` (`plugins/views`) |
+| Capability | Verified `@HEAD` Substrate | Gap Closed by `specs/views.md` (`packages/views`) |
 |---|---|---|
 | **Declarative View IR & verifier** | `ui/src/surface_verify.rs` (`ViewSpec` 15 atoms, `MAX_VIEW_SPEC_BYTES = 32 KiB`, `MAX_VIEW_ATOMS = 64`, `MAX_VIEW_DEPTH = 5`, `MAX_VIEW_SOURCES = 8`, `MAX_VIEW_QUERY_LIMIT = 500`, `verify_view_spec_json`, `verify_widget_spec`) | Formalizes visual/data/logic grammar, bounded multi-source queries, dashboard UX lint rules, parameter schemas/migrations, and explicit `data_ownership` metadata. |
 | **Rust compiler & web renderer** | `ui/src/view_compiler.rs` (`compile_view_spec_with_options`, `transition_document_patches`, `UiDocument`/`UiPatch`) + `ui/core/mount.ts` (`mountDocument`, `MODES` `inline`/`widget`/`layout`, `E_OFFLINE_ONE_WAY`) | Keeps `mount.ts` as the single web declarative renderer (`0 B` added to `@imp/core`); adds multi-instance dashboard composition and class/instance binding. |
 | **Live construction chrome** | `ui/src/ui_construct.rs` (`UI_CONSTRUCT_TOOL_NAME`, `UI_CONSTRUCT_NODE_KIND = "ui_construction"`, `UI_CONSTRUCT_EVENT_KIND = "ui.construct"`, 4 stages + `error`, atomic save to `<ui_dir>/widgets/<id>.view.json`) + `ui/src/sse.rs` | Graduates `ui_construct` from one-off widget creation into the live authoring front-end for versioned `ViewClass` + `ViewInstance` creation and live editing. |
 | **Sandboxed escape hatch** | `ui/src/frame.rs` (`/api/frame` + single-use 128-bit `/api/frame/{cap}`, `FrameProtocol::{Imp, McpApps}`, `FrameAssetScope`) + `ui/components/frame.ts` + `ui/src/widget_sandbox.d.ts` (`window.impFrame`) | Defines the exact progressive escalation ladder from `imp.view@1` -> `imp.doc@1` -> `imp.frame@1` -> full `Plugin`, with Ring 3b taint clamping (`0` JS). |
-| **Blocks, Pages & Trust Rings** | `plugins/services/src/blocks.rs` (`TrustRing`, `BrowserTrust`, `BlockKindDecl`, `StageAFilter`, `clamp_tainted_manifest`) + `ui/src/mvp_pages.rs` (`[[ui.pages]]`) + `ui/src/standalone_assets.rs` | Maps View Classes onto `[[ui.blocks]]`, supports dynamic promotion/deregistration of View pages, and guarantees clean Workbench omission when `plugins/views` is disabled. |
-| **Store schemas & multi-store** | `plugins/store/src/{orm,policy,backend}.rs` (`TypedNode`, `TypedEdge`, `GraphSchemaRegistry`, `GraphSchemaProvider`, `TableSchema`, `ProtectedWrites`) + `ui/src/multistore.rs` | Registers `ViewsSchemaProvider` inside `ProtectedWrites` (`0` new `store.commit.before` hooks); formalizes the 6-path data-modeling framework and `store_id` scoping. |
+| **Blocks, Pages & Trust Rings** | `packages/services/src/blocks.rs` (`TrustRing`, `BrowserTrust`, `BlockKindDecl`, `StageAFilter`, `clamp_tainted_manifest`) + `ui/src/mvp_pages.rs` (`[[ui.pages]]`) + `ui/src/standalone_assets.rs` | Maps View Classes onto `[[ui.blocks]]`, supports dynamic promotion/deregistration of View pages, and guarantees clean Workbench omission when `packages/views` is disabled. |
+| **Store schemas & multi-store** | `packages/store/src/{orm,policy,backend}.rs` (`TypedNode`, `TypedEdge`, `GraphSchemaRegistry`, `GraphSchemaProvider`, `TableSchema`, `ProtectedWrites`) + `ui/src/multistore.rs` | Registers `ViewsSchemaProvider` inside `ProtectedWrites` (`0` new `store.commit.before` hooks); formalizes the 6-path data-modeling framework and `store_id` scoping. |
 | **Authoring skills** | `ui/skills/construct-view/SKILL.md` (sole bundled UI skill), `ui/skills/design-ui/SKILL.md` (disk-discovered authoring & craft), `ui/src/api_skills.rs` (`BUNDLED_UI_SKILLS`) | Specifies the unified MECE `ui/skills/construct-view/` skill (declarative schema, data-modeling/lifecycle `references/`, 4-stage `ui_construct` SSE protocol, and deterministic validation/scaffolding `scripts/`), paired with `ui/skills/design-ui/`. |
 
 <!-- mdformat on -->
@@ -157,20 +166,22 @@ Pair with `ui/SPEC.md`, [`blocks.md`](blocks.md),
 ### 1.3 Non-Goals
 
 -   **`0 LOC` in `core/` or `imp/`:** All Views domain models, tools, RPCs,
-    reapers, and UI modules live in `plugins/views/` (plus thin server wiring in
+    reapers, and UI modules live in `packages/views/` (plus thin server wiring
+    in
     `ui/src/` where already owned by `impromptu_ui`).
 -   **No parallel renderer or third-party UI/chart libraries:** Never resurrect
     deleted client-side `ViewSpec` JS compilers, never introduce npm/third-party
     chart or grid packages, and never nest `<imp-frame>` inside `<imp-frame>` or
     embed nested window managers inside a View.
 -   **No bespoke SQL/query engine:** Views query `Store` strictly through
-    canonical `StoreRead` (`plugins/store/src/backend.rs`), typed
+    canonical `StoreRead` (`packages/store/src/backend.rs`), typed
     `GraphSchemaRegistry` schemas, plugin-owned `[[tables]]`, and bounded
     read-only RPC/MCP ingestion.
 -   **No cross-plugin UI imports or hardcoded Workbench branches:**
-    `plugins/views/ui/*` never imports
-    `plugins/{workbench,swarm,tasks,models,flywheel}/ui/*`; disabling
-    `plugins/views` leaves Workbench with zero orphan chrome, routes, or console
+    `packages/views/ui/*` never imports
+    `packages/{workbench,swarm,tasks,models,flywheel}/ui/*`; disabling
+    `packages/views` leaves Workbench with zero orphan chrome, routes, or
+    console
     errors.
 -   **No runtime or skill file edits in this spec slice:** Companion skill
     files, `references/`, and `scripts/` land in the immediately sequenced
@@ -281,17 +292,17 @@ aligned with [`visual-style.md`](visual-style.md) and `ui/theme/tokens.css`:
 
 --------------------------------------------------------------------------------
 
-## 3. `plugins/views` Architecture & Substrate Composition
+## 3. `packages/views` Architecture & Substrate Composition
 
-### 3.1 Proposed Plugin Layout, Groups & Manifest (`plugins/views/`)
+### 3.1 Proposed Plugin Layout, Groups & Manifest (`packages/views/`)
 
 Views is implemented as a first-party Ring 1a OSS plugin crate
-(`plugins/views/`, bare domain Rust struct `Views`, `0 LOC` in `core/` or
+(`packages/views/`, bare domain Rust struct `Views`, `0 LOC` in `core/` or
 `imp/`), keeping `ui/` strictly domain-free and allowing operators to disable or
 omit Views cleanly.
 
 ```text
-plugins/views/                   (proposed: Ring 1a OSS crate)
+packages/views/                   (proposed: Ring 1a OSS crate)
 ├── Cargo.toml                   (strict G1 DAG: impromptu_{core,store,turn} only; 0 L2 sibling edges)
 ├── plugin.toml                  ([[groups]], [[ui.blocks]], [[ui.pages]], [[tools]])
 ├── src/
@@ -354,17 +365,17 @@ plugins/views/                   (proposed: Ring 1a OSS crate)
     `when = "!focus.capture && !(focus.layer in ['modal', 'confirm'])"`.
     Commands dispatch through the generic `WorkbenchNavHandle.switchSlot(slot)`
     (`NavHost.switchSlot`) capability (`0` sibling IDs in Workbench; lazy
-    `plugins/views/ui/index.ts` stays `<= 960 B` gz). Sparse user overrides
+    `packages/views/ui/index.ts` stays `<= 960 B` gz). Sparse user overrides
     live in `[ui.shortcuts.plugins.views]` (with legacy `layout.switch_view*`
     compatibility) and are edited in Settings → **Keyboard Shortcuts**.
 
 ### 3.2 Clean Absence, Decoupling & Budget Discipline
 
-1.  **Zero cross-plugin UI imports:** `plugins/views/ui/*` imports strictly
+1.  **Zero cross-plugin UI imports:** `packages/views/ui/*` imports strictly
     `@imp/theme`, `@imp/core`, `@imp/components`, and intra-plugin `./*`. It
-    never imports `plugins/workbench/ui/*`, `plugins/swarm/ui/*`,
-    `plugins/tasks/ui/*`, `plugins/models/ui/*`, or `plugins/flywheel/ui/*`.
-2.  **Clean disablement / omission:** When `plugins/views` is omitted from
+    never imports `packages/workbench/ui/*`, `packages/swarm/ui/*`,
+    `packages/tasks/ui/*`, `packages/models/ui/*`, or `packages/flywheel/ui/*`.
+2.  **Clean disablement / omission:** When `packages/views` is omitted from
     `BundleCatalog` or disabled in `config.toml`, `GET /api/mvp/plugins` omits
     `views` blocks, `views` page, `views.switch_slot_*` shortcuts
     (`Mod+1..9`), and dynamic `v_*` View pages (preserving any custom
@@ -394,19 +405,19 @@ plugins/views/                   (proposed: Ring 1a OSS crate)
     emits `ui.construct` SSE (`ui/src/sse.rs`) + `UiPatch` batches
          │
          ▼
-  [ Stage 2: Verify, Compile & Trust-Clamp (Rust: `ui/src/` + `plugins/services/`) ]
+  [ Stage 2: Verify, Compile & Trust-Clamp (Rust: `ui/src/` + `packages/services/`) ]
     1. `surface_verify::verify_view_spec_json` (or `verify_widget_spec` for `imp.frame@1`)
     2. Server stamps immutable `TrustRing` + `BrowserTrust` (`StageAFilter`, `blocks.rs`)
     3. Ring 3b / tainted ─▶ `clamp_tainted_manifest` (strict `read`-only, `0` JS)
     4. `view_compiler::compile_view_spec_with_options` ─▶ verified `UiDocument` (`imp.doc@1`)
          │
          ▼
-  [ Stage 3: Persist Canonical Class & Instance (`plugins/views/` -> `Store`) ]
+  [ Stage 3: Persist Canonical Class & Instance (`packages/views/` -> `Store`) ]
     `view_class` + `view_revision` (LKG) + `view_instance` + `instance_of`/`placed_in` edges
     (validated in O(1) by `GraphSchemaRegistry` inside `ProtectedWrites`; optional `.view.json` mirror)
          │
          ▼
-  [ Stage 4: Negotiated Render (`plugins/views/ui/views_host.ts`) ]
+  [ Stage 4: Negotiated Render (`packages/views/ui/views_host.ts`) ]
     ├── imp.view@1 / imp.doc@1  ──▶ `ui/core/mount.ts::mountDocument` (`@imp/components`, 0 JS)
     ├── imp.frame@1             ──▶ `<imp-frame>` (`/api/frame/{cap}`, `window.impFrame`, Ring 1/2/3a)
     └── imp.markdown@1          ──▶ `<imp-markdown>` (semantic/AT/CLI fallback, 0 JS)
@@ -464,7 +475,7 @@ read-safe `@imp/components` primitives subject to `MountMode` budgets.
 
 Views declare a top-level `layout` (`stack | grid | split` in `ViewLayout`) and
 optional `ViewRegion` assignments (`nav | main | detail`), plus optional
-size-slot profiles (`sm | md | lg` from `plugins/services/src/blocks.rs`
+size-slot profiles (`sm | md | lg` from `packages/services/src/blocks.rs`
 `SizeSlot`). Runtime rendering obeys exact `ui/core/mount.ts` `MountMode`
 ceilings (mirrored in `ui/src/view_compiler.rs::MountMode::limits`):
 
@@ -545,12 +556,12 @@ the entity shape, cardinality, concurrency, and lifecycle:
 
 | Modeling Path | Concrete Store / File Mechanism | Choose When | Reject / Avoid When | Ownership & Deletion Semantics |
 |---|---|---|---|---|
-| **Path A: Read-Only Store Projection** | `StoreRead::{Nodes, NodeTagEntries, Edges, TableQuery, TagCounts, EventsSince}` (`plugins/store/src/backend.rs`) | Source entities already live in Store (`task`, `message`, `actor`, `knowledge`, `models`, `quota_snapshots`, `diff_*`). | Never copy existing Store entities into a new view-owned table just to "reshape" them — use transforms/rollups instead. | `shared_read_only`: **untouched** on both instance and class deletion. |
+| **Path A: Read-Only Store Projection** | `StoreRead::{Nodes, NodeTagEntries, Edges, TableQuery, TagCounts, EventsSince}` (`packages/store/src/backend.rs`) | Source entities already live in Store (`task`, `message`, `actor`, `knowledge`, `models`, `quota_snapshots`, `diff_*`). | Never copy existing Store entities into a new view-owned table just to "reshape" them — use transforms/rollups instead. | `shared_read_only`: **untouched** on both instance and class deletion. |
 | **Path B: Single Table / Flat Collection** | Ring 3a user views: typed `view_record` `TypedNode`s (schema-validated via `OwnedCollectionSpec`, `<= 5,000` rows). Ring 1/2 plugins or `> 5,000` rows / heavy SQL range queries: single plugin `[[tables]]` (`TableSchema`, `ColType::{Text, Int, Real, Bool, Blob, Json}`). | One homogeneous entity with fixed scalar attributes (e.g., personal habit log, lightweight inventory, single metric series) and simple filtering/sorting. | Entities have repeating parent groups (denormalization bloat), hierarchical containment, or links to tasks/messages/actors. | `view_owned`: governed by explicit `data_policy` (`retain` default) on class deletion; untouched on instance removal. |
 | **Path C: Multiple Normalized Tables vs. Typed Graph (`Node` + `Edge`)** | **Multi-table** (`[[tables]]` in owning plugin): rigid high-volume 1:N relational data (parent runs + dense metric samples). **Typed Graph** (`TypedNode` + `TypedEdge` registered via `GraphSchemaProvider` in `GraphSchemaRegistry`, `0` new `store.commit.before` hooks): polymorphic entities, DAGs, tags, comments, provenance, cross-plugin references. | Multiple distinct entity types with 1:N or M:N relationships, lifecycle states (`status:*`), ownership, or links to existing Store actors/messages/tasks. | Do not invent a 5-table relational schema for 30 simple records, and do not jam multi-entity JSON blobs into one untyped `Node.body` array (causes CAS write contention). | Plugin-owned `[[tables]]` / domain `NodeKind`s are `shared_read_only` to views; class-scoped `view_record` multi-collections are `view_owned`. |
 | **Path D: View-Owned Store Overlays** | `view_annotation` (`annotates` edge -> target node), `view_saved_filter`, `view_rollup` (each linked via `owned_by_class` -> `view_class`, with rollup source query/grain recorded in body) — all registered in `ViewsSchemaProvider`. | View needs bookmarks, triage notes, comparison baselines, saved filter chips, or precomputed rollups *on top of* existing read-only domain data. | Do not write view-only UI flags (like "starred in my dashboard") onto core domain nodes (`task`, `message`), polluting upstream schemas. | `view_owned`: cleanly isolated from upstream domain nodes; governed by `data_policy` on class deletion. |
-| **Path E: Markdown & Workspace Files** | Workspace/repo `*.md` (optional YAML frontmatter) read via `plugins/fs/` and rendered via `<imp-markdown>`, optionally mirrored into a read-only Store index for search/filtering. | Narrative reports, runbooks, lab notebooks, ADRs, literate specs, or artifacts that belong in git/VCS review and human text editors. | High-frequency counters, concurrent multi-agent mutations, checklists updated from mobile offline, or relational queries (use Store instead). | Repo/shared files are `shared_read_only` (never deleted by View deletion); explicitly declared view-private docs under `owned_data.markdown_paths` obey `data_policy`. |
-| **Path F: Store-First External / RPC / MCP Ingestion** | Budgeted `plugins/cron/` trigger (`owns_trigger` edge) or plugin/MCP sync action writes normalized records (`as_of_ms`, `source_uri`, `etag`) into Store (`view_record` or plugin `[[tables]]`); View reads Store via SSE. Ephemeral `RpcSourceSpec` (`poll_ms` `1_000..=3_600_000`) only for lightweight non-offline probes. | Data lives in external APIs, CI systems, GitHub, MCP tools, or local build logs. | Never build client-side `setInterval` fetch loops that wipe/repopulate DOM, break offline mode, or burn LLM tokens on every tick. | Ingested cache records are `view_owned` (or connector-plugin owned); `owns_trigger` cron jobs auto-pause on soft-close and auto-reap on delete. |
+| **Path E: Markdown & Workspace Files** | Workspace/repo `*.md` (optional YAML frontmatter) read via `packages/fs/` and rendered via `<imp-markdown>`, optionally mirrored into a read-only Store index for search/filtering. | Narrative reports, runbooks, lab notebooks, ADRs, literate specs, or artifacts that belong in git/VCS review and human text editors. | High-frequency counters, concurrent multi-agent mutations, checklists updated from mobile offline, or relational queries (use Store instead). | Repo/shared files are `shared_read_only` (never deleted by View deletion); explicitly declared view-private docs under `owned_data.markdown_paths` obey `data_policy`. |
+| **Path F: Store-First External / RPC / MCP Ingestion** | Budgeted `packages/cron/` trigger (`owns_trigger` edge) or plugin/MCP sync action writes normalized records (`as_of_ms`, `source_uri`, `etag`) into Store (`view_record` or plugin `[[tables]]`); View reads Store via SSE. Ephemeral `RpcSourceSpec` (`poll_ms` `1_000..=3_600_000`) only for lightweight non-offline probes. | Data lives in external APIs, CI systems, GitHub, MCP tools, or local build logs. | Never build client-side `setInterval` fetch loops that wipe/repopulate DOM, break offline mode, or burn LLM tokens on every tick. | Ingested cache records are `view_owned` (or connector-plugin owned); `owns_trigger` cron jobs auto-pause on soft-close and auto-reap on delete. |
 
 <!-- mdformat on -->
 
@@ -581,7 +592,7 @@ the entity shape, cardinality, concurrency, and lifecycle:
     this View Class never touches a single message or task.
 5.  **"Monitor live CI workflow runs and open PR review latency"** -> **Path F
     (Store-First Ingestion).** A budgeted `owns_trigger` cron sync (or
-    `plugins/github` sync) writes normalized `ci_runs` records with `as_of_ms`
+    `packages/github` sync) writes normalized `ci_runs` records with `as_of_ms`
     and `source_uri` into Store. The View binds to Store SSE (`0` polling
     flicker, `0` LLM tokens, works offline with `stale-offline` badge).
 
@@ -652,7 +663,7 @@ the entity shape, cardinality, concurrency, and lifecycle:
     `imp.view@1 | imp.doc@1`, optional `page` binding onto a sibling
     `[[ui.pages]]` entry, `title`, `description`, `icon`, `surfaces`,
     `default_size_slot`). Verified entries project as `origin = "plugin"` in
-    both `ui/src/views_pages.rs` and `plugins/views/src/catalog/prebuilt.rs`,
+    both `ui/src/views_pages.rs` and `packages/views/src/catalog/prebuilt.rs`,
     render live via `GET /api/views/render` (`ui/src/views_render.rs` hydrates
     allowlisted read-only `rpc.endpoint` sources + `?params=` overrides into
     `compile_view_spec_with_options` -> `mountDocument`), dispatch door-gated
@@ -693,7 +704,7 @@ the entity shape, cardinality, concurrency, and lifecycle:
     `ui/core/state.ts::createState` -> reactive signals -> keyed DOM updates).
     Refreshing a live View consumes **`0` LLM tokens**.
 -   Optional scheduled ingestion or agentic summarization uses an explicit
-    `plugins/cron/` `CronTriggerNode` linked by `owns_trigger` with mandatory
+    `packages/cron/` `CronTriggerNode` linked by `owns_trigger` with mandatory
     `min_interval_ms`, `max_runs_per_day`, and `max_tokens_per_run` budgets.
     Triggers auto-sleep when `attachments == 0 && !keep_alive_detached`
     ([`blocks.md`](blocks.md) §5.3).
@@ -721,7 +732,7 @@ the entity shape, cardinality, concurrency, and lifecycle:
         `0` JS, `<= 32 KiB`, Ring 1–3b safe, native iOS/Android widget portable.
     2.  *Rung 2 — `imp.doc@1`:* full safe `@imp/components` catalog, up to
         `12`/`24` queries, depth-3 `BindingExpr`, `0` JS, Ring 1–3b safe.
-        Save-time (`plugins/views/src/validate/doc.rs`), render-time
+        Save-time (`packages/views/src/validate/doc.rs`), render-time
         (`ui/src/view_compiler.rs`), and CLI
         (`ui/skills/construct-view/scripts/validate_view.py`) enforce fail-closed wire
         parity: `params` as `UiParamField`
@@ -748,7 +759,7 @@ the entity shape, cardinality, concurrency, and lifecycle:
         `tsc --strict`, `<= 64 KiB`), served under `/api/frame/{cap}` with
         `connect-src 'none'` and `window.impFrame` `MessageChannel` bridge.
         Permitted only in Ring 1/2/3a (never Ring 3b/tainted).
-    4.  *Rung 4 — Full Plugin (`skills/create-plugin/SKILL.md`):* when a View
+    4.  *Rung 4 — Full Plugin (`skills/create-package/SKILL.md`):* when a View
         needs custom backend business logic, high-volume SQL `[[tables]]`, or
         external OAuth/streaming integrations.
 
@@ -885,7 +896,7 @@ export interface ViewInstanceBody {             // TypedNode: NodeKind = 'view_i
 ### 5.3 Registered Store Graph Schemas (`0` New `store.commit.before` Hooks)
 
 `ViewsSchemaProvider` implements `GraphSchemaProvider`
-(`plugins/store/src/orm.rs`) and registers all `TypedNode`s and `TypedEdge`s
+(`packages/store/src/orm.rs`) and registers all `TypedNode`s and `TypedEdge`s
 into `GraphSchemaRegistry` inside `ProtectedWrites`:
 
 -   **`TypedNode` kinds** (all matching `GRAPH_KIND_PATTERN`, `1..=64` bytes,
@@ -908,9 +919,9 @@ into `GraphSchemaRegistry` inside `ProtectedWrites`:
     `view_class` nodes (`403` / `CommitError::Validation`), matching
     [`blocks.md`](blocks.md) §6.1.
 -   **Workbench vs. workspace boundary & migration:** `workbench`
-    (`plugins/workbench`, `workbench_id`, `workbench_scope`,
+    (`packages/workbench`, `workbench_id`, `workbench_scope`,
     `view:workbench:<id>`, `?workbench=`) names the UI container grouping placed
-    views, pages, and pane layouts; `workspace` (`plugins/workspace`,
+    views, pages, and pane layouts; `workspace` (`packages/workspace`,
     `origin = "workspace_repo"`) stays strictly reserved for code checkouts.
     `ViewInstanceBody::from_node` normalizes pre-rename persisted
     `placement.{workspace_id,workspace_scope}` on read (canonical keys win,
@@ -955,7 +966,8 @@ Every lifecycle verb works identically via direct UI manipulation and via typed
     `Advanced`), the agent calls `view_construct(stage="shell")` (backed
     by `ui_construct`) immediately, progresses through `skeleton` -> `controls`
     -> `live`, and passes a verified `ViewSpec` + `DataOwnershipSpec`. On
-    `live`, `plugins/views` creates `view_class` + `view_revision(v1)` + initial
+    `live`, `packages/views` creates `view_class` + `view_revision(v1)` +
+    initial
     `view_instance`, mirrors `<ui_dir>/widgets/<slug>.view.json` atomically for
     Ring 3a user classes, and mounts live via `mountDocument` with zero
     blanking.
@@ -1096,7 +1108,7 @@ with different `DoorClass` tiers, blast radii, and data-ownership guarantees.
     stashes these in `view_deletion_journal` for lossless `[Undo]` restore
     before TTL expiry), reaps instance-scoped `owns_trigger` cron jobs via
     host-mediated `store_delete_trigger` / `RPC_TRIGGER_DELETE`
-    (`plugins/cron/src/trigger.rs`, zero sibling Cargo edge), wipes persisted
+    (`packages/cron/src/trigger.rs`, zero sibling Cargo edge), wipes persisted
     `block:${instanceId}:*` ephemeral keys, and deregisters any dynamic
     `/?view=v_<slug>` page/nav/slash/omnibox entry owned solely by that
     instance.
@@ -1198,7 +1210,7 @@ execute a deterministic, crash-safe **Three-Phase Protocol**:
 
 ## 7. Trust Rings, Offline Continuity & Multi-User Isolation
 
-### 7.1 Concentric Trust-Ring Matrix (`plugins/services/src/blocks.rs`)
+### 7.1 Concentric Trust-Ring Matrix (`packages/services/src/blocks.rs`)
 
 Server provenance assigns `TrustRing` and `BrowserTrust` at load/save time
 (never self-asserted in `ViewSpec` or `plugin.toml`, matching
@@ -1212,7 +1224,7 @@ Server provenance assigns `TrustRing` and `BrowserTrust` at load/save time
 | `TrustRing` | Source Provenance | `BrowserTrust` | Permitted Paradigms | Default Capabilities & Taint Rule |
 |---|---|---|---|---|
 | **Ring 0** | `core/`, `imp/` | `first-party` | *(mechanism only — 0 domain Views)* | `allows_domain_blocks() == false`. |
-| **Ring 1a / 1b** | Compiled-in OSS (`plugins/views`) & distro plugins | `first-party` | `imp.module@1`, `imp.doc@1`, `imp.view@1`, `imp.frame@1`, `imp.markdown@1` | Manifest-declared capabilities within signed `BundleCatalog`. |
+| **Ring 1a / 1b** | Compiled-in OSS (`packages/views`) & distro plugins | `first-party` | `imp.module@1`, `imp.doc@1`, `imp.view@1`, `imp.frame@1`, `imp.markdown@1` | Manifest-declared capabilities within signed `BundleCatalog`. |
 | **Ring 2** | External OOP plugins & MCP servers | `sandboxed` | `imp.view@1`, `imp.doc@1`, `imp.frame@1`, `mcp.app@2026-01-26`, `imp.markdown@1` (`0` `imp.module@1`) | `grant_manifest = false` default; requires explicit `widgets` + scoped `state.read:*` / `state.write:*` operator grant. |
 | **Ring 3a** | Operator `~/.config/impromptu/ui/` & user-authored Store `ViewClass`es | `sandboxed` | `imp.view@1`, `imp.doc@1`, `imp.markdown@1` (opt-in `imp.frame@1`; `0` `imp.module@1` per `blocks.md` `OD-5(A)`) | Scoped to declared sources; any `state.write:*` or `one_way` action requires explicit human approval & widening diff. |
 | **Ring 3b / Tainted** | Repo-local `.impromptu/` views or untrusted/tainted previews | `sandboxed` (`tainted: true`) | `imp.view@1`, `imp.doc@1`, `imp.markdown@1` ONLY (**`0` JS**; `imp.frame@1` stripped) | Clamped strictly to **`read`-only** via `clamp_tainted_manifest`: only `ui.read` and `state.read[:<scope>]` survive; all `two_way`/`one_way` triggers disabled/rejected (`E_TAINT_BLOCKED`). |
@@ -1261,7 +1273,7 @@ Server provenance assigns `TrustRing` and `BrowserTrust` at load/save time
 -   Personal workbenches, personal `ViewInstance`s, and `local.persisted` IDB
     keys are strictly scoped per authenticated principal (`human:<id>`).
 -   Shared dashboards project per-actor offers through `StageAFilter`
-    (`plugins/services/src/blocks.rs`): `DeviceScope::ReadOnly`
+    (`packages/services/src/blocks.rs`): `DeviceScope::ReadOnly`
     (`ui/src/device_auth.rs`) and `Member`/`Guest` roles automatically strip
     unauthorized `two_way` / `one_way` actions and `Owner`-only approval gates
     before the document reaches the client.
@@ -1349,8 +1361,8 @@ Every milestone maintains **`0 LOC` in `core/` and `imp/`**, **`0 B` added to
 | Milestone | Scope & Deliverables | Key Exit Oracles |
 |---|---|---|
 | **M0 — Authoring Skill, References & Scripts** *(sequenced sibling slice)* | `ui/skills/construct-view/{SKILL.md,references/*,scripts/*}` (unified Views + `ui_construct` skill), inventory sync (`api_skills.rs`, `ui/BUILD`, `ui/README.md`, `skills/README.md`), hermetic script tests. | Positive/negative fixtures pass (`validate_view.py` rejects missing KPI `unit`/`explain`, unbounded queries, tainted writes, unconfirmed `one_way`, unsafe class deletion); `doctor.sh --strict` & `pre_push_audit.sh` exit `0`. |
-| **M1 — `plugins/views` Core Schema, Registry & Safe Deletion** | New `plugins/views/` crate (`Views` plugin), `ViewsSchemaProvider` in `GraphSchemaRegistry` (`0` new `store.commit.before` hooks), `view_class` / `view_revision` / `view_instance` CRUD, `view_class_delete_plan` + 3-phase crash-safe deletion + `.trash/` journal recovery, atomic `<ui_dir>/widgets/<slug>.view.json` mirror, `view_*` tools & `views/*` RPCs. | Unit + integration tests prove: instance delete leaves class & shared data intact; class delete `block_if_active` / `detach_snapshot` / `cascade_remove` + `retain` / `trash_then_purge` / `purge_now` never mutates `shared_reads`; crash mid-delete replays cleanly; Ring 3b/tainted write rejected; `doctor.sh --strict` exit `0`. |
-| **M2 — Runtime Host, Live `ui_construct` Graduation & Placement** | `plugins/views/ui/{views_host,views_dashboard,views_catalog}.ts` (`@imp/components` + `mountDocument` + `<imp-frame>`, `0` cross-plugin UI imports), `ui_construct` graduation into `ViewClass`+`ViewInstance`, dynamic `[[ui.pages]]` promotion/deregistration (`/?view=v_<slug>`), desktop/mobile move/resize/reorder with `PerTierLayoutDeltas`, offline IDB hydration & `E_OFFLINE_ONE_WAY`. | Live `ui_construct` creates durable class+instance surviving reload; move/resize on mobile leaves desktop intact; promoted page deregisters cleanly on delete; offline views render cached data and fail closed with `E_OFFLINE_ONE_WAY` on `one_way`; disabling `plugins/views` leaves Workbench with `0` orphan chrome/errors; `0 px` overflow at `375x812` & `1440x900`. |
+| **M1 — `packages/views` Core Schema, Registry & Safe Deletion** | New `packages/views/` crate (`Views` plugin), `ViewsSchemaProvider` in `GraphSchemaRegistry` (`0` new `store.commit.before` hooks), `view_class` / `view_revision` / `view_instance` CRUD, `view_class_delete_plan` + 3-phase crash-safe deletion + `.trash/` journal recovery, atomic `<ui_dir>/widgets/<slug>.view.json` mirror, `view_*` tools & `views/*` RPCs. | Unit + integration tests prove: instance delete leaves class & shared data intact; class delete `block_if_active` / `detach_snapshot` / `cascade_remove` + `retain` / `trash_then_purge` / `purge_now` never mutates `shared_reads`; crash mid-delete replays cleanly; Ring 3b/tainted write rejected; `doctor.sh --strict` exit `0`. |
+| **M2 — Runtime Host, Live `ui_construct` Graduation & Placement** | `packages/views/ui/{views_host,views_dashboard,views_catalog}.ts` (`@imp/components` + `mountDocument` + `<imp-frame>`, `0` cross-plugin UI imports), `ui_construct` graduation into `ViewClass`+`ViewInstance`, dynamic `[[ui.pages]]` promotion/deregistration (`/?view=v_<slug>`), desktop/mobile move/resize/reorder with `PerTierLayoutDeltas`, offline IDB hydration & `E_OFFLINE_ONE_WAY`. | Live `ui_construct` creates durable class+instance surviving reload; move/resize on mobile leaves desktop intact; promoted page deregisters cleanly on delete; offline views render cached data and fail closed with `E_OFFLINE_ONE_WAY` on `one_way`; disabling `packages/views` leaves Workbench with `0` orphan chrome/errors; `0 px` overflow at `375x812` & `1440x900`. |
 | **M3 — Data Overlays, Cross-Filtering & Class Evolution** | `view_annotation`, `view_saved_filter`, `view_rollup` helpers; `follows_selection` + `link_param` (cycle-checked) cross-filtering; Store-first `owns_trigger` cron ingestion with auto-sleep & reap; `param_migrations` + LKG pinning + staged capability-widening diff approval. | Breaking class update LKG-pins incompatible instances without crashing; capability-widening edit holds in `staged_version` until human confirm; cyclic `link_param` rejected; deleting a class/instance reaps `owns_trigger` cron jobs; `0` LLM tokens on steady-state SSE updates. |
 | **M4 — Portable Native Views & Bundle Export** | Responsive `sm`/`md`/`lg` glanceable layouts for iOS `WidgetKit` / Android Glance ([`mobile-native.md`](mobile-native.md)), starter template gallery, portable `.view-bundle.json` export/import, and visual regression captures across all 4 themes + `contrast: more`. | Same `imp.view@1` class renders on desktop, mobile web, and native glance surfaces; exported bundle round-trips hermetically; WCAG AA contrast and budget gates green. |
 
@@ -1368,14 +1380,14 @@ Every milestone maintains **`0 LOC` in `core/` and `imp/`**, **`0 B` added to
 
 | ID | Decision | Options | Recommended Default |
 |---|---|---|---|
-| **OD-1** | **Runtime crate home for Views** | (A) Dedicated first-party Ring 1a `plugins/views/` crate. (B) Keep all Views logic inside `ui/src/`. | **(A).** Keeps `ui/` domain-free, enables clean disable/omission, and separates `views` capability tools from `views_lifecycle` Store policy cleanly. |
+| **OD-1** | **Runtime crate home for Views** | (A) Dedicated first-party Ring 1a `packages/views/` crate. (B) Keep all Views logic inside `ui/src/`. | **(A).** Keeps `ui/` domain-free, enables clean disable/omission, and separates `views` capability tools from `views_lifecycle` Store policy cleanly. |
 | **OD-2** | **Canonical source of truth for Ring 3a user View Classes** | (A) Store `view_class` `TypedNode` canonical + atomic `<ui_dir>/widgets/<slug>.view.json` mirror (synced by `spec_sha256`). (B) Disk `*.view.json` files only. | **(A).** Gives multi-device sync, CAS versioning, LKG history, and atomic deletion journals while preserving human-editable local `.view.json` compatibility. |
 | **OD-3** | **Default Workbench nav placement for Views Catalog** | (A) `nav = "none"` (accessed via `Customize navigation` -> `Available`, `/views`, `>` Go, and `/?view=views`; user-pinnable). (B) `nav = "primary"` icon in the main rail/bottombar. | **(A).** Keeps the default rail/bottombar focused on primary workspace views (`chat`, `brief`, `tasks`, `flywheel`, `agents`, `quota`, `settings`) while exposing Views as a declarative user-pinnable `[[ui.pages]]` page (`nav = "none"`, `nav_order = 45`, `default_priority = 910`) in `Customize navigation` -> `Available`, `/views`, and `>` Go ([`workbench.md`](workbench.md)); dynamically promoted `v_*` pages stay `nav = "none"` by default until explicitly pinned. |
 | **OD-4** | **Default `view_class_delete` policies** | (A) Fail-safe defaults: `instance_policy = "block_if_active"`, `data_policy = "retain"`. (B) Auto-cascade instances and auto-purge owned data. | **(A).** Zero accidental data loss; destructive `cascade_remove` / `trash_then_purge` / `purge_now` always require explicit opt-in and `<imp-confirm-gate>`. |
 | **OD-5** | **User-authored tabular storage without a Rust plugin** | (A) Schema-validated `view_record` `TypedNode`s in Store (`<= 5,000` rows), escalating to plugin `[[tables]]` for high-volume SQL workloads. (B) Runtime dynamic `CREATE TABLE` DDL from user JSON. | **(A).** Preserves `GraphSchemaRegistry` O(1) validation, single-owner `[[tables]]` governance (`arch_gates.rs`), and zero runtime DDL migration hazards. |
 | **OD-6** | **Multi-source dashboards vs. `MAX_VIEW_SOURCES`** | (A) Keep `MAX_VIEW_SOURCES = 1` on `imp.view@1`; compose multi-source dashboards via `views.dashboard`, `imp.doc@1` (`<= 12`/`24` queries), or aggregator rollups. (B) Raise `MAX_VIEW_SOURCES` to a strict bounded ceiling (`8`) with per-source `limit <= 500` and concrete `state.read:<scope>` declarations. | **(B) (updated in Slice 2).** Lets operational views like Flywheel ship as inspectable, forkable `imp.view@1` Views while keeping capability scoping, duplicate/empty rejection, and `MountMode` query budgets strict (`0 B` added to `@imp/core`). |
 | **OD-7** | **Trash retention TTL for `trash_then_purge`** | (A) `7 days` (`604_800_000 ms`, configurable via `[plugins.views].trash_ttl_ms`) with manual `one_way` empty-trash command. (B) `24 hours`. (C) Permanent retain until manual purge. | **(A).** Long enough to recover from mistaken class deletions across a workweek without accumulating unbounded orphan storage. |
-| **OD-8** | **Companion skill home (`ui/skills/construct-view/` vs. `plugins/views/skills/views/`)** | (A) Keep unified `ui/skills/construct-view/` under `ui/skills/` (bundled via `BUNDLED_UI_SKILLS` so `impromptu-ui` always ships it), keeping `plugins/views` wired cleanly at M1. (B) Move to `plugins/views/skills/views/`. | **(A).** Unblocks immediate agent authoring quality on top of existing `ui_construct`/`ViewSpec`/`view_compiler` today, with zero dead paths. |
+| **OD-8** | **Companion skill home (`ui/skills/construct-view/` vs. `packages/views/skills/views/`)** | (A) Keep unified `ui/skills/construct-view/` under `ui/skills/` (bundled via `BUNDLED_UI_SKILLS` so `impromptu-ui` always ships it), keeping `packages/views` wired cleanly at M1. (B) Move to `packages/views/skills/views/`. | **(A).** Unblocks immediate agent authoring quality on top of existing `ui_construct`/`ViewSpec`/`view_compiler` today, with zero dead paths. |
 
 <!-- mdformat on -->
 

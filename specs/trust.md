@@ -2,7 +2,7 @@
 title: Trust & Demonstrable Reliability
 status: draft
 summary: Calibrated trust model, earned autonomy ladder, and security backlog.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Trust & Demonstrable Reliability
@@ -106,7 +106,7 @@ visibly cuts effort while keeping blast radius bounded:
 |---|---|---|---|---|
 | **0. Observe & Explain** | `DoorClass::Read` only. Diagnoses and proposes plans with zero writes. | `max_door = Read`, `clampTaintedManifest`, `imp inspect` | Default entry for untrusted `Ring 3b` repos, `Ring 2` plugins, and tainted turns (`STATE_POLICY_TAINT`). | Ungrounded claims / policy-violation attempt -> stay clamped at Rung 0. |
 | **1. Shadow / Dry-Run** | Simulates mutations against isolated `*scratch*` forks or dry-run evaluators; displays predicted diff. | `Store::simulate_scratch`, `/api/inspect/scratch`, `dry_run` | Clean `N >= 5` dry-runs (or explicit user promotion) with `0` policy denials and accurate diff prediction. | Dry-run vs. apply mismatch or repeated ungrounded proposals. |
-| **2. Reversible Local Execution** | `DoorClass::TwoWay` edits in isolated sandbox (`GitWorktree`, draft `Store` nodes) with pre-snapshots + 1-click undo. | `plugins/workspace/`, `TwoWay`, `<imp-proposal-bar>` Undo, `VACUUM INTO` | `>= 90%` first-try verifier pass across `>= 10` scoped tasks, `< 5%` undo/correction rate, `0` scope violations. | Any false-green ("done" without passing check), `>= 2` consecutive `RepeatedUserCorrection` / undos, or scope violation. |
+| **2. Reversible Local Execution** | `DoorClass::TwoWay` edits in isolated sandbox (`GitWorktree`, draft `Store` nodes) with pre-snapshots + 1-click undo. | `packages/workspace/`, `TwoWay`, `<imp-proposal-bar>` Undo, `VACUUM INTO` | `>= 90%` first-try verifier pass across `>= 10` scoped tasks, `< 5%` undo/correction rate, `0` scope violations. | Any false-green ("done" without passing check), `>= 2` consecutive `RepeatedUserCorrection` / undos, or scope violation. |
 | **3. Scoped Delegated Policy** | Time-boxed `OneWay` envelope `(principal, action, target_prefix, ttl_secs)`; skips modal prompts inside envelope, logs receipts. | `ResourceScopeRule`, `ToolGrant`, `one_way_allow` | Sustained clean execution inside envelope + passing behavioral regression suite across upgrades. | **TTL expiry**, out-of-envelope attempt, `LoopBreaker` trip, or `1` post-action verifier failure. |
 | **4. Verified Autonomous Loop** | Multi-step `implement -> verify -> review -> stage` loops gated by deterministic verifiers + non-self `ReviewGate`. | `verifiers/`, `ReviewGate`, canary + `.lkg` swap (`specs/self-hosting-tiers.md`) | Rolling window with `0` P0/P1 escapes and green canary/LKG promotions. | Canary probe fail, `.lkg` rollback trigger, or reopened defect (`specs/flywheel.md`). |
 | **5. Continuous / Fleet Agency** | Unattended `[[cron]]` / `StoreWatcher` / flywheel loops bounded by WIP caps, rate limits, and external watchdogs. | `Cron`, `AttentionCap`, external circuit-breaker watchdog | Explicit operator opt-in after sustained Rung 4 stability. | SLA stall, `>= 2` LKG rollbacks, or P0/P1 spike -> **trip circuit breaker** to Rung 1/2 + alert `Inbox`. |
@@ -179,7 +179,7 @@ Metrics):** Sliced by `(model, role, capability_scope, task_kind)` so users see
     that later fail an independent check, trigger a rollback, or reopen within
     window `T` (target -> `0%`).
 3.  **User Intervention & Undo Rate:** Rate of `TwoWay` undos,
-    `RepeatedUserCorrection` events (`plugins/tape/src/friction.rs`), and
+    `RepeatedUserCorrection` events (`packages/insights/src/friction.rs`), and
     `ReviewGate` rejections per 100 tasks.
 4.  **Verifier Catch Rate:** `%` of defects intercepted by `doctor`/`test`/
     `mutants`/`ToolPolicy` *before* reaching the user.
@@ -230,7 +230,7 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
 ### `[P0]` Architectural Foundation for Trust (User Intent, Correctness, and Taste)
 
 -   Today's architecture delivers small primitives with effortless composition
-    (`core/`, `host/`, `plugins/*`) and durable, replayable, fail-closed
+    (`core/`, `imp/`, `packages/*`) and durable, replayable, fail-closed
     execution (`Store`, `Tape`, `imp inspect`, capability grants, `verifiers/`),
     yet we do not yet have a distinct architectural answer for how Impromptu
     becomes *demonstrably* better than other harnesses at three core trust
@@ -244,7 +244,7 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
     -   *Good taste*: Making design judgment (restraint, subtraction, clear
         boundaries, cohesive UI/API craft) an evaluable architectural property
         rather than hopeful prompting.
--   Decide: (1) which primitives or `host/`/`plugins/*` contracts capture
+-   Decide: (1) which primitives or `imp/`/`packages/*` contracts capture
     intent, proof obligations, and taste without bloating `core/`, (2) how
     `eval/` benchmarks quantify measurable gains on all three axes against
     baseline harnesses, and (3) what runtime feedback loops turn user
@@ -255,8 +255,8 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
 *(see `specs/concentric-trust-rings.md`)*
 
 -   Organize Impromptu into four strict inward-only trust rings — **Ring 0**
-    (`core/`, `host/`, `ui/tmux/`), **Ring 1** (OSS `plugins/*` + downstream 1P
-    bundles), **Ring 2** (external 3P `plugin.toml` / `plugins/mcp/`), and
+    (`core/`, assembled by `imp/`), **Ring 1** (OSS `packages/*` + downstream 1P
+    bundles), **Ring 2** (external 3P `plugin.toml` / `packages/mcp/`), and
     **Ring 3** (`UserOperator` under `~/.config/impromptu/` vs. read-clamped
     `UserWorkspace` repo extensions) — and pull all four rings together in
     **one** `HostAssembly` / `BundleCatalog` composition root shared across
@@ -264,7 +264,7 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
     -   Eliminate the six split discovery/wiring paths
         (`imp/src/default_config.rs`, downstream duplicate plugin lists,
         `AgentServices::init`, `ui/` `standalone_assets.rs` / `impromptu-ui`,
-        `plugins/skills/`, and `plugins/shell/src/lib.rs` `load_dropin_tools`)
+        `packages/skills/`, and `packages/shell/src/lib.rs` `load_dropin_tools`)
         and secondary
         `ExecPlugins` instances.
     -   Enforce explicit `TrustRing` provenance at the Ring 0 boundary, inward
@@ -306,7 +306,8 @@ harness unforgeable sink-mediation permits)*
     by test-stripping self-audit lints.
 -   Decide how to enforce `prefix_rule` self-tests, pinned `host_executable`
     resolution, static capability checks, and sink permits cleanly across
-    `host/`, `plugins/shell/`, and `plugins/fs/` with zero `core/` changes
+    `packages/services/`, `packages/shell/`, and `packages/fs/` with zero
+    `core/` changes
     *(interactive `"prompt-user"` locks and repo `trust.json` confirmation
     prompts are tracked in [`blocks.md`](blocks.md))*.
 
@@ -316,7 +317,7 @@ harness unforgeable sink-mediation permits)*
 
 -   Persist time-boxed `(principal, action, target_prefix, expires_at)`
     `ToolGrant` rows in a policy-owned `store_table!` (keeping
-    `plugins/store/src/` strictly domain-free), wire `request_tool_access`
+    `packages/store/src/` strictly domain-free), wire `request_tool_access`
     asynchronously through `Inbox`, and add 1-click *"Allow `<scope>` for 1h"*
     inside `<imp-confirm-gate>` after repeated identical approvals.
 -   Pair `@imp/doors` (`ui/core/doors.ts`) `TwoWay` instant optimistic apply +
@@ -327,7 +328,7 @@ harness unforgeable sink-mediation permits)*
 
 ### `[P0]` Standardized `ProofReceipt` Payload on Task & Action Outcomes
 
-*(Sources: `plugins/tape/`, `plugins/swarm/`, `ui/components/`)*
+*(Sources: `packages/tape/`, `packages/swarm/`, `ui/components/`)*
 
 -   Define a typed `ProofReceipt` struct (`checks_run`, `checks_skipped`,
     `exit_codes`, `door_class`, `touched_paths`, `undo_ref`, `tape_seq_range`)
@@ -336,9 +337,10 @@ harness unforgeable sink-mediation permits)*
     expandable `<imp-detail-kv>` so green means proven and skipped checks are
     explicitly visible.
 
-### `[P1]` Symmetric `TrustReadinessSignal` & Auto-Demotion in `plugins/tape/src/friction.rs`
+### `[P1]` Symmetric `TrustReadinessSignal` & Auto-Demotion in `packages/insights/src/friction.rs`
 
--   Extend `plugins/tape/src/friction.rs` (`diagnose_friction` already detects
+-   Extend `packages/insights/src/friction.rs` (`diagnose_friction` already
+    detects
     `RepeatedUserCorrection`, `ToolErrorLoop`, `RetryLoop`) with symmetric
     positive and demotion signals:
     -   **Promotion readiness:** `N` consecutive clean `*scratch*` / worktree
@@ -350,7 +352,7 @@ harness unforgeable sink-mediation permits)*
 
 ### `[P1]` Reliability & Calibration Scorecards in Observatory & `eval/`
 
-*(Sources: `ui/src/api_observatory.rs`, `plugins/tape/src/trace_db.rs`,
+*(Sources: `ui/src/api_observatory.rs`, `packages/tape/src/trace_db.rs`,
 `eval/src/`)*
 
 -   Extend Observatory alongside quota/burn/latency to compute `(Pass@1,
@@ -368,7 +370,8 @@ board & `install_shadow` shadow evaluation)*
     synchronously, whereas `Guardian` pauses an approval-gated `TwoWay` tool
     call to run an isolated reviewer sub-agent against original user evidence
     before escalating to a human. Decide whether to keep `ToolAuthorizer`
-    strictly synchronous and deterministic in `host/` and route async
+    strictly synchronous and deterministic in `packages/services/` and route
+    async
     reviewer/human pauses through `InputHandler` (`get_input`), or make
     `ToolAuthorizer` async.
 

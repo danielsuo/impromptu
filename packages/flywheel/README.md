@@ -35,7 +35,7 @@ self-cleanup, and the unified `flywheel` Impromptu development & UI skill
     `ui/dist/asset_manifest.json` canonical-hash & digest verification,
     allowlisted staging (rejecting symlinks and `ui/dist/embedded_assets.in`),
     atomic POSIX symlink swap, and `.ui-assets.lkg` rollback, parameterized over
-    `plugin_roots` (defaulting to `["plugins"]`).
+    `plugin_roots` (defaulting to `["packages"]`).
 -   **Portable VCS `diff_stat` (`src/diff_stat.rs`)**: Strict hunk-counted
     `--git` diff parser, `git` and `jj` working-tree/revision collectors, and
     pure classifier that excludes regular generated `dist/` outputs (including
@@ -44,8 +44,8 @@ self-cleanup, and the unified `flywheel` Impromptu development & UI skill
     orphan `dist/`-only diffs (zero changed hand-authored non-test UI source
     lines) in `non_test_lines` / `total_lines` without zeroing them on the wire.
 -   **One-shot ephemeral `ui-fast` & CLI (`src/ui_fast.rs`)**: Callable via
-    `imp flywheel ui-fast` / `imp flywheel diff-stat` (and
-    `impromptu-flywheel`). Rejects non-pure-UI and orphan `dist/`-only diffs,
+    `impromptu-flywheel ui-fast` / `impromptu-flywheel diff-stat`. Rejects
+    non-pure-UI and orphan `dist/`-only diffs,
     runs `node ui/tools/build_ui.mjs`, verifies deterministic `dist/` output,
     `tsc --noEmit`, affected fast UI unit + `ui/tests/invariants*.test.ts`
     suites, and an isolated `127.0.0.1:0` UI server + headless CDP capture

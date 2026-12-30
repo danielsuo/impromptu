@@ -2,7 +2,7 @@
 title: Concentric Trust Rings & Single Composition Root
 status: landed
 summary: Four inward-only trust rings and single composition root contract.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Concentric Trust Rings & Single Composition Root (RFC)
@@ -27,9 +27,9 @@ runtime code modified yet).
 
 | Ring | Intended Trust | Current Artifacts & Mechanisms | Current Gaps / Leaks |
 |---|---|---|---|
-| **Ring 0: Core & Host** | Unconditional TCB | `core/` (`impromptu_core`, 4 files), `host/` (`impromptu_host`), `ui/tmux/` (`impromptu_tmux`) | `host::config` & `host::plugin::discovery` perform policy defaults inline; no explicit `TrustRing` enum across plugins/skills/assets/store callers. |
-| **Ring 1: 1P Plugins** | First-party OSS & distro bundles | `plugins/*` (16 crates), downstream vendor adapters (`<vendor>/plugins/*`) | Split between compile-time linked (`services`, `store`, `swarm`, `turn` in `imp/`; 6 crates in `ui/`) and OOP `plugin.toml` (`compaction`, `fs`, `shell`, etc.). `plugins/skills/` hardcodes legacy host config paths (`.config/swarm`, `.gemini`). |
-| **Ring 2: 3P Plugins** | Untrusted-by-default external code | `plugins/registry.toml`, `plugins/mcp/`, `[plugins].paths`, `PluginPolicyConfig` (`grant_manifest = false`), `<imp-frame>` (`/api/frame/{cap}`) CSP | User `[plugins].paths` resolves *before* `builtin_roots` in `seen_names` (`core/src/plugin/discovery.rs`), allowing external/user names to shadow Ring 1 built-ins; no static pre-load audit or reserved-namespace guard. |
+| **Ring 0: Core & Assembly** | Unconditional TCB | `core/` (`impromptu_core`), `imp/` (thin CLI/runtime assembly) | *(Historical baseline; `core::config` & `core::plugin` absorbed the deleted `host/` crate, and `TrustRing` now lives in `core/src/pkg/ui.rs`.)* |
+| **Ring 1: 1P Packages** | First-party OSS & distro bundles | `packages/*` (34 `plugin.toml` crates + 4 v2 `package.toml` packages), downstream vendor adapters (`<vendor>/plugins/*`) | First-party crates stay decoupled over `core/` (`ui_plugin_dep_count = 0`, `l2_sibling_dep_edges = 0`); `packages/skills/` historically hardcoded legacy host config paths (`.config/swarm`, `.gemini`). |
+| **Ring 2: 3P Packages** | Untrusted-by-default external code | `imp pkg install` bundles, `packages/mcp/`, `[plugins].paths`, `PluginPolicyConfig` (`grant_manifest = false`), `<imp-frame>` (`/api/frame/{cap}`) CSP | User `[plugins].paths` resolves *before* `builtin_roots` in `seen_names` (`core/src/plugin/discovery.rs`), allowing external/user names to shadow Ring 1 built-ins; no static pre-load audit or reserved-namespace guard. |
 | **Ring 3: User & Workspace** | Operator config + repo-local extensions | `~/.config/impromptu/{config.toml,agents.md,instructions.md,ui/*}`, `[skills].paths`, `[tools]`/`[hooks]`, `[panes]`/`[windows]`/`[themes]`, cwd `.agents/skills/` & `AGENTS.md` | Fragmented across 5 independent loaders; `inline_specs` (`[[tools]]`, `[[hooks]]`) default `enabled = true`; repo-local `.agents/skills/` & `AGENTS.md` load without an explicit Ring 3a (operator) vs Ring 3b (untrusted repo) boundary. |
 
 <!-- mdformat on -->
@@ -49,19 +49,19 @@ split across six separate entrypoints:
     lists, inject extra `PluginSpec`s via `Agent::with_plugin_specs`, spawn
     additional `ExecPlugins` instances inside `.hook(...)`, and duplicate
     packaging manifest lists.
-3.  **`plugins/services/src/services.rs` (`AgentServices::init`)**:
+3.  **`packages/services/src/services.rs` (`AgentServices::init`)**:
     Independently opens `Store`, registers `Rbac`, collects diagnostics, and
     runs `discover_config_and_root_plugins_tolerant`.
 4.  **`ui/` (`ui/src/plugins.rs`, `ui/src/standalone_assets.rs`,
     `ui/src/bin/impromptu_ui.rs`)**: Standalone `impromptu-ui` binary runs
     without `imp`'s `builtin_plugin_roots` and runs its own `[panes]` /
     `[windows]` / `[themes]` + `~/.config/impromptu/ui/*` discovery.
-5.  **`plugins/skills/src/lib.rs` & `isolation.rs`**: Independently reads
+5.  **`packages/skills/src/lib.rs` & `isolation.rs`**: Independently reads
     `config.toml` `[skills]`, `IMP_SKILL_FALLBACK_PATHS`,
     `~/.config/impromptu/{agents,instructions}.md`, legacy paths, and walks
     `cwd` ancestors.
-6.  **`plugins/shell/src/lib.rs` (`load_dropin_tools`) &
-    `plugins/shell/src/runtime.rs`**: Independently discovers `[tools]` drop-in
+6.  **`packages/shell/src/lib.rs` (`load_dropin_tools`) &
+    `packages/shell/src/runtime.rs`**: Independently discovers `[tools]` drop-in
     paths and inline `[[tools]]` / `[[sources]]` tables (alongside live config
     reload in `core/src/plugin/reload.rs`).
 
@@ -77,8 +77,8 @@ the Ring 0 boundary (never self-asserted by manifests or prompts):
   Ring 3b: Workspace / Repo   (tainted/read-only unless repo-trusted; declarative only)
     └─▶ Ring 3a: User / Operator  (~/.config/impromptu/, config.toml, personal UI/skills/tools)
           └─▶ Ring 2: 3P Plugins      (external OOP plugin.toml, MCP; default-deny capabilities)
-                └─▶ Ring 1: 1P Plugins    (OSS plugins/* + distro 1P bundle; declared [[groups]])
-                      └─▶ Ring 0: Kernel/Host (core/, host/, ui/tmux/; pure mechanism, frozen)
+                └─▶ Ring 1: 1P Plugins    (OSS packages/* + distro 1P bundle; declared [[groups]])
+                      └─▶ Ring 0: Kernel (core/; pure mechanism & ABI, protected)
 ```
 
 *Dependency & authority arrow:* **strictly inward**. Outer rings may consume
@@ -87,17 +87,17 @@ import, hardcode paths for, or delegate trust decisions to outer rings.
 
 ### Ring Contracts & Boundaries
 
-1.  **Ring 0 — Trusted Kernel & Host (`core/`, `host/`, `ui/tmux/`)**
+1.  **Ring 0 — Trusted Kernel & Substrate (`core/`, assembled by `imp/`)**
     -   Owns the 6 kernel primitives (`Context`, `Event`, `Func`, `Source`,
-        `emit`, `Plugin`), `host::rpc` (`host::plugin::rpc`) v1 wire/schema,
+        `emit`, `Plugin`), `core::rpc` v1 wire/schema,
         `TrustRing`, `CapabilitySet`, `DoorClass`, `ToolPolicy`,
         `PluginPolicyConfig`, `ProtectedWritesRules` (folding `ProtectedWrites`
-        from `plugins/store/src/policy.rs`), and the single `Assembly` resolver
+        from `packages/store/src/policy.rs`), and the single `Assembly` resolver
         trait/engine.
     -   Zero domain logic, zero built-in plugin lists, zero hardcoded user or
         vendor paths.
-2.  **Ring 1 — First-Party Plugins (`plugins/*` + Distro 1P Bundle)**
-    -   **Ring 1a (OSS 1P)**: Self-contained `plugins/<name>/` crates (`store`,
+2.  **Ring 1 — First-Party Plugins (`packages/*` + Distro 1P Bundle)**
+    -   **Ring 1a (OSS 1P)**: Self-contained `packages/<name>/` crates (`store`,
         `turn`, `fs`, `shell`, `skills`, `models`, `swarm`, `tape`, `telemetry`,
         `net`, `cron`, `compaction`, `gemini`, `mcp`, `workspace`, `services`).
     -   **Ring 1b (Distro 1P)**: Downstream/vendor capability & policy plugins
@@ -110,7 +110,7 @@ import, hardcode paths for, or delegate trust decisions to outer rings.
         `~/.config/*`); `grant_manifest = true` only when shipped in the
         signed/compiled Ring 1 `BundleCatalog`.
 3.  **Ring 2 — Third-Party Plugins (External `plugin.toml`, MCP, Registry)**
-    -   Distributed out-of-process (`plugins/registry.toml`, `imp plugin add`).
+    -   Distributed out-of-process (`imp pkg install`, `[plugins].paths`).
     -   **Fail-closed defaults**: `TrustRing::ThirdParty`,
         `grant_manifest = false`, `allow_in_subagent = false`, zero default
         `tables_allow`/`emit_allow`/`tools`, Tier 3 keys forbidden, and UI
@@ -123,7 +123,7 @@ import, hardcode paths for, or delegate trust decisions to outer rings.
     -   **Ring 3a (`UserOperator`)**: Everything explicitly configured or owned
         by the human operator under `$XDG_CONFIG_HOME/impromptu/` (default
         `~/.config/impromptu/`): `config.toml`, `instructions.md`, `skills/`,
-        `plugins/`, `tools/`, `hooks/`, `ui/{widgets,layouts,themes}/`, and
+        `packages/`, `tools/`, `hooks/`, `ui/{widgets,layouts,themes}/`, and
         `[roles.*]` / `[plugins.*]` capability grants. May narrow Ring 1/2
         policies, toggle groups, and opt Ring 2 plugins into specific
         capabilities. Never elevates Ring 2/3 code into Ring 0/1 namespaces or
@@ -154,7 +154,8 @@ downstream agent CLIs, `impromptu-ui`, and `imp inspect`:
 2.  **One
     `HostAssembly::resolve(ring1_catalog, ring3_config, workspace_root)`**:
     -   Located in one composition crate (`imp/` for CLI/runtime, consuming pure
-        resolution helpers in `host/`) and invoked identically by `imp`,
+        resolution helpers in `core/` and `packages/services/`) and invoked
+        identically by `imp`,
         downstream binaries, `impromptu-ui`, and `imp inspect`:
         1.  **Phase 0 (Ring 0)**: Initialize `TrustedContext`, `DoorClass` hard
             ceilings, and reserved namespace set (core tables, kernel events,
@@ -191,12 +192,13 @@ enforce ring boundaries continuously:
 
 ### Frequent Per-Component Checks (Each Crate / Plugin)
 
--   **Ring 0 (`core/`, `host/`, `ui/tmux/`)**: Zero Ring 1/2/3 crate deps; zero
+-   **Ring 0 (`core/`)**: Zero Ring 1/2/3 crate deps; zero
     hardcoded user home paths (`~/.config/*`, `~/.gemini`, etc.); zero
-    vendor/downstream identifiers; enforced LOC caps.
--   **Ring 1 (`plugins/*`, `<vendor>/plugins/*`)**:
-    -   Zero cross-plugin imports (`plugins/<a>` -> `plugins/<b>`).
-    -   Zero hardcoded user config paths (`plugins/skills/` must receive user
+    vendor/downstream identifiers; allowlisted `core/Cargo.toml` deps (LOC caps
+    were removed in favor of structural/DAG/purity gates).
+-   **Ring 1 (`packages/*`, `<vendor>/plugins/*`)**:
+    -   Zero cross-plugin imports (`packages/<a>` -> `packages/<b>`).
+    -   Zero hardcoded user config paths (`packages/skills/` must receive user
         fallback roots from Ring 3a `AssemblyPlan`, not embed `.config/swarm` or
         `.gemini`).
     -   Explicit `[[groups]]` separation of `capability` vs `policy` groups and
@@ -216,7 +218,7 @@ enforce ring boundaries continuously:
     verify `resolve_assembly` loads `Ring 0 -> Ring 1 -> Ring 2 -> Ring 3`, and
     fail on any Ring 2/3 un-gated name shadowing of Ring 1 built-ins.
 -   **Catalog & Packaging Parity**: Verify the single Ring 1 `BundleCatalog`
-    matches workspace `plugins/*`, `plugins/README.md`, and distribution
+    matches workspace `packages/*`, `packages/README.md`, and distribution
     packaging targets.
 
 --------------------------------------------------------------------------------
@@ -228,19 +230,19 @@ enforce ring boundaries continuously:
     plugin unbundling")*:
     -   *Option A (Full OOP)*: Move `services`, `store`, `swarm`, `turn` in
         `imp/` and `models`, `skills`, `telemetry`, `swarm`, `services` in `ui/`
-        onto pure `host::rpc` so `imp` & `ui` compile only `core + host`.
+        onto pure `core::rpc` so `imp` & `ui` compile only `core`.
         Maximum decoupling; adds IPC hops on hot turn/store loops.
-    -   *Option B (Hybrid Fast-Path)*: Keep `core + host + store` (client
+    -   *Option B (Hybrid Fast-Path)*: Keep `core + store` (client
         handle) + `turn` compiled into `imp` for sub-ms in-proc turns (and allow
         Ring 1b vendor plugins to depend inward on Ring 1a + the `store` client
-        handle rather than full `host::rpc` everywhere), while migrating `ui/`
+        handle rather than full `core::rpc` everywhere), while migrating `ui/`
         off direct `models`/`skills`/`telemetry`/`swarm` Rust deps onto `Store`
         tables + RPC.
 2.  **Declarative `bundle.toml` vs. Rust `BundleCatalog` slices**:
     -   *Option A*: Single `bundle.toml` consumed at runtime/build-time by OSS
         `imp`, downstream binaries, `impromptu-ui`, and packaging macros (zero
         duplicate plugin lists).
-    -   *Option B*: Typed Rust `BuiltinBundle` struct in `host/` with a
+    -   *Option B*: Typed Rust `BuiltinBundle` struct in `imp/` with a
         build-test asserting parity with packaging manifests.
 3.  **Ring 1 Name-Shadowing Policy**:
     -   *Option A (Fail-closed, recommended)*: Reject any Ring 2 or Ring 3
@@ -256,6 +258,6 @@ enforce ring boundaries continuously:
 5.  **User Config Consolidation (`~/.config/impromptu/`)**:
     -   Standardize all Ring 3a personal assets under
         `$XDG_CONFIG_HOME/impromptu/` (`config.toml`, `instructions.md`,
-        `skills/`, `plugins/`, `tools/`, `ui/`), and move legacy paths
+        `skills/`, `packages/`, `tools/`, `ui/`), and move legacy paths
         (`~/.config/swarm/`, `~/.gemini/skills/`) strictly into user-level
         `config.toml` `[skills].paths` rather than Ring 1 OSS source.

@@ -2,7 +2,7 @@
 title: Peer Agent Runtimes, Contract Seam & Unified Quota Architecture
 status: active
 summary: Peer agent runtimes, agent_runtime = 1 wire seam, plugin-vs-agent composition, and unified usage/quota.
-updated: 2026-12-23
+updated: 2026-12-30
 ---
 
 # Peer Agent Runtimes, Contract Seam & Unified Quota Architecture
@@ -10,8 +10,13 @@ updated: 2026-12-23
 Normative specification for running native `imp` and external stateful coding
 agent CLIs (`claude`, `codex`, `acp`, `muse`, and downstream overlay or
 third-party runtimes) as peer Agent runtimes over a strict two-tier `core/` +
-`plugins/` topology, `[contracts] agent_runtime = 1`, and one shared
-`effective_bucket_key` usage and quota pipeline.
+`packages/` topology, `[contracts] agent_runtime = 1`, and one shared
+`effective_bucket_key` usage and quota pipeline. In Workbench Settings
+(**Harness & Model Providers**, `packages/workbench/ui/provider_onboarding.ts`)
+and the `imp up --setup` wizard, these surface as 7 independent provider
+sections: **Claude**, **Codex**, **Gemini**, **AGY**, **OpenCode**, **Muse**,
+and **Generic ACP** (with `agy`, `opencode`, and `muse` derived from
+`packages/acp/` presets).
 
 Companion specs: [`specs/plugin-setup.md`](plugin-setup.md) (declarative
 `[setup]`, secrets, and readiness), [`specs/agent-types.md`](agent-types.md)
@@ -20,21 +25,21 @@ Companion specs: [`specs/plugin-setup.md`](plugin-setup.md) (declarative
 `QuotaProfile`, and materialized rollups), and
 [`specs/tool-access.md`](tool-access.md) (`DoorClass` and escalation).
 
-## 1. Domain Model & Two-Tier Topology (`core/` + `plugins/`)
+## 1. Domain Model & Two-Tier Topology (`core/` + `packages/`)
 
 ### 1.1 Strictly Two Tiers and Two Nouns
 
-1. **Two top-level code tiers (`core/` + `plugins/`):** Impromptu has zero
+1. **Two top-level code tiers (`core/` + `packages/`):** Impromptu has zero
    separate contract-crate directory and zero separate plugin-bundle directory.
    Every extension, provider, coordinator, and external agent driver is a plain
    `plugin.toml` plugin.
 2. **Two domain nouns (`Plugin` and `Agent`):** Impromptu distinguishes
    stateless **Models** (`Model::complete(&[Message], &[ToolSpec]) ->
-   ModelReply` at `plugins/turn/src/turn/model.rs:229`, consumed by
-   `plugins/turn`) from stateful, loop-owning **Agents** (native `imp` via
-   `plugins/turn` + `plugins/compaction` + `plugins/models`, and external CLI
+   ModelReply` at `packages/turn/src/turn/model.rs:229`, consumed by
+   `packages/turn`) from stateful, loop-owning **Agents** (native `imp` via
+   `packages/turn` + `packages/compaction` + `packages/models`, and external CLI
    REPL plugins implementing `[contracts] agent_runtime = 1`).
-3. **Strict OSS purity:** Every file under `core/`, `plugins/`, `specs/`, and
+3. **Strict OSS purity:** Every file under `core/`, `packages/`, `specs/`, and
    `skills/` remains free of private enterprise paths, hosts, or provider
    identifiers (`copy.bara.sky:6-20`). Downstream monorepo overlays and
    third-party out-of-process (OOP) plugins implement the identical
@@ -43,81 +48,82 @@ Companion specs: [`specs/plugin-setup.md`](plugin-setup.md) (declarative
 
 ### 1.2 Why External Agent CLIs Are Peer Agents, Not `Model` Implementations
 
-Disabling `plugins/compaction` inside `run_turn_loop`
-(`plugins/turn/src/engine.rs:375`) still leaves `Model` as the wrong boundary
+Disabling `packages/compaction` inside `run_turn_loop`
+(`packages/turn/src/engine.rs:375`) still leaves `Model` as the wrong boundary
 for a full CLI REPL:
 
 <!-- disableFinding(LINE_OVER_80) -->
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Loop Responsibility | Native `imp` (`plugins/turn` + `plugins/compaction` + `plugins/models`) | External Agent Runtime (`claude`, `codex`, `acp`, `muse`, overlay CLIs) | Failure Mode Under Stateless `Model::complete` |
+| Loop Responsibility | Native `imp` (`packages/turn` + `packages/compaction` + `packages/models`) | External Agent Runtime (`claude`, `codex`, `acp`, `muse`, overlay CLIs) | Failure Mode Under Stateless `Model::complete` |
 |---|---|---|---|
 | **History & prefix cache** | Replays `Vec<Message>` per HTTP request | Owns session log / thread store natively (`~/.claude/projects/<slug>/<id>.jsonl`, `codex app-server` thread store, ACP session) | Re-flattening turns destroys prefix caching and requires a hidden side-table of session IDs |
-| **Compaction** | `plugins/compaction` strategies over `plugins/turn` state | Owns auto/manual compaction (`compact_boundary`, `thread/compact/start`, ACP `compaction_update`) | Must disable `plugins/compaction` entirely |
+| **Compaction** | `packages/compaction` strategies over `packages/turn` state | Owns auto/manual compaction (`compact_boundary`, `thread/compact/start`, ACP `compaction_update`) | Must disable `packages/compaction` entirely |
 | **Tool loop & step retries** | Dispatches `ToolCall`s, runs `ToolAuthorizer`, iterates steps | Executes dozens of internal Read/Edit/Bash/LSP/Web/MCP steps per user turn | Passes empty `&[]` tools; internal tool spans, diffs, and exit codes disappear from `ModelReply` |
-| **Prompt & skill loading** | Assembles system prompt from `plugins/turn` + `plugins/skills` | Loads `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`, native skills, slash commands, and user hooks from `cwd` | Prompt assembly must be suppressed in favor of additive prompt append |
-| **Streaming & mid-turn interactions** | `StreamChunk::{Thought, Text}` (`plugins/turn/src/turn/model.rs:87`) | Streams tool deltas, unified diffs, plans, subagent trees, hook spans, live usage/quota, and blocks mid-turn on bidirectional approvals, structured questions, and MCP elicitations | Unrepresentable without bloating `Model` for plain HTTP LLM providers |
+| **Prompt & skill loading** | Assembles system prompt from `packages/turn` + `packages/skills` | Loads `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`, native skills, slash commands, and user hooks from `cwd` | Prompt assembly must be suppressed in favor of additive prompt append |
+| **Streaming & mid-turn interactions** | `StreamChunk::{Thought, Text}` (`packages/turn/src/turn/model.rs:87`) | Streams tool deltas, unified diffs, plans, subagent trees, hook spans, live usage/quota, and blocks mid-turn on bidirectional approvals, structured questions, and MCP elicitations | Unrepresentable without bloating `Model` for plain HTTP LLM providers |
 | **Lifecycle & steering** | Turn-local `steer` between steps; Store replay | `Start`, `Resume`, `Attach`, `Fork`, `Revert`, in-flight `turn_steer`, soft-to-PGID interrupt | Unrepresentable in a single-call completion trait |
 
 <!-- mdformat on -->
 <!-- enableFinding(LINE_OVER_80) -->
 
 Once compaction, tool dispatch, prompt assembly, and history replay are turned
-off, `plugins/turn` has no remaining role on external agent sessions. Native
-`imp` runs directly on `plugins/turn` + `plugins/models` (zero extra RPC hop),
+off, `packages/turn` has no remaining role on external agent sessions. Native
+`imp` runs directly on `packages/turn` + `packages/models` (zero extra RPC hop),
 while external agent runtimes execute as peer Agents coordinated by
-`plugins/agents` over the same `Store`, `TraceDb`, `Inbox`, `SecretStore`,
+`packages/agents` over the same `Store`, `TraceDb`, `Inbox`, `SecretStore`,
 `Workspace`, `Diff`, `Cron`, and `Telemetry`/`Models` substrate.
 
 ### 1.3 Locked Dependency DAG & L1 Substrate Promotion
 
 Workspace crate imports move strictly downward across three layers enforced by
-`plugins/services/src/contracts/arch.rs:293` (`L1_SUBSTRATE_CRATES`),
-`plugins/services/src/contracts/arch_gates.rs:55` (`l2_sibling_dep_edges = 0`
+`packages/services/src/contracts/arch.rs:293` (`L1_SUBSTRATE_CRATES`),
+`packages/services/src/contracts/arch_gates.rs:55` (`l2_sibling_dep_edges = 0`
 in `verifiers/arch_ratchet.toml`), and
 `verifiers/doctor.sh:1202,1368`:
 
 1. **L0 Kernel (`core/`, `impromptu_core`):** Domain- and LLM-free microkernel
    (`Context`, `Event`, `Func`, `Source`, `emit`, `Plugin`, `core::rpc`,
    `core::plugin`, `core::child`, `core::redact`, `core::config`). Zero
-   dependencies on any `plugins/*` crate.
+   dependencies on any `packages/*` crate.
 2. **L1 Substrate Plugins (`L1_SUBSTRATE_CRATES`):** Foundational plugins that
    higher plugins may import directly, strictly acyclic among themselves and
    free of HTTP transport crates (`reqwest`) and vendor policy:
-   - `plugins/store` (`impromptu_store`): coordination graph, `TypedNode` /
-     `GraphSchemaRegistry` (`plugins/store/src/orm.rs:1834,2291`), and
-     delegated HMAC capability tokens (`plugins/store/src/policy.rs:1475`).
-   - `plugins/turn` (`impromptu_turn`): native turn engine, `Model`,
-     `ToolSpec`, and `DoorClass` (`plugins/turn/src/turn/model.rs:229,312`),
+   - `packages/store` (`impromptu_store`): coordination graph, `TypedNode` /
+     `GraphSchemaRegistry` (`packages/store/src/orm.rs:1834,2291`), and
+     delegated HMAC capability tokens (`packages/store/src/policy.rs:1475`).
+   - `packages/turn` (`impromptu_turn`): native turn engine, `Model`,
+     `ToolSpec`, and `DoorClass` (`packages/turn/src/turn/model.rs:229,312`),
      with quota/window wire modules removed after moving home to
-     `plugins/models`.
-   - `plugins/workspace` (`impromptu_workspace`): `RuntimeCwd` and
-     `WorkspaceBackend` (`plugins/workspace/src/backend.rs:41,351`).
-   - `plugins/models` (`impromptu_models`): refactored `reqwest`-free model
+     `packages/models`.
+   - `packages/workspace` (`impromptu_workspace`): `RuntimeCwd` and
+     `WorkspaceBackend` (`packages/workspace/src/backend.rs:41,351`).
+   - `packages/models` (`impromptu_models`): refactored `reqwest`-free model
      catalog, router, quota-governance substrate, and `pub mod wire`
      (`impromptu_models::wire`) housing the canonical catalog, usage, and quota
      wire types (originally split across
-     `plugins/models/src/catalog_rpc.rs:11,70,93`,
-     `plugins/turn/src/quota_contract.rs:445,898,1206`,
-     `plugins/turn/src/quota_window.rs:14`, and
-     `plugins/telemetry/src/events.rs:32,67,121,157,331,370`). Direct Gemini
-     HTTP provider code (`plugins/models/src/gemini/*`) and `reqwest` move out
-     into a normal peer provider plugin `plugins/gemini/`; `impromptu_models`
+     `packages/models/src/catalog_rpc.rs:11,70,93`,
+     `packages/turn/src/quota_contract.rs:445,898,1206`,
+     `packages/turn/src/quota_window.rs:14`, and
+     `packages/telemetry/src/events.rs:32,67,121,157,331,370`). Direct Gemini
+     HTTP provider code (`packages/models/src/gemini/*`) and `reqwest` move out
+     into a normal peer provider plugin `packages/gemini/`; `impromptu_models`
      has zero non-dev dependency on `impromptu_telemetry`
-     (`plugins/models/Cargo.toml:44`) and is removed from `forbidden_high` in
+     (`packages/models/Cargo.toml:44`) and is removed from `forbidden_high` in
      `verifiers/doctor.sh:1202`.
-   - `plugins/agents` (`impromptu_agents`): thin, `reqwest`-free peer-agent
+   - `packages/agents` (`impromptu_agents`): thin, `reqwest`-free peer-agent
      session coordinator and `pub mod wire` (`impromptu_agents::wire`) owning
      the `[contracts] agent_runtime = 1` wire types and JSON Schema export, with
      zero Claude-, Codex-, ACP-, Muse-, or overlay-specific code.
-3. **L2 / L3 Feature, Provider & Runtime Plugins (`plugins/*` and downstream
-   overlay plugins):** Include `plugins/gemini`, `plugins/telemetry`,
-   `plugins/claude`, `plugins/codex`, `plugins/acp`, optional `plugins/muse`,
-   `plugins/diff`, `plugins/git`, `plugins/cron`, `plugins/swarm`,
-   `plugins/tasks`, `plugins/knowledge`, `plugins/services`, and any overlay
+3. **L2 / L3 Feature, Provider & Runtime Plugins (`packages/*` and downstream
+   overlay plugins):** Include `packages/gemini`, `packages/telemetry`,
+   `packages/claude`, `packages/codex`, `packages/acp`, optional
+   `packages/muse`,
+   `packages/diff`, `packages/git`, `packages/cron`, `packages/swarm`,
+   `packages/tasks`, `packages/knowledge`, `packages/services`, and any overlay
    provider or runtime plugin.
    - **Zero sibling implementation edges:** L2/L3 crates MUST NOT import other
-     L2/L3 crates (in both OSS and downstream overlays), and `plugins/*/ui`
+     L2/L3 crates (in both OSS and downstream overlays), and `packages/*/ui`
      modules MUST NOT cross-import sibling plugin UIs (`frontend-dag`,
      `verifiers/doctor.sh:1368`).
    - **`::wire`-only data imports & `core::rpc` v1 runtime boundary:** Leaf
@@ -128,18 +134,18 @@ in `verifiers/arch_ratchet.toml`), and
      calling internal router, policy, or coordinator state helpers directly.
    - **100% OOP and polyglot parity:** `impromptu_models::wire` and
      `impromptu_agents::wire` export canonical Draft 2020-12 JSON Schemas via
-     `imp plugin schema`, so external plugins in any language speak the exact
+     `imp pkg schema`, so external plugins in any language speak the exact
      same wire contract without linking Rust.
 
 ### 1.4 Flat Plugin Discovery & Automatic Grouping
 
-All runtime plugins live directly in `plugins/` (or configured external/overlay
+All runtime plugins live directly in `packages/` (or configured external/overlay
 `[plugins].roots` / `[plugins].paths`) as standard `plugin.toml` directories:
-`plugins/agents/`, `plugins/claude/`, `plugins/codex/`, `plugins/acp/`, and
-`plugins/muse/` (when Muse Code requires a non-ACP wire). Workbench Settings,
-`/api/plugins` (`ui/src/api.rs:522`), and `imp plugin list` group them under
+`packages/agents/`, `packages/claude/`, `packages/codex/`, `packages/acp/`, and
+`packages/muse/` (when Muse Code requires a non-ACP wire). Workbench Settings,
+`/api/plugins` (`ui/src/api.rs:522`), and `imp pkg list` group them under
 **Agent Runtimes** automatically from `[contracts] agent_runtime = 1`
-(mirroring `diff_provider = 1` in `plugins/git/plugin.toml:11`). Built-in Rust
+(mirroring `diff_provider = 1` in `packages/git/plugin.toml:11`). Built-in Rust
 runtime plugins link in-process over `core::rpc` duplex (zero extra supervisor
 process) and also support OOP execution (`distribution = "external-only"`).
 
@@ -174,7 +180,7 @@ before introducing any future `agent_runtime = 2` revision.
 
 ### 2.2 `core::rpc` v1 Methods & Notification Stream
 
-All requests flow `plugins/agents` (coordinator) -> runtime plugin over
+All requests flow `packages/agents` (coordinator) -> runtime plugin over
 `core::rpc` v1 JSON-RPC 2.0; ordered session telemetry flows runtime plugin ->
 coordinator via the `agent.event` notification. Optional methods are gated by
 `AgentRuntimeCapabilities` and return JSON-RPC `-32601` (`Method not found`) or
@@ -207,7 +213,7 @@ typed `unsupported_capability` if called when unadvertised.
 
 ### 2.3 Canonical Rust Wire Types (`impromptu_agents::wire`)
 
-`plugins/agents/src/wire.rs` contains pure `serde` + `schemars` types importing
+`packages/agents/src/wire.rs` contains pure `serde` + `schemars` types importing
 only `serde`, `serde_json`, `schemars`, and `impromptu_models::wire` (zero
 process, network, or vendor-CLI types):
 
@@ -235,7 +241,7 @@ process, network, or vendor-CLI types):
 - **`SessionCheckpoint`:** `{ checkpoint_id: String, turn_index: u32,
   native_ref: Option<String>, workspace_snapshot_ref: Option<String>,
   created_at_ms: i64 }`, pairing runtime history rewind with
-  `plugins/workspace` / `plugins/git` snapshot refs.
+  `packages/workspace` / `packages/git` snapshot refs.
 - **`AgentEvent`** (`#[serde(tag = "kind", rename_all = "snake_case")]`):
   1. `SessionState { state: AgentSessionState, native_session_id:
      Option<String>, detail: Option<String> }` (`starting | ready | running |
@@ -284,7 +290,7 @@ process, network, or vendor-CLI types):
 ### 2.4 Exported JSON Schema (`agent_runtime = 1`)
 
 `impromptu_agents::wire::json_schema()` (surfaced through
-`imp plugin schema --contract agent_runtime`) emits a self-contained Draft
+`imp pkg schema`) emits a self-contained Draft
 2020-12 bundle for OOP and non-Rust plugins:
 
 ```json
@@ -488,8 +494,8 @@ process, network, or vendor-CLI types):
 ### 2.5 Optional Stateless `[[models]]` Compatibility Facade
 
 For stateless single-turn consumers (`ModelRouter` fallback chains in
-`plugins/models/src/router.rs:379`, `eval/` matrices, and one-shot
-`imp run -m <runtime>:<model>`), `plugins/agents` exposes an opt-in thin
+`packages/models/src/router.rs:379`, `eval/` matrices, and one-shot
+`imp run -m <runtime>:<model>`), `packages/agents` exposes an opt-in thin
 `ModelDecl` (`core/src/plugin/protocol.rs:278`, declaring `schemes` for each
 ready `agent_runtime = 1` plugin ID, e.g. `schemes = ["claude", "codex",
 "acp"]`) that runs `session_open(Start, isolation = Isolated) -> turn_start ->
@@ -500,7 +506,7 @@ session_close` over the same driver — zero duplicate subprocess stacks.
 ### 3.1 Three-Layer Ownership Split
 
 Extends `AgentRuntimeKind`, `AgentTypeConfig`, and `DeployConfig` in
-`plugins/swarm/src/agent_types.rs:365,527,956` (`specs/agent-types.md`) without
+`packages/swarm/src/agent_types.rs:365,527,956` (`specs/agent-types.md`) without
 introducing a second configuration model:
 
 <!-- disableFinding(LINE_OVER_80) -->
@@ -509,7 +515,7 @@ introducing a second configuration model:
 | Layer | Artifact | Owns | Never Owns |
 |---|---|---|---|
 | **1. Common Contract** | `impromptu_agents::wire` (`[contracts] agent_runtime = 1`) | Session lifecycle, turns, `AgentEvent` stream, typed interactions, capability flags, `mcp_mounts`, `hook_callback`, opaque `runtime_config: Value`, and `impromptu_models::wire` hooks | Vendor-specific flags or enums (`setting_sources`, `permission_mode`, `auth_mode`, CLI transport flags) |
-| **2. Runtime Plugin** | `plugins/<runtime>/` (`plugin.toml` + driver; `plugins/turn` for native `imp`) | `[setup]` (`specs/plugin-setup.md`), typed internal `[config_schema]` (`core/src/plugin/manifest.rs:338`) or `[groups.config_schema]` (`:247`) mapped to `[plugins.<runtime>]`, wire translation, `default_presets`, and `CatalogDelta` / `UsageEvent` / `QuotaProfile` emission | Store graph schema, Workbench shell, `Inbox` policy engine, swarm scheduling, or cross-agent MCP composition |
+| **2. Runtime Plugin** | `packages/<runtime>/` (`plugin.toml` + driver; `packages/turn` for native `imp`) | `[setup]` (`specs/plugin-setup.md`), typed internal `[config_schema]` (`core/src/plugin/manifest.rs:338`) or `[groups.config_schema]` (`:247`) mapped to `[plugins.<runtime>]`, wire translation, `default_presets`, and `CatalogDelta` / `UsageEvent` / `QuotaProfile` emission | Store graph schema, Workbench shell, `Inbox` policy engine, swarm scheduling, or cross-agent MCP composition |
 | **3. Composed Agent** | `[agents.<id>]` (+ `[deploy.<name>]`, and legacy `[roles.<name>]` shim) | Binds `runtime` (`"imp"`, `"claude"`, `"codex"`, `"acp"`, `"muse"`, any registered `agent_runtime = 1` ID, plus unmanaged `"exec"` / `"endpoint"`), `model`, `mcp_plugins` allowlist, `workspace`, `DoorClass` `tool_policy`, and per-agent `runtime_config` overrides | Subprocess protocol details, secret plaintext, or unvalidated raw CLI flags |
 
 <!-- mdformat on -->
@@ -518,13 +524,13 @@ introducing a second configuration model:
 ### 3.2 Fail-Closed `runtime_config` Merge & Default Presets
 
 1. **Zero-config default presets:** Enabling a runtime plugin immediately
-   registers its `default_presets` (`plugins/turn` -> `imp`, `plugins/claude`
-   -> `claude`, `plugins/codex` -> `codex`, `plugins/acp` -> `agy`, `gemini`,
-   `opencode`, `plugins/muse` -> `muse`, plus any overlay runtime's preset)
+   registers its `default_presets` (`packages/turn` -> `imp`, `packages/claude`
+   -> `claude`, `packages/codex` -> `codex`, `packages/acp` -> `agy`, `gemini`,
+   `opencode`, `packages/muse` -> `muse`, plus any overlay runtime's preset)
    without requiring any `[agents.<id>]` entry in `config.toml`. An explicit
    `[agents.<preset_id>]` stanza overlays the preset deterministically.
 2. **Deterministic merge & strict validation:** Before
-   `agent_runtime/session_open`, `plugins/agents` merges:
+   `agent_runtime/session_open`, `packages/agents` merges:
    `default_preset.runtime_config_defaults` -> `[plugins.<runtime>]` ->
    `[agents.<id>].runtime_config` (object-key overlay), then validates the
    merged object against `runtime_config_schema`
@@ -536,19 +542,20 @@ introducing a second configuration model:
    forbidden in both `[plugins.<runtime>]` and `runtime_config`. Host-reserved
    `PLUGIN_POLICY_KEYS` (including `enabled`, `grant_manifest`,
    `allow_in_subagent`, and `env`) are stripped before applying `plugin/hello`
-   and `config/reload` payloads; accordingly `plugins/acp` exposes
+   and `config/reload` payloads; accordingly `packages/acp` exposes
    top-level non-secret child overrides as `[plugins.acp].child_env` (while
    nested `[plugins.acp.profiles.<name>].env` keeps `env`).
 3. **Uniform surface routing:** Workbench Chat/Omnibox (per-thread agent picker
    + bounded transcript handoff summary when switching runtimes mid-thread),
-   CLI (`imp repl --agent <id>`, `imp run --agent <id> -p "..."`, defaulting to
-   `imp`), and `plugins/swarm` (`[agents.<id>]`, `[deploy.<name>]`, legacy
+   CLI (`imp agent` / hidden `imp run --role <ROLE> -p "..."`; `imp repl` was
+   removed and `--agent` is now the global compact-JSON output flag), and
+   `packages/swarm` (`[agents.<id>]`, `[deploy.<name>]`, legacy
    `[roles.<name>]`) all dispatch through the same resolved agent profile.
 
 ### 3.3 Normative `config.toml` Composition Example
 
 ```toml
-# User-wide Claude runtime defaults (validated by plugins/claude/plugin.toml [config_schema]):
+# User-wide Claude runtime defaults (validated by packages/claude/plugin.toml [config_schema]):
 [plugins.claude]
 default_model = "sonnet"
 effort = "high"
@@ -595,7 +602,7 @@ max_backoff_ms = 300000
 
 ### 3.3 Standing Peer-Runtime Deployments (`lifecycle = "standing"`)
 
-`plugins/agents/src/standing.rs` (`StandingSupervisor`) supervises one
+`packages/agents/src/standing.rs` (`StandingSupervisor`) supervises one
 persistent, non-ephemeral session per `[deploy.<name>]` targeting a composed
 peer-runtime `[agents.<id>]` profile. `ui/src/agents_rpc.rs` automatically runs
 `agents/sync_runtimes` (with running `runtime_generations` and config-hash
@@ -645,16 +652,16 @@ cross-agent, and governance-critical capabilities selected in
 
 | Capability | Native Inside External CLI (Not Re-Supplied) | Opt-In `impromptu` MCP / Hook Bridge | Owned by Impromptu Host | Visibility Boundary |
 |---|---|---|---|---|
-| **REPL loop, prompt & compaction** | Turn loop, base prompt, prompt caching, native compaction, retries | Optional additive prompt append (`system_prompt_append`) | `plugins/turn` + `plugins/compaction` run only for `runtime = "imp"` | Exposed: turn/step/compaction events & context usage. Opaque: vendor prompt bytes & cache heuristics |
+| **REPL loop, prompt & compaction** | Turn loop, base prompt, prompt caching, native compaction, retries | Optional additive prompt append (`system_prompt_append`) | `packages/turn` + `packages/compaction` run only for `runtime = "imp"` | Exposed: turn/step/compaction events & context usage. Opaque: vendor prompt bytes & cache heuristics |
 | **Coding tools (`fs`, `shell`, LSP, web)** | Native Read/Edit/Write/Bash/Grep/LSP/web tools | Omitted from MCP bridge (saves tokens & preserves native ergonomics) | `DoorClass` + `RoleToolPolicyConfig` gates approvals before execution | Exposed: tool name, args, outputs, exit code, diffs, duration -> `TraceDb` |
-| **Scheduling & watches (`cron`)** | Ephemeral in-process timers (e.g. Claude `CronCreate`/`CronList`/`CronDelete`/`ScheduleWakeup`/`/loop`/`Monitor`, active only while child lives; disabled via `CLAUDE_CODE_DISABLE_CRON=1` when `disable_native_cron = true`) | Durable `plugins/cron` (`cron_trigger_upsert` & sibling tools at `plugins/cron/plugin.toml:46`) + Store-event triggers when `"cron"` is in `mcp_plugins` | Fires across child exit, `idle_ttl_ms` reap, quota pauses, and `imp` restarts; wakes via `OpenMode::Resume { native_id }` + `turn_start` | Exposed: native timer calls in `TraceDb`; durable schedules persisted in `Store` |
-| **Memory, tasks, threads & `swarm`** | Ephemeral local plan/todo state | `store_*`, `task_*`, `knowledge_*`, and `swarm` tools attenuated by `mint_delegated_tag_token` (`plugins/store/src/policy.rs:1475`) | `plugins/{store,tasks,knowledge,swarm}` coordinate mixed-runtime agent teams | Exposed: 100% in `Store` + live `PlanUpdated` events |
-| **Skills, repo docs & user MCPs** | `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`, native skills, slash commands, user MCP servers | Shared `plugins/skills` exposed without mutating dotfiles | `Preserve` vs `Isolated` session mode enforcement | Exposed: loaded-instruction & MCP init metadata, elicitations |
-| **Subagents** | Native in-CLI subagents for local fan-out | Cross-runtime spawns via `swarm` MCP bounded by `SpawnLimits` (`plugins/swarm/src/limits.rs:39`) | Child trace lanes (`<actor>/sub/<subagent_id>`) + per-model usage attribution | Exposed: start/stop, forwarded text, `parent_tool_call_id`, per-model tokens |
-| **Workspaces, checkpoints & diff** | Operates inside assigned `cwd` | `workspace_*`, `diff_*`, and worktree-lifecycle hook delegation to `plugins/workspace` | `WorkspaceBackend` (`plugins/workspace/src/backend.rs:351`), pre-turn checkpoints, `plugins/diff` inline comments -> `turn_start`/`turn_steer` | Exposed: full file diffs, `DiffUpdated`, paired code+chat `session_revert` |
-| **Approvals, questions & elicitations** | Pauses mid-turn and emits protocol callback | In-band `InteractionRequested` -> `agent_runtime/interaction_reply` | `plugins/agents` -> `DoorClass` + `Inbox` cards, fail-closed `Deny` | Exposed: full request & decision audit trail |
+| **Scheduling & watches (`cron`)** | Ephemeral in-process timers (e.g. Claude `CronCreate`/`CronList`/`CronDelete`/`ScheduleWakeup`/`/loop`/`Monitor`, active only while child lives; disabled via `CLAUDE_CODE_DISABLE_CRON=1` when `disable_native_cron = true`) | Durable `packages/cron` (`cron_trigger_upsert` & sibling tools at `packages/cron/plugin.toml:46`) + Store-event triggers when `"cron"` is in `mcp_plugins` | Fires across child exit, `idle_ttl_ms` reap, quota pauses, and `imp` restarts; wakes via `OpenMode::Resume { native_id }` + `turn_start` | Exposed: native timer calls in `TraceDb`; durable schedules persisted in `Store` |
+| **Memory, tasks, threads & `swarm`** | Ephemeral local plan/todo state | `store_*`, `task_*`, `knowledge_*`, and `swarm` tools attenuated by `mint_delegated_tag_token` (`packages/store/src/policy.rs:1475`) | `packages/{store,tasks,knowledge,swarm}` coordinate mixed-runtime agent teams | Exposed: 100% in `Store` + live `PlanUpdated` events |
+| **Skills, repo docs & user MCPs** | `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`, native skills, slash commands, user MCP servers | Shared `packages/skills` exposed without mutating dotfiles | `Preserve` vs `Isolated` session mode enforcement | Exposed: loaded-instruction & MCP init metadata, elicitations |
+| **Subagents** | Native in-CLI subagents for local fan-out | Cross-runtime spawns via `swarm` MCP bounded by `SpawnLimits` (`packages/swarm/src/limits.rs:39`) | Child trace lanes (`<actor>/sub/<subagent_id>`) + per-model usage attribution | Exposed: start/stop, forwarded text, `parent_tool_call_id`, per-model tokens |
+| **Workspaces, checkpoints & diff** | Operates inside assigned `cwd` | `workspace_*`, `diff_*`, and worktree-lifecycle hook delegation to `packages/workspace` | `WorkspaceBackend` (`packages/workspace/src/backend.rs:351`), pre-turn checkpoints, `packages/diff` inline comments -> `turn_start`/`turn_steer` | Exposed: full file diffs, `DiffUpdated`, paired code+chat `session_revert` |
+| **Approvals, questions & elicitations** | Pauses mid-turn and emits protocol callback | In-band `InteractionRequested` -> `agent_runtime/interaction_reply` | `packages/agents` -> `DoorClass` + `Inbox` cards, fail-closed `Deny` | Exposed: full request & decision audit trail |
 | **Install, auth & secrets** | Native OAuth cache (`~/.claude`, `~/.codex`, `~/.gemini`) or scoped injected env var | Never exposed to agent or MCP tools | `[setup]` + `SecretStore` + post-scrub env injection + literal redaction (`specs/plugin-setup.md`) | Exposed: readiness, auth mode, account/plan, irreversible `key_fp8`. Opaque: CLI OAuth refresh tokens (never read or copied) |
-| **Usage, cost & quota** | Per-call/turn token breakdowns, rate-limit windows, local `.jsonl` transcripts | — | Normalized into `impromptu_models::wire` -> `plugins/telemetry` + `plugins/models` (§6) | Exposed: disjoint token leaves, `billed_usd` / `shadow_usd`, rolling/credit windows, `reset_at_ms` |
+| **Usage, cost & quota** | Per-call/turn token breakdowns, rate-limit windows, local `.jsonl` transcripts | — | Normalized into `impromptu_models::wire` -> `packages/telemetry` + `packages/models` (§6) | Exposed: disjoint token leaves, `billed_usd` / `shadow_usd`, rolling/credit windows, `reset_at_ms` |
 
 <!-- mdformat on -->
 <!-- enableFinding(LINE_OVER_80) -->
@@ -685,10 +692,10 @@ cross-agent, and governance-critical capabilities selected in
 
 ### 4.3 Capability-Attenuated `impromptu` MCP Bridge & Anti-Recursion Guards
 
-`plugins/agents` hosts a loopback Streamable-HTTP (plus stdio shim) MCP server
+`packages/agents` hosts a loopback Streamable-HTTP (plus stdio shim) MCP server
 per active session, authenticated by a 256-bit random session bearer token,
-`mint_delegated_tag_token` (`plugins/store/src/policy.rs:1475`), and
-`RoleToolPolicyConfig` (`plugins/services/src/policy/config.rs:121`). It
+`mint_delegated_tag_token` (`packages/store/src/policy.rs:1475`), and
+`RoleToolPolicyConfig` (`packages/services/src/policy/config.rs:121`). It
 exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
 `caps(mcp) <= caps(agent)` and enforces four structural guards:
 
@@ -697,10 +704,10 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
    suppressed and `TraceDb` spans deduplicate on `(session_id, call_id)`.
 2. **Disjoint event origin:** Projected events carry
    `origin = "agent:<runtime>"`, streaming to `TraceDb` without re-entering
-   `plugins/turn`'s mutating `tool.call` callbacks.
+   `packages/turn`'s mutating `tool.call` callbacks.
 3. **Bounded cross-runtime spawn depth:** Propagates `session_id`, depth,
    deadline, and `trace_id` into `swarm` spawn calls, decrementing
-   `SpawnLimits.max_depth` (`plugins/swarm/src/limits.rs:39`) across mixed
+   `SpawnLimits.max_depth` (`packages/swarm/src/limits.rs:39`) across mixed
    `imp` <-> external runtime trees.
 4. **Stop-hook circuit breaker:** Honors native re-entry flags (Claude
    `stop_hook_active = true`) and caps automated stop continuations to
@@ -709,14 +716,14 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
 ## 5. Session Lifecycle, Supervision, Workspaces & `Inbox` Broker
 
 1. **Durable `agent_session` node & zero second transcript store:**
-   `plugins/agents` registers `agent_session` (`TypedNode` on
-   `GraphSchemaRegistry`, `plugins/store/src/orm.rs:1834,2291`) linked via
+   `packages/agents` registers `agent_session` (`TypedNode` on
+   `GraphSchemaRegistry`, `packages/store/src/orm.rs:1834,2291`) linked via
    canonical edges `assigned_to`, `working_on`, `derived_from`, and
-   `relates_to` (`plugins/services/src/contracts/arch.rs:294`). Live
-   `AgentEvent`s project into `TraceDb` (`plugins/tape/src/trace_db.rs:214`),
+   `relates_to` (`packages/services/src/contracts/arch.rs:294`). Live
+   `AgentEvent`s project into `TraceDb` (`packages/tape/src/trace_db.rs:214`),
    committed turn messages into `Store` `message` nodes (so multiple agent
    runtimes share threads seamlessly), and `DiffUpdated` snapshots into
-   `plugins/diff`. `native_session_id` and monotonic `last_seq` persist before
+   `packages/diff`. `native_session_id` and monotonic `last_seq` persist before
    the first streamed token.
 2. **Process supervision & lifetimes:** All child CLIs spawn inside
    `ChildProcessGroup` (`core/src/child.rs:121`; dedicated PGID +
@@ -750,7 +757,7 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
 3. **Interrupt & crash recovery:** `turn_interrupt` sends the soft protocol
    cancel first, waits `3s`, then escalates PGID `SIGINT` (`2s`) -> `SIGTERM`
    (`2s`) -> `SIGKILL`, leaving `agent_session` resumable in `interrupted`. On
-   unexpected EOF, `plugins/agents` atomically cancels every pending `Inbox`
+   unexpected EOF, `packages/agents` atomically cancels every pending `Inbox`
    interaction for that session (`reason = "agent_runtime_exited"`), flips
    state to `disconnected`, logs a literal-redacted stderr tail (`<= 32 KiB`)
    to `TraceDb`, and resumes via `native_session_id` on the next turn. Over
@@ -768,22 +775,23 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
    failures are never auto-retried; `auth_required` triggers a `[setup]`
    re-probe into `NeedsAuth` / `NeedsSecret` (`specs/plugin-setup.md` §4).
 4. **Unified `DoorClass` + `Inbox` interaction broker:** Adds `"agent_session"`
-   to `INBOX_SUBJECT_NODE_KINDS` (`plugins/services/src/inbox.rs:41`):
+   to `INBOX_SUBJECT_NODE_KINDS` (`packages/services/src/inbox.rs:41`):
    - *Tool approvals:* classify into `DoorClass::{Read, TwoWay, OneWay}`
-     (`plugins/turn/src/turn/model.rs:312`) under `[agents.<id>].tool_policy` /
+     (`packages/turn/src/turn/model.rs:312`) under `[agents.<id>].tool_policy` /
      `RoleToolPolicyConfig` and untrusted-input taint ceilings. Hard denies
      reply `Deny` immediately; permitted `Read`/`TwoWay` auto-approve with a
      `TraceDb` span; `OneWay`, `ask`, and mandatory-interactive MCP prompts
-     open `INBOX_KIND_TOOL_ACCESS_REQUEST` (`plugins/services/src/inbox.rs:26`),
+     open `INBOX_KIND_TOOL_ACCESS_REQUEST`
+     (`packages/services/src/inbox.rs:26`),
      respect `E_OFFLINE_ONE_WAY`, auto-dismiss on remote resolve/cancel, and
      **fail closed to `Deny`** on timeout, cancel, or disconnect.
    - *Structured questions:* open `INBOX_KIND_INPUT_REQUEST`
-     (`plugins/services/src/inbox.rs:24`); runtime drivers keep the interactive
+     (`packages/services/src/inbox.rs:24`); runtime drivers keep the interactive
      callback attached even in `acceptEdits` / `auto` modes so questions never
      degrade into empty auto-approvals.
    - *MCP elicitations:* validate form responses with
      `core::rpc::validate_json_schema`
-     (`plugins/services/src/input_bridge.rs:175`); present URL elicitations as
+     (`packages/services/src/input_bridge.rs:175`); present URL elicitations as
      explicit user-click cards (never auto-launched).
 
 ## 6. Unified `effective_bucket_key` Usage & Quota Pipeline
@@ -792,25 +800,25 @@ Usage attaches to atomic model calls or turns
 (`impromptu_models::wire::UsageEvent`) and quota attaches to account/billing
 buckets (`effective_bucket_key` ->
 `impromptu_models::wire::{QuotaProfile, QuotaSnapshot, QuotaConstraint}`) —
-never to `plugins/turn`. Native `imp`, peer agent runtimes, model providers,
+never to `packages/turn`. Native `imp`, peer agent runtimes, model providers,
 and opt-in passive transcript scanners feed the identical pipeline:
 `telemetry.ingest_usage` / `telemetry.ingest_quota`
-(`plugins/telemetry/src/contract.rs:70,71`), `catalog.delta` ->
-`apply_catalog_delta` (`plugins/models/src/catalog.rs:654`), reset-epoch burn
-(`plugins/telemetry/src/quota_burn.rs:17`), `models.quota_pill`
-(`plugins/models/plugin.toml:277`), `?view=quota`, `QuotaGuard`
-(`plugins/models/src/policy.rs:1387`), and `plugins/swarm` `SpareQuota`
-(`plugins/swarm/src/spare_quota.rs:1`).
+(`packages/telemetry/src/contract.rs:70,71`), `catalog.delta` ->
+`apply_catalog_delta` (`packages/models/src/catalog.rs:654`), reset-epoch burn
+(`packages/telemetry/src/quota_burn.rs:17`), `models.quota_pill`
+(`packages/models/plugin.toml:277`), `?view=quota`, `QuotaGuard`
+(`packages/models/src/policy.rs:1387`), and `packages/swarm` `SpareQuota`
+(`packages/swarm/src/spare_quota.rs:1`).
 
 ### 6.1 Shared vs Separate Bucket Keys
 
-`ObservationProvenance` (`plugins/telemetry/src/events.rs:67`) tags the peer
+`ObservationProvenance` (`packages/telemetry/src/events.rs:67`) tags the peer
 runtime ID in `harness` (`:76`, accepting `#[serde(alias = "runtime")]`:
 `"imp"`, `"claude"`, `"codex"`, `"acp:agy"`, `"acp:gemini"`, `"acp:opencode"`,
 `"muse"`, or overlay runtime ID) alongside `agent_id`, `role`, `session_id`,
 and `task_id`; `ModelTargetRef` (`:121`) and
 `CatalogModelEntry.effective_bucket_keys`
-(`plugins/models/src/catalog_rpc.rs:24`) bind every call to one or more
+(`packages/models/src/catalog_rpc.rs:24`) bind every call to one or more
 canonical buckets:
 
 <!-- disableFinding(LINE_OVER_80) -->
@@ -830,19 +838,19 @@ canonical buckets:
 
 1. **Single-ingest guard:** Non-`TraceDb` observers seeing projected
    `turn.done` events with `origin = "agent:<runtime>"` skip trace-derived
-   token ingestion; `plugins/telemetry` records only explicit `UsageEvent`
+   token ingestion; `packages/telemetry` records only explicit `UsageEvent`
    emissions.
 2. **Deterministic cross-source precedence:** `SourceKind`
-   (`plugins/telemetry/src/events.rs:32`) deduplicates on `dedup_key`
+   (`packages/telemetry/src/events.rs:32`) deduplicates on `dedup_key`
    (`claude:req:<request_id>`, `codex:turn:<thread_id>:<turn_id>`,
    `acp:turn:<session_id>:<turn_id>`) in strict priority order:
    `LiveTurn (3) > HarnessTranscript (2) > ProviderSyncApi (1) > LegacyBackfill
    (0)`. Opt-in incremental `agent_runtime/scan_usage` over
-   `UsageSourceCursor` (`plugins/telemetry/src/usage_cursors.rs:23`) captures
+   `UsageSourceCursor` (`packages/telemetry/src/usage_cursors.rs:23`) captures
    standalone terminal CLI turns (`requests_429_tracked = 0`) without
    double-counting Impromptu-managed sessions.
 3. **Disjoint `TokenUsage` & honest `CapabilityValue`:** Runtimes populate
-   disjoint `TokenUsage` leaves (`plugins/telemetry/src/events.rs:157`:
+   disjoint `TokenUsage` leaves (`packages/telemetry/src/events.rs:157`:
    `input_uncached`, `cache_read`, `cache_write_5m`, `cache_write_1h`,
    `cache_write_other`, `input_tool_use`, `output_visible`, `output_thought`),
    evaluate long-context pricing cliffs (`>200k` Claude/Gemini, `>272k` Codex)
@@ -857,7 +865,7 @@ canonical buckets:
 
 CLI subscription logins and metered API keys coexist independently across OSS
 runtimes (`claude`, `codex`, `acp`) via a single shared selector in
-`plugins/agents/src/usage_bridge.rs` (`ApiKeySource`, `RuntimeCredentialMode`,
+`packages/agents/src/usage_bridge.rs` (`ApiKeySource`, `RuntimeCredentialMode`,
 `EffectiveCredentialMode`, `select_effective_credential`). `ScopedSecretEnv`
 slots prefixed with `env:` (and standalone process env) classify as
 `environment`; explicit `SecretStore` slots (`plugin:*`, `global/*`) classify as
@@ -888,7 +896,7 @@ distinct `effective_bucket_key`s:
   `<= 3s` with scrubbed env, `DISPLAY`/`WAYLAND_DISPLAY`/`BROWSER` unset,
   `NO_BROWSER=1`, explicit `HOME`/`XDG_*`, and zero raw token reads/retention
   (returning per-preset `cli_authenticated`, `present_secret_keys`,
-  `api_key_source`, `login_cmd`, and `mode`). `plugins/gemini` is API-only (no
+  `api_key_source`, `login_cmd`, and `mode`). `packages/gemini` is API-only (no
   CLI login track); global API keys declare symmetric `shared_with`
   (`claude` <-> `acp`, `codex` <-> `acp`, `gemini` <-> `acp`, plus `models`)
   gated on explicit `OneWay` grants (`specs/plugin-setup.md` §3).
@@ -900,11 +908,11 @@ distinct `effective_bucket_key`s:
 
 | Plugin | Layer & Default Preset(s) | Primary Wire Protocol | Session, Interaction & Quota Highlights |
 |---|---|---|---|
-| **`plugins/agents/`** | L1 substrate coordinator (no vendor binary) | Consumes `[contracts] agent_runtime = 1` over `core::rpc` v1; exports `impromptu_agents::wire` + JSON Schema | Owns `agent_session` Store schema, `TraceDb`/`Store`/`diff` projection, unified `DoorClass` + `Inbox` broker, loopback `impromptu` MCP + hook bridge, default preset registry, fail-closed `runtime_config` validation, optional `[[models]]` facade, durable `cron`/quota-reset wake, and shared `agents.*` Workbench views |
-| **`plugins/claude/`** | Peer plugin -> `claude` | Direct Rust bidirectional NDJSON: `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --include-hook-events --forward-subagent-text --permission-prompt-tool stdio` | `--session-id`, `--resume`, `--fork-session`, `claude attach`; `control_request` (`can_use_tool`, `AskUserQuestion` via `updatedInput.answers`, `elicitation`, `interrupt`, `get_usage`); `rate_limit_event`; 35 lifecycle hooks; `~/.claude/projects/**/*.jsonl` (incl. `subagents/*.jsonl`) cursor scan |
-| **`plugins/codex/`** | Peer plugin -> `codex` | Direct Rust JSON-RPC 2.0 stdio: pooled `codex app-server` (fallback `codex exec --json`) | `thread/{start,resume,fork,revert,archive,list,compact/start}`, native in-flight `turn/steer`, `turn/interrupt`; `item/*/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request`; `model/list`, `thread/tokenUsage/updated`, `account/rateLimits/{read,updated}`, `account/usage/read`; `authOverlay` multi-account; `~/.codex/{sessions,archived_sessions}/**/*.jsonl` scan |
-| **`plugins/acp/`** | Peer plugin -> `agy` (`agy` ACP CLI), `gemini` (Gemini CLI), `opencode` (OpenCode CLI), + user profiles | Direct Rust ACP v1 JSON-RPC 2.0 stdio (`agy` ACP stdio, `gemini --acp` per `https://github.com/google-gemini/gemini-cli`, `opencode acp` per `https://opencode.ai/docs/cli/acp/`, custom ACP commands per `https://agentclientprotocol.com/`, and opt-in SHA-256-pinned ACP Registry) | Stable `session/{new,load,resume,list,delete,close,options,set_mode,set_config_option,set_title}`, `session/cancel`, `session/request_permission`, `elicitation/create`, `usage_update { used, size, cost }`; unstable `session/{fork,archive}`, `subagent_update`, `compaction_update`, `quota/{status,status_update}` when advertised; `[setup] require_any_binary = true` across preset CLIs |
-| **`muse`** (`plugins/acp/` preset or `plugins/muse/`) | Peer plugin -> `muse` | Meta Muse Code local CLI (`https://dev.meta.ai/products/muse-code`): built-in `plugins/acp/` preset when ACP-capable, otherwise standalone Rust `plugins/muse/` driver speaking its native CLI stdio protocol (zero Node.js dependency) | Same `[contracts] agent_runtime = 1` + `[setup]` + unified `impromptu_models::wire` usage/quota mapping. Distinct from [`specs/meta-muse.md`](meta-muse.md), which specifies an outbound personal cloud connector to a self-hosted swarm rather than a local coding CLI runtime |
+| **`packages/agents/`** | L1 substrate coordinator (no vendor binary) | Consumes `[contracts] agent_runtime = 1` over `core::rpc` v1; exports `impromptu_agents::wire` + JSON Schema | Owns `agent_session` Store schema, `TraceDb`/`Store`/`diff` projection, unified `DoorClass` + `Inbox` broker, loopback `impromptu` MCP + hook bridge, default preset registry, fail-closed `runtime_config` validation, optional `[[models]]` facade, durable `cron`/quota-reset wake, and shared `agents.*` Workbench views |
+| **`packages/claude/`** | Peer plugin -> `claude` | Direct Rust bidirectional NDJSON: `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --include-hook-events --forward-subagent-text --permission-prompt-tool stdio` | `--session-id`, `--resume`, `--fork-session`, `claude attach`; `control_request` (`can_use_tool`, `AskUserQuestion` via `updatedInput.answers`, `elicitation`, `interrupt`, `get_usage`); `rate_limit_event`; 35 lifecycle hooks; `~/.claude/projects/**/*.jsonl` (incl. `subagents/*.jsonl`) cursor scan |
+| **`packages/codex/`** | Peer plugin -> `codex` | Direct Rust JSON-RPC 2.0 stdio: pooled `codex app-server` (fallback `codex exec --json`) | `thread/{start,resume,fork,revert,archive,list,compact/start}`, native in-flight `turn/steer`, `turn/interrupt`; `item/*/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request`; `model/list`, `thread/tokenUsage/updated`, `account/rateLimits/{read,updated}`, `account/usage/read`; `authOverlay` multi-account; `~/.codex/{sessions,archived_sessions}/**/*.jsonl` scan |
+| **`packages/acp/`** | Peer plugin -> `agy` (`agy` ACP CLI), `gemini` (Gemini CLI), `opencode` (OpenCode CLI), + user profiles | Direct Rust ACP v1 JSON-RPC 2.0 stdio (`agy` ACP stdio, `gemini --acp` per `https://github.com/google-gemini/gemini-cli`, `opencode acp` per `https://opencode.ai/docs/cli/acp/`, custom ACP commands per `https://agentclientprotocol.com/`, and opt-in SHA-256-pinned ACP Registry) | Stable `session/{new,load,resume,list,delete,close,options,set_mode,set_config_option,set_title}`, `session/cancel`, `session/request_permission`, `elicitation/create`, `usage_update { used, size, cost }`; unstable `session/{fork,archive}`, `subagent_update`, `compaction_update`, `quota/{status,status_update}` when advertised; `[setup] require_any_binary = true` across preset CLIs |
+| **`muse`** (`packages/acp/` preset or `packages/muse/`) | Peer plugin -> `muse` | Meta Muse Code local CLI (`https://dev.meta.ai/products/muse-code`): built-in `packages/acp/` preset when ACP-capable, otherwise standalone Rust `packages/muse/` driver speaking its native CLI stdio protocol (zero Node.js dependency) | Same `[contracts] agent_runtime = 1` + `[setup]` + unified `impromptu_models::wire` usage/quota mapping. Distinct from [`specs/meta-muse.md`](meta-muse.md), which specifies an outbound personal cloud connector to a self-hosted swarm rather than a local coding CLI runtime |
 | **Downstream overlay & 3P OOP runtimes** | Peer plugins in external/overlay `[plugins].roots` -> runtime-declared presets | `[contracts] agent_runtime = 1` over `core::rpc` v1 (ACP v1 stdio or native CLI wire, in Rust via `impromptu_agents::wire` or any language via §2.4 JSON Schema) | Auto-join the **Agent Runtimes** Settings group, `Inbox` broker, loopback `impromptu` MCP/hook bridge, and shared `effective_bucket_key` quota governance (including shared enterprise capacity pools) with zero OSS-to-overlay imports and zero duplicate interaction brokers |
 
 <!-- mdformat on -->

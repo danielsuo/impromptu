@@ -7,9 +7,9 @@ containment and dependency policies, single-commit batched container rollups,
 configurable badge evaluation, and hybrid bottom-up clustering
 (`specs/tasks.md`).
 
--   **Zero cross-plugin coupling:** depends only on `impromptu_core` and
-    `impromptu_store` (no dependency on `turn`, `swarm`, `flywheel`, `pulse`,
-    `workbench`, or `ui`).
+-   **Zero cross-plugin coupling:** depends only on `impromptu_core`
+    (`impromptu_store` is dev-only; no dependency on `turn`, `swarm`,
+    `flywheel`, `workbench`, or `ui`).
 -   **Groups:**
     -   `tasks` (`scope = "agent"`, `kind = "capability"`): `task_link`,
         `task_decide`, `task_organize`, `task_readiness` (plus `task_create`,

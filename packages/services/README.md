@@ -68,12 +68,15 @@ Shared Layer-3 runtime services crate used by both `imp` and `ui`, keeping
   `preflight_tool`, `preflight_tools`) sharing the live policy evaluation path.
 - **`wait_race`** (`src/wait_race.rs`): Zero-token `wait_race` engine and
   `wait_race_tool` / `wait_race_tool_with_spill` / `wait_store_tool` racing
-  shell commands (`core::process::run_command_pgid`) against `Store::subscribe`
+  shell commands (crate-local `local_io::child::run_command_pgid`) against
+  `Store::subscribe`
   + `watch_since` streams while cleanly killing & reaping losing child PGIDs
   and preserving UTF-8-safe head+tail output with optional `0o600` temp-file
   spillover.
 
 ## Boundaries
 
-- Depends only on `impromptu_core`, `impromptu_store`, and `impromptu_ui_manifest` (`impromptu_turn` is dev-only for live-turn integration tests).
+- Depends only on `impromptu_core` and `impromptu_ui_manifest`
+  (`impromptu_store`, `impromptu_postgres_store`, and `impromptu_turn` are
+  dev-only for integration tests).
 - Must never depend on `rusqlite`, `impromptu_models`, `impromptu_shell`, `impromptu_turn` (normal), `impromptu_ui`, or `impromptu`.

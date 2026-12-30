@@ -2,14 +2,14 @@
 title: Code Style, Architecture & Evaluation Reference
 status: landed
 summary: Rust/TS standards, architecture boundaries, and review rubric.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Impromptu Code Style, Architecture & Evaluation Reference
 
 Authoritative engineering philosophy, Rust and TypeScript coding standards,
 architectural boundary invariants, and evaluation rubric for Impromptu (`core/`,
-`imp/`, `plugins/*`, `ui/`, `eval/`, `verifiers/`, and downstream adapter
+`imp/`, `packages/*`, `ui/`, `eval/`, `verifiers/`, and downstream adapter
 crates). Both human/agent reviewers and automated Code Health watchers must
 evaluate against this single specification so architectural reviews and
 structural health checks remain consistent and converge to a fixed point.
@@ -17,7 +17,7 @@ structural health checks remain consistent and converge to a fixed point.
 Pair with `ARCHITECTURE.md`,
 [`concentric-trust-rings.md`](concentric-trust-rings.md),
 [`visual-style.md`](visual-style.md),
-`plugins/flywheel/skills/flywheel/SKILL.md`, and `skills/review/SKILL.md`.
+`packages/flywheel/skills/flywheel/SKILL.md`, and `skills/review/SKILL.md`.
 
 --------------------------------------------------------------------------------
 
@@ -62,7 +62,7 @@ axioms:
 
 ## 2. Architecture, Primitives & Trust-Ring Boundaries
 
-### 2.1 Kernel (`core/`) & Storage (`plugins/store/`) Primitives
+### 2.1 Kernel (`core/`) & Storage (`packages/store/`) Primitives
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -70,10 +70,10 @@ axioms:
 
 | Layer | Canonical Primitives | Hard Invariants |
 |---|---|---|
-| **Ring 0: `core/` (`impromptu_core`)** | Six flat primitives (`Context` + CoW `Extensions`, `Event` + `EventQueue`, `Func`, `Source`, `emit`, `Plugin`) + domain-free substrate (`child`, `config`, `contracts`, `plugin` + `RuntimeBridge`, `redact`, `rpc`, `stack`, `watch`) | `<= 32` `.rs` files, `<= 16,000` LOC (`core/src/lib.rs <= 650`), 0 workspace deps, allowlisted `core/Cargo.toml` deps. **Zero** LLM, `Model`, `Token`, `Prompt`, `Completion`, `DoorClass`, `DoorVerdict`, UI, or `Store` types. |
-| **Ring 1 Leaf: `plugins/turn/` (`impromptu_turn`)** | Turn/model/tool contracts (`Model`, `ModelSlot`, `DoorClass`, `TurnDirective`, `ToolAuthorizer`), `Turn` `RunDriver`, `TurnRuntimeBridge`, `ExecPlugins`, `model/complete` RPC | `impromptu_core` is the sole workspace dependency; zero `impromptu_store`, sibling plugin, or UI imports; NDJSON strictly on `stdout` (`fd 1`), diagnostics on `stderr`. |
-| **Ring 0 Assembly: `imp/`** | Thin `core + plugins/*` wiring + CLI (`base` plugins + `[[stack]]` layers) | `imp/src/bin/imp.rs <= 30` LOC; `imp/src/lib.rs <= 465` LOC; zero `impl Model\|Plugin\|Func\|Source` or inline `.on`/`.observe`/`.source`/`.tool` in `imp/src/{lib,wiring,bin/imp}.rs`; zero supervisor, process-signal `nix`, or direct `rusqlite`. |
-| **Ring 1 Leaf: `plugins/store/` (`impromptu_store`)** | Tag-native `Node` (zero `Node.kind`), typed `Edge` (`Handle::{Human, Agent, Role, Node}`), append-only `StoreEvent`, CAS `Precondition`/`CommitOp`, `state:<actor>:<key>` `StateFn` adapter, `store_table!` ORM | `default = []` (zero `rusqlite`/`clap`); `features = ["sqlite"]` opt-in; strictly domain-free (`FROZEN_STORE_SRC_FILES`); **never** add UI, telemetry, blob, or product schemas/helpers to `plugins/store/src/` — owning plugins own their schemas/files and use Store only for generic graph/table/event ops. |
+| **Ring 0: `core/` (`impromptu_core`)** | Six flat primitives (`Context` + CoW `Extensions`, `Event` + `EventQueue`, `Func`, `Source`, `emit`, `Plugin`) + domain-free substrate (`child`, `config`, `contracts`, `plugin` + `RuntimeBridge`, `redact`, `rpc`, `stack`, `watch`) + pure zero-I/O slot ABI contracts (`agent`, `pkg`, `protocol`, `state`, `tool`) | `<= 128` `.rs` files (no LOC caps), 0 workspace deps, allowlisted `core/Cargo.toml` deps. **Zero** SQL/storage-engine implementations, domain policy, UI, or vendor-specific code. |
+| **Ring 1 Leaf: `packages/turn/` (`impromptu_turn`)** | Turn state machine (`Turn` `RunDriver`, `TurnConfig`, `run_turn_loop`, `run_single_turn_prompt`, `TurnDirective`), `TurnRuntimeBridge`, `model/complete` RPC over `core::{agent,tool}` | `impromptu_core` is the sole workspace dependency; zero `impromptu_store`, sibling plugin, or UI imports; NDJSON strictly on `stdout` (`fd 1`), diagnostics on `stderr`. |
+| **Ring 0 Assembly: `imp/`** | Thin `core + packages/*` wiring, 10-command CLI, and `imp up` triad supervisor (`base` plugins + `[[stack]]` layers) | No LOC caps; zero `impl Model\|Plugin\|Func\|Source` or inline `.on`/`.observe`/`.source`/`.tool` in `imp/src/{lib,wiring,bin/imp}.rs`; zero direct `rusqlite`. |
+| **Ring 1 Leaf: `packages/store/` (`impromptu_store`)** | Typed, tag-native `Node` (non-empty registered kinds), typed `Edge` (`Handle::{Human, Agent, Role, Node}`), append-only `StoreEvent`, CAS `Precondition`/`CommitOp`, `state:<actor>:<key>` `StateFn` adapter, `store_table!` ORM | `default = []` (zero `rusqlite`/`clap`); `features = ["sqlite"]` opt-in; strictly domain-free (`FROZEN_STORE_SRC_FILES`); **never** add UI, telemetry, blob, or product schemas/helpers to `packages/store/src/` — owning plugins own their schemas/files and use Store only for generic graph/table/event ops. |
 
 <!-- mdformat on -->
 
@@ -88,12 +88,13 @@ axioms:
     (`impromptu_core` has 0 workspace deps; `impromptu_turn` depends only on
     `impromptu_core`; `impromptu_store` stays `default = []` zero-SQLite). The
     former `host/` crate is permanently deleted.
--   **Zero `ui -> imp` coupling**: `ui/` composes `impromptu_core`,
-    `impromptu_store`, `impromptu_services`, and `impromptu_turn` cleanly; never
-    pull `imp/` binary/supervisor logic into `ui/`.
+-   **Zero `ui -> imp` or `ui -> packages/*` coupling**: `ui/` depends strictly
+    on `impromptu_core` and `impromptu_ui_manifest` (plus optional
+    `impromptu_ui_assets`; `ui_plugin_dep_count = 0`); never pull `imp/`
+    binary/supervisor logic or normal `packages/*` crate deps into `ui/`.
 -   **Protected roots**: Never edit `core/` or `imp/` without explicit owner
     approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
--   **Generalize in OSS first**: Keep `core/`, `imp/`, `plugins/`, `ui/`,
+-   **Generalize in OSS first**: Keep `core/`, `imp/`, `packages/`, `ui/`,
     `eval/`, `skills/`, `specs/`, and `verifiers/` 100% free of internal
     hostnames, proprietary service names, monorepo/workstation paths, personal
     handles, and secrets (`verifiers/pre_push_audit.sh`).
@@ -136,7 +137,7 @@ axioms:
         per-step/chunk callbacks (use `ConfigWatch<T>`).
 4.  **Subtraction, Prior-Art Reuse & Budget Caps**:
     -   Search the workspace and `Cargo.toml` dependencies before authoring new
-        codecs, process/timeout runners (`core::child` / `plugins/swarm`),
+        codecs, process/timeout runners (`core::child` / `packages/swarm`),
         redactors, or path helpers (`laziness-protocol`). Reject hand-rolled
         `> 100`-LOC HTTP/1.1 or `TcpStream` transport stacks when `reqwest`,
         `axum`, or `core::rpc` already exists.
@@ -148,15 +149,15 @@ axioms:
             `unimplemented!()`.
         -   Zero internal helpers marked `pub` without cross-crate callers.
         -   Scope files and functions cleanly by domain/responsibility to enable
-            parallel work and avoid duplication, without arbitrary
-            file/function/diff LOC caps (protected architectural root caps in
-            §2.1 still apply).
+            parallel work and avoid duplication, with zero arbitrary LOC caps
+            or LOC ratchets (structural, DAG, purity, security, and perf gates
+            remain enforced).
 5.  **Feature- & Group-Disable Cleanliness**:
     -   Users may disable any optional OOP bundle or Agent/Store plugin group
         (`[plugins.<name_or_group>].enabled = false`), or UI surface
         (`[ui].enabled = false`).
     -   Never assume optional plugins are compiled in or active; disabled
-        plugins/widgets must hide cleanly or render an `<imp-state-card>` with
+        packages/widgets must hide cleanly or render an `<imp-state-card>` with
         zero dead controls, `404`/`500` responses, or broken `.tmux` panes.
 6.  **Tooling Preference**:
     -   Build repository automation, verifiers, and CLI tools in **Rust** unless
@@ -169,19 +170,19 @@ axioms:
 
 1.  **Strict TypeScript Only**:
     -   Author all frontend code in strict ES2022 `.ts` under `ui/` or
-        `plugins/*/assets/` (`tsconfig.json`, `0` `: any` escapes, `0`
-        hand-authored `.js`/`.mjs`/`.cjs`/`.jsx` outside `dist/`).
+        `packages/*/ui/` (`tsconfig.json`, `0` `: any` escapes, `0`
+        hand-authored `.js`/`.mjs`/`.cjs`/`.jsx` outside `dist/`, except the
+        Node CLI build wrapper `ui/tools/build_ui.mjs`).
     -   Compile and verify lockstep via `./ui/scripts/build_frontend.sh` and
         `./ui/scripts/build_frontend.sh --check` in the same change.
-2.  **5-Module `@imp/*` Layering DAG**:
-    -   `Layer 0 (ui/tmux/)` -> `Layer 1 (ui/assets/tokens.css)` ->
-        `Layer 2 (ui/components/)` -> `Layer 3 (ui/core/ & ui/sdk/)` ->
-        `Layer 4 (ui/widgets/<name>/ & plugins/*/assets/)` ->
-        `Layer 5 (ui/layouts/, ui/skills/, ui/src/)`.
-    -   Zero cross-widget imports between `ui/widgets/<a/>` and
-        `ui/widgets/<b/>`; zero `window.__IMP_*` reads inside `ui/components/`
-        or `ui/widgets/*`; compose strictly via
-        `@imp/{components,motion,store,doors}` (`ui/sdk/widget_sdk.d.ts`).
+2.  **3-Layer `@imp/*` Frontend DAG**:
+    -   `ui/theme/` (`@imp/theme`) -> `ui/core/` (`@imp/core`) ->
+        `ui/components/` (`@imp/components`) -> `packages/*/ui/` (served by
+        the stateless Rust host in `ui/src/static_host.rs`).
+    -   Zero cross-package UI imports between `packages/<a>/ui/` and
+        `packages/<b>/ui/`; zero `window.__IMP_*` reads inside `ui/components/`
+        or `packages/*/ui/`; compose strictly via
+        `@imp/{theme,core,components}`.
 3.  **Zero-Flicker DOM Reconciliation & Safety Doors**:
     -   Set `preserveDom: true` on widgets holding inputs, filters, `<select>`s,
         scroll position, or expanded trees. Patch keyed DOM
@@ -190,7 +191,7 @@ axioms:
     -   Classify every mutating user action via `@imp/doors` (`TwoWay` undoable
         vs. `OneWay` gated by `<imp-confirm-gate>`).
     -   Keep `ui/skills/` and
-        `plugins/flywheel/skills/flywheel/references/ui-feature-map.md` synced
+        `packages/flywheel/skills/flywheel/references/ui-feature-map.md` synced
         with disk (`verifiers/doctor.sh --strict` `#10f`, `#11i`).
 
 --------------------------------------------------------------------------------
@@ -236,7 +237,7 @@ axioms:
 
 Code reviewers (`skills/review/SKILL.md`) and automated two-tier Code Health
 watchers (frequent **per-component** sweeps over `core`, `imp`, individual
-`plugins/*`, `ui`, and downstream adapters; periodic **whole-system**
+`packages/*`, `ui`, and downstream adapters; periodic **whole-system**
 cross-crate sweeps) must evaluate against the same severity bars and fixed-point
 discipline below.
 
@@ -249,7 +250,7 @@ discipline below.
 | Severity | Code / Architecture Defect Class | Concrete Trigger Examples | Required Action |
 |---|---|---|---|
 | **`P0` (Blocker)** | Correctness, concurrency/data loss, trust-boundary hole, fake/mock prod data, failing verifier | Secrets in `argv`; Ring 2/3b privilege escalation; raw `Mock*`/synthetic payload in prod; hollow test masking a bug; failing `doctor.sh`/`clippy`/CDP/unit test; bypassed required review or missing proof receipt. | **Block (`CHANGES REQUESTED`)** immediately; file urgent alert in watchers. |
-| **`P1` (High)** | Architectural boundary breach, capability/policy entanglement, incomplete migration, silent config swallow, brittle test | `*Plugin`/`Guard`/`RulePack` types; logic baked into `imp/`; sibling plugin imports; domain schema in `plugins/store/`; `ui -> imp` coupling; silent `.unwrap_or_default()` on config; twin legacy + new code/tests left behind; implementation-pinned test; missing disabled-path test for new toggle. | **Block (`CHANGES REQUESTED`)**; require structural subtraction or boundary fix. |
+| **`P1` (High)** | Architectural boundary breach, capability/policy entanglement, incomplete migration, silent config swallow, brittle test | `*Plugin`/`Guard`/`RulePack` types; logic baked into `imp/`; sibling plugin imports; domain schema in `packages/store/`; `ui -> imp` coupling; silent `.unwrap_or_default()` on config; twin legacy + new code/tests left behind; implementation-pinned test; missing disabled-path test for new toggle. | **Block (`CHANGES REQUESTED`)**; require structural subtraction or boundary fix. |
 | **`P2` (Medium)** | Unnecessary complexity, duplicated helpers, primitive soup, tangled responsibilities | Hand-rolled helper duplicating workspace crate; duplicated logic across files; tangled/overlapping module responsibilities impeding parallel work; new `#[allow(dead_code)]`/`too_many_arguments`; raw magic strings for cross-crate events/keys; unnecessary `pub`; unexplained benchmark number. | **Non-blocking fold-note** on passing PRs unless compounding; **tracked health item** in watchers. |
 | **`P3` (Low)** | Localized simplification or doc/comment sharpness | Minor variable naming clarity; redundant prose once structurally enforced. | Fold if touched; **never** block approval or page watchers. |
 
@@ -261,14 +262,14 @@ discipline below.
 
 1.  **Per-Component Cadence (High Frequency)**:
     -   Audit individual component boundaries (`core/`, `imp/`, each
-        `plugins/<name>/`, `ui/`, and downstream packages) for protected root
+        `packages/<name>/`, `ui/`, and downstream packages) for protected root
         cap drift, tangled responsibilities impeding parallel work, new lint
         suppressions, intra-crate helper duplication, silent config fallbacks,
         `*Plugin` naming, and dead code.
 2.  **Whole-System Cadence (Periodic)**:
     -   Audit cross-crate coupling (`Cargo.toml` DAG, concentric trust rings in
         `specs/concentric-trust-rings.md`, zero non-`store` sibling plugin
-        edges, zero `plugins/store/` domain leakage), cross-crate duplicated
+        edges, zero `packages/store/` domain leakage), cross-crate duplicated
         codecs/transports/runners, raw cross-crate magic strings, and
         `verifiers/doctor.sh --strict` + `verifiers/pre_push_audit.sh` parity.
 3.  **Fixed-Point & Zero-Churn Discipline**:

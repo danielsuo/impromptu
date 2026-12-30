@@ -6,7 +6,7 @@ instances to Apple Push Notification service (APNs HTTP/2) and Firebase Cloud
 Messaging (FCM HTTP v1).
 
 It intentionally lives in its own Cargo workspace outside the root `Cargo.toml`
-so `core/`, `imp/`, `plugins/`, and `ui/` never depend on it, and it never
+so `core/`, `imp/`, `packages/`, and `ui/` never depend on it, and it never
 depends on them. See `specs/mobile-native.md` for the full architecture and
 client-side RFC 9180 HPKE encryption contract.
 

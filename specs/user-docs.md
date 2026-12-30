@@ -2,7 +2,7 @@
 title: User-Facing Documentation
 status: draft
 summary: Audiences, progressive surfaces, and structure for user-facing docs.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # User-Facing Documentation
@@ -43,7 +43,7 @@ Pair with [`agent-docs.md`](agent-docs.md) for agent-consumed documentation and
 3.  **Customizer & plugin/stack author:** Layers a `user` `[[stack]]` directory,
     writes `SKILL.md` guides, themes, `.layout.json` layouts, panes/widgets,
     sandboxed `<imp-frame>` (`/api/frame`) modules, or `plugin.toml` plugins
-    using `imp plugin` and `imp inspect`, and shares changes upstream (see
+    using `imp pkg` and `imp inspect`, and shares changes upstream (see
     [`flywheel-publish.md`](flywheel-publish.md)).
 4.  **Downstream integrator / host author:** Layers an `org` `[[stack]]`
     overlay, configures custom `[flywheel.*]` hooks or `WorkspaceBackend`
@@ -82,9 +82,9 @@ the content cleanly:
 | Tier | Surface | Role & content | Source of truth |
 |---|---|---|---|
 | 1 | `README.md` | Front door: mental model, quickstart, core use cases, workspace map, and pointers (kept crisp, not a manual) | Repo root |
-| 2 | CLI `--help`, `imp inspect`, `imp plugin` | Task-time flag/subcommand usage, live config provenance, schema dumps, and side-effect-free dry runs | `clap` defs in `imp/src/cli/` and runtime schemas |
-| 3 | In-app / Workbench help (`ui/`, `plugins/workbench/ui/`) | Empty states, omnibox/command hints, `Settings -> Plugins & Skills` descriptions, inline config help, and onboarding cues | `plugin.toml`, `schemars::JsonSchema`, UI copy |
-| 4 | Per-directory `README.md`s | Concise crate/module guides (`core/`, `plugins/`, `imp/`, `ui/`, `eval/`, `verifiers/`, `skills/`) for authors and contributors | Co-located with each directory |
+| 2 | CLI `--help`, `imp inspect`, `imp pkg` | Task-time flag/subcommand usage, live config provenance, schema dumps, and side-effect-free dry runs | `clap` defs in `imp/src/cli/` and runtime schemas |
+| 3 | In-app / Workbench help (`ui/`, `packages/workbench/ui/`) | Empty states, omnibox/command hints, `Settings -> Plugins & Skills` descriptions, inline config help, and onboarding cues | `plugin.toml`, `schemars::JsonSchema`, UI copy |
+| 4 | Per-directory `README.md`s | Concise crate/module guides (`core/`, `packages/`, `imp/`, `ui/`, `eval/`, `verifiers/`, `skills/`) for authors and contributors | Co-located with each directory |
 | 5 | Dedicated user-docs surface / site *(deferred)* | Multi-page onboarding, tutorials, how-to guides, troubleshooting, and searchable generated reference | Added only after hitting the graduation trigger below |
 
 <!-- mdformat on -->

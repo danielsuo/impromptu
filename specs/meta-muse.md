@@ -2,10 +2,18 @@
 title: Personal Meta Muse Swarm Access (OSS)
 status: draft
 summary: Securely connect a personal Meta Muse to a self-hosted OSS swarm.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Personal Meta Muse Swarm Access (OSS)
+
+> **Architecture note (2026-12-30):** Following the Option B cutover
+> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
+> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> `imp/src/store_server.rs`); all LOC caps/ratchets (including
+> `ui_domain_api_loc`) are removed. Citations below to
+> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 Architecture, wire-contract, and security specification for letting a user's
 personal Meta Muse (`muse.ai`) securely access, steer, delegate to, observe, and
@@ -13,7 +21,7 @@ selectively share context with a self-hosted open-source Impromptu (`imp`)
 swarm. Every server-side surface stays **vendor-neutral** (scoped REST/SSE,
 Streamable-HTTP MCP, and an optional Poppy 1.0 bridge) with **zero edits or
 vendor coupling in `core/` or `imp/`** and **zero Meta-specific policy in
-`plugins/store/`, `plugins/swarm/`, or `ui/`**.
+`packages/store/`, `packages/swarm/`, or `ui/`**.
 
 Status: **Draft** — design specification only; all new endpoints, config keys,
 plugins, and companion bundle files below are **proposed** (no runtime code
@@ -37,7 +45,8 @@ Pair with `ARCHITECTURE.md`, `specs/mobile-native.md`, `specs/tasks.md`,
 2.  **Vendor-neutral server, isolated Muse bundle:** `imp` exposes only generic
     personal-agent surfaces: scoped REST/SSE (`/api/v1/connector/*`), a
     Streamable-HTTP MCP server (`/mcp`, MCP `2025-06-18`+), and an optional
-    Poppy 1.0 plugin (`plugins/poppy/` serving `/.well-known/poppy.json`, OAuth,
+    Poppy 1.0 plugin (`packages/poppy/` serving `/.well-known/poppy.json`,
+    OAuth,
     Conversations, and Operations v3) so any compatible personal agent can
     connect (§4). Meta Muse-specific instructions, sharing-policy templates, and
     setup helpers live solely in a companion `connectors/meta-muse/` bundle
@@ -58,7 +67,7 @@ Pair with `ARCHITECTURE.md`, `specs/mobile-native.md`, `specs/tasks.md`,
     questions flow through a bounded, TTL-expiring `context_request` inbox that
     Muse answers selectively under user sharing rules (§5.1–§5.3). Optional
     curated `MEMORY.md` / topic-file sync writes allowlisted, secret-scrubbed
-    Markdown snapshots into versioned `plugins/knowledge` items fenced as
+    Markdown snapshots into versioned `packages/knowledge` items fenced as
     reference-only data — never full memory dumps or raw credentials (§5.4).
 5.  **Clean separation from stateless inference & phased rollout:** Personal
     Muse swarm access is distinct from the stateless Meta Model API
@@ -66,8 +75,8 @@ Pair with `ARCHITECTURE.md`, `specs/mobile-native.md`, `specs/tasks.md`,
     (`muse`), and Muse Network (§6). Rollout proceeds in four milestones: **M0**
     proxy-narrowed REST + `SKILL.md` smoke test, **M1** scoped connector auth +
     REST + Streamable-HTTP MCP (minimum bar for a daily-driver swarm), **M2**
-    `context_request` inbox + curated `plugins/knowledge` sync, and **M3**
-    optional `plugins/poppy/` manifest + OAuth (§7).
+    `context_request` inbox + curated `packages/knowledge` sync, and **M3**
+    optional `packages/poppy/` manifest + OAuth (§7).
 
 --------------------------------------------------------------------------------
 
@@ -102,11 +111,15 @@ before shipping M0/M3.
 
 ### 1.2 Impromptu Repository Baseline Audit
 
-Verified directly against the repository on `2026-12-22`. Notably,
-`specs/mobile-native.md` **M1.1** (discovery handshake, `auth_dir`,
-`instance_id`, `base_path`, `public_url`, `trusted_proxies`) and multi-store SSE
-cursor-vector `id:` formatting **have landed**, while **M1.2** (`devices.db` and
-per-device tokens) and **M1.3** (`imp pair`) **have not landed yet**.
+Verified directly against the repository on `2026-12-22` *(historical baseline;
+since then **M1.2** `devices.db` / per-device tokens and **M1.3** `imp pair` —
+with terminal QR by default, Settings Pairing Mode QR, and
+`[ui].device_auth = true` on loopback — have landed, and Meta Muse Code CLI is
+also available as a built-in `muse` preset in `packages/acp/`)*. At the time of
+the 2026-12-22 audit, `specs/mobile-native.md` **M1.1** (discovery handshake,
+`auth_dir`, `instance_id`, `base_path`, `public_url`, `trusted_proxies`) and
+multi-store SSE cursor-vector `id:` formatting had landed, while **M1.2** and
+**M1.3** had not yet landed.
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -117,13 +130,13 @@ per-device tokens) and **M1.3** (`imp pair`) **have not landed yet**.
 | **Discovery & HTTP server (`ui/src/server.rs`, `ui/src/lib.rs`, `ui/src/settings.rs`)** | `handle_hello` serves unauthenticated `Cache-Control: no-store` `GET /.well-known/impromptu` (also mounted at root when `base_path` is set) and `GET /api/hello` (`HelloResponse`, `DISCOVERY_PROTOCOL_VERSION = 1`, `DISCOVERY_MIN_PROTOCOL_VERSION = 1`, `DISCOVERY_CAPABILITIES = ["ops.dedupe_v1", "frame.cap_v1", "blobs.v1", "feedback.v1"]`, zero plugin-inventory leak). `ServerConfig` includes `auth_dir`, `instance_name`, `base_path`, `public_url`, `trusted_proxies: Vec<IpCidr>`, `allow_unauthenticated`. `DefaultBodyLimit` is `1 MiB` (12 MiB `/api/feedback`; `MAX_AUDIO_BYTES + 1024` `/api/transcribe`). `validate_bind_and_auth` gates `--allow-remote` / non-loopback on `auth_token` or `allow_unauthenticated`. | No `device_auth` / connector-token mode in `validate_bind_and_auth` or `auth_modes` (only `bearer_token`, `cookie`). No `/api/v1/connector/*`, `/mcp`, or `/.well-known/poppy.json` routes. No per-connector rate limiter. `imp/src/cli/mod.rs` `EngineCommand` has `Run`, `Emit`, `Serve`, `Repl`, `Store`, `Ui`, `Plugin`, `Inspect`, `Upgrade` (no `Pair`). |
 | **Auth, CSRF & caller binding (`ui/src/auth.rs`, `ui/src/api.rs`)** | `ensure_auth_dir_and_instance_id` + `validate_auth_dir_outside_stores` enforce a `0700` `[ui].auth_dir` (default `${XDG_CONFIG_HOME:-~/.config}/impromptu/auth`) strictly outside every mounted `store.db` parent tree, persisting `0600` `instance_id` (`inst_<32 lowercase hex>`). `trusted_proxy_middleware` gates forwarded headers by `trusted_proxies`. `auth_middleware` checks one static `auth_token` (`Bearer` or cookie, plus `GET /?token=` `303`). `csrf_origin_middleware` checks `Origin` only when present. `is_http_untrusted` checks `x-impromptu-provenance` / `x-impromptu-tainted`. | **No `devices.db` or scoped tokens yet.** `resolve_http_caller` defaults to `human_caller()` and trusts caller-supplied `x-impromptu-principal` (blocking only `"store"`), so a static-token holder can impersonate `human:owner` or any `agent:*`. `resolve_ui_trusted_context` (`ui/src/api.rs`) sets `initiating = owner` (default `human:owner`) whenever `!caller.is_human()`. |
 | **REST routes & hardcoded `human_caller()` (`ui/src/api*.rs`)** | `ui/src/api.rs` mounts `/api/{read,commit,reply,steer,event,feed,channels,artifacts,inbox,blobs,agents,threads,settings,config,plugins,store,restart,upgrade}` and `GET /api/ops/{client_op_id}` (`ui/src/api_ops.rs`). `POST /api/commit` accepts `client_op_id` (`validate_client_op_id`, `commit_with_meta`). `POST /api/reply` blocks `is_http_untrusted` (`403`) and accepts `send_dedupe` / `idempotency_key` / `Idempotency-Key` via `SendDedupeRecord` (`ui_send_dedupe`, `ui/src/api_presence.rs`). | **No** typed `/api/tasks`, `/api/goals`, or `/api/knowledge` routes. `handle_post_read` (`POST /api/read`) does not inspect caller headers or filter rows. `api_inbox.rs` (`handle_post_inbox_respond`), `api_artifacts.rs` (POST/PATCH/DELETE; also lacks `visibility:owner_only` filtering), `api_blobs.rs` (also emits `Cache-Control: public, max-age=31536000, immutable`), `api_threads.rs`, `api_feedback.rs`, and `api_inspect.rs` hardcode `human_caller()`. `POST /api/reply` records `send_dedupe` *after* `reply_in_store` (non-atomic), keys `scoped_dedupe_pk` by `"{store_id}:{key}"` (not caller), omits `channel` from `reply_payload_hash`, and ignores `client_op_id`. |
-| **SSE & `imp serve` `/events` (`ui/src/sse.rs`, `plugins/net/src/server.rs`)** | `GET /api/events` (`handle_get_events`) supports `?cursors=`, `?since=`/`?since_seq=`, and `Last-Event-ID` (`parse_sse_cursors_and_since`), `DEFAULT_SSE_RESYNC_MAX_GAP = 2_000`, `SSE_REPLAY_BATCH_CAP = 256`, `classify_resync_reason` (`store_changed`, `schema_changed`, `cursor_ahead`, `gap_exceeded`), and `format_sse_event_id` (scalar single-store, `<store_id>.<uid>.<seq>@<schema>` multi-store). Separately, `plugins/net/src/server.rs` serves `POST /{op}` (`METHOD_EVENT_EMIT`, `METHOD_AGENT_PING`) for `imp serve`. | `GET /api/events` emits unfiltered `store_event` and `ui_construct` frames across channels and `visibility:owner_only` nodes; it cannot be exposed directly to a scoped connector. `imp serve`'s `plugins/net` `/events` endpoint is raw kernel event ingress and must **not** be exposed to external personal agents. |
-| **Store & principals (`plugins/store/src/`)** | `Caller` (`from_external`, `human`, `agent`, `store`, `is_human`, `is_agent`, `is_store`), `validate_canonical_principal`, `canonical_agent_principal`, `StoreEvent` (includes `seq`, `kind`, `actor`, `target`, `payload`, `created_at`, `client_op_id`), `Handle` (`Human`, `Agent`, `Role`, `Node`), `StoreSyncMeta`, `ProtectedWrites`, `MAX_CLIENT_OP_ID_LEN = 128` (`[A-Za-z0-9._:-]`), `op_dedupe` (`OP_DEDUPE_TTL_MS` = 7 days, `OP_DEDUPE_MAX_ROWS` = 50,000, `OP_DEDUPE_MAX_OUTCOME_BYTES` = 64 KiB, `reserve_op`/`complete_op`/`op_status`). | `is_agent_principal` / `canonical_agent_principal` forbid `:` inside `<id>` (only `human:<id>`, `agent:<id>`, or `store` are valid — `connector:muse` and `agent:ext:muse` are rejected). `METHOD_STORE_READ`, `METHOD_STORE_TRY_READ_TABLE`, `METHOD_STORE_OPEN_SIBLING`, and `METHOD_STORE_FILE_ACTION` keep auth secrets strictly out of `store.db` and its parent directory tree. |
-| **Swarm & `cos` (`plugins/swarm/src/`, `agents/cos/AGENT.md`)** | `SWARM_DOMAIN_TOOL_NAMES` & `swarm_domain_tool_door` (`Read` vs. `TwoWay`), `ReplyReq`/`reply_in_store`, `query_conversation`, `SteerReq`/`steer_in_store`, `TaskStatus`, `ReviewVerdict`, `GoalStatus`, `GoalSync` (`goal_upsert`, `EDGE_KIND_STEP_OF`), `EDGE_KIND_{APPROVES,REQUESTS_CHANGES,DERIVED_FROM}`, `ChannelPolicy`, `ReviewGate`, `WakeRouter`, `TaskDispatcher`, and `agents/cos/AGENT.md` (Chief of Staff). | `WakeRouter` only auto-routes unmentioned posts to channel leads when `is_human_principal(&ev.actor)` is `true`; `agent:muse` posts need explicit `to` handles. `task_review` is `DoorClass::TwoWay` for internal reviewers, so external connectors must not receive unrestricted `approve` access (which could advance `ReviewGate` quorum toward `TaskDispatcher` submit). |
-| **Doors, RBAC & Inbox (`plugins/turn/src/`, `plugins/services/src/`)** | `DoorClass::{Read, TwoWay, OneWay}` (`turn/model.rs`), `ToolAuthorizer`, `DefaultTaintAuthorizer`, `Rbac`, `TrustedContext`, `TenancyMode`, `DEFAULT_MAX_BLOB_BYTES` (2 MiB), `INBOX_NODE_KIND = "inbox"`, `INBOX_KIND_{INPUT_REQUEST,TOOL_ACCESS_REQUEST,REVIEW_REQUEST,DIGEST}`, `AoDDecision`, `resolve_{review,tool_access}_inbox_node`, `acknowledge_digest_inbox_node`. `core/src/redact.rs` provides `redact_secrets`, `redact_json`, `redact_json_with_extra_keys`. | No `context_request` inbox kind for outbound `imp` -> external-agent questions, and no staged `connector_confirmation` inbox item binding a `DoorClass::OneWay` request to an immutable `terms_hash` for direct `human:owner` approval. |
-| **Knowledge (`plugins/knowledge/src/`)** | `Knowledge::with_caller`, `KnowledgeEngine`, `KnowledgeKind` (9 variants incl. `note`, `snapshot`, `doc`, `decision`), `KnowledgeId` (`[A-Za-z0-9_-]{1..64}`, `aux://`), `KnowledgeScope` (`[a-z0-9._:-]{1..64}`), `MAX_BODY_BYTES = 256 KiB`, `MAX_REVISIONS = 20`, `DEFAULT_READ_MAX_CHARS = 4000`, `MAX_READ_MAX_CHARS = 64_000`, `METHOD_KNOWLEDGE_{CREATE,UPDATE,READ,SEARCH,DELETE}`, `VISIBILITY_OWNER_ONLY_TAG` (`is_node_owner_only`, `is_owner_caller` is `false` for all `agent:*`), `memory.rs` (`OWNER_APPROVED_PROVENANCE_PREFIX = "provenance:owner-approved:"`, `KB_PAGE_TAGS`, `KB_FENCE_OPEN`/`KB_FENCE_CLOSE`, `KB_PROVENANCE_BANNER`). | `KnowledgeEngine` does not currently block non-owner callers from passing `provenance:owner-approved:*` tags (`OWNER_APPROVED_PROVENANCE_PREFIX` is checked only in `memory.rs` hydration). `visibility:owner_only` hides items from *all* `agent:*` callers including `agent:cos`, so synced context meant for `cos` must use a dedicated `KnowledgeScope` (or private `cos` Store). |
-| **MCP (`plugins/mcp/`)** | `impromptu_mcp` (`impromptu-mcp`) is a **client-only** plugin supporting `stdio` and `reqwest` Streamable-HTTP (`Mcp-Session-Id`), `McpConfig`, `McpManager`, `McpReconnectConfig`, `protocol.rs` (`MCP_PROTOCOL_VERSION = "2024-11-05"`, `McpToolInfo`, `McpToolAnnotations`), and `guard.rs` (`truncate_utf8`, `format_tool_result`, default 32 KiB cap). | No MCP **server** mode. `protocol.rs` targets `2024-11-05` rather than `2025-06-18`+ (required by Poppy 1.0 §7) or `2026-07-28`. `axum` is only in `[dev-dependencies]` of `plugins/mcp/Cargo.toml`. |
-| **Cron & Models (`plugins/cron/`, `plugins/models/`)** | `CronRuntime`, `ListenerKind` (incl. `Webhook`, `Websocket`), `DigestConfig`/`DigestBuffer` (`DEFAULT_MAX_DIGEST_ITEMS = 32`, `DEFAULT_MAX_DIGEST_BYTES = 8 KiB`), `RPC_SIGNAL_INGEST`. `plugins/models` ships `models` + `gemini` groups, `PluginModel`, `OopModelRouter`, `ModelRouter`, `VirtualModelResolver`, `QuotaGuard`, `Advisor`, `CatalogDelta`, `upsert_models_for_provider`, plus `[models].cmd`. | `plugins/cron` has no outbound webhook-wake adapter for external personal agents. `plugins/models` has no OpenAI-Responses (`POST /v1/responses`) or Meta Model API provider group yet (§6.2). |
+| **SSE & `imp serve` `/events` (`ui/src/sse.rs`, `packages/net/src/server.rs`)** | `GET /api/events` (`handle_get_events`) supports `?cursors=`, `?since=`/`?since_seq=`, and `Last-Event-ID` (`parse_sse_cursors_and_since`), `DEFAULT_SSE_RESYNC_MAX_GAP = 2_000`, `SSE_REPLAY_BATCH_CAP = 256`, `classify_resync_reason` (`store_changed`, `schema_changed`, `cursor_ahead`, `gap_exceeded`), and `format_sse_event_id` (scalar single-store, `<store_id>.<uid>.<seq>@<schema>` multi-store). Separately, `packages/net/src/server.rs` serves `POST /{op}` (`METHOD_EVENT_EMIT`, `METHOD_AGENT_PING`) for `imp serve`. | `GET /api/events` emits unfiltered `store_event` and `ui_construct` frames across channels and `visibility:owner_only` nodes; it cannot be exposed directly to a scoped connector. `imp serve`'s `packages/net` `/events` endpoint is raw kernel event ingress and must **not** be exposed to external personal agents. |
+| **Store & principals (`packages/store/src/`)** | `Caller` (`from_external`, `human`, `agent`, `store`, `is_human`, `is_agent`, `is_store`), `validate_canonical_principal`, `canonical_agent_principal`, `StoreEvent` (includes `seq`, `kind`, `actor`, `target`, `payload`, `created_at`, `client_op_id`), `Handle` (`Human`, `Agent`, `Role`, `Node`), `StoreSyncMeta`, `ProtectedWrites`, `MAX_CLIENT_OP_ID_LEN = 128` (`[A-Za-z0-9._:-]`), `op_dedupe` (`OP_DEDUPE_TTL_MS` = 7 days, `OP_DEDUPE_MAX_ROWS` = 50,000, `OP_DEDUPE_MAX_OUTCOME_BYTES` = 64 KiB, `reserve_op`/`complete_op`/`op_status`). | `is_agent_principal` / `canonical_agent_principal` forbid `:` inside `<id>` (only `human:<id>`, `agent:<id>`, or `store` are valid — `connector:muse` and `agent:ext:muse` are rejected). `METHOD_STORE_READ`, `METHOD_STORE_TRY_READ_TABLE`, `METHOD_STORE_OPEN_SIBLING`, and `METHOD_STORE_FILE_ACTION` keep auth secrets strictly out of `store.db` and its parent directory tree. |
+| **Swarm & `cos` (`packages/swarm/src/`, `agents/cos/AGENT.md`)** | `SWARM_DOMAIN_TOOL_NAMES` & `swarm_domain_tool_door` (`Read` vs. `TwoWay`), `ReplyReq`/`reply_in_store`, `query_conversation`, `SteerReq`/`steer_in_store`, `TaskStatus`, `ReviewVerdict`, `GoalStatus`, `GoalSync` (`goal_upsert`, `EDGE_KIND_STEP_OF`), `EDGE_KIND_{APPROVES,REQUESTS_CHANGES,DERIVED_FROM}`, `ChannelPolicy`, `ReviewGate`, `WakeRouter`, `TaskDispatcher`, and `agents/cos/AGENT.md` (Chief of Staff). | `WakeRouter` only auto-routes unmentioned posts to channel leads when `is_human_principal(&ev.actor)` is `true`; `agent:muse` posts need explicit `to` handles. `task_review` is `DoorClass::TwoWay` for internal reviewers, so external connectors must not receive unrestricted `approve` access (which could advance `ReviewGate` quorum toward `TaskDispatcher` submit). |
+| **Doors, RBAC & Inbox (`packages/turn/src/`, `packages/services/src/`)** | `DoorClass::{Read, TwoWay, OneWay}` (`turn/model.rs`), `ToolAuthorizer`, `DefaultTaintAuthorizer`, `Rbac`, `TrustedContext`, `TenancyMode`, `DEFAULT_MAX_BLOB_BYTES` (2 MiB), `INBOX_NODE_KIND = "inbox"`, `INBOX_KIND_{INPUT_REQUEST,TOOL_ACCESS_REQUEST,REVIEW_REQUEST,DIGEST}`, `AoDDecision`, `resolve_{review,tool_access}_inbox_node`, `acknowledge_digest_inbox_node`. `core/src/redact.rs` provides `redact_secrets`, `redact_json`, `redact_json_with_extra_keys`. | No `context_request` inbox kind for outbound `imp` -> external-agent questions, and no staged `connector_confirmation` inbox item binding a `DoorClass::OneWay` request to an immutable `terms_hash` for direct `human:owner` approval. |
+| **Knowledge (`packages/knowledge/src/`)** | `Knowledge::with_caller`, `KnowledgeEngine`, `KnowledgeKind` (9 variants incl. `note`, `snapshot`, `doc`, `decision`), `KnowledgeId` (`[A-Za-z0-9_-]{1..64}`, `aux://`), `KnowledgeScope` (`[a-z0-9._:-]{1..64}`), `MAX_BODY_BYTES = 256 KiB`, `MAX_REVISIONS = 20`, `DEFAULT_READ_MAX_CHARS = 4000`, `MAX_READ_MAX_CHARS = 64_000`, `METHOD_KNOWLEDGE_{CREATE,UPDATE,READ,SEARCH,DELETE}`, `VISIBILITY_OWNER_ONLY_TAG` (`is_node_owner_only`, `is_owner_caller` is `false` for all `agent:*`), `memory.rs` (`OWNER_APPROVED_PROVENANCE_PREFIX = "provenance:owner-approved:"`, `KB_PAGE_TAGS`, `KB_FENCE_OPEN`/`KB_FENCE_CLOSE`, `KB_PROVENANCE_BANNER`). | `KnowledgeEngine` does not currently block non-owner callers from passing `provenance:owner-approved:*` tags (`OWNER_APPROVED_PROVENANCE_PREFIX` is checked only in `memory.rs` hydration). `visibility:owner_only` hides items from *all* `agent:*` callers including `agent:cos`, so synced context meant for `cos` must use a dedicated `KnowledgeScope` (or private `cos` Store). |
+| **MCP (`packages/mcp/`)** | `impromptu_mcp` (`impromptu-mcp`) is a **client-only** plugin supporting `stdio` and `reqwest` Streamable-HTTP (`Mcp-Session-Id`), `McpConfig`, `McpManager`, `McpReconnectConfig`, `protocol.rs` (`MCP_PROTOCOL_VERSION = "2024-11-05"`, `McpToolInfo`, `McpToolAnnotations`), and `guard.rs` (`truncate_utf8`, `format_tool_result`, default 32 KiB cap). | No MCP **server** mode. `protocol.rs` targets `2024-11-05` rather than `2025-06-18`+ (required by Poppy 1.0 §7) or `2026-07-28`. `axum` is only in `[dev-dependencies]` of `packages/mcp/Cargo.toml`. |
+| **Cron & Models (`packages/cron/`, `packages/models/`)** | `CronRuntime`, `ListenerKind` (incl. `Webhook`, `Websocket`), `DigestConfig`/`DigestBuffer` (`DEFAULT_MAX_DIGEST_ITEMS = 32`, `DEFAULT_MAX_DIGEST_BYTES = 8 KiB`), `RPC_SIGNAL_INGEST`. `packages/models` ships `models` + `gemini` groups, `PluginModel`, `OopModelRouter`, `ModelRouter`, `VirtualModelResolver`, `QuotaGuard`, `Advisor`, `CatalogDelta`, `upsert_models_for_provider`, plus `[models].cmd`. | `packages/cron` has no outbound webhook-wake adapter for external personal agents. `packages/models` has no OpenAI-Responses (`POST /v1/responses`) or Meta Model API provider group yet (§6.2). |
 
 <!-- mdformat on -->
 
@@ -209,7 +222,7 @@ endpoint with strict auth:
     allowlist to **one** domain and **one** credential (plus optional proxy
     service-token headers).
 -   **No URL secrets or raw event ingress:** Never use `GET /?token=` for
-    connectors, and never expose `imp serve` (`plugins/net/src/server.rs`
+    connectors, and never expose `imp serve` (`packages/net/src/server.rs`
     `POST /{op}`) through the tunnel.
 -   **No secret-carrying redirects:** Connector clients must refuse to forward
     `Authorization`, `Poppy-Session`, or proxy service-token headers across any
@@ -230,21 +243,22 @@ endpoint with strict auth:
 | Layer | Contains | Meta-Specific Code? | Touches `core/` or `imp/`? |
 |---|---|---|---|
 | `core/`, `imp/` | Untouched kernel (`redact_secrets`, `plugin.toml` loader) and CLI assembly. | **No** | **No** (0 edits) |
-| `plugins/store/`, `plugins/swarm/` | Existing `Caller`, `op_dedupe`, `StoreEvent`, `ReplyReq`, `task_*`, `goal_upsert`, `WakeRouter`, `ChannelPolicy`, `ReviewGate`. | **No** | **No** (0 edits) |
-| `ui/src/`, `plugins/workbench/ui/` | Generic `kind = "connector"` scoped tokens in `devices.db` (extending `specs/mobile-native.md` M1.2), default-deny connector gate, `/api/v1/connector/*`, `/mcp` mount, Settings "Connectors" UI. | **No** | **No** |
-| `plugins/mcp/` | Generic Streamable-HTTP MCP server module (`2025-06-18`+ / `2026-07-28`) alongside existing MCP client. | **No** | **No** |
-| `plugins/services/`, `plugins/knowledge/` | Generic `context_request` & `connector_confirmation` inbox kinds; owner-only guard on `provenance:owner-approved:*` tags. | **No** | **No** |
-| `plugins/poppy/` *(M3, optional)* | Standalone `plugin.toml` / first-party OSS plugin implementing Poppy 1.0 discovery, OAuth/CIMD, Sessions, Conversations, and Operations v3. | **No** | **No** |
+| `packages/store/`, `packages/swarm/` | Existing `Caller`, `op_dedupe`, `StoreEvent`, `ReplyReq`, `task_*`, `goal_upsert`, `WakeRouter`, `ChannelPolicy`, `ReviewGate`. | **No** | **No** (0 edits) |
+| `ui/src/`, `packages/workbench/ui/` | Generic `kind = "connector"` scoped tokens in `devices.db` (extending `specs/mobile-native.md` M1.2), default-deny connector gate, `/api/v1/connector/*`, `/mcp` mount, Settings "Connectors" UI. | **No** | **No** |
+| `packages/mcp/` | Generic Streamable-HTTP MCP server module (`2025-06-18`+ / `2026-07-28`) alongside existing MCP client. | **No** | **No** |
+| `packages/services/`, `packages/knowledge/` | Generic `context_request` & `connector_confirmation` inbox kinds; owner-only guard on `provenance:owner-approved:*` tags. | **No** | **No** |
+| `packages/poppy/` *(M3, optional)* | Standalone `plugin.toml` / first-party OSS plugin implementing Poppy 1.0 discovery, OAuth/CIMD, Sessions, Conversations, and Operations v3. | **No** | **No** |
 | `connectors/meta-muse/` *(planned)* | Installable **Muse-side** bundle (kept outside `skills/` so `imp` agents do not auto-load a Muse-facing skill): `SKILL.md`, `sharing-policy.example.toml`, `scripts/imp_connector.py` (or small zero-dep Rust/POSIX CLI wrapper reading token from env/file, never `argv`), `caddy/Caddyfile.m0.example`, `README.md`. | **Yes** (packaging & docs only) | **No** |
 
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-Keeping `connectors/meta-muse/` outside `plugins/` and `skills/` also respects
-`verifiers/doctor.sh`'s `plugins/*` layout rules (when `plugins/poppy/` is added
-in M3, it registers in `plugins/README.md` or ships externally via
-`plugins/registry.toml` and `imp plugin registry`). Because `SKILL.md` follows
+Keeping `connectors/meta-muse/` outside `packages/` and `skills/` also respects
+`verifiers/doctor.sh`'s `packages/*` layout rules (when `packages/poppy/` is
+added
+in M3, it registers in `packages/README.md` or ships externally via
+`imp pkg install` and `[plugins].paths`). Because `SKILL.md` follows
 the open Agent Skills format, the same skill and `/mcp` endpoint can also be
 dropped into local Muse Code CLI (`<repo>/.agents/skills/impromptu/SKILL.md` +
 `mcp_servers`) or any other MCP/REST personal agent.
@@ -262,7 +276,7 @@ defined in `specs/mobile-native.md` §4.1–§4.2, stored inside the `0700`
 256-bit CSPRNG opaque tokens are persisted; raw tokens are displayed once on
 mint/exchange and never written to `store.db`, logs, or `StoreEvent` payloads.
 
--   **Canonical principal format:** `plugins/store/src/backend.rs`
+-   **Canonical principal format:** `packages/store/src/backend.rs`
     (`validate_canonical_principal`, `canonical_agent_principal`) allows only
     `human:<id>`, `agent:<id>`, and `store`, and **forbids `:` inside `<id>`**.
     Every connector therefore binds to `agent:<slug>` where `<slug>` matches
@@ -483,7 +497,7 @@ or resolve its own approval:
     Operations v3 §5 and §8.1 explicitly state that an approval carries no
     cryptographic user signature — it only proves the *Personal Agent* asserted
     that the user (or the agent on a prior instruction) approved that revision.
-    Therefore `plugins/poppy/` (§4.4) may use Operations v3 to add an extra
+    Therefore `packages/poppy/` (§4.4) may use Operations v3 to add an extra
     exact-terms check on **Tier 1** actions (e.g. creating a high-priority task
     or overwriting a synced topic), while **Tier 2** `DoorClass::OneWay` actions
     still require direct `human:owner` confirmation on `imp` by default.
@@ -517,7 +531,7 @@ and chats; the `imp` swarm reads untrusted repos, diffs, issues, and tool logs.
         through `impromptu_core::redact::{redact_secrets, redact_json}` (plus a
         generic connector-layer filter for `imp_conn_` and operator-configured
         extra token prefixes, leaving `core/` untouched) and UTF-8-safe
-        truncation (`truncate_utf8` in `plugins/mcp/src/guard.rs`).
+        truncation (`truncate_utf8` in `packages/mcp/src/guard.rs`).
     -   Responses wrap swarm-authored and repo-derived fields in a structured
         envelope carrying `"trust": "untrusted_data"` and omit raw shell logs,
         agent trajectories (`/api/agents/{id}/trajectory`), `config.toml`,
@@ -543,9 +557,9 @@ and chats; the `imp` swarm reads untrusted repos, diffs, issues, and tool logs.
 |---|---|---|---|
 | Request body (REST / MCP JSON) | `128 KiB` | `256 KiB` | Tighter than `ui/src/server.rs` `1 MiB` default. |
 | Single message / steer / task body | `16 KiB` | `64 KiB` | UTF-8 validated; control chars (except `\n`, `\t`) rejected. |
-| Synced knowledge topic body | `64 KiB` | `256 KiB` | Bounded by `plugins/knowledge` `MAX_BODY_BYTES`; max `50` topics per connector. |
-| Single MCP / REST response body | `32 KiB` | `128 KiB` | Matches `plugins/mcp` default `max_output_bytes = 32768`; paginate via cursor. |
-| Digest page (`since_seq`) | `32` items / `16 KiB` | `100` items / `64 KiB` | Aligned with `plugins/cron` `DEFAULT_MAX_DIGEST_ITEMS = 32`. |
+| Synced knowledge topic body | `64 KiB` | `256 KiB` | Bounded by `packages/knowledge` `MAX_BODY_BYTES`; max `50` topics per connector. |
+| Single MCP / REST response body | `32 KiB` | `128 KiB` | Matches `packages/mcp` default `max_output_bytes = 32768`; paginate via cursor. |
+| Digest page (`since_seq`) | `32` items / `16 KiB` | `100` items / `64 KiB` | Aligned with `packages/cron` `DEFAULT_MAX_DIGEST_ITEMS = 32`. |
 | Optional blob upload (`blobs:write`) | `1 MiB` | `2 MiB` | Bounded by `DEFAULT_MAX_BLOB_BYTES`; MIME allowlist (no HTML/SVG inline). |
 | Requests / writes per minute | `60` req / `15` writes | Operator-set | Token bucket (burst `20`); separate auth-failure per-IP backoff. |
 | Concurrent SSE / MCP streams | `2` | `4` | Idle keepalive `15s`; max stream duration `30 min` (client reconnects). |
@@ -653,7 +667,7 @@ All endpoints require `Authorization: Bearer <imp_conn_...>`, return
 `application/json; charset=utf-8` with `Cache-Control: no-store`, accept
 optional `?store_id=<alias>` (matching `extract_store_id_param` in
 `ui/src/multistore.rs`; defaults to `DEFAULT_STORE_ALIAS = "default"` in
-`plugins/store/src/adapter.rs`, verified against `grant.stores`), and wrap data
+`packages/store/src/adapter.rs`, verified against `grant.stores`), and wrap data
 payloads with `"trust": "untrusted_data"`.
 
 <!-- disableFinding(LINE_OVER_80) -->
@@ -756,7 +770,7 @@ every 5–15 min, plus on-demand when the user chats with Muse) is the primary
 path, with `/events` SSE for active interactive turns. For other personal agents
 (or a future Muse wake hook, §6.3), an optional operator-configured
 `wake_webhook_url` (HTTPS only, SSRF-checked against loopback/private/link-local
-IPs, HMAC-SHA256 signed, coalesced via `plugins/cron` `DigestConfig` window)
+IPs, HMAC-SHA256 signed, coalesced via `packages/cron` `DigestConfig` window)
 emits **only** `{ "instance_id", "connector_id", "head_seq", "reason": "wake" }`
 — zero message or task content — prompting the agent to dial in and pull
 `/digest`.
@@ -774,16 +788,16 @@ and redaction as §4.2 (one authorization path, zero drift).
     session, `Mcp-Session-Id` bound to `connector_id` and invalidated on
     revocation) and forward-compatible negotiation for **`2026-07-28`**
     (stateless per-request metadata without `initialize` / `Mcp-Session-Id`, as
-    noted in Poppy 1.0 §7). Reuse and extend `plugins/mcp/src/protocol.rs` and
-    `plugins/mcp/src/guard.rs` (`truncate_utf8`, `McpToolAnnotations`) in a new
-    `plugins/mcp/src/server.rs` (behind a `server` Cargo feature so the
+    noted in Poppy 1.0 §7). Reuse and extend `packages/mcp/src/protocol.rs` and
+    `packages/mcp/src/guard.rs` (`truncate_utf8`, `McpToolAnnotations`) in a new
+    `packages/mcp/src/server.rs` (behind a `server` Cargo feature so the
     client-only `impromptu-mcp` binary stays lean, mounted by
     `ui/src/api_mcp.rs`).
 -   **DNS-rebinding & auth:** Require `Authorization: Bearer` (never cookies);
     when an `Origin` header is present, reject any origin not matching
     `[ui].public_url` or an explicit allowlist (`403`). Return `401` with
     `WWW-Authenticate: Bearer` (plus `resource_metadata="..."` when M3
-    `plugins/poppy/` or MCP OAuth 2.1 is enabled, per RFC 9728 §5.1).
+    `packages/poppy/` or MCP OAuth 2.1 is enabled, per RFC 9728 §5.1).
 -   **Dynamic `tools/list` filtering:** Advertise **only** tools permitted by
     the caller's `ConnectorGrant` (`scopes` intersected with `tools_allow` and
     `max_door`, plus staging-only `imp_propose_action` when `one_way:propose`
@@ -829,9 +843,9 @@ the same `Read` handlers. Note that `imp_delete_knowledge_topic` sets
 `destructiveHint: true` so MCP/Muse clients prompt carefully even though it is
 scoped solely to the connector's own synced topic copy.
 
-### 4.4 Optional Generic Poppy 1.0 Bridge (`plugins/poppy/`)
+### 4.4 Optional Generic Poppy 1.0 Bridge (`packages/poppy/`)
 
-In **M3**, an optional, vendor-neutral `plugins/poppy/` plugin (struct `Poppy`,
+In **M3**, an optional, vendor-neutral `packages/poppy/` plugin (struct `Poppy`,
 bare domain noun per `AGENTS.md`, off by default) lets **any** Poppy
 1.0-compliant personal agent discover, sign in to, and collaborate with a
 self-hosted `imp` instance using the exact `devices.db` connector-grant model
@@ -961,7 +975,8 @@ Operations v3 §2.)*
     immutable `operation` revision and verify `Poppy-Approval` +
     `Idempotency-Key` on retry; Tier 2 `DoorClass::OneWay` actions still route
     through §3.4's direct `human:owner` confirmation inbox.
--   **Self-hosted vs. directory listing:** `plugins/poppy/` works directly on an
+-   **Self-hosted vs. directory listing:** `packages/poppy/` works directly on
+    an
     operator's own HTTPS domain without publishing to `platform.muse.ai`
     (assuming the client permits unlisted Poppy domains; see §1.1 and §9).
 
@@ -971,7 +986,7 @@ Operations v3 §2.)*
 
 ### 5.1 Messages, Threads & Explicit Wake Routing
 
-Because `WakeRouter` (`plugins/swarm/src/wake_router.rs`) auto-routes
+Because `WakeRouter` (`packages/swarm/src/wake_router.rs`) auto-routes
 unmentioned channel posts to channel leads **only** when
 `is_human_principal(&ev.actor)` is `true`, an unaddressed post from `agent:muse`
 would sit silently without waking anyone. To avoid modifying `WakeRouter` or
@@ -1022,7 +1037,7 @@ When `cos`, `lead`, or a worker needs a specific piece of personal context held
 by Muse (e.g. *"preferred travel dates for the conference"*), `imp` cannot dial
 into Muse Secure VM. Instead, M2 adds a generic
 `INBOX_KIND_CONTEXT_REQUEST = "context_request"` node in
-`plugins/services/src/inbox.rs` and an `imp`-side tool
+`packages/services/src/inbox.rs` and an `imp`-side tool
 `request_external_context` (`DoorClass::TwoWay`, restricted by default to
 coordinator roles such as `cos` and `lead` via `ToolPolicy` — not arbitrary
 untrusted workers):
@@ -1079,17 +1094,17 @@ untrusted workers):
     `trust: "untrusted_data"`, and emits `context_request.responded` targeting
     `requested_by`.
 
-### 5.4 Curated `MEMORY.md` & Topic-File Sync into `plugins/knowledge`
+### 5.4 Curated `MEMORY.md` & Topic-File Sync into `packages/knowledge`
 
 For durable background facts the user wants `cos` or `lead` to consult without
 round-tripping a `context_request`, Muse can optionally push an **explicitly
 allowlisted** subset of `MEMORY.md` / topic Markdown files (never the whole
 memory directory, never raw account credentials, tokens, or inbox dumps):
 
--   **Deterministic mapping onto `plugins/knowledge`:**
+-   **Deterministic mapping onto `packages/knowledge`:**
     -   `KnowledgeId`: `ext-<slug>-<topic>` (e.g. `ext-muse-preferences`,
         `ext-muse-active-goals`), validated against `[A-Za-z0-9_-]{1..64}`
-        (`plugins/knowledge/src/tools.rs`).
+        (`packages/knowledge/src/tools.rs`).
     -   `KnowledgeScope`: `connector:<slug>` (e.g. `connector:muse`, valid under
         `KnowledgeScope::parse`), matching `grant.knowledge_scopes.write`.
     -   `KnowledgeKind`: `snapshot` or `note` (Markdown,
@@ -1156,7 +1171,7 @@ memory directory, never raw account credentials, tokens, or inbox dumps):
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-### 6.2 Companion Note: Stateless Meta Model API (`plugins/models`)
+### 6.2 Companion Note: Stateless Meta Model API (`packages/models`)
 
 Operators who *also* want Muse models to power `imp` agents (primary, fallback,
 or `Advisor`) should configure the stateless **Meta Model API** separately from
@@ -1165,9 +1180,9 @@ zero access to a user's `muse.ai` data:
 
 -   **Recommended provider shape (vendor-neutral):** Add an independently
     toggleable OpenAI-Responses provider group (e.g. `responses`) in
-    `plugins/models/` (alongside `models` and `gemini` in
-    `plugins/models/plugin.toml`) — or a standalone external `plugin.toml`
-    loaded via `[plugins].paths` / `plugins/registry.toml` — targeting
+    `packages/models/` (alongside `models` and `gemini` in
+    `packages/models/plugin.toml`) — or a standalone external `plugin.toml`
+    loaded via `[plugins].paths` / `imp pkg install` — targeting
     `POST /v1/responses` (streaming, tool calling, multimodal input, and
     stateless `reasoning.encrypted_content` replay across tool turns) plus
     `GET /v1/models` mapped into `CatalogDelta` / `upsert_models_for_provider`.
@@ -1184,11 +1199,11 @@ zero access to a user's `muse.ai` data:
     $4.25), and `muse-ember-1.1` ($0.07 / $0.002 / $0.35); open-weight
     `muse-spark-open` and `muse-glimmer` exist for self-hosting. Voice endpoints
     (`POST /v1/asr/transcribe` and `wss://api.meta.ai/v1/asr/realtime`) may
-    optionally back a future `plugins/speech2text` adapter.
+    optionally back a future `packages/speech2text` adapter.
 -   **Subscription caveat:** A flat-rate Muse Code CLI subscription (including
     `Muse Wonder Full`) works **only** inside the `muse` CLI while signed in
     (`dev.meta.ai/docs/muse-code/subscriptions`). Do **not** extract or reuse
-    `muse` CLI subscription session credentials inside `plugins/models`; use a
+    `muse` CLI subscription session credentials inside `packages/models`; use a
     pay-as-you-go `MODEL_API_KEY` from `dev.meta.ai` (or invoke `muse exec` only
     as an explicit user-run CLI harness in compliance with Meta's terms).
 
@@ -1196,23 +1211,23 @@ zero access to a user's `muse.ai` data:
 
 If Meta later opens Muse Network to third-party federated peers, or if Poppy 1.x
 adds inbound push/peer-agent notifications, Impromptu should plug it in without
-touching `core/`, `imp/`, `plugins/store/`, or `plugins/swarm/`:
+touching `core/`, `imp/`, `packages/store/`, or `packages/swarm/`:
 
 -   **Keep domain state transport-agnostic:** `context_request` and
     `connector_confirmation` are ordinary `Store` `inbox` nodes, digests derive
     from `StoreEvent.seq`, and external identities are ordinary `agent:<slug>`
     principals with `ConnectorGrant` records.
 -   **Three existing extension seams cover future inbound/peer transports:**
-    1.  *Inbound wake / push:* `plugins/cron` `ListenerKind::Webhook` /
+    1.  *Inbound wake / push:* `packages/cron` `ListenerKind::Webhook` /
         `Websocket` (`RPC_SIGNAL_INGEST`) and the zero-content
         `wake_webhook_url` hook (§4.2) turn pull-based `/digest` and
         `context_request` polling into push-triggered pulls.
     2.  *`imp` calling an external Muse MCP endpoint:* if a user's Muse ever
         exposes an authenticated remote MCP server, existing client-side
-        `plugins/mcp` (`[plugins.mcp.servers.<name>]` with `env:` auth headers)
+        `packages/mcp` (`[plugins.mcp.servers.<name>]` with `env:` auth headers)
         connects to it directly — no new kernel primitive needed.
-    3.  *Federated peer adapter:* a future `plugins/poppy/` update (or
-        standalone `plugin.toml` peer plugin in `plugins/registry.toml`)
+    3.  *Federated peer adapter:* a future `packages/poppy/` update (or
+        standalone `plugin.toml` peer plugin installed via `imp pkg install`)
         implements a thin delivery adapter subscribing to
         `context_request.created` and `StoreEvent`s for `agent:<slug>` and
         translating them to the peer protocol, still enforcing the exact same
@@ -1236,14 +1251,14 @@ not landed yet, land it first rather than creating a second auth database.
 | Slice | Primary Paths *(E = existing, P = planned)* | Deliverable, Key Edge Cases & Verification Oracle | Depends On |
 |---|---|---|---|
 | **M0** *(Bootstrap)* | `connectors/meta-muse/{SKILL.md,README.md,sharing-policy.example.toml,scripts/imp_connector.py,caddy/Caddyfile.m0.example}` *(P)* | **Zero Rust code changes.** Companion `SKILL.md` + minimal wrapper talking to existing `GET /.well-known/impromptu`, `GET /api/channels`, `GET /api/feed`, and `POST /api/reply` (with `Idempotency-Key` via `ui_send_dedupe` and explicit `to`) behind a **proxy-narrowed** Caddy/tunnel config that checks a dedicated proxy Bearer secret, swaps in `IMP_UI_TOKEN` at the proxy (so Muse never holds `IMP_UI_TOKEN`), pins `x-impromptu-principal: agent:muse`, and blocks all other routes (incl. `/api/read`, `/api/inbox/*`, `/api/settings*`). **Security caveat:** clearly labeled *smoke-test / isolated-instance only* (no server-side channel/scope enforcement or atomic `op_dedupe` on `/api/reply`); also manually verifies live Muse Secure VM + Sentinel outbound behavior. *Oracle:* proxy test confirming blocked routes return `403`, spoofed `x-impromptu-principal` is overwritten, `instance_id` mismatch fails closed, zero secrets in `argv`/logs. | None |
-| **M1.1** *(Scoped Auth)* | `ui/src/{auth,server,api,api_inbox,api_artifacts,api_blobs,settings,lib}.rs` *(E)*, `ui/src/device_auth.rs` *(P, shared w/ mobile M1.2)*, `ui/src/connector_auth.rs` *(P)*, `plugins/workbench/ui/settings.ts` *(E)* | Add `kind = "connector"` rows (`conn_`, `imp_conn_`, `rotating` + `static_ttl` with mandatory TTL, `ConnectorGrant`, `revocation_gen`, overlap-grace rotation) in `[ui].auth_dir/devices.db`; `POST\|GET /api/auth/connectors`, `PATCH\|DELETE /api/auth/connectors/{id}`, `POST .../rotate`, `DELETE .../self`, and `pair/{start,exchange}` support; `AuthenticatedIdentity` extension closing §3.3 gaps (`resolve_http_caller`, `resolve_ui_trusted_context`, hardcoded `human_caller()` in `api_inbox`/`api_artifacts`/`api_blobs`, `private` blob cache); default-deny route gate; `connector.*` audit `StoreEvent`s; Workbench Settings "Connectors" panel. *Oracle:* Rust tests proving `agent:muse` cannot escalate via `x-impromptu-principal`, cannot hit `/api/read` or `/api/inbox/*/respond` or `/api/auth/session`, colon-in-slug & `human:*` & `agent:lead` collisions rejected, rotate/revoke is instant and spares `dev_*`/browser sessions, `devices.db` invisible to `store/read` & `store/file_action`. | `mobile-native.md` M1.2 |
-| **M1.2** *(Scoped REST & OneWay Gate)* | `ui/src/api_connector.rs` *(P)*, `ui/src/{server,sse}.rs` *(E)*, `plugins/services/src/inbox.rs` *(E)*, `connectors/meta-muse/*` *(P)* | Implement `/api/v1/connector/*` (M1 routes: `whoami`, `digest`, filtered `events` SSE, `channels`, `messages`, `steer`, `goals`, `tasks`, `tasks/{id}/review`, `status`, `proposals`), atomic `(caller, client_op_id)` `op_dedupe` + `409` payload-mismatch, `default_to`/`allowed_to` routing, per-connector token-bucket rate limiter (`429` + `Retry-After`) & payload caps (`413`), `redact_secrets` + `trust: "untrusted_data"` envelope, `INBOX_KIND_CONNECTOR_CONFIRMATION` (`terms_hash`, CAS, direct `human:owner` only), and opt-in `handle_hello` capabilities. Update `connectors/meta-muse/` to target M1 and deprecate the M0 proxy shim. *Oracle:* integration tests for channel isolation, `WakeRouter` wake via `default_to`, `client_op_id` replay/mismatch/cross-caller isolation, `digest` `resync_required` reasons, `task_review(approve)` blocked, `OneWay` proposal tamper/expiry/revocation abort, SSE drop on revoke. | M1.1 |
-| **M1.3** *(MCP Server)* | `plugins/mcp/{Cargo.toml,src/lib.rs,src/protocol.rs,src/guard.rs}` *(E)*, `plugins/mcp/src/server.rs` *(P)*, `ui/Cargo.toml` *(E)*, `ui/src/api_mcp.rs` *(P)* | Add feature-gated Streamable-HTTP MCP server (`2025-06-18` + `2026-07-28` negotiation) mounted at `<base_path>/mcp`, delegating directly to M1.2's connector service layer. Filtered `tools/list`, `McpToolAnnotations`, `Mcp-Session-Id` bound to `connector_id`, `Origin` check, `DELETE /mcp`, optional `imp://*` read resources, `32 KiB` default truncation. *Oracle:* MCP protocol conformance tests (both `2025-06-18` and `2026-07-28`), unauthorized `tools/call` rejected even if guessed, cross-connector `Mcp-Session-Id` rejected, cross-origin `Origin` rejected, session killed on revoke, `impromptu-mcp` client binary unchanged. | M1.2 |
-| **M2.1** *(Context-Request Inbox)* | `plugins/services/src/inbox.rs` *(E)*, `plugins/services/src/context_request.rs` *(P)*, `ui/src/{api_connector,api_mcp}.rs` *(P)*, `connectors/meta-muse/*` *(P)* | Add `INBOX_KIND_CONTEXT_REQUEST`, `request_external_context` tool (coordinator-scoped), `GET\|POST /api/v1/connector/context-requests*`, `imp_list_context_requests` / `imp_respond_context_request` MCP tools, queue cap (`20` default), TTL expiry (`24 h` default / `7 d` max), outbound `redact_secrets`, inbound secret-reject (`422`), `context_request.*` events, and optional zero-content HMAC `wake_webhook_url` (coalesced with `plugins/cron` `DigestConfig`). Add cron-poll & 3-tier sharing-policy flow to `connectors/meta-muse/`. *Oracle:* tests for wrong-principal isolation, CAS conflict, TTL expiry, queue-full cap, secret rejection (no echo), and SSRF block on `wake_webhook_url`. | M1.2 (M1.3 for MCP) |
-| **M2.2** *(Curated Memory Sync)* | `plugins/knowledge/src/{tools,memory}.rs` *(E)*, `ui/src/{api_connector,api_mcp}.rs` *(P)*, `connectors/meta-muse/*` *(P)* | Enforce `is_owner_caller()` for `provenance:owner-approved:*` in `KnowledgeEngine`; add `GET /api/v1/connector/knowledge*`, `PUT\|DELETE .../knowledge/topics/{slug}`, optional `POST .../blobs` (`blobs:write`), and `imp_{search,read}_knowledge` & `imp_{sync,delete}_knowledge_topic` MCP tools (`ext-<slug>-<topic>`, `scope: connector:<slug>`, `content_sha256` no-op skip, `MAX_REVISIONS = 20`, reject `decision`/`runbook`/`kb:*`/`provenance:owner-approved:*`, `422` secret-reject, `<!-- no-sync -->` strip in companion helper, optional `?purge_knowledge=true` on revoke). *Oracle:* tests verifying unchanged hash creates 0 new revisions, `owner_only` stays hidden, `provenance:owner-approved:*` & `kb:*` rejected, worker startup hydration excludes `connector:muse`, and `cos` reads fenced `<knowledge-base-data>`. | M1.2 (M1.3 for MCP) |
-| **M3.1** *(Poppy Discovery & OAuth)* | `plugins/poppy/{Cargo.toml,plugin.toml,README.md,src/*}` *(P)*, `plugins/README.md` *(E)*, `ui/src/api_poppy.rs` *(P)*, `plugins/workbench/ui/` *(E)* | Optional, default-off `Poppy` plugin serving `/.well-known/poppy.json`, RFC 9728 protected-resource metadata (root + `/mcp`), authorization-server metadata (`protected_resources` back-link), OpenAPI 3.1 doc for `/api/v1/connector/*`, SSRF-safe CIMD + `jwks_uri` fetch (`allowed_client_ids`), `private_key_jwt` (`ES256` + `PS384`), Direct Sign-In (PKCE `S256`) + Device Sign-In (`device_code`) with always-shown Workbench `human:owner` consent page minting `devices.db` connector rows, `resource`-bound tokens, revocation, and `Poppy-Session` + `poppy-delegation+jwt` (`<= 24h`) verification. *Oracle:* Poppy 1.0 validator + unit tests for `ES256`/`PS384`, missing/expired/`>24h` delegation -> `invalid_session`, wrong `resource` -> `401` with `resource_metadata`, SSRF-blocked `client_id`, URL token rejected, zero auto-approve on GET. | M1.3 |
-| **M3.2** *(Poppy Conversations & Ops v3)* | `plugins/poppy/src/{conversations,operations,tasks}.rs` *(P)* | Add `/poppy/conversations*` (mapped to Store threads, `id` -> `client_op_id`, `author.type = "human"` stored strictly as `reported_author_type`), `/poppy/tasks` (with optional `skill_index`), and Operations v3 (`403 approval_required`, `Poppy-Approval`, `Idempotency-Key`) for opt-in Tier 1 actions (Tier 2 remains gated by §3.4). *Oracle:* tests confirming `author.type: "human"` still commits as `agent:<slug>`, changed operation terms rejected, duplicate `Poppy-Approval` does not double-execute, Tier 2 still requires direct `human:owner` inbox approval. | M3.1 |
-| **C1** *(Optional Companion)* | `plugins/models/plugin.toml` *(E)*, `plugins/models/src/responses/*` *(P)* *(or external `plugin.toml`)* | Separate, independent task: generic OpenAI-Responses (`POST /v1/responses`, `reasoning.encrypted_content`, `GET /v1/models`) provider group + `meta` preset (`https://api.meta.ai/v1`, `MODEL_API_KEY`). *Oracle:* streaming/tool-call/encrypted-reasoning/429-failover tests against a local mock server; zero reuse of `muse` CLI subscription auth. | None |
+| **M1.1** *(Scoped Auth)* | `ui/src/{auth,server,api,api_inbox,api_artifacts,api_blobs,settings,lib}.rs` *(E)*, `ui/src/device_auth.rs` *(P, shared w/ mobile M1.2)*, `ui/src/connector_auth.rs` *(P)*, `packages/workbench/ui/settings.ts` *(E)* | Add `kind = "connector"` rows (`conn_`, `imp_conn_`, `rotating` + `static_ttl` with mandatory TTL, `ConnectorGrant`, `revocation_gen`, overlap-grace rotation) in `[ui].auth_dir/devices.db`; `POST\|GET /api/auth/connectors`, `PATCH\|DELETE /api/auth/connectors/{id}`, `POST .../rotate`, `DELETE .../self`, and `pair/{start,exchange}` support; `AuthenticatedIdentity` extension closing §3.3 gaps (`resolve_http_caller`, `resolve_ui_trusted_context`, hardcoded `human_caller()` in `api_inbox`/`api_artifacts`/`api_blobs`, `private` blob cache); default-deny route gate; `connector.*` audit `StoreEvent`s; Workbench Settings "Connectors" panel. *Oracle:* Rust tests proving `agent:muse` cannot escalate via `x-impromptu-principal`, cannot hit `/api/read` or `/api/inbox/*/respond` or `/api/auth/session`, colon-in-slug & `human:*` & `agent:lead` collisions rejected, rotate/revoke is instant and spares `dev_*`/browser sessions, `devices.db` invisible to `store/read` & `store/file_action`. | `mobile-native.md` M1.2 |
+| **M1.2** *(Scoped REST & OneWay Gate)* | `ui/src/api_connector.rs` *(P)*, `ui/src/{server,sse}.rs` *(E)*, `packages/services/src/inbox.rs` *(E)*, `connectors/meta-muse/*` *(P)* | Implement `/api/v1/connector/*` (M1 routes: `whoami`, `digest`, filtered `events` SSE, `channels`, `messages`, `steer`, `goals`, `tasks`, `tasks/{id}/review`, `status`, `proposals`), atomic `(caller, client_op_id)` `op_dedupe` + `409` payload-mismatch, `default_to`/`allowed_to` routing, per-connector token-bucket rate limiter (`429` + `Retry-After`) & payload caps (`413`), `redact_secrets` + `trust: "untrusted_data"` envelope, `INBOX_KIND_CONNECTOR_CONFIRMATION` (`terms_hash`, CAS, direct `human:owner` only), and opt-in `handle_hello` capabilities. Update `connectors/meta-muse/` to target M1 and deprecate the M0 proxy shim. *Oracle:* integration tests for channel isolation, `WakeRouter` wake via `default_to`, `client_op_id` replay/mismatch/cross-caller isolation, `digest` `resync_required` reasons, `task_review(approve)` blocked, `OneWay` proposal tamper/expiry/revocation abort, SSE drop on revoke. | M1.1 |
+| **M1.3** *(MCP Server)* | `packages/mcp/{Cargo.toml,src/lib.rs,src/protocol.rs,src/guard.rs}` *(E)*, `packages/mcp/src/server.rs` *(P)*, `ui/Cargo.toml` *(E)*, `ui/src/api_mcp.rs` *(P)* | Add feature-gated Streamable-HTTP MCP server (`2025-06-18` + `2026-07-28` negotiation) mounted at `<base_path>/mcp`, delegating directly to M1.2's connector service layer. Filtered `tools/list`, `McpToolAnnotations`, `Mcp-Session-Id` bound to `connector_id`, `Origin` check, `DELETE /mcp`, optional `imp://*` read resources, `32 KiB` default truncation. *Oracle:* MCP protocol conformance tests (both `2025-06-18` and `2026-07-28`), unauthorized `tools/call` rejected even if guessed, cross-connector `Mcp-Session-Id` rejected, cross-origin `Origin` rejected, session killed on revoke, `impromptu-mcp` client binary unchanged. | M1.2 |
+| **M2.1** *(Context-Request Inbox)* | `packages/services/src/inbox.rs` *(E)*, `packages/services/src/context_request.rs` *(P)*, `ui/src/{api_connector,api_mcp}.rs` *(P)*, `connectors/meta-muse/*` *(P)* | Add `INBOX_KIND_CONTEXT_REQUEST`, `request_external_context` tool (coordinator-scoped), `GET\|POST /api/v1/connector/context-requests*`, `imp_list_context_requests` / `imp_respond_context_request` MCP tools, queue cap (`20` default), TTL expiry (`24 h` default / `7 d` max), outbound `redact_secrets`, inbound secret-reject (`422`), `context_request.*` events, and optional zero-content HMAC `wake_webhook_url` (coalesced with `packages/cron` `DigestConfig`). Add cron-poll & 3-tier sharing-policy flow to `connectors/meta-muse/`. *Oracle:* tests for wrong-principal isolation, CAS conflict, TTL expiry, queue-full cap, secret rejection (no echo), and SSRF block on `wake_webhook_url`. | M1.2 (M1.3 for MCP) |
+| **M2.2** *(Curated Memory Sync)* | `packages/knowledge/src/{tools,memory}.rs` *(E)*, `ui/src/{api_connector,api_mcp}.rs` *(P)*, `connectors/meta-muse/*` *(P)* | Enforce `is_owner_caller()` for `provenance:owner-approved:*` in `KnowledgeEngine`; add `GET /api/v1/connector/knowledge*`, `PUT\|DELETE .../knowledge/topics/{slug}`, optional `POST .../blobs` (`blobs:write`), and `imp_{search,read}_knowledge` & `imp_{sync,delete}_knowledge_topic` MCP tools (`ext-<slug>-<topic>`, `scope: connector:<slug>`, `content_sha256` no-op skip, `MAX_REVISIONS = 20`, reject `decision`/`runbook`/`kb:*`/`provenance:owner-approved:*`, `422` secret-reject, `<!-- no-sync -->` strip in companion helper, optional `?purge_knowledge=true` on revoke). *Oracle:* tests verifying unchanged hash creates 0 new revisions, `owner_only` stays hidden, `provenance:owner-approved:*` & `kb:*` rejected, worker startup hydration excludes `connector:muse`, and `cos` reads fenced `<knowledge-base-data>`. | M1.2 (M1.3 for MCP) |
+| **M3.1** *(Poppy Discovery & OAuth)* | `packages/poppy/{Cargo.toml,plugin.toml,README.md,src/*}` *(P)*, `packages/README.md` *(E)*, `ui/src/api_poppy.rs` *(P)*, `packages/workbench/ui/` *(E)* | Optional, default-off `Poppy` plugin serving `/.well-known/poppy.json`, RFC 9728 protected-resource metadata (root + `/mcp`), authorization-server metadata (`protected_resources` back-link), OpenAPI 3.1 doc for `/api/v1/connector/*`, SSRF-safe CIMD + `jwks_uri` fetch (`allowed_client_ids`), `private_key_jwt` (`ES256` + `PS384`), Direct Sign-In (PKCE `S256`) + Device Sign-In (`device_code`) with always-shown Workbench `human:owner` consent page minting `devices.db` connector rows, `resource`-bound tokens, revocation, and `Poppy-Session` + `poppy-delegation+jwt` (`<= 24h`) verification. *Oracle:* Poppy 1.0 validator + unit tests for `ES256`/`PS384`, missing/expired/`>24h` delegation -> `invalid_session`, wrong `resource` -> `401` with `resource_metadata`, SSRF-blocked `client_id`, URL token rejected, zero auto-approve on GET. | M1.3 |
+| **M3.2** *(Poppy Conversations & Ops v3)* | `packages/poppy/src/{conversations,operations,tasks}.rs` *(P)* | Add `/poppy/conversations*` (mapped to Store threads, `id` -> `client_op_id`, `author.type = "human"` stored strictly as `reported_author_type`), `/poppy/tasks` (with optional `skill_index`), and Operations v3 (`403 approval_required`, `Poppy-Approval`, `Idempotency-Key`) for opt-in Tier 1 actions (Tier 2 remains gated by §3.4). *Oracle:* tests confirming `author.type: "human"` still commits as `agent:<slug>`, changed operation terms rejected, duplicate `Poppy-Approval` does not double-execute, Tier 2 still requires direct `human:owner` inbox approval. | M3.1 |
+| **C1** *(Optional Companion)* | `packages/models/plugin.toml` *(E)*, `packages/models/src/responses/*` *(P)* *(or external `plugin.toml`)* | Separate, independent task: generic OpenAI-Responses (`POST /v1/responses`, `reasoning.encrypted_content`, `GET /v1/models`) provider group + `meta` preset (`https://api.meta.ai/v1`, `MODEL_API_KEY`). *Oracle:* streaming/tool-call/encrypted-reasoning/429-failover tests against a local mock server; zero reuse of `muse` CLI subscription auth. | None |
 
 <!-- mdformat on -->
 
@@ -1260,16 +1275,16 @@ not landed yet, land it first rather than creating a second auth database.
 | **Existing** | `ui/src/server.rs` | `handle_hello`, `HelloResponse`, `DISCOVERY_PROTOCOL_VERSION`, `DISCOVERY_CAPABILITIES`, `validate_bind_and_auth` |
 | **Existing** | `ui/src/auth.rs` | `auth_middleware`, `csrf_origin_middleware`, `trusted_proxy_middleware`, `validate_auth_dir_outside_stores`, `ensure_auth_dir_and_instance_id`, `resolve_http_caller`, `is_http_untrusted`, `is_public_auth_exempt_path` |
 | **Existing** | `ui/src/{api,api_ops,api_presence,api_inbox,api_artifacts,api_blobs,sse}.rs` | `handle_post_read`, `handle_post_commit`, `handle_post_reply_route`, `resolve_ui_trusted_context`, `handle_get_op_status`, `SendDedupeRecord`, `handle_post_inbox_respond`, `handle_get_events`, `DEFAULT_SSE_RESYNC_MAX_GAP`, `format_sse_event_id`, `classify_resync_reason` |
-| **Existing** | `plugins/store/src/{backend,store,policy,rpc}.rs` | `Caller`, `validate_canonical_principal`, `canonical_agent_principal`, `is_human_principal`, `human_caller`, `StoreEvent`, `StoreSyncMeta`, `validate_client_op_id`, `OP_DEDUPE_TTL_MS`, `reserve_op`, `complete_op`, `op_status`, `ProtectedWrites` |
-| **Existing** | `plugins/swarm/src/{tools,conversation,edges,workflow,goal_sync,wake_router,channel_policy,review_gate,task_dispatch}.rs` | `SWARM_DOMAIN_TOOL_NAMES`, `swarm_domain_tool_door`, `ReplyReq`, `reply_in_store`, `query_conversation`, `SteerReq`, `steer_in_store`, `TaskStatus`, `ReviewVerdict`, `GoalStatus`, `GoalSync`, `goal_upsert`, `WakeRouter`, `ChannelPolicy`, `ReviewGate`, `TaskDispatcher` |
-| **Existing** | `plugins/services/src/{inbox,tool_access_aod,blobs}.rs`, `plugins/turn/src/` | `INBOX_NODE_KIND`, `INBOX_KIND_{INPUT_REQUEST,TOOL_ACCESS_REQUEST,REVIEW_REQUEST,DIGEST}`, `AoDDecision`, `DEFAULT_MAX_BLOB_BYTES`, `DoorClass`, `ToolAuthorizer`, `DefaultTaintAuthorizer` |
-| **Existing** | `plugins/knowledge/src/{lib,tools,index,memory}.rs` | `Knowledge::with_caller`, `KnowledgeEngine`, `KnowledgeId`, `KnowledgeScope`, `KnowledgeKind`, `MAX_BODY_BYTES`, `MAX_REVISIONS`, `VISIBILITY_OWNER_ONLY_TAG`, `is_owner_caller`, `OWNER_APPROVED_PROVENANCE_PREFIX`, `KB_PAGE_TAGS`, `KB_FENCE_OPEN`, `KB_PROVENANCE_BANNER` |
-| **Existing** | `plugins/mcp/src/{protocol,guard,manager,transport}.rs`, `core/src/redact.rs` | `MCP_PROTOCOL_VERSION`, `McpToolInfo`, `McpToolAnnotations`, `truncate_utf8`, `format_tool_result`, `redact_secrets`, `redact_json` |
-| **Existing** | `plugins/cron/src/{contract,digest}.rs`, `plugins/models/src/lib.rs`, `agents/cos/AGENT.md` | `ListenerKind`, `DigestConfig`, `DigestBuffer`, `RPC_SIGNAL_INGEST`, `ModelRouter`, `VirtualModelResolver`, `QuotaGuard`, `Advisor`, `CatalogDelta`, `upsert_models_for_provider` |
+| **Existing** | `packages/store/src/{backend,store,policy,rpc}.rs` | `Caller`, `validate_canonical_principal`, `canonical_agent_principal`, `is_human_principal`, `human_caller`, `StoreEvent`, `StoreSyncMeta`, `validate_client_op_id`, `OP_DEDUPE_TTL_MS`, `reserve_op`, `complete_op`, `op_status`, `ProtectedWrites` |
+| **Existing** | `packages/swarm/src/{tools,conversation,edges,workflow,goal_sync,wake_router,channel_policy,review_gate,task_dispatch}.rs` | `SWARM_DOMAIN_TOOL_NAMES`, `swarm_domain_tool_door`, `ReplyReq`, `reply_in_store`, `query_conversation`, `SteerReq`, `steer_in_store`, `TaskStatus`, `ReviewVerdict`, `GoalStatus`, `GoalSync`, `goal_upsert`, `WakeRouter`, `ChannelPolicy`, `ReviewGate`, `TaskDispatcher` |
+| **Existing** | `packages/services/src/{inbox,tool_access_aod,blobs}.rs`, `packages/turn/src/` | `INBOX_NODE_KIND`, `INBOX_KIND_{INPUT_REQUEST,TOOL_ACCESS_REQUEST,REVIEW_REQUEST,DIGEST}`, `AoDDecision`, `DEFAULT_MAX_BLOB_BYTES`, `DoorClass`, `ToolAuthorizer`, `DefaultTaintAuthorizer` |
+| **Existing** | `packages/knowledge/src/{lib,tools,index,memory}.rs` | `Knowledge::with_caller`, `KnowledgeEngine`, `KnowledgeId`, `KnowledgeScope`, `KnowledgeKind`, `MAX_BODY_BYTES`, `MAX_REVISIONS`, `VISIBILITY_OWNER_ONLY_TAG`, `is_owner_caller`, `OWNER_APPROVED_PROVENANCE_PREFIX`, `KB_PAGE_TAGS`, `KB_FENCE_OPEN`, `KB_PROVENANCE_BANNER` |
+| **Existing** | `packages/mcp/src/{protocol,guard,manager,transport}.rs`, `core/src/redact.rs` | `MCP_PROTOCOL_VERSION`, `McpToolInfo`, `McpToolAnnotations`, `truncate_utf8`, `format_tool_result`, `redact_secrets`, `redact_json` |
+| **Existing** | `packages/cron/src/{contract,digest}.rs`, `packages/models/src/lib.rs`, `agents/cos/AGENT.md` | `ListenerKind`, `DigestConfig`, `DigestBuffer`, `RPC_SIGNAL_INGEST`, `ModelRouter`, `VirtualModelResolver`, `QuotaGuard`, `Advisor`, `CatalogDelta`, `upsert_models_for_provider` |
 | **Planned** | `ui/src/{device_auth,connector_auth,api_connector,api_mcp,api_poppy}.rs` | `AuthenticatedIdentity`, `ConnectorGrant`, `ConnectorRecord`, `ConnectorService`, `/api/v1/connector/*`, `/mcp`, `/poppy/*` mounts |
-| **Planned** | `plugins/services/src/inbox.rs` *(extend)*, `plugins/services/src/context_request.rs` *(new)* | `INBOX_KIND_CONNECTOR_CONFIRMATION`, `INBOX_KIND_CONTEXT_REQUEST`, `request_external_context`, `resolve_connector_confirmation` |
-| **Planned** | `plugins/mcp/src/server.rs` | Feature-gated Streamable-HTTP MCP server (`2025-06-18` / `2026-07-28`) |
-| **Planned** | `plugins/poppy/` | `Poppy` (`plugin.toml`), `/.well-known/poppy.json`, OAuth/CIMD, `Poppy-Session`, Conversations, Operations v3 |
+| **Planned** | `packages/services/src/inbox.rs` *(extend)*, `packages/services/src/context_request.rs` *(new)* | `INBOX_KIND_CONNECTOR_CONFIRMATION`, `INBOX_KIND_CONTEXT_REQUEST`, `request_external_context`, `resolve_connector_confirmation` |
+| **Planned** | `packages/mcp/src/server.rs` | Feature-gated Streamable-HTTP MCP server (`2025-06-18` / `2026-07-28`) |
+| **Planned** | `packages/poppy/` | `Poppy` (`plugin.toml`), `/.well-known/poppy.json`, OAuth/CIMD, `Poppy-Session`, Conversations, Operations v3 |
 | **Planned** | `connectors/meta-muse/` | `SKILL.md`, `sharing-policy.example.toml`, `scripts/imp_connector.py`, `caddy/Caddyfile.m0.example`, `README.md` |
 
 <!-- mdformat on -->
@@ -1283,7 +1298,7 @@ not landed yet, land it first rather than creating a second auth database.
 -   **No scraping, unofficial cookies, or ToS workarounds:** Never automate
     `muse.ai` logins, scrape `muse.ai` pages/APIs, reverse-engineer private Muse
     Secure VM or Muse Network endpoints, or extract `muse` CLI subscription
-    credentials for `plugins/models`.
+    credentials for `packages/models`.
 -   **No full memory dumps or raw credential sharing:** Never mirror a user's
     entire Muse memory, email, calendar, or connected-account OAuth tokens into
     `imp`; only allowlisted, curated topics and minimal answers to scoped
@@ -1291,7 +1306,8 @@ not landed yet, land it first rather than creating a second auth database.
 -   **No `core/` or `imp/` edits:** Zero changes to protected roots `core/` or
     `imp/` in this spec or in M0–M3 (thin `imp pair` CLI wiring, if desired,
     belongs exclusively to `specs/mobile-native.md` M1.3).
--   **No Meta-specific logic in `plugins/store/`, `plugins/swarm/`, or `ui/`:**
+-   **No Meta-specific logic in `packages/store/`, `packages/swarm/`, or
+    `ui/`:**
     All server endpoints, token schemas, inbox kinds, MCP tools, and Poppy
     support remain strictly vendor-neutral.
 -   **No silent `human:owner` impersonation or autonomous `OneWay` execution:**
@@ -1313,16 +1329,17 @@ once M0 validates live `muse.ai` behavior:
 
 1.  **Companion bundle placement & helper language:** Keep
     `connectors/meta-muse/` in-repo (recommended for lockstep contract tests) or
-    in a separate OSS repo referenced from `plugins/registry.toml`? For the
+    in a separate OSS repo referenced via `imp pkg install`? For the
     Muse-side wrapper, prefer a tiny stdlib-only Python 3 script (zero build or
     binary download inside Muse Secure VM) vs. a prebuilt Rust binary (note
     Impromptu's Rust-first default for repo tooling; a thin script inside a
     remote VM avoids extra Sentinel binary-download approvals — confirm Python 3
     availability in M0).
-2.  **`plugins/poppy/` placement (M3):** Ship as an optional first-party crate
-    under `plugins/poppy/` (recommended if multiple personal agents adopt Poppy
+2.  **`packages/poppy/` placement (M3):** Ship as an optional first-party crate
+    under `packages/poppy/` (recommended if multiple personal agents adopt Poppy
     1.0) or as an external `plugin.toml` package listed in
-    `plugins/registry.toml`? Also verify whether personal Muse accepts arbitrary
+    an external `imp pkg install` bundle? Also verify whether personal Muse
+    accepts arbitrary
     unlisted self-hosted `/.well-known/poppy.json` domains before starting M3.
 3.  **`static_ttl` vs. `rotating` default:** Default Workbench's "New Connector"
     UI to `static_ttl` (`30d` expiry) for custom vault-based connectors and

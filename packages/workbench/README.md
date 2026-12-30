@@ -2,8 +2,7 @@
 
 Minimal daily-driver Workbench plugin mounted as the canonical UI shell at `/`
 (stripping any stale `?layout=mvp` bookmark query parameter on load). Depends
-strictly on `impromptu_core` and `impromptu_turn` with zero sibling plugin
-imports.
+strictly on `impromptu_core` with zero sibling plugin imports.
 
 ## Surfaces (`packages/workbench/ui/`)
 
@@ -57,7 +56,11 @@ zero edits to `packages/workbench/`.
     `PATCH /api/settings` (6-layer provenance, sparse comment-preserving
     `Reset` + `Undo`, locked `env`/`cli` badges, opaque secrets, `one-way`
     `<imp-confirm-gate>`, reversible `Restart required` banner,
-    `409 E_CONFIG_CHANGED` recovery, redacted raw TOML dialog, and the unified
+    `409 E_CONFIG_CHANGED` recovery, redacted raw TOML dialog, one-click
+    **Pairing Mode** QR code + Tailscale HTTPS and paired-device management,
+    **Harness & Model Providers** (`ui/provider_onboarding.ts`, with 7
+    independent provider sections: Claude, Codex, Gemini, AGY, OpenCode, Muse,
+    and Generic ACP), and the unified
     **Keyboard Shortcuts** editor grouped by owning plugin with press-to-record,
     `validateOnly` conflict preview, atomic `Swap`, `Unbind`, `Reset`, plugin
     jump links, and collapsed **Inactive plugin overrides**).

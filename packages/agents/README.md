@@ -2,8 +2,8 @@
 
 Thin, `reqwest`-free L1 peer-agent runtime coordinator and pure-data
 `[contracts] agent_runtime = 1` wire module (`impromptu_agents::wire`),
-depending strictly on `impromptu_core` and `impromptu_store` (`default = []`,
-zero `rusqlite`).
+depending strictly on `impromptu_core` (`impromptu_store` is a dev-dependency
+only; `default = []`, zero `rusqlite`).
 
 - `src/wire.rs` (`pub mod wire`): Runtime-agnostic `AgentRuntimeDescriptor`,
   `AgentCapabilities`, `AgentSessionSpec`, `AgentEvent`, `InteractionDecision`,
@@ -57,8 +57,8 @@ plugins):
   never passed in `argv`):
 
 ```bash
-imp secret set ANTHROPIC_API_KEY --plugin claude
-imp secret set GEMINI_API_KEY --plugin acp
+imp secret set ANTHROPIC_API_KEY --pkg claude
+imp secret set GEMINI_API_KEY --pkg acp
 ```
 
 When `GEMINI_API_KEY` is stored for `acp`, Impromptu automatically completes the
@@ -114,13 +114,10 @@ warning and keeps the healthy runtime (`agy`) available.
 
 ```bash
 # Verify binaries, auth probes, and vault secrets
-imp doctor --config ~/.config/impromptu/config.toml
+imp status --check --config ~/.config/impromptu/config.toml
 
-# Start the local UI + SQLite store (pick any free port)
-imp ui \
-  --config ~/.config/impromptu/config.toml \
-  --store ~/.local/share/impromptu/store.db \
-  --port 7700
+# Start the local supervised workspace (state, UI, and lead agent)
+imp up --config ~/.config/impromptu/config.toml --port 7700
 ```
 
 Open `http://127.0.0.1:7700` to launch `[agents.agy]` and `[agents.claude]`

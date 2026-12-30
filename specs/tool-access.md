@@ -2,7 +2,7 @@
 title: Agent Tool Access, Risk Tiers & Dynamic Escalation
 status: landed
 summary: Default agent toolsets, DoorClass risk tiers, and safe escalation.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Agent Tool Access, Risk Tiers & Dynamic Escalation
@@ -20,7 +20,7 @@ Impromptu already provides the core building blocks for capability gating:
     `DoorClass::{Read, TwoWay, OneWay}` classifies tools on the harness side,
     paired 1:1 with `@imp/doors` (`TwoWay`, `OneWay`, `ConfirmGate`, and
     `clampTaintedManifest`) in `ui/`.
--   **Dispatch enforcement (`plugins/services/src/policy/`)**: `ToolPolicy`
+-   **Dispatch enforcement (`packages/services/src/policy/`)**: `ToolPolicy`
     filters model `tool_specs` and gates runtime execution via
     `allow`/`deny`/`exempt` globs, active skill `allowed_patterns`, `max_door`
     ceilings (failing closed to `DoorClass::Read` on invalid
@@ -199,18 +199,18 @@ and `window` entities, with plugin-seeded default tags that humans can inspect
 and override in the UI/CLI:
 
 1.  **First-class Store projection (`kind = "tool"`)**:
-    -   Extend `NON_POST_NODE_KINDS` (`plugins/store/src/store.rs`) with
+    -   Extend `NON_POST_NODE_KINDS` (`packages/store/src/store.rs`) with
         `"tool"`, persisting `tool:<name>` nodes (mirroring the virtual
         `tool:<name>` nodes already projected in `ui/src/plugin_graph.rs`) with
         `plugin`, `description`, `default_door`, and schema metadata.
     -   On startup or plugin reload, sync default `node_tags`
-        (`plugins/store/src/tags.rs`) with `source = "store"` (or `"plugin"`):
+        (`packages/store/src/tags.rs`) with `source = "store"` (or `"plugin"`):
         e.g. `risk:read|two-way|one-way`, `cap:fs|shell|store|net|spawn`,
         `role:<default_role>`, and `plugin:<name>`.
     -   Preserve human edits across restarts using explicit override/tombstone
         provenance (`source = "human"`), matching how
         `AgentSkill.override_state` preserves per-agent skill toggles in
-        `plugins/skills/src/store.rs`.
+        `packages/skills/src/store.rs`.
 2.  **Bright line: immutable code baseline vs. editable Store tags**:
     -   **Immutable in code/manifest (`Func.door`, `plugin.toml`, `core/`)**:
         Execution handler boundary, declared `DoorClass` baseline
@@ -224,10 +224,11 @@ and override in the UI/CLI:
         `scope:*`, or `disabled` tags live via `/api/tags/apply` without editing
         `config.toml` or restarting processes.
 3.  **Fail-closed anti-self-escalation boundary (`Caller` provenance)**:
-    -   Right now `node_put` (`plugins/store/src/tools.rs`) and `tags_apply`
-        (`plugins/store/src/tools.rs`) are `DoorClass::TwoWay` tools callable by
+    -   Right now `node_put` (`packages/store/src/tools.rs`) and `tags_apply`
+        (`packages/store/src/tools.rs`) are `DoorClass::TwoWay` tools callable
+        by
         agents.
-    -   Before `ToolPolicy` reads Store tool tags, `plugins/store/` MUST reject
+    -   Before `ToolPolicy` reads Store tool tags, `packages/store/` MUST reject
         (`PermissionDenied`) any non-human `Caller` attempting `node_put`,
         `node_delete`, `tags_apply`, or `tags_merge` targeting `kind = "tool"`
         nodes, `tool:*` IDs, or reserved policy prefixes (`risk:*`, `door:*`,
@@ -267,43 +268,44 @@ paths/secrets/env passthroughs, or acting as an operator hard ceiling in
 
 ## 8. Store Coupling Audit & Decoupling Boundary
 
-To prevent `plugins/store/` from turning into a coupled monolith, Impromptu
+To prevent `packages/store/` from turning into a coupled monolith, Impromptu
 keeps `store` as a **generic `Node` + `Edge` + `Tag` + `Event` + ORM substrate**
 while each domain owns its own projection and enforcement outside
-`plugins/store/src/`:
+`packages/store/src/`:
 
-### Current Audit (`plugins/store/` & `verifiers/doctor.sh`)
+### Current Audit (`packages/store/` & `verifiers/doctor.sh`)
 
 -   **What `store` legitimately owns**: `backend.rs`, `orm.rs`, `sqlite*.rs`,
     `memory.rs`, `pubsub.rs`, `rpc*.rs`, `store.rs`, `watcher.rs`, `adapter.rs`,
     `tools.rs` (generic graph/ORM ops), and `tags.rs` / `tags_merge.rs` (generic
     `tags` / `node_tags` / `edge_tags`).
--   **Legacy domain creep frozen in `plugins/store/src/`**: `models.rs` +
-    `quota.rs` (model catalog & quota burn math belonging in `plugins/models/`),
+-   **Legacy domain creep frozen in `packages/store/src/`**: `models.rs` +
+    `quota.rs` (model catalog & quota burn math belonging in
+    `packages/models/`),
     `services.rs` (`AgentServices` bootstrap), `plugin_bridge.rs`
     (`PluginRecord` / `oop_widgets` / `oop_layouts`), and `*_to_ui_json`
     formatters in `agents.rs` / `models.rs`.
 -   **What `verifiers/doctor.sh` enforces today vs. what is missing**:
     -   `boundary-store` (`Cargo.toml`) forbids domain crate deps inside
-        `plugins/store/`.
+        `packages/store/`.
     -   `boundary-store-domain` freezes `FROZEN_STORE_SRC_FILES` and blocks any
         new domain modules or `*_to_ui_json` helpers inside
-        `plugins/store/src/`.
-    -   **Example already done cleanly**: `plugins/skills/src/store.rs` defines
+        `packages/store/src/`.
+    -   **Example already done cleanly**: `packages/skills/src/store.rs` defines
         `Skill`, `RoleSkill`, `AgentSkill`, and `SkillPath` via
-        `impromptu_store::store_table!` inside `plugins/skills/`, with **zero**
-        skill code in `plugins/store/`.
+        `impromptu_store::store_table!` inside `packages/skills/`, with **zero**
+        skill code in `packages/store/`.
     -   **Missing before `v0.0.1`**: Extracting legacy `models.rs` / `quota.rs`
-        / `services.rs` / `plugin_bridge.rs` out of `plugins/store/src/` and
+        / `services.rs` / `plugin_bridge.rs` out of `packages/store/src/` and
         adding a generic **protected-kind / reserved-tag-prefix write gate** in
         `store` (`Caller` provenance) rather than hardcoding tool policy in
         `store`.
 
 ### Decoupling Contract for Tool Access
 
--   **Zero tool-policy domain logic in `plugins/store/src/`**: Do not add a
+-   **Zero tool-policy domain logic in `packages/store/src/`**: Do not add a
     `tool_policy.rs`, `tool_grants.rs`, or `tool_to_ui_json` inside
-    `plugins/store/src/`.
+    `packages/store/src/`.
 -   **`store` stays generic**: Store persists `kind = "tool"` nodes +
     `node_tags` via existing graph/tag tables and enforces a **generic**
     human-only write guard on configured protected node kinds / tag prefixes
@@ -329,24 +331,25 @@ while each domain owns its own projection and enforcement outside
     toolsets for `chat`, `reviewer`, `worker`, and `lead` so interactive `chat`
     has safe `Read` + conversation tools out of the box without accidental
     `OneWay` access.
-3.  **Store-backed `tool:<name>` nodes & generic write gate (`plugins/store/`,
+3.  **Store-backed `tool:<name>` nodes & generic write gate (`packages/store/`,
     owning policy/UI crates)**: Add `"tool"` to `NON_POST_NODE_KINDS`, sync
     `plugin`-sourced default tags (`risk:*`, `cap:*`, `role:*`) preserving
-    `human` overrides from outside `plugins/store/`, and enforce a generic
+    `human` overrides from outside `packages/store/`, and enforce a generic
     human-only `Caller` guard on protected node kinds / reserved tag prefixes.
-4.  **Extract legacy domains out of `plugins/store/src/`**: Move `models.rs` /
-    `quota.rs` (`plugins/models/`), `plugin_bridge.rs`, and `services.rs`
-    (`imp/`) out of `plugins/store/src/` and shrink `FROZEN_STORE_SRC_FILES` in
+4.  **Extract legacy domains out of `packages/store/src/`**: Move `models.rs` /
+    `quota.rs` (`packages/models/`), `plugin_bridge.rs`, and `services.rs`
+    (`imp/`) out of `packages/store/src/` and shrink `FROZEN_STORE_SRC_FILES` in
     `verifiers/doctor.sh`.
 5.  **Resource `(action, target)` scoping & anti-circumvention errors
-    (`plugins/services/src/policy/`, `plugins/fs/`, `plugins/shell/`)**: Extend
+    (`packages/services/src/policy/`, `packages/fs/`, `packages/shell/`)**:
+    Extend
     `ToolPolicy` checks with target prefixes and anti-circumvention denial
     guidance.
 6.  **`request_tool_access` + time-boxed AoD grant store (`core/`, `ui/`, owning
     policy plugin)**: Wire `request_tool_access` / `confirm_one_way` through
     async `input.requested` <-> `input.responded` / `Inbox` with `Allow once` /
     `Allow session+TTL` / `Deny`, keeping `ToolGrant` `store_table!` outside
-    `plugins/store/src/` and enforcing an immutable Tier 3 exclusion set.
-7.  **Optional `OneWay` reversibility classifier hook (`plugins/shell/`)**:
+    `packages/store/src/` and enforcing an immutable Tier 3 exclusion set.
+7.  **Optional `OneWay` reversibility classifier hook (`packages/shell/`)**:
     Allow workspace-safe read/test commands under explicit operator preset while
     keeping unsandboxed destructive/external actions gated.

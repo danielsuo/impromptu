@@ -65,7 +65,7 @@ helpers, and `stats()` JSONL telemetry summary for `impromptu`.
 ## Build & Test
 
 -   Library target: `:impromptu_telemetry` (depends on `:impromptu_core`,
-    `:impromptu_store`, `chrono`, `serde`, `serde_json`, `tokio`)
+    `chrono`, `serde`, `serde_json`, `tokio`)
 -   Binary target: `:impromptu-telemetry` (`src/bin/telemetry.rs`)
 -   Behavioral tests: `:telemetry_test` (`tests/telemetry_test.rs`) and
     `:usage_test` (`tests/usage_test.rs`)

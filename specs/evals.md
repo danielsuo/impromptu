@@ -2,7 +2,7 @@
 title: Evaluations & Benchmarking
 status: draft
 summary: Release-gating regression suites, benchmarks, and eval-bundle hygiene.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Evaluations & Benchmarking
@@ -25,18 +25,18 @@ in [`reliability.md`](reliability.md)).
     `k`, timeout/flakiness policy, and CI vs. manual run cadence).
 -   **`[P0]` Post-refactor architecture benchmarks
     (`architecture-roadmap.md` #1–#4: `ModelRouter` / `QuotaGuard`, `inproc://`
-    warm forks, `plugins/workspace/`, `advisor`)**: Build targeted end-to-end
+    warm forks, `packages/workspace/`, `advisor`)**: Build targeted end-to-end
     eval suites measuring whether the shipped and queued architecture changes
     improve task completion, latency, and cost in practice: `ModelRouter`
     failover and `QuotaGuard` recovery under synthetic `429`/throttle faults,
     `inproc://` warm `Context::fork` + ephemeral `:memory:` `Store` overhead vs.
-    `proc://` subprocess spawns, non-prescriptive `plugins/workspace/` worktree
+    `proc://` subprocess spawns, non-prescriptive `packages/workspace/` worktree
     isolation vs. shared `cwd`, and mid-turn `advisor` consultation +
     branch-local cache-sticky virtual-model routing — tracking `tokens_in`,
     `tokens_cached`, `tokens_out`, `cost_usd`, `turns`, and wall time alongside
     `eval compaction-bench`.
 -   **`[P0]` Swarm performance, ways-of-working & rework-efficiency evaluation
-    (`eval/`, `plugins/swarm/`)**: Continuously measure and audit how the
+    (`eval/`, `packages/swarm/`)**: Continuously measure and audit how the
     multi-agent swarm operates in practice — turning operational telemetry and
     before/after workflow ablations into repeatable evals (pairing measurement
     here with enforcement policy under [`swarm-and-pm.md`](swarm-and-pm.md)):
@@ -66,7 +66,7 @@ in [`reliability.md`](reliability.md)).
         verification latency, and ongoing fleet waste (unmerged approved
         backlog, idle worker/model-tier capacity, and leaked background or test
         processes).
--   **`[P1]` Ongoing & one-off experiment design (`eval/`, `plugins/swarm/`)**:
+-   **`[P1]` Ongoing & one-off experiment design (`eval/`, `packages/swarm/`)**:
     Define how to set up, run, and interpret both ongoing and one-off
     experiments over the `eval/` harness and multi-agent swarms (building on
     `eval run`, `eval grid`, `eval compare`, and `eval telemetry` without

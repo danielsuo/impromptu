@@ -2,7 +2,7 @@
 title: Side-Question Slash Command (/btw)
 status: draft
 summary: Ephemeral or side-thread /btw aside command for omnibox and CLI.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Side-Question Slash Command (`/btw`)
@@ -14,7 +14,7 @@ target standing role is idle.
 
 --------------------------------------------------------------------------------
 
-## 1. Store & HTTP Contract (`plugins/swarm`, `ui/src`)
+## 1. Store & HTTP Contract (`packages/swarm`, `ui/src`)
 
 -   **Atomic creation:** `POST /api/reply` accepts human-only, schema-hidden
     `side_question: true`, optional deterministic `branch_id`, and validated

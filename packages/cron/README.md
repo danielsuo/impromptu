@@ -34,7 +34,7 @@ true`, and blocking callbacks on `turn.start` and `cron._fire` with
     `kind = "cron_trigger"`, `id = "cron_trigger:<tenant_id>:<name>"`) and
     per-tenant `Source` listeners (`schedule`, `webhook`, `queue`,
     `websocket`, `mail`, `cdc`, `signal`, `quota_reset`) persisted in
-    `impromptu_store::Store`
+    `impromptu_core::state` (`Store` backend)
     and reconciled live via `Store::subscribe_all` + `Notify` (`src/runner.rs`)
     so schedule, filter, digest, and pause/resume updates take effect without
     restarting `impromptu-cron`.
@@ -68,8 +68,8 @@ cmd = "date"
 
 ## Build & Test
 
--   Library target: `:impromptu_cron` (`impromptu_core`, `impromptu_store`,
-    `schemars`, `serde`, `serde_json`, `tokio`, `tokio-util`)
+-   Library target: `:impromptu_cron` (`impromptu_core`, `schemars`, `serde`,
+    `serde_json`, `tokio`, `tokio-util`; `impromptu_store` is dev-only)
 -   Binary target: `:impromptu-cron` (`src/bin/cron.rs`)
 -   Behavioral tests: `:cron_test` (`tests/cron_test.rs`) and `:trigger_test`
     (`tests/trigger_test.rs`)

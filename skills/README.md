@@ -5,7 +5,7 @@ manuals loaded via `packages/skills/` (`SKILL.md` discovery) and `skills.json`.
 
 -   `create-package/`: Authoring, `.d.ts` codegen, validation, packing, and
     installation guide for Impromptu six-slot packages (`package.toml`,
-    `imp-bundle.toml`, `imp pkg`, `imp install`), plus the validated `race`
+    `imp-bundle.toml`, `imp pkg`, `imp pkg install`), plus the validated `race`
     test-fixture package under `create-package/fixtures/race/`.
 -   `explain/`: Literal, analogy-free top-down technical explanation skill.
 -   `hacking-impromptu/`: Live workspace introspection (`imp inspect`), Command

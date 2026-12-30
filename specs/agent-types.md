@@ -2,10 +2,18 @@
 title: First-Class Agent Types, Deployment & Chief of Staff
 status: active
 summary: Open-ended agent types, deployment bindings, and Chief of Staff RFC.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # First-Class Agent Types, Deployment & Chief of Staff (RFC)
+
+> **Architecture note (2026-12-30):** Following the Option B cutover
+> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
+> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> `imp/src/store_server.rs`); all LOC caps/ratchets (including
+> `ui_domain_api_loc`) are removed. Citations below to
+> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 Design proposal for describing, bundling, and deploying heterogeneous agents in
 Impromptu—from reusable archetypes (`worker`, `reviewer`) down to unique
@@ -37,7 +45,7 @@ Pair with `ARCHITECTURE.md`,
 2.  **`imp` is the runtime host, not `agents/imp`:** Lean into **heavy
     separation** via self-contained agent directory bundles (`agents/cos/`,
     `agents/dev/`, or external packages/repos) that own their `config.toml`,
-    prompts, `skills/`, local OOP/MCP `plugins/`, curated UI surfaces
+    prompts, `skills/`, local OOP/MCP `packages/`, curated UI surfaces
     (`ViewSpec`s/layouts), and private nested `agents/`—without duplicating
     `core/` or `imp/`.
 3.  **Agents can define their own agents:** Nested `agents/<parent>/agents/<c>/`
@@ -69,7 +77,7 @@ pieces are split across overlapping config tables, a closed CRUD enum, and a few
 critical isolation gaps. (Note: there is no top-level `config/` directory;
 configuration lives in `core/src/config.rs`, `core/src/stack.rs`,
 `imp/src/default_config.rs`, `imp/recipes/store_swarm.toml`,
-`plugins/services/src/policy/config.rs`, and operator `~/.config/impromptu/`.)
+`packages/services/src/policy/config.rs`, and operator `~/.config/impromptu/`.)
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -77,16 +85,16 @@ configuration lives in `core/src/config.rs`, `core/src/stack.rs`,
 
 | Area | What Exists Today (Verified) | Concrete Gap for Agent Types & `cos` |
 |---|---|---|
-| **`core/`** | `core/src/stack.rs`: `StackEntry`, `resolve_stack`, `merge_config_leaf_keys`, `validate_pinned_policies_unmodified`, `enforce_stack_mutation_policy`. `core/src/config.rs`: `match_role_entry`, `resolve_role_and_swarm_models`. `core/src/child.rs`: `is_sensitive_env_var`, `should_scrub_env_var`. | `resolve_stack` reads `config.toml` and `plugins/*/plugin.toml` and strips nested `stack` keys (`nested_stack_ignored`). Bundle loaders outside `core/` must flatten layers; `core/` needs **zero** new primitives. |
+| **`core/`** | `core/src/stack.rs`: `StackEntry`, `resolve_stack`, `merge_config_leaf_keys`, `validate_pinned_policies_unmodified`, `enforce_stack_mutation_policy`. `core/src/config.rs`: `match_role_entry`, `resolve_role_and_swarm_models`. `core/src/child.rs`: `is_sensitive_env_var`, `should_scrub_env_var`. | `resolve_stack` reads `config.toml` and `packages/*/plugin.toml` and strips nested `stack` keys (`nested_stack_ignored`). Bundle loaders outside `core/` must flatten layers; `core/` needs **zero** new primitives. |
 | **`imp/`** | `imp/src/builtins.rs`: `OSS_BUILTIN_PLUGIN_NAMES` links 20 1P OSS plugins in-process over `tokio::io::duplex` + `core::rpc` (line 1 doc comment still says 17). `imp/src/lib.rs`: `Agent` builder (`with_plugin_specs`, `with_remote_transport`, `hook`, etc.). `imp/src/wiring/store_swarm.rs`: `wire_store_agent_context`. | `wire_store_agent_context` eagerly reads `system_prompt_path` for *every* `[roles.*]` entry. Line 583 hardcodes `is_lead = (role == "lead")` to gate `TaskDispatchConfig` and `CapacityWatchdogConfig`. `inproc_child_authorizer` rebinds against the *parent's* `cfg` path. |
-| **`plugins/swarm/` (types & pools)** | `role_pool.rs`: `RolePoolConfig` (`[swarm.pools.<role>]`), `RoleLifecycle::{Standing, Scoped, Oneshot}`, `PoolScope::{Task, Thread}`, `PoolBinding::{TaskClaim, TaskReview, Role}`, `WorkspaceMode::{None, Isolated, Inherit}`, custom `command`/`args`/`env`, `build_pool_child_spec` (`IMP_*` env). `attention_cap.rs`: `AttentionCap` (open `idea` dedup + ceiling, `wake.deliver`). `spare_quota.rs`: `SpareQuota`. | Definition and deployment are conflated across `[roles.*]` and `[swarm.pools.*]`. `actors.rs:44` locks typed CRUD to `AgentRole::{Worker, Lead, Reviewer, Chat, Service}`. `spawn_ext.rs:120` (`validate_role`) special-cases `worker`/`lead`/`reviewer`. |
-| **`plugins/swarm/` (spawn & env)** | `spawn/mod.rs`: `inproc`, `proc` (default), `stdio`, `unix`, `agent`, plus `RemoteTransport` and `SpawnExtension`. `spawn/uri.rs`: `InprocOptions` (`ParentScoped`/`Detached`, `Warm`/`Cold`, `SharedInproc`/`Rpc`). `actor_bridge/relay.rs`: `mint_child_token`, `relay_wake_deliver`. | `spawn/inproc.rs` only calls `base.fork()` + `tokio::spawn` (no fresh `Context`, no dedicated OS thread; `Cold` still inherits parent plugins and can only *strip* tools). `process.rs:29` `SCRUBBED_PARENT_ENV` removes **only** `IMP_STORE_ADMIN_TOKEN` and `IMP_STORE_AUTH_TOKEN`—no `env_clear()` or `should_scrub_env_var`. `spawn_ext.rs:191` mirrors spawned actors into all `extra_stores`; `rebind_inproc_child_store` binds only `DEFAULT_STORE_ALIAS`. |
-| **`plugins/store/`** | `adapter.rs`: multi-store `StoreAttachment` (`alias`, `path`, `watch_*`, `primary`), `StoreConfig`; plus `StoreRouter`. `policy.rs`: `ProtectedWrites`, `mint_store_auth_token` (HMAC-SHA256 over `scope \|\| 0x00 \|\| principal`), `mint_delegated_tag_token`. `rpc_server.rs`: `StoreSessionAuth` checks `HelloParams.auth_token` and gates `store/commit` + `store/ensure_table`. | **Read-isolation gap:** `METHOD_STORE_READ` (`rpc_server.rs:1482`), `METHOD_STORE_TRY_READ_TABLE` (`:1494`), and `handle_watch` (`:1027`) do **not** consult `StoreSessionAuth` or filter by caller/tag/channel. `METHOD_STORE_OPEN_SIBLING` (`:1354`) lets any client open an existing regular sibling `.db` in the same directory. Tokens carry identity only (no `read_only`, tag scope, alias, or TTL). |
-| **`plugins/services/` & `turn/`** | `DoorClass::{Read, TwoWay, OneWay}` (`plugins/turn/src/turn/model.rs:164`). `RoleToolPolicyConfig` (`policy/config.rs`, `deny_unknown_fields`). `rbac.rs`: `channel_acls` (`owner_only_write`), `ScopedStoreGuard`. `elevations.rs`: `is_lead_role`. | `RoleToolPolicyConfig::default_for_role` covers only `chat`, `reviewer`, `worker`, `lead` (returns `None` for custom types like `cos` or `service`). `ScopedStoreGuard` sits above `rpc_server.rs`, not inside raw `store/read`/`store/watch`. |
-| **`plugins/cron/`** | `[[cron]]` interval + 5-field `CronExpr` (`schedule.rs`), Store-backed `cron_trigger` nodes (`cron_trigger_*` tools), `cron.signal` -> `cron._fire` -> `cron.tick`, `CronFilter`, `DigestConfig` (default 32 items / 8 KiB), `PresenceState` (idle backoff up to 3600s, 300s stale). | `CronExpr` is **UTC-only** (no IANA timezone or quiet hours). No non-overlapping `paced` scan loop, quiet-streak backoff, or multi-day inactivity pause. `open_store_from_hello` attaches one Store without explicit alias selection. `runner.rs` executes `cmd` via `bash -c`. |
-| **`plugins/knowledge/`** | Versioned Store-backed items + hybrid BM25 / Damerau-Levenshtein / trigram search. `memory.rs`: KV-cache-safe hydration, `<knowledge-decisions-delta>`, fenced `<knowledge-base-data>`, `provenance:owner-approved:`. `tools.rs`: `visibility:board` vs `visibility:owner_only`. | `memory.rs:103,735,744` sniffs `lead*`/`host_lead` (16 KiB vs 8 KiB cap) and `reviewer*` by string prefix. `visibility:owner_only` is enforced only in `knowledge` tools, not on raw `store/read`. |
-| **`plugins/skills/` & `skills/`** | `isolation.rs`: `no_global_skills` / `IMP_SKILLS_ISOLATED` / `IMP_NO_USER_SKILLS`. `discovery.rs`: `scope_agents_md_to_role`, `~/.config/impromptu/{agents,instructions}.md`. Repo `skills/`: `explain`, `hacking-impromptu`, `research`, `review`, `specify`, `verify`, `wayfinder`. | Role-section slicing and `resolve_role_settings` assume `[roles.*]`; bundles should supply their own `skills/` directory and optional `no_global_skills = true` cleanly. |
-| **`plugins/flywheel/`** | Leaf-mergeable `[flywheel]` config, `LandingGate` (`store.commit.before`), `WorkspaceCleaner` (`store.commit.after`), `ChannelPopulator`, bundled `skills/flywheel/`. | Great precedent for a domain plugin bundling skills + policy, but no cycle-time metrics extractor yet. |
+| **`packages/swarm/` (types & pools)** | `role_pool.rs`: `RolePoolConfig` (`[swarm.pools.<role>]`), `RoleLifecycle::{Standing, Scoped, Oneshot}`, `PoolScope::{Task, Thread}`, `PoolBinding::{TaskClaim, TaskReview, Role}`, `WorkspaceMode::{None, Isolated, Inherit}`, custom `command`/`args`/`env`, `build_pool_child_spec` (`IMP_*` env). `attention_cap.rs`: `AttentionCap` (open `idea` dedup + ceiling, `wake.deliver`). `spare_quota.rs`: `SpareQuota`. | Definition and deployment are conflated across `[roles.*]` and `[swarm.pools.*]`. `actors.rs:44` locks typed CRUD to `AgentRole::{Worker, Lead, Reviewer, Chat, Service}`. `spawn_ext.rs:120` (`validate_role`) special-cases `worker`/`lead`/`reviewer`. |
+| **`packages/swarm/` (spawn & env)** | `spawn/mod.rs`: `inproc`, `proc` (default), `stdio`, `unix`, `agent`, plus `RemoteTransport` and `SpawnExtension`. `spawn/uri.rs`: `InprocOptions` (`ParentScoped`/`Detached`, `Warm`/`Cold`, `SharedInproc`/`Rpc`). `actor_bridge/relay.rs`: `mint_child_token`, `relay_wake_deliver`. | `spawn/inproc.rs` only calls `base.fork()` + `tokio::spawn` (no fresh `Context`, no dedicated OS thread; `Cold` still inherits parent plugins and can only *strip* tools). `process.rs:29` `SCRUBBED_PARENT_ENV` removes **only** `IMP_STORE_ADMIN_TOKEN` and `IMP_STORE_AUTH_TOKEN`—no `env_clear()` or `should_scrub_env_var`. `spawn_ext.rs:191` mirrors spawned actors into all `extra_stores`; `rebind_inproc_child_store` binds only `DEFAULT_STORE_ALIAS`. |
+| **`packages/store/`** | `adapter.rs`: multi-store `StoreAttachment` (`alias`, `path`, `watch_*`, `primary`), `StoreConfig`; plus `StoreRouter`. `policy.rs`: `ProtectedWrites`, `mint_store_auth_token` (HMAC-SHA256 over `scope \|\| 0x00 \|\| principal`), `mint_delegated_tag_token`. `rpc_server.rs`: `StoreSessionAuth` checks `HelloParams.auth_token` and gates `store/commit` + `store/ensure_table`. | **Read-isolation gap:** `METHOD_STORE_READ` (`rpc_server.rs:1482`), `METHOD_STORE_TRY_READ_TABLE` (`:1494`), and `handle_watch` (`:1027`) do **not** consult `StoreSessionAuth` or filter by caller/tag/channel. `METHOD_STORE_OPEN_SIBLING` (`:1354`) lets any client open an existing regular sibling `.db` in the same directory. Tokens carry identity only (no `read_only`, tag scope, alias, or TTL). |
+| **`packages/services/` & `turn/`** | `DoorClass::{Read, TwoWay, OneWay}` (`packages/turn/src/turn/model.rs:164`). `RoleToolPolicyConfig` (`policy/config.rs`, `deny_unknown_fields`). `rbac.rs`: `channel_acls` (`owner_only_write`), `ScopedStoreGuard`. `elevations.rs`: `is_lead_role`. | `RoleToolPolicyConfig::default_for_role` covers only `chat`, `reviewer`, `worker`, `lead` (returns `None` for custom types like `cos` or `service`). `ScopedStoreGuard` sits above `rpc_server.rs`, not inside raw `store/read`/`store/watch`. |
+| **`packages/cron/`** | `[[cron]]` interval + 5-field `CronExpr` (`schedule.rs`), Store-backed `cron_trigger` nodes (`cron_trigger_*` tools), `cron.signal` -> `cron._fire` -> `cron.tick`, `CronFilter`, `DigestConfig` (default 32 items / 8 KiB), `PresenceState` (idle backoff up to 3600s, 300s stale). | `CronExpr` is **UTC-only** (no IANA timezone or quiet hours). No non-overlapping `paced` scan loop, quiet-streak backoff, or multi-day inactivity pause. `open_store_from_hello` attaches one Store without explicit alias selection. `runner.rs` executes `cmd` via `bash -c`. |
+| **`packages/knowledge/`** | Versioned Store-backed items + hybrid BM25 / Damerau-Levenshtein / trigram search. `memory.rs`: KV-cache-safe hydration, `<knowledge-decisions-delta>`, fenced `<knowledge-base-data>`, `provenance:owner-approved:`. `tools.rs`: `visibility:board` vs `visibility:owner_only`. | `memory.rs:103,735,744` sniffs `lead*`/`host_lead` (16 KiB vs 8 KiB cap) and `reviewer*` by string prefix. `visibility:owner_only` is enforced only in `knowledge` tools, not on raw `store/read`. |
+| **`packages/skills/` & `skills/`** | `isolation.rs`: `no_global_skills` / `IMP_SKILLS_ISOLATED` / `IMP_NO_USER_SKILLS`. `discovery.rs`: `scope_agents_md_to_role`, `~/.config/impromptu/{agents,instructions}.md`. Repo `skills/`: `explain`, `hacking-impromptu`, `research`, `review`, `specify`, `verify`, `wayfinder`. | Role-section slicing and `resolve_role_settings` assume `[roles.*]`; bundles should supply their own `skills/` directory and optional `no_global_skills = true` cleanly. |
+| **`packages/flywheel/`** | Leaf-mergeable `[flywheel]` config, `LandingGate` (`store.commit.before`), `WorkspaceCleaner` (`store.commit.after`), `ChannelPopulator`, bundled `skills/flywheel/`. | Great precedent for a domain plugin bundling skills + policy, but no cycle-time metrics extractor yet. |
 | **`ui/`** | `api_agents.rs` (`/api/agents`), `api.rs` (`/api/roles/pools`), `surface_verify.rs` (Tier-2 zero-JS `ViewSpec` v1, closed 12-atom union, `surfaceTainted` clamping), `ui_construct.rs`, `standalone_assets.rs` (`*.view.json`), `oop_widgets`/`oop_layouts`, `<imp-frame>` (`/api/frame/{cap}`). | `api_agents.rs:598,775,907` rejects any role outside `AgentRole::ALL`. `api.rs:593` hardcodes `row.has_role("lead")` for sort rank; `ui/src/lib.rs:2050` sets `is_lead: true`. |
 
 <!-- mdformat on -->
@@ -100,8 +108,8 @@ configuration lives in `core/src/config.rs`, `core/src/stack.rs`,
     (`imp/src/wiring/store_swarm.rs:583`, `spawn/inproc.rs:265,674`,
     `actor_bridge/store_wiring.rs:281,1198`, `actor_bridge/relay.rs:686`,
     `actor_bridge/spawn_ext.rs:34,129`, `task_dag.rs:488`, `role_fork.rs:1420`,
-    `plugins/knowledge/src/memory.rs:103,744`,
-    `plugins/services/src/policy/config.rs:87`, `ui/src/api.rs:593`). A `cos`
+    `packages/knowledge/src/memory.rs:103,744`,
+    `packages/services/src/policy/config.rs:87`, `ui/src/api.rs:593`). A `cos`
     agent cannot cleanly supervise its own sub-swarm or get a 16 KiB KB budget
     without pretending to be `"lead"`.
 2.  **Fork-only `inproc`:** Two genuinely different `imp` types (say, a
@@ -181,8 +189,8 @@ uri = "https://triage.internal.example/events"
 
 **How `imp` bundles flatten onto `core::stack` (zero `core/` edits):** Because
 `core/src/stack.rs` ignores nested `stack` keys inside a layer
-(`nested_stack_ignored`), the bundle resolver in `plugins/swarm/` (or
-`plugins/services/`) resolves `extends` (cycle-checked, max depth 8) and
+(`nested_stack_ignored`), the bundle resolver in `packages/swarm/` (or
+`packages/services/`) resolves `extends` (cycle-checked, max depth 8) and
 overlays into a flat, bottom-to-top `Vec<StackEntry>`:
 
 ```text
@@ -198,7 +206,7 @@ For each bundle directory, the resolver translates sibling conventions
 (`skills/`, `ui/panes/`, `ui/windows/`, `tools/`) into explicit
 `[skills].paths`, `[panes].paths`, `[windows].paths`, and `[tools].paths`
 entries, while `core::stack::resolve_stack` already handles `config.toml` and
-`plugins/*/plugin.toml` natively and checks
+`packages/*/plugin.toml` natively and checks
 `validate_pinned_policies_unmodified` so upper layers can never disable pinned
 lower-layer policy groups.
 
@@ -220,10 +228,10 @@ minimal operations (reusing `core::rpc` v1 and existing `IMP_*` conventions):
     `handles = ["agent:<id>", ...]` with persisted `since_seq` cursor, (b) read
     NDJSON `Event` lines on `stdin` (`protocol = "stdio-v1"`, no Store needed),
     or (c) accept `POST /events` (for `unix://` / `http(s)://` endpoints via
-    `plugins/net/` and `ActorBridge::relay_wake_deliver`).
+    `packages/net/` and `ActorBridge::relay_wake_deliver`).
 3.  **Heartbeat & shutdown:** Standing/scoped actors emit a bounded
     `store/commit` touching `agent:<id>`'s heartbeat metadata (matching
-    `touch_actor_heartbeat` in `plugins/swarm/src/actors.rs`) every `30s` (or
+    `touch_actor_heartbeat` in `packages/swarm/src/actors.rs`) every `30s` (or
     rely on supervisor PID liveness when Store-less). On `SIGTERM`, finish or
     checkpoint within `stop_grace` and exit `0`.
 4.  **Commit & completion:** Mutate state via `store/commit` with CAS
@@ -264,7 +272,7 @@ minimal operations (reusing `core::rpc` v1 and existing `IMP_*` conventions):
     `/api/agents` + `/api/deployments`, and tests to `[agents.*]` /
     `[deploy.*]`.
 3.  Delete `AgentRole`, the `[roles.*]`/`[swarm.pools.*]` shim, and
-    `plugins/`/`imp/` role-resolution helpers in one follow-up change (keeping
+    `packages/`/`imp/` role-resolution helpers in one follow-up change (keeping
     only the `handles` routing mechanism; leave `core/src/config.rs` untouched
     unless removing `match_role_entry` / `resolve_role_and_swarm_models` in a
     separate owner-approved `core/` cleanup).
@@ -291,9 +299,9 @@ agent packages** under `agents/`: `agents/cos/` (Chief of Staff) and
 
 | Option | Layout | Separation & Ownership | Build / Runtime Cost | Verdict |
 |---|---|---|---|---|
-| **1. Light overlays** | Shared `plugins/*`, `skills/*`, plus `imp/recipes/cos.toml` | Weak. `cos`-only plugins, prompts, and views pollute shared `plugins/` and `ui/`; every `imp` build sees `cos` churn. | Lowest upfront; single binary, single config loader. | Reject — fails once `cos` owns distinct plugins, views, and sub-agents. |
+| **1. Light overlays** | Shared `packages/*`, `skills/*`, plus `imp/recipes/cos.toml` | Weak. `cos`-only plugins, prompts, and views pollute shared `packages/` and `ui/`; every `imp` build sees `cos` churn. | Lowest upfront; single binary, single config loader. | Reject — fails once `cos` owns distinct plugins, views, and sub-agents. |
 | **2. `agents/cos` + `agents/imp`** | Move `imp` persona/binary into `agents/imp/` beside `agents/cos/` | Confusing. Either duplicates runtime wiring or forces `agents/cos` to depend sideways on sibling `agents/imp`. | High churn against protected `imp/` root and DAG invariants. | Reject — breaks `imp = core + plugins` layering. |
-| **3. Shared `imp` host + self-contained bundles** | `imp/` stays host; `agents/cos/` and `agents/dev/` each own `config.toml`, `prompt.md`, `skills/`, `plugins/`, `ui/`, `agents/`. Same contract works for external dirs/repos. | **Strong.** Zero `cos` code in `core/`, `imp/`, `ui/`, or `plugins/`. Deleting or extracting `agents/cos/` to its own repo is a single `mv`. | Low–medium. Reuses `imp` binary + 20 built-in 1P plugins; `cos`-local plugins run OOP (`core::rpc` v1) or MCP, with optional thin compiled binary profile later. | **Recommended.** Honors heavy separation without duplicating the runtime. |
+| **3. Shared `imp` host + self-contained bundles** | `imp/` stays host; `agents/cos/` and `agents/dev/` each own `config.toml`, `prompt.md`, `skills/`, `packages/`, `ui/`, `agents/`. Same contract works for external dirs/repos. | **Strong.** Zero `cos` code in `core/`, `imp/`, `ui/`, or `packages/`. Deleting or extracting `agents/cos/` to its own repo is a single `mv`. | Low–medium. Reuses `imp` binary + 20 built-in 1P plugins; `cos`-local plugins run OOP (`core::rpc` v1) or MCP, with optional thin compiled binary profile later. | **Recommended.** Honors heavy separation without duplicating the runtime. |
 | **4. Separate repo + separate binary per agent (day 1)** | Standalone `impromptu-cos` repo linking `impromptu` crate, separate release/deploy pipeline | Maximum. Independent versioning, ACLs, and release cadence. | Highest upfront: cross-repo lockstep while `core::rpc` / `[agents.*]` / `Store` contracts evolve, duplicated CI & promotion tooling. | Defer as a **zero-rewrite exit ramp** from Option 3 once `agents/cos/` stabilizes or needs separate repo ACLs. |
 
 <!-- mdformat on -->
@@ -305,7 +313,7 @@ agent packages** under `agents/`: `agents/cos/` (Chief of Staff) and
 ```text
 impromptu/
 ├── core/                         # Ring 0: frozen microkernel (unchanged)
-├── plugins/                      # Ring 1a: shared 1P plugins (>= 2 consumers)
+├── packages/                      # Ring 1a: shared 1P plugins (>= 2 consumers)
 ├── imp/                          # Thin runtime host binary + Agent builder
 ├── ui/                           # Generic HTTP+SSE shell + ViewSpec verifier
 ├── skills/                       # Shared generic skills (verify, review, ...)
@@ -315,7 +323,7 @@ impromptu/
 │   │   ├── config.toml           # Standard imp config (no agent.toml!)
 │   │   ├── prompt.md             # System prompt (via system_prompt_path)
 │   │   ├── skills/               # cos-only skills (pulse-triage, retro, ...)
-│   │   ├── plugins/              # cos-owned OOP (plugin.toml) / tool plugins
+│   │   ├── packages/              # cos-owned OOP (plugin.toml) / tool plugins
 │   │   │   ├── cos_pulse/        #   dir == manifest name (validate_plugin_dir_name)
 │   │   │   └── workflow_metrics/ #   plugin.toml + deterministic extractor
 │   │   ├── ui/                   # Curated cos surfaces (Tier 1-3)
@@ -331,7 +339,7 @@ impromptu/
 │       ├── reviewer/             #   config.toml + prompt.md
 │       └── chat/                 #   config.toml + prompt.md
 └── <vendor>/                     # Ring 1b: isolated downstream overlay (non-OSS)
-    └── agents/cos/               #   config.toml + vendor plugins/skills/MCP
+    └── agents/cos/               #   config.toml + vendor packages/skills/MCP
                                   #   (mail, chat, calendar, internal VCS/CI)
 
 ~/.config/impromptu/              # Ring 3a: operator personal overlay
@@ -341,9 +349,9 @@ impromptu/
 ```
 
 **Strict bundle-isolation rule (enforced in `verifiers/doctor.sh`):** `core/`,
-`imp/`, `plugins/`, and `ui/` must **never** import or reference `agents/*`.
+`imp/`, `packages/`, and `ui/` must **never** import or reference `agents/*`.
 Sibling bundles (`agents/cos/` and `agents/dev/`) must **never** import each
-other's `plugins/` or private `agents/`. OSS `agents/*` must stay 100% free of
+other's `packages/` or private `agents/`. OSS `agents/*` must stay 100% free of
 vendor identifiers; vendor connectors live strictly in `<vendor>/agents/cos/`
 and merge via the `[[stack]]` order in Section 2.1.
 
@@ -356,8 +364,8 @@ and merge via the `[[stack]]` order in Section 2.1.
     plugins are never loaded into `worker` or `reviewer` processes. Keep
     `agents/cos/plugins/*` as **optional/separate** build targets (not linked
     into `imp`) so `imp` compile times and binary size stay flat.
--   **Promotion rule to shared `plugins/`:** Promote a plugin out of
-    `agents/cos/plugins/` into `plugins/` **only** when (a) at least two
+-   **Promotion rule to shared `packages/`:** Promote a plugin out of
+    `agents/cos/plugins/` into `packages/` **only** when (a) at least two
     unrelated agent bundles use it, or (b) it requires an in-process engine seam
     unavailable over `core::rpc` v1.
 -   **Compiled-in binary profiles (opt-in optimization, not default):** If an
@@ -372,7 +380,8 @@ and merge via the `[[stack]]` order in Section 2.1.
 
 ### 3.5 Curated UI Surfaces in Agent Bundles
 
-Because `plugins/` and `ui/{panes,windows}/` travel inside the bundle, `cos` can
+Because `packages/` and `ui/{panes,windows}/` travel inside the bundle, `cos`
+can
 ship an opinionated surface distinct from software-dev kanban/trace views:
 *decisions waiting on you*, *staged drafts to approve*, *open pulse flags &
 commitments*, *workflow-improvement proposals (with preview/undo)*, and
@@ -511,7 +520,7 @@ primary = true
 
 A `[deploy.<name>]` whose `type` names a composed peer-runtime `[agents.<id>]`
 profile (`[contracts] agent_runtime = 1`) is validated fail-closed as a
-standing deployment supervised by `plugins/agents` (skipped by native role
+standing deployment supervised by `packages/agents` (skipped by native role
 pools; see [`agent-runtimes.md`](agent-runtimes.md)). It accepts optional
 `principal`, `handles` (e.g. `role:lead`, `type:<id>`), `leads` channel
 bindings, `cwd` or `workspace = { source_cwd = "..." }`, `restart`, and
@@ -539,9 +548,10 @@ bindings, `cwd` or `workspace = { source_cwd = "..." }`, `restart`, and
 
 ### 5.2 Fresh `inproc` Builder (Without Breaking the Crate DAG)
 
-`plugins/swarm/` (Layer 3) cannot depend on `imp/` (Layer 4). Mirroring the
+`packages/swarm/` (Layer 3) cannot depend on `imp/` (Layer 4). Mirroring the
 existing `InprocChildAuthorizer` callback on `SpawnConfig`
-(`plugins/swarm/src/spawn/types.rs:522`), add an optional `InprocContextFactory`
+(`packages/swarm/src/spawn/types.rs:522`), add an optional
+`InprocContextFactory`
 trait/callback on `SpawnConfig`:
 
 -   `imp/` injects the factory at startup; given a resolved `AgentType` bundle
@@ -561,7 +571,7 @@ trait/callback on `SpawnConfig`:
 
 ### 5.3 Closing the `proc://` Credential Leak
 
-Replace `SCRUBBED_PARENT_ENV`'s 2-key denylist (`plugins/swarm/src/process.rs`)
+Replace `SCRUBBED_PARENT_ENV`'s 2-key denylist (`packages/swarm/src/process.rs`)
 with **allowlist-first** environment construction whenever `proc://` or
 `stdio://` spawns an agent:
 
@@ -600,7 +610,7 @@ with **allowlist-first** environment construction whenever `proc://` or
 
 | Option | Architecture | Privacy & Privilege Boundary | Main-Swarm Integration | Complexity & Failure Modes | Verdict |
 |---|---|---|---|---|---|
-| **A. Single main Store + namespaces/ACLs** | Everything (`cos` memory, drafts, sweep logs, `cos/*` sub-agents) lives in `main` `store.db` under `ns:cos` / `visibility:owner_only`. | **Weak today.** `store/read`, `store/try_read_table`, and `store/watch` are unfiltered in `rpc_server.rs`; one ACL bug leaks private notes/comms to every worker. | Seamless: single cursor, atomic cross-node CAS, one UI view. | Requires full row/tag/edge/event/table read-ACL engine inside `plugins/store/`; `cos` 10-min sweep churn bloats `main`'s event log and `knowledge` index. | Reject as primary boundary for personal `cos` state. |
+| **A. Single main Store + namespaces/ACLs** | Everything (`cos` memory, drafts, sweep logs, `cos/*` sub-agents) lives in `main` `store.db` under `ns:cos` / `visibility:owner_only`. | **Weak today.** `store/read`, `store/try_read_table`, and `store/watch` are unfiltered in `rpc_server.rs`; one ACL bug leaks private notes/comms to every worker. | Seamless: single cursor, atomic cross-node CAS, one UI view. | Requires full row/tag/edge/event/table read-ACL engine inside `packages/store/`; `cos` 10-min sweep churn bloats `main`'s event log and `knowledge` index. | Reject as primary boundary for personal `cos` state. |
 | **B. Hybrid dual-Store (`main` + private `cos` Store)** | `cos` is a first-class peer actor in `main` **and** owns a private `cos` Store in a separate `0700` dir, socket, and HMAC secret (plus optional extra project Stores). | **Strong by construction.** Workers never hold a path, socket, or token for `cos/store.db`; `open_sibling` cannot reach it. Also survives `main` resets/snapshots without leaking private data. | Native: `cos` reads/watches `main`, replies in threads, creates `pulse` threads, and delegates via `main` tasks with zero sync daemon. | No cross-Store atomic CAS (acceptable: `cos` records `main` node IDs + `client_op_id` idempotently). Multi-store `StoreRouter` already exists; needs explicit `store` alias in `cron`/`knowledge` and `mirror_children = false`. | **Recommended.** |
 | **C. Separate Store + sync bridge** | `cos` only talks to `cos/store.db`; a bridge mirrors selected `main` tasks/events in and `cos` posts out. | Strong, same as B. | Indirect: stale snapshots, duplicate IDs, bridge lag, and custom conflict/loop resolution. | Highest ongoing maintenance; reinvents `StoreAttachment` + `StoreWatcher` for no extra security over B. | Reject. |
 
@@ -643,7 +653,7 @@ with **allowlist-first** environment construction whenever `proc://` or
 ```
 
 **Why a separate directory is mandatory:** `METHOD_STORE_OPEN_SIBLING`
-(`plugins/store/src/rpc_server.rs:1354`) allows any client connected to a Store
+(`packages/store/src/rpc_server.rs:1354`) allows any client connected to a Store
 socket to open any existing regular `.db` file in the primary Store's parent
 directory. Placing `cos.db` next to `main/store.db` would bypass separation;
 `cos/store.db` **must** sit in its own `0700` directory with its own daemon
@@ -690,7 +700,7 @@ that works:
 ### 6.4 Prerequisite Store RPC Hardening (Token v2)
 
 Before handing a `main` or `cos` socket to lower-trust sub-agents, harden
-`plugins/store/src/rpc_server.rs` and `policy.rs` (slice `M0.3`):
+`packages/store/src/rpc_server.rs` and `policy.rs` (slice `M0.3`):
 
 -   **Authenticate reads & watches:** Require an authenticated
     `StoreSessionAuth` on `store/read`, `store/try_read_table`, and
@@ -789,7 +799,7 @@ every_secs = 600
 min_pace_secs = 60
 quiet_streak_runs = 3                     # 3 quiet runs -> stretch interval
 quiet_streak_delay_secs = 1800
-presence_backoff = true                   # reuses plugins/cron PresenceState
+presence_backoff = true                   # reuses packages/cron PresenceState
 probe_rpc = "workflow_metrics/hygiene_check"
 filter = { non_empty = true, json_fields = { has_findings = true } }
 
@@ -989,12 +999,12 @@ slices.
 
 | Slice | Scope (Primary Paths) | Deliverable & Test Oracle | Blocks |
 |---|---|---|---|
-| **M0.1** | `plugins/swarm/`, `plugins/services/`, `plugins/knowledge/`, `ui/src/api_agents.rs`, `ui/src/api.rs`, `imp/src/wiring/store_swarm.rs` *(protected `imp/`)* | Replace 5-variant `AgentRole` with open-ended `AgentTypeId`; replace hardcoded `is_lead`/`reviewer`/`node_watch`/`kb_budget_bytes` checks with explicit config fields; fail-closed `RoleToolPolicyConfig` default (`max_door = "read"`). Unit + API tests create/update a custom `cos` type. | M0.2 |
-| **M0.2** | `plugins/swarm/`, `plugins/services/`, `imp/recipes/`, `imp/src/wiring/` *(protected `imp/`)* | Unified `[agents.<id>]` (`imp` bundle / `exec` / `endpoint`, `extends`, nested `agents/`) + `[deploy.<name>]` + flat `StackEntry` bundle resolver + temporary `[roles.*]`/`[swarm.pools.*]` shim (delete shim in `M0.2b` after migrating callers). Test cycle detection, pinned-policy preservation, and lexical sub-agent scoping. | M1.1 |
-| **M0.3** | `plugins/store/`, `plugins/swarm/src/{process.rs,spawn/,actor_bridge/}` | `proc`/`stdio` `env_clear()` + `env_passthrough` allowlist + trust-domain lattice check; `rpc_server.rs` auth on `store/read`, `store/try_read_table`, `store/watch`; `open_sibling` allowlist; v2 caveat HMAC tokens (`ro`/`rw`, `read_tags_deny`, `exp_ms`); `mirror_children = false`. Security tests prove a `ro` worker cannot read `visibility:owner_only`, open sibling DBs, mutate, or inherit parent secrets. | M1.1 |
-| **M0.4** | `plugins/swarm/src/spawn/`, `imp/src/wiring/` *(protected `imp/`)* | `InprocContextFactory` (`mode = "fresh"`), `executor = "task" \| "thread"`, same-trust-domain guard, plus `actor-v1` external-process contract test using a tiny non-`imp` script. *(Also fix stale "17" -> "20" comment in `imp/src/builtins.rs`.)* | Optional for M1 |
-| **M0.5** | `plugins/cron/` | IANA `timezone`, `quiet_hours`, `non_overlapping` lease, `mode = "paced"` + `quiet_streak` backoff, `inactivity_pause_days`, shell-free `probe_rpc` pre-filter hook, and explicit `store` alias for `cron_trigger` nodes. Deterministic fake-clock tests incl. DST and 7d pause/resume. | M1.2 |
-| **M1.1** | `agents/cos/`, `plugins/knowledge/` (explicit `store` alias), `verifiers/doctor.sh` | `agents/cos/{README.md,config.toml,prompt.md,skills/}` + dual-Store `[deploy.cos]` (separate `0700` dir/socket/secret for `cos`, `main` attached, `fs`/`shell` off) + `doctor.sh` check forbidding `core`/`imp`/`plugins`/`ui` -> `agents/*` and cross-bundle imports. | M1.2, M1.3 |
+| **M0.1** | `packages/swarm/`, `packages/services/`, `packages/knowledge/`, `ui/src/api_agents.rs`, `ui/src/api.rs`, `imp/src/wiring/store_swarm.rs` *(protected `imp/`)* | Replace 5-variant `AgentRole` with open-ended `AgentTypeId`; replace hardcoded `is_lead`/`reviewer`/`node_watch`/`kb_budget_bytes` checks with explicit config fields; fail-closed `RoleToolPolicyConfig` default (`max_door = "read"`). Unit + API tests create/update a custom `cos` type. | M0.2 |
+| **M0.2** | `packages/swarm/`, `packages/services/`, `imp/recipes/`, `imp/src/wiring/` *(protected `imp/`)* | Unified `[agents.<id>]` (`imp` bundle / `exec` / `endpoint`, `extends`, nested `agents/`) + `[deploy.<name>]` + flat `StackEntry` bundle resolver + temporary `[roles.*]`/`[swarm.pools.*]` shim (delete shim in `M0.2b` after migrating callers). Test cycle detection, pinned-policy preservation, and lexical sub-agent scoping. | M1.1 |
+| **M0.3** | `packages/store/`, `packages/swarm/src/{process.rs,spawn/,actor_bridge/}` | `proc`/`stdio` `env_clear()` + `env_passthrough` allowlist + trust-domain lattice check; `rpc_server.rs` auth on `store/read`, `store/try_read_table`, `store/watch`; `open_sibling` allowlist; v2 caveat HMAC tokens (`ro`/`rw`, `read_tags_deny`, `exp_ms`); `mirror_children = false`. Security tests prove a `ro` worker cannot read `visibility:owner_only`, open sibling DBs, mutate, or inherit parent secrets. | M1.1 |
+| **M0.4** | `packages/swarm/src/spawn/`, `imp/src/wiring/` *(protected `imp/`)* | `InprocContextFactory` (`mode = "fresh"`), `executor = "task" \| "thread"`, same-trust-domain guard, plus `actor-v1` external-process contract test using a tiny non-`imp` script. *(Also fix stale "17" -> "20" comment in `imp/src/builtins.rs`.)* | Optional for M1 |
+| **M0.5** | `packages/cron/` | IANA `timezone`, `quiet_hours`, `non_overlapping` lease, `mode = "paced"` + `quiet_streak` backoff, `inactivity_pause_days`, shell-free `probe_rpc` pre-filter hook, and explicit `store` alias for `cron_trigger` nodes. Deterministic fake-clock tests incl. DST and 7d pause/resume. | M1.2 |
+| **M1.1** | `agents/cos/`, `packages/knowledge/` (explicit `store` alias), `verifiers/doctor.sh` | `agents/cos/{README.md,config.toml,prompt.md,skills/}` + dual-Store `[deploy.cos]` (separate `0700` dir/socket/secret for `cos`, `main` attached, `fs`/`shell` off) + `doctor.sh` check forbidding `core`/`imp`/`plugins`/`ui` -> `agents/*` and cross-bundle imports. | M1.2, M1.3 |
 | **M1.2** | `agents/cos/plugins/cos_pulse/`, `agents/cos/agents/pulse-scanner/` | OOP `cos_pulse` plugin: ephemeral run token, `pulse_{list,add,update,close,snooze}`, hard caps, `30s` reconciliation against `main` `pulse` threads, append-only `cos.reaction` log, FIFO feedback delta, deterministic dismissal suppression, and `preference` Knowledge distillation. | M1.4 |
 | **M1.3** | `agents/cos/plugins/workflow_metrics/`, `agents/cos/agents/workflow-auditor/` | Deterministic stage-by-stage `p50`/`p90` cycle-time extractor (1h overlap dedup cursor) + `work-hygiene` sweep (stall vs queued wait, shared `30m`/`60m` cooldowns) + `oneshot` `main`-`ro` `cos/workflow-auditor` emitting `<= 3` previewable/undoable proposals. Replay test against synthetic `StoreEvent` fixtures. | M1.4 |
 | **M1.4** | `agents/cos/ui/`, `ui/` (bundle asset mount) | After M1.2–M1.3 dogfooding: mount active-deployment bundle `ui/{panes,windows}/` and ship the first verified Tier-2 `pulse.view.json` (open flags, waiting decisions, workflow proposals with approve/dismiss/undo). | M2+ |

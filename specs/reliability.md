@@ -2,7 +2,7 @@
 title: Reliability Engineering Stack
 status: draft
 summary: Five reliability levers, action items, and scoreboard metrics.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Reliability Engineering Stack
@@ -54,8 +54,8 @@ jumps from `~95%` to **`100%`**.
 -   **Live at HEAD:** `core/` C0 single-event write-before-emit
     (`core/src/kernel.rs`), closed-vocabulary `ViewSpec` JSON
     (`ui/core/view_spec.ts`) + `ui/src/surface_verify.rs`, deterministic
-    `ToolPolicy` + taint clamping (`plugins/services/src/policy/`),
-    `plugins/turn/` step loop, and `verifiers/doctor.sh --strict` invariant
+    `ToolPolicy` + taint clamping (`packages/services/src/policy/`),
+    `packages/turn/` step loop, and `verifiers/doctor.sh --strict` invariant
     gates.
 -   **`[P0]` Grammar-constrain & schema-lock agent-generated surfaces:** Enforce
     strict JSON Schema / `ViewSpec` validation at every `ui_construct`,
@@ -63,9 +63,9 @@ jumps from `~95%` to **`100%`**.
     `core/src/plugin/`), eliminating prompt-only formatting and layout rules.
 -   **`[P0]` Close deterministic dispatch, retry & model-routing state machines
     in Rust:** Complete `StepDecision::{Retry, Park, Fail}`
-    (`plugins/turn/src/step.rs`, `plugins/turn/src/turn/`) and `ModelRouter` /
+    (`packages/turn/src/step.rs`, `packages/turn/src/turn/`) and `ModelRouter` /
     `QuotaGuard` / `Context::fork` model
-    inheritance (`plugins/models/`, `plugins/swarm/`) so failover, slot swaps,
+    inheritance (`packages/models/`, `packages/swarm/`) so failover, slot swaps,
     and retry budgets never depend on prompt adherence.
 -   **`[P1]` Shift recurring review catches left into `verifiers/doctor.sh`:**
     Whenever code review or an incident catches the same structural invariant
@@ -85,12 +85,12 @@ cannot pass on broken logic.
 -   **Live at HEAD:** Four-stage `verifiers/` pipeline (`doctor.sh --strict` ->
     `compile.sh` -> `test.sh` -> `mutants.sh`), fail-closed browser CDP
     (`IMP_REQUIRE_CDP=1`), `Store::simulate_scratch` / `/api/inspect/scratch`,
-    and `AutoUpdateRunner` (`plugins/services/src/auto_update.rs`).
+    and `AutoUpdateRunner` (`packages/services/src/auto_update.rs`).
 -   **`[P0]` Strengthen behavioral oracles & mutation testing (`mutants.sh`):**
     Require Two-Edit behavioral tests (fail when behavior breaks, pass when
     internals refactor) and run `cargo mutants --in-diff`
-    (`verifiers/mutants.sh`) across `core/`, `plugins/services/src/policy/`,
-    `plugins/store/`, `plugins/turn/`, and `plugins/swarm/` so tautological
+    (`verifiers/mutants.sh`) across `core/`, `packages/services/src/policy/`,
+    `packages/store/`, `packages/turn/`, and `packages/swarm/` so tautological
     tests cannot pass on mutated logic.
 -   **`[P0]` Enforce fail-closed canary & pre-swap promotion gates:** Require
     candidate `--build-info` smoke, isolated ephemeral `/healthz` + `/readyz` +
@@ -111,9 +111,9 @@ taxonomy, bounded concurrency, and automatic rollback/reaping of orphaned
 workers and background jobs.
 
 -   **Live at HEAD:** `Store` CAS `Precondition` / `CommitOp`, PGID process
-    reaping (`plugins/swarm/src/process.rs`), `StructuredModelError`
-    (`plugins/turn/src/policy.rs`), `ProtectedWrites` (`plugins/store/`), and
-    `plugins/workspace/` (`GitWorktree`, `TempDir`).
+    reaping (`packages/swarm/src/process.rs`), `StructuredModelError`
+    (`packages/turn/src/policy.rs`), `ProtectedWrites` (`packages/store/`), and
+    `packages/workspace/` (`GitWorktree`, `TempDir`).
 -   **`[P0]` Codify a transient-vs-permanent error taxonomy:** Separate
     retryable transient faults (rate limits, timeouts, transport drops, and lock
     contention exiting with `EX_TEMPFAIL` = `75`) from permanent schema, auth,
@@ -127,11 +127,11 @@ workers and background jobs.
 -   **`[P0]` Ship SHA-256 `.lkg` / `.lkg.prev` rollback + `VACUUM INTO`
     pre-migration snapshots:** Deliver two-level verified rollback and `N-1`
     backward-compatible `Store`/`Tape` schemas (`specs/self-hosting-tiers.md`),
-    plus automatic `plugins/cron/` job reaping when owning widgets, windows, or
+    plus automatic `packages/cron/` job reaping when owning widgets, windows, or
     actors are deleted ([`blocks.md`](blocks.md)).
 -   **`[P1]` Bound concurrency, path locks & external side-effect keys:** Keep
     `SpawnLimits`, `AttentionCap`, and `TaskDag` path locks strict, isolate
-    multi-agent edits in `plugins/workspace/`, and defer external `OneWay`
+    multi-agent edits in `packages/workspace/`, and defer external `OneWay`
     actions to post-commit `.after` hooks with idempotency keys.
 
 ### Lever 4 — Context & State Hygiene (Eliminate Silent Drift)
@@ -142,7 +142,7 @@ inputs from instructions (taint clamping), and ban silent fallbacks.
 
 -   **Live at HEAD:** `Store` (`Node`, `Edge`, `StoreEvent`, `store_table!`),
     `clampTaintedManifest` / `STATE_POLICY_TAINT`
-    (`plugins/services/src/policy/`), `plugins/compaction/`, and
+    (`packages/services/src/policy/`), `packages/compaction/`, and
     `specs/code-style.md` banning silent `.unwrap_or_default()` on config or
     file parses.
 -   **`[P0]` Ban silent model, config & state fallbacks:** Audit `ModelRouter`,
@@ -152,13 +152,13 @@ inputs from instructions (taint clamping), and ban silent fallbacks.
     while displaying another or masking missing config with defaults.
 -   **`[P0]` Enforce `Store`-canonical state & untrusted-data isolation:** Keep
     widget inputs, task/goal DAGs, and session branch state
-    (`plugins/models/src/virtual_model.rs`) canonical in `Store`, and enforce
+    (`packages/models/src/virtual_model.rs`) canonical in `Store`, and enforce
     `<untrusted_data>` framing plus Ring 2/3b taint clamping
     (`specs/concentric-trust-rings.md`) before untrusted diffs or threads reach
     tool-enabled turns.
 -   **`[P1]` Preserve deterministic compaction `Receipts` & bounded schemas:**
     Extract exact IDs, file paths, commit hashes, and command outcomes via
-    deterministic regex `Receipts` across `plugins/compaction/`, and defer
+    deterministic regex `Receipts` across `packages/compaction/`, and defer
     non-core MCP/plugin tool schemas behind `auto:N` thresholds so context
     windows stay lean and drift-free.
 
@@ -177,7 +177,8 @@ reviewer catches a `P0`/`P1`, or a canary trips:
 
 -   **`[P0]` Automate failure-to-regression capture:** Route every `TwoWay`
     undo, `Fix with Impromptu` trigger, `ReviewGate` `P0`/`P1` rejection, canary
-    rollback, and `plugins/tape/src/friction.rs` loop into reproducible eval
+    rollback, and `packages/insights/src/friction.rs` loop into reproducible
+    eval
     tasks or unit/CDP tests before closing the incident.
 -   **`[P1]` Gate promotions on the 5 reliability metrics:** Wire `TraceDb`,
     `EvalRecord`, and `Store` outcomes into `ui/src/api_observatory.rs` and
@@ -201,8 +202,8 @@ Track these five falsifiable metrics sliced by
 | **1. `Pass@1`** *(First-Try Verifier Pass Rate)* | `%` of tasks passing deterministic `verifiers/` on initial handoff without human intervention. | **Rising** (`>= 90%` on scoped tasks) | `verifiers/`, `EvalRecord`, `Store` task transitions |
 | **2. `False-Green Escape Rate`** | `%` of runs marked complete that subsequently fail an independent check, trigger `.lkg` rollback, or reopen. | **Drive to `0%`** | `ReviewGate`, `.lkg` rollbacks, `specs/flywheel.md` reopenings |
 | **3. `Verifier Catch Rate`** | `%` of defects intercepted by `doctor.sh` / `test.sh` / `mutants.sh` / `ToolPolicy` / canary *before* reaching the user or shared tier. | **Rising** (shift catches left) | `verifiers/`, `ToolAuthorizer`, canary probes |
-| **4. `Undo / Correction Rate`** | Rate of `TwoWay` undos, `RepeatedUserCorrection` events, and `ReviewGate` rejections per `100` tasks. | **Falling** (`< 5%` on delegated scopes) | `plugins/tape/src/friction.rs`, `@imp/doors`, `ReviewGate` |
-| **5. `MTTR`** *(Mean Time to Safe Recovery)* | Elapsed time from fault or canary failure to clean rollback (`.lkg`, `TwoWay` undo, or worker reap). | **Falling** (`< 60s` automated rollback) | `AutoUpdateRunner`, `plugins/swarm/src/process.rs`, `TraceDb` |
+| **4. `Undo / Correction Rate`** | Rate of `TwoWay` undos, `RepeatedUserCorrection` events, and `ReviewGate` rejections per `100` tasks. | **Falling** (`< 5%` on delegated scopes) | `packages/insights/src/friction.rs`, `@imp/doors`, `ReviewGate` |
+| **5. `MTTR`** *(Mean Time to Safe Recovery)* | Elapsed time from fault or canary failure to clean rollback (`.lkg`, `TwoWay` undo, or worker reap). | **Falling** (`< 60s` automated rollback) | `AutoUpdateRunner`, `packages/swarm/src/process.rs`, `TraceDb` |
 
 <!-- mdformat on -->
 

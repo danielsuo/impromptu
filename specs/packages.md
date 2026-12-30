@@ -1,14 +1,32 @@
 ---
 title: Core vs. Packages Architecture and Six-Slot Package Specification
-status: review
-summary: Five-directory depth-1 star layout, six-slot package.toml and imp-bundle.toml format, slot isolation, imp pkg/install DX, and W0-W5 unbundling.
-updated: 2026-12-29
+status: active
+summary: Five-directory depth-1 star layout, six-slot package.toml and imp-bundle.toml format, slot isolation, imp pkg DX, and W0-W5 unbundling.
+updated: 2026-12-30
 ---
 
 <!-- disableFinding(LINE_OVER_80) -->
 <!-- disableFinding(SNIPPET_EM_DASH) -->
 
 # Core vs. Packages Architecture and Six-Slot Package Specification
+
+> **Current status (2026-12-30):** The `plugins/` → `packages/` move has landed
+> (34 `plugin.toml` crates plus 4 v2 `package.toml` packages: `cos`, `imp`,
+> `insights`, and `media`), alongside `core/src/pkg/`, `imp/src/pkg/`,
+> `l2_sibling_dep_edges = 0`, `ui_plugin_dep_count = 0`, and standalone
+> `mobile/push-relay/`. The 10-command `imp` CLI grammar (`Lifecycle`,
+> `Services`, `Configure`) superseded the earlier alias plan in §5.1: top-level
+> `imp install`, `imp uninstall`, `imp store`, `imp plugin`, `imp init`, and
+> `imp doctor` are removed (`imp inspect` remains a hidden diagnostic command)
+> in favor of `imp up`, `imp down`, `imp status --check`, `imp upgrade`,
+> `imp state`, `imp ui`, `imp agent`, `imp pair`, `imp secret`, and `imp pkg`
+> (`codegen`, `pack`, `install`, `uninstall`, `list`, `enable`, `disable`,
+> `init`, `setup`, `test`, `schema`, `check`, `sync-manifest`, `compat`). All
+> LOC caps and ratchets (including the `core/src/` LOC ceiling and
+> `ui_domain_api_loc` in §7.4) are removed; structural dependency and boundary
+> invariants remain enforced. Pre-migration `[HEAD]` audit tables, `plugins/*`
+> paths, and `ui/src/{server,sse,api*,mvp_*}.rs` citations below are preserved
+> as the 2026-12-27 baseline snapshot.
 
 This specification defines Impromptu's **Core vs. Packages** architecture: both
 the **runtime side** (manifest parsing, validation, single-directory atomic
@@ -35,8 +53,9 @@ with a **pure-traits-and-wire-types-only** `core/` ceiling (zero I/O, zero heavy
 dependencies; migrating existing OS/process/disk I/O out of `core/` into `imp/`)
 and adds **zero new external Cargo dependencies**.
 
-**Status:** Review (proposed specification; no runtime code, directory moves,
-or configuration keys ship with this document). \
+**Status:** Active rollout (`packages/`, `core/src/pkg/`, `imp/src/pkg/`, and
+`imp pkg` shipped; remaining `[planned]` items stay tracked below; see the
+2026-12-30 status note above for superseded CLI aliases and removed LOC caps). \
 **Conventions:** `MUST`, `MUST NOT`, `SHOULD`, and `MAY` denote normative
 requirement levels (RFC 2119). `[HEAD]` marks types, constants, files, routes,
 and behaviors verified in the current open-source repository (2026-12-27
@@ -2231,7 +2250,20 @@ active contribution (see §5.2 for live-node deprecation handling; re-installing
 
 ## 5. Authoring & Lifecycle DX
 
-### 5.1 CLI Surface: `imp state` / `ui` / `agent` / `pkg` + Permanent `imp install` / `uninstall`
+### 5.1 CLI Surface: `imp state` / `ui` / `agent` / `pkg`
+
+> **Shipped CLI (2026-12-30):** Superseded by the 10-command `imp` grammar in
+> `imp/src/cli/mod.rs` (`Lifecycle`: `up`, `down`, `status`, `upgrade`;
+> `Services`: `state`, `ui`, `agent`; `Configure`: `pair`, `secret`, `pkg`).
+> Top-level `imp install`, `imp uninstall`, `imp store`, `imp plugin`,
+> `imp init`, and `imp doctor` are removed (`imp inspect` remains a hidden
+> diagnostic command). Use
+> `imp pkg install` / `imp pkg uninstall` (with `--state-url`, alias
+> `--store-url`), `imp pkg check` (replacing `imp pkg validate`),
+> `imp pkg check --lock` (replacing `imp pkg verify`), `imp pkg setup` (for
+> `[setup]` readiness and actions), `imp up` (for workspace bootstrap), and
+> `imp status --check` (for diagnostics). The prose and table below preserve the
+> original 2026-12-27 proposal for historical context.
 
 The top-level CLI maps 1:1 onto the architecture: **`imp state`** (externalized
 `Store` + `events` server; **`imp store`** kept as a compatibility alias),
@@ -2495,10 +2527,10 @@ imp pkg init race --slots protocol,ui,tool,skill,state --ui-tier frame
 # Edit protocol/PROTOCOL.md, protocol/coordinator/, and state/schemas/summary.schema.json
 imp pkg codegen ./race                 # writes ui/types.gen.d.ts (0 npm deps)
 # Edit ui/race.view.json, ui/board.ts (compile to ui/dist/board.js), tool/bench/, skill/race/SKILL.md
-imp pkg validate ./race --strict --live
+imp pkg check ./race --strict --live
 ./race/verifiers/verify.sh
 imp pkg pack ./race --reproducible -o race-1.0.0.tar.gz
-imp install ./race-1.0.0.tar.gz        # or `imp install --link ./race` during local dev
+imp pkg install ./race-1.0.0.tar.gz    # or `imp pkg install --link ./race` during local dev
 ```
 
 **Migrating `skills/create-plugin` -> `skills/create-package`:**
@@ -2872,6 +2904,12 @@ be dispatched immediately without merge overlap:
 <!-- mdformat on -->
 
 ### 7.4 Monotonic Ratchet Trajectory
+
+> **Note (2026-12-30):** All LOC-based caps and ratchets (including the
+> `core/src/` LOC ceiling and `ui_domain_api_loc`) have been removed. The table
+> below records the original 2026-12-27 migration trajectory; structural gates
+> (`l2_sibling_dep_edges = 0`, `ui_plugin_dep_count = 0`) remain enforced in
+> `verifiers/arch_ratchet.toml`.
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 

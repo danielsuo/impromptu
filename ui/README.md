@@ -1,16 +1,19 @@
 # `ui` (`impromptu_ui`)
 
-Loopback-first HTTP + SSE Store & Agent Workbench server over `impromptu_store`
-(`packages/store/README.md`) and the 3-folder `@imp/{theme,core,components}`
-ES2022 frontend engine (`ui/SPEC.md`), implementing `impromptu::UiBackend` via
-`Ui` (`Ui::wire` / `Ui::run_subcommand`).
+Stateless, loopback-first static PWA host and Workbench UI crate over
+`impromptu_core` and `impromptu_ui_manifest` (zero normal `packages/*` crate
+dependencies; Store HTTP/SSE lives in `packages/store_http/`) paired with the
+3-folder `@imp/{theme,core,components}` ES2022 frontend engine (`ui/SPEC.md`),
+wired into `imp ui` via `imp/src/ui_bridge.rs` (`UiBackend`) and
+`imp/src/ui_static.rs`.
 
--   **Symmetric Peer Lifecycle (`Ui::run_subcommand` /
-    `serve_with_hot_reload`)**: auto-ensures or discovers the shared
-    `impromptu-store` daemon for SQLite stores and publishes per-store discovery
-    metadata (`UiPeerDescriptor` at `resolve_ui_discovery_path`,
-    `<store_path>.ui.json`) cleaned on graceful shutdown so independent `imp`
-    and `impromptu-ui` peers converge cleanly.
+-   **Embedded & static-only hosting (`imp ui` / `src/static_host.rs`)**: in
+    embedded mode (`--state <PATH>`), `imp/src/ui_bridge.rs` pairs the static
+    host with a colocated State server (and publishes `<store_path>.ui.json`
+    `UiPeerDescriptor` discovery metadata cleaned on graceful shutdown); in
+    static-only mode (`--endpoint <ID=URL>`), `src/static_host.rs` serves
+    assets with declarative discovery and an optional `--same-origin-proxy`
+    (`/stores/<id>/*`).
 -   **Loopback-first security**: binds `127.0.0.1:7700` by default, rejects
     non-loopback `--bind` without `--allow-remote`, checks local `Origin` on
     `POST` requests, and enforces per-request 128-bit nonced CSP on `GET /` and
@@ -57,51 +60,53 @@ host (`ui/src/`):
 ## Usage
 
 ```bash
-imp --store ~/.local/state/impromptu/store.db ui --bind 127.0.0.1 --port 7700
+imp ui --state ~/.local/state/impromptu/store.db --bind 127.0.0.1 --port 7700
 ```
 
-Flags: `--store <PATH>`, `--bind <ADDR>`, `--port <PORT>`, `--allow-remote`,
-`--no-auth` (conflicts with `--auth-token`, preserves same-origin CSRF checks),
-`--auth-token <TOKEN>` (or `IMP_UI_TOKEN` / `IMP_UI_AUTH_TOKEN` /
-`[ui].auth_token`), `--stale-secs <SECS>` (default `120`), `--hot-reload`
-(watches `current_exe()` and `[ui].frontend_dir` to trigger SSE reload).
-Embedded agent UI startup is controlled by `[ui].enabled` (`false` by default)
-or `--ui` / `--ui-port`.
+Key flags: `--state <PATH>` (embedded mode) or `--endpoint <ID=URL>`
+(repeatable, static-only mode, with `--default-state <ID>` and
+`--same-origin-proxy`), `--bind <ADDR>`, `--port <PORT>`, `--listen <ADDR>`,
+`--allow-remote`, `--no-auth`, `--auth-token-env <VAR>` (never a raw token;
+defaults to `IMP_UI_TOKEN` / `IMP_UI_AUTH_TOKEN` / `[ui].auth_token`),
+`--stale-secs <SECS>` (default `120`), `--hot-reload` / `--no-hot-reload`
+(default: on), `--ui-dir <PATH>`, `--ui-config <PATH>`, `--cors-origin
+<ORIGIN>`, `--trusted-proxy <CIDR>`, `--service`, and `--dry-run`. Subcommands:
+`state`, `tools`, `call`, `schema`, `check`, and `init-widget`.
+`[ui].device_auth` defaults to `true` on loopback so `imp pair` and Settings
+Pairing Mode work out of the box. Embedded agent UI startup is controlled by
+`[ui].enabled` (`false` by default) or `--ui` / `--ui-port` on `imp run`.
 
-## Rust Server & Endpoints (`ui/src/`)
+## Rust Static Host & Modules (`ui/src/`)
 
--   `src/server.rs`, `src/lib.rs`, `src/auth.rs`, `src/sse.rs`,
-    `src/asset_pack.rs`, `src/mvp_pages.rs`: `axum` server, auth
-    (`POST /api/auth/{login,logout}`,
-    `GET /api/auth/status`), content-hashed `/assets/<sha16>/ui/*` &
-    `/plugin-assets/<plugin>/<sha16>/ui/*` serving, SSE `/api/events`, and
-    `GET /` canonical Workbench HTML + PWA assets (`/manifest.webmanifest`,
+-   `src/static_host.rs`
+    (`src/static_host/{plugin_assets,proxy,rate_limit}.rs`),
+    `src/lib.rs`, `src/asset_pack.rs`, `src/esm_bundle.rs`, `src/logo.rs`:
+    stateless `axum` static PWA host serving embedded (`ui/embedded_assets/`) or
+    directory-backed content-hashed `/assets/<sha16>/ui/*` &
+    `/plugin-assets/<plugin>/<sha16>/ui/*` with weak SHA-256 `ETag` / `304`,
+    `GET /` canonical Workbench HTML, PWA assets (`/manifest.webmanifest`,
     `/favicon.svg`, `/icon.svg`, `/icon-*.png`, `/apple-touch-icon.png`,
     `/favicon.ico` rendered dynamically by `src/logo.rs` from `[ui].logo_fg` /
-    `[ui].logo_bg`, and `/sw.js`). `/guardrails` redirects `303` to
-    `/?view=guardrails`.
+    `[ui].logo_bg`, and `/sw.js`), rate limiting, and the optional allowlisted
+    `/stores/{store_id}/*` HTTP/SSE pass-through proxy.
+-   `src/auth.rs`, `src/device_auth.rs`, `src/tailscale.rs`, `src/push.rs`:
+    cookie/auth-dir validation, revocable device-pairing token storage,
+    Tailscale identity/Serve helpers, and Web Push helpers.
 -   `src/frame.rs`, `src/surface_verify.rs`, `src/ui_construct.rs`,
-    `src/widget_sandbox.d.ts`: Hardened opaque `<imp-frame>` sandbox host
-    (`POST /api/frame` -> single-use `GET /api/frame/{cap}`,
-    `default-src 'none'`, `connect-src 'none'`, `sandbox allow-scripts`,
-    `blob:`-free per-request CSP nonce, `window.impFrame` bridge, and cap-scoped
-    CORS frame assets), Tier-2 `ViewSpec` / Tier-3 `WidgetSpec` verification,
-    and `ui_construct` SSE live pane construction.
--   `src/api.rs`, `src/api_ops.rs`, `src/api_config.rs`,
-    `src/api_settings.rs`, `src/api_feed.rs`, `src/api_threads.rs`,
-    `src/api_feedback.rs`, `src/api_observatory.rs`, `src/api_skills.rs`,
-    `src/api_blobs.rs`, `src/api_inbox.rs`,
-    `src/api_ui_drive.rs`: Core
-    Store/node/agent/config/settings/feed/thread/feedback/observatory/
-    blobs/inbox and WebMCP
-    `ui_drive` endpoints (plus non-HTTP skill seeding in `src/api_skills.rs`).
--   `src/plugins.rs`, `src/plugin_graph.rs`, `src/standalone_assets.rs`,
-    `src/shortcuts.rs`, `src/upgrade.rs`, `src/hot_reload.rs`, `src/rpc.rs`,
-    `src/services.rs`, `src/multistore.rs`, `src/trace_rpc.rs`, `src/config.rs`:
-    `PluginHost` integration (`GET /api/mvp/plugins`, `/api/plugins*`),
-    standalone `[panes].paths` / `[windows].paths` and `<config_dir>/ui/`
-    discovery, `[ui.shortcuts]` live config, `[upgrade]` adapter, and
-    Store/trace/multistore services.
+    `src/view_compiler.rs`, `src/widget_sandbox.d.ts`: Hardened opaque
+    `<imp-frame>` sandbox host (`POST /api/frame` -> single-use
+    `GET /api/frame/{cap}`, `default-src 'none'`, `connect-src 'none'`,
+    `sandbox allow-scripts`, `blob:`-free per-request CSP nonce,
+    `window.impFrame` bridge, and cap-scoped CORS frame assets), Tier-2
+    `ViewSpec` compilation / Tier-3 `WidgetSpec` verification, and
+    `ui_construct` live pane construction.
+-   `src/bundled_skills.rs`, `src/config.rs`, `src/rpc.rs`, `src/settings.rs`,
+    `src/shortcuts.rs`: bundled `construct-view` skill registration, UI config,
+    RPC helpers, settings helpers, and `[ui.shortcuts]` validation/loading.
+    Store HTTP/SSE, CAS commits, queries, blobs, leases, traces, and
+    device-auth/pairing endpoints live in `packages/store_http/src/` (wired by
+    `imp/src/store_server.rs`), and plugin UI manifest contracts live in
+    `ui/manifest/`.
 
 ## Verification
 
@@ -116,7 +121,7 @@ node ui/tools/build_ui.mjs --check --json
 `ui/tools/build_ui.mjs` wraps `ui/scripts/build_frontend.sh` (including
 `--no-check` fast emit and deterministic `dist/` SHA-256 verification), and
 `ui/scripts/cdp_capture.ts` provides the zero-dependency Node `>= 22` headless
-CDP screenshot and error-assertion runner used by `imp flywheel ui-fast`.
+CDP screenshot and error-assertion runner used by `impromptu-flywheel ui-fast`.
 
 All `ui/tests/` (`ui_cdp_{core,feedback,layout}_test`, `ui_unit_test`,
 `m1*..m4*`, `w6_motion_120hz.test.ts`) and `packages/{workbench,models,swarm}/ui/tests/`

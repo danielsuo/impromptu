@@ -1,8 +1,8 @@
 # `impromptu_knowledge` (`packages/knowledge/`)
 
 Versioned, OSS-pure knowledge artifact storage and hybrid fuzzy search built
-directly on domain-free `impromptu_store::Store` (`default = []`, zero
-`rusqlite`, zero sibling plugin imports).
+directly on domain-free `impromptu_core::state` (`impromptu_store` is dev-only;
+zero `rusqlite`, zero sibling plugin imports).
 
 ## Storage Schema (`Store` `Node` Parity)
 

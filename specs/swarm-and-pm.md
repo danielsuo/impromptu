@@ -2,30 +2,33 @@
 title: Swarm Coordination, Proactive Pulse & Project Management
 status: draft
 summary: Multi-agent coordination, PM gates, pulse loop, and flywheel backlog.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Swarm Coordination, Proactive Pulse, Flywheel & Project Management
 
 Normative coordination axioms and human-gated roadmap items covering multi-agent
 `Store` coordination, single-owner task lifecycle, maintenance flywheels,
-proactive pulse loops, and project-management boundaries (`plugins/store/`,
-`plugins/tasks/`, `plugins/swarm/`, `plugins/flywheel/`, `plugins/workspace/`,
-`plugins/cron/`, `plugins/services/`, `ui/`).
+proactive pulse loops, and project-management boundaries (`packages/store/`,
+`packages/tasks/`, `packages/swarm/`, `packages/flywheel/`,
+`packages/workspace/`,
+`packages/cron/`, `packages/services/`, `ui/`).
 
 --------------------------------------------------------------------------------
 
 ## Coordination Axioms & Structural Contracts
 
-All coordination across `plugins/{store,tasks,swarm,flywheel,feedback,services}`,
+All coordination across
+`packages/{store,tasks,swarm,flywheel,feedback,services}`,
 `agents/*/AGENT.md`, and skills obeys five structural axioms (`0 LOC` in `core/`
-and `imp/`, keeping `plugins/store` 100% domain-free; see [`store.md`](store.md)
+and `imp/`, keeping `packages/store` 100% domain-free; see
+[`store.md`](store.md)
 and [`tasks.md`](tasks.md)):
 
 1.  **Axiom 1 — One Fact, One Owner, Typed Nodes & Edges (Data Model):** Every
     coordination fact has one canonical representation and one owning plugin;
     never mirror one fact across `node.owner`, `body.*`, tags, and inverse
-    edges. `plugins/tasks` is the single owner of the recursive `task`
+    edges. `packages/tasks` is the single owner of the recursive `task`
     lifecycle, all `task_*` tools (including `task_review`), and the
     `depends_on` DAG (`node.owner` is immutable creator; `assigned_to` is sole
     current assignee; a single `status:<s>` tag is sole lifecycle state; a goal
@@ -48,13 +51,13 @@ and [`tasks.md`](tasks.md)):
     over Store-free `Spawn` with a single heartbeat/lease sweeper) and wake via
     one cursor-tracked `WakeRouter` (`MentionsOnly` default: explicit
     `to`/`@mention` plus typed lifecycle transitions; zero English keyword
-    heuristics, zero shadow watchers). `plugins/flywheel` (`MergeTrain` +
+    heuristics, zero shadow watchers). `packages/flywheel` (`MergeTrain` +
     `PromoteTrain`) solely owns submit, stage, canary, promote, and
     feedback-to-task intake.
 4.  **Axiom 4 — One Human-Interrupt Primitive & One Access Model (Trust):**
     Questions, prompts, waits, and time-boxed permission requests converge on
     canonical `waiting:<target>` tags (`WaitTarget::{Human, Agent, Role,
-    External}`, solely owned by `plugins/swarm`) paired with `wait.opened` /
+    External}`, solely owned by `packages/swarm`) paired with `wait.opened` /
     `wait.resolved` events. Capability enforcement is uniform across Store
     writes (`ProtectedWrites` + `Rbac`), tools (`DoorClass` + time-boxed AoD
     grants), and peer communication (fail-closed `allowed_peers` on `agent_send`
@@ -72,12 +75,12 @@ and [`tasks.md`](tasks.md)):
 
 ### Typed `GraphSchemaRegistry` & `depends_on` DAG Contract
 
--   **`TasksSchemaProvider` (`plugins/tasks/src/schema.rs`):** Registers typed
+-   **`TasksSchemaProvider` (`packages/tasks/src/schema.rs`):** Registers typed
     nodes `task`, `review`, `task_proposal`, `task_seq`, `task_dag_epoch`, and
     `defect_rollup`, and typed edges `about`, `depends_on`, `blocks`,
     `subtask_of`, `derived_from`, `relates_to`, `superseded_by`, `assigned_to`,
     `review_by`, `working_on`, `claims`, `approves`, and `requests_changes`.
--   **`SwarmSchemaProvider` (`plugins/swarm/src/schema.rs`):** Registers typed
+-   **`SwarmSchemaProvider` (`packages/swarm/src/schema.rs`):** Registers typed
     nodes `message`, `branch`, `note`, and `goal` (legacy read/migration), and
     typed edges `replies_to` (sole canonical reply edge), `about`,
     `forked_from`, `step_of`, `blocks`, `claims`, `derived_from`, `relates_to`,
@@ -85,15 +88,16 @@ and [`tasks.md`](tasks.md)):
     `dismisses`.
 -   **`depends_on` DAG invariant:** Every task-to-task prerequisite must be
     declared as a typed `<dep> --depends_on--> node:<prereq>` edge enforced
-    fail-closed by `plugins/tasks`'s `TaskDag` (vetoing cycles, missing/non-task
+    fail-closed by `packages/tasks`'s `TaskDag` (vetoing cycles,
+    missing/non-task
     endpoints, and premature start; auto-unblocking dependents in
     `store.commit.after`). `validate_reason_task_deps` rejects prose-only
     `task-*` references in `parked_reason` and `blocked_reason`, reserving those
     fields strictly for non-task `human:<id>` and `external:<label>` waits.
 -   **Permanent shift-left ratchets:** `verifiers/doctor.sh` fails fast on
     unapproved `store.commit.before` hook additions (monotonic `<=` ratchet),
-    new untyped `""` or retired `reply_to` edge writes across `plugins/` and
-    `ui/`, and `agents/*/AGENT.md` budget breaches. In `plugins/flywheel`,
+    new untyped `""` or retired `reply_to` edge writes across `packages/` and
+    `ui/`, and `agents/*/AGENT.md` budget breaches. In `packages/flywheel`,
     `builtin:coordination_axioms` (`src/coordination_health.rs`) runs bounded,
     background-only, zero-before-hook sweeps over axiom drift, untyped/legacy
     Store edges, prose-only `task-*` blockers, and `AGENT.md`/`SKILL.md`
@@ -105,17 +109,17 @@ and [`tasks.md`](tasks.md)):
 ## Project Management (`Requires human thinking`)
 
 -   **`[P0]` Goal/epic lifecycle & step-DAG binding over a domain-free `Store`
-    (`plugins/swarm/`, `plugins/store/`)**: Decide how multi-task goals and
+    (`packages/swarm/`, `packages/store/`)**: Decide how multi-task goals and
     ordered steps (`goal -> step -> task`) bind onto `Store` `Node`s and `Edge`s
     (`EDGE_KIND_CHILD_OF`, `EDGE_KIND_DEPENDS_ON`, `EDGE_KIND_BLOCKS`) via
     atomic `Precondition` / `CommitOp` CAS (and optional plugin-owned
-    `TableSchema` records) while keeping `plugins/store/` strictly domain-free.
+    `TableSchema` records) while keeping `packages/store/` strictly domain-free.
     Settle the boundary between deterministic `TaskDag` step-readiness
     projection vs. LLM-assisted goal synthesis, splitting, and progress rollups
-    — and whether goal lifecycle policy lives in a thin `plugins/swarm/` plugin
+    — and whether goal lifecycle policy lives in a thin `packages/swarm/` plugin
     group or external workflows over `impromptu::spawn` (`specs/workflows.md`).
 -   **`[P0]` Edge-case-first task contracts, disjoint path-ownership validation
-    & rework-reduction gates (`plugins/swarm/`, `specs/workflows.md`)**
+    & rework-reduction gates (`packages/swarm/`, `specs/workflows.md`)**
     *(consolidates static disjoint owned-path DAG validation)*: Decide how to
     enforce structured task acceptance contracts (concrete boundary/failure edge
     cases, test oracles, and explicit non-goals) and shift-left rework gates
@@ -127,7 +131,8 @@ and [`tasks.md`](tasks.md)):
     escalated `2/2` approval rules (keeping non-blocking fold-before-submit nits
     from stalling `ReviewGate`).
 -   **`[P1]` Autonomous PM capacity/stall sweep & cooldown-bounded escalation
-    (`plugins/swarm/`)**: Extend shipped `ActorLiveness`, `PoolCaps`, and opt-in
+    (`packages/swarm/`)**: Extend shipped `ActorLiveness`, `PoolCaps`, and
+    opt-in
     `SwarmCapacityWatchdog` (`CapacityWatchdogConfig`,
     `NudgeKind::{Checkpoint, Escalate}`) with reliable stall classification and
     capacity rebalancing — distinguishing healthy long-running `working_silent`
@@ -137,7 +142,7 @@ and [`tasks.md`](tasks.md)):
     sweep may re-queue or retire burst workers vs. escalating to a lead or human
     owner.
 -   **`[P1]` Human-decision queuing, attention budgeting & cross-goal dependency
-    visibility (`plugins/swarm/`, `ui/`)**: Decide how `WakeRouter`,
+    visibility (`packages/swarm/`, `ui/`)**: Decide how `WakeRouter`,
     `AttentionCap`, and the unified `Inbox` surface human-blocking decisions
     (`waiting_on_you`) alongside cross-goal dependency visibility without
     stalling unrelated autonomous work — covering explicit decision-request
@@ -145,13 +150,13 @@ and [`tasks.md`](tasks.md)):
     that keep routine status chatter from burying blocking decisions, and
     cross-goal critical-path rollups ranking which pending human decision
     unblocks the most downstream `TaskDag` work.
--   **`[P2]` Project-management boundary: `plugins/swarm/` primitives vs.
+-   **`[P2]` Project-management boundary: `packages/swarm/` primitives vs.
     external PM workflows (`specs/workflows.md`)**: Draw a durable graduation
     boundary between general-purpose OSS coordination primitives in
-    `plugins/swarm/` (`TaskDag`, `ReviewGate`, `PoolCaps`, `AttentionCap`,
+    `packages/swarm/` (`TaskDag`, `ReviewGate`, `PoolCaps`, `AttentionCap`,
     `WakeRouter`, `PathLocks`) and team-specific PM policies (triage cadences,
     release-train batching, milestone views, and recurring status digests) that
-    stay external scripts/skills over `imp spawn` / `impromptu::spawn` and
+    stay external scripts/skills over `imp run` / `impromptu::spawn` and
     `Store`.
 
 --------------------------------------------------------------------------------
@@ -168,7 +173,7 @@ and [`tasks.md`](tasks.md)):
     storage backend specifics) — while deliberately preserving durable tasks,
     goals, review verdicts, nested threads, and Aux Artifacts over flat chat +
     ephemeral plan files.
--   **`[P2]` Multi-human user model (`plugins/swarm/`, `plugins/store/`,
+-   **`[P2]` Multi-human user model (`packages/swarm/`, `packages/store/`,
     `ui/`)**: Decide how multi-human user support should work past single-owner
     sessions and the channel ACLs above — covering `human:<id>` identity and
     attribution, shared vs. per-human ownership, approvals, trust/permissions,
@@ -180,7 +185,7 @@ and [`tasks.md`](tasks.md)):
 ## Malleable Tools & Friction Visibility (`Requires human thinking`)
 
 -   **`[P2]` Curated defaults vs. tools molding to people (`ui/`,
-    `plugins/swarm/`)**: Most people prefer a curated experience and do not
+    `packages/swarm/`)**: Most people prefer a curated experience and do not
     naturally customize, so the thesis that tools should mold to people requires
     a behavior change. Design how to (1) surface friction that otherwise goes
     invisible, (2) make the barrier to removing it visibly and genuinely low,
@@ -197,7 +202,7 @@ and [`tasks.md`](tasks.md)):
 ## Proactive Pulse Loop (`Requires human thinking`)
 
 -   **`[P1]` Ambient proactive Pulse design learnings & composition over
-    `plugins/{cron,store,services,swarm}`** *(Source: proactive agent & pulse
+    `packages/{cron,store,services,swarm}`** *(Source: proactive agent & pulse
     landscape survey; extends shipped `Inbox`, deterministic digest triggers,
     and `SourceWatchdog`)*:
     -   *Two-tier triggering & adaptive backoff*: Pair a zero-LLM parallel delta
@@ -216,7 +221,7 @@ and [`tasks.md`](tasks.md)):
         touching the user's active working tree, (b) a single wiped/synced check
         workspace (low disk, serialized, no persistent drafts), and (c)
         zero-workspace scans that materialize a worktree lazily only when the
-        user accepts an action (composed over `plugins/workspace/`).
+        user accepts an action (composed over `packages/workspace/`).
     -   *Hard read-only sandboxing vs. prompt-only rules*: Prompt-only read-only
         rules fail against prompt injection in untrusted diffs, threads, or
         issues. Route untrusted inputs into tool-sandboxed read-only subagents
@@ -246,7 +251,7 @@ and [`tasks.md`](tasks.md)):
         tag pulse trajectories so scan noise never pollutes core session memory.
     -   *Open design questions*: (1) Compose Pulse purely as an external
         recipe/skill over `[[cron]]` + `Store` + `Inbox` + `Spawn`, or add a
-        thin `plugins/pulse/` crate owning confidence, TTL decay, noise caps,
+        thin `packages/pulse/` crate owning confidence, TTL decay, noise caps,
         and condensed dismissal logs (zero `core/` changes)? (2) Default to
         zero-workspace scans with lazy workspace creation or eager `prep-<slug>`
         draft worktrees? (3) Share `[P1]` async isolated reviewer (`Guardian`)
@@ -273,7 +278,7 @@ and [`tasks.md`](tasks.md)):
         (agentic multimodal screenshot/walkthrough inspection + whole-system
         Trust Ring coupling, duplication, and messiness checks), grounded
         directly in canonical Visual/Code style references
-        (`plugins/flywheel/skills/`, `skills/review/`,
+        (`packages/flywheel/skills/`, `skills/review/`,
         `specs/concentric-trust-rings.md`).
     -   Enforce **fixed-point stability** (`0` spurious churn or duplicate
         tickets across unchanged builds/stores, firing only when commits,
@@ -285,15 +290,15 @@ and [`tasks.md`](tasks.md)):
         prompt-injection isolation, (3) strictly read-and-file vs. gated
         `TwoWay` auto-remediation, (4) `<= 100ms` screencast timing calibration,
         and (5) live-store snapshot cadence & scrubbing policy.
--   **`[P1]` Maintenance Loops & Plugin Flywheel Hooks** *(`plugins/cron/`,
-    `plugins/models/`, `host::plugin`, `Store`)*: Let plugins and capabilities
+-   **`[P1]` Maintenance Loops & Plugin Flywheel Hooks** *(`packages/cron/`,
+    `packages/models/`, `core::plugin`, `Store`)*: Let plugins and capabilities
     keep themselves, their registries/catalogs (e.g., periodic model
     discovery/probing via `models.refresh` / `catalog.delta`), and their cached
     data fresh automatically via shared flywheel/maintenance primitives instead
     of ad-hoc external timers or bespoke daemons:
-    -   *Declarative hooks & `plugins/cron/` wiring*: Allow `plugin.toml` and
+    -   *Declarative hooks & `packages/cron/` wiring*: Allow `plugin.toml` and
         `core::Plugin`s to register periodic maintenance hooks (backed by
-        `plugins/cron/` + `Source` / `core::emit`) alongside CLI/UI pause and
+        `packages/cron/` + `Source` / `core::emit`) alongside CLI/UI pause and
         on-demand refresh controls.
     -   *Capability vs. policy & budgets*: Keep scheduling and rate-limit policy
         decoupled from capability plugins — per-plugin cadence overrides,
@@ -307,7 +312,7 @@ and [`tasks.md`](tasks.md)):
         detect drift or degradation (dropped/aliased models, broken endpoints,
         or schema skew).
     -   *Decide*: (1) declarative `plugin.toml` schedule hooks vs. explicit
-        `plugins/cron/` `Source` + `core::emit` wiring, (2) single-flight lock
-        and budget-cap ownership (`plugins/cron/` vs. `QuotaGuard` / `Store`),
+        `packages/cron/` `Source` + `core::emit` wiring, (2) single-flight lock
+        and budget-cap ownership (`packages/cron/` vs. `QuotaGuard` / `Store`),
         (3) fail-closed last-known-good retention and staleness TTLs, and (4)
         self-healing drift threshold before escalating into a flywheel task.

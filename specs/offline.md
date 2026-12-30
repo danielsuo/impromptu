@@ -2,7 +2,7 @@
 title: Offline UI Read-Through Cache and Durable Write Queue
 status: active
 summary: Read-through UI cache and durable causal offline write queue.
-updated: 2026-12-21
+updated: 2026-12-30
 ---
 
 # Offline UI Read-Through Cache and Durable Write Queue
@@ -19,7 +19,7 @@ Pair with `ui/SPEC.md`, [`mobile-native.md`](mobile-native.md), and
 
 The server `store.db` stays the single source of truth. Rather than adding a
 parallel cache or sync engine, this spec wires and minimally extends the
-primitives already in `ui/core/`, `ui/src/`, and `plugins/store/`, and removes
+primitives already in `ui/core/`, `ui/src/`, and `packages/store/`, and removes
 duplicate Workbench-only persistence:
 
 1.  **Three-layer read-through cache:** (a) atomic `ui_version`-pinned app-shell
@@ -65,7 +65,7 @@ channel, and redacted plugin `sync`, and to `122 KiB` for shared
 `SHELL_BOOT_MAX_GZ`. `verifiers/perf_ratchet.sh` adds zero-tolerance static
 guards on lazy `settings`/`feedback` splitting and zero full-store `Edges`
 dumps, while `ui/tests/s2a_state_perf.test.ts` and
-`plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts` enforce
+`packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts` enforce
 10k-node hydration (`<= 15 ms`), single-delta (`<= 3 ms`), and
 `encodeBootSnapshot` (`<= 10 ms`) budgets, viewer-scoped private `ETag`/`304` +
 `Vary: Cookie`, auth-fenced `bfcache` `GET /` (`private, max-age=0,
@@ -160,7 +160,7 @@ by M1–M3.
 -   **`ui/core/dispatch.ts` & `format.ts`:** `mintClientOpId` and
     `formatRelativeTime` / `formatBytes` already exist and are reused directly.
 
-### 2.2 `ui/src/` & `plugins/store/`
+### 2.2 `ui/src/` & `packages/store/`
 
 -   **Shell, assets & `/sw.js` (`asset_pack.rs`, `server.rs`):** `handle_hello`
     (`GET /.well-known/impromptu`, `GET /api/hello`, auth-exempt) exposes
@@ -194,7 +194,7 @@ by M1–M3.
     `MAX_THREAD_DESCENDANTS = 2000`). `api_threads.rs` serves
     `GET /api/threads/branches`, `GET /api/threads/{id}/lineage`, and
     `POST /api/threads/{id}/fork` (CAS `expected_parent_version`).
--   **Blobs (`api_blobs.rs`, `plugins/services/src/blobs.rs`):**
+-   **Blobs (`api_blobs.rs`, `packages/services/src/blobs.rs`):**
     `POST /api/blobs?filename=` stores SHA-256 content-addressed bytes at
     `<state_dir>/blobs/<sha256>` plus pointer node `blob:<sha256>`
     (`MAX_BLOB_BYTES = DEFAULT_MAX_BLOB_BYTES = 2 MiB`,
@@ -206,7 +206,7 @@ by M1–M3.
     `private, max-age=31536000, immutable` per
     [`mobile-native.md`](mobile-native.md) §3.2.
 -   **Commits, dedup & op probing (`api.rs`, `api_ops.rs`, `sse.rs`,
-    `plugins/store/src/{backend,store}.rs`):** `POST /api/commit`
+    `packages/store/src/{backend,store}.rs`):** `POST /api/commit`
     (`handle_post_commit`) checks `Store::lookup_commit_dedupe` and commits via
     `Store::commit_with_meta`, returning `409 E_IDEMPOTENCY_MISMATCH` on payload
     mismatch and `409 E_CAS_CONFLICT`
@@ -241,9 +241,9 @@ by M1–M3.
     `/.well-known/impromptu`, `/manifest.webmanifest`, and icons are in
     `is_public_auth_exempt_path`.
 
-### 2.3 `plugins/workbench/`, `plugins/swarm/` & `plugins/models/`
+### 2.3 `packages/workbench/`, `packages/swarm/` & `packages/models/`
 
--   **`plugins/workbench/ui/shell.ts`:** Wires `createState` with
+-   **`packages/workbench/ui/shell.ts`:** Wires `createState` with
     `createWorkbenchLocalStateStorage` (`imp.wb.local.v1`, no-op
     `saveCheckpoint` / `saveOutbox` / `clearRemoteCache`),
     `checkpointDebounceMs: 60_000`, and no `locks` provider. Injects synthetic
@@ -256,23 +256,23 @@ by M1–M3.
     Uses unpartitioned `imp.wb.layout.v1` and `imp.ui.lastAutoReloadBuildId`.
     `createAuthRequiredHandler` reloads `/` on confirmed `401` without
     coordinating SW cache bypass or distinguishing expiry from sign-out.
--   **`plugins/workbench/ui/omnibox.ts`:** Stores drafts
+-   **`packages/workbench/ui/omnibox.ts`:** Stores drafts
     (`DEFAULT_DRAFT_LIMIT = 64`, `MAX_DRAFT_BYTES = 64 KiB`) and `MessageOutbox`
     in an unpartitioned `impromptu-workbench-v1` DB (`kv` store) plus
     `BroadcastChannel('impromptu.workbench.drafts')`. `uploadAttachment` (wired
     to `shell.ts`'s `backend.uploadBlob`) posts immediately to `POST /api/blobs`
     (`MAX_ATTACHMENT_BYTES = 2 MiB`) and fails offline.
--   **`plugins/workbench/ui/feedback.ts`:** Keeps
+-   **`packages/workbench/ui/feedback.ts`:** Keeps
     `queued: QueuedFeedbackEntry[]` in memory only (lost on reload). Viewport
     capture is capped at `MAX_CAPTURE_PNG_BYTES = 4 MiB`;
     `FeedbackTransientDraft` has `FEEDBACK_DRAFT_TTL_MS = 10 min`. Lazy
     `<imp-canvas-annotator>` (`LAZY_ANNOTATOR_{JS,CSS}` in
     `ui/src/asset_pack.rs`) is not precached for offline use.
--   **`plugins/workbench/ui/{topbar,settings}.ts`:** `topbar.ts` caps plugin
+-   **`packages/workbench/ui/{topbar,settings}.ts`:** `topbar.ts` caps plugin
     status slots at `MAX_TOP_STATUS_SLOTS = 2` and has no offline/sync pill.
     `settings.ts` has no cached snapshot (renders an error card when `snap` is
     null), no storage/quota controls, and no Sign out button.
--   **`plugins/swarm/ui/`:** `bus.ts` (`enqueueSwarmMessage`) + `graph.ts`
+-   **`packages/swarm/ui/`:** `bus.ts` (`enqueueSwarmMessage`) + `graph.ts`
     (`buildSendMessageOps`) already send via `state.mutate()` ->
     `POST /api/commit` with `id = msg-${clientOpId}`, `PutNode`, `PutEdge`
     (`reply_to`, `mentions`, `cites`, `about`), `EmitEvent { kind: 'message' }`,
@@ -291,7 +291,7 @@ by M1–M3.
     with an in-memory overlay. `agents.ts` and `agent_detail.ts` retain cached
     rows, but evaluate `offlineTtlMs` against wall-clock `now` and do not cache
     `/api/roles/pools` or `/api/models/catalog`.
--   **`plugins/models/ui/index.ts`:** Retains cached `models` and
+-   **`packages/models/ui/index.ts`:** Retains cached `models` and
     `quota_buckets` rows when `hasRows` is true, but checks legacy
     `syncPhase === 'paused_auth'` (instead of `sync.authRequired`) and sets
     `isLoading` whenever
@@ -474,7 +474,7 @@ Icons (bare / stale `?v=`)     | `no-cache`                             | No
         `https://appassets.androidplatform.net`);
     3.  `hot_reload_watching` is true (`imp-hot-reload="1"`), unless the caller
         explicitly opts into `ui_version`-pinned hot-reload rollover via
-        `allowHotReload: true` — enabled by `plugins/workbench/ui/shell.ts`
+        `allowHotReload: true` — enabled by `packages/workbench/ui/shell.ts`
         (`ensureSwAndPrecache`) on safe web origins for atomic build-id rollover
         while keeping native Zone A origins strictly skipped.
 -   **Path & response rules:** Strip `<base_path>` before matching `DENY_RE`
@@ -812,7 +812,7 @@ export interface CachedBlobRecord {
     records belonging to other views.
 3.  **Snapshot packing & cadence:** Before calling `encodeBootSnapshot`, rank
     entries for `viewId` and the active channel/thread (`rankBootSnapshot` in
-    `plugins/workbench/ui/offline_cache.ts`: active-channel/thread and
+    `packages/workbench/ui/offline_cache.ts`: active-channel/thread and
     active-view entities first, newest `updated_at` first, outranking inactive
     channels within `MAX_BOOT_SNAPSHOT_BYTES = 524_288`, plus their incident
     `edges` and required `rows`, e.g., `models` and `quota_buckets` for `quota`,
@@ -965,7 +965,8 @@ Canonical keys inside `pages` (where `<cur>` is `head` or
     `StoreRead::Snapshot` batches with `seq`-fenced live SSE and pending-outbox
     delta replay; never a full-store `Edges` dump).
 
-**Synchronous L1 mirror & O(1) LRU index (`plugins/workbench/ui/offline_cache.ts`):**
+**Synchronous L1 mirror & O(1) LRU index
+(`packages/workbench/ui/offline_cache.ts`):**
 Each `createOfflineCache` handle maintains a synchronous in-memory L1 page
 mirror (`peekPage`), bounded post-first-paint L2->L1 pre-warm (`prewarmL1`,
 sliced to `<= 8 ms`, cancelable on abort/epoch/purge/sign-out, `0` network
@@ -1358,7 +1359,7 @@ so `GET /api/ops/{client_op_id}` resolves **all** of them.
     local Flywheel triage (`defer`, `reject`, `reopen`), and Diff Mode
     (`diff.progress`, `diff.comment.reply`, `diff.comment.resolve`, and local
     `diff.review.submit` — lazy-registered on the host outbox so
-    `plugins/diff/ui/dist/index.js` stays `<= 680 B` gz) commit through
+    `packages/diff/ui/dist/index.js` stays `<= 680 B` gz) commit through
     `state.enqueue()` at `0 ms` even when `sync.phase === 'live'`, never
     blocking UI actions on a slow or black-holed socket. `one-way`, auth/key,
     admin, host-approval, channel rename/delete, external Flywheel `reject`,
@@ -1633,12 +1634,12 @@ compile time and in `verifiers/doctor.sh` (`verifiers/_path_guards.py`,
     `fetch`, `EventSource`, `Worker`, `SharedWorker`, `WebSocket`,
     `XMLHttpRequest`, `sendBeacon`, `serviceWorker`, or `ImpHost`.
 -   **Single storage/network boundary & zero import-time side effects:**
-    `ui/components/`, `plugins/*/ui/`, `mobile/{src,zone-a}/`, and downstream
+    `ui/components/`, `packages/*/ui/`, `mobile/{src,zone-a}/`, and downstream
     `**/ui/` enforce `0` bare `fetch(`, `0` raw
     `localStorage`/`sessionStorage`/`indexedDB` (routing through
     `getWebStorage` / `getIdbFactory` in `@imp/core/idb`), `0` raw
     `new EventSource` (routing through `ImpClient.openSse`), `0` cross-plugin
-    `plugins/<a>/ui -> plugins/<b>/ui` imports, and `0` unguarded top-level
+    `packages/<a>/ui -> packages/<b>/ui` imports, and `0` unguarded top-level
     DOM/network/timer/worker side effects (including IIFEs and `static {}`
     blocks; `ui/core/` also forbids top-level network/timer/worker spawns).
     Exactly three zero-import pre-core files carry pinned, subtraction-only caps
@@ -1731,7 +1732,7 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     `Cache-Control`.
 -   **M1.2 — `imp-sw-v2` atomic `/sw.js` & registration:** Touch
     `ui/core/sw.ts`, `ui/scripts/build_frontend.sh` (packed `ui/dist/boot.js`
-    shell loader), and `plugins/workbench/ui/shell.ts`. Add
+    shell loader), and `packages/workbench/ui/shell.ts`. Add
     `instanceId`/`base_path` scoping, `private` `/plugin-assets/*` inside
     `ver:<uiVersion>`, removal of `imm`, bounded-concurrency precache with
     hashed-asset reuse, explicit `active | staged` sentinel, 0-RTT cache-first
@@ -1744,7 +1745,7 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     `PURGE_AUTH`, version-mismatch refusal, and offline cold reload.
 -   **M1.3 — `imp-ui-v2` IndexedDB & Workbench boot wiring:** Touch
     `ui/core/{idb,state}.ts` (plus a plugin helper or trimmed/re-budgeted
-    `ui/core/cache.ts` per §1), `plugins/workbench/ui/shell.ts`, and
+    `ui/core/cache.ts` per §1), `packages/workbench/ui/shell.ts`, and
     `ui/tests/m2a_sync.test.ts`. Add `instanceId` DB naming,
     `pages`/`blobs`/`drafts` stores, `purgeInstance`, `stats()`, quota cascade,
     `imp.wb.v2:<instanceId>:{session,dbs}`, two-phase `boot_snapshot` + fenced
@@ -1759,10 +1760,10 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     `outbox`/`drafts`/pinned `blobs`, and `purgeInstance` leaving sibling
     instances intact.
 -   **M1.4 — Read-through pages/blobs & non-blanking views:** Touch
-    `plugins/swarm/ui/{history,feed,thread,channels}.ts`,
-    `plugins/swarm/ui/{agents,agent_detail,message_body}.ts`,
-    `plugins/models/ui/index.ts`, and
-    `plugins/workbench/ui/{shell,settings}.ts`. Wire `pages` SWR for
+    `packages/swarm/ui/{history,feed,thread,channels}.ts`,
+    `packages/swarm/ui/{agents,agent_detail,message_body}.ts`,
+    `packages/models/ui/index.ts`, and
+    `packages/workbench/ui/{shell,settings}.ts`. Wire `pages` SWR for
     `GET /api/feed` (channel + thread + reply-ID alias), `/api/threads/*`, and
     `snap:*` (including redacted `snap:settings`, `snap:mvp_plugins`,
     `snap:role_pools`, `snap:models_catalog`, `snap:themes`); wire `blobs` LRU
@@ -1790,7 +1791,7 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     and `additive` 24 h exemption.
 -   **M2.2 — Server `client_op_id` parity & `ui_read_markers`:** Touch
     `ui/src/{api_feedback,api_feed,api,api_presence}.rs` and
-    `plugins/swarm/src/`. Wire
+    `packages/swarm/src/`. Wire
     `Store::{reserve_op, complete_op, fail_op_unknown}` into
     `POST /api/feedback`, `POST /api/channels`, `PATCH /api/channels/{id}`, and
     `POST /api/reply` (visible to `GET /api/ops/{client_op_id}`); add
@@ -1800,8 +1801,8 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     mismatched payloads return `409 E_IDEMPOTENCY_MISMATCH`, `/api/ops/{id}`
     reports status, and `ui_read_markers` clamps monotonically per caller.
 -   **M2.3 — Messages, replies, drafts & staged blobs:** Touch
-    `plugins/workbench/ui/{omnibox,shell}.ts` and
-    `plugins/swarm/ui/{bus,graph,feed,thread,message_status}.ts`. Delete
+    `packages/workbench/ui/{omnibox,shell}.ts` and
+    `packages/swarm/ui/{bus,graph,feed,thread,message_status}.ts`. Delete
     `createMessageOutbox` and `impromptu-workbench-v1` (with one-time
     migration); move drafts to `drafts`; add SHA-256 staged `blob.upload`
     executor + pin transfer + `dependsOn` chaining; route fallback
@@ -1811,8 +1812,8 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     order, blob unpin to `cached`, cancel releasing staged blob, and single
     agent wake on commit.
 -   **M2.4 — Reactions, feedback, channels & read markers:** Touch
-    `plugins/workbench/ui/feedback.ts` and
-    `plugins/swarm/ui/{reactions,channel_crud,feed,channels}.ts`. Replace
+    `packages/workbench/ui/feedback.ts` and
+    `packages/swarm/ui/{reactions,channel_crud,feed,channels}.ts`. Replace
     in-memory `QueuedFeedbackEntry[]` with `feedback.submit` + pinned screenshot
     blobs; add reaction `mintClientOpId`, `dependsOn`, and `coalesceKey`; add
     `channel.create` and description-only `channel.update` (CAS) with
@@ -1822,7 +1823,7 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     drop, offline channel create + post chaining, and monotonic read-marker
     sync.
 -   **M2.5 — Tasks outbox integration:** Lands alongside
-    [`tasks.md`](tasks.md) (`ui/src/api_tasks.rs`, `plugins/tasks/ui/`). Wire
+    [`tasks.md`](tasks.md) (`ui/src/api_tasks.rs`, `packages/tasks/ui/`). Wire
     `tasks:*` page caching and `task.{create,update,decide,proposal_resolve}`
     with `task-<uuidv7>`, `client_op_id`, `expected_version` CAS, and
     `dependsOn` chaining (plus `POST /api/commit` CAS for any remaining
@@ -1833,8 +1834,8 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
 ### M3 — Status UI, Conflict/Queue Controls & Storage Hardening
 
 -   **M3.1 — Sync pill, queue sheet & `Needs review` UI:** Touch
-    `plugins/workbench/ui/{topbar,shell}.ts` and
-    `plugins/swarm/ui/{feed,thread,message_body}.ts`. Add the quiet
+    `packages/workbench/ui/{topbar,shell}.ts` and
+    `packages/swarm/ui/{feed,thread,message_body}.ts`. Add the quiet
     `Offline · updated <ago>` / `N pending` (`N queued` when parked) /
     `N need review` chip, Sync &
     Queue popover/sheet, inline `Queued` edit/cancel (with restore-to-draft and
@@ -1844,15 +1845,15 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     `#pane-topbar` overflow, `MAX_TOP_STATUS_SLOTS` preserved, keyboard/ARIA
     accessible, full conflict resolution round-trip).
 -   **M3.2 — Offline-disabled safety boundary:** Touch
-    `plugins/workbench/ui/{shell,settings,omnibox}.ts`,
-    `plugins/swarm/ui/{channel_crud,agent_crud,agents,agent_detail}.ts`,
-    `plugins/models/ui/`, and `plugins/speech2text/ui/`. Disable all §6.1
+    `packages/workbench/ui/{shell,settings,omnibox}.ts`,
+    `packages/swarm/ui/{channel_crud,agent_crud,agents,agent_detail}.ts`,
+    `packages/models/ui/`, and `packages/speech2text/ui/`. Disable all §6.1
     controls while offline with `"Unavailable offline"` copy and enforce
     `E_OFFLINE_ONE_WAY` in command handlers. *Verify:* tests asserting every
     §6.1 control and command rejects offline without enqueueing or issuing
     network requests, and re-enables on `live`.
 -   **M3.3 — `Offline & Storage` settings, sign-out wipe & E2E suite:** Touch
-    `plugins/workbench/ui/{settings,shell}.ts`, `ui/core/{idb,sw}.ts`, and
+    `packages/workbench/ui/{settings,shell}.ts`, `ui/core/{idb,sw}.ts`, and
     `ui/tests/`. Add `Offline & Storage` (quota, breakdown, `persist()`,
     `Clear offline cache`, confirmed queue/draft reset), `Sign out` with
     unsent-work confirmation, `AUTH_EXPIRED` vs. `purgeInstance` + `PURGE_AUTH`

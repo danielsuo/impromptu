@@ -2,14 +2,14 @@
 title: Capability-Based Model Usage, Quota Regimes & Rollup Architecture
 status: active
 summary: Canonical capability-based usage events, compositional quota constraints, and materialized rollups.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Capability-Based Model Usage, Quota Regimes & Rollup Architecture
 
 Living specification for Impromptu's OSS-first model usage, quota-constraint,
-and materialized rollup pipeline across `plugins/telemetry`, `plugins/models`,
-`plugins/turn`, external provider plugins, and `ui/`.
+and materialized rollup pipeline across `packages/telemetry`, `packages/models`,
+`packages/turn`, external provider plugins, and `ui/`.
 
 ## 1. Architecture Goals & Boundary Invariants
 
@@ -36,8 +36,8 @@ and materialized rollup pipeline across `plugins/telemetry`, `plugins/models`,
    cursor, and quota tables live in sibling `telemetry.db` (and matching
    distributed store tables), keeping `store.db` small and backing sub-50ms
    split HTTP endpoints.
-6. **Strict OSS boundary:** OSS crates (`plugins/telemetry`, `plugins/models`,
-   `plugins/turn`, `ui/`) remain free of internal-only provider names or
+6. **Strict OSS boundary:** OSS crates (`packages/telemetry`, `packages/models`,
+   `packages/turn`, `ui/`) remain free of internal-only provider names or
    transport policy; external/internal provider plugins feed standard OSS
    contracts through `telemetry.ingest_usage` and `telemetry.ingest_quota`.
 
@@ -176,15 +176,15 @@ Adapter normalization rules:
   (`LiveTurn = 3 > HarnessTranscript = 2 > ProviderSyncApi = 1 >`
   `LegacyBackfill = 0`) atomically replaces lower `precedence` on `dedup_key`
   collision.
-- **Per-attempt 429/5xx emission:** `plugins/turn` emits structured
+- **Per-attempt 429/5xx emission:** `packages/turn` emits structured
   `model.error` metadata (`attempt`, `attempt_idx`, `is_retry`, `http_status`,
   `retry_after_ms`, `throttle_reason`, `error_kind`, `ms`, `model`, `ts_ms`) on
   every failed HTTP attempt (including retried 429/5xx attempts), and
-  `plugins/telemetry` records a per-attempt `UsageEvent` with `tokens = None`,
+  `packages/telemetry` records a per-attempt `UsageEvent` with `tokens = None`,
   `http_attempts = 1`, `completed_turns = 0`, `requests_429_tracked = 1`.
   Historical JSONL/tapes remain readable via backward-compatible parsing.
 - **Lifted `UsageSourceCursor`:** Canonical file watermark ORM table
-  (`usage_source_cursors`) lives in OSS `plugins/telemetry` so all passive
+  (`usage_source_cursors`) lives in OSS `packages/telemetry` so all passive
   scanners share one store-persisted watermark contract.
 
 ## 5. Compositional `QuotaProfile` & `QuotaConstraint`s
@@ -286,7 +286,7 @@ Seven orthogonal `QuotaConstraint` variants:
    Alignment:** Land `UsageEvent`, `CapabilityValue<T>`,
    `QuotaProfile`/`QuotaConstraint`/`QuotaSnapshot`, `telemetry.ingest_usage` +
    `telemetry.ingest_quota`, lifted `UsageSourceCursor`, per-attempt 429/5xx
-   capture in `plugins/turn` + `plugins/telemetry`, and additive SQLite +
+   capture in `packages/turn` + `packages/telemetry`, and additive SQLite +
    distributed store schemas.
 4. **M2b — Structural Source Partitioning & Legacy Dedup Deletion:** Route all
    live/scanner writers through `telemetry.ingest_usage`; delete `UsageRecord`,

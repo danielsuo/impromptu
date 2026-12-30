@@ -134,7 +134,8 @@ subdirectory via `bash verifiers/<stage>.sh`.
      when `UI_CLASS == "none"` unless `--ui`, `--full-ui`, or `--require-cdp`
      / `IMP_REQUIRE_CDP=1` is passed, and auto-enforcing `IMP_REQUIRE_CDP=1`
      with `--ui` or `--full-ui` when UI changes are detected), validates
-     `imp --help`, `--verbose`/`-v` flag parsing, and `imp plugin schema`, runs
+     `imp --help`, `--verbose`/`-v` flag parsing, and `imp pkg schema` /
+     `imp pkg compat`, runs
      `verifiers/test_views_skill.py` (hermetic scaffold, validator, data-model,
      taint, UX lint, and class-deletion tests for `ui/skills/construct-view/`),
      and runs `./verifiers/pre_push_audit.sh --skip-tests` when present.

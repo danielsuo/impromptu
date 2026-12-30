@@ -86,11 +86,12 @@ discovery, turn-matched instruction injector, and Store ORM helpers.
 -   **Store Persistence (`src/store.rs`, `src/store_migration.rs`,
     `src/store_paths.rs`, feature `store`, on by
     default)**:
-    Optional `impromptu_store` dependency gated behind `#[cfg(feature =
-    "store")]` (`default = ["store"]`). Pure `Skills` discovery, prompt
+    Optional `impromptu_core::state` persistence gated behind `#[cfg(feature =
+    "store")]` (`default = ["store"]`, zero normal `impromptu_store`
+    dependency; `impromptu_store` is dev-only). Pure `Skills` discovery, prompt
     injection, and the `attach_skills` / `attach_skill_paths` closure seams
-    compile and test with `--no-default-features` and zero `impromptu_store`
-    dependency. When `store` is enabled, provides typed `store::Skill`,
+    compile and test with `--no-default-features`. When `store` is enabled,
+    provides typed `store::Skill`,
     `RoleSkill`, `AgentSkill`, and `SkillPath` (`store_table!`, `"skills"` /
     `"role_skills"` / `"agent_skills"` / `"skill_paths"` tables), idempotent
     config seeding, legacy `skills:*` node migration plus optional
@@ -98,9 +99,7 @@ discovery, turn-matched instruction injector, and Store ORM helpers.
     `"agents"` table reads), dynamic add/toggle/remove helpers,
     `sync_plugin_skills` (syncing active plugin `skill_paths` / inline
     `[[skills]]` and pruning disabled plugin entries),
-    `DynamicSkillPaths`, and canonical Skill Paths UI CRUD in
-    `assets/widget.ts` (`window.IMP_SKILLS_PATHS.mount`, mounted by Settings
-    and reused by the standalone `skills` widget). `plugin.toml` also declares
+    and `DynamicSkillPaths`. `plugin.toml` also declares
     `[[objects]]` (`skills`, `default_enabled = false`) for optional omnibox
     skill lookup.
 

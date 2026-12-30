@@ -2,7 +2,7 @@
 title: Flywheel Media Source & Human-Triaged GitHub Issue Distillation
 status: active
 summary: Ingest external news, podcasts, talks, and launches into grounded, manually triaged GitHub issues.
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 
 # Flywheel Media (`[flywheel.media]`)
@@ -11,8 +11,14 @@ updated: 2026-12-22
 > `[flywheel.media]` modules, RPCs, tools, config keys, and Store node kinds
 > below follow the locked defaults in
 > [Section 9 (Locked Decisions)](#9-locked-decisions).
+>
+> **Architecture note (2026-12-30):** External media acquisition, distillation,
+> and proposal filing have since been extracted into the standalone opt-in v2
+> package `packages/media/` (`impromptu_media`, `packages/media/package.toml`);
+> references below to `packages/flywheel/src/media/` reflect the original
+> pre-extraction design.
 
-Opt-in external research loop for `plugins/flywheel` that monitors curated
+Opt-in external research loop for `packages/flywheel` that monitors curated
 engineering media — blogs, changelogs, podcasts, conference talks, YouTube
 channels, GitHub releases and new repository launches (such as agentic UI
 frameworks or coding harnesses), Hacker News, Lobsters, arXiv, and ad-hoc URLs
@@ -27,7 +33,7 @@ GitHub issues, pull requests, and external changes.
 
 ## 1. Design Thesis & Subtraction Choices
 
-1.  **Upstream producer, not a second triage stack.** `plugins/flywheel`'s
+1.  **Upstream producer, not a second triage stack.** `packages/flywheel`'s
     `FlywheelSource` x `FlywheelTriage` x `FlywheelExecutor` pipeline consumes
     *discrete candidate work items* (`SourceItem` pinned to a
     `revision_fingerprint`). Raw media is many-to-many with work items: four
@@ -35,7 +41,7 @@ GitHub issues, pull requests, and external changes.
     stories yield zero changes, and one dense two-hour podcast can yield two
     unrelated plugin improvements. `[flywheel.media]` therefore acts as an
     **upstream acquisition + distillation producer** whose default sink files
-    `source:media` GitHub Issues via `plugins/github`. Those issues are then
+    `source:media` GitHub Issues via `packages/github`. Those issues are then
     ingested by the standard `github_issues` `FlywheelSource` under
     `TriageMode::Manual` (`TriageState::Pending`). Zero duplicate triage state
     machine, zero duplicate revision-CAS logic, zero duplicate executor
@@ -51,15 +57,16 @@ GitHub issues, pull requests, and external changes.
     hard daily issue cap (`max_issues_per_day = 3`) and open-backlog
     backpressure ceiling (`max_open_unaccepted_issues = 10`).
 3.  **Zero kernel bloat, zero duplicate plumbing.**
-    -   `core/`, `imp/`, `plugins/store/`, `plugins/swarm/`, `plugins/tasks/`,
+    -   `core/`, `imp/`, `packages/store/`, `packages/swarm/`,
+        `packages/tasks/`,
         and `ui/src/` require **zero** edits.
-    -   Lives as an opt-in module `plugins/flywheel/src/media/`
+    -   Lives as an opt-in module `packages/flywheel/src/media/`
         (`enabled = false` by default; separate `media` group in
-        `plugins/flywheel/plugin.toml`), adding only `quick-xml`, `url`, and
+        `packages/flywheel/plugin.toml`), adding only `quick-xml`, `url`, and
         `infer` (plus downward Layer-2 `impromptu_net` for `SafeNet`) onto
-        `plugins/flywheel/Cargo.toml` (which already carries `reqwest`,
+        `packages/flywheel/Cargo.toml` (which already carries `reqwest`,
         `flate2`, `sha2`, `tempfile`, `serde`, `schemars`, `tokio`).
-    -   Adds **one** cohesive, reusable write primitive to `plugins/github`:
+    -   Adds **one** cohesive, reusable write primitive to `packages/github`:
         `github_issue_create` (`github/issue_create`, `DoorClass::OneWay`) with
         create-once `idempotency_key`, `resolve_bot_login` marker-spoof defense,
         fail-closed `check_public_safe`, and immediate `upsert_issue_in_store`,
@@ -89,19 +96,19 @@ GitHub issues, pull requests, and external changes.
 | Seam                         | Current Contract                          | How Flywheel Media Composes With It        |
 | ---------------------------- | ----------------------------------------- | ------------------------------------------ |
 | `core/` & `imp/`             | Protected roots (`ARCHITECTURE.md` §1);   | **Zero edits.** Reuses existing            |
-:                              : `Capability` enum                         : `plugins/flywheel` + `plugins/github`      :
+:                              : `Capability` enum                         : `packages/flywheel` + `packages/github`      :
 :                              : (`core/src/plugin/protocol.rs`);          : built-ins and `redact_secrets`.            :
 :                              : `redact_secrets` (`core/src/redact.rs`);  :                                            :
 :                              : built-in plugins wired only in            :                                            :
 :                              : `imp/src/builtins.rs`                     :                                            :
 :                              : (`imp/tests/architecture_test.rs`).       :                                            :
-| `plugins/store/`             | Domain-free `Node`, `Edge`, `NodePutReq`, | **Zero edits.** Persists feed cursors,     |
+| `packages/store/`             | Domain-free `Node`, `Edge`, `NodePutReq`, | **Zero edits.** Persists feed cursors,     |
 :                              : `NodeQuery`, `CommitOp`, `Precondition`,  : seen items, clusters, proposals, daily     :
 :                              : `Caller` (`is_human()` / `is_agent()` /   : budget counters, and calibration stats as  :
 :                              : `is_store()`), `normalize_tags`,          : tagged `Node`s +                           :
 :                              : `validate_id`.                            : `member_of`/`derived_from`/`superseded_by` :
 :                              :                                           : `Edge`s (zero new SQLite tables).          :
-| `plugins/github/`            | `github_issue_{list,get,comment,update}`, | Extend `plugins/github` with               |
+| `packages/github/`            | `github_issue_{list,get,comment,update}`, | Extend `packages/github` with               |
 :                              : `github_commit_lookup`, `github/sync`;    : `github_issue_create`                      :
 :                              : `GithubClient` (ETag, `Link`,             : (`github/issue_create`,                    :
 :                              : `Retry-After`); `check_public_safe`,      : `DoorClass\:\:OneWay`,                     :
@@ -112,8 +119,8 @@ GitHub issues, pull requests, and external changes.
 :                              : (`gh\:issue\:<owner>\:<repo>\:<num>`),    : `check_public_safe` verbatim — zero        :
 :                              : `TAG_SELF` (`self\:true`),                : parallel GitHub client or leak guard.      :
 :                              : `TAG_UNTRUSTED`.                          :                                            :
-| `plugins/flywheel/`          | `FlywheelConfig` (`PartialEq + Eq`,       | Add opt-in `[flywheel.media]`              |
-: (`FlywheelSource` x          : leaf-merged), `LandingGate`,              : (`plugins/flywheel/src/media/`). Filed     :
+| `packages/flywheel/`          | `FlywheelConfig` (`PartialEq + Eq`,       | Add opt-in `[flywheel.media]`              |
+: (`FlywheelSource` x          : leaf-merged), `LandingGate`,              : (`packages/flywheel/src/media/`). Filed     :
 : `FlywheelTriage` x           : `WorkspaceCleaner`, `imp\:\:flywheel`;    : `source\:media` issues enter               :
 : `FlywheelExecutor`)          : `[[flywheel.sources]]` defaulting to      : `github_issues` under                      :
 :                              : fail-closed `TriageMode\:\:Manual`        : `TriageMode\:\:Manual` (which holds even   :
@@ -127,7 +134,7 @@ GitHub issues, pull requests, and external changes.
 :                              : `ExecutionPhase`,                         :                                            :
 :                              : `[[flywheel.executors]]` (`impromptu`,    :                                            :
 :                              : `command`), `await_oss_commit`.           :                                            :
-| `plugins/tasks/`             | Unified recursive `task` nodes,           | Pending `source:media` issues surface in   |
+| `packages/tasks/`             | Unified recursive `task` nodes,           | Pending `source:media` issues surface in   |
 : (`specs/tasks.md`)           : `TaskStatus` (incl. `needs_decision`),    : the unified human triage queue / `Needs    :
 :                              : `DecisionKind\:\:Approval`,               : Attention` (`origin\:media`,               :
 :                              : `EDGE_KIND_DERIVED_FROM`                  : `area\:<slug>`) without cluttering         :
@@ -137,7 +144,7 @@ GitHub issues, pull requests, and external changes.
 :                              : `needs_decision` nav badge.               : `derived_from` edge to                     :
 :                              :                                           : `gh\:issue\:<owner>\:<repo>\:<num>` and    :
 :                              :                                           : suggested `file_scopes`.                   :
-| `plugins/net/`               | `SafeNet::check_target`                   | Add `SafeNet::check_ip(IpAddr)` (honoring  |
+| `packages/net/`               | `SafeNet::check_target`                   | Add `SafeNet::check_ip(IpAddr)` (honoring  |
 :                              : (`deny_private_cidrs = true`,             : explicit `allow_hosts` in tests while      :
 :                              : `deny_metadata = true`, `allow_hosts`,    : keeping `deny_hosts`/`deny_metadata`       :
 :                              : `deny_hosts`). Checks literal URL host/IP : unconditional) and wrap `reqwest` in       :
@@ -148,14 +155,14 @@ GitHub issues, pull requests, and external changes.
 :                              :                                           : non-private/non-metadata `SocketAddr`s     :
 :                              :                                           : (`resolve_to_addrs`) to defeat DNS         :
 :                              :                                           : rebinding.                                 :
-| `plugins/turn/` &            | `Model::complete(&[Message], &[Value],    | Invoke single-shot completion with         |
-: `plugins/models/`            : ChunkSink)` and `METHOD_MODEL_COMPLETE`   : `tool_specs\: vec![]`, static `system`     :
+| `packages/turn/` &            | `Model::complete(&[Message], &[Value],    | Invoke single-shot completion with         |
+: `packages/models/`            : ChunkSink)` and `METHOD_MODEL_COMPLETE`   : `tool_specs\: vec![]`, static `system`     :
 :                              : (`"model/complete"`, `ModelCompleteParams : prompt + HEAD-keyed `RepoBrief` prefix for :
 :                              : { model, messages, tool_specs, stream     : KV-cache reuse, rejecting any reply with   :
 :                              : }`). Zero `impromptu_flywheel ->          : non-empty `calls`.                         :
 :                              : impromptu_models` crate edge (enforced by :                                            :
 :                              : `verifiers/doctor.sh`).                   :                                            :
-| `plugins/speech2text/`       | Interactive omnibox dictation             | Keep `speech2text`'s tight interactive     |
+| `packages/speech2text/`       | Interactive omnibox dictation             | Keep `speech2text`'s tight interactive     |
 :                              : (`TranscribeBackend`,                     : caps untouched; define a small long-form   :
 :                              : `TranscriptionProvider\:\:{Auto,          : batch `AudioTranscriber` contract          :
 :                              : WebSpeech, Gemini, Openai, Server}`,      : (`openai_compatible` multipart incl. local :
@@ -163,7 +170,7 @@ GitHub issues, pull requests, and external changes.
 :                              : `MAX_DURATION_SECS = 300`,                : multimodal, or explicit operator `command` :
 :                              : `MAX_TRANSCRIPT_CHARS = 8_192`).          : argv), opt-in behind `audio.policy =       :
 :                              :                                           : "transcribe_shortlisted"`.                 :
-| `plugins/telemetry/` &       | Sibling `telemetry.db` (`UsageRecord` /   | Attribute every distiller and transcriber  |
+| `packages/telemetry/` &       | Sibling `telemetry.db` (`UsageRecord` /   | Attribute every distiller and transcriber  |
 : `specs/model-usage-quota.md` : `Usage` / `CostSnapshot` / `CostSource`,  : call to `agent\:flywheel-media` with       :
 : (`telemetry.db`)             : migrating to canonical `UsageEvent` with  : disjoint `input_uncached`, `cache_read`,   :
 :                              : disjoint `TokenUsage` leaves,             : `cache_write_{5m,1h,other}`,               :
@@ -293,10 +300,10 @@ source-specific branches exist downstream of Stage 0.
 :                   :                     :                                                               : `SkippedNoTranscript`.          :           :
 | `github_releases` | Releases/changelogs | Public `https://github.com/<owner>/<repo>/releases.atom`      | Release tag, title, markdown    | `3600s`   |
 :                   : of peer agent       : (zero token needed) or `github/repo_preview` via              : body (`<= 64 KiB`), and repo    : (1h)      :
-:                   : harnesses, UI       : `plugins/github` with ETag + `last_release_tag`. Skips        : metadata (license SPDX,         :           :
+:                   : harnesses, UI       : `packages/github` with ETag + `last_release_tag`. Skips        : metadata (license SPDX,         :           :
 :                   : engines, Rust/TS    : drafts; skips prereleases unless `include_prereleases =       : language).                      :           :
 :                   : libraries           : true`.                                                        :                                 :           :
-| `github_repos`    | Newly launched      | Bounded GitHub repository search query via `plugins/github`   | Repo description, topics, SPDX  | `21600s`  |
+| `github_repos`    | Newly launched      | Bounded GitHub repository search query via `packages/github`   | Repo description, topics, SPDX  | `21600s`  |
 :                   : agentic UI          : (`github/repo_preview`, e.g. `topic\:agent-ui stars\:>=75`,   : license, star count,            : (6h)      :
 :                   : frameworks,         : `<= 1` request/poll, `min_stars` floor,                       : created/pushed timestamps, and  :           :
 :                   : local-first stores, : `created_within_days`), **plus** automatic enrichment when    : bounded `README.md` (`<= 64     :           :
@@ -467,7 +474,7 @@ single LLM token:
             active decoupling boundaries);
         -   `specs/README.md` + every `specs/*.md` frontmatter (`title`,
             `status`, `summary`) and H2 outline;
-        -   `plugins/README.md` + each `plugins/*/plugin.toml` (`name`,
+        -   `packages/README.md` + each `packages/*/plugin.toml` (`name`,
             `description`, group names, tool names);
         -   **Recent triage context** (bounded `<= 1,500` tokens): titles +
             labels of open GitHub issues (from synced `KIND_GITHUB_ISSUE` Store
@@ -510,12 +517,13 @@ single LLM token:
             actually claims or ships.
         -   `already_in_impromptu`: `Vec<AlreadyCovered>` mapping source ideas
             to existing Impromptu crates/specs (e.g. `"Per-task git worktree
-            isolation -> plugins/flywheel workspace.mode = worktree"`) — ordered
+            isolation -> packages/flywheel workspace.mode =
+            worktree"`) — ordered
             *before* `proposals` so already-shipped features are eliminated
             first.
         -   `non_adopts`: `Vec<NonAdopt>` capturing tempting ideas explicitly
             rejected and why (e.g. violates kernel freeze, adds speculative
-            config, conflicts with domain-free `plugins/store`, or unverified
+            config, conflicts with domain-free `packages/store`, or unverified
             hype).
         -   `proposals`: `0..=max_proposals_per_cluster` (default max `2`)
             `DistilledProposal` entries, each requiring:
@@ -564,9 +572,9 @@ single LLM token:
 
 --------------------------------------------------------------------------------
 
-## 5. Concrete Types, Store Schema, `plugins/github` Extension & TOML Config
+## 5. Concrete Types, Store Schema, `packages/github` Extension & TOML Config
 
-### 5.1 Core Rust Types (`plugins/flywheel/src/media/`)
+### 5.1 Core Rust Types (`packages/flywheel/src/media/`)
 
 Module layout (small, pure-first files; zero `pub struct *Plugin` names):
 `mod.rs`, `config.rs`, `http.rs`, `parse.rs`, `transcribe.rs`, `cluster.rs`,
@@ -711,7 +719,7 @@ pub struct NonAdopt {
 pub struct DistilledProposal {
     pub kind: ProposalKind,
     pub title: String,               // <= 96 chars, single line
-    pub area: String,                // verified crate/spec slug, e.g. "plugins/compaction"
+    pub area: String,                // verified crate/spec slug, e.g. "packages/compaction"
     pub target_paths: Vec<String>,   // 1..=4 verified existing repo paths
     #[serde(default)]
     pub touches_protected_root: bool, // overwritten deterministically
@@ -882,13 +890,13 @@ holds only `Arc<dyn Model>` (backed by `METHOD_MODEL_COMPLETE` with a hard-coded
 empty tool slice `&[]`) and holds **no** `Store`, filesystem-write, shell, or
 GitHub handle. Pure `validate_and_render` verifies quotes, paths, rubric
 thresholds, URLs, and Markdown hygiene with zero I/O. Only `MediaSink::publish`
-invokes `github/issue_create` (via `plugins/github`'s `core::rpc` peer or
+invokes `github/issue_create` (via `packages/github`'s `core::rpc` peer or
 `tools.invoke` `github_issue_create`) after `check_public_safe` and
 budget/backlog gates pass.
 
-### 5.2 Minimal `plugins/github` Additions
+### 5.2 Minimal `packages/github` Additions
 
-Only two small, OSS-general RPCs are added to `plugins/github` (`src/lib.rs`,
+Only two small, OSS-general RPCs are added to `packages/github` (`src/lib.rs`,
 `src/client.rs`, `src/store_sync.rs`, `plugin.toml`):
 
 ```rust
@@ -951,7 +959,7 @@ Idempotency contract for `github/issue_create`:
     commit), scan recent repo issues containing `format_idempotency_marker(key)`
     **whose `user.login` matches `resolve_bot_login` (or `trusted` fallback when
     `GET /user` is unavailable)** — identical spoof protection to
-    `github_issue_comment` (`plugins/github/src/lib.rs`) so an untrusted public
+    `github_issue_comment` (`packages/github/src/lib.rs`) so an untrusted public
     user cannot hijack an idempotency key. If found, backfill
     `gh:issue_idem:...` and return `created = false`.
 4.  Otherwise `POST /repos/{owner}/{repo}/issues`, immediately write both
@@ -1061,7 +1069,7 @@ paired 1:1 with `[[config_schema."x-sections"]]`
     `store_draft` (or owner-edited `quarantined`) `media:prop:*` into
     `github/issue_create` (still passing `check_public_safe` and entering
     `triage = "manual"`).
--   Omnibox command in `plugins/flywheel/plugin.toml`: `flywheel.media.ingest`
+-   Omnibox command in `packages/flywheel/plugin.toml`: `flywheel.media.ingest`
     (alias `/media <url>`) and CLI
     `impromptu-flywheel media {ingest,poll,status,promote}`.
 
@@ -1129,7 +1137,7 @@ auto_pause_noisy_sources = false # recommend-only; never silently disables feeds
 repo_root = "."
 allow_globs = [
   "ARCHITECTURE.md", "README.md", "specs/**/*.md",
-  "plugins/README.md", "plugins/*/plugin.toml", "plugins/*/README.md",
+  "packages/README.md", "packages/*/plugin.toml", "packages/*/README.md",
 ]
 deny_globs = [".*", "**/*.secret*", "**/target/**", "**/node_modules/**"]
 max_brief_tokens = 12000
@@ -1230,7 +1238,7 @@ Titles are clean imperative outcome phrases (`source:media` and optional
 assembled strictly from validated struct fields:
 
 ```markdown
-> **Media distillation** (`adapt_design` · area: `plugins/compaction` · rubric: 17/20: novelty 4, leverage 5, fit 4, confidence 4)
+> **Media distillation** (`adapt_design` · area: `packages/compaction` · rubric: 17/20: novelty 4, leverage 5, fit 4, confidence 4)
 > Awaiting manual triage -- no work is dispatched until accepted by a maintainer.
 
 ### Sources
@@ -1242,10 +1250,10 @@ assembled strictly from validated struct fields:
 - `[00:44:05]` ([source](https://example.org/podcast/ep-42)): "We hash each prefix block independently so one mutating plugin tells you immediately which byte broke cache reuse."
 
 ### Gap in Impromptu
-`plugins/compaction` preserves append-only message tails via its 40% hysteresis low-water mark, but `plugins/telemetry` does not currently record a per-step prefix-block hash, making cache-bust regressions invisible until aggregate `cache_read` drops.
+`packages/compaction` preserves append-only message tails via its 40% hysteresis low-water mark, but `packages/telemetry` does not currently record a per-step prefix-block hash, making cache-bust regressions invisible until aggregate `cache_read` drops.
 
 ### Proposed Change
-- **Target paths:** `plugins/turn`, `plugins/telemetry` (protected roots: none)
+- **Target paths:** `packages/turn`, `packages/telemetry` (protected roots: none)
 - Record a lightweight SHA-256 fingerprint of `(system_prompt, tool_specs, head_prefix)` on step telemetry so consecutive turns with identical prefix but `cache_read == 0` surface the exact mutating segment.
 
 ### Acceptance Criteria
@@ -1257,8 +1265,8 @@ assembled strictly from validated struct fields:
 - **Why not / risks:** Providers apply minimum cacheable token thresholds (1,024-4,096 tokens), so short turns must be excluded from cache-break attribution to avoid false positives.
 
 ### Considered & Not Proposed (from same source)
-- **Already in Impromptu:** Per-task git worktree isolation (`plugins/flywheel` `workspace.mode = "worktree"`).
-- **Not adopted:** Embedding-indexed transcript recall inside the runtime store (violates domain-free `plugins/store` boundary).
+- **Already in Impromptu:** Per-task git worktree isolation (`packages/flywheel` `workspace.mode = "worktree"`).
+- **Not adopted:** Embedding-indexed transcript recall inside the runtime store (violates domain-free `packages/store` boundary).
 
 <!-- impromptu:media v=1 cluster=9f3c1a2b4e7d8012 proposal=0 feeds=latent-space,hn-agentic -->
 <!-- impromptu:key=flywheel-media:9f3c1a2b4e7d8012:0 -->
@@ -1649,7 +1657,7 @@ No hidden weights, no online prompt self-editing, and no silent feed deletion:
 :         : silence bar &  : hype post; (c) mock model returns `verdict = :
 :         : hallucinated   : "propose"` with a paraphrased/non-verbatim   :
 :         : quote**        : quote or unknown `target_paths =             :
-:         :                : ["plugins/magic"]`. **Oracle\:** (a)         :
+:         :                : ["packages/magic"]`. **Oracle\:** (a)         :
 :         :                : `max_age_days = 14` drops 398 old episodes   :
 :         :                : with 0 LLM calls; (b)                        :
 :         :                : `ClusterStatus\:\:Silent`, 0 issues; (c)     :
@@ -1708,16 +1716,16 @@ across `impromptu_net`, `impromptu_github`, and `impromptu_flywheel` (mock HTTP
 -   **No vector database, embedding daemon, or self-modifying prompts.** Dedup
     uses canonical URLs + SHA-256 + 64-bit SimHash; clustering uses subject
     keys + bigram Jaccard; calibration uses closed-form `Beta(2, 2)` counts.
--   **No edits to `core/`, `imp/`, `plugins/store/`, or `plugins/swarm/`.**
+-   **No edits to `core/`, `imp/`, `packages/store/`, or `packages/swarm/`.**
 
 --------------------------------------------------------------------------------
 
 ## 12. Minimal 3-Slice Milestone Plan
 
 Prerequisite: the `FlywheelSource` x fail-closed `TriageMode::Manual` x
-`FlywheelExecutor` pipeline in `plugins/flywheel` is active on `github_issues`.
+`FlywheelExecutor` pipeline in `packages/flywheel` is active on `github_issues`.
 
-1.  **M1 — `plugins/github` Issue Create & Repo Preview + `SafeNet::check_ip`
+1.  **M1 — `packages/github` Issue Create & Repo Preview + `SafeNet::check_ip`
     (small, standalone slice; in progress):**
     -   Check in this approved OSS-pure spec (`specs/flywheel-media.md`), add
         `github_issue_create` (`github/issue_create`, `DoorClass::OneWay`,
@@ -1725,12 +1733,12 @@ Prerequisite: the `FlywheelSource` x fail-closed `TriageMode::Manual` x
         loopback/link-local/ULA/mapped check in `check_public_safe`,
         `upsert_issue_in_store`) and read-only `github_repo_preview`
         (`github/repo_preview`: releases + repo metadata + bounded `README.md`),
-        plus `SafeNet::check_ip` in `plugins/net`. Hermetic mock-HTTP tests for
+        plus `SafeNet::check_ip` in `packages/net`. Hermetic mock-HTTP tests for
         create-once idempotency, crash recovery, spoof rejection, and
         fail-closed `public_safe`.
 2.  **M2 — Core `[flywheel.media]` Pipeline: Text/Caption Sources, Stage 1+2,
     Sinks & Manual Drop (MVP + 48h `dry_run` burn-in):**
-    -   Land `plugins/flywheel/src/media/` (`rss_atom`, `podcast`
+    -   Land `packages/flywheel/src/media/` (`rss_atom`, `podcast`
         transcript/show-notes, `youtube` Atom + public captions,
         `github_releases`, `github_repos`, `hn`/`lobsters`/`arxiv`, and
         `manual_drop` via `flywheel/media_ingest` + `/media`), `SafeMediaHttp`,
