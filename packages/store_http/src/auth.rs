@@ -77,6 +77,12 @@ pub(crate) struct TrustedProxy(pub(crate) bool);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FunnelRequest(pub(crate) bool);
 
+/// Response extension marking responses produced after entering an ambient SSO
+/// authentication branch (Tailscale Unix-socket identity or trusted proxy header)
+/// so [`cors_middleware`] withholds Bearer-only CORS headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AmbientAuthResponse;
+
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
@@ -1674,6 +1680,78 @@ pub(crate) fn append_strict_web_cookies(
     }
 }
 
+const COOKIE_CSRF_CROSS_ORIGIN: &str = "cross-origin cookie request rejected";
+const COOKIE_CSRF_MISSING_ORIGIN: &str = "missing Origin header for cookie request";
+const AMBIENT_CSRF_CROSS_ORIGIN: &str = "cross-origin ambient auth request rejected";
+const AMBIENT_CSRF_MISSING_ORIGIN: &str = "missing Origin header for ambient auth request";
+
+#[derive(Clone, Copy)]
+struct SameOriginCsrfPolicy {
+    require_signal: bool,
+    cross_origin_msg: &'static str,
+    missing_origin_msg: &'static str,
+}
+
+fn check_same_origin_csrf(
+    headers: &HeaderMap,
+    allow_remote: bool,
+    trusted_proxy: bool,
+    policy: SameOriginCsrfPolicy,
+) -> Result<(), ApiError> {
+    let mut sfs_vals = headers.get_all("sec-fetch-site").iter();
+    let sfs_single = if let Some(first) = sfs_vals.next() {
+        if sfs_vals.next().is_some() {
+            return Err(ApiError::forbidden_reason(policy.cross_origin_msg));
+        }
+        let val = first.to_str().map_err(|_| ApiError::forbidden())?.trim();
+        if !val.eq_ignore_ascii_case("same-origin") && !val.eq_ignore_ascii_case("none") {
+            return Err(ApiError::forbidden_reason(policy.cross_origin_msg));
+        }
+        Some(val)
+    } else {
+        None
+    };
+    let origin = parse_single_origin(headers)
+        .map_err(|_| ApiError::forbidden_reason("invalid Origin header"))?;
+    let Some(raw_origin) = origin else {
+        if !policy.require_signal {
+            return Ok(());
+        }
+        let is_same_origin_fetch =
+            sfs_single.is_some_and(|v| v.eq_ignore_ascii_case("same-origin"));
+        return if is_same_origin_fetch {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden_reason(policy.missing_origin_msg))
+        };
+    };
+    let norm_origin = validate_cors_origin(raw_origin)
+        .map_err(|_| ApiError::forbidden_reason("invalid Origin header"))?;
+    let Some((scheme, origin_auth)) = norm_origin.split_once("://") else {
+        return Err(ApiError::forbidden_reason("invalid Origin header"));
+    };
+    if !matches!(scheme, "http" | "https") {
+        return Err(ApiError::forbidden_reason(policy.cross_origin_msg));
+    }
+    let Some(host) = effective_request_host(headers, trusted_proxy) else {
+        return Err(ApiError::forbidden_reason("missing or invalid Host header"));
+    };
+    if !is_allowed_origin_host(&host, headers, allow_remote, trusted_proxy) {
+        return Err(ApiError::forbidden_reason(policy.cross_origin_msg));
+    }
+    let Some(origin_host) = authority_host(origin_auth) else {
+        return Err(ApiError::forbidden_reason("invalid Origin header"));
+    };
+    if !is_allowed_origin_host(&origin_host, headers, allow_remote, trusted_proxy) {
+        return Err(ApiError::forbidden_reason(policy.cross_origin_msg));
+    }
+    let expected_origin = resolve_request_origin_with(headers, trusted_proxy)?;
+    if norm_origin != expected_origin {
+        return Err(ApiError::forbidden_reason(policy.cross_origin_msg));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_cookie_csrf(
     method: &Method,
     headers: &HeaderMap,
@@ -1683,69 +1761,45 @@ pub(crate) fn check_cookie_csrf(
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return Ok(());
     }
-    let mut sfs_vals = headers.get_all("sec-fetch-site").iter();
-    let sfs_single = if let Some(first) = sfs_vals.next() {
-        if sfs_vals.next().is_some() {
-            return Err(ApiError::forbidden_reason(
-                "cross-origin cookie request rejected",
-            ));
-        }
-        let val = first.to_str().map_err(|_| ApiError::forbidden())?.trim();
-        if !val.eq_ignore_ascii_case("same-origin") && !val.eq_ignore_ascii_case("none") {
-            return Err(ApiError::forbidden_reason(
-                "cross-origin cookie request rejected",
-            ));
-        }
-        Some(val)
-    } else {
-        None
-    };
-    let origin = parse_single_origin(headers)
-        .map_err(|_| ApiError::forbidden_reason("invalid Origin header"))?;
-    let Some(raw_origin) = origin else {
-        let is_same_origin_fetch =
-            sfs_single.is_some_and(|v| v.eq_ignore_ascii_case("same-origin"));
-        return if is_same_origin_fetch {
-            Ok(())
-        } else {
-            Err(ApiError::forbidden_reason(
-                "missing Origin header for cookie request",
-            ))
-        };
-    };
-    let norm_origin = validate_cors_origin(raw_origin)
-        .map_err(|_| ApiError::forbidden_reason("invalid Origin header"))?;
-    let Some((scheme, origin_auth)) = norm_origin.split_once("://") else {
-        return Err(ApiError::forbidden_reason("invalid Origin header"));
-    };
-    if !matches!(scheme, "http" | "https") {
-        return Err(ApiError::forbidden_reason(
-            "cross-origin cookie request rejected",
-        ));
+    check_same_origin_csrf(
+        headers,
+        allow_remote,
+        trusted_proxy,
+        SameOriginCsrfPolicy {
+            require_signal: true,
+            cross_origin_msg: COOKIE_CSRF_CROSS_ORIGIN,
+            missing_origin_msg: COOKIE_CSRF_MISSING_ORIGIN,
+        },
+    )
+}
+
+/// Validates same-origin CSRF headers for ambient SSO requests.
+///
+/// Non-safe methods require a matching `Origin` or `Sec-Fetch-Site: same-origin`.
+/// When `check_safe_methods` is true, `GET`/`HEAD` also validate any present
+/// `Origin` or `Sec-Fetch-Site` without requiring either header (or `Host` when
+/// `Origin` is absent).
+pub(crate) fn check_ambient_csrf(
+    method: &Method,
+    headers: &HeaderMap,
+    allow_remote: bool,
+    trusted_proxy: bool,
+    check_safe_methods: bool,
+) -> Result<(), ApiError> {
+    let is_safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if is_safe && !check_safe_methods {
+        return Ok(());
     }
-    let Some(host) = effective_request_host(headers, trusted_proxy) else {
-        return Err(ApiError::forbidden_reason("missing or invalid Host header"));
-    };
-    if !is_allowed_origin_host(&host, headers, allow_remote, trusted_proxy) {
-        return Err(ApiError::forbidden_reason(
-            "cross-origin cookie request rejected",
-        ));
-    }
-    let Some(origin_host) = authority_host(origin_auth) else {
-        return Err(ApiError::forbidden_reason("invalid Origin header"));
-    };
-    if !is_allowed_origin_host(&origin_host, headers, allow_remote, trusted_proxy) {
-        return Err(ApiError::forbidden_reason(
-            "cross-origin cookie request rejected",
-        ));
-    }
-    let expected_origin = resolve_request_origin_with(headers, trusted_proxy)?;
-    if norm_origin != expected_origin {
-        return Err(ApiError::forbidden_reason(
-            "cross-origin cookie request rejected",
-        ));
-    }
-    Ok(())
+    check_same_origin_csrf(
+        headers,
+        allow_remote,
+        trusted_proxy,
+        SameOriginCsrfPolicy {
+            require_signal: !is_safe,
+            cross_origin_msg: AMBIENT_CSRF_CROSS_ORIGIN,
+            missing_origin_msg: AMBIENT_CSRF_MISSING_ORIGIN,
+        },
+    )
 }
 
 /// Maps an external login / handle / email (`"alice@example.com"`, `"alice"`,
@@ -2101,12 +2155,27 @@ fn identity_from_scope_token(scoped: &Store) -> Result<AuthenticatedIdentity, Ap
 /// middleware applied to every `/api/v1/*` and authenticated `/api/auth/*` route.
 pub(crate) async fn auth_middleware(
     State(state): State<AppState>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Response {
+    let (mut resp, is_ambient) = auth_middleware_inner(state, req, next).await;
+    if is_ambient {
+        resp.extensions_mut().insert(AmbientAuthResponse);
+    }
+    resp
+}
+
+async fn auth_middleware_inner(
+    state: AppState,
+    mut req: Request,
+    next: Next,
+) -> (Response, bool) {
     if has_query_token(req.uri().query()) {
-        return ApiError::unauthorized("credentials in URL query strings are not accepted")
-            .into_response();
+        return (
+            ApiError::unauthorized("credentials in URL query strings are not accepted")
+                .into_response(),
+            false,
+        );
     }
     let trusted_proxy = req
         .extensions()
@@ -2125,32 +2194,36 @@ pub(crate) async fn auth_middleware(
 
     let header_scope_token = match extract_scope_token_header(req.headers()) {
         Ok(tok) => tok,
-        Err(e) => return e.into_response(),
+        Err(e) => return (e.into_response(), false),
     };
     let mut scoped_store: Option<Store> = None;
     let mut via_proxy_principal_hdr = false;
+    let mut is_ambient = false;
     let mut claimed_ts_cookies: Option<crate::device_auth::WebCookieBundle> = None;
     let mut identity = if has_explicit_cred {
         let credential = match extract_credential(req.headers()) {
             Ok(c) => c,
-            Err(e) => return e.into_response(),
+            Err(e) => return (e.into_response(), false),
         };
         if matches!(&credential, AuthCredential::Bearer(tok) if tok.starts_with(SCOPE_TOKEN_PREFIX))
         {
             if let Some(ref hdr_tok) = header_scope_token {
                 if !ct_eq(credential.secret().as_bytes(), hdr_tok.as_bytes()) {
-                    return ApiError::forbidden_reason("conflicting scope tokens in headers")
-                        .into_response();
+                    return (
+                        ApiError::forbidden_reason("conflicting scope tokens in headers")
+                            .into_response(),
+                        false,
+                    );
                 }
             }
             let raw = Zeroizing::new(credential.secret().to_string());
             let bound = match bind_scope_token_async(&state, raw).await {
                 Ok(s) => s,
-                Err(e) => return e.into_response(),
+                Err(e) => return (e.into_response(), false),
             };
             let id = match identity_from_scope_token(&bound) {
                 Ok(id) => id,
-                Err(e) => return e.into_response(),
+                Err(e) => return (e.into_response(), false),
             };
             scoped_store = Some(bound);
             id
@@ -2158,10 +2231,13 @@ pub(crate) async fn auth_middleware(
             let expected_transport = credential.transport();
             let id = match state.auth_backend.authenticate(&credential).await {
                 Ok(id) => id,
-                Err(e) => return e.into_api_error().into_response(),
+                Err(e) => return (e.into_api_error().into_response(), false),
             };
             if id.transport != expected_transport {
-                return ApiError::unauthorized("credential transport mismatch").into_response();
+                return (
+                    ApiError::unauthorized("credential transport mismatch").into_response(),
+                    false,
+                );
             }
             id
         }
@@ -2171,11 +2247,29 @@ pub(crate) async fn auth_middleware(
         .map(|ci| ci.0)
     {
         if is_funnel {
-            return ApiError::forbidden_reason("Tailscale Funnel requests are not accepted")
-                .into_response();
+            return (
+                ApiError::forbidden_reason("Tailscale Funnel requests are not accepted")
+                    .into_response(),
+                false,
+            );
         }
         if !state.config.auth.tailscale.identity_auth {
-            return ApiError::unauthorized("authentication required").into_response();
+            return (
+                ApiError::unauthorized("authentication required").into_response(),
+                false,
+            );
+        }
+        is_ambient = true;
+        // Validate before whois/claim so cross-site POSTs and subresource GET/HEAD
+        // requests cannot claim first-owner or mint an orphaned device record.
+        if let Err(e) = check_ambient_csrf(
+            req.method(),
+            req.headers(),
+            state.config.allow_remote,
+            trusted_proxy,
+            true,
+        ) {
+            return (e.into_response(), true);
         }
         let outcome = match crate::tailscale::authenticate_and_claim_tailscale_unix_request(
             &state,
@@ -2185,7 +2279,7 @@ pub(crate) async fn auth_middleware(
         .await
         {
             Ok(v) => v,
-            Err(e) => return e.into_response(),
+            Err(e) => return (e.into_response(), true),
         };
         claimed_ts_cookies = outcome.claimed_cookies;
         let mut id = AuthenticatedIdentity::new(
@@ -2197,14 +2291,27 @@ pub(crate) async fn auth_middleware(
         id.is_external_sso = true;
         id
     } else if trusted_proxy && !is_funnel && state.config.auth.proxy.enabled {
+        let proxy_hdr = state.config.auth.proxy.header.trim();
+        is_ambient = !proxy_hdr.is_empty() && req.headers().contains_key(proxy_hdr);
         let id = match authenticate_proxy_header(
             req.headers(),
             &state.config.auth.proxy,
             state.server_auth.is_multi_user(),
         ) {
             Ok(id) => id,
-            Err(e) => return e.into_response(),
+            Err(e) => return (e.into_response(), is_ambient),
         };
+        // Check non-safe methods only: colocated UI proxies do not rewrite Origin on
+        // safe GET/HEAD, and proxy-header authentication is pure (CORS is withheld).
+        if let Err(e) = check_ambient_csrf(
+            req.method(),
+            req.headers(),
+            state.config.allow_remote,
+            trusted_proxy,
+            false,
+        ) {
+            return (e.into_response(), is_ambient);
+        }
         if state.config.auth.proxy.header.eq_ignore_ascii_case(PRINCIPAL_HEADER) {
             via_proxy_principal_hdr = true;
         }
@@ -2212,27 +2319,33 @@ pub(crate) async fn auth_middleware(
     } else if let Some(ref hdr_tok) = header_scope_token {
         let bound = match bind_scope_token_async(&state, hdr_tok.clone()).await {
             Ok(s) => s,
-            Err(e) => return e.into_response(),
+            Err(e) => return (e.into_response(), false),
         };
         let id = match identity_from_scope_token(&bound) {
             Ok(id) => id,
-            Err(e) => return e.into_response(),
+            Err(e) => return (e.into_response(), false),
         };
         scoped_store = Some(bound);
         id
     } else {
-        return ApiError::unauthorized("authentication required").into_response();
+        return (
+            ApiError::unauthorized("authentication required").into_response(),
+            false,
+        );
     };
 
     if Principal::parse(identity.principal.as_str()).ok().as_ref() != Some(&identity.principal) {
-        return ApiError::forbidden().into_response();
+        return (ApiError::forbidden().into_response(), is_ambient);
     }
     if identity.is_expired_at(state.store.backend().now_ms()) {
-        return ApiError::unauthorized("credential expired").into_response();
+        return (
+            ApiError::unauthorized("credential expired").into_response(),
+            is_ambient,
+        );
     }
     if !via_proxy_principal_hdr {
         if let Err(e) = check_principal_header(req.headers(), &identity.principal) {
-            return e.into_response();
+            return (e.into_response(), is_ambient);
         }
     }
     if identity.transport == AuthTransport::Cookie {
@@ -2242,11 +2355,11 @@ pub(crate) async fn auth_middleware(
             state.config.allow_remote,
             trusted_proxy,
         ) {
-            return e.into_response();
+            return (e.into_response(), is_ambient);
         }
     }
     if let Err(e) = check_protocol_version(req.headers(), state.min_protocol_version) {
-        return e.into_response();
+        return (e.into_response(), is_ambient);
     }
 
     let store_clone = state.store.clone();
@@ -2318,13 +2431,15 @@ pub(crate) async fn auth_middleware(
             scoped_store = bound;
             mu
         }
-        Err(e) => return e.into_response(),
+        Err(e) => return (e.into_response(), is_ambient),
     };
 
     let is_scope_bound = scoped_store.is_some();
     if is_scope_bound && !is_scope_bound_route_allowed(req.method(), req.uri().path()) {
-        return ApiError::forbidden_reason("route is unavailable with a scope token")
-            .into_response();
+        return (
+            ApiError::forbidden_reason("route is unavailable with a scope token").into_response(),
+            is_ambient,
+        );
     }
 
     if let (true, Some(device_id), Some(dev_store)) = (
@@ -2346,7 +2461,7 @@ pub(crate) async fn auth_middleware(
     }
     let session = match StoreSessionAuth::for_principal(server_auth, identity.principal.as_str()) {
         Ok(s) => s,
-        Err(_) => return ApiError::forbidden().into_response(),
+        Err(_) => return (ApiError::forbidden().into_response(), is_ambient),
     };
 
     req.extensions_mut().insert(AuthContext {
@@ -2364,7 +2479,7 @@ pub(crate) async fn auth_middleware(
         );
         append_strict_web_cookies(resp.headers_mut(), &bundle, &state.config.base_path);
     }
-    resp
+    (resp, is_ambient)
 }
 
 fn match_allowed_cors_origin(raw: &str, allowed: &[String]) -> Option<String> {
@@ -2428,8 +2543,9 @@ fn append_vary_token(headers: &mut HeaderMap, token: &str) {
 /// Strict Bearer-only CORS and `OPTIONS` preflight middleware.
 ///
 /// Never emits `Access-Control-Allow-Credentials: true` and withholds
-/// `Access-Control-Allow-Origin` on cookie-bearing requests or responses
-/// setting cookies.
+/// `Access-Control-Allow-Origin` and `Access-Control-Expose-Headers` on
+/// cookie-bearing requests, responses setting cookies, or responses marked with
+/// [`AmbientAuthResponse`].
 pub(crate) async fn cors_middleware(
     State(state): State<AppState>,
     req: Request,
@@ -2483,7 +2599,8 @@ pub(crate) async fn cors_middleware(
     let mut resp = next.run(req).await;
     append_vary_token(resp.headers_mut(), "Origin");
     let sets_cookie = resp.headers().contains_key(header::SET_COOKIE);
-    if !had_cookie && !sets_cookie {
+    let is_ambient = resp.extensions().get::<AmbientAuthResponse>().is_some();
+    if !had_cookie && !sets_cookie && !is_ambient {
         if let Some(origin) = allowed_origin {
             if let Ok(hv) = HeaderValue::from_str(&origin) {
                 resp.headers_mut()

@@ -8,7 +8,7 @@ import CoreFoundation
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
     public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.2576"
+    public static let defaultAppVersion = "0.0.2578"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"

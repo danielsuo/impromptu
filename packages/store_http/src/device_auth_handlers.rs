@@ -2,13 +2,14 @@
 //! backed by [`DeviceAuthStore`].
 
 use crate::auth::{
-    append_strict_web_cookies, check_cookie_csrf, client_ip_from_request, device_cookie_header,
-    has_any_cookie, has_named_cookie, is_allowed_origin_host, is_https_request,
-    is_multi_user_store_meta, lookup_store_member_row, parse_single_origin,
+    append_strict_web_cookies, check_ambient_csrf, check_cookie_csrf, client_ip_from_request,
+    device_cookie_header, has_any_cookie, has_named_cookie, is_allowed_origin_host,
+    is_https_request, is_multi_user_store_meta, lookup_store_member_row, parse_single_origin,
     principal_node_revoked_reason, resolve_request_origin_with, session_cookie_header,
     should_set_device_cookie_secure, should_set_session_cookie_secure, strict_device_cookie_header,
-    strict_session_cookie_header, AuthContext, AuthTransport, Principal, TrustedProxy,
-    DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME, HOST_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME,
+    strict_session_cookie_header, AmbientAuthResponse, AuthContext, AuthTransport, Principal,
+    TrustedProxy, DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME, HOST_SESSION_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
 };
 use crate::config::{authority_host, validate_cors_origin, ApiError};
 use crate::device_auth::{
@@ -347,6 +348,28 @@ fn insert_cloud_pair_security_headers(headers: &mut HeaderMap, is_https: bool) {
     }
 }
 
+fn is_top_level_cross_site_navigation(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::ORIGIN) {
+        return false;
+    }
+    let site_ok = single_header_str(headers, "sec-fetch-site").is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("cross-site") || v.eq_ignore_ascii_case("same-site")
+    });
+    let mode_ok = single_header_str(headers, "sec-fetch-mode")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("navigate"));
+    let dest_ok = single_header_str(headers, "sec-fetch-dest")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("document"));
+    site_ok && mode_ok && dest_ok
+}
+
+fn finish_landing_response(mut resp: Response, is_ambient: bool) -> Response {
+    if is_ambient {
+        resp.extensions_mut().insert(AmbientAuthResponse);
+    }
+    resp
+}
+
 /// `GET`/`HEAD` `/` and `/pair` — non-burning Mode B cloud bootstrap landing
 /// page (`INV-CLOUD-05`). Never reads, logs, validates, reflects, or burns
 /// `?pair=` server-side; the first synchronous inline statement strips `?pair=` /
@@ -370,29 +393,53 @@ pub(crate) async fn handle_get_cloud_pair_landing(
         q.split('&')
             .any(|kv| kv.split('=').next() == Some("pair"))
     });
-    let mut claimed_ts_cookies: Option<crate::device_auth::WebCookieBundle> = None;
-    if method == axum::http::Method::GET
+    let is_prefetch = is_prefetch_or_preview_request(&headers);
+    let ambient_ts_peer = if method == axum::http::Method::GET
         && !has_pair_query
         && state.config.auth.tailscale.identity_auth
     {
-        if let Some(Extension(ConnectInfo(peer_cred))) = ts_peer {
-            let outcome = crate::tailscale::authenticate_and_claim_tailscale_unix_request(
+        ts_peer.map(|Extension(ConnectInfo(peer_cred))| peer_cred)
+    } else {
+        None
+    };
+    let is_ambient = ambient_ts_peer.is_some();
+    let mut claimed_ts_cookies: Option<crate::device_auth::WebCookieBundle> = None;
+    if let Some(peer_cred) = ambient_ts_peer {
+        if headers.contains_key(crate::tailscale::TAILSCALE_FUNNEL_HEADER) {
+            return Ok(finish_landing_response(
+                ApiError::forbidden_reason("Tailscale Funnel requests are not accepted")
+                    .into_response(),
+                true,
+            ));
+        }
+        if !is_top_level_cross_site_navigation(&headers) {
+            if let Err(err) = check_ambient_csrf(
+                &method,
+                &headers,
+                state.config.allow_remote,
+                is_trusted,
+                true,
+            ) {
+                return Ok(finish_landing_response(err.into_response(), true));
+            }
+        }
+        if !is_prefetch {
+            match crate::tailscale::authenticate_and_claim_tailscale_unix_request(
                 &state, peer_cred, &headers,
             )
-            .await?;
-            claimed_ts_cookies = outcome.claimed_cookies;
+            .await
+            {
+                Ok(outcome) => claimed_ts_cookies = outcome.claimed_cookies,
+                Err(err) => return Ok(finish_landing_response(err.into_response(), true)),
+            }
         }
     }
 
     if state.device_auth.is_none() && claimed_ts_cookies.is_none() {
-        if ts_peer.is_some()
-            && method == axum::http::Method::GET
-            && !has_pair_query
-            && state.config.auth.tailscale.identity_auth
-        {
+        if is_ambient {
             let mut resp = json_no_store(StatusCode::OK, serde_json::json!({ "ok": true }));
             insert_cloud_pair_security_headers(resp.headers_mut(), true);
-            return Ok(resp);
+            return Ok(finish_landing_response(resp, true));
         }
         let mut resp = ApiError::not_found("device auth is disabled").into_response();
         resp.headers_mut().insert(
@@ -409,13 +456,16 @@ pub(crate) async fn handle_get_cloud_pair_landing(
         format!("{}/", state.config.base_path)
     };
     let endpoint = format!("{}/api/auth/pair/web", state.config.base_path);
-    let root_json = serde_json::to_string(&clean_root).map_err(|_| ApiError::internal())?;
-    let endpoint_json = serde_json::to_string(&endpoint).map_err(|_| ApiError::internal())?;
-    let prefetch_attr = if is_prefetch_or_preview_request(&headers) {
-        "1"
-    } else {
-        "0"
+    let (Ok(root_json), Ok(endpoint_json)) = (
+        serde_json::to_string(&clean_root),
+        serde_json::to_string(&endpoint),
+    ) else {
+        return Ok(finish_landing_response(
+            ApiError::internal().into_response(),
+            is_ambient,
+        ));
     };
+    let prefetch_attr = if is_prefetch { "1" } else { "0" };
 
     // First synchronous statement extracts `?pair=` / `#pair=` into a closure-local
     // variable and immediately strips the URL via `history.replaceState`. Zero query
@@ -448,7 +498,7 @@ pub(crate) async fn handle_get_cloud_pair_landing(
     if let Some(ref bundle) = claimed_ts_cookies {
         append_strict_web_cookies(h, bundle, &state.config.base_path);
     }
-    Ok(resp)
+    Ok(finish_landing_response(resp, is_ambient))
 }
 
 #[derive(Deserialize)]

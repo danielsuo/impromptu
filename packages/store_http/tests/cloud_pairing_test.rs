@@ -1067,12 +1067,18 @@ async fn t_cloud_04_concurrent_first_owner_cas_race_yields_single_winner() {
     let tamper = send_raw_unix_http(
         &serve_sock,
         &format!(
-            "POST /api/v1/commit HTTP/1.1\r\nHost: imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tamper_body}",
+            "POST /api/v1/commit HTTP/1.1\r\nHost: imp.tail.ts.net\r\nOrigin: https://imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tamper_body}",
             tamper_body.len()
         ),
     )
     .await;
     assert_eq!(tamper.status, 403, "pin node must be immutable via /api/v1/commit");
+    assert_eq!(
+        tamper.json()["error"],
+        "store:tailscale_owner_pin is immutable via client commit",
+        "tamper body={}",
+        tamper.body
+    );
     for tag_op in [
         json!({ "AddTags": { "id": TAILSCALE_OWNER_PIN_NODE_ID, "tags": ["note"], "actor": winner_principal } }),
         json!({ "RemoveTags": { "id": TAILSCALE_OWNER_PIN_NODE_ID, "tags": ["auth:tailscale_owner_pin"], "actor": winner_principal } }),
@@ -1081,7 +1087,7 @@ async fn t_cloud_04_concurrent_first_owner_cas_race_yields_single_winner() {
         let tag_tamper = send_raw_unix_http(
             &serve_sock,
             &format!(
-                "POST /api/v1/commit HTTP/1.1\r\nHost: imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tag_body}",
+                "POST /api/v1/commit HTTP/1.1\r\nHost: imp.tail.ts.net\r\nOrigin: https://imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tag_body}",
                 tag_body.len()
             ),
         )
@@ -1091,8 +1097,20 @@ async fn t_cloud_04_concurrent_first_owner_cas_race_yields_single_winner() {
             "AddTags/RemoveTags on pin node must 403: {}",
             tag_tamper.body
         );
+        assert_eq!(
+            tag_tamper.json()["error"],
+            "store:tailscale_owner_pin is immutable via client commit",
+            "tag_tamper body={}",
+            tag_tamper.body
+        );
     }
-    for reserved_id in ["store:custom", "STORE:TAILSCALE_OWNER_PIN"] {
+    for (reserved_id, expected_err) in [
+        ("store:custom", "permission denied"),
+        (
+            "STORE:TAILSCALE_OWNER_PIN",
+            "store:tailscale_owner_pin is immutable via client commit",
+        ),
+    ] {
         let body = json!({
             "ops": [{
                 "PutNode": {
@@ -1107,12 +1125,18 @@ async fn t_cloud_04_concurrent_first_owner_cas_race_yields_single_winner() {
         let resp = send_raw_unix_http(
             &serve_sock,
             &format!(
-                "POST /api/v1/commit HTTP/1.1\r\nHost: imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "POST /api/v1/commit HTTP/1.1\r\nHost: imp.tail.ts.net\r\nOrigin: https://imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         )
         .await;
         assert_eq!(resp.status, 403, "{reserved_id} must 403 via /api/v1/commit: {}", resp.body);
+        assert_eq!(
+            resp.json()["error"],
+            expected_err,
+            "{reserved_id} must fail on reserved-node policy, not CSRF: {}",
+            resp.body
+        );
     }
 
     // Winner stays Owner after server restart; loser & uninvited carol get 403; invited carol
@@ -1160,7 +1184,7 @@ async fn t_cloud_04_concurrent_first_owner_cas_race_yields_single_winner() {
     let inv_resp = send_raw_unix_http(
         &serve_sock,
         &format!(
-            "POST /api/v1/invites HTTP/1.1\r\nHost: imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{inv_req}",
+            "POST /api/v1/invites HTTP/1.1\r\nHost: imp.tail.ts.net\r\nOrigin: https://imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{inv_req}",
             inv_req.len()
         ),
     )
@@ -1313,7 +1337,7 @@ async fn t_cloud_04_concurrent_first_owner_cas_race_yields_single_winner() {
     let dave_inv_resp = send_raw_unix_http(
         &serve_sock,
         &format!(
-            "POST /api/v1/invites HTTP/1.1\r\nHost: imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dave_inv_req}",
+            "POST /api/v1/invites HTTP/1.1\r\nHost: imp.tail.ts.net\r\nOrigin: https://imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dave_inv_req}",
             dave_inv_req.len()
         ),
     )
@@ -3929,5 +3953,926 @@ mod cloud_bootstrap_hardening {
 
             handle.shutdown().await.unwrap();
         }
+    }
+}
+
+mod tailscale_ambient_csrf_and_cors {
+    use super::*;
+    use impromptu_store::orm::SqlVal;
+    use impromptu_store::{Caller, Store, StoreFileAction, StoreFileResult};
+    use impromptu_store_http::{
+        AuthScope, DigestTokenAuthBackend, Principal, PushConfig, ReadProjectionOpts, ReadRequest,
+        TokenGrant,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const ALLOWED_ORIGINS: [&str; 3] = [
+        "https://app.example.com",
+        "capacitor://localhost",
+        "https://appassets.androidplatform.net",
+    ];
+    const TEST_RELAY_URL: &str = "https://relay.example.com/push";
+    const TS_HOST: &str = "imp.tail.ts.net";
+    const TS_ORIGIN: &str = "https://imp.tail.ts.net";
+
+    fn header_val<'a>(resp: &'a RawHttpResp, name: &str) -> Option<&'a str> {
+        resp.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn assert_no_cors(resp: &RawHttpResp, ctx: &str) {
+        for name in [
+            "access-control-allow-origin",
+            "access-control-expose-headers",
+            "access-control-allow-credentials",
+        ] {
+            assert!(
+                header_val(resp, name).is_none(),
+                "{ctx}: unexpected {name}={:?} (status={}, body={})",
+                header_val(resp, name),
+                resp.status,
+                resp.body
+            );
+        }
+    }
+
+    fn assert_bearer_cors(resp: &RawHttpResp, origin: &str, ctx: &str) {
+        assert_eq!(
+            header_val(resp, "access-control-allow-origin"),
+            Some(origin),
+            "{ctx}: missing ACAO (status={}, body={})",
+            resp.status,
+            resp.body
+        );
+        assert!(
+            header_val(resp, "access-control-expose-headers").is_some(),
+            "{ctx}: missing ACEH"
+        );
+        assert!(
+            header_val(resp, "access-control-allow-credentials").is_none(),
+            "{ctx}: unexpected ACAC"
+        );
+    }
+
+    fn assert_ambient_csrf_403(resp: &RawHttpResp, ctx: &str) {
+        assert_eq!(resp.status, 403, "{ctx}: body={}", resp.body);
+        assert_no_cors(resp, ctx);
+        let body = resp.json();
+        assert_eq!(body["code"], "E_PERMISSION_DENIED", "{ctx}: body={body}");
+        let err = body["error"].as_str().unwrap_or_default();
+        assert!(
+            !err.to_ascii_lowercase().contains("cookie"),
+            "{ctx}: must not mention cookie: {err}"
+        );
+        assert!(
+            matches!(
+                err,
+                "cross-origin ambient auth request rejected"
+                    | "missing Origin header for ambient auth request"
+                    | "invalid Origin header"
+                    | "missing or invalid Host header"
+            ),
+            "{ctx}: unexpected CSRF error: {err}"
+        );
+    }
+
+    async fn send_raw_unix_bytes(sock: &Path, raw_req: &[u8]) -> RawHttpResp {
+        let mut stream = UnixStream::connect(sock).await.expect("connect unix");
+        stream.write_all(raw_req).await.expect("write unix");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read unix");
+        let raw = String::from_utf8_lossy(&buf);
+        let (head, body) = raw.split_once("\r\n\r\n").expect("http header split");
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("http status");
+        let headers = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        RawHttpResp {
+            status,
+            headers,
+            body: body.to_string(),
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn alice_bob_peers() -> HashMap<String, Value> {
+        HashMap::from([
+            (
+                "100.64.9.1".into(),
+                json!({
+                    "Node": { "ID": 1, "Tags": [] },
+                    "UserProfile": { "ID": 11, "LoginName": "alice@example.com", "DisplayName": "Alice" }
+                }),
+            ),
+            (
+                "100.64.9.2".into(),
+                json!({
+                    "Node": { "ID": 2, "Tags": [] },
+                    "UserProfile": { "ID": 22, "LoginName": "bob@example.com", "DisplayName": "Bob" }
+                }),
+            ),
+        ])
+    }
+
+    fn mode_a_cfg(serve_sock: &Path, ts_sock: &Path, uid: u32) -> StoreHttpConfig {
+        StoreHttpConfig {
+            allow_remote: false,
+            auth: AuthConfig {
+                tailscale: TailscaleIdentityConfig {
+                    identity_auth: true,
+                    serve_socket: serve_sock.display().to_string(),
+                    tailscaled_socket: ts_sock.display().to_string(),
+                    expected_daemon_uid: Some(uid),
+                    auto_claim_owner: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn assert_unclaimed(
+        backend: &MemoryBackend,
+        dev: &DeviceAuthStore,
+        whois_hits: &AtomicUsize,
+        ctx: &str,
+    ) {
+        assert_eq!(
+            read_tailscale_owner_pin(backend).unwrap(),
+            None,
+            "{ctx}: unexpected owner pin"
+        );
+        assert_eq!(
+            store_members_is_populated(backend),
+            Ok(false),
+            "{ctx}: unexpected store_members row"
+        );
+        assert!(
+            dev.list_devices(None).unwrap().is_empty(),
+            "{ctx}: unexpected devices.db record"
+        );
+        if dev.db_path().exists() {
+            let db: Value = serde_json::from_slice(&fs::read(dev.db_path()).unwrap()).unwrap();
+            assert_eq!(db["devices"].as_array().unwrap().len(), 0, "{ctx}: devices");
+            assert_eq!(
+                db["sessions"].as_array().unwrap().len(),
+                0,
+                "{ctx}: sessions"
+            );
+            assert_eq!(
+                db["pairings"].as_array().unwrap().len(),
+                0,
+                "{ctx}: pairings"
+            );
+        }
+        assert_eq!(
+            whois_hits.load(Ordering::SeqCst),
+            0,
+            "{ctx}: whois must not run before guard"
+        );
+    }
+
+    fn read_member_status(backend: &MemoryBackend, principal: &str) -> Option<String> {
+        let res = backend
+            .read(StoreRead::TableGet {
+                table: "store_members".into(),
+                pk: SqlVal::Text(principal.into()),
+            })
+            .unwrap();
+        match res {
+            StoreReadResult::TableRow(Some(row)) => match row.columns.get("status") {
+                Some(SqlVal::Text(s)) => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn node_exists(backend: &MemoryBackend, id: &str) -> bool {
+        let res = backend.read(StoreRead::Node { id: id.into() }).unwrap();
+        matches!(res, StoreReadResult::Node(Some(_)))
+    }
+
+    fn blob_exists(backend: &MemoryBackend, digest: &str) -> bool {
+        matches!(
+            backend
+                .file_action(&format!("blobs/{digest}"), StoreFileAction::Exists)
+                .unwrap(),
+            StoreFileResult::Exists { exists: true }
+        )
+    }
+
+    fn pairing_count(dev: &DeviceAuthStore) -> usize {
+        if !dev.db_path().exists() {
+            return 0;
+        }
+        let db: Value = serde_json::from_slice(&fs::read(dev.db_path()).unwrap()).unwrap();
+        db["pairings"].as_array().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn tailscale_unix_csrf_blocks_no_preflight_posts_and_withholds_cors() {
+        let dir = TempDir::new().unwrap();
+        let uid = current_uid();
+        let ts_sock = dir.path().join("ts.sock");
+        let serve_sock = dir.path().join("serve.sock");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mock = spawn_mock_tailscaled(&ts_sock, alice_bob_peers(), Arc::clone(&hits), None);
+
+        let backend = Arc::new(MemoryBackend::new());
+        let dev = DeviceAuthStore::open(&dir.path().join("auth")).unwrap();
+        let auth = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+        auth.insert(
+            "tok-alice",
+            TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+        )
+        .unwrap();
+        let secret = [0x73u8; 32];
+        let srv = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
+            .config(mode_a_cfg(&serve_sock, &ts_sock, uid))
+            .cors_origin("https://app.example.com")
+            .cors_origin(TS_ORIGIN)
+            .push_config(PushConfig {
+                enabled: true,
+                allowed_relays: vec![TEST_RELAY_URL.into()],
+                vapid_subject: None,
+            })
+            .auth_backend(auth)
+            .device_auth(dev.clone())
+            .server_auth(StoreServerAuth::with_secret(secret, None))
+            .build()
+            .unwrap();
+        let unix_h = srv
+            .clone()
+            .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&serve_sock, uid).unwrap())
+            .unwrap();
+        let tcp_h = spawn_tcp(srv).await;
+        let http = no_proxy_client();
+        let base = tcp_h.base_url();
+
+        // Claim Mode A owner as alice@example.com over a headerless GET /api/auth/status.
+        let claim = send_raw_unix_http(
+            &serve_sock,
+            "GET /api/auth/status HTTP/1.1\r\nHost: imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(claim.status, 200, "claim body={}", claim.body);
+        assert_eq!(claim.json()["principal"], "human:alice");
+        assert_eq!(claim.json()["scope"], "owner");
+        assert_eq!(claim.json()["transport"], "bearer");
+        assert_no_cors(&claim, "claim");
+
+        // HTTP/1.0 GET without Host, Origin, or Sec-Fetch-Site stays 200 and keeps transport="bearer".
+        let no_host = send_raw_unix_http(
+            &serve_sock,
+            "GET /api/auth/status HTTP/1.0\r\nX-Forwarded-For: 100.64.9.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(no_host.status, 200, "no_host body={}", no_host.body);
+        assert_eq!(no_host.json()["transport"], "bearer");
+        assert_no_cors(&no_host, "no_host");
+
+        // Seed active member human:bob, scope proj-ts, and a live relay tab + SSE listener.
+        let bob_vals = BTreeMap::from([
+            ("principal".into(), SqlVal::Text("human:bob".into())),
+            ("external_iss".into(), SqlVal::Null),
+            ("external_sub".into(), SqlVal::Null),
+            ("role".into(), SqlVal::Text("member".into())),
+            ("status".into(), SqlVal::Text("active".into())),
+            ("invited_by".into(), SqlVal::Text("human:alice".into())),
+            ("joined_at_ms".into(), SqlVal::Int(1)),
+            ("updated_at_ms".into(), SqlVal::Int(1)),
+        ]);
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:bob".into()),
+                    values: bob_vals,
+                    actor: "store".into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+        let store = Store::from_backend(Arc::clone(&backend) as Arc<dyn StoreBackend>);
+        let scope_before = store
+            .create_scope(&Caller::new("human:alice"), "proj-ts", "human:alice")
+            .unwrap();
+        let reg = http
+            .post(format!("{base}/api/v1/relay/clients"))
+            .bearer_auth("tok-alice")
+            .json(&json!({ "tab_id": "tab-ts", "visible": true, "view": "/inbox" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::OK);
+        let mut relay_sse = http
+            .get(format!("{base}/api/v1/relay/events?tab_id=tab-ts"))
+            .bearer_auth("tok-alice")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(relay_sse.status(), StatusCode::OK);
+
+        let blob_payload = "csrf-tailscale-blob-payload";
+        let blob_sha = sha256_hex(blob_payload.as_bytes());
+        let push_body = json!({
+            "id": "sub-csrf-ts",
+            "transport": "relay",
+            "relay_url": TEST_RELAY_URL,
+            "relay_token": "csrf-relay-tok",
+            "route_id": "csrf-route",
+            "mode": "wake",
+        })
+        .to_string();
+        let relay_body = json!({
+            "tab_id": "tab-ts",
+            "tool": "ui.click",
+            "args": {},
+            "timeout_ms": 50,
+        })
+        .to_string();
+
+        let bad_cases: [(&str, &str); 15] = [
+            ("evil-origin", "Origin: https://evil.example\r\n"),
+            ("allowlisted-app-origin", "Origin: https://app.example.com\r\n"),
+            ("capacitor-origin", "Origin: capacitor://localhost\r\n"),
+            (
+                "android-origin",
+                "Origin: https://appassets.androidplatform.net\r\n",
+            ),
+            ("null-origin", "Origin: null\r\n"),
+            (
+                "dup-origin",
+                "Origin: https://imp.tail.ts.net\r\nOrigin: https://imp.tail.ts.net\r\n",
+            ),
+            ("malformed-origin", "Origin: https://imp.tail.ts.net/path\r\n"),
+            ("scheme-downgrade", "Origin: http://imp.tail.ts.net\r\n"),
+            (
+                "sfs-cross-site-matching-origin",
+                "Origin: https://imp.tail.ts.net\r\nSec-Fetch-Site: cross-site\r\n",
+            ),
+            (
+                "sfs-same-site-matching-origin",
+                "Origin: https://imp.tail.ts.net\r\nSec-Fetch-Site: same-site\r\n",
+            ),
+            (
+                "dup-sfs",
+                "Origin: https://imp.tail.ts.net\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin\r\n",
+            ),
+            (
+                "malformed-sfs",
+                "Origin: https://imp.tail.ts.net\r\nSec-Fetch-Site: bogus\r\n",
+            ),
+            (
+                "sfs-same-origin-cross-origin",
+                "Origin: https://evil.example\r\nSec-Fetch-Site: same-origin\r\n",
+            ),
+            ("sfs-none-no-origin", "Sec-Fetch-Site: none\r\n"),
+            ("missing-both", ""),
+        ];
+
+        let targets: [(&str, Option<&str>, &str); 7] = [
+            ("/api/v1/members/human:bob/revoke", None, ""),
+            ("/api/v1/scopes/proj-ts/epoch", None, ""),
+            ("/api/v1/relay/call", Some("text/plain"), &relay_body),
+            ("/api/push/subscriptions", Some("text/plain"), &push_body),
+            ("/api/v1/blobs", Some("text/plain"), blob_payload),
+            ("/api/auth/pair/start", None, ""),
+            ("/api/auth/pair/start", Some("text/plain"), "{}"),
+        ];
+
+        let hits_before = hits.load(Ordering::SeqCst);
+        for (case_name, extra_hdrs) in bad_cases {
+            for (path, ct, body) in targets {
+                let ct_line = ct.map_or_else(String::new, |v| format!("Content-Type: {v}\r\n"));
+                let req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\n{extra_hdrs}{ct_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let resp = send_raw_unix_http(&serve_sock, &req).await;
+                assert_ambient_csrf_403(&resp, &format!("ts {case_name} {path}"));
+            }
+        }
+        // Non-UTF-8 Sec-Fetch-Site is also rejected 403 with zero CORS headers and zero whois.
+        let bad_utf8 = send_raw_unix_bytes(
+            &serve_sock,
+            b"POST /api/v1/members/human:bob/revoke HTTP/1.1\r\nHost: imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nOrigin: https://app.example.com\r\nSec-Fetch-Site: \xff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(bad_utf8.status, 403, "bad_utf8 body={}", bad_utf8.body);
+        assert_no_cors(&bad_utf8, "ts bad-utf8 sfs");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            hits_before,
+            "rejected ambient POSTs must not query whois"
+        );
+
+        // Zero side effects across all six endpoints.
+        assert_eq!(
+            read_member_status(backend.as_ref(), "human:bob").as_deref(),
+            Some("active")
+        );
+        assert_eq!(
+            store.get_scope("proj-ts").unwrap().unwrap().epoch,
+            scope_before.epoch
+        );
+        assert!(!node_exists(backend.as_ref(), &format!("blob:{blob_sha}")));
+        assert!(!blob_exists(backend.as_ref(), &blob_sha));
+        assert_eq!(pairing_count(&dev), 0);
+        let subs: Value = http
+            .get(format!("{base}/api/push/subscriptions"))
+            .bearer_auth("tok-alice")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(subs["subscriptions"], json!([]));
+        let relay_chunk = tokio::time::timeout(Duration::from_millis(80), relay_sse.chunk()).await;
+        if let Ok(Ok(Some(bytes))) = relay_chunk {
+            let txt = String::from_utf8_lossy(&bytes);
+            assert!(
+                !txt.contains("ui.click"),
+                "relay call leaked to SSE: {txt}"
+            );
+        }
+
+        // Same-origin POSTs succeed (exact Origin, default :443, X-Forwarded-Host, Sec-Fetch-Site: same-origin).
+        let read_body = serde_json::to_string(&ReadRequest::Read {
+            read: StoreRead::HeadSeq,
+            opts: ReadProjectionOpts::default(),
+        })
+        .unwrap();
+        for (label, extra) in [
+            ("exact-origin", "Origin: https://imp.tail.ts.net\r\n"),
+            ("default-443", "Origin: https://imp.tail.ts.net:443\r\n"),
+            (
+                "xfh",
+                "X-Forwarded-Host: edge.tail.ts.net:443\r\nOrigin: https://edge.tail.ts.net\r\n",
+            ),
+            ("sfs-same-origin", "Sec-Fetch-Site: same-origin\r\n"),
+        ] {
+            let req = format!(
+                "POST /api/v1/read HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{read_body}",
+                read_body.len()
+            );
+            let resp = send_raw_unix_http(&serve_sock, &req).await;
+            assert_eq!(resp.status, 200, "ts ok {label}: {}", resp.body);
+            // Even though TS_ORIGIN is in cors_origins, ambient responses withhold CORS headers.
+            assert_no_cors(&resp, &format!("ts ok {label}"));
+        }
+
+        // Already-claimed GET/HEAD and GET / withhold CORS (even when TS_ORIGIN is allowlisted).
+        for origin in ALLOWED_ORIGINS {
+            let g = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "GET /api/auth/status HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_ambient_csrf_403(&g, &format!("ts claimed GET {origin}"));
+
+            let h = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "HEAD /api/auth/status HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(h.status, 403, "ts claimed HEAD {origin}");
+            assert_no_cors(&h, &format!("ts claimed HEAD {origin}"));
+
+            // Public GET /api/hello and OPTIONS preflight retain ACAO for allowed origins.
+            let hello = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "GET /api/hello HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(hello.status, 200, "hello {origin}: {}", hello.body);
+            assert_bearer_cors(&hello, origin, &format!("ts hello {origin}"));
+
+            let preflight = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "OPTIONS /api/v1/read HTTP/1.1\r\nHost: {TS_HOST}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(preflight.status, 204, "preflight {origin}");
+            assert_eq!(
+                header_val(&preflight, "access-control-allow-origin"),
+                Some(origin)
+            );
+            assert!(header_val(&preflight, "access-control-allow-credentials").is_none());
+        }
+        let same_origin_get = send_raw_unix_http(
+            &serve_sock,
+            &format!(
+                "GET /api/auth/status HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nOrigin: {TS_ORIGIN}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(same_origin_get.status, 200);
+        assert!(same_origin_get.set_cookies().is_empty());
+        assert_no_cors(&same_origin_get, "ts same-origin allowlisted GET 200");
+
+        let same_origin_root = send_raw_unix_http(
+            &serve_sock,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nOrigin: {TS_ORIGIN}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(same_origin_root.status, 200);
+        assert!(same_origin_root.set_cookies().is_empty());
+        assert_no_cors(&same_origin_root, "ts same-origin allowlisted GET / 200");
+
+        let mismatch_root = send_raw_unix_http(
+            &serve_sock,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.2\r\nOrigin: {TS_ORIGIN}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(mismatch_root.status, 403);
+        assert_eq!(mismatch_root.json()["code"], "E_TAILSCALE_OWNER_MISMATCH");
+        assert_no_cors(&mismatch_root, "ts GET / 403 owner mismatch");
+
+        // Explicit Bearer (including st1.* ScopeToken) over Tailscale Unix socket keeps
+        // Origin-less POST and receives ACAO/ACEH for allowed origins.
+        let scopes = BTreeSet::from(["proj-ts".to_string()]);
+        let scope_tok = store
+            .mint_scope_token(
+                &secret,
+                "human:alice",
+                scopes.clone(),
+                scopes,
+                store.now_ms() + 60_000,
+            )
+            .unwrap();
+        for (label, tok) in [("bearer", "tok-alice"), ("scope-token", scope_tok.as_str())] {
+            let no_origin = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "POST /api/v1/read HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{read_body}",
+                    read_body.len()
+                ),
+            )
+            .await;
+            assert_eq!(no_origin.status, 200, "ts {label} no-origin: {}", no_origin.body);
+
+            for origin in ALLOWED_ORIGINS {
+                let cors_post = send_raw_unix_http(
+                    &serve_sock,
+                    &format!(
+                        "POST /api/v1/read HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nAuthorization: Bearer {tok}\r\nOrigin: {origin}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{read_body}",
+                        read_body.len()
+                    ),
+                )
+                .await;
+                assert_eq!(cors_post.status, 200, "ts {label} {origin}: {}", cors_post.body);
+                assert_bearer_cors(&cors_post, origin, &format!("ts {label} {origin}"));
+            }
+        }
+
+        // Tailscale identity_auth = false keeps 401 with ACAO for allowed origins.
+        let off_sock = dir.path().join("off.sock");
+        let off_cfg = StoreHttpConfig {
+            auth: AuthConfig {
+                tailscale: TailscaleIdentityConfig {
+                    identity_auth: false,
+                    expected_daemon_uid: Some(uid),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let off_h = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+            .config(off_cfg)
+            .cors_origin("https://app.example.com")
+            .build()
+            .unwrap()
+            .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&off_sock, uid).unwrap())
+            .unwrap();
+        for origin in ALLOWED_ORIGINS {
+            let r = send_raw_unix_http(
+                &off_sock,
+                &format!(
+                    "GET /api/auth/status HTTP/1.1\r\nHost: {TS_HOST}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(r.status, 401, "identity_auth=false {origin}");
+            assert_bearer_cors(&r, origin, &format!("identity_auth=false {origin}"));
+        }
+
+        off_h.shutdown().await.unwrap();
+        unix_h.shutdown().await.unwrap();
+        tcp_h.shutdown().await.unwrap();
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn tailscale_mode_a_pre_claim_guards_api_and_landing_routes() {
+        let dir = TempDir::new().unwrap();
+        let uid = current_uid();
+        let ts_sock = dir.path().join("ts.sock");
+        let serve_sock = dir.path().join("serve.sock");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mock = spawn_mock_tailscaled(&ts_sock, alice_bob_peers(), Arc::clone(&hits), None);
+
+        let backend = Arc::new(MemoryBackend::new());
+        let dev = DeviceAuthStore::open(&dir.path().join("auth")).unwrap();
+        let mut cfg = mode_a_cfg(&serve_sock, &ts_sock, uid);
+        // Allow `/pair` past the outer Funnel path filter so the landing handler's own
+        // Funnel 403 guard is also exercised directly on prefetch requests.
+        cfg.allow_funnel = true;
+        cfg.funnel_allow_paths = vec!["/pair".into()];
+        let h = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
+            .config(cfg)
+            .cors_origin("https://app.example.com")
+            .cors_origin(TS_ORIGIN)
+            .device_auth(dev.clone())
+            .server_auth(StoreServerAuth::with_secret([0x74u8; 32], None))
+            .build()
+            .unwrap()
+            .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&serve_sock, uid).unwrap())
+            .unwrap();
+
+        // Unclaimed POST /api/v1/blobs and cross-origin/cross-site GET/HEAD /api/auth/status.
+        let blob_body = "preclaim-blob";
+        let blob_sha = sha256_hex(blob_body.as_bytes());
+        for (label, extra) in [
+            ("post-missing-origin", ""),
+            ("post-evil", "Origin: https://evil.example\r\n"),
+            ("post-capacitor", "Origin: capacitor://localhost\r\n"),
+            ("post-app", "Origin: https://app.example.com\r\n"),
+            ("post-cross-site", "Sec-Fetch-Site: cross-site\r\n"),
+        ] {
+            let r = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "POST /api/v1/blobs HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\n{extra}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{blob_body}",
+                    blob_body.len()
+                ),
+            )
+            .await;
+            assert_ambient_csrf_403(&r, label);
+            assert!(r.set_cookies().is_empty(), "{label}: unexpected Set-Cookie");
+            assert_unclaimed(backend.as_ref(), &dev, &hits, label);
+        }
+        assert!(!node_exists(backend.as_ref(), &format!("blob:{blob_sha}")));
+
+        for (label, extra) in [
+            ("evil", "Origin: https://evil.example\r\n"),
+            ("app", "Origin: https://app.example.com\r\n"),
+            ("capacitor", "Origin: capacitor://localhost\r\n"),
+            ("android", "Origin: https://appassets.androidplatform.net\r\n"),
+            ("cross-site", "Sec-Fetch-Site: cross-site\r\n"),
+            ("same-site", "Sec-Fetch-Site: same-site\r\n"),
+            ("dup-sfs", "Sec-Fetch-Site: none\r\nSec-Fetch-Site: none\r\n"),
+            ("malformed-origin", "Origin: not-a-url\r\n"),
+        ] {
+            let g = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "GET /api/auth/status HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\n{extra}Connection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_ambient_csrf_403(&g, &format!("preclaim GET {label}"));
+            assert!(g.set_cookies().is_empty());
+            assert_unclaimed(backend.as_ref(), &dev, &hits, &format!("preclaim GET {label}"));
+
+            let hd = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "HEAD /api/auth/status HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\n{extra}Connection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(hd.status, 403, "preclaim HEAD {label}");
+            assert_no_cors(&hd, &format!("preclaim HEAD {label}"));
+            assert!(hd.set_cookies().is_empty());
+            assert_unclaimed(backend.as_ref(), &dev, &hits, &format!("preclaim HEAD {label}"));
+        }
+
+        // Landing GET / and GET /pair: reject subresources, malformed/cross-origin Origin,
+        // and Origin paired with cross-site/same-site Sec-Fetch-Site.
+        let bad_landing: [(&str, &str); 18] = [
+            (
+                "cs-no-cors-img",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n",
+            ),
+            (
+                "cs-cors-empty",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\n",
+            ),
+            (
+                "cs-nav-iframe",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n",
+            ),
+            (
+                "cs-no-cors-doc",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: document\r\n",
+            ),
+            (
+                "ss-cors-doc",
+                "Sec-Fetch-Site: same-site\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Dest: document\r\n",
+            ),
+            (
+                "ss-nav-iframe",
+                "Sec-Fetch-Site: same-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n",
+            ),
+            (
+                "cs-missing-mode",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: document\r\n",
+            ),
+            (
+                "cs-missing-dest",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n",
+            ),
+            (
+                "cs-dup-mode",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
+            ),
+            (
+                "cs-dup-dest",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Dest: document\r\n",
+            ),
+            (
+                "cs-dup-sfs",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
+            ),
+            ("origin-evil", "Origin: https://evil.example\r\n"),
+            ("origin-app", "Origin: https://app.example.com\r\n"),
+            ("origin-capacitor", "Origin: capacitor://localhost\r\n"),
+            (
+                "origin-android",
+                "Origin: https://appassets.androidplatform.net\r\n",
+            ),
+            ("origin-malformed", "Origin: null\r\n"),
+            (
+                "cs-nav-with-same-origin",
+                "Origin: https://imp.tail.ts.net\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
+            ),
+            (
+                "cs-nav-with-app-origin",
+                "Origin: https://app.example.com\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
+            ),
+        ];
+        for path in ["/", "/pair"] {
+            for (label, extra) in bad_landing {
+                let ctx = format!("GET {path} {label}");
+                let r = send_raw_unix_http(
+                    &serve_sock,
+                    &format!(
+                        "GET {path} HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\n{extra}Connection: close\r\n\r\n"
+                    ),
+                )
+                .await;
+                assert_ambient_csrf_403(&r, &ctx);
+                assert!(r.set_cookies().is_empty(), "{ctx}: unexpected Set-Cookie");
+                assert_unclaimed(backend.as_ref(), &dev, &hits, &ctx);
+            }
+
+            // Prefetch skips claiming (0 claim, 0 Set-Cookie, 0 ACAO even with allowlisted TS_ORIGIN).
+            for (label, extra) in [
+                (
+                    "prefetch-same-origin",
+                    "Origin: https://imp.tail.ts.net\r\nSec-Fetch-Site: same-origin\r\nSec-Purpose: prefetch\r\n",
+                ),
+                (
+                    "prefetch-top-level",
+                    "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nSec-Purpose: prefetch\r\n",
+                ),
+            ] {
+                let ctx = format!("GET {path} {label}");
+                let r = send_raw_unix_http(
+                    &serve_sock,
+                    &format!(
+                        "GET {path} HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\n{extra}Connection: close\r\n\r\n"
+                    ),
+                )
+                .await;
+                assert_eq!(r.status, 200, "{ctx}: body={}", r.body);
+                assert!(r.set_cookies().is_empty(), "{ctx}: unexpected Set-Cookie");
+                assert_no_cors(&r, &ctx);
+                assert_unclaimed(backend.as_ref(), &dev, &hits, &ctx);
+            }
+
+            // Funnel header stays 403 even on prefetch (and withholds CORS on `/pair`).
+            let funnel = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nOrigin: https://app.example.com\r\nSec-Purpose: prefetch\r\nTailscale-Funnel-Request: ?1\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(funnel.status, 403, "funnel GET {path}: {}", funnel.body);
+            assert_eq!(
+                funnel.json()["error"],
+                "Tailscale Funnel requests are not accepted",
+                "funnel GET {path}: {}",
+                funnel.body
+            );
+            assert_no_cors(&funnel, &format!("funnel GET {path}"));
+            assert!(funnel.set_cookies().is_empty());
+            assert_unclaimed(backend.as_ref(), &dev, &hits, &format!("funnel GET {path}"));
+        }
+        h.shutdown().await.unwrap();
+
+        // Also check GET / 200 without device_auth (no Set-Cookie) withholds ACAO.
+        let nodev_sock = dir.path().join("nodev.sock");
+        let nodev_h = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+            .config(mode_a_cfg(&nodev_sock, &ts_sock, uid))
+            .cors_origin(TS_ORIGIN)
+            .server_auth(StoreServerAuth::with_secret([0x75u8; 32], None))
+            .build()
+            .unwrap()
+            .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&nodev_sock, uid).unwrap())
+            .unwrap();
+        let nodev_r = send_raw_unix_http(
+            &nodev_sock,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nOrigin: {TS_ORIGIN}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(nodev_r.status, 200, "nodev GET /: {}", nodev_r.body);
+        assert!(nodev_r.set_cookies().is_empty());
+        assert_no_cors(&nodev_r, "nodev GET / 200");
+        nodev_h.shutdown().await.unwrap();
+
+        // Allowed landing visits still claim cleanly.
+        let allowed_claims = [
+            ("headerless", "/", ""),
+            ("sfs-none", "/", "Sec-Fetch-Site: none\r\n"),
+            ("sfs-same-origin", "/", "Sec-Fetch-Site: same-origin\r\n"),
+            (
+                "cs-top-level-nav",
+                "/",
+                "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
+            ),
+            (
+                "ss-top-level-nav",
+                "/pair",
+                "Sec-Fetch-Site: same-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
+            ),
+        ];
+        for (idx, (label, path, extra)) in allowed_claims.into_iter().enumerate() {
+            let sock = dir.path().join(format!("ok-{idx}.sock"));
+            let be = Arc::new(MemoryBackend::new());
+            let dv = DeviceAuthStore::open(&dir.path().join(format!("ok-auth-{idx}"))).unwrap();
+            let ok_h = StoreHttpServer::builder(Arc::clone(&be) as Arc<dyn StoreBackend>)
+                .config(mode_a_cfg(&sock, &ts_sock, uid))
+                .cors_origin("https://app.example.com")
+                .device_auth(dv.clone())
+                .server_auth(StoreServerAuth::with_secret([0x76u8; 32], None))
+                .build()
+                .unwrap()
+                .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&sock, uid).unwrap())
+                .unwrap();
+            let r = send_raw_unix_http(
+                &sock,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\n{extra}Connection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(r.status, 200, "claim {label}: {}", r.body);
+            assert_eq!(r.set_cookies().len(), 2, "claim {label}: cookies");
+            assert_no_cors(&r, &format!("claim {label}"));
+            let pin = read_tailscale_owner_pin(be.as_ref())
+                .unwrap()
+                .expect("owner pin");
+            assert_eq!(pin.owner_login, "alice@example.com", "claim {label}");
+            assert_eq!(dv.list_devices(None).unwrap().len(), 1, "claim {label}");
+            ok_h.shutdown().await.unwrap();
+        }
+
+        mock.abort();
     }
 }

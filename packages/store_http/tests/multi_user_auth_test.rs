@@ -3359,6 +3359,7 @@ async fn empty_roster_multi_user_rejects_proxy_sso_and_keeps_bootstrap_and_singl
                 let export = http
                     .post(format!("{base}/api/v1/admin/export"))
                     .header("x-auth-request-email", "alice@example.com")
+                    .header("origin", &base)
                     .json(&json!({}))
                     .send()
                     .await
@@ -3368,6 +3369,7 @@ async fn empty_roster_multi_user_rejects_proxy_sso_and_keeps_bootstrap_and_singl
                 let invite = http
                     .post(format!("{base}/api/v1/invites"))
                     .header("x-auth-request-email", "alice@example.com")
+                    .header("origin", &base)
                     .json(&json!({ "role": "owner" }))
                     .send()
                     .await
@@ -5362,4 +5364,747 @@ async fn pure_store_http_protects_system_maintenance_and_host_seal_key_without_r
     assert_eq!(health.status(), StatusCode::OK, "lead writes system:cloud_health");
 
     handle.shutdown().await.unwrap();
+}
+
+mod ambient_sso_csrf_and_cors {
+    use super::*;
+    use impromptu_store::{Caller, StoreReadResult};
+    use impromptu_store_http::SESSION_COOKIE_NAME;
+    use reqwest::header::{HeaderMap as ReqHeaderMap, HeaderName, HeaderValue};
+    use std::collections::BTreeSet;
+
+    const ALLOWED_ORIGINS: [&str; 3] = [
+        "https://app.example.com",
+        "capacitor://localhost",
+        "https://appassets.androidplatform.net",
+    ];
+    const PROXY_HDR: &str = "x-auth-request-email";
+    const PROXY_HOST: &str = "imp.tail.ts.net";
+    const PROXY_ORIGIN: &str = "https://imp.tail.ts.net";
+
+    fn ensure_full_members_table(backend: &MemoryBackend) {
+        let nullable_text = |name: &str| ColSpec {
+            name: name.into(),
+            ty: ColType::Text,
+            nullable: true,
+        };
+        let spec = TableSpec {
+            name: "store_members".into(),
+            primary_key: "principal".into(),
+            columns: vec![
+                ColSpec::new("principal", ColType::Text),
+                nullable_text("external_iss"),
+                nullable_text("external_sub"),
+                ColSpec::new("role", ColType::Text),
+                ColSpec::new("status", ColType::Text),
+                nullable_text("invited_by"),
+                ColSpec::new("joined_at_ms", ColType::Int),
+                ColSpec::new("updated_at_ms", ColType::Int),
+            ],
+            indexes: Vec::new(),
+            versioned: true,
+        };
+        backend.ensure_table_spec(&spec).unwrap();
+    }
+
+    fn member_status(backend: &MemoryBackend, principal: &str) -> Option<String> {
+        let res = backend
+            .read(StoreRead::TableGet {
+                table: "store_members".into(),
+                pk: SqlVal::Text(principal.into()),
+            })
+            .unwrap();
+        match res {
+            StoreReadResult::TableRow(Some(row)) => match row.columns.get("status") {
+                Some(SqlVal::Text(s)) => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn node_exists(backend: &MemoryBackend, id: &str) -> bool {
+        let res = backend.read(StoreRead::Node { id: id.into() }).unwrap();
+        matches!(res, StoreReadResult::Node(Some(_)))
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn pairing_count(dev: &DeviceAuthStore) -> usize {
+        if !dev.db_path().exists() {
+            return 0;
+        }
+        let db: Value = serde_json::from_slice(&std::fs::read(dev.db_path()).unwrap()).unwrap();
+        db["pairings"].as_array().unwrap().len()
+    }
+
+    fn assert_no_cors(headers: &ReqHeaderMap, ctx: &str) {
+        for name in [
+            "access-control-allow-origin",
+            "access-control-expose-headers",
+            "access-control-allow-credentials",
+        ] {
+            assert!(
+                headers.get(name).is_none(),
+                "{ctx}: unexpected {name}={:?}",
+                headers.get(name)
+            );
+        }
+    }
+
+    fn assert_bearer_cors(headers: &ReqHeaderMap, origin: &str, ctx: &str) {
+        assert_eq!(
+            headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(origin),
+            "{ctx}: missing ACAO"
+        );
+        assert!(
+            headers.get("access-control-expose-headers").is_some(),
+            "{ctx}: missing ACEH"
+        );
+        assert!(
+            headers.get("access-control-allow-credentials").is_none(),
+            "{ctx}: unexpected ACAC"
+        );
+    }
+
+    fn raw_header_val<'a>(raw_headers: &'a str, name: &str) -> Option<&'a str> {
+        raw_headers
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    }
+
+    async fn assert_ambient_csrf_403(resp: reqwest::Response, ctx: &str) {
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let text = resp.text().await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{ctx}: body={text}");
+        assert_no_cors(&headers, ctx);
+        let body: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{ctx}: invalid json ({e}): {text}"));
+        assert_eq!(body["code"], "E_PERMISSION_DENIED", "{ctx}: body={body}");
+        let err = body["error"].as_str().unwrap_or_default();
+        assert!(
+            !err.to_ascii_lowercase().contains("cookie"),
+            "{ctx}: must not mention cookie: {err}"
+        );
+        assert!(
+            matches!(
+                err,
+                "cross-origin ambient auth request rejected"
+                    | "missing Origin header for ambient auth request"
+                    | "invalid Origin header"
+                    | "missing or invalid Host header"
+            ),
+            "{ctx}: unexpected CSRF error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_sso_enforces_csrf_withholds_cors_and_preserves_explicit_credentials() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+        let dir = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let ts_sock = dir.path().join("ts.sock");
+        let serve_sock = dir.path().join("serve.sock");
+        spawn_mock_tailscaled(&ts_sock);
+
+        let backend = MemoryBackend::new();
+        ensure_full_members_table(&backend);
+        upsert_full_member(&backend, "human:alice", "owner", "active");
+        upsert_full_member(&backend, "human:bob", "member", "active");
+
+        let dev = DeviceAuthStore::open(&dir.path().join("auth")).unwrap();
+        let auth = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+        auth.insert(
+            "tok-alice",
+            TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+        )
+        .unwrap();
+        auth.insert(
+            "sess-alice",
+            TokenGrant::session_cookie(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+        )
+        .unwrap();
+
+        let secret = [0x79u8; 32];
+        let cfg = StoreHttpConfig {
+            allow_remote: false,
+            trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+            auth: AuthConfig {
+                oidc: make_test_oidc_config(&issuer),
+                proxy: ProxyAuthConfig {
+                    enabled: true,
+                    header: PROXY_HDR.into(),
+                    allowed_domains: vec!["example.com".into()],
+                    default_scope: DeviceScope::Full,
+                },
+                tailscale: TailscaleIdentityConfig {
+                    identity_auth: true,
+                    serve_socket: serve_sock.display().to_string(),
+                    tailscaled_socket: ts_sock.display().to_string(),
+                    expected_daemon_uid: Some(uid),
+                    allow_users: vec!["alice@example.com".into()],
+                    ..Default::default()
+                },
+            },
+            ..Default::default()
+        };
+        let srv = StoreHttpServer::builder(Arc::new(backend.clone()))
+            .config(cfg)
+            .cors_origin("https://app.example.com")
+            .push_config(PushConfig {
+                enabled: true,
+                allowed_relays: vec![SSO_TEST_RELAY_URL.into()],
+                vapid_subject: None,
+            })
+            .auth_backend(auth)
+            .device_auth(dev.clone())
+            .server_auth(StoreServerAuth::with_secret(secret, None).with_multi_user(true))
+            .build()
+            .unwrap();
+        let tcp_h = srv
+            .clone()
+            .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
+        let unix_h = srv
+            .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&serve_sock, uid).unwrap())
+            .unwrap();
+        let base = tcp_h.base_url();
+
+        let store = Store::from_backend(Arc::new(backend.clone()));
+        let scope_before = store
+            .create_scope(&Caller::new("human:alice"), "proj-proxy", "human:alice")
+            .unwrap();
+        let reg = http
+            .post(format!("{base}/api/v1/relay/clients"))
+            .bearer_auth("tok-alice")
+            .json(&json!({ "tab_id": "tab-proxy", "visible": true, "view": "/inbox" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::OK);
+        let mut relay_sse = http
+            .get(format!("{base}/api/v1/relay/events?tab_id=tab-proxy"))
+            .bearer_auth("tok-alice")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(relay_sse.status(), StatusCode::OK);
+
+        let blob_payload = "csrf-proxy-blob-payload";
+        let blob_sha = sha256_hex(blob_payload.as_bytes());
+        let push_body = json!({
+            "id": "sub-csrf-proxy",
+            "transport": "relay",
+            "relay_url": SSO_TEST_RELAY_URL,
+            "relay_token": "csrf-relay-tok",
+            "route_id": "csrf-route",
+            "mode": "wake",
+        })
+        .to_string();
+        let relay_body = json!({
+            "tab_id": "tab-proxy",
+            "tool": "ui.click",
+            "args": {},
+            "timeout_ms": 50,
+        })
+        .to_string();
+
+        let bad_cases: &[(&str, &[(&str, &str)])] = &[
+            ("evil-origin", &[("origin", "https://evil.example")]),
+            ("app-origin", &[("origin", "https://app.example.com")]),
+            ("capacitor-origin", &[("origin", "capacitor://localhost")]),
+            (
+                "android-origin",
+                &[("origin", "https://appassets.androidplatform.net")],
+            ),
+            ("null-origin", &[("origin", "null")]),
+            (
+                "dup-origin",
+                &[("origin", PROXY_ORIGIN), ("origin", PROXY_ORIGIN)],
+            ),
+            (
+                "malformed-origin",
+                &[("origin", "https://imp.tail.ts.net/path")],
+            ),
+            ("scheme-downgrade", &[("origin", "http://imp.tail.ts.net")]),
+            (
+                "sfs-cross-site-matching-origin",
+                &[("origin", PROXY_ORIGIN), ("sec-fetch-site", "cross-site")],
+            ),
+            (
+                "sfs-same-site-matching-origin",
+                &[("origin", PROXY_ORIGIN), ("sec-fetch-site", "same-site")],
+            ),
+            (
+                "dup-sfs",
+                &[
+                    ("origin", PROXY_ORIGIN),
+                    ("sec-fetch-site", "same-origin"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+            ),
+            (
+                "malformed-sfs",
+                &[("origin", PROXY_ORIGIN), ("sec-fetch-site", "bogus")],
+            ),
+            (
+                "sfs-same-origin-cross-origin",
+                &[
+                    ("origin", "https://evil.example"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+            ),
+            ("sfs-none-no-origin", &[("sec-fetch-site", "none")]),
+            ("missing-both", &[]),
+        ];
+
+        let targets: [(&str, Option<&str>, &str); 7] = [
+            ("/api/v1/members/human:bob/revoke", None, ""),
+            ("/api/v1/scopes/proj-proxy/epoch", None, ""),
+            ("/api/v1/relay/call", Some("text/plain"), &relay_body),
+            ("/api/push/subscriptions", Some("text/plain"), &push_body),
+            ("/api/v1/blobs", Some("text/plain"), blob_payload),
+            ("/api/auth/pair/start", None, ""),
+            ("/api/auth/pair/start", Some("text/plain"), "{}"),
+        ];
+
+        for (case_name, extra) in bad_cases {
+            for (path, ct, body) in targets {
+                let mut hdrs = ReqHeaderMap::new();
+                hdrs.insert(PROXY_HDR, HeaderValue::from_static("alice@example.com"));
+                hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+                hdrs.insert("x-forwarded-host", HeaderValue::from_static(PROXY_HOST));
+                for (k, v) in *extra {
+                    hdrs.append(
+                        HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                        HeaderValue::from_str(v).unwrap(),
+                    );
+                }
+                if let Some(ct_val) = ct {
+                    hdrs.insert("content-type", HeaderValue::from_str(ct_val).unwrap());
+                }
+                let resp = http
+                    .post(format!("{base}{path}"))
+                    .headers(hdrs)
+                    .body(body.to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_ambient_csrf_403(resp, &format!("proxy {case_name} {path}")).await;
+            }
+        }
+
+        // Non-UTF-8 Sec-Fetch-Site is rejected 403 with zero CORS headers.
+        let mut bad_utf8_hdrs = ReqHeaderMap::new();
+        bad_utf8_hdrs.insert(PROXY_HDR, HeaderValue::from_static("alice@example.com"));
+        bad_utf8_hdrs.insert(
+            "origin",
+            HeaderValue::from_static("https://app.example.com"),
+        );
+        bad_utf8_hdrs.insert("sec-fetch-site", HeaderValue::from_bytes(b"\xff").unwrap());
+        let bad_utf8 = http
+            .post(format!("{base}/api/v1/members/human:bob/revoke"))
+            .headers(bad_utf8_hdrs)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_utf8.status(), StatusCode::FORBIDDEN);
+        assert_no_cors(bad_utf8.headers(), "proxy bad-utf8 sfs");
+
+        // Zero side effects across all six endpoints.
+        assert_eq!(member_status(&backend, "human:bob").as_deref(), Some("active"));
+        assert_eq!(
+            store.get_scope("proj-proxy").unwrap().unwrap().epoch,
+            scope_before.epoch
+        );
+        assert!(!node_exists(&backend, &format!("blob:{blob_sha}")));
+        assert!(!blob_file_exists(&backend, &blob_sha));
+        assert_eq!(pairing_count(&dev), 0);
+        let subs: Value = http
+            .get(format!("{base}/api/push/subscriptions"))
+            .bearer_auth("tok-alice")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(subs["subscriptions"], json!([]));
+        let relay_chunk = tokio::time::timeout(Duration::from_millis(80), relay_sse.chunk()).await;
+        if let Ok(Ok(Some(bytes))) = relay_chunk {
+            let txt = String::from_utf8_lossy(&bytes);
+            assert!(
+                !txt.contains("ui.click"),
+                "relay call leaked to SSE: {txt}"
+            );
+        }
+
+        // Same-origin proxy POSTs succeed (local base, default :443, X-Forwarded-Host, Sec-Fetch-Site).
+        let read_head = ReadRequest::Read {
+            read: StoreRead::HeadSeq,
+            opts: ReadProjectionOpts::default(),
+        };
+        let read_body = serde_json::to_string(&read_head).unwrap();
+        for (label, extra) in [
+            ("local-base", vec![("origin", base.as_str())]),
+            (
+                "xfh-exact",
+                vec![
+                    ("x-forwarded-proto", "https"),
+                    ("x-forwarded-host", PROXY_HOST),
+                    ("origin", PROXY_ORIGIN),
+                ],
+            ),
+            (
+                "xfh-default-443",
+                vec![
+                    ("x-forwarded-proto", "https"),
+                    ("x-forwarded-host", "imp.tail.ts.net:443"),
+                    ("origin", "https://imp.tail.ts.net:443"),
+                ],
+            ),
+            (
+                "xfh-origin-443",
+                vec![
+                    ("x-forwarded-proto", "https"),
+                    ("x-forwarded-host", PROXY_HOST),
+                    ("origin", "https://imp.tail.ts.net:443"),
+                ],
+            ),
+            (
+                "sfs-same-origin",
+                vec![("sec-fetch-site", "same-origin")],
+            ),
+        ] {
+            let mut req = http
+                .post(format!("{base}/api/v1/read"))
+                .header(PROXY_HDR, "alice@example.com")
+                .json(&read_head);
+            for (k, v) in extra {
+                req = req.header(k, v);
+            }
+            let resp = req.send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "proxy ok {label}");
+            assert_no_cors(resp.headers(), &format!("proxy ok {label}"));
+        }
+
+        // Safe GET without Origin and with mismatched/allowlisted Origin returns 200 (colocated
+        // parity), keeps transport="bearer", and withholds CORS on 2xx and 4xx when proxy header
+        // is present.
+        let plain_get = http
+            .get(format!("{base}/api/auth/status"))
+            .header(PROXY_HDR, "alice@example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_get.status(), StatusCode::OK);
+        assert_no_cors(plain_get.headers(), "proxy plain GET");
+        let plain_json: Value = plain_get.json().await.unwrap();
+        assert_eq!(plain_json["transport"], "bearer");
+
+        let colocated_get = http
+            .get(format!("{base}/api/auth/status"))
+            .header(PROXY_HDR, "alice@example.com")
+            .header("origin", "https://ui.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(colocated_get.status(), StatusCode::OK);
+        assert_no_cors(colocated_get.headers(), "proxy colocated mismatched GET");
+
+        for origin in ALLOWED_ORIGINS {
+            let ok_get = http
+                .get(format!("{base}/api/auth/status"))
+                .header(PROXY_HDR, "alice@example.com")
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok_get.status(), StatusCode::OK, "proxy GET {origin}");
+            assert_no_cors(ok_get.headers(), &format!("proxy GET 200 {origin}"));
+
+            let ok_head = http
+                .head(format!("{base}/api/auth/status"))
+                .header(PROXY_HDR, "alice@example.com")
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok_head.status(), StatusCode::OK, "proxy HEAD {origin}");
+            assert_no_cors(ok_head.headers(), &format!("proxy HEAD 200 {origin}"));
+
+            let bad_id = http
+                .get(format!("{base}/api/auth/status"))
+                .header(PROXY_HDR, "alice@evil.example")
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_id.status(), StatusCode::FORBIDDEN);
+            assert_no_cors(bad_id.headers(), &format!("proxy 403 invalid id {origin}"));
+            assert_eq!(
+                bad_id.json::<Value>().await.unwrap()["error"],
+                "invalid proxy identity principal"
+            );
+
+            let unlisted = http
+                .get(format!("{base}/api/auth/status"))
+                .header(PROXY_HDR, "eve@example.com")
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_no_cors(
+                unlisted.headers(),
+                &format!("proxy 403 not_active_member {origin}"),
+            );
+            assert_not_active_member_403(unlisted, &format!("proxy unlisted {origin}")).await;
+
+            let mut dup_proxy = ReqHeaderMap::new();
+            dup_proxy.append(PROXY_HDR, HeaderValue::from_static("alice@example.com"));
+            dup_proxy.append(PROXY_HDR, HeaderValue::from_static("bob@example.com"));
+            let dup_resp = http
+                .get(format!("{base}/api/auth/status"))
+                .headers(dup_proxy)
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(dup_resp.status(), StatusCode::UNAUTHORIZED);
+            assert_no_cors(dup_resp.headers(), &format!("proxy 401 dup hdr {origin}"));
+
+            // Missing proxy header stays 401 (not 403 on POST) and retains ACAO.
+            let no_hdr_get = http
+                .get(format!("{base}/api/auth/status"))
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(no_hdr_get.status(), StatusCode::UNAUTHORIZED);
+            assert_bearer_cors(no_hdr_get.headers(), origin, &format!("no hdr GET {origin}"));
+
+            let no_hdr_post = http
+                .post(format!("{base}/api/v1/blobs"))
+                .header("origin", origin)
+                .header("content-type", "text/plain")
+                .body("x")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(no_hdr_post.status(), StatusCode::UNAUTHORIZED);
+            assert_bearer_cors(
+                no_hdr_post.headers(),
+                origin,
+                &format!("no hdr POST {origin}"),
+            );
+
+            // Public GET /api/hello and OPTIONS preflight keep ACAO.
+            let hello = http
+                .get(format!("{base}/api/hello"))
+                .header(PROXY_HDR, "alice@example.com")
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(hello.status(), StatusCode::OK);
+            assert_bearer_cors(hello.headers(), origin, &format!("proxy hello {origin}"));
+
+            let preflight = http
+                .request(reqwest::Method::OPTIONS, format!("{base}/api/v1/read"))
+                .header("origin", origin)
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "authorization, content-type",
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                preflight
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin)
+            );
+            assert!(preflight
+                .headers()
+                .get("access-control-allow-credentials")
+                .is_none());
+        }
+
+        // POST without proxy header and without Origin stays 401 (not 403).
+        let bare_post = http
+            .post(format!("{base}/api/v1/members/human:bob/revoke"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bare_post.status(), StatusCode::UNAUTHORIZED);
+
+        // Cookie CSRF keeps exact legacy messages.
+        let cookie_missing = http
+            .post(format!("{base}/api/v1/read"))
+            .header("cookie", format!("{SESSION_COOKIE_NAME}=sess-alice"))
+            .json(&read_head)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cookie_missing.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            cookie_missing.json::<Value>().await.unwrap()["error"],
+            "missing Origin header for cookie request"
+        );
+        let cookie_cross = http
+            .post(format!("{base}/api/v1/read"))
+            .header("cookie", format!("{SESSION_COOKIE_NAME}=sess-alice"))
+            .header("origin", "https://app.example.com")
+            .json(&read_head)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cookie_cross.status(), StatusCode::FORBIDDEN);
+        assert_no_cors(cookie_cross.headers(), "cookie cross POST");
+        assert_eq!(
+            cookie_cross.json::<Value>().await.unwrap()["error"],
+            "cross-origin cookie request rejected"
+        );
+
+        // Explicit Authorization: Bearer (static, is_external_sso=true OIDC device Bearer, and
+        // st1.* ScopeToken) alongside a trusted proxy header AND over TailscaleServeUnixListener.
+        let sso_pair = mint_oidc_device_pair(&http, &base, &idp, "csrf_sso_1").await;
+        let sso_rec = read_device_json(dev.db_path(), &sso_pair.device_id);
+        assert_eq!(sso_rec.get("is_external_sso"), Some(&json!(true)));
+        let scopes = BTreeSet::from(["proj-proxy".to_string()]);
+        let scope_tok = store
+            .mint_scope_token(
+                &secret,
+                "human:alice",
+                scopes.clone(),
+                scopes,
+                store.now_ms() + 60_000,
+            )
+            .unwrap();
+
+        for (label, tok) in [
+            ("static-bearer", "tok-alice"),
+            ("oidc-sso-bearer", sso_pair.access_token.as_str()),
+            ("scope-token-bearer", scope_tok.as_str()),
+        ] {
+            let no_origin = http
+                .post(format!("{base}/api/v1/read"))
+                .bearer_auth(tok)
+                .header(PROXY_HDR, "alice@example.com")
+                .json(&read_head)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(no_origin.status(), StatusCode::OK, "proxy {label} no-origin");
+
+            let (u_st, _, u_body) = send_raw_unix_http_full(
+                &serve_sock,
+                &format!(
+                    "POST /api/v1/read HTTP/1.1\r\nHost: {PROXY_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.0.1\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{read_body}",
+                    read_body.len()
+                ),
+            )
+            .await;
+            assert_eq!(u_st, 200, "unix {label} no-origin: {u_body}");
+
+            for origin in ALLOWED_ORIGINS {
+                let cors_resp = http
+                    .post(format!("{base}/api/v1/read"))
+                    .bearer_auth(tok)
+                    .header(PROXY_HDR, "alice@example.com")
+                    .header("origin", origin)
+                    .header("sec-fetch-site", "cross-site")
+                    .json(&read_head)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(cors_resp.status(), StatusCode::OK, "proxy {label} {origin}");
+                assert_bearer_cors(
+                    cors_resp.headers(),
+                    origin,
+                    &format!("proxy {label} {origin}"),
+                );
+
+                let (st, raw_hdrs, body) = send_raw_unix_http_full(
+                    &serve_sock,
+                    &format!(
+                        "POST /api/v1/read HTTP/1.1\r\nHost: {PROXY_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.0.1\r\nAuthorization: Bearer {tok}\r\nOrigin: {origin}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{read_body}",
+                        read_body.len()
+                    ),
+                )
+                .await;
+                assert_eq!(st, 200, "unix {label} {origin}: {body}");
+                assert_eq!(
+                    raw_header_val(&raw_hdrs, "access-control-allow-origin"),
+                    Some(origin),
+                    "unix {label} {origin} ACAO"
+                );
+                assert!(
+                    raw_header_val(&raw_hdrs, "access-control-expose-headers").is_some(),
+                    "unix {label} {origin} ACEH"
+                );
+                assert!(
+                    raw_header_val(&raw_hdrs, "access-control-allow-credentials").is_none(),
+                    "unix {label} {origin} ACAC"
+                );
+            }
+        }
+
+        // Standalone x-impromptu-scope-token (without Tailscale/proxy) keeps Origin-less POST
+        // and ACAO/ACEH for allowed origins.
+        let standalone_h = StoreHttpServer::builder(Arc::new(backend.clone()))
+            .cors_origin("https://app.example.com")
+            .server_auth(StoreServerAuth::with_secret(secret, None).with_multi_user(true))
+            .build()
+            .unwrap()
+            .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
+        let s_base = standalone_h.base_url();
+        let st_no_origin = http
+            .post(format!("{s_base}/api/v1/read"))
+            .header(SCOPE_TOKEN_HEADER, scope_tok.as_str())
+            .json(&read_head)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(st_no_origin.status(), StatusCode::OK);
+        for origin in ALLOWED_ORIGINS {
+            let st_cors = http
+                .post(format!("{s_base}/api/v1/read"))
+                .header(SCOPE_TOKEN_HEADER, scope_tok.as_str())
+                .header("origin", origin)
+                .header("sec-fetch-site", "cross-site")
+                .json(&read_head)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(st_cors.status(), StatusCode::OK);
+            assert_bearer_cors(
+                st_cors.headers(),
+                origin,
+                &format!("standalone scope token {origin}"),
+            );
+        }
+
+        standalone_h.shutdown().await.unwrap();
+        unix_h.shutdown().await.unwrap();
+        tcp_h.shutdown().await.unwrap();
+    }
 }
