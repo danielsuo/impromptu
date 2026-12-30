@@ -1,0 +1,66 @@
+//! Embedded UI fallback pack for `packages/models` (sorted by relative path).
+
+use crate::EmbeddedPluginAssetSlice;
+
+pub const ASSETS: EmbeddedPluginAssetSlice = &[
+    (
+        "plugin.toml",
+        include_bytes!("../../../../../packages/models/plugin.toml"),
+    ),
+    (
+        "ui/dist/index.js",
+        include_bytes!("../../../../../packages/models/ui/dist/index.js"),
+    ),
+    (
+        "ui/dist/quota.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota.js"),
+    ),
+    (
+        "ui/dist/quota_constraints.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_constraints.js"),
+    ),
+    (
+        "ui/dist/quota_direct_store.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_direct_store.js"),
+    ),
+    (
+        "ui/dist/quota_drawer.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_drawer.js"),
+    ),
+    (
+        "ui/dist/quota_endpoints.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_endpoints.js"),
+    ),
+    (
+        "ui/dist/quota_guardrails.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_guardrails.js"),
+    ),
+    (
+        "ui/dist/quota_model.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_model.js"),
+    ),
+    (
+        "ui/dist/quota_pill.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_pill.js"),
+    ),
+    (
+        "ui/dist/quota_providers.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_providers.js"),
+    ),
+    (
+        "ui/dist/quota_query.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_query.js"),
+    ),
+    (
+        "ui/dist/quota_schema.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_schema.js"),
+    ),
+    (
+        "ui/dist/quota_slots.js",
+        include_bytes!("../../../../../packages/models/ui/dist/quota_slots.js"),
+    ),
+    (
+        "ui/quota.css",
+        include_bytes!("../../../../../packages/models/ui/quota.css"),
+    ),
+];

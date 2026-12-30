@@ -11,7 +11,7 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
@@ -157,10 +157,10 @@ describe('Direct-Store StaticUiHost 401 auth recovery CDP (task-7523)', () => {
     const sockets = new Set<Socket>();
     const sseRes = new Set<ServerResponse>();
     const importMapJson = JSON.stringify({ imports: buildImportMap() }).replace(/</g, '\\u003c');
-    const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+    const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
       .filter((f) => f.endsWith('.css'))
       .sort()
-      .map((f) => `  <link rel="stylesheet" href="/repo/ui/components/${f}">`)
+      .map((f) => `  <link rel="stylesheet" href="/repo/clients/web/components/${f}">`)
       .join('\n');
     const wbCss = readdirSync(resolve(REPO_ROOT, 'packages/workbench/ui'))
       .filter((f) => f.endsWith('.css'))
@@ -176,8 +176,8 @@ describe('Direct-Store StaticUiHost 401 auth recovery CDP (task-7523)', () => {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="imp-static-shell" content="1">
   <title>Impromptu</title>
-  <link rel="stylesheet" href="/repo/ui/dist/theme.css">
-  <link rel="stylesheet" href="/repo/ui/dist/boot.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/theme.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/boot.css">
 ${compCss}
 ${wbCss}
   <script type="importmap">${importMapJson}</script>
@@ -230,11 +230,11 @@ ${wbCss}
       }
       if (p === '/sw.js') {
         res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'service-worker-allowed': '/' });
-        res.end(readFileSync(resolve(REPO_ROOT, 'ui/core/dist/sw.js')));
+        res.end(readFileSync(resolve(REPO_ROOT, 'clients/web/core/dist/sw.js')));
         return;
       }
       if (p.startsWith('/assets/ui/')) {
-        const rel = decodeURIComponent(p.slice('/assets/'.length));
+        const rel = `clients/web/${decodeURIComponent(p.slice('/assets/ui/'.length))}`;
         const slash = rel.lastIndexOf('/');
         let abs = slash > 0 ? resolve(REPO_ROOT, rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : '';
         if (abs && !existsSync(abs) && !extname(abs) && existsSync(`${abs}.js`)) abs = `${abs}.js`;

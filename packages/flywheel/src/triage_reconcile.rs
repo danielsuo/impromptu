@@ -1550,10 +1550,11 @@ fn classify_file_scope_risk(raw: &str) -> Option<String> {
     }) {
         return Some(format!("ratchet file '{trimmed}' requires human review"));
     }
-    if clean_segs.len() >= 3
-        && clean_segs[0] == "ui"
-        && clean_segs[1] == "tests"
-        && clean_segs[2].starts_with("invariants")
+    if clean_segs.len() >= 4
+        && clean_segs[0] == "clients"
+        && clean_segs[1] == "web"
+        && clean_segs[2] == "tests"
+        && clean_segs[3].starts_with("invariants")
     {
         return Some(format!("UI invariants test '{trimmed}' requires human review"));
     }

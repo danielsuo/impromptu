@@ -20,7 +20,7 @@ file-disjoint parallel implementation plan for `Steps 2-7`). \
 existing file/symbol references reflect `HEAD` (`packages/store/src/policy/`,
 `packages/store_http/src/`, `packages/agents/src/`, `packages/swarm/src/`,
 `packages/turn/src/`, `packages/tape/src/`, `packages/compaction/src/`,
-`packages/services/src/`, `packages/views/src/`, and `ui/`). All `[planned]`
+`packages/services/src/`, `packages/views/src/`, and `clients/web/`). All `[planned]`
 items
 are proposed by this spec.
 
@@ -96,7 +96,7 @@ preserve Impromptu's security and Option B invariants:
 | Hub-and-spoke `Server()` supervising worker PIDs | Violates `INV-TOPO-01`: `imp state` MUST remain strictly passive with zero LLM loops, zero worker spawning, and zero `--dialect` flags. | Independent `imp agent` processes connecting outbound over HTTP/SSE + `lease:turn:*` CAS. |
 | Custom Chord WebSocket binary/delta protocol | Violates `INV-TOPO-13`: Impromptu standardizes on HTTP/SSE (`Last-Event-ID`, `ETag`/`304`, `resync`) + `StoreConnectionPool`. | Existing `store_http` SSE + `/api/v1/traces/stream` for ephemeral high-rate presence/partials. |
 | `Admin` bypassing `visibility:owner_only` or Personal Store | Violates [`multi-user.md`](./multi-user.md) confidentiality boundaries. | Physical/Store separation (`Personal` vs. `Shared`), strict `visibility:private` / `visibility:owner_only` enforcement. |
-| Allowing external `https:` scripts inside `<imp-frame>` | Weakens strict-CSP sandbox (`ui/SPEC.md`, [`blocks.md`](./blocks.md)). | Keep blob-free, external-network-free `<imp-frame>` HTTP-CSP; mediate all state/presence/send/download via host `MessageChannel`. |
+| Allowing external `https:` scripts inside `<imp-frame>` | Weakens strict-CSP sandbox (`clients/web/SPEC.md`, [`blocks.md`](./blocks.md)). | Keep blob-free, external-network-free `<imp-frame>` HTTP-CSP; mediate all state/presence/send/download via host `MessageChannel`. |
 | Flat `SENDERS_TEXT` prompt instruction without clamping | Allows `Guest` or non-owner `Member` text inside `<chat>` to impersonate `Owner` directives. | Per-message server-derived `InstructionProvenance` attributes + turn-level `has_untrusted_context` clamping. |
 | Deleting lease/lock rows on release | Resets monotonic `fencing_token` back to `1` and re-opens one-shot leases (`service-topology.md` §4.1). | In-place release (`expires_at_ms = 0`, `holder_boot_id = ""`) and terminal `status:completed` tags. |
 
@@ -125,7 +125,7 @@ preserve Impromptu's security and Option B invariants:
 | `INV-MP-11` | Scoped ACL inheritance obeys `effective_scope_role(p, L) = max(min(role_at(p, X), Member), explicit_role_at(p, L))` after opt-out/isolation checks, preventing parent `Admin`s from reconfiguring restricted child scopes without explicit child grant. | `policy:rbac` (`scope_rbac.rs`) |
 | `INV-MP-12` | Reads and precondition probes targeting unauthorized scopes or hidden `visibility:private` IDs MUST return a uniform HTTP `403` (`ErrorCode::PermissionDenied`, serialized `"E_PERMISSION_DENIED"`) with opaque reason (zero existence/deleted/version oracle). | `DeclarativePolicyEngine` + `store_http` |
 | `INV-MP-13` | `DoorClass::OneWay` multi-human approvals (`first`, `quorum`, `majority`, `everyone`) MUST pin `(op, params_sha256)` per voter and enforce controller self-approval veto on agent-proposed commands. | `InboxNode` + `command_approval.rs` |
-| `INV-MP-14` | `<imp-frame>` strict HTTP-CSP MUST remain unchanged (zero external `https:` fetches); live presence MUST flow via short-TTL `/api/v1/traces` (zero `events.seq` writes), and shared state via CAS-bounded `widget_state:*` nodes. | `store_http/traces.rs` + `ui/components/frame.ts` |
+| `INV-MP-14` | `<imp-frame>` strict HTTP-CSP MUST remain unchanged (zero external `https:` fetches); live presence MUST flow via short-TTL `/api/v1/traces` (zero `events.seq` writes), and shared state via CAS-bounded `widget_state:*` nodes. | `store_http/traces.rs` + `clients/web/components/frame.ts` |
 
 <!-- mdformat on -->
 
@@ -937,7 +937,7 @@ Extends `InboxNode` (`packages/services/src/inbox.rs`), `command_approval.rs`
 ### 6.1 Bounded Shared State (`widget_state:*`) & Strict-CSP Bridge
 
 Preserves Impromptu's opaque-origin, blob-free, zero-external-network
-`<imp-frame>` HTTP-CSP (`ui/components/frame.ts`, `ui/core/transports/frame.ts`,
+`<imp-frame>` HTTP-CSP (`clients/web/components/frame.ts`, `clients/web/core/transports/frame.ts`,
 `packages/workbench/ui/frame_host.ts`):
 
 -   **Store Node (`widget_state:<scope_id>:<widget_id>`,
@@ -947,7 +947,7 @@ Preserves Impromptu's opaque-origin, blob-free, zero-external-network
         -   Max serialized `body` bytes: `262_144` (`256 KiB` default,
             configurable up to `1 MiB`), prototype keys (`__proto__`,
             `constructor`, `prototype`) rejected (enforced immediately in
-            `ui/core/transports/frame.ts` + `packages/views/src/schema.rs` and
+            `clients/web/core/transports/frame.ts` + `packages/views/src/schema.rs` and
             in
             Store commits once `Step 6`'s `max_body_bytes` / `forbid_proto_keys`
             land).
@@ -1006,8 +1006,8 @@ WAL:
 
 ### 6.3 Host-Mediated `widget.send` & `widget.download` (`FrameBridgeMsg` v1)
 
-Extend `FrameBridgeMsg` (`ui/core/transports/frame.ts`,
-`ui/components/frame.ts`, `packages/workbench/ui/frame_host.ts`) with two
+Extend `FrameBridgeMsg` (`clients/web/core/transports/frame.ts`,
+`clients/web/components/frame.ts`, `packages/workbench/ui/frame_host.ts`) with two
 strictly gated host operations:
 
 -   **`frame.send` (`widget.send` capability, `DoorClass::TwoWay`):**
@@ -1095,7 +1095,7 @@ To guarantee **zero shared-file collisions on `imp/src/store_seed.rs` and
 | **Step 4** | Safe/unsafe tool checkpoints + durable turn journal (`lease:turn:<id>`) + buffered wake signals | `packages/turn/src/contract.rs`, `packages/turn/src/engine.rs`, `packages/turn/src/step.rs`, `packages/turn/src/tools.rs`, `packages/turn/src/durable_journal.rs` `[new]`, `packages/turn/src/lib.rs`, `packages/turn/tests/durable_turn_journal_test.rs` `[new]`, `packages/turn/Cargo.toml`, `packages/turn/BUILD`, `packages/agents/src/command_loop.rs`, `packages/agents/policy_overlay_durable_turns.json` `[new]`, `packages/agents/tests/command_loop_test.rs` | Store-free `TurnJournal` trait in `packages/turn` + `StoreTurnJournal` inside existing `packages/agents/src/command_loop.rs`; pre-exec `tool_intent` fenced by `lease:turn:<id>`; dual-checked `replay: safe \| unsafe` + `op_dedupe` `"committed"`/`"pending"`/`"rejected"` handling; `SIGKILL` recovery synthesizes `E_EXECUTION_UNKNOWN` on `unsafe` tools; `crash_restarts` cap (`3`) ignores clean hibernations; atomic `Precondition::NodeVersion(expected=0)` `turn_signal` buffering. | `cargo test -p impromptu_turn --test durable_turn_journal_test`; `cargo test -p impromptu_agents --test command_loop_test`; `doctor.sh --strict --changed-only`. |
 | **Step 5** | Background compaction & non-destructive context deltas (`SystemDelta` + `ContextEdit`) | `packages/tape/src/lib.rs`, `packages/tape/src/branch_ops.rs`, `packages/tape/src/compact.rs`, `packages/tape/src/context_deltas.rs` `[new]`, `packages/tape/tests/context_deltas_test.rs` `[new]`, `packages/tape/Cargo.toml`, `packages/tape/BUILD`, `packages/compaction/src/lib.rs`, `packages/compaction/src/runtime.rs`, `packages/compaction/src/strategies.rs`, `packages/compaction/tests/background_compaction_test.rs` `[new]`, `packages/compaction/Cargo.toml`, `packages/compaction/BUILD` | Immutable `TapeRecord` history; `CompactionCheckpointRecord` `head` (persisted via `compaction.done` without adding `impromptu_tape` dep to `packages/compaction`) + branch-relative `ContextEditRecord` (`omit`/`replace`); positional `SystemDeltaRecord`s + UUIDv7 `provider_cache_uuid` preserving leading KV prefix; two-threshold non-blocking background compaction checking concurrent boundary progress & `tool_pairing_is_valid()`. | `cargo test -p impromptu_tape --test context_deltas_test`; `cargo test -p impromptu_compaction --test background_compaction_test`; `doctor.sh --strict --changed-only`. |
 | **Step 6** | Upward-cap RBAC, separate human/agent rungs, no-existence-oracle denials & quorum `OneWay` approvals | `packages/store/src/policy.rs`, `packages/store/src/policy/model.rs`, `packages/store/src/policy/engine.rs`, `packages/store/src/policy/engine_rules.rs`, `packages/store/src/policy/scope_rbac.rs` `[new]`, `packages/store/tests/scope_rbac_test.rs` `[new]`, `packages/store/Cargo.toml`, `packages/store/BUILD`, `packages/store_http/src/handlers.rs`, `packages/services/src/rbac.rs`, `packages/services/src/rbac/read_auth.rs`, `packages/services/src/inbox.rs`, `packages/agents/src/command_approval.rs`, `packages/workbench/ui/approvals.ts`, `packages/workbench/ui/dist/approvals.js` | Upward-cap `Option<PolicyRole>` scope inheritance + restricted child opt-out & `Guest` default-deny precedence; `{ human, agent }` `PartyThresholds`; uniform `403` `E_PERMISSION_DENIED` no-existence-oracle denials on unauthorized reads & probes; `first \| quorum \| majority \| everyone` `InboxNode`/`ApprovalNode` voting via immutable per-voter `ApprovalVoteNode`s (`op`, `params_sha256` pinned) + controller self-approval veto (`eligible_count >= 1`). | `cargo test -p impromptu_store --test scope_rbac_test`; `cargo test -p impromptu_store_http`; `cargo test -p impromptu_services rbac inbox`; `cargo test -p impromptu_agents command_approval`; `doctor.sh --strict --changed-only`. |
-| **Step 7** | Live shared widget state (`widget_state:*`) & ephemeral presence (`/api/v1/traces`) in strict-CSP `<imp-frame>` | `packages/store_http/src/traces.rs`, `packages/store_http/tests/presence_traces_test.rs` `[new]`, `packages/store_http/Cargo.toml`, `packages/store_http/BUILD`, `packages/views/src/model.rs`, `packages/views/src/schema.rs`, `packages/views/policy_overlay_widget_state.json` `[new]`, `ui/core/transports/frame.ts`, `ui/components/frame.ts`, `ui/tests/frame_presence.test.ts` `[new]`, `ui/dist/**`, `ui/embedded_assets/src/**`, `packages/workbench/ui/frame_host.ts`, `packages/workbench/ui/dist/frame_host.js` | Short-TTL `widget.presence` / `session.here` over `/api/v1/traces` (`ttl_ms` clamp, `kinds` filter, `0` `events.seq` writes, strict ACL & unconditional `agent_id == caller` anti-spoof); CAS-patched `widget_state:*` (`<= 256 KiB`, zero proto keys); host-mediated `frame.send` (sole `widget.send` cap + user gesture) & `frame.download` (HTML/JS/SVG MIME + mismatching-ext blocked); zero relaxation of `<imp-frame>` strict HTTP-CSP. | `cargo test -p impromptu_store_http --test presence_traces_test`; `cargo test -p impromptu_views`; `ui/scripts/build_frontend.sh --check`; `frame_presence.test.ts`; `doctor.sh --strict --changed-only`. |
+| **Step 7** | Live shared widget state (`widget_state:*`) & ephemeral presence (`/api/v1/traces`) in strict-CSP `<imp-frame>` | `packages/store_http/src/traces.rs`, `packages/store_http/tests/presence_traces_test.rs` `[new]`, `packages/store_http/Cargo.toml`, `packages/store_http/BUILD`, `packages/views/src/model.rs`, `packages/views/src/schema.rs`, `packages/views/policy_overlay_widget_state.json` `[new]`, `clients/web/core/transports/frame.ts`, `clients/web/components/frame.ts`, `clients/web/tests/frame_presence.test.ts` `[new]`, `clients/web/dist/**`, `clients/web/embedded_assets/src/**`, `packages/workbench/ui/frame_host.ts`, `packages/workbench/ui/dist/frame_host.js` | Short-TTL `widget.presence` / `session.here` over `/api/v1/traces` (`ttl_ms` clamp, `kinds` filter, `0` `events.seq` writes, strict ACL & unconditional `agent_id == caller` anti-spoof); CAS-patched `widget_state:*` (`<= 256 KiB`, zero proto keys); host-mediated `frame.send` (sole `widget.send` cap + user gesture) & `frame.download` (HTML/JS/SVG MIME + mismatching-ext blocked); zero relaxation of `<imp-frame>` strict HTTP-CSP. | `cargo test -p impromptu_store_http --test presence_traces_test`; `cargo test -p impromptu_views`; `clients/web/scripts/build_frontend.sh --check`; `frame_presence.test.ts`; `doctor.sh --strict --changed-only`. |
 | **Step 8** *(sequential post-wave)* | Fold validated `policy_overlay_*.json` + Step 6 declarative policy extensions into `imp/src/store_seed.rs` | `imp/src/store_seed.rs`, `imp/tests/store_seed_e2e_test.rs` (remove temporary overlay JSONs once subsumed) | Default `imp state seed --profile oss` includes all 6 multiplayer/durability schemas, `Step 6` `policy:node_rules`/`edge_rules` primitives, and RBAC rules out of the box with zero `--extra-policy-file` flags needed. | `cargo test -p impromptu --test store_seed_e2e_test`; `tools/verify/doctor.sh --strict`. |
 
 <!-- mdformat on -->
@@ -1107,7 +1107,7 @@ To guarantee **zero shared-file collisions on `imp/src/store_seed.rs` and
 1.  **Zero shared-file edits during Steps 2-7:** Each worker operates strictly
     within its row's `Exclusive File Ownership` column. Each UI card runs its
     own build check locally (`packages/swarm/ui/build.sh --check` for Step 2/3;
-    `ui/scripts/build_frontend.sh --check` for Step 7; `tsc` check for
+    `clients/web/scripts/build_frontend.sh --check` for Step 7; `tsc` check for
     `packages/workbench/ui/`) and commits **only** its own modified `.js`
     outputs.
 2.  **No shared `Cargo.lock` edits:** Zero card in Steps 2-7 introduces new

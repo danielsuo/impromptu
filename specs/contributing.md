@@ -148,7 +148,7 @@ identity and credentials inside the dev server. There is no single guided
 directly:
 
 -   **Principal & tenancy:** Without explicit tenancy config, the UI falls back
-    to `single_user` with `human:owner` (`ui/src/api.rs`). Under
+    to `single_user` with `human:owner` (`clients/web/src/api.rs`). Under
     `[plugins.rbac]` (`RbacConfig` and `TenancyMode` in
     `packages/services/src/rbac.rs`), a dev config can set:
 
@@ -171,7 +171,7 @@ directly:
         ([`code-style.md`](code-style.md) §3); or
     -   per-device pairing via `[ui].device_auth = true` with a dedicated `0700`
         `[ui].auth_dir` holding `devices.db` and `instance_id`
-        (`ui/src/auth.rs`, `ui/src/device_auth.rs`).
+        (`clients/web/src/auth.rs`, `clients/web/src/device_auth.rs`).
         `validate_auth_dir_outside_stores` requires `[ui].auth_dir` to sit
         strictly outside every mounted `store.db` parent directory tree so
         `Store` sibling/file operations cannot reach auth state.
@@ -192,7 +192,7 @@ change:
     `skills/hacking-impromptu/SKILL.md`), plus `imp pkg check --live` for
     external `plugin.toml` bundles.
 -   Run checks scaled to the edit (full stage definitions live in
-    [`code-style.md`](code-style.md) §5.4): `./ui/scripts/build_frontend.sh` or
+    [`code-style.md`](code-style.md) §5.4): `./clients/web/scripts/build_frontend.sh` or
     `impromptu-flywheel ui-fast` (isolated `127.0.0.1:0` UI build, checks, and
     CDP
     capture for pure-UI diffs; `packages/flywheel/README.md`),

@@ -14,7 +14,7 @@ target standing role is idle.
 
 --------------------------------------------------------------------------------
 
-## 1. Store & HTTP Contract (`packages/swarm`, `ui/src`)
+## 1. Store & HTTP Contract (`packages/swarm`, `clients/web/src`)
 
 -   **Atomic creation:** `POST /api/reply` accepts human-only, schema-hidden
     `side_question: true`, optional deterministic `branch_id`, and validated

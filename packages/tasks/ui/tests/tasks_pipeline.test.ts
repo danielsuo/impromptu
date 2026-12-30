@@ -12,15 +12,15 @@ const REPO_ROOT = resolve(TASKS_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -677,7 +677,7 @@ describe('tasks pipeline routing, omnibox, and pure projection', () => {
     assert.match(src, /@imp\/components\/section/);
     assert.equal(src.includes('PipelineItemsSubTab'), false, 'legacy 4-bucket tab type removed');
     assert.equal(src.includes('classifyItemBucket'), false, 'legacy 4-bucket classifier removed');
-    const plotCss = readFileSync(resolve(REPO_ROOT, 'ui/components/plot.css'), 'utf8');
+    const plotCss = readFileSync(resolve(REPO_ROOT, 'clients/web/components/plot.css'), 'utf8');
     assert.match(plotCss, /:scope\[data-embedded\]/);
   });
 

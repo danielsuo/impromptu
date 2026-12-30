@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -49,8 +49,8 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   Object.assign(globalThis, { HTMLElement: class {} });
 }
 
-import type { NodeRecord } from '../../../../ui/core/state.ts';
-const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
+import type { NodeRecord } from '../../../../clients/web/core/state.ts';
+const { createMemoryTransport } = await import('../../../../clients/web/core/transports/memory.ts');
 const outboxMod = await import('../draft_return.ts');
 const omniboxMod = await import('../../../workbench/ui/omnibox.ts');
 const draftsMod = await import('../../../workbench/ui/drafts.ts');

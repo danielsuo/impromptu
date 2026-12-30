@@ -34,7 +34,7 @@ registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';

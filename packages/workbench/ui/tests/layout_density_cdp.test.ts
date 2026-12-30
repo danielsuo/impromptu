@@ -1,7 +1,7 @@
 /**
  * Cross-view headless Chrome CDP layout-density regression suite (task-367).
  *
- * Exercises `ui/tests/density_audit.ts` against a real ephemeral Impromptu UI
+ * Exercises `clients/web/tests/density_audit.ts` against a real ephemeral Impromptu UI
  * server across all 8 first-party views (`flywheel` incl. Project Health &
  * suite drawer/sheet, `tasks`, `chat`, `agents`, `diff`, `views`, `quota`,
  * `settings`) at 375x812, 443x862, and 1440x900, plus `@imp/components`
@@ -18,7 +18,7 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 import {
   auditFocusVisible,
   auditForcedColorsPaddingBox,
@@ -31,7 +31,7 @@ import {
   type DensityCdpEval,
   type DensityViewport,
   type RowGroupSpec,
-} from '../../../../ui/tests/density_audit.ts';
+} from '../../../../clients/web/tests/density_audit.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();

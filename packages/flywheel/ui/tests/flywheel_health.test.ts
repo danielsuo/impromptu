@@ -11,15 +11,15 @@ const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -94,7 +94,7 @@ describe('packages/flywheel/ui — M2.2 compact 1-row Project Health scorecard &
     // True ratchet breach (+100 over ceiling) -> over_limit.
     const over = fwMod.classifyHealthMetric({
       id: 'ui_domain_api_loc',
-      label: 'LOC in ui/src/api_*.rs (G10)',
+      label: 'LOC in clients/web/src/api_*.rs (G10)',
       value: 24_877,
       unit: 'loc',
       direction: 'down',

@@ -118,12 +118,12 @@ class TestShUiAssetsRootTest(unittest.TestCase):
       d.mkdir(parents=True, exist_ok=True)
 
     _write(
-        self.incompat_stale / "ui/core/host/dist/client.js", _STALE_CORE
+        self.incompat_stale / "clients/web/core/host/dist/client.js", _STALE_CORE
     )
     _write(
         self.incompat_stale / "packages/demo/ui/dist/index.js", _STALE_PLUGIN
     )
-    _write(self.staged_dir / "ui/core/host/dist/client.js", _CANDIDATE_CORE)
+    _write(self.staged_dir / "clients/web/core/host/dist/client.js", _CANDIDATE_CORE)
 
     shutil.copy2(self.test_sh_src, self.ws / "tools/verify/test.sh")
     (self.ws / "tools/verify/test.sh").chmod(0o755)
@@ -131,16 +131,16 @@ class TestShUiAssetsRootTest(unittest.TestCase):
 
     _write(self.ws / "Cargo.toml", '[workspace]\nmembers = ["ui"]\n')
     _write(
-        self.ws / "ui/Cargo.toml",
+        self.ws / "clients/web/Cargo.toml",
         '[package]\nname = "impromptu_ui"\nversion = "0.1.0"\n',
     )
-    _write(self.ws / "ui/src/lib.rs", "")
-    _write(self.ws / "ui/core/host/dist/client.js", _CANDIDATE_CORE)
+    _write(self.ws / "clients/web/src/lib.rs", "")
+    _write(self.ws / "clients/web/core/host/dist/client.js", _CANDIDATE_CORE)
     _write(self.ws / "packages/demo/ui/dist/index.js", _CANDIDATE_PLUGIN)
-    _write(self.ws / "ui/tests/invariants.test.ts", "// stub\n")
-    _write(self.ws / "ui/tests/invariants_cdp.test.ts", "// stub\n")
-    _write(self.ws / "ui/tests/s2a_state_perf.test.ts", "// stub\n")
-    _write(self.ws / "ui/tests/multitab_budget_cdp.test.ts", "// stub\n")
+    _write(self.ws / "clients/web/tests/invariants.test.ts", "// stub\n")
+    _write(self.ws / "clients/web/tests/invariants_cdp.test.ts", "// stub\n")
+    _write(self.ws / "clients/web/tests/s2a_state_perf.test.ts", "// stub\n")
+    _write(self.ws / "clients/web/tests/multitab_budget_cdp.test.ts", "// stub\n")
     _write(
         self.ws
         / "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
@@ -201,14 +201,14 @@ class TestShUiAssetsRootTest(unittest.TestCase):
         "  fi\n"
         "}\n"
         'case "${target}" in\n'
-        "  ui/tests/invariants.test.ts|ui/tests/multitab_budget_cdp.test.ts"
-        "|ui/tests/s2a_state_perf.test.ts"
+        "  clients/web/tests/invariants.test.ts|clients/web/tests/multitab_budget_cdp.test.ts"
+        "|clients/web/tests/s2a_state_perf.test.ts"
         "|packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts)\n"
-        '    check_asset "${assets_root}/ui/core/host/dist/client.js"'
+        '    check_asset "${assets_root}/clients/web/core/host/dist/client.js"'
         ' "CANDIDATE_ASSET_V2"\n'
         "    ;;\n"
         "  packages/demo/ui/tests/demo_cdp.test.ts)\n"
-        '    check_asset "${assets_root}/ui/core/host/dist/client.js"'
+        '    check_asset "${assets_root}/clients/web/core/host/dist/client.js"'
         ' "CANDIDATE_ASSET_V2"\n'
         '    check_asset "${assets_root}/packages/demo/ui/dist/index.js"'
         ' "CANDIDATE_PLUGIN_V2"\n'
@@ -325,7 +325,7 @@ class TestShUiAssetsRootTest(unittest.TestCase):
                 str(self.stub_bin / "node"),
                 "--experimental-strip-types",
                 "--no-warnings",
-                "ui/tests/multitab_budget_cdp.test.ts",
+                "clients/web/tests/multitab_budget_cdp.test.ts",
             ],
             cwd=self.ws,
             env=self._base_env(root),
@@ -339,10 +339,10 @@ class TestShUiAssetsRootTest(unittest.TestCase):
 
   def test_ui_mode_pins_node_and_strips_cargo(self) -> None:
     expected_targets = {
-        "ui/tests/invariants.test.ts",
-        "ui/tests/invariants_cdp.test.ts",
-        "ui/tests/s2a_state_perf.test.ts",
-        "ui/tests/multitab_budget_cdp.test.ts",
+        "clients/web/tests/invariants.test.ts",
+        "clients/web/tests/invariants_cdp.test.ts",
+        "clients/web/tests/s2a_state_perf.test.ts",
+        "clients/web/tests/multitab_budget_cdp.test.ts",
         "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
         "packages/demo/ui/tests/demo_cdp.test.ts",
     }
@@ -358,7 +358,7 @@ class TestShUiAssetsRootTest(unittest.TestCase):
                 "--changed-file",
                 "packages/demo/ui/index.ts",
                 "--changed-file",
-                "ui/tests/invariants_cdp.test.ts",
+                "clients/web/tests/invariants_cdp.test.ts",
             ],
             ambient,
         )
@@ -381,10 +381,10 @@ class TestShUiAssetsRootTest(unittest.TestCase):
     self._assert_node_pinned(
         rows,
         {
-            "ui/tests/invariants.test.ts",
-            "ui/tests/invariants_cdp.test.ts",
-            "ui/tests/s2a_state_perf.test.ts",
-            "ui/tests/multitab_budget_cdp.test.ts",
+            "clients/web/tests/invariants.test.ts",
+            "clients/web/tests/invariants_cdp.test.ts",
+            "clients/web/tests/s2a_state_perf.test.ts",
+            "clients/web/tests/multitab_budget_cdp.test.ts",
             "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
             "packages/demo/ui/tests/demo_cdp.test.ts",
         },
@@ -393,15 +393,15 @@ class TestShUiAssetsRootTest(unittest.TestCase):
 
   def test_fast_mode_pins_node_and_strips_cargo(self) -> None:
     res, rows = self._run_test_sh(
-        ["--fast", "--changed-file", "ui/src/lib.rs"], self.incompat_stale
+        ["--fast", "--changed-file", "clients/web/src/lib.rs"], self.incompat_stale
     )
     self._assert_ok(res)
     self._assert_node_pinned(
         rows,
         {
-            "ui/tests/invariants.test.ts",
-            "ui/tests/s2a_state_perf.test.ts",
-            "ui/tests/multitab_budget_cdp.test.ts",
+            "clients/web/tests/invariants.test.ts",
+            "clients/web/tests/s2a_state_perf.test.ts",
+            "clients/web/tests/multitab_budget_cdp.test.ts",
             "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
         },
     )
@@ -409,14 +409,14 @@ class TestShUiAssetsRootTest(unittest.TestCase):
 
   def test_stage2_pins_invariants_and_audit_and_strips_cargo(self) -> None:
     res, rows = self._run_test_sh(
-        ["--changed-file", "ui/src/lib.rs"], self.incompat_stale
+        ["--changed-file", "clients/web/src/lib.rs"], self.incompat_stale
     )
     self._assert_ok(res)
     self._assert_node_pinned(
         rows,
         {
-            "ui/tests/invariants.test.ts",
-            "ui/tests/s2a_state_perf.test.ts",
+            "clients/web/tests/invariants.test.ts",
+            "clients/web/tests/s2a_state_perf.test.ts",
         },
     )
     self._assert_cargo_unset(rows)

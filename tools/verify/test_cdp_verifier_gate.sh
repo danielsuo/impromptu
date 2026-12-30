@@ -16,7 +16,7 @@ make_fixture() {
   local dest="$1"
   mkdir -p "${dest}"
   cp -a "${ROOT}/Cargo.toml" "${dest}/"
-  for d in core imp plugins ui skills tools; do
+  for d in core imp packages clients skills tools; do
     if [[ -d "${ROOT}/${d}" ]]; then
       cp -a "${ROOT}/${d}" "${dest}/"
     fi
@@ -30,9 +30,9 @@ echo "[1/5] Positive baseline: tools/verify/doctor.sh --strict"
 FIX="${TMP_ROOT}/ws"
 make_fixture "${FIX}"
 
-# 2. Negative: unguarded raw google-chrome exists() in ui/tests/*_test.rs must fail closed.
+# 2. Negative: unguarded raw google-chrome exists() in clients/web/tests/*_test.rs must fail closed.
 echo "[2/5] Negative: unguarded raw Chrome exists() check fails doctor.sh --strict"
-cat > "${FIX}/ui/tests/fake_skip_test.rs" <<'EOF'
+cat > "${FIX}/clients/web/tests/fake_skip_test.rs" <<'EOF'
 #[test]
 fn fake_cdp() {
     if !std::path::Path::new("/usr/bin/google-chrome").exists() { return; }
@@ -42,11 +42,11 @@ if "${DOCTOR_SH}" --root "${FIX}" --strict >/dev/null 2>&1; then
   echo "  ✗ doctor.sh --strict failed to catch raw Chrome skip guard" >&2
   exit 1
 fi
-rm -f "${FIX}/ui/tests/fake_skip_test.rs"
+rm -f "${FIX}/clients/web/tests/fake_skip_test.rs"
 
 # 3. Negative: silent sys.exit(0) on missing websockets must fail closed.
 echo "[3/5] Negative: silent sys.exit(0) on missing websockets fails doctor.sh --strict"
-cat > "${FIX}/ui/tests/fake_ws_skip_test.rs" <<'EOF'
+cat > "${FIX}/clients/web/tests/fake_ws_skip_test.rs" <<'EOF'
 const PY: &str = r#"
 try:
     import websockets
@@ -58,17 +58,17 @@ if "${DOCTOR_SH}" --root "${FIX}" --strict >/dev/null 2>&1; then
   echo "  ✗ doctor.sh --strict failed to catch silent sys.exit(0) websockets skip" >&2
   exit 1
 fi
-rm -f "${FIX}/ui/tests/fake_ws_skip_test.rs"
+rm -f "${FIX}/clients/web/tests/fake_ws_skip_test.rs"
 
-# 4. Negative: new ui/core/<slice>/ without mapped CDP test fails closed.
-echo "[4/5] Negative: unmapped ui/core/<slice>/ fails doctor.sh --strict"
-mkdir -p "${FIX}/ui/core/untested_slice"
-touch "${FIX}/ui/core/untested_slice/index.ts"
+# 4. Negative: new clients/web/core/<slice>/ without mapped CDP test fails closed.
+echo "[4/5] Negative: unmapped clients/web/core/<slice>/ fails doctor.sh --strict"
+mkdir -p "${FIX}/clients/web/core/untested_slice"
+touch "${FIX}/clients/web/core/untested_slice/index.ts"
 if "${DOCTOR_SH}" --root "${FIX}" --strict >/dev/null 2>&1; then
-  echo "  ✗ doctor.sh --strict failed to catch unmapped ui/core/untested_slice/" >&2
+  echo "  ✗ doctor.sh --strict failed to catch unmapped clients/web/core/untested_slice/" >&2
   exit 1
 fi
-rm -rf "${FIX}/ui/core/untested_slice"
+rm -rf "${FIX}/clients/web/core/untested_slice"
 
 # 5. Negative: IMP_REQUIRE_CDP=1 with missing Chrome fails closed on ui_cdp_core_test.
 echo "[5/5] Negative: IMP_REQUIRE_CDP=1 + missing Chrome fails closed in cargo test"

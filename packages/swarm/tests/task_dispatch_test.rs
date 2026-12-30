@@ -165,7 +165,7 @@ fn build_supervisor(
 fn pure_planner_enforces_disjoint_locks_wip_cap_and_deps() {
     let store = open_memory_store_with_swarm();
     put_task(&store, "t-ui-1", "todo", 1, &["scope:ui"], json!({}));
-    put_task(&store, "t-ui-2", "todo", 1, &[], json!({ "file_scopes": ["ui/src/**"] }));
+    put_task(&store, "t-ui-2", "todo", 1, &[], json!({ "file_scopes": ["clients/web/src/**"] }));
     put_task(&store, "t-demo", "todo", 2, &["scope:impromptu_demo_tools"], json!({}));
     put_task(&store, "t-host", "todo", 3, &["scope:host"], json!({}));
     put_task(&store, "t-dep", "todo", 0, &["scope:core"], json!({}));
@@ -202,7 +202,7 @@ fn pure_planner_enforces_disjoint_locks_wip_cap_and_deps() {
     );
 
     let dispatched_ids: Vec<&str> = plan.dispatches.iter().map(|d| d.task_id.as_str()).collect();
-    // t-dep blocked by t-host, t-ui-1 dispatched (ui/**), t-ui-2 overlaps t-ui-1, t-demo dispatched
+    // t-dep blocked by t-host, t-ui-1 dispatched (clients/web/**), t-ui-2 overlaps t-ui-1, t-demo dispatched
     // (impromptu_demo_tools/**), t-host deferred by WIP cap (=2).
     assert_eq!(dispatched_ids, vec!["t-ui-1", "t-demo"]);
     assert_eq!(plan.deferred_blocked, vec!["t-dep"]);
@@ -214,7 +214,7 @@ fn pure_planner_enforces_disjoint_locks_wip_cap_and_deps() {
         leases: vec![LockLease {
             lock_id: "lock-ext".into(),
             holder: "agent:other".into(),
-            paths: vec!["ui/**".into()],
+            paths: vec!["clients/web/**".into()],
             mode: LockMode::Exclusive,
             task_id: Some("ext".into()),
             claimed_at_ms: 9_000,
@@ -243,7 +243,7 @@ async fn dispatcher_serializes_locks_caps_wip_and_spawns_isolated_dev_sandbox() 
     let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, true);
 
     put_task(&store, "t1", "todo", 1, &["scope:ui"], json!({}));
-    put_task(&store, "t2", "todo", 1, &[], json!({ "file_scopes": ["ui/widgets/**"] }));
+    put_task(&store, "t2", "todo", 1, &[], json!({ "file_scopes": ["clients/web/widgets/**"] }));
     put_task(&store, "t3", "todo", 2, &["scope:impromptu_demo_tools"], json!({}));
     put_task(&store, "t4", "todo", 3, &["scope:host"], json!({}));
 
@@ -299,7 +299,7 @@ async fn canary_promotion_gates_done_releases_lock_and_unblocks_overlapping_task
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
     put_task(&store, "t-ui-a", "todo", 1, &["scope:ui"], json!({ "required_approvals": 1 }));
-    put_task(&store, "t-ui-b", "todo", 2, &[], json!({ "file_scopes": ["ui/src/**"] }));
+    put_task(&store, "t-ui-b", "todo", 2, &[], json!({ "file_scopes": ["clients/web/src/**"] }));
 
     let cfg = TaskDispatchConfig {
         enabled: true,
@@ -310,7 +310,7 @@ async fn canary_promotion_gates_done_releases_lock_and_unblocks_overlapping_task
     };
     let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
 
-    // 1. Dispatches t-ui-a and holds lock on ui/**, deferring t-ui-b.
+    // 1. Dispatches t-ui-a and holds lock on clients/web/**, deferring t-ui-b.
     let r1 = dispatcher.run_once().await.unwrap();
     assert_eq!(
         r1.dispatched.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(),
@@ -354,7 +354,7 @@ async fn canary_promotion_gates_done_releases_lock_and_unblocks_overlapping_task
     let approved = store.node_get("t-ui-a").unwrap().unwrap();
     assert!(approved.tags.contains(&"status:approved".to_string()));
 
-    // 3. Dispatcher runs canary + LKG promotion, moves t-ui-a -> status:done, releases ui/**
+    // 3. Dispatcher runs canary + LKG promotion, moves t-ui-a -> status:done, releases clients/web/**
     //    lock, AND immediately dispatches t-ui-b in the same sweep!
     let r2 = dispatcher.run_once().await.unwrap();
     assert_eq!(r2.promoted, vec!["t-ui-a"]);
@@ -3010,7 +3010,7 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
     put_task(&store, "t-vp-1", "todo", 0, &["scope:viewport"], json!({}));
     put_task(&store, "t-vp-2", "todo", 1, &["scope:viewport"], json!({}));
     put_task(&store, "t-ui-1", "todo", 2, &["scope:ui"], json!({}));
-    put_task(&store, "t-ui-2", "todo", 2, &[], json!({ "file_scopes": ["ui/src/**"] }));
+    put_task(&store, "t-ui-2", "todo", 2, &[], json!({ "file_scopes": ["clients/web/src/**"] }));
     put_task(&store, "t-vp-3", "todo", 3, &["scope:viewport"], json!({}));
 
     let cfg = TaskDispatchConfig {
@@ -3109,7 +3109,7 @@ async fn shared_tree_without_dev_workspace_strictly_serializes_overlapping_scope
     put_task(&store, "t-rev", "in_review", 0, &["scope:viewport"], json!({}));
     put_task(&store, "t-vp-1", "todo", 0, &["scope:viewport"], json!({}));
     put_task(&store, "t-ui-1", "todo", 1, &["scope:ui"], json!({}));
-    put_task(&store, "t-ui-2", "todo", 2, &[], json!({ "file_scopes": ["ui/src/**"] }));
+    put_task(&store, "t-ui-2", "todo", 2, &[], json!({ "file_scopes": ["clients/web/src/**"] }));
 
     let cfg = TaskDispatchConfig {
         enabled: true,
@@ -3126,7 +3126,7 @@ async fn shared_tree_without_dev_workspace_strictly_serializes_overlapping_scope
         leases: vec![LockLease {
             lock_id: "lock-ext-shared".into(),
             holder: "agent:other".into(),
-            paths: vec!["ui/**".into()],
+            paths: vec!["clients/web/**".into()],
             mode: LockMode::Shared,
             task_id: None,
             claimed_at_ms: 1_000,
@@ -3177,7 +3177,7 @@ fn isolated_planner_hard_blocks_exclusive_and_missing_or_invalid_mode_locks() {
 
     let caller = Caller::new("other");
     let lock_specs = [
-        ("ext-lock-omitted", json!({ "paths": ["ui/**"], "expires_at_ms": 90_000 })),
+        ("ext-lock-omitted", json!({ "paths": ["clients/web/**"], "expires_at_ms": 90_000 })),
         (
             "ext-lock-bogus",
             json!({ "paths": ["packages/shell/**"], "mode": "bogus", "expires_at_ms": 90_000 }),
@@ -5301,7 +5301,7 @@ fn extract_task_file_scopes_uses_only_explicit_fields_and_typed_scope_tags() {
     let wb = store.node_get("t-wb").unwrap().unwrap();
     assert_eq!(
         sorted(extract_task_file_scopes(&wb)),
-        vec!["packages/swarm/**", "packages/workbench/**", "ui/**"]
+        vec!["clients/web/**", "packages/swarm/**", "packages/workbench/**"]
     );
 
     put_task(
@@ -9156,13 +9156,13 @@ async fn typed_tags_only_scope_locking_and_worker_actor_forwarding_ignore_freefo
         "todo",
         1,
         &["swarm", "ui", "verifiers", "cos", "personal", "docs", "skills"],
-        json!({ "file_scopes": ["ui/src/brief_rpc.rs"] }),
+        json!({ "file_scopes": ["clients/web/src/brief_rpc.rs"] }),
     );
     let explicit = store.node_get("t-explicit").unwrap().unwrap();
-    assert_eq!(extract_task_file_scopes(&explicit), vec!["ui/src/brief_rpc.rs"]);
+    assert_eq!(extract_task_file_scopes(&explicit), vec!["clients/web/src/brief_rpc.rs"]);
     assert_eq!(
         extract_task_file_scopes_in_repo(&explicit, Some(repo.path())),
-        vec!["ui/src/brief_rpc.rs"]
+        vec!["clients/web/src/brief_rpc.rs"]
     );
 
     // Direct `Node` carrying glob `scope:packages/swarm/**` locks strictly `["packages/swarm/**"]`.

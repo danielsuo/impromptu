@@ -14,15 +14,15 @@ const REPO_ROOT = resolve(HERE, '../../../..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -402,15 +402,15 @@ describe('feedback overlay preservation (task-187)', () => {
     // Every in-scope dismiss handler honors [data-imp-preserve-overlays].
     for (const rel of [
       'packages/workbench/ui/omnibox.ts',
-      'ui/components/popover.ts',
-      'ui/components/tooltip.ts',
-      'ui/components/split.ts',
-      'ui/components/table.ts',
-      'ui/components/menu.ts',
-      'ui/components/select.ts',
-      'ui/components/toolbar.ts',
-      'ui/components/composer.ts',
-      'ui/components/omnibox.ts',
+      'clients/web/components/popover.ts',
+      'clients/web/components/tooltip.ts',
+      'clients/web/components/split.ts',
+      'clients/web/components/table.ts',
+      'clients/web/components/menu.ts',
+      'clients/web/components/select.ts',
+      'clients/web/components/toolbar.ts',
+      'clients/web/components/composer.ts',
+      'clients/web/components/omnibox.ts',
     ]) {
       const src = readFileSync(resolve(REPO_ROOT, rel), 'utf8');
       assert.match(src, /data-imp-preserve-overlays/, `${rel} must honor [data-imp-preserve-overlays]`);

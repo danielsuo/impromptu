@@ -186,7 +186,7 @@ fn frontmatter_and_budget_checks_cover_all_roots_and_malformed_cases() {
     let env = TestEnv::new();
     let repo = env.mkdir("repo");
     write(&repo.join("skills/alpha/SKILL.md"), &skill_doc("alpha", "Alpha skill.", "ok"));
-    write(&repo.join("ui/skills/beta/SKILL.md"), &skill_doc("beta", "Beta skill.", "ok"));
+    write(&repo.join("clients/web/skills/beta/SKILL.md"), &skill_doc("beta", "Beta skill.", "ok"));
     write(&repo.join("packages/p1/skills/gamma/SKILL.md"), &skill_doc("gamma", "Gamma.", "ok"));
     write(&repo.join("packages/tasks/skills/tasks/SKILL.md"), &skill_doc("tasks", "Tasks.", "ok"));
     write(&repo.join("agents/helper/AGENT.md"), &skill_doc("helper", "Helper agent.", "ok"));
@@ -203,10 +203,10 @@ fn frontmatter_and_budget_checks_cover_all_roots_and_malformed_cases() {
         rels,
         vec![
             "agents",
+            "clients/web/skills",
             "packages/p1/skills",
             "packages/tasks/skills",
             "skills",
-            "ui/skills",
             "vendor/agents",
             "vendor/plugins/vp/skills",
             "vendor/skills",
@@ -268,7 +268,7 @@ async fn run_skill_ablation_stages_overlays_across_roots_and_gates_regressions()
     let env = TestEnv::new();
     let repo = env.mkdir("repo");
     write(&repo.join("skills/alpha/SKILL.md"), &skill_doc("alpha", "Alpha.", "MODE=base"));
-    write(&repo.join("ui/skills/ui-a/SKILL.md"), &skill_doc("ui-a", "UI A.", "keep"));
+    write(&repo.join("clients/web/skills/ui-a/SKILL.md"), &skill_doc("ui-a", "UI A.", "keep"));
     write(&repo.join("packages/p/skills/ps/SKILL.md"), &skill_doc("ps", "PS.", "keep"));
     write(&repo.join("agents/cos/AGENT.md"), &skill_doc("cos", "Cos.", "AGENT=base"));
     write(&repo.join("downstream/skills/ds/SKILL.md"), &skill_doc("ds", "DS.", "DS=base"));
@@ -306,7 +306,7 @@ async fn run_skill_ablation_stages_overlays_across_roots_and_gates_regressions()
     let cand_st = stage_instruction_overlay(
         &repo,
         Some(&overlay),
-        &[PathBuf::from("ui/skills/ui-a")],
+        &[PathBuf::from("clients/web/skills/ui-a")],
         &[],
         true,
         &InstructionBudgets::default(),
@@ -315,7 +315,7 @@ async fn run_skill_ablation_stages_overlays_across_roots_and_gates_regressions()
     .unwrap();
     let diff = diff_instruction_budgets(&base_st.budget, &cand_st.budget);
     assert_eq!(diff.modified, vec!["downstream/skills/ds/SKILL.md", "skills/alpha/SKILL.md"]);
-    assert_eq!(diff.removed, vec!["ui/skills/ui-a/SKILL.md"]);
+    assert_eq!(diff.removed, vec!["clients/web/skills/ui-a/SKILL.md"]);
     assert_eq!(diff.unchanged_count, 3);
 
     // Three tasks: trigger task (excluded), held-out t-fix (improved), held-out t-keep (regressed).

@@ -482,7 +482,7 @@ pub struct FlywheelPrewarmArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct FlywheelCaptureArgs {
-    /// Repository root containing `ui/scripts/cdp_capture.ts` (defaults to cwd).
+    /// Repository root containing `clients/web/scripts/cdp_capture.ts` (defaults to cwd).
     #[arg(long)]
     pub root: Option<PathBuf>,
     /// Base URL of a running UI server (mutually exclusive with `--ephemeral`).

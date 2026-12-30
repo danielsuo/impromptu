@@ -3999,7 +3999,7 @@ fn task_blocker_precedence_summarization_and_explicit_counts() {
     );
 
     // Submit merge conflict compacts file paths to basenames.
-    let submit_err = "submit failed: submit exited with Some(1): Error: \"auto-rebase aborted: 3-way merge conflict in non-generated file(s): packages/swarm/ui/a.ts, packages/swarm/ui/b.ts, ui/core/c.ts; run `git rebase`\"";
+    let submit_err = "submit failed: submit exited with Some(1): Error: \"auto-rebase aborted: 3-way merge conflict in non-generated file(s): packages/swarm/ui/a.ts, packages/swarm/ui/b.ts, clients/web/core/c.ts; run `git rebase`\"";
     assert_eq!(
         summarize_error_line(submit_err, 140),
         "merge conflict in a.ts, b.ts (+1 more)"
@@ -4169,10 +4169,10 @@ fn stalled_attention_projects_structured_diagnosis_and_strips_raw_list_errors() 
     };
     use std::collections::BTreeMap;
 
-    let abort_err = "worker 'worker-9' exited without completing review handoff: [step aborted: cross-tool repeated failure targeting 'ui/tests/m2b_core.test.ts' (3 failures)]";
+    let abort_err = "worker 'worker-9' exited without completing review handoff: [step aborted: cross-tool repeated failure targeting 'clients/web/tests/m2b_core.test.ts' (3 failures)]";
     assert_eq!(
         summarize_error_line(abort_err, 180),
-        "step aborted: cross-tool repeated failure targeting 'ui/tests/m2b_core.test.ts' (3 failures)"
+        "step aborted: cross-tool repeated failure targeting 'clients/web/tests/m2b_core.test.ts' (3 failures)"
     );
 
     let now = 1_800_000_000_000_i64;
@@ -4296,7 +4296,7 @@ fn stalled_attention_projects_structured_diagnosis_and_strips_raw_list_errors() 
                     "title": "Peeled patch",
                     "status": "in_progress",
                     "peel_count": 3,
-                    "conflict_files": ["ui/src/api.rs", "ui/src/lib.rs"],
+                    "conflict_files": ["clients/web/src/api.rs", "clients/web/src/lib.rs"],
                     "last_dispatch_error": step_cap_err,
                     "updated_at_ms": now - 60_000,
                 }),
@@ -4320,7 +4320,7 @@ fn stalled_attention_projects_structured_diagnosis_and_strips_raw_list_errors() 
     assert_eq!(peeled_json["stall_kind"], "conflict_peeled");
     assert_eq!(peeled_json["stall"]["count"], 3);
     assert_eq!(peeled_json["stall"]["limit"], 2);
-    assert_eq!(peeled_json["stall"]["conflict_files"], json!(["ui/src/api.rs", "ui/src/lib.rs"]));
+    assert_eq!(peeled_json["stall"]["conflict_files"], json!(["clients/web/src/api.rs", "clients/web/src/lib.rs"]));
     assert!(peeled_json["stall"].get("cause").is_none(), "ignores stale dispatch error on peel");
     assert!(peeled_json["ask"].as_str().unwrap().contains("Pulled from merge train 3 times"));
 

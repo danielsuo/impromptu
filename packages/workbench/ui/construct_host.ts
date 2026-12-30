@@ -387,7 +387,7 @@ function isValidConstructSessionId(v: unknown): v is string {
   return t.length > 0 && SESSION_ID_RE.test(t) && !isProtoKey(t);
 }
 
-/** Matches `ui/core/mount.ts` `isMethod` and `ui/src/view_compiler.rs` `is_valid_call_method`. */
+/** Matches `clients/web/core/mount.ts` `isMethod` and `clients/web/src/view_compiler.rs` `is_valid_call_method`. */
 function isValidCallMethod(v: unknown): v is string {
   return (
     typeof v === 'string'

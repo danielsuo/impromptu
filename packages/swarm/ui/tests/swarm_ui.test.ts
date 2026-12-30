@@ -23,7 +23,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const SWARM_ROOT = resolve(SWARM_UI_ROOT, '..');
 const REPO_ROOT = resolve(SWARM_ROOT, '../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -57,7 +57,7 @@ registerHooks({
   },
 });
 
-import type { EdgeRecord, NodeRecord, OutboxEntry } from '../../../../ui/core/state.ts';
+import type { EdgeRecord, NodeRecord, OutboxEntry } from '../../../../clients/web/core/state.ts';
 
 // Prove `tokens.ts`, `mood.ts`, and `graph.ts` evaluate in bare Node with ZERO DOM globals installed.
 assert.equal(typeof globalThis.HTMLElement, 'undefined');
@@ -90,10 +90,10 @@ const [
   swarmAgentSync,
   swarmAgentLifecycle,
 ] = await Promise.all([
-  import('../../../../ui/core/dispatch.ts'),
-  import('../../../../ui/core/state.ts'),
-  import('../../../../ui/core/transports/memory.ts'),
-  import('../../../../ui/core/widgets.ts'),
+  import('../../../../clients/web/core/dispatch.ts'),
+  import('../../../../clients/web/core/state.ts'),
+  import('../../../../clients/web/core/transports/memory.ts'),
+  import('../../../../clients/web/core/widgets.ts'),
   import('../message_body.ts'),
   import('../emoji_catalog.ts'),
   import('../index.ts'),
@@ -423,7 +423,7 @@ describe('W4 packages/swarm/ui structural, manifest, budget & hygiene gates', ()
     assert.deepEqual(declaredAssets, distFiles, 'plugin.toml [ui].assets must match packages/swarm/ui/dist/* 1:1');
   });
 
-  it('registers all 7 exact swarm widgets cleanly into ui/core/widgets.ts WidgetRegistry', () => {
+  it('registers all 7 exact swarm widgets cleanly into clients/web/core/widgets.ts WidgetRegistry', () => {
     const reg = createWidgetRegistry({ dispatcher: createDispatcher() });
     registerSwarmWidgets(reg);
     const expected = ['swarm.feed', 'swarm.thread', 'swarm.agents_pet', 'swarm.agents', 'swarm.agent_detail', 'swarm.brief', 'swarm.brief_detail'];
@@ -503,10 +503,10 @@ describe('W4 packages/swarm/ui structural, manifest, budget & hygiene gates', ()
   it('M0.5: CSS row containment + zero infinite ambient animations + delegated roster actions', async () => {
     const repoRoot = join(SWARM_UI_ROOT, '../../..');
     for (const rel of [
-      'ui/components/feed.css',
-      'ui/components/message.css',
-      'ui/components/list.css',
-      'ui/components/table.css',
+      'clients/web/components/feed.css',
+      'clients/web/components/message.css',
+      'clients/web/components/list.css',
+      'clients/web/components/table.css',
       'packages/swarm/ui/feed.css',
       'packages/swarm/ui/agents.css',
     ]) {
@@ -1009,7 +1009,7 @@ describe('W4 @mention completion, code-fence safety, aux:// resolution & <imp-fr
     assert.deepEqual(matchMentionTrigger('```\n@ignored\n```\nPing @lead'), { query: 'lead', start: 22, end: 27 });
 
     // Real OmniboxProvider contract (`triggers: ['@']`, `query({ trigger, query, signal })`) + AbortSignal cancellation
-    const { signal: makeSig } = await import('../../../../ui/core/reactive.ts');
+    const { signal: makeSig } = await import('../../../../clients/web/core/reactive.ts');
     const actorItems = [
       agentNode('agent:worker1', { role: 'worker', status: 'working', heartbeat_ms: now - 500 }, now - 500),
       agentNode('agent:worker2', { role: 'worker', status: 'offline' }, now - 900_000),
@@ -1842,7 +1842,7 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
     assert.equal(mood7700.agents.length, 3);
   });
   it('indexes curated Store channel/message/task/agent nodes with real exclusions, per-kind caps, reactive updates & strict opt-in (task-6240)', async () => {
-    const { signal: makeSig } = await import('../../../../ui/core/reactive.ts');
+    const { signal: makeSig } = await import('../../../../clients/web/core/reactive.ts');
     const nodes: NodeRecord[] = [
       agentNode('agent:worker7', { role: 'worker', status: 'working', heartbeat_ms: 1000 }, 1000),
       {
@@ -2346,7 +2346,7 @@ describe('Agent Detail projection & principal normalization (task-6315)', () => 
   });
 });
 
-const avatarMod = await import('../../../../ui/components/avatar.ts');
+const avatarMod = await import('../../../../clients/web/components/avatar.ts');
 const graph6320Mod = await import('../graph.ts');
 
 describe('Viewer username / LDAP principal rendering, initials & commits (task-6320)', () => {
@@ -3729,7 +3729,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     // Omnibox store provider hides plugin-channel `Threads` when hidden/disabled, and when visible
     // routes threads/tasks with `channel: 'imp::flywheel'` (preferring detached `flywheel_thread_id`).
     {
-      const { signal: makeSig } = await import('../../../../ui/core/reactive.ts');
+      const { signal: makeSig } = await import('../../../../clients/web/core/reactive.ts');
       const baseNodes = [
         { id: 'm-human', tags: ['message', 'channel:main'], body: { body: 'Human ask', channel: 'main' }, version: 1, updated_at: 10 },
         { id: 'fw-root-1', tags: ['message', 'channel:imp::flywheel'], body: { body: '[task] task-det', channel: 'imp::flywheel', thread_id: 'fw-root-1' }, version: 1, updated_at: 20 },
@@ -5841,8 +5841,8 @@ describe('Generic ephemeral role-pool rows, detail & HTTP client (task-6370)', (
 
   it('clears rolePools and discards stale in-flight fetches on store switch, store reset, and mutation', async () => {
     const [{ batch, signal }, { createPluginSyncSignal }, { createAgentsSyncController }] = await Promise.all([
-      import('../../../../ui/core/reactive.ts'),
-      import('../../../../ui/core/mount.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
+      import('../../../../clients/web/core/mount.ts'),
       import('../agent_sync.ts'),
     ]);
     type SyncOpts = Parameters<typeof createAgentsSyncController>[0];
@@ -7480,9 +7480,9 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
   });
 
   it('persists per-thread watermarks across simulated reload, supports markAllRead undo/redo, evicts cleanly, and resets on store/seq-space mismatch', async () => {
-    const { signal } = await import('../../../../ui/core/reactive.ts');
+    const { signal } = await import('../../../../clients/web/core/reactive.ts');
     const ac1 = new AbortController();
-    const persisted = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
+    const persisted = signal<import('../../../../clients/web/core/state.ts').JsonValue>(null);
     const s1 = msgStatus.createThreadReadStore();
     s1.bind(persisted, ac1.signal);
     const baseMsgs = new Map([
@@ -7498,7 +7498,7 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
 
     // Reload with async-hydrated persisted signal: m1 stays read, m2 stays unread.
     const ac2 = new AbortController();
-    const persisted2 = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
+    const persisted2 = signal<import('../../../../clients/web/core/state.ts').JsonValue>(null);
     const s2 = msgStatus.createThreadReadStore();
     s2.bind(persisted2, ac2.signal);
     persisted2.value = serialized;
@@ -7570,7 +7570,7 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
   });
 
   it('formats and patches reply-bar unread vs. total in place (preserveDom), suppresses pinned-open thread, and survives channel switches', async () => {
-    const { signal } = await import('../../../../ui/core/reactive.ts');
+    const { signal } = await import('../../../../clients/web/core/reactive.ts');
     class FakeEl {
       readonly tagName: string;
       readonly ownerDocument: FakeDoc;
@@ -7681,7 +7681,7 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
     const feedEl = doc.createElement('div');
     const ac = new AbortController();
     const bus = {};
-    const persisted = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
+    const persisted = signal<import('../../../../clients/web/core/state.ts').JsonValue>(null);
     const mkGraph = (extra: NodeRecord[]) => projectStoreGraph([
       msgNode('m1', 1, 'human:jdoe', 'Parent', now),
       msgNode('r1', 2, 'agent:lead', 'Old reply', now + 1_000, { reply_to: 'm1' }),
@@ -8512,8 +8512,8 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
       import('../dist/channel_crud.js'),
       import('../dist/history.js'),
       import('../dist/message_status.js'),
-      import('../../../../ui/components/icon.ts'),
-      import('../../../../ui/core/reactive.ts'),
+      import('../../../../clients/web/components/icon.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
     ]);
     assert.equal(iconMod.hasIcon('bell-off'), true, 'bell-off icon glyph registered');
 
@@ -11415,7 +11415,7 @@ describe('Explicit channel mark-as-read persistence, skew & scope isolation (tas
     assert.deepEqual(parsed?.c, { main: { s: 20 } });
     const ac5 = new AbortController();
     const s5 = distStatus.createThreadReadStore();
-    const p5 = signal<import('../../../../ui/core/state.ts').JsonValue>({ v: 1, sid: 'default', b: 10, t: {}, c: { main: { s: 20 } } });
+    const p5 = signal<import('../../../../clients/web/core/state.ts').JsonValue>({ v: 1, sid: 'default', b: 10, t: {}, c: { main: { s: 20 } } });
     s5.bind(p5, ac5.signal);
     p5.value = { v: 1, sid: 'default', b: 10, t: {}, c: { main: { s: 15 }, 'imp::flywheel': { s: 30 } } };
     assert.deepEqual(s5.channelFloor('main'), { s: 20 });
@@ -11427,8 +11427,8 @@ describe('Explicit channel mark-as-read persistence, skew & scope isolation (tas
 describe('task-154: decoupled channel-root read state & scroll-past-New-bar gating', () => {
   type Listener = (ev: unknown) => void;
   type Row = import('../graph.ts').StreamRow;
-  type SignalFn = typeof import('../../../../ui/core/reactive.ts').signal;
-  type JsonVal = import('../../../../ui/core/state.ts').JsonValue;
+  type SignalFn = typeof import('../../../../clients/web/core/reactive.ts').signal;
+  type JsonVal = import('../../../../clients/web/core/state.ts').JsonValue;
 
   class FakeTarget {
     private readonly map = new Map<string, Set<Listener>>();
@@ -11601,7 +11601,7 @@ describe('task-154: decoupled channel-root read state & scroll-past-New-bar gati
   it('locates New divider (including row 0) and resolves partial vs. bottom scroll-past-New-bar reads', async () => {
     const [feedRead, { FEED_UNREAD_START_KEY }] = await Promise.all([
       import('../feed_read.ts'),
-      import('../../../../ui/components/feed.ts'),
+      import('../../../../clients/web/components/feed.ts'),
     ]);
     assert.equal(FEED_UNREAD_START_KEY, 'imp:unread-start');
     const now = 1_797_000_000_000;
@@ -11673,7 +11673,7 @@ describe('task-154: decoupled channel-root read state & scroll-past-New-bar gati
       import('../feed_read.ts'),
       import('../history.ts'),
       import('../channels.ts'),
-      import('../../../../ui/core/reactive.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
     ]);
     const now = 1_797_000_000_000;
     const reg = chMod.projectPluginChannels([{
@@ -11901,7 +11901,7 @@ describe('task-154: decoupled channel-root read state & scroll-past-New-bar gati
     const [feedRead, chMod, { signal }] = await Promise.all([
       import('../feed_read.ts'),
       import('../channels.ts'),
-      import('../../../../ui/core/reactive.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
     ]);
     const now = 1_797_000_000_000;
     const vis = chMod.buildVisibleChannels([], []);
@@ -11987,7 +11987,7 @@ describe('task-154: decoupled channel-root read state & scroll-past-New-bar gati
       import('../channels.ts'),
       import('../message_status.ts'),
       import('../agent_sync.ts'),
-      import('../../../../ui/core/reactive.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
     ]);
     const base = 1_797_900_000_000;
     const mkEpoch = (id: string, ts: number, author: string, text: string, extra: Record<string, unknown> = {}, updatedAt = ts): NodeRecord => ({
@@ -14938,7 +14938,7 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
   });
 
   it('locks PutEdge.kind to closed CanonicalWriteEdgeKind and retries non-main channel legacy/fresh replies under guarded manifests (task-6622)', async () => {
-    const idbMod = await import('../../../../ui/core/idb.ts');
+    const idbMod = await import('../../../../clients/web/core/idb.ts');
     assert.equal(idbMod.isCanonicalWriteEdgeKind('replies_to'), true);
     assert.equal(idbMod.isCanonicalWriteEdgeKind('mentions'), true);
     assert.equal(idbMod.isCanonicalWriteEdgeKind('cites'), true);
@@ -14970,7 +14970,7 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
       ops: [
         { PutNode: { id: 'msg-ops-fail', tags: ['message', 'channel:ops'], body: { body: 'Ops reply @lead', author: 'human:jdoe', channel: 'ops', thread_id: 'msg-ops-root', reply_to: 'msg-ops-root', created_at: 1100, client_op_id: 'op-legacy-ops-1' } } },
         // Simulate pre-schema persisted IDB entry carrying retired `reply_to`.
-        { PutEdge: { src: 'msg-ops-fail', dst: 'node:msg-ops-root', kind: 'reply_to' as unknown as import('../../../../ui/core/idb.ts').CanonicalWriteEdgeKind } },
+        { PutEdge: { src: 'msg-ops-fail', dst: 'node:msg-ops-root', kind: 'reply_to' as unknown as import('../../../../clients/web/core/idb.ts').CanonicalWriteEdgeKind } },
         { PutEdge: { src: 'msg-ops-fail', dst: 'role:lead', kind: 'mentions' } },
         { EmitEvent: { kind: 'message', target: 'msg-ops-root', payload: { message_id: 'msg-ops-fail', client_op_id: 'op-legacy-ops-1', reply_to: 'msg-ops-root' } } },
       ],
@@ -17871,7 +17871,7 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
 describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedded reactions (task-6791)', () => {
   it('defers swarm.omnibox.store queries until ? query, bounds catalog & seeds embedded reactions without 5000-row boot scan', async () => {
     const [{ signal }, idxMod, busLive, rxMod, emojiMod, petMod] = await Promise.all([
-      import('../../../../ui/core/reactive.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
       import('../index.ts'),
       import('../bus.ts'),
       import('../reactions.ts'),
@@ -17989,7 +17989,7 @@ describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedd
     assert.equal(specs.some((s) => s['table'] === 'message_reactions'), false, 'never full-scan message_reactions');
 
     // 2b) resolveVisibleKnowledgeNodes inside computed() schedules knLazy without Write in computed.
-    const { computed } = await import('../../../../ui/core/reactive.ts');
+    const { computed } = await import('../../../../clients/web/core/reactive.ts');
     specs.length = 0;
     const knState = mkState();
     const knLazy = busLive.lazyQueryNodes(knState as never, undefined, ac.signal, ['knowledge'], { limit: 100 });
@@ -18863,7 +18863,7 @@ describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedd
     //    partial legacy watermark > headSeq preserved; headMarkers covers replySummaries on fresh seed.
     {
       const ac = new AbortController();
-      const p = signal<import('../../../../ui/core/state.ts').JsonValue>(structuredClone(savedTh));
+      const p = signal<import('../../../../clients/web/core/state.ts').JsonValue>(structuredClone(savedTh));
       const s = distStatus.createThreadReadStore();
       s.bind(p, ac.signal);
       assert.equal(s.seed({ storeId: 'default', messagesById: new Map(), headSeq: 0, complete: true, partial: true } as never), false);
@@ -18878,7 +18878,7 @@ describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedd
 
       // storeUid adoption preserves cursor; rotation re-seeds even when partial.
       const sUid = distStatus.createThreadReadStore();
-      sUid.bind(signal<import('../../../../ui/core/state.ts').JsonValue>(structuredClone(savedTh)), ac.signal);
+      sUid.bind(signal<import('../../../../clients/web/core/state.ts').JsonValue>(structuredClone(savedTh)), ac.signal);
       assert.equal(sUid.seed({ storeId: 'default', messagesById: new Map(), headSeq: 0, complete: true, partial: true, storeUid: 'uid-1' } as never), true);
       assert.deepEqual(sUid.state.peek(), { ...savedTh, uid: 'uid-1' });
       assert.equal(sUid.seed({ storeId: 'default', messagesById: new Map([['n1', { id: 'n1', seq: base + 50, author: 'lead', pending: false }]]), headSeq: base + 50, complete: true, partial: true, storeUid: 'uid-2' } as never), true);
@@ -18996,11 +18996,11 @@ describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedd
       const bus = distBus.acquireSwarmBus({ defaultView: null } as unknown as Document, ac.signal);
       const chRead = hist.acquireChannelReadStore(bus);
       const thRead = distStatus.acquireThreadReadStore(bus);
-      const chSig = signal<import('../../../../ui/core/state.ts').JsonValue>({
+      const chSig = signal<import('../../../../clients/web/core/state.ts').JsonValue>({
         v: 1, sid: 'default', b: base + 100, bf: true,
         t: { main: { s: base + 300, h: ['m-3'] }, 'imp::ops': { s: base + 900, f: true } },
       });
-      const thSig = signal<import('../../../../ui/core/state.ts').JsonValue>({
+      const thSig = signal<import('../../../../clients/web/core/state.ts').JsonValue>({
         v: 1, sid: 'default', b: base + 100, bf: true,
         t: { 't-1': { s: base + 200, h: ['r-2'] } },
       });
@@ -19175,8 +19175,8 @@ describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedd
       const bus = distBus.acquireSwarmBus({ defaultView: null } as unknown as Document, ac.signal);
       const chRead = distHist.acquireChannelReadStore(bus);
       const thRead = distStatus.acquireThreadReadStore(bus);
-      const chSig = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
-      const thSig = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
+      const chSig = signal<import('../../../../clients/web/core/state.ts').JsonValue>(null);
+      const thSig = signal<import('../../../../clients/web/core/state.ts').JsonValue>(null);
       chRead.bind(chSig, ac.signal);
       thRead.bind(thSig, ac.signal);
       distOutbox.bindSwarmOutboxState(bus, state as never, ac.signal);
@@ -19451,8 +19451,8 @@ describe('Chat single-layer spacing, alignment & compact action-pill CSS contrac
   it('collapses double entry/message padding, keeps shared tokens & net-smaller Swarm CSS, and preserves decoupled coarse hit-slop', () => {
     const read = (rel: string): string =>
       readFileSync(join(SWARM_UI_ROOT, '../../..', rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-    const msgCss = read('ui/components/message.css');
-    const compFeedCss = read('ui/components/feed.css');
+    const msgCss = read('clients/web/components/message.css');
+    const compFeedCss = read('clients/web/components/feed.css');
     const feedCss = read('packages/swarm/ui/feed.css');
     const threadCss = read('packages/swarm/ui/thread.css');
     const provCss = read('packages/swarm/ui/provenance.css');
@@ -19584,7 +19584,7 @@ describe('M1.3b: swarm/ui eager barrel elimination & lazy subview boundaries (ta
 describe('Warm-frozen Chat nav unread badge (task-619)', () => {
   it('task-619: keeps Chat nav unread/mention/waiting badge live while mounted feed is warm-frozen with zero hidden DOM churn', async () => {
     const [reactive, ch, hist, busMod, muteMod, graphMod] = await Promise.all([
-      import('../../../../ui/core/reactive.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
       import('../channels.ts'),
       import('../history.ts'),
       import('../bus.ts'),
@@ -19592,9 +19592,9 @@ describe('Warm-frozen Chat nav unread badge (task-619)', () => {
       import('../graph.ts'),
     ]);
     const { batch, computed, createScope, effect, setEffectScheduler, signal } = reactive;
-    type Runnable = import('../../../../ui/core/reactive.ts').RunnableEffect;
-    type NodeRec = import('../../../../ui/core/state.ts').NodeRecord;
-    type QRes = import('../../../../ui/core/mount.ts').QueryResult<NodeRec>;
+    type Runnable = import('../../../../clients/web/core/reactive.ts').RunnableEffect;
+    type NodeRec = import('../../../../clients/web/core/state.ts').NodeRecord;
+    type QRes = import('../../../../clients/web/core/mount.ts').QueryResult<NodeRec>;
 
     let domMutations = 0;
     class TrackedEl {
@@ -20371,7 +20371,7 @@ describe('Live Waiting on agent queue chip, uncapped active_nodes & feed wake se
 
   it('task-587: seeds bus.liveWakes from /api/feed queued_wakes across reload/resync with version/delete guards, bodyOmitted hydration, and human-wake eviction protection', async () => {
     const [reactiveMod, busMod, histMod, histCacheMod, provMod, waitMod] = await Promise.all([
-      import('../../../../ui/core/reactive.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
       import('../bus.ts'),
       import('../history.ts'),
       import('../history_cache.ts'),
@@ -20914,8 +20914,8 @@ describe('Live Waiting on agent queue chip, uncapped active_nodes & feed wake se
 describe('Swarm thread post-rAF audit jump, route-unwind focus restore & activity-bar CSS (task-918)', () => {
   it('waits for rAF-deferred audit expansion before jumpRow, cancels on abort/thread switch, and handles already-expanded/no-rAF paths', async () => {
     const [helpers, { signal: sigFn }, { buildThreadRows, projectStoreGraph }] = await Promise.all([
-      import('../../../../ui/components/omnibox_helpers.ts'),
-      import('../../../../ui/core/reactive.ts'),
+      import('../../../../clients/web/components/omnibox_helpers.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
       import('../graph.ts'),
     ]);
     const t0 = Date.UTC(2026, 11, 25, 12, 0, 0);

@@ -285,14 +285,14 @@ async fn inproc_feedback_plugin_tools_and_turn_start_work() {
     let scoped = Feedback::new(
         store.as_hooked_backend(),
         FeedbackConfig {
-            default_scopes: vec!["ui/src/**".into(), "ui/src/app.ts".into()],
+            default_scopes: vec!["clients/web/src/**".into(), "clients/web/src/app.ts".into()],
             store_id: None,
         },
     )
     .submit(FeedbackSubmitReq { title: "Default scope item".into(), ..Default::default() })
     .unwrap();
-    assert_eq!(scoped.feedback.context["file_scopes"], json!(["ui/src/**", "ui/src/app.ts"]));
-    assert!(scoped.feedback.tags.iter().any(|t| t == "scope:ui/src/app.ts"));
+    assert_eq!(scoped.feedback.context["file_scopes"], json!(["clients/web/src/**", "clients/web/src/app.ts"]));
+    assert!(scoped.feedback.tags.iter().any(|t| t == "scope:clients/web/src/app.ts"));
 }
 
 #[test]

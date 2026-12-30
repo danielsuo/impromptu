@@ -16,7 +16,7 @@ restarts) and multi-agent coordination across space (concurrent, isolated, or
 heterogeneous agents and humans). Three kinds of participants share one
 transactional-outbox event fabric — **Agents** (every `imp` process *is* an
 agent implementing or hosting `trait Agent`, addressed by protocol-scoped
-`AgentId`), **Humans** (via the bare `ui/` host shell and mounted package
+`AgentId`), **Humans** (via the bare `clients/web/` host shell and mounted package
 views), and trusted deterministic **State** (`Store` as the Trusted Computing
 Base) — connected by two-method real-code **Protocols** (`trait Protocol { bind,
 on }`) and **Tools**, shipped as equal-peer packages per
@@ -68,7 +68,7 @@ Pair with [`store.md`](./store.md),
 
 | Term | Definition | Disambiguation / Avoid |
 |---|---|---|
-| **Participant (Agent, Human, State)** | One of the three kinds of participants on the event fabric: an **Agent** (`trait Agent`; every `imp` process *is* an agent), a **Human** (operating `ui/`), or trusted deterministic **State** (`Store` as the TCB: ACID, `policy:*`, durability). | Conceptually all three exchange messages like the Actor model; practically State stays distinct as the authoritative TCB (§4.5). |
+| **Participant (Agent, Human, State)** | One of the three kinds of participants on the event fabric: an **Agent** (`trait Agent`; every `imp` process *is* an agent), a **Human** (operating `clients/web/`), or trusted deterministic **State** (`Store` as the TCB: ACID, `policy:*`, durability). | Conceptually all three exchange messages like the Actor model; practically State stays distinct as the authoritative TCB (§4.5). |
 | **Principal & `AgentId`** | A **principal** is an authenticated human (`human:<id>`) or agent (`agent:<id>`) identity verified by `Store` authorization (`is_human_principal`, `is_agent_principal` `[HEAD]`). An **`AgentId`** (`core::types::AgentId` `[planned]`) is a protocol-local identity minted and returned by `Protocol::bind()` (e.g., `worker42` under namespace `swarm`, qualified `swarm:worker42`, inbox `inbox:swarm:worker42`). | Distinct from the internal `store` principal (`STORE_PRINCIPAL` `[HEAD]`). Use `AgentId` and `trait Agent` (never `ActorId` or `trait Actor`); `[HEAD]` `CommitOp::EmitEvent.actor` keeps its existing field name when cited verbatim. |
 | **Controller** | The human principal responsible for an owned or delegated agent principal (resolved via `owned_agent_controller` / `owned_agent_namespace_owner` `[HEAD]`). | Used for separation of duty; two sibling agents with one controller are not independent humans. |
 | **Grammar** | A syntactic recognition rule defining well-formed payloads (for example, a JSON Schema subset for a protocol move). | Governs shape only; says nothing about ordering, concurrency, authority, or equivalence. |
@@ -183,7 +183,7 @@ and five client-side runtime-harness upgrades (`RT-01`–`RT-05`)—that:
     shared `6+1` Rosetta Stone KB Index only at scope/communication boundaries.
 4.  **Reuses one physical substrate across four cleanly separated logical
     layers** mapped onto the five-directory depth-1 star root (`core/`, `imp/`,
-    `ui/`, `skills/`, `packages/` in [`packages.md`](./packages.md)), keeping
+    `clients/web/`, `skills/`, `packages/` in [`packages.md`](./packages.md)), keeping
     `imp state` and `imp/` strictly minimal:
 
 ```mermaid
@@ -303,7 +303,7 @@ flowchart TB
 (Layer 1 plus the generic Layer 2 `trait Protocol`/`ac.rosetta` contracts and
 Layer 3 regime map). [`packages.md`](./packages.md) is its **repository layout
 and six-slot packaging companion** (the five-directory depth-1 star root
-`core/`, `imp/`, `ui/`, `skills/`, `packages/` and `W0`–`W5` unbundling).
+`core/`, `imp/`, `clients/web/`, `skills/`, `packages/` and `W0`–`W5` unbundling).
 [`work-calculus.md`](./work-calculus.md) is its **optional Layer 2 Artifact
 Algebra and Merge-Train companion** (`packages/work-calculus`). None replaces
 another:
@@ -1552,7 +1552,7 @@ boundaries.
 **Three participants on one event fabric:** Every Impromptu deployment consists
 of three kinds of participants — **Agents** (every `imp` process *is* an agent
 running `trait Agent`, with zero central in-memory broker), **Humans**
-(interacting through bare `ui/` and mounted package views), and trusted
+(interacting through bare `clients/web/` and mounted package views), and trusted
 deterministic **State** (`Store`). Conceptually, in pure Actor-model terms,
 State is a deterministic participant that accepts `read`/`commit` messages and
 emits events. Practically, State stays strictly distinct as the **Trusted
@@ -1626,13 +1626,13 @@ to its own inbox topic — feeding one local ordered event queue in `agent/loop`
     `inbox:<ns>:<agent_id>` in the **same atomic transaction**. `Store` pushes
     the event straight to the target agent with zero coordinator hop.
 -   **Reactive moves (~10% of moves):** Events where no agent invoked a
-    direct-addressed protocol tool — `ui/` direct-writes, a barrier reaching
+    direct-addressed protocol tool — `clients/web/` direct-writes, a barrier reaching
     `k`-of-`N`, timer/TTL expiry, agent crash or budget exhaustion, and Merge
     Train batches — are consumed by a lease-held protocol coordinator subscribed
     to `topic=<ns>.*` (sharded per scope/channel below). It calls
     `protocol.on(&event)` (microseconds, zero LLM call) and commits the
     follow-up transaction plus targeted `inbox:<ns>:<agent_id>` events
-    atomically. `ui/` continues subscribing to `Store` SSE directly for live
+    atomically. `clients/web/` continues subscribing to `Store` SSE directly for live
     rendering.
 
 **Four scaling invariants (`1 → 10,000+` agents, zero change to `trait
@@ -1777,7 +1777,7 @@ Yoshida 2026, `arXiv:2607.27964`):
         `converge` in [`work-calculus.md`](./work-calculus.md)), ship a
         self-contained `packages/<name>/` implementing `trait Protocol { bind,
         on }` in Rust or out-of-process `core::rpc` (with optional typed
-        `tool/`, `ui/`, `skill/`, and `Owner`-approved `policy_overlay`),
+        `tool/`, `clients/web/`, `skill/`, and `Owner`-approved `policy_overlay`),
         strictly outside `imp state`.
 --------------------------------------------------------------------------------
 

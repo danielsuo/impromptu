@@ -4522,7 +4522,7 @@ max_calls_per_turn = 4
         );
 
         // Dotted v2 widget IDs live strictly under [ui] (matching packages/workbench/plugin.toml),
-        // keeping legacy [[widgets]] empty and legacy [[commands]] 100% valid for ui/src/plugins.rs.
+        // keeping legacy [[widgets]] empty and legacy [[commands]] 100% valid for clients/web/src/plugins.rs.
         assert!(spec.widgets.is_empty(), "dotted v2 widgets must not use legacy [[widgets]]");
         assert_eq!(spec.commands.len(), 1);
         assert_eq!(spec.commands[0].id, "models.switch");
@@ -4568,7 +4568,7 @@ max_calls_per_turn = 4
                 !js.contains("innerHTML") && !js.contains("attachShadow"),
                 "unsafe DOM in {rel}"
             );
-            assert!(!js.contains("../../../ui/"), "use @imp/* specifiers in {rel}");
+            assert!(!js.contains("../../../clients/web/"), "use @imp/* specifiers in {rel}");
         }
     }
 

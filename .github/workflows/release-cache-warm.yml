@@ -11,7 +11,7 @@ on:
       - 'Cargo.toml'
       - '**/Cargo.toml'
       - 'Cargo.lock'
-      - '!mobile/**'
+      - '!clients/mobile/**'
   workflow_dispatch:
     inputs:
       include_intel_macos:
@@ -385,7 +385,7 @@ jobs:
           if [[ "${TARGET}" == *-apple-darwin ]]; then
             export MACOSX_DEPLOYMENT_TARGET="13.0"
           fi
-          # `imp` embeds ui/dist/ (impromptu_ui_assets), manifest.webmanifest,
+          # `imp` embeds clients/web/dist/ (impromptu_ui_assets), manifest.webmanifest,
           # built-in plugin manifests/UI packs, bundled SQLite (impromptu_store/sqlite),
           # rustls TLS, and all first-party OSS plugins in-process.
           CARGO_CMD=(

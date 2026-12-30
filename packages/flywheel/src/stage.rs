@@ -594,10 +594,10 @@ pub fn unwind_lease_on_pre_swap_failure(
     }
 }
 
-/// Returns `true` when repo-relative `rel` refers to a write-protected `ui/tests/invariants*.test.ts`.
+/// Returns `true` when repo-relative `rel` refers to a write-protected `clients/web/tests/invariants*.test.ts`.
 pub fn is_protected_ui_invariant_rel(rel: &str) -> bool {
     let trimmed = rel.trim().strip_prefix("./").unwrap_or_else(|| rel.trim());
-    let Some(name) = trimmed.strip_prefix("ui/tests/") else {
+    let Some(name) = trimmed.strip_prefix("clients/web/tests/") else {
         return false;
     };
     if name.contains('/') {
@@ -607,7 +607,7 @@ pub fn is_protected_ui_invariant_rel(rel: &str) -> bool {
     lower.starts_with("invariants") && lower.ends_with(".test.ts")
 }
 
-/// Fails closed when `changed_files` touches any `ui/tests/invariants*.test.ts` file without both
+/// Fails closed when `changed_files` touches any `clients/web/tests/invariants*.test.ts` file without both
 /// `IMPROMPTU_UI_INVARIANT_CHANGE=1` and a non-empty `IMPROMPTU_UI_INVARIANT_REASON`.
 pub fn validate_ui_invariant_changes(
     changed_files: &[RepoChangedFile],
@@ -635,7 +635,7 @@ pub fn validate_ui_invariant_changes(
         ))
     } else {
         Err(format!(
-            "UI invariant write-protection: unapproved change to {joined}. Modify ui/tests/invariants*.test.ts ONLY when explicitly changing the feature or appending a new invariant; set {ENV_UI_INVARIANT_CHANGE}=1 and {ENV_UI_INVARIANT_REASON}=\"<justification>\" (always requires 1/1 review)"
+            "UI invariant write-protection: unapproved change to {joined}. Modify clients/web/tests/invariants*.test.ts ONLY when explicitly changing the feature or appending a new invariant; set {ENV_UI_INVARIANT_CHANGE}=1 and {ENV_UI_INVARIANT_REASON}=\"<justification>\" (always requires 1/1 review)"
         ))
     }
 }

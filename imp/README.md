@@ -68,9 +68,9 @@ config-loaded `packages/*` (`plugin.toml` and v2 `package.toml`) +
     (including periodic 30s `agent:<principal>` heartbeats in
     `imp/src/wiring/store_swarm.rs` for unwatched store-wired single-shot
     `run -p` turns, drained before `app.shutdown` marks the actor offline).
--   **Web UI (`imp ui` / `--ui` / `[ui].enabled`)**: See `../ui/README.md`
+-   **Web UI (`imp ui` / `--ui` / `[ui].enabled`)**: See `../clients/web/README.md`
     (`impromptu_ui`, `UiBackend`, and `is_ui_enabled` in `imp/src/widgets.rs` /
-    `ui/src/settings.rs` defaulting `[ui].enabled` to `false`).
+    `clients/web/src/settings.rs` defaulting `[ui].enabled` to `false`).
 -   **Updates (`imp upgrade`)**: `imp/src/cli/upgrade.rs` and
     `imp/src/supervise/updater.rs` (with `impromptu_services::auto_update` for
     `[upgrade]` in `config.toml`) handle `--check`, slot-staged apply + live

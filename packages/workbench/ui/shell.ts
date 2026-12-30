@@ -5717,7 +5717,7 @@ export interface ObserveServiceWorkerUpdatesOptions {
 
 /**
  * Passively observes an existing ServiceWorkerContainer (without registering a worker) for
- * `UPDATE_READY` broadcasts (from `ui/core/sw.ts`) and waiting/newly-installed registrations so
+ * `UPDATE_READY` broadcasts (from `clients/web/core/sw.ts`) and waiting/newly-installed registrations so
  * the Workbench surfaces its single upper-right reload icon when an updated worker is ready.
  */
 export function observeServiceWorkerUpdates(opts: ObserveServiceWorkerUpdatesOptions): void {

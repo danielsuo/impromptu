@@ -8,18 +8,18 @@ updated: 2026-12-30
 # Instant Local-Feeling UI — Rendering, Caching, Prefetching & Anti-Drift Audits
 
 > **Architecture note (2026-12-30):** Following the Option B cutover
-> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
-> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
+> static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
 > Store HTTP/SSE lives in `packages/store_http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
-> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
+> `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 End-to-end performance architecture, core principles, numeric invariants,
 empirical baseline audit, Rex mechanism transfer matrix, phased implementation
 plan (`M0`–`M3`), and permanent four-tier anti-regression and anti-drift audit
-system for Impromptu's Web and mobile UI (`ui/core/`, `ui/components/`,
-`ui/src/`, `packages/*/ui/`, `packages/store/`, `packages/flywheel/`, `mobile/`,
+system for Impromptu's Web and mobile UI (`clients/web/core/`, `clients/web/components/`,
+`clients/web/src/`, `packages/*/ui/`, `packages/store/`, `packages/flywheel/`, `clients/mobile/`,
 and `tools/verify/`). **Zero lines of code in `core/`** and zero domain leakage
 into `@imp/core`.
 
@@ -33,7 +33,7 @@ HTTP/ETag + SSE baseline against a live self-hosted `127.0.0.1:7700` instance
 agents, all mutating HTTP routes blocked at CDP `Fetch.requestPaused`). All
 items marked `[planned]` do not ship with this document.
 
-Pair with `ui/SPEC.md`, [`offline.md`](./offline.md),
+Pair with `clients/web/SPEC.md`, [`offline.md`](./offline.md),
 [`workbench.md`](./workbench.md), [`flywheel.md`](./flywheel.md),
 [`mobile-native.md`](./mobile-native.md), [`tailscale.md`](./tailscale.md), and
 [`concentric-trust-rings.md`](./concentric-trust-rings.md).
@@ -59,7 +59,7 @@ instead of a local app** — even on loopback:
 2.  **Seven structural root causes explain `>90%` of measured latency and idle
     CPU** (every one invisible to current `tools/verify/doctor.sh` checks):
     -   **R1 — Overlapping full-table `POST /api/read` boot snapshots +
-        `1.43 MiB` monolithic state node:** `ui/core/host/store.ts:62,179`
+        `1.43 MiB` monolithic state node:** `clients/web/core/host/store.ts:62,179`
         batches 27 eager plugin queries into a **`1,401 KB` gzip / `4,585 KB`
         raw** snapshot (sent **twice** on cold boot = `8.96 MB` raw), dominated
         by a single `1,429.4 KB` (`1,463,753 B`)
@@ -69,7 +69,7 @@ instead of a local app** — even on loopback:
         `packages/flywheel/ui/index.ts:270-283, 3800-3808, 3866-3875`), 11
         unbounded `queryNodes` scans
         (`packages/swarm/ui/{index,feed,agents_pet}.ts`), stripped `limit`
-        whenever `orderBy` is set (`ui/core/host/store.ts:62`), unsorted
+        whenever `orderBy` is set (`clients/web/core/host/store.ts:62`), unsorted
         `anyTags` duplicate queries (`['actor','agent']` vs
         `['agent','actor']`), 244 per-message edge sub-reads, and
         `packages/workbench/ui/shell.ts:6950` dumping the **entire `edges`
@@ -86,10 +86,10 @@ instead of a local app** — even on loopback:
         (`1,045 ms`) on `chat` boot and poll full `/api/flywheel/dashboard`
         **`7` times in `15 s`** while sitting idle on `chat`. Plugin JS has no
         `doctor.sh` size budget and has grown to **`5,951.9 KB` raw across 94
-        files** (`7,750.0 KB` total with `ui/`).
+        files** (`7,750.0 KB` total with `clients/web/`).
     -   **R3 — `0%` effective `304` hit rate on live Store routes +
         compute-then-304 + WAL-busted shell cache:**
-        `ui/src/server.rs:1544,1696` mixes global `meta.head_seq` (advancing
+        `clients/web/src/server.rs:1544,1696` mixes global `meta.head_seq` (advancing
         `~1.3-8.6/s` from background writes) into `store_weak_etag`, forcing
         `200 OK` on `/api/channels`, `/api/feed`, `/api/waiting`, and
         `/api/inbox` even when response bodies are byte-identical — *after*
@@ -99,22 +99,22 @@ instead of a local app** — even on loopback:
         with no `ETag`, `/api/models/catalog` spends `503-1,020 ms` computing a
         `304`, and `GET /` (`495 ms` `200`, `155 ms` `304`) misses
         `SHELL_STORE_CACHE` on every WAL write via `hit.db_stamp == cur_db`
-        (`ui/src/asset_pack.rs:2107`).
+        (`clients/web/src/asset_pack.rs:2107`).
     -   **R4 — Unscoped SSE firehose + idle main-thread churn (`21.6%` CPU doing
         nothing):** `/api/events` pushes **`16.8 events/s` (`16.2 KB/s`)** —
         `90.2%` of them `trace_delta` (`model.thought` / `tool.*`,
-        `ui/src/sse.rs:915` -> `ui/core/host/sse_worker.ts:185`) when no trace
+        `clients/web/src/sse.rs:915` -> `clients/web/core/host/sse_worker.ts:185`) when no trace
         pane is open. During `15 s` hands-off idle on `chat`, the tab suffers
         **`23` Long Tasks, `22` LoAFs (max `229.8 ms`, all in `host/store.js`
         `MessagePort.onmessage`), `104` style recalcs (`712.2 ms`), and
-        `3,235.6 ms` `TaskDuration`**. `ui/core/queue.ts:247`
-        (`createEffectScheduler`) and `ui/core/reactive.ts:86`
+        `3,235.6 ms` `TaskDuration`**. `clients/web/core/queue.ts:247`
+        (`createEffectScheduler`) and `clients/web/core/reactive.ts:86`
         (`setEffectScheduler`) already exist and have **zero production
         callers**.
     -   **R5 — Unisolated DOM, full-tree style recalcs, and unbounded hidden
         views:** Switching to `agents` takes **`792.2 ms`** (`767.2 ms`
         `RecalcStyle`, `+3,621` listeners; `325.3 ms` even on warm revisit).
-        Feed rows (`ui/components/{feed,message,list,table}.css`,
+        Feed rows (`clients/web/components/{feed,message,list,table}.css`,
         `packages/swarm/ui/feed.css`) lack `contain: layout style`, causing
         **`38/40` scroll frames to miss `16.7 ms`** (`p50 28.8 ms`,
         `p95 72.6 ms`, `844.7 ms` `RecalcStyle`), while every visited
@@ -125,7 +125,7 @@ instead of a local app** — even on loopback:
         to `imp::flywheel` transfers **`854.8 KB` gzip (`1,213 ms`)** for 75
         messages; scrolling `main` pulls **`3,323 KB`** of full-res
         `/api/blobs/{id}` images (server thumbnail tiers in
-        `ui/src/api_blobs.rs:101` have zero UI callers outside in-flight `S5e`);
+        `clients/web/src/api_blobs.rs:101` have zero UI callers outside in-flight `S5e`);
         IDB balloons from `2.97 MB` to **`14.31 MB`** in one 6-tab tour;
         `/api/settings` ships `439.9 KB` raw schema docs on `chat` boot.
     -   **R7 — Zero shared intent-prefetch scheduler & incomplete optimistic
@@ -358,18 +358,18 @@ Audited directly against:
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| # | Rex Mechanism & Exact Primary-Source Citation | Decision | Mapping to Impromptu (`ui/`, `packages/`, `store/`) |
+| # | Rex Mechanism & Exact Primary-Source Citation | Decision | Mapping to Impromptu (`clients/web/`, `packages/`, `store/`) |
 |---|---|---|---|
-| **X1** | **Single-RTT `session.bootstrap` with watermarked replay:** One opening call registers `event_scope`, returns `server_status` (incl. `plugins_generation` & content-hashed `config`), session list, and `selected_session`; client applies result first, then every buffered event with `seq > response.seq` (`reference/api.md:961-985`; `GET /api/help` `session.bootstrap`, `server.status`). | **ADAPT** | Add `GET /api/boot?view=<active>&channel=<ch>` (and inline `chrome_summary` + `domain_revs` + `mvp/plugins` digest into `GET /` / SSE `hello`) replacing today's 13-request cold API fan-out with **1 boot read + 1 SSE stream**, replaying only events with `seq > boot.as_of_seq`. Cache shell HTML by `(mvp_epoch, registry_rev, frontend_gen, cfg_hash, viewer_scope)` instead of `db_stamp` (`ui/src/asset_pack.rs:2107`). |
-| **X2** | **Per-domain monotonic `revision` + thin invalidation events + structure-not-content:** `session.view` returns structural metadata + per-session `revision` (unchanged by detached-block mutations; `GET /api/help` `block.close`); `session_view_changed` carries *only* `{ revision }` and clients refetch only when `ev.revision > held.revision` (`reference/api.md:1773-1790`, `reference/events.md:69`). | **ADOPT** | Introduce `DomainRevTable` in `ui/src/` (`shell`, `plugins`, `settings`, `channels`, `feed:<ch>`, `thread:<root>`, `tasks`, `inbox`, `waiting`, `agents`, `quota`, `models`, `flywheel`, `diff`, `views`, plus per-viewer overlay revs `viewer:<principal_hash>:<domain>`). Broadcast compact `domain_rev` bumps on SSE; check `If-None-Match: W/"<domain>:<uid>:<viewer>:<rev>:<vrev>:<qhash>"` *before* SQLite/RPC (`< 2 ms` `304`); replace `meta.head_seq` in `store_weak_etag` (`ui/src/server.rs:1544`). |
-| **X3** | **Control-plane vs data-plane separation + explicit `event_scope`:** `/api/control` handles low-latency metadata/input while heavy block streams open ticketed `/api/data` channels only for visible blocks (`reference/api.md:424-445, 969-970`; `GET /api/help` `http`, `data.connect`); `event_scope: 'session'` omits noisy `block_event` + `client_*` traffic (`reference/api.md:967`). | **ADOPT** | Default `/api/events` to control plane only (`chrome_summary`, `domain_rev`, filtered `store_event` excluding internal dispatch/heartbeat blobs). Gate `trace_delta` (`90.2%` of live SSE frames; `ui/src/sse.rs:915`, `ui/core/host/sse_worker.ts:185`) behind an explicit lease (`?traces=0` default; SharedWorker opens/subscribes trace stream only while a tab mounts an open trace/activity stream for specific agent IDs). |
-| **X4** | **Viewport-only slicing + `max_bytes` inline cap + `blob_read` overflow handle:** `com.superlogical.terminal.format` accepts `area: {from:{tag:'active',x:0,y:0}}` (live viewport only, skipping scrollback; `/rex/changelog`, `Rex Server 1.0.2-preview.1`, 2026-12-04) and spills oversized results to `com.superlogical.terminal.blob_read` (`GET /api/help` `block_types[2]`). | **ADOPT** | (1) Enforce `limit <= 200` on browser `POST /api/read` `Nodes`/`Edges`/`TableQuery` (reject unbounded `{Edges:{src:null,dst:null,kind:null}}`) and pass `limit` + `order_by` through `ui/core/host/store.ts:62`. (2) Cap `/api/feed` inline message `body` at `16 KiB` with `body_truncated: true` + `body_bytes` + on-demand `GET /api/nodes/{id}/body` (eliminates `854.8 KB` `imp::flywheel` feed spikes). (3) Split `swarm.task_dispatch.state` (`1,429.4 KB`) into `<= 2 KiB` summary + per-task table/ledger (`packages/swarm/src/task_dispatch.rs:99`). (4) Wire `?thumb=` tiers on all inline blob images (`ui/src/api_blobs.rs:101`). |
+| **X1** | **Single-RTT `session.bootstrap` with watermarked replay:** One opening call registers `event_scope`, returns `server_status` (incl. `plugins_generation` & content-hashed `config`), session list, and `selected_session`; client applies result first, then every buffered event with `seq > response.seq` (`reference/api.md:961-985`; `GET /api/help` `session.bootstrap`, `server.status`). | **ADAPT** | Add `GET /api/boot?view=<active>&channel=<ch>` (and inline `chrome_summary` + `domain_revs` + `mvp/plugins` digest into `GET /` / SSE `hello`) replacing today's 13-request cold API fan-out with **1 boot read + 1 SSE stream**, replaying only events with `seq > boot.as_of_seq`. Cache shell HTML by `(mvp_epoch, registry_rev, frontend_gen, cfg_hash, viewer_scope)` instead of `db_stamp` (`clients/web/src/asset_pack.rs:2107`). |
+| **X2** | **Per-domain monotonic `revision` + thin invalidation events + structure-not-content:** `session.view` returns structural metadata + per-session `revision` (unchanged by detached-block mutations; `GET /api/help` `block.close`); `session_view_changed` carries *only* `{ revision }` and clients refetch only when `ev.revision > held.revision` (`reference/api.md:1773-1790`, `reference/events.md:69`). | **ADOPT** | Introduce `DomainRevTable` in `clients/web/src/` (`shell`, `plugins`, `settings`, `channels`, `feed:<ch>`, `thread:<root>`, `tasks`, `inbox`, `waiting`, `agents`, `quota`, `models`, `flywheel`, `diff`, `views`, plus per-viewer overlay revs `viewer:<principal_hash>:<domain>`). Broadcast compact `domain_rev` bumps on SSE; check `If-None-Match: W/"<domain>:<uid>:<viewer>:<rev>:<vrev>:<qhash>"` *before* SQLite/RPC (`< 2 ms` `304`); replace `meta.head_seq` in `store_weak_etag` (`clients/web/src/server.rs:1544`). |
+| **X3** | **Control-plane vs data-plane separation + explicit `event_scope`:** `/api/control` handles low-latency metadata/input while heavy block streams open ticketed `/api/data` channels only for visible blocks (`reference/api.md:424-445, 969-970`; `GET /api/help` `http`, `data.connect`); `event_scope: 'session'` omits noisy `block_event` + `client_*` traffic (`reference/api.md:967`). | **ADOPT** | Default `/api/events` to control plane only (`chrome_summary`, `domain_rev`, filtered `store_event` excluding internal dispatch/heartbeat blobs). Gate `trace_delta` (`90.2%` of live SSE frames; `clients/web/src/sse.rs:915`, `clients/web/core/host/sse_worker.ts:185`) behind an explicit lease (`?traces=0` default; SharedWorker opens/subscribes trace stream only while a tab mounts an open trace/activity stream for specific agent IDs). |
+| **X4** | **Viewport-only slicing + `max_bytes` inline cap + `blob_read` overflow handle:** `com.superlogical.terminal.format` accepts `area: {from:{tag:'active',x:0,y:0}}` (live viewport only, skipping scrollback; `/rex/changelog`, `Rex Server 1.0.2-preview.1`, 2026-12-04) and spills oversized results to `com.superlogical.terminal.blob_read` (`GET /api/help` `block_types[2]`). | **ADOPT** | (1) Enforce `limit <= 200` on browser `POST /api/read` `Nodes`/`Edges`/`TableQuery` (reject unbounded `{Edges:{src:null,dst:null,kind:null}}`) and pass `limit` + `order_by` through `clients/web/core/host/store.ts:62`. (2) Cap `/api/feed` inline message `body` at `16 KiB` with `body_truncated: true` + `body_bytes` + on-demand `GET /api/nodes/{id}/body` (eliminates `854.8 KB` `imp::flywheel` feed spikes). (3) Split `swarm.task_dispatch.state` (`1,429.4 KB`) into `<= 2 KiB` summary + per-task table/ledger (`packages/swarm/src/task_dispatch.rs:99`). (4) Wire `?thumb=` tiers on all inline blob images (`clients/web/src/api_blobs.rs:101`). |
 | **X5** | **Unfocused plugin hibernation (`120 Hz -> 1 Hz`, `480 KB -> 33 KB`):** Unviewed animated plugin blocks drop from `120 Hz` to `1 Hz` (`50` blocks: `100% -> 1%` CPU) and compact idle memory `14.5×` (`480 KB -> 33 KB`); runaway save hooks are time-boxed and rolled back to last good snapshot (`/rex/changelog`, `Rex Server 1.1.0-preview.3`, 2026-12-22; binary diagnostics). | **ADOPT** | Introduce 3-state page lifecycle in Workbench (`active` -> `warm-frozen` [max 2 LRU pages: `hidden` + `content-visibility: hidden` + `inert`, `AbortController` pauses all `state.query`/polls/`ResizeObserver`/animations] -> `hibernated` [DOM released, L1 projection snapshot retained in `< 64 KB`]). Cuts idle CPU from `21.6%` to `< 1%` and stops `2,971 -> 9,075` DOM / `7,051` listener accumulation. |
 | **X6** | **Push-projected attention/status protocol (OSC 7501) decoupling badge state from content:** Programs emit compact typed `{state: idle|working|blocked|finished|failed, progress, msg}` records (`build/program-status.md:9-19, 48-54, 127-135`); sidebar and unfocused tabs render dots/badges without reading pane content or loading block UIs. | **ADOPT** | Extend SSE `chrome_summary` (landing for `waiting`/`inbox`/`tasks` in multi-tab lock-in) to cover *all* nav-slot badges (`flywheel.needs_you`, `agents.{working,idle,online,mood}`, `quota.{top_pct,window,health}`, `diff.attention`, `channels.unread`). Delete cold-boot `registerWorkbenchPlugin` imports of `flywheel`, `models`, `tasks`, and the pet's unbounded `msgQuery` (`packages/swarm/ui/agents_pet.ts:496`). |
-| **X7** | **Frame-0 chrome + honest non-live dimming + zero no-op resize/flash on revisit:** First frame paints sidebar, selected tab, and attention dots with zero scroll/pop-in (`/rex/changelog`, `Rex for Mac 1.0.1` Build 2429, 2026-12-16, *Faster launch*); tab revisit skips resize when geometry is unchanged (`Rex for iOS 1.0.4` Build 2509 & `Rex for Mac 1.0.2-preview.2` Build 2512, 2026-12-22); reconnecting panes stay scrollable with inline reason and zero dim-flash on foreground return (`Rex for iOS 1.0.0` Build 2257 & `1.0.1-preview.2277`, 2026-12-03). | **ADOPT** | Persist last-known `chrome_summary` + active-view geometry/scroll anchor for frame-0 paint (`CLS <= 0.005`, fixing warm `0.1000` CLS); suppress `ResizeObserver` relayout in `<imp-split>`/`<imp-scroll>`/`ui/core/virtual.ts` when `(width, height)` is unchanged across unhide; keep stale history scrollable with a quiet `Cached · Reconnecting` pill and zero opacity blink on `visibilitychange`. |
-| **X8** | **Frame-rate governance, `30 FPS` ambient-indicator cap & adaptive blur fallback:** `Max FPS` caps draw rate; working dots, pulsing tab dots, and progress bars cap at `<= 30 FPS` to save CPU (`/rex/changelog`, `Rex for Windows 0.1.1-preview.53` Build 720, 2026-12-09, *Max FPS*); software renderer auto-disables `backdrop-filter` blur (`Rex for Windows 0.1.1-preview.50` Build 650, 2026-12-05); progress events coalesce latest-wins (`GET /api/help` / binary diagnostics); `Animate blocked tabs` toggle (`reference/mac-settings.md:48`). | **ADOPT** | (1) Install `queue.createEffectScheduler()` (`ui/core/queue.ts:247`) globally: `P0` input/optimistic sync, `P1` active-view deltas coalesced 1×/rAF (latest-wins per entity), `P2` cache/IDB/prefetch in idle slices (`<= 8 ms/frame`). (2) Replace continuous `infinite` animations (`swarm-cat-bob`, `swarm-cat-tail`, `2× swarm-activity-pulse`) with compositor-only `steps()` / event-triggered motion paused when idle/hidden/reduced-motion. (3) Gate `backdrop-filter` behind `@supports` + low-power/reduced-transparency fallback. |
-| **X9** | **Optimistic reversible close (`undoable_for_secs` + `client.undo_close`) & serialized input lane:** User closes remove the pane immediately while the server parks the block up to `60-600 s` for instant `client.undo_close`; key/action/focus calls execute in arrival order while slow RPCs never head-of-line block later calls (`reference/api.md:129, 402`; `GET /api/help` `block.close`). | **ADOPT** | Apply optimistic UI + `5 s` undo-toast / outbox pattern consistently across task dismiss/archive/status/triage, flywheel finding triage, thread archive/mute, and diff comment resolve (`ui/core/state.ts` outbox overlay). Keep mutations on a dedicated unthrottled lane independent of the 4-slot read/prefetch semaphore. |
-| **X10** | **Built-in per-plugin runtime profiler (`rex.profile.{start,stop,callbacks}`):** Ships a 1 ms sampling + per-callback count/duration profiler directly in the plugin host (`reference/lua.md:51, 873-935`; `/rex/changelog`, `Rex Server 1.1.0-preview.3`, 2026-12-22) and enforces `<= 4 KiB` non-blocking logging (`reference/lua.md:870-871`). | **ADOPT** | Add lightweight, zero-overhead-when-idle per-plugin attribution counters in `ui/core/widgets.ts` + Workbench host (`imp.perf`: mount ms, effect flush count/ms, live DOM nodes, listeners, API calls/bytes, `304` ratio, prefetch hit rate, LoAF count) exposed to `imp ui perf` and the Flywheel `perf_hygiene` suite — pinpointing any regressing plugin by name. |
+| **X7** | **Frame-0 chrome + honest non-live dimming + zero no-op resize/flash on revisit:** First frame paints sidebar, selected tab, and attention dots with zero scroll/pop-in (`/rex/changelog`, `Rex for Mac 1.0.1` Build 2429, 2026-12-16, *Faster launch*); tab revisit skips resize when geometry is unchanged (`Rex for iOS 1.0.4` Build 2509 & `Rex for Mac 1.0.2-preview.2` Build 2512, 2026-12-22); reconnecting panes stay scrollable with inline reason and zero dim-flash on foreground return (`Rex for iOS 1.0.0` Build 2257 & `1.0.1-preview.2277`, 2026-12-03). | **ADOPT** | Persist last-known `chrome_summary` + active-view geometry/scroll anchor for frame-0 paint (`CLS <= 0.005`, fixing warm `0.1000` CLS); suppress `ResizeObserver` relayout in `<imp-split>`/`<imp-scroll>`/`clients/web/core/virtual.ts` when `(width, height)` is unchanged across unhide; keep stale history scrollable with a quiet `Cached · Reconnecting` pill and zero opacity blink on `visibilitychange`. |
+| **X8** | **Frame-rate governance, `30 FPS` ambient-indicator cap & adaptive blur fallback:** `Max FPS` caps draw rate; working dots, pulsing tab dots, and progress bars cap at `<= 30 FPS` to save CPU (`/rex/changelog`, `Rex for Windows 0.1.1-preview.53` Build 720, 2026-12-09, *Max FPS*); software renderer auto-disables `backdrop-filter` blur (`Rex for Windows 0.1.1-preview.50` Build 650, 2026-12-05); progress events coalesce latest-wins (`GET /api/help` / binary diagnostics); `Animate blocked tabs` toggle (`reference/mac-settings.md:48`). | **ADOPT** | (1) Install `queue.createEffectScheduler()` (`clients/web/core/queue.ts:247`) globally: `P0` input/optimistic sync, `P1` active-view deltas coalesced 1×/rAF (latest-wins per entity), `P2` cache/IDB/prefetch in idle slices (`<= 8 ms/frame`). (2) Replace continuous `infinite` animations (`swarm-cat-bob`, `swarm-cat-tail`, `2× swarm-activity-pulse`) with compositor-only `steps()` / event-triggered motion paused when idle/hidden/reduced-motion. (3) Gate `backdrop-filter` behind `@supports` + low-power/reduced-transparency fallback. |
+| **X9** | **Optimistic reversible close (`undoable_for_secs` + `client.undo_close`) & serialized input lane:** User closes remove the pane immediately while the server parks the block up to `60-600 s` for instant `client.undo_close`; key/action/focus calls execute in arrival order while slow RPCs never head-of-line block later calls (`reference/api.md:129, 402`; `GET /api/help` `block.close`). | **ADOPT** | Apply optimistic UI + `5 s` undo-toast / outbox pattern consistently across task dismiss/archive/status/triage, flywheel finding triage, thread archive/mute, and diff comment resolve (`clients/web/core/state.ts` outbox overlay). Keep mutations on a dedicated unthrottled lane independent of the 4-slot read/prefetch semaphore. |
+| **X10** | **Built-in per-plugin runtime profiler (`rex.profile.{start,stop,callbacks}`):** Ships a 1 ms sampling + per-callback count/duration profiler directly in the plugin host (`reference/lua.md:51, 873-935`; `/rex/changelog`, `Rex Server 1.1.0-preview.3`, 2026-12-22) and enforces `<= 4 KiB` non-blocking logging (`reference/lua.md:870-871`). | **ADOPT** | Add lightweight, zero-overhead-when-idle per-plugin attribution counters in `clients/web/core/widgets.ts` + Workbench host (`imp.perf`: mount ms, effect flush count/ms, live DOM nodes, listeners, API calls/bytes, `304` ratio, prefetch hit rate, LoAF count) exposed to `imp ui perf` and the Flywheel `perf_hygiene` suite — pinpointing any regressing plugin by name. |
 | **X11** | **Dwell-intent switching, persistent dirty checkpoints (`~2 s`), & 8 MiB slow-consumer fence:** Drag-hover dwell switches tabs cleanly (`/rex/changelog`, `Rex for Windows 0.1.1-preview.62` Build 955, 2026-12-23); plugin state checkpoints ~2 s after mutation (`Rex Server 1.1.0-preview.3`, 2026-12-22, matching Impromptu's S2a dirty IDB checkpoint); connections `> 8 MiB` behind close cleanly and re-bootstrap rather than dropping events silently (`reference/api.md:959, 982`). | **ADAPT** | Use `80 ms` pointer-dwell / `pointerdown` / `120 ms` keyboard-focus dwell + trajectory guard in `@imp/core/prefetch` to pre-warm route chunks & L1 projections *before* click completion; preserve Impromptu's SSE `resync` + domain-rev incremental re-bootstrap (instead of full 27-read snapshot dump) on slow-consumer lag. |
 | **X12** | **Custom binary WebSocket transport, native GPU glyph atlas, & client-to-host direct mesh:** Custom multiplexed binary protocol + native Metal/D3D renderer + direct multi-host peer dialing (`/rex/updates`, *Make any machine feel like localhost*; `/rex/changelog`, `Rex for iOS 1.0.4` Build 2509, 2026-12-22), plus embedded `tsnet` (`reference/api.md:818`). | **SKIP** | Impromptu runs in standard browsers + `WKWebView` over HTTP/2 + SSE + JSON/gzip (`specs/mobile-native.md`, `specs/tailscale.md`). HTTP/2 multiplexing + SharedWorker SSE + pre-gzipped domain-rev caches achieve sub-`16 ms` local reads without breaking standard browser caching, `ETag`/`304`, `curl`/debuggability, or zero-`core/` boundaries. Embedded `tsnet` was already rejected in `specs/tailscale.md`. |
 
@@ -387,20 +387,20 @@ is partitioned against landed and in-flight work across both streams:
 ### 4.1 Already Landed (Do Not Re-Propose; Build Directly On Top)
 
 -   **Multi-tab & single-tab stall fixes (landed):** SharedWorker single-SSE mux
-    (`ui/core/host/sse_worker.ts`), single-tab quota/tab/nav/boot-snapshot stall
+    (`clients/web/core/host/sse_worker.ts`), single-tab quota/tab/nav/boot-snapshot stall
     fixes, closed `<imp-select>` lazy option mounting, and `<imp-feed>` /
     `<imp-scroll>` scroll-handler FSL removal.
 -   **`S1a`–`S1b` (`task-319`, `task-320`, done):** SQLite WAL read-only pool +
     tuned PRAGMAs (`packages/store`), inline `<= 16 KiB` `node.put` SSE bodies
-    with `body_omitted: true` above `16 KiB` (`ui/src/sse.rs:591-594`), and
-    batched `StoreRead::Snapshot` (`ui/core/host/store.ts:179`).
+    with `body_omitted: true` above `16 KiB` (`clients/web/src/sse.rs:591-594`), and
+    batched `StoreRead::Snapshot` (`clients/web/core/host/store.ts:179`).
 -   **`S2a`–`S2b` (`task-321`, `task-327`, done):** Incremental dirty IDB
     checkpoints, `O(N)` `encodeBootSnapshot`, seq-gated `hello` fast path
-    (`ui/core/state.ts:490`), indexed `createState`, sync L1 `peekPage` mirror,
+    (`clients/web/core/state.ts:490`), indexed `createState`, sync L1 `peekPage` mirror,
     `O(1)` LRU index, and active-channel `pagehide` flush (`offline_cache.ts`).
 -   **`S3a` (`task-338`, done):** HTTP/2 support, pre-gzipped immutable asset
     cache, auth-fenced `bfcache`/`ETag` on `GET /`, and route `modulepreload`
-    (`ui/src/asset_pack.rs:2357-2451`).
+    (`clients/web/src/asset_pack.rs:2357-2451`).
 -   **`S4a`–`S4c` (`task-340`, `task-341`, `task-342`, done):** Frame-0
     `peekPage` SWR + single-flight GETs in Flywheel, Tasks (with board-row
     detail seeding + 8-item LRU), and Swarm (with 8-item thread/agent LRU +
@@ -408,7 +408,7 @@ is partitioned against landed and in-flight work across both streams:
 -   **`S5a`–`S5c` (`task-328`, `task-339`, `task-343`, done):** Viewer-scoped
     weak ETags on `settings`/`mvp/plugins`/`feed`/`channels`/`waiting`/`inbox`/
     `tasks`, content-addressed blob thumbnail tiers + `ETag` on
-    `GET /api/blobs/{id}` (`ui/src/api_blobs.rs:101`, `ui/src/blobs.rs:119`),
+    `GET /api/blobs/{id}` (`clients/web/src/api_blobs.rs:101`, `clients/web/src/blobs.rs:119`),
     and removal of HTTP-mode `usage_events(2000)` read in Models UI.
 -   **`S6a` (`task-329`, done), `S7a` (`task-348`, done), & `S8` (`task-330`,
     done):** Lazy Settings section mounting + `content-visibility`; Diff Mode
@@ -429,7 +429,7 @@ is partitioned against landed and in-flight work across both streams:
     the full-store `Edges` dump), virtualized Tasks board lists + `O(N)`
     revision-tuple diffing, and shift-left verifier/microbench/CDP gates
     (`tools/verify/{doctor,perf_ratchet,test}.sh`, tightened
-    `tools/verify/perf_ratchet.toml`, `ui/tests/s2a_state_perf.test.ts`, and
+    `tools/verify/perf_ratchet.toml`, `clients/web/tests/s2a_state_perf.test.ts`, and
     `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`).
 
 ### 4.2 Landed Parallel Slices & Residual `M0`–`M3` Scope (Integrate & Verify)
@@ -440,11 +440,11 @@ is partitioned against landed and in-flight work across both streams:
 
 | In-Flight Slice | What It Solves | Residual Gap Our Spec Closes (Zero Overlap) |
 |---|---|---|
-| **Structural multi-tab lock-in** (in progress) | SharedWorker `<= 4` GET coalescer, incremental `ui/src/tasks_cache.rs`, `tokio::sync::broadcast` Store PubSub, SSE `chrome_summary` (`waiting`, `inbox`, `tasks`), `WatchFilter`, hides raw `sync.lastSeq`. | Extends `chrome_summary` to `flywheel`/`agents`/`quota`/`diff`/`channels` badges (kills 7×/15 s Flywheel poll + cold `models/catalog`); adds `trace_delta` lease filter (`90.2%` of SSE); adds priority lanes so prefetch never starves foreground reads. |
+| **Structural multi-tab lock-in** (in progress) | SharedWorker `<= 4` GET coalescer, incremental `clients/web/src/tasks_cache.rs`, `tokio::sync::broadcast` Store PubSub, SSE `chrome_summary` (`waiting`, `inbox`, `tasks`), `WatchFilter`, hides raw `sync.lastSeq`. | Extends `chrome_summary` to `flywheel`/`agents`/`quota`/`diff`/`channels` badges (kills 7×/15 s Flywheel poll + cold `models/catalog`); adds `trace_delta` lease filter (`90.2%` of SSE); adds priority lanes so prefetch never starves foreground reads. |
 | **`S3b` (`task-346`) & `S3c` (`task-349`)** | SW `navigationPreload` + hot-reload rollover; server-side coarse pre-gzipped ESM chunk packing (`141 -> ~8-12` chunks). | Adds dynamic `import()` splitting of `settings.ts`/`omnibox.ts`/`feedback.ts` (`786.8 KB` raw) out of `shell.ts`, build-time minification/dead-code strip of the `5.95 MB` plugin JS, active-route-only plugin CSS, and `GET /` `SHELL_STORE_CACHE` decoupling from `db_stamp` (`495 ms -> < 5 ms`). |
 | **`S4d` (`task-345`) & `S6c` (`task-344`)** | Keep-alive `[[ui.pages]]` split panes, inactive `content-visibility`, pause hidden `ResizeObserver`s, active-page-only boot, deferred `hydrateSettings`. | Caps warm-frozen views at `K = 2` LRU with full reactive subscription hibernation (`AbortController` teardown -> `< 64 KB` L1 state) so visiting 10+ plugin pages never grows DOM to `9k+` or listeners to `7k+`; skips no-op resize on unhide; splits `/api/settings` values (`< 8 KB`) from schema docs (`432 KB`). |
-| **`S5d` (`task-347`) & `S5e` (`task-355`)** | Abort-safe single-flight GET dedup in `ui/core/host/client.ts`; Swarm inline attachment thumbnails + bounded thread/agent prefetch. | Extends thumbnail URLs to Workbench attachment tray, Tasks detail, and `offline_cache.ts:3394` IDB blob caching (never cache multi-MB originals during passive browse); unifies Swarm (`S5e`) and landed Diff (`S7a` / `task-348`) prefetch onto shared `@imp/core/prefetch` budget/abort/cellular governor. |
-| **`S6b` (`task-350`) & `S9` (`task-378`, parent `task-318`)** | Virtualized Tasks board lists + `O(N)` revision-tuple diffing; `S9` lands shift-left static/ratchet tightening (`tools/verify/{doctor,perf_ratchet}.sh` + `tools/verify/perf_ratchet.toml`), `ui/tests/s2a_state_perf.test.ts` wiring in `tools/verify/test.sh`, and real-server desktop + `4×`-CPU mobile CDP perf/zero-flash/security gates in `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`. | Extends virtualization + CSS containment + event delegation to Swarm feed/agents (`792 ms` switch, `38/40` slow scroll frames), generalizes `@imp/core/prefetch` to nav items, channels, threads, tasks, and flywheel rows, and adds `M3.2` 30-plugin scale simulation plus `M3.3`–`M3.4` PromoteTrain & `perf_hygiene` tiers. |
+| **`S5d` (`task-347`) & `S5e` (`task-355`)** | Abort-safe single-flight GET dedup in `clients/web/core/host/client.ts`; Swarm inline attachment thumbnails + bounded thread/agent prefetch. | Extends thumbnail URLs to Workbench attachment tray, Tasks detail, and `offline_cache.ts:3394` IDB blob caching (never cache multi-MB originals during passive browse); unifies Swarm (`S5e`) and landed Diff (`S7a` / `task-348`) prefetch onto shared `@imp/core/prefetch` budget/abort/cellular governor. |
+| **`S6b` (`task-350`) & `S9` (`task-378`, parent `task-318`)** | Virtualized Tasks board lists + `O(N)` revision-tuple diffing; `S9` lands shift-left static/ratchet tightening (`tools/verify/{doctor,perf_ratchet}.sh` + `tools/verify/perf_ratchet.toml`), `clients/web/tests/s2a_state_perf.test.ts` wiring in `tools/verify/test.sh`, and real-server desktop + `4×`-CPU mobile CDP perf/zero-flash/security gates in `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`. | Extends virtualization + CSS containment + event delegation to Swarm feed/agents (`792 ms` switch, `38/40` slow scroll frames), generalizes `@imp/core/prefetch` to nav items, channels, threads, tasks, and flywheel rows, and adds `M3.2` 30-plugin scale simulation plus `M3.3`–`M3.4` PromoteTrain & `perf_hygiene` tiers. |
 
 <!-- mdformat on -->
 
@@ -453,7 +453,7 @@ is partitioned against landed and in-flight work across both streams:
 ### 4.3 Net-New Gaps Discovered by This Dive (Not Covered by Any `S1`–`S9` Card)
 
 1.  **Rendering gaps:** (a) Unwired `P0/P1/P2` `createEffectScheduler`
-    (`ui/core/queue.ts:247`) -> synchronous effect cascades on every
+    (`clients/web/core/queue.ts:247`) -> synchronous effect cascades on every
     `MessagePort.onmessage` (`22` idle LoAFs in `15 s`); (b) missing
     `contain: layout style` on feed/message/list/table rows (`38/40` scroll
     frames `> 16.7 ms`, `844.7 ms` `RecalcStyle`); (c) `agents` view building
@@ -468,12 +468,12 @@ is partitioned against landed and in-flight work across both streams:
     `swarm.task_dispatch.state` rewritten 5,144× and fetched/re-fetched by UI;
     (b) 11 unbounded `queryNodes` in `packages/swarm/ui/`, silent `limit` drop
     on
-    `orderBy` in `ui/core/host/store.ts:62`, unsorted `anyTags` duplicate reads,
+    `orderBy` in `clients/web/core/host/store.ts:62`, unsorted `anyTags` duplicate reads,
     duplicate 27-read boot Snapshot (`8.96 MB` raw), 244 per-message `Edges`
     reads, `5,001`-row `message_reactions` table dump (`reactions.ts:78`),
     redundant `fetchBootstrap` (`shell.ts:5664`), and full-table `Edges` dump
     (`shell.ts:6950`, `1.05 MB` raw × 2); (c) `store_weak_etag` mixing global
-    `meta.head_seq` (`ui/src/server.rs:1544`) -> `0%` `304` on live Store +
+    `meta.head_seq` (`clients/web/src/server.rs:1544`) -> `0%` `304` on live Store +
     compute-before-`304` (`server.rs:1656-1696`, `api_agents.rs:812-825`); (d)
     `now_ms` busting `/api/flywheel/health` ETag and missing ETags on
     `/api/{agents,diff/changes,views/classes,attachments/recent}`; (e) `GET /`
@@ -498,7 +498,7 @@ is partitioned against landed and in-flight work across both streams:
     (`114 KiB` gz, L2145), per-module `@imp/{core,components}` (`12 KiB` gz,
     L2144/2198), `<imp-plot>` (`18 KiB` gz, L2172), and packed + `<imp-shell>`
     boot closure (`30 KiB` gz, L3504–3759), and
-    `ui/tests/invariants{,_cdp}.test.ts` (L3269–3271) gates
+    `clients/web/tests/invariants{,_cdp}.test.ts` (L3269–3271) gates
     scroll/focus/composer/overflow/XSS — but **zero gates exist** on plugin
     bundle bytes (`5.95 MB` accumulated!), cold request count (`186`), boot
     decoded JSON (`11 MB`), unbounded `POST /api/read` queries, per-view DOM
@@ -527,11 +527,11 @@ independently verifiable CLs:
 
 | Slice | Title & Concrete Change | Disjoint File Scope | Expected Measured Delta |
 |---|---|---|---|
-| **`M0.1`** | **Kill the `11 MB` boot `POST /api/read` explosion:** (a) Split `swarm.task_dispatch.state` (`1.43 MiB` / `1,463,753 B`) so the state node stores only compact breaker/cursor metadata (`<= 2 KiB`) and per-task dispatch records live in a bounded table/keyspace; (b) delete `shell.ts:6950` full-table `Edges({src:null,dst:null,kind:null})` (`1.05 MB` raw × 2) and redundant `fetchBootstrap` (`shell.ts:5664`), using feed/thread/task embedded edge summaries + scoped `Edges` reads; (c) in `ui/core/host/store.ts:62,195,212`, canonical-sort `tags`/`anyTags`/`excludeTags`, forward `limit` + `order_by` (stop stripping `limit: 16`!), prevent duplicate boot+connect Snapshot firing, and skip `body_omitted` `Node` follow-up reads for unwatched IDs; (d) drop eager unbounded `queryNodes` in `packages/swarm/ui/{index,feed,agents_pet,reactions}.ts` (lazy-hydrate omnibox search on `Cmd+K` open; derive pet mood from `agents` + `chrome_summary`; rely on `/api/feed` embedded reactions instead of `REACTION_QUERY_LIMIT = 5000`). | `packages/swarm/src/task_dispatch.rs`, `ui/core/host/store.ts`, `packages/store/src/{backend,sqlite,memory}.rs`, `packages/workbench/ui/shell.ts` (edge/bootstrap deletion only), `packages/swarm/ui/{index,feed,agents_pet,reactions,bus}.ts` | Boot API wire **`1,688 KB -> < 110 KB` (`-93%`)**; decoded JSON **`11.0 MB -> < 350 KB` (`-97%`)**; eliminates `417 ms` boot LoAF and `22` idle `host/store.js` LoAFs; `POST /api/read` sub-reads `335 -> <= 4`. |
-| **`M0.2`** | **Rail-badge diet, active-route-only plugin import & `trace_delta` lease gating:** (a) Extend SSE `chrome_summary` with `flywheel_needs_you`, `quota_top` (`{pct, window, health}`), `agents_counts` (`{working, idle, online}`), and `diff_attention`; remove cold-boot `flywheel`/`models`/`tasks` badge fetches (kills `7×/15 s` idle `/api/flywheel/dashboard` poll in `packages/flywheel/ui/index.ts:261-283, 3952` and cold `1,045 ms` `/api/models/catalog` in `packages/models/ui/index.ts:771`), gate `shell.ts:13595-13624` cold `import(entry.entryUrl)` + stylesheet attach to the active page's plugin (sequencing cleanly after `S6c`/`task-344`), and deduplicate `2×` `/api/inbox?kind=tool_access_request` (`approvals.ts:194`); (b) default `/api/events` to `traces=0` and add SharedWorker `trace_subscribe` ref-counting so `ui/src/sse.rs:915` emits `trace_delta` only for actively inspected agent/session scopes. | `ui/src/sse.rs`, `ui/core/host/sse_worker.ts`, `packages/flywheel/ui/index.ts`, `packages/models/ui/index.ts`, `packages/workbench/ui/approvals.ts` (+ 15-line loader gate in `shell.ts:13595-13624` sequenced after `M0.1`/`S6c`) | Idle 15 s bg GETs **`12 -> 0`**, idle SSE frames **`16.8/s -> <= 1.5/s` (`-91%`)**, idle CPU **`21.6% -> < 2%`**; drops `1,045 ms` `/api/models/catalog` + `2.37 MB` (`2,422.1 KB`) raw inactive Ring 1 plugin JS (`flywheel` + `models` + `tasks` + `diff` + `views` + `agents`) from cold `chat` boot. |
-| **`M0.3`** | **Fix broken ETags, WAL-busted `GET /`, & wall-clock churn:** (a) Remove `meta.head_seq` from `store_weak_etag` (`ui/src/server.rs:1544`), preserving `(store_id, store_uid, viewer_scope, schema_version, content_hash)` (`server.rs:1546` already hashes the full serialized response body) and stripping `as_of_seq` on `/api/waiting` + `now_ms` on `/api/flywheel/health` (emit `X-Imp-Server-Now-Ms` header instead); (b) remove `hit.db_stamp == cur_db` from `load_shell_store_state_cached` (`ui/src/asset_pack.rs:2107`), invalidating strictly on `(mvp_epoch, registry_rev, frontend_gen, cfg_stamp_hash)` — bumping `mvp_epoch` immediately on in-process plugin/channel/config writes *and*, for out-of-process CLI SQLite mutations, coupling a bounded `2 s` TTL probe (checked only when `cur_db != hit.checked_db_stamp`) against a single-key `shell_registry_rev` stamp maintained by plugin/channel/config Store commits so external CLI updates surface within `<= 2 s` while heartbeats/messages/traces never invalidate `SHELL_STORE_CACHE`; (c) cache `collect_plugin_model_catalog` (`ui/src/api_agents.rs:813`) behind config+model-table rev + pre-check `If-None-Match`; (d) add viewer-scoped weak ETags to `/api/{agents,diff/changes,views/classes,attachments/recent}`. | `ui/src/{server,asset_pack,api,api_agents,api_flywheel_health_hot,diff_rpc,views_rpc,api_attachments}.rs` | `GET /` **`495 ms -> < 5 ms`** (`304: 155 ms -> < 1.5 ms`); `/api/models/catalog` **`609 ms -> < 3 ms`**; warm `304` hit rate **`7.7% -> >= 90%`**; warm API wire **`1,406 KB -> < 15 KB`**. |
-| **`M0.4`** | **Defer non-critical boot work, lazy-split Workbench chrome & kill warm `0.1000` CLS:** (a) Dynamic-`import()` `./settings` (`261.4 KB`), `./feedback` (`215.1 KB`), and `./omnibox` modal body (`310.3 KB`; keep tiny `< 12 KB` trigger/bar stub) in `packages/workbench/ui/shell.ts:117,177,196`, and split `GET /api/settings?view=values` (`< 8 KB`) from `?view=schema` (`432 KB`, loaded only when Settings opens); (b) move `offline_cache.ts` `indexedDB.databases()` orphan/quota sweep to `requestIdleCallback` (`>= 5 s` post-interactive, kills `145.2 ms` warm LoAF); (c) reserve fixed intrinsic geometry + SSR/L1-seeded rail badges & topbar to reduce warm `CLS` from `0.1000` to `<= 0.005`; (d) wire `?thumb=` tiers in Workbench attachment tray, Tasks detail, and `offline_cache.ts:3394` (coordinates cleanly with `S5e` in Swarm). | `packages/workbench/ui/{shell,offline_cache,omnibox,settings,feedback,topbar,bottombar}.ts`, `packages/tasks/ui/index.ts`, `ui/src/api_settings.rs` | Drops **`786.8 KB` raw JS** + **`432 KB` raw settings JSON** off cold `/`; warm CLS **`0.1000 -> <= 0.005`**; scroll blob wire **`3.32 MB -> < 220 KB` (`-93%`)**; IDB post-tour **`14.3 MB -> < 4 MB`**. |
-| **`M0.5`** | **Fast `/api/feed` + inline body truncation + CSS row containment:** (a) Profile & index/cache hot first-page `query_channel_feed_with_opts` (`ui/src/api_feed.rs:607`) with a per-channel event-invalidated `FeedHeadCache` (modeled on `ui/src/tasks_cache.rs`) and cap inline `body` at `16 KiB` (`body_truncated: true`, `body_bytes`, lazy `GET /api/nodes/{id}/body` on expand); (b) add `contain: layout style` (and `content-visibility: auto; contain-intrinsic-block-size: auto <px>` on offscreen feed cards) in `ui/components/{feed,message,list,table}.css` and `packages/swarm/ui/{feed,agents}.css`; (c) pause/step-cap infinite ambient animations (`swarm-cat-{bob,tail}`, `swarm-activity-pulse`) and fix `agents` view `792 ms` switch via delegated listeners + incremental/virtualized row render + deduped catalog/pools reads. | `ui/src/api_feed.rs`, `ui/components/{feed,message,list,table}.css`, `packages/swarm/ui/{feed,agents,agents_pet}.{ts,css}` | `/api/feed` **`894-1,224 ms -> < 8 ms`** (`imp::flywheel` `855 KB -> < 60 KB`); `agents` switch **`792 ms -> < 45 ms`** (revisit **`325 ms -> < 16 ms`**), listeners **`6,770 -> < 800`**; scroll `p95` **`72.6 ms -> <= 12 ms`**. |
+| **`M0.1`** | **Kill the `11 MB` boot `POST /api/read` explosion:** (a) Split `swarm.task_dispatch.state` (`1.43 MiB` / `1,463,753 B`) so the state node stores only compact breaker/cursor metadata (`<= 2 KiB`) and per-task dispatch records live in a bounded table/keyspace; (b) delete `shell.ts:6950` full-table `Edges({src:null,dst:null,kind:null})` (`1.05 MB` raw × 2) and redundant `fetchBootstrap` (`shell.ts:5664`), using feed/thread/task embedded edge summaries + scoped `Edges` reads; (c) in `clients/web/core/host/store.ts:62,195,212`, canonical-sort `tags`/`anyTags`/`excludeTags`, forward `limit` + `order_by` (stop stripping `limit: 16`!), prevent duplicate boot+connect Snapshot firing, and skip `body_omitted` `Node` follow-up reads for unwatched IDs; (d) drop eager unbounded `queryNodes` in `packages/swarm/ui/{index,feed,agents_pet,reactions}.ts` (lazy-hydrate omnibox search on `Cmd+K` open; derive pet mood from `agents` + `chrome_summary`; rely on `/api/feed` embedded reactions instead of `REACTION_QUERY_LIMIT = 5000`). | `packages/swarm/src/task_dispatch.rs`, `clients/web/core/host/store.ts`, `packages/store/src/{backend,sqlite,memory}.rs`, `packages/workbench/ui/shell.ts` (edge/bootstrap deletion only), `packages/swarm/ui/{index,feed,agents_pet,reactions,bus}.ts` | Boot API wire **`1,688 KB -> < 110 KB` (`-93%`)**; decoded JSON **`11.0 MB -> < 350 KB` (`-97%`)**; eliminates `417 ms` boot LoAF and `22` idle `host/store.js` LoAFs; `POST /api/read` sub-reads `335 -> <= 4`. |
+| **`M0.2`** | **Rail-badge diet, active-route-only plugin import & `trace_delta` lease gating:** (a) Extend SSE `chrome_summary` with `flywheel_needs_you`, `quota_top` (`{pct, window, health}`), `agents_counts` (`{working, idle, online}`), and `diff_attention`; remove cold-boot `flywheel`/`models`/`tasks` badge fetches (kills `7×/15 s` idle `/api/flywheel/dashboard` poll in `packages/flywheel/ui/index.ts:261-283, 3952` and cold `1,045 ms` `/api/models/catalog` in `packages/models/ui/index.ts:771`), gate `shell.ts:13595-13624` cold `import(entry.entryUrl)` + stylesheet attach to the active page's plugin (sequencing cleanly after `S6c`/`task-344`), and deduplicate `2×` `/api/inbox?kind=tool_access_request` (`approvals.ts:194`); (b) default `/api/events` to `traces=0` and add SharedWorker `trace_subscribe` ref-counting so `clients/web/src/sse.rs:915` emits `trace_delta` only for actively inspected agent/session scopes. | `clients/web/src/sse.rs`, `clients/web/core/host/sse_worker.ts`, `packages/flywheel/ui/index.ts`, `packages/models/ui/index.ts`, `packages/workbench/ui/approvals.ts` (+ 15-line loader gate in `shell.ts:13595-13624` sequenced after `M0.1`/`S6c`) | Idle 15 s bg GETs **`12 -> 0`**, idle SSE frames **`16.8/s -> <= 1.5/s` (`-91%`)**, idle CPU **`21.6% -> < 2%`**; drops `1,045 ms` `/api/models/catalog` + `2.37 MB` (`2,422.1 KB`) raw inactive Ring 1 plugin JS (`flywheel` + `models` + `tasks` + `diff` + `views` + `agents`) from cold `chat` boot. |
+| **`M0.3`** | **Fix broken ETags, WAL-busted `GET /`, & wall-clock churn:** (a) Remove `meta.head_seq` from `store_weak_etag` (`clients/web/src/server.rs:1544`), preserving `(store_id, store_uid, viewer_scope, schema_version, content_hash)` (`server.rs:1546` already hashes the full serialized response body) and stripping `as_of_seq` on `/api/waiting` + `now_ms` on `/api/flywheel/health` (emit `X-Imp-Server-Now-Ms` header instead); (b) remove `hit.db_stamp == cur_db` from `load_shell_store_state_cached` (`clients/web/src/asset_pack.rs:2107`), invalidating strictly on `(mvp_epoch, registry_rev, frontend_gen, cfg_stamp_hash)` — bumping `mvp_epoch` immediately on in-process plugin/channel/config writes *and*, for out-of-process CLI SQLite mutations, coupling a bounded `2 s` TTL probe (checked only when `cur_db != hit.checked_db_stamp`) against a single-key `shell_registry_rev` stamp maintained by plugin/channel/config Store commits so external CLI updates surface within `<= 2 s` while heartbeats/messages/traces never invalidate `SHELL_STORE_CACHE`; (c) cache `collect_plugin_model_catalog` (`clients/web/src/api_agents.rs:813`) behind config+model-table rev + pre-check `If-None-Match`; (d) add viewer-scoped weak ETags to `/api/{agents,diff/changes,views/classes,attachments/recent}`. | `clients/web/src/{server,asset_pack,api,api_agents,api_flywheel_health_hot,diff_rpc,views_rpc,api_attachments}.rs` | `GET /` **`495 ms -> < 5 ms`** (`304: 155 ms -> < 1.5 ms`); `/api/models/catalog` **`609 ms -> < 3 ms`**; warm `304` hit rate **`7.7% -> >= 90%`**; warm API wire **`1,406 KB -> < 15 KB`**. |
+| **`M0.4`** | **Defer non-critical boot work, lazy-split Workbench chrome & kill warm `0.1000` CLS:** (a) Dynamic-`import()` `./settings` (`261.4 KB`), `./feedback` (`215.1 KB`), and `./omnibox` modal body (`310.3 KB`; keep tiny `< 12 KB` trigger/bar stub) in `packages/workbench/ui/shell.ts:117,177,196`, and split `GET /api/settings?view=values` (`< 8 KB`) from `?view=schema` (`432 KB`, loaded only when Settings opens); (b) move `offline_cache.ts` `indexedDB.databases()` orphan/quota sweep to `requestIdleCallback` (`>= 5 s` post-interactive, kills `145.2 ms` warm LoAF); (c) reserve fixed intrinsic geometry + SSR/L1-seeded rail badges & topbar to reduce warm `CLS` from `0.1000` to `<= 0.005`; (d) wire `?thumb=` tiers in Workbench attachment tray, Tasks detail, and `offline_cache.ts:3394` (coordinates cleanly with `S5e` in Swarm). | `packages/workbench/ui/{shell,offline_cache,omnibox,settings,feedback,topbar,bottombar}.ts`, `packages/tasks/ui/index.ts`, `clients/web/src/api_settings.rs` | Drops **`786.8 KB` raw JS** + **`432 KB` raw settings JSON** off cold `/`; warm CLS **`0.1000 -> <= 0.005`**; scroll blob wire **`3.32 MB -> < 220 KB` (`-93%`)**; IDB post-tour **`14.3 MB -> < 4 MB`**. |
+| **`M0.5`** | **Fast `/api/feed` + inline body truncation + CSS row containment:** (a) Profile & index/cache hot first-page `query_channel_feed_with_opts` (`clients/web/src/api_feed.rs:607`) with a per-channel event-invalidated `FeedHeadCache` (modeled on `clients/web/src/tasks_cache.rs`) and cap inline `body` at `16 KiB` (`body_truncated: true`, `body_bytes`, lazy `GET /api/nodes/{id}/body` on expand); (b) add `contain: layout style` (and `content-visibility: auto; contain-intrinsic-block-size: auto <px>` on offscreen feed cards) in `clients/web/components/{feed,message,list,table}.css` and `packages/swarm/ui/{feed,agents}.css`; (c) pause/step-cap infinite ambient animations (`swarm-cat-{bob,tail}`, `swarm-activity-pulse`) and fix `agents` view `792 ms` switch via delegated listeners + incremental/virtualized row render + deduped catalog/pools reads. | `clients/web/src/api_feed.rs`, `clients/web/components/{feed,message,list,table}.css`, `packages/swarm/ui/{feed,agents,agents_pet}.{ts,css}` | `/api/feed` **`894-1,224 ms -> < 8 ms`** (`imp::flywheel` `855 KB -> < 60 KB`); `agents` switch **`792 ms -> < 45 ms`** (revisit **`325 ms -> < 16 ms`**), listeners **`6,770 -> < 800`**; scroll `p95` **`72.6 ms -> <= 12 ms`**. |
 
 <!-- mdformat on -->
 
@@ -543,7 +543,7 @@ Turns `M0`'s point fixes into structural guarantees across every route and
 plugin:
 
 -   **`M1.1` — Server `DomainRevTable` + `O(1)` Pre-Query `304` + Single-RTT
-    `GET /api/boot` (`ui/src/{rev_table,server,api_boot,sse}.rs`):** `[planned]`
+    `GET /api/boot` (`clients/web/src/{rev_table,server,api_boot,sse}.rs`):** `[planned]`
     Maintain atomic `u64` domain revisions per mounted Store updated directly
     from the Store commit broadcast hook (plus reconciliation when the Store
     tailer observes out-of-process SQLite commits): task commits bump `tasks` (+
@@ -566,7 +566,7 @@ plugin:
     schema_version, domain_revs, viewer_revs, chrome_summary, active_seed }` in
     one multiplexed response (`<= 60 KB` gz).
 -   **`M1.2` — Unified 3-Tier Client Read-Model Cache with `domain_rev`
-    Coherence (`ui/core/{state,idb,sw}.ts`,
+    Coherence (`clients/web/core/{state,idb,sw}.ts`,
     `packages/workbench/ui/offline_cache.ts`):** `[planned]` Formalize L1 (sync
     in-memory projection map, hard `16 MB` byte- accounted LRU, `0 ms` frame-0
     lookup) -> L2 (scoped IndexedDB `imp-ui-v2` data `<= 24 MB` + thumb-only
@@ -581,7 +581,7 @@ plugin:
     exceeds held, L1 paints immediately on frame 0 and coalesces one conditional
     background GET through the SharedWorker.
 -   **`M1.3` — Per-Plugin Minified Entry Bundles + Lazy Plugin CSS
-    (`ui/scripts/build_frontend.sh`, `ui/src/asset_pack.rs`):** `[planned]`
+    (`clients/web/scripts/build_frontend.sh`, `clients/web/src/asset_pack.rs`):** `[planned]`
     Complement or unify with `S3c` (`task-349`): emit deterministic minified +
     source-mapped entry bundles (`@imp/theme`, `@imp/core`,
     `@imp/components-shell`, `@imp/components-extra`, plus one hashed
@@ -591,9 +591,9 @@ plugin:
     (`<= 40 KB` gz vs `10` sheets / `113 KB`); inactive plugin JS and CSS load
     strictly on route activation or `M2.1` intent prefetch.
 -   **`M1.4` — Global `P0/P1/P2` Frame Scheduler + 3-State View Hibernation
-    (`ui/core/{queue,reactive,widgets}.ts`,
+    (`clients/web/core/{queue,reactive,widgets}.ts`,
     `packages/workbench/ui/{shell,pages}.ts`):** `[planned]` Wire
-    `queue.createEffectScheduler()` (`ui/core/queue.ts:247`) into Workbench
+    `queue.createEffectScheduler()` (`clients/web/core/queue.ts:247`) into Workbench
     runtime: `P0` synchronous user input & optimistic commits; `P1` active-view
     signal effects flushed once per `rAF` with per-entity latest-wins
     coalescing; `P2` L2 IDB checkpoints, offscreen hydration, and prefetch in
@@ -607,7 +607,7 @@ plugin:
 ### 5.3 `M2` — Intent Prefetching, Universal Optimistic UX & Mobile Polish (3–5 Days)
 
 -   **`M2.1` — `@imp/core/prefetch` Speculative Prefetch Scheduler
-    (`ui/core/prefetch.ts`, `<= 3 KiB` stripped-gz):** `[planned]` Single
+    (`clients/web/core/prefetch.ts`, `<= 3 KiB` stripped-gz):** `[planned]` Single
     shared, plugin-agnostic scheduler integrated with `ImpClient` and the
     SharedWorker semaphore:
     -   **Triggers:** (1) `intent(key, loader, opts)` on pointer enter with
@@ -643,7 +643,7 @@ plugin:
     intent; Diff Mode migrates landed `S7a` (`task-348`) onto
     `@imp/core/prefetch`.
 -   **`M2.3` — Universal Optimistic Mutations & `5 s` Undo
-    (`packages/{tasks,flywheel,diff,workbench}/ui/`, `ui/core/state.ts`):**
+    (`packages/{tasks,flywheel,diff,workbench}/ui/`, `clients/web/core/state.ts`):**
     `[planned]` Route all reversible user mutations through the causal outbox
     overlay (`specs/offline.md` §5): task status/priority/owner/triage/accept/
     dismiss, approval respond, flywheel finding acknowledge/snooze/card, diff
@@ -652,12 +652,12 @@ plugin:
     `clientOpId` + revision without row flicker, and roll back cleanly on `409`
     with an actionable conflict toast.
 -   **`M2.4` — Mobile / `WKWebView` & Remote-Tailnet Fast Path
-    (`mobile/{ios,src}/`, `packages/workbench/ui/ios_shell_warm.ts`,
-    `ui/core/prefetch.ts`):** `[planned]` Touch `touchstart` intent promotion
+    (`clients/mobile/{ios,src}/`, `packages/workbench/ui/ios_shell_warm.ts`,
+    `clients/web/core/prefetch.ts`):** `[planned]` Touch `touchstart` intent promotion
     (with scroll-slop cancel on `touchmove > 8 px`), cellular-aware prefetch
     suppression (bridging iOS `NWPath.isConstrained` /
-    `ProcessInfo.isLowPowerModeEnabled` from `mobile/ios/` into the
-    `mobile/src/` + `@imp/core/prefetch` runtime), adaptive `backdrop-filter`
+    `ProcessInfo.isLowPowerModeEnabled` from `clients/mobile/ios/` into the
+    `clients/mobile/src/` + `@imp/core/prefetch` runtime), adaptive `backdrop-filter`
     reduction on low-power/software-composited devices, strict `<= 35 MB` JS
     heap + `<= 32 MB` thumbnail-only blob ceiling, and `1`-RTT `GET /api/boot`
     validation under simulated `40 ms` / `120 ms` tailnet RTT + `4×` CPU
@@ -667,7 +667,7 @@ plugin:
 
 Ships the full audit stack in §6 (fulfilling `S9` under parent `task-318`:
 `M3.1` static `doctor.sh` + `tools/verify/perf_ratchet.toml`; `M3.2` hermetic
-`ui/tests/perf_budgets_cdp.test.ts` including multi-tab, 40 ms RTT, 4× CPU
+`clients/web/tests/perf_budgets_cdp.test.ts` including multi-tab, 40 ms RTT, 4× CPU
 mobile, and 30-plugin scale simulation; `M3.3` PromoteTrain canary gate in
 `packages/flywheel/src/promote_train.rs:775`; `M3.4` per-plugin runtime profiler
 `imp.perf` + scheduled Flywheel `perf_hygiene` HealthSuite in
@@ -689,10 +689,10 @@ All six design decisions (`OD-1`–`OD-6`) were approved by the owner on
 |---|---|---|---|
 | **`OD-1`** | **JS chunking strategy** | **(A)** Minimal zero-runtime-dep bundling via existing build toolchain into `@imp/{theme,core,components-shell,components-extra}` + 1 minified `entry.bundle.js` per plugin + source maps; **(B)** server-side concat packing only (`S3c`), no minification; **(C)** single monolithic app bundle. | **(A)** — preserves strict plugin ABI, importmap isolation, hot-reload per plugin, and `sync_web.sh` mobile parity while shrinking cold JS `1,755 KB -> <= 220 KB` gz and requests `157 -> <= 6`. (Unifies cleanly with `S3c`.) |
 | **`OD-2`** | **Inactive page keep-alive count (`K`)** | **(A)** `K = 2` warm-frozen LRU + L1-retained hibernation for older pages; **(B)** keep all visited pages in DOM with `content-visibility: hidden`; **(C)** `K = 0` (always destroy DOM, rely on L1). | **(A) `K = 2`** (desktop) / **`K = 1`** (mobile) — ping-ponging between a user's 2–3 active views is literally 0-allocation `< 4 ms`, while a 15-plugin session never exceeds `<= 2,500` total nodes or `50 MB` heap. |
-| **`OD-3`** | **Production vs hot-reload Service Worker caching** | **(A)** Production (`hot_reload = false`, default for deployed & Tailscale hosts) enables full SW L3 shell + immutable asset cache; dev (`hot_reload = true`) keeps SW off for shell HTML (`ui/core/sw.ts:169`) and relies on HTTP immutable asset cache + `< 5 ms` `GET /` `304`; **(B)** enable SW in `hot_reload` mode too. | **(A)** — zero stale-shell hazard during live UI hacking, instant `0`-ms offline-capable shell in production and PWA/Tailscale use; enforce `hot_reload = false` on non-dev production launches. |
+| **`OD-3`** | **Production vs hot-reload Service Worker caching** | **(A)** Production (`hot_reload = false`, default for deployed & Tailscale hosts) enables full SW L3 shell + immutable asset cache; dev (`hot_reload = true`) keeps SW off for shell HTML (`clients/web/core/sw.ts:169`) and relies on HTTP immutable asset cache + `< 5 ms` `GET /` `304`; **(B)** enable SW in `hot_reload` mode too. | **(A)** — zero stale-shell hazard during live UI hacking, instant `0`-ms offline-capable shell in production and PWA/Tailscale use; enforce `hot_reload = false` on non-dev production launches. |
 | **`OD-4`** | **Default `trace_delta` streaming policy** | **(A)** Strict opt-in lease (`traces=0` default; full thoughts/tool calls stream only for inspected agent/session; compact 1-line `active_form` throttled `<= 1 Hz` in agent summary); **(B)** always stream coalesced `trace_delta` at `1 Hz` for all 20+ agents. | **(A)** — cuts `90.2%` of idle SSE traffic immediately while keeping full-fidelity real-time thought/tool streaming the instant an agent/trace pane opens. |
 | **`OD-5`** | **Inline feed/node body cap** | **(A)** `16 KiB` inline (matching `S1b`'s `MAX_NODE_PUT_INLINE_BODY_BYTES`) + lossless lazy expand via `/api/nodes/{id}/body`; **(B)** `64 KiB` inline. | **(A) `16 KiB`** — matches `S1b`, renders 99%+ of messages in full on frame 0, and bounds a 75-message feed page strictly below `128 KiB` raw even with multi-hundred-KB logs. |
-| **`OD-6`** | **Ratchet tightening policy (`tools/verify/perf_ratchet.toml`)** | **(A)** Hard block on any ceiling breach; auto-tighten ratchets when a metric improves by `>= 10%` (keeping `5%` noise headroom on timings, `0%` on deterministic counts/bytes); raising any ceiling requires an explicit `[ratchet-waiver]` reason + owner approval (mirroring `ui/tests/invariants*.test.ts` write-guard in `tools/verify/doctor.sh:475-477, 761-804`); **(B)** advisory warnings on timing budgets. | **(A)** — deterministic counts/bytes (`0%` slack) in `doctor.sh` + hermetic CDP, timing ratchets with `5%` headroom in PromoteTrain + Flywheel `perf_hygiene`. |
+| **`OD-6`** | **Ratchet tightening policy (`tools/verify/perf_ratchet.toml`)** | **(A)** Hard block on any ceiling breach; auto-tighten ratchets when a metric improves by `>= 10%` (keeping `5%` noise headroom on timings, `0%` on deterministic counts/bytes); raising any ceiling requires an explicit `[ratchet-waiver]` reason + owner approval (mirroring `clients/web/tests/invariants*.test.ts` write-guard in `tools/verify/doctor.sh:475-477, 761-804`); **(B)** advisory warnings on timing budgets. | **(A)** — deterministic counts/bytes (`0%` slack) in `doctor.sh` + hermetic CDP, timing ratchets with `5%` headroom in PromoteTrain + Flywheel `perf_hygiene`. |
 
 <!-- mdformat on -->
 
@@ -709,7 +709,7 @@ DOM nodes, 1 `:has()` rule, and 1 background poll over six months) requires
 enforcement tiers. All thresholds live in a single machine-readable
 `tools/verify/perf_ratchet.toml` (companion to `tools/verify/arch_ratchet.toml`,
 protected by the same pending-change owner-waiver guard as
-`ui/tests/invariants*.test.ts` in `tools/verify/doctor.sh:475-477, 761-804`).
+`clients/web/tests/invariants*.test.ts` in `tools/verify/doctor.sh:475-477, 761-804`).
 
 ### 6.1 Tier 1 — Static Pre-Commit & CI Gate (`tools/verify/doctor.sh --ui-only`, `< 3 s`, Deterministic, `0%` Flake)
 
@@ -734,7 +734,7 @@ Blocks every violating commit/CL before review:
         unpacked) is reported as informational telemetry (`--json`, `-v`) with
         no repo-wide ceiling so independent lazy UI features are gated strictly
         by cold `/`, per-plugin entry, and per-lazy-chunk budgets.
-2.  **Structural anti-pattern bans across `ui/` and `packages/*/ui/`:**
+2.  **Structural anti-pattern bans across `clients/web/` and `packages/*/ui/`:**
     -   Forbid static imports of lazy modules (`settings`, `feedback`, `omnibox`
         body, inactive plugin entries) from `boot.ts` / `shell.ts`.
     -   Forbid unbounded Store reads in UI TS: `Edges` with both `src: null` and
@@ -759,11 +759,11 @@ Blocks every violating commit/CL before review:
     -   Forbid forced-synchronous-layout reads (`offsetHeight`, `scrollHeight`,
         `getBoundingClientRect`, `getComputedStyle`) inside scroll handlers or
         interleaved after DOM writes in the same loop.
-    -   Forbid new `GET /api/*` routes in `ui/src/` returning JSON without
+    -   Forbid new `GET /api/*` routes in `clients/web/src/` returning JSON without
         either a `DomainRevTable` conditional `ETag` helper or an explicit
         allowlisted `no_store_json` annotation (for auth/nonce/one-shot routes).
 
-### 6.2 Tier 2 — Hermetic Chrome CDP Budget Suite (`ui/tests/perf_budgets_cdp.test.ts`, CI-Blocking)
+### 6.2 Tier 2 — Hermetic Chrome CDP Budget Suite (`clients/web/tests/perf_budgets_cdp.test.ts`, CI-Blocking)
 
 Runs against a deterministic seeded SQLite Store (**realistic scale fixture:**
 `2,000` messages across `8` channels incl. `5` `> 100 KiB` bodies and `20` image
@@ -847,8 +847,8 @@ infrastructure**:
     `(origin, instanceId, principalScope, storeId)`. On sign-out, principal
     switch, `401` refresh failure, or `store_uid` rotation: abort all in-flight
     reads/prefetches immediately, wipe L1 + L2 + SW caches, broadcast cross-tab
-    `AUTH_PURGED` (`ui/core/idb.ts:141` `onCrossTabPurge` +
-    `ui/core/sw.ts:170`), and render logged-out state across all tabs in
+    `AUTH_PURGED` (`clients/web/core/idb.ts:141` `onCrossTabPurge` +
+    `clients/web/core/sw.ts:170`), and render logged-out state across all tabs in
     `<= 250 ms` (`0` stale bytes surviving in memory, IDB, SW, `bfcache`, or
     prefetch queue).
 2.  **SWR vs authoritative server conflicts & deletion tombstones:** Frame-0 L1
@@ -888,9 +888,9 @@ infrastructure**:
 5.  **Strict plugin boundary & `@imp/core` discipline:** `@imp/core/prefetch`
     (`<= 3 KiB` gz) and scheduler/lifecycle hooks are 100% generic (zero plugin
     names, route IDs, or `/api/{feed,tasks,flywheel,...}` strings in
-    `ui/core/`); `core/` Rust crate gets `0` LOC; `DomainRevTable` keys support
+    `clients/web/core/`); `core/` Rust crate gets `0` LOC; `DomainRevTable` keys support
     `plugin:<name>:<scope>` so third-party/OOP plugins participate without
-    modifying `ui/src/` core tables; a misbehaving Ring 2/3 sandboxed
+    modifying `clients/web/src/` core tables; a misbehaving Ring 2/3 sandboxed
     `<imp-frame>` widget stays process/frame-isolated and subject to per-plugin
     `imp.perf` violation flags.
 6.  **30+ plugin accumulation & long-lived Store growth (`100k+` messages,

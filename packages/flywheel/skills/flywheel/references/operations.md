@@ -74,11 +74,11 @@ Runs on `store.commit.after` at `status:done` and via `flywheel_cleanup`
 Primitive (`core/`)       | Contract                                                                                                                            | Pairing
 ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------
 `Context` + `Extensions`  | `funcs`, `sources`, CoW `Extensions`, `StateFn`/`StatePutFn`, `RunDriver`, `ForkHook`, `fork()`, transactional `install()`, `run()` | `packages/turn/` (`Turn`, `Model`), `core/src/watch.rs` (`ConfigWatch<T>`)
-`Event` + `EventQueue`    | `{ kind, payload, priority, meta }`, priority-then-FIFO, single-event write-before-emit dispatch                                    | `packages/store_http/src/server.rs`, `ui/core/motion.ts`
-`Func` (`on` + `StateFn`) | `(Input, Option<StateFn>) -> BoxFut<Result<Output, String>>`, `OR` dispatch, `state_patch`                                          | `DoorClass` (`packages/turn/`), `ui/core/doors.ts`
-`Source`                  | Async producer pushing `Event`s until `CancellationToken`                                                                           | `packages/store/src/watcher.rs`, `packages/cron/`, `ui/core/host/store.ts`
+`Event` + `EventQueue`    | `{ kind, payload, priority, meta }`, priority-then-FIFO, single-event write-before-emit dispatch                                    | `packages/store_http/src/server.rs`, `clients/web/core/motion.ts`
+`Func` (`on` + `StateFn`) | `(Input, Option<StateFn>) -> BoxFut<Result<Output, String>>`, `OR` dispatch, `state_patch`                                          | `DoorClass` (`packages/turn/`), `clients/web/core/doors.ts`
+`Source`                  | Async producer pushing `Event`s until `CancellationToken`                                                                           | `packages/store/src/watcher.rs`, `packages/cron/`, `clients/web/core/host/store.ts`
 `emit` (`EmitRouter`)     | Depth-bounded (`16`) local + `<scheme>://` routing via `Func` handlers                                                              | Cross-actor wakes & UI/net delivery
-`Plugin` (`core::Plugin`) | Atomic install/toggle group bridged to `plugin.toml` `[[groups]]` (`rpc_version = 1`, `config/reload`)                              | `packages/services/src/plugin_host/`, `ui/components/`, `packages/services/src/contracts/`
+`Plugin` (`core::Plugin`) | Atomic install/toggle group bridged to `plugin.toml` `[[groups]]` (`rpc_version = 1`, `config/reload`)                              | `packages/services/src/plugin_host/`, `clients/web/components/`, `packages/services/src/contracts/`
 
 -   **Protected roots** (`IMPROMPTU_OWNER_APPROVED_CORE=1`):
     `core/src/ <= 16,000` LOC (`<= 32` files, `core/src/lib.rs <= 650`, 0
@@ -104,7 +104,7 @@ Primitive (`core/`)       | Contract                                            
     on the primary toolchain with conservative `--workspace` fallback on
     root/`core/`/`packages/store/`/`tools/verify/` edits) or
     `./tools/verify/compile.sh --full` (workspace + dual-toolchain `1.93.0` &
-    `1.101.0` clippy + `./ui/scripts/build_frontend.sh --check`); for direct
+    `1.101.0` clippy + `./clients/web/scripts/build_frontend.sh --check`); for direct
     `cargo` calls, set `RUSTUP_TOOLCHAIN=1.101.0` as the primary toolchain when
     installed (do not silently fail or auto-download when absent; fall back to
     the host's installed stable toolchain if `1.101.0` is not present) *before*
@@ -153,11 +153,11 @@ Primitive (`core/`)       | Contract                                            
         stages reset via `stage_cleanup_cmd`).
     2.  *Parallel draft + tests + capture*: Upload draft while running
         `pre_push_audit.sh --changed-only` (full `--fast` in stage check /
-        `--skip-tests` in OSS gate), diff-matched tests (all `ui/**` /
-        `packages/*/ui/**` diffs run `ui/tests/invariants.test.ts`,
+        `--skip-tests` in OSS gate), diff-matched tests (all `clients/web/**` /
+        `packages/*/ui/**` diffs run `clients/web/tests/invariants.test.ts`,
         `tools/verify/doctor.sh --ui-only --skip-build-fe --strict`, and
         triggered
-        `ui/tests/invariants_cdp.test.ts`), and prebuilt `dev` screenshot
+        `clients/web/tests/invariants_cdp.test.ts`), and prebuilt `dev` screenshot
         capture (target route/viewport + 1 desktop viewport on layout edits;
         motion video only for animation/gesture/streaming; 0
         console/HTTP/overflow errors). Confirm stage digest stability and
@@ -168,7 +168,7 @@ Primitive (`core/`)       | Contract                                            
         rev on `dev`), preserving `.prev` (`rollback_cmd`) and checking
         `/readyz`.
 -   **§5c Semantic Architecture Rubric**: On crate-dep, `plugin.toml`, Store,
-    `core/`, `imp/`, `ui/src/`, or stack diffs (with
+    `core/`, `imp/`, `clients/web/src/`, or stack diffs (with
     `imp inspect arch --check`), verify tier placement, single owner + Axioms
     1–5, net subtraction (`<= 2,500` LOC/file), monotonic `arch_ratchet.toml` +
     synced docs, and rollback-safe schemas.
@@ -177,11 +177,11 @@ Primitive (`core/`)       | Contract                                            
 
 Touch **X**                                                                                  | Update / Verify **Y**                                                                                                            | Gate
 -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ----
-`core/`, `imp/`, `packages/{turn,services,store,tasks,swarm,tape,flywheel}/`, `ui/` contracts | Sync `references/{kernel,store,swarm,ui}.md` status tags                                                                         | Review + `doctor.sh` `#11h`
+`core/`, `imp/`, `packages/{turn,services,store,tasks,swarm,tape,flywheel}/`, `clients/web/` contracts | Sync `references/{kernel,store,swarm,ui}.md` status tags                                                                         | Review + `doctor.sh` `#11h`
 `packages/store/`, `packages/postgres_store/`, or any `[contracts] store = 1` backend          | Follow `packages/store/skills/store/SKILL.md`: sync API/RPC/auth/tools, `conformance.rs`, `contract_matrix.toml`, sibling impls   | `doctor.sh` `store-contract-parity`
-`.ts` / `.tsx` (`ui/`, `packages/*/ui/`)                                                      | `./ui/scripts/build_frontend.sh`, sync `references/ui-feature-map.md`, `test.sh --ui` (`--full-ui` for shared core)              | `doctor.sh` `#10f/#10h/#11i`
+`.ts` / `.tsx` (`clients/web/`, `packages/*/ui/`)                                                      | `./clients/web/scripts/build_frontend.sh`, sync `references/ui-feature-map.md`, `test.sh --ui` (`--full-ui` for shared core)              | `doctor.sh` `#10f/#10h/#11i`
 `packages/*/plugin.toml`, `[[groups]]`, `Func.meta`, node/edge/event kinds                    | Single owner + registered typed kind, `annotate_contract`, enabled + disabled tests                                              | `doctor.sh`, contracts
-Crate deps/files (`core/`, `imp/`, `ui/`, `tools/eval/`, `tools/verify/`, `packages/*`)                | Sync owning `Cargo.toml` (+ co-located build file) and `README.md` (`packages/README.md` for `packages/*`)                         | `doctor.sh`, `compile.sh`
+Crate deps/files (`core/`, `imp/`, `clients/web/`, `tools/eval/`, `tools/verify/`, `packages/*`)                | Sync owning `Cargo.toml` (+ co-located build file) and `README.md` (`packages/README.md` for `packages/*`)                         | `doctor.sh`, `compile.sh`
 `core/` or `imp/`                                                                            | Abstraction Integrity Gate + `IMPROMPTU_OWNER_APPROVED_CORE=1` + `imp/tests/architecture_test.rs`                                | `doctor.sh`
-`ui/skills/*`                                                                                | Sync `ui/src/bundled_skills.rs` (bundled), `ui/README.md`, and `skills/README.md`                                                    | `doctor.sh` `#11i`
+`clients/web/skills/*`                                                                                | Sync `clients/web/src/bundled_skills.rs` (bundled), `clients/web/README.md`, and `skills/README.md`                                                    | `doctor.sh` `#11i`
 `SKILL.md` / `AGENT.md`                                                                      | Valid frontmatter, `eval check-skill-budgets` (`agents/{lead,worker,reviewer,pm}` `<= 40`L / `<= 550` tok), OSS-pure, live paths | `doctor.sh` `#11h/#11j-2`

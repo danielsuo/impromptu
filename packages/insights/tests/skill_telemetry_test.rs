@@ -35,7 +35,7 @@ fn seed_repo(root: &Path) {
         "---\nname: alpha\ndescription: Alpha skill.\nmodel_generation: gen-2\n---\nBody\n",
     );
     write(
-        &root.join("ui/skills/beta/SKILL.md"),
+        &root.join("clients/web/skills/beta/SKILL.md"),
         "---\nname: beta\ndescription: Beta UI skill.\nmodel_generation: gen-1\n---\nBody\n",
     );
     write(
@@ -95,7 +95,7 @@ fn separates_skill_hints_injections_and_explicit_read_file_across_tapes_and_trac
     write(&manifest, &json!({ "skills": [ext_root.display().to_string()] }).to_string());
 
     let alpha_path = repo.join("skills/alpha/SKILL.md");
-    let beta_path = repo.join("ui/skills/beta/SKILL.md");
+    let beta_path = repo.join("clients/web/skills/beta/SKILL.md");
     let delta_path = repo.join("vendor/skills/delta/SKILL.md");
     let user_msg = format!(
         "<skill_hint name=\"alpha\" trigger=\"auto_name\" path=\"{}\">Use read_file.</skill_hint>\n\
@@ -247,7 +247,7 @@ async fn skill_prune_audit_hook_handles_periodic_spare_quota_upgrade_and_disable
     let repo = tmp.path().join("repo");
     seed_repo(&repo);
     let tapes_dir = tmp.path().join("tapes");
-    let beta_path = repo.join("ui/skills/beta/SKILL.md");
+    let beta_path = repo.join("clients/web/skills/beta/SKILL.md");
     let s1_line = json!({
         "id": "n1",
         "seq": 1,
@@ -444,7 +444,7 @@ fn trace_db_skips_noisy_chunks_and_aligns_skill_usage_to_truncated_window() {
         1,
         &[SkillUsageItem {
             skill_name: "beta".into(),
-            path: Some(repo.join("ui/skills/beta/SKILL.md").display().to_string()),
+            path: Some(repo.join("clients/web/skills/beta/SKILL.md").display().to_string()),
             mode: "hinted".into(),
             trigger: "auto_tag".into(),
             ..Default::default()
@@ -456,7 +456,7 @@ fn trace_db_skips_noisy_chunks_and_aligns_skill_usage_to_truncated_window() {
         1,
         1,
         "tool.call",
-        json!({"id": "new-r1", "name": "read_file", "args": {"file_path": "ui/skills/beta/SKILL.md"}}),
+        json!({"id": "new-r1", "name": "read_file", "args": {"file_path": "clients/web/skills/beta/SKILL.md"}}),
     )
     .unwrap();
 

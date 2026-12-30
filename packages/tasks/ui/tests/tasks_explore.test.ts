@@ -14,15 +14,15 @@ const REPO_ROOT = resolve(TASKS_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -433,8 +433,8 @@ describe('EX2 S1 — lazy tasks_explore.ts, Map lens, horizon & S0c fixes', () =
   });
 
   it('EC1b: detects file_scopes collisions only on concurrent non-done/non-submitted tasks without depends_on and excludes boilerplate globs', () => {
-    const tA = mkTask({ id: 't-a', status: 'in_progress', file_scopes: ['packages/views/ui/index.ts', 'Cargo.lock', 'ui/**'] });
-    const tB = mkTask({ id: 't-b', status: 'todo', file_scopes: ['packages/views/ui/index.ts', 'Cargo.lock', 'ui/dist/**'] });
+    const tA = mkTask({ id: 't-a', status: 'in_progress', file_scopes: ['packages/views/ui/index.ts', 'Cargo.lock', 'clients/web/**'] });
+    const tB = mkTask({ id: 't-b', status: 'todo', file_scopes: ['packages/views/ui/index.ts', 'Cargo.lock', 'clients/web/dist/**'] });
     const tC = mkTask({ id: 't-c', status: 'in_progress', depends_on: ['t-a', 't-b'], file_scopes: ['packages/views/ui/index.ts'] });
     const tD = mkTask({ id: 't-d', status: 'approved', change: { submitted_change: '999', conflict_files: [] }, file_scopes: ['packages/views/ui/index.ts'] });
     const tE = mkTask({ id: 't-e', status: 'done', file_scopes: ['packages/views/ui/index.ts'] });
@@ -670,7 +670,7 @@ describe('EX2 S1 — lazy tasks_explore.ts, Map lens, horizon & S0c fixes', () =
     assert.equal(tasksMod.KNOWN_AREA_SLUGS.has('diff'), true);
     const fbTask = mkTask({ id: 't-fb', tags: ['source:human_feedback', 'feedback', 'flywheel', 'area:tasks'] });
     assert.deepEqual(tasksMod.extractTaskAreas(fbTask), ['tasks']);
-    const pkgScopeTask = mkTask({ id: 't-pkg-scope', tags: [], file_scopes: ['packages/diff/ui/diff_dom.ts', 'packages/views/src/catalog.rs', 'ui/core/dom.ts'] });
+    const pkgScopeTask = mkTask({ id: 't-pkg-scope', tags: [], file_scopes: ['packages/diff/ui/diff_dom.ts', 'packages/views/src/catalog.rs', 'clients/web/core/dom.ts'] });
     assert.deepEqual(tasksMod.extractTaskAreas(pkgScopeTask), ['diff', 'ui', 'views']);
 
     const facets = exploreMod.collectExploreFacets([
@@ -1691,7 +1691,7 @@ describe('EX2 S2b — Scoped detail Neighborhood cache, code-unlocked hold, #mai
       return a as unknown as HTMLElement;
     };
     const boilerplateScopes = [
-      '**', '*', 'ui/*', 'ui/**', 'ui/dist', 'ui/dist/**', '**/dist/**',
+      '**', '*', 'clients/web/*', 'clients/web/**', 'clients/web/dist', 'clients/web/dist/**', '**/dist/**',
       'plugins/x/ui/dist/**', 'Cargo.lock', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock',
     ];
     const targetDefault = mkTask({

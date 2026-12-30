@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -758,10 +758,10 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
 
   it('RC S8c EC3: seeded ReadCache incoming_tree serves warm thread tap with 0 network requests, 0 duplicate feed:th: storage, alias:th: support, and conditional 304 revalidation when stale', async () => {
     const oc = await import('../../../workbench/ui/offline_cache.ts');
-    const idbMod = await import('../../../../ui/core/idb.ts');
+    const idbMod = await import('../../../../clients/web/core/idb.ts');
     const histCacheMod = await import('../history_cache.ts');
     const histMod = await import('../history.ts');
-    const clientMod = await import('../../../../ui/core/host/client.ts');
+    const clientMod = await import('../../../../clients/web/core/host/client.ts');
 
     // Minimal in-memory IDB factory matching m1_2_client_cache.test.ts.
     const dbs = new Map<string, Map<string, Map<string, unknown>>>();
@@ -1216,7 +1216,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
   });
 
   it('bounds /api/brief and /api/waiting, includes pending inbox decision:v1 nodes + composite ETag, and maps valid BriefDecideItems', async () => {
-    const { isCanonicalDecision } = await import('../../../../ui/components/decision_card.ts');
+    const { isCanonicalDecision } = await import('../../../../clients/web/components/decision_card.ts');
     const { parseBriefRoute, resolveBriefCard } = await import('../brief_detail.ts');
     const { isBriefDecideItemId } = await import('../mention_mask.ts');
     const calls: Array<{ readonly path: string; readonly body: Record<string, unknown> }> = [];
@@ -1627,7 +1627,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     const auxMod = await import('../swarm_aux.ts');
     const { queryActors } = await import('../bus.ts');
     const { createSwarmStoreOmnibox } = await import('../search_tags.ts');
-    const { signal } = await import('../../../../ui/core/reactive.ts');
+    const { signal } = await import('../../../../clients/web/core/reactive.ts');
     const calls: Array<{ readonly path: string; readonly body: Record<string, unknown> }> = [];
     const bigPrompt = 'x'.repeat(20_000);
     const dsClient = {

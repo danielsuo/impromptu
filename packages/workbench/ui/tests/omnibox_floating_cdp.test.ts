@@ -13,7 +13,7 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();

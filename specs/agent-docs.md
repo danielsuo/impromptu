@@ -45,9 +45,9 @@ Pair with [`user-docs.md`](user-docs.md) for human-facing documentation and
 | `agents/*/AGENT.md` (e.g., `agents/cos/AGENT.md`) | Tier 0 (for that agent type only) | Agent identity, mandate, decision posture, scope limits, and optional composable capabilities | Repo-wide invariants from `AGENTS.md`, tool schemas, or reusable `SKILL.md` playbooks |
 | `ARCHITECTURE.md` | Tier 1 (on demand) | Acyclic crate DAG (Layers 0–4), crate inventory, boundary invariants, and "Touch X -> Update Y" sync matrix | Full feature specs, CLI manuals, or per-component UI docs |
 | `skills/*/SKILL.md` (+ `skills/references/principles/`) | Tier 1 (lazy via `packages/skills/`) | Reusable, repo-neutral procedural playbooks (`create-package`, `explain`, `hacking-impromptu`, `research`, `review`, `specify`, `verify`, `wayfinder`) and engineering principles | Repo-specific flywheel rules or downstream/internal paths |
-| `packages/*/skills/*/SKILL.md` & `ui/skills/*/SKILL.md` | Tier 1 (lazy; `references/` at Tier 2) | Plugin- or UI-scoped workflows (e.g., `packages/flywheel/skills/flywheel/`, bundled `ui/skills/construct-view/` registered by `ui/src/bundled_skills.rs`, and disk-only `ui/skills/design-ui/`) | Shared `AGENTS.md` rules or raw component schemas already in CEM/`llms.txt` |
+| `packages/*/skills/*/SKILL.md` & `clients/web/skills/*/SKILL.md` | Tier 1 (lazy; `references/` at Tier 2) | Plugin- or UI-scoped workflows (e.g., `packages/flywheel/skills/flywheel/`, bundled `clients/web/skills/construct-view/` registered by `clients/web/src/bundled_skills.rs`, and disk-only `clients/web/skills/design-ui/`) | Shared `AGENTS.md` rules or raw component schemas already in CEM/`llms.txt` |
 | `specs/` (`README.md` + `<slug>.md`) | Tier 1 (index) / Tier 2 (spec body) | Living design specs, RFCs, contracts, and roadmap state (`draft` / `review` / `active` / `landed`) | Turn-by-turn coding SOPs or end-user how-to tutorials |
-| `ui/dist/llms.txt` & `ui/dist/custom-elements.json` | Tier 1 (`llms.txt`) / Tier 2 (CEM) | Deterministic UI component catalog, semantic theme tokens, and CEM `2.1.0` manifest (from `ui/scripts/gen_cem.ts`, served at `/llms.txt` and `/custom-elements.json` in `ui/src/static_host.rs`) | Hand-edited copies; always regenerated via `ui/scripts/build_frontend.sh` |
+| `clients/web/dist/llms.txt` & `clients/web/dist/custom-elements.json` | Tier 1 (`llms.txt`) / Tier 2 (CEM) | Deterministic UI component catalog, semantic theme tokens, and CEM `2.1.0` manifest (from `clients/web/scripts/gen_cem.ts`, served at `/llms.txt` and `/custom-elements.json` in `clients/web/src/static_host.rs`) | Hand-edited copies; always regenerated via `clients/web/scripts/build_frontend.sh` |
 | Runtime introspection (`imp inspect --json`, `plugin.toml`, `JsonSchema`) | Tier 2 (queried live) | Active plugins, hooks, tools, RPC `MethodSpec`s, tables, config provenance, and dry-run checks | Static Markdown dumps of live tool/RPC catalogs |
 
 <!-- mdformat on -->
@@ -85,12 +85,12 @@ coalesced deltas. Agent docs should preserve that property:
 
 -   **Enforced caps (`tools/verify/doctor.sh` & `tools/eval/src/skill_suite.rs`):**
     -   `AGENTS.md`: `<= 100` lines (`agents-md-sync`).
-    -   `ui/dist/llms.txt`: `<= 16 KiB` (`16,384` bytes), deterministic with
+    -   `clients/web/dist/llms.txt`: `<= 16 KiB` (`16,384` bytes), deterministic with
         zero ISO timestamps (`cem-llms-and-fixture-parity`).
     -   `SKILL.md` and `AGENT.md` (single source of truth in
         `tools/eval/src/skill_suite.rs` `InstructionBudgets` / `DEFAULT_*`,
         enforced
-        across `skills/**`, `ui/skills/**`, `packages/*/skills/**`, `agents/**`,
+        across `skills/**`, `clients/web/skills/**`, `packages/*/skills/**`, `agents/**`,
         `packages/*/agents/**`, `ui/agents/**`, and any present downstream
         `<layer>/{skills,agents,packages/*/skills,packages/*/agents}/**` roots):
 
@@ -157,17 +157,17 @@ coalesced deltas. Agent docs should preserve that property:
         legacy refs, OSS-purity scan, and primitive/protected-root parity with
         `packages/flywheel/skills/flywheel/SKILL.md`.
     -   `docs-skill-paths`: verifies repo-relative paths cited in
-        `packages/flywheel/skills/flywheel/` and `ui/skills/**/*.md`, and blocks
+        `packages/flywheel/skills/flywheel/` and `clients/web/skills/**/*.md`, and blocks
         re-creating consolidated legacy skill folders.
-    -   `ui-skills-inventory-sync` & `feature-map-sync`: keeps `ui/skills/` and
+    -   `ui-skills-inventory-sync` & `feature-map-sync`: keeps `clients/web/skills/` and
         `packages/flywheel/skills/flywheel/references/ui-feature-map.md` aligned
-        with `ui/components/`, `ui/core/`, `packages/*/ui/`, and
-        `ui/src/bundled_skills.rs`.
+        with `clients/web/components/`, `clients/web/core/`, `packages/*/ui/`, and
+        `clients/web/src/bundled_skills.rs`.
     -   `cem-llms-and-fixture-parity`: enforces the 1:1:1:1 bijection across
-        `ui/components/<stem>.{ts,css}`, `ui/dist/custom-elements.json` (CEM
-        `2.1.0`), `ui/dist/llms.txt` (including semantic theme tokens), and
-        `ui/gallery/fixtures/<stem>.fixture.ts`, plus `generated_docs` SHA-256
-        digests in `ui/dist/asset_manifest.json` and mounted `/llms.txt` and
+        `clients/web/components/<stem>.{ts,css}`, `clients/web/dist/custom-elements.json` (CEM
+        `2.1.0`), `clients/web/dist/llms.txt` (including semantic theme tokens), and
+        `clients/web/gallery/fixtures/<stem>.fixture.ts`, plus `generated_docs` SHA-256
+        digests in `clients/web/dist/asset_manifest.json` and mounted `/llms.txt` and
         `/custom-elements.json` routes.
     -   `skill-agent-budgets`: deterministically checks `SKILL.md` and
         `AGENT.md` YAML frontmatter and the §4 line/byte/description budgets
@@ -200,8 +200,8 @@ coalesced deltas. Agent docs should preserve that property:
 3.  **Broader link & inventory checks (closed):** Enforced via
     `docs-dead-paths`, `docs-generated-parity`, and `ui-skills-inventory-sync`
     (markdown links, `specs/*.md` refs, canonical backticked paths, and
-    `skills/README.md` / `ui/README.md` / `ui/skills/` parity against disk and
-    `ui/dist/llms.txt`).
+    `skills/README.md` / `clients/web/README.md` / `clients/web/skills/` parity against disk and
+    `clients/web/dist/llms.txt`).
 4.  **`ARCHITECTURE.md` crate-DAG sync (closed):** `crate-inventory-sync`
     checks `ARCHITECTURE.md` and `packages/README.md` 1:1 against workspace
     members in `Cargo.toml` so newly added `packages/*` crates are not
@@ -212,7 +212,7 @@ coalesced deltas. Agent docs should preserve that property:
 
 ## 6. Open Design Questions
 
-1.  **Repo-wide `llms.txt`:** Is UI-scoped `ui/dist/llms.txt` plus
+1.  **Repo-wide `llms.txt`:** Is UI-scoped `clients/web/dist/llms.txt` plus
     `imp inspect --json` and `specs/README.md` enough, or should we also
     generate a compact root/server `llms.txt` summarizing CLI, plugins, RPCs,
     and `specs/` for external coding agents?
@@ -220,9 +220,9 @@ coalesced deltas. Agent docs should preserve that property:
     `AGENT.md`, and Tier-0 frontmatter `description` warning/hard caps are now
     defined in §4 and enforced by `eval check-skill-budgets` and
     `tools/verify/doctor.sh`. Still open: caps for `ARCHITECTURE.md` and
-    `specs/*.md`, and whether `ui/dist/llms.txt` should stay capped at `16 KiB`
+    `specs/*.md`, and whether `clients/web/dist/llms.txt` should stay capped at `16 KiB`
     as components grow or split into a core index plus per-domain manifests.
-3.  **Co-located specs & skill references:** Should `ui/SPEC.md` and
+3.  **Co-located specs & skill references:** Should `clients/web/SPEC.md` and
     `packages/flywheel/skills/flywheel/references/{kernel,store,swarm,ui}.md`
     stay co-located with their crates/skills, or consolidate normative sections
     into `specs/` with thin pointers left behind?
@@ -244,7 +244,7 @@ coalesced deltas. Agent docs should preserve that property:
     the strongest deterministic home — in priority order: (1) a **type or API
     contract** (making the invalid state unrepresentable), (2) a **deterministic
     lint/check** (`tools/verify/doctor.sh`, compiler lint, or
-    `ui/tests/invariants*.test.ts`), or (3) a versioned **`specs/<slug>.md`**
+    `clients/web/tests/invariants*.test.ts`), or (3) a versioned **`specs/<slug>.md`**
     contract (or `SKILL.md` only for reusable multi-step procedures) — and tag
     the source `kn-*` item `retired` or `superseded` (e.g.,
     `superseded_by:<path-or-id>`) in the same change so no stale mirror remains.

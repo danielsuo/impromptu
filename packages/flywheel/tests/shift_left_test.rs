@@ -1492,7 +1492,7 @@ fn classify_promote_failure_handles_targets_statuses_truncation_and_gates() {
             Some("gate_pre_push_audit"),
         ),
         (
-            "stage_dev exited 1: Error: \"ui/scripts/build_frontend.sh --check failed\"",
+            "stage_dev exited 1: Error: \"clients/web/scripts/build_frontend.sh --check failed\"",
             Some("gate_frontend_build"),
         ),
         (
@@ -1952,7 +1952,7 @@ fn doctor_ts_predicate_mutation_guard_rejects_captured_updates() {
 
     write_doctor_fixture_file(
         &ws,
-        "ui/tests/common.rs",
+        "clients/web/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     );
     write_doctor_fixture_file(
@@ -1963,7 +1963,7 @@ fn doctor_ts_predicate_mutation_guard_rejects_captured_updates() {
     write_doctor_fixture_file(
         &ws,
         "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
-        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/ packages/demo/ui/\n",
+        "# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/ clients/web/skills/ packages/demo/ui/\n",
     );
     write_doctor_fixture_file(
         &ws,
@@ -1973,7 +1973,7 @@ fn doctor_ts_predicate_mutation_guard_rejects_captured_updates() {
     // Clean baseline covering allowed patterns, comments/strings/CSS/regex, and excluded paths.
     write_doctor_fixture_file(
         &ws,
-        "ui/components/clean.ts",
+        "clients/web/components/clean.ts",
         r#"
 export function okCases(xt: number[], lines: string[], makePred: (n: number) => (v: number) => boolean): number {
   let st = 1, conv = true, ctx = 0;
@@ -2010,17 +2010,17 @@ export function okCases(xt: number[], lines: string[], makePred: (n: number) => 
     );
     write_doctor_fixture_file(
         &ws,
-        "ui/components/clean.d.ts",
+        "clients/web/components/clean.d.ts",
         "declare const x: number; // [1].filter(() => ++x)\n",
     );
     write_doctor_fixture_file(
         &ws,
-        "ui/components/clean.test.ts",
+        "clients/web/components/clean.test.ts",
         "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
     );
     write_doctor_fixture_file(
         &ws,
-        "ui/components/dist/ignored.ts",
+        "clients/web/components/dist/ignored.ts",
         "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
     );
     write_doctor_fixture_file(
@@ -2041,7 +2041,7 @@ export function okCases(xt: number[], lines: string[], makePred: (n: number) => 
             "stack/plugins/p/ui/bad.ts",
             "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
         );
-        std::os::unix::fs::symlink(ext.join("bad.ts"), ws.join("ui/components/sym.ts")).unwrap();
+        std::os::unix::fs::symlink(ext.join("bad.ts"), ws.join("clients/web/components/sym.ts")).unwrap();
         std::os::unix::fs::symlink(ext.join("stack"), ws.join("sym_stack")).unwrap();
     }
 
@@ -2051,87 +2051,87 @@ export function okCases(xt: number[], lines: string[], makePred: (n: number) => 
     // Seed every forbidden form across distinct files so each finding is verified independently.
     let bad_cases: &[(&str, &str)] = &[
         (
-            "ui/components/b_prefix.ts",
+            "clients/web/components/b_prefix.ts",
             "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
         ),
         (
-            "ui/components/b_postfix.ts",
+            "clients/web/components/b_postfix.ts",
             "let st = 2; export const r = [1, 2].some((x) => x > st--);\n",
         ),
         (
-            "ui/components/b_compound.ts",
+            "clients/web/components/b_compound.ts",
             "let acc = 0; export const r = [1, 2].every((x) => (acc += x) < 10);\n",
         ),
         (
-            "ui/components/b_opt_generic.ts",
+            "clients/web/components/b_opt_generic.ts",
             "let st = 1; const xs: unknown[] | null = []; export const r = xs?.filter<number>((x): x is number => typeof x === 'number' && ++st > 0);\n",
         ),
         (
-            "ui/components/b_single_param.ts",
+            "clients/web/components/b_single_param.ts",
             "let n = 0; export const r = [1, 2].find(x => x === ++n);\n",
         ),
         (
-            "ui/components/b_async_arrow.ts",
+            "clients/web/components/b_async_arrow.ts",
             "let n = 0; export const r = [1, 2].findIndex(async (x: number) => (n *= 2) === x);\n",
         ),
         (
-            "ui/components/b_fn_expr.ts",
+            "clients/web/components/b_fn_expr.ts",
             "let n = 0; export const r = [1, 2].sort(function cmp(a: number, b: number): number { n++; return a - b; });\n",
         ),
         (
-            "ui/components/b_template.ts",
+            "clients/web/components/b_template.ts",
             "let n = 0; export const r = ['a'].findLast((s) => `${++n}` === s);\n",
         ),
         (
-            "ui/components/b_nested_tpl.ts",
+            "clients/web/components/b_nested_tpl.ts",
             "let n = 0; export const r = ['a'].filter((s) => `${`${++n}`}` === s);\n",
         ),
         (
-            "ui/components/b_after_regex.ts",
+            "clients/web/components/b_after_regex.ts",
             "let n = 0; export const r = ['a'].filter((s) => /^a/.test(s) && ++n > 0);\n",
         ),
         (
-            "ui/components/b_nonnull_div.ts",
+            "clients/web/components/b_nonnull_div.ts",
             "let st = 1; export const r = [1, 2].filter((x) => x! / ++st > 0);\n",
         ),
         (
-            "ui/components/b_after_div.ts",
+            "clients/web/components/b_after_div.ts",
             "let st = 1; export const r = [1, 2].filter((x) => x / ++st / 2 > 0);\n",
         ),
         (
-            "ui/components/b_inner_param_shadow.ts",
+            "clients/web/components/b_inner_param_shadow.ts",
             "export const r = [[{ n: 0 }]].filter((items) => { const box = { n: 0 }; return box.n === 0 && items.map((box) => ++box.n).length > 0; });\n",
         ),
         (
-            "ui/components/b_member.ts",
+            "clients/web/components/b_member.ts",
             "const state = { n: 0 }; export const r = [1, 2].findLastIndex((x) => ++state.n === x);\n",
         ),
         (
-            "ui/components/b_index.ts",
+            "clients/web/components/b_index.ts",
             "const counts = [0]; export const r = [1, 2].toSorted((a, b) => { counts[0] += 1; return a - b; });\n",
         ),
         (
-            "ui/components/b_param_prop.ts",
+            "clients/web/components/b_param_prop.ts",
             "export const r = [{ n: 0 }].filter((item) => ++item.n > 0);\n",
         ),
         (
-            "ui/components/b_nested.ts",
+            "clients/web/components/b_nested.ts",
             "export const r = [[1, 2]].filter((row) => { let st = 1; return row.filter((_, i) => !(i % ++st)).length > 0; });\n",
         ),
         (
-            "ui/components/b_sibling_block.ts",
+            "clients/web/components/b_sibling_block.ts",
             "let st = 1; export const r = [1, 2].filter((_, i) => { { let st = 0; st++; } return !(i % ++st); });\n",
         ),
         (
-            "ui/components/b_for_shadow.ts",
+            "clients/web/components/b_for_shadow.ts",
             "let k = 0; export const r = [1, 2].filter((x) => { for (let k = 0; k < x; k++) k += 1; return ++k > 0; });\n",
         ),
         (
-            "ui/components/b_comment_gap.ts",
+            "clients/web/components/b_comment_gap.ts",
             "let st = 1; export const r = [1, 2]/*c*/.filter/*d*/((_, i) => !(i % ++st));\n",
         ),
         (
-            "ui/components/b_param_default.ts",
+            "clients/web/components/b_param_default.ts",
             "let st = 0; export const r = [1, 2].filter((x, i = ++st) => x > i);\n",
         ),
         (
@@ -2139,7 +2139,7 @@ export function okCases(xt: number[], lines: string[], makePred: (n: number) => 
             "let st = 1; export const r = [1, 2].filter((_, i) => !(i % (st <<= 1)));\n",
         ),
         (
-            "mobile/src/b_mobile.ts",
+            "clients/mobile/src/b_mobile.ts",
             "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
         ),
         (
@@ -2304,7 +2304,7 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
     write_doctor_fixture_file(
         &ws,
         "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
-        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n",
+        "# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/ clients/web/skills/\n",
     );
     write_doctor_fixture_file(
         &ws,
@@ -2320,7 +2320,7 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
     );
     write_doctor_fixture_file(
         &ws,
-        "ui/tests/common.rs",
+        "clients/web/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     );
     write_doctor_fixture_file(&ws, "tools/verify/README.md", "# Verifiers\n");
@@ -2418,7 +2418,7 @@ mod tests {
             "pub fn f(cursor: Option<&str>) -> usize { cursor.and_then(|c| { let n = c.parse::<usize>().ok()?; Some(n) }).unwrap_or(0) }\n",
         ),
         (
-            "ui/src/b_ui_cursor.rs",
+            "clients/web/src/b_ui_cursor.rs",
             "pub fn f(before_cursor: Option<&str>) -> usize { before_cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0) }\n",
         ),
         (
@@ -2444,7 +2444,7 @@ mod tests {
     // Also confirm #14a runs in full mode alongside #14b, under both --strict and STRICT_ARCH=0.
     write_doctor_fixture_file(
         &ws,
-        "ui/components/b_full.ts",
+        "clients/web/components/b_full.ts",
         "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
     );
     for strict in [true, false] {
@@ -2460,7 +2460,7 @@ mod tests {
             );
         }
         assert!(
-            out.contains("ui/components/b_full.ts"),
+            out.contains("clients/web/components/b_full.ts"),
             "expected [ts-predicate-mutation] in full mode (strict={strict}):\n{out}"
         );
         for excluded in ["clean_cursor.rs", "smoke_test.rs", "review_test.rs", "ignored.rs", "sym.rs", "sym_stack"] {
@@ -2497,7 +2497,7 @@ fn doctor_probe_route_compat_guard_enforces_parity_and_expand_contract() {
     // Minimal --ui-only fixture + vendor-neutral downstream stack (`acme/deploy/src`).
     write(
         &ws,
-        "ui/tests/common.rs",
+        "clients/web/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     );
     write(
@@ -2508,7 +2508,7 @@ fn doctor_probe_route_compat_guard_enforces_parity_and_expand_contract() {
     write(
         &ws,
         "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
-        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n",
+        "# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/ clients/web/skills/\n",
     );
     fs::create_dir_all(ws.join("acme/plugins")).unwrap();
     fs::create_dir_all(ws.join(".jj")).unwrap();
@@ -2724,10 +2724,10 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
         );
         std::os::unix::fs::symlink(&ext_stack, ws.join("sym_stack")).unwrap();
     }
-    write(&ws, "ui/src/server.rs", server_rs);
-    write(&ws, "ui/src/api.rs", api_with_both);
+    write(&ws, "clients/web/src/server.rs", server_rs);
+    write(&ws, "clients/web/src/api.rs", api_with_both);
     write(&ws, "acme/deploy/src/lib.rs", deploy_old);
-    write(&base, "ui/src/api.rs", api_with_both);
+    write(&base, "clients/web/src/api.rs", api_with_both);
     write(&base, "acme/deploy/src/lib.rs", deploy_old);
 
     // 1. Clean baseline passes (all probe idioms match; non-probes & non-stack ignored).
@@ -2743,18 +2743,18 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
     );
     let (ok, out) = run_doctor(
         true,
-        "M ui/src/api.rs\\nM acme/deploy/src/lib.rs\\nA acme/deploy/src/extra.rs\\n",
+        "M clients/web/src/api.rs\\nM acme/deploy/src/lib.rs\\nA acme/deploy/src/extra.rs\\n",
         false,
     );
     assert!(ok, "phase 1 expand + newly added probe file must pass:\n{out}");
 
     // 3. Single-change / stacked probe switch + route deletion fails in --strict AND STRICT_ARCH=0
     //    (even when /api/models remains inside #[cfg(test)] and .fallback is mounted).
-    write(&ws, "ui/src/api.rs", api_catalog_only);
+    write(&ws, "clients/web/src/api.rs", api_catalog_only);
     for strict in [true, false] {
         let (ok, out) = run_doctor(
             strict,
-            "M ui/src/api.rs\\nM acme/deploy/src/lib.rs\\n",
+            "M clients/web/src/api.rs\\nM acme/deploy/src/lib.rs\\n",
             false,
         );
         assert!(!ok, "single-change skew must fail (strict={strict}):\n{out}");
@@ -2763,23 +2763,23 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
         assert!(!out.contains("/api/quota/history"), "unprobed route flagged:\n{out}");
     }
 
-    // 3b. Moving /api/models to another ui/src/*.rs file while switching the probe passes.
+    // 3b. Moving /api/models to another clients/web/src/*.rs file while switching the probe passes.
     write(
         &ws,
-        "ui/src/api_models.rs",
+        "clients/web/src/api_models.rs",
         "fn r() { Router::new().route(\"/api/models\", get(m).post(pm)); }\n",
     );
     let (ok, out) = run_doctor(
         true,
-        "M ui/src/api.rs\\nA ui/src/api_models.rs\\nM acme/deploy/src/lib.rs\\n",
+        "M clients/web/src/api.rs\\nA clients/web/src/api_models.rs\\nM acme/deploy/src/lib.rs\\n",
         false,
     );
-    assert!(ok, "moving probed route across ui/src files must pass:\n{out}");
-    fs::remove_file(ws.join("ui/src/api_models.rs")).unwrap();
+    assert!(ok, "moving probed route across clients/web/src files must pass:\n{out}");
+    fs::remove_file(ws.join("clients/web/src/api_models.rs")).unwrap();
 
-    // 4. Phase 2 (contract: base already moved probe; only ui/src/api.rs drops /api/models) passes.
+    // 4. Phase 2 (contract: base already moved probe; only clients/web/src/api.rs drops /api/models) passes.
     write(&base, "acme/deploy/src/lib.rs", deploy_new);
-    let (ok, out) = run_doctor(true, "M ui/src/api.rs\\n", false);
+    let (ok, out) = run_doctor(true, "M clients/web/src/api.rs\\n", false);
     assert!(ok, "phase 2 contract deletion must pass:\n{out}");
 
     // 5. Deleted/renamed probe file in the same change as route deletion fails.
@@ -2790,7 +2790,7 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
     );
     let (ok, out) = run_doctor(
         true,
-        "M ui/src/api.rs\\nR acme/deploy/src/{old_probe.rs => extra.rs}\\n",
+        "M clients/web/src/api.rs\\nR acme/deploy/src/{old_probe.rs => extra.rs}\\n",
         false,
     );
     assert!(!ok && out.contains("GET /api/models"), "renamed probe skew must fail:\n{out}");
@@ -2803,7 +2803,7 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
     );
     let (ok, out) = run_doctor(
         true,
-        "M ui/src/api.rs\\nM acme/deploy/src/lib.rs\\n",
+        "M clients/web/src/api.rs\\nM acme/deploy/src/lib.rs\\n",
         false,
     );
     assert!(ok, "fixing pre-existing unmounted probe must pass:\n{out}");
@@ -2811,7 +2811,7 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
     // 7. VCS `file show` failure on a modified probe file fails closed.
     let (ok, out) = run_doctor(
         true,
-        "M ui/src/api.rs\\nM acme/deploy/src/lib.rs\\n",
+        "M clients/web/src/api.rs\\nM acme/deploy/src/lib.rs\\n",
         true,
     );
     assert!(
@@ -2823,7 +2823,7 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
     write(&base, "acme/deploy/src/lib.rs", deploy_old);
     write(
         &ws,
-        "ui/src/api.rs",
+        "clients/web/src/api.rs",
         &api_with_both.replace(
             r#".route("/api/models", get(m))"#,
             r#".route("/api/models", post(m))"#,
@@ -2839,14 +2839,14 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
     );
     let (ok, out) = run_doctor(
         true,
-        "M ui/src/api.rs\\nM acme/deploy/src/lib.rs\\n",
+        "M clients/web/src/api.rs\\nM acme/deploy/src/lib.rs\\n",
         false,
     );
     assert!(!ok && out.contains("GET /api/models"), "method flip skew must fail:\n{out}");
 
     // 9. Static parity: GET /api/restart fails despite `map.get("k")` inside POST closure,
     //    and missing .fallback fails GET /.
-    write(&ws, "ui/src/api.rs", api_catalog_only);
+    write(&ws, "clients/web/src/api.rs", api_catalog_only);
     write(
         &ws,
         "acme/deploy/src/lib.rs",
@@ -2856,7 +2856,7 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
     assert!(!ok && out.contains("GET /api/restart"), "static method mismatch must fail:\n{out}");
 
     write(&ws, "acme/deploy/src/lib.rs", deploy_new);
-    write(&ws, "ui/src/server.rs", &server_rs.replace(".fallback(handle_static_asset)", ""));
+    write(&ws, "clients/web/src/server.rs", &server_rs.replace(".fallback(handle_static_asset)", ""));
     let (ok, out) = run_doctor(true, "", false);
     assert!(!ok && out.contains("GET /"), "missing fallback for GET / must fail:\n{out}");
 }
@@ -3372,7 +3372,7 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
     write(
         &ws,
         "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
-        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n",
+        "# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/ clients/web/skills/\n",
     );
     write(
         &ws,
@@ -3386,7 +3386,7 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
     );
     write(
         &ws,
-        "ui/tests/common.rs",
+        "clients/web/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     );
     write(&ws, "tools/verify/README.md", "# Verifiers\n");
@@ -3803,7 +3803,7 @@ fn stage_minimal_doctor_ws(
     write_doctor_fixture_file(
         &ws,
         "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
-        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n",
+        "# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/ clients/web/skills/\n",
     );
     write_doctor_fixture_file(
         &ws,
@@ -3819,7 +3819,7 @@ fn stage_minimal_doctor_ws(
     );
     write_doctor_fixture_file(
         &ws,
-        "ui/tests/common.rs",
+        "clients/web/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     );
     write_doctor_fixture_file(&ws, "tools/verify/README.md", "# Verifiers\n");
@@ -4183,13 +4183,13 @@ pub fn class_restore(cls: &mut ViewClassBody) {
     cls.lifecycle = Active;
 }
 "#;
-    write_doctor_fixture_file(&ws, "ui/skills/construct-view/scripts/validate_view.py", py_validator);
+    write_doctor_fixture_file(&ws, "clients/web/skills/construct-view/scripts/validate_view.py", py_validator);
     write_doctor_fixture_file(&ws, "packages/views/src/validate.rs", clean_validate_rs);
     write_doctor_fixture_file(&ws, "packages/views/src/validate/spec.rs", clean_spec_rs);
     write_doctor_fixture_file(&ws, "packages/views/src/lifecycle.rs", clean_lifecycle_rs);
     write_doctor_fixture_file(
         &ws,
-        "ui/src/surface_verify.rs",
+        "clients/web/src/surface_verify.rs",
         "pub fn is_denied_surface_capability(c: &str) -> bool {\n\
              const DENIED_PREFIXES: &[&str] = &[\"shell\", \"agent.spawn\", \"bash\"];\n\
              DENIED_PREFIXES.contains(&c)\n\
@@ -4292,7 +4292,7 @@ pub fn class_restore(cls: &mut ViewClassBody) {
     );
     write_doctor_fixture_file(
         &ws,
-        "ui/src/surface_verify.rs",
+        "clients/web/src/surface_verify.rs",
         "pub fn is_denied_surface_capability(c: &str) -> bool {\n\
              const DENIED_PREFIXES: &[&str] = &[\"shell\"];\n\
              DENIED_PREFIXES.contains(&c)\n\
@@ -4325,7 +4325,7 @@ pub fn class_restore(cls: &mut ViewClassBody) {
         for needle in [
             "DENIED_CAP_PREFIXES",
             "DISALLOWED_CMD_CAPS",
-            "ui/src/surface_verify.rs",
+            "clients/web/src/surface_verify.rs",
             "is_valid_cap_scope",
             "is_taint_safe_ui_capability",
             "is_read_only_view_capability",
@@ -4366,7 +4366,7 @@ fn doctor_plugin_host_head_seq_race_guard_rejects_racy_assertions() {
     //    <stack>/eval/tasks, and symlinks.
     write_doctor_fixture_file(
         &ws,
-        "ui/src/clean_head_seq_test.rs",
+        "clients/web/src/clean_head_seq_test.rs",
         r#"
 fn make_plugin_record(name: &str, path: &str, enabled: bool) -> PluginRecord {
     PluginRecord { name: name.into(), path: path.into(), enabled }
@@ -4535,9 +4535,9 @@ async fn racy_external() {
     {
         let ext = tmp.path().join("outside");
         write_doctor_fixture_file(&ext, "bad_test.rs", bad_snippet);
-        std::fs::create_dir_all(ws.join("ui/tests")).unwrap();
+        std::fs::create_dir_all(ws.join("clients/web/tests")).unwrap();
         std::fs::create_dir_all(ws.join("acme/core/tests")).unwrap();
-        std::os::unix::fs::symlink(ext.join("bad_test.rs"), ws.join("ui/tests/sym_test.rs"))
+        std::os::unix::fs::symlink(ext.join("bad_test.rs"), ws.join("clients/web/tests/sym_test.rs"))
             .unwrap();
         std::os::unix::fs::symlink(
             ext.join("bad_test.rs"),
@@ -4564,7 +4564,7 @@ async fn racy_external() {
     //    inline #[cfg(test)], and downstream <stack> test file.
     write_doctor_fixture_file(
         &ws,
-        "ui/src/api_tasks_test.rs",
+        "clients/web/src/api_tasks_test.rs",
         r#"
 fn make_plugin_record(name: &str, path: &str, enabled: bool) -> PluginRecord {
     PluginRecord { name: name.into(), path: path.into(), enabled }
@@ -4623,7 +4623,7 @@ async fn b_match_and_indirect_helper() {
 
     write_doctor_fixture_file(
         &ws,
-        "ui/tests/b_races_test.rs",
+        "clients/web/tests/b_races_test.rs",
         r#"
 async fn boot_ui() -> (Store, Ui) {
     Ui::start_seeded("t.db", |_, _| {}, |cfg| cfg).await
@@ -4959,17 +4959,17 @@ async fn shift_left_triage_context_enriches_legacy_bindings_and_preserves_cas_an
         (
             "task-496",
             "Audit and verify `packages/agents` and `packages/acp` runtimes",
-            json!(["packages/agents/**", "packages/acp/**", "ui/src/agents_rpc.rs"]),
+            json!(["packages/agents/**", "packages/acp/**", "clients/web/src/agents_rpc.rs"]),
         ),
         (
             "task-480",
             "Support drag-off-bar nav icon removal",
-            json!(["packages/workbench/ui/**", "ui/dist/**"]),
+            json!(["packages/workbench/ui/**", "clients/web/dist/**"]),
         ),
         (
             "task-221",
             "Dismiss search bar when tapping Clear",
-            json!(["mobile/**", "packages/workbench/**"]),
+            json!(["clients/mobile/**", "packages/workbench/**"]),
         ),
     ] {
         store

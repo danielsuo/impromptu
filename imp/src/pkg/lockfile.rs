@@ -625,7 +625,7 @@ fn build_sandboxed_mvp_entry(
         return Ok(None);
     }
 
-    // Match `ui/src/asset_pack.rs` (G1): never advertise main-frame JS/CSS for sandboxed
+    // Match `clients/web/src/asset_pack.rs` (G1): never advertise main-frame JS/CSS for sandboxed
     // plugins; only confined declarative JSON `spec_ref` files are precache-safe.
     let mut asset_urls = BTreeSet::new();
     for b in &blocks {

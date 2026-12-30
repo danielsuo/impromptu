@@ -81,11 +81,11 @@ fn make_hunk(rel: &str, removed: &[&str], added: &[&str]) -> String {
 }
 
 fn write_valid_manifest_repo(root: &Path, boot_js: &str, theme_css: &str, tokens_css: &str) {
-    write_file(&root.join("ui/dist/boot.js"), boot_js);
-    write_file(&root.join("ui/dist/theme.css"), theme_css);
-    write_file(&root.join("ui/theme/tokens.css"), tokens_css);
-    write_file(&root.join("ui/core/dist/app.js"), "export const app = 1;\n");
-    write_file(&root.join("ui/dist/llms.txt"), "# docs\n");
+    write_file(&root.join("clients/web/dist/boot.js"), boot_js);
+    write_file(&root.join("clients/web/dist/theme.css"), theme_css);
+    write_file(&root.join("clients/web/theme/tokens.css"), tokens_css);
+    write_file(&root.join("clients/web/core/dist/app.js"), "export const app = 1;\n");
+    write_file(&root.join("clients/web/dist/llms.txt"), "# docs\n");
 
     let mk_entry = |bytes: &[u8], mime: &str| {
         let sha = sha256_hex(bytes);
@@ -125,14 +125,14 @@ fn tool_available(name: &str) -> bool {
 #[test]
 fn diff_stat_excludes_generated_dist_and_counts_orphan_dist_only() {
     for yes in [
-        "ui/dist/boot.js",
-        "ui/dist/boot.css",
-        "ui/dist/theme.css",
-        "ui/dist/boot.js.map",
-        "ui/dist/asset_manifest.json",
-        "ui/dist/custom-elements.json",
-        "ui/dist/llms.txt",
-        "ui/core/dist/app.js",
+        "clients/web/dist/boot.js",
+        "clients/web/dist/boot.css",
+        "clients/web/dist/theme.css",
+        "clients/web/dist/boot.js.map",
+        "clients/web/dist/asset_manifest.json",
+        "clients/web/dist/custom-elements.json",
+        "clients/web/dist/llms.txt",
+        "clients/web/core/dist/app.js",
         "packages/workbench/ui/dist/topbar.js",
         "packages/workbench/ui/dist/sub/panel.css",
         "packages/workbench/ui/asset_manifest.json",
@@ -140,13 +140,13 @@ fn diff_stat_excludes_generated_dist_and_counts_orphan_dist_only() {
         assert!(is_generated_frontend_output(yes), "expected generated: {yes}");
     }
     for no in [
-        "ui/dist/embedded_assets.in",
-        "ui/dist/dist/boot.js",
-        "ui/dist/other.json",
-        "ui/core/app.js",
-        "ui/tools/build_ui.mjs",
-        "ui/scripts/dist/x.js",
-        "ui/src/dist/x.js",
+        "clients/web/dist/embedded_assets.in",
+        "clients/web/dist/dist/boot.js",
+        "clients/web/dist/other.json",
+        "clients/web/core/app.js",
+        "clients/web/tools/build_ui.mjs",
+        "clients/web/scripts/dist/x.js",
+        "clients/web/src/dist/x.js",
         "packages/workbench/ui/tests/dist/x.js",
         "vendor/plugins/foo/ui/dist/x.js",
     ] {
@@ -165,8 +165,8 @@ fn diff_stat_excludes_generated_dist_and_counts_orphan_dist_only() {
         make_hunk("packages/workbench/ui/topbar.ts", &["a"], &["b", "c"]),
         make_hunk("packages/workbench/ui/tests/topbar.test.ts", &[], &["t1", "t2"]),
         make_hunk("packages/workbench/ui/dist/topbar.js", &[], &["d1", "d2", "d3", "d4"]),
-        make_hunk("ui/dist/boot.js", &["old"], &[big_boot.as_str()]),
-        make_hunk("ui/dist/asset_manifest.json", &["{\"a\":1}"], &["{\"a\":2}"]),
+        make_hunk("clients/web/dist/boot.js", &["old"], &[big_boot.as_str()]),
+        make_hunk("clients/web/dist/asset_manifest.json", &["{\"a\":1}"], &["{\"a\":2}"]),
     );
     let (files, canon) = parse_git_diff_stats(raw.as_bytes()).unwrap();
     let snap = compute_snapshot_hash("42", &"a".repeat(40), "", &canon, raw.as_bytes());
@@ -201,7 +201,7 @@ fn diff_stat_excludes_generated_dist_and_counts_orphan_dist_only() {
         make_hunk("packages/workbench/ui/topbar.ts", &["a"], &["b", "c"]),
         make_hunk("packages/workbench/ui/tests/topbar.test.ts", &[], &["t1", "t2"]),
         make_hunk("packages/workbench/ui/dist/topbar.js", &[], &["d1", "d2", "d3", "d4"]),
-        make_hunk("ui/dist/asset_manifest.json", &["{\"a\":1}"], &["{\"a\":2}"]),
+        make_hunk("clients/web/dist/asset_manifest.json", &["{\"a\":1}"], &["{\"a\":2}"]),
     );
     let (sg_files, sg_canon) = parse_git_diff_stats(single_raw.as_bytes()).unwrap();
     let sg_snap = compute_snapshot_hash("42", &"a".repeat(40), "", &sg_canon, single_raw.as_bytes());
@@ -228,7 +228,7 @@ fn diff_stat_excludes_generated_dist_and_counts_orphan_dist_only() {
     // total_lines, remain un-zeroed in `files`, and be rejected by `evaluate_fast_track`.
     let orphan_raw = format!(
         "{}{}",
-        make_hunk("ui/dist/boot.js", &["x"], &["y", "z"]),
+        make_hunk("clients/web/dist/boot.js", &["x"], &["y", "z"]),
         make_hunk("packages/workbench/ui/dist/topbar.js", &[], &["p1", "p2"]),
     );
     let (ofiles, ocanon) = parse_git_diff_stats(orphan_raw.as_bytes()).unwrap();
@@ -251,8 +251,8 @@ fn diff_stat_excludes_generated_dist_and_counts_orphan_dist_only() {
     // dist/ + test-only (still 0 hand-authored non-test UI source files) is also orphan.
     let dist_plus_test = format!(
         "{}{}",
-        make_hunk("ui/dist/asset_manifest.json", &["1"], &["2"]),
-        make_hunk("ui/tests/foo.test.ts", &[], &["t1", "t2", "t3"]),
+        make_hunk("clients/web/dist/asset_manifest.json", &["1"], &["2"]),
+        make_hunk("clients/web/tests/foo.test.ts", &[], &["t1", "t2", "t3"]),
     );
     let (dt_files, _) = parse_git_diff_stats(dist_plus_test.as_bytes()).unwrap();
     let dt_sum = summarize_diff_stat(&dt_files);
@@ -263,14 +263,14 @@ fn diff_stat_excludes_generated_dist_and_counts_orphan_dist_only() {
     assert_eq!(dt_sum.total_lines, 5);
 
     // Line-length caps still reject oversized hand-authored and generated lines.
-    let bad_src = make_hunk("ui/core/app.ts", &[], &[&"x".repeat(MAX_FAST_TRACK_DIFF_LINE_BYTES + 1)]);
+    let bad_src = make_hunk("clients/web/core/app.ts", &[], &[&"x".repeat(MAX_FAST_TRACK_DIFF_LINE_BYTES + 1)]);
     assert!(parse_git_diff_stats(bad_src.as_bytes()).is_err());
     let bad_gen =
-        make_hunk("ui/dist/boot.js", &[], &[&"x".repeat(MAX_FAST_TRACK_GENERATED_LINE_BYTES + 1)]);
+        make_hunk("clients/web/dist/boot.js", &[], &[&"x".repeat(MAX_FAST_TRACK_GENERATED_LINE_BYTES + 1)]);
     assert!(parse_git_diff_stats(bad_gen.as_bytes()).is_err());
 
     // Payload lines starting with `diff --git` inside a hunk are not misread as headers.
-    let spoof = make_hunk("ui/core/app.ts", &[], &["diff --git a/evil.rs b/evil.rs", "+++ b/evil.rs"]);
+    let spoof = make_hunk("clients/web/core/app.ts", &[], &["diff --git a/evil.rs b/evil.rs", "+++ b/evil.rs"]);
     let (sfiles, _) = parse_git_diff_stats(spoof.as_bytes()).unwrap();
     assert_eq!(sfiles.len(), 1);
     assert_eq!(sfiles[0].added, 2);
@@ -373,8 +373,8 @@ fn collect_vcs_diff_stat_supports_hermetic_jj_and_git_plus_real_git() {
         &diff_file,
         format!(
             "{}{}",
-            make_hunk("sub/repo/ui/theme/tokens.css", &["a"], &["b"]),
-            make_hunk("sub/repo/ui/dist/theme.css", &["x"], &["y", "z"]),
+            make_hunk("sub/repo/clients/web/theme/tokens.css", &["a"], &["b"]),
+            make_hunk("sub/repo/clients/web/dist/theme.css", &["x"], &["y", "z"]),
         ),
     );
     let fake_jj = tmp.path().join("fake-jj");
@@ -418,15 +418,15 @@ fn collect_vcs_diff_stat_supports_hermetic_jj_and_git_plus_real_git() {
     // Hermetic fake `git` covering working-tree + untracked + commit revision + merge rejection.
     let grepo = tmp.path().join("fake-git-repo");
     fs::create_dir_all(grepo.join(".git")).unwrap();
-    write_file(&grepo.join("ui/tests/new.test.ts"), "line1\nline2\n");
+    write_file(&grepo.join("clients/web/tests/new.test.ts"), "line1\nline2\n");
     let gcid = "e".repeat(40);
     let gdiff = tmp.path().join("git.diff");
     write_file(
         &gdiff,
         format!(
             "{}{}",
-            make_hunk("ui/theme/tokens.css", &[], &["--x: 1;"]),
-            make_hunk("ui/dist/theme.css", &[], &["--x:1;", "--y:2;"]),
+            make_hunk("clients/web/theme/tokens.css", &[], &["--x: 1;"]),
+            make_hunk("clients/web/dist/theme.css", &[], &["--x:1;", "--y:2;"]),
         ),
     );
     let gmode = tmp.path().join("git.mode");
@@ -447,7 +447,7 @@ fn collect_vcs_diff_stat_supports_hermetic_jj_and_git_plus_real_git() {
                  else printf '{gcid} {gcid}\\n'; fi ;;\n\
                *\"diff-tree\"*) cat '{gdiff}' ;;\n\
                *\" diff -U0\"*) cat '{gdiff}' ;;\n\
-               *\"ls-files -z --others\"*) printf 'ui/tests/new.test.ts\\0' ;;\n\
+               *\"ls-files -z --others\"*) printf 'clients/web/tests/new.test.ts\\0' ;;\n\
                *) echo \"unexpected git args: $*\" >&2; exit 2 ;;\n\
              esac\n",
             gmode = gmode.display(),
@@ -497,21 +497,21 @@ fn collect_vcs_diff_stat_supports_hermetic_jj_and_git_plus_real_git() {
         run_git(&["init", "-q"]);
         run_git(&["config", "user.email", "test@example.com"]);
         run_git(&["config", "user.name", "Test"]);
-        write_file(&real.join("ui/theme/tokens.css"), ":root { --a: 1; }\n");
-        write_file(&real.join("ui/dist/theme.css"), ":root{--a:1}\n");
+        write_file(&real.join("clients/web/theme/tokens.css"), ":root { --a: 1; }\n");
+        write_file(&real.join("clients/web/dist/theme.css"), ":root{--a:1}\n");
         run_git(&["add", "."]);
         run_git(&["commit", "-q", "-m", "init"]);
 
         // Orphan dist-only edit.
-        write_file(&real.join("ui/dist/theme.css"), ":root{--a:2}\n:root{--b:3}\n");
+        write_file(&real.join("clients/web/dist/theme.css"), ":root{--a:2}\n:root{--b:3}\n");
         let orphan = collect_vcs_diff_stat(&real, &VcsDiffOptions::default()).unwrap();
         assert!(orphan.summary.orphan_dist_only);
         assert_eq!(orphan.summary.generated_dist_lines, 3);
         assert_eq!(orphan.summary.non_test_lines, 3);
 
         // Add hand-authored edit + untracked test file -> dist excluded.
-        write_file(&real.join("ui/theme/tokens.css"), ":root { --a: 2; }\n");
-        write_file(&real.join("ui/tests/t.test.ts"), "export const ok = true;\n");
+        write_file(&real.join("clients/web/theme/tokens.css"), ":root { --a: 2; }\n");
+        write_file(&real.join("clients/web/tests/t.test.ts"), "export const ok = true;\n");
         let wt = collect_vcs_diff_stat(&real, &VcsDiffOptions::default()).unwrap();
         assert!(!wt.summary.orphan_dist_only);
         assert_eq!(wt.summary.non_test_lines, 2);
@@ -542,9 +542,9 @@ fn ui_assets_classifiers_manifest_atomic_swap_and_lkg_rollback() {
         ":root{--v:1}\n",
         ":root { --v: 1; }\n",
     );
-    write_file(&repo.join("ui/dist/embedded_assets.in"), "MUST_NOT_STAGE");
-    write_file(&repo.join("ui/core/app.ts"), "export const app = 1;\n");
-    write_file(&repo.join("ui/core/tsconfig.json"), "{}");
+    write_file(&repo.join("clients/web/dist/embedded_assets.in"), "MUST_NOT_STAGE");
+    write_file(&repo.join("clients/web/core/app.ts"), "export const app = 1;\n");
+    write_file(&repo.join("clients/web/core/tsconfig.json"), "{}");
     write_file(&repo.join("packages/workbench/ui/dist/topbar.js"), "export const tb = 1;\n");
     write_file(&repo.join("packages/workbench/ui/tests/tb.test.ts"), "test");
     write_file(&repo.join("docs/impromptu-guide.md"), "# Guide\n");
@@ -585,7 +585,7 @@ fn ui_assets_classifiers_manifest_atomic_swap_and_lkg_rollback() {
     assert_eq!(docs, vec!["docs/impromptu-guide.md", "specs/offline.md"]);
 
     // UI-only classifier + freshness + post-build defect detection.
-    let stale = [RepoChangedFile::new("ui/theme/tokens.css", false)];
+    let stale = [RepoChangedFile::new("clients/web/theme/tokens.css", false)];
     assert!(matches!(
         classify_ui_only_diff(&repo, &stale, false),
         UiDiffClassification::NeedsFrontendBuild { .. }
@@ -594,8 +594,8 @@ fn ui_assets_classifiers_manifest_atomic_swap_and_lkg_rollback() {
     assert!(find_post_build_frontend_defect(&repo, &stale).is_none());
 
     let ready = [
-        RepoChangedFile::new("ui/theme/tokens.css", false),
-        RepoChangedFile::new("ui/dist/theme.css", false),
+        RepoChangedFile::new("clients/web/theme/tokens.css", false),
+        RepoChangedFile::new("clients/web/dist/theme.css", false),
         RepoChangedFile::new(ASSET_MANIFEST_REL, false),
         RepoChangedFile::new("README.md", false),
     ];
@@ -606,13 +606,13 @@ fn ui_assets_classifiers_manifest_atomic_swap_and_lkg_rollback() {
     assert!(matches!(
         classify_ui_only_diff(
             &repo,
-            &[RepoChangedFile::new("ui/dist/embedded_assets.in", false)],
+            &[RepoChangedFile::new("clients/web/dist/embedded_assets.in", false)],
             false
         ),
         UiDiffClassification::RequiresBinaryBuild { .. }
     ));
     assert!(matches!(
-        classify_ui_only_diff(&repo, &[RepoChangedFile::new("ui/dist/theme.css", true)], false),
+        classify_ui_only_diff(&repo, &[RepoChangedFile::new("clients/web/dist/theme.css", true)], false),
         UiDiffClassification::RequiresBinaryBuild { .. }
     ));
     assert!(matches!(
@@ -629,16 +629,16 @@ fn ui_assets_classifiers_manifest_atomic_swap_and_lkg_rollback() {
     let verified = verify_asset_manifest(&repo).unwrap();
     assert_eq!(verified.asset_count, 4);
     assert_eq!(verified.generated_doc_count, 1);
-    write_file(&repo.join("ui/dist/boot.js"), "export const boot = 999;\n");
+    write_file(&repo.join("clients/web/dist/boot.js"), "export const boot = 999;\n");
     assert!(verify_asset_manifest(&repo).unwrap_err().contains("drifted"));
-    write_file(&repo.join("ui/dist/boot.js"), "export const boot = 1;\n");
+    write_file(&repo.join("clients/web/dist/boot.js"), "export const boot = 1;\n");
 
     // Staging excludes embedded_assets.in, .ts, tsconfig.json, and tests.
     let staged_dir = tmp.path().join("staged");
     let staged = stage_ui_assets_from_repo(&repo, &staged_dir).unwrap();
-    assert!(!staged_dir.join("ui/dist/embedded_assets.in").exists());
-    assert!(!staged_dir.join("ui/core/app.ts").exists());
-    assert!(!staged_dir.join("ui/core/tsconfig.json").exists());
+    assert!(!staged_dir.join("clients/web/dist/embedded_assets.in").exists());
+    assert!(!staged_dir.join("clients/web/core/app.ts").exists());
+    assert!(!staged_dir.join("clients/web/core/tsconfig.json").exists());
     assert!(!staged_dir.join("packages/workbench/ui/tests/tb.test.ts").exists());
     assert_eq!(compute_ui_assets_dir_sha256(&staged_dir).unwrap(), staged.assets_sha256);
 
@@ -703,7 +703,7 @@ fn ui_assets_classifiers_manifest_atomic_swap_and_lkg_rollback() {
     {
         std::os::unix::fs::symlink(
             repo.join("README.md"),
-            repo.join("ui/theme/evil.css"),
+            repo.join("clients/web/theme/evil.css"),
         )
         .unwrap();
         assert!(stage_ui_assets_from_repo(&repo, &tmp.path().join("bad-stage"))
@@ -723,10 +723,10 @@ fn ui_fast_parsers_selectors_and_capture_evaluation() {
     assert!(parse_ui_fast_viewports("100x900").is_err());
 
     let tmp = TempDir::new().unwrap();
-    write_file(&tmp.path().join("ui/tests/invariants.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/m1a_core.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/m1a_core_cdp.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/core_runtime.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/invariants.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/m1a_core.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/m1a_core_cdp.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/core_runtime.test.ts"), "");
     write_file(&tmp.path().join("packages/workbench/ui/tests/topbar.test.ts"), "");
     let selected = select_ui_unit_tests(
         tmp.path(),
@@ -739,7 +739,7 @@ fn ui_fast_parsers_selectors_and_capture_evaluation() {
         .collect();
     assert_eq!(
         rels,
-        vec!["packages/workbench/ui/tests/topbar.test.ts", "ui/tests/invariants.test.ts"]
+        vec!["clients/web/tests/invariants.test.ts", "packages/workbench/ui/tests/topbar.test.ts"]
     );
     let tags = select_ui_cdp_invariant_tags(&[RepoChangedFile::new(
         "packages/workbench/ui/omnibox.ts",
@@ -807,11 +807,11 @@ async fn ui_fast_end_to_end_receipt_error_detection_and_no_stage_lock() {
         ":root { --v: 1; }\n",
     );
     write_file(&repo.join("tsconfig.json"), "{}");
-    write_file(&repo.join("ui/tools/build_ui.mjs"), "// fake\n");
-    write_file(&repo.join("ui/scripts/cdp_capture.ts"), "// fake\n");
-    write_file(&repo.join("ui/tests/invariants.test.ts"), "// fake\n");
-    write_file(&repo.join("ui/tests/invariants_cdp.test.ts"), "// fake\n");
-    write_file(&repo.join("ui/dist/embedded_assets.in"), "v1\n");
+    write_file(&repo.join("clients/web/tools/build_ui.mjs"), "// fake\n");
+    write_file(&repo.join("clients/web/scripts/cdp_capture.ts"), "// fake\n");
+    write_file(&repo.join("clients/web/tests/invariants.test.ts"), "// fake\n");
+    write_file(&repo.join("clients/web/tests/invariants_cdp.test.ts"), "// fake\n");
+    write_file(&repo.join("clients/web/dist/embedded_assets.in"), "v1\n");
 
     let diff_file = tmp.path().join("diff.patch");
     let cid = "f".repeat(64);
@@ -851,7 +851,7 @@ async fn ui_fast_end_to_end_receipt_error_detection_and_no_stage_lock() {
                  fi ;;\n\
                *\"build_ui.mjs\"*)\n\
                  if [ \"$mode\" = \"embedded\" ]; then\n\
-                   printf 'v2\\n' > '{repo}/ui/dist/embedded_assets.in'\n\
+                   printf 'v2\\n' > '{repo}/clients/web/dist/embedded_assets.in'\n\
                  fi\n\
                  printf '{{\"ok\":true,\"dist_sha256\":\"{a}\",\"file_count\":4}}\\n' ;;\n\
                *\"cdp_capture.ts\"*)\n\
@@ -929,7 +929,7 @@ async fn ui_fast_end_to_end_receipt_error_detection_and_no_stage_lock() {
     assert!(err.contains("pure UI-asset diff"), "got: {err}");
 
     // 2. Rejects orphan dist/-only diff.
-    write_file(&diff_file, make_hunk("ui/dist/theme.css", &["a"], &["b"]));
+    write_file(&diff_file, make_hunk("clients/web/dist/theme.css", &["a"], &["b"]));
     let err = run_ui_fast(mk_cfg(tmp.path().join("o-orphan"))).await.unwrap_err();
     assert!(err.contains("orphan dist/-only"), "got: {err}");
 
@@ -939,8 +939,8 @@ async fn ui_fast_end_to_end_receipt_error_detection_and_no_stage_lock() {
         &diff_file,
         format!(
             "{}{}",
-            make_hunk("ui/theme/tokens.css", &["a"], &["b"]),
-            make_hunk("ui/dist/theme.css", &["x"], &["y", "z"]),
+            make_hunk("clients/web/theme/tokens.css", &["a"], &["b"]),
+            make_hunk("clients/web/dist/theme.css", &["x"], &["y", "z"]),
         ),
     );
     let ok = run_ui_fast(mk_cfg(tmp.path().join("o-ok"))).await.unwrap();
@@ -950,7 +950,7 @@ async fn ui_fast_end_to_end_receipt_error_detection_and_no_stage_lock() {
     assert_eq!(ok.ephemeral_port, Some(ready_port));
     assert_eq!(ok.diff.non_test_lines, 2);
     assert_eq!(ok.diff.generated_dist_lines, 3);
-    assert_eq!(ok.unit_test_files, vec!["ui/tests/invariants.test.ts"]);
+    assert_eq!(ok.unit_test_files, vec!["clients/web/tests/invariants.test.ts"]);
     assert_eq!(ok.cdp_invariant_pattern.as_deref(), Some("INV-SCROLL-01|INV-LAYOUT-05"));
     assert_eq!(
         fs::read_to_string(&imp_env_log).unwrap(),
@@ -987,7 +987,7 @@ async fn ui_fast_end_to_end_receipt_error_detection_and_no_stage_lock() {
         (1, 1, 1, 1, 1)
     );
 
-    // 7. Detects build modifying ui/dist/embedded_assets.in.
+    // 7. Detects build modifying clients/web/dist/embedded_assets.in.
     write_file(&mode_file, "embedded");
     let emb = run_ui_fast(mk_cfg(tmp.path().join("o-emb"))).await.unwrap();
     assert!(!emb.passed);
@@ -1003,12 +1003,12 @@ async fn ui_fast_end_to_end_receipt_error_detection_and_no_stage_lock() {
 #[test]
 fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
     for yes in [
-        "ui/dist/shell.html",
-        "ui/dist/shell_boot.js",
-        "ui/shell/dist/direct_store_boot.js",
-        "ui/shell/dist/direct_store_transport.js",
-        "ui/shell/dist/store_http_client.js",
-        "ui/shell/dist/webmcp_server.js",
+        "clients/web/dist/shell.html",
+        "clients/web/dist/shell_boot.js",
+        "clients/web/shell/dist/direct_store_boot.js",
+        "clients/web/shell/dist/direct_store_transport.js",
+        "clients/web/shell/dist/store_http_client.js",
+        "clients/web/shell/dist/webmcp_server.js",
     ] {
         assert!(is_generated_frontend_output(yes), "expected generated: {yes}");
         assert!(
@@ -1018,28 +1018,28 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
         assert!(is_ui_asset_rel(yes), "expected UI asset: {yes}");
     }
     for shell_ui_rel in [
-        "ui/shell/shell_boot.ts",
-        "ui/shell/direct_store_boot.ts",
-        "ui/shell/direct_store_transport.ts",
-        "ui/shell/store_http_client.ts",
-        "ui/shell/webmcp_server.ts",
-        "ui/shell/store_http_client.test.ts",
-        "ui/shell/tests/foo.test.ts",
-        "ui/shell/types.d.ts",
+        "clients/web/shell/shell_boot.ts",
+        "clients/web/shell/direct_store_boot.ts",
+        "clients/web/shell/direct_store_transport.ts",
+        "clients/web/shell/store_http_client.ts",
+        "clients/web/shell/webmcp_server.ts",
+        "clients/web/shell/store_http_client.test.ts",
+        "clients/web/shell/tests/foo.test.ts",
+        "clients/web/shell/types.d.ts",
     ] {
         assert!(is_ui_asset_rel(shell_ui_rel), "expected UI asset/source/test: {shell_ui_rel}");
     }
     for not_generated in [
-        "ui/shell/shell_boot.ts",
-        "ui/shell/direct_store_transport.ts",
-        "ui/shell/shell_boot.js",
-        "ui/shell/shell.html",
-        "ui/shell/tsconfig.json",
-        "ui/dist/index.html",
-        "ui/dist/SHELL.HTML",
-        "ui/dist/sub/shell.html",
-        "ui/dist/dist/shell.html",
-        "ui/dist/embedded_assets.in",
+        "clients/web/shell/shell_boot.ts",
+        "clients/web/shell/direct_store_transport.ts",
+        "clients/web/shell/shell_boot.js",
+        "clients/web/shell/shell.html",
+        "clients/web/shell/tsconfig.json",
+        "clients/web/dist/index.html",
+        "clients/web/dist/SHELL.HTML",
+        "clients/web/dist/sub/shell.html",
+        "clients/web/dist/dist/shell.html",
+        "clients/web/dist/embedded_assets.in",
         "packages/workbench/ui/dist/shell.html",
         "vendor/plugins/foo/ui/dist/shell.html",
     ] {
@@ -1052,31 +1052,31 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
         );
     }
     for not_ui_asset in [
-        "ui/dist/index.html",
-        "ui/dist/sub/shell.html",
-        "ui/dist/embedded_assets.in",
-        "ui/shell/tsconfig.json",
-        "ui/shell/shell_boot.js",
-        "ui/shell/shell.css",
-        "ui/shell/sub/shell.css",
-        "ui/shell/shell.html",
-        "ui/shell/dist/shell_boot.js",
-        "ui/shell/sub/mod.ts",
-        "ui/shell/sub/dist/mod.js",
-        "ui/shell/dist/sub/mod.js",
+        "clients/web/dist/index.html",
+        "clients/web/dist/sub/shell.html",
+        "clients/web/dist/embedded_assets.in",
+        "clients/web/shell/tsconfig.json",
+        "clients/web/shell/shell_boot.js",
+        "clients/web/shell/shell.css",
+        "clients/web/shell/sub/shell.css",
+        "clients/web/shell/shell.html",
+        "clients/web/shell/dist/shell_boot.js",
+        "clients/web/shell/sub/mod.ts",
+        "clients/web/shell/sub/dist/mod.js",
+        "clients/web/shell/dist/sub/mod.js",
     ] {
         assert!(!is_ui_asset_rel(not_ui_asset), "expected NOT UI asset: {not_ui_asset}");
     }
 
     // Long minified generated lines in shell_boot.js and shell.html are accepted and excluded from
-    // non_test_lines when paired with hand-authored ui/shell/shell_boot.ts.
+    // non_test_lines when paired with hand-authored clients/web/shell/shell_boot.ts.
     let long_shell_js = "x".repeat(MAX_FAST_TRACK_DIFF_LINE_BYTES + 1024);
     let long_shell_html = format!("<!doctype html><!--{}-->", "h".repeat(MAX_FAST_TRACK_DIFF_LINE_BYTES + 512));
     let paired_raw = format!(
         "{}{}{}{}",
-        make_hunk("ui/shell/shell_boot.ts", &["const v = 1;"], &["const v = 2;"]),
-        make_hunk("ui/dist/shell_boot.js", &["old"], &[long_shell_js.as_str()]),
-        make_hunk("ui/dist/shell.html", &["<html>1</html>"], &[long_shell_html.as_str()]),
+        make_hunk("clients/web/shell/shell_boot.ts", &["const v = 1;"], &["const v = 2;"]),
+        make_hunk("clients/web/dist/shell_boot.js", &["old"], &[long_shell_js.as_str()]),
+        make_hunk("clients/web/dist/shell.html", &["<html>1</html>"], &[long_shell_html.as_str()]),
         make_hunk(ASSET_MANIFEST_REL, &["{\"v\":1}"], &["{\"v\":2}"]),
     );
     let (files, canon) = parse_git_diff_stats(paired_raw.as_bytes()).unwrap();
@@ -1090,7 +1090,7 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
     assert!(!summary.orphan_dist_only);
     assert_eq!(report.files.len(), 4);
     for f in &report.files {
-        if f.path == "ui/shell/shell_boot.ts" {
+        if f.path == "clients/web/shell/shell_boot.ts" {
             assert_eq!((f.added, f.deleted), (1, 1));
         } else {
             assert_eq!((f.added, f.deleted), (0, 0), "expected zeroed {}", f.path);
@@ -1100,8 +1100,8 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
     // Orphan shell.html / shell_boot.js diffs stay flagged and un-zeroed.
     let orphan_raw = format!(
         "{}{}",
-        make_hunk("ui/dist/shell.html", &["<html>1</html>"], &["<html>2</html>"]),
-        make_hunk("ui/dist/shell_boot.js", &[], &["console.log(1);"]),
+        make_hunk("clients/web/dist/shell.html", &["<html>1</html>"], &["<html>2</html>"]),
+        make_hunk("clients/web/dist/shell_boot.js", &[], &["console.log(1);"]),
     );
     let (o_files, o_canon) = parse_git_diff_stats(orphan_raw.as_bytes()).unwrap();
     let o_snap = compute_snapshot_hash("207", &"c".repeat(40), "", &o_canon, orphan_raw.as_bytes());
@@ -1116,42 +1116,42 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
         3
     );
 
-    // Freshness, post-build defect detection, and BatchTier for ui/shell/shell_boot.ts ->
-    // ui/dist/shell_boot.js (never satisfied by ui/dist/boot.js, even before shell_boot.js exists).
+    // Freshness, post-build defect detection, and BatchTier for clients/web/shell/shell_boot.ts ->
+    // clients/web/dist/shell_boot.js (never satisfied by clients/web/dist/boot.js, even before shell_boot.js exists).
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let boot_js = b"export const boot = 1;\n";
     let theme_css = b":root{--v:1}\n";
     let shell_boot_js = b"export const shellBoot = 1;\n";
     let shell_html = b"<!doctype html><title>Impromptu</title>\n";
-    write_file(&repo.join("ui/dist/boot.js"), boot_js);
-    write_file(&repo.join("ui/dist/theme.css"), theme_css);
-    write_file(&repo.join("ui/shell/shell_boot.ts"), "export const shellBoot = 1;\n");
-    write_file(&repo.join("ui/shell/tsconfig.json"), "{}\n");
-    write_file(&repo.join("ui/dist/index.html"), "<!doctype html>nope\n");
-    write_file(&repo.join("ui/dist/embedded_assets.in"), "MUST_NOT_STAGE\n");
+    write_file(&repo.join("clients/web/dist/boot.js"), boot_js);
+    write_file(&repo.join("clients/web/dist/theme.css"), theme_css);
+    write_file(&repo.join("clients/web/shell/shell_boot.ts"), "export const shellBoot = 1;\n");
+    write_file(&repo.join("clients/web/shell/tsconfig.json"), "{}\n");
+    write_file(&repo.join("clients/web/dist/index.html"), "<!doctype html>nope\n");
+    write_file(&repo.join("clients/web/dist/embedded_assets.in"), "MUST_NOT_STAGE\n");
 
     let wrong_bundle = [
-        RepoChangedFile::new("ui/shell/shell_boot.ts", false),
-        RepoChangedFile::new("ui/dist/boot.js", false),
+        RepoChangedFile::new("clients/web/shell/shell_boot.ts", false),
+        RepoChangedFile::new("clients/web/dist/boot.js", false),
         RepoChangedFile::new(ASSET_MANIFEST_REL, false),
     ];
     assert!(matches!(
         classify_ui_only_diff(&repo, &wrong_bundle, false),
         UiDiffClassification::NeedsFrontendBuild { ref reason, .. }
-            if reason.contains("ui/dist/shell_boot.js")
+            if reason.contains("clients/web/dist/shell_boot.js")
     ));
     assert!(
-        find_post_build_frontend_defect(&repo, &[RepoChangedFile::new("ui/shell/shell_boot.ts", false)])
+        find_post_build_frontend_defect(&repo, &[RepoChangedFile::new("clients/web/shell/shell_boot.ts", false)])
             .unwrap()
-            .contains("ui/dist/shell_boot.js")
+            .contains("clients/web/dist/shell_boot.js")
     );
     assert_eq!(classify_batch_tier(Some(&repo), &wrong_bundle, &["packages"]), BatchTier::Binary);
 
     // Write packed shell_boot.js, shell.html, and a manifest containing ui/shell_boot.js (not
     // ui/shell.html).
-    write_file(&repo.join("ui/dist/shell_boot.js"), shell_boot_js);
-    write_file(&repo.join("ui/dist/shell.html"), shell_html);
+    write_file(&repo.join("clients/web/dist/shell_boot.js"), shell_boot_js);
+    write_file(&repo.join("clients/web/dist/shell.html"), shell_html);
     let mk_entry = |bytes: &[u8], mime: &str| {
         let sha = sha256_hex(bytes);
         AssetManifestEntry {
@@ -1182,31 +1182,31 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
         .unwrap(),
     );
 
-    assert_eq!(manifest_key_to_repo_rel("ui/shell_boot.js").unwrap(), "ui/dist/shell_boot.js");
-    assert_eq!(manifest_key_to_repo_rel("ui/shell.html").unwrap(), "ui/shell.html");
+    assert_eq!(manifest_key_to_repo_rel("ui/shell_boot.js").unwrap(), "clients/web/dist/shell_boot.js");
+    assert_eq!(manifest_key_to_repo_rel("ui/shell.html").unwrap(), "clients/web/shell.html");
     assert_eq!(verify_asset_manifest(&repo).unwrap().asset_count, 3);
 
     // With shell_boot.js on disk, missing it in the diff is still stale; post-build check passes.
     assert!(find_stale_frontend_output(&repo, &wrong_bundle, false)
         .unwrap()
-        .contains("ui/dist/shell_boot.js"));
+        .contains("clients/web/dist/shell_boot.js"));
     assert!(find_post_build_frontend_defect(
         &repo,
-        &[RepoChangedFile::new("ui/shell/shell_boot.ts", false)]
+        &[RepoChangedFile::new("clients/web/shell/shell_boot.ts", false)]
     )
     .is_none());
-    // Deleting ui/shell/shell_boot.ts while ui/dist/shell_boot.js remains is flagged as stale.
+    // Deleting clients/web/shell/shell_boot.ts while clients/web/dist/shell_boot.js remains is flagged as stale.
     assert!(find_post_build_frontend_defect(
         &repo,
-        &[RepoChangedFile::new("ui/shell/shell_boot.ts", true)]
+        &[RepoChangedFile::new("clients/web/shell/shell_boot.ts", true)]
     )
     .unwrap()
-    .contains("ui/dist/shell_boot.js"));
+    .contains("clients/web/dist/shell_boot.js"));
 
     let ready_shell = [
-        RepoChangedFile::new("ui/shell/shell_boot.ts", false),
-        RepoChangedFile::new("ui/dist/shell_boot.js", false),
-        RepoChangedFile::new("ui/dist/shell.html", false),
+        RepoChangedFile::new("clients/web/shell/shell_boot.ts", false),
+        RepoChangedFile::new("clients/web/dist/shell_boot.js", false),
+        RepoChangedFile::new("clients/web/dist/shell.html", false),
         RepoChangedFile::new(ASSET_MANIFEST_REL, false),
     ];
     assert_eq!(
@@ -1214,8 +1214,8 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
         UiDiffClassification::Ready {
             servable_files: vec![
                 ASSET_MANIFEST_REL.to_string(),
-                "ui/dist/shell.html".to_string(),
-                "ui/dist/shell_boot.js".to_string(),
+                "clients/web/dist/shell.html".to_string(),
+                "clients/web/dist/shell_boot.js".to_string(),
             ],
         }
     );
@@ -1224,17 +1224,17 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
 
     // Deletions and non-allowlisted shell/html files fail closed to binary build.
     for bad in [
-        RepoChangedFile::new("ui/dist/shell.html", true),
-        RepoChangedFile::new("ui/dist/shell_boot.js", true),
-        RepoChangedFile::new("ui/dist/index.html", false),
-        RepoChangedFile::new("ui/shell/tsconfig.json", false),
-        RepoChangedFile::new("ui/shell/shell_boot.js", false),
-        RepoChangedFile::new("ui/shell/shell.css", false),
-        RepoChangedFile::new("ui/shell/shell.html", false),
-        RepoChangedFile::new("ui/shell/dist/shell_boot.js", false),
-        RepoChangedFile::new("ui/shell/sub/mod.ts", false),
-        RepoChangedFile::new("ui/shell/sub/dist/mod.js", false),
-        RepoChangedFile::new("ui/shell/dist/sub/mod.js", false),
+        RepoChangedFile::new("clients/web/dist/shell.html", true),
+        RepoChangedFile::new("clients/web/dist/shell_boot.js", true),
+        RepoChangedFile::new("clients/web/dist/index.html", false),
+        RepoChangedFile::new("clients/web/shell/tsconfig.json", false),
+        RepoChangedFile::new("clients/web/shell/shell_boot.js", false),
+        RepoChangedFile::new("clients/web/shell/shell.css", false),
+        RepoChangedFile::new("clients/web/shell/shell.html", false),
+        RepoChangedFile::new("clients/web/shell/dist/shell_boot.js", false),
+        RepoChangedFile::new("clients/web/shell/sub/mod.ts", false),
+        RepoChangedFile::new("clients/web/shell/sub/dist/mod.js", false),
+        RepoChangedFile::new("clients/web/shell/dist/sub/mod.js", false),
     ] {
         assert!(
             matches!(
@@ -1249,65 +1249,65 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
     // overlay itself, and excludes shell_boot.ts, tsconfig.json, index.html, and embedded_assets.in.
     let staged_dir = tmp.path().join("staged");
     let staged = stage_ui_assets_from_repo(&repo, &staged_dir).unwrap();
-    assert_eq!(fs::read(staged_dir.join("ui/dist/shell.html")).unwrap(), shell_html);
-    assert_eq!(fs::read(staged_dir.join("ui/dist/shell_boot.js")).unwrap(), shell_boot_js);
-    assert!(!staged_dir.join("ui/shell/shell_boot.ts").exists());
-    assert!(!staged_dir.join("ui/shell/tsconfig.json").exists());
-    assert!(!staged_dir.join("ui/dist/index.html").exists());
-    assert!(!staged_dir.join("ui/dist/embedded_assets.in").exists());
+    assert_eq!(fs::read(staged_dir.join("clients/web/dist/shell.html")).unwrap(), shell_html);
+    assert_eq!(fs::read(staged_dir.join("clients/web/dist/shell_boot.js")).unwrap(), shell_boot_js);
+    assert!(!staged_dir.join("clients/web/shell/shell_boot.ts").exists());
+    assert!(!staged_dir.join("clients/web/shell/tsconfig.json").exists());
+    assert!(!staged_dir.join("clients/web/dist/index.html").exists());
+    assert!(!staged_dir.join("clients/web/dist/embedded_assets.in").exists());
     assert_eq!(verify_asset_manifest(&staged_dir).unwrap().asset_count, 3);
     assert_eq!(compute_ui_assets_dir_sha256(&staged_dir).unwrap(), staged.assets_sha256);
 
-    // Compiled top-level ui/shell/*.ts -> ui/shell/dist/*.js modules:
+    // Compiled top-level clients/web/shell/*.ts -> clients/web/shell/dist/*.js modules:
     // freshness, post-build defect detection, staging, hashing, manifest verification,
     // non-servable test/.d.ts classification, and strict confinement on unserved/nested/symlinks.
     let direct_boot_js = b"export const directBoot = 1;\n";
     let direct_transport_js = b"export const directTransport = 1;\n";
     let store_http_js = b"export const storeHttp = 1;\n";
     let webmcp_js = b"export const webmcp = 1;\n";
-    write_file(&repo.join("ui/shell/direct_store_boot.ts"), "export const directBoot = 1;\n");
+    write_file(&repo.join("clients/web/shell/direct_store_boot.ts"), "export const directBoot = 1;\n");
     write_file(
-        &repo.join("ui/shell/direct_store_transport.ts"),
+        &repo.join("clients/web/shell/direct_store_transport.ts"),
         "export const directTransport = 1;\n",
     );
-    write_file(&repo.join("ui/shell/store_http_client.ts"), "export const storeHttp = 1;\n");
-    write_file(&repo.join("ui/shell/webmcp_server.ts"), "export const webmcp = 1;\n");
-    write_file(&repo.join("ui/shell/store_http_client.test.ts"), "export const t = 1;\n");
-    write_file(&repo.join("ui/shell/tests/foo.test.ts"), "export const t2 = 1;\n");
-    write_file(&repo.join("ui/shell/types.d.ts"), "export type T = string;\n");
+    write_file(&repo.join("clients/web/shell/store_http_client.ts"), "export const storeHttp = 1;\n");
+    write_file(&repo.join("clients/web/shell/webmcp_server.ts"), "export const webmcp = 1;\n");
+    write_file(&repo.join("clients/web/shell/store_http_client.test.ts"), "export const t = 1;\n");
+    write_file(&repo.join("clients/web/shell/tests/foo.test.ts"), "export const t2 = 1;\n");
+    write_file(&repo.join("clients/web/shell/types.d.ts"), "export type T = string;\n");
     // Unserved/nested paths that must never be copied into staged overlays.
-    write_file(&repo.join("ui/shell/dist/shell_boot.js"), b"bad-shell-boot\n");
-    write_file(&repo.join("ui/shell/shell_boot.js"), b"bad-top-shell-boot\n");
-    write_file(&repo.join("ui/shell/shell.css"), b".bad{}\n");
-    write_file(&repo.join("ui/shell/shell.html"), b"<html>bad</html>\n");
-    write_file(&repo.join("ui/shell/sub/mod.ts"), "export const sub = 1;\n");
-    write_file(&repo.join("ui/shell/sub/dist/mod.js"), b"export const sub = 1;\n");
-    write_file(&repo.join("ui/shell/dist/sub/mod.js"), b"export const sub2 = 1;\n");
+    write_file(&repo.join("clients/web/shell/dist/shell_boot.js"), b"bad-shell-boot\n");
+    write_file(&repo.join("clients/web/shell/shell_boot.js"), b"bad-top-shell-boot\n");
+    write_file(&repo.join("clients/web/shell/shell.css"), b".bad{}\n");
+    write_file(&repo.join("clients/web/shell/shell.html"), b"<html>bad</html>\n");
+    write_file(&repo.join("clients/web/shell/sub/mod.ts"), "export const sub = 1;\n");
+    write_file(&repo.join("clients/web/shell/sub/dist/mod.js"), b"export const sub = 1;\n");
+    write_file(&repo.join("clients/web/shell/dist/sub/mod.js"), b"export const sub2 = 1;\n");
 
-    // Before ui/shell/dist/direct_store_transport.js exists, ui/dist/boot.js does not satisfy it
+    // Before clients/web/shell/dist/direct_store_transport.js exists, clients/web/dist/boot.js does not satisfy it
     // and post-build check reports the missing output.
     let missing_shell_mod = [
-        RepoChangedFile::new("ui/shell/direct_store_transport.ts", false),
-        RepoChangedFile::new("ui/dist/boot.js", false),
+        RepoChangedFile::new("clients/web/shell/direct_store_transport.ts", false),
+        RepoChangedFile::new("clients/web/dist/boot.js", false),
         RepoChangedFile::new(ASSET_MANIFEST_REL, false),
     ];
     assert!(matches!(
         classify_ui_only_diff(&repo, &missing_shell_mod, false),
         UiDiffClassification::NeedsFrontendBuild { ref reason, .. }
-            if reason.contains("ui/shell/dist/direct_store_transport.js")
+            if reason.contains("clients/web/shell/dist/direct_store_transport.js")
     ));
     assert!(find_post_build_frontend_defect(
         &repo,
-        &[RepoChangedFile::new("ui/shell/direct_store_transport.ts", false)]
+        &[RepoChangedFile::new("clients/web/shell/direct_store_transport.ts", false)]
     )
     .unwrap()
-    .contains("ui/shell/dist/direct_store_transport.js"));
+    .contains("clients/web/shell/dist/direct_store_transport.js"));
 
-    // Write compiled ui/shell/dist/*.js outputs and rebuild manifest including all 4 modules.
-    write_file(&repo.join("ui/shell/dist/direct_store_boot.js"), direct_boot_js);
-    write_file(&repo.join("ui/shell/dist/direct_store_transport.js"), direct_transport_js);
-    write_file(&repo.join("ui/shell/dist/store_http_client.js"), store_http_js);
-    write_file(&repo.join("ui/shell/dist/webmcp_server.js"), webmcp_js);
+    // Write compiled clients/web/shell/dist/*.js outputs and rebuild manifest including all 4 modules.
+    write_file(&repo.join("clients/web/shell/dist/direct_store_boot.js"), direct_boot_js);
+    write_file(&repo.join("clients/web/shell/dist/direct_store_transport.js"), direct_transport_js);
+    write_file(&repo.join("clients/web/shell/dist/store_http_client.js"), store_http_js);
+    write_file(&repo.join("clients/web/shell/dist/webmcp_server.js"), webmcp_js);
     let mut full_assets = assets;
     full_assets.insert(
         "ui/shell/direct_store_boot.js".to_string(),
@@ -1339,32 +1339,32 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
 
     assert_eq!(
         manifest_key_to_repo_rel("ui/shell/direct_store_transport.js").unwrap(),
-        "ui/shell/dist/direct_store_transport.js"
+        "clients/web/shell/dist/direct_store_transport.js"
     );
     assert_eq!(verify_asset_manifest(&repo).unwrap().asset_count, 7);
 
     // Freshness, post-build check, and non-servable test/.d.ts classification.
     assert!(find_stale_frontend_output(&repo, &missing_shell_mod, false)
         .unwrap()
-        .contains("ui/shell/dist/direct_store_transport.js"));
+        .contains("clients/web/shell/dist/direct_store_transport.js"));
     assert!(find_post_build_frontend_defect(
         &repo,
-        &[RepoChangedFile::new("ui/shell/direct_store_transport.ts", false)]
+        &[RepoChangedFile::new("clients/web/shell/direct_store_transport.ts", false)]
     )
     .is_none());
     assert!(find_post_build_frontend_defect(
         &repo,
-        &[RepoChangedFile::new("ui/shell/direct_store_transport.ts", true)]
+        &[RepoChangedFile::new("clients/web/shell/direct_store_transport.ts", true)]
     )
     .unwrap()
-    .contains("ui/shell/dist/direct_store_transport.js"));
+    .contains("clients/web/shell/dist/direct_store_transport.js"));
 
     let ready_shell_mod = [
-        RepoChangedFile::new("ui/shell/direct_store_transport.ts", false),
-        RepoChangedFile::new("ui/shell/dist/direct_store_transport.js", false),
-        RepoChangedFile::new("ui/shell/store_http_client.test.ts", false),
-        RepoChangedFile::new("ui/shell/tests/foo.test.ts", false),
-        RepoChangedFile::new("ui/shell/types.d.ts", false),
+        RepoChangedFile::new("clients/web/shell/direct_store_transport.ts", false),
+        RepoChangedFile::new("clients/web/shell/dist/direct_store_transport.js", false),
+        RepoChangedFile::new("clients/web/shell/store_http_client.test.ts", false),
+        RepoChangedFile::new("clients/web/shell/tests/foo.test.ts", false),
+        RepoChangedFile::new("clients/web/shell/types.d.ts", false),
         RepoChangedFile::new(ASSET_MANIFEST_REL, false),
     ];
     assert_eq!(
@@ -1372,12 +1372,12 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
         UiDiffClassification::Ready {
             servable_files: vec![
                 ASSET_MANIFEST_REL.to_string(),
-                "ui/shell/dist/direct_store_transport.js".to_string(),
+                "clients/web/shell/dist/direct_store_transport.js".to_string(),
             ],
         }
     );
 
-    // Staging copies all 4 compiled ui/shell/dist/*.js files, passes verify_asset_manifest,
+    // Staging copies all 4 compiled clients/web/shell/dist/*.js files, passes verify_asset_manifest,
     // excludes every unserved/test/.d.ts/raw-.ts/nested path, and reflects content mutations in
     // compute_ui_assets_dir_sha256.
     let staged_full = tmp.path().join("staged-full");
@@ -1388,44 +1388,44 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
         staged_full_rcpt.assets_sha256
     );
     for expected in [
-        "ui/dist/shell_boot.js",
-        "ui/shell/dist/direct_store_boot.js",
-        "ui/shell/dist/direct_store_transport.js",
-        "ui/shell/dist/store_http_client.js",
-        "ui/shell/dist/webmcp_server.js",
+        "clients/web/dist/shell_boot.js",
+        "clients/web/shell/dist/direct_store_boot.js",
+        "clients/web/shell/dist/direct_store_transport.js",
+        "clients/web/shell/dist/store_http_client.js",
+        "clients/web/shell/dist/webmcp_server.js",
     ] {
         assert!(staged_full.join(expected).is_file(), "expected staged: {expected}");
     }
     for excluded in [
-        "ui/shell/shell_boot.ts",
-        "ui/shell/direct_store_boot.ts",
-        "ui/shell/direct_store_transport.ts",
-        "ui/shell/store_http_client.ts",
-        "ui/shell/webmcp_server.ts",
-        "ui/shell/store_http_client.test.ts",
-        "ui/shell/tests/foo.test.ts",
-        "ui/shell/types.d.ts",
-        "ui/shell/dist/shell_boot.js",
-        "ui/shell/shell_boot.js",
-        "ui/shell/shell.css",
-        "ui/shell/shell.html",
-        "ui/shell/tsconfig.json",
-        "ui/shell/sub/mod.ts",
-        "ui/shell/sub/dist/mod.js",
-        "ui/shell/dist/sub/mod.js",
+        "clients/web/shell/shell_boot.ts",
+        "clients/web/shell/direct_store_boot.ts",
+        "clients/web/shell/direct_store_transport.ts",
+        "clients/web/shell/store_http_client.ts",
+        "clients/web/shell/webmcp_server.ts",
+        "clients/web/shell/store_http_client.test.ts",
+        "clients/web/shell/tests/foo.test.ts",
+        "clients/web/shell/types.d.ts",
+        "clients/web/shell/dist/shell_boot.js",
+        "clients/web/shell/shell_boot.js",
+        "clients/web/shell/shell.css",
+        "clients/web/shell/shell.html",
+        "clients/web/shell/tsconfig.json",
+        "clients/web/shell/sub/mod.ts",
+        "clients/web/shell/sub/dist/mod.js",
+        "clients/web/shell/dist/sub/mod.js",
     ] {
         assert!(!staged_full.join(excluded).exists(), "must not stage: {excluded}");
     }
 
     let sha_before = compute_ui_assets_dir_sha256(&staged_full).unwrap();
     write_file(
-        &staged_full.join("ui/shell/dist/direct_store_transport.js"),
+        &staged_full.join("clients/web/shell/dist/direct_store_transport.js"),
         b"export const directTransport = 2;\n",
     );
     let sha_after = compute_ui_assets_dir_sha256(&staged_full).unwrap();
-    assert_ne!(sha_before, sha_after, "mutating ui/shell/dist/*.js must change assets sha256");
+    assert_ne!(sha_before, sha_after, "mutating clients/web/shell/dist/*.js must change assets sha256");
 
-    // Symlinked ui/shell, ui/shell/dist, or ui/shell/dist/x.js must fail closed.
+    // Symlinked clients/web/shell, clients/web/shell/dist, or clients/web/shell/dist/x.js must fail closed.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -1433,23 +1433,23 @@ fn shell_html_and_shell_boot_classification_freshness_manifest_and_staging() {
         write_file(&outside.join("x.js"), b"export const x = 1;\n");
 
         let sym_file_repo = tmp.path().join("sym-file-repo");
-        write_file(&sym_file_repo.join("ui/dist/boot.js"), boot_js);
-        fs::create_dir_all(sym_file_repo.join("ui/shell/dist")).unwrap();
-        symlink(outside.join("x.js"), sym_file_repo.join("ui/shell/dist/x.js")).unwrap();
+        write_file(&sym_file_repo.join("clients/web/dist/boot.js"), boot_js);
+        fs::create_dir_all(sym_file_repo.join("clients/web/shell/dist")).unwrap();
+        symlink(outside.join("x.js"), sym_file_repo.join("clients/web/shell/dist/x.js")).unwrap();
         assert!(stage_ui_assets_from_repo(&sym_file_repo, &tmp.path().join("out-1")).is_err());
         assert!(compute_ui_assets_dir_sha256(&sym_file_repo).is_err());
 
         let sym_dist_repo = tmp.path().join("sym-dist-repo");
-        write_file(&sym_dist_repo.join("ui/dist/boot.js"), boot_js);
-        fs::create_dir_all(sym_dist_repo.join("ui/shell")).unwrap();
-        symlink(&outside, sym_dist_repo.join("ui/shell/dist")).unwrap();
+        write_file(&sym_dist_repo.join("clients/web/dist/boot.js"), boot_js);
+        fs::create_dir_all(sym_dist_repo.join("clients/web/shell")).unwrap();
+        symlink(&outside, sym_dist_repo.join("clients/web/shell/dist")).unwrap();
         assert!(stage_ui_assets_from_repo(&sym_dist_repo, &tmp.path().join("out-2")).is_err());
         assert!(compute_ui_assets_dir_sha256(&sym_dist_repo).is_err());
 
         let sym_shell_repo = tmp.path().join("sym-shell-repo");
-        write_file(&sym_shell_repo.join("ui/dist/boot.js"), boot_js);
-        fs::create_dir_all(sym_shell_repo.join("ui")).unwrap();
-        symlink(&outside, sym_shell_repo.join("ui/shell")).unwrap();
+        write_file(&sym_shell_repo.join("clients/web/dist/boot.js"), boot_js);
+        fs::create_dir_all(sym_shell_repo.join("clients/web")).unwrap();
+        symlink(&outside, sym_shell_repo.join("clients/web/shell")).unwrap();
         assert!(stage_ui_assets_from_repo(&sym_shell_repo, &tmp.path().join("out-3")).is_err());
         assert!(compute_ui_assets_dir_sha256(&sym_shell_repo).is_err());
     }
@@ -1519,19 +1519,19 @@ async fn ui_fast_test_lanes_forward_resolved_imp_bin_chrome_bin_and_scrubbed_ext
         ":root { --v: 1; }\n",
     );
     write_file(&repo.join("tsconfig.json"), "{}");
-    write_file(&repo.join("ui/tools/build_ui.mjs"), "// fake\n");
-    write_file(&repo.join("ui/scripts/cdp_capture.ts"), "// fake\n");
-    write_file(&repo.join("ui/tests/invariants.test.ts"), "// fake\n");
-    write_file(&repo.join("ui/tests/invariants_cdp.test.ts"), "// fake\n");
-    write_file(&repo.join("ui/dist/embedded_assets.in"), "v1\n");
+    write_file(&repo.join("clients/web/tools/build_ui.mjs"), "// fake\n");
+    write_file(&repo.join("clients/web/scripts/cdp_capture.ts"), "// fake\n");
+    write_file(&repo.join("clients/web/tests/invariants.test.ts"), "// fake\n");
+    write_file(&repo.join("clients/web/tests/invariants_cdp.test.ts"), "// fake\n");
+    write_file(&repo.join("clients/web/dist/embedded_assets.in"), "v1\n");
 
     let diff_file = tmp.path().join("diff.patch");
     write_file(
         &diff_file,
         format!(
             "{}{}",
-            make_hunk("ui/theme/tokens.css", &["a"], &["b"]),
-            make_hunk("ui/dist/theme.css", &["x"], &["y"]),
+            make_hunk("clients/web/theme/tokens.css", &["a"], &["b"]),
+            make_hunk("clients/web/dist/theme.css", &["x"], &["y"]),
         ),
     );
     let cid = "e".repeat(64);
@@ -1762,21 +1762,21 @@ IMP_STORE_ADMIN_TOKEN=%s\\n' \
 #[test]
 fn select_ui_unit_tests_excludes_all_slow_and_perf_suites_case_insensitively() {
     let tmp = TempDir::new().unwrap();
-    write_file(&tmp.path().join("ui/tests/invariants.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/m1a_core.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/m4b_chat.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/core_runtime.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/m4e_cem_and_gate.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/w6_motion_120hz.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/s2a_state_perf.test.ts"), "");
-    write_file(&tmp.path().join("ui/tests/S2A_STATE_PERF.TEST.TS"), "");
-    write_file(&tmp.path().join("ui/tests/W6_Motion_120Hz.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/invariants.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/m1a_core.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/m4b_chat.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/core_runtime.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/m4e_cem_and_gate.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/w6_motion_120hz.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/s2a_state_perf.test.ts"), "");
+    write_file(&tmp.path().join("clients/web/tests/S2A_STATE_PERF.TEST.TS"), "");
+    write_file(&tmp.path().join("clients/web/tests/W6_Motion_120Hz.test.ts"), "");
 
-    // On a general `ui/` diff, all 4 slow/perf suites are excluded (case-insensitively)
+    // On a general `clients/web/` diff, all 4 slow/perf suites are excluded (case-insensitively)
     // while `invariants.test.ts` and regular unit suites remain selected.
     let selected_on_ui_diff = select_ui_unit_tests(
         tmp.path(),
-        &[RepoChangedFile::new("ui/core/state.ts", false)],
+        &[RepoChangedFile::new("clients/web/core/state.ts", false)],
         &["packages"],
     );
     let rels_ui: Vec<String> = selected_on_ui_diff
@@ -1786,9 +1786,9 @@ fn select_ui_unit_tests_excludes_all_slow_and_perf_suites_case_insensitively() {
     assert_eq!(
         rels_ui,
         vec![
-            "ui/tests/invariants.test.ts",
-            "ui/tests/m1a_core.test.ts",
-            "ui/tests/m4b_chat.test.ts",
+            "clients/web/tests/invariants.test.ts",
+            "clients/web/tests/m1a_core.test.ts",
+            "clients/web/tests/m4b_chat.test.ts",
         ]
     );
 
@@ -1796,11 +1796,11 @@ fn select_ui_unit_tests_excludes_all_slow_and_perf_suites_case_insensitively() {
     let selected_direct = select_ui_unit_tests(
         tmp.path(),
         &[
-            RepoChangedFile::new("ui/tests/s2a_state_perf.test.ts", false),
-            RepoChangedFile::new("ui/tests/S2A_STATE_PERF.TEST.TS", false),
-            RepoChangedFile::new("ui/tests/core_runtime.test.ts", false),
-            RepoChangedFile::new("ui/tests/m4e_cem_and_gate.test.ts", false),
-            RepoChangedFile::new("ui/tests/w6_motion_120hz.test.ts", false),
+            RepoChangedFile::new("clients/web/tests/s2a_state_perf.test.ts", false),
+            RepoChangedFile::new("clients/web/tests/S2A_STATE_PERF.TEST.TS", false),
+            RepoChangedFile::new("clients/web/tests/core_runtime.test.ts", false),
+            RepoChangedFile::new("clients/web/tests/m4e_cem_and_gate.test.ts", false),
+            RepoChangedFile::new("clients/web/tests/w6_motion_120hz.test.ts", false),
         ],
         &["packages"],
     );
@@ -1811,13 +1811,13 @@ fn select_ui_unit_tests_excludes_all_slow_and_perf_suites_case_insensitively() {
     assert_eq!(
         rels_direct,
         vec![
-            "ui/tests/invariants.test.ts",
-            "ui/tests/m1a_core.test.ts",
-            "ui/tests/m4b_chat.test.ts",
+            "clients/web/tests/invariants.test.ts",
+            "clients/web/tests/m1a_core.test.ts",
+            "clients/web/tests/m4b_chat.test.ts",
         ]
     );
 
-    // Outside `ui/`, a direct-file change to a slow suite selects nothing at all.
+    // Outside `clients/web/`, a direct-file change to a slow suite selects nothing at all.
     let tmp_direct = TempDir::new().unwrap();
     write_file(&tmp_direct.path().join("other/s2a_state_perf.test.ts"), "");
     write_file(&tmp_direct.path().join("other/S2A_STATE_PERF.TEST.TS"), "");
@@ -1841,22 +1841,22 @@ fn format_node_test_failure_detail_surfaces_early_spec_failures_strips_ansi_and_
          \x1b[31m  ✖ renders reply \x1b[90m(2.3ms)\x1b[39m\x1b[39m\n\
          \x1b[31m✖ chat suite \x1b[90m(4.7ms)\x1b[39m\x1b[39m\n\
          \x1b[31m✖ failing tests:\x1b[39m\n\n\
-         test at ui/tests/m4b_chat.test.ts:12:3\n\
+         test at clients/web/tests/m4b_chat.test.ts:12:3\n\
          \x1b[31m✖ renders reply \x1b[90m(2.3ms)\x1b[39m\x1b[39m\n\
          {filler}\n\
-         test at ui/tests/m2a_sync.test.ts:8:1\n\
+         test at clients/web/tests/m2a_sync.test.ts:8:1\n\
          \x1b[31m✖ sync reconnect with # TODO and (5ms) in name \x1b[90m(1.9ms)\x1b[39m\x1b[39m\n\
          {filler}\n\
-         test at ui/tests/m2a_sync.test.ts:8:1\n\
+         test at clients/web/tests/m2a_sync.test.ts:8:1\n\
          ✖ sync reconnect with # TODO and (5ms) in name (1.9ms)\n\n\
-         test at ui/tests/m2a_sync.test.ts:20:1\n\
+         test at clients/web/tests/m2a_sync.test.ts:20:1\n\
          ✖ todo bool (0.2ms) # TODO\n\n\
-         test at ui/tests/m2a_sync.test.ts:21:1\n\
+         test at clients/web/tests/m2a_sync.test.ts:21:1\n\
          ✖ todo custom (0.2ms) # deferred reason\n\n\
-         test at ui/tests/syntax_bad.test.ts:1:1\n\
-         ✖ /tmp/ws/ui/tests/syntax_bad.test.ts (105.1ms)\n\
+         test at clients/web/tests/syntax_bad.test.ts:1:1\n\
+         ✖ /tmp/ws/clients/web/tests/syntax_bad.test.ts (105.1ms)\n\
            'test failed'\n\n\
-         test at ui/tests/offline_sim.test.ts:44:1\n\
+         test at clients/web/tests/offline_sim.test.ts:44:1\n\
          ✖ replay queue (3.1ms)\n\
          {filler}"
     );
@@ -1867,17 +1867,17 @@ fn format_node_test_failure_detail_surfaces_early_spec_failures_strips_ansi_and_
     assert!(summary.len() <= 2048, "summary exceeds 2048B: {}", summary.len());
     assert!(!summary.contains('\x1b'), "ANSI escape leaked into summary: {summary}");
     assert!(summary.starts_with("failing tests (4): "), "unexpected summary: {summary}");
-    assert!(summary.contains("ui/tests/m4b_chat.test.ts:12:3: renders reply"), "{summary}");
+    assert!(summary.contains("clients/web/tests/m4b_chat.test.ts:12:3: renders reply"), "{summary}");
     assert!(
-        summary.contains("ui/tests/m2a_sync.test.ts:8:1: sync reconnect with # TODO and (5ms) in name"),
+        summary.contains("clients/web/tests/m2a_sync.test.ts:8:1: sync reconnect with # TODO and (5ms) in name"),
         "{summary}"
     );
-    assert!(summary.contains("ui/tests/syntax_bad.test.ts:1:1"), "{summary}");
+    assert!(summary.contains("clients/web/tests/syntax_bad.test.ts:1:1"), "{summary}");
     assert!(
-        !summary.contains("/tmp/ws/ui/tests/syntax_bad.test.ts"),
+        !summary.contains("/tmp/ws/clients/web/tests/syntax_bad.test.ts"),
         "file crash entry should not duplicate absolute path: {summary}"
     );
-    assert!(summary.contains("ui/tests/offline_sim.test.ts:44:1: replay queue"), "{summary}");
+    assert!(summary.contains("clients/web/tests/offline_sim.test.ts:44:1: replay queue"), "{summary}");
     assert!(!summary.contains("todo bool"), "must skip # TODO directive: {summary}");
     assert!(!summary.contains("todo custom"), "must skip trailing # directive: {summary}");
     assert!(!summary.contains("chat suite"), "must not duplicate parent suite: {summary}");
@@ -1902,7 +1902,7 @@ fn format_node_test_failure_detail_handles_tap_streaming_spec_bounds_utf8_and_fa
             "    # Subtest: inner\n",
             "        not ok 1 - leaf fail with \\# TODO in name\n",
             "          ---\n",
-            "          location: 'ui/tests/m4b_chat.test.ts:4:5'\n",
+            "          location: 'clients/web/tests/m4b_chat.test.ts:4:5'\n",
             "          failureType: 'testCodeFailure'\n",
             "          stack: |-\n",
             "{tap_filler_nested}",
@@ -1911,17 +1911,17 @@ fn format_node_test_failure_detail_handles_tap_streaming_spec_bounds_utf8_and_fa
             "        not ok 3 - todo case # todo later\n",
             "    not ok 1 - inner\n",
             "      ---\n",
-            "      location: 'ui/tests/m4b_chat.test.ts:3:3'\n",
+            "      location: 'clients/web/tests/m4b_chat.test.ts:3:3'\n",
             "      failureType: 'subtestsFailed'\n",
             "      ...\n",
             "not ok 1 - outer\n",
             "  ---\n",
-            "  location: 'ui/tests/m4b_chat.test.ts:2:1'\n",
+            "  location: 'clients/web/tests/m4b_chat.test.ts:2:1'\n",
             "  failureType: 'subtestsFailed'\n",
             "  ...\n",
             "not ok 2 - sync tail fail\n",
             "  ---\n",
-            "  location: 'ui/tests/m2a_sync.test.ts:9:1'\n",
+            "  location: 'clients/web/tests/m2a_sync.test.ts:9:1'\n",
             "  failureType: 'testCodeFailure'\n",
             "  stack: |-\n",
             "{tap_filler_root}",
@@ -1934,10 +1934,10 @@ fn format_node_test_failure_detail_handles_tap_streaming_spec_bounds_utf8_and_fa
     let (tap_summary, tap_tail) = tap_detail.split_once('\n').unwrap();
     assert!(tap_summary.starts_with("failing tests (2): "), "{tap_summary}");
     assert!(
-        tap_summary.contains("ui/tests/m4b_chat.test.ts:4:5: leaf fail with # TODO in name"),
+        tap_summary.contains("clients/web/tests/m4b_chat.test.ts:4:5: leaf fail with # TODO in name"),
         "{tap_summary}"
     );
-    assert!(tap_summary.contains("ui/tests/m2a_sync.test.ts:9:1: sync tail fail"), "{tap_summary}");
+    assert!(tap_summary.contains("clients/web/tests/m2a_sync.test.ts:9:1: sync tail fail"), "{tap_summary}");
     assert!(!tap_summary.contains("skipped case"), "{tap_summary}");
     assert!(!tap_summary.contains("todo case"), "{tap_summary}");
     assert!(!tap_summary.contains("inner"), "{tap_summary}");
@@ -1961,7 +1961,7 @@ fn format_node_test_failure_detail_handles_tap_streaming_spec_bounds_utf8_and_fa
     let mut many = String::from("✖ failing tests:\n\n");
     for i in 1..=25 {
         many.push_str(&format!(
-            "test at ui/tests/suite_{i:02}.test.ts:1:1\n✖ case {i:02} (1.0ms)\n\n"
+            "test at clients/web/tests/suite_{i:02}.test.ts:1:1\n✖ case {i:02} (1.0ms)\n\n"
         ));
     }
     let many_detail = format_node_test_failure_detail(many.as_bytes(), b"");
@@ -1978,7 +1978,7 @@ fn format_node_test_failure_detail_handles_tap_streaming_spec_bounds_utf8_and_fa
     let wide_chunk = "日本語🚀—✖".repeat(25);
     for i in 1..=18 {
         utf8_bytes.extend_from_slice(
-            format!("test at ui/tests/u{i:02}.test.ts:1:1\n✖ {i:02} {wide_chunk} ").as_bytes(),
+            format!("test at clients/web/tests/u{i:02}.test.ts:1:1\n✖ {i:02} {wide_chunk} ").as_bytes(),
         );
         utf8_bytes.extend_from_slice(&[0xff, 0xfe, 0x80]);
         utf8_bytes.extend_from_slice(b" (1.0ms)\n\n");

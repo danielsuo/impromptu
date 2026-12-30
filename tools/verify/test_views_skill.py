@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hermetic test and drift suite for `ui/skills/construct-view/` helper scripts.
+"""Hermetic test and drift suite for `clients/web/skills/construct-view/` helper scripts.
 
 Exercises positive and negative fixtures across `imp.view@1` (`ViewSpec`),
 `imp.doc@1` (`UiDocument`), `imp.markdown@1`, `imp.frame@1`, `ViewClass`,
@@ -29,7 +29,7 @@ import unittest
 
 SCRIPT_DIR = pathlib.Path(os.path.abspath(__file__)).parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
-VIEWS_SKILL_DIR = REPO_ROOT / "ui" / "skills" / "construct-view"
+VIEWS_SKILL_DIR = REPO_ROOT / "clients" / "web" / "skills" / "construct-view"
 SKILL_MD = VIEWS_SKILL_DIR / "SKILL.md"
 REFS_DIR = VIEWS_SKILL_DIR / "references"
 VALIDATE_PY = VIEWS_SKILL_DIR / "scripts" / "validate_view.py"
@@ -1775,8 +1775,8 @@ class ViewsSkillCliAndParityTests(unittest.TestCase):
         self.assertNotIn(retired_route, btxt, str(bundle_file))
         self.assertNotIn(retired_global, btxt, str(bundle_file))
 
-    # KNOWN_IMP_TAGS stays in 1:1 parity with `ui/dist/llms.txt` when present.
-    llms_txt = REPO_ROOT / "ui" / "dist" / "llms.txt"
+    # KNOWN_IMP_TAGS stays in 1:1 parity with `clients/web/dist/llms.txt` when present.
+    llms_txt = REPO_ROOT / "clients" / "web" / "dist" / "llms.txt"
     if llms_txt.is_file():
       cem_tags = set(
           re.findall(

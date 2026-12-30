@@ -59,7 +59,7 @@ GitHub issues, pull requests, and external changes.
 3.  **Zero kernel bloat, zero duplicate plumbing.**
     -   `core/`, `imp/`, `packages/store/`, `packages/swarm/`,
         `packages/tasks/`,
-        and `ui/src/` require **zero** edits.
+        and `clients/web/src/` require **zero** edits.
     -   Lives as an opt-in module `packages/flywheel/src/media/`
         (`enabled = false` by default; separate `media` group in
         `packages/flywheel/plugin.toml`), adding only `quick-xml`, `url`, and
@@ -1050,7 +1050,7 @@ Registered on `impromptu-flywheel` under an opt-in `[[groups]] name = "media"`
 `emits = ["trace.flywheel_media_quarantined", "trace.flywheel_media_budget"]`,
 paired 1:1 with `[[config_schema."x-sections"]]`
 `"x-section" = "flywheel.media"` for `settings_schema_parity_test.rs`; zero
-`imp/src/` or `ui/src/` code):
+`imp/src/` or `clients/web/src/` code):
 
 -   `flywheel/media_ingest` (`flywheel_media_ingest`, `door = "one_way"`): `{
     url, focus_note?, sink_override?: "github_issues" | "store_draft" |

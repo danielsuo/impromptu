@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -44,7 +44,7 @@ registerHooks({
   },
 });
 
-import type { EdgeRecord, NodeRecord, SyncStatus } from '../../../../ui/core/state.ts';
+import type { EdgeRecord, NodeRecord, SyncStatus } from '../../../../clients/web/core/state.ts';
 import type { ActiveWaitsSnapshot, RolledWait, WaitTargetView, WaitingApiClient } from '../waiting.ts';
 
 // Verify bare-Node import of waiting.ts with zero DOM globals.
@@ -55,7 +55,7 @@ assert.equal(typeof waiting.projectWaiting, 'function');
 Object.assign(globalThis, { HTMLElement: class {} });
 
 const [reactive, graphMod, agentSync, histMod, provMod, busMod] = await Promise.all([
-  import('../../../../ui/core/reactive.ts'),
+  import('../../../../clients/web/core/reactive.ts'),
   import('../graph.ts'),
   import('../agent_sync.ts'),
   import('../history.ts'),
@@ -1107,7 +1107,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
   });
 
   it('task-342: seeds frame-0 peekPage SWR, coalesces concurrent /api/waiting GETs with abort safety, honors ETag/304, and wipes on 401/auth/store switch/unmount', async () => {
-    const { createImpClient } = await import('../../../../ui/core/host/client.ts');
+    const { createImpClient } = await import('../../../../clients/web/core/host/client.ts');
     const pages = new Map<string, { payload: unknown; stale?: boolean; asOfSeq?: number }>();
     const partition = { instanceId: 'inst-w', principalHash: 'ph-alice', storeId: 'default', dbName: 'imp-ui-v2:inst-w:ph-alice:default' };
     let authWipes = 0;
@@ -1263,7 +1263,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
   });
 
   it('task-386: Waiting on me chip counts distinct viewer/channel waits, toggles at 0ms, preserves DOM, and wipes cleanly without duplicate /api/waiting GETs', async () => {
-    const { createImpClient } = await import('../../../../ui/core/host/client.ts');
+    const { createImpClient } = await import('../../../../clients/web/core/host/client.ts');
     const ac = new AbortController();
     const doc = new FakeDoc();
     const boxListeners = new Map<string, Array<(ev: Record<string, unknown>) => void>>();
@@ -1946,7 +1946,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
   });
 
   it('propagates x-imp-force-revalidate on delta/resync refreshes, coalesces imp-domain-rev across watchers, and isolates reset/clearOne (EC3/EC4)', async () => {
-    const { createImpClient } = await import('../../../../ui/core/host/client.ts');
+    const { createImpClient } = await import('../../../../clients/web/core/host/client.ts');
     const pages = new Map<string, { payload: unknown; stale?: boolean; asOfSeq?: number }>();
     const partition = { instanceId: 'inst-r', principalHash: 'ph-owner', storeId: 'default', dbName: 'imp-ui-v2:inst-r:ph-owner:default' };
     const cache = {

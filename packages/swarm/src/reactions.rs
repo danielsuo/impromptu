@@ -6,7 +6,7 @@
 //!
 //! Plugins can contribute or override quick-reaction palettes and custom emoji entries by writing
 //! validated rows to the generic `reaction_catalog` table without coupling `packages/swarm` or
-//! `ui/` to any external chat provider.
+//! `clients/web/` to any external chat provider.
 
 use crate::edges::workflow_caller;
 use impromptu_core::state::{

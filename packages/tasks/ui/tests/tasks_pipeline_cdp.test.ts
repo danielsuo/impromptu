@@ -6,12 +6,12 @@ import { createServer } from 'node:http';
 import { dirname, extname, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { auditForcedColorsPaddingBox, auditLayoutDensity } from '../../../../ui/tests/density_audit.ts';
+import { auditForcedColorsPaddingBox, auditLayoutDensity } from '../../../../clients/web/tests/density_audit.ts';
 import {
   auditDisclosureRoundtrip,
   auditOverlayRoundtrip,
   formatRoundtripReport,
-} from '../../../../ui/tests/interaction_roundtrip.ts';
+} from '../../../../clients/web/tests/interaction_roundtrip.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const TASKS_SHORTCUTS = JSON.parse(
@@ -33,19 +33,19 @@ const MIME: Record<string, string> = {
 
 function resolveAsset(urlPath: string): string | null {
   const clean = urlPath.split('?')[0] ?? '/';
-  if (clean === '/theme/boot.css') return resolve(REPO_ROOT, 'ui/dist/boot.css');
-  if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'ui/dist/theme.css');
-  if (clean.startsWith('/core/host/')) return resolve(REPO_ROOT, 'ui/core/host/dist', `${clean.slice(11).replace(/\.js$/, '')}.js`);
-  if (clean.startsWith('/core/transports/')) return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice(17).replace(/\.js$/, '')}.js`);
-  if (clean.startsWith('/core/webmcp/')) return resolve(REPO_ROOT, 'ui/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
-  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', `${clean.slice(6).replace(/\.js$/, '')}.js`);
+  if (clean === '/theme/boot.css') return resolve(REPO_ROOT, 'clients/web/dist/boot.css');
+  if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'clients/web/dist/theme.css');
+  if (clean.startsWith('/core/host/')) return resolve(REPO_ROOT, 'clients/web/core/host/dist', `${clean.slice(11).replace(/\.js$/, '')}.js`);
+  if (clean.startsWith('/core/transports/')) return resolve(REPO_ROOT, 'clients/web/core/transports/dist', `${clean.slice(17).replace(/\.js$/, '')}.js`);
+  if (clean.startsWith('/core/webmcp/')) return resolve(REPO_ROOT, 'clients/web/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
+  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'clients/web/core/dist', `${clean.slice(6).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/components/')) {
     const rest = clean.slice(12);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'ui/components', rest) : resolve(REPO_ROOT, 'ui/components/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'clients/web/components', rest) : resolve(REPO_ROOT, 'clients/web/components/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/theme/')) {
     const rest = clean.slice(7);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'ui/theme', rest) : resolve(REPO_ROOT, 'ui/theme/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'clients/web/theme', rest) : resolve(REPO_ROOT, 'clients/web/theme/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/tasks/')) {
     const rest = clean.slice(7);
@@ -403,7 +403,7 @@ window.__tp = {
     const src = shell ? findPageSearch(shell) : null;
     const v0 = src?.version?.peek() ?? -1;
 
-    // Mirror ui/core/state.ts post-mount async outbox hydration inside batch().
+    // Mirror clients/web/core/state.ts post-mount async outbox hydration inside batch().
     reactive.batch(() => { localOutbox.value = []; });
     const afterEmptyHydration = {
       boundaryErrors: boundaryErrors.length,

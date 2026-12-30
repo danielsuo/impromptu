@@ -841,7 +841,7 @@ async fn ui_only_and_docs_only_promotes_emit_zero_pre_promote_events() {
 
     // 2. UiOnly
     put_task(&store, "t-ui", "approved", json!({ "submitted_cl": 102 }));
-    harness.set_diff(102, &["ui/core/app.ts", "ui/core/dist/app.js"]);
+    harness.set_diff(102, &["clients/web/core/app.ts", "clients/web/core/dist/app.js"]);
     let started = Instant::now();
     let out = train.run_promote_once().await.unwrap();
     assert!(matches!(out, PromoteStepOutcome::Promoted { target_rev: 102, tier: BatchTier::UiOnly, .. }));

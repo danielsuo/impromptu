@@ -293,7 +293,7 @@ fn open_local_pair_page(local_base_url: &str) -> Result<String, String> {
     Ok(pair_page)
 }
 
-/// Host reachability class matching `mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift`.
+/// Host reachability class matching `clients/mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PairHostKind {

@@ -363,7 +363,7 @@ impl UiLaneOps for DefaultUiLaneOps {
     }
 }
 
-/// Synchronously checks `ui/dist/asset_manifest.json` (when present) and probes
+/// Synchronously checks `clients/web/dist/asset_manifest.json` (when present) and probes
 /// `GET <health_url>/readyz` on a dedicated thread/runtime (safe inside `UiOverlayStack`'s sync
 /// `health_probe` callback whether called inside or outside Tokio).
 pub fn probe_overlay_assets_and_readyz(
@@ -447,8 +447,8 @@ fn has_disallowed_ui_scope_suffix(rel: &str) -> bool {
 }
 
 /// Returns `true` when a single repo-relative `file_scopes` entry targets strictly pure UI assets
-/// or non-invariant UI tests (rejecting broad `ui/**`, `ui/src/**`, Rust, build, config, and
-/// write-protected `ui/tests/invariants*.test.ts`).
+/// or non-invariant UI tests (rejecting broad `clients/web/**`, `clients/web/src/**`, Rust, build, config, and
+/// write-protected `clients/web/tests/invariants*.test.ts`).
 pub fn is_pure_ui_file_scope(scope: &str, plugin_roots: &[&str]) -> bool {
     let rel = scope.trim().trim_start_matches("./");
     if rel.is_empty()
@@ -460,7 +460,7 @@ pub fn is_pure_ui_file_scope(scope: &str, plugin_roots: &[&str]) -> bool {
     {
         return false;
     }
-    if let Some(after_ui) = rel.strip_prefix("ui/") {
+    if let Some(after_ui) = rel.strip_prefix("clients/web/") {
         let Some((sub, rest)) = after_ui.split_once('/') else {
             return false;
         };
@@ -485,7 +485,7 @@ pub fn is_pure_ui_file_scope(scope: &str, plugin_roots: &[&str]) -> bool {
 }
 
 fn is_broad_ui_scope(scope: &str) -> bool {
-    matches!(scope.trim().trim_start_matches("./"), "ui/**" | "ui/*")
+    matches!(scope.trim().trim_start_matches("./"), "clients/web/**" | "clients/web/*")
 }
 
 fn extract_raw_file_scopes(body: &Value) -> Vec<&str> {
@@ -578,7 +578,7 @@ pub fn format_ui_fast_prompt(cfg: &FlywheelConfig, mode: UiFastLaneMode) -> Stri
     };
     format!(
         "{UI_FAST_PROMPT_SENTINEL} {mode_line}.\n\
-         1. Skip plan post, full Rust builds, and shared dev-stage `stage-dev`/`stage.lock` waits; edit only pure UI assets (never Rust or `ui/tests/invariants*.test.ts`).\n\
+         1. Skip plan post, full Rust builds, and shared dev-stage `stage-dev`/`stage.lock` waits; edit only pure UI assets (never Rust or `clients/web/tests/invariants*.test.ts`).\n\
          2. Run `{cmd}` once on your final edit (ephemeral port, deterministic `dist/`, `tsc`, affected/invariant tests, CDP capture); do not re-run green suites.\n\
          3. Upload draft (`pending_change`), post the compact `ui-fast` receipt + exit code via `store_reply`, and set `status:in_review` (if Rust/non-UI is needed, add tag `no-ui-fast` and use the standard loop)."
     )

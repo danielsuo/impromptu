@@ -1,16 +1,16 @@
 # Impromptu UI Feature Map Reference
 
-Module-by-module inventory for Impromptu's v2 UI stack (`ui/`, `packages/*/ui/`),
+Module-by-module inventory for Impromptu's v2 UI stack (`clients/web/`, `packages/*/ui/`),
 kept synchronized with disk via `tools/verify/doctor.sh` (`#10f`, `#11i`).
 
-## 1. Theme & Core Primitives (`ui/theme/`, `ui/core/`)
+## 1. Theme & Core Primitives (`clients/web/theme/`, `clients/web/core/`)
 
--   `ui/theme/` (`index.ts`, `theme.ts`, `tokens.css`, `scales.css`,
+-   `clients/web/theme/` (`index.ts`, `theme.ts`, `tokens.css`, `scales.css`,
     `layers.css`, `reset.css`, `base.css`,
     `themes/{default,warm-paper,terminal}.css`) — Layer 1 `@imp/theme` 44-token
     OKLCH multi-theme system (`light`/`dark`), typography, spacing, elevation,
     and runtime theme/contrast registry.
--   `ui/core/` (`reactive.ts`, `queue.ts`, `state.ts`, `idb.ts`, `doors.ts`,
+-   `clients/web/core/` (`reactive.ts`, `queue.ts`, `state.ts`, `idb.ts`, `doors.ts`,
     `dispatch.ts`, `press.ts`, `gesture.ts`, `key.ts`, `focus.ts`, `motion.ts`,
     `floating.ts`, `virtual.ts`, `layout.ts`, `mount.ts`, `widgets.ts`,
     `drivable.ts`, `format.ts`, `plot_math.ts`, `sw.ts`) — Layer 2 strictly
@@ -20,91 +20,91 @@ kept synchronized with disk via `tools/verify/doctor.sh` (`#10f`, `#11i`).
     dispatcher, prefix-trie chords, 7-layer focus stack, velocity springs,
     Top-Layer positioning, layout delta engine, and `UiDocument`/`UiPatch`
     host).
--   `ui/core/host/` (`client.ts`, `platform.ts`, `store.ts`, `sse_worker.ts`,
+-   `clients/web/core/host/` (`client.ts`, `platform.ts`, `store.ts`, `sse_worker.ts`,
     `sw.ts`) — Host-only `@imp/core/host/*` zone (`ImpClient`,
     `PlatformAdapter` / `ImpHost`, SharedWorker/EventSource Store SSE transport,
-    and Service Worker registration/purge facade over `ui/core/sw.ts`);
+    and Service Worker registration/purge facade over `clients/web/core/sw.ts`);
     structurally withheld from sandboxed frame importmaps, `srcUrl`, and
-    wildcard CORS by path (`ui/src/frame.rs`).
--   `ui/shell/` (`shell_boot.ts`, `direct_store_boot.ts`,
+    wildcard CORS by path (`clients/web/src/frame.rs`).
+-   `clients/web/shell/` (`shell_boot.ts`, `direct_store_boot.ts`,
     `direct_store_transport.ts`, `store_http_client.ts`, `webmcp_server.ts`) —
     Host-only standalone shell modules outside `@imp/core` (static-shell loader
-    `ui/dist/shell_boot.js`, direct-to-Store boot/transport/client, and the
+    `clients/web/dist/shell_boot.js`, direct-to-Store boot/transport/client, and the
     lazy nonce-bound per-tab WebMCP server-drive bridge
-    `ui/shell/webmcp_server.ts`); likewise withheld from sandboxed frames and
-    wildcard CORS by `ui/src/frame.rs`.
--   `ui/core/transports/` (`frame.ts`, `memory.ts`, `types.d.ts`) — Frame-safe
+    `clients/web/shell/webmcp_server.ts`); likewise withheld from sandboxed frames and
+    wildcard CORS by `clients/web/src/frame.rs`.
+-   `clients/web/core/transports/` (`frame.ts`, `memory.ts`, `types.d.ts`) — Frame-safe
     private `MessageChannel` `<imp-frame>` transport, fault-injectable
     `MemoryTransport`, and zero-runtime shared `SyncTransport` types.
--   `ui/core/webmcp/` (`registry.ts`, `browser.ts`) — Active-scope
+-   `clients/web/core/webmcp/` (`registry.ts`, `browser.ts`) — Active-scope
     `<= 32`-tool WebMCP projection and W3C `navigator.modelContext` adapter.
 
-## 2. Pure Light-DOM Components (`ui/components/`)
+## 2. Pure Light-DOM Components (`clients/web/components/`)
 
--   `ui/components/element.ts` — Shared `ImpElement` / `defineComponent` base.
--   **Layout & shell**: `ui/components/shell.ts` (`<imp-shell>`),
-    `ui/components/split.ts` (`<imp-split>`), `ui/components/pane.ts`
-    (`<imp-pane>`), `ui/components/stack.ts` (`<imp-stack>`),
-    `ui/components/grid.ts` (`<imp-grid>`), `ui/components/scroll.ts`
+-   `clients/web/components/element.ts` — Shared `ImpElement` / `defineComponent` base.
+-   **Layout & shell**: `clients/web/components/shell.ts` (`<imp-shell>`),
+    `clients/web/components/split.ts` (`<imp-split>`), `clients/web/components/pane.ts`
+    (`<imp-pane>`), `clients/web/components/stack.ts` (`<imp-stack>`),
+    `clients/web/components/grid.ts` (`<imp-grid>`), `clients/web/components/scroll.ts`
     (`<imp-scroll>` with opt-in lazy `rowSwipe`),
-    `ui/components/scroll_helpers.ts`, `ui/components/swipe_helpers.ts`
+    `clients/web/components/scroll_helpers.ts`, `clients/web/components/swipe_helpers.ts`
     (`attachRowSwipe`, `resolveSwipeTier`; lazy `@imp/components-extra`,
     4-slot logical `start`/`end` x `short`/`long`),
-    `ui/components/toolbar.ts` (`<imp-toolbar>`), `ui/components/statusbar.ts`
-    (`<imp-statusbar>`), `ui/components/section.ts` (`<imp-section>`),
-    `ui/components/nav_stack.ts` (`<imp-nav-stack>`).
--   **Buttons, forms & controls**: `ui/components/button.ts` (`<imp-button>`),
-    `ui/components/input.ts` (`<imp-input>`), `ui/components/textarea.ts`
-    (`<imp-textarea>`), `ui/components/checkbox.ts` (`<imp-checkbox>`),
-    `ui/components/switch.ts` (`<imp-switch>`), `ui/components/field.ts`
-    (`<imp-field>`), `ui/components/filter_box.ts` (`<imp-filter-box>`),
-    `ui/components/form.ts` (`<imp-form>`), `ui/components/select.ts`
-    (`<imp-select>`), `ui/components/tabs.ts` (`<imp-tabs>`).
--   **Top-Layer overlays**: `ui/components/menu.ts` (`<imp-menu>`),
-    `ui/components/popover.ts` (`<imp-popover>`), `ui/components/tooltip.ts`
-    (`<imp-tooltip>`), `ui/components/dialog.ts` (`<imp-dialog>`),
-    `ui/components/sheet.ts` (`<imp-sheet>`), `ui/components/drawer.ts`
-    (`<imp-drawer>`), `ui/components/toast.ts` (`<imp-toast>`), plus standalone
+    `clients/web/components/toolbar.ts` (`<imp-toolbar>`), `clients/web/components/statusbar.ts`
+    (`<imp-statusbar>`), `clients/web/components/section.ts` (`<imp-section>`),
+    `clients/web/components/nav_stack.ts` (`<imp-nav-stack>`).
+-   **Buttons, forms & controls**: `clients/web/components/button.ts` (`<imp-button>`),
+    `clients/web/components/input.ts` (`<imp-input>`), `clients/web/components/textarea.ts`
+    (`<imp-textarea>`), `clients/web/components/checkbox.ts` (`<imp-checkbox>`),
+    `clients/web/components/switch.ts` (`<imp-switch>`), `clients/web/components/field.ts`
+    (`<imp-field>`), `clients/web/components/filter_box.ts` (`<imp-filter-box>`),
+    `clients/web/components/form.ts` (`<imp-form>`), `clients/web/components/select.ts`
+    (`<imp-select>`), `clients/web/components/tabs.ts` (`<imp-tabs>`).
+-   **Top-Layer overlays**: `clients/web/components/menu.ts` (`<imp-menu>`),
+    `clients/web/components/popover.ts` (`<imp-popover>`), `clients/web/components/tooltip.ts`
+    (`<imp-tooltip>`), `clients/web/components/dialog.ts` (`<imp-dialog>`),
+    `clients/web/components/sheet.ts` (`<imp-sheet>`), `clients/web/components/drawer.ts`
+    (`<imp-drawer>`), `clients/web/components/toast.ts` (`<imp-toast>`), plus standalone
     lazy (`LAZY_UI_JS`, zero paired CSS) intake helpers
-    `ui/components/native_intake.ts`, `ui/components/voice_recorder.ts`, and
-    `ui/components/share_intake.ts`.
--   **Content, data & safety**: `ui/components/markdown.ts` (`<imp-markdown>`),
-    `ui/components/code_block.ts` (`<imp-code-block>`),
-    `ui/components/diff_view.ts` (`<imp-diff-view>`), `ui/components/badge.ts`
-    (`<imp-badge>`), `ui/components/chip.ts` (`<imp-chip>`),
-    `ui/components/icon.ts` (`<imp-icon>`), `ui/components/dial_helpers.ts`,
-    `ui/components/avatar.ts` (`<imp-avatar>`), `ui/components/kbd.ts`
+    `clients/web/components/native_intake.ts`, `clients/web/components/voice_recorder.ts`, and
+    `clients/web/components/share_intake.ts`.
+-   **Content, data & safety**: `clients/web/components/markdown.ts` (`<imp-markdown>`),
+    `clients/web/components/code_block.ts` (`<imp-code-block>`),
+    `clients/web/components/diff_view.ts` (`<imp-diff-view>`), `clients/web/components/badge.ts`
+    (`<imp-badge>`), `clients/web/components/chip.ts` (`<imp-chip>`),
+    `clients/web/components/icon.ts` (`<imp-icon>`), `clients/web/components/dial_helpers.ts`,
+    `clients/web/components/avatar.ts` (`<imp-avatar>`), `clients/web/components/kbd.ts`
     (`<imp-kbd>`),
-    `ui/components/callout.ts` (`<imp-callout>`), `ui/components/state_card.ts`
-    (`<imp-state-card>`), `ui/components/decision_card.ts`
+    `clients/web/components/callout.ts` (`<imp-callout>`), `clients/web/components/state_card.ts`
+    (`<imp-state-card>`), `clients/web/components/decision_card.ts`
     (`<imp-decision-card>`, `setDecisionLine`, `renderDecisionPacket`; lazy
-    `@imp/components-extra`), `ui/components/error_boundary.ts`
-    (`<imp-error-boundary>`), `ui/components/confirm_gate.ts`
-    (`<imp-confirm-gate>`), `ui/components/kpi.ts` (`<imp-kpi>`),
-    `ui/components/list.ts` (`<imp-list>`), `ui/components/listening_pill.ts`,
-    `ui/components/row.ts`
-    (`<imp-row>`), `ui/components/row_helpers.ts`, `ui/components/table.ts`
-    (`<imp-table>`), `ui/components/meter.ts` (`<imp-meter>`),
-    `ui/components/progress.ts` (`<imp-progress>`), `ui/components/spinner.ts`
-    (`<imp-spinner>`), `ui/components/skeleton.ts` (`<imp-skeleton>`),
-    `ui/components/plot.ts` (`<imp-plot>`), `ui/components/sparkline.ts`
+    `@imp/components-extra`), `clients/web/components/error_boundary.ts`
+    (`<imp-error-boundary>`), `clients/web/components/confirm_gate.ts`
+    (`<imp-confirm-gate>`), `clients/web/components/kpi.ts` (`<imp-kpi>`),
+    `clients/web/components/list.ts` (`<imp-list>`), `clients/web/components/listening_pill.ts`,
+    `clients/web/components/row.ts`
+    (`<imp-row>`), `clients/web/components/row_helpers.ts`, `clients/web/components/table.ts`
+    (`<imp-table>`), `clients/web/components/meter.ts` (`<imp-meter>`),
+    `clients/web/components/progress.ts` (`<imp-progress>`), `clients/web/components/spinner.ts`
+    (`<imp-spinner>`), `clients/web/components/skeleton.ts` (`<imp-skeleton>`),
+    `clients/web/components/plot.ts` (`<imp-plot>`), `clients/web/components/sparkline.ts`
     (`<imp-sparkline>`).
--   **Chat, sandbox & media**: `ui/components/omnibox.ts` (`<imp-omnibox>`),
-    `ui/components/omnibox_helpers.ts`, `ui/components/omnibox_markdown.ts`,
-    `ui/components/omnibox_search.ts`, `ui/components/feed.ts` (`<imp-feed>`),
-    `ui/components/message.ts` (`<imp-message>`),
-    `ui/components/message_helpers.ts`, `ui/components/composer.ts`
-    (`<imp-composer>`), `ui/components/frame.ts` (`<imp-frame>`),
-    `ui/components/frame_helpers.ts`, `ui/components/frame_commit.ts`,
-    `ui/components/decision_commit.ts`,
-    `ui/components/canvas_annotator.ts` (`<imp-canvas-annotator>`).
--   **CEM, `/llms.txt` & Component Gallery**: `ui/scripts/gen_cem.ts`
-    (`ui/dist/custom-elements.json` CEM `2.1.0` & `ui/dist/llms.txt`, hooked
-    into `ui/scripts/build_frontend.sh` and `tools/verify/doctor.sh #10h`,
+-   **Chat, sandbox & media**: `clients/web/components/omnibox.ts` (`<imp-omnibox>`),
+    `clients/web/components/omnibox_helpers.ts`, `clients/web/components/omnibox_markdown.ts`,
+    `clients/web/components/omnibox_search.ts`, `clients/web/components/feed.ts` (`<imp-feed>`),
+    `clients/web/components/message.ts` (`<imp-message>`),
+    `clients/web/components/message_helpers.ts`, `clients/web/components/composer.ts`
+    (`<imp-composer>`), `clients/web/components/frame.ts` (`<imp-frame>`),
+    `clients/web/components/frame_helpers.ts`, `clients/web/components/frame_commit.ts`,
+    `clients/web/components/decision_commit.ts`,
+    `clients/web/components/canvas_annotator.ts` (`<imp-canvas-annotator>`).
+-   **CEM, `/llms.txt` & Component Gallery**: `clients/web/scripts/gen_cem.ts`
+    (`clients/web/dist/custom-elements.json` CEM `2.1.0` & `clients/web/dist/llms.txt`, hooked
+    into `clients/web/scripts/build_frontend.sh` and `tools/verify/doctor.sh #10h`,
     served
-    at `GET /custom-elements.json` & `GET /llms.txt` by `ui/src/static_host.rs`)
-    and dev-only `ui/gallery/{harness,index}.ts` + `ui/gallery/index.html` +
-    `ui/gallery/fixtures/*.fixture.ts`.
+    at `GET /custom-elements.json` & `GET /llms.txt` by `clients/web/src/static_host.rs`)
+    and dev-only `clients/web/gallery/{harness,index}.ts` + `clients/web/gallery/index.html` +
+    `clients/web/gallery/fixtures/*.fixture.ts`.
 
 ## 3. Plugin UIs (`packages/*/ui/`)
 
@@ -230,7 +230,7 @@ kept synchronized with disk via `tools/verify/doctor.sh` (`#10f`, `#11i`).
     `cos_model.ts`, `cos_api.ts`, `cos_cockpit.ts`, `cos.css`,
     `types.gen.d.ts`) — Opt-in Chief of Staff 5-band direct-Store cockpit
     (`cos.cockpit`, Tier-1 `imp.view@1` fallback + lazy `imp.module@1`),
-    consuming shared `ui/components/listening_pill.ts` and `cos/control`.
+    consuming shared `clients/web/components/listening_pill.ts` and `cos/control`.
 -   `packages/speech2text/ui/` (`index.ts`, `dictation.ts`, `speech2text.css`) —
     Shared streaming voice dictation controller, mic toggle (Omnibox and
     registered dictation targets such as Feedback), and `/api/transcribe`
@@ -259,37 +259,37 @@ kept synchronized with disk via `tools/verify/doctor.sh` (`#10f`, `#11i`).
     checkpoints & revert, and unified `effective_bucket_key` quota pills with
     `reset_at_ms` auto-resume.
 
-## 4. Static PWA Assets & Runtime Skills (`ui/static/`, `ui/skills/`)
+## 4. Static PWA Assets & Runtime Skills (`clients/web/static/`, `clients/web/skills/`)
 
--   `ui/static/` (`manifest.webmanifest`) — PWA manifest template; favicon and
+-   `clients/web/static/` (`manifest.webmanifest`) — PWA manifest template; favicon and
     multi-resolution app icons (`/favicon.svg`, `/icon.svg`, `/icon-192.png`,
     `/icon-512.png`, `/icon-512-maskable.png`, `/apple-touch-icon.png`,
-    `/favicon.ico`) are rendered dynamically by `ui/src/logo.rs` from
+    `/favicon.ico`) are rendered dynamically by `clients/web/src/logo.rs` from
     `[ui].logo_fg` and `[ui].logo_bg`.
--   `ui/skills/` — Two MECE UI skills: `construct-view/` (sole runtime-bundled
-    skill registered in `ui/src/bundled_skills.rs`, with `references/` and
+-   `clients/web/skills/` — Two MECE UI skills: `construct-view/` (sole runtime-bundled
+    skill registered in `clients/web/src/bundled_skills.rs`, with `references/` and
     `scripts/`) and `design-ui/` (disk-discovered authoring & craft skill with
     `references/`).
 
-## 5. Rust UI Server (`ui/src/`)
+## 5. Rust UI Server (`clients/web/src/`)
 
--   `ui/src/static_host.rs`, `ui/src/static_host/plugin_assets.rs`,
-    `ui/src/lib.rs`, `ui/src/auth.rs`, `ui/src/asset_pack.rs`,
-    `ui/src/frame.rs`, `ui/src/ui_construct.rs` — Axum HTTP/SSE server,
+-   `clients/web/src/static_host.rs`, `clients/web/src/static_host/plugin_assets.rs`,
+    `clients/web/src/lib.rs`, `clients/web/src/auth.rs`, `clients/web/src/asset_pack.rs`,
+    `clients/web/src/frame.rs`, `clients/web/src/ui_construct.rs` — Axum HTTP/SSE server,
     content-hashed `/assets/<sha16>/ui/*` &
     `/plugin-assets/<plugin>/<sha16>/ui/*` asset packing, `[[ui.pages]]` /
     `[[ui.blocks]]` provenance filtering and collision resolution (over
     `packages/services/src/contracts/arch_pages.rs`), strict CSP, auth,
     `ui_construct` tool + SSE broadcast, and hardened `<imp-frame>`
     (`POST /api/frame` -> single-use `GET /api/frame/{cap}`) sandbox host.
--   `ui/src/surface_verify.rs` & `ui/src/widget_sandbox.d.ts` — Pre-mount Tier-2
+-   `clients/web/src/surface_verify.rs` & `clients/web/src/widget_sandbox.d.ts` — Pre-mount Tier-2
     `ViewSpec` schema validator and Tier-3 `WidgetSpec` v2 static + bounded
     `tsc --strict` validator with capability/taint clamping.
--   `packages/store_http/src/server.rs` & `ui/src/bundled_skills.rs` —
+-   `packages/store_http/src/server.rs` & `clients/web/src/bundled_skills.rs` —
     Direct-Store `/api/v1/*`, `/api/auth/*`, `/api/push/*`, SSE, and relay
     HTTP endpoints (proxied under `/stores/{store_id}` by
-    `ui/src/static_host/proxy.rs`), plus bundled UI skill registration.
--   `ui/src/shortcuts.rs`, `ui/src/settings.rs`,
+    `clients/web/src/static_host/proxy.rs`), plus bundled UI skill registration.
+-   `clients/web/src/shortcuts.rs`, `clients/web/src/settings.rs`,
     `packages/services/src/contracts/`, `packages/services/src/auto_update.rs` —
     UI settings, plugin
     graph, plugin-owned `[[ui.shortcuts]]` discovery + sparse

@@ -19,7 +19,7 @@ Usage: tools/verify/compile.sh [OPTIONS] [TARGET...]
 
 Stage 1 compile/lint verification:
   (default)             Run `cargo clippy --workspace --all-targets -- -D warnings`
-                        and `./ui/scripts/build_frontend.sh --check` (when tsc is present).
+                        and `./clients/web/scripts/build_frontend.sh --check` (when tsc is present).
   --changed-only, --diff
                         Scope `cargo clippy` to affected `-p <crate>` packages on the primary
                         toolchain (conservatively falling back to `--workspace` when root
@@ -202,16 +202,16 @@ for rel in files:
         fallback_reason = f"shared root/boundary change ({rel})"
         break
     if (
-        rel.startswith(("ui/", "mobile/"))
+        rel.startswith(("clients/web/", "clients/mobile/"))
         or "/ui/" in rel
         or rel.endswith((".ts", ".tsx", ".mts", ".cts"))
         or rel in ("tsconfig.json", "tsconfig.base.json", "package.json")
     ):
         need_frontend = True
-    if rel.startswith("mobile/rust/"):
+    if rel.startswith("clients/mobile/rust/"):
         need_mobile_rust = True
         continue
-    if rel.startswith("mobile/push-relay/"):
+    if rel.startswith("clients/mobile/push-relay/"):
         need_push_relay = True
         continue
 
@@ -367,20 +367,20 @@ run_clippy_subworkspaces() {
   fi
   local check_mobile="${1:-0}"
   local check_relay="${2:-0}"
-  if [[ "${check_mobile}" == "1" && -f "${ROOT}/mobile/rust/Cargo.toml" ]]; then
+  if [[ "${check_mobile}" == "1" && -f "${ROOT}/clients/mobile/rust/Cargo.toml" ]]; then
     local mob_td="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
-    (cd "${ROOT}" && cargo clippy "${offline_args[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${mob_td}" --all-targets -- -D warnings)
-    echo "  ✓ cargo clippy mobile/rust passed"
+    (cd "${ROOT}" && cargo clippy "${offline_args[@]}" --manifest-path clients/mobile/rust/Cargo.toml --target-dir "${mob_td}" --all-targets -- -D warnings)
+    echo "  ✓ cargo clippy clients/mobile/rust passed"
   fi
-  if [[ "${check_relay}" == "1" && -f "${ROOT}/mobile/push-relay/Cargo.toml" ]]; then
+  if [[ "${check_relay}" == "1" && -f "${ROOT}/clients/mobile/push-relay/Cargo.toml" ]]; then
     local relay_td="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
-    (cd "${ROOT}" && cargo clippy "${offline_args[@]}" --manifest-path mobile/push-relay/Cargo.toml --target-dir "${relay_td}" --all-targets -- -D warnings)
-    echo "  ✓ cargo clippy mobile/push-relay passed"
+    (cd "${ROOT}" && cargo clippy "${offline_args[@]}" --manifest-path clients/mobile/push-relay/Cargo.toml --target-dir "${relay_td}" --all-targets -- -D warnings)
+    echo "  ✓ cargo clippy clients/mobile/push-relay passed"
   fi
 }
 
 run_frontend_check() {
-  local build_fe="${ROOT}/ui/scripts/build_frontend.sh"
+  local build_fe="${ROOT}/clients/web/scripts/build_frontend.sh"
   if [[ -x "${build_fe}" && -f "${ROOT}/tsconfig.json" ]]; then
     local has_tsc=0
     if [[ -n "${TSC_BIN:-}" ]] || command -v tsc >/dev/null 2>&1; then
@@ -395,7 +395,7 @@ run_frontend_check() {
       echo "  ✗ TypeScript compiler (tsc) not found and REQUIRE_TSC=1" >&2
       exit 1
     else
-      echo "  ⚠ tsc not found in PATH; skipping ./ui/scripts/build_frontend.sh --check (set TSC_BIN or REQUIRE_TSC=1 to enforce)"
+      echo "  ⚠ tsc not found in PATH; skipping ./clients/web/scripts/build_frontend.sh --check (set TSC_BIN or REQUIRE_TSC=1 to enforce)"
     fi
   fi
 }

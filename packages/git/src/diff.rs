@@ -203,8 +203,8 @@ fn ui_root_tail_segments<'a>(rel_path: &'a str, plugin_roots: &[&str]) -> Option
     {
         return None;
     }
-    if segs.len() >= 2 && segs[0] == "ui" {
-        return Some(segs[1..].to_vec());
+    if segs.len() >= 3 && segs[0] == "clients" && segs[1] == "web" {
+        return Some(segs[2..].to_vec());
     }
     for prefix in plugin_roots {
         if prefix.is_empty() || !prefix.split('/').all(is_safe_segment) {
@@ -228,7 +228,7 @@ fn ui_root_tail_segments<'a>(rel_path: &'a str, plugin_roots: &[&str]) -> Option
 }
 
 /// Returns `true` when `rel_path` matches generated frontend `dist/` outputs
-/// (`ui/dist/**`, `ui/*/dist/**`, `<plugin_root>/*/ui/dist/**`, and
+/// (`clients/web/dist/**`, `clients/web/*/dist/**`, `<plugin_root>/*/ui/dist/**`, and
 /// `asset_manifest.json`), aligned with `specs/diff-mode.md` §6.1.
 pub fn is_generated_frontend_output(rel_path: &str, plugin_roots: &[&str]) -> bool {
     let Some(after_ui) = ui_root_tail_segments(rel_path, plugin_roots) else {
@@ -251,7 +251,7 @@ pub fn is_generated_frontend_output(rel_path: &str, plugin_roots: &[&str]) -> bo
         return true;
     }
     if rel_path
-        .strip_prefix("ui/dist/")
+        .strip_prefix("clients/web/dist/")
         .is_some_and(|name| ALLOWED_UI_DIST_FILES.contains(&name))
     {
         return true;
@@ -281,7 +281,7 @@ fn is_frontend_test_segments(segments: &[&str]) -> bool {
 }
 
 fn is_hand_authored_ui_source(rel_path: &str, plugin_roots: &[&str]) -> bool {
-    if is_generated_frontend_output(rel_path, plugin_roots) || rel_path.starts_with("ui/src/") {
+    if is_generated_frontend_output(rel_path, plugin_roots) || rel_path.starts_with("clients/web/src/") {
         return false;
     }
     let Some(after_ui) = ui_root_tail_segments(rel_path, plugin_roots) else {

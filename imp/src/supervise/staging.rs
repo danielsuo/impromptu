@@ -1740,7 +1740,7 @@ pub(crate) async fn stage_candidate_into_slot_timed(
                         }
                     }
                 } else {
-                    let fe_script = repo_dir.join("ui/scripts/build_frontend.sh");
+                    let fe_script = repo_dir.join("clients/web/scripts/build_frontend.sh");
                     if !*skip_frontend && fe_script.is_file() {
                         let fe_argv = vec!["bash".to_string(), fe_script.display().to_string()];
                         let fe_envs = [(

@@ -3,24 +3,24 @@
   "compilerOptions": {
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "paths": {
-      "@imp/theme": ["./ui/theme/index.ts"],
-      "@imp/theme/*": ["./ui/theme/*"],
-      "@imp/core/*": ["./ui/core/*"],
-      "@imp/components/*": ["./ui/components/*"]
+      "@imp/theme": ["./clients/web/theme/index.ts"],
+      "@imp/theme/*": ["./clients/web/theme/*"],
+      "@imp/core/*": ["./clients/web/core/*"],
+      "@imp/components/*": ["./clients/web/components/*"]
     },
     "removeComments": true,
     "noEmit": true
   },
   "include": [
-    "ui/theme/*.ts",
-    "ui/core/**/*.ts",
-    "ui/components/*.ts"
+    "clients/web/theme/*.ts",
+    "clients/web/core/**/*.ts",
+    "clients/web/components/*.ts"
   ],
   "exclude": [
     "**/dist/**",
     "**/tests/**",
-    "ui/core/sw.ts",
-    "ui/core/**/*.sw.ts",
-    "ui/core/**/*.worker.ts"
+    "clients/web/core/sw.ts",
+    "clients/web/core/**/*.sw.ts",
+    "clients/web/core/**/*.worker.ts"
   ]
 }

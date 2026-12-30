@@ -3,16 +3,16 @@
 //!
 //! For pure UI-asset diffs (rejecting non-UI changes, deletions of embedded assets, and orphan
 //! `dist/`-only diffs), `ui-fast`:
-//! 1. Runs `node ui/tools/build_ui.mjs --no-check --json`, verifies `ui/dist/asset_manifest.json`
+//! 1. Runs `node clients/web/tools/build_ui.mjs --no-check --json`, verifies `clients/web/dist/asset_manifest.json`
 //!    and post-build frontend outputs, and re-checks the diff so newly emitted non-overlay files
-//!    (such as `ui/dist/embedded_assets.in`) fail closed.
+//!    (such as `clients/web/dist/embedded_assets.in`) fail closed.
 //! 2. Runs in parallel with zero shared stage-lock contention:
-//!    - deterministic `dist/` verification (`node ui/tools/build_ui.mjs --check --no-check --json`
+//!    - deterministic `dist/` verification (`node clients/web/tools/build_ui.mjs --check --no-check --json`
 //!      matching the build `dist_sha256`),
 //!    - strict `tsc --noEmit` across root and affected frontend `tsconfig.json` projects,
-//!    - fast/affected pure-Node UI unit tests (always including `ui/tests/invariants.test.ts` when
+//!    - fast/affected pure-Node UI unit tests (always including `clients/web/tests/invariants.test.ts` when
 //!      present),
-//!    - targeted `ui/tests/invariants_cdp.test.ts` subtests when present and matched by the diff,
+//!    - targeted `clients/web/tests/invariants_cdp.test.ts` subtests when present and matched by the diff,
 //!    - an isolated ephemeral-port (`127.0.0.1:0`) UI server serving `IMP_UI_ASSETS_ROOT` + headless
 //!      CDP capture across `--paths` and `--viewports`, asserting 0 console, page, `HTTP >= 400`,
 //!      network, and horizontal-overflow errors.
@@ -49,15 +49,15 @@ pub const DEFAULT_UI_FAST_VIEWPORTS: &str = "1440x900,390x844";
 /// Default overall wall-clock budget (seconds) for `ui-fast`.
 pub const DEFAULT_UI_FAST_TIMEOUT_SECS: u64 = 120;
 /// Default repository-relative Node frontend build wrapper.
-pub const BUILD_UI_SCRIPT_REL: &str = "ui/tools/build_ui.mjs";
+pub const BUILD_UI_SCRIPT_REL: &str = "clients/web/tools/build_ui.mjs";
 /// Default repository-relative zero-dependency Node CDP capture runner.
-pub const CDP_CAPTURE_SCRIPT_REL: &str = "ui/scripts/cdp_capture.ts";
+pub const CDP_CAPTURE_SCRIPT_REL: &str = "clients/web/scripts/cdp_capture.ts";
 /// Repository-relative pure-Node UI invariant suite (run whenever present).
-pub const UI_INVARIANTS_TEST_REL: &str = "ui/tests/invariants.test.ts";
+pub const UI_INVARIANTS_TEST_REL: &str = "clients/web/tests/invariants.test.ts";
 /// Repository-relative headless-Chrome UI invariant suite (run when present & path-matched).
-pub const UI_INVARIANTS_CDP_TEST_REL: &str = "ui/tests/invariants_cdp.test.ts";
+pub const UI_INVARIANTS_CDP_TEST_REL: &str = "clients/web/tests/invariants_cdp.test.ts";
 
-const EMBEDDED_ASSETS_IN_REL: &str = "ui/dist/embedded_assets.in";
+const EMBEDDED_ASSETS_IN_REL: &str = "clients/web/dist/embedded_assets.in";
 const MIN_VIEWPORT_DIM: u32 = 200;
 const MAX_VIEWPORT_WIDTH: u32 = 3840;
 const MAX_VIEWPORT_HEIGHT: u32 = 2160;
@@ -466,7 +466,7 @@ fn collect_fast_ui_tests_under(dir: &Path, in_tests_dir: bool, out: &mut BTreeSe
 }
 
 /// Selects existing fast, non-CDP `*.test.ts` suites affected by `changed_files`, unconditionally
-/// including `ui/tests/invariants.test.ts` when present on any UI diff.
+/// including `clients/web/tests/invariants.test.ts` when present on any UI diff.
 pub fn select_ui_unit_tests(
     repo_root: &Path,
     changed_files: &[RepoChangedFile],
@@ -478,9 +478,9 @@ pub fn select_ui_unit_tests(
 
     for cf in changed_files {
         let rel = cf.path.as_str();
-        if rel.starts_with("ui/") {
+        if rel.starts_with("clients/web/") {
             touched_ui = true;
-            scan_roots.insert(repo_root.join("ui"));
+            scan_roots.insert(repo_root.join("clients/web"));
         } else {
             for prefix in plugin_roots {
                 let Some(after) = rel.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) else {
@@ -895,7 +895,7 @@ fn matches_ui_module(rel: &str, base: &str, stems: &[&str]) -> bool {
 }
 
 /// Maps changed repository-relative UI paths to targeted `[INV-*]` tags in
-/// `ui/tests/invariants_cdp.test.ts`.
+/// `clients/web/tests/invariants_cdp.test.ts`.
 pub fn select_ui_cdp_invariant_tags(changed_files: &[RepoChangedFile]) -> Vec<&'static str> {
     let mut tags: Vec<&'static str> = Vec::new();
     let mut add = |items: &[&'static str]| {
@@ -909,29 +909,29 @@ pub fn select_ui_cdp_invariant_tags(changed_files: &[RepoChangedFile]) -> Vec<&'
         let rel = cf.path.as_str();
         if rel == UI_INVARIANTS_CDP_TEST_REL {
             add(&["INV-SCROLL-01", "INV-FOCUS-02", "INV-COMPOSER-03", "INV-FEED-04", "INV-LAYOUT-05"]);
-        } else if rel.starts_with("ui/theme/")
-            || matches!(rel, "ui/dist/boot.css" | "ui/dist/theme.css")
+        } else if rel.starts_with("clients/web/theme/")
+            || matches!(rel, "clients/web/dist/boot.css" | "clients/web/dist/theme.css")
         {
             add(&["INV-SCROLL-01", "INV-LAYOUT-05"]);
-        } else if matches_ui_module(rel, "ui/core/", &["gesture"]) {
+        } else if matches_ui_module(rel, "clients/web/core/", &["gesture"]) {
             add(&["INV-SCROLL-01"]);
-        } else if matches_ui_module(rel, "ui/core/", &["focus"])
+        } else if matches_ui_module(rel, "clients/web/core/", &["focus"])
             || matches_ui_module(
                 rel,
-                "ui/components/",
+                "clients/web/components/",
                 &["nav_stack", "dialog", "drawer", "popover", "menu", "sheet", "select"],
             )
         {
             add(&["INV-FOCUS-02"]);
-        } else if matches_ui_module(rel, "ui/components/", &["scroll", "feed"]) {
+        } else if matches_ui_module(rel, "clients/web/components/", &["scroll", "feed"]) {
             add(&["INV-SCROLL-01", "INV-FEED-04"]);
-        } else if matches_ui_module(rel, "ui/components/", &["shell", "pane"]) {
+        } else if matches_ui_module(rel, "clients/web/components/", &["shell", "pane"]) {
             add(&["INV-SCROLL-01", "INV-LAYOUT-05"]);
-        } else if matches_ui_module(rel, "ui/components/", &["omnibox", "composer"])
+        } else if matches_ui_module(rel, "clients/web/components/", &["omnibox", "composer"])
             || matches_ui_module(rel, "packages/workbench/ui/", &["omnibox"])
         {
             add(&["INV-COMPOSER-03", "INV-FOCUS-02"]);
-        } else if matches_ui_module(rel, "ui/components/", &["message", "chip", "markdown"]) {
+        } else if matches_ui_module(rel, "clients/web/components/", &["message", "chip", "markdown"]) {
             add(&["INV-FEED-04", "INV-LAYOUT-05"]);
         } else if matches_ui_module(
             rel,
@@ -955,7 +955,7 @@ pub fn select_ui_cdp_invariant_tags(changed_files: &[RepoChangedFile]) -> Vec<&'
     tags
 }
 
-/// Returns the `--test-name-pattern` alternation for `ui/tests/invariants_cdp.test.ts`, if any.
+/// Returns the `--test-name-pattern` alternation for `clients/web/tests/invariants_cdp.test.ts`, if any.
 pub fn select_ui_cdp_invariant_pattern(changed_files: &[RepoChangedFile]) -> Option<String> {
     let tags = select_ui_cdp_invariant_tags(changed_files);
     (!tags.is_empty()).then(|| tags.join("|"))
@@ -971,17 +971,17 @@ fn select_tsconfigs(
     if root_cfg.is_file() {
         out.insert(root_cfg);
     }
-    let touches_core_ui = changed_files.iter().any(|cf| cf.path.starts_with("ui/"));
+    let touches_core_ui = changed_files.iter().any(|cf| cf.path.starts_with("clients/web/"));
     if touches_core_ui {
-        let theme_cfg = repo_root.join("ui/theme/tsconfig.json");
+        let theme_cfg = repo_root.join("clients/web/theme/tsconfig.json");
         if theme_cfg.is_file() {
             out.insert(theme_cfg);
         }
-        let sw_cfg = repo_root.join("ui/core/tsconfig.sw.json");
-        if sw_cfg.is_file() && repo_root.join("ui/core/sw.ts").is_file() {
+        let sw_cfg = repo_root.join("clients/web/core/tsconfig.sw.json");
+        if sw_cfg.is_file() && repo_root.join("clients/web/core/sw.ts").is_file() {
             out.insert(sw_cfg);
         }
-        let gallery_cfg = repo_root.join("ui/gallery/tsconfig.json");
+        let gallery_cfg = repo_root.join("clients/web/gallery/tsconfig.json");
         if gallery_cfg.is_file() {
             out.insert(gallery_cfg);
         }
@@ -1383,7 +1383,7 @@ fn render_ephemeral_config(store_path: &Path, repo_root: &Path) -> Result<String
          poll_ms = 200\n\
          stale_after_secs = 120\n",
     );
-    let ui_dir = repo_root.join("ui");
+    let ui_dir = repo_root.join("clients/web");
     if ui_dir.is_dir() {
         cfg.push_str("frontend_dir = ");
         cfg.push_str(&toml_basic_string(&fs::canonicalize(&ui_dir).unwrap_or(ui_dir))?);
@@ -2244,7 +2244,7 @@ pub async fn run_ui_fast(cfg: UiFastConfig) -> Result<UiFastReceipt, String> {
                 let reason = if inv_cdp_exists {
                     "no matching [INV-*] tags for changed paths"
                 } else {
-                    "ui/tests/invariants_cdp.test.ts absent"
+                    "clients/web/tests/invariants_cdp.test.ts absent"
                 };
                 return UiFastStageReceipt::skipped(reason);
             };

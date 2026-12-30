@@ -16,15 +16,15 @@ const REPO_ROOT = resolve(DIFF_DIR, '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -146,11 +146,11 @@ describe('packages/diff/ui — manifest, budgets, purity, and domain model', () 
     const distFiles = readdirSync(resolve(DIFF_UI, 'dist')).filter((f) => f.endsWith('.js')).sort();
     assert.ok(distFiles.length >= 8);
     const packRs = readFileSync(
-      resolve(DIFF_DIR, '../../ui/embedded_assets/src/plugins/diff.rs'),
+      resolve(DIFF_DIR, '../../clients/web/embedded_assets/src/plugins/diff.rs'),
       'utf8',
     );
     const diffBuild = readFileSync(resolve(DIFF_DIR, 'BUILD'), 'utf8');
-    const uiBuild = readFileSync(resolve(DIFF_DIR, '../../ui/BUILD'), 'utf8');
+    const uiBuild = readFileSync(resolve(DIFF_DIR, '../../clients/web/BUILD'), 'utf8');
     assert.ok(diffBuild.includes('name = "ui_assets"') && diffBuild.includes('"ui/diff.css"'));
     assert.ok(diffBuild.includes('"ui/dist/*.js"'));
     assert.ok(uiBuild.includes('packages/diff:plugin.toml') && uiBuild.includes('packages/diff:ui_assets'));
@@ -160,19 +160,19 @@ describe('packages/diff/ui — manifest, budgets, purity, and domain model', () 
       assert.ok(gz <= 12 * 1024, `dist/${f} is ${gz} B gz (> 12288 B)`);
       assert.ok(
         packRs.includes(`"ui/dist/${f}"`) &&
-          packRs.includes(`include_bytes!("../../../../packages/diff/ui/dist/${f}")`),
-        `ui/embedded_assets/src/plugins/diff.rs missing ui/dist/${f}`,
+          packRs.includes(`include_bytes!("../../../../../packages/diff/ui/dist/${f}")`),
+        `clients/web/embedded_assets/src/plugins/diff.rs missing ui/dist/${f}`,
       );
     }
     const css = readFileSync(resolve(DIFF_UI, 'diff.css'));
     assert.ok(gzipSync(css, { level: 9 }).byteLength <= 12 * 1024, 'diff.css exceeds 12 KiB gz');
     assert.ok(
       packRs.includes('"ui/diff.css"') &&
-        packRs.includes('include_bytes!("../../../../packages/diff/ui/diff.css")'),
+        packRs.includes('include_bytes!("../../../../../packages/diff/ui/diff.css")'),
     );
     assert.ok(
       packRs.includes('"plugin.toml"') &&
-        packRs.includes('include_bytes!("../../../../packages/diff/plugin.toml")'),
+        packRs.includes('include_bytes!("../../../../../packages/diff/plugin.toml")'),
     );
 
     const tsFiles = readdirSync(DIFF_UI).filter((f) => f.endsWith('.ts'));

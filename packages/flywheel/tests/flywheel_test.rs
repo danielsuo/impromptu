@@ -807,11 +807,11 @@ fn bundled_flywheel_skills_are_discovered_valid_and_have_live_relative_links() {
             for bad in [
                 "](../../docs/",
                 "](../../specs/",
-                "](../../ui/",
+                "](../../clients/web/",
                 "](../../skills/",
                 "](../../../docs/",
                 "](../../../specs/",
-                "](../../../ui/",
+                "](../../../clients/web/",
                 "](../../../skills/",
                 "](../../../../docs/",
                 "](../../../../../docs/",
@@ -875,7 +875,7 @@ fn extract_markdown_reference_paths_classifies_local_cross_tree_and_prefixed_tok
         "foo_references/x.md ",
         "https://example.com/references/x.md ",
         "[`skills/references/principles/`](../../../../skills/references/principles/) ",
-        "[im](../../../../ui/skills/design-ui/references/interactions-and-motion.md#sec) ",
+        "[im](../../../../clients/web/skills/design-ui/references/interactions-and-motion.md#sec) ",
         "(../references/x.md) ",
         "—references/ui-architecture.md#foo/references/ignored.md",
     );
@@ -895,7 +895,7 @@ fn extract_markdown_reference_paths_classifies_local_cross_tree_and_prefixed_tok
     assert_eq!(
         cross_tree,
         vec![
-            "../../../../ui/skills/design-ui/references/interactions-and-motion.md",
+            "../../../../clients/web/skills/design-ui/references/interactions-and-motion.md",
             "../references/x.md",
         ]
     );
@@ -3914,7 +3914,7 @@ async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_witho
             "parked_reason": "stale",
             "parked_stage": "submit",
             "circuit_open": true,
-            "file_scopes": ["ui/**"],
+            "file_scopes": ["clients/web/**"],
         }),
     );
     put_flywheel_task(
@@ -3926,7 +3926,7 @@ async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_witho
         json!({
             "pending_cl": "702",
             "resolution": "already_shipped",
-            "file_scopes": ["ui/**"],
+            "file_scopes": ["clients/web/**"],
         }),
     );
     put_flywheel_task(
@@ -3938,7 +3938,7 @@ async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_witho
         json!({
             "pending_cl": "703",
             "resolution": "duplicate",
-            "file_scopes": ["ui/**"],
+            "file_scopes": ["clients/web/**"],
         }),
     );
     put_flywheel_task(
@@ -3950,7 +3950,7 @@ async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_witho
         json!({
             "pending_change": "cl/707",
             "resolution": "superseded",
-            "file_scopes": ["ui/**"],
+            "file_scopes": ["clients/web/**"],
         }),
     );
     put_flywheel_task(
@@ -3962,7 +3962,7 @@ async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_witho
         json!({
             "submitted_change": "not-a-cl",
             "resolution": "superseded",
-            "file_scopes": ["ui/**"],
+            "file_scopes": ["clients/web/**"],
         }),
     );
     put_flywheel_task(
@@ -3971,7 +3971,7 @@ async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_witho
         "imp::flywheel",
         "approved",
         &["hold_pending"],
-        json!({ "pending_cl": "704", "file_scopes": ["ui/**"] }),
+        json!({ "pending_cl": "704", "file_scopes": ["clients/web/**"] }),
     );
     put_flywheel_task(
         &store,
@@ -3979,7 +3979,7 @@ async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_witho
         "imp::flywheel",
         "approved",
         &["hold_pending"],
-        json!({ "pending_change": false, "file_scopes": ["ui/**"] }),
+        json!({ "pending_change": false, "file_scopes": ["clients/web/**"] }),
     );
     put_flywheel_task(
         &store,
@@ -3987,7 +3987,7 @@ async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_witho
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_cl": "705", "file_scopes": ["ui/**"] }),
+        json!({ "pending_cl": "705", "file_scopes": ["clients/web/**"] }),
     );
 
     let harness = MockTrainHarness::new();
@@ -4035,7 +4035,7 @@ async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_witho
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_cl": "706", "resolution": "superseded", "file_scopes": ["ui/**"] }),
+        json!({ "pending_cl": "706", "resolution": "superseded", "file_scopes": ["clients/web/**"] }),
     );
     harness.submit_results.lock().unwrap().insert(
         "t-unres".into(),
@@ -4139,7 +4139,7 @@ async fn promote_train_parallel_disjoint_submits_and_conflict_isolation() {
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_cl": "201", "file_scopes": ["ui/**"] }),
+        json!({ "pending_cl": "201", "file_scopes": ["clients/web/**"] }),
     );
     put_flywheel_task(
         &store,
@@ -4155,7 +4155,7 @@ async fn promote_train_parallel_disjoint_submits_and_conflict_isolation() {
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_cl": "203", "file_scopes": ["ui/sub/**"] }),
+        json!({ "pending_cl": "203", "file_scopes": ["clients/web/sub/**"] }),
     );
 
     let harness = MockTrainHarness::new();
@@ -4191,7 +4191,7 @@ async fn promote_train_parallel_disjoint_submits_and_conflict_isolation() {
     assert!(
         !overlaps.contains(&("t-ui1".into(), "t-ui2".into()))
             && !overlaps.contains(&("t-ui2".into(), "t-ui1".into())),
-        "overlapping ui/** and ui/sub/** must serialize: {overlaps:?}"
+        "overlapping clients/web/** and clients/web/sub/** must serialize: {overlaps:?}"
     );
 
     // Only t-docs returned to in_progress; t-ui1 and t-ui2 stayed approved with submitted_cl!
@@ -4274,23 +4274,23 @@ async fn promote_train_tiered_fast_paths_and_mixed_batch_preserve_binary_waterma
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "submitted_cl": 103, "file_scopes": ["ui/**"] }),
+        json!({ "submitted_cl": 103, "file_scopes": ["clients/web/**"] }),
     );
     harness.diff_result.lock().unwrap().insert(
         (101, 103),
         DiffRangeResult {
             files: vec![
                 RepoChangedFile::new("docs/guide.md", false),
-                RepoChangedFile::new("ui/core/app.ts", false),
-                RepoChangedFile::new("ui/core/dist/app.js", false),
+                RepoChangedFile::new("clients/web/core/app.ts", false),
+                RepoChangedFile::new("clients/web/core/dist/app.js", false),
             ],
             per_rev: BTreeMap::from([
                 (102, vec![RepoChangedFile::new("docs/guide.md", false)]),
                 (
                     103,
                     vec![
-                        RepoChangedFile::new("ui/core/app.ts", false),
-                        RepoChangedFile::new("ui/core/dist/app.js", false),
+                        RepoChangedFile::new("clients/web/core/app.ts", false),
+                        RepoChangedFile::new("clients/web/core/dist/app.js", false),
                     ],
                 ),
             ]),
@@ -4398,7 +4398,7 @@ async fn flywheel_scope_excludes_cos_other_repo_and_non_flywheel_tasks() {
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_cl": "904", "repo": "impromptu", "file_scopes": ["ui/**"] }),
+        json!({ "pending_cl": "904", "repo": "impromptu", "file_scopes": ["clients/web/**"] }),
     );
 
     let harness = MockTrainHarness::new();
@@ -4467,14 +4467,14 @@ async fn promote_train_rebound_clears_worker_sets_redispatch_and_invalidates_fas
                 "change_id": "501",
                 "snapshot_hash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
             },
-            "file_scopes": ["ui/components/**"]
+            "file_scopes": ["clients/web/components/**"]
         }),
     );
 
     let harness = MockTrainHarness::new();
     harness.submit_results.lock().unwrap().insert(
         "t-ft".into(),
-        SubmitOutcome::Conflict { error: "merge conflict in ui/components/badge.css".into() },
+        SubmitOutcome::Conflict { error: "merge conflict in clients/web/components/badge.css".into() },
     );
 
     let train = PromoteTrain::with_runners(
@@ -4662,7 +4662,7 @@ async fn promote_train_mixed_binary_watermark_unsynced_docs_plugin_roots_and_cul
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "submitted_cl": 112, "file_scopes": ["ui/**"] }),
+        json!({ "submitted_cl": 112, "file_scopes": ["clients/web/**"] }),
     );
     let r_fallback = train_no_ui.run_promote_once().await.unwrap();
     assert!(matches!(
@@ -4827,7 +4827,7 @@ async fn merge_train_overlaps_batch_k1_prep_with_batch_k_promote() {
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_cl": "2001", "file_scopes": ["ui/**"] }),
+        json!({ "pending_cl": "2001", "file_scopes": ["clients/web/**"] }),
     );
     put_flywheel_task(
         &store,
@@ -6777,7 +6777,7 @@ async fn merge_train_p0_preemption_and_incremental_head_rebase() {
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_cl": "601", "priority": 2, "file_scopes": ["ui/**"] }),
+        json!({ "pending_cl": "601", "priority": 2, "file_scopes": ["clients/web/**"] }),
     );
 
     let harness = MockTrainHarness::new();
@@ -6986,7 +6986,7 @@ async fn merge_train_presubmit_scope_classifies_mixed_rust_and_docs_as_code_and_
     let live_ws = tmp.path().join("live_ws");
     let scope_log = tmp.path().join("scope_log.txt");
     fs::create_dir_all(int_ws.join("packages/flywheel/src")).unwrap();
-    fs::create_dir_all(int_ws.join("ui/src")).unwrap();
+    fs::create_dir_all(int_ws.join("clients/web/src")).unwrap();
     fs::create_dir_all(&live_ws).unwrap();
     fs::write(int_ws.join("README.md"), "# doc\n").unwrap();
 
@@ -12579,7 +12579,7 @@ async fn promote_train_prevents_sequential_prefix_culprit_storm_and_fast_forward
     assert_eq!(train.load_state().unwrap().0.blocked_batch_tip, Some(117));
 
     harness.broken_revs.lock().unwrap().insert(110);
-    for (cl, scopes) in [(109u64, json!(["s109/**"])), (110u64, json!(["ui/110.ts"]))] {
+    for (cl, scopes) in [(109u64, json!(["s109/**"])), (110u64, json!(["clients/web/110.ts"]))] {
         put_flywheel_task(
             &store,
             &format!("t-{cl}"),
@@ -14646,7 +14646,7 @@ async fn merge_train_distinguishes_index0_culprit_advanced_base_and_stacked_p0_r
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_change": "680", "priority": 0, "file_scopes": ["ui/**"], "created_at": 1 }),
+        json!({ "pending_change": "680", "priority": 0, "file_scopes": ["clients/web/**"], "created_at": 1 }),
     );
     harness_e.submit_results.lock().unwrap().insert(
         "t-p0-evolve".into(),
@@ -14773,8 +14773,8 @@ async fn merge_train_shell_ops_probes_only_failing_check_on_red_baseline_without
 async fn merge_train_mixed_tier_red_baseline_does_not_false_peel_and_isolates_real_culprit() {
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("ws");
-    fs::create_dir_all(ws.join("ui/static")).unwrap();
-    fs::write(ws.join("ui/static/app.css"), "body{}").unwrap();
+    fs::create_dir_all(ws.join("clients/web/static")).unwrap();
+    fs::write(ws.join("clients/web/static/app.css"), "body{}").unwrap();
     let state_file = tmp.path().join("head_state");
     fs::write(&state_file, "200|red").unwrap();
 
@@ -14790,7 +14790,7 @@ async fn merge_train_mixed_tier_red_baseline_does_not_false_peel_and_isolates_re
     let stack_sh = tmp.path().join("stack.sh");
     fs::write(
         &stack_sh,
-        "#!/usr/bin/env bash\nset -euo pipefail\ntid=\"${FLYWHEEL_TASK_ID:-}\"\ncase \"$tid\" in\n  t-ui*)  f='ui/static/app.css' ;;\n  t-doc*) f='docs/notes.md' ;;\n  *)      f=\"packages/${tid}/src/lib.rs\" ;;\nesac\nprintf '{\"rev_id\":\"r1\",\"changed_files\":[\"%s\"]}\\n' \"$f\"\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ntid=\"${FLYWHEEL_TASK_ID:-}\"\ncase \"$tid\" in\n  t-ui*)  f='clients/web/static/app.css' ;;\n  t-doc*) f='docs/notes.md' ;;\n  *)      f=\"packages/${tid}/src/lib.rs\" ;;\nesac\nprintf '{\"rev_id\":\"r1\",\"changed_files\":[\"%s\"]}\\n' \"$f\"\n",
     )
     .unwrap();
     // Mirrors scoped pre-submit checks: `doctor` passes under `ui_only` (`--ui-only`) and
@@ -14825,7 +14825,7 @@ async fn merge_train_mixed_tier_red_baseline_does_not_false_peel_and_isolates_re
     let store = store_with_flywheel(cfg.clone());
     let harness = MockTrainHarness::new();
     for (id, prio, created, cl, scope) in [
-        ("t-ui", 1, 1000i64, 801u64, "ui/static/app.css"),
+        ("t-ui", 1, 1000i64, 801u64, "clients/web/static/app.css"),
         ("t-code-1", 1, 1001, 802, "packages/t-code-1/src/lib.rs"),
         ("t-code-2", 1, 1002, 803, "packages/t-code-2/src/lib.rs"),
     ] {
@@ -14906,7 +14906,7 @@ async fn merge_train_mixed_tier_red_baseline_does_not_false_peel_and_isolates_re
     // isolated and peeled while `t-ui2` and `t-good` submit cleanly.
     fs::write(&state_file, "900|green").unwrap();
     for (id, created, cl, scope) in [
-        ("t-ui2", 2000i64, 901u64, "ui/static/app.css"),
+        ("t-ui2", 2000i64, 901u64, "clients/web/static/app.css"),
         ("t-bad", 2001, 902, "packages/t-bad/src/lib.rs"),
         ("t-good", 2002, 903, "packages/t-good/src/lib.rs"),
     ] {
@@ -14945,7 +14945,7 @@ async fn merge_train_mixed_tier_red_baseline_does_not_false_peel_and_isolates_re
     fs::write(&state_file, "950|ui_red").unwrap();
     for (id, created, cl, scope) in [
         ("t-doc", 3000i64, 951u64, "docs/notes.md"),
-        ("t-ui3", 3001, 952, "ui/static/app.css"),
+        ("t-ui3", 3001, 952, "clients/web/static/app.css"),
     ] {
         put_flywheel_task(
             &store,
@@ -15202,7 +15202,7 @@ async fn m2_1_mid_batch_pause_train_finishes_safe_checkpoint_on_submit_and_promo
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_cl": "901", "file_scopes": ["ui/**"], "created_at": 100 }),
+        json!({ "pending_cl": "901", "file_scopes": ["clients/web/**"], "created_at": 100 }),
     );
     put_flywheel_task(
         &store,
@@ -15210,7 +15210,7 @@ async fn m2_1_mid_batch_pause_train_finishes_safe_checkpoint_on_submit_and_promo
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "pending_cl": "902", "file_scopes": ["ui/**"], "created_at": 200 }),
+        json!({ "pending_cl": "902", "file_scopes": ["clients/web/**"], "created_at": 200 }),
     );
 
     let sub_entered = Arc::new(tokio::sync::Notify::new());
@@ -17820,20 +17820,20 @@ async fn promote_train_binary_cooldown_coalesces_batches_and_skips_ui_and_docs()
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "submitted_cl": 102, "file_scopes": ["ui/**"] }),
+        json!({ "submitted_cl": 102, "file_scopes": ["clients/web/**"] }),
     );
     harness.diff_result.lock().unwrap().insert(
         (101, 102),
         DiffRangeResult {
             files: vec![
-                RepoChangedFile::new("ui/core/app.ts", false),
-                RepoChangedFile::new("ui/core/dist/app.js", false),
+                RepoChangedFile::new("clients/web/core/app.ts", false),
+                RepoChangedFile::new("clients/web/core/dist/app.js", false),
             ],
             per_rev: BTreeMap::from([(
                 102,
                 vec![
-                    RepoChangedFile::new("ui/core/app.ts", false),
-                    RepoChangedFile::new("ui/core/dist/app.js", false),
+                    RepoChangedFile::new("clients/web/core/app.ts", false),
+                    RepoChangedFile::new("clients/web/core/dist/app.js", false),
                 ],
             )]),
         },
@@ -18126,7 +18126,7 @@ async fn promote_train_binary_cooldown_diff_range_error_backs_off_and_dedups_eve
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "submitted_cl": 102, "file_scopes": ["ui/**"] }),
+        json!({ "submitted_cl": 102, "file_scopes": ["clients/web/**"] }),
     );
     harness
         .diff_errors
@@ -18149,14 +18149,14 @@ async fn promote_train_binary_cooldown_diff_range_error_backs_off_and_dedups_eve
         (101, 102),
         DiffRangeResult {
             files: vec![
-                RepoChangedFile::new("ui/core/app.ts", false),
-                RepoChangedFile::new("ui/core/dist/app.js", false),
+                RepoChangedFile::new("clients/web/core/app.ts", false),
+                RepoChangedFile::new("clients/web/core/dist/app.js", false),
             ],
             per_rev: BTreeMap::from([(
                 102,
                 vec![
-                    RepoChangedFile::new("ui/core/app.ts", false),
-                    RepoChangedFile::new("ui/core/dist/app.js", false),
+                    RepoChangedFile::new("clients/web/core/app.ts", false),
+                    RepoChangedFile::new("clients/web/core/dist/app.js", false),
                 ],
             )]),
         },
@@ -19317,14 +19317,14 @@ async fn promote_train_merge_train_drain_skips_stale_non_drainable_non_binary_an
         (508, 509),
         DiffRangeResult {
             files: vec![
-                RepoChangedFile::new("ui/core/app.ts", false),
-                RepoChangedFile::new("ui/core/dist/app.js", false),
+                RepoChangedFile::new("clients/web/core/app.ts", false),
+                RepoChangedFile::new("clients/web/core/dist/app.js", false),
             ],
             per_rev: BTreeMap::from([(
                 509,
                 vec![
-                    RepoChangedFile::new("ui/core/app.ts", false),
-                    RepoChangedFile::new("ui/core/dist/app.js", false),
+                    RepoChangedFile::new("clients/web/core/app.ts", false),
+                    RepoChangedFile::new("clients/web/core/dist/app.js", false),
                 ],
             )]),
         },
@@ -19335,7 +19335,7 @@ async fn promote_train_merge_train_drain_skips_stale_non_drainable_non_binary_an
         "imp::flywheel",
         "approved",
         &[],
-        json!({ "submitted_cl": 509, "file_scopes": ["ui/**"] }),
+        json!({ "submitted_cl": 509, "file_scopes": ["clients/web/**"] }),
     );
     let out_ui = tokio::time::timeout(Duration::from_secs(2), train.run_promote_once())
         .await

@@ -24,13 +24,13 @@ capability-isolated packages matching `core/src/pkg/` and `specs/packages.md`.
     `protocols/<id>.md`.
 -   **Don't use `create-package` for**: live inspection
     (`skills/hacking-impromptu/SKILL.md`), standalone declarative views/layouts
-    (`ui/skills/construct-view/SKILL.md`, `ui/skills/design-ui/SKILL.md`), or
+    (`clients/web/skills/construct-view/SKILL.md`, `clients/web/skills/design-ui/SKILL.md`), or
     repo verification
     (`skills/verify/SKILL.md`).
 
 ## 1. Five-Directory Architecture & On-Disk Package Layout
 
-Impromptu organizes around five top-level directories (`core/`, `imp/`, `ui/`,
+Impromptu organizes around five top-level directories (`core/`, `imp/`, `clients/web/`,
 `skills/`, `packages/`) with zero cross-package Rust or TypeScript imports.
 Every installed package lives in **one self-contained directory** under
 `$XDG_CONFIG_HOME/impromptu/packages/<name>/` (zero sibling folder scatter):

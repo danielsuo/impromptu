@@ -9,7 +9,7 @@ updated: 2026-12-30
 
 Canonical contract for building external applications, control planes,
 orchestration scripts, and custom UI surfaces on top of Impromptu (`imp`) with
-**zero modifications** to `core/`, `imp/`, or `ui/`.
+**zero modifications** to `core/`, `imp/`, or `clients/web/`.
 
 For workflow composition patterns over `impromptu::spawn`, see
 `specs/workflows.md`. For crate DAG boundaries and the "Touch X -> Update Y"
@@ -103,7 +103,7 @@ containing `plugin.toml` under `[plugins].paths` or `[plugins].roots`
 
 --------------------------------------------------------------------------------
 
-## 4. Store, Trace & HTTP+SSE Substrate (`packages/store/`, `ui/`)
+## 4. Store, Trace & HTTP+SSE Substrate (`packages/store/`, `clients/web/`)
 
 When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
 
@@ -118,7 +118,7 @@ When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
         `tape/rewind`). Hosts never mix raw trace streams into user-facing Store
         conversation nodes.
 -   **Key HTTP+SSE Endpoints (`packages/store_http/src/server.rs`,
-    `ui/src/static_host.rs`; legacy `/api/*` paths below predate Option B
+    `clients/web/src/static_host.rs`; legacy `/api/*` paths below predate Option B
     `/api/v1/*` cutover)**:
     -   Health & live stream: `GET /healthz`, `GET /readyz`, `GET /api/events`
         (SSE), `GET /api/agents/{id}/trajectory`.
@@ -135,7 +135,7 @@ When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
         `GET /widgets/plugins/{plugin}/{file}`,
         `GET /api/plugins/widgets/{plugin}/{kind}/tables`,
         `POST /api/plugins/widgets/{plugin}/{kind}/{store,action}`.
--   **Loopback & Remote Auth (`imp/src/widgets.rs`, `ui/src/auth.rs`)**:
+-   **Loopback & Remote Auth (`imp/src/widgets.rs`, `clients/web/src/auth.rs`)**:
     `imp ui` binds `127.0.0.1:7700` by default, with `[ui].device_auth = true`
     on loopback so `imp pair` and Settings Pairing Mode work out of the box.
     Non-loopback `--allow-remote` requires `--auth-token-env <VAR>` (or
@@ -147,25 +147,25 @@ When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
 
 ## 5. Three-Tier UI Extension & `<imp-frame>` Contract
 
-Hosts extend the UI cleanly without modifying `ui/src/`:
+Hosts extend the UI cleanly without modifying `clients/web/src/`:
 
-1.  **Tier 1 — Zero-JS Layouts & Pages (`ui/skills/design-ui/SKILL.md`)**:
+1.  **Tier 1 — Zero-JS Layouts & Pages (`clients/web/skills/design-ui/SKILL.md`)**:
     Declare `*.layout.json` shells and `[[ui.pages]]` / `[[ui.blocks]]`
     contributions in `plugin.toml` (validated via `imp ui check`), or manage
     declarative Store views via `packages/views/` (`specs/views.md`).
 2.  **Tier 2 — Zero-JS Declarative `ViewSpec` & `ui_construct`**: Compose live
-    Store-SSE-bound views (`ui/src/view_compiler.rs`, `ui/src/ui_construct.rs`,
-    `ui/skills/construct-view/SKILL.md`) from the closed atom set
+    Store-SSE-bound views (`clients/web/src/view_compiler.rs`, `clients/web/src/ui_construct.rs`,
+    `clients/web/skills/construct-view/SKILL.md`) from the closed atom set
     (`feed`, `list`, `table`, `board`, `kv`, `sparkline`, `chart`, `filter_bar`,
     `metric_chip`, `text`, `button`, `confirm_gate`) with zero `eval` and zero
     `innerHTML`. Servers validate payloads via `surface_verify` before SSE
-    broadcast (`ui/skills/construct-view/SKILL.md`:
+    broadcast (`clients/web/skills/construct-view/SKILL.md`:
     `shell -> skeleton -> controls -> live`).
 3.  **Tier 3 — Sandboxed Plugin Blocks (`[[ui.blocks]]` & `<imp-frame>`)**:
     -   `imp.frame@1` (and legacy `[[widgets]]` adapted read-only as sandboxed
         blocks; `specs/blocks.md` §7.1) renders inside `<imp-frame>` via
         `POST /api/frame` -> single-use `GET /api/frame/{cap}`
-        (`ui/src/frame.rs`) under strict `blob:`-free CSP (`default-src 'none'`,
+        (`clients/web/src/frame.rs`) under strict `blob:`-free CSP (`default-src 'none'`,
         `connect-src 'none'`, `sandbox allow-scripts`, per-request nonce,
         `frame-ancestors <origin>`, and zero `'unsafe-inline'` on the `imp`
         profile), links versioned `theme.css`, serves cap-scoped CORS assets
@@ -191,7 +191,7 @@ Hosts extend the UI cleanly without modifying `ui/src/`:
     `read_tables`, `write_tables`, `emit_allow`, `allow_in_subagent`).
     `PluginSpec::check_table_access` fails closed with HTTP `403` for
     unpermitted tables.
--   **Tool & UI Reversibility (`specs/tool-access.md`, `ui/core/doors.ts`)**:
+-   **Tool & UI Reversibility (`specs/tool-access.md`, `clients/web/core/doors.ts`)**:
     Actions classify into `TwoWay` (reversible/optimistic) vs. `OneWay`
     (confirmation-gated via `GetInput::into_door_confirm` on harness or
     `confirmOneWay` / `<imp-confirm-gate>` on UI). Tainted turns are clamped to

@@ -1,5 +1,5 @@
 //! Composable [`CommitValidator`] guarding operator-only task unpark latch fields on raw commits
-//! (zero extra `store.commit.before` hooks, zero `ui/` dependency).
+//! (zero extra `store.commit.before` hooks, zero `clients/web/` dependency).
 
 use std::collections::{BTreeMap, HashSet};
 

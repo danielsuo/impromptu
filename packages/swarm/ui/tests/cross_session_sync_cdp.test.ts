@@ -3,7 +3,7 @@
  *
  * Launches two completely isolated Chrome BrowserContexts (zero shared SharedWorker,
  * BroadcastChannel, IndexedDB, cookies, or localStorage) against one shared HTTP + SSE Store
- * server speaking the real `ui/core/transports/store.ts` + `sse_worker.ts` wire protocol,
+ * server speaking the real `clients/web/core/transports/store.ts` + `sse_worker.ts` wire protocol,
  * mounting the real compiled `workbench.shell` (`connectEvents: true, loadPlugins: true`) and
  * `packages/swarm/ui/dist/*` (`swarm.feed`, `swarm.thread`, `swarm.agents`, `swarm.omnibox.store`).
  *
@@ -38,7 +38,7 @@ const SWARM_UI_DIR = resolve(TEST_DIR, '..');
 const SWARM_DIST_DIR = join(SWARM_UI_DIR, 'dist');
 const SWARM_DIR = resolve(SWARM_UI_DIR, '..');
 const REPO_DIR = resolve(SWARM_UI_DIR, '../../..');
-const UI_DIR = join(REPO_DIR, 'ui');
+const UI_DIR = join(REPO_DIR, 'clients', 'web');
 const WB_UI_DIR = join(REPO_DIR, 'packages', 'workbench', 'ui');
 const WB_DIST_DIR = join(WB_UI_DIR, 'dist');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';

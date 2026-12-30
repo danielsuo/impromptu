@@ -584,9 +584,9 @@ fn flywheel_model_proof_receipt_soundness() {
 // ============================================================================
 
 const OVERLAY_SLOTS: [&str; 3] = [
-    "ui/components/button.css",
-    "ui/components/badge.css",
-    "ui/components/card.css",
+    "clients/web/components/button.css",
+    "clients/web/components/badge.css",
+    "clients/web/components/card.css",
 ];
 
 fn manifest_entry(bytes: &[u8], mime: &str) -> OverlayManifestEntry {
@@ -612,14 +612,15 @@ fn write_overlay_tree(root: &Path, versions: [u8; 3]) {
     let mut assets = BTreeMap::new();
     let boot_css = b"body{margin:0}\n";
     let boot_js = b"export const boot=1;\n";
-    write_bytes(&root.join("ui/dist/boot.css"), boot_css);
-    write_bytes(&root.join("ui/dist/boot.js"), boot_js);
+    write_bytes(&root.join("clients/web/dist/boot.css"), boot_css);
+    write_bytes(&root.join("clients/web/dist/boot.js"), boot_js);
     assets.insert("ui/boot.css".into(), manifest_entry(boot_css, "text/css; charset=utf-8"));
     assets.insert("ui/boot.js".into(), manifest_entry(boot_js, "text/javascript; charset=utf-8"));
     for (i, rel) in OVERLAY_SLOTS.iter().enumerate() {
         let body = slot_css(i, versions[i]);
         write_bytes(&root.join(rel), body.as_bytes());
-        assets.insert((*rel).to_string(), manifest_entry(body.as_bytes(), "text/css; charset=utf-8"));
+        let logical = format!("ui/{}", rel.strip_prefix("clients/web/").unwrap());
+        assets.insert(logical, manifest_entry(body.as_bytes(), "text/css; charset=utf-8"));
     }
     let hash = compute_asset_manifest_hash(&assets);
     let manifest = OverlayAssetManifest {
@@ -981,7 +982,7 @@ impl RevKind {
     fn file(self) -> RepoChangedFile {
         match self {
             Self::Docs => RepoChangedFile::new("docs/guide.md", false),
-            Self::Ui => RepoChangedFile::new("ui/components/button.css", false),
+            Self::Ui => RepoChangedFile::new("clients/web/components/button.css", false),
             Self::Binary => RepoChangedFile::new("packages/flywheel/src/lib.rs", false),
         }
     }

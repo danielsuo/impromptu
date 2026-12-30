@@ -60,6 +60,7 @@ pub const DEFAULT_AUDIT_MAX_CANDIDATES: usize = 25;
 
 const RESERVED_TOP_LEVEL_DIRS: &[&str] = &[
     "agents",
+    "clients",
     "core",
     "dist",
     "docs",
@@ -912,7 +913,7 @@ fn push_layer_skill_roots(roots: &mut Vec<PathBuf>, base: &Path, downstream: boo
 fn discover_repo_skill_roots(repo_root: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     push_layer_skill_roots(&mut roots, repo_root, false);
-    let ui_s = repo_root.join("ui/skills");
+    let ui_s = repo_root.join("clients/web/skills");
     if ui_s.is_dir() {
         roots.push(ui_s);
     }
@@ -1974,7 +1975,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("skills/alpha")).unwrap();
-        fs::create_dir_all(root.join("ui/skills/beta")).unwrap();
+        fs::create_dir_all(root.join("clients/web/skills/beta")).unwrap();
         fs::create_dir_all(root.join("packages/store/skills/store")).unwrap();
         // `packages/skills` is the Rust package crate, never a downstream layer skill root.
         fs::create_dir_all(root.join("packages/skills/src")).unwrap();
@@ -1990,7 +1991,7 @@ mod tests {
             vec![
                 "skills",
                 "packages/store/skills",
-                "ui/skills",
+                "clients/web/skills",
                 "vendor/skills",
                 "vendor/plugins/ext/skills",
             ]

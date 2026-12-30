@@ -2,8 +2,8 @@
 # Fast single-command UI inner-loop verifier (<45s, zero Rust compilation).
 #
 # Runs:
-#   1. ui/scripts/build_frontend.sh (parallel tsc + CEM 2.1.0 + dist/ & asset_manifest.json)
-#   2. Pure Node TypeScript unit tests (ui/tests/*.test.ts excluding *_cdp.test.ts)
+#   1. clients/web/scripts/build_frontend.sh (parallel tsc + CEM 2.1.0 + dist/ & asset_manifest.json)
+#   2. Pure Node TypeScript unit tests (clients/web/tests/*.test.ts excluding *_cdp.test.ts)
 #   3. tools/verify/doctor.sh --ui-only --skip-build-fe --strict (bundle budgets, token/DAG/CEM/skill hygiene)
 #   4. Optional (--cdp): headless Chrome CDP smoke (zero Rust compile; exports warm IMP_BIN if present)
 set -euo pipefail
@@ -24,12 +24,12 @@ Fast UI inner-loop verifier (<45s, zero Rust recompile when only .ts/.css change
 
 Options:
   --root <DIR>        Workspace root (default: parent of tools/verify/)
-  --skip-build        Skip Step 1 (ui/scripts/build_frontend.sh) and run --check instead
+  --skip-build        Skip Step 1 (clients/web/scripts/build_frontend.sh) and run --check instead
   --test <PATH>       Run specific pure Node TS unit test file(s) (repeatable;
-                      default: all pure Node ui/tests/*.test.ts suites)
+                      default: all pure Node clients/web/tests/*.test.ts suites)
   --cdp               Also run a headless Chrome CDP smoke suite (IMP_REQUIRE_CDP=1)
   --cdp-test <PATH>   Specific *_cdp.test.ts path relative to --root (implies --cdp;
-                      default: ui/tests/m1a_core_cdp.test.ts)
+                      default: clients/web/tests/m1a_core_cdp.test.ts)
   --imp-bin <PATH>    Warm imp binary path exported as IMP_BIN for --cdp runs
                       (fallback: $IMP_BIN, ~/.cargo/bin/imp, target/{debug,release}/imp, PATH)
   -h, --help          Show this help message
@@ -144,11 +144,11 @@ echo "=== [verify_ui_fast] Impromptu fast UI inner loop (zero Rust compile) ==="
 # Step 1: Parallel TypeScript compile + CEM 2.1.0 + dist/ & asset_manifest.json pack
 T1="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
 if [[ "${SKIP_BUILD}" == "1" ]]; then
-  echo "[1/3] Checking ui/dist/ freshness (build_frontend.sh --check)..."
-  "${ROOT}/ui/scripts/build_frontend.sh" --check --root "${ROOT}"
+  echo "[1/3] Checking clients/web/dist/ freshness (build_frontend.sh --check)..."
+  "${ROOT}/clients/web/scripts/build_frontend.sh" --check --root "${ROOT}"
 else
-  echo "[1/3] Building frontend (ui/scripts/build_frontend.sh)..."
-  "${ROOT}/ui/scripts/build_frontend.sh" --root "${ROOT}"
+  echo "[1/3] Building frontend (clients/web/scripts/build_frontend.sh)..."
+  "${ROOT}/clients/web/scripts/build_frontend.sh" --root "${ROOT}"
 fi
 echo "  ✓ Step 1 done in $(elapsed_since "${T1}")s"
 
@@ -174,10 +174,10 @@ else
         ;;
     esac
     UNIT_TESTS+=("$f")
-  done < <(find "${ROOT}/ui/tests" -maxdepth 1 -type f -name '*.test.ts' -print0 | LC_ALL=C sort -z)
+  done < <(find "${ROOT}/clients/web/tests" -maxdepth 1 -type f -name '*.test.ts' -print0 | LC_ALL=C sort -z)
 fi
 if [[ ${#UNIT_TESTS[@]} -eq 0 ]]; then
-  echo "  ✗ No pure TypeScript unit tests found under ${ROOT}/ui/tests" >&2
+  echo "  ✗ No pure TypeScript unit tests found under ${ROOT}/clients/web/tests" >&2
   exit 1
 fi
 echo "[2/3] Running ${#UNIT_TESTS[@]} pure Node TypeScript unit test suite(s)..."

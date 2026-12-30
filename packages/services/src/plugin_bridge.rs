@@ -190,7 +190,7 @@ fn oop_col_decl(name: &str, ty: &str, nullable: bool) -> TableColDecl {
 }
 
 /// Canonical `TableDecl` for the `"oop_widgets"` descriptor table published by OOP plugins and
-/// consumed by `ui/`.
+/// consumed by `clients/web/`.
 pub fn oop_widgets_table_decl() -> TableDecl {
     TableDecl {
         name: "oop_widgets".into(),
@@ -216,7 +216,7 @@ pub fn oop_widgets_table_decl() -> TableDecl {
 }
 
 /// Canonical `TableDecl` for the `"oop_layouts"` descriptor table published by OOP plugins and
-/// consumed by `ui/`.
+/// consumed by `clients/web/`.
 pub fn oop_layouts_table_decl() -> TableDecl {
     TableDecl {
         name: "oop_layouts".into(),

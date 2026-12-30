@@ -41,7 +41,7 @@ domain logic added to `packages/store/`:
 |---|---|---|
 | **Store** (`packages/store/`, `packages/store_http/`) | Domain-free `Node`, typed `Edge`, tags, `Node.version` CAS (`Precondition::NodeVersion`), atomic multi-op commits (`POST /api/v1/commit`), `client_op_id` dedupe, `GraphSchemaRegistry` / `CommitValidator` enforcement, `scope_id` + `ScopeToken` + `epoch` + owner-protected `policy:*`, and SSE (`GET /api/v1/events`). | Domain lifecycle states, view-specific filters, overlay re-massaging, or cross-protocol transition rules. |
 | **Package Protocols** (`[slots.protocol]` + `[slots.state]` in `packages/*`) | Canonical entity schemas, declared action verbs, typed lifecycle edges, canonical `snoozed_until_ms` / `dismissed_at_ms` fields, and atomic bidirectional edge-propagating transitions (plus bounded idempotent `AfterCommitHandler`s where single-commit authority does not apply). | View-specific UI chrome, layout, LLM-massaged prose, or per-view snooze/dismiss silos. |
-| **View Construction & Runtime** (`packages/views/`, `ui/manifest/`, `ui/src/`, `ui/core/`, `packages/*/ui/`) | Presentation layout, `view_overlay` nodes and `imp.view@1` `presents` bindings (`ref` + `source_rev`), reactive SSE joins onto live canonical nodes, `source_rev` staleness markers, and strict binding of every mutating control to `{ target_ref, verb, params, expected_rev }`. | Competing `status`, `decision`, `triage_state`, or `waiting` fields; view-private snooze/dismiss maps; direct ad-hoc tag stripping that bypasses protocol verbs. |
+| **View Construction & Runtime** (`packages/views/`, `clients/web/manifest/`, `clients/web/src/`, `clients/web/core/`, `packages/*/ui/`) | Presentation layout, `view_overlay` nodes and `imp.view@1` `presents` bindings (`ref` + `source_rev`), reactive SSE joins onto live canonical nodes, `source_rev` staleness markers, and strict binding of every mutating control to `{ target_ref, verb, params, expected_rev }`. | Competing `status`, `decision`, `triage_state`, or `waiting` fields; view-private snooze/dismiss maps; direct ad-hoc tag stripping that bypasses protocol verbs. |
 
 <!-- mdformat on -->
 
@@ -157,9 +157,9 @@ Field bounds (enforced via `NodeSchema` and `ViewsPolicy`):
 ### 2.2 Forbidden Competing-State Fields & Tags
 
 Both `ViewsPolicy` (on Store commit, including `PatchNode` after merge-patch)
-and all `imp.view@1` validators (`ui/manifest/src/views_validate/spec.rs`,
-`packages/views/src/validate/spec.rs`, `ui/src/surface_verify.rs`, and
-`ui/skills/construct-view/scripts/validate_view.py`) reject any `view_overlay`
+and all `imp.view@1` validators (`clients/web/manifest/src/views_validate/spec.rs`,
+`packages/views/src/validate/spec.rs`, `clients/web/src/surface_verify.rs`, and
+`clients/web/skills/construct-view/scripts/validate_view.py`) reject any `view_overlay`
 or inline `presents` entry carrying competing lifecycle state at any nesting
 depth (in addition to `deny_unknown_fields`):
 
@@ -209,7 +209,7 @@ its overlays:
     `MAX_VIEW_SPEC_BYTES` budget and subject to Section 2.2). When both supply
     an entry for the same `ref`, the higher `source_rev` wins (breaking ties in
     favor of the Store-backed `overlay_source`).
--   **Canonical-driven left join:** The runtime (`ui/core/mount.ts` and
+-   **Canonical-driven left join:** The runtime (`clients/web/core/mount.ts` and
     `packages/views/ui/views_host.ts`) evaluates `source` queries, `where`
     filters, `exclude_tags`, sorting by status, and badge counts strictly over
     **live canonical rows** subscribed via `UiState` / `GET /api/v1/events`. It
@@ -258,9 +258,9 @@ overlay, the runtime compares `canonical.version` against `overlay.source_rev`:
 Every mutating control in an `imp.view@1` view, `ui_construct` `controls`
 entry, or custom `presents` view binds to a canonical entity and a declared
 protocol verb rather than a view-local handler. `ViewActionSpec`
-(`ui/src/surface_verify.rs`, mirrored in
-`ui/manifest/src/views_validate/spec.rs`, `packages/views/src/validate/spec.rs`,
-and `ui/skills/construct-view/scripts/validate_view.py`) keeps `label`, `door`,
+(`clients/web/src/surface_verify.rs`, mirrored in
+`clients/web/manifest/src/views_validate/spec.rs`, `packages/views/src/validate/spec.rs`,
+and `clients/web/skills/construct-view/scripts/validate_view.py`) keeps `label`, `door`,
 `capability`, `undo`, and `confirm`, and accepts a `binding` object (mutually
 exclusive with legacy freeform `target`/`args` on `presents`-backed actions):
 
@@ -279,10 +279,10 @@ exclusive with legacy freeform `target`/`args` on `presents`-backed actions):
 ```
 
 Execution rules (via one shared `dispatchProtocolVerb` helper in
-`ui/core/commands.ts` built on `dispatchCommand` and `ui/core/dispatch.ts`,
-with `ui/components/decision_card.ts` registering/supplying
-`buildCanonicalDecisionRespondCommit` so `ui/core/` never imports
-`ui/components/`):
+`clients/web/core/commands.ts` built on `dispatchCommand` and `clients/web/core/dispatch.ts`,
+with `clients/web/components/decision_card.ts` registering/supplying
+`buildCanonicalDecisionRespondCommit` so `clients/web/core/` never imports
+`clients/web/components/`):
 
 1.  **Canonical target only:** `target_ref` must resolve to the canonical node
     ID (never `view_overlay:*` or `state:*:swarm.brief.*`). If a caller passes
@@ -425,7 +425,7 @@ remain permitted for legacy cleanup.
         MAX_BRIEF_SNOOZE_HORIZON_MS`, 365 days) — already present on
         `decision:v1` (`packages/services/src/decision.rs`), `task` decisions
         (`packages/tasks/src/types.rs`), `cos.{loop_run,draft,commitment}`
-        schemas, `ui/components/decision_card.ts`, and
+        schemas, `clients/web/components/decision_card.ts`, and
         `packages/flywheel/ui/flywheel_offline.ts`. `V1` exposes it uniformly
         on `task` (alongside existing `deferred_until_ms`), `flywheel_binding`
         (synced with `TriageState::Deferred`), and `message` wait notices.
@@ -563,7 +563,7 @@ registration lines in `V1`.
 | Area | Exact files | Changes |
 |---|---|---|
 | `views` | `packages/views/plugin.toml`, `packages/views/src/model.rs`, `packages/views/src/model/overlays.rs`, `packages/views/src/schema.rs`, `packages/views/src/lifecycle/overlays.rs`, `packages/views/src/validate/spec.rs`, `packages/views/tests/views_m3_test.rs`, `packages/views/tests/policy_test.rs`, `packages/views/ui/views_host.ts`, `packages/views/ui/views_model.ts`, `packages/views/ui/views_types.ts`, `packages/views/ui/tests/views.test.ts`, `packages/views/ui/tests/views_cdp.test.ts` | Add `ViewOverlayBody` (`view_overlay`), `EDGE_KIND_PRESENTS` (and `"presents"` in `plugin.toml` `owns_edges`), `ViewsPolicy` forbidden-key/tag & `source_rev` CAS checks, overlay CRUD, `ViewSpec` `presents` + `binding` validation, and reactive SSE left-join + stale indicator + `dispatchProtocolVerb` wiring in `views_host.ts`. |
-| `ui` runtime & validators | `ui/manifest/src/views_model.rs`, `ui/manifest/src/views_validate/spec.rs`, `ui/manifest/tests/manifest_validator_test.rs`, `ui/src/surface_verify.rs`, `ui/src/view_compiler.rs`, `ui/src/ui_construct.rs`, `ui/skills/construct-view/scripts/validate_view.py`, `ui/core/commands.ts`, `ui/core/mount.ts`, `ui/components/decision_card.ts`, `ui/tests/commands.test.ts`, `ui/tests/decision_card.test.ts`, `ui/tests/view_spec_and_frame_test.rs` | Keep 1:1 `ViewSpec` `presents` and `ViewActionSpec.binding` (`{ target_ref, verb, params, expected_rev }`) parity across all four validators (including `validate_view.py`); compile `$overlay` + stale marker in `view_compiler.rs` and `mount.ts`; add `dispatchProtocolVerb` in `ui/core/commands.ts`; extend `buildCanonicalDecisionRespondCommit` to co-commit owner `policy_grant` (step 1), include linked-message wait cleanup when safe, and refuse direct bypass on `cos.draft`-linked `inbox` nodes; regenerate `dist/*.js` via `./ui/scripts/build_frontend.sh`. |
+| `ui` runtime & validators | `clients/web/manifest/src/views_model.rs`, `clients/web/manifest/src/views_validate/spec.rs`, `clients/web/manifest/tests/manifest_validator_test.rs`, `clients/web/src/surface_verify.rs`, `clients/web/src/view_compiler.rs`, `clients/web/src/ui_construct.rs`, `clients/web/skills/construct-view/scripts/validate_view.py`, `clients/web/core/commands.ts`, `clients/web/core/mount.ts`, `clients/web/components/decision_card.ts`, `clients/web/tests/commands.test.ts`, `clients/web/tests/decision_card.test.ts`, `clients/web/tests/view_spec_and_frame_test.rs` | Keep 1:1 `ViewSpec` `presents` and `ViewActionSpec.binding` (`{ target_ref, verb, params, expected_rev }`) parity across all four validators (including `validate_view.py`); compile `$overlay` + stale marker in `view_compiler.rs` and `mount.ts`; add `dispatchProtocolVerb` in `clients/web/core/commands.ts`; extend `buildCanonicalDecisionRespondCommit` to co-commit owner `policy_grant` (step 1), include linked-message wait cleanup when safe, and refuse direct bypass on `cos.draft`-linked `inbox` nodes; regenerate `dist/*.js` via `./clients/web/scripts/build_frontend.sh`. |
 | `swarm/ui` | `packages/swarm/ui/channel_crud.ts`, `packages/swarm/ui/swarm_aux.ts`, `packages/swarm/ui/brief.ts`, `packages/swarm/ui/brief_detail.ts`, `packages/swarm/ui/waiting.ts`, `packages/swarm/ui/tests/brief.test.ts`, `packages/swarm/ui/tests/brief_cdp.test.ts`, `packages/swarm/ui/tests/swarm_direct.test.ts`, `packages/swarm/ui/tests/waiting.test.ts` | Replace `state:${principal}:swarm.brief.default` writes with canonical `decision.snooze` / `decision.cancel` / `task.snooze` / `flywheel.triage` / `cos.control` verbs; fix `POST /api/nodes/:id/waiting` (`attention:*`, `DeleteEdge(awaits)`, `wait.resolved`, linked-decision guard); route Chat `Clear wait` on decision-linked messages to the decision controls; fix `/api/brief` `exclude_tags` + `execution_phase`/`triage_state` check + `inbox_for` and `flywheel_binding` dedup **before** hiding snoozed/dismissed items; sync `PATCH /api/tasks/:id` with `task.transition`. |
 | `tasks/ui` | `packages/tasks/ui/index.ts`, `packages/tasks/ui/tasks_model.ts`, `packages/tasks/ui/tests/tasks_direct_store.test.ts`, `packages/tasks/ui/tests/tasks_board.test.ts`, `packages/tasks/ui/tests/tasks_views_cdp.test.ts` | Align `computeTaskSummaryCounts` with `parseNeedsYouCounts` and `parseStageCounts` (Section 3.5); exclude parked, deferred, snoozed, dismissed, and container items from open attention; dedup `inbox_for`-covered rows; collapse tasks queued behind a halted lane into `blocks_count`; route decision/snooze/transition buttons through `dispatchProtocolVerb`. |
 | `flywheel/ui` | `packages/flywheel/ui/views/flywheel.view.json`, `packages/flywheel/ui/flywheel_offline.ts`, `packages/flywheel/ui/index.ts`, `packages/flywheel/ui/tests/flywheel.test.ts`, `packages/flywheel/ui/tests/flywheel_cdp.test.ts` | Add `exclude_tags: ["phase:landed", "phase:cancelled"]` to `attention` source; honor canonical `snoozed_until_ms`; route triage/snooze/lane controls through `flywheel.triage` / `flywheel.control` via `dispatchProtocolVerb`. |
@@ -603,9 +603,9 @@ registration lines in `V1`.
 
 | Area | Exact files | Changes |
 |---|---|---|
-| Cross-view E2E tests | `ui/tests/canonical_view_state.test.ts` (new), `ui/tests/canonical_view_state_cdp.test.ts` (new), `imp/tests/canonical_view_state_e2e_test.rs` (new, `imp/` protected root) | Full matrix over one live Store + SSE proving that acting in **any** of Chat, Brief, Tasks, Flywheel, CoS Cockpit, or a custom LLM-created `imp.view@1` `presents` view updates **every** other view consistently (resolve, cancel, snooze/unsnooze + expiry, `flywheel.triage` ↔ `inbox_decision_fw_*` all 3 scopes, `task.review` clearing thread `waiting:role:reviewer`, owner `policy_grant` two-step commit, `cos.control` draft approve/reject & `cancel_run`, `source_rev` staleness, and `ScopeToken` revocation hiding overlays). |
-| `construct-view` skill | `ui/skills/construct-view/SKILL.md`, `ui/skills/construct-view/references/data-modeling.md`, `ui/skills/construct-view/references/grammar-and-lifecycle.md`, `ui/skills/construct-view/scripts/scaffold_view.py` | Instruct LLMs to emit `view_overlay` / `presents` (`ref` + `source_rev`) and `binding: { target_ref, verb, params, expected_rev }` instead of copying `status`/`decision`/`triage_state`/`waiting` into `view_record` or custom handlers; add a `presents` scaffold option in `scaffold_view.py` (staying within the `SKILL.md` byte budget checked by `tools/verify/doctor.sh`). |
-| `design-ui` skill & spec sync | `ui/skills/design-ui/SKILL.md`, `ui/skills/design-ui/references/copy-and-verbs.md`, `ui/skills/design-ui/references/anti-patterns.md`, `ui/skills/design-ui/references/purposes/triage-and-decisions.md`, `specs/brief.md` | Document the canonical verb table, stale-overlay affordance, `dismiss` -> real protocol verb mapping (no hidden-while-open decisions), and anti-pattern against copied lifecycle fields in LLM-massaged views; update `specs/brief.md` to drop retired `POST /api/brief/actions` overlay-mutation prose and link to this spec. |
+| Cross-view E2E tests | `clients/web/tests/canonical_view_state.test.ts` (new), `clients/web/tests/canonical_view_state_cdp.test.ts` (new), `imp/tests/canonical_view_state_e2e_test.rs` (new, `imp/` protected root) | Full matrix over one live Store + SSE proving that acting in **any** of Chat, Brief, Tasks, Flywheel, CoS Cockpit, or a custom LLM-created `imp.view@1` `presents` view updates **every** other view consistently (resolve, cancel, snooze/unsnooze + expiry, `flywheel.triage` ↔ `inbox_decision_fw_*` all 3 scopes, `task.review` clearing thread `waiting:role:reviewer`, owner `policy_grant` two-step commit, `cos.control` draft approve/reject & `cancel_run`, `source_rev` staleness, and `ScopeToken` revocation hiding overlays). |
+| `construct-view` skill | `clients/web/skills/construct-view/SKILL.md`, `clients/web/skills/construct-view/references/data-modeling.md`, `clients/web/skills/construct-view/references/grammar-and-lifecycle.md`, `clients/web/skills/construct-view/scripts/scaffold_view.py` | Instruct LLMs to emit `view_overlay` / `presents` (`ref` + `source_rev`) and `binding: { target_ref, verb, params, expected_rev }` instead of copying `status`/`decision`/`triage_state`/`waiting` into `view_record` or custom handlers; add a `presents` scaffold option in `scaffold_view.py` (staying within the `SKILL.md` byte budget checked by `tools/verify/doctor.sh`). |
+| `design-ui` skill & spec sync | `clients/web/skills/design-ui/SKILL.md`, `clients/web/skills/design-ui/references/copy-and-verbs.md`, `clients/web/skills/design-ui/references/anti-patterns.md`, `clients/web/skills/design-ui/references/purposes/triage-and-decisions.md`, `specs/brief.md` | Document the canonical verb table, stale-overlay affordance, `dismiss` -> real protocol verb mapping (no hidden-while-open decisions), and anti-pattern against copied lifecycle fields in LLM-massaged views; update `specs/brief.md` to drop retired `POST /api/brief/actions` overlay-mutation prose and link to this spec. |
 
 <!-- mdformat on -->
 
@@ -619,7 +619,7 @@ registration lines in `V1`.
     across Chat, Brief, Tasks, Flywheel, CoS Cockpit, and a custom `presents`
     view (including after full page reload).
 2.  `scaffold_view.py` output passes `validate_view.py` and
-    `ui/manifest`'s `validate_view_spec`; `tools/verify/doctor.sh --strict`
+    `clients/web/manifest`'s `validate_view_spec`; `tools/verify/doctor.sh --strict`
     (including `SKILL.md` byte-budget and `specs-index-sync` gates) and
     `tools/verify/pre_push_audit.sh` exit `0`.
 

@@ -40,7 +40,7 @@ change when contracts shift.
     duplicate wait fields. Keep every human-waiting message (`waiting_on`
     targeting a human) concise and single-screen (`<= 150` words target,
     `<= 1,500` chars cap, compact bullets over wide tables, never raw
-    `<details>`/`<summary>` HTML, which `ui/components/markdown.ts` does not
+    `<details>`/`<summary>` HTML, which `clients/web/components/markdown.ts` does not
     support):
     -   *Single decision*: `**Context:**` (1–2 lines), `**Options:**` (2–3
         one-line bullets with recommended default + trade-off), `**Ask:**` (1
@@ -73,7 +73,7 @@ change when contracts shift.
     Generalization Check** before editing: (1) *Sibling scan* — grep all
     `packages/*/ui/` for views sharing the pattern; (2) *Abstraction call* —
     reuse/extend the `specs/visual-style.md` §7 owner, extract into
-    `ui/components/` or `ui/core/` on the rule of two (`>= 2` views; never
+    `clients/web/components/` or `clients/web/core/` on the rule of two (`>= 2` views; never
     speculative 1-caller wrappers or `packages/<a>/ui` -> `packages/<b>/ui`
     imports), or stay local with a 1-line domain-unique rationale. Reuse
     workspace/dependency helpers; delete superseded code/tests in the same
@@ -99,15 +99,15 @@ change when contracts shift.
         `UiOverlayStack`, auto-reconciles on `@HEAD`, and reverts only the
         failing patch on review/upload/submit failure (conflicts fall back to
         Option A).
-    -   *Frontend-only (`TS/CSS/HTML/SVG`)*: `./ui/scripts/build_frontend.sh`,
+    -   *Frontend-only (`TS/CSS/HTML/SVG`)*: `./clients/web/scripts/build_frontend.sh`,
         stage lease-guarded `dev` (`--bind 127.0.0.1 --port 0` on exit `75`;
         released via `[swarm.task_dispatch].stage_cleanup_cmd`), then in
         parallel upload draft, capture `dev` route/viewport PNGs (video only for
         animation/transition/gesture/streaming), and run affected fast
         `*.test.ts` (plus targeted regression test for stateful/logic UI) +
-        `ui/tests/invariants.test.ts` +
+        `clients/web/tests/invariants.test.ts` +
         `tools/verify/doctor.sh --ui-only --skip-build-fe --strict` +
-        path-triggered `ui/tests/invariants_cdp.test.ts` +
+        path-triggered `clients/web/tests/invariants_cdp.test.ts` +
         `./tools/verify/pre_push_audit.sh --changed-only`.
     -   *Shared UI, Rust, build/config, or cross-crate*: Use pooled
         `CARGO_TARGET_DIR` + `sccache` (`tools/verify/_cargo_env.sh`; not
@@ -124,7 +124,7 @@ change when contracts shift.
     `[swarm.review_fast_track]` (`packages/swarm/src/fast_track.rs`) verifies a
     pre-committed receipt for eligible trivial leaf UI/copy/doc diffs (never
     `dist/`, Rust/build/config/scripts/protected roots, or write-protected
-    `ui/tests/invariants*.test.ts`, which require
+    `clients/web/tests/invariants*.test.ts`, which require
     `IMPROMPTU_UI_INVARIANT_CHANGE=1` and `IMPROMPTU_UI_INVARIANT_REASON`). All
     other slices use single-pass `1/1` review (`2/2` only for high-risk
     ABI/infra): audit diff, stage captures, and receipts without duplicate
@@ -132,7 +132,7 @@ change when contracts shift.
     ([`skills/review/SKILL.md`](../../../../skills/review/SKILL.md));
     approve over `P2`/`P3` with fold notes. Shift any defect class caught `2x`
     left into deterministic checks (`tools/verify/doctor.sh`, `ContractGraph`,
-    `store.commit.before`, or `ui/tests/invariants.test.ts`); graduate any
+    `store.commit.before`, or `clients/web/tests/invariants.test.ts`); graduate any
     `2x`-repeated UI feedback into a shared primitive + verifier check.
 6.  **`MergeTrain`, `PromoteTrain`, `LandingGate` & Self-Cleanup**
     ([`references/operations.md`](references/operations.md) §1–§2): On
@@ -232,7 +232,7 @@ sweeps):
     and sync TS DOM modules use `*_render.ts` (zero network/storage I/O,
     `innerHTML` wipes, timers, or sync layout reads), enforced by `doctor.sh`.
 -   **Instant (`0 ms`) UI & Interaction Completeness**
-    ([`interactions-and-motion.md`](../../../../ui/skills/design-ui/references/interactions-and-motion.md)
+    ([`interactions-and-motion.md`](../../../../clients/web/skills/design-ui/references/interactions-and-motion.md)
     §2/§3,
     [`specs/visual-style.md`](../../../../specs/visual-style.md) §5.5,
     [`references/ui.md`](references/ui.md) §1): Apply `two-way` edits at `0 ms`
@@ -248,7 +248,7 @@ sweeps):
     `>= 44px`), keyboard + IME/modifier, drag+keyboard parity; (c) row/count
     update, draft safety, SSE `preserveDom`, 5 states, delete cleanup; (d) URL
     reload/Back, `Escape` unwind, RTL, themes, density
-    (`ui/tests/interaction_roundtrip.ts`).
+    (`clients/web/tests/interaction_roundtrip.ts`).
 
 ## 4. Progressive-Disclosure Reference Router
 

@@ -793,7 +793,7 @@ fn parse_discussion_thread_id(body: &Value) -> Result<Option<String>, String> {
 }
 
 /// Derives the deterministic root `message` node ID for a decision's linked discussion thread.
-/// Mirrors `deriveDecisionDiscussionThreadId` in `ui/components/decision_commit.ts` bit-for-bit.
+/// Mirrors `deriveDecisionDiscussionThreadId` in `clients/web/components/decision_commit.ts` bit-for-bit.
 pub fn derive_decision_discussion_thread_id(decision_id: &str) -> String {
     let mut h1: u32 = 0x811c_9dc5;
     let mut h2: u32 = 0x9e37_79b9;
@@ -805,7 +805,7 @@ pub fn derive_decision_discussion_thread_id(decision_id: &str) -> String {
 }
 
 /// Formats the seeded Markdown body for a decision's linked discussion thread root message.
-/// Mirrors `formatDecisionDiscussionSeed` in `ui/components/decision_commit.ts`.
+/// Mirrors `formatDecisionDiscussionSeed` in `clients/web/components/decision_commit.ts`.
 pub fn format_decision_discussion_seed(packet: &DecisionPacket) -> String {
     let mut parts = vec![format!("**Decision:** {}", packet.headline.trim())];
     let ctx = packet.context.trim();

@@ -21,17 +21,17 @@ import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {gzipSync} from 'node:zlib';
 
-import {findChromeBin, resolveTmpParent} from '../../../../ui/tests/craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(TEST_DIR, '../../../..');
 const ENV_ASSETS_ROOT = process.env['IMP_UI_ASSETS_ROOT']
   ? resolve(process.env['IMP_UI_ASSETS_ROOT'])
   : '';
-const ASSETS_ROOT = ENV_ASSETS_ROOT && existsSync(join(ENV_ASSETS_ROOT, 'ui', 'dist', 'asset_manifest.json'))
+const ASSETS_ROOT = ENV_ASSETS_ROOT && existsSync(join(ENV_ASSETS_ROOT, 'clients', 'web', 'dist', 'asset_manifest.json'))
   ? ENV_ASSETS_ROOT
   : REPO_DIR;
-const UI_DIR = join(ASSETS_ROOT, 'ui');
+const UI_DIR = join(ASSETS_ROOT, 'clients', 'web');
 const SWARM_DIST = join(ASSETS_ROOT, 'packages', 'swarm', 'ui', 'dist');
 const WB_UI = join(ASSETS_ROOT, 'packages', 'workbench', 'ui');
 const WB_DIST = join(WB_UI, 'dist');

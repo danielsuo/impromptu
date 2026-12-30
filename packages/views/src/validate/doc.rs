@@ -1,6 +1,6 @@
 //! Fail-closed `imp.doc@1` (`UiDocument`) validator aligned 1:1 with
-//! `ui/src/view_compiler.rs`, `ui/core/mount.ts`, and
-//! `ui/skills/views/scripts/validate_view.py`.
+//! `clients/web/src/view_compiler.rs`, `clients/web/core/mount.ts`, and
+//! `clients/web/skills/views/scripts/validate_view.py`.
 
 use super::*;
 
@@ -431,7 +431,7 @@ fn has_read_cap(caps: &[String], scope: &str) -> bool {
 }
 
 /// Checks that `manifest` grants read access to every query scope, matching
-/// `ui/core/doors.ts::canRead` (when `derive_missing_reads` is true, omitted
+/// `clients/web/core/doors.ts::canRead` (when `derive_missing_reads` is true, omitted
 /// `reads` derives from `state.read[:scope]` like `resolveEffectiveManifest`).
 pub fn validate_query_read_scopes(
     manifest: &ViewCapabilityManifest,

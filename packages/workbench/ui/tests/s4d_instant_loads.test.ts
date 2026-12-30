@@ -12,7 +12,7 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(TEST_DIR, '..');
@@ -21,19 +21,19 @@ const REPO_ROOT = resolve(TEST_DIR, '../../../..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/platform/')) {
       const sub = specifier.slice('@imp/platform/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/platform', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/platform', `${sub}.ts`)).href, context);
     }
     if (
       (specifier.startsWith('./') || specifier.startsWith('../')) &&
@@ -286,10 +286,10 @@ async function evalAsync<T>(cdp: Cdp, body: string): Promise<T> {
 }
 
 function buildHarnessHtml(gateIdle: boolean): string {
-  const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+  const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
     .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css')
     .sort()
-    .map((f) => `  <link rel="stylesheet" href="/repo/ui/components/${f}">`)
+    .map((f) => `  <link rel="stylesheet" href="/repo/clients/web/components/${f}">`)
     .join('\n');
   const wbCss = readdirSync(resolve(REPO_ROOT, 'packages/workbench/ui'))
     .filter((f) => f.endsWith('.css'))
@@ -319,8 +319,8 @@ function buildHarnessHtml(gateIdle: boolean): string {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Workbench S4d Harness</title>
-  <link rel="stylesheet" href="/repo/ui/dist/theme.css">
-  <link rel="stylesheet" href="/repo/ui/dist/boot.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/theme.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/boot.css">
 ${compCss}
 ${wbCss}
   <script type="importmap">
@@ -481,7 +481,7 @@ async function startHarnessServer(): Promise<{
       return;
     }
     if (p.startsWith('/assets/ui/')) {
-      const rel = decodeURIComponent(p.slice('/assets/'.length));
+      const rel = `clients/web/${decodeURIComponent(p.slice('/assets/ui/'.length))}`;
       const slash = rel.lastIndexOf('/');
       const abs = slash > 0 ? resolve(REPO_ROOT, rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : '';
       if (!abs || !abs.startsWith(REPO_ROOT + '/') || !existsSync(abs)) {
@@ -1707,7 +1707,7 @@ describe('packages/workbench — S4d instant loads (task-345)', () => {
       });
       // Disable SharedWorker on this single-tab audit so Chrome Network domain captures every
       // `/api/events` URL & `eventSourceMessageReceived` frame directly (multi-tab SharedWorker
-      // `trace_subscribe` union + crash-reap is verified in `ui/tests/multitab_budget_cdp.test.ts`).
+      // `trace_subscribe` union + crash-reap is verified in `clients/web/tests/multitab_budget_cdp.test.ts`).
       await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
         source: 'try { delete window.SharedWorker; } catch {}',
       });

@@ -3,7 +3,7 @@ use impromptu_store::{in_memory_store, Caller, Store};
 use std::fs;
 use std::path::Path;
 
-const BROAD_SCOPES: &[&str] = &["ui/**", "packages/swarm/**", "vendor/plugins/swarm/**"];
+const BROAD_SCOPES: &[&str] = &["clients/web/**", "packages/swarm/**", "vendor/plugins/swarm/**"];
 const PLUGIN_ROOTS: &[&str] = &["packages", "vendor/plugins"];
 
 fn candidate(id: &str, scopes: &[&str], tags: &[&str], changed: &[&str]) -> StackedCandidate {
@@ -130,7 +130,7 @@ fn collect_touched_files_preserves_ui_and_docs_tiers_despite_broad_scopes() {
 
 #[test]
 fn collect_touched_files_falls_back_to_scopes_only_when_changed_files_empty() {
-    let expected_scopes = vec!["packages/swarm", "ui", "vendor/plugins/swarm"];
+    let expected_scopes = vec!["clients/web", "packages/swarm", "vendor/plugins/swarm"];
 
     for changed in [&[][..], &["", "   ", "\t"][..]] {
         let item = candidate("t-empty", BROAD_SCOPES, &["task"], changed);
@@ -205,7 +205,7 @@ async fn verify_and_peel_emits_exact_scope_and_touched_files_for_broad_scoped_ta
             "ui_only|packages/swarm/ui/feed.css,vendor/plugins/swarm/ui/panel.css",
         ),
         ("t-doc", &["README.md"], "docs_only|README.md"),
-        ("t-empty", &[], "code|packages/swarm,ui,vendor/plugins/swarm"),
+        ("t-empty", &[], "code|clients/web,packages/swarm,vendor/plugins/swarm"),
     ];
 
     for (id, changed, expected) in cases {
@@ -5218,7 +5218,7 @@ fn fast_path_shared_boundary_precision_positive_and_negative() {
     let scope_repos: Vec<String> = Vec::new();
     for path in [
         "imp/src/lib.rs",
-        "ui/core/state.ts",
+        "clients/web/core/state.ts",
         "agents/lead/AGENT.md",
         "packages/turn/src/lib.rs",
         "packages/models/src/lib.rs",
@@ -6351,7 +6351,7 @@ async fn fast_path_cross_plugin_ui_budget_guard_stacked_range_and_rebase() {
             label: "range_core_ui_still_shared_boundary",
             use_custom: false,
             cl_file: "packages/swarm/ui/dist/a.js",
-            ext_files: vec!["ui/core/x.ts".into()],
+            ext_files: vec!["clients/web/core/x.ts".into()],
             rebase_ext: None,
             expected: Some("head_range_shared_boundary"),
         },

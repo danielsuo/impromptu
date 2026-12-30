@@ -15,15 +15,15 @@ const REPO_ROOT = resolve(CU_DIR, '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -57,12 +57,12 @@ describe('packages/computer/ui watch contract & budgets', () => {
     const gz = gzipSync(entry, { level: 9 }).byteLength;
     assert.ok(gz <= 960, `watch.js gz ${gz} > 960 B`);
     assert.ok(frameTx.FRAME_CHORDS.has('Mod+Period'), 'FRAME_CHORDS must include Mod+Period');
-    const frameRs = readFileSync(resolve(REPO_ROOT, 'ui/src/frame.rs'), 'utf8');
+    const frameRs = readFileSync(resolve(REPO_ROOT, 'clients/web/src/frame.rs'), 'utf8');
     const defLine = frameRs.match(/const DEF_CHORDS='([^']+)'/)?.[1] ?? '';
     assert.ok(defLine.split(' ').includes('Mod+Period'), 'frame.rs DEF_CHORDS must include Mod+Period');
     assert.ok(defLine.split(' ').includes('Mod+Comma'), 'frame.rs DEF_CHORDS must preserve Mod+Comma');
     assert.match(frameRs, /new Set\(\['F6','Shift\+F6','Escape','Mod\+Period'\]\)/, 'frame.rs setChords must pin Mod+Period');
-    const frameComp = readFileSync(resolve(REPO_ROOT, 'ui/components/frame.ts'), 'utf8');
+    const frameComp = readFileSync(resolve(REPO_ROOT, 'clients/web/components/frame.ts'), 'utf8');
     assert.match(frameComp, /new Set\(\['F6', 'Shift\+F6', 'Escape', 'Mod\+Period',/, 'frame.ts _ch must pin Mod+Period');
 
     const css = readFileSync(resolve(CU_UI, 'watch.css'), 'utf8');

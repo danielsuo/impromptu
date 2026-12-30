@@ -14,15 +14,15 @@ const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -1464,11 +1464,11 @@ describe('Multi-User M5.3 Spaces Settings, Mentions, Share Gate & Approvals', ()
       noSpAc.abort();
 
       // 5) CSS parity checks: shared unlayered [hidden] in ui/theme/base.css + tail-section panel/CLS rules in settings.css.
-      const baseCss = readFileSync(resolve(REPO_ROOT, 'ui/theme/base.css'), 'utf8');
+      const baseCss = readFileSync(resolve(REPO_ROOT, 'clients/web/theme/base.css'), 'utf8');
       assert.match(
         baseCss,
         /\[hidden\]:not\(\[hidden=['"]until-found['"]\]\)\s*\{\s*display:\s*none;\s*\}/,
-        'ui/theme/base.css must enforce unlayered [hidden]:not([hidden="until-found"]) { display: none; }',
+        'clients/web/theme/base.css must enforce unlayered [hidden]:not([hidden="until-found"]) { display: none; }',
       );
       const css = readFileSync(resolve(WB_UI, 'settings.css'), 'utf8');
       assert.match(

@@ -13,8 +13,8 @@ import {
   dispatchKey,
   dispatchPointerTap,
   formatRoundtripReport,
-} from '../../../../ui/tests/interaction_roundtrip.ts';
-import { auditFocusVisible, auditLayoutDensity } from '../../../../ui/tests/density_audit.ts';
+} from '../../../../clients/web/tests/interaction_roundtrip.ts';
+import { auditFocusVisible, auditLayoutDensity } from '../../../../clients/web/tests/density_audit.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const TASKS_SHORTCUTS = JSON.parse(
@@ -36,19 +36,19 @@ const MIME: Record<string, string> = {
 
 function resolveAsset(urlPath: string): string | null {
   const clean = urlPath.split('?')[0] ?? '/';
-  if (clean === '/theme/boot.css') return resolve(REPO_ROOT, 'ui/dist/boot.css');
-  if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'ui/dist/theme.css');
-  if (clean.startsWith('/core/host/')) return resolve(REPO_ROOT, 'ui/core/host/dist', `${clean.slice(11).replace(/\.js$/, '')}.js`);
-  if (clean.startsWith('/core/transports/')) return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice(17).replace(/\.js$/, '')}.js`);
-  if (clean.startsWith('/core/webmcp/')) return resolve(REPO_ROOT, 'ui/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
-  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', `${clean.slice(6).replace(/\.js$/, '')}.js`);
+  if (clean === '/theme/boot.css') return resolve(REPO_ROOT, 'clients/web/dist/boot.css');
+  if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'clients/web/dist/theme.css');
+  if (clean.startsWith('/core/host/')) return resolve(REPO_ROOT, 'clients/web/core/host/dist', `${clean.slice(11).replace(/\.js$/, '')}.js`);
+  if (clean.startsWith('/core/transports/')) return resolve(REPO_ROOT, 'clients/web/core/transports/dist', `${clean.slice(17).replace(/\.js$/, '')}.js`);
+  if (clean.startsWith('/core/webmcp/')) return resolve(REPO_ROOT, 'clients/web/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
+  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'clients/web/core/dist', `${clean.slice(6).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/components/')) {
     const rest = clean.slice(12);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'ui/components', rest) : resolve(REPO_ROOT, 'ui/components/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'clients/web/components', rest) : resolve(REPO_ROOT, 'clients/web/components/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/theme/')) {
     const rest = clean.slice(7);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'ui/theme', rest) : resolve(REPO_ROOT, 'ui/theme/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'clients/web/theme', rest) : resolve(REPO_ROOT, 'clients/web/theme/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/tasks/')) {
     const rest = clean.slice(7);
@@ -349,7 +349,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       return [
         { id: 't-dec', title: 'Choose drawer default', status: 'in_progress', priority: 1, version: 2, areas: ['ui'], unblocks_count: 3, updated_at: now - 300_000, waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: now - 300_000 }], attention_reason: 'decision', attention: { reason: 'decision', ask: 'Keep drawer docked above 1120px?', unblocks_count: 3, since_ms: now - 300_000, inline_actions: ['decide', 'defer'] }, change: { pending_change: 'chg-10', state: 'draft', diff_stat: { additions: 88, deletions: 14, files: 3 }, conflict_files: [] } },
         { id: 't-rev', title: 'Sign off Explore UX', status: 'in_review', priority: 1, version: 3, areas: ['ui'], updated_at: now - 240_000, review: { reviewers: ['human:alice'], round: 2, approvals: 0, required_approvals: 1 }, change: { pending_change: 'chg-11', state: 'in review', diff_stat: { additions: 42, deletions: 7, files: 2 }, conflict_files: [] }, waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: now - 240_000 }], attention_reason: 'review', attention: { reason: 'review', ask: 'Approve compact mini-DAG layout', unblocks_count: 0, since_ms: now - 240_000, inline_actions: ['approve', 'decide', 'defer'] } },
-        { id: 't-stall', title: 'Peeled API patch', status: 'in_progress', priority: 2, version: 1, areas: ['ui'], updated_at: now - 600_000, change: { peel_count: 2, conflict_files: ['ui/src/api.rs'] }, attention_reason: 'stalled', attention: { reason: 'stalled', ask: 'peeled 2x · ui/src/api.rs', unblocks_count: 1, since_ms: now - 600_000, stall_kind: 'conflict_peeled', inline_actions: ['decide', 'defer'] } },
+        { id: 't-stall', title: 'Peeled API patch', status: 'in_progress', priority: 2, version: 1, areas: ['ui'], updated_at: now - 600_000, change: { peel_count: 2, conflict_files: ['clients/web/src/api.rs'] }, attention_reason: 'stalled', attention: { reason: 'stalled', ask: 'peeled 2x · clients/web/src/api.rs', unblocks_count: 1, since_ms: now - 600_000, stall_kind: 'conflict_peeled', inline_actions: ['decide', 'defer'] } },
         ...mockExtraTasks,
         ...base,
       ];
@@ -1802,13 +1802,13 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     mockExtraTasks = [
       {
         id: 't-ah-rebase', title: 'Auto-rebasing peeled task', status: 'in_progress', priority: 1, version: 5,
-        areas: ['ui'], change: { pending_change: 'chg-55', peel_count: 2, conflict_files: ['ui/src/api.rs'] },
+        areas: ['ui'], change: { pending_change: 'chg-55', peel_count: 2, conflict_files: ['clients/web/src/api.rs'] },
         updated_at: now - 900_000, attention_reason: null, attention: null,
         auto_handling: {
           kind: 'auto_rebasing', label: 'Auto-rebasing',
           summary: 'Rebasing automatically after 2 merge-train conflicts',
           unblocks_count: 0, since_ms: now - 900_000, stall_kind: 'conflict_peeled',
-          stall: { stage: 'merge_train', label: 'Auto-rebasing', count: 2, limit: 2, conflict_files: ['ui/src/api.rs'], actor: 'agent:worker-rb', actor_state: 'working' },
+          stall: { stage: 'merge_train', label: 'Auto-rebasing', count: 2, limit: 2, conflict_files: ['clients/web/src/api.rs'], actor: 'agent:worker-rb', actor_state: 'working' },
           inline_actions: ['retry', 'park', 'defer'],
         },
       },
@@ -2963,7 +2963,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       },
     ];
 
-    // Ancestor-clip-aware hit-box + overlap helper mirroring ui/tests/density_audit.ts:720-797,945-963.
+    // Ancestor-clip-aware hit-box + overlap helper mirroring clients/web/tests/density_audit.ts:720-797,945-963.
     const HIT_HELPERS_JS = `
       const parseTranslate = (val, w, h) => {
         if (!val || val === 'none') return [0, 0];

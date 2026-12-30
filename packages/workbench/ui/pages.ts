@@ -842,7 +842,7 @@ const dropSlash = <T extends { readonly slash?: string; readonly slashArgParam?:
 
 /**
  * Deterministic 3-pass cross-plugin collision resolution (`specs/workbench.md`),
- * mirroring `resolve_mvp_plugin_pages` in `ui/src/mvp_pages.rs`.
+ * mirroring `resolve_mvp_plugin_pages` in `clients/web/src/mvp_pages.rs`.
  */
 export function resolveWorkbenchPages(
   candidates: readonly WorkbenchPageDescriptor[],

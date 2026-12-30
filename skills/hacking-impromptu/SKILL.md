@@ -77,8 +77,8 @@ declarative zero-Rust extensions before adding Rust crates:
 | Scriptable CLI / HTTP tool | `ToolConfig` TOML (`[[tools]]`) | `[tools].paths` or `[[tools]]` in `plugin.toml` |
 | Scheduled background trigger | `[[cron]]` | `config.toml` (`packages/cron/`) |
 | Multi-step gated workflow / DAG | External script calling `imp spawn` / `impromptu::spawn` | Outside `impromptu/` wrapped in a thin `SKILL.md` (`specs/workflows.md`) |
-| Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`ui/skills/construct-view/SKILL.md`) |
-| Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`ui/skills/design-ui/SKILL.md`) |
+| Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`clients/web/skills/construct-view/SKILL.md`) |
+| Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`clients/web/skills/design-ui/SKILL.md`) |
 | Custom interactive pane (zero UI rebuild) | Tier-3 `[[ui.blocks]]` (`imp.frame@1` `<imp-frame>` / `/api/frame`, or 1P `imp.module@1`) | `[panes].paths`, `~/.config/impromptu/ui/{widgets,components}/`, or `plugin.toml` (`window.impFrame` / `@imp/*`) |
 | Stateful daemon / custom model / custom Store table | Six-slot `package.toml` (`[slots.protocol]`, `[slots.tool]`, `[slots.state]`) or OOP `plugin.toml` (`core::rpc` v1 + `[setup]`) | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`skills/create-package/SKILL.md`, `specs/packages.md`) |
 | Peer external coding agent runtime (CLI REPL + session/approval/MCP/quota bridge) | `[[slots.agent]]` (`role = "runtime"`, `default_enabled = false`) or `plugin.toml` declaring `[contracts] agent_runtime = 1` + `[setup]` + internal `[config_schema]` | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`specs/agent-runtimes.md`, `skills/create-package/SKILL.md`) |
@@ -93,7 +93,7 @@ declarative zero-Rust extensions before adding Rust crates:
 
 ### A. Build a Live Dashboard or View Right Now (`ui_construct` + `ViewSpec`)
 
-1.  Read `ui/skills/construct-view/SKILL.md` and call `ui_construct` across all
+1.  Read `clients/web/skills/construct-view/SKILL.md` and call `ui_construct` across all
     four calm stages (`shell -> skeleton -> controls -> live`) so the browser
     updates live in a split blueprint pane via server->UI SSE (and survives
     refresh via `Store` `ui_construction` hydration).
@@ -101,7 +101,7 @@ declarative zero-Rust extensions before adding Rust crates:
     (`Nodes` or plugin `[[tables]]`), and drive views from `read` + `subscribe`
     (never ephemeral polling loops that wipe DOM).
 3.  In `stage: "live"`, supply a zero-JS Tier-2 `view_spec`
-    (`ui/src/surface_verify.rs`) composed strictly from the closed 12-atom set
+    (`clients/web/src/surface_verify.rs`) composed strictly from the closed 12-atom set
     (`feed`, `list`, `table`, `board`, `kv`, `sparkline`, `chart`, `filter_bar`,
     `metric_chip`, `text`, `button`, `confirm_gate` — use `kind: "feed"` for
     `<imp-feed>` streams) with explicit `DoorClass` (`two-way` vs `one-way`)
@@ -121,9 +121,9 @@ declarative zero-Rust extensions before adding Rust crates:
     existing `plugin.toml`.
 2.  For sandboxed `imp.frame@1` blocks (`<imp-frame>`, `POST /api/frame` ->
     single-use `GET /api/frame/{cap}` with cap-scoped CORS assets), build
-    compiled ES2022 modules using `ui/theme/tokens.css` variables (no fixed hex
-    colors) and frozen `window.impFrame` (`ui/src/frame.rs`,
-    `ui/src/widget_sandbox.d.ts`):
+    compiled ES2022 modules using `clients/web/theme/tokens.css` variables (no fixed hex
+    colors) and frozen `window.impFrame` (`clients/web/src/frame.rs`,
+    `clients/web/src/widget_sandbox.d.ts`):
     -   Await `window.impFrame.ready`, subscribe to live updates and theme
         changes via `onSync(fn)` and `onTheme(fn)`, and call `notifyReady()`.
     -   Use `state(method, payload)` (`read`, `commit`, `local`, `probeOp`,
@@ -138,7 +138,7 @@ declarative zero-Rust extensions before adding Rust crates:
 3.  For first-party `imp.module@1` UIs (`trust === "first-party"` only), author
     strict TypeScript under `packages/*/ui/*.ts` using
     `@imp/{theme,core,components}`, compile via
-    `./ui/scripts/build_frontend.sh`, and never commit plain `.js` sources
+    `./clients/web/scripts/build_frontend.sh`, and never commit plain `.js` sources
     outside `dist/`.
 
 ### C. Register, Set Up, Validate & Share a Package or Plugin
@@ -192,7 +192,7 @@ Scale checks to what you touched (see `skills/verify/SKILL.md` and
 ./tools/verify/pre_push_audit.sh --skip-tests --allow-monorepo-layout
 
 # After any .ts/.tsx UI edit:
-./ui/scripts/build_frontend.sh
+./clients/web/scripts/build_frontend.sh
 ./tools/verify/test.sh --ui
 
 # After Rust or plugin code changes (run the plugin verifier when editing a plugin):

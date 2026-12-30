@@ -10,14 +10,14 @@ import {dirname, extname, resolve} from 'node:path';
 import {describe, it} from 'node:test';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
-import type {NodeRecord, SyncTransport, TransportReadQuery, TransportReadResult} from '../../../../ui/core/state.ts';
+import type {NodeRecord, SyncTransport, TransportReadQuery, TransportReadResult} from '../../../../clients/web/core/state.ts';
 import type {AgentDetailPayload, AgentsApiResult, AgentUpdateInput, ModelCatalogSnapshot} from '../agent_crud.ts';
 import type {ClassifiedAgent} from '../graph.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -68,8 +68,8 @@ const mkCat = (ids: readonly string[]): ModelCatalogSnapshot => ({
 describe('task-6989 wire diet', () => {
   it('never issues TableQuery(models) and refreshes catalog on store-scoped domain_rev + scoped delta', async () => {
     const [{ batch, signal }, { createPluginSyncSignal }, { createAgentsSyncController }, { acquireSwarmBus }, { bindBusReadCache }] = await Promise.all([
-      import('../../../../ui/core/reactive.ts'),
-      import('../../../../ui/core/mount.ts'),
+      import('../../../../clients/web/core/reactive.ts'),
+      import('../../../../clients/web/core/mount.ts'),
       import('../agent_sync.ts'),
       import('../bus.ts'),
       import('../mentions.ts'),
@@ -220,9 +220,9 @@ describe('task-6989 wire diet', () => {
 
   it('deduplicates projected actor/agent reads, isolates omitBody cache keys, and preserves full same-version nodes', async () => {
     const [{ createStoreTransport }, { createState }, { stateOps }, { ACTOR_OMIT_BODY, ACTOR_QUERY_LIMIT, queryActors }, { createSwarmMentionsProvider }] = await Promise.all([
-      import('../../../../ui/core/host/store.ts'),
-      import('../../../../ui/core/state.ts'),
-      import('../../../../ui/core/state_ops.ts'),
+      import('../../../../clients/web/core/host/store.ts'),
+      import('../../../../clients/web/core/state.ts'),
+      import('../../../../clients/web/core/state_ops.ts'),
       import('../bus.ts'),
       import('../feed.ts'),
     ]);

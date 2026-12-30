@@ -474,7 +474,7 @@ export function filterSandboxedPrecacheUrls(
 /**
  * Resolves a sandboxed frame widget's `entry` into an uncapped immutable
  * `<basePath>/plugin-assets/<plugin>/<sha16>/<rel>` or `<basePath>/user-assets/<sha16>/<rel>` URL
- * so `POST /api/frame` (`ui/src/frame.rs`) validates provenance and mints the per-frame `<cap>` prefix.
+ * so `POST /api/frame` (`clients/web/src/frame.rs`) validates provenance and mints the per-frame `<cap>` prefix.
  */
 export function resolveSandboxFrameSrcUrl(opts: ResolveFrameSrcUrlOptions): string {
   const { kind, entry } = opts;

@@ -15,7 +15,7 @@
  *      `data-slide-state`, or overlay scroll-lock on every openable split-detail
  *      pane and overlay surface (aux popovers, omnibox palette, feedback sheet/dialog,
  *      and sync popover).
- *   4. Trusted-input interaction round-trips via `ui/tests/interaction_roundtrip.ts`
+ *   4. Trusted-input interaction round-trips via `clients/web/tests/interaction_roundtrip.ts`
  *      on discovered popup triggers (preferring inner `<imp-icon>` hits: open ->
  *      re-tap close -> reopen -> outside/backdrop tap -> `Tab` on menus ->
  *      `Escape` -> `Enter`/`Space` + `Escape`, `aria-expanded`, focus restore,
@@ -34,7 +34,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 import {
   type PointerModality,
   type RoundtripReport,
@@ -43,7 +43,7 @@ import {
   auditFilterEscapeRoundtrip,
   auditOverlayRoundtrip,
   formatRoundtripReport,
-} from '../../../../ui/tests/interaction_roundtrip.ts';
+} from '../../../../clients/web/tests/interaction_roundtrip.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const WORKBENCH_PLUGIN = 'workbench';

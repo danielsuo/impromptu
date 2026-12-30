@@ -1312,7 +1312,7 @@ const storeUidMatches = (a: string, b: string): boolean =>
   || (a.length === 12 && b.length > 12 && storeUidTag(b) === a)
   || (b.length === 12 && a.length > 12 && storeUidTag(a) === b);
 
-// Mirrors ui/src/api_feed.rs resolve_thread_origin_messages so work-linked roots
+// Mirrors clients/web/src/api_feed.rs resolve_thread_origin_messages so work-linked roots
 // still paint on frame 0 while quietly background-revalidating thread_origins.
 function mayHaveThreadOrigin(node: NodeRecord): boolean {
   if (node.tags.includes('task') || node.tags.includes('goal')) return true;

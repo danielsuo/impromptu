@@ -5,7 +5,7 @@ import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import type { ScopedDeltaEvent, ScopedDeltaFilter } from '../../../../ui/core/widgets.ts';
+import type { ScopedDeltaEvent, ScopedDeltaFilter } from '../../../../clients/web/core/widgets.ts';
 import type { FlywheelOfflineCacheLike } from '../index.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -15,15 +15,15 @@ const REPO_ROOT = resolve(FW_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -1057,7 +1057,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     const allRender = `${renderTs}\n${healthTs}\n${glanceTs}`;
     const allTs = `${indexTs}\n${offlineTs}\n${allRender}`;
 
-    const themeDir = resolve(REPO_ROOT, 'ui/theme');
+    const themeDir = resolve(REPO_ROOT, 'clients/web/theme');
     const defined = new Set<string>();
     for (const dir of [themeDir, resolve(themeDir, 'themes')]) {
       for (const f of readdirSync(dir).filter((n) => n.endsWith('.css'))) {
@@ -1682,7 +1682,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal(fwMod.isFlywheelExternalExecutor('github:pr'), true);
     assert.equal(fwMod.isFlywheelExternalExecutor('swarm'), false);
 
-    // 2. Direct outbox executor wire contract vs ui/src/api_ops.rs (202, E_IDEMPOTENCY_MISMATCH, E_OP_UNKNOWN, fetch throw).
+    // 2. Direct outbox executor wire contract vs clients/web/src/api_ops.rs (202, E_IDEMPOTENCY_MISMATCH, E_OP_UNKNOWN, fetch throw).
     const sampleEntry = {
       clientOpId: '01900000-0000-7000-8000-000000000001',
       storeId: 'default',
@@ -4901,7 +4901,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
           priority: 1,
           executor_name: 'impromptu',
           revision_fingerprint: 'sha256:fm1',
-          file_scopes: ['ui/src/static_host.rs', 'specs/feature-map.toml'],
+          file_scopes: ['clients/web/src/static_host.rs', 'specs/feature-map.toml'],
           labels: ['feature_map', 'surface:web', 'gap:missing_test_layer'],
           metadata: {
             source_kind: 'feature_map',
@@ -4913,7 +4913,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
             gap_kind: 'missing_test_layer',
             manifest_path: 'specs/feature-map.toml',
             manifest_ref: 'specs/feature-map.toml#ui.route.pair',
-            paths: ['ui/src/static_host.rs'],
+            paths: ['clients/web/src/static_host.rs'],
             missing_layers: ['l2_ui'],
             route: '/pair',
           },
@@ -5011,7 +5011,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
       tier: 'core_keep',
       category: 'ui_route',
       manifestRef: 'specs/feature-map.toml#ui.route.pair',
-      paths: ['ui/src/static_host.rs'],
+      paths: ['clients/web/src/static_host.rs'],
       stalePaths: [],
       missingLayers: ['l2_ui'],
       route: '/pair',

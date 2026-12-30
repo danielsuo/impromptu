@@ -200,7 +200,7 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
 
 -   **State 1 — Create in Sandbox (Zero Blast Radius):** User prompts a widget
     or picks a starter template -> compiles strict `ViewSpec` JSON verified by
-    `ui/src/surface_verify.rs` -> chat renders live interactive preview +
+    `clients/web/src/surface_verify.rs` -> chat renders live interactive preview +
     plain-English capability badge
     (`Reads: 1 source · Writes: None · Refresh: Store/SSE (0 tokens)`) +
     `[Allow & Pin]`.
@@ -266,7 +266,7 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
     `imp/`, downstream agent binaries, `impromptu-ui`, and `imp inspect`:
     -   Eliminate the six split discovery/wiring paths
         (`imp/src/default_config.rs`, downstream duplicate plugin lists,
-        `AgentServices::init`, `ui/` `standalone_assets.rs` / `impromptu-ui`,
+        `AgentServices::init`, `clients/web/` `standalone_assets.rs` / `impromptu-ui`,
         `packages/skills/`, and `packages/shell/src/lib.rs` `load_dropin_tools`)
         and secondary
         `ExecPlugins` instances.
@@ -274,7 +274,7 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
         precedence with fail-closed anti-shadowing of Ring 1 names, Ring 3a vs.
         Ring 3b (`trust.json`) separation, and zero hardcoded user-home paths
         inside Ring 0/1 crates.
-    -   Decide: (1) hybrid vs. full OOP unbundling for `imp/` & `ui/` (paired
+    -   Decide: (1) hybrid vs. full OOP unbundling for `imp/` & `clients/web/` (paired
         with *Remaining OOP compile-time plugin unbundling* in
         [`architecture-roadmap.md`](architecture-roadmap.md)), (2) one
         declarative `bundle.toml` vs. typed `BuiltinBundle` parity checks, (3)
@@ -323,7 +323,7 @@ harness unforgeable sink-mediation permits)*
     `packages/store/src/` strictly domain-free), wire `request_tool_access`
     asynchronously through `Inbox`, and add 1-click *"Allow `<scope>` for 1h"*
     inside `<imp-confirm-gate>` after repeated identical approvals.
--   Pair `@imp/doors` (`ui/core/doors.ts`) `TwoWay` instant optimistic apply +
+-   Pair `@imp/doors` (`clients/web/core/doors.ts`) `TwoWay` instant optimistic apply +
     `↩` Undo and `OneWay` modal `<imp-confirm-gate>` with a compact inline
     `Tap again` confirm variant for glanceable widgets, while keeping
     non-bypassable `"prompt-user"` checkpoints un-overridable by session grants
@@ -331,7 +331,7 @@ harness unforgeable sink-mediation permits)*
 
 ### `[P0]` Standardized `ProofReceipt` Payload on Task & Action Outcomes
 
-*(Sources: `packages/tape/`, `packages/swarm/`, `ui/components/`)*
+*(Sources: `packages/tape/`, `packages/swarm/`, `clients/web/components/`)*
 
 -   Define a typed `ProofReceipt` struct (`checks_run`, `checks_skipped`,
     `exit_codes`, `door_class`, `touched_paths`, `undo_ref`, `tape_seq_range`)
@@ -355,7 +355,7 @@ harness unforgeable sink-mediation permits)*
 
 ### `[P1]` Reliability & Calibration Scorecards in Observatory & `tools/eval/`
 
-*(Sources: `ui/src/api_observatory.rs`, `packages/tape/src/trace_db.rs`,
+*(Sources: `clients/web/src/api_observatory.rs`, `packages/tape/src/trace_db.rs`,
 `tools/eval/src/`)*
 
 -   Extend Observatory alongside quota/burn/latency to compute `(Pass@1,

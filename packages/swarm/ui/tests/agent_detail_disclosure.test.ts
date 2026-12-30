@@ -12,7 +12,7 @@ import { gzipSync } from 'node:zlib';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -40,10 +40,10 @@ if (!('HTMLElement' in globalThis)) {
   Object.assign(globalThis, { HTMLElement: class {} });
 }
 
-import type { ImpRow } from '../../../../ui/components/row.ts';
-import type { EdgeRecord, Handle, NodeRecord } from '../../../../ui/core/state.ts';
+import type { ImpRow } from '../../../../clients/web/components/row.ts';
+import type { EdgeRecord, Handle, NodeRecord } from '../../../../clients/web/core/state.ts';
 
-const rowHelpers = await import('../../../../ui/components/row_helpers.ts');
+const rowHelpers = await import('../../../../clients/web/components/row_helpers.ts');
 const graphMod = await import('../graph.ts');
 const detailMod = await import('../agent_detail.ts');
 const rowsMod = await import('../agent_detail_rows.ts');

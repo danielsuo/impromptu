@@ -19,8 +19,8 @@
 //! - newly created, renamed/copied, or unknown-status zero-deletion `.md` files
 //!   (existing allowed `.md` edits remain eligible when `is_new == Some(false)`
 //!   or when `is_new == None` with `deleted > 0` and no `old_path`),
-//! - all paths under `ui/core/**` (including generated `ui/core/**/dist/**`),
-//! - write-protected UI invariant suites (`ui/tests/invariants*.test.ts`).
+//! - all paths under `clients/web/core/**` (including generated `clients/web/core/**/dist/**`),
+//! - write-protected UI invariant suites (`clients/web/tests/invariants*.test.ts`).
 //!
 //! ## Generated `dist/` and `asset_manifest.json` rule
 //!
@@ -28,7 +28,7 @@
 //! `<ui-path>/**/asset_manifest.json` (where `<ui-path>` contains a `ui`
 //! directory segment, outside `tests`/`__tests__` and without nested `dist/`
 //! directories) qualify **only** when:
-//! - every changed file in the diff is under a UI path (`ui/**`,
+//! - every changed file in the diff is under a UI path (`clients/web/**`,
 //!   `plugins/*/ui/**`, etc.) with zero denied build/config/script/Rust files,
 //! - at least one non-test UI source file (`.ts`, `.tsx`, `.css`, `.html`,
 //!   `.svg`, `.webmanifest`) in the diff has `> 0` changed lines, and
@@ -37,7 +37,7 @@
 //! Qualifying generated artifact lines are recorded in `dist_lines` (falling
 //! back to `DiffStatReport::generated_lines` when `diff_cmd` omits or zeroes
 //! generated file line counts) and excluded from both `non_test_lines` and
-//! `total_lines`. Shared root/layer `ui/**/asset_manifest.json` files do not
+//! `total_lines`. Shared root/layer `clients/web/**/asset_manifest.json` files do not
 //! add a second logical scope alongside a single plugin's `plugins/<p>/ui/**`
 //! change. Hand-authored `.js` files outside `dist/` are never treated as
 //! generated and fail closed to normal `1/1` review.
@@ -622,7 +622,7 @@ impl FastTrackReceipt {
             }
             let is_shared_manifest = cls == FileClass::UiAssetManifest
                 && match segs.as_slice() {
-                    ["ui", ..] => true,
+                    ["clients", "web", ..] => true,
                     [layer, "ui", ..] => !matches!(*layer, "packages" | "plugins"),
                     _ => false,
                 };
@@ -1110,7 +1110,11 @@ fn classify_path(path: &str, segs: &[&str]) -> Result<FileClass, String> {
         return Err(format!("denied instruction/skill file '{path}' requires 1/1 review"));
     }
 
-    let ui_idx = dirs.iter().position(|d| *d == "ui");
+    let ui_idx = if dirs.starts_with(&["clients", "web"]) {
+        Some(1)
+    } else {
+        dirs.iter().position(|d| *d == "ui")
+    };
     for (idx, dir) in dirs.iter().enumerate() {
         let dl = dir.to_ascii_lowercase();
         if DENIED_ANYWHERE_DIRS_LOWER.contains(&dl.as_str()) {
@@ -1238,7 +1242,7 @@ fn check_markdown_file_status(file: &DiffFileStat) -> Result<(), String> {
 fn logical_scope(segs: &[&str]) -> String {
     match segs {
         [_file] => "root-docs".to_string(),
-        ["ui", ..] => "ui".to_string(),
+        ["clients", "web", ..] => "ui".to_string(),
         ["docs", ..] => "docs".to_string(),
         ["packages", name, _, ..] => format!("packages/{name}"),
         [layer, "plugins", name, _, ..] => format!("{layer}/plugins/{name}"),
@@ -1321,7 +1325,7 @@ pub fn evaluate_fast_track(
         };
         let is_shared_manifest = cls == FileClass::UiAssetManifest
             && match segs.as_slice() {
-                ["ui", ..] => true,
+                ["clients", "web", ..] => true,
                 [layer, "ui", ..] => !matches!(*layer, "packages" | "plugins"),
                 _ => false,
             };

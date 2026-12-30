@@ -1,4 +1,4 @@
-//! Authenticated `imp ui {state, tools, call}` HTTP relay client (`ui/SPEC.md` §5.3).
+//! Authenticated `imp ui {state, tools, call}` HTTP relay client (`clients/web/SPEC.md` §5.3).
 //! Reads `IMP_TURN_TOKEN` strictly from environment/headers (never `argv`).
 
 use crate::runtime::{default_state_dir, sibling_db_path_for_store};

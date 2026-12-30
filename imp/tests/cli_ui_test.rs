@@ -549,7 +549,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     std::fs::write(&cyc_a, r#"{"schemaVersion":1,"id":"a","extends":"b.layout.json","root":{"id":"r","tag":"imp-pane","props":{"widget":"user.foo"}}}"#).unwrap();
     std::fs::write(&cyc_b, r#"{"schemaVersion":1,"id":"b","extends":"a.layout.json","root":{"id":"r","tag":"imp-pane","props":{"widget":"user.foo"}}}"#).unwrap();
     assert_diag(&cyc_a, "E_CYCLE");
-    // `--strict` aligns 1:1 with runtime `ui/core/layout.ts` (`extends` rejected with E_UNKNOWN_KEY).
+    // `--strict` aligns 1:1 with runtime `clients/web/core/layout.ts` (`extends` rejected with E_UNKNOWN_KEY).
     let ext_strict = run_imp(dir.path(), &["ui", "check", cyc_a.to_str().unwrap(), "--strict", "--json"]);
     assert!(!ext_strict.status.success());
     assert!(String::from_utf8_lossy(&ext_strict.stdout).contains("E_UNKNOWN_KEY"));
@@ -565,7 +565,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
         .unwrap();
     assert!(bare_l.status.success(), "bare child.layout.json failed: {}", String::from_utf8_lossy(&bare_l.stdout));
 
-    // Layout depth 16 passes, depth 17 fails E_MAX_DEPTH; 3 free floats passes, 4 fails E_MAX_FREE_FLOATS (`ui/core/layout.ts`).
+    // Layout depth 16 passes, depth 17 fails E_MAX_DEPTH; 3 free floats passes, 4 fails E_MAX_FREE_FLOATS (`clients/web/core/layout.ts`).
     fn nested_layout(depth: usize) -> serde_json::Value {
         let mut node = serde_json::json!({"id": format!("n{depth}"), "tag": "imp-pane", "props": {"widget": "user.foo"}});
         for d in (0..depth).rev() {
@@ -595,7 +595,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     assert_diag(&f4, "E_MAX_FREE_FLOATS");
 
     // Spec widget missing `spec.id` or `spec.root.id` (e.g. legacy `key`) or object `nodes` fails E_INVALID_DOC;
-    // flat `nodes: UiNode[]` with `root: "r1"`, `form`, `params`, and `skeleton` (`ui/core/mount.ts`) passes `--strict`.
+    // flat `nodes: UiNode[]` with `root: "r1"`, `form`, `params`, and `skeleton` (`clients/web/core/mount.ts`) passes `--strict`.
     let bad_spec = dir.path().join("bad_spec.widget.json");
     std::fs::write(
         &bad_spec,

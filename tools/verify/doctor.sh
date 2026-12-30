@@ -18,7 +18,7 @@ Usage: tools/verify/doctor.sh [--root <DIR>] [--verbose|-v] [--strict] [--ui-onl
 
 Stage 0 portable health, boundary, frontend, and structural hygiene checks.
   --ui-only              Run only frontend/UI hygiene, bundle, token, DAG, CEM, and UI skill checks (<3s).
-  --skip-build-fe        Skip nested ui/scripts/build_frontend.sh --check (when caller just ran build_frontend.sh).
+  --skip-build-fe        Skip nested clients/web/scripts/build_frontend.sh --check (when caller just ran build_frontend.sh).
   --changed-only, --diff Fast inner-loop mode: run only gates relevant to modified files (via --files,
                          IMP_CHANGED_FILES, git, jj, or monorepo workspace manifest). Automatically falls
                          back to full --strict when VCS metadata is unavailable or when tools/verify/, core/,
@@ -242,7 +242,7 @@ if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
       [[ -z "${_cf}" ]] && continue
       _doc_count=$((_doc_count + 1))
       case "${_cf}" in
-        packages/services/src/contracts/arch*.rs|packages/services/src/blocks.rs|packages/services/src/shortcuts.rs|packages/services/src/shortcuts/*.rs|packages/services/Cargo.toml|ui/manifest/src/*|ui/manifest/Cargo.toml|imp/src/cli/inspect.rs)
+        packages/services/src/contracts/arch*.rs|packages/services/src/blocks.rs|packages/services/src/shortcuts.rs|packages/services/src/shortcuts/*.rs|packages/services/Cargo.toml|clients/web/manifest/src/*|clients/web/manifest/Cargo.toml|imp/src/cli/inspect.rs)
           DOCTOR_TOUCHED_ARCH_SRC=1
           ;;
       esac
@@ -272,19 +272,19 @@ if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
         _need_docs=1
       fi
       case "${_cf}" in
-        ui/*|packages/*/ui/*|*/plugins/*/ui/*|mobile/*|tsconfig*.json|*/plugin.toml|packages/workbench/*|packages/flywheel/skills/flywheel/references/ui*|skills/README.md|specs/visual-style.md|package.json|*/package.json|package-lock.json|*/package-lock.json|npm-shrinkwrap.json|*/npm-shrinkwrap.json|pnpm-lock.yaml|*/pnpm-lock.yaml|pnpm-workspace.yaml|*/pnpm-workspace.yaml|yarn.lock|*/yarn.lock|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|node_modules|node_modules/*|*/node_modules/*|*.ts|*.tsx|*.mts|*.cts|*.js|*.mjs|*.cjs|*.jsx|*.css|*.html|*.svg)
+        clients/web/*|packages/*/ui/*|*/plugins/*/ui/*|clients/mobile/*|tsconfig*.json|*/plugin.toml|packages/workbench/*|packages/flywheel/skills/flywheel/references/ui*|skills/README.md|specs/visual-style.md|package.json|*/package.json|package-lock.json|*/package-lock.json|npm-shrinkwrap.json|*/npm-shrinkwrap.json|pnpm-lock.yaml|*/pnpm-lock.yaml|pnpm-workspace.yaml|*/pnpm-workspace.yaml|yarn.lock|*/yarn.lock|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|node_modules|node_modules/*|*/node_modules/*|*.ts|*.tsx|*.mts|*.cts|*.js|*.mjs|*.cjs|*.jsx|*.css|*.html|*.svg)
           _need_ui=1
           _matched=1
           ;;
       esac
       case "${_cf}" in
-        mobile/*|ui/theme/*|ui/static/*|ui/src/logo.rs)
+        clients/mobile/*|clients/web/theme/*|clients/web/static/*|clients/web/src/logo.rs)
           _need_mobile=1
           _matched=1
           ;;
       esac
       case "${_cf}" in
-        *.rs|*/Cargo.toml|*/BUILD|*/BUILD.bazel|*/plugin.toml|packages/*/src/*|packages/*/tests/*|packages/*/verifiers/*|tools/eval/*|mobile/push-relay/*|ui/src/*|ui/manifest/*|ui/Cargo.toml|ui/BUILD|ui/embedded_assets/*|ui/skills/construct-view/*|mobile/rust/*|*/plugins/*/src/*|*/plugins/*/tests/*)
+        *.rs|*/Cargo.toml|*/BUILD|*/BUILD.bazel|*/plugin.toml|packages/*/src/*|packages/*/tests/*|packages/*/verifiers/*|tools/eval/*|clients/mobile/push-relay/*|clients/web/src/*|clients/web/manifest/*|clients/web/Cargo.toml|clients/web/BUILD|clients/web/embedded_assets/*|clients/web/skills/construct-view/*|clients/mobile/rust/*|*/plugins/*/src/*|*/plugins/*/tests/*)
           _need_rust=1
           _need_arch=1
           _matched=1
@@ -392,13 +392,13 @@ else
     while IFS= read -r _cf; do
       [[ -z "${_cf}" ]] && continue
       case "${_cf}" in
-        core/src/*|imp/src/*|tools/eval/src/*|ui/src/*|ui/manifest/src/*|mobile/src/*|mobile/push-relay/src/*|packages/*/src/*)
+        core/src/*|imp/src/*|tools/eval/src/*|clients/web/src/*|clients/web/manifest/src/*|clients/mobile/src/*|clients/mobile/push-relay/src/*|packages/*/src/*)
           [[ -f "${ROOT}/${_cf}" ]] && SRC_DIRS+=("${ROOT}/${_cf}")
           ;;
       esac
     done <<< "${DOCTOR_CHANGED_FILES}"
   else
-    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/tools/eval/src" "${ROOT}/ui/src" "${ROOT}/ui/manifest/src" "${ROOT}/mobile/src" "${ROOT}/mobile/push-relay/src"; do
+    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/tools/eval/src" "${ROOT}/clients/web/src" "${ROOT}/clients/web/manifest/src" "${ROOT}/clients/mobile/src" "${ROOT}/clients/mobile/push-relay/src"; do
       [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
     done
     for d in "${ROOT}"/packages/*/src; do
@@ -410,7 +410,7 @@ else
     grep -rnE "Mock[A-Za-z0-9_]*|MOCK_" "${SRC_DIRS[@]}" >&2
     exit 1
   fi
-  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,packages/*,tools/eval,ui,ui/manifest,mobile,mobile/push-relay}/src"
+  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,packages/*,tools/eval,clients/web,clients/web/manifest,clients/mobile,clients/mobile/push-relay}/src"
 fi
 
 _run_doctor_python "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" \
@@ -709,9 +709,9 @@ core_dir = root / "core"
 imp_dir = root / "imp"
 plugins_dir = root / "packages"
 store_dir = plugins_dir / "store"
-ui_dir = root / "ui"
+ui_dir = root / "clients" / "web"
 eval_dir = root / "tools" / "eval"
-mobile_dir = root / "mobile"
+mobile_dir = root / "clients" / "mobile"
 push_relay_dir = mobile_dir / "push-relay"
 
 errors: list[str] = []
@@ -1063,10 +1063,12 @@ def _compute_scoped_crate_tops() -> tuple[Path, ...]:
             chosen.add(plugins_dir / parts[1])
         elif parts[0] == "tools" and len(parts) >= 2 and parts[1] == "eval":
             chosen.add(eval_dir)
-        elif parts[0] in ("core", "imp", "ui", "mobile"):
+        elif parts[0] == "clients" and len(parts) >= 2 and parts[1] in ("web", "mobile"):
+            chosen.add(root / "clients" / parts[1])
+        elif parts[0] in ("core", "imp"):
             chosen.add(root / parts[0])
-    # Keep #15b view-safety-parity paired across packages/views, ui/manifest/src, and ui/src/surface_verify.rs.
-    if _diff_touches_prefix("packages/views/", "ui/src/", "ui/manifest/src/", "ui/skills/construct-view/"):
+    # Keep #15b view-safety-parity paired across packages/views, clients/web/manifest/src, and clients/web/src/surface_verify.rs.
+    if _diff_touches_prefix("packages/views/", "clients/web/src/", "clients/web/manifest/src/", "clients/web/skills/construct-view/"):
         chosen.add(plugins_dir / "views")
         chosen.add(ui_dir)
     return tuple(sorted((p for p in chosen if p.is_dir()), key=lambda p: p.as_posix()))
@@ -1105,7 +1107,7 @@ def _scoped_walk_files(tops: tuple[Path, ...], exts: tuple[str, ...]):
             yield p, rel
 
 # Write-protection gate for deterministic UI invariant suites (runs in both full and --ui-only modes).
-UI_INVARIANT_FILE_RE = re.compile(r"^ui/tests/invariants[^/]*\.test\.ts$")
+UI_INVARIANT_FILE_RE = re.compile(r"^clients/web/tests/invariants[^/]*\.test\.ts$")
 UI_INVARIANT_CHANGE_ENV = "IMPROMPTU_UI_INVARIANT_CHANGE"
 UI_INVARIANT_REASON_ENV = "IMPROMPTU_UI_INVARIANT_REASON"
 
@@ -1120,7 +1122,7 @@ def _find_nearest_vcs_root(start: Path) -> tuple[Path | None, bool, bool]:
 
 
 _OSS_RESERVED_TOP_DIRS = frozenset({
-    "agents", "core", "dist", "docs", "eval", "imp", "mobile", "node_modules",
+    "agents", "clients", "core", "dist", "docs", "eval", "imp", "mobile", "node_modules",
     "packages", "scripts", "skills", "specs", "target", "todo", "tools", "ui", "verifiers",
 })
 
@@ -1129,7 +1131,7 @@ def _discover_stack_dirs(ws_root: Path) -> list[Path]:
     """Discover optional downstream stack dirs without hardcoding vendor names.
 
     Mirrors `discover_stack_dirs` in packages/services/src/contracts/arch.rs and
-    `discover_stack_toolchain` in ui/scripts/build_frontend.sh.
+    `discover_stack_toolchain` in clients/web/scripts/build_frontend.sh.
     """
     out: list[Path] = []
     for entry in sorted(ws_root.iterdir(), key=lambda p: p.name):
@@ -1369,9 +1371,9 @@ _has_ui_router = (
     or ((ui_dir / "Cargo.toml").is_file() and _ui_src_dir.is_dir())
 )
 _probe_src_dirs, _probe_vcs_specs = _discover_probe_src_dirs(root) if _has_ui_router else ([], [])
-_vcs_spec_list = ["ui/tests"] if ui_only else ["ui/tests", *_PROTECTED_ROOTS]
+_vcs_spec_list = ["clients/web/tests"] if ui_only else ["clients/web/tests", *_PROTECTED_ROOTS]
 if _has_ui_router and _probe_vcs_specs:
-    _vcs_spec_list.append("ui/src")
+    _vcs_spec_list.append("clients/web/src")
     for _ps in _probe_vcs_specs:
         if not ui_only and _ps == "imp/src":
             continue
@@ -1418,7 +1420,7 @@ def _resolve_pending_vcs() -> None:
     _inv_reason = os.environ.get(UI_INVARIANT_REASON_ENV, "").strip()
     _inv_findings: list[tuple[str, str, str]] = []
     if _ui_inv_vcs_err and not (_inv_opt_in and _inv_reason):
-        _inv_findings.append(("ui-invariant-protected", "ui/tests", f"failed to inspect pending VCS changes: {_ui_inv_vcs_err}"))
+        _inv_findings.append(("ui-invariant-protected", "clients/web/tests", f"failed to inspect pending VCS changes: {_ui_inv_vcs_err}"))
     if _changed_ui_invariants:
         if _inv_opt_in and _inv_reason:
             print(
@@ -1453,11 +1455,11 @@ if not ui_only:
         "core/src/resources.rs", "core/src/input.rs", "core/src/tools.rs", "core/src/turn.rs",
         "core/src/model.rs", "core/src/cli.rs", "core/src/bin",
         "agent", "plugins/tools",
-        "ui/sdk", "ui/tmux", "ui/src/tmux_ui", "ui/layouts", "ui/assets",
-        "ui/widgets", "ui/presets", "ui/types",
-        "ui/core/workspace", "ui/core/selection_bus", "ui/core/sse_mux",
-        "ui/core/store_client.ts", "ui/core/view_spec.ts",
-        "ui/src/api_windows.rs", "ui/src/command_palette_widget.rs", "ui/src/models_widget.rs",
+        "clients/web/sdk", "clients/web/tmux", "clients/web/src/tmux_ui", "clients/web/layouts", "clients/web/assets",
+        "clients/web/widgets", "clients/web/presets", "clients/web/types",
+        "clients/web/core/workspace", "clients/web/core/selection_bus", "clients/web/core/sse_mux",
+        "clients/web/core/store_client.ts", "clients/web/core/view_spec.ts",
+        "clients/web/src/api_windows.rs", "clients/web/src/command_palette_widget.rs", "clients/web/src/models_widget.rs",
     ):
         if (root / retired).exists():
             errors.append(f"Retired legacy path still exists: {retired}")
@@ -1694,6 +1696,8 @@ if not ui_only:
             ("eval", "tools/eval"),
             ("deploy", "tools/deploy"),
             ("scripts", "tools/scripts"),
+            ("ui", "clients/web"),
+            ("mobile", "clients/mobile"),
         ):
             if (root / _old_top).exists():
                 errors.append(f"{_old_top}/: retired top-level {_old_top}/ directory exists; relocate into {_new_top}/")
@@ -2027,7 +2031,7 @@ if not ui_only:
                 f"({len(bare_mkdtemp_lines)} occurrence(s))"
             )
 
-    for test_dir_rel in ("tools/verify", "ui/scripts", "tools/eval"):
+    for test_dir_rel in ("tools/verify", "clients/web/scripts", "tools/eval"):
         tdir = root / test_dir_rel
         if not tdir.is_dir():
             continue
@@ -2097,7 +2101,7 @@ if not ui_only:
     for runtime_toml_rel in (
         "core/Cargo.toml",
         "imp/Cargo.toml",
-        "ui/Cargo.toml",
+        "clients/web/Cargo.toml",
         "tools/eval/Cargo.toml",
     ):
         tp = root / runtime_toml_rel
@@ -2108,7 +2112,7 @@ if not ui_only:
     for runtime_build_rel in (
         "core/BUILD",
         "imp/BUILD",
-        "ui/BUILD",
+        "clients/web/BUILD",
         "packages/skills/BUILD",
         "packages/services/BUILD",
         "packages/models/BUILD",
@@ -2194,7 +2198,7 @@ if not ui_only:
                 add_finding("boundary-swarm-workspace", rs.relative_to(root).as_posix(), f"retired `{m.group(1)}` in packages/swarm/src (delegate opt-in workspace creation via `workspace_create` in packages/workspace/)")
     ui_inspect_rs = ui_dir / "src/api_inspect.rs"
     if ui_inspect_rs.is_file() and re.search(r"\bsimulate_scratch_commit\b", ui_inspect_rs.read_text(encoding="utf-8", errors="ignore")):
-        add_finding("boundary-imp-plugins", "ui/src/api_inspect.rs", "ui/src/api_inspect.rs must call Store::simulate_scratch* RPC instead of direct simulate_scratch_commit")
+        add_finding("boundary-imp-plugins", "clients/web/src/api_inspect.rs", "clients/web/src/api_inspect.rs must call Store::simulate_scratch* RPC instead of direct simulate_scratch_commit")
 
     # Strict two-tier (`core/` + `plugins/`) + L1 substrate DAG & layer gate (`L1_SUBSTRATE_CRATES`),
     # plus Kahn topological cycle detection across all OSS + downstream workspace crates.
@@ -2346,11 +2350,11 @@ if not ui_only:
     if "impromptu_ui_assets" in crate_graph:
         ui_asset_deps = sorted(crate_graph["impromptu_ui_assets"][1])
         if ui_asset_deps:
-            add_finding("ui-assets-leaf-isolation", "ui/embedded_assets/Cargo.toml", f"impromptu_ui_assets must remain a 0-dependency leaf crate, got {ui_asset_deps}")
+            add_finding("ui-assets-leaf-isolation", "clients/web/embedded_assets/Cargo.toml", f"impromptu_ui_assets must remain a 0-dependency leaf crate, got {ui_asset_deps}")
     if "impromptu_ui" in crate_graph:
         bad_ui_deps = sorted(crate_graph["impromptu_ui"][1] & {"impromptu", "impromptu_host", "impromptu_eval"})
         if bad_ui_deps:
-            add_finding("boundary-plugin-coupling", "ui/Cargo.toml", f"impromptu_ui must not depend on higher-layer crates {bad_ui_deps}")
+            add_finding("boundary-plugin-coupling", "clients/web/Cargo.toml", f"impromptu_ui must not depend on higher-layer crates {bad_ui_deps}")
     if "impromptu_eval" in crate_graph:
         bad_eval_deps = sorted(crate_graph["impromptu_eval"][1] & {"impromptu", "impromptu_host", "impromptu_ui", "impromptu_ui_assets"})
         if bad_eval_deps:
@@ -2504,7 +2508,7 @@ if not ui_only:
         _root_ct = root / "Cargo.toml"
         _oss_manifests = ([_root_ct] if _root_ct.is_file() else []) + [
             mp for _, (mp, _) in sorted(crate_graph.items())
-            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "packages", "ui", "tools", "mobile")
+            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "packages", "clients", "tools")
         ]
         for _omp in _oss_manifests:
             _orel = _omp.relative_to(root).as_posix()
@@ -2674,7 +2678,7 @@ for fe_root in fe_roots:
         rel = js_file.relative_to(root).as_posix()
         if any(seg in rel.split("/") for seg in ("node_modules", "target")):
             continue
-        if rel == "ui/tools/build_ui.mjs":
+        if rel == "clients/web/tools/build_ui.mjs":
             continue
         _fe_js_entries.append((js_file, rel))
 _mobile_guard_fe_files = [
@@ -2694,9 +2698,9 @@ for js_file, rel in _fe_js_entries:
         _js_txt = js_file.read_text(encoding="utf-8", errors="ignore")
         _nl = _js_txt.find("\n")
         hdr = ((_js_txt if _nl < 0 else _js_txt[:_nl]).splitlines()[:1] or [""])[0]
-        if rel == "ui/dist/boot.js":
-            if hdr != "// Code generated by tsc from ui/theme/index.ts (packed by build_frontend.sh). DO NOT EDIT.":
-                add_finding("frontend-esm", rel, "ui/dist/boot.js missing build_frontend.sh generated header")
+        if rel == "clients/web/dist/boot.js":
+            if hdr != "// Code generated by tsc from clients/web/theme/index.ts (packed by build_frontend.sh). DO NOT EDIT.":
+                add_finding("frontend-esm", rel, "clients/web/dist/boot.js missing build_frontend.sh generated header")
             continue
         m_gen = _TSC_GEN_HDR_RE.match(hdr)
         if not m_gen:
@@ -2706,7 +2710,7 @@ for js_file, rel in _fe_js_entries:
         continue
     add_finding("frontend-esm", rel, "hand-authored frontend JS/JSX is forbidden; use TypeScript (.ts/.tsx)")
 
-build_fe = root / "ui" / "scripts" / "build_frontend.sh"
+build_fe = root / "clients" / "web" / "scripts" / "build_frontend.sh"
 if build_fe.is_file() and (root / "tsconfig.json").is_file() and not skip_build_fe:
     if os.environ.get("TSC_BIN") or shutil.which("tsc"):
         fe_res = subprocess.run(["bash", str(build_fe), "--check", "--root", str(root)], capture_output=True, text=True)
@@ -2717,7 +2721,7 @@ if build_fe.is_file() and (root / "tsconfig.json").is_file() and not skip_build_
 # 10a: zero `: any`, zero `window.__IMP_` or `window.IMP_*`/`window.TMUX_*` in pure core/components/theme and plugins/*/ui
 _fe_ts_by_rel: dict[str, list[Path]] = {
     sub: sorted((root / sub).rglob("*.ts"))
-    for sub in ("ui/core", "ui/components", "ui/theme", "mobile/src")
+    for sub in ("clients/web/core", "clients/web/components", "clients/web/theme", "clients/mobile/src")
     if (root / sub).is_dir()
 }
 _plugin_ui_ts_all: list[tuple[Path, str]] = [
@@ -2746,11 +2750,11 @@ def _has_ts_any_candidate(txt: str) -> bool:
     return False
 
 
-for ts_root_rel in ("ui/core", "ui/components", "ui/theme", "mobile/src"):
+for ts_root_rel in ("clients/web/core", "clients/web/components", "clients/web/theme", "clients/mobile/src"):
     for ts_file in _fe_ts_by_rel.get(ts_root_rel, ()):
         txt = ts_file.read_text(encoding="utf-8", errors="ignore")
         has_any = _has_ts_any_candidate(txt)
-        check_win = ts_root_rel == "ui/core" and (
+        check_win = ts_root_rel == "clients/web/core" and (
             "window.__IMP_" in txt or "window.IMP_" in txt or "window.TMUX_" in txt
         )
         if not has_any and not check_win:
@@ -2787,8 +2791,8 @@ for ts_file, rel in _plugin_ui_ts_prod:
 
 # 10b: Layer DAG & pure core/components isolation + zero cross-plugin imports in plugins/*/ui
 _DAG_FROM_RE = re.compile(r"""from\s+['"]([^'"]+)['"]""")
-for sdk_rel in ("ui/components", "ui/core", "ui/theme"):
-    is_core_layer = sdk_rel == "ui/core"
+for sdk_rel in ("clients/web/components", "clients/web/core", "clients/web/theme"):
+    is_core_layer = sdk_rel == "clients/web/core"
     for ts_file in _fe_ts_by_rel.get(sdk_rel, ()):
         txt = ts_file.read_text(encoding="utf-8", errors="ignore")
         has_from = "from" in txt and (
@@ -2821,13 +2825,13 @@ _TS_CROSS_PLUGIN_RE = re.compile(
 _cross_plugin_ts_count = 0
 for ts_file, rel in _plugin_ui_ts_prod:
     txt = ts_file.read_text(encoding="utf-8", errors="ignore")
-    if "plugins/" not in txt and "packages/" not in txt and not (".." in txt and "/ui/" in txt):
+    if "plugins/" not in txt and "packages/" not in txt and not (".." in txt and ("/ui/" in txt or "/clients/web/" in txt)):
         continue
     for lineno, line in enumerate(txt.splitlines(), 1):
         code = strip_line_comment(line)
         for m_imp in _TS_CROSS_PLUGIN_RE.finditer(code):
             spec = m_imp.group(1)
-            if "plugins/" in spec or "packages/" in spec or (spec.startswith("..") and "/ui/" in spec):
+            if "plugins/" in spec or "packages/" in spec or (spec.startswith("..") and ("/ui/" in spec or "/clients/web/" in spec)):
                 _cross_plugin_ts_count += 1
                 add_finding("frontend-dag", f"{rel}:{lineno}", f"plugin UI must not cross-import another plugin (`{spec}`)")
 if _cross_plugin_ts_count > _UNBUNDLING_RATCHETS["oss_cross_plugin_ts_imports"]:
@@ -2839,20 +2843,20 @@ if _cross_plugin_ts_count > _UNBUNDLING_RATCHETS["oss_cross_plugin_ts_imports"]:
 
 # @doctor-section:ui-end
 
-# 10b-mobile: mobile/ sits outside the Cargo workspace; core/, imp/, plugins/, and ui/ must never import from it.
+# 10b-mobile: clients/mobile/ sits outside the Cargo workspace; core/, imp/, packages/, and clients/web/ must never import from it.
 _MOBILE_JS_IMPORT_RE = re.compile(
     r"""(?:from\s+|import\s+|import\s*\(\s*|require\s*\(\s*|@import\s+(?:url\(\s*)?)['"]([^'"]+)['"]"""
 )
-_MOBILE_SPEC_RE = re.compile(r"^(?:(?:\.\./)+mobile(?:/|$)|mobile/|@imp/mobile(?:/|$)|@capacitor/)")
+_MOBILE_SPEC_RE = re.compile(r"^(?:(?:\.\./)+(?:clients/)?mobile(?:/|$)|(?:clients/)?mobile/|@imp/mobile(?:/|$)|@capacitor/)")
 _MOBILE_RS_IMPORT_RE = re.compile(
     r"""\b(?:use|extern\s+crate)\s+impromptu_mobile\b"""
-    r"""|\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+mobile/"""
-    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+mobile/"""
+    r"""|\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+(?:clients/)?mobile/"""
+    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+(?:clients/)?mobile/"""
 )
 _MOBILE_TOML_DEP_RE = re.compile(
-    r"""\bimpromptu_mobile\b|path\s*=\s*["'](?:\.\./)*mobile(?:/|["'])"""
+    r"""\bimpromptu_mobile\b|path\s*=\s*["'](?:\.\./)*(?:clients/)?mobile(?:/|["'])"""
 )
-_MOBILE_BUILD_DEP_RE = re.compile(r"""impromptu/mobile[:/]|["'](?:\.\./)+mobile/""")
+_MOBILE_BUILD_DEP_RE = re.compile(r"""impromptu/(?:clients/)?mobile[:/]|["'](?:\.\./)+(?:clients/)?mobile/""")
 for _mp, _mrel in _mobile_guard_fe_files:
     _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
     if "mobile" not in _mtxt and "@capacitor/" not in _mtxt:
@@ -2864,7 +2868,7 @@ for _mp, _mrel in _mobile_guard_fe_files:
         for _mm in _MOBILE_JS_IMPORT_RE.finditer(_mcode):
             _mspec = _mm.group(1)
             if _MOBILE_SPEC_RE.search(_mspec):
-                add_finding("mobile-boundary", f"{_mrel}:{_mln}", f"core/imp/packages/ui must not import from mobile/ (`{_mspec}`)")
+                add_finding("mobile-boundary", f"{_mrel}:{_mln}", f"core/imp/packages/ui must not import from clients/mobile/ (`{_mspec}`)")
 if not ui_only:
     for _mp, _mrel in walk_files(_scoped_tops(_mobile_guard_tops), (".rs", ".toml")):
         _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
@@ -2874,7 +2878,7 @@ if not ui_only:
         for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
             _mcode = strip_line_comment(_mline) if _mrel.endswith(".rs") else _mline.split("#", 1)[0]
             if _mrx.search(_mcode):
-                add_finding("mobile-boundary", f"{_mrel}:{_mln}", "core/imp/packages/ui must not import or depend on mobile/")
+                add_finding("mobile-boundary", f"{_mrel}:{_mln}", "core/imp/packages/ui must not import or depend on clients/mobile/")
     for _mtop in _scoped_tops(_mobile_guard_tops):
         if not _mtop.is_dir():
             continue
@@ -2883,26 +2887,26 @@ if not ui_only:
                 continue
             _mbtxt = _mbf.read_text(encoding="utf-8", errors="ignore")
             if "mobile" in _mbtxt and _MOBILE_BUILD_DEP_RE.search(_mbtxt):
-                add_finding("mobile-boundary", _mbf.relative_to(root).as_posix(), "core/imp/packages/ui BUILD must not depend on mobile/")
+                add_finding("mobile-boundary", _mbf.relative_to(root).as_posix(), "core/imp/packages/ui BUILD must not depend on clients/mobile/")
     _root_cargo_p = root / "Cargo.toml"
-    if _root_cargo_p.is_file() and re.search(r'(?m)^\s*"mobile(?:/[^"]*)?",?\s*$', _root_cargo_p.read_text(encoding="utf-8", errors="ignore")):
-        add_finding("mobile-boundary", "Cargo.toml", "mobile/ must remain outside the Cargo workspace")
+    if _root_cargo_p.is_file() and re.search(r'(?m)^\s*"(?:clients/)?mobile(?:/[^"]*)?",?\s*$', _root_cargo_p.read_text(encoding="utf-8", errors="ignore")):
+        add_finding("mobile-boundary", "Cargo.toml", "clients/mobile/ must remain outside the Cargo workspace")
 
-# 10b-push-relay: mobile/push-relay/ is a standalone Cargo workspace outside root Cargo.toml;
-# core/, imp/, packages/, and ui/ must never import it, and it must not depend on them.
-_PUSH_RELAY_SPEC_RE = re.compile(r"^(?:(?:\.\./)+mobile/push-relay(?:/|$)|mobile/push-relay/|@imp/push-relay(?:/|$))")
+# 10b-push-relay: clients/mobile/push-relay/ is a standalone Cargo workspace outside root Cargo.toml;
+# core/, imp/, packages/, and clients/web/ must never import it, and it must not depend on them.
+_PUSH_RELAY_SPEC_RE = re.compile(r"^(?:(?:\.\./)+(?:clients/)?mobile/push-relay(?:/|$)|(?:clients/)?mobile/push-relay/|@imp/push-relay(?:/|$))")
 _PUSH_RELAY_RS_IMPORT_RE = re.compile(
     r"""\b(?:use|extern\s+crate)\s+impromptu_push_relay\b"""
     r"""|\bimpromptu_push_relay::"""
-    r"""|\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+mobile/push-relay/"""
-    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+mobile/push-relay/"""
+    r"""|\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+(?:clients/)?mobile/push-relay/"""
+    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+(?:clients/)?mobile/push-relay/"""
 )
 _PUSH_RELAY_TOML_DEP_RE = re.compile(
-    r"""\bimpromptu_push_relay\b|path\s*=\s*["'](?:\.\./)*mobile/push-relay(?:/|["'])"""
+    r"""\bimpromptu_push_relay\b|path\s*=\s*["'](?:\.\./)*(?:clients/)?mobile/push-relay(?:/|["'])"""
 )
-_PUSH_RELAY_BUILD_DEP_RE = re.compile(r"""impromptu/mobile/push-relay[:/"']|["'](?:\.\./)+mobile/push-relay/""")
+_PUSH_RELAY_BUILD_DEP_RE = re.compile(r"""impromptu/(?:clients/)?mobile/push-relay[:/"']|["'](?:\.\./)+(?:clients/)?mobile/push-relay/""")
 _PUSH_RELAY_REV_BUILD_RE = re.compile(
-    r"""impromptu/(?:(?:core|imp|packages|plugins|ui|tools/eval|eval)[:/"']|mobile(?:[:"']|/(?!push-relay[:/"'])))"""
+    r"""impromptu/(?:(?:core|imp|packages|plugins|clients/web|ui|tools/eval|eval)[:/"']|(?:clients/)?mobile(?:[:"']|/(?!push-relay[:/"'])))"""
 )
 _PUSH_RELAY_REV_BUILD_REL_RE = re.compile(r"""["']((?:\.\./)+[^"']+)["']""")
 _PUSH_RELAY_REV_RS_RE = re.compile(
@@ -2932,7 +2936,7 @@ for _mp, _mrel in _mobile_guard_fe_files:
         for _mm in _MOBILE_JS_IMPORT_RE.finditer(_mcode):
             _mspec = _mm.group(1)
             if _PUSH_RELAY_SPEC_RE.search(_mspec):
-                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", f"core/imp/packages/ui must not import from mobile/push-relay/ (`{_mspec}`)")
+                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", f"core/imp/packages/ui must not import from clients/mobile/push-relay/ (`{_mspec}`)")
 if not ui_only:
     for _mp, _mrel in walk_files(_scoped_tops(_mobile_guard_tops), (".rs", ".toml")):
         _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
@@ -2942,7 +2946,7 @@ if not ui_only:
         for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
             _mcode = strip_line_comment(_mline) if _mrel.endswith(".rs") else _mline.split("#", 1)[0]
             if _mrx.search(_mcode):
-                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", "core/imp/packages/ui must not import or depend on mobile/push-relay/")
+                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", "core/imp/packages/ui must not import or depend on clients/mobile/push-relay/")
     for _mtop in _scoped_tops(_mobile_guard_tops):
         if not _mtop.is_dir():
             continue
@@ -2951,7 +2955,7 @@ if not ui_only:
                 continue
             _mbtxt = _mbf.read_text(encoding="utf-8", errors="ignore")
             if "push-relay" in _mbtxt and _PUSH_RELAY_BUILD_DEP_RE.search(_mbtxt):
-                add_finding("push-relay-boundary", _mbf.relative_to(root).as_posix(), "core/imp/packages/ui BUILD must not depend on mobile/push-relay/")
+                add_finding("push-relay-boundary", _mbf.relative_to(root).as_posix(), "core/imp/packages/ui BUILD must not depend on clients/mobile/push-relay/")
     _root_cargo_p = root / "Cargo.toml"
     if _root_cargo_p.is_file():
         _rc_txt = _root_cargo_p.read_text(encoding="utf-8", errors="ignore")
@@ -2968,28 +2972,28 @@ if not ui_only:
                         for _ment in _mlist:
                             if isinstance(_ment, str):
                                 _mn = _ment.strip().strip("/")
-                                if _mn == "mobile/push-relay" or _mn.startswith("mobile/push-relay/"):
+                                if _mn == "clients/mobile/push-relay" or _mn.startswith("clients/mobile/push-relay/"):
                                     _rc_has_pr = True
                                 elif any(
-                                    _g.relative_to(root).parts[:2] == ("mobile", "push-relay")
+                                    _g.relative_to(root).parts[:3] == ("clients", "mobile", "push-relay")
                                     for _g in root.glob(_ment)
                                 ):
                                     _rc_has_pr = True
-        elif re.search(r'"mobile/push-relay(?:/[^"]*)?"', _rc_txt):
+        elif re.search(r'"(?:clients/)?mobile/push-relay(?:/[^"]*)?"', _rc_txt):
             _rc_has_pr = True
         if _rc_has_pr:
-            add_finding("push-relay-boundary", "Cargo.toml", "mobile/push-relay/ must remain outside the root Cargo workspace")
+            add_finding("push-relay-boundary", "Cargo.toml", "clients/mobile/push-relay/ must remain outside the root Cargo workspace")
     _pr_cargo = push_relay_dir / "Cargo.toml"
     if _pr_cargo.is_file() and tomllib is not None:
         try:
             _pr_data = tomllib.loads(_pr_cargo.read_text(encoding="utf-8"))
         except Exception as exc:
-            add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"failed to parse Cargo.toml: {exc}")
+            add_finding("push-relay-boundary", "clients/mobile/push-relay/Cargo.toml", f"failed to parse Cargo.toml: {exc}")
             _pr_data = None
         if isinstance(_pr_data, dict):
             _pr_ws = _pr_data.get("workspace")
             if not isinstance(_pr_ws, dict):
-                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", "mobile/push-relay/Cargo.toml must declare a standalone [workspace] table")
+                add_finding("push-relay-boundary", "clients/mobile/push-relay/Cargo.toml", "clients/mobile/push-relay/Cargo.toml must declare a standalone [workspace] table")
             else:
                 _pr_ws_deps = _pr_ws.get("dependencies", {})
                 if isinstance(_pr_ws_deps, dict):
@@ -2997,17 +3001,17 @@ if not ui_only:
                         _pkg = _dk
                         if isinstance(_dv, dict):
                             if "path" in _dv:
-                                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}`")
+                                add_finding("push-relay-boundary", "clients/mobile/push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}`")
                             if "git" in _dv:
-                                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use a `git` source")
+                                add_finding("push-relay-boundary", "clients/mobile/push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use a `git` source")
                             if _dv.get("version") == "*":
-                                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
+                                add_finding("push-relay-boundary", "clients/mobile/push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
                             if isinstance(_dv.get("package"), str) and _dv["package"]:
                                 _pkg = _dv["package"]
                         elif isinstance(_dv, str) and _dv.strip() == "*":
-                            add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
+                            add_finding("push-relay-boundary", "clients/mobile/push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
                         if _pkg not in _AUDITED_PUSH_RELAY_CRATES:
-                            add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"unaudited push-relay dependency `{_pkg}`")
+                            add_finding("push-relay-boundary", "clients/mobile/push-relay/Cargo.toml", f"unaudited push-relay dependency `{_pkg}`")
             _pr_dep_containers: list[tuple[str, dict]] = [("", _pr_data)]
             _pr_targets = _pr_data.get("target")
             if isinstance(_pr_targets, dict):
@@ -3020,7 +3024,7 @@ if not ui_only:
                     if isinstance(_stbl, dict):
                         for _dk, _dv in sorted(_stbl.items()):
                             if isinstance(_dv, dict) and "path" in _dv:
-                                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}` in [{_prefix}{_sec}]")
+                                add_finding("push-relay-boundary", "clients/mobile/push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}` in [{_prefix}{_sec}]")
     if push_relay_dir.is_dir():
         for _pr_bf in sorted(push_relay_dir.rglob("BUILD")):
             if any(part in ("target", "node_modules", ".git") for part in _pr_bf.parts):
@@ -3030,7 +3034,7 @@ if not ui_only:
                 _escapes_push_relay(_pr_bf.parent, _rm.group(1))
                 for _rm in _PUSH_RELAY_REV_BUILD_REL_RE.finditer(_pr_btxt)
             ):
-                add_finding("push-relay-boundary", _pr_bf.relative_to(root).as_posix(), "mobile/push-relay/ BUILD must not depend on core/imp/packages/ui/tools/eval/mobile")
+                add_finding("push-relay-boundary", _pr_bf.relative_to(root).as_posix(), "clients/mobile/push-relay/ BUILD must not depend on core/imp/packages/ui/tools/eval/mobile")
         for _pr_rs, _pr_rel in walk_files((push_relay_dir,), (".rs",)):
             _pr_txt = _pr_rs.read_text(encoding="utf-8", errors="ignore")
             if "../" not in _pr_txt:
@@ -3040,13 +3044,13 @@ if not ui_only:
                     _escapes_push_relay(_pr_rs.parent, _rm.group(1) or _rm.group(2))
                     for _rm in _PUSH_RELAY_REV_RS_RE.finditer(strip_line_comment(_pline))
                 ):
-                    add_finding("push-relay-boundary", f"{_pr_rel}:{_pln}", "mobile/push-relay/ must not include files outside mobile/push-relay/")
+                    add_finding("push-relay-boundary", f"{_pr_rel}:{_pln}", "clients/mobile/push-relay/ must not include files outside clients/mobile/push-relay/")
 
 # @doctor-section:ui-begin
-# 10d: token-and-primitive-purity (zero rogue tablists, zero !important, zero raw #hex in ESM slices + plugins/*/ui + mobile/src)
-TABLIST_ALLOW_FILES = frozenset({"ui/components/tabs.ts"})
-# Also forbid raw native <select>/<option>/<optgroup> outside ui/components/select.ts.
-SELECT_ALLOW_FILES = frozenset({"ui/components/select.ts"})
+# 10d: token-and-primitive-purity (zero rogue tablists, zero !important, zero raw #hex in ESM slices + plugins/*/ui + clients/mobile/src)
+TABLIST_ALLOW_FILES = frozenset({"clients/web/components/tabs.ts"})
+# Also forbid raw native <select>/<option>/<optgroup> outside clients/web/components/select.ts.
+SELECT_ALLOW_FILES = frozenset({"clients/web/components/select.ts"})
 _RAW_SELECT_TS_RE = re.compile(
     r"""\bcreateElement\s*\(\s*['"`](?:select|option|optgroup)['"`]"""
     r"""|\bcreateElementNS\s*\([^,)]*,\s*['"`](?:select|option|optgroup)['"`]"""
@@ -3130,7 +3134,7 @@ _plugin_ui_ts_posix_prod = [
     p for p, _ in _plugin_ui_ts_all if "/dist/" not in p.as_posix() and "/tests/" not in p.as_posix()
 ]
 for ts_file in sorted(
-    [p for sub in ("ui/core", "ui/components", "mobile/src") for p in _fe_ts_by_rel.get(sub, ())]
+    [p for sub in ("clients/web/core", "clients/web/components", "clients/mobile/src") for p in _fe_ts_by_rel.get(sub, ())]
     + _plugin_ui_ts_posix_prod
 ):
     rel = ts_file.relative_to(root).as_posix()
@@ -3144,7 +3148,7 @@ for ts_file in sorted(
                 continue
             code = strip_line_comment(line)
             if has_tab and "tablist" in code and _TABLIST_ROLE_RE.search(code):
-                add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "rogue `role=\"tablist\"` outside ui/components/tabs.ts")
+                add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "rogue `role=\"tablist\"` outside clients/web/components/tabs.ts")
             if has_imp and "!important" in code:
                 add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "forbidden `!important` in ESM UI source")
             if has_hex and "#" in code and _RAW_HEX_COLOR_RE.search(code):
@@ -3169,10 +3173,10 @@ for ts_file in sorted(
                 add_finding(
                     "token-and-primitive-purity",
                     f"{rel}:{lineno}",
-                    "raw native `<select>`/`<option>`/`<optgroup>` forbidden outside ui/components/select.ts; use `<imp-select>`",
+                    "raw native `<select>`/`<option>`/`<optgroup>` forbidden outside clients/web/components/select.ts; use `<imp-select>`",
                 )
 for html_file in sorted(
-    [p for sub in ("ui/core", "ui/components") if (root / sub).is_dir() for p in (root / sub).rglob("*.html")]
+    [p for sub in ("clients/web/core", "clients/web/components") if (root / sub).is_dir() for p in (root / sub).rglob("*.html")]
     + [p for pui in plugin_ui_dirs for p in pui.rglob("*.html")]
 ):
     rel = html_file.relative_to(root).as_posix()
@@ -3189,7 +3193,7 @@ for html_file in sorted(
         add_finding(
             "token-and-primitive-purity",
             f"{rel}:{lineno}",
-            "raw native `<select>`/`<option>`/`<optgroup>` forbidden outside ui/components/select.ts; use `<imp-select>`",
+            "raw native `<select>`/`<option>`/`<optgroup>` forbidden outside clients/web/components/select.ts; use `<imp-select>`",
         )
 
 # 10d-motion: 120Hz compositor-only CSS contract across v2 theme, components, gallery & plugins
@@ -3460,7 +3464,7 @@ for css_path in _v2_motion_css:
             add_finding(
                 "ui-density-budget",
                 f"{rel_css}:{_ln}",
-                f"stale `[data-density]` selector `{_sel}`; scale via numeric `--imp-density` (ui/theme/tokens.css)",
+                f"stale `[data-density]` selector `{_sel}`; scale via numeric `--imp-density` (clients/web/theme/tokens.css)",
             )
         for _mk in _DENSITY_KICKER_RE.finditer(_sel):
             _kcls = _mk.group(0)
@@ -3488,7 +3492,7 @@ for css_path in _v2_motion_css:
                         f"{rel_css}:{_ln}",
                         f"raw `{_mf.group(0)}` ({_fpx:.2f}px) is below the 11px `--imp-fs-2xs` floor",
                     )
-        _in_touch = rel_css.startswith("mobile/") or any(_DENSITY_TOUCH_MEDIA_RE.search(a) for a in _anc)
+        _in_touch = rel_css.startswith("clients/mobile/") or any(_DENSITY_TOUCH_MEDIA_RE.search(a) for a in _anc)
         if "badge" in _sel or "--imp-touch-min" in _body:
             _decls = [d.strip() for d in _body.split(";") if d.strip()]
             for _part in _parts:
@@ -3543,7 +3547,7 @@ for css_path in _v2_motion_css:
                         )
 
 # 10d-scroll: deterministic static CSS scrollability contract (mirrors
-# ui/tests/scroll_contract.test.ts and catches regressions even without node).
+# clients/web/tests/scroll_contract.test.ts and catches regressions even without node).
 _SCROLL_SKIP_DIRS = frozenset({"dist", "tests", "__tests__", "gallery", "node_modules", "target"})
 _SCROLL_Y_RE = re.compile(r"(?:^|[;\s])overflow(?:-y|-block)\s*:\s*(?:auto|scroll)\b", re.I)
 _SCROLL_X_RE = re.compile(r"(?:^|[;\s])overflow(?:-x|-inline)\s*:\s*(?:auto|scroll)\b", re.I)
@@ -3580,7 +3584,7 @@ for _cp in _scroll_css_files:
     _srel = _cp.relative_to(root).as_posix()
     _sraw = _cp.read_text(encoding="utf-8", errors="ignore")
     _is_plugin_css = _srel.startswith("packages/")
-    _is_overlay_css = _srel in ("ui/components/drawer.css", "ui/components/sheet.css")
+    _is_overlay_css = _srel in ("clients/web/components/drawer.css", "clients/web/components/sheet.css")
     if (
         "overflow" not in _sraw
         and not (_is_overlay_css and "flex-shrink" in _sraw)
@@ -4329,7 +4333,7 @@ if (root / "specs" / "visual-style.md").is_file():
 
 # 10d-interaction: ui-interaction-contract (deterministic <1s static guard for
 # overlay trigger/toggle anti-patterns in plugins/*/ui/ production TS; mirrors
-# ui/skills/design-ui/references/interactions-and-motion.md section 3 and ui/tests/interaction_roundtrip.ts;
+# clients/web/skills/design-ui/references/interactions-and-motion.md section 3 and clients/web/tests/interaction_roundtrip.ts;
 # zero legacy baseline).
 _IC_REF_PAT = r"(?:this\.#?[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_$][A-Za-z0-9_$]*)"
 _IC_CREATE_OV_RE = re.compile(
@@ -4833,7 +4837,7 @@ for _dc_cp in _dc_css_files:
 _dc_ts_files: list[tuple[Path, str]] = []
 _dc_comp_ts = ui_dir / "components" / "decision_card.ts"
 if _dc_comp_ts.is_file():
-    _dc_ts_files.append((_dc_comp_ts, "ui/components/decision_card.ts"))
+    _dc_ts_files.append((_dc_comp_ts, "clients/web/components/decision_card.ts"))
 _dc_ts_files.extend(_plugin_ui_ts_prod)
 for _dc_ts, _dc_rel in _dc_ts_files:
     if _dc_rel.endswith(".d.ts") or "/__tests__/" in f"/{_dc_rel}" or "/node_modules/" in f"/{_dc_rel}":
@@ -4951,9 +4955,9 @@ if doors_ts.is_file():
     dtxt = doors_ts.read_text(encoding="utf-8", errors="ignore")
     for req_sym in ("DoorClass", "sealConfirmHandler", "clampTaintedManifest", "canRead", "canWrite"):
         if req_sym not in dtxt:
-            add_finding("api-and-door-parity", "ui/core/doors.ts", f"missing required v2 door contract `{req_sym}`")
+            add_finding("api-and-door-parity", "clients/web/core/doors.ts", f"missing required v2 door contract `{req_sym}`")
 
-for esm_sub in ("ui/components", "ui/theme"):
+for esm_sub in ("clients/web/components", "clients/web/theme"):
     p_sub = root / esm_sub
     if not p_sub.is_dir():
         continue
@@ -4996,12 +5000,12 @@ if server_api_routes:
     )
     # Strict monotonic frozen cap on retired-v1 dual-mode TS fallback literals (W5.3) until the
     # dedicated post-W5.3 TS cleanup strips legacy v1 client branches. Only applies when
-    # packages/store_http/src is present so synthetic ui/src-only test workspaces hard-fail all
+    # packages/store_http/src is present so synthetic clients/web/src-only test workspaces hard-fail all
     # unknown client routes.
     _MAX_RETIRED_V1_API_LITERALS = 318
     _retired_v1_hits: list[tuple[str, str]] = []
     for ts_file in sorted(
-        [p for ts_sub in ("ui/core", "ui/components", "ui/theme") for p in _fe_ts_by_rel.get(ts_sub, ())]
+        [p for ts_sub in ("clients/web/core", "clients/web/components", "clients/web/theme") for p in _fe_ts_by_rel.get(ts_sub, ())]
         + _plugin_ui_ts_posix_prod
     ):
         txt = ts_file.read_text(encoding="utf-8", errors="ignore")
@@ -5041,8 +5045,8 @@ else:
     fmap_txt = ui_fmap_md.read_text(encoding="utf-8")
     for sub in ("theme", "core", "components", "static", "skills"):
         sdir = ui_dir / sub
-        if sdir.is_dir() and f"ui/{sub}/" not in fmap_txt:
-            add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing inventory coverage for `ui/{sub}/`")
+        if sdir.is_dir() and f"clients/web/{sub}/" not in fmap_txt:
+            add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing inventory coverage for `clients/web/{sub}/`")
     for plug_ui in sorted(plugins_dir.glob("*/ui")):
         if plug_ui.is_dir() and not _is_codegen_only_pkg_ui(plug_ui):
             plug_ui_rel = plug_ui.relative_to(root).as_posix() + "/"
@@ -5051,9 +5055,9 @@ else:
     ui_core_dir = ui_dir / "core"
     if ui_core_dir.is_dir():
         for core_sub in sorted(d.name for d in ui_core_dir.iterdir() if d.is_dir() and d.name != "dist"):
-            if f"ui/core/{core_sub}/" not in fmap_txt:
-                add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing core runtime module `ui/core/{core_sub}/`")
-    for m_path in re.finditer(r"`((?:ui|packages|plugins|skills)/[a-zA-Z0-9_./-]+)`", fmap_txt):
+            if f"clients/web/core/{core_sub}/" not in fmap_txt:
+                add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing core runtime module `clients/web/core/{core_sub}/`")
+    for m_path in re.finditer(r"`((?:clients|ui|packages|plugins|skills)/[a-zA-Z0-9_./-]+)`", fmap_txt):
         cited = m_path.group(1).rstrip("/")
         if "*" in cited or ".." in cited:
             continue
@@ -5180,7 +5184,7 @@ def minify_js_bytes(src: str) -> bytes:
         _MINIFY_JS_CACHE[src] = cached
     return cached
 
-# Collect v2 @imp/core ESM outputs across ui/core/dist/**/*.js and ui/core/*/dist/*.js.
+# Collect v2 @imp/core ESM outputs across clients/web/core/dist/**/*.js and clients/web/core/*/dist/*.js.
 v2_core_map: dict[str, Path] = {}
 core_dist_dir = ui_dir / "core" / "dist"
 if core_dist_dir.is_dir():
@@ -5201,9 +5205,9 @@ if core_src_dir.is_dir():
                 continue
             v2_core_map.setdefault(rel_c, p)
 
-# Unmangled comment/whitespace-stripped budgets (ui/SPEC.md §1.2 & §8.4; zero-bundler tsc build does
+# Unmangled comment/whitespace-stripped budgets (clients/web/SPEC.md §1.2 & §8.4; zero-bundler tsc build does
 # not mangle identifiers; excludes legacy pre-M6 files, plot_math.js, sw.js, and transports/memory.js):
-#   - per-module ui/core/dist/**/*.js      <= 12 KiB (12 * 1024 B) stripped-gz (incl. state.js)
+#   - per-module clients/web/core/dist/**/*.js      <= 12 KiB (12 * 1024 B) stripped-gz (incl. state.js)
 #   - main-thread 28-module @imp/core      <= 116 KiB (116 * 1024 B) joint stripped-gz (excl. off-main-thread host/sse_worker.js)
 #   - cumulative 29-module @imp/core       <= 124 KiB (124 * 1024 B) joint stripped-gz (incl. lazy & host/sse_worker.js)
 OFF_MAIN_THREAD_CORE_REL = frozenset({"host/sse_worker.js"})
@@ -5220,7 +5224,7 @@ for rel_c in sorted(v2_core_map):
         add_finding(
             "bundle-and-supply-chain",
             p.relative_to(root).as_posix(),
-            f"@imp/core module '{rel_c}' {mod_gz}B stripped-gz exceeds 12KiB ({CORE_MODULE_BUDGET_GZ}B) per-module budget (ui/SPEC.md §1.2)",
+            f"@imp/core module '{rel_c}' {mod_gz}B stripped-gz exceeds 12KiB ({CORE_MODULE_BUDGET_GZ}B) per-module budget (clients/web/SPEC.md §1.2)",
         )
 
 v2_core_main_gz_bytes = (
@@ -5231,7 +5235,7 @@ v2_core_main_gz_bytes = (
 if v2_core_main_gz_bytes > CORE_MAIN_THREAD_BUDGET_GZ:
     add_finding(
         "bundle-and-supply-chain",
-        "ui/core/dist/",
+        "clients/web/core/dist/",
         f"@imp/core main-thread unmangled-stripped bundle {v2_core_main_gz_bytes}B gz exceeds 116KiB ({CORE_MAIN_THREAD_BUDGET_GZ}B) budget (excl. host/sse_worker.js; specs/offline.md §1)",
     )
 
@@ -5243,11 +5247,11 @@ v2_core_gz_bytes = (
 if v2_core_gz_bytes > CORE_TOTAL_BUDGET_GZ:
     add_finding(
         "bundle-and-supply-chain",
-        "ui/core/dist/",
-        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 124KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2)",
+        "clients/web/core/dist/",
+        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 124KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (clients/web/SPEC.md §1.2)",
     )
 
-# Flagship Exemplar #12 hard budget: <imp-plot> (plot.js + plot.css) + plot_math.js <= 18 KiB stripped-gz (ui/SPEC.md §1.2, §7.2.2, §8.4).
+# Flagship Exemplar #12 hard budget: <imp-plot> (plot.js + plot.css) + plot_math.js <= 18 KiB stripped-gz (clients/web/SPEC.md §1.2, §7.2.2, §8.4).
 PLOT_TOTAL_BUDGET_GZ = 18 * 1024
 plot_math_js = ui_dir / "core" / "dist" / "plot_math.js"
 plot_comp_js = ui_dir / "components" / "dist" / "plot.js"
@@ -5261,11 +5265,11 @@ if plot_math_js.is_file() and plot_comp_js.is_file() and plot_comp_css.is_file()
     if plot_total_gz > PLOT_TOTAL_BUDGET_GZ:
         add_finding(
             "bundle-and-supply-chain",
-            "ui/components/dist/plot.js",
-            f"<imp-plot> (plot.js + plot.css) + plot_math.js {plot_total_gz}B stripped-gz exceeds 18KiB ({PLOT_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2, §7.2.2)",
+            "clients/web/components/dist/plot.js",
+            f"<imp-plot> (plot.js + plot.css) + plot_math.js {plot_total_gz}B stripped-gz exceeds 18KiB ({PLOT_TOTAL_BUDGET_GZ}B) budget (clients/web/SPEC.md §1.2, §7.2.2)",
         )
 
-# Per-module <= 12 KiB unmangled-stripped gz gate across v2 @imp/components (.js & paired .css; ui/SPEC.md §1.2).
+# Per-module <= 12 KiB unmangled-stripped gz gate across v2 @imp/components (.js & paired .css; clients/web/SPEC.md §1.2).
 comp_src_dir = ui_dir / "components"
 comp_dist_dir = comp_src_dir / "dist"
 if comp_dist_dir.is_dir():
@@ -5292,7 +5296,7 @@ if comp_dist_dir.is_dir():
 
 
 # Hard gzipped budgets for theme.css (<= 4 KiB), boot.css (<= 8 KiB), & critical boot pack (<= 30 KiB)
-# plus deterministic asset_manifest.json + embedded_assets.in integrity gate (ui/SPEC.md §1.2 & §8.4).
+# plus deterministic asset_manifest.json + embedded_assets.in integrity gate (clients/web/SPEC.md §1.2 & §8.4).
 has_v2_theme = (ui_dir / "theme" / "tokens.css").is_file()
 packed_theme_css = ui_dir / "dist" / "theme.css"
 packed_boot_css = ui_dir / "dist" / "boot.css"
@@ -5307,19 +5311,19 @@ if packed_theme_css.is_file():
     if theme_css_gz > 4 * 1024:
         add_finding(
             "bundle-and-supply-chain",
-            "ui/dist/theme.css",
-            f"packed theme.css {theme_css_gz}B gz exceeds 4KiB ({4 * 1024}B) budget (ui/SPEC.md §1.2)",
+            "clients/web/dist/theme.css",
+            f"packed theme.css {theme_css_gz}B gz exceeds 4KiB ({4 * 1024}B) budget (clients/web/SPEC.md §1.2)",
         )
 elif has_v2_theme:
-    add_finding("bundle-and-supply-chain", "ui/dist/theme.css", "missing packed ui/dist/theme.css (run ui/scripts/build_frontend.sh)")
+    add_finding("bundle-and-supply-chain", "clients/web/dist/theme.css", "missing packed clients/web/dist/theme.css (run clients/web/scripts/build_frontend.sh)")
 
 if packed_boot_css.is_file():
     boot_css_gz = len(gzip.compress(packed_boot_css.read_bytes(), compresslevel=9, mtime=0))
     if boot_css_gz > 8 * 1024:
         add_finding(
             "bundle-and-supply-chain",
-            "ui/dist/boot.css",
-            f"packed boot.css {boot_css_gz}B gz exceeds 8KiB ({8 * 1024}B) budget (ui/SPEC.md §1.2)",
+            "clients/web/dist/boot.css",
+            f"packed boot.css {boot_css_gz}B gz exceeds 8KiB ({8 * 1024}B) budget (clients/web/SPEC.md §1.2)",
         )
 
 if packed_boot_js.is_file():
@@ -5339,11 +5343,11 @@ if packed_boot_js.is_file():
     if critical_boot_gz > 30 * 1024:
         add_finding(
             "bundle-and-supply-chain",
-            "ui/dist/boot.js",
-            f"critical boot pack {critical_boot_gz}B gz exceeds 30KiB ({30 * 1024}B) budget (ui/SPEC.md §1.2)",
+            "clients/web/dist/boot.js",
+            f"critical boot pack {critical_boot_gz}B gz exceeds 30KiB ({30 * 1024}B) budget (clients/web/SPEC.md §1.2)",
         )
 elif has_v2_theme:
-    add_finding("bundle-and-supply-chain", "ui/dist/boot.js", "missing packed ui/dist/boot.js (run ui/scripts/build_frontend.sh)")
+    add_finding("bundle-and-supply-chain", "clients/web/dist/boot.js", "missing packed clients/web/dist/boot.js (run clients/web/scripts/build_frontend.sh)")
 
 if packed_manifest.is_file():
     try:
@@ -5351,23 +5355,23 @@ if packed_manifest.is_file():
         mhash = mdata.get("asset_manifest_hash", "")
         massets = mdata.get("assets", {})
         if not (isinstance(mhash, str) and re.fullmatch(r"[0-9a-f]{16}", mhash)) or mdata.get("ui_version") != mhash:
-            add_finding("bundle-and-supply-chain", "ui/dist/asset_manifest.json", "asset_manifest_hash/ui_version must be matching 16-hex SHA-256 prefix")
+            add_finding("bundle-and-supply-chain", "clients/web/dist/asset_manifest.json", "asset_manifest_hash/ui_version must be matching 16-hex SHA-256 prefix")
         elif isinstance(massets, dict) and massets and compute_asset_manifest_hash(massets) != mhash:
-            add_finding("bundle-and-supply-chain", "ui/dist/asset_manifest.json", f"asset_manifest_hash '{mhash}' does not match canonical hash of assets table")
+            add_finding("bundle-and-supply-chain", "clients/web/dist/asset_manifest.json", f"asset_manifest_hash '{mhash}' does not match canonical hash of assets table")
         if not isinstance(massets, dict) or "ui/boot.js" not in massets or "ui/theme.css" not in massets:
-            add_finding("bundle-and-supply-chain", "ui/dist/asset_manifest.json", "asset_manifest.json must declare ui/boot.js and ui/theme.css")
+            add_finding("bundle-and-supply-chain", "clients/web/dist/asset_manifest.json", "asset_manifest.json must declare ui/boot.js and ui/theme.css")
         elif any(not k.startswith("ui/") or k.startswith("ui/gallery/") or ".." in k.split("/") for k in massets):
-            add_finding("bundle-and-supply-chain", "ui/dist/asset_manifest.json", "asset_manifest.json must contain strictly non-gallery ui/* assets")
+            add_finding("bundle-and-supply-chain", "clients/web/dist/asset_manifest.json", "asset_manifest.json must contain strictly non-gallery ui/* assets")
         elif packed_embedded.is_file():
             emb_keys = set(re.findall(r'path:\s*"([^"]+)"', packed_embedded.read_text(encoding="utf-8")))
             if emb_keys != set(massets):
-                add_finding("bundle-and-supply-chain", "ui/dist/embedded_assets.in", "embedded_assets.in keys drifted from asset_manifest.json (run ui/scripts/build_frontend.sh)")
+                add_finding("bundle-and-supply-chain", "clients/web/dist/embedded_assets.in", "embedded_assets.in keys drifted from asset_manifest.json (run clients/web/scripts/build_frontend.sh)")
         elif has_v2_theme:
-            add_finding("bundle-and-supply-chain", "ui/dist/embedded_assets.in", "missing ui/dist/embedded_assets.in (run ui/scripts/build_frontend.sh)")
+            add_finding("bundle-and-supply-chain", "clients/web/dist/embedded_assets.in", "missing clients/web/dist/embedded_assets.in (run clients/web/scripts/build_frontend.sh)")
     except Exception as exc:
-        add_finding("bundle-and-supply-chain", "ui/dist/asset_manifest.json", f"invalid asset_manifest.json: {exc}")
+        add_finding("bundle-and-supply-chain", "clients/web/dist/asset_manifest.json", f"invalid asset_manifest.json: {exc}")
 elif has_v2_theme:
-    add_finding("bundle-and-supply-chain", "ui/dist/asset_manifest.json", "missing ui/dist/asset_manifest.json (run ui/scripts/build_frontend.sh)")
+    add_finding("bundle-and-supply-chain", "clients/web/dist/asset_manifest.json", "missing clients/web/dist/asset_manifest.json (run clients/web/scripts/build_frontend.sh)")
 
 # Shift-left plugin UI <= 12 KiB (12,288 B) raw-gz per-module cap (matching
 # plugins/{swarm,diff,views}/ui/tests/*.test.ts) and strict 1:1 [ui].assets parity.
@@ -5605,7 +5609,7 @@ if plugins_dir.is_dir():
             if key in emb_paths:
                 add_finding("plugin-embedded-ui-assets", rel_pack, f"duplicate ASSETS key `{key}`")
             emb_paths.add(key)
-            expected_inc = f"../../../../packages/{pname}/{key}"
+            expected_inc = f"../../../../../packages/{pname}/{key}"
             if inc != expected_inc:
                 add_finding(
                     "plugin-embedded-ui-assets",
@@ -5673,7 +5677,7 @@ if plugins_dir.is_dir():
                     add_finding(
                         "plugin-embedded-ui-assets",
                         f"packages/{pname}/ui/dist",
-                        f"missing embedded fallback pack `ui/embedded_assets/src/plugins/{pname}.rs`",
+                        f"missing embedded fallback pack `clients/web/embedded_assets/src/plugins/{pname}.rs`",
                     )
     for plib in (sorted(plugins_dir.glob("*/src/lib.rs")) if plugins_dir.is_dir() else ()):
         rel_lib = plib.relative_to(root).as_posix()
@@ -5684,7 +5688,7 @@ if plugins_dir.is_dir():
             add_finding(
                 "plugin-embedded-ui-assets",
                 rel_lib,
-                "legacy `EMBEDDED_UI_ASSETS` is forbidden in `packages/*/src/lib.rs`; register pack under `ui/embedded_assets/src/plugins/`",
+                "legacy `EMBEDDED_UI_ASSETS` is forbidden in `packages/*/src/lib.rs`; register pack under `clients/web/embedded_assets/src/plugins/`",
             )
 
 # @doctor-section:ui-begin
@@ -5705,13 +5709,13 @@ if frame_rs.is_file():
     ):
         add_finding(
             "bundle-and-supply-chain",
-            "ui/src/frame.rs",
+            "clients/web/src/frame.rs",
             "build_frame_csp_with_base_path must enforce `default-src 'none'`, `connect-src 'none'`, `sandbox allow-scripts`, and omit `blob:`",
         )
 
 # Retired `/widget_frame` route & legacy `window.IMP_WIDGET` guard (specs/blocks.md §9.1(2)-(3)).
 # @doctor-section:ui-end
-# Scans `ui/src/` and `plugins/` only: fail-closed deny-lists in `ui/core/sw.ts` and `mobile/`
+# Scans `clients/web/src/` and `plugins/` only: fail-closed deny-lists in `clients/web/core/sw.ts` and `clients/mobile/`
 # stay intact for older servers, and protected `imp/` awaits its separate owner-approved §9.1(5) change.
 _RETIRED_WIDGET_FRAME_RE = re.compile(
     r"/widget_frame(?![A-Za-z0-9_])"
@@ -5726,12 +5730,12 @@ _RETIRED_WIDGET_FRAME_ALLOW: dict[str, frozenset[str]] = {
     # Fail-closed iOS offline shell-warmer rejection test (specs/blocks.md §9.1(3)).
     "packages/workbench/ui/tests/ios_shell_warm.test.ts": frozenset({"/widget_frame"}),
     # Negative rejection fixture proving surface_verify blocks legacy bridge calls.
-    "ui/src/surface_verify_test.rs": frozenset({"window.IMP_WIDGET"}),
+    "clients/web/src/surface_verify_test.rs": frozenset({"window.IMP_WIDGET"}),
 }
 _wf_candidates: list[tuple[str, str]] = []
 if diff_scoped:
     for _wf_rel in sorted(_diff_files):
-        if not _wf_rel.startswith(("ui/src/", "packages/")):
+        if not _wf_rel.startswith(("clients/web/src/", "packages/")):
             continue
         if any(seg in _RETIRED_WIDGET_FRAME_SKIP_DIRS for seg in _wf_rel.split("/")[:-1]):
             continue
@@ -5741,7 +5745,7 @@ if diff_scoped:
         if _wf_p.is_file() and not _wf_p.is_symlink():
             _wf_candidates.append((_wf_rel, str(_wf_p)))
 else:
-    for _wf_root, _wf_prefix in ((ui_dir / "src", "ui/src"), (plugins_dir, "packages")):
+    for _wf_root, _wf_prefix in ((ui_dir / "src", "clients/web/src"), (plugins_dir, "packages")):
         if not _wf_root.is_dir():
             continue
         _wf_stack = [(str(_wf_root), _wf_prefix)]
@@ -5771,7 +5775,7 @@ def _scan_retired_widget_frame(item: tuple[str, str]) -> list[tuple[str, str]]:
             _tok = _m.group(0)
             # Fail-closed SPA-fallback 404 denylist in StaticUiHost (never allows .route()).
             if (
-                _rel == "ui/src/static_host.rs"
+                _rel == "clients/web/src/static_host.rs"
                 and _tok == "/widget_frame"
                 and _line.lstrip().startswith("let masked = [")
                 and ".route(" not in _line
@@ -6441,7 +6445,7 @@ def _wb_check_pages_and_isolation() -> None:
 
 _wb_check_pages_and_isolation()
 
-# Keep embedded `ui/dist/**` isolated in the zero-dep `impromptu_ui_assets` leaf crate so
+# Keep embedded `clients/web/dist/**` isolated in the zero-dep `impromptu_ui_assets` leaf crate so
 # frontend rebuilds get a 100% cache hit on `impromptu_ui` compilation.
 ui_build_file = ui_dir / "BUILD"
 if ui_build_file.is_file():
@@ -6450,7 +6454,7 @@ if ui_build_file.is_file():
     if m_ui_lib and (":ui_dist" in m_ui_lib.group(0) or "impromptu_ui_assets" in m_ui_lib.group(0)):
         add_finding(
             "ui-assets-leaf-isolation",
-            "ui/BUILD",
+            "clients/web/BUILD",
             "`impromptu_ui` rust_library must not depend on `:ui_dist` or `:impromptu_ui_assets`; keep embedded assets in leaf target `impromptu_ui_assets`",
         )
 ui_cargo_toml = ui_dir / "Cargo.toml"
@@ -6461,13 +6465,13 @@ if ui_cargo_toml.is_file():
         if not re.search(r"impromptu_ui_assets\s*=\s*\{[^}]*optional\s*=\s*true", ui_cargo_txt):
             add_finding(
                 "ui-assets-leaf-isolation",
-                "ui/Cargo.toml",
+                "clients/web/Cargo.toml",
                 "`impromptu_ui` [dependencies] may only declare `impromptu_ui_assets` with `optional = true` (required-features on bin); keep library builds asset-free",
             )
 
 _script_sh_files = [
     sh
-    for script_dir in (root / "ui" / "scripts", root / "tools" / "verify")
+    for script_dir in (root / "clients" / "web" / "scripts", root / "tools" / "verify")
     if script_dir.is_dir()
     for sh in sorted(script_dir.glob("*.sh"))
 ]
@@ -6486,8 +6490,8 @@ for sh in _script_sh_files:
             if not re.search(r'^\s*(?:echo|printf)\b', s) and "re.search(" not in s:
                 add_finding("bundle-and-supply-chain", f"{rel}:{lineno}", "networked package install forbidden in build/verifier scripts")
 
-# Shift-left v2 component CSS hygiene & per-module <= 12 KiB stripped-gz budget (ui/SPEC.md §§1.2, 2.2, 5.1, 7.1, 8.4):
-# every v2 `ui/components/*.css` must (a) reference only `--imp-*` tokens defined in `ui/theme/`
+# Shift-left v2 component CSS hygiene & per-module <= 12 KiB stripped-gz budget (clients/web/SPEC.md §§1.2, 2.2, 5.1, 7.1, 8.4):
+# every v2 `clients/web/components/*.css` must (a) reference only `--imp-*` tokens defined in `clients/web/theme/`
 # (allowing component-private `--_*` variables and sealed M3-D public geometry hooks),
 # (b) contain zero physical directional properties (`margin/padding/inset/border-{left,right}`,
 # `border-{top,bottom}-{left,right}-radius`, `left`/`right`, `text-align|float|clear: left|right`),
@@ -6506,9 +6510,9 @@ if v2_theme_dir.is_dir() and v2_comp_dir.is_dir():
         for tline in theme_ts_clean.splitlines():
             theme_imp_tokens.update(re.findall(r"""['"](--imp-[a-z0-9-]+(?<!-))['"]""", strip_line_comment(tline)))
     sealed_comp_geom_vars: dict[str, set[str]] = {
-        "ui/components/plot.css": {"--imp-plot-height"},
-        "ui/components/skeleton.css": {"--imp-skeleton-height", "--imp-skeleton-size", "--imp-skeleton-width"},
-        "ui/components/sparkline.css": {"--imp-sparkline-height", "--imp-sparkline-width"},
+        "clients/web/components/plot.css": {"--imp-plot-height"},
+        "clients/web/components/skeleton.css": {"--imp-skeleton-height", "--imp-skeleton-size", "--imp-skeleton-width"},
+        "clients/web/components/sparkline.css": {"--imp-sparkline-height", "--imp-sparkline-width"},
     }
     phys_css_re = re.compile(
         r"(?<![-\w])(?:"
@@ -6568,12 +6572,12 @@ if v2_theme_dir.is_dir() and v2_comp_dir.is_dir():
                 continue
             if not vname.startswith("--imp-") or vname not in theme_imp_tokens:
                 ln = ns_css.count("\n", 0, vm.start()) + 1
-                add_finding("v2-component-css", f"{rel_css}:{ln}", f"undefined custom property `{vname}` (use a canonical `ui/theme/` `--imp-*` token or component-private `--_*`)")
+                add_finding("v2-component-css", f"{rel_css}:{ln}", f"undefined custom property `{vname}` (use a canonical `clients/web/theme/` `--imp-*` token or component-private `--_*`)")
         for dm in re.finditer(r"(--imp-[A-Za-z0-9_-]+)\s*:", ns_css):
             dname = dm.group(1)
             if dname not in theme_imp_tokens and dname not in allowed_geom:
                 ln = ns_css.count("\n", 0, dm.start()) + 1
-                add_finding("v2-component-css", f"{rel_css}:{ln}", f"undeclared `--imp-*` property `{dname}` (use component-private `--_*` or define in `ui/theme/`)")
+                add_finding("v2-component-css", f"{rel_css}:{ln}", f"undeclared `--imp-*` property `{dname}` (use component-private `--_*` or define in `clients/web/theme/`)")
         for pm in phys_css_re.finditer(ns_css):
             ln = ns_css.count("\n", 0, pm.start()) + 1
             add_finding("v2-component-css", f"{rel_css}:{ln}", f"physical directional CSS `{pm.group(0).strip()}` forbidden in v2 components; use CSS Logical Properties")
@@ -6584,7 +6588,7 @@ if v2_theme_dir.is_dir() and v2_comp_dir.is_dir():
                 add_finding(
                     "bundle-and-supply-chain",
                     comp_js.relative_to(root).as_posix(),
-                    f"v2 component module '{comp_js.name}' {comp_gz}B stripped-gz exceeds 12KiB ({CORE_MODULE_BUDGET_GZ}B) per-module budget (ui/SPEC.md §1.2)",
+                    f"v2 component module '{comp_js.name}' {comp_gz}B stripped-gz exceeds 12KiB ({CORE_MODULE_BUDGET_GZ}B) per-module budget (clients/web/SPEC.md §1.2)",
                 )
 
 # 10h: ui-cdp-coverage-and-guard (v2 core submodules & plugin UIs declare headless Chrome CDP suites + fail-closed IMP_REQUIRE_CDP=1 guard; runtime execution verified in tools/verify/test.sh)
@@ -6605,12 +6609,12 @@ if core_sub_dir.is_dir():
     for mod in sorted(d.name for d in core_sub_dir.iterdir() if d.is_dir() and d.name != "dist"):
         mapped = CORE_SUB_CDP_TESTS.get(mod)
         if not mapped:
-            add_finding("ui-cdp-coverage-and-guard", f"ui/core/{mod}/", f"UI module `ui/core/{mod}` has no mapped headless Chrome CDP test suite in tools/verify/doctor.sh")
+            add_finding("ui-cdp-coverage-and-guard", f"clients/web/core/{mod}/", f"UI module `clients/web/core/{mod}` has no mapped headless Chrome CDP test suite in tools/verify/doctor.sh")
             continue
         for tname in mapped:
             tp = ui_tests_dir / tname
             if not tp.is_file():
-                add_finding("ui-cdp-coverage-and-guard", f"ui/tests/{tname}", f"mapped CDP test for `ui/core/{mod}` does not exist")
+                add_finding("ui-cdp-coverage-and-guard", f"clients/web/tests/{tname}", f"mapped CDP test for `clients/web/core/{mod}` does not exist")
 for pui in plugin_ui_dirs:
     if _is_codegen_only_pkg_ui(pui):
         continue
@@ -6619,7 +6623,7 @@ for pui in plugin_ui_dirs:
         add_finding("ui-cdp-coverage-and-guard", pui.relative_to(root).as_posix(), f"plugin UI `{pui.relative_to(root).as_posix()}` has no `tests/*_cdp.test.ts` headless Chrome suite")
 
 for helper_rel, req_toks in (
-    ("ui/tests/common.rs", ("IMP_REQUIRE_CDP", "require_chrome_or_skip", "Some(77)")),
+    ("clients/web/tests/common.rs", ("IMP_REQUIRE_CDP", "require_chrome_or_skip", "Some(77)")),
 ):
     hp = root / helper_rel
     if not hp.is_file():
@@ -6645,8 +6649,8 @@ if ui_tests_dir.is_dir():
                 add_finding("ui-cdp-coverage-and-guard", rel_t, "silent `sys.exit(0)` on missing websockets bypasses IMP_REQUIRE_CDP; use `sys.exit(77)`")
 
 # 10h-conn: ui-connection-hygiene (hard fail-closed ban on raw sync.lastSeq outside
-# packages/workbench/ui/ & ui/core/, direct new EventSource('/api/events') outside
-# ui/core/host/, and steady-state setInterval /api/* network polling in plugins/*/ui/).
+# packages/workbench/ui/ & clients/web/core/, direct new EventSource('/api/events') outside
+# clients/web/core/host/, and steady-state setInterval /api/* network polling in plugins/*/ui/).
 def _ch_load_mask_ts():
     _sdir = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else (root / "tools" / "verify")
     _pg_dir = _sdir if (_sdir / "_path_guards.py").is_file() else (root / "tools" / "verify")
@@ -6688,8 +6692,8 @@ def _ch_line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
-_CH_SYNC_ALLOW_PREFIXES = ("packages/workbench/ui/", "ui/core/")
-_CH_EVENTSOURCE_ALLOW_PREFIXES = ("ui/core/host/",)
+_CH_SYNC_ALLOW_PREFIXES = ("packages/workbench/ui/", "clients/web/core/")
+_CH_EVENTSOURCE_ALLOW_PREFIXES = ("clients/web/core/host/",)
 _CH_SYNC_ACCESS = r"(?:\s*!)?(?:\s*\??\.\s*(?:value|peek\s*(?:\?\.)?\s*\(\s*\))|\s*\(\s*\))?(?:\s*!)?"
 _CH_SYNC_DIRECT_RE = re.compile(rf"\bsync{_CH_SYNC_ACCESS}\s*\??\.\s*lastSeq\b")
 _CH_SYNC_BRACKET_RE = re.compile(
@@ -6785,10 +6789,10 @@ def _ch_net_fn_closure(ncs: str) -> set[str]:
 
 
 _ch_ts_candidates: list[tuple[Path, str]] = []
-for _ch_sub in ("ui/core", "ui/components", "ui/theme", "mobile/src"):
+for _ch_sub in ("clients/web/core", "clients/web/components", "clients/web/theme", "clients/mobile/src"):
     for _ch_p in _fe_ts_by_rel.get(_ch_sub, ()):
         _ch_ts_candidates.append((_ch_p, _ch_p.relative_to(root).as_posix()))
-for _ch_sub in ("ui/shell", "ui/gallery", "ui/static"):
+for _ch_sub in ("clients/web/shell", "clients/web/gallery", "clients/web/static"):
     _ch_dir = root / _ch_sub
     if _ch_dir.is_dir():
         for _ch_p in sorted(_ch_dir.rglob("*.ts")):
@@ -6825,7 +6829,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
         break
     _ch_nc, _ch_ncs = _ch_mask_ts(_ch_raw)
 
-    # (a) Raw sync.lastSeq reads/subscriptions outside packages/workbench/ui/ and ui/core/.
+    # (a) Raw sync.lastSeq reads/subscriptions outside packages/workbench/ui/ and clients/web/core/.
     if _ch_has_sync and "lastSeq" in _ch_nc:
         _ch_seen_sync: set[int] = set()
 
@@ -6837,7 +6841,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
             add_finding(
                 "ui-connection-hygiene",
                 f"{_ch_rel}:{ln}",
-                f"{why} forbidden outside `packages/workbench/ui/` and `ui/core/`; "
+                f"{why} forbidden outside `packages/workbench/ui/` and `clients/web/core/`; "
                 "use `ctx.subscribeScopedDelta`, `ctx.chromeSummary`, or `sync.storeEpoch`",
             )
 
@@ -6869,7 +6873,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
                 if _ch_ncs[_mu.start():_mu.start() + len(_var)] == _var:
                     _ch_flag_sync(_mu.start(), f"raw `sync['lastSeq']` read via `{_var}` (bound at line {_b_ln})")
 
-    # (b) Direct new EventSource('/api/events') outside ui/core/host/.
+    # (b) Direct new EventSource('/api/events') outside clients/web/core/host/.
     if _ch_has_es and "EventSource" in _ch_ncs:
         _es_matches = list(_CH_NEW_ES_RE.finditer(_ch_ncs))
         if _es_matches:
@@ -6892,7 +6896,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
                     add_finding(
                         "ui-connection-hygiene",
                         f"{_ch_rel}:{_ch_line_of(_ch_raw, _me.start())}",
-                        "direct `new EventSource('/api/events')` forbidden outside `ui/core/host/`; "
+                        "direct `new EventSource('/api/events')` forbidden outside `clients/web/core/host/`; "
                         "share the multiplexed SSE stream via `@imp/core/host/store` or `@imp/core/host/client`",
                     )
 
@@ -7247,12 +7251,12 @@ def _so_check_ui_shortcut_ownership() -> None:
         if (
             "/dist/" in f"/{rel}"
             or "/tests/" in f"/{rel}"
-            or rel.startswith("ui/gallery/fixtures/")
+            or rel.startswith("clients/web/gallery/fixtures/")
             or rel.endswith((".test.ts", ".spec.ts", ".d.ts"))
         ):
             continue
         is_plugin_ui = rel.startswith("packages/") and "/ui/" in rel
-        check_ke = rel != "ui/core/key.ts" and not rel.startswith("packages/workbench/ui/")
+        check_ke = rel != "clients/web/core/key.ts" and not rel.startswith("packages/workbench/ui/")
         raw = p.read_text(encoding="utf-8", errors="ignore")
         has_ke = check_ke and "createKeyEngine" in raw
         has_kd = is_plugin_ui and (
@@ -7614,12 +7618,12 @@ def _so_check_ui_shortcut_ownership() -> None:
 
 _so_check_ui_shortcut_ownership()
 
-# 10h (v2 CEM 2.1.0, /llms.txt, dev fixture parity, 0 prod gallery leaks & <= 30 KiB gz critical boot; ui/SPEC.md §§1.2, 8.4):
+# 10h (v2 CEM 2.1.0, /llms.txt, dev fixture parity, 0 prod gallery leaks & <= 30 KiB gz critical boot; clients/web/SPEC.md §§1.2, 8.4):
 v2_css_stems = sorted(p.stem for p in (ui_dir / "components").glob("*.css")) if (ui_dir / "components").is_dir() else []
 if has_v2_theme and v2_css_stems:
     import hashlib as _hashlib
 
-    for inv_rel in ("ui/tests/invariants.test.ts", "ui/tests/invariants_cdp.test.ts"):
+    for inv_rel in ("clients/web/tests/invariants.test.ts", "clients/web/tests/invariants_cdp.test.ts"):
         if not (root / inv_rel).is_file():
             add_finding("ui-invariant-protected", inv_rel, f"required write-protected UI invariant suite `{inv_rel}` is missing")
 
@@ -7627,8 +7631,8 @@ if has_v2_theme and v2_css_stems:
     if not scroll_contract_script.is_file():
         add_finding(
             "ui-scroll-contract",
-            "ui/tests/scroll_contract.test.ts",
-            "required UI scrollability contract suite `ui/tests/scroll_contract.test.ts` is missing",
+            "clients/web/tests/scroll_contract.test.ts",
+            "required UI scrollability contract suite `clients/web/tests/scroll_contract.test.ts` is missing",
         )
 
     gen_cem_script = ui_dir / "scripts" / "gen_cem.ts"
@@ -7638,11 +7642,11 @@ if has_v2_theme and v2_css_stems:
     iso_ts_re = re.compile(r"\b20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b")
 
     if not gen_cem_script.is_file():
-        add_finding("cem-llms-and-fixture-parity", "ui/scripts/gen_cem.ts", "missing deterministic CEM 2.1.0 + /llms.txt generator")
+        add_finding("cem-llms-and-fixture-parity", "clients/web/scripts/gen_cem.ts", "missing deterministic CEM 2.1.0 + /llms.txt generator")
     if not cem_path.is_file():
-        add_finding("cem-llms-and-fixture-parity", "ui/dist/custom-elements.json", "missing ui/dist/custom-elements.json (run ui/scripts/build_frontend.sh)")
+        add_finding("cem-llms-and-fixture-parity", "clients/web/dist/custom-elements.json", "missing clients/web/dist/custom-elements.json (run clients/web/scripts/build_frontend.sh)")
     if not llms_path.is_file():
-        add_finding("cem-llms-and-fixture-parity", "ui/dist/llms.txt", "missing ui/dist/llms.txt (run ui/scripts/build_frontend.sh)")
+        add_finding("cem-llms-and-fixture-parity", "clients/web/dist/llms.txt", "missing clients/web/dist/llms.txt (run clients/web/scripts/build_frontend.sh)")
 
     # Run gen_cem.ts --check via Node.js >= 22.18 (fail closed if explicit NODE_BIN is invalid).
     explicit_node = os.environ.get("NODE_BIN")
@@ -7651,13 +7655,13 @@ if has_v2_theme and v2_css_stems:
         if not (explicit_node_p.is_file() and os.access(explicit_node_p, os.X_OK)):
             add_finding(
                 "cem-llms-and-fixture-parity",
-                "ui/scripts/gen_cem.ts",
+                "clients/web/scripts/gen_cem.ts",
                 f"explicit NODE_BIN={explicit_node!r} is missing or not executable",
             )
             if scroll_contract_script.is_file():
                 add_finding(
                     "ui-scroll-contract",
-                    "ui/tests/scroll_contract.test.ts",
+                    "clients/web/tests/scroll_contract.test.ts",
                     f"explicit NODE_BIN={explicit_node!r} is missing or not executable",
                 )
             node_bin = None
@@ -7672,7 +7676,7 @@ if has_v2_theme and v2_css_stems:
             )
         if not node_bin and scroll_contract_script.is_file():
             print(
-                "  ⚠ WARN [doctor #10h]: node not in PATH (set NODE_BIN); skipping live ui/tests/scroll_contract.test.ts (enforcing static #10d-scroll CSS checks)",
+                "  ⚠ WARN [doctor #10h]: node not in PATH (set NODE_BIN); skipping live clients/web/tests/scroll_contract.test.ts (enforcing static #10d-scroll CSS checks)",
                 file=sys.stderr,
             )
     if node_bin and gen_cem_script.is_file():
@@ -7726,14 +7730,14 @@ if has_v2_theme and v2_css_stems:
                 if bad_prod:
                     add_finding(
                         "cem-llms-and-fixture-parity",
-                        "ui/dist/asset_manifest.json",
+                        "clients/web/dist/asset_manifest.json",
                         f"dev-only gallery/fixture asset(s) leaked into prod manifest: {bad_prod[:5]}",
                     )
             gdocs = m10h.get("generated_docs")
             if not isinstance(gdocs, dict):
                 add_finding(
                     "cem-llms-and-fixture-parity",
-                    "ui/dist/asset_manifest.json",
+                    "clients/web/dist/asset_manifest.json",
                     "asset_manifest.json missing generated_docs digests for custom-elements.json & llms.txt",
                 )
             else:
@@ -7742,7 +7746,7 @@ if has_v2_theme and v2_css_stems:
                     if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
                         add_finding(
                             "cem-llms-and-fixture-parity",
-                            f"ui/dist/{doc_name}",
+                            f"clients/web/dist/{doc_name}",
                             f"asset_manifest.json missing generated_docs['{doc_name}'] sha256",
                         )
                     elif doc_fp.is_file():
@@ -7751,60 +7755,60 @@ if has_v2_theme and v2_css_stems:
                         if actual_sha != meta["sha256"] or len(raw_doc) != meta.get("bytes"):
                             add_finding(
                                 "cem-llms-and-fixture-parity",
-                                f"ui/dist/{doc_name}",
-                                f"ui/dist/{doc_name} drifted from generated_docs sha256 (run ui/scripts/build_frontend.sh)",
+                                f"clients/web/dist/{doc_name}",
+                                f"clients/web/dist/{doc_name} drifted from generated_docs sha256 (run clients/web/scripts/build_frontend.sh)",
                             )
         except Exception as exc:
-            add_finding("cem-llms-and-fixture-parity", "ui/dist/asset_manifest.json", f"invalid asset_manifest.json: {exc}")
+            add_finding("cem-llms-and-fixture-parity", "clients/web/dist/asset_manifest.json", f"invalid asset_manifest.json: {exc}")
 
     if packed_embedded.is_file():
         emb_txt = packed_embedded.read_text(encoding="utf-8", errors="ignore")
         if "gallery/" in emb_txt or ".fixture." in emb_txt:
-            add_finding("cem-llms-and-fixture-parity", "ui/dist/embedded_assets.in", "dev-only gallery/fixture entry leaked into embedded_assets.in")
+            add_finding("cem-llms-and-fixture-parity", "clients/web/dist/embedded_assets.in", "dev-only gallery/fixture entry leaked into embedded_assets.in")
 
-    # 1:1:1:1 bijection: paired v2 ui/components/<stem>.{ts,css} <-> CEM 2.1.0 <-> llms.txt <-> ui/gallery/fixtures/<stem>.fixture.ts.
+    # 1:1:1:1 bijection: paired v2 clients/web/components/<stem>.{ts,css} <-> CEM 2.1.0 <-> llms.txt <-> clients/web/gallery/fixtures/<stem>.fixture.ts.
     expected_mod_paths = {f"ui/components/{s}.js": s for s in v2_css_stems}
     expected_tags = {s: f"imp-{s.replace('_', '-')}" for s in v2_css_stems}
     for s in v2_css_stems:
         if not (ui_dir / "components" / f"{s}.ts").is_file():
-            add_finding("cem-llms-and-fixture-parity", f"ui/components/{s}.css", f"missing paired ui/components/{s}.ts")
+            add_finding("cem-llms-and-fixture-parity", f"clients/web/components/{s}.css", f"missing paired clients/web/components/{s}.ts")
         if not (fixtures_dir / f"{s}.fixture.ts").is_file():
-            add_finding("cem-llms-and-fixture-parity", f"ui/components/{s}.ts", f"missing dev gallery fixture ui/gallery/fixtures/{s}.fixture.ts")
+            add_finding("cem-llms-and-fixture-parity", f"clients/web/components/{s}.ts", f"missing dev gallery fixture clients/web/gallery/fixtures/{s}.fixture.ts")
     if fixtures_dir.is_dir():
         fix_stems = sorted(p.name[: -len(".fixture.ts")] for p in fixtures_dir.glob("*.fixture.ts"))
         extra_fix = sorted(set(fix_stems) - set(v2_css_stems))
         if extra_fix:
             add_finding(
                 "cem-llms-and-fixture-parity",
-                "ui/gallery/fixtures/",
+                "clients/web/gallery/fixtures/",
                 f"orphan fixture(s) without paired v2 component: {extra_fix[:5]}",
             )
 
     if cem_path.is_file():
         cem_raw = cem_path.read_text(encoding="utf-8", errors="replace")
         if iso_ts_re.search(cem_raw):
-            add_finding("cem-llms-and-fixture-parity", "ui/dist/custom-elements.json", "non-deterministic ISO timestamp found in custom-elements.json")
+            add_finding("cem-llms-and-fixture-parity", "clients/web/dist/custom-elements.json", "non-deterministic ISO timestamp found in custom-elements.json")
         try:
             cem_obj = json.loads(cem_raw)
             if cem_obj.get("schemaVersion") != "2.1.0":
-                add_finding("cem-llms-and-fixture-parity", "ui/dist/custom-elements.json", f"expected CEM schemaVersion '2.1.0', got {cem_obj.get('schemaVersion')!r}")
+                add_finding("cem-llms-and-fixture-parity", "clients/web/dist/custom-elements.json", f"expected CEM schemaVersion '2.1.0', got {cem_obj.get('schemaVersion')!r}")
             cem_mods = cem_obj.get("modules")
             if not isinstance(cem_mods, list):
-                add_finding("cem-llms-and-fixture-parity", "ui/dist/custom-elements.json", "CEM 'modules' must be a list")
+                add_finding("cem-llms-and-fixture-parity", "clients/web/dist/custom-elements.json", "CEM 'modules' must be a list")
             else:
                 seen_paths: dict[str, dict] = {}
                 for mod in cem_mods:
                     mpath = mod.get("path") if isinstance(mod, dict) else None
                     if not isinstance(mpath, str) or mpath in seen_paths:
-                        add_finding("cem-llms-and-fixture-parity", "ui/dist/custom-elements.json", f"invalid or duplicate CEM module path {mpath!r}")
+                        add_finding("cem-llms-and-fixture-parity", "clients/web/dist/custom-elements.json", f"invalid or duplicate CEM module path {mpath!r}")
                         continue
                     seen_paths[mpath] = mod
                 missing_cem = sorted(set(expected_mod_paths) - set(seen_paths))
                 extra_cem = sorted(set(seen_paths) - set(expected_mod_paths))
                 if missing_cem:
-                    add_finding("cem-llms-and-fixture-parity", "ui/dist/custom-elements.json", f"v2 component(s) missing from CEM: {missing_cem[:5]}")
+                    add_finding("cem-llms-and-fixture-parity", "clients/web/dist/custom-elements.json", f"v2 component(s) missing from CEM: {missing_cem[:5]}")
                 if extra_cem:
-                    add_finding("cem-llms-and-fixture-parity", "ui/dist/custom-elements.json", f"non-v2 or legacy module(s) leaked into CEM: {extra_cem[:5]}")
+                    add_finding("cem-llms-and-fixture-parity", "clients/web/dist/custom-elements.json", f"non-v2 or legacy module(s) leaked into CEM: {extra_cem[:5]}")
                 for mpath, s in sorted(expected_mod_paths.items()):
                     mod = seen_paths.get(mpath)
                     if not mod:
@@ -7828,15 +7832,15 @@ if has_v2_theme and v2_css_stems:
                         if src_drv and not drv_meta.get("registered"):
                             add_finding("cem-llms-and-fixture-parity", mpath, f"<{want_tag}> uses attachDrivable/drivable() but CEM drivable.registered is false")
         except Exception as exc:
-            add_finding("cem-llms-and-fixture-parity", "ui/dist/custom-elements.json", f"invalid custom-elements.json: {exc}")
+            add_finding("cem-llms-and-fixture-parity", "clients/web/dist/custom-elements.json", f"invalid custom-elements.json: {exc}")
 
     if llms_path.is_file():
         llms_bytes = llms_path.read_bytes()
         if len(llms_bytes) > 16 * 1024:
-            add_finding("cem-llms-and-fixture-parity", "ui/dist/llms.txt", f"llms.txt {len(llms_bytes)}B exceeds 16KiB ({16 * 1024}B) budget (ui/SPEC.md §1.2)")
+            add_finding("cem-llms-and-fixture-parity", "clients/web/dist/llms.txt", f"llms.txt {len(llms_bytes)}B exceeds 16KiB ({16 * 1024}B) budget (clients/web/SPEC.md §1.2)")
         llms_txt = llms_bytes.decode("utf-8", errors="replace")
         if iso_ts_re.search(llms_txt):
-            add_finding("cem-llms-and-fixture-parity", "ui/dist/llms.txt", "non-deterministic ISO timestamp found in llms.txt")
+            add_finding("cem-llms-and-fixture-parity", "clients/web/dist/llms.txt", "non-deterministic ISO timestamp found in llms.txt")
         llms_entries = dict(re.findall(r"^- `<(imp-[a-z0-9-]+)>` \(`(ui/components/[a-z0-9_]+\.js)`\)", llms_txt, flags=re.M))
         want_llms = {expected_tags[s]: f"ui/components/{s}.js" for s in v2_css_stems}
         if llms_entries != want_llms:
@@ -7844,7 +7848,7 @@ if has_v2_theme and v2_css_stems:
             extra_l = sorted(set(llms_entries) - set(want_llms))
             add_finding(
                 "cem-llms-and-fixture-parity",
-                "ui/dist/llms.txt",
+                "clients/web/dist/llms.txt",
                 f"llms.txt component table drifted from v2 components (missing={miss_l[:5]}, extra={extra_l[:5]})",
             )
         llms_tokens = set(re.findall(r"--imp-[a-z0-9-]+", llms_txt))
@@ -7856,42 +7860,42 @@ if has_v2_theme and v2_css_stems:
                 want_tokens = set(re.findall(r"'(--imp-[a-z0-9-]+)'", m_tok.group(1)))
                 miss_tok = sorted(want_tokens - llms_tokens)
                 if miss_tok:
-                    add_finding("cem-llms-and-fixture-parity", "ui/dist/llms.txt", f"llms.txt missing semantic theme token(s): {miss_tok[:5]}")
-        # D6: single-source generated-doc parity across llms.txt, ui/README.md, and ui/skills/**/*.md.
+                    add_finding("cem-llms-and-fixture-parity", "clients/web/dist/llms.txt", f"llms.txt missing semantic theme token(s): {miss_tok[:5]}")
+        # D6: single-source generated-doc parity across llms.txt, clients/web/README.md, and clients/web/skills/**/*.md.
         for core_js in sorted(set(re.findall(r"^- `(ui/core/[a-z0-9_/]+\.js)`:", llms_txt, flags=re.M))):
-            core_ts = core_js[:-3] + ".ts"
+            core_ts = "clients/web/" + core_js[len("ui/"):-3] + ".ts"
             if not (root / core_ts).is_file():
-                add_finding("docs-generated-parity", "ui/dist/llms.txt", f"listed core module `{core_js}` has no matching `{core_ts}`")
+                add_finding("docs-generated-parity", "clients/web/dist/llms.txt", f"listed core module `{core_js}` has no matching `{core_ts}`")
         m_llms_comp = re.search(r"\b(\d+)\s+<imp-\*>\s+components\b", llms_txt)
         if m_llms_comp and int(m_llms_comp.group(1)) != len(v2_css_stems):
-            add_finding("docs-generated-parity", "ui/dist/llms.txt", f"header claims {m_llms_comp.group(1)} components, expected {len(v2_css_stems)}")
+            add_finding("docs-generated-parity", "clients/web/dist/llms.txt", f"header claims {m_llms_comp.group(1)} components, expected {len(v2_css_stems)}")
         m_llms_tok = re.search(r"\b(\d+)\s+OKLCH\s+tokens\b", llms_txt)
         if want_tokens and m_llms_tok and int(m_llms_tok.group(1)) != len(want_tokens):
-            add_finding("docs-generated-parity", "ui/dist/llms.txt", f"header claims {m_llms_tok.group(1)} OKLCH tokens, expected {len(want_tokens)}")
+            add_finding("docs-generated-parity", "clients/web/dist/llms.txt", f"header claims {m_llms_tok.group(1)} OKLCH tokens, expected {len(want_tokens)}")
         ui_readme = ui_dir / "README.md"
         if ui_readme.is_file():
             ui_rm_txt = ui_readme.read_text(encoding="utf-8", errors="ignore")
             m_rm_comp = re.search(r"\b(\d+)\s+Light-DOM\s+`<imp-\*>`", ui_rm_txt)
             if m_rm_comp and int(m_rm_comp.group(1)) != len(v2_css_stems):
-                add_finding("docs-generated-parity", "ui/README.md", f"claims {m_rm_comp.group(1)} `<imp-*>` components, expected {len(v2_css_stems)} (from gen_cem.ts/llms.txt)")
+                add_finding("docs-generated-parity", "clients/web/README.md", f"claims {m_rm_comp.group(1)} `<imp-*>` components, expected {len(v2_css_stems)} (from gen_cem.ts/llms.txt)")
             m_rm_tok = re.search(r"\b(\d+)\s+semantic\s+OKLCH\s+tokens\b", ui_rm_txt)
             if want_tokens and m_rm_tok and int(m_rm_tok.group(1)) != len(want_tokens):
-                add_finding("docs-generated-parity", "ui/README.md", f"claims {m_rm_tok.group(1)} semantic OKLCH tokens, expected {len(want_tokens)}")
-            for gen_ref in ("ui/scripts/gen_cem.ts", "ui/dist/custom-elements.json", "ui/dist/llms.txt"):
+                add_finding("docs-generated-parity", "clients/web/README.md", f"claims {m_rm_tok.group(1)} semantic OKLCH tokens, expected {len(want_tokens)}")
+            for gen_ref in ("clients/web/scripts/gen_cem.ts", "clients/web/dist/custom-elements.json", "clients/web/dist/llms.txt"):
                 if gen_ref not in ui_rm_txt:
-                    add_finding("docs-generated-parity", "ui/README.md", f"missing single-source generated-doc reference `{gen_ref}`")
+                    add_finding("docs-generated-parity", "clients/web/README.md", f"missing single-source generated-doc reference `{gen_ref}`")
         if (ui_dir / "skills").is_dir() and expected_tags:
             valid_cem_tags = set(expected_tags.values())
             for sk_md in sorted((ui_dir / "skills").rglob("*.md")):
                 sk_rel = sk_md.relative_to(root).as_posix()
                 sk_txt = sk_md.read_text(encoding="utf-8", errors="ignore")
                 for bad_tag in sorted(set(re.findall(r"<(imp-[a-z0-9-]+)", sk_txt)) - valid_cem_tags):
-                    add_finding("docs-generated-parity", sk_rel, f"references unknown `<{bad_tag}>` absent from CEM/llms.txt (ui/scripts/gen_cem.ts)")
+                    add_finding("docs-generated-parity", sk_rel, f"references unknown `<{bad_tag}>` absent from CEM/llms.txt (clients/web/scripts/gen_cem.ts)")
 
-    # Initial boot payload budgets (tools/verify/_js_minify.{minify_js_bytes,minify_css}, gzip -9 mtime=0; ui/SPEC.md §§1.2, 9):
-    #   (i)  Packed initial boot (ui/dist/theme.css + ui/dist/boot.css + ui/dist/boot.js) <= 30,720 B (30 KiB).
-    #   (ii) True BFS transitive static-import <imp-shell> boot closure (ui/dist/theme.css + ui/dist/boot.css
-    #        + ui/components/shell.css + all static ESM imports/re-exports reachable from ui/components/dist/shell.js)
+    # Initial boot payload budgets (tools/verify/_js_minify.{minify_js_bytes,minify_css}, gzip -9 mtime=0; clients/web/SPEC.md §§1.2, 9):
+    #   (i)  Packed initial boot (clients/web/dist/theme.css + clients/web/dist/boot.css + clients/web/dist/boot.js) <= 30,720 B (30 KiB).
+    #   (ii) True BFS transitive static-import <imp-shell> boot closure (clients/web/dist/theme.css + clients/web/dist/boot.css
+    #        + clients/web/components/shell.css + all static ESM imports/re-exports reachable from clients/web/components/dist/shell.js)
     #        <= 30,720 B (30 KiB) per-file and concatenated, with deferred interaction-time `import('./...')`
     #        validated to resolve on disk and rejected if non-literal, top-level/IIFE, or inside eager mount hooks.
     import posixpath as _posixpath
@@ -7903,7 +7907,7 @@ if has_v2_theme and v2_css_stems:
         if packed_boot_total_gz > PACKED_BOOT_MAX_GZ:
             add_finding(
                 "cem-llms-and-fixture-parity",
-                "ui/dist/boot.js",
+                "clients/web/dist/boot.js",
                 f"packed initial boot (theme.css+boot.css+boot.js) {packed_boot_total_gz}B gz exceeds 30KiB ({PACKED_BOOT_MAX_GZ}B) budget",
             )
 
@@ -7926,7 +7930,7 @@ if has_v2_theme and v2_css_stems:
         if not spec.startswith(("./", "../")):
             return None
         nxt_logical = _posixpath.normpath(_posixpath.join(_posixpath.dirname(cur_logical), spec))
-        if not nxt_logical.startswith("ui/") or not nxt_logical.endswith(".js"):
+        if not nxt_logical.startswith("clients/web/") or not nxt_logical.endswith(".js"):
             return None
         nxt_parts = nxt_logical.split("/")
         return "/".join(nxt_parts[:-1] + ["dist", nxt_parts[-1]])
@@ -8087,7 +8091,7 @@ if has_v2_theme and v2_css_stems:
     shell_css = ui_dir / "components" / "shell.css"
     if packed_theme_css.is_file() and packed_boot_css.is_file() and shell_js.is_file() and shell_css.is_file():
         visited_js: set[str] = set()
-        bfs_js: list[str] = ["ui/components/dist/shell.js"]
+        bfs_js: list[str] = ["clients/web/components/dist/shell.js"]
         unresolved_js: list[str] = []
         eager_dyn_js: list[str] = []
         while bfs_js:
@@ -8116,13 +8120,13 @@ if has_v2_theme and v2_css_stems:
         if unresolved_js:
             add_finding(
                 "cem-llms-and-fixture-parity",
-                "ui/components/dist/shell.js",
+                "clients/web/components/dist/shell.js",
                 f"unresolved transitive <imp-shell> ESM import(s): {unresolved_js[:5]}",
             )
         if eager_dyn_js:
             add_finding(
                 "cem-llms-and-fixture-parity",
-                "ui/components/dist/shell.js",
+                "clients/web/components/dist/shell.js",
                 f"eager or non-literal dynamic import(...) in <imp-shell> static boot closure: {eager_dyn_js[:5]}",
             )
         shell_css_bytes = minify_css(shell_css.read_text(encoding="utf-8", errors="ignore")).encode("utf-8")
@@ -8149,17 +8153,17 @@ if has_v2_theme and v2_css_stems:
         if shell_static_gz > SHELL_BOOT_MAX_GZ or shell_concat_gz > SHELL_BOOT_MAX_GZ:
             add_finding(
                 "cem-llms-and-fixture-parity",
-                "ui/components/dist/shell.js",
-                f"<imp-shell> static-import boot closure ({3 + len(visited_js)} files) {shell_static_gz}B per-file / {shell_concat_gz}B concat stripped-gz exceeds 30KiB ({SHELL_BOOT_MAX_GZ}B) budget (ui/SPEC.md §§1.2, 9)",
+                "clients/web/components/dist/shell.js",
+                f"<imp-shell> static-import boot closure ({3 + len(visited_js)} files) {shell_static_gz}B per-file / {shell_concat_gz}B concat stripped-gz exceeds 30KiB ({SHELL_BOOT_MAX_GZ}B) budget (clients/web/SPEC.md §§1.2, 9)",
             )
 
-    # Confirm server routes /llms.txt and /custom-elements.json are mounted in ui/src/server.rs.
+    # Confirm server routes /llms.txt and /custom-elements.json are mounted in clients/web/src/server.rs.
     server_rs_p = ui_dir / "src" / "server.rs"
     if server_rs_p.is_file():
         srv_txt = server_rs_p.read_text(encoding="utf-8", errors="ignore")
         for pub_route in ("/llms.txt", "/custom-elements.json"):
             if f'"{pub_route}"' not in srv_txt:
-                add_finding("cem-llms-and-fixture-parity", "ui/src/server.rs", f"missing GET {pub_route} route in ui/src/server.rs")
+                add_finding("cem-llms-and-fixture-parity", "clients/web/src/server.rs", f"missing GET {pub_route} route in clients/web/src/server.rs")
 
 test_sh = root / "tools" / "verify" / "test.sh"
 if test_sh.is_file():
@@ -8168,7 +8172,7 @@ if test_sh.is_file():
         if tok not in tstxt:
             add_finding("ui-cdp-coverage-and-guard", "tools/verify/test.sh", f"verifier runner missing `{tok}` CDP enforcement")
 
-# 10i (G3): ui-imp-class-coverage (.imp-* DOM classes & .imp-state-pill/.imp-dot/.imp-toast variants vs ui/**/*.css + inline styles)
+# 10i (G3): ui-imp-class-coverage (.imp-* DOM classes & .imp-state-pill/.imp-dot/.imp-toast variants vs clients/web/**/*.css + inline styles)
 if ui_dir.is_dir():
     css_chunks: list[str] = []
     for css_f in sorted(ui_dir.rglob("*.css")):
@@ -8178,7 +8182,7 @@ if ui_dir.is_dir():
     ui_ts_sources: list[tuple[str, str]] = []
     for ts_f in sorted(ui_dir.rglob("*.ts")):
         rel_ts = ts_f.relative_to(root).as_posix()
-        if "/dist/" in rel_ts or rel_ts.endswith(".d.ts") or rel_ts.startswith("ui/tests/"):
+        if "/dist/" in rel_ts or rel_ts.endswith(".d.ts") or rel_ts.startswith("clients/web/tests/"):
             continue
         txt_ts = ts_f.read_text(encoding="utf-8", errors="ignore")
         ui_ts_sources.append((rel_ts, txt_ts))
@@ -8239,7 +8243,7 @@ if ui_dir.is_dir():
                             add_finding(
                                 "ui-imp-class-coverage",
                                 f"{rel_ts}:{lineno}",
-                                f"DOM class `.{t}` has no CSS rule in ui/**/*.css or inline widget styles",
+                                f"DOM class `.{t}` has no CSS rule in clients/web/**/*.css or inline widget styles",
                             )
                     for ti, t in enumerate(toks):
                         if t in VARIANT_BASES and ti + 1 < len(toks):
@@ -8252,7 +8256,7 @@ if ui_dir.is_dir():
                                 add_finding(
                                     "ui-imp-class-coverage",
                                     f"{rel_ts}:{lineno}",
-                                    f"state/variant class `.{t}.{nxt}` has no CSS rule in ui/**/*.css or inline widget styles",
+                                    f"state/variant class `.{t}.{nxt}` has no CSS rule in clients/web/**/*.css or inline widget styles",
                                 )
                 for m_cl in classlist_multi_re.finditer(code):
                     base_c, var_c = m_cl.group(2), m_cl.group(4)
@@ -8260,7 +8264,7 @@ if ui_dir.is_dir():
                         add_finding(
                             "ui-imp-class-coverage",
                             f"{rel_ts}:{lineno}",
-                            f"state/variant class `.{base_c}.{var_c}` has no CSS rule in ui/**/*.css or inline widget styles",
+                            f"state/variant class `.{base_c}.{var_c}` has no CSS rule in clients/web/**/*.css or inline widget styles",
                         )
 
         if "createBadge" in txt_ts:
@@ -8277,7 +8281,7 @@ if ui_dir.is_dir():
                         add_finding(
                             "ui-imp-class-coverage",
                             f"{rel_ts}:{ln}",
-                            f"state badge `.imp-state-pill.{st}` has no CSS rule in ui/**/*.css or inline widget styles",
+                            f"state badge `.imp-state-pill.{st}` has no CSS rule in clients/web/**/*.css or inline widget styles",
                         )
 
         if "createStatusDot" in txt_ts:
@@ -8288,7 +8292,7 @@ if ui_dir.is_dir():
                         add_finding(
                             "ui-imp-class-coverage",
                             f"{rel_ts}:{ln}",
-                            f"status dot `.imp-dot.{st}` has no CSS rule in ui/**/*.css or inline widget styles",
+                            f"status dot `.imp-dot.{st}` has no CSS rule in clients/web/**/*.css or inline widget styles",
                         )
 
 # @doctor-section:ui-end
@@ -8320,7 +8324,7 @@ if not ui_only:
     # 11b: boundary-provider-neutral (OSS kernel/imp/models/store/ui must stay free of hardcoded vendor endpoint URLs)
     vendor_url_re = re.compile(r'https://(?:generativelanguage\.googleapis\.com|api\.openai\.com|api\.anthropic\.com)')
     VENDOR_URL_ALLOWLIST = frozenset({"packages/models/src/gemini/contract.rs"})
-    for src_top_rel in ("core/src", "imp/src", "packages/models/src", "packages/store/src", "packages/swarm/src", "ui/src"):
+    for src_top_rel in ("core/src", "imp/src", "packages/models/src", "packages/store/src", "packages/swarm/src", "clients/web/src"):
         if diff_scoped and not _diff_touches_prefix(f"{src_top_rel}/"):
             continue
         sdir = root / src_top_rel
@@ -8353,7 +8357,7 @@ if not ui_only:
             for idx, raw_line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines()):
                 m_url = vendor_url_re.search(strip_line_comment(raw_line))
                 if m_url:
-                    add_finding("boundary-provider-neutral", f"{rel}:{idx + 1}", f"hardcoded model-vendor URL `{m_url.group(0)}` forbidden in ui/{ui_sub}/")
+                    add_finding("boundary-provider-neutral", f"{rel}:{idx + 1}", f"hardcoded model-vendor URL `{m_url.group(0)}` forbidden in clients/web/{ui_sub}/")
 
     # 11c: boundary-env-channel (ratcheted post-H2a: block any NEW cross-crate IMP_* env var sprawl)
     BASELINE_CROSS_CRATE_IMP_ENV = frozenset({
@@ -8789,7 +8793,7 @@ if not ui_only:
             if "_to_ui_json" in rs.read_text(encoding="utf-8", errors="ignore"):
                 add_finding("boundary-store-domain", f"packages/store/src/{rel_store}", "`*_to_ui_json` UI formatting helper forbidden in packages/store/src/")
     if (store_dir / "assets").exists():
-        add_finding("boundary-store-domain", "packages/store/assets", "UI widget assets forbidden in packages/store/; put in ui/")
+        add_finding("boundary-store-domain", "packages/store/assets", "UI widget assets forbidden in packages/store/; put in clients/web/")
 
     # 11f-2: store-contract-parity (hard-fail under STRICT_ARCH=0).
     # Keeps StoreBackend trait methods, every production OSS impl StoreBackend
@@ -8812,7 +8816,7 @@ if not ui_only:
     def _sc_is_scan_src_rs(rel: str) -> bool:
         if not rel.endswith(".rs") or _sc_is_test_rs(rel):
             return False
-        if rel.startswith(("ui/src/", "imp/src/", "tools/eval/src/")):
+        if rel.startswith(("clients/web/src/", "imp/src/", "tools/eval/src/")):
             return True
         parts = rel.split("/")
         return (
@@ -9408,7 +9412,7 @@ if not ui_only:
         r"(?:curl|wget)\b[^|\n]*\|\s*(?:ba)?sh\b"
         r")"
     )
-    for sdir_name in ("ui/scripts", "tools/verify"):
+    for sdir_name in ("clients/web/scripts", "tools/verify"):
         sdir = root / sdir_name
         if not sdir.is_dir():
             continue
@@ -9423,8 +9427,8 @@ if not ui_only:
                 if net_pkg_install_re.search(stripped):
                     add_finding("security-door-class", f"{rel_sh}:{idx}", "networked package install forbidden in build/verifier scripts (use internal packages)")
 
-    # 11h: docs-skill-paths (all repo-relative paths cited in packages/flywheel/skills/flywheel and ui/skills/**/*.md exist on disk; 0 dead refs)
-    SKILL_PATH_ROOTS = ("core", "host", "imp", "packages", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "tools", "verifiers")
+    # 11h: docs-skill-paths (all repo-relative paths cited in packages/flywheel/skills/flywheel and clients/web/skills/**/*.md exist on disk; 0 dead refs)
+    SKILL_PATH_ROOTS = ("clients", "core", "host", "imp", "packages", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "tools", "verifiers")
     dead_skill_refs = ("plugins/agent", "plugins/config", "impromptu_config", "impromptu_host")
     for legacy_dev_skill in ("developing-impromptu", "developing-impromptu-ui"):
         if (root / "skills" / legacy_dev_skill).exists():
@@ -9444,8 +9448,8 @@ if not ui_only:
         root / "packages" / "flywheel" / "skills" / "flywheel" / "references" / "ui-architecture.md",
         root / "packages" / "flywheel" / "skills" / "flywheel" / "references" / "ui-feature-map.md",
     ]
-    if (root / "ui" / "skills").is_dir():
-        skill_md_targets.extend(sorted((root / "ui" / "skills").rglob("*.md")))
+    if (root / "clients" / "web" / "skills").is_dir():
+        skill_md_targets.extend(sorted((root / "clients" / "web" / "skills").rglob("*.md")))
     if (store_dir / "skills").is_dir():
         skill_md_targets.extend(sorted((store_dir / "skills").rglob("*.md")))
     _store_skill_md = store_dir / "skills" / "store" / "SKILL.md"
@@ -9474,11 +9478,11 @@ if not ui_only:
                         add_finding("docs-skill-paths", f"{rel_md}:{lineno}", f"cited path `{tok}` does not exist on disk")
 
 # @doctor-section:ui-begin
-# 11i: ui-skills-inventory-sync (shipped ui/skills/ + ui-feature-map.md stay in lockstep with CEM, components, tokens & api_skills.rs)
+# 11i: ui-skills-inventory-sync (shipped clients/web/skills/ + ui-feature-map.md stay in lockstep with CEM, components, tokens & api_skills.rs)
 feature_map_md = root / "packages" / "flywheel" / "skills" / "flywheel" / "references" / "ui-feature-map.md"
-design_ui_md = root / "ui" / "skills" / "design-ui" / "SKILL.md"
-design_ui_comp_dir = root / "ui" / "skills" / "design-ui" / "references" / "components"
-# UI skills under ui/skills/ discovered strictly from disk (not compiled into
+design_ui_md = root / "clients" / "web" / "skills" / "design-ui" / "SKILL.md"
+design_ui_comp_dir = root / "clients" / "web" / "skills" / "design-ui" / "references" / "components"
+# UI skills under clients/web/skills/ discovered strictly from disk (not compiled into
 # BUNDLED_UI_SKILLS via include_str!), so doc/reference edits avoid Rust rebuilds.
 DISK_ONLY_UI_SKILLS = frozenset({"design-ui"})
 RETIRED_UI_SKILLS = frozenset({
@@ -9492,16 +9496,16 @@ RETIRED_UI_SKILLS = frozenset({
     "web-ui-design",
 })
 for _ret_sk in sorted(RETIRED_UI_SKILLS):
-    if (root / "ui" / "skills" / _ret_sk / "SKILL.md").exists():
+    if (root / "clients" / "web" / "skills" / _ret_sk / "SKILL.md").exists():
         add_finding(
             "ui-skills-inventory-sync",
-            f"ui/skills/{_ret_sk}/SKILL.md",
-            "retired UI skill consolidated into ui/skills/{design-ui,construct-view}/ — delete it",
+            f"clients/web/skills/{_ret_sk}/SKILL.md",
+            "retired UI skill consolidated into clients/web/skills/{design-ui,construct-view}/ — delete it",
         )
 
 _cem_tags_11i: set[str] = set()
 _cem_stems_11i: set[str] = set()
-_cem_json_11i = root / "ui" / "dist" / "custom-elements.json"
+_cem_json_11i = root / "clients" / "web" / "dist" / "custom-elements.json"
 if _cem_json_11i.is_file():
     try:
         _cem_doc_11i = json.loads(_cem_json_11i.read_text(encoding="utf-8"))
@@ -9518,7 +9522,7 @@ if _cem_json_11i.is_file():
 
 if design_ui_md.is_file():
     _du_txt = design_ui_md.read_text(encoding="utf-8", errors="ignore")
-    for req_sym in ("ui/core/reactive.ts", "ui/core/state.ts"):
+    for req_sym in ("clients/web/core/reactive.ts", "clients/web/core/state.ts"):
         if (root / req_sym).is_file() and req_sym not in _du_txt:
             add_finding(
                 "ui-skills-inventory-sync",
@@ -9530,7 +9534,7 @@ if design_ui_md.is_file():
         if not _comp_ref_mds:
             add_finding(
                 "ui-skills-inventory-sync",
-                "ui/skills/design-ui/references/components",
+                "clients/web/skills/design-ui/references/components",
                 "missing component guide markdown files for CEM parity",
             )
         else:
@@ -9545,43 +9549,43 @@ if design_ui_md.is_file():
             for _ct in sorted(_cem_tags_11i - set(_comp_row_counts)):
                 add_finding(
                     "ui-skills-inventory-sync",
-                    "ui/skills/design-ui/references/components",
+                    "clients/web/skills/design-ui/references/components",
                     f"CEM component `<{_ct}>` missing table row in component guides",
                 )
             for _rt in sorted(set(_comp_row_counts) - _cem_tags_11i):
                 add_finding(
                     "ui-skills-inventory-sync",
-                    "ui/skills/design-ui/references/components",
+                    "clients/web/skills/design-ui/references/components",
                     f"component guide table row `<{_rt}>` absent from custom-elements.json",
                 )
             for _rt, _cnt in sorted(_comp_row_counts.items()):
                 if _cnt > 1:
                     add_finding(
                         "ui-skills-inventory-sync",
-                        "ui/skills/design-ui/references/components",
+                        "clients/web/skills/design-ui/references/components",
                         f"duplicate component guide table row for `<{_rt}>` ({_cnt} rows)",
                     )
             _fmap_txt = feature_map_md.read_text(encoding="utf-8", errors="ignore") if feature_map_md.is_file() else None
-            for comp_ts in sorted((root / "ui" / "components").glob("*.ts")):
+            for comp_ts in sorted((root / "clients" / "web" / "components").glob("*.ts")):
                 if comp_ts.name in ("index.ts", "registry.ts"):
                     continue
                 if _fmap_txt is not None and comp_ts.name not in _fmap_txt:
                     add_finding(
                         "ui-skills-inventory-sync",
                         feature_map_md.relative_to(root).as_posix(),
-                        f"component module `ui/components/{comp_ts.name}` missing from feature-map.md",
+                        f"component module `clients/web/components/{comp_ts.name}` missing from feature-map.md",
                     )
                 if comp_ts.stem not in _cem_stems_11i and comp_ts.name not in _comp_refs_corpus:
                     add_finding(
                         "ui-skills-inventory-sync",
-                        "ui/skills/design-ui/references/components",
-                        f"non-CEM helper module `ui/components/{comp_ts.name}` missing from component guides",
+                        "clients/web/skills/design-ui/references/components",
+                        f"non-CEM helper module `clients/web/components/{comp_ts.name}` missing from component guides",
                     )
 
 # Reverse dead-token, dead-tag, dead-v1-symbol & internal linter-directive check
-# across ui/skills/**/*.md and specs/visual-style.md (honors <!-- legacy-token-examples -->).
+# across clients/web/skills/**/*.md and specs/visual-style.md (honors <!-- legacy-token-examples -->).
 _live_imp_tokens_11i: set[str] = set()
-_ui_theme_dir_11i = root / "ui" / "theme"
+_ui_theme_dir_11i = root / "clients" / "web" / "theme"
 if _ui_theme_dir_11i.is_dir():
     for _tcss in sorted(_ui_theme_dir_11i.rglob("*.css")):
         if "dist" in _tcss.parts or not _tcss.is_file():
@@ -9589,7 +9593,7 @@ if _ui_theme_dir_11i.is_dir():
         _tcss_txt = _tcss.read_text(encoding="utf-8", errors="ignore")
         _live_imp_tokens_11i.update(re.findall(r"(--imp-[a-z0-9-]+)\s*:", _tcss_txt))
         _live_imp_tokens_11i.update(re.findall(r"@property\s+(--imp-[a-z0-9-]+)", _tcss_txt))
-_section_ts_11i = root / "ui" / "components" / "section.ts"
+_section_ts_11i = root / "clients" / "web" / "components" / "section.ts"
 if _live_imp_tokens_11i and _section_ts_11i.is_file():
     if "--imp-sticky-base" in _section_ts_11i.read_text(encoding="utf-8", errors="ignore"):
         _live_imp_tokens_11i.add("--imp-sticky-base")
@@ -9605,8 +9609,8 @@ _BRACE_TOK_RE = re.compile(r"(--imp-[a-z0-9-]*)\{([a-z0-9,-]+)\}([a-z0-9-]*)")
 _PLAIN_TOK_RE = re.compile(r"(--imp-[a-z0-9-]+)(?![a-z0-9-]*[*{\.<])")
 _CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1", re.S)
 _rev_md_targets: list[Path] = []
-if (root / "ui" / "skills").is_dir():
-    _rev_md_targets.extend(sorted(p for p in (root / "ui" / "skills").rglob("*.md") if p.is_file()))
+if (root / "clients" / "web" / "skills").is_dir():
+    _rev_md_targets.extend(sorted(p for p in (root / "clients" / "web" / "skills").rglob("*.md") if p.is_file()))
 _vis_style_md = root / "specs" / "visual-style.md"
 if _vis_style_md.is_file():
     _rev_md_targets.append(_vis_style_md)
@@ -9657,14 +9661,14 @@ for _rmd in _rev_md_targets:
                     for _alt in _bm.group(2).split(","):
                         _cand_tok = f"{_bm.group(1)}{_alt}{_bm.group(3)}"
                         if _alt and _cand_tok not in _live_imp_tokens_11i:
-                            add_finding("ui-skills-inventory-sync", f"{_rrel}:{_tln}", f"unknown `--imp-*` token `{_cand_tok}` absent from ui/theme/")
+                            add_finding("ui-skills-inventory-sync", f"{_rrel}:{_tln}", f"unknown `--imp-*` token `{_cand_tok}` absent from clients/web/theme/")
                 for _km in _PLAIN_TOK_RE.finditer(_span):
                     _tk = _km.group(1)
                     if not _tk.endswith("-") and _tk not in _live_imp_tokens_11i:
                         _tln = _base_ln + _span.count("\n", 0, _km.start())
-                        add_finding("ui-skills-inventory-sync", f"{_rrel}:{_tln}", f"unknown `--imp-*` token `{_tk}` absent from ui/theme/")
+                        add_finding("ui-skills-inventory-sync", f"{_rrel}:{_tln}", f"unknown `--imp-*` token `{_tk}` absent from clients/web/theme/")
 
-api_skills_rs = root / "ui" / "src" / "api_skills.rs"
+api_skills_rs = root / "clients" / "web" / "src" / "api_skills.rs"
 if api_skills_rs.is_file():
     _api_sk_raw = api_skills_rs.read_text(encoding="utf-8", errors="ignore")
     _api_sk_lines = _api_sk_raw.splitlines()
@@ -9673,24 +9677,24 @@ if api_skills_rs.is_file():
         "" if (_i < len(_api_sk_tmask) and _api_sk_tmask[_i]) else strip_line_comment(_ln)
         for _i, _ln in enumerate(_api_sk_lines)
     )
-    for skill_md in sorted((root / "ui" / "skills").glob("*/SKILL.md")):
+    for skill_md in sorted((root / "clients" / "web" / "skills").glob("*/SKILL.md")):
         if skill_md.parent.name in DISK_ONLY_UI_SKILLS:
             continue
         rel_sk = skill_md.relative_to(root).as_posix()
         if rel_sk not in api_sk_txt:
-            add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"shipped UI skill `{rel_sk}` is not registered in BUNDLED_UI_SKILLS")
-    for reg_sk in sorted(set(re.findall(r'"(ui/skills/[a-z0-9_-]+/SKILL\.md)"', api_sk_txt))):
+            add_finding("ui-skills-inventory-sync", "clients/web/src/api_skills.rs", f"shipped UI skill `{rel_sk}` is not registered in BUNDLED_UI_SKILLS")
+    for reg_sk in sorted(set(re.findall(r'"(clients/web/skills/[a-z0-9_-]+/SKILL\.md)"', api_sk_txt))):
         if Path(reg_sk).parent.name in DISK_ONLY_UI_SKILLS:
-            add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"disk-only UI skill `{reg_sk}` must not be compiled into ui/src/api_skills.rs")
+            add_finding("ui-skills-inventory-sync", "clients/web/src/api_skills.rs", f"disk-only UI skill `{reg_sk}` must not be compiled into clients/web/src/api_skills.rs")
         if not (root / reg_sk).is_file():
-            add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"registered UI skill `{reg_sk}` does not exist on disk")
+            add_finding("ui-skills-inventory-sync", "clients/web/src/api_skills.rs", f"registered UI skill `{reg_sk}` does not exist on disk")
 
 # Strict raw UTF-8 byte ceiling (including YAML frontmatter), matching
 # register_bundled_ui_skills (`skill.body = Some(entry.markdown.to_string())`),
-# ui/src/api_skills.rs, and ui/tests/workspace_3win_test.rs (`< 12_000`).
+# clients/web/src/api_skills.rs, and clients/web/tests/workspace_3win_test.rs (`< 12_000`).
 # Runs in both full and --ui-only modes and hard-fails under STRICT_ARCH=0.
 BUNDLED_UI_SKILL_BYTE_LIMIT = 12_000
-_ui_skills_dir = root / "ui" / "skills"
+_ui_skills_dir = root / "clients" / "web" / "skills"
 _ui_skill_mds = sorted(_ui_skills_dir.glob("*/SKILL.md")) if _ui_skills_dir.is_dir() else []
 _ui_skill_names = sorted(p.parent.name for p in _ui_skill_mds)
 _bundled_ui_skill_names = [n for n in _ui_skill_names if n not in DISK_ONLY_UI_SKILLS]
@@ -9711,23 +9715,23 @@ if api_skills_rs.is_file():
         except ValueError:
             add_finding(
                 "ui-skills-inventory-sync",
-                "ui/src/api_skills.rs",
+                "clients/web/src/api_skills.rs",
                 f"bundled UI skill include_str!(`{_inc_rel}`) escapes repo root",
             )
             continue
         _inc_parts = Path(_inc_key).parts
-        if len(_inc_parts) >= 3 and _inc_parts[:2] == ("ui", "skills") and _inc_parts[2] in DISK_ONLY_UI_SKILLS:
+        if len(_inc_parts) >= 4 and _inc_parts[:3] == ("clients", "web", "skills") and _inc_parts[3] in DISK_ONLY_UI_SKILLS:
             add_finding(
                 "ui-skills-inventory-sync",
-                "ui/src/api_skills.rs",
-                f"disk-only UI skill `{_inc_key}` must not be compiled into ui/src/api_skills.rs",
+                "clients/web/src/api_skills.rs",
+                f"disk-only UI skill `{_inc_key}` must not be compiled into clients/web/src/api_skills.rs",
             )
         if _inc_path.is_file():
             _bundled_ui_skill_paths.setdefault(_inc_key, _inc_path)
         else:
             add_finding(
                 "ui-skills-inventory-sync",
-                "ui/src/api_skills.rs",
+                "clients/web/src/api_skills.rs",
                 f"bundled UI skill include_str!(`{_inc_rel}`) does not exist on disk",
             )
 for _sk_rel, _sk_path in sorted(_bundled_ui_skill_paths.items()):
@@ -9748,14 +9752,14 @@ for _sk_rel, _sk_path in sorted(_bundled_ui_skill_paths.items()):
             "ui-skills-inventory-sync",
             _sk_rel,
             f"bundled UI skill is {len(_sk_raw)} UTF-8 bytes (incl. YAML frontmatter); "
-            f"must be < {BUNDLED_UI_SKILL_BYTE_LIMIT} B to match ui/tests/workspace_3win_test.rs",
+            f"must be < {BUNDLED_UI_SKILL_BYTE_LIMIT} B to match clients/web/tests/workspace_3win_test.rs",
         )
 if _ui_skill_names and (ui_dir / "README.md").is_file():
     _ui_rm_sk = (ui_dir / "README.md").read_text(encoding="utf-8", errors="ignore")
     for _sk in _ui_skill_names:
         if f"`{_sk}`" not in _ui_rm_sk:
             _sk_kind = "disk-only" if _sk in DISK_ONLY_UI_SKILLS else "bundled"
-            add_finding("ui-skills-inventory-sync", "ui/README.md", f"missing {_sk_kind} UI skill `{_sk}` from ui/skills/ list")
+            add_finding("ui-skills-inventory-sync", "clients/web/README.md", f"missing {_sk_kind} UI skill `{_sk}` from clients/web/skills/ list")
 _skills_readme = root / "skills" / "README.md"
 if _skills_readme.is_file():
     _sk_rm_txt = _skills_readme.read_text(encoding="utf-8", errors="ignore")
@@ -9772,7 +9776,7 @@ if _skills_readme.is_file():
             add_finding(
                 "ui-skills-inventory-sync",
                 "skills/README.md",
-                f"claims {_m_ui_cnt.group(1)} bundled UI skills, expected {len(_bundled_ui_skill_names)} in ui/skills/",
+                f"claims {_m_ui_cnt.group(1)} bundled UI skills, expected {len(_bundled_ui_skill_names)} in clients/web/skills/",
             )
         for _sk in _ui_skill_names:
             if f"`{_sk}`" not in _sk_rm_txt:
@@ -9965,7 +9969,7 @@ if not ui_only:
                                 cand = pd / sub
                                 if cand.is_dir():
                                     inst_roots.append(cand)
-            for sub in ("ui/skills", "ui/agents"):
+            for sub in ("clients/web/skills", "clients/web/agents"):
                 cand = root / sub
                 if cand.is_dir():
                     inst_roots.append(cand)
@@ -10187,7 +10191,7 @@ if not ui_only:
                     add_finding("specs-index-sync", f"specs/README.md:{indexed[name][3]}", f"indexed spec `specs/{name}` does not exist on disk")
 
     # 11m (R2): deterministic repo-wide OSS `.md` path allowlist (blocks unsolicited markdown sprawl)
-    #           + D6 zero duplicate generated `llms.txt` / `custom-elements.json` outside `ui/dist/`
+    #           + D6 zero duplicate generated `llms.txt` / `custom-elements.json` outside `clients/web/dist/`
     #           + D5 zero npm manifests/lockfiles/node_modules anywhere in OSS.
     OSS_ROOT_CANONICAL_MD = frozenset({
         "README.md",
@@ -10199,19 +10203,19 @@ if not ui_only:
         "SPEC.md",
         "LICENSE.md",
     })
-    _OSS_SKILL_ROOT = r"(?:skills|ui/skills|packages/[a-z0-9_-]+/skills?|agents/(?:[a-z0-9_-]+/)+skills)"
+    _OSS_SKILL_ROOT = r"(?:skills|clients/web/skills|packages/[a-z0-9_-]+/skills?|agents/(?:[a-z0-9_-]+/)+skills)"
     OSS_MD_ALLOW_RES = tuple(re.compile(pat) for pat in (
         r"^specs/(?:README|[a-z0-9]+(?:-[a-z0-9]+)*)\.md$",
         r"^specs/adr/[a-z0-9][a-z0-9_-]*\.md$",
-        r"^(?:core|imp|ui|packages|skills|agents|tools)/(?:README|SPEC)\.md$",
+        r"^(?:core|imp|clients|clients/web|packages|skills|agents|tools)/(?:README|SPEC)\.md$",
         r"^tools/(?:verify|eval|deploy|scripts)/(?:README|SPEC)\.md$",
-        r"^mobile/(?:ios/)?README\.md$",
-        r"^mobile/push-relay/README\.md$",
+        r"^clients/mobile/(?:ios/)?README\.md$",
+        r"^clients/mobile/push-relay/README\.md$",
         r"^tools/deploy/cloud/(?:README|gcp/cloudshell-tutorial)\.md$",
         r"^packages/[a-z0-9_-]+/(?:README|SPEC)\.md$",
         r"^packages/[a-z0-9_-]+/protocol/PROTOCOL\.md$",
         r"^packages/[a-z0-9_-]+/ui/README\.md$",
-        r"^ui/(?:components|core|theme|gallery|embedded_assets)/README\.md$",
+        r"^clients/web/(?:components|core|theme|gallery|embedded_assets)/README\.md$",
         r"^imp/tests/common/README\.md$",
         r"^agents/(?:[a-z0-9_-]+/)+AGENT\.md$",
         rf"^{_OSS_SKILL_ROOT}/[a-z0-9_-]+/SKILL\.md$",
@@ -10249,7 +10253,7 @@ if not ui_only:
                 add_finding(
                     "docs-generated-parity",
                     _rel,
-                    f"duplicate `{_fn}` outside `ui/dist/` (single source is generated by ui/scripts/gen_cem.ts)",
+                    f"duplicate `{_fn}` outside `clients/web/dist/` (single source is generated by clients/web/scripts/gen_cem.ts)",
                 )
             if _fn == "Cargo.toml":
                 _oss_cargo_files.append((_p, _rel))
@@ -10371,8 +10375,8 @@ if not ui_only:
         if _auth_ss and _spec_ss and _spec_ss != _auth_ss:
             add_finding(
                 "docs-generated-parity",
-                "ui/SPEC.md",
-                f"cookie SameSite={sorted(_spec_ss)} drifts from ui/src/auth.rs SameSite={sorted(_auth_ss)}",
+                "clients/web/SPEC.md",
+                f"cookie SameSite={sorted(_spec_ss)} drifts from clients/web/src/auth.rs SameSite={sorted(_auth_ss)}",
             )
 
     # 11o (R2): repo-wide dead `host/{src,tests}/`, retired `docs/`/`todo/`/`TODO.md`,
@@ -10389,10 +10393,10 @@ if not ui_only:
     _SPEC_REF_RE = re.compile(r"(?<![A-Za-z0-9_./:-])specs/([A-Za-z0-9_/-]+\.md)\b")
     _MD_LINK_RE = re.compile(r'\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
     _MD_INLINE_CODE_RE = re.compile(r"(`+)[^`]*?\1")
-    _REPO_PATH_ROOTS = ("core", "imp", "packages", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "agents", "tools", "verifiers")
+    _REPO_PATH_ROOTS = ("clients", "core", "imp", "packages", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "agents", "tools", "verifiers")
     _BT_REPO_PATH_RE = re.compile(r"`((?:" + "|".join(_REPO_PATH_ROOTS) + r")/[A-Za-z0-9_./-]+)`")
     _EXTLESS_REPO_FILES = frozenset({"BUILD", "LICENSE", "OWNERS", "METADATA"})
-    _OPTIONAL_LAZY_DIRS = frozenset({"specs/adr", "mobile/dist", "mobile/www"})
+    _OPTIONAL_LAZY_DIRS = frozenset({"specs/adr", "clients/mobile/dist", "clients/mobile/www"})
     _VERIFIER_SELF_SKIP = frozenset({
         "tools/verify/_path_guards.py",
         "tools/verify/doctor.sh",
@@ -10426,7 +10430,7 @@ if not ui_only:
         )
 
     def _is_canonical_live_md(rel_p: str) -> bool:
-        if rel_p.startswith("specs/") or rel_p == "ui/SPEC.md" or rel_p.endswith("/SPEC.md"):
+        if rel_p.startswith("specs/") or rel_p == "clients/web/SPEC.md" or rel_p.endswith("/SPEC.md"):
             return False
         return (
             rel_p in OSS_ROOT_CANONICAL_MD
@@ -10769,8 +10773,8 @@ if not ui_only:
     # 11k-mobile: lockstep Cargo/mobile version sync & .github/workflows/{ios,android}.yml invariants.
     # Pure stdlib (no PyYAML or extra sidecar files) so isolated doctor.sh fixtures stay hermetic.
     _mob_semver_re = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-    _mob_ios_cfg = root / "mobile" / "ios" / "Config" / "Signing.xcconfig"
-    _mob_android_props = root / "mobile" / "android" / "gradle.properties"
+    _mob_ios_cfg = root / "clients" / "mobile" / "ios" / "Config" / "Signing.xcconfig"
+    _mob_android_props = root / "clients" / "mobile" / "android" / "gradle.properties"
     _mob_cargo = root / "Cargo.toml"
 
     def _read_ws_pkg_versions(cargo_path: Path) -> list[str]:
@@ -10815,14 +10819,14 @@ if not ui_only:
     _mob_ver_targets = [
         (
             _mob_ios_cfg,
-            "mobile/ios/Config/Signing.xcconfig",
+            "clients/mobile/ios/Config/Signing.xcconfig",
             "MARKETING_VERSION",
             re.compile(r"^[ \t]*MARKETING_VERSION[ \t]*=[ \t]*([^/\r\n]*?)[ \t]*(?://.*)?$"),
             ("//",),
         ),
         (
             _mob_android_props,
-            "mobile/android/gradle.properties",
+            "clients/mobile/android/gradle.properties",
             "VERSION_NAME",
             re.compile(r"^[ \t]*VERSION_NAME[ \t]*=[ \t]*(.*?)[ \t]*$"),
             ("#", "!"),
@@ -11082,7 +11086,7 @@ if not ui_only:
                 if version_key in rtxt:
                     has_version_key = True
                 for tok in re.findall(r"(?<![A-Za-z0-9_./-])(\./[A-Za-z0-9_./-]+)", rtxt):
-                    if tok == "./mobile/android/gradlew" or tok.endswith("/"):
+                    if tok == "./clients/mobile/android/gradlew" or tok.endswith("/"):
                         continue
                     if not (root / tok[2:]).exists():
                         add_finding("mobile-workflow-contract", f"{wf_rel}:{ln}", f"missing local path `{tok}`")
@@ -11121,7 +11125,7 @@ if not ui_only:
                 for needle in ("github.event.before", "github.sha", "github.event.forced"):
                     if needle not in ch_env:
                         add_finding("mobile-workflow-contract", wf_rel, f"job `changes` must pass `{needle}`")
-                for needle in ("./mobile/scripts/release_meta.py", "detect-changes", "check-sync"):
+                for needle in ("./clients/mobile/scripts/release_meta.py", "detect-changes", "check-sync"):
                     if needle not in ch_run:
                         add_finding("mobile-workflow-contract", wf_rel, f"job `changes` must invoke `{needle}`")
 
@@ -11155,18 +11159,18 @@ if not ui_only:
         _audit_mobile_workflow(
             _ios_wf, ".github/workflows/ios.yml", "testflight", "ios_touched",
             "CURRENT_PROJECT_VERSION", "MARKETING_VERSION",
-            "./mobile/ios/scripts/archive_testflight.sh", False,
+            "./clients/mobile/ios/scripts/archive_testflight.sh", False,
         )
         _audit_mobile_workflow(
             _android_wf, ".github/workflows/android.yml", "play-internal", "android_touched",
             "VERSION_CODE", "VERSION_NAME",
-            "./mobile/scripts/build_android.sh", True,
+            "./clients/mobile/scripts/build_android.sh", True,
         )
 
-    # 11p2: mobile-theme-parity — fail fast if mobile/ theme assets, Concept B5 AppIcon.png,
+    # 11p2: mobile-theme-parity — fail fast if clients/mobile/ theme assets, Concept B5 AppIcon.png,
     # Zone A token hygiene, native LaunchBackground wiring, or shared UI release triggers drift
-    # from canonical ui/theme/{theme.ts,tokens.css,themes/*.css} and ui/src/logo.rs.
-    _sync_theme_py = root / "mobile" / "scripts" / "sync_theme.py"
+    # from canonical clients/web/theme/{theme.ts,tokens.css,themes/*.css} and clients/web/src/logo.rs.
+    _sync_theme_py = root / "clients" / "mobile" / "scripts" / "sync_theme.py"
     if run_mobile and _sync_theme_py.is_file():
         import importlib.util as _ilu
         _st_spec = _ilu.spec_from_file_location("_imp_sync_theme", _sync_theme_py)
@@ -11174,9 +11178,9 @@ if not ui_only:
             _st_mod = _ilu.module_from_spec(_st_spec)
             _st_spec.loader.exec_module(_st_mod)
             for _st_finding in _st_mod.audit_parity(root, check_bundle=False):
-                add_finding("mobile-theme-parity", "mobile/scripts/sync_theme.py", str(_st_finding))
+                add_finding("mobile-theme-parity", "clients/mobile/scripts/sync_theme.py", str(_st_finding))
         else:
-            add_finding("mobile-theme-parity", "mobile/scripts/sync_theme.py", "unable to load sync_theme.py")
+            add_finding("mobile-theme-parity", "clients/mobile/scripts/sync_theme.py", "unable to load sync_theme.py")
 
     # 11p3: cloud-template-parity (specs/cloud.md §7.1, INV-CLOUD-14/15, T-CLOUD-15).
     # Delegates to tools/verify/verify_cloud_templates.sh --fast (render.py --check,
@@ -11314,11 +11318,11 @@ if not ui_only:
                     )
 
 # 11r: probe-route-compat (shift-left guard for incident:canary_rollback:stage_dev_exit_1).
-# Runs in both full and --ui-only modes (so pre_push_audit.sh --fast catches ui/src/ diffs)
+# Runs in both full and --ui-only modes (so pre_push_audit.sh --fast catches clients/web/src/ diffs)
 # and exits non-zero even under STRICT_ARCH=0 (so stacked merge-train checks block skew).
 # Enforces:
 #   (a) every non-test local HTTP probe in imp/src/, packages/flywheel/src/, and optional
-#       downstream <stack>/deploy/src/ matches a mounted route/method in ui/src/;
+#       downstream <stack>/deploy/src/ matches a mounted route/method in clients/web/src/;
 #   (b) two-phase expand-contract across pending .git/.jj diffs: a single change or mutable
 #       stack may not drop a route/method that was both mounted and probed in the base rev,
 #       because the already-installed promoter binary still probes the candidate on it.
@@ -11401,7 +11405,7 @@ def _skip_angles(text: str, start: int, end: int) -> int:
 
 
 if _has_ui_router and _probe_vcs_specs and (
-    not diff_scoped or _diff_touches_prefix("ui/src/", *(f"{_ps}/" for _ps in _probe_vcs_specs))
+    not diff_scoped or _diff_touches_prefix("clients/web/src/", *(f"{_ps}/" for _ps in _probe_vcs_specs))
 ):
     _PROBE_PATH_RE = re.compile(
         r"^/(?:healthz|readyz|api/[A-Za-z0-9_./{}-]+|\.well-known/[A-Za-z0-9_./{}-]+)$"
@@ -11829,13 +11833,13 @@ if _has_ui_router and _probe_vcs_specs and (
 
     _cur_routes: dict[str, set[str]] = {}
     _cur_has_fb = False
-    for _ui_rel, _ui_path in _iter_nontest_rs(_ui_src_dir, "ui/src", allow_file_symlinks=True):
+    for _ui_rel, _ui_path in _iter_nontest_rs(_ui_src_dir, "clients/web/src", allow_file_symlinks=True):
         _f_routes, _f_fb = _extract_ui_routes(Path(_ui_path).read_text(encoding="utf-8", errors="ignore"))
         for _rp, _ms in _f_routes.items():
             _cur_routes.setdefault(_rp, set()).update(_ms)
         _cur_has_fb = _cur_has_fb or _f_fb
 
-    # (a) Static parity: every current probe call must match a mounted ui/src/ route.
+    # (a) Static parity: every current probe call must match a mounted clients/web/src/ route.
     _probe_rs_files = [
         item
         for _pdir_rel in _probe_src_dirs
@@ -11850,16 +11854,16 @@ if _has_ui_router and _probe_vcs_specs and (
                 add_finding(
                     "probe-route-compat",
                     f"{_prel}:{_ln}",
-                    f"probe targets `{_label}`, which is not mounted in ui/src/ (add the route/method or update the probe)",
+                    f"probe targets `{_label}`, which is not mounted in clients/web/src/ (add the route/method or update the probe)",
                 )
 
     # (b) Two-phase expand-contract across pending .git/.jj changes (0 extra VCS calls
-    #     unless both ui/src/ and a probe source dir have modified/deleted/renamed files).
+    #     unless both clients/web/src/ and a probe source dir have modified/deleted/renamed files).
     _resolve_pending_vcs()
     if _pending_vcs_err:
         add_finding(
             "probe-route-compat",
-            "ui/src",
+            "clients/web/src",
             f"failed to inspect pending VCS changes for probe-route expand-contract check: {_pending_vcs_err}",
         )
     else:
@@ -11868,7 +11872,7 @@ if _has_ui_router and _probe_vcs_specs and (
             _bchanged = _base.base_changed
             _ui_bc = sorted(
                 r for r in _bchanged
-                if r.startswith("ui/src/") and r.endswith(".rs") and not is_test_rs_file(r)
+                if r.startswith("clients/web/src/") and r.endswith(".rs") and not is_test_rs_file(r)
             )
             _probe_bc = sorted(
                 r for r in _bchanged
@@ -11880,7 +11884,7 @@ if _has_ui_router and _probe_vcs_specs and (
                 continue
             _probe_cands, _pdiff_err = _vcs_filter_diff_candidates(_base, _probe_bc, _PROBE_DIFF_REM_RE)
             if _pdiff_err:
-                add_finding("probe-route-compat", "ui/src", _pdiff_err)
+                add_finding("probe-route-compat", "clients/web/src", _pdiff_err)
                 continue
             _missing_base: list[tuple[str, int, str | None, str]] = []
             for _prel in _probe_cands:
@@ -11895,9 +11899,9 @@ if _has_ui_router and _probe_vcs_specs and (
                 continue
             _ui_cands, _udiff_err = _vcs_filter_diff_candidates(_base, _ui_bc, _UI_DIFF_REM_RE)
             if _udiff_err:
-                add_finding("probe-route-compat", "ui/src", _udiff_err)
+                add_finding("probe-route-compat", "clients/web/src", _udiff_err)
                 continue
-            _ui_cands.sort(key=lambda r: (0 if r in ("ui/src/api.rs", "ui/src/server.rs") else 1, r))
+            _ui_cands.sort(key=lambda r: (0 if r in ("clients/web/src/api.rs", "clients/web/src/server.rs") else 1, r))
             _base_routes: dict[str, set[str]] = {}
             _base_has_fb = False
             for _urel in _ui_cands:
@@ -11920,7 +11924,7 @@ if _has_ui_router and _probe_vcs_specs and (
                     add_finding(
                         "probe-route-compat",
                         f"{_prel}:{_ln}",
-                        f"pending change removes `{_label}` from ui/src/ while the base revision still probes it "
+                        f"pending change removes `{_label}` from clients/web/src/ while the base revision still probes it "
                         f"(two-phase expand-contract required: switch probes and promote the new binary first, "
                         f"then remove the legacy route in a follow-up change)",
                     )
@@ -14520,7 +14524,7 @@ else:
         add_finding(_pg_cat, _pg_loc, _pg_msg)
 
     # 12b (R4): Path-encoded execution-zone & import-boundary guards across
-    # ui/{theme,core,components,shell,gallery}/, plugins/*/ui/, and mobile/.
+    # clients/web/{theme,core,components,shell,gallery}/, plugins/*/ui/, and clients/mobile/.
     if run_ui:
         _zone_tops = [
             ui_dir / "theme",
@@ -14533,7 +14537,7 @@ else:
         ] + plugin_ui_dirs
         _zone_findings, _zone_count = scan_execution_zone_boundaries(root, _zone_tops)
         if (root / "tsconfig.json").is_file() and (ui_dir / "core").is_dir() and _zone_count == 0:
-            add_finding("execution-zone", "ui/core", "execution-zone scanner discovered 0 TypeScript files (fail-closed)")
+            add_finding("execution-zone", "clients/web/core", "execution-zone scanner discovered 0 TypeScript files (fail-closed)")
         for _z_cat, _z_loc, _z_msg in _zone_findings:
             add_finding(_z_cat, _z_loc, _z_msg)
         for _z_cat, _z_loc, _z_msg in scan_core_zone_contracts(root):
@@ -14544,7 +14548,7 @@ else:
     #     allowlist on `store.commit.before` hooks (zero new before-commit hooks
     #     or in-gate subprocesses; removing hooks always passes).
     #   - 13b `[typed-edge-writes]`: ban untyped (`kind: None`/`""`) and legacy
-    #     `"reply_to"` edge writes in `plugins/`, `ui/`, & `mobile/` production
+    #     `"reply_to"` edge writes in `plugins/`, `clients/web/`, & `clients/mobile/` production
     #     sources (read-compat matchers, delete cleanups, and tests stay allowed).
     #   - 13c `[role-prompt-budget]`: enforce `<= 800` tokens on
     #     versioned `agents/*/AGENT.md` role prompts (`cos` persona overlay
@@ -14576,13 +14580,13 @@ else:
         or _diff_any_touched_contains("edge_put")
     )
     if ui_only:
-        _edge_tops = [ui_dir, root / "mobile"] + plugin_ui_dirs
+        _edge_tops = [ui_dir, root / "clients" / "mobile"] + plugin_ui_dirs
     elif diff_scoped and not _touched_reply_to:
-        _edge_tops = list(_scoped_tops((root / "packages", ui_dir, root / "mobile"))) if _need_edge_rust else []
+        _edge_tops = list(_scoped_tops((root / "packages", ui_dir, root / "clients" / "mobile"))) if _need_edge_rust else []
         if run_ui:
-            _edge_tops.extend([ui_dir, root / "mobile"] + plugin_ui_dirs)
+            _edge_tops.extend([ui_dir, root / "clients" / "mobile"] + plugin_ui_dirs)
     else:
-        _edge_tops = [root / "packages", ui_dir, root / "mobile"]
+        _edge_tops = [root / "packages", ui_dir, root / "clients" / "mobile"]
     if _edge_tops and (_need_edge_rust or run_ui):
         for _ax_cat, _ax_loc, _ax_msg in scan_typed_edge_writes(
             root,
@@ -14594,7 +14598,7 @@ else:
     if (
         not diff_scoped
         or diff_has_deleted
-        or "ui/core/idb.ts" in _diff_files
+        or "clients/web/core/idb.ts" in _diff_files
         or _diff_any_touched_contains("TypedEdge")
     ):
         for _ax_cat, _ax_loc, _ax_msg in scan_ts_canonical_edge_kind_parity(
@@ -14654,7 +14658,7 @@ else:
 
     # 13e (R8-1): zero prod Rust #[allow]/#![allow]/#[expect]/non-test cfg_attr
     # suppressions, and [workspace.lints] adoption parity across workspace
-    # members plus standalone mobile/rust/Cargo.toml and mobile/push-relay/Cargo.toml.
+    # members plus standalone clients/mobile/rust/Cargo.toml and clients/mobile/push-relay/Cargo.toml.
     if not ui_only:
         if diff_scoped:
             _rust_allow_tops = list(_scoped_rust_tops)
@@ -14717,8 +14721,8 @@ else:
                     "workspace member must declare `[lints] workspace = true` (no local lint overrides)",
                 )
         for _sa_prefix, _sa_rel, _sa_label in (
-            ("mobile/rust/", "mobile/rust/Cargo.toml", "standalone mobile workspace"),
-            ("mobile/push-relay/", "mobile/push-relay/Cargo.toml", "standalone push-relay workspace"),
+            ("clients/mobile/rust/", "clients/mobile/rust/Cargo.toml", "standalone mobile workspace"),
+            ("clients/mobile/push-relay/", "clients/mobile/push-relay/Cargo.toml", "standalone push-relay workspace"),
         ):
             _sa_cargo_path = root / _sa_rel
             if _sa_cargo_path.is_file() and (not diff_scoped or _diff_touches_prefix(_sa_prefix)):
@@ -16557,11 +16561,11 @@ if not ui_only:
         if _rrel.startswith("packages/views/src/"):
             _views_raw_entries.append((_rrel, _rraw, _rtmask))
         elif (
-            _rrel in ("ui/manifest/src/views_validate.rs", "ui/manifest/src/views_model.rs")
-            or _rrel.startswith("ui/manifest/src/views_validate/")
+            _rrel in ("clients/web/manifest/src/views_validate.rs", "clients/web/manifest/src/views_model.rs")
+            or _rrel.startswith("clients/web/manifest/src/views_validate/")
         ):
             _manifest_views_raw_entries.append((_rrel, _rraw, _rtmask))
-        elif _rrel == "ui/src/surface_verify.rs":
+        elif _rrel == "clients/web/src/surface_verify.rs":
             _surf_cache_entry = (_rraw, _rtmask)
         _rtxt = "\n".join(_rclean)
         _oss_joined.append((_rrel, _rclean, _rtmask, _rtxt))
@@ -16620,7 +16624,7 @@ if not ui_only:
             _snt = "\n".join("" if _stm[_i] else _scl[_i] for _i in range(len(_scl)))
             _vs_scan_sandbox_calls(_srel, _snt, _sandbox_fns, _sb_call_re)
 
-    # packages/views/src/, ui/manifest/src/views_validate*, & ui/skills/construct-view/scripts/validate_view.py
+    # packages/views/src/, clients/web/manifest/src/views_validate*, & clients/web/skills/construct-view/scripts/validate_view.py
     # parity and safety gates (each Rust validator copy is checked independently so neither masks drift).
     _views_src_dir = plugins_dir / "views" / "src"
     _views_files: list[tuple[str, str, str]] = []
@@ -16652,10 +16656,10 @@ if not ui_only:
         for _rel, _, _ in _views_files
     )
     _has_manifest_views_val = any(
-        _rel == "ui/manifest/src/views_validate.rs" or _rel.startswith("ui/manifest/src/views_validate/")
+        _rel == "clients/web/manifest/src/views_validate.rs" or _rel.startswith("clients/web/manifest/src/views_validate/")
         for _rel, _, _ in _manifest_views_files
     )
-    _has_surf_rs = _surf_cache_entry is not None and not _oss_is_symlink("ui/src/surface_verify.rs")
+    _has_surf_rs = _surf_cache_entry is not None and not _oss_is_symlink("clients/web/src/surface_verify.rs")
     if (_has_views_val or _has_manifest_views_val or _has_surf_rs) and _val_py.is_file() and not _val_py.is_symlink():
         import ast as _ast
 
@@ -16682,7 +16686,7 @@ if not ui_only:
                 _py_consts = None
                 add_finding(
                     "view-safety-parity",
-                    "ui/skills/construct-view/scripts/validate_view.py",
+                    "clients/web/skills/construct-view/scripts/validate_view.py",
                     f"failed to parse validate_view.py for security constant parity: {_exc}",
                 )
         if _py_consts is not None:
@@ -16717,9 +16721,9 @@ if not ui_only:
                 ))
             if _has_manifest_views_val:
                 _val_targets.append((
-                    "ui/manifest",
-                    "ui/manifest/src/views_validate.rs",
-                    "ui/manifest/src/views_validate/",
+                    "clients/web/manifest",
+                    "clients/web/manifest/src/views_validate.rs",
+                    "clients/web/manifest/src/views_validate/",
                     _manifest_views_files,
                 ))
             if _val_targets:
@@ -16738,14 +16742,14 @@ if not ui_only:
                                 _missing_py_consts.add(_cname)
                                 add_finding(
                                     "view-safety-parity",
-                                    "ui/skills/construct-view/scripts/validate_view.py",
+                                    "clients/web/skills/construct-view/scripts/validate_view.py",
                                     f"missing security constant `{_cname}` required for parity with {_target_labels}",
                                 )
                         elif _rset is None:
                             add_finding(
                                 "view-safety-parity",
                                 _val_root,
-                                f"missing security constant `{_cname}` (must match ui/skills/construct-view/scripts/validate_view.py)",
+                                f"missing security constant `{_cname}` (must match clients/web/skills/construct-view/scripts/validate_view.py)",
                             )
                         elif _rset != _pset:
                             add_finding(
@@ -16764,7 +16768,7 @@ if not ui_only:
                         _sset = _sconsts[_sname]
                         add_finding(
                             "view-safety-parity",
-                            "ui/src/surface_verify.rs",
+                            "clients/web/src/surface_verify.rs",
                             f"`{_sname}` drifted from validate_view.py `DENIED_CAP_PREFIXES` "
                             f"(missing_in_rust={sorted(_pset - _sset)}, extra_in_rust={sorted(_sset - _pset)})",
                         )
@@ -17561,7 +17565,7 @@ if not ui_only:
     _wt_dirs = [
         root / "core/src",
         root / "imp/src",
-        root / "ui/src",
+        root / "clients/web/src",
         root / "packages/services/tests",
     ]
     if plugins_dir.is_dir():
@@ -17721,10 +17725,10 @@ if not ui_only:
     _ce_test_dirs = [
         root / "core/tests",
         root / "imp/tests",
-        root / "ui/tests",
+        root / "clients/web/tests",
         root / "tools/eval/tests",
-        root / "mobile/rust/tests",
-        root / "mobile/push-relay/tests",
+        root / "clients/mobile/rust/tests",
+        root / "clients/mobile/push-relay/tests",
     ]
     if plugins_dir.is_dir():
         for _ent in sorted(plugins_dir.iterdir()):
@@ -17784,7 +17788,7 @@ if _cem_future is not None:
             _cem_finding_idx,
             (
                 "cem-llms-and-fixture-parity",
-                "ui/dist/custom-elements.json",
+                "clients/web/dist/custom-elements.json",
                 err_lines[-1].strip() if err_lines else "gen_cem.ts --check failed",
             ),
         )
@@ -17799,11 +17803,11 @@ if _scroll_future is not None:
             None,
         ) or next(
             (ln for ln in _sc_lines if ln.startswith("✖") and "failing tests" not in ln),
-            _sc_lines[-1] if _sc_lines else "ui/tests/scroll_contract.test.ts failed",
+            _sc_lines[-1] if _sc_lines else "clients/web/tests/scroll_contract.test.ts failed",
         )
         arch_findings.insert(
             _scroll_finding_idx,
-            ("ui-scroll-contract", "ui/tests/scroll_contract.test.ts", _sc_detail),
+            ("ui-scroll-contract", "clients/web/tests/scroll_contract.test.ts", _sc_detail),
         )
 _bg_pool.shutdown(wait=True)
 
@@ -17889,15 +17893,15 @@ if [[ "${UI_ONLY}" == "0" && "${DOCTOR_RUN_ARCH}" == "1" && -f "${ROOT}/tools/ve
       "${ROOT}/packages/services/src/blocks.rs" \
       "${ROOT}/packages/services/src/shortcuts.rs" \
       "${ROOT}"/packages/services/src/shortcuts/*.rs \
-      "${ROOT}/ui/manifest/Cargo.toml" \
+      "${ROOT}/clients/web/manifest/Cargo.toml" \
       "${ROOT}/imp/src/cli/inspect.rs" \
       "${ROOT}/packages/services/Cargo.toml"; do
       if [[ -f "${src}" && "${src}" -nt "${bin}" ]]; then
         return 1
       fi
     done
-    if [[ -d "${ROOT}/ui/manifest/src" ]]; then
-      local -a _m_dirs=("${ROOT}/ui/manifest/src")
+    if [[ -d "${ROOT}/clients/web/manifest/src" ]]; then
+      local -a _m_dirs=("${ROOT}/clients/web/manifest/src")
       local _m_i=0
       local _m_dir
       while [[ ${_m_i} -lt ${#_m_dirs[@]} ]]; do
@@ -17981,7 +17985,7 @@ if [[ "${UI_ONLY}" == "0" && "${DOCTOR_RUN_ARCH}" == "0" && -f "${ROOT}/tools/ve
   echo "  [doctor] Skipping arch-ratchet (--changed-only: no Rust/manifest/arch files touched)"
 fi
 
-if [[ -f "${SCRIPT_DIR}/perf_ratchet.sh" || -f "${ROOT}/tools/verify/perf_ratchet.toml" || ( -f "${ROOT}/tools/verify/arch_ratchet.toml" && -f "${ROOT}/ui/Cargo.toml" ) ]]; then
+if [[ -f "${SCRIPT_DIR}/perf_ratchet.sh" || -f "${ROOT}/tools/verify/perf_ratchet.toml" || ( -f "${ROOT}/tools/verify/arch_ratchet.toml" && -f "${ROOT}/clients/web/Cargo.toml" ) ]]; then
   if [[ "${DOCTOR_RUN_PERF}" == "1" ]]; then
     PYTHON3_BIN="${PYTHON_BIN}" PERF_RATCHET_VERBOSE="${VERBOSE}" bash "${SCRIPT_DIR}/perf_ratchet.sh" --root "${ROOT}" --from-doctor
   else

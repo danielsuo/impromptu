@@ -7,14 +7,14 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'ui/**'
+      - 'clients/web/**'
       - 'packages/*/ui/**'
       - 'packages/*/assets/**'
       - 'packages/*/plugin.toml'
-      - 'mobile/src/**'
-      - 'mobile/tsconfig.json'
-      - 'mobile/scripts/**'
-      - 'mobile/rust/**'
+      - 'clients/mobile/src/**'
+      - 'clients/mobile/tsconfig.json'
+      - 'clients/mobile/scripts/**'
+      - 'clients/mobile/rust/**'
       - '.github/workflows/ui-bundle.yml'
   workflow_dispatch:
     inputs:
@@ -73,9 +73,9 @@ jobs:
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
-          VERSION="$(python3 ./mobile/scripts/release_meta.py check-sync --root .)"
+          VERSION="$(python3 ./clients/mobile/scripts/release_meta.py check-sync --root .)"
           if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
-            RESULT="$(python3 ./mobile/scripts/release_meta.py detect-changes \
+            RESULT="$(python3 ./clients/mobile/scripts/release_meta.py detect-changes \
               --root . \
               --before "${BEFORE_SHA}" \
               --after "${AFTER_SHA}" \
@@ -105,7 +105,7 @@ jobs:
               echo "mode=tag"
             } >> "${GITHUB_OUTPUT}"
           else
-            MIN_VER="$(python3 ./mobile/scripts/release_meta.py ota-min-version --root . --rev HEAD)"
+            MIN_VER="$(python3 ./clients/mobile/scripts/release_meta.py ota-min-version --root . --rev HEAD)"
             {
               echo "ui_bundle_touched=true"
               echo "ota_contract_touched=true"
@@ -183,8 +183,8 @@ jobs:
             FAST_UI_ONLY="true"
             TOOL_SCOPE="bundle-tool"
           fi
-          TOOL_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope "${TOOL_SCOPE}")"
-          DEPS_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope deps)"
+          TOOL_KEY="$(python3 ./clients/mobile/scripts/release_meta.py rust-cache-key --root . --scope "${TOOL_SCOPE}")"
+          DEPS_KEY="$(python3 ./clients/mobile/scripts/release_meta.py rust-cache-key --root . --scope deps)"
           {
             printf 'fast_ui_only=%s\n' "${FAST_UI_ONLY}"
             printf 'tool_scope=%s\n' "${TOOL_SCOPE}"
@@ -221,8 +221,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            mobile/rust/Cargo.lock
-            mobile/rust/target
+            clients/mobile/rust/Cargo.lock
+            clients/mobile/rust/target
           key: v1-mobile-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc_key.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.deps_key }}
           restore-keys: |
             v1-mobile-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc_key.outputs.rustc_hash }}-
@@ -232,12 +232,12 @@ jobs:
         run: |
           set -euo pipefail
           cargo build \
-            --manifest-path mobile/rust/Cargo.toml \
+            --manifest-path clients/mobile/rust/Cargo.toml \
             --features demo \
             --bin imp-mobile-demo \
-            --target-dir mobile/rust/target
+            --target-dir clients/mobile/rust/target
           mkdir -p "${RUNNER_TEMP}/imp-mobile-demo-bin"
-          cp -f mobile/rust/target/debug/imp-mobile-demo "${RUNNER_TEMP}/imp-mobile-demo-bin/imp-mobile-demo"
+          cp -f clients/mobile/rust/target/debug/imp-mobile-demo "${RUNNER_TEMP}/imp-mobile-demo-bin/imp-mobile-demo"
           chmod 0755 "${RUNNER_TEMP}/imp-mobile-demo-bin/imp-mobile-demo"
 
       - name: Run OTA bundle publish & release classification contract tests
@@ -247,12 +247,12 @@ jobs:
           export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
           export IMP_MOBILE_DEMO_BIN="${RUNNER_TEMP}/imp-mobile-demo-bin/imp-mobile-demo"
           chmod 0755 "${IMP_MOBILE_DEMO_BIN}"
-          bash -n mobile/scripts/sync_bundle.sh
-          bash -n mobile/scripts/publish_ota_bundle.sh
-          bash -n mobile/tests/mobile_release_test.sh
-          bash -n mobile/tests/ota_bundle_publish_test.sh
-          ./mobile/tests/mobile_release_test.sh
-          ./mobile/tests/ota_bundle_publish_test.sh
+          bash -n clients/mobile/scripts/sync_bundle.sh
+          bash -n clients/mobile/scripts/publish_ota_bundle.sh
+          bash -n clients/mobile/tests/mobile_release_test.sh
+          bash -n clients/mobile/tests/ota_bundle_publish_test.sh
+          ./clients/mobile/tests/mobile_release_test.sh
+          ./clients/mobile/tests/ota_bundle_publish_test.sh
 
       - name: Pack, sign & fail-closed verify OTA UI bundle
         id: publish
@@ -332,11 +332,11 @@ jobs:
             # Freshly emit all TS -> dist/ + CEM + asset_manifest.json; full
             # strict `tsc` typecheck runs in parallel in ci.yml (and stays
             # inline for mobile-v* tags, PRs, and workflow_dispatch).
-            ./ui/scripts/build_frontend.sh --no-check
+            ./clients/web/scripts/build_frontend.sh --no-check
             ARGS+=(--skip-frontend-build)
           fi
 
-          SUMMARY="$(./mobile/scripts/publish_ota_bundle.sh "${ARGS[@]}")"
+          SUMMARY="$(./clients/mobile/scripts/publish_ota_bundle.sh "${ARGS[@]}")"
           printf 'should_deploy=%s\n' "${SHOULD_DEPLOY}" >> "${GITHUB_OUTPUT}"
           python3 - "${SUMMARY}" "${SHOULD_DEPLOY}" >> "${GITHUB_STEP_SUMMARY}" <<'PY'
           import json, sys
@@ -360,12 +360,12 @@ jobs:
         if: steps.demo_bin_cache.outputs.cache-hit != 'true' && steps.rust_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if [[ -d mobile/rust/target ]]; then
-            find mobile/rust/target -maxdepth 5 \
+          if [[ -d clients/mobile/rust/target ]]; then
+            find clients/mobile/rust/target -maxdepth 5 \
               \( -name '*impromptu_*' -o -name '*impromptu-*' -o -name '*agent_test_common*' \
                  -o -name 'imp-mobile-demo*' -o -name 'imp_mobile_demo*' -o -name 'mobile_demo_test*' -o -name 'mobile_fallback_test*' \) \
               -prune -exec rm -rf {} +
-            rm -rf mobile/rust/target/*/incremental mobile/rust/target/*/*/incremental
+            rm -rf clients/mobile/rust/target/*/incremental clients/mobile/rust/target/*/*/incremental
           fi
 
   deploy-pages:

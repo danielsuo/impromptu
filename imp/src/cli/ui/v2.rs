@@ -1,4 +1,4 @@
-//! Deterministic static validator & schema for `*.layout.json` and 2-tier `WidgetManifest` (`ui/SPEC.md` §§6.3, 8.1).
+//! Deterministic static validator & schema for `*.layout.json` and 2-tier `WidgetManifest` (`clients/web/SPEC.md` §§6.3, 8.1).
 
 use super::check::{check_regular_file_under_limit, check_widget_asset_file, CheckReport};
 use super::drive::{has_proto_key, is_proto_key as is_proto};
@@ -11,7 +11,7 @@ const MAX_LAYOUT_DEPTH: usize = 16;
 const MAX_LAYOUT_BYTES: u64 = 128 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_FREE_FLOATS: usize = 3;
-/// Runtime `LayoutDocument` keys (`ui/core/layout.ts`); optional static `extends` is validated in
+/// Runtime `LayoutDocument` keys (`clients/web/core/layout.ts`); optional static `extends` is validated in
 /// non-strict mode for preset-inheritance cycle checks and rejected as `E_UNKNOWN_KEY` under `--strict`.
 const LAYOUT_DOC_KEYS_STRICT: &[&str] = &["schemaVersion", "id", "title", "root"];
 const LAYOUT_DOC_KEYS: &[&str] = &["schemaVersion", "id", "title", "extends", "root"];
@@ -41,13 +41,13 @@ fn is_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && !is_proto(s)
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
 }
-/// Matches `ui/core/mount.ts` `isValidNodeId` (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`, non-proto).
+/// Matches `clients/web/core/mount.ts` `isValidNodeId` (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`, non-proto).
 fn is_mount_node_id(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty() && b.len() <= 64 && !is_proto(s) && b[0].is_ascii_alphabetic()
         && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
-/// Matches `ui/core/mount.ts` `isValidDocId` (`1..=96`, `.`-separated `isValidNodeId`, non-proto).
+/// Matches `clients/web/core/mount.ts` `isValidDocId` (`1..=96`, `.`-separated `isValidNodeId`, non-proto).
 fn is_mount_doc_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 96 && !is_proto(s) && s.split('.').all(is_mount_node_id)
 }
@@ -75,7 +75,7 @@ fn is_read_cap(c: &str) -> bool {
     c == "ui.read" || c == "state.read" || c.strip_prefix("state.read:").is_some_and(is_valid_cap_scope)
 }
 
-/// Validates a canonical `ui/SPEC.md` v2.0 `Capability` (`ui/core/doors.ts`) under `'sandboxed'` trust.
+/// Validates a canonical `clients/web/SPEC.md` v2.0 `Capability` (`clients/web/core/doors.ts`) under `'sandboxed'` trust.
 pub(super) fn check_sandboxed_cap(c: &str) -> Result<(), &'static str> {
     if matches!(c, "agent.spawn" | "shell" | "plugin.action") || c.ends_with(":*") {
         return Err("capability forbidden for 'sandboxed' widget trust");
@@ -360,7 +360,7 @@ fn check_spec_document(spec: &Map<String, Value>, path: &str, rep: &mut CheckRep
         rep.fail("E_INVALID_DOC", path, "spec UiDocument schemaVersion must equal 1");
     }
     if !spec.get("id").and_then(Value::as_str).is_some_and(is_mount_doc_id) {
-        rep.fail("E_INVALID_DOC", path, "spec UiDocument requires valid 'id' (ui/core/mount.ts::isValidDocId)");
+        rep.fail("E_INVALID_DOC", path, "spec UiDocument requires valid 'id' (clients/web/core/mount.ts::isValidDocId)");
     }
     if spec.get("title").is_some_and(|v| !v.is_string()) { rep.fail("E_INVALID_DOC", path, "spec UiDocument title must be a string"); }
     if let Some(cm) = spec.get("capabilities") {

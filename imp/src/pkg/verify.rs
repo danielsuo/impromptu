@@ -282,7 +282,7 @@ pub(super) fn page_decl_to_spec(p: MvpPluginPageDecl) -> UiPageSpec {
     }
 }
 
-/// Enforces `StaticUiHost` (`ui/src/static_host/plugin_assets.rs`) sandboxed block
+/// Enforces `StaticUiHost` (`clients/web/src/static_host/plugin_assets.rs`) sandboxed block
 /// kind-prefix, capability-scope, and taint invariants prior to emitting `mvp_plugins.json`.
 pub(super) fn validate_sandboxed_block_wire_caps(
     pkg_name: &str,

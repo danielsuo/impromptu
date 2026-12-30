@@ -43,19 +43,19 @@ import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
-import type * as IdbMod from '../../../../ui/core/idb.ts';
+import type * as IdbMod from '../../../../clients/web/core/idb.ts';
 import type {
   BootSnapshot,
   NodeRecord,
   OutboxEntry,
   PersistedCacheDump,
   PersistedMeta,
-} from '../../../../ui/core/idb.ts';
-import type * as StateMod from '../../../../ui/core/state.ts';
-import type { InboundSyncEvent, StateStorage, SyncTransport } from '../../../../ui/core/state.ts';
-import type * as StateOpsMod from '../../../../ui/core/state_ops.ts';
-import type * as SwMod from '../../../../ui/core/sw.ts';
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+} from '../../../../clients/web/core/idb.ts';
+import type * as StateMod from '../../../../clients/web/core/state.ts';
+import type { InboundSyncEvent, StateStorage, SyncTransport } from '../../../../clients/web/core/state.ts';
+import type * as StateOpsMod from '../../../../clients/web/core/state_ops.ts';
+import type * as SwMod from '../../../../clients/web/core/sw.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, '../../../..');
@@ -65,10 +65,10 @@ const ASSETS_ROOT = process.env['IMP_UI_ASSETS_ROOT']
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 
 const loadUrl = <T>(absPath: string): Promise<T> => import(pathToFileURL(absPath).href) as Promise<T>;
-const idbMod = await loadUrl<typeof IdbMod>(resolve(ASSETS_ROOT, 'ui/core/dist/idb.js'));
-const stateMod = await loadUrl<typeof StateMod>(resolve(ASSETS_ROOT, 'ui/core/dist/state.js'));
-const stateOpsMod = await loadUrl<typeof StateOpsMod>(resolve(ASSETS_ROOT, 'ui/core/dist/state_ops.js'));
-const swMod = await loadUrl<typeof SwMod>(resolve(ASSETS_ROOT, 'ui/core/dist/sw.js'));
+const idbMod = await loadUrl<typeof IdbMod>(resolve(ASSETS_ROOT, 'clients/web/core/dist/idb.js'));
+const stateMod = await loadUrl<typeof StateMod>(resolve(ASSETS_ROOT, 'clients/web/core/dist/state.js'));
+const stateOpsMod = await loadUrl<typeof StateOpsMod>(resolve(ASSETS_ROOT, 'clients/web/core/dist/state_ops.js'));
+const swMod = await loadUrl<typeof SwMod>(resolve(ASSETS_ROOT, 'clients/web/core/dist/sw.js'));
 
 const CORE_MODULE_BUDGET_GZ = 12 * 1024;
 const CORE_MAIN_THREAD_BUDGET_GZ = 116 * 1024;
@@ -682,7 +682,7 @@ function scanUiSourcesForFullEdgesAndLazySplit(): {
 } {
   const fullEdgeHits: string[] = [];
   const eagerLazyHits: string[] = [];
-  const roots = [resolve(ASSETS_ROOT, 'ui/core'), resolve(ASSETS_ROOT, 'ui/components')];
+  const roots = [resolve(ASSETS_ROOT, 'clients/web/core'), resolve(ASSETS_ROOT, 'clients/web/components')];
   const pluginsDir = resolve(ASSETS_ROOT, 'packages');
   for (const name of readdirSync(pluginsDir)) {
     const pui = join(pluginsDir, name, 'ui');
@@ -742,7 +742,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
           'root, ver = Path(sys.argv[1]), Path(sys.argv[2])',
           'sys.path.insert(0, str(ver))',
           'from _js_minify import EXCLUDED_CORE_BUDGET_REL, minify_js_bytes',
-          'ui = root / "ui" / "core"',
+          'ui = root / "clients" / "web" / "core"',
           'mods = {}',
           'for p in sorted((ui / "dist").rglob("*.js")):',
           '    rel = p.relative_to(ui / "dist").as_posix()',
@@ -789,7 +789,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       `cumulative @imp/core ${budget.total_gz}B stripped-gz > ${CORE_TOTAL_BUDGET_GZ}B (124 KiB)`,
     );
     // Sanity-check raw gzip of state.js directly as well.
-    const rawStateGz = gzipSync(readFileSync(resolve(ASSETS_ROOT, 'ui/core/dist/state.js')), { level: 9 }).byteLength;
+    const rawStateGz = gzipSync(readFileSync(resolve(ASSETS_ROOT, 'clients/web/core/dist/state.js')), { level: 9 }).byteLength;
     assert.ok(budget.state_gz <= rawStateGz);
 
     // 10k-node snapshot index (<= 15 ms), single delta (<= 3 ms), and encodeBootSnapshot (<= 10 ms) warmed medians.

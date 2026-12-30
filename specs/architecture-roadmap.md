@@ -9,7 +9,7 @@ updated: 2026-12-30
 
 Architectural boundaries, approved/queued runtime designs, atomic transaction
 models, and cross-harness runtime ideas across `core/`, `packages/*`, `imp/`,
-and `ui/`.
+and `clients/web/`.
 
 --------------------------------------------------------------------------------
 
@@ -17,7 +17,7 @@ and `ui/`.
 
 **`impromptu/` separates a minimal event kernel and zero-I/O slot contracts,
 composable packages, a thin CLI, and a decoupled UI/eval plane across five
-Cargo workspace roots (`core/`, `packages/`, `imp/`, `ui/`, and
+Cargo workspace roots (`core/`, `packages/`, `imp/`, `clients/web/`, and
 `tools/eval/`):**
 
 -   `core/`: Async event microkernel (`impromptu_core`: `lib.rs`, `kernel.rs`,
@@ -70,8 +70,8 @@ Cargo workspace roots (`core/`, `packages/`, `imp/`, `ui/`, and
     `state`, `ui`, `agent`; `Configure:` `pair`, `secret`, `pkg`), hidden `run`
     and `inspect` commands, the `imp up` triad supervisor (`state`, `ui`, and
     live `lead` agent), and zero direct `rusqlite` dependency.
--   `ui/`: Stateless static PWA host (`impromptu_ui` / `impromptu-ui`,
-    `ui/src/static_host.rs`, `ui/manifest/`, `ui/embedded_assets/`, zero normal
+-   `clients/web/`: Stateless static PWA host (`impromptu_ui` / `impromptu-ui`,
+    `clients/web/src/static_host.rs`, `clients/web/manifest/`, `clients/web/embedded_assets/`, zero normal
     `packages/*` deps) and 3-layer `@imp/{theme,core,components}` ES2022
     frontend engine (zero-dep Light-DOM `<imp-*>` Web Components, strict-CSP
     `<imp-frame>` at `/api/frame/{cap}` with capability-gated
@@ -88,11 +88,11 @@ Cargo workspace roots (`core/`, `packages/`, `imp/`, `ui/`, and
     `workflow/` crate, workflow DSL, `workflow` CLI, or UI inside `core/`.
     Workflows sit outside `impromptu/` as plain code or scripts (wrapped in
     skills) composing `imp run` / `Spawn` and `Store` (see
-    `specs/workflows.md`), and `ui/` sits decoupled as a static host peer
+    `specs/workflows.md`), and `clients/web/` sits decoupled as a static host peer
     alongside `imp state` and `imp agent`.
 
 -   **Strict OSS purity**: Nothing under `core/`, `imp/`, `packages/`,
-    `ui/`, `tools/eval/`, `skills/`, or `specs/` may reference downstream tools,
+    `clients/web/`, `tools/eval/`, `skills/`, or `specs/` may reference downstream tools,
     private hosts, proprietary RPCs, non-OSS paths, or private symbols
     (`tools/verify/doctor.sh` and `tools/verify/pre_push_audit.sh` enforce zero
     leakage).
@@ -158,7 +158,7 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
 2.  **URI-inferred `EmitRouter` actor topology, configurable warm `inproc://`
     forks, ephemeral `Store` & domain-free `packages/store/` (`core::emit`,
     `packages/swarm/`, `packages/store/`, `packages/net/`, `packages/tape/`,
-    `imp/`, `ui/`)**:
+    `imp/`, `clients/web/`)**:
     -   Collapse `ActorEndpoint` (`packages/swarm/src/actors.rs`) and
         `SpawnMode`
         (`packages/swarm/src/spawn.rs`) enums into plain URI strings
@@ -166,7 +166,7 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
         `store://`, `agent://`). Owning plugins register scheme handlers on
         `core::EmitRouter` (`packages/net/` for `http(s)://`, `packages/swarm/`
         for `inproc://`, `proc://`, `stdio://`, `unix://`, and `agent://`,
-        `packages/store/` for `store://`, and `ui/` for `ui://`), while `Spawn`
+        `packages/store/` for `store://`, and `clients/web/` for `ui://`), while `Spawn`
         executes spawnable schemes (`inproc://`, `proc://`) without mode enums
         and external actors join the same `Store` with zero local process
         supervision.
@@ -185,7 +185,7 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
         rules, external source connectors, UI widget and plugin-registry
         schemas, node/tag dedup merges, and domain-specific `ProtectedWrites` /
         spawn-role defaults) into owning crates (`packages/swarm/`,
-        `packages/tape/`, `packages/services/`, `ui/`, and out-of-tree adapter
+        `packages/tape/`, `packages/services/`, `clients/web/`, and out-of-tree adapter
         plugins) so
         `Store` stays strictly domain-free (`Node`, `Edge`, `StoreEvent`,
         `Precondition` / `CommitOp` CAS, `StateFn`, `StoreWatcher`, generic ORM
@@ -227,17 +227,17 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
 -   **`[P1]` Zero-downtime runtime live-swap**: `--standby` boot, health probe,
     `lameduck` inbox cursor flush, atomic routing-version flip with
     auto-rollback, in-flight turn drain, and in-place `execv` self-replacement.
--   **`[P1]` Remaining OOP compile-time plugin unbundling (`imp/`, `ui/`)**:
-    `imp/` and `ui/` are already free of `rusqlite` (`impromptu_store` with
+-   **`[P1]` Remaining OOP compile-time plugin unbundling (`imp/`, `clients/web/`)**:
+    `imp/` and `clients/web/` are already free of `rusqlite` (`impromptu_store` with
     `default = []`) and `imp/` has dropped compile-time `telemetry`, `tape`,
     `net`, and `models` dependencies; decide how far to unbundle remaining
     direct plugin dependencies (`impromptu_services`, `impromptu_store`,
     `impromptu_swarm`, and `impromptu_turn` in `imp/`, plus `models`,
-    `services`, `skills`, `store`, and `telemetry` in `ui/`) onto pure
+    `services`, `skills`, `store`, and `telemetry` in `clients/web/`) onto pure
     `[plugins]` `core::rpc` configuration (including streaming `store/watch` and
     `impromptu-turn`).
 -   **`[P2]` Automated release-channel packaging (`imp/`, `packages/services/`,
-    `ui/`)**: Package versioned prebuilt release artifacts and channel manifests
+    `clients/web/`)**: Package versioned prebuilt release artifacts and channel manifests
     to feed the shipped `[upgrade]` / `AutoUpdateRunner` pipeline.
 -   **`[P2]` Content-addressed CoW workspaces, `snapshot_session` transcript
     rewind/branching & VFS read-set build caching**: Instant file and transcript

@@ -18,15 +18,15 @@ const MAX_MODULE_GZ = 12 * 1024;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const stem = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -43,9 +43,9 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
 }
 
-const ni = await import('../../../../ui/components/native_intake.ts');
-const vr = await import('../../../../ui/components/voice_recorder.ts');
-const si = await import('../../../../ui/components/share_intake.ts');
+const ni = await import('../../../../clients/web/components/native_intake.ts');
+const vr = await import('../../../../clients/web/components/voice_recorder.ts');
+const si = await import('../../../../clients/web/components/share_intake.ts');
 const wbNi = await import('../native_intake.ts');
 
 function collectStaticDistClosure(entryFile: string): Set<string> {
@@ -130,9 +130,9 @@ const UUID_B = '6ba7b810-9dad-41d1-80b4-00c04fd430c8';
 describe('native intake contract, router, budgets & PWA parity', () => {
   it('1. keeps all 4 lazy modules <= 12 KiB gz, outside boot/index static closures, in LAZY_UI_JS, and CSS-clean', () => {
     for (const rel of [
-      'ui/components/dist/native_intake.js',
-      'ui/components/dist/voice_recorder.js',
-      'ui/components/dist/share_intake.js',
+      'clients/web/components/dist/native_intake.js',
+      'clients/web/components/dist/voice_recorder.js',
+      'clients/web/components/dist/share_intake.js',
       'packages/workbench/ui/dist/native_intake.js',
     ]) {
       const fp = resolve(REPO_ROOT, rel);
@@ -146,21 +146,21 @@ describe('native intake contract, router, budgets & PWA parity', () => {
       }
     }
     for (const stem of ['native_intake', 'voice_recorder', 'share_intake']) {
-      assert.equal(existsSync(resolve(REPO_ROOT, `ui/components/${stem}.css`)), false, `${stem} has no paired CSS`);
+      assert.equal(existsSync(resolve(REPO_ROOT, `clients/web/components/${stem}.css`)), false, `${stem} has no paired CSS`);
     }
     assert.equal(collectStaticDistClosure('boot.js').has('native_intake.js'), false);
     assert.equal(collectStaticDistClosure('index.js').has('native_intake.js'), false);
     const bootJs = readFileSync(resolve(WB_UI, 'dist/boot.js'), 'utf8');
     assert.match(bootJs, /import\(['"]\.\/native_intake\.js['"]\)/);
 
-    const assetPack = readFileSync(resolve(REPO_ROOT, 'ui/src/asset_pack.rs'), 'utf8');
+    const assetPack = readFileSync(resolve(REPO_ROOT, 'clients/web/src/asset_pack.rs'), 'utf8');
     for (const stem of ['native_intake', 'share_intake', 'voice_recorder']) {
       assert.ok(assetPack.includes(`"ui/components/${stem}.js"`), `${stem} in asset_pack.rs`);
     }
-    const wbPack = readFileSync(resolve(REPO_ROOT, 'ui/embedded_assets/src/plugins/workbench.rs'), 'utf8');
+    const wbPack = readFileSync(resolve(REPO_ROOT, 'clients/web/embedded_assets/src/plugins/workbench.rs'), 'utf8');
     assert.ok(wbPack.includes('"ui/dist/native_intake.js"'), 'embedded in workbench.rs');
 
-    for (const rel of ['ui/components/voice_recorder.ts', 'ui/components/share_intake.ts']) {
+    for (const rel of ['clients/web/components/voice_recorder.ts', 'clients/web/components/share_intake.ts']) {
       const src = readFileSync(resolve(REPO_ROOT, rel), 'utf8');
       assert.ok(src.includes('@layer widgets {'), `${rel} wraps CSS in @layer widgets`);
       assert.doesNotMatch(src, /!important/, `${rel} forbids !important`);
@@ -170,8 +170,8 @@ describe('native intake contract, router, budgets & PWA parity', () => {
     }
   });
 
-  it('2. declares PWA shortcuts and GET share_target in ui/static/manifest.webmanifest', () => {
-    const mf = JSON.parse(readFileSync(resolve(REPO_ROOT, 'ui/static/manifest.webmanifest'), 'utf8')) as {
+  it('2. declares PWA shortcuts and GET share_target in clients/web/static/manifest.webmanifest', () => {
+    const mf = JSON.parse(readFileSync(resolve(REPO_ROOT, 'clients/web/static/manifest.webmanifest'), 'utf8')) as {
       shortcuts: Array<{ name: string; url: string; icons: Array<{ src: string }> }>;
       share_target: { action: string; method: string; params: Record<string, string> };
     };

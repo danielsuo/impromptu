@@ -1740,8 +1740,8 @@ fn cache_preserving_tier2_does_not_fold_only_prior_marker_and_preserves_summary(
         "### User Directives\n",
         "- keep existing API stable\n",
         "### Files Modified & Read\n",
-        "- [read] ui/theme/theme.ts\n",
-        "- [read] ui/src/asset_pack.rs\n",
+        "- [read] clients/web/theme/theme.ts\n",
+        "- [read] clients/web/src/asset_pack.rs\n",
         "### Key Commands\n",
         "- `grep -n theme ui/`\n",
         "### Tool Summary\n",
@@ -1779,11 +1779,11 @@ fn cache_preserving_tier2_does_not_fold_only_prior_marker_and_preserves_summary(
         Message::user("r".repeat(1_000)),
         Message::user(prior_marker),
     ];
-    msgs.extend(read_pair("c0", "ui/src/server.rs", "t".repeat(4_000), "s".repeat(500)));
-    msgs.extend(read_pair("c1", "ui/src/auth.rs", String::new(), "a".repeat(28_000)));
+    msgs.extend(read_pair("c0", "clients/web/src/server.rs", "t".repeat(4_000), "s".repeat(500)));
+    msgs.extend(read_pair("c1", "clients/web/src/auth.rs", String::new(), "a".repeat(28_000)));
     // 4-message tail preserved verbatim.
-    msgs.extend(read_pair("c2", "ui/src/tail1.rs", String::new(), "x".repeat(300)));
-    msgs.extend(read_pair("c3", "ui/src/tail2.rs", String::new(), "y".repeat(300)));
+    msgs.extend(read_pair("c2", "clients/web/src/tail1.rs", String::new(), "x".repeat(300)));
+    msgs.extend(read_pair("c3", "clients/web/src/tail2.rs", String::new(), "y".repeat(300)));
 
     let cfg = CompactionConfig {
         threshold_tokens: Some(10_000),
@@ -1805,9 +1805,9 @@ fn cache_preserving_tier2_does_not_fold_only_prior_marker_and_preserves_summary(
     assert!(!marker.contains("Folded 1 middle messages"), "marker-only fold: {marker}");
     assert!(!marker.contains("tool_calls: 0"), "wiped tool calls: {marker}");
     assert!(marker.contains("keep existing API stable"), "lost prior directive: {marker}");
-    assert!(marker.contains("ui/theme/theme.ts"), "lost prior file entry: {marker}");
+    assert!(marker.contains("clients/web/theme/theme.ts"), "lost prior file entry: {marker}");
     assert!(marker.contains("grep -n theme ui/"), "lost prior command: {marker}");
-    assert!(marker.contains("ui/src/server.rs"), "missing newly folded file: {marker}");
+    assert!(marker.contains("clients/web/src/server.rs"), "missing newly folded file: {marker}");
 
     // Tier-1 elision stub explicitly attributes truncation to context compaction (not batch size).
     let elided_auth = out

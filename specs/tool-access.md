@@ -16,10 +16,10 @@ tool risk, and lets agents ask for additional tools safely before `v0.0.1`.
 
 Impromptu already provides the core building blocks for capability gating:
 
--   **Reversibility tiers (`core/src/types.rs`, `ui/core/doors.ts`)**:
+-   **Reversibility tiers (`core/src/types.rs`, `clients/web/core/doors.ts`)**:
     `DoorClass::{Read, TwoWay, OneWay}` classifies tools on the harness side,
     paired 1:1 with `@imp/doors` (`TwoWay`, `OneWay`, `ConfirmGate`, and
-    `clampTaintedManifest`) in `ui/`.
+    `clampTaintedManifest`) in `clients/web/`.
 -   **Dispatch enforcement (`packages/services/src/policy/`)**: `ToolPolicy`
     filters model `tool_specs` and gates runtime execution via
     `allow`/`deny`/`exempt` globs, active skill `allowed_patterns`, `max_door`
@@ -201,7 +201,7 @@ and override in the UI/CLI:
 1.  **First-class Store projection (`kind = "tool"`)**:
     -   Extend `NON_POST_NODE_KINDS` (`packages/store/src/store.rs`) with
         `"tool"`, persisting `tool:<name>` nodes (mirroring the virtual
-        `tool:<name>` nodes already projected in `ui/src/plugin_graph.rs`) with
+        `tool:<name>` nodes already projected in `clients/web/src/plugin_graph.rs`) with
         `plugin`, `description`, `default_door`, and schema metadata.
     -   On startup or plugin reload, sync default `node_tags`
         (`packages/store/src/tags.rs`) with `source = "store"` (or `"plugin"`):
@@ -312,7 +312,7 @@ while each domain owns its own projection and enforcement outside
     (configurable at initialization, not hardcoded to tool names).
 -   **Owning crates stay independent**: `core/` (`DoorClass`, `ToolPolicy`) +
     the policy/AoD plugin (or `imp/`) own `tool:<name>` sync, `store_table!` AoD
-    `ToolGrant` rows, and effective role compilation; `ui/` owns Tools explorer
+    `ToolGrant` rows, and effective role compilation; `clients/web/` owns Tools explorer
     rendering via `/api/tags` and `Store` queries. Likewise, typed Store node
     dependencies (`specs/swarm-and-pm.md`: `depends_on`/`blocks` edge kinds, DAG
     cycle rejection, and readiness checks) live as generic graph primitives in
@@ -327,7 +327,7 @@ while each domain owns its own projection and enforcement outside
     `max_door`, `allow`, `deny`, `one_way_allow`, and
     `require_one_way_confirmation` per role as operator ceilings, merging with
     `IMP_TOOL_POLICY_*` env overrides fail-closed.
-2.  **Default role presets (`imp/`, `ui/`)**: Ship sensible least-privilege
+2.  **Default role presets (`imp/`, `clients/web/`)**: Ship sensible least-privilege
     toolsets for `chat`, `reviewer`, `worker`, and `lead` so interactive `chat`
     has safe `Read` + conversation tools out of the box without accidental
     `OneWay` access.
@@ -345,7 +345,7 @@ while each domain owns its own projection and enforcement outside
     Extend
     `ToolPolicy` checks with target prefixes and anti-circumvention denial
     guidance.
-6.  **`request_tool_access` + time-boxed AoD grant store (`core/`, `ui/`, owning
+6.  **`request_tool_access` + time-boxed AoD grant store (`core/`, `clients/web/`, owning
     policy plugin)**: Wire `request_tool_access` / `confirm_one_way` through
     async `input.requested` <-> `input.responded` / `Inbox` with `Allow once` /
     `Allow session+TTL` / `Deny`, keeping `ToolGrant` `store_table!` outside

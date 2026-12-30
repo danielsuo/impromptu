@@ -11,7 +11,7 @@ import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(TEST_DIR, '..');
@@ -519,7 +519,7 @@ window.__silFlushIdle = () => {
           }
           if (p === '/assets/0123456789abcdef/ui/theme/index.js') {
             res.writeHead(200, { 'content-type': MIME['.js']!, 'cache-control': 'public, max-age=31536000, immutable' });
-            res.end(readFileSync(resolve(REPO_ROOT, 'ui/theme/dist/index.js')));
+            res.end(readFileSync(resolve(REPO_ROOT, 'clients/web/theme/dist/index.js')));
             return;
           }
           const coreM = /^\/assets\/0123456789abcdef\/ui\/(theme|core|components)\/(.+)$/.exec(p);
@@ -528,8 +528,8 @@ window.__silFlushIdle = () => {
             if (!sub.endsWith('.js')) sub += '.js';
             const slash = sub.lastIndexOf('/');
             const fp = slash >= 0
-              ? resolve(REPO_ROOT, 'ui', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
-              : resolve(REPO_ROOT, 'ui', coreM[1]!, 'dist', sub);
+              ? resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
+              : resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, 'dist', sub);
             if (existsSync(fp)) {
               res.writeHead(200, { 'content-type': MIME['.js']!, 'cache-control': 'public, max-age=31536000, immutable' });
               res.end(readFileSync(fp));
@@ -554,7 +554,7 @@ window.__silFlushIdle = () => {
             return;
           }
           if (p.startsWith('/ui/') || p.startsWith('/packages/workbench/ui/')) {
-            const fp = resolve(REPO_ROOT, p.slice(1));
+            const fp = resolve(REPO_ROOT, p.startsWith('/ui/') ? `clients/web/${p.slice(4)}` : p.slice(1));
             if (existsSync(fp)) {
               res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
               res.end(readFileSync(fp));

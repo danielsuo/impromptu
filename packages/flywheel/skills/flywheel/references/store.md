@@ -27,7 +27,7 @@ bespoke `agents` table):
     (`packages/store/src/hooks.rs`), `ProtectedWrites`
     (`packages/store/src/policy.rs`), `StorePluginBridge`
     (`packages/store/src/plugin_bridge.rs`), and the `store_table!` ORM
-    (`packages/store/src/orm.rs`). `imp/`, `ui/`, and `packages/*` depend on
+    (`packages/store/src/orm.rs`). `imp/`, `clients/web/`, and `packages/*` depend on
     `impromptu_store` without enabling `sqlite`.
 -   **`features = ["sqlite"]` (`dep:rusqlite`, `dep:clap`)**: Enables WAL
     `SqliteBackend` (`packages/store/src/{sqlite,sqlite_orm}.rs`), `store_cli`
@@ -46,7 +46,7 @@ bespoke `agents` table):
     propagation checklist in `packages/store/skills/store/SKILL.md` whenever
     editing `packages/store/` or any Store backend.
 -   **Leaf purity & frozen file set**: `packages/store/` never depends on sibling
-    `packages/*`, `imp/`, `ui/`, or `tools/eval/`. Its `src/*.rs` list is frozen
+    `packages/*`, `imp/`, `clients/web/`, or `tools/eval/`. Its `src/*.rs` list is frozen
     by
     `FROZEN_STORE_SRC_FILES` in `tools/verify/doctor.sh` — never add domain
     table
@@ -224,7 +224,7 @@ cycle):
     dependency-cycle and readiness helpers, and steer helpers to
     `packages/swarm/`; `traces_db_path_for_store` path helper to
     `core/src/config.rs` (re-exported in `packages/tape/`); `widgets.rs` and
-    `oop_widgets`/`oop_layouts` schemas to `packages/services/` and `ui/`;
+    `oop_widgets`/`oop_layouts` schemas to `packages/services/` and `clients/web/`;
     `connector.rs` to out-of-tree connector crates; node/tag dedup helpers; and
     domain-specific `ProtectedWrites` / spawn-role presets into configurable
     owning callers — shrinking `FROZEN_STORE_SRC_FILES` so `packages/store/`

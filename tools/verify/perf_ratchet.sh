@@ -29,7 +29,7 @@ Options:
   --json             Emit structured JSON report to stdout.
   --print-baseline   Print a perf_ratchet.toml pinned to current measured values.
   --from-doctor      Skip silently only on minimal fixture roots lacking
-                     perf_ratchet.toml and (arch_ratchet.toml + ui/Cargo.toml)
+                     perf_ratchet.toml and (arch_ratchet.toml + clients/web/Cargo.toml)
                      with no VCS base.
   -h, --help         Show this help text.
 
@@ -744,7 +744,7 @@ def _parse_asset_pack_lazy(
     has_css_minify = "append_minified_css_chunk(" in raw
 
     # Detect unconditional `for bundle in enabled_plugins { ... append_plugin_css(...); }`
-    # (ui/src/asset_pack.rs:1408-1413) until active-route-only plugin CSS lands.
+    # (clients/web/src/asset_pack.rs:1408-1413) until active-route-only plugin CSS lands.
     all_plugin_css = False
     idx = raw.find("append_plugin_css(")
     if idx != -1:
@@ -775,7 +775,7 @@ def _css_drop_space(prev: str, nxt: str) -> bool:
 
 
 def _minify_css_bytes(data: bytes) -> bytes:
-    """Mirrors `append_minified_css_chunk` in ui/src/asset_pack.rs."""
+    """Mirrors `append_minified_css_chunk` in clients/web/src/asset_pack.rs."""
     if data.startswith(b"\xef\xbb\xbf"):
         data = data[3:]
     try:
@@ -854,19 +854,21 @@ def _minify_css_bytes(data: bytes) -> bytes:
 def _resolve_ui_logical_js(lp: str) -> Path | None:
     if not lp.startswith("ui/"):
         return None
-    parts = lp.split("/")
+    parts = ["clients", "web"] + lp.split("/")[1:]
     cand = root / "/".join(parts[:-1] + ["dist", parts[-1]])
     if cand.is_file():
         return cand
-    direct = root / lp
+    direct = root / "clients" / "web" / lp[len("ui/"):]
     if direct.is_file():
         return direct
     return None
 
 
 def _ui_logical_from_dist_js(p: Path) -> str:
-    """Inverts `_resolve_ui_logical_js` for `ui/.../dist/[sub/]file.{js,mjs}`."""
+    """Inverts `_resolve_ui_logical_js` for `clients/web/.../dist/[sub/]file.{js,mjs}`."""
     rel = p.relative_to(root).as_posix()
+    if rel.startswith("clients/web/"):
+        rel = "ui/" + rel[len("clients/web/"):]
     parts = rel.split("/")
     for idx in range(len(parts) - 2, 0, -1):
         if parts[idx] == "dist":
@@ -927,10 +929,10 @@ def _sum_packed_buckets_gz(
 
 def _resolve_ui_logical_css(lp: str) -> Path | None:
     if lp in ("ui/theme.css", "ui/boot.css"):
-        cand = root / "ui" / "dist" / lp.split("/", 1)[1]
+        cand = root / "clients" / "web" / "dist" / lp.split("/", 1)[1]
         if cand.is_file():
             return cand
-    direct = root / lp
+    direct = root / "clients" / "web" / lp[len("ui/"):] if lp.startswith("ui/") else root / lp
     return direct if direct.is_file() else None
 
 
@@ -1032,7 +1034,7 @@ def _gz9_len(data: bytes) -> int:
 
 
 def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) -> dict[str, Any]:
-    ui_dir = root / "ui"
+    ui_dir = root / "clients" / "web"
     ui_dist_js: list[Path] = []
     if ui_dir.is_dir():
         for dp, dns, fns in os.walk(ui_dir):
@@ -1136,7 +1138,7 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
             plugin_lazy_max_file[pl["name"]] = max_rel
 
     # Cold `/` modulepreload + JS closure (mirrors collect_mvp_modulepreloads_for_route
-    # in ui/src/asset_pack.rs:4960-5095).
+    # in clients/web/src/asset_pack.rs:4960-5095).
     (
         lazy_js,
         lazy_css,
@@ -1519,9 +1521,9 @@ _SPEC_ROW_CLASS_RES = tuple(
 _CANONICAL_ROW_SELECTORS: tuple[tuple[str, str, str, re.Pattern[str]], ...] = tuple(
     (crel, scope_tok, target_sel, re.compile(rf"(?:^|[\s>+~]){re.escape(target_sel)}$"))
     for crel, scope_tok, target_sel in (
-        ("ui/components/message.css", "imp-message", ":scope"),
-        ("ui/components/list.css", "imp-list", "[data-list-managed]"),
-        ("ui/components/table.css", "imp-table", "[data-part='row']"),
+        ("clients/web/components/message.css", "imp-message", ":scope"),
+        ("clients/web/components/list.css", "imp-list", "[data-list-managed]"),
+        ("clients/web/components/table.css", "imp-table", "[data-part='row']"),
         ("packages/swarm/ui/feed.css", ".swarm-entry", ":scope"),
         ("packages/tasks/ui/tasks.css", "", ".imp-tasks-card"),
     )
@@ -1773,7 +1775,7 @@ def _scan_bans(
 ) -> dict[str, list[Finding]]:
     findings: dict[str, list[Finding]] = {k: [] for k in BAN_KEYS}
 
-    ui_dir = root / "ui"
+    ui_dir = root / "clients" / "web"
     ui_ts_tops = [ui_dir / sub for sub in ("theme", "core", "components", "shell")]
     pl_ui_tops = [pl["dir"] / "ui" for pl in plugins]
 
@@ -2823,7 +2825,7 @@ def main() -> int:
     ratchet_exists = ratchet_path.is_file()
 
     if not ratchet_exists:
-        is_full_ui_repo = (root / "tools" / "verify" / "arch_ratchet.toml").is_file() and (root / "ui" / "Cargo.toml").is_file()
+        is_full_ui_repo = (root / "tools" / "verify" / "arch_ratchet.toml").is_file() and (root / "clients" / "web" / "Cargo.toml").is_file()
         if from_doctor and not base_arg and ratchet_rel not in env_changed and not is_full_ui_repo:
             vcs_bases, vcs_err = _inspect_vcs_for_ratchet(ratchet_rel)
             if not vcs_err and not any(b.status in ("modified", "deleted") for b in vcs_bases):

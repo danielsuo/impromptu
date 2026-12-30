@@ -49,25 +49,25 @@ const CHROME = [
 
 function resolveAsset(urlPath: string): string | null {
   const clean = urlPath.split('?')[0] ?? '/';
-  if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'ui/dist/theme.css');
-  if (clean === '/theme/boot.css') return resolve(REPO_ROOT, 'ui/dist/boot.css');
+  if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'clients/web/dist/theme.css');
+  if (clean === '/theme/boot.css') return resolve(REPO_ROOT, 'clients/web/dist/boot.css');
   if (clean.startsWith('/core/host/')) {
-    return resolve(REPO_ROOT, 'ui/core/host/dist', `${clean.slice('/core/host/'.length).replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, 'clients/web/core/host/dist', `${clean.slice('/core/host/'.length).replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/core/transports/')) {
-    return resolve(REPO_ROOT, 'ui/core/transports/dist', clean.slice('/core/transports/'.length));
+    return resolve(REPO_ROOT, 'clients/web/core/transports/dist', clean.slice('/core/transports/'.length));
   }
   if (clean.startsWith('/core/webmcp/')) {
-    return resolve(REPO_ROOT, 'ui/core/webmcp/dist', clean.slice('/core/webmcp/'.length));
+    return resolve(REPO_ROOT, 'clients/web/core/webmcp/dist', clean.slice('/core/webmcp/'.length));
   }
-  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', clean.slice('/core/'.length));
+  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'clients/web/core/dist', clean.slice('/core/'.length));
   if (clean.startsWith('/components/')) {
     const rest = clean.slice('/components/'.length);
-    return resolve(REPO_ROOT, rest.endsWith('.css') ? 'ui/components' : 'ui/components/dist', rest);
+    return resolve(REPO_ROOT, rest.endsWith('.css') ? 'clients/web/components' : 'clients/web/components/dist', rest);
   }
   if (clean.startsWith('/theme/')) {
     const rest = clean.slice('/theme/'.length);
-    return resolve(REPO_ROOT, rest.endsWith('.css') ? 'ui/theme' : 'ui/theme/dist', rest);
+    return resolve(REPO_ROOT, rest.endsWith('.css') ? 'clients/web/theme' : 'clients/web/theme/dist', rest);
   }
   if (clean.startsWith('/workbench/')) {
     const rest = clean.slice('/workbench/'.length);
@@ -151,7 +151,7 @@ function createSim(scenario: SimState['scenario'] = 'needs_you'): SimState {
       scenario === 'clear'
         ? [{ binding_id: 'bind-snoozed', title: 'Audit vendor LOC trend', status: 'deferred', rev: 'rv-2', suite_id: 'arch-vendor' }]
         : [
-            { binding_id: 'bind-g10', title: 'ui/src/api_*.rs exceeded G10 ceiling (+42 LOC)', status: 'pending', rev: 'rv-1', suite_id: 'arch-oss' },
+            { binding_id: 'bind-g10', title: 'clients/web/src/api_*.rs exceeded G10 ceiling (+42 LOC)', status: 'pending', rev: 'rv-1', suite_id: 'arch-oss' },
             { binding_id: 'bind-snoozed', title: 'Audit vendor LOC trend', status: 'deferred', rev: 'rv-2', suite_id: 'arch-vendor' },
           ],
     unboundResolved: {},
@@ -596,8 +596,8 @@ function buildHealth(sim: SimState) {
                 fingerprint: 'fp-unbound-1',
                 gate_id: 'G11',
                 severity: 'error',
-                summary: 'Unbound helper complexity exceedance in ui/src/flywheel_routes.rs',
-                path: 'ui/src/flywheel_routes.rs',
+                summary: 'Unbound helper complexity exceedance in clients/web/src/flywheel_routes.rs',
+                path: 'clients/web/src/flywheel_routes.rs',
                 line: 88,
                 ...(unbRes ? { resolution: { status: unbRes.status, reason: unbRes.reason } } : {}),
               },
@@ -2335,7 +2335,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
       sim = createSim('needs_you');
       sim.parked = [];
       sim.bindings = [
-        { binding_id: 'bind-g10', title: 'ui/src/api_*.rs exceeded G10 ceiling (+42 LOC)', status: 'pending', rev: 'rv-1', suite_id: 'arch-oss' },
+        { binding_id: 'bind-g10', title: 'clients/web/src/api_*.rs exceeded G10 ceiling (+42 LOC)', status: 'pending', rev: 'rv-1', suite_id: 'arch-oss' },
         { binding_id: 'bind-gh-1', title: 'Document offline outbox retry semantics', status: 'pending', rev: 'rv-gh', suite_id: '' },
         { binding_id: 'bind-snoozed', title: 'Audit vendor LOC trend', status: 'deferred', rev: 'rv-2', suite_id: 'arch-vendor' },
       ];
@@ -6728,7 +6728,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
         priority: 1,
         triage_status: 'pending',
         revision_fingerprint: 'sha256:fmrev1',
-        file_scopes: ['ui/src/static_host.rs', 'specs/feature-map.toml'],
+        file_scopes: ['clients/web/src/static_host.rs', 'specs/feature-map.toml'],
         metadata: {
           source_kind: 'feature_map',
           feature_id: 'ui.route.pair',
@@ -6736,7 +6736,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
           gap_kind: 'missing_test_layer',
           feature_status: 'implemented',
           manifest_ref: 'specs/feature-map.toml#ui.route.pair',
-          paths: ['ui/src/static_host.rs'],
+          paths: ['clients/web/src/static_host.rs'],
           missing_layers: ['l2_ui'],
           route: '/pair',
         },
@@ -6794,7 +6794,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
       assert.equal(drawer.dupChip, false);
       assert.ok(drawer.prov.includes('ui.route.pair') && drawer.prov.includes('web') && drawer.prov.includes('missing_test_layer') && drawer.prov.includes('l2_ui'), drawer.prov);
       assert.ok(drawer.prov.includes('specs/feature-map.toml#ui.route.pair'), drawer.prov);
-      assert.deepEqual(drawer.paths, ['ui/src/static_host.rs']);
+      assert.deepEqual(drawer.paths, ['clients/web/src/static_host.rs']);
       assert.equal(drawer.routeHref, '/pair');
       assert.equal(drawer.hasFilterBtn, true);
 

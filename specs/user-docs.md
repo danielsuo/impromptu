@@ -83,8 +83,8 @@ the content cleanly:
 |---|---|---|---|
 | 1 | `README.md` | Front door: mental model, quickstart, core use cases, workspace map, and pointers (kept crisp, not a manual) | Repo root |
 | 2 | CLI `--help`, `imp inspect`, `imp pkg` | Task-time flag/subcommand usage, live config provenance, schema dumps, and side-effect-free dry runs | `clap` defs in `imp/src/cli/` and runtime schemas |
-| 3 | In-app / Workbench help (`ui/`, `packages/workbench/ui/`) | Empty states, omnibox/command hints, `Settings -> Plugins & Skills` descriptions, inline config help, and onboarding cues | `plugin.toml`, `schemars::JsonSchema`, UI copy |
-| 4 | Per-directory `README.md`s | Concise crate/module guides (`core/`, `packages/`, `imp/`, `ui/`, `tools/eval/`, `tools/verify/`, `skills/`) for authors and contributors | Co-located with each directory |
+| 3 | In-app / Workbench help (`clients/web/`, `packages/workbench/ui/`) | Empty states, omnibox/command hints, `Settings -> Plugins & Skills` descriptions, inline config help, and onboarding cues | `plugin.toml`, `schemars::JsonSchema`, UI copy |
+| 4 | Per-directory `README.md`s | Concise crate/module guides (`core/`, `packages/`, `imp/`, `clients/web/`, `tools/eval/`, `tools/verify/`, `skills/`) for authors and contributors | Co-located with each directory |
 | 5 | Dedicated user-docs surface / site *(deferred)* | Multi-page onboarding, tutorials, how-to guides, troubleshooting, and searchable generated reference | Added only after hitting the graduation trigger below |
 
 <!-- mdformat on -->
@@ -104,8 +104,8 @@ depth immediately:
     and rolling back, authoring a `plugin.toml` plugin, running `tools/eval/`).
 -   **Reference (generated first):** CLI commands/flags, `config.toml` and
     `plugin.toml` schemas, `[[stack]]` merge rules, RPC/HTTP endpoints, and
-    `@imp/{theme,core,components}` APIs (reusing `ui/dist/custom-elements.json`
-    from `ui/scripts/gen_cem.ts`).
+    `@imp/{theme,core,components}` APIs (reusing `clients/web/dist/custom-elements.json`
+    from `clients/web/scripts/gen_cem.ts`).
 -   **Concepts:** Short mental-model notes (`imp = core + plugins`, agents vs.
     plugins vs. skills, `Store` vs. `Tape`, `[[stack]]` layering, capability vs.
     policy) linking to `ARCHITECTURE.md` and `landed` specs for internals.
@@ -256,7 +256,7 @@ max_total_tokens = 2000000
     static-site generator (e.g., `mdBook` for a Rust-first toolchain), or also
     serving bundled help directly from `imp ui` for offline self-hosters?
 3.  **Single-sourcing with agent docs:** Which generated artifacts (CLI flags,
-    `JsonSchema` config tables, `ui/dist/custom-elements.json`, `llms.txt`) can
+    `JsonSchema` config tables, `clients/web/dist/custom-elements.json`, `llms.txt`) can
     feed both human reference pages and [`agent-docs.md`](agent-docs.md) from
     one generator without cluttering either reader?
 4.  **Versioning:** Should user docs track `main` only at first, or publish

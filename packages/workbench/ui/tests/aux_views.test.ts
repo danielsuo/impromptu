@@ -15,15 +15,15 @@ const REPO_ROOT = resolve(TEST_DIR, '../../../..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const stem = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -133,20 +133,20 @@ describe('[[ui.pages.aux_views]] contract, lazy host & 7-view snapshots (task-37
     assert.equal(existsSync(resolve(WB_UI, 'dist/aux_views.js')), true, 'dist/aux_views.js built');
     assert.equal(collectStaticDistClosure('boot.js').has('aux_views.js'), false, 'excluded from boot.js');
     assert.equal(collectStaticDistClosure('index.js').has('aux_views.js'), false, 'excluded from index.js');
-    const packRs = readFileSync(resolve(REPO_ROOT, 'ui/embedded_assets/src/plugins/workbench.rs'), 'utf8');
+    const packRs = readFileSync(resolve(REPO_ROOT, 'clients/web/embedded_assets/src/plugins/workbench.rs'), 'utf8');
     assert.ok(
       packRs.includes('"ui/dist/aux_views.js"') &&
-        packRs.includes('include_bytes!("../../../../packages/workbench/ui/dist/aux_views.js")'),
+        packRs.includes('include_bytes!("../../../../../packages/workbench/ui/dist/aux_views.js")'),
     );
     const shellDist = readFileSync(resolve(WB_UI, 'dist/shell.js'), 'utf8');
     assert.match(shellDist, /import\(['"]\.\/aux_views\.js['"]\)/);
     const swarmDist = resolve(REPO_ROOT, 'packages/swarm/ui/dist');
     assert.equal(existsSync(resolve(swarmDist, 'swarm_aux.js')), true, 'swarm dist/swarm_aux.js built');
     assert.equal(collectStaticDistClosure('index.js', swarmDist).has('swarm_aux.js'), false, 'swarm_aux.js excluded from swarm index.js');
-    const swarmPackRs = readFileSync(resolve(REPO_ROOT, 'ui/embedded_assets/src/plugins/swarm.rs'), 'utf8');
+    const swarmPackRs = readFileSync(resolve(REPO_ROOT, 'clients/web/embedded_assets/src/plugins/swarm.rs'), 'utf8');
     assert.ok(
       swarmPackRs.includes('"ui/dist/swarm_aux.js"') &&
-        swarmPackRs.includes('include_bytes!("../../../../packages/swarm/ui/dist/swarm_aux.js")'),
+        swarmPackRs.includes('include_bytes!("../../../../../packages/swarm/ui/dist/swarm_aux.js")'),
     );
   });
 

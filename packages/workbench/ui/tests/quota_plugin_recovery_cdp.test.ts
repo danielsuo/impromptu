@@ -15,7 +15,7 @@ import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -653,8 +653,8 @@ describe('task-505 mock server: transient plugin import failure + Retry recovery
         if (!sub.endsWith('.js')) sub += '.js';
         const slash = sub.lastIndexOf('/');
         const fp = slash >= 0
-          ? resolve(REPO_ROOT, 'ui', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
-          : resolve(REPO_ROOT, 'ui', coreM[1]!, 'dist', sub);
+          ? resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
+          : resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, 'dist', sub);
         if (existsSync(fp)) {
           res.writeHead(200, { 'content-type': MIME['.js']!, 'cache-control': 'no-store' });
           res.end(readFileSync(fp));
@@ -662,7 +662,7 @@ describe('task-505 mock server: transient plugin import failure + Retry recovery
         }
       }
       const rel = normalize(p.replace(/^\/+/, ''));
-      const abs = resolve(REPO_ROOT, rel);
+      const abs = resolve(REPO_ROOT, rel.startsWith('ui/') ? `clients/web/${rel.slice(3)}` : rel);
       if ((rel.startsWith('ui/dist/') || rel.startsWith('packages/workbench/ui/dist/')) && existsSync(abs)) {
         res.writeHead(200, { 'content-type': MIME[extname(abs)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
         res.end(readFileSync(abs));

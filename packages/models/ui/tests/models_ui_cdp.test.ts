@@ -246,7 +246,7 @@ function resolveServedFile(urlPath: string): string | null {
     .replace(/^ui\/core\/(host|webmcp)\/([^/]+\.js)$/, 'ui/core/$1/dist/$2')
     .replace(/^packages\/models\/ui\/([^/]+\.js)$/, 'packages/models/ui/dist/$1');
   for (const rel of [distCandidate, clean]) {
-    const abs = join(ROOT, rel);
+    const abs = join(ROOT, rel.startsWith('ui/') ? `clients/web/${rel.slice(3)}` : rel);
     if (abs.startsWith(ROOT) && existsSync(abs)) return abs;
   }
   return null;
@@ -708,7 +708,7 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
     assert.deepEqual(res.nonBlocking, { contentVisible: true, inlineErrVisible: true });
   });
 
-  it('registerModelsWidgets via ui/core/widgets: reactive Store, Slots + Models tabs, deep-link param.q, drawer, ?view=agents cross-link, Esc focus restore, omnibox, Undo & tainted clamp', async () => {
+  it('registerModelsWidgets via clients/web/core/widgets: reactive Store, Slots + Models tabs, deep-link param.q, drawer, ?view=agents cross-link, Esc focus restore, omnibox, Undo & tainted clamp', async () => {
     const res = await cdp.eval<{
       pillSeverity: string;
       legacyAllScope: string;

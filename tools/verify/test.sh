@@ -255,7 +255,7 @@ for rel in files:
         has_code = True
         root_manifest = True
         continue
-    if rel.endswith(code_exts) or rel.startswith("ui/") or "/ui/" in rel:
+    if rel.endswith(code_exts) or rel.startswith("clients/web/") or "/ui/" in rel:
         has_code = True
     p = (root / rel)
     cur = p if p.is_dir() else p.parent
@@ -363,23 +363,23 @@ import sys
 files = [l.strip().lstrip("./") for l in sys.argv[1].splitlines() if l.strip()]
 ui_files = [
     f for f in files
-    if f.startswith("ui/") or (f.startswith("packages/") and "/ui/" in f)
+    if f.startswith("clients/web/") or (f.startswith("packages/") and "/ui/" in f)
 ]
 if not ui_files:
     print("none")
     sys.exit(0)
 
 major_prefixes = (
-    "ui/core/",
-    "ui/components/",
-    "ui/theme/",
-    "ui/static/",
+    "clients/web/core/",
+    "clients/web/components/",
+    "clients/web/theme/",
+    "clients/web/static/",
 )
 major_exact = {
-    "ui/src/server.rs",
-    "ui/src/surface_verify.rs",
-    "ui/src/asset_pack.rs",
-    "ui/Cargo.toml",
+    "clients/web/src/server.rs",
+    "clients/web/src/surface_verify.rs",
+    "clients/web/src/asset_pack.rs",
+    "clients/web/Cargo.toml",
 }
 if len(ui_files) >= 4 or any(f.startswith(major_prefixes) or f in major_exact for f in ui_files):
     print("full")
@@ -394,7 +394,7 @@ for f in ui_files:
     if f.startswith("packages/") and "/ui/" in f:
         add("ui_cdp_core_test")
         add("view_spec_and_frame_test")
-    elif f.startswith("ui/tests/") and f.endswith("_test.rs"):
+    elif f.startswith("clients/web/tests/") and f.endswith("_test.rs"):
         stem = f.rsplit("/", 1)[-1][:-3]
         if stem in {
             "view_spec_and_frame_test",
@@ -448,27 +448,27 @@ def add(*ts):
 def starts(f, prefixes):
     return any(f.startswith(p) for p in prefixes)
 for f in files:
-    if f == "ui/tests/invariants_cdp.test.ts":
+    if f == "clients/web/tests/invariants_cdp.test.ts":
         add("INV-SCROLL-01", "INV-FOCUS-02", "INV-COMPOSER-03", "INV-FEED-04", "INV-LAYOUT-05")
-    elif starts(f, ("ui/theme/",)) or f in ("ui/dist/boot.css", "ui/dist/theme.css"):
+    elif starts(f, ("clients/web/theme/",)) or f in ("clients/web/dist/boot.css", "clients/web/dist/theme.css"):
         add("INV-SCROLL-01", "INV-LAYOUT-05")
-    elif starts(f, ("ui/core/gesture", "ui/core/dist/gesture")):
+    elif starts(f, ("clients/web/core/gesture", "clients/web/core/dist/gesture")):
         add("INV-SCROLL-01")
     elif starts(f, (
-        "ui/core/focus", "ui/core/dist/focus",
-        *(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("nav_stack", "dialog", "drawer", "popover", "menu", "sheet", "select")),
+        "clients/web/core/focus", "clients/web/core/dist/focus",
+        *(f"clients/web/components/{d}{n}" for d in ("", "dist/") for n in ("nav_stack", "dialog", "drawer", "popover", "menu", "sheet", "select")),
     )):
         add("INV-FOCUS-02")
-    elif starts(f, tuple(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("scroll", "feed"))):
+    elif starts(f, tuple(f"clients/web/components/{d}{n}" for d in ("", "dist/") for n in ("scroll", "feed"))):
         add("INV-SCROLL-01", "INV-FEED-04")
-    elif starts(f, tuple(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("shell", "pane"))):
+    elif starts(f, tuple(f"clients/web/components/{d}{n}" for d in ("", "dist/") for n in ("shell", "pane"))):
         add("INV-SCROLL-01", "INV-LAYOUT-05")
     elif starts(f, (
-        *(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("omnibox", "composer")),
+        *(f"clients/web/components/{d}{n}" for d in ("", "dist/") for n in ("omnibox", "composer")),
         "packages/workbench/ui/omnibox", "packages/workbench/ui/dist/omnibox",
     )):
         add("INV-COMPOSER-03", "INV-FOCUS-02")
-    elif starts(f, tuple(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("message", "chip", "markdown"))):
+    elif starts(f, tuple(f"clients/web/components/{d}{n}" for d in ("", "dist/") for n in ("message", "chip", "markdown"))):
         add("INV-FEED-04", "INV-LAYOUT-05")
     elif starts(f, tuple(f"packages/workbench/ui/{d}{n}" for d in ("", "dist/") for n in ("shell", "topbar", "bottombar", "boot", "index"))):
         add("INV-SCROLL-01", "INV-FOCUS-02", "INV-LAYOUT-05")
@@ -486,39 +486,39 @@ run_ui_invariant_gate() {
   local changed_list="${1:-}"
   local node_bin=""
   if ! node_bin="$(resolve_node_bin)"; then
-    echo "  ✗ node not found (set NODE_BIN to run ui/tests/invariants.test.ts)" >&2
+    echo "  ✗ node not found (set NODE_BIN to run clients/web/tests/invariants.test.ts)" >&2
     return 1
   fi
-  if [[ -f "${ROOT}/ui/tests/invariants.test.ts" ]]; then
-    echo "  ▶ Running UI static invariants (ui/tests/invariants.test.ts)"
-    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/tests/invariants.test.ts)
+  if [[ -f "${ROOT}/clients/web/tests/invariants.test.ts" ]]; then
+    echo "  ▶ Running UI static invariants (clients/web/tests/invariants.test.ts)"
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings clients/web/tests/invariants.test.ts)
   fi
-  if [[ -f "${ROOT}/ui/tests/s2a_state_perf.test.ts" ]]; then
-    echo "  ▶ Running 10k-node state/IDB/boot-snapshot perf gate (ui/tests/s2a_state_perf.test.ts)"
-    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/tests/s2a_state_perf.test.ts)
+  if [[ -f "${ROOT}/clients/web/tests/s2a_state_perf.test.ts" ]]; then
+    echo "  ▶ Running 10k-node state/IDB/boot-snapshot perf gate (clients/web/tests/s2a_state_perf.test.ts)"
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings clients/web/tests/s2a_state_perf.test.ts)
   fi
-  if [[ -f "${ROOT}/ui/shell/store_http_client.test.ts" ]]; then
-    echo "  ▶ Running StoreHttpClient & /config.json tests (ui/shell/store_http_client.test.ts)"
-    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/shell/store_http_client.test.ts)
+  if [[ -f "${ROOT}/clients/web/shell/store_http_client.test.ts" ]]; then
+    echo "  ▶ Running StoreHttpClient & /config.json tests (clients/web/shell/store_http_client.test.ts)"
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings clients/web/shell/store_http_client.test.ts)
   fi
-  if [[ -f "${ROOT}/ui/tests/direct_store_transport.test.ts" ]]; then
-    echo "  ▶ Running DirectStoreTransport & sw.ts /stores/ tests (ui/tests/direct_store_transport.test.ts)"
-    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/tests/direct_store_transport.test.ts)
+  if [[ -f "${ROOT}/clients/web/tests/direct_store_transport.test.ts" ]]; then
+    echo "  ▶ Running DirectStoreTransport & sw.ts /stores/ tests (clients/web/tests/direct_store_transport.test.ts)"
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings clients/web/tests/direct_store_transport.test.ts)
   fi
-  if [[ -f "${ROOT}/ui/tests/direct_store_boot.test.ts" ]]; then
-    echo "  ▶ Running Direct-Store Web PWA boot & 6-primitive view tests (ui/tests/direct_store_boot.test.ts)"
-    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/tests/direct_store_boot.test.ts)
+  if [[ -f "${ROOT}/clients/web/tests/direct_store_boot.test.ts" ]]; then
+    echo "  ▶ Running Direct-Store Web PWA boot & 6-primitive view tests (clients/web/tests/direct_store_boot.test.ts)"
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings clients/web/tests/direct_store_boot.test.ts)
   fi
   if [[ -x "${SCRIPT_DIR}/doctor.sh" ]]; then
     echo "  ▶ Running UI doctor gate (tools/verify/doctor.sh --ui-only --skip-build-fe --strict)"
     IMP_UI_ASSETS_ROOT="${ROOT}" NODE_BIN="${node_bin}" "${SCRIPT_DIR}/doctor.sh" --root "${ROOT}" --ui-only --skip-build-fe --strict
   fi
-  if [[ -n "${changed_list}" && -f "${ROOT}/ui/tests/invariants_cdp.test.ts" ]]; then
+  if [[ -n "${changed_list}" && -f "${ROOT}/clients/web/tests/invariants_cdp.test.ts" ]]; then
     local pat=""
     pat="$(select_ui_cdp_invariant_pattern "${changed_list}")"
     if [[ -n "${pat}" ]]; then
       echo "  ▶ Running targeted UI CDP invariants (${pat})"
-      (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings --test-name-pattern="${pat}" ui/tests/invariants_cdp.test.ts)
+      (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings --test-name-pattern="${pat}" clients/web/tests/invariants_cdp.test.ts)
     fi
   fi
 }
@@ -581,7 +581,7 @@ run_full_ui_cdp_suite() {
     local all_ts=()
     while IFS= read -r tf; do
       all_ts+=("${tf#${ROOT}/}")
-    done < <(find "${ROOT}/ui/tests" "${ROOT}/packages" -path "*/tests/*.test.ts" | sort)
+    done < <(find "${ROOT}/clients/web/tests" "${ROOT}/packages" -path "*/tests/*.test.ts" | sort)
     run_node_ui_suites "${all_ts[@]}"
   fi
   echo "  ✓ Full-UI headless Chrome CDP suite passed (${#active_targets[@]} target(s) verified, 0 skipped)"
@@ -632,15 +632,15 @@ run_feature_ui_cdp_suite() {
           done < <(find "${ROOT}/${plug_dir}" -maxdepth 2 -name "*.test.ts" | sort)
         fi
         if [[ "${cf}" != */tests/* && ( "${cf}" == *.ts || "${cf}" == *.js ) ]]; then
-          feat_ts+=("ui/tests/multitab_budget_cdp.test.ts")
+          feat_ts+=("clients/web/tests/multitab_budget_cdp.test.ts")
           feat_ts+=("packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts")
         fi
-      elif [[ "${cf}" == ui/core/* || "${cf}" == ui/src/* ]]; then
+      elif [[ "${cf}" == clients/web/core/* || "${cf}" == clients/web/src/* ]]; then
         if [[ "${cf}" != *.md && "${cf}" != *.css ]]; then
-          feat_ts+=("ui/tests/multitab_budget_cdp.test.ts")
+          feat_ts+=("clients/web/tests/multitab_budget_cdp.test.ts")
           feat_ts+=("packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts")
         fi
-      elif [[ "${cf}" == ui/tests/*.test.ts ]]; then
+      elif [[ "${cf}" == clients/web/tests/*.test.ts ]]; then
         feat_ts+=("${cf}")
       fi
     done <<< "${CHANGED_LIST:-}"
@@ -775,7 +775,7 @@ if [[ -n "${TARGET}" ]]; then
   elif [[ -e "${ROOT}/${TARGET}" || -e "${TARGET}" ]]; then
     TARGET_REL="${TARGET#${ROOT}/}"
     TARGET_REL="${TARGET_REL#./}"
-    if [[ "${TARGET_REL}" == ui/* || "${TARGET_REL}" =~ ^packages/[^/]+/ui/ ]]; then
+    if [[ "${TARGET_REL}" == clients/web/* || "${TARGET_REL}" =~ ^packages/[^/]+/ui/ ]]; then
       run_ui_invariant_gate "${TARGET_REL}"
     fi
     IFS='|' read -r OWNING_PKG TEST_TARGET CRATE_REL <<< "$(resolve_owning_crate_for_path "${TARGET}")"

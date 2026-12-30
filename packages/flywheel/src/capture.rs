@@ -1,5 +1,5 @@
 //! Portable headless Chrome/Chromium CDP capture report contract, URL/path/viewport parsers,
-//! `/readyz` probe, assertion evaluators, and OSS `ui/scripts/cdp_capture.ts` runner.
+//! `/readyz` probe, assertion evaluators, and OSS `clients/web/scripts/cdp_capture.ts` runner.
 
 use crate::diff_stat::{format_output_tail, run_bounded_output};
 use crate::lkg::write_atomic_bytes;
@@ -25,7 +25,7 @@ pub const MAX_HORIZONTAL_OVERFLOW_PX: u32 = 1;
 pub const NETWORK_IDLE_QUIET_WINDOW: Duration = Duration::from_millis(120);
 pub const NETWORK_IDLE_CAP: Duration = Duration::from_millis(1500);
 pub const MAX_CONTACT_SHEET_TILES: usize = 9;
-/// Matches `AUTH_COOKIE_NAME` in `ui/src/auth.rs` so headless browsers send the token only to
+/// Matches `AUTH_COOKIE_NAME` in `clients/web/src/auth.rs` so headless browsers send the token only to
 /// `base_url`'s origin across `/`, `/api/*`, and `EventSource` `/api/events`.
 pub const UI_AUTH_COOKIE_NAME: &str = "imp_ui_auth";
 
@@ -678,7 +678,7 @@ pub struct OssCaptureConfig {
 }
 
 /// Runs a portable OSS headless CDP capture against `--url` or an isolated ephemeral `imp ui`
-/// server using `ui/scripts/cdp_capture.ts`, always writing `<out_dir>/capture_report.json`.
+/// server using `clients/web/scripts/cdp_capture.ts`, always writing `<out_dir>/capture_report.json`.
 pub async fn run_script_capture(cfg: OssCaptureConfig) -> Result<CaptureReport, String> {
     if cfg.timeout.is_zero() {
         return Err("--timeout-secs must be >= 1".to_string());

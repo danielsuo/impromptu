@@ -1690,7 +1690,7 @@ kind = "capability"
     std::fs::write(agent_dir.join("plugin.toml"), shell_manifest).unwrap();
 
     // Reproduces the live `:7700` `live_swarm.toml` collision: top-level `[swarm]` (written by
-    // `ui/src/config.rs` / read by `resolve_role_and_swarm_models`) and top-level tables sharing a
+    // `clients/web/src/config.rs` / read by `resolve_role_and_swarm_models`) and top-level tables sharing a
     // store plugin/group name must not leak into `scope = "store"` plugin `config`,
     // `group_configs`, or disabled sets — while `[stores.<alias>.plugins.*]`
     // and Agent-scope top-level `[<name>]` tables continue to resolve normally.

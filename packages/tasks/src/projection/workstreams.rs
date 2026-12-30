@@ -118,6 +118,16 @@ pub fn extract_task_areas(tags: &[String], file_scopes: &[String]) -> Vec<String
                     out.insert(slug.to_string());
                 }
             }
+        } else if first == "clients" {
+            match parts.next() {
+                Some("web") => {
+                    out.insert("ui".to_string());
+                }
+                Some("mobile") => {
+                    out.insert("mobile".to_string());
+                }
+                _ => {}
+            }
         } else if first == "tools" {
             match parts.next() {
                 Some("verify") => {

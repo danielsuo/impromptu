@@ -16,7 +16,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI = resolve(HERE, '..');
 const SWARM_ROOT = resolve(SWARM_UI, '..');
 const REPO_ROOT = resolve(SWARM_ROOT, '../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -59,7 +59,7 @@ if (typeof g['customElements'] === 'undefined') {
   };
 }
 
-const { signal } = await import('../../../../ui/core/reactive.ts');
+const { signal } = await import('../../../../clients/web/core/reactive.ts');
 const { recordSwarmEtag, resolveSwarmPartition, wipeSwarmCaches } = await import('../channel_mute.ts');
 
 function staticClosure(entry: string, dir: string): Set<string> {
@@ -371,14 +371,14 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     const libRs = readFileSync(resolve(SWARM_ROOT, 'src/lib.rs'), 'utf8');
     assert.doesNotMatch(libRs, /EMBEDDED_UI_ASSETS|include_(?:bytes|str)!\("\.\.\/ui\//);
     const packRs = readFileSync(
-      resolve(REPO_ROOT, 'ui/embedded_assets/src/plugins/swarm.rs'),
+      resolve(REPO_ROOT, 'clients/web/embedded_assets/src/plugins/swarm.rs'),
       'utf8',
     );
     for (const f of ['brief.js', 'brief_detail.js']) {
       assert.ok(
         packRs.includes(`"ui/dist/${f}"`) &&
-          packRs.includes(`include_bytes!("../../../../packages/swarm/ui/dist/${f}")`),
-        `ui/embedded_assets/src/plugins/swarm.rs must embed ui/dist/${f}`,
+          packRs.includes(`include_bytes!("../../../../../packages/swarm/ui/dist/${f}")`),
+        `clients/web/embedded_assets/src/plugins/swarm.rs must embed ui/dist/${f}`,
       );
     }
 
@@ -1716,7 +1716,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     assert.equal(apprSw.end?.long?.id, 'deny');
     assert.equal(apprSw.end?.long?.tone, 'danger');
 
-    // Production tool_access_request order (ui/src/brief_rpc/sources.rs): [allow_once, allow_session, deny, snooze, dismiss].
+    // Production tool_access_request order (clients/web/src/brief_rpc/sources.rs): [allow_once, allow_session, deny, snooze, dismiss].
     const toolAppr = {
       ...baseItems[0],
       id: 'approval:inbox:inb-tool',
@@ -1735,7 +1735,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     assert.equal(toolApprSw.end?.long?.door, 'two_way');
     assert.equal(toolApprSw.end?.long?.tone, 'danger');
 
-    // Production view_class approval order (ui/src/brief_rpc/collectors.rs): [approve, reject, snooze, dismiss].
+    // Production view_class approval order (clients/web/src/brief_rpc/collectors.rs): [approve, reject, snooze, dismiss].
     const viewAppr = {
       ...baseItems[0],
       id: 'approval:view_class:vc-1',
@@ -2207,7 +2207,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     assert.deepEqual(shortParsed.map((m: { id: string }) => m.id), ['m-2', 'm-1', 'msg-owner-root']);
 
     const { readFileSync } = await import('node:fs');
-    const dcCss = readFileSync(resolve(import.meta.dirname, '../../../../ui/components/decision_card.css'), 'utf8');
+    const dcCss = readFileSync(resolve(import.meta.dirname, '../../../../clients/web/components/decision_card.css'), 'utf8');
     assert.doesNotMatch(dcCss, /-webkit-line-clamp:\s*1\b/, 'desktop 1-line clamp must be removed');
     assert.match(dcCss, /@container \(max-inline-size:\s*36rem\)[\s\S]*?-webkit-line-clamp:\s*2\b/);
     assert.match(dcCss, /@media \(max-width:\s*768px\)[\s\S]*?-webkit-line-clamp:\s*2\b/);
@@ -2216,7 +2216,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
   it('14. S3: deletes Hide from Brief only / Accept default / overlay delta, keeps ask_question non-resolving, and tracks canonical decision + answered Ping lead cooldown', async () => {
     const brief = await import('../brief.ts');
     const detail = await import('../brief_detail.ts');
-    const dc = await import('../../../../ui/components/decision_card.ts');
+    const dc = await import('../../../../clients/web/components/decision_card.ts');
 
     for (const file of ['brief.ts', 'brief_detail.ts']) {
       const src = readFileSync(resolve(SWARM_UI, file), 'utf8');
@@ -2367,7 +2367,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
   it('16. renders direct-store Brief payloads (blocked/waiting tasks, triage, decision:v1 inbox, empty state) and guards missing links/detail/route', async () => {
     const brief = await import('../brief.ts');
     const detail = await import('../brief_detail.ts');
-    const dc = await import('../../../../ui/components/decision_card.ts');
+    const dc = await import('../../../../clients/web/components/decision_card.ts');
 
     // Defensive guards on malformed/legacy cached items with missing links/detail or non-string route.
     assert.equal(brief.parseBriefRoute(undefined as unknown as string), null);
@@ -2687,7 +2687,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
   it('17. task-7493: flywheel defaults disabled, Sources control persists via state.local(persisted), and #active filters Active rows', async () => {
     const brief = await import('../brief.ts');
     const briefSrc = await import('../brief_sources.ts');
-    const { signal } = await import('../../../../ui/core/reactive.ts');
+    const { signal } = await import('../../../../clients/web/core/reactive.ts');
 
     // packages/flywheel/plugin.toml sets default_enabled = false at top level AND on [[groups]] name = "flywheel".
     const fwToml = readFileSync(resolve(REPO_ROOT, 'packages/flywheel/plugin.toml'), 'utf8');

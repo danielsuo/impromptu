@@ -53,8 +53,8 @@ Pair with [`concentric-trust-rings.md`](./concentric-trust-rings.md),
     transport terminated by `tailscale serve` (Funnel off and rejected at the
     HTTP boundary via `Tailscale-Funnel-Request` unless explicitly opted in for
     scoped public connectors). Layer 2 is Impromptu's `Store`-isolated
-    `<auth_dir>/devices.db` per-device authentication (`ui/src/device_auth.rs`)
-    with `[ui].trusted_proxies` pinning (`ui/src/auth.rs`). Over TCP loopback,
+    `<auth_dir>/devices.db` per-device authentication (`clients/web/src/device_auth.rs`)
+    with `[ui].trusted_proxies` pinning (`clients/web/src/auth.rs`). Over TCP loopback,
     `Tailscale-User-*` headers are never trusted as sole authentication;
     optional passwordless Tailscale identity mode (M3) requires a dedicated Unix
     domain socket with peer-UID verification matching `tailscaled`.
@@ -240,7 +240,7 @@ Additional Rex server mechanisms verified from the binary and reference pages:
 
 | Rex Design Choice | Decision | Impromptu Rationale |
 |---|---|---|
-| Local-only default listener; Tailscale strictly opt-in; zero telemetry | **Adopt** | Matches `ui/src/lib.rs` (`127.0.0.1:7700`) and opt-in `imp up --tailscale`. |
+| Local-only default listener; Tailscale strictly opt-in; zero telemetry | **Adopt** | Matches `clients/web/src/lib.rs` (`127.0.0.1:7700`) and opt-in `imp up --tailscale`. |
 | Extract Tailscale out of core (`rex-net-tailscale`); server stays up if Tailscale fails | **Adopt** | `0 LOC` in `core/`; `imp ui` runs independently of `tailscaled` and never blocks boot on VPN state. |
 | Hard-reject `Tailscale-Funnel-Request` on Serve listeners | **Adopt** | Prevents accidental public exposure even if an operator runs `tailscale funnel` instead of `tailscale serve`. |
 | Distinguish `unix://` from `tailnet-serve://` (verify `tailscaled` peer UID before trusting identity headers) | **Adopt** | Over TCP `127.0.0.1`, `Tailscale-User-*` is advisory only; M3 identity auth requires a dedicated Unix socket + `tailscaled` UID check. |
@@ -251,7 +251,7 @@ Additional Rex server mechanisms verified from the binary and reference pages:
 | Support stock Camera app scanning, paste without camera prompt, wrong-QR detection, and auto-filled host label | **Adopt** | Unified `/pair#code=...` QR + `impromptu://pair?v=1&...` handoff + 8-char code covers Camera, browser, and in-app scanner. |
 | Non-clobbering HTTPS port selection (e.g. alternate port when `:443` is busy) | **Adopt** | Default `--https-port 443` for clean URLs, detect existing non-Impromptu `:443` mappings, and offer `--https-port 8443` or `--set-path`. |
 | Embed `tsnet` inside server and iOS app binaries | **Adapt** | Use the host's `tailscale` CLI (`tailscale serve`) and official Tailscale mobile app: avoids bundling a Go/WireGuard stack into Rust/Capacitor, keeps one tailnet node per host, and works identically for Safari/Chrome PWAs (which cannot use an app-embedded `tsnet`). Revisit as a standalone OOP helper only if user demand justifies it (§8). |
-| Address-only Tailscale QR with zero app-layer credential | **Adapt** | Impromptu already ships revocable per-device auth (`ui/src/device_auth.rs`). Pairing via one-time fragment/URI code + 8-char short code takes one scan while protecting multi-user tailnets, shared hosts, and per-device scopes (`owner` vs. `read_only`). |
+| Address-only Tailscale QR with zero app-layer credential | **Adapt** | Impromptu already ships revocable per-device auth (`clients/web/src/device_auth.rs`). Pairing via one-time fragment/URI code + 8-char short code takes one scan while protecting multi-user tailnets, shared hosts, and per-device scopes (`owner` vs. `read_only`). |
 | Accountless Tailcat DERP relay pairing (`relays.superlogical.com`) | **Adapt (Non-goal)** | Impromptu is self-hosted OSS with no vendor relay agreement; users without Tailscale use LAN, Caddy, Cloudflare Tunnel, or WireGuard (`mobile-native.md` §4.3). |
 | Enterprise MDM `device-policy.jsonc` / HKLM lockdown | **Adapt (Defer)** | Not needed for personal/team OSS M0–M3; operators control exposure declaratively in `0600` `config.toml` (`[ui]`). |
 
@@ -271,7 +271,7 @@ Additional Rex server mechanisms verified from the binary and reference pages:
     status/pairing UX, unified browser/PWA + native phone onboarding over
     Tailscale, and Tailscale-specific failure and roaming recovery.
 -   **[`mobile-native.md`](./mobile-native.md):** Public iOS/Android Capacitor
-    shell (`mobile/`), Zone A/Zone B isolation, `/.well-known/impromptu` wire
+    shell (`clients/mobile/`), Zone A/Zone B isolation, `/.well-known/impromptu` wire
     schema, `<auth_dir>/devices.db` token lifecycle, `ImpHost` bridge, stateless
     HPKE push relay, and App Store / Google Play compliance.
 -   **[`offline.md`](./offline.md):** Client-side IndexedDB read-through cache,
@@ -289,7 +289,7 @@ Additional Rex server mechanisms verified from the binary and reference pages:
     access (including explicit, path-scoped Tailscale Funnel for connector
     routes only while keeping the interactive Workbench private).
 -   **[`concentric-trust-rings.md`](./concentric-trust-rings.md):** Inward-only
-    four-ring placement (`Ring 0` `core/` untouched; `Ring 1` `ui/` handles
+    four-ring placement (`Ring 0` `core/` untouched; `Ring 1` `clients/web/` handles
     vendor-neutral proxy/auth guards; `imp/` composition root owns thin
     `imp up --tailscale` and `imp pair` CLIs via `UiBackend`; `Ring 2` 3P
     plugins stay sandboxed in `<imp-frame>` (`/api/frame/{cap}`) with zero token
@@ -301,7 +301,7 @@ Additional Rex server mechanisms verified from the binary and reference pages:
 Checked directly against the repository on `2026-12-22`:
 
 -   **Already shipped:**
-    -   `ui/src/lib.rs`, `ui/src/static_host.rs` &
+    -   `clients/web/src/lib.rs`, `clients/web/src/static_host.rs` &
         `packages/store_http/src/server.rs`: Defaults to `bind = "127.0.0.1"`,
         `port = 7700`, `device_auth = true` (on loopback, so `imp pair` and
         Settings Pairing Mode work out of the box), `trusted_proxies = []`;
@@ -310,7 +310,7 @@ Checked directly against the repository on `2026-12-22`:
         `GET /healthz`, `GET /readyz`, and installable PWA assets
         (`/manifest.webmanifest`, `/sw.js`, `/apple-touch-icon.png`,
         `/icon-{192,512,512-maskable}.png`, `/favicon.{svg,ico}`).
-    -   `ui/src/auth.rs` & `ui/src/settings.rs`: `trusted_proxy_middleware`
+    -   `clients/web/src/auth.rs` & `clients/web/src/settings.rs`: `trusted_proxy_middleware`
         validates immediate TCP peer IP against `[ui].trusted_proxies` CIDRs,
         strips `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, and
         `PROXY_USER_HEADERS` from untrusted peers, resolves client IP from
@@ -318,7 +318,7 @@ Checked directly against the repository on `2026-12-22`:
         cookies behind trusted HTTPS proxies, and enforces same-host `Origin` in
         `csrf_origin_middleware` (`is_allowed_origin_host` honors trusted
         `X-Forwarded-Host` and blocks remote `Origin: https://localhost`).
-    -   `ui/src/device_auth.rs`: `Store`-isolated `0600` `<auth_dir>/devices.db`
+    -   `clients/web/src/device_auth.rs`: `Store`-isolated `0600` `<auth_dir>/devices.db`
         storing only domain-separated SHA-256 digests;
         `POST /api/auth/pair/{start,exchange}`,
         `POST /api/auth/{token,session}`, `GET|DELETE /api/auth/devices*`;
@@ -326,11 +326,11 @@ Checked directly against the repository on `2026-12-22`:
         short code (300 s default TTL, 5-attempt burn, 900 s access/session TTL,
         30-day rotating refresh token with 10 s grace, `owner` and `read_only`
         scopes, 2 s SSE revocation enforcement).
-    -   `mobile/` & `mobile/ios/`: Zone A TypeScript shell + native iOS host
+    -   `clients/mobile/` & `clients/mobile/ios/`: Zone A TypeScript shell + native iOS host
         (configurable `IMP_BUNDLE_IDENTIFIER`, e.g. `dev.impromptu.app`, custom
         scheme `impromptu://`, `QRScannerViewController.swift`,
-        `SSOAuthController.swift`). `mobile/src/discovery.ts` (and
-        `mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift`) classifies
+        `SSOAuthController.swift`). `clients/mobile/src/discovery.ts` (and
+        `clients/mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift`) classifies
         `*.ts.net` and `*.beta.tailscale.net` (`tailscale_dns`) plus
         `100.64.0.0/10` and `fd7a:115c:a1e0::/48` (`tailscale_cgnat`) and
         rejects cleartext `http://` on all four forms with an
@@ -365,7 +365,7 @@ Checked directly against the repository on `2026-12-22`:
         `auth_token`, `trusted_proxies`, `public_url`) before invoking
         `tailscale serve`.
     2.  *Runtime Funnel guard & `Tailscale-User-*` stripping (shipped in M1):*
-        `ui/src/auth.rs` and `ui/src/tailscale.rs` reject
+        `clients/web/src/auth.rs` and `clients/web/src/tailscale.rs` reject
         `Tailscale-Funnel-Request` with `403` before route dispatch (unless
         `[ui].allow_funnel = true` and a canonicalized segment-boundary prefix
         in `[ui].funnel_allow_paths` matches; `/` and `/api/auth/*` stay
@@ -376,7 +376,7 @@ Checked directly against the repository on `2026-12-22`:
     3.  *Browser/PWA device pairing & `/pair` handoff (shipped in M1):*
         `PairStartOutput` returns `web_pair_url` (`<base>/pair#code=<qr_code>`
         for `https://` and loopback `http://`) alongside `qr_uri`;
-        `ui/src/tailscale.rs` serves `GET /pair` and `POST /api/auth/pair/web`
+        `clients/web/src/tailscale.rs` serves `GET /pair` and `POST /api/auth/pair/web`
         (issuing a 30-day revocable `imp_ui_device` cookie), and `LOGIN_HTML`
         accepts 8-character pairing codes (`K7M4-P9Q2`) when
         `device_auth = true`.
@@ -384,13 +384,13 @@ Checked directly against the repository on `2026-12-22`:
         in M2):* `POST /api/auth/pair/start`, read-only
         `GET /api/auth/remote-access`, zero-dep ISO/IEC 18004 QR helpers
         (`encode_qr`, `render_qr_terminal`), offline `DeviceAuthStore` helpers,
-        and `imp pair` (`--list`, `--revoke`) ship across `ui/src/{tailscale,
+        and `imp pair` (`--list`, `--revoke`) ship across `clients/web/src/{tailscale,
         device_auth}.rs` and `imp/src/cli/pair.rs`; Workbench *Settings ->
         Remote Access* (`packages/workbench/ui/settings.{ts,css}`) wires the
         read-only status row, unified `/pair#code=` Connect Phone QR dialog,
         and compact Paired Devices list on top.
     5.  *Mobile Tailscale classification & retry (shipped in M2):*
-        `mobile/src/{discovery,pairing,controller,app}.ts` and
+        `clients/mobile/src/{discovery,pairing,controller,app}.ts` and
         `ServerURL.swift` now classify `fd7a:115c:a1e0::/48` and
         `*.beta.tailscale.net` as Tailscale, parse unified `/pair#code=` links
         alongside `impromptu://pair?v=1&...`, and surface the in-memory
@@ -430,7 +430,7 @@ Checked directly against the repository on `2026-12-22`:
         `tailscale serve`, never `tailscale funnel`, and inspects
         `tailscale serve status --json` to fail closed if `AllowFunnel` is
         `true` for the target listener (unless `[ui].allow_funnel = true`).
-    -   *HTTP middleware layer (`ui/src/auth.rs`, `ui/src/tailscale.rs`,
+    -   *HTTP middleware layer (`clients/web/src/auth.rs`, `clients/web/src/tailscale.rs`,
         shipped):* Before `sanitize_forwarded_headers` runs, reject any request
         containing a `Tailscale-Funnel-Request` header (regardless of value or
         peer IP) with `403 Forbidden` when `[ui].allow_funnel` (default `false`)
@@ -460,7 +460,7 @@ Checked directly against the repository on `2026-12-22`:
 4.  **Single-user vs. multi-user tailnets & `Tailscale-User-*` rules:**
     -   Add `tailscale-user-login`, `tailscale-user-name`,
         `tailscale-user-profile-pic`, and `tailscale-headers-info` to
-        `PROXY_USER_HEADERS` (`ui/src/auth.rs`) so untrusted peers always have
+        `PROXY_USER_HEADERS` (`clients/web/src/auth.rs`) so untrusted peers always have
         them stripped, and drop control-character or malformed values on trusted
         peers.
     -   *Default mode (M1, TCP loopback):* `Tailscale-User-Login` is **never**
@@ -646,7 +646,7 @@ phone is already on the tailnet, onboarding is a single scan:
         tap *Add to Home Screen* directly from `/pair` before consuming the
         8-character code.
 
-#### Path B — Native iOS & Android Companion App (`mobile/`)
+#### Path B — Native iOS & Android Companion App (`clients/mobile/`)
 
 1.  **Entry:** Either tap **Open in Impromptu App** from `/pair`, scan the QR
     inside Zone A's *Add Server -> Scan QR* (which accepts both
@@ -722,12 +722,12 @@ phone is already on the tailnet, onboarding is a single scan:
 | Tailscale Serve `:443` already mapped elsewhere | `tailscale serve status --json` shows different upstream on target port/path | Refuse to overwrite existing service; print current target and offer `imp up --tailscale --https-port 8443` (or `[ui].base_path` subpath mount). |
 | Local UI port `:7700` conflict or `imp ui` down | TCP connect + `GET http://127.0.0.1:<port>/.well-known/impromptu` (`service == "impromptu"`) | If foreign service holds `<port>`, abort before configuring Serve (never expose a non-Impromptu local port!) and suggest `--port <free>`. If nothing listens, configure Serve and suggest `imp up --service` / `imp ui`. |
 | Linux SSH logout kills daemon / macOS sleep | `imp up --service` / `imp status` checks `loginctl show-user` `Linger` on Linux | Suggest `loginctl enable-linger "$USER"` on Linux; note macOS sleep pauses connections until wake (sessions and SQLite Store persist). |
-| Tailscale Funnel accidentally enabled | `AllowFunnel` true in `tailscale serve status --json`, or `Tailscale-Funnel-Request` header at runtime | CLI flags error with `tailscale funnel --https=<port> off`; `ui/src/auth.rs` rejects every Funnel request with `403 Forbidden` while `[ui].allow_funnel = false`. |
+| Tailscale Funnel accidentally enabled | `AllowFunnel` true in `tailscale serve status --json`, or `Tailscale-Funnel-Request` header at runtime | CLI flags error with `tailscale funnel --https=<port> off`; `clients/web/src/auth.rs` rejects every Funnel request with `403 Forbidden` while `[ui].allow_funnel = false`. |
 | Host MagicDNS rename / tailnet change | `[ui].public_url` differs from `Self.DNSName` on re-run or `imp status` | Update `[ui].public_url` on `imp up --tailscale`; `imp status` reports drift; phones pair the new origin explicitly (Zone A never silently follows cross-origin redirects). |
 | Self-hosted control server (Headscale) | Non-`*.ts.net` `Self.DNSName` in `tailscale status --json` | Accept any valid DNS name returned by `Self.DNSName` (no hardcoded `.ts.net` requirement); verify HTTPS probe and explain custom CA / ACME requirements if TLS fails. |
 | Corporate/managed device policy, split-VPN, or low MTU | Host/phone MDM blocks Tailscale, second VPN conflicts on routing/DNS, or tunnel MTU `< 1280` stalls large SSE responses | Stay strictly opt-in (never alter OS firewall, routing, or MDM state); advise checking organization VPN/tunnel policy before installing or enabling Tailscale; keep SSE heartbeat + response compression active across constrained/DERP paths, and point non-Tailscale hosts to standard HTTPS reverse-proxy options (`mobile-native.md` §4.3). |
 | Phone off-tailnet, wrong account, ACL deny, or second VPN | `*.ts.net` DNS/connect failure; Zone A `hostKind` is `tailscale_dns` or `tailscale_cgnat` | Keep unconsumed pairing code in memory; show Tailscale install / toggle / same-account / ACL / single-VPN-slot checklist + **Retry**; never wipe existing paired sessions. |
-| Bare `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or `http://*.ts.net` entered | `mobile/src/discovery.ts` `classifyHost` (`*.ts.net`, `*.beta.tailscale.net`, CGNAT, Tailscale ULA) | Reject cleartext HTTP (ATS/NSC clean) and show `imp up --tailscale` + `imp pair` guidance. |
+| Bare `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or `http://*.ts.net` entered | `clients/mobile/src/discovery.ts` `classifyHost` (`*.ts.net`, `*.beta.tailscale.net`, CGNAT, Tailscale ULA) | Reject cleartext HTTP (ATS/NSC clean) and show `imp up --tailscale` + `imp pair` guidance. |
 | Expired, used, 5-attempt-burned, or wrong QR code | `pair/exchange` or `pair/web` typed error; Zone A URI validator detects non-pairing URLs | Surface specific reason (expired vs. used vs. rate-limited vs. non-pairing download QR) and prompt `imp pair` for a fresh code. |
 
 <!-- mdformat on -->
@@ -841,7 +841,7 @@ funnel_allow_paths = []                         # shipped; scoped paths only
     detected (refused), zero-clobber `[ui]` convergence, idempotent re-run,
     certificate-pending -> available gate, `--status`, `--off`, `--dry-run`,
     `--json`, and zero secrets in `argv` or stdout logs.
-2.  **HTTP/auth security tests (`ui/`):**
+2.  **HTTP/auth security tests (`clients/web/`):**
     -   `Tailscale-Funnel-Request` rejected with `403` across all routes (both
         trusted and untrusted peers, including `/.well-known/impromptu` and
         `/api/auth/pair/*`) when `allow_funnel = false`, and restricted strictly
@@ -859,7 +859,7 @@ funnel_allow_paths = []                         # shipped; scoped paths only
         `X-Forwarded-Proto: https`, CSRF enforcement on
         `https://<host>.<tailnet>.ts.net`, per-peer `X-Forwarded-For` rate
         limiting, and `<= 2 s` SSE disconnect on revoke.
-3.  **Mobile companion tests (`mobile/tests/`):** `classifyHost` coverage for
+3.  **Mobile companion tests (`clients/mobile/tests/`):** `classifyHost` coverage for
     `*.ts.net`, `*.beta.tailscale.net`, `100.64.0.0/10`, and
     `fd7a:115c:a1e0::/48`; scanner acceptance of both `impromptu://pair?v=1&...`
     and `https://.../pair#code=...` with mandatory origin confirmation;
@@ -884,8 +884,8 @@ funnel_allow_paths = []                         # shipped; scoped paths only
     (shipped):**
     *Backend/PWA slice:* runtime `Tailscale-Funnel-Request` `403` guard,
     `[ui].{allow_funnel, funnel_allow_paths}`, `Tailscale-User-*` stripping, and
-    advisory `tailscale_login` metadata in `ui/src/auth.rs` and
-    `ui/src/tailscale.rs`; `web_pair_url`, `/pair#code=...` landing page,
+    advisory `tailscale_login` metadata in `clients/web/src/auth.rs` and
+    `clients/web/src/tailscale.rs`; `web_pair_url`, `/pair#code=...` landing page,
     `POST /api/auth/pair/web` `imp_ui_device` cookie, and 8-char code tab on the
     sign-in card; read-only `GET /api/auth/remote-access`, `encode_qr` /
     `render_qr_terminal`, and offline `DeviceAuthStore` helpers. *CLI slice:*
@@ -905,7 +905,7 @@ funnel_allow_paths = []                         # shipped; scoped paths only
     `impromptu://` switch and `cert_pending` gate, and compact *Paired Devices*
     rows with advisory `tailscale_login`, relative last-seen, and
     `<imp-confirm-gate>` revoke); mobile companion slice:
-    `mobile/src/discovery.ts` (and `ServerURL.swift`) Tailscale ULA and
+    `clients/mobile/src/discovery.ts` (and `ServerURL.swift`) Tailscale ULA and
     `*.beta.tailscale.net` classification, dual-format QR parsing, and inline
     Tailscale-unreachable retry card holding unconsumed codes.
 -   **M3 — Optional Unix-socket Tailscale identity auth (multi-user teams):**

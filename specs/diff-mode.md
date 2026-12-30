@@ -8,12 +8,12 @@ updated: 2026-12-30
 # Diff Mode (`packages/diff`, `packages/git` & Review Providers)
 
 > **Architecture note (2026-12-30):** Following the Option B cutover
-> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
-> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
+> static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
 > Store HTTP/SSE lives in `packages/store_http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
-> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
+> `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 Design draft for reading, reviewing, and acting on code changes inside
 Impromptu. Diff Mode pairs a fast **physical** diff viewer with a **conceptual**
@@ -28,13 +28,13 @@ OSS-tree edits.
 All new crates, plugins, contracts, tools, RPCs, HTTP routes, config keys, Store
 node kinds, and UI surfaces below are **proposed**; §2 records the verified
 baseline. This draft edits only `specs/diff-mode.md` and `specs/README.md`,
-leaving `core/`, `imp/`, `packages/`, `ui/`, and `tools/verify/` untouched.
+leaving `core/`, `imp/`, `packages/`, `clients/web/`, and `tools/verify/` untouched.
 
 Pair with [`tasks.md`](tasks.md), [`offline.md`](offline.md),
 [`flywheel-publish.md`](flywheel-publish.md),
 [`mobile-native.md`](mobile-native.md), [`flywheel.md`](flywheel.md),
 [`workbench.md`](workbench.md), [`visual-style.md`](visual-style.md), and
-`ui/SPEC.md`.
+`clients/web/SPEC.md`.
 
 ## 1. Locked-In Decisions & Design Principles
 
@@ -69,7 +69,7 @@ Pair with [`tasks.md`](tasks.md), [`offline.md`](offline.md),
     structurally omitted from `ReviewProvider`.
 7.  **Zero kernel bloat & strict ownership:** `core/`, `imp/`,
     `packages/store/`,
-    and `ui/core/` gain zero diff domain types. Durable `waiting:<target>` tags
+    and `clients/web/core/` gain zero diff domain types. Durable `waiting:<target>` tags
     stay solely owned by `packages/swarm` via typed `WaitTarget`;
     `packages/diff`,
     `packages/git`, and all provider plugins contain zero `"waiting:"` literals.
@@ -86,14 +86,14 @@ Read-only audit of repository seams at authoring time:
 |---|---|---|
 | `core/src/plugin/` & `redact.rs` | `manifest.rs`: `PluginManifest::contracts: BTreeMap<String, u32>` (used by `packages/store/plugin.toml` `[contracts] store = 1`), `rpc_version`. `manifest_parse.rs`: validates every `contracts` value equals `CORE_PLUGIN_RPC_VERSION` (`1`). `lifecycle.rs`: `HelloReply::methods: Vec<MethodSpec>`, `has_background_source`. `redact.rs`: `redact_secrets`, `redact_json`. | None in `core/` (stays untouched). Because `contracts` values must equal `CORE_PLUGIN_RPC_VERSION`, future `DiffProvider`/`ReviewProvider` wire revisions use a payload-level `schema_version`. |
 | `packages/workspace/` | `Cargo.toml`: `impromptu_core` + `impromptu_turn` only (Store-free). `src/{lib,backend}.rs`: `Workspace`, `Workspace::with_backend`, `WorkspaceBackend`, `TempDir`, `WorkspaceInfo`, `WorkspaceCreateReq`, `WorkspaceDiffReq`, `WorkspaceDiff`, `RuntimeCwd`, `DEFAULT_DIFF_MAX_BYTES` (262,144), `DEFAULT_COMMAND_TIMEOUT_MS` (60,000), `validate_workspace_id`, `validate_rev_spec`, `validate_rel_path`, `truncate_utf8`. `src/git_worktree.rs`: `GitWorktree` (`run_command_pgid`, `scrub_std_child_env`, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`). | `workspace_diff` returns one flat 256 KiB-capped `patch: String` with no structured hunks, staged/unstaged split, `merge-base` ranges, stacked branches, tracked snapshot interdiffs, blame, context slicing, or binary blobs. No `packages/git` exists yet. |
-| `packages/tasks/` | `Cargo.toml`: `impromptu_core`, `impromptu_store`, `impromptu_turn`. `plugin.toml` & `src/config.rs`: `expose_task_crud = false`, `isolated_edge_kinds = ["derived_from"]`, `task_dag`. `src/{types,engine}.rs`: `TaskEngine`, `TaskCreateReq` (`origin_message_id`, `origins`, `file_scopes`, `parent_id`, `depends_on`, `relates_to`, `pending_change` aliasing `pending_cl`, `submitted_change` aliasing `submitted_cl`), `TASKS_SEQ_NODE_ID` (`tasks:seq`), `MAX_TASK_TITLE_CHARS` (160), `MAX_TASK_DESCRIPTION_CHARS` (65,536), `TaskStatus::requires_prerequisites_done` (`true` for `InProgress`, `InReview`, `Approved`). `handle_target_str` accepts any `node:<id>`. `ui/`: `tasks.board`, `tasks.detail`. | `TaskStatus` still carries `NeedsDecision` on disk pending [`tasks.md`](tasks.md) cleanup (Diff Mode never emits it). `packages/tasks/ui/` has no `Open diff` links yet. `TaskEngine` lacks a batch op-planning RPC for atomic comment + task commits. |
+| `packages/tasks/` | `Cargo.toml`: `impromptu_core`, `impromptu_store`, `impromptu_turn`. `plugin.toml` & `src/config.rs`: `expose_task_crud = false`, `isolated_edge_kinds = ["derived_from"]`, `task_dag`. `src/{types,engine}.rs`: `TaskEngine`, `TaskCreateReq` (`origin_message_id`, `origins`, `file_scopes`, `parent_id`, `depends_on`, `relates_to`, `pending_change` aliasing `pending_cl`, `submitted_change` aliasing `submitted_cl`), `TASKS_SEQ_NODE_ID` (`tasks:seq`), `MAX_TASK_TITLE_CHARS` (160), `MAX_TASK_DESCRIPTION_CHARS` (65,536), `TaskStatus::requires_prerequisites_done` (`true` for `InProgress`, `InReview`, `Approved`). `handle_target_str` accepts any `node:<id>`. `clients/web/`: `tasks.board`, `tasks.detail`. | `TaskStatus` still carries `NeedsDecision` on disk pending [`tasks.md`](tasks.md) cleanup (Diff Mode never emits it). `packages/tasks/ui/` has no `Open diff` links yet. `TaskEngine` lacks a batch op-planning RPC for atomic comment + task commits. |
 | `packages/swarm/` (waits, chat, origins) | `plugin.toml`: `owns_tags = ["waiting:"]`, `lifecycle_emits = ["wait.opened", "wait.resolved"]`, `isolated_edge_kinds = ["forked_from", "claims", "derived_from"]`. `src/waiting.rs`: `WaitTarget`, `WaitTargetKind::{Human, Agent, Role, External}` (`External::wakes_on_open() == false`), `WaitTargetView`, `set_waiting_on`, `validate_waiting_before_commit{,_async}`, `reconcile_waiting_after_commit`, `TERMINAL_WAIT_STATUSES` (`done`, `archived`, `closed`, `cancelled`), `TERMINAL_INBOX_STATUSES` (includes `resolved`), `AUTO_CLEAR_NODE_TAGS`, `COLLABORATIVE_STORE_NODE_TAGS`. `src/conversation.rs`: `MESSAGE_TAG`, `EXCLUDED_CHAT_POST_TAGS`, `is_chat_message_node`, `is_valid_thread_parent`. `src/edges.rs`: `EDGE_KIND_{DERIVED_FROM,REPLIES_TO,RELATES_TO,APPROVES,REQUESTS_CHANGES}`, `NON_POST_NODE_TAGS`. `src/wake_router.rs`: `NON_HUMAN_POST_TAGS`. `src/workflow.rs`: `TASK_SEQ_NODE_ID` (`swarm:task_seq`), `plan_origin_mutation`, `resolve_origin_message`. | `is_chat_message_node` accepts every `MESSAGE_TAG` node, while `resolve_origin_message` requires `is_valid_thread_parent`, rejecting a non-`message` `diff_comment`. `waiting.rs` omits `diff_comment` and `diff_review` from `AUTO_CLEAR_NODE_TAGS` / `COLLABORATIVE_STORE_NODE_TAGS` and treats `resolved` as terminal only for inbox/digest nodes. |
 | `packages/swarm/` (review, dispatch, UI) | `src/review_gate.rs`: `ReviewGate`, `EVENT_TASK_APPROVED`, `EVENT_REVIEW_CHANGES_REQUESTED`. `src/fast_track.rs`: `DiffStatProvider`, `DiffInspectRequest`, `ReviewFastTrackConfig`, `DEFAULT_FAST_TRACK_TIMEOUT_SECS` (15). `src/task_dispatch.rs`: `TaskDispatcher`, `TaskDispatchConfig`, `task_pending_cl`, `RESOLUTION_ALREADY_SHIPPED`, `dispatched_worker`, `workspace_id`, `SubmitReceipt`. `ui/provenance.ts`: `DerivedWorkRef`, `OriginMessageRef`, `ProvenanceRollup`, `ProvenanceNavTarget`, `ProvenanceController`, `ThreadProvenanceBar`. | `task_pending_cl` reads only `body.get("pending_cl")` (not `pending_change`), and `TaskDispatcher` rejects `approved` tasks lacking `pending_cl` unless `resolution == "already_shipped"` (no `amend`-snapshot closeout yet). `DerivedWorkRef` lacks change refs; `ProvenanceNavTarget` targets only chat threads. |
 | `packages/flywheel/` | `src/diff_stat.rs`: `DiffFileStat`, `DiffStatReport` (`{ change_id, snapshot_hash, files }`), `DiffStatSummary` (`generated_dist_lines`, `orphan_dist_only`), `VcsKind::{Auto, Jj, Git}`, `DEFAULT_DIFF_STAT_CMD_TIMEOUT` (10 s), `MAX_FAST_TRACK_DIFF_LINE_BYTES` (4,096), `MAX_FAST_TRACK_GENERATED_LINE_BYTES` (128 KiB), `is_generated_frontend_output_with_plugin_roots`, `compute_snapshot_hash`, `parse_git_diff_detailed`, `detect_vcs`, `collect_vcs_diff_stat`. `src/landing_gate.rs`: `LandingGate` (reads `pending_change`/`pending_cl` and `submitted_change`/`submitted_cl`; `is_exempt_from_landing_gate` exempts `hold_pending` and `EXEMPT_RESOLUTIONS`: `already_shipped`, `no_code`, `duplicate`, `wontfix`). `src/cleanup.rs`: preserves workspaces of active or `hold_pending` tasks. `src/merge_train.rs`: `MergeTrainCoordinator`, `ActivePrepState`, `ActivePromoteBatch`, `StackCandidateOutcome`. `src/promote_train.rs`: `PromoteTrain`, `PromoteTrainState`, `BatchTier`. `ui/index.ts`: `flywheel.dashboard`. | `diff_stat.rs` parses stats only (no hunks/interdiffs) and caps fast-track diffs at 256 KiB / 1 MiB. `flywheel.dashboard` has no diff links. `hold_pending` is a `LandingGate` exemption, not a submit block. |
 | `packages/services/`, `packages/github/`, `packages/store/` | `services/src/blobs.rs`: `StoredBlobMeta`, `blob:<sha256>` (`blob_ref`), `DEFAULT_MAX_BLOB_BYTES` (2 MiB), `is_safe_inline_image`. `services/src/inbox.rs`: `INBOX_KIND_REVIEW_REQUEST`, `create_inbox_node_and_emit`, `resolve_review_inbox_node`. `services/src/contracts/arch_gates.rs`: enforces unique `owns_tags` owner. `github/plugin.toml` & `src/guard.rs`: `default_enabled = false`, `[[sources]] github_poll`, `trusted_authors`, `trust_collaborators`, `public_safe`, `TrustProvenance`, `evaluate_author_trust`, `check_public_safe`, `attach_idempotency_marker`. `store/src/{backend,store}.rs`: `MAX_TAG_LEN` (128), `CommitOp::{PutNode,PatchNode,AddTags,RemoveTags}`, `commit_with_meta`, `reserve_op`, `complete_op`, `isolate_edge_kind`. | `packages/github` syncs issues/comments only (no PR `DiffProvider`/`ReviewProvider` yet). Blobs `> 2 MiB` cannot live in `StoredBlob` without streaming. `review_request` inbox items have no canonical Diff Mode link yet. |
 | `packages/workbench/ui/` | `shell.ts`: `WorkbenchViewId` (`chat`, `tasks`, `flywheel`, `quota`, `agents`, `settings`), `WorkbenchParams`, `parseWorkbenchParams`, `serializeWorkbenchParams`, `BUILTIN_DEFAULT_CHORDS` (`Mod+Shift+f`, `Mod+Shift+p`), `MOBILE_BREAKPOINT_PX` (768), `DRAWER_BREAKPOINT_PX` (1120), `imp-workbench-breadcrumb`, `WORKBENCH_VIEW_ACTIONS_EVENT` (`TopbarViewTabs`, `TopbarViewAction`), `hasDetailRoute`, `goBack`, `navStack`, `workbench.navigate`, `keyEngine.setContext('view.id', ...)`, `--imp-inset-kb`. `bottombar.ts`: `RAIL_BREAKPOINT_PX` (600), `selectNavSlots`. `layouts/default.layout.json`: `views` `<imp-tabs>` (`tablist: "hidden"`, `keepAlive: true`, `maxKeepAlive: 6`, `lazy: true`). | No `'diff'` view ID, no `change`/`rev`/`base` URL params, and no `hasDetailRoute`/`goBack` branch for `diff`. `goBack` inspects `cur.thread` for chat-thread restore, so Diff Mode must not overload `thread`. |
-| `ui/core/`, `ui/components/`, `ui/theme/` | `ui/core/`: `client.ts` (`ImpClient` landed: `resolveUrl`, `fetch`, `json`, `openSse`, `fetchBlobObjectUrl`), `state.ts` (`createState`, `OutboxEntry`, `SyncStatus`), `idb.ts` (`createIdbStorage`, `IDB_PREFIX = 'imp-ui-v1'`, `MAX_BOOT_SNAPSHOT_BYTES = 524_288`), `dispatch.ts` (`mintClientOpId`), `virtual.ts` (`createVirtualizer`), `key.ts` (`createKeyEngine`, `WhenExpr`), `focus.ts` (`announce`, `isEditableElement`, `hasOpenOverlay`, `resolveViewportTier`), `gesture.ts` (`isInOsEdgeGuard`, `attachDrag`, `attachPinchPan`, `attachOverscroll`, `attachLongPress`), `drivable.ts` (`attachDrivable`), `format.ts` (`copyText`, `formatBytes`, `formatRelativeTime`). `ui/components/code_block.ts`: `tokenizeLine`, `normalizeLanguage`, `VIRTUALIZE_THRESHOLD` (500), 2,000-char line cap. `nav_stack.ts`: `isInHorizontalScroller`. `omnibox.ts`: `shouldSuppressAutoFocus`. `ui/theme/tokens.css`: 44 semantic `--imp-*` tokens + derived soft/syntax tokens; `base.css`: `--imp-touch-min`; 4 themes (`default`, `warm-paper`, `terminal`, `terminal-one-dark`) + `data-contrast="more"`. | `<imp-diff-view>` is reserved in `ui/SPEC.md` (#59, lazy `S`-cohort) but unbuilt; no `<imp-tree>`. `OutboxAction` and IndexedDB `pages`/`blobs`/`drafts` ([`offline.md`](offline.md) §§4.2, 5.1) are not yet landed. |
-| `ui/src/` & `tools/verify/` | `api.rs`: `/api/commit`, `/api/ops/{client_op_id}`, `/api/blobs/{id}`, `/api/tasks*`, `/api/flywheel/*`. `api_tasks.rs`: `TaskEngine`, `with_waiting_on_json`, `existing_reserved_op_response`, `InflightOpGuard`. `flywheel_rpc.rs` & `api_attachments.rs`: thin HTTP-to-OOP `plugin_host.call_rpc` relays (`ui/Cargo.toml` omits `impromptu_flywheel` and `impromptu_workspace`). `doctor.sh`: `CORE_MODULE_BUDGET_GZ` (12 KiB), `CORE_TOTAL_BUDGET_GZ` (108 KiB), `PACKED_BOOT_MAX_GZ` (30 KiB), `SHELL_BOOT_MAX_GZ` (30 KiB), `theme.css <= 4 KiB`. `arch_ratchet.toml`: `l2_sibling_dep_edges = 6`, `ui_plugin_dep_count = 11`, `ui_domain_api_loc = 24777`, `edge_alias_and_unowned_seams = 20`, `undeclared_orm_tables = 21`. | No `/api/diff/*` relay yet. New L2 sibling crate deps or `ui/Cargo.toml` plugin deps would breach `arch_ratchet.toml`; any new relay must stay thin and offset/share `ui_domain_api_loc` without raising the ratchet. |
+| `clients/web/core/`, `clients/web/components/`, `clients/web/theme/` | `clients/web/core/`: `client.ts` (`ImpClient` landed: `resolveUrl`, `fetch`, `json`, `openSse`, `fetchBlobObjectUrl`), `state.ts` (`createState`, `OutboxEntry`, `SyncStatus`), `idb.ts` (`createIdbStorage`, `IDB_PREFIX = 'imp-ui-v1'`, `MAX_BOOT_SNAPSHOT_BYTES = 524_288`), `dispatch.ts` (`mintClientOpId`), `virtual.ts` (`createVirtualizer`), `key.ts` (`createKeyEngine`, `WhenExpr`), `focus.ts` (`announce`, `isEditableElement`, `hasOpenOverlay`, `resolveViewportTier`), `gesture.ts` (`isInOsEdgeGuard`, `attachDrag`, `attachPinchPan`, `attachOverscroll`, `attachLongPress`), `drivable.ts` (`attachDrivable`), `format.ts` (`copyText`, `formatBytes`, `formatRelativeTime`). `clients/web/components/code_block.ts`: `tokenizeLine`, `normalizeLanguage`, `VIRTUALIZE_THRESHOLD` (500), 2,000-char line cap. `nav_stack.ts`: `isInHorizontalScroller`. `omnibox.ts`: `shouldSuppressAutoFocus`. `clients/web/theme/tokens.css`: 44 semantic `--imp-*` tokens + derived soft/syntax tokens; `base.css`: `--imp-touch-min`; 4 themes (`default`, `warm-paper`, `terminal`, `terminal-one-dark`) + `data-contrast="more"`. | `<imp-diff-view>` is reserved in `clients/web/SPEC.md` (#59, lazy `S`-cohort) but unbuilt; no `<imp-tree>`. `OutboxAction` and IndexedDB `pages`/`blobs`/`drafts` ([`offline.md`](offline.md) §§4.2, 5.1) are not yet landed. |
+| `clients/web/src/` & `tools/verify/` | `api.rs`: `/api/commit`, `/api/ops/{client_op_id}`, `/api/blobs/{id}`, `/api/tasks*`, `/api/flywheel/*`. `api_tasks.rs`: `TaskEngine`, `with_waiting_on_json`, `existing_reserved_op_response`, `InflightOpGuard`. `flywheel_rpc.rs` & `api_attachments.rs`: thin HTTP-to-OOP `plugin_host.call_rpc` relays (`clients/web/Cargo.toml` omits `impromptu_flywheel` and `impromptu_workspace`). `doctor.sh`: `CORE_MODULE_BUDGET_GZ` (12 KiB), `CORE_TOTAL_BUDGET_GZ` (108 KiB), `PACKED_BOOT_MAX_GZ` (30 KiB), `SHELL_BOOT_MAX_GZ` (30 KiB), `theme.css <= 4 KiB`. `arch_ratchet.toml`: `l2_sibling_dep_edges = 6`, `ui_plugin_dep_count = 11`, `ui_domain_api_loc = 24777`, `edge_alias_and_unowned_seams = 20`, `undeclared_orm_tables = 21`. | No `/api/diff/*` relay yet. New L2 sibling crate deps or `clients/web/Cargo.toml` plugin deps would breach `arch_ratchet.toml`; any new relay must stay thin and offset/share `ui_domain_api_loc` without raising the ratchet. |
 
 <!-- mdformat on -->
 
@@ -161,15 +161,15 @@ typed `Store` nodes:
     crate edge) and links pipeline/merge-train rows into Diff Mode. `services`
     stores `blob:<sha256>` (`<= 2 MiB`) and links `INBOX_KIND_REVIEW_REQUEST`
     items into Diff Mode.
--   **`ui/components/`, `packages/diff/ui/`, `ui/src/` & `workbench`:**
-    `ui/components/diff_view.ts` adds the domain-free, lazy `<imp-diff-view>`
-    (`ui/SPEC.md` #59, `<= 12 KiB` gz JS and CSS each, excluded from eager
+-   **`clients/web/components/`, `packages/diff/ui/`, `clients/web/src/` & `workbench`:**
+    `clients/web/components/diff_view.ts` adds the domain-free, lazy `<imp-diff-view>`
+    (`clients/web/SPEC.md` #59, `<= 12 KiB` gz JS and CSS each, excluded from eager
     `<imp-shell>` boot). `packages/diff/ui/` imports only `@imp/theme`,
-    `@imp/core`, `@imp/components/*`, and `./*`. `ui/src/` adds a thin
+    `@imp/core`, `@imp/components/*`, and `./*`. `clients/web/src/` adds a thin
     `plugin_host.call_rpc` relay for `/api/diff/*` (matching `flywheel_rpc.rs`
-    and `api_attachments.rs`, zero new `ui/Cargo.toml` deps so
+    and `api_attachments.rs`, zero new `clients/web/Cargo.toml` deps so
     `ui_plugin_dep_count = 0`; the former `ui_domain_api_loc` LOC ratchet and
-    pre-cutover `ui/src/` relays were later removed), reusing
+    pre-cutover `clients/web/src/` relays were later removed), reusing
     `with_waiting_on_json` and
     `InflightOpGuard`. `packages/workbench/ui/` adds `'diff'` and
     `change`/`rev`/`base` params only.
@@ -562,7 +562,7 @@ duplicating GitHub HTTP logic in `packages/git`.
     When `caps.blame` is true, `b` toggles a compact inline blame gutter for the
     visible hunk range.
 -   **Intra-line highlights & symbol jumps:** Paired `del`/`add` runs compute a
-    bounded word/token diff atop `tokenizeLine` (`ui/components/code_block.ts`),
+    bounded word/token diff atop `tokenizeLine` (`clients/web/components/code_block.ts`),
     skipped above 2,000 chars or below `0.25` token similarity. A sticky file
     header shows path, rename origin, current `header_symbol`, owning tour-slice
     chip, symbol/hunk quick-jump `<imp-popover>`, and reviewed toggle.
@@ -1048,9 +1048,9 @@ carrying `await_targets`. `packages/swarm` maps them through typed `WaitTarget`
     `<imp-sheet>`, `<imp-dialog>`, `<imp-confirm-gate>`, `<imp-frame>`,
     `<imp-scroll>`, `<imp-skeleton>`, `<imp-state-card>`, `<imp-kbd>`,
     `<imp-icon>`, `<imp-tooltip>`, `<imp-toast>`, plus the single new lazy
-    `<imp-diff-view>` (`ui/SPEC.md` #59). Zero bytes added to `ui/core/` or
+    `<imp-diff-view>` (`clients/web/SPEC.md` #59). Zero bytes added to `clients/web/core/` or
     eager boot.
--   **`--imp-*` tokens (`ui/theme/tokens.css`):** Strictly `@layer widgets`,
+-   **`--imp-*` tokens (`clients/web/theme/tokens.css`):** Strictly `@layer widgets`,
     zero raw hex/RGB/OKLCH, zero `!important`. Uses `--imp-bg`,
     `--imp-surface-1..4`, `--imp-border` / `--imp-border-subtle` /
     `--imp-border-strong`, `--imp-fg` / `--imp-fg-muted` / `--imp-fg-subtle`,
@@ -1112,7 +1112,7 @@ UI and agent callers hit `packages/diff` (which routes to the matching
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Tool / RPC | HTTP Relay (`ui/src/`) | `DoorClass` | Purpose |
+| Tool / RPC | HTTP Relay (`clients/web/src/`) | `DoorClass` | Purpose |
 |---|---|---|---|
 | `diff_list` (`diff/list`) | `GET /api/diff/changes` | `read` | List `incoming`/`authored`/`cc`/`recent` changes + registered providers/caps. |
 | `diff_snapshot` (`diff/snapshot`) | `GET /api/diff/snapshot` | `read` | Resolve `ChangeSnapshot` manifest, revisions, stack, or interdiff (`rev`, `base`, `scope`). |
@@ -1184,7 +1184,7 @@ UI and agent callers hit `packages/diff` (which routes to the matching
     merge-conflict resolution.
 -   Modifying `core/`, `imp/`, `packages/store/`, or adding domain types/bytes
     to
-    `ui/core/` or the eager `<imp-shell>` boot closure.
+    `clients/web/core/` or the eager `<imp-shell>` boot closure.
 -   Adding a 7th primary-nav slot, embedding `submit`/`merge` in
     `ReviewProvider`, or replacing `ReviewGate`, `LandingGate`, or
     `PromoteTrain` (no silent auto-publish, auto-submit, or review bypass).
@@ -1207,8 +1207,8 @@ Each slice is one small, independently verifiable change. Downstream
 |---|---|---|---|
 | **M1.1** | `packages/diff` core: `plugin.toml`, `ChangeRef`/`change_key`, `ChangeSnapshot`, `DiffProvider` contract + `*/describe` routing, built-in `patch:`/`jj:` adapters and `ws:` delegation, `diff_snapshot` & `diff_file`. | `packages/diff` | Contract, `patch:`/`jj:`, `orphan_dist_only`, large-diff cap, and path/rev validation tests; `arch_ratchet.toml` unchanged. |
 | **M1.2** | First-party OSS `packages/git` (`Git`, `[contracts] diff_provider = 1`): `@worktree`/`@staged`/`@unstaged`, commits, `merge-base` ranges, stacked branches, worktrees, `format-patch`, context, blame, and `refs/impromptu/snapshots/*` capture + retention. | `packages/git` | Hermetic Git repo tests (unborn repo, index untouched, read-only fallback, stacks, worktrees, blame, `--no-ext-diff`, symlink escape). |
-| **M1.3** | Thin `/api/diff/{changes,snapshot,file}` `plugin_host.call_rpc` relay (zero new `ui/Cargo.toml` dep, `ui_domain_api_loc` neutral/offset). | `ui/src` | Auth, store-scoping, disabled-plugin, and `blob` safety integration tests. |
-| **M1.4** | Lazy domain-free `<imp-diff-view>` (`ui/SPEC.md` #59): unified/split, `tokenizeLine`, intra-line diff, context/blame hooks, `createVirtualizer`, `+`/`-` non-color markers. | `ui/components` | `<= 12 KiB` gz JS & CSS, zero boot-closure growth, unit + a11y/copy tests. |
+| **M1.3** | Thin `/api/diff/{changes,snapshot,file}` `plugin_host.call_rpc` relay (zero new `clients/web/Cargo.toml` dep, `ui_domain_api_loc` neutral/offset). | `clients/web/src` | Auth, store-scoping, disabled-plugin, and `blob` safety integration tests. |
+| **M1.4** | Lazy domain-free `<imp-diff-view>` (`clients/web/SPEC.md` #59): unified/split, `tokenizeLine`, intra-line diff, context/blame hooks, `createVirtualizer`, `+`/`-` non-color markers. | `clients/web/components` | `<= 12 KiB` gz JS & CSS, zero boot-closure growth, unit + a11y/copy tests. |
 | **M1.5** | `packages/diff/ui/` `Files` mode, `diff_progress`, staged/unstaged switcher, generated collapse, image/binary diffs, and Workbench `/?view=diff` route (`change`/`rev`/`base`, `Back`, breadcrumbs, keys). | `packages/diff/ui`, `packages/workbench/ui` | Live captures at `375x812`, `443x862`, `1440x900` (0 console/HTTP/overflow), 4-theme + `data-contrast="more"` check. |
 | **M1.6** | Entry-point links from `tasks.board`/`tasks.detail`, `swarm/ui/provenance.ts`, `flywheel.dashboard` / `Tasks -> Pipeline`, `INBOX_KIND_REVIEW_REQUEST`, and `/diff` omnibox command. | `packages/{tasks,swarm,flywheel,services}` | Unit tests for canonical `change_ref` resolution and `Back` return. |
 | **M2.1** | `diff_provider/interdiff` (`packages/git` `Exact` + `merge-tree` `Rebased3Way` + `range-diff` `PatchDelta` + `FallbackRaw`, plus `jj interdiff`), revision picker, and `base=last_seen` banner. | `packages/git`, `packages/diff` | Same-base, rebase-only, conflict-fallback, and reviewed-hash carry-over tests. |
@@ -1216,10 +1216,10 @@ Each slice is one small, independently verifiable change. Downstream
 | **M2.3** | Async zero-tool AI tour synthesis, `Hybrid` budget fallback, and `Tour` UI (callouts, `symbol_links`, coverage `<imp-meter>`, upgrade chip, lossless `m` pivot). | `packages/diff`, `packages/diff/ui` | Pivot round-trip, zero-tool guard tests, and mobile + desktop captures. |
 | **M2.4** | `ReviewProvider` read/sync contract (`describe`, `list_changes`, `sync`), `diff/ingest_review`, `diff_review` + imported `diff_comment` (human/agent/analyzer/CI), `swarm` `WaitTarget` + chat-exclusion seams, roster/verdicts/checks UI, and `u`/`Shift+u` unresolved nav. | `packages/diff`, `packages/swarm`, `packages/diff/ui` | Zero `"waiting:"` strings in `packages/diff`; mock OOP `ReviewProvider` sync, stale-vote, `External` no-wake, and non-destructive merge tests. |
 | **M3.1** | `diff_policy` (immutable anchor, `local_only` guard, no agent self-resolve), pure `reanchor` engine (all 7 anchor kinds), and `swarm` `resolve_origin_message` + `task_pending_cl` (`pending_change`) seams. | `packages/diff`, `packages/swarm` | Re-anchor, chat-exclusion, self-resolve veto, and `local_only` guard tests. |
-| **M3.2** | `TaskEngine` `tasks/plan_create` RPC + `diff_submit_review` (own & incoming comments, `client_op_id`, `smart`/`single_task`/`per_comment`, `amend`/`follow_up`, pre-dispatch `snapshot_capture`, trust gate) + `TaskDispatcher` `amend` closeout/pause. | `packages/tasks`, `packages/diff`, `packages/swarm`, `ui/src` | Atomic rollback, retry-dedupe, `depends_on` serialization, no-auto-spawn trust gate, `ReviewGate` hold, and `LandingGate` non-deadlock tests. |
+| **M3.2** | `TaskEngine` `tasks/plan_create` RPC + `diff_submit_review` (own & incoming comments, `client_op_id`, `smart`/`single_task`/`per_comment`, `amend`/`follow_up`, pre-dispatch `snapshot_capture`, trust gate) + `TaskDispatcher` `amend` closeout/pause. | `packages/tasks`, `packages/diff`, `packages/swarm`, `clients/web/src` | Atomic rollback, retry-dedupe, `depends_on` serialization, no-auto-spawn trust gate, `ReviewGate` hold, and `LandingGate` non-deadlock tests. |
 | **M3.3** | Comment & `Review (N)` UI: inline/range/`multi_hunk`/file/slice/change, `Fix with task` / `Address unresolved (N)` on incoming threads, `PublishState` pills, local drafts, and live inline `@<exact-agent>`/task chips. | `packages/diff/ui` | End-to-end own + incoming comment -> task -> SSE status tests + `375x812`/`443x862`/`1440x900` captures. |
 | **M3.4** | Closed-loop `diff_mark_addressed`, "Addressed in rev N+1 — view delta" mini-interdiff, staged `local_draft` replies, `Resolve` / `Resolve all addressed`, `Reopen` / `Follow up`, and mid-flight-landed pivot. | `packages/diff`, `packages/diff/ui` | Full lifecycle, staged-draft (zero auto-publish), partial-batch, and reopen tests. |
-| **M3.5** | Outbound `ReviewProvider` (`save_draft`, `one_way` `publish`, `set_thread_state`, `set_attention`, `set_reviewers`, anchor degradation, `<imp-confirm-gate>`). | `packages/diff`, `ui/src` | Echo-dedupe, partial-failure, stale `expected_rev`, `local_only` exclusion, and review-bypass rejection tests. |
+| **M3.5** | Outbound `ReviewProvider` (`save_draft`, `one_way` `publish`, `set_thread_state`, `set_attention`, `set_reviewers`, anchor degradation, `<imp-confirm-gate>`). | `packages/diff`, `clients/web/src` | Echo-dedupe, partial-failure, stale `expected_rev`, `local_only` exclusion, and review-bypass rejection tests. |
 | **M3.6** | Optional `packages/git` `git_forge` `argv` bridge (`forge:`) and, as a follow-on change, native `packages/github` PR `DiffProvider`/`ReviewProvider` (`github:`). | `packages/git`, `packages/github` | Mock forge CLI contract tests, `TrustProvenance` no-auto-spawn, and `public_safe` outbound guard tests. |
 | **M3.7** | Offline `pages`/`drafts`/`OutboxAction` wiring (once [`offline.md`](offline.md) §5.1 lands). | `packages/diff/ui` | `E_OFFLINE_ONE_WAY`, queued `diff.review.submit` replay, and landed-target `Needs review` conflict tests. |
 

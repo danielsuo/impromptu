@@ -66,7 +66,7 @@ pub const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum number of archived yielded-patch directories retained on disk.
 pub const MAX_YIELDED_ARCHIVES: usize = 32;
 /// Repo-relative path to the shared UI asset manifest merged across disjoint patches.
-pub const ASSET_MANIFEST_REL: &str = "ui/dist/asset_manifest.json";
+pub const ASSET_MANIFEST_REL: &str = "clients/web/dist/asset_manifest.json";
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -81,7 +81,7 @@ const PATCHES_DIR: &str = "patches";
 const RELEASES_DIR: &str = "releases";
 const YIELDED_DIR: &str = "yielded";
 const STAGING_PREFIX: &str = ".staging.";
-const THEME_BOOTSTRAP_LABEL: &str = "ui/dist/asset_manifest.json#theme_bootstrap";
+const THEME_BOOTSTRAP_LABEL: &str = "clients/web/dist/asset_manifest.json#theme_bootstrap";
 
 const PLUGIN_ASSET_SUBDIRS: &[&str] = &["ui", "assets"];
 const BASE_SERVABLE_EXTENSIONS: &[&str] =
@@ -156,9 +156,9 @@ impl UiOverlayConfig {
             let segs = validate_clean_rel_path(root).map_err(|e| {
                 OverlayError::InvalidConfig(format!("invalid plugin_roots entry '{root}': {e}"))
             })?;
-            if segs[0] == "ui" {
+            if segs[0] == "clients" && (segs.len() == 1 || segs[1] == "web") {
                 return Err(OverlayError::InvalidConfig(format!(
-                    "plugin_roots entry '{root}' must not reside under 'ui/'"
+                    "plugin_roots entry '{root}' must not reside under 'clients/web/'"
                 )));
             }
             if !seen.insert(root.as_str()) {
@@ -218,8 +218,8 @@ pub struct OverlayPatch {
     /// Root directory containing the patch's built servable UI assets.
     pub assets_dir: PathBuf,
     /// Repo-relative servable asset paths to copy from `assets_dir` (may include
-    /// `ui/dist/asset_manifest.json` for deterministic 3-way manifest merging and generated
-    /// `ui/dist/shell.html` alongside a core UI `.css` or compiled `.js`/`.mjs` asset).
+    /// `clients/web/dist/asset_manifest.json` for deterministic 3-way manifest merging and generated
+    /// `clients/web/dist/shell.html` alongside a core UI `.css` or compiled `.js`/`.mjs` asset).
     pub asset_paths: Vec<String>,
     /// Optional TTL override (defaults to [`UiOverlayConfig::default_ttl`]).
     pub ttl: Option<Duration>,
@@ -227,7 +227,7 @@ pub struct OverlayPatch {
     pub change_ref: Option<String>,
 }
 
-/// Single entry inside `ui/dist/asset_manifest.json` (fields ordered alphabetically for
+/// Single entry inside `clients/web/dist/asset_manifest.json` (fields ordered alphabetically for
 /// deterministic JSON serialization matching the frontend build script).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayManifestEntry {
@@ -238,7 +238,7 @@ pub struct OverlayManifestEntry {
     pub sha256: String,
 }
 
-/// Canonical `ui/dist/asset_manifest.json` representation (fields ordered alphabetically).
+/// Canonical `clients/web/dist/asset_manifest.json` representation (fields ordered alphabetically).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayAssetManifest {
     pub asset_manifest_hash: String,
@@ -250,7 +250,7 @@ pub struct OverlayAssetManifest {
     pub ui_version: String,
 }
 
-/// Per-patch delta relative to the pinned base `ui/dist/asset_manifest.json`.
+/// Per-patch delta relative to the pinned base `clients/web/dist/asset_manifest.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestDelta {
     pub assets: BTreeMap<String, OverlayManifestEntry>,
@@ -264,11 +264,11 @@ pub struct ManifestDelta {
 pub enum ConflictKind {
     /// Two patches modify the same hand-authored source file.
     SourceFile,
-    /// Two patches emit the same servable disk asset file (for example `ui/dist/boot.js`).
+    /// Two patches emit the same servable disk asset file (for example `clients/web/dist/boot.js`).
     AssetFile,
-    /// Two patches modify the same logical key in `ui/dist/asset_manifest.json`.
+    /// Two patches modify the same logical key in `clients/web/dist/asset_manifest.json`.
     ManifestKey,
-    /// Two patches both modify `theme_bootstrap` in `ui/dist/asset_manifest.json`.
+    /// Two patches both modify `theme_bootstrap` in `clients/web/dist/asset_manifest.json`.
     ThemeBootstrap,
     /// A different patch payload reuses an already-active patch ID.
     PatchId,
@@ -539,7 +539,7 @@ impl RecoveryReport {
 }
 
 /// Computes the canonical 16-hex SHA-256 `asset_manifest_hash` over sorted `assets` entries,
-/// matching `ui/src/asset_pack.rs::compute_asset_manifest_hash`.
+/// matching `clients/web/src/asset_pack.rs::compute_asset_manifest_hash`.
 pub fn compute_asset_manifest_hash(assets: &BTreeMap<String, OverlayManifestEntry>) -> String {
     let mut hasher = Sha256::new();
     for (key, entry) in assets {
@@ -710,10 +710,10 @@ fn strict_patch_mime(rel: &str) -> Option<&'static str> {
     }
 }
 
-/// Maps a servable core `ui/` disk asset path to its logical `ui/dist/asset_manifest.json` key
-/// (inverse of `ui/src/asset_pack.rs::map_logical_ui_path_to_disk`).
+/// Maps a servable core `clients/web/` disk asset path to its logical `clients/web/dist/asset_manifest.json` key
+/// (inverse of `clients/web/src/asset_pack.rs::map_logical_ui_path_to_disk`).
 fn map_disk_ui_path_to_logical(rel: &str) -> Option<String> {
-    let rest = rel.strip_prefix("ui/")?;
+    let rest = rel.strip_prefix("clients/web/")?;
     let segs: Vec<&str> = rest.split('/').collect();
     match segs.as_slice() {
         ["dist", packed] if PACKED_UI_DIST_FILES.contains(packed) => {
@@ -970,8 +970,8 @@ fn classify_source_file(
     if rel == SHELL_BOOT_SRC_REL {
         return Ok((AssetScope::CoreUi, SourceLang::Ts, false));
     }
-    if segs.len() >= 3 && segs[0] == "ui" && segs[1] == "shell" {
-        let tail = &segs[2..];
+    if segs.len() >= 4 && segs[0] == "clients" && segs[1] == "web" && segs[2] == "shell" {
+        let tail = &segs[3..];
         if tail.contains(&"dist") || is_frontend_test_path(tail) {
             return Err(OverlayError::IneligiblePatch {
                 patch_id: patch_id.to_string(),
@@ -983,19 +983,19 @@ fn classify_source_file(
         }
         return Err(OverlayError::PathConfinement {
             path: rel.to_string(),
-            reason: "ui/shell overlay sources must be top-level .ts modules".to_string(),
+            reason: "clients/web/shell overlay sources must be top-level .ts modules".to_string(),
         });
     }
 
-    if segs.len() >= 3 && segs[0] == "ui" && ALLOWED_UI_SUBDIRS.contains(&segs[1]) {
-        let tail = &segs[2..];
+    if segs.len() >= 4 && segs[0] == "clients" && segs[1] == "web" && ALLOWED_UI_SUBDIRS.contains(&segs[2]) {
+        let tail = &segs[3..];
         if tail.contains(&"dist") || is_frontend_test_path(tail) {
             return Err(OverlayError::IneligiblePatch {
                 patch_id: patch_id.to_string(),
                 reason: format!("source file '{rel}' must not be under dist/ or tests/"),
             });
         }
-        let is_theme_ts = segs[1] == "theme" && lang == SourceLang::Ts;
+        let is_theme_ts = segs[2] == "theme" && lang == SourceLang::Ts;
         return Ok((AssetScope::CoreUi, lang, is_theme_ts));
     }
 
@@ -1028,7 +1028,7 @@ fn classify_patch_asset_path(
     if rel == SHELL_HTML_REL {
         return Ok(PatchAssetKind::ShellHtml);
     }
-    if let Some(dist_name) = rel.strip_prefix("ui/dist/") {
+    if let Some(dist_name) = rel.strip_prefix("clients/web/dist/") {
         if PACKED_UI_DIST_FILES.contains(&dist_name) {
             return if dist_name.ends_with(".css") {
                 Ok(PatchAssetKind::Css(AssetScope::CoreUi))
@@ -1038,22 +1038,22 @@ fn classify_patch_asset_path(
         }
         return Err(OverlayError::PathConfinement {
             path: rel.to_string(),
-            reason: "not an allowlisted overlay patch asset under ui/dist/".to_string(),
+            reason: "not an allowlisted overlay patch asset under clients/web/dist/".to_string(),
         });
     }
-    if segs.len() >= 3 && segs[0] == "ui" && segs[1] == "shell" {
-        let tail = &segs[2..];
+    if segs.len() >= 4 && segs[0] == "clients" && segs[1] == "web" && segs[2] == "shell" {
+        let tail = &segs[3..];
         if tail.len() == 2 && tail[0] == "dist" && is_shell_module_dist_js_name(tail[1]) {
             return Ok(PatchAssetKind::Js(AssetScope::CoreUi));
         }
         return Err(OverlayError::PathConfinement {
             path: rel.to_string(),
-            reason: "ui/shell overlay assets must be top-level compiled ui/shell/dist/*.js modules"
+            reason: "clients/web/shell overlay assets must be top-level compiled clients/web/shell/dist/*.js modules"
                 .to_string(),
         });
     }
-    if segs.len() >= 3 && segs[0] == "ui" && ALLOWED_UI_SUBDIRS.contains(&segs[1]) {
-        let tail = &segs[2..];
+    if segs.len() >= 4 && segs[0] == "clients" && segs[1] == "web" && ALLOWED_UI_SUBDIRS.contains(&segs[2]) {
+        let tail = &segs[3..];
         let file_name = tail[tail.len() - 1];
         if is_frontend_test_path(tail) || is_build_config_json(file_name) {
             return Err(OverlayError::PathConfinement {
@@ -1770,7 +1770,7 @@ fn collect_shell_dist_modules(
     canon_root: &Path,
     out: &mut BTreeMap<String, PathBuf>,
 ) -> Result<(), OverlayError> {
-    let shell_dir = canon_root.join("ui/shell");
+    let shell_dir = canon_root.join("clients/web/shell");
     if !check_no_symlink_dir(&shell_dir)? {
         return Ok(());
     }
@@ -1792,7 +1792,7 @@ fn collect_shell_dist_modules(
             });
         };
         let path = entry.path();
-        let rel = format!("ui/shell/dist/{name}");
+        let rel = format!("clients/web/shell/dist/{name}");
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| OverlayError::Io(format!("failed statting {}: {e}", path.display())))?;
         if meta.file_type().is_symlink() {
@@ -1842,17 +1842,19 @@ fn collect_base_assets(
     }
     let mut files = BTreeMap::new();
     for name in ALLOWED_UI_DIST_FILES {
-        let rel = format!("ui/dist/{name}");
+        let rel = format!("clients/web/dist/{name}");
         if let Some(path) = resolve_confined_file(&canon_root, &rel)? {
             files.insert(rel, path);
         }
     }
-    if let Some(path) = resolve_confined_file(&canon_root, "ui/static/manifest.webmanifest")? {
-        files.insert("ui/static/manifest.webmanifest".to_string(), path);
+    if let Some(path) = resolve_confined_file(&canon_root, "clients/web/static/manifest.webmanifest")? {
+        files.insert("clients/web/static/manifest.webmanifest".to_string(), path);
     }
-    if check_no_symlink_dir(&canon_root.join("ui"))? {
+    if check_no_symlink_dir(&canon_root.join("clients"))?
+        && check_no_symlink_dir(&canon_root.join("clients/web"))?
+    {
         for sub in ALLOWED_UI_SUBDIRS {
-            let rel = format!("ui/{sub}");
+            let rel = format!("clients/web/{sub}");
             collect_allowlisted_tree(&canon_root, &canon_root.join(&rel), &rel, &mut files)?;
         }
         collect_shell_dist_modules(&canon_root, &mut files)?;
@@ -2114,7 +2116,7 @@ fn compose_release(
     let merged_manifest = if has_manifest_delta {
         let Some(ref bm) = base_manifest else {
             return Err(OverlayError::InvalidManifest(
-                "cannot merge manifest delta without base ui/dist/asset_manifest.json".to_string(),
+                "cannot merge manifest delta without base clients/web/dist/asset_manifest.json".to_string(),
             ));
         };
         let merged = merge_asset_manifests(bm, &deltas).map_err(OverlayError::Conflict)?;
@@ -3088,7 +3090,7 @@ fn compute_manifest_delta(
     let Some(base_m) = base_manifest else {
         if patch.manifest.is_some() {
             return Err(OverlayError::InvalidManifest(
-                "patch supplies ui/dist/asset_manifest.json, but base has no manifest".to_string(),
+                "patch supplies clients/web/dist/asset_manifest.json, but base has no manifest".to_string(),
             ));
         }
         return Ok(ManifestDelta::default());
@@ -3114,7 +3116,7 @@ fn compute_manifest_delta(
             if !patch.has_theme_ts {
                 return Err(OverlayError::IneligiblePatch {
                     patch_id: patch.id.clone(),
-                    reason: "manifest theme_bootstrap changed without a ui/theme .ts source file"
+                    reason: "manifest theme_bootstrap changed without a clients/web/theme .ts source file"
                         .to_string(),
                 });
             }
@@ -4092,16 +4094,16 @@ mod tests {
         theme_bootstrap: &str,
     ) -> OverlayAssetManifest {
         let mut map: BTreeMap<&str, &[u8]> = BTreeMap::from([
-            ("ui/dist/boot.css", b"body{margin:0}\n".as_slice()),
-            ("ui/dist/boot.js", b"export const boot=1;\n".as_slice()),
-            ("ui/dist/theme.css", b":root{--bg:#111}\n".as_slice()),
-            ("ui/components/button.css", b".btn{padding:4px}\n".as_slice()),
-            ("ui/components/badge.css", b".badge{padding:2px}\n".as_slice()),
-            ("ui/components/card.css", b".card{border:1px}\n".as_slice()),
-            ("ui/components/dist/button.js", b"export const btn=1;\n".as_slice()),
-            ("ui/components/dist/badge.js", b"export const badge=1;\n".as_slice()),
-            ("ui/core/transports/dist/store.js", b"export const store=1;\n".as_slice()),
-            ("ui/theme/dist/theme.js", b"export const theme=1;\n".as_slice()),
+            ("clients/web/dist/boot.css", b"body{margin:0}\n".as_slice()),
+            ("clients/web/dist/boot.js", b"export const boot=1;\n".as_slice()),
+            ("clients/web/dist/theme.css", b":root{--bg:#111}\n".as_slice()),
+            ("clients/web/components/button.css", b".btn{padding:4px}\n".as_slice()),
+            ("clients/web/components/badge.css", b".badge{padding:2px}\n".as_slice()),
+            ("clients/web/components/card.css", b".card{border:1px}\n".as_slice()),
+            ("clients/web/components/dist/button.js", b"export const btn=1;\n".as_slice()),
+            ("clients/web/components/dist/badge.js", b"export const badge=1;\n".as_slice()),
+            ("clients/web/core/transports/dist/store.js", b"export const store=1;\n".as_slice()),
+            ("clients/web/theme/dist/theme.js", b"export const theme=1;\n".as_slice()),
             ("packages/swarm/ui/feed.css", b".feed{gap:4px}\n".as_slice()),
             ("packages/swarm/ui/dist/feed.css", b".feed{gap:4px}\n".as_slice()),
             ("packages/swarm/ui/dist/feed.js", b"export const feed=1;\n".as_slice()),
@@ -4113,7 +4115,7 @@ mod tests {
         for (rel, bytes) in &pairs {
             write_file(root, rel, bytes);
         }
-        write_file(root, "ui/dist/llms.txt", b"# docs\n");
+        write_file(root, "clients/web/dist/llms.txt", b"# docs\n");
         let manifest = build_manifest_from_files(&pairs, theme_bootstrap, true);
         write_file(root, ASSET_MANIFEST_REL, &serialize_manifest(&manifest).unwrap());
         manifest
@@ -4151,9 +4153,9 @@ mod tests {
         let base_dir = tmp.path().join("base");
         let base_manifest = write_repo_tree(&base_dir, &[]);
         // Non-allowlisted files in a repo root must never be staged into the overlay.
-        write_file(&base_dir, "ui/dist/embedded_assets.in", b"&[]");
-        write_file(&base_dir, "ui/components/tsconfig.json", b"{}");
-        write_file(&base_dir, "ui/components/button.test.js", b"test()");
+        write_file(&base_dir, "clients/web/dist/embedded_assets.in", b"&[]");
+        write_file(&base_dir, "clients/web/components/tsconfig.json", b"{}");
+        write_file(&base_dir, "clients/web/components/button.test.js", b"test()");
         write_file(&base_dir, "core/src/lib.rs", b"fn main() {}");
 
         let assets_root = tmp.path().join("state/ui-assets");
@@ -4168,10 +4170,10 @@ mod tests {
 
         // Apply before set_base fails closed.
         let patch_dir = tmp.path().join("patch-btn");
-        write_repo_tree(&patch_dir, &[("ui/components/button.css", b".btn{padding:8px}\n")]);
+        write_repo_tree(&patch_dir, &[("clients/web/components/button.css", b".btn{padding:8px}\n")]);
         let err = stack
             .apply_at(
-                css_patch("task-1", "9f86d081884c7d65", &patch_dir, "ui/components/button.css", 2),
+                css_patch("task-1", "9f86d081884c7d65", &patch_dir, "clients/web/components/button.css", 2),
                 t0(),
                 ok_probe,
             )
@@ -4198,9 +4200,9 @@ mod tests {
                 fs::canonicalize(stack.lkg_path()).unwrap()
             );
         }
-        assert!(!assets_root.join("ui/dist/embedded_assets.in").exists());
-        assert!(!assets_root.join("ui/components/tsconfig.json").exists());
-        assert!(!assets_root.join("ui/components/button.test.js").exists());
+        assert!(!assets_root.join("clients/web/dist/embedded_assets.in").exists());
+        assert!(!assets_root.join("clients/web/components/tsconfig.json").exists());
+        assert!(!assets_root.join("clients/web/components/button.test.js").exists());
         assert!(!assets_root.join("core/src/lib.rs").exists());
 
         // Idempotent set_base does not bump generation or invoke health_probe.
@@ -4213,7 +4215,7 @@ mod tests {
         // Mismatched base_rev fails closed.
         let mismatch = stack
             .apply_at(
-                css_patch("task-1", "stale-rev", &patch_dir, "ui/components/button.css", 2),
+                css_patch("task-1", "stale-rev", &patch_dir, "clients/web/components/button.css", 2),
                 t0(),
                 ok_probe,
             )
@@ -4227,11 +4229,11 @@ mod tests {
         );
 
         // Apply patch with matching opaque revision and verify idempotent replay.
-        let p = css_patch("task-1", "rev/2026.12/r100", &patch_dir, "ui/components/button.css", 2);
+        let p = css_patch("task-1", "rev/2026.12/r100", &patch_dir, "clients/web/components/button.css", 2);
         let outcome = stack.apply_at(p.clone(), t0(), ok_probe).unwrap();
         assert!(outcome.applied);
         assert!(!outcome.already_active);
-        assert_eq!(read_text(&assets_root, "ui/components/button.css"), ".btn{padding:8px}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/button.css"), ".btn{padding:8px}\n");
         assert_eq!(outcome.status.patches.len(), 1);
         assert_eq!(outcome.status.patches[0].id, "task-1");
         assert_eq!(outcome.status.patches[0].source_lines, 2);
@@ -4273,29 +4275,29 @@ mod tests {
 
         // Patch A: core CSS change (with full rebuilt manifest against base).
         let dir_a = tmp.path().join("a");
-        write_repo_tree(&dir_a, &[("ui/components/button.css", b".btn{padding:12px}\n")]);
-        let patch_a = css_patch("patch-a", "sha-base", &dir_a, "ui/components/button.css", 3);
+        write_repo_tree(&dir_a, &[("clients/web/components/button.css", b".btn{padding:12px}\n")]);
+        let patch_a = css_patch("patch-a", "sha-base", &dir_a, "clients/web/components/button.css", 3);
 
         // Patch B: core TS change + nested sibling dist JS (with manifest against base).
         let dir_b = tmp.path().join("b");
         write_repo_tree(
             &dir_b,
-            &[("ui/core/transports/dist/store.js", b"export const store=2;\n")],
+            &[("clients/web/core/transports/dist/store.js", b"export const store=2;\n")],
         );
         let patch_b = OverlayPatch {
             id: "patch-b".to_string(),
             base_rev: "sha-base".to_string(),
             verified: true,
             verification_receipt: "rcpt-b".to_string(),
-            source_files: vec![PatchSourceFile::new("ui/core/transports/store.ts", 10, 4)],
+            source_files: vec![PatchSourceFile::new("clients/web/core/transports/store.ts", 10, 4)],
             changed_paths: vec![
-                "ui/core/transports/store.ts".to_string(),
-                "ui/core/transports/dist/store.js".to_string(),
+                "clients/web/core/transports/store.ts".to_string(),
+                "clients/web/core/transports/dist/store.js".to_string(),
                 ASSET_MANIFEST_REL.to_string(),
             ],
             assets_dir: dir_b.clone(),
             asset_paths: vec![
-                "ui/core/transports/dist/store.js".to_string(),
+                "clients/web/core/transports/dist/store.js".to_string(),
                 ASSET_MANIFEST_REL.to_string(),
             ],
             ttl: None,
@@ -4329,16 +4331,16 @@ mod tests {
 
         // Patch D: core CSS change omitting asset_manifest.json (auto-synthesizes manifest delta).
         let dir_d = tmp.path().join("d");
-        write_file(&dir_d, "ui/components/badge.css", b".badge{padding:6px}\n");
+        write_file(&dir_d, "clients/web/components/badge.css", b".badge{padding:6px}\n");
         let patch_d = OverlayPatch {
             id: "patch-d".to_string(),
             base_rev: "sha-base".to_string(),
             verified: true,
             verification_receipt: "rcpt-d".to_string(),
-            source_files: vec![PatchSourceFile::new("ui/components/badge.css", 1, 1)],
-            changed_paths: vec!["ui/components/badge.css".to_string()],
+            source_files: vec![PatchSourceFile::new("clients/web/components/badge.css", 1, 1)],
+            changed_paths: vec!["clients/web/components/badge.css".to_string()],
             assets_dir: dir_d,
-            asset_paths: vec!["ui/components/badge.css".to_string()],
+            asset_paths: vec!["clients/web/components/badge.css".to_string()],
             ttl: None,
             change_ref: None,
         };
@@ -4389,7 +4391,7 @@ mod tests {
             read_text(s1.assets_root(), "packages/swarm/ui/dist/feed.js"),
             "export const feed=2;\n"
         );
-        // Plugin assets must never leak into ui/dist/asset_manifest.json.
+        // Plugin assets must never leak into clients/web/dist/asset_manifest.json.
         assert!(merged.assets.keys().all(|k| k.starts_with("ui/")));
     }
 
@@ -4405,8 +4407,8 @@ mod tests {
         write_repo_tree(
             &dir_a,
             &[
-                ("ui/components/button.css", b".btn{color:red}\n"),
-                ("ui/dist/boot.js", b"export const boot='a';\n"),
+                ("clients/web/components/button.css", b".btn{color:red}\n"),
+                ("clients/web/dist/boot.js", b"export const boot='a';\n"),
             ],
         );
         stack
@@ -4417,14 +4419,14 @@ mod tests {
                     verified: true,
                     verification_receipt: "ok".to_string(),
                     source_files: vec![
-                        PatchSourceFile::new("ui/components/button.css", 1, 1),
-                        PatchSourceFile::new("ui/core/alpha.ts", 2, 0),
+                        PatchSourceFile::new("clients/web/components/button.css", 1, 1),
+                        PatchSourceFile::new("clients/web/core/alpha.ts", 2, 0),
                     ],
                     changed_paths: Vec::new(),
                     assets_dir: dir_a,
                     asset_paths: vec![
-                        "ui/components/button.css".to_string(),
-                        "ui/dist/boot.js".to_string(),
+                        "clients/web/components/button.css".to_string(),
+                        "clients/web/dist/boot.js".to_string(),
                         ASSET_MANIFEST_REL.to_string(),
                     ],
                     ttl: None,
@@ -4437,9 +4439,9 @@ mod tests {
 
         // Same CSS file conflict.
         let dir_b = tmp.path().join("b");
-        write_repo_tree(&dir_b, &[("ui/components/button.css", b".btn{color:blue}\n")]);
+        write_repo_tree(&dir_b, &[("clients/web/components/button.css", b".btn{color:blue}\n")]);
         let err = stack
-            .apply_at(css_patch("p-b", "r1", &dir_b, "ui/components/button.css", 1), t0(), ok_probe)
+            .apply_at(css_patch("p-b", "r1", &dir_b, "clients/web/components/button.css", 1), t0(), ok_probe)
             .unwrap_err();
         let OverlayError::Conflict(c) = err else {
             panic!("expected Conflict, got {err:?}");
@@ -4447,12 +4449,12 @@ mod tests {
         assert_eq!(c.incoming_patch_id, "p-b");
         assert!(c.items.contains(&OverlayConflictItem {
             kind: ConflictKind::SourceFile,
-            path: "ui/components/button.css".to_string(),
+            path: "clients/web/components/button.css".to_string(),
             existing_patch_id: "p-a".to_string(),
         }));
         assert!(c.items.contains(&OverlayConflictItem {
             kind: ConflictKind::AssetFile,
-            path: "ui/components/button.css".to_string(),
+            path: "clients/web/components/button.css".to_string(),
             existing_patch_id: "p-a".to_string(),
         }));
         assert!(c.items.contains(&OverlayConflictItem {
@@ -4461,9 +4463,9 @@ mod tests {
             existing_patch_id: "p-a".to_string(),
         }));
 
-        // Disjoint .ts sources that both emit packed ui/dist/boot.js must conflict.
+        // Disjoint .ts sources that both emit packed clients/web/dist/boot.js must conflict.
         let dir_c = tmp.path().join("c");
-        write_repo_tree(&dir_c, &[("ui/dist/boot.js", b"export const boot='c';\n")]);
+        write_repo_tree(&dir_c, &[("clients/web/dist/boot.js", b"export const boot='c';\n")]);
         let err = stack
             .apply_at(
                 OverlayPatch {
@@ -4471,11 +4473,11 @@ mod tests {
                     base_rev: "r1".to_string(),
                     verified: true,
                     verification_receipt: "ok".to_string(),
-                    source_files: vec![PatchSourceFile::new("ui/core/beta.ts", 2, 0)],
+                    source_files: vec![PatchSourceFile::new("clients/web/core/beta.ts", 2, 0)],
                     changed_paths: Vec::new(),
                     assets_dir: dir_c,
                     asset_paths: vec![
-                        "ui/dist/boot.js".to_string(),
+                        "clients/web/dist/boot.js".to_string(),
                         ASSET_MANIFEST_REL.to_string(),
                     ],
                     ttl: None,
@@ -4491,14 +4493,14 @@ mod tests {
         assert!(c
             .items
             .iter()
-            .any(|i| i.kind == ConflictKind::AssetFile && i.path == "ui/dist/boot.js"));
+            .any(|i| i.kind == ConflictKind::AssetFile && i.path == "clients/web/dist/boot.js"));
 
         // Same patch ID with different payload conflicts instead of silently overwriting.
         let dir_badge = tmp.path().join("badge");
-        write_repo_tree(&dir_badge, &[("ui/components/badge.css", b".badge{color:green}\n")]);
+        write_repo_tree(&dir_badge, &[("clients/web/components/badge.css", b".badge{color:green}\n")]);
         let err = stack
             .apply_at(
-                css_patch("p-a", "r1", &dir_badge, "ui/components/badge.css", 1),
+                css_patch("p-a", "r1", &dir_badge, "clients/web/components/badge.css", 1),
                 t0(),
                 ok_probe,
             )
@@ -4513,7 +4515,7 @@ mod tests {
 
         // Dual disk paths mapping to the same logical manifest key conflict.
         let dir_s1 = tmp.path().join("s1");
-        write_file(&dir_s1, "ui/core/transports/dist/store.js", b"export const s=1;\n");
+        write_file(&dir_s1, "clients/web/core/transports/dist/store.js", b"export const s=1;\n");
         stack
             .apply_at(
                 OverlayPatch {
@@ -4521,10 +4523,10 @@ mod tests {
                     base_rev: "r1".to_string(),
                     verified: true,
                     verification_receipt: "ok".to_string(),
-                    source_files: vec![PatchSourceFile::new("ui/core/transports/store.ts", 1, 0)],
+                    source_files: vec![PatchSourceFile::new("clients/web/core/transports/store.ts", 1, 0)],
                     changed_paths: Vec::new(),
                     assets_dir: dir_s1,
-                    asset_paths: vec!["ui/core/transports/dist/store.js".to_string()],
+                    asset_paths: vec!["clients/web/core/transports/dist/store.js".to_string()],
                     ttl: None,
                     change_ref: None,
                 },
@@ -4533,7 +4535,7 @@ mod tests {
             )
             .unwrap();
         let dir_s2 = tmp.path().join("s2");
-        write_file(&dir_s2, "ui/core/dist/transports/store.js", b"export const s=2;\n");
+        write_file(&dir_s2, "clients/web/core/dist/transports/store.js", b"export const s=2;\n");
         let err = stack
             .apply_at(
                 OverlayPatch {
@@ -4541,10 +4543,10 @@ mod tests {
                     base_rev: "r1".to_string(),
                     verified: true,
                     verification_receipt: "ok".to_string(),
-                    source_files: vec![PatchSourceFile::new("ui/core/transports/other.ts", 1, 0)],
+                    source_files: vec![PatchSourceFile::new("clients/web/core/transports/other.ts", 1, 0)],
                     changed_paths: Vec::new(),
                     assets_dir: dir_s2,
-                    asset_paths: vec!["ui/core/dist/transports/store.js".to_string()],
+                    asset_paths: vec!["clients/web/core/dist/transports/store.js".to_string()],
                     ttl: None,
                     change_ref: None,
                 },
@@ -4563,7 +4565,7 @@ mod tests {
         let dir_t1 = tmp.path().join("t1");
         write_repo_tree_with_bootstrap(
             &dir_t1,
-            &[("ui/theme/dist/theme.js", b"export const theme=2;\n")],
+            &[("clients/web/theme/dist/theme.js", b"export const theme=2;\n")],
             "(()=>{/*imp:theme:v2*/})();",
         );
         stack
@@ -4573,11 +4575,11 @@ mod tests {
                     base_rev: "r1".to_string(),
                     verified: true,
                     verification_receipt: "ok".to_string(),
-                    source_files: vec![PatchSourceFile::new("ui/theme/theme.ts", 2, 1)],
+                    source_files: vec![PatchSourceFile::new("clients/web/theme/theme.ts", 2, 1)],
                     changed_paths: Vec::new(),
                     assets_dir: dir_t1,
                     asset_paths: vec![
-                        "ui/theme/dist/theme.js".to_string(),
+                        "clients/web/theme/dist/theme.js".to_string(),
                         ASSET_MANIFEST_REL.to_string(),
                     ],
                     ttl: None,
@@ -4590,7 +4592,7 @@ mod tests {
         let dir_t2 = tmp.path().join("t2");
         write_repo_tree_with_bootstrap(
             &dir_t2,
-            &[("ui/components/dist/badge.js", b"export const badge=2;\n")],
+            &[("clients/web/components/dist/badge.js", b"export const badge=2;\n")],
             "(()=>{/*imp:theme:v3*/})();",
         );
         let err = stack
@@ -4600,11 +4602,11 @@ mod tests {
                     base_rev: "r1".to_string(),
                     verified: true,
                     verification_receipt: "ok".to_string(),
-                    source_files: vec![PatchSourceFile::new("ui/theme/index.ts", 1, 0)],
+                    source_files: vec![PatchSourceFile::new("clients/web/theme/index.ts", 1, 0)],
                     changed_paths: Vec::new(),
                     assets_dir: dir_t2,
                     asset_paths: vec![
-                        "ui/components/dist/badge.js".to_string(),
+                        "clients/web/components/dist/badge.js".to_string(),
                         ASSET_MANIFEST_REL.to_string(),
                     ],
                     ttl: None,
@@ -4620,7 +4622,7 @@ mod tests {
         assert!(c.items.iter().any(|i| i.kind == ConflictKind::ThemeBootstrap));
 
         // Active state remained untouched by rejected conflicts.
-        assert_eq!(read_text(stack.assets_root(), "ui/components/button.css"), ".btn{color:red}\n");
+        assert_eq!(read_text(stack.assets_root(), "clients/web/components/button.css"), ".btn{color:red}\n");
     }
 
     #[test]
@@ -4632,16 +4634,16 @@ mod tests {
         stack.set_base("r1", &base_dir, ok_probe).unwrap();
 
         let pdir = tmp.path().join("p");
-        write_repo_tree(&pdir, &[("ui/components/button.css", b".btn{padding:9px}\n")]);
+        write_repo_tree(&pdir, &[("clients/web/components/button.css", b".btn{padding:9px}\n")]);
 
         // Unverified / blank receipt.
-        let mut unverified = css_patch("u1", "r1", &pdir, "ui/components/button.css", 1);
+        let mut unverified = css_patch("u1", "r1", &pdir, "clients/web/components/button.css", 1);
         unverified.verified = false;
         assert!(matches!(
             stack.apply_at(unverified, t0(), ok_probe),
             Err(OverlayError::UnverifiedPatch { .. })
         ));
-        let mut blank_rcpt = css_patch("u2", "r1", &pdir, "ui/components/button.css", 1);
+        let mut blank_rcpt = css_patch("u2", "r1", &pdir, "clients/web/components/button.css", 1);
         blank_rcpt.verification_receipt = "   ".to_string();
         assert!(matches!(
             stack.apply_at(blank_rcpt, t0(), ok_probe),
@@ -4649,8 +4651,8 @@ mod tests {
         ));
 
         // Line cap: 81 rejected, overflow rejected, 0 rejected, exact 80 accepted.
-        let mut too_big = css_patch("big", "r1", &pdir, "ui/components/button.css", 1);
-        too_big.source_files = vec![PatchSourceFile::new("ui/components/button.css", 50, 31)];
+        let mut too_big = css_patch("big", "r1", &pdir, "clients/web/components/button.css", 1);
+        too_big.source_files = vec![PatchSourceFile::new("clients/web/components/button.css", 50, 31)];
         assert_eq!(
             stack.apply_at(too_big, t0(), ok_probe).unwrap_err(),
             OverlayError::PatchTooLarge {
@@ -4659,14 +4661,14 @@ mod tests {
                 max_lines: 80,
             }
         );
-        let mut overflow = css_patch("ovf", "r1", &pdir, "ui/components/button.css", 1);
+        let mut overflow = css_patch("ovf", "r1", &pdir, "clients/web/components/button.css", 1);
         overflow.source_files =
-            vec![PatchSourceFile::new("ui/components/button.css", usize::MAX, 1)];
+            vec![PatchSourceFile::new("clients/web/components/button.css", usize::MAX, 1)];
         assert!(matches!(
             stack.apply_at(overflow, t0(), ok_probe),
             Err(OverlayError::PatchTooLarge { .. })
         ));
-        let zero = css_patch("zero", "r1", &pdir, "ui/components/button.css", 0);
+        let zero = css_patch("zero", "r1", &pdir, "clients/web/components/button.css", 0);
         assert!(matches!(
             stack.apply_at(zero, t0(), ok_probe),
             Err(OverlayError::IneligiblePatch { .. })
@@ -4675,17 +4677,17 @@ mod tests {
         // Rust and non-.css/.ts source files rejected.
         for bad_src in [
             "packages/flywheel/src/lib.rs",
-            "ui/src/server.rs",
-            "ui/components/button.html",
-            "ui/components/icon.svg",
-            "ui/components/button.js",
-            "ui/components/button.d.ts",
-            "ui/components/button.tsx",
-            "ui/components/button.test.ts",
-            "ui/components/dist/button.css",
+            "clients/web/src/server.rs",
+            "clients/web/components/button.html",
+            "clients/web/components/icon.svg",
+            "clients/web/components/button.js",
+            "clients/web/components/button.d.ts",
+            "clients/web/components/button.tsx",
+            "clients/web/components/button.test.ts",
+            "clients/web/components/dist/button.css",
             "packages/swarm/Cargo.toml",
         ] {
-            let mut p = css_patch("bad-src", "r1", &pdir, "ui/components/button.css", 1);
+            let mut p = css_patch("bad-src", "r1", &pdir, "clients/web/components/button.css", 1);
             p.source_files.push(PatchSourceFile::new(bad_src, 1, 0));
             p.changed_paths.clear();
             assert!(
@@ -4699,9 +4701,9 @@ mod tests {
 
         // Undeclared Rust/config/test file in changed_paths rejected.
         for extra in
-            ["core/src/lib.rs", "ui/dist/embedded_assets.in", "ui/tests/invariants.test.ts"]
+            ["core/src/lib.rs", "clients/web/dist/embedded_assets.in", "clients/web/tests/invariants.test.ts"]
         {
-            let mut p = css_patch("extra", "r1", &pdir, "ui/components/button.css", 1);
+            let mut p = css_patch("extra", "r1", &pdir, "clients/web/components/button.css", 1);
             p.changed_paths.push(extra.to_string());
             assert!(
                 matches!(
@@ -4713,15 +4715,15 @@ mod tests {
         }
 
         // Cross-scope JS without matching .ts source and undeclared non-dist CSS rejected.
-        let mut orphan_js = css_patch("orphan-js", "r1", &pdir, "ui/components/button.css", 1);
-        orphan_js.asset_paths.push("ui/components/dist/button.js".to_string());
+        let mut orphan_js = css_patch("orphan-js", "r1", &pdir, "clients/web/components/button.css", 1);
+        orphan_js.asset_paths.push("clients/web/components/dist/button.js".to_string());
         orphan_js.changed_paths.clear();
         assert!(matches!(
             stack.apply_at(orphan_js, t0(), ok_probe),
             Err(OverlayError::IneligiblePatch { .. })
         ));
-        let mut undeclared_css = css_patch("undec", "r1", &pdir, "ui/components/button.css", 1);
-        undeclared_css.asset_paths.push("ui/components/badge.css".to_string());
+        let mut undeclared_css = css_patch("undec", "r1", &pdir, "clients/web/components/button.css", 1);
+        undeclared_css.asset_paths.push("clients/web/components/badge.css".to_string());
         undeclared_css.changed_paths.clear();
         assert!(matches!(
             stack.apply_at(undeclared_css, t0(), ok_probe),
@@ -4730,7 +4732,7 @@ mod tests {
 
         // Manifest deleting a base asset or changing an unstaged key is rejected.
         let del_dir = tmp.path().join("del");
-        let mut del_m = write_repo_tree(&del_dir, &[("ui/components/button.css", b".btn{a:1}\n")]);
+        let mut del_m = write_repo_tree(&del_dir, &[("clients/web/components/button.css", b".btn{a:1}\n")]);
         del_m.assets.remove("ui/components/card.css");
         let h = compute_asset_manifest_hash(&del_m.assets);
         del_m.asset_manifest_hash = h.clone();
@@ -4738,7 +4740,7 @@ mod tests {
         write_file(&del_dir, ASSET_MANIFEST_REL, &serialize_manifest(&del_m).unwrap());
         assert!(matches!(
             stack.apply_at(
-                css_patch("del", "r1", &del_dir, "ui/components/button.css", 1),
+                css_patch("del", "r1", &del_dir, "clients/web/components/button.css", 1),
                 t0(),
                 ok_probe
             ),
@@ -4746,11 +4748,11 @@ mod tests {
         ));
 
         let mismatch_dir = tmp.path().join("mm");
-        write_repo_tree(&mismatch_dir, &[("ui/components/button.css", b".btn{a:1}\n")]);
-        write_file(&mismatch_dir, "ui/components/button.css", b".btn{a:2}\n");
+        write_repo_tree(&mismatch_dir, &[("clients/web/components/button.css", b".btn{a:1}\n")]);
+        write_file(&mismatch_dir, "clients/web/components/button.css", b".btn{a:2}\n");
         assert!(matches!(
             stack.apply_at(
-                css_patch("mm", "r1", &mismatch_dir, "ui/components/button.css", 1),
+                css_patch("mm", "r1", &mismatch_dir, "clients/web/components/button.css", 1),
                 t0(),
                 ok_probe
             ),
@@ -4758,8 +4760,8 @@ mod tests {
         ));
 
         // Exact 80-line patch succeeds.
-        let mut exact = css_patch("exact-80", "r1", &pdir, "ui/components/button.css", 1);
-        exact.source_files = vec![PatchSourceFile::new("ui/components/button.css", 45, 35)];
+        let mut exact = css_patch("exact-80", "r1", &pdir, "clients/web/components/button.css", 1);
+        exact.source_files = vec![PatchSourceFile::new("clients/web/components/button.css", 45, 35)];
         let out = stack.apply_at(exact, t0(), ok_probe).unwrap();
         assert!(out.applied);
         assert_eq!(out.status.patches[0].source_lines, 80);
@@ -4777,28 +4779,28 @@ mod tests {
         stack.set_base("r1", &base_dir, ok_probe).unwrap();
 
         let pdir = tmp.path().join("p");
-        write_repo_tree(&pdir, &[("ui/components/button.css", b".btn{x:1}\n")]);
+        write_repo_tree(&pdir, &[("clients/web/components/button.css", b".btn{x:1}\n")]);
 
         for bad_path in [
             "/etc/passwd",
             "../outside/secret.css",
-            "ui/components/../../outside/secret.css",
-            "ui/components/./button.css",
-            "ui/components/.hidden.css",
-            "ui/components\\button.css",
-            "ui/components/button.css\0",
-            "ui/components/",
-            "ui/dist/embedded_assets.in",
-            "ui/dist/custom-elements.json",
-            "ui/gallery/index.css",
-            "ui/components/node_modules/a.css",
-            "ui/components/icon.svg",
-            "ui/components/button.rs",
-            "ui/components/dist/dist/button.js",
+            "clients/web/components/../../outside/secret.css",
+            "clients/web/components/./button.css",
+            "clients/web/components/.hidden.css",
+            "clients/web/components\\button.css",
+            "clients/web/components/button.css\0",
+            "clients/web/components/",
+            "clients/web/dist/embedded_assets.in",
+            "clients/web/dist/custom-elements.json",
+            "clients/web/gallery/index.css",
+            "clients/web/components/node_modules/a.css",
+            "clients/web/components/icon.svg",
+            "clients/web/components/button.rs",
+            "clients/web/components/dist/dist/button.js",
             "packages/swarm/src/lib.rs",
             "packages/swarm/assets/logo.png",
         ] {
-            let mut p = css_patch("trav", "r1", &pdir, "ui/components/button.css", 1);
+            let mut p = css_patch("trav", "r1", &pdir, "clients/web/components/button.css", 1);
             p.asset_paths = vec![bad_path.to_string()];
             p.changed_paths.clear();
             let err = stack.apply_at(p, t0(), ok_probe).unwrap_err();
@@ -4812,14 +4814,14 @@ mod tests {
         {
             // Symlinked patch asset file escaping root.
             let sym_file_dir = tmp.path().join("sym-file");
-            fs::create_dir_all(sym_file_dir.join("ui/components")).unwrap();
+            fs::create_dir_all(sym_file_dir.join("clients/web/components")).unwrap();
             std::os::unix::fs::symlink(
                 outside.join("secret.css"),
-                sym_file_dir.join("ui/components/button.css"),
+                sym_file_dir.join("clients/web/components/button.css"),
             )
             .unwrap();
-            let mut p = css_patch("sym-f", "r1", &sym_file_dir, "ui/components/button.css", 1);
-            p.asset_paths = vec!["ui/components/button.css".to_string()];
+            let mut p = css_patch("sym-f", "r1", &sym_file_dir, "clients/web/components/button.css", 1);
+            p.asset_paths = vec!["clients/web/components/button.css".to_string()];
             p.changed_paths.clear();
             assert!(matches!(
                 stack.apply_at(p, t0(), ok_probe),
@@ -4828,10 +4830,10 @@ mod tests {
 
             // Symlinked intermediate directory escaping root.
             let sym_dir = tmp.path().join("sym-dir");
-            fs::create_dir_all(sym_dir.join("ui")).unwrap();
-            std::os::unix::fs::symlink(&outside, sym_dir.join("ui/components")).unwrap();
-            let mut p = css_patch("sym-d", "r1", &sym_dir, "ui/components/secret.css", 1);
-            p.asset_paths = vec!["ui/components/secret.css".to_string()];
+            fs::create_dir_all(sym_dir.join("clients/web")).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_dir.join("clients/web/components")).unwrap();
+            let mut p = css_patch("sym-d", "r1", &sym_dir, "clients/web/components/secret.css", 1);
+            p.asset_paths = vec!["clients/web/components/secret.css".to_string()];
             p.changed_paths.clear();
             assert!(matches!(
                 stack.apply_at(p, t0(), ok_probe),
@@ -4843,7 +4845,7 @@ mod tests {
             write_repo_tree(&sym_base, &[]);
             std::os::unix::fs::symlink(
                 outside.join("secret.css"),
-                sym_base.join("ui/components/leak.css"),
+                sym_base.join("clients/web/components/leak.css"),
             )
             .unwrap();
             assert!(matches!(
@@ -4854,7 +4856,7 @@ mod tests {
 
         // Invalid patch IDs rejected.
         for bad_id in ["", "../escape", "a/b", ".hidden", "has space"] {
-            let p = css_patch(bad_id, "r1", &pdir, "ui/components/button.css", 1);
+            let p = css_patch(bad_id, "r1", &pdir, "clients/web/components/button.css", 1);
             assert!(matches!(
                 stack.apply_at(p, t0(), ok_probe),
                 Err(OverlayError::InvalidPatchId(_))
@@ -4873,7 +4875,7 @@ mod tests {
         // First set_base failing probe rolls back to Embedded (no symlink left behind).
         let err = stack
             .set_base("r1", &base_dir, |live| {
-                assert_eq!(read_text(live, "ui/components/button.css"), ".btn{padding:4px}\n");
+                assert_eq!(read_text(live, "clients/web/components/button.css"), ".btn{padding:4px}\n");
                 Err("503 unhealthy".to_string())
             })
             .unwrap_err();
@@ -4895,14 +4897,14 @@ mod tests {
         let base_release = base_st.active_release.clone().unwrap();
 
         let bad_dir = tmp.path().join("bad");
-        write_repo_tree(&bad_dir, &[("ui/components/button.css", b".btn{broken:1}\n")]);
+        write_repo_tree(&bad_dir, &[("clients/web/components/button.css", b".btn{broken:1}\n")]);
         let err = stack
             .apply_at(
-                css_patch("bad-1", "r1", &bad_dir, "ui/components/button.css", 1),
+                css_patch("bad-1", "r1", &bad_dir, "clients/web/components/button.css", 1),
                 t0(),
                 |live| {
                     // Probe sees the candidate live before rejecting it.
-                    assert_eq!(read_text(live, "ui/components/button.css"), ".btn{broken:1}\n");
+                    assert_eq!(read_text(live, "clients/web/components/button.css"), ".btn{broken:1}\n");
                     // LKG still points to the verified base release during probe.
                     assert_eq!(fs::canonicalize(stack.lkg_path()).unwrap(), base_release);
                     Err("console error".to_string())
@@ -4920,7 +4922,7 @@ mod tests {
         );
         assert_eq!(fs::canonicalize(&assets_root).unwrap(), base_release);
         assert_eq!(fs::canonicalize(stack.lkg_path()).unwrap(), base_release);
-        assert_eq!(read_text(&assets_root, "ui/components/button.css"), ".btn{padding:4px}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/button.css"), ".btn{padding:4px}\n");
         let st = stack.status_at(t0()).unwrap();
         assert!(st.patches.is_empty());
         assert_eq!(st.generation, base_st.generation);
@@ -4929,14 +4931,14 @@ mod tests {
         // Panicking health_probe also rolls back cleanly via RAII guard and cleans staged dirs.
         let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = stack.apply_at(
-                css_patch("panic-1", "r1", &bad_dir, "ui/components/button.css", 1),
+                css_patch("panic-1", "r1", &bad_dir, "clients/web/components/button.css", 1),
                 t0(),
                 |_| panic!("probe boom"),
             );
         }));
         assert!(panic_res.is_err());
         assert_eq!(fs::canonicalize(&assets_root).unwrap(), base_release);
-        assert_eq!(read_text(&assets_root, "ui/components/button.css"), ".btn{padding:4px}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/button.css"), ".btn{padding:4px}\n");
         assert!(stack.status_at(t0()).unwrap().patches.is_empty());
         assert_eq!(fs::read_dir(stack.state_dir().join(PATCHES_DIR)).unwrap().count(), 0);
         assert_eq!(fs::read_dir(stack.state_dir().join(RELEASES_DIR)).unwrap().count(), 1);
@@ -4953,18 +4955,18 @@ mod tests {
         let dir_a = tmp.path().join("a");
         let dir_b = tmp.path().join("b");
         let dir_c = tmp.path().join("c");
-        write_repo_tree(&dir_a, &[("ui/components/button.css", b".btn{v:a}\n")]);
-        write_repo_tree(&dir_b, &[("ui/components/badge.css", b".badge{v:b}\n")]);
-        write_repo_tree(&dir_c, &[("ui/components/card.css", b".card{v:c}\n")]);
+        write_repo_tree(&dir_a, &[("clients/web/components/button.css", b".btn{v:a}\n")]);
+        write_repo_tree(&dir_b, &[("clients/web/components/badge.css", b".badge{v:b}\n")]);
+        write_repo_tree(&dir_c, &[("clients/web/components/card.css", b".card{v:c}\n")]);
 
         stack
-            .apply_at(css_patch("a", "r1", &dir_a, "ui/components/button.css", 1), t0(), ok_probe)
+            .apply_at(css_patch("a", "r1", &dir_a, "clients/web/components/button.css", 1), t0(), ok_probe)
             .unwrap();
         stack
-            .apply_at(css_patch("b", "r1", &dir_b, "ui/components/badge.css", 1), t0(), ok_probe)
+            .apply_at(css_patch("b", "r1", &dir_b, "clients/web/components/badge.css", 1), t0(), ok_probe)
             .unwrap();
         stack
-            .apply_at(css_patch("c", "r1", &dir_c, "ui/components/card.css", 1), t0(), ok_probe)
+            .apply_at(css_patch("c", "r1", &dir_c, "clients/web/components/card.css", 1), t0(), ok_probe)
             .unwrap();
 
         // Revert middle patch b (e.g. async review/submit failed).
@@ -4972,12 +4974,12 @@ mod tests {
         assert!(rev.reverted);
         let ids: Vec<&str> = rev.status.patches.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "c"]);
-        assert_eq!(read_text(stack.assets_root(), "ui/components/button.css"), ".btn{v:a}\n");
+        assert_eq!(read_text(stack.assets_root(), "clients/web/components/button.css"), ".btn{v:a}\n");
         assert_eq!(
-            read_text(stack.assets_root(), "ui/components/badge.css"),
+            read_text(stack.assets_root(), "clients/web/components/badge.css"),
             ".badge{padding:2px}\n"
         );
-        assert_eq!(read_text(stack.assets_root(), "ui/components/card.css"), ".card{v:c}\n");
+        assert_eq!(read_text(stack.assets_root(), "clients/web/components/card.css"), ".card{v:c}\n");
 
         let m = read_manifest(stack.assets_root());
         assert_eq!(m.assets["ui/components/badge.css"], base_m.assets["ui/components/badge.css"]);
@@ -5007,14 +5009,14 @@ mod tests {
 
         let dir_a = tmp.path().join("a");
         let dir_b = tmp.path().join("b");
-        write_repo_tree(&dir_a, &[("ui/components/button.css", b".btn{ttl:short}\n")]);
-        write_repo_tree(&dir_b, &[("ui/components/badge.css", b".badge{ttl:long}\n")]);
+        write_repo_tree(&dir_a, &[("clients/web/components/button.css", b".btn{ttl:short}\n")]);
+        write_repo_tree(&dir_b, &[("clients/web/components/badge.css", b".badge{ttl:long}\n")]);
 
         // Zero and > MAX_OVERLAY_TTL are rejected.
         for bad_ttl in
             [Duration::ZERO, Duration::from_nanos(500), MAX_OVERLAY_TTL + Duration::from_secs(1)]
         {
-            let mut p = css_patch("bad-ttl", "r1", &dir_a, "ui/components/button.css", 1);
+            let mut p = css_patch("bad-ttl", "r1", &dir_a, "clients/web/components/button.css", 1);
             p.ttl = Some(bad_ttl);
             assert!(matches!(
                 stack.apply_at(p, t0(), ok_probe),
@@ -5022,9 +5024,9 @@ mod tests {
             ));
         }
 
-        let mut short = css_patch("short", "r1", &dir_a, "ui/components/button.css", 1);
+        let mut short = css_patch("short", "r1", &dir_a, "clients/web/components/button.css", 1);
         short.ttl = Some(Duration::from_secs(60));
-        let mut long = css_patch("long", "r1", &dir_b, "ui/components/badge.css", 1);
+        let mut long = css_patch("long", "r1", &dir_b, "clients/web/components/badge.css", 1);
         long.ttl = Some(Duration::from_secs(600));
         stack.apply_at(short, t0(), ok_probe).unwrap();
         stack.apply_at(long, t0(), ok_probe).unwrap();
@@ -5045,17 +5047,17 @@ mod tests {
         let r1 = stack.expire_stale(t0() + Duration::from_secs(60), ok_probe).unwrap();
         assert_eq!(r1.expired_patch_ids, vec!["short"]);
         assert_eq!(
-            read_text(stack.assets_root(), "ui/components/button.css"),
+            read_text(stack.assets_root(), "clients/web/components/button.css"),
             ".btn{padding:4px}\n"
         );
-        assert_eq!(read_text(stack.assets_root(), "ui/components/badge.css"), ".badge{ttl:long}\n");
+        assert_eq!(read_text(stack.assets_root(), "clients/web/components/badge.css"), ".badge{ttl:long}\n");
 
         // Later: long expires too.
         let r2 = stack.expire_stale(t0() + Duration::from_secs(600), ok_probe).unwrap();
         assert_eq!(r2.expired_patch_ids, vec!["long"]);
         assert!(r2.status.patches.is_empty());
         assert_eq!(
-            read_text(stack.assets_root(), "ui/components/badge.css"),
+            read_text(stack.assets_root(), "clients/web/components/badge.css"),
             ".badge{padding:2px}\n"
         );
     }
@@ -5070,10 +5072,10 @@ mod tests {
 
         // p-absorbed: will match HEAD byte-for-byte.
         let dir_abs = tmp.path().join("abs");
-        write_repo_tree(&dir_abs, &[("ui/components/button.css", b".btn{landed:1}\n")]);
+        write_repo_tree(&dir_abs, &[("clients/web/components/button.css", b".btn{landed:1}\n")]);
         stack
             .apply_at(
-                css_patch("p-absorbed", "r1", &dir_abs, "ui/components/button.css", 1),
+                css_patch("p-absorbed", "r1", &dir_abs, "clients/web/components/button.css", 1),
                 t0(),
                 ok_probe,
             )
@@ -5081,10 +5083,10 @@ mod tests {
 
         // p-disjoint: untouched by HEAD, should stay active above r2.
         let dir_dis = tmp.path().join("dis");
-        write_repo_tree(&dir_dis, &[("ui/components/badge.css", b".badge{pending:1}\n")]);
+        write_repo_tree(&dir_dis, &[("clients/web/components/badge.css", b".badge{pending:1}\n")]);
         stack
             .apply_at(
-                css_patch("p-disjoint", "r1", &dir_dis, "ui/components/badge.css", 1),
+                css_patch("p-disjoint", "r1", &dir_dis, "clients/web/components/badge.css", 1),
                 t0(),
                 ok_probe,
             )
@@ -5092,10 +5094,10 @@ mod tests {
 
         // p-conflict: HEAD changed card.css differently -> HEAD wins, patch archived.
         let dir_conf = tmp.path().join("conf");
-        write_repo_tree(&dir_conf, &[("ui/components/card.css", b".card{overlay:1}\n")]);
+        write_repo_tree(&dir_conf, &[("clients/web/components/card.css", b".card{overlay:1}\n")]);
         stack
             .apply_at(
-                css_patch("p-conflict", "r1", &dir_conf, "ui/components/card.css", 1),
+                css_patch("p-conflict", "r1", &dir_conf, "clients/web/components/card.css", 1),
                 t0(),
                 ok_probe,
             )
@@ -5131,8 +5133,8 @@ mod tests {
         write_repo_tree(
             &head_dir,
             &[
-                ("ui/components/button.css", b".btn{landed:1}\n"),
-                ("ui/components/card.css", b".card{head:2}\n"),
+                ("clients/web/components/button.css", b".btn{landed:1}\n"),
+                ("clients/web/components/card.css", b".card{head:2}\n"),
                 ("packages/swarm/ui/feed.css", b".feed{part:1}\n"),
             ],
         );
@@ -5161,12 +5163,12 @@ mod tests {
         assert_eq!(yielded_ids, vec!["p-conflict", "p-partial"]);
 
         // Live files: HEAD for absorbed/conflict/partial, overlay for disjoint.
-        assert_eq!(read_text(stack.assets_root(), "ui/components/button.css"), ".btn{landed:1}\n");
+        assert_eq!(read_text(stack.assets_root(), "clients/web/components/button.css"), ".btn{landed:1}\n");
         assert_eq!(
-            read_text(stack.assets_root(), "ui/components/badge.css"),
+            read_text(stack.assets_root(), "clients/web/components/badge.css"),
             ".badge{pending:1}\n"
         );
-        assert_eq!(read_text(stack.assets_root(), "ui/components/card.css"), ".card{head:2}\n");
+        assert_eq!(read_text(stack.assets_root(), "clients/web/components/card.css"), ".card{head:2}\n");
         assert_eq!(
             read_text(stack.assets_root(), "packages/swarm/ui/dist/feed.css"),
             ".feed{gap:4px}\n"
@@ -5185,14 +5187,14 @@ mod tests {
         // Yielded patch bytes and metadata are preserved verbatim on disk.
         let conf_y = report.yielded.iter().find(|y| y.patch_id == "p-conflict").unwrap();
         assert_eq!(
-            read_text(&conf_y.archive_dir, "files/ui/components/card.css"),
+            read_text(&conf_y.archive_dir, "files/clients/web/components/card.css"),
             ".card{overlay:1}\n"
         );
         let meta: YieldedArchiveMeta =
             serde_json::from_slice(&fs::read(conf_y.archive_dir.join("meta.json")).unwrap())
                 .unwrap();
         assert_eq!(meta.head_rev, "r2");
-        assert!(meta.conflicting_paths.contains(&"ui/components/card.css".to_string()));
+        assert!(meta.conflicting_paths.contains(&"clients/web/components/card.css".to_string()));
 
         // Reconciling again against the same (r2, head_dir) is an idempotent no-op.
         let noop = stack
@@ -5208,9 +5210,9 @@ mod tests {
         write_repo_tree(
             &head3,
             &[
-                ("ui/components/button.css", b".btn{landed:1}\n"),
-                ("ui/components/badge.css", b".badge{pending:1}\n"),
-                ("ui/components/card.css", b".card{head:2}\n"),
+                ("clients/web/components/button.css", b".btn{landed:1}\n"),
+                ("clients/web/components/badge.css", b".badge{pending:1}\n"),
+                ("clients/web/components/card.css", b".card{head:2}\n"),
                 ("packages/swarm/ui/feed.css", b".feed{part:1}\n"),
             ],
         );
@@ -5232,9 +5234,9 @@ mod tests {
 
         // Concurrent disjoint applies across independent UiOverlayStack instances (separate FDs).
         let specs = [
-            ("p-btn", "ui/components/button.css", b".btn{c:1}\n".as_slice()),
-            ("p-badge", "ui/components/badge.css", b".badge{c:2}\n".as_slice()),
-            ("p-card", "ui/components/card.css", b".card{c:3}\n".as_slice()),
+            ("p-btn", "clients/web/components/button.css", b".btn{c:1}\n".as_slice()),
+            ("p-badge", "clients/web/components/badge.css", b".badge{c:2}\n".as_slice()),
+            ("p-card", "clients/web/components/card.css", b".card{c:3}\n".as_slice()),
         ];
         let mut patches = Vec::new();
         for (id, rel, body) in specs {
@@ -5271,9 +5273,9 @@ mod tests {
         assert_eq!(max_concurrent_probes.load(Ordering::SeqCst), 1);
         let st = stack.status_at(t0()).unwrap();
         assert_eq!(st.patches.len(), 3);
-        assert_eq!(read_text(&assets_root, "ui/components/button.css"), ".btn{c:1}\n");
-        assert_eq!(read_text(&assets_root, "ui/components/badge.css"), ".badge{c:2}\n");
-        assert_eq!(read_text(&assets_root, "ui/components/card.css"), ".card{c:3}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/button.css"), ".btn{c:1}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/badge.css"), ".badge{c:2}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/card.css"), ".card{c:3}\n");
 
         // External exclusive flock triggers typed LockBusy after configured timeout.
         let lock_file = OpenOptions::new().read(true).write(true).open(stack.lock_path()).unwrap();
@@ -5321,15 +5323,15 @@ mod tests {
         // Commit base + one patch.
         stack.set_base("r1", &base_dir, ok_probe).unwrap();
         let pdir = tmp.path().join("p1");
-        write_repo_tree(&pdir, &[("ui/components/button.css", b".btn{ok:1}\n")]);
+        write_repo_tree(&pdir, &[("clients/web/components/button.css", b".btn{ok:1}\n")]);
         let applied = stack
-            .apply_at(css_patch("p1", "r1", &pdir, "ui/components/button.css", 1), t0(), ok_probe)
+            .apply_at(css_patch("p1", "r1", &pdir, "clients/web/components/button.css", 1), t0(), ok_probe)
             .unwrap();
         let committed_rel = applied.status.active_release.unwrap();
 
         // 2. Crash after swapping assets_root to uncommitted candidate + staging debris + stale .lkg.
         let uncommitted = paths.release_dir("gen-00000099-0000000000000000");
-        write_file(&uncommitted, "ui/components/button.css", b".btn{uncommitted:1}\n");
+        write_file(&uncommitted, "clients/web/components/button.css", b".btn{uncommitted:1}\n");
         let staging_rel = paths.releases_dir.join(".staging.crash.1");
         let staging_patch = paths.patches_dir.join(".staging.crash.2");
         let orphan_patch = paths.patches_dir.join("orphanpatchkey");
@@ -5351,7 +5353,7 @@ mod tests {
         assert!(!rep.recomposed_active_release);
         assert_eq!(fs::canonicalize(&assets_root).unwrap(), committed_rel);
         assert_eq!(fs::canonicalize(stack.lkg_path()).unwrap(), committed_rel);
-        assert_eq!(read_text(&assets_root, "ui/components/button.css"), ".btn{ok:1}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/button.css"), ".btn{ok:1}\n");
         assert!(!uncommitted.exists());
         assert!(!staging_rel.exists());
         assert!(!staging_patch.exists());
@@ -5370,12 +5372,12 @@ mod tests {
         assert!(!stack.status_at(t0()).unwrap().needs_recovery);
 
         // 4. Deleted/corrupted active release is recomposed from immutable base + patch snapshots.
-        fs::write(committed_rel.join("ui/components/button.css"), b"tampered").unwrap();
+        fs::write(committed_rel.join("clients/web/components/button.css"), b"tampered").unwrap();
         let rep = stack.recover().unwrap();
         assert!(rep.recomposed_active_release);
         assert!(rep.restored_assets_link);
         assert!(rep.restored_lkg_link);
-        assert_eq!(read_text(&assets_root, "ui/components/button.css"), ".btn{ok:1}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/button.css"), ".btn{ok:1}\n");
         assert!(!stack.recover().unwrap().repaired());
     }
 
@@ -5402,7 +5404,7 @@ mod tests {
         .is_err());
         assert!(UiOverlayStack::with_config(
             tmp.path().join("x/ui-assets"),
-            UiOverlayConfig { plugin_roots: vec!["ui/extra".to_string()], ..Default::default() }
+            UiOverlayConfig { plugin_roots: vec!["clients/web/extra".to_string()], ..Default::default() }
         )
         .is_err());
 
@@ -5413,7 +5415,7 @@ mod tests {
             ..Default::default()
         };
         let assets_root = tmp.path().join("state/ui-assets");
-        write_file(&assets_root, "ui/components/legacy.css", b".legacy{ok:1}\n");
+        write_file(&assets_root, "clients/web/components/legacy.css", b".legacy{ok:1}\n");
 
         let base_dir = tmp.path().join("base");
         write_repo_tree(&base_dir, &[]);
@@ -5425,10 +5427,10 @@ mod tests {
             err,
             OverlayError::HealthProbeFailed { rolled_back_to: RollbackTarget::Release { .. }, .. }
         ));
-        assert_eq!(read_text(&assets_root, "ui/components/legacy.css"), ".legacy{ok:1}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/legacy.css"), ".legacy{ok:1}\n");
         // Recovery preserves the rolled-back legacy target while no state.json exists.
         assert!(!stack.recover().unwrap().restored_assets_link);
-        assert_eq!(read_text(&assets_root, "ui/components/legacy.css"), ".legacy{ok:1}\n");
+        assert_eq!(read_text(&assets_root, "clients/web/components/legacy.css"), ".legacy{ok:1}\n");
 
         stack.set_base("r1", &base_dir, ok_probe).unwrap();
         let pdir = tmp.path().join("vp");
@@ -5459,11 +5461,11 @@ mod tests {
 
         // Capacity bound enforced.
         let p2_dir = tmp.path().join("p2");
-        write_repo_tree(&p2_dir, &[("ui/components/button.css", b".btn{v:2}\n")]);
+        write_repo_tree(&p2_dir, &[("clients/web/components/button.css", b".btn{v:2}\n")]);
         assert_eq!(
             stack
                 .apply_at(
-                    css_patch("p-2", "r1", &p2_dir, "ui/components/button.css", 1),
+                    css_patch("p-2", "r1", &p2_dir, "clients/web/components/button.css", 1),
                     t0(),
                     ok_probe
                 )
@@ -5475,36 +5477,36 @@ mod tests {
     #[test]
     fn ui_overlay_stages_and_patches_shell_html_and_shell_boot() {
         assert_eq!(
-            map_disk_ui_path_to_logical("ui/dist/shell_boot.js").as_deref(),
+            map_disk_ui_path_to_logical("clients/web/dist/shell_boot.js").as_deref(),
             Some("ui/shell_boot.js")
         );
         assert_eq!(
-            map_disk_ui_path_to_logical("ui/shell/dist/direct_store_boot.js").as_deref(),
+            map_disk_ui_path_to_logical("clients/web/shell/dist/direct_store_boot.js").as_deref(),
             Some("ui/shell/direct_store_boot.js")
         );
         assert_eq!(
-            map_disk_ui_path_to_logical("ui/shell/dist/direct_store_transport.js").as_deref(),
+            map_disk_ui_path_to_logical("clients/web/shell/dist/direct_store_transport.js").as_deref(),
             Some("ui/shell/direct_store_transport.js")
         );
         assert_eq!(
-            map_disk_ui_path_to_logical("ui/shell/dist/store_http_client.js").as_deref(),
+            map_disk_ui_path_to_logical("clients/web/shell/dist/store_http_client.js").as_deref(),
             Some("ui/shell/store_http_client.js")
         );
         assert_eq!(
-            map_disk_ui_path_to_logical("ui/shell/dist/webmcp_server.js").as_deref(),
+            map_disk_ui_path_to_logical("clients/web/shell/dist/webmcp_server.js").as_deref(),
             Some("ui/shell/webmcp_server.js")
         );
         for unmapped in [
-            "ui/dist/shell.html",
-            "ui/shell/dist/shell_boot.js",
-            "ui/shell/shell_boot.js",
-            "ui/shell/shell.css",
-            "ui/shell/sub/shell.css",
-            "ui/shell/shell.html",
-            "ui/shell/tsconfig.json",
-            "ui/shell/sub/mod.ts",
-            "ui/shell/sub/dist/mod.js",
-            "ui/shell/dist/sub/mod.js",
+            "clients/web/dist/shell.html",
+            "clients/web/shell/dist/shell_boot.js",
+            "clients/web/shell/shell_boot.js",
+            "clients/web/shell/shell.css",
+            "clients/web/shell/sub/shell.css",
+            "clients/web/shell/shell.html",
+            "clients/web/shell/tsconfig.json",
+            "clients/web/shell/sub/mod.ts",
+            "clients/web/shell/sub/dist/mod.js",
+            "clients/web/shell/dist/sub/mod.js",
         ] {
             assert_eq!(map_disk_ui_path_to_logical(unmapped), None, "must not map {unmapped}");
         }
@@ -5520,12 +5522,12 @@ mod tests {
         let base_m = write_repo_tree(
             &base_dir,
             &[
-                ("ui/dist/shell_boot.js", base_shell_boot),
-                ("ui/dist/shell.html", base_shell_html),
-                ("ui/shell/dist/direct_store_boot.js", base_direct_boot),
-                ("ui/shell/dist/direct_store_transport.js", base_direct_transport),
-                ("ui/shell/dist/store_http_client.js", base_store_http),
-                ("ui/shell/dist/webmcp_server.js", base_webmcp),
+                ("clients/web/dist/shell_boot.js", base_shell_boot),
+                ("clients/web/dist/shell.html", base_shell_html),
+                ("clients/web/shell/dist/direct_store_boot.js", base_direct_boot),
+                ("clients/web/shell/dist/direct_store_transport.js", base_direct_transport),
+                ("clients/web/shell/dist/store_http_client.js", base_store_http),
+                ("clients/web/shell/dist/webmcp_server.js", base_webmcp),
             ],
         );
         assert!(base_m.assets.contains_key("ui/shell_boot.js"));
@@ -5535,64 +5537,64 @@ mod tests {
         assert!(base_m.assets.contains_key("ui/shell/webmcp_server.js"));
         assert!(!base_m.assets.contains_key("ui/shell.html"));
         // Non-allowlisted files must stay excluded from the staged base snapshot.
-        write_file(&base_dir, "ui/dist/index.html", b"<!doctype html>nope\n");
-        write_file(&base_dir, "ui/dist/embedded_assets.in", b"&[]");
-        write_file(&base_dir, "ui/shell/shell_boot.ts", b"export const shellBoot = 1;\n");
+        write_file(&base_dir, "clients/web/dist/index.html", b"<!doctype html>nope\n");
+        write_file(&base_dir, "clients/web/dist/embedded_assets.in", b"&[]");
+        write_file(&base_dir, "clients/web/shell/shell_boot.ts", b"export const shellBoot = 1;\n");
         write_file(
             &base_dir,
-            "ui/shell/direct_store_transport.ts",
+            "clients/web/shell/direct_store_transport.ts",
             b"export const directTransport = 1;\n",
         );
-        write_file(&base_dir, "ui/shell/store_http_client.test.ts", b"export const t = 1;\n");
-        write_file(&base_dir, "ui/shell/tests/foo.test.ts", b"export const t2 = 1;\n");
-        write_file(&base_dir, "ui/shell/types.d.ts", b"export type T = string;\n");
-        write_file(&base_dir, "ui/shell/tsconfig.json", b"{}");
-        write_file(&base_dir, "ui/shell/dist/shell_boot.js", b"bad\n");
-        write_file(&base_dir, "ui/shell/shell_boot.js", b"bad\n");
-        write_file(&base_dir, "ui/shell/shell.css", b".bad{}\n");
-        write_file(&base_dir, "ui/shell/shell.html", b"<html>bad</html>\n");
-        write_file(&base_dir, "ui/shell/sub/mod.ts", b"export const sub = 1;\n");
-        write_file(&base_dir, "ui/shell/sub/dist/mod.js", b"export const sub = 1;\n");
-        write_file(&base_dir, "ui/shell/dist/sub/mod.js", b"export const sub2 = 1;\n");
+        write_file(&base_dir, "clients/web/shell/store_http_client.test.ts", b"export const t = 1;\n");
+        write_file(&base_dir, "clients/web/shell/tests/foo.test.ts", b"export const t2 = 1;\n");
+        write_file(&base_dir, "clients/web/shell/types.d.ts", b"export type T = string;\n");
+        write_file(&base_dir, "clients/web/shell/tsconfig.json", b"{}");
+        write_file(&base_dir, "clients/web/shell/dist/shell_boot.js", b"bad\n");
+        write_file(&base_dir, "clients/web/shell/shell_boot.js", b"bad\n");
+        write_file(&base_dir, "clients/web/shell/shell.css", b".bad{}\n");
+        write_file(&base_dir, "clients/web/shell/shell.html", b"<html>bad</html>\n");
+        write_file(&base_dir, "clients/web/shell/sub/mod.ts", b"export const sub = 1;\n");
+        write_file(&base_dir, "clients/web/shell/sub/dist/mod.js", b"export const sub = 1;\n");
+        write_file(&base_dir, "clients/web/shell/dist/sub/mod.js", b"export const sub2 = 1;\n");
 
         let assets_root = tmp.path().join("state/ui-assets");
         let stack = UiOverlayStack::new(&assets_root).unwrap();
         let base_st = stack.set_base("r1", &base_dir, ok_probe).unwrap();
-        assert_eq!(fs::read(assets_root.join("ui/dist/shell_boot.js")).unwrap(), base_shell_boot);
-        assert_eq!(fs::read(assets_root.join("ui/dist/shell.html")).unwrap(), base_shell_html);
+        assert_eq!(fs::read(assets_root.join("clients/web/dist/shell_boot.js")).unwrap(), base_shell_boot);
+        assert_eq!(fs::read(assets_root.join("clients/web/dist/shell.html")).unwrap(), base_shell_html);
         assert_eq!(
-            fs::read(assets_root.join("ui/shell/dist/direct_store_boot.js")).unwrap(),
+            fs::read(assets_root.join("clients/web/shell/dist/direct_store_boot.js")).unwrap(),
             base_direct_boot
         );
         assert_eq!(
-            fs::read(assets_root.join("ui/shell/dist/direct_store_transport.js")).unwrap(),
+            fs::read(assets_root.join("clients/web/shell/dist/direct_store_transport.js")).unwrap(),
             base_direct_transport
         );
         assert_eq!(
-            fs::read(assets_root.join("ui/shell/dist/store_http_client.js")).unwrap(),
+            fs::read(assets_root.join("clients/web/shell/dist/store_http_client.js")).unwrap(),
             base_store_http
         );
         assert_eq!(
-            fs::read(assets_root.join("ui/shell/dist/webmcp_server.js")).unwrap(),
+            fs::read(assets_root.join("clients/web/shell/dist/webmcp_server.js")).unwrap(),
             base_webmcp
         );
         crate::ui_assets::verify_asset_manifest(&assets_root).unwrap();
         for excluded in [
-            "ui/dist/index.html",
-            "ui/dist/embedded_assets.in",
-            "ui/shell/shell_boot.ts",
-            "ui/shell/direct_store_transport.ts",
-            "ui/shell/store_http_client.test.ts",
-            "ui/shell/tests/foo.test.ts",
-            "ui/shell/types.d.ts",
-            "ui/shell/tsconfig.json",
-            "ui/shell/dist/shell_boot.js",
-            "ui/shell/shell_boot.js",
-            "ui/shell/shell.css",
-            "ui/shell/shell.html",
-            "ui/shell/sub/mod.ts",
-            "ui/shell/sub/dist/mod.js",
-            "ui/shell/dist/sub/mod.js",
+            "clients/web/dist/index.html",
+            "clients/web/dist/embedded_assets.in",
+            "clients/web/shell/shell_boot.ts",
+            "clients/web/shell/direct_store_transport.ts",
+            "clients/web/shell/store_http_client.test.ts",
+            "clients/web/shell/tests/foo.test.ts",
+            "clients/web/shell/types.d.ts",
+            "clients/web/shell/tsconfig.json",
+            "clients/web/shell/dist/shell_boot.js",
+            "clients/web/shell/shell_boot.js",
+            "clients/web/shell/shell.css",
+            "clients/web/shell/shell.html",
+            "clients/web/shell/sub/mod.ts",
+            "clients/web/shell/sub/dist/mod.js",
+            "clients/web/shell/dist/sub/mod.js",
         ] {
             assert!(!assets_root.join(excluded).exists(), "must not stage {excluded}");
         }
@@ -5608,34 +5610,34 @@ mod tests {
         write_repo_tree(
             &sb_dir,
             &[
-                ("ui/dist/shell_boot.js", next_shell_boot),
-                ("ui/dist/shell.html", next_shell_html),
-                ("ui/shell/dist/direct_store_boot.js", base_direct_boot),
-                ("ui/shell/dist/direct_store_transport.js", base_direct_transport),
-                ("ui/shell/dist/store_http_client.js", base_store_http),
-                ("ui/shell/dist/webmcp_server.js", base_webmcp),
+                ("clients/web/dist/shell_boot.js", next_shell_boot),
+                ("clients/web/dist/shell.html", next_shell_html),
+                ("clients/web/shell/dist/direct_store_boot.js", base_direct_boot),
+                ("clients/web/shell/dist/direct_store_transport.js", base_direct_transport),
+                ("clients/web/shell/dist/store_http_client.js", base_store_http),
+                ("clients/web/shell/dist/webmcp_server.js", base_webmcp),
             ],
         );
 
         // Unserved/nested/test/.d.ts/raw-.ts shell paths and arbitrary HTML files fail closed.
         for bad_asset in [
-            "ui/dist/index.html",
-            "ui/shell/dist/shell_boot.js",
-            "ui/shell/shell_boot.js",
-            "ui/shell/shell.css",
-            "ui/shell/sub/shell.css",
-            "ui/shell/shell.html",
-            "ui/shell/tsconfig.json",
-            "ui/shell/sub/mod.ts",
-            "ui/shell/sub/dist/mod.js",
-            "ui/shell/dist/sub/mod.js",
-            "ui/shell/store_http_client.test.ts",
-            "ui/shell/tests/foo.test.ts",
-            "ui/shell/types.d.ts",
-            "ui/shell/direct_store_transport.ts",
+            "clients/web/dist/index.html",
+            "clients/web/shell/dist/shell_boot.js",
+            "clients/web/shell/shell_boot.js",
+            "clients/web/shell/shell.css",
+            "clients/web/shell/sub/shell.css",
+            "clients/web/shell/shell.html",
+            "clients/web/shell/tsconfig.json",
+            "clients/web/shell/sub/mod.ts",
+            "clients/web/shell/sub/dist/mod.js",
+            "clients/web/shell/dist/sub/mod.js",
+            "clients/web/shell/store_http_client.test.ts",
+            "clients/web/shell/tests/foo.test.ts",
+            "clients/web/shell/types.d.ts",
+            "clients/web/shell/direct_store_transport.ts",
             "packages/swarm/ui/dist/shell.html",
         ] {
-            let mut p = css_patch("bad-asset", "r1", &sb_dir, "ui/components/button.css", 1);
+            let mut p = css_patch("bad-asset", "r1", &sb_dir, "clients/web/components/button.css", 1);
             p.asset_paths = vec![bad_asset.to_string()];
             p.changed_paths.clear();
             assert!(
@@ -5647,20 +5649,20 @@ mod tests {
             );
         }
         for bad_src_path in [
-            "ui/shell/shell.css",
-            "ui/shell/sub/shell.css",
-            "ui/shell/sub/mod.ts",
-            "ui/shell/sub/dist/mod.js",
-            "ui/shell/dist/sub/mod.js",
-            "ui/shell/store_http_client.test.ts",
-            "ui/shell/tests/foo.test.ts",
-            "ui/shell/types.d.ts",
-            "ui/shell/tsconfig.json",
-            "ui/shell/shell.html",
-            "ui/shell/shell_boot.js",
-            "ui/shell/dist/shell_boot.js",
+            "clients/web/shell/shell.css",
+            "clients/web/shell/sub/shell.css",
+            "clients/web/shell/sub/mod.ts",
+            "clients/web/shell/sub/dist/mod.js",
+            "clients/web/shell/dist/sub/mod.js",
+            "clients/web/shell/store_http_client.test.ts",
+            "clients/web/shell/tests/foo.test.ts",
+            "clients/web/shell/types.d.ts",
+            "clients/web/shell/tsconfig.json",
+            "clients/web/shell/shell.html",
+            "clients/web/shell/shell_boot.js",
+            "clients/web/shell/dist/shell_boot.js",
         ] {
-            let mut bad_src = css_patch("bad-src", "r1", &sb_dir, "ui/components/button.css", 1);
+            let mut bad_src = css_patch("bad-src", "r1", &sb_dir, "clients/web/components/button.css", 1);
             bad_src.source_files.push(PatchSourceFile::new(bad_src_path, 1, 0));
             bad_src.changed_paths.clear();
             assert!(
@@ -5674,8 +5676,8 @@ mod tests {
 
         // shell.html-only, plugin-only, mixed without core-UI primary asset, and CSS-only
         // shell_boot.js patches are rejected as ineligible.
-        let mut html_only = css_patch("html-only", "r1", &sb_dir, "ui/components/button.css", 1);
-        html_only.asset_paths = vec!["ui/dist/shell.html".to_string()];
+        let mut html_only = css_patch("html-only", "r1", &sb_dir, "clients/web/components/button.css", 1);
+        html_only.asset_paths = vec!["clients/web/dist/shell.html".to_string()];
         html_only.changed_paths.clear();
         assert!(matches!(
             stack.apply_at(html_only, t0(), ok_probe),
@@ -5692,7 +5694,7 @@ mod tests {
             assets_dir: sb_dir.clone(),
             asset_paths: vec![
                 "packages/swarm/ui/feed.css".to_string(),
-                "ui/dist/shell.html".to_string(),
+                "clients/web/dist/shell.html".to_string(),
             ],
             ttl: None,
             change_ref: None,
@@ -5705,22 +5707,22 @@ mod tests {
         mixed_no_core_asset.id = "mixed-no-core".to_string();
         mixed_no_core_asset
             .source_files
-            .push(PatchSourceFile::new("ui/components/button.css", 1, 0));
+            .push(PatchSourceFile::new("clients/web/components/button.css", 1, 0));
         assert!(matches!(
             stack.apply_at(mixed_no_core_asset, t0(), ok_probe),
             Err(OverlayError::IneligiblePatch { .. })
         ));
 
         let mut css_with_shell_boot =
-            css_patch("css-sb", "r1", &sb_dir, "ui/components/button.css", 1);
-        css_with_shell_boot.asset_paths.push("ui/dist/shell_boot.js".to_string());
+            css_patch("css-sb", "r1", &sb_dir, "clients/web/components/button.css", 1);
+        css_with_shell_boot.asset_paths.push("clients/web/dist/shell_boot.js".to_string());
         css_with_shell_boot.changed_paths.clear();
         assert!(matches!(
             stack.apply_at(css_with_shell_boot, t0(), ok_probe),
             Err(OverlayError::IneligiblePatch { .. })
         ));
 
-        // Applying ui/shell/shell_boot.ts -> shell_boot.js + shell.html + manifest updates the
+        // Applying clients/web/shell/shell_boot.ts -> shell_boot.js + shell.html + manifest updates the
         // overlay without leaking ui/shell.html into asset_manifest.json.
         let out = stack
             .apply_at(
@@ -5729,17 +5731,17 @@ mod tests {
                     base_rev: "r1".to_string(),
                     verified: true,
                     verification_receipt: "ui-fast:sb-1:ok".to_string(),
-                    source_files: vec![PatchSourceFile::new("ui/shell/shell_boot.ts", 2, 1)],
+                    source_files: vec![PatchSourceFile::new("clients/web/shell/shell_boot.ts", 2, 1)],
                     changed_paths: vec![
-                        "ui/shell/shell_boot.ts".to_string(),
-                        "ui/dist/shell_boot.js".to_string(),
-                        "ui/dist/shell.html".to_string(),
+                        "clients/web/shell/shell_boot.ts".to_string(),
+                        "clients/web/dist/shell_boot.js".to_string(),
+                        "clients/web/dist/shell.html".to_string(),
                         ASSET_MANIFEST_REL.to_string(),
                     ],
                     assets_dir: sb_dir,
                     asset_paths: vec![
-                        "ui/dist/shell_boot.js".to_string(),
-                        "ui/dist/shell.html".to_string(),
+                        "clients/web/dist/shell_boot.js".to_string(),
+                        "clients/web/dist/shell.html".to_string(),
                         ASSET_MANIFEST_REL.to_string(),
                     ],
                     ttl: None,
@@ -5751,8 +5753,8 @@ mod tests {
             .unwrap();
         assert!(out.applied);
         assert_eq!(out.status.patches[0].manifest_keys, vec!["ui/shell_boot.js"]);
-        assert_eq!(fs::read(assets_root.join("ui/dist/shell_boot.js")).unwrap(), next_shell_boot);
-        assert_eq!(fs::read(assets_root.join("ui/dist/shell.html")).unwrap(), next_shell_html);
+        assert_eq!(fs::read(assets_root.join("clients/web/dist/shell_boot.js")).unwrap(), next_shell_boot);
+        assert_eq!(fs::read(assets_root.join("clients/web/dist/shell.html")).unwrap(), next_shell_html);
         let applied_m = read_manifest(&assets_root);
         assert_eq!(applied_m.assets["ui/shell_boot.js"].sha256, sha256_hex(next_shell_boot));
         assert!(!applied_m.assets.contains_key("ui/shell.html"));
@@ -5761,61 +5763,61 @@ mod tests {
             Some(crate::ui_assets::compute_ui_assets_dir_sha256(&assets_root).unwrap().as_str())
         );
 
-        // A second core-UI patch also emitting ui/dist/shell.html conflicts on AssetFile (not
+        // A second core-UI patch also emitting clients/web/dist/shell.html conflicts on AssetFile (not
         // ManifestKey); once sb-1 reverts, the CSS patch + shell.html applies cleanly.
         let css_dir = tmp.path().join("css");
         let css_shell_html = b"<!doctype html><meta name=\"v\" content=\"3\">\n";
         write_repo_tree(
             &css_dir,
             &[
-                ("ui/dist/shell_boot.js", base_shell_boot),
-                ("ui/components/button.css", b".btn{padding:8px}\n"),
-                ("ui/dist/shell.html", css_shell_html),
-                ("ui/shell/dist/direct_store_boot.js", base_direct_boot),
-                ("ui/shell/dist/direct_store_transport.js", base_direct_transport),
-                ("ui/shell/dist/store_http_client.js", base_store_http),
-                ("ui/shell/dist/webmcp_server.js", base_webmcp),
+                ("clients/web/dist/shell_boot.js", base_shell_boot),
+                ("clients/web/components/button.css", b".btn{padding:8px}\n"),
+                ("clients/web/dist/shell.html", css_shell_html),
+                ("clients/web/shell/dist/direct_store_boot.js", base_direct_boot),
+                ("clients/web/shell/dist/direct_store_transport.js", base_direct_transport),
+                ("clients/web/shell/dist/store_http_client.js", base_store_http),
+                ("clients/web/shell/dist/webmcp_server.js", base_webmcp),
             ],
         );
         let mut css_with_shell =
-            css_patch("css-2", "r1", &css_dir, "ui/components/button.css", 1);
-        css_with_shell.asset_paths.push("ui/dist/shell.html".to_string());
-        css_with_shell.changed_paths.push("ui/dist/shell.html".to_string());
+            css_patch("css-2", "r1", &css_dir, "clients/web/components/button.css", 1);
+        css_with_shell.asset_paths.push("clients/web/dist/shell.html".to_string());
+        css_with_shell.changed_paths.push("clients/web/dist/shell.html".to_string());
         let Err(OverlayError::Conflict(conflict)) =
             stack.apply_at(css_with_shell.clone(), t0(), ok_probe)
         else {
-            panic!("expected AssetFile conflict on ui/dist/shell.html");
+            panic!("expected AssetFile conflict on clients/web/dist/shell.html");
         };
         assert!(conflict
             .items
             .iter()
-            .any(|i| i.kind == ConflictKind::AssetFile && i.path == "ui/dist/shell.html"));
+            .any(|i| i.kind == ConflictKind::AssetFile && i.path == "clients/web/dist/shell.html"));
         assert!(!conflict.items.iter().any(|i| i.kind == ConflictKind::ManifestKey));
 
         assert!(stack.revert("sb-1", ok_probe).unwrap().reverted);
-        assert_eq!(fs::read(assets_root.join("ui/dist/shell_boot.js")).unwrap(), base_shell_boot);
-        assert_eq!(fs::read(assets_root.join("ui/dist/shell.html")).unwrap(), base_shell_html);
+        assert_eq!(fs::read(assets_root.join("clients/web/dist/shell_boot.js")).unwrap(), base_shell_boot);
+        assert_eq!(fs::read(assets_root.join("clients/web/dist/shell.html")).unwrap(), base_shell_html);
         assert_eq!(
             read_manifest(&assets_root).assets["ui/shell_boot.js"],
             base_m.assets["ui/shell_boot.js"]
         );
 
         assert!(stack.apply_at(css_with_shell, t0(), ok_probe).unwrap().applied);
-        assert_eq!(fs::read(assets_root.join("ui/dist/shell.html")).unwrap(), css_shell_html);
+        assert_eq!(fs::read(assets_root.join("clients/web/dist/shell.html")).unwrap(), css_shell_html);
         assert!(!read_manifest(&assets_root).assets.contains_key("ui/shell.html"));
 
-        // Patching top-level ui/shell/direct_store_transport.ts -> ui/shell/dist/direct_store_transport.js
+        // Patching top-level clients/web/shell/direct_store_transport.ts -> clients/web/shell/dist/direct_store_transport.js
         // updates asset_manifest.json, passes verify_asset_manifest, and reconciles cleanly.
         let mod_dir = tmp.path().join("shell-mod");
         write_repo_tree(
             &mod_dir,
             &[
-                ("ui/dist/shell_boot.js", base_shell_boot),
-                ("ui/dist/shell.html", base_shell_html),
-                ("ui/shell/dist/direct_store_boot.js", base_direct_boot),
-                ("ui/shell/dist/direct_store_transport.js", next_direct_transport),
-                ("ui/shell/dist/store_http_client.js", base_store_http),
-                ("ui/shell/dist/webmcp_server.js", base_webmcp),
+                ("clients/web/dist/shell_boot.js", base_shell_boot),
+                ("clients/web/dist/shell.html", base_shell_html),
+                ("clients/web/shell/dist/direct_store_boot.js", base_direct_boot),
+                ("clients/web/shell/dist/direct_store_transport.js", next_direct_transport),
+                ("clients/web/shell/dist/store_http_client.js", base_store_http),
+                ("clients/web/shell/dist/webmcp_server.js", base_webmcp),
             ],
         );
         let mod_out = stack
@@ -5826,18 +5828,18 @@ mod tests {
                     verified: true,
                     verification_receipt: "ui-fast:shell-mod-1:ok".to_string(),
                     source_files: vec![PatchSourceFile::new(
-                        "ui/shell/direct_store_transport.ts",
+                        "clients/web/shell/direct_store_transport.ts",
                         3,
                         1,
                     )],
                     changed_paths: vec![
-                        "ui/shell/direct_store_transport.ts".to_string(),
-                        "ui/shell/dist/direct_store_transport.js".to_string(),
+                        "clients/web/shell/direct_store_transport.ts".to_string(),
+                        "clients/web/shell/dist/direct_store_transport.js".to_string(),
                         ASSET_MANIFEST_REL.to_string(),
                     ],
                     assets_dir: mod_dir.clone(),
                     asset_paths: vec![
-                        "ui/shell/dist/direct_store_transport.js".to_string(),
+                        "clients/web/shell/dist/direct_store_transport.js".to_string(),
                         ASSET_MANIFEST_REL.to_string(),
                     ],
                     ttl: None,
@@ -5853,7 +5855,7 @@ mod tests {
             vec!["ui/shell/direct_store_transport.js"]
         );
         assert_eq!(
-            fs::read(assets_root.join("ui/shell/dist/direct_store_transport.js")).unwrap(),
+            fs::read(assets_root.join("clients/web/shell/dist/direct_store_transport.js")).unwrap(),
             next_direct_transport
         );
         crate::ui_assets::verify_asset_manifest(&assets_root).unwrap();
@@ -5869,7 +5871,7 @@ mod tests {
         assert_eq!(rec.retained, vec!["css-2"]);
         crate::ui_assets::verify_asset_manifest(&assets_root).unwrap();
 
-        // Symlinked ui/shell, ui/shell/dist, and ui/shell/dist/x.js fail closed on set_base.
+        // Symlinked clients/web/shell, clients/web/shell/dist, and clients/web/shell/dist/x.js fail closed on set_base.
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
@@ -5878,8 +5880,8 @@ mod tests {
 
             let s_file = tmp.path().join("ov-sym-file");
             write_repo_tree(&s_file, &[]);
-            fs::create_dir_all(s_file.join("ui/shell/dist")).unwrap();
-            symlink(outside.join("x.js"), s_file.join("ui/shell/dist/x.js")).unwrap();
+            fs::create_dir_all(s_file.join("clients/web/shell/dist")).unwrap();
+            symlink(outside.join("x.js"), s_file.join("clients/web/shell/dist/x.js")).unwrap();
             let st_file = UiOverlayStack::new(tmp.path().join("ov1/ui-assets")).unwrap();
             assert!(matches!(
                 st_file.set_base("r1", &s_file, ok_probe),
@@ -5888,8 +5890,8 @@ mod tests {
 
             let s_dist = tmp.path().join("ov-sym-dist");
             write_repo_tree(&s_dist, &[]);
-            fs::create_dir_all(s_dist.join("ui/shell")).unwrap();
-            symlink(&outside, s_dist.join("ui/shell/dist")).unwrap();
+            fs::create_dir_all(s_dist.join("clients/web/shell")).unwrap();
+            symlink(&outside, s_dist.join("clients/web/shell/dist")).unwrap();
             let st_dist = UiOverlayStack::new(tmp.path().join("ov2/ui-assets")).unwrap();
             assert!(matches!(
                 st_dist.set_base("r1", &s_dist, ok_probe),
@@ -5898,7 +5900,7 @@ mod tests {
 
             let s_shell = tmp.path().join("ov-sym-shell");
             write_repo_tree(&s_shell, &[]);
-            symlink(&outside, s_shell.join("ui/shell")).unwrap();
+            symlink(&outside, s_shell.join("clients/web/shell")).unwrap();
             let st_shell = UiOverlayStack::new(tmp.path().join("ov3/ui-assets")).unwrap();
             assert!(matches!(
                 st_shell.set_base("r1", &s_shell, ok_probe),

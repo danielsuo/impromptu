@@ -926,7 +926,7 @@ paths = ["packages/workbench/ui/approvals.ts", "packages/workbench/ui/aux_views.
 owner_ref = "packages/workbench"
 notes = "construct_host, aux_views, and frame_host CDP suites lack screenshot and light/dark checks."
 [feature.test_layers]
-l1_unit = ["ui/tests/view_spec_and_frame_test.rs", "packages/workbench/ui/tests/approvals.test.ts", "packages/workbench/ui/tests/aux_views.test.ts"]
+l1_unit = ["clients/web/tests/view_spec_and_frame_test.rs", "packages/workbench/ui/tests/approvals.test.ts", "packages/workbench/ui/tests/aux_views.test.ts"]
 l2_ui = ["packages/workbench/ui/tests/approvals_cdp.test.ts", "packages/workbench/ui/tests/aux_views_cdp.test.ts", "packages/workbench/ui/tests/construct_host_cdp.test.ts", "packages/workbench/ui/tests/frame_host_cdp.test.ts"]
 l3_e2e = "na"
 
@@ -956,7 +956,7 @@ status = "deprecated"
 priority = 3
 paths = ["packages/models/ui/build.sh", "packages/swarm/ui/build.sh"]
 owner_ref = "ui"
-notes = "Superseded by ui/scripts/build_frontend.sh; awaiting removal sign-off."
+notes = "Superseded by clients/web/scripts/build_frontend.sh; awaiting removal sign-off."
 [feature.test_layers]
 l1_unit = "na"
 l2_ui = "na"
@@ -970,11 +970,11 @@ category = "ui_surface"
 tier = "candidate_cruft"
 status = "partial"
 priority = 2
-paths = ["tools/verify/doctor.sh", "ui/core"]
+paths = ["tools/verify/doctor.sh", "clients/web/core"]
 owner_ref = "ui"
 notes = "Frozen under _MAX_RETIRED_V1_API_LITERALS monotonic cap awaiting Direct-Store cleanup; not a standalone visual surface."
 [feature.test_layers]
-l1_unit = ["ui/tests/invariants.test.ts", "tools/verify/doctor_gates_test.py"]
+l1_unit = ["clients/web/tests/invariants.test.ts", "tools/verify/doctor_gates_test.py"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -986,12 +986,12 @@ category = "ui_route"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["ui/src/static_host.rs"]
+paths = ["clients/web/src/static_host.rs"]
 owner_ref = "ui"
 route = "/pair"
 notes = "remote_access_cdp.test.ts exercises a synthetic mock rather than real STATIC_PAIR_HTML."
 [feature.test_layers]
-l1_unit = ["ui/tests/static_host_test.rs", "ui/tests/device_auth_test.rs", "imp/tests/cli_pair_test.rs"]
+l1_unit = ["clients/web/tests/static_host_test.rs", "clients/web/tests/device_auth_test.rs", "imp/tests/cli_pair_test.rs"]
 l2_ui = "missing"
 l3_e2e = "na"
 
@@ -1003,12 +1003,12 @@ category = "ui_route"
 tier = "candidate_cruft"
 status = "implemented"
 priority = 3
-paths = ["ui/src/static_host.rs"]
+paths = ["clients/web/src/static_host.rs"]
 owner_ref = "ui"
 route = "/guardrails"
 notes = "HTTP 303 redirect to /?view=guardrails plus active /api/mvp/plugins JSON manifest; no standalone UI."
 [feature.test_layers]
-l1_unit = ["ui/tests/static_host_test.rs"]
+l1_unit = ["clients/web/tests/static_host_test.rs"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -1020,11 +1020,11 @@ category = "package"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["ui/theme", "ui/core", "ui/components", "ui/shell", "ui/src"]
+paths = ["clients/web/theme", "clients/web/core", "clients/web/components", "clients/web/shell", "clients/web/src"]
 owner_ref = "ui"
 [feature.test_layers]
-l1_unit = ["ui/tests/static_host_test.rs", "ui/tests/shell_http2_cache_test.rs", "ui/tests/invariants.test.ts", "ui/tests/scroll_contract.test.ts", "ui/theme/tests/theme.test.ts", "ui/shell/store_http_client.test.ts"]
-l2_ui = ["ui/tests/m4a_shell_cdp.test.ts", "ui/tests/invariants_cdp.test.ts", "ui/theme/tests/theme_chrome.test.ts"]
+l1_unit = ["clients/web/tests/static_host_test.rs", "clients/web/tests/shell_http2_cache_test.rs", "clients/web/tests/invariants.test.ts", "clients/web/tests/scroll_contract.test.ts", "clients/web/theme/tests/theme.test.ts", "clients/web/shell/store_http_client.test.ts"]
+l2_ui = ["clients/web/tests/m4a_shell_cdp.test.ts", "clients/web/tests/invariants_cdp.test.ts", "clients/web/theme/tests/theme_chrome.test.ts"]
 l3_e2e = ["imp/tests/triad_e2e_test.rs"]
 
 [[feature]]
@@ -1035,11 +1035,11 @@ category = "tool"
 tier = "core_keep"
 status = "implemented"
 priority = 2
-paths = ["ui/gallery"]
+paths = ["clients/web/gallery"]
 owner_ref = "ui"
 [feature.test_layers]
-l1_unit = ["ui/tests/m3a_forms.test.ts"]
-l2_ui = ["ui/tests/m3a_forms_cdp.test.ts", "ui/tests/m3b_overlays_cdp.test.ts"]
+l1_unit = ["clients/web/tests/m3a_forms.test.ts"]
+l2_ui = ["clients/web/tests/m3a_forms_cdp.test.ts", "clients/web/tests/m3b_overlays_cdp.test.ts"]
 l3_e2e = "na"
 
 # --- Mobile Zone A, Zone B, and native surfaces (10) ---
@@ -1052,12 +1052,12 @@ category = "mobile_view"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["mobile/src/app.ts", "mobile/src/controller.ts"]
+paths = ["clients/mobile/src/app.ts", "clients/mobile/src/controller.ts"]
 owner_ref = "mobile"
 notes = "Chrome CDP exists; lacks automated real WebKit run and --full-ui wiring."
 [feature.test_layers]
-l1_unit = ["mobile/tests/zone_a.test.ts"]
-l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l1_unit = ["clients/mobile/tests/zone_a.test.ts"]
+l2_ui = ["clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -1068,12 +1068,12 @@ category = "mobile_view"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["mobile/src/app.ts", "mobile/src/discovery.ts", "mobile/src/pairing.ts"]
+paths = ["clients/mobile/src/app.ts", "clients/mobile/src/discovery.ts", "clients/mobile/src/pairing.ts"]
 owner_ref = "mobile"
 notes = "zone_a_viewport_cdp.test.ts is not yet wired into ios.yml or --full-ui; real WebKit check pending."
 [feature.test_layers]
-l1_unit = ["mobile/tests/zone_a.test.ts", "mobile/tests/multi_user_m61.test.ts", "mobile/tests/theme_parity_test.sh"]
-l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l1_unit = ["clients/mobile/tests/zone_a.test.ts", "clients/mobile/tests/multi_user_m61.test.ts", "clients/mobile/tests/theme_parity_test.sh"]
+l2_ui = ["clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -1084,11 +1084,11 @@ category = "mobile_view"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["mobile/src/app.ts", "mobile/src/controller.ts"]
+paths = ["clients/mobile/src/app.ts", "clients/mobile/src/controller.ts"]
 owner_ref = "mobile"
 [feature.test_layers]
-l1_unit = ["mobile/tests/zone_a.test.ts"]
-l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l1_unit = ["clients/mobile/tests/zone_a.test.ts"]
+l2_ui = ["clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -1099,11 +1099,11 @@ category = "mobile_view"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["mobile/src/app.ts", "mobile/src/registry.ts"]
+paths = ["clients/mobile/src/app.ts", "clients/mobile/src/registry.ts"]
 owner_ref = "mobile"
 [feature.test_layers]
-l1_unit = ["mobile/tests/zone_a.test.ts", "mobile/tests/multi_user_m61.test.ts"]
-l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l1_unit = ["clients/mobile/tests/zone_a.test.ts", "clients/mobile/tests/multi_user_m61.test.ts"]
+l2_ui = ["clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -1114,11 +1114,11 @@ category = "mobile_view"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["mobile/src/app.ts", "mobile/src/controller.ts"]
+paths = ["clients/mobile/src/app.ts", "clients/mobile/src/controller.ts"]
 owner_ref = "mobile"
 [feature.test_layers]
-l1_unit = ["mobile/tests/zone_a.test.ts"]
-l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l1_unit = ["clients/mobile/tests/zone_a.test.ts"]
+l2_ui = ["clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -1129,12 +1129,12 @@ category = "mobile_view"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["mobile/src/app.ts", "mobile/src/ui_bundle.ts"]
+paths = ["clients/mobile/src/app.ts", "clients/mobile/src/ui_bundle.ts"]
 owner_ref = "mobile"
 notes = "Includes Rename server alias and Report content or issue dialogs."
 [feature.test_layers]
-l1_unit = ["mobile/tests/zone_a.test.ts", "mobile/tests/ota_bundle_publish_test.sh"]
-l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l1_unit = ["clients/mobile/tests/zone_a.test.ts", "clients/mobile/tests/ota_bundle_publish_test.sh"]
+l2_ui = ["clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -1145,11 +1145,11 @@ category = "mobile_native"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["mobile/ios/App", "mobile/ios/Sources/ImpromptuIOSCore", "packages/workbench/ui/ios_shell_warm.ts"]
+paths = ["clients/mobile/ios/App", "clients/mobile/ios/Sources/ImpromptuIOSCore", "packages/workbench/ui/ios_shell_warm.ts"]
 owner_ref = "mobile"
 notes = "Zero native iOS XCUITest Simulator UI smoke tests for QR, SSO, and WKWebView host."
 [feature.test_layers]
-l1_unit = ["mobile/ios/Tests/ImpromptuIOSCoreTests/ImpromptuIOSCoreTests.swift", "mobile/ios/Tests/ImpromptuIOSCoreTests/BackgroundEngineTests.swift", "mobile/ios/Tests/ImpromptuIOSCoreTests/DirectStoreTransportTests.swift"]
+l1_unit = ["clients/mobile/ios/Tests/ImpromptuIOSCoreTests/ImpromptuIOSCoreTests.swift", "clients/mobile/ios/Tests/ImpromptuIOSCoreTests/BackgroundEngineTests.swift", "clients/mobile/ios/Tests/ImpromptuIOSCoreTests/DirectStoreTransportTests.swift"]
 l2_ui = "missing"
 l3_e2e = "na"
 
@@ -1161,11 +1161,11 @@ category = "mobile_native"
 tier = "core_keep"
 status = "implemented"
 priority = 2
-paths = ["mobile/ios/LiveActivity/ImpromptuLiveActivityViews.swift", "mobile/ios/NotificationService/NotificationService.swift"]
+paths = ["clients/mobile/ios/LiveActivity/ImpromptuLiveActivityViews.swift", "clients/mobile/ios/NotificationService/NotificationService.swift"]
 owner_ref = "mobile"
 notes = "No Simulator UI smoke test for LiveActivity views or push extension."
 [feature.test_layers]
-l1_unit = ["mobile/ios/Tests/ImpromptuIOSCoreTests/LiveActivityTests.swift"]
+l1_unit = ["clients/mobile/ios/Tests/ImpromptuIOSCoreTests/LiveActivityTests.swift"]
 l2_ui = "missing"
 l3_e2e = "na"
 
@@ -1177,11 +1177,11 @@ category = "mobile_native"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["mobile/rust", "mobile/ios/App/EmbeddedDemoServer.swift"]
+paths = ["clients/mobile/rust", "clients/mobile/ios/App/EmbeddedDemoServer.swift"]
 owner_ref = "mobile"
 [feature.test_layers]
-l1_unit = ["mobile/rust/tests/mobile_demo_test.rs", "mobile/rust/tests/mobile_fallback_test.rs"]
-l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l1_unit = ["clients/mobile/rust/tests/mobile_demo_test.rs", "clients/mobile/rust/tests/mobile_fallback_test.rs"]
+l2_ui = ["clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -1192,9 +1192,9 @@ category = "mobile_native"
 tier = "candidate_cruft"
 status = "planned"
 priority = 3
-paths = ["mobile/scripts/build_android.sh"]
+paths = ["clients/mobile/scripts/build_android.sh"]
 owner_ref = "mobile"
-notes = "No mobile/android/ project exists yet; build script skips Gradle when gradlew is absent."
+notes = "No clients/mobile/android/ project exists yet; build script skips Gradle when gradlew is absent."
 [feature.test_layers]
 l1_unit = "missing"
 l2_ui = "missing"
@@ -1406,11 +1406,11 @@ category = "service"
 tier = "opt_in_keep"
 status = "implemented"
 priority = 2
-paths = ["mobile/push-relay", "mobile/push-relay/Cargo.toml"]
-owner_ref = "mobile/push-relay"
+paths = ["clients/mobile/push-relay", "clients/mobile/push-relay/Cargo.toml"]
+owner_ref = "clients/mobile/push-relay"
 notes = "FCM path awaits an Android client."
 [feature.test_layers]
-l1_unit = ["mobile/push-relay/tests/relay_test.rs", "mobile/push-relay/tests/concurrency_test.rs"]
+l1_unit = ["clients/mobile/push-relay/tests/relay_test.rs", "clients/mobile/push-relay/tests/concurrency_test.rs"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -1533,9 +1533,9 @@ status = "partial"
 priority = 2
 paths = [".github/workflows/ios.yml"]
 owner_ref = "mobile"
-notes = "CI workflow runs 2 of 3 mobile/tests/*.test.ts files; misses zone_a_viewport_cdp.test.ts."
+notes = "CI workflow runs 2 of 3 clients/mobile/tests/*.test.ts files; misses zone_a_viewport_cdp.test.ts."
 [feature.test_layers]
-l1_unit = ["mobile/tests/ios_toolchain_test.sh", "mobile/tests/mobile_release_test.sh"]
+l1_unit = ["clients/mobile/tests/ios_toolchain_test.sh", "clients/mobile/tests/mobile_release_test.sh"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -1551,7 +1551,7 @@ paths = [".github/workflows/ui-bundle.yml"]
 owner_ref = "mobile"
 notes = "CI packaging and signing workflow; UI views are tracked under mobile.zone_a.*."
 [feature.test_layers]
-l1_unit = ["mobile/tests/ota_bundle_publish_test.sh"]
+l1_unit = ["clients/mobile/tests/ota_bundle_publish_test.sh"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -1610,7 +1610,7 @@ status = "planned"
 priority = 3
 paths = [".github/workflows/android.yml"]
 owner_ref = "mobile"
-notes = "Skips Gradle because no mobile/android/ project exists yet."
+notes = "Skips Gradle because no clients/mobile/android/ project exists yet."
 [feature.test_layers]
 l1_unit = "missing"
 l2_ui = "na"

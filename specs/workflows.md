@@ -11,7 +11,7 @@ updated: 2026-12-30
 wrapped in skills) calling `imp run` / `impromptu::spawn`.**
 
 `impromptu/` separates `core/` (event microkernel + pure slot ABI contracts),
-`packages/` (`packages/*`), `imp/` (`impromptu` + `imp`), `ui/` (`impromptu_ui`
+`packages/` (`packages/*`), `imp/` (`impromptu` + `imp`), `clients/web/` (`impromptu_ui`
 static PWA host exposed via `imp ui`), and `tools/eval/` (`impromptu_eval` +
 `eval`).
 Multi-step workflows, DAGs, and verification pipelines are **not** built into

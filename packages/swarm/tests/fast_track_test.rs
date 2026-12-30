@@ -383,16 +383,16 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
         FastTrackDecision::Ineligible(why) => panic!("expected eligible, got: {why}"),
     }
 
-    // Leaf UI fixes under `ui/theme/**`, `ui/components/**`, and `plugins/*/ui/**` remain eligible
+    // Leaf UI fixes under `clients/web/theme/**`, `clients/web/components/**`, and `plugins/*/ui/**` remain eligible
     // (including filenames like `agents.ts` and `core.ts` that are not denied directories).
     let leaf_ui = report(
         "10",
         HASH_A,
         vec![
-            file_stat("ui/theme/tokens.css", 4, 1),
-            file_stat("ui/components/button.ts", 6, 2),
-            file_stat("ui/components/dist/button.js", 10, 4),
-            file_stat("ui/dist/asset_manifest.json", 1, 1),
+            file_stat("clients/web/theme/tokens.css", 4, 1),
+            file_stat("clients/web/components/button.ts", 6, 2),
+            file_stat("clients/web/components/dist/button.js", 10, 4),
+            file_stat("clients/web/dist/asset_manifest.json", 1, 1),
         ],
     );
     assert!(matches!(
@@ -412,12 +412,12 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
         evaluate_fast_track(&cfg, "10b", &leaf_plugin_names, 1),
         FastTrackDecision::Eligible(r) if r.scope == "packages/swarm" && r.non_test_lines == 8
     ));
-    // `ui/core/**`, `ui/tests/invariants*`, and instruction/skill/spec `.md` paths are excluded
+    // `clients/web/core/**`, `clients/web/tests/invariants*`, and instruction/skill/spec `.md` paths are excluded
     // from unreviewed fast-track approval.
     for denied in [
-        "ui/core/tokens.ts",
-        "ui/tests/invariants_test.ts",
-        "ui/tests/invariants.ts",
+        "clients/web/core/tokens.ts",
+        "clients/web/tests/invariants_test.ts",
+        "clients/web/tests/invariants.ts",
         "AGENTS.md",
         "sub/CLAUDE.md",
         "GEMINI.md",
@@ -458,7 +458,7 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
         evaluate_fast_track(
             &cfg,
             "12",
-            &report("12", HASH_A, vec![file_stat("ui/a.ts", 60, 40)]),
+            &report("12", HASH_A, vec![file_stat("clients/web/a.ts", 60, 40)]),
             1,
         ),
         FastTrackDecision::Eligible(_)
@@ -467,7 +467,7 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
         evaluate_fast_track(
             &cfg,
             "12",
-            &report("12", HASH_A, vec![file_stat("ui/a.ts", 51, 50)]),
+            &report("12", HASH_A, vec![file_stat("clients/web/a.ts", 51, 50)]),
             1,
         ),
         FastTrackDecision::Ineligible(_)
@@ -476,7 +476,7 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
         evaluate_fast_track(
             &cfg,
             "12",
-            &report("12", HASH_A, vec![file_stat("ui/a.ts", 101, 0)]),
+            &report("12", HASH_A, vec![file_stat("clients/web/a.ts", 101, 0)]),
             1,
         ),
         FastTrackDecision::Ineligible(_)
@@ -488,7 +488,7 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
             &report(
                 "12",
                 HASH_A,
-                vec![file_stat("ui/a.ts", 100, 0), file_stat("ui/a.test.ts", 400, 0)],
+                vec![file_stat("clients/web/a.ts", 100, 0), file_stat("clients/web/a.test.ts", 400, 0)],
             ),
             1,
         ),
@@ -501,7 +501,7 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
             &report(
                 "12",
                 HASH_A,
-                vec![file_stat("ui/a.ts", 100, 0), file_stat("ui/a.test.ts", 401, 0)],
+                vec![file_stat("clients/web/a.ts", 100, 0), file_stat("clients/web/a.test.ts", 401, 0)],
             ),
             1,
         ),
@@ -517,7 +517,7 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
             &report(
                 "12",
                 HASH_A,
-                vec![file_stat("ui/a.ts", 100, 0), file_stat("ui/a.test.ts", 900, 0)],
+                vec![file_stat("clients/web/a.ts", 100, 0), file_stat("clients/web/a.test.ts", 900, 0)],
             ),
             1,
         ),
@@ -527,7 +527,7 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
         evaluate_fast_track(
             &unlimited_tests,
             "12",
-            &report("12", HASH_A, vec![file_stat("ui/a.ts", 101, 0)]),
+            &report("12", HASH_A, vec![file_stat("clients/web/a.ts", 101, 0)]),
             1,
         ),
         FastTrackDecision::Ineligible(_)
@@ -539,7 +539,7 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
         FastTrackDecision::Ineligible(_)
     ));
     assert!(matches!(
-        evaluate_fast_track(&cfg, "12", &report("12", HASH_A, vec![file_stat("ui/a.css", 0, 0)]), 1),
+        evaluate_fast_track(&cfg, "12", &report("12", HASH_A, vec![file_stat("clients/web/a.css", 0, 0)]), 1),
         FastTrackDecision::Ineligible(_)
     ));
 
@@ -578,18 +578,18 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
         "packages/workbench/ui/hand_written.js",
         "packages/workbench/ui/tests/foo.test.js",
         "packages/workbench/asset_manifest.json",
-        "ui/app.js",
-        "ui/app.js.map",
-        "ui/dist/embedded_assets.in",
-        "ui/dist/custom-elements.json",
-        "ui/tests/asset_manifest.json",
-        "ui/tests/dist/a.js",
-        "ui/dist/dist/a.js",
+        "clients/web/app.js",
+        "clients/web/app.js.map",
+        "clients/web/dist/embedded_assets.in",
+        "clients/web/dist/custom-elements.json",
+        "clients/web/tests/asset_manifest.json",
+        "clients/web/tests/dist/a.js",
+        "clients/web/dist/dist/a.js",
         "tools/verify/README.md",
         "tools/verify/check.sh",
         "packages/store/verifiers/README.md",
         "systemd/unit.service",
-        "ui/scripts/gen_cem.ts",
+        "clients/web/scripts/gen_cem.ts",
         "core/README.md",
         "core/ui/foo.ts",
         "imp/README.md",
@@ -631,13 +631,13 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
     }
 
     // Binary & special file modes fail closed.
-    let mut bin = file_stat("ui/logo.svg", 1, 0);
+    let mut bin = file_stat("clients/web/logo.svg", 1, 0);
     bin.binary = true;
     assert!(matches!(
         evaluate_fast_track(&cfg, "20", &report("20", HASH_A, vec![bin]), 1),
         FastTrackDecision::Ineligible(_)
     ));
-    let mut special = file_stat("ui/app.ts", 1, 0);
+    let mut special = file_stat("clients/web/app.ts", 1, 0);
     special.special_mode = true;
     assert!(matches!(
         evaluate_fast_track(&cfg, "20", &report("20", HASH_A, vec![special]), 1),
@@ -663,7 +663,7 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
         evaluate_fast_track(
             &cfg,
             "20",
-            &report("20", HASH_A, vec![file_stat("ui/a.css", 1, 0), file_stat("ui/a.css", 1, 0)]),
+            &report("20", HASH_A, vec![file_stat("clients/web/a.css", 1, 0), file_stat("clients/web/a.css", 1, 0)]),
             1,
         ),
         FastTrackDecision::Ineligible(_)
@@ -671,7 +671,7 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
 
     // Spoofed/invalid change IDs and snapshot hashes fail closed.
     for bad_id in ["", "0", "cl/0", "cl/abc", "-123", "123;id", "../123", "999"] {
-        let rep = report("20", HASH_A, vec![file_stat("ui/a.css", 1, 0)]);
+        let rep = report("20", HASH_A, vec![file_stat("clients/web/a.css", 1, 0)]);
         assert!(
             matches!(evaluate_fast_track(&cfg, bad_id, &rep, 1), FastTrackDecision::Ineligible(_)),
             "expected change_id '{bad_id}' to fail closed"
@@ -683,7 +683,7 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
         "sha256:AAAA",
         "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     ] {
-        let rep = report("20", bad_hash, vec![file_stat("ui/a.css", 1, 0)]);
+        let rep = report("20", bad_hash, vec![file_stat("clients/web/a.css", 1, 0)]);
         assert!(
             matches!(evaluate_fast_track(&cfg, "20", &rep, 1), FastTrackDecision::Ineligible(_)),
             "expected snapshot_hash '{bad_hash}' to fail closed"
@@ -712,7 +712,7 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
         ("AGENTS.md", "denied instruction/skill file"),
         ("agents.md", "denied instruction/skill file"),
         ("packages/workbench/AGENTS.md", "denied instruction/skill file"),
-        ("ui/AGENTS.md", "denied instruction/skill file"),
+        ("clients/web/AGENTS.md", "denied instruction/skill file"),
         ("AGENT.md", "denied instruction/skill file"),
         ("agents/cos/AGENT.md", "denied instruction/skill file"),
         ("agents/cos/agents/helper/AGENT.md", "denied instruction/skill file"),
@@ -721,7 +721,7 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
         ("skills/review/SKILL.md", "denied instruction/skill file"),
         ("skills/verify/skill.md", "denied instruction/skill file"),
         ("packages/flywheel/skills/flywheel/SKILL.md", "denied instruction/skill file"),
-        ("ui/skills/construct-view/SKILL.md", "denied instruction/skill file"),
+        ("clients/web/skills/construct-view/SKILL.md", "denied instruction/skill file"),
         ("PROTOCOL.md", "denied instruction/skill file"),
         ("protocol.md", "denied instruction/skill file"),
         ("packages/swarm/PROTOCOL.md", "denied instruction/skill file"),
@@ -735,7 +735,7 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
             "packages/foo/skill/sub/references/bar.md",
             "denied instruction/skill/spec directory 'skill/'",
         ),
-        ("ui/skill/references/guide.md", "denied instruction/skill/spec directory 'skill/'"),
+        ("clients/web/skill/references/guide.md", "denied instruction/skill/spec directory 'skill/'"),
         ("skills/README.md", "denied instruction/skill/spec directory 'skills/'"),
         (
             "skills/references/principles/boundary-discipline.md",
@@ -758,21 +758,21 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
         assert_denied(path, vec![file_stat_with_new(path, 2, 1, Some(false))], needle);
     }
 
-    // All of `ui/core/**` (source, nested modules, docs, and generated `dist/**`) fails closed.
+    // All of `clients/web/core/**` (source, nested modules, docs, and generated `dist/**`) fails closed.
     for path in [
-        "ui/core/state.ts",
-        "ui/core/idb.ts",
-        "ui/core/sw.ts",
-        "ui/core/doors.ts",
-        "ui/core/client.ts",
-        "ui/core/tokens.ts",
-        "ui/core/transports/store.ts",
-        "ui/core/webmcp/server.ts",
-        "ui/core/README.md",
-        "ui/core/dist/state.js",
-        "ui/core/transports/dist/store.js",
-        "ui/core/asset_manifest.json",
-        "ui/Core/state.ts",
+        "clients/web/core/state.ts",
+        "clients/web/core/idb.ts",
+        "clients/web/core/sw.ts",
+        "clients/web/core/doors.ts",
+        "clients/web/core/client.ts",
+        "clients/web/core/tokens.ts",
+        "clients/web/core/transports/store.ts",
+        "clients/web/core/webmcp/server.ts",
+        "clients/web/core/README.md",
+        "clients/web/core/dist/state.js",
+        "clients/web/core/transports/dist/store.js",
+        "clients/web/core/asset_manifest.json",
+        "clients/web/Core/state.ts",
         "vendor/ui/core/state.ts",
     ] {
         assert_denied(
@@ -782,20 +782,20 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
         );
     }
     assert_denied(
-        "ui/core source + ui/core/dist",
+        "clients/web/core source + clients/web/core/dist",
         vec![
-            file_stat_with_new("ui/core/state.ts", 3, 1, Some(false)),
-            file_stat_with_new("ui/core/dist/state.js", 3, 1, Some(false)),
+            file_stat_with_new("clients/web/core/state.ts", 3, 1, Some(false)),
+            file_stat_with_new("clients/web/core/dist/state.js", 3, 1, Some(false)),
         ],
         "denied ui/core path",
     );
 
-    // Write-protected `ui/tests/invariants*.test.ts` fails closed directly in OSS `fast_track`.
+    // Write-protected `clients/web/tests/invariants*.test.ts` fails closed directly in OSS `fast_track`.
     for path in [
-        "ui/tests/invariants.test.ts",
-        "ui/tests/invariants_cdp.test.ts",
-        "ui/tests/invariants_extra.test.ts",
-        "ui/tests/INVARIANTS_MOBILE.test.ts",
+        "clients/web/tests/invariants.test.ts",
+        "clients/web/tests/invariants_cdp.test.ts",
+        "clients/web/tests/invariants_extra.test.ts",
+        "clients/web/tests/INVARIANTS_MOBILE.test.ts",
         "vendor/ui/tests/invariants.test.ts",
     ] {
         assert_denied(
@@ -807,19 +807,19 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
 
     // Mixed leaf-UI + denied-path diffs fail closed with the denied-path reason.
     for (leaf, denied, needle) in [
-        ("ui/components/button.ts", "ui/core/state.ts", "denied ui/core path"),
-        ("ui/components/button.ts", "ui/core/dist/state.js", "denied ui/core path"),
+        ("clients/web/components/button.ts", "clients/web/core/state.ts", "denied ui/core path"),
+        ("clients/web/components/button.ts", "clients/web/core/dist/state.js", "denied ui/core path"),
         (
-            "ui/theme/tokens.css",
-            "ui/tests/invariants.test.ts",
+            "clients/web/theme/tokens.css",
+            "clients/web/tests/invariants.test.ts",
             "denied write-protected UI invariant test",
         ),
         (
-            "ui/components/button.css",
-            "ui/tests/invariants_cdp.test.ts",
+            "clients/web/components/button.css",
+            "clients/web/tests/invariants_cdp.test.ts",
             "denied write-protected UI invariant test",
         ),
-        ("ui/components/button.ts", "ui/skills/construct-view/SKILL.md", "denied instruction/skill file"),
+        ("clients/web/components/button.ts", "clients/web/skills/construct-view/SKILL.md", "denied instruction/skill file"),
         ("packages/workbench/ui/topbar.css", "AGENTS.md", "denied instruction/skill file"),
         (
             "packages/workbench/ui/topbar.css",
@@ -847,10 +847,10 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
     // Renames originating from newly denied paths fail closed.
     for (old, new_path, needle) in [
         ("AGENTS.md", "README.md", "rename source denied instruction/skill file"),
-        ("ui/core/state.ts", "ui/components/state.ts", "rename source denied ui/core path"),
+        ("clients/web/core/state.ts", "clients/web/components/state.ts", "rename source denied ui/core path"),
         (
-            "ui/tests/invariants.test.ts",
-            "ui/tests/other.test.ts",
+            "clients/web/tests/invariants.test.ts",
+            "clients/web/tests/other.test.ts",
             "rename source denied write-protected UI invariant test",
         ),
     ] {
@@ -860,7 +860,7 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
     }
 
     // Newly created, copied/renamed, and unknown-status zero-deletion `.md` files fail closed.
-    for path in ["NOTES.md", "README.md", "packages/workbench/NOTES.md", "ui/components/NOTES.md"] {
+    for path in ["NOTES.md", "README.md", "packages/workbench/NOTES.md", "clients/web/components/NOTES.md"] {
         assert_denied(
             &format!("explicit new {path}"),
             vec![file_stat_with_new(path, 5, 0, Some(true))],
@@ -908,7 +908,7 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
         ("existing README pure insert", file_stat_with_new("README.md", 4, 0, Some(false))),
         (
             "existing ui README pure insert",
-            file_stat_with_new("ui/components/README.md", 2, 0, Some(false)),
+            file_stat_with_new("clients/web/components/README.md", 2, 0, Some(false)),
         ),
         ("legacy README edit with deletion", file_stat_with_new("README.md", 4, 1, None)),
         (
@@ -949,15 +949,15 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
     // Path-normalization edge cases fail closed rather than bypassing denylists or canonicalization.
     for (bad_path, needle) in [
         ("./AGENTS.md", "invalid segment '.'"),
-        ("./ui/core/state.ts", "invalid segment '.'"),
-        ("./ui/tests/invariants.test.ts", "invalid segment '.'"),
+        ("./clients/web/core/state.ts", "invalid segment '.'"),
+        ("./clients/web/tests/invariants.test.ts", "invalid segment '.'"),
         ("./ui/theme/tokens.css", "invalid segment '.'"),
-        ("ui/./core/state.ts", "invalid segment '.'"),
-        ("ui/components/../core/state.ts", "invalid segment '..'"),
-        ("ui/tests/../tests/invariants.test.ts", "invalid segment '..'"),
-        ("ui//core/state.ts", "invalid segment ''"),
+        ("clients/web/./core/state.ts", "invalid segment '.'"),
+        ("clients/web/components/../core/state.ts", "invalid segment '..'"),
+        ("clients/web/tests/../tests/invariants.test.ts", "invalid segment '..'"),
+        ("clients/web//core/state.ts", "invalid segment ''"),
         ("/ui/core/state.ts", "leading/trailing '/'"),
-        ("ui/core\\state.ts", "disallowed characters"),
+        ("clients/web/core\\state.ts", "disallowed characters"),
         ("UI/core/state.ts", "denied protected root 'core/'"),
         ("UI/tests/invariants.test.ts", "outside allowlisted UI/doc paths"),
         ("README.MD", "outside allowlisted UI/doc paths"),
@@ -969,9 +969,9 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
     // remain eligible.
     for files in [
         vec![
-            file_stat_with_new("ui/theme/themes/dark.css", 8, 2, Some(false)),
-            file_stat_with_new("ui/components/sub/pill.ts", 12, 0, Some(true)),
-            file_stat_with_new("ui/tests/button.test.ts", 15, 0, Some(true)),
+            file_stat_with_new("clients/web/theme/themes/dark.css", 8, 2, Some(false)),
+            file_stat_with_new("clients/web/components/sub/pill.ts", 12, 0, Some(true)),
+            file_stat_with_new("clients/web/tests/button.test.ts", 15, 0, Some(true)),
         ],
         vec![
             file_stat_with_new("packages/workbench/ui/layouts/compact.css", 6, 0, Some(true)),
@@ -1014,7 +1014,7 @@ fn evaluate_fast_track_dist_bundle_rule() {
     }
 
     // `task-20`-shaped diff: 45 non-test TS/CSS lines + 180 test lines + rebuilt
-    // `packages/models/ui/dist/*.js` + shared `ui/dist/asset_manifest.json` qualifies (both with
+    // `packages/models/ui/dist/*.js` + shared `clients/web/dist/asset_manifest.json` qualifies (both with
     // raw generated line counts > 500 and with zeroed `0/0` counts from `diff-stat`).
     for (dist_a, manifest_a, expected_dist) in [(520, 40, 560), (0, 0, 0)] {
         let task20 = report(
@@ -1026,7 +1026,7 @@ fn evaluate_fast_track_dist_bundle_rule() {
                 file_stat("packages/models/ui/quota.css", 0, 5),
                 file_stat("packages/models/ui/dist/quota.js", dist_a, 0),
                 file_stat("packages/models/ui/dist/quota_guardrails.js", 0, 0),
-                file_stat("ui/dist/asset_manifest.json", manifest_a, 0),
+                file_stat("clients/web/dist/asset_manifest.json", manifest_a, 0),
                 file_stat("packages/models/ui/tests/models_ui.test.ts", 120, 60),
             ],
         );
@@ -1042,17 +1042,17 @@ fn evaluate_fast_track_dist_bundle_rule() {
         }
     }
 
-    // Packed `ui/dist/{boot.js,boot.css,theme.css,asset_manifest.json}` (no 1:1 source stem)
+    // Packed `clients/web/dist/{boot.js,boot.css,theme.css,asset_manifest.json}` (no 1:1 source stem)
     // qualifies and does not push `total_lines` past `max_total_lines`.
     let bundled = report(
         "31b",
         HASH_A,
         vec![
-            file_stat("ui/theme/tokens.css", 12, 4),
-            file_stat("ui/dist/boot.js", 400, 400),
-            file_stat("ui/dist/boot.css", 50, 50),
-            file_stat("ui/dist/theme.css", 80, 80),
-            file_stat("ui/dist/asset_manifest.json", 4, 4),
+            file_stat("clients/web/theme/tokens.css", 12, 4),
+            file_stat("clients/web/dist/boot.js", 400, 400),
+            file_stat("clients/web/dist/boot.css", 50, 50),
+            file_stat("clients/web/dist/theme.css", 80, 80),
+            file_stat("clients/web/dist/asset_manifest.json", 4, 4),
         ],
     );
     assert!(matches!(
@@ -1093,7 +1093,7 @@ fn evaluate_fast_track_dist_bundle_rule() {
     for (path, added) in [
         ("packages/workbench/ui/dist/topbar.js", 2),
         ("packages/workbench/ui/dist/topbar.js", 0),
-        ("ui/dist/asset_manifest.json", 4),
+        ("clients/web/dist/asset_manifest.json", 4),
     ] {
         assert!(
             matches!(
@@ -1196,13 +1196,13 @@ fn evaluate_fast_track_dist_bundle_rule() {
         ),
         FastTrackDecision::Ineligible(_)
     ));
-    let mut renamed_manifest = file_stat("ui/dist/asset_manifest.json", 2, 0);
-    renamed_manifest.old_path = Some("ui/dist/old.js".into());
+    let mut renamed_manifest = file_stat("clients/web/dist/asset_manifest.json", 2, 0);
+    renamed_manifest.old_path = Some("clients/web/dist/old.js".into());
     assert!(matches!(
         evaluate_fast_track(
             &cfg,
             "39",
-            &report("39", HASH_A, vec![file_stat("ui/a.ts", 2, 0), renamed_manifest]),
+            &report("39", HASH_A, vec![file_stat("clients/web/a.ts", 2, 0), renamed_manifest]),
             1,
         ),
         FastTrackDecision::Ineligible(_)
@@ -1276,7 +1276,7 @@ async fn dispatcher_fast_tracks_small_ui_cl_without_spawning_reviewer() {
         "missing fast-track audit comment in {msgs:?}"
     );
 
-    // Also fast-track a 75-line TS/CSS + rebuilt `dist/*.js` + `ui/dist/asset_manifest.json` +
+    // Also fast-track a 75-line TS/CSS + rebuilt `dist/*.js` + `clients/web/dist/asset_manifest.json` +
     // 150-line test diff (`task-20` shape) in the same sweep with zero reviewer spawn.
     provider.set(
         "42020",
@@ -1287,7 +1287,7 @@ async fn dispatcher_fast_tracks_small_ui_cl_without_spawning_reviewer() {
                 file_stat("packages/models/ui/quota.ts", 35, 20),
                 file_stat("packages/models/ui/quota.css", 10, 10),
                 file_stat("packages/models/ui/dist/quota.js", 180, 120),
-                file_stat("ui/dist/asset_manifest.json", 12, 12),
+                file_stat("clients/web/dist/asset_manifest.json", 12, 12),
                 file_stat("packages/models/ui/tests/models_ui.test.ts", 100, 50),
             ],
         )),
@@ -1310,7 +1310,7 @@ async fn dispatcher_fast_tracks_small_ui_cl_without_spawning_reviewer() {
 async fn fast_track_and_review_gate_honor_canonical_pending_and_submitted_change() {
     let root = TempDir::new().unwrap();
     let provider = Arc::new(MapDiffProvider::default());
-    let mk_rep = |cid: &str| report(cid, HASH_A, vec![file_stat("ui/a.css", 2, 1)]);
+    let mk_rep = |cid: &str| report(cid, HASH_A, vec![file_stat("clients/web/a.css", 2, 1)]);
     for cid in ["42031", "42032", "42033", "ssyqwrsx", "42040", "42050"] {
         provider.set(cid, Ok(mk_rep(cid)));
     }
@@ -1503,14 +1503,14 @@ async fn dispatcher_fails_closed_to_reviewer_for_ineligible_and_spoofed_cls() {
     provider.set("101", Ok(report("101", HASH_A, vec![file_stat("packages/swarm/src/lib.rs", 1, 0)])));
     provider.set("102", Ok(report("102", HASH_A, vec![file_stat("packages/workbench/BUILD", 1, 0)])));
     provider.set("103", Ok(report("103", HASH_A, vec![file_stat("packages/workbench/plugin.toml", 1, 0)])));
-    provider.set("104", Ok(report("104", HASH_A, vec![file_stat("ui/run.sh", 1, 0)])));
+    provider.set("104", Ok(report("104", HASH_A, vec![file_stat("clients/web/run.sh", 1, 0)])));
     provider.set("105", Ok(report("105", HASH_A, vec![file_stat("tools/verify/README.md", 1, 0)])));
-    provider.set("106", Ok(report("106", HASH_A, vec![file_stat("ui/../README.md", 1, 0)])));
-    provider.set("107", Ok(report("107", HASH_A, vec![file_stat("ui/big.ts", 101, 0)])));
-    provider.set("108", Ok(report("108", HASH_A, vec![file_stat("ui/dist/only.js", 4, 0)])));
+    provider.set("106", Ok(report("106", HASH_A, vec![file_stat("clients/web/../README.md", 1, 0)])));
+    provider.set("107", Ok(report("107", HASH_A, vec![file_stat("clients/web/big.ts", 101, 0)])));
+    provider.set("108", Ok(report("108", HASH_A, vec![file_stat("clients/web/dist/only.js", 4, 0)])));
     provider.set("109", Err("diff command failed".into()));
-    provider.set("110", Ok(report("999", HASH_A, vec![file_stat("ui/a.css", 1, 0)])));
-    provider.set("111", Ok(report("111", HASH_A, vec![file_stat("ui/a.css", 2, 0)])));
+    provider.set("110", Ok(report("999", HASH_A, vec![file_stat("clients/web/a.css", 1, 0)])));
+    provider.set("111", Ok(report("111", HASH_A, vec![file_stat("clients/web/a.css", 2, 0)])));
 
     let (store, spawn, _bridge, remote, dispatcher, _ctx) = setup_harness(
         &root,
@@ -1672,7 +1672,7 @@ async fn snapshot_amend_before_submit_invalidates_and_spawns_reviewer() {
 async fn review_gate_blocks_forgery_self_fast_track_and_post_approval_tampering() {
     let root = TempDir::new().unwrap();
     let provider = Arc::new(MapDiffProvider::default());
-    let clean_rep = report("300", HASH_A, vec![file_stat("ui/a.css", 3, 0)]);
+    let clean_rep = report("300", HASH_A, vec![file_stat("clients/web/a.css", 3, 0)]);
     provider.set("300", Ok(clean_rep.clone()));
     let valid_receipt = match evaluate_fast_track(&enabled_cfg(), "300", &clean_rep, 100) {
         FastTrackDecision::Eligible(r) => r,
@@ -1911,7 +1911,7 @@ async fn cmd_diff_provider_and_submit_env_propagation() {
 set -eu
 cat >/dev/null
 if [ "${{IMP_PENDING_CL:-}}" = "400" ]; then
-  printf '{{"change_id":"400","snapshot_hash":"{HASH_A}","files":[{{"path":"ui/a.css","added":2,"deleted":1}}]}}\n'
+  printf '{{"change_id":"400","snapshot_hash":"{HASH_A}","files":[{{"path":"clients/web/a.css","added":2,"deleted":1}}]}}\n'
 elif [ "${{IMP_PENDING_CL:-}}" = "401" ]; then
   echo "not-json"
 elif [ "${{IMP_PENDING_CL:-}}" = "402" ]; then
@@ -1960,11 +1960,11 @@ fn fast_track_denies_instruction_skill_spec_ui_core_and_invariant_paths() {
         "specs/flywheel.md",
         "docs/specs/flywheel.md",
         "docs/adr/0001-flywheel.md",
-        "ui/core/app.ts",
+        "clients/web/core/app.ts",
         "vendor/ui/core/panel.ts",
-        "ui/tests/invariants.test.ts",
-        "ui/tests/invariants_cdp.test.ts",
-        "ui/tests/invariants/helper.test.ts",
+        "clients/web/tests/invariants.test.ts",
+        "clients/web/tests/invariants_cdp.test.ts",
+        "clients/web/tests/invariants/helper.test.ts",
     ];
     for path in denied {
         let rep = report("99", HASH_A, vec![file_stat(path, 3, 1)]);
@@ -1979,8 +1979,8 @@ fn fast_track_denies_instruction_skill_spec_ui_core_and_invariant_paths() {
         "98",
         HASH_A,
         vec![
-            file_stat("ui/components/badge.css", 4, 2),
-            file_stat("ui/tests/badge.test.ts", 10, 0),
+            file_stat("clients/web/components/badge.css", 4, 2),
+            file_stat("clients/web/tests/badge.test.ts", 10, 0),
         ],
     );
     assert!(matches!(
@@ -2161,12 +2161,12 @@ fn calibration_measures_r1_pass_and_escapes_and_widens_only_when_all_gates_pass(
     assert_eq!(c_clean.effective.max_total_lines, 1000);
 
     // Widened config accepts 180-line UI edit, STILL rejects protected paths!
-    let ui_180 = report("200", HASH_A, vec![file_stat("ui/components/badge.css", 180, 0)]);
+    let ui_180 = report("200", HASH_A, vec![file_stat("clients/web/components/badge.css", 180, 0)]);
     assert!(matches!(
         evaluate_fast_track(&c_clean.effective, "200", &ui_180, 1),
         FastTrackDecision::Eligible(_)
     ));
-    for protected in ["AGENTS.md", "skills/a/SKILL.md", "specs/a.md", "ui/core/x.ts", "ui/tests/invariants.test.ts", "packages/swarm/src/lib.rs"] {
+    for protected in ["AGENTS.md", "skills/a/SKILL.md", "specs/a.md", "clients/web/core/x.ts", "clients/web/tests/invariants.test.ts", "packages/swarm/src/lib.rs"] {
         let prot_rep = report("201", HASH_A, vec![file_stat(protected, 3, 0)]);
         assert!(
             matches!(
@@ -2330,7 +2330,7 @@ widened_max_non_test_lines = 250
 widened_max_total_lines = 1000
 "#;
     let provider = Arc::new(MapDiffProvider::default());
-    provider.set("501", Ok(report("501", HASH_A, vec![file_stat("ui/components/panel.css", 160, 0)])));
+    provider.set("501", Ok(report("501", HASH_A, vec![file_stat("clients/web/components/panel.css", 160, 0)])));
     provider.set("502", Ok(report("502", HASH_B, vec![file_stat("AGENTS.md", 2, 0)])));
     let (store, _spawn, _bridge, _remote, dispatcher, _ctx) = setup_harness(
         &root,
@@ -2447,7 +2447,7 @@ diff_cmd = ["sh", "-c", "touch '{}' && exit 99"]
         .edge_put_kind(&worker, "agent:worker-ft", &Handle::Node("t-o1".into()), "working_on")
         .unwrap();
 
-    let clean_rep = report("77001", HASH_A, vec![file_stat("ui/a.css", 6, 0)]);
+    let clean_rep = report("77001", HASH_A, vec![file_stat("clients/web/a.css", 6, 0)]);
     let mut cfg = enabled_cfg();
     let over_ceiling_cfg = cfg.clone();
     cfg.max_non_test_lines = 40;
@@ -2561,7 +2561,7 @@ diff_cmd = ["sh", "-c", "touch '{}' && exit 99"]
     // Once approved, deleting or overwriting the supervisor FastTrackReceipt is vetoed, and any
     // tampered receipt or mismatched `submitted_cl` on `approved -> done` is rejected in pure O(1).
     assert!(store.node_delete(&sup, &sid, None).is_err());
-    let other_rep = report("77002", HASH_B, vec![file_stat("ui/a.css", 2, 0)]);
+    let other_rep = report("77002", HASH_B, vec![file_stat("clients/web/a.css", 2, 0)]);
     let other_receipt = match evaluate_fast_track(&cfg, "77002", &other_rep, 1_700_000_001_000) {
         FastTrackDecision::Eligible(r) => r,
         FastTrackDecision::Ineligible(e) => panic!("{e}"),

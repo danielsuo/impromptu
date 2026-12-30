@@ -5,7 +5,7 @@ Covers:
   fail-closed, and IMPROMPTU_OWNER_APPROVED_CORE=1 unlock) and .git
   PROTECTED_ROOTS parity, plus non-protected edits without forced README churn.
 - Deterministic OSS .md path allowlist (and retired docs/, todo/, TODO.md).
-- D5 dependency budget (zero package.json/lockfile/node_modules in root, ui/,
+- D5 dependency budget (zero package.json/lockfile/node_modules in root, clients/web/,
   and packages/*/ui/; Cargo.toml external-crate ceiling, audit set, wildcard/git
   rejection, and direct non-workspace member dependency rejection).
 - Structural drift checks: ARCHITECTURE.md & packages/README.md 1:1 workspace
@@ -302,8 +302,8 @@ class DoctorGatesTest(unittest.TestCase):
     )
     _write(
         ws / "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
-        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/"
-        " ui/skills/\n",
+        "# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/"
+        " clients/web/skills/\n",
     )
     _write(
         ws / "specs/sample.md",
@@ -323,7 +323,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "ui/tests/common.rs",
+        ws / "clients/web/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     )
     _write(ws / "tools/verify/README.md", "# Verifiers\n")
@@ -421,8 +421,8 @@ class DoctorGatesTest(unittest.TestCase):
     return ":".join(parts)
 
   def test_path_encoded_hot_and_render_guards(self) -> None:
-    hot_rs = self.ws / "ui/src/sample_hot.rs"
-    render_ts = self.ws / "ui/components/sample_render.ts"
+    hot_rs = self.ws / "clients/web/src/sample_hot.rs"
+    render_ts = self.ws / "clients/web/components/sample_render.ts"
     # Clean files: comments, literals, pure std::net::IpAddr, bounded queries,
     # and strictly test-only #[cfg(test)] / #[cfg(all(test, unix))] pass.
     _write(
@@ -472,11 +472,11 @@ class DoctorGatesTest(unittest.TestCase):
     )
     # Test-dir *_hot.rs and *_render.ts are exempt.
     _write(
-        self.ws / "ui/tests/fixture_hot.rs",
+        self.ws / "clients/web/tests/fixture_hot.rs",
         'fn t() { let _ = std::fs::read("x"); }\n',
     )
     _write(
-        self.ws / "ui/tests/fixture_render.ts",
+        self.ws / "clients/web/tests/fixture_render.ts",
         "export const x = () => fetch('/x');\n",
     )
     self._assert_pass(self._run_doctor())
@@ -552,7 +552,7 @@ class DoctorGatesTest(unittest.TestCase):
     ]
     for name, src in bad_rust:
       with self.subTest(rust=name):
-        hits = pg.scan_rust_hot("ui/src/sample_hot.rs", src)
+        hits = pg.scan_rust_hot("clients/web/src/sample_hot.rs", src)
         self.assertTrue(hits, f"expected hot-path-guard hit for {name}: {src}")
 
     bad_ts = [
@@ -595,7 +595,7 @@ class DoctorGatesTest(unittest.TestCase):
     ]
     for name, src in bad_ts:
       with self.subTest(ts=name):
-        hits = pg.scan_ts_render("ui/components/sample_render.ts", src)
+        hits = pg.scan_ts_render("clients/web/components/sample_render.ts", src)
         self.assertTrue(
             hits, f"expected sync-render-guard hit for {name}: {src}"
         )
@@ -1044,21 +1044,21 @@ class DoctorGatesTest(unittest.TestCase):
     _write(self.ws / "skills/README.md", "# Skills\n\n- `demo/`: Demo.\n")
     _write(self.ws / "packages/store/SPEC.md", "# Store Spec\n")
     _write(
-        self.ws / "mobile/README.md",
-        "# Mobile\n\nOutputs: `mobile/dist/` and `mobile/www/`.\n",
+        self.ws / "clients/mobile/README.md",
+        "# Mobile\n\nOutputs: `clients/mobile/dist/` and `clients/mobile/www/`.\n",
     )
-    _write(self.ws / "mobile/ios/README.md", "# Mobile iOS\n")
-    _write(self.ws / "mobile/push-relay/README.md", "# Push Relay\n")
+    _write(self.ws / "clients/mobile/ios/README.md", "# Mobile iOS\n")
+    _write(self.ws / "clients/mobile/push-relay/README.md", "# Push Relay\n")
     self._assert_pass(self._run_doctor())
 
     for bad in (
         "NOTES.md",
         "packages/store/NOTES.md",
         "specs/Bad_Name.md",
-        "ui/scratch.markdown",
-        "mobile/NOTES.md",
-        "mobile/ios/NOTES.md",
-        "mobile/push-relay/NOTES.md",
+        "clients/web/scratch.markdown",
+        "clients/mobile/NOTES.md",
+        "clients/mobile/ios/NOTES.md",
+        "clients/mobile/push-relay/NOTES.md",
         "push-relay/README.md",
     ):
       p = self.ws / bad
@@ -1077,9 +1077,9 @@ class DoctorGatesTest(unittest.TestCase):
   def test_dep_budget_npm_and_cargo(self) -> None:
     for npm_rel in (
         "package.json",
-        "ui/package.json",
+        "clients/web/package.json",
         "packages/store/ui/package.json",
-        "ui/pnpm-lock.yaml",
+        "clients/web/pnpm-lock.yaml",
     ):
       p = self.ws / npm_rel
       _write(p, "{}\n")
@@ -1090,7 +1090,7 @@ class DoctorGatesTest(unittest.TestCase):
       p.unlink()
     shutil.rmtree(self.ws / "packages/store/ui", ignore_errors=True)
 
-    nm = self.ws / "ui/node_modules"
+    nm = self.ws / "clients/web/node_modules"
     nm.mkdir(parents=True)
     self._assert_fail(
         self._run_doctor(extra_args=("--ui-only",)), "[dep-budget]"
@@ -1178,7 +1178,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         ("packages/store/ui/bad.ts", "export const o = new Option('A', 'a');\n"),
         (
-            "ui/components/bad.ts",
+            "clients/web/components/bad.ts",
             'export const h = `<select name="x"></select>`;\n',
         ),
         (
@@ -1216,20 +1216,20 @@ class DoctorGatesTest(unittest.TestCase):
         'sandbox allow-scripts"))\n'
         "}\n"
     )
-    _write(self.ws / "ui/src/frame.rs", good_frame)
-    # Permitted: fail-closed deny-lists in ui/core/sw.ts & mobile/, protected
+    _write(self.ws / "clients/web/src/frame.rs", good_frame)
+    # Permitted: fail-closed deny-lists in clients/web/core/sw.ts & clients/mobile/, protected
     # imp/ CLI (separate §9.1(5) follow-up), and the two scoped rejection tests.
     _write(
-        self.ws / "ui/core/tsconfig.sw.json",
+        self.ws / "clients/web/core/tsconfig.sw.json",
         '{"compilerOptions":{"lib":["ES2022","WebWorker"]},'
         '"include":["./sw.ts","./**/*.sw.ts"]}\n',
     )
     _write(
-        self.ws / "ui/core/sw.ts",
+        self.ws / "clients/web/core/sw.ts",
         "export const DENY_RE = /^\\/(?:api|widget_frame(?:\\/|$))/;\n",
     )
     _write(
-        self.ws / "mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift",
+        self.ws / "clients/mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift",
         'let blocked = lower == "/widget_frame"\n',
     )
     _write(
@@ -1250,34 +1250,34 @@ class DoctorGatesTest(unittest.TestCase):
         "export const ok = true;\n",
     )
     _write(
-        self.ws / "ui/src/surface_verify_test.rs",
+        self.ws / "clients/web/src/surface_verify_test.rs",
         'const BAD: &str = "window.IMP_WIDGET.confirmOneWay({})";\n',
     )
     self._assert_pass(self._run_doctor())
 
     for rel, snippet, token in (
         (
-            "ui/src/server.rs",
+            "clients/web/src/server.rs",
             'fn r() { let _ = ".route(\\"/widget_frame\\", get(h))"; }\n',
             "/widget_frame",
         ),
         (
-            "ui/src/sse.rs",
+            "clients/web/src/sse.rs",
             "pub(crate) async fn handle_widget_frame() {}\n",
             "handle_widget_frame",
         ),
         (
-            "ui/src/sse.rs",
+            "clients/web/src/sse.rs",
             'const WIDGET_FRAME_HTML: &str = "<html></html>";\n',
             "WIDGET_FRAME_HTML",
         ),
         (
-            "ui/src/sse.rs",
+            "clients/web/src/sse.rs",
             'const WIDGET_FRAME_CSP_TEMPLATE: &str = "default-src \'none\'";\n',
             "WIDGET_FRAME_CSP_TEMPLATE",
         ),
         (
-            "ui/src/bridge.rs",
+            "clients/web/src/bridge.rs",
             'const JS: &str = "window.IMP_WIDGET = {};";\n',
             "window.IMP_WIDGET",
         ),
@@ -1307,7 +1307,7 @@ class DoctorGatesTest(unittest.TestCase):
             "WIDGET_FRAME_HTML",
         ),
         (
-            "ui/src/surface_verify_test.rs",
+            "clients/web/src/surface_verify_test.rs",
             'const BAD: &str = "/widget_frame";\n',
             "/widget_frame",
         ),
@@ -1327,7 +1327,7 @@ class DoctorGatesTest(unittest.TestCase):
           else:
             _write(target, prev)
 
-    # Also verify ui/src/frame.rs CSP stays sealed and blob:-free.
+    # Also verify clients/web/src/frame.rs CSP stays sealed and blob:-free.
     for label, mutated in (
         ("missing connect-src", good_frame.replace("connect-src 'none'; ", "")),
         (
@@ -1338,12 +1338,12 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     ):
       with self.subTest(csp=label):
-        _write(self.ws / "ui/src/frame.rs", mutated)
+        _write(self.ws / "clients/web/src/frame.rs", mutated)
         self._assert_fail(
             self._run_doctor(),
             "build_frame_csp_with_base_path must enforce",
         )
-    _write(self.ws / "ui/src/frame.rs", good_frame)
+    _write(self.ws / "clients/web/src/frame.rs", good_frame)
     self._assert_pass(self._run_doctor())
 
   def test_workbench_page_isolation_gate(self) -> None:
@@ -1763,12 +1763,12 @@ class DoctorGatesTest(unittest.TestCase):
     )
     self._assert_fail(audit_res, "[ui-scroll-contract]")
 
-    # v2 #10h: requires ui/tests/scroll_contract.test.ts, checks invalid
+    # v2 #10h: requires clients/web/tests/scroll_contract.test.ts, checks invalid
     # NODE_BIN, runs live suite with IMP_SCROLL_CONTRACT_ROOT, and falls back
     # to static drawer/layer checks when node is absent from PATH.
     _write(css, ".st-unlayered { color: var(--imp-fg); }\n")
-    _write(self.ws / "ui/theme/tokens.css", "@layer tokens {}\n")
-    drawer_css = self.ws / "ui/components/drawer.css"
+    _write(self.ws / "clients/web/theme/tokens.css", "@layer tokens {}\n")
+    drawer_css = self.ws / "clients/web/components/drawer.css"
     _write(
         drawer_css,
         "@layer components { @scope (imp-drawer) {"
@@ -1781,7 +1781,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(
         missing_res,
         "required UI scrollability contract suite"
-        " `ui/tests/scroll_contract.test.ts` is missing",
+        " `clients/web/tests/scroll_contract.test.ts` is missing",
     )
     self.assertIn("blanket `flex-shrink: 0`", missing_res.stdout)
     self.assertIn("must live in `@layer widgets`", missing_res.stdout)
@@ -1792,7 +1792,7 @@ class DoctorGatesTest(unittest.TestCase):
         "@layer components { @scope (imp-drawer) {"
         " .imp-drawer-head { flex-shrink: 0; } } }\n",
     )
-    sc_path = self.ws / "ui/tests/scroll_contract.test.ts"
+    sc_path = self.ws / "clients/web/tests/scroll_contract.test.ts"
     _write(sc_path, "// stub scroll contract\n")
     warn_res = self._run_doctor(
         extra_args=("--ui-only", "--skip-build-fe"),
@@ -1800,7 +1800,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
     self.assertNotIn("[ui-scroll-contract]", warn_res.stdout)
     self.assertIn(
-        "skipping live ui/tests/scroll_contract.test.ts", warn_res.stderr
+        "skipping live clients/web/tests/scroll_contract.test.ts", warn_res.stderr
     )
 
     bad_node_res = self._run_doctor(
@@ -1869,11 +1869,11 @@ class DoctorGatesTest(unittest.TestCase):
           "d.style.position = 'fixed';\n"
           "d.style.transition = 'opacity 400ms ease';\n",
       )
-    # Legitimate ui/components internals, comments, selector queries, <imp-*>
+    # Legitimate clients/web/components internals, comments, selector queries, <imp-*>
     # overlay roles, 1x1 hidden input shims, <=250ms transitions, and ambient
     # non-pane keyframe pulses must produce zero false positives.
     _write(
-        self.ws / "ui/components/dialog.ts",
+        self.ws / "clients/web/components/dialog.ts",
         "export function mk(doc: Document): HTMLDialogElement {\n"
         "  const d = doc.createElement('dialog');\n"
         "  d.setAttribute('role', 'alertdialog');\n"
@@ -1882,7 +1882,7 @@ class DoctorGatesTest(unittest.TestCase):
         "}\n",
     )
     _write(
-        self.ws / "ui/components/dialog.css",
+        self.ws / "clients/web/components/dialog.css",
         ".imp-dialog { position: fixed; inset: 0; }\n",
     )
     _write(
@@ -2227,7 +2227,7 @@ class DoctorGatesTest(unittest.TestCase):
         fmap.read_text(encoding="utf-8")
         + "packages/store/ui/\npackages/swarm/ui/\n",
     )
-    # Tests, dist, and ui/components internals are ignored.
+    # Tests, dist, and clients/web/components internals are ignored.
     _write(
         self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
         "export function t(d: Document, a: HTMLElement): void {\n"
@@ -2745,11 +2745,11 @@ class DoctorGatesTest(unittest.TestCase):
     _write(self.ws / "README.md", "# Fixture\nSee `specs/README.md`.\n")
 
     # D6: duplicate llms.txt, budget, SameSite, and UI skill count drift.
-    _write(self.ws / "ui/llms.txt", "duplicate\n")
+    _write(self.ws / "clients/web/llms.txt", "duplicate\n")
     self._assert_fail(
-        self._run_doctor(), "duplicate `llms.txt` outside `ui/dist/`"
+        self._run_doctor(), "duplicate `llms.txt` outside `clients/web/dist/`"
     )
-    (self.ws / "ui/llms.txt").unlink()
+    (self.ws / "clients/web/llms.txt").unlink()
 
     _write(
         self.ws / "specs/sample.md",
@@ -2762,18 +2762,18 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(budget_res, "CORE_MAIN_THREAD_BUDGET_GZ = 108 KiB")
 
     _write(
-        self.ws / "ui/src/auth.rs",
+        self.ws / "clients/web/src/auth.rs",
         'pub const COOKIE: &str = "HttpOnly; SameSite=Lax";\n',
     )
-    _write(self.ws / "ui/SPEC.md", "# UI Spec\n`SameSite=Strict; HttpOnly`\n")
+    _write(self.ws / "clients/web/SPEC.md", "# UI Spec\n`SameSite=Strict; HttpOnly`\n")
     self._assert_fail(self._run_doctor(), "cookie SameSite=")
 
     _write(
-        self.ws / "ui/skills/alpha/SKILL.md",
+        self.ws / "clients/web/skills/alpha/SKILL.md",
         "---\nname: alpha\ndescription: A.\n---\n",
     )
     _write(
-        self.ws / "ui/skills/beta/SKILL.md",
+        self.ws / "clients/web/skills/beta/SKILL.md",
         "---\nname: beta\ndescription: B.\n---\n",
     )
     _write(
@@ -2788,9 +2788,9 @@ class DoctorGatesTest(unittest.TestCase):
     """#11i enforces strict < 12,000 raw UTF-8 bytes on bundled UI skills."""
     fm = "---\nname: brand-new\ndescription: Newly added bundled skill.\n---\n"
     fm_len = len(fm.encode("utf-8"))
-    skill_md = self.ws / "ui/skills/brand-new/SKILL.md"
+    skill_md = self.ws / "clients/web/skills/brand-new/SKILL.md"
     # Non-bundled references/*.md may exceed 12,000 B without tripping #11i.
-    _write(self.ws / "ui/skills/brand-new/references/deep.md", "r" * 13_000)
+    _write(self.ws / "clients/web/skills/brand-new/references/deep.md", "r" * 13_000)
 
     # 11,999 raw UTF-8 bytes (including YAML frontmatter) passes in --ui-only
     # and full modes.
@@ -2811,7 +2811,7 @@ class DoctorGatesTest(unittest.TestCase):
       self._assert_fail(res, "[ui-skills-inventory-sync]")
       self._assert_fail(
           res,
-          "ui/skills/brand-new/SKILL.md: bundled UI skill is 12000 UTF-8"
+          "clients/web/skills/brand-new/SKILL.md: bundled UI skill is 12000 UTF-8"
           " bytes",
       )
       self._assert_fail(res, "must be < 12000 B")
@@ -2876,10 +2876,10 @@ class DoctorGatesTest(unittest.TestCase):
     # Skills compiled in via include_str!("../skills/...") in api_skills.rs are
     # also discovered and capped even outside the flat */SKILL.md glob.
     _write(skill_md, fm + "ok\n")
-    nested = self.ws / "ui/skills/nested/extra/SKILL.md"
+    nested = self.ws / "clients/web/skills/nested/extra/SKILL.md"
     _write(nested, fm + exact_body)
     _write(
-        self.ws / "ui/src/api_skills.rs",
+        self.ws / "clients/web/src/api_skills.rs",
         (
             "const EXTRA: &str ="
             ' include_str!("../skills/nested/extra/SKILL.md");\n'
@@ -2887,33 +2887,33 @@ class DoctorGatesTest(unittest.TestCase):
     )
     self._assert_fail(
         self._run_doctor(extra_args=("--ui-only",)),
-        "ui/skills/nested/extra/SKILL.md: bundled UI skill is 12000 UTF-8"
+        "clients/web/skills/nested/extra/SKILL.md: bundled UI skill is 12000 UTF-8"
         " bytes",
     )
 
   def test_disk_only_ui_skill_exempt_from_bundling(self) -> None:
     """#11i keeps DISK_ONLY_UI_SKILLS out of BUNDLED_UI_SKILLS but indexed."""
     _write(
-        self.ws / "ui/skills/alpha/SKILL.md",
+        self.ws / "clients/web/skills/alpha/SKILL.md",
         "---\nname: alpha\ndescription: A.\n---\n",
     )
     _write(
-        self.ws / "ui/skills/design-ui/SKILL.md",
+        self.ws / "clients/web/skills/design-ui/SKILL.md",
         "---\nname: design-ui\ndescription: Design UI.\n---\n",
     )
     _write(
-        self.ws / "ui/skills/design-ui/references/purposes/example.md",
+        self.ws / "clients/web/skills/design-ui/references/purposes/example.md",
         "# Example\n",
     )
     _write(
-        self.ws / "ui/src/api_skills.rs",
-        'const BUNDLED: &[&str] = &["ui/skills/alpha/SKILL.md"];\n',
+        self.ws / "clients/web/src/api_skills.rs",
+        'const BUNDLED: &[&str] = &["clients/web/skills/alpha/SKILL.md"];\n',
     )
     _write(
         self.ws / "skills/README.md",
         "# Skills\nSee the 1 bundled UI skills (`alpha`).\n",
     )
-    _write(self.ws / "ui/README.md", "# UI\n`alpha`\n")
+    _write(self.ws / "clients/web/README.md", "# UI\n`alpha`\n")
     missing = self._run_doctor(extra_args=("--ui-only",))
     self._assert_fail(missing, "missing disk-only UI skill `design-ui`")
     self.assertNotIn(
@@ -2924,15 +2924,15 @@ class DoctorGatesTest(unittest.TestCase):
         self.ws / "skills/README.md",
         "# Skills\nSee the 1 bundled UI skill (`alpha`) plus `design-ui`.\n",
     )
-    _write(self.ws / "ui/README.md", "# UI\n`alpha`, `design-ui`\n")
+    _write(self.ws / "clients/web/README.md", "# UI\n`alpha`, `design-ui`\n")
     # #[cfg(test)] refs to retired/disk-only paths must not false-positive.
     _write(
-        self.ws / "ui/src/api_skills.rs",
+        self.ws / "clients/web/src/api_skills.rs",
         (
-            'const BUNDLED: &[&str] = &["ui/skills/alpha/SKILL.md"];\n'
+            'const BUNDLED: &[&str] = &["clients/web/skills/alpha/SKILL.md"];\n'
             "#[cfg(test)]\n"
             "mod tests {\n"
-            '    const OLD: &str = "ui/skills/ui-craft/SKILL.md";\n'
+            '    const OLD: &str = "clients/web/skills/ui-craft/SKILL.md";\n'
             "}\n"
         ),
     )
@@ -2941,45 +2941,45 @@ class DoctorGatesTest(unittest.TestCase):
     # Ungated BUNDLED_UI_SKILLS check catches missing registration and
     # string-literal registration of disk-only skills without legacy files.
     _write(
-        self.ws / "ui/src/api_skills.rs",
-        'const BUNDLED: &[&str] = &["ui/skills/design-ui/SKILL.md"];\n',
+        self.ws / "clients/web/src/api_skills.rs",
+        'const BUNDLED: &[&str] = &["clients/web/skills/design-ui/SKILL.md"];\n',
     )
     reg_res = self._run_doctor(extra_args=("--ui-only",))
     self._assert_fail(
         reg_res,
-        "shipped UI skill `ui/skills/alpha/SKILL.md` is not registered in"
+        "shipped UI skill `clients/web/skills/alpha/SKILL.md` is not registered in"
         " BUNDLED_UI_SKILLS",
     )
     self._assert_fail(
         reg_res,
-        "disk-only UI skill `ui/skills/design-ui/SKILL.md` must not be"
-        " compiled into ui/src/api_skills.rs",
+        "disk-only UI skill `clients/web/skills/design-ui/SKILL.md` must not be"
+        " compiled into clients/web/src/api_skills.rs",
     )
 
     _write(
-        self.ws / "ui/src/api_skills.rs",
+        self.ws / "clients/web/src/api_skills.rs",
         (
-            'const BUNDLED: &[&str] = &["ui/skills/alpha/SKILL.md"];\n'
+            'const BUNDLED: &[&str] = &["clients/web/skills/alpha/SKILL.md"];\n'
             'const BAD: &str = include_str!("../skills/design-ui/SKILL.md");\n'
         ),
     )
     self._assert_fail(
         self._run_doctor(extra_args=("--ui-only",)),
-        "disk-only UI skill `ui/skills/design-ui/SKILL.md` must not be"
-        " compiled into ui/src/api_skills.rs",
+        "disk-only UI skill `clients/web/skills/design-ui/SKILL.md` must not be"
+        " compiled into clients/web/src/api_skills.rs",
     )
 
   def test_ui_skills_cem_parity_and_reverse_dead_token_gate(self) -> None:
     """#11i checks 1:1 CEM/helper parity, retired skills, and dead v1 tokens."""
     _write(
-        self.ws / "ui/theme/tokens.css",
+        self.ws / "clients/web/theme/tokens.css",
         (
             "@property --imp-radius-outer { syntax: '*'; inherits: false; }\n"
             ":root { --imp-bg: #fff; --imp-accent-fg: #000; }\n"
         ),
     )
     _write(
-        self.ws / "ui/dist/custom-elements.json",
+        self.ws / "clients/web/dist/custom-elements.json",
         json.dumps({
             "schemaVersion": "2.1.0",
             "modules": [
@@ -2994,19 +2994,19 @@ class DoctorGatesTest(unittest.TestCase):
             ],
         }),
     )
-    _write(self.ws / "ui/components/row_helpers.ts", "export const ok = 1;\n")
+    _write(self.ws / "clients/web/components/row_helpers.ts", "export const ok = 1;\n")
     _write(
         self.ws
         / "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
-        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/"
+        "# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/ clients/web/skills/"
         " row_helpers.ts\n",
     )
     _write(
-        self.ws / "ui/skills/design-ui/SKILL.md",
+        self.ws / "clients/web/skills/design-ui/SKILL.md",
         "---\nname: design-ui\ndescription: Design UI.\n---\n"
         "Use `--imp-bg`, `--imp-radius-outer`, and `<imp-button>`.\n",
     )
-    guide = self.ws / "ui/skills/design-ui/references/components/core.md"
+    guide = self.ws / "clients/web/skills/design-ui/references/components/core.md"
     _write(
         guide,
         (
@@ -3042,14 +3042,14 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        self.ws / "ui/skills/ui-craft/SKILL.md",
+        self.ws / "clients/web/skills/ui-craft/SKILL.md",
         "---\nname: ui-craft\ndescription: Retired.\n---\n",
     )
     bad = self._run_doctor(extra_args=("--ui-only", "--verbose"))
     for needle in (
         "CEM component `<imp-badge>` missing table row",
         "duplicate component guide table row for `<imp-button>`",
-        "non-CEM helper module `ui/components/row_helpers.ts` missing",
+        "non-CEM helper module `clients/web/components/row_helpers.ts` missing",
         "unknown `--imp-*` token `--imp-on-accent`",
         "unknown `--imp-*` token `--imp-bad-soft`",
         "unknown `<imp-card>` tag absent from custom-elements.json",
@@ -3062,32 +3062,32 @@ class DoctorGatesTest(unittest.TestCase):
       self._assert_fail(bad, needle)
 
   def test_mobile_boundary_no_npm_and_no_cdn(self) -> None:
-    _write(self.ws / "mobile/src/ok.ts", "export const ok = true;\n")
+    _write(self.ws / "clients/mobile/src/ok.ts", "export const ok = true;\n")
     self._assert_pass(self._run_doctor())
 
-    _write(self.ws / "mobile/package.json", "{}\n")
+    _write(self.ws / "clients/mobile/package.json", "{}\n")
     self._assert_fail(self._run_doctor(), "[dep-budget]")
-    (self.ws / "mobile/package.json").unlink()
+    (self.ws / "clients/mobile/package.json").unlink()
 
     _write(
-        self.ws / "mobile/src/cdn.ts",
+        self.ws / "clients/mobile/src/cdn.ts",
         "import x from 'https://cdn.example.com/x.js';\nexport { x };\n",
     )
     self._assert_fail(self._run_doctor(), "[bundle-and-supply-chain]")
-    (self.ws / "mobile/src/cdn.ts").unlink()
+    (self.ws / "clients/mobile/src/cdn.ts").unlink()
 
     for rel, body in (
         (
-            "ui/core/leak.ts",
-            "import { ok } from '../../mobile/src/ok';\nexport { ok };\n",
+            "clients/web/core/leak.ts",
+            "import { ok } from '../../clients/mobile/src/ok';\nexport { ok };\n",
         ),
         (
             "packages/store/ui/leak.ts",
-            "import { ok } from '../../../mobile/src/ok';\nexport { ok };\n",
+            "import { ok } from '../../../clients/mobile/src/ok';\nexport { ok };\n",
         ),
         (
             "core/src/leak.rs",
-            'pub const X: &str = include_str!("../../mobile/src/ok.ts");\n',
+            'pub const X: &str = include_str!("../../clients/mobile/src/ok.ts");\n',
         ),
         ("imp/src/leak.rs", "use impromptu_mobile::boot;\n"),
     ):
@@ -3098,7 +3098,7 @@ class DoctorGatesTest(unittest.TestCase):
 
   def test_push_relay_boundary_and_standalone_workspace(self) -> None:
     _write(
-        self.ws / "mobile/push-relay/Cargo.toml",
+        self.ws / "clients/mobile/push-relay/Cargo.toml",
         (
             "[package]\n"
             'name = "impromptu_push_relay"\n'
@@ -3119,20 +3119,20 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        self.ws / "mobile/push-relay/src/lib.rs",
+        self.ws / "clients/mobile/push-relay/src/lib.rs",
         "pub const OK: bool = true;\n",
     )
     _write(
-        self.ws / "mobile/push-relay/src/bin/ok.rs",
+        self.ws / "clients/mobile/push-relay/src/bin/ok.rs",
         'pub const DOC: &str = include_str!("../../README.md");\n',
     )
-    _write(self.ws / "mobile/push-relay/README.md", "# Push Relay\n")
-    pr_build = self.ws / "mobile/push-relay/BUILD"
+    _write(self.ws / "clients/mobile/push-relay/README.md", "# Push Relay\n")
+    pr_build = self.ws / "clients/mobile/push-relay/BUILD"
     _write(
         pr_build,
         (
             "package(default_visibility ="
-            ' ["//example/impromptu/mobile/push-relay:__subpackages__"])\n'
+            ' ["//example/impromptu/clients/mobile/push-relay:__subpackages__"])\n'
         ),
     )
     self._assert_pass(self._run_doctor())
@@ -3140,9 +3140,9 @@ class DoctorGatesTest(unittest.TestCase):
 
     for rel, body in (
         (
-            "ui/core/leak.ts",
+            "clients/web/core/leak.ts",
             (
-                "import { x } from '../../mobile/push-relay/src/lib';\n"
+                "import { x } from '../../clients/mobile/push-relay/src/lib';\n"
                 "export { x };\n"
             ),
         ),
@@ -3150,7 +3150,7 @@ class DoctorGatesTest(unittest.TestCase):
             "core/src/leak.rs",
             (
                 "pub const X: &str ="
-                ' include_str!("../../mobile/push-relay/src/lib.rs");\n'
+                ' include_str!("../../clients/mobile/push-relay/src/lib.rs");\n'
             ),
         ),
         ("imp/src/leak.rs", "use impromptu_push_relay::OK;\n"),
@@ -3159,26 +3159,26 @@ class DoctorGatesTest(unittest.TestCase):
             "pub fn f() -> bool { impromptu_push_relay::OK }\n",
         ),
         (
-            "ui/BUILD",
+            "clients/web/BUILD",
             (
-                'deps = ["//example/impromptu/mobile/push-relay:'
+                'deps = ["//example/impromptu/clients/mobile/push-relay:'
                 'impromptu_push_relay"]\n'
             ),
         ),
         (
-            "ui/BUILD",
-            'deps = ["//example/impromptu/mobile/push-relay"]\n',
+            "clients/web/BUILD",
+            'deps = ["//example/impromptu/clients/mobile/push-relay"]\n',
         ),
         (
-            "mobile/push-relay/src/leak.rs",
-            'pub const X: &str = include_str!("../../../core/src/lib.rs");\n',
+            "clients/mobile/push-relay/src/leak.rs",
+            'pub const X: &str = include_str!("../../../../core/src/lib.rs");\n',
         ),
         (
-            "mobile/push-relay/src/leak.rs",
-            '#[path = "../../../core/src/lib.rs"]\nmod core_leak;\n',
+            "clients/mobile/push-relay/src/leak.rs",
+            '#[path = "../../../../core/src/lib.rs"]\nmod core_leak;\n',
         ),
         (
-            "mobile/push-relay/src/leak.rs",
+            "clients/mobile/push-relay/src/leak.rs",
             'pub const X: &str = include_str!("../../rust/src/lib.rs");\n',
         ),
     ):
@@ -3189,7 +3189,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     root_cargo = self.ws / "Cargo.toml"
     orig_root = root_cargo.read_text(encoding="utf-8")
-    for bad_member in ("mobile/push-relay", "mobile/*"):
+    for bad_member in ("clients/mobile/push-relay", "clients/mobile/*"):
       _write(
           root_cargo,
           orig_root.replace('"core",', f'"core",\n    "{bad_member}",', 1),
@@ -3202,7 +3202,7 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         store_cargo,
         orig_store
-        + '\nimpromptu_push_relay = { path = "../../mobile/push-relay" }\n',
+        + '\nimpromptu_push_relay = { path = "../../clients/mobile/push-relay" }\n',
     )
     self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
     _write(store_cargo, orig_store)
@@ -3211,19 +3211,19 @@ class DoctorGatesTest(unittest.TestCase):
         "//example/impromptu/core:impromptu_core",
         "//example/impromptu/imp",
         "//example/impromptu/mobile",
-        "//example/impromptu/mobile/rust:impromptu_mobile",
-        "//example/impromptu/mobile/push-relay-other:x",
+        "//example/impromptu/clients/mobile/rust:impromptu_mobile",
+        "//example/impromptu/clients/mobile/push-relay-other:x",
         "../rust/src/lib.rs",
     ):
       _write(pr_build, f'deps = ["{bad_dep}"]\n')
       self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
       pr_build.unlink()
 
-    # mobile/push-relay must not depend back on workspace crates, use
+    # clients/mobile/push-relay must not depend back on workspace crates, use
     # git/wildcard sources, use target-scoped path deps, or omit its standalone
     # [workspace].
     _write(
-        self.ws / "mobile/push-relay/Cargo.toml",
+        self.ws / "clients/mobile/push-relay/Cargo.toml",
         (
             "[package]\n"
             'name = "impromptu_push_relay"\n'
@@ -3232,12 +3232,12 @@ class DoctorGatesTest(unittest.TestCase):
             "[workspace]\n"
             'resolver = "2"\n\n'
             "[workspace.dependencies]\n"
-            'impromptu_core = { path = "../../core" }\n'
+            'impromptu_core = { path = "../../../core" }\n'
             'serde = "*"\n'
             'tokio = { git = "https://example.com/tokio.git" }\n'
             'rogue = "1"\n\n'
             "[target.'cfg(unix)'.dependencies]\n"
-            'unix_core = { path = "../../core" }\n'
+            'unix_core = { path = "../../../core" }\n'
         ),
     )
     res_bad = self._run_doctor(extra_args=("--verbose",))
@@ -3247,7 +3247,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(res_bad, "unix_core")
 
     _write(
-        self.ws / "mobile/push-relay/Cargo.toml",
+        self.ws / "clients/mobile/push-relay/Cargo.toml",
         (
             "[package]\n"
             'name = "impromptu_push_relay"\n'
@@ -3410,7 +3410,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        self.ws / "ui/core/edges_ok.ts",
+        self.ws / "clients/web/core/edges_ok.ts",
         (
             "const READ_COMPAT = new Set(['replies_to', 'reply_to', '']);\n"
             "export const okOp = { PutEdge: "
@@ -3420,10 +3420,10 @@ class DoctorGatesTest(unittest.TestCase):
     )
     self._assert_pass(self._run_doctor())
     _write(self.ws / "packages/store/src/lib.rs", orig_store_lib)
-    (self.ws / "ui/core/edges_ok.ts").unlink()
+    (self.ws / "clients/web/core/edges_ok.ts").unlink()
 
     # Production untyped (`None` / `""`) and retired `"reply_to"` edge writes
-    # across plugins/ and ui/ (Rust + TS) are all rejected.
+    # across plugins/ and clients/web/ (Rust + TS) are all rejected.
     rs_bad_cases = (
         (
             "pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "
@@ -3469,7 +3469,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
     for rel, restore in (
         ("packages/store/src/lib.rs", orig_store_lib),
-        ("ui/src/bad_edge.rs", None),
+        ("clients/web/src/bad_edge.rs", None),
     ):
       p = self.ws / rel
       for body in rs_bad_cases:
@@ -3505,7 +3505,7 @@ class DoctorGatesTest(unittest.TestCase):
             "kind: '' }) });\n"
         ),
     )
-    p_ts = self.ws / "ui/core/bad_edge.ts"
+    p_ts = self.ws / "clients/web/core/bad_edge.ts"
     for body in ts_bad_cases:
       _write(p_ts, body)
       self._assert_fail(self._run_doctor(), "[typed-edge-writes]")
@@ -3526,7 +3526,7 @@ class DoctorGatesTest(unittest.TestCase):
     shutil.rmtree(self.ws / "packages/swarm")
 
     # Closed CanonicalWriteEdgeKind and Rust GraphSchemaRegistry 1:1 parity.
-    idb_p = self.ws / "ui/core/idb.ts"
+    idb_p = self.ws / "clients/web/core/idb.ts"
     idb_orig = (
         "export const CANONICAL_WRITE_EDGE_KINDS = Object.freeze(['about',"
         " 'replies_to'] as const);\nexport type CanonicalWriteEdgeKind ="
@@ -3775,7 +3775,7 @@ class DoctorGatesTest(unittest.TestCase):
               ),
           ),
           (
-              "mobile/src/bad.ts",
+              "clients/mobile/src/bad.ts",
               (
                   "export const o = { PutEdge: { src: 'a', dst: 'node:b', "
                   "kind: 'reply_to' } };\n"
@@ -3830,7 +3830,7 @@ class DoctorGatesTest(unittest.TestCase):
           ),
       )
       hits = pg.scan_typed_edge_writes(
-          root, [root / "packages", root / "ui", root / "mobile"]
+          root, [root / "packages", root / "clients" / "web", root / "clients" / "mobile"]
       )
       hit_files = {loc.split(":", 1)[0] for _, loc, _ in hits}
       self.assertEqual(hit_files, {rel for rel, _ in cases}, hits)
@@ -3845,7 +3845,7 @@ class DoctorGatesTest(unittest.TestCase):
       )
 
     # Cross-file exported const alias hard-fails doctor.sh even with
-    # STRICT_ARCH=0, and --ui-only scans mobile/ production TS.
+    # STRICT_ARCH=0, and --ui-only scans clients/mobile/ production TS.
     _write(
         self.ws / "packages/store/src/legacy_const.rs",
         'pub(crate) const OLD_REPLY: &str = "reply_to";\n',
@@ -3866,20 +3866,20 @@ class DoctorGatesTest(unittest.TestCase):
     (self.ws / "packages/store/src/legacy_const.rs").unlink()
 
     _write(
-        self.ws / "mobile/src/bad_edge.ts",
+        self.ws / "clients/mobile/src/bad_edge.ts",
         "export const c = { writes: Object.freeze(['reply_to']) };\n",
     )
     self._assert_fail(
         self._run_doctor(extra_args=("--ui-only",)),
         "[typed-edge-writes]",
     )
-    (self.ws / "mobile/src/bad_edge.ts").unlink()
+    (self.ws / "clients/mobile/src/bad_edge.ts").unlink()
 
   def test_mobile_version_sync_and_workflow_contract(self) -> None:
     cargo_p = self.ws / "Cargo.toml"
     base_cargo = cargo_p.read_text(encoding="utf-8")
-    ios_cfg = self.ws / "mobile/ios/Config/Signing.xcconfig"
-    android_props = self.ws / "mobile/android/gradle.properties"
+    ios_cfg = self.ws / "clients/mobile/ios/Config/Signing.xcconfig"
+    android_props = self.ws / "clients/mobile/android/gradle.properties"
 
     # Mobile version file without [workspace.package].version fails closed.
     _write(ios_cfg, "MARKETING_VERSION = 0.0.3\n")
@@ -3907,15 +3907,15 @@ class DoctorGatesTest(unittest.TestCase):
     _write(android_props, "VERSION_NAME=0.0.3\n")
     self._assert_pass(self._run_doctor())
 
-    # Workflow contract: once .github/workflows exists alongside mobile/ios,
+    # Workflow contract: once .github/workflows exists alongside clients/mobile/ios,
     # both ios.yml and android.yml are required and strictly checked.
     _write_exec(
-        self.ws / "mobile/scripts/release_meta.py", "#!/usr/bin/env python3\n"
+        self.ws / "clients/mobile/scripts/release_meta.py", "#!/usr/bin/env python3\n"
     )
     _write_exec(
-        self.ws / "mobile/ios/scripts/archive_testflight.sh", "#!/bin/sh\n"
+        self.ws / "clients/mobile/ios/scripts/archive_testflight.sh", "#!/bin/sh\n"
     )
-    _write_exec(self.ws / "mobile/scripts/build_android.sh", "#!/bin/sh\n")
+    _write_exec(self.ws / "clients/mobile/scripts/build_android.sh", "#!/bin/sh\n")
     sha = "a" * 40
 
     def mk_wf(
@@ -3944,8 +3944,8 @@ class DoctorGatesTest(unittest.TestCase):
           " name: Detect\n        env:\n          BEFORE: ${{"
           " github.event.before }}\n          AFTER: ${{ github.sha }}\n"
           "          FORCED: ${{ github.event.forced }}\n        run: |\n "
-          "         python3 ./mobile/scripts/release_meta.py check-sync --root"
-          " .\n          python3 ./mobile/scripts/release_meta.py"
+          "         python3 ./clients/mobile/scripts/release_meta.py check-sync --root"
+          " .\n          python3 ./clients/mobile/scripts/release_meta.py"
           ' detect-changes --after "$AFTER"\n  build-and-test:\n    needs:'
           " [changes]\n    if: github.event_name == 'workflow_dispatch' ||"
           f" startsWith(github.ref, 'refs/tags/mobile-v') || {push_main}\n   "
@@ -3972,7 +3972,7 @@ class DoctorGatesTest(unittest.TestCase):
         "ios_touched",
         "CURRENT_PROJECT_VERSION",
         "MARKETING_VERSION",
-        "./mobile/ios/scripts/archive_testflight.sh",
+        "./clients/mobile/ios/scripts/archive_testflight.sh",
     )
     good_android = mk_wf(
         "Android",
@@ -3980,7 +3980,7 @@ class DoctorGatesTest(unittest.TestCase):
         "android_touched",
         "VERSION_CODE",
         "VERSION_NAME",
-        "./mobile/scripts/build_android.sh",
+        "./clients/mobile/scripts/build_android.sh",
         "needs.build-and-test.outputs.has_gradlew == 'true' && ",
     )
     _write(ios_wf, good_ios)
@@ -4020,7 +4020,7 @@ class DoctorGatesTest(unittest.TestCase):
             "push paths filter",
             good_ios.replace(
                 "    tags: ['mobile-v*']\n",
-                "    tags: ['mobile-v*']\n    paths: ['mobile/**']\n",
+                "    tags: ['mobile-v*']\n    paths: ['clients/mobile/**']\n",
             ),
             "omit paths/paths-ignore",
         ),
@@ -4031,7 +4031,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "missing script",
-            good_ios + "          ./mobile/scripts/missing.sh\n",
+            good_ios + "          ./clients/mobile/scripts/missing.sh\n",
             "missing local path",
         ),
         (
@@ -4096,7 +4096,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "raw_indexed_db",
-            "ui/components/box.ts",
+            "clients/web/components/box.ts",
             "export const f = () => globalThis.indexedDB.open('d');\n",
         ),
         (
@@ -4137,7 +4137,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "top_level_static_block_dom",
-            "ui/components/box.ts",
+            "clients/web/components/box.ts",
             "export class Box { static { document.createElement('div'); } }\n",
         ),
         (
@@ -4147,7 +4147,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "top_level_unguarded_ce",
-            "ui/components/box.ts",
+            "clients/web/components/box.ts",
             "customElements.define('imp-box', class extends HTMLElement {});\n",
         ),
         (
@@ -4163,7 +4163,7 @@ class DoctorGatesTest(unittest.TestCase):
         (
             "plugin_relative_ui_escape",
             "packages/alpha/ui/index.ts",
-            "import { x } from '../../../ui/core/format';\nexport { x };\n",
+            "import { x } from '../../../clients/web/core/format';\nexport { x };\n",
         ),
         (
             "sw_outside_core",
@@ -4172,7 +4172,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "sw_imports_dom",
-            "ui/core/cache.sw.ts",
+            "clients/web/core/cache.sw.ts",
             "import { focus } from './focus.js';\nexport { focus };\n",
         ),
         (
@@ -4194,7 +4194,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_safe_core_imports_host",
-            "ui/core/helper.ts",
+            "clients/web/core/helper.ts",
             (
                 "import type { ImpClient } from './host/client.js';\n"
                 "export type C = ImpClient;\n"
@@ -4202,12 +4202,12 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_safe_core_fetch",
-            "ui/core/helper.ts",
+            "clients/web/core/helper.ts",
             "export const f = () => fetch('/api/x');\n",
         ),
         (
             "frame_safe_core_imp_host",
-            "ui/core/helper.ts",
+            "clients/web/core/helper.ts",
             (
                 "export const h = () => "
                 "(window as { ImpHost?: unknown }).ImpHost;\n"
@@ -4215,12 +4215,12 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "core_too_deep",
-            "ui/core/host/nested/secret.ts",
+            "clients/web/core/host/nested/secret.ts",
             "export const s = 1;\n",
         ),
         (
             "component_imports_host",
-            "ui/components/badge.ts",
+            "clients/web/components/badge.ts",
             (
                 "import { getDefaultImpClient } from "
                 "'../core/host/client';\n"
@@ -4249,7 +4249,7 @@ class DoctorGatesTest(unittest.TestCase):
             "zone_b_imports_zone_a",
             "packages/alpha/ui/index.ts",
             (
-                "import { boot } from '../../../mobile/zone-a/main';\n"
+                "import { boot } from '../../../clients/mobile/zone-a/main';\n"
                 "export { boot };\n"
             ),
         ),
@@ -4263,7 +4263,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "zone_a_imports_host",
-            "mobile/zone-a/app.ts",
+            "clients/mobile/zone-a/app.ts",
             (
                 "import { getDefaultImpClient } from "
                 "'@imp/core/host/client';\n"
@@ -4272,15 +4272,15 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "zone_a_imports_plugin",
-            "mobile/src/app.ts",
+            "clients/mobile/src/app.ts",
             (
-                "import { x } from '../../packages/swarm/ui/index';\n"
+                "import { x } from '../../../packages/swarm/ui/index';\n"
                 "export { x };\n"
             ),
         ),
         (
             "theme_imports_core",
-            "ui/theme/theme.ts",
+            "clients/web/theme/theme.ts",
             (
                 "import { getWebStorage } from '../core/idb';\n"
                 "export { getWebStorage };\n"
@@ -4288,7 +4288,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "theme_exceeds_storage_cap",
-            "ui/theme/theme.ts",
+            "clients/web/theme/theme.ts",
             "export const f = () => [\n"
             + "  globalThis.localStorage,\n" * 6
             + "];\n",
@@ -4320,7 +4320,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "guarded_ce_and_obj_method",
-            "ui/components/box.ts",
+            "clients/web/components/box.ts",
             (
                 "export const fx = { render(el: HTMLElement) "
                 "{ el.addEventListener('click', () => {}); } };\n"
@@ -4332,7 +4332,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "zone_a_capacitor",
-            "mobile/zone-a/bridge.ts",
+            "clients/mobile/zone-a/bridge.ts",
             (
                 "import { Capacitor } from '@capacitor/core';\n"
                 "export const isNative = () => Boolean(Capacitor);\n"
@@ -4340,12 +4340,12 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "sw_imports_sibling_sw",
-            "ui/core/sw.ts",
+            "clients/web/core/sw.ts",
             "import { helper } from './cache.sw.js';\nexport { helper };\n",
         ),
         (
             "host_sw_facade",
-            "ui/core/host/sw.ts",
+            "clients/web/core/host/sw.ts",
             "export * from '../sw.js';\n",
         ),
         (
@@ -4362,12 +4362,12 @@ class DoctorGatesTest(unittest.TestCase):
         self.assertEqual(pg.scan_ts_execution_zone(rel, src), [])
 
     # Contract checks: tsconfig.sw.json DOM lib & retired OMITTED_CORE_IMPORTS.
-    sw_ts = self.ws / "ui/core/sw.ts"
-    sw_cfg = self.ws / "ui/core/tsconfig.sw.json"
+    sw_ts = self.ws / "clients/web/core/sw.ts"
+    sw_cfg = self.ws / "clients/web/core/tsconfig.sw.json"
     _write(sw_ts, "export const ok = 1;\n")
     self._assert_fail(
         self._run_doctor(extra_args=("--ui-only", "--skip-build-fe")),
-        "missing `ui/core/tsconfig.sw.json`",
+        "missing `clients/web/core/tsconfig.sw.json`",
     )
     _write(
         sw_cfg,
@@ -4381,7 +4381,7 @@ class DoctorGatesTest(unittest.TestCase):
         sw_cfg,
         '{"compilerOptions":{"lib":["ES2022","WebWorker"]},"include":["./sw.ts","./**/*.sw.ts"]}\n',
     )
-    frame_rs = self.ws / "ui/src/frame.rs"
+    frame_rs = self.ws / "clients/web/src/frame.rs"
     _write(
         frame_rs,
         'const OMITTED_CORE_IMPORTS: &[&str] = &["ui/core/client.js"];\n',
@@ -4419,120 +4419,120 @@ class DoctorGatesTest(unittest.TestCase):
   def test_gallery_and_frame_shell_and_package_import_guards(self) -> None:
     pg = _load_path_guards_module(self.vdir / "_path_guards.py")
 
-    # Edge case 1: gallery & frame ui/shell/ (and gallery packages/) imports
+    # Edge case 1: gallery & frame clients/web/shell/ (and gallery packages/) imports
     # are rejected while preserving existing host-core, frame, and plugin rules.
     exact_bad_cases = [
         (
             "gallery_shell_webmcp",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "import { start } from '../shell/webmcp_server.js';\n",
-            "`ui/gallery/` must not import `../shell/webmcp_server.js`",
+            "`clients/web/gallery/` must not import `../shell/webmcp_server.js`",
         ),
         (
             "gallery_shell_direct_store_boot",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "import { boot } from '../shell/direct_store_boot.js';\n",
-            "`ui/gallery/` must not import `../shell/direct_store_boot.js`",
+            "`clients/web/gallery/` must not import `../shell/direct_store_boot.js`",
         ),
         (
             "gallery_shell_boot_side_effect",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "import '../shell/shell_boot.js';\n",
-            "`ui/gallery/` must not import `../shell/shell_boot.js`",
+            "`clients/web/gallery/` must not import `../shell/shell_boot.js`",
         ),
         (
             "gallery_fixture_shell_nested",
-            "ui/gallery/fixtures/demo.fixture.ts",
+            "clients/web/gallery/fixtures/demo.fixture.ts",
             "import type { S } from '../../shell/webmcp_server.js';\n",
-            "`ui/gallery/` must not import `../../shell/webmcp_server.js`",
+            "`clients/web/gallery/` must not import `../../shell/webmcp_server.js`",
         ),
         (
             "gallery_shell_dynamic",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "export const load = () => import('../shell/webmcp_server.js');\n",
-            "`ui/gallery/` must not import `../shell/webmcp_server.js`",
+            "`clients/web/gallery/` must not import `../shell/webmcp_server.js`",
         ),
         (
             "gallery_shell_bare",
-            "ui/gallery/harness.ts",
-            "import { start } from 'ui/shell/webmcp_server.js';\n",
-            "`ui/gallery/` must not import `ui/shell/webmcp_server.js`",
+            "clients/web/gallery/harness.ts",
+            "import { start } from 'clients/web/shell/webmcp_server.js';\n",
+            "`clients/web/gallery/` must not import `clients/web/shell/webmcp_server.js`",
         ),
         (
             "gallery_shell_alias_traversal",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "import { start } from '@imp/core/../shell/webmcp_server.js';\n",
             (
-                "`ui/gallery/` must not import"
+                "`clients/web/gallery/` must not import"
                 " `@imp/core/../shell/webmcp_server.js`"
             ),
         ),
         (
             "gallery_packages_relative",
-            "ui/gallery/harness.ts",
-            "import { x } from '../../packages/insights/ui/index.js';\n",
+            "clients/web/gallery/harness.ts",
+            "import { x } from '../../../packages/insights/ui/index.js';\n",
             (
-                "`ui/gallery/` must not import"
-                " `../../packages/insights/ui/index.js`"
+                "`clients/web/gallery/` must not import"
+                " `../../../packages/insights/ui/index.js`"
             ),
         ),
         (
             "gallery_packages_bare",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "import { x } from 'packages/media/ui/index.js';\n",
-            "`ui/gallery/` must not import `packages/media/ui/index.js`",
+            "`clients/web/gallery/` must not import `packages/media/ui/index.js`",
         ),
         (
             "gallery_packages_nested_stack",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "import { x } from '../../acme/packages/imp/ui/index.js';\n",
             (
-                "`ui/gallery/` must not import"
+                "`clients/web/gallery/` must not import"
                 " `../../acme/packages/imp/ui/index.js`"
             ),
         ),
         (
             "gallery_packages_dynamic",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             (
                 "export const load = () =>"
-                " import('../../packages/insights/ui/index.js');\n"
+                " import('../../../packages/insights/ui/index.js');\n"
             ),
             (
-                "`ui/gallery/` must not import"
-                " `../../packages/insights/ui/index.js`"
+                "`clients/web/gallery/` must not import"
+                " `../../../packages/insights/ui/index.js`"
             ),
         ),
         (
             "gallery_preserves_host_core",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "import { getDefaultImpClient } from '@imp/core/host/client';\n",
-            "`ui/gallery/` must not import `@imp/core/host/client`",
+            "`clients/web/gallery/` must not import `@imp/core/host/client`",
         ),
         (
             "gallery_preserves_plugins_relative",
-            "ui/gallery/harness.ts",
-            "import { x } from '../../packages/alpha/ui/index.js';\n",
-            "`ui/gallery/` must not import `../../packages/alpha/ui/index.js`",
+            "clients/web/gallery/harness.ts",
+            "import { x } from '../../../packages/alpha/ui/index.js';\n",
+            "`clients/web/gallery/` must not import `../../../packages/alpha/ui/index.js`",
         ),
         (
             "gallery_preserves_plugins_bare",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "import { x } from 'packages/alpha/ui/index.js';\n",
-            "`ui/gallery/` must not import `packages/alpha/ui/index.js`",
+            "`clients/web/gallery/` must not import `packages/alpha/ui/index.js`",
         ),
         (
             "gallery_preserves_plugins_nested_stack",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             "import { x } from '../../acme/plugins/alpha/ui/index.js';\n",
             (
-                "`ui/gallery/` must not import"
+                "`clients/web/gallery/` must not import"
                 " `../../acme/plugins/alpha/ui/index.js`"
             ),
         ),
         (
             "frame_non_plugin_shell_webmcp",
-            "ui/frames/guest.ts",
+            "clients/web/frames/guest.ts",
             "import { start } from '../shell/webmcp_server.js';\n",
             (
                 "sandboxed frame module must not import host-only"
@@ -4541,7 +4541,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_non_plugin_shell_direct_store_boot",
-            "ui/frames/guest.ts",
+            "clients/web/frames/guest.ts",
             "import { boot } from '../shell/direct_store_boot.js';\n",
             (
                 "sandboxed frame module must not import host-only"
@@ -4550,7 +4550,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_non_plugin_shell_boot",
-            "ui/frames/guest.ts",
+            "clients/web/frames/guest.ts",
             "import '../shell/shell_boot.js';\n",
             (
                 "sandboxed frame module must not import host-only"
@@ -4559,7 +4559,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_non_plugin_shell_dynamic",
-            "ui/frames/guest.ts",
+            "clients/web/frames/guest.ts",
             "export const load = () => import('../shell/webmcp_server.js');\n",
             (
                 "sandboxed frame module must not import host-only"
@@ -4568,7 +4568,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_non_plugin_suffix_shell",
-            "ui/widget.frame.ts",
+            "clients/web/widget.frame.ts",
             "import { start } from './shell/webmcp_server.js';\n",
             (
                 "sandboxed frame module must not import host-only"
@@ -4580,29 +4580,29 @@ class DoctorGatesTest(unittest.TestCase):
             "acme/ui/frames/guest.ts",
             (
                 "export const load = () =>"
-                " import('../../../ui/shell/direct_store_boot.js');\n"
+                " import('../../../clients/web/shell/direct_store_boot.js');\n"
             ),
             (
                 "sandboxed frame module must not import host-only"
-                " `../../../ui/shell/direct_store_boot.js`"
+                " `../../../clients/web/shell/direct_store_boot.js`"
             ),
         ),
         (
             "frame_downstream_suffix_shell",
             "acme/ui/card.frame.ts",
-            "import '../../ui/shell/shell_boot.js';\n",
+            "import '../../clients/web/shell/shell_boot.js';\n",
             (
                 "sandboxed frame module must not import host-only"
-                " `../../ui/shell/shell_boot.js`"
+                " `../../clients/web/shell/shell_boot.js`"
             ),
         ),
         (
             "frame_plugin_bare_shell",
             "packages/alpha/ui/frames/widget.ts",
-            "import { start } from 'ui/shell/webmcp_server.js';\n",
+            "import { start } from 'clients/web/shell/webmcp_server.js';\n",
             (
                 "sandboxed frame module must not import host-only"
-                " `ui/shell/webmcp_server.js`"
+                " `clients/web/shell/webmcp_server.js`"
             ),
         ),
         (
@@ -4616,7 +4616,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_preserves_host_core",
-            "ui/frames/guest.ts",
+            "clients/web/frames/guest.ts",
             "import { getDefaultImpClient } from '@imp/core/host/client';\n",
             (
                 "sandboxed frame module must not import host-only"
@@ -4625,7 +4625,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_preserves_frame_component_relative",
-            "ui/frames/guest.ts",
+            "clients/web/frames/guest.ts",
             "import { defineFrame } from '../components/frame.js';\n",
             (
                 "sandboxed frame module must not import host-only"
@@ -4643,9 +4643,9 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_transport_core_shell",
-            "ui/core/transports/frame.ts",
+            "clients/web/core/transports/frame.ts",
             "import { start } from '../../shell/webmcp_server.js';\n",
-            "`ui/core/` must not import `../../shell/webmcp_server.js`",
+            "`clients/web/core/` must not import `../../shell/webmcp_server.js`",
         ),
     ]
     for label, rel, src, expected_msg in exact_bad_cases:
@@ -4660,7 +4660,7 @@ class DoctorGatesTest(unittest.TestCase):
     rel_plugin_frame = "packages/alpha/ui/frames/widget.ts"
     rel_plugin_hits = pg.scan_ts_execution_zone(
         rel_plugin_frame,
-        "import { start } from '../../../../ui/shell/webmcp_server.js';\n",
+        "import { start } from '../../../../clients/web/shell/webmcp_server.js';\n",
     )
     self.assertIn(
         (
@@ -4668,7 +4668,7 @@ class DoctorGatesTest(unittest.TestCase):
             f"{rel_plugin_frame}:1",
             (
                 "sandboxed frame module must not import host-only"
-                " `../../../../ui/shell/webmcp_server.js`"
+                " `../../../../clients/web/shell/webmcp_server.js`"
             ),
         ),
         rel_plugin_hits,
@@ -4676,16 +4676,16 @@ class DoctorGatesTest(unittest.TestCase):
     self.assertEqual(len(rel_plugin_hits), 2)
 
     # Edge case 2: prefix precision, allowed imports, unresolved bare specifiers
-    # (target is None), and ui/shell/-internal / host-shell callers.
+    # (target is None), and clients/web/shell/-internal / host-shell callers.
     good_cases = [
         (
             "gallery_allowed_and_unresolved",
-            "ui/gallery/harness.ts",
+            "clients/web/gallery/harness.ts",
             (
                 "import { defineShell } from '../components/shell.js';\n"
                 "import '@imp/components/shell.js';\n"
                 "import '../shell.css';\n"
-                "import 'ui/shell.css';\n"
+                "import 'clients/web/shell.css';\n"
                 "import { signal } from '../core/reactive.js';\n"
                 "import type { FrameChord } from"
                 " '../core/transports/frame.js';\n"
@@ -4702,11 +4702,11 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "frame_non_plugin_allowed_and_unresolved",
-            "ui/frames/guest.ts",
+            "clients/web/frames/guest.ts",
             (
                 "import { defineShell } from '../components/shell.js';\n"
                 "import '../shell.css';\n"
-                "import 'ui/shell.css';\n"
+                "import 'clients/web/shell.css';\n"
                 "import { signal } from '../core/reactive.js';\n"
                 "import type { FrameChord } from"
                 " '../core/transports/frame.js';\n"
@@ -4722,7 +4722,7 @@ class DoctorGatesTest(unittest.TestCase):
             "packages/alpha/ui/frames/widget.ts",
             (
                 "import { defineShell } from '@imp/components/shell.js';\n"
-                "import 'ui/shell.css';\n"
+                "import 'clients/web/shell.css';\n"
                 "import { signal } from '@imp/core/reactive.js';\n"
                 "import type { FrameChord } from"
                 " '@imp/core/transports/frame.js';\n"
@@ -4735,7 +4735,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "shell_internal_static",
-            "ui/shell/direct_store_boot.ts",
+            "clients/web/shell/direct_store_boot.ts",
             (
                 "import { t } from './direct_store_transport.js';\n"
                 "import { c } from './store_http_client.js';\n"
@@ -4745,7 +4745,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "shell_boot_internal_dynamic",
-            "ui/shell/shell_boot.ts",
+            "clients/web/shell/shell_boot.ts",
             (
                 "export const load = () =>"
                 " import('./direct_store_boot.js');\n"
@@ -4754,61 +4754,61 @@ class DoctorGatesTest(unittest.TestCase):
         (
             "host_shell_downstream_caller",
             "acme/ui/host.ts",
-            "import { start } from '../../ui/shell/webmcp_server.js';\n",
+            "import { start } from '../../clients/web/shell/webmcp_server.js';\n",
         ),
     ]
     for label, rel, src in good_cases:
       with self.subTest(good=label):
         self.assertEqual(pg.scan_ts_execution_zone(rel, src), [])
 
-    # Edge case 3: tree scan keeps ui/shell/-internal and test imports clean,
+    # Edge case 3: tree scan keeps clients/web/shell/-internal and test imports clean,
     # and doctor.sh --changed-only flags violating gallery imports.
     _write(
-        self.ws / "ui/shell/direct_store_boot.ts",
+        self.ws / "clients/web/shell/direct_store_boot.ts",
         "import { c } from './store_http_client.js';\nexport { c };\n",
     )
     _write(
-        self.ws / "ui/shell/store_http_client.test.ts",
+        self.ws / "clients/web/shell/store_http_client.test.ts",
         "import './shell_boot.js';\n",
     )
     _write(
-        self.ws / "ui/shell/tests/static_shell_boot.test.ts",
+        self.ws / "clients/web/shell/tests/static_shell_boot.test.ts",
         "import '../shell_boot.ts';\n",
     )
     _write(
-        self.ws / "ui/tests/m2b_core.test.ts",
+        self.ws / "clients/web/tests/m2b_core.test.ts",
         "import '../shell/webmcp_server.js';\n",
     )
     _write(
-        self.ws / "ui/gallery/harness.test.ts",
+        self.ws / "clients/web/gallery/harness.test.ts",
         "import '../shell/webmcp_server.js';\n",
     )
     _write(
-        self.ws / "ui/gallery/tests/smoke.ts",
+        self.ws / "clients/web/gallery/tests/smoke.ts",
         "import '../../shell/webmcp_server.js';\n",
     )
     _write(
-        self.ws / "ui/gallery/harness.ts",
+        self.ws / "clients/web/gallery/harness.ts",
         "import '../components/shell.js';\nimport '../shell.css';\n",
     )
     _write(
-        self.ws / "ui/frames/guest.ts",
+        self.ws / "clients/web/frames/guest.ts",
         "import '../core/reactive.js';\n",
     )
     _write(
-        self.ws / "ui/frames/guest.test.ts",
+        self.ws / "clients/web/frames/guest.test.ts",
         "import '../shell/webmcp_server.js';\n",
     )
     tops = [
-        self.ws / "ui/shell",
-        self.ws / "ui/gallery",
-        self.ws / "ui/frames",
-        self.ws / "ui/tests",
+        self.ws / "clients/web/shell",
+        self.ws / "clients/web/gallery",
+        self.ws / "clients/web/frames",
+        self.ws / "clients/web/tests",
     ]
     self.assertEqual(pg.scan_execution_zone_boundaries(self.ws, tops), ([], 3))
 
-    bad_gallery = self.ws / "ui/gallery/bad.ts"
-    bad_frame = self.ws / "ui/frames/bad.ts"
+    bad_gallery = self.ws / "clients/web/gallery/bad.ts"
+    bad_frame = self.ws / "clients/web/frames/bad.ts"
     _write(bad_gallery, "import '../shell/webmcp_server.js';\n")
     _write(bad_frame, "import '../shell/webmcp_server.js';\n")
     findings, count = pg.scan_execution_zone_boundaries(self.ws, tops)
@@ -4818,12 +4818,12 @@ class DoctorGatesTest(unittest.TestCase):
         [
             (
                 "execution-zone",
-                "ui/gallery/bad.ts:1",
-                "`ui/gallery/` must not import `../shell/webmcp_server.js`",
+                "clients/web/gallery/bad.ts:1",
+                "`clients/web/gallery/` must not import `../shell/webmcp_server.js`",
             ),
             (
                 "execution-zone",
-                "ui/frames/bad.ts:1",
+                "clients/web/frames/bad.ts:1",
                 (
                     "sandboxed frame module must not import host-only"
                     " `../shell/webmcp_server.js`"
@@ -4837,15 +4837,15 @@ class DoctorGatesTest(unittest.TestCase):
                 "--changed-only",
                 "--skip-build-fe",
                 "--files",
-                "ui/gallery/bad.ts",
+                "clients/web/gallery/bad.ts",
             )
         ),
-        "`ui/gallery/` must not import `../shell/webmcp_server.js`",
+        "`clients/web/gallery/` must not import `../shell/webmcp_server.js`",
     )
     bad_gallery.unlink()
     bad_frame.unlink()
     bad_plugin_frame = self.ws / "packages/store/ui/frames/bad.ts"
-    _write(bad_plugin_frame, "import 'ui/shell/webmcp_server.js';\n")
+    _write(bad_plugin_frame, "import 'clients/web/shell/webmcp_server.js';\n")
     self._assert_fail(
         self._run_doctor(
             extra_args=(
@@ -4857,7 +4857,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "sandboxed frame module must not import host-only"
-            " `ui/shell/webmcp_server.js`"
+            " `clients/web/shell/webmcp_server.js`"
         ),
     )
     shutil.rmtree(self.ws / "packages/store/ui")
@@ -4867,7 +4867,7 @@ class DoctorGatesTest(unittest.TestCase):
                 "--changed-only",
                 "--skip-build-fe",
                 "--files",
-                "ui/gallery/harness.ts",
+                "clients/web/gallery/harness.ts",
             )
         )
     )
@@ -4875,7 +4875,7 @@ class DoctorGatesTest(unittest.TestCase):
   def test_provider_onboarding_gate_rejects_url_and_duplicate_copy(
       self,
   ) -> None:
-    leak_rs = self.ws / "ui/src/onboarding_leak.rs"
+    leak_rs = self.ws / "clients/web/src/onboarding_leak.rs"
     # Even with zero provider manifests in the fixture, hardcoded console URLs
     # in production code are rejected.
     _write(
@@ -4956,7 +4956,7 @@ class DoctorGatesTest(unittest.TestCase):
     # Allowlisted infrastructure, comments, string literals, tests, unrelated
     # `.lastSeq` fields, and pure timer `setInterval` must all pass GREEN.
     _write(
-        self.ws / "ui/core/host/sse_worker.ts",
+        self.ws / "clients/web/core/host/sse_worker.ts",
         "export const open = () =>"
         " new EventSource('/api/events?chrome_summary=1');\n"
         "export const read = (sync: { lastSeq: number }) => sync.lastSeq;\n",
@@ -4968,7 +4968,7 @@ class DoctorGatesTest(unittest.TestCase):
         "multitab_budget_cdp.test.ts",
         "offline_m3_cdp.test.ts",
     ):
-      _write(self.ws / f"ui/tests/{cdp_name}", "// stub\n")
+      _write(self.ws / f"clients/web/tests/{cdp_name}", "// stub\n")
     _write(
         self.ws / "packages/workbench/ui/shell.ts",
         "export const seq = (sync: { value: { lastSeq: number } }) =>"
@@ -5062,12 +5062,12 @@ class DoctorGatesTest(unittest.TestCase):
             "packages/workbench/ui/bad_es_tpl.ts:1",
         ),
         (
-            "ui/core/bad_es_var.ts",
+            "clients/web/core/bad_es_var.ts",
             (
                 "const u = ['', 'api', 'events'].join('/');\n"
                 "export const open = () => new EventSource(u);\n"
             ),
-            "ui/core/bad_es_var.ts:2",
+            "clients/web/core/bad_es_var.ts:2",
         ),
         (
             "packages/demo/ui/bad_poll_inline.ts",
@@ -5128,7 +5128,7 @@ class DoctorGatesTest(unittest.TestCase):
       for clean_rel in (
           "packages/demo/ui/clean.ts:",
           "packages/demo/ui/tests/demo_cdp.test.ts:",
-          "ui/core/host/sse_worker.ts:",
+          "clients/web/core/host/sse_worker.ts:",
           "packages/workbench/ui/shell.ts:",
       ):
         self.assertNotIn(clean_rel, section)
@@ -5665,22 +5665,22 @@ class DoctorGatesTest(unittest.TestCase):
     # `pub fn` scans, while `foo.rs` and `*_test_helper.rs` still fail.
     test_only_files = (
         (
-            "ui/src/foo_test.rs",
+            "clients/web/src/foo_test.rs",
             "pub struct UiTestBackend;\n"
             + "impl StoreBackend for UiTestBackend { fn read(&self) {} }\n",
         ),
         (
-            "ui/src/foo_tests.rs",
+            "clients/web/src/foo_tests.rs",
             "pub struct UiTestsBackend;\n"
             + "impl StoreBackend for UiTestsBackend { fn read(&self) {} }\n",
         ),
         (
-            "ui/src/tests.rs",
+            "clients/web/src/tests.rs",
             "pub struct UiModTestsBackend;\n"
             + "impl StoreBackend for UiModTestsBackend { fn read(&self) {} }\n",
         ),
         (
-            "ui/src/tests/foo.rs",
+            "clients/web/src/tests/foo.rs",
             "pub struct UiSubTestsBackend;\n"
             + "impl StoreBackend for UiSubTestsBackend { fn read(&self) {} }\n",
         ),
@@ -5711,12 +5711,12 @@ class DoctorGatesTest(unittest.TestCase):
     )
     prod_rogue_files = (
         (
-            "ui/src/foo.rs",
+            "clients/web/src/foo.rs",
             "pub struct ProdUiBackend;\n"
             + "impl StoreBackend for ProdUiBackend { fn read(&self) {} }\n",
         ),
         (
-            "ui/src/foo_test_helper.rs",
+            "clients/web/src/foo_test_helper.rs",
             "pub struct ProdHelperBackend;\n"
             + "impl StoreBackend for ProdHelperBackend { fn read(&self) {} }\n",
         ),
@@ -5750,7 +5750,7 @@ class DoctorGatesTest(unittest.TestCase):
           (self.ws / rel).unlink(missing_ok=True)
 
       # `--changed-only` triggers on touched non-test `.rs` files containing
-      # `StoreBackend` under `{packages/*,ui,imp,eval}/src/`, stays skipped on
+      # `StoreBackend` under `{packages/*,clients/web,imp,tools/eval}/src/`, stays skipped on
       # unrelated/test diffs, and handles deleted paths safely.
       sqlite_path = self.ws / "packages/store/src/sqlite.rs"
       orig_sqlite = sqlite_path.read_text(encoding="utf-8")
@@ -5759,9 +5759,9 @@ class DoctorGatesTest(unittest.TestCase):
           orig_sqlite
           + "impl SqliteBackend { pub fn untouched_bypass(&self) {} }\n",
       )
-      _write(self.ws / "ui/src/other.rs", "pub fn other() {}\n")
+      _write(self.ws / "clients/web/src/other.rs", "pub fn other() {}\n")
       _write(
-          self.ws / "ui/src/new_backend.rs",
+          self.ws / "clients/web/src/new_backend.rs",
           "pub struct NewUiBackend;\n"
           "impl StoreBackend for NewUiBackend { fn read(&self) {} }\n",
       )
@@ -5772,12 +5772,12 @@ class DoctorGatesTest(unittest.TestCase):
       )
       try:
         for skip_rel in (
-            "ui/src/other.rs",
-            "ui/src/foo_test.rs",
-            "ui/src/foo_tests.rs",
-            "ui/src/tests.rs",
-            "ui/src/tests/foo.rs",
-            "ui/src/deleted_backend.rs",
+            "clients/web/src/other.rs",
+            "clients/web/src/foo_test.rs",
+            "clients/web/src/foo_tests.rs",
+            "clients/web/src/tests.rs",
+            "clients/web/src/tests/foo.rs",
+            "clients/web/src/deleted_backend.rs",
         ):
           self._assert_pass(
               self._run_doctor(
@@ -5785,7 +5785,7 @@ class DoctorGatesTest(unittest.TestCase):
               )
           )
         for trig_rel, expected_type in (
-            ("ui/src/new_backend.rs", "NewUiBackend"),
+            ("clients/web/src/new_backend.rs", "NewUiBackend"),
             ("tools/eval/src/eval_backend.rs", "EvalBackend"),
         ):
           trig_res = self._run_doctor(
@@ -5799,8 +5799,8 @@ class DoctorGatesTest(unittest.TestCase):
           )
       finally:
         _write(sqlite_path, orig_sqlite)
-        (self.ws / "ui/src/other.rs").unlink(missing_ok=True)
-        (self.ws / "ui/src/new_backend.rs").unlink(missing_ok=True)
+        (self.ws / "clients/web/src/other.rs").unlink(missing_ok=True)
+        (self.ws / "clients/web/src/new_backend.rs").unlink(missing_ok=True)
         (self.ws / "tools/eval/src/eval_backend.rs").unlink(missing_ok=True)
     finally:
       for rel, _ in test_only_files:
@@ -6054,7 +6054,7 @@ class DoctorGatesTest(unittest.TestCase):
         "export const rx = /[//] TODO §1.2 docs\\//;\n"
         "export const url = 'https://example.com/docs/api'; // Clean note.\n"
     )
-    self.assertEqual(pg.scan_comment_hygiene("ui/core/ok.ts", clean_ts), [])
+    self.assertEqual(pg.scan_comment_hygiene("clients/web/core/ok.ts", clean_ts), [])
 
     clean_swift = (
         'let s = """\n// TODO §1.2 docs/a.md\n"""\n'
@@ -6063,7 +6063,7 @@ class DoctorGatesTest(unittest.TestCase):
         "// See specs/sample.md.\n"
     )
     self.assertEqual(
-        pg.scan_comment_hygiene("mobile/ios/App/Ok.swift", clean_swift), []
+        pg.scan_comment_hygiene("clients/mobile/ios/App/Ok.swift", clean_swift), []
     )
 
     clean_cpp = (
@@ -6073,7 +6073,7 @@ class DoctorGatesTest(unittest.TestCase):
         "// SAFETY: mutex held by caller.\n"
     )
     self.assertEqual(
-        pg.scan_comment_hygiene("mobile/rust/include/ok.h", clean_cpp), []
+        pg.scan_comment_hygiene("clients/mobile/rust/include/ok.h", clean_cpp), []
     )
 
     # Negative cases: bare/untracked markers, trailing // outside strings,
@@ -6106,12 +6106,12 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "bare_fixme",
-            "ui/core/a.ts",
+            "clients/web/core/a.ts",
             "const x = 1; // FIXME later\n",
             "FIXME",
         ),
-        ("bare_hack", "ui/core/a.ts", "// HACK workaround\n", "HACK"),
-        ("bare_xxx", "mobile/ios/App/A.swift", "// XXX revisit\n", "XXX"),
+        ("bare_hack", "clients/web/core/a.ts", "// HACK workaround\n", "HACK"),
+        ("bare_xxx", "clients/mobile/ios/App/A.swift", "// XXX revisit\n", "XXX"),
         ("four_slash", "packages/store/src/a.rs", "//// TODO banner\n", "TODO"),
         (
             "dead_todo_dir",
@@ -6119,17 +6119,17 @@ class DoctorGatesTest(unittest.TestCase):
             "// See todo/OLD.md\n",
             "todo/",
         ),
-        ("dead_docs_dir", "ui/core/a.ts", "// See docs/OLD.md\n", "docs/"),
+        ("dead_docs_dir", "clients/web/core/a.ts", "// See docs/OLD.md\n", "docs/"),
         (
             "dead_host_src",
             "packages/store/src/a.rs",
             "// Moved from host/src/mod.rs\n",
             "host/src/",
         ),
-        ("sec_xy", "ui/core/a.ts", "// Per specs/sample.md §3.2.\n", "§3.2"),
+        ("sec_xy", "clients/web/core/a.ts", "// Per specs/sample.md §3.2.\n", "§3.2"),
         (
             "sec_range",
-            "ui/core/a.ts",
+            "clients/web/core/a.ts",
             "// Per specs/sample.md §§1–3.4.\n",
             "§§1–3.4",
         ),
@@ -6141,13 +6141,13 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "sec_swift",
-            "mobile/ios/App/A.swift",
+            "clients/mobile/ios/App/A.swift",
             "// Cache entry (§2.4).\n",
             "§2.4",
         ),
         (
             "sec_cpp",
-            "mobile/rust/include/a.h",
+            "clients/mobile/rust/include/a.h",
             "// Header contract (specs/sample.md §2.1).\n",
             "§2.1",
         ),
@@ -6192,7 +6192,7 @@ class DoctorGatesTest(unittest.TestCase):
         "pub fn bad() {} // TODO fix\n// See specs/sample.md §4.2\n",
     )
     _write(
-        self.ws / "mobile/src/bad_comment.ts",
+        self.ws / "clients/mobile/src/bad_comment.ts",
         "export const v = 1; // FIXME later\n// See docs/OLD.md\n",
     )
     env = dict(os.environ)
@@ -6216,15 +6216,15 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(res_audit, "[comment-hygiene]")
     self._assert_fail(res_audit, "packages/store/src/lib.rs:1:")
     self._assert_fail(res_audit, "packages/store/src/lib.rs:2:")
-    self._assert_fail(res_audit, "mobile/src/bad_comment.ts:1:")
-    self._assert_fail(res_audit, "mobile/src/bad_comment.ts:2:")
+    self._assert_fail(res_audit, "clients/mobile/src/bad_comment.ts:1:")
+    self._assert_fail(res_audit, "clients/mobile/src/bad_comment.ts:2:")
 
     res_ui = self._run_doctor(extra_args=("--ui-only", "-v"))
     self._assert_fail(res_ui, "[comment-hygiene]")
-    self._assert_fail(res_ui, "mobile/src/bad_comment.ts:1:")
+    self._assert_fail(res_ui, "clients/mobile/src/bad_comment.ts:1:")
 
     _write(self.ws / "packages/store/src/lib.rs", orig_store_lib)
-    (self.ws / "mobile/src/bad_comment.ts").unlink()
+    (self.ws / "clients/mobile/src/bad_comment.ts").unlink()
 
     # Protected roots: a 2nd hit in setup_tailscale.rs or any core/ hit fails.
     orig_core_lib = (self.ws / "core/src/lib.rs").read_text(encoding="utf-8")
@@ -6248,7 +6248,7 @@ class DoctorGatesTest(unittest.TestCase):
   def test_ui_shortcut_ownership_gate(self) -> None:
     """Enforces single KeyEngine, Tier-2 doc/win keys, and [[ui.shortcuts]]."""
     _write(
-        self.ws / "ui/core/key.ts",
+        self.ws / "clients/web/core/key.ts",
         "export function createKeyEngine(opts: unknown) { return opts; }\n",
     )
     _write(
@@ -6473,7 +6473,7 @@ class DoctorGatesTest(unittest.TestCase):
         "packages/demo/ui/tests/demo_cdp.test.ts:",
         "packages/workbench/ui/shell.ts:",
         "packages/workbench/ui/settings.ts:",
-        "ui/core/key.ts:",
+        "clients/web/core/key.ts:",
     ):
       self.assertNotIn(clean_rel, bad_sec)
     # Also fails under full --strict mode.
@@ -6639,8 +6639,8 @@ class DoctorGatesTest(unittest.TestCase):
     os.utime(arch_bin, (future, future))
     base_env = {"IMP_ARCH_BIN": str(arch_bin)}
 
-    # Plant an untouched UI violation (hand-authored JS under ui/core/).
-    _write(self.ws / "ui/core/bad.js", "export const x = 1;\n")
+    # Plant an untouched UI violation (hand-authored JS under clients/web/core/).
+    _write(self.ws / "clients/web/core/bad.js", "export const x = 1;\n")
 
     # 1. Single-plugin Rust diff skips UI + perf_ratchet, runs arch-ratchet.
     res = self._run_doctor(
@@ -6667,21 +6667,21 @@ class DoctorGatesTest(unittest.TestCase):
     self.assertFalse(arch_log.exists())
     self.assertFalse(perf_log.exists())
 
-    # 3. UI diff catches ui/core/bad.js; clean UI diff invokes perf_ratchet and
+    # 3. UI diff catches clients/web/core/bad.js; clean UI diff invokes perf_ratchet and
     #    skips an untouched Rust violation in packages/alpha.
     res = self._run_doctor(
-        extra_args=("--changed-only", "--files", "ui/core/bad.js"),
+        extra_args=("--changed-only", "--files", "clients/web/core/bad.js"),
         extra_env=base_env,
     )
-    self._assert_fail(res, "ui/core/bad.js")
-    (self.ws / "ui/core/bad.js").unlink()
-    _write(self.ws / "ui/core/ok.css", ".imp-ok { color: inherit; }\n")
+    self._assert_fail(res, "clients/web/core/bad.js")
+    (self.ws / "clients/web/core/bad.js").unlink()
+    _write(self.ws / "clients/web/core/ok.css", ".imp-ok { color: inherit; }\n")
     _write(
         self.ws / "packages/alpha/src/lib.rs",
         "#[allow(dead_code)]\npub struct MockAlpha;\n",
     )
     res = self._run_doctor(
-        extra_args=("--changed-only", "--files", "ui/core/ok.css"),
+        extra_args=("--changed-only", "--files", "clients/web/core/ok.css"),
         extra_env=base_env,
     )
     self._assert_pass(res)
@@ -6734,7 +6734,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     # 5. Fail-closed fallback to full --strict on tools/verify/, Cargo.toml,
     #    BUILD, core/, imp/, empty --files, and non-VCS (even STRICT_ARCH=0).
-    _write(self.ws / "ui/core/bad.js", "export const x = 1;\n")
+    _write(self.ws / "clients/web/core/bad.js", "export const x = 1;\n")
     for fb_path in (
         "tools/verify/README.md",
         "Cargo.toml",
@@ -6747,13 +6747,13 @@ class DoctorGatesTest(unittest.TestCase):
           extra_args=("--changed-only", "--files", fb_path),
           extra_env={**base_env, "STRICT_ARCH": "0"},
       )
-      self._assert_fail(res, "ui/core/bad.js")
+      self._assert_fail(res, "clients/web/core/bad.js")
       self.assertIn("falling back to full --strict", res.stdout)
     res = self._run_doctor(
         extra_args=("--changed-only",),
         extra_env={**base_env, "STRICT_ARCH": "0"},
     )
-    self._assert_fail(res, "ui/core/bad.js")
+    self._assert_fail(res, "clients/web/core/bad.js")
     self.assertIn("falling back to full --strict", res.stdout)
 
     # 6. Monorepo workspace manifest auto-detection (ignores pyc/annotations).
@@ -6774,9 +6774,9 @@ class DoctorGatesTest(unittest.TestCase):
     res = self._run_doctor(extra_args=("--changed-only",), extra_env=base_env)
     self._assert_pass(res)
     self.assertIn("0 changed files detected", res.stdout)
-    # Full --strict still catches untouched ui/core/bad.js.
+    # Full --strict still catches untouched clients/web/core/bad.js.
     res = self._run_doctor(extra_env=base_env)
-    self._assert_fail(res, "ui/core/bad.js")
+    self._assert_fail(res, "clients/web/core/bad.js")
 
   def test_collect_rust_typed_edge_kinds_resolves_cross_file_const(
       self,
@@ -6948,17 +6948,17 @@ class DoctorGatesTest(unittest.TestCase):
         "#[expect(dead_code)]\npub fn run() {}\n",
     )
     _write(
-        self.ws / "mobile/push-relay/src/bad.rs",
+        self.ws / "clients/mobile/push-relay/src/bad.rs",
         "#[allow(dead_code)]\npub fn relay_bad() {}\n",
     )
     res_prot = self._run_doctor()
     self._assert_fail(res_prot, "hygiene-rust-allow")
     self._assert_fail(res_prot, "core/src/lib.rs:1")
     self._assert_fail(res_prot, "imp/src/lib.rs:1")
-    self._assert_fail(res_prot, "mobile/push-relay/src/bad.rs:1")
+    self._assert_fail(res_prot, "clients/mobile/push-relay/src/bad.rs:1")
     _write(self.ws / "core/src/lib.rs", orig_core_lib)
     _write(self.ws / "imp/src/lib.rs", orig_imp_lib)
-    shutil.rmtree(self.ws / "mobile/push-relay")
+    shutil.rmtree(self.ws / "clients/mobile/push-relay")
 
     _write(
         self.ws / "packages/extra/Cargo.toml",
@@ -7051,12 +7051,12 @@ class DoctorGatesTest(unittest.TestCase):
     _write(self.ws / "ARCHITECTURE.md", orig_arch)
     _write(self.ws / "packages/README.md", orig_plugins_md)
 
-    # Standalone mobile/rust/Cargo.toml and mobile/push-relay/Cargo.toml parity,
-    # plus mobile/push-relay/ hygiene-rust-allow positive (tests/ & target/) and
+    # Standalone clients/mobile/rust/Cargo.toml and clients/mobile/push-relay/Cargo.toml parity,
+    # plus clients/mobile/push-relay/ hygiene-rust-allow positive (tests/ & target/) and
     # negative (src/ #[allow] & #[expect]) cases.
     for sa_dir, sa_pkg in (
-        ("mobile/rust", "impromptu_mobile"),
-        ("mobile/push-relay", "impromptu_push_relay"),
+        ("clients/mobile/rust", "impromptu_mobile"),
+        ("clients/mobile/push-relay", "impromptu_push_relay"),
     ):
       sa_cargo_rel = f"{sa_dir}/Cargo.toml"
       sa_ok = (
@@ -7120,7 +7120,7 @@ class DoctorGatesTest(unittest.TestCase):
       self._assert_fail(res_sa_drift, "compiler-lint-parity")
       self._assert_fail(res_sa_drift, sa_cargo_rel)
       self._assert_fail(res_sa_drift, "must match root Cargo.toml")
-      shutil.rmtree(self.ws / sa_dir.split("/", 1)[0])
+      shutil.rmtree(self.ws / "clients/mobile")
 
     # Root Cargo.toml forbidden `allow` level and missing clippy table.
     _write(
@@ -7378,7 +7378,7 @@ class DoctorGatesTest(unittest.TestCase):
   def test_w3_1b_ui_manifest_arch_freshness_and_view_safety_parity(
       self,
   ) -> None:
-    """Verifies ui/manifest/src freshness, Mock* scan, and view-safety-parity."""
+    """Verifies clients/web/manifest/src freshness, Mock* scan, and view-safety-parity."""
     fake_bin = self.tmp / "w3_1b_bin"
     cargo_log = self.tmp / "cargo_build.log"
     arch_log = self.tmp / "arch_prebuilt.log"
@@ -7413,19 +7413,19 @@ class DoctorGatesTest(unittest.TestCase):
 
     _write(self.ws / "tools/verify/arch_ratchet.toml", "[ratchet]\n")
     _write(
-        self.ws / "ui/manifest/Cargo.toml",
+        self.ws / "clients/web/manifest/Cargo.toml",
         '[package]\nname = "impromptu_ui_manifest"\nversion = "0.1.0"\n'
         'edition = "2021"\n\n[lints]\nworkspace = true\n',
     )
-    _write(self.ws / "ui/manifest/src/lib.rs", "pub mod arch_pages;\n")
-    _write(self.ws / "ui/manifest/src/arch_pages.rs", "pub fn pages_ok() {}\n")
-    _write(self.ws / "ui/manifest/src/blocks.rs", "pub fn blocks_ok() {}\n")
+    _write(self.ws / "clients/web/manifest/src/lib.rs", "pub mod arch_pages;\n")
+    _write(self.ws / "clients/web/manifest/src/arch_pages.rs", "pub fn pages_ok() {}\n")
+    _write(self.ws / "clients/web/manifest/src/blocks.rs", "pub fn blocks_ok() {}\n")
     _write(
-        self.ws / "ui/manifest/src/shortcuts/manifest.rs",
+        self.ws / "clients/web/manifest/src/shortcuts/manifest.rs",
         "pub fn shortcuts_ok() {}\n",
     )
     _write(
-        self.ws / "ui/manifest/src/views_validate/spec.rs",
+        self.ws / "clients/web/manifest/src/views_validate/spec.rs",
         "pub fn spec_ok() {}\n",
     )
 
@@ -7444,7 +7444,7 @@ class DoctorGatesTest(unittest.TestCase):
         for name, vals in consts.items()
     ]
     _write(
-        self.ws / "ui/skills/construct-view/scripts/validate_view.py",
+        self.ws / "clients/web/skills/construct-view/scripts/validate_view.py",
         "".join(py_lines),
     )
 
@@ -7476,7 +7476,7 @@ class DoctorGatesTest(unittest.TestCase):
     _write(self.ws / "packages/views/README.md", "# Views\n")
     _write(self.ws / "packages/views/tests/smoke.rs", "// smoke\n")
     _write(self.ws / "packages/views/src/validate.rs", _rs_validator())
-    _write(self.ws / "ui/manifest/src/views_validate.rs", _rs_validator())
+    _write(self.ws / "clients/web/manifest/src/views_validate.rs", _rs_validator())
     _write(
         self.ws / "packages/README.md",
         (self.ws / "packages/README.md").read_text(encoding="utf-8")
@@ -7503,12 +7503,12 @@ class DoctorGatesTest(unittest.TestCase):
     self.assertFalse(cargo_log.exists(), "fresh IMP_ARCH_BIN must be reused")
     self.assertIn("--check", arch_log.read_text(encoding="utf-8"))
 
-    # 2. _arch_is_fresh rejects IMP_ARCH_BIN older than ui/manifest files
+    # 2. _arch_is_fresh rejects IMP_ARCH_BIN older than clients/web/manifest files
     #    (top-level, nested, and Cargo.toml).
     for idx, rel in enumerate((
-        "ui/manifest/src/arch_pages.rs",
-        "ui/manifest/src/shortcuts/manifest.rs",
-        "ui/manifest/Cargo.toml",
+        "clients/web/manifest/src/arch_pages.rs",
+        "clients/web/manifest/src/shortcuts/manifest.rs",
+        "clients/web/manifest/Cargo.toml",
     )):
       bin_t = base_t + (idx + 1) * 100
       _reset_fresh(bin_t)
@@ -7524,10 +7524,10 @@ class DoctorGatesTest(unittest.TestCase):
 
     # 3. DOCTOR_TOUCHED_ARCH_SRC bypasses even a strictly newer IMP_ARCH_BIN.
     for rel in (
-        "ui/manifest/src/blocks.rs",
-        "ui/manifest/src/shortcuts/manifest.rs",
-        "ui/manifest/src/views_validate/spec.rs",
-        "ui/manifest/Cargo.toml",
+        "clients/web/manifest/src/blocks.rs",
+        "clients/web/manifest/src/shortcuts/manifest.rs",
+        "clients/web/manifest/src/views_validate/spec.rs",
+        "clients/web/manifest/Cargo.toml",
     ):
       _reset_fresh(base_t + 1000)
       self._assert_pass(
@@ -7546,38 +7546,38 @@ class DoctorGatesTest(unittest.TestCase):
           f"IMP_ARCH_BIN must not run when {rel} is touched",
       )
 
-    # 4. Constant drift in ui/manifest/src/views_validate.rs is not masked by
+    # 4. Constant drift in clients/web/manifest/src/views_validate.rs is not masked by
     #    a clean packages/views/src/validate.rs (including --changed-only).
     _write(
-        self.ws / "ui/manifest/src/views_validate.rs",
+        self.ws / "clients/web/manifest/src/views_validate.rs",
         _rs_validator(denied=("shell",)),
     )
     res = self._run_doctor(
         extra_args=(
             "--changed-only",
             "--files",
-            "ui/manifest/src/views_validate.rs",
+            "clients/web/manifest/src/views_validate.rs",
         ),
         extra_env=base_env,
         path_override=path_override,
     )
     self._assert_fail(res, "[view-safety-parity]")
-    self.assertIn("ui/manifest/src/views_validate.rs", res.stdout + res.stderr)
+    self.assertIn("clients/web/manifest/src/views_validate.rs", res.stdout + res.stderr)
     self.assertIn("DENIED_CAP_PREFIXES", res.stdout + res.stderr)
 
-    # 5. Predicate guard drop in ui/manifest/src/views_validate.rs is not
+    # 5. Predicate guard drop in clients/web/manifest/src/views_validate.rs is not
     #    masked by packages/views/src/validate.rs's clean definition.
     _write(
-        self.ws / "ui/manifest/src/views_validate.rs",
+        self.ws / "clients/web/manifest/src/views_validate.rs",
         _rs_validator(wildcard_guard=False),
     )
     res = self._run_doctor(extra_env=base_env, path_override=path_override)
     self._assert_fail(res, "[view-safety-parity]")
-    self.assertIn("ui/manifest/src/views_validate.rs", res.stdout + res.stderr)
+    self.assertIn("clients/web/manifest/src/views_validate.rs", res.stdout + res.stderr)
     self.assertIn("is_denied_surface_capability", res.stdout + res.stderr)
-    _write(self.ws / "ui/manifest/src/views_validate.rs", _rs_validator())
+    _write(self.ws / "clients/web/manifest/src/views_validate.rs", _rs_validator())
 
-    # 6. --changed-only on ui/manifest/src/ pairs with packages/views/.
+    # 6. --changed-only on clients/web/manifest/src/ pairs with packages/views/.
     _write(
         self.ws / "packages/views/src/validate.rs",
         _rs_validator(denied=("shell",)),
@@ -7586,7 +7586,7 @@ class DoctorGatesTest(unittest.TestCase):
         extra_args=(
             "--changed-only",
             "--files",
-            "ui/manifest/src/views_validate.rs",
+            "clients/web/manifest/src/views_validate.rs",
         ),
         extra_env=base_env,
         path_override=path_override,
@@ -7597,7 +7597,7 @@ class DoctorGatesTest(unittest.TestCase):
     # 7. Missing Python constant is reported once when both copies exist.
     _write(self.ws / "packages/views/src/validate.rs", _rs_validator())
     _write(
-        self.ws / "ui/skills/construct-view/scripts/validate_view.py",
+        self.ws / "clients/web/skills/construct-view/scripts/validate_view.py",
         "".join(l for l in py_lines if not l.startswith("UI_BARE_CAPS =")),
     )
     res = self._run_doctor(extra_env=base_env, path_override=path_override)
@@ -7609,24 +7609,24 @@ class DoctorGatesTest(unittest.TestCase):
         1,
     )
     _write(
-        self.ws / "ui/skills/construct-view/scripts/validate_view.py",
+        self.ws / "clients/web/skills/construct-view/scripts/validate_view.py",
         "".join(py_lines),
     )
 
-    # 8. Post-dedup: ui/manifest/src/views_validate.rs alone still enforces
+    # 8. Post-dedup: clients/web/manifest/src/views_validate.rs alone still enforces
     #    parity after packages/views/src/validate.rs is removed.
     (self.ws / "packages/views/src/validate.rs").unlink()
     _write(
-        self.ws / "ui/manifest/src/views_validate.rs",
+        self.ws / "clients/web/manifest/src/views_validate.rs",
         _rs_validator(denied=("shell",)),
     )
     res = self._run_doctor(extra_env=base_env, path_override=path_override)
-    self._assert_fail(res, "ui/manifest/src/views_validate.rs")
-    _write(self.ws / "ui/manifest/src/views_validate.rs", _rs_validator())
+    self._assert_fail(res, "clients/web/manifest/src/views_validate.rs")
+    _write(self.ws / "clients/web/manifest/src/views_validate.rs", _rs_validator())
 
-    # 9. Production Mock*/MOCK_ scan covers ui/manifest/src/.
+    # 9. Production Mock*/MOCK_ scan covers clients/web/manifest/src/.
     _write(
-        self.ws / "ui/manifest/src/blocks.rs",
+        self.ws / "clients/web/manifest/src/blocks.rs",
         "pub struct MockManifestBlock;\n",
     )
     self._assert_fail(
@@ -7634,7 +7634,7 @@ class DoctorGatesTest(unittest.TestCase):
             extra_args=(
                 "--changed-only",
                 "--files",
-                "ui/manifest/src/blocks.rs",
+                "clients/web/manifest/src/blocks.rs",
             ),
             extra_env=base_env,
             path_override=path_override,

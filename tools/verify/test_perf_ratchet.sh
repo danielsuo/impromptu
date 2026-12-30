@@ -146,18 +146,18 @@ make_fixture() {
   rm -rf "${dir}"
   mkdir -p \
     "${dir}/tools/verify" \
-    "${dir}/ui/core/dist" \
-    "${dir}/ui/components" \
-    "${dir}/ui/theme" \
-    "${dir}/ui/src" \
+    "${dir}/clients/web/core/dist" \
+    "${dir}/clients/web/components" \
+    "${dir}/clients/web/theme" \
+    "${dir}/clients/web/src" \
     "${dir}/packages/workbench/ui/dist" \
     "${dir}/packages/demo/ui/dist"
 
   printf 'schema_version = 1\n' > "${dir}/tools/verify/arch_ratchet.toml"
-  printf '[package]\nname = "impromptu-ui"\n' > "${dir}/ui/Cargo.toml"
-  printf 'export const core = 1;\n' > "${dir}/ui/core/dist/index.js"
-  printf 'export const core = 1;\n' > "${dir}/ui/core/index.ts"
-  cat > "${dir}/ui/components/feed.css" <<'CSS'
+  printf '[package]\nname = "impromptu-ui"\n' > "${dir}/clients/web/Cargo.toml"
+  printf 'export const core = 1;\n' > "${dir}/clients/web/core/dist/index.js"
+  printf 'export const core = 1;\n' > "${dir}/clients/web/core/index.ts"
+  cat > "${dir}/clients/web/components/feed.css" <<'CSS'
 .imp-feed-item {
   contain: layout style;
 }
@@ -176,7 +176,7 @@ make_fixture() {
 }
 CSS
 
-  cat > "${dir}/ui/src/api.rs" <<'RS'
+  cat > "${dir}/clients/web/src/api.rs" <<'RS'
 pub fn router() -> Router {
     Router::new()
         .route("/api/ok", get(handle_ok))
@@ -323,7 +323,7 @@ fi
 MIN_FIX="${TMP_ROOT}/min_fix"
 mkdir -p "${MIN_FIX}/tools/verify"
 printf 'schema_version = 1\n' > "${MIN_FIX}/tools/verify/arch_ratchet.toml"
-expect_pass "--from-doctor skips minimal non-UI fixture (no ui/Cargo.toml)" \
+expect_pass "--from-doctor skips minimal non-UI fixture (no clients/web/Cargo.toml)" \
   --root "${MIN_FIX}" --from-doctor
 
 rm -f "${FIX}/tools/verify/perf_ratchet.toml"
@@ -594,7 +594,7 @@ if command -v git >/dev/null 2>&1; then
   else
     fail "expected git IMP_CHANGED_FILES with unchanged HEAD to fail (rc=${rc})" "${out}"
   fi
-  rm -f "${GFIX}/tools/verify/perf_ratchet.toml" "${GFIX}/ui/Cargo.toml"
+  rm -f "${GFIX}/tools/verify/perf_ratchet.toml" "${GFIX}/clients/web/Cargo.toml"
   expect_fail_contains "git VCS guard blocks deleting perf_ratchet.toml even under --from-doctor" \
     "required write-protected performance ratchet" --root "${GFIX}" --from-doctor
 fi
@@ -608,11 +608,11 @@ printf 'plugin = "not-a-table"\n' > "${FIX}/packages/demo/plugin.toml"
 expect_fail_contains "non-table [plugin] in plugin.toml fails closed" \
   "packages/demo/plugin.toml:1" --root "${FIX}" --base "${BASE}"
 cp "${TMP_ROOT}/demo_plugin.toml.bak" "${FIX}/packages/demo/plugin.toml"
-mkdir -p "${FIX}/ui/dist"
-printf '{invalid json' > "${FIX}/ui/dist/asset_manifest.json"
-expect_fail_contains "corrupt ui/dist/asset_manifest.json fails closed" \
-  "ui/dist/asset_manifest.json:1" --root "${FIX}" --base "${BASE}"
-rm -f "${FIX}/ui/dist/asset_manifest.json"
+mkdir -p "${FIX}/clients/web/dist"
+printf '{invalid json' > "${FIX}/clients/web/dist/asset_manifest.json"
+expect_fail_contains "corrupt clients/web/dist/asset_manifest.json fails closed" \
+  "clients/web/dist/asset_manifest.json:1" --root "${FIX}" --base "${BASE}"
+rm -f "${FIX}/clients/web/dist/asset_manifest.json"
 
 # 3. Byte & modulepreload ratchets (RED -> GREEN).
 "${PYTHON_BIN}" - "${FIX}/packages/demo/ui/dist/index.js" <<'PY'
@@ -784,7 +784,7 @@ expect_pass "ban #8c: scroll layout read deferred inside rAF passes" \
 rm -f "${FIX}/packages/demo/ui/probe.ts"
 
 # Ban #9: GET /api/* JSON route without ETag or allowlisted no_store_json.
-cat > "${FIX}/ui/src/extra.rs" <<'RS'
+cat > "${FIX}/clients/web/src/extra.rs" <<'RS'
 pub fn r() -> Router {
     Router::new().route("/api/nonce", get(handle_nonce))
 }
@@ -794,7 +794,7 @@ async fn handle_nonce() -> Json<Value> {
 }
 RS
 expect_fail_contains "ban #9a: GET /api/nonce without ETag or allowlist fails with file:line" \
-  "ui/src/extra.rs:2" --root "${FIX}" --base "${BASE}"
+  "clients/web/src/extra.rs:2" --root "${FIX}" --base "${BASE}"
 ALLOW_BASE="${TMP_ROOT}/allow_base.toml"
 cp "${BASE}" "${ALLOW_BASE}"
 set_toml_key "${ALLOW_BASE}" "allowlists" "no_store_json_routes" '["/api/nonce"]'
@@ -802,7 +802,7 @@ cp "${ALLOW_BASE}" "${FIX}/tools/verify/perf_ratchet.toml"
 expect_pass "ban #9b: allowlisted no_store_json GET /api/nonce passes" \
   --root "${FIX}" --base "${ALLOW_BASE}"
 cp "${BASE}" "${FIX}/tools/verify/perf_ratchet.toml"
-cat > "${FIX}/ui/src/extra.rs" <<'RS'
+cat > "${FIX}/clients/web/src/extra.rs" <<'RS'
 pub fn r() -> Router {
     Router::new()
         .route("/api/post_only", post(|map: Map| async move { map.get("k") }))
@@ -817,12 +817,12 @@ continued";
 RS
 expect_pass "ban #9c: post closure map.get and unbalanced braces in Rust strings pass" \
   --root "${FIX}" --base "${BASE}"
-rm -f "${FIX}/ui/src/extra.rs"
+rm -f "${FIX}/clients/web/src/extra.rs"
 cp "${BASE}" "${FIX}/tools/verify/perf_ratchet.toml"
 
 # Packed-chunk + EXTRA_UI_JS/EXTRA_UI_CSS + minified CSS tracking (M1.3).
-mkdir -p "${FIX}/ui/components/dist"
-cat > "${FIX}/ui/src/asset_pack.rs" <<'RS'
+mkdir -p "${FIX}/clients/web/components/dist"
+cat > "${FIX}/clients/web/src/asset_pack.rs" <<'RS'
 const LAZY_UI_CSS: &[&str] = &[];
 const LAZY_UI_JS: &[&str] = &[];
 const EXTRA_UI_CSS: &[&str] = &["ui/components/extra.css"];
@@ -833,18 +833,18 @@ fn _markers() {
     let _ = append_minified_css_chunk();
 }
 RS
-printf 'export const extra = 1;\n' > "${FIX}/ui/components/dist/extra.js"
-printf '/* stripped comment */ .extra { color: red; padding: 12px 24px 36px 48px; }\n' > "${FIX}/ui/components/extra.css"
+printf 'export const extra = 1;\n' > "${FIX}/clients/web/components/dist/extra.js"
+printf '/* stripped comment */ .extra { color: red; padding: 12px 24px 36px 48px; }\n' > "${FIX}/clients/web/components/extra.css"
 PACK_BASE="${BASE}.pack"
 "${RATCHET_SH}" --root "${FIX}" --print-baseline > "${PACK_BASE}"
 cp "${PACK_BASE}" "${FIX}/tools/verify/perf_ratchet.toml"
 expect_pass "packed mode baseline excludes unused EXTRA_UI_JS/EXTRA_UI_CSS" \
   --root "${FIX}" --base "${PACK_BASE}"
 # Adding a comment to an active CSS sheet does not change minified cold_root_css_gz_bytes.
-printf '/* huge ignored comment %s */\n.btn { color: blue; }\n' "$(printf 'x%.0s' {1..200})" > "${FIX}/ui/components/btn.css"
+printf '/* huge ignored comment %s */\n.btn { color: blue; }\n' "$(printf 'x%.0s' {1..200})" > "${FIX}/clients/web/components/btn.css"
 "${RATCHET_SH}" --root "${FIX}" --print-baseline > "${PACK_BASE}"
 cp "${PACK_BASE}" "${FIX}/tools/verify/perf_ratchet.toml"
-printf '/* even bigger ignored comment %s */\n.btn { color: blue; }\n' "$(printf 'y%.0s' {1..400})" > "${FIX}/ui/components/btn.css"
+printf '/* even bigger ignored comment %s */\n.btn { color: blue; }\n' "$(printf 'y%.0s' {1..400})" > "${FIX}/clients/web/components/btn.css"
 expect_pass "packed mode minifies CSS comments out of cold_root_css_gz_bytes" \
   --root "${FIX}" --base "${PACK_BASE}"
 # Importing an EXTRA_UI_JS module from cold / bumps both modulepreload_count and cold_root_css_gz_bytes.
@@ -856,29 +856,29 @@ expect_fail_contains "packed mode flags cold / import of EXTRA_UI_JS (extra CSS)
   "metrics.cold_root_css_gz_bytes" --root "${FIX}" --base "${PACK_BASE}"
 printf 'import { core } from "@imp/core/index.js";\nexport function boot() { return core; }\n' \
   > "${FIX}/packages/workbench/ui/dist/boot.js"
-rm -f "${FIX}/ui/src/asset_pack.rs" "${FIX}/ui/components/dist/extra.js" \
-  "${FIX}/ui/components/extra.css" "${FIX}/ui/components/btn.css" "${PACK_BASE}"
+rm -f "${FIX}/clients/web/src/asset_pack.rs" "${FIX}/clients/web/components/dist/extra.js" \
+  "${FIX}/clients/web/components/extra.css" "${FIX}/clients/web/components/btn.css" "${PACK_BASE}"
 cp "${BASE}" "${FIX}/tools/verify/perf_ratchet.toml"
 
 # Packed vs. unpacked workspace_js_gz_bytes bucketing, 1:1 coverage, and edge cases.
 WS_FIX="${TMP_ROOT}/ws_pack"
 mkdir -p \
   "${WS_FIX}/tools/verify" \
-  "${WS_FIX}/ui/dist" \
-  "${WS_FIX}/ui/theme/dist" \
-  "${WS_FIX}/ui/core/dist/sub" \
-  "${WS_FIX}/ui/core/host/dist" \
-  "${WS_FIX}/ui/components/dist" \
-  "${WS_FIX}/ui/misc/dist" \
-  "${WS_FIX}/ui/src" \
+  "${WS_FIX}/clients/web/dist" \
+  "${WS_FIX}/clients/web/theme/dist" \
+  "${WS_FIX}/clients/web/core/dist/sub" \
+  "${WS_FIX}/clients/web/core/host/dist" \
+  "${WS_FIX}/clients/web/components/dist" \
+  "${WS_FIX}/clients/web/misc/dist" \
+  "${WS_FIX}/clients/web/src" \
   "${WS_FIX}/packages/workbench/ui/dist" \
   "${WS_FIX}/packages/demo/ui/dist" \
   "${WS_FIX}/packages/unseeded/ui/dist" \
   "${WS_FIX}/packages/disabled/ui/dist"
 
 printf 'schema_version = 1\n' > "${WS_FIX}/tools/verify/arch_ratchet.toml"
-printf '[package]\nname = "impromptu-ui"\n' > "${WS_FIX}/ui/Cargo.toml"
-cat > "${WS_FIX}/ui/src/asset_pack.rs" <<'RS'
+printf '[package]\nname = "impromptu-ui"\n' > "${WS_FIX}/clients/web/Cargo.toml"
+cat > "${WS_FIX}/clients/web/src/asset_pack.rs" <<'RS'
 const LAZY_UI_CSS: &[&str] = &[];
 const LAZY_UI_JS: &[&str] = &["ui/components/canvas_annotator.js"];
 const EXTRA_UI_CSS: &[&str] = &[];
@@ -917,22 +917,22 @@ d_unseeded = mk_dict("unseeded")
 d_disabled = mk_dict("disabled")
 
 files = {
-    "ui/dist/boot.js": f"export const boot = 1;\n{d_core}",
-    "ui/dist/shell_boot.js": f"export const shellBoot = 1;\n{d_shell}",
-    "ui/theme/dist/a.js": f"export const themeA = 1;\n{d_theme}",
-    "ui/theme/dist/b.js": f"export const themeB = 2;\n{d_theme}",
-    "ui/core/dist/index.js": f"export const coreIdx = 1;\n{d_core}",
-    "ui/core/dist/sw.js": f"export const swCore = 2;\n{d_core}",
-    "ui/core/dist/sub/nested.mjs": f"export const nested = 3;\n{d_core}",
-    "ui/core/dist/cache.sw.js": f"export const cacheSw = 4;\n{d_core}",
-    "ui/core/dist/bg.worker.mjs": f"export const bgWorker = 5;\n{d_core}",
-    "ui/core/dist/extra_core.js": f"export const extraCore = 6;\n{d_extra}",
-    "ui/core/host/dist/sse_worker.js": f"export const sseWorker = 7;\n{d_core}",
-    "ui/components/dist/shell_a.js": f"export const shellA = 1;\n{d_shell}",
-    "ui/components/dist/shell_b.js": f"export const shellB = 2;\n{d_shell}",
-    "ui/components/dist/extra_a.js": f"export const extraA = 3;\n{d_extra}",
-    "ui/components/dist/canvas_annotator.js": f"export const annotator = 4;\n{d_shell}",
-    "ui/misc/dist/other.js": f"export const other = 5;\n{d_theme}",
+    "clients/web/dist/boot.js": f"export const boot = 1;\n{d_core}",
+    "clients/web/dist/shell_boot.js": f"export const shellBoot = 1;\n{d_shell}",
+    "clients/web/theme/dist/a.js": f"export const themeA = 1;\n{d_theme}",
+    "clients/web/theme/dist/b.js": f"export const themeB = 2;\n{d_theme}",
+    "clients/web/core/dist/index.js": f"export const coreIdx = 1;\n{d_core}",
+    "clients/web/core/dist/sw.js": f"export const swCore = 2;\n{d_core}",
+    "clients/web/core/dist/sub/nested.mjs": f"export const nested = 3;\n{d_core}",
+    "clients/web/core/dist/cache.sw.js": f"export const cacheSw = 4;\n{d_core}",
+    "clients/web/core/dist/bg.worker.mjs": f"export const bgWorker = 5;\n{d_core}",
+    "clients/web/core/dist/extra_core.js": f"export const extraCore = 6;\n{d_extra}",
+    "clients/web/core/host/dist/sse_worker.js": f"export const sseWorker = 7;\n{d_core}",
+    "clients/web/components/dist/shell_a.js": f"export const shellA = 1;\n{d_shell}",
+    "clients/web/components/dist/shell_b.js": f"export const shellB = 2;\n{d_shell}",
+    "clients/web/components/dist/extra_a.js": f"export const extraA = 3;\n{d_extra}",
+    "clients/web/components/dist/canvas_annotator.js": f"export const annotator = 4;\n{d_shell}",
+    "clients/web/misc/dist/other.js": f"export const other = 5;\n{d_theme}",
     "packages/workbench/plugin.toml": (
         '[plugin]\nname = "workbench"\n[ui]\nshell = true\nentry = "ui/dist/index.js"\n'
     ),
@@ -978,7 +978,7 @@ WS_PACK_JSON="${TMP_ROOT}/ws_pack.json"
 printf '%s\n' "${LAST_OUT}" > "${WS_PACK_JSON}"
 WS_PACK_RC="${LAST_RC}"
 
-rm -f "${WS_FIX}/ui/src/asset_pack.rs"
+rm -f "${WS_FIX}/clients/web/src/asset_pack.rs"
 WS_UNPACK_BASE="${TMP_ROOT}/ws_unpack.toml"
 TMPDIR="${SCRATCH_TMP}" bash "${RATCHET_SH}" --root "${WS_FIX}" --print-baseline > "${WS_UNPACK_BASE}"
 pad_debug_zlib_baseline "${WS_UNPACK_BASE}"
@@ -1011,17 +1011,17 @@ def check_bytes(actual: int, expected: int, streams: int, label: str) -> None:
 
 # Exact expected packed buckets (1:1 over all 28 shipped JS files).
 expected_buckets = [
-    ["ui/theme/dist/a.js", "ui/theme/dist/b.js"],
-    ["ui/core/dist/index.js", "ui/core/dist/sw.js", "ui/core/dist/sub/nested.mjs"],
-    ["ui/components/dist/shell_a.js", "ui/components/dist/shell_b.js"],
-    ["ui/components/dist/extra_a.js", "ui/core/dist/extra_core.js"],
-    ["ui/dist/boot.js"],
-    ["ui/dist/shell_boot.js"],
-    ["ui/core/dist/cache.sw.js"],
-    ["ui/core/dist/bg.worker.mjs"],
-    ["ui/core/host/dist/sse_worker.js"],
-    ["ui/components/dist/canvas_annotator.js"],
-    ["ui/misc/dist/other.js"],
+    ["clients/web/theme/dist/a.js", "clients/web/theme/dist/b.js"],
+    ["clients/web/core/dist/index.js", "clients/web/core/dist/sw.js", "clients/web/core/dist/sub/nested.mjs"],
+    ["clients/web/components/dist/shell_a.js", "clients/web/components/dist/shell_b.js"],
+    ["clients/web/components/dist/extra_a.js", "clients/web/core/dist/extra_core.js"],
+    ["clients/web/dist/boot.js"],
+    ["clients/web/dist/shell_boot.js"],
+    ["clients/web/core/dist/cache.sw.js"],
+    ["clients/web/core/dist/bg.worker.mjs"],
+    ["clients/web/core/host/dist/sse_worker.js"],
+    ["clients/web/components/dist/canvas_annotator.js"],
+    ["clients/web/misc/dist/other.js"],
     ["packages/workbench/ui/dist/boot.js", "packages/workbench/ui/dist/shell.js"],
     ["packages/workbench/ui/dist/index.js"],
     ["packages/workbench/ui/dist/lazy.js"],
@@ -1057,7 +1057,7 @@ assert (
 ) > 8000
 
 # Cold `/` packed closure uses core + workbench entry (2 buckets) and matches exact bytes.
-exp_cold_packed = pack_paths(["ui/core/dist/index.js"]) + pack_paths(
+exp_cold_packed = pack_paths(["clients/web/core/dist/index.js"]) + pack_paths(
     ["packages/workbench/ui/dist/boot.js", "packages/workbench/ui/dist/shell.js"]
 )
 check_bytes(packed["metrics"]["cold_root_js_gz_bytes"], exp_cold_packed, 2, "cold packed")
@@ -1065,7 +1065,7 @@ assert packed["metrics"]["cold_root_modulepreload_count"] == 2
 exp_cold_unpacked = sum(
     gz9((root / r).read_bytes())
     for r in [
-        "ui/core/dist/index.js",
+        "clients/web/core/dist/index.js",
         "packages/workbench/ui/dist/boot.js",
         "packages/workbench/ui/dist/shell.js",
     ]
@@ -1131,8 +1131,8 @@ HYST_LEGACY="${TMP_ROOT}/hyst_legacy.toml"
 DEMO_ORIG="${TMP_ROOT}/demo_orig.js"
 CORE_ORIG="${TMP_ROOT}/core_orig.js"
 cp "${FIX}/packages/demo/ui/dist/index.js" "${DEMO_ORIG}"
-cp "${FIX}/ui/core/dist/index.js" "${CORE_ORIG}"
-"${PYTHON_BIN}" - "${FIX}/packages/demo/ui/dist/index.js" "${FIX}/ui/core/dist/index.js" <<'PY'
+cp "${FIX}/clients/web/core/dist/index.js" "${CORE_ORIG}"
+"${PYTHON_BIN}" - "${FIX}/packages/demo/ui/dist/index.js" "${FIX}/clients/web/core/dist/index.js" <<'PY'
 import hashlib, sys
 from pathlib import Path
 demo_blob = "".join(hashlib.sha256(f"hyst-{i}".encode()).hexdigest() for i in range(60))
@@ -1239,7 +1239,7 @@ else
   fail "expected fixture cold_root_modulepreload_count >= 1" "got ${H_PRE}"
 fi
 cp "${DEMO_ORIG}" "${FIX}/packages/demo/ui/dist/index.js"
-cp "${CORE_ORIG}" "${FIX}/ui/core/dist/index.js"
+cp "${CORE_ORIG}" "${FIX}/clients/web/core/dist/index.js"
 rm -f "${HYST_BASE}" "${HYST_LEGACY}" "${DEMO_ORIG}" "${CORE_ORIG}"
 cp "${BASE}" "${FIX}/tools/verify/perf_ratchet.toml"
 

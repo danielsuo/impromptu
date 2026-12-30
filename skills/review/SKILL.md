@@ -177,7 +177,7 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
     (`specs/concentric-trust-rings.md`), `*Plugin` ban, capability/policy split,
     loud config errors, zero `Mock*`/lint-suppression creep, Two-Edit tests. On
     UI diffs, load [`references/ui-rubric.md`](references/ui-rubric.md) and
-    [`ui/skills/design-ui/SKILL.md`](../../ui/skills/design-ui/SKILL.md) and
+    [`clients/web/skills/design-ui/SKILL.md`](../../clients/web/skills/design-ui/SKILL.md) and
     enforce all 6 blocking (`P1`) UI gates (generalization/reuse, `0 ms`
     optimistic UI/toast, interaction completeness, density/vertical budget,
     single-bounded scroller, and motion `<= 230ms` spatial with pane slides

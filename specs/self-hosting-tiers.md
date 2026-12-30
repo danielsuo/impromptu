@@ -63,7 +63,7 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
         `daily driver` or `deployed` binaries and databases.
 2.  **`daily driver` (Personal LKG Install)**:
     -   The user's everyday self-hosted Impromptu running personal branches and
-        Ring 3a customizations (`config.toml`, `skills/`, `packages/`, `ui/`).
+        Ring 3a customizations (`config.toml`, `skills/`, `packages/`, `clients/web/`).
     -   Every promotion from `dev` (or upstream rebase) passes candidate smoke
         and an isolated ephemeral canary before swapping, preserves
         SHA-256-verified `.lkg/` and `.lkg.prev/` snapshots, auto-rolls back on
@@ -84,7 +84,7 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
 2.  **Disjoint Runtime Boundaries per Tier**: Every tier owns separate binary
     roots, `IMP_STATE_DIR`, `store.path`, `traces.db`, `telemetry.jsonl`,
     `<store>.sock`/`.pid`/`.lock`, `.ui.json` discovery descriptors, and HTTP
-    ports (`ui/src/bin/impromptu_ui.rs`, `packages/store/src/daemon.rs`).
+    ports (`clients/web/src/bin/impromptu_ui.rs`, `packages/store/src/daemon.rs`).
 3.  **Health-Gated Promotion Before Live Swap**: Candidate executables must pass
     header/CLI smoke (`--help`, `--build-info`), isolated ephemeral canary
     probes (`/healthz`, `/readyz`, `/api/state`, `/api/models`, `/`), optional
@@ -110,7 +110,7 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
 |---|---|---|---|
 | **Source / VCS** | Git worktree on feature branch (`imp-dev/<topic>`) | Personal integration branch rebased atop upstream tags/HEAD | Clean upstream release tag or verified main HEAD |
 | **Binaries & Assets** | Worktree `target/` or `$XDG_STATE_HOME/impromptu/tiers/dev/bin/` | `$XDG_STATE_HOME/impromptu/tiers/daily/bin/` + `.lkg/` + `.lkg.prev/` (or `~/.cargo/bin`) | Shared release `bin/` + `.lkg/` + `.lkg.prev/` + staged frontend assets |
-| **Config & Overlays** | Base `config.toml` + `tiers/dev.toml` overlay + worktree Ring 3b (`trust.json`) | `$XDG_CONFIG_HOME/impromptu/config.toml` + `tiers/daily.toml` + Ring 3a `skills/`/`packages/`/`ui/` | Distribution Ring 1 `BundleCatalog` + service config (zero personal Ring 3a leaks) |
+| **Config & Overlays** | Base `config.toml` + `tiers/dev.toml` overlay + worktree Ring 3b (`trust.json`) | `$XDG_CONFIG_HOME/impromptu/config.toml` + `tiers/daily.toml` + Ring 3a `skills/`/`packages/`/`clients/web/` | Distribution Ring 1 `BundleCatalog` + service config (zero personal Ring 3a leaks) |
 | **`Store`, `Tape` & Telemetry** | Ephemeral temp DB, `:memory:`, or `VACUUM INTO` scrubbed clone of `daily` | Durable personal `store.db` + `traces.db` + `telemetry.jsonl` + pre-promote snapshots | Durable shared `store.db` + `traces.db`; staging canary uses scrubbed `VACUUM INTO` snapshot |
 | **Sockets & Locks** | Isolated `<dev-store>.sock`/`.pid`/`.lock` + `.ui.json` (never live paths) | Isolated `<daily-store>.sock`/`.pid`/`.lock` + `head_sync.lock` | Isolated `<prod-store>.sock`/`.pid`/`.lock` + release sync lock |
 | **Ports & Supervision** | Dynamic/sandbox port (e.g. `:7702+` or ephemeral `:0`), foreground/hot-reload | Personal daemon/unit (e.g. `:7700`) with `wait-ready --rollback-on-fail` | Staging canary (`:7701`) + shared live (`:7700`) with `ExecStartPost` rollback |
@@ -197,7 +197,7 @@ Users improve Impromptu at two distinct layers:
     survive upstream `deployed` upgrades automatically with zero merge
     conflicts.
 -   **Personal source branches (`dev` -> `daily driver`)**: When modifying
-    `packages/*`, `ui/`, or `imp/`, users develop on feature branches in
+    `packages/*`, `clients/web/`, or `imp/`, users develop on feature branches in
     an isolated git worktree (`dev`), merge into a personal integration branch
     (`daily`), and rebase `daily` onto upstream tags/commits
     (`git rebase --onto upstream/main`). Shared `deployed` builds remain
@@ -329,7 +329,7 @@ and Ring 1 free of tier hacks while enforcing strict isolation:
     -   *Option B (Forward-Only + Manual Restore)*: Allow destructive schema
         migrations immediately and require restoring `store.db` alongside binary
         rollback (loses writes accumulated after promotion).
-5.  **UI `[dev]` Rebuild & Tier Visibility (`ui/`)**:
+5.  **UI `[dev]` Rebuild & Tier Visibility (`clients/web/`)**:
     -   *Option A (Tier Pill + Guarded `[dev]`, recommended)*: Surface an
         unambiguous `DEV` / `DAILY` / `DEPLOYED` tier badge in the UI header and
         Command Palette (`specs/blocks.md` Product Bar), and gate
@@ -368,7 +368,7 @@ after owner sign-off:
         automatic pre-migration `VACUUM INTO` backups before version bumps, and
         add a regression test verifying an `N-1` binary boots cleanly against an
         `N` schema.
-4.  **Slice 4 — `imp tier` CLI & UI Tier Badge (`imp/src/cli/`, `ui/`)**:
+4.  **Slice 4 — `imp tier` CLI & UI Tier Badge (`imp/src/cli/`, `clients/web/`)**:
     -   Implement `imp tier {status, dev, promote, rollback, snapshot}`
         (worktree branch helper + `dev` sandbox launcher + canary-gated
         `dev -> daily` promotion) and render the active tier pill (`DEV` /

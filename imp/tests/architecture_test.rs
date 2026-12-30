@@ -229,7 +229,7 @@ fn zero_native_plugin_anywhere() {
     let root = workspace_root();
     assert!(!root.join("host").exists(), "retired host/ directory must remain deleted");
     let mut files = Vec::new();
-    for dir in ["core", "plugins", "imp", "google", "ui", "tools/eval"] {
+    for dir in ["core", "plugins", "imp", "google", "clients/web", "tools/eval"] {
         let p = root.join(dir);
         if p.exists() {
             collect_rs_files(&p, &mut files);
@@ -888,7 +888,7 @@ fn workspace_crate_dag_is_acyclic_and_host_is_deleted() {
     let root = workspace_root();
     assert!(!root.join("host").exists(), "retired host/ directory must remain permanently deleted");
     let mut manifests = Vec::new();
-    for rel in ["core", "imp", "ui", "ui/embedded_assets", "tools/eval"] {
+    for rel in ["core", "imp", "clients/web", "clients/web/embedded_assets", "tools/eval"] {
         let p = root.join(rel).join("Cargo.toml");
         if p.is_file() {
             manifests.push(p);
@@ -980,7 +980,7 @@ fn workspace_crate_dag_is_acyclic_and_host_is_deleted() {
 #[test]
 fn speech2text_server_stays_unlinked_from_imp_and_impromptu_ui() {
     let root = workspace_root();
-    let mut manifests = vec!["imp/Cargo.toml", "ui/Cargo.toml"];
+    let mut manifests = vec!["imp/Cargo.toml", "clients/web/Cargo.toml"];
     // `imp/BUILD` is omitted in stripped OSS exports (`BUILD` files excluded),
     // while monorepo builds (`BUILD` at root or `imp/BUILD` in test data) keep it enforced.
     if root.join("imp/BUILD").exists() || root.join("BUILD").exists() {

@@ -54,13 +54,13 @@ jumps from `~95%` to **`100%`**.
 
 -   **Live at HEAD:** `core/` C0 single-event write-before-emit
     (`core/src/kernel.rs`), closed-vocabulary `ViewSpec` JSON
-    (`ui/core/view_spec.ts`) + `ui/src/surface_verify.rs`, deterministic
+    (`clients/web/core/view_spec.ts`) + `clients/web/src/surface_verify.rs`, deterministic
     `ToolPolicy` + taint clamping (`packages/services/src/policy/`),
     `packages/turn/` step loop, and `tools/verify/doctor.sh --strict` invariant
     gates.
 -   **`[P0]` Grammar-constrain & schema-lock agent-generated surfaces:** Enforce
     strict JSON Schema / `ViewSpec` validation at every `ui_construct`,
-    `[[tools]]`, and `plugin.toml` boundary (`ui/src/surface_verify.rs`,
+    `[[tools]]`, and `plugin.toml` boundary (`clients/web/src/surface_verify.rs`,
     `core/src/plugin/`), eliminating prompt-only formatting and layout rules.
 -   **`[P0]` Close deterministic dispatch, retry & model-routing state machines
     in Rust:** Complete `StepDecision::{Retry, Park, Fail}`
@@ -184,7 +184,7 @@ reviewer catches a `P0`/`P1`, or a canary trips:
     eval
     tasks or unit/CDP tests before closing the incident.
 -   **`[P1]` Gate promotions on the 5 reliability metrics:** Wire `TraceDb`,
-    `EvalRecord`, and `Store` outcomes into `ui/src/api_observatory.rs` and
+    `EvalRecord`, and `Store` outcomes into `clients/web/src/api_observatory.rs` and
     `eval telemetry` (`tools/eval/`) so regressions in any scoreboard metric
     block
     tier or model promotion automatically.

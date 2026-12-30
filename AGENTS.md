@@ -20,7 +20,7 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
 
 - **Protected roots** (`core/`, `imp/`): Never edit without explicit owner
   sign-off (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
--   **OSS purity**: Keep OSS trees (`core/`, `packages/`, `imp/`, `ui/`,
+-   **OSS purity**: Keep OSS trees (`core/`, `packages/`, `imp/`, `clients/`,
     `tools/eval/`,
     `skills/`, `specs/`, `tools/verify/`, `AGENTS.md`) 100% free of internal
     hostnames, monorepo/workstation paths, personal handles, and secrets; place
@@ -42,7 +42,7 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     cue an immediate working `<imp-toast>` or progress indicator that morphs in
     place on settle (`Undo` where `two-way`, rollback + error/conflict toast on
     failure); gate `one-way` actions behind `<imp-confirm-gate>` first
-    (`ui/skills/design-ui/references/interactions-and-motion.md` §2).
+    (`clients/web/skills/design-ui/references/interactions-and-motion.md` §2).
 -   **High-density UI by default**: Keep repeating list/suite/table rows to 1
     line (`<= 40px`) on desktop and `<= 2` lines (`<= 56px`) on mobile with
     details on demand (disclosure/drawer/sheet, never 3–4 stacked metadata rows,
@@ -53,11 +53,11 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     `::after` hit-slop, or transparent-border `padding-box` (never inflated
     visual padding), preserving `>= 11px` (`--imp-fs-2xs`), WCAG AA, and
     `--imp-density`/`--imp-text-scale` scaling (`specs/visual-style.md`,
-    `ui/skills/design-ui/references/layout-and-craft.md` §2).
+    `clients/web/skills/design-ui/references/layout-and-craft.md` §2).
 -   **UI Interaction Completeness**: Every new or edited UI feature must work
     across all expected user paths, not just the happy path
-    (`ui/skills/design-ui/references/interactions-and-motion.md` §3,
-    `ui/tests/interaction_roundtrip.ts`): (a) symmetric open/close (2nd
+    (`clients/web/skills/design-ui/references/interactions-and-motion.md` §3,
+    `clients/web/tests/interaction_roundtrip.ts`): (a) symmetric open/close (2nd
     tap/click on trigger or inner icon closes, 3rd reopens; sibling trigger
     1-tap switch, or 1st-tap dismiss + 2nd-tap open on click-swallowing
     `<imp-menu>`; outside tap, `Escape`, `×`/Cancel, mobile swipe/Back, `Tab`,
@@ -73,7 +73,7 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     a mandatory 2-line check: (1) *Sibling scan* — grep all `packages/*/ui/` for
     every other view sharing the element or interaction; (2) *Abstraction call*
     — reuse/extend the owning shared primitive (`specs/visual-style.md` §7),
-    extract one into `ui/components/` or `ui/core/` on the rule of two (`>= 2`
+    extract one into `clients/web/components/` or `clients/web/core/` on the rule of two (`>= 2`
     views; never speculative 1-caller wrappers or cross-plugin `packages/<a>/ui`
     -> `packages/<b>/ui` imports), or stay local with a 1-line domain-unique
     rationale. Split large migrations into shared-primitive-first plus an
@@ -90,7 +90,7 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
         `./tools/verify/pre_push_audit.sh --changed-only`, primary-toolchain
         (`RUSTUP_TOOLCHAIN=1.101.0`) `cargo clippy --all-targets -- -D warnings`
         on touched crates (never `--lib --test` alone; catches `#[cfg(test)]`),
-        and diff-scoped tests (plus `ui/tests/invariants.test.ts` + live
+        and diff-scoped tests (plus `clients/web/tests/invariants.test.ts` + live
         dev-stage check on UI diffs; `./tools/verify/test.sh --fast` for
         docs/skills-only changes).
     -   *Merge-train, OSS-push, CI & full pre-push gate*:

@@ -15,15 +15,15 @@ const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -746,7 +746,7 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
     ac.abort();
   });
 
-  it('3. task-7500: aligns pairing URI sanitizers 1:1 with mobile/src/pairing.ts and decodes SVG QR paths across short/medium/200+ URLs', () => {
+  it('3. task-7500: aligns pairing URI sanitizers 1:1 with clients/mobile/src/pairing.ts and decodes SVG QR paths across short/medium/200+ URLs', () => {
     const validWeb = [
       {
         uri: 'https://studio.tail1234.ts.net/pair#code=K7M4P9Q2abcdefghijklmn',

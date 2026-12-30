@@ -255,7 +255,7 @@ export interface RegisterSwarmWidgetsOptions extends ClassifyMoodOptions {
   readonly signal?: AbortSignal;
 }
 
-/** Domain-free plugin widget host interface passed by any v2 shell (`ui/core/widgets.ts`). */
+/** Domain-free plugin widget host interface passed by any v2 shell (`clients/web/core/widgets.ts`). */
 export interface SwarmPluginWidgetHost {
   readonly signal: AbortSignal;
   readonly document?: Document;
@@ -647,7 +647,7 @@ function attachBackgroundUnreadPublisher(opts: {
 }
 
 /**
- * Standard domain-free v2 plugin UI entrypoint invoked by any `ui/core/widgets.ts` shell host
+ * Standard domain-free v2 plugin UI entrypoint invoked by any `clients/web/core/widgets.ts` shell host
  * (zero cross-plugin imports; `specs/workbench.md` §§1.2, 2.2, 5).
  */
 export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidgetHost): void {

@@ -52,8 +52,8 @@ split across six separate entrypoints:
 3.  **`packages/services/src/services.rs` (`AgentServices::init`)**:
     Independently opens `Store`, registers `Rbac`, collects diagnostics, and
     runs `discover_config_and_root_plugins_tolerant`.
-4.  **`ui/` (`ui/src/plugins.rs`, `ui/src/standalone_assets.rs`,
-    `ui/src/bin/impromptu_ui.rs`)**: Standalone `impromptu-ui` binary runs
+4.  **`clients/web/` (`clients/web/src/plugins.rs`, `clients/web/src/standalone_assets.rs`,
+    `clients/web/src/bin/impromptu_ui.rs`)**: Standalone `impromptu-ui` binary runs
     without `imp`'s `builtin_plugin_roots` and runs its own `[panes]` /
     `[windows]` / `[themes]` + `~/.config/impromptu/ui/*` discovery.
 5.  **`packages/skills/src/lib.rs` & `isolation.rs`**: Independently reads
@@ -123,7 +123,7 @@ import, hardcode paths for, or delegate trust decisions to outer rings.
     -   **Ring 3a (`UserOperator`)**: Everything explicitly configured or owned
         by the human operator under `$XDG_CONFIG_HOME/impromptu/` (default
         `~/.config/impromptu/`): `config.toml`, `instructions.md`, `skills/`,
-        `packages/`, `tools/`, `hooks/`, `ui/{widgets,layouts,themes}/`, and
+        `packages/`, `tools/`, `hooks/`, `clients/web/{widgets,layouts,themes}/`, and
         `[roles.*]` / `[plugins.*]` capability grants. May narrow Ring 1/2
         policies, toggle groups, and opt Ring 2 plugins into specific
         capabilities. Never elevates Ring 2/3 code into Ring 0/1 namespaces or
@@ -168,7 +168,7 @@ downstream agent CLIs, `impromptu-ui`, and `imp inspect`:
             in Ring 1 as `TrustRing::ThirdParty` (`grant_manifest = false`),
             rejecting any un-authorized Ring 1 name collision.
         4.  **Phase 3 (Ring 3a & 3b)**: Layer Ring 3a operator config
-            (`~/.config/impromptu/config.toml` + co-located `skills/`, `ui/`,
+            (`~/.config/impromptu/config.toml` + co-located `skills/`, `clients/web/`,
             `tools/`, `hooks/`) and Ring 3b workspace-local assets (gated by
             repo trust) into **one** resolved `AssemblyPlan` (`oop_specs`,
             `skill_roots`, `pane_decls`, `window_decls`, `theme_decls`,
@@ -225,17 +225,17 @@ enforce ring boundaries continuously:
 
 ## 5. Tradeoffs & Open Decisions for Owner
 
-1.  **How far to unbundle compile-time Ring 1 crates in `imp/` and `ui/`**
+1.  **How far to unbundle compile-time Ring 1 crates in `imp/` and `clients/web/`**
     *(links to `specs/architecture-roadmap.md`: "Remaining OOP compile-time
     plugin unbundling")*:
     -   *Option A (Full OOP)*: Move `services`, `store`, `swarm`, `turn` in
-        `imp/` and `models`, `skills`, `telemetry`, `swarm`, `services` in `ui/`
+        `imp/` and `models`, `skills`, `telemetry`, `swarm`, `services` in `clients/web/`
         onto pure `core::rpc` so `imp` & `ui` compile only `core`.
         Maximum decoupling; adds IPC hops on hot turn/store loops.
     -   *Option B (Hybrid Fast-Path)*: Keep `core + store` (client
         handle) + `turn` compiled into `imp` for sub-ms in-proc turns (and allow
         Ring 1b vendor plugins to depend inward on Ring 1a + the `store` client
-        handle rather than full `core::rpc` everywhere), while migrating `ui/`
+        handle rather than full `core::rpc` everywhere), while migrating `clients/web/`
         off direct `models`/`skills`/`telemetry`/`swarm` Rust deps onto `Store`
         tables + RPC.
 2.  **Declarative `bundle.toml` vs. Rust `BundleCatalog` slices**:
@@ -258,6 +258,6 @@ enforce ring boundaries continuously:
 5.  **User Config Consolidation (`~/.config/impromptu/`)**:
     -   Standardize all Ring 3a personal assets under
         `$XDG_CONFIG_HOME/impromptu/` (`config.toml`, `instructions.md`,
-        `skills/`, `packages/`, `tools/`, `ui/`), and move legacy paths
+        `skills/`, `packages/`, `tools/`, `clients/web/`), and move legacy paths
         (`~/.config/swarm/`, `~/.gemini/skills/`) strictly into user-level
         `config.toml` `[skills].paths` rather than Ring 1 OSS source.

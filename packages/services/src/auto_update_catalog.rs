@@ -626,7 +626,7 @@ pub fn classify_change_path_area(path: &str) -> Option<&'static str> {
     }
     if low.starts_with("packages/workbench/")
         || low.starts_with("packages/views/")
-        || low.starts_with("ui/")
+        || low.starts_with("clients/web/")
     {
         return Some("UI");
     }
@@ -639,14 +639,14 @@ pub fn classify_change_path_area(path: &str) -> Option<&'static str> {
     if low.starts_with("packages/services/")
         || low.starts_with("packages/imp/")
         || low.starts_with("imp/")
-        || low.starts_with("mobile/push-relay/")
+        || low.starts_with("clients/mobile/push-relay/")
     {
         return Some("Server");
     }
     if low.starts_with("packages/") {
         return Some("Packages");
     }
-    if low.starts_with("mobile/") {
+    if low.starts_with("clients/mobile/") {
         return Some("Mobile");
     }
     if low.starts_with("core/") {
@@ -2709,17 +2709,17 @@ fn is_ui_asset_path(rel: &str) -> bool {
     {
         return false;
     }
-    if rel == "ui" || rel.starts_with("ui/") {
-        return !(rel == "ui/src"
-            || rel.starts_with("ui/src/")
-            || rel == "ui/tests"
-            || rel.starts_with("ui/tests/")
-            || rel == "ui/embedded_assets"
-            || rel.starts_with("ui/embedded_assets/")
-            || rel == "ui/benches"
-            || rel.starts_with("ui/benches/")
-            || rel == "ui/examples"
-            || rel.starts_with("ui/examples/"));
+    if rel == "clients/web" || rel.starts_with("clients/web/") {
+        return !(rel == "clients/web/src"
+            || rel.starts_with("clients/web/src/")
+            || rel == "clients/web/tests"
+            || rel.starts_with("clients/web/tests/")
+            || rel == "clients/web/embedded_assets"
+            || rel.starts_with("clients/web/embedded_assets/")
+            || rel == "clients/web/benches"
+            || rel.starts_with("clients/web/benches/")
+            || rel == "clients/web/examples"
+            || rel.starts_with("clients/web/examples/"));
     }
     let parts: Vec<&str> = rel.split('/').collect();
     parts.len() >= 3 && matches!(parts[0], "plugins" | "packages") && parts[2] == "ui"
@@ -2776,7 +2776,7 @@ fn partition_dirty_paths(
 }
 
 fn read_repo_ui_manifest_hash(repo: &Path) -> Option<String> {
-    let manifest_path = repo.join("ui/dist/asset_manifest.json");
+    let manifest_path = repo.join("clients/web/dist/asset_manifest.json");
     let raw = fs::read_to_string(manifest_path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     val.get("asset_manifest_hash")

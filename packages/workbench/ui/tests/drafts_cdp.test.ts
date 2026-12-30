@@ -14,7 +14,7 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(TEST_DIR, '..');
@@ -129,7 +129,7 @@ describe('Omnibox Drafts view CDP (task-371)', () => {
     let activeUser = 'alice';
     const assetHits: string[] = [];
     const pluginHits: string[] = [];
-    const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+    const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
       .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css' && f !== 'diff_view.css')
       .sort();
 
@@ -282,8 +282,8 @@ new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecen
         if (!sub.endsWith('.js')) sub += '.js';
         const slash = sub.lastIndexOf('/');
         const fp = slash >= 0
-          ? resolve(REPO_ROOT, 'ui', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
-          : resolve(REPO_ROOT, 'ui', coreM[1]!, 'dist', sub);
+          ? resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
+          : resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, 'dist', sub);
         if (existsSync(fp)) { res.writeHead(200, { 'content-type': MIME['.js']! }); res.end(readFileSync(fp)); return; }
       }
       const wbM = /^\/plugin-assets\/workbench\/[0-9a-f]{16}\/ui\/dist\/(.+)$/.exec(p);
@@ -302,7 +302,7 @@ new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecen
         return;
       }
       if (p.startsWith('/ui/') || p.startsWith('/packages/workbench/ui/')) {
-        const fp = resolve(REPO_ROOT, p.slice(1));
+        const fp = resolve(REPO_ROOT, p.startsWith('/ui/') ? `clients/web/${p.slice(4)}` : p.slice(1));
         if (existsSync(fp)) { res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' }); res.end(readFileSync(fp)); return; }
       }
       res.writeHead(404);
@@ -893,7 +893,7 @@ new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecen
     let heldComm: Array<() => void> = [];
     const pluginHits: string[] = [];
     const apiReads: string[] = [];
-    const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+    const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
       .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css' && f !== 'diff_view.css')
       .sort();
 
@@ -1039,8 +1039,8 @@ ${['shell', 'topbar', 'bottombar', 'omnibox', 'settings', 'feedback'].map((c) =>
         if (!sub.endsWith('.js')) sub += '.js';
         const slash = sub.lastIndexOf('/');
         const fp = slash >= 0
-          ? resolve(REPO_ROOT, 'ui', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
-          : resolve(REPO_ROOT, 'ui', coreM[1]!, 'dist', sub);
+          ? resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
+          : resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, 'dist', sub);
         if (existsSync(fp)) { res.writeHead(200, { 'content-type': MIME['.js']! }); res.end(readFileSync(fp)); return; }
       }
       const wbM = /^\/plugin-assets\/workbench\/[0-9a-f]{16}\/ui\/dist\/(.+)$/.exec(p);
@@ -1072,7 +1072,7 @@ ${['shell', 'topbar', 'bottombar', 'omnibox', 'settings', 'feedback'].map((c) =>
         }
       }
       if (p.startsWith('/ui/') || p.startsWith('/packages/workbench/ui/')) {
-        const fp = resolve(REPO_ROOT, p.slice(1));
+        const fp = resolve(REPO_ROOT, p.startsWith('/ui/') ? `clients/web/${p.slice(4)}` : p.slice(1));
         if (existsSync(fp)) { res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' }); res.end(readFileSync(fp)); return; }
       }
       res.writeHead(404);

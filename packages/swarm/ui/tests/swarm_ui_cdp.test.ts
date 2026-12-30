@@ -4,7 +4,7 @@
  *    smart tail-pin (auto-follow at tail, 0 px jump scrolled up + unseen pill), frozen unread divider + mark-read
  *    `<imp-toast>` [Undo], consecutive-author grouping, audit cluster expand, instant `param.q` filter, & `@mention`
  *    completion DOM rendering (`<imp-avatar>`, `@id`, role, `<imp-badge variant="dot">`).
- * 2. In-test Node HTTP `/api/frame` stub matching `ui/src/frame.rs` CSP (`default-src 'none'; connect-src 'none';
+ * 2. In-test Node HTTP `/api/frame` stub matching `clients/web/src/frame.rs` CSP (`default-src 'none'; connect-src 'none';
  *    sandbox allow-scripts`) `<imp-frame>` isolation for `<html-inline>` & `<html-widget>` (opaque `origin === 'null'`,
  *    0 parent DOM leak, 0 exfil hits, 0 inline-style/on* CSP errors, 0 `escapeToken` DOM leak against hostile script
  *    scraping, intact `<script type="application/json">` data islands, 1-paint 3-theme x light/dark live 44-token +
@@ -50,13 +50,13 @@ import {
   dispatchPointerTap,
   dispatchTouchSwipe,
   formatRoundtripReport,
-} from '../../../../ui/tests/interaction_roundtrip.ts';
+} from '../../../../clients/web/tests/interaction_roundtrip.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
 const SWARM_DIST_DIR = join(SWARM_UI_DIR, 'dist');
 const REPO_DIR = resolve(SWARM_UI_DIR, '../../..');
-const UI_DIR = join(REPO_DIR, 'ui');
+const UI_DIR = join(REPO_DIR, 'clients', 'web');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 
 function findChrome(): string | null {
@@ -96,14 +96,14 @@ const SWARM_HASH = (() => {
   return h.digest('hex').slice(0, 16);
 })();
 
-// Extract verbatim frame bootstrap, Permissions-Policy, and omitted core imports from ui/src/frame.rs (0 drift).
+// Extract verbatim frame bootstrap, Permissions-Policy, and omitted core imports from clients/web/src/frame.rs (0 drift).
 const FRAME_RS = readFileSync(join(UI_DIR, 'src', 'frame.rs'), 'utf8');
 const BOOT_MATCH = /fn render_bootstrap_js[\s\S]*?r#"([\s\S]*?)"#/.exec(FRAME_RS);
 const PP_MATCH = /const PERMISSIONS_POLICY: &str = "([^"]+)";/.exec(FRAME_RS);
 const HOST_PFX_MATCH = /const HOST_CORE_PREFIX: &str = "([^"]+)";/.exec(FRAME_RS);
 const SW_ENTRY_MATCH = /const SW_CORE_ENTRY: &str = "([^"]+)";/.exec(FRAME_RS);
 const EXCL_SFX_MATCH = /const FRAME_EXCLUDED_CORE_SUFFIXES: &\[&str\] = &\[([\s\S]*?)\];/.exec(FRAME_RS);
-assert.ok(BOOT_MATCH?.[1] && PP_MATCH?.[1] && HOST_PFX_MATCH?.[1] && SW_ENTRY_MATCH?.[1] && EXCL_SFX_MATCH?.[1], 'failed to extract ui/src/frame.rs constants');
+assert.ok(BOOT_MATCH?.[1] && PP_MATCH?.[1] && HOST_PFX_MATCH?.[1] && SW_ENTRY_MATCH?.[1] && EXCL_SFX_MATCH?.[1], 'failed to extract clients/web/src/frame.rs constants');
 const BOOT_TEMPLATE = BOOT_MATCH[1];
 const PERMISSIONS_POLICY = PP_MATCH[1];
 const HOST_CORE_PREFIX = HOST_PFX_MATCH[1];
@@ -1023,7 +1023,7 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
         const capMatch = /^\/api\/frame\/([0-9a-f]{32})$/.exec(path);
         if (capMatch && req.method === 'GET') {
           const entry = caps.get(capMatch[1]!);
-          caps.delete(capMatch[1]!); // single-use capability URL (ui/src/frame.rs)
+          caps.delete(capMatch[1]!); // single-use capability URL (clients/web/src/frame.rs)
           if (!entry || entry.expiresAt < Date.now() || req.headers['sec-fetch-dest'] !== 'iframe') {
             res.writeHead(404, { 'cache-control': 'no-store' }); res.end('not found'); return;
           }
@@ -1320,7 +1320,7 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
     assert.deepEqual(r.mentionDom.order, ['@worker1', '@lead', '@worker2', '@role:lead', '@role:worker']);
   });
 
-  it('2. isolates <html-inline>/<html-widget> in /api/frame stub matching ui/src/frame.rs CSP (0 TOK leak, data islands, 1-paint 3-theme sync, [48,720] clamp, chord bubble) & resolves aux:// reader', async () => {
+  it('2. isolates <html-inline>/<html-widget> in /api/frame stub matching clients/web/src/frame.rs CSP (0 TOK leak, data islands, 1-paint 3-theme sync, [48,720] clamp, chord bubble) & resolves aux:// reader', async () => {
     probeHits = 0;
     lastServedFrameCsp = '';
     await setViewport(cdp!, 1280, 800);
@@ -6172,7 +6172,7 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
       await cdp!.eval(`(async () => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         const { h } = window.__t6338;
-        // In-place row patch (does NOT republish queryTable, mirroring ui/core/state.ts liveQuery).
+        // In-place row patch (does NOT republish queryTable, mirroring clients/web/core/state.ts liveQuery).
         h.state.patchTableRow('plugins', { table: 'plugins', pk: 'ext_alpha', version: 3, fields: { enabled: 1 } });
         await wait(120);
       })()`);

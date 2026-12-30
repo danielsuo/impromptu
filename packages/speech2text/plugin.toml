@@ -2,7 +2,7 @@ name = "speech2text"
 version = "0.1.0"
 rpc_version = 1
 # Server crate (`impromptu_speech2text`) remains external-only/unlinked; `oss_embedded_plugin_ui_assets()`
-# bundles the Ring1a `[slots.ui]` pack default-on (see `ui/src/mvp_blocks.rs` `has_embedded_pack`).
+# bundles the Ring1a `[slots.ui]` pack default-on (see `clients/web/src/mvp_blocks.rs` `has_embedded_pack`).
 distribution = "external-only"
 description = "Configurable streaming Speech-to-Text dictation for the Omnibox with non-clobbering live edits, stop-on-Send, and MediaRecorder server fallback."
 handshake = true

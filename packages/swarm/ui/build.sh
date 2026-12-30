@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deterministic ultra-strict TypeScript + paired CSS build for packages/swarm/ui/.
-# Matches ui/scripts/build_frontend.sh env overrides (TSC_BIN, NODE_BIN).
+# Matches clients/web/scripts/build_frontend.sh env overrides (TSC_BIN, NODE_BIN).
 set -euo pipefail
 
 UI_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

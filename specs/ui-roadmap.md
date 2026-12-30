@@ -7,17 +7,17 @@ updated: 2026-12-30
 
 # Impromptu UI — Execution Backlog (`M0-M9`)
 
--   **Canonical architecture & design-system specification:** `ui/SPEC.md` (v2.0
+-   **Canonical architecture & design-system specification:** `clients/web/SPEC.md` (v2.0
     — single source of truth; do not duplicate normative contracts here).
 -   **Companion product roadmaps:** [`workbench.md`](workbench.md) (Phase 3
     minimal 3-plugin MVP Workbench over `workbench` · `models` · `swarm`) and
     [`blocks.md`](blocks.md) (unified blocks, negotiated paradigms, and
     glanceable widget trust loop).
--   **Core invariant:** `ui/` ships strictly three domain-free production
+-   **Core invariant:** `clients/web/` ships strictly three domain-free production
     folders (`theme → core → components`, zero 3P dependencies, zero bundlers,
-    zero domain imports) plus dev-only `ui/gallery/`; all domain widgets and
+    zero domain imports) plus dev-only `clients/web/gallery/`; all domain widgets and
     domain API endpoints live in `packages/<name>/ui/` and
-    `~/.config/impromptu/ui/` (`ui/SPEC.md` §1, §8.1).
+    `~/.config/impromptu/ui/` (`clients/web/SPEC.md` §1, §8.1).
 
 ## Dependency DAG & 4-Lane Parallelism
 
@@ -41,23 +41,23 @@ Phase 4 (expansion):                                              ▼
 ```
 
 Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
-`ui/scripts/build_frontend.sh --check` and `./tools/verify/doctor.sh --strict`.
+`clients/web/scripts/build_frontend.sh --check` and `./tools/verify/doctor.sh --strict`.
 
 --------------------------------------------------------------------------------
 
-## Phase 1 — `ui/theme/` & Headless `ui/core/` (`M0-M2`, 0 Component Imports) — Complete
+## Phase 1 — `clients/web/theme/` & Headless `clients/web/core/` (`M0-M2`, 0 Component Imports) — Complete
 
 -   [x] **`M0` — 44-Token OKLCH Theme Engine, Build Pack & Static Gates (Lane A,
-    `ui/SPEC.md` §1–§2)**
+    `clients/web/SPEC.md` §1–§2)**
 
-    -   [x] Land `ui/theme/{layers,reset,scales,tokens,base}.css`,
-        `ui/theme/themes/{default,warm-paper,terminal}.css` (incl.
+    -   [x] Land `clients/web/theme/{layers,reset,scales,tokens,base}.css`,
+        `clients/web/theme/themes/{default,warm-paper,terminal}.css` (incl.
         `html[data-contrast="more"]` AAA overlay & `forced-colors`),
-        `ui/theme/{theme,index}.ts` (statically validated literal `theme.json`,
+        `clients/web/theme/{theme,index}.ts` (statically validated literal `theme.json`,
         user-owned `density`/`textScale`/`contrast`/`reducedMotion`, zero-reflow
         `ResolvedTheme`, zero-FOUC nonced boot snippet), and temporary
         `compat.css` bridge.
-    -   [x] Update `ui/scripts/build_frontend.sh` (3-project `tsc --build`,
+    -   [x] Update `clients/web/scripts/build_frontend.sh` (3-project `tsc --build`,
         deterministic `boot.js` pack, SHA-256 `asset_manifest.json`), immutable
         CORS `/assets/<sha16>/ui/*` + separate
         `/plugin-assets/<plugin>/<sha16>/`, and strict top-level CSP headers
@@ -66,17 +66,17 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         (folder/DAG/purity/token/layer/sRGB+WCAG+APCA+Machado-CVD/budget+keymap
         gates).
     -   **Gate (Verified):** `build_frontend.sh --check` & `doctor.sh --strict`
-        exit `0`; `ui/dist/theme.css = 3.79 KiB` gz (`3,878 B <= 4 KiB`),
-        `ui/dist/boot.css = 2.30 KiB` gz (`2,357 B <= 8 KiB`),
-        `ui/dist/boot.js = 20.78 KiB` gz (`21,283 B <= 22 KiB`); 100% of 12
+        exit `0`; `clients/web/dist/theme.css = 3.79 KiB` gz (`3,878 B <= 4 KiB`),
+        `clients/web/dist/boot.css = 2.30 KiB` gz (`2,357 B <= 8 KiB`),
+        `clients/web/dist/boot.js = 20.78 KiB` gz (`21,283 B <= 22 KiB`); 100% of 12
         theme palettes (`default` · `warm-paper` · `terminal` × `light`/`dark` ×
         `normal`/`more`) pass `#10f`; theme switch `<= 8 ms` (1 paint).
 
 -   [x] **`M1a` — Signals, Input, Motion/`presence()`, Floating & Virtualizer
-    (Lane B, `ui/SPEC.md` §3.1, §3.4, §4.2, §6.4)**
+    (Lane B, `clients/web/SPEC.md` §3.1, §3.4, §4.2, §6.4)**
 
     -   [x] Land
-        `ui/core/{reactive,press,gesture,motion,floating,virtual,format}.ts`
+        `clients/web/core/{reactive,press,gesture,motion,floating,virtual,format}.ts`
         (`CLEAN|CHECK|DIRTY` push-pull graph + `BoundaryOwner` error/cycle
         quarantine; click-commit `press.ts` w/ `'virtual'` AT modality;
         static-`touch-action` + boundary-armed `gesture.ts` + inertia tail
@@ -88,9 +88,9 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         passive-scroll violations; `100k`-row virtual scroll `<= 16.6 ms` p95.
 
 -   [x] **`M1b` — Chords, 7-Layer Focus, Headless `doors`, Dispatch & Drivable
-    (Lane C, `ui/SPEC.md` §3.2–§3.3, §3.5, §5.1)**
+    (Lane C, `clients/web/SPEC.md` §3.2–§3.3, §3.5, §5.1)**
 
-    -   [x] Land `ui/core/{key,focus,doors,dispatch,drivable}.ts` (domain-free
+    -   [x] Land `clients/web/core/{key,focus,doors,dispatch,drivable}.ts` (domain-free
         `minimal`/`standard`/`vim`/`emacs` presets, hydra modes,
         `attachContext`, `inspectKey`, IME/`229`/`AltGraph`/intl layouts,
         `Mod+Period` agent stop, native `Mod+z` passthrough; 7-layer
@@ -100,14 +100,14 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         agent-batch buckets; 5-trigger `dispatch.ts` + `E_HUMAN_ACTIVE`;
         monotonic `ref` + `key`/`itemKey` + `expectEpoch` `drivable.ts`).
     -   **Gate (Verified):** `0` prefix-shadow/sacred/bare-`one-way` conflicts
-        across all 4 presets (`#10g`); `0` IME misfires; `0` `ui/components/`
-        imports in `ui/core/` (`#10b`).
+        across all 4 presets (`#10g`); `0` IME misfires; `0` `clients/web/components/`
+        imports in `clients/web/core/` (`#10b`).
 
 -   [x] **`M2` — Local-First Sync, Store `op_dedupe`, WebMCP, Mount, Layout &
-    Widgets (Lane D, `ui/SPEC.md` §4–§6, §8.1)**
+    Widgets (Lane D, `clients/web/SPEC.md` §4–§6, §8.1)**
 
     -   [x] Land
-        `ui/core/{queue,state,idb,transports/{store,sse_worker,frame,memory},webmcp/{registry,browser,server},mount,layout,widgets}.ts`
+        `clients/web/core/{queue,state,idb,transports/{store,sse_worker,frame,memory},webmcp/{registry,browser,server},mount,layout,widgets}.ts`
         (eager contiguous `seq` ingestion vs `P0/P1/P2` rAF flush; Store-aligned
         `NodeRecord`/`EdgeRecord`/`TableRowRecord`/`QueryCompleteness`;
         `'acked'`-to-`ackSeq` hold, causal `dependsOn`, field-disjoint
@@ -122,7 +122,7 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         `events_floor_seq` + `resync`
         (`store_changed | schema_changed | cursor_ahead | gap_exceeded`) in
         `/api/events` `hello`/`resync` and `POST /api/read`,
-        `ui/src/{api_ui_drive,surface_verify}.rs` (`IMP_TURN_TOKEN`,
+        `clients/web/src/{api_ui_drive,surface_verify}.rs` (`IMP_TURN_TOKEN`,
         constant-time `reply_nonce`, `tab_id` + `409 E_AMBIGUOUS_CLIENT`,
         unified `surfaceTainted`), and
         `imp ui {state,tools,call,schema,check,init-widget}`.
@@ -133,13 +133,13 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
 
 --------------------------------------------------------------------------------
 
-## Phase 2 — `ui/components/`, Flagship Exemplar Gate & Craft Harness (`M3-M4`) — Complete
+## Phase 2 — `clients/web/components/`, Flagship Exemplar Gate & Craft Harness (`M3-M4`) — Complete
 
--   [x] **`M3` — 12 Flagship Exemplars, Dev-Only `ui/gallery/` & Tier-A/B Craft
-    Gate (`ui/SPEC.md` §2.5, §7.1–§7.3)**
+-   [x] **`M3` — 12 Flagship Exemplars, Dev-Only `clients/web/gallery/` & Tier-A/B Craft
+    Gate (`clients/web/SPEC.md` §2.5, §7.1–§7.3)**
 
-    -   [x] **Lane A:** `ui/components/element.ts` (Light DOM, 0-reparent
-        `data-slot`, `moveBefore`), `ui/gallery/` (Lookbook + 9-axis live
+    -   [x] **Lane A:** `clients/web/components/element.ts` (Light DOM, 0-reparent
+        `data-slot`, `moveBefore`), `clients/web/gallery/` (Lookbook + 9-axis live
         environment bar + `0.25×` Slow-Mo/Interrupt Motion Lab, excluded from
         prod; Machado CVD enforced by `doctor.sh #10f` and `<imp-plot>`
         redundant encodings, interactive gallery CVD filter deferred), Tier-A
@@ -150,7 +150,7 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
     -   [x] **Lane C:** `tabs` (`glide()`), `table` (CSS-Grid `role="grid"`,
         50k–100k virtualized rows, pinned cols/edit row, 3-state multi-sort, TSV
         copy, `QueryCompleteness`, `itemKey` WebMCP) + fixtures.
-    -   [x] **Lane D:** `ui/core/plot_math.ts` + `plot` (8 marks, M4 line + 2D
+    -   [x] **Lane D:** `clients/web/core/plot_math.ts` + `plot` (8 marks, M4 line + 2D
         dot-bin + rect-agg decimation, locked streaming Canvas ring buffer,
         `log`/`symlog`/diverging stack, `syncKey`, brush, CVD encodings) +
         `sparkline, meter, progress, spinner, skeleton` + fixtures.
@@ -160,11 +160,11 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         AAA + APCA across all 12 theme/scheme/contrast cells, unclipped
         `:focus-visible`, `>= 44px` coarse-pointer targets, `<= 2px` reversal,
         `<= 4 ms` 100k-pt plot, 60fps 50k-row table) + dev-only unified
-        `ui/gallery/index.{ts,html}` explorer (`0` entries in prod
-        `ui/dist/asset_manifest.json`).
+        `clients/web/gallery/index.{ts,html}` explorer (`0` entries in prod
+        `clients/web/dist/asset_manifest.json`).
 
 -   [x] **`M4` — Remaining V0 Core Components, `<imp-frame>` Sandbox & CEM
-    (`ui/SPEC.md` §6.2–§6.4, §7.2–§7.3)**
+    (`clients/web/SPEC.md` §6.2–§6.4, §7.2–§7.3)**
 
     -   [x] **Lane A:**
         `shell, split, pane, stack, grid, scroll, toolbar, statusbar, section`
@@ -180,14 +180,14 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
     -   [x] **Lane D:** `frame` (`blob:`-free CORS `/assets/<sha16>/ui/*`,
         private `MessageChannel`, `'imp'` + `'mcp-apps'` SEP-1865 CSP profiles,
         rate/size clamp, focus escape) + `canvas-annotator` + deterministic
-        auto-generated `ui/dist/custom-elements.json` (CEM `2.1.0`) &
-        `ui/dist/llms.txt` (`ui/scripts/gen_cem.ts`, served at
+        auto-generated `clients/web/dist/custom-elements.json` (CEM `2.1.0`) &
+        `clients/web/dist/llms.txt` (`clients/web/scripts/gen_cem.ts`, served at
         `GET /custom-elements.json` & `GET /llms.txt`, enforced by
         `tools/verify/doctor.sh #10h`).
     -   [x] **Lane S (Workbench Cohort-S leaves):**
         `textarea, kpi, list, row, nav-stack` + paired `@layer components`
         `@scope` stylesheets & dev-only fixtures (auto-discovered by
-        `ui/scripts/gen_cem.ts` and `ui/gallery/index.ts`, bringing total
+        `clients/web/scripts/gen_cem.ts` and `clients/web/gallery/index.ts`, bringing total
         shipped v2 Light-DOM components to **53/53** = `48` V0 + `5` Cohort-S).
     -   [x] **Lane F (Transitive `<imp-shell>` static boot-closure slimming to
         `<= 30 KiB` / `30,720 B` stripped-gz):** Decoupled `<imp-shell>`'s
@@ -200,12 +200,12 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         `./dispatch.js` on demand only on `act()`), tightened
         `tools/verify/doctor.sh
 
-        # 10h`and`ui/tests/m4e_cem_and_gate.test.ts`from`<= 62,464 B` to hard
+        # 10h`and`clients/web/tests/m4e_cem_and_gate.test.ts`from`<= 62,464 B` to hard
 
         **`<= 30,720 B`** (rejecting fake-lazy eager/top-level dynamic imports),
         and verified 0 deferred fetches on first paint + interactive
         focus/reflow via live Chrome CDP `Network` interception
-        (`ui/tests/m4e_phase2_gate_cdp.test.ts`):
+        (`clients/web/tests/m4e_phase2_gate_cdp.test.ts`):
 
         | Closure / Asset   | Before    | After     | Delta        | Budget /  |
         : (`_js_minify.py`, : (`M4-E`)  : (`M4-F`)  :              : Headroom  :
@@ -262,13 +262,13 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         :                   :           :           :              : 12,288 B` :
 
     -   **Gate (Verified —
-        `ui/tests/{m4e_cem_and_gate,m4e_phase2_gate_cdp}.test.ts`, per-cohort
-        `ui/tests/{m3*,m4*}_cdp.test.ts`, `ui/tests/health_probes_test.rs` &
+        `clients/web/tests/{m4e_cem_and_gate,m4e_phase2_gate_cdp}.test.ts`, per-cohort
+        `clients/web/tests/{m3*,m4*}_cdp.test.ts`, `clients/web/tests/health_probes_test.rs` &
         `tools/verify/doctor.sh --strict`):** All **53/53** shipped v2
         components
         (`48/48` MVP V0 [`12 E + 36 V0`] plus `5` Cohort-S), **53/53** paired
         `@layer components` `@scope` stylesheets, and **53/53**
-        `ui/gallery/fixtures/*.fixture.ts` mount in live headless Chromium with
+        `clients/web/gallery/fixtures/*.fixture.ts` mount in live headless Chromium with
         `0` console/page/log/CSP errors, `0` custom-element collisions, `0`
         Shadow DOM roots, 100% runtime `observedAttributes` parity with CEM
         `2.1.0`, and pass `#10h` (`0`-byte CEM/`llms.txt` drift incl. symlinked
@@ -294,7 +294,7 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
 ## Phase 3 — Minimal 3-Plugin MVP Workbench & Legacy Deletion (`M5-M6`, [`workbench.md`](workbench.md)) — Complete
 
 -   [x] **`M5` — 3-Plugin MVP Workbench Build (`workbench` · `models` · `swarm`,
-    `ui/SPEC.md` §6.2, §8.1–§8.2, [`workbench.md`](workbench.md))**
+    `clients/web/SPEC.md` §6.2, §8.1–§8.2, [`workbench.md`](workbench.md))**
     -   [x] **Lane A:** `packages/workbench/ui/` — icon-only eyes-top /
         hands-bottom shell, rolled-up sparse `settings`, `default.layout.json`,
         and `minimal` 2-shortcut default (`Mod+Shift+P`, `Mod+Shift+F`).
@@ -308,15 +308,15 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
     -   [x] **Lane D:** `packages/swarm/ui/` — single chronological Omni-Chat
         `swarm.feed`, collapsible `swarm.thread`, animated cat pet
         `swarm.agents_pet`, and `swarm.agents`.
--   [x] **`M6` — Default Route Cutover & Legacy Subtraction (`ui/SPEC.md`
+-   [x] **`M6` — Default Route Cutover & Legacy Subtraction (`clients/web/SPEC.md`
     §8.3)**
     -   [x] Cut over `/` to `workbench.default` (`W5a`), deleted legacy
-        `ui/sdk/`, `ui/tmux/`, `ui/src/tmux_ui/`, `ui/layouts/*.tmux`,
-        `ui/presets/`, `ui/assets/`, `ui/widgets/`, `ui/components/legacy_*.ts`,
-        `ui/components/feedback_{fab,modal}.ts`,
-        `ui/core/{workspace,view_spec,store_client,sse_mux,selection_bus}*`,
+        `ui/sdk/`, `ui/tmux/`, `clients/web/src/tmux_ui/`, `ui/layouts/*.tmux`,
+        `ui/presets/`, `ui/assets/`, `ui/widgets/`, `clients/web/components/legacy_*.ts`,
+        `clients/web/components/feedback_{fab,modal}.ts`,
+        `clients/web/core/{workspace,view_spec,store_client,sse_mux,selection_bus}*`,
         `compat.css`, dead `packages/*/assets/`, dead
-        `ui/src/{api_windows,command_palette_widget,models_widget}.rs`, and dead
+        `clients/web/src/{api_windows,command_palette_widget,models_widget}.rs`, and dead
         legacy tests (`W5b`), and enforced retired-path assertions in
         `tools/verify/doctor.sh --strict`.
     -   **Gate:** Warm `F5 <= 50 ms` (`CLS = 0.00`), cold `<= 150 ms`; full
@@ -327,26 +327,26 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
 
 ## Phase 4 — Remaining 1P Plugins, Specialist Components, Offline SW & Soak (`M7-M9`)
 
--   [ ] **`M7` — Complete 1P Plugin Migration & Pure `ui/` Zero-Exception Gate
-    (`ui/SPEC.md` §8.1, §8.3)**
+-   [ ] **`M7` — Complete 1P Plugin Migration & Pure `clients/web/` Zero-Exception Gate
+    (`clients/web/SPEC.md` §8.1, §8.3)**
     -   [ ] Migrate `packages/{store,knowledge,agent,skills,tape,feedback}/ui/`
         plus `swarm.{board,inbox}` and `workbench.inspector` (4 parallel lanes);
-        extract all remaining domain `ui/src/api_*.rs` files; remove all
+        extract all remaining domain `clients/web/src/api_*.rs` files; remove all
         transitional exceptions in `doctor.sh #10a-#10h`.
 -   [ ] **`M8` — 52 Lazy Specialist Components (`S` Cohort) & Atomic
-    `ui_version` SW (`ui/SPEC.md` §4.4, §7.3)**
+    `ui_version` SW (`clients/web/SPEC.md` §4.4, §7.3)**
     -   [ ] Land `S`-cohort components on demand across disjoint lanes
         (`combobox, textarea, segmented, editor, diff-view, stream, filter-bar,
         date-picker, calendar, color-picker, dropzone, graph, treemap, sankey,
         funnel, gauge, tree, board, timeline, nav-bar, nav-stack, command-deck`,
         remaining controls/display/AI leaves — each with fixture + Tier A/B
-        gate) and opt-in atomic `ui_version` `ui/core/sw.ts` (`0`-RTT offline
+        gate) and opt-in atomic `ui_version` `clients/web/core/sw.ts` (`0`-RTT offline
         navigation, `<= 100 ms` logout/`401` wipe).
 -   [ ] **`M9` — Soak, Accessibility, Security & Docs Certification
-    (`ui/SPEC.md` §8.4)**
-    -   [ ] Pass 100% of `ui/SPEC.md` §8.4 gates: multi-tab soak/chaos
+    (`clients/web/SPEC.md` §8.4)**
+    -   [ ] Pass 100% of `clients/web/SPEC.md` §8.4 gates: multi-tab soak/chaos
         (`<= 5 MiB` post-GC growth across `1,000` view switches + `100k`
         events + `500` frames), full WCAG 2.2 AA + `data-contrast="more"` AAA +
         `forced-colors` + `dir="rtl"` + `200%` zoom + mobile/VK matrix, security
-        penetration suite, and sync `ui/README.md`, `specs/visual-style.md`, and
+        penetration suite, and sync `clients/web/README.md`, `specs/visual-style.md`, and
         `packages/flywheel/skills/flywheel/`.

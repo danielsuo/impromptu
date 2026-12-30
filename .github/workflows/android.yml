@@ -7,8 +7,8 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'mobile/**'
-      - 'ui/**'
+      - 'clients/mobile/**'
+      - 'clients/web/**'
       - 'packages/*/ui/**'
       - '.github/workflows/android.yml'
   workflow_dispatch:
@@ -61,9 +61,9 @@ jobs:
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
-          VERSION="$(python3 ./mobile/scripts/release_meta.py check-sync --root .)"
+          VERSION="$(python3 ./clients/mobile/scripts/release_meta.py check-sync --root .)"
           if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
-            RESULT="$(python3 ./mobile/scripts/release_meta.py detect-changes \
+            RESULT="$(python3 ./clients/mobile/scripts/release_meta.py detect-changes \
               --root . \
               --before "${BEFORE_SHA}" \
               --after "${AFTER_SHA}" \
@@ -81,7 +81,7 @@ jobs:
           PY
           else
             HAS_GRADLEW="false"
-            if [[ -f mobile/android/gradlew ]]; then
+            if [[ -f clients/mobile/android/gradlew ]]; then
               HAS_GRADLEW="true"
             fi
             {
@@ -131,14 +131,14 @@ jobs:
         run: |
           set -euo pipefail
           export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          ./mobile/scripts/build_android.sh --sync-only --force-build
+          ./clients/mobile/scripts/build_android.sh --sync-only --force-build
 
       - name: Validate mobile release scripts & version sync
         run: |
           set -euo pipefail
-          bash -n mobile/scripts/build_android.sh
-          bash -n mobile/tests/mobile_release_test.sh
-          ./mobile/tests/mobile_release_test.sh
+          bash -n clients/mobile/scripts/build_android.sh
+          bash -n clients/mobile/tests/mobile_release_test.sh
+          ./clients/mobile/tests/mobile_release_test.sh
 
       - name: Setup JDK 21
         if: needs.changes.outputs.has_gradlew == 'true'
@@ -168,10 +168,10 @@ jobs:
             VERSION="${TAG_VER%%-*}"
           fi
           if [[ -z "${VERSION}" ]]; then
-            VERSION="$(PYTHONDONTWRITEBYTECODE=1 python3 ./mobile/scripts/release_meta.py read-version --root . --source android)"
+            VERSION="$(PYTHONDONTWRITEBYTECODE=1 python3 ./clients/mobile/scripts/release_meta.py read-version --root . --source android)"
           fi
           export VERSION_NAME="${VERSION}"
-          ./mobile/scripts/build_android.sh \
+          ./clients/mobile/scripts/build_android.sh \
             --skip-web-sync \
             --output-dir "${RUNNER_TEMP}/android-build" \
             --github-output "${GITHUB_OUTPUT}"
@@ -240,7 +240,7 @@ jobs:
         run: |
           set -euo pipefail
           export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          ./mobile/scripts/build_android.sh --sync-only --force-build
+          ./clients/mobile/scripts/build_android.sh --sync-only --force-build
 
       - name: Setup JDK 21
         if: steps.secrets_check.outputs.configured == 'true'
@@ -269,7 +269,7 @@ jobs:
         run: |
           set -euo pipefail
           set +x
-          ./mobile/scripts/build_android.sh \
+          ./clients/mobile/scripts/build_android.sh \
             --skip-web-sync \
             --skip-tests \
             --require-signing \

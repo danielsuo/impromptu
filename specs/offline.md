@@ -12,14 +12,14 @@ queue user writes with zero network connectivity across desktop browsers,
 installed mobile PWAs, and native mobile Zone B WebViews. Model execution
 remains server-side; queued writes commit and wake agents normally on reconnect.
 
-Pair with `ui/SPEC.md`, [`mobile-native.md`](mobile-native.md), and
+Pair with `clients/web/SPEC.md`, [`mobile-native.md`](mobile-native.md), and
 [`tasks.md`](tasks.md).
 
 ## 1. Goals, Architecture & Non-Goals
 
 The server `store.db` stays the single source of truth. Rather than adding a
 parallel cache or sync engine, this spec wires and minimally extends the
-primitives already in `ui/core/`, `ui/src/`, and `packages/store/`, and removes
+primitives already in `clients/web/core/`, `clients/web/src/`, and `packages/store/`, and removes
 duplicate Workbench-only persistence:
 
 1.  **Three-layer read-through cache:** (a) atomic `ui_version`-pinned app-shell
@@ -46,7 +46,7 @@ duplicate Workbench-only persistence:
 
 -   No CRDTs, peer-to-peer sync, client-side SQLite, or on-device model runs.
 -   No edits to protected `core/` or `imp/` roots, and no domain types inside
-    `ui/core/`.
+    `clients/web/core/`.
 -   No offline queueing of irreversible, admin, server-config, or live
     agent-lifecycle actions (§6.1).
 -   No duplicate Service Worker cache for `/api/*` or `/api/blobs/*`; IndexedDB
@@ -54,17 +54,17 @@ duplicate Workbench-only persistence:
 
 **Bundle-budget constraint:** `tools/verify/doctor.sh` enforces
 `CORE_MODULE_BUDGET_GZ = 12 KiB` per `@imp/core` module (including
-`ui/core/dist/state.js`), `CORE_MAIN_THREAD_BUDGET_GZ = 116 KiB` for the
+`clients/web/core/dist/state.js`), `CORE_MAIN_THREAD_BUDGET_GZ = 116 KiB` for the
 main-thread `@imp/core` bundle (excluding `host/sse_worker.js`, `sw.js`,
 `plot_math.js`, and `transports/memory.js`), `CORE_TOTAL_BUDGET_GZ = 124 KiB`
 total across all 29 modules (raised from `108 KiB` to `114 KiB` in M2.1
-alongside the `ui/core/state_ops.ts` helper split, to `118 KiB` for the
+alongside the `clients/web/core/state_ops.ts` helper split, to `118 KiB` for the
 dedicated `SharedWorker` read-fetch coalescer, SSE `chrome_summary` delta
 channel, and redacted plugin `sync`, and to `122 KiB` for shared
 `@imp/core/commands`), and `30 KiB` for `PACKED_BOOT_MAX_GZ` and
 `SHELL_BOOT_MAX_GZ`. `tools/verify/perf_ratchet.sh` adds zero-tolerance static
 guards on lazy `settings`/`feedback` splitting and zero full-store `Edges`
-dumps, while `ui/tests/s2a_state_perf.test.ts` and
+dumps, while `clients/web/tests/s2a_state_perf.test.ts` and
 `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts` enforce
 10k-node hydration (`<= 15 ms`), single-delta (`<= 3 ms`), and
 `encodeBootSnapshot` (`<= 10 ms`) budgets, viewer-scoped private `ETag`/`304` +
@@ -74,11 +74,11 @@ entries and per-client `ui_version` pinning, `<= 100 ms` sign-out/`401`/
 `BroadcastChannel` wipes, `outbox`/`drafts`/`staged`-blob preservation across
 `schemaVersion` bumps and `QuotaExceededError`, 4-way cold/empty/filtered-empty/
 cached UI states, and Ring 2/3 `<imp-frame>` isolation. Both
-`ui/core/dist/state.js` (`12,095 B` of `12,288 B` at audit; `idb.js` is
+`clients/web/core/dist/state.js` (`12,095 B` of `12,288 B` at audit; `idb.js` is
 `6,086 B`) and cumulative `@imp/core` (`110,467 B` of `110,592 B` at audit) sit
-right at their ceilings with near-zero headroom. Keep new `ui/core/` code
+right at their ceilings with near-zero headroom. Keep new `clients/web/core/` code
 minimal, place non-core page/blob orchestration in plugin helpers, and trim or
-explicitly re-budget `ui/SPEC.md` and `tools/verify/doctor.sh` (e.g., splitting
+explicitly re-budget `clients/web/SPEC.md` and `tools/verify/doctor.sh` (e.g., splitting
 outbox/cache helpers into a sibling module) before growing `state.ts` or
 `@imp/core`.
 
@@ -87,9 +87,9 @@ outbox/cache helpers into a sibling module) before growing `state.ts` or
 Every item below reflects the current repository and lists the exact gap closed
 by M1–M3.
 
-### 2.1 `ui/core/`
+### 2.1 `clients/web/core/`
 
--   **`ui/core/idb.ts`:** Implements `createIdbStorage`
+-   **`clients/web/core/idb.ts`:** Implements `createIdbStorage`
     (`IDB_PREFIX = 'imp-ui-v1'`, DB v1 with `meta`, `local`, `boot_snapshot`,
     `outbox`, and `records` indexed by `'c'` on `collection`; defaults
     `maxRecords = 10_000`, `maxBytes = 26_214_400` / 25 MiB,
@@ -106,7 +106,7 @@ by M1–M3.
     then `edges` without recency or active-view priority; the internal `write`
     helper awaits `conn()` even when `db` is already open; `createLeaderLock`
     uses the unscoped `imp-ui-v1:lock:` prefix.
--   **`ui/core/state.ts`:** Implements `createState` over
+-   **`clients/web/core/state.ts`:** Implements `createState` over
     `remote | pending | local` strata, `QueryCompleteness`
     (`loading | partial-cache | stale-offline | complete`), `OutboxEntry`
     (`queued | inflight | acked | conflict | failed | unknown`), UUIDv7 minting,
@@ -132,7 +132,7 @@ by M1–M3.
     lacks `lastSyncedAt`, `failedCount`, and `storageDegraded`; (9) `lQ` checks
     global `en.size` for `has` and returns `partial-cache` when `!has` and
     `offline`.
--   **`ui/core/sw.ts`:** Implements `createSwController`,
+-   **`clients/web/core/sw.ts`:** Implements `createSwController`,
     `registerServiceWorker`, and `purgeServiceWorkerCaches`
     (`SW_CACHE_PREFIX = 'imp-sw-v1:'`, `ver:<uiVersion>`, `imm`,
     `/__imp_sw_meta__`, atomic `PRECACHE_VERSION`, `ACTIVATE_VERSION`,
@@ -145,22 +145,22 @@ by M1–M3.
     concurrently with `cache: 'reload'` without reusing unchanged hashed assets;
     `init()` picks `active` solely by max timestamp `t` (no explicit
     `active | staged` flag); `imm` is never pruned by `sweep()`.
--   **`ui/core/transports/{store,sse_worker}.ts` & `ImpClient`:**
+-   **`clients/web/core/transports/{store,sse_worker}.ts` & `ImpClient`:**
     `createStoreTransport` multiplexes `GET /api/events` via `SharedWorker`
     (`name: 'imp-sse-v2'`, `createSseMuxHub`, `formatCursorVector`,
     `buildEventsUrl`, `probeAuthStatus`) or `direct` `EventSource`, calls
     `POST /api/read`, `POST /api/commit`, and `GET /api/ops/{client_op_id}`
     (`probeOp`), and validates IDs with `isValidClientOpId`
-    (`/^(?!\.\.?$)[\w.:-]{1,128}$/`). `ui/core/host/client.ts` (`ImpClient`,
+    (`/^(?!\.\.?$)[\w.:-]{1,128}$/`). `clients/web/core/host/client.ts` (`ImpClient`,
     [`mobile-native.md`](mobile-native.md) §3.2) has **not** landed yet; M1–M3
     accept an optional `ImpClient` (using `resolveUrl`, `fetch`, `openSse`, and
     `fetchBlobObjectUrl`) and default to injected `fetch` + `baseUrl` until it
     lands, with `SharedWorker` named `imp-sse-v2:${instanceId}` and
     `useSharedWorker: false` inside mobile WebViews.
--   **`ui/core/dispatch.ts` & `format.ts`:** `mintClientOpId` and
+-   **`clients/web/core/dispatch.ts` & `format.ts`:** `mintClientOpId` and
     `formatRelativeTime` / `formatBytes` already exist and are reused directly.
 
-### 2.2 `ui/src/` & `packages/store/`
+### 2.2 `clients/web/src/` & `packages/store/`
 
 -   **Shell, assets & `/sw.js` (`asset_pack.rs`, `server.rs`):** `handle_hello`
     (`GET /.well-known/impromptu`, `GET /api/hello`, auth-exempt) exposes
@@ -267,7 +267,7 @@ by M1–M3.
     capture is capped at `MAX_CAPTURE_PNG_BYTES = 4 MiB`;
     `FeedbackTransientDraft` has `FEEDBACK_DRAFT_TTL_MS = 10 min`. Lazy
     `<imp-canvas-annotator>` (`LAZY_ANNOTATOR_{JS,CSS}` in
-    `ui/src/asset_pack.rs`) is not precached for offline use.
+    `clients/web/src/asset_pack.rs`) is not precached for offline use.
 -   **`packages/workbench/ui/{topbar,settings}.ts`:** `topbar.ts` caps plugin
     status slots at `MAX_TOP_STATUS_SLOTS = 2` and has no offline/sync pill.
     `settings.ts` has no cached snapshot (renders an error card when `snap` is
@@ -373,7 +373,7 @@ and delete legacy `imp-ui-v1:*` and `imp-sw-v1:*` caches.
     adds `<meta>` tags `imp-instance-id`, `imp-base-path`, `imp-schema-version`,
     and `imp-hot-reload` (`"1"` when `cfg.hot_reload`).
 -   **Cacheable shell (`GET <base_path>/shell.html`):** Built as
-    `ui/dist/shell.html` by `ui/scripts/build_frontend.sh` (shared with
+    `clients/web/dist/shell.html` by `clients/web/scripts/build_frontend.sh` (shared with
     [`mobile-native.md`](mobile-native.md) §3.3) with zero user data, zero
     plugin inventory, zero `Set-Cookie`, zero `Pragma: no-cache`,
     `Cache-Control: public, max-age=0, must-revalidate` (**never** `no-store`),
@@ -393,7 +393,7 @@ and delete legacy `imp-ui-v1:*` and `imp-sw-v1:*` caches.
     `asset_manifest_hash`, and `ui_build_id` into `<meta>` tags, computes the
     `script-src` SHA-256 hash over the exact emitted importmap when `base_path`
     is rewritten, and loads `<base_path>/assets/<sha16>/ui/boot.js` (packed by
-    `ui/scripts/build_frontend.sh`).
+    `clients/web/scripts/build_frontend.sh`).
 -   **Version-coherent shell loader (`boot.js`):** Reads `shellUiVersion`
     (`imp-ui-build-id`) and `shellManifestHash` (`imp-asset-manifest`) from
     `<meta>`, opens the IndexedDB partition named by
@@ -409,7 +409,7 @@ and delete legacy `imp-ui-v1:*` and `imp-sw-v1:*` caches.
 -   **Single shared precache manifest (no new endpoint):** Extend authenticated
     `GET /api/mvp/plugins` (`Cache-Control: no-store`) as the sole
     machine-readable `ui_version` asset manifest shared by `/sw.js` and native
-    iOS `WKWebView`: `ui_version` (16-hex `fp.ui_build_id`, covering `ui/`,
+    iOS `WKWebView`: `ui_version` (16-hex `fp.ui_build_id`, covering `clients/web/`,
     plugins, and both JS and `css_only` `[[stack]]` overlay edits),
     `asset_manifest_hash`, `shell_url` (`<base_path>/shell.html`), `ui_assets`
     (all non-gallery `<base_path>/assets/<sha16>/ui/*` core/theme/component JS
@@ -559,7 +559,7 @@ Icons (bare / stale `?v=`)     | `no-cache`                             | No
 
 #### Native-Shell Coexistence & iOS `WKWebView` Cold Offline Boot
 
-Zone A serves its bundled `mobile/www/` shell with no SW. Zone B Android
+Zone A serves its bundled `clients/mobile/www/` shell with no SW. Zone B Android
 `WebView` registers `/sw.js` normally inside its `pairing_id` `Profile`. On
 native iOS, WebKit disables `navigator.serviceWorker` in `WKWebView` for
 arbitrary self-hosted origins (outside static `WKAppBoundDomains`), so
@@ -708,7 +708,7 @@ lifecycle, Tier 2 schema, and `ImpHost` bridge in
 
 #### Schema (`imp-ui-v2:<instanceId>:<principalHash>:<storeId>`, DB v1)
 
-Extend `ui/core/idb.ts` from 5 to 8 object stores:
+Extend `clients/web/core/idb.ts` from 5 to 8 object stores:
 
 Store           | KeyPath  | Indexes  | Evictable? | Budget (per partition)
 --------------- | -------- | -------- | ---------- | -------------------------
@@ -867,7 +867,7 @@ export interface CachedBlobRecord {
     Service Worker (on Web Push wake or periodic sync) and native background
     refresh/NSE share `GET /api/push/delta?since=<seq>&limit=<n>` (optional
     `store_id`, `subscription_id`, and `muted`; implemented in
-    `ui/src/push/delta.rs`, accepting cookie and `Bearer` including `read_only`
+    `clients/web/src/push/delta.rs`, accepting cookie and `Bearer` including `read_only`
     auth). Responses carry `Cache-Control: private, no-cache` and a
     viewer-scoped weak `ETag`/`304`, stay `<= 64 KiB` (setting `has_more` and
     `truncated` with a monotonic `next_since` cursor when capped), return
@@ -876,7 +876,7 @@ export interface CachedBlobRecord {
     `inbox`, and `brief` deltas, and set `resync_required: true` with empty
     delta arrays on `compacted` (`since < events_floor_seq`), `cursor_ahead`
     (`since > head_seq`), or `gap_exceeded`
-    (`head_seq - since > DEFAULT_SSE_RESYNC_MAX_GAP`). `ui/core/sw.ts` handles
+    (`head_seq - since > DEFAULT_SSE_RESYNC_MAX_GAP`). `clients/web/core/sw.ts` handles
     `push`, `notificationclick` (same-origin + `basePath` fail-closed deep-link
     validation, focusing an existing same-instance tab or opening a window),
     `pushsubscriptionchange`, `sync` (`imp-outbox-flush`, flushing eligible
@@ -897,7 +897,7 @@ export interface CachedBlobRecord {
 -   **Closed-app Option B SW wake staging & `ReadCache` ingestion:** When a
     same-origin direct-store `storeApiBase` is configured via `SET_PUSH_CONTEXT`
     (omitted in monolith mode; cross-origin values rejected fail-closed so
-    `credentials: 'same-origin'` is never sent off-origin), `ui/core/sw.ts`
+    `credentials: 'same-origin'` is never sent off-origin), `clients/web/core/sw.ts`
     still dispatches `showNotification`, app badge updates, and
     `GET /api/push/delta` immediately on Web Push or Chromium `periodicsync`
     (`imp-delta-refresh`), then performs a bounded (`<= 256 KiB` serialized
@@ -1041,7 +1041,7 @@ session).
 -   Memory warnings: on native iOS
     `UIApplication.didReceiveMemoryWarningNotification` ->
     `window.ImpHost.lifecycle.onMemoryWarning` ->
-    `PlatformAdapter.lifecycle.onMemoryWarning` (`ui/core/host/platform.ts`) ->
+    `PlatformAdapter.lifecycle.onMemoryWarning` (`clients/web/core/host/platform.ts`) ->
     `attachNativePlatformBridge` -> `OfflineCache.handleMemoryWarning()`
     (`revokeOffscreenBlobUrls()`), revoke active off-screen/unreferenced and
     unpinned `blob:` object URLs without deleting cached IDB records, preserving
@@ -1079,7 +1079,7 @@ order:
 
 ### 4.3 Layer 3 — Offline View Behavior & Status Indicator
 
-**Completeness fix:** In `ui/core/state.ts`, track `hasScopeData` per query
+**Completeness fix:** In `clients/web/core/state.ts`, track `hasScopeData` per query
 (whether `q.ld`, a matching cached record, or a persisted `pages`/scope marker
 exists) rather than global `en.size`, and return `'stale-offline'` whenever
 `raw === 'offline'` and `!done`. Views **never** clear already-rendered rows on
@@ -1165,7 +1165,7 @@ suppressed during the `2_000 ms` `reconnectMaskMs` window:
 
 Retire `createMessageOutbox` (`omnibox.ts`), `impromptu-workbench-v1`, and
 `feedback.ts`'s in-memory `QueuedFeedbackEntry[]`. Extend `OutboxEntry` in
-`ui/core/{idb,state}.ts` with optional, domain-free fields:
+`clients/web/core/{idb,state}.ts` with optional, domain-free fields:
 
 ```ts
 export interface OutboxAction {
@@ -1303,7 +1303,7 @@ so `GET /api/ops/{client_op_id}` resolves **all** of them.
     selection, nav-pin sync, soft-close/restore, plus `view_annotation`,
     `view_saved_filter`, and `view_record` save/delete — through the
     partitioned outbox against `/api/views/*` 2-phase `client_op_id`
-    idempotency (`ui/src/views_rpc.rs`) and `GET /api/ops/{client_op_id}` probe
+    idempotency (`clients/web/src/views_rpc.rs`) and `GET /api/ops/{client_op_id}` probe
     dedupe. Pending `vi_pending_<op>` creates chain post-create moves, updates,
     pins, and overlays via `dependsOn` with deterministic server-ID
     substitution (backed by `/api/ops/{chainOp}` after reload). `one-way` class
@@ -1426,7 +1426,7 @@ so `GET /api/ops/{client_op_id}` resolves **all** of them.
 
 -   **Shared `0 ms` commit badge (`resolveCommitBadge`):** Exported from
     `@imp/core/state` and styled via `<imp-badge data-commit-state>`
-    (`pending | queued | review`) in `ui/components/badge.css` with zero grace
+    (`pending | queued | review`) in `clients/web/components/badge.css` with zero grace
     delay and stable width/line-height (`0` layout shift, preserving
     (`<= 40 px` desktop / `<= 56 px` mobile row density). Non-quiet uncommitted
     messages, replies, channels, task rows/details/proposals, Flywheel triage
@@ -1608,49 +1608,49 @@ Offline and worker isolation is encoded directly in file paths and enforced at
 compile time and in `tools/verify/doctor.sh` (`tools/verify/_path_guards.py`,
 `[execution-zone]`, shared with downstream stack verifiers):
 
--   **DOM-free worker zone (`ui/core/tsconfig.sw.json`):** `ui/core/sw.ts`,
-    `ui/core/**/*.sw.ts`, `ui/core/**/*.worker.ts`, and
-    `ui/core/host/sse_worker.ts` compile under `lib: ["ES2022", "WebWorker"]`
-    and `types: []` (zero `DOM` lib) via `ui/scripts/build_frontend.sh`, which
+-   **DOM-free worker zone (`clients/web/core/tsconfig.sw.json`):** `clients/web/core/sw.ts`,
+    `clients/web/core/**/*.sw.ts`, `clients/web/core/**/*.worker.ts`, and
+    `clients/web/core/host/sse_worker.ts` compile under `lib: ["ES2022", "WebWorker"]`
+    and `types: []` (zero `DOM` lib) via `clients/web/scripts/build_frontend.sh`, which
     fails closed if `tsconfig.sw.json` is missing or any `DOM`/`window` API
-    leaks in. `*.sw.ts` / `*.worker.ts` files are forbidden outside `ui/core/`,
-    may import only worker or `*.pure` modules inside `ui/core/`, and may not be
+    leaks in. `*.sw.ts` / `*.worker.ts` files are forbidden outside `clients/web/core/`,
+    may import only worker or `*.pure` modules inside `clients/web/core/`, and may not be
     imported directly by main-thread UI (first-party host callers use the
-    `@imp/core/host/sw` facade; only `ui/core/host/` imports
-    `ui/core/host/sse_worker.ts`).
--   **Host-only core zone (`ui/core/host/`):** `client.ts`, `platform.ts`,
-    `store.ts`, `sse_worker.ts`, and `sw.ts` live under flat `ui/core/host/`
-    (`<= 1` subdirectory under `ui/core/`); the lazy server-drive relay lives
-    in host-only `ui/shell/webmcp_server.ts` outside `@imp/core`.
-    `ui/src/frame.rs::is_frame_excluded_core_asset` withholds `ui/core/host/*`,
-    `ui/core/sw.js`, and `*.{host,sw,worker}.{js,mjs}` from sandboxed frame
-    importmaps, `srcUrl`, `ui/src/surface_verify.rs`, and wildcard CORS, and
-    `is_frame_excluded_ui_asset` additionally withholds `ui/shell/*`,
+    `@imp/core/host/sw` facade; only `clients/web/core/host/` imports
+    `clients/web/core/host/sse_worker.ts`).
+-   **Host-only core zone (`clients/web/core/host/`):** `client.ts`, `platform.ts`,
+    `store.ts`, `sse_worker.ts`, and `sw.ts` live under flat `clients/web/core/host/`
+    (`<= 1` subdirectory under `clients/web/core/`); the lazy server-drive relay lives
+    in host-only `clients/web/shell/webmcp_server.ts` outside `@imp/core`.
+    `clients/web/src/frame.rs::is_frame_excluded_core_asset` withholds `clients/web/core/host/*`,
+    `clients/web/core/sw.js`, and `*.{host,sw,worker}.{js,mjs}` from sandboxed frame
+    importmaps, `srcUrl`, `clients/web/src/surface_verify.rs`, and wildcard CORS, and
+    `is_frame_excluded_ui_asset` additionally withholds `clients/web/shell/*`,
     `ui/shell_boot.js`, and packed UI ESM chunks
-    (`Cross-Origin-Resource-Policy: same-origin` in `ui/src/asset_pack.rs` and
-    `ui/src/static_host.rs`).
-    Frame-safe `ui/core/` shares `SyncTransport` contracts via zero-runtime
-    `ui/core/transports/types.d.ts` and may not import `ui/core/host/*` or call
+    (`Cross-Origin-Resource-Policy: same-origin` in `clients/web/src/asset_pack.rs` and
+    `clients/web/src/static_host.rs`).
+    Frame-safe `clients/web/core/` shares `SyncTransport` contracts via zero-runtime
+    `clients/web/core/transports/types.d.ts` and may not import `clients/web/core/host/*` or call
     `fetch`, `EventSource`, `Worker`, `SharedWorker`, `WebSocket`,
     `XMLHttpRequest`, `sendBeacon`, `serviceWorker`, or `ImpHost`.
 -   **Single storage/network boundary & zero import-time side effects:**
-    `ui/components/`, `packages/*/ui/`, `mobile/{src,zone-a}/`, and downstream
+    `clients/web/components/`, `packages/*/ui/`, `clients/mobile/{src,zone-a}/`, and downstream
     `**/ui/` enforce `0` bare `fetch(`, `0` raw
     `localStorage`/`sessionStorage`/`indexedDB` (routing through
     `getWebStorage` / `getIdbFactory` in `@imp/core/idb`), `0` raw
     `new EventSource` (routing through `ImpClient.openSse`), `0` cross-plugin
     `packages/<a>/ui -> packages/<b>/ui` imports, and `0` unguarded top-level
     DOM/network/timer/worker side effects (including IIFEs and `static {}`
-    blocks; `ui/core/` also forbids top-level network/timer/worker spawns).
+    blocks; `clients/web/core/` also forbids top-level network/timer/worker spawns).
     Exactly three zero-import pre-core files carry pinned, subtraction-only caps
     in `OSS_PRE_CORE_RAW_API_CAPS` (and fail if they ever add a static import):
-    Layer-1 `ui/theme/theme.ts` (`localStorage: 5`, preserving zero-import
+    Layer-1 `clients/web/theme/theme.ts` (`localStorage: 5`, preserving zero-import
     `@imp/theme` and zero-FOUC `imp:theme` bootstrap), standalone
-    `ui/shell/shell_boot.ts` (`fetch: 1`, `localStorage: 1`,
-    `sessionStorage: 2`, `indexedDB: 2`, `ImpHost: 1`, kept outside `ui/core/`
-    and `ui/dist/boot.js` for boot/core gzip budgets), and standalone
-    `ui/shell/store_http_client.ts` (`fetch: 1`, direct-to-Store HTTP/SSE SDK
-    kept outside `ui/core/`). See [`mobile-native.md`](mobile-native.md) §4.4
+    `clients/web/shell/shell_boot.ts` (`fetch: 1`, `localStorage: 1`,
+    `sessionStorage: 2`, `indexedDB: 2`, `ImpHost: 1`, kept outside `clients/web/core/`
+    and `clients/web/dist/boot.js` for boot/core gzip budgets), and standalone
+    `clients/web/shell/store_http_client.ts` (`fetch: 1`, direct-to-Store HTTP/SSE SDK
+    kept outside `clients/web/core/`). See [`mobile-native.md`](mobile-native.md) §4.4
     for Zone A / Zone B rules.
 
 ## 7. Must-Handle Edge Cases
@@ -1702,17 +1702,17 @@ compile time and in `tools/verify/doctor.sh` (`tools/verify/_path_guards.py`,
 ## 8. Rollout Slices (Single-Change Plan)
 
 Execute in order; each slice is one focused, independently verifiable change.
-Every slice keeps `./ui/scripts/build_frontend.sh`,
+Every slice keeps `./clients/web/scripts/build_frontend.sh`,
 `./tools/verify/doctor.sh --strict` (including gzip budgets),
 `./tools/verify/pre_push_audit.sh --fast`, and touched unit/integration tests
-green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
+green, with zero edits to `core/`, `imp/`, or `clients/web/tests/invariants*.test.ts`.
 
 ### M1 — Offline Boot & Read-Through Cache
 
 -   **M1.1 — Shell metadata, `/shell.html`, precache list & private blobs:**
-    Touch `ui/scripts/build_frontend.sh` and
-    `ui/src/{asset_pack,server,auth,api_blobs,hot_reload}.rs`. Emit
-    `ui/dist/shell.html` and serve `GET /shell.html` (hashed CSP,
+    Touch `clients/web/scripts/build_frontend.sh` and
+    `clients/web/src/{asset_pack,server,auth,api_blobs,hot_reload}.rs`. Emit
+    `clients/web/dist/shell.html` and serve `GET /shell.html` (hashed CSP,
     `public, max-age=0, must-revalidate`, `ETag` + `304`,
     `Vary: Accept-Encoding` only, zero `Set-Cookie`/user data, ignoring optional
     `?v=<ui_version>`); emit `public, max-age=31536000, immutable` on themed
@@ -1731,7 +1731,7 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     `base_path`, `/api/mvp/plugins` inventory, and `private` blob
     `Cache-Control`.
 -   **M1.2 — `imp-sw-v2` atomic `/sw.js` & registration:** Touch
-    `ui/core/sw.ts`, `ui/scripts/build_frontend.sh` (packed `ui/dist/boot.js`
+    `clients/web/core/sw.ts`, `clients/web/scripts/build_frontend.sh` (packed `clients/web/dist/boot.js`
     shell loader), and `packages/workbench/ui/shell.ts`. Add
     `instanceId`/`base_path` scoping, `private` `/plugin-assets/*` inside
     `ver:<uiVersion>`, removal of `imm`, bounded-concurrency precache with
@@ -1744,9 +1744,9 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     client pinning, staged upgrade, `base_path` isolation, `401` non-fallback,
     `PURGE_AUTH`, version-mismatch refusal, and offline cold reload.
 -   **M1.3 — `imp-ui-v2` IndexedDB & Workbench boot wiring:** Touch
-    `ui/core/{idb,state}.ts` (plus a plugin helper or trimmed/re-budgeted
-    `ui/core/cache.ts` per §1), `packages/workbench/ui/shell.ts`, and
-    `ui/tests/m2a_sync.test.ts`. Add `instanceId` DB naming,
+    `clients/web/core/{idb,state}.ts` (plus a plugin helper or trimmed/re-budgeted
+    `clients/web/core/cache.ts` per §1), `packages/workbench/ui/shell.ts`, and
+    `clients/web/tests/m2a_sync.test.ts`. Add `instanceId` DB naming,
     `pages`/`blobs`/`drafts` stores, `purgeInstance`, `stats()`, quota cascade,
     `imp.wb.v2:<instanceId>:{session,dbs}`, two-phase `boot_snapshot` + fenced
     `records` hydration, view-prioritized snapshot packing, `1_500 ms` +
@@ -1779,7 +1779,7 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
 ### M2 — Unified Durable Causal Outbox & Staged Attachments
 
 -   **M2.1 — Core outbox extensions & leader-lock fix:** Touch
-    `ui/core/{state,idb}.ts`. Add `OutboxAction`, `blobRefs`, `mergePolicy`,
+    `clients/web/core/{state,idb}.ts`. Add `OutboxAction`, `blobRefs`, `mergePolicy`,
     `coalesceKey`, `needsProbe`, `lastAttemptAt`, `quiet`, `label`, `enqueue()`
     (same-frame IDB tx), `editQueued`, `cancelQueued` (with `cascade` and lock
     guard), strict non-stealing `createLeaderLock` scoping
@@ -1790,7 +1790,7 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     `not_found` `< 6 d` and `>= 6 d`), `editQueued`/`cancelQueued` + cascade,
     and `additive` 24 h exemption.
 -   **M2.2 — Server `client_op_id` parity & `ui_read_markers`:** Touch
-    `ui/src/{api_feedback,api_feed,api,api_presence}.rs` and
+    `clients/web/src/{api_feedback,api_feed,api,api_presence}.rs` and
     `packages/swarm/src/`. Wire
     `Store::{reserve_op, complete_op, fail_op_unknown}` into
     `POST /api/feedback`, `POST /api/channels`, `PATCH /api/channels/{id}`, and
@@ -1823,7 +1823,7 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     drop, offline channel create + post chaining, and monotonic read-marker
     sync.
 -   **M2.5 — Tasks outbox integration:** Lands alongside
-    [`tasks.md`](tasks.md) (`ui/src/api_tasks.rs`, `packages/tasks/ui/`). Wire
+    [`tasks.md`](tasks.md) (`clients/web/src/api_tasks.rs`, `packages/tasks/ui/`). Wire
     `tasks:*` page caching and `task.{create,update,decide,proposal_resolve}`
     with `task-<uuidv7>`, `client_op_id`, `expected_version` CAS, and
     `dependsOn` chaining (plus `POST /api/commit` CAS for any remaining
@@ -1853,8 +1853,8 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
     §6.1 control and command rejects offline without enqueueing or issuing
     network requests, and re-enables on `live`.
 -   **M3.3 — `Offline & Storage` settings, sign-out wipe & E2E suite:** Touch
-    `packages/workbench/ui/{settings,shell}.ts`, `ui/core/{idb,sw}.ts`, and
-    `ui/tests/`. Add `Offline & Storage` (quota, breakdown, `persist()`,
+    `packages/workbench/ui/{settings,shell}.ts`, `clients/web/core/{idb,sw}.ts`, and
+    `clients/web/tests/`. Add `Offline & Storage` (quota, breakdown, `persist()`,
     `Clear offline cache`, confirmed queue/draft reset), `Sign out` with
     unsent-work confirmation, `AUTH_EXPIRED` vs. `purgeInstance` + `PURGE_AUTH`
     wiring, and cross-tab/E2E resilience tests. *Verify:* tests covering

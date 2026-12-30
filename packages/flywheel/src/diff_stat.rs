@@ -1,8 +1,8 @@
 //! Portable, fail-closed VCS `diff_stat` collector (`git` and `jj`) and pure frontend diff
 //! classifier.
 //!
-//! Excludes regular generated frontend outputs under `ui/dist/**`, `ui/*/dist/**`, and
-//! `<plugin_root>/*/ui/dist/**` (including `ui/dist/asset_manifest.json`) from `non_test_lines`
+//! Excludes regular generated frontend outputs under `clients/web/dist/**`, `clients/web/*/dist/**`, and
+//! `<plugin_root>/*/ui/dist/**` (including `clients/web/dist/asset_manifest.json`) from `non_test_lines`
 //! and `total_lines`, reporting them separately in [`DiffStatSummary::generated_dist_lines`] while
 //! preserving every changed path in [`DiffStatReport::files`] for downstream allowlist checks.
 //! Orphan `dist/`-only diffs (zero changed hand-authored non-test UI source lines) are flagged via
@@ -33,7 +33,7 @@ pub const MAX_FAST_TRACK_TOTAL_DIFF_BYTES: usize = 1024 * 1024;
 /// Maximum byte length of any single added/deleted non-generated line (blocks minified payloads).
 pub const MAX_FAST_TRACK_DIFF_LINE_BYTES: usize = 4096;
 /// Maximum byte length of a single added/deleted line inside a generated frontend output
-/// (e.g. minified `ui/dist/{boot.js,boot.css,theme.css}`).
+/// (e.g. minified `clients/web/dist/{boot.js,boot.css,theme.css}`).
 pub const MAX_FAST_TRACK_GENERATED_LINE_BYTES: usize = 128 * 1024;
 /// `jj log` template yielding `<full_commit_id>\t<empty>\t<conflict>\n`.
 pub const JJ_FULL_COMMIT_TEMPLATE: &str =
@@ -386,8 +386,8 @@ fn ui_root_tail_segments<'a>(rel_path: &'a str, plugin_roots: &[&str]) -> Option
     if segs.iter().any(|s| !is_safe_segment(s) || matches!(*s, "node_modules" | "target")) {
         return None;
     }
-    if segs.len() >= 2 && segs[0] == "ui" {
-        return Some(segs[1..].to_vec());
+    if segs.len() >= 3 && segs[0] == "clients" && segs[1] == "web" {
+        return Some(segs[2..].to_vec());
     }
     for prefix in plugin_roots {
         if prefix.is_empty() || !prefix.split('/').all(is_safe_segment) {
@@ -408,10 +408,10 @@ fn ui_root_tail_segments<'a>(rel_path: &'a str, plugin_roots: &[&str]) -> Option
 }
 
 /// Returns `true` when `rel_path` (repository-relative) is a generated frontend build artifact
-/// under `ui/` or `packages/<name>/ui/`: `dist/**/*.{js,css,map}`, `asset_manifest.json`, or any
-/// exact [`ALLOWED_UI_DIST_FILES`] entry under `ui/dist/` (including `ui/dist/shell.html`,
-/// `ui/dist/shell_boot.js`, `ui/dist/custom-elements.json`, and `ui/dist/llms.txt`), excluding
-/// test/src/scripts/tools directories, nested `dist/dist/`, `ui/dist/embedded_assets.in`, and
+/// under `clients/web/` or `packages/<name>/ui/`: `dist/**/*.{js,css,map}`, `asset_manifest.json`, or any
+/// exact [`ALLOWED_UI_DIST_FILES`] entry under `clients/web/dist/` (including `clients/web/dist/shell.html`,
+/// `clients/web/dist/shell_boot.js`, `clients/web/dist/custom-elements.json`, and `clients/web/dist/llms.txt`), excluding
+/// test/src/scripts/tools directories, nested `dist/dist/`, `clients/web/dist/embedded_assets.in`, and
 /// hand-authored `.js` outside `dist/`.
 pub fn is_generated_frontend_output(rel_path: &str) -> bool {
     is_generated_frontend_output_with_plugin_roots(rel_path, DEFAULT_PLUGIN_ROOT_PREFIXES)
@@ -439,7 +439,7 @@ pub fn is_generated_frontend_output_with_plugin_roots(
         return true;
     }
     if rel_path
-        .strip_prefix("ui/dist/")
+        .strip_prefix("clients/web/dist/")
         .is_some_and(|name| ALLOWED_UI_DIST_FILES.contains(&name))
     {
         return true;
@@ -457,7 +457,7 @@ pub fn is_generated_frontend_output_with_plugin_roots(
 }
 
 /// Returns `true` when `rel_path` is an allowlisted frontend source, test, or generated output
-/// path under `ui/` or `plugin_roots`.
+/// path under `clients/web/` or `plugin_roots`.
 pub fn is_ui_only_diff_path_with_plugin_roots(rel_path: &str, plugin_roots: &[&str]) -> bool {
     if is_generated_frontend_output_with_plugin_roots(rel_path, plugin_roots) {
         return true;
@@ -471,7 +471,7 @@ pub fn is_ui_only_diff_path_with_plugin_roots(rel_path: &str, plugin_roots: &[&s
     if dirs.iter().any(|d| matches!(*d, "dist" | "scripts" | "tools")) {
         return false;
     }
-    if rel_path.starts_with("ui/src/") {
+    if rel_path.starts_with("clients/web/src/") {
         return false;
     }
     let Some((stem, ext)) = file_name.rsplit_once('.') else {

@@ -27,7 +27,7 @@ if [[ -n "${IMP_BIN:-}" ]]; then if [[ "${IMP_BIN}" == */* && "${IMP_BIN}" != /*
 elif [[ -x "${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/debug/imp" ]]; then IMP_CMD=("${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/debug/imp")
 else IMP_CMD=(cargo run -q "${CARGO_FLAGS[@]}" -p impromptu --bin imp --); fi
 (cd -- "${REPO_ROOT}"; "${IMP_CMD[@]}" --config /dev/null pkg check --all --strict); "${IMP_CMD[@]}" --config /dev/null pkg compat "${PLUGIN_DIR}"
-if [[ -n "${TSC_BIN:-}" ]] || command -v tsc >/dev/null 2>&1; then "${REPO_ROOT}/ui/scripts/build_frontend.sh" --check --root "${REPO_ROOT}"; elif [[ "${REQUIRE_TSC:-0}" == "1" ]]; then echo "error: REQUIRE_TSC=1 but tsc not found" >&2; exit 1; fi
+if [[ -n "${TSC_BIN:-}" ]] || command -v tsc >/dev/null 2>&1; then "${REPO_ROOT}/clients/web/scripts/build_frontend.sh" --check --root "${REPO_ROOT}"; elif [[ "${REQUIRE_TSC:-0}" == "1" ]]; then echo "error: REQUIRE_TSC=1 but tsc not found" >&2; exit 1; fi
 cargo clippy "${CARGO_FLAGS[@]}" --no-deps -p impromptu_swarm --no-default-features --all-targets -- -D warnings
 cargo clippy "${CARGO_FLAGS[@]}" --no-deps -p impromptu_swarm --features store --all-targets -- -D warnings
 cargo test "${CARGO_FLAGS[@]}" -p impromptu_swarm --no-default-features

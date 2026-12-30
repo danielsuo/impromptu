@@ -87,7 +87,7 @@ struct AblateSkillsArgs {
     baseline_id: String,
     #[arg(long, default_value = ABLATION_CANDIDATE_ID)]
     candidate_id: String,
-    /// Repository root containing instruction roots (skills/, ui/skills/, plugins/*/skills/, agents/).
+    /// Repository root containing instruction roots (skills/, clients/web/skills/, plugins/*/skills/, agents/).
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     #[command(flatten)]

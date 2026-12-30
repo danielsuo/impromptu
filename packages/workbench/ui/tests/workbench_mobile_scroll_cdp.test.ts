@@ -25,7 +25,7 @@ import {fileURLToPath} from 'node:url';
 import {
   findChromeBin,
   resolveTmpParent,
-} from '../../../../ui/tests/craft_tier_a.ts';
+} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 interface TargetInfo {
   readonly targetId: string;

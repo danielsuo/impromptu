@@ -130,13 +130,13 @@ fn manifest_entry(bytes: &[u8], mime: &str) -> OverlayManifestEntry {
 
 fn write_ui_tree(root: &Path, overrides: &[(&str, &str)]) {
     let mut files: BTreeMap<&str, &str> = BTreeMap::from([
-        ("ui/dist/boot.css", "body{margin:0}\n"),
-        ("ui/dist/boot.js", "export const boot=1;\n"),
-        ("ui/dist/theme.css", ":root{--bg:#111}\n"),
-        ("ui/components/button.css", ".btn{padding:4px}\n"),
-        ("ui/components/badge.css", ".badge{padding:2px}\n"),
-        ("ui/components/card.css", ".card{border:1px}\n"),
-        ("ui/components/chip.css", ".chip{gap:2px}\n"),
+        ("clients/web/dist/boot.css", "body{margin:0}\n"),
+        ("clients/web/dist/boot.js", "export const boot=1;\n"),
+        ("clients/web/dist/theme.css", ":root{--bg:#111}\n"),
+        ("clients/web/components/button.css", ".btn{padding:4px}\n"),
+        ("clients/web/components/badge.css", ".badge{padding:2px}\n"),
+        ("clients/web/components/card.css", ".card{border:1px}\n"),
+        ("clients/web/components/chip.css", ".chip{gap:2px}\n"),
         ("packages/swarm/ui/feed.css", ".feed{gap:4px}\n"),
     ]);
     for &(k, v) in overrides {
@@ -145,10 +145,10 @@ fn write_ui_tree(root: &Path, overrides: &[(&str, &str)]) {
     let mut assets = BTreeMap::new();
     for (&rel, &content) in &files {
         write_file(&root.join(rel), content);
-        let logical = if let Some(name) = rel.strip_prefix("ui/dist/") {
+        let logical = if let Some(name) = rel.strip_prefix("clients/web/dist/") {
             Some(format!("ui/{name}"))
-        } else if rel.starts_with("ui/components/") {
-            Some(rel.to_string())
+        } else if let Some(rest) = rel.strip_prefix("clients/web/") {
+            rest.starts_with("components/").then(|| format!("ui/{rest}"))
         } else {
             None
         };
@@ -606,13 +606,13 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
     let base_dir = tmp.path().join("base");
     write_ui_tree(&base_dir, &[]);
     let fw_ws = tmp.path().join("ws-fw");
-    write_ui_tree(&fw_ws, &[("ui/components/button.css", ".btn{padding:8px}\n")]);
+    write_ui_tree(&fw_ws, &[("clients/web/components/button.css", ".btn{padding:8px}\n")]);
     let ext_ws = tmp.path().join("ws-ext");
-    write_ui_tree(&ext_ws, &[("ui/components/badge.css", ".badge{padding:9px}\n")]);
+    write_ui_tree(&ext_ws, &[("clients/web/components/badge.css", ".badge{padding:9px}\n")]);
 
-    let fw_diff = css_diff("c-fw", "snap-fw", "ui/components/button.css", 2);
+    let fw_diff = css_diff("c-fw", "snap-fw", "clients/web/components/button.css", 2);
     let fw_rec = make_receipt(&fw_ws, &fw_diff, true);
-    let ext_diff = css_diff("c-ext", "snap-ext", "ui/components/badge.css", 2);
+    let ext_diff = css_diff("c-ext", "snap-ext", "clients/web/components/badge.css", 2);
     let ext_rec = make_receipt(&ext_ws, &ext_diff, true);
 
     let store = new_store(&cfg);
@@ -625,7 +625,7 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
             "title": "Tighten button padding",
             "description": "Change padding to 8px.",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
         }),
     );
     put_task(
@@ -635,7 +635,7 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
         json!({
             "title": "[ui-fast] Button padding",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": fw_ws.display().to_string(),
             "pending_change": "501",
             "ui_fast_receipt": fw_rec,
@@ -651,7 +651,7 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
                 "title": "[ui-fast] Other repo UI",
                 "channel": "imp::flywheel",
                 "repo": "other-org/webapp",
-                "file_scopes": ["ui/components/badge.css"],
+                "file_scopes": ["clients/web/components/badge.css"],
                 "workspace_path": ext_ws.display().to_string(),
                 "pending_change": "701",
                 "ui_fast_receipt": ext_rec,
@@ -665,7 +665,7 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
                 "title": "[ui-fast] External channel UI",
                 "description": "Do not touch.",
                 "channel": "other-project",
-                "file_scopes": ["ui/components/badge.css"],
+                "file_scopes": ["clients/web/components/badge.css"],
             }),
         ),
         (
@@ -674,7 +674,7 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
             json!({
                 "title": "[ui-fast] CoS briefing tweak",
                 "channel": "cos",
-                "file_scopes": ["ui/components/badge.css"],
+                "file_scopes": ["clients/web/components/badge.css"],
                 "workspace_path": ext_ws.display().to_string(),
                 "ui_fast_receipt": ext_rec,
                 "ui_overlay_request": true,
@@ -696,7 +696,7 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
                 "title": "Literature survey",
                 "description": "Read papers.",
                 "channel": "research",
-                "file_scopes": ["ui/components/badge.css"],
+                "file_scopes": ["clients/web/components/badge.css"],
             }),
         ),
         (
@@ -706,7 +706,7 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
                 "title": "[ui-fast] Unscoped main UI task",
                 "description": "User workspace task.",
                 "channel": "main",
-                "file_scopes": ["ui/components/badge.css"],
+                "file_scopes": ["clients/web/components/badge.css"],
             }),
         ),
         (
@@ -715,7 +715,7 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
             json!({
                 "title": "[ui-fast] Opted out",
                 "channel": "imp::flywheel",
-                "file_scopes": ["ui/components/badge.css"],
+                "file_scopes": ["clients/web/components/badge.css"],
                 "workspace_path": ext_ws.display().to_string(),
                 "pending_change": "702",
                 "ui_fast_receipt": ext_rec,
@@ -768,7 +768,7 @@ async fn mixed_store_non_flywheel_tasks_are_completely_untouched() {
     let active: Vec<String> = stack.status().unwrap().patches.into_iter().map(|p| p.id).collect();
     assert_eq!(active, vec!["task-fw-approved"]);
     assert_eq!(
-        fs::read_to_string(tmp.path().join("live/ui-assets/ui/components/badge.css")).unwrap(),
+        fs::read_to_string(tmp.path().join("live/ui-assets/clients/web/components/badge.css")).unwrap(),
         ".badge{padding:2px}\n"
     );
 
@@ -824,25 +824,25 @@ async fn option_a_express_routing_fallbacks_and_parallel_lane_isolation() {
     let cfg = base_scoped_config(tmp.path(), UiFastLaneMode::Express);
 
     // Scope classifier & prompt checks.
-    assert!(is_pure_ui_file_scope("ui/components/button.css", &["packages"]));
+    assert!(is_pure_ui_file_scope("clients/web/components/button.css", &["packages"]));
     assert!(is_pure_ui_file_scope("packages/swarm/ui/feed.ts", &["packages"]));
-    assert!(is_pure_ui_file_scope("ui/tests/button.test.ts", &["packages"]));
-    assert!(!is_pure_ui_file_scope("ui/**", &["packages"]));
-    assert!(!is_pure_ui_file_scope("ui/src/server.rs", &["packages"]));
-    assert!(!is_pure_ui_file_scope("ui/tests/invariants.test.ts", &["packages"]));
-    assert!(!is_pure_ui_file_scope("ui/tests/*.test.ts", &["packages"]));
+    assert!(is_pure_ui_file_scope("clients/web/tests/button.test.ts", &["packages"]));
+    assert!(!is_pure_ui_file_scope("clients/web/**", &["packages"]));
+    assert!(!is_pure_ui_file_scope("clients/web/src/server.rs", &["packages"]));
+    assert!(!is_pure_ui_file_scope("clients/web/tests/invariants.test.ts", &["packages"]));
+    assert!(!is_pure_ui_file_scope("clients/web/tests/*.test.ts", &["packages"]));
     assert!(!is_pure_ui_file_scope("packages/swarm/ui/build.sh", &["packages"]));
-    assert!(!is_pure_ui_file_scope("../ui/theme/a.css", &["packages"]));
+    assert!(!is_pure_ui_file_scope("../clients/web/theme/a.css", &["packages"]));
 
     let ws_ok = tmp.path().join("ws-ok");
     let ws_rust = tmp.path().join("ws-rust");
     let ws_fail = tmp.path().join("ws-fail");
     let ws_drift = tmp.path().join("ws-drift");
     for d in [&ws_ok, &ws_rust, &ws_fail, &ws_drift] {
-        write_ui_tree(d, &[("ui/components/button.css", ".btn{padding:6px}\n")]);
+        write_ui_tree(d, &[("clients/web/components/button.css", ".btn{padding:6px}\n")]);
     }
 
-    let diff_ok = css_diff("c-ok", "snap-ok", "ui/components/button.css", 3);
+    let diff_ok = css_diff("c-ok", "snap-ok", "clients/web/components/button.css", 3);
     // Verify wire report feeds cleanly into swarm's generic review_fast_track evaluator.
     let wire_json = serde_json::to_string(&diff_ok.report).unwrap();
     let swarm_report: SwarmDiffStatReport = serde_json::from_str(&wire_json).unwrap();
@@ -854,7 +854,7 @@ async fn option_a_express_routing_fallbacks_and_parallel_lane_isolation() {
         "c-rust",
         "snap-rust",
         vec![DiffFileStat {
-            path: "ui/src/lib.rs".into(),
+            path: "clients/web/src/lib.rs".into(),
             old_path: None,
             added: 2,
             deleted: 0,
@@ -863,8 +863,8 @@ async fn option_a_express_routing_fallbacks_and_parallel_lane_isolation() {
             is_new: Some(false),
         }],
     );
-    let diff_fail = css_diff("c-fail", "snap-fail", "ui/components/badge.css", 2);
-    let diff_drift = css_diff("c-drift", "snap-drift", "ui/components/card.css", 2);
+    let diff_fail = css_diff("c-fail", "snap-fail", "clients/web/components/badge.css", 2);
+    let diff_drift = css_diff("c-drift", "snap-drift", "clients/web/components/card.css", 2);
     let mut drifted_rec = make_receipt(&ws_drift, &diff_drift, true);
     drifted_rec.snapshot_hash = format!("sha256:{}", sha256_hex(b"after-rebuild"));
 
@@ -876,7 +876,7 @@ async fn option_a_express_routing_fallbacks_and_parallel_lane_isolation() {
         json!({
             "title": "UI ok",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": ws_ok.display().to_string(),
             "pending_change": "11",
         }),
@@ -888,7 +888,7 @@ async fn option_a_express_routing_fallbacks_and_parallel_lane_isolation() {
         json!({
             "title": "[ui-fast] Touched Rust",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/**"],
+            "file_scopes": ["clients/web/**"],
             "workspace_path": ws_rust.display().to_string(),
             "pending_change": "12",
         }),
@@ -900,7 +900,7 @@ async fn option_a_express_routing_fallbacks_and_parallel_lane_isolation() {
         json!({
             "title": "UI fail",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/badge.css"],
+            "file_scopes": ["clients/web/components/badge.css"],
             "workspace_path": ws_fail.display().to_string(),
             "pending_change": "13",
         }),
@@ -912,7 +912,7 @@ async fn option_a_express_routing_fallbacks_and_parallel_lane_isolation() {
         json!({
             "title": "UI drift",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/card.css"],
+            "file_scopes": ["clients/web/components/card.css"],
             "workspace_path": ws_drift.display().to_string(),
             "pending_change": "14",
         }),
@@ -1028,14 +1028,14 @@ async fn option_a_express_routing_fallbacks_and_parallel_lane_isolation() {
     assert!(prompt.contains(UI_FAST_PROMPT_SENTINEL));
     assert!(prompt.contains("Option A"));
 
-    // Diff touching write-protected ui/tests/invariants.test.ts falls back to Lane 1.
+    // Diff touching write-protected clients/web/tests/invariants.test.ts falls back to Lane 1.
     let ws_inv = tmp.path().join("ws-inv");
     write_ui_tree(&ws_inv, &[]);
     let diff_inv = make_diff(
         "c-inv",
         "snap-inv",
         vec![DiffFileStat {
-            path: "ui/tests/invariants.test.ts".into(),
+            path: "clients/web/tests/invariants.test.ts".into(),
             old_path: None,
             added: 2,
             deleted: 0,
@@ -1052,7 +1052,7 @@ async fn option_a_express_routing_fallbacks_and_parallel_lane_isolation() {
         json!({
             "title": "Touches invariant",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": ws_inv.display().to_string(),
             "pending_change": "109",
         }),
@@ -1090,21 +1090,21 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     .is_none());
 
     let ws_a = tmp.path().join("ws-a");
-    write_ui_tree(&ws_a, &[("ui/components/button.css", ".btn{padding:10px}\n")]);
+    write_ui_tree(&ws_a, &[("clients/web/components/button.css", ".btn{padding:10px}\n")]);
     let ws_b = tmp.path().join("ws-b");
-    write_ui_tree(&ws_b, &[("ui/components/badge.css", ".badge{padding:10px}\n")]);
+    write_ui_tree(&ws_b, &[("clients/web/components/badge.css", ".badge{padding:10px}\n")]);
     let ws_conflict = tmp.path().join("ws-conflict");
-    write_ui_tree(&ws_conflict, &[("ui/components/button.css", ".btn{padding:99px}\n")]);
+    write_ui_tree(&ws_conflict, &[("clients/web/components/button.css", ".btn{padding:99px}\n")]);
     let ws_big = tmp.path().join("ws-big");
-    write_ui_tree(&ws_big, &[("ui/components/card.css", ".card{border:2px}\n")]);
+    write_ui_tree(&ws_big, &[("clients/web/components/card.css", ".card{border:2px}\n")]);
     let ws_upfail = tmp.path().join("ws-upfail");
-    write_ui_tree(&ws_upfail, &[("ui/components/chip.css", ".chip{gap:9px}\n")]);
+    write_ui_tree(&ws_upfail, &[("clients/web/components/chip.css", ".chip{gap:9px}\n")]);
 
-    let d_a = css_diff("ca", "sa", "ui/components/button.css", 2);
-    let d_b = css_diff("cb", "sb", "ui/components/badge.css", 2);
-    let d_c = css_diff("cc", "sc", "ui/components/button.css", 2);
-    let d_big = css_diff("cbig", "sbig", "ui/components/card.css", 81);
-    let d_up = css_diff("cup", "sup", "ui/components/chip.css", 2);
+    let d_a = css_diff("ca", "sa", "clients/web/components/button.css", 2);
+    let d_b = css_diff("cb", "sb", "clients/web/components/badge.css", 2);
+    let d_c = css_diff("cc", "sc", "clients/web/components/button.css", 2);
+    let d_big = css_diff("cbig", "sbig", "clients/web/components/card.css", 81);
+    let d_up = css_diff("cup", "sup", "clients/web/components/chip.css", 2);
 
     let store = new_store(&cfg);
     put_task(
@@ -1114,7 +1114,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         json!({
             "title": "A",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": ws_a.display().to_string(),
             "ui_overlay_request": true,
         }),
@@ -1126,7 +1126,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         json!({
             "title": "B",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/badge.css"],
+            "file_scopes": ["clients/web/components/badge.css"],
             "workspace_path": ws_b.display().to_string(),
             "pending_change": "202",
             "ui_fast_receipt": make_receipt(&ws_b, &d_b, true),
@@ -1139,7 +1139,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         json!({
             "title": "C",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": ws_conflict.display().to_string(),
             "pending_change": "203",
             "ui_fast_receipt": make_receipt(&ws_conflict, &d_c, true),
@@ -1152,7 +1152,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         json!({
             "title": "D",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/card.css"],
+            "file_scopes": ["clients/web/components/card.css"],
             "workspace_path": ws_big.display().to_string(),
             "pending_change": "204",
             "ui_fast_receipt": make_receipt(&ws_big, &d_big, true),
@@ -1165,7 +1165,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         json!({
             "title": "E",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/chip.css"],
+            "file_scopes": ["clients/web/components/chip.css"],
             "workspace_path": ws_upfail.display().to_string(),
             "ui_fast_receipt": make_receipt(&ws_upfail, &d_up, true),
         }),
@@ -1204,23 +1204,23 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     assert_eq!(rep1.reverted_overlays.len(), 1);
     assert_eq!(rep1.reverted_overlays[0].0, "task-e-upfail");
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/button.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/button.css")).unwrap(),
         ".btn{padding:10px}\n"
     );
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/badge.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/badge.css")).unwrap(),
         ".badge{padding:10px}\n"
     );
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/chip.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/chip.css")).unwrap(),
         ".chip{gap:2px}\n"
     );
     assert_eq!(store.node_get("task-a").unwrap().unwrap().body["pending_change"], json!("201"));
 
     // Step 2: Health-probe failure on a new patch rolls back cleanly without disturbing A or B.
     let ws_probe = tmp.path().join("ws-probe");
-    write_ui_tree(&ws_probe, &[("ui/components/card.css", ".card{border:5px}\n")]);
-    let d_probe = css_diff("cp", "sp", "ui/components/card.css", 1);
+    write_ui_tree(&ws_probe, &[("clients/web/components/card.css", ".card{border:5px}\n")]);
+    let d_probe = css_diff("cp", "sp", "clients/web/components/card.css", 1);
     ops.diffs.lock().unwrap().insert(ws_probe.clone(), Ok(d_probe.clone()));
     put_task(
         &store,
@@ -1229,7 +1229,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         json!({
             "title": "F",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/card.css"],
+            "file_scopes": ["clients/web/components/card.css"],
             "workspace_path": ws_probe.display().to_string(),
             "pending_change": "206",
             "ui_fast_receipt": make_receipt(&ws_probe, &d_probe, true),
@@ -1241,7 +1241,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     assert_eq!(rep2.reverted_overlays.len(), 1);
     assert_eq!(rep2.reverted_overlays[0].0, "task-f-probe");
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/card.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/card.css")).unwrap(),
         ".card{border:1px}\n"
     );
 
@@ -1270,11 +1270,11 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     // Also add task-g (card.css, retained on reconcile), task-h (chip.css, yielded on reconcile),
     // and task-i (feed.css, approved, fails submit -> reverted).
     let ws_g = tmp.path().join("ws-g");
-    write_ui_tree(&ws_g, &[("ui/components/card.css", ".card{border:3px}\n")]);
-    let d_g = css_diff("cg", "sg", "ui/components/card.css", 1);
+    write_ui_tree(&ws_g, &[("clients/web/components/card.css", ".card{border:3px}\n")]);
+    let d_g = css_diff("cg", "sg", "clients/web/components/card.css", 1);
     let ws_h = tmp.path().join("ws-h");
-    write_ui_tree(&ws_h, &[("ui/components/chip.css", ".chip{gap:7px}\n")]);
-    let d_h = css_diff("ch", "sh", "ui/components/chip.css", 1);
+    write_ui_tree(&ws_h, &[("clients/web/components/chip.css", ".chip{gap:7px}\n")]);
+    let d_h = css_diff("ch", "sh", "clients/web/components/chip.css", 1);
     let ws_i = tmp.path().join("ws-i");
     write_ui_tree(&ws_i, &[("packages/swarm/ui/feed.css", ".feed{gap:12px}\n")]);
     let d_i = make_diff(
@@ -1299,7 +1299,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         &["task", "status:in_review", "channel:imp::flywheel"],
         json!({
             "title": "G", "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/card.css"],
+            "file_scopes": ["clients/web/components/card.css"],
             "workspace_path": ws_g.display().to_string(),
             "pending_change": "207",
             "ui_fast_receipt": make_receipt(&ws_g, &d_g, true),
@@ -1311,7 +1311,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         &["task", "status:in_review", "channel:imp::flywheel"],
         json!({
             "title": "H", "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/chip.css"],
+            "file_scopes": ["clients/web/components/chip.css"],
             "workspace_path": ws_h.display().to_string(),
             "pending_change": "208",
             "ui_fast_receipt": make_receipt(&ws_h, &d_h, true),
@@ -1339,7 +1339,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     let rev_ids: Vec<&str> = rep3.reverted_overlays.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(rev_ids, vec!["task-b", "task-i"]);
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/badge.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/badge.css")).unwrap(),
         ".badge{padding:2px}\n"
     );
     assert_eq!(
@@ -1347,7 +1347,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         ".feed{gap:4px}\n"
     );
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/button.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/button.css")).unwrap(),
         ".btn{padding:10px}\n"
     );
 
@@ -1356,8 +1356,8 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     write_ui_tree(
         &head_r2,
         &[
-            ("ui/components/button.css", ".btn{padding:10px}\n"),
-            ("ui/components/chip.css", ".chip{gap:20px}\n"),
+            ("clients/web/components/button.css", ".btn{padding:10px}\n"),
+            ("clients/web/components/chip.css", ".chip{gap:20px}\n"),
         ],
     );
     *ops.head.lock().unwrap() = Some(("r2".to_string(), head_r2));
@@ -1368,11 +1368,11 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     assert_eq!(rep4.retained_overlays, vec!["task-g"]);
     assert_eq!(rep4.yielded_overlays, vec!["task-h"]);
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/chip.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/chip.css")).unwrap(),
         ".chip{gap:20px}\n"
     );
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/card.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/card.css")).unwrap(),
         ".card{border:3px}\n"
     );
 
@@ -1382,7 +1382,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     assert_eq!(rep5.expired_overlays, vec!["task-g"]);
     assert!(rep5.applied_overlays.is_empty());
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/card.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/card.css")).unwrap(),
         ".card{border:1px}\n"
     );
 
@@ -1390,8 +1390,8 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     // r2-based task routed with ui_fast_lane="optimistic" auto-applies in in_review and an
     // external reconcile (e.g. promote-ui) converges its tracked state to Peeled.
     let ws_j_stale = tmp.path().join("ws-j-stale");
-    write_ui_tree(&ws_j_stale, &[("ui/components/card.css", ".card{border:9px}\n")]);
-    let d_j_stale = css_diff("cjs", "sjs", "ui/components/card.css", 1);
+    write_ui_tree(&ws_j_stale, &[("clients/web/components/card.css", ".card{border:9px}\n")]);
+    let d_j_stale = css_diff("cjs", "sjs", "clients/web/components/card.css", 1);
     ops.diffs.lock().unwrap().insert(ws_j_stale.clone(), Ok(d_j_stale.clone()));
     ops.receipts
         .lock()
@@ -1403,7 +1403,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         &["task", "status:in_review", "channel:imp::flywheel", "ui-fast"],
         json!({
             "title": "J stale", "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/card.css"],
+            "file_scopes": ["clients/web/components/card.css"],
             "workspace_path": ws_j_stale.display().to_string(),
             "pending_change": "211",
             "ui_fast_lane": "optimistic",
@@ -1413,12 +1413,12 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     write_ui_tree(
         &ws_j,
         &[
-            ("ui/components/button.css", ".btn{padding:10px}\n"),
-            ("ui/components/chip.css", ".chip{gap:20px}\n"),
-            ("ui/components/badge.css", ".badge{padding:14px}\n"),
+            ("clients/web/components/button.css", ".btn{padding:10px}\n"),
+            ("clients/web/components/chip.css", ".chip{gap:20px}\n"),
+            ("clients/web/components/badge.css", ".badge{padding:14px}\n"),
         ],
     );
-    let d_j = css_diff("cj", "sj", "ui/components/badge.css", 1);
+    let d_j = css_diff("cj", "sj", "clients/web/components/badge.css", 1);
     ops.diffs.lock().unwrap().insert(ws_j.clone(), Ok(d_j.clone()));
     ops.receipts.lock().unwrap().insert("task-j".into(), Ok(make_receipt(&ws_j, &d_j, true)));
     put_task(
@@ -1427,7 +1427,7 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
         &["task", "status:in_review", "channel:imp::flywheel", "ui-fast"],
         json!({
             "title": "J", "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/badge.css"],
+            "file_scopes": ["clients/web/components/badge.css"],
             "workspace_path": ws_j.display().to_string(),
             "pending_change": "210",
             "ui_fast_lane": "optimistic",
@@ -1441,9 +1441,9 @@ async fn option_b_optimistic_overlay_apply_conflict_revert_reconcile_and_ttl() {
     write_ui_tree(
         &head_r3,
         &[
-            ("ui/components/button.css", ".btn{padding:10px}\n"),
-            ("ui/components/chip.css", ".chip{gap:20px}\n"),
-            ("ui/components/badge.css", ".badge{padding:14px}\n"),
+            ("clients/web/components/button.css", ".btn{padding:10px}\n"),
+            ("clients/web/components/chip.css", ".chip{gap:20px}\n"),
+            ("clients/web/components/badge.css", ".badge{padding:14px}\n"),
         ],
     );
     let ext_rec = reconcile_existing_overlay_stack(
@@ -1648,20 +1648,20 @@ fn diff_stat_caps_untracked_non_generated_bytes_while_allowing_generated_dist() 
     let line = "/* padding line for budget test */\n";
     let big = line.repeat((MAX_FAST_TRACK_DIFF_BYTES / line.len()) + 10);
     assert!(big.len() > MAX_FAST_TRACK_DIFF_BYTES);
-    write_file(&repo.join("ui/components/huge.css"), &big);
-    write_file(&tmp.path().join("untracked.list"), b"ui/components/huge.css\0");
+    write_file(&repo.join("clients/web/components/huge.css"), &big);
+    write_file(&tmp.path().join("untracked.list"), b"clients/web/components/huge.css\0");
     let err = collect_vcs_diff_stat(&repo, &opts).unwrap_err();
     assert!(
         err.contains("non-generated git diff + untracked size"),
         "expected non-generated untracked cap error, got: {err}"
     );
 
-    // Untracked generated ui/dist/boot.js of the same size + tiny source file succeeds.
-    write_file(&repo.join("ui/components/tiny.css"), ".x{color:red}\n");
-    write_file(&repo.join("ui/dist/boot.js"), &big);
+    // Untracked generated clients/web/dist/boot.js of the same size + tiny source file succeeds.
+    write_file(&repo.join("clients/web/components/tiny.css"), ".x{color:red}\n");
+    write_file(&repo.join("clients/web/dist/boot.js"), &big);
     write_file(
         &tmp.path().join("untracked.list"),
-        b"ui/components/tiny.css\0ui/dist/boot.js\0",
+        b"clients/web/components/tiny.css\0clients/web/dist/boot.js\0",
     );
     let ok = collect_vcs_diff_stat(&repo, &opts).unwrap();
     assert_eq!(ok.summary.non_test_lines, 1);
@@ -1864,11 +1864,11 @@ async fn hoisted_oss_lkg_tree_digest_capture_stage_cli_and_boundaries() {
     verify_lease_still_owned(&sd, 7701, "t1", &c1.lease.lease_token).unwrap();
     unwind_lease_on_pre_swap_failure(&sd, "t1", &c1.lease.lease_token, false);
     assert!(load_dev_stage_lease(&sd).unwrap().is_none());
-    let inv_files = vec![RepoChangedFile::new("ui/tests/invariants.test.ts", false)];
+    let inv_files = vec![RepoChangedFile::new("clients/web/tests/invariants.test.ts", false)];
     assert!(validate_ui_invariant_changes(&inv_files, None, None).is_err());
     assert!(validate_ui_invariant_changes(&inv_files, Some("1"), Some("additive")).is_ok());
     assert_eq!(
-        select_ui_cdp_invariant_pattern(&[RepoChangedFile::new("ui/theme/base.css", false)])
+        select_ui_cdp_invariant_pattern(&[RepoChangedFile::new("clients/web/theme/base.css", false)])
             .as_deref(),
         Some("INV-SCROLL-01|INV-LAYOUT-05")
     );
@@ -1894,27 +1894,27 @@ async fn ui_lane_respects_pause_train_and_revives_deleted_state() {
     let base_r1 = tmp.path().join("base-r1");
     write_ui_tree(&base_r1, &[]);
     let base_r2 = tmp.path().join("base-r2");
-    write_ui_tree(&base_r2, &[("ui/components/card.css", ".card{border:3px}\n")]);
+    write_ui_tree(&base_r2, &[("clients/web/components/card.css", ".card{border:3px}\n")]);
 
     let ws_a = tmp.path().join("ws-a");
-    write_ui_tree(&ws_a, &[("ui/components/button.css", ".btn{padding:11px}\n")]);
+    write_ui_tree(&ws_a, &[("clients/web/components/button.css", ".btn{padding:11px}\n")]);
     let ws_b = tmp.path().join("ws-b");
     write_ui_tree(
         &ws_b,
         &[
-            ("ui/components/card.css", ".card{border:3px}\n"),
-            ("ui/components/badge.css", ".badge{padding:11px}\n"),
+            ("clients/web/components/card.css", ".card{border:3px}\n"),
+            ("clients/web/components/badge.css", ".badge{padding:11px}\n"),
         ],
     );
     let ws_s1 = tmp.path().join("ws-s1");
-    write_ui_tree(&ws_s1, &[("ui/components/chip.css", ".chip{gap:5px}\n")]);
+    write_ui_tree(&ws_s1, &[("clients/web/components/chip.css", ".chip{gap:5px}\n")]);
     let ws_s2 = tmp.path().join("ws-s2");
-    write_ui_tree(&ws_s2, &[("ui/components/button.css", ".btn{padding:12px}\n")]);
+    write_ui_tree(&ws_s2, &[("clients/web/components/button.css", ".btn{padding:12px}\n")]);
 
-    let d_a = css_diff("ca", "sa", "ui/components/button.css", 1);
-    let d_b = css_diff("cb", "sb", "ui/components/badge.css", 1);
-    let d_s1 = css_diff("cs1", "ss1", "ui/components/chip.css", 1);
-    let d_s2 = css_diff("cs2", "ss2", "ui/components/button.css", 1);
+    let d_a = css_diff("ca", "sa", "clients/web/components/button.css", 1);
+    let d_b = css_diff("cb", "sb", "clients/web/components/badge.css", 1);
+    let d_s1 = css_diff("cs1", "ss1", "clients/web/components/chip.css", 1);
+    let d_s2 = css_diff("cs2", "ss2", "clients/web/components/button.css", 1);
 
     let store = new_store(&cfg);
     let caller = human_caller();
@@ -1959,7 +1959,7 @@ async fn ui_lane_respects_pause_train_and_revives_deleted_state() {
         &["task", "status:in_review", "channel:imp::flywheel"],
         json!({
             "title": "A", "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": ws_a.display().to_string(),
             "pending_change": "301",
             "ui_fast_receipt": make_receipt(&ws_a, &d_a, true),
@@ -2002,7 +2002,7 @@ async fn ui_lane_respects_pause_train_and_revives_deleted_state() {
         &["task", "status:in_review", "channel:imp::flywheel"],
         json!({
             "title": "B", "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/badge.css"],
+            "file_scopes": ["clients/web/components/badge.css"],
             "workspace_path": ws_b.display().to_string(),
             "pending_change": "302",
             "ui_fast_receipt": make_receipt(&ws_b, &d_b, true),
@@ -2015,11 +2015,11 @@ async fn ui_lane_respects_pause_train_and_revives_deleted_state() {
     assert!(r_prom_paused.applied_overlays.is_empty(), "promote pause must hold new overlays");
     assert!(r_prom_paused.overlay_fallbacks.is_empty());
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/button.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/button.css")).unwrap(),
         ".btn{padding:4px}\n"
     );
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/card.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/card.css")).unwrap(),
         ".card{border:1px}\n"
     );
 
@@ -2040,11 +2040,11 @@ async fn ui_lane_respects_pause_train_and_revives_deleted_state() {
     assert_eq!(r_prom_resumed.reconciled_rev.as_deref(), Some("r2"));
     assert_eq!(r_prom_resumed.applied_overlays, vec!["task-ov-b"]);
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/card.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/card.css")).unwrap(),
         ".card{border:3px}\n"
     );
     assert_eq!(
-        fs::read_to_string(assets_root.join("ui/components/badge.css")).unwrap(),
+        fs::read_to_string(assets_root.join("clients/web/components/badge.css")).unwrap(),
         ".badge{padding:11px}\n"
     );
     let (revived, revived_ver) = train.load_ui_lane_state().unwrap();
@@ -2060,7 +2060,7 @@ async fn ui_lane_respects_pause_train_and_revives_deleted_state() {
         &["task", "status:approved", "channel:imp::flywheel"],
         json!({
             "title": "S1", "channel": "imp::flywheel", "created_ms": 1_000,
-            "file_scopes": ["ui/components/chip.css"],
+            "file_scopes": ["clients/web/components/chip.css"],
             "workspace_path": ws_s1.display().to_string(),
             "pending_change": "303",
             "ui_fast_receipt": make_receipt(&ws_s1, &d_s1, true),
@@ -2072,7 +2072,7 @@ async fn ui_lane_respects_pause_train_and_revives_deleted_state() {
         &["task", "status:approved", "channel:imp::flywheel"],
         json!({
             "title": "S2", "channel": "imp::flywheel", "created_ms": 2_000,
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": ws_s2.display().to_string(),
             "pending_change": "304",
             "ui_fast_receipt": make_receipt(&ws_s2, &d_s2, true),
@@ -2157,12 +2157,12 @@ async fn ui_lane_express_submit_fails_closed_on_store_read_error_and_keeps_expre
     let ws_err = tmp.path().join("ws-err");
     let ws_no_fast = tmp.path().join("ws-no-fast");
     let ws_ok = tmp.path().join("ws-ok");
-    write_ui_tree(&ws_err, &[("ui/components/chip.css", ".chip{gap:1px}\n")]);
-    write_ui_tree(&ws_no_fast, &[("ui/components/card.css", ".card{gap:1px}\n")]);
-    write_ui_tree(&ws_ok, &[("ui/components/button.css", ".btn{gap:1px}\n")]);
-    let d_err = css_diff("c-err", "s-err", "ui/components/chip.css", 1);
-    let d_nf = css_diff("c-nf", "s-nf", "ui/components/card.css", 1);
-    let d_ok = css_diff("c-ok", "s-ok", "ui/components/button.css", 1);
+    write_ui_tree(&ws_err, &[("clients/web/components/chip.css", ".chip{gap:1px}\n")]);
+    write_ui_tree(&ws_no_fast, &[("clients/web/components/card.css", ".card{gap:1px}\n")]);
+    write_ui_tree(&ws_ok, &[("clients/web/components/button.css", ".btn{gap:1px}\n")]);
+    let d_err = css_diff("c-err", "s-err", "clients/web/components/chip.css", 1);
+    let d_nf = css_diff("c-nf", "s-nf", "clients/web/components/card.css", 1);
+    let d_ok = css_diff("c-ok", "s-ok", "clients/web/components/button.css", 1);
 
     // Custom UiLaneOps that adds `no-ui-fast` to `task-ui-demoted` during `run_ui_fast` so we
     // verify the fresh check still enforces `is_ui_express_submit_candidate` on `&latest`.
@@ -2263,7 +2263,7 @@ async fn ui_lane_express_submit_fails_closed_on_store_read_error_and_keeps_expre
         &["task", "status:approved", "channel:imp::flywheel"],
         json!({
             "title": "EdgeErr", "channel": "imp::flywheel", "created_ms": 1_000,
-            "file_scopes": ["ui/components/chip.css"],
+            "file_scopes": ["clients/web/components/chip.css"],
             "workspace_path": ws_err.display().to_string(),
             "pending_change": "401",
             "ui_fast_receipt": make_receipt(&ws_err, &d_err, true),
@@ -2275,7 +2275,7 @@ async fn ui_lane_express_submit_fails_closed_on_store_read_error_and_keeps_expre
         &["task", "status:approved", "channel:imp::flywheel"],
         json!({
             "title": "Demoted", "channel": "imp::flywheel", "created_ms": 2_000,
-            "file_scopes": ["ui/components/card.css"],
+            "file_scopes": ["clients/web/components/card.css"],
             "workspace_path": ws_no_fast.display().to_string(),
             "pending_change": "402",
         }),
@@ -2286,7 +2286,7 @@ async fn ui_lane_express_submit_fails_closed_on_store_read_error_and_keeps_expre
         &["task", "status:approved", "channel:imp::flywheel"],
         json!({
             "title": "Ok", "channel": "imp::flywheel", "created_ms": 3_000,
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": ws_ok.display().to_string(),
             "pending_change": "403",
             "ui_fast_receipt": make_receipt(&ws_ok, &d_ok, true),
@@ -2348,8 +2348,8 @@ async fn ui_lane_bounds_oversized_ui_fast_error_and_overlay_reason() {
         .unwrap();
 
     let ws_fail = tmp.path().join("ws-ui-big-fail");
-    write_ui_tree(&ws_fail, &[("ui/components/button.css", ".btn{padding:12px}\n")]);
-    let d_fail = css_diff("c-fail", "snap-fail", "ui/components/button.css", 1);
+    write_ui_tree(&ws_fail, &[("clients/web/components/button.css", ".btn{padding:12px}\n")]);
+    let d_fail = css_diff("c-fail", "snap-fail", "clients/web/components/button.css", 1);
     let mut bad_receipt = make_receipt(&ws_fail, &d_fail, false);
     bad_receipt.failures = vec![oversized.clone()];
     let ops_express = Arc::new(FakeUiLaneOps::new(None));
@@ -2376,7 +2376,7 @@ async fn ui_lane_bounds_oversized_ui_fast_error_and_overlay_reason() {
             "title": "Big UI fail",
             "channel": "imp::flywheel",
             "thread_id": "thread-ui-big",
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": ws_fail.display().to_string(),
             "pending_change": "501",
             "fast_track_approval": { "change_id": "501", "snapshot_hash": "snap-fail" },
@@ -2423,12 +2423,12 @@ async fn ui_lane_bounds_oversized_ui_fast_error_and_overlay_reason() {
     cfg_opt.landing.upload_draft_cmd = Some(vec!["fake-upload".to_string()]);
     cfg_opt.promotion.ui_overlay_ttl_secs = 300;
     let base_dir = tmp_opt.path().join("base-r1");
-    write_ui_tree(&base_dir, &[("ui/components/button.css", ".btn{padding:4px}\n")]);
+    write_ui_tree(&base_dir, &[("clients/web/components/button.css", ".btn{padding:4px}\n")]);
 
     let store_opt = new_store(&cfg_opt);
     let ws_upfail = tmp_opt.path().join("ws-upfail-big");
-    write_ui_tree(&ws_upfail, &[("ui/components/button.css", ".btn{padding:9px}\n")]);
-    let d_up = css_diff("c-up", "snap-up", "ui/components/button.css", 1);
+    write_ui_tree(&ws_upfail, &[("clients/web/components/button.css", ".btn{padding:9px}\n")]);
+    let d_up = css_diff("c-up", "snap-up", "clients/web/components/button.css", 1);
     let ops_opt = Arc::new(FakeUiLaneOps::new(None));
     *ops_opt.head.lock().unwrap() = Some(("r1".into(), base_dir));
     ops_opt.diffs.lock().unwrap().insert(ws_upfail.clone(), Ok(d_up.clone()));
@@ -2452,7 +2452,7 @@ async fn ui_lane_bounds_oversized_ui_fast_error_and_overlay_reason() {
         json!({
             "title": "Big upload fail",
             "channel": "imp::flywheel",
-            "file_scopes": ["ui/components/button.css"],
+            "file_scopes": ["clients/web/components/button.css"],
             "workspace_path": ws_upfail.display().to_string(),
             "ui_fast_receipt": make_receipt(&ws_upfail, &d_up, true),
         }),

@@ -1941,7 +1941,7 @@ async fn waiting_manifest_contract_cleanliness() {
         let mut dirs = vec![
             repo_root.join("core/src"),
             repo_root.join("imp/src"),
-            repo_root.join("ui/src"),
+            repo_root.join("clients/web/src"),
             repo_root.join("packages/services/tests"),
         ];
         if let Ok(entries) = std::fs::read_dir(repo_root.join("packages")) {

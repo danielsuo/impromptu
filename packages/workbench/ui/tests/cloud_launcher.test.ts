@@ -15,15 +15,15 @@ const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -1526,16 +1526,16 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
       assert.equal(/\.imp-wb-cloud\[hidden\]/.test(src), false, `${file}: redundant [hidden] rule pruned`);
     }
     const packRs = readFileSync(
-      resolve(WB_UI, '../../../ui/embedded_assets/src/plugins/workbench.rs'),
+      resolve(WB_UI, '../../../clients/web/embedded_assets/src/plugins/workbench.rs'),
       'utf8',
     );
     assert.ok(
       packRs.includes('"ui/dist/cloud_launcher.js"') &&
-        packRs.includes('include_bytes!("../../../../packages/workbench/ui/dist/cloud_launcher.js")'),
+        packRs.includes('include_bytes!("../../../../../packages/workbench/ui/dist/cloud_launcher.js")'),
     );
     assert.ok(
       packRs.includes('"ui/layouts/default.layout.json"') &&
-        packRs.includes('include_bytes!("../../../../packages/workbench/ui/layouts/default.layout.json")'),
+        packRs.includes('include_bytes!("../../../../../packages/workbench/ui/layouts/default.layout.json")'),
     );
   });
 

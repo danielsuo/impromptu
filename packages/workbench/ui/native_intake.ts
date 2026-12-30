@@ -5,7 +5,7 @@
 // (uploading blobs via HTTP when online).
 // Note: `Permissions-Policy: microphone=(self)` on StaticUiHost intentionally remains gated
 // by `speech2text`'s `[ui.capabilities]` (enabled by default; disabling `speech2text`
-// enforces `microphone=()` per `ui/tests/speech2text_api_test.rs`), and the recorder shows
+// enforces `microphone=()` per `clients/web/tests/speech2text_api_test.rs`), and the recorder shows
 // its policy-disabled recovery state when microphone access is disallowed.
 
 import {

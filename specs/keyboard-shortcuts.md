@@ -8,12 +8,12 @@ updated: 2026-12-30
 # Keyboard Shortcuts & Keyboard-First Navigation
 
 > **Architecture note (2026-12-30):** Following the Option B cutover
-> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
-> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
+> static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
 > Store HTTP/SSE lives in `packages/store_http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
-> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
+> `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 <!-- disableFinding(SNIPPET_EM_DASH) -->
 
@@ -29,7 +29,7 @@ Settings Keyboard Shortcuts editor, and `K3` first-party plugin
 **Scope:** End-to-end keyboard navigation, command-driven manipulation,
 declarative plugin shortcut contributions (`[[ui.shortcuts]]`), and
 plugin-modular sparse user configuration overrides in `config.toml`, built
-directly on Impromptu's existing `ui/core/{key,focus,dispatch}.ts` engine,
+directly on Impromptu's existing `clients/web/core/{key,focus,dispatch}.ts` engine,
 `<imp-omnibox>`, `<imp-popover>` which-key HUD, `SettingsCatalog`, and
 `[[ui.pages]]` plugin discovery. \
 **Conventions:** `MUST`, `MUST NOT`, `SHOULD`, and `MAY` follow RFC 2119. Every
@@ -39,7 +39,7 @@ specification is 100% open-source pure.
 Pair with [`workbench.md`](./workbench.md) (§2.5, §3, §7),
 [`blocks.md`](./blocks.md) (§4.4, §6.1), [`offline.md`](./offline.md) (§6.1),
 [`mobile-native.md`](./mobile-native.md) (§4.4), [`tasks.md`](./tasks.md),
-[`diff-mode.md`](./diff-mode.md), and `ui/SPEC.md` (§3.2, §3.3, §3.5).
+[`diff-mode.md`](./diff-mode.md), and `clients/web/SPEC.md` (§3.2, §3.3, §3.5).
 
 --------------------------------------------------------------------------------
 
@@ -56,7 +56,7 @@ controls and zero focus traps.
 Achieving 100% keyboard operability does **not** mean memorizing dozens of
 global hotkeys. Instead, Impromptu divides the work cleanly across three
 cooperating tiers over **one canonical command registry**
-(`ui/core/dispatch.ts`):
+(`clients/web/core/dispatch.ts`):
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -64,8 +64,8 @@ cooperating tiers over **one canonical command registry**
 
 | Tier | Responsibility | Default Footprint | Examples |
 |---|---|---|---|
-| **1. Direct chords (`ui/core/key.ts`)** | Ultra-high-frequency global entry points, region switching, escape/dismiss, and narrow view-local speed keys. | Strictly small & browser-safe (`minimal` default; opt-in `standard` / `vim` / `emacs` presets). | `Mod+1..9` (pinned nav views), `Mod+p` (focus omnibox), `Mod+Shift+p` (omnibox browse `?`), `Mod+Shift+f` (feedback), `F6` / `Shift+F6` (cycle regions), `Escape` (step dismiss), Tasks `1`/`2`/`j`/`k`. |
-| **2. Local spatial & roving focus (`ui/core/focus.ts`)** | Standard WAI-ARIA navigation inside whichever region, list, table, tab bar, menu, or split handle currently owns focus. | Always active in focused widgets; never competes with global chords. | `Tab` / `Shift+Tab`, `Arrow*`, `Home` / `End`, `PageUp` / `PageDown`, `Enter`, `Space`, `<imp-split>` separator resize, `<imp-pane>` float arrows. |
+| **1. Direct chords (`clients/web/core/key.ts`)** | Ultra-high-frequency global entry points, region switching, escape/dismiss, and narrow view-local speed keys. | Strictly small & browser-safe (`minimal` default; opt-in `standard` / `vim` / `emacs` presets). | `Mod+1..9` (pinned nav views), `Mod+p` (focus omnibox), `Mod+Shift+p` (omnibox browse `?`), `Mod+Shift+f` (feedback), `F6` / `Shift+F6` (cycle regions), `Escape` (step dismiss), Tasks `1`/`2`/`j`/`k`. |
+| **2. Local spatial & roving focus (`clients/web/core/focus.ts`)** | Standard WAI-ARIA navigation inside whichever region, list, table, tab bar, menu, or split handle currently owns focus. | Always active in focused widgets; never competes with global chords. | `Tab` / `Shift+Tab`, `Arrow*`, `Home` / `End`, `PageUp` / `PageDown`, `Enter`, `Space`, `<imp-split>` separator resize, `<imp-pane>` float arrows. |
 | **3. Omnibox fulcrum (`<imp-omnibox>`)** | Carries the entire long tail: page/channel/thread/task/item jumps, `?` unified page search & filter chips, `/` commands & plugin actions, `@` targeting, and contextual mutations. | Unlimited actions at `0` memorized chords; every command stays discoverable by fuzzy name and `<imp-kbd>` hint. | `Mod+p` → `?unread`, `/tasks`, `/settings`, `/refresh`, `/dictate`, `models.refresh`, `@reviewer`, plus any plugin-contributed command. |
 
 <!-- mdformat on -->
@@ -75,7 +75,7 @@ cooperating tiers over **one canonical command registry**
 ### 1.2 Five Invariants of the Chord-vs-Omnibox Contract
 
 1.  **One command registry, two invocations:** Every keyboard-bindable action
-    `MUST` be a registered `CommandSpec` in `ui/core/dispatch.ts` (with typed
+    `MUST` be a registered `CommandSpec` in `clients/web/core/dispatch.ts` (with typed
     `DoorClass`, `Capability[]`, `argsSchema`, and optional `WhenExpr`). Direct
     chords and omnibox `/` items dispatch the exact same `commandId` through the
     same capability, taint, offline, undo, and `<imp-confirm-gate>` pipeline.
@@ -107,7 +107,7 @@ cooperating tiers over **one canonical command registry**
 Before introducing any new abstraction, this spec builds on verified seams
 already present at `HEAD`:
 
--   **`ui/core/key.ts`:** Complete 1–4 stroke prefix-trie engine (`KeyEngine`),
+-   **`clients/web/core/key.ts`:** Complete 1–4 stroke prefix-trie engine (`KeyEngine`),
     5-rank `KeymapLayer` (`builtin: 0`, `preset: 1`, `plugin: 2`, `user: 3`,
     `hydra: 4`), compiled & cached `WhenExpr` parser with SAT overlap solver
     (`whenMayOverlap`), 4 domain-free presets (`minimal`, `standard`, `vim`,
@@ -117,26 +117,26 @@ already present at `HEAD`:
     IME/dead-key/`AltGraph` and macOS `getLayoutMap()` layout support, WCAG
     2.1.4 (`singleKeyPrefixesEnabled`) and WCAG 2.2.1
     (`chordTimeoutMs: 'none'`), `inspectKey()`, and `chordsFor()`.
--   **`ui/core/focus.ts`:** 7-layer focus stack (`base`, `pane`, `float`,
+-   **`clients/web/core/focus.ts`:** 7-layer focus stack (`base`, `pane`, `float`,
     `popover`, `drawer`, `modal`, `confirm`), `inert` modal isolation,
     `CloseWatcher` + `Escape` preemptor chain (`registerEscapePreemptor`),
     `getResponderChain` (following `data-anchor-owner`), RTL-aware
     `attachRovingFocus` with typeahead (`isRovingTypeaheadActive`),
     `cycleFocusRegion` (`F6`), `ensureFocusVisible` (WCAG 2.4.11), and
     `announce()`.
--   **`ui/core/dispatch.ts`:** Unified `Dispatcher` (`registerCommand`,
+-   **`clients/web/core/dispatch.ts`:** Unified `Dispatcher` (`registerCommand`,
     `resolveCommand`, `listCommands`, `getDoor`, `dispatch`, `undoStack`,
     `isHumanActive`, `stopAgentDriving`), `CommandSpec.expose`, `one-way`
     confirm gate, and `E_OFFLINE_ONE_WAY`.
--   **`ui/components/popover.ts` & `ui/components/kbd.ts`:** `<imp-which-key>`
-    was consolidated into `<imp-popover>` (`ui/SPEC.md` §3.2; no standalone
+-   **`clients/web/components/popover.ts` & `clients/web/components/kbd.ts`:** `<imp-which-key>`
+    was consolidated into `<imp-popover>` (`clients/web/SPEC.md` §3.2; no standalone
     `<imp-which-key>` element exists) via `popover.chordSource = keyEngine`
     (`WHICH_KEY_DELAY_MS = 220`, `0 ms` for hydras / step `>= 2` / `?`,
     non-focus-stealing, polite live-region `announce()`, `safeWorkRect`
     collision avoidance); `<imp-kbd>` already formats macOS (`⌘⇧P`) vs.
     Linux/Windows (`Ctrl+Shift+P`) keycaps with LTR isolation inside RTL
     surfaces.
--   **`ui/src/mvp_pages.rs`, `ui/src/mvp_blocks.rs`, `ui/src/asset_pack.rs`:**
+-   **`clients/web/src/mvp_pages.rs`, `clients/web/src/mvp_blocks.rs`, `clients/web/src/asset_pack.rs`:**
     Fail-closed `plugin.toml` `[ui]` sub-table parsing
     (`#[serde(deny_unknown_fields)]`), server-stamped `TrustRing` /
     `BrowserTrust` provenance filtering, deterministic cross-plugin collision
@@ -144,7 +144,7 @@ already present at `HEAD`:
     declaration order), inline `#imp-mvp-plugins` + `GET /api/mvp/plugins`
     projection, and `snap:mvp_plugins` cold offline hydration.
 -   **`packages/services/src/{settings,settings_patch}.rs` &
-    `ui/src/api_settings.rs`:** Rolled-up JSON-Schema `SettingsCatalog` with
+    `clients/web/src/api_settings.rs`:** Rolled-up JSON-Schema `SettingsCatalog` with
     `SettingOwner` (`core` / `plugin` / `group`), 6-layer provenance,
     `unmodeledSections` preservation, atomic `baseHash` CAS
     `toml_edit::DocumentMut` sparse patching, `is_browser_only_ui_setting`
@@ -159,13 +159,13 @@ already present at `HEAD`:
 | Surface / File | Current Bindings / Handlers | Mechanism at `HEAD` | Disposition in This Spec |
 |---|---|---|---|
 | **Workbench shell** (`packages/workbench/ui/shell.ts`, `packages/workbench/src/lib.rs`) | `Mod+1..9` (`layout.switch_view_1..9` live `resolvedNav.pinned` order), `Mod+p` (`omnibox.focus` plain focus without `?`), `Mod+Shift+p` (`workbench.omnibox.focus`), `Mod+Shift+f` (`workbench.feedback.open`), `Escape` (close open thread / unwind detail params) | `createKeyEngine` (`preset: 'minimal'`, `singleKeyPrefixesEnabled: false`) + ad-hoc `doc` `Escape` listener | Keep as curated `minimal` base set (§3.2); unify `Escape` choreography (§3.4) and bind `<imp-popover chordSource>` HUD. |
-| **Omnibox** (`ui/components/{omnibox,omnibox_markdown}.ts`, `packages/workbench/ui/omnibox.ts`) | `ArrowUp`/`ArrowDown`/`Home`/`End`, `Tab` (complete), `Enter`/`Shift+Enter`/`Mod+Enter` (submit vs. newline vs. apply page filter), `Escape` (step dismiss), `Backspace` (token/chip delete), `Mod+{b,i,e,z}`, `Mod+Shift+{x,z}`, standalone fallback `Mod+Shift+p` / `Mod+p` / `Mod+k Mod+k`; in-flight unified `?` page search replacing per-page search icon buttons | Component-local listeners + `registerEscapePreemptor` + `host.keyEngine.chordsFor()` | Preserve all local editing/popup keys; add `lastFocusedTarget` responder fallback (§3.4) and stop falling back to static `it.chords` when unbound (§7). |
-| **Feedback modal** (`packages/workbench/ui/feedback.ts`, `ui/components/canvas_annotator.ts`) | `Mod+Enter` (submit), `Escape` (nested popover → active annotator edit → cancel dictation → close dialog), `Enter`/`Escape` (annotator text input), `Mod+z`/`Mod+Shift+z`/`Ctrl+y` (annotator undo/redo); when expanded: `Space` (pan), `b`/`a`/`p`/`r`/`h` (box/arrow/pen/redact/pan), `+`/`=`/`-`/`_`/`0` (zoom/reset) | Modal-scoped `keydown`/`keyup` listeners | Keep modal-local (never global); mark annotator canvas `data-focus-capture` while active so single-key chords never leak. |
+| **Omnibox** (`clients/web/components/{omnibox,omnibox_markdown}.ts`, `packages/workbench/ui/omnibox.ts`) | `ArrowUp`/`ArrowDown`/`Home`/`End`, `Tab` (complete), `Enter`/`Shift+Enter`/`Mod+Enter` (submit vs. newline vs. apply page filter), `Escape` (step dismiss), `Backspace` (token/chip delete), `Mod+{b,i,e,z}`, `Mod+Shift+{x,z}`, standalone fallback `Mod+Shift+p` / `Mod+p` / `Mod+k Mod+k`; in-flight unified `?` page search replacing per-page search icon buttons | Component-local listeners + `registerEscapePreemptor` + `host.keyEngine.chordsFor()` | Preserve all local editing/popup keys; add `lastFocusedTarget` responder fallback (§3.4) and stop falling back to static `it.chords` when unbound (§7). |
+| **Feedback modal** (`packages/workbench/ui/feedback.ts`, `clients/web/components/canvas_annotator.ts`) | `Mod+Enter` (submit), `Escape` (nested popover → active annotator edit → cancel dictation → close dialog), `Enter`/`Escape` (annotator text input), `Mod+z`/`Mod+Shift+z`/`Ctrl+y` (annotator undo/redo); when expanded: `Space` (pan), `b`/`a`/`p`/`r`/`h` (box/arrow/pen/redact/pan), `+`/`=`/`-`/`_`/`0` (zoom/reset) | Modal-scoped `keydown`/`keyup` listeners | Keep modal-local (never global); mark annotator canvas `data-focus-capture` while active so single-key chords never leak. |
 | **Tasks** (`packages/tasks/ui/{tasks_board,tasks_detail}.ts`) | `1` (`tasks.tab.pipeline`), `2` (`tasks.tab.explore`), `j`/`k` (`tasks.cursor.next`/`prev`), `/` (`tasks.search`), `ArrowUp`/`ArrowDown`/`Enter` (row nav/open), `Escape` (close filter / decide / detail / focus) | **Private** `createKeyEngine` inside `tasks_board.ts` + ad-hoc `keydown` | Migrate `1`/`2`/`j`/`k`/`/` to declarative `packages/tasks/plugin.toml` `[[ui.shortcuts]]` over the shared shell `KeyEngine` so users can inspect, rebind, or unbind them (§4, §5). |
 | **Swarm / Chat & Agents** (`packages/swarm/ui/{feed,feed_read,thread,channels,channel_crud,reactions,agents_pet,history_cache,message_body}.ts`) | `ArrowDown`/`PageDown`/`End`/`Space` (mark-read at bottom), `Escape` (close provenance/thread, clear filter, close reaction picker / pet popover, cancel queued edit), `ArrowDown` (open pet popover), `ArrowLeft` (or RTL `ArrowRight`) closes focused thread, `ContextMenu`/`Shift+F10` (reaction quick bar), reaction grid arrows, `Enter` (save queued edit / submit channel form), `imp-frame-chord` forwarding | Ad-hoc DOM listeners + `attachRovingFocus` on channels | Preserve component-local keys; add keyboard-complete feed message cursor & thread/reply/channel actions via commands + optional `[[ui.shortcuts]]` (§2.3, §11). |
 | **Models / Flywheel / Speech2Text** (`packages/{models,flywheel,speech2text}/ui/`) | `quota_pill.ts` (`ArrowDown`/`Escape`), `flywheel_render.ts` (`Escape` clears stage filter), `speech2text/ui/index.ts` (`Escape` cancels active dictation; `speech2text.toggle` registered as omnibox command with no default chord) | Local listeners + `CommandSpec` | Exemplar omnibox-first pattern (`speech2text.toggle` has no default chord but becomes user-bindable under `speech2text` overrides). |
-| **Core components** (`ui/components/{shell,list,table,tabs,menu,select,feed,message_helpers,diff_view,split,pane,plot,sheet,dialog,drawer,confirm_gate,toolbar,filter_box,nav_stack,chip,input,composer}.ts`) | `F6`/`Shift+F6` (`<imp-shell>`), `Arrow*`/`Home`/`End`/`PageUp`/`PageDown`/`Enter`/`Space`/`F2`/`Mod+a`/`Mod+c`/`Alt+Arrow*` (`<imp-table>`, `<imp-list>`, `<imp-tabs>`, `<imp-menu>`, `<imp-select>`, `<imp-split>`, `<imp-pane>`, `<imp-plot>`, `<imp-sheet>`), `Mod+a` scoped message selection (`message_helpers.ts`), `<imp-diff-view>` (`j`/`k`/`c`/`e`/`Escape`/`Shift+Arrow*`), `<imp-feed>` (`j`/`k`/`Arrow*`/`Home`/`End`), `<imp-chip>` (`Backspace`/`Delete`) | Component-local WAI-ARIA & roving handlers | Preserve as Tier-2 local keys (§3.3); keep global bindings from shadowing them. |
-| **Legacy backend config** (`ui/src/{shortcuts,settings,api_settings,plugins}.rs`) | `ShortcutsConfig` with 9 flat fields (`toggle_omni`, `toggle_feedback`, `toggle_aux`, `focus_tmux_cmd`, `refresh`, `open_settings`, `next_window`, `prev_window`, `dismiss`), `preset`, `bindings`, `custom`, plus `[ui.commands.<id>].shortcut` | Flat struct + duplicate map + single-stroke-only collision check | Subtract dead flat fields & duplicate `custom` cleanly with a one-shot migration path (§9). |
+| **Core components** (`clients/web/components/{shell,list,table,tabs,menu,select,feed,message_helpers,diff_view,split,pane,plot,sheet,dialog,drawer,confirm_gate,toolbar,filter_box,nav_stack,chip,input,composer}.ts`) | `F6`/`Shift+F6` (`<imp-shell>`), `Arrow*`/`Home`/`End`/`PageUp`/`PageDown`/`Enter`/`Space`/`F2`/`Mod+a`/`Mod+c`/`Alt+Arrow*` (`<imp-table>`, `<imp-list>`, `<imp-tabs>`, `<imp-menu>`, `<imp-select>`, `<imp-split>`, `<imp-pane>`, `<imp-plot>`, `<imp-sheet>`), `Mod+a` scoped message selection (`message_helpers.ts`), `<imp-diff-view>` (`j`/`k`/`c`/`e`/`Escape`/`Shift+Arrow*`), `<imp-feed>` (`j`/`k`/`Arrow*`/`Home`/`End`), `<imp-chip>` (`Backspace`/`Delete`) | Component-local WAI-ARIA & roving handlers | Preserve as Tier-2 local keys (§3.3); keep global bindings from shadowing them. |
+| **Legacy backend config** (`clients/web/src/{shortcuts,settings,api_settings,plugins}.rs`) | `ShortcutsConfig` with 9 flat fields (`toggle_omni`, `toggle_feedback`, `toggle_aux`, `focus_tmux_cmd`, `refresh`, `open_settings`, `next_window`, `prev_window`, `dismiss`), `preset`, `bindings`, `custom`, plus `[ui.commands.<id>].shortcut` | Flat struct + duplicate map + single-stroke-only collision check | Subtract dead flat fields & duplicate `custom` cleanly with a one-shot migration path (§9). |
 
 <!-- mdformat on -->
 
@@ -177,13 +177,13 @@ already present at `HEAD`:
     instantiates its own `createKeyEngine({ target: null })` instead of
     registering on the Workbench `KeyEngine`, making `1`/`2`/`j`/`k`/`/`
     invisible to `key.inspectKey()`, Settings, which-key, and user overrides.
-2.  **Omnibox responder-chain blind spot:** `ui/core/widgets.ts` registers
+2.  **Omnibox responder-chain blind spot:** `clients/web/core/widgets.ts` registers
     widget commands with `scope: req.root`, whereas `<imp-omnibox>` calls
     `host.dispatcher.listCommands(this)` and `dispatch(..., { target: this })`
-    (`ui/components/omnibox.ts`). Because the docked omnibox lives in the
+    (`clients/web/components/omnibox.ts`). Because the docked omnibox lives in the
     bottombar outside the active pane's DOM subtree, pane-scoped commands are
     unreachable from the omnibox unless registered globally.
-3.  **Unwired presets & context keys:** `ui/core/key.ts` ships `standard`,
+3.  **Unwired presets & context keys:** `clients/web/core/key.ts` ships `standard`,
     `vim`, and `emacs` presets referencing `layout.{split,focus,zoom,equalize,
     close_pane,toggle_pin,toggle_float,resize_mode,next_pane}`,
     `focus.cycle_region`, `key.show_help`, `agent.stop_driving`, and
@@ -198,23 +198,23 @@ already present at `HEAD`:
     implements the complete `chordSource` HUD, yet `shell.ts` never mounts one
     and `key.show_help` has no registered dialog/sheet.
 5.  **Frame `Mod+p` gap & `Mod+Shift+{p,f}` platform leak:** `<imp-frame>`
-    forwards nonced `imp-frame-chord` (`ui/components/frame.ts`, handled by
+    forwards nonced `imp-frame-chord` (`clients/web/components/frame.ts`, handled by
     `shell.ts` alongside legacy `imp-frame-key`), including platform-gated
-    `Mod+1..9` in `ui/src/frame.rs`; however, `FRAME_CHORDS`
-    (`ui/core/transports/frame.ts`) still omits `Mod+p`, and
-    `Mod+Shift+{p,f}` in `ui/src/frame.rs` and `ui/components/frame.ts` still
+    `Mod+1..9` in `clients/web/src/frame.rs`; however, `FRAME_CHORDS`
+    (`clients/web/core/transports/frame.ts`) still omits `Mod+p`, and
+    `Mod+Shift+{p,f}` in `clients/web/src/frame.rs` and `clients/web/components/frame.ts` still
     check `e.ctrlKey !== e.metaKey` without macOS platform gating (matching
     macOS `Ctrl+Shift+{p,f}` and Linux/Win `Meta+Shift+{p,f}` today, and
     risking macOS `Ctrl+p` interception if `Mod+p` were added naively).
-6.  **Rust vs. TypeScript chord canonicalizer drift:** `ui/src/shortcuts.rs`
+6.  **Rust vs. TypeScript chord canonicalizer drift:** `clients/web/src/shortcuts.rs`
     maps punctuation to symbols (`,`, `.`, `/`), supports only `F1`–`F12`,
     accepts `spacebar`, and omits `Insert`, `plus`, `super`/`win` aliases, bare
     uppercase `A`–`Z` → `Shift+<lower>`, `SPUNCT` `Shift`-stripping,
     `SACRED_RAW`, `WhenExpr`, platform expansion, and prefix-shadow checks;
-    `ui/core/key.ts` canonicalizes punctuation to DOM names (`Comma`, `Period`,
+    `clients/web/core/key.ts` canonicalizes punctuation to DOM names (`Comma`, `Period`,
     `Slash`) and supports `F1`–`F24` and `Insert`.
-7.  **Unimplemented `keymap.json` spec drift:** `ui/SPEC.md` references
-    `~/.config/impromptu/ui/keymap.json`, which has `0` readers in `ui/src/` or
+7.  **Unimplemented `keymap.json` spec drift:** `clients/web/SPEC.md` references
+    `~/.config/impromptu/ui/keymap.json`, which has `0` readers in `clients/web/src/` or
     `packages/`. Keeping a single config file (`config.toml`) subtracts a
     parallel file format.
 8.  **Current pointer-only / incomplete keyboard flows (tracked in `K4`–`K5`):**
@@ -248,7 +248,7 @@ already present at `HEAD`:
 
 ### 3.1 Layer Stack & Precedence (`base` < `plugin` < `user`)
 
-The keyboard architecture maps directly onto `ui/core/key.ts`'s existing 5-rank
+The keyboard architecture maps directly onto `clients/web/core/key.ts`'s existing 5-rank
 `KeymapLayer` without inventing a second keymap engine:
 
 ```text
@@ -265,7 +265,7 @@ Lowest rank                                                      Highest rank
 **Resolution rules (pure, deterministic, identical on server & client):**
 
 1.  **Within-layer validation:** Every chord is canonicalized to
-    `ui/core/key.ts`'s form (`1..=4` strokes, modifier order
+    `clients/web/core/key.ts`'s form (`1..=4` strokes, modifier order
     `Mod+Ctrl+Alt+Shift+Meta+<Key>`, accepting both `Mod+,` and `Mod+Comma` on
     input and normalizing to DOM names `Comma`/`Period`/`Slash` for comparison
     and `canonical_eq`), every `when` expression is parsed against the closed
@@ -275,7 +275,7 @@ Lowest rank                                                      Highest rank
 2.  **Cross-layer precedence (additive `plugin`, protected `base`, sovereign
     `user`):**
     -   `plugin` layers *additively* on top of `base` (`builtin` + `preset`):
-        although raw `ui/core/key.ts` ranks `plugin: 2` above `preset: 1` (so
+        although raw `clients/web/core/key.ts` ranks `plugin: 2` above `preset: 1` (so
         `workbench` can bind `MINIMAL`'s generic `Mod+Shift+p` and `Mod+Shift+f`
         slots to `workbench.omnibox.focus` and `workbench.feedback.open`), the
         resolver protects effective `base` chords from sibling/external plugins
@@ -298,7 +298,7 @@ Lowest rank                                                      Highest rank
         shadows that lower default cleanly (recorded in `inspectKey()` as
         `shadowedBy` and surfaced as `W_USER_SHADOWED_DEFAULT`; see `OD-3`).
         Prefix shadows against lower layers are gated by `E_PREFIX_SHADOW`
-        (§5.5) because `ui/core/key.ts` rejects unmuted cross-layer prefix
+        (§5.5) because `clients/web/core/key.ts` rejects unmuted cross-layer prefix
         shadows.
     -   Unbinding (`""`) in the `user` layer inserts
         `{ chord, command: null, layer: 'user' }` for every effective
@@ -307,7 +307,7 @@ Lowest rank                                                      Highest rank
         native Print while keeping `Mod+Shift+p` intact) or for binding to
         another command.
 3.  **Prefix-trie matching & stroke-1 freeze:** Inherited verbatim from
-    `ui/core/key.ts`: context (`snap(target)`) and `paneId` freeze on stroke 1;
+    `clients/web/core/key.ts`: context (`snap(target)`) and `paneId` freeze on stroke 1;
     failed continuations immediately reset the prefix with zero swallowed keys;
     active multi-stroke prefixes and hydras drive `<imp-popover chordSource>`
     and preempt `Escape` via `registerEscapePreemptor`.
@@ -365,7 +365,7 @@ config):**
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-*(Guard shorthands match `ui/core/key.ts`: `SINGLE = !focus.editable &&
+*(Guard shorthands match `clients/web/core/key.ts`: `SINGLE = !focus.editable &&
 !focus.capture && !focus.activatable && !focus.composite && !overlay.open`;
 `LIST = SINGLE && pane.kind in ['list', 'feed', 'table']`;
 `EMACS_W = !focus.editable && !focus.capture && !text.selected`.)*
@@ -404,7 +404,7 @@ overlay scope and `MUST NOT` be re-declared as global shortcuts:
 ### 3.4 Context-Preserving Omnibox Dispatch & Focus Choreography
 
 To make the omnibox genuinely carry the heavy lifting of pointer-free navigation
-and manipulation, `packages/workbench/ui/` and `ui/components/omnibox.ts` `MUST`
+and manipulation, `packages/workbench/ui/` and `clients/web/components/omnibox.ts` `MUST`
 maintain a deterministic focus & context handoff:
 
 1.  **Capture pre-omnibox context on entry:** Whenever focus enters
@@ -452,7 +452,7 @@ canonical `[[ui.shortcuts]]` table array in `plugin.toml`, mirroring the
 structure, fail-closed parsing, and wire projection of `[[ui.pages]]`
 (`specs/workbench.md` §7.2) and `[[ui.blocks]]` (`specs/blocks.md` §7.1).
 
-Parsed in `ui/src/mvp_shortcuts.rs` (new in `K1`, backed by a pure validator in
+Parsed in `clients/web/src/mvp_shortcuts.rs` (new in `K1`, backed by a pure validator in
 `packages/services/src/shortcuts.rs`, also new in `K1`) with
 `#[serde(deny_unknown_fields)]` — `0 LOC` in `core/` or `imp/`.
 
@@ -488,7 +488,7 @@ with `0` default chords; users can bind any of them via config overrides (§5).
     `when` (except read-only core context keys). Violations fail closed with
     `E_NAMESPACE_VIOLATION`.
 2.  **Concentric trust-ring gating (`specs/blocks.md` §6.1,
-    `ui/src/mvp_blocks.rs`):**
+    `clients/web/src/mvp_blocks.rs`):**
     -   **`Ring1a` / `Ring1b` (first-party compiled-in):** Full
         `[[ui.shortcuts]]` permitted (both global-scoped and view/pane-scoped)
         plus runtime `WidgetContext.attachContext` and
@@ -534,7 +534,7 @@ with `0` default chords; users can bind any of them via config overrides (§5).
 ### 4.3 Runtime Registration, Context Keys & Wire Projection
 
 -   **Wire projection (`GET /api/mvp/plugins` & inline `#imp-mvp-plugins`):**
-    `MvpPluginBundle` (`ui/src/asset_pack.rs`) carries validated,
+    `MvpPluginBundle` (`clients/web/src/asset_pack.rs`) carries validated,
     trust-filtered, collision-resolved `shortcuts: Vec<MvpPluginShortcutDecl>`
     (camelCase on the wire, omitted when empty; `effectiveWhen` is emitted only
     when `OD-5(A)` narrows the declared `when`) and persists it inside
@@ -743,10 +743,10 @@ tables when no comments remain (`specs/workbench.md` §3.3).
 | `E_INVALID_CHORD` | Error | Unparseable chord, duplicate modifier, or `> 4` strokes. | `400 E_SETTING_INVALID`, `0` writes. | Skip offending binding, emit diagnostic banner; other bindings stay active. |
 | `E_INVALID_WHEN` | Error | Malformed `WhenExpr`, unknown `ContextKey`, or depth `> 32`. | `400 E_SETTING_INVALID`, `0` writes. | Skip offending binding, emit diagnostic banner. |
 | `E_SACRED_SHORTCUT` | Error | Stroke-1 matches platform `SACRED_RAW` or unguarded editable `UNDO_KEYS`. | `400 E_SETTING_INVALID`, `0` writes (names platform & chord). | Reject binding in all layers (`base`, `plugin`, `user`). |
-| `E_BARE_ONE_WAY` | Error | Bare single-stroke chord (unmodified or `Shift+<char>`) bound to a `door: 'one-way'` command. | `400 E_SETTING_INVALID`, `0` writes (suggests adding `Mod+` or 2-stroke chord). | Reject binding at compile & dispatch time (`ui/core/key.ts`). |
+| `E_BARE_ONE_WAY` | Error | Bare single-stroke chord (unmodified or `Shift+<char>`) bound to a `door: 'one-way'` command. | `400 E_SETTING_INVALID`, `0` writes (suggests adding `Mod+` or 2-stroke chord). | Reject binding at compile & dispatch time (`clients/web/core/key.ts`). |
 | `E_NAMESPACE_VIOLATION` | Error | Command ID outside owning plugin's `<plugin>.*` / `<plugin_snake>.*`, or `when` referencing another plugin's `plugin.<other>.*` context key. | `400 E_SETTING_INVALID`, `0` writes. | Ignore offending entry with loud diagnostic; never mutates sibling plugin. |
 | `E_DUPLICATE_CHORD` | Error | Two **same-layer** active user bindings (within base, within one plugin, or across two enabled plugins' user tables) claim the same expanded chord with overlapping `WhenExpr`. | `400 E_SETTING_INVALID`, `0` writes (identifies both command IDs & conflicting scope, offers swap/rebind in UI). | Deterministic winner (`base` > lexical plugin name > key order); loser skipped with Settings error banner. |
-| `E_PREFIX_SHADOW` | Error | One active binding's chord is a strict prefix of another unmuted active binding's chord in an overlapping `WhenExpr` (e.g., `Mod+k` leaf vs. `Mod+k Mod+s` sequence). | `400 E_SETTING_INVALID`, `0` writes (names conflicting chords; UI offers atomic unbind of conflicting bindings or narrowing `when`). | Matching `ui/core/key.ts` `compile()`, never silently drops a whole leader subtree: skips the later/unmuted shadowing entry (`base` > lexical plugin name > key order within `user`) with a Settings error banner and one-click `[Unbind conflicting]`. |
+| `E_PREFIX_SHADOW` | Error | One active binding's chord is a strict prefix of another unmuted active binding's chord in an overlapping `WhenExpr` (e.g., `Mod+k` leaf vs. `Mod+k Mod+s` sequence). | `400 E_SETTING_INVALID`, `0` writes (names conflicting chords; UI offers atomic unbind of conflicting bindings or narrowing `when`). | Matching `clients/web/core/key.ts` `compile()`, never silently drops a whole leader subtree: skips the later/unmuted shadowing entry (`base` > lexical plugin name > key order within `user`) with a Settings error banner and one-click `[Unbind conflicting]`. |
 | `W_USER_SHADOWED_DEFAULT` | Info / Warn | User binding shadows a lower-layer `base` or `plugin` default for a different command in an overlapping `when` scope (`OD-3`). | Allowed (`200 OK`); response includes `warnings[]` noting which default was displaced (still reachable in omnibox). | Active user binding wins; displaced default shown as `shadowedBy` in `inspectKey()` & Settings. |
 | `W_BASE_SHADOWED_BY_PLUGIN` | Warn | Plugin `[[ui.shortcuts]]` collides with or prefix-shadows an active `base` binding. | N/A (manifest time). | Base wins; plugin binding dropped with `[impromptu-ui] warning:`; command stays in omnibox. |
 | `W_PLUGIN_COLLISION` | Warn | Two enabled plugins' `[[ui.shortcuts]]` collide or prefix-shadow. | N/A (manifest time). | §4.2 deterministic order wins (`workbench` > 1P > lexical > decl order); loser dropped with warning. |
@@ -777,7 +777,7 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
     -   *IME & dead keys:* Ignored while `ev.isComposing || ev.keyCode === 229
         || ev.key === 'Process' || ev.key === 'Unidentified' || ev.key ===
         'Dead'`, plus `50 ms` post-`compositionend` suppression on committing
-        `Enter` / `Escape` (`ui/core/key.ts`).
+        `Enter` / `Escape` (`clients/web/core/key.ts`).
     -   *`AltGraph` / Windows `Ctrl+Alt`:* Suppressed cleanly so European
         layouts (`@`, `{`, `}`, `€`, `~`) never misfire `Alt+` or `Ctrl+Alt+`
         chords.
@@ -788,7 +788,7 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
         `!focus.capture`-guarded chords (the press-to-record control also stops
         propagation so unguarded `Mod+` globals do not fire; §7).
     -   *Modal & overlay isolation (`overlay.open`, `inert`):* Modal dialogs and
-        `<imp-confirm-gate>` mark lower DOM layers `inert` (`ui/core/focus.ts`);
+        `<imp-confirm-gate>` mark lower DOM layers `inert` (`clients/web/core/focus.ts`);
         global chords targeting inert controls (such as `Mod+p` focusing an
         inert docked omnibox behind a modal) `MUST` no-op and keep focus trapped
         inside the modal.
@@ -840,7 +840,7 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
 
 1.  **Server-to-browser live hot-reload (`< 50 ms`):**
     -   Shortcut edits through `PATCH /api/settings` take the
-        `is_browser_only_ui_setting` fast path (`ui/src/api_settings.rs`),
+        `is_browser_only_ui_setting` fast path (`clients/web/src/api_settings.rs`),
         atomically patching `config.toml` via `toml_edit`, validating all
         cross-table chord collisions (`validate_merged_settings`), and emitting
         `config.updated` over SSE without restarting plugins or reloading the
@@ -848,7 +848,7 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
     -   Open tabs receive `config.updated`, fetch fresh `SettingsSnapshot`, and
         call `applyShortcutOverrides(...)` to rebuild the `KeyEngine` binding
         table in one frame (`0` reload, `0` lost drafts).
-    -   Under `--hot-reload` (`ui/src/hot_reload.rs`), hand-edits to
+    -   Under `--hot-reload` (`clients/web/src/hot_reload.rs`), hand-edits to
         `config.toml` or any plugin's `plugin.toml` (`[[ui.shortcuts]]`)
         re-validate fail-safe (preserving last-known-good on syntax error and
         emitting `hot_reload.error`) and push updated manifests/settings to
@@ -859,7 +859,7 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
 2.  **Live hint reflection:**
     -   `<imp-omnibox>` reads `host.keyEngine.chordsFor(commandId)` when
         rendering `/` and `?` rows and displays the active chord in `<imp-kbd>`,
-        dropping the current `it.chords` fallback in `ui/components/omnibox.ts`
+        dropping the current `it.chords` fallback in `clients/web/components/omnibox.ts`
         whenever `host.keyEngine` is attached so unbinding to `""` hides the
         hint immediately.
     -   `<imp-menu>` reads `keys.chordsFor(item.command)` and sets both visual
@@ -898,7 +898,7 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
     -   Mutating shortcuts (`PATCH /api/settings`) is disabled while offline
         (`"Unavailable offline"` / `E_OFFLINE_ONE_WAY`).
     -   Invoking a `door: 'one-way'` command via a keyboard chord while offline
-        fails closed in `ui/core/dispatch.ts` with `E_OFFLINE_ONE_WAY` and a
+        fails closed in `clients/web/core/dispatch.ts` with `E_OFFLINE_ONE_WAY` and a
         calm toast.
 
 --------------------------------------------------------------------------------
@@ -911,13 +911,13 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
         approval).
     -   Canonical chord & `WhenExpr` validation logic lives once in a pure
         module (`packages/services/src/shortcuts.rs`, new in `K1`) reused by
-        `ui/src/` and `check_g8_ui_manifests` (invoked by
+        `clients/web/src/` and `check_g8_ui_manifests` (invoked by
         `imp inspect arch --check`, with `0 LOC` in `imp/`), paired with a
-        shared JSON golden fixture verifying 100% parity with `ui/core/key.ts`.
+        shared JSON golden fixture verifying 100% parity with `clients/web/core/key.ts`.
     -   `packages/<p>/ui/*` imports only `@imp/theme`, `@imp/core`,
         `@imp/components`, and `./*` — zero sibling plugin imports.
-2.  **OOP / sandboxed `<imp-frame>` bridge (`ui/src/frame.rs`,
-    `ui/components/frame.ts`, `ui/core/transports/frame.ts`):**
+2.  **OOP / sandboxed `<imp-frame>` bridge (`clients/web/src/frame.rs`,
+    `clients/web/components/frame.ts`, `clients/web/core/transports/frame.ts`):**
     -   Retire the mismatched `imp-frame-key` listener in `shell.ts`; handle
         `<imp-frame>`'s canonical `imp-frame-chord` event in one place at the
         Workbench shell root (removing duplicated per-plugin `onFrameChord`
@@ -927,8 +927,8 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
         `workbench.feedback.open`, `workbench.view.settings`,
         `workbench.shortcuts.help`, active single-stroke slot chords, `F6`,
         `Shift+F6`, `Escape`) in `host.init` (with live `host.chords` updates
-        and host-side allowlist checks) so both `ui/src/frame.rs` and
-        `ui/components/frame.ts` check platform-accurate modifiers (fixing macOS
+        and host-side allowlist checks) so both `clients/web/src/frame.rs` and
+        `clients/web/components/frame.ts` check platform-accurate modifiers (fixing macOS
         `Ctrl+Shift+{p,f}` and preventing macOS `Ctrl+p` interception) and
         forward user-remapped escape chords over nonce-verified
         `frame.escape_focus`.
@@ -939,7 +939,7 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
 3.  **Native mobile companion bridge (`specs/mobile-native.md` §4.4
     `PlatformAdapter` / `imp-host-v1`):**
     -   Hardware keyboard input inside iOS `WKWebView` and Android `WebView`
-        delivers standard DOM `KeyboardEvent`s directly into `ui/core/key.ts`
+        delivers standard DOM `KeyboardEvent`s directly into `clients/web/core/key.ts`
         with **zero** new `ImpHost` RPCs required.
     -   If a future native release adds iPadOS hold-`⌘` `UIKeyCommand` HUD
         integration, it `SHOULD` consume a read-only projection of the same
@@ -957,7 +957,7 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
 
 ## 9. Legacy `[ui.shortcuts]` Subtraction & One-Shot Migration
 
-`ui/src/shortcuts.rs` currently carries 9 legacy tmux/multi-window flat fields
+`clients/web/src/shortcuts.rs` currently carries 9 legacy tmux/multi-window flat fields
 and two overlapping maps (`bindings` and `custom`), plus
 `[ui.commands.<id>].shortcut`. To leave the system simpler and smaller
 (`subtract-before-you-add`):
@@ -974,8 +974,8 @@ and two overlapping maps (`bindings` and `custom`), plus
 | `refresh` | **Migrate & delete** | If explicitly customized by user to a non-default, non-sacred chord, map to `[ui.shortcuts.plugins.workbench]."workbench.refresh"` with `W_LEGACY_KEY`; untouched `Mod+Shift+r` default (sacred) is dropped cleanly. |
 | `toggle_aux`, `focus_tmux_cmd`, `next_window`, `prev_window`, `dismiss` | **Delete** | Retired legacy tmux/multi-window defaults (never bound in v2 Workbench); ignored with `W_LEGACY_KEY` if explicitly present in old user `config.toml` and stripped on migration. |
 | `[ui.shortcuts.bindings]` & `[ui.shortcuts.custom]` | **Migrate & delete** | Entries partitioned by owning plugin: `layout.switch_view` / `layout.switch_view_<N>` ↔ `[ui.shortcuts.plugins.views]."views.switch_slot[_<N>]"`, `omnibox.focus` ↔ `[ui.shortcuts.plugins.workbench]."workbench.omnibox.input"`, `ui.open_settings` → `workbench.view.settings`, `ui.report_issue` → `workbench.feedback.open`, `key.show_help` ↔ `workbench.shortcuts.help`, other legacy shell namespaces (`omnibox`, `ui`, `focus`, `layout`, `key`, `theme`, `agent`, `list`) → `workbench.<cmd>`, `workbench.*` ↔ `workbench`, and `<plugin>.*` ↔ `[ui.shortcuts.plugins.<plugin>]`; `bindings` wins over `custom` if both exist for the same ID. |
-| `[ui.commands.<id>].shortcut` | **Deprecate & subtract** | Warn `W_LEGACY_KEY`; fold into the matching `[ui.shortcuts.plugins.<plugin>]` table if non-colliding, then remove from `ui/src/shortcuts.rs` once legacy callers finish migrating. (`CommandDescriptor.shortcut` in `core/src/plugin/protocol.rs` stays untouched for `0 LOC` in `core/`; `ui/src/plugins.rs` treats `[[ui.shortcuts]]` as canonical.) |
-| `~/.config/impromptu/ui/keymap.json` (prose in `ui/SPEC.md`) | **Delete doc reference** | Zero code ever implemented it; `config.toml` is the sole user config file. |
+| `[ui.commands.<id>].shortcut` | **Deprecate & subtract** | Warn `W_LEGACY_KEY`; fold into the matching `[ui.shortcuts.plugins.<plugin>]` table if non-colliding, then remove from `clients/web/src/shortcuts.rs` once legacy callers finish migrating. (`CommandDescriptor.shortcut` in `core/src/plugin/protocol.rs` stays untouched for `0 LOC` in `core/`; `clients/web/src/plugins.rs` treats `[[ui.shortcuts]]` as canonical.) |
+| `~/.config/impromptu/ui/keymap.json` (prose in `clients/web/SPEC.md`) | **Delete doc reference** | Zero code ever implemented it; `config.toml` is the sole user config file. |
 
 <!-- mdformat on -->
 
@@ -1002,7 +1002,7 @@ and two overlapping maps (`bindings` and `custom`), plus
 ### 10.1 Built-In Base Layer (Conceptual)
 
 ```toml
-# Effective default `minimal` base layer (shipped in ui/core/key.ts and
+# Effective default `minimal` base layer (shipped in clients/web/core/key.ts and
 # packages/workbench; never written to user config.toml).
 # Switch presets via [ui.shortcuts].preset = "standard" | "vim" | "emacs".
 [ui.shortcuts]
@@ -1210,8 +1210,8 @@ disjoint file slices:
 
 | Slice | Single-Concern Scope | Mandatory Verification Oracle |
 |---|---|---|
-| **`K1`** | **Shared Pure Shortcut Validator, `[[ui.shortcuts]]` Discovery, G8 & Settings Schema (`packages/services/`, `ui/src/`):** Pure chord + `WhenExpr` + namespace validator (`packages/services/src/shortcuts.rs` + `shortcuts/{manifest,overrides}.rs`) with shared Rust/TS golden parity fixture (`packages/services/tests/shortcuts_golden.json`, `ui/tests/shortcuts_parity.test.ts`) and G8 manifest validation (`check_g8_ui_manifests`); parse/validate/trust-filter/collision-resolve `[[ui.shortcuts]]` in `ui/src/mvp_shortcuts.rs` + `ui/src/asset_pack.rs` (`GET /api/mvp/plugins` & `#imp-mvp-plugins`); register `[ui.shortcuts]` (`preset`, `chord_timeout_ms`) and uniform per-plugin `[ui.shortcuts.plugins.<plugin>]` override tables in `SettingsCatalog` (`SettingOwner::plugin`, `is_browser_only_ui_setting`), inert disabled/uninstalled preservation, and §9 lossless legacy read/patch compatibility + `legacy_shortcut_migration_ops`. | Rust unit + integration tests: valid/invalid chords & `WhenExpr`, `E_SACRED_SHORTCUT`/`E_BARE_ONE_WAY`/`E_NAMESPACE_VIOLATION`/`E_DUPLICATE_CHORD`/`E_PREFIX_SHADOW`, deterministic `workbench` > 1P > lexical collision order, `Ring2`/`Ring3b` trust gating, disabled/uninstalled plugin inert preservation, atomic swap `PATCH /api/settings`, legacy migration round-trip, and `0` regression on `settings_api_test.rs`. |
-| **`K2`** | **Unified Shell Keymap Engine, Omnibox Context Handoff, Which-Key HUD & Frame Bridge (`ui/core/`, `ui/components/omnibox.ts`, `packages/workbench/ui/`, `ui/src/frame.rs`):** Wire 3-layer resolver (`base` < `plugin` < `user`) into `packages/workbench/ui/shell.ts` with `lastFocusedTarget` responder-chain handoff for omnibox listing/dispatch & focus return (§3.4); mount `<imp-popover chordSource={keyEngine}>` HUD; implement `key.show_help` dialog; populate `pane.kind`/`pane.zoomed`/`layout.tier`/`sync.offline`/`agent.driving` context keys and wire `standard`/`vim`/`emacs` base commands; unify `<imp-frame>` `imp-frame-chord` (delete `imp-frame-key` drift) and platform-gate `ui/src/frame.rs`; keep offline `snap:mvp_plugins` + `snap:settings` parity. | Unit + CDP tests: 3-layer precedence (`user` overrides `base` & `plugin`; `plugin` adds without shadowing `base`), `""` unbind preserving omnibox reachability, omnibox pane-scoped command dispatch + focus restore, which-key HUD `220 ms` / `0 ms` non-focus-stealing appearance, `key.show_help` live updates, platform-safe `<imp-frame>` chord forwarding (macOS `Ctrl+p` unblocked), WCAG 2.1.4/2.2.1 toggles, and `invariants*.test.ts` green. |
+| **`K1`** | **Shared Pure Shortcut Validator, `[[ui.shortcuts]]` Discovery, G8 & Settings Schema (`packages/services/`, `clients/web/src/`):** Pure chord + `WhenExpr` + namespace validator (`packages/services/src/shortcuts.rs` + `shortcuts/{manifest,overrides}.rs`) with shared Rust/TS golden parity fixture (`packages/services/tests/shortcuts_golden.json`, `clients/web/tests/shortcuts_parity.test.ts`) and G8 manifest validation (`check_g8_ui_manifests`); parse/validate/trust-filter/collision-resolve `[[ui.shortcuts]]` in `clients/web/src/mvp_shortcuts.rs` + `clients/web/src/asset_pack.rs` (`GET /api/mvp/plugins` & `#imp-mvp-plugins`); register `[ui.shortcuts]` (`preset`, `chord_timeout_ms`) and uniform per-plugin `[ui.shortcuts.plugins.<plugin>]` override tables in `SettingsCatalog` (`SettingOwner::plugin`, `is_browser_only_ui_setting`), inert disabled/uninstalled preservation, and §9 lossless legacy read/patch compatibility + `legacy_shortcut_migration_ops`. | Rust unit + integration tests: valid/invalid chords & `WhenExpr`, `E_SACRED_SHORTCUT`/`E_BARE_ONE_WAY`/`E_NAMESPACE_VIOLATION`/`E_DUPLICATE_CHORD`/`E_PREFIX_SHADOW`, deterministic `workbench` > 1P > lexical collision order, `Ring2`/`Ring3b` trust gating, disabled/uninstalled plugin inert preservation, atomic swap `PATCH /api/settings`, legacy migration round-trip, and `0` regression on `settings_api_test.rs`. |
+| **`K2`** | **Unified Shell Keymap Engine, Omnibox Context Handoff, Which-Key HUD & Frame Bridge (`clients/web/core/`, `clients/web/components/omnibox.ts`, `packages/workbench/ui/`, `clients/web/src/frame.rs`):** Wire 3-layer resolver (`base` < `plugin` < `user`) into `packages/workbench/ui/shell.ts` with `lastFocusedTarget` responder-chain handoff for omnibox listing/dispatch & focus return (§3.4); mount `<imp-popover chordSource={keyEngine}>` HUD; implement `key.show_help` dialog; populate `pane.kind`/`pane.zoomed`/`layout.tier`/`sync.offline`/`agent.driving` context keys and wire `standard`/`vim`/`emacs` base commands; unify `<imp-frame>` `imp-frame-chord` (delete `imp-frame-key` drift) and platform-gate `clients/web/src/frame.rs`; keep offline `snap:mvp_plugins` + `snap:settings` parity. | Unit + CDP tests: 3-layer precedence (`user` overrides `base` & `plugin`; `plugin` adds without shadowing `base`), `""` unbind preserving omnibox reachability, omnibox pane-scoped command dispatch + focus restore, which-key HUD `220 ms` / `0 ms` non-focus-stealing appearance, `key.show_help` live updates, platform-safe `<imp-frame>` chord forwarding (macOS `Ctrl+p` unblocked), WCAG 2.1.4/2.2.1 toggles, and `invariants*.test.ts` green. |
 | **`K3`** | **First-Party `[[ui.shortcuts]]` Cutover & `ui-shortcut-ownership` Gate (landed; `packages/{tasks,diff,flywheel,swarm,models,agents,speech2text}/`, `packages/workbench/ui/shell.ts`, `tools/verify/doctor.sh`, `skills/create-package/`):** Migrate `tasks` (`1`/`2`/`3`/`j`/`k`/`/`, deleting `packages/tasks/ui`'s private `KeyEngine`), `diff` (17 `diff.*` commands; `g` bound in `minimal`, `""` in `standard`/`vim`/`emacs` to keep `g`-prefix chords; picker `j`/`k` routed via `diff.hunk.{next,prev}`), and `flywheel` (`j`/`k`/`r`/`/`) plus default-unbound (`""`) `swarm` (`thread.close`, `chat.find`, `chat.mark_read`), `models` (`quota.open`, `guardrails.open`, `refresh`), `agents` (`runtimes.open`), and `speech2text` (`toggle`) onto `[[ui.shortcuts]]` + global `CommandSpec` dispatch with live `keyEngine.chordsFor()` hints (`imp-workbench-keymap`); sync initial `view.id`, scope partial `when` unbinds to `defWhen`, drop hardcoded `Mod+Shift+{p,f}` embed-chord dispatch in `swarm`, and enforce `ui-shortcut-ownership` in `tools/verify/doctor.sh` (`--ui-only` & `--strict`) alongside G8. | `plugin_shortcuts.test.ts`, `diff.test.ts`, `doctor_gates_test.py`, `keyboard_shortcuts_cdp.test.ts` (`1440x900` & `443x862`: live rebind/swap/unbind/reset, view isolation, editable/IME/capture/modal guards, disable/re-enable preserving overrides inertly), `tasks`/`diff`/`flywheel`/`workbench` CDP, G8, and `doctor.sh --strict`. |
 | **`K4`** | **Keyboard-Complete Chat, Threads, Channels & Approvals (`packages/swarm/ui/`, `packages/workbench/ui/approvals.ts`):** Expose omnibox-first + optional view-scoped commands for active feed message reply/react/inspect/copy, feed ↔ open-thread pane focus switch, channel switching via omnibox, and keyboard-accessible pending approval focus/resolution (`workbench.approvals.focus` / confirm-gated actions). | Pointer-free CDP walkthroughs: navigate Chat feed, open thread, reply, react, close thread restoring row focus, switch channel via omnibox, and resolve an approval card with zero pointer events. |
 | **`K5`** | **Keyboard-Complete Tasks, Quota, Agents & Flywheel Polish (`packages/{tasks,models,swarm,flywheel}/ui/`):** Audit & close remaining pointer-only interactions across Tasks detail actions, Quota tabs/drawers/refresh, Agents roster/inspect/mention, and Flywheel stage filters/detail panes, ensuring deterministic focus landing after omnibox navigation and `Escape` unwind. | Pointer-free CDP walkthroughs across every enabled first-party view at desktop (`1440x900`) and tablet hardware-keyboard viewports (`0` focus traps, `0` pointer-only primary actions). |
@@ -1227,7 +1227,7 @@ Every new Workbench page, plugin UI, or interactive block `MUST` pass this
 checklist in review before landing:
 
 -   [ ] **Omnibox reachability:** Every primary navigation target and user
-    action is registered as a `CommandSpec` in `ui/core/dispatch.ts` (with
+    action is registered as a `CommandSpec` in `clients/web/core/dispatch.ts` (with
     explicit `DoorClass`, `capabilities`, and `expose.omnibox !== false` unless
     strictly internal) so it works pointer-free even with `0` default chords.
 -   [ ] **Single `KeyEngine` & `ui-shortcut-ownership` gate:** Zero private

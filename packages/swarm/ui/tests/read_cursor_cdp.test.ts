@@ -23,7 +23,7 @@ const REPO_DIR = resolve(SWARM_UI_DIR, '../../..');
 const ASSETS_ROOT = process.env['IMP_UI_ASSETS_ROOT']
   ? resolve(process.env['IMP_UI_ASSETS_ROOT'])
   : REPO_DIR;
-const UI_DIR = join(ASSETS_ROOT, 'ui');
+const UI_DIR = join(ASSETS_ROOT, 'clients', 'web');
 const SWARM_DIST_DIR = join(ASSETS_ROOT, 'packages', 'swarm', 'ui', 'dist');
 const WB_UI_DIR = join(ASSETS_ROOT, 'packages', 'workbench', 'ui');
 const WB_DIST_DIR = join(WB_UI_DIR, 'dist');

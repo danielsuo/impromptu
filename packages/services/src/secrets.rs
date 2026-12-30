@@ -1878,7 +1878,7 @@ impl SecretStore {
 
 // ── Volatile P-256 HPKE host seal key, provider-homes scoping & sealed transfer ─────────────────
 // RFC 9180 HPKE Base mode: DHKEM(P-256, HKDF-SHA256) = 0x0010, HKDF-SHA256 = 0x0001,
-// AES-256-GCM = 0x0002 (matches `packages/store_http/src/push.rs` and `ui/src/push/crypto.rs`).
+// AES-256-GCM = 0x0002 (matches `packages/store_http/src/push.rs` and `clients/web/src/push/crypto.rs`).
 
 /// Canonical lowercase HPKE algorithm identifier (`specs/cloud.md` §4.3 Path A).
 pub const ENC_ALG_HPKE_P256_AES256GCM: &str = "hpke-p256-hkdf-sha256-aes256gcm";

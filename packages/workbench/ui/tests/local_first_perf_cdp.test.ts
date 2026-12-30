@@ -20,7 +20,7 @@ import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { connectCdp, findChromeBin, resolveTmpParent, type CdpClient } from '../../../../ui/tests/craft_tier_a.ts';
+import { connectCdp, findChromeBin, resolveTmpParent, type CdpClient } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
@@ -63,7 +63,7 @@ const MIME: Record<string, string> = {
   '.svg': 'image/svg+xml',
 };
 
-const MANIFEST_JSON = JSON.parse(readFileSync(resolve(REPO_ROOT, 'ui/dist/asset_manifest.json'), 'utf8')) as {
+const MANIFEST_JSON = JSON.parse(readFileSync(resolve(REPO_ROOT, 'clients/web/dist/asset_manifest.json'), 'utf8')) as {
   asset_manifest_hash: string;
   assets: Record<string, { mime: string }>;
 };
@@ -410,10 +410,10 @@ describe('task-492 CDP: instant 0 ms local-first conversations, threads & page s
       return JSON.stringify({ imports });
     };
 
-    const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+    const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
       .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css')
       .sort()
-      .map((f) => `<link rel="stylesheet" href="/repo/ui/components/${f}">`)
+      .map((f) => `<link rel="stylesheet" href="/repo/clients/web/components/${f}">`)
       .join('');
     const pluginCss = (p: string): string =>
       readdirSync(resolve(REPO_ROOT, `packages/${p}/ui`))
@@ -432,8 +432,8 @@ describe('task-492 CDP: instant 0 ms local-first conversations, threads & page s
 <meta name="imp-instance-id" content="perf492">
 <meta name="imp-schema-version" content="7">
 <meta name="imp-user-name" content="tester">
-<link rel="stylesheet" href="/repo/ui/dist/theme.css">
-<link rel="stylesheet" href="/repo/ui/dist/boot.css">${compCss}${pluginCss('workbench')}${pluginCss('swarm')}${pluginCss('views')}${pluginCss('tasks')}
+<link rel="stylesheet" href="/repo/clients/web/dist/theme.css">
+<link rel="stylesheet" href="/repo/clients/web/dist/boot.css">${compCss}${pluginCss('workbench')}${pluginCss('swarm')}${pluginCss('views')}${pluginCss('tasks')}
 <script type="importmap">${buildImportMap()}</script>
 <script type="application/json" id="imp-mvp-plugins">${JSON.stringify(pluginManifest)}</script>
 </head>
@@ -657,7 +657,7 @@ try { delete window.SharedWorker; } catch {}
         if (p.startsWith(`/assets/${MHASH}/ui/`)) {
           const rel = decodeURIComponent(p.slice(`/assets/${MHASH}/ui/`.length));
           const slash = rel.lastIndexOf('/');
-          const abs = slash > 0 ? resolve(REPO_ROOT, 'ui', rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : resolve(REPO_ROOT, 'ui/dist', rel);
+          const abs = slash > 0 ? resolve(REPO_ROOT, 'clients', 'web', rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : resolve(REPO_ROOT, 'clients/web/dist', rel);
           if (abs.startsWith(`${REPO_ROOT}/`) && existsSync(abs)) {
             res.writeHead(200, { 'content-type': MIME[extname(abs)] ?? 'application/octet-stream' });
             res.end(readFileSync(abs));

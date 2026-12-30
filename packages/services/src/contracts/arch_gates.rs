@@ -829,10 +829,10 @@ pub(super) fn check_g4_edges_and_tags(
         }
     }
 
-    // Check ui/src for banned edge aliases too.
+    // Check clients/web/src for banned edge aliases too.
     for (rel, body) in non_plugin_prod
         .iter()
-        .filter(|(r, _)| r.starts_with("ui/src/"))
+        .filter(|(r, _)| r.starts_with("clients/web/src/"))
     {
         for (alias, canonical) in BANNED_EDGE_ALIASES {
             let needle = format!("\"{alias}\"");
@@ -1057,7 +1057,7 @@ fn find_line_in_file(root: &Path, rel: &str, needle: &str) -> Option<usize> {
 }
 
 // ---------------------------------------------------------------------------
-// G7: ORM table declaration, no hardcoded ui/src/ allowlists, unused owned tables
+// G7: ORM table declaration, no hardcoded clients/web/src/ allowlists, unused owned tables
 // ---------------------------------------------------------------------------
 
 pub(super) fn check_g7_orm_tables(
@@ -1200,11 +1200,11 @@ pub(super) fn check_g7_orm_tables(
         }
     }
 
-    // Check ui/src for hardcoded plugin table allowlists (functions matching >= 2 plugin tables
+    // Check clients/web/src for hardcoded plugin table allowlists (functions matching >= 2 plugin tables
     // or naming `is_*_table(table: &str)` without taking an `err` parameter).
     for (rel, body) in non_plugin_prod
         .iter()
-        .filter(|(r, _)| r.starts_with("ui/src/"))
+        .filter(|(r, _)| r.starts_with("clients/web/src/"))
     {
         let lines: Vec<&str> = body.lines().collect();
         for (idx, line) in lines.iter().enumerate() {
@@ -1247,7 +1247,7 @@ pub(super) fn check_g7_orm_tables(
     for (rel, body) in plugins.iter().flat_map(|p| p.prod_rs.iter()).chain(
         non_plugin_prod
             .iter()
-            .filter(|(r, _)| r.starts_with("ui/src/") || r.starts_with("imp/src/")),
+            .filter(|(r, _)| r.starts_with("clients/web/src/") || r.starts_with("imp/src/")),
     ) {
         for q in extract_quoted_strings(body) {
             if let Some(&tbl) = owned_set.get(q.as_str()) {
@@ -1913,7 +1913,7 @@ pub(super) fn check_g9_dead_surfaces(
     let mut cargo_roots = vec![
         root.join("core/Cargo.toml"),
         root.join("imp/Cargo.toml"),
-        root.join("ui/Cargo.toml"),
+        root.join("clients/web/Cargo.toml"),
         root.join("tools/eval/Cargo.toml"),
     ];
     for p in plugins {
@@ -2306,11 +2306,11 @@ fn scan_matching_idents<'a>(
 }
 
 // ---------------------------------------------------------------------------
-// G10: ui/ plugin crate dependency boundary
+// G10: clients/web/ plugin crate dependency boundary
 // ---------------------------------------------------------------------------
 
 pub(super) fn check_g10_budgets(root: &Path, counts: &mut BTreeMap<&'static str, u64>) {
-    if let Ok((_, ui_deps)) = parse_cargo_package_and_deps(&root.join("ui/Cargo.toml")) {
+    if let Ok((_, ui_deps)) = parse_cargo_package_and_deps(&root.join("clients/web/Cargo.toml")) {
         let plugin_deps: Vec<String> = ui_deps
             .into_iter()
             .filter(|d| {

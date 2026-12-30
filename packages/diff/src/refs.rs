@@ -655,12 +655,12 @@ pub fn now_unix_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Returns `true` when `path` is a generated frontend artifact under `ui/dist/**` or
+/// Returns `true` when `path` is a generated frontend artifact under `clients/web/dist/**` or
 /// `packages/<name>/ui/dist/**` (aligned with `packages/flywheel/src/diff_stat.rs`).
 pub fn is_generated_frontend_output(path: &str) -> bool {
     let segs: Vec<&str> = path.split('/').collect();
-    let tail: &[&str] = if segs.first() == Some(&"ui") && segs.len() >= 2 {
-        &segs[1..]
+    let tail: &[&str] = if segs.len() >= 3 && segs[0] == "clients" && segs[1] == "web" {
+        &segs[2..]
     } else if segs.len() >= 4 && segs[0] == "packages" && segs[2] == "ui" && !segs[1].is_empty() {
         &segs[3..]
     } else {
@@ -679,7 +679,7 @@ pub fn is_generated_frontend_output(path: &str) -> bool {
     if file_name == "asset_manifest.json" {
         return true;
     }
-    if path.strip_prefix("ui/dist/").is_some_and(|name| ALLOWED_UI_DIST_FILES.contains(&name)) {
+    if path.strip_prefix("clients/web/dist/").is_some_and(|name| ALLOWED_UI_DIST_FILES.contains(&name)) {
         return true;
     }
     if dist_count != 1 {
@@ -692,12 +692,12 @@ pub fn is_generated_frontend_output(path: &str) -> bool {
 }
 
 fn is_ui_hand_authored_source(path: &str) -> bool {
-    if is_generated_frontend_output(path) || path.starts_with("ui/src/") {
+    if is_generated_frontend_output(path) || path.starts_with("clients/web/src/") {
         return false;
     }
     let segs: Vec<&str> = path.split('/').collect();
-    let tail: &[&str] = if segs.first() == Some(&"ui") && segs.len() >= 2 {
-        &segs[1..]
+    let tail: &[&str] = if segs.len() >= 3 && segs[0] == "clients" && segs[1] == "web" {
+        &segs[2..]
     } else if segs.len() >= 4 && segs[0] == "packages" && segs[2] == "ui" && !segs[1].is_empty() {
         &segs[3..]
     } else {
@@ -1001,7 +1001,7 @@ mod tests {
     fn ui_classifiers_recognize_packages_ui_dist_and_sources() {
         assert!(is_generated_frontend_output("packages/swarm/ui/dist/feed.js"));
         assert!(is_generated_frontend_output("packages/tasks/ui/dist/index.js.map"));
-        assert!(is_generated_frontend_output("ui/dist/asset_manifest.json"));
+        assert!(is_generated_frontend_output("clients/web/dist/asset_manifest.json"));
         assert!(!is_generated_frontend_output("packages/swarm/ui/feed.ts"));
         assert!(!is_generated_frontend_output("plugins/swarm/ui/dist/feed.js"));
 

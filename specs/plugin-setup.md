@@ -50,8 +50,8 @@ out-of-process (OOP) plugins:
    `state_dir()/setup_receipts.json` (`core/src/config.rs:293`), and 1:1
    deduplicated `INBOX_KIND_SETUP_REQUIRED` lifecycle
    (`packages/services/src/inbox.rs:41`).
-3. **Workbench (`ui/src/`) & CLI (`imp/src/cli/`):** Render one schema across
-   `/api/plugins` (`ui/src/api.rs:522`), `/api/settings` (`:457`, extending
+3. **Workbench (`clients/web/src/`) & CLI (`imp/src/cli/`):** Render one schema across
+   `/api/plugins` (`clients/web/src/api.rs:522`), `/api/settings` (`:457`, extending
    `"x-secret"` and `"x-door"` in `packages/services/src/settings.rs:643,794`),
    `/api/inbox` (`:574`), `/api/onboarding` (`:593`), and `imp` subcommands.
 
@@ -619,7 +619,7 @@ re-check. Precedence is strictly deterministic:
      (repeated probes update the existing card in place; zero duplicate cards
      across restarts or re-checks).
    - Rendered as an actionable `imp.view@1` card on desktop and mobile, and
-     surfaced in first-run onboarding (`/api/onboarding`, `ui/src/api.rs:593`).
+     surfaced in first-run onboarding (`/api/onboarding`, `clients/web/src/api.rs:593`).
    - **Atomically auto-resolved** the moment `SetupEvaluator` observes `Ready`
      or the plugin is disabled/removed.
 

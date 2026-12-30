@@ -2857,7 +2857,7 @@ two_way = "allow"
     );
 
     // 3. `set_waiting_on` delegates to `McpWaitingHandler` (full swarm-owned CAS, tag, and
-    //    `attention_reason` semantics are tested end-to-end in `ui/tests/agents_api_test.rs`
+    //    `attention_reason` semantics are tested end-to-end in `clients/web/tests/agents_api_test.rs`
     //    and `packages/swarm/tests/waiting_test.rs`).
     let set_res = mcp_call_ok(
         &client,

@@ -1058,7 +1058,7 @@ async fn blocking_health_gate_never_spawns_in_commit_before_keeps_store_sock_and
                 ratchet_file: Some("arch_ratchet.toml".into()),
                 gate: HealthGateMode::Blocking,
                 timeout_secs: Some(30),
-                trigger_paths: vec!["ui/**".into(), "packages/**".into()],
+                trigger_paths: vec!["clients/web/**".into(), "packages/**".into()],
                 ..HealthSuiteConfig::default()
             }],
             ..HealthConfig::default()
@@ -1254,7 +1254,7 @@ async fn blocking_health_gate_never_spawns_in_commit_before_keeps_store_sock_and
     let pre_err = run_blocking_health_gates_for_workspace(
         &cfg,
         Some(&repo_dir),
-        &["ui/src/api.rs".to_string()],
+        &["clients/web/src/api.rs".to_string()],
     )
     .await
     .unwrap_err();
@@ -2896,7 +2896,7 @@ async fn m1_3_strict_ratchet_ok_and_gate_aware_display_status_across_all_modes()
             "violations": [
                 {"fingerprint": "arch-g1-1", "gate_id": "G1", "severity": "error", "summary": "baselined dep edge", "path": "packages/a/Cargo.toml"},
                 {"fingerprint": "arch-g5-1", "gate_id": "G5", "severity": "error", "summary": "baselined state peek", "path": "packages/b/src/lib.rs"},
-                {"fingerprint": "arch-g10-1", "gate_id": "G10", "severity": "warning", "summary": "baselined monolith", "path": "ui/src/big.rs"}
+                {"fingerprint": "arch-g10-1", "gate_id": "G10", "severity": "warning", "summary": "baselined monolith", "path": "clients/web/src/big.rs"}
             ]
         }),
     );
@@ -3138,7 +3138,7 @@ async fn m1_3_strict_ratchet_ok_and_gate_aware_display_status_across_all_modes()
             "violations": [
                 {"fingerprint": "arch-g1-1", "gate_id": "G1", "severity": "error", "summary": "regressed dep edge", "path": "packages/a/Cargo.toml"},
                 {"fingerprint": "arch-g5-1", "gate_id": "G5", "severity": "error", "summary": "still baselined peek", "path": "packages/b/src/lib.rs"},
-                {"fingerprint": "arch-g10-1", "gate_id": "G10", "severity": "warning", "summary": "still baselined monolith", "path": "ui/src/big.rs"}
+                {"fingerprint": "arch-g10-1", "gate_id": "G10", "severity": "warning", "summary": "still baselined monolith", "path": "clients/web/src/big.rs"}
             ]
         })
         .to_string(),
@@ -3330,7 +3330,7 @@ async fn m1_3_schedule_and_path_freshness_cron_path_hybrid_weekday_and_lifecycle
             kind: HealthSuiteKind::Static,
             gate: HealthGateMode::Blocking,
             schedule_cron: None,
-            trigger_paths: vec!["mobile/**".into()],
+            trigger_paths: vec!["clients/mobile/**".into()],
             check_cmd: vec![pass_sh("mobile-lint")],
             ..HealthSuiteConfig::default()
         },
@@ -3451,7 +3451,7 @@ async fn m1_3_schedule_and_path_freshness_cron_path_hybrid_weekday_and_lifecycle
     assert_eq!(get(&rep_over, "hybrid").freshness.state, HealthFreshnessState::Stale);
     assert_eq!(get(&rep_over, "mobile-lint").freshness.state, HealthFreshnessState::Current);
 
-    // Matching promotion @121 touching `mobile/**` at t_mob: stays `Current` within 5m grace,
+    // Matching promotion @121 touching `clients/mobile/**` at t_mob: stays `Current` within 5m grace,
     // flips `Stale` once unchecked > 5m, and returns to `Current · @121` after re-running.
     let t_mob = t0 + 4 * HR + 10 * MIN;
     store
@@ -3464,7 +3464,7 @@ async fn m1_3_schedule_and_path_freshness_cron_path_hybrid_weekday_and_lifecycle
                     "status": "done",
                     "dev_verified_cl": 121,
                     "promoted_at_ms": t_mob,
-                    "changed_paths": ["mobile/src/shell.rs"]
+                    "changed_paths": ["clients/mobile/src/shell.rs"]
                 }),
                 expected_version: None,
             },
@@ -4640,10 +4640,10 @@ async fn self_auto_triage_risk_gate_matrix_and_health_emission_caveat() {
         "tools/verify/arch_ratchet.toml",
         "nested/dir/custom_ratchet.toml",
         "tools/verify/perf_ratchet.toml:42",
-        "ui/tests/invariants.test.ts",
-        "ui/tests/invariants_cdp.test.ts",
-        "ui/tests/invariants_extra.ts",
-        "./ui/tests/invariants.test.ts",
+        "clients/web/tests/invariants.test.ts",
+        "clients/web/tests/invariants_cdp.test.ts",
+        "clients/web/tests/invariants_extra.ts",
+        "./clients/web/tests/invariants.test.ts",
         "*",
         "**",
         "**/foo.rs",
@@ -4659,7 +4659,7 @@ async fn self_auto_triage_risk_gate_matrix_and_health_emission_caveat() {
 
     // Low-risk scopes MUST NOT be falsely rejected (including synthetic probe scopes).
     for allowed in [
-        "ui/core/foo.ts",
+        "clients/web/core/foo.ts",
         "packages/foo/src/core.rs",
         "src/lib.rs",
         "tools/verify/doctor.sh",
@@ -4831,7 +4831,7 @@ cat <<'JSON'
     { "gate_id": "LOW-1", "severity": "error", "path": "packages/flywheel/src/health.rs", "summary": "Low-risk plugin check", "fingerprint": "fp-low-1" },
     { "gate_id": "LOW-SYN", "severity": "error", "path": "ui:boot-waterfall", "summary": "Synthetic UI probe check", "fingerprint": "fp-low-syn" },
     { "gate_id": "HIGH-CORE", "severity": "error", "path": "./core/src/event.rs", "summary": "Core root finding", "fingerprint": "fp-high-core" },
-    { "gate_id": "HIGH-INV", "severity": "error", "path": "ui/tests/invariants_cdp.test.ts", "summary": "Invariant test finding", "fingerprint": "fp-high-inv" }
+    { "gate_id": "HIGH-INV", "severity": "error", "path": "clients/web/tests/invariants_cdp.test.ts", "summary": "Invariant test finding", "fingerprint": "fp-high-inv" }
   ]
 }
 JSON

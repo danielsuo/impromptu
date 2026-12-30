@@ -3,7 +3,7 @@
 //! `IMP_UI_ASSETS_ROOT`.
 //!
 //! All paths accepted by classifiers in this module are repository-relative POSIX paths (for
-//! example `ui/core/app.ts` or `packages/workbench/ui/topbar.css`). Downstream adapters that keep
+//! example `clients/web/core/app.ts` or `packages/workbench/ui/topbar.css`). Downstream adapters that keep
 //! additional plugin trees (such as a vendor subdirectory) pass them via the
 //! `*_with_plugin_roots` entry points; OSS defaults strictly to [`DEFAULT_PLUGIN_ROOT_PREFIXES`].
 
@@ -27,11 +27,11 @@ pub const UI_ASSETS_LKG_LINK: &str = ".ui-assets.lkg";
 /// Default OSS plugin root directory prefixes searched for `<plugin>/{ui,assets}/**`.
 pub const DEFAULT_PLUGIN_ROOT_PREFIXES: &[&str] = &["packages"];
 /// Repository-relative path of the packed frontend asset manifest.
-pub const ASSET_MANIFEST_REL: &str = "ui/dist/asset_manifest.json";
-/// Supported `ui/dist/asset_manifest.json` schema version.
+pub const ASSET_MANIFEST_REL: &str = "clients/web/dist/asset_manifest.json";
+/// Supported `clients/web/dist/asset_manifest.json` schema version.
 pub const ASSET_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
-/// Exact generated files permitted under `ui/dist/`. Intentionally excludes `embedded_assets.in`
+/// Exact generated files permitted under `clients/web/dist/`. Intentionally excludes `embedded_assets.in`
 /// because it is `include!()`d into compiled Rust code.
 pub const ALLOWED_UI_DIST_FILES: &[&str] = &[
     "asset_manifest.json",
@@ -44,23 +44,23 @@ pub const ALLOWED_UI_DIST_FILES: &[&str] = &[
     "llms.txt",
 ];
 
-/// Packed core UI bundles under `ui/dist/` keyed directly as `ui/<name>` in
-/// `ui/dist/asset_manifest.json` (mirrors `ui/src/asset_pack.rs::map_logical_ui_path_to_disk`).
+/// Packed core UI bundles under `clients/web/dist/` keyed directly as `ui/<name>` in
+/// `clients/web/dist/asset_manifest.json` (mirrors `clients/web/src/asset_pack.rs::map_logical_ui_path_to_disk`).
 /// Intentionally excludes `shell.html`, which is emitted outside the manifest `assets` map.
 pub(crate) const PACKED_UI_DIST_FILES: &[&str] =
     &["boot.css", "boot.js", "shell_boot.js", "theme.css"];
 /// Repository-relative path of the standalone static-shell loader TypeScript source.
-pub(crate) const SHELL_BOOT_SRC_REL: &str = "ui/shell/shell_boot.ts";
+pub(crate) const SHELL_BOOT_SRC_REL: &str = "clients/web/shell/shell_boot.ts";
 /// Repository-relative path of the packed static-shell loader output built from
 /// [`SHELL_BOOT_SRC_REL`].
-const SHELL_BOOT_DIST_REL: &str = "ui/dist/shell_boot.js";
+const SHELL_BOOT_DIST_REL: &str = "clients/web/dist/shell_boot.js";
 /// Repository-relative path of the generated static offline shell HTML (not a manifest asset key).
-pub(crate) const SHELL_HTML_REL: &str = "ui/dist/shell.html";
+pub(crate) const SHELL_HTML_REL: &str = "clients/web/dist/shell.html";
 
 /// Recursive core UI subdirectories where `.css`, compiled `dist/*.js`, and static assets are
-/// served. `ui/shell/` is intentionally excluded because it only serves flat top-level compiled
-/// `ui/shell/dist/<name>.js` modules (`<name> != shell_boot`) plus `ui/shell/shell_boot.ts` ->
-/// `ui/dist/shell_boot.js`.
+/// served. `clients/web/shell/` is intentionally excluded because it only serves flat top-level compiled
+/// `clients/web/shell/dist/<name>.js` modules (`<name> != shell_boot`) plus `clients/web/shell/shell_boot.ts` ->
+/// `clients/web/dist/shell_boot.js`.
 pub(crate) const ALLOWED_UI_SUBDIRS: &[&str] = &["theme", "core", "components", "sdk"];
 const PLUGIN_ASSET_SUBDIRS: &[&str] = &["ui", "assets"];
 const SERVABLE_EXTENSIONS: &[&str] = &[
@@ -77,13 +77,13 @@ const SERVABLE_EXTENSIONS: &[&str] = &[
     "wasm",
 ];
 const THEME_CSS_INPUTS: &[&str] = &[
-    "ui/theme/layers.css",
-    "ui/theme/scales.css",
-    "ui/theme/tokens.css",
-    "ui/theme/themes/default.css",
+    "clients/web/theme/layers.css",
+    "clients/web/theme/scales.css",
+    "clients/web/theme/tokens.css",
+    "clients/web/theme/themes/default.css",
 ];
 const BOOT_CSS_INPUTS: &[&str] =
-    &["ui/theme/layers.css", "ui/theme/reset.css", "ui/theme/base.css"];
+    &["clients/web/theme/layers.css", "clients/web/theme/reset.css", "clients/web/theme/base.css"];
 const MAX_STAGED_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 const HASH_BUF_BYTES: usize = 64 * 1024;
 
@@ -92,7 +92,7 @@ static SWAP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Repository-relative changed file entry consumed by portable UI-asset and docs-only classifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoChangedFile {
-    /// Repository-relative POSIX path (e.g. `ui/theme/tokens.css`).
+    /// Repository-relative POSIX path (e.g. `clients/web/theme/tokens.css`).
     pub path: String,
     /// `true` when the file was deleted or moved away from `path`.
     #[serde(default)]
@@ -148,7 +148,7 @@ pub struct UiAssetsSwap {
     pub changed: bool,
 }
 
-/// Single asset record inside `ui/dist/asset_manifest.json`.
+/// Single asset record inside `clients/web/dist/asset_manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetManifestEntry {
     pub bytes: u64,
@@ -158,7 +158,7 @@ pub struct AssetManifestEntry {
     pub sha256: String,
 }
 
-/// Parsed `ui/dist/asset_manifest.json` payload (retaining forward-compatible optional fields).
+/// Parsed `clients/web/dist/asset_manifest.json` payload (retaining forward-compatible optional fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetManifest {
     pub schema_version: u32,
@@ -405,9 +405,9 @@ fn is_ts_decl(file_name: &str) -> bool {
     lower.ends_with(".d.ts") || lower.ends_with(".d.mts")
 }
 
-/// Returns `true` when `file_name` is a top-level `ui/shell/<name>.ts` module source compiled
-/// into `ui/shell/dist/<name>.js` (excluding `shell_boot.ts`, tests, and `.d.ts` declarations;
-/// matches `ui/scripts/build_frontend.sh`).
+/// Returns `true` when `file_name` is a top-level `clients/web/shell/<name>.ts` module source compiled
+/// into `clients/web/shell/dist/<name>.js` (excluding `shell_boot.ts`, tests, and `.d.ts` declarations;
+/// matches `clients/web/scripts/build_frontend.sh`).
 pub(crate) fn is_shell_module_ts_name(file_name: &str) -> bool {
     let Some(stem) = file_name.strip_suffix(".ts") else {
         return false;
@@ -419,8 +419,8 @@ pub(crate) fn is_shell_module_ts_name(file_name: &str) -> bool {
         && !is_frontend_test_path(&[file_name])
 }
 
-/// Returns `true` when `file_name` is a compiled top-level `ui/shell/dist/<name>.js` module
-/// (excluding `shell_boot.js`, tests, and non-`.js` files; matches `ui/scripts/build_frontend.sh`).
+/// Returns `true` when `file_name` is a compiled top-level `clients/web/shell/dist/<name>.js` module
+/// (excluding `shell_boot.js`, tests, and non-`.js` files; matches `clients/web/scripts/build_frontend.sh`).
 pub(crate) fn is_shell_module_dist_js_name(file_name: &str) -> bool {
     let Some(stem) = file_name.strip_suffix(".js") else {
         return false;
@@ -470,14 +470,14 @@ fn classify_repo_rel<'a>(rel: &'a str, plugin_roots: &[&str]) -> Result<Classifi
     }
     let file_name = segs[segs.len() - 1];
 
-    if rel == "ui/static/manifest.webmanifest" {
+    if rel == "clients/web/static/manifest.webmanifest" {
         return Ok(ClassifiedRel::ServableUi);
     }
     if rel == SHELL_BOOT_SRC_REL {
         return Ok(ClassifiedRel::UiTsSource { pkg: "shell", sub_rel: "shell_boot.ts" });
     }
-    if segs.len() >= 3 && segs[0] == "ui" && segs[1] == "shell" {
-        let tail_segs = &segs[2..];
+    if segs.len() >= 4 && segs[0] == "clients" && segs[1] == "web" && segs[2] == "shell" {
+        let tail_segs = &segs[3..];
         if is_build_config_json(file_name) {
             return Err(format!("frontend build config `{rel}` requires binary build"));
         }
@@ -494,29 +494,29 @@ fn classify_repo_rel<'a>(rel: &'a str, plugin_roots: &[&str]) -> Result<Classifi
             if is_shell_module_ts_name(file_name) {
                 return Ok(ClassifiedRel::UiTsSource { pkg: "shell", sub_rel: tail_segs[0] });
             }
-            return Err(format!("`{rel}` is not an allowlisted ui/shell asset"));
+            return Err(format!("`{rel}` is not an allowlisted clients/web/shell asset"));
         }
         if tail_segs.len() == 2 && tail_segs[0] == "dist" && is_shell_module_dist_js_name(file_name)
         {
             return Ok(ClassifiedRel::ServableUi);
         }
-        return Err(format!("`{rel}` is not an allowlisted ui/shell asset"));
+        return Err(format!("`{rel}` is not an allowlisted clients/web/shell asset"));
     }
-    if let Some(dist_name) = rel.strip_prefix("ui/dist/") {
+    if let Some(dist_name) = rel.strip_prefix("clients/web/dist/") {
         if ALLOWED_UI_DIST_FILES.contains(&dist_name) {
             return Ok(ClassifiedRel::ServableUi);
         }
-        return Err(format!("`{rel}` is not an overlay-servable ui/dist asset"));
+        return Err(format!("`{rel}` is not an overlay-servable clients/web/dist asset"));
     }
-    if segs.len() >= 3 && segs[0] == "ui" && segs[1] == "tests" {
+    if segs.len() >= 4 && segs[0] == "clients" && segs[1] == "web" && segs[2] == "tests" {
         if is_ts_source(file_name) || is_ts_decl(file_name) || is_js_output(file_name) {
             return Ok(ClassifiedRel::NonServableFrontend);
         }
         return Err(format!("non-JS/TS file `{rel}` under UI tests"));
     }
-    if segs.len() >= 3 && segs[0] == "ui" && ALLOWED_UI_SUBDIRS.contains(&segs[1]) {
-        let pkg = segs[1];
-        let tail_segs = &segs[2..];
+    if segs.len() >= 4 && segs[0] == "clients" && segs[1] == "web" && ALLOWED_UI_SUBDIRS.contains(&segs[2]) {
+        let pkg = segs[2];
+        let tail_segs = &segs[3..];
         if is_build_config_json(file_name) {
             return Err(format!("frontend build config `{rel}` requires binary build"));
         }
@@ -530,7 +530,7 @@ fn classify_repo_rel<'a>(rel: &'a str, plugin_roots: &[&str]) -> Result<Classifi
             return Ok(ClassifiedRel::NonServableFrontend);
         }
         if is_ts_source(file_name) {
-            let prefix_len = "ui/".len() + pkg.len() + 1;
+            let prefix_len = "clients/web/".len() + pkg.len() + 1;
             return Ok(ClassifiedRel::UiTsSource { pkg, sub_rel: &rel[prefix_len..] });
         }
         if is_servable_ext(file_name) {
@@ -637,18 +637,18 @@ enum FrontendFreshnessMode {
 }
 
 fn ui_ts_dist_candidates(rel: &str, pkg: &str, sub_rel: &str) -> (String, String, Vec<String>) {
-    // `ui/shell/shell_boot.ts` is compiled and packed directly into `ui/dist/shell_boot.js`
-    // rather than a sibling `ui/shell/dist/` directory.
+    // `clients/web/shell/shell_boot.ts` is compiled and packed directly into `clients/web/dist/shell_boot.js`
+    // rather than a sibling `clients/web/shell/dist/` directory.
     if rel == SHELL_BOOT_SRC_REL {
         return (
-            "ui/dist/".to_string(),
-            "ui/dist/".to_string(),
+            "clients/web/dist/".to_string(),
+            "clients/web/dist/".to_string(),
             vec![SHELL_BOOT_DIST_REL.to_string()],
         );
     }
     let (dir_rel, file_name) = rel.rsplit_once('/').unwrap_or(("", rel));
     let sibling_prefix = format!("{dir_rel}/dist/");
-    let pkg_prefix = format!("ui/{pkg}/dist/");
+    let pkg_prefix = format!("clients/web/{pkg}/dist/");
     let mut candidates = Vec::with_capacity(2);
     if let Some(file_stem) = strip_ts_ext(file_name) {
         candidates.push(format!("{sibling_prefix}{file_stem}.js"));
@@ -732,12 +732,12 @@ fn check_frontend_outputs_fresh(
     let deleted_rels = &sources.deleted_rels;
 
     if let Some(reason) =
-        check_bundled_css_fresh(repo_root, sources, THEME_CSS_INPUTS, "ui/dist/theme.css", mode)
+        check_bundled_css_fresh(repo_root, sources, THEME_CSS_INPUTS, "clients/web/dist/theme.css", mode)
     {
         return Some(reason);
     }
     if let Some(reason) =
-        check_bundled_css_fresh(repo_root, sources, BOOT_CSS_INPUTS, "ui/dist/boot.css", mode)
+        check_bundled_css_fresh(repo_root, sources, BOOT_CSS_INPUTS, "clients/web/dist/boot.css", mode)
     {
         return Some(reason);
     }
@@ -771,7 +771,7 @@ fn check_frontend_outputs_fresh(
                         changed_rels,
                         rel,
                         &sibling_prefix,
-                        Some("ui/dist/boot.js"),
+                        Some("clients/web/dist/boot.js"),
                         check_disk_mtimes,
                     );
                     let matched_pkg = pkg_prefix != sibling_prefix
@@ -780,7 +780,7 @@ fn check_frontend_outputs_fresh(
                             changed_rels,
                             rel,
                             &pkg_prefix,
-                            Some("ui/dist/boot.js"),
+                            Some("clients/web/dist/boot.js"),
                             check_disk_mtimes,
                         );
                     if !candidates.is_empty() && !matched_sibling && !matched_pkg {
@@ -890,7 +890,7 @@ fn check_frontend_outputs_fresh(
             let dist_bytes = fs::read(&dist_path).ok();
             if src_bytes.is_none() || src_bytes != dist_bytes {
                 return Some(format!(
-                    "`{rel}` differs from copied `{dist_rel}` (run `ui/scripts/build_frontend.sh`)"
+                    "`{rel}` differs from copied `{dist_rel}` (run `clients/web/scripts/build_frontend.sh`)"
                 ));
             }
         }
@@ -987,7 +987,7 @@ pub fn find_stale_frontend_output_with_plugin_roots(
 }
 
 /// Checks only hard on-disk frontend output defects after a frontend build exits 0: missing
-/// expected `dist/*.js` or `ui/dist/{asset_manifest.json,theme.css,boot.css}`, leftover outputs
+/// expected `dist/*.js` or `clients/web/dist/{asset_manifest.json,theme.css,boot.css}`, leftover outputs
 /// for deleted sources, or paired plugin CSS byte mismatches.
 pub fn find_post_build_frontend_defect(
     repo_root: &Path,
@@ -1170,13 +1170,14 @@ pub fn manifest_key_to_repo_rel(key: &str) -> Result<String, String> {
         return Err(format!("unsafe asset manifest key `{key}`"));
     }
     if segs.len() == 2 && PACKED_UI_DIST_FILES.contains(&segs[1]) {
-        return Ok(format!("ui/dist/{}", segs[1]));
+        return Ok(format!("clients/web/dist/{}", segs[1]));
     }
-    let (dir, name) = key.rsplit_once('/').ok_or_else(|| format!("invalid key `{key}`"))?;
+    let repo_key = format!("clients/web/{}", &key["ui/".len()..]);
+    let (dir, name) = repo_key.rsplit_once('/').ok_or_else(|| format!("invalid key `{key}`"))?;
     if name.ends_with(".js") {
         return Ok(format!("{dir}/dist/{name}"));
     }
-    Ok(key.to_string())
+    Ok(repo_key)
 }
 
 fn verify_regular_confined_file(canon_root: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -1229,7 +1230,7 @@ fn verify_manifest_entry_digest(
     Ok(())
 }
 
-/// Parses and validates `ui/dist/asset_manifest.json` under `root`, verifying schema version,
+/// Parses and validates `clients/web/dist/asset_manifest.json` under `root`, verifying schema version,
 /// canonical `asset_manifest_hash` / `ui_version`, required boot assets (`ui/boot.js`,
 /// `ui/theme.css`), non-gallery safe keys, zero symlinks, and exact on-disk byte lengths and
 /// SHA-256 digests for every declared asset and `generated_docs` entry.
@@ -1274,7 +1275,7 @@ pub fn verify_asset_manifest(root: &Path) -> Result<VerifiedAssetManifest, Strin
         if !is_safe_segment(doc_name) || !ALLOWED_UI_DIST_FILES.contains(&doc_name.as_str()) {
             return Err(format!("forbidden generated_docs entry `{doc_name}`"));
         }
-        let rel = format!("ui/dist/{doc_name}");
+        let rel = format!("clients/web/dist/{doc_name}");
         verify_manifest_entry_digest(&canon_root, doc_name, &rel, entry)?;
     }
     Ok(VerifiedAssetManifest {
@@ -1398,7 +1399,7 @@ fn collect_shell_dist_modules(
     canon_root: &Path,
     out: &mut BTreeMap<String, PathBuf>,
 ) -> Result<(), String> {
-    let shell_dir = canon_root.join("ui/shell");
+    let shell_dir = canon_root.join("clients/web/shell");
     if !ensure_no_symlink_dir(&shell_dir)? {
         return Ok(());
     }
@@ -1424,7 +1425,7 @@ fn collect_shell_dist_modules(
         if !fmeta.is_file() || !is_shell_module_dist_js_name(name) {
             continue;
         }
-        let rel = format!("ui/shell/dist/{name}");
+        let rel = format!("clients/web/shell/dist/{name}");
         if fmeta.len() > MAX_STAGED_ASSET_BYTES {
             return Err(format!(
                 "UI asset `{rel}` exceeds {MAX_STAGED_ASSET_BYTES}-byte limit ({} bytes)",
@@ -1452,12 +1453,14 @@ fn collect_allowlisted_assets(
     }
     let mut files = BTreeMap::new();
     for name in ALLOWED_UI_DIST_FILES {
-        collect_exact_file(&canon_root, &format!("ui/dist/{name}"), &mut files)?;
+        collect_exact_file(&canon_root, &format!("clients/web/dist/{name}"), &mut files)?;
     }
-    collect_exact_file(&canon_root, "ui/static/manifest.webmanifest", &mut files)?;
-    if ensure_no_symlink_dir(&canon_root.join("ui"))? {
+    collect_exact_file(&canon_root, "clients/web/static/manifest.webmanifest", &mut files)?;
+    if ensure_no_symlink_dir(&canon_root.join("clients"))?
+        && ensure_no_symlink_dir(&canon_root.join("clients/web"))?
+    {
         for sub in ALLOWED_UI_SUBDIRS {
-            let rel = format!("ui/{sub}");
+            let rel = format!("clients/web/{sub}");
             collect_allowlisted_tree(&canon_root, &canon_root.join(&rel), &rel, &mut files)?;
         }
         collect_shell_dist_modules(&canon_root, &mut files)?;

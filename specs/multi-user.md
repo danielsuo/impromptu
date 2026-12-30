@@ -8,12 +8,12 @@ updated: 2026-12-30
 # Multi-User & Multi-Store Coordination
 
 > **Architecture note (2026-12-30):** Following the Option B cutover
-> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
-> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
+> static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
 > Store HTTP/SSE lives in `packages/store_http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
-> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
+> `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 **Status:** Active (`OD-1`..`OD-8` locked to their recommended defaults;
 `M0`–`M3`, `M4.2`–`M4.3`, `M5.1`, `M5.3` landed; `M4.1` partial; `M5.2` & `M6`
@@ -146,7 +146,7 @@ All three supported deployments compose the same primitives:
     is an authenticated principal; `[ui].allow_unauthenticated` is forbidden
     when `TenancyMode::MultiUser` is active.
 -   **No runtime edits in this slice:** `0 LOC` in `core/`, `imp/`, `packages/`,
-    `ui/`, `mobile/`, and `tools/verify/`.
+    `clients/web/`, `clients/mobile/`, and `tools/verify/`.
 
 ### 1.3 MECE Boundaries With Sibling Specifications
 
@@ -283,27 +283,27 @@ All three supported deployments compose the same primitives:
         `MergeTrainCoordinator` in `packages/flywheel/src/`; `NetPluginConfig`
         and `SafeNet` in `packages/net/src/`; `UsageEventRecord` in
         `packages/telemetry/src/usage_events_store.rs`.
--   **UI server, client cache & mobile (`ui/`, `packages/workbench/ui/`,
-    `mobile/`):**
+-   **UI server, client cache & mobile (`clients/web/`, `packages/workbench/ui/`,
+    `clients/mobile/`):**
     -   `MountedStore`, `GET /api/stores`, `POST /api/store`, `?store_id=`
         routing, and `GET /api/state?stores=...` tagging rows with `store_id`
-        (`ui/src/multistore.rs`); multi-store `GET /api/events?stores=...` with
-        per-store cursors and viewer-keyed `chrome_summary` (`ui/src/sse.rs`);
-        viewer-hashed `DomainRevTable` overlays (`ui/src/rev_table.rs`);
-        `ViewerIdentity` (`ui/src/api_tasks_view.rs`).
+        (`clients/web/src/multistore.rs`); multi-store `GET /api/events?stores=...` with
+        per-store cursors and viewer-keyed `chrome_summary` (`clients/web/src/sse.rs`);
+        viewer-hashed `DomainRevTable` overlays (`clients/web/src/rev_table.rs`);
+        `ViewerIdentity` (`clients/web/src/api_tasks_view.rs`).
     -   `trusted_proxy_middleware`, Bearer-only CORS, CSRF checks, and
         `x-impromptu-principal` pinning for `AuthContext::Device`
-        (`ui/src/auth.rs`); Store-isolated `0600` `<auth_dir>/devices.db` with
+        (`clients/web/src/auth.rs`); Store-isolated `0600` `<auth_dir>/devices.db` with
         `DeviceScope::{Owner, ReadOnly}`, rotating refresh tokens, 15-minute
         `imp_ui_session`, and 2 s SSE revocation polling
-        (`ui/src/device_auth.rs`).
-    -   Client IndexedDB (`ui/core/idb.ts`) and draft storage
+        (`clients/web/src/device_auth.rs`).
+    -   Client IndexedDB (`clients/web/core/idb.ts`) and draft storage
         (`packages/workbench/ui/offline_cache.ts`,
         `imp-wb-v2:<instanceId>:<principalHash>:<storeId>:drafts`) already
         partitioned by `(instanceId, principalHash, storeId)`, with matching
         `PrincipalHash` in
-        `mobile/ios/Sources/ImpromptuIOSCore/InstanceRegistry.swift` and
-        client-side PKCE scaffolding in `mobile/ios/App/SSOAuthController.swift`
+        `clients/mobile/ios/Sources/ImpromptuIOSCore/InstanceRegistry.swift` and
+        client-side PKCE scaffolding in `clients/mobile/ios/App/SSOAuthController.swift`
         targeting `/api/auth/oidc/start`.
 
 ### 2.2 Concrete Gaps at `HEAD`
@@ -347,7 +347,7 @@ All three supported deployments compose the same primitives:
         `resolve_http_caller` trusts client-supplied `x-impromptu-principal` and
         otherwise returns `human_caller()` (`"human:owner"`), while
         `PROXY_USER_HEADERS` supply display/viewer hints rather than verified
-        login principals (`ui/src/auth.rs`). Server-side `/api/auth/oidc/*`,
+        login principals (`clients/web/src/auth.rs`). Server-side `/api/auth/oidc/*`,
         trusted-proxy login, Tailscale `whois`, and user invites do not exist.
     -   `ProtectedWrites` (`packages/store/src/policy.rs`) sets `is_privileged =
         is_store || is_human`, letting *any* `human:*` (including `Member` and
@@ -362,7 +362,7 @@ All three supported deployments compose the same primitives:
         `visibility:owner_only`, lets any `*is_human` bypass `blobs/` and
         `artifacts/` prefix confinement in `authorize_file_read` and
         `authorize_file_write_noclobber`, and does not enforce `channel_acls` on
-        reads or watches (`packages/store/src/rpc_server/auth.rs`). `ui/src`
+        reads or watches (`packages/store/src/rpc_server/auth.rs`). `clients/web/src`
         connects as admin/in-process (`AllowAll`), checks `visibility:*` only in
         selected feed/rev paths (`feed_cache.rs`, `rev_classify.rs`), and does
         not enforce `channel_acls` across
@@ -376,7 +376,7 @@ All three supported deployments compose the same primitives:
         any key present in `MultiUser.members`), and
         `TrustedContext::effective_role` clamps `Admin` under `Request`
         (`packages/services/src/rbac.rs`).
-        `resolve_ui_trusted_context` (`ui/src/api.rs`),
+        `resolve_ui_trusted_context` (`clients/web/src/api.rs`),
         `build_control_authorizer` (`imp/src/wiring/store_swarm.rs`), and
         `build_agent_trusted_context` (`imp/src/wiring.rs`) all load static
         `RbacConfig` rather than per-Store membership, fall back to
@@ -397,8 +397,8 @@ All three supported deployments compose the same primitives:
     `packages/knowledge/src/tools.rs`,
     `packages/flywheel/src/{config,lib,source}.rs`, `imp/src/wiring.rs`,
     `imp/src/wiring/store_swarm.rs`, and
-    `ui/src/{api_reactions,api_settings,api_tasks_view}.rs` plus
-    `ui/src/{tasks_pipeline,flywheel_index}.rs` (and
+    `clients/web/src/{api_reactions,api_settings,api_tasks_view}.rs` plus
+    `clients/web/src/{tasks_pipeline,flywheel_index}.rs` (and
     `external_pause_state_ids` in `packages/swarm/src/task_dispatch.rs`).
     `ReviewGate` and `check_not_self_approver` (in both
     `packages/swarm/src/review_gate.rs` and `packages/tasks/src/review.rs`)
@@ -415,7 +415,7 @@ All three supported deployments compose the same primitives:
 7.  **No unified Shared-spaces UI, space filter, or Linked Workbenches:** `POST
     /api/store` mutates process-global `AppState.active` for all connected
     browsers and rejects `store` in `POST /api/reply` body
-    (`ui/src/{multistore,api}.rs`). `packages/workbench/ui/` never consumes
+    (`clients/web/src/{multistore,api}.rs`). `packages/workbench/ui/` never consumes
     `mounted_stores` or `/api/stores`, has no unified multi-space feed/tasks/
     Brief/Approvals merge, shared-space row/composer indicators, `?store=` space
     filter, outbound Linked Workbenches, `human` `@mention` kind (`mentions.ts`
@@ -939,19 +939,19 @@ Authentication separates **UI session auth** (human <-> `impromptu-ui`) from
 **Store session auth** (client/UI/agent <-> Shared Store `store/*` gateway):
 
 1.  **Supported human authentication modes** (advertised in `GET
-    /.well-known/impromptu` `auth_modes`, `ui/src/server.rs`):
+    /.well-known/impromptu` `auth_modes`, `clients/web/src/server.rs`):
     -   **`oidc` `[planned]`:** Authorization Code + PKCE (S256) against any
         standard OIDC issuer (`[ui.auth.oidc]`: `issuer_url`, `client_id`,
         optional `client_secret` via `secrets.vault`, `allowed_domains` /
         `allowed_groups`, `claim_handle`), serving
         `/api/auth/oidc/{start,callback}` for both web browsers and native
         mobile (`ASWebAuthenticationSession` / Custom Tabs, aligning with
-        `mobile/ios/App/SSOAuthController.swift`). Verified `(iss, sub)` maps to
+        `clients/mobile/ios/App/SSOAuthController.swift`). Verified `(iss, sub)` maps to
         `human:<id>` and mints a revocable session or device token pair.
     -   **`trusted_proxy` `[planned]`:** Opt-in `[ui.auth.proxy]` accepting a
         configured verified header (e.g., `X-Auth-Request-Email` or signed JWT
         assertion header) **only** when `TrustedProxy(true)` matches
-        `[ui].trusted_proxies` (`ui/src/auth.rs`). Without `[ui.auth.proxy]`,
+        `[ui].trusted_proxies` (`clients/web/src/auth.rs`). Without `[ui.auth.proxy]`,
         `PROXY_USER_HEADERS` remain non-authoritative.
     -   **`tailscale` `[planned]`:** Opt-in Tailscale identity mode (extending
         [`tailscale.md`](tailscale.md) M3): requires `tailscaled` Unix-socket
@@ -960,7 +960,7 @@ Authentication separates **UI session auth** (human <-> `impromptu-ui`) from
         `Tailscale-Funnel-Request`. Raw `Tailscale-User-*` headers over
         unverified TCP are never trusted as sole auth.
     -   **`device_pair` (landed, widened for multi-user):** Single-use QR /
-        8-char Crockford pairing (`ui/src/device_auth.rs`) binds each paired
+        8-char Crockford pairing (`clients/web/src/device_auth.rs`) binds each paired
         device to a specific `principal = "human:<id>"` and a role-clamped
         `DeviceScope` (`Full` — clamped to the member's live Store role,
         aliasing legacy `Owner` in single-user — or `ReadOnly`).
@@ -1016,7 +1016,7 @@ Each Shared Store persists its authoritative roster in `store_members`
 `[planned]` (`pk = principal`, `external_iss`, `external_sub`, `role`, `status:
 active|suspended|revoked`, `invited_by`, `joined_at_ms`, `updated_at_ms`),
 restricted to Store `Owner`/`Admin` writes and loaded per-Store (replacing the
-single process-global `RbacConfig.tenancy` lookup in `ui/src/api.rs`).
+single process-global `RbacConfig.tenancy` lookup in `clients/web/src/api.rs`).
 `TenancyMode::SingleUser` remains untouched for `personal` Stores.
 
 Role matrix on a Shared Store (`PrincipalRole` in
@@ -1149,7 +1149,7 @@ Required refinements to `packages/services/src/rbac.rs` and
         channels granting `Guest` in `write_roles`), and
         `store/open_sibling("telemetry.db")` is restricted to `Owner`/`Admin`
         and authorized team telemetry writers.
-    -   **All `ui/src` HTTP, SSE & cache paths:** In multi-user mode, every
+    -   **All `clients/web/src` HTTP, SSE & cache paths:** In multi-user mode, every
         request executes against a viewer-scoped `Store` view (or equivalent
         `SessionReadPolicy` filter) across
         `/api/{state,feed,channels,threads/*,tasks*,inbox,agents}`,
@@ -1175,14 +1175,14 @@ the backward-compatible default in unconfigured `SingleUser` local Stores and
 rejecting it on `MultiUser` Stores):
 
 1.  **Commits & actors (`packages/store`, `packages/postgres_store`,
-    `ui/src`):**
+    `clients/web/src`):**
     Multi-user commits reject omitted/anonymous callers (`OMITTED_ACTOR` without
     authenticated `SessionIdentity::Principal`) and bare `"human"` headers
     (`resolve_http_caller`, `tasks/src/review.rs`). CLI migrations
     (`swarm/src/migrate.rs`, `tasks/src/tools.rs`, `channel_consolidate.rs`)
     require `--principal` (or `[identity].principal`) against Shared Stores.
 2.  **Waits, inbox & escalations (`packages/swarm`, `packages/services`,
-    `ui/src`):**
+    `clients/web/src`):**
     -   `waiting_human_tags_for_handles` (`swarm/src/waiting.rs`) and
         `waiting_sync.rs` resolve missing human targets to the thread/task's
         `initiating_principal` or explicit `to`/`assigned_to` human (or
@@ -1194,10 +1194,10 @@ rejecting it on `MultiUser` Stores):
         message's human author (or agent controller), not
         `DEFAULT_HUMAN_PRINCIPAL`.
     -   `ViewerHandles` (`packages/tasks/src/query.rs`) and `ViewerIdentity`
-        (`ui/src/api_tasks_view.rs`) construct an **empty** handle set in
+        (`clients/web/src/api_tasks_view.rs`) construct an **empty** handle set in
         multi-user mode and insert only the authenticated `human:<id>` (never
         `"owner"` or `"human"`), so Alice's `Needs You` badge and
-        `waiting_for_me_count` (`ui/src/sse.rs`) count strictly
+        `waiting_for_me_count` (`clients/web/src/sse.rs`) count strictly
         `waiting:human:alice` (plus `waiting:role:owner` / `waiting:role:admin`
         if she holds that role).
     -   `api_reactions.rs`, `read_markers.rs`, `conversation.rs`,
@@ -1264,7 +1264,7 @@ rejecting it on `MultiUser` Stores):
 ### 5.5 Three-Scope Settings & Preferences Split
 
 Settings split cleanly into three non-overlapping scopes (`SettingScope`
-`[planned]` in `packages/services/src/settings.rs` + `ui/src/api_settings.rs`):
+`[planned]` in `packages/services/src/settings.rs` + `clients/web/src/api_settings.rs`):
 
 1.  **User preferences (`user` scope — per `human:<id>`, never touches
     others):** Theme, color scheme, contrast, density, text scale, reduced
@@ -1305,7 +1305,7 @@ Settings split cleanly into three non-overlapping scopes (`SettingScope`
 -   *Abstraction call:* Reuse existing `<imp-popover>`, `<imp-menu>`,
     `<imp-badge>` (`20..24 px` neutral/semantic pill), `<imp-row>`,
     `<imp-sheet>` (mobile), `<imp-confirm-gate>`, `<imp-toast>`, and
-    `<imp-state-card>` from `ui/components/`; keep the space filter and Linked
+    `<imp-state-card>` from `clients/web/components/`; keep the space filter and Linked
     Workbench launcher in `packages/workbench/ui/` and feed active space filter
     +
     per-item `storeId` through the existing `[[ui.pages]]` runtime context
@@ -1334,7 +1334,7 @@ A. Single Unified Workbench          RECOMMENDED        One Chat, Brief, Tasks,
                                                         isolation underneath.
 B. Focused Single-Space View         SUPPORTED via      Narrows the whole tab to
    (whole-workbench filter via       ?store=<alias>     Personal or one <Space>
-   ui/src/multistore.rs + multi-tab) filter & new tab   (invisible at N=1; two
+   clients/web/src/multistore.rs + multi-tab) filter & new tab   (invisible at N=1; two
                                                         browser tabs can pin
                                                         ?store=personal and
                                                         ?store=team-core; views
@@ -1437,11 +1437,11 @@ parameter).
         url, pairing_secret? }` adds it to the space filter popover, Omnibox,
         and canonical cross-workbench deep-link handler
         (`https://team.example.org/?view=tasks&task=task-42`), aligning cleanly
-        with `InstanceRegistry.instances` in `mobile/src/registry.ts` (line 98).
+        with `InstanceRegistry.instances` in `clients/mobile/src/registry.ts` (line 98).
         Clicking opens `url` in a new tab (`rel="noopener noreferrer"`) with
         **zero** cross-origin cookie, token, or CORS sharing in browser JS; if
         the user explicitly pairs a `ReadOnly` badge token in `secrets.vault`,
-        the local `ui/src` server (never browser JS) `MAY` poll a bounded
+        the local `clients/web/src` server (never browser JS) `MAY` poll a bounded
         summary (`waiting_for_me_count`, >= 60 s interval) to render a passive
         count pill.
     -   **`0 ms` instant filter & unified live stream:** Keeps one multiplexed
@@ -1549,7 +1549,7 @@ parameter).
 
 1.  **Hard per-space storage isolation (invisible plumbing, strict walls):**
     Every attached Store still maintains its own `IdbStorage` and `DraftStore`
-    partition keyed by `(instanceId, principalHash, storeId)` (`ui/core/idb.ts`,
+    partition keyed by `(instanceId, principalHash, storeId)` (`clients/web/core/idb.ts`,
     `packages/workbench/ui/offline_cache.ts`), with `principalHash` derived from
     server-verified `viewer_principal` (`human:alice`), and every in-memory SWR
     record, selection, and draft keyed by `(storeId, targetId)`. Focusing a
@@ -1642,9 +1642,9 @@ optional `imp state` top-level alias):
     unattached external Impromptu URLs (`Add link`, `Pair unread badge`,
     `Remove`) for one-click new-tab jump from the space filter and Omnibox.
 
-### 6.7 Native Mobile & PWA Composition (`mobile/`)
+### 6.7 Native Mobile & PWA Composition (`clients/mobile/`)
 
--   **Zone A vs. Zone B separation:** Zone A (`mobile/src/registry.ts`,
+-   **Zone A vs. Zone B separation:** Zone A (`clients/mobile/src/registry.ts`,
     `InstanceRegistry.swift`) manages **paired Impromptu servers** (typically
     one entry: Alice's personal instance over Tailscale/HTTPS, whose Zone B
     already renders her unified **Personal** + attached **Shared spaces** and
@@ -1703,7 +1703,7 @@ TH-4  Privilege escalation via   Server-stamped CommitMeta clamps provenance
                                  is_privileged to store/owner & enforces
                                  self_pk_tables + all PRIVILEGED_ROLE_TAGS.
 TH-5  Restricted channel, node,  SessionReadPolicy + SessionScopedBackend and
-      file_action, blob, or CAS  all ui/src routes/SSE/caches enforce owner &
+      file_action, blob, or CAS  all clients/web/src routes/SSE/caches enforce owner &
       version-probe leak.        channel_acls (Guest default deny) +
                                  viewer_acl_hash ETags; file_action drops
                                  is_human bypass (blobs/ & artifacts/ only);
@@ -1832,8 +1832,8 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
 
 | Milestone | Scope | Status | Landed Surface / Notes |
 | --- | --- | --- | --- |
-| `M0.1` | Canonical viewer & wait-target identity | `landed` | `packages/swarm/src/{waiting,waiting_sync}.rs`, `packages/tasks/src/{query,review}.rs`, `ui/src/{api_tasks_view,sse}.rs` |
-| `M0.2` | Multi-user caller hygiene & dispatch pause | `landed` | `packages/store/`, `packages/swarm/`, `packages/tasks/`, `packages/knowledge/`, `packages/flywheel/`, `ui/src/` |
+| `M0.1` | Canonical viewer & wait-target identity | `landed` | `packages/swarm/src/{waiting,waiting_sync}.rs`, `packages/tasks/src/{query,review}.rs`, `clients/web/src/{api_tasks_view,sse}.rs` |
+| `M0.2` | Multi-user caller hygiene & dispatch pause | `landed` | `packages/store/`, `packages/swarm/`, `packages/tasks/`, `packages/knowledge/`, `packages/flywheel/`, `clients/web/src/` |
 | `M0.3` | Handle collision rules, `O(1)` `owned_by` & self-approval veto | `landed` | `packages/swarm/src/{actors,edges,review_gate,role_fork}.rs`, `packages/services/src/rbac/` |
 | `M1.1` | `WakeOrigin` & `TurnStoreScope` affinity + fair scheduling | `landed` | `packages/turn/src/engine.rs`, `packages/store/src/{adapter,tools,watcher}.rs`, `packages/swarm/` |
 | `M1.2` | OOP `turn_store` forwarding & domain/service tool parity | `landed` | `packages/turn/src/plugin/runtime/tool_proxy.rs`, `packages/store/src/tools.rs`, domain plugins |
@@ -1850,7 +1850,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
 | `M5.1` | Space filter, `?store=` URL, Linked Workbenches, write-safety & isolation | `landed` | `packages/workbench/{plugin.toml,ui/**}` |
 | `M5.2` | Unified multi-space Chat, Brief, Tasks, Approvals, Views & Flywheel | `in_progress` | Active across `packages/{swarm,tasks,views,diff,flywheel}/ui/**` |
 | `M5.3` | People & Agents roster, target-scoped `@mentions`, `Share...` & `Settings -> Spaces` | `landed` | `packages/workbench/{src/lib.rs,ui/**}` |
-| `M6.1` | Mobile multi-user auth, encrypted `route.store` push & per-space wipe | `pending` | `mobile/` & `ui/src/{auth,device_auth}.rs` |
+| `M6.1` | Mobile multi-user auth, encrypted `route.store` push & per-space wipe | `pending` | `clients/mobile/` & `clients/web/src/{auth,device_auth}.rs` |
 | `M6.2` | Multi-user load, `Owner`-only audit export & `TH-1`..`TH-10` soak | `in_progress` | `GET /api/v1/audit/export` (`packages/store_http/src/audit_export.rs`); load/security soak active |
 
 <!-- mdformat on -->
@@ -1909,7 +1909,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     preserve multi-human partial wait clearing. \
     *Owns:* `packages/swarm/src/{waiting,waiting_sync}.rs`,
     `packages/swarm/src/actor_bridge/escalation.rs`,
-    `packages/tasks/src/{query,review}.rs`, `ui/src/{api_tasks_view,sse}.rs`. \
+    `packages/tasks/src/{query,review}.rs`, `clients/web/src/{api_tasks_view,sse}.rs`. \
     *Oracle:* Integration test with `human:alice` and `human:bob`: Bob's wait
     never increments Alice's `Needs You` or
     `chrome_summary.waiting_for_me_count`; Alice replying clears only
@@ -1929,7 +1929,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     `packages/swarm/src/{channel_consolidate,task_dispatch}.rs`,
     `packages/tasks/src/tools.rs`, `packages/knowledge/src/tools.rs`,
     `packages/flywheel/src/{config,lib,source}.rs`,
-    `ui/src/{api_reactions,api_settings,tasks_pipeline,flywheel_index}.rs`. \
+    `clients/web/src/{api_reactions,api_settings,tasks_pipeline,flywheel_index}.rs`. \
     *Oracle:* Multi-user audit test asserting zero `human:owner`
     rows/tags/actors/state nodes created across full commit, migration, chat,
     reaction, read-marker, task, knowledge, and pipeline-pause lifecycle for
@@ -1946,7 +1946,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     `packages/swarm/src/actor_bridge/spawn_ext.rs`,
     `packages/tasks/src/review.rs`, `packages/diff/src/policy.rs`,
     `packages/services/src/{rbac,elevations,tool_access_aod,inbox}.rs`,
-    `ui/src/api_inbox.rs`. \
+    `clients/web/src/api_inbox.rs`. \
     *Oracle:* `human:alice--ops`, team `agent:alice--lead`, and colliding team
     `agent:alice` rejected; `agent:alice--rev` (and grandchild fork) approving
     `human:alice` or `agent:alice--w` -> `403 self-approval forbidden` in `O(1)`
@@ -2022,7 +2022,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     Personal`):** Implement `TwoWay` `team -> personal` capture and `OneWay`
     owner-confirmed `personal -> team` publish with `redact_secrets`, selective
     blob copy, and dual-Store audit events. \
-    *Owns:* `packages/swarm/src/tools.rs`, `ui/src/multistore.rs`. \
+    *Owns:* `packages/swarm/src/tools.rs`, `clients/web/src/multistore.rs`. \
     *Oracle:* Unconfirmed `personal -> team` denied; secret-bearing body
     rejected/redacted; private ancestor thread, `personal` memory, and
     unreferenced blobs excluded; both audit events record matching
@@ -2041,14 +2041,14 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     `Member`/`Admin` writes, `Admin` role preservation, and the narrow `Guest`
     allowlisted-channel message/reaction write path (keeping `Guest`
     `UntrustedData` and `guest_default_read = deny`); wire dynamic per-Store
-    `store_members` into `ui/src/api.rs`, `ActorBridge`, and
+    `store_members` into `clients/web/src/api.rs`, `ActorBridge`, and
     `ToolAccessRuntime` (plus optional `IC-1` in `imp/src/wiring.rs` and
     `imp/src/wiring/store_swarm.rs`); and enforce server-stamped `CommitMeta`
     provenance bounds (capping remote agent tokens at `<= Request` unless bound
     to a server owner-wake token). \
     *Owns:* `packages/store/src/{backend,policy,rpc_server/auth}.rs`,
     `packages/services/src/{rbac,tool_access,tool_access_aod}.rs`,
-    `packages/swarm/src/actor_bridge/mod.rs`, `ui/src/api.rs`. \
+    `packages/swarm/src/actor_bridge/mod.rs`, `clients/web/src/api.rs`. \
     *Oracle:* Exhaustive `(role x provenance x op/table/tag)` matrix: non-owner
     `human:*` denied `PRIVILEGED_ROLE_TAGS`, foreign `watcher_cursors`,
     `node.owner` takeover, and protected IDs; `Guest` denied default channels
@@ -2062,12 +2062,12 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     compiled `channel_acls` (`guest_default_read = deny`) + blob-reference
     predicates into `SessionReadPolicy` / `SessionScopedBackend`, and apply
     viewer-scoped Store filtering + `viewer_acl_hash` cache/ETag keys across
-    every `ui/src` route and SSE stream. \
+    every `clients/web/src` route and SSE stream. \
     *Owns:* `packages/store/src/{policy,rpc_server/auth}.rs`,
     `packages/services/src/rbac.rs`,
-    `ui/src/{api,api_feed,feed_cache,api_tasks,tasks_cache,api_inbox}.rs`,
-    `ui/src/{api_threads,api_blobs,multistore,sse,rev_table,boot_seed}.rs`,
-    `ui/src/{views_rpc,diff_rpc}.rs`. \
+    `clients/web/src/{api,api_feed,feed_cache,api_tasks,tasks_cache,api_inbox}.rs`,
+    `clients/web/src/{api_threads,api_blobs,multistore,sse,rev_table,boot_seed}.rs`,
+    `clients/web/src/{views_rpc,diff_rpc}.rs`. \
     *Oracle:* Differential probe suite across all `store/*` RPCs (including
     `file_action` outside `blobs/`/`artifacts/` by `Member`/`Owner`), `/api/*`,
     `/api/events`, and `If-None-Match` ETags verifying `Guest` and excluded
@@ -2078,7 +2078,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     `check_state_namespace`) and `GET/PATCH /api/stores/{store_id}/settings`,
     keeping `/api/settings{,/raw}` host-operator-only. \
     *Owns:* `packages/services/src/settings.rs`,
-    `ui/src/{api_settings,multistore}.rs`. \
+    `clients/web/src/{api_settings,multistore}.rs`. \
     *Oracle:* `Member` updates own theme/shortcuts without mutating Alice's
     prefs or `config.toml`, gets `403` on `/api/settings/raw` and Store settings
     PATCH; `Admin` updates space `display_name` and `channel_acls`.
@@ -2092,7 +2092,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     role-clamped `Full | ReadOnly`, add `/api/auth/oidc/{start,callback}`,
     opt-in `[ui.auth.proxy]`, and Unix-socket `tailscaled` `whois` identity
     mapping (rejecting `Tailscale-Funnel-Request`). \
-    *Owns:* `ui/src/{auth,device_auth,server,settings}.rs`,
+    *Owns:* `clients/web/src/{auth,device_auth,server,settings}.rs`,
     `packages/net/src/`. \
     *Oracle:* Mock-OIDC PKCE flow (web + mobile redirect), spoofed proxy/TCP
     Tailscale/principal header rejection tests, Funnel rejection test, and
@@ -2110,7 +2110,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     *Owns:* `packages/store_http/`,
     `packages/store/src/{rpc_server,rpc_server/auth,bin/impromptu_store}.rs`,
     `packages/postgres_store/src/server.rs`, `packages/services/src/secrets.rs`,
-    `ui/src/{auth,device_auth,multistore}.rs`. \
+    `clients/web/src/{auth,device_auth,multistore}.rs`. \
     *Oracle:* `cargo tree -p impromptu_store --no-default-features` retains zero
     HTTP/TLS/SQLite deps; two independent instances (`alice`, `bob`) join one
     PostgreSQL Shared Store via single-use invites, attach `agent:alice--lead`,
@@ -2150,7 +2150,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     to `UsageEventRecord` + rollups and enforce `team_or_deny` /
     `personal_capped` in `packages/models` + Observatory visibility rules. \
     *Owns:* `packages/telemetry/src/{events,usage_events_store,rollups/mod}.rs`,
-    `packages/models/src/policy.rs`, `ui/src/api_observatory_usage.rs`. \
+    `packages/models/src/policy.rs`, `clients/web/src/api_observatory_usage.rs`. \
     *Oracle:* Teammate wake blocked under `team_or_deny` without team key,
     capped at exact budget under `personal_capped`, billed to `team` with team
     key, and personal telemetry invisible on Shared Store `/api/observatory/*`.
@@ -2170,8 +2170,8 @@ multi-store mounts right after `M2.2`).
     `computePrincipalHash`, `(storeId, targetId)` draft/outbox/SWR isolation and
     unified `Drafts`, per-space offline/expired/revoked states, and retirement
     of global `POST /api/store` switching (zero "Store" jargon in UI copy). \
-    *Owns:* `ui/src/{api,multistore,settings}.rs`,
-    `ui/core/host/{store,sse_worker}.ts`, `packages/workbench/plugin.toml`,
+    *Owns:* `clients/web/src/{api,multistore,settings}.rs`,
+    `clients/web/core/host/{store,sse_worker}.ts`, `packages/workbench/plugin.toml`,
     `packages/workbench/ui/{topbar,bottombar,pages,omnibox,drafts}.ts`,
     `packages/workbench/ui/{offline_cache,construct_host,shell}.ts`. \
     *Oracle:* CDP suite at `1440x900`, `443x862`, and `375x812`: `0` filter
@@ -2190,7 +2190,7 @@ multi-store mounts right after `M2.2`).
     Diff, plus Personal-default + summary-pill jump on Agents and Flywheel —
     keeping Personal rows unbadged and shared rows badged with one `20..24 px`
     `👥 <Space>` `<imp-badge>`. \
-    *Owns:* `ui/src/{api_feed,api_tasks,api_inbox,sse,views_rpc,diff_rpc}.rs`,
+    *Owns:* `clients/web/src/{api_feed,api_tasks,api_inbox,sse,views_rpc,diff_rpc}.rs`,
     `packages/swarm/ui/{channels,feed,agents}.ts`, `packages/tasks/ui/`,
     `packages/views/ui/`, `packages/diff/ui/`, `packages/flywheel/ui/`,
     `packages/workbench/ui/approvals.ts`. \
@@ -2207,7 +2207,7 @@ multi-store mounts right after `M2.2`).
     detail-header member/access popover + `Share...` `<imp-confirm-gate>`, and
     lazy `Settings -> Spaces` (Create, Join, Members, Channels, My agents,
     Linked workbenches). \
-    *Owns:* `ui/src/api_presence.rs`, `packages/swarm/ui/agents.ts`,
+    *Owns:* `clients/web/src/api_presence.rs`, `packages/swarm/ui/agents.ts`,
     `packages/workbench/ui/{mentions,omnibox,settings}.ts`. \
     *Oracle:* Roundtrip CDP + bundle-ratchet test
     (`tools/verify/perf_ratchet.sh`
@@ -2228,8 +2228,8 @@ multi-store mounts right after `M2.2`).
     Zone A `instances` with Zone B Linked Workbenches, and purge revoked
     `storeId` cache/push state without disturbing `Personal` or sibling
     `pairing_id`s. \
-    *Owns:* `mobile/src/{registry,pairing,controller}.ts`, `mobile/ios/`,
-    `ui/src/{auth,device_auth}.rs`. \
+    *Owns:* `clients/mobile/src/{registry,pairing,controller}.ts`, `clients/mobile/ios/`,
+    `clients/web/src/{auth,device_auth}.rs`. \
     *Oracle:* SwiftPM + Zone A/B tests verifying dual-account same-host pairing,
     OIDC login, `/?store=team-core` deep link, zero `store_id`/target bytes in
     outer `e2ee` and `wake` relay envelopes, and single-space revocation wipe.
@@ -2241,7 +2241,7 @@ multi-store mounts right after `M2.2`).
     *Owns:* `packages/store_http/src/audit_export.rs`,
     `packages/store_http/tests/audit_export_test.rs`,
     `packages/postgres_store/tests/`, `packages/services/tests/`,
-    `packages/swarm/tests/`, `ui/src/*_test.rs`, `specs/multi-user.md`. \
+    `packages/swarm/tests/`, `clients/web/src/*_test.rs`, `specs/multi-user.md`. \
     *Oracle:* Zero cross-store or cross-ACL leaks under fuzz/chaos, zero
     duplicate dispatches, `Owner`-only secret-free JSON/NDJSON audit export,
     and `specs/multi-user.md` promoted to `landed` once `M6.1`–`M6.2` land.

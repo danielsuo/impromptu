@@ -4865,6 +4865,7 @@ pub(crate) fn is_fast_path_shared_boundary_path(raw: &str, scope_repos: &[String
     const BOUNDARY_PREFIXES: &[&str] = &[
         ".cargo",
         "agents",
+        "clients/web",
         "core",
         "imp",
         "packages/agents",
@@ -4874,7 +4875,6 @@ pub(crate) fn is_fast_path_shared_boundary_path(raw: &str, scope_repos: &[String
         "packages/store_http",
         "packages/turn",
         "tools/verify",
-        "ui",
     ];
     BOUNDARY_PREFIXES.iter().any(|pfx| {
         rel == *pfx || rel.strip_prefix(pfx).is_some_and(|rest| rest.starts_with('/'))

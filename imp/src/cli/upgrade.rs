@@ -140,7 +140,7 @@ pub enum UpgradeCommand {
         /// Expected candidate version string checked against `--version` / `--build-info`.
         #[arg(long = "expected-version")]
         expected_version: Option<String>,
-        /// Skip running `ui/scripts/build_frontend.sh` in source-build mode.
+        /// Skip running `clients/web/scripts/build_frontend.sh` in source-build mode.
         #[arg(long = "skip-frontend")]
         skip_frontend: bool,
         /// Skip the ephemeral `imp state --http` canary probe (checksum + `--version` still run).

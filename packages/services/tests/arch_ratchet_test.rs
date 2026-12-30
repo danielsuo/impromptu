@@ -45,10 +45,10 @@ fn build_clean_fixture() -> TempDir {
     );
 
     write(
-        &r.join("ui/Cargo.toml"),
+        &r.join("clients/web/Cargo.toml"),
         "[package]\nname = \"impromptu_ui\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../core\" }\n",
     );
-    write(&r.join("ui/src/lib.rs"), "pub fn ui() {}\n");
+    write(&r.join("clients/web/src/lib.rs"), "pub fn ui() {}\n");
 
     write(
         &r.join("tools/eval/Cargo.toml"),
@@ -269,7 +269,7 @@ fn g6_missing_x_section_fails_ratchet() {
 fn g7_hardcoded_ui_table_allowlist_fails_ratchet() {
     let dir = build_clean_fixture();
     write(
-        &dir.path().join("ui/src/api_extra.rs"),
+        &dir.path().join("clients/web/src/api_extra.rs"),
         "fn is_sibling_table(table: &str) -> bool { table == \"alpha_items\" }\n",
     );
     let rep = check(dir.path());
@@ -970,7 +970,7 @@ fn g10_ui_plugin_dep_regression_fails_ratchet_without_loc_limits() {
     let big = "pub fn line() {}\n".repeat(2505);
     write(&dir.path().join("packages/alpha/src/big.rs"), &big);
     write(
-        &dir.path().join("ui/src/api_domain.rs"),
+        &dir.path().join("clients/web/src/api_domain.rs"),
         "pub fn api() {}\n",
     );
     let rep_loc = check(dir.path());
@@ -978,7 +978,7 @@ fn g10_ui_plugin_dep_regression_fails_ratchet_without_loc_limits() {
     assert!(rep_loc.metrics.iter().all(|m| !m.id.contains("loc")));
 
     write(
-        &dir.path().join("ui/Cargo.toml"),
+        &dir.path().join("clients/web/Cargo.toml"),
         "[package]\nname = \"impromptu_ui\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../core\" }\nimpromptu_ui_assets = { path = \"embedded_assets\", optional = true }\nimpromptu_ui_manifest = { path = \"manifest\" }\n",
     );
     let rep_leaf = check(dir.path());
@@ -986,7 +986,7 @@ fn g10_ui_plugin_dep_regression_fails_ratchet_without_loc_limits() {
     assert_eq!(metric(&rep_leaf, "ui_plugin_dep_count"), 0);
 
     write(
-        &dir.path().join("ui/Cargo.toml"),
+        &dir.path().join("clients/web/Cargo.toml"),
         "[package]\nname = \"impromptu_ui\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../core\" }\nimpromptu_ui_manifest = { path = \"manifest\" }\nimpromptu_alpha = { path = \"../plugins/alpha\" }\n",
     );
     let rep = check(dir.path());
@@ -1223,14 +1223,14 @@ fn render_arch_text_respects_metric_direction_up() {
 fn mobile_is_recognized_as_oss_top_level_not_downstream_stack() {
     let dir = build_clean_fixture();
     let r = dir.path();
-    // Even if mobile/ contains a plugins/ subdir (e.g. native host plugin code),
-    // discover_stack_dirs must treat mobile/ as an OSS top-level dir, not a stack layer.
+    // Even if clients/mobile/ contains a plugins/ subdir (e.g. native host plugin code),
+    // discover_stack_dirs must treat clients/ as an OSS top-level dir, not a stack layer.
     write(
-        &r.join("mobile/plugins/instance_view/src/lib.rs"),
+        &r.join("clients/mobile/plugins/instance_view/src/lib.rs"),
         "pub fn native_bridge() {}\n",
     );
     write(
-        &r.join("mobile/plugins/instance_view/Cargo.toml"),
+        &r.join("clients/mobile/plugins/instance_view/Cargo.toml"),
         "[package]\nname = \"instance_view\"\nversion = \"0.1.0\"\n",
     );
     let rep = run_arch_check(&ArchCheckOptions {
@@ -1243,8 +1243,8 @@ fn mobile_is_recognized_as_oss_top_level_not_downstream_stack() {
     assert!(
         rep.violations
             .iter()
-            .all(|v| !v.path.starts_with("mobile/")),
-        "mobile/ was misclassified as a downstream stack dir: {:?}",
+            .all(|v| !v.path.starts_with("clients/")),
+        "clients/ was misclassified as a downstream stack dir: {:?}",
         rep.violations
     );
 }

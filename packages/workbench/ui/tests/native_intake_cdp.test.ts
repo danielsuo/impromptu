@@ -17,7 +17,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(TEST_DIR, '..');
@@ -361,7 +361,7 @@ describe('Native intake & voice recorder CDP (Workbench + Zone A)', () => {
     const tmpDir = mkdtempSync(join(resolveTmpParent(), 'imp-ni-cdp-'));
     const zaDist = join(tmpDir, 'za-dist');
     const zaWww = join(tmpDir, 'za-www');
-    execFileSync(resolve(REPO_ROOT, 'mobile/scripts/sync_web.sh'), ['--dist', zaDist, '--out', zaWww], {
+    execFileSync(resolve(REPO_ROOT, 'clients/mobile/scripts/sync_web.sh'), ['--dist', zaDist, '--out', zaWww], {
       cwd: REPO_ROOT,
       stdio: 'pipe',
     });
@@ -372,7 +372,7 @@ describe('Native intake & voice recorder CDP (Workbench + Zone A)', () => {
     const commits: Array<Record<string, unknown>> = [];
     const failedCommits: Array<Record<string, unknown>> = [];
     let failNextCommit = false;
-    const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+    const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
       .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css' && f !== 'diff_view.css')
       .sort();
 
@@ -473,7 +473,7 @@ ${['shell', 'topbar', 'bottombar', 'omnibox', 'settings', 'feedback'].map((c) =>
         }
         if (p === '/manifest.webmanifest') {
           res.writeHead(200, { 'content-type': MIME['.webmanifest']! });
-          res.end(readFileSync(resolve(REPO_ROOT, 'ui/static/manifest.webmanifest')));
+          res.end(readFileSync(resolve(REPO_ROOT, 'clients/web/static/manifest.webmanifest')));
           return;
         }
         if (p === '/favicon.ico' || p === '/favicon.svg') {
@@ -541,8 +541,8 @@ ${['shell', 'topbar', 'bottombar', 'omnibox', 'settings', 'feedback'].map((c) =>
           const sub = coreM[2]!;
           const slash = sub.lastIndexOf('/');
           const fp = slash >= 0
-            ? resolve(REPO_ROOT, 'ui', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
-            : resolve(REPO_ROOT, 'ui', coreM[1]!, 'dist', sub);
+            ? resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
+            : resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, 'dist', sub);
           if (sub.endsWith('.js') && existsSync(fp)) { res.writeHead(200, { 'content-type': MIME['.js']! }); res.end(readFileSync(fp)); return; }
         }
         const wbM = /^\/plugin-assets\/workbench\/[0-9a-f]{16}\/ui\/dist\/(.+)$/.exec(p);
@@ -552,7 +552,7 @@ ${['shell', 'topbar', 'bottombar', 'omnibox', 'settings', 'feedback'].map((c) =>
           if (sub.endsWith('.js') && existsSync(fp)) { res.writeHead(200, { 'content-type': MIME['.js']! }); res.end(readFileSync(fp)); return; }
         }
         if (p.startsWith('/ui/') || p.startsWith('/packages/workbench/ui/')) {
-          const fp = resolve(REPO_ROOT, p.slice(1));
+          const fp = resolve(REPO_ROOT, p.startsWith('/ui/') ? `clients/web/${p.slice(4)}` : p.slice(1));
           if (fp.startsWith(REPO_ROOT) && existsSync(fp)) {
             res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
             res.end(readFileSync(fp));

@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '../../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -50,7 +50,7 @@ const g = globalThis as Record<string, unknown>;
 if (!g['HTMLElement']) g['HTMLElement'] = class {};
 if (!g['customElements']) g['customElements'] = { get: () => undefined, define: () => {} };
 
-import type { NodeRecord } from '../../../../ui/core/state.ts';
+import type { NodeRecord } from '../../../../clients/web/core/state.ts';
 import type { ClassifiedAgent } from '../graph.ts';
 
 function makeMiniDom() {

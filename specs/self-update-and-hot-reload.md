@@ -22,12 +22,12 @@ Impromptu's decoupled triad (`imp state`, `imp ui`,
 `packages/turn/src/durable_journal.rs`,
 `packages/agents/src/{command_loop,queued_inputs}.rs`,
 `imp/src/{supervise,host_commands,ui_static,store_server}.rs`,
-`imp/src/cli/{mod,lifecycle,setup,upgrade}.rs`, and `mobile/src/ui_bundle.ts`;
-references below to pre-cutover `ui/src/{hot_reload,upgrade,api_ops,server}.rs`
+`imp/src/cli/{mod,lifecycle,setup,upgrade}.rs`, and `clients/mobile/src/ui_bundle.ts`;
+references below to pre-cutover `clients/web/src/{hot_reload,upgrade,api_ops,server}.rs`
 are historical). Remaining unshipped items are marked `[planned]`.
 
 **Conventions:** `MUST`, `MUST NOT`, `SHOULD`, and `MAY` follow RFC 2119.
-Terminology follows the current `HEAD` layout (`core/`, `imp/`, `ui/`,
+Terminology follows the current `HEAD` layout (`core/`, `imp/`, `clients/web/`,
 `skills/`, `packages/`) and 10-command CLI (`imp {up,down,status,upgrade}`,
 `imp {state,ui,agent}`, `imp {pair,secret,pkg}`).
 
@@ -52,8 +52,8 @@ reload, yet four structural gaps prevent a seamless end-to-end user experience:
     changes, while server updates live silently inside `Settings -> Versions &
     Updates` (`packages/workbench/ui/versions.ts`) behind `GET /api/version`
     without a unified opt-in prompt, invasiveness label, or server apply button.
-2.  **Legacy monolithic `ui/src/upgrade.rs` vs. decoupled Option B triad:**
-    `ui/src/api_ops.rs` (`POST /api/upgrade`, `POST /api/restart`,
+2.  **Legacy monolithic `clients/web/src/upgrade.rs` vs. decoupled Option B triad:**
+    `clients/web/src/api_ops.rs` (`POST /api/upgrade`, `POST /api/restart`,
     `POST /api/update/check`) assumes a single-process `impromptu-ui` binary
     that owns `AgentServices` and host filesystem access. Under Option B
     (`imp/src/ui_static.rs`), `imp ui` is a stateless static bundle host, while
@@ -246,7 +246,7 @@ invasiveness tier required or allows applying lower-tier updates independently):
 
 | Tier | Component Scope | User Disruption | Mechanism | Auth Required |
 |---|---|---|---|---|
-| **Tier 1: Seamless UI Reload** | CSS-only (`cssOnly`), Web UI JS/HTML/SW (`ui_build_id`), or iOS Zone B signed OTA bundle (`ui-bundle-manifest.json`) | **None / Minimal:** CSS swaps in-place (`0 ms`); JS/HTML reloads tab while preserving route, scroll, and unsent composer drafts; zero agent pause. | `createHotReloadController` (`shell.ts`), SW precache swap, `mobile/src/ui_bundle.ts` | Any signed-in UI client (asset reload is client-local) |
+| **Tier 1: Seamless UI Reload** | CSS-only (`cssOnly`), Web UI JS/HTML/SW (`ui_build_id`), or iOS Zone B signed OTA bundle (`ui-bundle-manifest.json`) | **None / Minimal:** CSS swaps in-place (`0 ms`); JS/HTML reloads tab while preserving route, scroll, and unsent composer drafts; zero agent pause. | `createHotReloadController` (`shell.ts`), SW precache swap, `clients/mobile/src/ui_bundle.ts` | Any signed-in UI client (asset reload is client-local) |
 | **Tier 2: Package Slot Reload** | `imp.view@1` (`*.view.json`), `skills/` (`SKILL.md`), or OOP `package` child (`tool`, `protocol`, `agent` slot) | **Scoped:** Live views/skills patch via Store CAS (`0` restart); OOP child drains in-flight calls and restarts **only** that child PID; `imp state` & `imp ui` stay up. | `PluginReloadHandle` (`core/src/plugin/reload.rs`), `imp pkg install` | `Owner` (`DoorClass::OneWay` when `policy_overlay` or binaries change) |
 | **Tier 3: Invasive Server / Triad Restart** | `imp` binary (`imp state`, `imp ui`, `imp agent`), compiled-in core/packages, or Store schema migration | **Invasive (Brief Pause):** Builds/stages candidate slot -> pauses new turns -> checkpoints active turns -> stops triad -> swaps `current` symlink -> restarts & rehydrates all processes. | `UpdateCatalog` + `upgrade.apply` (`DoorClass::OneWay`) + `SuperviseRunner` + `StoreTurnJournal` | Strictly `Owner` (`human:<owner>`) + verified `approval_ref` |
 
@@ -264,9 +264,9 @@ background poll `poll_secs`, default `1800 s`, plus local FS watch when
 1.  **Source-Checkout Mode (`mode = "source"`):** Activated automatically when
     Impromptu runs from a source checkout (or `[upgrade.detector] kind = "git"`
     / `"dir_watch"`):
-    -   **UI detection (`UiWatchScope` in `ui/src/hot_reload.rs`):** Watches
-        `ui/`, `packages/*/ui/`, and `config.toml`; auto-runs
-        `ui/scripts/build_frontend.sh` on `.ts`/`.tsx` changes and computes
+    -   **UI detection (`UiWatchScope` in `clients/web/src/hot_reload.rs`):** Watches
+        `clients/web/`, `packages/*/ui/`, and `config.toml`; auto-runs
+        `clients/web/scripts/build_frontend.sh` on `.ts`/`.tsx` changes and computes
         `UiBuildFingerprint { ui_build_id, css_build_id, non_css_build_id }`.
     -   **Server detection (`GitRepoDetector` + local tree diff `[planned]`):**
         Compares running `BuildInfo { git_sha, dirty_tree_sha256, build_id }`
@@ -289,7 +289,7 @@ background poll `poll_secs`, default `1800 s`, plus local FS watch when
         `signature` Ed25519). Compares `parse_canonical_semver` against
         `build_version()`.
     -   **OTA UI Bundle (`ui-bundle-manifest.json`):** Reuses
-        `mobile/src/ui_bundle.ts` (`validateUiBundleManifest` +
+        `clients/mobile/src/ui_bundle.ts` (`validateUiBundleManifest` +
         `min_app_version` + Ed25519 signature + per-file SHA-256) so
         Web/Desktop/iOS Zone B all share one signed UI bundle contract.
     -   **Packages (`imp pkg check --lock` / `imp pkg install`):** Checks
@@ -299,7 +299,7 @@ background poll `poll_secs`, default `1800 s`, plus local FS watch when
 
 ### 3.3 Unified `UpdateCatalogSnapshot` Wire Contract
 
-Reconciling `GET /api/version` (`ui/src/asset_pack.rs`), `upgrade.status`
+Reconciling `GET /api/version` (`clients/web/src/asset_pack.rs`), `upgrade.status`
 (`imp/src/host_commands.rs` — fixing `versions.ts:458`'s `upgrade.check`
 mismatch by aliasing `upgrade.check` -> `upgrade.status` until callers migrate),
 and SSE events (`update_available`, `frontend_reload`, `upgrade_log`,
@@ -493,7 +493,7 @@ Before interrupting any live process or active turn:
     -   **Source-checkout mode:** Optionally sync clean fast-forward git ref
         (if `source_kind == "remote_behind"` and working tree is clean; fail
         closed if dirty unless operator chose `"Rebuild local working tree"`),
-        run `ui/scripts/build_frontend.sh` and `cargo build --release --bin imp`
+        run `clients/web/scripts/build_frontend.sh` and `cargo build --release --bin imp`
         using an isolated target dir or staging copy, and stream redacted
         stdout/stderr lines (`upgrade_log` events via Store trace / SSE). Live
         `imp state`, `imp ui`, and `imp agent` continue serving at full speed
@@ -679,7 +679,7 @@ sequenceDiagram
 
 | ID | Invariant | Enforced By |
 |---|---|---|
-| `INV-UPD-01` | **Owner-only invasive updates:** `Tier 2` package mutations (`policy_overlay`/binary swap) and `Tier 3` server rebuild/restart (`upgrade.apply`) MUST require `Principal::Human` with `Owner` role in `store_members`, `DoorClass::OneWay`, and a live `approval_ref` bound by `params_sha256` to `target_rev`. `Member`, `Guest`, and `agent:*` principals MUST be rejected (`403` / `E_APPROVAL_REQUIRED`). | `policy:rbac`, `imp/src/host_commands.rs`, `ui/src/api_ops.rs` |
+| `INV-UPD-01` | **Owner-only invasive updates:** `Tier 2` package mutations (`policy_overlay`/binary swap) and `Tier 3` server rebuild/restart (`upgrade.apply`) MUST require `Principal::Human` with `Owner` role in `store_members`, `DoorClass::OneWay`, and a live `approval_ref` bound by `params_sha256` to `target_rev`. `Member`, `Guest`, and `agent:*` principals MUST be rejected (`403` / `E_APPROVAL_REQUIRED`). | `policy:rbac`, `imp/src/host_commands.rs`, `clients/web/src/api_ops.rs` |
 | `INV-UPD-02` | **Non-destructive staging:** Failed source builds, failed artifact downloads, invalid Ed25519 signatures, or failed candidate smoke probes MUST leave `slots/current` and all running triad processes completely untouched. | `SuperviseRunner`, `Staging` gate |
 | `INV-UPD-03` | **Dual-level LKG preservation:** `slots/lkg` and `slots/lkg.prev` MUST be verified slots retained across every swap and MUST NEVER be deleted during a rollback. | `slots/` atomic flip + `rollback_binaries` |
 | `INV-UPD-04` | **Crash-safe turn pause (`goal-1481`):** Maintenance drain MUST park in-flight turns with `clean_shutdown: true` (`crash_restarts` unchanged), wait/fence `OneWay`/`Unsafe` tools via `tool_intent`/`op_dedupe`, and NEVER lose `status:queued` human inputs. | `StoreTurnJournal`, `queued_inputs.rs` |
@@ -728,7 +728,7 @@ Every invariant above pairs 1:1 with an automated deterministic test oracle:
 ## 9. Incremental Implementation Plan (`U1`–`U6`)
 
 Each slice owns disjoint files aligned with the 5-directory layout (`core/`,
-`imp/`, `ui/`, `skills/`, `packages/`):
+`imp/`, `clients/web/`, `skills/`, `packages/`):
 
 1.  **`U1` — Single-Command Triad Supervisor & Zero-Config Bootstrap
     (`imp/src/supervise.rs`, `imp/src/default_config.rs`,

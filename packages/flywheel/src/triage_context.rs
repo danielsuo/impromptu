@@ -1249,7 +1249,7 @@ pub(crate) fn health_finding_task_acceptance() -> Vec<String> {
     vec![
         "Verify whether the reported health finding is real, still reproducible in the current workspace, and worth fixing (do not blindly patch stale or noisy telemetry).".to_string(),
         "If the finding is stale, already fixed, duplicate, or unwarranted, close with resolution=\"no_code\", \"already_shipped\", or \"duplicate\" and concrete evidence.".to_string(),
-        "If fixing would require editing protected roots (core/, imp/), *_ratchet.toml baselines, ui/tests/invariants*, or a high-risk trade-off, escalate via task_decide instead of editing; otherwise ship the smallest verified fix and passing tests.".to_string(),
+        "If fixing would require editing protected roots (core/, imp/), *_ratchet.toml baselines, clients/web/tests/invariants*, or a high-risk trade-off, escalate via task_decide instead of editing; otherwise ship the smallest verified fix and passing tests.".to_string(),
     ]
 }
 

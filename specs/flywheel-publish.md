@@ -127,10 +127,10 @@ Collection runs **fail-closed** before testing or publishing:
         target-layer-relative paths (e.g., `oss` -> repository root, `org` ->
         downstream vendor directory).
     -   Follows local relative imports, `plugin.toml` asset entries, co-located
-        tests, and generated frontend outputs (`ui/dist/`,
+        tests, and generated frontend outputs (`clients/web/dist/`,
         `packages/*/ui/dist/`,
-        `ui/dist/asset_manifest.json`, `ui/dist/custom-elements.json`,
-        `ui/dist/llms.txt`) so incomplete patches are not sent.
+        `clients/web/dist/asset_manifest.json`, `clients/web/dist/custom-elements.json`,
+        `clients/web/dist/llms.txt`) so incomplete patches are not sent.
     -   If a prototype spans both `oss` and `org`, refuses a mixed patch and
         offers an automatic two-patch split (`oss` first, `org` stacked on top).
 2.  **Exclusion & hygiene scrub:**
@@ -169,7 +169,7 @@ prototypes fail fast:
 
 | Touched surface | Deterministic checks run | Visual receipts |
 |---|---|---|
-| `ui/**`, `packages/*/ui/**`, `themes/`, `panes/`, `windows/` | `tools/verify/doctor.sh --strict`, frontend build/check, fast TS unit tests, targeted CDP tests (zero Rust compile) | Ephemeral server capture at `443x862` and `1440x900` (before/after PNGs) + `0` console/page/HTTP/network/overflow gate |
+| `clients/web/**`, `packages/*/ui/**`, `themes/`, `panes/`, `windows/` | `tools/verify/doctor.sh --strict`, frontend build/check, fast TS unit tests, targeted CDP tests (zero Rust compile) | Ephemeral server capture at `443x862` and `1440x900` (before/after PNGs) + `0` console/page/HTTP/network/overflow gate |
 | Animation, gesture, overlay, transition, streaming UI (or `--video` / recorded flow) | Above + motion and reduced-motion checks | Above + short headless CDP `.mp4` screen capture and keyframe contact sheet |
 | `packages/**/*.rs`, `Cargo.toml`, `plugin.toml`, or downstream build manifests | `tools/verify/doctor.sh --strict`, purity audit, touched-package `cargo test` (OSS) or diff-scoped downstream `verify_cmd` | Added automatically when the plugin also ships UI or widgets |
 | `skills/**`, `specs/**`, and Markdown-only changes | `tools/verify/doctor.sh --strict`, `tools/verify/pre_push_audit.sh --fast`, Markdown/schema lint | Skipped (recorded explicitly in receipt) |
@@ -197,7 +197,7 @@ Verification emits a self-contained, immutable `PatchBundle` recorded in `Store`
 as a `patch` node with content-addressed blob references (`StoredBlob` /
 `StoredBlobMeta` under `<state_dir>/blobs/<sha256>`, pointer node
 `blob:<sha256>` tagged `blob_ref` in `packages/services/src/blobs.rs`, served at
-`GET /api/blobs/{id}` by `ui/src/api_blobs.rs`) and mirrored to disk for CLI
+`GET /api/blobs/{id}` by `clients/web/src/api_blobs.rs`) and mirrored to disk for CLI
 adapters:
 
 ```text

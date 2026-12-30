@@ -32,13 +32,13 @@ import {
   auditLayoutDensity,
   CLS_OBSERVER_INIT_JS,
   resetDensityCls,
-} from '../../../../ui/tests/density_audit.ts';
+} from '../../../../clients/web/tests/density_audit.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
 const SWARM_DIST_DIR = join(SWARM_UI_DIR, 'dist');
 const REPO_DIR = resolve(SWARM_UI_DIR, '../../..');
-const UI_DIR = join(REPO_DIR, 'ui');
+const UI_DIR = join(REPO_DIR, 'clients', 'web');
 const WB_UI_DIR = join(REPO_DIR, 'packages', 'workbench', 'ui');
 const WB_DIST_DIR = join(WB_UI_DIR, 'dist');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';

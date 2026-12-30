@@ -136,17 +136,17 @@ index 6666666..7777777 100644
  [[package]]
  name = \"demo\"
 +version = \"0.2.0\"
-diff --git a/ui/core/app.ts b/ui/core/app.ts
+diff --git a/clients/web/core/app.ts b/clients/web/core/app.ts
 index 8888888..9999999 100644
---- a/ui/core/app.ts
-+++ b/ui/core/app.ts
+--- a/clients/web/core/app.ts
++++ b/clients/web/core/app.ts
 @@ -1,2 +1,3 @@
  export const ready = true;
 +export const version = 2;
-diff --git a/ui/dist/boot.js b/ui/dist/boot.js
+diff --git a/clients/web/dist/boot.js b/clients/web/dist/boot.js
 index aaaaaaa..bbbbbbb 100644
---- a/ui/dist/boot.js
-+++ b/ui/dist/boot.js
+--- a/clients/web/dist/boot.js
++++ b/clients/web/dist/boot.js
 @@ -1,2 +1,2 @@
 -export const ready=true;
 +export const ready=true,version=2;
@@ -325,8 +325,8 @@ async fn patch_blob_format_patch_intraline_and_large_diff_caps() {
     let by_path: BTreeMap<&str, _> = snap.files.iter().map(|f| (f.path.as_str(), f)).collect();
     assert_eq!(by_path["Cargo.lock"].category, FileCategory::Lockfile);
     assert_eq!(by_path["Cargo.lock"].collapsed_reason.as_deref(), Some("lockfile"));
-    assert_eq!(by_path["ui/dist/boot.js"].category, FileCategory::Generated);
-    assert_eq!(by_path["ui/dist/boot.js"].collapsed_reason.as_deref(), Some("generated"));
+    assert_eq!(by_path["clients/web/dist/boot.js"].category, FileCategory::Generated);
+    assert_eq!(by_path["clients/web/dist/boot.js"].collapsed_reason.as_deref(), Some("generated"));
     assert_eq!(by_path["assets/logo.png"].category, FileCategory::Image);
     assert!(by_path["assets/logo.png"].is_file_only);
     assert_eq!(by_path["scripts/run.sh"].status, FileStatus::ModeOnly);
@@ -335,7 +335,7 @@ async fn patch_blob_format_patch_intraline_and_large_diff_caps() {
     assert_eq!(by_path["src/new_name.rs"].old_path.as_deref(), Some("src/old_name.rs"));
     assert!(by_path["src/new_name.rs"].is_file_only);
     assert_eq!(classify_file_category("vendor/lib/foo.rs", false, &[]), FileCategory::Vendored);
-    assert_eq!(classify_file_category("ui/icons/icon.svg", false, &[]), FileCategory::Source);
+    assert_eq!(classify_file_category("clients/web/icons/icon.svg", false, &[]), FileCategory::Source);
 
     for f in &snap.files {
         for hid in &f.hunk_ids {
@@ -738,9 +738,9 @@ async fn tour_1_to_1_coverage_repair_orphan_dist_invalidation_and_zero_tools() {
         snap.files.iter().find(|f| f.path == "tests/engine_test.rs").unwrap().hunk_ids[0].clone();
     let h_lock = snap.files.iter().find(|f| f.path == "Cargo.lock").unwrap().hunk_ids[0].clone();
     let h_ui_src =
-        snap.files.iter().find(|f| f.path == "ui/core/app.ts").unwrap().hunk_ids[0].clone();
+        snap.files.iter().find(|f| f.path == "clients/web/core/app.ts").unwrap().hunk_ids[0].clone();
     let h_ui_dist =
-        snap.files.iter().find(|f| f.path == "ui/dist/boot.js").unwrap().hunk_ids[0].clone();
+        snap.files.iter().find(|f| f.path == "clients/web/dist/boot.js").unwrap().hunk_ids[0].clone();
 
     // Hostile/flawed model draft:
     // - Fabricates `h:deadbeefdeadbeef` and `ghost/file.png`
@@ -820,7 +820,7 @@ async fn tour_1_to_1_coverage_repair_orphan_dist_invalidation_and_zero_tools() {
                 supersedes_slice_id: None,
                 title: "Sneaky generated".into(),
                 role: SliceRole::Generated,
-                rationale: "Attempts to hide hand-authored ui/core/app.ts.".into(),
+                rationale: "Attempts to hide hand-authored clients/web/core/app.ts.".into(),
                 hunk_refs: vec![h_ui_src.clone()],
                 file_only_refs: Vec::new(),
                 secondary_refs: Vec::new(),
@@ -863,7 +863,7 @@ async fn tour_1_to_1_coverage_repair_orphan_dist_invalidation_and_zero_tools() {
     assert!(rem.file_only_refs.contains(&"scripts/run.sh".to_string()));
     assert!(rem.file_only_refs.contains(&"src/new_name.rs".to_string()));
 
-    // Verified generated (`ui/dist/boot.js`), lockfile (`Cargo.lock`), and whitespace-only
+    // Verified generated (`clients/web/dist/boot.js`), lockfile (`Cargo.lock`), and whitespace-only
     // (`h_eng_ws`) landed in `Mechanical / generated`.
     let mech = tour.slices.iter().find(|s| s.slice_id == SLICE_ID_MECHANICAL).unwrap();
     assert_eq!(mech.title, TITLE_MECHANICAL);
@@ -886,10 +886,10 @@ async fn tour_1_to_1_coverage_repair_orphan_dist_invalidation_and_zero_tools() {
     // Orphan generated-only diff (`orphan_dist_only == true`): NEVER placed in
     // `Mechanical / generated` and NEVER auto-collapsed.
     let orphan_patch = "\
-diff --git a/ui/dist/boot.js b/ui/dist/boot.js
+diff --git a/clients/web/dist/boot.js b/clients/web/dist/boot.js
 index 1111111..2222222 100644
---- a/ui/dist/boot.js
-+++ b/ui/dist/boot.js
+--- a/clients/web/dist/boot.js
++++ b/clients/web/dist/boot.js
 @@ -1,2 +1,2 @@
 -console.log(1);
 +console.log(2);

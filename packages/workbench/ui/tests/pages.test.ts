@@ -13,19 +13,19 @@ const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/platform/')) {
       const sub = specifier.slice('@imp/platform/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/platform', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/platform', `${sub}.ts`)).href, context);
     }
     if (
       (specifier.startsWith('./') || specifier.startsWith('../')) &&
@@ -55,9 +55,9 @@ if (typeof g['customElements'] === 'undefined') {
 }
 
 const wb = await import('../index.ts');
-const { createImpClient } = await import('../../../../ui/core/host/client.ts');
-const { createState } = await import('../../../../ui/core/state.ts');
-const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
+const { createImpClient } = await import('../../../../clients/web/core/host/client.ts');
+const { createState } = await import('../../../../clients/web/core/state.ts');
+const { createMemoryTransport } = await import('../../../../clients/web/core/transports/memory.ts');
 
 const SHA = '0123456789abcdef';
 
@@ -578,7 +578,7 @@ describe('packages/workbench/ui/pages.ts — declarative [[ui.pages]] registry &
 
   it('preserves active composer detailParam across cross-page transitions, enforces pluginOmniboxEnabled, and keeps Escape view-agnostic', async () => {
     const { readFileSync } = await import('node:fs');
-    const { signal } = await import(pathToFileURL(resolve(REPO_ROOT, 'ui/core/reactive.ts')).href);
+    const { signal } = await import(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core/reactive.ts')).href);
     const shellMod = await import('../shell.ts');
     const reg = make1pRegistry();
     const store = wb.createWorkbenchViewFilterStore({

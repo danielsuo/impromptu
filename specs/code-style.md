@@ -9,7 +9,7 @@ updated: 2026-12-30
 
 Authoritative engineering philosophy, Rust and TypeScript coding standards,
 architectural boundary invariants, and evaluation rubric for Impromptu (`core/`,
-`imp/`, `packages/*`, `ui/`, `tools/eval/`, `tools/verify/`, and downstream
+`imp/`, `packages/*`, `clients/web/`, `tools/eval/`, `tools/verify/`, and downstream
 adapter
 crates). Both human/agent reviewers and automated Code Health watchers must
 evaluate against this single specification so architectural reviews and
@@ -90,13 +90,13 @@ axioms:
     (`impromptu_core` has 0 workspace deps; `impromptu_turn` depends only on
     `impromptu_core`; `impromptu_store` stays `default = []` zero-SQLite). The
     former `host/` crate is permanently deleted.
--   **Zero `ui -> imp` or `ui -> packages/*` coupling**: `ui/` depends strictly
+-   **Zero `ui -> imp` or `ui -> packages/*` coupling**: `clients/web/` depends strictly
     on `impromptu_core` and `impromptu_ui_manifest` (plus optional
     `impromptu_ui_assets`; `ui_plugin_dep_count = 0`); never pull `imp/`
-    binary/supervisor logic or normal `packages/*` crate deps into `ui/`.
+    binary/supervisor logic or normal `packages/*` crate deps into `clients/web/`.
 -   **Protected roots**: Never edit `core/` or `imp/` without explicit owner
     approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
--   **Generalize in OSS first**: Keep `core/`, `imp/`, `packages/`, `ui/`,
+-   **Generalize in OSS first**: Keep `core/`, `imp/`, `packages/`, `clients/web/`,
     `tools/eval/`, `skills/`, `specs/`, and `tools/verify/` 100% free of
     internal
     hostnames, proprietary service names, monorepo/workstation paths, personal
@@ -172,18 +172,18 @@ axioms:
 ## 4. TypeScript & UI Code Style Standards
 
 1.  **Strict TypeScript Only**:
-    -   Author all frontend code in strict ES2022 `.ts` under `ui/` or
+    -   Author all frontend code in strict ES2022 `.ts` under `clients/web/` or
         `packages/*/ui/` (`tsconfig.json`, `0` `: any` escapes, `0`
         hand-authored `.js`/`.mjs`/`.cjs`/`.jsx` outside `dist/`, except the
-        Node CLI build wrapper `ui/tools/build_ui.mjs`).
-    -   Compile and verify lockstep via `./ui/scripts/build_frontend.sh` and
-        `./ui/scripts/build_frontend.sh --check` in the same change.
+        Node CLI build wrapper `clients/web/tools/build_ui.mjs`).
+    -   Compile and verify lockstep via `./clients/web/scripts/build_frontend.sh` and
+        `./clients/web/scripts/build_frontend.sh --check` in the same change.
 2.  **3-Layer `@imp/*` Frontend DAG**:
-    -   `ui/theme/` (`@imp/theme`) -> `ui/core/` (`@imp/core`) ->
-        `ui/components/` (`@imp/components`) -> `packages/*/ui/` (served by
-        the stateless Rust host in `ui/src/static_host.rs`).
+    -   `clients/web/theme/` (`@imp/theme`) -> `clients/web/core/` (`@imp/core`) ->
+        `clients/web/components/` (`@imp/components`) -> `packages/*/ui/` (served by
+        the stateless Rust host in `clients/web/src/static_host.rs`).
     -   Zero cross-package UI imports between `packages/<a>/ui/` and
-        `packages/<b>/ui/`; zero `window.__IMP_*` reads inside `ui/components/`
+        `packages/<b>/ui/`; zero `window.__IMP_*` reads inside `clients/web/components/`
         or `packages/*/ui/`; compose strictly via
         `@imp/{theme,core,components}`.
 3.  **Zero-Flicker DOM Reconciliation & Safety Doors**:
@@ -193,7 +193,7 @@ axioms:
         `data-cell-sig`) instead of `container.innerHTML = ''` on SSE ticks.
     -   Classify every mutating user action via `@imp/doors` (`TwoWay` undoable
         vs. `OneWay` gated by `<imp-confirm-gate>`).
-    -   Keep `ui/skills/` and
+    -   Keep `clients/web/skills/` and
         `packages/flywheel/skills/flywheel/references/ui-feature-map.md` synced
         with disk (`tools/verify/doctor.sh --strict` `#10f`, `#11i`).
 
@@ -216,7 +216,7 @@ axioms:
         query/command provenance.
 3.  **Toggle & UI Test Coverage**:
     -   New config toggles or optional plugin hooks must test **both** enabled
-        and disabled paths (`ui/tests/plugin_disable_modularity_test.rs`).
+        and disabled paths (`clients/web/tests/plugin_disable_modularity_test.rs`).
     -   UI changes must pass real fail-closed headless Chrome CDP suites
         (`IMP_REQUIRE_CDP=1`: `./tools/verify/test.sh --ui` or `--full-ui`).
 4.  **Scaled Verification Pipeline (`tools/verify/`)**:
@@ -225,7 +225,7 @@ axioms:
         docs/harness).
     -   **Stage 1**: `./tools/verify/compile.sh`
         (`cargo clippy --workspace --all-targets -- -D warnings` +
-        `./ui/scripts/build_frontend.sh --check`).
+        `./clients/web/scripts/build_frontend.sh --check`).
     -   **Stage 2**: `./tools/verify/test.sh` (`--fast` for inner loops, `--ui`
         /
         `--full-ui` for UI, bare `./tools/verify/test.sh` for cross-crate
@@ -268,7 +268,7 @@ discipline below.
 
 1.  **Per-Component Cadence (High Frequency)**:
     -   Audit individual component boundaries (`core/`, `imp/`, each
-        `packages/<name>/`, `ui/`, and downstream packages) for protected root
+        `packages/<name>/`, `clients/web/`, and downstream packages) for protected root
         cap drift, tangled responsibilities impeding parallel work, new lint
         suppressions, intra-crate helper duplication, silent config fallbacks,
         `*Plugin` naming, and dead code.

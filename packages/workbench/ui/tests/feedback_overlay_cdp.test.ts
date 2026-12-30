@@ -9,7 +9,7 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -138,7 +138,7 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-ov-s-'));
       const cfg = join(srvTmp, 'config.toml');
       // IMP_UI_ASSETS_ROOT serves workspace packages/workbench/ while keeping first-party trust (no [plugins].paths).
-      writeFileSync(cfg, `[ui]\nfrontend_dir = ${JSON.stringify(join(REPO_ROOT, 'ui'))}\n`);
+      writeFileSync(cfg, `[ui]\nfrontend_dir = ${JSON.stringify(join(REPO_ROOT, 'clients', 'web'))}\n`);
       const env: NodeJS.ProcessEnv = { ...process.env };
       for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
       Object.assign(env, { HOME: join(srvTmp, 'home'), XDG_CONFIG_HOME: join(srvTmp, 'home/.config'), IMP_REPO_ROOT: REPO_ROOT, IMP_UI_ASSETS_ROOT: REPO_ROOT, IMP_STORE_NO_DAEMON: '1' });

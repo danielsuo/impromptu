@@ -15,8 +15,8 @@ me`) or needs intervention (`Needs attention`).
     remains registered in `packages/swarm/plugin.toml`
     (`packages/swarm/ui/brief{,_detail}.ts`, `swarm_aux.ts`), and still targets
     the `/api/brief` and `/api/brief/actions` contract documented below.
-    However, after W5 reduced `ui/` to a bare host shell, the former
-    `ui/src/{brief_rpc,chrome_summary,sse,boot_seed}.rs` backend modules were
+    However, after W5 reduced `clients/web/` to a bare host shell, the former
+    `clients/web/src/{brief_rpc,chrome_summary,sse,boot_seed}.rs` backend modules were
     removed, and `packages/store_http/src/push.rs` currently passes
     `brief: &[]`. In addition, `packages/swarm/src/brief_policy.rs` retired
     per-viewer `swarm.brief.*` `snoozed`/`dismissed` overlays

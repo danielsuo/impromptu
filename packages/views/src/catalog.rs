@@ -1493,7 +1493,7 @@ fn build_projected_catalog(
 
     // Collect pages across enabled plugins and resolve cross-plugin page_id collisions deterministically
     // by `(!(first_party && plugin == "workbench"), !first_party, plugin_name, decl_idx)` (matching
-    // `ui/src/mvp_pages.rs` 1:1 so Ring 2 pages never win tie-breaks over Ring 1 pages).
+    // `clients/web/src/mvp_pages.rs` 1:1 so Ring 2 pages never win tie-breaks over Ring 1 pages).
     let mut plugins_vec: Vec<SelectedPlugin> = selected.into_values().collect();
     plugins_vec.sort_by(|a, b| {
         (

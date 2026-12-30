@@ -12,7 +12,7 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { type CdpClient, connectCdp, findChromeBin, pressKey, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { type CdpClient, connectCdp, findChromeBin, pressKey, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '../../../..');
@@ -101,22 +101,22 @@ function resolveStatic(urlPath: string): string | null {
   if (urlPath.startsWith('/ui/components/')) {
     const rel = urlPath.slice('/ui/components/'.length);
     return rel.endsWith('.js')
-      ? resolve(REPO_ROOT, 'ui/components/dist', rel)
-      : resolve(REPO_ROOT, 'ui/components', rel);
+      ? resolve(REPO_ROOT, 'clients/web/components/dist', rel)
+      : resolve(REPO_ROOT, 'clients/web/components', rel);
   }
   if (urlPath.startsWith('/ui/core/')) {
     const rel = urlPath.slice('/ui/core/'.length);
     const parts = rel.split('/');
     if (parts.length === 2) {
-      return resolve(REPO_ROOT, 'ui/core', parts[0]!, 'dist', parts[1]!);
+      return resolve(REPO_ROOT, 'clients/web/core', parts[0]!, 'dist', parts[1]!);
     }
-    return resolve(REPO_ROOT, 'ui/core/dist', rel);
+    return resolve(REPO_ROOT, 'clients/web/core/dist', rel);
   }
   if (urlPath.startsWith('/ui/theme/')) {
     const rel = urlPath.slice('/ui/theme/'.length);
     return rel.endsWith('.js')
-      ? resolve(REPO_ROOT, 'ui/theme/dist', rel)
-      : resolve(REPO_ROOT, 'ui/theme', rel);
+      ? resolve(REPO_ROOT, 'clients/web/theme/dist', rel)
+      : resolve(REPO_ROOT, 'clients/web/theme', rel);
   }
   return null;
 }

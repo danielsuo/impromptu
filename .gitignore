@@ -1,9 +1,9 @@
 /target/
-/mobile/dist/
-/mobile/www/
-/mobile/bundle/
-/mobile/rust/target/
-/mobile/push-relay/target/
+/clients/mobile/dist/
+/clients/mobile/www/
+/clients/mobile/bundle/
+/clients/mobile/rust/target/
+/clients/mobile/push-relay/target/
 Cargo.lock
 .DS_Store
 *.swp

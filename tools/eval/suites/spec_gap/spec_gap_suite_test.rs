@@ -1055,11 +1055,11 @@ fn stage_doctor_ws(
     write_file(
         &ws,
         "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
-        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n",
+        "# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/ clients/web/skills/\n",
     );
     write_file(
         &ws,
-        "ui/tests/common.rs",
+        "clients/web/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     );
     write_file(&ws, "tools/verify/README.md", "# Verifiers\n");

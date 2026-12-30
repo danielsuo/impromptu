@@ -10,8 +10,8 @@ import {dirname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
-import {findChromeBin, resolveTmpParent} from '../../../../ui/tests/craft_tier_a.ts';
-import {auditOverlayRoundtrip, formatRoundtripReport} from '../../../../ui/tests/interaction_roundtrip.ts';
+import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
+import {auditOverlayRoundtrip, formatRoundtripReport} from '../../../../clients/web/tests/interaction_roundtrip.ts';
 
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -370,9 +370,9 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       const homeDir = join(serverTmp, 'home');
       const cfgPath = join(serverTmp, 'config.toml');
       const cfgToml = [
-        '# Serve workspace ui/ and packages/workbench/ via IMP_UI_ASSETS_ROOT while keeping first-party trust.',
+        '# Serve workspace clients/web/ and packages/workbench/ via IMP_UI_ASSETS_ROOT while keeping first-party trust.',
         '[ui]',
-        `frontend_dir = ${JSON.stringify(resolve(REPO_ROOT, 'ui'))}`,
+        `frontend_dir = ${JSON.stringify(resolve(REPO_ROOT, 'clients', 'web'))}`,
         '',
       ].join('\n');
       writeFileSync(cfgPath, cfgToml, { encoding: 'utf8', mode: 0o600 });

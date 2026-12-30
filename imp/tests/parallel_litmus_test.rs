@@ -148,7 +148,7 @@ tables = ["litmus_notes"]
     );
 
     // 2. Zero edits to protected/shared kernel, host, build, store, or UI monolith files.
-    let shared_prefixes = ["core/", "imp/", "Cargo.toml", "packages/store/", "ui/src/", "ui/assets/"];
+    let shared_prefixes = ["core/", "imp/", "Cargo.toml", "packages/store/", "clients/web/src/", "clients/web/assets/"];
     for rel in files_a.iter().chain(files_b.iter()).chain(files_c.iter()) {
         for forbidden in shared_prefixes {
             assert!(
@@ -344,9 +344,9 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
     .unwrap();
 
     // Seed violation #1 (#11b): hardcoded vendor URL inside a quoted string (proves quote-aware comment strip).
-    std::fs::create_dir_all(root.join("ui/features/bad_vendor")).unwrap();
+    std::fs::create_dir_all(root.join("clients/web/features/bad_vendor")).unwrap();
     std::fs::write(
-        root.join("ui/features/bad_vendor/view.ts"),
+        root.join("clients/web/features/bad_vendor/view.ts"),
         "export const ENDPOINT = \"https://api.openai.com/v1\"; // trailing comment\n",
     )
     .unwrap();

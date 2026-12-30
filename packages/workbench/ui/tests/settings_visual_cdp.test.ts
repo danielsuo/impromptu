@@ -14,17 +14,17 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
 
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 import {
   auditFocusVisible,
   auditForcedColorsPaddingBox,
   auditLayoutDensity,
   DENSITY_BUDGETS,
   type DensityCdpEval,
-} from '../../../../ui/tests/density_audit.ts';
+} from '../../../../clients/web/tests/density_audit.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
-const UI_DIR = join(REPO_ROOT, 'ui');
+const UI_DIR = join(REPO_ROOT, 'clients', 'web');
 const WB_UI_DIR = join(REPO_ROOT, 'packages', 'workbench', 'ui');
 const WB_DIST_DIR = join(WB_UI_DIR, 'dist');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';

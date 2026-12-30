@@ -9,14 +9,14 @@ import {dirname, extname, resolve} from 'node:path';
 import {describe, it} from 'node:test';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
-import type {EdgeRecord, NodeRecord} from '../../../../ui/core/state.ts';
+import type {EdgeRecord, NodeRecord} from '../../../../clients/web/core/state.ts';
 import type {FeedThreadSeed, SwarmReadCacheLike, SwarmReadCachePeek} from '../history.ts';
 import type {SwarmOfflineCacheLike} from '../history_cache.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -745,7 +745,7 @@ describe('task-6964: frame-0 feed-root thread seeding & 0-reply fast path', () =
 
   it('stops offlineUncached/TypeError/AbortError backfill hangs during restart and retries once on reconnect (task-6973)', async () => {
     const ac = new AbortController();
-    const { effect, signal } = await import('../../../../ui/core/reactive.ts');
+    const { effect, signal } = await import('../../../../clients/web/core/reactive.ts');
 
     // 1. resolveFeedHydration probes cache once while reconnecting, then pauses (still hydrating)
     //    until syncPhase returns to 'live'.

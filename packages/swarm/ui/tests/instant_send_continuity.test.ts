@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -48,10 +48,10 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   Object.assign(globalThis, { HTMLElement: class {} });
 }
 
-import type { InboundSyncEvent, NodeRecord, OutboxEntry, TransportCommitResult } from '../../../../ui/core/state.ts';
-const { signal } = await import('../../../../ui/core/reactive.ts');
-const { createState } = await import('../../../../ui/core/state.ts');
-const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
+import type { InboundSyncEvent, NodeRecord, OutboxEntry, TransportCommitResult } from '../../../../clients/web/core/state.ts';
+const { signal } = await import('../../../../clients/web/core/reactive.ts');
+const { createState } = await import('../../../../clients/web/core/state.ts');
+const { createMemoryTransport } = await import('../../../../clients/web/core/transports/memory.ts');
 const busMod = await import('../bus.ts');
 const graphMod = await import('../graph.ts');
 const historyMod = await import('../history.ts');

@@ -187,7 +187,7 @@ fn detect_git_commit(manifest_dir: &Path) -> Option<(String, bool)> {
         }
         // Re-check tracked dirty state when this crate's sources or workspace
         // Cargo.toml change while keeping no-op builds cached. Sibling workspace
-        // trees (core/, packages/, ui/) are intentionally omitted to avoid
+        // trees (core/, packages/, clients/web/) are intentionally omitted to avoid
         // scanning large dirs (e.g. node_modules), so unstaged edits solely in
         // sibling crates flip `-dirty` once staged or when `imp/` changes.
         emit_rerun_if_exists(&manifest_dir.join("src"));

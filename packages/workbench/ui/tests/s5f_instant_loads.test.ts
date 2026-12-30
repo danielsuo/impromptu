@@ -32,7 +32,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type { OutboxEntry } from '@imp/core/idb';
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 import type { BlobUrlElementLike } from '../offline_cache.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -41,15 +41,15 @@ const REPO_ROOT = resolve(HERE, '../../../..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const stem = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -1232,7 +1232,7 @@ describe('packages/workbench — S5f instant loads (task-363)', () => {
         return;
       }
       if (p.startsWith('/assets/ui/')) {
-        let rel = decodeURIComponent(p.slice('/assets/'.length));
+        let rel = `clients/web/${decodeURIComponent(p.slice('/assets/ui/'.length))}`;
         if (!rel.endsWith('.js')) rel += '.js';
         const slash = rel.lastIndexOf('/');
         const abs = slash > 0 ? resolve(REPO_ROOT, rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : '';
@@ -1243,7 +1243,7 @@ describe('packages/workbench — S5f instant loads (task-363)', () => {
         }
       }
       if (p.startsWith('/ui/') || p.startsWith('/packages/workbench/ui/')) {
-        const abs = resolve(REPO_ROOT, p.slice(1));
+        const abs = resolve(REPO_ROOT, p.startsWith('/ui/') ? `clients/web/${p.slice(4)}` : p.slice(1));
         if (abs.startsWith(REPO_ROOT + '/') && existsSync(abs)) {
           res.writeHead(200, { 'content-type': MIME[extname(abs)] ?? 'application/octet-stream' });
           res.end(readFileSync(abs));

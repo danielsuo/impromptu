@@ -8,12 +8,12 @@ updated: 2026-12-30
 # Flywheel Control Plane & Maintenance Loop (`packages/flywheel`)
 
 > **Architecture note (2026-12-30):** Following the Option B cutover
-> ([`service-topology.md`](service-topology.md)), `ui/src/` is now a stateless
-> static PWA host (`ui/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
+> ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
+> static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
 > Store HTTP/SSE lives in `packages/store_http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
-> `ui/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
+> `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 
 Design specification for Impromptu's action-first **Flywheel** control plane on
 desktop and mobile (`/?view=flywheel`, `flywheel.dashboard`, `/api/flywheel/*`)
@@ -77,9 +77,9 @@ both desktop and mobile.
 
 At repository `HEAD`, `packages/flywheel/ui/` totals ~8.2k lines across
 `index.ts`, `flywheel_render.ts`, `flywheel_health_render.ts`, and
-`flywheel.css`, backed by `ui/src/api_flywheel_hot.rs`,
-`ui/src/api_flywheel_health_hot.rs`, `ui/src/flywheel_rpc.rs`,
-`ui/src/flywheel_index.rs`, `ui/src/flywheel_snapshot.rs`, and
+`flywheel.css`, backed by `clients/web/src/api_flywheel_hot.rs`,
+`clients/web/src/api_flywheel_health_hot.rs`, `clients/web/src/flywheel_rpc.rs`,
+`clients/web/src/flywheel_index.rs`, `clients/web/src/flywheel_snapshot.rs`, and
 `packages/flywheel/src/` (`lib.rs`, `pipeline.rs`, `health.rs`, `triage.rs`,
 `triage_hot.rs`, `merge_train.rs`, `promote_train.rs`, `coordination_health.rs`,
 `efficiency/mod.rs`). Despite rich instrumentation, the page exposes **only one
@@ -102,7 +102,7 @@ wall whenever any suite reports a finding or goal-proximity warning.
 | **6. Project Health suite cards** (`order: 4` when `hasIssue`; `flywheel_health_render.ts`, `health.rs`, `coordination_health.rs`, `efficiency/mod.rs`) | Paints non-blocking `gate = "triage"` suites crimson `Failed` with `ratchet_ok = false` and solid-red 11-cell history strips even when zero hard ratchet limit is set or breached. Upgrades `Pass -> Warn` (`evaluate_ratchet_with_warn`, `ratchet_warn_pct = 80`) whenever `(value - goal) / (limit - goal) >= 80%` or `value == limit` — penalizing freshly tightened monotonic ratchets with permanent amber warnings despite zero regressions, and mixing baselined debt with new findings. `evaluateHealthFreshness` marks any suite with `last_promoted_rev < current_promoted_rev` as amber `Stale`, making cron-only runtime suites (`trigger_paths = []`) and path-filtered suites (whose `trigger_paths` were untouched by recent commits) falsely `Stale` most of the day. Rolling 24h runtime findings persist hours after a fix lands with no post-recovery slice or auto-recheck. | Raw key-value finding dumps (`stage=promote N=86 p50=...`, unlinked `task-<N>` prose) do not show whether a finding is awaiting triage, already accepted and being fixed on an active task, snoozed, or dismissed. | Two-column ~900 px expanded cards push the rest of the page off screen, yet have zero per-finding actions (`Create Task`, `Snooze`, `Dismiss`, `View Task`, `Sync DAG Edges`) — only a small footer `Run` button. |
 | **7. Charts, dwell & executor tables** (`order: 5` and `order: 6`; `flywheel_render.ts`) | Always open and rendered at full height, duplicating stage summary numbers without surfacing anomalies or decision thresholds. | Purely diagnostic history presented with equal visual weight to live operational state. | Buried 3–4 screens down; not linked from cycle-time or stage anomalies. |
 | **8. Queue items list** (`order: 7`, `Active \| Blocked \| Landed \| All`; `flywheel_render.ts`) | `Blocked` combines healthy typed `depends_on` waits, operator-stopped tasks, legacy prose-blocked stranded tasks (whose prerequisites already finished without typed edges), human waits, and failure-parked tasks. | Operator cannot separate *"stranded — needs me"* from *"queued behind active parent — leave alone"*. | Buried at bottom of page; clicking navigates away instead of opening an in-context drawer/sheet with inline `Unpark & Retry`, `Decide`, or `Inspect DAG`. |
-| **9. Mobile web, PWA & native companion** (`flywheel.css`, `plugin.toml`, `mobile/`) | Horizontal-scroll 5-chip strip hides sub-lines; hover-only tooltips (such as `last_promoted_rev` and compute metadata) are unreachable on touch; `offline = "online_only"` provides no read-through snapshot on flaky mobile networks. | Single-column expanded health suites create a ~4,500 px scroll before reaching queue items; primary status and actions are buried below multi-paragraph suite metadata. | No thumb-zone action cards, no `<imp-sheet>` bottom-sheet detail or lane controls, no offline triage queueing, and no compact `imp.view@1` glanceable block for mobile widget decks ([`blocks.md`](blocks.md) §6.3, [`mobile-native.md`](mobile-native.md) §2.3). |
+| **9. Mobile web, PWA & native companion** (`flywheel.css`, `plugin.toml`, `clients/mobile/`) | Horizontal-scroll 5-chip strip hides sub-lines; hover-only tooltips (such as `last_promoted_rev` and compute metadata) are unreachable on touch; `offline = "online_only"` provides no read-through snapshot on flaky mobile networks. | Single-column expanded health suites create a ~4,500 px scroll before reaching queue items; primary status and actions are buried below multi-paragraph suite metadata. | No thumb-zone action cards, no `<imp-sheet>` bottom-sheet detail or lane controls, no offline triage queueing, and no compact `imp.view@1` glanceable block for mobile widget decks ([`blocks.md`](blocks.md) §6.3, [`mobile-native.md`](mobile-native.md) §2.3). |
 
 <!-- mdformat on -->
 
@@ -154,18 +154,18 @@ Three structural approaches were evaluated:
     §7.3).
 -   **Zero `core/` or `imp/` edits:** All proposed backend and UI work lives in
     `packages/flywheel/`, `packages/swarm/` (dispatch ledger unpark handshake),
-    `packages/tasks/` (shared unpark payload on task retry), and thin `ui/src/`
-    HTTP/index adapters, composing existing `ui/core/*` and `ui/components/*`
+    `packages/tasks/` (shared unpark payload on task retry), and thin `clients/web/src/`
+    HTTP/index adapters, composing existing `clients/web/core/*` and `clients/web/components/*`
     primitives with **`0 LOC` in `core/` or `imp/`** and strictly preserving
     `@imp/core` and `state.js` bundle caps ([`blocks.md`](blocks.md) §2.4,
     §2.6).
--   **Mobile companion boundary (`mobile/`,
+-   **Mobile companion boundary (`clients/mobile/`,
     [`mobile-native.md`](mobile-native.md) §2.3):** The bundled Zone A shell
-    (`mobile/src/`, `mobile/ios/`) remains strictly domain-free (discovery,
+    (`clients/mobile/src/`, `clients/mobile/ios/`) remains strictly domain-free (discovery,
     pairing, multi-instance switching, offline fallback). Flywheel renders in
     Zone B from the same responsive `packages/flywheel/ui/` bundle served by the
     paired instance (and staged alongside built-in plugin `dist/` bundles by
-    `mobile/scripts/sync_web.sh` for offline shell caching, plus an optional
+    `clients/mobile/scripts/sync_web.sh` for offline shell caching, plus an optional
     declarative `imp.view@1` summary representation for widget decks in `M3.3`),
     with zero Flywheel-specific native Swift/Kotlin views.
 -   **Non-Goals:** Replacing `Tasks` for general task authoring or workstream
@@ -213,8 +213,8 @@ bindings awaiting a dispatch slot — and advisory goal gaps) MUST NEVER increme
 
 Every headline number MUST declare an explicit scope (`Now` vs selected
 `<window>` in `6h | 24h | 4d | 7d`), an exact numerator/denominator, a single
-clock anchor, and a tap/click **Explain** breakdown (`ui/components/popover.ts`
-on desktop, `ui/components/sheet.ts` on mobile — never hover-only `title` text)
+clock anchor, and a tap/click **Explain** breakdown (`clients/web/components/popover.ts`
+on desktop, `clients/web/components/sheet.ts` on mobile — never hover-only `title` text)
 showing sample count `N`, exclusions, and reconciled totals. Status summaries,
 CLI `flywheel_health_status`, and `GET /api/flywheel/dashboard` MUST share the
 same projection formulas so external digests never contradict `/?view=flywheel`.
@@ -278,8 +278,8 @@ fields:
 <!-- enableFinding(LINE_OVER_80) -->
 
 Dashboard suite alerts (`HealthSuiteAlert`, declared in
-`ui/src/flywheel_index.rs`, populated in `ui/src/flywheel_snapshot.rs`, and
-projected by `ui/src/api_flywheel_hot/verdict.rs`) derive severity strictly
+`clients/web/src/flywheel_index.rs`, populated in `clients/web/src/flywheel_snapshot.rs`, and
+projected by `clients/web/src/api_flywheel_hot/verdict.rs`) derive severity strictly
 from `gate`: `gate = "blocking"` suites with `last_status` in
 `fail | failed | error | run_error | timeout` emit `AttentionSeverity::Blocking`
 (`P0`, `blocks_landing: true`), whereas `gate = "triage"` and
@@ -376,7 +376,7 @@ Health classifies into **exactly one** ownership bucket:
 <!-- enableFinding(LINE_OVER_80) -->
 
 -   **Parent-container `DagWaiting` & `TAG_SUPERSEDED` exclusion**
-    (`ui/src/flywheel_snapshot.rs`, `ui/src/flywheel_index.rs`): a
+    (`clients/web/src/flywheel_snapshot.rs`, `clients/web/src/flywheel_index.rs`): a
     `BlockerCategory::Dependency` task with `>= 1` live non-terminal,
     non-superseded `task` child linked via `subtask_of` or `child_of` (with a
     bounded `<= FAST_NODES_CLAMP` lookup of unloaded children for blocked
@@ -440,13 +440,13 @@ Every actionable surface places its primary control inline on the row and its
 full control set in the detail drawer / bottom sheet. All actions follow the
 three-variant `DoorClass` contract in [`blocks.md`](blocks.md) §6.2–§6.3
 (`read | two_way | one_way` on Rust/RPC/HTTP mapped to
-`'read' | 'two-way' | 'one-way'` in `ui/core/doors.ts`),
+`'read' | 'two-way' | 'one-way'` in `clients/web/core/doors.ts`),
 [`tool-access.md`](tool-access.md) §2, and [`offline.md`](offline.md) §6.1:
 
 -   **`read` (Tier 0):** Zero mutation; instant online and from `imp-ui-v2`
     IndexedDB cache when offline.
 -   **`two-way` (Tier 1):** Reversible, CAS-guarded, `client_op_id`-idempotent
-    (`ui/src/api_ops.rs` `run_reserved_op_sync` over `Store::reserve_op` +
+    (`clients/web/src/api_ops.rs` `run_reserved_op_sync` over `Store::reserve_op` +
     `GET /api/ops/{client_op_id}`); executes optimistically on a single
     click/tap and displays an `<imp-toast>` with inline `Undo`
     (`HUMAN_UNDO_LIMIT = 50`) and compact `ProofReceipt`
@@ -574,7 +574,7 @@ uses a single monotonic Store contract shared by **both**
     `WorkerLifecycleAction::Resume`), set
     `rec.last_unpark_epoch = node.body.unpark_epoch`, persist the ledger, and
     wake the dispatch loop immediately.
-3.  **Dashboard index parity (`ui/src/flywheel_index.rs`):**
+3.  **Dashboard index parity (`clients/web/src/flywheel_index.rs`):**
     `is_active_parked_task` treats a ledger entry `tasks[id].parked == true` as
     superseded the instant a verified-human
     `node.body.unpark_epoch > ledger_rec.last_unpark_epoch`, giving immediate
@@ -583,14 +583,14 @@ uses a single monotonic Store contract shared by **both**
 
 ### 3.4 Wire Additions Summary (Backwards-Compatible)
 
--   **`GET /api/flywheel/dashboard`** (`ui/src/api_flywheel_hot.rs`, ETag + SWR
+-   **`GET /api/flywheel/dashboard`** (`clients/web/src/api_flywheel_hot.rs`, ETag + SWR
     preserved; accepts optional `tz` IANA name or `tz_offset_min`, defaulting to
     UTC for machine callers):
     -   `verdict`: `{ state: "needs_you" | "swarm_working" | "healthy_idle",
         severity: "blocking" | "action_needed" | "none", blocking_count,
         action_needed_count, needs_you_count, headline, live_promoted_rev,
         last_promoted_binary_rev }`.
-    -   `attention_items[]` (`ui/src/api_flywheel_hot/verdict.rs`): bounded
+    -   `attention_items[]` (`clients/web/src/api_flywheel_hot/verdict.rs`): bounded
         (`<= 100`, `MAX_ATTENTION_ITEMS_RETURNED`, with exact
         `attention_items_total` and `attention_items_truncated`),
         priority-sorted `Needs You` entries `{ subject, kind: "breaker" |
@@ -615,7 +615,7 @@ uses a single monotonic Store contract shared by **both**
         whitespace characters to single spaces and clamping labels (`<= 80`),
         titles (`<= 240`), and prose fields (`<= 360`) in Unicode scalar values.
     -   **Fresh `TriageContext` enrichment & non-pinning**
-        (`ui/src/flywheel_rpc.rs`): before encoding,
+        (`clients/web/src/flywheel_rpc.rs`): before encoding,
         `enrich_and_cache_dashboard` queries
         `get_cached_pending_triage_contexts` for pending `triage` items (`0`
         RPCs when none are wanted or `flywheel` is not running). A
@@ -636,7 +636,7 @@ uses a single monotonic Store contract shared by **both**
         dashboard responses while retaining the warm snapshot so `ETag`/`304`
         stays exact.
     -   `auto_fixing[]`: bounded (`<= 100`, `MAX_AUTO_FIXING_RETURNED` in
-        `ui/src/api_flywheel_hot/verdict.rs`) active autonomous remediations
+        `clients/web/src/api_flywheel_hot/verdict.rs`) active autonomous remediations
         `{ id, kind: "triage_task" | "peel_rebase" | "baseline_recovery" |
         "canary_verify", label, task_id?, task_status?, owner?, change_ref?,
         suite_id?, batch_id?, started_at_ms }`.
@@ -655,7 +655,7 @@ uses a single monotonic Store contract shared by **both**
         parked_items[]}`, and `merge_train.{window, batches_assembled,
         batches_verified, batches_submitted, batches_promoted, first_pass_pct,
         peeled_tasks, conflict_hotspots[]}`.
--   **`GET /api/flywheel/health`** (`ui/src/api_flywheel_health_hot.rs`,
+-   **`GET /api/flywheel/health`** (`clients/web/src/api_flywheel_health_hot.rs`,
     `?detail=full` for drawer drill-down):
     -   Top-level `triage_counts: { pending, fixing, snoozed, dismissed }`
         (projected from the full indexed binding map, never truncated by
@@ -665,11 +665,11 @@ uses a single monotonic Store contract shared by **both**
         dismissed, baseline_capped, over_limit, within_limit, above_goal,
         at_goal }`, `linked_tasks[]`, and per-violation `resolution` +
         `baseline_capped` + `referenced_task_ids[]`.
--   **`POST /api/flywheel/triage/{binding_id}`** (`ui/src/flywheel_rpc.rs`):
+-   **`POST /api/flywheel/triage/{binding_id}`** (`clients/web/src/flywheel_rpc.rs`):
     adds `action: "reopen"`, optional `priority` on `accept`, and `client_op_id`
     deduplication + `receipt`; companion `POST /api/flywheel/health/findings`
     handles unbound finding triage atomically.
--   **`POST /api/flywheel/control`** (thin relay in `ui/src/flywheel_rpc.rs`
+-   **`POST /api/flywheel/control`** (thin relay in `clients/web/src/flywheel_rpc.rs`
     delegating train/DAG/snapshot actions to `flywheel/control` and dispatch
     pause/reset/unpark to the Store contracts in §3.1 and §3.3). Both
     `GET /api/flywheel/dashboard` and `GET /api/flywheel/health` remain strictly
@@ -891,7 +891,7 @@ dismissed triage`, `Open Tasks Pipeline`).
 ### 4.3 Mobile Layout (`375..430 px` Web, PWA & Native iOS/Android)
 
 On `< 768 px` (mobile browsers, installed home-screen PWA, and native iOS /
-Android companion apps in `mobile/` Zone B), Flywheel renders a purpose-built
+Android companion apps in `clients/mobile/` Zone B), Flywheel renders a purpose-built
 vertical thumb flow — **zero** horizontal scrolling
 (`scrollWidth <= clientWidth` down to `320 px`), **zero** multi-column tables,
 **zero** hover-only information, and every interactive target `>= 44x44 px`
@@ -925,7 +925,7 @@ vertical thumb flow — **zero** horizontal scrolling
         sheet (a second tap on the active card closes it and restores focus;
         `breaker`/`train` cards forward to
         `/?view=tasks&tab=pipeline&focus=lane:<id>`). Horizontal
-        swipe on a `Triage` card triggers `Snooze 24h` (`ui/core/gesture.ts`,
+        swipe on a `Triage` card triggers `Snooze 24h` (`clients/web/core/gesture.ts`,
         respecting `prefers-reduced-motion` and never conflicting with
         screen-edge back-swipe) with an immediate `Snoozed 24h · Undo` toast
         anchored above the bottom bar; button parity is always visible so zero
@@ -1020,9 +1020,9 @@ Aligned with [`offline.md`](offline.md), [`blocks.md`](blocks.md) §6.3, and
 
 | # | Edge Case | Required Behavior | Deterministic Verification Oracle |
 |---|---|---|---|
-| **1** | **Operator retries a failure-parked task from either `Flywheel` or `Tasks`** | Single atomic commit clears task park tags/fields, increments `unpark_epoch`, resets `TaskDispatcher` ledger `parked` + failure/slot counters, drops `Breaker` parked count immediately, and dispatches on the next free worker seat (zero zombie-parked `todo` tasks). | Rust integration test across `packages/swarm`, `ui/src`, and `packages/flywheel`: park task via 2 consecutive failures -> retry via both `POST /api/flywheel/control` and `PATCH /api/tasks/{id}` -> assert `parked_count == 0`, `rec.parked == false`, and task claims a worker. |
+| **1** | **Operator retries a failure-parked task from either `Flywheel` or `Tasks`** | Single atomic commit clears task park tags/fields, increments `unpark_epoch`, resets `TaskDispatcher` ledger `parked` + failure/slot counters, drops `Breaker` parked count immediately, and dispatches on the next free worker seat (zero zombie-parked `todo` tasks). | Rust integration test across `packages/swarm`, `clients/web/src`, and `packages/flywheel`: park task via 2 consecutive failures -> retry via both `POST /api/flywheel/control` and `PATCH /api/tasks/{id}` -> assert `parked_count == 0`, `rec.parked == false`, and task claims a worker. |
 | **2** | **Tightened monotonic ratchet ceiling (`value == limit`, `0` regressions) & goal-only metrics (`baseline == null`)** | Suite reports `ratchet_ok = true` and `display_status = "passing"` with quiet `K toward goal` sub-text; zero red `Failed`, zero amber `Warning`, zero `Needs You` entry. Hard breach (`value > limit`) immediately flips to `blocking_fail` / `needs_triage` / `advisory` per `gate`. | Unit tests in `health.rs` and `flywheel_health.test.ts` covering `value == limit`, `85%` span, `value > limit`, and `baseline == null` across all 3 `HealthGateMode`s. |
-| **3** | **Cron-only runtime suite & path-filtered static suite after unrelated promotions** | Cron-only suite (`schedule_cron = "0 */6 * * *"`, `trigger_paths = []`) stays `scheduled_ok` (`4h ago · next 2h`) across 20 promotions until `> 9h` old; path-filtered suite (`trigger_paths = ["mobile/**"]`) stays `current` when only `packages/**` changes, and flips `stale` only if a `mobile/**` promotion goes unchecked `> 5m`. | Unit tests on `freshness` computation for cron-only, path-only, hybrid, post-fix-promoted, never-run, disabled, and retired suites. |
+| **3** | **Cron-only runtime suite & path-filtered static suite after unrelated promotions** | Cron-only suite (`schedule_cron = "0 */6 * * *"`, `trigger_paths = []`) stays `scheduled_ok` (`4h ago · next 2h`) across 20 promotions until `> 9h` old; path-filtered suite (`trigger_paths = ["clients/mobile/**"]`) stays `current` when only `packages/**` changes, and flips `stale` only if a `clients/mobile/**` promotion goes unchecked `> 5m`. | Unit tests on `freshness` computation for cron-only, path-only, hybrid, post-fix-promoted, never-run, disabled, and retired suites. |
 | **4** | **KPI & triage count reconciliation across all endpoints and windows** | `queued == ready + dag_waiting + attention_blocked + stopped`; `landed_all_time + closed_no_change_all_time == total_done`; `triage_counts.pending` matches 1:1 across `/dashboard`, `/health` (health subset), and `/triage?status=pending` even past `FAST_NODES_CLAMP`, excluding future `Deferred` and `>= 2`-clean-run superseded `Pending` bindings; `Train` counts reflect active `<window>`. | Rust property/integration test seeding multi-window landings, 4 no-change resolutions, active/future/expired deferrals, clean-run supersession, and `> 500` bindings. |
 | **5** | **Finding already accepted into an active fix task (or fix just promoted)** | Finding and suite show `Fixing -> task-<N>` (`Swarm Auto-Fixing`, removed from `Needs You`); when `task-<N>` promotes, debounced targeted suite re-run clears the finding and closes the binding with receipt. | Integration test: emit `gate = "triage"` finding -> `accept` -> assert `needs_you == 0` and `auto_fixing` links `task-<N>` -> promote `task-<N>` -> verify targeted re-run and clean status. |
 | **6** | **Desktop (`1440x900`, `1280x800`) and Mobile (`320x568`, `375x812`, `390x844`, `430x932`) layout & touch parity** | Zero horizontal overflow (`scrollWidth <= clientWidth`), zero clipped/overlapping controls, `>= 44x44 px` coarse targets with `>= 8 px` gap, all actions reachable without hover or swipe-only gestures, Band 0–3 visible in first desktop frame, verdict + top `Needs You` + 2-row KPI grid visible on mobile, `< 100 ms` RAIL drawer/sheet open, dark + light contrast floor met. | Fail-closed headless Chrome CDP tests (`flywheel_cdp.test.ts`) across all 6 viewports and both themes, covering healthy (`K == 0`), mixed (`K == 3`), and incident (`K == 12`, blocking) states. |
@@ -1045,9 +1045,9 @@ Each slice is small, single-concern, independently verifiable, and touches
 
 | Milestone | Scope (Disjoint Slices) | Exit Criteria & Verification |
 |---|---|---|
-| **`M1` — Truthful Data, Park/Retry Integrity & Honest Severity (P0)** | **`M1.1` Atomic unpark/retry:** `unpark_epoch` task/ledger reconciliation across `packages/swarm/src/task_dispatch.rs`, `ui/src/api_tasks.rs`, `ui/src/flywheel_index.rs`, and `packages/tasks/ui/` + itemized `parked_items[]` / `stopped_count`. **`M1.2` Canonical KPIs & triage parity:** `verdict`, `attention_items[]`, `auto_fixing[]`, `ready/dag_waiting/attention_blocked` queue split & non-DAG bottleneck rule, windowed `merge_train`, explicit `promoting_targets` vs `live_promoted_rev`, `landed_all_time` + `closed_no_change` + local `today`, optional `post_recovery_cycle`, unified un-clamped `triage_counts`, per-violation `resolution` linkage, and `>= 2`-clean-run auto-resolution of superseded `Pending` health bindings. **`M1.3` Honest severity & freshness:** decouple `ratchet_ok` from unratcheted findings, project gate-aware `display_status` (no red non-blocking suites, no 80%-proximity false warnings, `baseline_capped` separation), path-aware `last_relevant_rev` & cron-aware freshness, and debounced post-fix suite recheck. | Edge cases #1–#5 passing in Rust unit/integration suites; every dashboard/health/triage count reconciles algebraically; zero zombie-parked tasks after UI retry; `tools/verify/doctor.sh --strict` & `tools/verify/pre_push_audit.sh --fast` exit `0`. |
+| **`M1` — Truthful Data, Park/Retry Integrity & Honest Severity (P0)** | **`M1.1` Atomic unpark/retry:** `unpark_epoch` task/ledger reconciliation across `packages/swarm/src/task_dispatch.rs`, `clients/web/src/api_tasks.rs`, `clients/web/src/flywheel_index.rs`, and `packages/tasks/ui/` + itemized `parked_items[]` / `stopped_count`. **`M1.2` Canonical KPIs & triage parity:** `verdict`, `attention_items[]`, `auto_fixing[]`, `ready/dag_waiting/attention_blocked` queue split & non-DAG bottleneck rule, windowed `merge_train`, explicit `promoting_targets` vs `live_promoted_rev`, `landed_all_time` + `closed_no_change` + local `today`, optional `post_recovery_cycle`, unified un-clamped `triage_counts`, per-violation `resolution` linkage, and `>= 2`-clean-run auto-resolution of superseded `Pending` health bindings. **`M1.3` Honest severity & freshness:** decouple `ratchet_ok` from unratcheted findings, project gate-aware `display_status` (no red non-blocking suites, no 80%-proximity false warnings, `baseline_capped` separation), path-aware `last_relevant_rev` & cron-aware freshness, and debounced post-fix suite recheck. | Edge cases #1–#5 passing in Rust unit/integration suites; every dashboard/health/triage count reconciles algebraically; zero zombie-parked tasks after UI retry; `tools/verify/doctor.sh --strict` & `tools/verify/pre_push_audit.sh --fast` exit `0`. |
 | **`M2` — Action-First Desktop Control Plane & Inline Controls (P0)** | **`M2.1` Control & triage endpoints:** `POST /api/flywheel/control` + `flywheel/control` RPC (`unpark_task`, `unpark_all`, `pause/resume_dispatch`, `reset_breaker`, `pause/resume/kick_train`, `sync_dag_edges` dry-run/apply, `archive_retired_suite`), `TriageAction::Reopen`, `POST /api/flywheel/health/findings`, `client_op_id` `run_reserved_op_sync`, CAS `409`, `ProofReceipt`, and updated `packages/flywheel/plugin.toml` `[[ui.blocks]]` + mirrored `[ui.capabilities]`. **`M2.2` Subtract & rebuild 4-band desktop view:** Band 0–4 layout, `needs_you` bottom-nav badge (`null` at `0`), KPI explain popovers, interactive lane pills, `Swarm Auto-Fixing` strip, compact 1-row-per-suite `Project Health` (deleting the multi-thousand-LOC inline expanded card wall and decoder legend), and lazy collapsed `Trends & Dwell`. **`M2.3` Right detail drawer, keyboard & search:** `<imp-drawer side="end">` for `triage`, `suite`, `lane`/`batch`, `task` (with mini-DAG & `Sync DAG Edges`), and `kpi`; `<imp-confirm-gate>` + `inline_double_tap` + `Undo` toasts; `j/k/Enter/Escape/r//` + `PageSearchSource`. | Edge cases #6 (desktop/tablet), #8, and #9 passing; net LOC reduction in `packages/flywheel/ui/`; `< 100 ms` RAIL transitions and `<= 10 ms` p95 warm `/dashboard` & `/health`; zero cross-plugin imports; `@imp/core` and `state.js` gzip caps untouched. |
-| **`M3` — Mobile-First Flow, Offline Continuity & Glanceable Block (P1)** | **`M3.1` Thumb-first mobile UX:** sticky verdict/window header, top `Needs You` action cards (`>= 44 px` CTAs + swipe-to-snooze with `Undo`), 2-row (3+2) zero-overflow pipeline grid with visible sub-text, stacked compact suite rows, `<imp-sheet>` bottom-sheet detail & lane controls, and safe-area/bottom-bar clearance. **`M3.2` Offline & stale clarity:** `imp-ui-v2` IDB read-through snapshot cache, connection/staleness banner, causal `OutboxAction` queueing for `defer`/`reject`/`reopen` (promoting `imp.module@1` to `offline = "interactive"`), fail-closed `E_OFFLINE_ONE_WAY` gating, and sign-out purge. **`M3.3` Companion & glanceable parity:** foreground SSE/ETag resume verification in `mobile/` Zone B, deep-link opening for `?view=flywheel&focus=...`, and second `imp.view@1` glanceable summary representation (`display_modes = ["inline", "glance"]`, `size_slots = ["sm", "md"]`, `offline = "snapshot"`, `redact_locked`) for inline chat and mobile PWA/native widget decks ([`blocks.md`](blocks.md) §6.3). | Edge cases #6 (all 4 mobile viewports, dark + light) and #7 passing in Chrome CDP + `mobile/scripts/sync_web.sh --check` + mobile test suite; zero horizontal overflow at `320..430 px`; offline cold reload `<= 100 ms` with `0` `one-way` leaks. |
+| **`M3` — Mobile-First Flow, Offline Continuity & Glanceable Block (P1)** | **`M3.1` Thumb-first mobile UX:** sticky verdict/window header, top `Needs You` action cards (`>= 44 px` CTAs + swipe-to-snooze with `Undo`), 2-row (3+2) zero-overflow pipeline grid with visible sub-text, stacked compact suite rows, `<imp-sheet>` bottom-sheet detail & lane controls, and safe-area/bottom-bar clearance. **`M3.2` Offline & stale clarity:** `imp-ui-v2` IDB read-through snapshot cache, connection/staleness banner, causal `OutboxAction` queueing for `defer`/`reject`/`reopen` (promoting `imp.module@1` to `offline = "interactive"`), fail-closed `E_OFFLINE_ONE_WAY` gating, and sign-out purge. **`M3.3` Companion & glanceable parity:** foreground SSE/ETag resume verification in `clients/mobile/` Zone B, deep-link opening for `?view=flywheel&focus=...`, and second `imp.view@1` glanceable summary representation (`display_modes = ["inline", "glance"]`, `size_slots = ["sm", "md"]`, `offline = "snapshot"`, `redact_locked`) for inline chat and mobile PWA/native widget decks ([`blocks.md`](blocks.md) §6.3). | Edge cases #6 (all 4 mobile viewports, dark + light) and #7 passing in Chrome CDP + `clients/mobile/scripts/sync_web.sh --check` + mobile test suite; zero horizontal overflow at `320..430 px`; offline cold reload `<= 100 ms` with `0` `one-way` leaks. |
 
 <!-- mdformat on -->
 
@@ -1106,7 +1106,7 @@ state directory, config, and binary staging root) synced automatically from a
 clean checkout at `HEAD`:
 
 -   **Clean Build & Atomic Staging**: Sync clean workspace to latest `HEAD`,
-    compile frontend bundles (`ui/scripts/build_frontend.sh`) before release
+    compile frontend bundles (`clients/web/scripts/build_frontend.sh`) before release
     binary builds, stage updated binaries and plugin bundles with
     rollback-on-failure, and commit the synced-revision marker **only** after
     `/readyz` returns `ok` with a fresh `boot_id`.
@@ -1146,7 +1146,7 @@ store enforces three boundaries:
 | Domain | Tier A: Frequent / Deterministic | Tier B: Periodic / Holistic + Agentic |
 |---|---|---|
 | **Runtime UI & Store** *(after demo sync / snapshot)* | **DOM, CDP, Network & API Truth**: Cold load, `api_truth_consistency`, console/HTTP `>= 400`, SSE health, CLS (`<= 0.02`), idle mutation churn, contrast floor, clipped labels, overlapping controls, wrapped toolbars, zero horizontal overflow, stuck spinners, plus UI transitions measured against `<= 100 ms` RAIL response and `<= 16.7 ms` (60 fps) frame pacing (excluding harness settle sleeps). | **Multimodal Visual & Walkthrough Audit**: Inspect captured desktop (`dark`/`light`, `1440x900` & `1280x800`), tablet, mobile (`375x812`–`430x932`), and drawer/sheet screenshots and walkthrough captures for layout clarity, unpopulated states, and visible errors, with strict filename grounding and deterministic-first suppression. |
-| **Code & Coordination Health** *(path + cron cadence)* | **Per-Component & Coordination Sweeps** (`core/`, `imp/`, `packages/*`, `ui/*`, `mobile/`, `coordination-axioms`, `runtime-efficiency`): Intra-crate duplication, oversized modules, `#[allow(dead_code)]` / `#[allow(clippy::...)]`, `tools/verify/doctor.sh --strict` boundary caps, pre-commit hook budgets, typed Store/DAG edge hygiene, prompt/skill budgets, and zero-LLM token/cache/landing efficiency. | **Whole-System Sweeps** *(periodic, lower frequency)*: Cross-crate coupling, Concentric Trust Ring inward-only DAG ([`concentric-trust-rings.md`](concentric-trust-rings.md)), single composition root parity, `packages/store/` domain-freedom, capability-vs-policy separation, monotonic `tools/verify/arch_ratchet.toml` ceilings, and OSS purity (`tools/verify/pre_push_audit.sh`). |
+| **Code & Coordination Health** *(path + cron cadence)* | **Per-Component & Coordination Sweeps** (`core/`, `imp/`, `packages/*`, `clients/web/*`, `clients/mobile/`, `coordination-axioms`, `runtime-efficiency`): Intra-crate duplication, oversized modules, `#[allow(dead_code)]` / `#[allow(clippy::...)]`, `tools/verify/doctor.sh --strict` boundary caps, pre-commit hook budgets, typed Store/DAG edge hygiene, prompt/skill budgets, and zero-LLM token/cache/landing efficiency. | **Whole-System Sweeps** *(periodic, lower frequency)*: Cross-crate coupling, Concentric Trust Ring inward-only DAG ([`concentric-trust-rings.md`](concentric-trust-rings.md)), single composition root parity, `packages/store/` domain-freedom, capability-vs-policy separation, monotonic `tools/verify/arch_ratchet.toml` ceilings, and OSS purity (`tools/verify/pre_push_audit.sh`). |
 
 <!-- mdformat on -->
 
@@ -1381,11 +1381,11 @@ explicit verified-human `OneWay` confirmation (§3.1).
         a broad root scope (e.g. `.` or `/`), has first segment `*` or `**`,
         targets protected root `core/` or `imp/` (first segment `core` or
         `imp`), has any `*_ratchet.toml` segment (including before `:`), or
-        matches `ui/tests/invariants*`. Low-risk `health_finding` items
+        matches `clients/web/tests/invariants*`. Low-risk `health_finding` items
         (including synthetic probe scopes such as `ui:*` and `store.db:*`) and
         non-safety `shift_left_ratchet` items (including
         `tools/verify/doctor.sh`,
-        `tools/eval/`, and nested paths such as `ui/core/*`) classify as
+        `tools/eval/`, and nested paths such as `clients/web/core/*`) classify as
         `LowRisk`.
     -   *Idempotent untouched-backlog promotion:* in
         `FlywheelPipeline::sync_once` before Phase B dispatch, when
@@ -1431,7 +1431,7 @@ explicit verified-human `OneWay` confirmation (§3.1).
         `resolution="no_code"`, `"already_shipped"`, or `"duplicate"` and
         concrete evidence; and escalate via `task_decide` instead of editing if
         fixing requires `core/`, `imp/`, `*_ratchet.toml` baselines,
-        `ui/tests/invariants*`, or a high-risk trade-off (otherwise ship the
+        `clients/web/tests/invariants*`, or a high-risk trade-off (otherwise ship the
         smallest verified fix and passing tests). Auto-emitted `shift_left`
         tasks likewise use `build_shift_left_dispatch_copy` and the `P3`–`P4`
         clamp. Closing a `health_finding` task on an `Accepted` binding (e.g.

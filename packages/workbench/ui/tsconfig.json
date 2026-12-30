@@ -7,10 +7,10 @@
     "noImplicitOverride": true,
     "removeComments": true,
     "paths": {
-      "@imp/theme": ["../../../ui/theme/index.ts"],
-      "@imp/theme/*": ["../../../ui/theme/*"],
-      "@imp/core/*": ["../../../ui/core/*"],
-      "@imp/components/*": ["../../../ui/components/*"]
+      "@imp/theme": ["../../../clients/web/theme/index.ts"],
+      "@imp/theme/*": ["../../../clients/web/theme/*"],
+      "@imp/core/*": ["../../../clients/web/core/*"],
+      "@imp/components/*": ["../../../clients/web/components/*"]
     },
     "noEmit": true
   },

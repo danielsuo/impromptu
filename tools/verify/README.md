@@ -28,8 +28,8 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
     -   Pass `--ui-only --skip-build-fe` for fast frontend-only hygiene checks;
         use `tools/verify/verify_ui_fast.sh`
         (`[--cdp] [--cdp-test <FILE>] [--test <FILE>]`) for a single-command
-        `<45s` UI inner loop with zero Rust compilation (`ui/embedded_assets`
-        leaf crate isolates `ui/dist/**` from `impromptu_ui`).
+        `<45s` UI inner loop with zero Rust compilation (`clients/web/embedded_assets`
+        leaf crate isolates `clients/web/dist/**` from `impromptu_ui`).
     -   Verifies required tools (`cargo`, `python3`) and non-empty stage
         scripts.
     -   Enforces `core/` purity (`core/src/` zero plugin imports;
@@ -39,8 +39,8 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
     -   Enforces fail-closed protected-directory edit gating (`core/`, `imp/` —
         unlock with `IMPROMPTU_OWNER_APPROVED_CORE=1`) across both `.git` and
         `.jj` (including non-colocated) workspaces.
-    -   Enforces TypeScript-only frontend rules (`ui/` + `packages/*/ui/`,
-        except the Node CLI build wrapper `ui/tools/build_ui.mjs`),
+    -   Enforces TypeScript-only frontend rules (`clients/web/` + `packages/*/ui/`,
+        except the Node CLI build wrapper `clients/web/tools/build_ui.mjs`),
         `@imp/{theme,core,components}` isolation, supply chain / CSP invariants,
         unified `flywheel` UI feature-map sync, and fail-closed headless Chrome
         CDP coverage & skip guards (`#10a-#10h`: `frontend-esm`, `frontend-dag`,
@@ -94,7 +94,7 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
    - `_cargo_env.sh` also auto-enables `RUSTC_WRAPPER=sccache` when `sccache`
      is on `PATH` and healthy (never overriding an explicit `RUSTC_WRAPPER`,
      falling back cleanly to plain `rustc` when absent).
-   - Runs `./ui/scripts/build_frontend.sh --check` when `tsc` (or `TSC_BIN`) is
+   - Runs `./clients/web/scripts/build_frontend.sh --check` when `tsc` (or `TSC_BIN`) is
      available (set `REQUIRE_TSC=1` to fail if `tsc` is missing).
 
 3. **Stage 2 — `tools/verify/test.sh`** (`TARGET | --fast | --changed-file <path> |
@@ -114,7 +114,7 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
    - With `[TARGET]` (crate name, crate subdirectory, `.rs` source/test file
      path resolved to its owning `Cargo.toml` package, or test filter), runs
      scoped `cargo test -p <pkg>` for fast inner loops (`IMP_REQUIRE_CDP=1` is
-     enforced automatically when targeting `ui/tests/*_test.rs` CDP targets or
+     enforced automatically when targeting `clients/web/tests/*_test.rs` CDP targets or
      `ui`/`impromptu_ui` without `--fast`).
    - With `--ui`, exports `IMP_REQUIRE_CDP=1` and runs affected feature
      headless Chrome CDP suites plus `ui_cdp_core_test` (or escalates to
@@ -133,7 +133,7 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
      `imp pkg compat`, runs
      `tools/verify/test_views_skill.py` (hermetic scaffold, validator,
      data-model,
-     taint, UX lint, and class-deletion tests for `ui/skills/construct-view/`),
+     taint, UX lint, and class-deletion tests for `clients/web/skills/construct-view/`),
      and runs `./tools/verify/pre_push_audit.sh --skip-tests` when present.
 
 4. **Stage 3 — `tools/verify/mutants.sh`**:
@@ -176,12 +176,12 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
   `--changed-only` mode).
 - `CARGO_OFFLINE=1`: Pass `--offline` to all `cargo` invocations.
 - `TSC_BIN` / `NODE_BIN`: Override the TypeScript compiler used by
-  `ui/scripts/build_frontend.sh --check`.
+  `clients/web/scripts/build_frontend.sh --check`.
 - `REQUIRE_TSC=1`: Fail in `compile.sh` if no `tsc` binary is available.
 - `IMPROMPTU_OWNER_APPROVED_CORE=1`: Unlock the protected-directory gate in
   `doctor.sh` after owner approval.
 - `IMP_REQUIRE_CDP=1` / `IMP_CHROME_BIN` / `IMP_CHANGED_FILES`: Fail closed in
-  `ui/tests/` if headless Chrome or `python3` `websockets` is missing or a
+  `clients/web/tests/` if headless Chrome or `python3` `websockets` is missing or a
   browser test skips (`exit 77`); override the Chrome binary path; or pass a
   changed-file list to `tools/verify/test.sh` for UI/refactor classification.
 - `RUN_CARGO_MUTANTS=0` / `REQUIRE_CARGO_MUTANTS=1`: Control `cargo-mutants`

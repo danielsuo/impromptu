@@ -287,8 +287,8 @@ and
     (`Context`, `Event`, `Func`, `Source`, `emit`, `Plugin`), `core::rpc` +
     `HelloParams`, `Store`'s generic `Node`/`Edge`/`StoreEvent` + CAS +
     `store.commit.{before,after,apply}` + `StateFn` (`state:<actor>:<key>`),
-    `packages/turn/`'s `Model`/`DoorClass`/tool contracts, `ui/core/`
-    (`@imp/core`) and `ui/components/` (`@imp/components`) public component
+    `packages/turn/`'s `Model`/`DoorClass`/tool contracts, `clients/web/core/`
+    (`@imp/core`) and `clients/web/components/` (`@imp/components`) public component
     events, declared `plugin.toml` `[[groups]]` contracts checked by
     `ContractGraph` (`packages/services/src/contracts/`), and optional open-ended
     hook conventions paired with a single typed contract (such as
@@ -309,7 +309,7 @@ Class | Failure Mode to Spot | Canonical Replacement
 **2. Cross-plugin `body`, `StateFn` & direct writes** | Reading/patching sibling `body["..."]` keys, `_`-prefixed sentinels, `state:<actor>:<key>` IDs, or `StateFn` keys; minting/mutating sibling nodes (`task`, `actor`, `channel`, `artifact`) via raw `CommitOp::PutNode`/`PatchNode`. | Keep `body` and `StateFn` private; call owner tools/RPCs or invert via domain events (`A` emits -> owner `B` writes). Inherit fork state via `Context` `ForkHook` or manifest metadata.
 **3. Undeclared contracts & error prose** | Missing `plugin.toml`; drifted `EmitEvent`/`on`/`emit_allow`/`state_reads`/`state_writes`/`tables`/`isolated_edge_kinds`; `is_graph_state_key` (`node:*`, `table:*`) blind spots; parallel edge aliases (`reply_to` vs `replies_to`); error-prose matching. | Keep `plugin.toml` + `annotate_contract` synced with `ContractGraph` (`packages/services/src/contracts/`). Canonicalize one edge kind per relation; match typed error variants/codes.
 **4. Sibling config, env vars, paths & raw SQLite** | Reading `[<other_plugin>]` TOML; new `IMP_*`/`IMPROMPTU_*`/`SWARM_*` env vars; hardcoded sibling DBs (`telemetry.db`), paths, or `/proc` env inspection; raw SQLite on `store.db` (`node_tag_index`). | Read only own `[<plugin>]`/`[plugins.<group>]` or host `HelloParams` / `Context` extensions; use `Store` APIs / `store/*` RPC.
-**5. Magic IDs & duplicated cross-layer protocols** | Branching on hardcoded role/principal/channel/view strings (`lead`, `worker-*`, `reviewer`, `host_lead`, `human:owner`, `role:human`, `?view=...`); duplicated `#[serde(deny_unknown_fields)]` structs, constants, TTLs, or parsers across Rust/TS/downstream; untyped DOM `CustomEvent`s; constructed `/api/` strings evading `doctor.sh` `#10e`. | Branch on typed lifecycle/capability fields. Project typed fields from `ui/src/` (importing owning crate) instead of re-parsing in TS; put shared UI events in `@imp/core`; share OSS schemas/constants with downstream.
+**5. Magic IDs & duplicated cross-layer protocols** | Branching on hardcoded role/principal/channel/view strings (`lead`, `worker-*`, `reviewer`, `host_lead`, `human:owner`, `role:human`, `?view=...`); duplicated `#[serde(deny_unknown_fields)]` structs, constants, TTLs, or parsers across Rust/TS/downstream; untyped DOM `CustomEvent`s; constructed `/api/` strings evading `doctor.sh` `#10e`. | Branch on typed lifecycle/capability fields. Project typed fields from `clients/web/src/` (importing owning crate) instead of re-parsing in TS; put shared UI events in `@imp/core`; share OSS schemas/constants with downstream.
 **6. Temporal, priority & migration coupling** | Magic `i32` hook priorities (`i32::MAX - 1`); computing future `node.version` increments across commits; order-dependent startup migrations; lazy `ensure_table` races. | Use named priority bands or causal event chaining; replace version math with owner event metadata; make migrations idempotent and register tables at init.
 
 ### 6.3 Lifecycle Checklist (Prevent & Root Out)
@@ -317,7 +317,7 @@ Class | Failure Mode to Spot | Canonical Replacement
 -   **Planning (`<= 3`-bullet plan):** For any shared state, tag, edge, event,
     config key, or UI field, name its **single owning plugin** and the
     cross-boundary mechanism (direct typed import along the DAG, event/`Func`
-    inversion, `plugin.toml` contract, or typed `ui/src/` projection). Confirm
+    inversion, `plugin.toml` contract, or typed `clients/web/src/` projection). Confirm
     the non-owning plugin still works cleanly when the owner is disabled.
 -   **Implementation (prevent + boy-scout root-out):** Never add a new reader or
     writer to an existing unchecked string convention. When touching an already
@@ -351,7 +351,7 @@ Class | Failure Mode to Spot | Canonical Replacement
     coupling class twice, encode a deterministic check in
     `tools/verify/doctor.sh`,
     `ContractGraph` (`packages/services/src/contracts/`), a `store.commit.before`
-    validator, or `ui/tests/invariants.test.ts` (for example, static
+    validator, or `clients/web/tests/invariants.test.ts` (for example, static
     manifest-vs-source parity, expanded env-var ratchets, or forbidden
     constructed `/api/` strings).
 

@@ -1,6 +1,6 @@
 //! Deterministic, zero-network spec, dashboard UX, trust-ring/taint, parameter, collection-record,
 //! and link-cycle validator aligned 1:1 with `specs/views.md`, `specs/blocks.md`, and
-//! `ui/skills/views/scripts/validate_view.py`.
+//! `clients/web/skills/views/scripts/validate_view.py`.
 
 mod containers;
 mod doc;

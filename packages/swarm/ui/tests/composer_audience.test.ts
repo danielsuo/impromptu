@@ -11,7 +11,7 @@ import { gzipSync } from 'node:zlib';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -143,7 +143,7 @@ class FakeDoc {
   }
 }
 
-import type { MutateInput, NodeRecord } from '../../../../ui/core/state.ts';
+import type { MutateInput, NodeRecord } from '../../../../clients/web/core/state.ts';
 import type { AnyUiState } from '../bus.ts';
 import type { GraphMessage } from '../graph.ts';
 

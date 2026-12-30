@@ -58,10 +58,10 @@ make_fixture() {
   local dest="$1"
   mkdir -p "${dest}/core/src" "${dest}/core/tests" "${dest}/imp/src" \
     "${dest}/packages/store/src" "${dest}/packages/store/tests" \
-    "${dest}/ui/dist" "${dest}/ui/components/dist" "${dest}/ui/core" \
-    "${dest}/ui/theme" "${dest}/ui/static" "${dest}/ui/tests" \
+    "${dest}/clients/web/dist" "${dest}/clients/web/components/dist" "${dest}/clients/web/core" \
+    "${dest}/clients/web/theme" "${dest}/clients/web/static" "${dest}/clients/web/tests" \
     "${dest}/packages/flywheel/skills/flywheel/references" \
-    "${dest}/ui/scripts" "${dest}/tools/verify" "${dest}/.github/workflows"
+    "${dest}/clients/web/scripts" "${dest}/tools/verify" "${dest}/.github/workflows"
 
   for f in Cargo.toml LICENSE; do
     [[ -f "${ROOT}/${f}" ]] && cp -a "${ROOT}/${f}" "${dest}/"
@@ -85,7 +85,7 @@ updated: 2026-12-22
 
 # Sample Spec
 EOF
-  # Referenced by copied ui/scripts/build_frontend.sh (docs-dead-paths).
+  # Referenced by copied clients/web/scripts/build_frontend.sh (docs-dead-paths).
   cat > "${dest}/specs/offline.md" <<'EOF'
 ---
 title: Offline Spec
@@ -123,18 +123,18 @@ EOF
 EOF
   cp -a "${ROOT}/packages/store/Cargo.toml" "${dest}/packages/store/Cargo.toml"
   cp -a "${ROOT}/packages/store/plugin.toml" "${dest}/packages/store/plugin.toml"
-  cp -a "${ROOT}/ui/theme/tokens.css" "${dest}/ui/theme/tokens.css"
+  cp -a "${ROOT}/clients/web/theme/tokens.css" "${dest}/clients/web/theme/tokens.css"
   for f in theme.css boot.css boot.js index.html asset_manifest.json embedded_assets.in; do
-    [[ -f "${ROOT}/ui/dist/${f}" ]] && cp -a "${ROOT}/ui/dist/${f}" "${dest}/ui/dist/${f}"
+    [[ -f "${ROOT}/clients/web/dist/${f}" ]] && cp -a "${ROOT}/clients/web/dist/${f}" "${dest}/clients/web/dist/${f}"
   done
-  cp -a "${ROOT}/ui/tests/common.rs" "${ROOT}/ui/tests/impromptu_ui_common.rs" "${dest}/ui/tests/"
+  cp -a "${ROOT}/clients/web/tests/common.rs" "${ROOT}/clients/web/tests/impromptu_ui_common.rs" "${dest}/clients/web/tests/"
   cp -a "${ROOT}/tools/verify/doctor.sh" \
     "${ROOT}/tools/verify/_js_minify.py" \
     "${ROOT}/tools/verify/_path_guards.py" \
     "${ROOT}/tools/verify/compile.sh" "${ROOT}/tools/verify/test.sh" \
     "${ROOT}/tools/verify/mutants.sh" "${ROOT}/tools/verify/pre_push_audit.sh" "${dest}/tools/verify/"
   printf '# Verifiers Fixture\nRun `tools/verify/doctor.sh`.\n' > "${dest}/tools/verify/README.md"
-  cp -a "${ROOT}/ui/scripts/build_frontend.sh" "${dest}/ui/scripts/"
+  cp -a "${ROOT}/clients/web/scripts/build_frontend.sh" "${dest}/clients/web/scripts/"
   printf '# core\nSee packages/README.md, imp/README.md, src/lib.rs\n' > "${dest}/core/README.md"
   cat > "${dest}/packages/README.md" <<'EOF'
 # plugins
@@ -157,7 +157,7 @@ EOF
   printf '# Minimal Flywheel Skill\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `packages/store/` `tools/verify/`\n' \
     > "${dest}/packages/flywheel/skills/flywheel/SKILL.md"
   printf '# Minimal UI Architecture\n' > "${dest}/packages/flywheel/skills/flywheel/references/ui-architecture.md"
-  printf '# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n' > "${dest}/packages/flywheel/skills/flywheel/references/ui-feature-map.md"
+  printf '# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/ clients/web/skills/\n' > "${dest}/packages/flywheel/skills/flywheel/references/ui-feature-map.md"
   cat > "${dest}/.github/workflows/release.yml" <<'EOF'
 name: Release
 jobs:
@@ -171,8 +171,8 @@ jobs:
           for manifest in packages/*/plugin.toml; do
             echo "${manifest}"
           done
-          find ui/dist ui/components/dist ui/core packages -type f
-          cp ui/theme/tokens.css "${RUNNER_TEMP}/tokens.css"
+          find clients/web/dist clients/web/components/dist clients/web/core packages -type f
+          cp clients/web/theme/tokens.css "${RUNNER_TEMP}/tokens.css"
           cp README.md "${RUNNER_TEMP}/README.md"
           cp LICENSE "${RUNNER_TEMP}/LICENSE"
           cd "${RUNNER_TEMP}/dist"
@@ -280,15 +280,15 @@ cp "${FIX}/.github/workflows/release.yml" "${TMP_ROOT}/release.yml.bak"
 python3 - "${FIX}/.github/workflows/release.yml" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
-p.write_text(p.read_text(encoding="utf-8").replace("ui/dist", "ui/deleted_features"), encoding="utf-8")
+p.write_text(p.read_text(encoding="utf-8").replace("clients/web/dist", "clients/web/deleted_features"), encoding="utf-8")
 PY
 assert_fail_contains \
   "G1-OSS doctor.sh catches missing find path in .github/workflows/release.yml" \
-  "ui/deleted_features" \
+  "clients/web/deleted_features" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 assert_fail_contains \
   "G1-OSS pre_push_audit.sh catches missing find path in .github/workflows/release.yml" \
-  "ui/deleted_features" \
+  "clients/web/deleted_features" \
   env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${FIX}" --skip-tests
 cp "${TMP_ROOT}/release.yml.bak" "${FIX}/.github/workflows/release.yml"
 
@@ -569,16 +569,16 @@ assert_pass \
   assert_tmp_check_fails_closed_and_cleans_up "${UNSORTED_SNAP}" "${FAIL_CLOSED_TMP_BASE}"
 
 # G2-OSS test.sh passes --features bin-assets for impromptu_ui / health_probes_test
-# (matches ui/Cargo.toml required-features = ["bin-assets"]) across Stage 2, --fast, and Tier 0.
+# (matches clients/web/Cargo.toml required-features = ["bin-assets"]) across Stage 2, --fast, and Tier 0.
 UI_FEAT_WS="${TMP_ROOT}/ui_feat_ws"
 UI_FEAT_BIN="${TMP_ROOT}/ui_feat_bin"
 UI_FEAT_LOG="${TMP_ROOT}/ui_feat_cargo.log"
-mkdir -p "${UI_FEAT_WS}/tools/verify" "${UI_FEAT_WS}/ui/tests" "${UI_FEAT_WS}/ui/src" "${UI_FEAT_BIN}"
+mkdir -p "${UI_FEAT_WS}/tools/verify" "${UI_FEAT_WS}/clients/web/tests" "${UI_FEAT_WS}/clients/web/src" "${UI_FEAT_BIN}"
 cp -a "${ROOT}/Cargo.toml" "${UI_FEAT_WS}/Cargo.toml"
-cp -a "${ROOT}/ui/Cargo.toml" "${UI_FEAT_WS}/ui/Cargo.toml"
+cp -a "${ROOT}/clients/web/Cargo.toml" "${UI_FEAT_WS}/clients/web/Cargo.toml"
 cp -a "${ROOT}/tools/verify/_cargo_env.sh" "${ROOT}/tools/verify/test.sh" "${UI_FEAT_WS}/tools/verify/"
-: > "${UI_FEAT_WS}/ui/tests/health_probes_test.rs"
-: > "${UI_FEAT_WS}/ui/src/lib.rs"
+: > "${UI_FEAT_WS}/clients/web/tests/health_probes_test.rs"
+: > "${UI_FEAT_WS}/clients/web/src/lib.rs"
 cat > "${UI_FEAT_BIN}/node" <<'EOF'
 #!/usr/bin/env bash
 exit 0
@@ -663,38 +663,38 @@ assert_pass "test.sh Stage 2 passes --features bin-assets for health_probes_test
 assert_pass "test.sh --fast workspace fallback passes --features bin-assets for health_probes_test" \
   run_ui_feat_probe 1 --fast --changed-file Cargo.toml
 assert_pass "test.sh --fast workspace feature:* passes --features bin-assets for health_probes_test" \
-  run_ui_feat_probe 1 --fast --changed-file Cargo.toml --changed-file ui/src/lib.rs
+  run_ui_feat_probe 1 --fast --changed-file Cargo.toml --changed-file clients/web/src/lib.rs
 assert_pass "test.sh --fast affected ui crate (feature:*) passes --features bin-assets for health_probes_test" \
-  run_ui_feat_probe 1 --fast --changed-file ui/src/lib.rs
+  run_ui_feat_probe 1 --fast --changed-file clients/web/src/lib.rs
 assert_pass "test.sh --fast affected ui crate (UI_CLASS=none) passes --features bin-assets for health_probes_test" \
-  run_ui_feat_probe 1 --fast --changed-file ui
-assert_pass "test.sh Tier 0 --fast ui passes --features bin-assets" \
-  run_ui_feat_probe 1 --fast ui
+  run_ui_feat_probe 1 --fast --changed-file clients/web
+assert_pass "test.sh Tier 0 --fast clients/web passes --features bin-assets" \
+  run_ui_feat_probe 1 --fast clients/web
 assert_pass "test.sh Tier 0 --fast impromptu_ui passes --features bin-assets" \
   run_ui_feat_probe 1 --fast impromptu_ui
-assert_pass "test.sh Tier 0 ui/tests/health_probes_test.rs passes --features bin-assets" \
-  run_ui_feat_probe 1 ui/tests/health_probes_test.rs
-assert_pass "test.sh Tier 0 ui defaults to --features bin-assets" \
-  run_ui_feat_probe 0 ui
+assert_pass "test.sh Tier 0 clients/web/tests/health_probes_test.rs passes --features bin-assets" \
+  run_ui_feat_probe 1 clients/web/tests/health_probes_test.rs
+assert_pass "test.sh Tier 0 clients/web defaults to --features bin-assets" \
+  run_ui_feat_probe 0 clients/web
 assert_pass "test.sh Tier 0 impromptu_ui defaults to --features bin-assets" \
   run_ui_feat_probe 0 impromptu_ui
 assert_fail_contains \
   "test.sh Tier 0 respects explicit --no-default-features override (and probe catches missing bin-assets)" \
   "requires the features: \`bin-assets\`" \
-  run_ui_feat_probe 1 ui/tests/health_probes_test.rs --no-default-features
+  run_ui_feat_probe 1 clients/web/tests/health_probes_test.rs --no-default-features
 
-# 4. G3: .imp-* CSS/token class & state-variant coverage in ui/.
-cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
+# 4. G3: .imp-* CSS/token class & state-variant coverage in clients/web/.
+cat > "${FIX}/clients/web/static/fake_g3_check.ts" <<'EOF'
 export function badClass(el: HTMLElement): void {
   el.className = 'imp-unmapped-ghost-class';
 }
 EOF
 assert_fail_contains \
-  "G3 doctor.sh catches unstyled concrete .imp-* DOM class in ui/" \
+  "G3 doctor.sh catches unstyled concrete .imp-* DOM class in clients/web/" \
   ".imp-unmapped-ghost-class" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 
-cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
+cat > "${FIX}/clients/web/static/fake_g3_check.ts" <<'EOF'
 declare function createBadge(text: string, opts?: { variant?: string; state?: string }): HTMLElement;
 export function badBadge(): HTMLElement {
   return createBadge('oops', { variant: 'state', state: 'nonexistent_tone' });
@@ -705,7 +705,7 @@ assert_fail_contains \
   ".imp-state-pill.nonexistent_tone" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 
-cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
+cat > "${FIX}/clients/web/static/fake_g3_check.ts" <<'EOF'
 declare function createStatusDot(state: string): HTMLElement;
 export function badDot(): HTMLElement {
   return createStatusDot('phantom_dot_state');
@@ -716,7 +716,7 @@ assert_fail_contains \
   ".imp-dot.phantom_dot_state" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 
-cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
+cat > "${FIX}/clients/web/static/fake_g3_check.ts" <<'EOF'
 export function badClassList(el: HTMLElement): void {
   el.classList.add('imp-state-pill', 'unmapped_variant');
 }
@@ -726,15 +726,15 @@ assert_fail_contains \
   ".imp-state-pill.unmapped_variant" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 
-# Positive: CSS defined in ui/styles/extra.css (not only tokens.css), dynamic template prefix,
+# Positive: CSS defined in clients/web/styles/extra.css (not only tokens.css), dynamic template prefix,
 # and ternary condition literals (before `?`) must NOT false-fail.
-mkdir -p "${FIX}/ui/styles"
-cat > "${FIX}/ui/styles/extra.css" <<'EOF'
+mkdir -p "${FIX}/clients/web/styles"
+cat > "${FIX}/clients/web/styles/extra.css" <<'EOF'
 .imp-custom-styled { color: var(--fg); }
 .imp-state-pill.custom_ok { color: var(--working); }
 .imp-state-pill.idle { color: var(--muted); }
 EOF
-cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
+cat > "${FIX}/clients/web/static/fake_g3_check.ts" <<'EOF'
 declare function createBadge(text: string, opts?: { variant?: string; state?: string }): HTMLElement;
 export function goodDynamic(el: HTMLElement, kind: string, status: string): HTMLElement {
   el.className = `imp-custom-styled imp-${kind}`;
@@ -742,7 +742,7 @@ export function goodDynamic(el: HTMLElement, kind: string, status: string): HTML
 }
 EOF
 assert_pass \
-  "G3 doctor.sh scans all ui/**/*.css and allows dynamic imp-\${kind} prefixes + ternary conditions" \
+  "G3 doctor.sh scans all clients/web/**/*.css and allows dynamic imp-\${kind} prefixes + ternary conditions" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 
 # ---------------------------------------------------------------------------
@@ -922,8 +922,8 @@ assert_pass "doctor.sh arch-ratchet still reuses explicit own-root CARGO_TARGET_
 
 # ── ui-connection-hygiene (raw sync.lastSeq, /api/events EventSource, setInterval poll) ──
 CONN_FIX="${TMP_ROOT}/conn_hygiene"
-mkdir -p "${CONN_FIX}/packages/demo/ui/tests" "${CONN_FIX}/ui/tests"
-printf '// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n' > "${CONN_FIX}/ui/tests/common.rs"
+mkdir -p "${CONN_FIX}/packages/demo/ui/tests" "${CONN_FIX}/clients/web/tests"
+printf '// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n' > "${CONN_FIX}/clients/web/tests/common.rs"
 printf '// stub\n' > "${CONN_FIX}/packages/demo/ui/tests/demo_cdp.test.ts"
 cat > "${CONN_FIX}/packages/demo/ui/clean.ts" <<'TS'
 // sync.value.lastSeq and new EventSource('/api/events') in comments are allowed.

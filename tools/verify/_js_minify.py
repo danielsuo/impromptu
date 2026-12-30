@@ -1,6 +1,6 @@
 """Deterministic zero-dependency ES2022 & CSS comment/whitespace stripper and manifest hash.
 
-Shared by `ui/scripts/build_frontend.sh` and `tools/verify/doctor.sh` (#10g).
+Shared by `clients/web/scripts/build_frontend.sh` and `tools/verify/doctor.sh` (#10g).
 Preserves identifier
 names unmangled, preserves exact string/template/regex literal contents (including regex literals
 starting `${...}` template interpolations and quoted CSS strings), and preserves ASI newlines.

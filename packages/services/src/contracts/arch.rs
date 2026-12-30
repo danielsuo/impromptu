@@ -266,7 +266,7 @@ const METRIC_SPECS: &[MetricSpec] = &[
     },
     MetricSpec {
         id: "ui_plugin_dep_count",
-        label: "Plugin crate deps in ui/Cargo.toml (G10)",
+        label: "Plugin crate deps in clients/web/Cargo.toml (G10)",
         unit: "deps",
         target: 3,
     },
@@ -315,6 +315,7 @@ const BANNED_EDGE_ALIASES: &[(&str, &str)] = &[
 const CANONICAL_SHARED_TAGS: &[&str] = &["status:", "priority:", "channel:"];
 
 const OSS_TOP_LEVEL_DIRS: &[&str] = &[
+    "clients",
     "core",
     "imp",
     "packages",
@@ -454,8 +455,8 @@ pub fn run_arch_check(opts: &ArchCheckOptions) -> Result<HealthReport, String> {
     for top in [
         "core/src",
         "imp/src",
-        "ui/src",
-        "ui/manifest/src",
+        "clients/web/src",
+        "clients/web/manifest/src",
         "tools/eval/src",
     ] {
         non_plugin_prod.extend(collect_prod_rs_files(&root, &root.join(top)));
@@ -1053,8 +1054,8 @@ mod tests {
     #[test]
     fn run_arch_check_scans_ui_manifest_src_prod_files() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let manifest_src = tmp.path().join("ui/manifest/src");
-        fs::create_dir_all(&manifest_src).expect("create ui/manifest/src");
+        let manifest_src = tmp.path().join("clients/web/manifest/src");
+        fs::create_dir_all(&manifest_src).expect("create clients/web/manifest/src");
         fs::write(
             manifest_src.join("stray_table.rs"),
             "const STRAY: TableSchema = TableSchema {\n    name: \"stray_manifest_items\",\n    version: 1,\n};\n",
@@ -1080,7 +1081,7 @@ mod tests {
             .filter(|v| v.gate_id == "G7")
             .map(|v| v.path.as_str())
             .collect();
-        assert_eq!(g7_paths, vec!["ui/manifest/src/stray_table.rs"]);
+        assert_eq!(g7_paths, vec!["clients/web/manifest/src/stray_table.rs"]);
         assert!(report.has_regression());
     }
 }

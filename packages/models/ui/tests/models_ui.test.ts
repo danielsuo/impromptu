@@ -15,14 +15,14 @@ register(
 const ROOT = ${JSON.stringify(REPO_FILE_URL)};
 export async function resolve(specifier, context, nextResolve) {
   if (specifier === '@imp/theme') {
-    return nextResolve(new URL('ui/theme/dist/index.js', ROOT).href, context);
+    return nextResolve(new URL('clients/web/theme/dist/index.js', ROOT).href, context);
   }
   const m = /^@imp\\/(core|components|theme)\\/(.+)$/.exec(specifier);
   if (m) {
     const sub = m[2].endsWith('.js') ? m[2] : m[2] + '.js';
     const seg = sub.includes('/')
-      ? 'ui/' + m[1] + '/' + sub.replace(/\\/([^/]+\\.js)$/, '/dist/$1')
-      : 'ui/' + m[1] + '/dist/' + sub;
+      ? 'clients/web/' + m[1] + '/' + sub.replace(/\\/([^/]+\\.js)$/, '/dist/$1')
+      : 'clients/web/' + m[1] + '/dist/' + sub;
     return nextResolve(new URL(seg, ROOT).href, context);
   }
   try {
@@ -32,8 +32,8 @@ export async function resolve(specifier, context, nextResolve) {
       const logicalBase = context.parentURL.replace(/\\/dist\\/([^/]+)$/, '/$1');
       const target = new URL(specifier, logicalBase);
       const mapped = target.pathname
-        .replace(/\\/ui\\/(core|components|theme)\\/([^/]+\\.js)$/, '/ui/$1/dist/$2')
-        .replace(/\\/ui\\/core\\/((?!dist\\b)[^/]+)\\/([^/]+\\.js)$/, '/ui/core/$1/dist/$2');
+        .replace(/\\/clients\\/web\\/(core|components|theme)\\/([^/]+\\.js)$/, '/clients/web/$1/dist/$2')
+        .replace(/\\/clients\\/web\\/core\\/((?!dist\\b)[^/]+)\\/([^/]+\\.js)$/, '/clients/web/core/$1/dist/$2');
       if (mapped !== target.pathname) {
         target.pathname = mapped;
         return nextResolve(target.href, context);
@@ -106,9 +106,9 @@ const {
   parseQuotaRoute,
   registerModelsWidgets,
 } = await import('../dist/index.js');
-const { createWidgetRegistry, validateWidgetManifest } = await import('../../../../ui/core/dist/widgets.js');
-const { validateJsonSchema } = await import('../../../../ui/core/dist/dispatch.js');
-const { signal } = await import('../../../../ui/core/dist/reactive.js');
+const { createWidgetRegistry, validateWidgetManifest } = await import('../../../../clients/web/core/dist/widgets.js');
+const { validateJsonSchema } = await import('../../../../clients/web/core/dist/dispatch.js');
+const { signal } = await import('../../../../clients/web/core/dist/reactive.js');
 
 const NOW = 1_800_000_000_000;
 const MIN = 60_000;
@@ -1117,7 +1117,7 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
     );
   });
 
-  it('registers exact models.quota_pill, models.quota & models.omnibox.models IDs on ui/core/widgets', () => {
+  it('registers exact models.quota_pill, models.quota & models.omnibox.models IDs on clients/web/core/widgets', () => {
     assert.equal(MODELS_QUOTA_PILL_ID, 'models.quota_pill');
     assert.equal(MODELS_QUOTA_VIEW_ID, 'models.quota');
     assert.equal(MODELS_OMNIBOX_PROVIDER_ID, 'models.omnibox.models');
@@ -1381,9 +1381,9 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
     assert.match(css, /@scope\s*\(imp-models-quota-drawer\)/);
     assert.doesNotMatch(css, /!important|#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch|oklab)\s*\(/);
     const themeDefs =
-      readFileSync(join(REPO_ROOT, 'ui/theme/tokens.css'), 'utf8') +
+      readFileSync(join(REPO_ROOT, 'clients/web/theme/tokens.css'), 'utf8') +
       '\n' +
-      readFileSync(join(REPO_ROOT, 'ui/theme/scales.css'), 'utf8');
+      readFileSync(join(REPO_ROOT, 'clients/web/theme/scales.css'), 'utf8');
     const defined = new Set([...themeDefs.matchAll(/(--imp-[a-z0-9-]+)\s*:/g)].map((m) => m[1]));
     const used = new Set([...css.matchAll(/var\((--imp-[a-z0-9-]+)/g)].map((m) => m[1]));
     const undef = [...used].filter((t) => !defined.has(t));
@@ -4130,7 +4130,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
   it('Items 4 & 6: Quota page view and shared imp-drawer enforce vertical scrolling and non-shrinking flex children', () => {
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
     const quotaCss = readFileSync(join(repoRoot, 'packages/models/ui/quota.css'), 'utf8');
-    const drawerCss = readFileSync(join(repoRoot, 'ui/components/drawer.css'), 'utf8');
+    const drawerCss = readFileSync(join(repoRoot, 'clients/web/components/drawer.css'), 'utf8');
     assert.match(
       quotaCss,
       /@scope\s*\(imp-models-quota-view\)[^{]*\{\s*:scope\s*\{[^}]*block-size:\s*100%;[^}]*min-block-size:\s*0;[^}]*overflow-x:\s*hidden;[^}]*overflow-y:\s*auto;[^}]*touch-action:\s*pan-y;/s,
@@ -5021,14 +5021,14 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
     ctl.dispose();
 
     const quotaCss = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '..', 'quota.css'), 'utf8');
-    const iconCss = readFileSync(join(REPO_ROOT, 'ui/components/icon.css'), 'utf8');
+    const iconCss = readFileSync(join(REPO_ROOT, 'clients/web/components/icon.css'), 'utf8');
     assert.match(iconCss, /\[data-part='dial-pct'\]\s*\{[^}]*min-inline-size:\s*72%;/s);
     assert.match(quotaCss, /scrollbar-gutter:\s*stable;/);
   });
 
-  it('keeps quota dial readout centering owned by shared ui/components/icon.css with zero plugin dial overrides', () => {
+  it('keeps quota dial readout centering owned by shared clients/web/components/icon.css with zero plugin dial overrides', () => {
     const stripComments = (css: string): string => css.replace(/\/\*[\s\S]*?\*\//g, '');
-    const iconCss = stripComments(readFileSync(join(REPO_ROOT, 'ui/components/icon.css'), 'utf8'));
+    const iconCss = stripComments(readFileSync(join(REPO_ROOT, 'clients/web/components/icon.css'), 'utf8'));
     const dialScope = /@scope\s*\(imp-icon\[data-imp-dial\],\s*\[data-imp-dial\]\)\s*\{([\s\S]*)\}/.exec(iconCss)?.[1] ?? '';
     const stageRule = /:scope\s*\{([^}]*)\}/.exec(dialScope)?.[1] ?? '';
     assert.match(stageRule, /inline-size:\s*var\(--imp-space-8\);/);
@@ -6245,7 +6245,7 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
 
   it('dedups pill+page across registries, reuses catalog on window switch, debounces SSE bursts & reconnects, and bypasses L1 on refresh', async () => {
     const idxMod = await import('../dist/index.js');
-    const { createDispatcher } = await import('../../../../ui/core/dist/dispatch.js');
+    const { createDispatcher } = await import('../../../../clients/web/core/dist/dispatch.js');
     let version = 1;
     let delayMs = 40;
     const calls: string[] = [];
@@ -6575,7 +6575,7 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
   });
 
   it('isolates (instanceId, principalHash, storeId) and wipes synchronously on store switch, 401, authRequired/paused_auth, purgeInstance & unmount', async () => {
-    const { purgeInstance } = await import('../../../../ui/core/dist/idb.js');
+    const { purgeInstance } = await import('../../../../clients/web/core/dist/idb.js');
     const authErr = () => Object.assign(new Error('Unauthorized'), { name: 'AuthRequiredError', status: 401, code: 'auth_required' });
 
     // 1. Store switch aborts prior in-flight GET, wipes synchronously, and rejects late resolution bleed.
@@ -6710,7 +6710,7 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
 
   it('task-365: applies default model at 0ms with single-flight dedup, 409/500/E_TAINT_BLOCKED rollback (preserving newer SSE), offline gate & 401/abort cleanup', async () => {
     const idxMod = await import('../dist/index.js');
-    const { createDispatcher } = await import('../../../../ui/core/dist/dispatch.js');
+    const { createDispatcher } = await import('../../../../clients/web/core/dist/dispatch.js');
     const { MODELS_QUOTA_CAPABILITIES } = idxMod;
 
     // 1. Store-mode: 0ms overlay across pill+view, strips stale is_default, dedups double-tap,

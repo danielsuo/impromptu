@@ -26,8 +26,8 @@ manuals loaded via `packages/skills/` (`SKILL.md` discovery) and `skills.json`.
 Repo-specific Impromptu development, UI architecture, and self-hosting flywheel
 workflows are consolidated into the unified `flywheel` skill inside the
 first-party `flywheel` plugin at `packages/flywheel/skills/flywheel/` (`SKILL.md`
-plus `references/`). See also `ui/skills/` for the 1 bundled UI skill
-(`construct-view`) registered by `impromptu_ui` (`ui/src/bundled_skills.rs`),
+plus `references/`). See also `clients/web/skills/` for the 1 bundled UI skill
+(`construct-view`) registered by `impromptu_ui` (`clients/web/src/bundled_skills.rs`),
 plus the disk-discovered `design-ui` UI and dashboard authoring skill (with
 modular
 `references/`).

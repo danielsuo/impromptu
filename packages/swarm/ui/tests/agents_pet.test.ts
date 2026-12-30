@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -39,11 +39,11 @@ if (!('HTMLElement' in globalThis)) {
   Object.assign(globalThis, { HTMLElement: class {} });
 }
 
-import type { CommandSpec } from '../../../../ui/core/dispatch.ts';
-import type { JsonObject } from '../../../../ui/core/drivable.ts';
-import type { WidgetContext } from '../../../../ui/core/widgets.ts';
+import type { CommandSpec } from '../../../../clients/web/core/dispatch.ts';
+import type { JsonObject } from '../../../../clients/web/core/drivable.ts';
+import type { WidgetContext } from '../../../../clients/web/core/widgets.ts';
 
-const { signal } = await import('../../../../ui/core/reactive.ts');
+const { signal } = await import('../../../../clients/web/core/reactive.ts');
 const { createSwarmAgentsPetFactory } = await import('../agents_pet.ts');
 
 const LABEL_OFF = 'Quiet motion: pause companion animation (does not pause agents)';

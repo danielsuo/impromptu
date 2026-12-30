@@ -1063,7 +1063,7 @@ pub struct ConfirmSpec {
 }
 
 // ---------------------------------------------------------------------------
-// Responsive `PerTierLayoutDeltas` (`specs/views.md`, `ui/core/layout.ts`)
+// Responsive `PerTierLayoutDeltas` (`specs/views.md`, `clients/web/core/layout.ts`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]

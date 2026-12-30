@@ -12,7 +12,7 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(TEST_DIR, '..');
@@ -21,15 +21,15 @@ const REPO_ROOT = resolve(TEST_DIR, '../../../..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const stem = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -257,7 +257,7 @@ describe('Instant Loads S3d (task-362)', () => {
     let shellReloads = 0;
     const shellUrls: string[] = [];
     const assetHits: string[] = [];
-    const swScriptBase = readFileSync(resolve(REPO_ROOT, 'ui/core/dist/sw.js'), 'utf8');
+    const swScriptBase = readFileSync(resolve(REPO_ROOT, 'clients/web/core/dist/sw.js'), 'utf8');
 
     const importMap = {
       imports: {
@@ -472,7 +472,7 @@ window.__s3dFlushIdle = () => { while (window.__s3dIdleQueue.length) window.__s3
       if (p === '/assets/0123456789abcdef/ui/theme/index.js') {
         assetHits.push(p);
         res.writeHead(200, { 'content-type': MIME['.js']!, 'cache-control': 'public, max-age=31536000, immutable' });
-        res.end(readFileSync(resolve(REPO_ROOT, 'ui/theme/dist/index.js')));
+        res.end(readFileSync(resolve(REPO_ROOT, 'clients/web/theme/dist/index.js')));
         return;
       }
       const coreM = /^\/assets\/0123456789abcdef\/ui\/(theme|core|components)\/(.+)$/.exec(p);
@@ -481,8 +481,8 @@ window.__s3dFlushIdle = () => { while (window.__s3dIdleQueue.length) window.__s3
         if (!sub.endsWith('.js')) sub += '.js';
         const slash = sub.lastIndexOf('/');
         const fp = slash >= 0
-          ? resolve(REPO_ROOT, 'ui', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
-          : resolve(REPO_ROOT, 'ui', coreM[1]!, 'dist', sub);
+          ? resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
+          : resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, 'dist', sub);
         if (existsSync(fp)) {
           assetHits.push(p);
           res.writeHead(200, { 'content-type': MIME['.js']!, 'cache-control': 'public, max-age=31536000, immutable' });
@@ -515,7 +515,7 @@ window.__s3dFlushIdle = () => { while (window.__s3dIdleQueue.length) window.__s3
         return;
       }
       if (p.startsWith('/ui/') || p.startsWith('/packages/workbench/ui/')) {
-        const fp = resolve(REPO_ROOT, p.slice(1));
+        const fp = resolve(REPO_ROOT, p.startsWith('/ui/') ? `clients/web/${p.slice(4)}` : p.slice(1));
         if (existsSync(fp)) {
           res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
           res.end(readFileSync(fp));
@@ -1101,8 +1101,8 @@ window.__s3dFlushIdle = () => { while (window.__s3dIdleQueue.length) window.__s3
         if (!sub.endsWith('.js')) sub += '.js';
         const slash = sub.lastIndexOf('/');
         const fp = slash >= 0
-          ? resolve(REPO_ROOT, 'ui', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
-          : resolve(REPO_ROOT, 'ui', coreM[1]!, 'dist', sub);
+          ? resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
+          : resolve(REPO_ROOT, 'clients', 'web', coreM[1]!, 'dist', sub);
         if (existsSync(fp)) {
           res.writeHead(200, { 'content-type': MIME['.js']!, 'cache-control': 'no-store' });
           res.end(readFileSync(fp));
@@ -1134,7 +1134,7 @@ window.__s3dFlushIdle = () => { while (window.__s3dIdleQueue.length) window.__s3
         return;
       }
       if (p.startsWith('/ui/') || p.startsWith('/packages/workbench/ui/')) {
-        const fp = resolve(REPO_ROOT, p.slice(1));
+        const fp = resolve(REPO_ROOT, p.startsWith('/ui/') ? `clients/web/${p.slice(4)}` : p.slice(1));
         if (existsSync(fp)) {
           res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
           res.end(readFileSync(fp));

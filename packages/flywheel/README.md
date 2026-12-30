@@ -32,24 +32,24 @@ self-cleanup, and the unified `flywheel` Impromptu development & UI skill
     with no live holder PIDs past `tmp_grace_secs`.
 -   **Portable UI asset overlay helpers (`src/ui_assets.rs`)**: Fail-closed
     UI-asset and non-runtime docs-only path classifiers,
-    `ui/dist/asset_manifest.json` canonical-hash & digest verification,
-    allowlisted staging (rejecting symlinks and `ui/dist/embedded_assets.in`),
+    `clients/web/dist/asset_manifest.json` canonical-hash & digest verification,
+    allowlisted staging (rejecting symlinks and `clients/web/dist/embedded_assets.in`),
     atomic POSIX symlink swap, and `.ui-assets.lkg` rollback, parameterized over
     `plugin_roots` (defaulting to `["packages"]`).
 -   **Portable VCS `diff_stat` (`src/diff_stat.rs`)**: Strict hunk-counted
     `--git` diff parser, `git` and `jj` working-tree/revision collectors, and
     pure classifier that excludes regular generated `dist/` outputs (including
-    `ui/dist/asset_manifest.json`) from `non_test_lines` and `total_lines`,
+    `clients/web/dist/asset_manifest.json`) from `non_test_lines` and `total_lines`,
     exposes `generated_dist_lines`, preserves all paths in `files`, and counts
     orphan `dist/`-only diffs (zero changed hand-authored non-test UI source
     lines) in `non_test_lines` / `total_lines` without zeroing them on the wire.
 -   **One-shot ephemeral `ui-fast` & CLI (`src/ui_fast.rs`)**: Callable via
     `impromptu-flywheel ui-fast` / `impromptu-flywheel diff-stat`. Rejects
     non-pure-UI and orphan `dist/`-only diffs,
-    runs `node ui/tools/build_ui.mjs`, verifies deterministic `dist/` output,
-    `tsc --noEmit`, affected fast UI unit + `ui/tests/invariants*.test.ts`
+    runs `node clients/web/tools/build_ui.mjs`, verifies deterministic `dist/` output,
+    `tsc --noEmit`, affected fast UI unit + `clients/web/tests/invariants*.test.ts`
     suites, and an isolated `127.0.0.1:0` UI server + headless CDP capture
-    (`ui/scripts/cdp_capture.ts`) in parallel with zero shared stage-lock
+    (`clients/web/scripts/cdp_capture.ts`) in parallel with zero shared stage-lock
     contention, emitting a compact JSON/text receipt.
 -   **Bundled skill (`packages/flywheel/skills/flywheel/`)**:
     -   `skills/flywheel/SKILL.md`: Unified fast-landing CL, risk-tiered `1/1`

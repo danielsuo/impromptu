@@ -269,7 +269,9 @@ pub(super) fn normalize_scope_token(raw: &str) -> Option<String> {
     }
     let lower = slash_norm.to_ascii_lowercase();
     let normalized = match lower.as_str() {
-        "ui" => "ui/**".to_string(),
+        "clients" => "clients/**".to_string(),
+        "ui" | "clients/web" => "clients/web/**".to_string(),
+        "mobile" | "clients/mobile" => "clients/mobile/**".to_string(),
         "impromptu_demo_tools" | "demo_tools" | "demo-tools" => {
             "impromptu_demo_tools/**".to_string()
         }

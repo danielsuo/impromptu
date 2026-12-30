@@ -19,7 +19,7 @@ import {
   TIER_A_THEMES,
   findChromeBin,
   resolveTmpParent,
-} from '../../../../ui/tests/craft_tier_a.ts';
+} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -4797,7 +4797,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         document.querySelector('button[data-slot-id="chat"]').click();
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         document.activeElement?.blur?.();
-        // standard preset in ui/core/key.ts binds Mod+k s -> ui.open_settings -> workbench.view.settings!
+        // standard preset in clients/web/core/key.ts binds Mod+k s -> ui.open_settings -> workbench.view.settings!
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true }));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));

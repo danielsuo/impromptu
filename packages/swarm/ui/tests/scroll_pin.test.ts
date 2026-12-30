@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
-const UI_ROOT = resolve(REPO_ROOT, 'ui');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -46,13 +46,13 @@ registerHooks({
 
 Object.assign(globalThis, { HTMLElement: class {} });
 
-import type { NodeRecord, OutboxEntry } from '../../../../ui/core/state.ts';
-const { effect, signal } = await import('../../../../ui/core/reactive.ts');
+import type { NodeRecord, OutboxEntry } from '../../../../clients/web/core/state.ts';
+const { effect, signal } = await import('../../../../clients/web/core/reactive.ts');
 const graphMod = await import('../graph.ts');
 const busMod = await import('../bus.ts');
 const feedReadMod = await import('../feed_read.ts');
 const actMod = await import('../activity_preview.ts') as Record<string, unknown>;
-const scrollHelpers = await import('../../../../ui/components/scroll_helpers.ts');
+const scrollHelpers = await import('../../../../clients/web/components/scroll_helpers.ts');
 
 describe('task-447: Swarm Chat & Thread scroll-pin & continuity', () => {
   it('retains acked outbox entries awaiting SSE echo (ackSeq set) as sent with zero flicker or duplication', () => {
@@ -481,8 +481,8 @@ describe('task-447: Swarm Chat & Thread scroll-pin & continuity', () => {
 
   it('task-918: skips repliesSettled positionOnOpen after explicit jumpToLatest or user scroll, while preserving untouched unread/pendingScroll positioning', async () => {
     const [{ createState }, { createMemoryTransport }, threadMod, { acquireThreadReadStore }] = await Promise.all([
-      import('../../../../ui/core/state.ts'),
-      import('../../../../ui/core/transports/memory.ts'),
+      import('../../../../clients/web/core/state.ts'),
+      import('../../../../clients/web/core/transports/memory.ts'),
       import('../thread.ts'),
       import('../message_status.ts'),
     ]);

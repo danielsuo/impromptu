@@ -12,7 +12,7 @@ Normative coordination axioms and human-gated roadmap items covering multi-agent
 proactive pulse loops, and project-management boundaries (`packages/store/`,
 `packages/tasks/`, `packages/swarm/`, `packages/flywheel/`,
 `packages/workspace/`,
-`packages/cron/`, `packages/services/`, `ui/`).
+`packages/cron/`, `packages/services/`, `clients/web/`).
 
 --------------------------------------------------------------------------------
 
@@ -97,7 +97,7 @@ and [`tasks.md`](tasks.md)):
 -   **Permanent shift-left ratchets:** `tools/verify/doctor.sh` fails fast on
     unapproved `store.commit.before` hook additions (monotonic `<=` ratchet),
     new untyped `""` or retired `reply_to` edge writes across `packages/` and
-    `ui/`, and `agents/*/AGENT.md` budget breaches. In `packages/flywheel`,
+    `clients/web/`, and `agents/*/AGENT.md` budget breaches. In `packages/flywheel`,
     `builtin:coordination_axioms` (`src/coordination_health.rs`) runs bounded,
     background-only, zero-before-hook sweeps over axiom drift, untyped/legacy
     Store edges, prose-only `task-*` blockers, and `AGENT.md`/`SKILL.md`
@@ -142,7 +142,7 @@ and [`tasks.md`](tasks.md)):
     sweep may re-queue or retire burst workers vs. escalating to a lead or human
     owner.
 -   **`[P1]` Human-decision queuing, attention budgeting & cross-goal dependency
-    visibility (`packages/swarm/`, `ui/`)**: Decide how `WakeRouter`,
+    visibility (`packages/swarm/`, `clients/web/`)**: Decide how `WakeRouter`,
     `AttentionCap`, and the unified `Inbox` surface human-blocking decisions
     (`waiting_on_you`) alongside cross-goal dependency visibility without
     stalling unrelated autonomous work — covering explicit decision-request
@@ -174,7 +174,7 @@ and [`tasks.md`](tasks.md)):
     goals, review verdicts, nested threads, and Aux Artifacts over flat chat +
     ephemeral plan files.
 -   **`[P2]` Multi-human user model (`packages/swarm/`, `packages/store/`,
-    `ui/`)**: Decide how multi-human user support should work past single-owner
+    `clients/web/`)**: Decide how multi-human user support should work past single-owner
     sessions and the channel ACLs above — covering `human:<id>` identity and
     attribution, shared vs. per-human ownership, approvals, trust/permissions,
     and coordination alongside agents — and whether to keep it here or under a
@@ -184,7 +184,7 @@ and [`tasks.md`](tasks.md)):
 
 ## Malleable Tools & Friction Visibility (`Requires human thinking`)
 
--   **`[P2]` Curated defaults vs. tools molding to people (`ui/`,
+-   **`[P2]` Curated defaults vs. tools molding to people (`clients/web/`,
     `packages/swarm/`)**: Most people prefer a curated experience and do not
     naturally customize, so the thesis that tools should mold to people requires
     a behavior change. Design how to (1) surface friction that otherwise goes

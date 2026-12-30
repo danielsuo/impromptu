@@ -14,13 +14,13 @@ import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {deflateSync} from 'node:zlib';
 
-import {findChromeBin, resolveTmpParent} from '../../../../ui/tests/craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
 import {
   auditOverlayRoundtrip,
   captureResidue,
   diffResidue,
   formatRoundtripReport,
-} from '../../../../ui/tests/interaction_roundtrip.ts';
+} from '../../../../clients/web/tests/interaction_roundtrip.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '../../../..');
@@ -235,10 +235,10 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 function buildShellHtml(initialSources: readonly SourceDescriptor[]): string {
-  const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+  const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
     .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css')
     .sort()
-    .map((f) => `  <link rel="stylesheet" href="/repo/ui/components/${f}">`)
+    .map((f) => `  <link rel="stylesheet" href="/repo/clients/web/components/${f}">`)
     .join('\n');
   const wbCss = readdirSync(resolve(REPO_ROOT, 'packages/workbench/ui'))
     .filter((f) => f.endsWith('.css'))
@@ -257,8 +257,8 @@ function buildShellHtml(initialSources: readonly SourceDescriptor[]): string {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Workbench Attachments CDP</title>
-  <link rel="stylesheet" href="/repo/ui/dist/theme.css">
-  <link rel="stylesheet" href="/repo/ui/dist/boot.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/theme.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/boot.css">
 ${compCss}
 ${wbCss}
   <link rel="stylesheet" href="/repo/packages/speech2text/ui/speech2text.css">
@@ -590,7 +590,7 @@ describe('packages/workbench/ui — omnibox attachment paperclip & source picker
         return;
       }
       if (p.startsWith('/assets/ui/')) {
-        const rel = decodeURIComponent(p.slice('/assets/'.length));
+        const rel = `clients/web/${decodeURIComponent(p.slice('/assets/ui/'.length))}`;
         const slash = rel.lastIndexOf('/');
         const abs = slash > 0
           ? resolve(REPO_ROOT, rel.slice(0, slash), 'dist', rel.slice(slash + 1))
@@ -3358,10 +3358,10 @@ describe('packages/workbench/ui — omnibox attachment paperclip & source picker
     const dsErrors: string[] = [];
 
     const buildDsHtml = (initial: readonly SourceDescriptor[], disabled: readonly string[]): string => {
-      const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+      const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
         .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css')
         .sort()
-        .map((f) => `  <link rel="stylesheet" href="/repo/ui/components/${f}">`)
+        .map((f) => `  <link rel="stylesheet" href="/repo/clients/web/components/${f}">`)
         .join('\n');
       const wbCss = readdirSync(resolve(REPO_ROOT, 'packages/workbench/ui'))
         .filter((f) => f.endsWith('.css'))
@@ -3380,8 +3380,8 @@ describe('packages/workbench/ui — omnibox attachment paperclip & source picker
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="imp-static-shell" content="1">
   <title>Direct-Store Attachments Parity CDP</title>
-  <link rel="stylesheet" href="/repo/ui/dist/theme.css">
-  <link rel="stylesheet" href="/repo/ui/dist/boot.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/theme.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/boot.css">
 ${compCss}
 ${wbCss}
   <script type="importmap">
@@ -3451,7 +3451,7 @@ ${wbCss}
         return;
       }
       if (p.startsWith('/assets/ui/')) {
-        const rel = decodeURIComponent(p.slice('/assets/'.length));
+        const rel = `clients/web/${decodeURIComponent(p.slice('/assets/ui/'.length))}`;
         const slash = rel.lastIndexOf('/');
         const abs = slash > 0 ? resolve(REPO_ROOT, rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : '';
         if (!abs || !abs.startsWith(REPO_ROOT + '/') || !existsSync(abs)) {

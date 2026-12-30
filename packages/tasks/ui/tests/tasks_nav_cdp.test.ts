@@ -39,26 +39,26 @@ const CHROME = findChromeBin();
 
 function resolveAssetPath(urlPath: string): string | null {
   const clean = urlPath.split('?')[0] ?? '/';
-  if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'ui/dist/theme.css');
+  if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'clients/web/dist/theme.css');
   if (clean.startsWith('/core/host/')) {
-    return resolve(REPO_ROOT, 'ui/core/host/dist', `${clean.slice('/core/host/'.length).replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, 'clients/web/core/host/dist', `${clean.slice('/core/host/'.length).replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/core/transports/')) {
-    return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice('/core/transports/'.length).replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, 'clients/web/core/transports/dist', `${clean.slice('/core/transports/'.length).replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/core/webmcp/')) {
-    return resolve(REPO_ROOT, 'ui/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, 'clients/web/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
   }
-  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', `${clean.slice('/core/'.length).replace(/\.js$/, '')}.js`);
+  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'clients/web/core/dist', `${clean.slice('/core/'.length).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/components/')) {
     const rest = clean.slice('/components/'.length);
-    if (rest.endsWith('.css')) return resolve(REPO_ROOT, 'ui/components', rest);
-    return resolve(REPO_ROOT, 'ui/components/dist', `${rest.replace(/\.js$/, '')}.js`);
+    if (rest.endsWith('.css')) return resolve(REPO_ROOT, 'clients/web/components', rest);
+    return resolve(REPO_ROOT, 'clients/web/components/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/theme/')) {
     const rest = clean.slice('/theme/'.length);
-    if (rest.endsWith('.css')) return resolve(REPO_ROOT, 'ui/theme', rest);
-    return resolve(REPO_ROOT, 'ui/theme/dist', `${rest.replace(/\.js$/, '')}.js`);
+    if (rest.endsWith('.css')) return resolve(REPO_ROOT, 'clients/web/theme', rest);
+    return resolve(REPO_ROOT, 'clients/web/theme/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/workbench/')) {
     const rest = clean.slice('/workbench/'.length);

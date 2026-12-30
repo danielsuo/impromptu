@@ -19,13 +19,13 @@ import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
 const SWARM_DIST_DIR = join(SWARM_UI_DIR, 'dist');
 const REPO_ROOT = resolve(SWARM_UI_DIR, '../../..');
-const UI_DIR = join(REPO_ROOT, 'ui');
+const UI_DIR = join(REPO_ROOT, 'clients', 'web');
 const CHROME = findChromeBin();
 const REQUIRE = process.env['IMP_REQUIRE_CDP'] === '1';
 const SKIP = !CHROME && !REQUIRE ? 'Chrome unavailable (set IMP_REQUIRE_CDP=1 to fail closed)' : false;

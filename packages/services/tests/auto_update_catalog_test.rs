@@ -68,7 +68,7 @@ fn ed25519_rfc8032_and_cross_language_vectors_pass_and_reject_malleability() {
     assert_eq!(hex::encode(ed25519_sign_seed(&seed2, b"\x72")), sig2);
     verify_ed25519_hex(pk2, b"\x72", sig2).expect("RFC 8032 TEST 2 verify");
 
-    // Cross-language vector shared with `mobile/rust/tests/mobile_demo_test.rs` & Swift.
+    // Cross-language vector shared with `clients/mobile/rust/tests/mobile_demo_test.rs` & Swift.
     let cross_seed = "4242424242424242424242424242424242424242424242424242424242424242";
     let cross_pk = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
     let cross_payload = "{\"asset_manifest_hash\":\"68583ca3ff839fd3\",\"files\":{\"plugins/chat/ui/dist/index.js\":{\"bytes\":23,\"sha256\":\"9b3573034490015288e2eb0111e7e3ff390264bf8896725c55d26c8aef6b5c3a\"},\"ui/dist/asset_manifest.json\":{\"bytes\":154,\"sha256\":\"6c6c916eaf8f2ce5db155f1c2da54aeb593e2bc285572948dac1e32038b56cca\"},\"ui/dist/theme.css\":{\"bytes\":21,\"sha256\":\"1db69af2c3c79529d40ae2d700a0fccda6e99b3900d05ed4b9c2ec902cc214e3\"}},\"key_id\":\"release-2026\",\"min_app_version\":\"0.0.1\",\"plugins\":{\"chat\":{\"files\":1,\"hash\":\"0079527c632f9dc1\"}},\"schema_version\":1,\"ui_version\":\"crosslang-v1\"}";
@@ -103,9 +103,9 @@ async fn source_checkout_detector_distinguishes_clean_commit_dirty_and_ui_only()
     fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-b", "main"]);
     write_file(&repo.join("imp/src/main.rs"), "fn main() {}\n");
-    write_file(&repo.join("ui/theme.css"), ":root { --a: 1; }\n");
+    write_file(&repo.join("clients/web/theme.css"), ":root { --a: 1; }\n");
     write_file(
-        &repo.join("ui/dist/asset_manifest.json"),
+        &repo.join("clients/web/dist/asset_manifest.json"),
         r#"{"asset_manifest_hash":"aaaa1111bbbb2222"}"#,
     );
     git(&repo, &["add", "."]);
@@ -129,9 +129,9 @@ async fn source_checkout_detector_distinguishes_clean_commit_dirty_and_ui_only()
     assert!(!snap_clean.has_updates());
     assert!(det.probe().await.unwrap().is_none());
 
-    // (1b) Compiled Rust under ui/ (`ui/src/lib.rs`) MUST be classified as InvasiveServerRestart
+    // (1b) Compiled Rust under clients/web/ (`clients/web/src/lib.rs`) MUST be classified as InvasiveServerRestart
     // ONLY (ui stays UpToDate, P1-1 guard).
-    write_file(&repo.join("ui/src/lib.rs"), "pub fn ui() {}\n");
+    write_file(&repo.join("clients/web/src/lib.rs"), "pub fn ui() {}\n");
     let snap_ui_rs = det.probe_catalog_sync(1_700_000_000_500).unwrap();
     assert_eq!(snap_ui_rs.ui.status, VersionUpdateState::UpToDate);
     assert_eq!(snap_ui_rs.server.status, VersionUpdateState::UpdateAvailable);
@@ -143,10 +143,10 @@ async fn source_checkout_detector_distinguishes_clean_commit_dirty_and_ui_only()
         snap_ui_rs.highest_tier,
         Some(UpdateInvasivenessTier::InvasiveServerRestart)
     );
-    fs::remove_file(repo.join("ui/src/lib.rs")).unwrap();
+    fs::remove_file(repo.join("clients/web/src/lib.rs")).unwrap();
 
     // (2) UI-only dirty CSS edit -> SeamlessUiReload ONLY (server stays UpToDate).
-    write_file(&repo.join("ui/theme.css"), ":root { --a: 2; }\n");
+    write_file(&repo.join("clients/web/theme.css"), ":root { --a: 2; }\n");
     let snap_ui_css = det.probe_catalog_sync(1_700_000_001_000).unwrap();
     assert_eq!(snap_ui_css.server.status, VersionUpdateState::UpToDate);
     assert_eq!(snap_ui_css.ui.status, VersionUpdateState::UpdateAvailable);
@@ -159,7 +159,7 @@ async fn source_checkout_detector_distinguishes_clean_commit_dirty_and_ui_only()
 
     // Non-CSS UI edit -> SeamlessUiReload with css_only == false, and probe_catalog preserves it
     // even when probe() returns None (no server update).
-    write_file(&repo.join("ui/app.js"), "console.log(1);\n");
+    write_file(&repo.join("clients/web/app.js"), "console.log(1);\n");
     let snap_ui_js = det.probe_catalog_sync(1_700_000_002_000).unwrap();
     assert_eq!(snap_ui_js.server.status, VersionUpdateState::UpToDate);
     assert_eq!(snap_ui_js.ui.status, VersionUpdateState::UpdateAvailable);
@@ -646,7 +646,7 @@ fn pending_change_delta_normalizes_scrubs_classifies_and_projects_through_probe(
     // Path classification ignores generated dist/ when non-dist paths exist.
     assert_eq!(
         classify_change_area(
-            &["packages/tasks/ui/index.ts", "ui/dist/a.js", "ui/dist/b.js"],
+            &["packages/tasks/ui/index.ts", "clients/web/dist/a.js", "clients/web/dist/b.js"],
             "misc tweak"
         ),
         "Tasks"
@@ -660,11 +660,11 @@ fn pending_change_delta_normalizes_scrubs_classifies_and_projects_through_probe(
         "CoS"
     );
     assert_eq!(
-        classify_change_area(&["mobile/ios/App.swift"], "bump icon"),
+        classify_change_area(&["clients/mobile/ios/App.swift"], "bump icon"),
         "Mobile"
     );
     assert_eq!(
-        classify_change_area(&["mobile/push-relay/src/apns.rs"], "rotate jwt"),
+        classify_change_area(&["clients/mobile/push-relay/src/apns.rs"], "rotate jwt"),
         "Server"
     );
     assert_eq!(
@@ -810,7 +810,7 @@ fn pending_change_delta_normalizes_scrubs_classifies_and_projects_through_probe(
 
     // Git log parser handles record/unit separators and empty-file commits.
     let parsed_git = parse_git_change_log(
-        "\x1eabc1234\x1fPolish header\n\nui/components/button.ts\n\x1edef5678\x1fstore: empty commit\n",
+        "\x1eabc1234\x1fPolish header\n\nclients/web/components/button.ts\n\x1edef5678\x1fstore: empty commit\n",
     );
     assert_eq!(parsed_git.len(), 2);
     assert_eq!(parsed_git[0].id, "abc1234");

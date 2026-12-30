@@ -1,27 +1,27 @@
 # UI Server, `plugin_graph` Contracts, Lightbulb UI & CDP Reference
 
-Progressive-disclosure reference for `ui/src/`, `ui/theme/`, `ui/core/`,
-`ui/components/`, `packages/*/ui/`, plugin dependency-web and contract checks,
+Progressive-disclosure reference for `clients/web/src/`, `clients/web/theme/`, `clients/web/core/`,
+`clients/web/components/`, `packages/*/ui/`, plugin dependency-web and contract checks,
 entity `core::Plugin` group toggles, Lightbulb `idea` triage, and frontend
 build/CDP verification. Pair with [`ui-architecture.md`](ui-architecture.md) and
 [`ui-feature-map.md`](ui-feature-map.md) for the 3-folder
 `@imp/{theme,core,components}` ES2022 stack, component catalog, tokens,
-`packages/*/ui/`, and `ui/skills/`. Code is the source of truth; every section is
+`packages/*/ui/`, and `clients/web/skills/`. Code is the source of truth; every section is
 tagged **`[Live at HEAD]`**, **`[In-Flight]`**, or **`[Queued Target]`** and
 must be updated in the same change when contracts move.
 
 --------------------------------------------------------------------------------
 
-## 1. UI Stack Boundaries (`ui/src/`, `ui/theme/`, `ui/core/`, `ui/components/`, `packages/*/ui/`) `[Live at HEAD]`
+## 1. UI Stack Boundaries (`clients/web/src/`, `clients/web/theme/`, `clients/web/core/`, `clients/web/components/`, `packages/*/ui/`) `[Live at HEAD]`
 
--   **Rust HTTP + SSE host (`ui/src/`, `impromptu_ui`)**: Loopback-first `axum`
+-   **Rust HTTP + SSE host (`clients/web/src/`, `impromptu_ui`)**: Loopback-first `axum`
     server with zero `rusqlite` dependency and zero `ui -> impromptu` coupling:
     -   Core routing & streaming:
-        `ui/src/{server,api,sse,rpc,auth,config,services,multistore}.rs`.
+        `clients/web/src/{server,api,sse,rpc,auth,config,services,multistore}.rs`.
     -   Domain & ops endpoints:
-        `ui/src/{api_ops,api_config,api_feed,api_threads,api_inbox,api_blobs,api_feedback,api_observatory,api_presence,api_skills,api_ui_drive}.rs`.
+        `clients/web/src/{api_ops,api_config,api_feed,api_threads,api_inbox,api_blobs,api_feedback,api_observatory,api_presence,api_skills,api_ui_drive}.rs`.
     -   Plugin registry, graph, frame & runtime assets:
-        `ui/src/{plugins,plugin_graph,frame,trace_rpc,ui_construct,standalone_assets,hot_reload,upgrade,asset_pack,mvp_pages,mvp_blocks,api_settings,shortcuts}.rs`
+        `clients/web/src/{plugins,plugin_graph,frame,trace_rpc,ui_construct,standalone_assets,hot_reload,upgrade,asset_pack,mvp_pages,mvp_blocks,api_settings,shortcuts}.rs`
         (sharing the strict `[[ui.pages]]` manifest parser in
         `packages/services/src/contracts/arch_pages.rs`).
 -   **Built-in canonical Workbench plugin (`packages/workbench/`, `Workbench`)
@@ -49,10 +49,10 @@ must be updated in the same change when contracts move.
     `allow = ["widgets"]` and mount sandboxed `mode = "frame"` pages via
     `<imp-frame>`. Enforced by G8 (`ui_manifest_drift = 0`) and
     `tools/verify/doctor.sh` (`workbench-page-isolation`).
--   **3-folder `@imp/*` ES2022 stack & isolated plugin UIs (`ui/theme/`,
-    `ui/core/`, `ui/components/`, `packages/*/ui/`)**:
-    -   Strict DAG: `ui/theme/` (`@imp/theme`) -> `ui/core/` (`@imp/core`,
-        `ui/core/transports/*`, `ui/core/webmcp/*`) -> `ui/components/`
+-   **3-folder `@imp/*` ES2022 stack & isolated plugin UIs (`clients/web/theme/`,
+    `clients/web/core/`, `clients/web/components/`, `packages/*/ui/`)**:
+    -   Strict DAG: `clients/web/theme/` (`@imp/theme`) -> `clients/web/core/` (`@imp/core`,
+        `clients/web/core/transports/*`, `clients/web/core/webmcp/*`) -> `clients/web/components/`
         (`@imp/components`) -> `packages/*/ui/` (`workbench`, `swarm`, `tasks`,
         `flywheel`, `models`, `diff`, `views`, `agents`, `speech2text`).
     -   Zero cross-plugin imports between `plugins/<a/>/ui/` and
@@ -60,13 +60,13 @@ must be updated in the same change when contracts move.
         theme/components, zero `: any`, zero raw `#hex` outside token files,
         zero `!important`, and zero hand-authored `.js` (only `tsc`-generated
         `dist/*.js`).
-    -   **Graceful disablement (`ui/src/static_host/plugin_assets.rs`,
+    -   **Graceful disablement (`clients/web/src/static_host/plugin_assets.rs`,
         `packages/*/ui/`)**: When any optional plugin, `[[groups]]` entry, or
         view is disabled or omitted,
         hide its controls/tabs/palette commands or render a clean empty state
         with zero `404`/`500` console errors.
     -   **Instant (`0 ms`) optimistic actions & toast contract**
-        (`ui/skills/design-ui/references/interactions-and-motion.md` §2,
+        (`clients/web/skills/design-ui/references/interactions-and-motion.md` §2,
         `specs/visual-style.md` §5.4):
         -   *Reversible (`two-way`)*: Apply visually on the click frame (`0 ms`)
             via non-destructive, per-item token-keyed, generation-fenced
@@ -92,8 +92,8 @@ must be updated in the same change when contracts move.
             busy/working feedback without faking completion.
     -   **High-density UI & vertical-budget contract**
         (`specs/visual-style.md` §4.2,
-        `ui/skills/design-ui/references/layout-and-craft.md` §2,
-        `ui/skills/design-ui/references/components/`):
+        `clients/web/skills/design-ui/references/layout-and-craft.md` §2,
+        `clients/web/skills/design-ui/references/components/`):
         -   *Rows, chrome & badges*: Repeating list/suite/table rows stay 1 line
             (`<= 40px`) on desktop (`1440x900`) and max 2 lines (`<= 56px`) on
             mobile (`375x812`/`443x862`) with details on demand (inline
@@ -111,16 +111,16 @@ must be updated in the same change when contracts move.
             sibling hit boxes, unclipped `:focus-visible`). Preserve `>= 11px`
             (`--imp-fs-2xs`), WCAG AA contrast, `0px` horizontal overflow, and
             proportional scaling with numeric `--imp-density`
-            (`DENSITY_PRESETS` in `ui/theme/theme.ts`: `0.85`/`1`/`1.15`,
+            (`DENSITY_PRESETS` in `clients/web/theme/theme.ts`: `0.85`/`1`/`1.15`,
             clamped `0.8..1.25`; never `[data-density]` CSS selectors) and
             `--imp-text-scale` (`0.85..2.0`).
         -   *Executable gates*: `tools/verify/doctor.sh` (`#10d-density`,
-            `--ui-only`), `ui/skills/construct-view/scripts/validate_view.py`,
-            `ui/tests/density_audit.ts` (+ `ui/tests/density_audit.test.ts`),
+            `--ui-only`), `clients/web/skills/construct-view/scripts/validate_view.py`,
+            `clients/web/tests/density_audit.ts` (+ `clients/web/tests/density_audit.test.ts`),
             and `packages/workbench/ui/tests/layout_density_cdp.test.ts`
             (`IMP_REQUIRE_CDP=1`).
     -   **UI Interaction Completeness contract**
-        (`ui/skills/design-ui/references/interactions-and-motion.md` §3,
+        (`clients/web/skills/design-ui/references/interactions-and-motion.md` §3,
         blocking `P1` in
         `skills/review/SKILL.md` §2.8.1):
         -   *(a) Symmetric open/close & dismiss*: 2nd tap/click on a trigger
@@ -148,9 +148,9 @@ must be updated in the same change when contracts move.
             density/text scaling.
         -   *Executable gates*: `tools/verify/doctor.sh`
             (`ui-interaction-contract`, hard-fail in full and `--ui-only`),
-            `ui/tests/interaction_roundtrip.ts` (+
-            `ui/tests/interaction_roundtrip.test.ts`,
-            `ui/tests/interaction_roundtrip_cdp.test.ts`), and
+            `clients/web/tests/interaction_roundtrip.ts` (+
+            `clients/web/tests/interaction_roundtrip.test.ts`,
+            `clients/web/tests/interaction_roundtrip_cdp.test.ts`), and
             `packages/workbench/ui/tests/ui_consistency_all_views_cdp.test.ts`
             (`IMP_REQUIRE_CDP=1`).
 
@@ -261,10 +261,10 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
 ## 4. Queued UI Boundaries `[Queued Target]`
 
 -   **`ui://` `EmitRouter` scheme**: Registered directly on `core::EmitRouter`
-    in `ui/` (`register_ui_emit_handler` / `ui_emit_func`), routing plain
+    in `clients/web/` (`register_ui_emit_handler` / `ui_emit_func`), routing plain
     `ui://<surface-or-human>` endpoint URIs (`references/swarm.md` §7).
 -   **UI-owned widget/layout table schemas**: Own `oop_widgets` and
-    `oop_layouts` table definitions between `packages/services/` and `ui/` as
+    `oop_layouts` table definitions between `packages/services/` and `clients/web/` as
     `packages/store/` drops UI-specific schemas and helpers
     (`references/store.md` §6).
 
@@ -275,13 +275,13 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
 1.  **Compile TypeScript & sync inventories**:
 
     ```bash
-    ./ui/scripts/build_frontend.sh          # compile ui/ & packages/*/ui/ .ts -> dist/*.js
-    ./ui/scripts/build_frontend.sh --check  # verify dist/*.js matches sources (zero drift)
+    ./clients/web/scripts/build_frontend.sh          # compile ui/ & packages/*/ui/ .ts -> dist/*.js
+    ./clients/web/scripts/build_frontend.sh --check  # verify dist/*.js matches sources (zero drift)
     ./tools/verify/doctor.sh --strict          # #10a-#10h UI/CSP/token/CDP + #11h-#11i skill sync
     ```
 
-    Keep `ui/src/widget_sandbox.d.ts`, `ui/skills/`
-    (`ui/src/bundled_skills.rs`), and
+    Keep `clients/web/src/widget_sandbox.d.ts`, `clients/web/skills/`
+    (`clients/web/src/bundled_skills.rs`), and
     `packages/flywheel/skills/flywheel/references/ui-feature-map.md` in
     lockstep with any added/removed component, plugin UI module, or feature
     slice.
@@ -294,23 +294,23 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
 
     Never mock or skip CDP assertions; for UI and plugin/group toggle changes,
     verify both enabled and disabled paths, desktop and narrow mobile viewports,
-    and `light` and `dark` themes (`ui/tests/plugin_disable_modularity_test.rs`,
-    `ui/tests/ui_cdp_core_test.rs`).
+    and `light` and `dark` themes (`clients/web/tests/plugin_disable_modularity_test.rs`,
+    `clients/web/tests/ui_cdp_core_test.rs`).
 3.  **Write-protected deterministic UI invariant suite**:
 
-    -   `ui/tests/invariants.test.ts` (`<1s`, zero LLM) dynamically scans
-        `ui/**` and `packages/*/ui/**` (plus built `dist/` outputs) and runs
+    -   `clients/web/tests/invariants.test.ts` (`<1s`, zero LLM) dynamically scans
+        `clients/web/**` and `packages/*/ui/**` (plus built `dist/` outputs) and runs
         unconditionally alongside
         `tools/verify/doctor.sh --ui-only --skip-build-fe --strict` on every
         diff
-        touching `ui/**` or `packages/*/ui/**` (including plugin-only CSS/TS and
+        touching `clients/web/**` or `packages/*/ui/**` (including plugin-only CSS/TS and
         mixed Rust+UI diffs) in `tools/verify/pre_push_audit.sh`,
         `tools/verify/test.sh`, and stage checks.
-    -   `ui/tests/invariants_cdp.test.ts` runs targeted `[INV-*]`
+    -   `clients/web/tests/invariants_cdp.test.ts` runs targeted `[INV-*]`
         headless-Chrome CDP subtests (`--enable-features=ElasticOverscroll`) via
         `--test-name-pattern` whenever matching UI surfaces change; it skips
         cleanly only when no Chrome binary exists and `IMP_REQUIRE_CDP != 1`.
-    -   **Write-protection**: Edit `ui/tests/invariants*.test.ts` only when
+    -   **Write-protection**: Edit `clients/web/tests/invariants*.test.ts` only when
         explicitly changing the feature or appending a new invariant without
         weakening existing ones. Set both `IMPROMPTU_UI_INVARIANT_CHANGE=1` and
         `IMPROMPTU_UI_INVARIANT_REASON="<justification>"`; edits are excluded

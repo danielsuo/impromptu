@@ -15,15 +15,15 @@ const REPO_ROOT = resolve(TEST_DIR, '../../../..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme' || specifier === '@imp/theme/index.js') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const stem = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -40,10 +40,10 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
 }
 
-const { createDispatcher } = await import('../../../../ui/core/dispatch.ts');
-const { signal } = await import('../../../../ui/core/reactive.ts');
-const { createState } = await import('../../../../ui/core/state.ts');
-const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
+const { createDispatcher } = await import('../../../../clients/web/core/dispatch.ts');
+const { signal } = await import('../../../../clients/web/core/reactive.ts');
+const { createState } = await import('../../../../clients/web/core/state.ts');
+const { createMemoryTransport } = await import('../../../../clients/web/core/transports/memory.ts');
 
 describe('task-497: dispatcher prepare hook & frame-0 attachment send ordering', () => {
   it('invokes command handler synchronously BEFORE awaiting ctx.prepare() so pending rows mount on frame 0', async () => {

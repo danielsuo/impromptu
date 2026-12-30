@@ -31,6 +31,7 @@ pub const ABLATION_CANDIDATE_ID: &str = "candidate";
 
 const RESERVED_TOP_LEVEL_DIRS: &[&str] = &[
     "agents",
+    "clients",
     "core",
     "dist",
     "docs",
@@ -84,7 +85,7 @@ impl InstructionDocKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct InstructionRoot {
-    /// Repo-relative POSIX path (e.g. `skills`, `ui/skills`, `packages/flywheel/skills`, `agents`).
+    /// Repo-relative POSIX path (e.g. `skills`, `clients/web/skills`, `packages/flywheel/skills`, `agents`).
     pub rel_path: String,
     pub path: PathBuf,
     pub kind: InstructionDocKind,
@@ -754,7 +755,7 @@ fn infer_root_kind(path: &Path) -> InstructionDocKind {
 }
 
 /// Discovers all existing `SKILL.md` and `AGENT.md` roots under `repo_root`:
-/// `skills/`, `ui/skills/`, `plugins/*/skills/`, `agents/`, `plugins/*/agents/`, optional
+/// `skills/`, `clients/web/skills/`, `plugins/*/skills/`, `agents/`, `plugins/*/agents/`, optional
 /// downstream layer trees (`<layer>/{skills,agents,plugins/*/skills,plugins/*/agents}`), and any
 /// explicit `extra_roots` (relative to `repo_root` or absolute).
 pub fn discover_instruction_roots(
@@ -764,8 +765,8 @@ pub fn discover_instruction_roots(
 ) -> Vec<InstructionRoot> {
     let mut map = BTreeMap::new();
     collect_layer_roots(&mut map, repo_root, "", false);
-    push_root_if_dir(&mut map, repo_root, "ui/skills", InstructionDocKind::Skill, false);
-    push_root_if_dir(&mut map, repo_root, "ui/agents", InstructionDocKind::Agent, false);
+    push_root_if_dir(&mut map, repo_root, "clients/web/skills", InstructionDocKind::Skill, false);
+    push_root_if_dir(&mut map, repo_root, "clients/web/agents", InstructionDocKind::Agent, false);
 
     if include_downstream_layers {
         for (name, _) in sorted_subdirs(repo_root) {
@@ -1052,7 +1053,7 @@ fn ensure_no_stray_overlay_docs(overlay_dir: &Path, roots: &[InstructionRoot]) -
             return Err(format!(
                 "overlay document `{rel}` is outside recognized instruction roots \
                  (mirror repo-relative paths such as `skills/<name>/SKILL.md`, \
-                 `ui/skills/<name>/SKILL.md`, `packages/<package>/skills/<name>/SKILL.md`, \
+                 `clients/web/skills/<name>/SKILL.md`, `packages/<package>/skills/<name>/SKILL.md`, \
                  `agents/<name>/AGENT.md`, or `<layer>/skills/<name>/SKILL.md`)"
             ));
         }

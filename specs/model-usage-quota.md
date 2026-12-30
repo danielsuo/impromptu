@@ -9,7 +9,7 @@ updated: 2026-12-30
 
 Living specification for Impromptu's OSS-first model usage, quota-constraint,
 and materialized rollup pipeline across `packages/telemetry`, `packages/models`,
-`packages/turn`, external provider plugins, and `ui/`.
+`packages/turn`, external provider plugins, and `clients/web/`.
 
 ## 1. Architecture Goals & Boundary Invariants
 
@@ -37,7 +37,7 @@ and materialized rollup pipeline across `packages/telemetry`, `packages/models`,
    distributed store tables), keeping `store.db` small and backing sub-50ms
    split HTTP endpoints.
 6. **Strict OSS boundary:** OSS crates (`packages/telemetry`, `packages/models`,
-   `packages/turn`, `ui/`) remain free of internal-only provider names or
+   `packages/turn`, `clients/web/`) remain free of internal-only provider names or
    transport policy; external/internal provider plugins feed standard OSS
    contracts through `telemetry.ingest_usage` and `telemetry.ingest_quota`.
 

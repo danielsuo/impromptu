@@ -17,7 +17,7 @@ import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { connectCdp, findChromeBin, resolveTmpParent, type CdpClient } from '../../../../ui/tests/craft_tier_a.ts';
+import { connectCdp, findChromeBin, resolveTmpParent, type CdpClient } from '../../../../clients/web/tests/craft_tier_a.ts';
 import type { EventSourceLike, MuxPort, SseClientMsg, SseWorkerMsg } from '@imp/core/host/sse_worker';
 import type { BootResponsePayload } from '../offline_cache.ts';
 
@@ -28,15 +28,15 @@ registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme' || specifier.startsWith('@imp/theme/')) {
       const sub = specifier === '@imp/theme' ? 'index' : specifier.slice('@imp/theme/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const stem = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -1437,12 +1437,12 @@ describe('M1.2 unified 3-tier client cache (L1/L2/L3), /api/boot hydration & SSE
       '.json': 'application/json; charset=utf-8',
       '.svg': 'image/svg+xml',
     };
-    const swCoreJs = readFileSync(resolve(REPO_ROOT, 'ui/core/dist/sw.js'));
-    const sseWorkerJs = readFileSync(resolve(REPO_ROOT, 'ui/core/host/dist/sse_worker.js'));
-    const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+    const swCoreJs = readFileSync(resolve(REPO_ROOT, 'clients/web/core/dist/sw.js'));
+    const sseWorkerJs = readFileSync(resolve(REPO_ROOT, 'clients/web/core/host/dist/sse_worker.js'));
+    const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
       .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css')
       .sort()
-      .map((f) => `<link rel="stylesheet" href="/repo/ui/components/${f}">`)
+      .map((f) => `<link rel="stylesheet" href="/repo/clients/web/components/${f}">`)
       .join('');
     const wbCss = readdirSync(resolve(REPO_ROOT, 'packages/workbench/ui'))
       .filter((f) => f.endsWith('.css'))
@@ -1456,8 +1456,8 @@ describe('M1.2 unified 3-tier client cache (L1/L2/L3), /api/boot hydration & SSE
 <meta name="imp-instance-id" content="m12">
 <meta name="imp-schema-version" content="9">
 ${extraMeta}
-<link rel="stylesheet" href="/repo/ui/dist/theme.css">
-<link rel="stylesheet" href="/repo/ui/dist/boot.css">${compCss}${wbCss}
+<link rel="stylesheet" href="/repo/clients/web/dist/theme.css">
+<link rel="stylesheet" href="/repo/clients/web/dist/boot.css">${compCss}${wbCss}
 <script type="importmap">{"imports":{"@imp/theme":"/assets/ui/theme/index.js","@imp/theme/":"/assets/ui/theme/","@imp/core/":"/assets/ui/core/","@imp/components/":"/assets/ui/components/"}}</script>
 </head>
 <body><div id="imp-root"></div>
@@ -1532,7 +1532,7 @@ window.__ready = true;
         return;
       }
       if (p.startsWith('/assets/ui/')) {
-        const rel = decodeURIComponent(p.slice('/assets/'.length));
+        const rel = `clients/web/${decodeURIComponent(p.slice('/assets/ui/'.length))}`;
         const slash = rel.lastIndexOf('/');
         const abs = slash > 0 ? resolve(REPO_ROOT, rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : '';
         if (!abs.startsWith(`${REPO_ROOT}/`) || !existsSync(abs)) { res.writeHead(404); res.end(); return; }
@@ -3234,17 +3234,17 @@ window.__ready = true;
   });
 
   it('13. Pillar 1 Chromium CDP: static #imp-root skeleton paints at FP/FCP before boot.js, matches light/dark tokens & geometry, 0 CSP violations, CLS == 0', { skip: !CHROME_BIN }, async () => {
-    const assetPackRs = readFileSync(resolve(REPO_ROOT, 'ui/src/asset_pack.rs'), 'utf8');
+    const assetPackRs = readFileSync(resolve(REPO_ROOT, 'clients/web/src/asset_pack.rs'), 'utf8');
     const extractRustConst = (name: string): string => {
       const m = new RegExp(`const ${name}: &str = "([\\s\\S]*?)";`).exec(assetPackRs);
-      assert.ok(m, `missing ${name} in ui/src/asset_pack.rs`);
+      assert.ok(m, `missing ${name} in clients/web/src/asset_pack.rs`);
       return m[1]!.replace(/\\\n[ \t]*/g, '').replace(/\\"/g, '"');
     };
     const skelCss = extractRustConst('SHELL_SKELETON_CSS');
     const skelHtml = extractRustConst('SHELL_SKELETON_HTML');
-    const themeCss = readFileSync(resolve(REPO_ROOT, 'ui/dist/theme.css'), 'utf8');
-    const oneDarkCss = readFileSync(resolve(REPO_ROOT, 'ui/theme/themes/terminal-one-dark.css'), 'utf8');
-    const shellCss = readFileSync(resolve(REPO_ROOT, 'ui/components/shell.css'), 'utf8');
+    const themeCss = readFileSync(resolve(REPO_ROOT, 'clients/web/dist/theme.css'), 'utf8');
+    const oneDarkCss = readFileSync(resolve(REPO_ROOT, 'clients/web/theme/themes/terminal-one-dark.css'), 'utf8');
+    const shellCss = readFileSync(resolve(REPO_ROOT, 'clients/web/components/shell.css'), 'utf8');
     const wbShellCss = readFileSync(resolve(REPO_ROOT, 'packages/workbench/ui/shell.css'), 'utf8');
     const wbTopCss = readFileSync(resolve(REPO_ROOT, 'packages/workbench/ui/topbar.css'), 'utf8');
     const wbBotCss = readFileSync(resolve(REPO_ROOT, 'packages/workbench/ui/bottombar.css'), 'utf8');

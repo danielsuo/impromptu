@@ -2973,11 +2973,11 @@ def scan_ts_canonical_edge_kind_parity(
     *,
     check_rust_parity: bool = True,
 ) -> list[tuple[str, str, str]]:
-  """Verifies `ui/core/idb.ts` locks `PutEdge.kind` to closed `CanonicalWriteEdgeKind` matching Rust."""
-  idb_path = root / "ui" / "core" / "idb.ts"
+  """Verifies `clients/web/core/idb.ts` locks `PutEdge.kind` to closed `CanonicalWriteEdgeKind` matching Rust."""
+  idb_path = root / "clients" / "web" / "core" / "idb.ts"
   if not idb_path.is_file():
     return []
-  rel = "ui/core/idb.ts"
+  rel = "clients/web/core/idb.ts"
   text = idb_path.read_text(encoding="utf-8", errors="ignore")
   no_comments, _ = mask_ts(text)
   out: list[tuple[str, str, str]] = []
@@ -3153,32 +3153,34 @@ def scan_role_prompt_budgets(
 
 # ---------------------------------------------------------------------------
 # R4: Repo-wide path-encoded execution-zone & import-boundary guards.
-# Mirrors ui/src/frame.rs constants 1:1 (checked by scan_core_zone_contracts).
+# Mirrors clients/web/src/frame.rs constants 1:1 (checked by scan_core_zone_contracts).
 # ---------------------------------------------------------------------------
 
 HOST_CORE_PREFIX = "ui/core/host/"
 SW_CORE_ENTRY = "ui/core/sw.js"
+REPO_HOST_CORE_PREFIX = "clients/web/core/host/"
+REPO_SW_CORE_ENTRY = "clients/web/core/sw.js"
 FRAME_EXCLUDED_CORE_SUFFIXES: tuple[str, ...] = (".host", ".sw", ".worker")
 
 # Subtraction-only caps strictly for zero-import pre-core bootstrap modules
-# that structurally cannot import ui/core/:
-# - ui/theme/theme.ts: Layer-1 zero-import @imp/theme contract (ui/SPEC.md §1.1)
+# that structurally cannot import clients/web/core/:
+# - clients/web/theme/theme.ts: Layer-1 zero-import @imp/theme contract (clients/web/SPEC.md §1.1)
 #   persisting `imp:theme` for standalone & zero-FOUC SSR bootstrap.
-# - ui/shell/shell_boot.ts: standalone zero-import /shell.html loader kept
-#   outside ui/core/ and ui/dist/boot.js for critical-boot/core gzip budgets.
-# - ui/shell/store_http_client.ts: standalone zero-import direct-to-Store
-#   HTTP/SSE client SDK (specs/service-topology.md) kept outside ui/core/.
+# - clients/web/shell/shell_boot.ts: standalone zero-import /shell.html loader kept
+#   outside clients/web/core/ and clients/web/dist/boot.js for critical-boot/core gzip budgets.
+# - clients/web/shell/store_http_client.ts: standalone zero-import direct-to-Store
+#   HTTP/SSE client SDK (specs/service-topology.md) kept outside clients/web/core/.
 OSS_PRE_CORE_RAW_API_CAPS: Mapping[str, Mapping[str, int]] = (
     types.MappingProxyType({
-        "ui/theme/theme.ts": types.MappingProxyType({"localStorage": 5}),
-        "ui/shell/shell_boot.ts": types.MappingProxyType({
+        "clients/web/theme/theme.ts": types.MappingProxyType({"localStorage": 5}),
+        "clients/web/shell/shell_boot.ts": types.MappingProxyType({
             "fetch": 1,
             "localStorage": 1,
             "sessionStorage": 2,
             "indexedDB": 2,
             "ImpHost": 1,
         }),
-        "ui/shell/store_http_client.ts": types.MappingProxyType({"fetch": 1}),
+        "clients/web/shell/store_http_client.ts": types.MappingProxyType({"fetch": 1}),
     })
 )
 
@@ -3186,7 +3188,7 @@ OSS_PRE_CORE_RAW_API_CAPS: Mapping[str, Mapping[str, int]] = (
 # opaque-origin frames cannot load ui/core/host/client.js (no wildcard CORS,
 # CORP: same-origin).
 _ALLOWED_COMPONENT_HOST_IMPORTS = frozenset({
-    ("ui/components/frame.ts", "ui/core/host/client"),
+    ("clients/web/components/frame.ts", "clients/web/core/host/client"),
 })
 
 _ZONE_SKIP_DIRS = SKIP_DIRS | frozenset({"dist", "tests", "www", ".build"})
@@ -3341,32 +3343,32 @@ def _strip_module_ext(path: str) -> str:
 def is_sw_or_worker_module(rel: str) -> bool:
   """Returns True for Service Worker and worker execution-zone modules."""
   stem = _strip_module_ext(rel.replace(os.sep, "/"))
-  sw_stem = _strip_module_ext(SW_CORE_ENTRY)
+  sw_stem = _strip_module_ext(REPO_SW_CORE_ENTRY)
   return (
       stem == sw_stem
-      or stem == "ui/core/host/sse_worker"
+      or stem == "clients/web/core/host/sse_worker"
       or stem.endswith((".sw", ".worker"))
   )
 
 
 def is_host_core_module(rel: str) -> bool:
-  """Returns True for host-only ``ui/core/host/`` or ``*.host`` core modules."""
+  """Returns True for host-only ``clients/web/core/host/`` or ``*.host`` core modules."""
   norm = rel.replace(os.sep, "/")
   stem = _strip_module_ext(norm)
-  return norm.startswith(HOST_CORE_PREFIX) or (
-      norm.startswith("ui/core/") and stem.endswith(".host")
+  return norm.startswith(REPO_HOST_CORE_PREFIX) or (
+      norm.startswith("clients/web/core/") and stem.endswith(".host")
   )
 
 
 def is_frame_excluded_core_module(rel: str) -> bool:
-  """Mirrors ``ui/src/frame.rs::is_frame_excluded_core_asset``."""
+  """Mirrors ``clients/web/src/frame.rs::is_frame_excluded_core_asset``."""
   norm = rel.replace(os.sep, "/")
-  if not norm.startswith("ui/core/"):
+  if not norm.startswith("clients/web/core/"):
     return False
   stem = _strip_module_ext(norm)
   return (
-      norm.startswith(HOST_CORE_PREFIX)
-      or stem == _strip_module_ext(SW_CORE_ENTRY)
+      norm.startswith(REPO_HOST_CORE_PREFIX)
+      or stem == _strip_module_ext(REPO_SW_CORE_ENTRY)
       or stem.endswith(FRAME_EXCLUDED_CORE_SUFFIXES)
   )
 
@@ -3374,7 +3376,7 @@ def is_frame_excluded_core_module(rel: str) -> bool:
 def is_mobile_zone_a_path(rel: str) -> bool:
   """Returns True for trusted Zone A mobile shell sources."""
   norm = rel.replace(os.sep, "/")
-  return norm.startswith(("mobile/src/", "mobile/zone-a/"))
+  return norm.startswith(("clients/mobile/src/", "clients/mobile/zone-a/"))
 
 
 def is_sandboxed_frame_path(rel: str) -> bool:
@@ -3382,9 +3384,10 @@ def is_sandboxed_frame_path(rel: str) -> bool:
   norm = rel.replace(os.sep, "/")
   stem = _strip_module_ext(norm)
   return (
-      stem == "ui/core/transports/frame"
+      stem == "clients/web/core/transports/frame"
       or stem.endswith(".frame")
       or "/ui/frames/" in f"/{norm}"
+      or norm.startswith("clients/web/frames/")
   )
 
 
@@ -3394,19 +3397,19 @@ def _resolve_ts_spec(importer_rel: str, spec: str) -> str | None:
     base = posixpath.dirname(importer_rel)
     return posixpath.normpath(posixpath.join(base, spec))
   if spec == "@imp/theme":
-    return "ui/theme/index"
+    return "clients/web/theme/index"
   if spec.startswith("@imp/theme/"):
-    return posixpath.normpath("ui/theme/" + spec[len("@imp/theme/") :])
+    return posixpath.normpath("clients/web/theme/" + spec[len("@imp/theme/") :])
   if spec.startswith("@imp/core/"):
-    return posixpath.normpath("ui/core/" + spec[len("@imp/core/") :])
+    return posixpath.normpath("clients/web/core/" + spec[len("@imp/core/") :])
   if spec.startswith("@imp/components/"):
     return posixpath.normpath(
-        "ui/components/" + spec[len("@imp/components/") :]
+        "clients/web/components/" + spec[len("@imp/components/") :]
     )
   if spec == "@imp/mobile" or spec.startswith("@imp/mobile/"):
     tail = spec[len("@imp/mobile") :].lstrip("/")
-    return posixpath.normpath(f"mobile/{tail}" if tail else "mobile")
-  if spec.startswith(("mobile/", "packages/", "plugins/", "ui/")):
+    return posixpath.normpath(f"clients/mobile/{tail}" if tail else "clients/mobile")
+  if spec.startswith(("clients/mobile/", "clients/web/", "packages/", "plugins/")):
     return posixpath.normpath(spec)
   return None
 
@@ -3419,13 +3422,13 @@ def _is_zone_ts_file(rel: str, *, include_dts: bool = False) -> bool:
     return False
   if "/scripts/" in f"/{norm}" or "/tools/" in f"/{norm}":
     return False
-  if norm.startswith("ui/src/"):
+  if norm.startswith("clients/web/src/"):
     return False
   name = parts[-1]
   if name.endswith((".test.ts", ".test.tsx", ".test.mts", ".spec.ts")):
     return False
   if name.endswith((".d.ts", ".d.mts")):
-    return include_dts and norm.startswith("ui/core/")
+    return include_dts and norm.startswith("clients/web/core/")
   return name.endswith(_ZONE_TS_EXTS)
 
 
@@ -4018,36 +4021,36 @@ def scan_ts_execution_zone(
       seen.add(key)
       findings.append(key)
 
-  in_core = norm.startswith("ui/core/")
+  in_core = norm.startswith("clients/web/core/")
   in_host_core = is_host_core_module(norm)
   in_sw_worker = is_sw_or_worker_module(norm)
   in_frame_safe_core = in_core and not is_frame_excluded_core_module(norm)
-  in_theme = norm.startswith("ui/theme/")
-  in_components = norm.startswith("ui/components/")
-  in_gallery = norm.startswith("ui/gallery/")
+  in_theme = norm.startswith("clients/web/theme/")
+  in_components = norm.startswith("clients/web/components/")
+  in_gallery = norm.startswith("clients/web/gallery/")
   in_zone_a = is_mobile_zone_a_path(norm)
   in_frame = is_sandboxed_frame_path(norm)
   plugin_m = _PLUGIN_UI_RE.match(norm)
   stem = _strip_module_ext(norm)
 
-  # 1. Placement rules: *.sw.ts / *.worker.ts stay inside ui/core/ (compiled by
-  #    ui/core/tsconfig.sw.json), and ui/core/ stays <= 1 subdir deep so
+  # 1. Placement rules: *.sw.ts / *.worker.ts stay inside clients/web/core/ (compiled by
+  #    clients/web/core/tsconfig.sw.json), and clients/web/core/ stays <= 1 subdir deep so
   #    build_frontend.sh / asset_pack.rs / ui_overlay.rs never drop a module.
   if not in_core and stem.endswith((".sw", ".worker")):
     emit(
         0,
         "Service Worker/worker module (`*.sw.ts`/`*.worker.ts`) must live"
-        " under `ui/core/` so `ui/core/tsconfig.sw.json` typechecks it"
+        " under `clients/web/core/` so `clients/web/core/tsconfig.sw.json` typechecks it"
         " without DOM lib",
     )
   if in_core and not is_dts:
-    core_parts = norm[len("ui/core/") :].split("/")
+    core_parts = norm[len("clients/web/core/") :].split("/")
     if len(core_parts) > 2:
       emit(
           0,
-          "`ui/core/` modules must be at most 1 subdirectory deep"
-          " (`ui/core/<sub>/<file>.ts`) to match asset packing and"
-          " `ui/core/host/`",
+          "`clients/web/core/` modules must be at most 1 subdirectory deep"
+          " (`clients/web/core/<sub>/<file>.ts`) to match asset packing and"
+          " `clients/web/core/host/`",
       )
 
   file_caps = raw_api_caps.get(norm, {})
@@ -4074,24 +4077,24 @@ def scan_ts_execution_zone(
       if not in_zone_a:
         emit(
             pos,
-            f"`{spec}` is restricted to Zone A (`mobile/src/` or"
-            " `mobile/zone-a/`)",
+            f"`{spec}` is restricted to Zone A (`clients/mobile/src/` or"
+            " `clients/mobile/zone-a/`)",
         )
       continue
     if target is not None and (
-        target == "mobile" or target.startswith("mobile/")
+        target == "clients/mobile" or target.startswith("clients/mobile/")
     ):
       if not in_zone_a:
         emit(
             pos,
-            f"non-Zone-A module must not import from `mobile/` (`{spec}`)",
+            f"non-Zone-A module must not import from `clients/mobile/` (`{spec}`)",
         )
         continue
 
     # SW / worker outbound & inbound isolation.
     if in_sw_worker:
       if target is None or not (
-          target.startswith("ui/core/")
+          target.startswith("clients/web/core/")
           and (is_sw_or_worker_module(target) or t_stem.endswith(".pure"))
       ):
         emit(
@@ -4101,13 +4104,13 @@ def scan_ts_execution_zone(
       continue
 
     if target is not None and is_sw_or_worker_module(target):
-      if t_stem == "ui/core/host/sse_worker":
+      if t_stem == "clients/web/core/host/sse_worker":
         if not in_host_core:
           emit(
               pos,
-              f"only `ui/core/host/` may import worker module `{spec}`",
+              f"only `clients/web/core/host/` may import worker module `{spec}`",
           )
-      elif not (norm == "ui/core/host/sw.ts" and t_stem == "ui/core/sw"):
+      elif not (norm == "clients/web/core/host/sw.ts" and t_stem == "clients/web/core/sw"):
         emit(
             pos,
             f"main-thread module must not import SW/worker entrypoint `{spec}`"
@@ -4116,10 +4119,10 @@ def scan_ts_execution_zone(
 
     # Layer-specific rules.
     if in_theme:
-      if target is None or not target.startswith("ui/theme/"):
+      if target is None or not target.startswith("clients/web/theme/"):
         emit(
             pos,
-            f"Layer-1 `ui/theme/` must not import outside `ui/theme/`"
+            f"Layer-1 `clients/web/theme/` must not import outside `clients/web/theme/`"
             f" (`{spec}`)",
         )
       continue
@@ -4129,24 +4132,24 @@ def scan_ts_execution_zone(
         if is_host_core_module(target):
           emit(
               pos,
-              f"frame-safe `ui/core/` must not import host-only module"
-              f" `{spec}` (move caller to `ui/core/host/` or share types)",
+              f"frame-safe `clients/web/core/` must not import host-only module"
+              f" `{spec}` (move caller to `clients/web/core/host/` or share types)",
           )
         elif target.startswith(
-            ("ui/components/", "ui/gallery/", "ui/shell/", "packages/", "plugins/")
+            ("clients/web/components/", "clients/web/gallery/", "clients/web/shell/", "packages/", "plugins/")
         ) or "/plugins/" in f"/{target}" or "/packages/" in f"/{target}":
-          emit(pos, f"`ui/core/` must not import `{spec}`")
+          emit(pos, f"`clients/web/core/` must not import `{spec}`")
       continue
 
     if in_host_core:
       if target is not None and (
           target.startswith(
-              ("ui/components/", "ui/gallery/", "ui/shell/", "packages/", "plugins/")
+              ("clients/web/components/", "clients/web/gallery/", "clients/web/shell/", "packages/", "plugins/")
           )
           or "/plugins/" in f"/{target}"
           or "/packages/" in f"/{target}"
       ):
-        emit(pos, f"`ui/core/host/` must not import `{spec}`")
+        emit(pos, f"`clients/web/core/host/` must not import `{spec}`")
       continue
 
     if in_components:
@@ -4156,22 +4159,22 @@ def scan_ts_execution_zone(
         ):
           emit(
               pos,
-              f"`ui/components/` must not import host-only `{spec}`",
+              f"`clients/web/components/` must not import host-only `{spec}`",
           )
         elif target.startswith(
-            ("ui/gallery/", "ui/shell/", "packages/", "plugins/")
+            ("clients/web/gallery/", "clients/web/shell/", "packages/", "plugins/")
         ) or "/plugins/" in f"/{target}" or "/packages/" in f"/{target}":
-          emit(pos, f"`ui/components/` must not import `{spec}`")
+          emit(pos, f"`clients/web/components/` must not import `{spec}`")
       continue
 
     if in_gallery:
       if target is not None and (
           is_host_core_module(target)
-          or target.startswith(("ui/shell/", "plugins/", "packages/"))
+          or target.startswith(("clients/web/shell/", "plugins/", "packages/"))
           or "/plugins/" in f"/{target}"
           or "/packages/" in f"/{target}"
       ):
-        emit(pos, f"`ui/gallery/` must not import `{spec}`")
+        emit(pos, f"`clients/web/gallery/` must not import `{spec}`")
       continue
 
     if in_zone_a:
@@ -4179,15 +4182,15 @@ def scan_ts_execution_zone(
           target is not None
           and (
               is_host_core_module(target)
-              or t_stem == "ui/components/frame"
-              or target.startswith(("ui/gallery/", "ui/shell/", "packages/", "plugins/"))
+              or t_stem == "clients/web/components/frame"
+              or target.startswith(("clients/web/gallery/", "clients/web/shell/", "packages/", "plugins/"))
               or "/plugins/" in f"/{target}"
               or "/packages/" in f"/{target}"
           )
       ):
         emit(
             pos,
-            f"Zone A (`mobile/src/` / `mobile/zone-a/`) must not import"
+            f"Zone A (`clients/mobile/src/` / `clients/mobile/zone-a/`) must not import"
             f" Zone B host/plugin module `{spec}`",
         )
       continue
@@ -4195,8 +4198,8 @@ def scan_ts_execution_zone(
     if in_frame and target is not None:
       if (
           is_host_core_module(target)
-          or t_stem == "ui/components/frame"
-          or target.startswith("ui/shell/")
+          or t_stem == "clients/web/components/frame"
+          or target.startswith("clients/web/shell/")
       ):
         emit(
             pos,
@@ -4230,7 +4233,7 @@ def scan_ts_execution_zone(
               f"plugin UI relative import `{spec}` must stay inside"
               f" `{own_ui_prefix}` (use `@imp/*` for shared SDK)",
           )
-    elif not norm.startswith("ui/"):
+    elif not norm.startswith("clients/web/"):
       # Non-plugin downstream UI (e.g. `<stack>/ui/`): ban plugin UI imports.
       if spec.startswith(("@plugin/", "@imp/plugin")) or (
           target is not None and _PLUGIN_UI_RE.match(target) is not None
@@ -4246,15 +4249,15 @@ def scan_ts_execution_zone(
     for m in _ZONE_A_BRIDGE_RE.finditer(ncs):
       emit(
           m.start(),
-          f"Zone A bridge `{m.group(1)}` forbidden outside `mobile/src/` and"
-          " `mobile/zone-a/`",
+          f"Zone A bridge `{m.group(1)}` forbidden outside `clients/mobile/src/` and"
+          " `clients/mobile/zone-a/`",
       )
     for m in _ZONE_A_BRIDGE_BRACKET_RE.finditer(nc):
       if ncs[m.start()] == "[":
         emit(
             m.start(),
             f"Zone A bridge `{m.group(1)}` (bracket access) forbidden outside"
-            " `mobile/src/` and `mobile/zone-a/`",
+            " `clients/mobile/src/` and `clients/mobile/zone-a/`",
         )
 
   raw_hits: dict[str, list[tuple[int, str]]] = {}
@@ -4267,7 +4270,7 @@ def scan_ts_execution_zone(
       record_raw(
           "ImpHost",
           m.start(),
-          "`ImpHost` bridge access forbidden outside `ui/core/host/`",
+          "`ImpHost` bridge access forbidden outside `clients/web/core/host/`",
       )
     for m in _IMP_HOST_BRACKET_RE.finditer(nc):
       if ncs[m.start()] == "[":
@@ -4275,27 +4278,27 @@ def scan_ts_execution_zone(
             "ImpHost",
             m.start(),
             "`ImpHost` bridge (bracket access) forbidden outside"
-            " `ui/core/host/`",
+            " `clients/web/core/host/`",
         )
 
-  # 4. Frame-safe ui/core/ must not invoke host-only network/worker APIs.
+  # 4. Frame-safe clients/web/core/ must not invoke host-only network/worker APIs.
   if in_frame_safe_core and any(k in nc for k in _FRAME_SAFE_HOST_NEEDLES):
     if any(k in ncs for k in _FRAME_SAFE_HOST_NEEDLES):
       for m in _FRAME_SAFE_CORE_HOST_API_RE.finditer(ncs):
         emit(
             m.start(),
             f"host-only API `{m.group(0).strip()}` forbidden in frame-safe"
-            " `ui/core/`; place module under `ui/core/host/`",
+            " `clients/web/core/`; place module under `clients/web/core/host/`",
         )
     for m in _FRAME_SAFE_CORE_HOST_BRACKET_RE.finditer(nc):
       if ncs[m.start()] == "[":
         emit(
             m.start(),
             f"host-only API `{m.group(0).strip()}` (bracket access) forbidden"
-            " in frame-safe `ui/core/`; place module under `ui/core/host/`",
+            " in frame-safe `clients/web/core/`; place module under `clients/web/core/host/`",
         )
 
-  # 5. Raw fetch / storage / EventSource outside ui/core/.
+  # 5. Raw fetch / storage / EventSource outside clients/web/core/.
   if not in_core:
     if "fetch" in nc:
       fetch_in_ncs = "fetch" in ncs
@@ -4304,7 +4307,7 @@ def scan_ts_execution_zone(
           record_raw(
               "fetch",
               m.start(),
-              "bare `fetch(` forbidden outside `ui/core/`; route via"
+              "bare `fetch(` forbidden outside `clients/web/core/`; route via"
               " `@imp/core/host/client` (`ImpClient`)",
           )
       if (
@@ -4316,7 +4319,7 @@ def scan_ts_execution_zone(
           record_raw(
               "fetch",
               m.start(),
-              "global `fetch` alias forbidden outside `ui/core/`; route via"
+              "global `fetch` alias forbidden outside `clients/web/core/`; route via"
               " `@imp/core/host/client` (`ImpClient`)",
           )
       if _FETCH_BRACKET_FAST_RE.search(nc) is not None:
@@ -4325,14 +4328,14 @@ def scan_ts_execution_zone(
             record_raw(
                 "fetch",
                 m.start(),
-                "global `fetch` (bracket access) forbidden outside `ui/core/`",
+                "global `fetch` (bracket access) forbidden outside `clients/web/core/`",
             )
       if fetch_in_ncs and _has_fetch_destruct_candidate(ncs):
         for m in _FETCH_DESTRUCT_RE.finditer(ncs):
           record_raw(
               "fetch",
               m.start(),
-              "destructuring global `fetch` forbidden outside `ui/core/`",
+              "destructuring global `fetch` forbidden outside `clients/web/core/`",
           )
 
     if any(sn in nc for sn in _STORAGE_NAMES):
@@ -4345,7 +4348,7 @@ def scan_ts_execution_zone(
           record_raw(
               kind,
               m.start(),
-              f"raw `{kind}` forbidden outside `ui/core/`; use"
+              f"raw `{kind}` forbidden outside `clients/web/core/`; use"
               " `getWebStorage`/`getIdbFactory` from `@imp/core/idb`",
           )
       for m in _STORAGE_BRACKET_RE.finditer(nc):
@@ -4354,7 +4357,7 @@ def scan_ts_execution_zone(
           record_raw(
               kind,
               m.start(),
-              f"raw `{kind}` (bracket access) forbidden outside `ui/core/`",
+              f"raw `{kind}` (bracket access) forbidden outside `clients/web/core/`",
           )
       if any(sn in ncs for sn in _STORAGE_NAMES):
         for m in _STORAGE_DESTRUCT_RE.finditer(ncs):
@@ -4364,7 +4367,7 @@ def scan_ts_execution_zone(
             record_raw(
                 kind,
                 m.start(),
-                f"destructuring raw `{kind}` forbidden outside `ui/core/`",
+                f"destructuring raw `{kind}` forbidden outside `clients/web/core/`",
             )
 
     if "EventSource" in nc:
@@ -4372,7 +4375,7 @@ def scan_ts_execution_zone(
         record_raw(
             "EventSource",
             m.start(),
-            "raw `EventSource` forbidden outside `ui/core/`; route via"
+            "raw `EventSource` forbidden outside `clients/web/core/`; route via"
             " `@imp/core/host/client` (`ImpClient.openSse`)",
         )
       for m in _EVENT_SOURCE_BRACKET_RE.finditer(nc):
@@ -4380,7 +4383,7 @@ def scan_ts_execution_zone(
           record_raw(
               "EventSource",
               m.start(),
-              "raw `EventSource` (bracket access) forbidden outside `ui/core/`",
+              "raw `EventSource` (bracket access) forbidden outside `clients/web/core/`",
           )
 
   for kind, hits in sorted(raw_hits.items()):
@@ -4396,8 +4399,8 @@ def scan_ts_execution_zone(
             f" `{norm}`",
         )
 
-  # 6. Unguarded top-level DOM/network/timer side effects outside ui/core/
-  #    (plus top-level network/timer/worker spawns inside ui/core/).
+  # 6. Unguarded top-level DOM/network/timer side effects outside clients/web/core/
+  #    (plus top-level network/timer/worker spawns inside clients/web/core/).
   bad_needles = tuple(k for k in _TOP_LEVEL_ALWAYS_BAD_NEEDLES if k in ncs)
   dom_needles = (
       () if in_core else tuple(k for k in _TOP_LEVEL_DOM_NEEDLES if k in ncs)
@@ -4436,7 +4439,7 @@ def scan_ts_execution_zone(
           emit(
               lo + m.start(),
               f"unguarded top-level DOM side effect `{m.group(0).strip()}`"
-              " forbidden outside `ui/core/`; guard or defer into mount",
+              " forbidden outside `clients/web/core/`; guard or defer into mount",
           )
 
   findings.sort(key=lambda x: (x[0], x[1]))
@@ -4493,9 +4496,9 @@ def scan_execution_zone_boundaries(
 def scan_core_zone_contracts(
     root: pathlib.Path,
 ) -> list[tuple[str, str, str]]:
-  """Validates ``ui/core/tsconfig.sw.json`` and ``ui/src/frame.rs`` parity."""
+  """Validates ``clients/web/core/tsconfig.sw.json`` and ``clients/web/src/frame.rs`` parity."""
   out: list[tuple[str, str, str]] = []
-  core_dir = root / "ui" / "core"
+  core_dir = root / "clients" / "web" / "core"
   sw_cfg = core_dir / "tsconfig.sw.json"
   has_sw = False
   if core_dir.is_dir():
@@ -4516,10 +4519,10 @@ def scan_core_zone_contracts(
   if has_sw and not sw_cfg.is_file():
     out.append((
         "execution-zone",
-        "ui/core/tsconfig.sw.json",
+        "clients/web/core/tsconfig.sw.json",
         (
-            "missing `ui/core/tsconfig.sw.json` required to typecheck"
-            " `ui/core/sw.ts` / `*.sw.ts` / `*.worker.ts` without DOM lib"
+            "missing `clients/web/core/tsconfig.sw.json` required to typecheck"
+            " `clients/web/core/sw.ts` / `*.sw.ts` / `*.worker.ts` without DOM lib"
         ),
     ))
   elif sw_cfg.is_file():
@@ -4528,8 +4531,8 @@ def scan_core_zone_contracts(
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
       out.append((
           "execution-zone",
-          "ui/core/tsconfig.sw.json",
-          f"invalid JSON in `ui/core/tsconfig.sw.json`: {exc}",
+          "clients/web/core/tsconfig.sw.json",
+          f"invalid JSON in `clients/web/core/tsconfig.sw.json`: {exc}",
       ))
     else:
       co = data.get("compilerOptions", {}) if isinstance(data, dict) else {}
@@ -4539,7 +4542,7 @@ def scan_core_zone_contracts(
       ):
         out.append((
             "execution-zone",
-            "ui/core/tsconfig.sw.json",
+            "clients/web/core/tsconfig.sw.json",
             "`compilerOptions.lib` must be `[\"ES2022\", \"WebWorker\"]`",
         ))
       else:
@@ -4547,13 +4550,13 @@ def scan_core_zone_contracts(
         if dom_libs:
           out.append((
               "execution-zone",
-              "ui/core/tsconfig.sw.json",
+              "clients/web/core/tsconfig.sw.json",
               f"`compilerOptions.lib` must not include DOM libs: {dom_libs}",
           ))
         if "ES2022" not in libs or "WebWorker" not in libs:
           out.append((
               "execution-zone",
-              "ui/core/tsconfig.sw.json",
+              "clients/web/core/tsconfig.sw.json",
               f"`compilerOptions.lib` must include `ES2022` and `WebWorker`,"
               f" got {libs}",
           ))
@@ -4563,18 +4566,18 @@ def scan_core_zone_contracts(
       ):
         out.append((
             "execution-zone",
-            "ui/core/tsconfig.sw.json",
+            "clients/web/core/tsconfig.sw.json",
             "`include` must cover `./sw.ts` and `./**/*.sw.ts`",
         ))
 
-  frame_rs = root / "ui" / "src" / "frame.rs"
+  frame_rs = root / "clients" / "web" / "src" / "frame.rs"
   if frame_rs.is_file():
     raw = frame_rs.read_text(encoding="utf-8", errors="ignore")
     clean, with_str = mask_rust_prod_pair(raw)
     if re.search(r"\bOMITTED_CORE_IMPORTS\b", clean):
       out.append((
           "execution-zone",
-          "ui/src/frame.rs",
+          "clients/web/src/frame.rs",
           (
               "retired manual `OMITTED_CORE_IMPORTS` denylist is forbidden; use"
               " path-encoded `ui/core/host/` (`is_frame_excluded_core_asset`)"
@@ -4586,13 +4589,13 @@ def scan_core_zone_contracts(
     if not m_pfx or m_pfx.group(1) != HOST_CORE_PREFIX:
       out.append((
           "execution-zone",
-          "ui/src/frame.rs",
+          "clients/web/src/frame.rs",
           f"`HOST_CORE_PREFIX` must equal `{HOST_CORE_PREFIX}`",
       ))
     if not m_sw or m_sw.group(1) != SW_CORE_ENTRY:
       out.append((
           "execution-zone",
-          "ui/src/frame.rs",
+          "clients/web/src/frame.rs",
           f"`SW_CORE_ENTRY` must equal `{SW_CORE_ENTRY}`",
       ))
     got_sfx = (
@@ -4601,7 +4604,7 @@ def scan_core_zone_contracts(
     if got_sfx != FRAME_EXCLUDED_CORE_SUFFIXES:
       out.append((
           "execution-zone",
-          "ui/src/frame.rs",
+          "clients/web/src/frame.rs",
           f"`FRAME_EXCLUDED_CORE_SUFFIXES` {list(got_sfx)} drifted from"
           f" {list(FRAME_EXCLUDED_CORE_SUFFIXES)}",
       ))

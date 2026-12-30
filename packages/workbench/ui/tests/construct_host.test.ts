@@ -15,15 +15,15 @@ const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -166,7 +166,7 @@ const flush = () => new Promise<void>((r) => setTimeout(r, 15));
 describe('packages/workbench/ui/construct_host — progressive mount, hydration & callAction (task-280)', () => {
   it('1. enforces sandboxed capability manifests, taint clamping, XSS-safe text, and proto-key rejection', async () => {
     const wb = await import('../construct_host.ts');
-    const { FIRST_PARTY_MANIFEST } = await import('../../../../ui/core/doors.ts');
+    const { FIRST_PARTY_MANIFEST } = await import('../../../../clients/web/core/doors.ts');
 
     const base = wb.parseSandboxedConstructManifest(undefined);
     assert.ok(base);
@@ -265,9 +265,9 @@ describe('packages/workbench/ui/construct_host — progressive mount, hydration 
 
   it('2. stages shell -> skeleton -> controls -> live -> error in place, deduplicates/orders frames, never steals focus, and reacts to Store signals', async () => {
     const wb = await import('../construct_host.ts');
-    const { createDispatcher } = await import('../../../../ui/core/dispatch.ts');
-    const { createConfirmSeal, FIRST_PARTY_MANIFEST } = await import('../../../../ui/core/doors.ts');
-    const { signal } = await import('../../../../ui/core/reactive.ts');
+    const { createDispatcher } = await import('../../../../clients/web/core/dispatch.ts');
+    const { createConfirmSeal, FIRST_PARTY_MANIFEST } = await import('../../../../clients/web/core/doors.ts');
+    const { signal } = await import('../../../../clients/web/core/reactive.ts');
 
     const doc = new FakeDoc();
     const container = doc.body.appendChild(new FakeEl('div', doc));
@@ -311,7 +311,7 @@ describe('packages/workbench/ui/construct_host — progressive mount, hydration 
     const host = wb.createWorkbenchConstructHost({
       doc: doc as unknown as Document,
       container: container as unknown as HTMLElement,
-      state: state as unknown as import('../../../../ui/core/mount.ts').UiState,
+      state: state as unknown as import('../../../../clients/web/core/mount.ts').UiState,
       dispatcher,
       signal: ac.signal,
       isOffline: () => offlineSig.peek(),
@@ -647,7 +647,7 @@ describe('packages/workbench/ui/construct_host — progressive mount, hydration 
     const reloadAc = new AbortController();
     const reloadHost = wb.createWorkbenchConstructHost({
       doc: reloadDoc as unknown as Document,
-      state: state as unknown as import('../../../../ui/core/mount.ts').UiState,
+      state: state as unknown as import('../../../../clients/web/core/mount.ts').UiState,
       dispatcher,
       signal: reloadAc.signal,
       isOffline: () => true,
@@ -679,11 +679,11 @@ describe('packages/workbench/ui/construct_host — progressive mount, hydration 
   it('3. hydrates /api/state ui_constructions, fetchBootstrap Snapshot, SSE ui_construct, callAction HTTP, and mode:spec WidgetRegistry wrapper', async () => {
     const [wbIndex, ch] = await Promise.all([import('../index.ts'), import('../construct_host.ts')]);
     const wb = { ...wbIndex, ...ch };
-    const { createImpClient } = await import('../../../../ui/core/host/client.ts');
-    const { createDispatcher } = await import('../../../../ui/core/dispatch.ts');
-    const { createConfirmSeal } = await import('../../../../ui/core/doors.ts');
-    const { signal } = await import('../../../../ui/core/reactive.ts');
-    const { createWidgetRegistry } = await import('../../../../ui/core/widgets.ts');
+    const { createImpClient } = await import('../../../../clients/web/core/host/client.ts');
+    const { createDispatcher } = await import('../../../../clients/web/core/dispatch.ts');
+    const { createConfirmSeal } = await import('../../../../clients/web/core/doors.ts');
+    const { signal } = await import('../../../../clients/web/core/reactive.ts');
+    const { createWidgetRegistry } = await import('../../../../clients/web/core/widgets.ts');
 
     // parsePluginActionTarget + callPluginWidgetActionHttp.
     assert.deepEqual(wb.parsePluginActionTarget('live_svc.live-panel.ping'), {
@@ -814,7 +814,7 @@ describe('packages/workbench/ui/construct_host — progressive mount, hydration 
     const uiState = {
       mutate: async () => ({ ok: true }),
       local: <T>(_s: 'transient' | 'persisted' | 'url', _k: string, fb: T) => signal(fb),
-    } as unknown as import('../../../../ui/core/mount.ts').UiState;
+    } as unknown as import('../../../../clients/web/core/mount.ts').UiState;
     const theme = signal({
       id: 'warm-paper', scheme: 'light' as const, contrast: 'normal' as const,
       density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false,
@@ -876,12 +876,12 @@ describe('packages/workbench/ui/construct_host — progressive mount, hydration 
 
     // Centralized workbench UI fallback pack, cold-boot lazy exclusion, & chat-feed exclusion sanity.
     const packRs = readFileSync(
-      resolve(WB_UI, '..', '..', '..', 'ui', 'embedded_assets', 'src', 'plugins', 'workbench.rs'),
+      resolve(WB_UI, '..', '..', '..', 'clients', 'web', 'embedded_assets', 'src', 'plugins', 'workbench.rs'),
       'utf8',
     );
     assert.ok(
       packRs.includes('"ui/dist/construct_host.js"') &&
-        packRs.includes('include_bytes!("../../../../packages/workbench/ui/dist/construct_host.js")'),
+        packRs.includes('include_bytes!("../../../../../packages/workbench/ui/dist/construct_host.js")'),
     );
     const collectStatic = (seed: string): Set<string> => {
       const seen = new Set<string>([seed]);
@@ -906,9 +906,9 @@ describe('packages/workbench/ui/construct_host — progressive mount, hydration 
 
   it('4. wires sticky <imp-section> opt-in, live UiPatch re-application, sticky="false" opt-out, compact inline/glance skip, and clean disposal', async () => {
     const wb = await import('../construct_host.ts');
-    const { createDispatcher } = await import('../../../../ui/core/dispatch.ts');
-    const { createConfirmSeal } = await import('../../../../ui/core/doors.ts');
-    const { signal } = await import('../../../../ui/core/reactive.ts');
+    const { createDispatcher } = await import('../../../../clients/web/core/dispatch.ts');
+    const { createConfirmSeal } = await import('../../../../clients/web/core/doors.ts');
+    const { signal } = await import('../../../../clients/web/core/reactive.ts');
     const doc = new FakeDoc();
     const container = doc.body.appendChild(new FakeEl('div', doc));
     const ac = new AbortController();
@@ -930,7 +930,7 @@ describe('packages/workbench/ui/construct_host — progressive mount, hydration 
     const host = wb.createWorkbenchConstructHost({
       doc: doc as unknown as Document,
       container: container as unknown as HTMLElement,
-      state: uiState as unknown as import('../../../../ui/core/mount.ts').UiState,
+      state: uiState as unknown as import('../../../../clients/web/core/mount.ts').UiState,
       dispatcher: disp,
       isOffline: () => false,
       offlineSignal: offlineSig,

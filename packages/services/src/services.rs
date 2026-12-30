@@ -1,5 +1,5 @@
 //! Unified headless startup services initialization (`AgentServices::init`) and structured
-//! non-fatal [`StartupDiagnostic`] collection shared across `imp`, downstream binaries, and `ui/`.
+//! non-fatal [`StartupDiagnostic`] collection shared across `imp`, downstream binaries, and `clients/web/`.
 
 use impromptu_core::agent::model::insert_turn_plugin_state;
 use impromptu_core::tool::ContextToolExt;
@@ -994,7 +994,7 @@ impl AgentServices {
             }
         }
         collect_model_config_diagnostics(resolved_cfg.as_deref(), &mut diagnostics);
-        // ABI-pinned by `ui/src/services.rs` (`seed_and_list_plugins_with_builtins_and_issues`).
+        // ABI-pinned by `clients/web/src/services.rs` (`seed_and_list_plugins_with_builtins_and_issues`).
         for issue in plugin_issues {
             diagnostics.push(issue_to_diagnostic(PluginDiscoveryIssue {
                 code: issue.code,

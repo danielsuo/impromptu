@@ -13,7 +13,7 @@ import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
-import {findChromeBin, resolveTmpParent} from '../../../../ui/tests/craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -43,7 +43,7 @@ interface PopupSnapshot {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WB_UI_DIR = resolve(HERE, '..');
 const REPO_ROOT = resolve(WB_UI_DIR, '../../..');
-const UI_DIR = resolve(REPO_ROOT, 'ui');
+const UI_DIR = resolve(REPO_ROOT, 'clients', 'web');
 const SWARM_DIST_DIR = resolve(REPO_ROOT, 'packages/swarm/ui/dist');
 const WB_DIST_DIR = resolve(WB_UI_DIR, 'dist');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';

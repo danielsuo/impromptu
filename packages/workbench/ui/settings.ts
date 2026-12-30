@@ -925,11 +925,11 @@ function applyAppearanceValue(path: AppearanceSettingPath, value: unknown): void
   }
 }
 
-/** Static default Concept B5 · M2 Pure Mono Dark accent (1:1 with `ui/src/logo.rs`). */
+/** Static default Concept B5 · M2 Pure Mono Dark accent (1:1 with `clients/web/src/logo.rs`). */
 export const DEFAULT_LOGO_ACCENT = DEFAULT_LOGO_FG;
-/** Concept B5 Prompt-Cursor `i` stem + top-left monospace flag path on `64x64` (`ui/src/logo.rs`). */
+/** Concept B5 Prompt-Cursor `i` stem + top-left monospace flag path on `64x64` (`clients/web/src/logo.rs`). */
 export const LOGO_GLYPH_BODY_PATH = 'M24 24H36V52H28V30H24Z';
-/** Concept B5 Prompt-Cursor `i` solid block-cursor tittle on `64x64` (`ui/src/logo.rs`). */
+/** Concept B5 Prompt-Cursor `i` solid block-cursor tittle on `64x64` (`clients/web/src/logo.rs`). */
 export const LOGO_GLYPH_DOT = Object.freeze({ x: 28, y: 12, width: 8, height: 8, rx: 1.25 });
 
 export interface LogoColors {
@@ -978,7 +978,7 @@ export function logoContrastRatio(fgRaw: string, bgRaw: string): number | null {
   return (hi + 0.05) / (lo + 0.05);
 }
 
-/** Returns the `<fg6>-<bg6>-<accent6>-<rev>` cache-busting token matching `ui/src/logo.rs`. */
+/** Returns the `<fg6>-<bg6>-<accent6>-<rev>` cache-busting token matching `clients/web/src/logo.rs`. */
 export function logoCacheKey(fgRaw: string, bgRaw: string, accentRaw?: string): string | null {
   const fg = normalizeLogoHexColor(fgRaw);
   const bg = normalizeLogoHexColor(bgRaw);
@@ -1491,7 +1491,7 @@ function resolvePairStoreTarget(
   return sanitizeHttpBaseUrl(decoded, allowNonLoopbackHttp);
 }
 
-/** Validates a native `impromptu://pair?v=1&...` or `impromptu://pair#...` URI (mirrors `mobile/src/pairing.ts`). */
+/** Validates a native `impromptu://pair?v=1&...` or `impromptu://pair#...` URI (mirrors `clients/mobile/src/pairing.ts`). */
 export function sanitizePairUri(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   if (!raw || raw.length > MAX_PAIR_URI_LENGTH || LOGO_CTRL_RE.test(raw) || /\s/.test(raw)) return null;
@@ -1550,7 +1550,7 @@ function sanitizeWebPairUrlWithPolicy(raw: unknown, allowLanHttp: boolean): stri
   }
 }
 
-/** Validates an ephemeral unified `<base>/pair#...` URL (https or loopback http, zero query params; mirrors `mobile/src/pairing.ts`). */
+/** Validates an ephemeral unified `<base>/pair#...` URL (https or loopback http, zero query params; mirrors `clients/mobile/src/pairing.ts`). */
 export function sanitizeWebPairUrl(raw: unknown): string | null {
   return sanitizeWebPairUrlWithPolicy(raw, false);
 }

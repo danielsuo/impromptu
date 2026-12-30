@@ -56,7 +56,7 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `PluginHost`, `StorePluginBridge`, `AgentServices`, & `[setup]` readiness,
     `packages/models/` owns `models` & `quota` tables, `packages/swarm/` owns
     `Spawn` + Store-scoped coordination plugins, `imp/` owns
-    `imp/recipes/store_swarm.toml`, and `imp/` + `ui/` wire plugin discovery to
+    `imp/recipes/store_swarm.toml`, and `imp/` + `clients/web/` wire plugin discovery to
     `Settings -> Plugins` + `/api/plugins*` + `/widgets/plugins/*`.
 
 ## 2. In-Process `register(&mut Context)` Guide
@@ -73,12 +73,12 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     entries via `impromptu_skills::BundledSkills`.
 -   **Store tables (`packages/store/src/orm.rs`)**: Typed Store tables using
     `TableSchema` / `store_table!`.
--   **Conversation vs. Tape boundary (`packages/store/`, `ui/`)**: Internal
+-   **Conversation vs. Tape boundary (`packages/store/`, `clients/web/`)**: Internal
     `model.thought`, `model.chunk`, and `tool.*` deltas stay in `Tape` /
-    `TraceDb` (`packages/tape/src/trace_db.rs`, queried by `ui/` over
+    `TraceDb` (`packages/tape/src/trace_db.rs`, queried by `clients/web/` over
     `impromptu-tape` `core::rpc`); user-facing replies go through `Store`
     `message` nodes (`reply_in_store` / `query_conversation`).
--   **UI components (`ui/components/`, `ui/static/`)**: Light-DOM custom
+-   **UI components (`clients/web/components/`, `clients/web/static/`)**: Light-DOM custom
     elements over `@imp/core/*` and `@imp/theme/*`.
 
 ## 3. Out-of-Process (OOP) `plugin.toml` Contract
@@ -226,7 +226,7 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `ToolPolicy` (`packages/services/src/policy/mod.rs`), `get_input`
     (`packages/services/src/input.rs`), `Rbac`, `settings_patch`, `auto_update`,
     and the Store-backed OOP plugin bridge (`StorePluginBridge`,
-    `PluginRecord`) used by `imp/` (and dev-only by `ui/` tests).
+    `PluginRecord`) used by `imp/` (and dev-only by `clients/web/` tests).
 -   **`skills`** (`packages/skills/`): Non-native `impromptu-skills`
     (`plugin.toml`) + `Skills` discovery (`SKILL.md` / `[skills].paths`),
     `BundledSkills`, `SkillsSyncState`, `allowed_tools`, and `Store` sync

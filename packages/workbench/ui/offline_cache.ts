@@ -77,7 +77,7 @@ export const MAX_PAGE_ENTRY_BYTES = 4 * 1024 * 1024;
 export const MAX_PAGES_PER_SCOPE = MAX_CACHED_PAGES;
 export const MAX_SNAP_PAGES = 128;
 export const MAX_DELETED_TOMBSTONES = 1_024;
-// Matches the `meta` store key prefixes read/pruned by ui/core/idb.ts (specs/offline.md).
+// Matches the `meta` store key prefixes read/pruned by clients/web/core/idb.ts (specs/offline.md).
 const PAGE_META_PREFIX = 'pm:';
 const DELETED_TOMBSTONES_META_KEY = 'dt';
 const QUOTA_RESERVE_MIN_BYTES = 64 * 1024 * 1024;

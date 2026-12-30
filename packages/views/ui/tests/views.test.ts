@@ -17,15 +17,15 @@ const REPO_ROOT = resolve(VIEWS_DIR, '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -249,9 +249,9 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
     const distFiles = readdirSync(resolve(VIEWS_UI, 'dist')).filter((f) => f.endsWith('.js')).sort();
     assert.equal(distFiles.length, 10);
     const libRs = readFileSync(resolve(VIEWS_DIR, 'src/lib.rs'), 'utf8');
-    const packRs = readFileSync(resolve(REPO_ROOT, 'ui/embedded_assets/src/plugins/views.rs'), 'utf8');
+    const packRs = readFileSync(resolve(REPO_ROOT, 'clients/web/embedded_assets/src/plugins/views.rs'), 'utf8');
     const buildFile = readFileSync(resolve(VIEWS_DIR, 'BUILD'), 'utf8');
-    const uiBuildFile = readFileSync(resolve(REPO_ROOT, 'ui/BUILD'), 'utf8');
+    const uiBuildFile = readFileSync(resolve(REPO_ROOT, 'clients/web/BUILD'), 'utf8');
     assert.doesNotMatch(libRs, /EMBEDDED_UI_ASSETS|include_(?:bytes|str)!/);
     for (const f of distFiles) {
       const bytes = readFileSync(resolve(VIEWS_UI, 'dist', f));
@@ -259,15 +259,15 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
       assert.ok(gz <= 12 * 1024, `dist/${f} is ${gz} B gz (> 12288 B)`);
       assert.ok(
         packRs.includes(`"ui/dist/${f}"`) &&
-          packRs.includes(`include_bytes!("../../../../packages/views/ui/dist/${f}")`),
-        `ui/embedded_assets/src/plugins/views.rs missing ui/dist/${f}`,
+          packRs.includes(`include_bytes!("../../../../../packages/views/ui/dist/${f}")`),
+        `clients/web/embedded_assets/src/plugins/views.rs missing ui/dist/${f}`,
       );
     }
     for (const needle of ['name = "ui_assets"', '"ui/summary.view.json"', '"ui/views.css"', '"ui/dist/*.js"']) {
       assert.ok(buildFile.includes(needle), `BUILD missing ${needle}`);
     }
     for (const needle of ['packages/views:plugin.toml"', 'packages/views:ui_assets"']) {
-      assert.ok(uiBuildFile.includes(needle), `ui/BUILD missing ${needle}`);
+      assert.ok(uiBuildFile.includes(needle), `clients/web/BUILD missing ${needle}`);
     }
     const cssBuf = readFileSync(resolve(VIEWS_UI, 'views.css'));
     const cssGz = gzipSync(cssBuf, { level: 9 }).byteLength;
@@ -283,7 +283,7 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
     ];
     const embedded = embeddedPairs.map((m) => m[1]!);
     for (const m of embeddedPairs) {
-      assert.equal(m[2], `../../../../packages/views/${m[1]}`);
+      assert.equal(m[2], `../../../../../packages/views/${m[1]}`);
     }
     const expectedEmbedded = [
       'plugin.toml',
@@ -3265,8 +3265,8 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
       import('@imp/core/host/client'),
       import('@imp/core/state'),
       import('@imp/components/frame'),
-      import('../../../../ui/shell/direct_store_transport.ts'),
-      import('../../../../ui/shell/store_http_client.ts'),
+      import('../../../../clients/web/shell/direct_store_transport.ts'),
+      import('../../../../clients/web/shell/store_http_client.ts'),
       import('../views_dom.ts'),
     ]);
     type StoredNode = { id: string; tags: string[]; owner: string; body: Record<string, unknown>; version: number; updated_at: number };

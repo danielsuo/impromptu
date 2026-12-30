@@ -22,15 +22,15 @@ const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -633,7 +633,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.deepEqual(bootNoViewer.messages.map((m) => m.author), ['lead', 'user', 'alice', 'cron']);
   });
 
-  it('4. replays offline FIFO reply.send via unified ui/core outbox with stable clientOpId and 0 duplicates (§6.2 #3)', async () => {
+  it('4. replays offline FIFO reply.send via unified clients/web/core outbox with stable clientOpId and 0 duplicates (§6.2 #3)', async () => {
     const [{ createState }, { createMemoryTransport }] = await Promise.all([
       import('@imp/core/state'),
       import('@imp/core/transports/memory'),
@@ -1660,19 +1660,19 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     const viewsNode = defaultLayout.document.root.children.find((c) => c.id === 'views');
     assert.deepEqual(viewsNode?.children?.map((c) => c.id), ['settings']);
 
-    // Verify ui/dist/asset_manifest.json remains 100% free of plugin assets.
-    const manifest = JSON.parse(readFileSync(resolve(REPO_ROOT, 'ui/dist/asset_manifest.json'), 'utf8')) as {
+    // Verify clients/web/dist/asset_manifest.json remains 100% free of plugin assets.
+    const manifest = JSON.parse(readFileSync(resolve(REPO_ROOT, 'clients/web/dist/asset_manifest.json'), 'utf8')) as {
       assets: Record<string, unknown>;
     };
     for (const key of Object.keys(manifest.assets)) {
       assert.equal(key.startsWith('ui/'), true, `unexpected manifest key ${key}`);
-      assert.equal(key.includes('workbench'), false, `plugin key leaked into ui/dist/asset_manifest.json: ${key}`);
+      assert.equal(key.includes('workbench'), false, `plugin key leaked into clients/web/dist/asset_manifest.json: ${key}`);
     }
   });
 
   it('8. guards onAuthRequired via /api/auth/status: 0 reload on non-auth 403 or stale SharedWorker latch, 1-shot reload on 401/unauthenticated', async () => {
-    const { createStoreTransport } = await import('../../../../ui/core/host/dist/store.js');
-    const { createSseMuxHub } = await import('../../../../ui/core/host/dist/sse_worker.js');
+    const { createStoreTransport } = await import('../../../../clients/web/core/host/dist/store.js');
+    const { createSseMuxHub } = await import('../../../../clients/web/core/host/dist/sse_worker.js');
     const flush = () => new Promise<void>((r) => setTimeout(r, 15));
     const jsonResp = (status: number, body: unknown) =>
       new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -2100,7 +2100,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
   });
 
   it('11. enforces CSS-only swap, persistent Refresh toast prompt, sticky per-build dismissal, offline/rollback clear, SW purge & /api/version resume (task-481)', async () => {
-    const { signal } = await import('../../../../ui/core/dist/reactive.js');
+    const { signal } = await import('../../../../clients/web/core/dist/reactive.js');
 
     // (a) Composite `<non_css_8hex><css_8hex>` CSS-only detector.
     assert.equal(wb.isCssOnlyBuildChange('aaaa1111bbbb2222', 'aaaa1111cccc3333'), true);
@@ -2407,7 +2407,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
   it('12b. enforces unified full-bleed scroll planes, --imp-surface-2 primary panes, 16px gutters & reserve-bottom clearance (task-218)', () => {
     const readCss = (rel: string): string =>
       readFileSync(resolve(REPO_ROOT, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-    const listCss = readCss('ui/components/list.css');
+    const listCss = readCss('clients/web/components/list.css');
     const shellCss = readCss('packages/workbench/ui/shell.css');
     const bottombarCss = readCss('packages/workbench/ui/bottombar.css');
     const settingsCss = readCss('packages/workbench/ui/settings.css');
@@ -2485,9 +2485,9 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       readFileSync(resolve(REPO_ROOT, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     const bottombarCss = readCss('packages/workbench/ui/bottombar.css');
     const shellCss = readCss('packages/workbench/ui/shell.css');
-    const feedCss = readCss('ui/components/feed.css');
-    const feedTs = readFileSync(resolve(REPO_ROOT, 'ui/components/feed.ts'), 'utf8');
-    const compShellCss = readCss('ui/components/shell.css');
+    const feedCss = readCss('clients/web/components/feed.css');
+    const feedTs = readFileSync(resolve(REPO_ROOT, 'clients/web/components/feed.ts'), 'utf8');
+    const compShellCss = readCss('clients/web/components/shell.css');
     const activityCss = readCss('packages/swarm/ui/activity_preview.css');
 
     // Base (<= 768px) bottombar stays docked on --imp-surface-1 with hairline top border.
@@ -2551,7 +2551,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.doesNotMatch(floatBlock, /(?:^|[;{\s])(?:margin|padding|border|inset)-(?:top|right|bottom|left)\s*:|(?:^|[;{\s])(?:top|right|bottom|left|width|height|min-width|max-width|min-height|max-height)\s*:/m);
     const tokens = new Set<string>();
     for (const f of ['tokens.css', 'scales.css', 'base.css']) {
-      for (const m of readFileSync(resolve(REPO_ROOT, 'ui/theme', f), 'utf8').matchAll(/(--imp-[a-z0-9-]+)\s*:/g)) tokens.add(m[1]!);
+      for (const m of readFileSync(resolve(REPO_ROOT, 'clients/web/theme', f), 'utf8').matchAll(/(--imp-[a-z0-9-]+)\s*:/g)) tokens.add(m[1]!);
     }
     for (const m of floatBlock.matchAll(/var\(\s*(--imp-[a-z0-9-]+)/g)) {
       assert.ok(tokens.has(m[1]!), `bottombar.css floating block uses undefined token ${m[1]}`);
@@ -3317,7 +3317,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(peak, 2);
 
     // Cached recents stay isolated per (instance, principal) OfflineCache and clear on sign-out.
-    const { createIdbStorage } = await import('../../../../ui/core/dist/idb.js');
+    const { createIdbStorage } = await import('../../../../clients/web/core/dist/idb.js');
     const aliceCache = wb.createOfflineCache({
       idb: createIdbStorage({ instanceId: 'inst-a', principalHash: wb.computePrincipalHash('alice'), storeId: 'default', indexedDB: null }),
     });
@@ -4233,17 +4233,17 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
   it('18. validates monospace lowercase i logo colors, contrast, glyph parity, and live DOM icon updates (task-6391)', async () => {
     const settings = await import('../settings.ts');
 
-    // Canonical 64x64 glyph path, dot geometry, and cache revision stay verbatim aligned with ui/src/logo.rs.
-    const logoRs = readFileSync(resolve(REPO_ROOT, 'ui/src/logo.rs'), 'utf8');
+    // Canonical 64x64 glyph path, dot geometry, and cache revision stay verbatim aligned with clients/web/src/logo.rs.
+    const logoRs = readFileSync(resolve(REPO_ROOT, 'clients/web/src/logo.rs'), 'utf8');
     assert.equal(
       logoRs.includes(`"${settings.LOGO_GLYPH_BODY_PATH}"`),
       true,
-      'LOGO_GLYPH_BODY_PATH must match ui/src/logo.rs verbatim',
+      'LOGO_GLYPH_BODY_PATH must match clients/web/src/logo.rs verbatim',
     );
     assert.equal(
       logoRs.includes(`pub const LOGO_ASSET_REV: &str = "${settings.LOGO_ASSET_REV}";`),
       true,
-      'LOGO_ASSET_REV must match ui/src/logo.rs verbatim',
+      'LOGO_ASSET_REV must match clients/web/src/logo.rs verbatim',
     );
     assert.equal(
       logoRs.includes(`LOGO_GLYPH_DOT_X: u32 = ${String(settings.LOGO_GLYPH_DOT.x)};`)
@@ -4252,17 +4252,17 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
         && settings.LOGO_GLYPH_DOT.width === settings.LOGO_GLYPH_DOT.height
         && logoRs.includes(`LOGO_GLYPH_DOT_RX: &str = "${String(settings.LOGO_GLYPH_DOT.rx)}";`),
       true,
-      'LOGO_GLYPH_DOT must match ui/src/logo.rs verbatim',
+      'LOGO_GLYPH_DOT must match clients/web/src/logo.rs verbatim',
     );
     assert.equal(
       logoRs.includes(`pub const DEFAULT_LOGO_FG: &str = "${settings.DEFAULT_LOGO_FG}";`)
         && logoRs.includes(`pub const DEFAULT_LOGO_BG: &str = "${settings.DEFAULT_LOGO_BG}";`)
         && logoRs.includes(`pub const DEFAULT_LOGO_ACCENT: &str = "${settings.DEFAULT_LOGO_ACCENT}";`),
       true,
-      'DEFAULT_LOGO_{FG,BG,ACCENT} (M2 Pure Mono Dark) must match ui/src/logo.rs verbatim',
+      'DEFAULT_LOGO_{FG,BG,ACCENT} (M2 Pure Mono Dark) must match clients/web/src/logo.rs verbatim',
     );
 
-    // Superseded static logo assets are removed from ui/static/.
+    // Superseded static logo assets are removed from clients/web/static/.
     for (const removed of [
       'icon.svg',
       'favicon.ico',
@@ -4271,7 +4271,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       'icon-512.png',
       'icon-512-maskable.png',
     ]) {
-      assert.equal(existsSync(resolve(REPO_ROOT, 'ui/static', removed)), false, `stale ui/static/${removed} must be deleted`);
+      assert.equal(existsSync(resolve(REPO_ROOT, 'clients/web/static', removed)), false, `stale clients/web/static/${removed} must be deleted`);
     }
 
     // Strict #RGB / #RRGGBB normalization & injection rejection.
@@ -5983,7 +5983,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     ac.abort();
 
     // Shared upper-right badge contract across ui/components/badge.css, bottombar.css, and swarm agents_pet.
-    const badgeCss = readFileSync(resolve(REPO_ROOT, 'ui/components/badge.css'), 'utf8');
+    const badgeCss = readFileSync(resolve(REPO_ROOT, 'clients/web/components/badge.css'), 'utf8');
     const petCss = readFileSync(resolve(REPO_ROOT, 'packages/swarm/ui/agents_pet.css'), 'utf8');
     const petTs = readFileSync(resolve(REPO_ROOT, 'packages/swarm/ui/agents_pet.ts'), 'utf8');
     assert.match(badgeCss, /:scope\[data-corner='top-end'\]\s*\{[\s\S]*?inset-block-start:\s*calc\(0px - var\(--imp-space-1\) - var\(--imp-space-0h\)\);[\s\S]*?inset-inline-end:\s*calc\(0px - var\(--imp-space-2\) - var\(--imp-space-0h\)\);/);
@@ -5998,8 +5998,8 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       setItem: (k: string, v: string) => { backing.set(k, v); },
       removeItem: (k: string) => { backing.delete(k); },
     };
-    const { createState } = await import('../../../../ui/core/state.ts');
-    const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
+    const { createState } = await import('../../../../clients/web/core/state.ts');
+    const { createMemoryTransport } = await import('../../../../clients/web/core/transports/memory.ts');
     const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-local-1' });
 
     const s1 = createState({
@@ -6541,9 +6541,9 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(wb.formatNavBadgeCount(10, 9), '9+');
     assert.equal(wb.formatNavBadgeCount(1000, 999), '999+');
 
-    const iconSrc = readFileSync(resolve(REPO_ROOT, 'ui/components/icon.ts'), 'utf8');
-    assert.match(iconSrc, /'check-square'\s*:\s*\[/, 'check-square icon must exist in ui/components/icon.ts');
-    const badgeCss = readFileSync(resolve(REPO_ROOT, 'ui/components/badge.css'), 'utf8');
+    const iconSrc = readFileSync(resolve(REPO_ROOT, 'clients/web/components/icon.ts'), 'utf8');
+    assert.match(iconSrc, /'check-square'\s*:\s*\[/, 'check-square icon must exist in clients/web/components/icon.ts');
+    const badgeCss = readFileSync(resolve(REPO_ROOT, 'clients/web/components/badge.css'), 'utf8');
     assert.match(
       badgeCss,
       /:scope\[data-tone='warn'\]:not\(\[data-variant='dot'\]\):not\(\[data-variant='solid'\]\)/,
@@ -6809,7 +6809,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.match(topbarCss, /\.imp-wb-topbar-tab-count\s*\{[^}]*min-inline-size:\s*1ch;[^}]*font-variant-numeric:\s*tabular-nums lining-nums;/s);
 
     // Settings reserves scrollbar gutter, single-line meta row, first category visibility, and opacity-only reveal.
-    const baseCss = readFileSync(resolve(REPO_ROOT, 'ui/theme/base.css'), 'utf8');
+    const baseCss = readFileSync(resolve(REPO_ROOT, 'clients/web/theme/base.css'), 'utf8');
     assert.match(settingsCss, /scrollbar-gutter:\s*stable;/);
     assert.match(settingsCss, /flex-wrap:\s*nowrap;[^}]*min-block-size:\s*calc\(var\(--imp-fs-xs\) \* var\(--imp-lh-control\)\);/s);
     assert.match(settingsCss, /section\.imp-wb-settings-cat:first-of-type\s*\{\s*content-visibility:\s*visible;/);
@@ -7973,7 +7973,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     idb.close();
 
     // Version-coherent static-shell loader refuses mixed-version offline plugin imports (specs/offline.md).
-    const sbMod = await import('../../../../ui/shell/shell_boot.ts');
+    const sbMod = await import('../../../../clients/web/shell/shell_boot.ts');
     const v1Boot = '/imp/plugin-assets/workbench/1111111111111111/ui/dist/boot.js';
     const v2Boot = '/imp/plugin-assets/workbench/2222222222222222/ui/dist/boot.js';
     const v1Mf = { ui_version: 'v1', asset_manifest_hash: 'h1', enabled: [{ name: 'workbench', bootUrl: v1Boot }] };
@@ -8037,9 +8037,9 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
   });
 
   it('task-181: preserves isolated per-view & per-channel filters across nav, detail, reload, deep links, clear & wipe', async () => {
-    const { createState } = await import('../../../../ui/core/state.ts');
-    const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
-    const { onCrossTabPurge, purgeAll } = await import('../../../../ui/core/idb.ts');
+    const { createState } = await import('../../../../clients/web/core/state.ts');
+    const { createMemoryTransport } = await import('../../../../clients/web/core/transports/memory.ts');
+    const { onCrossTabPurge, purgeAll } = await import('../../../../clients/web/core/idb.ts');
     const backing = new Map<string, string>();
     const fakeStorage = {
       getItem: (k: string) => backing.get(k) ?? null,
@@ -8637,7 +8637,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(wrap.dataset['dualBadge'], undefined);
     ac.abort();
 
-    const badgeCss = readFileSync(resolve(REPO_ROOT, 'ui/components/badge.css'), 'utf8');
+    const badgeCss = readFileSync(resolve(REPO_ROOT, 'clients/web/components/badge.css'), 'utf8');
     const bottombarCss = readFileSync(resolve(WB_UI, 'bottombar.css'), 'utf8');
     assert.match(badgeCss, /:scope\[data-corner='bottom-end'\]\s*\{[\s\S]*?inset-block-end:\s*calc\(0px - var\(--imp-space-1\) - var\(--imp-space-0h\)\);/);
     assert.match(bottombarCss, /\.imp-wb-icon-wrap\[data-dual-badge='true'\]\s*>\s*\.imp-wb-nav-badge\[data-corner='top-end'\]/);
@@ -8970,9 +8970,9 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
 
   it('expands desktop nav rail by default, suppresses duplicate tooltips, preserves focus & persists collapse state (task-335)', async () => {
     const { signal } = await import('@imp/core/reactive');
-    const { createState } = await import('../../../../ui/core/state.ts');
-    const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
-    const { purgeInstance } = await import('../../../../ui/core/idb.ts');
+    const { createState } = await import('../../../../clients/web/core/state.ts');
+    const { createMemoryTransport } = await import('../../../../clients/web/core/transports/memory.ts');
+    const { purgeInstance } = await import('../../../../clients/web/core/idb.ts');
 
     assert.equal(wb.RAIL_BREAKPOINT_PX, 600);
     assert.equal(wb.RAIL_EXPAND_BREAKPOINT_PX, 1024);

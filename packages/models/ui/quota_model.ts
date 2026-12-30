@@ -12198,7 +12198,7 @@ export interface RegisterModelsWidgetsOptions {
   readonly reactiveMinIntervalMs?: number;
 }
 
-/** Domain-free plugin widget host interface passed by any v2 shell (`ui/core/widgets.ts`). */
+/** Domain-free plugin widget host interface passed by any v2 shell (`clients/web/core/widgets.ts`). */
 export interface ModelsPluginWidgetHost {
   readonly signal: AbortSignal;
   readonly document?: Document;
@@ -14551,7 +14551,7 @@ function registerOmniboxOnMount(
 }
 
 /**
- * Standard domain-free v2 plugin UI entrypoint invoked by any `ui/core/widgets.ts` shell host
+ * Standard domain-free v2 plugin UI entrypoint invoked by any `clients/web/core/widgets.ts` shell host
  * (zero cross-plugin imports; `specs/workbench.md` §§1.2, 2.2, 4).
  */
 export function _registerWidgets(registry: WidgetRegistry, host: ModelsPluginWidgetHost | undefined, isRootHidden: (root: HTMLElement) => boolean): void {
@@ -15114,7 +15114,7 @@ export function registerWorkbenchPlugin(wb: ModelsWorkbenchHost): () => void {
 
 /**
  * Registers first-party `models.quota_pill` and `models.quota` widgets (and `models.omnibox.models`
- * when `opts.omnibox` is provided) on a `ui/core/widgets.ts` `WidgetRegistry`.
+ * when `opts.omnibox` is provided) on a `clients/web/core/widgets.ts` `WidgetRegistry`.
  */
 export function _registerModelsWidgets(registry: WidgetRegistry, opts: RegisterModelsWidgetsOptions | undefined, isRootHidden: (root: HTMLElement) => boolean): void {
   const now = opts?.now ?? Date.now;

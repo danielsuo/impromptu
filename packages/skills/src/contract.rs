@@ -390,7 +390,7 @@ impl SkillsPluginConfig {
     }
 
     /// Returns the Settings UI section descriptor advertised via `plugin/hello` (`config_schema`),
-    /// consumed by `ui/src/config.rs` (`/api/config/schema`) and `ui/features/settings/`.
+    /// consumed by `clients/web/src/config.rs` (`/api/config/schema`) and `ui/features/settings/`.
     pub fn ui_config_schema() -> Value {
         serde_json::json!({
             "section": PLUGIN_NAME,

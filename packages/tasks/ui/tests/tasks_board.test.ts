@@ -14,15 +14,15 @@ const REPO_ROOT = resolve(TASKS_UI, '..', '..', '..');
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme/index.ts')).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
@@ -809,7 +809,7 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
         status: 'in_progress',
         priority: 2,
         updated_at: now - 4_000,
-        change: { peel_count: 2, conflict_files: ['ui/src/api.rs'] },
+        change: { peel_count: 2, conflict_files: ['clients/web/src/api.rs'] },
       }),
       mkTask({
         id: 't-idle-auto',
@@ -6230,12 +6230,12 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       {
         id: 't-ah-rebase', title: 'Rebasing peel', status: 'in_progress', priority: 1, version: 5,
         updated_at: now - 600_000, attention_reason: null, attention: null,
-        change: { pending_change: 'chg-55', peel_count: 2, conflict_files: ['ui/src/api.rs'] },
+        change: { pending_change: 'chg-55', peel_count: 2, conflict_files: ['clients/web/src/api.rs'] },
         auto_handling: {
           kind: 'auto_rebasing', label: 'Auto-rebasing',
           summary: 'Rebasing automatically after 2 merge-train conflicts',
           unblocks_count: 0, since_ms: now - 600_000, stall_kind: 'conflict_peeled',
-          stall: { stage: 'merge_train', label: 'Auto-rebasing', count: 2, limit: 2, conflict_files: ['ui/src/api.rs'], actor: 'agent:w-2', actor_state: 'working' },
+          stall: { stage: 'merge_train', label: 'Auto-rebasing', count: 2, limit: 2, conflict_files: ['clients/web/src/api.rs'], actor: 'agent:w-2', actor_state: 'working' },
           inline_actions: ['retry', 'park', 'defer'],
         },
       },
@@ -6888,7 +6888,7 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       assert.ok(src?.version, 'EC1a: PageSearchSource version signal exposed');
       const v0 = src.version!.peek();
 
-      // Mirror ui/core/state.ts hydration: batch(() => { outbox.value = []; }) with a fresh array ref.
+      // Mirror clients/web/core/state.ts hydration: batch(() => { outbox.value = []; }) with a fresh array ref.
       assert.doesNotThrow(() => {
         reactive.batch(() => { outboxSig.value = []; });
       }, 'EC1a: empty outbox hydration in batch() must not throw ReactiveCycleError');

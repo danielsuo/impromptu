@@ -834,7 +834,7 @@ assert "Linker: (.* )?LLD" in stage_step["run"], "Linux stage step must verify L
 verify_runs = "\n".join(s.get("run", "") for s in jobs["verify"]["steps"])
 assert re.search(r"(?m)^\s*\./tools/verify/doctor\.sh --strict --skip-build-fe\s*$", verify_runs)
 assert re.search(r"(?m)^\s*\./tools/verify/pre_push_audit\.sh --skip-tests\s*$", verify_runs)
-assert not re.search(r"(?m)^\s*\./ui/scripts/build_frontend\.sh\b", verify_runs), (
+assert not re.search(r"(?m)^\s*\./clients/web/scripts/build_frontend\.sh\b", verify_runs), (
     "verify must not invoke build_frontend.sh a second time after pre_push_audit.sh --skip-tests"
 )
 
@@ -845,7 +845,7 @@ assert isinstance(warm_triggers, dict) and set(warm_triggers.keys()) == {"push",
 )
 assert warm_triggers["push"] == {
     "branches": ["main"],
-    "paths": ["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "!mobile/**"],
+    "paths": ["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "!clients/mobile/**"],
 }, f"unexpected cache-warm push trigger: {warm_triggers['push']!r}"
 warm_inputs = warm_triggers["workflow_dispatch"]["inputs"]
 assert set(warm_inputs.keys()) == {"include_intel_macos"}, f"unexpected cache-warm inputs: {warm_inputs.keys()}"
@@ -1874,16 +1874,16 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
 
     def make_norm_ws(ver, versioned_path_dep=False):
         ws = pathlib.Path(tempfile.mkdtemp(dir=tmp))
-        for d in ("core", "packages/a", "ui", "imp"):
+        for d in ("core", "packages/a", "clients/web", "imp"):
             (ws / d).mkdir(parents=True)
         vdep = f', version = "{ver}"' if versioned_path_dep else ""
         (ws / "Cargo.toml").write_text(
-            '[workspace]\nresolver = "2"\nmembers = ["core", "packages/*", "ui", "imp"]\n'
+            '[workspace]\nresolver = "2"\nmembers = ["core", "packages/*", "clients/web", "imp"]\n'
             f'[workspace.package]\nversion = "{ver}"\nedition = "2021"\n'
             f'[workspace.dependencies]\nimpromptu_core = {{ path = "core"{vdep} }}\n',
             encoding="utf-8",
         )
-        for rel, nm in (("core", "impromptu_core"), ("packages/a", "impromptu_a"), ("ui", "impromptu_ui"), ("imp", "impromptu")):
+        for rel, nm in (("core", "impromptu_core"), ("packages/a", "impromptu_a"), ("clients/web", "impromptu_ui"), ("imp", "impromptu")):
             (ws / rel / "Cargo.toml").write_text(
                 f'[package]\nname = "{nm}"\nversion.workspace = true\nedition.workspace = true\n',
                 encoding="utf-8",
@@ -1920,7 +1920,7 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
         return rt, env, parse_kv(gh_out.read_text(encoding="utf-8")), parse_kv(gh_env.read_text(encoding="utf-8"))
 
     ws = make_norm_ws("0.0.2606")
-    snap = {rel: (ws / rel).read_bytes() for rel in ("Cargo.toml", "Cargo.lock", "imp/Cargo.toml", "ui/Cargo.toml")}
+    snap = {rel: (ws / rel).read_bytes() for rel in ("Cargo.toml", "Cargo.lock", "imp/Cargo.toml", "clients/web/Cargo.toml")}
     sample_sha = "0123456789abcdef0123456789abcdef01234567"
     rt, penv, out_kv, env_kv = run_prep(ws, seed_cache=True, github_sha=sample_sha)
     assert out_kv == {"sccache_ready": "true", "orig_version": "0.0.2606", "normalized": "true", "cacheable_versions": "true"}, out_kv
@@ -1931,7 +1931,7 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
     assert (rt / "sccache" / "a" / "b" / "old").stat().st_mtime < cutoff
     assert tomllib.loads((ws / "Cargo.toml").read_text())["workspace"]["package"]["version"] == "0.0.1"
     assert tomllib.loads((ws / "imp/Cargo.toml").read_text())["package"]["version"] == "0.0.2606"
-    assert tomllib.loads((ws / "ui/Cargo.toml").read_text())["package"]["version"] == "0.0.2606"
+    assert tomllib.loads((ws / "clients/web/Cargo.toml").read_text())["package"]["version"] == "0.0.2606"
     lock_pkgs = {p["name"]: p["version"] for p in tomllib.loads((ws / "Cargo.lock").read_text())["package"]}
     assert lock_pkgs == {
         "impromptu": "0.0.2606", "impromptu_ui": "0.0.2606",

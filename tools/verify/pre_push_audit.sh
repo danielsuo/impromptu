@@ -597,7 +597,7 @@ fi
 # Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
 PAT_TEST_CL='(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
 TEST_CL_DIRS=()
-for top in core imp packages ui eval mobile/push-relay skills; do
+for top in core imp packages clients/web tools/eval clients/mobile/push-relay skills; do
   [[ -d "${ROOT}/${top}" ]] && TEST_CL_DIRS+=("${ROOT}/${top}")
 done
 if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
@@ -616,7 +616,7 @@ if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
     case "${rel_tf}" in
       tools/eval/tests/suite/loader.rs) limit=2 ;;
       packages/turn/tests/plugin_test.rs) limit=1 ;;
-      ui/tests/mobile_topbar_forehead_test.rs) limit=17 ;;
+      clients/web/tests/mobile_topbar_forehead_test.rs) limit=17 ;;
     esac
     if [[ "${hit_count}" -gt "${limit}" ]]; then
       first_hit="$(printf '%s\n' "${cl_hits}" | head -n 1)"
@@ -625,7 +625,7 @@ if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
     fi
   done < <(
     cd "${ROOT}" && cat "${TMP_SCAN_LIST}" "${TMP_SCAN_MD_LIST}" \
-      | LC_ALL=C grep -zE '^\./(core|imp|packages|ui|tools/eval|mobile/push-relay|skills)/' \
+      | LC_ALL=C grep -zE '^\./(core|imp|packages|clients/web|tools/eval|clients/mobile/push-relay|skills)/' \
       | LC_ALL=C grep -zvE '/(dist|node_modules)/' \
       | LC_ALL=C grep -zE '(/tests/|_(test|tests)\.rs$)' \
       | LC_ALL=C grep -zE '\.(rs|ts|py|sh|toml|md)$' \
@@ -965,7 +965,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   done
   NO_NATIVE_PLUGIN_RE='(^|[^A-Za-z0-9_])(trait[[:space:]]+NativePlugin|impl([^;]*[[:space:]]+)?NativePlugin[[:space:]]+for)([^A-Za-z0-9_]|$)'
   NP_DIRS=()
-  for np_root in core packages imp ui eval; do
+  for np_root in core packages imp clients/web tools/eval; do
     [[ -d "${ROOT}/${np_root}" ]] && NP_DIRS+=("${ROOT}/${np_root}")
   done
   if [[ "${#NP_DIRS[@]}" -gt 0 ]]; then
@@ -980,7 +980,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
         ARCH_FAIL=1
       fi
     done < <(
-      cd "${ROOT}" && LC_ALL=C grep -zE '^\./(core|packages|imp|ui|tools/eval)/.*\.rs$' "${TMP_SCAN_LIST}" \
+      cd "${ROOT}" && LC_ALL=C grep -zE '^\./(core|packages|imp|clients/web|tools/eval)/.*\.rs$' "${TMP_SCAN_LIST}" \
         | xargs -0 -r -n 128 -P 8 sh -c '
             LC_ALL=C grep -lFZ -- "NativePlugin" "$@" || true
           ' _ \
@@ -992,14 +992,14 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   fi
 fi
 
-# TypeScript-only frontend invariant for ui/ and plugins/*/ui/.
-if [[ -d "${ROOT}/ui" || -d "${ROOT}/packages" ]]; then
+# TypeScript-only frontend invariant for clients/web/ and plugins/*/ui/.
+if [[ -d "${ROOT}/clients/web" || -d "${ROOT}/packages" ]]; then
   FE_FAIL=0
   while IFS= read -r -d '' js_rel; do
     rel_js="${js_rel#./}"
     js_file="${ROOT}/${rel_js}"
-    # Node build wrapper invoked directly as `node ui/tools/build_ui.mjs` (not browser frontend code).
-    [[ "${rel_js}" == "ui/tools/build_ui.mjs" ]] && continue
+    # Node build wrapper invoked directly as `node clients/web/tools/build_ui.mjs` (not browser frontend code).
+    [[ "${rel_js}" == "clients/web/tools/build_ui.mjs" ]] && continue
     if [[ "${rel_js}" == */dist/*.js ]]; then
       first_line=""
       IFS= read -r first_line < "${js_file}" || true
@@ -1012,24 +1012,24 @@ if [[ -d "${ROOT}/ui" || -d "${ROOT}/packages" ]]; then
     report_fail "Frontend TS violation: hand-authored JS ${rel_js} must be TypeScript (.ts)"
     FE_FAIL=1
   done < <(
-    LC_ALL=C grep -zE '^\./(ui|packages/[^/]+/ui)/.*\.(js|mjs|cjs|jsx)$' "${TMP_SCAN_LIST}" \
+    LC_ALL=C grep -zE '^\./(clients/web|packages/[^/]+/ui)/.*\.(js|mjs|cjs|jsx)$' "${TMP_SCAN_LIST}" \
       | LC_ALL=C sort -z || true
   )
-  if [[ "${FAST_MODE}" == "0" && -x "${ROOT}/ui/scripts/build_frontend.sh" && -f "${ROOT}/tsconfig.json" ]]; then
+  if [[ "${FAST_MODE}" == "0" && -x "${ROOT}/clients/web/scripts/build_frontend.sh" && -f "${ROOT}/tsconfig.json" ]]; then
     if [[ -n "${TSC_BIN:-}" ]] || command -v tsc >/dev/null 2>&1; then
-      if ! "${ROOT}/ui/scripts/build_frontend.sh" --check --root "${ROOT}"; then
-        report_fail "Frontend TS check failed (ui/scripts/build_frontend.sh --check)"
+      if ! "${ROOT}/clients/web/scripts/build_frontend.sh" --check --root "${ROOT}"; then
+        report_fail "Frontend TS check failed (clients/web/scripts/build_frontend.sh --check)"
         FE_FAIL=1
       fi
     fi
   fi
   if [[ "${FE_FAIL}" -eq 0 ]]; then
-    echo "  ✓ Frontend TypeScript invariant passed (ui/ & packages/*/ui/)"
+    echo "  ✓ Frontend TypeScript invariant passed (clients/web/ & packages/*/ui/)"
   fi
 fi
 
-# Write-protection guard for ui/tests/invariants*.test.ts and unbypassable UI invariant gate
-# for any pending diff touching ui/** or plugins/*/ui/** (including plugin-only and mixed diffs).
+# Write-protection guard for clients/web/tests/invariants*.test.ts and unbypassable UI invariant gate
+# for any pending diff touching clients/web/** or plugins/*/ui/** (including plugin-only and mixed diffs).
 collect_audit_changed_files() {
   {
     if [[ -n "${IMP_CHANGED_FILES:-}" ]]; then
@@ -1044,7 +1044,7 @@ collect_audit_changed_files() {
       git -C "${ROOT}" ls-files --others --exclude-standard 2>/dev/null || true
     elif has_ancestor_marker "${ROOT}" ".jj" && command -v jj >/dev/null 2>&1; then
       (cd "${ROOT}" && jj --no-pager diff --name-only --from 'heads(::@ & immutable())' --to @ . 2>/dev/null) || true
-      (cd "${ROOT}" && jj --no-pager diff --summary --from 'heads(::@ & immutable())' --to @ ui/tests 2>/dev/null) \
+      (cd "${ROOT}" && jj --no-pager diff --summary --from 'heads(::@ & immutable())' --to @ clients/web/tests 2>/dev/null) \
         | sed -nE 's/^[RCDMA] (.*)\{([^{}]*) => ([^{}]*)\}(.*)$/\1\2\4\n\1\3\4/p; s/^[RCDMA] ([^{}]+)$/\1/p' || true
     fi
   } | sed -e 's|^[[:space:]]*||' -e 's|[[:space:]]*$||' -e 's|^\./||' -e '/^$/d' | LC_ALL=C sort -u
@@ -1095,34 +1095,34 @@ select_ui_cdp_invariant_pattern() {
   while IFS= read -r f; do
     [[ -z "${f}" ]] && continue
     case "${f}" in
-      ui/tests/invariants_cdp.test.ts)
+      clients/web/tests/invariants_cdp.test.ts)
         add_tag "INV-SCROLL-01"; add_tag "INV-FOCUS-02"; add_tag "INV-COMPOSER-03"; add_tag "INV-FEED-04"; add_tag "INV-LAYOUT-05" ;;
-      ui/theme/*|ui/dist/boot.css|ui/dist/theme.css)
+      clients/web/theme/*|clients/web/dist/boot.css|clients/web/dist/theme.css)
         add_tag "INV-SCROLL-01"; add_tag "INV-LAYOUT-05" ;;
-      ui/core/gesture*|ui/core/dist/gesture*)
+      clients/web/core/gesture*|clients/web/core/dist/gesture*)
         add_tag "INV-SCROLL-01" ;;
-      ui/core/focus*|ui/core/dist/focus*|\
-      ui/components/nav_stack*|ui/components/dist/nav_stack*|\
-      ui/components/dialog*|ui/components/dist/dialog*|\
-      ui/components/drawer*|ui/components/dist/drawer*|\
-      ui/components/popover*|ui/components/dist/popover*|\
-      ui/components/menu*|ui/components/dist/menu*|\
-      ui/components/sheet*|ui/components/dist/sheet*|\
-      ui/components/select*|ui/components/dist/select*)
+      clients/web/core/focus*|clients/web/core/dist/focus*|\
+      clients/web/components/nav_stack*|clients/web/components/dist/nav_stack*|\
+      clients/web/components/dialog*|clients/web/components/dist/dialog*|\
+      clients/web/components/drawer*|clients/web/components/dist/drawer*|\
+      clients/web/components/popover*|clients/web/components/dist/popover*|\
+      clients/web/components/menu*|clients/web/components/dist/menu*|\
+      clients/web/components/sheet*|clients/web/components/dist/sheet*|\
+      clients/web/components/select*|clients/web/components/dist/select*)
         add_tag "INV-FOCUS-02" ;;
-      ui/components/scroll*|ui/components/dist/scroll*|\
-      ui/components/feed*|ui/components/dist/feed*)
+      clients/web/components/scroll*|clients/web/components/dist/scroll*|\
+      clients/web/components/feed*|clients/web/components/dist/feed*)
         add_tag "INV-SCROLL-01"; add_tag "INV-FEED-04" ;;
-      ui/components/shell*|ui/components/dist/shell*|\
-      ui/components/pane*|ui/components/dist/pane*)
+      clients/web/components/shell*|clients/web/components/dist/shell*|\
+      clients/web/components/pane*|clients/web/components/dist/pane*)
         add_tag "INV-SCROLL-01"; add_tag "INV-LAYOUT-05" ;;
-      ui/components/omnibox*|ui/components/dist/omnibox*|\
-      ui/components/composer*|ui/components/dist/composer*|\
+      clients/web/components/omnibox*|clients/web/components/dist/omnibox*|\
+      clients/web/components/composer*|clients/web/components/dist/composer*|\
       packages/workbench/ui/omnibox*|packages/workbench/ui/dist/omnibox*)
         add_tag "INV-COMPOSER-03"; add_tag "INV-FOCUS-02" ;;
-      ui/components/message*|ui/components/dist/message*|\
-      ui/components/chip*|ui/components/dist/chip*|\
-      ui/components/markdown*|ui/components/dist/markdown*)
+      clients/web/components/message*|clients/web/components/dist/message*|\
+      clients/web/components/chip*|clients/web/components/dist/chip*|\
+      clients/web/components/markdown*|clients/web/components/dist/markdown*)
         add_tag "INV-FEED-04"; add_tag "INV-LAYOUT-05" ;;
       packages/workbench/ui/shell*|packages/workbench/ui/dist/shell*|\
       packages/workbench/ui/topbar*|packages/workbench/ui/dist/topbar*|\
@@ -1154,10 +1154,10 @@ select_ui_cdp_invariant_pattern() {
 if [[ "${SCOPED_SCAN}" == "1" ]]; then
   AUDIT_CHANGED_FILES="${SCOPED_CHANGED_FILES}"
   if [[ "${EXPLICIT_FILES_SET}" == "1" || -n "${IMP_CHANGED_FILES:-}" ]]; then
-    # Never let --files or IMP_CHANGED_FILES mask a real VCS edit to ui/tests/invariants*.test.ts.
+    # Never let --files or IMP_CHANGED_FILES mask a real VCS edit to clients/web/tests/invariants*.test.ts.
     _vcs_inv_files="$(
       EXPLICIT_FILES_SET=0 IMP_CHANGED_FILES="" detect_scoped_changed_files 2>/dev/null \
-        | grep -E '^ui/tests/invariants[^/]*\.test\.ts$' || true
+        | grep -E '^clients/web/tests/invariants[^/]*\.test\.ts$' || true
     )"
     if [[ -n "${_vcs_inv_files}" ]]; then
       AUDIT_CHANGED_FILES="$(printf '%s\n%s\n' "${AUDIT_CHANGED_FILES}" "${_vcs_inv_files}" | LC_ALL=C sort -u)"
@@ -1171,10 +1171,10 @@ if [[ -n "${AUDIT_CHANGED_FILES}" ]]; then
   HAS_UI_DIFF=0
   while IFS= read -r cf; do
     [[ -z "${cf}" ]] && continue
-    if [[ "${cf}" =~ ^ui/tests/invariants[^/]*\.test\.ts$ ]]; then
+    if [[ "${cf}" =~ ^clients/web/tests/invariants[^/]*\.test\.ts$ ]]; then
       TOUCHED_UI_INVARIANTS+=("${cf}")
     fi
-    if [[ "${cf}" == ui/* || "${cf}" =~ ^packages/[^/]+/ui/ ]]; then
+    if [[ "${cf}" == clients/web/* || "${cf}" =~ ^packages/[^/]+/ui/ ]]; then
       HAS_UI_DIFF=1
     fi
   done <<< "${AUDIT_CHANGED_FILES}"
@@ -1188,27 +1188,27 @@ if [[ -n "${AUDIT_CHANGED_FILES}" ]]; then
     elif [[ "${IMPROMPTU_UI_INVARIANT_CHANGE:-}" == "1" ]]; then
       report_fail "UI invariant write-protection: ${TOUCHED_UI_INVARIANTS[*]} touched with IMPROMPTU_UI_INVARIANT_CHANGE=1 but empty IMPROMPTU_UI_INVARIANT_REASON. Provide IMPROMPTU_UI_INVARIANT_REASON=\"<feature change or additive invariant justification>\" (always requires 1/1 review)."
     else
-      report_fail "UI invariant write-protection: unapproved change to ${TOUCHED_UI_INVARIANTS[*]}. Modify ui/tests/invariants*.test.ts ONLY when explicitly changing the feature or appending a new invariant; re-run with IMPROMPTU_UI_INVARIANT_CHANGE=1 IMPROMPTU_UI_INVARIANT_REASON=\"<justification>\" (always requires 1/1 review)."
+      report_fail "UI invariant write-protection: unapproved change to ${TOUCHED_UI_INVARIANTS[*]}. Modify clients/web/tests/invariants*.test.ts ONLY when explicitly changing the feature or appending a new invariant; re-run with IMPROMPTU_UI_INVARIANT_CHANGE=1 IMPROMPTU_UI_INVARIANT_REASON=\"<justification>\" (always requires 1/1 review)."
     fi
   fi
 
   if [[ "${HAS_UI_DIFF}" == "1" && "${SCOPED_SCAN}" == "1" ]]; then
-    echo "  [audit] Skipping nested UI invariants/doctor (--changed-only; run doctor.sh --changed-only and ui/tests/invariants.test.ts)"
+    echo "  [audit] Skipping nested UI invariants/doctor (--changed-only; run doctor.sh --changed-only and clients/web/tests/invariants.test.ts)"
   elif [[ "${HAS_UI_DIFF}" == "1" ]]; then
-    UI_INV_STATIC="${ROOT}/ui/tests/invariants.test.ts"
-    UI_INV_CDP="${ROOT}/ui/tests/invariants_cdp.test.ts"
+    UI_INV_STATIC="${ROOT}/clients/web/tests/invariants.test.ts"
+    UI_INV_CDP="${ROOT}/clients/web/tests/invariants_cdp.test.ts"
     UI_DOCTOR_SH="${ROOT}/tools/verify/doctor.sh"
     AUDIT_NODE_BIN=""
     if [[ -f "${UI_INV_STATIC}" || ( "${FAST_MODE}" == "0" && -f "${UI_INV_CDP}" ) ]]; then
       if ! AUDIT_NODE_BIN="$(resolve_audit_node_bin)"; then
-        report_fail "UI invariant gate: node runtime not found or NODE_BIN is not executable (set NODE_BIN to run ui/tests/invariants.test.ts)"
+        report_fail "UI invariant gate: node runtime not found or NODE_BIN is not executable (set NODE_BIN to run clients/web/tests/invariants.test.ts)"
       fi
     fi
     if [[ -f "${UI_INV_STATIC}" && -n "${AUDIT_NODE_BIN}" ]]; then
-      if (cd "${ROOT}" && "${AUDIT_NODE_BIN}" --experimental-strip-types --no-warnings ui/tests/invariants.test.ts); then
-        echo "  ✓ UI static invariant suite passed (ui/tests/invariants.test.ts)"
+      if (cd "${ROOT}" && "${AUDIT_NODE_BIN}" --experimental-strip-types --no-warnings clients/web/tests/invariants.test.ts); then
+        echo "  ✓ UI static invariant suite passed (clients/web/tests/invariants.test.ts)"
       else
-        report_fail "UI static invariant suite failed (ui/tests/invariants.test.ts)"
+        report_fail "UI static invariant suite failed (clients/web/tests/invariants.test.ts)"
       fi
     fi
     if [[ -x "${UI_DOCTOR_SH}" ]]; then
@@ -1225,7 +1225,7 @@ if [[ -n "${AUDIT_CHANGED_FILES}" ]]; then
     if [[ "${FAST_MODE}" == "0" && -f "${UI_INV_CDP}" && -n "${AUDIT_NODE_BIN}" ]]; then
       CDP_INV_PATTERN="$(select_ui_cdp_invariant_pattern "${AUDIT_CHANGED_FILES}")"
       if [[ -n "${CDP_INV_PATTERN}" ]]; then
-        if (cd "${ROOT}" && "${AUDIT_NODE_BIN}" --experimental-strip-types --no-warnings --test-name-pattern="${CDP_INV_PATTERN}" ui/tests/invariants_cdp.test.ts); then
+        if (cd "${ROOT}" && "${AUDIT_NODE_BIN}" --experimental-strip-types --no-warnings --test-name-pattern="${CDP_INV_PATTERN}" clients/web/tests/invariants_cdp.test.ts); then
           echo "  ✓ UI CDP invariant subtests passed (${CDP_INV_PATTERN})"
         else
           report_fail "UI CDP invariant subtests failed (${CDP_INV_PATTERN})"
@@ -1316,33 +1316,33 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
   if [[ "${CHECK_ONLY}" == "1" ]]; then
     echo "  [audit] Running cargo check ${CARGO_ARGS[*]}"
     (cd "${ROOT}" && cargo check "${CARGO_ARGS[@]}")
-    if [[ -f "${ROOT}/mobile/rust/Cargo.toml" ]]; then
+    if [[ -f "${ROOT}/clients/mobile/rust/Cargo.toml" ]]; then
       MOBILE_RUST_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
-      echo "  [audit] Running cargo check --manifest-path mobile/rust/Cargo.toml"
-      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}")
-      echo "  [audit] Running cargo check --manifest-path mobile/rust/Cargo.toml --features demo"
-      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo)
+      echo "  [audit] Running cargo check --manifest-path clients/mobile/rust/Cargo.toml"
+      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}")
+      echo "  [audit] Running cargo check --manifest-path clients/mobile/rust/Cargo.toml --features demo"
+      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo)
     fi
-    if [[ -f "${ROOT}/mobile/push-relay/Cargo.toml" ]]; then
+    if [[ -f "${ROOT}/clients/mobile/push-relay/Cargo.toml" ]]; then
       PUSH_RELAY_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
-      echo "  [audit] Running cargo check --manifest-path mobile/push-relay/Cargo.toml"
-      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
+      echo "  [audit] Running cargo check --manifest-path clients/mobile/push-relay/Cargo.toml"
+      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
     fi
   else
     if [[ "${SKIP_CLIPPY}" == "0" ]] && cargo clippy --version >/dev/null 2>&1; then
       echo "  [audit] Running cargo clippy ${CARGO_ARGS[*]} --all-targets -- -D warnings"
       (cd "${ROOT}" && cargo clippy "${CARGO_ARGS[@]}" --all-targets -- -D warnings)
-      if [[ -f "${ROOT}/mobile/rust/Cargo.toml" ]]; then
+      if [[ -f "${ROOT}/clients/mobile/rust/Cargo.toml" ]]; then
         MOBILE_RUST_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
-        echo "  [audit] Running cargo clippy --manifest-path mobile/rust/Cargo.toml --all-targets -- -D warnings"
-        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --all-targets -- -D warnings)
-        echo "  [audit] Running cargo clippy --manifest-path mobile/rust/Cargo.toml --features demo --all-targets -- -D warnings"
-        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo --all-targets -- -D warnings)
+        echo "  [audit] Running cargo clippy --manifest-path clients/mobile/rust/Cargo.toml --all-targets -- -D warnings"
+        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --all-targets -- -D warnings)
+        echo "  [audit] Running cargo clippy --manifest-path clients/mobile/rust/Cargo.toml --features demo --all-targets -- -D warnings"
+        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo --all-targets -- -D warnings)
       fi
-      if [[ -f "${ROOT}/mobile/push-relay/Cargo.toml" ]]; then
+      if [[ -f "${ROOT}/clients/mobile/push-relay/Cargo.toml" ]]; then
         PUSH_RELAY_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
-        echo "  [audit] Running cargo clippy --manifest-path mobile/push-relay/Cargo.toml --all-targets -- -D warnings"
-        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}" --all-targets -- -D warnings)
+        echo "  [audit] Running cargo clippy --manifest-path clients/mobile/push-relay/Cargo.toml --all-targets -- -D warnings"
+        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}" --all-targets -- -D warnings)
       fi
     fi
     if [[ -f "${ROOT}/packages/store/Cargo.toml" ]]; then
@@ -1365,20 +1365,20 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
       echo "  [audit] Running cargo test ${CARGO_ARGS[*]}"
       (cd "${ROOT}" && cargo test "${CARGO_ARGS[@]}")
     fi
-    if [[ -f "${ROOT}/mobile/rust/Cargo.toml" ]]; then
+    if [[ -f "${ROOT}/clients/mobile/rust/Cargo.toml" ]]; then
       MOBILE_RUST_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
       MOBILE_AUDIT_TMP="$(mktemp -d "${AUDIT_TMP_BASE}/imp-audit-mobile-rust.XXXXXX")"
-      echo "  [audit] Running mobile/rust cargo test (default + demo) + imp-mobile-demo seed/verify-store"
+      echo "  [audit] Running clients/mobile/rust cargo test (default + demo) + imp-mobile-demo seed/verify-store"
       if (
         cd "${ROOT}" \
-          && cargo test "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
-          && cargo test "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo \
-          && cargo run "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
+          && cargo test "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
+          && cargo test "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo \
+          && cargo run "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
                --features demo --bin imp-mobile-demo -- seed \
                --output "${MOBILE_AUDIT_TMP}/demo.sqlite" \
                --manifest-out "${MOBILE_AUDIT_TMP}/demo.manifest.json" \
                --ui-version audit-verify >/dev/null \
-          && cargo run "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
+          && cargo run "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
                --features demo --bin imp-mobile-demo -- verify-store \
                --db "${MOBILE_AUDIT_TMP}/demo.sqlite" >/dev/null
       ); then
@@ -1388,10 +1388,10 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
         exit 1
       fi
     fi
-    if [[ -f "${ROOT}/mobile/push-relay/Cargo.toml" ]]; then
+    if [[ -f "${ROOT}/clients/mobile/push-relay/Cargo.toml" ]]; then
       PUSH_RELAY_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
-      echo "  [audit] Running mobile/push-relay cargo test"
-      (cd "${ROOT}" && cargo test "${OFFLINE_ARGS[@]}" --manifest-path mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
+      echo "  [audit] Running clients/mobile/push-relay cargo test"
+      (cd "${ROOT}" && cargo test "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
     fi
   fi
   echo "  ✓ Cargo workspace check passed"

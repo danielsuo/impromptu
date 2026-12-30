@@ -143,7 +143,7 @@ All runtime plugins live directly in `packages/` (or configured external/overlay
 `[plugins].roots` / `[plugins].paths`) as standard `plugin.toml` directories:
 `packages/agents/`, `packages/claude/`, `packages/codex/`, `packages/acp/`, and
 `packages/muse/` (when Muse Code requires a non-ACP wire). Workbench Settings,
-`/api/plugins` (`ui/src/api.rs:522`), and `imp pkg list` group them under
+`/api/plugins` (`clients/web/src/api.rs:522`), and `imp pkg list` group them under
 **Agent Runtimes** automatically from `[contracts] agent_runtime = 1`
 (mirroring `diff_provider = 1` in `packages/git/plugin.toml:11`). Built-in Rust
 runtime plugins link in-process over `core::rpc` duplex (zero extra supervisor
@@ -604,7 +604,7 @@ max_backoff_ms = 300000
 
 `packages/agents/src/standing.rs` (`StandingSupervisor`) supervises one
 persistent, non-ephemeral session per `[deploy.<name>]` targeting a composed
-peer-runtime `[agents.<id>]` profile. `ui/src/agents_rpc.rs` automatically runs
+peer-runtime `[agents.<id>]` profile. `clients/web/src/agents_rpc.rs` automatically runs
 `agents/sync_runtimes` (with running `runtime_generations` and config-hash
 tracking) on `PluginHost` startup, reconcile, and reload so standing actors boot
 without visiting `/?view=runtimes`.

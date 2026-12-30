@@ -12,7 +12,7 @@ import {dirname, extname, join, resolve} from 'node:path';
 import {describe, it} from 'node:test';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
-import {type CdpClient, connectCdp, findChromeBin, resolveTmpParent} from '../../../../ui/tests/craft_tier_a.ts';
+import {type CdpClient, connectCdp, findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
@@ -22,15 +22,15 @@ registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme' || specifier.startsWith('@imp/theme/')) {
       const sub = specifier === '@imp/theme' ? 'index' : specifier.slice('@imp/theme/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/theme', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
-      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file:')) {
       const base = dirname(fileURLToPath(context.parentURL));
@@ -598,13 +598,13 @@ describe('M2.2 @imp/core/prefetch wiring across all 7 plugin UIs', () => {
       '.svg': 'image/svg+xml',
     };
     const sha = (c: string) => c.repeat(16);
-    const sseWorkerJs = readFileSync(resolve(REPO_ROOT, 'ui/core/host/dist/sse_worker.js'));
-    const swJs = readFileSync(resolve(REPO_ROOT, 'ui/core/host/dist/sw.js'));
-    const swCoreJs = readFileSync(resolve(REPO_ROOT, 'ui/core/dist/sw.js'));
-    const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+    const sseWorkerJs = readFileSync(resolve(REPO_ROOT, 'clients/web/core/host/dist/sse_worker.js'));
+    const swJs = readFileSync(resolve(REPO_ROOT, 'clients/web/core/host/dist/sw.js'));
+    const swCoreJs = readFileSync(resolve(REPO_ROOT, 'clients/web/core/dist/sw.js'));
+    const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
       .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css')
       .sort()
-      .map((f) => `<link rel="stylesheet" href="/repo/ui/components/${f}">`)
+      .map((f) => `<link rel="stylesheet" href="/repo/clients/web/components/${f}">`)
       .join('');
     const wbCss = readdirSync(resolve(REPO_ROOT, 'packages/workbench/ui'))
       .filter((f) => f.endsWith('.css'))
@@ -667,8 +667,8 @@ describe('M2.2 @imp/core/prefetch wiring across all 7 plugin UIs', () => {
 <meta charset="utf-8">
 <meta name="imp-instance-id" content="m22">
 <meta name="imp-schema-version" content="9">
-<link rel="stylesheet" href="/repo/ui/dist/theme.css">
-<link rel="stylesheet" href="/repo/ui/dist/boot.css">${compCss}${wbCss}
+<link rel="stylesheet" href="/repo/clients/web/dist/theme.css">
+<link rel="stylesheet" href="/repo/clients/web/dist/boot.css">${compCss}${wbCss}
 <script type="importmap">{"imports":{"@imp/theme":"/assets/ui/theme/index.js","@imp/theme/":"/assets/ui/theme/","@imp/core/":"/assets/ui/core/","@imp/components/":"/assets/ui/components/"}}</script>
 </head>
 <body><div id="imp-root"></div>
@@ -714,7 +714,7 @@ window.__ready = true;
       if (p === '/core/sw.js') { res.writeHead(200, { 'content-type': MIME['.js']! }); res.end(swCoreJs); return; }
       if (p === '/sse_worker.js' || p === '/core/host/sse_worker.js') { res.writeHead(200, { 'content-type': MIME['.js']! }); res.end(sseWorkerJs); return; }
       if (p.startsWith('/assets/ui/')) {
-        const rel = decodeURIComponent(p.slice('/assets/'.length));
+        const rel = `clients/web/${decodeURIComponent(p.slice('/assets/ui/'.length))}`;
         const slash = rel.lastIndexOf('/');
         const abs = slash > 0 ? resolve(REPO_ROOT, rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : '';
         if (!abs.startsWith(`${REPO_ROOT}/`) || !existsSync(abs)) { res.writeHead(404); res.end(); return; }

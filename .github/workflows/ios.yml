@@ -7,7 +7,7 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'mobile/**'
+      - 'clients/mobile/**'
       - 'core/src/**'
       - 'core/Cargo.toml'
       - 'packages/insights/src/**'
@@ -15,11 +15,11 @@ on:
       - 'packages/store/src/**'
       - 'packages/store/Cargo.toml'
       - 'packages/store/plugin.toml'
-      - 'ui/src/**'
-      - 'ui/Cargo.toml'
-      - 'ui/embedded_assets/src/lib.rs'
-      - 'ui/embedded_assets/src/plugins/mod.rs'
-      - 'ui/embedded_assets/Cargo.toml'
+      - 'clients/web/src/**'
+      - 'clients/web/Cargo.toml'
+      - 'clients/web/embedded_assets/src/lib.rs'
+      - 'clients/web/embedded_assets/src/plugins/mod.rs'
+      - 'clients/web/embedded_assets/Cargo.toml'
       - '.github/workflows/ios.yml'
   workflow_dispatch:
     inputs:
@@ -70,9 +70,9 @@ jobs:
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
-          VERSION="$(python3 ./mobile/scripts/release_meta.py check-sync --root .)"
+          VERSION="$(python3 ./clients/mobile/scripts/release_meta.py check-sync --root .)"
           if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
-            RESULT="$(python3 ./mobile/scripts/release_meta.py detect-changes \
+            RESULT="$(python3 ./clients/mobile/scripts/release_meta.py detect-changes \
               --root . \
               --before "${BEFORE_SHA}" \
               --after "${AFTER_SHA}" \
@@ -139,7 +139,7 @@ jobs:
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
           if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
-            RES="$(python3 ./mobile/scripts/release_meta.py check-superseded \
+            RES="$(python3 ./clients/mobile/scripts/release_meta.py check-superseded \
               --root . \
               --sha "${AFTER_SHA}" \
               --ref refs/heads/main \
@@ -183,7 +183,7 @@ jobs:
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
-          DEPS_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope deps)"
+          DEPS_KEY="$(python3 ./clients/mobile/scripts/release_meta.py rust-cache-key --root . --scope deps)"
           RUSTC_HASH="$(rustc -vV | awk '/^commit-hash:/ {print substr($2, 1, 12)}')"
           {
             printf 'deps_key=%s\n' "${DEPS_KEY}"
@@ -198,8 +198,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            mobile/rust/Cargo.lock
-            mobile/rust/target
+            clients/mobile/rust/Cargo.lock
+            clients/mobile/rust/target
           key: v1-mobile-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_key.outputs.rustc_hash }}-${{ steps.rust_key.outputs.deps_key }}
           restore-keys: |
             v1-mobile-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_key.outputs.rustc_hash }}-
@@ -240,11 +240,11 @@ jobs:
               exit 1
             fi
           fi
-          ./mobile/ios/scripts/sync_web_phase.sh --sync-only --force-build
-          test -s mobile/www/index.html
-          test -s mobile/bundle/demo.sqlite
-          test -s mobile/bundle/ui-bundle/ui-bundle-manifest.json
-          test -s mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
+          ./clients/mobile/ios/scripts/sync_web_phase.sh --sync-only --force-build
+          test -s clients/mobile/www/index.html
+          test -s clients/mobile/bundle/demo.sqlite
+          test -s clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json
+          test -s clients/mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
 
           VERSION="${RAW_MARKETING_VERSION}"
           if [[ -z "${VERSION}" && "${RAW_REF}" == refs/tags/mobile-v* ]]; then
@@ -252,23 +252,23 @@ jobs:
             VERSION="${TAG_VER%%-*}"
           fi
           if [[ -z "${VERSION}" ]]; then
-            VERSION="$(python3 ./mobile/scripts/release_meta.py read-version --root . --source ios)"
+            VERSION="$(python3 ./clients/mobile/scripts/release_meta.py read-version --root . --source ios)"
           fi
           # Verify bundled UI manifest integrity, SHA-256 parity, Ed25519 signature
           # (when pinned on non-PR runs), and min_app_version <= archive MARKETING_VERSION.
-          DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
+          DEMO_BIN="${PWD}/clients/mobile/rust/target/debug/imp-mobile-demo"
           test -x "${DEMO_BIN}"
-          VERIFY_ARGS=(verify-bundle --dir mobile/bundle/ui-bundle --app-version "${VERSION}")
+          VERIFY_ARGS=(verify-bundle --dir clients/mobile/bundle/ui-bundle --app-version "${VERSION}")
           if [[ "${BUNDLE_SIGNED}" == "true" ]]; then
             VERIFY_ARGS+=(--public-key-hex "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}")
           fi
           "${DEMO_BIN}" "${VERIFY_ARGS[@]}" >/dev/null
-          "${DEMO_BIN}" verify-store --db mobile/bundle/demo.sqlite >/dev/null
+          "${DEMO_BIN}" verify-store --db clients/mobile/bundle/demo.sqlite >/dev/null
 
           # Snapshot the exact verified bundle immediately and pin its SHA-256
           # for the downstream xcode-27 job (uploaded only after tests pass).
           TAR_PATH="${RUNNER_TEMP}/ios-bundle.tar.gz"
-          tar -czf "${TAR_PATH}" mobile/www mobile/bundle
+          tar -czf "${TAR_PATH}" clients/mobile/www clients/mobile/bundle
           BUNDLE_SHA256="$(sha256sum "${TAR_PATH}" | awk '{print $1}')"
           BUNDLE_PUB_HEX=""
           if [[ "${BUNDLE_SIGNED}" == "true" ]]; then
@@ -285,32 +285,32 @@ jobs:
         if: steps.supersede.outputs.superseded != 'true'
         run: |
           set -euo pipefail
-          bash -n mobile/ios/scripts/select_xcode.sh
-          bash -n mobile/ios/scripts/sync_web_phase.sh
-          bash -n mobile/ios/scripts/build_rust_phase.sh
-          bash -n mobile/ios/scripts/archive_testflight.sh
-          bash -n mobile/ios/scripts/bootstrap_testflight.sh
-          bash -n mobile/ios/scripts/dev_run.sh
-          bash -n mobile/scripts/sync_bundle.sh
-          bash -n mobile/scripts/publish_ota_bundle.sh
-          bash -n mobile/tests/ios_dev_run_test.sh
-          bash -n mobile/tests/ios_toolchain_test.sh
-          bash -n mobile/tests/mobile_release_test.sh
-          bash -n mobile/tests/ota_bundle_publish_test.sh
-          bash -n mobile/tests/theme_parity_test.sh
+          bash -n clients/mobile/ios/scripts/select_xcode.sh
+          bash -n clients/mobile/ios/scripts/sync_web_phase.sh
+          bash -n clients/mobile/ios/scripts/build_rust_phase.sh
+          bash -n clients/mobile/ios/scripts/archive_testflight.sh
+          bash -n clients/mobile/ios/scripts/bootstrap_testflight.sh
+          bash -n clients/mobile/ios/scripts/dev_run.sh
+          bash -n clients/mobile/scripts/sync_bundle.sh
+          bash -n clients/mobile/scripts/publish_ota_bundle.sh
+          bash -n clients/mobile/tests/ios_dev_run_test.sh
+          bash -n clients/mobile/tests/ios_toolchain_test.sh
+          bash -n clients/mobile/tests/mobile_release_test.sh
+          bash -n clients/mobile/tests/ota_bundle_publish_test.sh
+          bash -n clients/mobile/tests/theme_parity_test.sh
           export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          python3 ./mobile/scripts/sync_theme.py --root . --check --check-bundle
-          cargo test --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target
-          cargo test --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target --features demo
-          export IMP_MOBILE_DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
+          python3 ./clients/mobile/scripts/sync_theme.py --root . --check --check-bundle
+          cargo test --manifest-path clients/mobile/rust/Cargo.toml --target-dir clients/mobile/rust/target
+          cargo test --manifest-path clients/mobile/rust/Cargo.toml --target-dir clients/mobile/rust/target --features demo
+          export IMP_MOBILE_DEMO_BIN="${PWD}/clients/mobile/rust/target/debug/imp-mobile-demo"
           test -x "${IMP_MOBILE_DEMO_BIN}"
-          ./mobile/tests/ios_dev_run_test.sh
-          ./mobile/tests/mobile_release_test.sh
-          ./mobile/tests/ota_bundle_publish_test.sh
-          ./mobile/tests/theme_parity_test.sh
-          python3 ./mobile/scripts/sync_theme_test.py
-          node --experimental-strip-types --no-warnings ./mobile/tests/zone_a.test.ts
-          node --experimental-strip-types --no-warnings ./mobile/tests/multi_user_m61.test.ts
+          ./clients/mobile/tests/ios_dev_run_test.sh
+          ./clients/mobile/tests/mobile_release_test.sh
+          ./clients/mobile/tests/ota_bundle_publish_test.sh
+          ./clients/mobile/tests/theme_parity_test.sh
+          python3 ./clients/mobile/scripts/sync_theme_test.py
+          node --experimental-strip-types --no-warnings ./clients/mobile/tests/zone_a.test.ts
+          node --experimental-strip-types --no-warnings ./clients/mobile/tests/multi_user_m61.test.ts
 
       - name: Upload verified iOS web & demo bundle artifact
         if: steps.supersede.outputs.superseded != 'true'
@@ -326,12 +326,12 @@ jobs:
         if: steps.supersede.outputs.superseded != 'true' && steps.rust_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if [[ -d mobile/rust/target ]]; then
-            find mobile/rust/target -maxdepth 5 \
+          if [[ -d clients/mobile/rust/target ]]; then
+            find clients/mobile/rust/target -maxdepth 5 \
               \( -name '*impromptu_*' -o -name '*impromptu-*' -o -name '*agent_test_common*' \
                  -o -name 'imp-mobile-demo*' -o -name 'imp_mobile_demo*' -o -name 'mobile_demo_test*' -o -name 'mobile_fallback_test*' \) \
               -prune -exec rm -rf {} +
-            rm -rf mobile/rust/target/*/incremental mobile/rust/target/*/*/incremental
+            rm -rf clients/mobile/rust/target/*/incremental clients/mobile/rust/target/*/*/incremental
           fi
 
   simulator-check:
@@ -357,7 +357,7 @@ jobs:
       - name: Select and verify Xcode 27+ (iOS 27+ SDK)
         run: |
           set -euo pipefail
-          ./mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
+          ./clients/mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
 
       - name: Setup Rust stable toolchain (iOS Simulator target)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -369,7 +369,7 @@ jobs:
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
-          IOS_DEPS_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope ios-lib-deps)"
+          IOS_DEPS_KEY="$(python3 ./clients/mobile/scripts/release_meta.py rust-cache-key --root . --scope ios-lib-deps)"
           RUSTC_HASH="$(rustc -vV | awk '/^commit-hash:/ {print substr($2, 1, 12)}')"
           XCODE_BUILD="$(xcodebuild -version | awk '/^Build version / {print $3}')"
           {
@@ -385,8 +385,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            mobile/rust/Cargo.lock
-            mobile/rust/target
+            clients/mobile/rust/Cargo.lock
+            clients/mobile/rust/target
           key: v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-sim
           restore-keys: |
             v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-
@@ -405,9 +405,9 @@ jobs:
             ${{ runner.temp }}/swiftpm-build/checkouts
             ${{ runner.temp }}/swiftpm-build/repositories
             ${{ runner.temp }}/swiftpm-build/manifests
-          key: v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'mobile/ios/Package.swift') }}-sim
+          key: v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'clients/mobile/ios/Package.swift') }}-sim
           restore-keys: |
-            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'mobile/ios/Package.swift') }}-
+            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'clients/mobile/ios/Package.swift') }}-
             v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-
 
       - name: Download verified iOS web & demo bundle artifact
@@ -427,40 +427,40 @@ jobs:
             echo "error: ios-bundle.tar.gz SHA-256 mismatch (got ${ACTUAL_SHA256}, expected ${EXPECTED_SHA256})." >&2
             exit 1
           fi
-          rm -rf mobile/www mobile/bundle
+          rm -rf clients/mobile/www clients/mobile/bundle
           tar -xzf "${TAR_PATH}"
-          test -s mobile/www/index.html
-          test -s mobile/bundle/demo.sqlite
-          test -s mobile/bundle/ui-bundle/ui-bundle-manifest.json
-          test -s mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
+          test -s clients/mobile/www/index.html
+          test -s clients/mobile/bundle/demo.sqlite
+          test -s clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json
+          test -s clients/mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
 
       - name: Validate plists, entitlements & macOS toolchain tests
         run: |
           set -euo pipefail
           plutil -lint \
-            mobile/ios/Info.plist \
-            mobile/ios/LiveActivity/Info.plist \
-            mobile/ios/LiveActivity/ImpromptuLiveActivity.entitlements \
-            mobile/ios/NotificationService/Info.plist \
-            mobile/ios/NotificationService/ImpromptuNotificationService.entitlements \
-            mobile/ios/Share/Info.plist \
-            mobile/ios/Share/ImpromptuShare.entitlements \
-            mobile/ios/PrivacyInfo.xcprivacy \
-            mobile/ios/Impromptu.entitlements \
-            mobile/ios/ExportOptions.plist \
-            mobile/ios/Impromptu.xcodeproj/project.pbxproj
-          ./mobile/tests/ios_toolchain_test.sh
+            clients/mobile/ios/Info.plist \
+            clients/mobile/ios/LiveActivity/Info.plist \
+            clients/mobile/ios/LiveActivity/ImpromptuLiveActivity.entitlements \
+            clients/mobile/ios/NotificationService/Info.plist \
+            clients/mobile/ios/NotificationService/ImpromptuNotificationService.entitlements \
+            clients/mobile/ios/Share/Info.plist \
+            clients/mobile/ios/Share/ImpromptuShare.entitlements \
+            clients/mobile/ios/PrivacyInfo.xcprivacy \
+            clients/mobile/ios/Impromptu.entitlements \
+            clients/mobile/ios/ExportOptions.plist \
+            clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj
+          ./clients/mobile/tests/ios_toolchain_test.sh
 
       - name: Run ImpromptuIOSCore Swift package tests
         run: |
           set -euo pipefail
-          swift test --package-path mobile/ios --scratch-path "${RUNNER_TEMP}/swiftpm-build"
+          swift test --package-path clients/mobile/ios --scratch-path "${RUNNER_TEMP}/swiftpm-build"
 
       - name: Build unsigned iOS Simulator app
         run: |
           set -euo pipefail
           xcodebuild build \
-            -project mobile/ios/Impromptu.xcodeproj \
+            -project clients/mobile/ios/Impromptu.xcodeproj \
             -scheme Impromptu \
             -configuration Debug \
             -sdk iphonesimulator \
@@ -492,12 +492,12 @@ jobs:
         if: steps.rust_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if [[ -d mobile/rust/target ]]; then
-            find mobile/rust/target -maxdepth 5 \
+          if [[ -d clients/mobile/rust/target ]]; then
+            find clients/mobile/rust/target -maxdepth 5 \
               \( -name '*impromptu_*' -o -name '*impromptu-*' -o -name '*agent_test_common*' \
                  -o -name 'imp-mobile-demo*' -o -name 'imp_mobile_demo*' -o -name 'mobile_demo_test*' -o -name 'mobile_fallback_test*' \) \
               -prune -exec rm -rf {} +
-            rm -rf mobile/rust/target/*/incremental mobile/rust/target/*/*/incremental
+            rm -rf clients/mobile/rust/target/*/incremental clients/mobile/rust/target/*/*/incremental
           fi
 
   testflight:
@@ -533,7 +533,7 @@ jobs:
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
           if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
-            RES="$(python3 ./mobile/scripts/release_meta.py check-superseded \
+            RES="$(python3 ./clients/mobile/scripts/release_meta.py check-superseded \
               --root . \
               --sha "${AFTER_SHA}" \
               --ref refs/heads/main \
@@ -569,7 +569,7 @@ jobs:
         if: steps.supersede.outputs.superseded != 'true'
         run: |
           set -euo pipefail
-          ./mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
+          ./clients/mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
 
       - name: Setup Rust stable toolchain (iOS Simulator & device targets)
         if: steps.supersede.outputs.superseded != 'true'
@@ -583,7 +583,7 @@ jobs:
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
-          IOS_DEPS_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope ios-lib-deps)"
+          IOS_DEPS_KEY="$(python3 ./clients/mobile/scripts/release_meta.py rust-cache-key --root . --scope ios-lib-deps)"
           RUSTC_HASH="$(rustc -vV | awk '/^commit-hash:/ {print substr($2, 1, 12)}')"
           XCODE_BUILD="$(xcodebuild -version | awk '/^Build version / {print $3}')"
           {
@@ -600,8 +600,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            mobile/rust/Cargo.lock
-            mobile/rust/target
+            clients/mobile/rust/Cargo.lock
+            clients/mobile/rust/target
           key: v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-${{ steps.secrets_check.outputs.configured == 'true' && 'all' || 'sim' }}
           restore-keys: |
             v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-
@@ -621,9 +621,9 @@ jobs:
             ${{ runner.temp }}/swiftpm-build/checkouts
             ${{ runner.temp }}/swiftpm-build/repositories
             ${{ runner.temp }}/swiftpm-build/manifests
-          key: v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'mobile/ios/Package.swift') }}-${{ steps.secrets_check.outputs.configured == 'true' && 'all' || 'sim' }}
+          key: v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'clients/mobile/ios/Package.swift') }}-${{ steps.secrets_check.outputs.configured == 'true' && 'all' || 'sim' }}
           restore-keys: |
-            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'mobile/ios/Package.swift') }}-
+            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'clients/mobile/ios/Package.swift') }}-
             v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-
 
       - name: Download verified iOS web & demo bundle artifact
@@ -645,43 +645,43 @@ jobs:
             echo "error: ios-bundle.tar.gz SHA-256 mismatch (got ${ACTUAL_SHA256}, expected ${EXPECTED_SHA256})." >&2
             exit 1
           fi
-          rm -rf mobile/www mobile/bundle
+          rm -rf clients/mobile/www clients/mobile/bundle
           tar -xzf "${TAR_PATH}"
-          test -s mobile/www/index.html
-          test -s mobile/bundle/demo.sqlite
-          test -s mobile/bundle/ui-bundle/ui-bundle-manifest.json
-          test -s mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
+          test -s clients/mobile/www/index.html
+          test -s clients/mobile/bundle/demo.sqlite
+          test -s clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json
+          test -s clients/mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
 
       - name: Validate plists, entitlements & macOS toolchain tests
         if: steps.supersede.outputs.superseded != 'true'
         run: |
           set -euo pipefail
           plutil -lint \
-            mobile/ios/Info.plist \
-            mobile/ios/LiveActivity/Info.plist \
-            mobile/ios/LiveActivity/ImpromptuLiveActivity.entitlements \
-            mobile/ios/NotificationService/Info.plist \
-            mobile/ios/NotificationService/ImpromptuNotificationService.entitlements \
-            mobile/ios/Share/Info.plist \
-            mobile/ios/Share/ImpromptuShare.entitlements \
-            mobile/ios/PrivacyInfo.xcprivacy \
-            mobile/ios/Impromptu.entitlements \
-            mobile/ios/ExportOptions.plist \
-            mobile/ios/Impromptu.xcodeproj/project.pbxproj
-          ./mobile/tests/ios_toolchain_test.sh
+            clients/mobile/ios/Info.plist \
+            clients/mobile/ios/LiveActivity/Info.plist \
+            clients/mobile/ios/LiveActivity/ImpromptuLiveActivity.entitlements \
+            clients/mobile/ios/NotificationService/Info.plist \
+            clients/mobile/ios/NotificationService/ImpromptuNotificationService.entitlements \
+            clients/mobile/ios/Share/Info.plist \
+            clients/mobile/ios/Share/ImpromptuShare.entitlements \
+            clients/mobile/ios/PrivacyInfo.xcprivacy \
+            clients/mobile/ios/Impromptu.entitlements \
+            clients/mobile/ios/ExportOptions.plist \
+            clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj
+          ./clients/mobile/tests/ios_toolchain_test.sh
 
       - name: Run ImpromptuIOSCore Swift package tests
         if: steps.supersede.outputs.superseded != 'true'
         run: |
           set -euo pipefail
-          swift test --package-path mobile/ios --scratch-path "${RUNNER_TEMP}/swiftpm-build"
+          swift test --package-path clients/mobile/ios --scratch-path "${RUNNER_TEMP}/swiftpm-build"
 
       - name: Build unsigned iOS Simulator app
         if: steps.supersede.outputs.superseded != 'true'
         run: |
           set -euo pipefail
           xcodebuild build \
-            -project mobile/ios/Impromptu.xcodeproj \
+            -project clients/mobile/ios/Impromptu.xcodeproj \
             -scheme Impromptu \
             -configuration Debug \
             -sdk iphonesimulator \
@@ -721,7 +721,7 @@ jobs:
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
           if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
-            RES="$(python3 ./mobile/scripts/release_meta.py check-superseded \
+            RES="$(python3 ./clients/mobile/scripts/release_meta.py check-superseded \
               --root . \
               --sha "${AFTER_SHA}" \
               --ref refs/heads/main \
@@ -761,7 +761,7 @@ jobs:
             VERSION="${TAG_VER%%-*}"
           fi
           if [[ -z "${VERSION}" ]]; then
-            VERSION="$(python3 ./mobile/scripts/release_meta.py read-version --root . --source ios)"
+            VERSION="$(python3 ./clients/mobile/scripts/release_meta.py read-version --root . --source ios)"
           fi
           if [[ "${VERSION}" != "${EXPECTED_MARKETING_VERSION}" ]]; then
             echo "error: archive MARKETING_VERSION (${VERSION}) != verified bundle version (${EXPECTED_MARKETING_VERSION})." >&2
@@ -790,18 +790,18 @@ jobs:
           # ios-bundle.tar.gz's SHA-256).
           python3 - "${VERSION}" "${BUNDLE_SIGNED}" <<'PY'
           import importlib.util, json, pathlib, re, sys
-          spec = importlib.util.spec_from_file_location("_rm", "mobile/scripts/release_meta.py")
+          spec = importlib.util.spec_from_file_location("_rm", "clients/mobile/scripts/release_meta.py")
           assert spec and spec.loader
           rm = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(rm)
-          m = json.loads(pathlib.Path("mobile/bundle/ui-bundle/ui-bundle-manifest.json").read_text(encoding="utf-8"))
+          m = json.loads(pathlib.Path("clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json").read_text(encoding="utf-8"))
           if rm.parse_semver(str(m["min_app_version"]), "min_app_version") > rm.parse_semver(sys.argv[1], "app_version"):
               raise SystemExit(f"error: bundled min_app_version ({m['min_app_version']}) > MARKETING_VERSION ({sys.argv[1]})")
           if sys.argv[2] == "true" and not re.fullmatch(r"[0-9a-fA-F]{128}", str(m.get("signature", ""))):
               raise SystemExit("error: expected 128-hex Ed25519 signature in bundled ui-bundle-manifest.json")
           PY
           export MARKETING_VERSION="${VERSION}"
-          ./mobile/ios/scripts/archive_testflight.sh \
+          ./clients/mobile/ios/scripts/archive_testflight.sh \
             --skip-web-sync \
             --output-dir "${RUNNER_TEMP}/ios-release"
 
@@ -809,12 +809,12 @@ jobs:
         if: steps.supersede.outputs.superseded != 'true' && steps.pre_archive_supersede.outputs.superseded != 'true' && steps.rust_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if [[ -d mobile/rust/target ]]; then
-            find mobile/rust/target -maxdepth 5 \
+          if [[ -d clients/mobile/rust/target ]]; then
+            find clients/mobile/rust/target -maxdepth 5 \
               \( -name '*impromptu_*' -o -name '*impromptu-*' -o -name '*agent_test_common*' \
                  -o -name 'imp-mobile-demo*' -o -name 'imp_mobile_demo*' -o -name 'mobile_demo_test*' -o -name 'mobile_fallback_test*' \) \
               -prune -exec rm -rf {} +
-            rm -rf mobile/rust/target/*/incremental mobile/rust/target/*/*/incremental
+            rm -rf clients/mobile/rust/target/*/incremental clients/mobile/rust/target/*/*/incremental
           fi
 
       - name: Save third-party iOS Rust dependencies cache
@@ -826,6 +826,6 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            mobile/rust/Cargo.lock
-            mobile/rust/target
+            clients/mobile/rust/Cargo.lock
+            clients/mobile/rust/target
           key: ${{ steps.rust_cache.outputs.cache-primary-key }}

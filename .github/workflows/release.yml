@@ -310,7 +310,7 @@ jobs:
           # Ensure pre_push_audit.sh --skip-tests cannot silently skip its
           # build_frontend.sh --check --root pass, and skip the duplicate runs
           # in doctor.sh and afterward so frontend typecheck/dist runs once.
-          test -x ./ui/scripts/build_frontend.sh
+          test -x ./clients/web/scripts/build_frontend.sh
           test -f ./tsconfig.json
           sha256sum Cargo.lock > "${RUNNER_TEMP}/cargo-lock.sha256"
           ./tools/verify/doctor.sh --strict --skip-build-fe
@@ -318,7 +318,7 @@ jobs:
           sh -n ./install.sh
           ./tools/verify/test_install.sh
           ./tools/verify/verify_cloud_templates.sh --self-test
-          git diff --exit-code -- ui/ packages/
+          git diff --exit-code -- clients/web/ packages/
           sha256sum -c "${RUNNER_TEMP}/cargo-lock.sha256"
 
       - name: Verify standalone in-process server builtins
@@ -801,7 +801,7 @@ jobs:
           out_path = os.environ["GITHUB_OUTPUT"]
           env_path = os.environ["GITHUB_ENV"]
           base_ver = "0.0.1"
-          pinned_rel = {"impromptu": "imp/Cargo.toml", "impromptu_ui": "ui/Cargo.toml"}
+          pinned_rel = {"impromptu": "imp/Cargo.toml", "impromptu_ui": "clients/web/Cargo.toml"}
           # Matches parse_canonical_semver in packages/services/src/auto_update.rs.
           canon_re = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
 
@@ -980,7 +980,7 @@ jobs:
           shutil.copy2(root_path, bak / "Cargo.toml")
           shutil.copy2(lock_path, bak / "Cargo.lock")
           shutil.copy2(root / "imp/Cargo.toml", bak / "imp_Cargo.toml")
-          shutil.copy2(root / "ui/Cargo.toml", bak / "ui_Cargo.toml")
+          shutil.copy2(root / "clients/web/Cargo.toml", bak / "ui_Cargo.toml")
 
           root_path.write_text(new_root, encoding="utf-8")
           for rel, body in new_pinned.items():
@@ -1025,7 +1025,7 @@ jobs:
             fi
             ld -v 2>&1 || true
           fi
-          # `imp` embeds ui/dist/ (impromptu_ui_assets), manifest.webmanifest,
+          # `imp` embeds clients/web/dist/ (impromptu_ui_assets), manifest.webmanifest,
           # built-in plugin manifests/UI packs, bundled SQLite (impromptu_store/sqlite),
           # rustls TLS, and all first-party OSS plugins in-process.
           CARGO_CMD=(
@@ -1127,7 +1127,7 @@ jobs:
           cp -p "${BAK}/Cargo.toml" "${GITHUB_WORKSPACE}/Cargo.toml"
           cp -p "${BAK}/Cargo.lock" "${GITHUB_WORKSPACE}/Cargo.lock"
           cp -p "${BAK}/imp_Cargo.toml" "${GITHUB_WORKSPACE}/imp/Cargo.toml"
-          cp -p "${BAK}/ui_Cargo.toml" "${GITHUB_WORKSPACE}/ui/Cargo.toml"
+          cp -p "${BAK}/ui_Cargo.toml" "${GITHUB_WORKSPACE}/clients/web/Cargo.toml"
           python3 - "${GITHUB_WORKSPACE}/Cargo.toml" "${ORIG_VERSION}" <<'PY'
           import pathlib, sys, tomllib
           actual = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["workspace"]["package"]["version"]

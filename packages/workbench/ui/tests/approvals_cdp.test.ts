@@ -14,7 +14,7 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '../../../..');
@@ -139,10 +139,10 @@ function makeApproval(id: string, overrides: Record<string, unknown> = {}): Reco
 }
 
 function buildShellHtml(): string {
-  const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+  const compCss = readdirSync(resolve(REPO_ROOT, 'clients/web/components'))
     .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css')
     .sort()
-    .map((f) => `  <link rel="stylesheet" href="/repo/ui/components/${f}">`)
+    .map((f) => `  <link rel="stylesheet" href="/repo/clients/web/components/${f}">`)
     .join('\n');
   const wbCss = readdirSync(resolve(REPO_ROOT, 'packages/workbench/ui'))
     .filter((f) => f.endsWith('.css'))
@@ -195,8 +195,8 @@ const TASKS_TEST_PAGE = {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Workbench Approvals CDP</title>
-  <link rel="stylesheet" href="/repo/ui/dist/theme.css">
-  <link rel="stylesheet" href="/repo/ui/dist/boot.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/theme.css">
+  <link rel="stylesheet" href="/repo/clients/web/dist/boot.css">
 ${compCss}
 ${wbCss}
   <script type="importmap">
@@ -329,7 +329,7 @@ describe('One-tap network/tool-access approval card & Tasks Needs You (CDP)', { 
         return;
       }
       if (p.startsWith('/assets/ui/')) {
-        const rel = decodeURIComponent(p.slice('/assets/'.length));
+        const rel = `clients/web/${decodeURIComponent(p.slice('/assets/ui/'.length))}`;
         const slash = rel.lastIndexOf('/');
         const abs = slash > 0 ? resolve(REPO_ROOT, rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : '';
         if (!abs || !abs.startsWith(REPO_ROOT + '/') || !existsSync(abs)) {

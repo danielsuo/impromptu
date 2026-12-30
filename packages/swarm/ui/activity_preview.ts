@@ -64,7 +64,7 @@ export type TraceProgressKind =
   | 'turn.done'
   | 'turn.preempted';
 
-/** Normalized, allowlisted trace event forwarded from `ui/core/host/sse_worker.ts`. */
+/** Normalized, allowlisted trace event forwarded from `clients/web/core/host/sse_worker.ts`. */
 export interface TraceProgressEvent {
   readonly seq: number;
   readonly agentId: string;

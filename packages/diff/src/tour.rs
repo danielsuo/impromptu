@@ -913,7 +913,8 @@ fn infer_deterministic_role(fm: &FileDiffMeta, orphan_dist_only: bool) -> SliceR
             if low.contains("/migrations/") || low.contains("/migration/") || fname.ends_with(".sql")
             {
                 SliceRole::DataMigration
-            } else if low.starts_with("ui/")
+            } else if low.starts_with("clients/web/")
+                || low.starts_with("ui/")
                 || low.contains("/ui/")
                 || fname.ends_with(".tsx")
                 || fname.ends_with(".jsx")
