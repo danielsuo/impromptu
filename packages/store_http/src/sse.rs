@@ -764,7 +764,9 @@ enum FilteredBatch {
 
 /// Filters a batch of events for one subscriber using only public
 /// [`SessionReadPolicy`] APIs with batched node prefetching (via
-/// `filter_read_result`) to avoid per-event N+1 backend reads.
+/// `filter_watch_events`) to avoid per-event N+1 backend reads while evicting
+/// stale visibility cache entries (including absent markers) on unmatched
+/// `node.*` events.
 ///
 /// Every event (matched and unmatched) is forwarded to `observe_event` in exact
 /// ascending `seq` order. If any event invalidates cached ACL state, the
@@ -797,9 +799,9 @@ fn filter_watch_batch(
     } else {
         Vec::new()
     };
-    let matched: Vec<StoreEvent> = events
-        .into_iter()
-        .filter(|ev| {
+    let matched: Vec<bool> = events
+        .iter()
+        .map(|ev| {
             let handle_ok =
                 handles.is_empty() || event_matches_handles_isolated(ev, handles, &isolated);
             let topic_ok = topics.is_empty()
@@ -811,17 +813,11 @@ fn filter_watch_batch(
             handle_ok && topic_ok && filter_ok
         })
         .collect();
-    if matched.is_empty() {
+    if cache.is_empty() && !matched.iter().any(|&m| m) {
         return Ok(FilteredBatch::Events(Vec::new()));
     }
-    let req = StoreRead::EventsSince {
-        since_seq: 0,
-        limit: None,
-    };
-    match policy.filter_read_result(backend, &req, StoreReadResult::Events(matched), cache)? {
-        StoreReadResult::Events(visible) => Ok(FilteredBatch::Events(visible)),
-        _ => Ok(FilteredBatch::Events(Vec::new())),
-    }
+    let visible = policy.filter_watch_events(backend, events, &matched, cache)?;
+    Ok(FilteredBatch::Events(visible))
 }
 
 /// Strictly parses a `Last-Event-ID` header value as an unsigned decimal `u64`.
@@ -1142,6 +1138,41 @@ pub(crate) struct SubscriberCursor {
     pub(crate) scope_epoch_rx: Option<watch::Receiver<u64>>,
 }
 
+/// Clears `sub.cache` and invalidates any per-identity [`ReadAuthorizer`]
+/// strictly before queueing `event: resync`, advancing subscriber cursor state
+/// (and `acl_epoch` when `next_acl_epoch` is provided) only if sending succeeds.
+async fn resync_subscriber(
+    state: &AppState,
+    sub: &mut SubscriberCursor,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    meta: &StoreSyncMeta,
+    reason: ResyncReason,
+    next_acl_epoch: Option<u64>,
+) -> bool {
+    sub.cache.clear();
+    if let Some(authz) = sub.identity.read_authorizer.as_ref() {
+        authz.invalidate_all();
+    }
+    let sent = send_resync(
+        tx,
+        meta,
+        &state.rev_epoch,
+        sub.cursor,
+        state.sse_hub.max_gap,
+        reason,
+    )
+    .await;
+    if sent {
+        sub.cursor = meta.head_seq;
+        sub.expected_uid = meta.store_uid.clone();
+        sub.expected_schema = meta.schema_version;
+        if let Some(epoch) = next_acl_epoch {
+            sub.acl_epoch = epoch;
+        }
+    }
+    sent
+}
+
 async fn is_scoped_store_live_async(scoped: Option<&Store>) -> bool {
     let Some(store) = scoped.cloned() else {
         return true;
@@ -1357,21 +1388,13 @@ pub(crate) async fn drain_subscriber_once(
             if state.sse_hub.acl_epoch() != observed_acl {
                 continue;
             }
-            if let Some(authz) = sub.identity.read_authorizer.as_ref() {
-                authz.invalidate_all();
-            }
-            sub.acl_epoch = observed_acl;
-            let req_since = sub.cursor;
-            sub.cursor = meta.head_seq;
-            sub.expected_uid = meta.store_uid.clone();
-            sub.expected_schema = meta.schema_version;
-            return send_resync(
+            return resync_subscriber(
+                state,
+                sub,
                 tx,
                 &meta,
-                &state.rev_epoch,
-                req_since,
-                max_gap,
                 ResyncReason::AclChanged,
+                Some(observed_acl),
             )
             .await;
         }
@@ -1400,12 +1423,7 @@ pub(crate) async fn drain_subscriber_once(
                     max_gap,
                 )
                 .unwrap_or(ResyncReason::CursorAhead);
-                let req_since = sub.cursor;
-                sub.cursor = meta.head_seq;
-                sub.expected_uid = meta.store_uid.clone();
-                sub.expected_schema = meta.schema_version;
-                sub.cache.clear();
-                return send_resync(tx, &meta, &state.rev_epoch, req_since, max_gap, reason).await;
+                return resync_subscriber(state, sub, tx, &meta, reason, None).await;
             }
             RingSlice::Behind { meta, .. } => {
                 if let Some(reason) = classify_resync_reason(
@@ -1415,13 +1433,7 @@ pub(crate) async fn drain_subscriber_once(
                     Some(sub.expected_schema),
                     max_gap,
                 ) {
-                    let req_since = sub.cursor;
-                    sub.cursor = meta.head_seq;
-                    sub.expected_uid = meta.store_uid.clone();
-                    sub.expected_schema = meta.schema_version;
-                    sub.cache.clear();
-                    return send_resync(tx, &meta, &state.rev_epoch, req_since, max_gap, reason)
-                        .await;
+                    return resync_subscriber(state, sub, tx, &meta, reason, None).await;
                 }
                 // `max_gap` explicitly exceeds `ring_capacity`: read an
                 // atomic `(SyncMeta, EventsSince)` batch from the backend.
@@ -1441,44 +1453,19 @@ pub(crate) async fn drain_subscriber_once(
                     Some(sub.expected_schema),
                     max_gap,
                 ) {
-                    let req_since = sub.cursor;
-                    sub.cursor = snap_meta.head_seq;
-                    sub.expected_uid = snap_meta.store_uid.clone();
-                    sub.expected_schema = snap_meta.schema_version;
-                    sub.cache.clear();
-                    return send_resync(
-                        tx,
-                        &snap_meta,
-                        &state.rev_epoch,
-                        req_since,
-                        max_gap,
-                        reason,
-                    )
-                    .await;
+                    return resync_subscriber(state, sub, tx, &snap_meta, reason, None).await;
                 }
-                let Some(first) = evs.first() else {
-                    let req_since = sub.cursor;
-                    sub.cursor = snap_meta.head_seq;
-                    return send_resync(
+                if evs
+                    .first()
+                    .is_none_or(|first| first.seq > sub.cursor.saturating_add(1))
+                {
+                    return resync_subscriber(
+                        state,
+                        sub,
                         tx,
                         &snap_meta,
-                        &state.rev_epoch,
-                        req_since,
-                        max_gap,
                         ResyncReason::GapExceeded,
-                    )
-                    .await;
-                };
-                if first.seq > sub.cursor.saturating_add(1) {
-                    let req_since = sub.cursor;
-                    sub.cursor = snap_meta.head_seq;
-                    return send_resync(
-                        tx,
-                        &snap_meta,
-                        &state.rev_epoch,
-                        req_since,
-                        max_gap,
-                        ResyncReason::GapExceeded,
+                        None,
                     )
                     .await;
                 }
@@ -1497,13 +1484,7 @@ pub(crate) async fn drain_subscriber_once(
                     Some(sub.expected_schema),
                     max_gap,
                 ) {
-                    let req_since = sub.cursor;
-                    sub.cursor = meta.head_seq;
-                    sub.expected_uid = meta.store_uid.clone();
-                    sub.expected_schema = meta.schema_version;
-                    sub.cache.clear();
-                    return send_resync(tx, &meta, &state.rev_epoch, req_since, max_gap, reason)
-                        .await;
+                    return resync_subscriber(state, sub, tx, &meta, reason, None).await;
                 }
                 (meta, events, covered_through)
             }
@@ -1556,6 +1537,9 @@ pub(crate) async fn drain_subscriber_once(
         match outcome {
             FilteredBatch::AclChanged => {
                 let observed_acl = state.sse_hub.acl_epoch();
+                if observed_acl != sub.acl_epoch {
+                    continue;
+                }
                 if !is_subscriber_member_live(state, &sub.identity, sub.scoped_store.as_ref()).await
                 {
                     return false;
@@ -1563,18 +1547,13 @@ pub(crate) async fn drain_subscriber_once(
                 if state.sse_hub.acl_epoch() != observed_acl {
                     continue;
                 }
-                let req_since = sub.cursor;
-                sub.cursor = meta.head_seq;
-                sub.expected_uid = meta.store_uid.clone();
-                sub.expected_schema = meta.schema_version;
-                sub.acl_epoch = observed_acl;
-                return send_resync(
+                return resync_subscriber(
+                    state,
+                    sub,
                     tx,
                     &meta,
-                    &state.rev_epoch,
-                    req_since,
-                    max_gap,
                     ResyncReason::AclChanged,
+                    Some(observed_acl),
                 )
                 .await;
             }

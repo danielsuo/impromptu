@@ -1093,3 +1093,282 @@ async fn http_invite_revoke_and_router_only_traces_stream_invalidate_immediately
     shutdown.cancel();
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn sse_filtered_stream_evicts_cached_visibility_on_unmatched_node_mutations() {
+    use impromptu_core::state::{ColSpec, ColType, SqlVal, TableSpec};
+    use impromptu_store::{DeclarativePolicyEngine, StoreServerAuth};
+    use std::collections::BTreeMap;
+
+    let backend = Arc::new(MemoryBackend::new());
+    let nullable_text = |name: &str| ColSpec {
+        name: name.into(),
+        ty: ColType::Text,
+        nullable: true,
+    };
+    backend
+        .ensure_table_spec(&TableSpec {
+            name: "store_members".into(),
+            primary_key: "principal".into(),
+            columns: vec![
+                ColSpec::new("principal", ColType::Text),
+                nullable_text("external_iss"),
+                nullable_text("external_sub"),
+                ColSpec::new("role", ColType::Text),
+                ColSpec::new("status", ColType::Text),
+                nullable_text("invited_by"),
+                ColSpec::new("joined_at_ms", ColType::Int),
+                ColSpec::new("updated_at_ms", ColType::Int),
+            ],
+            indexes: Vec::new(),
+            versioned: true,
+        })
+        .unwrap();
+    for (principal, role) in [("human:alice", "owner"), ("human:bob", "member")] {
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(principal.into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text(principal.into())),
+                        ("external_iss".into(), SqlVal::Null),
+                        ("external_sub".into(), SqlVal::Null),
+                        ("role".into(), SqlVal::Text(role.into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                        ("invited_by".into(), SqlVal::Null),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
+                    ]),
+                    actor: "store".into(),
+                    silent: true,
+                }],
+            )
+            .unwrap();
+    }
+
+    backend
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("policy:rbac".into()),
+                tags: vec!["policy".into()],
+                owner: "store".into(),
+                body: json!({
+                    "enabled": true,
+                    "members_table": "store_members",
+                    "tenancy": { "mode": "multi_user", "owners": ["human:alice"] }
+                }),
+            }],
+        )
+        .unwrap();
+
+    let auth = Arc::new(DigestTokenAuthBackend::new("inst_sse_evict"));
+    auth.insert(
+        "alice",
+        TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+    )
+    .unwrap();
+    auth.insert(
+        "bob",
+        TokenGrant::bearer(Principal::parse("human:bob").unwrap(), AuthScope::Peer),
+    )
+    .unwrap();
+    let engine = Arc::new(DeclarativePolicyEngine::new());
+    let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
+        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .auth_backend(auth)
+        .read_authorizer(engine.read_authorizer())
+        .sse_heartbeat_interval(Duration::from_millis(100))
+        .sse_catchup_poll_interval(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let handle = spawn(server).await;
+    let base = handle.base_url();
+    let http = client();
+
+    let commit_ops = |ops: Vec<CommitOp>| {
+        let http = &http;
+        let base = &base;
+        async move {
+            let resp = http
+                .post(format!("{base}/api/v1/commit"))
+                .bearer_auth("alice")
+                .json(&CommitRequest {
+                    ops,
+                    ..Default::default()
+                })
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let v: Value = resp.json().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "commit failed: {v}");
+            v["head_seq"].as_u64().unwrap()
+        }
+    };
+    let put_op = |id: &str, tags: &[&str], body: Value| CommitOp::PutNode {
+        id: Some(id.into()),
+        tags: tags.iter().map(|s| (*s).to_string()).collect(),
+        owner: OMITTED_ACTOR.into(),
+        body,
+    };
+    // WatchFilter::include_prefixes matches target/payload.id/payload.node_id (not kind),
+    // so attaching public payload.id="note.pub" matches `include_prefix=note.` while keeping
+    // `node.*` mutations on `doc-1` and `thr-*` unmatched (and still enforcing target ACLs).
+    let ping_op = |target: &str, mut payload: Value| {
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert("id".into(), json!("note.pub"));
+        CommitOp::EmitEvent {
+            kind: "note.ping".into(),
+            actor: OMITTED_ACTOR.into(),
+            target: target.into(),
+            payload,
+        }
+    };
+    async fn next_event(sse: &mut SseReader) -> SseFrame {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let f = sse.next_frame().await.expect("stream stays open");
+                if f.event != "heartbeat" {
+                    return f;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for non-heartbeat SSE frame")
+    }
+    async fn wait_unmatched_drained(sse: &mut SseReader, target_seq: u64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let f = sse.next_frame().await.expect("stream stays open");
+                assert_eq!(f.event, "heartbeat", "unexpected frame: {f:?}");
+                if f.data["head_seq"].as_u64().unwrap() >= target_seq {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("subscriber cursor must advance past unmatched batch");
+    }
+
+    put_node(&http, &base, "alice", "doc-1", &["doc"]).await;
+    put_node(&http, &base, "alice", "doc-pub", &["doc"]).await;
+    put_node(&http, &base, "alice", "note.pub", &["doc"]).await;
+
+    let mut bob_sse = SseReader::new(
+        http.get(format!("{base}/api/v1/events?include_prefix=note."))
+            .bearer_auth("bob")
+            .send()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(bob_sse.next_frame().await.unwrap().event, "hello");
+
+    // 1. Prime bob's cache with doc-1=true, doc-pub=true, and absent markers for two threads.
+    let s1 = commit_ops(vec![ping_op(
+        "doc-1",
+        json!({ "tag": "prime-1", "thread_id": "thr-cross" }),
+    )])
+    .await;
+    let s2 = commit_ops(vec![ping_op(
+        "doc-pub",
+        json!({ "tag": "prime-2", "thread_id": "thr-same" }),
+    )])
+    .await;
+    let f1 = next_event(&mut bob_sse).await;
+    let f2 = next_event(&mut bob_sse).await;
+    assert_eq!((f1.event.as_str(), f1.data["seq"].as_u64()), ("store_event", Some(s1)));
+    assert_eq!((f2.event.as_str(), f2.data["seq"].as_u64()), ("store_event", Some(s2)));
+
+    // 2. Cross-batch all-unmatched: flip doc-1 to body visibility: private and create thr-cross
+    // as private; wait for heartbeat at that seq so bob drains the unmatched batch alone.
+    let s_priv = commit_ops(vec![
+        put_op("doc-1", &["doc"], json!({ "visibility": "private" })),
+        put_op("thr-cross", &["doc", "visibility:private"], json!({})),
+    ])
+    .await;
+    wait_unmatched_drained(&mut bob_sse, s_priv).await;
+    let s_sib1 = commit_ops(vec![
+        ping_op("doc-1", json!({ "tag": "leak-priv-cross" })),
+        ping_op("doc-pub", json!({ "tag": "leak-thr-doc1", "thread_id": "doc-1" })),
+        ping_op("doc-pub", json!({ "tag": "leak-thr-cross", "thread_id": "thr-cross" })),
+        ping_op("doc-pub", json!({ "tag": "sib-1" })),
+    ])
+    .await;
+    let f = next_event(&mut bob_sse).await;
+    assert_eq!((f.event.as_str(), f.data["seq"].as_u64()), ("store_event", Some(s_sib1)), "{f:?}");
+
+    // 3. Cross-batch private -> public evicts stale false so the next note.ping arrives.
+    let s_pub = commit_ops(vec![put_op("doc-1", &["doc"], json!({}))]).await;
+    wait_unmatched_drained(&mut bob_sse, s_pub).await;
+    let s_reopen = commit_ops(vec![ping_op("doc-1", json!({ "tag": "reopen-1" }))]).await;
+    let f = next_event(&mut bob_sse).await;
+    assert_eq!((f.event.as_str(), f.data["seq"].as_u64()), ("store_event", Some(s_reopen)), "{f:?}");
+
+    // 4. Same-batch: flip doc-1 to private and create thr-same as private ahead of note.ping.
+    let s_sib2 = commit_ops(vec![
+        put_op("doc-1", &["doc", "visibility:private"], json!({})),
+        put_op("thr-same", &["doc"], json!({ "visibility": "private" })),
+        ping_op("doc-1", json!({ "tag": "leak-priv-same" })),
+        ping_op("doc-pub", json!({ "tag": "leak-thr-doc1-same", "thread_id": "doc-1" })),
+        ping_op("doc-pub", json!({ "tag": "leak-thr-same", "thread_id": "thr-same" })),
+        ping_op("doc-pub", json!({ "tag": "sib-2" })),
+    ])
+    .await;
+    let f = next_event(&mut bob_sse).await;
+    assert_eq!((f.event.as_str(), f.data["seq"].as_u64()), ("store_event", Some(s_sib2)), "{f:?}");
+
+    // 5. Same-batch private -> public, then cross-batch & same-batch owner_only and DeleteNode.
+    for same_batch in [false, true] {
+        for mode in ["owner_only", "delete"] {
+            let s_ok = commit_ops(vec![
+                put_op("doc-1", &["doc"], json!({})),
+                ping_op("doc-1", json!({ "tag": "reprime" })),
+            ])
+            .await;
+            let f = next_event(&mut bob_sse).await;
+            assert_eq!(
+                (f.event.as_str(), f.data["seq"].as_u64()),
+                ("store_event", Some(s_ok)),
+                "reprime mode={mode} same_batch={same_batch}: {f:?}"
+            );
+            let mutate = if mode == "owner_only" {
+                put_op("doc-1", &["doc", "visibility:owner_only"], json!({}))
+            } else {
+                CommitOp::DeleteNode {
+                    id: "doc-1".into(),
+                    actor: OMITTED_ACTOR.into(),
+                }
+            };
+            let s_sib = if same_batch {
+                commit_ops(vec![
+                    mutate,
+                    ping_op("doc-1", json!({ "tag": format!("leak-{mode}-same") })),
+                    ping_op("doc-pub", json!({ "tag": format!("sib-{mode}-same") })),
+                ])
+                .await
+            } else {
+                let s_mut = commit_ops(vec![mutate]).await;
+                wait_unmatched_drained(&mut bob_sse, s_mut).await;
+                commit_ops(vec![
+                    ping_op("doc-1", json!({ "tag": format!("leak-{mode}-cross") })),
+                    ping_op("doc-pub", json!({ "tag": format!("sib-{mode}-cross") })),
+                ])
+                .await
+            };
+            let f = next_event(&mut bob_sse).await;
+            assert_eq!(
+                (f.event.as_str(), f.data["seq"].as_u64()),
+                ("store_event", Some(s_sib)),
+                "mode={mode} same_batch={same_batch}: {f:?}"
+            );
+        }
+    }
+
+    drop(bob_sse);
+    handle.shutdown().await.unwrap();
+}

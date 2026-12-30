@@ -1033,7 +1033,7 @@ pub(crate) mod tests {
     use crate::sse::{drain_subscriber_once, SubscriberCursor};
     use crate::tailscale::{resolve_or_claim_tailscale_owner, TailscaleWhoisIdentity};
     use crate::traces::tests::fence_support::{
-        decode_event, make_state, peer_id, put_node, seed_member,
+        decode_event, make_gate, make_state, peer_id, put_node, seed_member, Gate, HookBackend,
     };
     use axum::extract::{Extension, Path as AxumPath, State};
     use axum::http::{HeaderMap, StatusCode};
@@ -1041,13 +1041,15 @@ pub(crate) mod tests {
     use impromptu_core::state::{
         CommitError, CommitOp, CommitResult, Handle, Node, Precondition, SqlVal, StoreEvent,
         StoreRead, StoreReadResult, StoreSubscription, StoreSyncMeta, TableSchema, TableSpec,
+        WatchFilter,
     };
     use impromptu_store::{
-        MemoryBackend, ReadAuthContext, StoreReadFn, StoreSessionAuth, OMITTED_ACTOR,
+        DeclarativePolicyEngine, MemoryBackend, ReadAuthContext, StoreReadFn, StoreSessionAuth,
+        OMITTED_ACTOR,
     };
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::collections::{BTreeMap, BTreeSet, HashMap};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Mutex;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1075,6 +1077,7 @@ pub(crate) mod tests {
         cache: Mutex<HashMap<String, bool>>,
         match_prefixes: Mutex<Vec<String>>,
         on_invalidate: Mutex<Option<InvalidateHook>>,
+        on_event_gate: Mutex<Option<Gate>>,
         pub(crate) log: Arc<Mutex<Vec<AclTrace>>>,
     }
 
@@ -1092,6 +1095,7 @@ pub(crate) mod tests {
                 cache: Mutex::new(HashMap::new()),
                 match_prefixes: Mutex::new(Vec::new()),
                 on_invalidate: Mutex::new(None),
+                on_event_gate: Mutex::new(None),
                 log,
             }
         }
@@ -1177,6 +1181,13 @@ pub(crate) mod tests {
                 epoch,
                 matched,
             });
+            if matched {
+                let gate = self.on_event_gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+            }
             matched
         }
 
@@ -1833,5 +1844,633 @@ pub(crate) mod tests {
         let (name, _, data) = decode_event(rx.recv().await.unwrap().unwrap()).await;
         assert_eq!(name, "resync");
         assert_eq!(data["reason"], "acl_changed");
+    }
+
+    #[derive(Clone, Copy)]
+    enum SnapshotGapMode {
+        Normal,
+        EmptyEvents,
+        DropFirst,
+        KeepFirst,
+        BumpHead(u64),
+    }
+
+    struct SnapshotGapBackend {
+        inner: MemoryBackend,
+        mode: Mutex<SnapshotGapMode>,
+        node_reads: AtomicUsize,
+        snapshot_reads: AtomicUsize,
+    }
+
+    impl SnapshotGapBackend {
+        fn new() -> Self {
+            Self {
+                inner: MemoryBackend::new(),
+                mode: Mutex::new(SnapshotGapMode::Normal),
+                node_reads: AtomicUsize::new(0),
+                snapshot_reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn set_mode(&self, mode: SnapshotGapMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+        fn reset_reads(&self) {
+            self.node_reads.store(0, Ordering::Release);
+            self.snapshot_reads.store(0, Ordering::Release);
+        }
+        fn reads(&self) -> (usize, usize) {
+            (self.node_reads.load(Ordering::Acquire), self.snapshot_reads.load(Ordering::Acquire))
+        }
+    }
+
+    impl StoreBackend for SnapshotGapBackend {
+        fn ensure_table(&self, s: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(s)
+        }
+        fn ensure_table_spec(&self, s: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(s)
+        }
+        fn commit(&self, p: &[Precondition], o: &[CommitOp]) -> Result<CommitResult, CommitError> {
+            self.inner.commit(p, o)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            match &req {
+                StoreRead::Node { .. } => {
+                    self.node_reads.fetch_add(1, Ordering::AcqRel);
+                }
+                StoreRead::Snapshot { .. } => {
+                    self.snapshot_reads.fetch_add(1, Ordering::AcqRel);
+                }
+                _ => {}
+            }
+            let mut res = self.inner.read(req)?;
+            let mode = *self.mode.lock().unwrap();
+            if let StoreReadResult::Snapshot(snap) = &mut res {
+                if let SnapshotGapMode::BumpHead(head) = mode {
+                    snap.seq = head;
+                }
+                for item in &mut snap.results {
+                    match (mode, item) {
+                        (SnapshotGapMode::BumpHead(head), StoreReadResult::SyncMeta(m)) => {
+                            m.head_seq = head;
+                        }
+                        (SnapshotGapMode::EmptyEvents, StoreReadResult::Events(evs)) => {
+                            evs.clear();
+                        }
+                        (SnapshotGapMode::DropFirst, StoreReadResult::Events(evs)) => {
+                            if !evs.is_empty() {
+                                evs.remove(0);
+                            }
+                        }
+                        (SnapshotGapMode::KeepFirst, StoreReadResult::Events(evs)) => {
+                            evs.truncate(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(res)
+        }
+        fn try_read_table_spec(
+            &self,
+            s: &TableSpec,
+            r: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(s, r)
+        }
+        fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
+            self.inner.prune_events_through(through_seq)
+        }
+        fn subscribe(&self, h: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(h)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn now_ms(&self) -> i64 {
+            self.inner.now_ms()
+        }
+    }
+
+    /// Emits a `note.ping` whose `payload.id` is `note.pub` (matching
+    /// `WatchFilter::include_prefixes = ["note."]`, which inspects `target`,
+    /// `payload.id`, and `payload.node_id`, not `kind`) while targeting `target`
+    /// so `node.*` mutations on `doc-1` / `missing-thr` stay unmatched.
+    fn emit_note(backend: &dyn StoreBackend, target: &str, mut payload: Value) -> u64 {
+        payload.as_object_mut().unwrap().insert("id".into(), json!("note.pub"));
+        let op = CommitOp::EmitEvent {
+            kind: "note.ping".into(),
+            actor: "human:alice".into(),
+            target: target.into(),
+            payload,
+        };
+        backend.commit(&[], &[op]).unwrap().events.last().unwrap().seq
+    }
+
+    fn note_filter() -> WatchFilter {
+        WatchFilter { include_prefixes: vec!["note.".into()], ..Default::default() }
+            .normalized()
+            .unwrap()
+    }
+
+    fn make_sub(
+        state: &AppState,
+        meta: &StoreSyncMeta,
+        auth: &AuthContext,
+        cursor: u64,
+    ) -> SubscriberCursor {
+        SubscriberCursor {
+            cursor,
+            expected_uid: meta.store_uid.clone(),
+            expected_schema: meta.schema_version,
+            acl_epoch: state.sse_hub.acl_epoch(),
+            cache: HashMap::new(),
+            identity: auth.identity.clone(),
+            scoped_store: None,
+            scope_epoch_rx: None,
+        }
+    }
+
+    fn event_count(rec: &RecordingAcl) -> usize {
+        rec.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, AclTrace::Event { label, .. } if *label == rec.label))
+            .count()
+    }
+
+    async fn catchup_hub(state: &AppState) -> StoreSyncMeta {
+        state.sse_hub.catchup(&state.store, state.server_auth.read_authorizer()).await.unwrap()
+    }
+
+    async fn drain_note_seqs(
+        state: &AppState,
+        auth: &AuthContext,
+        filter: &WatchFilter,
+        sub: &mut SubscriberCursor,
+    ) -> Vec<u64> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let pol = auth.session.read_policy();
+        assert!(drain_subscriber_once(state, &pol, &[], &[], Some(filter), sub, &tx).await);
+        drop(tx);
+        let mut seqs = Vec::new();
+        while let Some(item) = rx.recv().await {
+            let (name, id, _) = decode_event(item.unwrap()).await;
+            assert_eq!(name, "store_event");
+            seqs.push(id.unwrap());
+        }
+        seqs
+    }
+
+    #[tokio::test]
+    async fn sse_unmatched_node_events_evict_cache_and_skip_empty_cache_repass() {
+        let be = Arc::new(SnapshotGapBackend::new());
+        seed_member(&be.inner, "human:alice", "owner", "active");
+        seed_member(&be.inner, "human:bob", "member", "active");
+        let srv = Arc::new(RecordingAcl::new("srv"));
+        let state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, srv.clone());
+        put_node(&be.inner, "doc-1", &["doc"]);
+        put_node(&be.inner, "note.pub", &["doc"]);
+        let base = catchup_hub(&state).await;
+        let auth = make_auth_ctx(&state, "human:bob", AuthScope::Peer, None);
+        let filter = note_filter();
+        let mut sub = make_sub(&state, &base, &auth, base.head_seq);
+
+        // Empty cache + all-unmatched batch returns early with 0 extra on_event calls and 0 reads.
+        put_node(&be.inner, "doc-other", &["doc"]);
+        put_node(&be.inner, "doc-other2", &["doc"]);
+        catchup_hub(&state).await;
+        srv.clear_log();
+        be.reset_reads();
+        assert!(drain_note_seqs(&state, &auth, &filter, &mut sub).await.is_empty());
+        assert_eq!(event_count(&srv), 2, "pre-pass only when cache is empty");
+        assert_eq!(be.reads(), (0, 0));
+        assert!(sub.cache.is_empty());
+
+        // Prime cache with doc-1=true, note.pub=true, and an absent marker for missing-thr.
+        let s_prime = emit_note(&be.inner, "doc-1", json!({ "thread_id": "missing-thr" }));
+        let s_pub = emit_note(&be.inner, "note.pub", json!({}));
+        catchup_hub(&state).await;
+        assert_eq!(drain_note_seqs(&state, &auth, &filter, &mut sub).await, vec![s_prime, s_pub]);
+        assert_eq!(sub.cache.get("doc-1"), Some(&true));
+        assert_eq!(sub.cache.get("note.pub"), Some(&true));
+        assert!(sub.cache.keys().any(|k| k.ends_with("missing-thr")));
+
+        // Cross-batch all-unmatched node.put evicts doc-1 and missing-thr with 0 Node/Snapshot reads.
+        put_node(&be.inner, "doc-1", &["doc", "visibility:private"]);
+        put_node(&be.inner, "missing-thr", &["doc", "visibility:private"]);
+        catchup_hub(&state).await;
+        be.reset_reads();
+        assert!(drain_note_seqs(&state, &auth, &filter, &mut sub).await.is_empty());
+        assert_eq!(be.reads(), (0, 0));
+        assert!(!sub.cache.contains_key("doc-1"));
+        assert!(!sub.cache.keys().any(|k| k.ends_with("missing-thr")));
+        assert_eq!(sub.cache.get("note.pub"), Some(&true));
+
+        // Subsequent matched pings to doc-1, thread_id=doc-1, and thread_id=missing-thr are hidden.
+        emit_note(&be.inner, "doc-1", json!({}));
+        emit_note(&be.inner, "note.pub", json!({ "thread_id": "doc-1" }));
+        emit_note(&be.inner, "note.pub", json!({ "thread_id": "missing-thr" }));
+        let s_sib1 = emit_note(&be.inner, "note.pub", json!({}));
+        catchup_hub(&state).await;
+        assert_eq!(drain_note_seqs(&state, &auth, &filter, &mut sub).await, vec![s_sib1]);
+        assert_eq!(sub.cache.get("doc-1"), Some(&false));
+
+        // Same-batch private -> public evicts stale false so next ping is delivered.
+        put_node(&be.inner, "doc-1", &["doc"]);
+        let s_reopen = emit_note(&be.inner, "doc-1", json!({}));
+        catchup_hub(&state).await;
+        assert_eq!(drain_note_seqs(&state, &auth, &filter, &mut sub).await, vec![s_reopen]);
+        assert_eq!(sub.cache.get("doc-1"), Some(&true));
+
+        // Also verify same-batch public -> private, owner_only, and DeleteNode hide following ping.
+        for tags in [&["doc", "visibility:private"][..], &["doc", "visibility:owner_only"][..]] {
+            put_node(&be.inner, "doc-1", tags);
+            emit_note(&be.inner, "doc-1", json!({}));
+            let s_sib = emit_note(&be.inner, "note.pub", json!({}));
+            catchup_hub(&state).await;
+            assert_eq!(drain_note_seqs(&state, &auth, &filter, &mut sub).await, vec![s_sib]);
+            put_node(&be.inner, "doc-1", &["doc"]);
+            let s_ok = emit_note(&be.inner, "doc-1", json!({}));
+            catchup_hub(&state).await;
+            assert_eq!(drain_note_seqs(&state, &auth, &filter, &mut sub).await, vec![s_ok]);
+        }
+        let del = CommitOp::DeleteNode { id: "doc-1".into(), actor: "human:alice".into() };
+        be.inner.commit(&[], &[del]).unwrap();
+        emit_note(&be.inner, "doc-1", json!({}));
+        let s_sib3 = emit_note(&be.inner, "note.pub", json!({}));
+        catchup_hub(&state).await;
+        assert_eq!(drain_note_seqs(&state, &auth, &filter, &mut sub).await, vec![s_sib3]);
+    }
+
+    #[tokio::test]
+    async fn sse_heartbeat_duplicate_observe_and_acl_changed_precedence() {
+        let be = Arc::new(MemoryBackend::new());
+        seed_member(be.as_ref(), "human:alice", "owner", "active");
+        seed_member(be.as_ref(), "human:bob", "member", "active");
+        let engine = Arc::new(DeclarativePolicyEngine::new());
+        let state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, engine.read_authorizer());
+        put_node(be.as_ref(), "note.pub", &["doc"]);
+        // Warm the policy bundle cache before observing agent:hb v1 so principal tags are tracked.
+        let rf = |req| be.read(req);
+        assert!(!state.server_auth.read_authorizer().unwrap().enforces_rbac(Some(&rf)).unwrap());
+        let id_engine = Arc::new(DeclarativePolicyEngine::new());
+        let id_authz = id_engine.read_authorizer();
+        assert!(!id_authz.enforces_rbac(Some(&rf)).unwrap());
+        let v1_ev = be
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("agent:hb".into()),
+                    tags: vec!["agent".into(), "status:idle".into()],
+                    owner: "human:alice".into(),
+                    body: json!({}),
+                }],
+            )
+            .unwrap()
+            .events
+            .pop()
+            .unwrap();
+        assert!(id_authz.on_event(&v1_ev));
+        let base = catchup_hub(&state).await;
+        let auth = make_auth_ctx(&state, "human:bob", AuthScope::Peer, Some(id_authz));
+        let filter = note_filter();
+        let mut sub = make_sub(&state, &base, &auth, base.head_seq);
+        sub.cache.insert("keep:key".into(), true);
+        let ep_before = state.sse_hub.acl_epoch();
+
+        // Unchanged-auth-tag agent:hb v2 and v3 (seq > 0) + matched note.ping:
+        // pre-pass + filter_watch_events re-observation must not resync or clear cache.
+        put_node(be.as_ref(), "agent:hb", &["agent", "status:busy"]);
+        put_node(be.as_ref(), "agent:hb", &["agent", "status:idle"]);
+        let s_ping = emit_note(be.as_ref(), "note.pub", json!({ "n": 1 }));
+        catchup_hub(&state).await;
+        assert_eq!(state.sse_hub.acl_epoch(), ep_before);
+        assert_eq!(drain_note_seqs(&state, &auth, &filter, &mut sub).await, vec![s_ping]);
+        assert_eq!(sub.cache.get("keep:key"), Some(&true));
+        assert_eq!(sub.cache.get("note.pub"), Some(&true));
+
+        // ACL-invalidating event in a batch with a later matched event must emit resync,
+        // never silently delivering the post-ACL matched event.
+        let be2 = Arc::new(MemoryBackend::new());
+        seed_member(be2.as_ref(), "human:bob", "member", "active");
+        let (state2, id_acl) = make_gap_acl_fixture(Arc::clone(&be2) as Arc<dyn StoreBackend>);
+        put_node(be2.as_ref(), "note.pub", &["doc"]);
+        let base2 = catchup_hub(&state2).await;
+        put_node(be2.as_ref(), "acl:flip", &["policy"]);
+        let s_after = emit_note(be2.as_ref(), "note.pub", json!({ "post": true }));
+        catchup_hub(&state2).await;
+        let auth2 = make_auth_ctx(&state2, "human:bob", AuthScope::Peer, Some(id_acl));
+        let mut sub2 = make_sub(&state2, &base2, &auth2, base2.head_seq);
+        sub2.cache.insert("note.pub".into(), true);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let pol2 = auth2.session.read_policy();
+        assert!(drain_subscriber_once(&state2, &pol2, &[], &[], Some(&filter), &mut sub2, &tx).await);
+        drop(tx);
+        let (name, id, data) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((name.as_str(), id), ("resync", Some(s_after)));
+        assert_eq!(data["reason"], "acl_changed");
+        assert!(rx.recv().await.is_none() && sub2.cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sse_all_resync_branches_invalidate_before_send_and_guard_dropped_rx() {
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            EpochChanged,
+            Ahead,
+            BehindRingGap,
+            BehindSnapGap,
+            BehindEmptyEvs,
+            BehindFirstSeqGap,
+            HitStoreChanged,
+            HitSchemaChanged,
+            FilteredAclJump,
+        }
+        let cases = [
+            Case::EpochChanged,
+            Case::Ahead,
+            Case::BehindRingGap,
+            Case::BehindSnapGap,
+            Case::BehindEmptyEvs,
+            Case::BehindFirstSeqGap,
+            Case::HitStoreChanged,
+            Case::HitSchemaChanged,
+            Case::FilteredAclJump,
+        ];
+        let filter = note_filter();
+        let mut failures = Vec::new();
+        for case in cases {
+            for drop_rx in [false, true] {
+                let be = Arc::new(SnapshotGapBackend::new());
+                seed_member(&be.inner, "human:alice", "owner", "active");
+                seed_member(&be.inner, "human:bob", "member", "active");
+                let srv = Arc::new(RecordingAcl::new("srv"));
+                let id_acl = Arc::new(RecordingAcl::new("id"));
+                let mut state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, srv);
+                state.sse_hub = Arc::new(SseHub::new(2, 10));
+                id_acl.attach_hub(Arc::clone(&state.sse_hub));
+
+                // Seed doc-1 (public) and note.pub, then advance past ring cap 2 while flipping
+                // doc-1 private inside the gap (one catchup per 2 events avoids rev_skip bumps).
+                put_node(&be.inner, "doc-1", &["doc"]);
+                put_node(&be.inner, "note.pub", &["doc"]);
+                let s_base = catchup_hub(&state).await.head_seq;
+                put_node(&be.inner, "acl:first", &["doc"]);
+                put_node(&be.inner, "doc-1", &["doc", "visibility:private"]);
+                catchup_hub(&state).await;
+                put_node(&be.inner, "pad:1", &["doc"]);
+                put_node(&be.inner, "pad:2", &["doc"]);
+                let meta = catchup_hub(&state).await;
+
+                let auth =
+                    make_auth_ctx(&state, "human:bob", AuthScope::Peer, Some(id_acl.clone()));
+                let mut sub = make_sub(&state, &meta, &auth, s_base);
+                let mut expected_head = meta.head_seq;
+                let expected_reason = match case {
+                    Case::EpochChanged => {
+                        sub.expected_uid = "old-uid".into();
+                        sub.expected_schema = meta.schema_version + 7;
+                        state.sse_hub.bump_acl_epoch();
+                        "acl_changed"
+                    }
+                    Case::Ahead => {
+                        sub.cursor = meta.head_seq + 5;
+                        "cursor_ahead"
+                    }
+                    Case::BehindRingGap => {
+                        state.sse_hub.advance_floor(s_base + 1);
+                        "gap_exceeded"
+                    }
+                    Case::BehindSnapGap => {
+                        expected_head = s_base + 20;
+                        be.set_mode(SnapshotGapMode::BumpHead(expected_head));
+                        "gap_exceeded"
+                    }
+                    Case::BehindEmptyEvs => {
+                        be.set_mode(SnapshotGapMode::EmptyEvents);
+                        "gap_exceeded"
+                    }
+                    Case::BehindFirstSeqGap => {
+                        be.set_mode(SnapshotGapMode::DropFirst);
+                        "gap_exceeded"
+                    }
+                    Case::HitStoreChanged => {
+                        sub.cursor = meta.head_seq;
+                        sub.expected_uid = "old-uid".into();
+                        "store_changed"
+                    }
+                    Case::HitSchemaChanged => {
+                        sub.cursor = meta.head_seq;
+                        sub.expected_schema = meta.schema_version + 1;
+                        "schema_changed"
+                    }
+                    Case::FilteredAclJump => {
+                        // KeepFirst yields only acl:first (covered_through < meta.head_seq);
+                        // RecordingAcl does not clear its cache in on_event.
+                        id_acl.set_match_prefixes(&["acl:"]);
+                        be.set_mode(SnapshotGapMode::KeepFirst);
+                        "acl_changed"
+                    }
+                };
+
+                sub.cache.insert("doc-1".into(), true);
+                sub.cache.insert("note.pub".into(), true);
+                id_acl.prime_cached("doc-sec", true);
+                id_acl.set_hidden(&["doc-sec"]);
+                id_acl.clear_log();
+                be.reset_reads();
+                let pre = (sub.cursor, sub.expected_uid.clone(), sub.expected_schema, sub.acl_epoch);
+                let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                let tx_probe = tx.clone();
+                id_acl.set_on_invalidate(move || {
+                    assert_eq!(
+                        tx_probe.capacity(),
+                        4,
+                        "{case:?} drop_rx={drop_rx}: resync queued before invalidate_all"
+                    );
+                });
+                let pol = auth.session.read_policy();
+                if drop_rx {
+                    drop(rx);
+                    let ok =
+                        drain_subscriber_once(&state, &pol, &[], &[], Some(&filter), &mut sub, &tx)
+                            .await;
+                    assert!(!ok, "{case:?}: dropped rx must return false");
+                    if !sub.cache.is_empty()
+                        || id_acl.invalidations().len() != 1
+                        || id_acl.check_cached("doc-sec")
+                        || (sub.cursor, sub.expected_uid, sub.expected_schema, sub.acl_epoch) != pre
+                    {
+                        failures.push(format!("{case:?}/drop_rx"));
+                    }
+                    continue;
+                }
+
+                let ok =
+                    drain_subscriber_once(&state, &pol, &[], &[], Some(&filter), &mut sub, &tx)
+                        .await;
+                assert!(ok, "{case:?}: resync must succeed");
+                let cache_ok = sub.cache.is_empty();
+                let inv_ok = id_acl.invalidations().len() == 1 && !id_acl.check_cached("doc-sec");
+                if !cache_ok || !inv_ok {
+                    failures.push(format!("{case:?}(cache_ok={cache_ok},inv_ok={inv_ok})"));
+                }
+                if matches!(case, Case::FilteredAclJump) {
+                    assert_eq!(event_count(&id_acl), 1, "jumped past uninspected tail");
+                    assert_eq!(sub.acl_epoch, pre.3);
+                }
+                let expected_snaps = usize::from(matches!(
+                    case,
+                    Case::BehindSnapGap
+                        | Case::BehindEmptyEvs
+                        | Case::BehindFirstSeqGap
+                        | Case::FilteredAclJump
+                ));
+                assert_eq!(be.reads().1, expected_snaps, "{case:?}: snapshot reads");
+                assert_eq!(sub.cursor, expected_head, "{case:?}: cursor");
+                assert_eq!(sub.expected_uid, meta.store_uid, "{case:?}: uid");
+                assert_eq!(sub.expected_schema, meta.schema_version, "{case:?}: schema");
+                assert_eq!(sub.acl_epoch, state.sse_hub.acl_epoch(), "{case:?}: acl_epoch");
+                let (name, id, data) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+                assert_eq!((name.as_str(), id), ("resync", Some(expected_head)), "{case:?}");
+                assert_eq!(data["reason"], expected_reason, "{case:?}");
+                assert_eq!(data["requested_since"], pre.0, "{case:?}");
+                assert!(rx.try_recv().is_err(), "{case:?}: single resync frame");
+
+                // For GapExceeded and jump paths, a subsequent ping to doc-1 (flipped private
+                // inside the gap) must stay hidden while note.pub arrives.
+                if matches!(
+                    case,
+                    Case::BehindRingGap
+                        | Case::BehindSnapGap
+                        | Case::BehindEmptyEvs
+                        | Case::BehindFirstSeqGap
+                        | Case::FilteredAclJump
+                ) {
+                    be.set_mode(SnapshotGapMode::Normal);
+                    for i in 0..(expected_head - meta.head_seq) {
+                        put_node(&be.inner, &format!("snap-pad:{i}"), &["doc"]);
+                        catchup_hub(&state).await;
+                    }
+                    emit_note(&be.inner, "doc-1", json!({}));
+                    let s_pub = emit_note(&be.inner, "note.pub", json!({}));
+                    catchup_hub(&state).await;
+                    let got = drain_note_seqs(&state, &auth, &filter, &mut sub).await;
+                    if got != vec![s_pub] {
+                        failures.push(format!("{case:?}/leak({got:?}!=[{s_pub}])"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "resync branch failures: {failures:?}");
+    }
+
+    fn make_gap_acl_fixture(
+        be: Arc<dyn StoreBackend>,
+    ) -> (AppState, Arc<RecordingAcl>) {
+        let srv = Arc::new(RecordingAcl::new("srv"));
+        let id_acl = Arc::new(RecordingAcl::new("id"));
+        id_acl.set_match_prefixes(&["acl:"]);
+        (make_state(be, srv), id_acl)
+    }
+
+    #[tokio::test]
+    async fn sse_filtered_acl_changed_mid_filter_bump_and_inactive_member() {
+        // (a) Mid-filter acl_epoch bump + newer commit: active member loops through catchup and
+        // gets fresh head_seq; revoked/suspended member closes with 0 frames.
+        for status in ["active", "revoked", "suspended"] {
+            let be = Arc::new(MemoryBackend::new());
+            seed_member(be.as_ref(), "human:bob", "member", "active");
+            let (state, id_acl) = make_gap_acl_fixture(Arc::clone(&be) as Arc<dyn StoreBackend>);
+            let base = catchup_hub(&state).await;
+            put_node(be.as_ref(), "acl:1", &["doc"]);
+            let stale_head = catchup_hub(&state).await.head_seq;
+            let auth = make_auth_ctx(&state, "human:bob", AuthScope::Peer, Some(id_acl.clone()));
+            let mut sub = make_sub(&state, &base, &auth, base.head_seq);
+            sub.cache.insert("stale".into(), true);
+            let (gate, entered, release) = make_gate();
+            *id_acl.on_event_gate.lock().unwrap() = Some(gate);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let st = state.clone();
+            let pol = auth.session.read_policy();
+            let handle = tokio::spawn(async move {
+                let ok = drain_subscriber_once(&st, &pol, &[], &[], None, &mut sub, &tx).await;
+                (ok, sub)
+            });
+            entered.await.unwrap();
+            let fresh_head = put_node(be.as_ref(), "n:newer", &["doc"]);
+            assert!(fresh_head > stale_head);
+            if status != "active" {
+                seed_member(be.as_ref(), "human:bob", "member", status);
+            }
+            let new_epoch = state.sse_hub.bump_acl_epoch();
+            release.send(()).unwrap();
+            let (ok, sub) = handle.await.unwrap();
+            if status == "active" {
+                assert!(ok && sub.cache.is_empty());
+                assert_eq!((sub.cursor, sub.acl_epoch), (fresh_head, new_epoch));
+                assert_eq!(id_acl.invalidations().len(), 1);
+                let (name, id, data) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+                assert_eq!((name.as_str(), id), ("resync", Some(fresh_head)));
+                assert_eq!(data["reason"], "acl_changed");
+                assert_eq!(data["requested_since"], base.head_seq);
+                assert!(rx.recv().await.is_none());
+            } else {
+                assert!(!ok, "{status}: must close");
+                assert!(rx.recv().await.is_none(), "{status}: 0 frames");
+            }
+        }
+
+        // (b) observed_acl == sub.acl_epoch with revoked/suspended member closes with 0 frames.
+        for status in ["revoked", "suspended"] {
+            let be = Arc::new(MemoryBackend::new());
+            seed_member(be.as_ref(), "human:bob", "member", "active");
+            let (state, id_acl) = make_gap_acl_fixture(Arc::clone(&be) as Arc<dyn StoreBackend>);
+            let base = catchup_hub(&state).await;
+            put_node(be.as_ref(), "acl:1", &["doc"]);
+            catchup_hub(&state).await;
+            seed_member(be.as_ref(), "human:bob", "member", status);
+            let auth = make_auth_ctx(&state, "human:bob", AuthScope::Peer, Some(id_acl));
+            let mut sub = make_sub(&state, &base, &auth, base.head_seq);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let pol = auth.session.read_policy();
+            let ok = drain_subscriber_once(&state, &pol, &[], &[], None, &mut sub, &tx).await;
+            assert!(!ok, "{status}: must close");
+            drop(tx);
+            assert!(rx.recv().await.is_none(), "{status}: 0 frames");
+        }
+
+        // (c) Post-check acl_epoch() != observed_acl guard when bumped during member liveness.
+        let be = Arc::new(HookBackend::new(1_000));
+        seed_member(&be.inner, "human:bob", "member", "active");
+        let (state, id_acl) = make_gap_acl_fixture(Arc::clone(&be) as Arc<dyn StoreBackend>);
+        let base = catchup_hub(&state).await;
+        put_node(&be.inner, "acl:1", &["doc"]);
+        catchup_hub(&state).await;
+        let auth = make_auth_ctx(&state, "human:bob", AuthScope::Peer, Some(id_acl));
+        let mut sub = make_sub(&state, &base, &auth, base.head_seq);
+        let (gate, entered, release) = make_gate();
+        *be.post_member_get_gate.lock().unwrap() = Some(gate);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let st = state.clone();
+        let pol = auth.session.read_policy();
+        let handle = tokio::spawn(async move {
+            let ok = drain_subscriber_once(&st, &pol, &[], &[], None, &mut sub, &tx).await;
+            (ok, sub)
+        });
+        entered.await.unwrap();
+        let fresh_head = put_node(&be.inner, "n:after-check", &["doc"]);
+        let new_epoch = state.sse_hub.bump_acl_epoch();
+        release.send(()).unwrap();
+        let (ok, sub) = handle.await.unwrap();
+        assert!(ok && sub.cursor == fresh_head && sub.acl_epoch == new_epoch);
+        let (name, id, data) = decode_event(rx.recv().await.unwrap().unwrap()).await;
+        assert_eq!((name.as_str(), id), ("resync", Some(fresh_head)));
+        assert_eq!(data["reason"], "acl_changed");
+        assert_eq!(data["requested_since"], base.head_seq);
+        assert!(rx.recv().await.is_none());
     }
 }
