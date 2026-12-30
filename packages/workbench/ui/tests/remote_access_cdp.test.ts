@@ -333,7 +333,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
               ? ['Tailscale Funnel is enabled; disable public exposure with `tailscale funnel --https=443 off`.']
               : raState === 'cert_pending'
                 ? ['Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns.']
-                : ['Run `imp setup tailscale` on this host.'],
+                : ['Run `imp up --tailscale` on this host.'],
           });
           return;
         }
@@ -634,9 +634,9 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
           };
         })()`);
         assert.equal(copyRes.url, 'https://studio.tail1234.ts.net');
-        assert.equal(copyRes.cli, 'imp setup tailscale --off');
+        assert.equal(copyRes.cli, 'imp down --tailscale-off');
         assert.equal(copyRes.hasToggle, false, 'must never expose a host-mutating Tailscale switch');
-        assert.deepEqual(copyRes.copied, ['https://studio.tail1234.ts.net', 'imp setup tailscale --off']);
+        assert.deepEqual(copyRes.copied, ['https://studio.tail1234.ts.net', 'imp down --tailscale-off']);
 
         // Measure device row density, coarse hit targets, and 0px horizontal overflow.
         const geom = await cdp.evalJs<{

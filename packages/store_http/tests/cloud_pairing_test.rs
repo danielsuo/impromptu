@@ -906,6 +906,31 @@ async fn t_cloud_04_concurrent_first_owner_cas_race_yields_single_winner() {
     );
 
     let backend = Arc::new(MemoryBackend::new());
+    // Pre-claim agent:* cannot squat `store:tailscale_owner_pin` via non-HTTP Store::from_backend.
+    {
+        let direct = impromptu_store::Store::from_backend(Arc::clone(&backend) as Arc<dyn StoreBackend>);
+        let squat_err = direct
+            .commit_as(
+                &impromptu_store::Caller::new("agent:lead"),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(TAILSCALE_OWNER_PIN_NODE_ID.into()),
+                    tags: vec!["system".into(), "auth:tailscale_owner_pin".into()],
+                    owner: impromptu_store::OMITTED_ACTOR.into(),
+                    body: json!({
+                        "owner_login": "attacker@example.com",
+                        "principal": "human:attacker",
+                        "claimed_at_ms": 1,
+                    }),
+                }],
+            )
+            .expect_err("pre-claim agent must not squat tailscale owner pin");
+        assert!(
+            matches!(squat_err, impromptu_store::CommitError::PermissionDenied(_)),
+            "unexpected squat error: {squat_err:?}"
+        );
+        assert_eq!(read_tailscale_owner_pin(backend.as_ref()).unwrap(), None);
+    }
     let dev_store = DeviceAuthStore::open(&auth_dir).unwrap();
     let make_cfg = |sock: &Path, ts: &Path| StoreHttpConfig {
         allow_remote: true,
@@ -1067,6 +1092,28 @@ async fn t_cloud_04_concurrent_first_owner_cas_race_yields_single_winner() {
             tag_tamper.body
         );
     }
+    for reserved_id in ["store:custom", "STORE:TAILSCALE_OWNER_PIN"] {
+        let body = json!({
+            "ops": [{
+                "PutNode": {
+                    "id": reserved_id,
+                    "tags": ["system"],
+                    "owner": winner_principal,
+                    "body": { "owner_login": "attacker@example.com" }
+                }
+            }]
+        })
+        .to_string();
+        let resp = send_raw_unix_http(
+            &serve_sock,
+            &format!(
+                "POST /api/v1/commit HTTP/1.1\r\nHost: imp.tail.ts.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {winner_ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert_eq!(resp.status, 403, "{reserved_id} must 403 via /api/v1/commit: {}", resp.body);
+    }
 
     // Winner stays Owner after server restart; loser & uninvited carol get 403; invited carol
     // gets Peer (never Owner) while cross-domain `carol@evil.example` stays 403.
@@ -1153,6 +1200,97 @@ async fn t_cloud_04_concurrent_first_owner_cas_race_yields_single_winner() {
     assert_eq!(carol_ok.status, 200, "carol body={}", carol_ok.body);
     assert_eq!(carol_ok.json()["principal"], "human:carol");
     assert_eq!(carol_ok.json()["scope"], "peer");
+
+    // Non-HTTP `Store::from_backend` commits by agent:*, Member, Owner, and ScopeToken cannot
+    // rewrite, patch, delete, or retag `TAILSCALE_OWNER_PIN_NODE_ID`.
+    {
+        use impromptu_store::{Caller, CommitError, Store, DEFAULT_SCOPE_ID, OMITTED_ACTOR};
+        let direct = Store::from_backend(Arc::clone(&backend) as Arc<dyn StoreBackend>);
+        let pin_ops = [
+            CommitOp::PutNode {
+                id: Some(TAILSCALE_OWNER_PIN_NODE_ID.into()),
+                tags: vec!["system".into(), "auth:tailscale_owner_pin".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({
+                    "owner_login": "carol@evil.example",
+                    "principal": winner_principal,
+                    "claimed_at_ms": 2,
+                }),
+            },
+            CommitOp::PutNode {
+                id: Some(TAILSCALE_OWNER_PIN_NODE_ID.into()),
+                tags: vec!["system".into(), "auth:tailscale_owner_pin".into()],
+                owner: winner_principal.into(),
+                body: json!({
+                    "owner_login": "carol@evil.example",
+                    "principal": winner_principal,
+                    "claimed_at_ms": 2,
+                }),
+            },
+            CommitOp::PatchNode {
+                id: TAILSCALE_OWNER_PIN_NODE_ID.into(),
+                patch: json!({ "owner_login": "carol@evil.example" }),
+                actor: OMITTED_ACTOR.into(),
+            },
+            CommitOp::DeleteNode {
+                id: TAILSCALE_OWNER_PIN_NODE_ID.into(),
+                actor: OMITTED_ACTOR.into(),
+            },
+            CommitOp::AddTags {
+                id: TAILSCALE_OWNER_PIN_NODE_ID.into(),
+                tags: vec!["note".into()],
+                actor: OMITTED_ACTOR.into(),
+            },
+            CommitOp::RemoveTags {
+                id: TAILSCALE_OWNER_PIN_NODE_ID.into(),
+                tags: vec!["auth:tailscale_owner_pin".into()],
+                actor: OMITTED_ACTOR.into(),
+            },
+        ];
+        for who in ["agent:lead", "human:carol", winner_principal] {
+            let caller = Caller::new(who);
+            for op in &pin_ops {
+                let err = direct
+                    .commit_as(&caller, &[], std::slice::from_ref(op))
+                    .expect_err(&format!("{who} must not mutate pin via {op:?}"));
+                assert!(
+                    matches!(err, CommitError::PermissionDenied(_)),
+                    "{who} {op:?}: {err:?}"
+                );
+            }
+        }
+        let sec = [0x41u8; 32];
+        let winner_caller = Caller::new(winner_principal);
+        direct
+            .create_scope(&winner_caller, DEFAULT_SCOPE_ID, winner_principal)
+            .unwrap();
+        let default_scopes = std::collections::BTreeSet::from([DEFAULT_SCOPE_ID.to_string()]);
+        let tok = direct
+            .mint_scope_token(
+                &sec,
+                winner_principal,
+                default_scopes.clone(),
+                default_scopes,
+                direct.now_ms() + 60_000,
+            )
+            .unwrap();
+        let scoped = direct.with_signed_scope_token(&sec, tok.as_str()).unwrap();
+        for op in &pin_ops {
+            let err = scoped
+                .commit_as(&winner_caller, &[], std::slice::from_ref(op))
+                .expect_err(&format!("ScopeToken must not mutate pin via {op:?}"));
+            assert_eq!(
+                err,
+                CommitError::PermissionDenied(
+                    impromptu_store::policy::OPAQUE_PERMISSION_DENIED.to_string()
+                ),
+                "ScopeToken {op:?}"
+            );
+        }
+        let unchanged = read_tailscale_owner_pin(backend.as_ref()).unwrap().unwrap();
+        assert_eq!(unchanged.owner_login, winner_login);
+        assert_eq!(unchanged.principal, winner_principal);
+    }
 
     // Cross-domain `carol@evil.example` and uninvited loser remain denied (403).
     for denied_ip in ["100.64.3.4", loser_ip] {

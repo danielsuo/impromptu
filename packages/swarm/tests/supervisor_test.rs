@@ -208,7 +208,7 @@ fn sup_cfg(
         max_children: MAX_CHILDREN_PER_PARENT,
         state_root: dir.join("state"),
         default_model: Some("mock/m".into()),
-        child_base_args: vec!["--store".into(), dir.join("store.db").display().to_string()],
+        child_base_args: vec!["--state".into(), dir.join("store.db").display().to_string()],
         persistent: true,
         fast_backoff: true,
         bin_override: Some(bin.to_path_buf()),
@@ -7833,9 +7833,9 @@ async fn m1_3d1_rebind_inproc_child_store_personal_and_team_a_isolation() {
         imp_binary: fake_imp,
         state_dir: Some(tmp.path().join("proc-state")),
         default_process_args: vec![
-            "--store".into(),
+            "--state".into(),
             "postgres://u:pri_secret@127.0.0.1:5432/personal".into(),
-            "--stores".into(),
+            "--states".into(),
             format!("team-a={}", team_a_db.display()),
         ],
         ..SpawnConfig::default()
@@ -7866,8 +7866,8 @@ async fn m1_3d1_rebind_inproc_child_store_personal_and_team_a_isolation() {
         .await
     );
     let pd = fs::read_to_string(&dump_path).unwrap();
-    assert!(pd.contains(&format!("[--store] [{}]", team_a_db.display())), "{pd}");
-    assert!(!pd.contains("pri_secret") && !pd.contains("--stores"), "{pd}");
+    assert!(pd.contains(&format!("[--state] [{}]", team_a_db.display())), "{pd}");
+    assert!(!pd.contains("pri_secret") && !pd.contains("--states"), "{pd}");
     assert!(pd.lines().any(|l| l == "AUTH_SET="), "personal token leaked: {pd}");
     assert!(pd.lines().any(|l| l == "SOCK_SET="), "personal socket leaked: {pd}");
     assert!(pd.lines().any(|l| l == "TARGET_SET="), "personal target leaked: {pd}");
@@ -8678,11 +8678,11 @@ async fn m1_3d1_exited_non_primary_child_binding_clears_while_reload_and_respawn
         state_dir: Some(tmp.path().join("state")),
         parent_sink: Some(exit_sink.clone()),
         default_process_args: vec![
-            "--store".into(),
+            "--state".into(),
             personal_db.to_string_lossy().into_owned(),
-            "--stores".into(),
+            "--states".into(),
             format!("team-a={}", team_a_db.display()),
-            "--stores".into(),
+            "--states".into(),
             format!("team-b={}", team_b_db.display()),
         ],
         ..SpawnConfig::default()
@@ -8804,7 +8804,7 @@ async fn m1_3d1_exited_non_primary_child_binding_clears_while_reload_and_respawn
         "personal prompt leaked to team-a"
     );
     let wp2 = fs::read_to_string(runs_dir.join("worker-proc.2")).unwrap();
-    assert!(wp2.contains(&format!("[--store] [{}]", personal_db.display())), "{wp2}");
+    assert!(wp2.contains(&format!("[--state] [{}]", personal_db.display())), "{wp2}");
     assert!(wp2.lines().any(|l| l == "ORIGIN="), "{wp2}");
 
     // 2. Non-primary spawn colliding with an existing non-deleted (offline) primary actor fails closed.
@@ -8851,7 +8851,7 @@ async fn m1_3d1_exited_non_primary_child_binding_clears_while_reload_and_respawn
     assert!(rel.ok && rel.reloaded == 1, "{rel:?}");
     assert!(wait_for(Duration::from_secs(5), || runs_dir.join("alice--live.2").is_file()).await);
     let r2 = fs::read_to_string(runs_dir.join("alice--live.2")).unwrap();
-    assert!(r2.contains(&format!("[--store] [{}]", team_b_db.display())), "{r2}");
+    assert!(r2.contains(&format!("[--state] [{}]", team_b_db.display())), "{r2}");
     for expected in ["ORIGIN=team-b", "PARENT=alice--lead", "AUTH_SET=", "SOCK_SET=", "TARGET_SET="] {
         assert!(r2.lines().any(|l| l == expected), "missing {expected} in:\n{r2}");
     }
@@ -8919,7 +8919,7 @@ async fn m1_3d1_exited_non_primary_child_binding_clears_while_reload_and_respawn
     assert!(hijack.is_err(), "fresh personal spawn must fail closed during pending team-a respawn");
     assert!(wait_for(Duration::from_secs(5), || runs_dir.join("w-respawn.2").is_file()).await);
     let rs2 = fs::read_to_string(runs_dir.join("w-respawn.2")).unwrap();
-    assert!(rs2.contains(&format!("[--store] [{}]", team_a_db.display())), "{rs2}");
+    assert!(rs2.contains(&format!("[--state] [{}]", team_a_db.display())), "{rs2}");
     assert!(rs2.lines().any(|l| l == "ORIGIN=team-a"), "{rs2}");
     assert!(rs2.lines().any(|l| l == "AUTH_SET="), "{rs2}");
     assert_eq!(personal.head_seq().unwrap(), personal_head, "0 personal writes on team-a respawn");
@@ -9148,11 +9148,11 @@ async fn m1_3i_non_primary_state_dir_checkpoint_isolation_and_restart_continuity
         state_dir: Some(state.clone()),
         parent_sink: Some(exit_sink.clone()),
         default_process_args: vec![
-            "--store".into(),
+            "--state".into(),
             personal_db.to_string_lossy().into_owned(),
-            "--stores".into(),
+            "--states".into(),
             format!("team-a={}", team_a_db.display()),
-            "--stores".into(),
+            "--states".into(),
             format!("team-b={}", team_b_db.display()),
         ],
         ..SpawnConfig::default()
@@ -9676,9 +9676,9 @@ async fn m1_3i_saved_specs_dropped_before_release_and_reload_token_captured_befo
         state_dir: Some(tmp.path().join("state")),
         parent_sink: Some(exit_sink.clone()),
         default_process_args: vec![
-            "--store".into(),
+            "--state".into(),
             personal_db.to_string_lossy().into_owned(),
-            "--stores".into(),
+            "--states".into(),
             format!("team-a={}", team_a_db.display()),
         ],
         ..SpawnConfig::default()
@@ -10168,9 +10168,9 @@ async fn fast_exit_behind_delayed_actor_bridge_after_started_marks_actor_offline
         state_dir: Some(tmp.path().join("state")),
         parent_sink: Some(exit_sink.clone()),
         default_process_args: vec![
-            "--store".into(),
+            "--state".into(),
             personal_db.to_string_lossy().into_owned(),
-            "--stores".into(),
+            "--states".into(),
             format!("team-a={}", team_a_db.display()),
         ],
         ..SpawnConfig::default()

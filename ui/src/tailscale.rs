@@ -447,9 +447,9 @@ fn make_status(
 
 fn tailscale_up_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Run `tailscale up` to sign in, then `imp setup tailscale`."
+        "Run `tailscale up` to sign in, then `imp up --tailscale`."
     } else {
-        "Run `sudo tailscale up` to sign in, then `imp setup tailscale`."
+        "Run `sudo tailscale up` to sign in, then `imp up --tailscale`."
     }
 }
 
@@ -460,10 +460,10 @@ fn daemon_stopped_hint(timed_out: bool) -> Vec<String> {
         ];
     }
     if cfg!(target_os = "macos") {
-        vec!["Open Tailscale.app to start the daemon, then run `imp setup tailscale`.".into()]
+        vec!["Open Tailscale.app to start the daemon, then run `imp up --tailscale`.".into()]
     } else {
         vec![
-            "Start tailscaled (`sudo systemctl enable --now tailscaled`), then run `imp setup tailscale`."
+            "Start tailscaled (`sudo systemctl enable --now tailscaled`), then run `imp up --tailscale`."
                 .into(),
         ]
     }
@@ -472,12 +472,12 @@ fn daemon_stopped_hint(timed_out: bool) -> Vec<String> {
 fn not_installed_hints() -> Vec<String> {
     if cfg!(target_os = "macos") {
         vec![
-            "Install Tailscale from https://tailscale.com/download/mac (and enable the CLI), then run `imp setup tailscale`."
+            "Install Tailscale from https://tailscale.com/download/mac (and enable the CLI), then run `imp up --tailscale`."
                 .into(),
         ]
     } else {
         vec![
-            "Install Tailscale from https://tailscale.com/download/linux, then run `imp setup tailscale`."
+            "Install Tailscale from https://tailscale.com/download/linux, then run `imp up --tailscale`."
                 .into(),
         ]
     }
@@ -523,7 +523,7 @@ fn classify_status_only(
         Some("NeedsMachineAuth") => with_meta(
             RemoteAccessState::NeedsMachineAuth,
             vec![
-                "Approve this machine at https://login.tailscale.com/admin/machines, then run `imp setup tailscale`."
+                "Approve this machine at https://login.tailscale.com/admin/machines, then run `imp up --tailscale`."
                     .into(),
             ],
         ),
@@ -615,21 +615,21 @@ pub(crate) fn classify_running_with_serve(
                 RemoteAccessState::CertPending,
                 vec![
                     "Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns.".into(),
-                    format!("Check certificate readiness with `tailscale cert {host}` or `imp setup tailscale --status`."),
+                    format!("Check certificate readiness with `tailscale cert {host}` or `imp status`."),
                 ],
             )
         } else {
             (
                 RemoteAccessState::Active,
                 vec![
-                    "Pair a phone with `imp pair`, or stop serving with `imp setup tailscale --off`."
+                    "Pair a phone with `imp pair`, or stop serving with `imp down --tailscale-off`."
                         .into(),
                 ],
             )
         }
     } else {
         let mut h = vec![format!(
-            "Run `imp setup tailscale --port {}` to publish over private Tailscale HTTPS.",
+            "Run `imp up --tailscale --port {}` to publish over private Tailscale HTTPS.",
             opts.listen_port
         )];
         if !magic_dns_ok || dns_name.is_none() {
@@ -643,14 +643,14 @@ pub(crate) fn classify_running_with_serve(
 
     if matches!(state, RemoteAccessState::Active | RemoteAccessState::CertPending | RemoteAccessState::FunnelWarning) {
         if !opts.auth_configured {
-            hints.push("Enable `[ui].device_auth = true` (or run `imp setup tailscale`) before sharing on a tailnet.".into());
+            hints.push("Enable `[ui].device_auth = true` (or run `imp up --tailscale`) before sharing on a tailnet.".into());
         }
         if !opts.trusted_proxies_configured {
-            hints.push("Add `127.0.0.1/32` and `::1/128` to `[ui].trusted_proxies` (or re-run `imp setup tailscale`).".into());
+            hints.push("Add `127.0.0.1/32` and `::1/128` to `[ui].trusted_proxies` (or re-run `imp up --tailscale`).".into());
         }
         if let (Some(ref live), Some(ref configured)) = (&https_url, &opts.public_url) {
             if live != configured {
-                hints.push("`[ui].public_url` differs from the active Tailscale HTTPS URL; re-run `imp setup tailscale`.".into());
+                hints.push("`[ui].public_url` differs from the active Tailscale HTTPS URL; re-run `imp up --tailscale`.".into());
             }
         }
     }

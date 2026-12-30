@@ -1204,21 +1204,6 @@ l2_ui = "na"
 l3_e2e = ["imp/tests/headless_test.rs"]
 
 [[feature]]
-id = "cli.emit"
-title = "imp emit command"
-surface = "cli"
-category = "cli"
-tier = "opt_in_keep"
-status = "implemented"
-priority = 2
-paths = ["imp/src/cli/mod.rs"]
-owner_ref = "imp"
-[feature.test_layers]
-l1_unit = ["imp/tests/cli_test.rs", "imp/tests/cli_serve_test.rs"]
-l2_ui = "na"
-l3_e2e = "na"
-
-[[feature]]
 id = "cli.serve"
 title = "imp serve command"
 surface = "cli"
@@ -1249,81 +1234,19 @@ l2_ui = "na"
 l3_e2e = ["imp/tests/self_update_e2e_test.rs"]
 
 [[feature]]
-id = "cli.state"
-title = "imp state Store lifecycle command"
-surface = "cli"
-category = "cli"
-tier = "core_keep"
-status = "implemented"
-priority = 1
-paths = ["imp/src/cli/state.rs"]
-owner_ref = "imp"
-notes = "imp state backup lacks a direct CLI invocation inside imp/tests/."
-[feature.test_layers]
-l1_unit = ["imp/tests/store_http_cli_test.rs", "packages/postgres_store/tests/state_mirror_migrate_test.rs", "packages/postgres_store/tests/backup_test.rs"]
-l2_ui = "na"
-l3_e2e = ["imp/tests/store_seed_e2e_test.rs"]
-
-[[feature]]
-id = "cli.store"
-title = "imp store compatibility alias"
-surface = "cli"
-category = "cli"
-tier = "candidate_cruft"
-status = "implemented"
-priority = 3
-paths = ["imp/src/cli/mod.rs", "imp/src/cli/state.rs"]
-owner_ref = "imp"
-notes = "Compatibility alias for imp state; migrate callers before removal."
-[feature.test_layers]
-l1_unit = ["imp/tests/store_http_cli_test.rs"]
-l2_ui = "na"
-l3_e2e = "na"
-
-[[feature]]
-id = "cli.scope"
-title = "imp scope scoped-state command"
-surface = "cli"
-category = "cli"
-tier = "core_keep"
-status = "implemented"
-priority = 1
-paths = ["imp/src/cli/scope.rs"]
-owner_ref = "imp"
-[feature.test_layers]
-l1_unit = ["imp/tests/scoped_state_runner_test.rs", "packages/store/tests/scoped_state_test.rs", "packages/store_http/tests/scoped_state_http_test.rs"]
-l2_ui = "na"
-l3_e2e = "na"
-
-[[feature]]
-id = "cli.agent"
-title = "imp agent runner command"
+id = "cli.down"
+title = "imp down stop and teardown command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["imp/src/cli/mod.rs"]
+paths = ["imp/src/cli/lifecycle.rs", "imp/src/cli/mod.rs"]
 owner_ref = "imp"
 [feature.test_layers]
-l1_unit = ["imp/tests/agent_http_test.rs"]
+l1_unit = ["imp/tests/supervise_update_test.rs"]
 l2_ui = "na"
-l3_e2e = ["imp/tests/agent_command_e2e_test.rs", "imp/tests/triad_e2e_test.rs"]
-
-[[feature]]
-id = "cli.ui"
-title = "imp ui server and asset subcommands"
-surface = "cli"
-category = "cli"
-tier = "core_keep"
-status = "implemented"
-priority = 0
-paths = ["imp/src/cli/ui.rs"]
-owner_ref = "imp"
-[feature.test_layers]
-l1_unit = ["imp/tests/cli_ui_test.rs", "ui/tests/static_host_test.rs"]
-l2_ui = "na"
-l3_e2e = ["imp/tests/triad_e2e_test.rs"]
+l3_e2e = ["imp/tests/self_update_e2e_test.rs"]
 
 [[feature]]
 id = "cli.pkg"
@@ -1371,21 +1294,6 @@ l2_ui = "na"
 l3_e2e = "na"
 
 [[feature]]
-id = "cli.setup"
-title = "imp setup wizard and plugin setup command"
-surface = "cli"
-category = "cli"
-tier = "core_keep"
-status = "implemented"
-priority = 1
-paths = ["imp/src/cli/setup.rs"]
-owner_ref = "imp"
-[feature.test_layers]
-l1_unit = ["imp/tests/cli_setup_test.rs", "imp/tests/plugin_setup_cli_test.rs"]
-l2_ui = "na"
-l3_e2e = "na"
-
-[[feature]]
 id = "cli.pair"
 title = "imp pair device pairing command"
 surface = "cli"
@@ -1409,21 +1317,6 @@ tier = "core_keep"
 status = "implemented"
 priority = 1
 paths = ["imp/src/cli/secret.rs"]
-owner_ref = "imp"
-[feature.test_layers]
-l1_unit = ["imp/tests/plugin_setup_cli_test.rs"]
-l2_ui = "na"
-l3_e2e = "na"
-
-[[feature]]
-id = "cli.doctor"
-title = "imp doctor diagnostics command"
-surface = "cli"
-category = "cli"
-tier = "core_keep"
-status = "implemented"
-priority = 2
-paths = ["imp/src/cli/mod.rs"]
 owner_ref = "imp"
 [feature.test_layers]
 l1_unit = ["imp/tests/plugin_setup_cli_test.rs"]

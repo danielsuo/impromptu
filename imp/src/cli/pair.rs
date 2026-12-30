@@ -395,13 +395,13 @@ pub fn validate_pairing_base_url(raw: &str) -> Result<(String, PairHostKind), St
         match kind {
             PairHostKind::Tailscale => {
                 return Err(
-                    "HTTPS is required for Tailscale hosts (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net, *.beta.tailscale.net); run 'imp setup tailscale' or pass an https:// URL"
+                    "HTTPS is required for Tailscale hosts (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net, *.beta.tailscale.net); run 'imp up --tailscale' or pass an https:// URL"
                         .to_string(),
                 );
             }
             PairHostKind::Public => {
                 return Err(
-                    "HTTPS is required for public server hosts (cleartext http:// is allowed only on local LAN or loopback); pass an https:// URL or run 'imp setup tailscale'"
+                    "HTTPS is required for public server hosts (cleartext http:// is allowed only on local LAN or loopback); pass an https:// URL or run 'imp up --tailscale'"
                         .to_string(),
                 );
             }
@@ -540,14 +540,14 @@ fn build_loopback_hints(base_url: &str, ips: &DiscoveredHostIps) -> Vec<String> 
         .unwrap_or((7700, String::new()));
     if let Some(ts_ip) = ips.tailscale.first() {
         hints.push(format!(
-            "Tailscale detected ({ts_ip}; HTTPS required): run 'imp setup tailscale --pair'"
+            "Tailscale detected ({ts_ip}; HTTPS required): run 'imp up --tailscale --pair'"
         ));
     } else {
-        hints.push("Private HTTPS (recommended): run 'imp setup tailscale --pair'".to_string());
+        hints.push("Private HTTPS (recommended): run 'imp up --tailscale --pair'".to_string());
     }
     for ip in ips.lan.iter().take(3) {
         hints.push(format!(
-            "Local LAN: run 'imp setup --url http://{ip}:{port}{base_path}' (or 'imp pair --url http://{ip}:{port}{base_path}' once bound)"
+            "Local LAN: run 'imp up --setup --url http://{ip}:{port}{base_path}' (or 'imp pair --url http://{ip}:{port}{base_path}' once bound)"
         ));
     }
     hints.push("Custom public HTTPS URL: run 'imp pair --url https://<host>'".to_string());
@@ -716,7 +716,7 @@ pub(crate) fn render_pair_card_text(
         }
         QrDisplay::SuppressedLoopback { hints } => {
             buf.push_str(
-                "2. Phone QR withheld for loopback URL (run 'imp setup' or pass --url <URL>; pass --qr only for local/simulator testing).\n",
+                "2. Phone QR withheld for loopback URL (run 'imp up --setup' or pass --url <URL>; pass --qr only for local/simulator testing).\n",
             );
             for hint in hints {
                 buf.push_str(&format!("   - {hint}\n"));
@@ -880,11 +880,11 @@ fn create_and_render_pairing_with_caps(
             if te.is_human() {
                 eprintln!(
                     "{}",
-                    te.warn_line("[ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp setup' / 'imp setup tailscale') so imp ui accepts paired devices.")
+                    te.warn_line("[ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp up --setup' / 'imp up --tailscale') so imp ui accepts paired devices.")
                 );
             } else {
                 eprintln!(
-                    "[imp-pair] note: [ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp setup' / 'imp setup tailscale') so imp ui accepts paired devices."
+                    "[imp-pair] note: [ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp up --setup' / 'imp up --tailscale') so imp ui accepts paired devices."
                 );
             }
         }

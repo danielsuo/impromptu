@@ -1,11 +1,10 @@
-//! Local turn execution (`imp run`), event emission (`imp emit`), and `--stdio` `event/emit` RPC loop.
+//! Local turn execution (`imp run`) and legacy `imp serve` net-plugin dispatch.
 
 use crate::cli::{EngineCommand, OutputFormat};
 use crate::event_router::{load_net_config, serve_via_net_plugin};
 use crate::EngineRunOpts;
 use impromptu_core::{lock_or_recover, Context, Event, EventQueue, Func, Output};
-use impromptu_core::plugin::{EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
-use impromptu_core::rpc::{validate_json_schema, RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_core::rpc::validate_json_schema;
 use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +13,6 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tokio::io::BufReader;
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -117,17 +115,6 @@ pub struct RunOpts<'a> {
     pub keep_alive: bool,
     pub idle_timeout_ms: Option<u64>,
     pub output_schema: Option<Value>,
-    pub fmt: OutputFormat,
-}
-
-pub struct EmitOpts {
-    pub kind: Option<String>,
-    pub payload: Option<String>,
-    pub target: Option<String>,
-    pub targets: Vec<String>,
-    pub priority: i32,
-    pub delay_ms: Option<u64>,
-    pub stdio: bool,
     pub fmt: OutputFormat,
 }
 
@@ -304,141 +291,6 @@ pub async fn run_agent_loop(ctx: &mut Context, opts: RunOpts<'_>) -> Result<(), 
     emit_run_outcome(fmt, &outcome)
 }
 
-pub async fn run_emit_cmd(ctx: &mut Context, opts: EmitOpts) -> Result<(), String> {
-    let EmitOpts { kind, payload, target, targets, priority, delay_ms, stdio, fmt } = opts;
-    if stdio {
-        return serve_stdio_events(ctx).await;
-    }
-    let kind = kind
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "emit requires --kind <kind> (or --stdio)".to_string())?;
-    let val = match payload.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => serde_json::from_str::<Value>(raw)
-            .map_err(|e| format!("invalid --payload JSON: {e}"))?,
-        None => json!({}),
-    };
-    let ev = Event::new(kind, val).with_priority(priority);
-    let mut explicit: Vec<String> =
-        targets.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    if let Some(t) = target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !explicit.iter().any(|x| x == t) {
-            explicit.push(t.to_string());
-        }
-    }
-
-    if let Some(ms) = delay_ms.filter(|&d| d > 0) {
-        tokio::time::sleep(Duration::from_millis(ms)).await;
-    }
-
-    let mut remote = Vec::new();
-    let mut self_count = 0usize;
-    for t in explicit {
-        if t.eq_ignore_ascii_case("self") {
-            self_count += 1;
-        } else {
-            remote.push(t);
-        }
-    }
-    if remote.is_empty() && self_count == 0 {
-        self_count = 1;
-    }
-
-    let mut receipts = Vec::new();
-    if !remote.is_empty() {
-        let refs: Vec<&str> = remote.iter().map(String::as_str).collect();
-        receipts.extend(
-            ctx.emit_router()
-                .emit(
-                    ev.clone(),
-                    Some(refs.as_slice()),
-                    ctx.turn_state().turns,
-                    ctx.state_fn(),
-                    None,
-                )
-                .await?,
-        );
-    }
-    if self_count > 0 {
-        let queue = ctx.event_queue.get_or_insert_with(EventQueue::default).clone();
-        for _ in 0..self_count {
-            queue.push(ev.clone());
-        }
-        queue.push(Event::new("shutdown", Value::Null));
-        let _ = ctx.run().await?;
-        for _ in 0..self_count {
-            receipts.push(impromptu_core::emit::EmitReceipt {
-                target: "self".into(),
-                status: impromptu_core::emit::EmitStatus::Queued,
-            });
-        }
-    }
-
-    match fmt {
-        OutputFormat::Text => {
-            for r in &receipts {
-                println!("{:?} -> {}", r.status, r.target);
-            }
-        }
-        OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string(&json!({"ok": true, "receipts": receipts}))
-                    .map_err(|e| e.to_string())?
-            );
-        }
-        OutputFormat::Jsonl => {
-            println!(
-                "{}",
-                serde_json::to_string(
-                    &json!({"event": "emit.done", "ok": true, "receipts": receipts})
-                )
-                .map_err(|e| e.to_string())?
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn serve_stdio_events(ctx: &mut Context) -> Result<(), String> {
-    let router = ctx.emit_router().clone();
-    let state = ctx.state_fn();
-
-    let mut reg = RpcRegistry::new();
-    reg.register_rpc(METHOD_AGENT_PING, |_: Value| async { Ok(json!({"ok": true})) })?;
-    reg.register_rpc(METHOD_EVENT_EMIT, move |mut msg: EmitMsg| {
-        let (router, state) = (router.clone(), state.clone());
-        async move {
-            let targets = std::mem::take(&mut msg.targets);
-            let ev = msg.into_event().map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
-            let refs: Vec<&str> = targets.iter().map(String::as_str).collect();
-            router
-                .emit(ev, (!refs.is_empty()).then_some(refs.as_slice()), 0, state, None)
-                .await
-                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-            Ok(json!({"ok": true}))
-        }
-    })?;
-
-    let reg_slot = Arc::new(Mutex::new(Some(reg)));
-    ctx.source(move |sink, stop| {
-        let reg = lock_or_recover(&reg_slot).take();
-        async move {
-            let Some(reg) = reg else { return };
-            let peer = RpcPeer::spawn(BufReader::new(tokio::io::stdin()), tokio::io::stdout(), reg);
-            tokio::select! {
-                _ = stop.cancelled() => { peer.close(); }
-                _ = peer.wait_closed() => {
-                    sink.push(Event::new("shutdown", Value::Null));
-                }
-            }
-            peer.wait_closed().await;
-        }
-    });
-
-    ctx.run().await.map(|_| ())
-}
-
 pub async fn dispatch_engine_command(
     cmd: EngineCommand,
     ctx: &mut Context,
@@ -471,31 +323,6 @@ pub async fn dispatch_engine_command(
                     keep_alive,
                     idle_timeout_ms,
                     output_schema: opts.output_schema,
-                    fmt: opts.output_format,
-                },
-            )
-            .await
-        }
-        EngineCommand::Emit {
-            kind,
-            payload,
-            target,
-            targets,
-            priority,
-            delay_ms,
-            bearer_token_env: _,
-            stdio,
-        } => {
-            run_emit_cmd(
-                ctx,
-                EmitOpts {
-                    kind,
-                    payload,
-                    target,
-                    targets,
-                    priority,
-                    delay_ms,
-                    stdio,
                     fmt: opts.output_format,
                 },
             )

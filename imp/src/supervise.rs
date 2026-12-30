@@ -61,7 +61,7 @@ pub struct UpArgs {
     /// Detach into the background once the triad reaches `/readyz == 200`.
     #[arg(short = 'd', long, conflicts_with = "supervised")]
     pub detach: bool,
-    /// Local loopback TCP port for `imp ui` (defaults to [ui].port or 7700; 0 picks an ephemeral port).
+    /// Local loopback TCP port for the web UI (defaults to [ui].port or 7700; 0 picks an ephemeral port).
     #[arg(long, value_name = "PORT")]
     pub port: Option<u16>,
     /// Override supervisor state/data directory (defaults to `$XDG_STATE_HOME/impromptu`).
@@ -70,7 +70,7 @@ pub struct UpArgs {
     /// Install/update and start the OS user background service (`systemd`/`launchd`).
     #[arg(long, conflicts_with_all = ["supervised", "detach"])]
     pub service: bool,
-    /// Expose loopback `imp ui` over private Tailscale HTTPS (`tailscale serve`).
+    /// Expose the loopback web UI over private Tailscale HTTPS (`tailscale serve`).
     #[arg(long)]
     pub tailscale: bool,
     /// Tailscale Serve HTTPS port used with `--tailscale` (defaults to 443).
@@ -88,6 +88,15 @@ pub struct UpArgs {
     /// Print planned actions without starting processes or modifying the host.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
+    /// Initialize config/state (or apply `--tailscale`) without starting the triad (installer/CI).
+    #[arg(long = "init-only", hide = true, conflicts_with_all = ["supervised", "detach", "service", "setup"])]
+    pub init_only: bool,
+    /// Phone-reachable server base URL forwarded to `--setup`.
+    #[arg(long, hide = true, value_name = "URL", requires = "setup")]
+    pub url: Option<String>,
+    /// Replace an existing conflicting Tailscale Serve mapping when used with `--tailscale`.
+    #[arg(long, hide = true, requires = "tailscale")]
+    pub force: bool,
 }
 
 /// Resolved filesystem layout for `imp up`, zero-config bootstrap, slots, and WAL.
@@ -1110,7 +1119,7 @@ impl SuperviseRunner {
         )?;
         if !is_loopback_host(&layout.ui_bind) {
             return Err(format!(
-                "refusing `imp up` quick-start bind on non-loopback '{}' (run `imp setup tailscale` or bind 127.0.0.1)",
+                "refusing `imp up` quick-start bind on non-loopback '{}' (run `imp up --tailscale` or bind 127.0.0.1)",
                 layout.ui_bind
             ));
         }
@@ -1132,12 +1141,13 @@ impl SuperviseRunner {
         if let Some(ref cfg) = self.layout.config_path {
             cmd.arg("--config").arg(cfg);
         }
-        cmd.arg("--store")
-            .arg(&self.layout.store_path)
-            .arg("--output-format")
+        let state_flag = if triad::binary_supports_state_flag(&exe) { "--state" } else { "--store" };
+        cmd.arg("--output-format")
             .arg("jsonl")
             .arg("up")
             .arg("--supervised")
+            .arg(state_flag)
+            .arg(&self.layout.store_path)
             .arg("--data-dir")
             .arg(&self.layout.state_dir)
             .arg("--port")

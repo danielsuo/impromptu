@@ -325,9 +325,9 @@ async function startProxiedImpServer(
   const srv: ChildProcess = spawn(
     impBin,
     [
-      'ui',
+      'serve', 'ui',
       '--config', cfgPath,
-      '--store', join(tmp, 'data', 'store.db'),
+      '--state', join(tmp, 'data', 'store.db'),
       '--bind', '127.0.0.1',
       '--port', String(upstreamPort),
       ...extraArgs,

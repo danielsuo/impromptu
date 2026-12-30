@@ -206,7 +206,7 @@ pub fn is_valid_static_store_id(id: &str) -> bool {
 
 fn parse_store_kv(raw: &str) -> Result<(String, String), String> {
     let Some((raw_id, raw_url)) = raw.split_once('=') else {
-        return Err("--store requires <id>=<url> syntax (missing '=')".into());
+        return Err("--endpoint requires <id>=<url> syntax (missing '=')".into());
     };
     let id = raw_id.trim();
     if !is_valid_static_store_id(id) {
@@ -216,14 +216,14 @@ fn parse_store_kv(raw: &str) -> Result<(String, String), String> {
     }
     let url = raw_url.trim();
     if url.is_empty() {
-        return Err(format!("--store '{id}=' requires a non-empty http(s) URL"));
+        return Err(format!("--endpoint '{id}=' requires a non-empty http(s) URL"));
     }
     Ok((id.to_string(), url.to_string()))
 }
 
 #[cfg(all(feature = "pkg-postgres-store", feature = "pkg-store-http"))]
 fn validate_store_url(id: &str, raw_url: &str) -> Result<String, String> {
-    validate_argv_url_no_password("--store", raw_url, STORE_TOKEN_ENV_HINT)?;
+    validate_argv_url_no_password("--endpoint", raw_url, STORE_TOKEN_ENV_HINT)?;
     let normalized = validate_http_base_url(raw_url).map_err(|e| {
         format!(
             "store '{id}' invalid URL: {}",
@@ -236,7 +236,7 @@ fn validate_store_url(id: &str, raw_url: &str) -> Result<String, String> {
 #[cfg(not(all(feature = "pkg-postgres-store", feature = "pkg-store-http")))]
 fn validate_store_url(_id: &str, _raw_url: &str) -> Result<String, String> {
     Err(crate::cli::missing_provider_error(
-        "ui --store",
+        "serve ui --endpoint",
         "contract:store@1",
         "pkg-store-http, pkg-postgres-store",
     ))
@@ -265,7 +265,7 @@ pub fn extract_http_origin(url_str: &str) -> Result<String, String> {
 #[cfg(not(feature = "pkg-store-http"))]
 pub fn extract_http_origin(_url_str: &str) -> Result<String, String> {
     Err(crate::cli::missing_provider_error(
-        "ui --store",
+        "serve ui --endpoint",
         "contract:store@1",
         "pkg-store-http",
     ))
@@ -543,7 +543,7 @@ pub fn resolve_static_ui_plan(
 
     if args.same_origin_proxy && stores.is_empty() {
         return Err(
-            "--same-origin-proxy requires at least one configured --store <id>=<url> or --ui-config store"
+            "--same-origin-proxy requires at least one configured --endpoint <id>=<url> or --ui-config store"
                 .into(),
         );
     }
@@ -557,12 +557,12 @@ pub fn resolve_static_ui_plan(
         .map(|raw_def| {
             if !is_valid_static_store_id(raw_def) {
                 return Err(format!(
-                    "invalid --default-store '{raw_def}': expected [a-z0-9][a-z0-9_-]*"
+                    "invalid --default-state '{raw_def}': expected [a-z0-9][a-z0-9_-]*"
                 ));
             }
             if !stores.iter().any(|s| s.id == raw_def) {
                 return Err(format!(
-                    "--default-store '{raw_def}' does not match any configured store"
+                    "--default-state '{raw_def}' does not match any configured store"
                 ));
             }
             Ok(raw_def.to_string())
@@ -663,7 +663,7 @@ mod tests {
             .unwrap_err()
             .contains("duplicate store id"));
 
-        // Unknown --default-store rejected.
+        // Unknown --default-state rejected.
         let bad_def = UiCliArgs {
             listen: Some("127.0.0.1:0".into()),
             store: vec!["alpha=http://127.0.0.1:7710".into()],

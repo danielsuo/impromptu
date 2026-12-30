@@ -61,12 +61,22 @@ pub(crate) const HOST_SEAL_KEY_NODE_ID: &str = "system:host_seal_key";
 pub(super) const HOST_SEAL_KEY_WRITER_PRINCIPAL: &str = "agent:lead";
 /// Prefix reserved for host/system nodes excluded from the `Guest` owner-read fallback.
 const SYSTEM_NODE_ID_PREFIX: &str = "system:";
+/// Prefix reserved for Store control-plane nodes (`store:meta` is `Owner`/`store`-writable; all
+/// other `store:*` nodes are reserved strictly for `STORE_PRINCIPAL`).
+pub(super) const STORE_NODE_ID_PREFIX: &str = "store:";
+
+/// Returns `true` when `id` (trimmed) is a `store:*` node other than `store:meta`, reserved
+/// strictly for `STORE_PRINCIPAL`.
+pub(super) fn is_store_only_node_id(id: &str) -> bool {
+    let clean = id.trim();
+    clean.starts_with(STORE_NODE_ID_PREFIX) && clean != super::STORE_META_NODE_ID
+}
 
 /// Returns `true` when `id` (trimmed) names a global control-plane node that no `ScopeToken` may
-/// mutate (`store:meta`, `system:maintenance`, `system:host_seal_key`, or [`ALL_POLICY_NODE_IDS`]).
+/// mutate (`store:*`, `system:maintenance`, `system:host_seal_key`, or [`ALL_POLICY_NODE_IDS`]).
 pub(crate) fn is_global_control_plane_node_id(id: &str) -> bool {
     let clean = id.trim();
-    clean == super::STORE_META_NODE_ID
+    clean.starts_with(STORE_NODE_ID_PREFIX)
         || clean == crate::command_loop::SYSTEM_MAINTENANCE_NODE_ID
         || clean == HOST_SEAL_KEY_NODE_ID
         || is_declarative_policy_node_id(clean)
@@ -81,14 +91,16 @@ pub(crate) fn is_store_members_table_name(table: &str) -> bool {
 
 /// Returns `true` when a `Guest` with `guest_allow_read_own_node` enabled may read `node_id` via
 /// self-identity (`clean == principal`) or the `owner == principal` fallback (excluding
-/// `system:`-prefixed node IDs from the owner fallback).
+/// `system:`-prefixed and non-`store:meta` `store:`-prefixed node IDs from the owner fallback).
 pub(super) fn guest_can_read_own_node(node_id: &str, node_owner: &str, principal: &str) -> bool {
     let clean = node_id.trim();
     if clean == principal {
         return true;
     }
     let bare = clean.strip_prefix("node:").unwrap_or(clean).trim();
-    !bare.starts_with(SYSTEM_NODE_ID_PREFIX) && node_owner.trim() == principal
+    !bare.starts_with(SYSTEM_NODE_ID_PREFIX)
+        && !is_store_only_node_id(bare)
+        && node_owner.trim() == principal
 }
 
 /// Returns `true` strictly when `principal` is `agent:lead` accessing its own

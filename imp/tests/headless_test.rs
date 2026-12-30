@@ -1,5 +1,5 @@
 //! Integration tests for headless I/O (`--output-format text|json|jsonl`, `--output-schema`,
-//! remote HTTP `/events`, `emit --stdio` JSONL loops, and resume/fork tape recording).
+//! remote HTTP `/events`, and resume/fork tape recording).
 
 use agent_test_common as common;
 use clap::Parser;
@@ -9,19 +9,12 @@ mod role_inheritance_test;
 
 use common::{
     agent_cmd, find_tapes, oss_plugins_toml, parse_jsonl, parse_run_outcome, read_tape_summary,
-    run_agent_ok, run_cfg_ok, write_exec_model_config, write_file, MockModel,
+    run_agent_ok, run_cfg_ok, write_exec_model_config, write_file,
 };
 use impromptu_core::Context;
-use impromptu::runtime::plugin_fs::load_plugins_from_roots;
-use impromptu_core::plugin::{Capability, CapabilitySet, EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
-use impromptu_turn::plugin::ExecPlugins;
-use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use serde_json::json;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::BufReader;
-use tokio::process::Command as TokioCommand;
 
 async fn assert_offline_replay(dir: &Path, cfg: &Path, tape: &Path) {
     let _ = (std::fs::remove_file(dir.join("model.sh")), std::fs::remove_file(cfg));
@@ -113,196 +106,6 @@ async fn imp_output_schema_inline_and_file_enforces_structured_return_output() {
 }
 
 #[tokio::test] // allow_core_test
-async fn imp_emit_target_http_delivers_event_and_emits_json() {
-    let saw_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sd2 = saw_done.clone();
-    let mock = Arc::new(MockModel::scripted(vec![Ok(impromptu_turn::ModelReply {
-        text: "sum=9".into(),
-        ..Default::default()
-    })]));
-    let mut srv_c = Context::with_model(mock.clone());
-    impromptu::Turn::default().register(&mut srv_c);
-    srv_c.on("test.done", ["turn.done"], move |_, _| {
-        sd2.store(true, std::sync::atomic::Ordering::Release);
-        async { Ok(impromptu_core::Output::default()) }
-    });
-    let mut spec = load_plugins_from_roots(&[common::find_plugin_manifest("net")
-        .parent()
-        .unwrap()
-        .to_path_buf()])
-    .unwrap()
-    .into_iter()
-    .find(|s| s.name == "net")
-    .unwrap();
-    spec.allowed = CapabilitySet([Capability::EventsEmit].into_iter().collect());
-    let mut exec = ExecPlugins::from_specs(vec![spec]);
-    exec.prepare().await.unwrap();
-    let bound = exec
-        .plugin_proxy("net")
-        .unwrap()
-        .call_rpc(
-            "net/serve",
-            json!({"http_listen": "127.0.0.1:0", "bearer_token": "tok-h"}),
-            Some(std::time::Duration::from_secs(5)),
-        )
-        .await
-        .unwrap();
-    let addr = bound["http_addr"].as_str().expect("http_addr").to_string();
-    exec.register(&mut srv_c);
-    let cancel = srv_c.cancel.clone();
-    let srv_task = tokio::spawn(async move { srv_c.run().await });
-
-    let (url, tmp) = (format!("http://{addr}/events"), tempfile::tempdir().unwrap());
-    let (st, h) = (tmp.path().join("st"), tmp.path().to_path_buf());
-    let out = tokio::task::spawn_blocking(move || {
-        let out = agent_cmd(&h, &st)
-            .env("IMP_TEST_EMIT_TOK", "tok-h")
-            .args([
-                "--output-format=json",
-                "emit",
-                "--kind=external",
-                "--payload",
-                r#"{"source":"cli","text":"4+5"}"#,
-                "--target",
-                &url,
-                "--bearer-token-env=IMP_TEST_EMIT_TOK",
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
-        out
-    })
-    .await
-    .unwrap();
-    for _ in 0..80 {
-        if saw_done.load(std::sync::atomic::Ordering::Acquire) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    cancel.cancel();
-    let _ = srv_task.await;
-    let resp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(resp["ok"], json!(true), "emit resp={resp:?}");
-    assert!(saw_done.load(std::sync::atomic::Ordering::Acquire), "target did not run turn");
-}
-
-#[tokio::test] // allow_core_test
-async fn imp_emit_target_self_and_delay_ms_work_on_local_and_http_targets() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (h, st) = (tmp.path(), tmp.path().join("st"));
-    let log_file = h.join("self_emit.log");
-    let cfg = write_exec_model_config(
-        h,
-        &format!("cat >> \"{}\"\nprintf '{{\"text\":\"self-ok\"}}\\n'\n", log_file.display()),
-    );
-
-    let (h_c, st_c, cfg_c) = (h.to_path_buf(), st.clone(), cfg.clone());
-    let self_out = tokio::task::spawn_blocking(move || {
-        run_cfg_ok(
-            &h_c,
-            &st_c,
-            &cfg_c,
-            "json",
-            &[
-                "emit",
-                "--kind",
-                "external",
-                "--payload",
-                r#"{"source":"cli","text":"self-hello"}"#,
-                "--target",
-                "self",
-                "--delay-ms",
-                "40",
-            ],
-        )
-    })
-    .await
-    .unwrap();
-    let self_resp: serde_json::Value = serde_json::from_slice(&self_out.stdout).unwrap();
-    assert_eq!(self_resp["ok"], json!(true), "self_resp={self_resp:?}");
-    assert_eq!(self_resp["receipts"][0]["target"], json!("self"));
-    let logged = std::fs::read_to_string(&log_file).unwrap();
-    assert!(logged.contains("self-hello"), "logged={logged}");
-
-    // Remote HTTP target with --delay-ms must sleep and deliver before exiting.
-    let saw_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sd2 = saw_done.clone();
-    let mock = Arc::new(MockModel::scripted(vec![Ok(impromptu_turn::ModelReply {
-        text: "delayed-ok".into(),
-        ..Default::default()
-    })]));
-    let mut srv_c = Context::with_model(mock);
-    impromptu::Turn::default().register(&mut srv_c);
-    srv_c.on("test.done", ["turn.done"], move |_, _| {
-        sd2.store(true, std::sync::atomic::Ordering::Release);
-        async { Ok(impromptu_core::Output::default()) }
-    });
-    let mut spec = load_plugins_from_roots(&[common::find_plugin_manifest("net")
-        .parent()
-        .unwrap()
-        .to_path_buf()])
-    .unwrap()
-    .into_iter()
-    .find(|s| s.name == "net")
-    .unwrap();
-    spec.allowed = CapabilitySet([Capability::EventsEmit].into_iter().collect());
-    let mut exec = ExecPlugins::from_specs(vec![spec]);
-    exec.prepare().await.unwrap();
-    let bound = exec
-        .plugin_proxy("net")
-        .unwrap()
-        .call_rpc(
-            "net/serve",
-            json!({"http_listen": "127.0.0.1:0", "bearer_token": "tok-d"}),
-            Some(std::time::Duration::from_secs(5)),
-        )
-        .await
-        .unwrap();
-    let addr = bound["http_addr"].as_str().expect("http_addr").to_string();
-    exec.register(&mut srv_c);
-    let cancel = srv_c.cancel.clone();
-    let srv_task = tokio::spawn(async move { srv_c.run().await });
-
-    let url = format!("http://{addr}/events");
-    let (h_r, st_r) = (h.to_path_buf(), st.clone());
-    let t0 = std::time::Instant::now();
-    let http_out = tokio::task::spawn_blocking(move || {
-        let out = agent_cmd(&h_r, &st_r)
-            .env("IMP_TEST_EMIT_TOK", "tok-d")
-            .args([
-                "--output-format=json",
-                "emit",
-                "--kind=external",
-                "--payload",
-                r#"{"source":"cli","text":"delayed-http"}"#,
-                "--target",
-                &url,
-                "--bearer-token-env=IMP_TEST_EMIT_TOK",
-                "--delay-ms=60",
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
-        out
-    })
-    .await
-    .unwrap();
-    assert!(t0.elapsed() >= std::time::Duration::from_millis(50));
-    for _ in 0..80 {
-        if saw_done.load(std::sync::atomic::Ordering::Acquire) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    cancel.cancel();
-    let _ = srv_task.await;
-    let http_resp: serde_json::Value = serde_json::from_slice(&http_out.stdout).unwrap();
-    assert_eq!(http_resp["ok"], json!(true), "http_resp={http_resp:?}");
-    assert!(saw_done.load(std::sync::atomic::Ordering::Acquire), "delayed target did not run");
-}
-
-#[tokio::test] // allow_core_test
 async fn imp_run_text_format_routes_through_custom_turn_driver() {
     struct TestDriver(Arc<std::sync::atomic::AtomicBool>);
     impl impromptu_core::RunDriver for TestDriver {
@@ -353,53 +156,6 @@ async fn imp_run_text_format_routes_through_custom_turn_driver() {
     .await
     .unwrap();
     assert!(hit.load(std::sync::atomic::Ordering::Acquire), "turn_driver was bypassed");
-}
-
-#[tokio::test] // allow_core_test
-async fn stdio_single_multiline_pretty_and_persistent_jsonl_requests() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (h, st) = (tmp.path(), tmp.path().join("st"));
-    let log_file = h.join("stdio_model.log");
-    let cfg = write_exec_model_config(
-        h,
-        &format!("cat >> \"{}\"\nprintf '{{\"text\":\"stdio-ok\"}}\\n'\n", log_file.display()),
-    );
-
-    let mut c = agent_cmd(h, &st);
-    c.args(["--config", &cfg.display().to_string(), "emit", "--stdio"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let mut ch = TokioCommand::from(c).kill_on_drop(true).spawn().unwrap();
-    let (stdin, stdout) = (ch.stdin.take().unwrap(), BufReader::new(ch.stdout.take().unwrap()));
-    let peer = RpcPeer::spawn(stdout, stdin, RpcRegistry::new());
-
-    let ping: serde_json::Value =
-        peer.call_typed(METHOD_AGENT_PING, &serde_json::Value::Null, None, None).await.unwrap();
-    assert_eq!(ping["ok"], json!(true));
-
-    for text in ["alpha", "beta"] {
-        let msg = EmitMsg {
-            kind: "external".into(),
-            payload: json!({"source": "stdio", "text": text}),
-            ..Default::default()
-        };
-        let r: serde_json::Value =
-            peer.call_typed(METHOD_EVENT_EMIT, &msg, None, None).await.unwrap();
-        assert_eq!(r["ok"], json!(true));
-    }
-    for _ in 0..80 {
-        let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
-        if logged.contains("alpha") && logged.contains("beta") {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    peer.close();
-    peer.wait_closed().await;
-    drop(peer);
-    assert!(ch.wait().await.unwrap().success());
-    let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
-    assert!(logged.contains("alpha") && logged.contains("beta"), "logged={logged}");
 }
 
 fn models_table_spec() -> impromptu_store::orm::TableSpec {
@@ -603,7 +359,7 @@ async fn imp_routes_gemini_provider_through_gemini_plugin_with_thinking_config()
                 &st,
                 &cfg,
                 "json",
-                &["--store", &db_str, "run", "--model", "gemini/gemini-2.5-flash", "-p", "hi"],
+                &["--state", &db_str, "run", "--model", "gemini/gemini-2.5-flash", "-p", "hi"],
             )
         }
     })
@@ -821,7 +577,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
     );
     let out = tokio::task::spawn_blocking({
         let (h, st, cfg, db_str) = (h.to_path_buf(), st.clone(), cfg.clone(), db_str.clone());
-        move || run_cfg_ok(&h, &st, &cfg, "json", &["--store", &db_str, "run", "-p", "hi"])
+        move || run_cfg_ok(&h, &st, &cfg, "json", &["--state", &db_str, "run", "-p", "hi"])
     })
     .await
     .unwrap();
@@ -847,7 +603,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
                 .args([
                     "--config",
                     &cfg.display().to_string(),
-                    "--store",
+                    "--state",
                     &db_str,
                     "--output-format",
                     "json",
@@ -878,7 +634,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
                 .args([
                     "--config",
                     &cfg.display().to_string(),
-                    "--store",
+                    "--state",
                     &db_str,
                     "--output-format",
                     "json",
@@ -908,7 +664,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
                 .args([
                     "--config",
                     &cfg.display().to_string(),
-                    "--store",
+                    "--state",
                     &db_str,
                     "--output-format",
                     "json",
@@ -1024,7 +780,7 @@ async fn imp_gemini_startup_discovers_models_into_store_for_live_lead() {
     cmd.args([
         "--config",
         &cfg.display().to_string(),
-        "--store",
+        "--state",
         &db.display().to_string(),
         "run",
         "--principal",
@@ -1079,7 +835,7 @@ async fn imp_net_ingress_auto_wires_impromptu_net_via_exec_plugins() {
     cmd.args([
         "--config",
         &cfg.display().to_string(),
-        "--store",
+        "--state",
         &db.display().to_string(),
         "run",
         "--principal",
@@ -1322,7 +1078,7 @@ async fn imp_get_input_respects_imp_headless_child_depth_and_input_handler() {
         "imp",
         "--config",
         cfg.to_str().unwrap(),
-        "--store",
+        "--state",
         st.join("host_input.db").to_str().unwrap(),
         "run",
         "-p",
@@ -1399,7 +1155,7 @@ async fn imp_get_input_respects_imp_headless_child_depth_and_input_handler() {
         "imp",
         "--config",
         cfg.to_str().unwrap(),
-        "--store",
+        "--state",
         store_db.to_str().unwrap(),
         "run",
         "-p",

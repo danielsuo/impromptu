@@ -338,7 +338,7 @@ fn t_cloud_15_embedded_imp_cli_invocations_parse() {
         "imp --version",
         "imp pair --cloud-bootstrap --ttl 900 --config",
         "imp up --supervised --config",
-        "imp state backup --env-file",
+        "imp serve state backup --env-file",
     ] {
         assert!(
             joined.iter().any(|s| s.contains(needle)),
@@ -358,9 +358,9 @@ fn t_cloud_15_embedded_imp_cli_invocations_parse() {
             "--config",
             "/var/lib/impromptu/config/config.toml",
         ],
-        &["imp", "state", "mirror", "--status", "--json"],
-        &["imp", "state", "migrate", "--cutover", "--dry-run", "--yes"],
-        &["imp", "state", "migrate", "--rollback", "--yes"],
+        &["imp", "serve", "state", "mirror", "--status", "--json"],
+        &["imp", "serve", "state", "migrate", "--cutover", "--dry-run", "--yes"],
+        &["imp", "serve", "state", "migrate", "--rollback", "--yes"],
         &["imp", "upgrade", "stage", "--help"],
         &["imp", "upgrade", "apply", "--help"],
     ];

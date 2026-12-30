@@ -183,7 +183,7 @@ for a in "$@"; do
       SKILLS_COUNT=$((SKILLS_COUNT + 1))
       if [ "$SKILLS_COUNT" -gt 1 ]; then echo "error: --skills cannot be used multiple times" >&2; exit 2; fi
       ;;
-    --principal|--role|--model|--stack|--resume|--store|--stores|--fork|-p|--prompt)
+    --principal|--role|--model|--stack|--resume|--state|--states|--store|--stores|--fork|-p|--prompt)
       prev="$a"; expect_val=1
       ;;
     *)

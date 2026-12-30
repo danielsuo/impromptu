@@ -863,15 +863,18 @@ pub fn register_oss_builtins() {
     });
 }
 
-/// Registers the current CLI executable (`<current_exe> store --listen <sock>`) as the detached
-/// shared-store daemon command used by [`impromptu_store::ensure_store_daemon`].
+/// Registers the current CLI executable (`<current_exe> serve state --listen <sock>`) as the
+/// detached shared-state daemon command used by [`impromptu_store::ensure_store_daemon`].
 ///
-/// Call only from CLI binaries that dispatch [`crate::EngineCommand::Store`] (never from test
-/// harnesses whose `current_exe()` does not accept `store --listen`).
+/// Call only from CLI binaries that dispatch `serve state` (never from test harnesses whose
+/// `current_exe()` does not accept `serve state --listen`).
 pub fn register_self_store_daemon() {
     #[cfg(feature = "pkg-store")]
     if let Ok(exe) = std::env::current_exe() {
-        impromptu_store::register_store_daemon_command(exe, vec!["store".to_string()]);
+        impromptu_store::register_store_daemon_command(
+            exe,
+            vec!["serve".to_string(), "state".to_string()],
+        );
     }
 }
 

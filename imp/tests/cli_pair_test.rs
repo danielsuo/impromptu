@@ -474,8 +474,9 @@ async fn spawn_imp_ui(
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
-            "--store",
+            "--state",
             store_path.to_str().unwrap(),
+            "serve",
             "ui",
             "--port",
             "0",

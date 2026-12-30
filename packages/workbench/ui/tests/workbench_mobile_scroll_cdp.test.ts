@@ -694,10 +694,10 @@ describe(
       impProc = spawn(
         IMP_BIN,
         [
-          'ui',
+          'serve', 'ui',
           '--config',
           cfg,
-          '--store',
+          '--state',
           join(serverTmp, 'store.db'),
           '--bind',
           '127.0.0.1',

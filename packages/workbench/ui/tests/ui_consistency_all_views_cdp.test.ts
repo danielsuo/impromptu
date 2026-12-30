@@ -356,9 +356,9 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
   const proc = spawn(
     IMP_BIN,
     [
-      'ui',
+      'serve', 'ui',
       '--config', cfg,
-      '--store', join(tmpDir, 'data', 'store.db'),
+      '--state', join(tmpDir, 'data', 'store.db'),
       '--bind', '127.0.0.1',
       '--port', String(port),
       '--no-auth',

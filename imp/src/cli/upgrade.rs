@@ -128,7 +128,7 @@ pub enum UpgradeCommand {
         /// Skip running `ui/scripts/build_frontend.sh` in source-build mode.
         #[arg(long = "skip-frontend")]
         skip_frontend: bool,
-        /// Skip the ephemeral `imp state --http` canary probe (checksum + `--version` still run).
+        /// Skip the ephemeral `imp serve state --http` canary probe (checksum + `--version` still run).
         #[arg(long = "skip-canary-http", num_args = 0..=1, default_missing_value = "true")]
         skip_canary_http: bool,
     },

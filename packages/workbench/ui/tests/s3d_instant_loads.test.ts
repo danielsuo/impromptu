@@ -812,7 +812,7 @@ window.__s3dFlushIdle = () => { while (window.__s3dIdleQueue.length) window.__s3
       IMP_UI_ASSETS_ROOT: REPO_ROOT,
       IMP_STORE_NO_DAEMON: '1',
     });
-    const srv = spawn(impBin, ['ui', '--config', cfg, '--store', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth'], {
+    const srv = spawn(impBin, ['serve', 'ui', '--config', cfg, '--state', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth'], {
       cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
     });
     const cPort = await allocPort();

@@ -120,10 +120,9 @@ pub(crate) fn build_plugin_bootstrap_and_hello(
     tape_cfg.insert("disabled".into(), serde_json::json!(!opts.record_tape));
     plugin_configs.insert("tape".into(), Value::Object(tape_cfg));
 
-    let is_stdio = matches!(cli.command, Some(EngineCommand::Emit { stdio: true, .. }));
     let is_serve = matches!(cli.command, Some(EngineCommand::Serve { .. }));
-    let console_on = !opts.headless && !is_stdio;
-    let jsonl_on = opts.output_format == OutputFormat::Jsonl && !is_stdio && !is_serve;
+    let console_on = !opts.headless;
+    let jsonl_on = opts.output_format == OutputFormat::Jsonl && !is_serve;
     let mut tel_cfg = serde_json::Map::new();
     tel_cfg.insert(
         "default_path".into(),
@@ -383,9 +382,6 @@ pub(crate) async fn prepare_oop_plugins(
     opts: OopPluginWireOpts<'_>,
 ) -> Result<OopWireState, String> {
     let OopPluginWireOpts { bin, plugin_env, extra_plugins, has_custom_model_wiring } = opts;
-    if crate::cli::is_remote_only_emit(cmd) {
-        return Ok(OopWireState::default());
-    }
     let (has_resolved_model, resolved_is_gemini) = {
         let trusted = ctx.trusted();
         let m = trusted.get("model").and_then(Value::as_str);

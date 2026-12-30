@@ -326,7 +326,7 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
     let log = '';
     srv = spawn(
       SERVER_BIN,
-      ['ui', '--config', cfgPath, '--store', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
+      ['serve', 'ui', '--config', cfgPath, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
       { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     srv.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });

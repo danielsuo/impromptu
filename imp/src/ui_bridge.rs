@@ -324,7 +324,6 @@ pub async fn try_run_static_ui_from_env() -> Option<Result<(), String>> {
     let cli = impromptu::AgentCli::try_parse().ok()?;
     let owned_args;
     let args = match cli.command.as_ref()? {
-        impromptu::EngineCommand::Ui(args) => args.as_ref(),
         impromptu::EngineCommand::Serve { command: Some(sub), .. } => match sub.as_ref() {
             impromptu::ServeSubcommand::Ui(serve_args)
                 if !serve_args.service && serve_args.is_static_mode() =>
@@ -344,7 +343,7 @@ pub async fn try_run_static_ui_from_env() -> Option<Result<(), String>> {
     }
     if cli.opts.store.is_some() || !cli.opts.stores.is_empty() {
         return Some(Err(
-            "root --store / --stores cannot be combined with static imp ui; use ui --store <ID=URL>"
+            "root --state / --states cannot be combined with static imp serve ui; use --endpoint <ID=URL>"
                 .into(),
         ));
     }
@@ -601,7 +600,7 @@ mod storeless {
     use super::*;
 
     const MISSING_PROVIDER_ERR: &str =
-        "colocated store_http provider is not compiled into this binary (missing pkg-store-http); pass `ui --store <ID=URL>` for a remote store or rebuild with default features";
+        "colocated store_http provider is not compiled into this binary (missing pkg-store-http); pass `serve ui --endpoint <ID=URL>` for a remote store or rebuild with default features";
 
     struct StorelessUiHandle {
         shutdown: CancellationToken,

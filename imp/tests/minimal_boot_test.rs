@@ -246,9 +246,9 @@ fn zero_package_mode_has_empty_builtins_and_fail_closed_diagnostics() {
     assert_eq!(inspect["plugins"], serde_json::json!([]), "{inspect}");
 
     for (args, expected_contract) in [
-        (&["--output-format", "json", "state", "--http", "127.0.0.1:0"][..], "contract:store@1"),
-        (&["--output-format", "json", "store"][..], "contract:store@1"),
-        (&["--output-format", "json", "agent"][..], "contract:agent_runtime@1"),
+        (&["--output-format", "json", "serve", "state", "--http", "127.0.0.1:0"][..], "contract:store@1"),
+        (&["--output-format", "json", "serve", "state"][..], "contract:store@1"),
+        (&["--output-format", "json", "serve", "agent"][..], "contract:agent_runtime@1"),
         (&["--output-format", "json", "run", "-p", "hi"][..], "contract:agent_runtime@1"),
     ] {
         let out = imp_cmd(&home, &state).args(args).output().expect("spawn imp");
@@ -346,7 +346,7 @@ manifest = "ui/plugin.toml"
 fn headless_minimal_ui_subcommand_fails_cleanly_without_ui_feature() {
     let (_tmp, home, state) = isolated_dirs();
     let out = imp_cmd(&home, &state)
-        .args(["ui", "--listen", "127.0.0.1:0"])
+        .args(["serve", "ui", "--listen", "127.0.0.1:0"])
         .output()
         .expect("spawn imp ui");
     assert_no_panic(&out, "imp ui without ui feature");
@@ -370,7 +370,7 @@ fn spawn_static_ui(
     let stderr_file = fs::File::create(stderr_path).expect("create stderr log");
     let mut cmd = imp_cmd(home, state);
     cmd.args(extra_args)
-        .args(["ui", "--listen", "127.0.0.1:0", "--output-format", "jsonl"])
+        .args(["serve", "ui", "--listen", "127.0.0.1:0", "--output-format", "jsonl"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr_file));

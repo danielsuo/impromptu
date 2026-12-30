@@ -295,7 +295,7 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     let srvLog = '';
     srv = spawn(
       IMP_BIN,
-      ['ui', '--config', cfg, '--store', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth'],
+      ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth'],
       { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     srv.stdout?.on('data', (c: Buffer) => { srvLog += c.toString('utf8'); });

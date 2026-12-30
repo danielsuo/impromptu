@@ -3512,7 +3512,7 @@ async fn proc_spawn_strips_credentialed_store_uri_from_argv_into_env() {
         state_dir: Some(dir.join("state")),
         imp_binary: fake_imp.clone(),
         default_process_args: vec![
-            "--store".into(),
+            "--state".into(),
             pg_url.clone(),
             "--timeout".into(),
             "60".into(),
@@ -3538,14 +3538,14 @@ async fn proc_spawn_strips_credentialed_store_uri_from_argv_into_env() {
     let argv_line = dumped.lines().find(|l| l.starts_with("ARGV:")).unwrap();
     let target_line = dumped.lines().find(|l| l.starts_with("TARGET=")).unwrap();
     assert!(
-        !argv_line.contains(secret) && !argv_line.contains("[--store]"),
-        "credentialed --store leaked into child argv: {argv_line}"
+        !argv_line.contains(secret) && !argv_line.contains("[--state]"),
+        "credentialed --state leaked into child argv: {argv_line}"
     );
     assert!(argv_line.contains("[--timeout] [60]"), "{argv_line}");
     assert!(argv_line.contains(&format!("[--config] [{}]", cfg_path.display())), "{argv_line}");
     assert_eq!(target_line, format!("TARGET={pg_url}"));
 
-    // Overlay child config path also strips credentialed --store.
+    // Overlay child config path also strips credentialed --state.
     std::fs::remove_file(&dump_path).unwrap();
     let _ = handle
         .tool_spawn(AgentSpawnArgs {
@@ -3561,10 +3561,10 @@ async fn proc_spawn_strips_credentialed_store_uri_from_argv_into_env() {
     assert!(wait_until(Duration::from_secs(5), || dump_path.is_file()).await);
     let ov_dump = std::fs::read_to_string(&dump_path).unwrap();
     let ov_argv = ov_dump.lines().find(|l| l.starts_with("ARGV:")).unwrap();
-    assert!(!ov_argv.contains(secret) && !ov_argv.contains("[--store]"), "{ov_argv}");
+    assert!(!ov_argv.contains(secret) && !ov_argv.contains("[--state]"), "{ov_argv}");
     handle.shutdown_all().await;
 
-    // SQLite --store remains intact in argv.
+    // SQLite --state remains intact in argv.
     std::fs::remove_file(&dump_path).unwrap();
     let sqlite_path = dir.join("store.db");
     let sq_spawn = Spawn::new(SpawnConfig {
@@ -3574,7 +3574,7 @@ async fn proc_spawn_strips_credentialed_store_uri_from_argv_into_env() {
         config_path: Some(cfg_path.clone()),
         state_dir: Some(dir.join("state_sq")),
         imp_binary: fake_imp.clone(),
-        default_process_args: vec!["--store".into(), sqlite_path.to_string_lossy().into_owned()],
+        default_process_args: vec!["--state".into(), sqlite_path.to_string_lossy().into_owned()],
         ..SpawnConfig::default()
     });
     let sq_handle = sq_spawn.handle();
@@ -3590,34 +3590,36 @@ async fn proc_spawn_strips_credentialed_store_uri_from_argv_into_env() {
     assert!(wait_until(Duration::from_secs(5), || dump_path.is_file()).await);
     let sq_dump = std::fs::read_to_string(&dump_path).unwrap();
     assert!(
-        sq_dump.contains(&format!("[--store] [{}]", sqlite_path.display())),
-        "SQLite --store must remain in argv: {sq_dump}"
+        sq_dump.contains(&format!("[--state] [{}]", sqlite_path.display())),
+        "SQLite --state must remain in argv: {sq_dump}"
     );
     sq_handle.shutdown_all().await;
 
-    // Credentialed --stores fails closed without leaking the secret.
-    let bad_stores_spawn = Spawn::new(SpawnConfig {
-        self_principal: "lead".into(),
-        is_lead: true,
-        cwd: dir.clone(),
-        config_path: Some(cfg_path),
-        state_dir: Some(dir.join("state_bad")),
-        imp_binary: fake_imp,
-        default_process_args: vec!["--stores".into(), format!("alt={pg_url}")],
-        ..SpawnConfig::default()
-    });
-    let bad_handle = bad_stores_spawn.handle();
-    let err = bad_handle
-        .tool_spawn(AgentSpawnArgs {
-            target: Some("proc://w_bad".into()),
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            keep_alive: Some(false),
-            ..Default::default()
-        })
-        .await
-        .expect_err("credentialed --stores must fail closed");
-    assert!(!err.contains(secret), "error leaked secret: {err}");
-    bad_handle.shutdown_all().await;
+    // Credentialed --states (and hidden 1-release --stores alias) fail closed without leaking.
+    for (idx, flag) in ["--states", "--stores"].into_iter().enumerate() {
+        let bad_stores_spawn = Spawn::new(SpawnConfig {
+            self_principal: "lead".into(),
+            is_lead: true,
+            cwd: dir.clone(),
+            config_path: Some(cfg_path.clone()),
+            state_dir: Some(dir.join(format!("state_bad_{idx}"))),
+            imp_binary: fake_imp.clone(),
+            default_process_args: vec![flag.into(), format!("alt={pg_url}")],
+            ..SpawnConfig::default()
+        });
+        let bad_handle = bad_stores_spawn.handle();
+        let err = bad_handle
+            .tool_spawn(AgentSpawnArgs {
+                target: Some(format!("proc://w_bad_{idx}")),
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                keep_alive: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect_err("credentialed --states/--stores must fail closed");
+        assert!(!err.contains(secret), "{flag} error leaked secret: {err}");
+        bad_handle.shutdown_all().await;
+    }
 }
 
 #[tokio::test]
@@ -3733,11 +3735,11 @@ async fn m1_3d1_proc_spawn_rewrites_store_args_to_origin_and_scrubs_primary_env(
         imp_binary: fake_imp.clone(),
         default_env,
         default_process_args: vec![
-            "--store".into(),
+            "--state".into(),
             personal_db.to_string_lossy().into_owned(),
-            "--stores".into(),
+            "--states".into(),
             format!("team-a:agent:alice--lead={}", team_a_db.display()),
-            format!("--stores=team-b={}", team_b_db.display()),
+            format!("--states=team-b={}", team_b_db.display()),
             "--timeout".into(),
             "45".into(),
         ],
@@ -3772,7 +3774,7 @@ async fn m1_3d1_proc_spawn_rewrites_store_args_to_origin_and_scrubs_primary_env(
         }
     });
 
-    // 1. Personal turn: keeps only personal --store; strips both --stores <v> and --stores=<v>.
+    // 1. Personal turn: keeps only personal --state; strips both --states <v> and --states=<v>.
     let mut personal_ctx = Context::default();
     personal_ctx.set_trusted("stores", stores_map.clone());
     personal_ctx.set_trusted(
@@ -3800,14 +3802,14 @@ async fn m1_3d1_proc_spawn_rewrites_store_args_to_origin_and_scrubs_primary_env(
     let p_dump = std::fs::read_to_string(&dump_path).unwrap();
     let p_argv = p_dump.lines().find(|l| l.starts_with("ARGV:")).unwrap();
     assert!(
-        p_argv.contains(&format!("[--store] [{}]", personal_db.display())),
-        "personal child must receive personal --store: {p_argv}"
+        p_argv.contains(&format!("[--state] [{}]", personal_db.display())),
+        "personal child must receive personal --state: {p_argv}"
     );
     assert!(
-        !p_argv.contains("--stores")
+        !p_argv.contains("--states")
             && !p_argv.contains("team-a")
             && !p_argv.contains("team-b"),
-        "personal child must not inherit --stores siblings: {p_argv}"
+        "personal child must not inherit --states siblings: {p_argv}"
     );
     assert!(p_argv.contains("[--timeout] [45]"), "{p_argv}");
     assert!(p_dump.contains("AUTH_SET=\n"), "default_env auth token must stay stripped: {p_dump}");
@@ -3826,7 +3828,7 @@ async fn m1_3d1_proc_spawn_rewrites_store_args_to_origin_and_scrubs_primary_env(
     );
 
     // 2. Non-primary team-a turn (with hook_env attempting to pass personal token/target and
-    //    ext_env NOT supplying a team-a token): rewrites --store strictly to team-a and strips
+    //    ext_env NOT supplying a team-a token): rewrites --state strictly to team-a and strips
     //    personal's IMP_STORE_* env vars.
     let mut hook_ctx = Context::default();
     hook_ctx.on("inject_hook_tok", [impromptu_swarm::EVENT_SPAWN_BEFORE], |inp, _| async move {
@@ -3871,11 +3873,11 @@ async fn m1_3d1_proc_spawn_rewrites_store_args_to_origin_and_scrubs_primary_env(
     let t_dump = std::fs::read_to_string(&dump_path).unwrap();
     let t_argv = t_dump.lines().find(|l| l.starts_with("ARGV:")).unwrap();
     assert!(
-        t_argv.contains(&format!("[--store] [{}]", team_a_db.display())),
-        "team-a child must receive team-a --store: {t_argv}"
+        t_argv.contains(&format!("[--state] [{}]", team_a_db.display())),
+        "team-a child must receive team-a --state: {t_argv}"
     );
     assert!(
-        !t_argv.contains("--stores")
+        !t_argv.contains("--states")
             && !t_argv.contains("personal.db")
             && !t_argv.contains("team-b"),
         "team-a child must not inherit personal or team-b args: {t_argv}"
@@ -3940,13 +3942,13 @@ async fn m1_3d1_proc_spawn_rewrites_store_args_to_origin_and_scrubs_primary_env(
     let bg_dump = std::fs::read_to_string(&dump_path).unwrap();
     let bg_argv = bg_dump.lines().find(|l| l.starts_with("ARGV:")).unwrap();
     assert!(
-        bg_argv.contains(&format!("[--store] [{}]", personal_db.display()))
-            && !bg_argv.contains("--stores")
+        bg_argv.contains(&format!("[--state] [{}]", personal_db.display()))
+            && !bg_argv.contains("--states")
             && !bg_argv.contains("team-a"),
         "background spawn must stay on primary personal: {bg_argv}"
     );
 
-    // 4. Malformed turn_store fails closed, and --store=<v> + credentialed primary never leaks
+    // 4. Malformed turn_store fails closed, and --state=<v> + credentialed primary never leaks
     //    into a team-a child (nor does a credentialed team-a URI enter argv).
     let mut bad_ctx = Context::default();
     bad_ctx.set_trusted("stores", stores_map);
@@ -3999,7 +4001,9 @@ async fn m1_3d1_proc_spawn_rewrites_store_args_to_origin_and_scrubs_primary_env(
         state_dir: Some(dir.join("state_eq")),
         imp_binary: fake_imp,
         default_process_args: vec![
+            format!("--state={pri_url}"),
             format!("--store={pri_url}"),
+            format!("--states=team-b={}", team_b_db.display()),
             format!("--stores=team-b={}", team_b_db.display()),
         ],
         ..SpawnConfig::default()
@@ -4042,7 +4046,7 @@ async fn m1_3d1_proc_spawn_rewrites_store_args_to_origin_and_scrubs_primary_env(
     assert!(
         !pg_argv.contains(pri_secret)
             && !pg_argv.contains(team_secret)
-            && !pg_argv.contains("--store"),
+            && !pg_argv.contains("--state") && !pg_argv.contains("--store"),
         "credentialed URI leaked into argv: {pg_argv}"
     );
     assert!(!pg_dump.contains(pri_secret), "primary secret leaked into team-a env: {pg_dump}");
@@ -4292,7 +4296,7 @@ async fn m1_3i_proc_and_stdio_child_state_dir_isolation_and_validation() {
         state_dir: Some(state.clone()),
         imp_binary: probe.clone(),
         escalation: EscalationAction::AbortChild,
-        default_process_args: vec!["--store".into(), personal_pg.into()],
+        default_process_args: vec!["--state".into(), personal_pg.into()],
         ..SpawnConfig::default()
     });
     let h = spawn.handle();

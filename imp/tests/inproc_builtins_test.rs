@@ -257,7 +257,7 @@ grant_manifest = true
     let sock = tmp.path().join("s.sock");
     let db = tmp.path().join("swarm.db");
     let mut cmd = Command::new(&imp_iso);
-    cmd.args(["store", "--listen", &sock.to_string_lossy()])
+    cmd.args(["serve", "state", "--listen", &sock.to_string_lossy()])
         .env("HOME", tmp.path())
         .env("XDG_STATE_HOME", &state_dir)
         .env("IMP_CONFIG_PATH", &cfg_path)
@@ -945,7 +945,7 @@ fn graph_schema_strict_enforcement_warn_override_and_idempotent_legacy_backfill(
         let mut cmd = std::process::Command::new(&imp);
         cmd.env("IMP_STORE_DAEMON_COMMAND", &imp)
             .env("HOME", tmp.path())
-            .arg("--store")
+            .arg("--state")
             .arg(&db_path)
             .args(extra);
         cmd.output().unwrap()
@@ -995,9 +995,9 @@ fn graph_schema_strict_enforcement_warn_override_and_idempotent_legacy_backfill(
     let strict_sock = tmp.path().join("strict.sock");
     let mut strict_daemon = std::process::Command::new(&imp)
         .env("HOME", tmp.path())
-        .arg("--store")
+        .arg("--state")
         .arg(&db_path)
-        .args(["store", "--listen"])
+        .args(["serve", "state", "--listen"])
         .arg(&strict_sock)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1155,7 +1155,7 @@ fn graph_schema_strict_enforcement_warn_override_and_idempotent_legacy_backfill(
     let frac = std::process::Command::new(&imp)
         .env("IMP_STORE_DAEMON_COMMAND", &imp)
         .env("HOME", tmp.path())
-        .arg("--store")
+        .arg("--state")
         .arg(&non_int_db)
         .args(["inspect", "graph-schema", "--backfill", "--check", "--json"])
         .output()
@@ -1174,9 +1174,9 @@ fn graph_schema_strict_enforcement_warn_override_and_idempotent_legacy_backfill(
         .env("HOME", tmp.path())
         .arg("--config")
         .arg(&warn_cfg)
-        .arg("--store")
+        .arg("--state")
         .arg(&warn_db)
-        .args(["store", "--listen"])
+        .args(["serve", "state", "--listen"])
         .arg(&warn_sock)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(warn_err_file))
@@ -2599,7 +2599,7 @@ async fn oss_speech2text_ring1a_ui_pack_serves_and_disables_on_imp_ui_and_static
         if let Some(c) = cfg {
             cmd.arg("--config").arg(c);
         }
-        cmd.args(["--output-format", "json", "ui", "--listen", "127.0.0.1:0"])
+        cmd.args(["--output-format", "json", "serve", "ui", "--listen", "127.0.0.1:0"])
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &xdg_cfg)
             .env("XDG_STATE_HOME", &state)
@@ -2652,13 +2652,14 @@ async fn oss_speech2text_ring1a_ui_pack_serves_and_disables_on_imp_ui_and_static
             cmd.arg("--config").arg(c);
         }
         cmd.args([
+            "serve",
             "ui",
             "--no-hot-reload",
             "--bind",
             "127.0.0.1",
             "--port",
             &port.to_string(),
-            "--store",
+            "--state",
             store.to_str().unwrap(),
         ])
         .env("HOME", &home)

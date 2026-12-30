@@ -826,7 +826,7 @@ describe('Settings 5-Viewport Visual CDP Gate (F1..F27 + Cloud C6 + Path C)', { 
               allow_funnel: false,
               funnel_allow_paths: [],
               funnel_active: false,
-              hints: ['Run imp setup tailscale on this host.'],
+              hints: ['Run imp up --tailscale on this host.'],
             });
           }
           if (url === '/api/auth/devices') {

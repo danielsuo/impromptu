@@ -33,5 +33,5 @@ curl -fsSL https://suo.is/imp | sh -s -- --head
 Re-running either command is safe and idempotent: it preserves `config.toml` and
 `store.db`, and lets you switch between `--release` and `--head`. If Tailscale
 is already running, the installer automatically configures private HTTPS via
-`imp setup tailscale` (use `--no-tailscale` for localhost-only, or `--tailscale`
+`imp up --tailscale` (use `--no-tailscale` for localhost-only, or `--tailscale`
 to install or sign in); run `imp pair` anytime for a mobile pairing QR code.

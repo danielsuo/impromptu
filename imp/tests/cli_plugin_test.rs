@@ -51,7 +51,7 @@ fn cli_parses_pkg_parity_and_rejects_removed_v1_plugin_subcommands() {
         &["imp", "plugin", "sync", "--yes"],
         &["imp", "plugin", "init", "demo", "--dir", "/tmp/demo"],
         &["imp", "plugin", "share", "demo", "--out", "demo.tar.gz", "--config-snippet", "--json"],
-        &["imp", "plugin", "share", "--session", "sess-1", "--store", "store.db"],
+        &["imp", "plugin", "share", "--session", "sess-1", "--state", "store.db"],
     ];
     for argv in removed_v1 {
         assert!(
@@ -733,13 +733,13 @@ fn legacy_xdg_data_plugins_dir_is_ignored_and_never_deleted() {
     let cfg_s = cfg_path.to_str().unwrap();
 
     // 1. `discover_plugins_for_setup` (`imp doctor`) ignores the planted legacy plugin.
-    let st_one = run_imp(&home, &xdg_data, &xdg_cfg, &["--config", cfg_s, "doctor", "--plugin", "legacy-only", "--json"], None);
+    let st_one = run_imp(&home, &xdg_data, &xdg_cfg, &["--config", cfg_s, "status", "--check", "--pkg", "legacy-only", "--json"], None);
     assert!(!st_one.status.success(), "legacy XDG_DATA_HOME plugin must not be discovered");
-    let st_all = run_imp(&home, &xdg_data, &xdg_cfg, &["--config", cfg_s, "doctor", "--json"], None);
+    let st_all = run_imp(&home, &xdg_data, &xdg_cfg, &["--config", cfg_s, "status", "--check", "--json"], None);
     assert!(st_all.status.success(), "{}", String::from_utf8_lossy(&st_all.stderr));
     let st_json: Value = serde_json::from_slice(&st_all.stdout).unwrap();
     assert!(
-        !st_json["plugins"]
+        !st_json["doctor"]["plugins"]
             .as_array()
             .unwrap()
             .iter()

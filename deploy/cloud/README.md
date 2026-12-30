@@ -58,7 +58,7 @@ If a Mode B pairing link expires or locks out after 5 failed attempts,
 regenerate it locally via your cloud console's IAM run-command:
 
 ```bash
-sudo -u imp /var/lib/impromptu/slots/current/bin/imp pair regenerate \
+sudo -u imp /var/lib/impromptu/slots/current/bin/imp pair --regenerate \
   --cloud-bootstrap --config /var/lib/impromptu/config/config.toml
 ```
 

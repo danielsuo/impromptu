@@ -798,7 +798,7 @@ fn classify_error(explicit_code: Option<&str>, msg: &str) -> (String, &'static s
             (
                 "auth",
                 false,
-                Some("Run `imp pair --help` or `imp setup` to check pairing state."),
+                Some("Run `imp pair --help` or `imp up --setup` to check pairing state."),
             )
         } else if code == "E_SOURCE_BUILD_DISABLED" {
             (
@@ -807,7 +807,7 @@ fn classify_error(explicit_code: Option<&str>, msg: &str) -> (String, &'static s
                 Some("Pass a prebuilt `--bin` or `--staging-dir`, or enable source builds in `[upgrade]`."),
             )
         } else {
-            ("runtime", false, Some("Run `imp <command> --help` or `imp doctor` for diagnostics."))
+            ("runtime", false, Some("Run `imp <command> --help` or `imp status --check` for diagnostics."))
         };
         return (code.to_string(), cat, retryable, hint);
     }
@@ -825,7 +825,7 @@ fn classify_error(explicit_code: Option<&str>, msg: &str) -> (String, &'static s
             "E_DOCTOR".into(),
             "health",
             false,
-            Some("Run `imp doctor` or `imp pkg setup <plugin>` to resolve readiness issues."),
+            Some("Run `imp status --check` or `imp pkg setup <pkg>` to resolve readiness issues."),
         )
     } else if lc.contains("mutually exclusive")
         || lc.contains("cannot be combined")
@@ -860,7 +860,7 @@ fn classify_error(explicit_code: Option<&str>, msg: &str) -> (String, &'static s
             "E_COMMAND_FAILED".into(),
             "runtime",
             false,
-            Some("Run `imp <command> --help` for usage or `imp doctor` to check health."),
+            Some("Run `imp <command> --help` for usage or `imp status --check` to check health."),
         )
     }
 }
@@ -1567,19 +1567,19 @@ mod tests {
         let cmd = || {
             clap::Command::new("imp")
                 .subcommand(
-                    clap::Command::new("install")
-                        .arg(clap::Arg::new("source").value_name("SOURCE").required(true)),
-                )
-                .subcommand(
                     clap::Command::new("pkg")
                         .about("Manage packages, slots, manifests, and plugin tooling")
                         .subcommand_required(true)
                         .arg_required_else_help(true)
+                        .subcommand(
+                            clap::Command::new("install")
+                                .arg(clap::Arg::new("source").value_name("SOURCE").required(true)),
+                        )
                         .subcommand(clap::Command::new("list")),
                 )
         };
 
-        let missing_arg = cmd().try_get_matches_from(["imp", "install"]).unwrap_err();
+        let missing_arg = cmd().try_get_matches_from(["imp", "pkg", "install"]).unwrap_err();
         let arg_err = AgentError::from_clap(&missing_arg);
         assert_eq!(arg_err.code, "INVALID_INPUT");
         assert_eq!(arg_err.exit_code, 2);
@@ -1591,7 +1591,7 @@ mod tests {
         );
         assert_eq!(
             arg_err.hint.as_deref(),
-            Some("Run `imp install --help` for available commands and options.")
+            Some("Run `imp pkg install --help` for available commands and options.")
         );
 
         let missing_sub = cmd().try_get_matches_from(["imp", "pkg"]).unwrap_err();

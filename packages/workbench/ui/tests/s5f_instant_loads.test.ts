@@ -1544,7 +1544,7 @@ describe('packages/workbench — S5f instant loads (task-363)', () => {
     });
     const srv = spawn(
       impBin,
-      ['ui', '--config', cfg, '--store', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(upstreamPort), '--no-auth', '--no-hot-reload'],
+      ['serve', 'ui', '--config', cfg, '--state', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(upstreamPort), '--no-auth', '--no-hot-reload'],
       { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
 

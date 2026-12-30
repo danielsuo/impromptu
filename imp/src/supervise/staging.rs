@@ -1561,12 +1561,15 @@ async fn run_ephemeral_canary_probe(
     );
     write_file_atomic_mode(&canary_auth, auth_toml.as_bytes(), true)?;
 
+    let state_flag =
+        if super::triad::binary_supports_state_flag(bin_path) { "--state" } else { "--store" };
     let mut cmd = Command::new(bin_path);
     scrub_std_child_env(&mut cmd, &[]);
     cmd.args([
-        "--store",
+        "serve",
+        "state",
+        state_flag,
         &canary_store.to_string_lossy(),
-        "store",
         "--http",
         "127.0.0.1:0",
         "--backend",

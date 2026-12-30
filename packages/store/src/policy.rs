@@ -499,7 +499,7 @@ impl ProtectedWrites {
     pub fn is_protected_node_id(&self, id: &str) -> bool {
         let clean = id.trim();
         !clean.is_empty()
-            && (clean == STORE_META_NODE_ID
+            && (clean.starts_with(model::STORE_NODE_ID_PREFIX)
                 || clean == crate::command_loop::SYSTEM_MAINTENANCE_NODE_ID
                 || model::is_declarative_policy_node_id(clean)
                 || self
@@ -548,7 +548,9 @@ impl ProtectedWrites {
         !clean.is_empty() && self.actor_subject_edge_kinds.contains(&clean)
     }
 
-    /// Checks `state:*` and reserved `lease:store:*` namespace isolation:
+    /// Checks `state:*`, reserved non-`store:meta` `store:*`, and `lease:store:*` namespace
+    /// isolation:
+    /// - `store:*` (except `store:meta`): only `"store"` may mutate/delete.
     /// - `lease:store:*`: only `"store"` may mutate/delete.
     /// - `state:store:*`: only `"store"` may mutate/delete.
     /// - `state:human:<id>:<key>` and `state:agent:<id>:<key>`: only that exact `<actor>` or
@@ -556,6 +558,14 @@ impl ProtectedWrites {
     /// - Any other `state:*` key: only `"store"` may mutate/delete.
     pub fn check_state_namespace(&self, id: &str, caller: &str) -> Result<(), CommitError> {
         let clean = id.trim();
+        if model::is_store_only_node_id(clean) {
+            if is_store_principal(caller) {
+                return Ok(());
+            }
+            return Err(deny(format!(
+                "caller '{caller}' cannot modify reserved store node '{clean}'"
+            )));
+        }
         if clean.starts_with(crate::backend::STORE_LEASE_PREFIX) {
             if is_store_principal(caller) {
                 return Ok(());
@@ -1996,6 +2006,11 @@ pub async fn validate_handles_and_ownership_batch_async(
                         "caller '{caller}' cannot modify '{STORE_META_NODE_ID}' (owner-only)"
                     ));
                 }
+                if model::is_store_only_node_id(id) && !(is_system && is_store_principal(caller)) {
+                    return Err(format!(
+                        "caller '{caller}' cannot modify reserved store node '{id}'"
+                    ));
+                }
                 if let Some(h) = id.strip_prefix("human:") {
                     touches_actor = true;
                     batch_humans.insert(h.to_ascii_lowercase());
@@ -2013,6 +2028,11 @@ pub async fn validate_handles_and_ownership_batch_async(
                 if id == STORE_META_NODE_ID && !is_system && !is_store_owner {
                     return Err(format!(
                         "caller '{caller}' cannot modify '{STORE_META_NODE_ID}' (owner-only)"
+                    ));
+                }
+                if model::is_store_only_node_id(id) && !(is_system && is_store_principal(caller)) {
+                    return Err(format!(
+                        "caller '{caller}' cannot modify reserved store node '{id}'"
                     ));
                 }
                 if id.starts_with("agent:") || id.starts_with("human:") {

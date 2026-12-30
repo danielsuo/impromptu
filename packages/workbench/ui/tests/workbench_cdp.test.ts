@@ -174,10 +174,10 @@ async function startImpUiServer(configToml: string, extraEnv: Record<string, str
   const proc = spawn(
     IMP_BIN,
     [
-      'ui',
+      'serve', 'ui',
       '--config',
       configPath,
-      '--store',
+      '--state',
       storePath,
       '--bind',
       '127.0.0.1',

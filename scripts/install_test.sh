@@ -1050,7 +1050,7 @@ if [[ -n "${REAL_IMP}" && -x "${REAL_IMP}" ]]; then
     [[ -n "${tp}" ]] && ln -sf "${tp}" "${MIN_BIN}/${t}"
   done
 
-  # Pick an unused ephemeral loopback port so `imp setup tailscale` never collides with any host service.
+  # Pick an unused ephemeral loopback port so `imp up --tailscale` never collides with any host service.
   ADDON_PORT="8787"
   if command -v python3 >/dev/null 2>&1; then
     ADDON_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
@@ -1122,7 +1122,7 @@ EOF
   addon_tok="$(sed -n 's/^auth_token = "\([0-9a-f]\{64\}\)"$/\1/p' "${ADDON_CFG}")"
   [[ "${#addon_tok}" -eq 64 ]] || fail "expected 64-hex-char auth_token in ${ADDON_CFG}"
   assert_not_contains "installer output never leaks auth_token" "${addon_tok}" "${out}"
-  expected_exec_start="ExecStart=${ADDON_HOME}/.local/bin/imp up --supervised --config ${ADDON_CFG} --store ${ADDON_HOME}/.local/state/impromptu/store.db --data-dir ${ADDON_HOME}/.local/state/impromptu --port ${ADDON_PORT}"
+  expected_exec_start="ExecStart=${ADDON_HOME}/.local/bin/imp up --supervised --config ${ADDON_CFG} --state ${ADDON_HOME}/.local/state/impromptu/store.db --data-dir ${ADDON_HOME}/.local/state/impromptu --port ${ADDON_PORT}"
   if [[ "$(uname -s)" == "Linux" ]]; then
     UNIT="${ADDON_HOME}/.config/systemd/user/impromptu.service"
     [[ -f "${UNIT}" ]] || fail "expected systemd unit at ${UNIT}"
@@ -1172,8 +1172,8 @@ if [ "\$1" = "--version" ]; then
   printf 'imp 0.6.0 (test)\n'
   exit 0
 fi
-if [ "\$1" = "setup" ] && [ "\$2" = "--help" ]; then
-  printf 'init service tailscale\n'
+if [ "\$1" = "up" ] && [ "\$2" = "--help" ]; then
+  printf -- '--service --tailscale --setup\n'
   exit 0
 fi
 if [ "\$1" = "pair" ] && [ "\$2" = "--help" ]; then
@@ -1230,10 +1230,10 @@ if rc != 0:
     sys.exit(rc)
 PY
     tty_calls="$(cat "${TTY_ORDER}")"
-    svc_line="$(grep -n '^setup service ' "${TTY_ORDER}" | head -n 1 | cut -d: -f1)"
+    svc_line="$(grep -n '^up --service' "${TTY_ORDER}" | head -n 1 | cut -d: -f1)"
     pair_line="$(grep -n '^pair$' "${TTY_ORDER}" | head -n 1 | cut -d: -f1)"
     [[ -n "${svc_line}" && -n "${pair_line}" && "${svc_line}" -lt "${pair_line}" ]] \
-      || fail "expected setup service before pair on TTY; got:\n${tty_calls}"
+      || fail "expected up --service before pair on TTY; got:\n${tty_calls}"
   fi
   pass "opt-in --with-service + --with-tailscale + --https-port + --pair E2E (missing, logged-out, active, idempotent, TTY ordering)"
 
@@ -1636,7 +1636,7 @@ PY
   assert_eq "auto busy :443 makes zero serve calls" "" "$(cat "${TSA_LOG}")"
   assert_contains "auto busy :443 warns" "[imp-install] warning: Tailscale" "${out}"
   assert_contains "auto busy :443 hints --tailscale-port 8443" "--tailscale-port 8443" "${out}"
-  assert_contains "auto busy :443 hints imp setup tailscale" "imp setup tailscale --https-port 8443" "${out}"
+  assert_contains "auto busy :443 hints imp up --tailscale" "imp up --tailscale --https-port 8443" "${out}"
   cmp -s "${TMP_ROOT}/tsa_cfg_before.ref" "${TSA_HOME}/.config/impromptu/config.toml" \
     || fail "auto busy :443 must not modify config.toml"
   "${TSA_HOME}/.local/bin/imp" --version >/dev/null

@@ -15,7 +15,7 @@
 #                         Expects <base>/download/<tag>/<file> and <base>/latest/download/<file>
 #   IMP_SKIP_DEPS         Set to 1/true to skip prerequisite installation
 #   IMP_NO_MODIFY_PATH    Set to 1/true to skip updating shell profile PATH
-#   IMP_NO_SETUP          Set to 1/true to skip automatic first-time `imp setup` and Tailscale auto-discovery
+#   IMP_NO_SETUP          Set to 1/true to skip automatic first-time `imp up --setup` and Tailscale auto-discovery
 #   IMP_NO_TAILSCALE      Set to 1/true to skip automatic Tailscale discovery (same as --no-tailscale)
 #   TAILSCALE_AUTHKEY     Optional Tailscale auth key for logged-out --tailscale (never in argv)
 #   GITHUB_TOKEN/GH_TOKEN Optional token for private-repo GitHub downloads/clones
@@ -117,12 +117,12 @@ Core install options:
   -y, --yes             Run non-interactively (assume yes; never block on interactive prompts)
   --skip-deps           Skip checking/installing host packages via package manager
   --no-modify-path      Do not update shell profile files to add install dir to PATH
-  --no-setup            Skip automatic interactive 'imp setup' and Tailscale auto-discovery
+  --no-setup            Skip automatic interactive 'imp up --setup' and Tailscale auto-discovery
   -h, --help            Show this help message
 
 Local-hosting add-ons (--with-service and --pair are strictly opt-in):
   --with-service        Install & start a user service (systemd --user on Linux, launchd on macOS)
-                        serving imp ui + SQLite imp store on 127.0.0.1:<port>
+                        serving the web UI + SQLite state on 127.0.0.1:<port>
   --tailscale, --with-tailscale
                         Strictly configure private tailnet HTTPS via 'tailscale serve --bg --https=<https-port> http://127.0.0.1:<port>'
                         (reuses an already-running node with zero re-auth, runs 'tailscale up' when logged out,
@@ -131,7 +131,7 @@ Local-hosting add-ons (--with-service and --pair are strictly opt-in):
   --no-tailscale        Skip automatic Tailscale discovery and keep Impromptu localhost-only
                         (mutually exclusive with --tailscale / --with-tailscale)
   --tailscale-port, --https-port <PORT>
-                        Tailscale Serve HTTPS port forwarded to 'imp setup tailscale' (1-65535; default: ${IMP_DEFAULT_HTTPS_PORT})
+                        Tailscale Serve HTTPS port forwarded to 'imp up --tailscale' (1-65535; default: ${IMP_DEFAULT_HTTPS_PORT})
   --tailscale-authkey-file <PATH>
                         Read a Tailscale auth key from a file when logged out (passed via --auth-key=file:<PATH>;
                         requires --tailscale; raw keys on argv are rejected)
@@ -163,7 +163,7 @@ Environment variables:
                         <base>/download/<tag>/<asset> and <base>/latest/download/<asset>
   IMP_SKIP_DEPS         Set to 1 or true to skip package-manager prerequisite installs
   IMP_NO_MODIFY_PATH    Set to 1 or true to leave shell profiles untouched
-  IMP_NO_SETUP          Set to 1 or true to skip automatic first-time 'imp setup' and Tailscale auto-discovery
+  IMP_NO_SETUP          Set to 1 or true to skip automatic first-time 'imp up --setup' and Tailscale auto-discovery
   GITHUB_TOKEN          Optional GitHub token for private-repo downloads/clones (or GH_TOKEN);
                         ignored when IMP_RELEASE_BASE_URL or IMP_GIT_URL is set.
 EOF
@@ -1937,12 +1937,24 @@ resolve_user_paths() {
 
 supports_imp_setup() {
   sis_bin="$1"
-  "${sis_bin}" setup --help 2>/dev/null | grep -q 'tailscale'
+  "${sis_bin}" up --help 2>/dev/null | grep -Fq -- '--tailscale'
+}
+
+supports_imp_init_only() {
+  siio_bin="$1"
+  if [ -n "${IMP_TMP_DIR:-}" ]; then
+    env -u IMP_CONFIG -u IMP_CONFIG_PATH \
+      XDG_CONFIG_HOME="${IMP_TMP_DIR}/probe-cfg" \
+      XDG_STATE_HOME="${IMP_TMP_DIR}/probe-state" \
+      "${siio_bin}" up --init-only --dry-run >/dev/null 2>&1
+  else
+    "${siio_bin}" up --init-only --dry-run >/dev/null 2>&1
+  fi
 }
 
 supports_imp_guided_setup() {
   sigs_bin="$1"
-  "${sigs_bin}" setup --help 2>/dev/null | grep -Fq -- '--non-interactive'
+  "${sigs_bin}" up --help 2>/dev/null | grep -Fq -- '--setup'
 }
 
 supports_imp_pair() {
@@ -2000,11 +2012,11 @@ init_user_config_state() {
   ics_port="$2"
   ics_port_set="$3"
 
-  if supports_imp_setup "${ics_imp_bin}"; then
+  if supports_imp_setup "${ics_imp_bin}" && supports_imp_init_only "${ics_imp_bin}"; then
     if [ "${ics_port_set}" = "1" ]; then
-      "${ics_imp_bin}" setup init --port "${ics_port}"
+      "${ics_imp_bin}" up --init-only --port "${ics_port}"
     else
-      "${ics_imp_bin}" setup init
+      "${ics_imp_bin}" up --init-only
     fi
     return 0
   fi
@@ -2041,7 +2053,7 @@ path = "${ics_store_esc}"
 [ui]
 bind = "127.0.0.1"
 port = ${ics_port}
-# For private Tailscale HTTPS + mobile/PWA pairing, run 'imp setup tailscale'
+# For private Tailscale HTTPS + mobile/PWA pairing, run 'imp up --tailscale'
 # (populates auth_token, device_auth, public_url, and trusted_proxies).
 EOF
     ) 2>/dev/null; then
@@ -2209,10 +2221,10 @@ print_dry_run_plan() {
   if [ "${pdr_with_service}" = "1" ]; then
     if [ "${IMP_OS}" = "darwin" ]; then
       pdr_unit="${HOME:-~}/Library/LaunchAgents/dev.impromptu.server.plist"
-      log "[dry-run] Optional add-on (service): install launchd LaunchAgent ${pdr_unit} -> http://127.0.0.1:${pdr_port} ('${pdr_install_dir}/imp setup service --port ${pdr_port}')"
+      log "[dry-run] Optional add-on (service): install launchd LaunchAgent ${pdr_unit} -> http://127.0.0.1:${pdr_port} ('${pdr_install_dir}/imp up --service --port ${pdr_port}')"
     else
       pdr_unit="${IMP_CFG_BASE:-${HOME:-~}/.config}/systemd/user/impromptu.service"
-      log "[dry-run] Optional add-on (service): install systemd --user unit ${pdr_unit} -> http://127.0.0.1:${pdr_port} ('${pdr_install_dir}/imp setup service --port ${pdr_port}')"
+      log "[dry-run] Optional add-on (service): install systemd --user unit ${pdr_unit} -> http://127.0.0.1:${pdr_port} ('${pdr_install_dir}/imp up --service --port ${pdr_port}')"
     fi
   fi
   if [ "${pdr_with_tailscale}" = "1" ]; then
@@ -2226,7 +2238,7 @@ print_dry_run_plan() {
   elif [ "${pdr_no_setup}" = "1" ]; then
     log "[dry-run] Tailscale: skip auto-discovery (--no-setup)"
   else
-    log "[dry-run] Tailscale: auto-discover running node (read-only 'tailscale status --json', <=${IMP_TAILSCALE_PROBE_TIMEOUT_SECS}s); if Running, run '${pdr_install_dir}/imp setup tailscale' (non-fatal; pass --no-tailscale to skip)"
+    log "[dry-run] Tailscale: auto-discover running node (read-only 'tailscale status --json', <=${IMP_TAILSCALE_PROBE_TIMEOUT_SECS}s); if Running, run '${pdr_install_dir}/imp up --tailscale' (non-fatal; pass --no-tailscale to skip)"
   fi
   if [ "${pdr_pair}" = "1" ]; then
     log "[dry-run] Optional add-on (pair): run '${pdr_install_dir}/imp pair' after setup on an interactive TTY (skipped on --yes or non-TTY)"
@@ -2240,11 +2252,11 @@ print_dry_run_plan() {
     pdr_has_addons=1
   fi
   if should_auto_run_setup "${pdr_had_config}" "${pdr_no_setup}" "${pdr_has_addons}"; then
-    log "[dry-run] Setup: run '${pdr_install_dir}/imp setup </dev/tty' (first-time interactive setup)"
+    log "[dry-run] Setup: run '${pdr_install_dir}/imp up --setup </dev/tty' (first-time interactive setup)"
   elif [ "${pdr_had_config}" = "1" ]; then
-    log "[dry-run] Setup: skip automatic 'imp setup' (existing config)"
+    log "[dry-run] Setup: skip automatic 'imp up --setup' (existing config)"
   else
-    log "[dry-run] Setup: skip automatic 'imp setup' (non-interactive, CI, opt-out, or explicit add-ons)"
+    log "[dry-run] Setup: skip automatic 'imp up --setup' (non-interactive, CI, opt-out, or explicit add-ons)"
   fi
   log "[dry-run] No files or host services were modified."
 }
@@ -2525,7 +2537,15 @@ configure_tailscale() {
     if [ "${ct_auto}" = "1" ]; then
       return 0
     fi
-    die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp setup tailscale'; install a newer release or re-run with --head or --from-source."
+    die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp up --tailscale'; install a newer release or re-run with --head or --from-source."
+  fi
+  ct_has_init_only=0
+  if supports_imp_init_only "${ct_imp_bin}"; then
+    ct_has_init_only=1
+  elif [ "${ct_auto}" = "1" ]; then
+    # Older pinned releases lacking --init-only would start a detached triad on
+    # bare 'imp up --tailscale'; skip automatic Tailscale setup on those builds.
+    return 0
   fi
 
   ct_ts_shim_dir=""
@@ -2541,13 +2561,13 @@ configure_tailscale() {
     fi
     rm -f "${ct_status_json}"
     [ "${ct_state}" = "Running" ] || return 0
-    # `imp setup tailscale` locates lowercase `tailscale` via PATH; expose the
+    # `imp up --tailscale` locates lowercase `tailscale` via PATH; expose the
     # macOS Tailscale.app CLI through a transient symlink for this call only.
     if ! has_cmd tailscale; then
       ct_ts_shim_dir="${IMP_TMP_DIR}/ts-bin"
       if ! mkdir -p "${ct_ts_shim_dir}" || ! ln -sf "${ct_ts_bin}" "${ct_ts_shim_dir}/tailscale"; then
         rm -rf "${ct_ts_shim_dir}"
-        warn "Tailscale is running at ${ct_ts_bin}, but could not prepare a temporary CLI shim; skipped automatic Tailscale setup. Enable CLI integration in Tailscale.app, then run 'imp setup tailscale'."
+        warn "Tailscale is running at ${ct_ts_bin}, but could not prepare a temporary CLI shim; skipped automatic Tailscale setup. Enable CLI integration in Tailscale.app, then run 'imp up --tailscale'."
         return 0
       fi
     fi
@@ -2596,14 +2616,14 @@ configure_tailscale() {
 
       if ! has_cmd tailscale; then
         if [ "${IMP_OS}" = "darwin" ] && [ -d "/Applications/Tailscale.app" ]; then
-          die "tailscale CLI was not found in PATH, but /Applications/Tailscale.app is installed. Enable CLI integration in Tailscale.app settings, run '${ct_up_cmd}', then re-run 'imp setup tailscale' (or re-run this installer with --tailscale)."
+          die "tailscale CLI was not found in PATH, but /Applications/Tailscale.app is installed. Enable CLI integration in Tailscale.app settings, run '${ct_up_cmd}', then re-run 'imp up --tailscale' (or re-run this installer with --tailscale)."
         fi
-        die "tailscale CLI was not found in PATH. Install Tailscale with '${ct_install_cmd}' (or ${ct_dl_url}), authenticate with '${ct_up_cmd}', then re-run this installer with --tailscale (or 'imp setup tailscale') to resume idempotently."
+        die "tailscale CLI was not found in PATH. Install Tailscale with '${ct_install_cmd}' (or ${ct_dl_url}), authenticate with '${ct_up_cmd}', then re-run this installer with --tailscale (or 'imp up --tailscale') to resume idempotently."
       fi
     fi
 
     # State B: Installed, not logged in / stopped. State A (Running) skips straight
-    # to `imp setup tailscale` with zero re-auth and zero daemon restart.
+    # to `imp up --tailscale` with zero re-auth and zero daemon restart.
     ct_status_json="${IMP_TMP_DIR}/ts_status.json"
     ct_state=""
     if tailscale status --json >"${ct_status_json}" 2>/dev/null; then
@@ -2634,7 +2654,7 @@ configure_tailscale() {
             rm -f "${ct_key_tmp}"
           fi
           if [ "${ct_up_rc}" -ne 0 ]; then
-            die "tailscale up failed (exit ${ct_up_rc}). Verify your auth key or operator permissions, run 'tailscale up' manually, then re-run 'imp setup tailscale'."
+            die "tailscale up failed (exit ${ct_up_rc}). Verify your auth key or operator permissions, run 'tailscale up' manually, then re-run 'imp up --tailscale'."
           fi
         elif [ "${ct_interactive}" = "1" ]; then
           log "Tailscale is not connected (state: ${ct_state}); running 'tailscale up'..."
@@ -2642,9 +2662,9 @@ configure_tailscale() {
           tailscale up </dev/tty || ct_up_rc=$?
           if [ "${ct_up_rc}" -ne 0 ]; then
             if [ "${IMP_OS}" = "linux" ]; then
-              die "tailscale up failed (exit ${ct_up_rc}). Run 'sudo tailscale up' (or grant operator access with 'sudo tailscale set --operator=\"\$USER\"'), then re-run 'imp setup tailscale'."
+              die "tailscale up failed (exit ${ct_up_rc}). Run 'sudo tailscale up' (or grant operator access with 'sudo tailscale set --operator=\"\$USER\"'), then re-run 'imp up --tailscale'."
             fi
-            die "tailscale up failed (exit ${ct_up_rc}). Run 'tailscale up', then re-run 'imp setup tailscale'."
+            die "tailscale up failed (exit ${ct_up_rc}). Run 'tailscale up', then re-run 'imp up --tailscale'."
           fi
         fi
         ;;
@@ -2652,10 +2672,15 @@ configure_tailscale() {
   fi
 
   # Delegate Serve inspection, [ui] 0600 auth hardening, Funnel fail-closed,
-  # MagicDNS/HTTPS hints, and idempotent `tailscale serve --bg` to `imp setup tailscale`.
+  # MagicDNS/HTTPS hints, and idempotent `tailscale serve --bg` to `imp up --tailscale`.
   ct_err="${IMP_TMP_DIR}/ts_setup.err"
   ct_rc=0
-  set -- setup tailscale
+  set -- up --tailscale
+  if [ "${ct_has_init_only}" = "1" ]; then
+    set -- "$@" --init-only
+  else
+    warn "installed imp (${IMP_INSTALLED_VERSION}) lacks 'imp up --init-only'; 'imp up --tailscale' may start a detached triad."
+  fi
   if [ "${ct_port_set}" = "1" ]; then
     set -- "$@" --port "${ct_port}"
   fi
@@ -2687,18 +2712,18 @@ configure_tailscale() {
       ct_alt_port=8443
       [ "${ct_https_port}" = "8443" ] && ct_alt_port=10000
       if grep -Fq 'is already mapped to' "${ct_err}"; then
-        warn "Tailscale is running, but HTTPS port ${ct_https_port} is already in use; skipped automatic Tailscale setup (existing service untouched). Re-run with --tailscale-port ${ct_alt_port} (or 'imp setup tailscale --https-port ${ct_alt_port}')."
+        warn "Tailscale is running, but HTTPS port ${ct_https_port} is already in use; skipped automatic Tailscale setup (existing service untouched). Re-run with --tailscale-port ${ct_alt_port} (or 'imp up --tailscale --https-port ${ct_alt_port}')."
       elif grep -Fqi 'funnel is active' "${ct_err}"; then
         warn "Tailscale Funnel is active on HTTPS port ${ct_https_port}; skipped automatic Tailscale setup to avoid public exposure. Disable it with 'tailscale funnel --https=${ct_https_port} off' or re-run with --tailscale-port ${ct_alt_port}."
       elif [ "${IMP_OS}" = "linux" ] && grep -Eqi 'access denied|permission denied|operator' "${ct_err}"; then
-        warn "Tailscale is running, but operator permission is required; skipped automatic Tailscale setup. Run 'sudo tailscale set --operator=\"\$USER\"', then 'imp setup tailscale'."
+        warn "Tailscale is running, but operator permission is required; skipped automatic Tailscale setup. Run 'sudo tailscale set --operator=\"\$USER\"', then 'imp up --tailscale'."
       elif grep -Eqi 'magicdns|https certificates|serve is not enabled|login\.tailscale\.com/admin/dns' "${ct_err}"; then
-        warn "Tailscale is running, but MagicDNS or HTTPS Certificates are not enabled yet; skipped automatic Tailscale setup. Enable them at ${IMP_TAILSCALE_DNS_ADMIN_URL}, then run 'imp setup tailscale'."
+        warn "Tailscale is running, but MagicDNS or HTTPS Certificates are not enabled yet; skipped automatic Tailscale setup. Enable them at ${IMP_TAILSCALE_DNS_ADMIN_URL}, then run 'imp up --tailscale'."
       elif grep -Eqi 'not logged in|currently stopped' "${ct_err}"; then
         :
       else
         ct_reason="$(tr -d '\r' < "${ct_err}" | grep -v '^[[:space:]]*$' | head -n 1 || true)"
-        warn "Skipped automatic Tailscale setup (${ct_reason:-exit ${ct_rc}}); local imp install is ready. Run 'imp setup tailscale' for details."
+        warn "Skipped automatic Tailscale setup (${ct_reason:-exit ${ct_rc}}); local imp installation is ready. Run 'imp up --tailscale' for details."
       fi
     fi
     rm -f "${ct_out}" "${ct_err}"
@@ -2713,7 +2738,7 @@ configure_tailscale() {
     if grep -Fq 'is already mapped to' "${ct_err}"; then
       ct_alt_port=8443
       [ "${ct_https_port}" = "8443" ] && ct_alt_port=10000
-      warn "Re-run with --tailscale-port ${ct_alt_port} (or 'imp setup tailscale --https-port ${ct_alt_port}') to keep the existing service untouched."
+      warn "Re-run with --tailscale-port ${ct_alt_port} (or 'imp up --tailscale --https-port ${ct_alt_port}') to keep the existing service untouched."
     elif grep -Eq 'not logged in|currently stopped' "${ct_err}"; then
       warn "For non-interactive login, re-run with --tailscale-authkey-file <PATH> or TAILSCALE_AUTHKEY (never pass raw keys as CLI flags)."
     fi
@@ -3123,8 +3148,9 @@ main() {
     "${m_base_url}" "${IMP_INSTALLED_SOURCE_DIR}" "${IMP_INSTALLED_GIT_URL}"
   configure_path "${m_install_dir}" "${m_no_modify_path}"
 
-  # Run `setup tailscale` before `setup service` so `[ui]` auth_token, device_auth,
-  # public_url, and trusted_proxies are persisted (0600) before the daemon starts.
+  # Run `up --tailscale --init-only` before `up --service` so `[ui]` auth_token, device_auth,
+  # public_url, and trusted_proxies are persisted (0600) before the daemon starts
+  # (auto-discovery is skipped on older pinned releases lacking `--init-only`).
   if [ "${m_with_tailscale}" = "1" ]; then
     configure_tailscale \
       "${m_imp_bin}" "${m_port}" "${m_port_set}" \
@@ -3137,12 +3163,12 @@ main() {
 
   if [ "${m_with_service}" = "1" ]; then
     if ! supports_imp_setup "${m_imp_bin}"; then
-      die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp setup service'; install a newer release or re-run with --head or --from-source."
+      die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp up --service'; install a newer release or re-run with --head or --from-source."
     fi
     if [ "${m_port_set}" = "1" ]; then
-      "${m_imp_bin}" setup service --port "${m_port}" --imp-bin "${m_imp_bin}"
+      "${m_imp_bin}" up --service --port "${m_port}"
     else
-      "${m_imp_bin}" setup service --imp-bin "${m_imp_bin}"
+      "${m_imp_bin}" up --service
     fi
   fi
 
@@ -3168,21 +3194,21 @@ main() {
       # which may keep a foreground server running until Ctrl-C.
       cleanup
       IMP_TMP_DIR=""
-      log "Starting first-time setup ('imp setup')..."
+      log "Starting first-time setup ('imp up --setup')..."
       m_setup_rc=0
       # Catch (rather than ignore) INT so execve resets SIGINT to SIG_DFL in
-      # `imp setup` while letting the shell observe and propagate its exit code.
+      # `imp up --setup` while letting the shell observe and propagate its exit code.
       trap ':' INT
-      "${m_imp_bin}" setup </dev/tty || m_setup_rc=$?
+      "${m_imp_bin}" up --setup </dev/tty || m_setup_rc=$?
       trap 'cleanup; exit 130' INT
       if [ "${m_setup_rc}" -ne 0 ]; then
-        warn "'imp setup' exited with status ${m_setup_rc}; imp remains installed at ${m_imp_bin}. Run 'imp setup' to configure Impromptu."
+        warn "'imp up --setup' exited with status ${m_setup_rc}; imp remains installed at ${m_imp_bin}. Run 'imp up --setup' to configure Impromptu."
         return "${m_setup_rc}"
       fi
       return 0
     fi
     m_setup_unsupported=1
-    warn "installed imp (${IMP_INSTALLED_VERSION}) does not include guided 'imp setup'; run 'imp setup' after upgrading."
+    warn "installed imp (${IMP_INSTALLED_VERSION}) does not include guided 'imp up --setup'; run 'imp up --setup' after upgrading."
   fi
 
   if [ "${m_with_service}" = "0" ]; then
@@ -3196,18 +3222,18 @@ main() {
     if [ "${m_https_port}" != "${IMP_DEFAULT_HTTPS_PORT}" ]; then
       m_ts_extra=" --https-port ${m_https_port}"
     fi
-    printf '\nStart the Impromptu server (embedded web UI + Store on http://127.0.0.1:%s):\n' "${m_banner_port}"
+    printf '\nStart the Impromptu server (web UI + state on http://127.0.0.1:%s):\n' "${m_banner_port}"
     if [ "${m_port_set}" = "1" ] && [ "${m_port}" != "${IMP_DEFAULT_PORT}" ]; then
-      printf '  imp ui --port %s\n' "${m_port}"
+      printf '  imp up --port %s\n' "${m_port}"
       printf '\nOptional local-hosting add-ons (run anytime):\n'
-      printf '  imp setup service --port %s\n' "${m_port}"
-      printf '  imp setup tailscale --port %s%s\n' "${m_port}" "${m_ts_extra}"
+      printf '  imp up --service --port %s\n' "${m_port}"
+      printf '  imp up --tailscale --port %s%s\n' "${m_port}" "${m_ts_extra}"
       printf '  imp pair\n'
     else
-      printf '  imp ui\n'
+      printf '  imp up\n'
       printf '\nOptional local-hosting add-ons (run anytime):\n'
-      printf '  imp setup service\n'
-      printf '  imp setup tailscale%s\n' "${m_ts_extra}"
+      printf '  imp up --service\n'
+      printf '  imp up --tailscale%s\n' "${m_ts_extra}"
       printf '  imp pair\n'
     fi
   elif [ "${m_pair}" = "0" ]; then
@@ -3216,9 +3242,9 @@ main() {
   fi
 
   if [ "${m_had_config}" = "1" ]; then
-    log "Updated imp — run 'imp setup' to reconfigure."
+    log "Updated imp — run 'imp up --setup' to reconfigure."
   elif [ "${m_setup_unsupported}" = "0" ]; then
-    log "Run 'imp setup' to configure Impromptu."
+    log "Run 'imp up --setup' to configure Impromptu."
   fi
 }
 

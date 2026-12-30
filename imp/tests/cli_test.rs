@@ -153,40 +153,44 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
         matches!(p.command, Some(Run { prompt: Some(ref s), keep_alive: false, .. }) if s == "hi")
     );
     ok("agent spawn -p hi", |c| matches!(c, Run { prompt: Some(ref s), .. } if s == "hi"));
-    ok("agent emit --kind external --target http://h --bearer-token-env IMP_TOK", |c| {
-        matches!(c, Emit { kind: Some(_), target: Some(_), bearer_token_env: Some(_), .. })
-    });
-    ok("agent emit --stdio", |c| matches!(c, Emit { kind: None, stdio: true, .. }));
     ok("agent serve --http 127.0.0.1:8 --unix /i.s --bearer-token-env IMP_TOK", |c| {
         matches!(c, Serve { command: None, http: Some(_), unix: Some(_), bearer_token_env: Some(_) })
     });
-    ok("agent store --listen /s.sock", |c| {
+    ok("agent serve state --listen /s.sock", |c| {
         matches!(
             c,
-            EngineCommand::Store(ref a)
-                if a.listen.as_deref().and_then(|p| p.to_str()) == Some("/s.sock")
-                    && a.http.is_none()
-                    && a.backend.is_none()
-                    && a.database_url.is_none()
-                    && a.scope.is_none()
+            EngineCommand::Serve { command: Some(ref sub), .. }
+                if matches!(
+                    sub.as_ref(),
+                    impromptu::ServeSubcommand::State(ref s)
+                        if s.state.listen.as_deref().and_then(|p| p.to_str()) == Some("/s.sock")
+                            && s.state.http.is_none()
+                            && s.state.backend.is_none()
+                            && s.state.database_url.is_none()
+                            && s.state.scope.is_none()
+                )
         )
     });
     ok(
-        "agent store --backend postgres --database-url postgres://u@localhost/db --scope acme --listen /pg.sock",
+        "agent serve state --backend postgres --database-url postgres://u@localhost/db --scope acme --listen /pg.sock",
         |c| {
             matches!(
                 c,
-                EngineCommand::Store(ref a)
-                    if a.listen.as_deref().and_then(|p| p.to_str()) == Some("/pg.sock")
-                        && a.http.is_none()
-                        && a.backend.as_deref() == Some("postgres")
-                        && a.database_url.as_deref() == Some("postgres://u@localhost/db")
-                        && a.scope.as_deref() == Some("acme")
+                EngineCommand::Serve { command: Some(ref sub), .. }
+                    if matches!(
+                        sub.as_ref(),
+                        impromptu::ServeSubcommand::State(ref s)
+                            if s.state.listen.as_deref().and_then(|p| p.to_str()) == Some("/pg.sock")
+                                && s.state.http.is_none()
+                                && s.state.backend.as_deref() == Some("postgres")
+                                && s.state.database_url.as_deref() == Some("postgres://u@localhost/db")
+                                && s.state.scope.as_deref() == Some("acme")
+                    )
             )
         },
     );
     let root = AgentCli::command();
-    assert!(root.find_subcommand("swarm").is_none() && root.find_subcommand("store").is_some());
+    assert!(root.find_subcommand("swarm").is_none() && root.find_subcommand("store").is_none());
     for b in [
         "--output-format xml spawn -p hi",
         "--replay /a.jsonl",
@@ -207,12 +211,22 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
         "emit --kind external --bearer-token raw",
         "serve --http 127.0.0.1:8 --bearer-token raw",
         "ui --auth-token raw",
+        "serve ui --auth-token raw",
+        "store --listen /s.sock",
+        "state --listen /s.sock",
+        "setup",
+        "doctor",
+        "scope list",
+        "ui --port 0",
+        "agent --name w1",
+        "emit --stdio",
+        "internal",
         "--model m/1 run -p hi",
         "--principal lead run -p hi",
         "--verbose=false run -p hi",
         "run --resume s1 --fork s1:t1 -p hi",
-        "swarm --store /s.db",
-        "store --store /s.db status",
+        "swarm --state /s.db",
+        "store --state /s.db status",
     ] {
         assert!(AgentCli::try_parse_from(format!("agent {b}").split_whitespace()).is_err());
     }
@@ -302,21 +316,6 @@ async fn agent_builder_plugins_tools_prompt_and_config_errors() {
         .unwrap();
         assert!(err.contains(e), "expected {e:?} in {err:?}");
     }
-}
-
-#[tokio::test] // allow_core_test
-async fn agent_remote_target_does_not_mutate_store() {
-    let tmp = tempfile::tempdir().unwrap();
-    let cfg = write_file(&tmp.path().join("cfg.toml"), "system_prompt_path = \"/no/skip.md\"\n");
-    let db = tmp.path().join("store.db");
-    let _ = impromptu_store::open_store_path(&db).unwrap();
-    let _ = agent_for_cfg(
-        &cfg,
-        &format!("--store {} emit --principal rc --role worker --target http://127.0.0.1:9 --kind external --payload {{\"text\":\"hi\"}}", db.display()),
-    )
-    .run()
-    .await;
-    assert!(actor_get(&impromptu_store::open_store_path(&db).unwrap(), "rc").unwrap().is_none());
 }
 
 #[tokio::test] // allow_core_test
@@ -429,8 +428,8 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     let _reaper = DetachedDaemonReaper::new(&[&db, &watch_db]);
     let _ = impromptu_store::open_store_path(&db).unwrap();
 
-    let parsed_ui = parse_cli("agent ui --port 0");
-    assert!(matches!(parsed_ui.command, Some(EngineCommand::Ui(_))));
+    let parsed_ui = parse_cli("agent serve ui --port 0");
+    assert!(matches!(parsed_ui.command, Some(EngineCommand::Serve { command: Some(ref sub), .. }) if matches!(sub.as_ref(), impromptu::ServeSubcommand::Ui(_))));
     let parsed_flag = parse_cli("agent spawn --ui --ui-port 0");
     assert!(parsed_flag.opts.ui && parsed_flag.opts.ui_port == Some(0));
 
@@ -440,7 +439,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     let mut ui_cfg1 = impromptu_ui::ServerConfig::new(&db);
     ui_cfg1.port = 0;
     let ui_h = impromptu_ui::Ui::new(ui_cfg1).with_addr_slot(Arc::clone(&slot));
-    let agent = agent_for_cfg(&cfg, &format!("--store {} spawn", db.display()))
+    let agent = agent_for_cfg(&cfg, &format!("--state {} spawn", db.display()))
         .hook(hook_model("ui-stop", move |ctx: &mut Context| {
             let stop_ui2 = stop_ui2.clone();
             ctx.source(move |sink, _| {
@@ -474,23 +473,23 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     let mut ui_cfg2 = impromptu_ui::ServerConfig::new(&db);
     ui_cfg2.port = 0;
     let probe_handle = impromptu_ui::Ui::new(ui_cfg2);
-    let ui_probe = agent_for_cfg(&cfg, &format!("--store {} spawn -p hi", db.display()))
+    let ui_probe = agent_for_cfg(&cfg, &format!("--state {} spawn -p hi", db.display()))
         .hook(hook_model("ok", |_: &mut Context| {}))
         .with_ui(TestUi(probe_handle.clone()));
     ui_probe.run().await.unwrap();
     assert!(probe_handle.addr().is_some());
 
-    agent_for_cfg(&cfg, &format!("--store {} spawn --ui --ui-port 0 -p hi", db.display()))
+    agent_for_cfg(&cfg, &format!("--state {} spawn --ui --ui-port 0 -p hi", db.display()))
         .hook(hook_model("ok", |_: &mut Context| {}))
         .run()
         .await
         .unwrap();
 
-    // Verify `agent ui --store <db> --port 0` binary serves HTTP over loopback.
+    // Verify `agent ui --state <db> --port 0` binary serves HTTP over loopback.
     let bin = common::find_runfile_any(&["imp"]);
     let mut ui_cmd = Command::new(&bin);
     ui_cmd
-        .args(["--store", &db.to_string_lossy(), "ui", "--port", "0"])
+        .args(["--state", &db.to_string_lossy(), "serve", "ui", "--port", "0"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = common::ChildProcessGroup::spawn(ui_cmd, true).unwrap();
@@ -534,7 +533,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     let _ = child.wait();
 
     // Verify `imp ui` CLI validation (--help, non-loopback fail-closed, rejected flags) & `--hot-reload` exec restart.
-    let help_out = Command::new(&bin).args(["ui", "--help"]).output().unwrap();
+    let help_out = Command::new(&bin).args(["serve", "ui", "--help"]).output().unwrap();
     assert!(help_out.status.success());
     let help_str = String::from_utf8_lossy(&help_out.stdout);
     assert!(
@@ -544,22 +543,22 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     );
     for removed in ["--watch-self", "--watch-bin", "--frontend-dir"] {
         assert!(!help_str.contains(removed), "unexpected legacy flag in --help: {removed}");
-        let bad = Command::new(&bin).args(["ui", removed]).output().unwrap();
+        let bad = Command::new(&bin).args(["serve", "ui", removed]).output().unwrap();
         assert!(!bad.status.success(), "removed flag {removed} should fail CLI parsing");
     }
     let conflict =
-        Command::new(&bin).args(["ui", "--hot-reload", "--no-hot-reload"]).output().unwrap();
+        Command::new(&bin).args(["serve", "ui", "--hot-reload", "--no-hot-reload"]).output().unwrap();
     assert!(!conflict.status.success(), "--hot-reload and --no-hot-reload must conflict");
     let dbs = db.to_string_lossy().to_string();
     let bad_bind = Command::new(&bin)
-        .args(["--store", &dbs, "ui", "--bind", "0.0.0.0", "--port", "7700"])
+        .args(["--state", &dbs, "serve", "ui", "--bind", "0.0.0.0", "--port", "7700"])
         .output()
         .unwrap();
     assert!(!bad_bind.status.success());
     let fail_rem = Command::new(&bin)
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
-        .args(["--store", &dbs, "ui", "--bind", "0.0.0.0", "--port", "0", "--allow-remote"])
+        .args(["--state", &dbs, "serve", "ui", "--bind", "0.0.0.0", "--port", "0", "--allow-remote"])
         .output()
         .unwrap();
     assert!(!fail_rem.status.success());
@@ -596,7 +595,7 @@ async fn agent_rejects_non_text_repl_and_exposes_net_router() {
 
     let db_cat = tmp.path().join("cat.db");
     let st_cat = impromptu_store::open_store_path(&db_cat).unwrap();
-    let mut custom = agent_for_cfg(&cfg, &format!("--store {} run -p hi", db_cat.display()))
+    let mut custom = agent_for_cfg(&cfg, &format!("--state {} run -p hi", db_cat.display()))
         .hook(hook_model("ok", |_: &mut Context| {}))
         .with_ui(TestUi(impromptu_ui::Ui::with_store("").with_auto_start(false)));
     custom.fallback_principal = Some("fb-agent".into());
@@ -657,14 +656,17 @@ fn bare_imp_exits_zero_idle_without_hanging() {
 #[test] // allow_core_test
 fn ui_subcommand_exposes_no_auth_and_rejects_auth_token_conflict() {
     let help = AgentCli::command()
+        .find_subcommand_mut("serve")
+        .expect("serve subcommand")
         .find_subcommand_mut("ui")
-        .expect("ui subcommand")
+        .expect("serve ui subcommand")
         .render_help()
         .to_string();
     assert!(help.contains("--no-auth"), "missing --no-auth in ui help:\n{help}");
-    assert!(AgentCli::try_parse_from(["imp", "ui", "--allow-remote", "--no-auth"]).is_ok());
+    assert!(AgentCli::try_parse_from(["imp", "serve", "ui", "--allow-remote", "--no-auth"]).is_ok());
     assert!(AgentCli::try_parse_from([
         "imp",
+        "serve",
         "ui",
         "--allow-remote",
         "--no-auth",
@@ -743,10 +745,10 @@ async fn default_detached_ui_peer_serves_static_host_and_is_reused() {
                 "--ui",
                 "--ui-port",
                 &port.to_string(),
-                "--store-listen",
+                "--state-listen",
                 "--config",
                 &cfg.to_string_lossy(),
-                "--store",
+                "--state",
                 &db.to_string_lossy(),
                 "--keep-alive",
             ])
@@ -838,10 +840,10 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
             "--ui",
             "--ui-port",
             &port.to_string(),
-            "--store-listen",
+            "--state-listen",
             "--config",
             &cfg.to_string_lossy(),
-            "--store",
+            "--state",
             &db.to_string_lossy(),
             "--keep-alive",
         ])
@@ -936,36 +938,48 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    // Count `impromptu-store` processes whose cmdline references our isolated socket path.
+    // Count `impromptu-store` processes whose cmdline references our isolated socket path,
+    // polling briefly so a freshly registered `worker1` finishes fork+exec before checking cmdline.
     let sock_str = sock.to_string_lossy().to_string();
-    let mut store_pids_for_sock = Vec::new();
-    let mut child_pids_of_lead = Vec::new();
-    for ent in std::fs::read_dir("/proc").unwrap().flatten() {
-        let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() else { continue };
-        let Ok(stat) = std::fs::read_to_string(ent.path().join("stat")) else { continue };
-        let Some(rparen) = stat.rfind(')') else { continue };
-        let ppid = stat[rparen + 2..].split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok());
-        if ppid == Some(lead_pid) {
-            let cmd = std::fs::read_to_string(ent.path().join("cmdline")).unwrap_or_default();
-            child_pids_of_lead.push((pid, cmd.replace('\0', " ")));
+    let proc_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (store_pids_for_sock, worker1_pid) = loop {
+        let mut store_pids_for_sock = Vec::new();
+        let mut child_pids_of_lead = Vec::new();
+        for ent in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() else { continue };
+            let Ok(stat) = std::fs::read_to_string(ent.path().join("stat")) else { continue };
+            let Some(rparen) = stat.rfind(')') else { continue };
+            let ppid =
+                stat[rparen + 2..].split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok());
+            if ppid == Some(lead_pid) {
+                let cmd = std::fs::read_to_string(ent.path().join("cmdline")).unwrap_or_default();
+                child_pids_of_lead.push((pid, cmd.replace('\0', " ")));
+            }
+            let Ok(cmd) = std::fs::read_to_string(ent.path().join("cmdline")) else { continue };
+            if cmd.contains(&sock_str) {
+                store_pids_for_sock.push((pid, cmd.replace('\0', " ")));
+            }
         }
-        let Ok(cmd) = std::fs::read_to_string(ent.path().join("cmdline")) else { continue };
-        if cmd.contains(&sock_str) {
-            store_pids_for_sock.push((pid, cmd.replace('\0', " ")));
+        if let Some(pid) = child_pids_of_lead
+            .iter()
+            .find(|(_, c)| c.contains("--principal worker1"))
+            .map(|(pid, _)| *pid)
+        {
+            break (store_pids_for_sock, pid);
         }
-    }
+        if tokio::time::Instant::now() >= proc_deadline {
+            panic!(
+                "expected worker1 as child of lead ({lead_pid}), got {child_pids_of_lead:?}; stderr:\n{}",
+                stderr_tail(&lead_stderr_log)
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
     assert_eq!(
         store_pids_for_sock.len(),
         1,
         "expected exactly 1 shared impromptu-store listening on {sock_str}, got {store_pids_for_sock:?}"
     );
-    let worker1_pid = child_pids_of_lead
-        .iter()
-        .find(|(_, c)| c.contains("--principal worker1"))
-        .map(|(pid, _)| *pid)
-        .unwrap_or_else(|| {
-            panic!("expected worker1 as child of lead ({lead_pid}), got {child_pids_of_lead:?}")
-        });
     let store_pid_before = std::fs::read_to_string(&pid_file)
         .expect("store pid file written")
         .trim()
@@ -996,10 +1010,10 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
             "--ui",
             "--ui-port",
             &port.to_string(),
-            "--store-listen",
+            "--state-listen",
             "--config",
             &cfg.to_string_lossy(),
-            "--store",
+            "--state",
             &db.to_string_lossy(),
             "--keep-alive",
         ])
@@ -1131,7 +1145,7 @@ async fn lead_fatal_error_flushes_to_shared_store_before_shutdown() {
     let err = Agent::new()
         .with_ui(TestUi(impromptu_ui::Ui::auto_disabled()))
         .with_cli(parse_cli(&format!(
-            "agent spawn --principal lead --role lead --ui --ui-port 0 --store-listen --config {} --store {} --model bad -p hi",
+            "agent spawn --principal lead --role lead --ui --ui-port 0 --state-listen --config {} --state {} --model bad -p hi",
             cfg.display(),
             db.display()
         )))
@@ -1163,7 +1177,7 @@ async fn bare_lead_without_ui_or_store_flags_spawns_zero_ui_and_store_processes(
     let cfg = dir.path().join("cfg.toml");
     write_file(&cfg, &common::oss_plugins_toml(&[]));
 
-    // Even with `--principal lead --role lead`, omitting `--ui`/`--store`/`--store-listen`
+    // Even with `--principal lead --role lead`, omitting `--ui`/`--state`/`--state-listen`
     // must start 0 UI servers and 0 `impromptu-store` processes.
     let out = Command::new(&imp_bin)
         .env("HOME", dir.path())
@@ -1193,7 +1207,7 @@ async fn bare_lead_without_ui_or_store_flags_spawns_zero_ui_and_store_processes(
         "should not create store socket"
     );
 
-    // Passing `--store-listen` without a SQLite store path must return a clear error.
+    // Passing `--state-listen` without a SQLite store path must return a clear error.
     let err_out = Command::new(&imp_bin)
         .env("HOME", dir.path())
         .env("XDG_STATE_HOME", dir.path().join("state"))
@@ -1207,34 +1221,34 @@ async fn bare_lead_without_ui_or_store_flags_spawns_zero_ui_and_store_processes(
             "lead",
             "--role",
             "lead",
-            "--store-listen",
+            "--state-listen",
             "--config",
             &cfg.to_string_lossy(),
         ])
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(!err_out.status.success(), "expected --store-listen without --store to fail");
+    assert!(!err_out.status.success(), "expected --state-listen without --state to fail");
     let err_txt = String::from_utf8_lossy(&err_out.stderr);
     assert!(
-        err_txt.contains("--store-listen requires a SQLite store path"),
+        err_txt.contains("--state-listen requires a SQLite store path"),
         "unexpected stderr: {err_txt}"
     );
 
-    // Passing `--store memory --ui` must fail fast with zero orphan detached `imp ui` spawn.
+    // Passing `--state memory --ui` must fail fast with zero orphan detached `imp ui` spawn.
     let t0 = std::time::Instant::now();
     let mem_out = Command::new(&imp_bin)
         .env("HOME", dir.path())
         .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("xdg_cfg"))
-        .args(["--store", "memory", "--config", &cfg.to_string_lossy(), "run", "--ui", "-p", "hi"])
+        .args(["--state", "memory", "--config", &cfg.to_string_lossy(), "run", "--ui", "-p", "hi"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(!mem_out.status.success(), "expected --store memory --ui to fail fast");
+    assert!(!mem_out.status.success(), "expected --state memory --ui to fail fast");
     assert!(
         t0.elapsed() < std::time::Duration::from_secs(3),
-        "--store memory --ui must fail fast without 5s discovery timeout"
+        "--state memory --ui must fail fast without 5s discovery timeout"
     );
     let mem_err = String::from_utf8_lossy(&mem_out.stderr);
     assert!(mem_err.contains("cannot share an in-memory store"), "unexpected stderr: {mem_err}");
@@ -1704,7 +1718,7 @@ async fn imp_keep_alive_and_plugin_tree_reap_on_drop_and_parent_sigkill() {
             "lead",
             "--config",
             &cfg.to_string_lossy(),
-            "--store",
+            "--state",
             &db1.to_string_lossy(),
             "--keep-alive",
         ])
@@ -1756,7 +1770,7 @@ async fn imp_keep_alive_and_plugin_tree_reap_on_drop_and_parent_sigkill() {
         .env("IMP_DIE_WITH_PARENT", "1")
         .args([
             "-c",
-            "\"$1\" run --principal worker1 --role worker --config \"$2\" --store \"$3\" --keep-alive & echo $! > \"$4\"; wait",
+            "\"$1\" run --principal worker1 --role worker --config \"$2\" --state \"$3\" --keep-alive & echo $! > \"$4\"; wait",
             "sh",
             &imp_bin.to_string_lossy(),
             &cfg.to_string_lossy(),
@@ -1909,7 +1923,7 @@ async fn agent_wiring_installs_tier3_tool_authorizer_and_model_swap_guard() {
         "agent",
         "--config",
         &cfg.to_string_lossy(),
-        "--store",
+        "--state",
         &store_path.to_string_lossy(),
         "--output-format",
         "json",
@@ -2139,7 +2153,7 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
         for flag in ["--config", "--json", "--agent", "--verbose"] {
             assert!(text.contains(flag), "missing {flag} in imp --help:\n{text}");
         }
-        for hidden_flag in ["--store", "--output-format", "--model", "--principal", "--role"] {
+        for hidden_flag in ["--state", "--store", "--output-format", "--model", "--principal", "--role"] {
             assert!(!text.contains(hidden_flag), "leaked {hidden_flag} in imp --help:\n{text}");
         }
         assert!(!text.contains("\x1b[") && !text.contains('\r'), "piped help leaked ANSI/CR");
@@ -2166,14 +2180,14 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
         "--timeout",
         "--skills",
         "--bashrc",
-        "--stores",
+        "--states",
         "--principal",
         "--scope-id",
         "--scope-token-env",
         "--fork",
         "--output-schema",
         "--ui-port",
-        "--store-listen",
+        "--state-listen",
         "--context-tokens",
         "--role",
         "--resume",
@@ -2195,7 +2209,7 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
         "/tmp/skills.json",
         "--bashrc",
         "/tmp/rc",
-        "--stores",
+        "--states",
         "aux=/tmp/aux.db",
         "--principal",
         "lead",
@@ -2207,7 +2221,7 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
         "{}",
         "--ui-port",
         "7711",
-        "--store-listen",
+        "--state-listen",
         "--context-tokens",
         "64000",
         "--role",
@@ -2234,9 +2248,9 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
         &["--help"][..],
         &["status"],
         &["inspect"],
-        &["doctor"],
+        &["status", "--check"],
         &["upgrade", "status"],
-        &["setup", "init", "--dry-run"],
+        &["up", "--init-only", "--dry-run"],
         &["upgrade", "check"],
     ] {
         let out = isolated_style_imp_cmd(tmp.path())
@@ -2260,11 +2274,11 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
         vec!["--agent", "pkg", "setup", "gemini"],
         vec!["--agent", "inspect"],
         vec!["--agent", "inspect", "graph"],
-        vec!["--agent", "doctor"],
+        vec!["--agent", "status", "--check"],
         vec!["--agent", "upgrade", "status"],
-        vec!["--agent", "setup", "init", "--dry-run"],
+        vec!["--agent", "up", "--init-only", "--dry-run"],
         vec!["--agent", "pair", "--list"],
-        vec!["--agent", "--store", &scope_db, "scope", "create", "demo"],
+        vec!["--agent", "--state", &scope_db, "serve", "state", "scope", "create", "demo"],
     ] {
         let out = isolated_style_imp_cmd(tmp.path())
             .env("CLICOLOR_FORCE", "1")
@@ -2386,7 +2400,7 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
 
     // Missing subcommand reports a missing subcommand (not the `about` text) and points to `<sub> --help`.
     // (`upgrade` is intentionally excluded because bare `imp upgrade` is now a direct action.)
-    for sub in ["pkg", "secret", "scope"] {
+    for sub in ["pkg", "secret"] {
         let missing_sub = isolated_style_imp_cmd(tmp.path())
             .args(["--agent", sub])
             .output()
@@ -2503,4 +2517,98 @@ fn cli_token_env_helpers_reject_invalid_unset_empty_and_control_without_echoing(
     let val = read_cli_token_from_env("--auth-token-env", ok_var).unwrap();
     std::env::remove_var(ok_var);
     assert_eq!(val, "tok-clean-123");
+}
+
+#[test] // allow_core_test
+fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
+    let mut root = AgentCli::command();
+    root.build();
+    let mut visible: Vec<&str> = root
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+        .map(clap::Command::get_name)
+        .collect();
+    visible.sort_unstable();
+    assert_eq!(visible, ["down", "pair", "pkg", "secret", "serve", "status", "up", "upgrade"]);
+    let mut hidden: Vec<&str> = root
+        .get_subcommands()
+        .filter(|c| c.is_hide_set() && c.get_name() != "help")
+        .map(clap::Command::get_name)
+        .collect();
+    hidden.sort_unstable();
+    assert_eq!(hidden, ["inspect", "run"]);
+
+    fn check_help(cmd: &mut clap::Command, path: &str) {
+        for (kind, text) in [
+            ("short", cmd.render_help().to_string()),
+            ("long", cmd.render_long_help().to_string()),
+        ] {
+            for forbidden in [
+                "--store",
+                "--default-store",
+                "--secondary-store",
+                "imp store",
+                "imp state",
+                "imp setup",
+                "imp doctor",
+                "imp scope",
+                "imp ui",
+                "imp agent",
+                "imp emit",
+                "imp internal",
+                "imp pair create",
+                "imp install",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "`{path}` {kind} help leaked `{forbidden}`:\n{text}"
+                );
+            }
+        }
+        for sub in cmd.get_subcommands_mut() {
+            if sub.get_name() == "help" {
+                continue;
+            }
+            let child = format!("{path} {}", sub.get_name());
+            check_help(sub, &child);
+        }
+    }
+    check_help(&mut root, "imp");
+
+    // Hidden 1-release `--store` alias still parses for installed v0.0.2569 service units.
+    let legacy_up = AgentCli::try_parse_from(["imp", "up", "--supervised", "--store", "/tmp/s.db"])
+        .expect("hidden --store alias on up");
+    assert_eq!(legacy_up.opts.store.as_deref(), Some(Path::new("/tmp/s.db")));
+    let canon_up = AgentCli::try_parse_from(["imp", "up", "--supervised", "--state", "/tmp/s.db"])
+        .expect("canonical --state on up");
+    assert_eq!(canon_up.opts.store.as_deref(), Some(Path::new("/tmp/s.db")));
+
+    // `EngineCommand::Debug` redacts `bearer_token_env`.
+    let raw_secret = "sk-secret-raw-999";
+    let serve_cmd = EngineCommand::Serve {
+        command: None,
+        http: Some("127.0.0.1:0".into()),
+        unix: None,
+        bearer_token_env: Some(raw_secret.into()),
+    };
+    let dbg = format!("{serve_cmd:?}");
+    assert!(!dbg.contains(raw_secret), "EngineCommand::Debug leaked bearer_token_env: {dbg}");
+
+    // `--json` overrides explicit `--output-format jsonl`.
+    assert_eq!(
+        parse_cli("agent --output-format jsonl --json status").opts.output_format,
+        OutputFormat::Json
+    );
+
+    // Non-UTF-8 env var reports invalid UTF-8 without leaking or panicking.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad_utf8_var = "IMP_TEST_CL3_TOK_NONUTF8_9A7F";
+        std::env::set_var(bad_utf8_var, std::ffi::OsStr::from_bytes(b"tok-\xff-bad"));
+        let err = impromptu::read_cli_token_from_env("--auth-token-env", bad_utf8_var).unwrap_err();
+        std::env::remove_var(bad_utf8_var);
+        assert!(err.contains("UTF-8"), "expected UTF-8 error, got: {err}");
+        assert!(!err.contains("tok-"), "non-UTF-8 token leaked: {err}");
+    }
 }

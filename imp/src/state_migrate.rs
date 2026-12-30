@@ -40,7 +40,6 @@ use impromptu_store_http::{
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,63 +62,6 @@ impl StateCliError {
     fn new(inner: MigrateError, as_json: bool) -> Self {
         Self { inner, as_json }
     }
-}
-
-/// Rewrites `imp store {mirror,migrate,backup} ...` into `imp state {mirror,migrate,backup} ...`
-/// so the compatibility alias works without breaking `StoreSubcommand`'s exhaustive ABI.
-pub(crate) fn rewrite_store_compat_alias(args: &[OsString]) -> Option<Vec<OsString>> {
-    const VALUE_FLAGS: &[&str] = &[
-        "--scope",
-        "--schema",
-        "--config",
-        "--listen",
-        "--http",
-        "--backend",
-        "--database-url",
-        "--database-url-file",
-        "--auth-token-env",
-        "--auth-config",
-        "--cors-origin",
-        "--store",
-        "--stack",
-        "--timeout",
-        "--skills",
-        "--bashrc",
-        "--output",
-        "--output-format",
-        "--principal",
-    ];
-    let mut store_idx = None;
-    let mut skip_next = false;
-    for (idx, arg) in args.iter().enumerate().skip(1) {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        let Some(s) = arg.to_str() else { continue };
-        if s == "--" {
-            break;
-        }
-        if s == "store" && store_idx.is_none() {
-            store_idx = Some(idx);
-            continue;
-        }
-        if let Some(si) = store_idx {
-            if s.starts_with('-') {
-                if VALUE_FLAGS.contains(&s) {
-                    skip_next = true;
-                }
-                continue;
-            }
-            if matches!(s, "mirror" | "migrate" | "backup") {
-                let mut rewritten = args.to_vec();
-                rewritten[si] = OsString::from("state");
-                return Some(rewritten);
-            }
-            return None;
-        }
-    }
-    None
 }
 
 /// Formats and exits with the exact `specs/cloud.md` §5.4 exit code on non-zero errors, matching
@@ -151,8 +93,7 @@ pub async fn run_state_subcommand(
 ) -> Result<(), String> {
     match sub {
         StateSubcommand::Seed(seed) => {
-            let store_args = parent.to_store_args();
-            run_store_seed_command(seed.as_ref(), &store_args, engine).await
+            run_store_seed_command(seed.as_ref(), parent, engine).await
         }
         StateSubcommand::Mirror(args) => {
             let as_json = engine.output_format == OutputFormat::Json;
@@ -190,7 +131,7 @@ pub async fn run_state_subcommand(
 fn reject_server_flags(parent: &StateArgs, sub_name: &str) -> Result<(), MigrateError> {
     if parent.has_server_flags() {
         return Err(MigrateError::usage(format!(
-            "server flags (--listen, --http, --auth-token-env, --auth-config, --cors-origin) cannot be combined with 'imp state {sub_name}'"
+            "server flags (--listen, --http, --auth-token-env, --auth-config, --cors-origin) cannot be combined with 'imp serve state {sub_name}'"
         )));
     }
     Ok(())
@@ -1315,51 +1256,14 @@ pub async fn run_state_backup(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::cli::{AgentCli, EngineCommand};
+    use crate::cli::{AgentCli, EngineCommand, ServeSubcommand};
     use clap::Parser;
-
-    #[test]
-    fn rewrites_store_compat_alias_only_for_mirror_migrate_backup() {
-        let to_os = |xs: &[&str]| -> Vec<OsString> { xs.iter().map(OsString::from).collect() };
-        assert_eq!(
-            rewrite_store_compat_alias(&to_os(&["imp", "store", "mirror", "--status"])),
-            Some(to_os(&["imp", "state", "mirror", "--status"]))
-        );
-        assert_eq!(
-            rewrite_store_compat_alias(&to_os(&["imp", "store", "migrate", "--rollback", "-y"])),
-            Some(to_os(&["imp", "state", "migrate", "--rollback", "-y"]))
-        );
-        assert_eq!(
-            rewrite_store_compat_alias(&to_os(&["imp", "store", "backup", "--json"])),
-            Some(to_os(&["imp", "state", "backup", "--json"]))
-        );
-        assert_eq!(
-            rewrite_store_compat_alias(&to_os(&["imp", "store", "seed", "--dry-run"])),
-            None
-        );
-        assert_eq!(
-            rewrite_store_compat_alias(&to_os(&["imp", "store", "--http", "127.0.0.1:7700"])),
-            None
-        );
-        assert_eq!(
-            rewrite_store_compat_alias(&to_os(&[
-                "imp", "store", "--scope", "foo", "mirror", "--status"
-            ])),
-            Some(to_os(&[
-                "imp", "state", "--scope", "foo", "mirror", "--status"
-            ]))
-        );
-        assert_eq!(
-            rewrite_store_compat_alias(&to_os(&["imp", "store", "--scope", "mirror"])),
-            None
-        );
-    }
 
     #[test]
     fn rollback_rejects_dry_run_with_exit_2() {
         let err = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "state",
             "migrate",
             "--rollback",
@@ -1376,6 +1280,7 @@ mod tests {
     fn state_cli_parses_and_redacts_debug_uris() {
         let cli = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "state",
             "mirror",
             "--from",
@@ -1385,9 +1290,12 @@ mod tests {
             "--once",
             "--json",
         ])
-        .expect("parse state mirror");
-        let Some(EngineCommand::State(args)) = cli.command else {
-            panic!("expected EngineCommand::State");
+        .expect("parse serve state mirror");
+        let Some(EngineCommand::Serve { command: Some(sub), .. }) = cli.command else {
+            panic!("expected EngineCommand::Serve(State)");
+        };
+        let ServeSubcommand::State(args) = *sub else {
+            panic!("expected ServeSubcommand::State");
         };
         let dbg = format!("{args:?}");
         assert!(!dbg.contains("supersecret"), "{dbg}");

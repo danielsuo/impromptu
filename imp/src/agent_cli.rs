@@ -75,40 +75,40 @@ const DIRECT_WATCH_BATCH_LIMIT: usize = 256;
 const DIRECT_WATCH_MAX_GAP: u64 = 2_000;
 const REDACTED: &str = "<redacted>";
 const STORE_URL_SECRET_HINT: &str =
-    "IMP_STORE_URL, IMP_STORE_URL_FILE, --store-url-file, or IMP_STORE_PASSWORD_FILE";
+    "IMP_STORE_URL, IMP_STORE_URL_FILE, --state-url-file, or IMP_STORE_PASSWORD_FILE";
 
-/// CLI arguments for `imp agent` (`EngineCommand::Agent`).
+/// CLI arguments for `imp serve agent` (`ServeSubcommand::Agent`).
 ///
-/// Secrets are never accepted on `argv`: `--store-token-env` and
+/// Secrets are never accepted on `argv`: `--state-token-env` and
 /// `--secondary-token-env` accept only environment variable names, URLs reject
 /// embedded passwords/tokens, and all `Debug` output redacts sensitive fields.
 #[derive(Args, Clone, Default, PartialEq, Eq)]
 pub struct AgentArgs {
-    /// Primary Store target (`http(s)://`, `postgres(ql)://`, `sqlite://`, local path, `memory://`,
-    /// or `<plugin>://`) without embedded credentials (mutually exclusive with `--stores-config`
-    /// and `--store-url-file`).
-    #[arg(long = "store-url", value_name = "URL", conflicts_with_all = ["stores_config", "store_url_file"])]
+    /// Primary State target (`http(s)://`, `postgres(ql)://`, `sqlite://`, local path, `memory://`,
+    /// or `<plugin>://`) without embedded credentials (mutually exclusive with `--states-config`
+    /// and `--state-url-file`).
+    #[arg(long = "state-url", alias = "store-url", value_name = "URL", conflicts_with_all = ["stores_config", "store_url_file"])]
     pub store_url: Option<String>,
-    /// Path to a regular file holding the primary Store target URL (keeps credentials out of `argv`).
-    #[arg(long = "store-url-file", value_name = "PATH", conflicts_with_all = ["stores_config", "store_url"])]
+    /// Path to a regular file holding the primary State target URL (keeps credentials out of `argv`).
+    #[arg(long = "state-url-file", alias = "store-url-file", value_name = "PATH", conflicts_with_all = ["stores_config", "store_url"])]
     pub store_url_file: Option<PathBuf>,
-    /// Path to a regular file holding the primary PostgreSQL Store password when omitted from the URL.
-    #[arg(long = "store-password-file", value_name = "PATH", conflicts_with = "stores_config")]
+    /// Path to a regular file holding the primary PostgreSQL State password when omitted from the URL.
+    #[arg(long = "state-password-file", alias = "store-password-file", value_name = "PATH", conflicts_with = "stores_config")]
     pub store_password_file: Option<PathBuf>,
-    /// Environment variable name holding the primary HTTP Store Bearer token (never pass a raw secret).
-    #[arg(long = "store-token-env", value_name = "VAR", conflicts_with = "stores_config")]
+    /// Environment variable name holding the primary HTTP State Bearer token (never pass a raw secret).
+    #[arg(long = "state-token-env", alias = "store-token-env", value_name = "VAR", conflicts_with = "stores_config")]
     pub store_token_env: Option<String>,
-    /// Optional pinned 32-hex-char `store_uid` for the primary Store.
-    #[arg(long = "store-uid", value_name = "UID", conflicts_with = "stores_config")]
+    /// Optional pinned 32-hex-char `store_uid` for the primary State.
+    #[arg(long = "state-uid", alias = "store-uid", value_name = "UID", conflicts_with = "stores_config")]
     pub store_uid: Option<String>,
-    /// Repeatable secondary Store attachment (`<id>=<url>`).
-    #[arg(long = "secondary-store", value_name = "ID=URL", conflicts_with = "stores_config")]
+    /// Repeatable secondary State attachment (`<id>=<url>`).
+    #[arg(long = "secondary-state", alias = "secondary-store", value_name = "ID=URL", conflicts_with = "stores_config")]
     pub secondary_stores: Vec<String>,
-    /// Repeatable secondary HTTP Store Bearer token env-var mapping (`<id>=<VAR>`).
+    /// Repeatable secondary HTTP State Bearer token env-var mapping (`<id>=<VAR>`).
     #[arg(long = "secondary-token-env", value_name = "ID=VAR", conflicts_with = "stores_config")]
     pub secondary_token_envs: Vec<String>,
-    /// TOML or JSON config file binding primary and 0..N secondary Stores (`deny_unknown_fields`).
-    #[arg(long = "stores-config", value_name = "PATH")]
+    /// TOML or JSON config file binding primary and 0..N secondary States (`deny_unknown_fields`).
+    #[arg(long = "states-config", alias = "stores-config", value_name = "PATH")]
     pub stores_config: Option<PathBuf>,
     /// Agent identity name (canonicalized as `agent:<name>`; required for non-HTTP primary stores).
     #[arg(long)]
@@ -312,7 +312,7 @@ impl fmt::Debug for StoreEndpointConfig {
     }
 }
 
-/// Schema for `--stores-config <PATH>` (TOML or JSON, fail-closed `deny_unknown_fields`).
+/// Schema for `--states-config <PATH>` (TOML or JSON, fail-closed `deny_unknown_fields`).
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoresFileConfig {
@@ -744,10 +744,10 @@ fn build_resilient_client_config(
 }
 
 fn parse_stores_config_file(path: &Path) -> Result<StoresFileConfig, String> {
-    let raw = read_bounded_text_file("--stores-config", path, MAX_STORES_CONFIG_BYTES)?;
+    let raw = read_bounded_text_file("--states-config", path, MAX_STORES_CONFIG_BYTES)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(format!("--stores-config '{}' is empty", path.display()));
+        return Err(format!("--states-config '{}' is empty", path.display()));
     }
     let is_json = path
         .extension()
@@ -758,7 +758,7 @@ fn parse_stores_config_file(path: &Path) -> Result<StoresFileConfig, String> {
         serde_json::from_str::<StoresFileConfig>(trimmed).map_err(|e| {
             let msg = redact_uri_passwords_in_text(&e.to_string());
             format!(
-                "invalid JSON --stores-config '{}': {}",
+                "invalid JSON --states-config '{}': {}",
                 path.display(),
                 sanitize_parse_message(&msg)
             )
@@ -767,7 +767,7 @@ fn parse_stores_config_file(path: &Path) -> Result<StoresFileConfig, String> {
         toml::from_str::<StoresFileConfig>(trimmed).map_err(|e| {
             let msg = redact_uri_passwords_in_text(e.message());
             format!(
-                "invalid TOML --stores-config '{}': {}",
+                "invalid TOML --states-config '{}': {}",
                 path.display(),
                 sanitize_parse_message(&msg)
             )
@@ -824,7 +824,7 @@ fn reject_http_only_fields(id: &str, kind: &str, ep: &StoreEndpointConfig) -> Re
 fn reject_postgres_only_fields(id: &str, kind: &str, ep: &StoreEndpointConfig) -> Result<(), String> {
     if ep.password_file.is_some() || ep.password_env.is_some() {
         return Err(format!(
-            "store '{id}' ({kind}) does not accept --store-password-file / password_file / password_env (PostgreSQL stores only)"
+            "store '{id}' ({kind}) does not accept --state-password-file / password_file / password_env (PostgreSQL stores only)"
         ));
     }
     Ok(())
@@ -963,7 +963,7 @@ fn resolve_endpoint_config(
             let mut o = crate::builtins::postgres_options_from_process_env()
                 .with_config_path(ctx.config_path.map(Path::to_path_buf));
             // Explicit endpoint URL overrides ambient default_target so an explicit
-            // `--store-password-file` / `IMP_STORE_PASSWORD_FILE` binds to this target.
+            // `--state-password-file` / `IMP_STORE_PASSWORD_FILE` binds to this target.
             if ep.password_file.is_some() {
                 o.default_target = Some(raw_url.expose().to_string());
                 o.password_file = ep.password_file.clone();
@@ -1145,11 +1145,11 @@ fn require_agent_name_for_non_http_primary(
 pub(crate) fn validate_agent_cli_flags(opts: &AgentCliOpts<'_>) -> Result<(), String> {
     if let Some(raw_url) = opts.store_url {
         if is_remote_store_target(raw_url) || raw_url.contains("://") {
-            validate_argv_url_no_password("--store-url", raw_url, STORE_URL_SECRET_HINT)?;
+            validate_argv_url_no_password("--state-url", raw_url, STORE_URL_SECRET_HINT)?;
         }
     }
     if let Some(raw_var) = opts.store_token_env {
-        let _ = validate_env_var_name("--store-token-env", raw_var)?;
+        let _ = validate_env_var_name("--state-token-env", raw_var)?;
     }
     if let Some(raw_var) = opts.scope_token_env {
         let _ = validate_env_var_name("--scope-token-env", raw_var)?;
@@ -1158,9 +1158,9 @@ pub(crate) fn validate_agent_cli_flags(opts: &AgentCliOpts<'_>) -> Result<(), St
     seen_lower.insert(PRIMARY_STORE_ID.to_string());
     let mut sec_ids = BTreeSet::new();
     for raw in opts.secondary_stores {
-        let (id, url) = parse_id_value_pair("--secondary-store", raw, "<url>")?;
+        let (id, url) = parse_id_value_pair("--secondary-state", raw, "<url>")?;
         if is_remote_store_target(url) || url.contains("://") {
-            validate_argv_url_no_password("--secondary-store", url, STORE_URL_SECRET_HINT)?;
+            validate_argv_url_no_password("--secondary-state", url, STORE_URL_SECRET_HINT)?;
         }
         let lower = id.to_ascii_lowercase();
         if !seen_lower.insert(lower.clone()) {
@@ -1178,7 +1178,7 @@ pub(crate) fn validate_agent_cli_flags(opts: &AgentCliOpts<'_>) -> Result<(), St
         }
         if !sec_ids.contains(&lower) {
             return Err(format!(
-                "--secondary-token-env provided for unknown secondary store '{id}' (missing --secondary-store {id}=<url>)"
+                "--secondary-token-env provided for unknown secondary store '{id}' (missing --secondary-state {id}=<url>)"
             ));
         }
     }
@@ -1193,12 +1193,12 @@ pub(crate) fn validate_agent_cli_flags(opts: &AgentCliOpts<'_>) -> Result<(), St
             || !opts.secondary_token_envs.is_empty())
     {
         return Err(
-            "--stores-config cannot be combined with --store-url, --store-url-file, --store-password-file, --store-token-env, --store-uid, --scope-token-env, --secondary-store, or --secondary-token-env"
+            "--states-config cannot be combined with --state-url, --state-url-file, --state-password-file, --state-token-env, --state-uid, --scope-token-env, --secondary-state, or --secondary-token-env"
                 .into(),
         );
     }
     if opts.store_url.is_some() && opts.store_url_file.is_some() {
-        return Err("--store-url and --store-url-file are mutually exclusive".into());
+        return Err("--state-url and --state-url-file are mutually exclusive".into());
     }
     let _ = opts.name.map(validate_agent_name).transpose()?;
     let _ = opts.role.map(validate_agent_role).transpose()?;
@@ -1222,7 +1222,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
             || !opts.secondary_token_envs.is_empty()
         {
             return Err(
-                "--stores-config cannot be combined with --store-url, --store-url-file, --store-password-file, --store-token-env, --store-uid, --scope-token-env, --secondary-store, or --secondary-token-env"
+                "--states-config cannot be combined with --state-url, --state-url-file, --state-password-file, --state-token-env, --state-uid, --scope-token-env, --secondary-state, or --secondary-token-env"
                     .into(),
             );
         }
@@ -1286,24 +1286,24 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
     }
 
     if opts.store_url.is_some() && opts.store_url_file.is_some() {
-        return Err("--store-url and --store-url-file are mutually exclusive".into());
+        return Err("--state-url and --state-url-file are mutually exclusive".into());
     }
 
     let (primary_url, primary_url_file, primary_scope, primary_flag, primary_from_argv) =
         if let Some(raw) = opts.store_url {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err("--store-url must not be empty".into());
+                return Err("--state-url must not be empty".into());
             }
-            (Some(trimmed.to_string()), None, None, "--store-url", true)
+            (Some(trimmed.to_string()), None, None, "--state-url", true)
         } else if let Some(file) = opts.store_url_file {
-            (None, Some(file.to_path_buf()), None, "--store-url-file", false)
+            (None, Some(file.to_path_buf()), None, "--state-url-file", false)
         } else if let Some(sp) = opts.store_path {
             let trimmed = sp.to_string_lossy().trim().to_string();
             if trimmed.is_empty() {
-                return Err("--store must not be empty".into());
+                return Err("--state must not be empty".into());
             }
-            (Some(trimmed), None, None, "--store", true)
+            (Some(trimmed), None, None, "--state", true)
         } else if let Some(env_url) =
             resolve_store_url_from_env_lookup(|k| std::env::var(k).ok())?
         {
@@ -1322,14 +1322,14 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
             let resolved = sc.resolve_primary_target(None)?;
             let target = resolved.target.ok_or_else(|| {
                 format!(
-                    "imp agent requires --store-url <URL>, --store-url-file <PATH>, {STORE_ENV_URL}, {STORE_ENV_URL_FILE}, --stores-config <PATH>, or a configured [store] target in '{}'",
+                    "imp agent requires --state-url <URL>, --state-url-file <PATH>, {STORE_ENV_URL}, {STORE_ENV_URL_FILE}, --states-config <PATH>, or a configured [store] target in '{}'",
                     cfg_path.display()
                 )
             })?;
             (Some(target), None, resolved.scope, "[store]", false)
         } else {
             return Err(format!(
-                "imp agent requires --store-url <URL>, --store-url-file <PATH>, {STORE_ENV_URL}, {STORE_ENV_URL_FILE}, --config <PATH> with [store], or --stores-config <PATH>"
+                "imp agent requires --state-url <URL>, --state-url-file <PATH>, {STORE_ENV_URL}, {STORE_ENV_URL_FILE}, --config <PATH> with [store], or --states-config <PATH>"
             ));
         };
 
@@ -1348,7 +1348,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
         &primary_ep,
         &EndpointResolveCtx {
             flag: primary_flag,
-            token_flag: "--store-token-env",
+            token_flag: "--state-token-env",
             scope_token_flag: "--scope-token-env",
             from_argv: primary_from_argv,
             allow_ambient_creds: true,
@@ -1365,7 +1365,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
     let mut seen_lower = BTreeSet::new();
     seen_lower.insert(PRIMARY_STORE_ID.to_string());
     for raw in opts.secondary_stores {
-        let (id, url) = parse_id_value_pair("--secondary-store", raw, "<url>")?;
+        let (id, url) = parse_id_value_pair("--secondary-state", raw, "<url>")?;
         let lower = id.to_ascii_lowercase();
         if !seen_lower.insert(lower.clone()) {
             return Err(format!("duplicate secondary store id '{id}'"));
@@ -1384,7 +1384,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
         }
         if !sec_urls.contains_key(&lower) {
             return Err(format!(
-                "--secondary-token-env provided for unknown secondary store '{id}' (missing --secondary-store {id}=<url>)"
+                "--secondary-token-env provided for unknown secondary store '{id}' (missing --secondary-state {id}=<url>)"
             ));
         }
         sec_envs.insert(lower, (id, var.to_string()));
@@ -1402,7 +1402,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
             id,
             &ep,
             &EndpointResolveCtx {
-                flag: "--secondary-store",
+                flag: "--secondary-state",
                 token_flag: "--secondary-token-env",
                 scope_token_flag: "--scope-token-env",
                 from_argv: true,
@@ -1415,7 +1415,7 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
         require_http_scope_token_if_scoped(&sec_ep.id, opts.scope_id, sec_scoped)?;
         if opts.scope_token_env.is_some() && !sec_scoped {
             return Err(format!(
-                "imp agent --scope-token-env requires secondary store '{}' to also carry a signed st1.* ScopeToken (via --secondary-token-env or --stores-config with secondary.{}.scope_token_env) so it never runs unscoped",
+                "imp agent --scope-token-env requires secondary store '{}' to also carry a signed st1.* ScopeToken (via --secondary-token-env or --states-config with secondary.{}.scope_token_env) so it never runs unscoped",
                 sec_ep.id, sec_ep.id
             ));
         }
@@ -2473,7 +2473,6 @@ pub async fn run_agent_cli_with_runner(
 pub async fn try_run_agent_cli_from_env() -> Option<Result<(), String>> {
     let cli = AgentCli::try_parse().ok()?;
     let args = match cli.command.as_ref()? {
-        EngineCommand::Agent(args) => args,
         EngineCommand::Serve { command: Some(sub), .. } => match sub.as_ref() {
             crate::cli::ServeSubcommand::Agent(serve_args) if !serve_args.service => {
                 &serve_args.agent
@@ -2501,47 +2500,55 @@ pub async fn try_run_subsystem_cli_from_env() -> Option<Result<(), String>> {
 mod tests {
     use super::*;
 
+    fn unwrap_agent_args(cli: &AgentCli) -> &AgentArgs {
+        let Some(EngineCommand::Serve { command: Some(ref sub), .. }) = cli.command else {
+            panic!("expected EngineCommand::Serve(Agent)");
+        };
+        let crate::cli::ServeSubcommand::Agent(ref a) = **sub else {
+            panic!("expected ServeSubcommand::Agent");
+        };
+        &a.agent
+    }
+
     #[test]
     fn rejects_raw_secrets_embedded_passwords_and_non_loopback_http() {
         let secret = "tok-secret-value-abc123";
         for bad_var in [secret, "tok=123", "Bearer xyz", "123BAD", ""] {
             let cli = AgentCli::try_parse_from([
                 "imp",
+                "serve",
                 "agent",
-                "--store-url",
+                "--state-url",
                 "http://127.0.0.1:7710",
-                "--store-token-env",
+                "--state-token-env",
                 bad_var,
                 "--name",
                 "w1",
             ])
             .unwrap();
-            let EngineCommand::Agent(ref args) = *cli.command.as_ref().unwrap() else {
-                panic!("expected Agent");
-            };
+            let args = unwrap_agent_args(&cli);
             let dbg = format!("{args:?}");
             assert!(!dbg.contains(secret));
             let err = resolve_agent_pool_config(&args.as_cli_opts(&cli.opts, None)).unwrap_err();
             assert!(!err.contains(secret));
         }
 
-        // Embedded password in --store-url or --secondary-store fails closed and redacts.
+        // Embedded password in --state-url or --secondary-state fails closed and redacts.
         let pw_url = "http://alice:pw_999@127.0.0.1:7710";
         std::env::set_var("IMP_TEST_AGENT_PRI_TOK", "tok_pri");
         let cli = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             pw_url,
-            "--store-token-env",
+            "--state-token-env",
             "IMP_TEST_AGENT_PRI_TOK",
             "--name",
             "w1",
         ])
         .unwrap();
-        let EngineCommand::Agent(ref args) = *cli.command.as_ref().unwrap() else {
-            panic!("expected Agent");
-        };
+        let args = unwrap_agent_args(&cli);
         assert!(!format!("{args:?}").contains("pw_999"));
         let err = resolve_agent_pool_config(&args.as_cli_opts(&cli.opts, None)).unwrap_err();
         assert!(!err.contains("pw_999"));
@@ -2549,37 +2556,35 @@ mod tests {
         // Non-loopback plaintext http:// fails closed unless --allow-insecure-http is set.
         let remote_cli = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             "http://192.168.10.25:7710",
-            "--store-token-env",
+            "--state-token-env",
             "IMP_TEST_AGENT_PRI_TOK",
             "--name",
             "w1",
         ])
         .unwrap();
-        let EngineCommand::Agent(ref remote_args) = *remote_cli.command.as_ref().unwrap() else {
-            panic!("expected Agent");
-        };
+        let remote_args = unwrap_agent_args(&remote_cli);
         let err =
             resolve_agent_pool_config(&remote_args.as_cli_opts(&remote_cli.opts, None)).unwrap_err();
         assert!(err.contains("--allow-insecure-http"), "{err}");
 
         let allowed_cli = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             "http://192.168.10.25:7710",
-            "--store-token-env",
+            "--state-token-env",
             "IMP_TEST_AGENT_PRI_TOK",
             "--allow-insecure-http",
             "--name",
             "w1",
         ])
         .unwrap();
-        let EngineCommand::Agent(ref allowed_args) = *allowed_cli.command.as_ref().unwrap() else {
-            panic!("expected Agent");
-        };
+        let allowed_args = unwrap_agent_args(&allowed_cli);
         let resolved =
             resolve_agent_pool_config(&allowed_args.as_cli_opts(&allowed_cli.opts, None))
                 .expect("explicit --allow-insecure-http permits LAN http://");
@@ -2598,16 +2603,15 @@ mod tests {
         // Missing primary token env fails fast.
         let cli_missing = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             "http://127.0.0.1:7710",
-            "--store-token-env",
+            "--state-token-env",
             "IMP_TEST_AGENT_MISSING_VAR",
         ])
         .unwrap();
-        let EngineCommand::Agent(ref args_missing) = *cli_missing.command.as_ref().unwrap() else {
-            panic!("expected Agent");
-        };
+        let args_missing = unwrap_agent_args(&cli_missing);
         let err =
             resolve_agent_pool_config(&args_missing.as_cli_opts(&cli_missing.opts, None))
                 .unwrap_err();
@@ -2616,46 +2620,43 @@ mod tests {
         // Duplicate secondary ID fails fast.
         let cli_dup = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             "http://127.0.0.1:7710",
-            "--store-token-env",
+            "--state-token-env",
             "IMP_TEST_AGENT_PRI_TOK2",
-            "--secondary-store",
+            "--secondary-state",
             "shared=http://127.0.0.1:7711",
-            "--secondary-store",
+            "--secondary-state",
             "SHARED=http://127.0.0.1:7712",
             "--secondary-token-env",
             "shared=IMP_TEST_AGENT_SEC_TOK2",
         ])
         .unwrap();
-        let EngineCommand::Agent(ref args_dup) = *cli_dup.command.as_ref().unwrap() else {
-            panic!("expected Agent");
-        };
+        let args_dup = unwrap_agent_args(&cli_dup);
         let err = resolve_agent_pool_config(&args_dup.as_cli_opts(&cli_dup.opts, None)).unwrap_err();
         assert!(err.contains("duplicate secondary store id"), "{err}");
 
         // Secondary without its own --secondary-token-env fails fast (never reuses primary).
         let cli_no_sec_tok = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             "http://127.0.0.1:7710",
-            "--store-token-env",
+            "--state-token-env",
             "IMP_TEST_AGENT_PRI_TOK2",
-            "--secondary-store",
+            "--secondary-state",
             "shared=http://127.0.0.1:7711",
         ])
         .unwrap();
-        let EngineCommand::Agent(ref args_no_sec) = *cli_no_sec_tok.command.as_ref().unwrap()
-        else {
-            panic!("expected Agent");
-        };
+        let args_no_sec = unwrap_agent_args(&cli_no_sec_tok);
         let err = resolve_agent_pool_config(&args_no_sec.as_cli_opts(&cli_no_sec_tok.opts, None))
             .unwrap_err();
         assert!(err.contains("--secondary-token-env"), "{err}");
 
-        // TOML and JSON --stores-config enforce deny_unknown_fields.
+        // TOML and JSON --states-config enforce deny_unknown_fields.
         let tmp = tempfile::tempdir().unwrap();
         let bad_toml = tmp.path().join("stores.toml");
         std::fs::write(
@@ -2665,15 +2666,13 @@ mod tests {
         .unwrap();
         let cli_bad_toml = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "agent",
-            "--stores-config",
+            "--states-config",
             bad_toml.to_str().unwrap(),
         ])
         .unwrap();
-        let EngineCommand::Agent(ref args_bad_toml) = *cli_bad_toml.command.as_ref().unwrap()
-        else {
-            panic!("expected Agent");
-        };
+        let args_bad_toml = unwrap_agent_args(&cli_bad_toml);
         assert!(
             resolve_agent_pool_config(&args_bad_toml.as_cli_opts(&cli_bad_toml.opts, None))
                 .is_err()
@@ -2687,8 +2686,9 @@ mod tests {
         .unwrap();
         let cli_good_json = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "agent",
-            "--stores-config",
+            "--states-config",
             good_json.to_str().unwrap(),
             "--name",
             "worker-1",
@@ -2696,10 +2696,7 @@ mod tests {
             "worker",
         ])
         .unwrap();
-        let EngineCommand::Agent(ref args_good_json) = *cli_good_json.command.as_ref().unwrap()
-        else {
-            panic!("expected Agent");
-        };
+        let args_good_json = unwrap_agent_args(&cli_good_json);
         let cfg = resolve_agent_pool_config(&args_good_json.as_cli_opts(&cli_good_json.opts, None))
             .expect("valid JSON stores-config");
         assert_eq!(cfg.agent_name.as_deref(), Some("worker-1"));
@@ -2719,19 +2716,17 @@ mod tests {
         ] {
             let cli_bad_name = AgentCli::try_parse_from([
                 "imp",
+                "serve",
                 "agent",
-                "--store-url",
+                "--state-url",
                 "http://127.0.0.1:7710",
-                "--store-token-env",
+                "--state-token-env",
                 "IMP_TEST_AGENT_PRI_TOK2",
                 "--name",
                 bad_name,
             ])
             .unwrap();
-            let EngineCommand::Agent(ref args_bad_name) = *cli_bad_name.command.as_ref().unwrap()
-            else {
-                panic!("expected Agent");
-            };
+            let args_bad_name = unwrap_agent_args(&cli_bad_name);
             assert!(
                 resolve_agent_pool_config(&args_bad_name.as_cli_opts(&cli_bad_name.opts, None))
                     .is_err(),

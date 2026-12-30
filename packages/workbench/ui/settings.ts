@@ -1493,22 +1493,22 @@ export function extractPairingServerUrl(pairUrl: string | null | undefined): str
 export function remoteAccessBadgeSpec(state: RemoteAccessState): RemoteAccessBadgeSpec {
   switch (state) {
     case 'active':
-      return { label: 'Active', tone: 'ok', discTone: 'on', detail: 'Private Tailscale HTTPS', cliCmd: 'imp setup tailscale --off' };
+      return { label: 'Active', tone: 'ok', discTone: 'on', detail: 'Private Tailscale HTTPS', cliCmd: 'imp down --tailscale-off' };
     case 'funnel_warning':
-      return { label: 'Funnel warning', tone: 'danger', discTone: 'warn', detail: 'Public Tailscale Funnel detected', cliCmd: 'imp setup tailscale --off' };
+      return { label: 'Funnel warning', tone: 'danger', discTone: 'warn', detail: 'Public Tailscale Funnel detected', cliCmd: 'imp down --tailscale-off' };
     case 'cert_pending':
-      return { label: 'Certificate pending', tone: 'warn', discTone: 'warn', detail: 'Waiting for Tailscale HTTPS certificate', cliCmd: 'imp setup tailscale --status' };
+      return { label: 'Certificate pending', tone: 'warn', discTone: 'warn', detail: 'Waiting for Tailscale HTTPS certificate', cliCmd: 'imp status' };
     case 'needs_login':
-      return { label: 'Needs sign-in', tone: 'warn', discTone: 'warn', detail: 'Sign in to Tailscale on this host', cliCmd: 'imp setup tailscale' };
+      return { label: 'Needs sign-in', tone: 'warn', discTone: 'warn', detail: 'Sign in to Tailscale on this host', cliCmd: 'imp up --tailscale' };
     case 'needs_machine_auth':
-      return { label: 'Needs sign-in', tone: 'warn', discTone: 'warn', detail: 'Machine approval required in Tailscale admin', cliCmd: 'imp setup tailscale' };
+      return { label: 'Needs sign-in', tone: 'warn', discTone: 'warn', detail: 'Machine approval required in Tailscale admin', cliCmd: 'imp up --tailscale' };
     case 'not_installed':
-      return { label: 'Off', tone: 'neutral', discTone: 'off', detail: 'Tailscale CLI not installed on host', cliCmd: 'imp setup tailscale' };
+      return { label: 'Off', tone: 'neutral', discTone: 'off', detail: 'Tailscale CLI not installed on host', cliCmd: 'imp up --tailscale' };
     case 'daemon_stopped':
-      return { label: 'Off', tone: 'neutral', discTone: 'off', detail: 'Tailscale daemon is stopped', cliCmd: 'imp setup tailscale' };
+      return { label: 'Off', tone: 'neutral', discTone: 'off', detail: 'Tailscale daemon is stopped', cliCmd: 'imp up --tailscale' };
     case 'off':
     default:
-      return { label: 'Off', tone: 'neutral', discTone: 'off', detail: 'Tailscale Serve is off', cliCmd: 'imp setup tailscale' };
+      return { label: 'Off', tone: 'neutral', discTone: 'off', detail: 'Tailscale Serve is off', cliCmd: 'imp up --tailscale' };
   }
 }
 
@@ -7712,7 +7712,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     } else if (ra.state === 'active' && (!ra.device_auth || !ra.trusted_proxies_configured)) {
       remoteAccessCallout.tone = 'warning';
       remoteAccessCallout.title = 'Remote access configuration check';
-      setTextIfChanged(remoteAccessCalloutText, ra.hints.join(' ') || 'Re-run `imp setup tailscale` to verify security settings.');
+      setTextIfChanged(remoteAccessCalloutText, ra.hints.join(' ') || 'Re-run `imp up --tailscale` to verify security settings.');
       remoteAccessCallout.hidden = false;
     } else {
       remoteAccessCallout.hidden = true;
@@ -8015,7 +8015,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           setDevicesState({
             kind: 'empty',
             title: 'Connect via server URL',
-            description: `${connectUrl} \u2014 scan with your phone camera to open via browser/SSO, or copy this URL into Impromptu on iOS/Android. Enable ui.device_auth (or run imp setup tailscale) for one-time in-app pairing QR codes.`,
+            description: `${connectUrl} \u2014 scan with your phone camera to open via browser/SSO, or copy this URL into Impromptu on iOS/Android. Enable ui.device_auth (or run imp up --tailscale) for one-time in-app pairing QR codes.`,
             showRetry: false,
             showPair: false,
             pairDisabled: true,
@@ -8025,7 +8025,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           setDevicesState({
             kind: 'empty',
             title: 'Device pairing is off',
-            description: 'Enable ui.device_auth or run imp setup tailscale (then imp pair) to show a one-time pairing QR code for iOS/Android.',
+            description: 'Enable ui.device_auth or run imp up --tailscale (then imp pair) to show a one-time pairing QR code for iOS/Android.',
             showRetry: false,
             showPair: false,
             pairDisabled: true,
@@ -8465,7 +8465,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       ui.serverRow.hidden = true;
     }
     const loopbackNote = serverUrl && isLoopbackUrl(serverUrl)
-      ? 'Loopback URL \u2014 unreachable from a physical phone; run imp setup tailscale. '
+      ? 'Loopback URL \u2014 unreachable from a physical phone; run imp up --tailscale. '
       : '';
     setTextIfChanged(
       ui.offerHint,
@@ -8944,7 +8944,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         ? 'Loopback URL \u2014 unreachable from a physical phone. '
         : '';
       offerHint.textContent =
-        `${loopbackNote}Uses this server\u2019s external sign-in (no pairing secret). Enable ui.device_auth or run imp setup tailscale for one-time in-app pairing QR codes.`;
+        `${loopbackNote}Uses this server\u2019s external sign-in (no pairing secret). Enable ui.device_auth or run imp up --tailscale for one-time in-app pairing QR codes.`;
       renderPairingQr(pairUi, urlOnly, 'Store server URL QR code');
       offer.hidden = false;
     }

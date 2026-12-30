@@ -101,7 +101,7 @@ impl ServiceRole {
 
     fn managed_by_cmd(self) -> &'static str {
         match self {
-            Self::Triad => "imp setup service",
+            Self::Triad => "imp up --service",
             Self::State => "imp serve state --service",
             Self::Ui => "imp serve ui --service",
             Self::Agent => "imp serve agent --service",
@@ -728,7 +728,7 @@ pub(crate) fn render_starter_config(store_path: &Path, port: u16) -> Result<Stri
     let store_toml = toml::Value::String(store_str.to_string()).to_string();
     Ok(format!(
         "# Impromptu local configuration.\n\
-         # Edit directly or re-run `imp setup` safely (existing files are never overwritten).\n\
+         # Edit directly or re-run `imp up --setup` safely (existing files are never overwritten).\n\
          \n\
          [store]\n\
          path = {store_toml}\n\
@@ -736,7 +736,7 @@ pub(crate) fn render_starter_config(store_path: &Path, port: u16) -> Result<Stri
          [ui]\n\
          bind = \"{LOOPBACK_BIND}\"\n\
          port = {port}\n\
-         # For private Tailscale HTTPS + mobile/PWA pairing, run `imp setup tailscale`\n\
+         # For private Tailscale HTTPS + mobile/PWA pairing, run `imp up --tailscale`\n\
          # (populates auth_token, device_auth, public_url, and trusted_proxies).\n"
     ))
 }
@@ -982,7 +982,7 @@ fn triad_program_args(
         "--supervised".to_string(),
         "--config".to_string(),
         cfg_s.to_string(),
-        "--store".to_string(),
+        "--state".to_string(),
         store_s.to_string(),
         "--data-dir".to_string(),
         state_s.to_string(),
@@ -1645,9 +1645,9 @@ pub fn setup_service_status_for_role(
     }
 
     if !installed {
-        hints.push("Service is not installed; install it with 'imp setup service'.".into());
+        hints.push("Service is not installed; install it with 'imp up --service'.".into());
     } else if !active {
-        hints.push("Service unit is installed but not active; run 'imp setup service' to start it.".into());
+        hints.push("Service unit is installed but not active; run 'imp up --service' to start it.".into());
     }
 
     Ok(ServiceStatusReport {
@@ -2102,7 +2102,7 @@ pub async fn run_setup_command(
                         ),
                     ),
                 ];
-                println!("{}", t.card("imp setup init", Some(&badge), &rows));
+                println!("{}", t.card("imp up --init-only", Some(&badge), &rows));
             } else {
                 let prefix = if report.dry_run { "[imp-setup] [dry-run]" } else { "[imp-setup]" };
                 println!("{prefix} Config ({cfg_action}): {}", report.config_path.display());
@@ -2155,7 +2155,7 @@ pub async fn run_setup_command(
                     if let Some(linger) = rep.linger_enabled {
                         rows.push(("Linger", if linger { t.ok("yes") } else { t.warn("no") }));
                     }
-                    println!("{}", t.card("imp setup service", Some(&badge), &rows));
+                    println!("{}", t.card("imp up --service", Some(&badge), &rows));
                     for h in &rep.hints {
                         println!("{}", t.hint_line(h));
                     }

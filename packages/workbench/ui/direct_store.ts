@@ -5206,7 +5206,7 @@ export function renderDirectStoreAuthRequired(opts: DirectStoreAuthExpiredOption
   hint.className = 'imp-wb-auth-hint';
   const cmdCode = doc.createElement('code');
   cmdCode.className = 'imp-wb-auth-code';
-  cmdCode.textContent = 'imp pair create';
+  cmdCode.textContent = 'imp pair';
   hint.append('Need a pairing code? Run ', cmdCode, ' in your terminal.');
 
   const status = doc.createElement('p');

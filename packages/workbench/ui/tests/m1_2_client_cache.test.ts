@@ -2103,7 +2103,7 @@ window.__ready = true;
     let srvLog = '';
     const srv: ChildProcess = spawn(
       impBin,
-      ['ui', '--config', cfg, '--store', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
+      ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
       { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     srv.stdout?.on('data', (c: Buffer) => { srvLog += c.toString('utf8'); });

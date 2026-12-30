@@ -1005,10 +1005,12 @@ fn is_mutable_tag(rules: &ProtectedWritesRules, tag: &str) -> bool {
             .any(|p| !p.is_empty() && clean.starts_with(p.to_ascii_lowercase().as_str()))
 }
 
+const STORE_NODE_ID_PREFIX: &str = "store:";
+
 fn is_protected_node_id(rules: &ProtectedWritesRules, id: &str) -> bool {
     let clean = id.trim();
     !clean.is_empty()
-        && (clean == STORE_META_NODE_ID
+        && (clean.starts_with(STORE_NODE_ID_PREFIX)
             || is_policy_node_id(clean)
             || rules
                 .protected_node_id_prefixes
@@ -1058,6 +1060,11 @@ fn reject_non_human_privileged_tag_removal(
 
 fn check_state_namespace(id: &str, caller: &str) -> Result<(), CommitError> {
     let clean = id.trim();
+    if clean.starts_with(STORE_NODE_ID_PREFIX) && clean != STORE_META_NODE_ID {
+        return Err(deny(format!(
+            "caller '{caller}' cannot modify reserved store node '{clean}'"
+        )));
+    }
     if clean.starts_with(STORE_LEASE_PREFIX) {
         return Err(deny(format!(
             "caller '{caller}' cannot modify reserved store lease node '{clean}'"

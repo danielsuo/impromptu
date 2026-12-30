@@ -117,8 +117,8 @@ declarative zero-Rust extensions before adding Rust crates:
     six-slot composition, `imp pkg codegen`, and the mandatory `tests/` +
     `<dir>/verifiers/verify.sh` layout), or declare `[[ui.blocks]]`
     (`specs/blocks.md` §7.1; legacy `[[widgets]]` is still adapted read-only as
-    sandboxed `imp.frame@1` and checked by `imp ui check`) inside an existing
-    `plugin.toml`.
+    sandboxed `imp.frame@1` and checked by `imp serve ui check`) inside an
+    existing `plugin.toml`.
 2.  For sandboxed `imp.frame@1` blocks (`<imp-frame>`, `POST /api/frame` ->
     single-use `GET /api/frame/{cap}` with cap-scoped CORS assets), build
     compiled ES2022 modules using `ui/theme/tokens.css` variables (no fixed hex
@@ -158,9 +158,9 @@ imp plugin check ./path/to/my-plugin --strict --live
 imp plugin compat ./path/to/my-plugin --live
 imp secret set MY_API_KEY       # silent TTY prompt or --stdin (never --value)
 imp secret list                 # metadata only (keychain / 0600 vault / env)
-imp plugin setup my-plugin      # DoorClass::OneWay install/auth + verification
-imp plugin status my-plugin     # 6-state PluginSetupState readiness table
-imp doctor                      # runtime, plugin [setup], and vault health
+imp pkg setup my-plugin         # install/auth + verification
+imp status --check --pkg my-plugin  # 6-state PluginSetupState readiness table
+imp status --check              # runtime, package [setup], and vault health
 ```
 
 -   Every package or plugin must ship behavioral `tests/` and an executable

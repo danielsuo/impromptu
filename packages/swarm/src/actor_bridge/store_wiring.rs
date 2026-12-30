@@ -2700,7 +2700,7 @@ fn ensure_local_store_daemon<'a>(
     let Some(db_path) = sqlite_path else {
         if required {
             return Err(
-                "--store-listen requires a SQLite store path (pass --store <PATH> or configure [store].path / [[stores]])"
+                "--state-listen requires a SQLite store path (pass --state <PATH> or configure [store].path / [[stores]])"
                     .into(),
             );
         }

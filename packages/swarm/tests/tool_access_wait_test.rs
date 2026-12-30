@@ -1558,7 +1558,7 @@ for a in "$@"; do
     continue
   fi
   case "$a" in
-    --principal|--role|--model|--stack|--resume|--store|--stores|--fork|--config|--skills|-p|--prompt)
+    --principal|--role|--model|--stack|--resume|--state|--states|--store|--stores|--fork|--config|--skills|-p|--prompt)
       prev="$a"; expect_val=1 ;;
     *) prev="" ;;
   esac

@@ -1298,7 +1298,7 @@ impl ActorBridge {
                     if redact_store_uri(p) != *p {
                         env.insert(STORE_BACKEND_ENV_TARGET.into(), p.clone());
                     } else {
-                        extra_args.extend(["--store".into(), p.clone()]);
+                        extra_args.extend(["--state".into(), p.clone()]);
                     }
                 }
             }

@@ -210,7 +210,7 @@ pub(crate) fn build_reachability_candidates(
             (Some(u), true) => format!("Tailscale HTTPS (active, recommended): {u}"),
             (Some(u), false) => format!("Tailscale HTTPS (recommended, configures serve): {u}"),
             (None, _) => {
-                "Tailscale HTTPS (recommended; runs 'imp setup tailscale')".to_string()
+                "Tailscale HTTPS (recommended; runs 'imp up --tailscale')".to_string()
             }
         };
         out.push(ReachabilityCandidate {
@@ -372,7 +372,7 @@ pub(crate) fn prompt_reachability_choice(
             }
         }
     }
-    Err("too many invalid setup selections; re-run 'imp setup' or pass '--url <URL>'".into())
+    Err("too many invalid setup selections; re-run 'imp up --setup' or pass '--url <URL>'".into())
 }
 
 fn select_probe_host(
@@ -405,11 +405,11 @@ fn build_local_only_next_steps(
     let mut steps = Vec::new();
     if let Some(ts_ip) = ips.tailscale.first() {
         steps.push(format!(
-            "Tailscale detected ({ts_ip}; HTTPS required): imp setup tailscale --port {port} --pair"
+            "Tailscale detected ({ts_ip}; HTTPS required): imp up --tailscale --port {port} --pair"
         ));
     } else {
         steps.push(format!(
-            "Private HTTPS (recommended): imp setup tailscale --port {port} --pair"
+            "Private HTTPS (recommended): imp up --tailscale --port {port} --pair"
         ));
     }
     for c in candidates
@@ -418,10 +418,10 @@ fn build_local_only_next_steps(
         .take(3)
     {
         if let Some(ref url) = c.url {
-            steps.push(format!("Local LAN Wi-Fi: imp setup --url {url}"));
+            steps.push(format!("Local LAN Wi-Fi: imp up --setup --url {url}"));
         }
     }
-    steps.push("Custom public HTTPS URL: imp setup --url https://<host>".to_string());
+    steps.push("Custom public HTTPS URL: imp up --setup --url https://<host>".to_string());
     steps
 }
 
@@ -464,9 +464,9 @@ fn spawn_foreground_imp_ui(
     let mut cmd = env.command(&imp_bin);
     cmd.arg("--config")
         .arg(config_path)
-        .arg("--store")
+        .args(["serve", "ui"])
+        .arg("--state")
         .arg(store_path)
-        .arg("ui")
         .arg("--port")
         .arg(port.to_string())
         .stdin(Stdio::null())
@@ -650,7 +650,7 @@ pub(crate) async fn run_guided_setup(
                 );
             } else {
                 println!(
-                    "{prefix} Providers/packages: {}/{} ready (needs setup: {} — run 'imp pkg setup <id>' or 'imp doctor').",
+                    "{prefix} Providers/packages: {}/{} ready (needs setup: {} — run 'imp pkg setup <id>' or 'imp status --check').",
                     providers.ready,
                     providers.checked,
                     providers.needs_setup.join(", ")
@@ -903,7 +903,7 @@ pub(crate) async fn run_guided_setup(
 
     if !providers.needs_setup.is_empty() {
         next_steps.push(format!(
-            "Configure providers/packages: imp pkg setup {} (or imp doctor)",
+            "Configure providers/packages: imp pkg setup {} (or imp status --check)",
             providers.needs_setup[0]
         ));
     }
@@ -914,7 +914,7 @@ pub(crate) async fn run_guided_setup(
     } else if loopback_only && !args.qr {
         let u = selected_url.as_deref().unwrap_or(&local_url);
         Some(format!(
-            "Server URL {u} is loopback-only; a phone cannot reach it. Run 'imp setup tailscale --port {port} --pair' or pass '--url <URL>' (or '--qr' for local/simulator testing)."
+            "Server URL {u} is loopback-only; a phone cannot reach it. Run 'imp up --tailscale --port {port} --pair' or pass '--url <URL>' (or run 'imp pair' for local/simulator testing)."
         ))
     } else if allow_unauthenticated {
         Some("[ui].allow_unauthenticated is true; device pairing is disabled.".to_string())
@@ -935,13 +935,13 @@ pub(crate) async fn run_guided_setup(
         Some(format!("{cert_err} Pairing QR withheld until HTTPS is ready."))
     } else if !probe.running && !args.qr {
         let start_cmd = if is_lan_mode {
-            format!("imp ui --port {port}")
+            format!("imp serve ui --port {port}")
         } else {
-            format!("imp setup service --port {port}' or 'imp ui --port {port}")
+            format!("imp up --service --port {port}' or 'imp up --port {port}")
         };
         next_steps.push(format!("Start the server: '{start_cmd}', then run 'imp pair'"));
         Some(format!(
-            "imp ui is not running on {probe_host}:{port}; start it with '{start_cmd}', then run 'imp pair' (or pass --qr to mint offline)."
+            "Impromptu UI is not running on {probe_host}:{port}; start it with '{start_cmd}', then run 'imp pair'."
         ))
     } else if restart_required && !args.qr {
         let restart_cmd = service_restart_hint(env);

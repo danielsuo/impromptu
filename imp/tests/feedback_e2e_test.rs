@@ -74,7 +74,7 @@ async fn agent_builtin_plugin_roots_exposes_feedback_tools_with_empty_plugins_pa
         "imp",
         "--config",
         cfg.to_str().unwrap(),
-        "--store",
+        "--state",
         db.to_str().unwrap(),
         "run",
         "-p",
@@ -144,7 +144,7 @@ fn run_imp_with_feedback(
         .args([
             "--config",
             &cfg.display().to_string(),
-            "--store",
+            "--state",
             &db.display().to_string(),
             "run",
             "--principal",

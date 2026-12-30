@@ -9,8 +9,8 @@ use clap::Parser;
 use impromptu::cli::setup::{
     render_launchd_plist, render_systemd_unit, setup_init, setup_service, setup_service_status,
     setup_service_uninstall, setup_tailscale, setup_tailscale_async, setup_tailscale_off,
-    setup_tailscale_status, InitOpts, ServiceOpts, ServicePlatform, SetupArgs, SetupCommand,
-    SetupEnv, TailscaleOpts, DEFAULT_HTTPS_PORT, LAUNCHD_LABEL, SYSTEMD_UNIT_NAME,
+    setup_tailscale_status, InitOpts, ServiceOpts, ServicePlatform,
+    SetupEnv, TailscaleOpts, LAUNCHD_LABEL, SYSTEMD_UNIT_NAME,
 };
 use impromptu::{AgentCli, EngineCommand};
 use serde_json::Value;
@@ -67,94 +67,62 @@ fn unused_loopback_port() -> u16 {
 
 #[test]
 fn cli_setup_parses_subcommands_and_rejects_port_zero() {
+    assert!(AgentCli::try_parse_from(["imp", "setup"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "setup", "init"]).is_err());
+
     let bare = AgentCli::try_parse_from([
         "imp",
-        "setup",
+        "up",
+        "--setup",
         "--port",
         "8123",
         "--url",
         "https://imp.example.com",
         "--non-interactive",
-        "--no-wait",
-        "--qr",
         "--dry-run",
         "--json",
     ])
-    .expect("parse bare imp setup");
+    .expect("parse imp up --setup");
     assert!(bare.opts.json);
     assert_eq!(
         bare.command,
-        Some(EngineCommand::Setup(SetupArgs {
-            command: None,
+        Some(EngineCommand::Up(impromptu::UpArgs {
+            setup: true,
             port: Some(8123),
             url: Some("https://imp.example.com".into()),
             non_interactive: true,
-            no_wait: true,
-            qr: true,
             dry_run: true,
+            ..Default::default()
         }))
     );
-    assert!(AgentCli::try_parse_from(["imp", "setup", "--port", "0"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "up", "--url", "https://imp.example.com"]).is_err());
 
-    let wrap = |command| Some(EngineCommand::Setup(SetupArgs { command: Some(command), ..Default::default() }));
-
-    let init = AgentCli::try_parse_from(["imp", "setup", "init", "--dry-run", "--port", "8123"])
-        .expect("parse setup init");
+    let init = AgentCli::try_parse_from(["imp", "up", "--init-only", "--dry-run", "--port", "8123"])
+        .expect("parse up --init-only");
     assert!(!init.opts.json);
     assert_eq!(
         init.command,
-        wrap(SetupCommand::Init { port: Some(8123), dry_run: true })
+        Some(EngineCommand::Up(impromptu::UpArgs {
+            init_only: true,
+            port: Some(8123),
+            dry_run: true,
+            ..Default::default()
+        }))
     );
 
-    let svc = AgentCli::try_parse_from(["imp", "setup", "service", "--json"])
-        .expect("parse setup service");
+    let svc = AgentCli::try_parse_from(["imp", "up", "--service", "--json"])
+        .expect("parse up --service");
     assert!(svc.opts.json);
     assert_eq!(
         svc.command,
-        wrap(SetupCommand::Service {
-            port: None,
-            imp_bin: None,
-            status: false,
-            uninstall: false,
-            dry_run: false,
-        })
-    );
-
-    let svc_status = AgentCli::try_parse_from(["imp", "setup", "service", "--status", "--json"])
-        .expect("parse setup service --status");
-    assert!(svc_status.opts.json);
-    assert_eq!(
-        svc_status.command,
-        wrap(SetupCommand::Service {
-            port: None,
-            imp_bin: None,
-            status: true,
-            uninstall: false,
-            dry_run: false,
-        })
-    );
-
-    let svc_uninst =
-        AgentCli::try_parse_from(["imp", "setup", "service", "--uninstall", "--dry-run"])
-            .expect("parse setup service --uninstall");
-    assert_eq!(
-        svc_uninst.command,
-        wrap(SetupCommand::Service {
-            port: None,
-            imp_bin: None,
-            status: false,
-            uninstall: true,
-            dry_run: true,
-        })
-    );
-    assert!(
-        AgentCli::try_parse_from(["imp", "setup", "service", "--status", "--uninstall"]).is_err()
+        Some(EngineCommand::Up(impromptu::UpArgs { service: true, ..Default::default() }))
     );
 
     let ts = AgentCli::try_parse_from([
         "imp",
-        "setup",
-        "tailscale",
+        "up",
+        "--tailscale",
+        "--init-only",
         "--port",
         "9000",
         "--https-port",
@@ -163,44 +131,37 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
         "--force",
         "--dry-run",
     ])
-    .expect("parse setup tailscale");
+    .expect("parse up --tailscale");
     assert_eq!(
         ts.command,
-        wrap(SetupCommand::Tailscale {
+        Some(EngineCommand::Up(impromptu::UpArgs {
+            tailscale: true,
+            init_only: true,
             port: Some(9000),
-            https_port: 8443,
+            https_port: Some(8443),
             pair: true,
             force: true,
-            status: false,
-            off: false,
             dry_run: true,
-        })
+            ..Default::default()
+        }))
     );
 
-    let ts_default = AgentCli::try_parse_from(["imp", "setup", "tailscale"]).expect("ts default");
-    assert_eq!(
-        ts_default.command,
-        wrap(SetupCommand::Tailscale {
-            port: None,
-            https_port: DEFAULT_HTTPS_PORT,
-            pair: false,
-            force: false,
-            status: false,
-            off: false,
-            dry_run: false,
-        })
-    );
+    assert!(AgentCli::try_parse_from(["imp", "up", "--force"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "up", "--init-only", "--service"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "up", "--init-only", "--setup"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "up", "--tailscale", "--https-port", "0"]).is_err());
 
-    assert!(AgentCli::try_parse_from(["imp", "setup", "tailscale", "--status", "--off"]).is_err());
-    assert!(AgentCli::try_parse_from(["imp", "setup", "tailscale", "--off", "--pair"]).is_err());
-    assert!(AgentCli::try_parse_from(["imp", "setup", "tailscale", "--https-port", "0"]).is_err());
-
-    for bad in ["0", "65536", "-1", "abc"] {
+    for bad in ["65536", "-1", "abc"] {
         assert!(
-            AgentCli::try_parse_from(["imp", "setup", "service", "--port", bad]).is_err(),
+            AgentCli::try_parse_from(["imp", "up", "--service", "--port", bad]).is_err(),
             "expected port '{bad}' to be rejected"
         );
     }
+    let zero_out = Command::new(common::find_imp_binary())
+        .args(["up", "--service", "--port", "0", "--dry-run"])
+        .output()
+        .expect("run imp up --service --port 0");
+    assert!(!zero_out.status.success(), "expected --service --port 0 to be rejected");
 }
 
 #[test]
@@ -314,7 +275,7 @@ fn setup_service_linux_systemd_generation_idempotency_and_port_update() {
     assert!(unit.contains("KillMode=control-group"));
     assert!(unit.contains("WantedBy=default.target"));
     assert!(unit.contains(&format!(
-        "ExecStart={} up --supervised --config {} --store {} --data-dir {} --port 7700",
+        "ExecStart={} up --supervised --config {} --state {} --data-dir {} --port 7700",
         imp.display(),
         r1.config_path.display(),
         r1.store_path.display(),
@@ -954,7 +915,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &stub_bin)
-        .args(["setup", "init", "--port", &e2e_port_s, "--json"])
+        .args(["up", "--init-only", "--port", &e2e_port_s, "--json"])
         .output()
         .expect("run imp setup init");
     assert!(out_init.status.success(), "stderr: {}", String::from_utf8_lossy(&out_init.stderr));
@@ -987,7 +948,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("PATH", &stub_bin)
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
-        .args(["setup", "tailscale"])
+        .args(["up", "--tailscale", "--init-only"])
         .output()
         .expect("run imp setup tailscale");
     assert!(out_ts.status.success(), "stderr: {}", String::from_utf8_lossy(&out_ts.stderr));
@@ -1015,7 +976,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("PATH", &stub_bin)
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
-        .args(["setup", "tailscale", "--json"])
+        .args(["up", "--tailscale", "--init-only", "--json"])
         .output()
         .expect("run imp setup tailscale --json");
     assert!(out_ts_json.status.success());
@@ -1040,8 +1001,9 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("IMP_UI_TOKEN", env_tok)
         .env_remove("IMP_UI_AUTH_TOKEN")
         .args([
-            "setup",
-            "tailscale",
+            "up",
+            "--tailscale",
+            "--init-only",
             "--config",
             env_cfg.to_str().unwrap(),
             "--port",
@@ -1523,7 +1485,7 @@ async fn setup_tailscale_pair_cert_readiness_gate_withholds_until_verified() {
         rep_down
             .pair_withheld_reason
             .as_deref()
-            .is_some_and(|r| r.contains("imp setup service") && r.contains("imp pair")),
+            .is_some_and(|r| r.contains("imp up --service") && r.contains("imp pair")),
         "expected start-service hint, got: {:?}",
         rep_down.pair_withheld_reason
     );
@@ -1595,8 +1557,9 @@ async fn setup_tailscale_pair_cert_readiness_gate_withholds_until_verified() {
         )
         .env("IMP_TAILSCALE_CERT_TIMEOUT_MS", "1000")
         .args([
-            "setup",
-            "tailscale",
+            "up",
+            "--tailscale",
+            "--init-only",
             "--config",
             live_cfg.to_str().unwrap(),
             "--port",
@@ -1992,8 +1955,9 @@ async fn spawn_live_imp_ui(
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
-            "--store",
+            "--state",
             store_path.to_str().unwrap(),
+            "serve",
             "ui",
             "--port",
             "0",
@@ -2153,7 +2117,7 @@ async fn setup_tailscale_handles_static_ui_host_hop_auto_bearer_and_confinement(
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &bin)
         .env("IMP_SECRET_BACKEND", "vault")
-        .args(["setup", "--port", &auth_port.to_string(), "--non-interactive", "--json"])
+        .args(["up", "--setup", "--port", &auth_port.to_string(), "--non-interactive", "--json"])
         .output()
         .expect("run bare imp setup --json");
     assert!(
@@ -2205,7 +2169,7 @@ fn bare_imp_setup_non_interactive_guards_loopback_dry_run_and_lan_opt_in() {
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &bin)
         .env("IMP_SECRET_BACKEND", "vault")
-        .args(["setup", "--port", &port, "--url", "http://100.64.1.9:7700", "--non-interactive"])
+        .args(["up", "--setup", "--port", &port, "--url", "http://100.64.1.9:7700", "--non-interactive"])
         .output()
         .unwrap();
     assert!(!bad.status.success());
@@ -2220,7 +2184,7 @@ fn bare_imp_setup_non_interactive_guards_loopback_dry_run_and_lan_opt_in() {
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &bin)
         .env("IMP_SECRET_BACKEND", "vault")
-        .args(["setup", "--url", &lan_url, "--dry-run", "--json"])
+        .args(["up", "--setup", "--url", &lan_url, "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
@@ -2237,7 +2201,7 @@ fn bare_imp_setup_non_interactive_guards_loopback_dry_run_and_lan_opt_in() {
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &bin)
         .env("IMP_SECRET_BACKEND", "vault")
-        .args(["setup", "--url", "https://imp.example.com:8443", "--dry-run", "--json"])
+        .args(["up", "--setup", "--url", "https://imp.example.com:8443", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(dry_https.status.success(), "stderr: {}", String::from_utf8_lossy(&dry_https.stderr));
@@ -2251,7 +2215,7 @@ fn bare_imp_setup_non_interactive_guards_loopback_dry_run_and_lan_opt_in() {
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &bin)
         .env("IMP_SECRET_BACKEND", "vault")
-        .args(["setup", "--port", &port, "--non-interactive", "--json"])
+        .args(["up", "--setup", "--port", &port, "--non-interactive", "--json"])
         .output()
         .unwrap();
     assert!(fresh.status.success(), "stderr: {}", String::from_utf8_lossy(&fresh.stderr));
@@ -2277,7 +2241,7 @@ fn bare_imp_setup_non_interactive_guards_loopback_dry_run_and_lan_opt_in() {
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &empty_bin)
         .env("IMP_SECRET_BACKEND", "vault")
-        .args(["setup", "--url", &lan_url2, "--non-interactive", "--json"])
+        .args(["up", "--setup", "--url", &lan_url2, "--non-interactive", "--json"])
         .output()
         .unwrap();
     assert!(lan.status.success(), "stderr: {}", String::from_utf8_lossy(&lan.stderr));
@@ -2310,7 +2274,7 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
     };
     use impromptu::{is_headless, DownArgs, OutputFormat};
 
-    // Full clap graph sanity check (no `--version` or `serve ui --store` collisions).
+    // Full clap graph sanity check (no `--version` or `serve ui --state` collisions).
     AgentCli::command().debug_assert();
     assert!(is_headless(&EngineCommand::Down(DownArgs::default()), OutputFormat::Text));
     assert!(is_headless(&EngineCommand::Upgrade(Box::default()), OutputFormat::Text));
@@ -2364,7 +2328,7 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
     }
     let scope_db = tmp.path().join("scope.db");
     let sc = mk()
-        .args(["--agent", "--store", scope_db.to_str().unwrap(), "serve", "state", "scope", "create", "demo"])
+        .args(["--agent", "--state", scope_db.to_str().unwrap(), "serve", "state", "scope", "create", "demo"])
         .output()
         .unwrap();
     assert!(sc.status.success(), "serve state scope create failed: {}", String::from_utf8_lossy(&sc.stderr));
@@ -2382,7 +2346,7 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
     assert!(!Path::new(st_v["unit_path"].as_str().unwrap()).exists());
 
     let ui_emb = mk()
-        .args(["serve", "ui", "--store", scope_db.to_str().unwrap(), "--port", "7711", "--service", "--dry-run", "--json"])
+        .args(["serve", "ui", "--state", scope_db.to_str().unwrap(), "--port", "7711", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(ui_emb.status.success(), "{}", String::from_utf8_lossy(&ui_emb.stderr));
@@ -2409,9 +2373,9 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
     assert!(ui_static_v["unit_content"].as_str().unwrap().contains("--endpoint"));
     assert!(ui_static_v["unit_content"].as_str().unwrap().contains("primary=http://127.0.0.1:7710"));
 
-    // Reject mixing `--store <PATH>` + `--endpoint <ID=URL>` and raw `--auth-token` in service unit.
+    // Reject mixing `--state <PATH>` + `--endpoint <ID=URL>` and raw `--auth-token` in service unit.
     let ui_mix = mk()
-        .args(["serve", "ui", "--store", scope_db.to_str().unwrap(), "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"])
+        .args(["serve", "ui", "--state", scope_db.to_str().unwrap(), "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"])
         .output()
         .unwrap();
     assert!(!ui_mix.status.success());
@@ -2422,14 +2386,14 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
     assert!(!ui_tok.status.success());
 
     let ag_dry = mk()
-        .args(["serve", "agent", "--store-url", "http://127.0.0.1:7710", "--name", "lead", "--service", "--dry-run", "--json"])
+        .args(["serve", "agent", "--state-url", "http://127.0.0.1:7710", "--name", "lead", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(ag_dry.status.success(), "{}", String::from_utf8_lossy(&ag_dry.stderr));
     let ag_v: Value = serde_json::from_slice(&ag_dry.stdout).unwrap();
     assert!(ag_v["service_name"].as_str().unwrap().contains("agent"));
     assert!(ag_v["unit_content"].as_str().unwrap().contains("http://127.0.0.1:7710"));
-    assert!(!mk().args(["serve", "agent", "--store-url", "http://127.0.0.1:7710", "--once", "--service", "--dry-run"]).output().unwrap().status.success());
+    assert!(!mk().args(["serve", "agent", "--state-url", "http://127.0.0.1:7710", "--once", "--service", "--dry-run"]).output().unwrap().status.success());
 
     // `imp up` flags: `--service`, `--setup --non-interactive`, `--pair`, `--tailscale` parse, `--port 0` rejected.
     let up_svc_dry = mk()
@@ -2507,7 +2471,7 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
         &mac_env,
         ServiceRole::Agent,
         &ServiceOpts { imp_bin: Some(mac_imp), ..Default::default() },
-        &["serve".into(), "agent".into(), "--store-url".into(), "http://127.0.0.1:7710".into()],
+        &["serve".into(), "agent".into(), "--state-url".into(), "http://127.0.0.1:7710".into()],
         "http://127.0.0.1:7710".into(),
     )
     .unwrap();
@@ -2575,7 +2539,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         (
             &[
                 "serve", "state", "--http", "127.0.0.1:7710",
-                "--store", "postgres://u:s3cr3t@db/app",
+                "--state", "postgres://u:s3cr3t@db/app",
                 "--service", "--dry-run", "--json",
             ],
             &["s3cr3t"],
@@ -2583,7 +2547,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         (
             &[
                 "serve", "ui", "--port", "7711",
-                "--store", "postgres://u:s3cr3t@db/app",
+                "--state", "postgres://u:s3cr3t@db/app",
                 "--service", "--dry-run", "--json",
             ],
             &["s3cr3t"],
@@ -2607,8 +2571,8 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         (
             &[
                 "serve", "agent",
-                "--store-url", "postgres://u:s3cr3t@db/app",
-                "--store-token-env", "sk-raw-secret",
+                "--state-url", "postgres://u:s3cr3t@db/app",
+                "--state-token-env", "sk-raw-secret",
                 "--service", "--dry-run", "--json",
             ],
             &["s3cr3t", "sk-raw-secret"],
@@ -2616,8 +2580,8 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         (
             &[
                 "serve", "agent",
-                "--store-url", "http://127.0.0.1:7710",
-                "--store-token-env", "sk-raw-secret",
+                "--state-url", "http://127.0.0.1:7710",
+                "--state-token-env", "sk-raw-secret",
                 "--service", "--dry-run", "--json",
             ],
             &["sk-raw-secret"],
@@ -2625,8 +2589,8 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         (
             &[
                 "serve", "agent",
-                "--store-url", "http://127.0.0.1:7710",
-                "--secondary-store", "s=https://u:s3cr3t@h",
+                "--state-url", "http://127.0.0.1:7710",
+                "--secondary-state", "s=https://u:s3cr3t@h",
                 "--service", "--dry-run", "--json",
             ],
             &["s3cr3t"],
@@ -2634,8 +2598,8 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         (
             &[
                 "serve", "agent",
-                "--store-url", "http://127.0.0.1:7710",
-                "--secondary-store", "s=http://127.0.0.1:7711",
+                "--state-url", "http://127.0.0.1:7710",
+                "--secondary-state", "s=http://127.0.0.1:7711",
                 "--secondary-token-env", "s=sk-raw-secret",
                 "--service", "--dry-run", "--json",
             ],
@@ -2661,8 +2625,8 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         &["serve", "state", "--http", "127.0.0.1:7710", "--database-url", "postgres://localhost/app", "--database-url-file", "./db.url", "--service", "--dry-run"],
         &["serve", "state", "--http", "127.0.0.1:7710", "--auth-token-env", "IMP_TOK", "--auth-config", "./auth.toml", "--service", "--dry-run"],
         &["serve", "state", "--listen", "./s.sock", "--auth-token-env", "IMP_TOK", "--service", "--dry-run"],
-        &["--store", "/tmp/a.db", "serve", "ui", "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"],
-        &["serve", "agent", "--store-url", "http://127.0.0.1:7710", "--secondary-token-env", "missing=IMP_TOK", "--service", "--dry-run"],
+        &["--state", "/tmp/a.db", "serve", "ui", "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"],
+        &["serve", "agent", "--state-url", "http://127.0.0.1:7710", "--secondary-token-env", "missing=IMP_TOK", "--service", "--dry-run"],
         &["up", "--service", "--data-dir", "/tmp/other-state", "--dry-run"],
     ];
     for args in invalid_cases {
@@ -2670,7 +2634,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         assert!(!out.status.success(), "expected failure for {args:?}");
     }
 
-    // P1.3: `imp serve state --service` omits `--store` when not explicitly passed (preserving
+    // P1.3: `imp serve state --service` omits `--state` when not explicitly passed (preserving
     // `[store] backend = "postgres"` and `--database-url*`), and includes it when explicitly set.
     let cfg_path = xdg_cfg.join("impromptu/config.toml");
     fs::write(&cfg_path, "[store]\nbackend = \"postgres\"\n").unwrap();
@@ -2683,10 +2647,10 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         .as_str()
         .unwrap()
         .to_string();
-    assert!(!st_pg_unit.contains("--store"), "unexpected --store override:\n{st_pg_unit}");
+    assert!(!st_pg_unit.contains("--state") && !st_pg_unit.contains("--store"), "unexpected --state override:\n{st_pg_unit}");
 
     let st_explicit = mk()
-        .args(["serve", "state", "--http", "127.0.0.1:7710", "--store", "./custom.db", "--service", "--dry-run", "--json"])
+        .args(["serve", "state", "--http", "127.0.0.1:7710", "--state", "./custom.db", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(st_explicit.status.success(), "{}", String::from_utf8_lossy(&st_explicit.stderr));
@@ -2712,7 +2676,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         .as_str()
         .unwrap()
         .to_string();
-    assert!(!st_rel_unit.contains("--store"), "{st_rel_unit}");
+    assert!(!st_rel_unit.contains("--state") && !st_rel_unit.contains("--store"), "{st_rel_unit}");
     assert!(st_rel_unit.contains(&canon_cwd.join("db.url").display().to_string()), "{st_rel_unit}");
     assert!(st_rel_unit.contains(&canon_cwd.join("auth.toml").display().to_string()), "{st_rel_unit}");
     assert!(!st_rel_unit.contains("./db.url") && !st_rel_unit.contains("./auth.toml"));
@@ -2749,9 +2713,9 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
     let ag_rel = mk()
         .args([
             "serve", "agent",
-            "--store-url-file", "./store.url",
-            "--store-password-file", "./store.pw",
-            "--store-token-env", "IMP_AGENT_TOKEN",
+            "--state-url-file", "./store.url",
+            "--state-password-file", "./store.pw",
+            "--state-token-env", "IMP_AGENT_TOKEN",
             "--service", "--dry-run", "--json",
         ])
         .output()
@@ -2765,7 +2729,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
     assert!(ag_rel_unit.contains(&canon_cwd.join("store.pw").display().to_string()), "{ag_rel_unit}");
 
     let ag_cfg = mk()
-        .args(["serve", "agent", "--stores-config", "./stores.toml", "--service", "--dry-run", "--json"])
+        .args(["serve", "agent", "--states-config", "./stores.toml", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(ag_cfg.status.success(), "{}", String::from_utf8_lossy(&ag_cfg.stderr));

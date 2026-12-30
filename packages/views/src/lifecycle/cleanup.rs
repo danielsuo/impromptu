@@ -128,10 +128,12 @@ fn default_protected_writes_rules() -> &'static ProtectedWritesRules {
     RULES.get_or_init(host_protected_writes_rules)
 }
 
+const STORE_NODE_ID_PREFIX: &str = "store:";
+
 fn is_default_protected_node_id(rules: &ProtectedWritesRules, id: &str) -> bool {
     let clean = id.trim();
     !clean.is_empty()
-        && (clean == STORE_META_NODE_ID
+        && (clean.starts_with(STORE_NODE_ID_PREFIX)
             || is_declarative_policy_node_id(clean)
             || rules
                 .protected_node_id_prefixes
@@ -166,7 +168,9 @@ fn is_default_protected_node(
 /// Mirrors `ProtectedWrites::check_state_namespace` 1:1 without depending on `impromptu_store`.
 fn allows_state_namespace(id: &str, caller: &str) -> bool {
     let clean = id.trim();
-    if clean.starts_with(STORE_LEASE_PREFIX) {
+    if (clean.starts_with(STORE_NODE_ID_PREFIX) && clean != STORE_META_NODE_ID)
+        || clean.starts_with(STORE_LEASE_PREFIX)
+    {
         return is_store_principal(caller);
     }
     let Some(rest) = clean.strip_prefix("state:") else {
@@ -1486,6 +1490,10 @@ mod tests {
             "store:lease:",
             "store:lease:cron:1",
             " store:lease:x ",
+            "store:",
+            "store:custom",
+            " store:custom ",
+            "lease:store:cron:1",
             "human:alice",
             "agent:worker",
             "agent:plugin.views",
@@ -1551,6 +1559,29 @@ mod tests {
             assert!(!allows_state_namespace(bad, "human:owner"), "{bad}");
             assert!(!allows_state_namespace(bad, "human:alice"), "{bad}");
             assert!(!allows_state_namespace(bad, "agent:worker"), "{bad}");
+        }
+        // Explicitly verify non-meta `store:*` and `lease:store:*` allow only `"store"`, while
+        // `store:meta` passes `allows_state_namespace` and stays protected.
+        for reserved in [
+            "store:lease:",
+            "store:lease:cron:1",
+            " store:lease:x ",
+            "store:",
+            "store:custom",
+            " store:custom ",
+        ] {
+            assert!(is_default_protected_node_id(rules, reserved), "{reserved:?}");
+            assert!(allows_state_namespace(reserved, "store"), "{reserved:?}");
+            for who in ["STORE", "system", "human:owner", "human:alice", "agent:worker", ""] {
+                assert!(!allows_state_namespace(reserved, who), "{reserved:?} {who:?}");
+            }
+        }
+        assert!(allows_state_namespace("lease:store:cron:1", "store"));
+        assert!(!allows_state_namespace("lease:store:cron:1", "human:owner"));
+        for meta_id in [STORE_META_NODE_ID, " store:meta "] {
+            assert!(is_default_protected_node_id(rules, meta_id), "{meta_id:?}");
+            assert!(allows_state_namespace(meta_id, "human:owner"), "{meta_id:?}");
+            assert!(allows_state_namespace(meta_id, "agent:worker"), "{meta_id:?}");
         }
 
         let mut tags: Vec<String> = vec![

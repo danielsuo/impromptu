@@ -382,7 +382,7 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       }
       impProc = spawn(
         IMP_BIN,
-        ['ui', '--config', cfgPath, '--store', join(serverTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
+        ['serve', 'ui', '--config', cfgPath, '--state', join(serverTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
         {
           cwd: REPO_ROOT,
           env: {

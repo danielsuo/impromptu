@@ -679,9 +679,9 @@ fn make_status(
 
 fn tailscale_up_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Run `tailscale up` to sign in, then `imp setup tailscale`."
+        "Run `tailscale up` to sign in, then `imp up --tailscale`."
     } else {
-        "Run `sudo tailscale up` to sign in, then `imp setup tailscale`."
+        "Run `sudo tailscale up` to sign in, then `imp up --tailscale`."
     }
 }
 
@@ -693,10 +693,10 @@ fn daemon_stopped_hint(timed_out: bool) -> Vec<String> {
         ];
     }
     if cfg!(target_os = "macos") {
-        vec!["Open Tailscale.app to start the daemon, then run `imp setup tailscale`.".into()]
+        vec!["Open Tailscale.app to start the daemon, then run `imp up --tailscale`.".into()]
     } else {
         vec![
-            "Start tailscaled (`sudo systemctl enable --now tailscaled`), then run `imp setup tailscale`."
+            "Start tailscaled (`sudo systemctl enable --now tailscaled`), then run `imp up --tailscale`."
                 .into(),
         ]
     }
@@ -705,12 +705,12 @@ fn daemon_stopped_hint(timed_out: bool) -> Vec<String> {
 fn not_installed_hints() -> Vec<String> {
     if cfg!(target_os = "macos") {
         vec![
-            "Install Tailscale from https://tailscale.com/download/mac (and enable the CLI), then run `imp setup tailscale`."
+            "Install Tailscale from https://tailscale.com/download/mac (and enable the CLI), then run `imp up --tailscale`."
                 .into(),
         ]
     } else {
         vec![
-            "Install Tailscale from https://tailscale.com/download/linux, then run `imp setup tailscale`."
+            "Install Tailscale from https://tailscale.com/download/linux, then run `imp up --tailscale`."
                 .into(),
         ]
     }
@@ -763,7 +763,7 @@ fn classify_status_only(
         Some("NeedsMachineAuth") => with_meta(
             RemoteAccessState::NeedsMachineAuth,
             vec![
-                "Approve this machine at https://login.tailscale.com/admin/machines, then run `imp setup tailscale`."
+                "Approve this machine at https://login.tailscale.com/admin/machines, then run `imp up --tailscale`."
                     .into(),
             ],
         ),
@@ -867,7 +867,7 @@ pub fn classify_running_with_serve(
                     "Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns."
                         .into(),
                     format!(
-                        "Check certificate readiness with `tailscale cert {host}` or `imp setup tailscale --status`."
+                        "Check certificate readiness with `tailscale cert {host}` or `imp status`."
                     ),
                 ],
             )
@@ -875,14 +875,14 @@ pub fn classify_running_with_serve(
             (
                 RemoteAccessState::Active,
                 vec![
-                    "Pair a device via POST /api/auth/pair/start, or stop serving with `imp setup tailscale --off`."
+                    "Pair a device via POST /api/auth/pair/start, or stop serving with `imp down --tailscale-off`."
                         .into(),
                 ],
             )
         }
     } else {
         let mut h = vec![format!(
-            "Run `imp setup tailscale --port {}` to publish over private Tailscale HTTPS.",
+            "Run `imp up --tailscale --port {}` to publish over private Tailscale HTTPS.",
             opts.listen_port
         )];
         if !magic_dns_ok || dns_name.is_none() {

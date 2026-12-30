@@ -4346,6 +4346,47 @@ async fn standalone_postgres_store_server_enforces_auth_protected_writes_and_rea
                 &CommitMeta::default(),
             )
             .is_err());
+        // Non-`store:meta` `store:*` nodes are denied across all 5 node ops for both human owner
+        // and agent callers, while `store:meta` stays writable by human owner and denied to agent.
+        for caller in [DEFAULT_HUMAN_PRINCIPAL, "agent:alice"] {
+            for target in ["store:owner_pin", "store:meta2", "store:"] {
+                for op in [
+                    put_node(target, &["system"], caller, json!({"v": 1})),
+                    CommitOp::PatchNode {
+                        id: target.into(),
+                        patch: json!({"v": 2}),
+                        actor: OMITTED_ACTOR.into(),
+                    },
+                    CommitOp::DeleteNode {
+                        id: target.into(),
+                        actor: OMITTED_ACTOR.into(),
+                    },
+                    CommitOp::AddTags {
+                        id: target.into(),
+                        tags: vec!["extra".into()],
+                        actor: OMITTED_ACTOR.into(),
+                    },
+                    CommitOp::RemoveTags {
+                        id: target.into(),
+                        tags: vec!["system".into()],
+                        actor: OMITTED_ACTOR.into(),
+                    },
+                ] {
+                    let res = rw.commit_with_meta(caller, &[], std::slice::from_ref(&op), &CommitMeta::default());
+                    assert!(
+                        matches!(res, Err(impromptu_core::state::CommitError::PermissionDenied(_))),
+                        "expected PermissionDenied for {caller} {target:?} {op:?}, got {res:?}"
+                    );
+                }
+            }
+        }
+        rw.commit_with_meta(
+            DEFAULT_HUMAN_PRINCIPAL,
+            &[],
+            &[put_node(STORE_META_NODE_ID, &["meta"], DEFAULT_HUMAN_PRINCIPAL, json!({"profile": "personal"}))],
+            &CommitMeta::default(),
+        )
+        .expect("human owner writes store:meta");
         // Malformed `policy:protected_writes` is rejected before persisting.
         assert!(rw
             .commit_with_meta(

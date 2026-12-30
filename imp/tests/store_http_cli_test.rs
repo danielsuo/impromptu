@@ -781,13 +781,15 @@ async fn run_full_http_e2e_and_rolling_restart(
 async fn cli_parsing_and_argv_secret_rejection() {
     let root = AgentCli::command();
     assert!(root.find_subcommand("swarm").is_none());
-    assert!(root.find_subcommand("store").is_some());
+    assert!(root.find_subcommand("store").is_none());
+    assert!(root.find_subcommand("serve").and_then(|s| s.find_subcommand("state")).is_some());
 
     let parsed = AgentCli::try_parse_from([
         "imp",
-        "--store",
+        "--state",
         "/tmp/s.db",
-        "store",
+        "serve",
+        "state",
         "--http",
         "127.0.0.1:7710",
         "--backend",
@@ -800,8 +802,12 @@ async fn cli_parsing_and_argv_secret_rejection() {
         "https://b.example",
     ])
     .expect("parse imp store --http");
-    let EngineCommand::Store(ref args) = *parsed.command.as_ref().unwrap() else {
-        panic!("expected EngineCommand::Store");
+    let args = match parsed.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::State(s) => &s.state,
+            other => panic!("expected ServeSubcommand::State, got {other:?}"),
+        },
+        other => panic!("expected EngineCommand::Serve(State), got {other:?}"),
     };
     assert_eq!(args.http.as_deref(), Some("127.0.0.1:7710"));
     assert_eq!(args.auth_token_env.as_deref(), Some("MY_STORE_TOK"));
@@ -810,7 +816,7 @@ async fn cli_parsing_and_argv_secret_rejection() {
 
     // `--dialect` was removed (Option B: `imp store --http` is pure domain-free).
     assert!(
-        AgentCli::try_parse_from(["imp", "store", "--http", "127.0.0.1:0", "--dialect", "swarm",])
+        AgentCli::try_parse_from(["imp", "serve", "state", "--http", "127.0.0.1:0", "--dialect", "swarm",])
             .is_err(),
         "--dialect flag must be rejected"
     );
@@ -823,13 +829,13 @@ async fn cli_parsing_and_argv_secret_rejection() {
     // Raw token flags are rejected by clap.
     for flag in ["--auth-token", "--bearer-token", "--token", "--hmac-secret"] {
         assert!(
-            AgentCli::try_parse_from(["imp", "store", "--http", "127.0.0.1:0", flag, "secret"])
+            AgentCli::try_parse_from(["imp", "serve", "state", "--http", "127.0.0.1:0", flag, "secret"])
                 .is_err(),
             "raw token flag {flag} must be rejected"
         );
     }
 
-    // Embedded passwords in --database-url and --store fail closed and are redacted in Debug.
+    // Embedded passwords in --database-url and --state fail closed and are redacted in Debug.
     let reg = StoreBackendRegistry::with_defaults();
     let pw = "s3cr3t_pw_999";
     for bad_url in [
@@ -839,18 +845,23 @@ async fn cli_parsing_and_argv_secret_rejection() {
     ] {
         let cli = AgentCli::try_parse_from([
             "imp",
-            "store",
+            "serve",
+            "state",
             "--http",
             "127.0.0.1:0",
             "--database-url",
             &bad_url,
         ])
         .unwrap();
-        let EngineCommand::Store(ref a) = *cli.command.as_ref().unwrap() else {
-            unreachable!();
+        let a = match cli.command.as_ref() {
+            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+                impromptu::ServeSubcommand::State(s) => &s.state,
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
         };
         let opts = a.as_cli_opts(&cli.opts);
-        assert!(!format!("{a:?}").contains(pw), "StoreArgs Debug leaked pw");
+        assert!(!format!("{a:?}").contains(pw), "StateArgs Debug leaked pw");
         assert!(!format!("{opts:?}").contains(pw), "StoreServerCliOpts Debug leaked pw");
         let err = reg.resolve(&opts).unwrap_err();
         assert!(err.contains("password"), "unexpected error: {err}");
@@ -871,7 +882,8 @@ async fn cli_parsing_and_argv_secret_rejection() {
     let tmp = tempfile::tempdir().unwrap();
     let out = isolated_imp_cmd(tmp.path(), &tmp.path().join("state"))
         .args([
-            "store",
+            "serve",
+            "state",
             "--http",
             "127.0.0.1:0",
             "--database-url",
@@ -1069,7 +1081,7 @@ async fn auth_config_validation_and_unconfigured_deny_all() {
         &home,
         &state,
         tmp.path().join("deny.err"),
-        &["--output-format", "json", "store", "--http", "127.0.0.1:0", "--backend", "memory"],
+        &["--output-format", "json", "serve", "state", "--http", "127.0.0.1:0", "--backend", "memory"],
         &[],
     )
     .expect("spawn deny-all store");
@@ -1104,7 +1116,8 @@ async fn auth_config_validation_and_unconfigured_deny_all() {
     // Unset --auth-token-env fails closed at startup.
     let out = isolated_imp_cmd(&home, &state)
         .args([
-            "store",
+            "serve",
+            "state",
             "--http",
             "127.0.0.1:0",
             "--backend",
@@ -1184,9 +1197,10 @@ async fn pure_store_http_is_domain_free_and_enforces_agent_peer_scope() {
             "json",
             "--config",
             &cfg_s,
-            "--store",
+            "--state",
             &db_s,
-            "store",
+            "serve",
+            "state",
             "--principal",
             ALPHA,
             "--http",
@@ -1264,9 +1278,10 @@ async fn imp_store_http_sqlite_e2e_and_rolling_restart() {
         "json",
         "--config",
         &cfg_s,
-        "--store",
+        "--state",
         &db_s,
-        "store",
+        "serve",
+        "state",
         "--http",
         "127.0.0.1:0",
         "--backend",
@@ -1433,7 +1448,8 @@ async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
             "json",
             "--config",
             &cfg_s,
-            "store",
+            "serve",
+            "state",
             "--http",
             "127.0.0.1:0",
             "--backend",
@@ -1464,7 +1480,8 @@ async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
             "json",
             "--config",
             &cfg_s,
-            "store",
+            "serve",
+            "state",
             "--http",
             "127.0.0.1:0",
             "--backend",
@@ -1497,7 +1514,7 @@ async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
     }
     let daemon = KillOnDrop(
         isolated_imp_cmd(&home, &state)
-            .args(["store", "--backend", "postgres", "--scope", "s1b_legacy", "--listen", &sock_s])
+            .args(["serve", "state", "--backend", "postgres", "--scope", "s1b_legacy", "--listen", &sock_s])
             .env("IMP_POSTGRES_URL", &cluster.dsn)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1764,7 +1781,7 @@ async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_clos
         colocated.shutdown().await;
     }
 
-    // Test (b): backend mismatch (postgres socket does NOT hijack sqlite --store) and
+    // Test (b): backend mismatch (postgres socket does NOT hijack sqlite --state) and
     // secondary [[stores]] attachment bypasses the postgres socket.
     let sec_db = tmp.path().join("secondary.db");
     let multi_cfg = tmp.path().join("multi.toml");
@@ -1807,7 +1824,7 @@ async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_clos
     assert!(sec_db.exists(), "secondary sqlite store must open locally");
     multi_colocated.shutdown().await;
 
-    // Explicit sqlite --store while IMP_STORE_SOCKET_BACKEND=postgres must NOT hit pg.sock.
+    // Explicit sqlite --state while IMP_STORE_SOCKET_BACKEND=postgres must NOT hit pg.sock.
     let override_db = tmp.path().join("override_sqlite.db");
     let opens_before_override = *pg_count.lock().unwrap();
     let sqlite_override = start_colocated_store_http(ColocatedStoreHttpOpts {
@@ -1830,11 +1847,11 @@ async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_clos
         trusted_proxies: &[],
     })
     .await
-    .expect("sqlite --store must bypass postgres socket");
+    .expect("sqlite --state must bypass postgres socket");
     assert_eq!(
         *pg_count.lock().unwrap(),
         opens_before_override,
-        "postgres socket must not intercept sqlite --store"
+        "postgres socket must not intercept sqlite --state"
     );
     assert!(override_db.exists());
     sqlite_override.shutdown().await;
@@ -2143,12 +2160,10 @@ async fn store_and_state_http_exit_promptly_on_sigint_and_sigterm() {
     let tok_env = "IMP_TEST_SIGINT_TOKEN";
 
     let cases = [
-        ("store", Signal::SIGINT, false),
-        ("store", Signal::SIGTERM, false),
-        ("store", Signal::SIGINT, true),
-        ("store", Signal::SIGTERM, true),
-        ("state", Signal::SIGINT, true),
+        ("state", Signal::SIGINT, false),
         ("state", Signal::SIGTERM, false),
+        ("state", Signal::SIGINT, true),
+        ("state", Signal::SIGTERM, true),
     ];
 
     for (idx, (subcmd, sig, with_sse)) in cases.into_iter().enumerate() {
@@ -2167,8 +2182,9 @@ async fn store_and_state_http_exit_promptly_on_sigint_and_sigterm() {
             &[
                 "--output-format",
                 "json",
-                "--store",
+                "--state",
                 &db_str,
+                "serve",
                 subcmd,
                 "--http",
                 "127.0.0.1:0",
@@ -2229,9 +2245,10 @@ async fn store_http_stalled_request_drains_bounded_and_second_signal_force_exits
             &[
                 "--output-format",
                 "json",
-                "--store",
+                "--state",
                 &db_str,
-                "store",
+                "serve",
+                "state",
                 "--http",
                 "127.0.0.1:0",
                 "--auth-token-env",
@@ -2337,10 +2354,9 @@ async fn store_and_state_stdio_serve_rpc_and_exit_promptly_on_signal_or_eof() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let cases = [
-        ("store", Some(Signal::SIGINT)),
-        ("store", Some(Signal::SIGTERM)),
         ("state", Some(Signal::SIGINT)),
-        ("store", None),
+        ("state", Some(Signal::SIGTERM)),
+        ("state", None),
     ];
 
     for (idx, (subcmd, sig)) in cases.into_iter().enumerate() {
@@ -2353,7 +2369,7 @@ async fn store_and_state_stdio_serve_rpc_and_exit_promptly_on_signal_or_eof() {
         let stderr_path = case_dir.join("stderr.log");
         let stderr_file = fs::File::create(&stderr_path).unwrap();
         let mut child = isolated_imp_cmd(&home, &state)
-            .arg(subcmd)
+            .args(["serve", subcmd])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr_file))
@@ -2441,9 +2457,10 @@ async fn static_ui_proxied_sse_exits_promptly_on_sigint() {
         &[
             "--output-format",
             "json",
-            "--store",
+            "--state",
             &db_str,
-            "store",
+            "serve",
+            "state",
             "--http",
             "127.0.0.1:0",
             "--auth-token-env",
@@ -2460,12 +2477,13 @@ async fn static_ui_proxied_sse_exits_promptly_on_sigint() {
         &[
             "--output-format",
             "jsonl",
+            "serve",
             "ui",
             "--listen",
             "127.0.0.1:0",
-            "--store",
+            "--state",
             &store_kv,
-            "--default-store",
+            "--default-state",
             "primary",
             "--same-origin-proxy",
         ],
@@ -2560,9 +2578,9 @@ async fn fresh_colocated_imp_ui_projects_opt_in_providers_and_persists_toggle() 
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("GEMINI_API_KEY")
-        .args(["setup", "init", "--config"])
+        .args(["up", "--init-only", "--config"])
         .arg(&cfg)
-        .arg("--store")
+        .arg("--state")
         .arg(&store)
         .output()
         .expect("run imp setup init");
@@ -2587,9 +2605,9 @@ async fn fresh_colocated_imp_ui_projects_opt_in_providers_and_persists_toggle() 
             .env_remove("GEMINI_API_KEY")
             .arg("--config")
             .arg(&cfg)
-            .arg("--store")
+            .arg("--state")
             .arg(&store)
-            .args(["ui", "--port", "0"])
+            .args(["serve", "ui", "--port", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

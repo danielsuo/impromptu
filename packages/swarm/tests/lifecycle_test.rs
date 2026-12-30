@@ -320,7 +320,7 @@ async fn multi_store_agent_lifecycle_tools_and_role_filtering() {
     assert!(ag_t2.offline && ag_g2.offline);
     assert!(ag_t2.working_on.is_none() && ag_g2.working_on.is_none());
 
-    // 2. Role-level stores = ["team"] filters out secondary stores, and --stores CLI attaches extra store.
+    // 2. Role-level stores = ["team"] filters out secondary stores, and --states CLI attaches extra store.
     let mut ctx_scoped = Context::with_model(Arc::new(MockModel::static_reply("ok")));
     let wire_scoped = wire_store_agent_lifecycle(
         &mut ctx_scoped,
@@ -8259,7 +8259,7 @@ async fn m1_3d2_full_canary_secret_sweep_trunk_and_btw() {
             register_spec: Some(StoreAgentSpec {
                 model: Some("m/test".into()),
                 command: Some(cwd_dir.join("imp").display().to_string()),
-                args: vec!["--store".into(), pri_db.display().to_string()],
+                args: vec!["--state".into(), pri_db.display().to_string()],
                 cwd: Some(cwd_dir.clone()),
             }),
             ..Default::default()

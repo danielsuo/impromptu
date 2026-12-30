@@ -86,20 +86,22 @@ pub struct UiCliArgs {
     #[arg(
         long,
         value_name = "ADDR",
-        help = "Listen socket address for static-only imp ui (e.g. 127.0.0.1:7700)"
+        help = "Listen socket address for static-only imp serve ui (e.g. 127.0.0.1:7700)"
     )]
     pub listen: Option<String>,
     #[arg(
         id = "ui_store",
-        long = "store",
-        value_name = "ID=URL",
-        help = "Repeatable discoverable Store endpoint (<id>=<url>) for static imp ui, or a single legacy Store path/URI"
+        long = "state",
+        alias = "store",
+        value_name = "PATH",
+        help = "State database path or URI for embedded mode (or repeatable <id>=<url> endpoint; prefer --endpoint for static mode)"
     )]
     pub store: Vec<String>,
     #[arg(
-        long = "default-store",
+        long = "default-state",
+        alias = "default-store",
         value_name = "ID",
-        help = "Default Store ID selected on startup (must match a configured store)"
+        help = "Default State ID selected on startup (must match a configured endpoint)"
     )]
     pub default_store: Option<String>,
     #[arg(
@@ -648,7 +650,7 @@ pub(crate) fn is_ui_enabled(cfg: Option<&Path>) -> Result<bool, String> {
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 fn push_common_ui_args(cmd: &mut Command, store: Option<&Path>, cfg: Option<&Path>) {
     if let Some(s) = store {
-        cmd.arg("--store").arg(s);
+        cmd.arg("--state").arg(s);
     }
     if let Some(c) = cfg {
         cmd.arg("--config").arg(c);
@@ -713,7 +715,7 @@ fn resolve_ui_store_and_socket(
     let store_raw = resolved_store.to_string_lossy().into_owned();
     if is_memory_target(&store_raw) {
         return Err(
-            "detached --ui requires a SQLite or remote --store target (cannot share an in-memory store across processes)"
+            "detached --ui requires a SQLite or remote --state target (cannot share an in-memory store across processes)"
                 .into(),
         );
     }
@@ -799,8 +801,8 @@ async fn spawn_and_wait_ui_peer(opts: SpawnUiPeerOpts<'_>) -> Result<(), String>
         ui_port,
     } = opts;
     let mut cmd = Command::new(bin);
+    cmd.args(["serve", "ui"]);
     push_common_ui_args(&mut cmd, Some(resolved_store), cfg_p);
-    cmd.arg("ui");
     if let Some(p) = ui_port {
         cmd.args(["--port", &p.to_string()]);
     }

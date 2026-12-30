@@ -83,7 +83,7 @@ make_release() {
     elif [[ "${mode}" == "setup" || "${mode}" == "setup_legacy" ]]; then
       local guided_flag=""
       if [[ "${mode}" == "setup" ]]; then
-        guided_flag="--non-interactive"
+        guided_flag="--setup"
       fi
       cat > "${stage}/${pkg}/bin/imp" <<EOF
 #!/bin/sh
@@ -91,11 +91,14 @@ if [ "\${1:-}" = "--version" ]; then
   printf 'imp %s (%s)\n' '${tag#v}' '${target}'
   exit 0
 fi
-if [ "\${1:-}" = "setup" ] && [ "\${2:-}" = "--help" ]; then
-  printf 'Usage: imp setup [OPTIONS]\n  init\n  service\n  tailscale\n  %s\n' '${guided_flag}'
+if [ "\${1:-}" = "up" ] && [ "\${2:-}" = "--help" ]; then
+  printf 'Usage: imp up [OPTIONS]\n  --service\n  --tailscale\n  %s\n' '${guided_flag}'
   exit 0
 fi
-if [ "\${1:-}" = "setup" ] && [ "\${2:-}" = "init" ]; then
+if [ "\${1:-}" = "up" ] && [ "\${2:-}" = "--init-only" ] && [ "\${3:-}" = "--dry-run" ]; then
+  exit 0
+fi
+if [ "\${1:-}" = "up" ] && [ "\${2:-}" = "--init-only" ]; then
   [ -n "\${IMP_TEST_SETUP_LOG:-}" ] && printf '%s\n' "\$*" >> "\${IMP_TEST_SETUP_LOG}"
   if [ -n "\${XDG_CONFIG_HOME:-}" ]; then
     cfg_base="\${XDG_CONFIG_HOME}"
@@ -110,7 +113,7 @@ if [ "\${1:-}" = "setup" ] && [ "\${2:-}" = "init" ]; then
   fi
   exit 0
 fi
-if [ "\${1:-}" = "setup" ] && [ "\${2:-}" = "tailscale" ] && [ -n "\${IMP_TEST_TS_MODE:-}" ]; then
+if [ "\${1:-}" = "up" ] && [ "\${2:-}" = "--tailscale" ] && [ -n "\${IMP_TEST_TS_MODE:-}" ]; then
   [ -n "\${IMP_TEST_SETUP_LOG:-}" ] && printf '%s\n' "\$*" >> "\${IMP_TEST_SETUP_LOG}"
   if ! command -v tailscale >/dev/null 2>&1; then
     printf 'error: tailscale CLI not found in PATH\n' >&2
@@ -151,7 +154,7 @@ if [ "\${1:-}" = "setup" ] && [ "\${2:-}" = "tailscale" ] && [ -n "\${IMP_TEST_T
       ;;
   esac
 fi
-if [ "\${1:-}" = "setup" ] && [ "\$#" -eq 1 ]; then
+if [ "\${1:-}" = "up" ] && [ "\${2:-}" = "--setup" ] && [ "\$#" -eq 2 ]; then
   if [ -z '${guided_flag}' ]; then
     [ -n "\${IMP_TEST_SETUP_LOG:-}" ] && printf 'setup\n' >> "\${IMP_TEST_SETUP_LOG}"
     printf 'error: subcommand required\n' >&2
@@ -282,7 +285,7 @@ out="$(cat "${INSTALL_SH}" | env -i \
 [[ -x "${H1}/.local/bin/imp" ]] || fail "expected installed binary at ${H1}/.local/bin/imp"
 assert_contains "latest version installed" "imp 0.4.1" "$("${H1}/.local/bin/imp" --version)"
 assert_contains "checksum log" "Verified SHA-256 checksum" "${out}"
-assert_contains "next-step command" "imp ui" "${out}"
+assert_contains "next-step command" "imp up" "${out}"
 assert_eq "no leftover temp dirs" "" "$(ls -A "${T1}")"
 assert_eq "no leftover staged files" "imp" "$(ls -A "${H1}/.local/bin")"
 # shellcheck disable=SC2016
@@ -1639,7 +1642,7 @@ env -i HOME="${TMP_ROOT}/ts_bad_h" PATH="${PATH}" TMPDIR="${T1}" \
 [[ "${rc}" -ne 0 ]] || fail "--https-port 0 must fail"
 pass "install.sh --https-port and --pair dry-run & validation"
 
-# 13. Automatic first-time interactive `imp setup </dev/tty` guards & regression tests.
+# 13. Automatic first-time interactive `imp up --setup </dev/tty` guards & regression tests.
 help_out="$("${POSIX_SH}" "${INSTALL_SH}" --help)"
 assert_contains "help lists --no-setup" "--no-setup" "${help_out}"
 assert_contains "help lists IMP_NO_SETUP" "IMP_NO_SETUP" "${help_out}"
@@ -1671,7 +1674,7 @@ out="$(cat "${INSTALL_SH}" | env -i HOME="${NT_HOME}" PATH="${SETUP_LINUX_SHIM}:
   TMPDIR="${T1}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 \
   IMP_NO_MODIFY_PATH=1 IMP_TEST_SETUP_LOG="${NT_LOG}" IMP_TEST_SETUP_READ=1 \
   "${POSIX_SH}" 2>&1)"
-assert_contains "non-TTY configure hint" "Run 'imp setup' to configure Impromptu." "${out}"
+assert_contains "non-TTY configure hint" "Run 'imp up --setup' to configure Impromptu." "${out}"
 assert_not_contains "non-TTY skips bare setup" "setup stdin_tty=" "$(cat "${NT_LOG}")"
 
 # Real-PTY piped `install.sh | sh` matrix (stdin is a pipe, stdout/stderr are a PTY).
@@ -1701,8 +1704,8 @@ import time
 
 tmp_root = pathlib.Path(tmp_root_s)
 script_bytes = pathlib.Path(install_sh).read_bytes()
-UPGRADE_HINT = "Updated imp — run 'imp setup' to reconfigure."
-CONFIGURE_HINT = "Run 'imp setup' to configure Impromptu."
+UPGRADE_HINT = "Updated imp — run 'imp up --setup' to reconfigure."
+CONFIGURE_HINT = "Run 'imp up --setup' to configure Impromptu."
 
 
 def run_piped_pty(
@@ -1816,7 +1819,7 @@ def write_cfg(path, text="# existing\n[ui]\nport = 8123\n"):
     path.write_text(text, encoding="utf-8")
 
 
-# Fresh interactive piped install runs `imp setup </dev/tty` even after `setup init`
+# Fresh interactive piped install runs `imp up --setup </dev/tty` even after `up --init-only`
 # creates the starter config.toml, reads from /dev/tty, and cleans tmp beforehand.
 rc, out, calls, home = run_piped_pty(
     "fresh",
@@ -1825,7 +1828,7 @@ rc, out, calls, home = run_piped_pty(
     modify_path=True,
 )
 assert rc == 0, f"fresh rc={rc}:\n{out}"
-assert calls == ["setup init", "setup stdin_tty=1 tmp_empty=1 input=hello-from-tty"], calls
+assert calls == ["up --init-only", "setup stdin_tty=1 tmp_empty=1 input=hello-from-tty"], calls
 assert (home / ".local/bin/imp").is_file()
 assert 'export PATH="$HOME/.local/bin:$PATH"' in (home / ".bashrc").read_text(encoding="utf-8")
 assert UPGRADE_HINT not in out and CONFIGURE_HINT not in out, out
@@ -1833,7 +1836,7 @@ assert UPGRADE_HINT not in out and CONFIGURE_HINT not in out, out
 # IMP_NO_SETUP=0 explicitly keeps auto-setup enabled (matches is_truthy convention).
 rc, out, calls, _ = run_piped_pty("no_setup_zero", extra_env={"IMP_NO_SETUP": "0"})
 assert rc == 0, f"no_setup_zero rc={rc}:\n{out}"
-assert calls == ["setup init", "setup stdin_tty=1 tmp_empty=1 input="], calls
+assert calls == ["up --init-only", "setup stdin_tty=1 tmp_empty=1 input="], calls
 
 # Upgrade with existing Linux ~/.config/impromptu/config.toml skips auto-setup.
 rc, out, calls, home = run_piped_pty(
@@ -1841,7 +1844,7 @@ rc, out, calls, home = run_piped_pty(
     setup_fn=lambda h: write_cfg(h / ".config/impromptu/config.toml"),
 )
 assert rc == 0, f"upgrade_linux rc={rc}:\n{out}"
-assert calls == ["setup init"], calls
+assert calls == ["up --init-only"], calls
 assert UPGRADE_HINT in out, out
 assert "port = 8123" in (home / ".config/impromptu/config.toml").read_text(encoding="utf-8")
 
@@ -1852,7 +1855,7 @@ rc, out, calls, _ = run_piped_pty(
     setup_fn=lambda h: write_cfg(h / "Library/Application Support/impromptu/config.toml"),
 )
 assert rc == 0, f"upgrade_macos rc={rc}:\n{out}"
-assert calls == ["setup init"], calls
+assert calls == ["up --init-only"], calls
 assert UPGRADE_HINT in out, out
 
 # XDG_CONFIG_HOME is respected (both existing XDG config -> skip, and empty XDG -> run).
@@ -1863,7 +1866,7 @@ rc, out, calls, _ = run_piped_pty(
     extra_env={"XDG_CONFIG_HOME": str(xdg_existing)},
 )
 assert rc == 0, f"upgrade_xdg rc={rc}:\n{out}"
-assert calls == ["setup init"], calls
+assert calls == ["up --init-only"], calls
 assert UPGRADE_HINT in out, out
 
 xdg_empty = tmp_root / "pty_xdg_empty"
@@ -1874,7 +1877,7 @@ rc, out, calls, _ = run_piped_pty(
     setup_fn=lambda h: write_cfg(h / ".config/impromptu/config.toml"),
 )
 assert rc == 0, f"fresh_xdg_overrides_home rc={rc}:\n{out}"
-assert calls == ["setup init", "setup stdin_tty=1 tmp_empty=1 input="], calls
+assert calls == ["up --init-only", "setup stdin_tty=1 tmp_empty=1 input="], calls
 
 # CI, IMP_NO_SETUP=1, --no-setup, --yes, and PTY without controlling TTY all skip cleanly.
 for case_name, kwargs in (
@@ -1886,13 +1889,13 @@ for case_name, kwargs in (
 ):
     rc, out, calls, _ = run_piped_pty(case_name, **kwargs)
     assert rc == 0, f"{case_name} rc={rc}:\n{out}"
-    assert calls == ["setup init"], f"{case_name}: {calls}"
+    assert calls == ["up --init-only"], f"{case_name}: {calls}"
     assert CONFIGURE_HINT in out, f"{case_name}:\n{out}"
 
 # Explicit add-on flag skips bare guided setup so users are not prompted twice.
 rc, out, calls, _ = run_piped_pty("with_service", args=("--with-service",))
 assert rc == 0, f"with_service rc={rc}:\n{out}"
-assert len(calls) == 2 and calls[0] == "setup init" and calls[1].startswith("setup service "), calls
+assert len(calls) == 2 and calls[0] == "up --init-only" and calls[1].startswith("up --service"), calls
 assert CONFIGURE_HINT in out, out
 
 # --dry-run on an interactive PTY reports planned setup without touching HOME or running imp.
@@ -1900,13 +1903,13 @@ rc, out, calls, home = run_piped_pty("dry_run", args=("--dry-run",), create_home
 assert rc == 0, f"dry_run rc={rc}:\n{out}"
 assert calls == [], calls
 assert not home.exists(), "dry-run must not create HOME"
-assert "imp setup </dev/tty" in out, out
+assert "imp up --setup </dev/tty" in out, out
 
-# Older pinned release without guided bare `imp setup` skips with warning and exits 0.
+# Older pinned release without guided bare `imp up --setup` skips with warning and exits 0.
 rc, out, calls, home = run_piped_pty("legacy_bin", rel=legacy_rel)
 assert rc == 0, f"legacy_bin rc={rc}:\n{out}"
-assert calls == ["setup init"], calls
-assert "does not include guided 'imp setup'" in out, out
+assert calls == ["up --init-only"], calls
+assert "does not include guided 'imp up --setup'" in out, out
 assert (home / ".local/bin/imp").is_file()
 
 # Non-zero setup exit and real Ctrl-C propagate status while preserving binary and PATH.
@@ -1922,7 +1925,7 @@ for case_name, kwargs, want_rc in (
     assert ver == "imp 0.7.0 (x86_64-unknown-linux-gnu)", ver
     assert 'export PATH="$HOME/.local/bin:$PATH"' in (home / ".bashrc").read_text(encoding="utf-8")
 PY
-pass "automatic first-time interactive imp setup </dev/tty guards, XDG/macOS, and Ctrl-C safety"
+pass "automatic first-time interactive imp up --setup </dev/tty guards, XDG/macOS, and Ctrl-C safety"
 
 # 14. Sentinel-fenced PATH idempotency, --release install.toml receipt, and flag validation.
 FENCE_HOME="${TMP_ROOT}/fence_home"
@@ -2109,7 +2112,7 @@ out="$(cat "${INSTALL_SH}" | env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:$
   IMP_TEST_TS_MODE=ok IMP_TEST_TS_SERVING="${TSA_SERVING}" IMP_TEST_SETUP_LOG="${TSA_SETUP_LOG}" \
   TAILSCALE_AUTHKEY="tskey-dash-ignore" "${POSIX_SH}" 2>&1)"
 assert_eq "dash auto fresh invokes serve once" "serve --bg --https=443 http://127.0.0.1:7700" "$(cat "${TSA_MUT_LOG}")"
-assert_contains "dash auto fresh logs setup tailscale" "setup tailscale" "$(cat "${TSA_SETUP_LOG}")"
+assert_contains "dash auto fresh logs up --tailscale" "up --tailscale" "$(cat "${TSA_SETUP_LOG}")"
 assert_contains "dash auto fresh prints https url" "https://dashbox.tail77.ts.net" "${out}"
 assert_contains "dash auto fresh prints QR hint" "run 'imp pair' to show a pairing QR code" "${out}"
 assert_not_contains "dash auto fresh never calls funnel" "funnel" "$(cat "${TSA_ALL_LOG}")"
@@ -2132,7 +2135,7 @@ out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" 
   IMP_TEST_TS_MODE=conflict "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
 assert_eq "dash auto busy :443 zero serve" "" "$(cat "${TSA_MUT_LOG}")"
 assert_contains "dash auto busy :443 warns --tailscale-port 8443" "--tailscale-port 8443" "${out}"
-assert_contains "dash auto busy :443 warns imp setup tailscale" "imp setup tailscale --https-port 8443" "${out}"
+assert_contains "dash auto busy :443 warns imp up --tailscale" "imp up --tailscale --https-port 8443" "${out}"
 assert_not_contains "dash auto busy :443 suppresses raw error" "error: Tailscale Serve" "${out}"
 "${TSA_HOME}/.local/bin/imp" --version >/dev/null
 
@@ -2180,7 +2183,7 @@ for skip_case in flag env no_setup legacy; do
       ;;
   esac
   assert_eq "dash skip (${skip_case}) zero tailscale calls" "" "$(cat "${TSA_ALL_LOG}")"
-  assert_not_contains "dash skip (${skip_case}) no setup tailscale" "setup tailscale" "$(cat "${TSA_SETUP_LOG}")"
+  assert_not_contains "dash skip (${skip_case}) no up --tailscale" "up --tailscale" "$(cat "${TSA_SETUP_LOG}")"
   assert_not_contains "dash skip (${skip_case}) silent" "Tailscale" "${out}"
 done
 
@@ -2194,7 +2197,7 @@ for ts_state in NeedsLogin Stopped NoState; do
     "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
   assert_eq "dash ${ts_state} only probes status --json" "status --json" "$(cat "${TSA_ALL_LOG}")"
   assert_eq "dash ${ts_state} zero mutating calls" "" "$(cat "${TSA_MUT_LOG}")"
-  assert_not_contains "dash ${ts_state} no setup tailscale" "setup tailscale" "$(cat "${TSA_SETUP_LOG}")"
+  assert_not_contains "dash ${ts_state} no up --tailscale" "up --tailscale" "$(cat "${TSA_SETUP_LOG}")"
   assert_not_contains "dash ${ts_state} silent" "Tailscale" "${out}"
   assert_not_contains "dash ${ts_state} no warning" "[imp-install] warning:" "${out}"
   assert_not_contains "dash ${ts_state} no prompt" "[y/N]" "${out}"

@@ -554,7 +554,7 @@ class CloudTemplatesTest(unittest.TestCase):
             encoding="utf-8"
         )
     )["Service"]
-    self.assertIn("imp state backup", bs["ExecStart"][0])
+    self.assertIn("imp serve state backup", bs["ExecStart"][0])
     self.assertIn("--keep 5", bs["ExecStart"][0])
 
     boot = self.static_files["/usr/local/libexec/impromptu-bootstrap.sh"][

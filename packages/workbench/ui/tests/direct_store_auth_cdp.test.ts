@@ -409,7 +409,7 @@ ${wbCss}
       assert.equal(gateInfo.hasRetry, true);
       assert.equal(gateInfo.hasReconnecting, false, 'must not show Reconnecting… on 401');
       assert.equal(gateInfo.skeletonCount, 0, 'must not leave stuck skeleton rows');
-      assert.match(gateInfo.text, /imp pair create/);
+      assert.match(gateInfo.text, /imp pair\b(?! create)/);
       assert.match(gateInfo.text, /primary/);
 
       // Quiet window: 0 reload loop and 0 ongoing SSE/fetch retry storm.

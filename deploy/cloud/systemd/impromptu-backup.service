@@ -12,7 +12,7 @@ Group=imp
 WorkingDirectory=/var/lib/impromptu
 Environment=HOME=/var/lib/impromptu
 Environment=PATH=/var/lib/impromptu/slots/current/bin:/usr/lib/postgresql/16/bin:/usr/bin:/bin
-ExecStart=/var/lib/impromptu/slots/current/bin/imp state backup --env-file /var/lib/impromptu/config/postgres.env --pg-bin-dir /usr/lib/postgresql/16/bin --out-dir /var/lib/impromptu/backups --keep 5
+ExecStart=/var/lib/impromptu/slots/current/bin/imp serve state backup --env-file /var/lib/impromptu/config/postgres.env --pg-bin-dir /usr/lib/postgresql/16/bin --out-dir /var/lib/impromptu/backups --keep 5
 Nice=10
 IOSchedulingClass=idle
 MemoryHigh=128M

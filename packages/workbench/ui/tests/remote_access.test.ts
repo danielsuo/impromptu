@@ -327,11 +327,11 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
     assert.equal(badgeSpec('cert_pending').label, 'Certificate pending');
     assert.equal(badgeSpec('active').label, 'Active');
     assert.equal(badgeSpec('active').tone, 'ok');
-    assert.equal(badgeSpec('active').cliCmd, 'imp setup tailscale --off');
+    assert.equal(badgeSpec('active').cliCmd, 'imp down --tailscale-off');
     assert.equal(badgeSpec('funnel_warning').label, 'Funnel warning');
     assert.equal(badgeSpec('funnel_warning').tone, 'danger');
-    assert.equal(badgeSpec('funnel_warning').cliCmd, 'imp setup tailscale --off');
-    assert.equal(badgeSpec('off').cliCmd, 'imp setup tailscale');
+    assert.equal(badgeSpec('funnel_warning').cliCmd, 'imp down --tailscale-off');
+    assert.equal(badgeSpec('off').cliCmd, 'imp up --tailscale');
 
     // RemoteAccessStatus allowlist rejects invalid states, unsafe URLs, and drops unknown secret keys.
     assert.equal(sanitizeRa({ ok: true, items: [] }), null);
@@ -567,7 +567,7 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
               ? ['Tailscale Funnel is enabled; disable public exposure with `tailscale funnel --https=443 off`.']
               : raState === 'cert_pending'
                 ? ['Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns.']
-                : ['Run `imp setup tailscale` on this host.'],
+                : ['Run `imp up --tailscale` on this host.'],
           };
         },
         listDevices: async () => serverDevices.map((d) => ({ ...d })),
@@ -672,7 +672,7 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
     assert.equal(byPart(raBox, 'remote-access-badge')!.textContent, 'Funnel warning');
     assert.equal(byPart(raBox, 'remote-access-callout')!.hidden, false);
     assert.match(byPart(raBox, 'remote-access-callout')!.textContent, /tailscale funnel --https=443 off/);
-    assert.equal(byPart(raBox, 'remote-access-cli')!.textContent, 'imp setup tailscale --off');
+    assert.equal(byPart(raBox, 'remote-access-cli')!.textContent, 'imp down --tailscale-off');
 
     // Graceful omission on 403 and 404 (never crashes or hides devices).
     raMode = '403';

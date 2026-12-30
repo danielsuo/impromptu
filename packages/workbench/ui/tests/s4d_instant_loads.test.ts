@@ -1121,7 +1121,7 @@ describe('packages/workbench — S4d instant loads (task-345)', () => {
       let srvLog = '';
       srv = spawn(
         IMP_BIN,
-        ['ui', '--config', cfg, '--store', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
+        ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
         { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
       );
       srv.stdout?.on('data', (c: Buffer) => { srvLog += c.toString('utf8'); });
@@ -1466,7 +1466,7 @@ describe('packages/workbench — S4d instant loads (task-345)', () => {
       let srvLog = '';
       srv = spawn(
         IMP_BIN,
-        ['ui', '--config', cfg, '--store', storePath, '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
+        ['serve', 'ui', '--config', cfg, '--state', storePath, '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
         { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
       );
       srv.stdout?.on('data', (c: Buffer) => { srvLog += c.toString('utf8'); });

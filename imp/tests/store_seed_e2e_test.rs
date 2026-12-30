@@ -307,8 +307,9 @@ fn seed_idempotency_dry_run_and_overlay_validation() {
     // 1. --dry-run succeeds without creating/mutating policy nodes.
     let dry_out = isolated_imp_cmd(&home, &state)
         .args([
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             db_path.to_str().unwrap(),
             "seed",
             "--extra-policy-file",
@@ -332,8 +333,9 @@ fn seed_idempotency_dry_run_and_overlay_validation() {
     // 2. First real seed creates all 8 policy:* nodes + active owner.
     let seed1 = isolated_imp_cmd(&home, &state)
         .args([
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             db_path.to_str().unwrap(),
             "seed",
             "--multi-user",
@@ -360,8 +362,9 @@ fn seed_idempotency_dry_run_and_overlay_validation() {
     // 3. Second real seed is 100% idempotent (0 created, 0 updated, 8 unchanged).
     let seed2 = isolated_imp_cmd(&home, &state)
         .args([
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             db_path.to_str().unwrap(),
             "seed",
             "--multi-user",
@@ -392,7 +395,8 @@ fn seed_idempotency_dry_run_and_overlay_validation() {
     .unwrap();
     let bad_out = isolated_imp_cmd(&home, &state)
         .args([
-            "store",
+            "serve",
+            "state",
             "seed",
             "--extra-policy-file",
             bad_overlay.to_str().unwrap(),
@@ -404,7 +408,7 @@ fn seed_idempotency_dry_run_and_overlay_validation() {
 
     // 5. Unknown profile fails closed.
     let bad_prof = isolated_imp_cmd(&home, &state)
-        .args(["store", "seed", "--profile", "nonexistent", "--dry-run"])
+        .args(["serve", "state", "seed", "--profile", "nonexistent", "--dry-run"])
         .output()
         .expect("run imp store seed bad profile");
     assert!(!bad_prof.status.success(), "unknown profile must fail closed");
@@ -426,8 +430,9 @@ fn http_store_enforces_seeded_policy_live() {
     // Seed Store before launching imp store --http.
     let seed_out = isolated_imp_cmd(&home, &state)
         .args([
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             db_path.to_str().unwrap(),
             "seed",
             "--multi-user",
@@ -451,8 +456,9 @@ fn http_store_enforces_seeded_policy_live() {
         &state,
         tmp.path().join("store.stderr"),
         &[
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             db_path.to_str().unwrap(),
             "--http",
             &bind,
@@ -538,7 +544,8 @@ fn http_store_enforces_seeded_policy_live() {
     let remote_seed = isolated_imp_cmd(&home, &state)
         .env("IMP_TEST_SEED_TOKEN", ALICE_TOKEN)
         .args([
-            "store",
+            "serve",
+            "state",
             "seed",
             "--url",
             &base_url,
@@ -855,8 +862,9 @@ fn agent_executes_host_commands_and_rejects_unapproved_one_way_upgrade() {
 
     let seed_out = isolated_imp_cmd(&home, &state)
         .args([
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             db_path.to_str().unwrap(),
             "seed",
             "--multi-user",
@@ -874,8 +882,9 @@ fn agent_executes_host_commands_and_rejects_unapproved_one_way_upgrade() {
         &state,
         tmp.path().join("store.stderr"),
         &[
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             db_path.to_str().unwrap(),
             "--http",
             &bind,
@@ -958,10 +967,11 @@ fn agent_executes_host_commands_and_rejects_unapproved_one_way_upgrade() {
         &state,
         tmp.path().join("agent.stderr"),
         &[
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &base_url,
-            "--store-token-env",
+            "--state-token-env",
             "IMP_AGENT_TOKEN",
             "--name",
             "alice--worker-1",
@@ -1183,7 +1193,7 @@ fn open_sqlite_via_imp_stdio(
     ];
     let backend = RpcStoreBackend::connect_stdio_with_token(
         &common::find_imp_binary(),
-        &["store"],
+        &["serve", "state"],
         &env,
         Some(admin_tok.clone()),
         StoreOpenParams {
@@ -1584,7 +1594,7 @@ fn seed_owner_guard_and_single_user_http_profile() {
     let missing_str = missing_db.to_str().unwrap();
 
     for dry_run in [false, true] {
-        let mut args = vec!["store", "--store", missing_str, "seed", "--owner", ALICE];
+        let mut args = vec!["serve", "state", "--state", missing_str, "seed", "--owner", ALICE];
         if dry_run {
             args.push("--dry-run");
         }
@@ -1598,8 +1608,9 @@ fn seed_owner_guard_and_single_user_http_profile() {
     for (bad_owner, needle) in bad_owners {
         for dry_run in [false, true] {
             let mut args = vec![
-                "store",
-                "--store",
+                "serve",
+                "state",
+                "--state",
                 missing_str,
                 "seed",
                 "--multi-user",
@@ -1621,7 +1632,7 @@ fn seed_owner_guard_and_single_user_http_profile() {
     }
 
     let url_no_mu = isolated_imp_cmd(&home, &state)
-        .args(["store", "seed", "--url", "http://127.0.0.1:1", "--owner", ALICE])
+        .args(["serve", "state", "seed", "--url", "http://127.0.0.1:1", "--owner", ALICE])
         .output()
         .expect("run cli --url without --multi-user");
     assert!(!url_no_mu.status.success());
@@ -1634,8 +1645,9 @@ fn seed_owner_guard_and_single_user_http_profile() {
     let owner2_db = tmp.path().join("owner2.db");
     let owner2_out = isolated_imp_cmd(&home, &state)
         .args([
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             owner2_db.to_str().unwrap(),
             "seed",
             "--multi-user",
@@ -1657,7 +1669,7 @@ fn seed_owner_guard_and_single_user_http_profile() {
     let su_db = tmp.path().join("single_user.db");
     let su_str = su_db.to_str().unwrap();
     let su_out = isolated_imp_cmd(&home, &state)
-        .args(["store", "--store", su_str, "seed", "--json"])
+        .args(["serve", "state", "--state", su_str, "seed", "--json"])
         .output()
         .expect("run SingleUser imp store seed");
     assert!(
@@ -1677,7 +1689,7 @@ fn seed_owner_guard_and_single_user_http_profile() {
         vec!["--owner", ALICE],
         vec!["--multi-user", "--owner", DEFAULT_HUMAN_PRINCIPAL],
     ] {
-        let mut args = vec!["store", "--store", su_str, "seed"];
+        let mut args = vec!["serve", "state", "--state", su_str, "seed"];
         args.extend(extra);
         let out = isolated_imp_cmd(&home, &state).args(&args).output().expect("run rejected cli");
         assert!(!out.status.success(), "CLI {args:?} must fail closed");
@@ -1706,8 +1718,9 @@ fn seed_owner_guard_and_single_user_http_profile() {
         &state,
         tmp.path().join("su_store.stderr"),
         &[
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             su_str,
             "--http",
             &bind,
@@ -1755,8 +1768,9 @@ fn seeded_oss_enforces_all_multiplayer_durability_and_settings_invariants_withou
     // Seed purely with default OSS profile (`--profile oss`, ZERO `--extra-policy-file` flags!).
     let seed_out = isolated_imp_cmd(&home, &state)
         .args([
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             db_str,
             "seed",
             "--profile",
@@ -1821,8 +1835,9 @@ fn seeded_oss_enforces_all_multiplayer_durability_and_settings_invariants_withou
         &state,
         tmp.path().join("all_store.stderr"),
         &[
-            "store",
-            "--store",
+            "serve",
+            "state",
+            "--state",
             db_str,
             "--http",
             &bind,

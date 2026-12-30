@@ -8,10 +8,9 @@
 //! boot.
 
 use crate::builtins::{configure_builtin_store_schemas, register_oss_builtins};
-use crate::cli::{AgentCli, EngineCommand, EngineOpts, OutputFormat};
-use crate::store_cli::{run_store_seed_command, StoreSubcommand};
+use crate::cli::{AgentCli, EngineCommand, OutputFormat};
 use async_trait::async_trait;
-use clap::{Args, Parser};
+use clap::Parser;
 use crate::runtime::{spawn_signal_shutdown, try_load_config_section};
 use crate::ui_static::{is_valid_static_store_id, StaticUiServePlan, StaticUiStoreConfig};
 use impromptu_core::child::is_die_with_parent_enabled;
@@ -78,107 +77,7 @@ const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 const MAX_AUTH_CONFIG_BYTES: u64 = 1024 * 1024;
 const REDACTED: &str = "<redacted>";
 
-/// CLI arguments for `imp store` (`EngineCommand::Store`).
-///
-/// Secrets are never accepted on `argv`: `--database-url` rejects embedded
-/// passwords, and HTTP Bearer/HMAC credentials are loaded strictly from
-/// environment variables or files via `--auth-token-env` / `--auth-config`.
-#[derive(Args, Clone, Default, PartialEq, Eq)]
-pub struct StoreArgs {
-    /// Unix domain socket path for the `core::rpc` server (serves stdio NDJSON when both `--listen` and `--http` are omitted).
-    #[arg(long)]
-    pub listen: Option<PathBuf>,
-    /// Socket address (`host:port`) for the passive HTTP/SSE Store server (mutually exclusive with `--listen`).
-    #[arg(long, value_name = "ADDR")]
-    pub http: Option<String>,
-    /// Store backend to serve: `sqlite` (default), `memory`, `postgres`, or a registered/OOP plugin backend.
-    #[arg(long)]
-    pub backend: Option<String>,
-    /// Backend connection URL without an embedded password (use `IMP_POSTGRES_URL`, `IMP_DATABASE_URL`, or `--database-url-file` for credentials).
-    #[arg(long)]
-    pub database_url: Option<String>,
-    /// Path to a file containing the backend connection URL (keeps credentials out of `argv`).
-    #[arg(long = "database-url-file", value_name = "PATH")]
-    pub database_url_file: Option<PathBuf>,
-    /// Optional default multi-tenant scope for scope-capable backends such as `postgres` (defaults to `default`).
-    #[arg(long)]
-    pub scope: Option<String>,
-    /// Environment variable name holding a single Bearer token for `--http` (bound to `--principal`, default `human:owner`).
-    #[arg(long = "auth-token-env", value_name = "VAR")]
-    pub auth_token_env: Option<String>,
-    /// Path to a TOML or JSON auth config file (`[hmac]` and/or `[[tokens]]`) for `--http`.
-    #[arg(long = "auth-config", value_name = "PATH")]
-    pub auth_config: Option<PathBuf>,
-    /// Allowed Bearer-only CORS origin (`scheme://host[:port]`) for `--http` (repeatable; wildcards rejected).
-    #[arg(long = "cors-origin", value_name = "ORIGIN")]
-    pub cors_origins: Vec<String>,
-    /// Optional subcommand (`seed`) instead of running the Store server.
-    #[command(subcommand)]
-    pub command: Option<StoreSubcommand>,
-}
-
-impl fmt::Debug for StoreArgs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StoreArgs")
-            .field("listen", &self.listen)
-            .field("http", &self.http)
-            .field("backend", &self.backend)
-            .field("database_url", &self.database_url.as_deref().map(redact_store_uri))
-            .field("database_url_file", &self.database_url_file)
-            .field("scope", &self.scope)
-            .field("auth_token_env", &self.auth_token_env.as_deref().map(debug_env_var_name))
-            .field("auth_config", &self.auth_config)
-            .field("cors_origins", &self.cors_origins)
-            .field("command", &self.command)
-            .finish()
-    }
-}
-
-impl StoreArgs {
-    /// Borrows these CLI arguments together with shared top-level [`EngineOpts`].
-    pub fn as_cli_opts<'a>(&'a self, engine: &'a EngineOpts) -> StoreServerCliOpts<'a> {
-        StoreServerCliOpts {
-            listen: self.listen.as_deref(),
-            http: self.http.as_deref(),
-            backend: self.backend.as_deref(),
-            database_url: self.database_url.as_deref(),
-            database_url_file: self.database_url_file.as_deref(),
-            scope: self.scope.as_deref(),
-            store_path: engine.store.as_deref(),
-            config_path: engine.config.as_deref(),
-            principal: engine.principal.as_deref(),
-            auth_token_env: self.auth_token_env.as_deref(),
-            auth_config: self.auth_config.as_deref(),
-            cors_origins: &self.cors_origins,
-            output_format: engine.output_format,
-        }
-    }
-
-    /// Borrows these CLI arguments with only an optional config path and output format.
-    pub fn as_cli_opts_with_config<'a>(
-        &'a self,
-        config_path: Option<&'a Path>,
-        output_format: OutputFormat,
-    ) -> StoreServerCliOpts<'a> {
-        StoreServerCliOpts {
-            listen: self.listen.as_deref(),
-            http: self.http.as_deref(),
-            backend: self.backend.as_deref(),
-            database_url: self.database_url.as_deref(),
-            database_url_file: self.database_url_file.as_deref(),
-            scope: self.scope.as_deref(),
-            store_path: None,
-            config_path,
-            principal: None,
-            auth_token_env: self.auth_token_env.as_deref(),
-            auth_config: self.auth_config.as_deref(),
-            cors_origins: &self.cors_origins,
-            output_format,
-        }
-    }
-}
-
-/// Selected transport, backend, and auth options for `imp store` /
+/// Selected transport, backend, and auth options for `imp serve state` /
 /// [`run_store_server_with_opts`].
 #[derive(Clone, Default)]
 pub struct StoreServerCliOpts<'a> {
@@ -567,7 +466,7 @@ impl StoreBackendRegistry {
         if let Some(entry) = self.get(&requested_kind) {
             if has_db_url && !entry.caps.accepts_database_url {
                 return Err(format!(
-                    "--database-url / --database-url-file is not valid with --backend {} (use [store].path or --store for SQLite)",
+                    "--database-url / --database-url-file is not valid with --backend {} (use [store].path or --state for SQLite)",
                     entry.kind.as_str()
                 ));
             }
@@ -617,7 +516,7 @@ pub(crate) fn validate_store_cli_flags(opts: &StoreServerCliOpts<'_>) -> Result<
     if let Some(store_path) = opts.store_path {
         let raw = store_path.to_string_lossy();
         if is_remote_store_target(&raw) {
-            validate_argv_url_no_password("--store", &raw, DB_URL_ENV_HINT)?;
+            validate_argv_url_no_password("--state", &raw, DB_URL_ENV_HINT)?;
         }
     }
     if opts.database_url.is_some() && opts.database_url_file.is_some() {
@@ -1138,7 +1037,7 @@ pub(crate) fn resolve_sqlite_http_target(
     if let Some(p) = opts.store_path {
         let raw = p.to_string_lossy().trim().to_string();
         if raw.is_empty() {
-            return Err("--store must not be empty".into());
+            return Err("--state must not be empty".into());
         }
         return Ok(raw);
     }
@@ -1158,7 +1057,7 @@ pub(crate) fn resolve_sqlite_http_target(
         }
     }
     Err(
-        "sqlite backend for --http requires --store <PATH>, IMP_STORE_PATH, IMP_STORE_TARGET, or [store].path (or pass --backend memory)"
+        "sqlite backend for --http requires --state <PATH>, IMP_STORE_PATH, IMP_STORE_TARGET, or [store].path (or pass --backend memory)"
             .into(),
     )
 }
@@ -1229,7 +1128,7 @@ fn open_from_server_opener(
     {
         Some((_id, opened)) => Ok(opened),
         None => Err(format!(
-            "backend '{backend_label}' for --http requires a target via --store, --database-url, --database-url-file, environment, or config"
+            "backend '{backend_label}' for --http requires a target via --state, --database-url, --database-url-file, environment, or config"
         )),
     }
 }
@@ -1608,7 +1507,7 @@ async fn open_store_for_opts_inner(
                 .or_else(|| read_non_empty_env(STORE_BACKEND_ENV_TARGET))
                 .ok_or_else(|| {
                     format!(
-                        "OOP store backend '{}' requires --store, --database-url, --database-url-file, or {STORE_BACKEND_ENV_TARGET}",
+                        "OOP store backend '{}' requires --state, --database-url, --database-url-file, or {STORE_BACKEND_ENV_TARGET}",
                         kind.as_str()
                     )
                 })?;
@@ -1957,38 +1856,14 @@ pub async fn run_store_server_with_opts(opts: StoreServerCliOpts<'_>) -> Result<
     }
 }
 
-/// Early subsystem-scoped entrypoint for `imp store` called before registering
+/// Early subsystem-scoped entrypoint for `imp serve state` called before registering
 /// UI assets, `AgentServices`, or LLM provider plugins.
 ///
 /// Returns `None` for all other subcommands (as well as `--help`, `--version`,
 /// `--build-info`, and parse errors, which fall through to [`crate::Agent::run`]).
 pub async fn try_run_store_cli_from_env() -> Option<Result<(), String>> {
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let cli = match AgentCli::try_parse_from(&raw_args) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            let rewritten = crate::state_migrate::rewrite_store_compat_alias(&raw_args)?;
-            match AgentCli::try_parse_from(rewritten) {
-                Ok(parsed) => parsed,
-                Err(err) => err.exit(),
-            }
-        }
-    };
+    let cli = AgentCli::try_parse().ok()?;
     match cli.command.as_ref()? {
-        EngineCommand::State(args) => {
-            if cli.resume.is_some() && cli.opts.fork.is_some() {
-                return Some(Err("--resume and --fork are mutually exclusive".into()));
-            }
-            if let Some(ref sub) = args.command {
-                return Some(
-                    crate::state_migrate::run_state_subcommand(sub, args, &cli.opts).await,
-                );
-            }
-            if args.http.is_none() {
-                crate::builtins::register_self_store_daemon();
-            }
-            Some(run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
-        }
         EngineCommand::Serve { command: Some(sub), .. } => {
             let crate::cli::ServeSubcommand::State(serve_args) = sub.as_ref() else {
                 return None;
@@ -2009,28 +1884,6 @@ pub async fn try_run_store_cli_from_env() -> Option<Result<(), String>> {
                 crate::builtins::register_self_store_daemon();
             }
             Some(run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
-        }
-        EngineCommand::Store(args) => {
-            if cli.resume.is_some() && cli.opts.fork.is_some() {
-                return Some(Err("--resume and --fork are mutually exclusive".into()));
-            }
-            if let Some(ref sub) = args.command {
-                return Some(match sub {
-                    StoreSubcommand::Seed(ref seed) => {
-                        run_store_seed_command(seed, args, &cli.opts).await
-                    }
-                });
-            }
-            if args.http.is_none() {
-                crate::builtins::register_self_store_daemon();
-            }
-            Some(run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
-        }
-        EngineCommand::Scope(args) => {
-            if cli.resume.is_some() && cli.opts.fork.is_some() {
-                return Some(Err("--resume and --fork are mutually exclusive".into()));
-            }
-            Some(crate::cli::scope::run_scope_command(args, &cli.opts).await)
         }
         _ => None,
     }
@@ -2942,7 +2795,7 @@ fn spec_from_raw_target(
     }
     if is_remote_store_target(trimmed) && !trimmed.starts_with("sqlite://") {
         if from_cli {
-            validate_argv_url_no_password("--store", trimmed, DB_URL_ENV_HINT)?;
+            validate_argv_url_no_password("--state", trimmed, DB_URL_ENV_HINT)?;
             return Ok(ColocatedStoreSpec {
                 id,
                 cli_store_path: Some(PathBuf::from(trimmed)),
@@ -3063,7 +2916,7 @@ fn resolve_colocated_store_specs(
     if let Some(store_path) = opts.store {
         let raw = store_path.to_string_lossy().trim().to_string();
         if raw.is_empty() {
-            return Err("--store must not be empty".into());
+            return Err("--state must not be empty".into());
         }
         let primary_key = canonical_target_key(&raw);
         let matched = atts.iter().find(|a| {

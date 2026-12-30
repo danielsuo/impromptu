@@ -1,9 +1,9 @@
 # Example standing-worker swarm configuration over `packages/store` + `packages/swarm` +
 # `[agents.<id>]` / `[deploy.<name>]`.
 # Usage:
-#   imp --config imp/recipes/store_swarm.toml --store /tmp/store.db --principal worker-1 --role worker spawn --keep-alive
-#   imp --config imp/recipes/store_swarm.toml --store /tmp/store.db --principal reviewer-1 --role reviewer spawn --keep-alive
-#   imp --config imp/recipes/store_swarm.toml --store /tmp/store.db --principal lead --role lead spawn --keep-alive -p "Kick off task-1"
+#   imp --config imp/recipes/store_swarm.toml run --state /tmp/store.db --principal worker-1 --role worker --keep-alive
+#   imp --config imp/recipes/store_swarm.toml run --state /tmp/store.db --principal reviewer-1 --role reviewer --keep-alive
+#   imp --config imp/recipes/store_swarm.toml run --state /tmp/store.db --principal lead --role lead --keep-alive -p "Kick off task-1"
 
 [skills]
 paths = []

@@ -1,4 +1,4 @@
-//! Real E2E tests for `imp agent` (`EngineCommand::Agent`), `AgentStorePool`
+//! Real E2E tests for `imp serve agent` (`ServeSubcommand::Agent`), `AgentStorePool`
 //! multi-store bipartite isolation, subsystem-scoped boot, and `INV-TOPO-16`
 //! zero-interrupt `imp store --http` kill/restart survival.
 
@@ -206,9 +206,10 @@ fn spawn_store_http(
         &[
             "--config",
             &cfg_s,
-            "--store",
+            "--state",
             &db_s,
-            "store",
+            "serve",
+            "state",
             "--http",
             bind_addr,
             "--backend",
@@ -359,17 +360,21 @@ fn process_listening_tcp_ports(pid: u32) -> Vec<u16> {
 fn cli_surface_and_fail_closed_validation() {
     let root = AgentCli::command();
     assert!(root.find_subcommand("swarm").is_none());
-    assert!(root.find_subcommand("store").is_some());
-    assert!(root.find_subcommand("agent").is_some());
+    assert!(root.find_subcommand("store").is_none());
+    assert!(root.find_subcommand("agent").is_none());
+    let serve = root.find_subcommand("serve").expect("serve subcommand");
+    assert!(serve.find_subcommand("state").is_some());
+    assert!(serve.find_subcommand("agent").is_some());
 
     let parsed = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "agent",
-        "--store-url",
+        "--state-url",
         "http://127.0.0.1:7710",
-        "--store-token-env",
+        "--state-token-env",
         "MY_PRI_TOK",
-        "--secondary-store",
+        "--secondary-state",
         "shared=https://shared.example",
         "--secondary-token-env",
         "shared=MY_SEC_TOK",
@@ -380,8 +385,12 @@ fn cli_surface_and_fail_closed_validation() {
         "--once",
     ])
     .expect("parse imp agent");
-    let EngineCommand::Agent(ref args) = *parsed.command.as_ref().unwrap() else {
-        panic!("expected EngineCommand::Agent");
+    let args = match parsed.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => panic!("expected ServeSubcommand::Agent"),
+        },
+        _ => panic!("expected ServeSubcommand::Agent"),
     };
     assert_eq!(args.store_url.as_deref(), Some("http://127.0.0.1:7710"));
     assert_eq!(args.store_token_env.as_deref(), Some("MY_PRI_TOK"));
@@ -395,15 +404,20 @@ fn cli_surface_and_fail_closed_validation() {
     std::env::set_var("IMP_S2_CLI_TEST_TOK", "tok-val");
     let bad_http = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "agent",
-        "--store-url",
+        "--state-url",
         "http://10.20.30.40:7710",
-        "--store-token-env",
+        "--state-token-env",
         "IMP_S2_CLI_TEST_TOK",
     ])
     .unwrap();
-    let EngineCommand::Agent(ref bad_args) = *bad_http.command.as_ref().unwrap() else {
-        panic!("expected Agent");
+    let bad_args = match bad_http.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => panic!("expected Agent"),
+        },
+        _ => panic!("expected Agent"),
     };
     assert!(resolve_agent_pool_config(&bad_args.as_cli_opts(&bad_http.opts, None))
         .unwrap_err()
@@ -451,10 +465,11 @@ async fn subsystem_scoped_boot_skips_ui_db_and_opens_zero_listeners() {
         &[
             "--config",
             cfg.to_str().unwrap(),
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &store_url,
-            "--store-token-env",
+            "--state-token-env",
             "S2_BOOT_WORKER_TOK",
             "--name",
             "worker-1",
@@ -588,7 +603,7 @@ async fn multi_store_bipartite_pool_and_credential_isolation() {
         "primary store must reject secondary token: {cross_a:?}"
     );
 
-    // Connect AgentStorePool using distinct env vars per Store via `--stores-config` TOML.
+    // Connect AgentStorePool using distinct env vars per Store via `--states-config` TOML.
     std::env::set_var("S2_MULTI_PRI_TOK", PRIMARY_WORKER_TOKEN);
     std::env::set_var("S2_MULTI_SEC_TOK", SECONDARY_WORKER_TOKEN);
     let stores_cfg_path = tmp.path().join("stores.toml");
@@ -609,8 +624,9 @@ token_env = "S2_MULTI_SEC_TOK"
 
     let cli = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "agent",
-        "--stores-config",
+        "--states-config",
         stores_cfg_path.to_str().unwrap(),
         "--name",
         "worker-1",
@@ -618,8 +634,12 @@ token_env = "S2_MULTI_SEC_TOK"
         "worker",
     ])
     .unwrap();
-    let EngineCommand::Agent(ref args) = *cli.command.as_ref().unwrap() else {
-        panic!("expected Agent");
+    let args = match cli.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => panic!("expected Agent"),
+        },
+        _ => panic!("expected Agent"),
     };
     let cli_opts = args.as_cli_opts(&cli.opts, None);
     let pool_cfg = resolve_agent_pool_config(&cli_opts).expect("resolve stores config");
@@ -647,12 +667,13 @@ token_env = "S2_MULTI_SEC_TOK"
         &agent_state,
         tmp.path().join("agent.stderr.log"),
         &[
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &url_a,
-            "--store-token-env",
+            "--state-token-env",
             "S2_PROC_PRI_TOK",
-            "--secondary-store",
+            "--secondary-state",
             &format!("shared={url_b}"),
             "--secondary-token-env",
             "shared=S2_PROC_SEC_TOK",
@@ -738,15 +759,20 @@ read_only = true
     .unwrap();
     let ro_cli = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "agent",
-        "--stores-config",
+        "--states-config",
         ro_cfg_path.to_str().unwrap(),
         "--name",
         "worker-1",
     ])
     .unwrap();
-    let EngineCommand::Agent(ref ro_args) = *ro_cli.command.as_ref().unwrap() else {
-        panic!("expected Agent");
+    let ro_args = match ro_cli.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => panic!("expected Agent"),
+        },
+        _ => panic!("expected Agent"),
     };
     let ro_pool_cfg = resolve_agent_pool_config(&ro_args.as_cli_opts(&ro_cli.opts, None)).unwrap();
     let ro_pool = tokio::task::spawn_blocking(move || AgentStorePool::connect(ro_pool_cfg))
@@ -890,10 +916,11 @@ async fn inv_topo_16_zero_interrupt_rolling_promote_survival() {
         &[
             "--config",
             cfg.to_str().unwrap(),
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &url,
-            "--store-token-env",
+            "--state-token-env",
             "S2_ROLLING_WORKER_TOK",
             "--name",
             "worker-1",
@@ -914,10 +941,11 @@ async fn inv_topo_16_zero_interrupt_rolling_promote_survival() {
     std::env::set_var("S2_POOL_ROLLING_TOK", PRIMARY_WORKER_TOKEN);
     let cli = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "agent",
-        "--store-url",
+        "--state-url",
         &url,
-        "--store-token-env",
+        "--state-token-env",
         "S2_POOL_ROLLING_TOK",
         "--name",
         "worker-1",
@@ -925,8 +953,12 @@ async fn inv_topo_16_zero_interrupt_rolling_promote_survival() {
         "worker",
     ])
     .unwrap();
-    let EngineCommand::Agent(ref args) = *cli.command.as_ref().unwrap() else {
-        panic!("expected Agent");
+    let args = match cli.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => panic!("expected Agent"),
+        },
+        _ => panic!("expected Agent"),
     };
     let pool_cfg = resolve_agent_pool_config(&args.as_cli_opts(&cli.opts, None)).unwrap();
     let pool = tokio::task::spawn_blocking(move || AgentStorePool::connect(pool_cfg))
@@ -1175,8 +1207,12 @@ async fn connect_pool_from_cli_args(
     cfg_path: Option<&Path>,
 ) -> Result<AgentStorePool, String> {
     let cli = AgentCli::try_parse_from(args).map_err(|e| e.to_string())?;
-    let EngineCommand::Agent(ref a) = *cli.command.as_ref().expect("agent subcommand") else {
-        panic!("expected EngineCommand::Agent");
+    let a = match cli.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => panic!("expected ServeSubcommand::Agent"),
+        },
+        _ => panic!("expected ServeSubcommand::Agent"),
     };
     let mut cli_opts = a.as_cli_opts(&cli.opts, None);
     if cfg_path.is_some() {
@@ -1568,13 +1604,13 @@ async fn multi_backend_agent_conformance_sqlite_http_and_plugin() {
     let sq_db = tmp.path().join("agent_conf.db");
     let sq_uri = format!("sqlite://{}", sq_db.display());
     let sq_a = connect_pool_from_cli_args(
-        &["imp", "agent", "--store-url", &sq_uri, "--name", "worker-1"],
+        &["imp", "serve", "agent", "--state-url", &sq_uri, "--name", "worker-1"],
         None,
     )
     .await
     .expect("connect sqlite worker-1");
     let sq_b = connect_pool_from_cli_args(
-        &["imp", "agent", "--store-url", &sq_uri, "--name", "worker-2"],
+        &["imp", "serve", "agent", "--state-url", &sq_uri, "--name", "worker-2"],
         None,
     )
     .await
@@ -1611,7 +1647,7 @@ async fn multi_backend_agent_conformance_sqlite_http_and_plugin() {
         &home,
         &state,
         tmp.path().join("sq_agent.err"),
-        &["--config", &sq_cfg.to_string_lossy(), "agent", "--output-format", "jsonl"],
+        &["--config", &sq_cfg.to_string_lossy(), "serve", "agent", "--output-format", "jsonl"],
         &[],
     )
     .expect("spawn sqlite imp agent");
@@ -1684,10 +1720,10 @@ digest_sha256 = "{}"
         format!("[store.http]\nurl = {http_url:?}\ntoken_file = {:?}\n", w2_tok_file.to_string_lossy()),
     )
     .unwrap();
-    let http_a = connect_pool_from_cli_args(&["imp", "agent", "--name", "worker-1"], Some(&http_cfg_a))
+    let http_a = connect_pool_from_cli_args(&["imp", "serve", "agent", "--name", "worker-1"], Some(&http_cfg_a))
         .await
         .expect("connect http worker-1 via [store.http]");
-    let http_b = connect_pool_from_cli_args(&["imp", "agent", "--name", "worker-2"], Some(&http_cfg_b))
+    let http_b = connect_pool_from_cli_args(&["imp", "serve", "agent", "--name", "worker-2"], Some(&http_cfg_b))
         .await
         .expect("connect http worker-2 via [store.http]");
     assert_eq!(http_a.primary().backend_kind(), "http");
@@ -1711,7 +1747,7 @@ digest_sha256 = "{}"
     })
     .await;
     let http_env_out = isolated_imp_cmd(&home, &state)
-        .args(["agent", "--name", "worker-1", "--once", "--output-format", "jsonl"])
+        .args(["serve", "agent", "--name", "worker-1", "--once", "--output-format", "jsonl"])
         .env("IMP_STORE_URL", &http_url)
         .env("IMP_STORE_TOKEN_FILE", &w1_tok_file)
         .output()
@@ -1725,12 +1761,13 @@ digest_sha256 = "{}"
     assert!(http_env_stdout.contains("\"primary_backend\":\"http\""), "{http_env_stdout}");
     assert!(!http_env_stdout.contains(PRIMARY_WORKER_TOKEN));
 
-    // P1-2: ambient IMP_STORE_TOKEN works for primary --store-url when no conflicting primary
-    // URL is configured, but NEVER leaks to a foreign HTTP origin or secondary --stores entry.
+    // P1-2: ambient IMP_STORE_TOKEN works for primary --state-url when no conflicting primary
+    // URL is configured, but NEVER leaks to a foreign HTTP origin or secondary --states entry.
     let http_direct_tok = isolated_imp_cmd(&home, &state)
         .args([
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &http_url,
             "--name",
             "worker-1",
@@ -1740,7 +1777,7 @@ digest_sha256 = "{}"
         ])
         .env("IMP_STORE_TOKEN", PRIMARY_WORKER_TOKEN)
         .output()
-        .expect("run imp agent with IMP_STORE_TOKEN and primary --store-url");
+        .expect("run imp agent with IMP_STORE_TOKEN and primary --state-url");
     assert!(
         http_direct_tok.status.success(),
         "stderr={}",
@@ -1766,21 +1803,22 @@ digest_sha256 = "{}"
         ("IMP_STORE_TOKEN_FILE", w1_tok_file.to_string_lossy().into_owned()),
     ] {
         let foreign_agent = isolated_imp_cmd(&home, &state)
-            .args(["agent", "--store-url", &foreign_url, "--name", "worker-1", "--once"])
+            .args(["serve", "agent", "--state-url", &foreign_url, "--name", "worker-1", "--once"])
             .env("IMP_STORE_URL", &http_url)
             .env(tok_key, &tok_val)
             .output()
             .unwrap();
         assert!(!foreign_agent.status.success(), "{tok_key} must not attach to foreign origin");
         let err = String::from_utf8_lossy(&foreign_agent.stderr);
-        assert!(err.contains("--store-token-env") && !err.contains(PRIMARY_WORKER_TOKEN), "{err}");
+        assert!(err.contains("--state-token-env") && !err.contains(PRIMARY_WORKER_TOKEN), "{err}");
     }
     let foreign_cfg_agent = isolated_imp_cmd(&home, &state)
         .args([
             "--config",
             &http_cfg_a.to_string_lossy(),
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &foreign_url,
             "--name",
             "worker-1",
@@ -1790,7 +1828,7 @@ digest_sha256 = "{}"
         .output()
         .unwrap();
     assert!(!foreign_cfg_agent.status.success());
-    assert!(String::from_utf8_lossy(&foreign_cfg_agent.stderr).contains("--store-token-env"));
+    assert!(String::from_utf8_lossy(&foreign_cfg_agent.stderr).contains("--state-token-env"));
 
     let no_cron_s = no_cron_cfg.to_string_lossy().into_owned();
     let pri_http_spec = format!("default={http_url}");
@@ -1800,7 +1838,7 @@ digest_sha256 = "{}"
     for (label, extra_args, envs) in [
         (
             "sqlite-primary-plus-http-secondary",
-            vec!["run", "--stores", pri_sq_spec.as_str(), "--stores", sec_spec.as_str(), "-p", "hi"],
+            vec!["run", "--states", pri_sq_spec.as_str(), "--states", sec_spec.as_str(), "-p", "hi"],
             vec![("IMP_STORE_TOKEN", PRIMARY_WORKER_TOKEN)],
         ),
         (
@@ -1809,9 +1847,9 @@ digest_sha256 = "{}"
                 "--config",
                 no_cron_s.as_str(),
                 "run",
-                "--stores",
+                "--states",
                 pri_main_spec.as_str(),
-                "--stores",
+                "--states",
                 sec_spec.as_str(),
                 "-p",
                 "hi",
@@ -1823,12 +1861,12 @@ digest_sha256 = "{}"
             vec![
                 "--config",
                 no_cron_s.as_str(),
-                "--store",
+                "--state",
                 http_url.as_str(),
                 "run",
-                "--stores",
+                "--states",
                 pri_main_spec.as_str(),
-                "--stores",
+                "--states",
                 sec_spec.as_str(),
                 "-p",
                 "hi",
@@ -1855,9 +1893,9 @@ digest_sha256 = "{}"
             "--config",
             &empty_url_http_cfg.to_string_lossy(),
             "run",
-            "--stores",
+            "--states",
             &pri_http_spec,
-            "--stores",
+            "--states",
             &sec_spec,
             "-p",
             "hi",
@@ -1904,13 +1942,13 @@ digest_sha256 = "{}"
         .expect("build custommem entry"),
     );
     let pl_a = connect_pool_from_cli_args(
-        &["imp", "agent", "--store-url", "custommem://ns/one", "--name", "worker-1"],
+        &["imp", "serve", "agent", "--state-url", "custommem://ns/one", "--name", "worker-1"],
         None,
     )
     .await
     .expect("connect custommem worker-1");
     let pl_b = connect_pool_from_cli_args(
-        &["imp", "agent", "--store-url", "custommem://ns/one", "--name", "worker-2"],
+        &["imp", "serve", "agent", "--state-url", "custommem://ns/one", "--name", "worker-2"],
         None,
     )
     .await
@@ -1938,10 +1976,10 @@ digest_sha256 = "{}"
     let secret = "supersecret_cli_7487";
     let secret_dsn = format!("postgres://user:{secret}@db.example.com:5432/imp?sslmode=verify-full");
     for args in [
-        vec!["agent", "--store-url", &secret_dsn, "--name", "w1", "--once"],
-        vec!["--store", &secret_dsn, "agent", "--name", "w1", "--once"],
-        vec!["--store", &secret_dsn, "run", "-p", "hi"],
-        vec!["run", "--stores", &secret_dsn, "-p", "hi"],
+        vec!["serve", "agent", "--state-url", &secret_dsn, "--name", "w1", "--once"],
+        vec!["--state", &secret_dsn, "serve", "agent", "--name", "w1", "--once"],
+        vec!["--state", &secret_dsn, "run", "-p", "hi"],
+        vec!["run", "--states", &secret_dsn, "-p", "hi"],
     ] {
         let out = isolated_imp_cmd(&home, &state).args(&args).output().unwrap();
         assert!(!out.status.success(), "argv secret must be rejected for {args:?}");
@@ -1959,7 +1997,7 @@ digest_sha256 = "{}"
 
     // Non-loopback sslmode=disable rejected fail-closed with redacted password.
     let bad_tls_out = isolated_imp_cmd(&home, &state)
-        .args(["agent", "--name", "w1", "--once"])
+        .args(["serve", "agent", "--name", "w1", "--once"])
         .env(
             "IMP_STORE_URL",
             format!("postgres://user:{secret}@10.0.0.5:5432/imp?sslmode=disable"),
@@ -1974,7 +2012,7 @@ digest_sha256 = "{}"
     // Failed connect redacts password from stdout and stderr.
     let closed_addr = free_loopback_addr();
     let closed_out = isolated_imp_cmd(&home, &state)
-        .args(["agent", "--name", "w1", "--once"])
+        .args(["serve", "agent", "--name", "w1", "--once"])
         .env(
             "IMP_STORE_URL",
             format!("postgres://user:{secret}@{closed_addr}/imp?sslmode=verify-full&connect_timeout=1"),
@@ -1994,48 +2032,58 @@ digest_sha256 = "{}"
     let dummy_uf = tmp.path().join("dummy.url");
     fs::write(&dummy_uf, "memory://\n").unwrap();
     let both_out = isolated_imp_cmd(&home, &state)
-        .args(["agent", "--name", "w1", "--once"])
+        .args(["serve", "agent", "--name", "w1", "--once"])
         .env("IMP_STORE_URL", "memory://")
         .env("IMP_STORE_URL_FILE", &dummy_uf)
         .output()
         .unwrap();
     assert!(!both_out.status.success());
     let noname_out = isolated_imp_cmd(&home, &state)
-        .args(["agent", "--store-url", "memory://", "--once"])
+        .args(["serve", "agent", "--state-url", "memory://", "--once"])
         .output()
         .unwrap();
     assert!(!noname_out.status.success());
     assert!(String::from_utf8_lossy(&noname_out.stderr).contains("--name"));
 
     // Omitted sslmode on non-loopback defaults to verify-full; --allow-insecure-tls opts in;
-    // secondary postgres store in --stores-config does not inherit primary password_file.
+    // secondary postgres store in --states-config does not inherit primary password_file.
     let def_cli = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "agent",
-        "--store-url",
+        "--state-url",
         "postgres://user@db.example.com:5432/imp",
         "--name",
         "w1",
     ])
     .unwrap();
-    let EngineCommand::Agent(ref def_args) = *def_cli.command.as_ref().unwrap() else {
-        unreachable!();
+    let def_args = match def_cli.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
     };
     let def_cfg = resolve_agent_pool_config(&def_args.as_cli_opts(&def_cli.opts, None)).unwrap();
     assert!(def_cfg.primary.target.redacted_url().contains("sslmode=verify-full"));
 
     let opt_cli = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "agent",
-        "--store-url",
+        "--state-url",
         "postgres://user@10.0.0.5:5432/imp?sslmode=disable",
         "--allow-insecure-tls",
         "--name",
         "w1",
     ])
     .unwrap();
-    let EngineCommand::Agent(ref opt_args) = *opt_cli.command.as_ref().unwrap() else {
-        unreachable!();
+    let opt_args = match opt_cli.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
     };
     assert!(resolve_agent_pool_config(&opt_args.as_cli_opts(&opt_cli.opts, None)).is_ok());
 
@@ -2058,15 +2106,20 @@ url = "postgres://user@db2.example.com:5432/imp"
     .unwrap();
     let sc_cli = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "agent",
-        "--stores-config",
+        "--states-config",
         &stores_cfg.to_string_lossy(),
         "--name",
         "w1",
     ])
     .unwrap();
-    let EngineCommand::Agent(ref sc_args) = *sc_cli.command.as_ref().unwrap() else {
-        unreachable!();
+    let sc_args = match sc_cli.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
     };
     let sc_cfg = resolve_agent_pool_config(&sc_args.as_cli_opts(&sc_cli.opts, None)).unwrap();
     assert!(!format!("{sc_cfg:?}").contains(secret));
@@ -2078,7 +2131,7 @@ url = "postgres://user@db2.example.com:5432/imp"
         other => panic!("expected Postgres targets, got {other:?}"),
     }
 
-    // P2-6: --stores-config primary.password_env takes precedence over [store.postgres].password_file.
+    // P2-6: --states-config primary.password_env takes precedence over [store.postgres].password_file.
     let ep_pw_var = "IMP_TEST_R2_EP_PW_7487";
     let ep_pw_val = "endpoint_env_pw_7487";
     std::env::set_var(ep_pw_var, ep_pw_val);
@@ -2103,15 +2156,20 @@ url = "postgres://user@db2.example.com:5432/imp"
         "imp",
         "--config",
         &base_pg_cfg.to_string_lossy(),
+        "serve",
         "agent",
-        "--stores-config",
+        "--states-config",
         &ep_env_sc.to_string_lossy(),
         "--name",
         "w1",
     ])
     .unwrap();
-    let EngineCommand::Agent(ref ep_args) = *ep_cli.command.as_ref().unwrap() else {
-        unreachable!();
+    let ep_args = match ep_cli.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Agent(a) => &a.agent,
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
     };
     let ep_resolved = resolve_agent_pool_config(&ep_args.as_cli_opts(&ep_cli.opts, None)).unwrap();
     match &ep_resolved.primary.target {
@@ -2119,13 +2177,14 @@ url = "postgres://user@db2.example.com:5432/imp"
         other => panic!("expected Postgres target, got {other:?}"),
     }
 
-    // P3-3: [store].principal from --config applies even when --store-url supplies the target.
+    // P3-3: [store].principal from --config applies even when --state-url supplies the target.
     let mem_with_cfg_name = isolated_imp_cmd(&home, &state)
         .args([
             "--config",
             &sq_cfg.to_string_lossy(),
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             "memory://",
             "--once",
             "--output-format",
@@ -2153,7 +2212,8 @@ url = "postgres://user@db2.example.com:5432/imp"
         .args([
             "--config",
             &old_pg_cfg.to_string_lossy(),
-            "store",
+            "serve",
+            "state",
             "--backend",
             "postgres",
             "--http",
@@ -2471,10 +2531,11 @@ async fn ephemeral_postgres_tcp_tls_conformance_and_agent_e2e_if_available() {
     let pg_a = match connect_pool_from_cli_args(
         &[
             "imp",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &pwless_tls_url,
-            "--store-password-file",
+            "--state-password-file",
             &pw_file.to_string_lossy(),
             "--name",
             "worker-1",
@@ -2496,8 +2557,9 @@ async fn ephemeral_postgres_tcp_tls_conformance_and_agent_e2e_if_available() {
     let pg_b = connect_pool_from_cli_args(
         &[
             "imp",
+            "serve",
             "agent",
-            "--store-url-file",
+            "--state-url-file",
             &dsn_file.to_string_lossy(),
             "--name",
             "worker-2",
@@ -2579,7 +2641,7 @@ async fn ephemeral_postgres_tcp_tls_conformance_and_agent_e2e_if_available() {
         let f = tmp.path().join(format!("neg_{case}.url"));
         fs::write(&f, format!("{dsn}\n")).unwrap();
         let err = connect_pool_from_cli_args(
-            &["imp", "agent", "--store-url-file", &f.to_string_lossy(), "--name", "worker-neg"],
+            &["imp", "serve", "agent", "--state-url-file", &f.to_string_lossy(), "--name", "worker-neg"],
             None,
         )
         .await
@@ -2591,10 +2653,11 @@ async fn ephemeral_postgres_tcp_tls_conformance_and_agent_e2e_if_available() {
     let wrong_err = connect_pool_from_cli_args(
         &[
             "imp",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &pwless_tls_url,
-            "--store-password-file",
+            "--state-password-file",
             &wrong_pw_file.to_string_lossy(),
             "--name",
             "worker-neg",
@@ -2611,7 +2674,7 @@ async fn ephemeral_postgres_tcp_tls_conformance_and_agent_e2e_if_available() {
         tls_cluster.sock_dir.display()
     );
     let pg_unix = connect_pool_from_cli_args(
-        &["imp", "agent", "--store-url", &unix_url, "--name", "worker-unix"],
+        &["imp", "serve", "agent", "--state-url", &unix_url, "--name", "worker-unix"],
         None,
     )
     .await
@@ -2625,7 +2688,7 @@ async fn ephemeral_postgres_tcp_tls_conformance_and_agent_e2e_if_available() {
     //    - `--config` with `[store.postgres]` `password_file` + `sslrootcert` (standing watch +
     //      zero listeners + pg_stat_ssl check + graceful SIGTERM lease release).
     let env_pw_out = isolated_imp_cmd(&home, &state)
-        .args(["agent", "--name", "worker-env", "--once", "--output-format", "jsonl"])
+        .args(["serve", "agent", "--name", "worker-env", "--once", "--output-format", "jsonl"])
         .env("IMP_STORE_URL", &pwless_tls_url)
         .env("IMP_STORE_PASSWORD_FILE", &pw_file)
         .output()
@@ -2636,7 +2699,7 @@ async fn ephemeral_postgres_tcp_tls_conformance_and_agent_e2e_if_available() {
         String::from_utf8_lossy(&env_pw_out.stderr)
     );
     let env_uf_out = isolated_imp_cmd(&home, &state)
-        .args(["agent", "--name", "worker-uf", "--once", "--output-format", "jsonl"])
+        .args(["serve", "agent", "--name", "worker-uf", "--once", "--output-format", "jsonl"])
         .env("IMP_STORE_URL_FILE", &dsn_file)
         .output()
         .expect("run imp agent with IMP_STORE_URL_FILE");
@@ -2684,6 +2747,7 @@ password_file = {:?}
         &[
             "--config",
             &pg_cfg_path.to_string_lossy(),
+            "serve",
             "agent",
             "--role",
             "worker",

@@ -142,7 +142,7 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       const env: NodeJS.ProcessEnv = { ...process.env };
       for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
       Object.assign(env, { HOME: join(srvTmp, 'home'), XDG_CONFIG_HOME: join(srvTmp, 'home/.config'), IMP_REPO_ROOT: REPO_ROOT, IMP_UI_ASSETS_ROOT: REPO_ROOT, IMP_STORE_NO_DAEMON: '1' });
-      srv = spawn(IMP_BIN, ['ui', '--config', cfg, '--store', join(srvTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'], { cwd: REPO_ROOT, env, stdio: 'ignore' });
+      srv = spawn(IMP_BIN, ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'], { cwd: REPO_ROOT, env, stdio: 'ignore' });
       for (let i = 0; i < 120; i++) { try { if ((await fetch(`${baseUrl}/`)).ok) break; } catch {} await new Promise((r) => setTimeout(r, 100)); }
     }
     const cPort = await allocPort(); chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-ov-c-'));

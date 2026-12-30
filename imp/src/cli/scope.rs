@@ -1,6 +1,6 @@
-//! Owner-facing `imp scope` CLI control plane over domain-free Store Scopes
+//! Owner-facing `imp serve state scope` CLI control plane over domain-free Store Scopes
 //! (`scope_id`, `read`/`write`, monotonic `epoch`, and opaque
-//! `policy:scope:<id>:<pkg>` JSON), supporting local SQLite (`--store`) and
+//! `policy:scope:<id>:<pkg>` JSON), supporting local SQLite (`--state`) and
 //! remote `store_http` (`--url` + `--auth-token-env`).
 
 use crate::cli::{EngineOpts, OutputFormat};
@@ -39,18 +39,18 @@ use zeroize::Zeroizing;
 const MAX_POLICY_JSON_BYTES: usize = 1024 * 1024;
 const SCOPE_TOKEN_TYPE: &str = "Bearer";
 
-/// Top-level arguments for `imp scope`.
+/// Top-level arguments for `imp serve state scope`.
 ///
-/// Local SQLite targets use the global `--store <PATH>` flag attached by
+/// Local SQLite targets use the global `--state <PATH>` flag attached by
 /// [`crate::cli::augment_non_ui_global_store`]; remote targets use `--url` +
 /// `--auth-token-env`. Secrets are never accepted directly in `argv`.
 #[derive(Args, Clone, PartialEq, Eq)]
 pub struct ScopeArgs {
-    /// Remote HTTP(S) `imp store --http` base URL (mutually exclusive with `--store`).
+    /// Remote HTTP(S) `imp serve state --http` base URL (mutually exclusive with `--state`).
     #[arg(long, global = true, value_name = "URL")]
     pub url: Option<String>,
     /// Environment variable name holding the Bearer token for `--url` (never pass a raw secret).
-    #[arg(long = "auth-token-env", global = true, value_name = "VAR")]
+    #[arg(id = "scope_auth_token_env", long = "auth-token-env", global = true, value_name = "VAR")]
     pub auth_token_env: Option<String>,
     /// Opt-in flag allowing plaintext `http://` to non-loopback hosts with `--url`.
     #[arg(long = "allow-insecure-http", global = true)]
@@ -73,7 +73,7 @@ impl fmt::Debug for ScopeArgs {
     }
 }
 
-/// Subcommands for `imp scope`.
+/// Subcommands for `imp serve state scope`.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum ScopeSubcommand {
     /// Create a new Scope descriptor (`policy:scope:<id>`) at `epoch = 1`.
@@ -118,7 +118,7 @@ pub enum ScopeSubcommand {
     },
 }
 
-/// Arguments for `imp scope mint`.
+/// Arguments for `imp serve state scope mint`.
 #[derive(Args, Clone, PartialEq, Eq)]
 pub struct ScopeMintArgs {
     /// Canonical actor principal (`agent:<id>` or `human:<id>`).
@@ -133,14 +133,14 @@ pub struct ScopeMintArgs {
     /// Token lifetime in seconds (`1..=86400`).
     #[arg(long = "ttl-secs", default_value_t = DEFAULT_TURN_SCOPE_TTL_SECS, value_name = "N")]
     pub ttl_secs: u64,
-    /// Optional env var holding the 64-hex-char signing secret for local `--store` minting.
+    /// Optional env var holding the 64-hex-char signing secret for local `--state` minting.
     #[arg(
         long = "secret-env",
         value_name = "VAR",
         conflicts_with = "secret_file"
     )]
     pub secret_env: Option<String>,
-    /// Optional path to a 64-hex-char signing secret file for local `--store` minting.
+    /// Optional path to a 64-hex-char signing secret file for local `--state` minting.
     #[arg(
         long = "secret-file",
         value_name = "PATH",
@@ -214,22 +214,22 @@ fn validate_remote_url(raw_url: &str, allow_insecure_http: bool) -> Result<Strin
 fn validate_scope_flags(args: &ScopeArgs, engine: &EngineOpts) -> Result<(), String> {
     if args.url.is_some() {
         if engine.store.is_some() || !engine.stores.is_empty() {
-            return Err("--url cannot be combined with --store or --stores".into());
+            return Err("--url cannot be combined with --state or --states".into());
         }
         if let ScopeSubcommand::Mint(ref mint) = args.command {
             if mint.secret_env.is_some() || mint.secret_file.is_some() {
                 return Err(
-                    "--secret-env and --secret-file apply only to local --store minting (not --url)"
+                    "--secret-env and --secret-file apply only to local --state minting (not --url)"
                         .into(),
                 );
             }
         }
     } else {
         if args.auth_token_env.is_some() {
-            return Err("--auth-token-env on 'imp scope' requires --url".into());
+            return Err("--auth-token-env on 'imp serve state scope' requires --url".into());
         }
         if args.allow_insecure_http {
-            return Err("--allow-insecure-http on 'imp scope' requires --url".into());
+            return Err("--allow-insecure-http on 'imp serve state scope' requires --url".into());
         }
     }
     if let Some(ref var) = args.auth_token_env {
@@ -291,7 +291,7 @@ fn local_human_caller(engine: &EngineOpts) -> Result<Caller, String> {
     let raw = non_empty_trimmed(engine.principal.as_deref()).unwrap_or(DEFAULT_HUMAN_PRINCIPAL);
     if !is_human_principal(raw) {
         return Err(format!(
-            "permission denied: 'imp scope' caller must be a canonical 'human:<id>' principal (got '{raw}')"
+            "permission denied: 'imp serve state scope' caller must be a canonical 'human:<id>' principal (got '{raw}')"
         ));
     }
     Ok(Caller::raw(raw.to_string()))
@@ -491,7 +491,7 @@ async fn run_local_scope(cmd: &ScopeSubcommand, engine: &EngineOpts) -> Result<S
             })?
             .ok_or_else(|| {
                 format!(
-                    "no signing secret found for local 'imp scope mint'; set {STORE_ADMIN_TOKEN_ENV}, pass --secret-env <VAR> or --secret-file <PATH>, or provide a 0600 .token sidecar"
+                    "no signing secret found for local 'imp serve state scope mint'; set {STORE_ADMIN_TOKEN_ENV}, pass --secret-env <VAR> or --secret-file <PATH>, or provide a 0600 .token sidecar"
                 )
             })?;
             let sec_hex = secret.hex_zeroized();
@@ -759,7 +759,7 @@ async fn run_remote_scope(
     }
 }
 
-/// Executes `imp scope` and returns the formatted stdout string (with secrets
+/// Executes `imp serve state scope` and returns the formatted stdout string (with secrets
 /// and `st1.*` tokens scrubbed from any returned error).
 pub async fn execute_scope_command(
     args: &ScopeArgs,
@@ -791,7 +791,7 @@ pub async fn execute_scope_command(
     }
 }
 
-/// Executes `imp scope` and prints its output to stdout.
+/// Executes `imp serve state scope` and prints its output to stdout.
 pub async fn run_scope_command(args: &ScopeArgs, engine: &EngineOpts) -> Result<(), String> {
     let out = execute_scope_command(args, engine).await?;
     println!("{out}");

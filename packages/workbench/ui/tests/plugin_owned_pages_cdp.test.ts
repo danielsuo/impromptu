@@ -227,9 +227,9 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
     IMP_STORE_NO_DAEMON: '1',
   });
   const args = [
-    'ui',
+    'serve', 'ui',
     '--config', cfg,
-    '--store', join(tmpDir, 'data', 'store.db'),
+    '--state', join(tmpDir, 'data', 'store.db'),
     '--bind', '127.0.0.1',
     '--port', String(port),
     '--no-auth',

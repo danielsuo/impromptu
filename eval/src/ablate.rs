@@ -1393,7 +1393,7 @@ pub(crate) async fn execute_store_topology(
             argv.extend(["--skills".into(), sk.display().to_string()]);
         }
         argv.extend([
-            "--store".into(),
+            "--state".into(),
             store_arg.clone(),
             "--principal".into(),
             actor.actor_id.clone(),

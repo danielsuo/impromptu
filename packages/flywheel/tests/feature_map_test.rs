@@ -117,7 +117,7 @@ fn checked_in_oss_feature_map_parses_and_covers_all_surfaces_and_statuses() {
         .expect("checked-in specs/feature-map.toml must validate");
     assert_eq!(manifest.schema_version, 1);
     assert!(
-        manifest.feature.len() >= 105,
+        manifest.feature.len() >= 100,
         "expected full OSS inventory, got {}",
         manifest.feature.len()
     );
@@ -164,7 +164,7 @@ fn checked_in_oss_feature_map_parses_and_covers_all_surfaces_and_statuses() {
     };
     assert_eq!(count_prefix("pkg."), 38);
     assert_eq!(count_prefix("ui.page."), 13);
-    assert_eq!(count_prefix("cli."), 17);
+    assert_eq!(count_prefix("cli."), 10);
     assert_eq!(count_prefix("workflow."), 7);
 }
 

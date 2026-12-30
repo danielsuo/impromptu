@@ -1,6 +1,6 @@
 use agent_test_common as common;
 use clap::Parser;
-use impromptu::{AgentCli, EngineCommand, UiCommand};
+use impromptu::{AgentCli, EngineCommand, ServeSubcommand, UiCommand};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -18,45 +18,40 @@ fn run_imp(home: &Path, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn cli_ui_preserves_server_launch_and_parses_subcommands() {
-    let server_default = AgentCli::try_parse_from(["imp", "ui"]).expect("parse imp ui");
-    match server_default.command {
-        Some(EngineCommand::Ui(args)) => {
-            assert_eq!(args.command, None);
-            assert_eq!(args.bind, "127.0.0.1");
-            assert_eq!(args.port, 7700);
-        }
+    let unwrap_ui = |cmd: Option<EngineCommand>| match cmd {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match *sub {
+            ServeSubcommand::Ui(u) => u.ui,
+            other => panic!("unexpected serve subcommand: {other:?}"),
+        },
         other => panic!("unexpected command: {other:?}"),
-    }
+    };
+    let server_default = AgentCli::try_parse_from(["imp", "serve", "ui"]).expect("parse imp serve ui");
+    let args = unwrap_ui(server_default.command);
+    assert_eq!(args.command, None);
+    assert_eq!(args.bind, "127.0.0.1");
+    assert_eq!(args.port, 7700);
 
-    let server_flags =
-        AgentCli::try_parse_from(["imp", "ui", "--port", "8088", "--no-auth", "--no-hot-reload"])
-            .expect("parse imp ui flags");
-    match server_flags.command {
-        Some(EngineCommand::Ui(args)) => {
-            assert_eq!(args.command, None);
-            assert_eq!(args.port, 8088);
-            assert!(args.no_auth);
-            assert!(args.no_hot_reload);
-        }
-        other => panic!("unexpected command: {other:?}"),
-    }
+    let server_flags = AgentCli::try_parse_from([
+        "imp", "serve", "ui", "--port", "8088", "--no-auth", "--no-hot-reload",
+    ])
+    .expect("parse imp serve ui flags");
+    let args = unwrap_ui(server_flags.command);
+    assert_eq!(args.command, None);
+    assert_eq!(args.port, 8088);
+    assert!(args.no_auth);
+    assert!(args.no_hot_reload);
 
-    let schema = AgentCli::try_parse_from(["imp", "ui", "schema", "--json"]).expect("schema");
+    let schema = AgentCli::try_parse_from(["imp", "serve", "ui", "schema", "--json"]).expect("schema");
     assert!(schema.opts.json);
-    assert!(matches!(
-        schema.command,
-        Some(EngineCommand::Ui(a)) if a.command == Some(UiCommand::Schema { section: None })
-    ));
+    assert_eq!(unwrap_ui(schema.command).command, Some(UiCommand::Schema { section: None }));
 
-    let check = AgentCli::try_parse_from(["imp", "ui", "check", "./w", "--json"]).expect("check");
+    let check = AgentCli::try_parse_from(["imp", "serve", "ui", "check", "./w", "--json"]).expect("check");
     assert!(check.opts.json);
-    assert!(matches!(
-        check.command,
-        Some(EngineCommand::Ui(a)) if matches!(a.command, Some(UiCommand::Check { .. }))
-    ));
+    assert!(matches!(unwrap_ui(check.command).command, Some(UiCommand::Check { .. })));
 
     let init = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "ui",
         "init-widget",
         "pulse",
@@ -67,16 +62,15 @@ fn cli_ui_preserves_server_launch_and_parses_subcommands() {
     ])
     .expect("init-widget");
     assert!(matches!(
-        init.command,
-        Some(EngineCommand::Ui(a))
-            if matches!(a.command, Some(UiCommand::InitWidget { ref name, table: Some(_), .. }) if name == "pulse")
+        unwrap_ui(init.command).command,
+        Some(UiCommand::InitWidget { ref name, table: Some(_), .. }) if name == "pulse"
     ));
 }
 
 #[test]
 fn ui_schema_json_outputs_declarative_and_widget_frame_contract() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let out = run_imp(dir.path(), &["ui", "schema", "--json"]);
+    let out = run_imp(dir.path(), &["serve", "ui", "schema", "--json"]);
     assert!(
         out.status.success(),
         "imp ui schema --json failed: {}",
@@ -102,7 +96,7 @@ fn ui_schema_json_outputs_declarative_and_widget_frame_contract() {
         .is_some_and(|a| a.iter().any(|v| v == "@imp/theme")));
 
     // Global --output-format json also yields JSON.
-    let out2 = run_imp(dir.path(), &["--output-format", "json", "ui", "schema"]);
+    let out2 = run_imp(dir.path(), &["--output-format", "json", "serve", "ui", "schema"]);
     assert!(out2.status.success());
     let doc2: Value = serde_json::from_slice(&out2.stdout).expect("parse global json");
     assert_eq!(doc2["schema_version"], 1);
@@ -115,6 +109,7 @@ fn ui_init_widget_roundtrip_passes_ui_check_and_plugin_check() {
     let init_basic = run_imp(
         dir.path(),
         &[
+            "serve",
             "ui",
             "init-widget",
             "pulse-basic",
@@ -132,7 +127,7 @@ fn ui_init_widget_roundtrip_passes_ui_check_and_plugin_check() {
 
     let ui_chk = run_imp(
         dir.path(),
-        &["ui", "check", basic_dir.to_str().unwrap(), "--json"],
+        &["serve", "ui", "check", basic_dir.to_str().unwrap(), "--json"],
     );
     assert!(
         ui_chk.status.success(),
@@ -148,7 +143,7 @@ fn ui_init_widget_roundtrip_passes_ui_check_and_plugin_check() {
 
     // Standalone HTML check also succeeds.
     let html_path = basic_dir.join("assets/widget.html");
-    let html_chk = run_imp(dir.path(), &["ui", "check", html_path.to_str().unwrap()]);
+    let html_chk = run_imp(dir.path(), &["serve", "ui", "check", html_path.to_str().unwrap()]);
     assert!(
         html_chk.status.success(),
         "standalone html check failed: {}",
@@ -172,6 +167,7 @@ fn ui_init_widget_roundtrip_passes_ui_check_and_plugin_check() {
     let init_tbl = run_imp(
         dir.path(),
         &[
+            "serve",
             "ui",
             "init-widget",
             "pulse-table",
@@ -188,7 +184,7 @@ fn ui_init_widget_roundtrip_passes_ui_check_and_plugin_check() {
     );
     let tbl_ui_chk = run_imp(
         dir.path(),
-        &["ui", "check", tbl_dir.to_str().unwrap(), "--json"],
+        &["serve", "ui", "check", tbl_dir.to_str().unwrap(), "--json"],
     );
     assert!(
         tbl_ui_chk.status.success(),
@@ -209,6 +205,7 @@ fn ui_init_widget_roundtrip_passes_ui_check_and_plugin_check() {
     let bad_tbl = run_imp(
         dir.path(),
         &[
+            "serve",
             "ui",
             "init-widget",
             "bad-tbl",
@@ -228,7 +225,7 @@ fn ui_check_rejects_csp_violations_confinement_escapes_and_bad_manifests() {
     // 1. Missing path
     let missing = run_imp(
         dir.path(),
-        &["ui", "check", dir.path().join("nope").to_str().unwrap()],
+        &["serve", "ui", "check", dir.path().join("nope").to_str().unwrap()],
     );
     assert!(!missing.status.success());
 
@@ -252,7 +249,7 @@ fn ui_check_rejects_csp_violations_confinement_escapes_and_bad_manifests() {
     .expect("write bad html");
     let bad_html_res = run_imp(
         dir.path(),
-        &["ui", "check", bad_html.to_str().unwrap(), "--json"],
+        &["serve", "ui", "check", bad_html.to_str().unwrap(), "--json"],
     );
     assert!(!bad_html_res.status.success());
     let rep: Value = serde_json::from_slice(&bad_html_res.stdout).expect("parse bad report");
@@ -269,7 +266,7 @@ fn ui_check_rejects_csp_violations_confinement_escapes_and_bad_manifests() {
         "name = \"trav\"\nversion = \"0.1.0\"\n\n[capabilities]\nallow = [\"widgets\"]\n\n[[widgets]]\nkind = \"trav\"\ntitle = \"Trav\"\nmode = \"iframe\"\nentry = \"../outside.html\"\n",
     )
     .expect("manifest");
-    let trav_res = run_imp(dir.path(), &["ui", "check", trav_dir.to_str().unwrap()]);
+    let trav_res = run_imp(dir.path(), &["serve", "ui", "check", trav_dir.to_str().unwrap()]);
     assert!(!trav_res.status.success());
 
     // 4. Missing widgets capability + undeclared table
@@ -287,7 +284,7 @@ fn ui_check_rejects_csp_violations_confinement_escapes_and_bad_manifests() {
     .expect("manifest");
     let cap_res = run_imp(
         dir.path(),
-        &["ui", "check", cap_dir.to_str().unwrap(), "--json"],
+        &["serve", "ui", "check", cap_dir.to_str().unwrap(), "--json"],
     );
     assert!(!cap_res.status.success());
     let cap_rep: Value = serde_json::from_slice(&cap_res.stdout).expect("parse cap report");
@@ -318,7 +315,7 @@ fn ui_check_handles_js_strings_comments_ident_boundaries_script_src_and_size_lim
     .expect("write bypass html");
     let bypass_res = run_imp(
         dir.path(),
-        &["ui", "check", bypass_html.to_str().unwrap(), "--json"],
+        &["serve", "ui", "check", bypass_html.to_str().unwrap(), "--json"],
     );
     assert!(!bypass_res.status.success());
     let bypass_rep: Value = serde_json::from_slice(&bypass_res.stdout).expect("bypass json");
@@ -356,7 +353,7 @@ fn ui_check_handles_js_strings_comments_ident_boundaries_script_src_and_size_lim
     .expect("write benign html");
     let benign_res = run_imp(
         dir.path(),
-        &["ui", "check", benign_html.to_str().unwrap(), "--json"],
+        &["serve", "ui", "check", benign_html.to_str().unwrap(), "--json"],
     );
     assert!(
         benign_res.status.success(),
@@ -376,7 +373,7 @@ fn ui_check_handles_js_strings_comments_ident_boundaries_script_src_and_size_lim
     .expect("write spaced src html");
     let spaced_res = run_imp(
         dir.path(),
-        &["ui", "check", spaced_src_html.to_str().unwrap(), "--json"],
+        &["serve", "ui", "check", spaced_src_html.to_str().unwrap(), "--json"],
     );
     assert!(!spaced_res.status.success());
     let spaced_rep: Value = serde_json::from_slice(&spaced_res.stdout).expect("spaced json");
@@ -392,7 +389,7 @@ fn ui_check_handles_js_strings_comments_ident_boundaries_script_src_and_size_lim
     std::fs::write(&huge_js, oversized).expect("write huge js");
     let huge_res = run_imp(
         dir.path(),
-        &["ui", "check", huge_js.to_str().unwrap(), "--json"],
+        &["serve", "ui", "check", huge_js.to_str().unwrap(), "--json"],
     );
     assert!(!huge_res.status.success());
     let huge_rep: Value = serde_json::from_slice(&huge_res.stdout).expect("huge json");
@@ -449,7 +446,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
 
     // 1. Default `imp ui init-widget foo` writes sandboxed-by-default widget under ~/.config/impromptu/ui/widgets/foo
     //    and immediately passes both default `imp ui check` and explicit `--strict --json` deterministically.
-    let init_foo = run_imp(dir.path(), &["ui", "init-widget", "foo"]);
+    let init_foo = run_imp(dir.path(), &["serve", "ui", "init-widget", "foo"]);
     assert!(init_foo.status.success(), "init foo: {}", String::from_utf8_lossy(&init_foo.stderr));
     let foo_dir = dir.path().join("config/impromptu/ui/widgets/foo");
     let wj: Value = serde_json::from_str(&std::fs::read_to_string(foo_dir.join("widget.json")).unwrap()).unwrap();
@@ -457,8 +454,8 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     assert_eq!(wj["mode"], "frame");
     assert_eq!(wj["kind"], "user.foo");
 
-    let chk1 = run_imp(dir.path(), &["ui", "check", "--strict", "--json"]);
-    let chk2 = run_imp(dir.path(), &["ui", "check", "--strict", "--json"]);
+    let chk1 = run_imp(dir.path(), &["serve", "ui", "check", "--strict", "--json"]);
+    let chk2 = run_imp(dir.path(), &["serve", "ui", "check", "--strict", "--json"]);
     assert!(chk1.status.success(), "default check failed: {}", String::from_utf8_lossy(&chk1.stdout));
     assert_eq!(chk1.stdout, chk2.stdout, "imp ui check output must be byte-deterministic");
     let chk_doc: Value = serde_json::from_slice(&chk1.stdout).unwrap();
@@ -467,15 +464,15 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     // 2. Refuses silent overwrite without --force; succeeds cleanly with --force; --mode spec also passes.
     let sentinel = foo_dir.join("widget.json");
     let orig = std::fs::read_to_string(&sentinel).unwrap();
-    let dup = run_imp(dir.path(), &["ui", "init-widget", "foo"]);
+    let dup = run_imp(dir.path(), &["serve", "ui", "init-widget", "foo"]);
     assert!(!dup.status.success(), "must refuse overwrite without --force");
     assert!(String::from_utf8_lossy(&dup.stderr).contains("E_ALREADY_EXISTS"));
     assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), orig);
 
-    let forced = run_imp(dir.path(), &["ui", "init-widget", "foo", "--force"]);
+    let forced = run_imp(dir.path(), &["serve", "ui", "init-widget", "foo", "--force"]);
     assert!(forced.status.success(), "init --force: {}", String::from_utf8_lossy(&forced.stderr));
 
-    let spec_init = run_imp(dir.path(), &["ui", "init-widget", "bar", "--mode", "spec"]);
+    let spec_init = run_imp(dir.path(), &["serve", "ui", "init-widget", "bar", "--mode", "spec"]);
     assert!(spec_init.status.success(), "init --mode spec: {}", String::from_utf8_lossy(&spec_init.stderr));
     let bar_dir = dir.path().join("config/impromptu/ui/widgets/bar");
     let spec_wj: Value = serde_json::from_str(&std::fs::read_to_string(bar_dir.join("widget.json")).unwrap()).unwrap();
@@ -484,7 +481,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     assert!(spec_wj["spec"]["root"].get("key").is_none(), "spec UiNode must not emit legacy 'key'");
     let spec_chk = run_imp(
         dir.path(),
-        &["ui", "check", bar_dir.to_str().unwrap(), "--strict", "--json"],
+        &["serve", "ui", "check", bar_dir.to_str().unwrap(), "--strict", "--json"],
     );
     assert!(spec_chk.status.success(), "spec check: {}", String::from_utf8_lossy(&spec_chk.stdout));
 
@@ -493,7 +490,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
         let out = std::process::Command::new(common::find_imp_binary())
             .current_dir(cwd)
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
-            .args(["ui", "check", bare, "--strict", "--json"])
+            .args(["serve", "ui", "check", bare, "--strict", "--json"])
             .output()
             .unwrap();
         assert!(out.status.success(), "bare '{bare}' failed: {}", String::from_utf8_lossy(&out.stdout));
@@ -501,7 +498,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
 
     // 3. Rejects traversal, slashes, prototype keys (including toString/valueOf), and leading digits in init-widget name.
     for bad_name in ["../evil", "..", "a/b", "a\\b", "/etc/evil", "__proto__", "toString", "valueOf", "9lives", ""] {
-        let r = run_imp(dir.path(), &["ui", "init-widget", bad_name]);
+        let r = run_imp(dir.path(), &["serve", "ui", "init-widget", bad_name]);
         assert!(!r.status.success(), "bad name '{bad_name}' must fail");
     }
     assert!(!dir.path().join("config/impromptu/ui/widgets/evil").exists());
@@ -529,16 +526,16 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
             }
         }"#,
     ).unwrap();
-    let gl = run_imp(dir.path(), &["ui", "check", good_layout.to_str().unwrap(), "--strict", "--json"]);
+    let gl = run_imp(dir.path(), &["serve", "ui", "check", good_layout.to_str().unwrap(), "--strict", "--json"]);
     assert!(gl.status.success(), "valid layout failed: {}", String::from_utf8_lossy(&gl.stdout));
     // Full user UI dir check now passes 2 widgets + 1 layout.
-    let all = run_imp(dir.path(), &["ui", "check", "--strict", "--json"]);
+    let all = run_imp(dir.path(), &["serve", "ui", "check", "--strict", "--json"]);
     assert!(all.status.success(), "all ui dir: {}", String::from_utf8_lossy(&all.stdout));
     let all_doc: Value = serde_json::from_slice(&all.stdout).unwrap();
     assert_eq!((all_doc["widgets_checked"].as_u64(), all_doc["layouts_checked"].as_u64()), (Some(2), Some(1)));
 
     let assert_diag = |target: &Path, expected_code: &str| {
-        let out = run_imp(dir.path(), &["ui", "check", target.to_str().unwrap(), "--json"]);
+        let out = run_imp(dir.path(), &["serve", "ui", "check", target.to_str().unwrap(), "--json"]);
         assert!(!out.status.success(), "expected {expected_code} failure on {}", target.display());
         let doc: Value = serde_json::from_slice(&out.stdout).expect("diag json");
         assert_eq!(doc["ok"], false);
@@ -560,7 +557,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     std::fs::write(&cyc_b, r#"{"schemaVersion":1,"id":"b","extends":"a.layout.json","root":{"id":"r","tag":"imp-pane","props":{"widget":"user.foo"}}}"#).unwrap();
     assert_diag(&cyc_a, "E_CYCLE");
     // `--strict` aligns 1:1 with runtime `ui/core/layout.ts` (`extends` rejected with E_UNKNOWN_KEY).
-    let ext_strict = run_imp(dir.path(), &["ui", "check", cyc_a.to_str().unwrap(), "--strict", "--json"]);
+    let ext_strict = run_imp(dir.path(), &["serve", "ui", "check", cyc_a.to_str().unwrap(), "--strict", "--json"]);
     assert!(!ext_strict.status.success());
     assert!(String::from_utf8_lossy(&ext_strict.stdout).contains("E_UNKNOWN_KEY"));
     // Bare-filename layout (including valid non-strict `extends`) works from current_dir.
@@ -570,7 +567,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     std::fs::write(&child_l, r#"{"schemaVersion":1,"id":"child","extends":"base.layout.json","root":{"id":"r","tag":"imp-pane","props":{"widget":"user.foo"}}}"#).unwrap();
     let bare_l = std::process::Command::new(common::find_imp_binary())
         .current_dir(dir.path())
-        .args(["ui", "check", "child.layout.json", "--json"])
+        .args(["serve", "ui", "check", "child.layout.json", "--json"])
         .output()
         .unwrap();
     assert!(bare_l.status.success(), "bare child.layout.json failed: {}", String::from_utf8_lossy(&bare_l.stdout));
@@ -587,7 +584,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     let d17 = dir.path().join("d17.layout.json");
     std::fs::write(&d16, nested_layout(16).to_string()).unwrap();
     std::fs::write(&d17, nested_layout(17).to_string()).unwrap();
-    assert!(run_imp(dir.path(), &["ui", "check", d16.to_str().unwrap(), "--strict", "--json"]).status.success());
+    assert!(run_imp(dir.path(), &["serve", "ui", "check", d16.to_str().unwrap(), "--strict", "--json"]).status.success());
     assert_diag(&d17, "E_MAX_DEPTH");
 
     let mk_floats = |n: usize| {
@@ -601,7 +598,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     let f4 = dir.path().join("f4.layout.json");
     std::fs::write(&f3, mk_floats(3)).unwrap();
     std::fs::write(&f4, mk_floats(4)).unwrap();
-    assert!(run_imp(dir.path(), &["ui", "check", f3.to_str().unwrap(), "--strict", "--json"]).status.success());
+    assert!(run_imp(dir.path(), &["serve", "ui", "check", f3.to_str().unwrap(), "--strict", "--json"]).status.success());
     assert_diag(&f4, "E_MAX_FREE_FLOATS");
 
     // Spec widget missing `spec.id` or `spec.root.id` (e.g. legacy `key`) or object `nodes` fails E_INVALID_DOC;
@@ -617,7 +614,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
         &flat_spec,
         r#"{"schemaVersion":1,"kind":"user.flat","title":"Flat","mode":"spec","capabilities":{"capabilities":["ui.read"]},"spec":{"schemaVersion":1,"id":"user.flat","form":{},"params":{},"nodes":[{"id":"r1","tag":"imp-card","skeleton":true}],"root":"r1"}}"#,
     ).unwrap();
-    assert!(run_imp(dir.path(), &["ui", "check", flat_spec.to_str().unwrap(), "--strict", "--json"]).status.success());
+    assert!(run_imp(dir.path(), &["serve", "ui", "check", flat_spec.to_str().unwrap(), "--strict", "--json"]).status.success());
 
     // Coexisting plugin.toml + widget.json still runs CSP/asset checks on widget.json's `entry`.
     let coexist = dir.path().join("coexist-plugin");
@@ -632,7 +629,7 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
         coexist.join("widget.json"),
         r#"{"schemaVersion":1,"kind":"user.coexist","title":"Coexist","trust":"sandboxed","mode":"frame","entry":"assets/evil.html","capabilities":{"capabilities":["ui.read"]}}"#,
     ).unwrap();
-    let cx = run_imp(dir.path(), &["ui", "check", coexist.to_str().unwrap(), "--strict", "--json"]);
+    let cx = run_imp(dir.path(), &["serve", "ui", "check", coexist.to_str().unwrap(), "--strict", "--json"]);
     assert!(!cx.status.success(), "widget.json evil.html entry must fail CSP check even beside clean plugin.toml");
     assert!(String::from_utf8_lossy(&cx.stdout).contains("eval("), "got {}", String::from_utf8_lossy(&cx.stdout));
 
@@ -694,14 +691,14 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
     assert_diag(&fp_toml_dir, "E_TRUST_DENIED");
 
     // 6. `imp ui schema` (plain + --section) emits valid canonical JSON including 2-tier trust, layout, widgets, and ui_drive.
-    let sch = run_imp(dir.path(), &["ui", "schema"]);
+    let sch = run_imp(dir.path(), &["serve", "ui", "schema"]);
     assert!(sch.status.success());
     let sch_doc: Value = serde_json::from_slice(&sch.stdout).unwrap();
     assert_eq!(sch_doc["widget_trust"], serde_json::json!(["first-party", "sandboxed"]));
     assert_eq!(sch_doc["ui_drive"]["max_projected_tools"], 32);
     assert_eq!(sch_doc["ui_drive"]["auth_env"], "IMP_TURN_TOKEN");
     for sec in ["layout", "widgets", "capabilities", "drive"] {
-        let s = run_imp(dir.path(), &["ui", "schema", "--section", sec]);
+        let s = run_imp(dir.path(), &["serve", "ui", "schema", "--section", sec]);
         assert!(s.status.success(), "schema section {sec} failed");
         let _: Value = serde_json::from_slice(&s.stdout).unwrap();
     }
@@ -720,8 +717,8 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
     let dir = tempfile::tempdir().expect("tempdir");
     // Zero secrets in argv: `--token` and `--turn-token` flags do not exist on any drive command.
     for sub in ["state", "tools", "call"] {
-        assert!(AgentCli::try_parse_from(["imp", "ui", sub, "--token", "secret"]).is_err());
-        assert!(AgentCli::try_parse_from(["imp", "ui", sub, "--turn-token", "secret"]).is_err());
+        assert!(AgentCli::try_parse_from(["imp", "serve", "ui", sub, "--token", "secret"]).is_err());
+        assert!(AgentCli::try_parse_from(["imp", "serve", "ui", sub, "--turn-token", "secret"]).is_err());
     }
 
     #[derive(Clone)]
@@ -786,83 +783,83 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
 
-    let no_tok = run_imp_env(dir.path(), &[("IMP_UI_URL", &base_url)], &["ui", "state", "--json"]);
+    let no_tok = run_imp_env(dir.path(), &[("IMP_UI_URL", &base_url)], &["serve", "ui", "state", "--json"]);
     assert_eq!(no_tok.status.code(), Some(6));
     assert_eq!(serde_json::from_slice::<Value>(&no_tok.stdout).unwrap()["code"], "E_UNAUTHORIZED");
 
-    let bad_tok = run_imp_env(dir.path(), &[("IMP_UI_URL", &base_url), ("IMP_TURN_TOKEN", "wrong")], &["ui", "state", "--json"]);
+    let bad_tok = run_imp_env(dir.path(), &[("IMP_UI_URL", &base_url), ("IMP_TURN_TOKEN", "wrong")], &["serve", "ui", "state", "--json"]);
     assert_eq!(bad_tok.status.code(), Some(6));
 
     let remote_http = run_imp_env(
         dir.path(),
         &[("IMP_UI_URL", "http://example.com:7700"), ("IMP_TURN_TOKEN", &tok)],
-        &["ui", "state", "--json"],
+        &["serve", "ui", "state", "--json"],
     );
     assert_eq!(remote_http.status.code(), Some(6));
 
     let envs = [("IMP_UI_URL", base_url.as_str()), ("IMP_TURN_TOKEN", tok.as_str())];
-    let no_tab = run_imp_env(dir.path(), &envs, &["ui", "state", "--json"]);
+    let no_tab = run_imp_env(dir.path(), &envs, &["serve", "ui", "state", "--json"]);
     assert_eq!(no_tab.status.code(), Some(7));
     assert_eq!(serde_json::from_slice::<Value>(&no_tab.stdout).unwrap()["code"], "E_NO_UI_CLIENT");
 
-    let bad_args = run_imp_env(dir.path(), &envs, &["ui", "call", "ui__act", "{not-json", "--json"]);
+    let bad_args = run_imp_env(dir.path(), &envs, &["serve", "ui", "call", "ui__act", "{not-json", "--json"]);
     assert_eq!(bad_args.status.code(), Some(2));
-    let proto_args = run_imp_env(dir.path(), &envs, &["ui", "call", "ui__act", r#"{"toString":1}"#, "--json"]);
+    let proto_args = run_imp_env(dir.path(), &envs, &["serve", "ui", "call", "ui__act", r#"{"toString":1}"#, "--json"]);
     assert_eq!(proto_args.status.code(), Some(2));
 
     tabs.lock().unwrap().push("tab_one");
-    let st_ok = run_imp_env(dir.path(), &envs, &["ui", "state", "--json"]);
+    let st_ok = run_imp_env(dir.path(), &envs, &["serve", "ui", "state", "--json"]);
     assert!(st_ok.status.success(), "state err: {}", String::from_utf8_lossy(&st_ok.stderr));
     let st_json: Value = serde_json::from_slice(&st_ok.stdout).unwrap();
     assert_eq!((st_json["tab_id"].as_str(), st_json["state"]["epoch"].as_u64()), (Some("tab_one"), Some(42)));
 
-    let tl_ok = run_imp_env(dir.path(), &envs, &["ui", "tools", "--json"]);
+    let tl_ok = run_imp_env(dir.path(), &envs, &["serve", "ui", "tools", "--json"]);
     assert!(tl_ok.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&tl_ok.stdout).unwrap()["tools"].as_array().unwrap().len(), 2);
 
     let call_ok = run_imp_env(
         dir.path(), &envs,
-        &["ui", "call", "swarm__post", r#"{"msg":"hello"}"#, "--expect-epoch", "42", "--timeout-ms", "3000", "--json"],
+        &["serve", "ui", "call", "swarm__post", r#"{"msg":"hello"}"#, "--expect-epoch", "42", "--timeout-ms", "3000", "--json"],
     );
     assert!(call_ok.status.success(), "call ok: {}", String::from_utf8_lossy(&call_ok.stdout));
     assert_eq!(serde_json::from_slice::<Value>(&call_ok.stdout).unwrap()["result"]["echo"]["msg"], "hello");
 
-    let stale = run_imp_env(dir.path(), &envs, &["ui", "call", "swarm__post", "{}", "--expect-epoch", "9", "--json"]);
+    let stale = run_imp_env(dir.path(), &envs, &["serve", "ui", "call", "swarm__post", "{}", "--expect-epoch", "9", "--json"]);
     assert_eq!(stale.status.code(), Some(4));
     assert_eq!(serde_json::from_slice::<Value>(&stale.stdout).unwrap()["code"], "E_STALE_TARGET");
 
-    let human = run_imp_env(dir.path(), &envs, &["ui", "call", "busy__edit", "{}", "--json"]);
+    let human = run_imp_env(dir.path(), &envs, &["serve", "ui", "call", "busy__edit", "{}", "--json"]);
     assert_eq!(human.status.code(), Some(5));
     assert_eq!(serde_json::from_slice::<Value>(&human.stdout).unwrap()["code"], "E_HUMAN_ACTIVE");
 
     tabs.lock().unwrap().push("tab_two");
-    let amb = run_imp_env(dir.path(), &envs, &["ui", "state", "--json"]);
+    let amb = run_imp_env(dir.path(), &envs, &["serve", "ui", "state", "--json"]);
     assert_eq!(amb.status.code(), Some(3));
     let amb_doc: Value = serde_json::from_slice(&amb.stdout).unwrap();
     assert_eq!(amb_doc["code"], "E_AMBIGUOUS_CLIENT");
     assert_eq!(amb_doc["tabs"].as_array().unwrap().len(), 2);
 
-    let explicit = run_imp_env(dir.path(), &envs, &["ui", "state", "--tab", "tab_two", "--json"]);
+    let explicit = run_imp_env(dir.path(), &envs, &["serve", "ui", "state", "--tab", "tab_two", "--json"]);
     assert!(explicit.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&explicit.stdout).unwrap()["state"]["tab"], "tab_two");
     tabs.lock().unwrap().retain(|t| *t != "tab_two");
 
     taint_flag.store(true, Ordering::Relaxed);
-    let st_t = run_imp_env(dir.path(), &envs, &["ui", "state", "--tab", "tab_one", "--json"]);
+    let st_t = run_imp_env(dir.path(), &envs, &["serve", "ui", "state", "--tab", "tab_one", "--json"]);
     assert!(st_t.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&st_t.stdout).unwrap()["surface_tainted"], true);
 
-    let tl_t = run_imp_env(dir.path(), &envs, &["ui", "tools", "--tab", "tab_one", "--json"]);
+    let tl_t = run_imp_env(dir.path(), &envs, &["serve", "ui", "tools", "--tab", "tab_one", "--json"]);
     assert!(tl_t.status.success());
     let tl_t_doc: Value = serde_json::from_slice(&tl_t.stdout).unwrap();
     assert_eq!(tl_t_doc["tools"].as_array().unwrap().len(), 1);
     assert_eq!(tl_t_doc["tools"][0]["name"], "ui__inspect");
 
-    let blocked = run_imp_env(dir.path(), &envs, &["ui", "call", "swarm__post", "{}", "--tab", "tab_one", "--expect-epoch", "42", "--json"]);
+    let blocked = run_imp_env(dir.path(), &envs, &["serve", "ui", "call", "swarm__post", "{}", "--tab", "tab_one", "--expect-epoch", "42", "--json"]);
     assert_eq!(blocked.status.code(), Some(6));
     assert_eq!(serde_json::from_slice::<Value>(&blocked.stdout).unwrap()["code"], "E_TAINTED");
 
-    let ro_ok = run_imp_env(dir.path(), &envs, &["ui", "call", "ui__inspect", "{}", "--tab", "tab_one", "--json"]);
+    let ro_ok = run_imp_env(dir.path(), &envs, &["serve", "ui", "call", "ui__inspect", "{}", "--tab", "tab_one", "--json"]);
     assert!(ro_ok.status.success());
 
     srv.abort();

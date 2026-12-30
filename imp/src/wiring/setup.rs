@@ -97,12 +97,6 @@ pub(crate) fn init_agent_context(
     } = opts;
     let o = &cli.opts;
     let is_ka = matches!(cmd, EngineCommand::Run { keep_alive: true, .. });
-    let cli_bearer = match cmd {
-        EngineCommand::Emit { bearer_token_env: Some(var), .. } => {
-            Some(crate::cli::read_cli_token_from_env("--bearer-token-env", var)?)
-        }
-        _ => None,
-    };
     let mut ctx = Context::default();
     impromptu_core::child::arm_parent_death_signal(&ctx.cancel);
     impromptu_turn::install_host_hooks(&mut ctx);
@@ -111,10 +105,7 @@ pub(crate) fn init_agent_context(
     let cmd_timeout = o.timeout.unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS).max(1);
     ctx.set_trusted(TRUSTED_TIMEOUT_SECS, cmd_timeout);
     cfg.map(|p| ctx.set_trusted(TRUSTED_CONFIG_PATH, p.to_string_lossy().as_ref()));
-    if matches!(cmd, EngineCommand::Emit { stdio: false, .. }) {
-        ctx.set_trusted("operator_cli_emit", "true");
-    }
-    wire_net_client(&mut ctx, cfg, cli_bearer.as_deref(), event_router)?;
+    wire_net_client(&mut ctx, cfg, None, event_router)?;
     for (k, v) in init_plugin_state {
         ctx.plugin_state_insert(k, v);
     }
@@ -148,7 +139,7 @@ pub(crate) fn init_agent_context(
             cli_ov.push(
                 "store.path",
                 json!(impromptu_store::redact_store_url_secrets(&sp.to_string_lossy())),
-                "--store",
+                "--state",
             );
         }
         if let Some(port) = o.ui_port {
@@ -247,7 +238,7 @@ pub(crate) fn init_agent_context(
     )?;
     if scope_requested && w.store.is_none() {
         return Err(
-            "--scope-id / --scope-token-env requires an attached Store (pass --store or configure [store])"
+            "--scope-id / --scope-token-env requires an attached Store (pass --state or configure [store])"
                 .into(),
         );
     }
@@ -282,7 +273,7 @@ pub(crate) fn build_bootstrap_opts<'a>(opts: BootstrapBuildOpts<'a>) -> PluginHe
         state_dir_path: dir,
         session: sess,
         headless,
-        record_tape: !matches!(cmd, EngineCommand::Serve { .. } | EngineCommand::Emit { .. }),
+        record_tape: !matches!(cmd, EngineCommand::Serve { .. }),
         verbose: cli.opts.verbose,
         output_format: cli.opts.output_format,
         cmd_timeout,
@@ -330,8 +321,7 @@ pub(crate) async fn wire_plugins_and_models(
     .await?;
     attach_oop_store(&oop_wire, w)?;
     let is_ka = matches!(cmd, EngineCommand::Run { keep_alive: true, .. });
-    let reg = !matches!(cmd, EngineCommand::Emit { .. });
-    let err_relay = register_for_run(ctx, cli, cfg, w, is_ka, reg, hooks.remote_transport)?;
+    let err_relay = register_for_run(ctx, cli, cfg, w, is_ka, true, hooks.remote_transport)?;
     Turn::from_config_path(cfg)?.register(ctx);
     if let Some(retry) = TurnRetry::from_config_path_for_role(cfg, cli.role.as_deref())? {
         retry.register(ctx);

@@ -1528,10 +1528,10 @@ impl EphemeralUiGuard {
         if let Some(path_env) = build_child_path_env(imp_bin) {
             cmd.env("PATH", path_env);
         }
-        cmd.args(["ui", "--bind", "127.0.0.1", "--port", "0", "--no-auth", "--no-hot-reload"])
+        cmd.args(["serve", "ui", "--bind", "127.0.0.1", "--port", "0", "--no-auth", "--no-hot-reload"])
             .arg("--config")
             .arg(&config_path)
-            .arg("--store")
+            .arg("--state")
             .arg(&store_path)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))

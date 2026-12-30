@@ -537,7 +537,7 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
     let log = '';
     srv = spawn(
       IMP_BIN,
-      ['ui', '--config', cfg, '--store', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
+      ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
       { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     srv.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });

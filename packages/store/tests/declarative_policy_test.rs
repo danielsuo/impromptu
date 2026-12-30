@@ -11636,3 +11636,473 @@ fn system_host_seal_key_protected_writes_caller_and_tag_invariants() {
         .unwrap_err();
     assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
 }
+
+fn assert_store_namespace_reserved_matrix(make_base: fn() -> Store, backend_label: &str) {
+    use impromptu_store::policy::STORE_META_NODE_ID;
+
+    const STORE_ONLY_IDS: [&str; 6] = [
+        "store:owner_pin",
+        "store:custom",
+        "store:meta2",
+        "store:meta:x",
+        "store:",
+        " store:owner_pin ",
+    ];
+    const STORE_ONLY_CANON: [&str; 5] = [
+        "store:owner_pin",
+        "store:custom",
+        "store:meta2",
+        "store:meta:x",
+        "store:",
+    ];
+    const NON_STORE_CALLERS: [&str; 6] = [
+        "human:alice",
+        "human:bob",
+        "human:carol",
+        "human:guest1",
+        "agent:lead",
+        "agent:alice--bot",
+    ];
+    const RAW_NON_STORE_CALLERS: [&str; 2] = ["STORE", "system"];
+
+    for pw in [ProtectedWrites::default(), ProtectedWrites::empty()] {
+        assert!(pw.is_protected_node_id(STORE_META_NODE_ID));
+        assert!(pw.is_protected_node_id(" store:meta "));
+        assert!(pw.check_state_namespace(STORE_META_NODE_ID, "human:alice").is_ok());
+        assert!(pw.check_state_namespace(" store:meta ", "agent:lead").is_ok());
+        for id in STORE_ONLY_IDS {
+            assert!(pw.is_protected_node_id(id), "{backend_label} protected {id:?}");
+            assert!(pw.check_state_namespace(id, STORE_PRINCIPAL).is_ok(), "{id:?}");
+            for who in ["human:owner", "human:alice", "agent:lead", "agent:alice--bot", "STORE", "system"] {
+                let err = pw.check_state_namespace(id, who).unwrap_err();
+                assert!(
+                    matches!(err, CommitError::PermissionDenied(_)),
+                    "{backend_label} {who} {id:?}: {err:?}"
+                );
+            }
+        }
+        for non_match in ["storefront:1", "my-store:1", "policy:store.settings"] {
+            assert!(pw.check_state_namespace(non_match, "human:alice").is_ok(), "{non_match}");
+            assert!(pw.check_state_namespace(non_match, "agent:lead").is_ok(), "{non_match}");
+        }
+        assert!(!pw.is_protected_node_id("storefront:1"));
+        assert!(!pw.is_protected_node_id("my-store:1"));
+        assert!(!pw.is_protected_tag("store:team-a"));
+        assert!(!pw.is_protected_node_tag("store:team-a"));
+    }
+
+    let make_mode_store = |mode: &str, multi_user: bool| -> Store {
+        let sc = Caller::store();
+        let store = match mode {
+            "empty" => make_base().with_protected_writes(ProtectedWrites::empty()),
+            _ => make_base(),
+        };
+        if multi_user {
+            store.set_multi_user(true).unwrap();
+            ensure_table(
+                &store,
+                "store_members",
+                "principal",
+                &[
+                    ("principal", ColType::Text),
+                    ("role", ColType::Text),
+                    ("status", ColType::Text),
+                ],
+            );
+            for (p, r) in [
+                ("human:alice", "owner"),
+                ("human:bob", "admin"),
+                ("human:carol", "member"),
+                ("human:guest1", "guest"),
+            ] {
+                store
+                    .commit_as(
+                        &sc,
+                        &[],
+                        &[CommitOp::TablePut {
+                            table: "store_members".into(),
+                            pk: SqlVal::Text(p.into()),
+                            values: BTreeMap::from([
+                                ("principal".into(), SqlVal::Text(p.into())),
+                                ("role".into(), SqlVal::Text(r.into())),
+                                ("status".into(), SqlVal::Text("active".into())),
+                            ]),
+                            actor: OMITTED_ACTOR.into(),
+                            silent: false,
+                        }],
+                    )
+                    .unwrap();
+            }
+        }
+        if mode == "replace_defaults" {
+            put_policy(
+                &store,
+                &sc,
+                POLICY_PROTECTED_WRITES,
+                json!({
+                    "replace_defaults": true,
+                    "protected_node_id_prefixes": []
+                }),
+            )
+            .unwrap();
+        }
+        store
+    };
+
+    let make_ops = |id: &str| -> Vec<(&'static str, CommitOp)> {
+        let mut ops = system_node_mutation_ops(
+            id,
+            &["system", "auth:pin"],
+            json!({ "owner_login": "attacker@example.com", "principal": "human:alice" }),
+            json!({ "owner_login": "attacker@example.com" }),
+            "auth:pin",
+        )
+        .to_vec();
+        ops.push((
+            "PutNode(cur.owner)",
+            CommitOp::PutNode {
+                id: Some(id.to_string()),
+                tags: vec!["system".into(), "auth:pin".into()],
+                owner: "human:alice".into(),
+                body: json!({ "owner_login": "attacker@example.com", "principal": "human:alice" }),
+            },
+        ));
+        ops
+    };
+
+    let empty_tags = std::collections::BTreeSet::new();
+    for mode in ["default", "empty", "replace_defaults"] {
+        let store = make_mode_store(mode, true);
+        let sc = Caller::store();
+        let owner = Caller::new("human:alice");
+        let direct_pw = if mode == "empty" {
+            ProtectedWrites::empty()
+        } else {
+            ProtectedWrites::default()
+        };
+
+        // Absent phase: record exact PermissionDenied errors across all 5 ops (+ cur.owner PutNode).
+        let mut absent_errs: BTreeMap<(&str, &str, &str), CommitError> = BTreeMap::new();
+        for who in NON_STORE_CALLERS {
+            let caller = Caller::new(who);
+            for target in STORE_ONLY_IDS {
+                for (op_name, op) in make_ops(target) {
+                    let err = store.commit_as(&caller, &[], &[op]).expect_err(&format!(
+                        "{backend_label}/{mode} absent {who} {op_name} {target:?}"
+                    ));
+                    assert!(
+                        matches!(err, CommitError::PermissionDenied(_)),
+                        "{backend_label}/{mode} absent {who} {op_name} {target:?}: {err:?}"
+                    );
+                    absent_errs.insert((who, target, op_name), err);
+                }
+            }
+        }
+        // Raw "STORE" and "system" fail closed via ProtectedWrites::validate_commit_async too.
+        let mut raw_absent_errs: BTreeMap<(&str, &str, &str), CommitError> = BTreeMap::new();
+        for who in RAW_NON_STORE_CALLERS {
+            for target in STORE_ONLY_IDS {
+                for (op_name, op) in make_ops(target) {
+                    let sf = impromptu_store::store_read_state_fn(store.backend().clone(), STORE_PRINCIPAL);
+                    let err = poll_ready(direct_pw.validate_commit_async(
+                        who,
+                        &[],
+                        &[op],
+                        &empty_tags,
+                        &Some(sf),
+                    ))
+                    .expect_err(&format!(
+                        "{backend_label}/{mode} raw absent {who} {op_name} {target:?}"
+                    ));
+                    assert!(
+                        matches!(err, CommitError::PermissionDenied(_)),
+                        "{backend_label}/{mode} raw absent {who} {op_name} {target:?}: {err:?}"
+                    );
+                    raw_absent_errs.insert((who, target, op_name), err);
+                }
+            }
+        }
+
+        // Caller::store() inserts each node with owner "human:alice" (preserving first-owner claim).
+        for id in STORE_ONLY_CANON {
+            store
+                .commit_as(
+                    &sc,
+                    &[Precondition::NodeVersion { id: id.into(), expected: 0 }],
+                    &[CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: vec!["system".into(), "auth:pin".into()],
+                        owner: "human:alice".into(),
+                        body: json!({
+                            "owner_login": "alice@example.com",
+                            "principal": "human:alice",
+                            "claimed_at_ms": 1,
+                        }),
+                    }],
+                )
+                .unwrap_or_else(|e| panic!("{backend_label}/{mode} store insert {id:?}: {e}"));
+            assert_eq!(store.node_get(id).unwrap().unwrap().owner, "human:alice");
+        }
+
+        // Present phase: identical PermissionDenied error as absent, and zero node lookup of target.
+        for who in NON_STORE_CALLERS {
+            let caller = Caller::new(who);
+            for target in STORE_ONLY_IDS {
+                for (op_name, op) in make_ops(target) {
+                    let err = store.commit_as(&caller, &[], &[op]).expect_err(&format!(
+                        "{backend_label}/{mode} present {who} {op_name} {target:?}"
+                    ));
+                    assert_eq!(
+                        err,
+                        absent_errs[&(who, target, op_name)],
+                        "{backend_label}/{mode} absent vs present {who} {op_name} {target:?}"
+                    );
+                }
+            }
+        }
+        for who in RAW_NON_STORE_CALLERS {
+            for target in STORE_ONLY_IDS {
+                for (op_name, op) in make_ops(target) {
+                    let sf = impromptu_store::store_read_state_fn(store.backend().clone(), STORE_PRINCIPAL);
+                    let err = poll_ready(direct_pw.validate_commit_async(
+                        who,
+                        &[],
+                        &[op],
+                        &empty_tags,
+                        &Some(sf),
+                    ))
+                    .expect_err(&format!(
+                        "{backend_label}/{mode} raw present {who} {op_name} {target:?}"
+                    ));
+                    assert_eq!(
+                        err,
+                        raw_absent_errs[&(who, target, op_name)],
+                        "{backend_label}/{mode} raw absent vs present {who} {op_name} {target:?}"
+                    );
+                }
+            }
+        }
+        for who in ["human:alice", "human:carol", "agent:lead", "STORE", "system"] {
+            for target in STORE_ONLY_IDS {
+                let target_key = format!("node:{}", target.trim());
+                for (op_name, op) in make_ops(target) {
+                    let base_sf = impromptu_store::store_read_state_fn(
+                        store.backend().clone(),
+                        STORE_PRINCIPAL,
+                    );
+                    let keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let keys_rec = Arc::clone(&keys);
+                    let sf: StubStateFn = Arc::new(move |key: String| {
+                        keys_rec.lock().unwrap().push(key.clone());
+                        base_sf(key)
+                    });
+                    let err = poll_ready(direct_pw.validate_commit_async(
+                        who,
+                        &[],
+                        &[op],
+                        &empty_tags,
+                        &Some(sf),
+                    ))
+                    .unwrap_err();
+                    assert!(matches!(err, CommitError::PermissionDenied(_)));
+                    let recorded = keys.lock().unwrap().clone();
+                    assert!(
+                        !recorded.iter().any(|k| k == &target_key),
+                        "{backend_label}/{mode} {who} {op_name} {target:?} read target: {recorded:?}"
+                    );
+                }
+            }
+        }
+        for id in STORE_ONLY_CANON {
+            assert_eq!(store.node_get(id).unwrap().unwrap().version, 1, "{id}");
+        }
+
+        // Caller::store() can also patch and add/remove store-sourced tags on human-owned
+        // store-only nodes, and create/delete store-owned store-only nodes (human-sourced tags on
+        // `store:custom` remain protected from non-human DeleteNode by tag provenance).
+        for op in [
+            CommitOp::PatchNode {
+                id: "store:custom".into(),
+                patch: json!({ "v": 2 }),
+                actor: OMITTED_ACTOR.into(),
+            },
+            CommitOp::AddTags {
+                id: "store:custom".into(),
+                tags: vec!["extra".into()],
+                actor: OMITTED_ACTOR.into(),
+            },
+            CommitOp::RemoveTags {
+                id: "store:custom".into(),
+                tags: vec!["extra".into()],
+                actor: OMITTED_ACTOR.into(),
+            },
+            CommitOp::PutNode {
+                id: Some("store:ephemeral".into()),
+                tags: vec!["system".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "v": 1 }),
+            },
+            CommitOp::DeleteNode {
+                id: "store:ephemeral".into(),
+                actor: OMITTED_ACTOR.into(),
+            },
+        ] {
+            store.commit_as(&sc, &[], &[op]).unwrap();
+        }
+
+        // store:meta remains Owner/store-writable and denied to Admin/Member/Guest/agent:*.
+        for allowed in [&owner, &sc] {
+            store
+                .commit_as(
+                    allowed,
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: STORE_META_NODE_ID.into(),
+                        patch: json!({ "note": allowed.principal }),
+                        actor: OMITTED_ACTOR.into(),
+                    }],
+                )
+                .unwrap_or_else(|e| panic!("{backend_label}/{mode} store:meta {}: {e}", allowed.principal));
+        }
+        for denied in ["human:bob", "human:carol", "human:guest1", "agent:lead", "agent:alice--bot"] {
+            let err = store
+                .commit_as(
+                    &Caller::new(denied),
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: STORE_META_NODE_ID.into(),
+                        patch: json!({ "note": denied }),
+                        actor: OMITTED_ACTOR.into(),
+                    }],
+                )
+                .expect_err(&format!("{backend_label}/{mode} store:meta {denied}"));
+            assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+        }
+
+        // Non-matching IDs and `store:team-a` tags stay untouched.
+        for (who, id) in [("agent:lead", "storefront:1"), ("human:carol", "my-store:1")] {
+            store
+                .commit_as(
+                    &Caller::new(who),
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: vec!["note".into(), "store:team-a".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({ "ok": true }),
+                    }],
+                )
+                .unwrap_or_else(|e| panic!("{backend_label}/{mode} {who} {id}: {e}"));
+        }
+        store
+            .commit_as(
+                &owner,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("policy:store.settings".into()),
+                    tags: vec!["policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "display_name": "Team" }),
+                }],
+            )
+            .unwrap();
+
+        // SingleUser human:owner is denied on all non-meta store:* nodes (absent & present),
+        // including via Caller::raw("STORE") / Caller::raw("system"), while store:meta succeeds.
+        let su = make_mode_store(mode, false);
+        let su_owner = Caller::new("human:owner");
+        let mut su_absent_errs: BTreeMap<(&str, &str, &str), CommitError> = BTreeMap::new();
+        for present in [false, true] {
+            if present {
+                for id in STORE_ONLY_CANON {
+                    su.commit_as(
+                        &sc,
+                        &[],
+                        &[CommitOp::PutNode {
+                            id: Some(id.into()),
+                            tags: vec!["system".into(), "auth:pin".into()],
+                            owner: "human:alice".into(),
+                            body: json!({ "owner_login": "alice@example.com" }),
+                        }],
+                    )
+                    .unwrap();
+                }
+            }
+            for target in STORE_ONLY_IDS {
+                for (op_name, op) in make_ops(target) {
+                    for who in ["human:owner", "STORE", "system"] {
+                        let caller = if who == "human:owner" {
+                            su_owner.clone()
+                        } else {
+                            Caller::raw(who.to_string())
+                        };
+                        let err = su.commit_as(&caller, &[], std::slice::from_ref(&op)).expect_err(
+                            &format!("{backend_label}/{mode} su present={present} {who} {op_name} {target:?}"),
+                        );
+                        assert!(
+                            matches!(err, CommitError::PermissionDenied(_)),
+                            "{backend_label}/{mode} su present={present} {who} {op_name} {target:?}: {err:?}"
+                        );
+                        if present {
+                            assert_eq!(
+                                err,
+                                su_absent_errs[&(who, target, op_name)],
+                                "{backend_label}/{mode} su absent vs present {who} {op_name} {target:?}"
+                            );
+                        } else {
+                            su_absent_errs.insert((who, target, op_name), err);
+                        }
+                    }
+                }
+            }
+        }
+        su.commit_as(
+            &su_owner,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(STORE_META_NODE_ID.into()),
+                tags: vec!["meta".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "profile": "personal" }),
+            }],
+        )
+        .unwrap();
+
+        // Ordinary canonical human commits keep 0 `store:meta` reads.
+        let pw_check = ProtectedWrites::default();
+        let base_sf = impromptu_store::store_read_state_fn(su.backend().clone(), "human:alice");
+        let keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keys_rec = Arc::clone(&keys);
+        let sf: StubStateFn = Arc::new(move |key: String| {
+            keys_rec.lock().unwrap().push(key.clone());
+            base_sf(key)
+        });
+        let ordinary = [CommitOp::PutNode {
+            id: Some("storefront:ordinary".into()),
+            tags: vec!["note".into(), "store:team-a".into()],
+            owner: "human:alice".into(),
+            body: json!({ "ok": true }),
+        }];
+        poll_ready(pw_check.validate_commit_async("human:alice", &[], &ordinary, &empty_tags, &Some(sf)))
+            .expect("ordinary human commit");
+        let recorded = keys.lock().unwrap().clone();
+        assert!(
+            !recorded.iter().any(|k| k == "node:store:meta"),
+            "{backend_label}/{mode} unexpected store:meta read: {recorded:?}"
+        );
+    }
+}
+
+#[test]
+fn store_namespace_reserved_for_store_principal() {
+    assert_store_namespace_reserved_matrix(in_memory_store, "memory");
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn store_namespace_reserved_for_store_principal_sqlite() {
+    assert_store_namespace_reserved_matrix(
+        || impromptu_store::open_sqlite_in_memory().unwrap(),
+        "sqlite",
+    );
+}

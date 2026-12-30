@@ -174,7 +174,7 @@ async function startServer(bin: string, viewsEnabled: boolean, extraToml = ''): 
   let logBuf = '';
   const proc = spawn(
     bin,
-    ['ui', '--config', cfg, '--store', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth'],
+    ['serve', 'ui', '--config', cfg, '--state', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth'],
     { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   proc.stdout?.on('data', (c: Buffer) => { logBuf += c.toString('utf8'); });

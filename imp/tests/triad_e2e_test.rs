@@ -242,9 +242,10 @@ fn spawn_store_http(
         &[
             "--config",
             &cfg_s,
-            "--store",
+            "--state",
             &db_s,
-            "store",
+            "serve",
+            "state",
             "--http",
             bind_addr,
             "--backend",
@@ -282,14 +283,15 @@ fn spawn_imp_ui(
 fn cli_static_ui_parses_flags_preserves_global_store_and_rejects_bad_inputs() {
     let parsed = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "ui",
         "--listen",
         "127.0.0.1:0",
-        "--store",
+        "--state",
         "primary=http://127.0.0.1:7710",
-        "--store",
+        "--state",
         "team=https://team.example.com",
-        "--default-store",
+        "--default-state",
         "team",
         "--ui-dir",
         "/tmp/ui",
@@ -300,8 +302,12 @@ fn cli_static_ui_parses_flags_preserves_global_store_and_rejects_bad_inputs() {
         "/tmp/ui.toml",
     ])
     .expect("parse static imp ui flags");
-    let Some(EngineCommand::Ui(ref ui_args)) = parsed.command else {
-        panic!("expected Ui command");
+    let ui_args = match parsed.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Ui(u) => &u.ui,
+            _ => panic!("expected Ui command"),
+        },
+        _ => panic!("expected Ui command"),
     };
     assert!(ui_args.is_static_mode());
     assert_eq!(ui_args.listen.as_deref(), Some("127.0.0.1:0"));
@@ -310,18 +316,22 @@ fn cli_static_ui_parses_flags_preserves_global_store_and_rejects_bad_inputs() {
     assert!(ui_args.same_origin_proxy);
     assert_eq!(ui_args.cors_origin, vec!["https://app.example.com"]);
 
-    // Default `imp --store /tmp/s.db ui --port 0` routes to colocated StaticUiHost + store_http.
-    let colocated = AgentCli::try_parse_from(["imp", "--store", "/tmp/s.db", "ui", "--port", "0"])
+    // Default `imp --state /tmp/s.db ui --port 0` routes to colocated StaticUiHost + store_http.
+    let colocated = AgentCli::try_parse_from(["imp", "--state", "/tmp/s.db", "serve", "ui", "--port", "0"])
         .expect("parse default colocated imp ui");
     assert_eq!(colocated.opts.store, Some(PathBuf::from("/tmp/s.db")));
-    let Some(EngineCommand::Ui(ref colocated_ui)) = colocated.command else {
-        panic!("expected Ui command");
+    let colocated_ui = match colocated.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Ui(u) => &u.ui,
+            _ => panic!("expected Ui command"),
+        },
+        _ => panic!("expected Ui command"),
     };
     assert!(!colocated_ui.is_static_mode());
 
     // Removed `--legacy-ui` flag is rejected in all positions.
-    assert!(AgentCli::try_parse_from(["imp", "--legacy-ui", "--store", "/tmp/s.db", "ui", "--port", "0"]).is_err());
-    assert!(AgentCli::try_parse_from(["imp", "ui", "--listen", "127.0.0.1:0", "--legacy-ui"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "--legacy-ui", "--state", "/tmp/s.db", "serve", "ui", "--port", "0"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "serve", "ui", "--listen", "127.0.0.1:0", "--legacy-ui"]).is_err());
 
     // Subprocess fail-closed checks: password in URL & non-loopback without --allow-remote.
     let tmp = tempfile::tempdir().unwrap();
@@ -333,20 +343,21 @@ fn cli_static_ui_parses_flags_preserves_global_store_and_rejects_bad_inputs() {
     let secret = "super_secret_ui_pw_987";
     let pw_out = isolated_imp_cmd(&home, &state)
         .args([
+            "serve",
             "ui",
             "--listen",
             "127.0.0.1:0",
-            "--store",
+            "--state",
             &format!("primary=http://alice:{secret}@127.0.0.1:7710"),
         ])
         .output()
         .expect("run imp ui pw check");
-    assert!(!pw_out.status.success(), "must reject password in --store URL");
+    assert!(!pw_out.status.success(), "must reject password in --state URL");
     assert!(!String::from_utf8_lossy(&pw_out.stdout).contains(secret));
     assert!(!String::from_utf8_lossy(&pw_out.stderr).contains(secret));
 
     let remote_out = isolated_imp_cmd(&home, &state)
-        .args(["ui", "--listen", "0.0.0.0:7700"])
+        .args(["serve", "ui", "--listen", "0.0.0.0:7700"])
         .output()
         .expect("run imp ui remote check");
     assert!(!remote_out.status.success(), "must reject 0.0.0.0 without --allow-remote");
@@ -357,33 +368,33 @@ fn cli_static_ui_parses_flags_preserves_global_store_and_rejects_bad_inputs() {
     );
 
     let root_store_conflict = isolated_imp_cmd(&home, &state)
-        .args(["--store", "/tmp/local.db", "ui", "--listen", "127.0.0.1:0"])
+        .args(["--state", "/tmp/local.db", "serve", "ui", "--listen", "127.0.0.1:0"])
         .output()
-        .expect("run imp --store local.db ui --listen");
-    assert!(!root_store_conflict.status.success(), "must reject root --store with static ui");
+        .expect("run imp --state local.db ui --listen");
+    assert!(!root_store_conflict.status.success(), "must reject root --state with static ui");
 
     let subcmd_conflict = isolated_imp_cmd(&home, &state)
-        .args(["ui", "--listen", "127.0.0.1:0", "state"])
+        .args(["serve", "ui", "--listen", "127.0.0.1:0", "state"])
         .output()
         .expect("run imp ui --listen state");
     assert!(!subcmd_conflict.status.success(), "must reject static flags with ui subcommand");
 
     let root_static_store_conflict = isolated_imp_cmd(&home, &state)
-        .args(["--store", "/tmp/local.db", "ui", "--store", "main=http://127.0.0.1:7710"])
+        .args(["--state", "/tmp/local.db", "serve", "ui", "--state", "main=http://127.0.0.1:7710"])
         .output()
-        .expect("run imp --store local.db ui --store main=http://...");
+        .expect("run imp --state local.db ui --state main=http://...");
     assert!(
         !root_static_store_conflict.status.success(),
-        "must reject root --store with static ui --store <id>=<url>"
+        "must reject root --state with static ui --state <id>=<url>"
     );
 
     let subcmd_static_store_conflict = isolated_imp_cmd(&home, &state)
-        .args(["ui", "--store", "main=http://127.0.0.1:7710", "state"])
+        .args(["serve", "ui", "--state", "main=http://127.0.0.1:7710", "state"])
         .output()
-        .expect("run imp ui --store main=http://... state");
+        .expect("run imp ui --state main=http://... state");
     assert!(
         !subcmd_static_store_conflict.status.success(),
-        "must reject static ui --store <id>=<url> with ui subcommand"
+        "must reject static ui --state <id>=<url> with ui subcommand"
     );
 }
 
@@ -410,6 +421,7 @@ fn cli_ui_trailing_legacy_store_disambiguates_from_static_endpoints() {
     ] {
         let parsed = AgentCli::try_parse_from([
             "imp",
+            "serve",
             "ui",
             "--bind",
             "127.0.0.1",
@@ -419,13 +431,17 @@ fn cli_ui_trailing_legacy_store_disambiguates_from_static_endpoints() {
             "--no-hot-reload",
             "--config",
             "/tmp/c.toml",
-            "--store",
+            "--state",
             raw,
         ])
-        .unwrap_or_else(|e| panic!("failed to parse legacy ui --store {raw}: {e}"));
+        .unwrap_or_else(|e| panic!("failed to parse legacy ui --state {raw}: {e}"));
         assert_eq!(parsed.opts.store, Some(PathBuf::from(raw)), "opts.store for {raw}");
-        let Some(EngineCommand::Ui(ref ui_args)) = parsed.command else {
-            panic!("expected Ui command for {raw}");
+        let ui_args = match parsed.command.as_ref() {
+            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+                impromptu::ServeSubcommand::Ui(u) => &u.ui,
+                _ => panic!("expected Ui command for {raw}"),
+            },
+            _ => panic!("expected Ui command for {raw}"),
         };
         assert!(!ui_args.has_static_flags(), "legacy {raw} must not set has_static_flags");
         assert!(!ui_args.is_static_mode(), "legacy {raw} must not enter static mode");
@@ -437,9 +453,13 @@ fn cli_ui_trailing_legacy_store_disambiguates_from_static_endpoints() {
         ("http://alice:http_secret_42@127.0.0.1:7710/?k=v", "http_secret_42"),
         ("primary=http://alice:kv_secret_42@127.0.0.1:7710", "kv_secret_42"),
     ] {
-        let parsed = AgentCli::try_parse_from(["imp", "ui", "--store", raw]).unwrap();
-        let Some(EngineCommand::Ui(ref ui_args)) = parsed.command else {
-            panic!("expected Ui command");
+        let parsed = AgentCli::try_parse_from(["imp", "serve", "ui", "--state", raw]).unwrap();
+        let ui_args = match parsed.command.as_ref() {
+            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+                impromptu::ServeSubcommand::Ui(u) => &u.ui,
+                _ => panic!("expected Ui command"),
+            },
+            _ => panic!("expected Ui command"),
         };
         let dbg = format!("{ui_args:?}");
         assert!(!dbg.contains(secret), "Debug leaked secret for {raw}: {dbg}");
@@ -448,11 +468,15 @@ fn cli_ui_trailing_legacy_store_disambiguates_from_static_endpoints() {
     // 2. Static `<id>=<url>`, malformed `<id>=...`, bare HTTP(S) URLs (case-insensitive),
     // and empty values stay in static mode.
     let valid_static =
-        AgentCli::try_parse_from(["imp", "ui", "--store", "primary=http://127.0.0.1:7710"])
-            .expect("parse static ui --store primary=http://...");
+        AgentCli::try_parse_from(["imp", "serve", "ui", "--state", "primary=http://127.0.0.1:7710"])
+            .expect("parse static ui --state primary=http://...");
     assert_eq!(valid_static.opts.store, None);
-    let Some(EngineCommand::Ui(ref valid_ui)) = valid_static.command else {
-        panic!("expected Ui command");
+    let valid_ui = match valid_static.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Ui(u) => &u.ui,
+            _ => panic!("expected Ui command"),
+        },
+        _ => panic!("expected Ui command"),
     };
     assert!(valid_ui.has_static_flags());
     assert!(valid_ui.is_static_mode());
@@ -472,11 +496,15 @@ fn cli_ui_trailing_legacy_store_disambiguates_from_static_endpoints() {
         ("", "missing '='"),
         ("   ", "missing '='"),
     ] {
-        let parsed = AgentCli::try_parse_from(["imp", "ui", "--store", raw])
-            .unwrap_or_else(|e| panic!("failed to parse static ui --store {raw:?}: {e}"));
+        let parsed = AgentCli::try_parse_from(["imp", "serve", "ui", "--state", raw])
+            .unwrap_or_else(|e| panic!("failed to parse static ui --state {raw:?}: {e}"));
         assert_eq!(parsed.opts.store, None, "static {raw:?} must not populate opts.store");
-        let Some(EngineCommand::Ui(ref ui_args)) = parsed.command else {
-            panic!("expected Ui command for {raw:?}");
+        let ui_args = match parsed.command.as_ref() {
+            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+                impromptu::ServeSubcommand::Ui(u) => &u.ui,
+                _ => panic!("expected Ui command for {raw:?}"),
+            },
+            _ => panic!("expected Ui command for {raw:?}"),
         };
         assert!(ui_args.has_static_flags(), "static {raw:?} must set has_static_flags");
         assert!(ui_args.is_static_mode(), "static {raw:?} must stay in static mode");
@@ -488,26 +516,30 @@ fn cli_ui_trailing_legacy_store_disambiguates_from_static_endpoints() {
         );
     }
 
-    // 3. Any other static-only flag OR >=2 `--store` values keeps `/tmp/s.db` in static mode.
+    // 3. Any other static-only flag OR >=2 `--state` values keeps `/tmp/s.db` in static mode.
     let cfg_tmp = tempfile::tempdir().expect("tempdir");
     let empty_ui_cfg = cfg_tmp.path().join("empty_ui.json");
     fs::write(&empty_ui_cfg, "{}").expect("write empty ui config");
     let empty_ui_cfg_s = empty_ui_cfg.to_string_lossy().into_owned();
     let other_static_flag_cases: &[&[&str]] = &[
-        &["imp", "ui", "--listen", "127.0.0.1:0", "--store", "/tmp/s.db"],
-        &["imp", "ui", "--default-store", "main", "--store", "/tmp/s.db"],
-        &["imp", "ui", "--ui-dir", "/tmp", "--store", "/tmp/s.db"],
-        &["imp", "ui", "--same-origin-proxy", "--store", "/tmp/s.db"],
-        &["imp", "ui", "--cors-origin", "https://app.example.com", "--store", "/tmp/s.db"],
-        &["imp", "ui", "--ui-config", &empty_ui_cfg_s, "--store", "/tmp/s.db"],
-        &["imp", "ui", "--store", "/tmp/a.db", "--store", "/tmp/b.db"],
+        &["imp", "serve", "ui", "--listen", "127.0.0.1:0", "--state", "/tmp/s.db"],
+        &["imp", "serve", "ui", "--default-state", "main", "--state", "/tmp/s.db"],
+        &["imp", "serve", "ui", "--ui-dir", "/tmp", "--state", "/tmp/s.db"],
+        &["imp", "serve", "ui", "--same-origin-proxy", "--state", "/tmp/s.db"],
+        &["imp", "serve", "ui", "--cors-origin", "https://app.example.com", "--state", "/tmp/s.db"],
+        &["imp", "serve", "ui", "--ui-config", &empty_ui_cfg_s, "--state", "/tmp/s.db"],
+        &["imp", "serve", "ui", "--state", "/tmp/a.db", "--state", "/tmp/b.db"],
     ];
     for argv in other_static_flag_cases {
         let parsed = AgentCli::try_parse_from(*argv)
             .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
         assert_eq!(parsed.opts.store, None, "{argv:?} must not populate opts.store");
-        let Some(EngineCommand::Ui(ref ui_args)) = parsed.command else {
-            panic!("expected Ui command for {argv:?}");
+        let ui_args = match parsed.command.as_ref() {
+            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+                impromptu::ServeSubcommand::Ui(u) => &u.ui,
+                _ => panic!("expected Ui command for {argv:?}"),
+            },
+            _ => panic!("expected Ui command for {argv:?}"),
         };
         assert!(ui_args.is_static_mode(), "{argv:?} must remain static mode");
         let err = resolve_static_ui_plan(ui_args, OutputFormat::Text, false)
@@ -515,40 +547,53 @@ fn cli_ui_trailing_legacy_store_disambiguates_from_static_endpoints() {
         assert!(err.contains("missing '='"), "unexpected error for {argv:?}: {err}");
     }
 
-    // 4. Root `--store` precedence and nested `ui <subcmd>` routing.
+    // 4. Root `--state` precedence and nested `ui <subcmd>` routing.
     let root_and_sub =
-        AgentCli::try_parse_from(["imp", "--store", "/tmp/a.db", "ui", "--store", "/tmp/b.db"])
-            .expect("parse root + trailing legacy ui --store");
+        AgentCli::try_parse_from(["imp", "--state", "/tmp/a.db", "serve", "ui", "--state", "/tmp/b.db"])
+            .expect("parse root + trailing legacy ui --state");
     assert_eq!(root_and_sub.opts.store, Some(PathBuf::from("/tmp/a.db")));
-    let Some(EngineCommand::Ui(ref root_and_sub_ui)) = root_and_sub.command else {
-        panic!("expected Ui command");
+    let root_and_sub_ui = match root_and_sub.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Ui(u) => &u.ui,
+            _ => panic!("expected Ui command"),
+        },
+        _ => panic!("expected Ui command"),
     };
     assert!(!root_and_sub_ui.is_static_mode());
 
     let root_and_static = AgentCli::try_parse_from([
         "imp",
-        "--store",
+        "--state",
         "/tmp/local.db",
+        "serve",
         "ui",
-        "--store",
+        "--state",
         "main=http://127.0.0.1:7710",
     ])
-    .expect("parse root + static ui --store");
+    .expect("parse root + static ui --state");
     assert_eq!(root_and_static.opts.store, Some(PathBuf::from("/tmp/local.db")));
-    let Some(EngineCommand::Ui(ref root_and_static_ui)) = root_and_static.command else {
-        panic!("expected Ui command");
+    let root_and_static_ui = match root_and_static.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Ui(u) => &u.ui,
+            _ => panic!("expected Ui command"),
+        },
+        _ => panic!("expected Ui command"),
     };
     assert!(root_and_static_ui.is_static_mode());
 
     for argv in [
-        &["imp", "ui", "--store", "/tmp/s.db", "state"][..],
-        &["imp", "ui", "state", "--store", "/tmp/s.db"][..],
+        &["imp", "serve", "ui", "--state", "/tmp/s.db", "state"][..],
+        &["imp", "serve", "ui", "state", "--state", "/tmp/s.db"][..],
     ] {
         let parsed = AgentCli::try_parse_from(argv)
             .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
         assert_eq!(parsed.opts.store, Some(PathBuf::from("/tmp/s.db")), "{argv:?}");
-        let Some(EngineCommand::Ui(ref ui_args)) = parsed.command else {
-            panic!("expected Ui command for {argv:?}");
+        let ui_args = match parsed.command.as_ref() {
+            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+                impromptu::ServeSubcommand::Ui(u) => &u.ui,
+                _ => panic!("expected Ui command for {argv:?}"),
+            },
+            _ => panic!("expected Ui command for {argv:?}"),
         };
         assert!(!ui_args.has_static_flags(), "{argv:?} must not set has_static_flags");
         assert!(!ui_args.is_static_mode(), "{argv:?} must not enter static mode");
@@ -556,15 +601,20 @@ fn cli_ui_trailing_legacy_store_disambiguates_from_static_endpoints() {
 
     let static_subcmd = AgentCli::try_parse_from([
         "imp",
+        "serve",
         "ui",
-        "--store",
+        "--state",
         "main=http://127.0.0.1:7710",
         "state",
     ])
-    .expect("parse static ui --store before subcommand");
+    .expect("parse static ui --state before subcommand");
     assert_eq!(static_subcmd.opts.store, None);
-    let Some(EngineCommand::Ui(ref static_subcmd_ui)) = static_subcmd.command else {
-        panic!("expected Ui command");
+    let static_subcmd_ui = match static_subcmd.command.as_ref() {
+        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
+            impromptu::ServeSubcommand::Ui(u) => &u.ui,
+            _ => panic!("expected Ui command"),
+        },
+        _ => panic!("expected Ui command"),
     };
     assert!(static_subcmd_ui.has_static_flags());
 }
@@ -581,6 +631,7 @@ async fn legacy_imp_ui_with_trailing_config_and_store_uses_explicit_store_path()
 
     let mut cmd = isolated_imp_cmd(&home, &state);
     cmd.args([
+        "serve",
         "ui",
         "--bind",
         "127.0.0.1",
@@ -591,7 +642,7 @@ async fn legacy_imp_ui_with_trailing_config_and_store_uses_explicit_store_path()
         "--config",
     ])
     .arg(&cfg)
-    .arg("--store")
+    .arg("--state")
     .arg(&explicit_db)
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
@@ -613,7 +664,7 @@ async fn legacy_imp_ui_with_trailing_config_and_store_uses_explicit_store_path()
             let _ = child.kill();
             let out = child.wait_with_output().unwrap();
             panic!(
-                "legacy imp ui with trailing --store did not boot; stderr={}",
+                "legacy imp ui with trailing --state did not boot; stderr={}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
@@ -632,7 +683,7 @@ async fn legacy_imp_ui_with_trailing_config_and_store_uses_explicit_store_path()
 
     assert!(
         explicit_db.exists(),
-        "legacy `imp ui --config <cfg> --store <path>` must open explicit store {}",
+        "legacy `imp ui --config <cfg> --state <path>` must open explicit store {}",
         explicit_db.display()
     );
     assert!(
@@ -677,7 +728,7 @@ async fn default_imp_ui_serves_colocated_static_host_and_enforces_proxy_guards()
     let mut cmd = isolated_imp_cmd(&home, &state);
     cmd.args(["--config"])
         .arg(&cfg)
-        .args(["ui", "--bind", "127.0.0.1", "--port", "0"])
+        .args(["serve", "ui", "--bind", "127.0.0.1", "--port", "0"])
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
         .env_remove("IMP_MULTI_USER")
@@ -886,7 +937,7 @@ async fn default_imp_ui_serves_colocated_static_host_and_enforces_proxy_guards()
         .env_remove("IMP_UI_AUTH_TOKEN")
         .args(["--config"])
         .arg(&cfg)
-        .args(["ui", "--port", "0"])
+        .args(["serve", "ui", "--port", "0"])
         .output()
         .unwrap();
     assert!(!mu_out.status.success());
@@ -910,7 +961,7 @@ async fn default_imp_ui_serves_colocated_static_host_and_enforces_proxy_guards()
     let dev_conflict = isolated_imp_cmd(&home, &state)
         .args(["--config"])
         .arg(&dev_cfg)
-        .args(["ui", "--port", "0", "--no-auth"])
+        .args(["serve", "ui", "--port", "0", "--no-auth"])
         .output()
         .unwrap();
     assert!(!dev_conflict.status.success());
@@ -925,7 +976,7 @@ async fn default_imp_ui_serves_colocated_static_host_and_enforces_proxy_guards()
     dev_cmd
         .args(["--config"])
         .arg(&dev_cfg)
-        .args(["ui", "--bind", "127.0.0.1", "--port", "0"])
+        .args(["serve", "ui", "--bind", "127.0.0.1", "--port", "0"])
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
         .stdout(Stdio::piped())
@@ -990,7 +1041,7 @@ async fn default_imp_ui_serves_colocated_static_host_and_enforces_proxy_guards()
     px_cmd
         .args(["--config"])
         .arg(&px_cfg)
-        .args(["ui", "--bind", "127.0.0.1", "--port", "0", "--auth-token-env", "IMP_TEST_UI_AUTH_TOK"])
+        .args(["serve", "ui", "--bind", "127.0.0.1", "--port", "0", "--auth-token-env", "IMP_TEST_UI_AUTH_TOK"])
         .env("IMP_TEST_UI_AUTH_TOK", ui_secret)
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
@@ -1078,7 +1129,7 @@ async fn triad_e2e_static_ui_proxy_agent_sse_and_inv_topo_16_restarts() {
     );
     let store_url = format!("http://{store_addr}");
 
-    // 2. Boot `imp ui --listen` via --ui-config + --same-origin-proxy + --store
+    // 2. Boot `imp ui --listen` via --ui-config + --same-origin-proxy + --state
     let ui_cfg_path = tmp.path().join("ui_static.json");
     let ui_overlay_dir = tmp.path().join("ui_overlay");
     fs::create_dir_all(&ui_overlay_dir).unwrap();
@@ -1107,7 +1158,7 @@ async fn triad_e2e_static_ui_proxy_agent_sse_and_inv_topo_16_restarts() {
         &ui_home,
         &ui_state,
         tmp.path().join("ui.stderr.log"),
-        &["--output-format", "jsonl", "ui", "--ui-config", &ui_cfg_s, "--ui-dir", &ui_dir_s],
+        &["--output-format", "jsonl", "serve", "ui", "--ui-config", &ui_cfg_s, "--ui-dir", &ui_dir_s],
     );
     let ui_url = ui_banner["url"].as_str().expect("ui url").to_string();
     assert_eq!(ui_banner["proxy_enabled"], true, "{ui_banner}");
@@ -1204,10 +1255,11 @@ async fn triad_e2e_static_ui_proxy_agent_sse_and_inv_topo_16_restarts() {
             &fast_cfg_s,
             "--output-format",
             "jsonl",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &store_url,
-            "--store-token-env",
+            "--state-token-env",
             "IMP_TRIAD_AGENT_TOK",
             "--name",
             "worker-1",
@@ -1321,10 +1373,11 @@ async fn triad_e2e_static_ui_proxy_agent_sse_and_inv_topo_16_restarts() {
         &[
             "--output-format",
             "jsonl",
+            "serve",
             "ui",
             "--listen",
             "127.0.0.1:0",
-            "--store",
+            "--state",
             &format!("primary={store_url}"),
             "--same-origin-proxy",
         ],
@@ -1415,10 +1468,11 @@ async fn triad_e2e_static_ui_proxy_agent_sse_and_inv_topo_16_restarts() {
         &[
             "--output-format",
             "jsonl",
+            "serve",
             "ui",
             "--listen",
             "127.0.0.1:0",
-            "--store",
+            "--state",
             &format!("primary={store_url}"),
         ],
     );
@@ -1501,7 +1555,7 @@ async fn triad_e2e_static_ui_config_json_native_and_pure_store_proxy_primitives(
     );
     let store_url = format!("http://{store_addr}");
 
-    // Boot `imp ui --listen` with `--store main=... --same-origin-proxy` so neutral
+    // Boot `imp ui --listen` with `--state main=... --same-origin-proxy` so neutral
     // 6-primitive Store endpoints work via `/stores/main/api/v1/*` and native `/config.json`.
     let (mut ui_proc, ui_banner) = spawn_imp_ui(
         &ui_home,
@@ -1510,12 +1564,13 @@ async fn triad_e2e_static_ui_config_json_native_and_pure_store_proxy_primitives(
         &[
             "--output-format",
             "jsonl",
+            "serve",
             "ui",
             "--listen",
             "127.0.0.1:0",
-            "--store",
+            "--state",
             &format!("main={store_url}"),
-            "--default-store",
+            "--default-state",
             "main",
             "--same-origin-proxy",
         ],
@@ -1535,7 +1590,7 @@ async fn triad_e2e_static_ui_config_json_native_and_pure_store_proxy_primitives(
         json!([{ "id": "main", "url": "/stores/main", "proxied": true }])
     );
 
-    // Direct-store `--default-store` ordering parity check.
+    // Direct-store `--default-state` ordering parity check.
     let (mut ui_order_proc, order_banner) = spawn_imp_ui(
         &ui_home,
         &ui_state,
@@ -1543,14 +1598,15 @@ async fn triad_e2e_static_ui_config_json_native_and_pure_store_proxy_primitives(
         &[
             "--output-format",
             "jsonl",
+            "serve",
             "ui",
             "--listen",
             "127.0.0.1:0",
-            "--store",
+            "--state",
             "alpha=http://127.0.0.1:7710",
-            "--store",
+            "--state",
             "beta=http://127.0.0.1:7711",
-            "--default-store",
+            "--default-state",
             "beta",
         ],
     );
@@ -1573,10 +1629,11 @@ async fn triad_e2e_static_ui_config_json_native_and_pure_store_proxy_primitives(
             &fast_cfg_s,
             "--output-format",
             "jsonl",
+            "serve",
             "agent",
-            "--store-url",
+            "--state-url",
             &store_url,
-            "--store-token-env",
+            "--state-token-env",
             "IMP_TRIAD_PROJ_TOK",
             "--name",
             "worker-1",

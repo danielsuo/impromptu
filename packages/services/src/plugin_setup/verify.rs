@@ -799,7 +799,7 @@ async fn run_http_get_probe(
                 SetupVerifyStatus::Unavailable,
                 None,
                 format!("Could not read {} from the secret store.", decl.key),
-                Some("Run `imp doctor` to inspect keychain or vault permissions."),
+                Some("Run `imp status --check` to inspect keychain or vault permissions."),
                 &[],
             );
         }

@@ -870,19 +870,23 @@ fn strip_store_args(args: &[String]) -> Result<StrippedStoreArgs, String> {
     };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--store" {
+        if arg == "--state" || arg == "--store" {
             let val = iter
                 .next()
-                .ok_or_else(|| "missing value after '--store' in child args".to_string())?;
+                .ok_or_else(|| format!("missing value after '{arg}' in child args"))?;
             out.store = Some(val.clone());
-        } else if let Some(val) = arg.strip_prefix("--store=") {
+        } else if let Some(val) =
+            arg.strip_prefix("--state=").or_else(|| arg.strip_prefix("--store="))
+        {
             out.store = Some(val.to_string());
-        } else if arg == "--stores" {
+        } else if arg == "--states" || arg == "--stores" {
             let val = iter
                 .next()
-                .ok_or_else(|| "missing value after '--stores' in child args".to_string())?;
+                .ok_or_else(|| format!("missing value after '{arg}' in child args"))?;
             record_stores(val)?;
-        } else if let Some(val) = arg.strip_prefix("--stores=") {
+        } else if let Some(val) =
+            arg.strip_prefix("--states=").or_else(|| arg.strip_prefix("--stores="))
+        {
             record_stores(val)?;
         } else {
             out.rest.push(arg.clone());
@@ -901,7 +905,7 @@ fn strip_credentialed_store_args(
     let mut extracted = None;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        if arg == "--store" {
+        if arg == "--state" || arg == "--store" {
             if let Some(val) = iter.next() {
                 if store_arg_has_embedded_password(&val, 0) {
                     extracted = Some(val);
@@ -912,13 +916,15 @@ fn strip_credentialed_store_args(
             } else {
                 out.push(arg);
             }
-        } else if let Some(val) = arg.strip_prefix("--store=") {
+        } else if let Some(val) =
+            arg.strip_prefix("--state=").or_else(|| arg.strip_prefix("--store="))
+        {
             if store_arg_has_embedded_password(val, 0) {
                 extracted = Some(val.to_string());
             } else {
                 out.push(arg);
             }
-        } else if arg == "--stores" {
+        } else if arg == "--states" || arg == "--stores" {
             if let Some(val) = iter.next() {
                 let rhs = val.split_once('=').map_or(val.as_str(), |(_, r)| r);
                 if store_arg_has_embedded_password(rhs, 0) {
@@ -929,7 +935,9 @@ fn strip_credentialed_store_args(
             } else {
                 out.push(arg);
             }
-        } else if let Some(val) = arg.strip_prefix("--stores=") {
+        } else if let Some(val) =
+            arg.strip_prefix("--states=").or_else(|| arg.strip_prefix("--stores="))
+        {
             let rhs = val.split_once('=').map_or(val, |(_, r)| r);
             if store_arg_has_embedded_password(rhs, 0) {
                 return Err(CREDENTIALED_STORES_ERR.into());
@@ -1631,7 +1639,7 @@ fn build_process_command(
             let mut s = spec_stripped.rest.clone();
             if let Some(ref st) = spec_stripped.store {
                 if host_configured {
-                    s.extend(["--store".into(), st.clone()]);
+                    s.extend(["--state".into(), st.clone()]);
                 }
             }
             s
@@ -1653,7 +1661,7 @@ fn build_process_command(
         let eff_ext = if origin.has_turn_scope {
             let mut e = ext_stripped.rest.clone();
             if let Some(ref st) = ext_stripped.store {
-                e.extend(["--store".into(), st.clone()]);
+                e.extend(["--state".into(), st.clone()]);
             }
             e
         } else {
@@ -1723,7 +1731,7 @@ fn build_process_command(
         if store_arg_has_embedded_password(tgt, 0) {
             extracted_origin_target = Some(tgt.clone());
         } else {
-            def_store_args.extend(["--store".into(), tgt.clone()]);
+            def_store_args.extend(["--state".into(), tgt.clone()]);
         }
     }
     if needs_overlay {

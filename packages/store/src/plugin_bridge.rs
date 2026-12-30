@@ -576,18 +576,15 @@ fn check_bridge_principal_not_revoked(
 }
 
 fn is_bridge_control_plane_node_ref(raw: &str) -> bool {
-    use crate::command_loop::SYSTEM_MAINTENANCE_NODE_ID;
-    use crate::policy::model::HOST_SEAL_KEY_NODE_ID;
-    use impromptu_core::state::{is_policy_node_id, POLICY_ID_PREFIX, STORE_META_NODE_ID};
+    use crate::policy::model::is_global_control_plane_node_id;
+    use impromptu_core::state::{is_policy_node_id, POLICY_ID_PREFIX};
     let trimmed = raw.trim();
     let bare = trimmed.strip_prefix("node:").unwrap_or(trimmed).trim();
     let low_raw = trimmed.to_ascii_lowercase();
     let low = low_raw.strip_prefix("node:").unwrap_or(&low_raw).trim();
     is_policy_node_id(bare)
         || low.starts_with(POLICY_ID_PREFIX)
-        || low == STORE_META_NODE_ID
-        || low == SYSTEM_MAINTENANCE_NODE_ID
-        || low == HOST_SEAL_KEY_NODE_ID
+        || is_global_control_plane_node_id(low)
         || low.starts_with("human:")
         || low.starts_with("agent:")
 }
@@ -814,7 +811,7 @@ fn clamp_bridge_event_limits(req: &mut impromptu_core::state::StoreRead) {
 /// the base store before opening any sibling (and again on the opened sibling). On `store/commit`,
 /// also enforces base-store principal revocation (and sibling authorization for
 /// `agent:plugin.<plugin>` when `caller` differs), denies graph mutations targeting `policy:*`,
-/// `store:meta`, `system:maintenance`, `system:host_seal_key`, `human:*`, or `agent:*`, rejects
+/// `store:*`, `system:maintenance`, `system:host_seal_key`, `human:*`, or `agent:*`, rejects
 /// forged `PutNode::owner`, and runs
 /// [`crate::SessionReadPolicy`] table checks on the base store before opening any sibling plus
 /// table/node commit checks on the target backend bound to the resolved caller.
@@ -4568,6 +4565,15 @@ mod tests {
             " node: system:host_seal_key ",
             "SYSTEM:HOST_SEAL_KEY",
             "NODE:SYSTEM:HOST_SEAL_KEY",
+            "store:owner_pin",
+            " store:owner_pin ",
+            "node:store:owner_pin",
+            " node: store:owner_pin ",
+            "STORE:OWNER_PIN",
+            "NODE:STORE:OWNER_PIN",
+            "STORE:META",
+            "store:",
+            "store:meta2",
         ];
 
         for (plugin, caller) in [("cron", None), ("lead", Some("agent:lead"))] {
@@ -4680,6 +4686,10 @@ mod tests {
             " node:SYSTEM:MAINTENANCE ",
             " node:system:host_seal_key ",
             " node:SYSTEM:HOST_SEAL_KEY ",
+            " node:store:owner_pin ",
+            " node:STORE:OWNER_PIN ",
+            " node:STORE:META ",
+            " node:store: ",
         ] {
             for op_kind in ["PutEdge", "DeleteEdge"] {
                 let err = exec_store_bridge_rpc(

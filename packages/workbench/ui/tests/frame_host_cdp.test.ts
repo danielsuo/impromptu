@@ -533,9 +533,9 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
     srv = spawn(
       IMP_BIN,
       [
-        'ui',
+        'serve', 'ui',
         '--config', cfg,
-        '--store', join(srvTmp, 'data', 'store.db'),
+        '--state', join(srvTmp, 'data', 'store.db'),
         '--bind', '127.0.0.1',
         '--port', String(port),
         '--no-auth',

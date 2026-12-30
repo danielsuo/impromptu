@@ -45,8 +45,8 @@ pub struct PkgInstallArgs {
     /// Enable only a comma-separated subset of slot addresses (e.g. `protocol,tool/bench`).
     #[arg(long, value_delimiter = ',')]
     pub slots: Vec<String>,
-    /// Optional Store URL for Store seeding.
-    #[arg(long = "store-url", value_name = "URL")]
+    /// Optional State URL for state seeding.
+    #[arg(long = "state-url", alias = "store-url", value_name = "URL")]
     pub store_url: Option<String>,
     /// Allow replacing a compiled-in `Ring1a`/`Ring1b` builtin package (downgrades ring).
     #[arg(long = "replace-builtin")]
@@ -72,8 +72,8 @@ pub struct PkgUninstallArgs {
     /// Force uninstall even if other enabled packages depend on it.
     #[arg(long)]
     pub force: bool,
-    /// Optional Store URL for Store recomposition.
-    #[arg(long = "store-url", value_name = "URL")]
+    /// Optional State URL for state recomposition.
+    #[arg(long = "state-url", alias = "store-url", value_name = "URL")]
     pub store_url: Option<String>,
     /// Retain read-only deprecated schema record in `deprecated_schemas.json`.
     #[arg(long = "keep-policy-readonly")]
@@ -1057,4 +1057,28 @@ pub fn run_status_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_package_manifest_target_prefers_explicit_file_in_dual_manifest_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let pkg_file = dir.join(PACKAGE_MANIFEST_FILE);
+        let plugin_file = dir.join("plugin.toml");
+        let cfg = dir.join("config.toml");
+        let paths = PkgPaths::resolve(Some(&cfg));
+
+        std::fs::write(&pkg_file, "name = \"demo\"\n").expect("write package.toml");
+        assert!(is_package_manifest_target(&paths, dir.to_str()));
+        assert!(is_package_manifest_target(&paths, pkg_file.to_str()));
+
+        std::fs::write(&plugin_file, "name = \"demo\"\n").expect("write plugin.toml");
+        assert!(!is_package_manifest_target(&paths, dir.to_str()));
+        assert!(!is_package_manifest_target(&paths, plugin_file.to_str()));
+        assert!(is_package_manifest_target(&paths, pkg_file.to_str()));
+    }
 }

@@ -3438,9 +3438,10 @@ fn declarative_guest_owner_fallback_excludes_system_prefix_nodes() {
     let base_read = |req: StoreRead| mem.read(req);
     let gary = read_ctx("human:gary", true);
     let sys_ids = ["system:maintenance", "system:cloud_health", "system:custom"];
+    let store_only_ids = ["store:owner_pin", "store:meta2", "store:"];
 
     let check_sys_targets_denied = |phase: &str| {
-        for raw in sys_ids {
+        for raw in sys_ids.into_iter().chain(store_only_ids) {
             let variants = [
                 raw.to_string(),
                 format!(" {raw} "),
@@ -3520,14 +3521,30 @@ fn declarative_guest_owner_fallback_excludes_system_prefix_nodes() {
         "store",
         CommitProvenance::Directive,
         &[],
+        &store_only_ids
+            .iter()
+            .map(|id| CommitOp::PutNode {
+                id: Some((*id).into()),
+                tags: vec!["system".into(), "auth:pin".into()],
+                owner: "human:gary".into(),
+                body: json!({ "owner_login": "gary@example.com", "principal": "human:gary" }),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .expect("store seeds gary-owned store-only nodes");
+    commit_as(
+        &store,
+        "store",
+        CommitProvenance::Directive,
+        &[],
         &[member_row("human:gary", "guest")],
     )
     .expect("demote present");
 
     // Present phase: identical Ok(false) on can_read_node and can_read_target.
     check_sys_targets_denied("present");
-    for raw in sys_ids {
-        let node = store.node_get(raw).unwrap().expect("present system node");
+    for raw in sys_ids.into_iter().chain(store_only_ids) {
+        let node = store.node_get(raw).unwrap().expect("present restricted node");
         assert_eq!(node.owner, "human:gary");
         assert_eq!(
             authz.can_read_node(&gary, &node, Some(&base_read)),
@@ -3571,31 +3588,33 @@ fn declarative_guest_owner_fallback_excludes_system_prefix_nodes() {
         );
     }
 
-    // Owner, Admin, Member, and agent:* reads of system:maintenance stay allowed.
-    let maint = store.node_get("system:maintenance").unwrap().unwrap();
-    for (who, is_human) in [
-        ("human:carol", true),
-        ("human:ada", true),
-        ("human:mike", true),
-        ("agent:w1", false),
-        ("agent:lead", false),
-    ] {
-        let ctx = read_ctx(who, is_human);
-        assert_eq!(
-            authz.can_read_node(&ctx, &maint, Some(&base_read)),
-            Ok(true),
-            "{who} can_read_node(system:maintenance)"
-        );
-        assert_eq!(
-            authz.can_read_target(
-                &ctx,
-                &StoreRead::Node {
-                    id: "system:maintenance".into(),
-                },
-                &base_read,
-            ),
-            Ok(true),
-            "{who} can_read_target(system:maintenance)"
-        );
+    // Owner, Admin, Member, and agent:* reads of system:maintenance and store:owner_pin stay allowed.
+    for readable_id in ["system:maintenance", "store:owner_pin"] {
+        let node = store.node_get(readable_id).unwrap().unwrap();
+        for (who, is_human) in [
+            ("human:carol", true),
+            ("human:ada", true),
+            ("human:mike", true),
+            ("agent:w1", false),
+            ("agent:lead", false),
+        ] {
+            let ctx = read_ctx(who, is_human);
+            assert_eq!(
+                authz.can_read_node(&ctx, &node, Some(&base_read)),
+                Ok(true),
+                "{who} can_read_node({readable_id})"
+            );
+            assert_eq!(
+                authz.can_read_target(
+                    &ctx,
+                    &StoreRead::Node {
+                        id: readable_id.into(),
+                    },
+                    &base_read,
+                ),
+                Ok(true),
+                "{who} can_read_target({readable_id})"
+            );
+        }
     }
 }

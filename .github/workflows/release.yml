@@ -625,10 +625,10 @@ jobs:
             | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True and d.get("schema_compatible") is True'
 
           PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
-          IMP_DIE_WITH_PARENT=1 ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" ui \
+          IMP_DIE_WITH_PARENT=1 ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" serve ui \
             --bind 127.0.0.1 \
             --port "${PORT}" \
-            --store "${SMOKE_DIR}/store.db" \
+            --state "${SMOKE_DIR}/store.db" \
             --no-hot-reload >"${SMOKE_DIR}/ui.log" 2>&1 &
           SRV_PID=$!
           trap 'kill "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
@@ -645,7 +645,7 @@ jobs:
             sleep 0.5
           done
           if [[ "${READY}" != "1" ]]; then
-            echo "imp ui failed to become ready on 127.0.0.1:${PORT}" >&2
+            echo "imp serve ui failed to become ready on 127.0.0.1:${PORT}" >&2
             cat "${SMOKE_DIR}/ui.log" >&2 || true
             exit 1
           fi

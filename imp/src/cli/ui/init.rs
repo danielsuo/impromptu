@@ -311,6 +311,6 @@ pub(super) fn cmd_init_widget(
         write_file_atomic(&html_path, html.as_bytes())?;
     }
     println!("Initialized sandboxed widget '{name}' ({mode}) in {}", root.display());
-    println!("Next: imp ui check {}", root.display());
+    println!("Next: imp serve ui check {}", root.display());
     Ok(())
 }

@@ -345,7 +345,7 @@ pub(crate) fn build_agent_store_spec(
     let mut args = vec!["run".into(), "--principal".into(), principal.into()];
     for (k, v) in [
         (
-            "--store",
+            "--state",
             store_path.map(|q| impromptu_store::redact_store_url_secrets(&q.to_string_lossy())),
         ),
         ("--scope-id", o.scope_id.clone()),
@@ -362,7 +362,7 @@ pub(crate) fn build_agent_store_spec(
         }
     }
     for spec in &o.stores {
-        args.extend(["--stores".into(), spec.clone()]);
+        args.extend(["--states".into(), spec.clone()]);
     }
     if o.verbose {
         args.push("--verbose".into());
@@ -776,7 +776,7 @@ pub(crate) fn wire_agent_supervisor(
     let mut child_base_args = Vec::new();
     for (k, v) in [
         (
-            "--store",
+            "--state",
             w.resolved_store_path
                 .as_deref()
                 .or(o.store.as_deref())
@@ -793,7 +793,7 @@ pub(crate) fn wire_agent_supervisor(
         }
     }
     for s in &o.stores {
-        child_base_args.extend(["--stores".into(), s.clone()]);
+        child_base_args.extend(["--states".into(), s.clone()]);
     }
     if o.verbose {
         child_base_args.push("--verbose".into());

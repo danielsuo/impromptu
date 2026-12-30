@@ -144,7 +144,7 @@ async function startHarness(): Promise<LiveHarness> {
   let srvLog = '';
   const srv = spawn(
     IMP_BIN,
-    ['ui', '--config', configPath, '--store', storePath, '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
+    ['serve', 'ui', '--config', configPath, '--state', storePath, '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
     {
       cwd: REPO_ROOT,
       env: {

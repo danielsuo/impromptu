@@ -91,7 +91,7 @@ pub use cli::{
     OutputFormat, PkgCommand, RunOpts, ServeSubcommand, ServeUiArgs, StatusArgs, UiCommand,
 };
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-pub use cli::{DownArgs, ServeStateArgs, UpArgs, UpgradeArgs};
+pub use cli::{DownArgs, ServeStateArgs, StateArgs, StateSubcommand, UpArgs, UpgradeArgs};
 #[cfg(feature = "pkg-turn")]
 pub use event_router::EventRouter;
 #[cfg(feature = "pkg-services")]
@@ -213,7 +213,7 @@ mod services_host {
                 StoreTarget::Uri(u) if crate::store_server::is_http_store_target(u) => {
                     if !req.primary {
                         return Err(format!(
-                            "secondary HTTP store '{}' ({}) cannot inherit ambient primary credentials; use 'imp agent --secondary-store' with '--secondary-token-env' or '--stores-config'",
+                            "secondary HTTP store '{}' ({}) cannot inherit ambient primary credentials; use 'imp serve agent --secondary-state' with '--secondary-token-env' or '--states-config'",
                             req.alias,
                             impromptu_store::redact_store_url_secrets(u),
                         ));
@@ -410,7 +410,7 @@ pub use store_server::{
     start_colocated_store_http, start_store_http_server, start_store_http_server_with,
     try_run_store_cli_from_env, ColocatedProxyAction, ColocatedProxyPolicy, ColocatedProxyReject,
     ColocatedProxyReq, ColocatedStoreHttp, ColocatedStoreHttpOpts, ResolvedStoreBackend,
-    RunningStoreHttpServer, StoreArgs, StoreBackendCaps, StoreBackendEntry, StoreBackendOpenCtx,
+    RunningStoreHttpServer, StoreBackendCaps, StoreBackendEntry, StoreBackendOpenCtx,
     StoreBackendRegistry, StoreOpenerFactory, StoreServerCliOpts, UiDiscoveryGuard,
     COLOCATED_STORE_UID_HEADER, COLOCATED_TAILSCALE_FUNNEL_HEADER, ENV_IMP_DATABASE_URL,
 };
@@ -680,15 +680,8 @@ impl Agent {
         );
         if !matches!(
             cmd,
-            EngineCommand::State(_)
-                | EngineCommand::Store(_)
-                | EngineCommand::Scope(_)
-                | EngineCommand::Agent(_)
-                | EngineCommand::Down(_)
-                | EngineCommand::Pkg { .. }
-                | EngineCommand::Status(_)
-        ) && !matches!(cmd, EngineCommand::Ui(ref a) if a.is_static_mode())
-            && !is_serve_subsystem
+            EngineCommand::Down(_) | EngineCommand::Pkg { .. } | EngineCommand::Status(_)
+        ) && !is_serve_subsystem
         {
             register_oss_builtins();
         }
@@ -714,17 +707,6 @@ impl Agent {
         let cfg = cfg_p.as_deref();
         let has_br = cli.resume.is_some() || cli.opts.fork.is_some();
         let (ui_preset, ui_detached) = (self.ui, self.ui_detached);
-        if let EngineCommand::Ui(a) = cmd {
-            return widgets::run_subcommand(
-                cli.opts.store.as_deref(),
-                cfg,
-                has_br,
-                *a,
-                cli.opts.output_format,
-                ui_preset.as_deref(),
-            )
-            .await;
-        }
         if let EngineCommand::Serve { command: Some(ref sub), .. } = cmd {
             if let ServeSubcommand::Ui(ref u) = **sub {
                 let ui_args = u.to_ui_cli_args()?;
@@ -761,7 +743,7 @@ impl Agent {
                 .is_some_and(|p| impromptu_store::is_memory_target(&p.to_string_lossy()))
         {
             return Err(
-                "detached --ui requires a SQLite or remote --store target (cannot share an in-memory store across processes)"
+                "detached --ui requires a SQLite or remote --state target (cannot share an in-memory store across processes)"
                     .into(),
             );
         }
@@ -788,8 +770,7 @@ impl Agent {
                 scope_secret: self.scope_secret,
             })?;
         let headless = is_headless(&cmd, cli.opts.output_format);
-        let idle = !cli::is_remote_only_emit(&cmd)
-            && matches!(cmd, EngineCommand::Run { prompt: None, keep_alive: false, .. });
+        let idle = matches!(cmd, EngineCommand::Run { prompt: None, keep_alive: false, .. });
         let ui_target = widgets::WireUiTarget {
             resolved_store: w.resolved_store_path.as_deref().or(services.store_path.as_deref()),
             store_socket: w.store_socket.as_deref(),
@@ -946,77 +927,48 @@ pub async fn execute_engine_command(
     ctx: &mut Context,
     opts: EngineRunOpts<'_>,
 ) -> Result<(), String> {
-    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-    if let EngineCommand::State(args) = cmd {
-        if let Some(ref sub) = args.command {
-            let engine = EngineOpts {
-                config: opts.cfg_path.map(Path::to_path_buf),
-                output_format: opts.output_format,
-                ..EngineOpts::default()
-            };
-            return state_migrate::run_state_subcommand(sub, &args, &engine).await;
+    if let EngineCommand::Serve { command: Some(sub), .. } = cmd {
+        match *sub {
+            #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+            ServeSubcommand::State(s) if !s.service => {
+                if let Some(ref st_sub) = s.state.command {
+                    let engine = EngineOpts {
+                        config: opts.cfg_path.map(Path::to_path_buf),
+                        output_format: opts.output_format,
+                        ..EngineOpts::default()
+                    };
+                    return state_migrate::run_state_subcommand(st_sub, &s.state, &engine).await;
+                }
+                return run_store_server_with_opts(
+                    s.state.as_cli_opts_with_config(opts.cfg_path, opts.output_format),
+                )
+                .await;
+            }
+            #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+            ServeSubcommand::State(_) => {
+                return Err(cli::emit_missing_provider(
+                    "serve state",
+                    "contract:store@1",
+                    "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+                    opts.output_format,
+                ));
+            }
+            #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+            ServeSubcommand::Agent(a) if !a.service => {
+                let engine = EngineOpts { output_format: opts.output_format, ..EngineOpts::default() };
+                return run_agent_cli(a.agent.as_cli_opts(&engine, None)).await;
+            }
+            #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+            ServeSubcommand::Agent(_) => {
+                return Err(cli::emit_missing_provider(
+                    "serve agent",
+                    "contract:agent_runtime@1",
+                    "pkg-agents, pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm, pkg-turn",
+                    opts.output_format,
+                ));
+            }
+            _ => return Err("serve ui and --service must be dispatched via Agent::run".into()),
         }
-        return run_store_server_with_opts(
-            args.as_cli_opts_with_config(opts.cfg_path, opts.output_format),
-        )
-        .await;
-    }
-    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
-    if matches!(cmd, EngineCommand::State(_)) {
-        return Err(cli::emit_missing_provider(
-            "state",
-            "contract:store@1",
-            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
-            opts.output_format,
-        ));
-    }
-    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-    if let EngineCommand::Store(args) = cmd {
-        return run_store_server_with_opts(
-            args.as_cli_opts_with_config(opts.cfg_path, opts.output_format),
-        )
-        .await;
-    }
-    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
-    if matches!(cmd, EngineCommand::Store(_)) {
-        return Err(cli::emit_missing_provider(
-            "store",
-            "contract:store@1",
-            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
-            opts.output_format,
-        ));
-    }
-    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-    if let EngineCommand::Scope(args) = cmd {
-        let engine = EngineOpts {
-            config: opts.cfg_path.map(Path::to_path_buf),
-            output_format: opts.output_format,
-            ..EngineOpts::default()
-        };
-        return cli::scope::run_scope_command(&args, &engine).await;
-    }
-    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
-    if matches!(cmd, EngineCommand::Scope(_)) {
-        return Err(cli::emit_missing_provider(
-            "scope",
-            "contract:store@1",
-            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
-            opts.output_format,
-        ));
-    }
-    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
-    if let EngineCommand::Agent(args) = cmd {
-        let engine = EngineOpts { output_format: opts.output_format, ..EngineOpts::default() };
-        return run_agent_cli(args.as_cli_opts(&engine, None)).await;
-    }
-    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
-    if matches!(cmd, EngineCommand::Agent(_)) {
-        return Err(cli::emit_missing_provider(
-            "agent",
-            "contract:agent_runtime@1",
-            "pkg-agents, pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm, pkg-turn",
-            opts.output_format,
-        ));
     }
     match cmd {
         EngineCommand::Pkg { command } => {

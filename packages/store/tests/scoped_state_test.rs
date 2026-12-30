@@ -3838,8 +3838,10 @@ fn scoped_tokens_block_global_control_plane_nodes_across_hooked_unhooked_and_rem
 
     const SEAL: &str = "system:host_seal_key";
     const MAINT: &str = "system:maintenance";
+    const STORE_ONLY: [&str; 3] = ["store:owner_pin", "store:meta2", "store:"];
     let default_docs = PolicyDocBundle::default().to_raw_docs().unwrap();
     let mut owner_targets: Vec<&str> = vec![STORE_META_NODE_ID, MAINT, SEAL];
+    owner_targets.extend_from_slice(&STORE_ONLY);
     owner_targets.extend_from_slice(&ALL_POLICY_NODE_IDS);
     assert_eq!(ALL_POLICY_NODE_IDS.len(), 8);
 
@@ -3923,6 +3925,18 @@ fn scoped_tokens_block_global_control_plane_nodes_across_hooked_unhooked_and_rem
                 remote
                     .commit_as(&alice, &[], &seed_ops)
                     .expect("unscoped owner seeds global control-plane nodes");
+                let store_only_ops: Vec<CommitOp> = STORE_ONLY
+                    .iter()
+                    .map(|id| CommitOp::PutNode {
+                        id: Some((*id).into()),
+                        tags: vec!["system".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "owner_login": "alice@example.com" }),
+                    })
+                    .collect();
+                hooked
+                    .commit_as(&Caller::store(), &[], &store_only_ops)
+                    .expect("store principal seeds store-only control-plane nodes");
             }
 
             let head_before = hooked.head_seq().unwrap();
@@ -3966,6 +3980,22 @@ fn scoped_tokens_block_global_control_plane_nodes_across_hooked_unhooked_and_rem
                         },
                         counter,
                     );
+                    let store_only_body = json!({ "owner_login": "scoped@example.com" });
+                    for nid in STORE_ONLY {
+                        assert_all_node_ops_opaque_denied(
+                            &label,
+                            &lead_view,
+                            &lead,
+                            &NodeOpSpec {
+                                raw_id: nid,
+                                tags: &["system"],
+                                body: &store_only_body,
+                                patch: &store_only_body,
+                                remove_tag: "system",
+                            },
+                            counter,
+                        );
+                    }
 
                     let owner_view = handle
                         .clone()
@@ -3992,6 +4022,13 @@ fn scoped_tokens_block_global_control_plane_nodes_across_hooked_unhooked_and_rem
                                 json!({ "draining": true }),
                                 json!({ "draining": true }),
                                 "kind:system",
+                            )
+                        } else if STORE_ONLY.contains(&nid) {
+                            (
+                                &["system"],
+                                json!({ "owner_login": "scoped@example.com" }),
+                                json!({ "owner_login": "scoped@example.com" }),
+                                "system",
                             )
                         } else {
                             (

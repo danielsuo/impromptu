@@ -1608,10 +1608,14 @@ fn demoted_guest_cannot_read_owned_policy_or_privileged_nodes_and_events() {
         ("custom-rbac-policy", &["kind:rbac_policy"], true),
         ("custom-plugin-policy", &["kind:plugin_policy"], true),
         ("custom-policy-intake", &["kind:policy", "channel:intake"], true),
-        // Foreign state:* nodes are seeded via the store caller with immutable owner human:carol.
+        // Foreign state:* and reserved non-meta store:* nodes are seeded via the store caller with
+        // immutable owner human:carol.
         ("state:human:alice:note", &["state"], false),
         ("state:human:caroline:note", &["state"], false),
         ("state:store:cursor", &["state"], false),
+        ("store:owner_pin", &["system", "auth:pin"], false),
+        ("store:meta2", &["system"], false),
+        ("store:", &["system"], false),
     ];
     for &(id, tags, as_carol) in restricted_specs {
         let caller = if as_carol { &carol } else { &store_caller };
@@ -1955,6 +1959,15 @@ fn demoted_guest_cannot_read_owned_policy_or_privileged_nodes_and_events() {
                 json!({ "table": "message_reactions" }),
             ),
         ),
+        (
+            "store:meta node.put",
+            ev_by(
+                "human:alice",
+                "node.put",
+                STORE_META_NODE_ID,
+                json!({ "id": STORE_META_NODE_ID, "tags": ["kind:policy"] }),
+            ),
+        ),
     ] {
         assert_eq!(
             authz.can_read_event(&carol_ctx, &ev, &read),
@@ -1963,8 +1976,75 @@ fn demoted_guest_cannot_read_owned_policy_or_privileged_nodes_and_events() {
         );
     }
 
-    // Owner still reads policy:store.settings.
+    // Absent store:meta remains readable to Guest (can_read_target + node.* event), while absent
+    // and present store:owner_pin targets stay denied to demoted Guest.
+    let read_without_meta = |req: StoreRead| match req {
+        StoreRead::Node { ref id } if id == STORE_META_NODE_ID => Ok(StoreReadResult::Node(None)),
+        other => backend.read(other),
+    };
+    let no_meta_authz = RbacReadAuthorizer::new(RbacConfig::default());
+    let carol_mu_ctx = ctx_for("human:carol", true);
+    assert_eq!(
+        authz.can_read_target(
+            &carol_ctx,
+            &StoreRead::Node { id: STORE_META_NODE_ID.into() },
+            &read,
+        ),
+        Ok(true),
+        "guest reads present store:meta target"
+    );
+    assert_eq!(
+        no_meta_authz.can_read_target(
+            &carol_mu_ctx,
+            &StoreRead::Node { id: STORE_META_NODE_ID.into() },
+            &read_without_meta,
+        ),
+        Ok(true),
+        "guest reads absent store:meta target"
+    );
+    assert_eq!(
+        no_meta_authz.can_read_event(
+            &carol_mu_ctx,
+            &ev_by("human:alice", "node.put", STORE_META_NODE_ID, json!({ "id": STORE_META_NODE_ID })),
+            &read_without_meta,
+        ),
+        Ok(true),
+        "guest reads absent store:meta node.* event"
+    );
+    for id in ["store:owner_pin", "store:absent", "store:meta2", "store:"] {
+        assert_eq!(
+            authz.can_read_target(&carol_ctx, &StoreRead::Node { id: id.into() }, &read),
+            Ok(false),
+            "demoted guest must not read target {id}"
+        );
+    }
+
+    // Owner still reads policy:store.settings; Owner/Admin/Member/agent:* still read store:owner_pin.
     assert_eq!(authz.can_read_node(&alice_ctx, &settings_node, Some(&read)), Ok(true));
+    for (principal, role) in [
+        ("human:ada", StoreMemberRole::Admin),
+        ("human:mike", StoreMemberRole::Member),
+    ] {
+        upsert_store_member(
+            &store,
+            &alice_tctx,
+            StoreMember::new(principal, role, StoreMemberStatus::Active, now),
+            None,
+            now,
+        )
+        .expect("seed reader member");
+    }
+    let fresh_authz = RbacReadAuthorizer::new(RbacConfig::default());
+    let pin_node = store.node_get("store:owner_pin").unwrap().unwrap();
+    for who in ["human:alice", "human:ada", "human:mike", "agent:lead"] {
+        let rctx = ctx_for(who, true);
+        assert_eq!(fresh_authz.can_read_node(&rctx, &pin_node, Some(&read)), Ok(true), "{who} node");
+        assert_eq!(
+            fresh_authz.can_read_target(&rctx, &StoreRead::Node { id: "store:owner_pin".into() }, &read),
+            Ok(true),
+            "{who} target"
+        );
+    }
 }
 
 #[test]
@@ -2733,6 +2813,12 @@ fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
                     owner: "human:dave".into(),
                     body: json!({ "ok": true }),
                 },
+                CommitOp::PutNode {
+                    id: Some("store:owner_pin".into()),
+                    tags: vec!["system".into(), "auth:pin".into()],
+                    owner: "human:dave".into(),
+                    body: json!({ "owner_login": "dave@example.com" }),
+                },
             ],
         )
         .expect("seed nodes");
@@ -2752,11 +2838,13 @@ fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
         ("human:alice", "channel_acl:exec", true),
         ("human:alice", "system:maintenance", true),
         ("human:alice", "system:cloud_health", true),
+        ("human:alice", "store:owner_pin", true),
         // Active Member
         ("human:bob", "msg:intake", true),
         ("human:bob", "channel:intake", true),
         ("human:bob", "system:maintenance", true),
         ("human:bob", "system:cloud_health", true),
+        ("human:bob", "store:owner_pin", true),
         ("human:bob", "msg:exec", false),
         ("human:bob", "channel:exec", false),
         ("human:bob", "channel_acl:exec", false),
@@ -2777,6 +2865,11 @@ fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
         ("human:dave", "system:cloud_health", false),
         ("human:dave", "system:absent", false),
         ("human:dave", "system:host_seal_key", false),
+        ("human:dave", STORE_META_NODE_ID, true),
+        ("human:dave", "store:owner_pin", false),
+        ("human:dave", "store:absent", false),
+        ("human:dave", "store:meta2", false),
+        ("human:dave", "store:", false),
         ("human:dave", "tool:absent", false),
         ("human:dave", "agent:absent", false),
         ("human:dave", "human:alice", false),
@@ -2821,9 +2914,9 @@ fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
         }
     }
 
-    // Team agent reads channel-less system:maintenance and system:cloud_health (not in intake ACL).
+    // Team agent reads channel-less system:maintenance, system:cloud_health, and store:owner_pin (not in intake ACL).
     let lead_ctx = ctx_for("agent:lead", true);
-    for sys_id in ["system:maintenance", "system:cloud_health"] {
+    for sys_id in ["system:maintenance", "system:cloud_health", "store:owner_pin"] {
         assert_eq!(
             authz.can_read_target(&lead_ctx, &StoreRead::Node { id: sys_id.into() }, &read),
             Ok(true),

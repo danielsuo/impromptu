@@ -897,7 +897,7 @@ async fn ui_fast_end_to_end_receipt_error_detection_and_no_stage_lock() {
              set -eu\n\
              store=''\n\
              while [ $# -gt 0 ]; do\n\
-               if [ \"$1\" = \"--store\" ]; then store=\"$2\"; shift 2; else shift; fi\n\
+               if [ \"$1\" = \"--state\" ]; then store=\"$2\"; shift 2; else shift; fi\n\
              done\n\
              printf '%s' \"${{IMP_UI_ASSETS_ROOT:-}}\" > '{env_log}'\n\
              printf '{{\"pid\":%d,\"port\":{port}}}\\n' \"$$\" > \"${{store}}.ui.json\"\n\
@@ -1623,7 +1623,7 @@ IMP_STORE_ADMIN_TOKEN=%s\\n' \
              set -eu\n\
              store=''\n\
              while [ $# -gt 0 ]; do\n\
-               if [ \"$1\" = \"--store\" ]; then store=\"$2\"; shift 2; else shift; fi\n\
+               if [ \"$1\" = \"--state\" ]; then store=\"$2\"; shift 2; else shift; fi\n\
              done\n\
              printf '{{\"pid\":%d,\"port\":{port}}}\\n' \"$$\" > \"${{store}}.ui.json\"\n\
              trap 'exit 0' TERM INT\n\

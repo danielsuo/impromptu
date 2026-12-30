@@ -13344,3 +13344,308 @@ async fn rbac_protects_system_maintenance_host_seal_key_and_guest_system_prefix(
         .await
         .expect("SU human:owner writes system:cloud_health");
 }
+
+#[tokio::test]
+async fn rbac_reserves_non_meta_store_namespace_for_store_principal() {
+    use impromptu_services::{
+        ensure_channel_acl_table, ensure_store_members_table, Rbac, RbacConfig, StoreMember,
+        StoreMemberRole, StoreMemberStatus,
+    };
+    use impromptu_store::policy::STORE_META_NODE_ID;
+    use impromptu_store::{
+        in_memory_store, CommitOp, OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    const STORE_ONLY_IDS: [&str; 6] = [
+        "store:owner_pin",
+        "store:custom",
+        "store:meta2",
+        "store:meta:x",
+        "store:",
+        " store:owner_pin ",
+    ];
+    const STORE_ONLY_CANON: [&str; 5] = [
+        "store:owner_pin",
+        "store:custom",
+        "store:meta2",
+        "store:meta:x",
+        "store:",
+    ];
+
+    let make_ops = |id: &str| {
+        [
+            (
+                "PutNode",
+                CommitOp::PutNode {
+                    id: Some(id.to_string()),
+                    tags: vec!["system".into(), "auth:pin".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "owner_login": "attacker@example.com" }),
+                },
+            ),
+            (
+                "PutNode(cur.owner)",
+                CommitOp::PutNode {
+                    id: Some(id.to_string()),
+                    tags: vec!["system".into(), "auth:pin".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "owner_login": "attacker@example.com" }),
+                },
+            ),
+            (
+                "PatchNode",
+                CommitOp::PatchNode {
+                    id: id.to_string(),
+                    patch: json!({ "owner_login": "attacker@example.com" }),
+                    actor: OMITTED_ACTOR.into(),
+                },
+            ),
+            (
+                "DeleteNode",
+                CommitOp::DeleteNode {
+                    id: id.to_string(),
+                    actor: OMITTED_ACTOR.into(),
+                },
+            ),
+            (
+                "AddTags",
+                CommitOp::AddTags {
+                    id: id.to_string(),
+                    tags: vec!["extra".into()],
+                    actor: OMITTED_ACTOR.into(),
+                },
+            ),
+            (
+                "RemoveTags",
+                CommitOp::RemoveTags {
+                    id: id.to_string(),
+                    tags: vec!["auth:pin".into()],
+                    actor: OMITTED_ACTOR.into(),
+                },
+            ),
+        ]
+    };
+
+    let store = in_memory_store().with_multi_user(true).unwrap();
+    ensure_channel_acl_table(&store).unwrap();
+    ensure_store_members_table(&store).unwrap();
+    let mut intake = ChannelAcl::new(
+        "intake",
+        vec![PrincipalRole::Guest],
+        vec![PrincipalRole::Guest],
+        vec![],
+        vec![],
+        false,
+    );
+    intake.updated_by = "human:alice".into();
+    let mut seed = vec![CommitOp::table_put(STORE_PRINCIPAL, &intake, false).unwrap()];
+    for (p, role) in [
+        ("human:alice", StoreMemberRole::Owner),
+        ("human:bob", StoreMemberRole::Admin),
+        ("human:carol", StoreMemberRole::Member),
+        ("human:dave", StoreMemberRole::Guest),
+    ] {
+        let row = StoreMember::new(p, role, StoreMemberStatus::Active, 1);
+        seed.push(CommitOp::table_put(STORE_PRINCIPAL, &row, false).unwrap());
+    }
+    store.backend().commit(&[], &seed).unwrap();
+
+    let rbac = Rbac::new(RbacConfig {
+        enabled: true,
+        enforce_channel_acls: true,
+        ..RbacConfig::default()
+    });
+    let base_sf = store.scoped_state_fn(STORE_PRINCIPAL);
+    let recorded_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rec_clone = Arc::clone(&recorded_keys);
+    let rec_sf: impromptu_core::StateFn = Arc::new(move |k: String| {
+        rec_clone.lock().unwrap().push(k.clone());
+        base_sf(k)
+    });
+    let sf = Some(rec_sf);
+
+    // 1. Guest on a write_roles=[Guest] channel cannot PutNode-squat or patch/delete/retag store:*.
+    for target in ["store:owner_pin", "store:meta2", "store:", " store:owner_pin ", STORE_META_NODE_ID] {
+        let squat = CommitOp::PutNode {
+            id: Some(target.into()),
+            tags: vec!["message".into(), "channel:intake".into()],
+            owner: "human:dave".into(),
+            body: json!({ "body": "hi", "channel": "intake" }),
+        };
+        recorded_keys.lock().unwrap().clear();
+        let err = rbac
+            .validate_commit("human:dave", &[squat], &json!({}), &sf)
+            .await
+            .expect_err(&format!("guest PutNode {target:?} must fail"));
+        assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{target:?}: {err}");
+        let target_key = format!("node:{}", target.trim());
+        assert!(
+            !recorded_keys.lock().unwrap().iter().any(|k| k == &target_key),
+            "guest PutNode {target:?} must fail before node lookup"
+        );
+        for (op_name, op) in make_ops(target) {
+            let err = rbac
+                .validate_commit("human:dave", &[op], &json!({}), &sf)
+                .await
+                .expect_err(&format!("guest {op_name} {target:?} must fail"));
+            assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{op_name} {target:?}: {err}");
+        }
+    }
+
+    // 2. All non-store callers (incl. Owner, Admin, Member, Guest, agents, "STORE", "system")
+    //    get identical PermissionDenied errors absent vs present before looking up the target node.
+    let denied_callers = [
+        "human:alice",
+        "human:bob",
+        "human:carol",
+        "human:dave",
+        "agent:lead",
+        "agent:alice--bot",
+        "STORE",
+        "system",
+    ];
+    let mut absent_errs: BTreeMap<(&str, &str, &str), String> = BTreeMap::new();
+    for present in [false, true] {
+        if present {
+            for id in STORE_ONLY_CANON {
+                store
+                    .backend()
+                    .commit(
+                        &[],
+                        &[CommitOp::PutNode {
+                            id: Some(id.into()),
+                            tags: vec!["system".into(), "auth:pin".into()],
+                            owner: "human:alice".into(),
+                            body: json!({ "owner_login": "alice@example.com" }),
+                        }],
+                    )
+                    .unwrap();
+            }
+        }
+        for who in denied_callers {
+            for target in STORE_ONLY_IDS {
+                let target_key = format!("node:{}", target.trim());
+                for (op_name, op) in make_ops(target) {
+                    recorded_keys.lock().unwrap().clear();
+                    let err = rbac
+                        .validate_commit(who, &[op], &json!({}), &sf)
+                        .await
+                        .expect_err(&format!(
+                            "present={present} {who} {op_name} {target:?}"
+                        ));
+                    assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{who} {op_name}: {err}");
+                    assert!(
+                        !recorded_keys.lock().unwrap().iter().any(|k| k == &target_key),
+                        "present={present} {who} {op_name} {target:?} looked up target"
+                    );
+                    if present {
+                        assert_eq!(
+                            err,
+                            absent_errs[&(who, target, op_name)],
+                            "absent vs present {who} {op_name} {target:?}"
+                        );
+                    } else {
+                        absent_errs.insert((who, target, op_name), err);
+                    }
+                }
+            }
+        }
+        // STORE_PRINCIPAL succeeds across all 5 ops, including PutNode with owner "human:alice".
+        for target in STORE_ONLY_IDS {
+            for (op_name, op) in make_ops(target) {
+                rbac.validate_commit(STORE_PRINCIPAL, &[op], &json!({}), &sf)
+                    .await
+                    .unwrap_or_else(|e| panic!("store present={present} {op_name} {target:?}: {e}"));
+            }
+        }
+    }
+
+    // 3. store:meta stays Owner/store/system-writable; denied to Admin/Member/Guest/agent:*/"STORE".
+    for allowed in ["human:alice", STORE_PRINCIPAL, "system"] {
+        rbac.validate_commit(
+            allowed,
+            &[CommitOp::PatchNode {
+                id: STORE_META_NODE_ID.into(),
+                patch: json!({ "note": allowed }),
+                actor: OMITTED_ACTOR.into(),
+            }],
+            &json!({}),
+            &sf,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("store:meta {allowed}: {e}"));
+    }
+    for denied in ["human:bob", "human:carol", "human:dave", "agent:lead", "agent:alice--bot", "STORE"] {
+        let err = rbac
+            .validate_commit(
+                denied,
+                &[CommitOp::PatchNode {
+                    id: STORE_META_NODE_ID.into(),
+                    patch: json!({ "note": denied }),
+                    actor: OMITTED_ACTOR.into(),
+                }],
+                &json!({}),
+                &sf,
+            )
+            .await
+            .expect_err(&format!("store:meta {denied} must fail"));
+        assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{denied}: {err}");
+    }
+
+    // 4. Non-matching IDs and `store:team-a` tags stay untouched; SingleUser human:owner is denied
+    //    on non-meta store:* while allowed on store:meta.
+    for (who, id) in [("agent:lead", "storefront:1"), ("human:carol", "my-store:1")] {
+        rbac.validate_commit(
+            who,
+            &[CommitOp::PutNode {
+                id: Some(id.into()),
+                tags: vec!["note".into(), "store:team-a".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "ok": true }),
+            }],
+            &json!({}),
+            &sf,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{who} {id}: {e}"));
+    }
+    rbac.validate_commit(
+        "human:alice",
+        &[CommitOp::PutNode {
+            id: Some("policy:store.settings".into()),
+            tags: vec!["policy".into()],
+            owner: OMITTED_ACTOR.into(),
+            body: json!({ "display_name": "Team" }),
+        }],
+        &json!({}),
+        &sf,
+    )
+    .await
+    .expect("owner writes policy:store.settings");
+
+    let su_rbac = Rbac::new(RbacConfig::default());
+    for target in STORE_ONLY_IDS {
+        for (op_name, op) in make_ops(target) {
+            let err = su_rbac
+                .validate_commit("human:owner", &[op], &json!({}), &None)
+                .await
+                .expect_err(&format!("SU human:owner {op_name} {target:?}"));
+            assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{op_name} {target:?}: {err}");
+        }
+    }
+    su_rbac
+        .validate_commit(
+            "human:owner",
+            &[CommitOp::PatchNode {
+                id: STORE_META_NODE_ID.into(),
+                patch: json!({ "profile": "personal" }),
+                actor: OMITTED_ACTOR.into(),
+            }],
+            &json!({}),
+            &None,
+        )
+        .await
+        .expect("SU human:owner writes store:meta");
+}

@@ -1414,16 +1414,7 @@ async fn run_heartbeat_skips_unwired_ephemeral_watched_and_non_prompt_runs() {
         EngineCommand::Run { prompt: None, keep_alive: false, idle_timeout_ms: None },
         EngineCommand::Run { prompt: Some("   ".into()), keep_alive: false, idle_timeout_ms: None },
         EngineCommand::Run { prompt: Some("hi".into()), keep_alive: true, idle_timeout_ms: None },
-        EngineCommand::Emit {
-            kind: Some("ping".into()),
-            payload: None,
-            target: None,
-            targets: vec![],
-            priority: 0,
-            delay_ms: None,
-            bearer_token_env: None,
-            stdio: false,
-        },
+        EngineCommand::Serve { command: None, http: None, unix: None, bearer_token_env: None },
     ];
     for cmd in &other_cmds {
         assert!(start_run_heartbeat(cmd, &mut ctx, &valid_w).is_none(), "cmd={cmd:?}");
@@ -1516,7 +1507,7 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
         "worker",
         "--config",
         &cfg_path.to_string_lossy(),
-        "--store",
+        "--state",
         &db_path.to_string_lossy(),
         "-p",
         "run slow work",
@@ -2382,9 +2373,9 @@ fn register_for_run_fail_closed_zero_writes_and_reg_false() {
     assert_eq!(fail_backend.subscribe_all_count.load(Ordering::Acquire), 0);
     assert_eq!(fail_backend.events_since_count.load(Ordering::Acquire), 0);
 
-    // 4. `reg = false` (`EngineCommand::Emit` & non-registering runs) skips both supervisor and spec registration.
-    let emit_cli = AgentCli::parse_from(["imp", "emit", "--kind", "ping"]);
-    for cli in [&emit_cli, &serve_cli] {
+    // 4. `reg = false` (non-registering runs) skips both supervisor and spec registration.
+    let run_cli = AgentCli::parse_from(["imp", "run", "-p", "ping"]);
+    for cli in [&run_cli, &serve_cli] {
         let nr_backend = Arc::new(ControlledStoreBackend::new(None));
         let nr_store = Store::from_backend(nr_backend.clone());
         let nr_w = StoreWireResult {

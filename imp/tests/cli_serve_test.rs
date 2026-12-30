@@ -274,41 +274,22 @@ async fn serve_with_net_events_http_listen_in_config_does_not_double_bind() {
         }
         sleep(Duration::from_millis(25)).await;
     }
-    let out = if connected {
-        let (h, st, target) =
-            (tmp.path().to_path_buf(), tmp.path().join("state"), format!("http://{addr}/events"));
-        Some(
-            tokio::task::spawn_blocking(move || {
-                let out = agent_cmd(&h, &st)
-                    .env("IMP_TEST_EMIT_BEARER", "tok-cfg")
-                    .args([
-                        "--config",
-                        &cfg.display().to_string(),
-                        "--output-format",
-                        "json",
-                        "emit",
-                        "--kind",
-                        "external",
-                        "--payload",
-                        r#"{"source":"cli","text":"ping"}"#,
-                        "--target",
-                        &target,
-                        "--bearer-token-env",
-                        "IMP_TEST_EMIT_BEARER",
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(
-                    out.status.success(),
-                    "emit failed: stdout={} stderr={}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                out
-            })
+    let emitted = if connected {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("http://{addr}/events"))
+            .bearer_auth("tok-cfg")
+            .json(&serde_json::json!({
+                "kind": "external",
+                "payload": {"source": "cli", "text": "ping"},
+            }))
+            .send()
             .await
-            .unwrap(),
-        )
+            .expect("POST /events");
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert!(status.is_success(), "POST /events failed: status={status} body={body}");
+        Some(serde_json::from_str::<serde_json::Value>(&body).unwrap())
     } else {
         None
     };
@@ -326,7 +307,7 @@ async fn serve_with_net_events_http_listen_in_config_does_not_double_bind() {
         connected,
         "expected /events server on {addr} without EADDRINUSE; serve result={res:?}"
     );
-    let emitted: serde_json::Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+    let emitted = emitted.unwrap();
     assert_eq!(emitted["ok"], serde_json::json!(true), "unexpected emit resp: {emitted:?}");
     assert!(
         saw_ping.load(std::sync::atomic::Ordering::Acquire),

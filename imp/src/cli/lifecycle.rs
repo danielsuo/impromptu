@@ -104,7 +104,7 @@ pub enum ServeSubcommand {
         feature = "pkg-swarm",
     ))]
     State(Box<ServeStateArgs>),
-    /// Run the standalone State server (needs store).
+    /// Run the standalone State server (needs state).
     #[cfg(not(all(
         feature = "pkg-store",
         feature = "pkg-store-http",
@@ -113,7 +113,7 @@ pub enum ServeSubcommand {
         feature = "pkg-swarm",
     )))]
     State(DisabledCommandArgs),
-    /// Run the standalone web UI server (embedded `--store <PATH>` or static `--endpoint <ID=URL>`).
+    /// Run the standalone web UI server (embedded `--state <PATH>` or static `--endpoint <ID=URL>`).
     Ui(Box<ServeUiArgs>),
     /// Run a standalone outbound-only agent peer against State servers.
     #[cfg(all(
@@ -201,7 +201,7 @@ impl ServeUiArgs {
     }
 
     /// Converts into [`UiCliArgs`], merging validated `--endpoint <ID=URL>` entries into the
-    /// static-host endpoint list while rejecting mixed embedded `--store <PATH>` + `--endpoint`.
+    /// static-host endpoint list while rejecting mixed embedded `--state <PATH>` + `--endpoint`.
     pub fn to_ui_cli_args(&self) -> Result<UiCliArgs, String> {
         let mut out = self.ui.clone();
         if self.endpoint.is_empty() {
@@ -221,7 +221,7 @@ impl ServeUiArgs {
             })
         {
             return Err(
-                "--store <PATH> cannot be combined with --endpoint <ID=URL> on static `imp serve ui`"
+                "--state <PATH> cannot be combined with --endpoint <ID=URL> on static `imp serve ui`"
                     .into(),
             );
         }
@@ -377,14 +377,14 @@ pub fn run_serve_state_service(
     let cfg_file = super::setup::resolve_config_file(&env, opts.config.as_deref())?;
     let mut argv = vec!["serve".to_string(), "state".to_string()];
     push_opt_path(&env, &mut argv, "--config", Some(&cfg_file))?;
-    // Emit `--store` only when explicitly passed so `[store]` in `config.toml` (e.g. Postgres
+    // Emit `--state` only when explicitly passed so `[store]` in `config.toml` (e.g. Postgres
     // or a plugin backend) and `--backend` / `--database-url*` are never silently overridden
     // to local SQLite by `infer_http_backend_kind`.
     if let Some(explicit_store) = opts.store.as_deref() {
         let hints = super::setup::read_existing_hints(&cfg_file)?;
         let store_file =
             super::setup::resolve_store_file(&env, Some(explicit_store), hints.as_ref())?;
-        push_opt_path(&env, &mut argv, "--store", Some(&store_file))?;
+        push_opt_path(&env, &mut argv, "--state", Some(&store_file))?;
     }
     push_opt_str(&mut argv, "--principal", opts.principal.as_deref());
     push_opt_path(&env, &mut argv, "--listen", st.listen.as_deref())?;
@@ -443,7 +443,7 @@ pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Res
     if args.is_static_mode() {
         if opts.store.is_some() || !opts.stores.is_empty() {
             return Err(
-                "root --store / --stores cannot be combined with static `imp serve ui`; use `--endpoint <ID=URL>`"
+                "root --state / --states cannot be combined with static `imp serve ui`; use `--endpoint <ID=URL>`"
                     .into(),
             );
         }
@@ -457,12 +457,12 @@ pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Res
             argv.push("--allow-remote".into());
         }
         for s in &ui.store {
-            push_opt_str(&mut argv, "--store", Some(s));
+            push_opt_str(&mut argv, "--endpoint", Some(s));
         }
         for ep in &args.endpoint {
             push_opt_str(&mut argv, "--endpoint", Some(ep));
         }
-        push_opt_str(&mut argv, "--default-store", ui.default_store.as_deref());
+        push_opt_str(&mut argv, "--default-state", ui.default_store.as_deref());
         push_opt_path(&env, &mut argv, "--ui-dir", ui.ui_dir.as_deref())?;
         if ui.same_origin_proxy {
             argv.push("--same-origin-proxy".into());
@@ -482,7 +482,7 @@ pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Res
         let store_src = opts.store.as_deref().or_else(|| ui.legacy_store_path());
         embedded_store_src = store_src.map(Path::to_path_buf);
         let store_file = super::setup::resolve_store_file(&env, store_src, hints.as_ref())?;
-        push_opt_path(&env, &mut argv, "--store", Some(&store_file))?;
+        push_opt_path(&env, &mut argv, "--state", Some(&store_file))?;
         push_opt_str(&mut argv, "--bind", Some(&ui.bind));
         argv.push("--port".into());
         argv.push(ui.port.to_string());
@@ -545,7 +545,7 @@ pub fn run_serve_agent_service(
     }
     if ag.store_url.is_none() && ag.store_url_file.is_none() && ag.stores_config.is_none() {
         return Err(
-            "`imp serve agent --service` requires `--store-url`, `--store-url-file`, or `--stores-config`"
+            "`imp serve agent --service` requires `--state-url`, `--state-url-file`, or `--states-config`"
                 .into(),
         );
     }
@@ -554,18 +554,18 @@ pub fn run_serve_agent_service(
     let cfg_file = super::setup::resolve_config_file(&env, opts.config.as_deref())?;
     let mut argv = vec!["serve".to_string(), "agent".to_string()];
     push_opt_path(&env, &mut argv, "--config", Some(&cfg_file))?;
-    push_opt_str(&mut argv, "--store-url", ag.store_url.as_deref());
-    push_opt_path(&env, &mut argv, "--store-url-file", ag.store_url_file.as_deref())?;
-    push_opt_path(&env, &mut argv, "--store-password-file", ag.store_password_file.as_deref())?;
-    push_opt_str(&mut argv, "--store-token-env", ag.store_token_env.as_deref());
-    push_opt_str(&mut argv, "--store-uid", ag.store_uid.as_deref());
+    push_opt_str(&mut argv, "--state-url", ag.store_url.as_deref());
+    push_opt_path(&env, &mut argv, "--state-url-file", ag.store_url_file.as_deref())?;
+    push_opt_path(&env, &mut argv, "--state-password-file", ag.store_password_file.as_deref())?;
+    push_opt_str(&mut argv, "--state-token-env", ag.store_token_env.as_deref());
+    push_opt_str(&mut argv, "--state-uid", ag.store_uid.as_deref());
     for s in &ag.secondary_stores {
-        push_opt_str(&mut argv, "--secondary-store", Some(s));
+        push_opt_str(&mut argv, "--secondary-state", Some(s));
     }
     for s in &ag.secondary_token_envs {
         push_opt_str(&mut argv, "--secondary-token-env", Some(s));
     }
-    push_opt_path(&env, &mut argv, "--stores-config", ag.stores_config.as_deref())?;
+    push_opt_path(&env, &mut argv, "--states-config", ag.stores_config.as_deref())?;
     push_opt_str(&mut argv, "--name", ag.name.as_deref());
     push_opt_str(&mut argv, "--role", ag.role.as_deref().or(global_role));
     if ag.allow_insecure_http {
@@ -645,7 +645,7 @@ pub async fn run_up_command(
         let setup_args = SetupArgs {
             command: None,
             port,
-            url: None,
+            url: args.url.clone(),
             non_interactive: args.non_interactive,
             no_wait: args.non_interactive,
             qr: false,
@@ -654,11 +654,24 @@ pub async fn run_up_command(
         return run_setup_args(&setup_args, cfg, store, principal, fmt, ui).await;
     }
 
+    if args.init_only && !args.tailscale && !args.pair {
+        let port = validate_nonzero_port(args.port, "--init-only")?;
+        return run_setup_command(
+            &SetupCommand::Init { port, dry_run: args.dry_run },
+            cfg,
+            store,
+            principal,
+            fmt,
+            ui,
+        )
+        .await;
+    }
+
     let https_port = args.https_port.unwrap_or(DEFAULT_HTTPS_PORT);
     if args.service {
         if args.data_dir.is_some() {
             return Err(
-                "`imp up --service` does not accept `--data-dir`; set `XDG_STATE_HOME` or `--store` to choose the service state directory"
+                "`imp up --service` does not accept `--data-dir`; set `XDG_STATE_HOME` or `--state` to choose the service state directory"
                     .into(),
             );
         }
@@ -688,6 +701,7 @@ pub async fn run_up_command(
                         port,
                         https_port,
                         pair: args.pair,
+                        force: args.force,
                         dry_run: args.dry_run,
                         ..Default::default()
                     },
@@ -744,7 +758,7 @@ pub async fn run_up_command(
                     port,
                     https_port,
                     pair: args.pair,
-                    force: false,
+                    force: args.force,
                     status: false,
                     off: false,
                     dry_run: args.dry_run,
@@ -768,24 +782,25 @@ pub async fn run_up_command(
         } else {
             args.port
         };
-        let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
-        let already_live = probe_supervisor_status(&layout.supervise_sock).await.is_some();
-        if !already_live && !args.dry_run {
-            let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
-            runner.detach = true;
-            if as_json {
-                let _ = runner.spawn_detached_until_ready()?;
-            } else {
-                runner.run().await?;
-            }
-        }
         if args.tailscale {
+            if !args.dry_run && !args.init_only {
+                let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
+                if probe_supervisor_status(&layout.supervise_sock).await.is_none() {
+                    let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+                    runner.detach = true;
+                    if as_json {
+                        let _ = runner.spawn_detached_until_ready()?;
+                    } else {
+                        runner.run().await?;
+                    }
+                }
+            }
             return run_setup_command(
                 &SetupCommand::Tailscale {
                     port,
                     https_port,
                     pair: args.pair,
-                    force: false,
+                    force: args.force,
                     status: false,
                     off: false,
                     dry_run: args.dry_run,
@@ -797,6 +812,17 @@ pub async fn run_up_command(
                 ui,
             )
             .await;
+        }
+        let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
+        let already_live = probe_supervisor_status(&layout.supervise_sock).await.is_some();
+        if !already_live && !args.dry_run && !args.init_only {
+            let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+            runner.detach = true;
+            if as_json {
+                let _ = runner.spawn_detached_until_ready()?;
+            } else {
+                runner.run().await?;
+            }
         }
         if args.dry_run {
             if as_json {
@@ -1327,7 +1353,7 @@ pub struct StatusArgs {
     /// Legacy positional installed package filter (kept for CL 1 `imp status <pkg>` parity).
     #[arg(hide = true)]
     pub target: Option<String>,
-    /// Run full secret-store and plugin `[setup]` readiness checks (same as `imp doctor`).
+    /// Run full secret-store and package `[setup]` readiness checks.
     #[arg(long)]
     pub check: bool,
     /// Run readiness checks and exit non-zero on any unready enabled package.

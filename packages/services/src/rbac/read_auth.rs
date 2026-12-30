@@ -1478,6 +1478,9 @@ fn is_guest_restricted_owner_fallback_id(id: &str, principal: &str) -> bool {
     {
         return true;
     }
+    if clean.starts_with("store:") && clean != STORE_META_NODE_ID {
+        return true;
+    }
     if clean.starts_with("state:") {
         return !parse_actor_state_node_id(clean)
             .is_some_and(|(actor, key)| !key.is_empty() && actor == principal);

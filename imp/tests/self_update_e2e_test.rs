@@ -1185,7 +1185,7 @@ async fn t_upd_02_and_09_live_triad_staging_canary_isolation_and_rollback() {
     common::write_executable(
         &bad_canary,
         &format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"store\" ]; then\n    echo 'canary store crash' >&2\n    exit 1\n  fi\ndone\nexec \"{}\" \"$@\"\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"state\" ]; then\n    echo 'canary store crash' >&2\n    exit 1\n  fi\ndone\nexec \"{}\" \"$@\"\n",
             imp_bin.display()
         ),
     );

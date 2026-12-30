@@ -562,7 +562,7 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
     baseUrl = `http://127.0.0.1:${port}`;
     srv = spawn(
       IMP_BIN,
-      ['ui', '--config', cfgPath, '--store', storePath, '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
+      ['serve', 'ui', '--config', cfgPath, '--state', storePath, '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
       { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     srv.stdout?.on('data', (c: Buffer) => { srvLog += c.toString('utf8'); });

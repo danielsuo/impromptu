@@ -52,7 +52,7 @@ fn imp_secret_set_strictly_rejects_value_in_argv() {
         &["imp", "pkg", "setup", "claude", "--uninstall", "claude", "--yes"][..],
         &["imp", "pkg", "setup", "claude", "--verify", "--json"][..],
         &["imp", "pkg", "setup", "claude", "--verify", "--key", "ANTHROPIC_API_KEY"][..],
-        &["imp", "doctor", "--strict", "--json"][..],
+        &["imp", "status", "--check", "--strict", "--json"][..],
     ] {
         assert!(
             AgentCli::try_parse_from(valid).is_ok(),
@@ -167,14 +167,14 @@ description = "Sample API key"
     //    `imp plugin status` alias exits non-zero as an unknown subcommand.
     let removed = run_imp(&home, &bin_dir, &cfg_path, &["plugin", "status", "sample", "--json"], None);
     assert!(!removed.status.success(), "removed `imp plugin status` must fail cleanly");
-    let out = run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--plugin", "sample", "--json"], None);
+    let out = run_imp(&home, &bin_dir, &cfg_path, &["status", "--check", "--pkg", "sample", "--json"], None);
     assert!(out.status.success(), "pkg status failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(
         String::from_utf8_lossy(&out.stderr).trim().is_empty(),
         "unexpected stderr on `imp pkg status`: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let st_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let st_json: Value = serde_json::from_slice::<Value>(&out.stdout).unwrap()["doctor"].clone();
     assert!(st_json.get("secret_store").is_some(), "missing secret_store: {st_json}");
     let sample_st = st_json
         .get("plugins")
@@ -187,7 +187,7 @@ description = "Sample API key"
 
     // 2. `imp doctor --plugin sample --strict --json` exits non-zero while `sample` is not Ready.
     let doc_pre =
-        run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--plugin", "sample", "--strict", "--json"], None);
+        run_imp(&home, &bin_dir, &cfg_path, &["status", "--check", "--strict", "--pkg", "sample", "--json"], None);
     assert!(!doc_pre.status.success(), "doctor --strict must fail when setup incomplete");
     let status_check_strict = run_imp(
         &home,
@@ -292,11 +292,11 @@ description = "Sample API key"
 
     // 6. `imp pkg status sample --json` -> `ready` & `imp doctor --plugin sample --strict --json`
     //    exits 0 with 0600 vault!
-    let ready = run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--plugin", "sample", "--json"], None);
+    let ready = run_imp(&home, &bin_dir, &cfg_path, &["status", "--check", "--pkg", "sample", "--json"], None);
     assert!(ready.status.success());
     let ready_str = String::from_utf8_lossy(&ready.stdout);
     assert!(!ready_str.contains(secret));
-    let ready_json: Value = serde_json::from_str(&ready_str).unwrap();
+    let ready_json: Value = serde_json::from_str::<Value>(&ready_str).unwrap()["doctor"].clone();
     let sample_ready = ready_json
         .get("plugins")
         .and_then(Value::as_array)
@@ -306,21 +306,21 @@ description = "Sample API key"
     assert_eq!(sample_ready["state"], "ready", "unexpected ready json: {ready_json}");
 
     let doc_ok =
-        run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--plugin", "sample", "--strict", "--json"], None);
+        run_imp(&home, &bin_dir, &cfg_path, &["status", "--check", "--strict", "--pkg", "sample", "--json"], None);
     assert!(
         doc_ok.status.success(),
         "doctor --strict failed on Ready plugin: out={} err={}",
         String::from_utf8_lossy(&doc_ok.stdout),
         String::from_utf8_lossy(&doc_ok.stderr)
     );
-    let doc_json: Value = serde_json::from_slice(&doc_ok.stdout).unwrap();
+    let doc_json: Value = serde_json::from_slice::<Value>(&doc_ok.stdout).unwrap()["doctor"].clone();
     let vault_path = doc_json["secret_store"]["vault_path"].as_str().expect("vault_path");
     assert_eq!(fs::metadata(vault_path).unwrap().permissions().mode() & 0o777, 0o600);
     assert!(!String::from_utf8_lossy(&fs::read(vault_path).unwrap()).contains(secret));
 
     // Loosening vault mode to 0644 makes `imp doctor` exit non-zero immediately; restoring heals.
     fs::set_permissions(vault_path, fs::Permissions::from_mode(0o644)).unwrap();
-    let doc_bad = run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--plugin", "sample", "--json"], None);
+    let doc_bad = run_imp(&home, &bin_dir, &cfg_path, &["status", "--check", "--pkg", "sample", "--json"], None);
     assert!(!doc_bad.status.success(), "doctor must fail when vault permissions are 0644");
     fs::set_permissions(vault_path, fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -411,7 +411,7 @@ validate = { kind = "http_get", url = "https://api.example.com/v1/models", heade
     fs::write(&cfg_path, format!("[plugins]\npaths = [{:?}]\n", pdir.display().to_string())).unwrap();
 
     // Default-OFF provider passes `imp doctor --strict` with zero issues.
-    let doc = run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--strict", "--json"], None);
+    let doc = run_imp(&home, &bin_dir, &cfg_path, &["status", "--check", "--strict", "--json"], None);
     assert!(doc.status.success(), "stderr={}", String::from_utf8_lossy(&doc.stderr));
 
     // Text output shows declarative steps, console URL, format hint, and find/update copy.
@@ -540,9 +540,9 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
     }
 
     // Default-OFF builtins pass `imp doctor --strict --json` with zero issues.
-    let doc_off = run_hermetic(&["doctor", "--strict", "--json"], None);
+    let doc_off = run_hermetic(&["status", "--check", "--strict", "--json"], None);
     assert!(doc_off.status.success(), "stderr={}", String::from_utf8_lossy(&doc_off.stderr));
-    let doc_off_v: Value = serde_json::from_slice(&doc_off.stdout).unwrap();
+    let doc_off_v: Value = serde_json::from_slice::<Value>(&doc_off.stdout).unwrap()["doctor"].clone();
     assert_eq!(doc_off_v["ok"], true);
     assert_eq!(doc_off_v["unready_enabled"], serde_json::json!([]));
     let names: Vec<&str> = doc_off_v["plugins"]
@@ -557,9 +557,9 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
 
     // Enabling builtin `gemini` without a key fails `imp doctor --strict --json`.
     fs::write(&cfg_path, "[plugins.gemini]\nenabled = true\n").unwrap();
-    let doc_missing = run_hermetic(&["doctor", "--strict", "--json"], None);
+    let doc_missing = run_hermetic(&["status", "--check", "--strict", "--json"], None);
     assert!(!doc_missing.status.success(), "expected strict doctor failure for unready gemini");
-    let doc_missing_v: Value = serde_json::from_slice(&doc_missing.stdout).unwrap();
+    let doc_missing_v: Value = serde_json::from_slice::<Value>(&doc_missing.stdout).unwrap()["doctor"].clone();
     assert_eq!(doc_missing_v["ok"], false);
     assert_eq!(doc_missing_v["unready_enabled"], serde_json::json!(["gemini"]));
 
@@ -581,7 +581,7 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
     );
 
     // With `GEMINI_API_KEY` stored, `imp doctor --strict --json` succeeds again.
-    let doc_ready = run_hermetic(&["doctor", "--strict", "--json"], None);
+    let doc_ready = run_hermetic(&["status", "--check", "--strict", "--json"], None);
     assert!(doc_ready.status.success(), "stderr={}", String::from_utf8_lossy(&doc_ready.stderr));
 }
 

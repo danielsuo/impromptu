@@ -806,19 +806,22 @@ async fn overlay_owner_gate_and_step_5c_rollback_hold() {
 #[test]
 fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
     let root = AgentCli::command();
-    assert!(root.find_subcommand("store").is_some(), "backward-compat store preserved");
-    assert!(root.find_subcommand("state").is_some(), "new imp state present");
     assert!(root.find_subcommand("pkg").is_some(), "new imp pkg present");
-    for removed in ["install", "uninstall", "init", "repl", "flywheel"] {
+    for removed in [
+        "install", "uninstall", "init", "repl", "flywheel",
+        "store", "state", "setup", "doctor", "scope", "ui", "agent", "emit", "internal",
+    ] {
         assert!(root.find_subcommand(removed).is_none(), "removed top-level `imp {removed}` still present");
     }
     assert!(root.find_subcommand("status").is_some(), "imp status present");
+    assert!(root.find_subcommand("serve").and_then(|s| s.find_subcommand("state")).is_some());
 
-    let store_cli = AgentCli::try_parse_from(["imp", "store", "--listen", "/tmp/s.sock"]).unwrap();
-    assert!(matches!(store_cli.command, Some(EngineCommand::Store(_))));
-
-    let state_cli = AgentCli::try_parse_from(["imp", "state", "--listen", "/tmp/s.sock"]).unwrap();
-    assert!(matches!(state_cli.command, Some(EngineCommand::State(_))));
+    let state_cli = AgentCli::try_parse_from(["imp", "serve", "state", "--listen", "/tmp/s.sock"]).unwrap();
+    assert!(matches!(
+        state_cli.command,
+        Some(EngineCommand::Serve { command: Some(ref sub), .. })
+            if matches!(sub.as_ref(), impromptu::ServeSubcommand::State(_))
+    ));
 
     let inst_cli = AgentCli::try_parse_from(["imp", "pkg", "install", "./race.tar.gz", "--yes"]).unwrap();
     assert!(matches!(inst_cli.command, Some(EngineCommand::Pkg { command: PkgCommand::Install(ref a) }) if a.yes && a.source == "./race.tar.gz"));
@@ -1241,6 +1244,7 @@ fn spawn_static_ui_host(tmp_root: &Path, ui_dir: &Path) -> (ChildGuard, String) 
         .args([
             "--output-format",
             "json",
+            "serve",
             "ui",
             "--listen",
             "127.0.0.1:0",

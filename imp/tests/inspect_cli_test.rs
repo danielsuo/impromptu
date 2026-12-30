@@ -790,7 +790,7 @@ fn inspect_efficiency_emits_canonical_health_report_and_respects_check_and_ratch
         .args([
             "inspect",
             "efficiency",
-            "--store",
+            "--state",
             &store_str,
             "--now-ms",
             "1800000000000",
@@ -804,7 +804,7 @@ fn inspect_efficiency_emits_canonical_health_report_and_respects_check_and_ratch
         .args([
             "inspect",
             "efficiency",
-            "--store",
+            "--state",
             &store_str,
             "--now-ms",
             "1800000000000",
@@ -827,7 +827,7 @@ fn inspect_efficiency_emits_canonical_health_report_and_respects_check_and_ratch
         .args([
             "inspect",
             "efficiency",
-            "--store",
+            "--state",
             &store_str,
             "--now-ms",
             "1800000000000",
@@ -872,7 +872,7 @@ fn inspect_efficiency_emits_canonical_health_report_and_respects_check_and_ratch
         .args([
             "inspect",
             "efficiency",
-            "--store",
+            "--state",
             &store_str,
             "--check",
             "--ratchet",

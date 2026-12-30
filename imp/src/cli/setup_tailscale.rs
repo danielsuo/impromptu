@@ -65,7 +65,7 @@ impl Default for TailscaleOpts {
     }
 }
 
-/// Summary of `imp setup tailscale`. Never contains raw secret values; `updated_keys` lists
+/// Summary of `imp up --tailscale`. Never contains raw secret values; `updated_keys` lists
 /// dotted TOML key names only (e.g. `"ui.auth_token"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TailscaleReport {
@@ -93,7 +93,7 @@ pub struct TailscaleReport {
     pub warning: Option<String>,
 }
 
-/// Read-only audit summary returned by `imp setup tailscale --status [--json]`.
+/// Read-only audit summary returned by `imp status [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TailscaleStatusReport {
     pub state: String,
@@ -126,7 +126,7 @@ pub struct TailscaleStatusReport {
     pub hints: Vec<String>,
 }
 
-/// Teardown summary returned by `imp setup tailscale --off [--https-port <PORT>] [--json]`.
+/// Teardown summary returned by `imp down --tailscale-off [--https-port <PORT>] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TailscaleOffReport {
     pub dry_run: bool,
@@ -624,13 +624,13 @@ fn tailscale_missing_error(env: &SetupEnv, port: u16) -> String {
                 format!(
                     "tailscale CLI was not found in PATH, but {app} is installed. \
                      Enable CLI integration in Tailscale.app settings (or symlink {app}/Contents/MacOS/Tailscale into /usr/local/bin/tailscale), \
-                     authenticate with 'tailscale up', then re-run 'imp setup tailscale --port {port}'."
+                     authenticate with 'tailscale up', then re-run 'imp up --tailscale --port {port}'."
                 )
             } else {
                 format!(
                     "tailscale CLI was not found in PATH. Install Tailscale from https://tailscale.com/download/mac \
                      (or run 'brew install --cask tailscale' and enable the CLI in Tailscale settings), \
-                     authenticate with 'tailscale up', then re-run 'imp setup tailscale --port {port}'."
+                     authenticate with 'tailscale up', then re-run 'imp up --tailscale --port {port}'."
                 )
             }
         }
@@ -638,7 +638,7 @@ fn tailscale_missing_error(env: &SetupEnv, port: u16) -> String {
             "tailscale CLI was not found in PATH. Install Tailscale from https://tailscale.com/download/linux \
              using your distribution's package repository, start and authenticate with \
              'sudo systemctl enable --now tailscaled && sudo tailscale up', \
-             then re-run 'imp setup tailscale --port {port}'."
+             then re-run 'imp up --tailscale --port {port}'."
         ),
     }
 }
@@ -1280,7 +1280,7 @@ async fn query_tailscale_status(
         };
         return Err(format!(
             "Tailscale is unavailable or daemon stopped ({suffix}). {daemon_hint}, \
-             then re-run 'imp setup tailscale --port {port}'."
+             then re-run 'imp up --tailscale --port {port}'."
         ));
     }
 
@@ -1299,34 +1299,34 @@ async fn query_tailscale_status(
         TailscaleBackendState::NeedsLogin | TailscaleBackendState::NoState => {
             return Err(format!(
                 "Tailscale is installed but not logged in (state: {}). \
-                 Run '{up_cmd}' to authenticate{auth_suffix}, then re-run 'imp setup tailscale --port {port}'.",
+                 Run '{up_cmd}' to authenticate{auth_suffix}, then re-run 'imp up --tailscale --port {port}'.",
                 status.backend_state.trim()
             ));
         }
         TailscaleBackendState::Stopped => {
             return Err(format!(
                 "Tailscale is currently stopped. Run '{up_cmd}' to connect{auth_suffix}, \
-                 then re-run 'imp setup tailscale --port {port}'."
+                 then re-run 'imp up --tailscale --port {port}'."
             ));
         }
         TailscaleBackendState::NeedsMachineAuth => {
             return Err(format!(
                 "Tailscale device requires admin approval (state: NeedsMachineAuth). \
                  Approve this machine at https://login.tailscale.com/admin/machines, \
-                 then re-run 'imp setup tailscale --port {port}'."
+                 then re-run 'imp up --tailscale --port {port}'."
             ));
         }
         TailscaleBackendState::Starting => {
             return Err(format!(
                 "Tailscale daemon is still starting. Wait a moment, check 'tailscale status', \
-                 and re-run 'imp setup tailscale --port {port}'."
+                 and re-run 'imp up --tailscale --port {port}'."
             ));
         }
         TailscaleBackendState::Other(state) => {
             let label = if state.is_empty() { "unknown" } else { state };
             return Err(format!(
                 "Tailscale is not ready (state: {label}). Run '{up_cmd}' and check 'tailscale status'{auth_suffix}, \
-                 then re-run 'imp setup tailscale --port {port}'."
+                 then re-run 'imp up --tailscale --port {port}'."
             ));
         }
     }
@@ -1334,7 +1334,7 @@ async fn query_tailscale_status(
     if is_key_expired_now(&status) {
         return Err(format!(
             "Tailscale node key has expired. Run '{up_cmd}' to re-authenticate{auth_suffix}, \
-             then re-run 'imp setup tailscale --port {port}'."
+             then re-run 'imp up --tailscale --port {port}'."
         ));
     }
 
@@ -1342,7 +1342,7 @@ async fn query_tailscale_status(
         return Err(format!(
             "Tailnet Lock is enabled and this host's node key is unsigned ({node_key}). \
              On a signing device, run 'tailscale lock sign {node_key}', \
-             then re-run 'imp setup tailscale --port {port}'."
+             then re-run 'imp up --tailscale --port {port}'."
         ));
     }
 
@@ -1354,7 +1354,7 @@ async fn query_tailscale_status(
     {
         return Err(format!(
             "MagicDNS is disabled on this tailnet. Enable MagicDNS and HTTPS Certificates at \
-             https://login.tailscale.com/admin/dns, then re-run 'imp setup tailscale --port {port}'."
+             https://login.tailscale.com/admin/dns, then re-run 'imp up --tailscale --port {port}'."
         ));
     }
 
@@ -1362,7 +1362,7 @@ async fn query_tailscale_status(
         format!(
             "Tailscale is connected, but no MagicDNS hostname (Self.DNSName) was reported. \
              Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns, \
-             then re-run 'imp setup tailscale --port {port}'."
+             then re-run 'imp up --tailscale --port {port}'."
         )
     })?;
 
@@ -1374,7 +1374,7 @@ async fn query_tailscale_status(
             return Err(format!(
                 "Tailscale HTTPS Certificates are disabled on this tailnet (CertDomains does not include '{dns_name}'). \
                  Enable HTTPS Certificates at https://login.tailscale.com/admin/dns, \
-                 then re-run 'imp setup tailscale --port {port}'."
+                 then re-run 'imp up --tailscale --port {port}'."
             ));
         }
     }
@@ -1875,7 +1875,7 @@ pub async fn setup_tailscale_status(
         .is_some_and(|cfg_url| cfg_url != expected_https_url);
     if report.public_url_drift {
         report.hints.push(format!(
-            "[ui].public_url differs from '{expected_https_url}'; re-run 'imp setup tailscale' to converge."
+            "[ui].public_url differs from '{expected_https_url}'; re-run 'imp up --tailscale' to converge."
         ));
     }
 
@@ -1906,7 +1906,7 @@ pub async fn setup_tailscale_status(
     } else if let Some(ref conflict) = insp.conflict_target {
         report.state = "conflict".into();
         report.hints.push(format!(
-            "Port {https_port} is already mapped to {conflict}; run 'imp setup tailscale --https-port 8443' or '--force'."
+            "Port {https_port} is already mapped to {conflict}; run 'imp up --tailscale --https-port 8443' or '--force'."
         ));
     } else if report.cert_domains_enabled == Some(false) {
         report.state = "certs_disabled".into();
@@ -1914,18 +1914,18 @@ pub async fn setup_tailscale_status(
     } else if insp.same_target_mapped {
         report.state = "active".into();
         if !auth_configured {
-            report.hints.push("Enable [ui].device_auth = true (or run 'imp setup tailscale') before sharing on a tailnet.".into());
+            report.hints.push("Enable [ui].device_auth = true (or run 'imp up --tailscale') before sharing on a tailnet.".into());
         }
         if !trusted_proxies_configured {
-            report.hints.push("Add 127.0.0.1/32 and ::1/128 to [ui].trusted_proxies (or re-run 'imp setup tailscale').".into());
+            report.hints.push("Add 127.0.0.1/32 and ::1/128 to [ui].trusted_proxies (or re-run 'imp up --tailscale').".into());
         }
         if !local_probe.running {
-            report.hints.push("imp ui is not listening on loopback; start it with 'imp setup service' or 'imp ui'.".into());
+            report.hints.push("imp ui is not listening on loopback; start it with 'imp up --service' or 'imp up'.".into());
         }
     } else {
         report.state = "off".into();
         report.hints.push(format!(
-            "Run 'imp setup tailscale --port {port}' to publish over private Tailscale HTTPS."
+            "Run 'imp up --tailscale --port {port}' to publish over private Tailscale HTTPS."
         ));
     }
     Ok(report)
@@ -2118,7 +2118,7 @@ pub async fn setup_tailscale_async(
         return Err(format!(
             "Tailnet Lock is enabled and this host's node key is unsigned ({node_key}). \
              On a signing device, run 'tailscale lock sign {node_key}', \
-             then re-run 'imp setup tailscale --port {port}'."
+             then re-run 'imp up --tailscale --port {port}'."
         ));
     }
     let insp = inspect_serve_config(
@@ -2133,7 +2133,7 @@ pub async fn setup_tailscale_async(
         return Err(format!(
             "Tailscale Funnel is active on HTTPS port {https_port} (public internet exposure). \
              Disable it first with 'tailscale funnel --https={https_port} off' (or explicitly opt in via [ui].allow_funnel = true), \
-             then re-run 'imp setup tailscale'."
+             then re-run 'imp up --tailscale'."
         ));
     }
     if let Some(ref conflict) = insp.conflict_target {
@@ -2141,7 +2141,7 @@ pub async fn setup_tailscale_async(
             let mount = if base_path.is_empty() { "/" } else { &base_path };
             return Err(format!(
                 "Tailscale Serve https:{https_port}{mount} is already mapped to '{conflict}'. \
-                 Refusing to overwrite an existing service: use 'imp setup tailscale --https-port 8443' \
+                 Refusing to overwrite an existing service: use 'imp up --tailscale --https-port 8443' \
                  (or configure a distinct [ui].base_path, or pass --force to replace it)."
             ));
         }
@@ -2180,7 +2180,7 @@ pub async fn setup_tailscale_async(
         let restart_cmd = service_restart_hint(env);
         return Err(format!(
             "refusing to run 'tailscale serve': imp ui on {bind_host}:{port} is currently running without device or token authentication (auth_modes={:?}). \
-             {updated_note} Restart imp ui (e.g. '{restart_cmd}') to apply [ui] authentication, then re-run 'imp setup tailscale --port {port}' (or explicitly set [ui].allow_unauthenticated = true).",
+             {updated_note} Restart imp ui (e.g. '{restart_cmd}') to apply [ui] authentication, then re-run 'imp up --tailscale --port {port}' (or explicitly set [ui].allow_unauthenticated = true).",
             local_probe.auth_modes
         ));
     }
@@ -2250,7 +2250,7 @@ pub async fn setup_tailscale_async(
         }
     } else if opts.pair {
         pair_withheld_reason = Some(format!(
-            "imp ui is not listening on {bind_host}:{port}; pairing QR withheld until HTTPS is reachable. Start the server with 'imp setup service --port {port}' or 'imp ui --port {port}', then run 'imp pair'."
+            "imp ui is not listening on {bind_host}:{port}; pairing QR withheld until HTTPS is reachable. Start the server with 'imp up --service --port {port}' or 'imp up --port {port}', then run 'imp pair'."
         ));
     }
 
@@ -2458,7 +2458,7 @@ pub(crate) async fn run_tailscale_subcommand(
     } else {
         format!(" --https-port {}", report.https_port)
     };
-    println!("[imp-setup] Disable anytime with: imp setup tailscale --off{off_flag}");
+    println!("[imp-setup] Disable anytime with: imp down --tailscale-off{off_flag}");
 
     if opts.pair {
         if let Some(ref reason) = report.pair_withheld_reason {

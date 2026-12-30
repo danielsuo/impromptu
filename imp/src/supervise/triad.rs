@@ -8,7 +8,7 @@ use super::{
     ENV_SUPERVISOR_LOOPBACK_PROXY, ENV_SUPERVISOR_OWNER_TOKEN, ENV_UPGRADE_SUPERVISOR_SOCK,
     MAX_RESTARTS_IN_WINDOW, RESTART_WINDOW, STATE_READYZ_TIMEOUT, UI_READYZ_TIMEOUT,
 };
-use crate::runtime::{write_file_atomic_mode, ChildProcessGroup};
+use crate::runtime::{scrub_std_child_env, write_file_atomic_mode, ChildProcessGroup};
 use impromptu_core::pkg::runtime::is_loopback_host;
 use impromptu_core::tool::ChildStdio;
 use serde_json::{json, Value};
@@ -18,6 +18,56 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+/// Returns `false` only when `imp_bin` is a pre-rename 1-release LKG binary (e.g. `v0.0.2569`)
+/// whose `serve state --help` still advertises `--store` without `--state`, so a live supervisor
+/// rolling back to `slots/lkg/bin/imp` can still pass the older flag names.
+pub(super) fn binary_supports_state_flag(imp_bin: &Path) -> bool {
+    #[cfg(unix)]
+    if let (Ok(cur), Ok(target_meta)) = (std::env::current_exe(), fs::metadata(imp_bin)) {
+        if let Ok(cur_meta) = fs::metadata(cur) {
+            use std::os::unix::fs::MetadataExt;
+            if cur_meta.dev() == target_meta.dev() && cur_meta.ino() == target_meta.ino() {
+                return true;
+            }
+        }
+    }
+    let mut cmd = Command::new(imp_bin);
+    scrub_std_child_env(&mut cmd, &[]);
+    cmd.args(["serve", "state", "--help"])
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut group) = ChildProcessGroup::spawn(cmd, true) else {
+        return true;
+    };
+    let (_, stdout_opt, _) = group.take_std_pipes();
+    let reader = stdout_opt.map(|out| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = String::new();
+            let _ = BufReader::new(out).take(64 * 1024).read_to_string(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let ok = loop {
+        match group.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = group.kill_group();
+                let _ = group.wait();
+                break false;
+            }
+        }
+    };
+    let help = reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    !(ok && help.contains("--store") && !help.contains("--state"))
+}
 
 pub(super) struct ManagedChild {
     pub name: &'static str,
@@ -218,10 +268,12 @@ pub(super) fn spawn_state_process(
     if let Some(ref cfg) = layout.config_path {
         cmd.arg("--config").arg(cfg);
     }
+    let state_flag = if binary_supports_state_flag(imp_bin) { "--state" } else { "--store" };
     cmd.args([
-        "--store",
+        "serve",
+        "state",
+        state_flag,
         &layout.store_path.to_string_lossy(),
-        "store",
         "--http",
         "127.0.0.1:0",
         "--backend",
@@ -273,15 +325,18 @@ pub(super) fn spawn_ui_process(
     if let Some(ref cfg) = layout.config_path {
         cmd.arg("--config").arg(cfg);
     }
+    let default_state_flag =
+        if binary_supports_state_flag(imp_bin) { "--default-state" } else { "--default-store" };
     cmd.args([
         "--output-format",
         "jsonl",
+        "serve",
         "ui",
         "--listen",
         &listen,
-        "--store",
+        "--endpoint",
         &store_kv,
-        "--default-store",
+        default_state_flag,
         "primary",
         "--same-origin-proxy",
     ])
@@ -335,11 +390,14 @@ pub(super) fn spawn_agent_process(
     if let Some(ref cfg) = layout.config_path {
         cmd.arg("--config").arg(cfg);
     }
+    let states_cfg_flag =
+        if binary_supports_state_flag(imp_bin) { "--states-config" } else { "--stores-config" };
     cmd.args([
         "--output-format",
         "jsonl",
+        "serve",
         "agent",
-        "--stores-config",
+        states_cfg_flag,
         &layout.agent_stores_config_path.to_string_lossy(),
         "--name",
         "lead",
@@ -425,4 +483,39 @@ pub(super) fn check_child_exited(
 ) -> Option<(u64, std::process::ExitStatus)> {
     slot.as_mut()
         .and_then(|c| c.group.try_wait().ok().flatten().map(|s| (c.restarts, s)))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::binary_supports_state_flag;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn binary_supports_state_flag_detects_pre_rename_lkg_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = write_script(
+            tmp.path(),
+            "imp-legacy",
+            "#!/bin/sh\nprintf '  --store <PATH>  Store database path\\n'\n",
+        );
+        let current = write_script(
+            tmp.path(),
+            "imp-current",
+            "#!/bin/sh\nprintf '  --state <PATH>  State database path\\n'\n",
+        );
+        let failing = write_script(tmp.path(), "imp-fail", "#!/bin/sh\nexit 1\n");
+        assert!(!binary_supports_state_flag(&legacy));
+        assert!(binary_supports_state_flag(&current));
+        assert!(binary_supports_state_flag(&failing));
+        if let Ok(exe) = std::env::current_exe() {
+            assert!(binary_supports_state_flag(&exe));
+        }
+    }
 }

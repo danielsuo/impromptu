@@ -195,12 +195,12 @@ async function startImpUiServer(
   const port = await pickFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const args = [
-    'ui',
+    'serve', 'ui',
     '--config',
     configPath,
-    '--store',
+    '--state',
     storePath,
-    ...(opts.includeTelemetryAlias ? ['--stores', `tel=${telemetryPath}`] : []),
+    ...(opts.includeTelemetryAlias ? ['--states', `tel=${telemetryPath}`] : []),
     '--port',
     String(port),
     opts.hotReload ? '--hot-reload' : '--no-hot-reload',

@@ -6,9 +6,9 @@
 use crate::elevations::REVOKED_PRINCIPAL_TAGS;
 use impromptu_core::state::{
     actor_has_fork_marker, can_act_in_owner_namespace, controller_of_state,
-    effective_controller_state, immediate_parent_agents, is_multi_user_state, parse_owned_agent_id,
-    validate_member_id, validate_team_agent_id, CommitOp, Edge, Handle, EDGE_KIND_OWNED_BY,
-    OMITTED_ACTOR, OWNER_HANDLE_DELIM, STORE_META_NODE_ID,
+    effective_controller_state, immediate_parent_agents, is_multi_user_state, is_store_principal,
+    parse_owned_agent_id, validate_member_id, validate_team_agent_id, CommitOp, Edge, Handle,
+    EDGE_KIND_OWNED_BY, OMITTED_ACTOR, OWNER_HANDLE_DELIM, STORE_META_NODE_ID,
 };
 use impromptu_core::{state_get_typed, StateFn};
 use serde_json::Value;
@@ -209,6 +209,14 @@ pub(crate) async fn validate_handles_and_ownership_batch_async(
                         "caller '{caller}' cannot modify '{STORE_META_NODE_ID}' (owner-only)"
                     ));
                 }
+                if id.starts_with("store:")
+                    && id != STORE_META_NODE_ID
+                    && !(is_system && is_store_principal(caller))
+                {
+                    return Err(format!(
+                        "caller '{caller}' cannot modify reserved store node '{id}'"
+                    ));
+                }
                 if let Some(h) = id.strip_prefix("human:") {
                     touches_actor = true;
                     batch_humans.insert(h.to_ascii_lowercase());
@@ -226,6 +234,14 @@ pub(crate) async fn validate_handles_and_ownership_batch_async(
                 if id == STORE_META_NODE_ID && !is_system && !is_store_owner {
                     return Err(format!(
                         "caller '{caller}' cannot modify '{STORE_META_NODE_ID}' (owner-only)"
+                    ));
+                }
+                if id.starts_with("store:")
+                    && id != STORE_META_NODE_ID
+                    && !(is_system && is_store_principal(caller))
+                {
+                    return Err(format!(
+                        "caller '{caller}' cannot modify reserved store node '{id}'"
                     ));
                 }
                 if id.starts_with("agent:") || id.starts_with("human:") {
@@ -592,6 +608,100 @@ mod tests {
             )
             .await;
             assert_eq!(ours, theirs, "parity drift for caller={caller} ops={ops:?}");
+        }
+
+        // Byte-for-byte parity and exact allow/deny matrix for `store:meta` vs non-meta `store:*`.
+        let store_callers = [
+            ("store", true, true),
+            ("system", true, true),
+            ("store", false, false),
+            ("STORE", true, true),
+            ("human:alice", false, true),
+            ("human:bob", false, false),
+            ("agent:lead", false, false),
+        ];
+        let store_ids = [
+            STORE_META_NODE_ID,
+            "store:owner_pin",
+            "store:meta2",
+            "store:",
+            " store:owner_pin ",
+        ];
+        let empty_meta = json!({});
+        for (caller, is_system, is_store_owner) in store_callers {
+            for id in store_ids {
+                let is_meta = id.trim() == STORE_META_NODE_ID;
+                let want_ok = if is_meta {
+                    is_system || is_store_owner
+                } else {
+                    is_system && caller == "store"
+                };
+                let ops = [
+                    CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: vec!["system".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({ "v": 1 }),
+                    },
+                    CommitOp::PatchNode {
+                        id: id.into(),
+                        patch: json!({ "v": 2 }),
+                        actor: OMITTED_ACTOR.into(),
+                    },
+                    CommitOp::DeleteNode {
+                        id: id.into(),
+                        actor: OMITTED_ACTOR.into(),
+                    },
+                    CommitOp::AddTags {
+                        id: id.into(),
+                        tags: vec!["extra".into()],
+                        actor: OMITTED_ACTOR.into(),
+                    },
+                    CommitOp::RemoveTags {
+                        id: id.into(),
+                        tags: vec!["system".into()],
+                        actor: OMITTED_ACTOR.into(),
+                    },
+                ];
+                for op in ops {
+                    let slice = std::slice::from_ref(&op);
+                    let ours = validate_handles_and_ownership_batch_async(
+                        &OwnershipBatchCtx {
+                            caller,
+                            is_system,
+                            is_store_owner,
+                            multi_user_cfg: true,
+                            roster_humans: &roster,
+                            meta: &empty_meta,
+                            state: &state,
+                        },
+                        slice,
+                    )
+                    .await;
+                    let theirs = impromptu_store::policy::validate_handles_and_ownership_batch_async(
+                        &impromptu_store::policy::OwnershipBatchCtx {
+                            caller,
+                            is_system,
+                            is_store_owner,
+                            multi_user_cfg: true,
+                            roster_humans: &roster,
+                            meta: &empty_meta,
+                            state: &state,
+                        },
+                        slice,
+                    )
+                    .await;
+                    assert_eq!(
+                        ours, theirs,
+                        "parity drift for ({caller}, {is_system}, {is_store_owner}) id={id:?} op={op:?}"
+                    );
+                    assert_eq!(
+                        ours.is_ok(),
+                        want_ok,
+                        "unexpected verdict for ({caller}, {is_system}, {is_store_owner}) id={id:?}: {ours:?}"
+                    );
+                }
+            }
         }
     }
 }

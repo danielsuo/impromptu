@@ -75,7 +75,7 @@ async fn agent_builtin_plugin_roots_exposes_knowledge_tools_with_empty_plugins_p
         "imp",
         "--config",
         cfg.to_str().unwrap(),
-        "--store",
+        "--state",
         db.to_str().unwrap(),
         "run",
         "-p",
@@ -140,7 +140,7 @@ fn run_imp_with_knowledge(
         .args([
             "--config",
             &cfg.display().to_string(),
-            "--store",
+            "--state",
             &db.display().to_string(),
             "run",
             "--principal",

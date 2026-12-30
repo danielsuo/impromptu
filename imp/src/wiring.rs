@@ -60,22 +60,22 @@ fn reject_argv_store_secret(flag: &str, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates `--store` / `--stores` argv against embedded credentials (allowing already-redacted
+/// Validates `--state` / `--states` argv against embedded credentials (allowing already-redacted
 /// `<redacted>` placeholders rehydrated by a shared store daemon) and resolves the effective
-/// primary store override from `--store`, `IMP_STORE_URL` / `IMP_STORE_URL_FILE`, or extended
+/// primary store override from `--state`, `IMP_STORE_URL` / `IMP_STORE_URL_FILE`, or extended
 /// `[store]` / `[store.sqlite]` / `[store.<backend>]` `url`/`url_file` config fields.
 pub(crate) fn resolve_cli_store_override(
     cli: &AgentCli,
     cfg: Option<&Path>,
 ) -> Result<Option<std::path::PathBuf>, String> {
     for entry in &cli.opts.stores {
-        reject_argv_store_secret("--stores", entry)?;
+        reject_argv_store_secret("--states", entry)?;
         if let Some((_, target)) = entry.split_once('=') {
-            reject_argv_store_secret("--stores", target)?;
+            reject_argv_store_secret("--states", target)?;
         }
     }
     if let Some(ref sp) = cli.opts.store {
-        reject_argv_store_secret("--store", &sp.to_string_lossy())?;
+        reject_argv_store_secret("--state", &sp.to_string_lossy())?;
         return Ok(Some(sp.clone()));
     }
     if let Some(env_url) =

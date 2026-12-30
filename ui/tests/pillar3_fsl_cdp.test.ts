@@ -437,7 +437,7 @@ describe('Pillar 3 FSL, warm channel switch, CLS & memory ceilings (Chrome CDP)'
     });
     const srv: ChildProcess = spawn(
       IMP_BIN,
-      ['ui', '--config', cfg, '--store', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
+      ['serve', 'ui', '--config', cfg, '--state', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
       { cwd: REPO_ROOT, env, stdio: 'ignore' },
     );
     const chr = await launchChrome(1440, 900);

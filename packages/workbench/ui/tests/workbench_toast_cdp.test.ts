@@ -160,7 +160,7 @@ describe('Canonical Workbench top <imp-toast> placement, safe-area & upward swip
     const homeDir = join(serverTmp, 'home');
     impProc = spawn(
       IMP_BIN,
-      ['ui', '--store', join(serverTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
+      ['serve', 'ui', '--state', join(serverTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
       {
         cwd: REPO_ROOT,
         env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config'), IMP_STORE_NO_DAEMON: '1' },

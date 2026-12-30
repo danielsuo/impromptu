@@ -1,9 +1,9 @@
-//! `clap` CLI surface for `imp state` (`seed`, `mirror`, `migrate`, `backup`, and the passive
-//! Store server), keeping `StoreArgs` / `StoreSubcommand` ABI-stable for downstream callers.
+//! `clap` CLI surface for `imp serve state` (`seed`, `mirror`, `migrate`, `backup`, `scope`,
+//! and the passive State server).
 
 use crate::cli::{EngineOpts, OutputFormat};
 use crate::store_cli::StoreSeedArgs;
-use crate::store_server::{debug_env_var_name, StoreArgs, StoreServerCliOpts};
+use crate::store_server::{debug_env_var_name, StoreServerCliOpts};
 use clap::{Args, Subcommand, ValueEnum};
 use impromptu_postgres_store::migrate::{
     MigrateRollbackMode, SecretsMode, DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_MAX_PREFLIGHT_LAG_EVENTS,
@@ -14,7 +14,7 @@ use impromptu_store::redact_store_uri;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// CLI arguments for `imp state` (`EngineCommand::State`).
+/// CLI arguments for `imp serve state` (`ServeSubcommand::State`).
 #[derive(Args, Clone, Default, PartialEq, Eq)]
 pub struct StateArgs {
     /// Unix domain socket path for the `core::rpc` server (serves stdio NDJSON when both `--listen` and `--http` are omitted).
@@ -76,22 +76,6 @@ impl StateArgs {
             || !self.cors_origins.is_empty()
     }
 
-    /// Converts the server-flag subset into [`StoreArgs`] for shared `seed` dispatch.
-    pub fn to_store_args(&self) -> StoreArgs {
-        StoreArgs {
-            listen: self.listen.clone(),
-            http: self.http.clone(),
-            backend: self.backend.clone(),
-            database_url: self.database_url.clone(),
-            database_url_file: self.database_url_file.clone(),
-            scope: self.scope.clone(),
-            auth_token_env: self.auth_token_env.clone(),
-            auth_config: self.auth_config.clone(),
-            cors_origins: self.cors_origins.clone(),
-            command: None,
-        }
-    }
-
     /// Borrows these CLI arguments together with shared top-level [`EngineOpts`].
     pub fn as_cli_opts<'a>(&'a self, engine: &'a EngineOpts) -> StoreServerCliOpts<'a> {
         StoreServerCliOpts {
@@ -135,7 +119,7 @@ impl StateArgs {
     }
 }
 
-/// Subcommands under `imp state` (with `imp store {mirror,migrate,backup}` compatibility alias).
+/// Subcommands under `imp serve state`.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum StateSubcommand {
     /// Idempotently seed declarative `policy:*` nodes into a pure Store database.
@@ -174,7 +158,7 @@ pub struct StateMirrorArgs {
     /// Include `blobs/*` with per-blob SHA-256 verification (default; lossless).
     #[arg(long = "include-blobs", conflicts_with = "no_blobs")]
     pub include_blobs: bool,
-    /// Omit `blobs/*` (non-lossless; hard-blocks `imp state migrate --cutover`).
+    /// Omit `blobs/*` (non-lossless; hard-blocks `imp serve state migrate --cutover`).
     #[arg(long = "no-blobs", conflicts_with = "include_blobs")]
     pub no_blobs: bool,
     /// Scrub incidental secret patterns from mirrored records (hard-blocks `--cutover`).

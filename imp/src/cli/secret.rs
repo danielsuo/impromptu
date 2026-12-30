@@ -1,7 +1,7 @@
 //! CLI commands for platform-wide secure secrets and `plugin.toml [setup]` readiness:
 //! - `imp secret {set, delete, list}` (hidden TTY prompt or `--stdin` ONLY — never `--value` argv!)
 //! - `imp pkg setup <ID> [--install|--uninstall <BIN>] [--verify [--key <SECRET_KEY>]] [--recipe <ID>] [--force] [--dry-run] [--yes]`
-//! - `imp doctor [--plugin <ID>] [--strict]` (hidden; see `imp status --check`)
+//! - readiness checks backing `imp status --check [--pkg <ID>] [--strict]`
 
 use super::OutputFormat;
 use super::plugin::target_config_path;
@@ -104,18 +104,6 @@ pub struct PluginSetupCliArgs {
     /// Confirm install or uninstall without prompting.
     #[arg(short = 'y', long)]
     pub yes: bool,
-}
-
-/// Options for `imp doctor`.
-#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
-pub struct DoctorArgs {
-    /// Optional plugin ID filter.
-    #[arg(long)]
-    pub plugin: Option<String>,
-    /// Exit non-zero when any enabled plugin with `[setup]` is not `ready` (in addition to
-    /// secret-store permission/integrity errors, which always exit non-zero).
-    #[arg(long)]
-    pub strict: bool,
 }
 
 fn read_secret_stdin() -> Result<SecretInput, String> {
@@ -268,7 +256,7 @@ pub fn run_secret_command(
                     .ok_or_else(|| "--grant requires --pkg <name>".to_string())?;
                 let confirmed = confirm_one_way_tty(
                     &format!(
-                        "[One-Way] Grant plugin '{target_plugin}' access to global secret '{key}'?"
+                        "Grant package '{target_plugin}' access to global secret '{key}'?"
                     ),
                     *yes,
                     as_json,
@@ -529,7 +517,7 @@ pub async fn cmd_plugin_setup(
             if missing.grant_required {
                 let ok = confirm_one_way_tty(
                     &format!(
-                        "[One-Way] Grant plugin '{}' access to existing global secret '{}'?",
+                        "Grant package '{}' access to existing global secret '{}'?",
                         spec.name, missing.key
                     ),
                     args.yes,
@@ -612,7 +600,7 @@ async fn run_cli_install(
     }
     let confirmed = confirm_one_way_tty(
         &format!(
-            "[One-Way] Install '{}' for plugin '{}' via {}?\nProceed",
+            "Install '{}' for package '{}' via {}?\nProceed",
             bin,
             ctx.spec.name,
             format_recipe_warning(&preview.recipe)
@@ -667,7 +655,7 @@ async fn run_cli_uninstall(
     }
     let confirmed = confirm_one_way_tty(
         &format!(
-            "[One-Way] Uninstall '{}' for plugin '{}' via {}?\nProceed",
+            "Uninstall '{}' for package '{}' via {}?\nProceed",
             bin,
             ctx.spec.name,
             format_recipe_warning(&preview.recipe)
@@ -940,22 +928,6 @@ pub(crate) fn evaluate_doctor_report(
         ));
     }
     Ok(())
-}
-
-/// `imp doctor [--plugin <id>] [--strict] [--json]`.
-pub fn run_doctor_command(
-    args: &DoctorArgs,
-    cfg: Option<&Path>,
-    fmt: OutputFormat,
-) -> Result<(), String> {
-    let as_json = fmt == OutputFormat::Json;
-    let report = collect_doctor_report(args.plugin.as_deref(), cfg, !as_json)?;
-    if as_json {
-        super::style::print_json(&report)?;
-    } else {
-        print_doctor_report(&report);
-    }
-    evaluate_doctor_report(&report, args.strict)
 }
 
 pub(crate) fn print_doctor_report(report: &DoctorSetupReport) {
