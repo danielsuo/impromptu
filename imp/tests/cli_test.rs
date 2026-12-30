@@ -2098,7 +2098,8 @@ fn isolated_style_imp_cmd(tmp: &Path) -> std::process::Command {
         .env_remove("CLICOLOR_FORCE")
         .env_remove("FORCE_COLOR")
         .env_remove("IMP_AGENT")
-        .env_remove("IMP_CONFIG");
+        .env_remove("IMP_CONFIG")
+        .env_remove("IMP_REPO_URL");
     cmd
 }
 
@@ -2151,13 +2152,19 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
                 .filter(|t| !t.starts_with('-'))
                 .collect()
         }
-        assert_eq!(section_cmds(&text[cmd_pos..svc_pos]), vec!["up", "down", "status", "upgrade"]);
+        assert_eq!(
+            section_cmds(&text[cmd_pos..svc_pos]),
+            vec!["up", "down", "status", "upgrade", "version"]
+        );
         assert_eq!(section_cmds(&text[svc_pos..cfg_pos]), vec!["state", "ui", "agent"]);
         assert_eq!(section_cmds(&text[cfg_pos..opt_pos]), vec!["pair", "secret", "pkg"]);
         let visible_cmds = section_cmds(&text[cmd_pos..opt_pos]);
         assert_eq!(
             visible_cmds,
-            vec!["up", "down", "status", "upgrade", "state", "ui", "agent", "pair", "secret", "pkg"],
+            vec![
+                "up", "down", "status", "upgrade", "version", "state", "ui", "agent", "pair",
+                "secret", "pkg",
+            ],
             "unexpected visible commands in imp --help:\n{text}"
         );
         assert!(
@@ -2266,6 +2273,7 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
     for args in [
         &["--help"][..],
         &["status"],
+        &["version"],
         &["inspect"],
         &["status", "--check"],
         &["upgrade", "status"],
@@ -2289,6 +2297,8 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
     let scope_db = tmp.path().join("scope.db").to_string_lossy().into_owned();
     for args in [
         vec!["--agent", "status"],
+        vec!["--agent", "version"],
+        vec!["--agent", "version", "--short"],
         vec!["--agent", "pkg", "list"],
         vec!["--agent", "pkg", "setup", "gemini"],
         vec!["--agent", "inspect"],
@@ -2550,7 +2560,10 @@ fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
     visible.sort_unstable();
     assert_eq!(
         visible,
-        ["agent", "down", "pair", "pkg", "secret", "state", "status", "ui", "up", "upgrade"]
+        [
+            "agent", "down", "pair", "pkg", "secret", "state", "status", "ui", "up", "upgrade",
+            "version",
+        ]
     );
     let mut hidden: Vec<&str> = root
         .get_subcommands()
@@ -2769,5 +2782,249 @@ fn cli_top_level_services_and_hidden_serve_shim_parity() {
     for svc in ["state", "ui", "agent"] {
         let out = isolated_style_imp_cmd(tmp.path()).args(["serve", svc, "--help"]).output().unwrap();
         assert!(out.status.success(), "serve {svc} --help: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test] // allow_core_test
+fn cli_version_and_status_commit_metadata_contract() {
+    use impromptu::cli::style::strip_ansi;
+    use impromptu::cli::version::{is_valid_commit_sha, DEFAULT_REPO_URL};
+    use serde_json::Value;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. `imp --version` stays exact `imp <version>` (release smoke-test contract).
+    let ver_json_out = isolated_style_imp_cmd(tmp.path())
+        .args(["version", "--json"])
+        .output()
+        .unwrap();
+    assert!(ver_json_out.status.success(), "{}", String::from_utf8_lossy(&ver_json_out.stderr));
+    let ver_json: Value = serde_json::from_slice(&ver_json_out.stdout).expect("version json");
+    let semver = ver_json["version"].as_str().expect("version string");
+    assert!(!semver.is_empty());
+    let flag_ver = isolated_style_imp_cmd(tmp.path()).arg("--version").output().unwrap();
+    assert!(flag_ver.status.success());
+    assert_eq!(String::from_utf8_lossy(&flag_ver.stdout).trim(), format!("imp {semver}"));
+
+    // 2. `imp version --json` and `--agent` match and expose full structured metadata.
+    let ver_agent_out = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .args(["--agent", "version"])
+        .output()
+        .unwrap();
+    assert!(ver_agent_out.status.success());
+    let ver_agent_str = String::from_utf8_lossy(&ver_agent_out.stdout);
+    assert_eq!(ver_agent_str.lines().count(), 1, "agent version must be compact: {ver_agent_str}");
+    assert!(!ver_agent_str.contains('\x1b'));
+    assert_eq!(serde_json::from_str::<Value>(ver_agent_str.trim()).unwrap(), ver_json);
+    assert_eq!(ver_json["package"], "impromptu");
+    assert_eq!(ver_json["os"], std::env::consts::OS);
+    assert_eq!(ver_json["arch"], std::env::consts::ARCH);
+    assert!(ver_json["profile"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(ver_json["dirty"].is_boolean());
+    assert!(ver_json["exe_path"].as_str().is_some_and(|s| !s.is_empty()));
+    for key in ["commit", "commit_short", "commit_url", "build_time", "target", "rustc"] {
+        assert!(ver_json.get(key).is_some(), "missing key `{key}` in {ver_json}");
+    }
+    let feats = ver_json["features"].as_array().expect("features array");
+    assert!(feats.iter().any(|f| f == "ui"), "expected embedded ui feature in {feats:?}");
+    assert!(ver_json["builtin_packages"].as_array().is_some_and(|a| !a.is_empty()));
+
+    // 3. `imp version --short`, `--commit`, `--commit-url`, and mutual exclusion.
+    let short_out = isolated_style_imp_cmd(tmp.path()).args(["version", "--short"]).output().unwrap();
+    assert!(short_out.status.success());
+    let short_str = String::from_utf8_lossy(&short_out.stdout);
+    assert_eq!(short_str.lines().count(), 1);
+    assert!(!short_str.contains('\x1b'));
+    let commit_out = isolated_style_imp_cmd(tmp.path()).args(["version", "--commit"]).output().unwrap();
+    let url_out = isolated_style_imp_cmd(tmp.path()).args(["version", "--commit-url"]).output().unwrap();
+    if let Some(sha) = ver_json["commit"].as_str() {
+        assert!(is_valid_commit_sha(sha), "invalid commit sha: {sha}");
+        let expected_url = format!("{DEFAULT_REPO_URL}/commit/{sha}");
+        assert_eq!(ver_json["commit_url"].as_str(), Some(expected_url.as_str()));
+        assert!(commit_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&commit_out.stdout).trim(), sha);
+        assert!(url_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&url_out.stdout).trim(), expected_url);
+        assert!(short_str.trim().starts_with(&format!("{semver} (")));
+    } else {
+        assert!(ver_json["commit_short"].is_null() && ver_json["commit_url"].is_null());
+        assert_eq!(short_str.trim(), semver);
+        assert!(!commit_out.status.success(), "--commit should fail when unstamped");
+        assert!(!url_out.status.success(), "--commit-url should fail when unstamped");
+    }
+    let conflict = isolated_style_imp_cmd(tmp.path())
+        .args(["version", "--short", "--commit"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+
+    // 4. `imp version` ASCII card alignment under LC_ALL=C + COLUMNS=80.
+    let ver_ascii = isolated_style_imp_cmd(tmp.path())
+        .env("CLICOLOR_FORCE", "1")
+        .env("LC_ALL", "C")
+        .env("COLUMNS", "80")
+        .arg("version")
+        .output()
+        .unwrap();
+    assert!(ver_ascii.status.success());
+    let ver_ascii_raw = String::from_utf8_lossy(&ver_ascii.stdout);
+    assert!(!ver_ascii_raw.contains("\x1b]8;"), "piped output must not emit OSC 8");
+    let ver_ascii_plain = strip_ansi(&ver_ascii_raw);
+    assert!(ver_ascii_plain.is_ascii(), "expected ASCII:\n{ver_ascii_plain}");
+    let vcard: Vec<&str> =
+        ver_ascii_plain.lines().filter(|l| l.starts_with('+') || l.starts_with('|')).collect();
+    assert!(vcard.len() >= 6 && vcard[0].len() <= 80 && vcard.iter().all(|l| l.len() == vcard[0].len()));
+
+    // 5. Stopped `imp status --json` preserves all existing keys + additive commit fields.
+    let st_out = isolated_style_imp_cmd(tmp.path()).args(["status", "--json"]).output().unwrap();
+    assert!(st_out.status.success(), "{}", String::from_utf8_lossy(&st_out.stderr));
+    let st: Value = serde_json::from_slice(&st_out.stdout).expect("status json");
+    for key in [
+        "config_path",
+        "packages_dir",
+        "lockfile_path",
+        "installed_count",
+        "packages",
+        "providers",
+        "cli_version",
+        "triad",
+        "slots",
+        "commit",
+        "commit_short",
+        "commit_url",
+        "commit_dirty",
+        "cli_commit",
+    ] {
+        assert!(st.get(key).is_some(), "missing status key `{key}` in {st}");
+    }
+    assert_eq!(st["commit"], ver_json["commit"]);
+    assert_eq!(st["commit_short"], ver_json["commit_short"]);
+    assert_eq!(st["commit_url"], ver_json["commit_url"]);
+    assert!(st["triad"]["commit"].is_null());
+
+    let st_plain_out = isolated_style_imp_cmd(tmp.path())
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR_FORCE", "1")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(st_plain_out.status.success());
+    let st_plain = String::from_utf8_lossy(&st_plain_out.stdout);
+    assert!(!st_plain.contains('\x1b'), "NO_COLOR leaked escape: {st_plain:?}");
+    assert!(st_plain.contains("Commit:    "), "missing Commit line:\n{st_plain}");
+    assert!(!st_plain.contains("commit/unknown"), "broken commit URL:\n{st_plain}");
+
+    // 6. Live `imp status` against a mock supervisor reporting a dirty 40-hex commit SHA:
+    //    verifies default URL, custom IMP_REPO_URL normalization, invalid IMP_REPO_URL
+    //    fail-closed, NO_COLOR plain text, and untruncated 86-char URL in 80-col human output.
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let sock_tmp = if tmp.path().join("run/supervise.sock").as_os_str().len() < 88 {
+            tempfile::Builder::new().prefix("is").tempdir_in(tmp.path()).unwrap()
+        } else {
+            tempfile::Builder::new().prefix("imp-st-").tempdir_in("/tmp").unwrap()
+        };
+        let run_dir = sock_tmp.path().join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let sock_path = run_dir.join("supervise.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv_sha = "0123456789abcdef0123456789abcdef01234567";
+        let status_line = serde_json::json!({
+            "ok": true,
+            "op": "status",
+            "phase": "running",
+            "supervisor_pid": 4242,
+            "commit": format!("{srv_sha}-dirty"),
+            "ready": true,
+            "processes": [],
+        })
+        .to_string();
+        let ps_line = serde_json::json!({ "ok": true, "op": "ps", "processes": [] }).to_string();
+        let handle = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = conn else { break };
+                let mut req = String::new();
+                let _ = BufReader::new(&mut stream).read_line(&mut req);
+                let reply = if req.contains("\"ps\"") { &ps_line } else { &status_line };
+                let _ = writeln!(stream, "{reply}");
+            }
+        });
+
+        let data_dir = sock_tmp.path().to_str().unwrap();
+        let live_json_out = isolated_style_imp_cmd(tmp.path())
+            .args(["status", "--data-dir", data_dir, "--json"])
+            .output()
+            .unwrap();
+        assert!(live_json_out.status.success(), "{}", String::from_utf8_lossy(&live_json_out.stderr));
+        let live: Value = serde_json::from_slice(&live_json_out.stdout).unwrap();
+        let expected_url = format!("{DEFAULT_REPO_URL}/commit/{srv_sha}");
+        assert_eq!(live["commit"], srv_sha);
+        assert_eq!(live["commit_short"], "0123456789ab");
+        assert_eq!(live["commit_url"], expected_url);
+        assert_eq!(live["commit_dirty"], true);
+        assert_eq!(live["triad"]["commit"], srv_sha);
+
+        let custom_out = isolated_style_imp_cmd(tmp.path())
+            .env("IMP_REPO_URL", "https://github.com/acme/impromptu-fork.git/")
+            .args(["status", "--data-dir", data_dir, "--json"])
+            .output()
+            .unwrap();
+        assert!(custom_out.status.success());
+        let custom: Value = serde_json::from_slice(&custom_out.stdout).unwrap();
+        assert_eq!(
+            custom["commit_url"],
+            format!("https://github.com/acme/impromptu-fork/commit/{srv_sha}")
+        );
+
+        let bad_repo_out = isolated_style_imp_cmd(tmp.path())
+            .env("IMP_REPO_URL", "file:///tmp/local-repo")
+            .args(["status", "--data-dir", data_dir, "--json"])
+            .output()
+            .unwrap();
+        assert!(bad_repo_out.status.success());
+        let bad_repo: Value = serde_json::from_slice(&bad_repo_out.stdout).unwrap();
+        assert_eq!(bad_repo["commit"], srv_sha);
+        assert!(bad_repo["commit_url"].is_null());
+
+        let live_plain_out = isolated_style_imp_cmd(tmp.path())
+            .env("NO_COLOR", "1")
+            .args(["status", "--data-dir", data_dir])
+            .output()
+            .unwrap();
+        assert!(live_plain_out.status.success());
+        let live_plain = String::from_utf8_lossy(&live_plain_out.stdout);
+        assert!(!live_plain.contains('\x1b'));
+        assert!(live_plain.contains("0123456789ab-dirty"), "got:\n{live_plain}");
+        assert!(live_plain.contains(&expected_url), "got:\n{live_plain}");
+
+        let live_human_out = isolated_style_imp_cmd(tmp.path())
+            .env("CLICOLOR_FORCE", "1")
+            .env("LC_ALL", "C")
+            .env("COLUMNS", "80")
+            .args(["status", "--data-dir", data_dir])
+            .output()
+            .unwrap();
+        assert!(live_human_out.status.success());
+        let live_human_raw = String::from_utf8_lossy(&live_human_out.stdout);
+        assert!(!live_human_raw.contains("\x1b]8;"));
+        let live_human = strip_ansi(&live_human_raw);
+        assert!(live_human.is_ascii());
+        assert!(live_human.contains("0123456789ab-dirty"), "got:\n{live_human}");
+        assert!(live_human.contains(&expected_url), "URL truncated:\n{live_human}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = UnixStream::connect(&sock_path);
+        let _ = handle.join();
     }
 }

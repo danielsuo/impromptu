@@ -158,7 +158,10 @@ fn imp_cli_boots_cleanly_with_empty_config_and_pkg_lifecycle() {
 
     let help = run_ok(&home, &state, &["--help"]);
     let help_text = String::from_utf8_lossy(&help.stdout);
-    for sub in ["up", "down", "status", "upgrade", "state", "ui", "agent", "pair", "secret", "pkg"] {
+    for sub in [
+        "up", "down", "status", "upgrade", "version", "state", "ui", "agent", "pair", "secret",
+        "pkg",
+    ] {
         assert!(
             help_text.lines().any(|l| l.trim_start().starts_with(sub)),
             "imp --help missing subcommand `{sub}`:\n{help_text}"
@@ -169,6 +172,11 @@ fn imp_cli_boots_cleanly_with_empty_config_and_pkg_lifecycle() {
         "imp --help must hide `serve`:\n{help_text}"
     );
     run_ok(&home, &state, &["--version"]);
+    let ver_out = run_ok(&home, &state, &["version", "--json"]);
+    let ver: Value = serde_json::from_slice(&ver_out.stdout).expect("version json");
+    assert_eq!(ver["package"], "impromptu", "{ver}");
+    assert!(ver["version"].as_str().is_some_and(|s| !s.is_empty()), "{ver}");
+    assert!(ver.get("commit").is_some() && ver.get("commit_url").is_some(), "{ver}");
 
     let status_out = run_ok(&home, &state, &["status", "--json"]);
     let status: Value = serde_json::from_slice(&status_out.stdout).expect("status json");

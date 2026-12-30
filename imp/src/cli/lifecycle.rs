@@ -3063,6 +3063,9 @@ pub async fn run_unified_status_command(
         .collect();
 
     let cli_version = crate::build_version();
+    let repo_url = super::version::resolve_repo_url(Some(&paths.config_path));
+    let cli_commit = super::version::build_commit_info(repo_url.as_deref());
+    let mut running_commit: Option<super::version::CommitInfo> = None;
     let mut payload = json!({
         "config_path": paths.config_path,
         "packages_dir": paths.packages_dir,
@@ -3147,6 +3150,27 @@ pub async fn run_unified_status_command(
         let triad_val = if let Some(ref s) = st {
             triad_running = true;
             active_slot = s.active_slot.clone();
+            running_commit = super::version::CommitInfo::from_raw(
+                s.commit.as_deref(),
+                false,
+                repo_url.as_deref(),
+            )
+            .or_else(|| {
+                let slot_commit = active_slot
+                    .as_deref()
+                    .and_then(|id| crate::supervise::validate_slot_id(id).ok())
+                    .and_then(|id| {
+                        crate::supervise::read_slot_manifest(&layout.slots_dir.join(id))
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|m| m.git_sha);
+                super::version::CommitInfo::from_raw(
+                    slot_commit.as_deref(),
+                    false,
+                    repo_url.as_deref(),
+                )
+            });
             let procs = probe_supervisor_ps(&layout.supervise_sock)
                 .await
                 .or_else(|| s.processes.clone())
@@ -3211,6 +3235,7 @@ pub async fn run_unified_status_command(
                 "ui_readyz": ui_readyz,
                 "store_readyz": store_readyz,
                 "active_slot": s.active_slot,
+                "commit": running_commit.as_ref().map(|c| c.sha.as_str()),
                 "processes": procs,
                 "lead": s.lead,
                 "supervise_sock": layout.supervise_sock,
@@ -3228,6 +3253,7 @@ pub async fn run_unified_status_command(
                 "ui_readyz": Value::Null,
                 "store_readyz": Value::Null,
                 "active_slot": Value::Null,
+                "commit": Value::Null,
                 "processes": [],
                 "lead": Value::Null,
                 "supervise_sock": layout.supervise_sock,
@@ -3266,6 +3292,19 @@ pub async fn run_unified_status_command(
             obj.insert("triad".into(), triad_val);
             obj.insert("slots".into(), slots_val);
         }
+    }
+
+    #[cfg(not(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    )))]
+    let _ = &mut running_commit;
+    let commit_summary = super::version::StatusCommitSummary::resolve(cli_commit, running_commit);
+    if let Some(obj) = payload.as_object_mut() {
+        commit_summary.insert_into_status_json(obj);
     }
 
     let mut service_line = "unavailable".to_string();
@@ -3362,6 +3401,7 @@ pub async fn run_unified_status_command(
             };
             let badge = t.dim(&format!("v{cli_version}"));
             let rows = [
+                ("Commit", commit_summary.format_card_row(t)),
                 ("Triad", triad_styled),
                 ("Lead", lead_styled),
                 ("Service", t.dim(&service_line)),
@@ -3380,6 +3420,9 @@ pub async fn run_unified_status_command(
                 ("Lockfile", format!("{}  {lock_state}", t.dim(&t.fit_path(&lock_str, path_max)))),
             ];
             println!("{}", t.card("imp status", Some(&badge), &rows));
+            for cl in commit_summary.format_human_link_lines(t) {
+                println!("{cl}");
+            }
             if let Some(ref note) = drift_note {
                 println!("{}", t.warn_line(note));
             }
@@ -3410,6 +3453,9 @@ pub async fn run_unified_status_command(
             println!("Config:    {}", paths.config_path.display());
             println!("Packages:  {} ({} installed)", paths.packages_dir.display(), installed.len());
             println!("Version:   {cli_version}");
+            for cl in commit_summary.format_plain_lines() {
+                println!("{cl}");
+            }
             println!("Triad:     {triad_line}");
             for pl in &proc_lines {
                 println!("  proc {pl}");

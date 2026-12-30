@@ -89,6 +89,7 @@ pub use cli::{
     parse_output_schema, read_cli_token_from_env, validate_cli_env_var_name,
     AgentCli, AgentCliWith, EngineCommand, EngineOpts, GlobalOpts, InspectArgs, InspectCommand,
     OutputFormat, PkgCommand, RunOpts, ServeSubcommand, ServeUiArgs, StatusArgs, UiCommand,
+    VersionArgs,
 };
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub use cli::{DownArgs, ServeStateArgs, StateArgs, StateSubcommand, UpArgs, UpgradeArgs};
@@ -677,7 +678,10 @@ impl Agent {
             || matches!(cmd, EngineCommand::Ui(ref u) if u.is_static_mode() || u.service);
         if !matches!(
             cmd,
-            EngineCommand::Down(_) | EngineCommand::Pkg { .. } | EngineCommand::Status(_)
+            EngineCommand::Down(_)
+                | EngineCommand::Pkg { .. }
+                | EngineCommand::Status(_)
+                | EngineCommand::Version(_)
         ) && !is_serve_subsystem
         {
             register_oss_builtins();
@@ -1003,6 +1007,14 @@ pub async fn execute_engine_command(
                 None,
             )
             .await;
+        }
+        EngineCommand::Version(args) => {
+            return cli::version::run_version_command(
+                &args,
+                opts.cfg_path,
+                opts.output_format,
+                false,
+            );
         }
         _ => {}
     }

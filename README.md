@@ -44,8 +44,10 @@ to install or sign in); run `imp pair` anytime for a mobile pairing QR code.
     `lead`; auto-configures on first run). Supports `--detach`, `--service`,
     `--tailscale`, and `--pair`.
 -   `imp down` — stop Impromptu cleanly while preserving all data.
--   `imp status` — show running processes, URLs, version, and health.
+-   `imp status` — show running processes, URLs, version, commit link, and health.
 -   `imp upgrade` — update Impromptu and reload cleanly if running.
+-   `imp version` — show detailed version, commit link, and build info
+    (`--short`, `--commit`, `--commit-url`, `--json`, `--agent`).
 
 ### Services
 

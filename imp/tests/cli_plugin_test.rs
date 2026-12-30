@@ -113,7 +113,10 @@ fn cli_parses_pkg_parity_and_rejects_removed_v1_plugin_subcommands() {
         .collect();
     assert!(!root_listed.contains(&"plugin"), "`plugin` still in `imp --help`:\n{root_help_text}");
     assert!(!root_listed.contains(&"serve"), "`serve` still in `imp --help`:\n{root_help_text}");
-    for kept in ["up", "down", "status", "upgrade", "state", "ui", "agent", "pair", "secret", "pkg"] {
+    for kept in [
+        "up", "down", "status", "upgrade", "version", "state", "ui", "agent", "pair", "secret",
+        "pkg",
+    ] {
         assert!(root_listed.contains(&kept), "missing `{kept}` in `imp --help`:\n{root_help_text}");
     }
 

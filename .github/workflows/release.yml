@@ -812,9 +812,18 @@ jobs:
               fh.write(f"orig_version={orig_ver}\n")
               fh.write(f"normalized={'true' if normalized else 'false'}\n")
               fh.write(f"cacheable_versions={'true' if cacheable else 'false'}\n")
+            gh_sha = os.environ.get("GITHUB_SHA", "").strip()
+            env_lines = []
             if stamp_env:
+              env_lines.append(f"IMP_BUILD_VERSION={orig_ver}\n")
+            # Stamp IMP_BUILD_COMMIT (not IMP_GIT_SHA, keeping impromptu_services
+            # sccache warm) so temporary Cargo.toml/Cargo.lock normalization
+            # never marks release binaries -dirty.
+            if re.fullmatch(r"[0-9a-f]{40}", gh_sha):
+              env_lines.append(f"IMP_BUILD_COMMIT={gh_sha}\n")
+            if env_lines:
               with open(env_path, "a", encoding="utf-8") as fh:
-                fh.write(f"IMP_BUILD_VERSION={orig_ver}\n")
+                fh.writelines(env_lines)
 
           def has_versioned_path_dep(obj):
             if isinstance(obj, dict):
@@ -1337,8 +1346,15 @@ jobs:
             echo "Unexpected imp --version '${VER_OUT}' (expected 'imp ${EXPECTED_VERSION}')" >&2
             exit 1
           fi
+          if [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            COMMIT_OUT="$(${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" version --commit)"
+            if [[ "${COMMIT_OUT}" != "${GITHUB_SHA}" ]]; then
+              echo "Unexpected imp version --commit '${COMMIT_OUT}' (expected '${GITHUB_SHA}')" >&2
+              exit 1
+            fi
+          fi
           HELP_OUT="$(${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --help)"
-          SUBCMDS=(up down status upgrade state ui agent pair secret pkg)
+          SUBCMDS=(up down status upgrade version state ui agent pair secret pkg)
           for subcmd in "${SUBCMDS[@]}"; do
             if ! printf '%s\n' "${HELP_OUT}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
               echo "imp --help missing expected subcommand: ${subcmd}" >&2

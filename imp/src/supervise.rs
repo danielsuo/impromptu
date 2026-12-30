@@ -5,7 +5,9 @@ use crate::cli::OutputFormat;
 use crate::default_config::resolve_zero_config_runtime_defaults;
 use crate::store_seed::{compose_policy_docs, SeedApplyOpts, DEFAULT_SEED_PROFILE};
 use clap::Args;
-use crate::runtime::{wait_shutdown_signal, write_file_atomic_mode, ChildProcessGroup};
+use crate::runtime::{
+    scrub_child_env, wait_shutdown_signal, write_file_atomic_mode, ChildProcessGroup,
+};
 use impromptu_core::pkg::runtime::is_loopback_host;
 use impromptu_core::lock_or_recover;
 use impromptu_services::auto_update::wait_for_readyz;
@@ -810,6 +812,8 @@ pub struct SuperviseResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_slot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutting_down: Option<bool>,
@@ -839,6 +843,73 @@ pub fn verify_peer_uid(peer_uid: u32, expected_uid: u32) -> Result<(), String> {
     Ok(())
 }
 
+const ACTIVE_COMMIT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BinaryIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+pub(crate) fn binary_identity(path: &Path) -> Option<BinaryIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some(BinaryIdentity { dev: meta.dev(), ino: meta.ino() })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn binary_identity(_path: &Path) -> Option<BinaryIdentity> {
+    None
+}
+
+async fn probe_binary_commit_stamp(imp_bin: &Path) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(imp_bin);
+    scrub_child_env(&mut cmd, &[]);
+    cmd.args(["version", "--commit", "--json"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(ACTIVE_COMMIT_PROBE_TIMEOUT, cmd.output()).await.ok()?.ok()?;
+    if !out.status.success() || out.stdout.len() > MAX_IPC_LINE_BYTES {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let raw = val.get("commit").and_then(Value::as_str);
+    let dirty = val.get("dirty").and_then(Value::as_bool).unwrap_or(false);
+    crate::cli::version::CommitInfo::from_raw(raw, dirty, None).map(|c| c.stamp())
+}
+
+fn read_slot_commit_stamp(slots_dir: &Path, active_slot: Option<&str>) -> Option<String> {
+    let id = validate_slot_id(active_slot?).ok()?;
+    let manifest = read_slot_manifest(&slots_dir.join(id)).ok().flatten()?;
+    crate::cli::version::CommitInfo::from_raw(manifest.git_sha.as_deref(), false, None)
+        .map(|c| c.stamp())
+}
+
+/// Resolves the commit stamp (`<sha>` or `<sha>-dirty`) of the active triad binary.
+///
+/// Reuses `self_commit` without spawning when `imp_bin` is the exact same inode
+/// as the supervisor's startup executable; otherwise probes
+/// `imp_bin version --commit --json`, falls back to `active_slot`'s manifest
+/// `git_sha`, and returns `None` rather than a stale pre-upgrade supervisor SHA.
+pub(crate) async fn resolve_active_commit_stamp(
+    imp_bin: &Path,
+    active_slot: Option<&str>,
+    slots_dir: &Path,
+    startup_bin_id: Option<BinaryIdentity>,
+    self_commit: Option<&str>,
+) -> Option<String> {
+    if startup_bin_id.is_some() && binary_identity(imp_bin) == startup_bin_id {
+        return self_commit
+            .map(str::to_string)
+            .or_else(|| read_slot_commit_stamp(slots_dir, active_slot));
+    }
+    if let Some(probed) = probe_binary_commit_stamp(imp_bin).await {
+        return Some(probed);
+    }
+    read_slot_commit_stamp(slots_dir, active_slot)
+}
+
 #[derive(Debug, Clone)]
 pub struct SupervisorStatusState {
     pub phase: String,
@@ -847,6 +918,8 @@ pub struct SupervisorStatusState {
     pub ui_bind: Option<String>,
     pub store_url: Option<String>,
     pub active_slot: Option<String>,
+    pub active_commit: Option<String>,
+    pub(crate) startup_bin_id: Option<BinaryIdentity>,
     pub shutting_down: bool,
     pub procs: Vec<ManagedProcSnapshot>,
     pub lead: LeadAgentSnapshot,
@@ -861,6 +934,8 @@ impl SupervisorStatusState {
             ui_bind: None,
             store_url: None,
             active_slot,
+            active_commit: crate::cli::version::build_commit_stamp(),
+            startup_bin_id: std::env::current_exe().ok().and_then(|p| binary_identity(&p)),
             shutting_down: false,
             procs: Vec::new(),
             lead: LeadAgentSnapshot::default(),
@@ -997,6 +1072,7 @@ async fn handle_supervise_conn(
                     ui_bind: st.ui_bind.clone(),
                     store_url: st.store_url.clone(),
                     active_slot: st.active_slot.clone(),
+                    commit: st.active_commit.clone(),
                     ready: Some(st.is_ready()),
                     shutting_down: Some(st.shutting_down),
                     processes: Some(st.procs.clone()),
@@ -1491,14 +1567,26 @@ impl SuperviseRunner {
             return Ok(());
         }
 
+        let startup_bin_id = std::env::current_exe().ok().and_then(|p| binary_identity(&p));
         let _recovery = recover_update_journal_on_boot(&self.layout)?;
         let boot = bootstrap_zero_config(&self.layout).await?;
         let _ = ensure_initial_slot_seeded(&self.layout);
         let active_slot = read_slot_symlink(&self.layout.current_slot_link()).ok().flatten();
         let imp_bin = resolve_active_imp_binary(&self.layout)?;
+        let active_commit = resolve_active_commit_stamp(
+            &imp_bin,
+            active_slot.as_deref(),
+            &self.layout.slots_dir,
+            startup_bin_id,
+            crate::cli::version::build_commit_stamp().as_deref(),
+        )
+        .await;
 
         let (listener, expected_uid) = bind_supervise_socket(&self.layout.supervise_sock).await?;
-        let status_state = Arc::new(Mutex::new(SupervisorStatusState::new(active_slot)));
+        let mut init_state = SupervisorStatusState::new(active_slot);
+        init_state.startup_bin_id = startup_bin_id;
+        init_state.active_commit = active_commit;
+        let status_state = Arc::new(Mutex::new(init_state));
         let shutdown_notify = Arc::new(Notify::new());
         let ipc_stop = CancellationToken::new();
         let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1788,13 +1876,26 @@ impl SuperviseRunner {
                                 if let Ok(next_bin) = resolve_active_imp_binary(&self.layout) {
                                     imp_bin = next_bin;
                                 }
+                                let (cur_slot, startup_bin_id) = {
+                                    let st = lock_or_recover(status_state);
+                                    (st.active_slot.clone(), st.startup_bin_id)
+                                };
+                                let next_commit = resolve_active_commit_stamp(
+                                    &imp_bin,
+                                    cur_slot.as_deref(),
+                                    &self.layout.slots_dir,
+                                    startup_bin_id,
+                                    crate::cli::version::build_commit_stamp().as_deref(),
+                                )
+                                .await;
                                 state_restarts.clear();
                                 ui_restarts.clear();
                                 agent_restarts.clear();
                                 lead_sup
                                     .reset_and_reconcile(&imp_bin, &self.layout, &mut triad, status_state)
                                     .await;
-                                let st = lock_or_recover(status_state);
+                                let mut st = lock_or_recover(status_state);
+                                st.active_commit = next_commit;
                                 SuperviseResponse {
                                     ok: matches!(outcome, SelfUpdateOutcome::Applied { .. }),
                                     op: Some("apply_update".into()),
@@ -1803,6 +1904,7 @@ impl SuperviseRunner {
                                     ui_url: st.ui_url.clone(),
                                     store_url: st.store_url.clone(),
                                     active_slot: st.active_slot.clone(),
+                                    commit: st.active_commit.clone(),
                                     ready: Some(st.is_ready()),
                                     lead: Some(st.lead.clone()),
                                     canary_passed: Some(canary_passed),
@@ -1811,6 +1913,21 @@ impl SuperviseRunner {
                                 }
                             }
                             Err(e) => {
+                                if let Ok(next_bin) = resolve_active_imp_binary(&self.layout) {
+                                    let (cur_slot, startup_bin_id) = {
+                                        let st = lock_or_recover(status_state);
+                                        (st.active_slot.clone(), st.startup_bin_id)
+                                    };
+                                    let next_commit = resolve_active_commit_stamp(
+                                        &next_bin,
+                                        cur_slot.as_deref(),
+                                        &self.layout.slots_dir,
+                                        startup_bin_id,
+                                        crate::cli::version::build_commit_stamp().as_deref(),
+                                    )
+                                    .await;
+                                    lock_or_recover(status_state).active_commit = next_commit;
+                                }
                                 if triad.lead.is_none() {
                                     if let Some(pid) = prev_lead_pid {
                                         mark_lead_offline_if_pid(&self.layout.store_path, pid).await;
@@ -1852,8 +1969,19 @@ impl SuperviseRunner {
                                                 status_state,
                                             )
                                             .await;
+                                        let startup_bin_id =
+                                            lock_or_recover(status_state).startup_bin_id;
+                                        let next_commit = resolve_active_commit_stamp(
+                                            &imp_bin,
+                                            next_slot.as_deref(),
+                                            &self.layout.slots_dir,
+                                            startup_bin_id,
+                                            crate::cli::version::build_commit_stamp().as_deref(),
+                                        )
+                                        .await;
                                         let mut st = lock_or_recover(status_state);
                                         st.active_slot = next_slot;
+                                        st.active_commit = next_commit;
                                         SuperviseResponse {
                                             ok: true,
                                             op: Some("reload".into()),
@@ -1862,6 +1990,7 @@ impl SuperviseRunner {
                                             ui_url: st.ui_url.clone(),
                                             store_url: st.store_url.clone(),
                                             active_slot: st.active_slot.clone(),
+                                            commit: st.active_commit.clone(),
                                             ready: Some(st.is_ready()),
                                             processes: Some(st.procs.clone()),
                                             lead: Some(st.lead.clone()),

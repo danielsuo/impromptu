@@ -36,6 +36,7 @@ const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 const SPINNER_ELAPSED_AFTER: Duration = Duration::from_millis(200);
 const ANSI_RESET: &str = "\x1b[0m";
 const ANSI_CLEAR_LINE: &str = "\r\x1b[2K";
+const OSC8_CLOSE: &str = "\x1b]8;;\x1b\\";
 
 static AGENT_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -379,6 +380,22 @@ impl Theme {
         self.paint("35", text)
     }
 
+    /// Wraps `label` in an OSC 8 clickable hyperlink to `url` strictly on an
+    /// interactive `Human` TTY (`NO_COLOR`, pipes, `TERM=dumb`, and `--agent`
+    /// emit `label` verbatim with zero escape sequences).
+    pub fn link(self, label: &str, url: &str) -> String {
+        if self.is_human()
+            && self.is_tty
+            && !label.is_empty()
+            && !url.is_empty()
+            && !url.chars().any(char::is_control)
+        {
+            format!("\x1b]8;;{url}\x1b\\{label}{OSC8_CLOSE}")
+        } else {
+            label.to_string()
+        }
+    }
+
     /// Formats a section/banner header with the brand glyph in `Human` mode.
     pub fn header(self, title: &str, subtitle: Option<&str>) -> String {
         if !self.is_human() {
@@ -656,13 +673,37 @@ fn csi_end(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// Strips ANSI CSI escape sequences (`\x1b[...<final>`) from `input`.
+fn osc8_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start..start + 4) != Some(b"\x1b]8;") {
+        return None;
+    }
+    let mut i = start + 4;
+    while i < bytes.len() {
+        if bytes[i] == 0x07 {
+            return Some(i + 1);
+        }
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+            return Some(i + 2);
+        }
+        if bytes[i] < 0x20 || bytes[i] == 0x7f {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn ansi_seq_end(bytes: &[u8], start: usize) -> Option<usize> {
+    csi_end(bytes, start).or_else(|| osc8_end(bytes, start))
+}
+
+/// Strips ANSI CSI (`\x1b[...<final>`) and OSC 8 hyperlink escape sequences from `input`.
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(end) = csi_end(bytes, i) {
+        if let Some(end) = ansi_seq_end(bytes, i) {
             i = end;
             continue;
         }
@@ -673,13 +714,13 @@ pub fn strip_ansi(input: &str) -> String {
     out
 }
 
-/// Counts visible Unicode scalar values after ignoring ANSI CSI escape sequences.
+/// Counts visible Unicode scalar values after ignoring ANSI CSI and OSC 8 escape sequences.
 pub fn visible_width(input: &str) -> usize {
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut count = 0;
     while i < bytes.len() {
-        if let Some(end) = csi_end(bytes, i) {
+        if let Some(end) = ansi_seq_end(bytes, i) {
             i = end;
             continue;
         }
@@ -690,8 +731,8 @@ pub fn visible_width(input: &str) -> usize {
     count
 }
 
-/// Truncates `input` (preserving ANSI CSI sequences and closing with a reset if
-/// truncated) so its [`visible_width`] is at most `max_chars`.
+/// Truncates `input` (preserving ANSI CSI and OSC 8 sequences and closing any
+/// open sequence if truncated) so its [`visible_width`] is at most `max_chars`.
 pub fn truncate_visible(input: &str, max_chars: usize) -> String {
     if visible_width(input) <= max_chars {
         return input.to_string();
@@ -706,11 +747,19 @@ pub fn truncate_visible(input: &str, max_chars: usize) -> String {
     let mut i = 0;
     let mut seen = 0;
     let mut saw_ansi = false;
+    let mut open_osc8 = false;
     while i < bytes.len() && seen < keep {
         if let Some(end) = csi_end(bytes, i) {
             out.push_str(&input[i..end]);
             i = end;
             saw_ansi = true;
+            continue;
+        }
+        if let Some(end) = osc8_end(bytes, i) {
+            let seq = &input[i..end];
+            out.push_str(seq);
+            open_osc8 = !matches!(seq, "\x1b]8;;\x1b\\" | "\x1b]8;;\x07");
+            i = end;
             continue;
         }
         let ch = input[i..].chars().next().unwrap_or('\0');
@@ -719,6 +768,9 @@ pub fn truncate_visible(input: &str, max_chars: usize) -> String {
         seen += 1;
     }
     out.push_str(ellipsis);
+    if open_osc8 {
+        out.push_str(OSC8_CLOSE);
+    }
     if saw_ansi {
         out.push_str(ANSI_RESET);
     }

@@ -34,6 +34,10 @@ fn main() -> ExitCode {
 
 async fn run() -> Result<ExitCode, String> {
     impromptu::set_build_version(option_env!("IMP_BUILD_VERSION"));
+    impromptu::cli::version::set_build_commit(
+        option_env!("IMP_BUILD_COMMIT"),
+        option_env!("IMP_BUILD_DIRTY"),
+    );
     if let Some(res) = impromptu::try_run_subsystem_cli_from_env().await {
         return res.map(|()| ExitCode::SUCCESS);
     }

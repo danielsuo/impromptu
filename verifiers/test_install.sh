@@ -1139,12 +1139,12 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
         if s.get("name") == "Smoke-test install.sh & installed imp server"
     )
 
-    # Release smoke test must enforce the 10-command CLI grammar, grouped headings,
+    # Release smoke test must enforce the 11-command CLI grammar, grouped headings,
     # hidden `serve` compat shim, and launch top-level `imp ui` (not `imp serve ui`).
     subcmds_m = re.search(r"SUBCMDS=\(([^)]+)\)", smoke_script)
     assert subcmds_m is not None, "release.yml smoke step missing SUBCMDS=(...)"
     assert subcmds_m.group(1).split() == [
-        "up", "down", "status", "upgrade",
+        "up", "down", "status", "upgrade", "version",
         "state", "ui", "agent",
         "pair", "secret", "pkg",
     ], f"unexpected release.yml smoke SUBCMDS: {subcmds_m.group(1)!r}"
@@ -1896,7 +1896,7 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
         )
         return ws
 
-    def run_prep(ws, install_ok="success", restore_ok="success", skip="false", seed_cache=False):
+    def run_prep(ws, install_ok="success", restore_ok="success", skip="false", seed_cache=False, github_sha=None):
         rt = pathlib.Path(tempfile.mkdtemp(dir=tmp))
         if seed_cache:
             (rt / "sccache" / "a" / "b").mkdir(parents=True)
@@ -1911,15 +1911,21 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
                    SCCACHE_INSTALL_OUTCOME=install_ok, RESTORE_OUTCOME=restore_ok, SKIP_NORMALIZE=skip)
         env.pop("BASH_ENV", None)
         env.pop("ENV", None)
+        if github_sha is None:
+            env.pop("GITHUB_SHA", None)
+        else:
+            env["GITHUB_SHA"] = github_sha
         r = subprocess.run(["bash", "-c", prep_script], cwd=ws, env=env, text=True, capture_output=True)
         assert r.returncode == 0, (r.stdout, r.stderr)
         return rt, env, parse_kv(gh_out.read_text(encoding="utf-8")), parse_kv(gh_env.read_text(encoding="utf-8"))
 
     ws = make_norm_ws("0.0.2606")
     snap = {rel: (ws / rel).read_bytes() for rel in ("Cargo.toml", "Cargo.lock", "imp/Cargo.toml", "ui/Cargo.toml")}
-    rt, penv, out_kv, env_kv = run_prep(ws, seed_cache=True)
+    sample_sha = "0123456789abcdef0123456789abcdef01234567"
+    rt, penv, out_kv, env_kv = run_prep(ws, seed_cache=True, github_sha=sample_sha)
     assert out_kv == {"sccache_ready": "true", "orig_version": "0.0.2606", "normalized": "true", "cacheable_versions": "true"}, out_kv
     assert env_kv["IMP_BUILD_VERSION"] == "0.0.2606" and "SCCACHE_GHA_ENABLED" not in env_kv
+    assert env_kv["IMP_BUILD_COMMIT"] == sample_sha and "IMP_GIT_SHA" not in env_kv
     assert not (rt / "sccache" / "badlink").exists() and not (rt / "sccache" / "badlink").is_symlink()
     cutoff = float((rt / "sccache.cutoff").read_text(encoding="ascii").strip())
     assert (rt / "sccache" / "a" / "b" / "old").stat().st_mtime < cutoff
@@ -1955,8 +1961,9 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
     # Non-canonical prerelease, SKIP_NORMALIZE, and versioned path dep leave manifests untouched.
     ws_rc = make_norm_ws("0.0.2606-rc.1")
     rc_before = (ws_rc / "Cargo.toml").read_bytes()
-    _, _, out_rc, env_rc = run_prep(ws_rc, install_ok="failure")
+    _, _, out_rc, env_rc = run_prep(ws_rc, install_ok="failure", github_sha="not-a-sha\nBAD=1")
     assert out_rc["normalized"] == "false" and out_rc["cacheable_versions"] == "false" and "IMP_BUILD_VERSION" not in env_rc
+    assert "IMP_BUILD_COMMIT" not in env_rc and "BAD" not in env_rc
     assert (ws_rc / "Cargo.toml").read_bytes() == rc_before
     _, _, out_sk, env_sk = run_prep(make_norm_ws("0.0.2606"), install_ok="failure", skip="true")
     assert out_sk["normalized"] == "false" and out_sk["cacheable_versions"] == "false" and env_sk["IMP_BUILD_VERSION"] == "0.0.2606"

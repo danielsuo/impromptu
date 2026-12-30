@@ -15,15 +15,17 @@ config-loaded `packages/*` (`plugin.toml` and v2 `package.toml`) +
     `AgentCliWith`, `EngineCommand`, `GlobalOpts`, `RunOpts`, `EngineOpts`,
     `PkgCommand`, `InspectArgs`, `OutputFormat`, `is_headless`) exposing four
     visible global flags (`--config`, `--json`, `--agent`, `-v`/`--verbose`)
-    and 10 top-level commands in three `imp --help` groups:
+    and 11 top-level commands in three `imp --help` groups:
     -   **Lifecycle:** `imp up` (clean `(re)start` of the supervised `state`,
         `ui`, and live `lead` agent triad; auto-configures on first run;
         `--detach`, `--service`, `--tailscale`, `--no-tailscale`, `--pair`,
         `--setup`), `imp down` (stop while preserving data;
         `--uninstall-service`, `--tailscale-off`), `imp status` (running
-        processes, URLs, version, and health; `--check`, `--strict`, `--pkg`),
-        and `imp upgrade` (`--check`, `--rollback`, `--status`, `--version`,
-        `--force`, `--dry-run`).
+        processes, URLs, version, commit link, and health; `--check`,
+        `--strict`, `--pkg`), `imp upgrade` (`--check`, `--rollback`,
+        `--status`, `--version`, `--force`, `--dry-run`), and `imp version`
+        (detailed build metadata and commit link; `--short`, `--commit`,
+        `--commit-url`).
     -   **Services:** `imp state` (run the State server over `--http`,
         `--listen`, or stdio, plus `seed`, `mirror`, `migrate`, `backup`, and
         `scope` subcommands), `imp ui` (run the web UI server with embedded

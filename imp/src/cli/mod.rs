@@ -33,6 +33,7 @@ pub mod style;
 pub mod ui;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub mod upgrade;
+pub mod version;
 
 pub use inspect::{InspectArgs, InspectCommand};
 pub use lifecycle::{ServeSubcommand, ServeUiArgs, StatusArgs};
@@ -61,6 +62,7 @@ pub use crate::agent_cli::AgentArgs;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub use crate::supervise::UpArgs;
 pub use ui::UiCommand;
+pub use version::VersionArgs;
 
 use crate::widgets::UiCliArgs;
 use clap::{Args, Subcommand, ValueEnum};
@@ -682,6 +684,9 @@ pub enum EngineCommand {
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
     #[command(display_order = 13)]
     Upgrade(DisabledCommandArgs),
+    /// Show detailed version, commit, and build info.
+    #[command(display_order = 14)]
+    Version(VersionArgs),
 }
 
 impl std::fmt::Debug for EngineCommand {
@@ -717,6 +722,7 @@ impl std::fmt::Debug for EngineCommand {
             #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
             Self::Secret(args) => f.debug_tuple("Secret").field(args).finish(),
             Self::Upgrade(args) => f.debug_tuple("Upgrade").field(args).finish(),
+            Self::Version(args) => f.debug_tuple("Version").field(args).finish(),
         }
     }
 }
@@ -1210,6 +1216,7 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
             | EngineCommand::Pair(_)
             | EngineCommand::Secret { .. }
             | EngineCommand::Upgrade(_)
+            | EngineCommand::Version(_)
     )
 }
 
@@ -1278,6 +1285,12 @@ pub async fn dispatch_cli_command(
             )
             .await,
         ),
+        EngineCommand::Version(args) => Some(version::run_version_command(
+            args,
+            cli.opts.config.as_deref(),
+            cli.opts.output_format,
+            ui.is_some(),
+        )),
         #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
         EngineCommand::Pair(args) => Some(
             match pair::run_pair_command_typed_async(
