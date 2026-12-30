@@ -26,6 +26,7 @@ mod leak_guard;
 pub mod lkg;
 pub mod media_rpc;
 pub mod merge_train;
+pub mod oss;
 pub mod pipeline;
 pub mod pre_promote;
 pub mod prewarm;

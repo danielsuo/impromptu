@@ -71,6 +71,10 @@ path = "tests/command_handlers_test.rs"
 name = "host_bridge_test"
 path = "tests/host_bridge_test.rs"
 
+[[test]]
+name = "oss_test"
+path = "tests/oss_test.rs"
+
 [[example]]
 name = "flywheel_host_bin"
 path = "tests/flywheel_host_bin.rs"

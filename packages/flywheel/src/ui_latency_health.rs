@@ -12,7 +12,7 @@
 //!   click/navigation -> `2×rAF` first content paint and interactive settle p50/p95.
 //!   Unmounted views (or empty-feed threads) are reported honestly as skipped, never fabricated.
 
-mod cdp;
+pub(crate) mod cdp;
 
 pub use cdp::{is_readonly_api_request, run_ui_latency_probe};
 

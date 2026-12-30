@@ -269,11 +269,11 @@ async fn probe_http(base_url: &str, timeout: Duration, out: &mut UiLatencyProbeR
     }
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
 }
 
-fn discover_chromium_bin() -> Option<PathBuf> {
+pub(crate) fn discover_chromium_bin() -> Option<PathBuf> {
     const NAMES: &[&str] = &[
         "chromium",
         "chromium-browser",
@@ -309,20 +309,55 @@ fn discover_chromium_bin() -> Option<PathBuf> {
 ///
 /// Field drop order is intentional: `child` is dropped (killing its PGID) before `temp_profile`
 /// deletes the ephemeral user-data directory.
-struct ManagedChrome {
+pub(crate) struct ManagedChrome {
     ws_url: String,
     child: Option<ChildProcessGroup>,
     temp_profile: Option<TempDir>,
 }
 
 impl ManagedChrome {
+    pub(crate) fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(ChildProcessGroup::id)
+    }
+
     async fn launch(bin: &Path, timeout: Duration) -> Result<Self, String> {
         let temp_profile = tempfile::Builder::new()
             .prefix("imp-ui-latency-")
             .tempdir()
             .map_err(|e| format!("create temp Chromium profile: {e}"))?;
         let _ = fs::set_permissions(temp_profile.path(), fs::Permissions::from_mode(0o700));
-        let active_port = temp_profile.path().join("DevToolsActivePort");
+        let profile_dir = temp_profile.path().to_path_buf();
+        Self::launch_inner(bin, &profile_dir, Some(temp_profile), None, timeout).await
+    }
+
+    /// Launches headless Chromium against a caller-owned persistent `--user-data-dir` (optionally
+    /// isolating `HOME` and `XDG_*` under `isolated_home`). The caller owns `profile_dir` cleanup.
+    pub(crate) async fn launch_with_profile(
+        bin: &Path,
+        profile_dir: &Path,
+        isolated_home: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(profile_dir)
+            .map_err(|e| format!("create Chromium profile '{}': {e}", profile_dir.display()))?;
+        let _ = fs::set_permissions(profile_dir, fs::Permissions::from_mode(0o700));
+        Self::launch_inner(bin, profile_dir, None, isolated_home, timeout).await
+    }
+
+    async fn launch_inner(
+        bin: &Path,
+        profile_dir: &Path,
+        temp_profile: Option<TempDir>,
+        isolated_home: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let active_port = profile_dir.join("DevToolsActivePort");
+        // Remove any stale port file when reusing a persistent profile directory.
+        let _ = fs::remove_file(&active_port);
 
         let mut cmd = Command::new(bin);
         scrub_flywheel_child_env(&mut cmd);
@@ -337,6 +372,17 @@ impl ManagedChrome {
             "WAYLAND_DISPLAY",
         ] {
             cmd.env_remove(key);
+        }
+        if let Some(home) = isolated_home {
+            fs::create_dir_all(home)
+                .map_err(|e| format!("create Chromium home '{}': {e}", home.display()))?;
+            let _ = fs::set_permissions(home, fs::Permissions::from_mode(0o700));
+            cmd.env("HOME", home)
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_CACHE_HOME", home.join("cache"))
+                .env("XDG_STATE_HOME", home.join("state"))
+                .env("XDG_DATA_HOME", home.join("data"))
+                .env_remove("DBUS_SESSION_BUS_ADDRESS");
         }
         cmd.args([
             "--headless=new",
@@ -353,7 +399,7 @@ impl ManagedChrome {
             "--remote-debugging-port=0",
             "--window-size=1440,900",
         ]);
-        cmd.arg(format!("--user-data-dir={}", temp_profile.path().display()));
+        cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
         cmd.arg("about:blank");
 
         let child = ChildProcessGroup::spawn_with_stdio(
@@ -368,7 +414,7 @@ impl ManagedChrome {
         let mut managed = Self {
             ws_url: String::new(),
             child: Some(child),
-            temp_profile: Some(temp_profile),
+            temp_profile,
         };
 
         let deadline = Instant::now() + timeout;
@@ -406,7 +452,7 @@ impl ManagedChrome {
         }
     }
 
-    async fn shutdown(&mut self) {
+    pub(crate) async fn shutdown(&mut self) {
         if let Some(mut child) = self.child.take() {
             child.signal_term();
             let deadline = Instant::now() + SHUTDOWN_GRACE;
@@ -541,7 +587,7 @@ enum CdpSessionError {
     Failed(String),
 }
 
-fn validate_loopback_devtools_ws_url(ws_url: &str) -> Result<(), String> {
+pub(crate) fn validate_loopback_devtools_ws_url(ws_url: &str) -> Result<(), String> {
     let Some(rest) = ws_url.strip_prefix("ws://127.0.0.1:") else {
         return Err("CDP WebSocket URL must target ws://127.0.0.1:<port>/devtools/...".to_string());
     };
@@ -565,7 +611,7 @@ fn validate_loopback_devtools_ws_url(ws_url: &str) -> Result<(), String> {
 
 /// Resolves a Node.js binary with built-in `WebSocket` (Node >= 22), scanning PATH and standard
 /// candidate locations so an older `node` (< 22) earlier in PATH does not mask a newer Node >= 22.
-fn resolve_cdp_node_bin() -> Result<PathBuf, String> {
+pub(crate) fn resolve_cdp_node_bin() -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut push_unique = |p: PathBuf| {
         if p.is_file() && !candidates.contains(&p) {
@@ -595,7 +641,7 @@ fn resolve_cdp_node_bin() -> Result<PathBuf, String> {
     fallback.ok_or_else(|| "no Node.js (>=22) WebSocket runtime found on PATH".to_string())
 }
 
-fn probe_node_major_version(node: &Path) -> Option<u32> {
+pub(crate) fn probe_node_major_version(node: &Path) -> Option<u32> {
     let mut cmd = Command::new(node);
     scrub_flywheel_child_env(&mut cmd);
     cmd.arg("--version");

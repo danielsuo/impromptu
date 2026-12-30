@@ -50,7 +50,7 @@ const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Parser)]
 #[command(
     name = "imp flywheel",
-    about = "OSS fast-landing flywheel commands (diff-stat, ui-fast, ui-lane, ui-overlay, prewarm, capture, tree-digest, proof, lkg)"
+    about = "OSS fast-landing flywheel commands (diff-stat, ui-fast, ui-lane, ui-overlay, prewarm, capture, tree-digest, proof, lkg, oss)"
 )]
 pub struct FlywheelCli {
     #[command(subcommand)]
@@ -85,6 +85,42 @@ pub enum FlywheelSubcommand {
     EcosystemAudit(FlywheelEcosystemAuditArgs),
     /// Validate and audit the canonical Feature Map manifest, or sweep findings into a Store.
     FeatureMap(FlywheelFeatureMapArgs),
+    /// Run the isolated-HOME, ephemeral-port end-to-end OSS dogfood loop (CLI, CDP, restart, upgrade/rollback).
+    Oss(FlywheelOssArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct FlywheelOssArgs {
+    /// Explicit OSS `imp` executable to test (defaults to `IMP_BIN`, local target, or `PATH`).
+    #[arg(long = "imp-bin", value_name = "PATH")]
+    pub imp_bin: Option<PathBuf>,
+    /// Optional distinct `vB` candidate `imp` executable for Stage 4 upgrade/rollback.
+    #[arg(long = "upgrade-bin", value_name = "PATH")]
+    pub upgrade_bin: Option<PathBuf>,
+    /// Explicitly require headless Chromium CDP checks (enabled by default).
+    #[arg(long = "headless-chrome", conflicts_with = "skip_browser")]
+    pub headless_chrome: bool,
+    /// Skip headless Chromium CDP checks (for CI hosts without Chromium/Node >= 22).
+    #[arg(long = "skip-browser", conflicts_with = "headless_chrome")]
+    pub skip_browser: bool,
+    /// Explicit Chromium/Chrome executable path.
+    #[arg(long, value_name = "PATH")]
+    pub chrome: Option<PathBuf>,
+    /// Optional output directory to retain CDP screenshots even when `--keep-tmp` is omitted.
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+    /// Preserve the isolated temporary sandbox directory after tearing down all processes.
+    #[arg(long = "keep-tmp")]
+    pub keep_tmp: bool,
+    /// Overall timeout in seconds for Stages 1-4 (cleanup always runs afterward).
+    #[arg(long = "timeout-secs", default_value_t = crate::oss::DEFAULT_OSS_TIMEOUT_SECS)]
+    pub timeout_secs: u64,
+    /// Post-swap health soak duration in seconds forwarded to `imp upgrade`.
+    #[arg(long = "soak-secs", default_value_t = crate::oss::DEFAULT_OSS_SOAK_SECS)]
+    pub soak_secs: u64,
+    /// Emit machine-readable JSON report.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1395,6 +1431,31 @@ pub async fn run_cli_from_args_with_host(
                 ));
             }
             Ok(())
+        }
+        FlywheelSubcommand::Oss(a) => {
+            let _ = a.headless_chrome;
+            let cfg = crate::oss::OssLoopConfig {
+                imp_bin: a.imp_bin,
+                upgrade_bin: a.upgrade_bin,
+                skip_browser: a.skip_browser,
+                chrome_bin: a.chrome,
+                out_dir: a.out,
+                keep_tmp: a.keep_tmp,
+                timeout: Duration::from_secs(a.timeout_secs.max(5)),
+                soak_secs: a.soak_secs,
+                ..crate::oss::OssLoopConfig::default()
+            };
+            let report = crate::oss::run_oss_loop(cfg).await?;
+            if a.json || json_default {
+                println!("{}", serde_json::to_string(&report).map_err(|e| e.to_string())?);
+            } else {
+                print!("{}", crate::oss::format_oss_report_text(&report));
+            }
+            if report.passed {
+                Ok(())
+            } else {
+                Err(report.failure_summary())
+            }
         }
     }
 }
