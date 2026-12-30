@@ -7448,16 +7448,23 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(byAction(revRow, 'revoke-device')!.hidden, true);
       assert.equal(byAction(sec, 'pair-device')!.hidden, false);
 
-      // Open pairing dialog, generate read_only code, verify secret box + QR + countdown + preserveDom on SSE.
+      // 1-click Pairing Mode auto-mints immediately; Options lets caller customize scope/label and re-mint.
       byAction(sec, 'pair-device')!.click();
       const dlg = findAll(doc.body, (el) => el.id === 'workbench-settings-pair-dialog')[0]!;
       assert.ok(dlg && dlg.open);
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'starting');
+      await flush();
+      assert.deepEqual(startReqs[0], { scope: 'owner' });
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'active');
+      byAction(dlg, 'pair-options')!.click();
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'form');
+      assert.equal(byPart(dlg, 'pair-code')!.textContent, '');
       byPart(dlg, 'pair-scope')!.value = 'read_only';
       byPart(dlg, 'pair-label')!.value = 'Tablet';
       byAction(dlg, 'pair-generate')!.click();
       await flush();
 
-      assert.deepEqual(startReqs[0], { scope: 'read_only', label: 'Tablet' });
+      assert.deepEqual(startReqs[1], { scope: 'read_only', label: 'Tablet' });
       assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'active');
       assert.equal(byPart(dlg, 'pair-secret')!.hasAttribute('data-imp-secret'), true);
       assert.equal(byPart(dlg, 'pair-code')!.textContent, 'K7M4-P9Q2');
@@ -7492,9 +7499,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(byPart(dlg, 'pair-qr')!.children.length, 0);
       assert.match(byPart(dlg, 'pair-status')!.title, /expired/i);
 
-      // Generate new code -> consumed detection ignores pre-offer device, wipes on newly paired device.
-      byAction(dlg, 'pair-new')!.click();
-      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'form');
+      // 1-click Generate new QR -> consumed detection ignores pre-offer device, wipes on newly paired device.
       const offer2Start = Date.now();
       nextOffer = async () => ({
         pairing_id: 'pair_2',
@@ -7508,7 +7513,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
         expires_in: 300,
         expires_at_ms: offer2Start + 300_000,
       });
-      byAction(dlg, 'pair-generate')!.click();
+      byAction(dlg, 'pair-new')!.click();
       await flush();
       assert.equal(byPart(dlg, 'pair-code')!.textContent, 'ABCD-2345');
 
@@ -7526,7 +7531,6 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       assert.match(byPart(dlg, 'pair-status')!.title, /Device paired/);
 
       // Already-expired offer (expires_in: 0) is never rendered; active offer wiped on closePairingDialog().
-      byAction(dlg, 'pair-new')!.click();
       nextOffer = async () => ({
         pairing_id: 'pair_3',
         code: 'DEAD-0000',
@@ -7539,12 +7543,11 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
         expires_in: 0,
         expires_at_ms: Date.now() + 60_000,
       });
-      byAction(dlg, 'pair-generate')!.click();
+      byAction(dlg, 'pair-new')!.click();
       await flush();
       assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'expired');
       assert.equal(byPart(dlg, 'pair-code')!.textContent, '');
 
-      byAction(dlg, 'pair-new')!.click();
       nextOffer = async () => ({
         pairing_id: 'pair_4',
         code: 'LIVE-9999',
@@ -7557,7 +7560,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
         expires_in: 300,
         expires_at_ms: Date.now() + 300_000,
       });
-      byAction(dlg, 'pair-generate')!.click();
+      byAction(dlg, 'pair-new')!.click();
       await flush();
       assert.equal(byPart(dlg, 'pair-code')!.textContent, 'LIVE-9999');
       mounted.closePairingDialog();
@@ -7701,7 +7704,6 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       await mounted.refreshDevices();
       byAction(sec, 'pair-device')!.click();
       const dlg1 = findAll(doc.body, (el) => el.id === 'workbench-settings-pair-dialog')[0]!;
-      byAction(dlg1, 'pair-generate')!.click();
       await flush();
       assert.equal(byPart(dlg1, 'pair-code')!.textContent, 'ABRT-1234');
       mounted.closePairingDialog();
@@ -7709,9 +7711,9 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       startMode = '403';
       byAction(sec, 'pair-device')!.click();
       const dlg2 = findAll(doc.body, (el) => el.id === 'workbench-settings-pair-dialog')[0]!;
-      byAction(dlg2, 'pair-generate')!.click();
       await flush();
       assert.match(byPart(dlg2, 'pair-status')!.title, /Permission denied/);
+      assert.equal(byPart(dlg2, 'pair-form')!.hidden, false);
       assert.equal(byAction(sec, 'pair-device')!.hidden, true);
       ac.abort();
       assert.equal(dlg2.parentNode, null);

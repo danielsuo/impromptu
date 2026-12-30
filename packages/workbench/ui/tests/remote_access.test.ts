@@ -6,6 +6,7 @@ import { registerHooks } from 'node:module';
 import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { PairStartRequest, SettingsSnapshot } from '../index.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(HERE, '..');
@@ -1165,5 +1166,319 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
       assert.equal(byAction(sec, 'show-server-qr')!.hidden, true);
       ac.abort();
     }
+  });
+
+  it('5. task-7607: 1-click Pairing Mode, full URL+code QR payload, Regenerate, Read-only re-mint, loopback callout, 429 recovery, silent 404 suppression & proxied URL rewrite', async (t) => {
+    const assertWebPairUrlAndCode = (raw: string | null, wantServer: string, wantCode: string): void => {
+      assert.ok(raw, 'expected non-null web_pair_url');
+      assert.equal(settings.sanitizeWebPairUrl(raw), raw);
+      assert.equal(settings.extractPairingServerUrl(raw), wantServer);
+      const u = new URL(raw);
+      assert.equal(u.search, '', 'pairing code must never be in query string');
+      assert.equal(new URLSearchParams(u.hash.slice(1)).get('code'), wantCode);
+    };
+    const expectedQrPath = (payload: string): string => {
+      const m = settings.encodeQrMatrix(payload);
+      assert.ok(m, `expected encodable QR payload: ${payload}`);
+      return settings.qrMatrixToSvgPath(m, 4);
+    };
+
+    // (a) Discoverability: search terms & section aliases (including onboarding's 'remote' link).
+    for (const q of ['pairing', 'pairing mode', 'device pairing', 'pair a device', 'enter pairing mode', 'qr code']) {
+      assert.equal(settings.matchesPairedDevicesFilter(q, false, '', []), true, `query "${q}" must match`);
+    }
+    for (const alias of ['remote', 'pairing', 'pairing-mode', 'pairing_mode', 'device-pairing', 'device_pairing']) {
+      assert.equal(settings.matchesPairedDevicesFilter('', false, alias, []), true, `alias "${alias}" must match`);
+    }
+
+    // (b) resolveProxiedPairingUrls: always carries BOTH reachable server URL and pairing code.
+    const iid = 'inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2';
+    const secret = 'K7M4P9Q2abcdefghijklmn';
+    const ephemOffer = {
+      code: 'K7M4-P9Q2',
+      qr_code: secret,
+      web_pair_url: `http://127.0.0.1:54321/stores/default/pair#code=${secret}`,
+      qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent('http://127.0.0.1:54321/stores/default')}&code=${secret}&iid=${iid}`,
+      instance_id: iid,
+    };
+    const rewrittenLocal = settings.resolveProxiedPairingUrls(ephemOffer, {
+      proxiedStorePath: '/stores/default',
+      proxiedUseRoot: true,
+      connectUrl: 'http://127.0.0.1:7700',
+      browserOrigin: 'http://127.0.0.1:7700',
+    });
+    assert.equal(rewrittenLocal.webPairUrl, `http://127.0.0.1:7700/pair#code=${secret}`);
+    assert.equal(
+      rewrittenLocal.qrUri,
+      `impromptu://pair?v=1&url=${encodeURIComponent('http://127.0.0.1:7700')}&code=${secret}&iid=${iid}`,
+    );
+    assertWebPairUrlAndCode(rewrittenLocal.webPairUrl, 'http://127.0.0.1:7700', secret);
+
+    const rewrittenTs = settings.resolveProxiedPairingUrls(ephemOffer, {
+      proxiedStorePath: '/stores/default',
+      proxiedUseRoot: true,
+      connectUrl: 'https://studio.tail1234.ts.net',
+      browserOrigin: 'https://studio.tail1234.ts.net',
+    });
+    assert.equal(rewrittenTs.webPairUrl, `https://studio.tail1234.ts.net/pair#code=${secret}`);
+    assertWebPairUrlAndCode(rewrittenTs.webPairUrl, 'https://studio.tail1234.ts.net', secret);
+
+    // Non-root proxied store preserves /stores/work target in both web and native payloads.
+    const rewrittenWork = settings.resolveProxiedPairingUrls(
+      {
+        code: 'K7M4-P9Q2',
+        qr_code: secret,
+        web_pair_url: `http://127.0.0.1:54321/stores/work/pair#code=${secret}`,
+        qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent('http://127.0.0.1:54321/stores/work')}&code=${secret}&iid=${iid}`,
+        instance_id: iid,
+      },
+      {
+        proxiedStorePath: '/stores/work',
+        proxiedUseRoot: false,
+        connectUrl: 'https://studio.tail1234.ts.net',
+        browserOrigin: 'https://studio.tail1234.ts.net',
+      },
+    );
+    assert.equal(rewrittenWork.webPairUrl, `https://studio.tail1234.ts.net/pair#code=${secret}&store=%2Fstores%2Fwork`);
+    assertWebPairUrlAndCode(rewrittenWork.webPairUrl, 'https://studio.tail1234.ts.net/stores/work', secret);
+    const rewrittenWorkPrefixed = settings.resolveProxiedPairingUrls(
+      {
+        code: 'K7M4-P9Q2',
+        qr_code: secret,
+        web_pair_url: `http://127.0.0.1:54321/stores/work/pair#code=${secret}`,
+        qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent('http://127.0.0.1:54321/stores/work')}&code=${secret}&iid=${iid}`,
+        instance_id: iid,
+      },
+      {
+        proxiedStorePath: '/stores/work',
+        proxiedUseRoot: false,
+        connectUrl: 'https://studio.tail1234.ts.net/stores/work',
+        browserOrigin: 'https://studio.tail1234.ts.net',
+      },
+    );
+    assert.equal(rewrittenWorkPrefixed.webPairUrl, `https://studio.tail1234.ts.net/stores/work/pair#code=${secret}`);
+    assert.equal(
+      rewrittenWorkPrefixed.qrUri,
+      `impromptu://pair?v=1&url=${encodeURIComponent('https://studio.tail1234.ts.net/stores/work')}&code=${secret}&iid=${iid}`,
+    );
+
+    // Same-origin loopback and non-loopback server URLs stay verbatim.
+    const sameOriginUrl = `http://127.0.0.1:7700/stores/default/pair#code=${secret}`;
+    assert.equal(
+      settings.resolveProxiedPairingUrls(
+        { qr_code: secret, web_pair_url: sameOriginUrl, qr_uri: null, instance_id: iid },
+        { proxiedStorePath: '/stores/default', proxiedUseRoot: true, connectUrl: 'http://127.0.0.1:7700', browserOrigin: 'http://127.0.0.1:7700' },
+      ).webPairUrl,
+      sameOriginUrl,
+    );
+    const remoteUrl = `https://other.tail1234.ts.net/pair#code=${secret}`;
+    assert.equal(
+      settings.resolveProxiedPairingUrls(
+        { qr_code: secret, web_pair_url: remoteUrl, qr_uri: null, instance_id: iid },
+        { proxiedStorePath: '/stores/default', proxiedUseRoot: true, connectUrl: 'http://127.0.0.1:7700', browserOrigin: 'http://127.0.0.1:7700' },
+      ).webPairUrl,
+      remoteUrl,
+    );
+
+    // Omitted URLs with a valid code synthesize <connectUrl>/pair#code=<code> (never URL-only); unsafe URIs stay null.
+    const synthesized = settings.resolveProxiedPairingUrls(
+      { code: 'K7M4-P9Q2', qr_code: '', web_pair_url: null, qr_uri: null, instance_id: iid },
+      { proxiedStorePath: null, proxiedUseRoot: true, connectUrl: 'https://studio.tail1234.ts.net', browserOrigin: 'https://studio.tail1234.ts.net' },
+    );
+    assert.equal(synthesized.webPairUrl, 'https://studio.tail1234.ts.net/pair#code=K7M4-P9Q2');
+    assert.match(synthesized.qrUri!, /^impromptu:\/\/pair\?v=1&url=https%3A%2F%2Fstudio\.tail1234\.ts\.net&code=K7M4-P9Q2/);
+    const rejected = settings.resolveProxiedPairingUrls(
+      { code: 'K7M4-P9Q2', qr_code: secret, web_pair_url: 'javascript:alert(1)', qr_uri: 'https://evil.example/pair', instance_id: iid },
+      { proxiedStorePath: null, proxiedUseRoot: true, connectUrl: 'https://studio.tail1234.ts.net', browserOrigin: 'https://studio.tail1234.ts.net' },
+    );
+    assert.deepEqual(rejected, { webPairUrl: null, qrUri: null });
+
+    // (c) End-to-end Pairing Mode controller lifecycle.
+    const baseNow = 1_760_000_000_000;
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: baseNow });
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+    const doc = new FakeDoc('#pairing-mode', 'http://127.0.0.1:7700');
+    const root = doc.createElement('div');
+    doc.body.append(root);
+    const ac = new AbortController();
+    const syncPhase = signal<'live' | 'reconnecting' | 'offline'>('live');
+    const snap = signal<SettingsSnapshot | null>({
+      file: { path: '/tmp/config.toml', exists: true, writable: true, baseHash: 'h1', overrideCount: 0 },
+      pendingRestartKeys: [],
+      allowRestart: false,
+      unmodeledSections: [],
+      sections: [],
+    });
+
+    let raCalls = 0;
+    let mintSeq = 0;
+    let offerMode: 'ephem' | 'https' | '429' | 'short-ttl' = 'ephem';
+    const startReqs: PairStartRequest[] = [];
+    const codes = ['K7M4-P9Q2', 'N3W8-R5T6', 'C2D4-F6G8', 'H9J2-M4N6', 'P3Q5-S7T9', 'V2W4-X6Y8'];
+    const secrets = codes.map((c, i) => `${c.replace('-', '')}secretpad0000${i}`);
+    const mounted = settings.mountWorkbenchSettings(root as unknown as HTMLElement, {
+      api: {
+        getHello: async () => ({
+          instance_id: iid,
+          capabilities: ['auth.device_tokens'],
+          store_proxied_path: '/stores/default',
+          store_proxied_root: true,
+        }),
+        getRemoteAccess: async () => {
+          raCalls++;
+          throw Object.assign(new Error('not found'), { status: 404 });
+        },
+        listDevices: async () => [],
+        startPairing: async (req) => {
+          startReqs.push(req);
+          if (offerMode === '429') {
+            throw Object.assign(new Error('too many active pairing codes'), { status: 429 });
+          }
+          const idx = mintSeq++;
+          const code = codes[idx]!;
+          const qrCode = secrets[idx]!;
+          const base = offerMode === 'https' ? 'https://studio.tail1234.ts.net' : 'http://127.0.0.1:54321/stores/default';
+          const ttl = offerMode === 'short-ttl' ? 2 : 300;
+          return {
+            pairing_id: `pair_${idx + 1}`,
+            code,
+            qr_code: qrCode,
+            web_pair_url: `${base}/pair#code=${qrCode}`,
+            qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent(base)}&code=${qrCode}&iid=${iid}`,
+            instance_id: iid,
+            principal: 'human:owner',
+            scopes: [req.scope],
+            label: req.label ?? null,
+            expires_in: ttl,
+            expires_at_ms: Date.now() + ttl * 1000,
+          };
+        },
+        getSettings: async () => snap.peek()!,
+        getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+        patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: snap.peek()! }),
+        requestRestart: async () => false,
+      },
+      pluginSetup: false,
+      snapshot: snap,
+      query: signal(''),
+      modifiedOnly: signal(false),
+      section: signal(''),
+      syncPhase,
+      setQuery: () => {},
+      setModifiedOnly: () => {},
+      onSnapshotCommitted: () => {},
+      signal: ac.signal,
+    });
+    await flush();
+
+    const sec = byPart(root, 'paired-devices')!;
+    assert.equal(sec.hidden, false);
+    assert.equal(byAction(sec, 'toggle-disclosure')!.getAttribute('aria-expanded'), 'true');
+    assert.match(byAction(sec, 'toggle-disclosure')!.textContent, /Device Pairing & Remote Access/);
+    const emptyPairBtn = byAction(sec, 'pair-device-empty')!;
+    assert.equal(emptyPairBtn.textContent, 'Pair a device');
+    assert.equal(raCalls, 1);
+
+    // 1-click Pair a device enters loading (no form flash) -> active QR with rewritten URL + code + loopback callout.
+    emptyPairBtn.click();
+    const dlg = findAll(doc.body, (el) => el.id === 'workbench-settings-pair-dialog')[0]!;
+    assert.equal(dlg.title, 'Pairing Mode');
+    assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'starting');
+    assert.equal(byPart(dlg, 'pair-loading')!.hidden, false);
+    assert.equal(byPart(dlg, 'pair-form')!.hidden, true);
+    await flush();
+
+    const fullUrl1 = `http://127.0.0.1:7700/pair#code=${secrets[0]}`;
+    assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'active');
+    assert.equal(byPart(dlg, 'pair-loading')!.hidden, true);
+    assert.equal(byPart(dlg, 'pair-code')!.textContent, codes[0]);
+    assert.equal(byPart(dlg, 'pair-uri')!.textContent, fullUrl1);
+    assert.equal(byPart(dlg, 'pair-server-url')!.textContent, 'http://127.0.0.1:7700');
+    assert.equal(byPart(dlg, 'pair-countdown')!.textContent, 'Expires in 5:00');
+    const qrD1 = findAll(byPart(dlg, 'pair-qr')!, (el) => el.tagName === 'PATH')[0]!.getAttribute('d')!;
+    assert.equal(qrD1, expectedQrPath(fullUrl1), 'SVG QR must encode full server URL + pairing code');
+    assert.notEqual(qrD1, expectedQrPath('http://127.0.0.1:7700'), 'SVG QR must never be URL-only when a code exists');
+    const lbCallout = byPart(dlg, 'pair-loopback-callout')!;
+    assert.equal(lbCallout.hidden, false);
+    assert.match(lbCallout.textContent, /imp up --tailscale/);
+    assert.match(lbCallout.textContent, /LAN access.*:7700/);
+
+    // Silent 3s pairing poll does NOT spam 404 /api/auth/remote-access; explicit refresh still probes.
+    t.mock.timers.tick(settings.PAIR_POLL_INTERVAL_MS);
+    await flush();
+    assert.equal(raCalls, 1);
+    await mounted.refreshDevices();
+    await flush();
+    assert.equal(raCalls, 2);
+
+    // Toggle Native app QR, then Regenerate on HTTPS -> fresh code/SVG, preserves native mode, hides loopback callout.
+    const nativeSw = byPart(dlg, 'pair-native-switch')!;
+    nativeSw.checked = true;
+    nativeSw.dispatchEvent({ type: 'imp-change', detail: { checked: true } });
+    offerMode = 'https';
+    byAction(dlg, 'pair-regenerate')!.click();
+    await flush();
+    const fullNative2 = `impromptu://pair?v=1&url=${encodeURIComponent('https://studio.tail1234.ts.net')}&code=${secrets[1]}&iid=${iid}`;
+    assert.equal(byPart(dlg, 'pair-code')!.textContent, codes[1]);
+    assert.equal(byPart(dlg, 'pair-body')!.dataset['pairQrMode'], 'native');
+    assert.equal(byPart(dlg, 'pair-uri')!.textContent, fullNative2);
+    assert.equal(lbCallout.hidden, true);
+    const qrD2 = findAll(byPart(dlg, 'pair-qr')!, (el) => el.tagName === 'PATH')[0]!.getAttribute('d')!;
+    assert.notEqual(qrD2, qrD1);
+    assert.equal(qrD2, expectedQrPath(fullNative2));
+
+    // Read-only toggle re-mints with scope=read_only; offline blocks re-mint and reverts switch.
+    const roSw = byPart(dlg, 'pair-readonly-switch')!;
+    assert.equal(roSw.checked, false);
+    roSw.checked = true;
+    roSw.dispatchEvent({ type: 'imp-change', detail: { checked: true } });
+    await flush();
+    assert.equal(startReqs[2]!.scope, 'read_only');
+    assert.equal(byPart(dlg, 'pair-offer-scope')!.textContent, 'read_only');
+    assert.equal(byPart(dlg, 'pair-code')!.textContent, codes[2]);
+    assert.equal(roSw.checked, true);
+
+    syncPhase.value = 'offline';
+    await flush();
+    assert.equal(roSw.disabled, true);
+    assert.equal(byAction(dlg, 'pair-regenerate')!.disabled, true);
+    roSw.checked = false;
+    roSw.dispatchEvent({ type: 'imp-change', detail: { checked: false } });
+    assert.equal(roSw.checked, true);
+    assert.equal(startReqs.length, 3);
+    syncPhase.value = 'live';
+    await flush();
+
+    // 429 during Regenerate wipes old secret and restores visible form + warning callout (no blank dialog).
+    offerMode = '429';
+    byAction(dlg, 'pair-regenerate')!.click();
+    await flush();
+    assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'form');
+    assert.equal(byPart(dlg, 'pair-form')!.hidden, false);
+    assert.equal(byPart(dlg, 'pair-loading')!.hidden, true);
+    assert.equal(byPart(dlg, 'pair-code')!.textContent, '');
+    assert.equal(byPart(dlg, 'pair-qr')!.children.length, 0);
+    assert.equal(byPart(dlg, 'pair-status')!.title, 'Too many active pairing codes');
+
+    // Short TTL expires -> "Expired — Generate new QR" -> 1-click pair-new mints fresh QR.
+    offerMode = 'short-ttl';
+    byAction(dlg, 'pair-generate')!.click();
+    await flush();
+    assert.equal(byPart(dlg, 'pair-code')!.textContent, codes[3]);
+    t.mock.timers.tick(2000);
+    await flush();
+    assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'expired');
+    assert.equal(byPart(dlg, 'pair-status')!.title, 'Expired \u2014 Generate new QR');
+    assert.equal(byAction(dlg, 'pair-new')!.textContent, 'Generate new QR');
+    offerMode = 'https';
+    byAction(dlg, 'pair-new')!.click();
+    await flush();
+    assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'active');
+    assert.equal(byPart(dlg, 'pair-code')!.textContent, codes[4]);
+    assert.equal(byPart(dlg, 'pair-uri')!.textContent, `https://studio.tail1234.ts.net/pair#code=${secrets[4]}`);
+
+    ac.abort();
   });
 });

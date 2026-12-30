@@ -2199,16 +2199,14 @@ describe('Settings 5-Viewport Visual CDP Gate (F1..F27 + Cloud C6 + Path C)', { 
     await saveShot('after_07_raw_toml_m443_onedark');
     await cdp.evalJs(`document.querySelector('#workbench-settings-toml-dialog')?.close()`);
 
-    // Connect Phone QR pairing dialog (F18): wait for enter transition settle, generate QR offer, and inspect meta gap.
+    // Pairing Mode QR dialog (F18): 1-click auto-mints QR offer; wait for enter transition settle and inspect meta gap.
     await cdp.evalJs(`document.querySelector('[data-action="pair-device"]')?.click()`);
     const pairSettled = await waitDialogSettled('#workbench-settings-pair-dialog');
     assert.equal(pairSettled.opacity, '1', 'Pair QR dialog settled at opacity 1');
     assert.notEqual(pairSettled.bg, 'rgba(0, 0, 0, 0)', 'Pair QR dialog has opaque surface background');
     const pairOffer = await cdp.evalJs<{ offerVis: boolean; hasQrSvg: boolean; metaGapPx: number; labelText: string }>(`(async () => {
       const dlg = document.querySelector('#workbench-settings-pair-dialog');
-      const genBtn = dlg?.querySelector('[data-action="pair-generate"]');
-      if (!genBtn) throw new Error('missing pair-generate button');
-      genBtn.click();
+      if (!dlg?.querySelector('[data-action="pair-regenerate"]')) throw new Error('missing pair-regenerate button');
       const deadline = Date.now() + 2000;
       let offer = null;
       while (Date.now() < deadline) {
@@ -2227,7 +2225,7 @@ describe('Settings 5-Viewport Visual CDP Gate (F1..F27 + Cloud C6 + Path C)', { 
         labelText: lbl && !lbl.hidden ? (lbl.textContent?.trim() || '') : '',
       };
     })()`);
-    assert.equal(pairOffer.offerVis, true, 'F18: Pair QR offer rendered after Generate code');
+    assert.equal(pairOffer.offerVis, true, 'F18: Pair QR offer rendered on 1-click Pair a device');
     assert.equal(pairOffer.hasQrSvg, true, 'F18: Pair QR SVG rendered');
     assert.ok(pairOffer.metaGapPx >= 4, `F18: .imp-wb-pair-meta-left gap >= 4px (got ${pairOffer.metaGapPx})`);
     assert.equal(pairOffer.labelText, 'Phone', 'F18: Pair QR offer label rendered beside scope badge');

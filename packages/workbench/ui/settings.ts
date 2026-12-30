@@ -1156,6 +1156,7 @@ export const REMOTE_ACCESS_SECTION_ALIASES: ReadonlySet<string> = new Set([
   PAIRED_DEVICES_SECTION_ID,
   'paired_devices',
   'devices',
+  'remote',
   'remote-access',
   'remote_access',
   'tailscale',
@@ -1163,6 +1164,11 @@ export const REMOTE_ACCESS_SECTION_ALIASES: ReadonlySet<string> = new Set([
   'connect_mobile',
   'pair',
   'pair-device',
+  'pairing',
+  'pairing-mode',
+  'pairing_mode',
+  'device-pairing',
+  'device_pairing',
   'qr',
 ]);
 export const PAIR_POLL_INTERVAL_MS = 3000;
@@ -1181,7 +1187,7 @@ const DEVICE_AUTH_PATH = 'ui.device_auth';
 const UI_PUBLIC_URL_PATH = 'ui.public_url';
 const STORE_HTTP_PUBLIC_URL_PATH = 'store.http.public_url';
 const PAIRED_DEVICES_SEARCH_TEXT =
-  'remote access tailscale serve funnel https connect phone connect mobile pwa browser paired devices pair device mobile companion state server store url ios android scan token qr code revoke auth device_auth auth.device_tokens owner read_only';
+  'device pairing mode enter pairing mode pair a device remote access tailscale serve funnel https connect phone connect mobile pwa browser paired devices pair device mobile companion state server store url ios android scan token qr code revoke auth device_auth auth.device_tokens owner read_only';
 const PAIR_DISCOVERY_QUERY_TERMS = [
   'qr',
   'pair',
@@ -1246,6 +1252,10 @@ export interface ServerHelloInfo {
   readonly capabilities?: readonly string[];
   /** Optional sanitized absolute Store HTTP URL when bound via Direct-Store mode. */
   readonly store_url?: string;
+  /** Optional `/stores/<id>` path when bound to a same-origin proxied Store on a static UI host. */
+  readonly store_proxied_path?: string;
+  /** True when a proxied Store is the sole or default Store and pairs at the UI root URL. */
+  readonly store_proxied_root?: boolean;
 }
 
 export interface PairedDeviceSummary {
@@ -1489,6 +1499,89 @@ export function extractPairingServerUrl(pairUrl: string | null | undefined): str
   return sanitizeHttpBaseUrl(new URL(native).searchParams.get('url'), true);
 }
 
+/** Host/proxy context used to resolve reachable pairing QR URLs for a minted offer. */
+export interface ProxiedPairingContext {
+  readonly proxiedStorePath: string | null;
+  readonly proxiedUseRoot: boolean;
+  readonly connectUrl: string | null;
+  readonly browserOrigin: string | null;
+}
+
+function sanitizeProxiedStorePath(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw.startsWith('/stores/')) return null;
+  const clean = raw.endsWith('/') ? raw.slice(0, -1) : raw;
+  const storeId = clean.slice('/stores/'.length);
+  return PAIR_STORE_ID_RE.test(storeId) ? clean : null;
+}
+
+/**
+ * Ensures a pairing offer's QR payloads point to a reachable server URL and carry the pairing code:
+ * rewrites ephemeral colocated-store loopback pairing URLs (returned when a static UI host proxies
+ * `/stores/<id>` without forwarding `Host` and `public_url` is unset) to `connectUrl`, and builds
+ * `<connectUrl>/pair#code=<code>` + `impromptu://pair?v=1&...` when the server omits both URLs,
+ * while preserving non-loopback and same-origin server URLs verbatim and never reviving unsafe URIs.
+ */
+export function resolveProxiedPairingUrls(
+  offer: Pick<PairStartOffer, 'qr_code' | 'qr_uri' | 'web_pair_url' | 'instance_id'> & { readonly code?: string },
+  ctx: ProxiedPairingContext,
+): { readonly webPairUrl: string | null; readonly qrUri: string | null } {
+  const webPairUrl = sanitizeWebPairUrl(offer.web_pair_url);
+  const qrUri = sanitizePairUri(offer.qr_uri);
+  const storePath = sanitizeProxiedStorePath(ctx.proxiedStorePath);
+  const base = sanitizeRemoteHttpsUrl(ctx.connectUrl);
+  const browserOrigin = ctx.browserOrigin?.trim() ?? '';
+  const code =
+    (typeof offer.qr_code === 'string' && offer.qr_code.trim()) ||
+    (typeof offer.code === 'string' && offer.code.trim()) ||
+    '';
+  if (
+    !base ||
+    !code ||
+    INVALID_PAIR_FRAG_CODE_RE.test(code) ||
+    LOGO_CTRL_RE.test(code) ||
+    /\s/.test(code)
+  ) {
+    return { webPairUrl, qrUri };
+  }
+  const needsStoreSuffix = Boolean(storePath && !ctx.proxiedUseRoot && !base.endsWith(storePath));
+  const buildWeb = (): string | null => {
+    const storeFrag = needsStoreSuffix ? `&store=${encodeURIComponent(storePath!)}` : '';
+    return sanitizeWebPairUrl(`${base}/pair#code=${code}${storeFrag}`);
+  };
+  const buildNative = (): string | null => {
+    const target = needsStoreSuffix ? `${base}${storePath!}` : base;
+    const iid = typeof offer.instance_id === 'string' ? offer.instance_id.trim() : '';
+    const iidParam = iid ? `&iid=${encodeURIComponent(iid)}` : '';
+    return sanitizePairUri(
+      `impromptu://pair?v=1&url=${encodeURIComponent(target)}&code=${encodeURIComponent(code)}${iidParam}`,
+    );
+  };
+  if (offer.web_pair_url == null && offer.qr_uri == null) {
+    return { webPairUrl: buildWeb(), qrUri: buildNative() };
+  }
+  if (!storePath || !browserOrigin) {
+    return { webPairUrl, qrUri };
+  }
+  const isEphemeralLoopback = (pairUrl: string | null): boolean => {
+    const srv = extractPairingServerUrl(pairUrl);
+    if (!srv) return false;
+    try {
+      const u = new URL(srv);
+      return (
+        u.protocol === 'http:' &&
+        isLoopbackHostname(u.hostname) &&
+        u.origin !== browserOrigin &&
+        u.pathname.endsWith(storePath)
+      );
+    } catch {
+      return false;
+    }
+  };
+  const nextWeb = isEphemeralLoopback(webPairUrl) ? (buildWeb() ?? webPairUrl) : webPairUrl;
+  const nextQr = isEphemeralLoopback(qrUri) ? (buildNative() ?? qrUri) : qrUri;
+  return { webPairUrl: nextWeb, qrUri: nextQr };
+}
+
 /** Maps any `RemoteAccessState` to its canonical status badge, tone, detail line, and non-mutating CLI command. */
 export function remoteAccessBadgeSpec(state: RemoteAccessState): RemoteAccessBadgeSpec {
   switch (state) {
@@ -1607,6 +1700,7 @@ export function sanitizePairedDevicesForCache(raw: unknown): PairedDevicesCacheS
 }
 
 const deviceApiClients = new WeakMap<object, ImpClient>();
+const proxiedStoreByClient = new WeakMap<ImpClient, { readonly path: string; readonly useRoot: boolean }>();
 let boundVersionsModule: VersionsModule | null = null;
 
 /** Associates an `ImpClient` with a `getHello` handler for lazy provider setup wiring. */
@@ -1623,7 +1717,11 @@ async function deviceAuthRequest(
   client: ImpClient,
   path: string,
   init: RequestInit,
-): Promise<{ readonly data: unknown; readonly storeUrl: string | null }> {
+): Promise<{
+  readonly data: unknown;
+  readonly storeUrl: string | null;
+  readonly proxiedStore: { readonly path: string; readonly useRoot: boolean } | null;
+}> {
   const g = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
   const isStatic = typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]'));
   if (g || isStatic) {
@@ -1632,13 +1730,23 @@ async function deviceAuthRequest(
     if (b) {
       const active = b.config.stores.find((s) => s.id === b.activeStoreId) ?? b.config.stores[0];
       const storeUrl = sanitizeRemoteHttpsUrl(active?.url);
+      const proxiedPath = sanitizeProxiedStorePath(active?.url);
+      const proxiedStore = proxiedPath && active
+        ? {
+            path: proxiedPath,
+            useRoot: b.config.stores.length === 1 || (Boolean(b.config.activeStoreId) && active.id === b.config.activeStoreId),
+          }
+        : null;
+      if (proxiedStore) proxiedStoreByClient.set(client, proxiedStore);
+      else proxiedStoreByClient.delete(client);
       const data = path === '/api/hello'
         ? await ds.fetchStoreHelloDirect(client, b, undefined, init.signal ?? undefined)
         : await ds.storeAuthRequestDirect(client, b, path, init);
-      return { data, storeUrl };
+      return { data, storeUrl, proxiedStore };
     }
   }
-  return { data: await client.json<unknown>(path, init), storeUrl: null };
+  proxiedStoreByClient.delete(client);
+  return { data: await client.json<unknown>(path, init), storeUrl: null, proxiedStore: null };
 }
 
 /** Creates typed `/api/hello` and `/api/auth/{devices,pair/start}` callers backed by `ImpClient`. */
@@ -1647,12 +1755,16 @@ export function createHttpDeviceAuthApi(client: ImpClient): WorkbenchDeviceAuthA
     (await deviceAuthRequest(client, path, init)).data;
   const api: WorkbenchDeviceAuthApi = {
     async getHello(signal?: AbortSignal): Promise<ServerHelloInfo> {
-      const { data: raw, storeUrl } = await deviceAuthRequest(client, '/api/hello', {
+      const { data: raw, storeUrl, proxiedStore } = await deviceAuthRequest(client, '/api/hello', {
         method: 'GET',
         cache: 'no-store',
         ...(signal ? { signal } : {}),
       });
-      if (!isPlainRecord(raw)) return storeUrl ? { store_url: storeUrl } : {};
+      const storeMeta = {
+        ...(storeUrl ? { store_url: storeUrl } : {}),
+        ...(proxiedStore ? { store_proxied_path: proxiedStore.path, store_proxied_root: proxiedStore.useRoot } : {}),
+      };
+      if (!isPlainRecord(raw)) return storeMeta;
       const caps = Array.isArray(raw['capabilities'])
         ? raw['capabilities'].filter((x): x is string => typeof x === 'string')
         : undefined;
@@ -1664,7 +1776,7 @@ export function createHttpDeviceAuthApi(client: ImpClient): WorkbenchDeviceAuthA
         ...(instanceId !== undefined ? { instance_id: instanceId } : {}),
         ...(modes !== undefined ? { auth_modes: modes } : {}),
         ...(caps !== undefined ? { capabilities: caps } : {}),
-        ...(storeUrl ? { store_url: storeUrl } : {}),
+        ...storeMeta,
       };
     },
     async getRemoteAccess(signal?: AbortSignal): Promise<RemoteAccessStatus | null> {
@@ -3176,12 +3288,12 @@ export function buildSettingsSearchItems(
     }
   }
   if (opts.includePairedDevices) {
-    const category = 'Access \u203a Remote Access';
+    const category = 'Access \u203a Device Pairing';
     const devices = opts.devices ?? [];
     out.push({
       id: `settings-section:${PAIRED_DEVICES_SECTION_ID}`,
-      label: 'Remote Access & Paired Devices',
-      description: 'Tailscale HTTPS status, Connect Phone QR pairing, and revocable device tokens',
+      label: 'Device Pairing & Remote Access',
+      description: 'Pairing Mode QR code, Tailscale HTTPS status, and revocable paired devices',
       category,
       ...(devices.length > 0 ? { badge: String(devices.length) } : {}),
       icon: 'lock',
@@ -3678,7 +3790,19 @@ const SETTINGS_EDITOR_CSS = `@layer widgets {
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-wrap: wrap;
+    gap: var(--imp-space-2) var(--imp-space-4);
     min-inline-size: 0;
+  }
+
+  .imp-wb-pair-loading {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 160px;
+    margin: 0;
+    font-size: var(--imp-fs-sm);
+    color: var(--imp-fg-muted);
   }
 
   .imp-wb-pair-body,
@@ -4387,7 +4511,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     host: devicesSection,
     key: DISC_KEY_DEVICES,
     level: 1,
-    title: 'Remote Access',
+    title: 'Device Pairing & Remote Access',
     onBeforeCollapse: anchorStickyCollapse,
     onToggle: (next) => {
       setDiscOpen(DISC_KEY_DEVICES, next);
@@ -4404,15 +4528,15 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   const devicesHead = doc.createElement('div');
   devicesHead.className = 'imp-wb-settings-sec-head imp-wb-devices-head imp-section-sticky-head';
   devicesHead.dataset['impStickyHead'] = '1';
-  devicesHead.dataset['impStickyLabel'] = 'Remote Access & Paired Devices';
+  devicesHead.dataset['impStickyLabel'] = 'Device Pairing & Remote Access';
   const devicesHeadText = doc.createElement('div');
   devicesHeadText.className = 'imp-wb-devices-head-text';
   const devicesTitle = doc.createElement('h3');
   devicesTitle.className = 'imp-wb-settings-sec-title';
-  devicesTitle.textContent = 'Remote Access & Paired Devices';
+  devicesTitle.textContent = 'Device Pairing & Remote Access';
   const devicesDesc = doc.createElement('p');
   devicesDesc.className = 'imp-wb-settings-sec-desc';
-  devicesDesc.textContent = 'Private Tailscale HTTPS status and revocable per-device pairing.';
+  devicesDesc.textContent = 'Enter pairing mode for a one-time QR code, and manage Tailscale HTTPS and paired devices.';
   devicesHeadText.append(devicesTitle);
 
   const devicesActions = doc.createElement('div');
@@ -4427,7 +4551,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   pairDeviceBtn.variant = 'primary';
   pairDeviceBtn.dataset['action'] = 'pair-device';
   pairDeviceBtn.hidden = true;
-  pairDeviceBtn.append(doc.createTextNode('Connect Phone'));
+  pairDeviceBtn.append(doc.createTextNode('Pair a device'));
   devicesActions.append(refreshDevicesBtn, pairDeviceBtn);
   devicesHead.append(devicesHeadText, devicesActions);
 
@@ -4517,7 +4641,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   devicesEmptyPairBtn.variant = 'primary';
   devicesEmptyPairBtn.dataset['action'] = 'pair-device-empty';
   devicesEmptyPairBtn.hidden = true;
-  devicesEmptyPairBtn.append(doc.createTextNode('Connect Phone'));
+  devicesEmptyPairBtn.append(doc.createTextNode('Pair a device'));
   const copyServerUrlBtn = doc.createElement('imp-button') as ImpButton;
   copyServerUrlBtn.size = 'sm';
   copyServerUrlBtn.variant = 'secondary';
@@ -7257,6 +7381,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     readonly certGate: ImpCallout;
     readonly certGateText: HTMLSpanElement;
     readonly certRecheckBtn: ImpButton;
+    readonly loadingEl: HTMLParagraphElement;
     readonly form: HTMLDivElement;
     readonly scopeSelect: ImpSelect;
     readonly labelInput: ImpInput;
@@ -7265,9 +7390,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     readonly offerScopeBadge: ImpBadge;
     readonly offerLabelEl: HTMLSpanElement;
     readonly countdownEl: HTMLSpanElement;
+    readonly loopbackCallout: ImpCallout;
+    readonly loopbackCalloutText: HTMLSpanElement;
     readonly qrWrap: HTMLDivElement;
     readonly qrFallbackHint: HTMLParagraphElement;
     readonly modeRow: HTMLDivElement;
+    readonly readOnlySwitch: ImpSwitch;
     readonly nativeSwitch: ImpSwitch;
     readonly codeEl: HTMLElement;
     readonly serverRow: HTMLDivElement;
@@ -7277,7 +7405,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     readonly copyUriBtn: ImpButton;
     readonly uriEl: HTMLElement;
     readonly offerHint: HTMLParagraphElement;
+    readonly optionsBtn: ImpButton;
     readonly checkBtn: ImpButton;
+    readonly regenerateBtn: ImpButton;
     readonly endedActions: HTMLDivElement;
     readonly newCodeBtn: ImpButton;
     qrPath: SVGPathElement | null;
@@ -7290,8 +7420,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let helloOffline = false;
   let helloExternalAuth = false;
   let helloStoreUrl: string | null = null;
+  let helloProxiedStore: { readonly path: string; readonly useRoot: boolean } | null = null;
   let devices: PairedDeviceSummary[] = [];
   let remoteAccessStatus: RemoteAccessStatus | null = null;
+  let remoteAccessUnavailable = false;
   let remoteAccessBusy = false;
   let devicesLoaded = false;
   let devicesBusy = false;
@@ -7497,6 +7629,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       pairUi.starting = false;
       pairUi.urlOnly = null;
       pairUi.startBtn.loading = false;
+      pairUi.regenerateBtn.loading = false;
+      pairUi.loadingEl.hidden = true;
+      pairUi.loopbackCallout.hidden = true;
+      pairUi.loopbackCalloutText.textContent = '';
       pairUi.codeEl.textContent = '';
       pairUi.serverUrlEl.textContent = '';
       pairUi.serverRow.hidden = true;
@@ -7504,6 +7640,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       pairUi.uriRow.hidden = true;
       pairUi.modeRow.hidden = true;
       pairUi.nativeSwitch.checked = false;
+      pairUi.nativeSwitch.hidden = true;
       delete pairUi.body.dataset['pairQrMode'];
       if (pairUi.qrPath) {
         pairUi.qrPath.setAttribute('d', '');
@@ -7570,14 +7707,20 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     pairUi.certRecheckBtn.loading = remoteAccessBusy;
     pairUi.certRecheckBtn.disabled = offline || remoteAccessBusy;
     setOfflineGate(pairUi.certRecheckBtn, offline);
-    pairUi.startBtn.disabled = pairUi.starting || offline || !canPair || certPending;
+    const mintBlocked = pairUi.starting || offline || !canPair || certPending;
+    pairUi.startBtn.disabled = mintBlocked;
     setOfflineGate(pairUi.startBtn, offline);
     pairUi.scopeSelect.disabled = pairUi.starting || certPending;
     pairUi.labelInput.disabled = pairUi.starting || certPending;
+    pairUi.readOnlySwitch.disabled = mintBlocked;
+    pairUi.optionsBtn.disabled = pairUi.starting;
     pairUi.checkBtn.disabled = offline || devicesBusy;
     setOfflineGate(pairUi.checkBtn, offline);
+    pairUi.regenerateBtn.loading = pairUi.starting;
+    pairUi.regenerateBtn.disabled = mintBlocked;
+    setOfflineGate(pairUi.regenerateBtn, offline);
     pairUi.newCodeBtn.hidden = !canPair;
-    pairUi.newCodeBtn.disabled = offline || !canPair || certPending;
+    pairUi.newCodeBtn.disabled = mintBlocked;
     setOfflineGate(pairUi.newCodeBtn, offline);
   };
 
@@ -7604,8 +7747,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       finishPairingOffer(
         'expired',
         'warning',
-        'Pairing code expired',
-        'This one-time pairing code expired and was cleared. Generate a new code to pair a device.',
+        'Expired \u2014 Generate new QR',
+        'This one-time pairing code expired and was cleared. Generate a new QR code to pair a device.',
       );
       return;
     }
@@ -8158,13 +8301,16 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       const raw = await getRemoteAccessFn(signal);
       if (opts.signal.aborted || gen !== devicesReqGen) return;
       remoteAccessStatus = sanitizeRemoteAccessStatus(raw);
+      remoteAccessUnavailable = false;
     } catch (err) {
       if (opts.signal.aborted || gen !== devicesReqGen || isAbortError(err)) return;
       const status = httpErrorStatus(err);
       if (status === 403 || status === 404) {
         remoteAccessStatus = null;
+        remoteAccessUnavailable = true;
       } else if (status === 401) {
         remoteAccessStatus = null;
+        remoteAccessUnavailable = true;
         opts.devicesCache?.clear(status);
       }
     } finally {
@@ -8218,6 +8364,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           helloOffline = false;
           helloExternalAuth = hasExternalAuthMode(hello);
           helloStoreUrl = sanitizeRemoteHttpsUrl(hello.store_url);
+          const proxiedPath = sanitizeProxiedStorePath(hello.store_proxied_path);
+          helloProxiedStore = proxiedPath
+            ? { path: proxiedPath, useRoot: hello.store_proxied_root !== false }
+            : null;
           if (!hasDeviceAuthCapability(hello)) {
             helloState = 'disabled';
             devices = [];
@@ -8246,7 +8396,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       }
 
       if (!refreshOpts?.silent && !devicesLoaded) renderDevices();
-      const shouldProbeRa = hasRemoteAccessApi && (!refreshOpts?.silent || remoteAccessStatus === null || needProbe);
+      const shouldProbeRa =
+        hasRemoteAccessApi &&
+        (!refreshOpts?.silent || (remoteAccessStatus === null && !remoteAccessUnavailable) || needProbe);
       const raPromise = shouldProbeRa ? fetchRemoteAccessStatus(ac.signal, gen) : null;
       const next = await opts.api.listDevices!(ac.signal);
       if (raPromise) await raPromise;
@@ -8449,12 +8601,34 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     ui.qrFallbackHint.hidden = true;
   };
 
+  const syncLoopbackCallout = (ui: PairDialogNodes, serverUrl: string | null): void => {
+    const isLoopback = Boolean(serverUrl && isLoopbackUrl(serverUrl));
+    ui.loopbackCallout.hidden = !isLoopback;
+    if (isLoopback && serverUrl) {
+      let port = '7700';
+      try {
+        port = new URL(serverUrl).port || '7700';
+      } catch {
+        // Keep default port hint.
+      }
+      setTextIfChanged(
+        ui.loopbackCalloutText,
+        `Phones outside this machine cannot reach ${serverUrl}. Run imp up --tailscale for private HTTPS, or use LAN access (imp pair --url http://<lan-ip>:${port}).`,
+      );
+    } else {
+      setTextIfChanged(ui.loopbackCalloutText, '');
+    }
+  };
+
   const syncActivePairingQr = (ui: PairDialogNodes): void => {
     if (!activePairing) return;
     const { url, mode } = activePairingQrPayload(activePairing);
     ui.body.dataset['pairQrMode'] = mode;
     const hasBoth = Boolean(activePairing.webPairUrl && activePairing.qrUri);
-    ui.modeRow.hidden = !hasBoth;
+    ui.modeRow.hidden = false;
+    ui.readOnlySwitch.hidden = false;
+    ui.readOnlySwitch.checked = activePairing.scope === 'read_only';
+    ui.nativeSwitch.hidden = !hasBoth;
     ui.nativeSwitch.checked = hasBoth && mode === 'native';
     const serverUrl = extractPairingServerUrl(url);
     if (serverUrl) {
@@ -8464,12 +8638,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       setTextIfChanged(ui.serverUrlEl, '');
       ui.serverRow.hidden = true;
     }
-    const loopbackNote = serverUrl && isLoopbackUrl(serverUrl)
-      ? 'Loopback URL \u2014 unreachable from a physical phone; run imp up --tailscale. '
-      : '';
+    syncLoopbackCallout(ui, serverUrl);
     setTextIfChanged(
       ui.offerHint,
-      `${loopbackNote}Shown once. Closing this dialog or letting the timer expire clears the code immediately.`,
+      'Shown once. Closing or expiring clears the code immediately.',
     );
     setTextIfChanged(ui.uriLbl, mode === 'web' ? 'Pairing link' : 'Native pairing URI');
     setTextIfChanged(ui.copyUriBtn, mode === 'web' ? 'Copy link' : 'Copy URI');
@@ -8510,8 +8682,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       return;
     }
 
+    const preferNativeQr = Boolean(activePairing?.useNativeQr && activePairing?.webPairUrl);
     wipePairingSecret();
     ui.status.hidden = true;
+    ui.form.hidden = true;
+    ui.endedActions.hidden = true;
+    ui.loadingEl.hidden = false;
     ui.starting = true;
     ui.startBtn.loading = true;
     ui.body.dataset['pairState'] = 'starting';
@@ -8531,6 +8707,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       pairStartAc = null;
       ui.starting = false;
       ui.startBtn.loading = false;
+      ui.loadingEl.hidden = true;
 
       const now = Date.now();
       const deadlineMs = computePairingDeadlineMs(offer, now);
@@ -8538,16 +8715,21 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         finishPairingOffer(
           'expired',
           'warning',
-          'Pairing code expired',
-          'The returned pairing code was already expired and was not displayed. Generate a new code.',
+          'Expired \u2014 Generate new QR',
+          'The returned pairing code was already expired and was not displayed. Generate a new QR code.',
         );
         return;
       }
 
       const offerScope = offer.scopes.length > 0 ? primaryDeviceScope(offer.scopes) : scope;
       const code = formatPairingCode(offer.code);
-      const qrUri = sanitizePairUri(offer.qr_uri);
-      const webPairUrl = sanitizeWebPairUrl(offer.web_pair_url);
+      const proxied = (boundClient ? proxiedStoreByClient.get(boundClient) : undefined) ?? helloProxiedStore;
+      const { webPairUrl, qrUri } = resolveProxiedPairingUrls(offer, {
+        proxiedStorePath: proxied?.path ?? null,
+        proxiedUseRoot: proxied?.useRoot ?? true,
+        connectUrl: resolveServerConnectUrl(true),
+        browserOrigin: doc.defaultView?.location?.origin ?? null,
+      });
       const serverStartedAtMs =
         Number.isFinite(offer.expires_at_ms) && Number.isFinite(offer.expires_in)
           ? offer.expires_at_ms - Math.round(offer.expires_in * 1000)
@@ -8557,7 +8739,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         code,
         qrUri,
         webPairUrl,
-        useNativeQr: !webPairUrl,
+        useNativeQr: (preferNativeQr && Boolean(qrUri)) || !webPairUrl,
         scope: offerScope,
         principal: offer.principal,
         deadlineMs,
@@ -8592,6 +8774,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       pairStartAc = null;
       ui.starting = false;
       ui.startBtn.loading = false;
+      ui.loadingEl.hidden = true;
+      ui.form.hidden = false;
+      ui.endedActions.hidden = true;
       ui.body.dataset['pairState'] = 'form';
       const status = httpErrorStatus(err);
       if (status === 403) {
@@ -8602,6 +8787,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         helloState = 'disabled';
         closePairingDialog(false);
         renderDevices();
+      } else if (status === 429) {
+        setPairStatus(ui, 'warning', 'Too many active pairing codes', errorMessage(err, 'Wait a moment and try generating a new QR code.'));
       } else if (isOfflineNow() || isNetworkError(err)) {
         setPairStatus(ui, 'warning', 'Offline', 'Reconnect to generate a pairing code.');
       } else {
@@ -8618,10 +8805,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     pairTriggerEl = trigger ?? (doc.activeElement instanceof HTMLElement ? doc.activeElement : null);
     const dlg = doc.createElement('imp-dialog') as ImpDialog;
     dlg.id = 'workbench-settings-pair-dialog';
-    dlg.title = urlOnly ? 'Connect Mobile' : 'Connect Phone';
+    dlg.title = urlOnly ? 'Connect Mobile' : 'Pairing Mode';
     dlg.description = urlOnly
       ? 'Scan with your phone camera to open via browser/SSO, or copy this URL into Impromptu on iOS/Android.'
-      : 'Scan from Impromptu on iOS/Android to connect directly to this Store.';
+      : 'Scan with your phone camera or the Impromptu app to pair.';
     dlg.size = 'md';
 
     const pairBody = doc.createElement('div');
@@ -8652,6 +8839,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       void refreshDevices();
     });
     certGate.append(certGateText, certRecheckBtn);
+
+    const pairLoadingEl = doc.createElement('p');
+    pairLoadingEl.className = 'imp-wb-pair-loading';
+    pairLoadingEl.dataset['part'] = 'pair-loading';
+    pairLoadingEl.setAttribute('role', 'status');
+    pairLoadingEl.textContent = 'Generating one-time pairing QR\u2026';
+    pairLoadingEl.hidden = true;
 
     const form = doc.createElement('div');
     form.className = 'imp-wb-pair-form';
@@ -8733,6 +8927,14 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     countdownEl.setAttribute('aria-live', 'off');
     metaRow.append(metaLeft, countdownEl);
 
+    const loopbackCallout = doc.createElement('imp-callout') as ImpCallout;
+    loopbackCallout.tone = 'warning';
+    loopbackCallout.title = 'Localhost-only URL';
+    loopbackCallout.dataset['part'] = 'pair-loopback-callout';
+    loopbackCallout.hidden = true;
+    const loopbackCalloutText = doc.createElement('span');
+    loopbackCallout.append(loopbackCalloutText);
+
     const secretBox = doc.createElement('div');
     secretBox.className = 'imp-wb-pair-secret';
     secretBox.dataset['part'] = 'pair-secret';
@@ -8753,17 +8955,36 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     modeRow.className = 'imp-wb-pair-mode';
     modeRow.dataset['part'] = 'pair-mode-row';
     modeRow.hidden = true;
+    const readOnlySwitch = doc.createElement('imp-switch') as ImpSwitch;
+    readOnlySwitch.size = 'sm';
+    readOnlySwitch.dataset['part'] = 'pair-readonly-switch';
+    readOnlySwitch.setAttribute('aria-label', 'Read-only access');
+    readOnlySwitch.append(doc.createTextNode('Read-only'));
+    readOnlySwitch.addEventListener('imp-change', () => {
+      if (!activePairing || !pairUi || pairUi.starting) return;
+      const nextScope: DeviceScope = readOnlySwitch.checked ? 'read_only' : 'owner';
+      if (nextScope === activePairing.scope) return;
+      if (isOfflineNow() || isCertPendingGateActive() || !canStartPairingNow()) {
+        readOnlySwitch.checked = activePairing.scope === 'read_only';
+        syncPairDialogControls();
+        return;
+      }
+      pairUi.scopeSelect.value = nextScope;
+      void submitStartPairing();
+    });
     const nativeSwitch = doc.createElement('imp-switch') as ImpSwitch;
     nativeSwitch.size = 'sm';
     nativeSwitch.dataset['part'] = 'pair-native-switch';
     nativeSwitch.setAttribute('aria-label', 'Use native app QR');
-    nativeSwitch.append(doc.createTextNode('Native app QR (impromptu://)'));
+    nativeSwitch.title = 'Use impromptu:// deep link';
+    nativeSwitch.hidden = true;
+    nativeSwitch.append(doc.createTextNode('Native app QR'));
     nativeSwitch.addEventListener('imp-change', () => {
       if (!activePairing || !pairUi) return;
       activePairing.useNativeQr = Boolean(nativeSwitch.checked);
       syncActivePairingQr(pairUi);
     });
-    modeRow.append(nativeSwitch);
+    modeRow.append(readOnlySwitch, nativeSwitch);
 
     const codeRow = doc.createElement('div');
     codeRow.className = 'imp-wb-pair-code-row';
@@ -8844,24 +9065,46 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     const offerHint = doc.createElement('p');
     offerHint.className = 'imp-wb-pair-hint';
     offerHint.dataset['part'] = 'pair-offer-hint';
-    offerHint.textContent = 'Shown once. Closing this dialog or letting the timer expire clears the code immediately.';
+    offerHint.textContent = 'Shown once. Closing or expiring clears the code immediately.';
 
     const offerActions = doc.createElement('div');
     offerActions.className = 'imp-wb-pair-actions';
+    const optionsBtn = doc.createElement('imp-button') as ImpButton;
+    optionsBtn.size = 'sm';
+    optionsBtn.variant = 'ghost';
+    optionsBtn.dataset['action'] = 'pair-options';
+    optionsBtn.append(doc.createTextNode('Options'));
+    optionsBtn.addEventListener('click', () => {
+      if (!pairUi || pairUi.starting) return;
+      const curScope = activePairing?.scope;
+      wipePairingSecret();
+      if (curScope) pairUi.scopeSelect.value = curScope;
+      pairUi.status.hidden = true;
+      pairUi.endedActions.hidden = true;
+      pairUi.form.hidden = false;
+      pairUi.body.dataset['pairState'] = 'form';
+      syncPairDialogControls();
+    });
     const checkBtn = doc.createElement('imp-button') as ImpButton;
     checkBtn.size = 'sm';
     checkBtn.variant = 'ghost';
     checkBtn.dataset['action'] = 'pair-check';
     checkBtn.append(doc.createTextNode('Check status'));
     checkBtn.addEventListener('click', () => { void refreshDevices({ silent: true }); });
+    const regenerateBtn = doc.createElement('imp-button') as ImpButton;
+    regenerateBtn.size = 'sm';
+    regenerateBtn.variant = 'secondary';
+    regenerateBtn.dataset['action'] = 'pair-regenerate';
+    regenerateBtn.append(doc.createTextNode('Regenerate'));
+    regenerateBtn.addEventListener('click', () => { void submitStartPairing(); });
     const doneBtn = doc.createElement('imp-button') as ImpButton;
     doneBtn.size = 'sm';
-    doneBtn.variant = 'secondary';
+    doneBtn.variant = 'primary';
     doneBtn.dataset['action'] = 'pair-done';
     doneBtn.append(doc.createTextNode('Done'));
     doneBtn.addEventListener('click', () => { closePairingDialog(true); });
-    offerActions.append(checkBtn, doneBtn);
-    offer.append(metaRow, serverRow, secretBox, offerHint, offerActions);
+    offerActions.append(optionsBtn, checkBtn, regenerateBtn, doneBtn);
+    offer.append(metaRow, loopbackCallout, serverRow, secretBox, offerHint, offerActions);
 
     const endedActions = doc.createElement('div');
     endedActions.className = 'imp-wb-pair-actions';
@@ -8871,15 +9114,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     newCodeBtn.size = 'sm';
     newCodeBtn.variant = 'secondary';
     newCodeBtn.dataset['action'] = 'pair-new';
-    newCodeBtn.append(doc.createTextNode('Generate new code'));
-    newCodeBtn.addEventListener('click', () => {
-      if (!pairUi) return;
-      pairUi.status.hidden = true;
-      pairUi.endedActions.hidden = true;
-      pairUi.form.hidden = false;
-      pairUi.body.dataset['pairState'] = 'form';
-      syncPairDialogControls();
-    });
+    newCodeBtn.append(doc.createTextNode('Generate new QR'));
+    newCodeBtn.addEventListener('click', () => { void submitStartPairing(); });
     const endedCloseBtn = doc.createElement('imp-button') as ImpButton;
     endedCloseBtn.size = 'sm';
     endedCloseBtn.variant = 'primary';
@@ -8888,7 +9124,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     endedCloseBtn.addEventListener('click', () => { closePairingDialog(true); });
     endedActions.append(newCodeBtn, endedCloseBtn);
 
-    pairBody.append(status, certGate, form, offer, endedActions);
+    pairBody.append(status, certGate, pairLoadingEl, form, offer, endedActions);
     dlg.append(pairBody);
     doc.body.append(dlg);
 
@@ -8900,6 +9136,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       certGate,
       certGateText,
       certRecheckBtn,
+      loadingEl: pairLoadingEl,
       form,
       scopeSelect,
       labelInput,
@@ -8908,9 +9145,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       offerScopeBadge,
       offerLabelEl,
       countdownEl,
+      loopbackCallout,
+      loopbackCalloutText,
       qrWrap,
       qrFallbackHint,
       modeRow,
+      readOnlySwitch,
       nativeSwitch,
       codeEl,
       serverRow,
@@ -8920,7 +9160,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       copyUriBtn,
       uriEl,
       offerHint,
+      optionsBtn,
       checkBtn,
+      regenerateBtn,
       endedActions,
       newCodeBtn,
       qrPath: null,
@@ -8934,17 +9176,18 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       metaRow.hidden = true;
       codeRow.hidden = true;
       modeRow.hidden = true;
+      readOnlySwitch.hidden = true;
+      optionsBtn.hidden = true;
       checkBtn.hidden = true;
+      regenerateBtn.hidden = true;
       endedActions.hidden = true;
       uriLbl.textContent = 'Store server URL';
       copyUriBtn.textContent = 'Copy URL';
       uriEl.textContent = urlOnly;
       uriRow.hidden = false;
-      const loopbackNote = isLoopbackUrl(urlOnly)
-        ? 'Loopback URL \u2014 unreachable from a physical phone. '
-        : '';
+      syncLoopbackCallout(pairUi, urlOnly);
       offerHint.textContent =
-        `${loopbackNote}Uses this server\u2019s external sign-in (no pairing secret). Enable ui.device_auth or run imp up --tailscale for one-time in-app pairing QR codes.`;
+        'Uses this server\u2019s external sign-in (no pairing secret). Enable ui.device_auth or run imp up --tailscale for one-time in-app pairing QR codes.';
       renderPairingQr(pairUi, urlOnly, 'Store server URL QR code');
       offer.hidden = false;
     }
@@ -8953,6 +9196,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     }, { once: true });
     syncPairDialogControls();
     dlg.show();
+    if (!urlOnly && !isCertPendingGateActive()) {
+      void submitStartPairing();
+    }
   };
 
   copyRemoteUrlBtn.addEventListener('click', () => {
@@ -11732,7 +11978,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
               syncVersions();
             },
           } : {}),
-          ...(hasDeviceApi ? { onOpenRemoteAccess: () => { opts.setSection?.('remote'); } } : {}),
+          ...(hasDeviceApi ? {
+            onOpenRemoteAccess: () => {
+              setDiscOpen(DISC_KEY_DEVICES, true);
+              opts.setSection?.('remote');
+              renderDevices(false);
+            },
+          } : {}),
           ...opts.onboarding,
         },
         onOpenSettings: () => {

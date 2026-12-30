@@ -209,8 +209,12 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
   let activeOfferScope: 'owner' | 'read_only' = 'owner';
   let activeOfferLabel = 'Phone';
   let activeOfferBaseUrl: string | null = null;
+  let activeOfferTtlSecs = 300;
+  let rotateOffers = false;
+  let offerSeq = 0;
   let helloOverride: Record<string, unknown> | null = null;
   let listDevicesHits = 0;
+  const httpErrors: string[] = [];
 
   interface DevRec {
     device_id: string;
@@ -235,9 +239,15 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
     raState = 'active';
     raHttpStatus = 200;
     revokeFailNext = false;
+    activeOfferSecret = 'K7M4P9Q2abcdefghijkl12';
+    activeOfferShort = 'K7M4-P9Q2';
     activeOfferBaseUrl = null;
+    activeOfferTtlSecs = 300;
+    rotateOffers = false;
+    offerSeq = 0;
     helloOverride = null;
     listDevicesHits = 0;
+    httpErrors.length = 0;
     devices = [
       {
         device_id: 'dev_desktop',
@@ -281,6 +291,11 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
     assert.ok(CHROME, 'Chrome binary required when IMP_REQUIRE_CDP=1');
     resetFixture();
     srv = createServer((req, res) => {
+      res.on('finish', () => {
+        if (res.statusCode >= 400) {
+          httpErrors.push(`${res.statusCode} ${req.method ?? 'GET'} ${req.url ?? '/'}`);
+        }
+      });
       void (async () => {
         const u = (req.url ?? '/').split('?')[0] ?? '/';
         const m = req.method ?? 'GET';
@@ -346,10 +361,17 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
           const parsed = JSON.parse(await readBody(req)) as { scope?: 'owner' | 'read_only'; label?: string };
           activeOfferScope = parsed.scope === 'read_only' ? 'read_only' : 'owner';
           activeOfferLabel = parsed.label?.trim() || 'Phone';
+          const seq = ++offerSeq;
+          if (rotateOffers) {
+            const pool = ['K7M4-P9Q2', 'N3W8-R5T6', 'C2D4-F6G8', 'H9J2-M4N6', 'P3Q5-S7T9', 'V2W4-X6Y8', 'B4C6-D8F2', 'G3H5-J7K9'];
+            activeOfferShort = pool[(seq - 1) % pool.length]!;
+            activeOfferSecret = `${activeOfferShort.replace('-', '')}cdpsecret${String(seq).padStart(5, '0')}`;
+          }
           const offerBase = activeOfferBaseUrl ?? origin;
+          const ttl = activeOfferTtlSecs;
           const now = Date.now();
           json(res, 200, {
-            pairing_id: 'pair_cdp_1',
+            pairing_id: `pair_cdp_${seq}`,
             code: activeOfferShort,
             qr_code: activeOfferSecret,
             qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent(offerBase)}&code=${activeOfferSecret}&iid=inst_cdp`,
@@ -358,8 +380,8 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
             principal: 'human:owner',
             scopes: [activeOfferScope],
             label: activeOfferLabel,
-            expires_in: 300,
-            expires_at_ms: now + 300_000,
+            expires_in: ttl,
+            expires_at_ms: now + ttl * 1000,
           });
           return;
         }
@@ -533,6 +555,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
     vp: { width: number; height: number; mobile: boolean },
     dir: 'ltr' | 'rtl',
     hash = '',
+    isolate = false,
   ): Promise<void> {
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: vp.width,
@@ -581,6 +604,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
           requestRestart: async () => false,
         },
         snapshot: snap,
+        ${isolate ? 'cloud: false, pluginSetup: false, versions: false,' : ''}
         query: q,
         modifiedOnly: mod,
         section: sec,
@@ -596,7 +620,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
         onSnapshotCommitted: () => {},
         signal: ac.signal,
       });
-      window.__ra = { snap, q, mod, sec, syncPhase, ac, mounted, cacheSaved };
+      window.__ra = { snap, q, mod, sec, syncPhase, ac, mounted, cacheSaved, settingsMod };
     })()`);
     await waitFor('document.querySelector(\'[data-part="paired-devices"]\') && !document.querySelector(\'[data-part="paired-devices"]\').hidden', 'paired-devices visible');
   }
@@ -796,8 +820,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
 
     await trustedClick('[data-action="pair-device"]');
     await waitFor('Boolean(document.querySelector("#workbench-settings-pair-dialog[open]"))', 'dialog open for active');
-    await trustedClick('[data-action="pair-generate"]');
-    await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "active"', 'pairing offer active');
+    await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "active"', '1-click pairing offer active');
 
     const offerInfo = await cdp.evalJs<{
       mode: string;
@@ -1142,6 +1165,9 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
         await waitFor('document.querySelectorAll("[data-device-id]").length === 2', `${vp.name}/${dir} devices for pair dialog`);
         await trustedClick('[data-action="pair-device"]');
         await waitFor('Boolean(document.querySelector("#workbench-settings-pair-dialog[open]"))', `${vp.name}/${dir} pair dialog open`);
+        await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "active"', `${vp.name}/${dir} 1-click offer active`);
+        await trustedClick('[data-action="pair-options"]');
+        await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "form"', `${vp.name}/${dir} pair options form open`);
 
         const formGeom = await cdp.evalJs<{ scopeW: number; labelW: number; diffPx: number; overflow: number }>(`(() => {
           const dlg = document.querySelector('#workbench-settings-pair-dialog');
@@ -1278,8 +1304,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
       await waitFor('document.querySelectorAll("[data-device-id]").length === 2', `${vp.name} devices loaded`);
       await trustedClick('[data-action="pair-device"]');
       await waitFor('Boolean(document.querySelector("#workbench-settings-pair-dialog[open]"))', `${vp.name} dialog open`);
-      await trustedClick('[data-action="pair-generate"]');
-      await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "active"', `${vp.name} offer active`);
+      await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "active"', `${vp.name} 1-click offer active`);
 
       for (const scheme of ['dark', 'light'] as const) {
         await cdp.evalJs(`document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};`);
@@ -1352,5 +1377,240 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(consoleErrors, []);
+  });
+
+  it('5. task-7607: 1-click Pairing Mode, full URL+code QR, Regenerate, Read-only toggle, loopback callout, expiry & auto-poll redemption (1440x900 & 390x844 light/dark)', async () => {
+    resetFixture();
+    pageErrors.length = 0;
+    consoleErrors.length = 0;
+    rotateOffers = true;
+    activeOfferBaseUrl = 'https://studio.tail1234.ts.net';
+    if (PAIR_QR_SHOTS_DIR) mkdirSync(PAIR_QR_SHOTS_DIR, { recursive: true });
+
+    const saveShot = async (name: string): Promise<void> => {
+      if (!PAIR_QR_SHOTS_DIR) return;
+      await cdp.evalJs(`for (const t of document.querySelectorAll('imp-toast')) t.remove();`);
+      await sleep(250);
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      if (typeof shot['data'] === 'string') {
+        writeFileSync(join(PAIR_QR_SHOTS_DIR, name), Buffer.from(shot['data'], 'base64'));
+      }
+    };
+
+    const readOffer = async () =>
+      cdp.evalJs<{
+        title: string;
+        code: string;
+        uri: string;
+        scope: string;
+        countdown: string;
+        qrD: string;
+        matchesFullUri: boolean;
+        matchesUrlOnly: boolean;
+        bgLum: number;
+        rectLum: number;
+        fgLum: number;
+        contrast: number;
+        quietOk: boolean;
+        loopbackHidden: boolean;
+        loopbackText: string;
+        overflow: number;
+        csp: number;
+        inlineStyles: number;
+      }>(`(() => {
+        const toLum = (cssColor) => {
+          const c = document.createElement('canvas');
+          c.width = 1; c.height = 1;
+          const ctx = c.getContext('2d');
+          ctx.fillStyle = cssColor;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+          const lin = (v) => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+          return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        };
+        const dlg = document.querySelector('#workbench-settings-pair-dialog');
+        const wrap = dlg.querySelector('[data-part="pair-qr"]');
+        const svg = wrap.querySelector('svg');
+        const rect = svg.querySelector('rect');
+        const path = svg.querySelector('path');
+        const qrD = path.getAttribute('d') || '';
+        const uri = dlg.querySelector('[data-part="pair-uri"]')?.textContent ?? '';
+        const srv = dlg.querySelector('[data-part="pair-server-url"]')?.textContent ?? '';
+        const sm = window.__ra.settingsMod;
+        const fullM = sm.encodeQrMatrix(uri);
+        const srvM = srv ? sm.encodeQrMatrix(srv) : null;
+        const bgLum = toLum(getComputedStyle(wrap).backgroundColor);
+        const rectLum = toLum(getComputedStyle(rect).fill);
+        const fgLum = toLum(getComputedStyle(path).fill);
+        const vb = (svg.getAttribute('viewBox') || '').split(/\\s+/).map(Number);
+        const dim = vb[2] || 0;
+        let quietOk = dim >= 29 && vb[3] === dim && qrD.length > 100;
+        for (const m of qrD.matchAll(/M(\\d+) (\\d+)h(\\d+)v1h-(\\d+)z/g)) {
+          const x = Number(m[1]), y = Number(m[2]), w = Number(m[3]);
+          if (x < 4 || y < 4 || x + w > dim - 4 || y >= dim - 4) quietOk = false;
+        }
+        const lb = dlg.querySelector('[data-part="pair-loopback-callout"]');
+        return {
+          title: dlg.title || '',
+          code: dlg.querySelector('[data-part="pair-code"]')?.textContent ?? '',
+          uri,
+          scope: dlg.querySelector('[data-part="pair-offer-scope"]')?.textContent ?? '',
+          countdown: dlg.querySelector('[data-part="pair-countdown"]')?.textContent ?? '',
+          qrD,
+          matchesFullUri: Boolean(fullM && sm.qrMatrixToSvgPath(fullM, 4) === qrD),
+          matchesUrlOnly: Boolean(srvM && sm.qrMatrixToSvgPath(srvM, 4) === qrD),
+          bgLum,
+          rectLum,
+          fgLum,
+          contrast: (Math.max(rectLum, fgLum) + 0.05) / (Math.min(rectLum, fgLum) + 0.05),
+          quietOk,
+          loopbackHidden: Boolean(lb?.hidden),
+          loopbackText: lb?.textContent ?? '',
+          overflow: Math.max(0, dlg.scrollWidth - dlg.clientWidth, document.documentElement.scrollWidth - window.innerWidth),
+          csp: window.__cspViolations.length,
+          inlineStyles: dlg.querySelectorAll('[data-part="pair-offer"] [style]').length,
+        };
+      })()`);
+
+    for (const vp of [
+      { name: 'd1440', width: 1440, height: 900, mobile: false },
+      { name: 'm390', width: 390, height: 844, mobile: true },
+    ] as const) {
+      activeOfferBaseUrl = 'https://studio.tail1234.ts.net';
+      activeOfferTtlSecs = 300;
+      await cdp.send('Page.navigate', { url: 'about:blank' });
+      await loadAndMount(vp, 'ltr', '#pairing-mode', true);
+      await waitFor('document.querySelectorAll("[data-device-id]").length === 2', `${vp.name} devices loaded`);
+
+      // Verify discoverable section heading, CTA, and "pairing" search match before entering Pairing Mode.
+      const header = await cdp.evalJs<{ l1: string; cta: string; searchVisible: boolean; overflow: number }>(`(() => {
+        const l1 = document.querySelector('[data-disc-key="cat:paired-devices"]')?.textContent ?? '';
+        const cta = document.querySelector('[data-action="pair-device"]')?.textContent?.trim() ?? '';
+        window.__ra.q.value = 'pairing';
+        const searchVisible = !document.querySelector('[data-part="paired-devices"]').hidden;
+        window.__ra.q.value = '';
+        const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+        return { l1, cta, searchVisible, overflow };
+      })()`);
+      assert.match(header.l1, /Device Pairing & Remote Access/);
+      assert.equal(header.cta, 'Pair a device');
+      assert.equal(header.searchVisible, true);
+      assert.equal(header.overflow, 0, `${vp.name} section 0px overflow`);
+
+      // 1-click Pair a device -> immediately mints and renders full <server_url>/pair#code=<CODE> SVG QR.
+      await trustedClick('[data-action="pair-device"]');
+      await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "active"', `${vp.name} active`);
+      for (const scheme of ['dark', 'light'] as const) {
+        await cdp.evalJs(`document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};`);
+        await sleep(80);
+        const o = await readOffer();
+        assert.equal(o.title, 'Pairing Mode');
+        assert.equal(o.code, activeOfferShort);
+        assert.equal(o.uri, `https://studio.tail1234.ts.net/pair#code=${activeOfferSecret}`);
+        assert.equal(o.matchesFullUri, true, `${vp.name}/${scheme}: SVG QR encodes full server URL + pairing code`);
+        assert.equal(o.matchesUrlOnly, false, `${vp.name}/${scheme}: SVG QR is never URL-only`);
+        assert.equal(o.scope, 'owner');
+        assert.match(o.countdown, /^Expires in \d+:\d{2}$/);
+        assert.ok(o.bgLum > 0.85 && o.rectLum > 0.85 && o.fgLum < 0.08 && o.contrast >= 12, `${vp.name}/${scheme}: contrast=${o.contrast}`);
+        assert.equal(o.quietOk, true);
+        assert.equal(o.loopbackHidden, true);
+        assert.equal(o.overflow, 0, `${vp.name}/${scheme}: 0px horizontal overflow`);
+        assert.equal(o.csp, 0, `${vp.name}/${scheme}: 0 CSP violations`);
+        assert.equal(o.inlineStyles, 0, `${vp.name}/${scheme}: 0 inline style attributes`);
+        await saveShot(`pairing_mode_${vp.name}_${scheme}.png`);
+      }
+
+      if (vp.name === 'd1440') {
+        const first = await readOffer();
+        // 1-click Copy code.
+        await trustedClick('[data-action="copy-pair-code"]');
+        await waitFor('window.__copiedTexts.length > 0', 'copy-pair-code copied');
+        assert.equal(await cdp.evalJs<string>('window.__copiedTexts[window.__copiedTexts.length - 1]'), first.code);
+
+        // Regenerate mints a fresh code and updates the SVG QR + full URL+code payload.
+        await trustedClick('[data-action="pair-regenerate"]');
+        await waitFor(
+          `document.querySelector('[data-part="pair-body"]')?.dataset.pairState === "active" && document.querySelector('[data-part="pair-code"]')?.textContent !== ${JSON.stringify(first.code)}`,
+          'regenerated offer active',
+        );
+        const second = await readOffer();
+        assert.notEqual(second.code, first.code);
+        assert.notEqual(second.qrD, first.qrD);
+        assert.equal(second.uri, `https://studio.tail1234.ts.net/pair#code=${activeOfferSecret}`);
+        assert.equal(second.matchesFullUri, true);
+
+        // Read-only toggle re-mints with read_only scope.
+        await trustedClick('[data-part="pair-readonly-switch"] [data-part="control"]');
+        await waitFor(
+          `document.querySelector('[data-part="pair-body"]')?.dataset.pairState === "active" && document.querySelector('[data-part="pair-offer-scope"]')?.textContent === "read_only"`,
+          'read_only offer active',
+        );
+        const third = await readOffer();
+        assert.notEqual(third.code, second.code);
+        assert.notEqual(third.qrD, second.qrD);
+        assert.equal(third.matchesFullUri, true);
+
+        // Loopback-only server still shows QR + concise Tailscale/LAN callout.
+        activeOfferBaseUrl = null;
+        await cdp.evalJs(`document.documentElement.dataset.scheme = 'dark';`);
+        await trustedClick('[data-action="pair-regenerate"]');
+        await waitFor(
+          `document.querySelector('[data-part="pair-body"]')?.dataset.pairState === "active" && document.querySelector('[data-part="pair-code"]')?.textContent !== ${JSON.stringify(third.code)}`,
+          'loopback offer active',
+        );
+        const lb = await readOffer();
+        assert.equal(lb.uri, `${origin}/pair#code=${activeOfferSecret}`);
+        assert.equal(lb.matchesFullUri, true);
+        assert.equal(lb.loopbackHidden, false);
+        assert.match(lb.loopbackText, /imp up --tailscale/);
+        assert.match(lb.loopbackText, /LAN access/);
+        assert.equal(lb.overflow, 0);
+        await saveShot('pairing_mode_loopback_d1440_dark.png');
+
+        // Expired -> "Expired — Generate new QR" -> 1-click pair-new mints fresh active QR.
+        activeOfferTtlSecs = 1;
+        await trustedClick('[data-action="pair-regenerate"]');
+        await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "expired"', 'offer expired');
+        const exp = await cdp.evalJs<{ title: string; qrKids: number; code: string; btn: string }>(`({
+          title: document.querySelector('[data-part="pair-status"]')?.title ?? '',
+          qrKids: document.querySelector('[data-part="pair-qr"]')?.children.length ?? 0,
+          code: document.querySelector('[data-part="pair-code"]')?.textContent ?? '',
+          btn: document.querySelector('[data-action="pair-new"]')?.textContent?.trim() ?? '',
+        })`);
+        assert.equal(exp.title, 'Expired \u2014 Generate new QR');
+        assert.equal(exp.qrKids, 0);
+        assert.equal(exp.code, '');
+        assert.equal(exp.btn, 'Generate new QR');
+
+        activeOfferTtlSecs = 300;
+        await trustedClick('[data-action="pair-new"]');
+        await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "active"', 're-minted after expiry');
+      } else {
+        // Redeem on mobile viewport and verify automatic 3s poll updates Paired Devices list + shows confirmation.
+        const redeem = await fetch(`${origin}/api/auth/pair/web`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code: activeOfferSecret, device_label: 'Alice iPhone', platform: 'ios' }),
+        });
+        assert.equal(redeem.status, 200);
+        await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "consumed"', 'auto-poll consumed', 8000);
+        const done = await cdp.evalJs<{ title: string; qrKids: number; labels: string[] }>(`({
+          title: document.querySelector('[data-part="pair-status"]')?.title ?? '',
+          qrKids: document.querySelector('[data-part="pair-qr"]')?.children.length ?? 0,
+          labels: [...document.querySelectorAll('[data-part="device-label"]')].map((el) => el.textContent ?? ''),
+        })`);
+        assert.equal(done.title, 'Device paired');
+        assert.equal(done.qrKids, 0);
+        assert.equal(done.labels.length, 3);
+        assert.ok(done.labels.includes('Alice iPhone'));
+        await trustedClick('[data-action="pair-close"]');
+        await waitFor('!document.querySelector("#workbench-settings-pair-dialog[open]")', 'dialog closed after redeem');
+      }
+    }
+
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    assert.deepEqual(httpErrors, [], '0 HTTP >= 400 errors');
+    assert.deepEqual(pageErrors, [], '0 page errors');
+    assert.deepEqual(consoleErrors, [], '0 console errors');
   });
 });
