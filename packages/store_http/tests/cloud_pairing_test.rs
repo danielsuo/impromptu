@@ -2573,27 +2573,26 @@ mod cloud_bootstrap_hardening {
     struct MemberPatch {
         role: Option<Option<SqlVal>>,
         status: Option<Option<SqlVal>>,
+        external_iss: Option<Option<SqlVal>>,
+        external_sub: Option<Option<SqlVal>>,
     }
 
     impl MemberPatch {
         fn apply(&self, row: &mut RowData) {
-            if let Some(ref r) = self.role {
-                match r {
-                    Some(v) => {
-                        row.columns.insert("role".into(), v.clone());
-                    }
-                    None => {
-                        row.columns.remove("role");
-                    }
-                }
-            }
-            if let Some(ref s) = self.status {
-                match s {
-                    Some(v) => {
-                        row.columns.insert("status".into(), v.clone());
-                    }
-                    None => {
-                        row.columns.remove("status");
+            for (col, patch) in [
+                ("role", &self.role),
+                ("status", &self.status),
+                ("external_iss", &self.external_iss),
+                ("external_sub", &self.external_sub),
+            ] {
+                if let Some(val) = patch {
+                    match val {
+                        Some(v) => {
+                            row.columns.insert(col.into(), v.clone());
+                        }
+                        None => {
+                            row.columns.remove(col);
+                        }
                     }
                 }
             }
@@ -2813,12 +2812,25 @@ mod cloud_bootstrap_hardening {
             }
             let mut res = self.inner.try_read_table_spec(spec, req)?;
             if spec.name == "store_members" {
-                if let Some(StoreReadResult::TableRow(Some(ref mut row))) = res {
+                let apply_patch = |row: &mut RowData, patches: &HashMap<String, MemberPatch>| {
                     if let Some(SqlVal::Text(pk)) = row.columns.get("principal").cloned() {
-                        if let Some(patch) = self.faults.lock().unwrap().member_patches.get(&pk) {
+                        if let Some(patch) = patches.get(&pk) {
                             patch.apply(row);
                         }
                     }
+                };
+                match res {
+                    Some(StoreReadResult::TableRow(Some(ref mut row))) => {
+                        let st = self.faults.lock().unwrap();
+                        apply_patch(row, &st.member_patches);
+                    }
+                    Some(StoreReadResult::TableRows(ref mut rows)) => {
+                        let st = self.faults.lock().unwrap();
+                        for row in rows {
+                            apply_patch(row, &st.member_patches);
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Some(f) = query_after {
@@ -3253,27 +3265,43 @@ mod cloud_bootstrap_hardening {
             }
             upsert_member(&fb.inner, "human:alice", "owner", "active");
             let malformed = [
-                ("missing-role", MemberPatch { role: Some(None), status: None }),
-                ("non-text-role", MemberPatch { role: Some(Some(SqlVal::Int(7))), status: None }),
+                (
+                    "missing-role",
+                    MemberPatch { role: Some(None), ..Default::default() },
+                ),
+                (
+                    "non-text-role",
+                    MemberPatch { role: Some(Some(SqlVal::Int(7))), ..Default::default() },
+                ),
                 (
                     "unknown-role",
-                    MemberPatch { role: Some(Some(SqlVal::Text("wizard".into()))), status: None },
+                    MemberPatch {
+                        role: Some(Some(SqlVal::Text("wizard".into()))),
+                        ..Default::default()
+                    },
                 ),
                 (
                     "unknown-role-revoked",
                     MemberPatch {
                         role: Some(Some(SqlVal::Text("wizard".into()))),
                         status: Some(Some(SqlVal::Text("revoked".into()))),
+                        ..Default::default()
                     },
                 ),
-                ("missing-status", MemberPatch { role: None, status: Some(None) }),
+                (
+                    "missing-status",
+                    MemberPatch { status: Some(None), ..Default::default() },
+                ),
                 (
                     "non-text-status",
-                    MemberPatch { role: None, status: Some(Some(SqlVal::Bool(true))) },
+                    MemberPatch { status: Some(Some(SqlVal::Bool(true))), ..Default::default() },
                 ),
                 (
                     "unknown-status",
-                    MemberPatch { role: None, status: Some(Some(SqlVal::Text("paused".into()))) },
+                    MemberPatch {
+                        status: Some(Some(SqlVal::Text("paused".into()))),
+                        ..Default::default()
+                    },
                 ),
             ];
             for (label, patch) in malformed {
@@ -3953,6 +3981,990 @@ mod cloud_bootstrap_hardening {
 
             handle.shutdown().await.unwrap();
         }
+    }
+
+    const MODE_A_HOST: &str = "imp.tail.ts.net";
+    const ALICE_IP: &str = "100.64.8.1";
+    const BOB_IP: &str = "100.64.8.2";
+    const CAROL_IP: &str = "100.64.8.3";
+    const EVIL_IP: &str = "100.64.8.4";
+    const NOT_ACTIVE_MEMBER_MSG: &str = "principal is not an active store member";
+
+    fn mode_a_test_peers() -> HashMap<String, Value> {
+        HashMap::from([
+            (
+                ALICE_IP.into(),
+                json!({
+                    "Node": { "ID": 1, "Tags": [] },
+                    "UserProfile": { "ID": 101, "LoginName": "alice@example.com", "DisplayName": "Alice" }
+                }),
+            ),
+            (
+                BOB_IP.into(),
+                json!({
+                    "Node": { "ID": 2, "Tags": [] },
+                    "UserProfile": { "ID": 102, "LoginName": "bob@example.com", "DisplayName": "Bob" }
+                }),
+            ),
+            (
+                CAROL_IP.into(),
+                json!({
+                    "Node": { "ID": 3, "Tags": [] },
+                    "UserProfile": { "ID": 103, "LoginName": "carol@example.com", "DisplayName": "Carol" }
+                }),
+            ),
+            (
+                EVIL_IP.into(),
+                json!({
+                    "Node": { "ID": 4, "Tags": [] },
+                    "UserProfile": { "ID": 104, "LoginName": "evil@other.example", "DisplayName": "Evil" }
+                }),
+            ),
+        ])
+    }
+
+    fn upsert_bound_member(
+        backend: &MemoryBackend,
+        principal: &str,
+        role: &str,
+        status: &str,
+        login: &str,
+    ) {
+        backend.ensure_table_spec(&full_members_spec()).unwrap();
+        let values = BTreeMap::from([
+            ("principal".into(), SqlVal::Text(principal.into())),
+            ("external_iss".into(), SqlVal::Text("tailscale".into())),
+            ("external_sub".into(), SqlVal::Text(login.into())),
+            ("role".into(), SqlVal::Text(role.into())),
+            ("status".into(), SqlVal::Text(status.into())),
+            ("invited_by".into(), SqlVal::Text(principal.into())),
+            ("joined_at_ms".into(), SqlVal::Int(1)),
+            ("updated_at_ms".into(), SqlVal::Int(1)),
+        ]);
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(principal.into()),
+                    values,
+                    actor: "store".into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+    }
+
+    fn delete_member(backend: &MemoryBackend, principal: &str) {
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TableDelete {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(principal.into()),
+                    actor: "store".into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+    }
+
+    fn read_member_row(backend: &MemoryBackend, principal: &str) -> Option<RowData> {
+        let req = StoreRead::TableGet {
+            table: "store_members".into(),
+            pk: SqlVal::Text(principal.into()),
+        };
+        match backend
+            .try_read_table_spec(&full_members_spec(), req)
+            .unwrap()
+        {
+            None | Some(StoreReadResult::TableRow(None)) => None,
+            Some(StoreReadResult::TableRow(Some(row))) => Some(row),
+            other => panic!("unexpected store_members read: {other:?}"),
+        }
+    }
+
+    struct ModeAServerOpts<'a> {
+        serve_sock: &'a Path,
+        ts_sock: &'a Path,
+        uid: u32,
+        auto_claim_owner: bool,
+        owner_login: &'a str,
+        read_only_users: Vec<String>,
+        dev: Option<DeviceAuthStore>,
+        server_mu: bool,
+    }
+
+    fn spawn_mode_a_unix(
+        fb: &Arc<FaultBackend>,
+        opts: ModeAServerOpts<'_>,
+    ) -> impromptu_store_http::StoreHttpUnixHandle {
+        let cfg = StoreHttpConfig {
+            allow_remote: false,
+            auth: AuthConfig {
+                tailscale: TailscaleIdentityConfig {
+                    identity_auth: true,
+                    serve_socket: opts.serve_sock.display().to_string(),
+                    tailscaled_socket: opts.ts_sock.display().to_string(),
+                    expected_daemon_uid: Some(opts.uid),
+                    auto_claim_owner: opts.auto_claim_owner,
+                    owner_login: opts.owner_login.into(),
+                    read_only_users: opts.read_only_users,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut builder = StoreHttpServer::builder(Arc::clone(fb) as Arc<dyn StoreBackend>)
+            .config(cfg)
+            .server_auth(
+                StoreServerAuth::with_secret([0x68u8; 32], None).with_multi_user(opts.server_mu),
+            );
+        if let Some(dev) = opts.dev {
+            builder = builder.device_auth(dev);
+        }
+        builder
+            .build()
+            .unwrap()
+            .spawn_tailscale_unix(
+                TailscaleServeUnixListener::bind(opts.serve_sock, opts.uid).unwrap(),
+            )
+            .unwrap()
+    }
+
+    async fn unix_get(sock: &Path, path: &str, ip: &str) -> RawHttpResp {
+        send_raw_unix_http(
+            sock,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: {MODE_A_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {ip}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await
+    }
+
+    async fn unix_post_json(sock: &Path, path: &str, ip: &str, payload: &Value) -> RawHttpResp {
+        let body = payload.to_string();
+        send_raw_unix_http(
+            sock,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: {MODE_A_HOST}\r\nOrigin: https://{MODE_A_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: {ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await
+    }
+
+    fn assert_raw_sanitized_500(resp: &RawHttpResp, secret: &str, ctx: &str) {
+        assert_eq!(resp.status, 500, "{ctx}: {}", resp.body);
+        assert!(
+            !resp.body.contains(secret),
+            "{ctx}: leaked secret: {}",
+            resp.body
+        );
+        assert_eq!(resp.json()["error"], "internal server error", "{ctx}");
+    }
+
+    #[tokio::test]
+    async fn tailscale_mode_a_rejects_claim_on_populated_unpinned_roster_and_races() {
+        let dir = TempDir::new().unwrap();
+        let uid = current_uid();
+        let ts_sock = dir.path().join("ts.sock");
+        let mock = spawn_mock_tailscaled(
+            &ts_sock,
+            mode_a_test_peers(),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let mut seq = 0usize;
+        let mut next_sock = || {
+            seq += 1;
+            (
+                dir.path().join(format!("s{seq}.sock")),
+                dir.path().join(format!("a{seq}")),
+            )
+        };
+
+        // Pre-ensure populated unpinned rosters without any active owner.
+        let roster_cases: [(&str, &str, &str, Option<MemberPatch>); 9] = [
+            ("suspended-owner", "owner", "suspended", None),
+            ("revoked-owner", "owner", "revoked", None),
+            ("active-admin", "admin", "active", None),
+            ("active-member", "member", "active", None),
+            ("active-guest", "guest", "active", None),
+            ("malformed-role-text", "wizard", "active", None),
+            ("malformed-status-text", "owner", "pending", None),
+            (
+                "malformed-role-int",
+                "owner",
+                "active",
+                Some(MemberPatch {
+                    role: Some(Some(SqlVal::Int(1))),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "malformed-status-null",
+                "owner",
+                "active",
+                Some(MemberPatch {
+                    status: Some(Some(SqlVal::Null)),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        for (auto_claim_owner, owner_login) in [(true, ""), (false, "alice@example.com")] {
+            for (label, role, status, patch) in &roster_cases {
+                let (sock, auth_dir) = next_sock();
+                let fb = FaultBackend::new();
+                upsert_member(&fb.inner, "human:bob", role, status);
+                if let Some(p) = patch {
+                    fb.with_faults(|st| {
+                        st.member_patches.insert("human:bob".into(), p.clone());
+                    });
+                }
+                let dev = DeviceAuthStore::open(&auth_dir).unwrap();
+                let handle = spawn_mode_a_unix(
+                    &fb,
+                    ModeAServerOpts {
+                        serve_sock: &sock,
+                        ts_sock: &ts_sock,
+                        uid,
+                        auto_claim_owner,
+                        owner_login,
+                        read_only_users: Vec::new(),
+                        dev: Some(dev.clone()),
+                        server_mu: false,
+                    },
+                );
+                for path in ["/", "/api/auth/status"] {
+                    let ctx = format!("auto={auto_claim_owner} pin={owner_login} {label} {path}");
+                    fb.reset_counts();
+                    let resp = unix_get(&sock, path, ALICE_IP).await;
+                    assert_eq!(resp.status, 403, "{ctx}: {}", resp.body);
+                    assert_eq!(resp.json()["code"], "E_TAILSCALE_OWNER_MISMATCH", "{ctx}");
+                    assert!(resp.set_cookies().is_empty(), "{ctx}: unexpected cookies");
+                    let (ensures, commits) =
+                        fb.with_faults(|st| (st.ensure_table_calls, st.commits));
+                    assert_eq!(ensures, 0, "{ctx}: ensure_table_spec calls");
+                    assert_eq!(commits, 0, "{ctx}: commits");
+                    assert_eq!(read_tailscale_owner_pin(&fb.inner).unwrap(), None, "{ctx}");
+                    assert!(dev.list_devices(None).unwrap().is_empty(), "{ctx}: devices");
+                    assert!(read_member_row(&fb.inner, "human:alice").is_none(), "{ctx}");
+                }
+                handle.shutdown().await.unwrap();
+            }
+
+            // Already-bound active member in an unpinned ownerless roster is admitted as peer.
+            let (sock, auth_dir) = next_sock();
+            let fb = FaultBackend::new();
+            upsert_bound_member(
+                &fb.inner,
+                "human:carol",
+                "member",
+                "active",
+                "carol@example.com",
+            );
+            let dev = DeviceAuthStore::open(&auth_dir).unwrap();
+            let handle = spawn_mode_a_unix(
+                &fb,
+                ModeAServerOpts {
+                    serve_sock: &sock,
+                    ts_sock: &ts_sock,
+                    uid,
+                    auto_claim_owner,
+                    owner_login,
+                    read_only_users: Vec::new(),
+                    dev: Some(dev.clone()),
+                    server_mu: false,
+                },
+            );
+            let ctx = format!("bound-member auto={auto_claim_owner} pin={owner_login}");
+            fb.reset_counts();
+            let root = unix_get(&sock, "/", CAROL_IP).await;
+            assert_eq!(root.status, 200, "{ctx} /: {}", root.body);
+            assert!(root.set_cookies().is_empty(), "{ctx} / cookies");
+            let status = unix_get(&sock, "/api/auth/status", CAROL_IP).await;
+            assert_eq!(status.status, 200, "{ctx} status: {}", status.body);
+            assert_eq!(status.json()["principal"], "human:carol", "{ctx}");
+            assert_eq!(status.json()["scope"], "peer", "{ctx}");
+            assert!(status.set_cookies().is_empty(), "{ctx} status cookies");
+            assert_eq!(fb.write_count(), 0, "{ctx}: writes");
+            assert_eq!(read_tailscale_owner_pin(&fb.inner).unwrap(), None, "{ctx}");
+            assert!(dev.list_devices(None).unwrap().is_empty(), "{ctx}: devices");
+            handle.shutdown().await.unwrap();
+        }
+
+        // Concurrent insertion during ensure_table_spec:
+        // (1) distinct user (no pin, non-owner row) -> 403 E_TAILSCALE_OWNER_MISMATCH, 0 commits
+        // (2) distinct user with valid pin -> 403 E_TAILSCALE_OWNER_MISMATCH, 0 commits
+        // (3) same user with valid pin -> 200, 0 commits, 0 new cookies/devices
+        // (4) corrupt pin -> 403, 0 commits
+        // (5) same user bound member, absent pin -> 200 peer, 0 commits, 0 new cookies/devices
+        for race in [
+            "distinct-unpinned-member",
+            "distinct-valid-pin",
+            "same-valid-pin",
+            "corrupt-pin",
+            "same-unpinned-bound-member",
+        ] {
+            let (sock, auth_dir) = next_sock();
+            let fb = FaultBackend::new();
+            fb.with_faults(|st| {
+                st.on_ensure_table = Some(Box::new(move |inner| match race {
+                    "distinct-unpinned-member" => {
+                        upsert_member(inner, "human:bob", "member", "active");
+                    }
+                    "distinct-valid-pin" => {
+                        upsert_bound_member(
+                            inner,
+                            "human:bob",
+                            "owner",
+                            "active",
+                            "bob@example.com",
+                        );
+                        put_node(
+                            inner,
+                            TAILSCALE_OWNER_PIN_NODE_ID,
+                            &["system", "auth:tailscale_owner_pin"],
+                            json!({
+                                "owner_login": "bob@example.com",
+                                "principal": "human:bob",
+                                "claimed_at_ms": 1,
+                            }),
+                        );
+                    }
+                    "same-valid-pin" => {
+                        upsert_bound_member(
+                            inner,
+                            "human:alice",
+                            "owner",
+                            "active",
+                            "alice@example.com",
+                        );
+                        put_node(
+                            inner,
+                            TAILSCALE_OWNER_PIN_NODE_ID,
+                            &["system", "auth:tailscale_owner_pin"],
+                            json!({
+                                "owner_login": "alice@example.com",
+                                "principal": "human:alice",
+                                "claimed_at_ms": 1,
+                            }),
+                        );
+                    }
+                    "corrupt-pin" => {
+                        upsert_bound_member(
+                            inner,
+                            "human:alice",
+                            "owner",
+                            "active",
+                            "alice@example.com",
+                        );
+                        put_node(
+                            inner,
+                            TAILSCALE_OWNER_PIN_NODE_ID,
+                            &["system", "auth:tailscale_owner_pin"],
+                            json!({ "owner_login": 42 }),
+                        );
+                    }
+                    "same-unpinned-bound-member" => {
+                        upsert_bound_member(
+                            inner,
+                            "human:alice",
+                            "member",
+                            "active",
+                            "alice@example.com",
+                        );
+                    }
+                    _ => unreachable!(),
+                }));
+            });
+            let dev = DeviceAuthStore::open(&auth_dir).unwrap();
+            let handle = spawn_mode_a_unix(
+                &fb,
+                ModeAServerOpts {
+                    serve_sock: &sock,
+                    ts_sock: &ts_sock,
+                    uid,
+                    auto_claim_owner: true,
+                    owner_login: "",
+                    read_only_users: Vec::new(),
+                    dev: Some(dev.clone()),
+                    server_mu: false,
+                },
+            );
+            fb.reset_counts();
+            let resp = unix_get(&sock, "/api/auth/status", ALICE_IP).await;
+            let (ensures, commits) = fb.with_faults(|st| (st.ensure_table_calls, st.commits));
+            assert_eq!(ensures, 1, "race {race}: ensure_table_spec");
+            assert_eq!(commits, 0, "race {race}: commits");
+            assert!(resp.set_cookies().is_empty(), "race {race}: cookies");
+            assert!(dev.list_devices(None).unwrap().is_empty(), "race {race}: devices");
+            match race {
+                "distinct-unpinned-member" | "distinct-valid-pin" => {
+                    assert_eq!(resp.status, 403, "race {race}: {}", resp.body);
+                    assert_eq!(resp.json()["code"], "E_TAILSCALE_OWNER_MISMATCH", "{race}");
+                }
+                "same-valid-pin" => {
+                    assert_eq!(resp.status, 200, "race {race}: {}", resp.body);
+                    assert_eq!(resp.json()["principal"], "human:alice");
+                    assert_eq!(resp.json()["scope"], "owner");
+                }
+                "corrupt-pin" => {
+                    assert_eq!(resp.status, 403, "race {race}: {}", resp.body);
+                    assert_eq!(resp.json()["code"], "E_PERMISSION_DENIED", "{race}");
+                }
+                "same-unpinned-bound-member" => {
+                    assert_eq!(resp.status, 200, "race {race}: {}", resp.body);
+                    assert_eq!(resp.json()["principal"], "human:alice");
+                    assert_eq!(resp.json()["scope"], "peer");
+                    assert_eq!(read_tailscale_owner_pin(&fb.inner).unwrap(), None);
+                }
+                _ => unreachable!(),
+            }
+            handle.shutdown().await.unwrap();
+        }
+
+        // Backend try_read_table_spec error returns sanitized 500 with 0 writes.
+        let secret = "SECRET_BACKEND_DSN_9f8e7d";
+        let (sock, auth_dir) = next_sock();
+        let fb = FaultBackend::new();
+        fb.with_faults(|st| st.fail_member_query = Some(secret));
+        let dev = DeviceAuthStore::open(&auth_dir).unwrap();
+        let handle = spawn_mode_a_unix(
+            &fb,
+            ModeAServerOpts {
+                serve_sock: &sock,
+                ts_sock: &ts_sock,
+                uid,
+                auto_claim_owner: true,
+                owner_login: "",
+                read_only_users: Vec::new(),
+                dev: Some(dev.clone()),
+                server_mu: false,
+            },
+        );
+        for path in ["/", "/api/auth/status"] {
+            fb.reset_counts();
+            let resp = unix_get(&sock, path, ALICE_IP).await;
+            assert_raw_sanitized_500(&resp, secret, &format!("query-err {path}"));
+            assert!(resp.set_cookies().is_empty());
+            assert_eq!(fb.write_count(), 0, "query-err {path}: writes");
+            assert!(dev.list_devices(None).unwrap().is_empty());
+        }
+        handle.shutdown().await.unwrap();
+
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn tailscale_mode_a_strict_invited_member_role_status_and_binding() {
+        let dir = TempDir::new().unwrap();
+        let uid = current_uid();
+        let ts_sock = dir.path().join("ts.sock");
+        let mock = spawn_mock_tailscaled(
+            &ts_sock,
+            mode_a_test_peers(),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let mut seq = 0usize;
+        let mut next_sock = || {
+            seq += 1;
+            (
+                dir.path().join(format!("s{seq}.sock")),
+                dir.path().join(format!("a{seq}")),
+            )
+        };
+
+        let invalid_patches = [
+            (
+                "role-viewer",
+                MemberPatch {
+                    role: Some(Some(SqlVal::Text("viewer".into()))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "role-wizard",
+                MemberPatch {
+                    role: Some(Some(SqlVal::Text("wizard".into()))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "role-empty",
+                MemberPatch {
+                    role: Some(Some(SqlVal::Text(String::new()))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "role-null",
+                MemberPatch {
+                    role: Some(Some(SqlVal::Null)),
+                    ..Default::default()
+                },
+            ),
+            (
+                "role-int",
+                MemberPatch {
+                    role: Some(Some(SqlVal::Int(1))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "role-missing",
+                MemberPatch {
+                    role: Some(None),
+                    ..Default::default()
+                },
+            ),
+            (
+                "status-suspended",
+                MemberPatch {
+                    status: Some(Some(SqlVal::Text("suspended".into()))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "status-revoked",
+                MemberPatch {
+                    status: Some(Some(SqlVal::Text("revoked".into()))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "status-pending",
+                MemberPatch {
+                    status: Some(Some(SqlVal::Text("pending".into()))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "status-empty",
+                MemberPatch {
+                    status: Some(Some(SqlVal::Text(String::new()))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "status-int",
+                MemberPatch {
+                    status: Some(Some(SqlVal::Int(1))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "status-missing",
+                MemberPatch {
+                    status: Some(None),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for with_device_auth in [false, true] {
+            let (sock, auth_dir) = next_sock();
+            let fb = FaultBackend::new();
+            let dev = with_device_auth.then(|| DeviceAuthStore::open(&auth_dir).unwrap());
+            let handle = spawn_mode_a_unix(
+                &fb,
+                ModeAServerOpts {
+                    serve_sock: &sock,
+                    ts_sock: &ts_sock,
+                    uid,
+                    auto_claim_owner: true,
+                    owner_login: "",
+                    read_only_users: Vec::new(),
+                    dev,
+                    server_mu: false,
+                },
+            );
+            let claim = unix_get(&sock, "/api/auth/status", ALICE_IP).await;
+            assert_eq!(claim.status, 200, "claim: {}", claim.body);
+            upsert_bound_member(&fb.inner, "human:bob", "member", "active", "bob@example.com");
+
+            for path in ["/", "/pair", "/api/auth/status"] {
+                let evil = unix_get(&sock, path, EVIL_IP).await;
+                assert_eq!(evil.status, 403, "evil {path}: {}", evil.body);
+                assert_eq!(evil.json()["code"], "E_TAILSCALE_OWNER_MISMATCH");
+
+                for (label, patch) in &invalid_patches {
+                    fb.clear();
+                    fb.with_faults(|st| {
+                        st.member_patches.insert("human:bob".into(), patch.clone());
+                    });
+                    let ctx = format!("dev={with_device_auth} {path} {label}");
+                    let resp = unix_get(&sock, path, BOB_IP).await;
+                    assert_eq!(resp.status, 403, "{ctx}: {}", resp.body);
+                    assert_eq!(resp.json(), evil.json(), "{ctx}: must match cross-domain 403");
+                    assert_eq!(fb.write_count(), 0, "{ctx}: writes");
+                }
+            }
+            handle.shutdown().await.unwrap();
+        }
+
+        // Unpinned owner row with malformed external_iss/external_sub fails closed with 0 commits
+        // even when matching owner_login; valid (Null, Null) binds only when matching owner_login.
+        let malformed_bindings = [
+            (
+                "iss-int",
+                MemberPatch {
+                    external_iss: Some(Some(SqlVal::Int(1))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sub-int",
+                MemberPatch {
+                    external_sub: Some(Some(SqlVal::Int(1))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "both-int",
+                MemberPatch {
+                    external_iss: Some(Some(SqlVal::Int(1))),
+                    external_sub: Some(Some(SqlVal::Int(1))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "both-empty-text",
+                MemberPatch {
+                    external_iss: Some(Some(SqlVal::Text(String::new()))),
+                    external_sub: Some(Some(SqlVal::Text(String::new()))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "partial-iss-only",
+                MemberPatch {
+                    external_iss: Some(Some(SqlVal::Text("tailscale".into()))),
+                    ..Default::default()
+                },
+            ),
+        ];
+        {
+            let (sock, _) = next_sock();
+            let fb = FaultBackend::new();
+            upsert_member(&fb.inner, "human:alice", "owner", "active");
+            let handle = spawn_mode_a_unix(
+                &fb,
+                ModeAServerOpts {
+                    serve_sock: &sock,
+                    ts_sock: &ts_sock,
+                    uid,
+                    auto_claim_owner: false,
+                    owner_login: "alice@example.com",
+                    read_only_users: Vec::new(),
+                    dev: None,
+                    server_mu: false,
+                },
+            );
+            for (label, patch) in &malformed_bindings {
+                fb.clear();
+                fb.with_faults(|st| {
+                    st.member_patches.insert("human:alice".into(), patch.clone());
+                });
+                for path in ["/", "/api/auth/status"] {
+                    fb.reset_counts();
+                    let resp = unix_get(&sock, path, ALICE_IP).await;
+                    assert_eq!(resp.status, 403, "{label} {path}: {}", resp.body);
+                    assert_eq!(resp.json()["code"], "E_TAILSCALE_OWNER_MISMATCH");
+                    assert_eq!(fb.with_faults(|st| st.commits), 0, "{label} {path}: commits");
+                }
+            }
+            // Valid (Null, Null) active owner matching owner_login binds and succeeds.
+            fb.clear();
+            let bound = unix_get(&sock, "/api/auth/status", ALICE_IP).await;
+            assert_eq!(bound.status, 200, "bind owner: {}", bound.body);
+            assert_eq!(bound.json()["principal"], "human:alice");
+            assert_eq!(bound.json()["scope"], "owner");
+            let row = read_member_row(&fb.inner, "human:alice").expect("alice row");
+            assert_eq!(
+                row.columns.get("external_iss"),
+                Some(&SqlVal::Text("tailscale".into()))
+            );
+            assert_eq!(
+                row.columns.get("external_sub"),
+                Some(&SqlVal::Text("alice@example.com".into()))
+            );
+            handle.shutdown().await.unwrap();
+        }
+        {
+            // Unbound owner with allow_unpinned_owner == false (auto_claim_owner, empty owner_login)
+            // stays rejected with 0 commits.
+            let (sock, _) = next_sock();
+            let fb = FaultBackend::new();
+            upsert_member(&fb.inner, "human:alice", "owner", "active");
+            let handle = spawn_mode_a_unix(
+                &fb,
+                ModeAServerOpts {
+                    serve_sock: &sock,
+                    ts_sock: &ts_sock,
+                    uid,
+                    auto_claim_owner: true,
+                    owner_login: "",
+                    read_only_users: Vec::new(),
+                    dev: None,
+                    server_mu: false,
+                },
+            );
+            fb.reset_counts();
+            let denied = unix_get(&sock, "/api/auth/status", ALICE_IP).await;
+            assert_eq!(denied.status, 403, "unbound owner: {}", denied.body);
+            assert_eq!(denied.json()["code"], "E_TAILSCALE_OWNER_MISMATCH");
+            assert_eq!(fb.with_faults(|st| st.commits), 0);
+            handle.shutdown().await.unwrap();
+        }
+
+        // Valid bound active roles map to expected HTTP scope, admin can create invites
+        // (not barred by has_peer_or_ro_ceiling), member/guest cannot, and read_only_users
+        // clamps every role to read_only.
+        for in_ro in [false, true] {
+            let (sock, _) = next_sock();
+            let fb = FaultBackend::new();
+            let ro_users = if in_ro {
+                vec!["bob@example.com".to_string()]
+            } else {
+                Vec::new()
+            };
+            let handle = spawn_mode_a_unix(
+                &fb,
+                ModeAServerOpts {
+                    serve_sock: &sock,
+                    ts_sock: &ts_sock,
+                    uid,
+                    auto_claim_owner: true,
+                    owner_login: "",
+                    read_only_users: ro_users,
+                    dev: None,
+                    server_mu: false,
+                },
+            );
+            assert_eq!(unix_get(&sock, "/api/auth/status", ALICE_IP).await.status, 200);
+            for (role, expected_scope) in [
+                ("owner", "owner"),
+                ("admin", "peer"),
+                ("member", "peer"),
+                ("guest", "read_only"),
+                (" GUEST ", "read_only"),
+            ] {
+                upsert_bound_member(&fb.inner, "human:bob", role, "active", "bob@example.com");
+                let want = if in_ro { "read_only" } else { expected_scope };
+                let st = unix_get(&sock, "/api/auth/status", BOB_IP).await;
+                assert_eq!(st.status, 200, "role={role} in_ro={in_ro}: {}", st.body);
+                assert_eq!(st.json()["scope"], want, "role={role} in_ro={in_ro}");
+                if !in_ro && role == "admin" {
+                    let inv = unix_post_json(
+                        &sock,
+                        "/api/v1/invites",
+                        BOB_IP,
+                        &json!({ "role": "member", "bound_principal": "human:carol" }),
+                    )
+                    .await;
+                    assert_eq!(inv.status, 200, "admin invite: {}", inv.body);
+                } else if !in_ro && matches!(role, "member" | "guest") {
+                    let inv = unix_post_json(
+                        &sock,
+                        "/api/v1/invites",
+                        BOB_IP,
+                        &json!({ "role": "member", "bound_principal": "human:carol" }),
+                    )
+                    .await;
+                    assert_eq!(inv.status, 403, "{role} invite: {}", inv.body);
+                }
+            }
+            handle.shutdown().await.unwrap();
+        }
+
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn tailscale_mode_a_verify_against_pin_checks_row_status_role_and_demotion() {
+        let dir = TempDir::new().unwrap();
+        let uid = current_uid();
+        let ts_sock = dir.path().join("ts.sock");
+        let mock = spawn_mock_tailscaled(
+            &ts_sock,
+            mode_a_test_peers(),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let mut seq = 0usize;
+        let mut next_sock = || {
+            seq += 1;
+            dir.path().join(format!("s{seq}.sock"))
+        };
+
+        // Deleted pinned owner row -> 403 NOT_ACTIVE_MEMBER_REASON on /, /pair, /api/auth/status.
+        for meta_mu in [true, false] {
+            for keep_other_member in [false, true] {
+                let sock = next_sock();
+                let fb = FaultBackend::new();
+                let handle = spawn_mode_a_unix(
+                    &fb,
+                    ModeAServerOpts {
+                        serve_sock: &sock,
+                        ts_sock: &ts_sock,
+                        uid,
+                        auto_claim_owner: true,
+                        owner_login: "",
+                        read_only_users: Vec::new(),
+                        dev: None,
+                        server_mu: false,
+                    },
+                );
+                assert_eq!(unix_get(&sock, "/api/auth/status", ALICE_IP).await.status, 200);
+                if !meta_mu {
+                    delete_node(&fb.inner, "store:meta");
+                    assert!(read_node(&fb.inner, "store:meta").is_none());
+                } else {
+                    assert!(read_node(&fb.inner, "store:meta").is_some());
+                }
+                if keep_other_member {
+                    upsert_member(&fb.inner, "human:carol", "owner", "active");
+                }
+                delete_member(&fb.inner, "human:alice");
+                assert_eq!(
+                    store_members_is_populated(&fb.inner),
+                    Ok(keep_other_member)
+                );
+                for path in ["/", "/pair", "/api/auth/status"] {
+                    let ctx = format!("meta_mu={meta_mu} keep_other={keep_other_member} {path}");
+                    let resp = unix_get(&sock, path, ALICE_IP).await;
+                    assert_eq!(resp.status, 403, "{ctx}: {}", resp.body);
+                    assert_eq!(resp.json()["error"], NOT_ACTIVE_MEMBER_MSG, "{ctx}");
+                }
+                handle.shutdown().await.unwrap();
+            }
+        }
+
+        // Inactive/malformed status -> 403 "member_revoked"; invalid role -> 403 "invalid store_members role".
+        let sock = next_sock();
+        let fb = FaultBackend::new();
+        let handle = spawn_mode_a_unix(
+            &fb,
+            ModeAServerOpts {
+                serve_sock: &sock,
+                ts_sock: &ts_sock,
+                uid,
+                auto_claim_owner: true,
+                owner_login: "",
+                read_only_users: Vec::new(),
+                dev: None,
+                server_mu: false,
+            },
+        );
+        assert_eq!(unix_get(&sock, "/api/auth/status", ALICE_IP).await.status, 200);
+
+        for (label, status_val) in [
+            ("suspended", Some(SqlVal::Text("suspended".into()))),
+            ("revoked", Some(SqlVal::Text("revoked".into()))),
+            ("pending", Some(SqlVal::Text("pending".into()))),
+            ("empty", Some(SqlVal::Text(String::new()))),
+            ("int", Some(SqlVal::Int(1))),
+            ("null", Some(SqlVal::Null)),
+            ("missing", None),
+        ] {
+            fb.clear();
+            fb.with_faults(|st| {
+                st.member_patches.insert(
+                    "human:alice".into(),
+                    MemberPatch {
+                        status: Some(status_val),
+                        ..Default::default()
+                    },
+                );
+            });
+            for path in ["/", "/pair", "/api/auth/status"] {
+                let resp = unix_get(&sock, path, ALICE_IP).await;
+                assert_eq!(resp.status, 403, "status={label} {path}: {}", resp.body);
+                assert_eq!(resp.json()["error"], "member_revoked", "status={label} {path}");
+            }
+        }
+
+        for (label, role_val) in [
+            ("viewer", Some(SqlVal::Text("viewer".into()))),
+            ("wizard", Some(SqlVal::Text("wizard".into()))),
+            ("empty", Some(SqlVal::Text(String::new()))),
+            ("int", Some(SqlVal::Int(1))),
+            ("null", Some(SqlVal::Null)),
+            ("missing", None),
+        ] {
+            fb.clear();
+            fb.with_faults(|st| {
+                st.member_patches.insert(
+                    "human:alice".into(),
+                    MemberPatch {
+                        role: Some(role_val),
+                        ..Default::default()
+                    },
+                );
+            });
+            for path in ["/", "/pair", "/api/auth/status"] {
+                let resp = unix_get(&sock, path, ALICE_IP).await;
+                assert_eq!(resp.status, 403, "role={label} {path}: {}", resp.body);
+                assert_eq!(
+                    resp.json()["error"],
+                    "invalid store_members role",
+                    "role={label} {path}"
+                );
+            }
+        }
+
+        // Demoted pinned owner gets matching HTTP scope (and admin can still create invites).
+        fb.clear();
+        for (role, expected_scope) in [
+            ("admin", "peer"),
+            ("member", "peer"),
+            ("guest", "read_only"),
+        ] {
+            upsert_bound_member(&fb.inner, "human:alice", role, "active", "alice@example.com");
+            let st = unix_get(&sock, "/api/auth/status", ALICE_IP).await;
+            assert_eq!(st.status, 200, "demoted {role}: {}", st.body);
+            assert_eq!(st.json()["scope"], expected_scope, "demoted {role}");
+            if role == "admin" {
+                let inv = unix_post_json(
+                    &sock,
+                    "/api/v1/invites",
+                    ALICE_IP,
+                    &json!({ "role": "member", "bound_principal": "human:bob" }),
+                )
+                .await;
+                assert_eq!(inv.status, 200, "demoted admin invite: {}", inv.body);
+            }
+        }
+        handle.shutdown().await.unwrap();
+
+        // Pinned owner listed in read_only_users is clamped to read_only across every valid role.
+        let ro_sock = next_sock();
+        let ro_handle = spawn_mode_a_unix(
+            &fb,
+            ModeAServerOpts {
+                serve_sock: &ro_sock,
+                ts_sock: &ts_sock,
+                uid,
+                auto_claim_owner: true,
+                owner_login: "",
+                read_only_users: vec!["alice@example.com".into()],
+                dev: None,
+                server_mu: false,
+            },
+        );
+        for role in ["owner", "admin", "member", "guest"] {
+            upsert_bound_member(&fb.inner, "human:alice", role, "active", "alice@example.com");
+            let st = unix_get(&ro_sock, "/api/auth/status", ALICE_IP).await;
+            assert_eq!(st.status, 200, "ro {role}: {}", st.body);
+            assert_eq!(st.json()["scope"], "read_only", "ro {role}");
+        }
+        ro_handle.shutdown().await.unwrap();
+
+        mock.abort();
     }
 }
 

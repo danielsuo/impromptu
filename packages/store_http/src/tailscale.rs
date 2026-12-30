@@ -4,12 +4,14 @@
 
 use crate::auth::{
     ct_eq, hdr, map_external_login_to_human_principal, principal_node_revoked_reason, AuthContext,
-    Principal,
+    Principal, NOT_ACTIVE_MEMBER_REASON,
 };
 use crate::config::{authority_host, ApiError};
 use crate::device_auth::{DeviceScope, WebCookieBundle};
 use crate::local_io::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
-use crate::scoped_tokens::full_store_members_table_spec;
+use crate::scoped_tokens::{
+    full_store_members_table_spec, parse_member_role, parse_member_status,
+};
 use crate::server::{run_blocking, AppState};
 use axum::extract::{Extension, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
@@ -18,9 +20,10 @@ use axum::Json;
 use chrono::{DateTime, Datelike};
 use impromptu_core::pkg::runtime::is_loopback_host;
 use impromptu_core::state::{
-    epoch_now_ms, validate_multi_user_principal, Caller, CommitError, CommitOp, Filter, OrderBy,
-    Precondition, SqlVal, StoreBackend, StoreRead, StoreReadResult, TableQuery,
+    epoch_now_ms, validate_multi_user_principal, Caller, CommitError, CommitOp, Precondition,
+    SqlVal, StoreBackend, StoreRead, StoreReadResult,
 };
+use impromptu_store::backend::store_members_is_populated;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -49,8 +52,6 @@ pub const MAX_REMOTE_ACCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Singleton Store node holding the atomic first-owner `TailscaleOwnerLogin` CAS
 /// pin (`INV-CLOUD-04`). Immutable to client `/api/v1/commit` writes.
 pub const TAILSCALE_OWNER_PIN_NODE_ID: &str = "store:tailscale_owner_pin";
-
-const OWNER_CLAIM_MEMBERS_PAGE_SIZE: usize = 500;
 
 const MAX_TAILSCALE_LOGIN_BYTES: usize = 254;
 const MAX_TAILSCALE_NAME_BYTES: usize = 256;
@@ -1660,63 +1661,29 @@ pub(crate) fn map_tailscale_login_to_member_principal(
     })
 }
 
-fn store_members_has_active_owner(backend: &dyn StoreBackend) -> Result<bool, ApiError> {
-    let spec = full_store_members_table_spec();
-    let mut cursor: Option<String> = None;
-    loop {
-        let mut query = TableQuery::new()
-            .order_by(OrderBy::asc("principal"))
-            .limit(OWNER_CLAIM_MEMBERS_PAGE_SIZE);
-        if let Some(ref prev) = cursor {
-            query = query.filter(Filter::gt("principal", SqlVal::Text(prev.clone())));
-        }
-        let req = StoreRead::TableQuery {
-            table: "store_members".into(),
-            query,
-        };
-        let rows = match backend.try_read_table_spec(&spec, req) {
-            Ok(None) => return Ok(false),
-            Ok(Some(StoreReadResult::TableRows(rows))) => rows,
-            Ok(_) | Err(_) => return Err(ApiError::internal()),
-        };
-        let count = rows.len();
-        let mut last_pk: Option<String> = None;
-        for row in rows {
-            let Some(SqlVal::Text(pk)) = row.columns.get("principal") else {
-                return Err(ApiError::internal());
-            };
-            if last_pk.as_deref().is_some_and(|prev| pk.as_str() <= prev)
-                || cursor.as_deref().is_some_and(|prev| pk.as_str() <= prev)
-            {
-                return Err(ApiError::internal());
-            }
-            let role = match row.columns.get("role") {
-                Some(SqlVal::Text(s)) => s.trim(),
-                _ => "",
-            };
-            let status = match row.columns.get("status") {
-                Some(SqlVal::Text(s)) => s.trim(),
-                _ => "",
-            };
-            if role.eq_ignore_ascii_case("owner") && status.eq_ignore_ascii_case("active") {
-                return Ok(true);
-            }
-            last_pk = Some(pk.clone());
-        }
-        if count < OWNER_CLAIM_MEMBERS_PAGE_SIZE {
-            return Ok(false);
-        }
-        cursor = last_pk;
-    }
+enum ExternalBinding {
+    Unbound,
+    Bound { iss: String, sub: String },
+    Malformed,
 }
 
 struct FullMemberRow {
     columns: BTreeMap<String, SqlVal>,
-    role: String,
-    status: String,
-    external_iss: Option<String>,
-    external_sub: Option<String>,
+    role: Option<&'static str>,
+    status: Option<&'static str>,
+    external_binding: ExternalBinding,
     version: u64,
+}
+
+fn role_to_device_scope(role: &str, in_ro: bool) -> Option<DeviceScope> {
+    let scope = match role {
+        "owner" => DeviceScope::Owner,
+        "admin" => DeviceScope::Full,
+        "member" => DeviceScope::Peer,
+        "guest" => DeviceScope::ReadOnly,
+        _ => return None,
+    };
+    Some(if in_ro { DeviceScope::ReadOnly } else { scope })
 }
 
 fn read_full_member_row(
@@ -1731,24 +1698,39 @@ fn read_full_member_row(
     match backend.try_read_table_spec(&spec, req) {
         Ok(None) | Ok(Some(StoreReadResult::TableRow(None))) => Ok(None),
         Ok(Some(StoreReadResult::TableRow(Some(row)))) => {
-            let text_col = |k: &str| match row.columns.get(k) {
-                Some(SqlVal::Text(s)) => {
-                    let t = s.trim();
-                    (!t.is_empty()).then(|| t.to_string())
-                }
+            let role = match row.columns.get("role") {
+                Some(SqlVal::Text(s)) => parse_member_role(s),
                 _ => None,
             };
-            let role = text_col("role").unwrap_or_default().to_ascii_lowercase();
-            let status = text_col("status").unwrap_or_default().to_ascii_lowercase();
-            let external_iss = text_col("external_iss").map(|s| s.to_ascii_lowercase());
-            let external_sub = text_col("external_sub").map(|s| s.to_ascii_lowercase());
+            let status = match row.columns.get("status") {
+                Some(SqlVal::Text(s)) => parse_member_status(s),
+                _ => None,
+            };
+            let external_binding =
+                match (row.columns.get("external_iss"), row.columns.get("external_sub")) {
+                    (None | Some(SqlVal::Null), None | Some(SqlVal::Null)) => {
+                        ExternalBinding::Unbound
+                    }
+                    (Some(SqlVal::Text(iss)), Some(SqlVal::Text(sub))) => {
+                        let iss = iss.trim();
+                        let sub = sub.trim();
+                        if iss.is_empty() || sub.is_empty() {
+                            ExternalBinding::Malformed
+                        } else {
+                            ExternalBinding::Bound {
+                                iss: iss.to_ascii_lowercase(),
+                                sub: sub.to_ascii_lowercase(),
+                            }
+                        }
+                    }
+                    _ => ExternalBinding::Malformed,
+                };
             let version = row.version.unwrap_or(0);
             Ok(Some(FullMemberRow {
                 columns: row.columns,
                 role,
                 status,
-                external_iss,
-                external_sub,
+                external_binding,
                 version,
             }))
         }
@@ -1775,17 +1757,23 @@ fn try_admit_invited_tailscale_member(
     let Some(row) = read_full_member_row(backend, principal.as_str())? else {
         return Ok(None);
     };
-    if row.status != "active" {
+    if row.status != Some("active") {
         return Ok(None);
     }
-    match (row.external_iss.as_deref(), row.external_sub.as_deref()) {
-        (Some("tailscale"), Some(sub)) => {
+    let Some(role) = row.role else {
+        return Ok(None);
+    };
+    let Some(scope) = role_to_device_scope(role, in_ro) else {
+        return Ok(None);
+    };
+    match &row.external_binding {
+        ExternalBinding::Bound { iss, sub } if iss == "tailscale" => {
             if !ct_eq(sub.as_bytes(), canonical_login.as_bytes()) {
                 return Ok(None);
             }
         }
-        (None, None)
-            if row.role == "owner"
+        ExternalBinding::Unbound
+            if role == "owner"
                 && allow_unpinned_owner
                 && !state.config.read_only
                 && row.version > 0 =>
@@ -1821,13 +1809,6 @@ fn try_admit_invited_tailscale_member(
         _ => return Ok(None),
     }
 
-    let scope = if in_ro || row.role == "viewer" {
-        DeviceScope::ReadOnly
-    } else if row.role == "owner" && allow_unpinned_owner {
-        DeviceScope::Owner
-    } else {
-        DeviceScope::Full
-    };
     Ok(Some(scope))
 }
 
@@ -1857,18 +1838,18 @@ fn verify_against_pin(
         if let Some(reason) = principal_node_revoked_reason(backend, &principal)? {
             return Err(ApiError::forbidden_reason(reason));
         }
-        if let Some(row) = read_full_member_row(backend, principal.as_str())? {
-            if row.status != "active" {
-                return Err(ApiError::forbidden_reason("member_revoked"));
-            }
+        let Some(row) = read_full_member_row(backend, principal.as_str())? else {
+            return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
+        };
+        if row.status != Some("active") {
+            return Err(ApiError::forbidden_reason("member_revoked"));
         }
+        let Some(device_scope) = row.role.and_then(|role| role_to_device_scope(role, in_ro)) else {
+            return Err(ApiError::forbidden_reason("invalid store_members role"));
+        };
         return Ok(TailscaleAuthOutcome {
             principal,
-            device_scope: if in_ro {
-                DeviceScope::ReadOnly
-            } else {
-                DeviceScope::Owner
-            },
+            device_scope,
             claimed_cookies: None,
         });
     }
@@ -1924,16 +1905,13 @@ fn resolve_or_claim_tailscale_owner(
         None => false,
     };
 
-    if store_members_has_active_owner(backend)? || (cfg.owner_login.is_empty() && has_device_owner)
-    {
-        let candidate = map_tailscale_login_to_member_principal(&identity.login_name)?;
-        let allow_owner = cfg.owner_login.is_empty() || matches_cfg_owner;
+    let admit_unpinned = |candidate: Principal| -> Result<TailscaleAuthOutcome, ApiError> {
         if let Some(scope) = try_admit_invited_tailscale_member(
             state,
             &candidate,
             &identity.login_name,
             in_ro,
-            allow_owner && matches_cfg_owner,
+            matches_cfg_owner,
         )? {
             return Ok(TailscaleAuthOutcome {
                 principal: candidate,
@@ -1941,12 +1919,17 @@ fn resolve_or_claim_tailscale_owner(
                 claimed_cookies: None,
             });
         }
-        return Err(ApiError::tailscale_owner_mismatch(
+        Err(ApiError::tailscale_owner_mismatch(
             "store owner is already established; Tailscale login is not authorized",
-        ));
+        ))
+    };
+
+    let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
+    if has_members || (cfg.owner_login.is_empty() && has_device_owner) {
+        return admit_unpinned(map_tailscale_login_to_member_principal(&identity.login_name)?);
     }
 
-    // Store has zero owners and zero pin: enforce `TailscaleOwnerLogin` pin when set.
+    // Store has an empty roster and zero pin: enforce `TailscaleOwnerLogin` pin when set.
     if !cfg.owner_login.is_empty() && !matches_cfg_owner {
         return Err(ApiError::tailscale_owner_mismatch(
             "Tailscale login does not match configured TailscaleOwnerLogin",
@@ -1983,10 +1966,14 @@ fn resolve_or_claim_tailscale_owner(
         .store
         .ensure_table_spec(&full_store_members_table_spec())
         .map_err(|_| ApiError::internal())?;
-    if store_members_has_active_owner(backend)? {
-        return Err(ApiError::tailscale_owner_mismatch(
-            "store owner is already established; Tailscale login is not authorized",
-        ));
+    if store_members_is_populated(backend).map_err(|_| ApiError::internal())? {
+        return match inspect_tailscale_owner_pin(backend)? {
+            PinLookup::Valid(pin) => verify_against_pin(state, cfg, identity, &pin, in_ro),
+            PinLookup::Corrupt => Err(ApiError::forbidden_reason(
+                "corrupt Tailscale owner pin; refusing access",
+            )),
+            PinLookup::Absent => admit_unpinned(principal),
+        };
     }
 
     let now_ms = backend.now_ms();
@@ -2273,5 +2260,227 @@ mod tests {
             probe_remote_access_with_candidates(&opts, &[&app_cli, &primary], None).await;
         assert_eq!(running_first.state, RemoteAccessState::Active);
         assert!(!primary_log.exists());
+    }
+
+    fn make_mode_a_test_state(backend: std::sync::Arc<impromptu_store::MemoryBackend>) -> AppState {
+        use crate::auth::DigestTokenAuthBackend;
+        use crate::config::{ServerRole, StoreHttpConfig};
+        use crate::invites::InviteStore;
+        use crate::relay::RelayHub;
+        use crate::scoped_tokens::{ScopedTokenConfig, ScopedTokenStore};
+        use crate::sse::SseHub;
+        use crate::traces::TraceHub;
+        use impromptu_store::{Store, StoreServerAuth};
+        use std::sync::atomic::AtomicU16;
+        use std::sync::Arc;
+        use zeroize::Zeroizing;
+
+        let store = Store::from_backend_unhooked(backend);
+        let uid = store.sync_meta().unwrap().store_uid;
+        let config = StoreHttpConfig::default();
+        AppState {
+            store,
+            server_auth: StoreServerAuth::with_secret([0x31; 32], None),
+            auth_backend: Arc::new(DigestTokenAuthBackend::new("inst_ts_ut")),
+            device_auth: None,
+            scoped_tokens: ScopedTokenStore::in_memory(
+                "inst_ts_ut",
+                &uid,
+                ScopedTokenConfig::default(),
+            )
+            .unwrap(),
+            invites: InviteStore::in_memory(&uid).unwrap(),
+            tailscale_bin: None,
+            bound_port: Arc::new(AtomicU16::new(0)),
+            op_renew_handler: None,
+            exchange_secret: [0x11; 32],
+            scope_token_secret: Arc::new(Zeroizing::new([0x22; 32])),
+            role: ServerRole::store(),
+            display_name: None,
+            server_version: "test".into(),
+            min_protocol_version: 1,
+            extra_capabilities: Arc::new(Vec::new()),
+            boot_id: "boot_test".into(),
+            rev_epoch: "rev_test".into(),
+            rev_state_dir: None,
+            sse_hub: Arc::new(SseHub::new(16, 16)),
+            trace_hub: Arc::new(TraceHub::new(&config.traces)),
+            relay_hub: Arc::new(RelayHub::new()),
+            push: None,
+            oidc: None,
+            shutdown: CancellationToken::new(),
+            config: Arc::new(config),
+        }
+    }
+
+    fn seed_mode_a_member(
+        backend: &impromptu_store::MemoryBackend,
+        principal: &str,
+        role: &str,
+        status: &str,
+        login: Option<&str>,
+    ) {
+        backend
+            .ensure_table_spec(&full_store_members_table_spec())
+            .unwrap();
+        let (iss, sub) = match login {
+            Some(l) => (SqlVal::Text("tailscale".into()), SqlVal::Text(l.into())),
+            None => (SqlVal::Null, SqlVal::Null),
+        };
+        let values = BTreeMap::from([
+            ("principal".into(), SqlVal::Text(principal.into())),
+            ("external_iss".into(), iss),
+            ("external_sub".into(), sub),
+            ("role".into(), SqlVal::Text(role.into())),
+            ("status".into(), SqlVal::Text(status.into())),
+            ("invited_by".into(), SqlVal::Text(principal.into())),
+            ("joined_at_ms".into(), SqlVal::Int(1)),
+            ("updated_at_ms".into(), SqlVal::Int(1)),
+        ]);
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(principal.into()),
+                    values,
+                    actor: "store".into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn mode_a_device_scope_mapping_and_pin_verification() {
+        use crate::auth::{AuthTransport, AuthenticatedIdentity};
+        use crate::config::TailscaleIdentityConfig;
+        use std::sync::Arc;
+
+        let backend = Arc::new(impromptu_store::MemoryBackend::new());
+        let state = make_mode_a_test_state(Arc::clone(&backend));
+        let alice = Principal::parse("human:alice").unwrap();
+        let bob = Principal::parse("human:bob").unwrap();
+        let cfg = TailscaleIdentityConfig::default();
+        let pin = TailscaleOwnerPin {
+            owner_login: "alice@example.com".into(),
+            principal: "human:alice".into(),
+            claimed_at_ms: 1,
+        };
+        let alice_whois = TailscaleWhoisIdentity {
+            login_name: "alice@example.com".into(),
+            display_name: None,
+            user_id: None,
+            node_id: None,
+            node_stable_id: None,
+            node_name: None,
+            tags: Vec::new(),
+        };
+
+        // Missing pinned row fails closed with NOT_ACTIVE_MEMBER_REASON.
+        let missing = match verify_against_pin(&state, &cfg, &alice_whois, &pin, false) {
+            Err(e) => e,
+            Ok(_) => panic!("expected missing pinned row to fail"),
+        };
+        assert_eq!(missing.status, StatusCode::FORBIDDEN);
+        assert_eq!(missing.message, NOT_ACTIVE_MEMBER_REASON);
+
+        // Valid roles map strictly for both invited members and pinned owners.
+        for (raw_role, expected, expect_ceiling) in [
+            ("owner", DeviceScope::Owner, false),
+            (" OWNER ", DeviceScope::Owner, false),
+            ("admin", DeviceScope::Full, false),
+            ("member", DeviceScope::Peer, true),
+            ("guest", DeviceScope::ReadOnly, true),
+            (" GUEST ", DeviceScope::ReadOnly, true),
+        ] {
+            seed_mode_a_member(&backend, "human:bob", raw_role, "active", Some("bob@example.com"));
+            for allow_unpinned in [false, true] {
+                let got = try_admit_invited_tailscale_member(
+                    &state,
+                    &bob,
+                    "bob@example.com",
+                    false,
+                    allow_unpinned,
+                )
+                .unwrap();
+                assert_eq!(got, Some(expected), "invited {raw_role} allow={allow_unpinned}");
+                let ro = try_admit_invited_tailscale_member(
+                    &state,
+                    &bob,
+                    "bob@example.com",
+                    true,
+                    allow_unpinned,
+                )
+                .unwrap();
+                assert_eq!(ro, Some(DeviceScope::ReadOnly), "invited ro {raw_role}");
+            }
+
+            let mut id =
+                AuthenticatedIdentity::new(bob.clone(), expected.into_auth_scope(&bob), AuthTransport::Bearer);
+            id.device_scope = Some(expected);
+            assert_eq!(id.has_peer_or_ro_ceiling(), expect_ceiling, "ceiling {raw_role}");
+
+            seed_mode_a_member(
+                &backend,
+                "human:alice",
+                raw_role,
+                " ACTIVE ",
+                Some("alice@example.com"),
+            );
+            let pinned = verify_against_pin(&state, &cfg, &alice_whois, &pin, false).unwrap();
+            assert_eq!(pinned.principal, alice);
+            assert_eq!(pinned.device_scope, expected, "pinned {raw_role}");
+            let pinned_ro = verify_against_pin(&state, &cfg, &alice_whois, &pin, true).unwrap();
+            assert_eq!(pinned_ro.device_scope, DeviceScope::ReadOnly, "pinned ro {raw_role}");
+        }
+
+        // Invalid roles fail closed in both paths.
+        for bad_role in ["viewer", "wizard", ""] {
+            seed_mode_a_member(&backend, "human:bob", bad_role, "active", Some("bob@example.com"));
+            assert_eq!(
+                try_admit_invited_tailscale_member(&state, &bob, "bob@example.com", false, false)
+                    .unwrap(),
+                None,
+                "invited bad role {bad_role}"
+            );
+            seed_mode_a_member(
+                &backend,
+                "human:alice",
+                bad_role,
+                "active",
+                Some("alice@example.com"),
+            );
+            let err = match verify_against_pin(&state, &cfg, &alice_whois, &pin, false) {
+                Err(e) => e,
+                Ok(_) => panic!("expected invalid pinned role {bad_role} to fail"),
+            };
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.message, "invalid store_members role");
+        }
+
+        // Non-active statuses fail closed in both paths.
+        for bad_status in ["suspended", "revoked", "pending", ""] {
+            seed_mode_a_member(&backend, "human:bob", "member", bad_status, Some("bob@example.com"));
+            assert_eq!(
+                try_admit_invited_tailscale_member(&state, &bob, "bob@example.com", false, false)
+                    .unwrap(),
+                None,
+                "invited bad status {bad_status}"
+            );
+            seed_mode_a_member(
+                &backend,
+                "human:alice",
+                "owner",
+                bad_status,
+                Some("alice@example.com"),
+            );
+            let err = match verify_against_pin(&state, &cfg, &alice_whois, &pin, false) {
+                Err(e) => e,
+                Ok(_) => panic!("expected inactive pinned status {bad_status} to fail"),
+            };
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.message, "member_revoked");
+        }
     }
 }
