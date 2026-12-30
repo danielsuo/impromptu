@@ -674,6 +674,32 @@ public struct SafeInsets: Equatable, Sendable {
         self.keyboard = keyboard.isFinite ? max(0, keyboard) : 0
     }
 
+    /// Computes bottom keyboard overlap in view coordinates for a docked keyboard.
+    /// Returns `0` for empty (`CGRect.zero`), off-screen, non-finite, or undocked/floating frames.
+    public static func dockedKeyboardOverlap(
+        viewMinY: Double = 0,
+        viewMaxY: Double,
+        keyboardMinY: Double,
+        keyboardMaxY: Double,
+        keyboardWidth: Double,
+        keyboardHeight: Double
+    ) -> Double {
+        guard viewMinY.isFinite,
+              viewMaxY.isFinite,
+              keyboardMinY.isFinite,
+              keyboardMaxY.isFinite,
+              keyboardWidth.isFinite,
+              keyboardHeight.isFinite,
+              viewMaxY > viewMinY,
+              keyboardWidth > 0,
+              keyboardHeight > 0,
+              keyboardMinY < viewMaxY,
+              keyboardMaxY >= viewMaxY - 1 else {
+            return 0
+        }
+        return max(0, viewMaxY - max(viewMinY, keyboardMinY))
+    }
+
     public func toJSONValue() -> JSONValue {
         .object([
             "top": .double(top),
@@ -1405,6 +1431,30 @@ public enum ImpHostScripts {
           }
 
           let currentInsets = normalizeInsets(\(insetsJSON));
+          let insetBaseW = 0;
+          let insetBaseH = 0;
+          function isEditableActive() {
+            const ae = document && document.activeElement;
+            if (!ae) return false;
+            const tag = typeof ae.tagName === 'string' ? ae.tagName : '';
+            return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'IFRAME' || Boolean(ae.isContentEditable);
+          }
+          function computeEffectiveKb(rawKb) {
+            const vw = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 0;
+            const vh = typeof window !== 'undefined' && typeof window.innerHeight === 'number' ? window.innerHeight : 0;
+            const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+            const unzoomed = !vv || typeof vv.scale !== 'number' || Math.abs((vv.scale || 1) - 1) < 0.05;
+            if (vw > 0 && vh > 0 && unzoomed) {
+              if (Math.abs(vw - insetBaseW) > 2 || vh > insetBaseH || (rawKb === 0 && !isEditableActive())) {
+                insetBaseW = vw;
+                insetBaseH = vh;
+              }
+              if (rawKb > 0 && insetBaseH - vh > 2) {
+                return Math.max(0, Math.round(rawKb - (insetBaseH - vh)));
+              }
+            }
+            return rawKb;
+          }
           function applyInsetVars(ins) {
             const root = document && document.documentElement;
             if (!root) return;
@@ -1416,7 +1466,7 @@ public enum ImpHostScripts {
             root.style.setProperty('--imp-inset-right', ins.right + 'px');
             root.style.setProperty('--imp-inset-bottom', ins.bottom + 'px');
             root.style.setProperty('--imp-inset-left', ins.left + 'px');
-            root.style.setProperty('--imp-inset-kb', ins.keyboard + 'px');
+            root.style.setProperty('--imp-inset-kb', computeEffectiveKb(ins.keyboard) + 'px');
           }
           const HEX6 = /^#[0-9a-fA-F]{6}$/;
           let lastStatusBarKey = '';
@@ -1618,6 +1668,10 @@ public enum ImpHostScripts {
             addListener.call(window, 'error', onCaptureError, true);
             addListener.call(window, 'unhandledrejection', onRejection, false);
           }
+
+          addListener.call(window, 'resize', () => {
+            if (currentInsets.keyboard > 0) applyInsetVars(currentInsets); else computeEffectiveKb(0);
+          }, true);
 
           addListener.call(window, EVENT_CHANNEL, (ev) => {
             if (ev && typeof ev.stopImmediatePropagation === 'function') {

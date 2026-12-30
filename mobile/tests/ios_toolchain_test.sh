@@ -3506,6 +3506,57 @@ assert "bundledZoneAURL:" in bg
 PY
 pass "iOS Zone A OTA keeps capacitor://localhost ZoneASchemeHandler confinement and wires boot watchdog"
 
+python3 - "${REPO_ROOT}" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+ios_app = root / "mobile/ios/App"
+for swift_path in sorted(ios_app.glob("*.swift")):
+    src = swift_path.read_text(encoding="utf-8")
+    for forbidden in ("NavigationLink", "NavigationStack", "navigationDestination", "pushViewController(", "UITextField", "UITextView", "addTextField"):
+        assert forbidden not in src, f"{swift_path.name} must not introduce separate native input/push view: {forbidden}"
+
+rvc = (ios_app / "RootViewController.swift").read_text(encoding="utf-8")
+for needle in (
+    "UIScrollViewDelegate",
+    "wv.scrollView.delegate = self",
+    "func scrollViewDidScroll(_ scrollView: UIScrollView)",
+    "isResettingZoneAScrollOffset",
+    "SafeInsets.dockedKeyboardOverlap(",
+    "UIResponder.keyboardDidChangeFrameNotification",
+    "UIResponder.keyboardDidShowNotification",
+    "data-imp-host-kb",
+    "data-imp-host-height",
+    "layoutShrink",
+    "effectiveKb",
+):
+    assert needle in rvc, f"RootViewController.swift missing inline-keyboard guard: {needle}"
+assert not re.search(r"if insets\.keyboard == 0\s*\{\s*zoneAWebView\.resetKeyboardScrollOffsetIfUnzoomed\(\)", rvc), (
+    "RootViewController.updateZoneAInsets must pin unzoomed Zone A scrollView while keyboard is open too"
+)
+assert "if (keyboard === 0 &&" not in rvc, "Zone A inset script must reset unzoomed window scroll while keyboard is open too"
+
+qr_fn = rvc[rvc.index("private func presentQRScanner()"):rvc.index("private func presentExternalURL(")]
+assert "view.endEditing(true)" in qr_fn, "presentQRScanner must dismiss active keyboard before presenting"
+
+bridge = (root / "mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift").read_text(encoding="utf-8")
+assert "public static func dockedKeyboardOverlap(" in bridge
+assert "function computeEffectiveKb(rawKb)" in bridge
+assert "addListener.call(window, 'resize'" in bridge
+
+demo = (ios_app / "EmbeddedDemoServer.swift").read_text(encoding="utf-8")
+assert "layoutShrink" in demo and "effectiveKb" in demo, "EmbeddedDemoServer fallback must deduplicate layout-viewport shrink"
+
+app_ts = (root / "mobile/src/app.ts").read_text(encoding="utf-8")
+assert "scrollIntoView(" not in app_ts, "Zone A must scroll only .imp-za-scroll instead of calling scrollIntoView()"
+assert "createZoneAKeyboardInsetTracker" in app_ts
+
+scanner = (ios_app / "QRScannerViewController.swift").read_text(encoding="utf-8")
+server_url = (root / "mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift").read_text(encoding="utf-8")
+assert "ImpromptuURI.parse(raw)" in scanner
+assert 'validatedPath == "/pair" || validatedPath.hasSuffix("/pair")' in server_url
+PY
+pass "iOS Pair & Connect keeps inline editing (zero push views, deduplicated keyboard inset, pinned scrollView) and /pair#code= QR wiring"
+
 # 16. Ensure archive_testflight.sh and select_xcode.sh left no stray temp directories behind.
 stray="$(ls -d "${WORK_DIR}"/impromptu-asc.* "${WORK_DIR}"/impromptu-asc-bootstrap.* "${WORK_DIR}"/impromptu-xcode.* 2>/dev/null || true)"
 assert_eq "scripts leave no stray temp directories" "" "${stray}"

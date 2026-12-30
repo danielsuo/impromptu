@@ -1689,6 +1689,144 @@ export function attachZoneAHostConstraints(opts: {
   });
 }
 
+/** Tolerance (px) ignoring subpixel rounding between native WKWebView bounds and CSS layout height. */
+export const KEYBOARD_LAYOUT_SHRINK_TOLERANCE_PX = 2;
+
+/** Parse a finite non-negative pixel/number string, returning `0` on empty or invalid input. */
+export function parseNonNegativePx(raw: string | null | undefined): number {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return 0;
+  const numeric = trimmed.replace(/px$/i, '').trim();
+  if (!numeric) return 0;
+  const n = Number(numeric);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** True when `visualViewport.scale` is absent or within `tolerance` of `1` (not pinch-zoomed). */
+export function isViewportUnzoomed(scale: number | null | undefined, tolerance = 0.05): boolean {
+  if (typeof scale !== 'number' || !Number.isFinite(scale) || scale <= 0) return true;
+  return Math.abs(scale - 1) < tolerance;
+}
+
+/**
+ * Returns the remaining `--imp-inset-kb` padding (px) after subtracting layout-viewport
+ * shrink already applied by WebKit (`interactive-widget=resizes-content`).
+ */
+export function computeEffectiveKeyboardInset(args: {
+  readonly rawKeyboardPx: number;
+  readonly referenceHeightPx: number;
+  readonly layoutHeightPx: number;
+  readonly zoomScale?: number | null;
+}): number {
+  const rawKb = Number.isFinite(args.rawKeyboardPx) && args.rawKeyboardPx > 0 ? args.rawKeyboardPx : 0;
+  if (rawKb === 0) return 0;
+  const refH = Number.isFinite(args.referenceHeightPx) && args.referenceHeightPx > 0 ? args.referenceHeightPx : 0;
+  const layoutH = Number.isFinite(args.layoutHeightPx) && args.layoutHeightPx > 0 ? args.layoutHeightPx : 0;
+  if (!isViewportUnzoomed(args.zoomScale) || refH === 0 || layoutH === 0) {
+    return Math.round(rawKb);
+  }
+  const diff = refH - layoutH;
+  const layoutShrink = diff > KEYBOARD_LAYOUT_SHRINK_TOLERANCE_PX ? diff : 0;
+  return Math.max(0, Math.round(rawKb - layoutShrink));
+}
+
+/** Snapshot of Zone A viewport dimensions, focus state, and native keyboard inset attributes. */
+export interface ZoneAKeyboardInsetSample {
+  readonly viewportWidth: number;
+  readonly layoutHeight: number;
+  readonly zoomScale?: number | null;
+  readonly editableFocused: boolean;
+  /** Current inline `--imp-inset-kb` value on `:root`. */
+  readonly inlineInsetKb: string;
+  /** Authoritative `data-imp-host-kb` attribute set by `RootViewController`, if present. */
+  readonly hostKbAttr?: string | null;
+  /** Authoritative `data-imp-host-height` attribute set by `RootViewController`, if present. */
+  readonly hostHeightAttr?: string | null;
+}
+
+/** Stateful reconciler producing deduplicated `--imp-inset-kb` values across viewport transitions. */
+export interface ZoneAKeyboardInsetTracker {
+  /** Computes the next `--imp-inset-kb` CSS value, or `null` when `:root` needs no write. */
+  step(sample: ZoneAKeyboardInsetSample): string | null;
+}
+
+/**
+ * Tracks native iOS keyboard insets against layout-viewport shrink so `interactive-widget=resizes-content`
+ * never double-shrinks `<imp-shell>` or `<imp-dialog>`. Uses `data-imp-host-kb` / `data-imp-host-height`
+ * when stamped by `RootViewController`, and falls back to baseline layout height for older native hosts
+ * receiving a Zone A OTA bundle.
+ */
+export function createZoneAKeyboardInsetTracker(): ZoneAKeyboardInsetTracker {
+  let baseW = 0;
+  let baseH = 0;
+  let rawKb = 0;
+  let prevLayoutH = 0;
+  let wasLayoutShrunk = false;
+  let lastWrittenKb: string | null = null;
+
+  return Object.freeze({
+    step(sample: ZoneAKeyboardInsetSample): string | null {
+      const vw = Number.isFinite(sample.viewportWidth) && sample.viewportWidth > 0 ? sample.viewportWidth : 0;
+      const lh = Number.isFinite(sample.layoutHeight) && sample.layoutHeight > 0 ? sample.layoutHeight : 0;
+      const unzoomed = isViewportUnzoomed(sample.zoomScale);
+      const curStyle = sample.inlineInsetKb.trim();
+      const hostKbRaw = sample.hostKbAttr?.trim() ?? '';
+      const hasHostKb = hostKbRaw !== '' && Number.isFinite(Number(hostKbRaw));
+      const widthChanged = vw > 0 && Math.abs(vw - baseW) > KEYBOARD_LAYOUT_SHRINK_TOLERANCE_PX;
+
+      let refH: number;
+      if (hasHostKb) {
+        rawKb = parseNonNegativePx(hostKbRaw);
+        const hostH = parseNonNegativePx(sample.hostHeightAttr);
+        if (unzoomed && vw > 0 && lh > 0 && (widthChanged || lh > baseH || (rawKb === 0 && !sample.editableFocused))) {
+          baseW = vw;
+          baseH = lh;
+        }
+        refH = hostH > 0 ? hostH : baseH;
+      } else {
+        const externalWrite = curStyle !== lastWrittenKb;
+        if (externalWrite) {
+          rawKb = parseNonNegativePx(curStyle);
+        }
+        if (unzoomed && vw > 0 && lh > 0) {
+          // A legacy host writing `0px` while still shrunk matches our own clamped `0px`;
+          // reset on width change (rotation) and decay `rawKb` as the layout viewport expands
+          // so dismiss never resurrects padding.
+          if (!externalWrite && wasLayoutShrunk) {
+            if (widthChanged) {
+              rawKb = parseNonNegativePx(curStyle);
+            } else if (lh > prevLayoutH) {
+              const remainingShrink = baseH - lh > KEYBOARD_LAYOUT_SHRINK_TOLERANCE_PX ? baseH - lh : 0;
+              rawKb = Math.min(rawKb, remainingShrink);
+            }
+          }
+          if (widthChanged || lh > baseH || (rawKb === 0 && !sample.editableFocused)) {
+            baseW = vw;
+            baseH = lh;
+          }
+        }
+        refH = baseH;
+      }
+
+      const effective = computeEffectiveKeyboardInset({
+        rawKeyboardPx: rawKb,
+        referenceHeightPx: refH,
+        layoutHeightPx: lh,
+        zoomScale: sample.zoomScale ?? null,
+      });
+      wasLayoutShrunk = unzoomed && refH > 0 && lh > 0 && refH - lh > KEYBOARD_LAYOUT_SHRINK_TOLERANCE_PX;
+      prevLayoutH = lh;
+      const next = `${effective}px`;
+      if (curStyle === next || (curStyle === '' && effective === 0)) {
+        lastWrittenKb = curStyle === '' ? null : next;
+        return null;
+      }
+      lastWrittenKb = next;
+      return next;
+    },
+  });
+}
+
 /** Detect `window.webkit.messageHandlers.impZoneA` if running inside native WKWebView. */
 export function detectWebKitZoneAHandler(): WebKitMessageHandlerLike | null {
   if (typeof globalThis.window === 'undefined') return null;

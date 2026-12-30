@@ -586,6 +586,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             ("https://box.tail1234.ts.net/imp/pair#code=\(secret)", "https://box.tail1234.ts.net/imp", secret),
             ("https://box.tail1234.ts.net:8443/pair#code=\(secret)", "https://box.tail1234.ts.net:8443", secret),
             ("https://box.tail1234.ts.net/pair#code=k7m4p9q2", "https://box.tail1234.ts.net", "K7M4-P9Q2"),
+            ("https://box.tail1234.ts.net/pair#code=K7M4-P9Q2", "https://box.tail1234.ts.net", "K7M4-P9Q2"),
             ("http://127.0.0.1:7700/pair#code=\(secret)", "http://127.0.0.1:7700", secret),
             ("http://localhost:7700/imp/pair#code=\(secret)", "http://localhost:7700/imp", secret),
             ("http://[::1]:7700/pair#code=\(secret)", "http://[::1]:7700", secret),
@@ -4597,5 +4598,76 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         }
         XCTAssertEqual(multiHS.storeApiPrefix, "/stores/team-b/api/v1")
         XCTAssertEqual(multiHS.storeMountPrefix, "/stores/team-b")
+    }
+
+    func testDockedKeyboardOverlapAndBootstrapInsetDeduplication() throws {
+        // Docked iPhone keyboard (including 0.5pt bottom rounding) and partially slid-out frame.
+        XCTAssertEqual(
+            SafeInsets.dockedKeyboardOverlap(
+                viewMaxY: 874, keyboardMinY: 538, keyboardMaxY: 874, keyboardWidth: 402, keyboardHeight: 336
+            ),
+            336
+        )
+        XCTAssertEqual(
+            SafeInsets.dockedKeyboardOverlap(
+                viewMaxY: 874, keyboardMinY: 538, keyboardMaxY: 873.5, keyboardWidth: 402, keyboardHeight: 335.5
+            ),
+            336
+        )
+        XCTAssertEqual(
+            SafeInsets.dockedKeyboardOverlap(
+                viewMaxY: 874, keyboardMinY: 700, keyboardMaxY: 1036, keyboardWidth: 402, keyboardHeight: 336
+            ),
+            174
+        )
+        // Clamped to view height when keyboard extends above viewMinY.
+        XCTAssertEqual(
+            SafeInsets.dockedKeyboardOverlap(
+                viewMinY: 20, viewMaxY: 500, keyboardMinY: -10, keyboardMaxY: 500, keyboardWidth: 402, keyboardHeight: 510
+            ),
+            480
+        )
+        // Empty/CGRect.zero, off-screen, undocked/floating iPad keyboard, and non-finite frames return 0.
+        XCTAssertEqual(
+            SafeInsets.dockedKeyboardOverlap(
+                viewMaxY: 874, keyboardMinY: 0, keyboardMaxY: 0, keyboardWidth: 0, keyboardHeight: 0
+            ),
+            0
+        )
+        XCTAssertEqual(
+            SafeInsets.dockedKeyboardOverlap(
+                viewMaxY: 874, keyboardMinY: 874, keyboardMaxY: 1210, keyboardWidth: 402, keyboardHeight: 336
+            ),
+            0
+        )
+        XCTAssertEqual(
+            SafeInsets.dockedKeyboardOverlap(
+                viewMaxY: 1024, keyboardMinY: 200, keyboardMaxY: 460, keyboardWidth: 320, keyboardHeight: 260
+            ),
+            0
+        )
+        XCTAssertEqual(
+            SafeInsets.dockedKeyboardOverlap(
+                viewMaxY: 874, keyboardMinY: .infinity, keyboardMaxY: .infinity, keyboardWidth: 0, keyboardHeight: 0
+            ),
+            0
+        )
+        XCTAssertEqual(
+            SafeInsets.dockedKeyboardOverlap(
+                viewMaxY: 874, keyboardMinY: .nan, keyboardMaxY: 874, keyboardWidth: 402, keyboardHeight: 336
+            ),
+            0
+        )
+
+        let paired = try NormalizedServerURL.parse("https://box.tail1234.ts.net", requireExplicitScheme: true)
+        let script = ImpHostScripts.makeBootstrapScript(
+            pairedServer: paired,
+            eventChannel: "__ch",
+            eventToken: "tok",
+            initialInsets: SafeInsets(top: 59, right: 0, bottom: 34, left: 0, keyboard: 0),
+            enableOfflineBootGuard: false
+        )
+        XCTAssertTrue(script.contains("function computeEffectiveKb(rawKb)"))
+        XCTAssertTrue(script.contains("addListener.call(window, 'resize'"))
     }
 }

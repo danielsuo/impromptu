@@ -8,7 +8,7 @@ import WebKit
 /// Root container hosting the trusted bundled Zone A shell (`capacitor://localhost`),
 /// the isolated Zone B `InstanceViewManager`, and the always-reachable native escape hatch.
 @MainActor
-final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, InstanceViewManagerDelegate, EmbeddedDemoControllerDelegate, BackgroundEngineHostDelegate, NativeIntakeHost {
+final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, UIScrollViewDelegate, InstanceViewManagerDelegate, EmbeddedDemoControllerDelegate, BackgroundEngineHostDelegate, NativeIntakeHost {
     private let configuration: AppConfiguration
     private let backgroundEngine: BackgroundEngineController
     private let coordinator: PairingCoordinator
@@ -58,6 +58,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let initialTheme: ThemePreference
     private var activeZoneBStatusBar: StatusBarAppearance?
     private var keyboardHeight: CGFloat = 0
+    private var isResettingZoneAScrollOffset = false
     private var backgroundedAtMs: Int64?
     private var lastMemoryWarningUptime: TimeInterval?
     private var currentOpenToken: UInt64 = 0
@@ -297,6 +298,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         wv.translatesAutoresizingMaskIntoConstraints = false
         wv.navigationDelegate = self
         wv.uiDelegate = self
+        wv.scrollView.delegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.keyboardDismissMode = .interactive
         wv.scrollView.bounces = false
@@ -634,6 +636,18 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         )
         NotificationCenter.default.addObserver(
             self,
+            selector: #selector(handleKeyboardDidChangeFrame(_:)),
+            name: UIResponder.keyboardDidChangeFrameNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardDidChangeFrame(_:)),
+            name: UIResponder.keyboardDidShowNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
             selector: #selector(handleKeyboardWillHide(_:)),
             name: UIResponder.keyboardWillHideNotification,
             object: nil
@@ -653,14 +667,38 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     @objc private func handleKeyboardFrameChange(_ notification: Notification) {
+        applyKeyboardFrameNotification(notification, forceZoneAResync: false)
+    }
+
+    @objc private func handleKeyboardDidChangeFrame(_ notification: Notification) {
+        // Re-sync after WebKit finishes any `interactive-widget=resizes-content` layout shrink
+        // or focus-reveal scroll initiated during `keyboardWillChangeFrame`.
+        applyKeyboardFrameNotification(notification, forceZoneAResync: true)
+    }
+
+    private func applyKeyboardFrameNotification(_ notification: Notification, forceZoneAResync: Bool) {
         guard let frameValue = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue else {
             return
         }
         let endFrame = view.convert(frameValue.cgRectValue, from: nil)
-        let overlap = max(0, view.bounds.maxY - endFrame.minY)
+        let overlap: CGFloat
+        if !endFrame.isNull, endFrame.intersects(view.bounds) {
+            overlap = CGFloat(SafeInsets.dockedKeyboardOverlap(
+                viewMinY: Double(view.bounds.minY),
+                viewMaxY: Double(view.bounds.maxY),
+                keyboardMinY: Double(endFrame.minY),
+                keyboardMaxY: Double(endFrame.maxY),
+                keyboardWidth: Double(endFrame.width),
+                keyboardHeight: Double(endFrame.height)
+            ))
+        } else {
+            overlap = 0
+        }
         if overlap != keyboardHeight {
             keyboardHeight = overlap
             syncInsets()
+        } else if forceZoneAResync {
+            updateZoneAInsets(currentSafeInsets())
         }
     }
 
@@ -733,19 +771,26 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func updateZoneAInsets(_ insets: SafeInsets) {
         guard let zoneAWebView, zoneAWebView.url != nil else { return }
-        if insets.keyboard == 0 {
-            zoneAWebView.resetKeyboardScrollOffsetIfUnzoomed()
-        }
+        zoneAWebView.resetKeyboardScrollOffsetIfUnzoomed()
         let script = """
         const root = document.documentElement;
         if (root) {
           root.setAttribute('data-imp-host', 'ios');
+          root.setAttribute('data-imp-host-kb', String(keyboard));
+          root.setAttribute('data-imp-host-height', String(hostHeight));
           root.style.setProperty('--imp-inset-top', top + 'px');
           root.style.setProperty('--imp-inset-right', right + 'px');
           root.style.setProperty('--imp-inset-bottom', bottom + 'px');
           root.style.setProperty('--imp-inset-left', left + 'px');
-          root.style.setProperty('--imp-inset-kb', keyboard + 'px');
-          if (keyboard === 0 && (!window.visualViewport || window.visualViewport.scale <= 1.01) && (window.scrollX !== 0 || window.scrollY !== 0)) {
+          const vv = window.visualViewport;
+          const unzoomed = !vv || Math.abs((vv.scale || 1) - 1) < 0.05;
+          const vh = window.innerHeight || root.clientHeight || 0;
+          const layoutShrink = unzoomed && hostHeight > 0 && vh > 0 && hostHeight - vh > 2
+            ? hostHeight - vh
+            : 0;
+          const effectiveKb = keyboard > 0 ? Math.max(0, Math.round(keyboard - layoutShrink)) : 0;
+          root.style.setProperty('--imp-inset-kb', effectiveKb + 'px');
+          if ((!vv || vv.scale <= 1.01) && (window.scrollX !== 0 || window.scrollY !== 0)) {
             window.scrollTo(0, 0);
           }
           window.dispatchEvent(new Event('resize'));
@@ -759,10 +804,28 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 "bottom": insets.bottom,
                 "left": insets.left,
                 "keyboard": insets.keyboard,
+                "hostHeight": Double(zoneAWebView.bounds.height),
             ],
             in: nil,
             in: .page
         ) { _ in }
+    }
+
+    /// Zone A is a pinned `100dvh` shell that scrolls exclusively inside `.imp-za-scroll`.
+    /// Prevent WKWebView's programmatic input-focus pan from pushing the outer shell off-screen
+    /// while leaving inner CSS scrolling, interactive keyboard dismiss, and pinch-zoom intact.
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === zoneAWebView?.scrollView,
+              !isResettingZoneAScrollOffset,
+              !scrollView.isZooming,
+              !scrollView.isZoomBouncing,
+              scrollView.zoomScale <= 1.01,
+              scrollView.contentOffset != .zero else {
+            return
+        }
+        isResettingZoneAScrollOffset = true
+        scrollView.setContentOffset(.zero, animated: false)
+        isResettingZoneAScrollOffset = false
     }
 
     private func showZoneB() {
@@ -2724,6 +2787,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func presentQRScanner() async -> String? {
         guard presentedViewController == nil else { return nil }
+        view.endEditing(true)
         return await withCheckedContinuation { continuation in
             let scanner = QRScannerViewController { uri in
                 continuation.resume(returning: uri)
@@ -2835,10 +2899,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 }
 
 extension WKWebView {
-    /// Clears residual WKWebView keyboard-pan offset after dismissing an input inside a fixed/modal
-    /// surface while leaving intentional user pinch-zoom untouched.
+    /// Clears WKWebView outer keyboard-pan offset on a pinned shell or after dismissing an input
+    /// while leaving intentional user pinch-zoom untouched.
     func resetKeyboardScrollOffsetIfUnzoomed() {
-        if scrollView.zoomScale <= 1.01, scrollView.contentOffset != .zero {
+        if !scrollView.isZooming, !scrollView.isZoomBouncing, scrollView.zoomScale <= 1.01, scrollView.contentOffset != .zero {
             scrollView.setContentOffset(.zero, animated: false)
         }
     }

@@ -27,6 +27,7 @@ import type { ImpRow } from '@imp/components/row';
 import '@imp/components/select';
 import type { ImpSelect, SelectOption } from '@imp/components/select';
 import '@imp/components/shell';
+import type { ImpShell } from '@imp/components/shell';
 import '@imp/components/state_card';
 import type { ImpStateCard, StateCardKind } from '@imp/components/state_card';
 import '@imp/components/switch';
@@ -64,8 +65,12 @@ import {
   isTailscaleHostKind,
   normalizeServerUrl,
 } from './discovery.js';
-import { ZONE_A_BRIDGE_VERSION } from './host_bridge.js';
-import { formatShortCodeInput } from './pairing.js';
+import {
+  ZONE_A_BRIDGE_VERSION,
+  createZoneAKeyboardInsetTracker,
+  parseNonNegativePx,
+} from './host_bridge';
+import { formatShortCodeInput, isPairingUriCandidate } from './pairing';
 import {
   type InstanceStatus,
   type PushMode,
@@ -353,6 +358,7 @@ function input(
     readonly name?: string;
     readonly inputmode?: string;
     readonly autocomplete?: string;
+    readonly enterkeyhint?: 'enter' | 'done' | 'go' | 'next' | 'previous' | 'search' | 'send';
     readonly maxlength?: number;
     readonly invalid?: boolean;
     readonly disabled?: boolean;
@@ -370,6 +376,7 @@ function input(
   if (opts.name) node.setAttribute('name', opts.name);
   if (opts.inputmode) node.setAttribute('inputmode', opts.inputmode);
   if (opts.autocomplete) node.setAttribute('autocomplete', opts.autocomplete);
+  if (opts.enterkeyhint) node.setAttribute('enterkeyhint', opts.enterkeyhint);
   if (opts.maxlength !== undefined) node.setAttribute('maxlength', String(opts.maxlength));
   if (opts.invalid) node.setAttribute('invalid', '');
   if (opts.disabled) node.setAttribute('disabled', '');
@@ -496,7 +503,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   opts.signal?.addEventListener('abort', () => ac.abort(), { once: true });
 
   root.classList.add('imp-za');
-  const shell = doc.createElement('imp-shell');
+  const shell = doc.createElement('imp-shell') as ImpShell;
   shell.className = 'imp-za-shell';
   shell.dataset['widget'] = 'zone-a.shell';
 
@@ -557,7 +564,10 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   }
 
   function resetWindowScroll(): void {
-    if (win && typeof win.scrollTo === 'function' && (win.scrollX !== 0 || win.scrollY !== 0)) {
+    if (!win || typeof win.scrollTo !== 'function') return;
+    const scale = win.visualViewport?.scale;
+    if (typeof scale === 'number' && scale > 1.01) return;
+    if (win.scrollX !== 0 || win.scrollY !== 0) {
       win.scrollTo(0, 0);
     }
   }
@@ -613,11 +623,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     const inp = input(doc, {
       value: draft,
       placeholder: inst.display_name ?? new URL(inst.base_url).host,
+      enterkeyhint: 'done',
       maxlength: 80,
       testId: 'rename-alias-input',
       onInput: (v) => {
         draft = v;
       },
+      onEnter: () => save(),
     });
     const actions = el(doc, 'div', 'imp-za-dialog-actions');
     actions.dataset['slot'] = 'actions';
@@ -629,17 +641,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       dlg.open = false;
       teardown();
     };
+    const save = (): void => {
+      close();
+      void controller.renameAlias(inst.pairing_id, draft);
+    };
     actions.append(
       button(doc, 'Cancel', close, { variant: 'ghost' }),
-      button(
-        doc,
-        'Save alias',
-        () => {
-          close();
-          void controller.renameAlias(inst.pairing_id, draft);
-        },
-        { variant: 'primary', testId: 'rename-alias-save' },
-      ),
+      button(doc, 'Save alias', save, { variant: 'primary', testId: 'rename-alias-save' }),
     );
     dlg.append(field(doc, 'Local alias', inp), actions);
     dlg.addEventListener('imp-close', teardown);
@@ -847,20 +855,36 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   }
 
   function revealFocusedInScroll(): void {
-    const active = doc.activeElement;
+    const active = doc.activeElement as HTMLElement | null;
     if (!active || !mainSlot.contains(active)) return;
-    const scroller = active.closest?.('.imp-za-scroll');
+    const scroller = active.closest?.('.imp-za-scroll') as HTMLElement | null;
     if (!scroller) return;
-    const target = active.closest?.('.imp-za-qr-paste') ?? active.closest?.('imp-field') ?? active;
-    if (typeof (target as HTMLElement).scrollIntoView === 'function') {
-      (target as HTMLElement).scrollIntoView({ block: 'nearest' });
+    const target = (active.closest?.('.imp-za-qr-paste') ?? active.closest?.('imp-field') ?? active) as HTMLElement;
+    const sr = scroller.getBoundingClientRect();
+    const tr = target.getBoundingClientRect();
+    if (sr.height <= 0 || tr.height <= 0) return;
+    // Scroll only the inner .imp-za-scroll container so iOS WKWebView never pans the outer viewport.
+    const cs = win?.getComputedStyle?.(target);
+    const top = tr.top - parseNonNegativePx(cs?.scrollMarginBlockStart);
+    const bottom = tr.bottom + parseNonNegativePx(cs?.scrollMarginBlockEnd);
+    const delta = top < sr.top ? top - sr.top : bottom > sr.bottom ? Math.min(bottom - sr.bottom, top - sr.top) : 0;
+    if (Math.abs(delta) >= 1) {
+      scroller.scrollTop += delta;
     }
+    if (target !== active) {
+      const ar = active.getBoundingClientRect();
+      const aDelta = ar.top < sr.top ? ar.top - sr.top : ar.bottom > sr.bottom ? Math.min(ar.bottom - sr.bottom, ar.top - sr.top) : 0;
+      if (Math.abs(aDelta) >= 1) {
+        scroller.scrollTop += aDelta;
+      }
+    }
+    resetWindowScroll();
   }
 
   function focusInputControl(testId: string): void {
     root
       .querySelector<HTMLElement>(`[data-testid="${testId}"] input, [data-testid="${testId}"] [data-part="control"]`)
-      ?.focus();
+      ?.focus({ preventScroll: true });
     revealFocusedInScroll();
   }
 
@@ -873,7 +897,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       render(controller.state);
     }
     if (restoreFocus) {
-      root.querySelector<HTMLElement>('[data-testid="toggle-qr-paste"]')?.focus();
+      root.querySelector<HTMLElement>('[data-testid="toggle-qr-paste"]')?.focus({ preventScroll: true });
     }
   }
 
@@ -1157,6 +1181,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       name: 'server_url',
       inputmode: 'url',
       autocomplete: 'url',
+      enterkeyhint: 'next',
       placeholder: 'https://home.example.ts.net',
       invalid: ob.urlError !== null,
       disabled: ob.busy,
@@ -1172,7 +1197,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         if (codeInpRef && codeInpRef.value !== next.codeInput) codeInpRef.value = next.codeInput;
         if (qrInpRef && qrInpRef.value !== next.qrUriInput) qrInpRef.value = next.qrUriInput;
       },
-      onEnter: () => void controller.probeUrl(),
+      onEnter: () => {
+        if (isPairingUriCandidate(controller.state.onboarding.urlInput)) {
+          void controller.probeUrl();
+        } else {
+          focusInputControl('pair-code-input');
+        }
+      },
     });
     urlRow.appendChild(
       field(doc, 'Server URL', urlInp, {
@@ -1239,6 +1270,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       const qrInp = input(doc, {
         value: ob.qrUriInput,
         placeholder: 'https://…/pair#code=…',
+        enterkeyhint: 'go',
         invalid: ob.qrError !== null,
         disabled: ob.busy,
         testId: 'qr-uri-input',
@@ -1277,6 +1309,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       name: 'pairing_code',
       placeholder: 'K7M4-P9Q2',
       autocomplete: 'one-time-code',
+      enterkeyhint: 'go',
       maxlength: 12,
       invalid: ob.codeError !== null,
       disabled: ob.busy,
@@ -1301,10 +1334,12 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       value: ob.deviceLabel,
       name: 'device_label',
       placeholder: 'Phone',
+      enterkeyhint: 'go',
       maxlength: 64,
       disabled: ob.busy,
       testId: 'device-label-input',
       onInput: (v) => mutateDraftQuietly(() => controller.setDeviceLabel(v)),
+      onEnter: () => void controller.prepareCodePairing(),
     });
     grid.append(
       field(doc, '8-character code', codeInp, {
@@ -2172,12 +2207,64 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   doc.addEventListener('visibilitychange', checkHeldExpiry, { signal: ac.signal });
   win?.addEventListener('focus', checkHeldExpiry, { signal: ac.signal });
 
+  // Deduplicate native --imp-inset-kb against interactive-widget=resizes-content layout shrink
+  // (before <imp-shell>'s bubble resize listener, avoiding even a 1-frame collapse) and keep the
+  // outer pinned viewport at (0, 0) while unzoomed.
+  const kbTracker = createZoneAKeyboardInsetTracker();
+  let kbMo: MutationObserver | null = null;
+  const syncKeyboardInset = (): boolean => {
+    const docEl = doc.documentElement;
+    if (!win || !docEl || ac.signal.aborted) return false;
+    const vh = win.innerHeight || docEl.clientHeight || 0;
+    const rootH = root.getBoundingClientRect().height;
+    const layoutHeight = rootH > 0 && vh > 0 ? Math.min(vh, rootH) : (vh || rootH);
+    const next = kbTracker.step({
+      viewportWidth: win.innerWidth,
+      layoutHeight,
+      zoomScale: win.visualViewport?.scale ?? null,
+      editableFocused: isEditableElement(doc.activeElement),
+      inlineInsetKb: docEl.style.getPropertyValue('--imp-inset-kb'),
+      hostKbAttr: docEl.getAttribute('data-imp-host-kb'),
+      hostHeightAttr: docEl.getAttribute('data-imp-host-height'),
+    });
+    const changed = next !== null;
+    if (changed) {
+      docEl.style.setProperty('--imp-inset-kb', next);
+      kbMo?.takeRecords();
+      if (typeof shell.measure === 'function') shell.measure();
+    }
+    resetWindowScroll();
+    return changed;
+  };
+  win?.addEventListener('resize', syncKeyboardInset, { capture: true, passive: true, signal: ac.signal });
+  win?.addEventListener('orientationchange', syncKeyboardInset, { capture: true, passive: true, signal: ac.signal });
+  win?.addEventListener('scroll', resetWindowScroll, { passive: true, signal: ac.signal });
+  const MutObs = win?.MutationObserver ?? (typeof MutationObserver === 'function' ? MutationObserver : null);
+  if (MutObs && doc.documentElement) {
+    kbMo = new MutObs(syncKeyboardInset);
+    kbMo.observe(doc.documentElement, {
+      attributes: true,
+      attributeFilter: ['style', 'data-imp-host-kb', 'data-imp-host-height'],
+    });
+    ac.signal.addEventListener('abort', () => kbMo?.disconnect(), { once: true });
+  }
+  mainSlot.addEventListener(
+    'focusin',
+    (ev) => {
+      if (isEditableElement(ev.target as Element | null)) revealFocusedInScroll();
+    },
+    { passive: true, signal: ac.signal },
+  );
+
   // Keep the focused input or expanded Paste-link panel visible when the soft keyboard shrinks mainSlot.
   let lastMainHeight = 0;
   const ResizeObs = win?.ResizeObserver ?? (typeof ResizeObserver === 'function' ? ResizeObserver : null);
   const mainResizeObs = ResizeObs
     ? new ResizeObs((entries) => {
-        const nextH = entries[0]?.contentRect.height ?? mainSlot.getBoundingClientRect().height;
+        const changed = syncKeyboardInset();
+        const nextH = changed
+          ? mainSlot.getBoundingClientRect().height
+          : (entries[0]?.contentRect.height ?? mainSlot.getBoundingClientRect().height);
         if (lastMainHeight > 0 && nextH > 0 && nextH < lastMainHeight - 1) {
           revealFocusedInScroll();
         }
@@ -2191,6 +2278,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
 
   const unsub = controller.subscribe(render);
   render(controller.state);
+  syncKeyboardInset();
 
   return () => {
     unsub();

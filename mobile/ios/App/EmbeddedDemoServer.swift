@@ -1178,7 +1178,14 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
           root.style.setProperty('--imp-inset-right', right + 'px');
           root.style.setProperty('--imp-inset-bottom', bottom + 'px');
           root.style.setProperty('--imp-inset-left', left + 'px');
-          root.style.setProperty('--imp-inset-kb', keyboard + 'px');
+          const vv = window.visualViewport;
+          const unzoomed = !vv || Math.abs((vv.scale || 1) - 1) < 0.05;
+          const vh = window.innerHeight || root.clientHeight || 0;
+          const layoutShrink = unzoomed && hostHeight > 0 && vh > 0 && hostHeight - vh > 2
+            ? hostHeight - vh
+            : 0;
+          const effectiveKb = keyboard > 0 ? Math.max(0, Math.round(keyboard - layoutShrink)) : 0;
+          root.style.setProperty('--imp-inset-kb', effectiveKb + 'px');
         }
         """
         wv.callAsyncJavaScript(
@@ -1189,6 +1196,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 "bottom": latestInsets.bottom,
                 "left": latestInsets.left,
                 "keyboard": latestInsets.keyboard,
+                "hostHeight": Double(wv.bounds.height),
             ],
             in: nil,
             in: .page,

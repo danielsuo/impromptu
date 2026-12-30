@@ -1346,6 +1346,233 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
     }
   });
 
+  it('keeps Pair & Connect inputs and sibling dialogs inline under iOS interactive-widget resize and outer WKScrollView pan', async (t) => {
+    if (!CHROME || !cdp) {
+      t.skip('Chrome/Chromium unavailable');
+      return;
+    }
+    const rootVc = readFileSync(resolve(HERE, '../ios/App/RootViewController.swift'), 'utf8');
+    const insetFnStart = rootVc.indexOf('private func updateZoneAInsets(');
+    assert.ok(insetFnStart >= 0, 'expected updateZoneAInsets in RootViewController.swift');
+    const scriptStartMarker = '        let script = """\n';
+    const scriptEndMarker = '\n        """';
+    const scriptStart = rootVc.indexOf(scriptStartMarker, insetFnStart);
+    const scriptEnd = rootVc.indexOf(scriptEndMarker, scriptStart);
+    assert.ok(scriptStart >= 0 && scriptEnd > scriptStart, 'expected Zone A inset script literal');
+    const zoneAInsetScript = rootVc
+      .slice(scriptStart + scriptStartMarker.length, scriptEnd)
+      .split('\n')
+      .map((line) => (line.startsWith('        ') ? line.slice(8) : line))
+      .join('\n');
+
+    const settle = () => cdp!.eval(`new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 80))`);
+    const runNativeInsets = (args: { top: number; bottom: number; keyboard: number; hostHeight: number }) =>
+      cdp!.eval(`((top, right, bottom, left, keyboard, hostHeight) => {\n${zoneAInsetScript}\n})(${args.top}, 0, ${args.bottom}, 0, ${args.keyboard}, ${args.hostHeight})`);
+    const readFormState = () =>
+      cdp!.eval<{
+        view: string;
+        vh: number;
+        scrollY: number;
+        shTop: number;
+        shPb: number;
+        kbOpen: boolean;
+        tbH: number;
+        mainTop: number;
+        mainBot: number;
+        mainH: number;
+        scTop: number;
+        rootKb: string;
+        openDialogs: number;
+        activeTestId: string | null;
+        activeTop: number;
+        activeBot: number;
+        activeFs: string;
+        visibleInputs: number;
+      }>(`(() => {
+        const sh = document.querySelector('imp-shell');
+        const tb = document.querySelector('.imp-za-topbar-slot');
+        const main = document.querySelector('.imp-za-main-slot');
+        const sc = document.querySelector('.imp-za-scroll');
+        const mr = main.getBoundingClientRect();
+        const ae = document.activeElement;
+        const ar = ae ? ae.getBoundingClientRect() : { top: 0, bottom: 0 };
+        const visibleInputs = [...document.querySelectorAll('.imp-za-main-slot imp-input input')].filter((i) => {
+          const r = i.getBoundingClientRect();
+          return r.bottom > mr.top + 8 && r.top < mr.bottom - 8;
+        }).length;
+        return {
+          view: document.getElementById('imp-root').dataset.zoneAView || '',
+          vh: window.innerHeight,
+          scrollY: Math.round(window.scrollY),
+          shTop: Math.round(sh.getBoundingClientRect().top),
+          shPb: Math.round(parseFloat(getComputedStyle(sh).paddingBlockEnd)),
+          kbOpen: sh.hasAttribute('data-kb-open'),
+          tbH: Math.round(tb.getBoundingClientRect().height),
+          mainTop: Math.round(mr.top),
+          mainBot: Math.round(mr.bottom),
+          mainH: Math.round(mr.height),
+          scTop: Math.round(sc.scrollTop),
+          rootKb: document.documentElement.style.getPropertyValue('--imp-inset-kb').trim(),
+          openDialogs: document.querySelectorAll('imp-dialog[open], dialog[open]').length,
+          activeTestId: ae?.closest('[data-testid]')?.getAttribute('data-testid') ?? null,
+          activeTop: Math.round(ar.top),
+          activeBot: Math.round(ar.bottom),
+          activeFs: ae ? getComputedStyle(ae).fontSize : '',
+          visibleInputs,
+        };
+      })()`);
+
+    const kb = 336;
+    const phones = [
+      { width: 402, height: 874, insetTop: 59, insetBottom: 34 },
+      { width: 375, height: 812, insetTop: 47, insetBottom: 34 },
+    ] as const;
+
+    for (const vp of phones) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: true });
+      await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+      await cdp.eval(`localStorage.clear(); sessionStorage.clear();`);
+      await cdp.send('Page.reload', { ignoreCache: true });
+      await waitFor(`document.getElementById('imp-root')?.dataset.zoneAReady === '1'`, `inline-kb-ready@${vp.width}`);
+      await applyInsets(vp.insetTop, vp.insetBottom, 0);
+      await settle();
+
+      // 1. Legacy OTA path (no data-imp-host-kb): resize-before-kb and kb-before-resize must never double-shrink.
+      await cdp.eval(`document.querySelector('[data-testid="server-url-input"] input').focus()`);
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height - kb, deviceScaleFactor: 2, mobile: true });
+      await applyInsets(vp.insetTop, vp.insetBottom, kb);
+      await settle();
+      const legacyUrl = await readFormState();
+      assert.equal(legacyUrl.view, 'onboarding');
+      assert.equal(legacyUrl.openDialogs, 0);
+      assert.equal(legacyUrl.shPb, 0, `legacy resize-before-kb double-shrank @ ${vp.width}: ${JSON.stringify(legacyUrl)}`);
+      assert.ok(legacyUrl.mainH >= vp.height - kb - legacyUrl.tbH - 2, `legacy main collapsed @ ${vp.width}: ${JSON.stringify(legacyUrl)}`);
+      assert.equal(legacyUrl.kbOpen, true, `shell should stay data-kb-open @ ${vp.width}`);
+      assert.equal(legacyUrl.scTop, 0, `tapping already-visible Server URL must not jump scroll @ ${vp.width}`);
+      assert.equal(legacyUrl.activeFs, '16px');
+
+      // Dismiss with host writing 0px BEFORE viewport restores: must not resurrect 336px padding.
+      await applyInsets(vp.insetTop, vp.insetBottom, 0);
+      await cdp.eval(`document.activeElement?.blur()`);
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: true });
+      await settle();
+      const legacyDismiss = await readFormState();
+      assert.equal(legacyDismiss.shPb, 0, `legacy dismiss resurrected padding @ ${vp.width}: ${JSON.stringify(legacyDismiss)}`);
+      assert.equal(legacyDismiss.kbOpen, false);
+
+      // 2. Native RootViewController script: kb-before-resize, partial shrink (no double-subtract), full shrink, all fields.
+      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: 0, hostHeight: vp.height });
+      await settle();
+      await cdp.eval(`document.querySelector('[data-testid="pair-code-input"] input').focus()`);
+      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: kb, hostHeight: vp.height });
+      await settle();
+      const unshrunk = await readFormState();
+      assert.equal(unshrunk.shPb, kb, `unshrunk iOS viewport must keep full kb inset @ ${vp.width}`);
+
+      // Partial shrink (236px of 336px) -> exactly 100px remaining, never double-subtracted to 0.
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height - 236, deviceScaleFactor: 2, mobile: true });
+      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: kb, hostHeight: vp.height });
+      await settle();
+      const partial = await readFormState();
+      assert.equal(partial.shPb, 100, `partial shrink must leave 100px @ ${vp.width}: ${JSON.stringify(partial)}`);
+
+      // Full shrink arrives via resize alone (after keyboardWillChangeFrame).
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height - kb, deviceScaleFactor: 2, mobile: true });
+      await settle();
+      for (const testId of ['server-url-input', 'pair-code-input', 'device-label-input'] as const) {
+        await cdp.eval(`document.querySelector('[data-testid="${testId}"] input').focus({ preventScroll: true })`);
+        await settle();
+        const st = await readFormState();
+        assert.equal(st.view, 'onboarding');
+        assert.equal(st.openDialogs, 0);
+        assert.equal(st.activeTestId, testId);
+        assert.equal(st.shPb, 0, `native full shrink double-shrank on ${testId} @ ${vp.width}: ${JSON.stringify(st)}`);
+        assert.equal(st.scrollY, 0, `outer window scrolled on ${testId} @ ${vp.width}`);
+        assert.ok(st.mainH >= vp.height - kb - st.tbH - 2, `main collapsed on ${testId} @ ${vp.width}: ${JSON.stringify(st)}`);
+        assert.ok(st.activeTop >= st.mainTop && st.activeBot <= st.mainBot, `${testId} clipped inside scroller @ ${vp.width}: ${JSON.stringify(st)}`);
+        assert.ok(st.visibleInputs >= 2, `expected inline form context (>=2 inputs) on ${testId} @ ${vp.width}: ${JSON.stringify(st)}`);
+        assert.equal(st.activeFs, '16px');
+      }
+
+      // Sibling Paste-link input stays inline and unclipped while keyboard is open.
+      await cdp.eval(`document.querySelector('[data-testid="toggle-qr-paste"]').click()`);
+      await waitFor(`Boolean(document.querySelector('#imp-za-qr-paste'))`, `qr-paste@${vp.width}`);
+      await settle();
+      const qrSt = await readFormState();
+      assert.equal(qrSt.activeTestId, 'qr-uri-input');
+      assert.equal(qrSt.shPb, 0);
+      assert.equal(qrSt.scrollY, 0);
+      assert.ok(qrSt.activeTop >= qrSt.mainTop && qrSt.activeBot <= qrSt.mainBot, `qr-uri-input clipped @ ${vp.width}`);
+      await cdp.eval(`document.querySelector('[data-testid="toggle-qr-paste"]').click()`);
+
+      // Sibling Send Feedback dialog stays uncrushed under interactive-widget shrink + kb=336.
+      await cdp.eval(`document.querySelector('[data-testid="report-issue-btn"]').click()`);
+      await waitFor(`Boolean(document.querySelector('imp-dialog[data-widget="zone-a.feedback"][open] .imp-dialog-surface[open]'))`, `fb-inline@${vp.width}`);
+      await settle();
+      const dlgGeo = await cdp.eval<{ top: number; bottom: number; height: number; vh: number }>(`(() => {
+        const r = document.querySelector('imp-dialog[open] .imp-dialog-surface').getBoundingClientRect();
+        return { top: Math.round(r.top), bottom: Math.round(r.bottom), height: Math.round(r.height), vh: window.innerHeight };
+      })()`);
+      assert.ok(dlgGeo.top >= vp.insetTop - 1 && dlgGeo.bottom <= dlgGeo.vh + 1 && dlgGeo.height >= 240,
+        `feedback dialog crushed under resizes-content @ ${vp.width}: ${JSON.stringify(dlgGeo)}`);
+      await cdp.eval(`document.querySelector('imp-dialog[open] .imp-dialog-close').click()`);
+      await waitFor(`!document.querySelector('imp-dialog[open]')`, `fb-closed@${vp.width}`);
+
+      // Restore full viewport & dismiss keyboard.
+      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: 0, hostHeight: vp.height });
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: true });
+      await settle();
+
+      // 3. iOS <= 27.2 outer WKScrollView pan: unzoomed scrollY snaps back to 0 while keeping full form visible.
+      await cdp.eval(`document.querySelector('[data-testid="pair-code-input"] input').focus()`);
+      await cdp.eval(`(() => {
+        document.documentElement.style.overflow = 'auto';
+        document.body.style.overflow = 'visible';
+        document.body.style.paddingBottom = '${kb}px';
+        document.body.style.boxSizing = 'content-box';
+        window.scrollTo(0, ${kb});
+      })()`);
+      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: kb, hostHeight: vp.height });
+      await settle();
+      const panned = await readFormState();
+      assert.equal(panned.scrollY, 0, `outer scrollY stayed panned @ ${vp.width}: ${JSON.stringify(panned)}`);
+      assert.equal(panned.shTop, 0, `shell pushed off-screen @ ${vp.width}: ${JSON.stringify(panned)}`);
+      assert.equal(panned.shPb, kb);
+      assert.ok(panned.mainH >= vp.height - kb - panned.tbH - 2);
+      assert.ok(panned.activeTop >= panned.mainTop && panned.activeBot <= panned.mainBot);
+      assert.ok(panned.visibleInputs >= 2);
+      await cdp.eval(`(() => {
+        document.documentElement.style.overflow = '';
+        document.body.style.overflow = '';
+        document.body.style.paddingBottom = '';
+        document.body.style.boxSizing = '';
+      })()`);
+      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: 0, hostHeight: vp.height });
+      await settle();
+
+      assert.deepEqual(await cdp.eval<string[]>(`window.__zaErrs || []`), [], `runtime/CSP errors @ ${vp.width}`);
+    }
+
+    // 4. Inline enterkeyhint & Return-key flow: Server URL advances to 8-char code; Device label submits to confirm_origin.
+    const hints = await cdp.eval<Record<string, string | null>>(`(() => ({
+      url: document.querySelector('[data-testid="server-url-input"] input')?.getAttribute('enterkeyhint') ?? null,
+      code: document.querySelector('[data-testid="pair-code-input"] input')?.getAttribute('enterkeyhint') ?? null,
+      label: document.querySelector('[data-testid="device-label-input"] input')?.getAttribute('enterkeyhint') ?? null,
+    }))()`);
+    assert.deepEqual(hints, { url: 'next', code: 'go', label: 'go' });
+    await typeIntoImpInput('server-url-input', baseUrl);
+    await cdp.eval(`document.querySelector('[data-testid="server-url-input"] input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
+    await settle();
+    assert.equal(
+      await cdp.eval<string | null>(`document.activeElement?.closest('[data-testid]')?.getAttribute('data-testid') ?? null`),
+      'pair-code-input',
+    );
+    await typeIntoImpInput('pair-code-input', 'K7M4-P9Q2');
+    await typeIntoImpInput('device-label-input', 'Inline iPhone');
+    await cdp.eval(`document.querySelector('[data-testid="device-label-input"] input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
+    await waitForView('confirm_origin');
+  });
+
   it('boots the exact full Impromptu Web UI against seeded demo.sqlite @ 375x812 Dark + Light with 0 console/CSP errors, 0px overflow, live mutations, and clean reset', async (t) => {
     if (!CHROME || !cdp) {
       t.skip('Chrome/Chromium unavailable');

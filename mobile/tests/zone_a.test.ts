@@ -99,9 +99,11 @@ const {
   ZONE_A_MAX_ENVELOPE_BYTES,
   ZONE_A_REGISTRY_STORAGE_KEY,
   ZoneABridgeError,
+  computeEffectiveKeyboardInset,
   createFallbackZoneABridge,
   createWebKitZoneABridge,
   createZoneAHostBridge,
+  createZoneAKeyboardInsetTracker,
   parseZoneANativeEvent,
   validateBridgeJson,
 } = await import('../src/host_bridge.ts');
@@ -3930,5 +3932,194 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
     // URL-only external-auth fallback encodes a valid discovery URL (not a /pair#code= pairing URI).
     assert.equal(normalizeServerUrl('https://a.ts.net', { requireExplicitScheme: true }).ok, true);
     assert.equal(parsePairingUri('https://a.ts.net').ok, false);
+  });
+
+  it('deduplicates iOS keyboard inset against layout-viewport shrink and keeps /pair#code= short-code QR scan parity', async () => {
+    // Pure helper: full shrink, partial shrink, <=2px subpixel tolerance, unshrunk, pinch-zoom, invalid inputs.
+    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 538 }), 0);
+    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 638 }), 100);
+    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 872 }), 336);
+    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 874 }), 336);
+    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 538, zoomScale: 1.5 }), 336);
+    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 0, referenceHeightPx: 874, layoutHeightPx: 538 }), 0);
+    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: Number.NaN, referenceHeightPx: 874, layoutHeightPx: 538 }), 0);
+    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 0, layoutHeightPx: 538 }), 336);
+
+    // Legacy OTA tracker (no data-imp-host-kb): kb-before-resize, emoji swap, 0px-before-restore dismiss, rotation.
+    const legacy = createZoneAKeyboardInsetTracker();
+    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: false, inlineInsetKb: '0px' }), null);
+    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: true, inlineInsetKb: '336px' }), null);
+    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 538, editableFocused: true, inlineInsetKb: '336px' }), '0px');
+    // Emoji keyboard swap (336 -> 360) before and after layout finishes shrinking.
+    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 538, editableFocused: true, inlineInsetKb: '360px' }), '24px');
+    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 514, editableFocused: true, inlineInsetKb: '24px' }), '0px');
+    // Host writes 0px (identical to lastWrittenKb) while still shrunk, then viewport animates back 514 -> 700 -> 874.
+    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 514, editableFocused: false, inlineInsetKb: '0px' }), null);
+    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 700, editableFocused: false, inlineInsetKb: '0px' }), null);
+    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: false, inlineInsetKb: '0px' }), null);
+    // Subsequent unshrunk keyboard open still applies full inset; rotation resets baseline.
+    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: true, inlineInsetKb: '336px' }), null);
+    assert.equal(legacy.step({ viewportWidth: 874, layoutHeight: 402, editableFocused: false, inlineInsetKb: '0px' }), null);
+    assert.equal(legacy.step({ viewportWidth: 874, layoutHeight: 402, editableFocused: true, inlineInsetKb: '220px' }), null);
+    // Rotation directly from a shrunk legacy viewport with clamped '0px' must not resurrect '336px'.
+    const legacyRotate = createZoneAKeyboardInsetTracker();
+    assert.equal(legacyRotate.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: false, inlineInsetKb: '0px' }), null);
+    assert.equal(legacyRotate.step({ viewportWidth: 402, layoutHeight: 538, editableFocused: true, inlineInsetKb: '336px' }), '0px');
+    assert.equal(legacyRotate.step({ viewportWidth: 874, layoutHeight: 402, editableFocused: false, inlineInsetKb: '0px' }), null);
+
+    // Authoritative native tracker (data-imp-host-kb / data-imp-host-height): zero double-subtraction on partial shrink.
+    const nativeTracker = createZoneAKeyboardInsetTracker();
+    assert.equal(nativeTracker.step({
+      viewportWidth: 402, layoutHeight: 638, editableFocused: true,
+      inlineInsetKb: '100px', hostKbAttr: '336', hostHeightAttr: '874',
+    }), null);
+    assert.equal(nativeTracker.step({
+      viewportWidth: 402, layoutHeight: 538, editableFocused: true,
+      inlineInsetKb: '100px', hostKbAttr: '336', hostHeightAttr: '874',
+    }), '0px');
+    assert.equal(nativeTracker.step({
+      viewportWidth: 402, layoutHeight: 874, editableFocused: true,
+      inlineInsetKb: '0px', hostKbAttr: '336', hostHeightAttr: '874',
+    }), '336px');
+    assert.equal(nativeTracker.step({
+      viewportWidth: 402, layoutHeight: 874, editableFocused: false,
+      inlineInsetKb: '336px', hostKbAttr: '0', hostHeightAttr: '874',
+    }), '0px');
+
+    // Execute the actual Swift-embedded RootViewController.updateZoneAInsets JS snippet.
+    const vm = await import('node:vm');
+    const extractSwiftScript = (relPath: string, fnMarker: string): string => {
+      const src = readFileSync(resolve(MOBILE_DIR, relPath), 'utf8');
+      const fnIdx = src.indexOf(fnMarker);
+      assert.ok(fnIdx >= 0, `missing ${fnMarker} in ${relPath}`);
+      const startMarker = '        let script = """\n';
+      const start = src.indexOf(startMarker, fnIdx);
+      const end = src.indexOf('\n        """', start);
+      assert.ok(start >= 0 && end > start, `missing script literal in ${relPath}`);
+      return src.slice(start + startMarker.length, end);
+    };
+    const runSwiftInset = (
+      script: string,
+      env: { innerHeight: number; scale: number; scrollY: number; keyboard: number; hostHeight: number },
+    ) => {
+      const attrs = new Map<string, string>();
+      const styles = new Map<string, string>();
+      const scrolls: Array<[number, number]> = [];
+      let resizes = 0;
+      const ctx = {
+        top: 59,
+        right: 0,
+        bottom: 34,
+        left: 0,
+        keyboard: env.keyboard,
+        hostHeight: env.hostHeight,
+        Event: class {
+          readonly type: string;
+          constructor(type: string) { this.type = type; }
+        },
+        document: {
+          documentElement: {
+            clientHeight: env.innerHeight,
+            setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+            style: { setProperty: (k: string, v: string) => { styles.set(k, v); } },
+          },
+        },
+        window: {
+          innerHeight: env.innerHeight,
+          scrollX: 0,
+          scrollY: env.scrollY,
+          visualViewport: { scale: env.scale },
+          scrollTo: (x: number, y: number) => { scrolls.push([x, y]); },
+          dispatchEvent: () => { resizes += 1; },
+        },
+      };
+      vm.runInNewContext(script, ctx);
+      return { attrs, styles, scrolls, resizes };
+    };
+
+    const rvcScript = extractSwiftScript('ios/App/RootViewController.swift', 'private func updateZoneAInsets(');
+    const rvcShrunk = runSwiftInset(rvcScript, { innerHeight: 538, scale: 1, scrollY: 120, keyboard: 336, hostHeight: 874 });
+    assert.equal(rvcShrunk.styles.get('--imp-inset-kb'), '0px');
+    assert.equal(rvcShrunk.attrs.get('data-imp-host-kb'), '336');
+    assert.equal(rvcShrunk.attrs.get('data-imp-host-height'), '874');
+    assert.deepEqual(rvcShrunk.scrolls, [[0, 0]]);
+    assert.equal(rvcShrunk.resizes, 1);
+
+    const rvcPartial = runSwiftInset(rvcScript, { innerHeight: 638, scale: 1, scrollY: 0, keyboard: 336, hostHeight: 874 });
+    assert.equal(rvcPartial.styles.get('--imp-inset-kb'), '100px');
+
+    const rvcZoomed = runSwiftInset(rvcScript, { innerHeight: 538, scale: 1.5, scrollY: 200, keyboard: 336, hostHeight: 874 });
+    assert.equal(rvcZoomed.styles.get('--imp-inset-kb'), '336px');
+    assert.deepEqual(rvcZoomed.scrolls, [], 'pinch-zoomed scroll offset must not be reset');
+
+    const demoScript = extractSwiftScript('ios/App/EmbeddedDemoServer.swift', 'private func applyInsetsIfLoaded()');
+    assert.equal(runSwiftInset(demoScript, { innerHeight: 538, scale: 1, scrollY: 0, keyboard: 336, hostHeight: 874 }).styles.get('--imp-inset-kb'), '0px');
+    assert.equal(runSwiftInset(demoScript, { innerHeight: 874, scale: 1, scrollY: 0, keyboard: 336, hostHeight: 874 }).styles.get('--imp-inset-kb'), '336px');
+
+    // Execute the actual BridgeEnvelope.swift computeEffectiveKb + applyInsetVars snippet (Zone B & Demo).
+    const bridgeSrc = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
+    const bStart = bridgeSrc.indexOf('let insetBaseW = 0;');
+    const bEnd = bridgeSrc.indexOf('const HEX6 =');
+    assert.ok(bStart >= 0 && bEnd > bStart, 'expected insetBaseW..HEX6 in BridgeEnvelope.swift');
+    const bStyles = new Map<string, string>();
+    const bState = { innerWidth: 402, innerHeight: 874, scale: 1, activeTag: '' };
+    const bCtx: Record<string, unknown> = {
+      document: {
+        get activeElement() { return bState.activeTag ? { tagName: bState.activeTag, isContentEditable: false } : null; },
+        documentElement: {
+          getAttribute: () => 'ios',
+          setAttribute: () => {},
+          style: { setProperty: (k: string, v: string) => { bStyles.set(k, v); } },
+        },
+      },
+      window: {
+        get innerWidth() { return bState.innerWidth; },
+        get innerHeight() { return bState.innerHeight; },
+        get visualViewport() { return { scale: bState.scale }; },
+      },
+    };
+    vm.runInNewContext(`${bridgeSrc.slice(bStart, bEnd)}\nthis.apply = applyInsetVars; this.eff = computeEffectiveKb;`, bCtx);
+    const bApply = bCtx['apply'] as (ins: { top: number; right: number; bottom: number; left: number; keyboard: number }) => void;
+    const bEff = bCtx['eff'] as (kb: number) => number;
+    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 });
+    assert.equal(bStyles.get('--imp-inset-kb'), '0px');
+    bState.activeTag = 'INPUT';
+    bState.innerHeight = 538;
+    assert.equal(bEff(0), 0);
+    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
+    assert.equal(bStyles.get('--imp-inset-kb'), '0px');
+    bState.innerHeight = 874;
+    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
+    assert.equal(bStyles.get('--imp-inset-kb'), '336px');
+    // Verify resize handler does not clobber manual --imp-inset-kb when currentInsets.keyboard === 0.
+    assert.match(bridgeSrc, /if \(currentInsets\.keyboard > 0\) applyInsetVars\(currentInsets\); else computeEffectiveKb\(0\);/);
+
+    // Hyphenated short-code /pair#code= QR scan populates both server URL and pairing code and pauses on confirm_origin.
+    const qrParsed = parsePairingUri('https://box.tail1234.ts.net/pair#code=K7M4-P9Q2');
+    assert.equal(qrParsed.ok, true);
+    if (qrParsed.ok) {
+      assert.equal(qrParsed.value.url.baseUrl, 'https://box.tail1234.ts.net');
+      assert.equal(qrParsed.value.code, 'K7M4-P9Q2');
+      assert.equal(qrParsed.value.codeKind, 'short_code');
+    }
+    const baseBridge = createFallbackZoneABridge({
+      fetch: async () => new Response(JSON.stringify(makeHandshake()), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    const scanBridge = {
+      ...baseBridge,
+      scanQr: async () => ({ uri: 'https://box.tail1234.ts.net/pair#code=K7M4-P9Q2' }),
+    };
+    const ctrl = new ZoneAController({ bridge: scanBridge, now: () => NOW });
+    try {
+      await ctrl.boot();
+      assert.equal(await ctrl.scanQr(), true);
+      assert.equal(ctrl.state.view, 'confirm_origin');
+      assert.equal(ctrl.state.onboarding.urlInput, 'https://box.tail1234.ts.net');
+      assert.equal(ctrl.state.onboarding.codeInput, 'K7M4-P9Q2');
+      assert.equal(ctrl.state.pendingConfirmation?.baseUrl, 'https://box.tail1234.ts.net');
+      assert.equal(ctrl.state.pendingConfirmation?.code, 'K7M4-P9Q2');
+    } finally {
+      ctrl.dispose();
+    }
   });
 });
