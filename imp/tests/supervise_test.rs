@@ -1084,6 +1084,8 @@ fn isolated_imp_cmd(
         "IMP_SUPERVISOR_LOOPBACK_PROXY",
         "IMP_SUPERVISOR_DEVICE_AUTH_DIR",
         "IMP_SUPERVISOR_MANAGED_UI",
+        "IMP_SUPERVISOR_WAKE_ROUTER",
+        "IMP_SUPERVISOR_LEAD_RUNTIME",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -1341,4 +1343,364 @@ async fn imp_up_upgraded_config_with_ui_enabled_and_gemini_secret_launches_lead(
         .unwrap();
     assert!(down2.status.success(), "{}", String::from_utf8_lossy(&down2.stderr));
     assert!(!pid_is_alive(lead_pid2), "lead pid {lead_pid2} leaked after second imp down");
+}
+
+fn write_stub_claude_cli(dir: &Path, log_dir: &Path) -> PathBuf {
+    fs::create_dir_all(log_dir).unwrap();
+    let bin = dir.join("claude-stub");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then
+  echo "2.1.50 (Claude Code)"
+  exit 0
+fi
+if [ "${{1:-}}" = "auth" ] && [ "${{2:-}}" = "status" ]; then
+  echo '{{"loggedIn":true}}'
+  exit 0
+fi
+LOG_DIR='{log_dir}'
+printf '%s\n' "$$" >> "$LOG_DIR/pids"
+printf '%s\n' "${{ANTHROPIC_API_KEY:-unset}}" >> "$LOG_DIR/keys"
+printf '{{"type":"system","subtype":"init","session_id":"stub-lead-sid","model":"sonnet"}}\n'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG_DIR/stdin"
+  printf '{{"type":"assistant","requestId":"req_stub","message":{{"id":"msg_stub","model":"sonnet","content":[{{"type":"text","text":"ack from stub claude lead"}}]}}}}\n'
+  printf '{{"type":"result","subtype":"success","is_error":false,"result":"ack from stub claude lead","usage":{{"input_tokens":10,"output_tokens":5}}}}\n'
+done
+"#,
+        log_dir = log_dir.display()
+    );
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn set_plugin_secret_stdin(
+    imp_bin: &Path,
+    dirs: (&Path, &Path, &Path, &Path),
+    pkg: &str,
+    key: &str,
+    value: &str,
+) {
+    use std::io::Write;
+    let mut cmd = isolated_imp_cmd(imp_bin, dirs.0, dirs.1, dirs.2, dirs.3)
+        .args(["secret", "set", key, "--pkg", pkg, "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(cmd.stdin.take().unwrap(), "{value}").unwrap();
+    let out = cmd.wait_with_output().unwrap();
+    assert!(out.status.success(), "secret set {pkg}/{key}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+async fn wait_for_new_ready_lead_pid(
+    sock_path: &Path,
+    prev_pid: u32,
+    timeout: Duration,
+) -> u32 {
+    use impromptu::supervise::LeadAgentState;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let resp = send_supervise_request(sock_path, &SuperviseRequest::Status).await.unwrap();
+        if let Some(ref lead) = resp.lead {
+            if lead.state == LeadAgentState::Ready {
+                if let Some(pid) = lead.pid.filter(|&p| p != prev_pid) {
+                    return pid;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ready lead pid != {prev_pid}; last={:?}",
+            resp.lead
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn imp_up_agent_runtime_lead_handles_ui_message_wake_rotates_secret_and_stops_cleanly() {
+    use impromptu::supervise::LeadAgentState;
+    use impromptu_store::CommitOp;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("xdg_config");
+    let state_home = tmp.path().join("xdg_state");
+    let data_home = tmp.path().join("xdg_data");
+    let data_dir = state_home.join("impromptu");
+    let stub_logs = tmp.path().join("claude_logs");
+    for d in [&home, &cfg_home, &state_home, &data_home] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let stub_bin = write_stub_claude_cli(tmp.path(), &stub_logs);
+    let cfg_path = cfg_home.join("impromptu/config.toml");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    // Zero model_provider and zero API key: pure CLI-authenticated agent_runtime = 1 provider.
+    fs::write(
+        &cfg_path,
+        format!(
+            "[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\n",
+            stub_bin.display()
+        ),
+    )
+    .unwrap();
+
+    let imp_bin = common::find_imp_binary();
+    let client = http_client();
+    let dirs = (home.as_path(), cfg_home.as_path(), state_home.as_path(), data_home.as_path());
+    let up = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["up", "--detach", "--data-dir", data_dir.to_str().unwrap(), "--port", "0", "--json"])
+        .output()
+        .unwrap();
+    assert!(up.status.success(), "imp up failed: {}", String::from_utf8_lossy(&up.stderr));
+    let ready: Value = serde_json::from_slice(&up.stdout).unwrap();
+    let ui_url = ready["ui_url"].as_str().unwrap().to_string();
+    let sock = PathBuf::from(ready["supervise_sock"].as_str().unwrap());
+    let store_path = PathBuf::from(ready["store_path"].as_str().unwrap());
+
+    assert_eq!(ready["lead"]["state"], "ready", "ready={ready}");
+    assert_eq!(ready["lead"]["provider"], "claude", "ready={ready}");
+    let lead_pid1 = ready["lead"]["pid"].as_u64().expect("lead pid") as u32;
+    assert!(pid_is_alive(lead_pid1));
+
+    let tags = query_lead_actor_tags(&client, &ui_url).await.expect("agent:lead actor in State");
+    for expected in ["actor", "agent", "role:lead", "standing", "runtime:claude"] {
+        assert!(tags.iter().any(|t| t == expected), "missing {expected} in {tags:?}");
+    }
+    assert!(!tags.iter().any(|t| t == "offline"), "tags={tags:?}");
+
+    // Commit a human UI message through the UI's same-origin Store proxy and verify
+    // WakeRouter -> wake.deliver (actor="store") -> StandingSupervisor -> stub claude turn.
+    let commit_resp = client
+        .post(format!("{ui_url}/stores/primary/api/v1/commit"))
+        .header("origin", &ui_url)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({
+            "client_op_id": "ui-msg-rt-1",
+            "preconditions": [],
+            "ops": [CommitOp::PutNode {
+                id: Some("msg:ui-rt-1".into()),
+                tags: vec!["message".into(), "channel:general".into()],
+                owner: "human:owner".into(),
+                body: serde_json::json!({ "body": "hello standing claude lead" }),
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    let commit_status = commit_resp.status();
+    let commit_text = commit_resp.text().await.unwrap();
+    assert_eq!(commit_status, StatusCode::OK, "commit failed: {commit_text}");
+
+    let stdin_log = stub_logs.join("stdin");
+    let turn_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let seen = fs::read_to_string(&stdin_log).unwrap_or_else(|_| String::new());
+        if seen.contains("[store:wake.deliver") && seen.contains("hello standing claude lead") {
+            let store = impromptu::supervise::open_sqlite_store_at(&store_path, true)
+                .await
+                .unwrap();
+            let node = store.node_get("agent:lead").unwrap().unwrap();
+            if node.body.pointer("/meta/last_turn_status").and_then(Value::as_str)
+                == Some("completed")
+            {
+                let events = store.events_since(0, Some(500)).unwrap();
+                assert!(
+                    events.iter().any(|e| {
+                        e.kind == "wake.deliver"
+                            && e.target == "agent:lead"
+                            && e.actor == "store"
+                    }),
+                    "expected store-authored wake.deliver for agent:lead"
+                );
+                break;
+            }
+        }
+        if Instant::now() >= turn_deadline {
+            let lead_log = fs::read_to_string(data_dir.join("logs/lead.log"))
+                .unwrap_or_else(|_| String::new());
+            let state_log = fs::read_to_string(data_dir.join("logs/state.log"))
+                .unwrap_or_else(|_| String::new());
+            panic!(
+                "timed out waiting for wake.deliver turn completion\nstdin={seen}\nlead.log={lead_log}\nstate.log={state_log}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Store an initial API key (triggers secret-digest restart), then switch to api_key mode
+    // (triggers non-model config-digest restart) and verify the stub receives v1.
+    set_plugin_secret_stdin(&imp_bin, dirs, "claude", "ANTHROPIC_API_KEY", "test-claude-key-v1-e2e");
+    let lead_pid_sec1 = wait_for_new_ready_lead_pid(&sock, lead_pid1, Duration::from_secs(20)).await;
+    assert!(!pid_is_alive(lead_pid1), "old lead pid {lead_pid1} leaked after secret set");
+
+    fs::write(
+        &cfg_path,
+        format!(
+            "[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\ncredential_mode = \"api_key\"\n",
+            stub_bin.display()
+        ),
+    )
+    .unwrap();
+    let lead_pid2 = wait_for_new_ready_lead_pid(&sock, lead_pid_sec1, Duration::from_secs(20)).await;
+    assert!(!pid_is_alive(lead_pid_sec1), "old lead pid {lead_pid_sec1} leaked after config edit");
+    let keys_log = stub_logs.join("keys");
+    let wait_last_key = |expected: &str| {
+        let keys_log = keys_log.clone();
+        let expected = expected.to_string();
+        async move {
+            let dl = Instant::now() + Duration::from_secs(10);
+            loop {
+                let keys = fs::read_to_string(&keys_log).unwrap_or_else(|_| String::new());
+                if keys.lines().last() == Some(expected.as_str()) {
+                    return;
+                }
+                assert!(Instant::now() < dl, "expected '{expected}' in stub keys log, got:\n{keys}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    wait_last_key("test-claude-key-v1-e2e").await;
+
+    // Unrelated sibling secret + sibling toggle must NOT churn the live lead PID.
+    set_plugin_secret_stdin(&imp_bin, dirs, "codex", "OPENAI_API_KEY", "test-codex-sibling-e2e");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\ncredential_mode = \"api_key\"\n\n[plugins.codex]\nenabled = false\n",
+            stub_bin.display()
+        ),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let after_sib = wait_for_lead_state(&sock, LeadAgentState::Ready, Duration::from_secs(5)).await;
+    assert_eq!(after_sib.lead.as_ref().and_then(|l| l.pid), Some(lead_pid2));
+
+    // Rotating the active provider's secret while Ready restarts lead with the new secret.
+    set_plugin_secret_stdin(&imp_bin, dirs, "claude", "ANTHROPIC_API_KEY", "test-claude-key-v2-e2e");
+    let lead_pid3 = wait_for_new_ready_lead_pid(&sock, lead_pid2, Duration::from_secs(20)).await;
+    assert!(!pid_is_alive(lead_pid2), "old lead pid {lead_pid2} leaked after secret rotation");
+    wait_last_key("test-claude-key-v2-e2e").await;
+
+    // `imp down` stops supervisor, lead, and every stub claude CLI child with 0 orphans.
+    let down = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["down", "--data-dir", data_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(down.status.success(), "{}", String::from_utf8_lossy(&down.stderr));
+    assert!(!pid_is_alive(lead_pid3), "lead pid {lead_pid3} leaked after imp down");
+    let stub_pids: Vec<u32> = fs::read_to_string(stub_logs.join("pids"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect();
+    assert!(!stub_pids.is_empty(), "expected stub claude PIDs recorded");
+    for spid in stub_pids {
+        assert!(!pid_is_alive(spid), "stub claude pid {spid} leaked after imp down");
+    }
+    assert_lead_actor_offline_in_db(&store_path).await;
+}
+
+#[tokio::test]
+async fn imp_up_lead_reason_reports_trailing_log_and_failed_reload_blocks_lead_spawn() {
+    use impromptu::supervise::LeadAgentState;
+    use std::io::Write;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("xdg_config");
+    let state_home = tmp.path().join("xdg_state");
+    let data_home = tmp.path().join("xdg_data");
+    let data_dir = state_home.join("impromptu");
+    let stub_logs = tmp.path().join("claude_logs");
+    for d in [&home, &cfg_home, &state_home, &data_home] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let stub_bin = write_stub_claude_cli(tmp.path(), &stub_logs);
+    let cfg_path = cfg_home.join("impromptu/config.toml");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(&cfg_path, "[models]\ndefault = \"echo:test\"\n").unwrap();
+
+    let imp_bin = common::find_imp_binary();
+    let (mut child, ready) = spawn_imp_up_ready(
+        &imp_bin,
+        &home,
+        &cfg_home,
+        &state_home,
+        &data_dir,
+        0,
+        &tmp.path().join("p2.stderr.log"),
+    );
+    let sock = PathBuf::from(ready["supervise_sock"].as_str().unwrap());
+    let store_path = PathBuf::from(ready["store_path"].as_str().unwrap());
+    assert_eq!(ready["lead"]["state"], "ready", "ready={ready}");
+
+    // Append >4 KiB of earlier output to lead.log, then trigger a startup failure before app.start.
+    let lead_log_path = data_dir.join("logs/lead.log");
+    {
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(&lead_log_path).unwrap();
+        writeln!(f, "STALE_HEAD_MARKER").unwrap();
+        for i in 0..120 {
+            writeln!(f, "{{\"event\":\"noise\",\"seq\":{i},\"pad\":\"{}\"}}", "a".repeat(48))
+                .unwrap();
+        }
+    }
+    fs::write(
+        &cfg_path,
+        format!(
+            "[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\nunknown_bad_key_xyz = true\n",
+            stub_bin.display()
+        ),
+    )
+    .unwrap();
+    let deg = wait_for_lead_state(&sock, LeadAgentState::Degraded, Duration::from_secs(20)).await;
+    let reason = deg.lead.as_ref().and_then(|l| l.reason.as_deref()).unwrap_or("");
+    assert!(reason.chars().count() <= 400, "reason too long ({}): {reason}", reason.chars().count());
+    assert!(reason.contains("imp lead failed during startup"), "reason={reason}");
+    assert!(reason.contains("unknown_bad_key_xyz"), "expected trailing error in reason={reason}");
+    assert!(!reason.contains("STALE_HEAD_MARKER"), "stale head leaked into reason={reason}");
+
+    // Recover lead to Ready, then trigger a failed Reload (triad.state becomes None).
+    fs::write(&cfg_path, "[models]\ndefault = \"echo:test\"\n").unwrap();
+    let rec = wait_for_lead_state(&sock, LeadAgentState::Ready, Duration::from_secs(25)).await;
+    let live_pid = rec.lead.unwrap().pid.expect("recovered lead pid");
+    assert!(pid_is_alive(live_pid));
+
+    let broken_bin_dir = data_dir.join("slots/v-broken/bin");
+    fs::create_dir_all(&broken_bin_dir).unwrap();
+    let broken_bin = broken_bin_dir.join("imp");
+    fs::write(&broken_bin, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&broken_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    atomic_symlink_replace(Path::new("v-broken"), &data_dir.join("slots/current")).unwrap();
+
+    let reload_resp = send_supervise_request(&sock, &SuperviseRequest::Reload).await.unwrap();
+    assert!(!reload_resp.ok, "expected failed Reload, got {reload_resp:?}");
+    assert!(!pid_is_alive(live_pid), "lead pid {live_pid} leaked after failed Reload");
+    assert_lead_actor_offline_in_db(&store_path).await;
+
+    let st_down = send_supervise_request(&sock, &SuperviseRequest::Status).await.unwrap();
+    assert_eq!(st_down.phase.as_deref(), Some("degraded"));
+    assert!(st_down.processes.as_ref().is_none_or(|ps| ps.iter().all(|p| p.name != "state")));
+    assert_eq!(st_down.lead.as_ref().map(|l| l.state), Some(LeadAgentState::Stopped));
+    assert_eq!(st_down.lead.as_ref().and_then(|l| l.pid), None);
+
+    // Editing config.toml while triad.state is None must never spawn a new lead.
+    fs::write(&cfg_path, "[models]\ndefault = \"echo:after-failed-reload\"\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let st_after = send_supervise_request(&sock, &SuperviseRequest::Status).await.unwrap();
+    assert_eq!(st_after.lead.as_ref().map(|l| l.state), Some(LeadAgentState::Stopped));
+    assert_eq!(st_after.lead.as_ref().and_then(|l| l.pid), None);
+    assert_lead_actor_offline_in_db(&store_path).await;
+
+    let down = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
+        .args(["down", "--data-dir", data_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(down.status.success(), "{}", String::from_utf8_lossy(&down.stderr));
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "expected clean exit, got {exit}");
 }

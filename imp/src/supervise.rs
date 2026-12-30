@@ -39,6 +39,12 @@ pub const ENV_SUPERVISOR_LOOPBACK_PROXY: &str = "IMP_SUPERVISOR_LOOPBACK_PROXY";
 /// Persistent `DeviceAuthStore` directory passed from `imp up` to its child
 /// `imp store --http` when `[ui].device_auth = true` (no CLI flag for LKG rollback safety).
 pub const ENV_SUPERVISOR_DEVICE_AUTH_DIR: &str = "IMP_SUPERVISOR_DEVICE_AUTH_DIR";
+/// Marks a supervised `imp serve state --http` child so it installs `WakeRouter` and
+/// `AttentionCap` on its authoritative SQLite `StoreHooks` (no CLI flag for LKG rollback safety).
+pub(crate) const ENV_SUPERVISOR_WAKE_ROUTER: &str = "IMP_SUPERVISOR_WAKE_ROUTER";
+/// Selects the `agent_runtime = 1` provider plugin for a supervised standing `lead` child
+/// spawned by `imp up` (no CLI flag for LKG rollback safety).
+pub(crate) const ENV_SUPERVISOR_LEAD_RUNTIME: &str = "IMP_SUPERVISOR_LEAD_RUNTIME";
 pub const ENV_UPGRADE_SUPERVISOR_SOCK: &str = "IMP_UPGRADE_SUPERVISOR_SOCK";
 
 const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
@@ -1513,6 +1519,7 @@ impl SuperviseRunner {
                 Some(ctrl_msg) = update_rx.recv() => match ctrl_msg {
                     SupervisorControlMsg::ApplyUpdate { prepared, opts, reply: reply_tx } => {
                         let canary_passed = prepared.staged.canary_passed;
+                        let prev_lead_pid = triad.lead.as_ref().map(|c| c.group.id());
                         let mut live_store = Some(store_url.clone());
                         let resp = match apply_prepared_update_to_triad(
                             &self.layout,
@@ -1527,6 +1534,11 @@ impl SuperviseRunner {
                             None,
                         ).await {
                             Ok(outcome) => {
+                                if triad.lead.is_none() {
+                                    if let Some(pid) = prev_lead_pid {
+                                        mark_lead_offline_if_pid(&self.layout.store_path, pid).await;
+                                    }
+                                }
                                 if let Some(u) = live_store {
                                     store_url = u;
                                 }
@@ -1557,6 +1569,9 @@ impl SuperviseRunner {
                             }
                             Err(e) => {
                                 if triad.lead.is_none() {
+                                    if let Some(pid) = prev_lead_pid {
+                                        mark_lead_offline_if_pid(&self.layout.store_path, pid).await;
+                                    }
                                     lead_sup.mark_stopped(status_state);
                                 }
                                 SuperviseResponse::err(e)
@@ -1574,7 +1589,11 @@ impl SuperviseRunner {
                                     let mut st = lock_or_recover(status_state);
                                     st.phase = "restarting".to_string();
                                 }
+                                let prev_lead_pid = triad.lead.as_ref().map(|c| c.group.id());
                                 triad.stop_all_reverse();
+                                if let Some(pid) = prev_lead_pid {
+                                    mark_lead_offline_if_pid(&self.layout.store_path, pid).await;
+                                }
                                 match self.start_triad(&next_bin, boot, &mut triad, status_state).await {
                                     Ok((new_store_url, _)) => {
                                         store_url = new_store_url;
@@ -1636,11 +1655,19 @@ impl SuperviseRunner {
                     }
                     if let Some((prev, st)) = check_child_exited(&mut triad.state) {
                         if !record_restart_within_window(&mut state_restarts) {
+                            let prev_lead_pid = triad.lead.as_ref().map(|c| c.group.id());
                             triad.stop_all_reverse();
+                            if let Some(pid) = prev_lead_pid {
+                                mark_lead_offline_if_pid(&self.layout.store_path, pid).await;
+                            }
                             return Err(format!("imp state exited repeatedly ({st}); giving up"));
                         }
                         eprintln!("[imp up] imp state exited unexpectedly ({st}); restarting triad");
+                        let prev_lead_pid = triad.lead.as_ref().map(|c| c.group.id());
                         triad.stop_all_reverse();
+                        if let Some(pid) = prev_lead_pid {
+                            mark_lead_offline_if_pid(&self.layout.store_path, pid).await;
+                        }
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         (store_url, _) =
                             self.start_triad(&imp_bin, boot, &mut triad, status_state).await?;

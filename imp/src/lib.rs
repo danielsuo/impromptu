@@ -721,6 +721,31 @@ impl Agent {
                 .await;
             }
         }
+        #[cfg(all(
+            feature = "pkg-store",
+            feature = "pkg-store-http",
+            feature = "pkg-postgres-store",
+            feature = "pkg-services",
+            feature = "pkg-swarm",
+            feature = "pkg-agents"
+        ))]
+        if let Some(provider) = std::env::var(supervise::ENV_SUPERVISOR_LEAD_RUNTIME)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            let store_path = cli.opts.store.as_deref().ok_or_else(|| {
+                format!("{} requires --state <PATH>", supervise::ENV_SUPERVISOR_LEAD_RUNTIME)
+            })?;
+            return builtins::run_supervised_standing_lead(
+                &provider,
+                store_path,
+                cli.opts.config.as_deref().or(cfg),
+                cli.model.as_deref(),
+                cli.opts.output_format,
+            )
+            .await;
+        }
         #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models")))]
         {
             let _ = (bin, ui_preset, ui_detached);

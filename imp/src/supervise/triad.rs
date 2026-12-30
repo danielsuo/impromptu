@@ -6,11 +6,11 @@ use super::{
     ensure_private_dir_strict, lock_or_recover, LeadAgentSnapshot, LeadAgentState,
     ManagedProcSnapshot, SuperviseLayout, SupervisorStatusState, AGENT_READY_TIMEOUT,
     CHILD_GRACE_STOP_TIMEOUT, ENV_SUPERVISOR_AGENT_TOKEN, ENV_SUPERVISOR_DEVICE_AUTH_DIR,
-    ENV_SUPERVISOR_LOOPBACK_PROXY, ENV_SUPERVISOR_OWNER_TOKEN, ENV_UPGRADE_SUPERVISOR_SOCK,
-    MAX_RESTARTS_IN_WINDOW, RESTART_WINDOW, STATE_READYZ_TIMEOUT, UI_READYZ_TIMEOUT,
+    ENV_SUPERVISOR_LEAD_RUNTIME, ENV_SUPERVISOR_LOOPBACK_PROXY, ENV_SUPERVISOR_OWNER_TOKEN,
+    ENV_SUPERVISOR_WAKE_ROUTER, ENV_UPGRADE_SUPERVISOR_SOCK, MAX_RESTARTS_IN_WINDOW,
+    RESTART_WINDOW, STATE_READYZ_TIMEOUT, UI_READYZ_TIMEOUT,
 };
 use crate::runtime::config_provider::default_config_path;
-use crate::runtime::plugin_fs::discover_config_root_and_builtin_plugins_tolerant;
 use crate::runtime::{scrub_std_child_env, write_file_atomic_mode, ChildProcessGroup};
 use crate::widgets::ENV_SUPERVISOR_MANAGED_UI;
 use impromptu_core::pkg::runtime::is_loopback_host;
@@ -18,15 +18,15 @@ use impromptu_core::plugin::PluginSpec;
 use impromptu_core::redact::redact_secrets;
 use impromptu_core::tool::ChildStdio;
 use impromptu_services::plugin_setup::{
-    append_builtin_setup_entries, evaluate_plugin_setup, load_merged_config_root, HostSetupProbe,
-    SetupProbe,
+    evaluate_plugin_setup, load_merged_config_root, AuthProbeOutcome, HostSetupProbe,
+    PluginSetupState, SetupProbe,
 };
-use impromptu_services::secrets::{SecretStore, VAULT_FILENAME};
+use impromptu_services::secrets::{SecretStore, SECRET_META_FILENAME, VAULT_FILENAME};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -35,10 +35,16 @@ use tokio::sync::Notify;
 
 const CONTRACT_MODEL_PROVIDER: &str = "model_provider";
 const CONTRACT_AGENT_RUNTIME: &str = "agent_runtime";
+const AGENT_RUNTIME_AUTH_PROBE_RPC: &str = "agent_runtime/auth_status";
 const LEAD_UNREADY_REPROBE_INTERVAL: Duration = Duration::from_secs(15);
 const LEAD_RESTART_BACKOFF: Duration = Duration::from_millis(250);
+const FILE_STAMP_REHASH_WINDOW: Duration = Duration::from_secs(2);
 const MAX_CONFIG_HASH_BYTES: u64 = 256 * 1024;
+const MAX_LOG_TAIL_BYTES: u64 = 4 * 1024;
 const MAX_LEAD_REASON_CHARS: usize = 400;
+const MAX_LEAD_REASON_PREFIX_CHARS: usize = 160;
+const MAX_PLAIN_REASON_HEAD_CHARS: usize = 120;
+const LOG_REASON_MARKER: &str = "; log=";
 
 /// Returns `false` only when `imp_bin` is a pre-rename 1-release LKG binary (e.g. `v0.0.2569`)
 /// whose `serve state --help` still advertises `--store` without `--state`, so a live supervisor
@@ -303,7 +309,7 @@ fn spawn_and_await_json_banner_inner(
             if let Some(h) = stderr_task {
                 let _ = h.join();
             }
-            let log_tail = fs::read_to_string(log_path).unwrap_or_default();
+            let log_tail = read_log_tail_bounded(log_path, MAX_LOG_TAIL_BYTES);
             return Err(match other {
                 Ok(Err(e)) => format!("imp {name} failed during startup ({e}); log={log_tail}"),
                 Err(e) => format!(
@@ -356,6 +362,8 @@ pub(super) fn spawn_state_process(
         "--output-format",
         "jsonl",
     ])
+    .env(ENV_SUPERVISOR_WAKE_ROUTER, "1")
+    .env_remove(ENV_SUPERVISOR_LEAD_RUNTIME)
     .env_remove(ENV_SUPERVISOR_OWNER_TOKEN)
     .env_remove(ENV_SUPERVISOR_LOOPBACK_PROXY);
     if let Some(ref dir) = auth_mode.device_auth_dir {
@@ -414,7 +422,9 @@ pub(super) fn spawn_ui_process(
         "--same-origin-proxy",
     ])
     .env(ENV_SUPERVISOR_LOOPBACK_PROXY, "1")
-    .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR);
+    .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR)
+    .env_remove(ENV_SUPERVISOR_WAKE_ROUTER)
+    .env_remove(ENV_SUPERVISOR_LEAD_RUNTIME);
     if let Some(tok) =
         owner_token.filter(|_| auth_mode.allow_auto_bearer && is_loopback_host(&layout.ui_bind))
     {
@@ -483,7 +493,9 @@ pub(super) fn spawn_agent_process(
     .env(ENV_UPGRADE_SUPERVISOR_SOCK, &layout.supervise_sock)
     .env_remove(ENV_SUPERVISOR_OWNER_TOKEN)
     .env_remove(ENV_SUPERVISOR_LOOPBACK_PROXY)
-    .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR);
+    .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR)
+    .env_remove(ENV_SUPERVISOR_WAKE_ROUTER)
+    .env_remove(ENV_SUPERVISOR_LEAD_RUNTIME);
 
     let log_path = layout.logs_dir.join("agent.log");
     let (mut child, _banner) = spawn_and_await_json_banner_inner(BannerSpawnSpec {
@@ -500,12 +512,21 @@ pub(super) fn spawn_agent_process(
     Ok(child)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeadTargetKind {
+    ModelProvider,
+    AgentRuntime,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LeadLaunchTarget {
+    pub kind: LeadTargetKind,
     pub provider: String,
     pub model: Option<String>,
     pub pass_model_flag: bool,
     pub config_path: Option<PathBuf>,
+    pub config_digest: u64,
+    pub secret_digest: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,11 +544,13 @@ struct FileStamp {
     content_hash: Option<u64>,
 }
 
-fn read_file_stamp(path: &Path, hash_contents: bool) -> Option<FileStamp> {
+fn read_file_stamp(path: &Path, prev: Option<&FileStamp>) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
+    let len = meta.len();
+    let modified = meta.modified().ok();
     #[cfg(unix)]
     let ino = {
         use std::os::unix::fs::MetadataExt;
@@ -535,16 +558,32 @@ fn read_file_stamp(path: &Path, hash_contents: bool) -> Option<FileStamp> {
     };
     #[cfg(not(unix))]
     let ino = 0;
-    let content_hash = if hash_contents && meta.len() <= MAX_CONFIG_HASH_BYTES {
-        fs::read(path).ok().map(|bytes| {
-            let mut h = DefaultHasher::new();
-            bytes.hash(&mut h);
-            h.finish()
-        })
-    } else {
+    let content_hash = if len > MAX_CONFIG_HASH_BYTES {
         None
+    } else {
+        let recently_modified = modified.is_none_or(|m| {
+            SystemTime::now()
+                .duration_since(m)
+                .is_ok_and(|age| age < FILE_STAMP_REHASH_WINDOW)
+        });
+        let cached = prev.filter(|p| {
+            !recently_modified
+                && p.len == len
+                && p.modified == modified
+                && p.ino == ino
+                && p.content_hash.is_some()
+        });
+        if let Some(hit) = cached {
+            hit.content_hash
+        } else {
+            fs::read(path).ok().map(|bytes| {
+                let mut h = DefaultHasher::new();
+                bytes.hash(&mut h);
+                h.finish()
+            })
+        }
     };
-    Some(FileStamp { len: meta.len(), modified: meta.modified().ok(), ino, content_hash })
+    Some(FileStamp { len, modified, ino, content_hash })
 }
 
 fn lead_config_candidates(layout: &SuperviseLayout) -> (PathBuf, Option<PathBuf>) {
@@ -557,20 +596,39 @@ fn lead_config_candidates(layout: &SuperviseLayout) -> (PathBuf, Option<PathBuf>
     (primary, secondary)
 }
 
-fn compute_lead_watch_fingerprint(layout: &SuperviseLayout) -> Vec<(PathBuf, Option<FileStamp>)> {
+fn compute_lead_watch_fingerprint(
+    layout: &SuperviseLayout,
+    prev: Option<&[(PathBuf, Option<FileStamp>)]>,
+) -> Vec<(PathBuf, Option<FileStamp>)> {
+    let prev_for = |path: &Path| -> Option<&FileStamp> {
+        prev.and_then(|items| {
+            items
+                .iter()
+                .find(|(p, _)| p.as_path() == path)
+                .and_then(|(_, st)| st.as_ref())
+        })
+    };
     let (primary_cfg, secondary_cfg) = lead_config_candidates(layout);
-    let mut out = Vec::with_capacity(4);
-    out.push((primary_cfg.clone(), read_file_stamp(&primary_cfg, true)));
+    let mut paths = Vec::with_capacity(6);
+    paths.push(primary_cfg);
     if let Some(sec) = secondary_cfg {
-        out.push((sec.clone(), read_file_stamp(&sec, true)));
+        paths.push(sec);
     }
     let default_vault = SecretStore::default_host().vault_path();
-    out.push((default_vault.clone(), read_file_stamp(&default_vault, false)));
+    paths.push(default_vault.with_file_name(SECRET_META_FILENAME));
+    paths.push(default_vault.clone());
     let layout_vault = layout.state_dir.join(VAULT_FILENAME);
     if layout_vault != default_vault {
-        out.push((layout_vault.clone(), read_file_stamp(&layout_vault, false)));
+        paths.push(layout.state_dir.join(SECRET_META_FILENAME));
+        paths.push(layout_vault);
     }
-    out
+    paths
+        .into_iter()
+        .map(|p| {
+            let stamp = read_file_stamp(&p, prev_for(&p));
+            (p, stamp)
+        })
+        .collect()
 }
 
 fn non_empty_str_at(root: &Map<String, Value>, path: &[&str]) -> Option<String> {
@@ -619,15 +677,187 @@ fn model_scheme(model: &str) -> &str {
     }
 }
 
+fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    let truncated = len > max_bytes;
+    if truncated && file.seek(SeekFrom::Start(len - max_bytes)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(len.min(max_bytes)).unwrap_or(0));
+    if file.take(max_bytes).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let mut start = 0usize;
+    if truncated {
+        while start < buf.len() && start < 4 && (buf[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+    }
+    String::from_utf8_lossy(&buf[start..]).into_owned()
+}
+
+fn take_tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    s.chars().skip(count.saturating_sub(max_chars)).collect()
+}
+
 fn sanitize_lead_reason(raw: &str) -> String {
     let redacted = redact_secrets(raw);
     let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= MAX_LEAD_REASON_CHARS {
         return collapsed;
     }
-    let mut clipped: String = collapsed.chars().take(MAX_LEAD_REASON_CHARS).collect();
-    clipped.push_str("...");
-    clipped
+    const ELLIPSIS: &str = "...";
+    if let Some((prefix, log_part)) = collapsed.split_once(LOG_REASON_MARKER) {
+        let head_cap = MAX_LEAD_REASON_PREFIX_CHARS.saturating_sub(LOG_REASON_MARKER.len());
+        let mut head: String = prefix.chars().take(head_cap).collect();
+        head.push_str(LOG_REASON_MARKER);
+        head.push_str(ELLIPSIS);
+        let tail_budget = MAX_LEAD_REASON_CHARS.saturating_sub(head.chars().count());
+        head.push_str(&take_tail_chars(log_part, tail_budget));
+        return head;
+    }
+    let mut head: String = collapsed.chars().take(MAX_PLAIN_REASON_HEAD_CHARS).collect();
+    head.push_str(ELLIPSIS);
+    let tail_budget = MAX_LEAD_REASON_CHARS.saturating_sub(head.chars().count());
+    head.push_str(&take_tail_chars(&collapsed, tail_budget));
+    head
+}
+
+fn hash_json_value(val: &Value, h: &mut DefaultHasher) {
+    match val {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        Value::Number(n) => {
+            2u8.hash(h);
+            n.to_string().hash(h);
+        }
+        Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        Value::Array(items) => {
+            4u8.hash(h);
+            items.len().hash(h);
+            for item in items {
+                hash_json_value(item, h);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(h);
+            let sorted: BTreeMap<&str, &Value> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            sorted.len().hash(h);
+            for (k, v) in sorted {
+                k.hash(h);
+                hash_json_value(v, h);
+            }
+        }
+    }
+}
+
+fn value_at<'a>(root: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Value> {
+    let (&first, rest) = path.split_first()?;
+    let mut cur = root.get(first)?;
+    for key in rest {
+        cur = cur.get(*key)?;
+    }
+    Some(cur)
+}
+
+fn compute_provider_config_digest(
+    root: Option<&Map<String, Value>>,
+    provider: &str,
+    kind: LeadTargetKind,
+) -> u64 {
+    let Some(root) = root else {
+        return 0;
+    };
+    let mut h = DefaultHasher::new();
+    let sections: [&[&str]; 5] = [
+        &["plugins", provider],
+        &[provider],
+        &["models", provider],
+        &["agents", "lead"],
+        &["deploy", "lead"],
+    ];
+    for path in sections {
+        path.hash(&mut h);
+        match value_at(root, path) {
+            Some(v) => {
+                true.hash(&mut h);
+                hash_json_value(v, &mut h);
+            }
+            None => false.hash(&mut h),
+        }
+    }
+    if kind == LeadTargetKind::AgentRuntime {
+        let path = ["plugins", "agents"];
+        path.hash(&mut h);
+        match value_at(root, &path) {
+            Some(v) => {
+                true.hash(&mut h);
+                hash_json_value(v, &mut h);
+            }
+            None => false.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+fn compute_provider_secret_digest(
+    spec: Option<&PluginSpec>,
+    secret_store: &SecretStore,
+) -> u64 {
+    let Some(spec) = spec else {
+        return 0;
+    };
+    let Some(ref setup) = spec.setup else {
+        return 0;
+    };
+    if setup.secrets.is_empty() {
+        return 0;
+    }
+    secret_store.plugin_secret_digest(&spec.name, setup)
+}
+
+fn check_provider_ready(
+    spec: &PluginSpec,
+    secret_store: &SecretStore,
+    probe: &dyn SetupProbe,
+) -> Result<(), String> {
+    let report = evaluate_plugin_setup(spec, true, secret_store, probe);
+    if report.state.is_ready() {
+        return Ok(());
+    }
+    let uses_runtime_auth_rpc = spec
+        .setup
+        .as_ref()
+        .and_then(|s| s.auth.as_ref())
+        .and_then(|a| a.probe_rpc.as_deref())
+        == Some(AGENT_RUNTIME_AUTH_PROBE_RPC);
+    if report.state == PluginSetupState::NeedsAuth
+        && !probe.has_rpc_auth_probe()
+        && uses_runtime_auth_rpc
+    {
+        match crate::builtins::probe_builtin_agent_runtime_auth(spec, secret_store) {
+            Some(AuthProbeOutcome::Authenticated { .. }) => return Ok(()),
+            Some(AuthProbeOutcome::Error(err)) => {
+                return Err(format!("{} (error): {err}", spec.name));
+            }
+            Some(AuthProbeOutcome::Unauthenticated { detail: Some(detail) }) => {
+                return Err(format!("{} ({}): {detail}", spec.name, report.state.as_str()));
+            }
+            Some(AuthProbeOutcome::Unauthenticated { detail: None }) | None => {}
+        }
+    }
+    Err(format!("{} ({}): {}", spec.name, report.state.as_str(), report.summary))
 }
 
 fn evaluate_lead_readiness_with(
@@ -636,54 +866,73 @@ fn evaluate_lead_readiness_with(
     secret_store: &SecretStore,
     probe: &dyn SetupProbe,
 ) -> LeadReadiness {
-    crate::register_oss_builtins();
     let merged_root = match load_merged_config_root(cfg_p, user_cfg_p) {
         Ok(root) => root,
         Err(e) => return LeadReadiness::ConfigError(format!("invalid config: {e}")),
     };
-
-    let mut by_name: BTreeMap<String, (PluginSpec, bool)> = BTreeMap::new();
-    if cfg_p.is_some() {
-        let report = discover_config_root_and_builtin_plugins_tolerant(cfg_p, &[], &[]);
-        for (spec, enabled, _) in report.plugins {
-            by_name.entry(spec.name.clone()).or_insert((spec, enabled));
-        }
-    }
-    let mut entries: Vec<(PluginSpec, bool)> = by_name.into_values().collect();
-    append_builtin_setup_entries(&mut entries, &[], cfg_p, user_cfg_p, &BTreeSet::new());
-    let by_name: BTreeMap<String, (PluginSpec, bool)> =
-        entries.into_iter().map(|(spec, enabled)| (spec.name.clone(), (spec, enabled))).collect();
-
+    let by_name = crate::builtins::discover_provider_specs(cfg_p, user_cfg_p);
     let launch_cfg = cfg_p.or(user_cfg_p).map(Path::to_path_buf);
+    let root_ref = merged_root.as_ref();
+    let make_target = |kind: LeadTargetKind,
+                       provider: &str,
+                       spec: Option<&PluginSpec>,
+                       model: Option<String>,
+                       pass_model_flag: bool| LeadLaunchTarget {
+        kind,
+        provider: provider.to_string(),
+        model,
+        pass_model_flag,
+        config_path: launch_cfg.clone(),
+        config_digest: compute_provider_config_digest(root_ref, provider, kind),
+        secret_digest: compute_provider_secret_digest(spec, secret_store),
+    };
 
-    if let Some(model) = merged_root.as_ref().and_then(configured_explicit_model) {
+    if let Some(model) = root_ref.and_then(configured_explicit_model) {
         let scheme = model_scheme(&model);
-        if let Some((spec, enabled)) = by_name
-            .get(scheme)
-            .filter(|(s, _)| s.contracts.contains_key(CONTRACT_MODEL_PROVIDER))
-        {
-            if !*enabled {
-                return LeadReadiness::Waiting {
-                    reason: format!(
-                        "model '{model}' requires provider '{scheme}' (enable it in Settings -> Model Providers)"
-                    ),
-                    has_enabled_unready: false,
-                };
-            }
-            let report = evaluate_plugin_setup(spec, true, secret_store, probe);
-            if !report.state.is_ready() {
-                return LeadReadiness::Waiting {
-                    reason: format!("{scheme} ({}): {}", report.state.as_str(), report.summary),
-                    has_enabled_unready: true,
-                };
+        if let Some((spec, enabled)) = by_name.get(scheme) {
+            let kind = if spec.contracts.contains_key(CONTRACT_MODEL_PROVIDER) {
+                Some(LeadTargetKind::ModelProvider)
+            } else if spec.contracts.contains_key(CONTRACT_AGENT_RUNTIME) {
+                Some(LeadTargetKind::AgentRuntime)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                if !*enabled {
+                    return LeadReadiness::Waiting {
+                        reason: format!(
+                            "model '{model}' requires provider '{scheme}' (enable it in Settings -> Model Providers)"
+                        ),
+                        has_enabled_unready: false,
+                    };
+                }
+                if let Err(reason) = check_provider_ready(spec, secret_store, probe) {
+                    return LeadReadiness::Waiting { reason, has_enabled_unready: true };
+                }
+                if kind == LeadTargetKind::AgentRuntime && !cfg!(feature = "pkg-agents") {
+                    return LeadReadiness::Waiting {
+                        reason: format!(
+                            "agent runtime '{scheme}' is ready, but this build omits pkg-agents"
+                        ),
+                        has_enabled_unready: false,
+                    };
+                }
+                return LeadReadiness::Ready(make_target(
+                    kind,
+                    scheme,
+                    Some(spec),
+                    Some(model.clone()),
+                    true,
+                ));
             }
         }
-        return LeadReadiness::Ready(LeadLaunchTarget {
-            provider: scheme.to_string(),
-            model: Some(model),
-            pass_model_flag: true,
-            config_path: launch_cfg,
-        });
+        return LeadReadiness::Ready(make_target(
+            LeadTargetKind::ModelProvider,
+            scheme,
+            None,
+            Some(model.clone()),
+            true,
+        ));
     }
 
     let mut unready_model_provider: Option<String> = None;
@@ -691,33 +940,27 @@ fn evaluate_lead_readiness_with(
         if !*enabled || !spec.contracts.contains_key(CONTRACT_MODEL_PROVIDER) {
             continue;
         }
-        let report = evaluate_plugin_setup(spec, true, secret_store, probe);
-        if report.state.is_ready() {
-            let model = merged_root
-                .as_ref()
-                .and_then(|root| configured_provider_model(root, &spec.name));
-            return LeadReadiness::Ready(LeadLaunchTarget {
-                provider: spec.name.clone(),
-                model,
-                pass_model_flag: false,
-                config_path: launch_cfg,
-            });
+        match check_provider_ready(spec, secret_store, probe) {
+            Ok(()) => {
+                let model = root_ref.and_then(|root| configured_provider_model(root, &spec.name));
+                return LeadReadiness::Ready(make_target(
+                    LeadTargetKind::ModelProvider,
+                    &spec.name,
+                    Some(spec),
+                    model,
+                    false,
+                ));
+            }
+            Err(reason) => {
+                if unready_model_provider.is_none() {
+                    unready_model_provider = Some(reason);
+                }
+            }
         }
-        if unready_model_provider.is_none() {
-            unready_model_provider = Some(format!(
-                "{} ({}): {}",
-                spec.name,
-                report.state.as_str(),
-                report.summary
-            ));
-        }
-    }
-    if let Some(reason) = unready_model_provider {
-        return LeadReadiness::Waiting { reason, has_enabled_unready: true };
     }
 
-    let mut ready_peer_runtime: Option<String> = None;
     let mut unready_peer_runtime: Option<String> = None;
+    let mut unsupported_peer_runtime: Option<String> = None;
     for (spec, enabled) in by_name.values() {
         if !*enabled
             || spec.contracts.contains_key(CONTRACT_MODEL_PROVIDER)
@@ -725,25 +968,37 @@ fn evaluate_lead_readiness_with(
         {
             continue;
         }
-        let report = evaluate_plugin_setup(spec, true, secret_store, probe);
-        if report.state.is_ready() {
-            if ready_peer_runtime.is_none() {
-                ready_peer_runtime = Some(spec.name.clone());
+        match check_provider_ready(spec, secret_store, probe) {
+            Ok(()) => {
+                if cfg!(feature = "pkg-agents") {
+                    let model =
+                        root_ref.and_then(|root| configured_provider_model(root, &spec.name));
+                    let pass_model_flag = model.is_some();
+                    return LeadReadiness::Ready(make_target(
+                        LeadTargetKind::AgentRuntime,
+                        &spec.name,
+                        Some(spec),
+                        model,
+                        pass_model_flag,
+                    ));
+                }
+                if unsupported_peer_runtime.is_none() {
+                    unsupported_peer_runtime = Some(spec.name.clone());
+                }
             }
-        } else if unready_peer_runtime.is_none() {
-            unready_peer_runtime = Some(format!(
-                "{} ({}): {}",
-                spec.name,
-                report.state.as_str(),
-                report.summary
-            ));
+            Err(reason) => {
+                if unready_peer_runtime.is_none() {
+                    unready_peer_runtime = Some(reason);
+                }
+            }
         }
     }
-    if let Some(peer) = ready_peer_runtime {
+    if let Some(reason) = unready_model_provider {
+        return LeadReadiness::Waiting { reason, has_enabled_unready: true };
+    }
+    if let Some(peer) = unsupported_peer_runtime {
         return LeadReadiness::Waiting {
-            reason: format!(
-                "peer agent runtime '{peer}' is ready, but native lead requires a model_provider (e.g. gemini) or [models].default"
-            ),
+            reason: format!("agent runtime '{peer}' is ready, but this build omits pkg-agents"),
             has_enabled_unready: false,
         };
     }
@@ -796,8 +1051,17 @@ fn spawn_lead_process(
         .env_remove(ENV_SUPERVISOR_AGENT_TOKEN)
         .env_remove(ENV_SUPERVISOR_LOOPBACK_PROXY)
         .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR)
+        .env_remove(ENV_SUPERVISOR_WAKE_ROUTER)
         .env_remove(impromptu_store::STORE_AUTH_TOKEN_ENV)
         .env_remove(impromptu_store::STORE_ENV_TOKEN);
+    match target.kind {
+        LeadTargetKind::AgentRuntime => {
+            cmd.env(ENV_SUPERVISOR_LEAD_RUNTIME, &target.provider);
+        }
+        LeadTargetKind::ModelProvider => {
+            cmd.env_remove(ENV_SUPERVISOR_LEAD_RUNTIME);
+        }
+    }
 
     let log_path = layout.logs_dir.join("lead.log");
     let (mut child, _banner) = spawn_and_await_json_banner(
@@ -880,6 +1144,7 @@ impl LeadSupervisor {
     pub fn mark_stopped(&mut self, status_state: &Arc<Mutex<SupervisorStatusState>>) {
         self.active_target = None;
         self.pending_restart = None;
+        self.has_enabled_unready = false;
         self.publish(status_state, LeadAgentSnapshot::default());
     }
 
@@ -909,7 +1174,14 @@ impl LeadSupervisor {
         if lock_or_recover(status_state).shutting_down {
             return;
         }
-        let new_fp = compute_lead_watch_fingerprint(layout);
+        if triad.state.is_none() {
+            if triad.lead.is_some() {
+                stop_lead_and_mark_offline(&mut triad.lead, &layout.store_path).await;
+                self.mark_stopped(status_state);
+            }
+            return;
+        }
+        let new_fp = compute_lead_watch_fingerprint(layout, self.last_fingerprint.as_deref());
         let config_changed = self.last_fingerprint.as_ref() != Some(&new_fp);
 
         if let Some((prev, st)) = check_child_exited(&mut triad.lead) {
@@ -986,7 +1258,7 @@ impl LeadSupervisor {
         self.last_fingerprint = Some(new_fp);
         self.last_probe_at = Some(Instant::now());
 
-        if lock_or_recover(status_state).shutting_down {
+        if lock_or_recover(status_state).shutting_down || triad.state.is_none() {
             return;
         }
 
@@ -1055,7 +1327,7 @@ impl LeadSupervisor {
                 };
                 match spawned {
                     Ok(mut child) => {
-                        if lock_or_recover(status_state).shutting_down {
+                        if lock_or_recover(status_state).shutting_down || triad.state.is_none() {
                             let pid = child.group.id();
                             child.stop_reverse_graceful();
                             mark_lead_offline_if_pid(&layout.store_path, pid).await;
@@ -1174,9 +1446,15 @@ pub(super) fn check_child_exited(
 mod tests {
     use super::{
         binary_supports_state_flag, evaluate_lead_readiness_with, is_plugin_setup_event_line,
-        HostSetupProbe, LeadReadiness, SecretStore,
+        read_file_stamp, read_log_tail_bounded, sanitize_lead_reason, HostSetupProbe,
+        LeadAgentState, LeadReadiness, LeadSupervisor, LeadTargetKind, SecretStore,
+        SuperviseLayout, SupervisorStatusState, TriadChildren, MAX_LEAD_REASON_CHARS,
+        MAX_LOG_TAIL_BYTES,
     };
+    use impromptu_services::secrets::SetSecretOptions;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
 
     fn write_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
         let p = dir.join(name);
@@ -1276,5 +1554,165 @@ mod tests {
             }
             other => panic!("expected Waiting when gemini is disabled, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn read_log_tail_and_sanitize_lead_reason_keep_prefix_and_trailing_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("lead.log");
+        let mut content = String::from("STALE_INITIAL_APP_START\n");
+        content.push_str(&"é".repeat(3000));
+        content.push_str("\nFATAL_TRAILING_ERROR: bad runtime flag\n");
+        std::fs::write(&log_path, &content).unwrap();
+
+        let tail = read_log_tail_bounded(&log_path, MAX_LOG_TAIL_BYTES);
+        assert!(tail.len() <= MAX_LOG_TAIL_BYTES as usize, "len={}", tail.len());
+        assert!(!tail.contains("STALE_INITIAL_APP_START"));
+        assert!(!tail.contains('\u{FFFD}'), "must not split UTF-8 char");
+        assert!(tail.contains("FATAL_TRAILING_ERROR: bad runtime flag"));
+
+        let raw = format!(
+            "imp lead failed during startup (stdout closed before readiness banner); log={tail}"
+        );
+        let sanitized = sanitize_lead_reason(&raw);
+        assert!(sanitized.chars().count() <= MAX_LEAD_REASON_CHARS);
+        assert!(sanitized.starts_with("imp lead failed during startup"), "{sanitized}");
+        assert!(sanitized.contains("; log=..."), "{sanitized}");
+        assert!(sanitized.ends_with("FATAL_TRAILING_ERROR: bad runtime flag"), "{sanitized}");
+        assert!(!sanitized.contains("STALE_INITIAL_APP_START"));
+
+        let plain = format!("HEAD_ERR {} TAIL_ERR", "x".repeat(600));
+        let plain_san = sanitize_lead_reason(&plain);
+        assert!(plain_san.chars().count() <= MAX_LEAD_REASON_CHARS);
+        assert!(plain_san.starts_with("HEAD_ERR"));
+        assert!(plain_san.ends_with("TAIL_ERR"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_never_spawns_when_state_is_none_and_mark_stopped_clears_unready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(&cfg_path, "[models]\ndefault = \"echo:should-not-spawn\"\n").unwrap();
+        let marker = tmp.path().join("spawned.marker");
+        let fake_imp = write_script(
+            tmp.path(),
+            "fake-imp",
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        );
+        let layout = SuperviseLayout::from_dirs(
+            cfg_dir,
+            Some(cfg_path),
+            state_dir.clone(),
+            state_dir.join("store.db"),
+            "127.0.0.1".to_string(),
+            0,
+        );
+        let status = Arc::new(Mutex::new(SupervisorStatusState::new(None)));
+        let mut triad = TriadChildren::new();
+        let mut sup = LeadSupervisor::new();
+        sup.has_enabled_unready = true;
+        sup.mark_stopped(&status);
+        assert!(!sup.has_enabled_unready, "mark_stopped must clear has_enabled_unready");
+        assert_eq!(status.lock().unwrap().lead.state, LeadAgentState::Stopped);
+
+        sup.reconcile(&fake_imp, &layout, &mut triad, &status, true).await;
+        assert!(triad.lead.is_none());
+        assert!(!marker.exists(), "reconcile must not spawn lead while triad.state is None");
+        assert_eq!(status.lock().unwrap().lead.state, LeadAgentState::Stopped);
+    }
+
+    #[cfg(all(feature = "pkg-agents", feature = "pkg-claude"))]
+    #[test]
+    fn lead_readiness_selects_agent_runtime_and_tracks_active_secret_and_config_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = SecretStore::vault_only(tmp.path().join("state")).with_env_fallback(false);
+        let probe = HostSetupProbe::default();
+        let stub = write_script(
+            tmp.path(),
+            "claude",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.50'; exit 0; fi\nif [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":true}'; exit 0; fi\nexit 0\n",
+        );
+        let cfg = tmp.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!("[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\n", stub.display()),
+        )
+        .unwrap();
+
+        let t1 = match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => t,
+            other => panic!("expected Ready agent_runtime for claude, got {other:?}"),
+        };
+        assert_eq!(t1.kind, LeadTargetKind::AgentRuntime);
+        assert_eq!(t1.provider, "claude");
+
+        // Sibling provider config toggle and sibling secret must NOT change active target.
+        std::fs::write(
+            &cfg,
+            format!(
+                "[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\n\n[plugins.codex]\nenabled = false\n",
+                stub.display()
+            ),
+        )
+        .unwrap();
+        secrets
+            .set_secret("OPENAI_API_KEY", "test-sibling-key-1", SetSecretOptions::for_plugin("codex"))
+            .unwrap();
+        let t_sibling = match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => t,
+            other => panic!("expected Ready after sibling change, got {other:?}"),
+        };
+        assert_eq!(t_sibling, t1);
+
+        // Rotating the active provider's secret MUST change secret_digest.
+        secrets
+            .set_secret("ANTHROPIC_API_KEY", "test-active-key-1", SetSecretOptions::for_plugin("claude"))
+            .unwrap();
+        let t_sec1 = match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => t,
+            other => panic!("expected Ready after active secret set, got {other:?}"),
+        };
+        assert_ne!(t_sec1.secret_digest, t1.secret_digest);
+        secrets
+            .set_secret("ANTHROPIC_API_KEY", "test-active-key-2", SetSecretOptions::for_plugin("claude"))
+            .unwrap();
+        let t_sec2 = match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => t,
+            other => panic!("expected Ready after active secret rotate, got {other:?}"),
+        };
+        assert_ne!(t_sec2.secret_digest, t_sec1.secret_digest);
+
+        // Editing a non-model key on the active provider MUST change config_digest.
+        std::fs::write(
+            &cfg,
+            format!(
+                "[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\ncredential_mode = \"api_key\"\n",
+                stub.display()
+            ),
+        )
+        .unwrap();
+        let t_cfg = match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => t,
+            other => panic!("expected Ready after non-model config edit, got {other:?}"),
+        };
+        assert_ne!(t_cfg.config_digest, t_sec2.config_digest);
+    }
+
+    #[test]
+    fn file_stamp_skips_rehash_for_old_unchanged_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("config.toml");
+        std::fs::write(&p, "a = 1\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(30);
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+        let mut sentinel = read_file_stamp(&p, None).unwrap();
+        let real_hash = sentinel.content_hash.unwrap();
+        sentinel.content_hash = Some(real_hash ^ 0xdead_beef);
+        let reused = read_file_stamp(&p, Some(&sentinel)).unwrap();
+        assert_eq!(reused.content_hash, sentinel.content_hash);
     }
 }

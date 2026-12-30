@@ -989,6 +989,38 @@ pub(crate) fn postgres_options_from_env_map(
     )
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+const SUPERVISED_WAKE_CRON_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Loads `WakeRouter` and `AttentionCap` strictly when `imp up` marks its supervised
+/// `imp serve state --http` child with `IMP_SUPERVISOR_WAKE_ROUTER=1`, keeping standalone
+/// `imp serve state --http` 100% passive and domain-free.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+fn load_supervised_wake_hooks(
+    cfg_path: Option<&Path>,
+) -> Result<Option<(impromptu_swarm::WakeRouter, impromptu_swarm::AttentionCap)>, String> {
+    if !std::env::var_os(crate::supervise::ENV_SUPERVISOR_WAKE_ROUTER).is_some_and(|v| v == "1") {
+        return Ok(None);
+    }
+    let Some(p) = cfg_path.filter(|p| p.is_file()) else {
+        return Ok(Some((
+            impromptu_swarm::WakeRouter::default(),
+            impromptu_swarm::AttentionCap::default(),
+        )));
+    };
+    let wake_router = impromptu_core::config::try_load_config_section::<impromptu_swarm::WakeRouter>(
+        p,
+        "swarm.wake_router",
+    )?
+    .with_config_path(Some(p.to_path_buf()))?;
+    let attention_cap =
+        impromptu_core::config::try_load_config_section::<impromptu_swarm::AttentionCap>(
+            p,
+            "swarm.attention_cap",
+        )?;
+    Ok(Some((wake_router, attention_cap)))
+}
+
 /// Blocking counterpart to [`open_sqlite_http_store`] for callers already inside `spawn_blocking`.
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", not(split_store_sqlite)))]
 pub(crate) fn open_sqlite_http_store_blocking(
@@ -997,10 +1029,27 @@ pub(crate) fn open_sqlite_http_store_blocking(
     server_auth: impromptu_store::StoreServerAuth,
 ) -> Result<impromptu_store::Store, String> {
     use impromptu_store::StoreServerOpener;
+    let wake_hooks = if read_only {
+        None
+    } else {
+        load_supervised_wake_hooks(server_auth.config_path())?
+    };
     let opened = store_sqlite_rpc::SqliteStoreOpener
         .open(&impromptu_store::StoreOpenParams { target, read_only, ..Default::default() })
         .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e.message))?;
-    crate::store_server::wrap_opened_http_store(opened, &server_auth, read_only)
+    let store = crate::store_server::wrap_opened_http_store(opened, &server_auth, read_only)?;
+    if let Some((wake_router, attention_cap)) = wake_hooks {
+        store.install_hook_plugin(&wake_router)?;
+        store.install_hook_plugin(&attention_cap)?;
+        if let Some(hooks) = store.hooks() {
+            hooks.start_periodic_cron_tick(
+                Arc::clone(store.backend()),
+                SUPERVISED_WAKE_CRON_INTERVAL,
+                None,
+            );
+        }
+    }
+    Ok(store)
 }
 
 /// Opens a passive (`pure_store = true`) SQLite-backed [`impromptu_store::Store`]
@@ -1037,8 +1086,25 @@ pub(crate) fn open_sqlite_http_store_blocking(
     let multi_user = server_auth.is_multi_user();
     let admin_token = hex::encode(secret);
     let apply_mu = multi_user && !read_only;
+    let wake_hooks = if read_only {
+        None
+    } else {
+        load_supervised_wake_hooks(server_auth.config_path())?
+    };
     let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, _open_cfg| {
-        configure_pure_split_sqlite_http_store(store, apply_mu)
+        configure_pure_split_sqlite_http_store(store, apply_mu)?;
+        if let Some((ref wake_router, ref attention_cap)) = wake_hooks {
+            store.install_hook_plugin(wake_router)?;
+            store.install_hook_plugin(attention_cap)?;
+            if let Some(hooks) = store.hooks() {
+                hooks.start_periodic_cron_tick(
+                    Arc::clone(store.backend()),
+                    SUPERVISED_WAKE_CRON_INTERVAL,
+                    None,
+                );
+            }
+        }
+        Ok(())
     });
     let backend = impromptu_store::RpcStoreBackend::connect_in_process_registry_with_token(
         move |shutdown| {
@@ -2006,6 +2072,8 @@ struct RunnerRuntime {
     agent_name: String,
     after_tx: tokio::sync::mpsc::Sender<AfterCommitWork>,
     after_task: tokio::task::JoinHandle<()>,
+    standing: Option<impromptu_agents::StandingSupervisor>,
+    runtime_host: Option<Arc<BuiltinAgentRuntimeHost>>,
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
@@ -2128,15 +2196,17 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
         boot_id: &str,
         shutdown: &tokio_util::sync::CancellationToken,
     ) {
-        let (commands, services_rt): (
+        let (commands, services_rt, agents_rt): (
             Arc<dyn impromptu_agents::CommandHandlerRegistry>,
             Option<Arc<impromptu_services::PluginCommandRuntime>>,
+            Option<StartedAgentsRuntime>,
         ) = match self.0.explicit_commands {
-            Some(ref explicit) => (Arc::clone(explicit), None),
+            Some(ref explicit) => (Arc::clone(explicit), None, None),
             None => {
                 let store = Arc::new(pool.primary().store().clone());
                 let caller = impromptu_store::Caller::new(pool.agent_principal());
                 let cfg_path = resolve_config_path(self.0.config_path.as_deref());
+                let sync_cfg_path = cfg_path.clone();
                 let ws_roots = resolve_default_diff_workspace_roots(cfg_path.as_deref());
                 let built = tokio::task::spawn_blocking(move || {
                     build_default_builtin_command_registry_with_services(
@@ -2147,7 +2217,15 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                 .map_err(|e| format!("command registry init panicked: {e}"))
                 .and_then(|r| r);
                 match built {
-                    Ok((reg, svc)) => (Arc::new(reg), Some(svc)),
+                    Ok(bundle) => (
+                        Arc::new(bundle.registry),
+                        Some(bundle.services),
+                        Some(StartedAgentsRuntime {
+                            coordinator: bundle.coordinator,
+                            standing: bundle.standing,
+                            cfg_path: sync_cfg_path,
+                        }),
+                    ),
                     Err(err) => {
                         eprintln!(
                             "[imp agent] failed to initialize builtin command handlers: {err}"
@@ -2157,7 +2235,7 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                         let _ = impromptu_agents::register_builtin_agent_command_handlers(
                             &mut fallback,
                         );
-                        (Arc::new(fallback), None)
+                        (Arc::new(fallback), None, None)
                     }
                 }
             }
@@ -2316,6 +2394,30 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                 impromptu_core::lock_or_recover(&tasks).push(handle);
             }
         }
+        let (standing, runtime_host) = match agents_rt {
+            Some(StartedAgentsRuntime { coordinator: coord, standing: sup, cfg_path: sync_cfg }) => {
+                let host = Arc::new(BuiltinAgentRuntimeHost::new());
+                let host_c = Arc::clone(&host);
+                let agent_id = pool.agent_name().to_string();
+                let sync_stop = shutdown.clone();
+                let handle = tokio::spawn(async move {
+                    if sync_stop.is_cancelled() {
+                        return;
+                    }
+                    sync_enabled_agent_runtimes(
+                        &host_c,
+                        &coord,
+                        sync_cfg.as_deref(),
+                        &agent_id,
+                        &sync_stop,
+                    )
+                    .await;
+                });
+                impromptu_core::lock_or_recover(&tasks).push(handle);
+                (Some(sup), Some(host))
+            }
+            None => (None, None),
+        };
         {
             let mut guard = impromptu_core::lock_or_recover(&self.0.state);
             *guard = Some(RunnerRuntime {
@@ -2327,6 +2429,8 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                 agent_name: pool.agent_name().to_string(),
                 after_tx,
                 after_task,
+                standing,
+                runtime_host,
             });
         }
         for store_id in pool.store_ids() {
@@ -2380,6 +2484,12 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                 }
             })
             .await;
+            if let Some(standing) = rt.standing {
+                standing.shutdown().await;
+            }
+            if let Some(host) = rt.runtime_host {
+                host.shutdown().await;
+            }
         }
     }
 }
@@ -2519,7 +2629,22 @@ pub fn build_default_builtin_command_registry(
         cfg_path,
         allowed_workspace_roots,
     )
-    .map(|(reg, _)| reg)
+    .map(|bundle| bundle.registry)
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+struct StartedAgentsRuntime {
+    coordinator: Arc<impromptu_agents::AgentCoordinator>,
+    standing: impromptu_agents::StandingSupervisor,
+    cfg_path: Option<PathBuf>,
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+struct BuiltinCommandBundle {
+    registry: impromptu_agents::DefaultCommandHandlerRegistry,
+    services: Arc<impromptu_services::PluginCommandRuntime>,
+    coordinator: Arc<impromptu_agents::AgentCoordinator>,
+    standing: impromptu_agents::StandingSupervisor,
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
@@ -2528,13 +2653,7 @@ fn build_default_builtin_command_registry_with_services(
     caller: impromptu_store::Caller,
     cfg_path: Option<PathBuf>,
     allowed_workspace_roots: Vec<PathBuf>,
-) -> Result<
-    (
-        impromptu_agents::DefaultCommandHandlerRegistry,
-        Arc<impromptu_services::PluginCommandRuntime>,
-    ),
-    String,
-> {
+) -> Result<BuiltinCommandBundle, String> {
     use impromptu_agents::CommandHandlerRegistry;
     if allowed_workspace_roots.is_empty() {
         return Err(
@@ -2547,8 +2666,22 @@ fn build_default_builtin_command_registry_with_services(
     // registered so `setup.*` and `plugin.*` commands discover them.
     register_oss_builtins();
     let mut reg = impromptu_agents::DefaultCommandHandlerRegistry::new();
-    let coordinator = Arc::new(impromptu_agents::AgentCoordinator::new(store, caller)?);
-    impromptu_agents::register_agents_command_handlers(&mut reg, coordinator, None)?;
+    let coordinator =
+        Arc::new(impromptu_agents::AgentCoordinator::new(Arc::clone(&store), caller)?);
+    coordinator.set_waiting_handler(Arc::new(SwarmMcpWaitingHandler(store)));
+    let standing = impromptu_agents::StandingSupervisor::new(
+        Arc::clone(&coordinator),
+        impromptu_agents::StandingSupervisorConfig {
+            default_cwd: allowed_workspace_roots.first().cloned(),
+            config_dir: config_parent_dir(cfg_path.as_deref()),
+            ..Default::default()
+        },
+    );
+    impromptu_agents::register_agents_command_handlers(
+        &mut reg,
+        Arc::clone(&coordinator),
+        Some(standing.clone()),
+    )?;
     #[cfg(feature = "pkg-models")]
     impromptu_models::register_models_command_handlers(&mut reg, None)?;
 
@@ -2614,7 +2747,7 @@ fn build_default_builtin_command_registry_with_services(
     for &op in crate::host_commands::HOST_COMMAND_OPS {
         reg.register(Arc::new(BuiltinHostCommandHandler(op)))?;
     }
-    Ok((reg, services_rt))
+    Ok(BuiltinCommandBundle { registry: reg, services: services_rt, coordinator, standing })
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn", feature = "pkg-flywheel"))]
@@ -3208,6 +3341,1336 @@ pub(crate) async fn sweep_cos_on_configured_store_if_present(
     {
         let _ = cfg_path;
         Ok(())
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    any(feature = "pkg-acp", feature = "pkg-agents")
+))]
+const ACP_RUNTIME_ID: &str = "acp";
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+const CONTRACT_AGENT_RUNTIME_NAME: &str = "agent_runtime";
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    any(feature = "pkg-acp", feature = "pkg-agents")
+))]
+pub(crate) fn derived_acp_preset_binary_key(provider: &str) -> Option<&'static str> {
+    match provider {
+        "agy" => Some("agy_binary_path"),
+        "opencode" => Some("opencode_binary_path"),
+        "muse" => Some("muse_binary_path"),
+        _ => None,
+    }
+}
+
+/// Discovers configured/OOP plugins (from `cfg_p.or(user_cfg_p)`) plus embedded built-in
+/// `[setup]` provider specs with merged config overlays applied.
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm"
+))]
+pub(crate) fn discover_provider_specs(
+    cfg_p: Option<&Path>,
+    user_cfg_p: Option<&Path>,
+) -> std::collections::BTreeMap<String, (impromptu_core::plugin::PluginSpec, bool)> {
+    register_oss_builtins();
+    let mut by_name = std::collections::BTreeMap::new();
+    if let Some(discover_cfg) = cfg_p.or(user_cfg_p) {
+        let report = crate::runtime::plugin_fs::discover_config_root_and_builtin_plugins_tolerant(
+            Some(discover_cfg),
+            &[],
+            &[],
+        );
+        for (spec, enabled, _) in report.plugins {
+            by_name.entry(spec.name.clone()).or_insert((spec, enabled));
+        }
+    }
+    let mut entries: Vec<(impromptu_core::plugin::PluginSpec, bool)> =
+        by_name.into_values().collect();
+    impromptu_services::plugin_setup::append_builtin_setup_entries(
+        &mut entries,
+        &[],
+        cfg_p,
+        user_cfg_p,
+        &std::collections::BTreeSet::new(),
+    );
+    entries
+        .into_iter()
+        .map(|(spec, enabled)| (spec.name.clone(), (spec, enabled)))
+        .collect()
+}
+
+/// Translates `[plugins.<provider>]` for `acp` or a derived ACP preset (`agy`, `opencode`,
+/// `muse`) into an `AcpRuntimeConfig`-compatible JSON object without leaking policy or
+/// preset-only `model`/`binary_path` keys into `deny_unknown_fields`.
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    any(feature = "pkg-acp", feature = "pkg-agents")
+))]
+fn translate_acp_provider_config(
+    provider: &str,
+    spec: &impromptu_core::plugin::PluginSpec,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    use impromptu_core::plugin::PLUGIN_POLICY_KEYS;
+    let mut merged = serde_json::Map::new();
+    for layer in [
+        Some(&spec.config),
+        spec.group_configs.get(provider).map(|g| &g.config),
+    ] {
+        match layer {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(obj)) => {
+                for (k, v) in obj {
+                    if !PLUGIN_POLICY_KEYS.contains(&k.as_str()) {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Some(_) => return Err(format!("plugins.{provider}: expected table/object")),
+        }
+    }
+    if let Some(bin_key) = derived_acp_preset_binary_key(provider) {
+        let has_preset = merged
+            .get("preset")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_preset {
+            merged.insert(
+                "preset".to_string(),
+                serde_json::Value::String(provider.to_string()),
+            );
+        }
+        if let Some(bp) = merged.remove("binary_path") {
+            if !bp.is_null() {
+                merged.entry(bin_key.to_string()).or_insert(bp);
+            }
+        }
+        merged.remove("model");
+        merged.remove("default_model");
+    }
+    Ok(merged)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    any(feature = "pkg-acp", feature = "pkg-agents")
+))]
+fn resolve_provider_scoped_secrets(
+    provider: &str,
+    spec: &impromptu_core::plugin::PluginSpec,
+    secret_store: &impromptu_services::secrets::SecretStore,
+) -> Result<Vec<impromptu_core::redact::ScopedSecretEnv>, String> {
+    let Some(ref setup) = spec.setup else {
+        return Ok(Vec::new());
+    };
+    if setup.secrets.is_empty() {
+        return Ok(Vec::new());
+    }
+    secret_store
+        .resolve_scoped_env_for_plugin(provider, setup)
+        .map_err(|err| {
+            format!(
+                "plugin '{provider}' secret resolution failed: {}",
+                impromptu_core::redact::redact_secrets(&err)
+            )
+        })
+}
+
+/// Evaluates `agent_runtime/auth_status` directly against the embedded `acp` runtime for
+/// `acp` and its derived presets (`agy`, `opencode`, `muse`) when `HostSetupProbe` has no
+/// live RPC probe attached. Returns `None` for non-ACP plugins and custom-`command` Generic ACP.
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm"
+))]
+pub(crate) fn probe_builtin_agent_runtime_auth(
+    spec: &impromptu_core::plugin::PluginSpec,
+    secret_store: &impromptu_services::secrets::SecretStore,
+) -> Option<impromptu_services::plugin_setup::AuthProbeOutcome> {
+    #[cfg(not(feature = "pkg-acp"))]
+    {
+        let _ = (spec, secret_store);
+        None
+    }
+    #[cfg(feature = "pkg-acp")]
+    {
+        use impromptu_services::plugin_setup::AuthProbeOutcome;
+        let provider = spec.name.as_str();
+        if provider != ACP_RUNTIME_ID && derived_acp_preset_binary_key(provider).is_none() {
+            return None;
+        }
+        let cfg_map = match translate_acp_provider_config(provider, spec) {
+            Ok(m) => m,
+            Err(e) => return Some(AuthProbeOutcome::Error(e)),
+        };
+        if provider == ACP_RUNTIME_ID
+            && cfg_map
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return None;
+        }
+        let secrets = match resolve_provider_scoped_secrets(provider, spec, secret_store) {
+            Ok(s) => s,
+            Err(e) => return Some(AuthProbeOutcome::Error(e)),
+        };
+        let rt = match impromptu_acp::AcpRuntime::new()
+            .and_then(|r| r.with_scoped_secrets(secrets))
+        {
+            Ok(r) => r,
+            Err(e) => return Some(AuthProbeOutcome::Error(e)),
+        };
+        let cfg_val = serde_json::Value::Object(cfg_map.clone());
+        if let Err(e) = rt.apply_config_value(&cfg_val, &format!("plugins.{provider}")) {
+            return Some(AuthProbeOutcome::Error(e));
+        }
+        let setup =
+            match impromptu_acp::manifest_setup_from_toml(impromptu_acp::ACP_PLUGIN_TOML) {
+                Ok(s) => s,
+                Err(e) => return Some(AuthProbeOutcome::Error(e)),
+            };
+        let report = rt.setup_report(&setup, &rt.search_dirs());
+        if let Some(preset) = cfg_map
+            .get("preset")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(ps) = report
+                .presets
+                .iter()
+                .find(|p| p.preset == preset && p.installed && p.mode != "none")
+            {
+                return Some(AuthProbeOutcome::Authenticated {
+                    detail: Some(format!("{preset} ({})", ps.mode)),
+                });
+            }
+            return Some(AuthProbeOutcome::Unauthenticated { detail: report.detail });
+        }
+        if report.state == impromptu_acp::AcpSetupState::Ready {
+            Some(AuthProbeOutcome::Authenticated { detail: Some(report.mode) })
+        } else {
+            Some(AuthProbeOutcome::Unauthenticated { detail: report.detail })
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+const AGENT_RUNTIME_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+const AGENT_RUNTIME_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+const AGENT_RUNTIME_TERM_GRACE: std::time::Duration = std::time::Duration::from_millis(1200);
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+const STANDING_LEAD_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+const STANDING_LEAD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+const STANDING_LEAD_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+fn config_parent_dir(cfg_path: Option<&Path>) -> Option<PathBuf> {
+    cfg_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+struct SwarmMcpWaitingHandler(Arc<impromptu_store::Store>);
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+#[async_trait::async_trait]
+impl impromptu_agents::McpWaitingHandler for SwarmMcpWaitingHandler {
+    async fn plan_initial_waits(
+        &self,
+        caller: &impromptu_store::Caller,
+        node_id: &str,
+        targets: &[String],
+    ) -> Result<impromptu_agents::PlannedWaitOps, String> {
+        let store = Arc::clone(&self.0);
+        let req = serde_json::json!({
+            "op": "plan_initial",
+            "caller": caller.principal,
+            "node_id": node_id,
+            "targets": targets,
+        });
+        let val = tokio::task::spawn_blocking(move || {
+            impromptu_swarm::waiting::handle_agent_waiting_rpc(store.as_ref(), req)
+        })
+        .await
+        .map_err(|e| format!("waiting plan task failed: {e}"))??;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    async fn set_waiting_on(
+        &self,
+        _store: &Arc<dyn impromptu_store::StoreBackend>,
+        caller: &impromptu_store::Caller,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let store = Arc::clone(&self.0);
+        let req = serde_json::json!({
+            "op": "set",
+            "caller": caller.principal,
+            "request": request,
+        });
+        tokio::task::spawn_blocking(move || {
+            impromptu_swarm::waiting::handle_agent_waiting_rpc(store.as_ref(), req)
+        })
+        .await
+        .map_err(|e| format!("waiting set task failed: {e}"))?
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+struct PreparedRuntimeSpawn {
+    runtime_id: String,
+    spec: impromptu_core::plugin::PluginSpec,
+    config_override: Option<serde_json::Value>,
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+fn prepare_runtime_spawn_spec(
+    provider: &str,
+    spec: &impromptu_core::plugin::PluginSpec,
+    secret_store: &impromptu_services::secrets::SecretStore,
+) -> Result<PreparedRuntimeSpawn, String> {
+    let scoped_secrets = resolve_provider_scoped_secrets(provider, spec, secret_store)?;
+    let is_derived_acp = derived_acp_preset_binary_key(provider).is_some();
+    if is_derived_acp || provider == ACP_RUNTIME_ID {
+        let mut cfg_map = translate_acp_provider_config(provider, spec)?;
+        #[cfg(feature = "pkg-acp")]
+        if provider == ACP_RUNTIME_ID {
+            let has_preset = cfg_map
+                .get("preset")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_command = cfg_map
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_preset && !has_command {
+                let probe_secrets =
+                    resolve_provider_scoped_secrets(provider, spec, secret_store)?;
+                let rt = impromptu_acp::AcpRuntime::new()?.with_scoped_secrets(probe_secrets)?;
+                rt.apply_config_value(
+                    &serde_json::Value::Object(cfg_map.clone()),
+                    "plugins.acp",
+                )?;
+                let setup =
+                    impromptu_acp::manifest_setup_from_toml(impromptu_acp::ACP_PLUGIN_TOML)?;
+                let report = rt.setup_report(&setup, &rt.search_dirs());
+                if let Some(chosen) = report
+                    .presets
+                    .iter()
+                    .find(|p| p.installed && p.mode != "none")
+                    .or_else(|| report.presets.iter().find(|p| p.installed))
+                {
+                    cfg_map.insert(
+                        "preset".to_string(),
+                        serde_json::Value::String(chosen.preset.clone()),
+                    );
+                }
+            }
+        }
+        let cfg_val = serde_json::Value::Object(cfg_map);
+        let mut spawn_spec = spec.clone();
+        spawn_spec.name = ACP_RUNTIME_ID.to_string();
+        spawn_spec.config = cfg_val.clone();
+        spawn_spec.group_configs.clear();
+        spawn_spec.group_config_error = None;
+        if is_derived_acp {
+            spawn_spec.groups.clear();
+            spawn_spec.config_schema = None;
+        }
+        spawn_spec.scoped_secrets = scoped_secrets;
+        return Ok(PreparedRuntimeSpawn {
+            runtime_id: ACP_RUNTIME_ID.to_string(),
+            spec: spawn_spec,
+            config_override: Some(cfg_val),
+        });
+    }
+    let mut spawn_spec = spec.clone();
+    spawn_spec.scoped_secrets = scoped_secrets;
+    Ok(PreparedRuntimeSpawn {
+        runtime_id: provider.to_string(),
+        spec: spawn_spec,
+        config_override: None,
+    })
+}
+
+/// Lightweight `core::rpc` v1 host managing embedded and OOP `[contracts] agent_runtime = 1`
+/// plugin handles for [`impromptu_agents::AgentCoordinator`], forwarding `agent.event`
+/// notifications and reaping every child cleanly on [`Self::shutdown`].
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+struct BuiltinAgentRuntimeHost {
+    handles: std::sync::Mutex<
+        std::collections::BTreeMap<String, Arc<impromptu_core::plugin::PluginChildHandle>>,
+    >,
+    closed: std::sync::atomic::AtomicBool,
+    session_opens_ok: std::sync::atomic::AtomicU64,
+    session_opens_err: std::sync::atomic::AtomicU64,
+    session_opens_inflight: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+impl BuiltinAgentRuntimeHost {
+    fn new() -> Self {
+        Self {
+            handles: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            session_opens_ok: std::sync::atomic::AtomicU64::new(0),
+            session_opens_err: std::sync::atomic::AtomicU64::new(0),
+            session_opens_inflight: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    async fn spawn_runtime(
+        &self,
+        provider: &str,
+        spec: &impromptu_core::plugin::PluginSpec,
+        event_router: &impromptu_agents::AgentEventRouter,
+        agent_id: &str,
+    ) -> Result<(String, Option<serde_json::Value>), String> {
+        use impromptu_core::plugin::{spawn_register_and_filter, EmitInbox, HostBridges};
+        use std::sync::atomic::Ordering;
+
+        if self.closed.load(Ordering::Acquire) {
+            return Err("agent runtime host is shutting down".to_string());
+        }
+        let provider_owned = provider.to_string();
+        let spec_owned = spec.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let secret_store = impromptu_services::secrets::SecretStore::default_host();
+            let _ = secret_store.warm_redaction_registry();
+            prepare_runtime_spawn_spec(&provider_owned, &spec_owned, &secret_store)
+        })
+        .await
+        .map_err(|e| format!("prepare runtime '{provider}' task failed: {e}"))??;
+
+        let runtime_id = prepared.runtime_id;
+        let expected_rid = runtime_id.clone();
+        let router = event_router.clone();
+        let bridges = HostBridges {
+            store: None,
+            emit_router: None,
+            extra_rpcs: Some(Arc::new(move |reg, _spec| {
+                let router = router.clone();
+                let expected_rid = expected_rid.clone();
+                reg.register_notify(
+                    impromptu_agents::wire::NOTIFY_AGENT_EVENT.to_string(),
+                    move |params: serde_json::Value| {
+                        let router = router.clone();
+                        let expected_rid = expected_rid.clone();
+                        async move {
+                            let claimed =
+                                params.get("runtime_id").and_then(serde_json::Value::as_str);
+                            if claimed != Some(expected_rid.as_str()) {
+                                return Ok(());
+                            }
+                            if let Err(err) = router.dispatch_value(params).await {
+                                eprintln!(
+                                    "[plugin:{expected_rid}] ignored agent.event: {}",
+                                    impromptu_core::redact::redact_secrets(&err)
+                                );
+                            }
+                            Ok(())
+                        }
+                    },
+                )?;
+                Ok(())
+            })),
+            validate_hello: None,
+        };
+        let prep = spawn_register_and_filter(
+            prepared.spec,
+            agent_id,
+            EmitInbox::default(),
+            bridges,
+            Some((AGENT_RUNTIME_SHUTDOWN_GRACE, AGENT_RUNTIME_TERM_GRACE)),
+            |_| Ok(()),
+        )
+        .await?;
+        let handle = prep
+            .handle
+            .ok_or_else(|| format!("agent runtime '{provider}' returned no plugin handle"))?;
+        let (replaced, reject_new) = {
+            let mut guard = impromptu_core::lock_or_recover(&self.handles);
+            if self.closed.load(Ordering::Acquire) {
+                (None, true)
+            } else {
+                (guard.insert(runtime_id.clone(), Arc::clone(&handle)), false)
+            }
+        };
+        if reject_new {
+            handle
+                .shutdown_with_timeouts(
+                    "host_shutdown",
+                    AGENT_RUNTIME_SHUTDOWN_GRACE,
+                    AGENT_RUNTIME_TERM_GRACE,
+                )
+                .await;
+            return Err("agent runtime host is shutting down".to_string());
+        }
+        if let Some(old) = replaced {
+            old.shutdown_with_timeouts(
+                "runtime_replaced",
+                AGENT_RUNTIME_SHUTDOWN_GRACE,
+                AGENT_RUNTIME_TERM_GRACE,
+            )
+            .await;
+        }
+        Ok((runtime_id, prepared.config_override))
+    }
+
+    fn is_runtime_alive(&self, runtime_id: &str) -> bool {
+        impromptu_core::lock_or_recover(&self.handles)
+            .get(runtime_id)
+            .is_some_and(|h| h.is_alive())
+    }
+
+    fn runtime_exit_summary(&self, runtime_id: &str) -> String {
+        impromptu_core::lock_or_recover(&self.handles)
+            .get(runtime_id)
+            .map_or_else(
+                || format!("runtime '{runtime_id}' missing"),
+                |h| h.exit_error_summary(),
+            )
+    }
+
+    fn session_open_counts(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.session_opens_ok.load(Ordering::Acquire),
+            self.session_opens_err.load(Ordering::Acquire),
+            self.session_opens_inflight.load(Ordering::Acquire),
+        )
+    }
+
+    async fn shutdown(&self) {
+        let handles: Vec<Arc<impromptu_core::plugin::PluginChildHandle>> = {
+            let mut guard = impromptu_core::lock_or_recover(&self.handles);
+            self.closed.store(true, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for handle in handles {
+            handle
+                .shutdown_with_timeouts(
+                    "host_shutdown",
+                    AGENT_RUNTIME_SHUTDOWN_GRACE,
+                    AGENT_RUNTIME_TERM_GRACE,
+                )
+                .await;
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+#[async_trait::async_trait]
+impl impromptu_agents::RpcAgentRuntimeCaller for BuiltinAgentRuntimeHost {
+    async fn call_runtime_rpc(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use std::sync::atomic::Ordering;
+        let handle = impromptu_core::lock_or_recover(&self.handles)
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| format!("agent runtime '{plugin_id}' is not running"))?;
+        let is_open = method == impromptu_agents::wire::METHOD_RUNTIME_SESSION_OPEN;
+        if is_open {
+            self.session_opens_inflight.fetch_add(1, Ordering::AcqRel);
+        }
+        let res = handle
+            .call_raw(method, params, Some(AGENT_RUNTIME_RPC_TIMEOUT))
+            .await;
+        if is_open {
+            if res.is_ok() {
+                self.session_opens_ok.fetch_add(1, Ordering::AcqRel);
+            } else {
+                self.session_opens_err.fetch_add(1, Ordering::AcqRel);
+            }
+            self.session_opens_inflight.fetch_sub(1, Ordering::AcqRel);
+        }
+        res
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents",
+    feature = "pkg-turn"
+))]
+async fn sync_enabled_agent_runtimes(
+    host: &Arc<BuiltinAgentRuntimeHost>,
+    coordinator: &Arc<impromptu_agents::AgentCoordinator>,
+    cfg_path: Option<&Path>,
+    agent_id: &str,
+    shutdown: &tokio_util::sync::CancellationToken,
+) {
+    let cfg_owned = cfg_path.filter(|p| p.is_file()).map(Path::to_path_buf);
+    let discovered = match tokio::task::spawn_blocking(move || {
+        let cfg_p = cfg_owned.as_deref();
+        let specs = discover_provider_specs(cfg_p, None);
+        let root = impromptu_services::plugin_setup::load_merged_config_root(cfg_p, None);
+        (specs, root)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("[imp agent] agent runtime discovery task failed: {err}");
+            return;
+        }
+    };
+    let (specs, root_res) = discovered;
+    let mut selected: Vec<(String, impromptu_core::plugin::PluginSpec)> = Vec::new();
+    let mut fallback_acp: Option<(String, impromptu_core::plugin::PluginSpec)> = None;
+    let mut has_direct_acp = false;
+    for (name, (spec, enabled)) in specs {
+        if !enabled || !spec.contracts.contains_key(CONTRACT_AGENT_RUNTIME_NAME) {
+            continue;
+        }
+        if derived_acp_preset_binary_key(&name).is_some() {
+            if fallback_acp.is_none() {
+                fallback_acp = Some((name, spec));
+            }
+            continue;
+        }
+        if name == ACP_RUNTIME_ID {
+            has_direct_acp = true;
+        }
+        selected.push((name, spec));
+    }
+    if !has_direct_acp {
+        if let Some(entry) = fallback_acp {
+            selected.push(entry);
+        }
+    }
+    if selected.is_empty() || shutdown.is_cancelled() {
+        return;
+    }
+    let mut runtime_ids = Vec::with_capacity(selected.len());
+    let mut overrides = std::collections::BTreeMap::new();
+    for (provider, spec) in selected {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        match host
+            .spawn_runtime(&provider, &spec, coordinator.event_router(), agent_id)
+            .await
+        {
+            Ok((rid, cfg_ov)) => {
+                if let Some(ov) = cfg_ov {
+                    overrides.insert(rid.clone(), ov);
+                }
+                runtime_ids.push(rid);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[imp agent] failed to start agent runtime '{provider}': {}",
+                    impromptu_core::redact::redact_secrets(&err)
+                );
+            }
+        }
+    }
+    if runtime_ids.is_empty() || shutdown.is_cancelled() {
+        return;
+    }
+    let caller: Arc<dyn impromptu_agents::RpcAgentRuntimeCaller> = host.clone();
+    let warnings = coordinator.sync_rpc_runtimes(&runtime_ids, caller).await;
+    for w in warnings {
+        eprintln!("[imp agent] agent runtime sync: {}", impromptu_core::redact::redact_secrets(&w));
+    }
+    if let Ok(Some(root)) = root_res {
+        if let Ok(mut cfg) =
+            impromptu_agents::AgentsConfigSet::from_root_value(&serde_json::Value::Object(root))
+        {
+            for (rid, ov) in overrides {
+                cfg.plugin_enabled.insert(rid.clone(), true);
+                cfg.plugin_configs.insert(rid, ov);
+            }
+            let reg = coordinator.registry();
+            cfg.agents
+                .retain(|_, prof| !prof.enabled || reg.runtime(&prof.runtime).is_some());
+            if cfg.coordinator.default_agent.as_deref().is_some_and(|def| {
+                !cfg.agents.contains_key(def) && reg.runtime(def).is_none()
+            }) {
+                cfg.coordinator.default_agent = None;
+            }
+            // `LeadSupervisor` owns the dedicated standing `lead` child (with host-authorized
+            // `delegated_tags`); do not auto-deploy `agent:lead` over the HTTP peer session.
+            cfg.deployments.clear();
+            if let Err(err) = coordinator.apply_config(cfg) {
+                eprintln!(
+                    "[imp agent] agent runtime config warning: {}",
+                    impromptu_core::redact::redact_secrets(&err.to_string())
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+fn normalize_runtime_model(provider: &str, raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix(provider)
+        .and_then(|rest| rest.strip_prefix(['/', ':']))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    if derived_acp_preset_binary_key(provider).is_some() && stripped == "default" {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+fn build_standing_lead_config(
+    provider: &str,
+    runtime_id: &str,
+    merged_root: Option<&serde_json::Map<String, serde_json::Value>>,
+    config_override: Option<serde_json::Value>,
+    model_override: Option<&str>,
+) -> Result<(impromptu_agents::AgentsConfigSet, Option<String>), String> {
+    let mut cfg = match merged_root {
+        Some(root) => {
+            impromptu_agents::AgentsConfigSet::from_root_value(&serde_json::Value::Object(
+                root.clone(),
+            ))
+            .map_err(|e| e.to_string())?
+        }
+        None => impromptu_agents::AgentsConfigSet::default(),
+    };
+    cfg.plugin_enabled.insert(runtime_id.to_string(), true);
+    if let Some(ov) = config_override {
+        cfg.plugin_configs.insert(runtime_id.to_string(), ov);
+    }
+    let cfg_model = merged_root.and_then(|root| {
+        let tbl = root.get("plugins")?.get(provider)?;
+        tbl.get("default_model")
+            .or_else(|| tbl.get("model"))
+            .and_then(serde_json::Value::as_str)
+    });
+    let normalized_model = normalize_runtime_model(provider, model_override.or(cfg_model));
+    let allowed_caps = cfg.coordinator.allowed_mcp_capabilities.clone();
+
+    cfg.agents.retain(|aid, prof| {
+        prof.runtime == runtime_id || (aid == "lead" && prof.runtime == provider)
+    });
+    let lead_agent_id = if let Some(prof) = cfg.agents.get_mut("lead") {
+        prof.runtime = runtime_id.to_string();
+        prof.enabled = true;
+        if normalized_model.is_some() {
+            prof.model.clone_from(&normalized_model);
+        }
+        if prof.mcp_capabilities.is_none() {
+            prof.mcp_capabilities = Some(allowed_caps);
+        }
+        "lead".to_string()
+    } else {
+        let aid = format!("lead-{provider}");
+        cfg.agents.insert(
+            aid.clone(),
+            impromptu_agents::AgentProfileConfig {
+                runtime: runtime_id.to_string(),
+                enabled: true,
+                display_name: Some("Lead".to_string()),
+                model: normalized_model.clone(),
+                mcp_capabilities: Some(allowed_caps),
+                isolation: Some(impromptu_agents::wire::SessionIsolation::Shared),
+                ..Default::default()
+            },
+        );
+        aid
+    };
+    if cfg
+        .coordinator
+        .default_agent
+        .as_deref()
+        .is_some_and(|def| !cfg.agents.contains_key(def) && def != runtime_id)
+    {
+        cfg.coordinator.default_agent = None;
+    }
+    let effective_model = cfg.agents.get(&lead_agent_id).and_then(|p| p.model.clone());
+
+    let deploy = match cfg.deployments.remove("lead") {
+        Some(mut existing)
+            if existing.principal == "lead" && cfg.agents.contains_key(&existing.agent_id) =>
+        {
+            if !existing.handles.iter().any(|h| h == "role:lead") {
+                existing.handles.push("role:lead".to_string());
+            }
+            existing
+        }
+        _ => impromptu_agents::StandingDeployConfig {
+            name: "lead".to_string(),
+            agent_id: lead_agent_id,
+            principal: "lead".to_string(),
+            handles: vec!["role:lead".to_string(), "type:lead".to_string()],
+            leads: Vec::new(),
+            cwd: None,
+            restart: impromptu_agents::StandingRestartPolicy::default(),
+            stop_grace_secs: Some(3),
+            max_consecutive_failures: None,
+        },
+    };
+    cfg.deployments.clear();
+    cfg.deployments.insert("lead".to_string(), deploy);
+    Ok((cfg, effective_model))
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+fn stamp_lead_actor_pid(store: &impromptu_store::Store, pid: u32) -> Result<(), String> {
+    use impromptu_store::{Caller, CommitError, CommitOp, Precondition};
+    let caller = Caller::agent("lead")?;
+    for _ in 0..8 {
+        let Some(node) = store.node_get("agent:lead")?.filter(|n| !n.deleted) else {
+            return Err("standing lead actor 'agent:lead' missing after startup".to_string());
+        };
+        let mut body = match node.body {
+            serde_json::Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        let meta = body
+            .entry("meta".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !meta.is_object() {
+            *meta = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("pid".to_string(), serde_json::json!(pid));
+        }
+        // Empty `tags` preserves existing tags (including `role:lead`) on `PutNode`.
+        let res = store.commit_as(
+            &caller,
+            &[Precondition::NodeVersion {
+                id: "agent:lead".to_string(),
+                expected: node.version,
+            }],
+            &[CommitOp::PutNode {
+                id: Some("agent:lead".to_string()),
+                tags: Vec::new(),
+                owner: node.owner,
+                body: serde_json::Value::Object(body),
+            }],
+        );
+        match res {
+            Ok(_) => return Ok(()),
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(format!("failed to record agent:lead pid: {e}")),
+        }
+    }
+    Err("CAS contention recording agent:lead pid".to_string())
+}
+
+/// Runs a dedicated supervised `agent:lead` process backed by an `agent_runtime = 1` provider
+/// (`claude`, `codex`, `acp`, or derived `agy`/`opencode`/`muse`) against the host-opened local
+/// SQLite store so `StandingSupervisor` can register `role:lead` via `delegated_tags` and shut
+/// down every runtime child cleanly on `SIGTERM`/`SIGINT`.
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+pub(crate) async fn run_supervised_standing_lead(
+    provider: &str,
+    store_path: &Path,
+    cfg_path: Option<&Path>,
+    model_override: Option<&str>,
+    output_format: crate::cli::OutputFormat,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    // Arm SIGINT/SIGTERM synchronously before opening the runtime or printing `app.start`.
+    let sig_fut = crate::runtime::wait_shutdown_signal();
+    tokio::pin!(sig_fut);
+
+    let cfg_owned = cfg_path.filter(|p| p.is_file()).map(Path::to_path_buf);
+    let provider_owned = provider.to_string();
+    let cfg_for_load = cfg_owned.clone();
+    let (spec, merged_root) = tokio::task::spawn_blocking(move || {
+        let cfg_p = cfg_for_load.as_deref();
+        let root = impromptu_services::plugin_setup::load_merged_config_root(cfg_p, None)?;
+        let mut specs = discover_provider_specs(cfg_p, None);
+        let (spec, enabled) = specs
+            .remove(&provider_owned)
+            .ok_or_else(|| format!("unknown agent_runtime provider '{provider_owned}'"))?;
+        if !spec.contracts.contains_key(CONTRACT_AGENT_RUNTIME_NAME) {
+            return Err(format!(
+                "provider '{provider_owned}' does not declare [contracts] agent_runtime"
+            ));
+        }
+        if !enabled {
+            return Err(format!("agent_runtime provider '{provider_owned}' is disabled"));
+        }
+        Ok::<_, String>((spec, root))
+    })
+    .await
+    .map_err(|e| format!("load standing lead config task failed: {e}"))??;
+
+    let server_auth =
+        impromptu_store::StoreServerAuth::from_env().with_config_path(cfg_owned.clone());
+    let store = Arc::new(
+        open_sqlite_http_store(store_path.to_string_lossy().into_owned(), false, server_auth)
+            .await?,
+    );
+    let store_for_coord = Arc::clone(&store);
+    let coordinator = tokio::task::spawn_blocking(move || {
+        let caller = impromptu_store::Caller::agent("lead")?;
+        impromptu_agents::AgentCoordinator::new(store_for_coord, caller).map(Arc::new)
+    })
+    .await
+    .map_err(|e| format!("init AgentCoordinator task failed: {e}"))??;
+    coordinator.set_waiting_handler(Arc::new(SwarmMcpWaitingHandler(Arc::clone(&store))));
+
+    let host = Arc::new(BuiltinAgentRuntimeHost::new());
+    let (runtime_id, config_override) = host
+        .spawn_runtime(provider, &spec, coordinator.event_router(), "lead")
+        .await?;
+
+    let caller: Arc<dyn impromptu_agents::RpcAgentRuntimeCaller> = host.clone();
+    let sync_warnings = coordinator
+        .sync_rpc_runtimes(std::slice::from_ref(&runtime_id), caller)
+        .await;
+    if coordinator.registry().runtime(&runtime_id).is_none() {
+        host.shutdown().await;
+        let detail = if sync_warnings.is_empty() {
+            "runtime did not register".to_string()
+        } else {
+            sync_warnings.join("; ")
+        };
+        return Err(format!(
+            "failed to register agent runtime '{provider}' ({runtime_id}): {}",
+            impromptu_core::redact::redact_secrets(&detail)
+        ));
+    }
+
+    let (cfg_set, effective_model) = match build_standing_lead_config(
+        provider,
+        &runtime_id,
+        merged_root.as_ref(),
+        config_override,
+        model_override,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            host.shutdown().await;
+            return Err(err);
+        }
+    };
+    let deployments = cfg_set.deployments.clone();
+    if let Err(err) = coordinator.apply_config(cfg_set) {
+        host.shutdown().await;
+        return Err(format!("invalid standing lead config for '{provider}': {err}"));
+    }
+
+    let default_cwd = std::env::current_dir().ok().or_else(|| {
+        let dir = impromptu_core::config::state_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
+    });
+    let standing = impromptu_agents::StandingSupervisor::new(
+        Arc::clone(&coordinator),
+        impromptu_agents::StandingSupervisorConfig {
+            poll_interval: STANDING_LEAD_POLL_INTERVAL,
+            close_timeout: STANDING_LEAD_CLOSE_TIMEOUT,
+            default_cwd,
+            config_dir: config_parent_dir(cfg_owned.as_deref()),
+            ..Default::default()
+        },
+    );
+    let wake_loop = coordinator.spawn_cron_wake_loop(std::time::Duration::from_secs(2));
+    let rec_warnings = standing.reconcile(&deployments).await;
+
+    let run_result: Result<(), String> = async {
+        if standing.statuses().is_empty() {
+            let detail = if rec_warnings.is_empty() {
+                "no standing deployment started".to_string()
+            } else {
+                rec_warnings.join("; ")
+            };
+            return Err(format!("standing lead '{provider}' failed to deploy: {detail}"));
+        }
+
+        let deadline = std::time::Instant::now() + STANDING_LEAD_READY_TIMEOUT;
+        let mut ready_tick = tokio::time::interval(std::time::Duration::from_millis(25));
+        ready_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let ready_session = loop {
+            tokio::select! {
+                biased;
+                () = &mut sig_fut => return Ok(()),
+                _ = ready_tick.tick() => {
+                    if !host.is_runtime_alive(&runtime_id) {
+                        return Err(format!(
+                            "agent runtime '{provider}' exited during startup: {}",
+                            impromptu_core::redact::redact_secrets(&host.runtime_exit_summary(&runtime_id))
+                        ));
+                    }
+                    let (opens_ok, opens_err, opens_inflight) = host.session_open_counts();
+                    let status = standing.statuses().into_iter().next();
+                    if let Some(ref st) = status {
+                        if st.manually_stopped {
+                            break st.session_id.clone();
+                        }
+                        if opens_ok > 0
+                            && st.session_id.is_some()
+                            && st.runtime_session_id.is_some()
+                            && !st.retry_blocked
+                        {
+                            break st.session_id.clone();
+                        }
+                        if st.retry_blocked
+                            || (opens_err > 0
+                                && opens_ok == 0
+                                && opens_inflight == 0
+                                && st.consecutive_failures > 0)
+                        {
+                            let diag = st
+                                .last_diagnostic
+                                .as_deref()
+                                .unwrap_or("session open failed");
+                            return Err(format!(
+                                "standing lead '{provider}' failed to open session: {}",
+                                impromptu_core::redact::redact_secrets(diag)
+                            ));
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let diag = status
+                            .and_then(|s| s.last_diagnostic)
+                            .unwrap_or_else(|| "waiting for session_open".to_string());
+                        return Err(format!(
+                            "timed out starting standing lead '{provider}': {}",
+                            impromptu_core::redact::redact_secrets(&diag)
+                        ));
+                    }
+                }
+            }
+        };
+
+        let pid = std::process::id();
+        let store_for_pid = Arc::clone(&store);
+        tokio::task::spawn_blocking(move || stamp_lead_actor_pid(&store_for_pid, pid))
+            .await
+            .map_err(|e| format!("stamp agent:lead pid task failed: {e}"))??;
+
+        match output_format {
+            crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "app.start",
+                        "principal": "lead",
+                        "role": "lead",
+                        "provider": provider,
+                        "runtime": runtime_id,
+                        "model": effective_model,
+                        "session_id": ready_session,
+                        "pid": pid,
+                    })
+                );
+            }
+            crate::cli::OutputFormat::Text => {
+                println!("standing lead ready (provider={provider}, runtime={runtime_id}, pid={pid})");
+            }
+        }
+        let _ = std::io::stdout().flush();
+
+        let mut health = tokio::time::interval(std::time::Duration::from_millis(250));
+        health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut sig_fut => return Ok(()),
+                _ = health.tick() => {
+                    if !host.is_runtime_alive(&runtime_id) {
+                        return Err(format!(
+                            "agent runtime '{provider}' exited unexpectedly: {}",
+                            impromptu_core::redact::redact_secrets(&host.runtime_exit_summary(&runtime_id))
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    .await;
+
+    standing.shutdown().await;
+    wake_loop.shutdown().await;
+    host.shutdown().await;
+    let store_for_off = Arc::clone(&store);
+    let my_pid = u64::from(std::process::id());
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(node) = store_for_off.node_get("agent:lead").ok().flatten() else {
+            return;
+        };
+        if node.deleted || node.has_tag("offline") {
+            return;
+        }
+        let recorded_pid = node
+            .body
+            .pointer("/meta/pid")
+            .and_then(serde_json::Value::as_u64);
+        if recorded_pid.is_some_and(|p| p != 0 && p != my_pid) {
+            return;
+        }
+        impromptu_swarm::mark_actor_offline(store_for_off.as_ref(), "lead");
+    })
+    .await;
+    run_result
+}
+
+#[cfg(all(
+    test,
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+mod standing_lead_config_tests {
+    use super::{build_standing_lead_config, normalize_runtime_model, translate_acp_provider_config};
+    use impromptu_core::plugin::PluginSpec;
+    use serde_json::json;
+
+    #[test]
+    fn translates_derived_acp_presets_and_strips_preset_only_keys() {
+        for (provider, expected_bin_key) in [
+            ("agy", "agy_binary_path"),
+            ("opencode", "opencode_binary_path"),
+            ("muse", "muse_binary_path"),
+        ] {
+            let spec = PluginSpec {
+                name: provider.to_string(),
+                config: json!({
+                    "enabled": true,
+                    "binary_path": format!("/opt/bin/{provider}"),
+                    "model": "custom-model",
+                    "credential_mode": "cli_login",
+                    "extra_args": ["--quiet"],
+                }),
+                ..Default::default()
+            };
+            let mapped = translate_acp_provider_config(provider, &spec).unwrap();
+            assert_eq!(mapped.get("preset"), Some(&json!(provider)));
+            assert_eq!(
+                mapped.get(expected_bin_key),
+                Some(&json!(format!("/opt/bin/{provider}")))
+            );
+            assert!(!mapped.contains_key("binary_path"));
+            assert!(!mapped.contains_key("model"));
+            assert!(!mapped.contains_key("enabled"));
+            assert_eq!(mapped.get("credential_mode"), Some(&json!("cli_login")));
+            assert_eq!(mapped.get("extra_args"), Some(&json!(["--quiet"])));
+        }
+    }
+
+    #[test]
+    fn builds_isolated_standing_lead_config_for_derived_acp_and_normalizes_model() {
+        assert_eq!(normalize_runtime_model("claude", Some("claude/sonnet")).as_deref(), Some("sonnet"));
+        assert_eq!(normalize_runtime_model("codex", Some("codex:gpt-5.4")).as_deref(), Some("gpt-5.4"));
+        assert_eq!(normalize_runtime_model("agy", Some("agy/default")), None);
+        assert_eq!(
+            normalize_runtime_model("agy", Some("agy/gemini-2.5-pro")).as_deref(),
+            Some("gemini-2.5-pro")
+        );
+
+        let root = json!({
+            "plugins": {
+                "acp": { "enabled": false, "command": "/unrelated/custom-acp" },
+                "agy": { "enabled": true, "model": "gemini-2.5-pro" }
+            }
+        });
+        let ov = json!({ "preset": "agy", "agy_binary_path": "/opt/bin/agy" });
+        let (cfg, model) =
+            build_standing_lead_config("agy", "acp", root.as_object(), Some(ov.clone()), None)
+                .unwrap();
+        assert_eq!(model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(cfg.plugin_enabled.get("acp"), Some(&true));
+        assert_eq!(cfg.plugin_configs.get("acp"), Some(&ov));
+        let deploy = cfg.deployments.get("lead").unwrap();
+        assert_eq!(deploy.agent_id, "lead-agy");
+        assert_eq!(deploy.principal, "lead");
+        assert!(deploy.handles.iter().any(|h| h == "role:lead"));
+        let prof = cfg.agents.get("lead-agy").unwrap();
+        assert_eq!(prof.runtime, "acp");
+        assert_eq!(
+            prof.isolation,
+            Some(impromptu_agents::wire::SessionIsolation::Shared)
+        );
+        assert!(prof
+            .mcp_capabilities
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|k| k == "store") && c.iter().any(|k| k == "tasks")));
     }
 }
 
