@@ -2096,28 +2096,57 @@ mod tests {
         assert_eq!(ro_child.mode, TokenAccessMode::Ro);
     }
 
+    fn make_test_app_state(
+        store: Store,
+        scoped_tokens: ScopedTokenStore,
+        invites: crate::invites::InviteStore,
+    ) -> AppState {
+        use crate::config::{ServerRole, StoreHttpConfig};
+        use std::sync::{atomic::AtomicU16, Arc};
+        let config = StoreHttpConfig::default();
+        AppState {
+            store,
+            server_auth: StoreServerAuth::default().with_multi_user(true),
+            auth_backend: Arc::new(crate::auth::DigestTokenAuthBackend::new("inst_unscoped")),
+            device_auth: None,
+            scoped_tokens,
+            invites,
+            tailscale_bin: None,
+            bound_port: Arc::new(AtomicU16::new(0)),
+            op_renew_handler: None,
+            exchange_secret: [0x11u8; 32],
+            scope_token_secret: Arc::new(zeroize::Zeroizing::new([0x22u8; 32])),
+            role: ServerRole::store(),
+            display_name: None,
+            server_version: "test".into(),
+            min_protocol_version: 1,
+            extra_capabilities: Arc::new(Vec::new()),
+            boot_id: "boot_test".into(),
+            rev_epoch: "rev_test".into(),
+            rev_state_dir: None,
+            sse_hub: Arc::new(crate::sse::SseHub::new(16, 16)),
+            trace_hub: Arc::new(crate::traces::TraceHub::new(&config.traces)),
+            relay_hub: Arc::new(crate::relay::RelayHub::new()),
+            push: None,
+            oidc: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            config: Arc::new(config),
+        }
+    }
+
     #[tokio::test]
     async fn token_invite_and_revoke_handlers_reject_scoped_store_directly() {
-        use crate::auth::DigestTokenAuthBackend;
-        use crate::config::{ServerRole, StoreHttpConfig};
         use crate::invites::{
             handle_create_invite, handle_list_invites, handle_revoke_invite, CreateInviteInput,
             CreateInviteReq, InviteStore,
         };
-        use crate::relay::RelayHub;
         use crate::scoped_tokens::{
             handle_list_tokens, handle_mint_child_token, handle_mint_directive_token,
             handle_mint_token, handle_revoke_scoped_token, MintChildTokenReq,
             MintDirectiveTokenReq, MintTokenReq,
         };
-        use crate::sse::SseHub;
-        use crate::traces::TraceHub;
-        use axum::http::HeaderMap;
-        use axum::Json;
-        use std::sync::atomic::AtomicU16;
+        use axum::{http::HeaderMap, Json};
         use std::sync::Arc;
-        use tokio_util::sync::CancellationToken;
-        use zeroize::Zeroizing;
 
         const UNSCOPED_MSG: &str = "route is unavailable with a scope token";
 
@@ -2126,7 +2155,6 @@ mod tests {
         seed_member(backend.as_ref(), "human:bob", "member", "active");
         let store = Store::from_backend(backend.clone());
         let uid = store.sync_meta().unwrap().store_uid;
-        let config = StoreHttpConfig::default();
         let scoped_tokens =
             ScopedTokenStore::in_memory("inst_unscoped", &uid, ScopedTokenConfig::default())
                 .unwrap();
@@ -2146,34 +2174,7 @@ mod tests {
                 created_by: "human:alice".into(),
             })
             .unwrap();
-        let state = AppState {
-            store: store.clone(),
-            server_auth: StoreServerAuth::default().with_multi_user(true),
-            auth_backend: Arc::new(DigestTokenAuthBackend::new("inst_unscoped")),
-            device_auth: None,
-            scoped_tokens: scoped_tokens.clone(),
-            invites: invites.clone(),
-            tailscale_bin: None,
-            bound_port: Arc::new(AtomicU16::new(0)),
-            op_renew_handler: None,
-            exchange_secret: [0x11u8; 32],
-            scope_token_secret: Arc::new(Zeroizing::new([0x22u8; 32])),
-            role: ServerRole::store(),
-            display_name: None,
-            server_version: "test".into(),
-            min_protocol_version: 1,
-            extra_capabilities: Arc::new(Vec::new()),
-            boot_id: "boot_test".into(),
-            rev_epoch: "rev_test".into(),
-            rev_state_dir: None,
-            sse_hub: Arc::new(SseHub::new(16, 16)),
-            trace_hub: Arc::new(TraceHub::new(&config.traces)),
-            relay_hub: Arc::new(RelayHub::new()),
-            push: None,
-            oidc: None,
-            shutdown: CancellationToken::new(),
-            config: Arc::new(config),
-        };
+        let state = make_test_app_state(store.clone(), scoped_tokens.clone(), invites.clone());
         let session =
             StoreSessionAuth::for_principal(state.server_auth.clone(), "human:alice").unwrap();
         let auth = AuthContext {
@@ -2286,5 +2287,200 @@ mod tests {
             lookup_store_member_row(backend.as_ref(), "human:bob").unwrap(),
             Some(("member".into(), "active".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_token_device_scope_ratchet_and_direct_ceiling_guards() {
+        use crate::device_auth::DeviceScope;
+        use crate::scoped_tokens::handle_list_tokens;
+        use std::sync::{atomic::{AtomicI64, Ordering}, Arc};
+        use TokenAccessMode::{Ro, Rw};
+
+        let now = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let clock_ref = Arc::clone(&now);
+        let be = Arc::new(MemoryBackend::new());
+        seed_member(be.as_ref(), "human:alice", "owner", "active");
+        seed_member(be.as_ref(), "human:bob", "member", "active");
+        let store = Store::from_backend(be.clone());
+        let uid = store.sync_meta().unwrap().store_uid;
+        let st = ScopedTokenStore::in_memory_with_clock(
+            "inst_ceil",
+            &uid,
+            ScopedTokenConfig::default(),
+            Arc::new(move || clock_ref.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        let auth_tok = |tok: &str| {
+            let (st, cred) = (st.clone(), AuthCredential::Bearer(tok.to_string().into()));
+            async move { st.authenticate(&cred).await }
+        };
+        let ctx = |mu: bool| TokenStoreCtx {
+            backend: be.as_ref(),
+            live_store_uid: &uid,
+            server_multi_user: mu,
+        };
+
+        // HumanAccess (incl. mixed-case stored role) and ChildAgentAccess device_scope mapping.
+        for (role, mode, exp_scope, exp_ds, exp_ceil) in [
+            ("owner", Rw, AuthScope::Owner, DeviceScope::Owner, false),
+            ("owner", Ro, AuthScope::ReadOnly, DeviceScope::ReadOnly, true),
+            ("admin", Rw, AuthScope::Peer, DeviceScope::Full, false),
+            ("admin", Ro, AuthScope::ReadOnly, DeviceScope::ReadOnly, true),
+            ("member", Rw, AuthScope::Peer, DeviceScope::Peer, true),
+            ("member", Ro, AuthScope::ReadOnly, DeviceScope::ReadOnly, true),
+            ("guest", Rw, AuthScope::ReadOnly, DeviceScope::ReadOnly, true),
+        ] {
+            let p = st.issue_member_tokens("human:alice", role, mode, None).unwrap();
+            if role == "admin" && mode == Rw {
+                let mut g = lock_or_recover(&st.inner.state);
+                g.db.families.iter_mut().find(|f| f.family_id == p.family_id).unwrap().role =
+                    " ADMIN ".into();
+            }
+            let id = auth_tok(&p.access_token).await.unwrap();
+            assert_eq!((id.scope, id.device_scope), (exp_scope, Some(exp_ds)), "{role}/{mode:?}");
+            assert_eq!(id.has_peer_or_ro_ceiling(), exp_ceil, "{role}/{mode:?}");
+            assert!(!id.from_device_auth && id.is_scoped_token, "{role}/{mode:?}");
+        }
+        let own_p = st.issue_member_tokens("human:alice", "owner", Rw, None).unwrap();
+        let own_id = auth_tok(&own_p.access_token).await.unwrap();
+        for (mode, exp_scope, exp_ds) in [
+            (Rw, AuthScope::Peer, DeviceScope::Peer),
+            (Ro, AuthScope::ReadOnly, DeviceScope::ReadOnly),
+        ] {
+            let ch = st.mint_child_agent_token(ctx(true), &own_id, "w1", Some(mode), None).unwrap();
+            let cid = auth_tok(&ch.access_token).await.unwrap();
+            assert_eq!((cid.scope, cid.device_scope, cid.from_device_auth), (exp_scope, Some(exp_ds), false));
+        }
+
+        // Demotion ratchet (owner -> admin -> owner, owner/member -> guest) and invalid fam.role.
+        seed_member(be.as_ref(), "human:alice", "admin", "active");
+        let r1 = st.refresh_member_tokens(be.as_ref(), &uid, &own_p.refresh_token, None, None).unwrap();
+        assert_eq!((r1.role.as_str(), r1.mode), ("admin", Rw));
+        for tok in [&own_p.access_token, &r1.access_token] {
+            let id = auth_tok(tok).await.unwrap();
+            assert_eq!((id.scope, id.device_scope), (AuthScope::Peer, Some(DeviceScope::Full)));
+        }
+        seed_member(be.as_ref(), "human:alice", "owner", "active");
+        let r2 = st.refresh_member_tokens(be.as_ref(), &uid, &r1.refresh_token, None, None).unwrap();
+        assert_eq!(r2.role, "admin");
+        for start in ["owner", "member"] {
+            seed_member(be.as_ref(), "human:alice", start, "active");
+            let p = st.issue_member_tokens("human:alice", start, Rw, None).unwrap();
+            let pid = auth_tok(&p.access_token).await.unwrap();
+            let ch = st.mint_child_agent_token(ctx(true), &pid, "wg", Some(Rw), None).unwrap();
+            seed_member(be.as_ref(), "human:alice", "guest", "active");
+            let rg = st.refresh_member_tokens(be.as_ref(), &uid, &p.refresh_token, None, None).unwrap();
+            assert_eq!((rg.role.as_str(), rg.mode), ("guest", Ro), "{start}");
+            let old_id = auth_tok(&p.access_token).await.unwrap();
+            assert_eq!((old_id.scope, old_id.device_scope), (AuthScope::ReadOnly, Some(DeviceScope::ReadOnly)));
+            assert_eq!(auth_tok(&ch.access_token).await.unwrap_err(), AuthError::Forbidden);
+            seed_member(be.as_ref(), "human:alice", "owner", "active");
+            let rp = st.refresh_member_tokens(be.as_ref(), &uid, &rg.refresh_token, None, None).unwrap();
+            assert_eq!((rp.role.as_str(), rp.mode), ("guest", Ro), "{start} repromo");
+        }
+        let set_role = |fid: &str, role: &str| {
+            let mut g = lock_or_recover(&st.inner.state);
+            g.db.families.iter_mut().find(|f| f.family_id == fid).unwrap().role = role.into();
+        };
+        let bad = st.issue_member_tokens("human:alice", "member", Rw, None).unwrap();
+        set_role(&bad.family_id, "wizard");
+        let err = st.refresh_member_tokens(be.as_ref(), &uid, &bad.refresh_token, None, None).unwrap_err();
+        assert_eq!((err.status, err.message.as_str()), (StatusCode::FORBIDDEN, "invalid store_members role"));
+        let reason = |fid: &str| {
+            lock_or_recover(&st.inner.state).db.families.iter()
+                .find(|f| f.family_id == fid).unwrap().revoke_reason.clone()
+        };
+        assert_eq!(reason(&bad.family_id).as_deref(), Some("invalid_member_role"));
+        // node_revoked runs before invalid stored fam.role; SingleUser !has_members preserves role.
+        let rev_be = MemoryBackend::new();
+        rev_be.commit(&[], &[CommitOp::PutNode {
+            id: Some("human:alice".into()), tags: vec!["disabled".into()],
+            owner: "store".into(), body: json!({}),
+        }]).unwrap();
+        let bad_rev = st.issue_member_tokens("human:alice", "member", Rw, None).unwrap();
+        set_role(&bad_rev.family_id, "wizard");
+        let err = st.refresh_member_tokens(&rev_be, &uid, &bad_rev.refresh_token, None, None).unwrap_err();
+        assert_eq!((err.status, err.message.as_str()), (StatusCode::FORBIDDEN, "member_revoked"));
+        assert_eq!(reason(&bad_rev.family_id).as_deref(), Some("member_revoked"));
+        let su_p = st.issue_member_tokens("human:alice", "owner", Rw, None).unwrap();
+        let su_r = st.refresh_member_tokens(&MemoryBackend::new(), &uid, &su_p.refresh_token, None, None).unwrap();
+        assert_eq!((su_r.role.as_str(), su_r.mode), ("owner", Rw));
+
+        // mint_child_agent_token: Ro ceilings on Owner scope and strict scoped-parent checks.
+        for (ds, mode) in [(None, Some(Ro)), (Some(DeviceScope::ReadOnly), None)] {
+            let mut p = human_identity("human:alice", AuthScope::Owner);
+            p.device_scope = ds;
+            p.token_mode = mode;
+            assert_eq!(st.mint_child_agent_token(ctx(true), &p, "wr", Some(Rw), None).unwrap_err().status, StatusCode::FORBIDDEN);
+            assert_eq!(st.mint_child_agent_token(ctx(true), &p, "wd", None, None).unwrap().mode, Ro);
+        }
+        let bob_p = st.issue_member_tokens("human:bob", "member", Rw, None).unwrap();
+        let alice_ro = st.issue_member_tokens("human:alice", "owner", Ro, None).unwrap();
+        let alice_guest = st.issue_member_tokens("human:alice", "guest", Ro, None).unwrap();
+        let alice_exp = st.issue_member_tokens("human:alice", "owner", Rw, None).unwrap();
+        let alice_fexp = st.issue_member_tokens("human:alice", "owner", Rw, None).unwrap();
+        let alice_frev = st.issue_member_tokens("human:alice", "owner", Rw, None).unwrap();
+        let alice_rw = st.issue_member_tokens("human:alice", "owner", Rw, None).unwrap();
+        let alice_ch = st.mint_child_agent_token(ctx(true), &auth_tok(&alice_rw.access_token).await.unwrap(), "wc", Some(Rw), None).unwrap();
+        {
+            let mut g = lock_or_recover(&st.inner.state);
+            let t = now.load(Ordering::SeqCst);
+            g.db.access_tokens.iter_mut().find(|r| r.token_id == alice_exp.token_id).unwrap().expires_at_ms = t;
+            g.db.families.iter_mut().find(|f| f.family_id == alice_fexp.family_id).unwrap().refresh_expires_at_ms = t;
+            g.db.families.iter_mut().find(|f| f.family_id == alice_frev.family_id).unwrap().revoked_at_ms = Some(t);
+        }
+        let counts = || {
+            let g = lock_or_recover(&st.inner.state);
+            (g.db.families.len(), g.db.access_tokens.len())
+        };
+        let before = counts();
+        for (label, sid, mode, exp_status) in [
+            ("no-sid", None, Some(Ro), StatusCode::FORBIDDEN),
+            ("other-principal", Some(bob_p.token_id.as_str()), Some(Ro), StatusCode::FORBIDDEN),
+            ("child-parent", Some(alice_ch.token_id.as_str()), Some(Ro), StatusCode::FORBIDDEN),
+            ("expired-parent", Some(alice_exp.token_id.as_str()), Some(Ro), StatusCode::UNAUTHORIZED),
+            ("expired-fam", Some(alice_fexp.token_id.as_str()), Some(Ro), StatusCode::FORBIDDEN),
+            ("revoked-fam", Some(alice_frev.token_id.as_str()), Some(Ro), StatusCode::FORBIDDEN),
+            ("guest-fam", Some(alice_guest.token_id.as_str()), Some(Ro), StatusCode::FORBIDDEN),
+            ("ro-parent-rw", Some(alice_ro.token_id.as_str()), Some(Rw), StatusCode::FORBIDDEN),
+            ("ro-parent-default", Some(alice_ro.token_id.as_str()), None, StatusCode::FORBIDDEN),
+        ] {
+            let mut p = human_identity("human:alice", AuthScope::Owner);
+            p.is_scoped_token = true;
+            p.session_id = sid.map(str::to_string);
+            let err = st.mint_child_agent_token(ctx(true), &p, "wx", mode, None).unwrap_err();
+            assert_eq!(err.status, exp_status, "{label}: {}", err.message);
+            assert_eq!(counts(), before, "{label}: must not insert family or token");
+        }
+
+        // handle_list_tokens and revoke_token_and_children restrict Owner with peer/ro ceiling or agent.
+        let state = make_test_app_state(store, st.clone(), crate::invites::InviteStore::in_memory(&uid).unwrap());
+        let mk_ctx = |who: &str, ds: Option<DeviceScope>, mode: Option<TokenAccessMode>| {
+            let mut identity = AuthenticatedIdentity::new(Principal::parse(who).unwrap(), AuthScope::Owner, AuthTransport::Bearer);
+            identity.device_scope = ds;
+            identity.token_mode = mode;
+            AuthContext {
+                identity,
+                session: StoreSessionAuth::for_principal(state.server_auth.clone(), who).unwrap(),
+                scoped_store: None,
+            }
+        };
+        for (who, ds, mode) in [
+            ("human:alice", Some(DeviceScope::Peer), None),
+            ("human:alice", Some(DeviceScope::ReadOnly), None),
+            ("human:alice", None, Some(Ro)),
+            ("agent:w1", None, None),
+        ] {
+            let actor = mk_ctx(who, ds, mode);
+            let resp = handle_list_tokens(State(state.clone()), Extension(actor.clone())).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+            let items = body["tokens"].as_array().unwrap();
+            assert!(items.iter().all(|t| t["principal"] == who || t["controller"] == who), "{who}/{ds:?}/{mode:?}");
+            assert!(!items.iter().any(|t| t["token_id"] == bob_p.token_id), "{who}/{ds:?}/{mode:?}");
+            assert_eq!(st.revoke_token_and_children(&bob_p.token_id, &actor).unwrap_err().status, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(st.revoke_token_and_children(&alice_rw.token_id, &mk_ctx("human:alice", Some(DeviceScope::Peer), None)).unwrap(), 2);
+        let full = mk_ctx("human:alice", Some(DeviceScope::Owner), Some(Rw));
+        assert_eq!(st.revoke_token_and_children(&bob_p.token_id, &full).unwrap(), 1);
     }
 }

@@ -1675,7 +1675,7 @@ struct FullMemberRow {
     version: u64,
 }
 
-fn role_to_device_scope(role: &str, in_ro: bool) -> Option<DeviceScope> {
+pub(crate) fn role_to_device_scope(role: &str, in_ro: bool) -> Option<DeviceScope> {
     let scope = match role {
         "owner" => DeviceScope::Owner,
         "admin" => DeviceScope::Full,

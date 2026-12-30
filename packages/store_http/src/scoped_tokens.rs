@@ -19,11 +19,12 @@ use crate::auth::{
 use crate::config::ApiError;
 use crate::device_auth::{
     enforce_mode_0600, hash_domain, is_valid_b64url_fixed, mint_b64url, mint_prefixed_id,
-    open_lock_file, remaining_secs, verify_auth_dir, MAX_DB_BYTES, OPAQUE_TOKEN_B64_LEN,
-    OPAQUE_TOKEN_BYTES,
+    open_lock_file, remaining_secs, verify_auth_dir, DeviceScope, MAX_DB_BYTES,
+    OPAQUE_TOKEN_B64_LEN, OPAQUE_TOKEN_BYTES,
 };
 use crate::handlers::{extract_json, json_no_store};
 use crate::server::{run_blocking, AppState};
+use crate::tailscale::role_to_device_scope;
 use async_trait::async_trait;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path as AxumPath, State};
@@ -625,6 +626,28 @@ pub(crate) fn parse_member_role(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn min_member_role(a: &str, b: &str) -> Result<&'static str, ApiError> {
+    let rank = |raw: &str| {
+        let norm = parse_member_role(raw)?;
+        let ord = match norm {
+            "guest" => 0u8,
+            "member" => 1u8,
+            "admin" => 2u8,
+            "owner" => 3u8,
+            _ => return None,
+        };
+        Some((ord, norm))
+    };
+    let (Some((ra, na)), Some((rb, nb))) = (rank(a), rank(b)) else {
+        return Err(ApiError::forbidden_reason("invalid store_members role"));
+    };
+    Ok(if ra <= rb { na } else { nb })
+}
+
+fn is_unrestricted_owner(auth: &AuthContext) -> bool {
+    auth.require_owner().is_ok() && !auth.identity.has_peer_or_ro_ceiling()
+}
+
 fn role_permits_child_agent(role: &str) -> bool {
     matches!(parse_member_role(role), Some("owner" | "admin" | "member"))
 }
@@ -1021,19 +1044,21 @@ impl ScopedTokenStore {
             return Err(ApiError::unauthorized("invalid refresh token"));
         };
 
-        let (fam_id, member, fam_uid, fam_mode, fam_epoch, fam_revoked, fam_exp, old_rh) = {
-            let fam = &guard.db.families[idx];
-            (
-                fam.family_id.clone(),
-                fam.member_principal.clone(),
-                fam.store_uid.clone(),
-                fam.mode,
-                fam.token_epoch,
-                fam.revoked_at_ms.is_some(),
-                fam.refresh_expires_at_ms,
-                fam.refresh_token_hash.clone(),
-            )
-        };
+        let (fam_id, member, fam_uid, fam_role, fam_mode, fam_epoch, fam_revoked, fam_exp, old_rh) =
+            {
+                let fam = &guard.db.families[idx];
+                (
+                    fam.family_id.clone(),
+                    fam.member_principal.clone(),
+                    fam.store_uid.clone(),
+                    fam.role.clone(),
+                    fam.mode,
+                    fam.token_epoch,
+                    fam.revoked_at_ms.is_some(),
+                    fam.refresh_expires_at_ms,
+                    fam.refresh_token_hash.clone(),
+                )
+            };
         if fam_uid != live_store_uid {
             return Err(ApiError::forbidden_reason("store_uid mismatch"));
         }
@@ -1070,7 +1095,7 @@ impl ScopedTokenStore {
                 }
                 role
             }
-            None => guard.db.families[idx].role.clone(),
+            None => fam_role.clone(),
         };
         if node_revoked {
             self.revoke_family_locked(&mut guard, &fam_id, now_ms, "member_revoked");
@@ -1078,18 +1103,15 @@ impl ScopedTokenStore {
                 .map_err(|_| ApiError::internal())?;
             return Err(ApiError::forbidden_reason("member_revoked"));
         }
-        let ceiling = match role_mode_ceiling(&raw_role) {
-            Ok(c) => c,
+        let eff_role = match min_member_role(&fam_role, &raw_role) {
+            Ok(r) => r.to_string(),
             Err(err) => {
                 self.revoke_family_locked(&mut guard, &fam_id, now_ms, "invalid_member_role");
                 let _ = self.persist_locked(&mut guard, now_ms);
                 return Err(err);
             }
         };
-        let eff_role = parse_member_role(&raw_role)
-            .ok_or_else(|| ApiError::forbidden_reason("invalid store_members role"))?
-            .to_string();
-        let eff_mode = fam_mode.min(ceiling);
+        let eff_mode = fam_mode.min(role_mode_ceiling(&eff_role)?);
 
         let token_id = mint_prefixed_id("stk_").map_err(|_| ApiError::internal())?;
         let new_access_secret =
@@ -1244,7 +1266,10 @@ impl ScopedTokenStore {
         }
         require_unrevoked_principal(backend, &parsed_agent)?;
 
-        let parent_mode = if parent.scope.can_write() {
+        let parent_mode = if parent.scope.can_write()
+            && parent.token_mode != Some(TokenAccessMode::Ro)
+            && parent.device_scope != Some(DeviceScope::ReadOnly)
+        {
             TokenAccessMode::Rw
         } else {
             TokenAccessMode::Ro
@@ -1269,7 +1294,6 @@ impl ScopedTokenStore {
             }
             expires_at_ms = expires_at_ms.min(parent_exp);
         }
-        let eff_ttl = remaining_secs(expires_at_ms, now_ms).max(1);
 
         let token_id = mint_prefixed_id("stk_").map_err(|_| ApiError::internal())?;
         let child_secret =
@@ -1286,34 +1310,50 @@ impl ScopedTokenStore {
         let mut parent_token_id: Option<String> = None;
         let mut family_id: Option<String> = None;
         if parent.is_scoped_token {
-            if let Some(sid) = parent.session_id.as_deref() {
-                if let Some(p_rec) = guard
-                    .db
-                    .access_tokens
-                    .iter()
-                    .find(|t| t.store_uid == live_store_uid && t.token_id == sid)
-                {
-                    if p_rec.revoked_at_ms.is_some()
-                        || p_rec.token_epoch != current_epoch(&guard.db, live_store_uid, human_id)
-                    {
-                        return Err(ApiError::forbidden_reason("parent token revoked"));
-                    }
-                    let fam_revoked = guard
-                        .db
-                        .families
-                        .iter()
-                        .find(|f| f.store_uid == live_store_uid && f.family_id == p_rec.family_id)
-                        .is_none_or(|f| f.revoked_at_ms.is_some());
-                    if fam_revoked {
-                        return Err(ApiError::forbidden_reason("parent token family revoked"));
-                    }
-                    parent_token_id = Some(p_rec.token_id.clone());
-                    family_id = Some(p_rec.family_id.clone());
-                } else {
-                    return Err(ApiError::forbidden_reason("parent token unknown or revoked"));
-                }
+            let Some(sid) = parent.session_id.as_deref() else {
+                return Err(ApiError::forbidden_reason("parent token unknown or revoked"));
+            };
+            let Some(p_rec) = guard
+                .db
+                .access_tokens
+                .iter()
+                .find(|t| t.store_uid == live_store_uid && t.token_id == sid)
+            else {
+                return Err(ApiError::forbidden_reason("parent token unknown or revoked"));
+            };
+            if p_rec.kind != ScopedTokenKind::HumanAccess || &p_rec.principal != human_id {
+                return Err(ApiError::forbidden_reason("parent token mismatch"));
             }
+            match Self::is_access_token_active_locked(&guard.db, p_rec, live_store_uid, now_ms) {
+                Ok(()) => {}
+                Err(AuthError::Expired) => {
+                    return Err(ApiError::unauthorized("parent credential expired"));
+                }
+                Err(_) => return Err(ApiError::forbidden_reason("parent token revoked")),
+            }
+            let Some(fam) = guard
+                .db
+                .families
+                .iter()
+                .find(|f| f.store_uid == live_store_uid && f.family_id == p_rec.family_id)
+            else {
+                return Err(ApiError::forbidden_reason("parent token family revoked"));
+            };
+            if !role_permits_child_agent(&fam.role) {
+                return Err(ApiError::forbidden_reason(
+                    "member role cannot attach user-owned agent tokens",
+                ));
+            }
+            if p_rec.mode == TokenAccessMode::Ro && eff_mode == TokenAccessMode::Rw {
+                return Err(ApiError::forbidden_reason(
+                    "cannot escalate child token above parent or role mode",
+                ));
+            }
+            expires_at_ms = expires_at_ms.min(p_rec.expires_at_ms);
+            parent_token_id = Some(p_rec.token_id.clone());
+            family_id = Some(p_rec.family_id.clone());
         }
+        let eff_ttl = remaining_secs(expires_at_ms, now_ms).max(1);
         let fam_id = match family_id {
             Some(fid) => fid,
             None => {
@@ -1841,7 +1881,7 @@ impl ScopedTokenStore {
         };
         let is_self = actor.identity.principal.as_str() == target.principal
             || target.controller.as_deref() == Some(actor.identity.principal.as_str());
-        if !actor.identity.scope.is_owner() && !is_self {
+        if !is_unrestricted_owner(actor) && !is_self {
             return Err(ApiError::forbidden());
         }
 
@@ -2031,14 +2071,24 @@ impl AuthBackend for ScopedTokenStore {
         };
         Self::is_access_token_active_locked(&guard.db, &rec, &self.inner.store_uid, now_ms)?;
 
-        let role = guard
+        let norm_role = guard
             .db
             .families
             .iter()
             .find(|f| f.store_uid == self.inner.store_uid && f.family_id == rec.family_id)
-            .map(|f| f.role.as_str())
+            .and_then(|f| parse_member_role(&f.role))
             .ok_or(AuthError::Forbidden)?;
-        let scope = auth_scope_for_token(rec.kind, role, rec.mode)?;
+        let scope = auth_scope_for_token(rec.kind, norm_role, rec.mode)?;
+        let device_scope = match rec.kind {
+            ScopedTokenKind::HumanAccess => {
+                role_to_device_scope(norm_role, rec.mode == TokenAccessMode::Ro)
+                    .ok_or(AuthError::Forbidden)?
+            }
+            ScopedTokenKind::ChildAgentAccess if scope == AuthScope::ReadOnly => {
+                DeviceScope::ReadOnly
+            }
+            ScopedTokenKind::ChildAgentAccess => DeviceScope::Peer,
+        };
         let principal = Principal::parse(&rec.principal).map_err(|_| AuthError::Forbidden)?;
 
         let owner_key = rec
@@ -2057,6 +2107,7 @@ impl AuthBackend for ScopedTokenStore {
         let mut id = AuthenticatedIdentity::new(principal, scope, AuthTransport::Bearer);
         id.session_id = Some(rec.token_id);
         id.expires_at_ms = Some(rec.expires_at_ms);
+        id.device_scope = Some(device_scope);
         id.pinned_store_uid = Some(self.inner.store_uid.clone());
         id.is_scoped_token = true;
         id.token_mode = Some(rec.mode);
@@ -2197,11 +2248,15 @@ pub(crate) async fn handle_mint_token(
             "member".to_string()
         };
         if caller_role == "admin"
-            && matches!(target_role.as_str(), "owner" | "admin")
-            && &canon != caller_id
+            && (target_role == "owner" || (target_role == "admin" && &canon != caller_id))
         {
             return Err(ApiError::forbidden_reason(
                 "admin cannot mint tokens for owner or another admin",
+            ));
+        }
+        if target_role == "owner" && !is_unrestricted_owner(&auth) {
+            return Err(ApiError::forbidden_reason(
+                "owner-scoped credential required",
             ));
         }
         let target_principal = Principal::parse(&canon).map_err(|_| {
@@ -2245,8 +2300,8 @@ pub(crate) async fn handle_list_tokens(
 ) -> Result<Response, ApiError> {
     auth.require_unscoped()?;
     let scoped = state.scoped_tokens.clone();
-    let filter_principal = (!auth.identity.scope.is_owner())
-        .then(|| auth.identity.principal.as_str().to_string());
+    let filter_principal =
+        (!is_unrestricted_owner(&auth)).then(|| auth.identity.principal.as_str().to_string());
     let tokens =
         run_blocking(move || scoped.list_token_summaries(filter_principal.as_deref())).await?;
     Ok(json_no_store(
@@ -2354,7 +2409,7 @@ pub(crate) struct MintDirectiveTokenReq {
     store_uid: Option<String>,
 }
 
-/// `POST /api/v1/tokens/directive` — Store `Owner`-only endpoint minting a
+/// `POST /api/v1/tokens/directives` — Store `Owner`-only endpoint minting a
 /// single-wake, single-use `Directive` token for `agent:<id>`.
 pub(crate) async fn handle_mint_directive_token(
     State(state): State<AppState>,
