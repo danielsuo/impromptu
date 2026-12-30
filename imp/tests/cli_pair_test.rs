@@ -7,10 +7,304 @@ use impromptu::cli::pair::PairArgs;
 use impromptu::{AgentCli, EngineCommand};
 use serde_json::Value;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
+
+const QR_QUIET_ZONE: usize = 4;
+const QR_M_EC_PER_BLOCK: [usize; 16] =
+    [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28];
+const QR_M_NUM_BLOCKS: [usize; 16] = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10];
+const QR_TOTAL_CODEWORDS: [usize; 16] =
+    [26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466, 532, 581, 655, 733];
+
+fn assert_no_qr_glyphs(text: &str) {
+    assert!(
+        !text.contains('█')
+            && !text.contains('▀')
+            && !text.contains('▄')
+            && !text.contains("########"),
+        "unexpected QR glyphs in output: {text}"
+    );
+}
+
+fn extract_card_field<'a>(stdout: &'a str, prefix: &str) -> &'a str {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap_or_else(|| panic!("missing '{prefix}' line in:\n{stdout}"))
+        .trim()
+}
+
+fn qr_gf_mul(x: u8, y: u8) -> u8 {
+    let mut z = 0u16;
+    let x16 = u16::from(x);
+    for i in (0..8).rev() {
+        z = (z << 1) ^ ((z >> 7) * 0x11d);
+        z ^= u16::from((y >> i) & 1) * x16;
+    }
+    z as u8
+}
+
+fn qr_poly_mod_gf2(mut val: u32, poly: u32, poly_deg: u32) -> u32 {
+    for bit in (poly_deg..32).rev() {
+        if (val >> bit) & 1 == 1 {
+            val ^= poly << (bit - poly_deg);
+        }
+    }
+    val
+}
+
+fn qr_function_mask(version: usize, size: usize) -> Vec<bool> {
+    let mut is_func = vec![false; size * size];
+    let mut mark = |x: usize, y: usize| is_func[y * size + x] = true;
+    for i in 0..size {
+        mark(6, i);
+        mark(i, 6);
+    }
+    let s = size as isize;
+    for (cx, cy) in [(3isize, 3isize), (s - 4, 3), (3, s - 4)] {
+        for dy in -4..=4 {
+            for dx in -4..=4 {
+                let (x, y) = (cx + dx, cy + dy);
+                if x >= 0 && x < s && y >= 0 && y < s {
+                    mark(x as usize, y as usize);
+                }
+            }
+        }
+    }
+    if version >= 2 {
+        let num_align = version / 7 + 2;
+        let step = (size - 13).div_ceil(2 * num_align - 2) * 2;
+        let mut align = vec![6];
+        let mut pos = size - 7;
+        while align.len() < num_align {
+            align.insert(1, pos);
+            pos -= step;
+        }
+        for (i, &cx) in align.iter().enumerate() {
+            for (j, &cy) in align.iter().enumerate() {
+                if (i == 0 && (j == 0 || j + 1 == align.len()))
+                    || (i + 1 == align.len() && j == 0)
+                {
+                    continue;
+                }
+                for dy in -2..=2isize {
+                    for dx in -2..=2isize {
+                        mark((cx as isize + dx) as usize, (cy as isize + dy) as usize);
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..=8 {
+        mark(8, i);
+        mark(i, 8);
+    }
+    for i in 0..8 {
+        mark(size - 1 - i, 8);
+        mark(8, size - 1 - i);
+    }
+    if version >= 7 {
+        for i in 0..18 {
+            let (a, b) = (size - 11 + (i % 3), i / 3);
+            mark(a, b);
+            mark(b, a);
+        }
+    }
+    is_func
+}
+
+/// Extracts the rendered Unicode half-block QR from `stdout`, verifies its symmetric 4-module
+/// light quiet zone, both BCH(15,5) format-info copies, and GF(256) Reed-Solomon syndromes, and
+/// returns the decoded ISO/IEC 18004 ECC-M byte-mode UTF-8 payload.
+fn decode_halfblock_qr(stdout: &str) -> String {
+    let mut rows: Vec<(usize, Vec<char>)> = Vec::new();
+    for (idx, line) in stdout.lines().enumerate() {
+        if !line.is_empty()
+            && line.chars().all(|c| matches!(c, '█' | '▀' | '▄' | ' '))
+            && line.chars().any(|c| c != ' ')
+        {
+            rows.push((idx, line.chars().collect()));
+        }
+    }
+    assert!(!rows.is_empty(), "expected Unicode half-block QR in stdout:\n{stdout}");
+    for pair in rows.windows(2) {
+        assert_eq!(pair[1].0, pair[0].0 + 1, "QR rows must be contiguous:\n{stdout}");
+    }
+    let total = rows[0].1.len();
+    assert_eq!(rows.len(), total.div_ceil(2), "unexpected QR row count for width {total}");
+    assert!(total > 2 * QR_QUIET_ZONE + 17, "QR too small: width {total}");
+    let size = total - 2 * QR_QUIET_ZONE;
+    assert_eq!((size - 17) % 4, 0, "invalid QR module size {size}");
+    let version = (size - 17) / 4;
+    assert!((1..=16).contains(&version), "unexpected QR version {version}");
+
+    let mut modules = vec![0u8; size * size];
+    for (r, (_, row)) in rows.iter().enumerate() {
+        assert_eq!(row.len(), total, "ragged QR row {r}");
+        for (x, &ch) in row.iter().enumerate() {
+            let (top_light, bot_light) = match ch {
+                '█' => (true, true),
+                '▀' => (true, false),
+                '▄' => (false, true),
+                ' ' => (false, false),
+                other => panic!("unexpected QR glyph {other:?}"),
+            };
+            for (dy, is_light) in [(0, top_light), (1, bot_light)] {
+                let y = r * 2 + dy;
+                if y >= total {
+                    assert!(!is_light, "trailing pad half-row must be dark at ({x}, {y})");
+                } else if x < QR_QUIET_ZONE
+                    || y < QR_QUIET_ZONE
+                    || x >= QR_QUIET_ZONE + size
+                    || y >= QR_QUIET_ZONE + size
+                {
+                    assert!(is_light, "4-module quiet zone must be light at ({x}, {y})");
+                } else {
+                    modules[(y - QR_QUIET_ZONE) * size + (x - QR_QUIET_ZONE)] = u8::from(!is_light);
+                }
+            }
+        }
+    }
+
+    let get = |x: usize, y: usize| u32::from(modules[y * size + x]);
+    let mut fmt1 = 0u32;
+    for i in 0..=5 {
+        fmt1 |= get(8, i) << i;
+    }
+    fmt1 |= (get(8, 7) << 6) | (get(8, 8) << 7) | (get(7, 8) << 8);
+    for i in 9..15 {
+        fmt1 |= get(14 - i, 8) << i;
+    }
+    let mut fmt2 = 0u32;
+    for i in 0..8 {
+        fmt2 |= get(size - 1 - i, 8) << i;
+    }
+    for i in 8..15 {
+        fmt2 |= get(8, size - 15 + i) << i;
+    }
+    assert_eq!(fmt1, fmt2, "QR format-info copies disagree");
+    assert_eq!(get(8, size - 8), 1, "missing QR fixed dark module");
+    let unmasked_fmt = fmt1 ^ 0x5412;
+    assert_eq!(qr_poly_mod_gf2(unmasked_fmt, 0x537, 10), 0, "invalid QR format BCH");
+    assert_eq!(unmasked_fmt >> 13, 0b00, "expected ECC-M format indicator");
+    let mask = ((unmasked_fmt >> 10) & 0x7) as u8;
+
+    let is_func = qr_function_mask(version, size);
+    let total_cw = QR_TOTAL_CODEWORDS[version - 1];
+    let mut codewords = vec![0u8; total_cw];
+    let mut bit_idx = 0usize;
+    let mut right = (size - 1) as isize;
+    while right >= 1 {
+        if right == 6 {
+            right = 5;
+        }
+        let r = right as usize;
+        let upward = (r + 1) & 2 == 0;
+        for vert in 0..size {
+            let y = if upward { size - 1 - vert } else { vert };
+            for j in 0..2 {
+                let x = r - j;
+                let idx = y * size + x;
+                if is_func[idx] {
+                    continue;
+                }
+                let masked = match mask {
+                    0 => (x + y).is_multiple_of(2),
+                    1 => y.is_multiple_of(2),
+                    2 => x.is_multiple_of(3),
+                    3 => (x + y).is_multiple_of(3),
+                    4 => (x / 3 + y / 2).is_multiple_of(2),
+                    5 => (x * y) % 2 + (x * y) % 3 == 0,
+                    6 => ((x * y) % 2 + (x * y) % 3).is_multiple_of(2),
+                    _ => ((x + y) % 2 + (x * y) % 3).is_multiple_of(2),
+                };
+                if bit_idx < total_cw * 8 {
+                    let bit = modules[idx] ^ u8::from(masked);
+                    codewords[bit_idx >> 3] |= bit << (7 - (bit_idx & 7));
+                }
+                bit_idx += 1;
+            }
+        }
+        right -= 2;
+    }
+
+    let ec_len = QR_M_EC_PER_BLOCK[version - 1];
+    let num_blocks = QR_M_NUM_BLOCKS[version - 1];
+    let data_cw = total_cw - ec_len * num_blocks;
+    let short_len = data_cw / num_blocks;
+    let num_short = num_blocks - (data_cw % num_blocks);
+    let mut data_blocks: Vec<Vec<u8>> = (0..num_blocks)
+        .map(|b| Vec::with_capacity(short_len + usize::from(b >= num_short)))
+        .collect();
+    let mut pos = 0;
+    for i in 0..=short_len {
+        for (b, blk) in data_blocks.iter_mut().enumerate() {
+            if i < short_len + usize::from(b >= num_short) {
+                blk.push(codewords[pos]);
+                pos += 1;
+            }
+        }
+    }
+    let mut ec_blocks = vec![vec![0u8; ec_len]; num_blocks];
+    for i in 0..ec_len {
+        for blk in &mut ec_blocks {
+            blk[i] = codewords[pos];
+            pos += 1;
+        }
+    }
+    let mut data = Vec::with_capacity(data_cw);
+    for (db, eb) in data_blocks.iter().zip(&ec_blocks) {
+        let mut root = 1u8;
+        for s in 0..ec_len {
+            let mut syn = 0u8;
+            for &byte in db.iter().chain(eb.iter()) {
+                syn = qr_gf_mul(syn, root) ^ byte;
+            }
+            assert_eq!(syn, 0, "non-zero QR Reed-Solomon syndrome {s}");
+            root = qr_gf_mul(root, 2);
+        }
+        data.extend_from_slice(db);
+    }
+
+    let read_bits = |offset: &mut usize, len: usize| -> usize {
+        let mut v = 0usize;
+        for _ in 0..len {
+            let b = (data[*offset >> 3] >> (7 - (*offset & 7))) & 1;
+            v = (v << 1) | usize::from(b);
+            *offset += 1;
+        }
+        v
+    };
+    let mut off = 0usize;
+    assert_eq!(read_bits(&mut off, 4), 0b0100, "expected QR byte mode");
+    let count = read_bits(&mut off, if version <= 9 { 8 } else { 16 });
+    let bytes: Vec<u8> = (0..count).map(|_| read_bits(&mut off, 8) as u8).collect();
+    String::from_utf8(bytes).expect("QR payload must be valid UTF-8")
+}
+
+fn redeem_decoded_qr_code(auth_dir: &Path, qr_code: &str) -> String {
+    let store = impromptu_store_http::DeviceAuthStore::open(auth_dir).expect("open auth store");
+    let iid = store.instance_id().to_string();
+    let tokens = store
+        .exchange_pairing(
+            impromptu_store_http::PairExchangeInput {
+                code: qr_code.to_string(),
+                device_label: Some("QR Test".into()),
+                platform: Some("ios".into()),
+                app_version: None,
+            },
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &iid,
+        )
+        .expect("decoded QR code must redeem against devices.db");
+    assert_eq!(tokens.instance_id, iid);
+    assert!(!tokens.access_token.is_empty());
+    iid
+}
 
 fn write_exec(path: &Path, body: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
@@ -137,11 +431,17 @@ fn imp_pair_offline_qr_suppression_json_no_cleartext_and_open_safety() {
 
     let imp = common::find_imp_binary();
 
-    // 1. Non-TTY default suppresses UTF-8 half-block QR while printing Tailscale hint, URL, 8-char code & expiry.
+    // 1. Bare `imp pair` (without `--qr`) renders an ANSI-free UTF-8 half-block QR by default,
+    //    even on non-TTY stdout, decoding to the exact printed pairing URL + redeemable secret.
+    let auth_dir = xdg_cfg.join("impromptu/auth");
     let out_text = Command::new(&imp)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env_remove("COLUMNS")
+        .env_remove("IMP_AGENT")
         .args(["pair", "--ttl", "180", "--label", "Phone"])
         .output()
         .expect("run imp pair");
@@ -151,19 +451,41 @@ fn imp_pair_offline_qr_suppression_json_no_cleartext_and_open_safety() {
         String::from_utf8_lossy(&out_text.stderr)
     );
     let stdout_text = String::from_utf8_lossy(&out_text.stdout);
-    assert!(
-        !stdout_text.contains('█') && !stdout_text.contains('▀') && !stdout_text.contains('▄'),
-        "non-TTY output must suppress QR blocks unless --qr: {stdout_text}"
-    );
+    assert!(!stdout_text.contains('\x1b'), "non-TTY bare imp pair must stay ANSI-free");
     assert!(stdout_text.contains("Tailscale"), "expected Tailscale hint: {stdout_text}");
-    assert!(
-        stdout_text.contains("https://studio.tail1234.ts.net/imp"),
-        "expected public URL: {stdout_text}"
-    );
+    let pair_page = extract_card_field(&stdout_text, "Pair page:");
+    assert_eq!(pair_page, "https://studio.tail1234.ts.net/imp/pair");
     assert!(!stdout_text.contains("?code="), "must never emit ?code=: {stdout_text}");
     assert!(stdout_text.contains("180s") || stdout_text.contains("3m"), "expected expiry: {stdout_text}");
+    let decoded_default = decode_halfblock_qr(&stdout_text);
+    let default_qr_code = decoded_default
+        .strip_prefix(&format!("{pair_page}#code="))
+        .unwrap_or_else(|| panic!("unexpected decoded QR payload: {decoded_default}"));
+    assert!(!default_qr_code.is_empty());
+    assert_eq!(decoded_default, format!("{pair_page}#code={default_qr_code}"));
+    redeem_decoded_qr_code(&auth_dir, default_qr_code);
 
-    // 2. Explicit `--qr` renders compact ANSI-free Unicode half-block QR even on non-TTY.
+    // 1b. `--no-qr` suppresses all QR glyphs while keeping the server URL, pair page, and code.
+    let out_no_qr = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env_remove("IMP_AGENT")
+        .args(["pair", "--no-qr"])
+        .output()
+        .expect("run imp pair --no-qr");
+    assert!(out_no_qr.status.success(), "stderr: {}", String::from_utf8_lossy(&out_no_qr.stderr));
+    let stdout_no_qr = String::from_utf8_lossy(&out_no_qr.stdout);
+    assert_no_qr_glyphs(&stdout_no_qr);
+    assert_eq!(
+        extract_card_field(&stdout_no_qr, "Pair page:"),
+        "https://studio.tail1234.ts.net/imp/pair"
+    );
+    assert!(!extract_card_field(&stdout_no_qr, "Short code:").is_empty());
+
+    // 2. Explicit `--qr` remains accepted and renders compact ANSI-free Unicode half-block QR.
     let out_qr = Command::new(&imp)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
@@ -171,20 +493,61 @@ fn imp_pair_offline_qr_suppression_json_no_cleartext_and_open_safety() {
         .env("LC_ALL", "C.UTF-8")
         .env("TERM", "xterm-256color")
         .env_remove("COLUMNS")
+        .env_remove("IMP_AGENT")
         .args(["pair", "--qr"])
         .output()
         .expect("run imp pair --qr");
     assert!(out_qr.status.success(), "stderr: {}", String::from_utf8_lossy(&out_qr.stderr));
     let stdout_qr = String::from_utf8_lossy(&out_qr.stdout);
     assert!(
-        stdout_qr.contains('█') && (stdout_qr.contains('▀') || stdout_qr.contains('▄')),
-        "expected half-block QR with --qr: {stdout_qr}"
+        decode_halfblock_qr(&stdout_qr)
+            .starts_with("https://studio.tail1234.ts.net/imp/pair#code="),
+        "expected valid half-block QR with --qr: {stdout_qr}"
     );
     assert!(!stdout_qr.contains('\x1b'), "non-TTY --qr must stay ANSI-free");
     assert!(!stdout_qr.contains("?code="));
 
-    // 3. `--json` returns unified `#code=` web_pair_url and native `impromptu://pair` qr_uri,
-    //    and leaves ZERO cleartext secrets in `0600` devices.db.
+    // 3. `--json`, `--agent`, `IMP_AGENT=1`, and `--output-format jsonl` emit pure ANSI-free JSON
+    //    with zero QR glyphs, and leave ZERO cleartext secrets in `0600` devices.db.
+    for (args, imp_agent) in [
+        (&["pair", "--json"][..], None),
+        (&["pair", "--agent"][..], None),
+        (&["pair"][..], Some("1")),
+        (&["pair", "--output-format", "jsonl"][..], None),
+    ] {
+        let mut cmd = Command::new(&imp);
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("LC_ALL", "C.UTF-8")
+            .env("TERM", "xterm-256color")
+            .args(args);
+        match imp_agent {
+            Some(v) => cmd.env("IMP_AGENT", v),
+            None => cmd.env_remove("IMP_AGENT"),
+        };
+        let out = cmd.output().expect("run imp pair machine mode");
+        assert!(out.status.success(), "args={args:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let raw = String::from_utf8_lossy(&out.stdout);
+        assert_no_qr_glyphs(&raw);
+        assert!(!raw.contains('\x1b'), "machine output must be ANSI-free: {raw}");
+        let parsed: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("args={args:?} invalid JSON ({e}): {raw}"));
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["base_url"], "https://studio.tail1234.ts.net/imp");
+    }
+    let out_agent_text = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .args(["pair", "--agent", "--output-format", "text"])
+        .output()
+        .expect("run imp pair --agent --output-format text");
+    assert!(out_agent_text.status.success());
+    assert_no_qr_glyphs(&String::from_utf8_lossy(&out_agent_text.stdout));
+
     let out_json = Command::new(&imp)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
@@ -213,7 +576,6 @@ fn imp_pair_offline_qr_suppression_json_no_cleartext_and_open_safety() {
     assert_eq!(val["qr_payload_kind"], "native");
     assert_eq!(val["scopes"], serde_json::json!(["read_only"]));
 
-    let auth_dir = xdg_cfg.join("impromptu/auth");
     let db_path = auth_dir.join("devices.db");
     assert_eq!(fs::metadata(&auth_dir).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
@@ -539,22 +901,61 @@ fn imp_pair_loopback_warning_url_validation_ascii_fallback_and_narrow_terminal()
 
     let imp = common::find_imp_binary();
 
-    // 1. Loopback-only config withholds QR and prints Tailscale + LAN guidance.
+    let auth_dir = xdg_cfg.join("impromptu/auth");
+
+    // 1. Loopback-only config still renders a valid, redeemable QR by default alongside the
+    //    local/simulator note and Tailscale + LAN guidance (never cleartext Tailscale).
     let lo = Command::new(&imp)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &stub_bin)
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env_remove("COLUMNS")
+        .env_remove("IMP_AGENT")
         .args(["pair"])
         .output()
         .expect("run imp pair loopback");
     assert!(lo.status.success(), "stderr: {}", String::from_utf8_lossy(&lo.stderr));
     let lo_out = String::from_utf8_lossy(&lo.stdout);
-    assert!(lo_out.contains("loopback-only") && lo_out.contains("Phone QR withheld"), "{lo_out}");
+    assert!(lo_out.contains("loopback-only") && lo_out.contains("local/simulator"), "{lo_out}");
+    assert!(!lo_out.contains("Phone QR withheld"), "{lo_out}");
     assert!(lo_out.contains("100.64.1.9") && lo_out.contains("HTTPS required"), "{lo_out}");
     assert!(lo_out.contains("http://192.168.1.42:7742"), "{lo_out}");
     assert!(!lo_out.contains("http://100.64.1.9"), "must never suggest cleartext Tailscale");
-    assert!(!lo_out.contains('█') && !lo_out.contains("########"));
+    let lo_pair_page = extract_card_field(&lo_out, "Pair page:");
+    assert_eq!(lo_pair_page, "http://127.0.0.1:7742/pair");
+    let lo_decoded = decode_halfblock_qr(&lo_out);
+    let lo_code = lo_decoded
+        .strip_prefix(&format!("{lo_pair_page}#code="))
+        .unwrap_or_else(|| panic!("unexpected loopback QR payload: {lo_decoded}"));
+    redeem_decoded_qr_code(&auth_dir, lo_code);
+
+    // 1b. Strictly loopback-only (no LAN or Tailscale interfaces) still renders a redeemable QR.
+    let empty_bin = tmp.path().join("empty_bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let lo_bare = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", &empty_bin)
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env_remove("COLUMNS")
+        .env_remove("IMP_AGENT")
+        .args(["pair"])
+        .output()
+        .expect("run imp pair strict loopback");
+    assert!(lo_bare.status.success(), "stderr: {}", String::from_utf8_lossy(&lo_bare.stderr));
+    let lo_bare_out = String::from_utf8_lossy(&lo_bare.stdout);
+    assert!(lo_bare_out.contains("loopback-only") && lo_bare_out.contains("local/simulator"));
+    assert!(lo_bare_out.contains("imp up --tailscale --pair"));
+    let lo_bare_decoded = decode_halfblock_qr(&lo_bare_out);
+    let lo_bare_code = lo_bare_decoded
+        .strip_prefix("http://127.0.0.1:7742/pair#code=")
+        .unwrap_or_else(|| panic!("unexpected strict loopback QR payload: {lo_bare_decoded}"));
+    redeem_decoded_qr_code(&auth_dir, lo_bare_code);
 
     // 2. Cleartext Tailscale & public --url rejected fail-closed.
     for bad in ["http://100.64.0.5:7742", "http://box.tail1.ts.net", "http://imp.example.com"] {
@@ -646,6 +1047,65 @@ fn imp_pair_loopback_warning_url_validation_ascii_fallback_and_narrow_terminal()
         .expect("narrow ascii");
     let na = String::from_utf8_lossy(&narrow_ascii.stdout);
     assert!(na.contains("70 cols wide") && na.contains("ASCII QR needs") && !na.contains("########"), "{na}");
+
+    // 6. LAN URLs (explicit `--url` and bare `imp pair` on wildcard/concrete LAN `[ui].bind`)
+    //    render a default QR decoding to the exact native pairing URI and redeem cleanly.
+    let assert_lan_qr = |stdout: &str, expected_ip: &str| {
+        let expected_base = format!("http://{expected_ip}:7742");
+        assert_eq!(extract_card_field(stdout, "Server URL:"), expected_base);
+        assert_eq!(extract_card_field(stdout, "Pair page:"), format!("{expected_base}/pair"));
+        assert!(!stdout.contains("loopback-only"), "{stdout}");
+        let decoded = decode_halfblock_qr(stdout);
+        let prefix = format!("impromptu://pair?v=1&url=http%3A%2F%2F{expected_ip}%3A7742&code=");
+        let rest = decoded
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("unexpected LAN QR payload: {decoded}"));
+        let (code, iid_in_qr) = rest
+            .split_once("&iid=")
+            .unwrap_or_else(|| panic!("missing &iid= in LAN QR payload: {decoded}"));
+        let iid = redeem_decoded_qr_code(&auth_dir, code);
+        assert_eq!(iid_in_qr, iid);
+        assert_eq!(decoded, format!("{prefix}{code}&iid={iid}"));
+    };
+    let lan_text = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", &stub_bin)
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env_remove("COLUMNS")
+        .env_remove("IMP_AGENT")
+        .args(["pair", "--url", "http://192.168.1.42:7742"])
+        .output()
+        .expect("run imp pair lan text");
+    assert!(lan_text.status.success(), "stderr: {}", String::from_utf8_lossy(&lan_text.stderr));
+    assert_lan_qr(&String::from_utf8_lossy(&lan_text.stdout), "192.168.1.42");
+
+    for (bind, expected_ip) in [("0.0.0.0", "192.168.1.42"), ("192.168.1.20", "192.168.1.20")] {
+        fs::write(
+            &cfg_path,
+            format!(
+                "[store]\npath = \"{}\"\n\n[ui]\nbind = \"{bind}\"\nport = 7742\nallow_remote = true\ndevice_auth = true\n",
+                store_path.display()
+            ),
+        )
+        .unwrap();
+        let out = Command::new(&imp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("PATH", &stub_bin)
+            .env("LC_ALL", "C.UTF-8")
+            .env("TERM", "xterm-256color")
+            .env_remove("COLUMNS")
+            .env_remove("IMP_AGENT")
+            .args(["pair"])
+            .output()
+            .expect("run bare imp pair on LAN bind");
+        assert!(out.status.success(), "bind={bind} stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_lan_qr(&String::from_utf8_lossy(&out.stdout), expected_ip);
+    }
 }
 
 #[tokio::test]
@@ -849,6 +1309,7 @@ fn imp_pair_auto_detects_tailscale_serve_and_store_http_config() {
             .env("LC_ALL", "C.UTF-8")
             .env("TERM", "xterm-256color")
             .env_remove("COLUMNS")
+            .env_remove("IMP_AGENT")
             .args(args)
             .output()
             .expect("run imp pair")
@@ -868,8 +1329,9 @@ fn imp_pair_auto_detects_tailscale_serve_and_store_http_config() {
     fs::write(&status_file, active_status).unwrap();
     fs::write(&serve_file, serve_7742).unwrap();
 
-    // 1. Auto-detects active Tailscale Serve HTTPS URL + tailnet name when public_url is unset.
-    let out_qr = run_pair(&["pair", "--qr"]);
+    // 1. Bare `imp pair` auto-detects active Tailscale Serve HTTPS URL + tailnet name when
+    //    public_url is unset and prints a redeemable QR code without `--qr`.
+    let out_qr = run_pair(&["pair"]);
     assert!(out_qr.status.success(), "stderr: {}", String::from_utf8_lossy(&out_qr.stderr));
     let txt = String::from_utf8_lossy(&out_qr.stdout);
     let err_txt = String::from_utf8_lossy(&out_qr.stderr);
@@ -877,7 +1339,11 @@ fn imp_pair_auto_detects_tailscale_serve_and_store_http_config() {
     assert!(txt.contains("Server URL: https://box.tail99.ts.net"), "{txt}");
     assert!(txt.contains("Pair page:  https://box.tail99.ts.net/pair"), "{txt}");
     assert!(!txt.contains("loopback-only"), "{txt}");
-    assert!(txt.contains('█') && (txt.contains('▀') || txt.contains('▄')), "{txt}");
+    let ts_decoded = decode_halfblock_qr(&txt);
+    let ts_code = ts_decoded
+        .strip_prefix("https://box.tail99.ts.net/pair#code=")
+        .unwrap_or_else(|| panic!("unexpected Tailscale QR payload: {ts_decoded}"));
+    redeem_decoded_qr_code(&xdg_cfg.join("impromptu/auth"), ts_code);
     assert!(!txt.contains(secret_tok) && !err_txt.contains(secret_tok));
 
     let out_json = run_pair(&["pair", "--json"]);

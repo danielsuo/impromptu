@@ -152,7 +152,7 @@ pub struct PairArgs {
     /// Encode a native `impromptu://pair?v=1&...` URI in the QR code instead of the unified `/pair#code=` web URL.
     #[arg(long = "native-qr")]
     pub native_qr: bool,
-    /// Force rendering the QR code even when stdout is not a TTY or the URL is loopback-only.
+    /// Render the terminal QR code (default in text mode; also waits for redemption on loopback TTYs).
     #[arg(long, conflicts_with = "no_qr")]
     pub qr: bool,
     /// Suppress rendering the terminal QR code (prints the server URL, pair page, and short code only).
@@ -528,6 +528,12 @@ pub(crate) fn discover_host_ipv4s(
     DiscoveredHostIps::default()
 }
 
+fn discover_current_host_ipv4s() -> DiscoveredHostIps {
+    ServicePlatform::detect()
+        .map(|p| discover_host_ipv4s(std::env::var_os("PATH").as_deref(), p))
+        .unwrap_or_default()
+}
+
 fn build_loopback_hints(base_url: &str, ips: &DiscoveredHostIps) -> Vec<String> {
     let mut hints = Vec::new();
     let (port, base_path) = reqwest::Url::parse(base_url)
@@ -620,9 +626,7 @@ pub(crate) fn wrap_qr_ansi_per_line(raw: &str) -> String {
 /// Outcome of deciding how (or whether) to render a terminal QR code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QrDisplay {
-    Rendered { text: String, forced_loopback: bool },
-    SuppressedNonTty,
-    SuppressedLoopback { hints: Vec<String> },
+    Rendered { text: String, loopback_hints: Option<Vec<String>> },
     SuppressedNarrow { cols: usize, needed: usize, is_ascii: bool },
     Unavailable,
 }
@@ -631,16 +635,9 @@ pub(crate) fn select_and_render_qr(
     ui: &dyn UiBackend,
     payload: Option<&str>,
     is_loopback: bool,
-    force_qr: bool,
     caps: TerminalCaps,
     loopback_hints: impl FnOnce() -> Vec<String>,
 ) -> Result<QrDisplay, String> {
-    if is_loopback && !force_qr {
-        return Ok(QrDisplay::SuppressedLoopback { hints: loopback_hints() });
-    }
-    if !caps.is_tty && !force_qr {
-        return Ok(QrDisplay::SuppressedNonTty);
-    }
     let Some(payload) = payload else {
         return Ok(QrDisplay::Unavailable);
     };
@@ -661,7 +658,7 @@ pub(crate) fn select_and_render_qr(
     } else {
         raw
     };
-    Ok(QrDisplay::Rendered { text, forced_loopback: is_loopback && force_qr })
+    Ok(QrDisplay::Rendered { text, loopback_hints: is_loopback.then(loopback_hints) })
 }
 
 /// Renders the human-readable pairing card (with optional UTF-8 half-block or ASCII QR).
@@ -695,10 +692,10 @@ pub(crate) fn render_pair_card_text(
         ));
     }
     match qr {
-        QrDisplay::Rendered { text, forced_loopback } => {
-            if *forced_loopback {
+        QrDisplay::Rendered { text, loopback_hints } => {
+            if loopback_hints.is_some() {
                 buf.push_str(
-                    "2. Local/simulator loopback QR (forced via --qr; unreachable from a physical phone):\n\n",
+                    "2. Scan this QR code for local/simulator use only (for a phone, run 'imp up --tailscale --pair' or bind LAN):\n\n",
                 );
             } else {
                 buf.push_str(
@@ -710,16 +707,10 @@ pub(crate) fn render_pair_card_text(
                 buf.push('\n');
             }
             buf.push('\n');
-        }
-        QrDisplay::SuppressedNonTty => {
-            buf.push_str("2. Terminal QR suppressed (stdout is not a TTY; pass --qr to render).\n");
-        }
-        QrDisplay::SuppressedLoopback { hints } => {
-            buf.push_str(
-                "2. Phone QR withheld for loopback URL (run 'imp up --setup' or pass --url <URL>; pass --qr only for local/simulator testing).\n",
-            );
-            for hint in hints {
-                buf.push_str(&format!("   - {hint}\n"));
+            if let Some(hints) = loopback_hints {
+                for hint in hints {
+                    buf.push_str(&format!("   - {hint}\n"));
+                }
             }
         }
         QrDisplay::SuppressedNarrow { cols, needed, is_ascii } => {
@@ -831,14 +822,11 @@ fn create_and_render_pairing_with_caps(
     let is_loopback =
         classify_pair_url(&out.base_url).is_some_and(|(_, k)| k == PairHostKind::Loopback);
     let (qr_payload, qr_kind) = select_qr_payload(&out, args.native_qr);
-    let qr_display = if as_json || args.no_qr {
+    let qr_display = if as_json || args.no_qr || (super::style::is_agent() && !args.qr) {
         QrDisplay::Unavailable
     } else {
-        select_and_render_qr(ui, qr_payload, is_loopback, args.qr, caps, || {
-            let ips = ServicePlatform::detect()
-                .map(|p| discover_host_ipv4s(std::env::var_os("PATH").as_deref(), p))
-                .unwrap_or_default();
-            build_loopback_hints(&out.base_url, &ips)
+        select_and_render_qr(ui, qr_payload, is_loopback, caps, || {
+            build_loopback_hints(&out.base_url, &discover_current_host_ipv4s())
         })?
     };
 
@@ -1010,30 +998,82 @@ pub(crate) fn format_pair_wait_outcome(pairing_id: &str, outcome: &PairWaitOutco
 
 struct PairConfigEndpointHints {
     public_url: Option<String>,
+    ui_bind: Option<String>,
     ui_port: u16,
     ui_base_path: String,
+    store_http_bind_host: Option<String>,
     store_http_target: Option<(u16, String)>,
 }
 
-fn parse_bind_port(raw: &str) -> Option<u16> {
+fn parse_bind_host_port(raw: &str) -> Option<(String, u16)> {
     raw.parse::<std::net::SocketAddr>()
         .ok()
-        .map(|a| a.port())
+        .map(|a| (a.ip().to_string(), a.port()))
         .or_else(|| {
             let (host, port) = raw.rsplit_once(':')?;
             if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
                 return None;
             }
-            port.parse::<u16>().ok()
+            Some((host.trim().to_string(), port.parse::<u16>().ok()?))
         })
-        .filter(|&p| p > 0)
+        .filter(|(_, p)| *p > 0)
+}
+
+fn format_lan_base_url(host: &str, port: u16, base_path: &str) -> Option<String> {
+    let bare = strip_brackets(host.trim());
+    if bare.is_empty() || is_unspecified_host(bare) {
+        return None;
+    }
+    let authority_host = if bare.contains(':') { format!("[{bare}]") } else { bare.to_string() };
+    let candidate = format!("http://{authority_host}:{port}{base_path}");
+    match validate_pairing_base_url(&candidate) {
+        Ok((norm, PairHostKind::Lan)) => Some(norm),
+        _ => None,
+    }
+}
+
+/// Resolves a LAN `http://` pairing URL when a configured bind address listens on a concrete LAN
+/// host or an unspecified interface (`0.0.0.0`/`::`). Loopback, Tailscale, and public binds return
+/// `None` so `imp pair` never emits an unreachable LAN URL or cleartext non-LAN URL.
+fn resolve_bound_lan_url(
+    hints: &PairConfigEndpointHints,
+    discover_ips: impl FnOnce() -> DiscoveredHostIps,
+) -> Option<String> {
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(ref bind) = hints.ui_bind {
+        candidates.push((bind.as_str(), hints.ui_port, hints.ui_base_path.as_str()));
+    }
+    if let (Some(ref host), Some((port, ref bp))) =
+        (&hints.store_http_bind_host, &hints.store_http_target)
+    {
+        candidates.push((host.as_str(), *port, bp.as_str()));
+    }
+    let mut discover = Some(discover_ips);
+    let mut discovered: Option<DiscoveredHostIps> = None;
+    for (bind_host, port, base_path) in candidates {
+        if is_unspecified_host(bind_host) {
+            if let Some(f) = discover.take() {
+                discovered = Some(f());
+            }
+            if let Some(ip) = discovered.as_ref().and_then(|d| d.lan.first()) {
+                if let Some(url) = format_lan_base_url(&ip.to_string(), port, base_path) {
+                    return Some(url);
+                }
+            }
+        } else if let Some(url) = format_lan_base_url(bind_host, port, base_path) {
+            return Some(url);
+        }
+    }
+    None
 }
 
 fn read_pair_endpoint_hints(cfg_path: Option<&Path>) -> Result<PairConfigEndpointHints, String> {
     let mut hints = PairConfigEndpointHints {
         public_url: None,
+        ui_bind: None,
         ui_port: DEFAULT_LOCAL_PORT,
         ui_base_path: String::new(),
+        store_http_bind_host: None,
         store_http_target: None,
     };
     let Some(path) = cfg_path.filter(|p| p.is_file()) else {
@@ -1079,15 +1119,17 @@ fn read_pair_endpoint_hints(cfg_path: Option<&Path>) -> Result<PairConfigEndpoin
             hints.ui_port = port;
         }
     }
+    hints.ui_bind = opt_str(ui_tbl, "bind", "ui")?;
     if let Some(bp) = opt_str(ui_tbl, "base_path", "ui")? {
         hints.ui_base_path = normalize_ui_base_path(&bp)?;
     }
     if let Some(bind) = opt_str(sh_tbl, "bind", "store.http")? {
-        if let Some(port) = parse_bind_port(&bind) {
+        if let Some((host, port)) = parse_bind_host_port(&bind) {
             let bp = match opt_str(sh_tbl, "base_path", "store.http")? {
                 Some(raw_bp) => normalize_ui_base_path(&raw_bp)?,
                 None => String::new(),
             };
+            hints.store_http_bind_host = Some(host);
             hints.store_http_target = Some((port, bp));
         }
     }
@@ -1096,8 +1138,10 @@ fn read_pair_endpoint_hints(cfg_path: Option<&Path>) -> Result<PairConfigEndpoin
 
 /// Resolves the pairing base URL when `--url` is omitted:
 /// non-loopback `[store.http].public_url` > non-loopback `[ui].public_url` > active read-only
-/// `tailscale serve` HTTPS URL (`RemoteAccessState::Active` only, `<= 2 s` total budget) >
-/// configured loopback `public_url` (or `None` so [`UiBackend`] uses local loopback).
+/// `tailscale serve` HTTPS URL (`RemoteAccessState::Active` only, `<= 2 s` total budget,
+/// including macOS `Tailscale.app` fallback) > LAN URL from a LAN- or wildcard-bound
+/// `[ui].bind` / `[store.http].bind` > configured loopback `public_url` (or `None` so
+/// [`UiBackend`] uses local loopback).
 async fn resolve_auto_pair_endpoint(
     cfg_path: Option<&Path>,
 ) -> Result<(Option<String>, Option<String>), String> {
@@ -1111,10 +1155,10 @@ async fn resolve_auto_pair_endpoint(
         loopback_configured = Some(norm);
     }
 
-    let mut targets = vec![(hints.ui_port, hints.ui_base_path)];
-    if let Some(store_target) = hints.store_http_target {
-        if store_target != targets[0] {
-            targets.push(store_target);
+    let mut targets = vec![(hints.ui_port, hints.ui_base_path.clone())];
+    if let Some(ref store_target) = hints.store_http_target {
+        if *store_target != targets[0] {
+            targets.push(store_target.clone());
         }
     }
     let deadline = tokio::time::Instant::now() + MAX_REMOTE_ACCESS_PROBE_TIMEOUT;
@@ -1162,11 +1206,15 @@ async fn resolve_auto_pair_endpoint(
             RemoteAccessState::Off | RemoteAccessState::CertPending => {}
         }
     }
+    if let Some(lan_url) = resolve_bound_lan_url(&hints, discover_current_host_ipv4s) {
+        return Ok((Some(lan_url), None));
+    }
     Ok((loopback_configured, None))
 }
 
 /// Mints and prints a pairing offer, then on an interactive TTY (unless `--no-wait`, `--json`,
-/// loopback-withheld, or `device_auth` disabled) waits live for the phone to redeem it.
+/// `--agent`, loopback-only without `--qr`/`--open`, or `device_auth` disabled) waits live for the
+/// phone to redeem it.
 pub(crate) async fn create_render_and_maybe_wait_pairing(
     ui: &dyn UiBackend,
     opts: PairRenderOpts<'_>,
@@ -1501,7 +1549,7 @@ pub async fn run_pair_command_typed_async(
                 "UI backend is not attached; device pairing requires a UiBackend (run via the `imp` binary)",
             ));
         };
-        let as_json = fmt == OutputFormat::Json;
+        let as_json = matches!(fmt, OutputFormat::Json | OutputFormat::Jsonl);
         create_render_and_maybe_wait_pairing(
             ui_backend,
             PairRenderOpts {
@@ -1542,7 +1590,7 @@ pub fn run_pair_command_typed(
 ) -> Result<(), PairCliError> {
     let cfg_path = resolve_config_path(cfg);
     let store_paths = collect_store_paths(cfg, store);
-    let as_json = fmt == OutputFormat::Json;
+    let as_json = matches!(fmt, OutputFormat::Json | OutputFormat::Jsonl);
 
     if args.regenerate && !args.cloud_bootstrap {
         return Err(PairCliError::new(
@@ -2055,34 +2103,37 @@ utun4: flags=8051<UP,POINTOPOINT>\n\
             columns: Some(80),
         };
 
-        // Loopback suppressed on TTY unless --qr.
-        assert!(matches!(
-            select_and_render_qr(&ui, payload, true, false, color_tty, || vec!["hint".into()]).unwrap(),
-            QrDisplay::SuppressedLoopback { .. }
-        ));
-        assert!(matches!(
-            select_and_render_qr(&ui, payload, true, true, color_tty, Vec::new).unwrap(),
-            QrDisplay::Rendered { forced_loopback: true, .. }
-        ));
+        // Loopback renders QR by default with loopback hints and per-line ANSI on color TTY.
+        let QrDisplay::Rendered { text: lo_text, loopback_hints } =
+            select_and_render_qr(&ui, payload, true, color_tty, || vec!["hint".into()]).unwrap()
+        else {
+            panic!("expected rendered loopback QR");
+        };
+        assert_eq!(loopback_hints, Some(vec!["hint".to_string()]));
+        for line in lo_text.lines() {
+            assert!(line.starts_with("\x1b[97;40m") && line.ends_with("\x1b[0m"));
+            assert_eq!(line.matches("\x1b[97;40m").count(), 1);
+        }
 
         // Color UTF-8 TTY wraps strictly per line without spanning '\n'.
-        let QrDisplay::Rendered { text, .. } =
-            select_and_render_qr(&ui, payload, false, false, color_tty, Vec::new).unwrap()
+        let QrDisplay::Rendered { text, loopback_hints } =
+            select_and_render_qr(&ui, payload, false, color_tty, Vec::new).unwrap()
         else {
             panic!("expected rendered QR");
         };
+        assert_eq!(loopback_hints, None);
         for line in text.lines() {
             assert!(line.starts_with("\x1b[97;40m") && line.ends_with("\x1b[0m"));
             assert_eq!(line.matches("\x1b[97;40m").count(), 1);
         }
 
-        // NO_COLOR and non-TTY --qr stay strictly ANSI-free.
+        // NO_COLOR and non-TTY render QR by default and stay strictly ANSI-free.
         for caps in [
             TerminalCaps { no_color: true, ..color_tty },
             TerminalCaps { is_tty: false, ..color_tty },
         ] {
             let QrDisplay::Rendered { text, .. } =
-                select_and_render_qr(&ui, payload, false, true, caps, Vec::new).unwrap()
+                select_and_render_qr(&ui, payload, false, caps, Vec::new).unwrap()
             else {
                 panic!("expected rendered QR");
             };
@@ -2096,7 +2147,6 @@ utun4: flags=8051<UP,POINTOPOINT>\n\
                 &ui,
                 payload,
                 false,
-                false,
                 TerminalCaps { columns: Some(28), ..color_tty },
                 Vec::new,
             )
@@ -2108,7 +2158,6 @@ utun4: flags=8051<UP,POINTOPOINT>\n\
                 &ui,
                 payload,
                 false,
-                false,
                 TerminalCaps { dumb: true, columns: Some(57), ..color_tty },
                 Vec::new,
             )
@@ -2118,7 +2167,6 @@ utun4: flags=8051<UP,POINTOPOINT>\n\
         let QrDisplay::Rendered { text: ascii, .. } = select_and_render_qr(
             &ui,
             payload,
-            false,
             false,
             TerminalCaps { utf8: false, columns: Some(58), ..color_tty },
             Vec::new,
@@ -2148,10 +2196,58 @@ utun4: flags=8051<UP,POINTOPOINT>\n\
             device_auth_enabled: true,
             public_url: None,
         };
-        assert!(!render_pair_card_text(&mk_out("https://imp.example.com"), &QrDisplay::SuppressedNonTty, None, None).contains("Tailscale"));
-        assert!(render_pair_card_text(&mk_out("https://box.tail1.ts.net"), &QrDisplay::SuppressedNonTty, None, None).contains("Tailscale"));
-        assert!(render_pair_card_text(&mk_out("http://192.168.1.42:7700"), &QrDisplay::SuppressedNonTty, None, None).contains("local network"));
-        assert!(render_pair_card_text(&mk_out("http://127.0.0.1:7700"), &QrDisplay::SuppressedLoopback { hints: vec![] }, None, None).contains("loopback-only"));
+        assert!(!render_pair_card_text(&mk_out("https://imp.example.com"), &QrDisplay::Unavailable, None, None).contains("Tailscale"));
+        assert!(render_pair_card_text(&mk_out("https://box.tail1.ts.net"), &QrDisplay::Unavailable, None, None).contains("Tailscale"));
+        assert!(render_pair_card_text(&mk_out("http://192.168.1.42:7700"), &QrDisplay::Unavailable, None, None).contains("local network"));
+        let lo_card = render_pair_card_text(
+            &mk_out("http://127.0.0.1:7700"),
+            &QrDisplay::Rendered { text: "████\n".into(), loopback_hints: Some(vec!["bind hint".into()]) },
+            None,
+            None,
+        );
+        assert!(lo_card.contains("loopback-only") && lo_card.contains("local/simulator"));
+        assert!(lo_card.contains("████") && lo_card.contains("   - bind hint"));
+
+        // Bound LAN resolution selects concrete LAN or wildcard binds, never loopback/Tailscale/public.
+        let mk_hints = |ui_bind: Option<&str>, sh_bind: Option<(&str, u16, &str)>| {
+            PairConfigEndpointHints {
+                public_url: None,
+                ui_bind: ui_bind.map(str::to_string),
+                ui_port: 7742,
+                ui_base_path: "/imp".into(),
+                store_http_bind_host: sh_bind.map(|(h, _, _)| h.to_string()),
+                store_http_target: sh_bind.map(|(_, p, bp)| (p, bp.to_string())),
+            }
+        };
+        let lan_ips = || DiscoveredHostIps {
+            lan: vec![Ipv4Addr::new(192, 168, 1, 42)],
+            tailscale: vec![Ipv4Addr::new(100, 64, 1, 9)],
+        };
+        assert_eq!(
+            resolve_bound_lan_url(&mk_hints(Some("192.168.1.20"), None), DiscoveredHostIps::default).as_deref(),
+            Some("http://192.168.1.20:7742/imp")
+        );
+        assert_eq!(
+            resolve_bound_lan_url(&mk_hints(Some("fd00::1"), None), DiscoveredHostIps::default).as_deref(),
+            Some("http://[fd00::1]:7742/imp")
+        );
+        for wildcard in ["0.0.0.0", "::", "[::]"] {
+            assert_eq!(
+                resolve_bound_lan_url(&mk_hints(Some(wildcard), None), lan_ips).as_deref(),
+                Some("http://192.168.1.42:7742/imp")
+            );
+            assert_eq!(
+                resolve_bound_lan_url(&mk_hints(Some(wildcard), None), DiscoveredHostIps::default),
+                None
+            );
+        }
+        for rejected in [None, Some("127.0.0.1"), Some("::1"), Some("100.64.1.9"), Some("203.0.113.5")] {
+            assert_eq!(resolve_bound_lan_url(&mk_hints(rejected, None), lan_ips), None);
+        }
+        assert_eq!(
+            resolve_bound_lan_url(&mk_hints(Some("127.0.0.1"), Some(("0.0.0.0", 7799, "/s"))), lan_ips).as_deref(),
+            Some("http://192.168.1.42:7799/s")
+        );
     }
 
     #[tokio::test]
