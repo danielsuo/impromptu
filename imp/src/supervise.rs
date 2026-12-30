@@ -39,7 +39,7 @@ pub const ENV_SUPERVISOR_LOOPBACK_PROXY: &str = "IMP_SUPERVISOR_LOOPBACK_PROXY";
 /// Persistent `DeviceAuthStore` directory passed from `imp up` to its child
 /// `imp store --http` when `[ui].device_auth = true` (no CLI flag for LKG rollback safety).
 pub const ENV_SUPERVISOR_DEVICE_AUTH_DIR: &str = "IMP_SUPERVISOR_DEVICE_AUTH_DIR";
-/// Marks a supervised `imp serve state --http` child so it installs `WakeRouter` and
+/// Marks a supervised `imp state --http` child so it installs `WakeRouter` and
 /// `AttentionCap` on its authoritative SQLite `StoreHooks` (no CLI flag for LKG rollback safety).
 pub(crate) const ENV_SUPERVISOR_WAKE_ROUTER: &str = "IMP_SUPERVISOR_WAKE_ROUTER";
 /// Selects the `agent_runtime = 1` provider plugin for a supervised standing `lead` child

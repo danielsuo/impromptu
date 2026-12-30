@@ -1028,16 +1028,18 @@ run_imp_cli() {
 }
 
 IMP_HELP="$(run_imp_cli --help)"
-for subcmd in up down status upgrade pair secret pkg serve; do
+for subcmd in up down status upgrade state ui agent pair secret pkg; do
   if ! echo "${IMP_HELP}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
     echo "  ✗ imp --help missing expected subcommand '${subcmd}'" >&2
     exit 1
   fi
 done
-if echo "${IMP_HELP}" | grep -qE "^[[:space:]]+plugin([[:space:]]|$)"; then
-  echo "  ✗ imp --help still exposes removed subcommand 'plugin'" >&2
-  exit 1
-fi
+for hidden_subcmd in plugin serve; do
+  if echo "${IMP_HELP}" | grep -qE "^[[:space:]]+${hidden_subcmd}([[:space:]]|$)"; then
+    echo "  ✗ imp --help still exposes removed/hidden subcommand '${hidden_subcmd}'" >&2
+    exit 1
+  fi
+done
 run_imp_cli -v --help >/dev/null
 run_imp_cli --verbose --help >/dev/null
 SCHEMA_OUT="$(run_imp_cli pkg schema)"

@@ -229,7 +229,8 @@ class TestShUiAssetsRootTest(unittest.TestCase):
         'elif [[ "${sub}" == "run" ]]; then\n'
         '  case "$*" in\n'
         '    *"--help"*)\n'
-        "      printf '  %s\\n' up down status upgrade pair secret pkg serve\n"
+        "      printf '  %s\\n' up down status upgrade state ui agent"
+        " pair secret pkg\n"
         "      ;;\n"
         '    *"pkg schema"*)\n'
         '      printf \'{"ok":true}\\n\'\n'
@@ -437,7 +438,8 @@ class TestShUiAssetsRootTest(unittest.TestCase):
         ' >> "${TEST_SH_LOG}"\n'
         'case "$*" in\n'
         '  *"--help"*)\n'
-        "    printf '  %s\\n' up down status upgrade pair secret pkg serve\n"
+        "    printf '  %s\\n' up down status upgrade state ui agent"
+        " pair secret pkg\n"
         "    ;;\n"
         '  "pkg schema")\n'
         '    printf \'{"ok":true}\\n\'\n'

@@ -131,7 +131,7 @@ pub async fn run_state_subcommand(
 fn reject_server_flags(parent: &StateArgs, sub_name: &str) -> Result<(), MigrateError> {
     if parent.has_server_flags() {
         return Err(MigrateError::usage(format!(
-            "server flags (--listen, --http, --auth-token-env, --auth-config, --cors-origin) cannot be combined with 'imp serve state {sub_name}'"
+            "server flags (--listen, --http, --auth-token-env, --auth-config, --cors-origin) cannot be combined with 'imp state {sub_name}'"
         )));
     }
     Ok(())
@@ -1256,14 +1256,13 @@ pub async fn run_state_backup(
 
 #[cfg(test)]
 mod tests {
-    use crate::cli::{AgentCli, EngineCommand, ServeSubcommand};
+    use crate::cli::{AgentCli, EngineCommand};
     use clap::Parser;
 
     #[test]
     fn rollback_rejects_dry_run_with_exit_2() {
         let err = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "state",
             "migrate",
             "--rollback",
@@ -1280,7 +1279,6 @@ mod tests {
     fn state_cli_parses_and_redacts_debug_uris() {
         let cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "state",
             "mirror",
             "--from",
@@ -1290,12 +1288,9 @@ mod tests {
             "--once",
             "--json",
         ])
-        .expect("parse serve state mirror");
-        let Some(EngineCommand::Serve { command: Some(sub), .. }) = cli.command else {
-            panic!("expected EngineCommand::Serve(State)");
-        };
-        let ServeSubcommand::State(args) = *sub else {
-            panic!("expected ServeSubcommand::State");
+        .expect("parse state mirror");
+        let Some(EngineCommand::State(args)) = cli.command else {
+            panic!("expected EngineCommand::State");
         };
         let dbg = format!("{args:?}");
         assert!(!dbg.contains("supersecret"), "{dbg}");

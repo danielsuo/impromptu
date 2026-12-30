@@ -1755,17 +1755,17 @@ async fn run_imp_state_cli(
         .kill_on_drop(true);
     let child = cmd
         .spawn()
-        .map_err(|e| CloudStateOpError::new(500, "E_SPAWN_FAILED", format!("spawn imp serve state: {e}")))?;
+        .map_err(|e| CloudStateOpError::new(500, "E_SPAWN_FAILED", format!("spawn imp state: {e}")))?;
     let output = tokio::time::timeout(STATE_CLI_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| {
             CloudStateOpError::new(
                 504,
                 "E_STATE_TIMEOUT",
-                format!("imp serve state timed out after {}s", STATE_CLI_TIMEOUT.as_secs()),
+                format!("imp state timed out after {}s", STATE_CLI_TIMEOUT.as_secs()),
             )
         })?
-        .map_err(|e| CloudStateOpError::new(500, "E_SPAWN_FAILED", format!("wait imp serve state: {e}")))?;
+        .map_err(|e| CloudStateOpError::new(500, "E_SPAWN_FAILED", format!("wait imp state: {e}")))?;
     let stdout_slice = &output.stdout[..output.stdout.len().min(MAX_STATE_CLI_OUTPUT_BYTES)];
     let stderr_slice = &output.stderr[..output.stderr.len().min(MAX_STATE_CLI_OUTPUT_BYTES)];
     let stdout_text = String::from_utf8_lossy(stdout_slice);
@@ -1792,7 +1792,7 @@ async fn run_imp_state_cli(
     Err(CloudStateOpError::new(
         500,
         "E_STATE_OUTPUT_INVALID",
-        "imp serve state --json returned non-JSON output",
+        "imp state --json returned non-JSON output",
     ))
 }
 
@@ -1815,7 +1815,7 @@ fn spawn_detached_imp_state_cli(
         .stderr(std::process::Stdio::null());
     let mut child = cmd
         .spawn()
-        .map_err(|e| CloudStateOpError::new(500, "E_SPAWN_FAILED", format!("spawn imp serve state: {e}")))?;
+        .map_err(|e| CloudStateOpError::new(500, "E_SPAWN_FAILED", format!("spawn imp state: {e}")))?;
     let pid = child.id().unwrap_or(0);
     tokio::spawn(async move {
         let _ = child.wait().await;
@@ -1935,7 +1935,7 @@ fn build_cutover_args(
     layout: &SuperviseLayout,
     dry_run: bool,
 ) -> Result<Vec<String>, CloudStateOpError> {
-    let mut args = vec!["serve".into(), "state".into(), "migrate".into(), "--cutover".into()];
+    let mut args = vec!["state".into(), "migrate".into(), "--cutover".into()];
     if let Some(ref id) = p.mirror_id {
         let valid = validate_mirror_id(id).map_err(|e| CloudStateOpError::usage(e.message))?;
         args.extend(["--mirror-id".into(), valid]);
@@ -2144,7 +2144,6 @@ pub async fn dispatch_cloud_state_op(
                 return Ok(json!({ "ok": true, "status": status }));
             }
             let mut args = vec![
-                "serve".into(),
                 "state".into(),
                 "mirror".into(),
                 "--status".into(),
@@ -2206,7 +2205,6 @@ pub async fn dispatch_cloud_state_op(
                 None => derive_mirror_id(&from, &to, p.scope.as_deref().unwrap_or("")),
             };
             let mut args = vec![
-                "serve".into(),
                 "state".into(),
                 "mirror".into(),
                 "--from".into(),
@@ -2280,7 +2278,7 @@ pub async fn dispatch_cloud_state_op(
         }
         "state.migrate_rollback" => {
             let p: StateMigrateRollbackParams = parse_state_params(params)?;
-            let mut args = vec!["serve".into(), "state".into(), "migrate".into(), "--rollback".into()];
+            let mut args = vec!["state".into(), "migrate".into(), "--rollback".into()];
             push_opt_confined_path(&mut args, "--manifest", p.manifest.as_deref(), &layout)?;
             args.extend([
                 "--mode".into(),
@@ -3309,18 +3307,14 @@ mod tests {
                     .map(|s| String::from_utf8(s.to_vec()).unwrap()),
             );
             assert_eq!(
-                argv.get(1..3).map(|s| [s[0].as_str(), s[1].as_str()]),
-                Some(["serve", "state"]),
-                "{op} must invoke `imp serve state`, got {argv:?}"
+                argv.get(1).map(String::as_str),
+                Some("state"),
+                "{op} must invoke `imp state`, got {argv:?}"
             );
             let parsed = crate::AgentCli::try_parse_from(&argv)
                 .unwrap_or_else(|e| panic!("{op} argv failed to parse ({argv:?}): {e}"));
             assert!(
-                matches!(
-                    parsed.command,
-                    Some(crate::EngineCommand::Serve { command: Some(ref sub), .. })
-                        if matches!(sub.as_ref(), crate::ServeSubcommand::State(_))
-                ),
+                matches!(parsed.command, Some(crate::EngineCommand::State(_))),
                 "{op} parsed to unexpected command: {:?}",
                 parsed.command
             );

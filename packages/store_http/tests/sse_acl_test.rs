@@ -929,13 +929,8 @@ async fn http_ring_gap_invalidates_cached_authorizer_and_commit_batches_acl_even
     let _ = task.await;
 }
 
-#[tokio::test]
-async fn http_invite_revoke_and_router_only_traces_stream_invalidate_immediately() {
-    use impromptu_core::state::{ColSpec, ColType, SqlVal, TableSpec};
-    use impromptu_store::StoreServerAuth;
-    use std::collections::BTreeMap;
-
-    let backend = Arc::new(MemoryBackend::new());
+fn ensure_store_members_table(backend: &dyn StoreBackend) {
+    use impromptu_core::state::{ColSpec, ColType, TableSpec};
     let nullable_text = |name: &str| ColSpec {
         name: name.into(),
         ty: ColType::Text,
@@ -959,31 +954,48 @@ async fn http_invite_revoke_and_router_only_traces_stream_invalidate_immediately
             versioned: true,
         })
         .unwrap();
-    let put_member = |principal: &str, role: &str, status: &str, silent: bool| {
-        backend
-            .commit(
-                &[],
-                &[CommitOp::TablePut {
-                    table: "store_members".into(),
-                    pk: SqlVal::Text(principal.into()),
-                    values: BTreeMap::from([
-                        ("principal".into(), SqlVal::Text(principal.into())),
-                        ("external_iss".into(), SqlVal::Null),
-                        ("external_sub".into(), SqlVal::Null),
-                        ("role".into(), SqlVal::Text(role.into())),
-                        ("status".into(), SqlVal::Text(status.into())),
-                        ("invited_by".into(), SqlVal::Null),
-                        ("joined_at_ms".into(), SqlVal::Int(1)),
-                        ("updated_at_ms".into(), SqlVal::Int(2)),
-                    ]),
-                    actor: "store".into(),
-                    silent,
-                }],
-            )
-            .unwrap();
-    };
-    put_member("human:alice", "owner", "active", true);
-    put_member("human:carol", "member", "active", true);
+}
+
+fn put_store_member(
+    backend: &dyn StoreBackend,
+    principal: &str,
+    role: &str,
+    status: &str,
+    silent: bool,
+) {
+    use impromptu_core::state::SqlVal;
+    use std::collections::BTreeMap;
+    backend
+        .commit(
+            &[],
+            &[CommitOp::TablePut {
+                table: "store_members".into(),
+                pk: SqlVal::Text(principal.into()),
+                values: BTreeMap::from([
+                    ("principal".into(), SqlVal::Text(principal.into())),
+                    ("external_iss".into(), SqlVal::Null),
+                    ("external_sub".into(), SqlVal::Null),
+                    ("role".into(), SqlVal::Text(role.into())),
+                    ("status".into(), SqlVal::Text(status.into())),
+                    ("invited_by".into(), SqlVal::Null),
+                    ("joined_at_ms".into(), SqlVal::Int(1)),
+                    ("updated_at_ms".into(), SqlVal::Int(2)),
+                ]),
+                actor: "store".into(),
+                silent,
+            }],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn http_invite_revoke_and_router_only_traces_stream_invalidate_immediately() {
+    use impromptu_store::StoreServerAuth;
+
+    let backend = Arc::new(MemoryBackend::new());
+    ensure_store_members_table(backend.as_ref());
+    put_store_member(backend.as_ref(), "human:alice", "owner", "active", true);
+    put_store_member(backend.as_ref(), "human:carol", "member", "active", true);
 
     let auth = Arc::new(DigestTokenAuthBackend::new("inst_router_trace"));
     auth.insert(
@@ -1084,7 +1096,7 @@ async fn http_invite_revoke_and_router_only_traces_stream_invalidate_immediately
     assert!(!carol_acl.check("n:carol"));
 
     // Direct backend revocation of carol closes the stream via tailer -> acl_epoch.
-    put_member("human:carol", "member", "revoked", false);
+    put_store_member(backend.as_ref(), "human:carol", "member", "revoked", false);
     assert!(
         trace_sse.next_frame().await.is_none(),
         "router()-only traces/stream must close on direct backend revocation"
@@ -1096,56 +1108,12 @@ async fn http_invite_revoke_and_router_only_traces_stream_invalidate_immediately
 
 #[tokio::test]
 async fn sse_filtered_stream_evicts_cached_visibility_on_unmatched_node_mutations() {
-    use impromptu_core::state::{ColSpec, ColType, SqlVal, TableSpec};
     use impromptu_store::{DeclarativePolicyEngine, StoreServerAuth};
-    use std::collections::BTreeMap;
 
     let backend = Arc::new(MemoryBackend::new());
-    let nullable_text = |name: &str| ColSpec {
-        name: name.into(),
-        ty: ColType::Text,
-        nullable: true,
-    };
-    backend
-        .ensure_table_spec(&TableSpec {
-            name: "store_members".into(),
-            primary_key: "principal".into(),
-            columns: vec![
-                ColSpec::new("principal", ColType::Text),
-                nullable_text("external_iss"),
-                nullable_text("external_sub"),
-                ColSpec::new("role", ColType::Text),
-                ColSpec::new("status", ColType::Text),
-                nullable_text("invited_by"),
-                ColSpec::new("joined_at_ms", ColType::Int),
-                ColSpec::new("updated_at_ms", ColType::Int),
-            ],
-            indexes: Vec::new(),
-            versioned: true,
-        })
-        .unwrap();
+    ensure_store_members_table(backend.as_ref());
     for (principal, role) in [("human:alice", "owner"), ("human:bob", "member")] {
-        backend
-            .commit(
-                &[],
-                &[CommitOp::TablePut {
-                    table: "store_members".into(),
-                    pk: SqlVal::Text(principal.into()),
-                    values: BTreeMap::from([
-                        ("principal".into(), SqlVal::Text(principal.into())),
-                        ("external_iss".into(), SqlVal::Null),
-                        ("external_sub".into(), SqlVal::Null),
-                        ("role".into(), SqlVal::Text(role.into())),
-                        ("status".into(), SqlVal::Text("active".into())),
-                        ("invited_by".into(), SqlVal::Null),
-                        ("joined_at_ms".into(), SqlVal::Int(1)),
-                        ("updated_at_ms".into(), SqlVal::Int(1)),
-                    ]),
-                    actor: "store".into(),
-                    silent: true,
-                }],
-            )
-            .unwrap();
+        put_store_member(backend.as_ref(), principal, role, "active", true);
     }
 
     backend
@@ -1371,4 +1339,551 @@ async fn sse_filtered_stream_evicts_cached_visibility_on_unmatched_node_mutation
 
     drop(bob_sse);
     handle.shutdown().await.unwrap();
+}
+
+struct ClockBackend {
+    inner: MemoryBackend,
+    now_ms: std::sync::atomic::AtomicI64,
+    offset_ms: std::sync::atomic::AtomicI64,
+    use_wall: AtomicBool,
+}
+
+impl ClockBackend {
+    fn wall() -> Self {
+        Self {
+            inner: MemoryBackend::new(),
+            now_ms: std::sync::atomic::AtomicI64::new(0),
+            offset_ms: std::sync::atomic::AtomicI64::new(0),
+            use_wall: AtomicBool::new(true),
+        }
+    }
+
+    fn fixed(now_ms: i64) -> Self {
+        Self {
+            inner: MemoryBackend::new(),
+            now_ms: std::sync::atomic::AtomicI64::new(now_ms),
+            offset_ms: std::sync::atomic::AtomicI64::new(0),
+            use_wall: AtomicBool::new(false),
+        }
+    }
+}
+
+impl StoreBackend for ClockBackend {
+    fn ensure_table(&self, s: &impromptu_core::state::TableSchema) -> Result<(), String> {
+        self.inner.ensure_table(s)
+    }
+    fn commit(
+        &self,
+        p: &[impromptu_core::state::Precondition],
+        o: &[CommitOp],
+    ) -> Result<impromptu_core::state::CommitResult, impromptu_core::state::CommitError> {
+        self.inner.commit(p, o)
+    }
+    fn read(
+        &self,
+        req: impromptu_core::state::StoreRead,
+    ) -> Result<impromptu_core::state::StoreReadResult, String> {
+        self.inner.read(req)
+    }
+    fn try_read_table_spec(
+        &self,
+        s: &impromptu_core::state::TableSpec,
+        r: impromptu_core::state::StoreRead,
+    ) -> Result<Option<impromptu_core::state::StoreReadResult>, String> {
+        self.inner.try_read_table_spec(s, r)
+    }
+    fn subscribe(
+        &self,
+        h: &[impromptu_core::state::Handle],
+    ) -> impromptu_core::state::StoreSubscription {
+        self.inner.subscribe(h)
+    }
+    fn subscribe_all(&self) -> impromptu_core::state::StoreSubscription {
+        self.inner.subscribe_all()
+    }
+    fn now_ms(&self) -> i64 {
+        if self.use_wall.load(Ordering::Acquire) {
+            self.inner
+                .now_ms()
+                .saturating_add(self.offset_ms.load(Ordering::Acquire))
+        } else {
+            self.now_ms.load(Ordering::Acquire)
+        }
+    }
+}
+
+struct ScriptedSseAuth {
+    backend: Arc<ClockBackend>,
+    short_ttl_ms: i64,
+    cancelled: tokio_util::sync::CancellationToken,
+    live: tokio_util::sync::CancellationToken,
+    revoke_member_on_active: AtomicBool,
+    expire_on_rev_token: AtomicBool,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl ScriptedSseAuth {
+    fn new(backend: Arc<ClockBackend>, short_ttl_ms: i64) -> Self {
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        Self {
+            backend,
+            short_ttl_ms,
+            cancelled,
+            live: tokio_util::sync::CancellationToken::new(),
+            revoke_member_on_active: AtomicBool::new(false),
+            expire_on_rev_token: AtomicBool::new(false),
+            calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl AuthBackend for ScriptedSseAuth {
+    fn instance_id(&self) -> &str {
+        "inst_sse_parity"
+    }
+
+    async fn authenticate(&self, cred: &AuthCredential) -> Result<AuthenticatedIdentity, AuthError> {
+        let secret = cred.secret();
+        let principal = if secret == "bob-ok" {
+            "human:bob"
+        } else {
+            "human:alice"
+        };
+        let mut id = AuthenticatedIdentity::new(
+            Principal::parse(principal).unwrap(),
+            AuthScope::Owner,
+            AuthTransport::Bearer,
+        );
+        id.session_id = Some(secret.to_string());
+        match secret {
+            "ok" | "bob-ok" | "pre-cancelled" | "removed-inactive" | "fallback-inactive"
+            | "active-revoked-err" | "active-internal" | "revoke-member-pre-hello" => {}
+            "expire-during-catchup" => {
+                id.expires_at_ms = Some(self.backend.now_ms() + 1_000);
+            }
+            "short-lived" => {
+                id.expires_at_ms = Some(self.backend.now_ms() + self.short_ttl_ms);
+            }
+            _ => return Err(AuthError::InvalidCredential),
+        }
+        Ok(id)
+    }
+
+    fn revocation_token(
+        &self,
+        identity: &AuthenticatedIdentity,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        let sid = identity.session_id.as_deref().unwrap_or("");
+        self.calls.lock().unwrap().push(format!("rev:{sid}"));
+        match sid {
+            "pre-cancelled" => Some(self.cancelled.clone()),
+            "removed-inactive" | "active-revoked-err" | "active-internal" => None,
+            "expire-during-catchup" => {
+                if self.expire_on_rev_token.load(Ordering::Acquire) {
+                    self.backend.offset_ms.fetch_add(2_000, Ordering::AcqRel);
+                    self.backend.now_ms.fetch_add(2_000, Ordering::AcqRel);
+                }
+                Some(self.live.clone())
+            }
+            _ => Some(self.live.clone()),
+        }
+    }
+
+    async fn is_active(&self, identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+        let sid = identity.session_id.as_deref().unwrap_or("");
+        self.calls.lock().unwrap().push(format!("active:{sid}"));
+        match sid {
+            "removed-inactive" | "fallback-inactive" => Ok(false),
+            "active-revoked-err" => Err(AuthError::Revoked),
+            "active-internal" => Err(AuthError::Internal("backend down".into())),
+            "revoke-member-pre-hello" => {
+                if self.revoke_member_on_active.swap(false, Ordering::AcqRel) {
+                    put_store_member(&self.backend.inner, "human:alice", "owner", "revoked", true);
+                }
+                Ok(true)
+            }
+            _ => Ok(true),
+        }
+    }
+}
+
+#[tokio::test]
+async fn sse_endpoints_enforce_headers_prespawn_auth_and_idle_expiry() {
+    use impromptu_store::StoreServerAuth;
+
+    let backend = Arc::new(ClockBackend::wall());
+    ensure_store_members_table(&backend.inner);
+    put_store_member(&backend.inner, "human:alice", "owner", "active", true);
+    put_store_member(&backend.inner, "human:bob", "owner", "active", true);
+    let auth = Arc::new(ScriptedSseAuth::new(Arc::clone(&backend), 250));
+    auth.expire_on_rev_token.store(true, Ordering::Release);
+
+    let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
+        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .auth_backend(Arc::clone(&auth) as Arc<dyn AuthBackend>)
+        .sse_heartbeat_interval(Duration::from_secs(30))
+        .sse_revocation_poll_interval(Duration::from_secs(60))
+        .sse_catchup_poll_interval(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let (base, shutdown, task) = spawn_router_only(&server).await;
+    let http = client();
+
+    let list_tabs = |tok: &'static str| {
+        let http = &http;
+        let base = &base;
+        async move {
+            let r = http
+                .get(format!("{base}/api/v1/relay/clients"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: Value = r.json().await.unwrap();
+            v["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["tab_id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // 1. All 3 SSE endpoints emit identical no-cache, no-store headers, and 200 OK relay
+    // registers the tab before returning (before reading the first SSE chunk).
+    let mut failures = Vec::new();
+    for path in [
+        "/api/v1/events",
+        "/api/v1/traces/stream",
+        "/api/v1/relay/events?tab_id=tab-ok",
+    ] {
+        let resp = http
+            .get(format!("{base}{path}"))
+            .bearer_auth("ok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let cc = resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok());
+        if cc != Some("no-cache, no-store") {
+            failures.push(format!("{path}: cache-control={cc:?}"));
+        }
+        assert_eq!(
+            resp.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no"),
+            "{path}"
+        );
+        assert!(
+            resp.headers().contains_key("x-imp-protocol-version"),
+            "{path}: missing protocol version header"
+        );
+        if path.starts_with("/api/v1/relay/events") {
+            let tabs = list_tabs("ok").await;
+            assert!(tabs.contains(&"tab-ok".to_string()), "tab-ok not registered: {tabs:?}");
+        }
+        let mut reader = SseReader::new(resp);
+        assert_eq!(reader.next_frame().await.unwrap().event, "hello", "{path}");
+    }
+
+    // 2. Pre-spawn revocation/expiry/error checks across all 3 endpoints, and rejected relay
+    // requests never register their tab_id (also verifying revocation_token precedes is_active).
+    let cases = [
+        ("pre-cancelled", StatusCode::UNAUTHORIZED, "credential revoked"),
+        ("removed-inactive", StatusCode::UNAUTHORIZED, "credential revoked"),
+        ("fallback-inactive", StatusCode::UNAUTHORIZED, "credential revoked"),
+        ("active-revoked-err", StatusCode::UNAUTHORIZED, "credential revoked"),
+        ("active-internal", StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
+        ("expire-during-catchup", StatusCode::UNAUTHORIZED, "credential expired"),
+    ];
+    for (tok, want_status, want_err) in cases {
+        for (idx, base_path) in [
+            "/api/v1/events",
+            "/api/v1/traces/stream",
+            "/api/v1/relay/events",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tab = format!("tab-rej-{tok}");
+            let path = if idx == 2 {
+                format!("{base_path}?tab_id={tab}")
+            } else {
+                base_path.to_string()
+            };
+            auth.calls.lock().unwrap().clear();
+            let resp = http
+                .get(format!("{base}{path}"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap();
+            let got_status = resp.status();
+            if got_status != want_status {
+                failures.push(format!("{path} [{tok}]: status {got_status} != {want_status}"));
+                drop(resp);
+                continue;
+            }
+            let body: Value = resp.json().await.unwrap();
+            if body["error"].as_str() != Some(want_err) {
+                failures.push(format!("{path} [{tok}]: error {body} != {want_err}"));
+            }
+            if tok == "removed-inactive" {
+                let calls = auth.calls.lock().unwrap().clone();
+                if calls != vec!["rev:removed-inactive", "active:removed-inactive"] {
+                    failures.push(format!("{path} [{tok}]: call order {calls:?}"));
+                }
+            }
+            if idx == 2 {
+                let tabs = list_tabs("ok").await;
+                if tabs.contains(&tab) {
+                    failures.push(format!("{path} [{tok}]: registered rejected tab {tab}"));
+                }
+            }
+        }
+    }
+
+    // 3. Member revoked after auth middleware (during pre-spawn is_active) receives 0 frames
+    // (no hello) on all 3 endpoints.
+    for path in [
+        "/api/v1/events",
+        "/api/v1/traces/stream",
+        "/api/v1/relay/events?tab_id=tab-pre-hello",
+    ] {
+        put_store_member(&backend.inner, "human:alice", "owner", "active", true);
+        auth.revoke_member_on_active.store(true, Ordering::Release);
+        let resp = http
+            .get(format!("{base}{path}"))
+            .bearer_auth("revoke-member-pre-hello")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let mut reader = SseReader::new(resp);
+        let first = reader.next_frame().await;
+        if first.is_some() {
+            failures.push(format!("{path}: emitted frame before member check: {first:?}"));
+        }
+    }
+    put_store_member(&backend.inner, "human:alice", "owner", "active", true);
+
+    // 4. Idle streams with short expires_at_ms close promptly without waiting for 60s poll.
+    for path in [
+        "/api/v1/events",
+        "/api/v1/traces/stream",
+        "/api/v1/relay/events?tab_id=tab-short",
+    ] {
+        let mut resp = http
+            .get(format!("{base}{path}"))
+            .bearer_auth("short-lived")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(_chunk) = resp.chunk().await.unwrap() {}
+        })
+        .await;
+        if closed.is_err() {
+            failures.push(format!("{path}: idle expired stream stayed open past 2s"));
+        }
+    }
+
+    shutdown.cancel();
+    let _ = task.await;
+    assert!(failures.is_empty(), "SSE parity failures: {failures:#?}");
+}
+
+#[tokio::test]
+async fn standalone_relay_tailer_and_traces_initial_catchup_parity() {
+    use impromptu_store::StoreServerAuth;
+
+    // 1. Standalone router()-only GET /api/v1/relay/events (no prior /events or /traces/stream)
+    // starts the tailer, awaits initial catchup, and closes promptly on out-of-band revocation.
+    let backend = Arc::new(MemoryBackend::new());
+    ensure_store_members_table(backend.as_ref());
+    put_store_member(backend.as_ref(), "human:alice", "owner", "active", true);
+    put_store_member(backend.as_ref(), "human:carol", "member", "active", true);
+    let auth = Arc::new(DigestTokenAuthBackend::new("inst_relay_tailer"));
+    auth.insert(
+        "carol",
+        TokenGrant::bearer(Principal::parse("human:carol").unwrap(), AuthScope::Peer),
+    )
+    .unwrap();
+    let srv_authz = Arc::new(CachingTestAuthz::new(&["store_members", "acl:"], true));
+    let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
+        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .auth_backend(auth)
+        .read_authorizer(srv_authz.clone())
+        .sse_heartbeat_interval(Duration::from_secs(30))
+        .sse_revocation_poll_interval(Duration::from_secs(60))
+        .sse_catchup_poll_interval(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    // Commit after build() so seq exceeds acl_floor_seq (initial head_seq) before any tailer runs.
+    backend
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("acl:seed".into()),
+                tags: vec!["policy".into()],
+                owner: "human:alice".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap();
+    let (base, shutdown, task) = spawn_router_only(&server).await;
+    let http = client();
+
+    let resp = http
+        .get(format!("{base}/api/v1/relay/events?tab_id=tab-carol"))
+        .bearer_auth("carol")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        srv_authz.on_event_count.load(Ordering::Acquire) >= 1,
+        "relay/events must await initial catchup before returning 200 OK"
+    );
+    let mut relay_sse = SseReader::new(resp);
+    assert_eq!(relay_sse.next_frame().await.unwrap().event, "hello");
+    assert_eq!(relay_sse.next_frame().await.unwrap().event, "heartbeat");
+
+    put_store_member(backend.as_ref(), "human:carol", "member", "revoked", false);
+    let closed = tokio::time::timeout(Duration::from_secs(3), relay_sse.next_frame()).await;
+    assert!(
+        matches!(closed, Ok(None)),
+        "standalone relay/events must close promptly on out-of-band revocation: {closed:?}"
+    );
+    shutdown.cancel();
+    let _ = task.await;
+
+    // 2. traces/stream awaits initial catchup after query/header parsing and strictly before
+    // verify_scope_node_readable and subscribe_acl_epoch() (0 spurious id_acl invalidations).
+    let backend = Arc::new(ClockBackend::fixed(10_000));
+    ensure_store_members_table(&backend.inner);
+    put_store_member(&backend.inner, "human:carol", "member", "active", true);
+    backend
+        .inner
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("n:sec".into()),
+                tags: vec!["doc".into()],
+                owner: "human:carol".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap();
+    let srv_authz = Arc::new(CachingTestAuthz::new(&["acl:"], true));
+    srv_authz.prime("n:sec", true);
+    srv_authz.set_hidden(&["n:sec"]);
+    let id_acl = Arc::new(CachingTestAuthz::new(&[], false));
+    let auth = Arc::new(DigestTokenAuthBackend::new("inst_trace_catchup"));
+    auth.insert(
+        "carol",
+        TokenGrant::bearer(Principal::parse("human:carol").unwrap(), AuthScope::Peer),
+    )
+    .unwrap();
+
+    let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
+        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .auth_backend(auth)
+        .read_authorizer(srv_authz.clone())
+        .sse_heartbeat_interval(Duration::from_secs(30))
+        .sse_revocation_poll_interval(Duration::from_secs(60))
+        .sse_catchup_poll_interval(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    backend
+        .inner
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("acl:tighten".into()),
+                tags: vec!["policy".into()],
+                owner: "human:carol".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap();
+    let (base, shutdown, task) = spawn_router_only(&server).await;
+
+    // Malformed header fails before catchup runs.
+    let bad = http
+        .get(format!("{base}/api/v1/traces/stream?scope_node_id=n:sec"))
+        .header("last-event-id", "not-a-number")
+        .bearer_auth("carol")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(srv_authz.on_event_count.load(Ordering::Acquire), 0);
+
+    // Valid request catches up acl:tighten (clearing stale n:sec=true) before
+    // verify_scope_node_readable, returning 403 instead of 200.
+    let denied = http
+        .get(format!("{base}/api/v1/traces/stream?scope_node_id=n:sec"))
+        .bearer_auth("carol")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(srv_authz.on_event_count.load(Ordering::Acquire) >= 1);
+    shutdown.cancel();
+    let _ = task.await;
+
+    // Fresh server with pending post-build acl:tighten-2: awaiting catchup before
+    // subscribe_acl_epoch() yields 0 spurious id_acl invalidations and keeps the immediate
+    // initial heartbeat.
+    let srv_authz2 = Arc::new(CachingTestAuthz::new(&["acl:"], true));
+    let auth2 = Arc::new(DigestTokenAuthBackend::new("inst_trace_catchup2"));
+    let mut g2 = TokenGrant::bearer(Principal::parse("human:carol").unwrap(), AuthScope::Peer);
+    g2.read_authorizer = Some(id_acl.clone());
+    auth2.insert("carol-id", g2).unwrap();
+    let server2 = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
+        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .auth_backend(auth2)
+        .read_authorizer(srv_authz2.clone())
+        .sse_heartbeat_interval(Duration::from_secs(30))
+        .sse_revocation_poll_interval(Duration::from_secs(60))
+        .sse_catchup_poll_interval(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    backend
+        .inner
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("acl:tighten-2".into()),
+                tags: vec!["policy".into()],
+                owner: "human:carol".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap();
+    let (base2, shutdown2, task2) = spawn_router_only(&server2).await;
+    let resp2 = http
+        .get(format!("{base2}/api/v1/traces/stream"))
+        .bearer_auth("carol-id")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert!(srv_authz2.on_event_count.load(Ordering::Acquire) >= 1);
+    let mut tr = SseReader::new(resp2);
+    assert_eq!(tr.next_frame().await.unwrap().event, "hello");
+    assert_eq!(tr.next_frame().await.unwrap().event, "heartbeat");
+    assert_eq!(id_acl.invalidate_count.load(Ordering::Acquire), 0);
+    drop(tr);
+    shutdown2.cancel();
+    let _ = task2.await;
 }

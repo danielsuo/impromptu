@@ -767,5 +767,5 @@ pub(super) fn cmd_check(path: &Path, cfg: Option<&Path>, strict: bool, as_json: 
         }
     }
 
-    if report.ok { Ok(()) } else { Err("imp serve ui check failed".into()) }
+    if report.ok { Ok(()) } else { Err("imp ui check failed".into()) }
 }

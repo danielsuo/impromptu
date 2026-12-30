@@ -2,15 +2,19 @@
 //! (`/api/v1/relay/*`, `specs/service-topology.md` §5.4).
 
 use crate::auth::{
-    check_auth_backend_active, identity_revocation_token, is_store_member_active_async,
-    AuthContext, Principal,
+    check_auth_backend_active, is_store_member_active_async, AuthContext, Principal,
 };
-use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
+use crate::config::ApiError;
 use crate::handlers::json_no_store;
 use crate::server::AppState;
+use crate::sse::fence::{
+    apply_sse_headers, expiry_sleep_dur, is_identity_expired, prepare_sse_auth,
+    send_fenced_watch_frame_retry, send_fenced_watch_heartbeat, settle_acl_epoch, sleep_opt,
+    spawn_sse_producer, wait_cancelled, AclSettle, WatchFenceCtx,
+};
 use axum::body::to_bytes;
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use impromptu_core::lock_or_recover;
@@ -1742,6 +1746,25 @@ pub(crate) async fn handle_relay_events(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    state.sse_hub.ensure_tailer(
+        state.store.clone(),
+        state.server_auth.read_authorizer().cloned(),
+        Duration::from_millis(state.config.sse_catchup_poll_ms),
+        state.shutdown.clone(),
+    );
+    state
+        .sse_hub
+        .catchup(&state.store, state.server_auth.read_authorizer())
+        .await?;
+    let mut acl_epoch_rx = state.sse_hub.subscribe_acl_epoch();
+    let _ = *acl_epoch_rx.borrow_and_update();
+    let rev_token = prepare_sse_auth(
+        state.auth_backend.as_ref(),
+        &auth.identity,
+        state.store.backend().as_ref(),
+    )
+    .await?;
+
     let (mut drive_rx, guard) = state.relay_hub.connect_sse(
         auth.identity.principal.as_str().to_string(),
         tab_id.clone(),
@@ -1753,18 +1776,21 @@ pub(crate) async fn handle_relay_events(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(RELAY_SSE_CHANNEL_CAPACITY);
     let shutdown = state.shutdown.clone();
     let stream_shutdown = shutdown.clone();
+    let stream_revoke = rev_token.clone();
     let backend = Arc::clone(state.store.backend());
     let server_mu = state.server_auth.is_multi_user();
     let auth_backend = Arc::clone(&state.auth_backend);
-    let rev_token = identity_revocation_token(auth_backend.as_ref(), &auth.identity);
-    let mut acl_epoch_rx = state.sse_hub.subscribe_acl_epoch();
-    let _ = *acl_epoch_rx.borrow_and_update();
     let hb_dur = Duration::from_millis(state.config.sse_heartbeat_ms);
     let rev_dur = Duration::from_millis(state.config.sse_revocation_poll_ms);
     let principal = auth.identity.principal.as_str().to_string();
 
     let producer = async move {
         let _guard = guard;
+        if is_identity_expired(&auth.identity, backend.as_ref())
+            || !is_store_member_active_async(&backend, server_mu, &auth.identity, false).await
+        {
+            return;
+        }
         let hello = json!({
             "ok": true,
             "principal": principal,
@@ -1780,30 +1806,39 @@ pub(crate) async fn handle_relay_events(
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut rev = tokio::time::interval(rev_dur);
         rev.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let fence = WatchFenceCtx {
+            backend: &backend,
+            server_mu,
+            identity: &auth.identity,
+            revoke_token: rev_token.as_ref(),
+        };
         loop {
+            let expiry_sleep = expiry_sleep_dur(auth.identity.expires_at_ms, backend.as_ref());
+            if expiry_sleep == Some(Duration::ZERO) {
+                return;
+            }
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
                 _ = tx.closed() => return,
-                _ = async {
-                    if let Some(ref tok) = rev_token {
-                        tok.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => return,
-                acl_res = acl_epoch_rx.changed() => {
-                    if acl_res.is_err() || auth.identity.is_expired_at(epoch_now_ms()) {
+                () = wait_cancelled(rev_token.as_ref()) => return,
+                () = sleep_opt(expiry_sleep) => {
+                    if is_identity_expired(&auth.identity, backend.as_ref()) {
                         return;
                     }
-                    if !is_store_member_active_async(&backend, server_mu, &auth.identity, false)
-                        .await
+                }
+                acl_res = acl_epoch_rx.changed() => {
+                    if acl_res.is_err()
+                        || matches!(
+                            settle_acl_epoch(&fence, &mut acl_epoch_rx, true).await,
+                            AclSettle::Closed
+                        )
                     {
                         return;
                     }
                 }
                 _ = rev.tick() => {
-                    let now_ms = epoch_now_ms();
+                    let now_ms = backend.now_ms();
                     if auth.identity.is_expired_at(now_ms) {
                         return;
                     }
@@ -1823,36 +1858,32 @@ pub(crate) async fn handle_relay_events(
                 maybe = drive_rx.recv() => {
                     let Some(frame) = maybe else { return; };
                     let data = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".into());
-                    let ev = Event::default().event(UI_DRIVE_SSE_EVENT).data(data);
-                    if tx.send(Ok(ev)).await.is_err() {
+                    if !send_fenced_watch_frame_retry(
+                        &fence,
+                        &mut acl_epoch_rx,
+                        &tx,
+                        UI_DRIVE_SSE_EVENT,
+                        &data,
+                    )
+                    .await
+                    {
                         return;
                     }
                 }
                 _ = hb.tick() => {
                     let ev = Event::default().event("heartbeat").data("{}");
-                    if tx.send(Ok(ev)).await.is_err() {
+                    if !send_fenced_watch_heartbeat(&fence, &mut acl_epoch_rx, &tx, Ok(ev)).await {
                         return;
                     }
                 }
             }
         }
     };
-    tokio::spawn(async move {
-        let _ = stream_shutdown.run_until_cancelled(producer).await;
-    });
+    spawn_sse_producer(stream_shutdown, stream_revoke, producer);
 
     let mut resp = Sse::new(ReceiverStream::new(rx))
         .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(30)))
         .into_response();
-    let h = resp.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.insert(
-        HeaderName::from_static("x-accel-buffering"),
-        HeaderValue::from_static("no"),
-    );
-    h.insert(
-        HeaderName::from_static(PROTOCOL_VERSION_HEADER),
-        HeaderValue::from(DISCOVERY_PROTOCOL_VERSION),
-    );
+    apply_sse_headers(&mut resp);
     Ok(resp)
 }

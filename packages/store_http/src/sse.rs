@@ -1,20 +1,25 @@
 //! Bounded shared SSE event ring, single-tailer fanout hub, batched per-viewer
 //! ACL filtering, `Last-Event-ID` resume, and `resync` gap recovery.
 
+pub(crate) mod fence;
+
 use crate::auth::{
-    check_auth_backend_active, identity_revocation_token, is_store_member_active_async,
-    AuthContext, AuthenticatedIdentity,
+    check_auth_backend_active, is_store_member_active_async, AuthContext, AuthenticatedIdentity,
 };
-use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
+use crate::config::ApiError;
 use crate::handlers::QueryRequest;
 use crate::rev_index::{write_rev_checkpoint_atomic, RevIndex, RevScope};
 use crate::scopes::{
     check_scoped_store_live, event_touches_scope_descriptor, retain_events_in_scope,
-    MAX_SCOPE_EXPIRY_SLEEP_MS,
 };
 use crate::server::{run_blocking, AppState};
 use axum::extract::{Extension, RawQuery, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
+use axum::http::HeaderMap;
+use fence::{
+    apply_sse_headers, is_identity_expired, is_scoped_store_live_async, prepare_sse_auth,
+    send_fenced_frame, sleep_opt, spawn_sse_producer, subscriber_expiry_sleep_dur, wait_cancelled,
+    FencedSend,
+};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use impromptu_core::lock_or_recover;
@@ -1106,27 +1111,6 @@ async fn send_sse(
     tx.send(Ok(frame)).await.is_ok()
 }
 
-async fn send_resync(
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
-    meta: &StoreSyncMeta,
-    rev_epoch: &str,
-    requested_since: u64,
-    max_gap: u64,
-    reason: ResyncReason,
-) -> bool {
-    let payload = json!({
-        "store_uid": meta.store_uid,
-        "schema_version": meta.schema_version,
-        "rev_epoch": rev_epoch,
-        "requested_since": requested_since,
-        "head_seq": meta.head_seq,
-        "events_floor_seq": meta.events_floor_seq,
-        "max_gap": max_gap,
-        "reason": reason,
-    });
-    send_sse(tx, Some(meta.head_seq), "resync", &payload).await
-}
-
 pub(crate) struct SubscriberCursor {
     pub(crate) cursor: u64,
     pub(crate) expected_uid: String,
@@ -1136,11 +1120,13 @@ pub(crate) struct SubscriberCursor {
     pub(crate) identity: AuthenticatedIdentity,
     pub(crate) scoped_store: Option<Store>,
     pub(crate) scope_epoch_rx: Option<watch::Receiver<u64>>,
+    pub(crate) revoke_token: Option<CancellationToken>,
 }
 
 /// Clears `sub.cache` and invalidates any per-identity [`ReadAuthorizer`]
-/// strictly before queueing `event: resync`, advancing subscriber cursor state
-/// (and `acl_epoch` when `next_acl_epoch` is provided) only if sending succeeds.
+/// strictly before queueing a fenced `event: resync`, advancing subscriber
+/// cursor state (and `acl_epoch` when `next_acl_epoch` is provided) only on
+/// [`FencedSend::Sent`].
 async fn resync_subscriber(
     state: &AppState,
     sub: &mut SubscriberCursor,
@@ -1148,21 +1134,28 @@ async fn resync_subscriber(
     meta: &StoreSyncMeta,
     reason: ResyncReason,
     next_acl_epoch: Option<u64>,
-) -> bool {
+) -> FencedSend {
     sub.cache.clear();
     if let Some(authz) = sub.identity.read_authorizer.as_ref() {
         authz.invalidate_all();
     }
-    let sent = send_resync(
-        tx,
-        meta,
-        &state.rev_epoch,
-        sub.cursor,
-        state.sse_hub.max_gap,
-        reason,
-    )
-    .await;
-    if sent {
+    let payload = json!({
+        "store_uid": meta.store_uid,
+        "schema_version": meta.schema_version,
+        "rev_epoch": state.rev_epoch,
+        "requested_since": sub.cursor,
+        "head_seq": meta.head_seq,
+        "events_floor_seq": meta.events_floor_seq,
+        "max_gap": state.sse_hub.max_gap,
+        "reason": reason,
+    });
+    let Some(frame) = build_sse_frame(Some(meta.head_seq), "resync", &payload) else {
+        return FencedSend::Closed;
+    };
+    let expected_acl = next_acl_epoch.unwrap_or(sub.acl_epoch);
+    let mut acl_epoch_rx = None;
+    let outcome = send_fenced_frame(state, expected_acl, sub, &mut acl_epoch_rx, tx, frame).await;
+    if matches!(outcome, FencedSend::Sent) {
         sub.cursor = meta.head_seq;
         sub.expected_uid = meta.store_uid.clone();
         sub.expected_schema = meta.schema_version;
@@ -1170,16 +1163,7 @@ async fn resync_subscriber(
             sub.acl_epoch = epoch;
         }
     }
-    sent
-}
-
-async fn is_scoped_store_live_async(scoped: Option<&Store>) -> bool {
-    let Some(store) = scoped.cloned() else {
-        return true;
-    };
-    run_blocking(move || check_scoped_store_live(&store))
-        .await
-        .is_ok()
+    outcome
 }
 
 async fn is_subscriber_member_live(
@@ -1196,165 +1180,6 @@ async fn is_subscriber_member_live(
             scoped.is_some(),
         )
         .await
-}
-
-fn scope_expiry_sleep_dur(scoped: Option<&Store>) -> Option<Duration> {
-    let store = scoped?;
-    let token = store.scope_token()?;
-    let rem_ms = token
-        .expires_at_ms()
-        .saturating_sub(store.backend().now_ms());
-    if rem_ms <= 0 {
-        Some(Duration::ZERO)
-    } else {
-        Some(Duration::from_millis(
-            rem_ms.min(MAX_SCOPE_EXPIRY_SLEEP_MS) as u64,
-        ))
-    }
-}
-
-enum FencedSend {
-    Sent,
-    AclChanged,
-    Closed,
-}
-
-enum ScopeFence {
-    Ok,
-    Recheck,
-    Closed,
-}
-
-/// Synchronously inspects `scoped_store` expiry and `scope_epoch_rx` without
-/// awaiting; consumes a pending `scope_epoch_rx` tick when returning `Recheck`.
-fn poll_scope_fence(
-    scoped: Option<&Store>,
-    scope_epoch_rx: Option<&mut watch::Receiver<u64>>,
-) -> ScopeFence {
-    let Some(scoped) = scoped else {
-        return ScopeFence::Ok;
-    };
-    if scoped
-        .scope_token()
-        .is_some_and(|t| t.is_expired(scoped.backend().now_ms()))
-    {
-        return ScopeFence::Closed;
-    }
-    match scope_epoch_rx.map(|rx| (rx.has_changed(), rx)) {
-        None | Some((Ok(false), _)) => ScopeFence::Ok,
-        Some((Err(_), _)) => ScopeFence::Closed,
-        Some((Ok(true), rx)) => {
-            let _ = *rx.borrow_and_update();
-            ScopeFence::Recheck
-        }
-    }
-}
-
-/// Enqueues one pre-filtered `store_event` frame only while `acl_epoch` still
-/// matches `sub.acl_epoch` and any bound `scoped_store` remains live.
-///
-/// The uncontended `try_reserve()` path avoids subscribing to `acl_epoch_tx`
-/// or issuing Store reads. On backpressure, `acl_epoch_rx` is subscribed lazily
-/// and `tx.reserve()` races against ACL epoch changes, scope epoch changes, and
-/// scope token expiry; any acquired permit is dropped before awaiting an async
-/// scope liveness check, and all fences are re-checked synchronously before
-/// `permit.send`.
-async fn send_fenced_store_event(
-    hub: &SseHub,
-    sub: &mut SubscriberCursor,
-    acl_epoch_rx: &mut Option<watch::Receiver<u64>>,
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
-    frame: Event,
-) -> FencedSend {
-    loop {
-        if hub.acl_epoch() != sub.acl_epoch {
-            return FencedSend::AclChanged;
-        }
-        match poll_scope_fence(sub.scoped_store.as_ref(), sub.scope_epoch_rx.as_mut()) {
-            ScopeFence::Ok => {}
-            ScopeFence::Closed => return FencedSend::Closed,
-            ScopeFence::Recheck => {
-                if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
-                    return FencedSend::Closed;
-                }
-                continue;
-            }
-        }
-        let permit = match tx.try_reserve() {
-            Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Closed(())) => return FencedSend::Closed,
-            Err(mpsc::error::TrySendError::Full(())) => {
-                let acl_rx = acl_epoch_rx.get_or_insert_with(|| hub.subscribe_acl_epoch());
-                if hub.acl_epoch() != sub.acl_epoch {
-                    return FencedSend::AclChanged;
-                }
-                let expiry_sleep = scope_expiry_sleep_dur(sub.scoped_store.as_ref());
-                if expiry_sleep == Some(Duration::ZERO) {
-                    return FencedSend::Closed;
-                }
-                let has_scoped = sub.scoped_store.is_some();
-                tokio::select! {
-                    biased;
-                    acl_res = acl_rx.changed() => {
-                        if acl_res.is_err() {
-                            return FencedSend::Closed;
-                        }
-                        if hub.acl_epoch() != sub.acl_epoch {
-                            return FencedSend::AclChanged;
-                        }
-                        continue;
-                    }
-                    () = async {
-                        match expiry_sleep {
-                            Some(dur) => tokio::time::sleep(dur).await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
-                            return FencedSend::Closed;
-                        }
-                        continue;
-                    }
-                    epoch_res = async {
-                        match sub.scope_epoch_rx.as_mut() {
-                            Some(rx) if has_scoped => rx.changed().await,
-                            _ => std::future::pending().await,
-                        }
-                    } => {
-                        if epoch_res.is_err()
-                            || !is_scoped_store_live_async(sub.scoped_store.as_ref()).await
-                        {
-                            return FencedSend::Closed;
-                        }
-                        continue;
-                    }
-                    res = tx.reserve() => match res {
-                        Ok(permit) => permit,
-                        Err(_) => return FencedSend::Closed,
-                    },
-                }
-            }
-        };
-        if acl_epoch_rx.as_ref().is_some_and(|rx| rx.has_changed().is_err()) {
-            return FencedSend::Closed;
-        }
-        if hub.acl_epoch() != sub.acl_epoch {
-            return FencedSend::AclChanged;
-        }
-        match poll_scope_fence(sub.scoped_store.as_ref(), sub.scope_epoch_rx.as_mut()) {
-            ScopeFence::Ok => {}
-            ScopeFence::Closed => return FencedSend::Closed,
-            ScopeFence::Recheck => {
-                drop(permit);
-                if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
-                    return FencedSend::Closed;
-                }
-                continue;
-            }
-        }
-        permit.send(Ok(frame));
-        return FencedSend::Sent;
-    }
 }
 
 pub(crate) async fn drain_subscriber_once(
@@ -1388,7 +1213,7 @@ pub(crate) async fn drain_subscriber_once(
             if state.sse_hub.acl_epoch() != observed_acl {
                 continue;
             }
-            return resync_subscriber(
+            match resync_subscriber(
                 state,
                 sub,
                 tx,
@@ -1396,10 +1221,15 @@ pub(crate) async fn drain_subscriber_once(
                 ResyncReason::AclChanged,
                 Some(observed_acl),
             )
-            .await;
+            .await
+            {
+                FencedSend::Sent => return true,
+                FencedSend::AclChanged => continue,
+                FencedSend::Closed => return false,
+            }
         }
 
-        let (meta, batch, covered_through) = match state
+        let sliced = match state
             .sse_hub
             .slice_since(sub.cursor, SSE_REPLAY_BATCH_CAP)
         {
@@ -1423,7 +1253,7 @@ pub(crate) async fn drain_subscriber_once(
                     max_gap,
                 )
                 .unwrap_or(ResyncReason::CursorAhead);
-                return resync_subscriber(state, sub, tx, &meta, reason, None).await;
+                Err((meta, reason))
             }
             RingSlice::Behind { meta, .. } => {
                 if let Some(reason) = classify_resync_reason(
@@ -1433,44 +1263,40 @@ pub(crate) async fn drain_subscriber_once(
                     Some(sub.expected_schema),
                     max_gap,
                 ) {
-                    return resync_subscriber(state, sub, tx, &meta, reason, None).await;
-                }
-                // `max_gap` explicitly exceeds `ring_capacity`: read an
-                // atomic `(SyncMeta, EventsSince)` batch from the backend.
-                let backend = Arc::clone(state.store.backend());
-                let since = sub.cursor;
-                let Ok((snap_meta, evs)) = run_blocking(move || {
-                    read_snapshot_events(backend.as_ref(), since, SSE_REPLAY_BATCH_CAP)
-                })
-                .await
-                else {
-                    return false;
-                };
-                if let Some(reason) = classify_resync_reason(
-                    &snap_meta,
-                    sub.cursor,
-                    Some(&sub.expected_uid),
-                    Some(sub.expected_schema),
-                    max_gap,
-                ) {
-                    return resync_subscriber(state, sub, tx, &snap_meta, reason, None).await;
-                }
-                if evs
-                    .first()
-                    .is_none_or(|first| first.seq > sub.cursor.saturating_add(1))
-                {
-                    return resync_subscriber(
-                        state,
-                        sub,
-                        tx,
+                    Err((meta, reason))
+                } else {
+                    // `max_gap` explicitly exceeds `ring_capacity`: read an
+                    // atomic `(SyncMeta, EventsSince)` batch from the backend.
+                    let backend = Arc::clone(state.store.backend());
+                    let since = sub.cursor;
+                    let Ok((snap_meta, evs)) = run_blocking(move || {
+                        read_snapshot_events(backend.as_ref(), since, SSE_REPLAY_BATCH_CAP)
+                    })
+                    .await
+                    else {
+                        return false;
+                    };
+                    if state.sse_hub.acl_epoch() != sub.acl_epoch {
+                        continue;
+                    }
+                    if let Some(reason) = classify_resync_reason(
                         &snap_meta,
-                        ResyncReason::GapExceeded,
-                        None,
-                    )
-                    .await;
+                        sub.cursor,
+                        Some(&sub.expected_uid),
+                        Some(sub.expected_schema),
+                        max_gap,
+                    ) {
+                        Err((snap_meta, reason))
+                    } else if evs
+                        .first()
+                        .is_none_or(|first| first.seq > sub.cursor.saturating_add(1))
+                    {
+                        Err((snap_meta, ResyncReason::GapExceeded))
+                    } else {
+                        let through = evs.last().map_or(sub.cursor, |e| e.seq);
+                        Ok((snap_meta, evs, through))
+                    }
                 }
-                let through = evs.last().map_or(sub.cursor, |e| e.seq);
-                (snap_meta, evs, through)
             }
             RingSlice::Hit {
                 events,
@@ -1484,9 +1310,20 @@ pub(crate) async fn drain_subscriber_once(
                     Some(sub.expected_schema),
                     max_gap,
                 ) {
-                    return resync_subscriber(state, sub, tx, &meta, reason, None).await;
+                    Err((meta, reason))
+                } else {
+                    Ok((meta, events, covered_through))
                 }
-                (meta, events, covered_through)
+            }
+        };
+        let (meta, batch, covered_through) = match sliced {
+            Ok(hit) => hit,
+            Err((resync_meta, reason)) => {
+                match resync_subscriber(state, sub, tx, &resync_meta, reason, None).await {
+                    FencedSend::Sent => return true,
+                    FencedSend::AclChanged => continue,
+                    FencedSend::Closed => return false,
+                }
             }
         };
 
@@ -1547,7 +1384,7 @@ pub(crate) async fn drain_subscriber_once(
                 if state.sse_hub.acl_epoch() != observed_acl {
                     continue;
                 }
-                return resync_subscriber(
+                match resync_subscriber(
                     state,
                     sub,
                     tx,
@@ -1555,7 +1392,12 @@ pub(crate) async fn drain_subscriber_once(
                     ResyncReason::AclChanged,
                     Some(observed_acl),
                 )
-                .await;
+                .await
+                {
+                    FencedSend::Sent => return true,
+                    FencedSend::AclChanged => continue,
+                    FencedSend::Closed => return false,
+                }
             }
             FilteredBatch::Events(visible) => {
                 if state.sse_hub.acl_epoch() != sub.acl_epoch {
@@ -1567,8 +1409,9 @@ pub(crate) async fn drain_subscriber_once(
                     let Some(frame) = build_sse_frame(Some(ev.seq), "store_event", ev) else {
                         return false;
                     };
-                    match send_fenced_store_event(
-                        &state.sse_hub,
+                    match send_fenced_frame(
+                        state,
+                        sub.acl_epoch,
                         sub,
                         &mut acl_epoch_rx,
                         tx,
@@ -1598,6 +1441,33 @@ pub(crate) async fn drain_subscriber_once(
     }
 }
 
+async fn send_subscriber_heartbeat(
+    state: &AppState,
+    policy: &SessionReadPolicy,
+    handles: &[Handle],
+    topics: &[String],
+    filter: Option<&WatchFilter>,
+    sub: &mut SubscriberCursor,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> bool {
+    if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+        return false;
+    }
+    let Some(frame) =
+        build_sse_frame(Some(sub.cursor), "heartbeat", &json!({ "head_seq": sub.cursor }))
+    else {
+        return false;
+    };
+    let mut acl_epoch_rx = None;
+    match send_fenced_frame(state, sub.acl_epoch, sub, &mut acl_epoch_rx, tx, frame).await {
+        FencedSend::Sent => true,
+        FencedSend::AclChanged => {
+            drain_subscriber_once(state, policy, handles, topics, filter, sub, tx).await
+        }
+        FencedSend::Closed => false,
+    }
+}
+
 /// `GET /api/v1/events` — ACL-filtered, lossless SSE event stream.
 pub(crate) async fn handle_events(
     State(state): State<AppState>,
@@ -1620,13 +1490,12 @@ pub(crate) async fn handle_events(
     let _ = *gen_rx.borrow_and_update();
     let initial_acl_epoch = state.sse_hub.acl_epoch();
 
-    let revoke_token = identity_revocation_token(state.auth_backend.as_ref(), &auth.identity);
-    if revoke_token
-        .as_ref()
-        .is_some_and(CancellationToken::is_cancelled)
-    {
-        return Err(ApiError::unauthorized("credential revoked"));
-    }
+    let revoke_token = prepare_sse_auth(
+        state.auth_backend.as_ref(),
+        &auth.identity,
+        state.store.backend().as_ref(),
+    )
+    .await?;
     let mut scope_epoch_rx = auth
         .scoped_store
         .as_ref()
@@ -1644,6 +1513,7 @@ pub(crate) async fn handle_events(
     let revoke_poll_dur = Duration::from_millis(state.config.sse_revocation_poll_ms);
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
     let stream_shutdown = state.shutdown.clone();
+    let stream_revoke = revoke_token.clone();
 
     let producer = async move {
         if !is_subscriber_member_live(&state, &identity, scoped_store.as_ref()).await {
@@ -1675,6 +1545,7 @@ pub(crate) async fn handle_events(
             identity,
             scoped_store,
             scope_epoch_rx,
+            revoke_token,
         };
 
         if !drain_subscriber_once(
@@ -1701,7 +1572,11 @@ pub(crate) async fn handle_events(
         revoke_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            let expiry_sleep = scope_expiry_sleep_dur(sub.scoped_store.as_ref());
+            let expiry_sleep = subscriber_expiry_sleep_dur(
+                &sub.identity,
+                state.store.backend().as_ref(),
+                sub.scoped_store.as_ref(),
+            );
             if expiry_sleep == Some(Duration::ZERO) {
                 break;
             }
@@ -1709,19 +1584,11 @@ pub(crate) async fn handle_events(
                 biased;
                 () = state.shutdown.cancelled() => break,
                 () = tx.closed() => break,
-                () = async {
-                    match &revoke_token {
-                        Some(tok) => tok.cancelled().await,
-                        None => std::future::pending().await,
-                    }
-                } => break,
-                () = async {
-                    match expiry_sleep {
-                        Some(dur) => tokio::time::sleep(dur).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                () = wait_cancelled(sub.revoke_token.as_ref()) => break,
+                () = sleep_opt(expiry_sleep) => {
+                    if is_identity_expired(&sub.identity, state.store.backend().as_ref())
+                        || !is_scoped_store_live_async(sub.scoped_store.as_ref()).await
+                    {
                         break;
                     }
                 }
@@ -1782,34 +1649,27 @@ pub(crate) async fn handle_events(
                     }
                 }
                 _ = heartbeat.tick() => {
-                    if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
-                        break;
-                    }
-                    if !send_sse(&tx, Some(sub.cursor), "heartbeat", &json!({ "head_seq": sub.cursor })).await {
+                    if !send_subscriber_heartbeat(
+                        &state,
+                        &policy,
+                        &params.handles,
+                        &params.topics,
+                        params.filter.as_ref(),
+                        &mut sub,
+                        &tx,
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
             }
         }
     };
-    tokio::spawn(async move {
-        let _ = stream_shutdown.run_until_cancelled(producer).await;
-    });
+    spawn_sse_producer(stream_shutdown, stream_revoke, producer);
 
     let mut resp = Sse::new(ReceiverStream::new(rx)).into_response();
-    let h = resp.headers_mut();
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, no-store"),
-    );
-    h.insert(
-        HeaderName::from_static("x-accel-buffering"),
-        HeaderValue::from_static("no"),
-    );
-    h.insert(
-        HeaderName::from_static(PROTOCOL_VERSION_HEADER),
-        HeaderValue::from(DISCOVERY_PROTOCOL_VERSION),
-    );
+    apply_sse_headers(&mut resp);
     Ok(resp)
 }
 
@@ -2031,7 +1891,7 @@ mod tests {
 
     use crate::traces::tests::fence_support;
 
-    async fn setup_sse_fixture(
+    pub(super) async fn setup_sse_fixture(
         now_ms: i64,
         role: &str,
         scope: crate::auth::AuthScope,
@@ -2073,11 +1933,12 @@ mod tests {
             identity: peer_id("human:alice", scope),
             scoped_store: None,
             scope_epoch_rx: None,
+            revoke_token: None,
         };
         (be, acl, state, session.read_policy(), sub, seqs)
     }
 
-    fn spawn_sse_drain(
+    pub(super) fn spawn_sse_drain(
         state: &AppState,
         pol: SessionReadPolicy,
         mut sub: SubscriberCursor,
@@ -2282,12 +2143,12 @@ mod tests {
                 hub_cb.notify_scope_epoch_change();
             }
         }));
-        let hub = Arc::clone(&state.sse_hub);
+        let st = state.clone();
         let handle = tokio::spawn(async move {
             let mut slot = None;
             let frame = build_sse_frame(Some(9), "store_event", &json!({})).unwrap();
             matches!(
-                send_fenced_store_event(&hub, &mut sub, &mut slot, &tx, frame).await,
+                send_fenced_frame(&st, sub.acl_epoch, &mut sub, &mut slot, &tx, frame).await,
                 FencedSend::Sent
             )
         });
@@ -2315,7 +2176,7 @@ mod tests {
         let frame = build_sse_frame(Some(2), "store_event", &json!({})).unwrap();
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            send_fenced_store_event(&state.sse_hub, &mut sub, &mut slot, &tx, frame),
+            send_fenced_frame(&state, sub.acl_epoch, &mut sub, &mut slot, &tx, frame),
         )
         .await
         .expect("must not hang waiting on acl_rx.changed() after pre-subscribe bump");
@@ -2400,12 +2261,12 @@ mod tests {
         tx.try_send(Ok(build_sse_frame(Some(1), "store_event", &json!({})).unwrap()))
             .unwrap();
         let (acl_tx, acl_rx) = watch::channel(state.sse_hub.acl_epoch());
-        let hub = Arc::clone(&state.sse_hub);
+        let st = state.clone();
         let handle = tokio::spawn(async move {
             let mut slot = Some(acl_rx);
             let frame = build_sse_frame(Some(2), "store_event", &json!({})).unwrap();
             matches!(
-                send_fenced_store_event(&hub, &mut sub, &mut slot, &tx, frame).await,
+                send_fenced_frame(&st, sub.acl_epoch, &mut sub, &mut slot, &tx, frame).await,
                 FencedSend::Closed
             )
         });

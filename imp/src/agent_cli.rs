@@ -9,7 +9,7 @@
 //! TCP sockets (and when targeting `http(s)://`, opens zero local DB files or
 //! drivers).
 
-use crate::cli::{AgentCli, EngineCommand, EngineOpts, OutputFormat};
+use crate::cli::{AgentCli, EngineOpts, OutputFormat};
 use crate::scope_binding::{attach_scope_token_to_http_config, read_scope_token_from_env};
 use crate::store_server::{
     debug_env_var_name, open_plugin_store_blocking, open_postgres_config_blocking,
@@ -77,7 +77,7 @@ const REDACTED: &str = "<redacted>";
 const STORE_URL_SECRET_HINT: &str =
     "IMP_STORE_URL, IMP_STORE_URL_FILE, --state-url-file, or IMP_STORE_PASSWORD_FILE";
 
-/// CLI arguments for `imp serve agent` (`ServeSubcommand::Agent`).
+/// CLI arguments for `imp agent` (`EngineCommand::Agent`).
 ///
 /// Secrets are never accepted on `argv`: `--state-token-env` and
 /// `--secondary-token-env` accept only environment variable names, URLs reject
@@ -2472,15 +2472,11 @@ pub async fn run_agent_cli_with_runner(
 /// UI assets, `AgentServices`, or LLM provider plugins.
 pub async fn try_run_agent_cli_from_env() -> Option<Result<(), String>> {
     let cli = AgentCli::try_parse().ok()?;
-    let args = match cli.command.as_ref()? {
-        EngineCommand::Serve { command: Some(sub), .. } => match sub.as_ref() {
-            crate::cli::ServeSubcommand::Agent(serve_args) if !serve_args.service => {
-                &serve_args.agent
-            }
-            _ => return None,
-        },
-        _ => return None,
-    };
+    let serve_args = cli.command.as_ref()?.as_agent_args()?;
+    if serve_args.service {
+        return None;
+    }
+    let args = &serve_args.agent;
     if cli.resume.is_some() && cli.opts.fork.is_some() {
         return Some(Err("--resume and --fork are mutually exclusive".into()));
     }
@@ -2501,11 +2497,8 @@ mod tests {
     use super::*;
 
     fn unwrap_agent_args(cli: &AgentCli) -> &AgentArgs {
-        let Some(EngineCommand::Serve { command: Some(ref sub), .. }) = cli.command else {
-            panic!("expected EngineCommand::Serve(Agent)");
-        };
-        let crate::cli::ServeSubcommand::Agent(ref a) = **sub else {
-            panic!("expected ServeSubcommand::Agent");
+        let Some(crate::cli::EngineCommand::Agent(ref a)) = cli.command else {
+            panic!("expected EngineCommand::Agent");
         };
         &a.agent
     }
@@ -2516,7 +2509,6 @@ mod tests {
         for bad_var in [secret, "tok=123", "Bearer xyz", "123BAD", ""] {
             let cli = AgentCli::try_parse_from([
                 "imp",
-                "serve",
                 "agent",
                 "--state-url",
                 "http://127.0.0.1:7710",
@@ -2538,7 +2530,6 @@ mod tests {
         std::env::set_var("IMP_TEST_AGENT_PRI_TOK", "tok_pri");
         let cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--state-url",
             pw_url,
@@ -2556,7 +2547,6 @@ mod tests {
         // Non-loopback plaintext http:// fails closed unless --allow-insecure-http is set.
         let remote_cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--state-url",
             "http://192.168.10.25:7710",
@@ -2573,7 +2563,6 @@ mod tests {
 
         let allowed_cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--state-url",
             "http://192.168.10.25:7710",
@@ -2603,7 +2592,6 @@ mod tests {
         // Missing primary token env fails fast.
         let cli_missing = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--state-url",
             "http://127.0.0.1:7710",
@@ -2620,7 +2608,6 @@ mod tests {
         // Duplicate secondary ID fails fast.
         let cli_dup = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--state-url",
             "http://127.0.0.1:7710",
@@ -2641,7 +2628,6 @@ mod tests {
         // Secondary without its own --secondary-token-env fails fast (never reuses primary).
         let cli_no_sec_tok = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--state-url",
             "http://127.0.0.1:7710",
@@ -2666,7 +2652,6 @@ mod tests {
         .unwrap();
         let cli_bad_toml = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--states-config",
             bad_toml.to_str().unwrap(),
@@ -2686,7 +2671,6 @@ mod tests {
         .unwrap();
         let cli_good_json = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--states-config",
             good_json.to_str().unwrap(),
@@ -2716,7 +2700,6 @@ mod tests {
         ] {
             let cli_bad_name = AgentCli::try_parse_from([
                 "imp",
-                "serve",
                 "agent",
                 "--state-url",
                 "http://127.0.0.1:7710",

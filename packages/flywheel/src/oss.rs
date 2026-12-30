@@ -377,7 +377,7 @@ pub fn extract_help_commands(help_text: &str) -> Vec<String> {
             let header = trimmed.trim_end_matches(':').to_ascii_lowercase();
             in_command_section = matches!(
                 header.as_str(),
-                "commands" | "subcommands" | "workspace" | "lifecycle" | "connect & extend" | "services" | "manage" | "author"
+                "commands" | "subcommands" | "workspace" | "lifecycle" | "connect & extend" | "configure" | "services" | "manage" | "author"
             );
             continue;
         }

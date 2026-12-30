@@ -219,7 +219,7 @@ impl std::fmt::Debug for GlobalOpts {
 }
 
 /// Turn and agent runtime options attached to `imp run` (and relevant subsets on
-/// `serve {state,ui,agent}`, `inspect`, and legacy `serve`).
+/// `state`, `ui`, `agent`, `inspect`, and hidden `serve`).
 #[derive(Args, Clone, Default, PartialEq, Eq)]
 pub struct RunOpts {
     #[arg(long, help_heading = "Runtime Options", value_name = "ID", help = "Model identifier override")]
@@ -590,8 +590,9 @@ pub enum EngineCommand {
         #[arg(long, value_name = "MS", help = "Exit keep-alive loop after idle milliseconds")]
         idle_timeout_ms: Option<u64>,
     },
-    /// Run a standalone triad service (state, ui, or agent).
-    #[command(display_order = 30)]
+    /// Hidden 1-release compatibility shim for `imp serve {state,ui,agent}` (live upgrade, LKG
+    /// rollback, and existing service units) plus legacy `imp serve --http/--unix` net dispatch.
+    #[command(hide = true)]
     Serve {
         #[command(subcommand)]
         command: Option<Box<ServeSubcommand>>,
@@ -607,6 +608,25 @@ pub enum EngineCommand {
         )]
         bearer_token_env: Option<String>,
     },
+    /// Run the State server, or seed/backup/migrate/mirror/scope state.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    #[command(display_order = 20)]
+    State(Box<ServeStateArgs>),
+    /// Run the State server (needs state).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    #[command(display_order = 20)]
+    State(DisabledCommandArgs),
+    /// Run the web UI server (embedded --state or remote --endpoint).
+    #[command(display_order = 21)]
+    Ui(Box<ServeUiArgs>),
+    /// Run an outbound-only agent peer against State servers.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+    #[command(display_order = 22)]
+    Agent(Box<ServeAgentArgs>),
+    /// Run an outbound-only agent peer (needs agent_runtime).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+    #[command(display_order = 22)]
+    Agent(DisabledCommandArgs),
     /// (re)start Impromptu (auto-configures on first run).
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
     #[command(display_order = 10)]
@@ -624,7 +644,7 @@ pub enum EngineCommand {
     #[command(display_order = 11)]
     Down(DisabledCommandArgs),
     /// Install, remove, and manage packages.
-    #[command(display_order = 22)]
+    #[command(display_order = 32)]
     Pkg {
         #[command(subcommand)]
         command: PkgCommand,
@@ -637,22 +657,22 @@ pub enum EngineCommand {
     Inspect(InspectArgs),
     /// Pair a phone or browser, or manage paired devices.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
-    #[command(display_order = 20)]
+    #[command(display_order = 30)]
     Pair(PairArgs),
     /// Pair a phone or browser (needs state).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
-    #[command(display_order = 20)]
+    #[command(display_order = 30)]
     Pair(DisabledCommandArgs),
     /// Store, list, or delete API keys and secrets.
     #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
-    #[command(display_order = 21)]
+    #[command(display_order = 31)]
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
     },
     /// Store, list, or delete API keys and secrets (needs agent_runtime).
     #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
-    #[command(display_order = 21)]
+    #[command(display_order = 31)]
     Secret(DisabledCommandArgs),
     /// Update Impromptu and reload if running.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
@@ -683,6 +703,9 @@ impl std::fmt::Debug for EngineCommand {
                     &bearer_token_env.as_deref().map(debug_safe_env_var_name),
                 )
                 .finish(),
+            Self::State(args) => f.debug_tuple("State").field(args).finish(),
+            Self::Ui(args) => f.debug_tuple("Ui").field(args).finish(),
+            Self::Agent(args) => f.debug_tuple("Agent").field(args).finish(),
             Self::Up(args) => f.debug_tuple("Up").field(args).finish(),
             Self::Down(args) => f.debug_tuple("Down").field(args).finish(),
             Self::Pkg { command } => f.debug_struct("Pkg").field("command", command).finish(),
@@ -694,6 +717,66 @@ impl std::fmt::Debug for EngineCommand {
             #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
             Self::Secret(args) => f.debug_tuple("Secret").field(args).finish(),
             Self::Upgrade(args) => f.debug_tuple("Upgrade").field(args).finish(),
+        }
+    }
+}
+
+impl EngineCommand {
+    /// Returns `true` for top-level `state`/`ui`/`agent` or the hidden `serve {state,ui,agent}` shim.
+    pub fn is_service_command(&self) -> bool {
+        matches!(
+            self,
+            Self::State(_) | Self::Ui(_) | Self::Agent(_) | Self::Serve { command: Some(_), .. }
+        )
+    }
+
+    /// Unwraps the hidden 1-release `serve {state,ui,agent}` shim into its top-level variant.
+    pub fn into_canonical_service(self) -> Self {
+        match self {
+            Self::Serve { command: Some(sub), .. } => match *sub {
+                ServeSubcommand::State(args) => Self::State(args),
+                ServeSubcommand::Ui(args) => Self::Ui(args),
+                ServeSubcommand::Agent(args) => Self::Agent(args),
+            },
+            other => other,
+        }
+    }
+
+    /// Returns `state` service arguments for `imp state` or hidden `imp serve state`.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    pub fn as_state_args(&self) -> Option<&ServeStateArgs> {
+        match self {
+            Self::State(args) => Some(args),
+            Self::Serve { command: Some(sub), .. } => match sub.as_ref() {
+                ServeSubcommand::State(args) => Some(args),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Returns `ui` service arguments for `imp ui` or hidden `imp serve ui`.
+    pub fn as_ui_args(&self) -> Option<&ServeUiArgs> {
+        match self {
+            Self::Ui(args) => Some(args),
+            Self::Serve { command: Some(sub), .. } => match sub.as_ref() {
+                ServeSubcommand::Ui(args) => Some(args),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Returns `agent` service arguments for `imp agent` or hidden `imp serve agent`.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+    pub fn as_agent_args(&self) -> Option<&ServeAgentArgs> {
+        match self {
+            Self::Agent(args) => Some(args),
+            Self::Serve { command: Some(sub), .. } => match sub.as_ref() {
+                ServeSubcommand::Agent(args) => Some(args),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -866,7 +949,7 @@ fn apply_subcommand_runtime_opts<C: Subcommand>(
     let Some((top, _)) = matches.subcommand() else {
         return;
     };
-    if !matches!(top, "run" | "ui" | "inspect" | "serve") {
+    if !matches!(top, "run" | "state" | "ui" | "agent" | "inspect" | "serve") {
         return;
     }
     let mut cur = matches;
@@ -1117,6 +1200,9 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
     matches!(
         cmd,
         EngineCommand::Serve { .. }
+            | EngineCommand::State(_)
+            | EngineCommand::Ui(_)
+            | EngineCommand::Agent(_)
             | EngineCommand::Up(_)
             | EngineCommand::Down(_)
             | EngineCommand::Pkg { .. }
@@ -1162,73 +1248,13 @@ pub async fn dispatch_cli_command(
             "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
             cli.opts.output_format,
         ))),
+        EngineCommand::State(args) => dispatch_state_command(args, cli).await,
+        EngineCommand::Ui(args) => dispatch_ui_command(args, cli, ui).await,
+        EngineCommand::Agent(args) => dispatch_agent_command(args, cli).await,
         EngineCommand::Serve { command: Some(sub), .. } => match sub.as_ref() {
-            #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-            ServeSubcommand::State(args) => {
-                if args.service {
-                    return Some(lifecycle::run_serve_state_service(args, &cli.opts));
-                }
-                if let Some(ref st_sub) = args.state.command {
-                    return Some(
-                        crate::state_migrate::run_state_subcommand(st_sub, &args.state, &cli.opts)
-                            .await,
-                    );
-                }
-                Some(
-                    crate::store_server::run_store_server_with_opts(
-                        args.state.as_cli_opts(&cli.opts),
-                    )
-                    .await,
-                )
-            }
-            #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
-            ServeSubcommand::State(_) => Some(Err(emit_missing_provider(
-                "serve state",
-                "contract:store@1",
-                "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
-                cli.opts.output_format,
-            ))),
-            ServeSubcommand::Ui(args) => {
-                if args.service {
-                    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
-                    return Some(lifecycle::run_serve_ui_service(args, &cli.opts));
-                    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
-                    return Some(Err(emit_missing_provider(
-                        "serve ui --service",
-                        "contract:store@1",
-                        "pkg-store, pkg-store-http",
-                        cli.opts.output_format,
-                    )));
-                }
-                let ui_args = match args.to_ui_cli_args() {
-                    Ok(a) => a,
-                    Err(e) => return Some(Err(e)),
-                };
-                dispatch_ui_cli_args(&ui_args, cli, ui).await
-            }
-            #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
-            ServeSubcommand::Agent(args) => {
-                if args.service {
-                    return Some(lifecycle::run_serve_agent_service(
-                        args,
-                        &cli.opts,
-                        cli.role.as_deref(),
-                    ));
-                }
-                Some(
-                    crate::agent_cli::run_agent_cli(
-                        args.agent.as_cli_opts(&cli.opts, cli.role.as_deref()),
-                    )
-                    .await,
-                )
-            }
-            #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
-            ServeSubcommand::Agent(_) => Some(Err(emit_missing_provider(
-                "serve agent",
-                "contract:agent_runtime@1",
-                "pkg-agents, pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm, pkg-turn",
-                cli.opts.output_format,
-            ))),
+            ServeSubcommand::State(args) => dispatch_state_command(args, cli).await,
+            ServeSubcommand::Ui(args) => dispatch_ui_command(args, cli, ui).await,
+            ServeSubcommand::Agent(args) => dispatch_agent_command(args, cli).await,
         },
         EngineCommand::Pkg { command } => {
             let extra_rpc = ui.map(crate::UiBackend::rpc_contract_methods).unwrap_or_default();
@@ -1327,6 +1353,76 @@ pub async fn dispatch_cli_command(
     }
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+async fn dispatch_state_command(args: &ServeStateArgs, cli: &AgentCli) -> Option<Result<(), String>> {
+    if args.service {
+        return Some(lifecycle::run_serve_state_service(args, &cli.opts));
+    }
+    if let Some(ref st_sub) = args.state.command {
+        return Some(
+            crate::state_migrate::run_state_subcommand(st_sub, &args.state, &cli.opts).await,
+        );
+    }
+    Some(crate::store_server::run_store_server_with_opts(args.state.as_cli_opts(&cli.opts)).await)
+}
+
+#[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+async fn dispatch_state_command(
+    _args: &DisabledCommandArgs,
+    cli: &AgentCli,
+) -> Option<Result<(), String>> {
+    Some(Err(emit_missing_provider(
+        "state",
+        "contract:store@1",
+        "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+        cli.opts.output_format,
+    )))
+}
+
+async fn dispatch_ui_command(
+    args: &ServeUiArgs,
+    cli: &AgentCli,
+    ui: Option<&dyn crate::UiBackend>,
+) -> Option<Result<(), String>> {
+    if args.service {
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+        return Some(lifecycle::run_serve_ui_service(args, &cli.opts));
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
+        return Some(Err(emit_missing_provider(
+            "ui --service",
+            "contract:store@1",
+            "pkg-store, pkg-store-http",
+            cli.opts.output_format,
+        )));
+    }
+    let ui_args = match args.to_ui_cli_args() {
+        Ok(a) => a,
+        Err(e) => return Some(Err(e)),
+    };
+    dispatch_ui_cli_args(&ui_args, cli, ui).await
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+async fn dispatch_agent_command(args: &ServeAgentArgs, cli: &AgentCli) -> Option<Result<(), String>> {
+    if args.service {
+        return Some(lifecycle::run_serve_agent_service(args, &cli.opts, cli.role.as_deref()));
+    }
+    Some(crate::agent_cli::run_agent_cli(args.agent.as_cli_opts(&cli.opts, cli.role.as_deref())).await)
+}
+
+#[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+async fn dispatch_agent_command(
+    _args: &DisabledCommandArgs,
+    cli: &AgentCli,
+) -> Option<Result<(), String>> {
+    Some(Err(emit_missing_provider(
+        "agent",
+        "contract:agent_runtime@1",
+        "pkg-agents, pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm, pkg-turn",
+        cli.opts.output_format,
+    )))
+}
+
 async fn dispatch_ui_cli_args(
     ui_args: &UiCliArgs,
     cli: &AgentCli,
@@ -1368,7 +1464,7 @@ async fn dispatch_ui_cli_args(
         None if ui_args.is_static_mode() => {
             if cli.opts.store.is_some() || !cli.opts.stores.is_empty() {
                 return Some(Err(
-                    "root --state / --states cannot be combined with static imp serve ui; use --endpoint <ID=URL>"
+                    "root --state / --states cannot be combined with static imp ui; use --endpoint <ID=URL>"
                         .into(),
                 ));
             }

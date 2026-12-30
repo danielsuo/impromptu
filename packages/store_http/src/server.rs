@@ -1817,6 +1817,7 @@ pub(crate) mod tests {
             identity: auth.identity.clone(),
             scoped_store: None,
             scope_epoch_rx: None,
+            revoke_token: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         // Unchanged acl_epoch: 0 invalidations.
@@ -1989,6 +1990,7 @@ pub(crate) mod tests {
             identity: auth.identity.clone(),
             scoped_store: None,
             scope_epoch_rx: None,
+            revoke_token: None,
         }
     }
 

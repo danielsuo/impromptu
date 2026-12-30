@@ -863,18 +863,15 @@ pub fn register_oss_builtins() {
     });
 }
 
-/// Registers the current CLI executable (`<current_exe> serve state --listen <sock>`) as the
+/// Registers the current CLI executable (`<current_exe> state --listen <sock>`) as the
 /// detached shared-state daemon command used by [`impromptu_store::ensure_store_daemon`].
 ///
-/// Call only from CLI binaries that dispatch `serve state` (never from test harnesses whose
-/// `current_exe()` does not accept `serve state --listen`).
+/// Call only from CLI binaries that dispatch `state` (never from test harnesses whose
+/// `current_exe()` does not accept `state --listen`).
 pub fn register_self_store_daemon() {
     #[cfg(feature = "pkg-store")]
     if let Ok(exe) = std::env::current_exe() {
-        impromptu_store::register_store_daemon_command(
-            exe,
-            vec!["serve".to_string(), "state".to_string()],
-        );
+        impromptu_store::register_store_daemon_command(exe, vec!["state".to_string()]);
     }
 }
 
@@ -993,8 +990,8 @@ pub(crate) fn postgres_options_from_env_map(
 const SUPERVISED_WAKE_CRON_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Loads `WakeRouter` and `AttentionCap` strictly when `imp up` marks its supervised
-/// `imp serve state --http` child with `IMP_SUPERVISOR_WAKE_ROUTER=1`, keeping standalone
-/// `imp serve state --http` 100% passive and domain-free.
+/// `imp state --http` child with `IMP_SUPERVISOR_WAKE_ROUTER=1`, keeping standalone
+/// `imp state --http` 100% passive and domain-free.
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 fn load_supervised_wake_hooks(
     cfg_path: Option<&Path>,

@@ -156,36 +156,28 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
     ok("agent serve --http 127.0.0.1:8 --unix /i.s --bearer-token-env IMP_TOK", |c| {
         matches!(c, Serve { command: None, http: Some(_), unix: Some(_), bearer_token_env: Some(_) })
     });
-    ok("agent serve state --listen /s.sock", |c| {
+    ok("agent state --listen /s.sock", |c| {
         matches!(
             c,
-            EngineCommand::Serve { command: Some(ref sub), .. }
-                if matches!(
-                    sub.as_ref(),
-                    impromptu::ServeSubcommand::State(ref s)
-                        if s.state.listen.as_deref().and_then(|p| p.to_str()) == Some("/s.sock")
-                            && s.state.http.is_none()
-                            && s.state.backend.is_none()
-                            && s.state.database_url.is_none()
-                            && s.state.scope.is_none()
-                )
+            EngineCommand::State(ref s)
+                if s.state.listen.as_deref().and_then(|p| p.to_str()) == Some("/s.sock")
+                    && s.state.http.is_none()
+                    && s.state.backend.is_none()
+                    && s.state.database_url.is_none()
+                    && s.state.scope.is_none()
         )
     });
     ok(
-        "agent serve state --backend postgres --database-url postgres://u@localhost/db --scope acme --listen /pg.sock",
+        "agent state --backend postgres --database-url postgres://u@localhost/db --scope acme --listen /pg.sock",
         |c| {
             matches!(
                 c,
-                EngineCommand::Serve { command: Some(ref sub), .. }
-                    if matches!(
-                        sub.as_ref(),
-                        impromptu::ServeSubcommand::State(ref s)
-                            if s.state.listen.as_deref().and_then(|p| p.to_str()) == Some("/pg.sock")
-                                && s.state.http.is_none()
-                                && s.state.backend.as_deref() == Some("postgres")
-                                && s.state.database_url.as_deref() == Some("postgres://u@localhost/db")
-                                && s.state.scope.as_deref() == Some("acme")
-                    )
+                EngineCommand::State(ref s)
+                    if s.state.listen.as_deref().and_then(|p| p.to_str()) == Some("/pg.sock")
+                        && s.state.http.is_none()
+                        && s.state.backend.as_deref() == Some("postgres")
+                        && s.state.database_url.as_deref() == Some("postgres://u@localhost/db")
+                        && s.state.scope.as_deref() == Some("acme")
             )
         },
     );
@@ -213,12 +205,9 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
         "ui --auth-token raw",
         "serve ui --auth-token raw",
         "store --listen /s.sock",
-        "state --listen /s.sock",
         "setup",
         "doctor",
         "scope list",
-        "ui --port 0",
-        "agent --name w1",
         "emit --stdio",
         "internal",
         "--model m/1 run -p hi",
@@ -428,8 +417,8 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     let _reaper = DetachedDaemonReaper::new(&[&db, &watch_db]);
     let _ = impromptu_store::open_store_path(&db).unwrap();
 
-    let parsed_ui = parse_cli("agent serve ui --port 0");
-    assert!(matches!(parsed_ui.command, Some(EngineCommand::Serve { command: Some(ref sub), .. }) if matches!(sub.as_ref(), impromptu::ServeSubcommand::Ui(_))));
+    let parsed_ui = parse_cli("agent ui --port 0");
+    assert!(matches!(parsed_ui.command, Some(EngineCommand::Ui(_))));
     let parsed_flag = parse_cli("agent spawn --ui --ui-port 0");
     assert!(parsed_flag.opts.ui && parsed_flag.opts.ui_port == Some(0));
 
@@ -489,7 +478,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     let bin = common::find_runfile_any(&["imp"]);
     let mut ui_cmd = Command::new(&bin);
     ui_cmd
-        .args(["--state", &db.to_string_lossy(), "serve", "ui", "--port", "0"])
+        .args(["--state", &db.to_string_lossy(), "ui", "--port", "0"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = common::ChildProcessGroup::spawn(ui_cmd, true).unwrap();
@@ -533,7 +522,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     let _ = child.wait();
 
     // Verify `imp ui` CLI validation (--help, non-loopback fail-closed, rejected flags) & `--hot-reload` exec restart.
-    let help_out = Command::new(&bin).args(["serve", "ui", "--help"]).output().unwrap();
+    let help_out = Command::new(&bin).args(["ui", "--help"]).output().unwrap();
     assert!(help_out.status.success());
     let help_str = String::from_utf8_lossy(&help_out.stdout);
     assert!(
@@ -543,22 +532,22 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     );
     for removed in ["--watch-self", "--watch-bin", "--frontend-dir"] {
         assert!(!help_str.contains(removed), "unexpected legacy flag in --help: {removed}");
-        let bad = Command::new(&bin).args(["serve", "ui", removed]).output().unwrap();
+        let bad = Command::new(&bin).args(["ui", removed]).output().unwrap();
         assert!(!bad.status.success(), "removed flag {removed} should fail CLI parsing");
     }
     let conflict =
-        Command::new(&bin).args(["serve", "ui", "--hot-reload", "--no-hot-reload"]).output().unwrap();
+        Command::new(&bin).args(["ui", "--hot-reload", "--no-hot-reload"]).output().unwrap();
     assert!(!conflict.status.success(), "--hot-reload and --no-hot-reload must conflict");
     let dbs = db.to_string_lossy().to_string();
     let bad_bind = Command::new(&bin)
-        .args(["--state", &dbs, "serve", "ui", "--bind", "0.0.0.0", "--port", "7700"])
+        .args(["--state", &dbs, "ui", "--bind", "0.0.0.0", "--port", "7700"])
         .output()
         .unwrap();
     assert!(!bad_bind.status.success());
     let fail_rem = Command::new(&bin)
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
-        .args(["--state", &dbs, "serve", "ui", "--bind", "0.0.0.0", "--port", "0", "--allow-remote"])
+        .args(["--state", &dbs, "ui", "--bind", "0.0.0.0", "--port", "0", "--allow-remote"])
         .output()
         .unwrap();
     assert!(!fail_rem.status.success());
@@ -656,17 +645,14 @@ fn bare_imp_exits_zero_idle_without_hanging() {
 #[test] // allow_core_test
 fn ui_subcommand_exposes_no_auth_and_rejects_auth_token_conflict() {
     let help = AgentCli::command()
-        .find_subcommand_mut("serve")
-        .expect("serve subcommand")
         .find_subcommand_mut("ui")
-        .expect("serve ui subcommand")
+        .expect("ui subcommand")
         .render_help()
         .to_string();
     assert!(help.contains("--no-auth"), "missing --no-auth in ui help:\n{help}");
-    assert!(AgentCli::try_parse_from(["imp", "serve", "ui", "--allow-remote", "--no-auth"]).is_ok());
+    assert!(AgentCli::try_parse_from(["imp", "ui", "--allow-remote", "--no-auth"]).is_ok());
     assert!(AgentCli::try_parse_from([
         "imp",
-        "serve",
         "ui",
         "--allow-remote",
         "--no-auth",
@@ -2127,9 +2113,14 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
             .unwrap();
         assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8_lossy(&out.stdout);
-        let cmd_pos = text.find("Workspace:").expect("missing Workspace: heading");
+        let cmd_pos = text.find("Lifecycle:").expect("missing Lifecycle: heading");
+        let svc_pos = text.find("Services:").expect("missing Services: heading");
+        let cfg_pos = text.find("Configure:").expect("missing Configure: heading");
         let opt_pos = text.find("Options:").expect("missing Options: heading");
-        assert!(cmd_pos < opt_pos, "Workspace: must precede Options:\n{text}");
+        assert!(
+            cmd_pos < svc_pos && svc_pos < cfg_pos && cfg_pos < opt_pos,
+            "expected Lifecycle: < Services: < Configure: < Options:\n{text}"
+        );
         let line_count = text.lines().count();
         assert!(
             line_count <= 30,
@@ -2141,23 +2132,47 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
                 assert!(w <= 80, "line {} exceeds 80 cols ({w}): {line:?}", idx + 1);
             }
         }
-        for group in ["Workspace:", "Connect & Extend:", "Services:"] {
-            assert!(text.contains(group), "missing group `{group}` in:\n{text}");
-        }
-        let visible_cmds: Vec<&str> = text[cmd_pos..opt_pos]
+        let headings: Vec<&str> = text[cmd_pos..opt_pos]
             .lines()
-            .filter_map(|l| l.strip_prefix("  ")?.split_whitespace().next())
-            .filter(|t| !t.starts_with('-'))
+            .filter(|l| !l.is_empty() && !l.starts_with(' '))
             .collect();
         assert_eq!(
+            headings,
+            vec!["Lifecycle:", "Services:", "Configure:"],
+            "unexpected command headings in imp --help:\n{text}"
+        );
+        for retired in ["Workspace:", "Connect & Extend:", "Commands:"] {
+            assert!(!text.contains(retired), "retired heading `{retired}` in:\n{text}");
+        }
+        fn section_cmds(slice: &str) -> Vec<&str> {
+            slice
+                .lines()
+                .filter_map(|l| l.strip_prefix("  ")?.split_whitespace().next())
+                .filter(|t| !t.starts_with('-'))
+                .collect()
+        }
+        assert_eq!(section_cmds(&text[cmd_pos..svc_pos]), vec!["up", "down", "status", "upgrade"]);
+        assert_eq!(section_cmds(&text[svc_pos..cfg_pos]), vec!["state", "ui", "agent"]);
+        assert_eq!(section_cmds(&text[cfg_pos..opt_pos]), vec!["pair", "secret", "pkg"]);
+        let visible_cmds = section_cmds(&text[cmd_pos..opt_pos]);
+        assert_eq!(
             visible_cmds,
-            vec!["up", "down", "status", "upgrade", "pair", "secret", "pkg", "serve"],
+            vec!["up", "down", "status", "upgrade", "state", "ui", "agent", "pair", "secret", "pkg"],
             "unexpected visible commands in imp --help:\n{text}"
         );
+        assert!(
+            text[cmd_pos..svc_pos]
+                .lines()
+                .any(|l| l.starts_with("  up ") && l.contains("(re)start Impromptu (auto-configures on first run)")),
+            "expected `up` line to say `(re)start Impromptu (auto-configures on first run)`:\n{text}"
+        );
         for flag in ["--config", "--json", "--agent", "--verbose"] {
-            assert!(text.contains(flag), "missing {flag} in imp --help:\n{text}");
+            assert!(text[opt_pos..].contains(flag), "missing {flag} in imp --help Options:\n{text}");
         }
-        for hidden_flag in ["--state", "--store", "--output-format", "--model", "--principal", "--role"] {
+        // `--state` appears in `ui`'s summary (`embedded --state or remote --endpoint`),
+        // never as a root `Options:` flag.
+        assert!(!text[opt_pos..].contains("--state"), "leaked --state in imp --help Options:\n{text}");
+        for hidden_flag in ["--store", "--output-format", "--model", "--principal", "--role"] {
             assert!(!text.contains(hidden_flag), "leaked {hidden_flag} in imp --help:\n{text}");
         }
         assert!(!text.contains("\x1b[") && !text.contains('\r'), "piped help leaked ANSI/CR");
@@ -2282,7 +2297,7 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
         vec!["--agent", "upgrade", "status"],
         vec!["--agent", "up", "--init-only", "--dry-run"],
         vec!["--agent", "pair", "--list"],
-        vec!["--agent", "--state", &scope_db, "serve", "state", "scope", "create", "demo"],
+        vec!["--agent", "--state", &scope_db, "state", "scope", "create", "demo"],
     ] {
         let out = isolated_style_imp_cmd(tmp.path())
             .env("CLICOLOR_FORCE", "1")
@@ -2533,14 +2548,17 @@ fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
         .map(clap::Command::get_name)
         .collect();
     visible.sort_unstable();
-    assert_eq!(visible, ["down", "pair", "pkg", "secret", "serve", "status", "up", "upgrade"]);
+    assert_eq!(
+        visible,
+        ["agent", "down", "pair", "pkg", "secret", "state", "status", "ui", "up", "upgrade"]
+    );
     let mut hidden: Vec<&str> = root
         .get_subcommands()
         .filter(|c| c.is_hide_set() && c.get_name() != "help")
         .map(clap::Command::get_name)
         .collect();
     hidden.sort_unstable();
-    assert_eq!(hidden, ["inspect", "run"]);
+    assert_eq!(hidden, ["inspect", "run", "serve"]);
 
     fn check_help(cmd: &mut clap::Command, path: &str) {
         for (kind, text) in [
@@ -2552,12 +2570,9 @@ fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
                 "--default-store",
                 "--secondary-store",
                 "imp store",
-                "imp state",
                 "imp setup",
                 "imp doctor",
                 "imp scope",
-                "imp ui",
-                "imp agent",
                 "imp emit",
                 "imp internal",
                 "imp pair create",
@@ -2566,6 +2581,12 @@ fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
                 assert!(
                     !text.contains(forbidden),
                     "`{path}` {kind} help leaked `{forbidden}`:\n{text}"
+                );
+            }
+            if !path.starts_with("imp serve") {
+                assert!(
+                    !text.contains("imp serve"),
+                    "`{path}` {kind} help leaked `imp serve`:\n{text}"
                 );
             }
         }
@@ -2614,5 +2635,139 @@ fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
         std::env::remove_var(bad_utf8_var);
         assert!(err.contains("UTF-8"), "expected UTF-8 error, got: {err}");
         assert!(!err.contains("tok-"), "non-UTF-8 token leaked: {err}");
+    }
+}
+
+#[test] // allow_core_test
+fn cli_top_level_services_and_hidden_serve_shim_parity() {
+    let cases: &[&[&str]] = &[
+        &["state", "--http", "127.0.0.1:7710", "--state", "/tmp/s.db", "--service", "--dry-run"],
+        &["state", "--state", "/tmp/s.db", "seed", "--backend", "sqlite", "--dry-run", "--json"],
+        &["state", "backup", "--backend", "sqlite", "--source", "/tmp/s.db", "--out-dir", "/tmp/bak", "--json"],
+        &["state", "migrate", "--cutover", "--dry-run", "--yes"],
+        &["state", "mirror", "--status", "--json"],
+        &[
+            "state",
+            "--principal",
+            "human:alice",
+            "--scope-id",
+            "proj-a",
+            "--scope-token-env",
+            "IMP_SCOPE_TOK",
+            "scope",
+            "create",
+            "proj-a",
+            "--state",
+            "/tmp/s.db",
+        ],
+        &["ui", "--state", "/tmp/s.db", "--port", "7711", "--state-listen", "--principal", "lead", "--service"],
+        &["ui", "--listen", "127.0.0.1:7712", "--endpoint", "primary=http://127.0.0.1:7710", "--default-state", "primary"],
+        &[
+            "agent",
+            "--state-url",
+            "http://127.0.0.1:7710",
+            "--state-token-env",
+            "IMP_AGENT_TOK",
+            "--name",
+            "w1",
+            "--role",
+            "worker",
+            "--principal",
+            "agent:w1",
+            "--scope-id",
+            "proj-a",
+            "--scope-token-env",
+            "IMP_SCOPE_TOK",
+            "--service",
+        ],
+    ];
+    for tail in cases {
+        let mut top_argv = vec!["imp"];
+        top_argv.extend_from_slice(tail);
+        let mut shim_argv = vec!["imp", "serve"];
+        shim_argv.extend_from_slice(tail);
+
+        let top = AgentCli::try_parse_from(&top_argv)
+            .unwrap_or_else(|e| panic!("top-level parse failed for {top_argv:?}: {e}"));
+        let shim = AgentCli::try_parse_from(&shim_argv)
+            .unwrap_or_else(|e| panic!("hidden serve shim parse failed for {shim_argv:?}: {e}"));
+
+        let top_cmd = top.command.expect("top cmd");
+        let shim_cmd = shim.command.expect("shim cmd");
+        assert!(top_cmd.is_service_command() && shim_cmd.is_service_command());
+        assert!(!matches!(top_cmd, EngineCommand::Serve { .. }), "{top_argv:?}");
+        assert!(matches!(shim_cmd, EngineCommand::Serve { command: Some(_), .. }), "{shim_argv:?}");
+        assert!(impromptu::is_headless(&top_cmd, OutputFormat::Text));
+        assert!(impromptu::is_headless(&shim_cmd, OutputFormat::Text));
+        assert_eq!(top_cmd.as_state_args(), shim_cmd.as_state_args(), "{tail:?}");
+        assert_eq!(top_cmd.as_ui_args(), shim_cmd.as_ui_args(), "{tail:?}");
+        assert_eq!(top_cmd.as_agent_args(), shim_cmd.as_agent_args(), "{tail:?}");
+        assert_eq!(top_cmd, shim_cmd.into_canonical_service(), "{tail:?}");
+        assert_eq!(top.opts, shim.opts, "opts mismatch for {tail:?}");
+        assert_eq!(top.role, shim.role, "role mismatch for {tail:?}");
+    }
+
+    // Confirm runtime scope opts are actually populated (not both None) on top-level `state`/`agent`.
+    let scoped_state = AgentCli::try_parse_from([
+        "imp", "state", "--principal", "human:alice", "--scope-id", "sc-1",
+        "--scope-token-env", "IMP_SCOPE_TOK", "scope", "show", "sc-1",
+    ])
+    .unwrap();
+    assert_eq!(scoped_state.opts.principal.as_deref(), Some("human:alice"));
+    assert_eq!(scoped_state.opts.scope_id.as_deref(), Some("sc-1"));
+    assert_eq!(scoped_state.opts.scope_token_env.as_deref(), Some("IMP_SCOPE_TOK"));
+
+    let scoped_agent = AgentCli::try_parse_from([
+        "imp", "agent", "--state-url", "http://127.0.0.1:7710", "--role", "worker",
+        "--principal", "agent:w1", "--scope-id", "sc-1", "--scope-token-env", "IMP_SCOPE_TOK",
+    ])
+    .unwrap();
+    assert_eq!(scoped_agent.opts.principal.as_deref(), Some("agent:w1"));
+    assert_eq!(scoped_agent.opts.scope_id.as_deref(), Some("sc-1"));
+    assert_eq!(scoped_agent.opts.scope_token_env.as_deref(), Some("IMP_SCOPE_TOK"));
+    assert_eq!(scoped_agent.role, None);
+
+    // Execute real binary: top-level `imp state {seed,scope,backup}` and hidden `imp serve` shim.
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state/parity.db");
+    let db_s = db.to_str().unwrap();
+    let bak_dir = tmp.path().join("backups");
+    let bak_s = bak_dir.to_str().unwrap();
+
+    let seed_top = isolated_style_imp_cmd(tmp.path())
+        .args(["--state", db_s, "state", "seed", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(seed_top.status.success(), "stderr={}", String::from_utf8_lossy(&seed_top.stderr));
+    let seed_shim = isolated_style_imp_cmd(tmp.path())
+        .args(["--state", db_s, "serve", "state", "seed", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(seed_shim.status.success(), "stderr={}", String::from_utf8_lossy(&seed_shim.stderr));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&seed_top.stdout).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&seed_shim.stdout).unwrap()
+    );
+
+    let sc_create = isolated_style_imp_cmd(tmp.path())
+        .args(["--state", db_s, "state", "scope", "create", "demo", "--json"])
+        .output()
+        .unwrap();
+    assert!(sc_create.status.success(), "stderr={}", String::from_utf8_lossy(&sc_create.stderr));
+    let sc_show_shim = isolated_style_imp_cmd(tmp.path())
+        .args(["--state", db_s, "serve", "state", "scope", "show", "demo", "--json"])
+        .output()
+        .unwrap();
+    assert!(sc_show_shim.status.success(), "stderr={}", String::from_utf8_lossy(&sc_show_shim.stderr));
+
+    let bak = isolated_style_imp_cmd(tmp.path())
+        .args(["state", "backup", "--backend", "sqlite", "--source", db_s, "--out-dir", bak_s, "--json"])
+        .output()
+        .unwrap();
+    assert!(bak.status.success(), "stderr={}", String::from_utf8_lossy(&bak.stderr));
+
+    for svc in ["state", "ui", "agent"] {
+        let out = isolated_style_imp_cmd(tmp.path()).args(["serve", svc, "--help"]).output().unwrap();
+        assert!(out.status.success(), "serve {svc} --help: {}", String::from_utf8_lossy(&out.stderr));
     }
 }

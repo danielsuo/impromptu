@@ -878,7 +878,7 @@ impl SwarmStoreHost for DefaultSwarmStoreHost {
                 if crate::store_server::is_http_store_target(u) {
                     if !req.primary {
                         return Err(format!(
-                            "secondary HTTP store '{}' ({}) cannot inherit ambient primary credentials; use 'imp serve agent --secondary-state' with '--secondary-token-env' or '--states-config'",
+                            "secondary HTTP store '{}' ({}) cannot inherit ambient primary credentials; use 'imp agent --secondary-state' with '--secondary-token-env' or '--states-config'",
                             req.alias,
                             impromptu_store::redact_store_url_secrets(u),
                         ));

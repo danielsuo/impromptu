@@ -31,7 +31,7 @@ pub const SYSTEMD_UNIT_NAME: &str = "impromptu.service";
 pub const LAUNCHD_LABEL: &str = "dev.impromptu.server";
 const LAUNCHD_PLIST_NAME: &str = "dev.impromptu.server.plist";
 
-/// Managed OS user-service role (full supervised triad or a standalone `imp serve <role>` unit).
+/// Managed OS user-service role (full supervised triad or a standalone `imp <role>` unit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceRole {
@@ -102,9 +102,9 @@ impl ServiceRole {
     fn managed_by_cmd(self) -> &'static str {
         match self {
             Self::Triad => "imp up --service",
-            Self::State => "imp serve state --service",
-            Self::Ui => "imp serve ui --service",
-            Self::Agent => "imp serve agent --service",
+            Self::State => "imp state --service",
+            Self::Ui => "imp ui --service",
+            Self::Agent => "imp agent --service",
         }
     }
 }
@@ -1307,7 +1307,7 @@ pub(crate) fn setup_service_restart(
 }
 
 /// Installs/updates and starts a dedicated OS user background service for a standalone
-/// `imp serve {state,ui,agent} --service` role.
+/// `imp {state,ui,agent} --service` role.
 pub fn setup_service_for_role(
     env: &SetupEnv,
     role: ServiceRole,

@@ -1,5 +1,5 @@
 //! Unified lifecycle CLI commands: `imp down`, `imp up` setup/service/Tailscale orchestration,
-//! `imp status [--check] [--strict]`, and `imp serve {state,ui,agent} [--service]`.
+//! `imp status [--check] [--strict]`, and `imp {state,ui,agent} [--service]`.
 
 use super::{pkg, style, OutputFormat};
 #[cfg(not(all(
@@ -90,10 +90,10 @@ const DOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
-// `imp serve {state,ui,agent}`
+// `imp {state,ui,agent}` (and hidden 1-release `imp serve {state,ui,agent}` shim)
 // ---------------------------------------------------------------------------
 
-/// Standalone triad service subcommands under `imp serve`.
+/// Standalone triad service subcommands under the hidden `imp serve` compatibility shim.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum ServeSubcommand {
     /// Run the standalone State server or seed/mirror/migrate/backup/scope state.
@@ -222,7 +222,7 @@ impl ServeUiArgs {
             })
         {
             return Err(
-                "--state <PATH> cannot be combined with --endpoint <ID=URL> on static `imp serve ui`"
+                "--state <PATH> cannot be combined with --endpoint <ID=URL> on static `imp ui`"
                     .into(),
             );
         }
@@ -317,7 +317,7 @@ fn emit_serve_service_report(
                 ("Unit", t.accent(&report.unit_path.display().to_string())),
                 ("Target", t.dim(&report.listen_url)),
             ];
-            println!("{}", t.card(&format!("imp serve {}", role.as_str()), Some(&badge), &rows));
+            println!("{}", t.card(&format!("imp {}", role.as_str()), Some(&badge), &rows));
             for c in &report.commands {
                 println!("{}", t.step_line(&format!("would run: {c}")));
             }
@@ -363,11 +363,11 @@ pub fn run_serve_state_service(
 ) -> Result<(), String> {
     let st = &args.state;
     if st.command.is_some() {
-        return Err("`--service` cannot be combined with an `imp serve state` subcommand".into());
+        return Err("`--service` cannot be combined with an `imp state` subcommand".into());
     }
     if st.http.is_none() && st.listen.is_none() {
         return Err(
-            "`imp serve state --service` requires `--http <ADDR>` or `--listen <SOCK>` (stdio cannot run as a background service)"
+            "`imp state --service` requires `--http <ADDR>` or `--listen <SOCK>` (stdio cannot run as a background service)"
                 .into(),
         );
     }
@@ -376,7 +376,7 @@ pub fn run_serve_state_service(
     crate::store_server::validate_store_cli_flags(&st.as_cli_opts(opts))?;
     let env = SetupEnv::from_process()?;
     let cfg_file = super::setup::resolve_config_file(&env, opts.config.as_deref())?;
-    let mut argv = vec!["serve".to_string(), "state".to_string()];
+    let mut argv = vec!["state".to_string()];
     push_opt_path(&env, &mut argv, "--config", Some(&cfg_file))?;
     // Emit `--state` only when explicitly passed so `[store]` in `config.toml` (e.g. Postgres
     // or a plugin backend) and `--backend` / `--database-url*` are never silently overridden
@@ -430,7 +430,7 @@ pub fn run_serve_state_service(
 pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Result<(), String> {
     let ui = &args.ui;
     if ui.command.is_some() {
-        return Err("`--service` cannot be combined with an `imp serve ui` subcommand".into());
+        return Err("`--service` cannot be combined with an `imp ui` subcommand".into());
     }
     if let Some(ref var) = ui.auth_token_env {
         let _ = super::validate_cli_env_var_name("--auth-token-env", var)?;
@@ -438,13 +438,13 @@ pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Res
     let resolved_ui = args.to_ui_cli_args()?;
     let env = SetupEnv::from_process()?;
     let cfg_file = super::setup::resolve_config_file(&env, opts.config.as_deref())?;
-    let mut argv = vec!["serve".to_string(), "ui".to_string()];
+    let mut argv = vec!["ui".to_string()];
     push_opt_path(&env, &mut argv, "--config", Some(&cfg_file))?;
     let mut embedded_store_src: Option<PathBuf> = None;
     if args.is_static_mode() {
         if opts.store.is_some() || !opts.stores.is_empty() {
             return Err(
-                "root --state / --states cannot be combined with static `imp serve ui`; use `--endpoint <ID=URL>`"
+                "root --state / --states cannot be combined with static `imp ui`; use `--endpoint <ID=URL>`"
                     .into(),
             );
         }
@@ -477,7 +477,7 @@ pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Res
         }
     } else {
         if ui.port == 0 {
-            return Err("`imp serve ui --service` requires a non-zero `--port`".into());
+            return Err("`imp ui --service` requires a non-zero `--port`".into());
         }
         let hints = super::setup::read_existing_hints(&cfg_file)?;
         let store_src = opts.store.as_deref().or_else(|| ui.legacy_store_path());
@@ -542,18 +542,18 @@ pub fn run_serve_agent_service(
 ) -> Result<(), String> {
     let ag = &args.agent;
     if ag.once {
-        return Err("`imp serve agent --service` cannot be combined with `--once`".into());
+        return Err("`imp agent --service` cannot be combined with `--once`".into());
     }
     if ag.store_url.is_none() && ag.store_url_file.is_none() && ag.stores_config.is_none() {
         return Err(
-            "`imp serve agent --service` requires `--state-url`, `--state-url-file`, or `--states-config`"
+            "`imp agent --service` requires `--state-url`, `--state-url-file`, or `--states-config`"
                 .into(),
         );
     }
     crate::agent_cli::validate_agent_cli_flags(&ag.as_cli_opts(opts, global_role))?;
     let env = SetupEnv::from_process()?;
     let cfg_file = super::setup::resolve_config_file(&env, opts.config.as_deref())?;
-    let mut argv = vec!["serve".to_string(), "agent".to_string()];
+    let mut argv = vec!["agent".to_string()];
     push_opt_path(&env, &mut argv, "--config", Some(&cfg_file))?;
     push_opt_str(&mut argv, "--state-url", ag.store_url.as_deref());
     push_opt_path(&env, &mut argv, "--state-url-file", ag.store_url_file.as_deref())?;

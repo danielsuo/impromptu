@@ -809,19 +809,19 @@ fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
     assert!(root.find_subcommand("pkg").is_some(), "new imp pkg present");
     for removed in [
         "install", "uninstall", "init", "repl", "flywheel",
-        "store", "state", "setup", "doctor", "scope", "ui", "agent", "emit", "internal",
+        "store", "setup", "doctor", "scope", "emit", "internal",
     ] {
         assert!(root.find_subcommand(removed).is_none(), "removed top-level `imp {removed}` still present");
     }
-    assert!(root.find_subcommand("status").is_some(), "imp status present");
-    assert!(root.find_subcommand("serve").and_then(|s| s.find_subcommand("state")).is_some());
+    for present in ["status", "state", "ui", "agent"] {
+        let sub = root.find_subcommand(present).unwrap_or_else(|| panic!("imp {present} missing"));
+        assert!(!sub.is_hide_set(), "imp {present} must be visible");
+    }
+    let serve = root.find_subcommand("serve").expect("hidden serve compat shim");
+    assert!(serve.is_hide_set() && serve.find_subcommand("state").is_some());
 
-    let state_cli = AgentCli::try_parse_from(["imp", "serve", "state", "--listen", "/tmp/s.sock"]).unwrap();
-    assert!(matches!(
-        state_cli.command,
-        Some(EngineCommand::Serve { command: Some(ref sub), .. })
-            if matches!(sub.as_ref(), impromptu::ServeSubcommand::State(_))
-    ));
+    let state_cli = AgentCli::try_parse_from(["imp", "state", "--listen", "/tmp/s.sock"]).unwrap();
+    assert!(matches!(state_cli.command, Some(EngineCommand::State(_))));
 
     let inst_cli = AgentCli::try_parse_from(["imp", "pkg", "install", "./race.tar.gz", "--yes"]).unwrap();
     assert!(matches!(inst_cli.command, Some(EngineCommand::Pkg { command: PkgCommand::Install(ref a) }) if a.yes && a.source == "./race.tar.gz"));
@@ -1244,7 +1244,6 @@ fn spawn_static_ui_host(tmp_root: &Path, ui_dir: &Path) -> (ChildGuard, String) 
         .args([
             "--output-format",
             "json",
-            "serve",
             "ui",
             "--listen",
             "127.0.0.1:0",

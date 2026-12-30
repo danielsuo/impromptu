@@ -1021,6 +1021,27 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
         if s.get("name") == "Smoke-test install.sh & installed imp server"
     )
 
+    # Release smoke test must enforce the 10-command CLI grammar, grouped headings,
+    # hidden `serve` compat shim, and launch top-level `imp ui` (not `imp serve ui`).
+    subcmds_m = re.search(r"SUBCMDS=\(([^)]+)\)", smoke_script)
+    assert subcmds_m is not None, "release.yml smoke step missing SUBCMDS=(...)"
+    assert subcmds_m.group(1).split() == [
+        "up", "down", "status", "upgrade",
+        "state", "ui", "agent",
+        "pair", "secret", "pkg",
+    ], f"unexpected release.yml smoke SUBCMDS: {subcmds_m.group(1)!r}"
+    for heading in ("Lifecycle:", "Services:", "Configure:"):
+        assert f'"{heading}"' in smoke_script, f"smoke step missing heading check {heading}"
+    assert "Workspace" in smoke_script and "for hidden_subcmd in plugin serve;" in smoke_script, (
+        "smoke step must reject retired Workspace: heading and visible serve subcommand"
+    )
+    assert '"${IMP_BIN}" serve state --help' in smoke_script, (
+        "smoke step must probe hidden 1-release `imp serve state --help` compat shim"
+    )
+    assert '"${IMP_BIN}" ui \\' in smoke_script and '"${IMP_BIN}" serve ui' not in smoke_script, (
+        "smoke step must launch top-level `imp ui`, not `imp serve ui`"
+    )
+
     # Under default [ui].device_auth = true, validate_auth_dir_outside_stores
     # rejects any --state store whose parent directory contains auth_dir
     # (${XDG_CONFIG_HOME:-$HOME/.config}/impromptu/auth).

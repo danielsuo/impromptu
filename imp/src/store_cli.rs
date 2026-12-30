@@ -1,4 +1,4 @@
-//! `imp serve state seed` for declarative `policy:*` bootstrap and validation
+//! `imp state seed` for declarative `policy:*` bootstrap and validation
 //! without loading `AgentServices`, UI assets, or LLM provider plugins.
 
 use crate::cli::{EngineOpts, OutputFormat, StateArgs};
@@ -39,7 +39,7 @@ pub struct StoreSeedArgs {
     /// Optional `human:<id>` principal to ensure as an active `owner` in `store_members` (requires `--multi-user`; rejects `human:owner`).
     #[arg(long)]
     pub owner: Option<String>,
-    /// Remote HTTP(S) `imp serve state --http` base URL to seed over HTTP instead of opening locally.
+    /// Remote HTTP(S) `imp state --http` base URL to seed over HTTP instead of opening locally.
     #[arg(long, value_name = "URL")]
     pub url: Option<String>,
     /// Environment variable name holding the Bearer token for `--url` (requires owner scope).
@@ -84,7 +84,7 @@ fn validate_seed_flags(
 ) -> Result<(), String> {
     if parent.has_server_flags() {
         return Err(
-            "server flags (--listen, --http, --auth-token-env, --auth-config, --cors-origin) cannot be combined with 'imp serve state seed'"
+            "server flags (--listen, --http, --auth-token-env, --auth-config, --cors-origin) cannot be combined with 'imp state seed'"
                 .into(),
         );
     }
@@ -107,7 +107,7 @@ fn validate_seed_flags(
     }
     if let Some(ref var) = seed.auth_token_env {
         if seed.url.is_none() {
-            return Err("--auth-token-env on 'imp serve state seed' requires --url".into());
+            return Err("--auth-token-env on 'imp state seed' requires --url".into());
         }
         let _ = validate_env_var_name("--auth-token-env", var)?;
     }
@@ -122,7 +122,7 @@ fn format_report(report: &StoreSeedReport, as_json: bool) -> Result<String, Stri
     let mut lines = Vec::new();
     let mode = if report.dry_run { "dry-run" } else { "applied" };
     lines.push(format!(
-        "imp serve state seed ({mode}, profile={}): created={} updated={} unchanged={}",
+        "imp state seed ({mode}, profile={}): created={} updated={} unchanged={}",
         report.profile, report.created, report.updated, report.unchanged
     ));
     for item in &report.items {

@@ -1218,7 +1218,7 @@ fn spawn_foreground_imp_ui(
     let mut cmd = env.command(&imp_bin);
     cmd.arg("--config")
         .arg(config_path)
-        .args(["serve", "ui"])
+        .arg("ui")
         .arg("--state")
         .arg(store_path)
         .arg("--port")
@@ -1697,7 +1697,7 @@ pub(crate) async fn run_guided_setup(
         Some(format!("{cert_err} Pairing QR withheld until HTTPS is ready."))
     } else if !probe.running && !args.qr {
         let start_cmd = if is_lan_mode {
-            format!("imp serve ui --port {port}")
+            format!("imp ui --port {port}")
         } else {
             format!("imp up --service --port {port}' or 'imp up --port {port}")
         };

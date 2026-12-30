@@ -242,7 +242,6 @@ fn spawn_store_http(
             &cfg_s,
             "--state",
             &db_s,
-            "serve",
             "state",
             "--http",
             bind_addr,
@@ -284,7 +283,6 @@ fn spawn_imp_agent(opts: SpawnAgentOpts<'_>) -> (SpawnedProc, Value) {
         &[
             "--config",
             &cfg_s,
-            "serve",
             "agent",
             "--state-url",
             opts.store_url,

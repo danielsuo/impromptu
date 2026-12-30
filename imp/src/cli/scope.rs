@@ -1,4 +1,4 @@
-//! Owner-facing `imp serve state scope` CLI control plane over domain-free Store Scopes
+//! Owner-facing `imp state scope` CLI control plane over domain-free Store Scopes
 //! (`scope_id`, `read`/`write`, monotonic `epoch`, and opaque
 //! `policy:scope:<id>:<pkg>` JSON), supporting local SQLite (`--state`) and
 //! remote `store_http` (`--url` + `--auth-token-env`).
@@ -39,14 +39,14 @@ use zeroize::Zeroizing;
 const MAX_POLICY_JSON_BYTES: usize = 1024 * 1024;
 const SCOPE_TOKEN_TYPE: &str = "Bearer";
 
-/// Top-level arguments for `imp serve state scope`.
+/// Top-level arguments for `imp state scope`.
 ///
 /// Local SQLite targets use the global `--state <PATH>` flag attached by
 /// [`crate::cli::augment_non_ui_global_store`]; remote targets use `--url` +
 /// `--auth-token-env`. Secrets are never accepted directly in `argv`.
 #[derive(Args, Clone, PartialEq, Eq)]
 pub struct ScopeArgs {
-    /// Remote HTTP(S) `imp serve state --http` base URL (mutually exclusive with `--state`).
+    /// Remote HTTP(S) `imp state --http` base URL (mutually exclusive with `--state`).
     #[arg(long, global = true, value_name = "URL")]
     pub url: Option<String>,
     /// Environment variable name holding the Bearer token for `--url` (never pass a raw secret).
@@ -73,7 +73,7 @@ impl fmt::Debug for ScopeArgs {
     }
 }
 
-/// Subcommands for `imp serve state scope`.
+/// Subcommands for `imp state scope`.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum ScopeSubcommand {
     /// Create a new Scope descriptor (`policy:scope:<id>`) at `epoch = 1`.
@@ -118,7 +118,7 @@ pub enum ScopeSubcommand {
     },
 }
 
-/// Arguments for `imp serve state scope mint`.
+/// Arguments for `imp state scope mint`.
 #[derive(Args, Clone, PartialEq, Eq)]
 pub struct ScopeMintArgs {
     /// Canonical actor principal (`agent:<id>` or `human:<id>`).
@@ -226,10 +226,10 @@ fn validate_scope_flags(args: &ScopeArgs, engine: &EngineOpts) -> Result<(), Str
         }
     } else {
         if args.auth_token_env.is_some() {
-            return Err("--auth-token-env on 'imp serve state scope' requires --url".into());
+            return Err("--auth-token-env on 'imp state scope' requires --url".into());
         }
         if args.allow_insecure_http {
-            return Err("--allow-insecure-http on 'imp serve state scope' requires --url".into());
+            return Err("--allow-insecure-http on 'imp state scope' requires --url".into());
         }
     }
     if let Some(ref var) = args.auth_token_env {
@@ -291,7 +291,7 @@ fn local_human_caller(engine: &EngineOpts) -> Result<Caller, String> {
     let raw = non_empty_trimmed(engine.principal.as_deref()).unwrap_or(DEFAULT_HUMAN_PRINCIPAL);
     if !is_human_principal(raw) {
         return Err(format!(
-            "permission denied: 'imp serve state scope' caller must be a canonical 'human:<id>' principal (got '{raw}')"
+            "permission denied: 'imp state scope' caller must be a canonical 'human:<id>' principal (got '{raw}')"
         ));
     }
     Ok(Caller::raw(raw.to_string()))
@@ -491,7 +491,7 @@ async fn run_local_scope(cmd: &ScopeSubcommand, engine: &EngineOpts) -> Result<S
             })?
             .ok_or_else(|| {
                 format!(
-                    "no signing secret found for local 'imp serve state scope mint'; set {STORE_ADMIN_TOKEN_ENV}, pass --secret-env <VAR> or --secret-file <PATH>, or provide a 0600 .token sidecar"
+                    "no signing secret found for local 'imp state scope mint'; set {STORE_ADMIN_TOKEN_ENV}, pass --secret-env <VAR> or --secret-file <PATH>, or provide a 0600 .token sidecar"
                 )
             })?;
             let sec_hex = secret.hex_zeroized();
@@ -759,7 +759,7 @@ async fn run_remote_scope(
     }
 }
 
-/// Executes `imp serve state scope` and returns the formatted stdout string (with secrets
+/// Executes `imp state scope` and returns the formatted stdout string (with secrets
 /// and `st1.*` tokens scrubbed from any returned error).
 pub async fn execute_scope_command(
     args: &ScopeArgs,
@@ -791,7 +791,7 @@ pub async fn execute_scope_command(
     }
 }
 
-/// Executes `imp serve state scope` and prints its output to stdout.
+/// Executes `imp state scope` and prints its output to stdout.
 pub async fn run_scope_command(args: &ScopeArgs, engine: &EngineOpts) -> Result<(), String> {
     let out = execute_scope_command(args, engine).await?;
     println!("{out}");

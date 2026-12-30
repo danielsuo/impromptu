@@ -46,29 +46,37 @@ const MAX_LEAD_REASON_PREFIX_CHARS: usize = 160;
 const MAX_PLAIN_REASON_HEAD_CHARS: usize = 120;
 const LOG_REASON_MARKER: &str = "; log=";
 
-/// Returns `false` only when `imp_bin` is a pre-rename 1-release LKG binary (e.g. `v0.0.2569`)
-/// whose `serve state --help` still advertises `--store` without `--state`, so a live supervisor
-/// rolling back to `slots/lkg/bin/imp` can still pass the older flag names.
-pub(super) fn binary_supports_state_flag(imp_bin: &Path) -> bool {
-    #[cfg(unix)]
-    if let (Ok(cur), Ok(target_meta)) = (std::env::current_exe(), fs::metadata(imp_bin)) {
-        if let Ok(cur_meta) = fs::metadata(cur) {
-            use std::os::unix::fs::MetadataExt;
-            if cur_meta.dev() == target_meta.dev() && cur_meta.ino() == target_meta.ino() {
-                return true;
-            }
+/// CLI grammar supported by a child `imp` binary launched by the supervisor or canary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BinaryCliCompat {
+    /// `true` when the binary accepts top-level `imp {state,ui,agent}` (current grammar);
+    /// `false` for `v0.0.2569–v0.0.2602` LKG binaries that require `imp serve {state,ui,agent}`.
+    pub top_level_services: bool,
+    /// `false` only for pre-rename LKG binaries (e.g. `v0.0.2569–v0.0.2574`) whose help
+    /// advertises `--store` without `--state`.
+    pub state_flag: bool,
+}
+
+impl BinaryCliCompat {
+    const CURRENT: Self = Self { top_level_services: true, state_flag: true };
+
+    pub(super) fn push_service_subcommand(self, cmd: &mut Command, service: &str) {
+        if !self.top_level_services {
+            cmd.arg("serve");
         }
+        cmd.arg(service);
     }
+}
+
+fn probe_help_output(imp_bin: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(imp_bin);
     scrub_std_child_env(&mut cmd, &[]);
-    cmd.args(["serve", "state", "--help"])
+    cmd.args(args)
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let Ok(mut group) = ChildProcessGroup::spawn(cmd, true) else {
-        return true;
-    };
+    let mut group = ChildProcessGroup::spawn(cmd, true).ok()?;
     let (_, stdout_opt, _) = group.take_std_pipes();
     let reader = stdout_opt.map(|out| {
         std::thread::spawn(move || {
@@ -93,7 +101,50 @@ pub(super) fn binary_supports_state_flag(imp_bin: &Path) -> bool {
         }
     };
     let help = reader.and_then(|h| h.join().ok()).unwrap_or_default();
-    !(ok && help.contains("--store") && !help.contains("--state"))
+    ok.then_some(help)
+}
+
+/// Probes `imp_bin` (when it is a different file from `current_exe()`) so a live supervisor
+/// invokes top-level `imp {state,ui,agent}` on current binaries while still rolling back cleanly
+/// to `v0.0.2575–v0.0.2602` (`serve {state,ui,agent}` + `--state`) and `v0.0.2569–v0.0.2574`
+/// (`serve {state,ui,agent}` + `--store`) LKG slots.
+pub(super) fn probe_binary_cli_compat(imp_bin: &Path) -> BinaryCliCompat {
+    #[cfg(unix)]
+    if let (Ok(cur), Ok(target_meta)) = (std::env::current_exe(), fs::metadata(imp_bin)) {
+        if let Ok(cur_meta) = fs::metadata(cur) {
+            use std::os::unix::fs::MetadataExt;
+            if cur_meta.dev() == target_meta.dev() && cur_meta.ino() == target_meta.ino() {
+                return BinaryCliCompat::CURRENT;
+            }
+        }
+    }
+    let has_state_flag = |help: &str| !(help.contains("--store") && !help.contains("--state"));
+    if let Some(help) = probe_help_output(imp_bin, &["state", "--help"]) {
+        if has_state_flag(&help) {
+            return BinaryCliCompat::CURRENT;
+        }
+        // Pre-rename `v0.0.2569–v0.0.2574` binaries exposed `--endpoint` on `serve ui` only.
+        if let Some(serve_help) = probe_help_output(imp_bin, &["serve", "state", "--help"]) {
+            return BinaryCliCompat {
+                top_level_services: false,
+                state_flag: has_state_flag(&serve_help),
+            };
+        }
+        return BinaryCliCompat { top_level_services: true, state_flag: false };
+    }
+    if let Some(serve_help) = probe_help_output(imp_bin, &["serve", "state", "--help"]) {
+        return BinaryCliCompat {
+            top_level_services: false,
+            state_flag: has_state_flag(&serve_help),
+        };
+    }
+    BinaryCliCompat::CURRENT
+}
+
+/// Returns `false` only when `imp_bin` is a pre-rename 1-release LKG binary (e.g. `v0.0.2569`)
+/// whose `state --help` still advertises `--store` without `--state`.
+pub(super) fn binary_supports_state_flag(imp_bin: &Path) -> bool {
+    probe_binary_cli_compat(imp_bin).state_flag
 }
 
 pub(super) struct ManagedChild {
@@ -347,10 +398,10 @@ pub(super) fn spawn_state_process(
     if let Some(ref cfg) = layout.config_path {
         cmd.arg("--config").arg(cfg);
     }
-    let state_flag = if binary_supports_state_flag(imp_bin) { "--state" } else { "--store" };
+    let compat = probe_binary_cli_compat(imp_bin);
+    let state_flag = if compat.state_flag { "--state" } else { "--store" };
+    compat.push_service_subcommand(&mut cmd, "state");
     cmd.args([
-        "serve",
-        "state",
         state_flag,
         &layout.store_path.to_string_lossy(),
         "--http",
@@ -406,13 +457,11 @@ pub(super) fn spawn_ui_process(
     if let Some(ref cfg) = layout.config_path {
         cmd.arg("--config").arg(cfg);
     }
-    let default_state_flag =
-        if binary_supports_state_flag(imp_bin) { "--default-state" } else { "--default-store" };
+    let compat = probe_binary_cli_compat(imp_bin);
+    let default_state_flag = if compat.state_flag { "--default-state" } else { "--default-store" };
+    cmd.args(["--output-format", "jsonl"]);
+    compat.push_service_subcommand(&mut cmd, "ui");
     cmd.args([
-        "--output-format",
-        "jsonl",
-        "serve",
-        "ui",
         "--listen",
         &listen,
         "--endpoint",
@@ -474,13 +523,11 @@ pub(super) fn spawn_agent_process(
     if let Some(ref cfg) = layout.config_path {
         cmd.arg("--config").arg(cfg);
     }
-    let states_cfg_flag =
-        if binary_supports_state_flag(imp_bin) { "--states-config" } else { "--stores-config" };
+    let compat = probe_binary_cli_compat(imp_bin);
+    let states_cfg_flag = if compat.state_flag { "--states-config" } else { "--stores-config" };
+    cmd.args(["--output-format", "jsonl"]);
+    compat.push_service_subcommand(&mut cmd, "agent");
     cmd.args([
-        "--output-format",
-        "jsonl",
-        "serve",
-        "agent",
         states_cfg_flag,
         &layout.agent_stores_config_path.to_string_lossy(),
         "--name",
@@ -1446,7 +1493,8 @@ pub(super) fn check_child_exited(
 mod tests {
     use super::{
         binary_supports_state_flag, evaluate_lead_readiness_with, is_plugin_setup_event_line,
-        read_file_stamp, read_log_tail_bounded, sanitize_lead_reason, HostSetupProbe,
+        probe_binary_cli_compat, read_file_stamp, read_log_tail_bounded, sanitize_lead_reason,
+        BinaryCliCompat, HostSetupProbe,
         LeadAgentState, LeadReadiness, LeadSupervisor, LeadTargetKind, SecretStore,
         SuperviseLayout, SupervisorStatusState, TriadChildren, MAX_LEAD_REASON_CHARS,
         MAX_LOG_TAIL_BYTES,
@@ -1476,12 +1524,37 @@ mod tests {
             "imp-current",
             "#!/bin/sh\nprintf '  --state <PATH>  State database path\\n'\n",
         );
+        let serve_only = write_script(
+            tmp.path(),
+            "imp-serve-only",
+            "#!/bin/sh\nif [ \"$1\" = \"serve\" ] && [ \"$2\" = \"state\" ]; then\n  printf '  --state <PATH>  State database path\\n'\n  exit 0\nfi\nexit 2\n",
+        );
         let failing = write_script(tmp.path(), "imp-fail", "#!/bin/sh\nexit 1\n");
         assert!(!binary_supports_state_flag(&legacy));
+        assert_eq!(
+            probe_binary_cli_compat(&legacy),
+            BinaryCliCompat { top_level_services: false, state_flag: false }
+        );
+        assert_eq!(
+            probe_binary_cli_compat(&serve_only),
+            BinaryCliCompat { top_level_services: false, state_flag: true }
+        );
         assert!(binary_supports_state_flag(&current));
+        assert_eq!(
+            probe_binary_cli_compat(&current),
+            BinaryCliCompat { top_level_services: true, state_flag: true }
+        );
         assert!(binary_supports_state_flag(&failing));
+        assert_eq!(
+            probe_binary_cli_compat(&failing),
+            BinaryCliCompat { top_level_services: true, state_flag: true }
+        );
         if let Ok(exe) = std::env::current_exe() {
             assert!(binary_supports_state_flag(&exe));
+            assert_eq!(
+                probe_binary_cli_compat(&exe),
+                BinaryCliCompat { top_level_services: true, state_flag: true }
+            );
         }
     }
 

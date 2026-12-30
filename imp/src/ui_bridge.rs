@@ -324,28 +324,21 @@ pub fn oss_embedded_ui() -> EmbeddedUi {
 
 pub async fn try_run_static_ui_from_env() -> Option<Result<(), String>> {
     let cli = impromptu::AgentCli::try_parse().ok()?;
-    let owned_args;
-    let args = match cli.command.as_ref()? {
-        impromptu::EngineCommand::Serve { command: Some(sub), .. } => match sub.as_ref() {
-            impromptu::ServeSubcommand::Ui(serve_args)
-                if !serve_args.service && serve_args.is_static_mode() =>
-            {
-                owned_args = match serve_args.to_ui_cli_args() {
-                    Ok(a) => a,
-                    Err(e) => return Some(Err(e)),
-                };
-                &owned_args
-            }
-            _ => return None,
-        },
-        _ => return None,
+    let serve_args = cli.command.as_ref()?.as_ui_args()?;
+    if serve_args.service || !serve_args.is_static_mode() {
+        return None;
+    }
+    let owned_args = match serve_args.to_ui_cli_args() {
+        Ok(a) => a,
+        Err(e) => return Some(Err(e)),
     };
+    let args = &owned_args;
     if !args.is_static_mode() {
         return None;
     }
     if cli.opts.store.is_some() || !cli.opts.stores.is_empty() {
         return Some(Err(
-            "root --state / --states cannot be combined with static imp serve ui; use --endpoint <ID=URL>"
+            "root --state / --states cannot be combined with static imp ui; use --endpoint <ID=URL>"
                 .into(),
         ));
     }
@@ -602,7 +595,7 @@ mod storeless {
     use super::*;
 
     const MISSING_PROVIDER_ERR: &str =
-        "colocated store_http provider is not compiled into this binary (missing pkg-store-http); pass `serve ui --endpoint <ID=URL>` for a remote store or rebuild with default features";
+        "colocated store_http provider is not compiled into this binary (missing pkg-store-http); pass `ui --endpoint <ID=URL>` for a remote store or rebuild with default features";
 
     struct StorelessUiHandle {
         shutdown: CancellationToken,

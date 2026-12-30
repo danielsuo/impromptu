@@ -496,6 +496,29 @@ async fn imp_up_boots_zero_config_triad_serves_ipc_and_shuts_down_cleanly() {
     assert_eq!(procs[2].role, "lead");
     assert!(procs.iter().all(|p| p.running && p.ready && p.pid.is_some()));
 
+    // Supervisor launches top-level `imp {state,ui,agent}` (not the hidden `serve` wrapper).
+    #[cfg(target_os = "linux")]
+    for proc_snap in &procs {
+        let pid = proc_snap.pid.expect("pid");
+        let raw = fs::read(format!("/proc/{pid}/cmdline"))
+            .unwrap_or_else(|e| panic!("read /proc/{pid}/cmdline for {}: {e}", proc_snap.name));
+        let argv: Vec<String> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        assert!(
+            argv.iter().skip(1).any(|a| a == &proc_snap.name),
+            "expected top-level `{}` in supervised child argv: {argv:?}",
+            proc_snap.name
+        );
+        assert!(
+            !argv.iter().skip(1).any(|a| a == "serve"),
+            "supervised `{}` child must not invoke hidden `serve` wrapper: {argv:?}",
+            proc_snap.name
+        );
+    }
+
     let ps = send_supervise_request(&sock_path, &SuperviseRequest::Ps).await.unwrap();
     assert!(ps.ok);
     assert_eq!(ps.processes.as_ref().map(Vec::len), Some(3));

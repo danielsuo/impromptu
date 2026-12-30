@@ -236,7 +236,7 @@ fn validate_store_url(id: &str, raw_url: &str) -> Result<String, String> {
 #[cfg(not(all(feature = "pkg-postgres-store", feature = "pkg-store-http")))]
 fn validate_store_url(_id: &str, _raw_url: &str) -> Result<String, String> {
     Err(crate::cli::missing_provider_error(
-        "serve ui --endpoint",
+        "ui --endpoint",
         "contract:store@1",
         "pkg-store-http, pkg-postgres-store",
     ))
@@ -265,7 +265,7 @@ pub fn extract_http_origin(url_str: &str) -> Result<String, String> {
 #[cfg(not(feature = "pkg-store-http"))]
 pub fn extract_http_origin(_url_str: &str) -> Result<String, String> {
     Err(crate::cli::missing_provider_error(
-        "serve ui --endpoint",
+        "ui --endpoint",
         "contract:store@1",
         "pkg-store-http",
     ))
@@ -433,7 +433,7 @@ pub fn resolve_static_ui_plan(
     }
     if args.auth_token_env.is_some() {
         return Err(
-            "static imp ui does not accept --auth-token-env; configure auth on imp serve state"
+            "static imp ui does not accept --auth-token-env; configure auth on imp state"
                 .into(),
         );
     }

@@ -1,4 +1,4 @@
-//! `clap` CLI surface for `imp serve state` (`seed`, `mirror`, `migrate`, `backup`, `scope`,
+//! `clap` CLI surface for `imp state` (`seed`, `mirror`, `migrate`, `backup`, `scope`,
 //! and the passive State server).
 
 use crate::cli::{EngineOpts, OutputFormat};
@@ -14,7 +14,7 @@ use impromptu_store::redact_store_uri;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// CLI arguments for `imp serve state` (`ServeSubcommand::State`).
+/// CLI arguments for `imp state` (`EngineCommand::State`).
 #[derive(Args, Clone, Default, PartialEq, Eq)]
 pub struct StateArgs {
     /// Unix domain socket path for the `core::rpc` server (serves stdio NDJSON when both `--listen` and `--http` are omitted).
@@ -119,7 +119,7 @@ impl StateArgs {
     }
 }
 
-/// Subcommands under `imp serve state`.
+/// Subcommands under `imp state`.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum StateSubcommand {
     /// Idempotently seed declarative `policy:*` nodes into a pure Store database.
@@ -158,7 +158,7 @@ pub struct StateMirrorArgs {
     /// Include `blobs/*` with per-blob SHA-256 verification (default; lossless).
     #[arg(long = "include-blobs", conflicts_with = "no_blobs")]
     pub include_blobs: bool,
-    /// Omit `blobs/*` (non-lossless; hard-blocks `imp serve state migrate --cutover`).
+    /// Omit `blobs/*` (non-lossless; hard-blocks `imp state migrate --cutover`).
     #[arg(long = "no-blobs", conflicts_with = "include_blobs")]
     pub no_blobs: bool,
     /// Scrub incidental secret patterns from mirrored records (hard-blocks `--cutover`).

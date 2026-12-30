@@ -782,13 +782,13 @@ async fn cli_parsing_and_argv_secret_rejection() {
     let root = AgentCli::command();
     assert!(root.find_subcommand("swarm").is_none());
     assert!(root.find_subcommand("store").is_none());
-    assert!(root.find_subcommand("serve").and_then(|s| s.find_subcommand("state")).is_some());
+    assert!(root.find_subcommand("state").is_some_and(|s| !s.is_hide_set()));
+    assert!(root.find_subcommand("serve").is_some_and(|s| s.is_hide_set() && s.find_subcommand("state").is_some()));
 
     let parsed = AgentCli::try_parse_from([
         "imp",
         "--state",
         "/tmp/s.db",
-        "serve",
         "state",
         "--http",
         "127.0.0.1:7710",
@@ -803,11 +803,8 @@ async fn cli_parsing_and_argv_secret_rejection() {
     ])
     .expect("parse imp store --http");
     let args = match parsed.command.as_ref() {
-        Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
-            impromptu::ServeSubcommand::State(s) => &s.state,
-            other => panic!("expected ServeSubcommand::State, got {other:?}"),
-        },
-        other => panic!("expected EngineCommand::Serve(State), got {other:?}"),
+        Some(EngineCommand::State(s)) => &s.state,
+        other => panic!("expected EngineCommand::State, got {other:?}"),
     };
     assert_eq!(args.http.as_deref(), Some("127.0.0.1:7710"));
     assert_eq!(args.auth_token_env.as_deref(), Some("MY_STORE_TOK"));
@@ -816,7 +813,7 @@ async fn cli_parsing_and_argv_secret_rejection() {
 
     // `--dialect` was removed (Option B: `imp store --http` is pure domain-free).
     assert!(
-        AgentCli::try_parse_from(["imp", "serve", "state", "--http", "127.0.0.1:0", "--dialect", "swarm",])
+        AgentCli::try_parse_from(["imp", "state", "--http", "127.0.0.1:0", "--dialect", "swarm",])
             .is_err(),
         "--dialect flag must be rejected"
     );
@@ -829,7 +826,7 @@ async fn cli_parsing_and_argv_secret_rejection() {
     // Raw token flags are rejected by clap.
     for flag in ["--auth-token", "--bearer-token", "--token", "--hmac-secret"] {
         assert!(
-            AgentCli::try_parse_from(["imp", "serve", "state", "--http", "127.0.0.1:0", flag, "secret"])
+            AgentCli::try_parse_from(["imp", "state", "--http", "127.0.0.1:0", flag, "secret"])
                 .is_err(),
             "raw token flag {flag} must be rejected"
         );
@@ -845,7 +842,6 @@ async fn cli_parsing_and_argv_secret_rejection() {
     ] {
         let cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "state",
             "--http",
             "127.0.0.1:0",
@@ -854,10 +850,7 @@ async fn cli_parsing_and_argv_secret_rejection() {
         ])
         .unwrap();
         let a = match cli.command.as_ref() {
-            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
-                impromptu::ServeSubcommand::State(s) => &s.state,
-                _ => unreachable!(),
-            },
+            Some(EngineCommand::State(s)) => &s.state,
             _ => unreachable!(),
         };
         let opts = a.as_cli_opts(&cli.opts);
@@ -882,7 +875,6 @@ async fn cli_parsing_and_argv_secret_rejection() {
     let tmp = tempfile::tempdir().unwrap();
     let out = isolated_imp_cmd(tmp.path(), &tmp.path().join("state"))
         .args([
-            "serve",
             "state",
             "--http",
             "127.0.0.1:0",
@@ -1081,7 +1073,7 @@ async fn auth_config_validation_and_unconfigured_deny_all() {
         &home,
         &state,
         tmp.path().join("deny.err"),
-        &["--output-format", "json", "serve", "state", "--http", "127.0.0.1:0", "--backend", "memory"],
+        &["--output-format", "json", "state", "--http", "127.0.0.1:0", "--backend", "memory"],
         &[],
     )
     .expect("spawn deny-all store");
@@ -1116,7 +1108,6 @@ async fn auth_config_validation_and_unconfigured_deny_all() {
     // Unset --auth-token-env fails closed at startup.
     let out = isolated_imp_cmd(&home, &state)
         .args([
-            "serve",
             "state",
             "--http",
             "127.0.0.1:0",
@@ -1199,7 +1190,6 @@ async fn pure_store_http_is_domain_free_and_enforces_agent_peer_scope() {
             &cfg_s,
             "--state",
             &db_s,
-            "serve",
             "state",
             "--principal",
             ALPHA,
@@ -1280,7 +1270,6 @@ async fn imp_store_http_sqlite_e2e_and_rolling_restart() {
         &cfg_s,
         "--state",
         &db_s,
-        "serve",
         "state",
         "--http",
         "127.0.0.1:0",
@@ -1448,7 +1437,6 @@ async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
             "json",
             "--config",
             &cfg_s,
-            "serve",
             "state",
             "--http",
             "127.0.0.1:0",
@@ -1480,7 +1468,6 @@ async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
             "json",
             "--config",
             &cfg_s,
-            "serve",
             "state",
             "--http",
             "127.0.0.1:0",
@@ -1514,7 +1501,7 @@ async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
     }
     let daemon = KillOnDrop(
         isolated_imp_cmd(&home, &state)
-            .args(["serve", "state", "--backend", "postgres", "--scope", "s1b_legacy", "--listen", &sock_s])
+            .args(["state", "--backend", "postgres", "--scope", "s1b_legacy", "--listen", &sock_s])
             .env("IMP_POSTGRES_URL", &cluster.dsn)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2184,7 +2171,6 @@ async fn store_and_state_http_exit_promptly_on_sigint_and_sigterm() {
                 "json",
                 "--state",
                 &db_str,
-                "serve",
                 subcmd,
                 "--http",
                 "127.0.0.1:0",
@@ -2247,7 +2233,6 @@ async fn store_http_stalled_request_drains_bounded_and_second_signal_force_exits
                 "json",
                 "--state",
                 &db_str,
-                "serve",
                 "state",
                 "--http",
                 "127.0.0.1:0",
@@ -2369,7 +2354,7 @@ async fn store_and_state_stdio_serve_rpc_and_exit_promptly_on_signal_or_eof() {
         let stderr_path = case_dir.join("stderr.log");
         let stderr_file = fs::File::create(&stderr_path).unwrap();
         let mut child = isolated_imp_cmd(&home, &state)
-            .args(["serve", subcmd])
+            .arg(subcmd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr_file))
@@ -2459,7 +2444,6 @@ async fn static_ui_proxied_sse_exits_promptly_on_sigint() {
             "json",
             "--state",
             &db_str,
-            "serve",
             "state",
             "--http",
             "127.0.0.1:0",
@@ -2477,7 +2461,6 @@ async fn static_ui_proxied_sse_exits_promptly_on_sigint() {
         &[
             "--output-format",
             "jsonl",
-            "serve",
             "ui",
             "--listen",
             "127.0.0.1:0",
@@ -2607,7 +2590,7 @@ async fn fresh_colocated_imp_ui_projects_opt_in_providers_and_persists_toggle() 
             .arg(&cfg)
             .arg("--state")
             .arg(&store)
-            .args(["serve", "ui", "--port", "0"])
+            .args(["ui", "--port", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

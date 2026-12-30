@@ -172,6 +172,40 @@ Options:
         vec!["up", "down", "status", "upgrade", "pair", "secret", "pkg", "serve"]
     );
 
+    let ten_cmd_root = "\
+Usage: imp <command> [options]
+
+Lifecycle:
+  up       (re)start Impromptu (auto-configures on first run)
+  down     Stop Impromptu (preserves data)
+  status   Show running processes, URLs, version, and health
+  upgrade  Update Impromptu and reload if running
+
+Services:
+  state    Run the State server, or seed/backup/migrate/mirror/scope state
+  ui       Run the web UI server (embedded --state or remote --endpoint)
+  agent    Run an outbound-only agent peer against State servers
+
+Configure:
+  pair     Pair a phone or browser, or manage paired devices
+  secret   Store, list, or delete API keys and secrets
+  pkg      Install, remove, and manage packages
+
+Options:
+      --config <PATH>
+      --json
+      --agent
+  -v, --verbose
+";
+    let ten_cmd = detect_cli_capabilities(ten_cmd_root, unified_pkg, unified_upg);
+    assert!(ten_cmd.has_down);
+    assert!(ten_cmd.has_agent_flag);
+    assert!(ten_cmd.has_global_json);
+    assert_eq!(
+        ten_cmd.visible_commands,
+        vec!["up", "down", "status", "upgrade", "state", "ui", "agent", "pair", "secret", "pkg"]
+    );
+
     let unknown = detect_cli_capabilities(unified_root, unified_pkg, "Options:\n  --help\n");
     assert_eq!(unknown.upgrade_grammar, UpgradeGrammar::Unknown);
 }

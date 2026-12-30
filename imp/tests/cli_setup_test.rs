@@ -1961,7 +1961,6 @@ async fn spawn_live_imp_ui(
             cfg_path.to_str().unwrap(),
             "--state",
             store_path.to_str().unwrap(),
-            "serve",
             "ui",
             "--port",
             "0",
@@ -2278,7 +2277,7 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
     };
     use impromptu::{is_headless, DownArgs, OutputFormat};
 
-    // Full clap graph sanity check (no `--version` or `serve ui --state` collisions).
+    // Full clap graph sanity check (no `--version` or `ui --state` collisions).
     AgentCli::command().debug_assert();
     assert!(is_headless(&EngineCommand::Down(DownArgs::default()), OutputFormat::Text));
     assert!(is_headless(&EngineCommand::Upgrade(Box::default()), OutputFormat::Text));
@@ -2325,42 +2324,56 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
         cmd
     };
 
-    // `imp serve state {seed,mirror,migrate,backup,scope}` all resolve, and `scope create` runs.
+    // `imp state {seed,mirror,migrate,backup,scope}` all resolve, and `scope create` runs.
     for sub in ["seed", "mirror", "migrate", "backup", "scope"] {
-        let out = mk().args(["serve", "state", sub, "--help"]).output().unwrap();
-        assert!(out.status.success(), "serve state {sub} --help failed: {}", String::from_utf8_lossy(&out.stderr));
+        let out = mk().args(["state", sub, "--help"]).output().unwrap();
+        assert!(out.status.success(), "state {sub} --help failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let scope_db = tmp.path().join("scope.db");
     let sc = mk()
-        .args(["--agent", "--state", scope_db.to_str().unwrap(), "serve", "state", "scope", "create", "demo"])
+        .args(["--agent", "--state", scope_db.to_str().unwrap(), "state", "scope", "create", "demo"])
         .output()
         .unwrap();
-    assert!(sc.status.success(), "serve state scope create failed: {}", String::from_utf8_lossy(&sc.stderr));
+    assert!(sc.status.success(), "state scope create failed: {}", String::from_utf8_lossy(&sc.stderr));
 
-    // `imp serve {state,ui,agent} --service --dry-run --json`
+    // `imp {state,ui,agent} --service --dry-run --json`
     let st_dry = mk()
-        .args(["serve", "state", "--http", "127.0.0.1:7710", "--service", "--dry-run", "--json"])
+        .args(["state", "--http", "127.0.0.1:7710", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(st_dry.status.success(), "{}", String::from_utf8_lossy(&st_dry.stderr));
     let st_v: Value = serde_json::from_slice(&st_dry.stdout).unwrap();
     assert_eq!(st_v["dry_run"], true);
     assert!(st_v["service_name"].as_str().unwrap().contains("state"));
-    assert!(st_v["unit_content"].as_str().unwrap().contains("127.0.0.1:7710"));
+    let assert_top_level_unit = |v: &Value, role: &str| {
+        let unit = v["unit_content"].as_str().unwrap();
+        if v["manager"] == "launchd" {
+            assert!(unit.contains(&format!("<string>{role}</string>")), "{unit}");
+            assert!(!unit.contains("<string>serve</string>"), "{unit}");
+        } else {
+            assert!(unit.contains(&format!(" {role} --config ")), "{unit}");
+            assert!(!unit.contains(&format!("serve {role}")), "{unit}");
+            assert!(unit.contains(&format!("Managed by `imp {role} --service`")), "{unit}");
+        }
+    };
+    let st_unit = st_v["unit_content"].as_str().unwrap();
+    assert!(st_unit.contains("127.0.0.1:7710"));
+    assert_top_level_unit(&st_v, "state");
     assert!(!Path::new(st_v["unit_path"].as_str().unwrap()).exists());
 
     let ui_emb = mk()
-        .args(["serve", "ui", "--state", scope_db.to_str().unwrap(), "--port", "7711", "--service", "--dry-run", "--json"])
+        .args(["ui", "--state", scope_db.to_str().unwrap(), "--port", "7711", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(ui_emb.status.success(), "{}", String::from_utf8_lossy(&ui_emb.stderr));
     let ui_emb_v: Value = serde_json::from_slice(&ui_emb.stdout).unwrap();
     assert!(ui_emb_v["service_name"].as_str().unwrap().contains("ui"));
-    assert!(ui_emb_v["unit_content"].as_str().unwrap().contains("7711"));
+    let ui_emb_unit = ui_emb_v["unit_content"].as_str().unwrap();
+    assert!(ui_emb_unit.contains("7711"));
+    assert_top_level_unit(&ui_emb_v, "ui");
 
     let ui_static = mk()
         .args([
-            "serve",
             "ui",
             "--listen",
             "127.0.0.1:7712",
@@ -2379,25 +2392,39 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
 
     // Reject mixing `--state <PATH>` + `--endpoint <ID=URL>` and raw `--auth-token` in service unit.
     let ui_mix = mk()
-        .args(["serve", "ui", "--state", scope_db.to_str().unwrap(), "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"])
+        .args(["ui", "--state", scope_db.to_str().unwrap(), "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"])
         .output()
         .unwrap();
     assert!(!ui_mix.status.success());
     let ui_tok = mk()
-        .args(["serve", "ui", "--port", "7711", "--auth-token", "raw-secret", "--service", "--dry-run"])
+        .args(["ui", "--port", "7711", "--auth-token", "raw-secret", "--service", "--dry-run"])
         .output()
         .unwrap();
     assert!(!ui_tok.status.success());
 
     let ag_dry = mk()
-        .args(["serve", "agent", "--state-url", "http://127.0.0.1:7710", "--name", "lead", "--service", "--dry-run", "--json"])
+        .args(["agent", "--state-url", "http://127.0.0.1:7710", "--name", "lead", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(ag_dry.status.success(), "{}", String::from_utf8_lossy(&ag_dry.stderr));
     let ag_v: Value = serde_json::from_slice(&ag_dry.stdout).unwrap();
     assert!(ag_v["service_name"].as_str().unwrap().contains("agent"));
-    assert!(ag_v["unit_content"].as_str().unwrap().contains("http://127.0.0.1:7710"));
-    assert!(!mk().args(["serve", "agent", "--state-url", "http://127.0.0.1:7710", "--once", "--service", "--dry-run"]).output().unwrap().status.success());
+    let ag_unit = ag_v["unit_content"].as_str().unwrap();
+    assert!(ag_unit.contains("http://127.0.0.1:7710"));
+    assert_top_level_unit(&ag_v, "agent");
+    assert!(!mk().args(["agent", "--state-url", "http://127.0.0.1:7710", "--once", "--service", "--dry-run"]).output().unwrap().status.success());
+
+    // Hidden 1-release `imp serve {state,ui,agent}` compat shim delegates to identical handlers.
+    for (shim_args, expected_unit) in [
+        (&["serve", "state", "--http", "127.0.0.1:7710", "--service", "--dry-run", "--json"][..], st_unit),
+        (&["serve", "ui", "--state", scope_db.to_str().unwrap(), "--port", "7711", "--service", "--dry-run", "--json"][..], ui_emb_unit),
+        (&["serve", "agent", "--state-url", "http://127.0.0.1:7710", "--name", "lead", "--service", "--dry-run", "--json"][..], ag_unit),
+    ] {
+        let out = mk().args(shim_args).output().unwrap();
+        assert!(out.status.success(), "{shim_args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["unit_content"].as_str().unwrap(), expected_unit, "{shim_args:?}");
+    }
 
     // `imp up` flags: `--service`, `--setup --non-interactive`, `--pair`, `--tailscale` parse, `--port 0` rejected.
     let up_svc_dry = mk()
@@ -2420,7 +2447,7 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
     assert!(up_inst.status.success(), "{}", String::from_utf8_lossy(&up_inst.stderr));
     let triad_unit = PathBuf::from(serde_json::from_slice::<Value>(&up_inst.stdout).unwrap()["unit_path"].as_str().unwrap());
     let st_inst = mk()
-        .args(["serve", "state", "--http", "127.0.0.1:7710", "--service", "--json"])
+        .args(["state", "--http", "127.0.0.1:7710", "--service", "--json"])
         .output()
         .unwrap();
     assert!(st_inst.status.success(), "{}", String::from_utf8_lossy(&st_inst.stderr));
@@ -2475,11 +2502,13 @@ fn serve_roles_service_dry_run_up_flags_and_down_stop_uninstall_preserve_data() 
         &mac_env,
         ServiceRole::Agent,
         &ServiceOpts { imp_bin: Some(mac_imp), ..Default::default() },
-        &["serve".into(), "agent".into(), "--state-url".into(), "http://127.0.0.1:7710".into()],
+        &["agent".into(), "--state-url".into(), "http://127.0.0.1:7710".into()],
         "http://127.0.0.1:7710".into(),
     )
     .unwrap();
     assert_eq!(mac_rep.service_name, "dev.impromptu.agent");
+    assert!(mac_rep.unit_content.contains("<string>agent</string>"), "{}", mac_rep.unit_content);
+    assert!(!mac_rep.unit_content.contains("<string>serve</string>"), "{}", mac_rep.unit_content);
     let stop_rep = setup_service_stop_for_role(&mac_env, ServiceRole::Agent, false).unwrap();
     assert!(stop_rep.stopped);
     assert!(mac_rep.unit_path.is_file());
@@ -2525,7 +2554,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
     let secret_cases: &[(&[&str], &[&str])] = &[
         (
             &[
-                "serve", "state", "--http", "127.0.0.1:7710",
+                "state", "--http", "127.0.0.1:7710",
                 "--database-url", "postgres://u:s3cr3t@db/app",
                 "--auth-token-env", "sk-raw-secret",
                 "--service", "--dry-run", "--json",
@@ -2534,7 +2563,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         ),
         (
             &[
-                "serve", "state", "--http", "127.0.0.1:7710",
+                "state", "--http", "127.0.0.1:7710",
                 "--auth-token-env", "sk-raw-secret",
                 "--service", "--dry-run", "--json",
             ],
@@ -2542,7 +2571,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         ),
         (
             &[
-                "serve", "state", "--http", "127.0.0.1:7710",
+                "state", "--http", "127.0.0.1:7710",
                 "--state", "postgres://u:s3cr3t@db/app",
                 "--service", "--dry-run", "--json",
             ],
@@ -2550,7 +2579,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         ),
         (
             &[
-                "serve", "ui", "--port", "7711",
+                "ui", "--port", "7711",
                 "--state", "postgres://u:s3cr3t@db/app",
                 "--service", "--dry-run", "--json",
             ],
@@ -2558,7 +2587,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         ),
         (
             &[
-                "serve", "ui", "--listen", "127.0.0.1:7712",
+                "ui", "--listen", "127.0.0.1:7712",
                 "--endpoint", "p=https://u:s3cr3t@h",
                 "--service", "--dry-run", "--json",
             ],
@@ -2566,7 +2595,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         ),
         (
             &[
-                "serve", "ui", "--listen", "127.0.0.1:7712",
+                "ui", "--listen", "127.0.0.1:7712",
                 "--endpoint", "https://u:s3cr3t@h",
                 "--service", "--dry-run", "--json",
             ],
@@ -2574,7 +2603,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         ),
         (
             &[
-                "serve", "agent",
+                "agent",
                 "--state-url", "postgres://u:s3cr3t@db/app",
                 "--state-token-env", "sk-raw-secret",
                 "--service", "--dry-run", "--json",
@@ -2583,7 +2612,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         ),
         (
             &[
-                "serve", "agent",
+                "agent",
                 "--state-url", "http://127.0.0.1:7710",
                 "--state-token-env", "sk-raw-secret",
                 "--service", "--dry-run", "--json",
@@ -2592,7 +2621,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         ),
         (
             &[
-                "serve", "agent",
+                "agent",
                 "--state-url", "http://127.0.0.1:7710",
                 "--secondary-state", "s=https://u:s3cr3t@h",
                 "--service", "--dry-run", "--json",
@@ -2601,7 +2630,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         ),
         (
             &[
-                "serve", "agent",
+                "agent",
                 "--state-url", "http://127.0.0.1:7710",
                 "--secondary-state", "s=http://127.0.0.1:7711",
                 "--secondary-token-env", "s=sk-raw-secret",
@@ -2625,12 +2654,12 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
 
     // P1.1 + P2.5: reject conflicting / invalid flag combos before rendering units.
     let invalid_cases: &[&[&str]] = &[
-        &["serve", "state", "--http", "127.0.0.1:7710", "--listen", "./s.sock", "--service", "--dry-run"],
-        &["serve", "state", "--http", "127.0.0.1:7710", "--database-url", "postgres://localhost/app", "--database-url-file", "./db.url", "--service", "--dry-run"],
-        &["serve", "state", "--http", "127.0.0.1:7710", "--auth-token-env", "IMP_TOK", "--auth-config", "./auth.toml", "--service", "--dry-run"],
-        &["serve", "state", "--listen", "./s.sock", "--auth-token-env", "IMP_TOK", "--service", "--dry-run"],
-        &["--state", "/tmp/a.db", "serve", "ui", "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"],
-        &["serve", "agent", "--state-url", "http://127.0.0.1:7710", "--secondary-token-env", "missing=IMP_TOK", "--service", "--dry-run"],
+        &["state", "--http", "127.0.0.1:7710", "--listen", "./s.sock", "--service", "--dry-run"],
+        &["state", "--http", "127.0.0.1:7710", "--database-url", "postgres://localhost/app", "--database-url-file", "./db.url", "--service", "--dry-run"],
+        &["state", "--http", "127.0.0.1:7710", "--auth-token-env", "IMP_TOK", "--auth-config", "./auth.toml", "--service", "--dry-run"],
+        &["state", "--listen", "./s.sock", "--auth-token-env", "IMP_TOK", "--service", "--dry-run"],
+        &["--state", "/tmp/a.db", "ui", "--endpoint", "p=http://127.0.0.1:7710", "--service", "--dry-run"],
+        &["agent", "--state-url", "http://127.0.0.1:7710", "--secondary-token-env", "missing=IMP_TOK", "--service", "--dry-run"],
         &["up", "--service", "--data-dir", "/tmp/other-state", "--dry-run"],
     ];
     for args in invalid_cases {
@@ -2638,12 +2667,12 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         assert!(!out.status.success(), "expected failure for {args:?}");
     }
 
-    // P1.3: `imp serve state --service` omits `--state` when not explicitly passed (preserving
+    // P1.3: `imp state --service` omits `--state` when not explicitly passed (preserving
     // `[store] backend = "postgres"` and `--database-url*`), and includes it when explicitly set.
     let cfg_path = xdg_cfg.join("impromptu/config.toml");
     fs::write(&cfg_path, "[store]\nbackend = \"postgres\"\n").unwrap();
     let st_pg = mk()
-        .args(["serve", "state", "--http", "127.0.0.1:7710", "--service", "--dry-run", "--json"])
+        .args(["state", "--http", "127.0.0.1:7710", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(st_pg.status.success(), "{}", String::from_utf8_lossy(&st_pg.stderr));
@@ -2654,7 +2683,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
     assert!(!st_pg_unit.contains("--state") && !st_pg_unit.contains("--store"), "unexpected --state override:\n{st_pg_unit}");
 
     let st_explicit = mk()
-        .args(["serve", "state", "--http", "127.0.0.1:7710", "--state", "./custom.db", "--service", "--dry-run", "--json"])
+        .args(["state", "--http", "127.0.0.1:7710", "--state", "./custom.db", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(st_explicit.status.success(), "{}", String::from_utf8_lossy(&st_explicit.stderr));
@@ -2665,10 +2694,10 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
     let canon_cwd = fs::canonicalize(&rel_cwd).unwrap();
     assert!(st_exp_unit.contains(&canon_cwd.join("custom.db").display().to_string()), "{st_exp_unit}");
 
-    // P1.4: relative paths across all 3 `imp serve <role> --service` commands are absolutized.
+    // P1.4: relative paths across all 3 `imp <role> --service` commands are absolutized.
     let st_rel = mk()
         .args([
-            "serve", "state", "--http", "127.0.0.1:7710",
+            "state", "--http", "127.0.0.1:7710",
             "--database-url-file", "./db.url",
             "--auth-config", "./auth.toml",
             "--service", "--dry-run", "--json",
@@ -2686,7 +2715,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
     assert!(!st_rel_unit.contains("./db.url") && !st_rel_unit.contains("./auth.toml"));
 
     let st_sock = mk()
-        .args(["serve", "state", "--listen", "./state.sock", "--service", "--dry-run", "--json"])
+        .args(["state", "--listen", "./state.sock", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(st_sock.status.success(), "{}", String::from_utf8_lossy(&st_sock.stderr));
@@ -2698,7 +2727,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
 
     let ui_rel = mk()
         .args([
-            "serve", "ui", "--listen", "127.0.0.1:7712",
+            "ui", "--listen", "127.0.0.1:7712",
             "--endpoint", "p=http://127.0.0.1:7710",
             "--ui-dir", "./ui-dist",
             "--ui-config", "./ui.toml",
@@ -2716,7 +2745,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
 
     let ag_rel = mk()
         .args([
-            "serve", "agent",
+            "agent",
             "--state-url-file", "./store.url",
             "--state-password-file", "./store.pw",
             "--state-token-env", "IMP_AGENT_TOKEN",
@@ -2733,7 +2762,7 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
     assert!(ag_rel_unit.contains(&canon_cwd.join("store.pw").display().to_string()), "{ag_rel_unit}");
 
     let ag_cfg = mk()
-        .args(["serve", "agent", "--states-config", "./stores.toml", "--service", "--dry-run", "--json"])
+        .args(["agent", "--states-config", "./stores.toml", "--service", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(ag_cfg.status.success(), "{}", String::from_utf8_lossy(&ag_cfg.stderr));

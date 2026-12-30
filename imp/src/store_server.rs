@@ -8,7 +8,7 @@
 //! boot.
 
 use crate::builtins::{configure_builtin_store_schemas, register_oss_builtins};
-use crate::cli::{AgentCli, EngineCommand, OutputFormat};
+use crate::cli::{AgentCli, OutputFormat};
 use async_trait::async_trait;
 use clap::Parser;
 use crate::runtime::{spawn_signal_shutdown, try_load_config_section};
@@ -77,7 +77,7 @@ const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 const MAX_AUTH_CONFIG_BYTES: u64 = 1024 * 1024;
 const REDACTED: &str = "<redacted>";
 
-/// Selected transport, backend, and auth options for `imp serve state` /
+/// Selected transport, backend, and auth options for `imp state` /
 /// [`run_store_server_with_opts`].
 #[derive(Clone, Default)]
 pub struct StoreServerCliOpts<'a> {
@@ -1856,37 +1856,28 @@ pub async fn run_store_server_with_opts(opts: StoreServerCliOpts<'_>) -> Result<
     }
 }
 
-/// Early subsystem-scoped entrypoint for `imp serve state` called before registering
-/// UI assets, `AgentServices`, or LLM provider plugins.
+/// Early subsystem-scoped entrypoint for `imp state` (and hidden `imp serve state`) called before
+/// registering UI assets, `AgentServices`, or LLM provider plugins.
 ///
 /// Returns `None` for all other subcommands (as well as `--help`, `--version`,
 /// `--build-info`, and parse errors, which fall through to [`crate::Agent::run`]).
 pub async fn try_run_store_cli_from_env() -> Option<Result<(), String>> {
     let cli = AgentCli::try_parse().ok()?;
-    match cli.command.as_ref()? {
-        EngineCommand::Serve { command: Some(sub), .. } => {
-            let crate::cli::ServeSubcommand::State(serve_args) = sub.as_ref() else {
-                return None;
-            };
-            if serve_args.service {
-                return None;
-            }
-            if cli.resume.is_some() && cli.opts.fork.is_some() {
-                return Some(Err("--resume and --fork are mutually exclusive".into()));
-            }
-            let args = &serve_args.state;
-            if let Some(ref st_sub) = args.command {
-                return Some(
-                    crate::state_migrate::run_state_subcommand(st_sub, args, &cli.opts).await,
-                );
-            }
-            if args.http.is_none() {
-                crate::builtins::register_self_store_daemon();
-            }
-            Some(run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
-        }
-        _ => None,
+    let serve_args = cli.command.as_ref()?.as_state_args()?;
+    if serve_args.service {
+        return None;
     }
+    if cli.resume.is_some() && cli.opts.fork.is_some() {
+        return Some(Err("--resume and --fork are mutually exclusive".into()));
+    }
+    let args = &serve_args.state;
+    if let Some(ref st_sub) = args.command {
+        return Some(crate::state_migrate::run_state_subcommand(st_sub, args, &cli.opts).await);
+    }
+    if args.http.is_none() {
+        crate::builtins::register_self_store_daemon();
+    }
+    Some(run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
 }
 
 /// Header carrying a store attachment's pinned UID (re-exported from `impromptu_store_http`).
@@ -2422,7 +2413,7 @@ pub(crate) fn resolve_supervised_auth_mode_with_env(
     })
 }
 
-/// Resolves effective `[ui].device_auth` for colocated `imp serve ui`.
+/// Resolves effective `[ui].device_auth` for colocated `imp ui`.
 ///
 /// Defaults to `true` on single-user loopback (unless `--no-auth` /
 /// `[ui].allow_unauthenticated` is set) so `imp pair` works out of the box,

@@ -2,17 +2,19 @@
 //! (`POST /api/v1/traces`, `GET /api/v1/traces`, `GET /api/v1/traces/stream`),
 //! strictly isolated from Store `events.seq` (`INV-TOPO-13`, `OD-5`).
 
-use crate::auth::{
-    check_auth_backend_active, identity_revocation_token, is_store_member_active_async,
-    AuthContext,
-};
-use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
+use crate::auth::{check_auth_backend_active, is_store_member_active_async, AuthContext};
+use crate::config::ApiError;
 use crate::handlers::{extract_json, json_no_store};
 use crate::server::{run_blocking, AppState};
+use crate::sse::fence::{
+    apply_sse_headers, expiry_sleep_dur, is_identity_expired, prepare_sse_auth,
+    send_fenced_watch_frame, send_fenced_watch_heartbeat, settle_acl_epoch, sleep_opt,
+    spawn_sse_producer, wait_cancelled, AclSettle, WatchFenceCtx, WatchFencedSend,
+};
 use crate::sse::{parse_last_event_id, LAST_EVENT_ID_HEADER};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -29,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 
 /// Default maximum number of entries held in [`TraceRing`].
 pub const DEFAULT_TRACE_RING_CAPACITY: usize = 2_000;
@@ -1017,212 +1020,131 @@ fn sse_json_frame(event_name: &str, id: Option<u64>, payload: &Value) -> Result<
     Ok(ev)
 }
 
-struct TraceDrainCtx<'a> {
-    hub: &'a TraceHub,
-    backend: &'a Arc<dyn StoreBackend>,
-    server_mu: bool,
-    auth: &'a AuthContext,
-    query: TraceSliceQuery<'a>,
+pub(crate) struct TraceDrainCtx<'a> {
+    pub(crate) hub: &'a TraceHub,
+    pub(crate) backend: &'a Arc<dyn StoreBackend>,
+    pub(crate) server_mu: bool,
+    pub(crate) auth: &'a AuthContext,
+    pub(crate) revoke_token: Option<&'a CancellationToken>,
+    pub(crate) query: TraceSliceQuery<'a>,
 }
 
-enum TraceAclState {
-    Unchanged,
-    Changed,
-    Closed,
-}
-
-/// Drains any pending `acl_epoch_rx` advances (or starts immediately when
-/// `must_check` is `true`, e.g. after `acl_epoch_rx.changed()` already marked
-/// the new epoch seen) and re-verifies identity expiry and store membership
-/// until `acl_epoch_rx` settles.
-async fn settle_trace_acl_epoch(
-    ctx: &TraceDrainCtx<'_>,
-    acl_epoch_rx: &mut watch::Receiver<u64>,
-    mut must_check: bool,
-) -> TraceAclState {
-    let mut changed = false;
-    loop {
-        if !must_check {
-            match acl_epoch_rx.has_changed() {
-                Ok(false) => {
-                    return if changed {
-                        TraceAclState::Changed
-                    } else {
-                        TraceAclState::Unchanged
-                    };
-                }
-                Err(_) => return TraceAclState::Closed,
-                Ok(true) => {
-                    let _ = *acl_epoch_rx.borrow_and_update();
-                }
-            }
-        }
-        must_check = false;
-        changed = true;
-        if let Some(authz) = ctx.auth.identity.read_authorizer.as_ref() {
-            authz.invalidate_all();
-        }
-        if ctx.auth.identity.is_expired_at(epoch_now_ms())
-            || !is_store_member_active_async(
-                ctx.backend,
-                ctx.server_mu,
-                &ctx.auth.identity,
-                false,
-            )
-            .await
-        {
-            return TraceAclState::Closed;
+impl<'a> TraceDrainCtx<'a> {
+    fn fence(&self) -> WatchFenceCtx<'a> {
+        WatchFenceCtx {
+            backend: self.backend,
+            server_mu: self.server_mu,
+            identity: &self.auth.identity,
+            revoke_token: self.revoke_token,
         }
     }
 }
 
-enum TraceFencedSend {
-    Sent,
-    AclChanged { already_seen: bool },
-    Closed,
-}
-
-/// Enqueues one pre-filtered `trace` frame only while `acl_epoch_rx` has not
-/// advanced or closed, re-checking synchronously right before `permit.send`.
-async fn send_fenced_trace_frame(
-    acl_epoch_rx: &mut watch::Receiver<u64>,
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
-    frame: Result<Event, Infallible>,
-) -> TraceFencedSend {
-    match acl_epoch_rx.has_changed() {
-        Ok(false) => {}
-        Ok(true) => {
-            return TraceFencedSend::AclChanged {
-                already_seen: false,
-            };
-        }
-        Err(_) => return TraceFencedSend::Closed,
-    }
-    let permit = match tx.try_reserve() {
-        Ok(permit) => permit,
-        Err(mpsc::error::TrySendError::Closed(())) => return TraceFencedSend::Closed,
-        Err(mpsc::error::TrySendError::Full(())) => {
-            tokio::select! {
-                biased;
-                acl_res = acl_epoch_rx.changed() => {
-                    return match acl_res {
-                        Ok(()) => TraceFencedSend::AclChanged { already_seen: true },
-                        Err(_) => TraceFencedSend::Closed,
-                    };
-                }
-                res = tx.reserve() => match res {
-                    Ok(permit) => permit,
-                    Err(_) => return TraceFencedSend::Closed,
-                },
-            }
-        }
-    };
-    match acl_epoch_rx.has_changed() {
-        Ok(false) => {
-            permit.send(frame);
-            TraceFencedSend::Sent
-        }
-        Ok(true) => TraceFencedSend::AclChanged {
-            already_seen: false,
-        },
-        Err(_) => TraceFencedSend::Closed,
-    }
-}
-
-async fn drain_traces_once(
+pub(crate) async fn drain_traces_once(
     ctx: &TraceDrainCtx<'_>,
     cursor: &mut u64,
     acl_epoch_rx: &mut watch::Receiver<u64>,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> bool {
+    let fence = ctx.fence();
     loop {
         if matches!(
-            settle_trace_acl_epoch(ctx, acl_epoch_rx, false).await,
-            TraceAclState::Closed
+            settle_acl_epoch(&fence, acl_epoch_rx, false).await,
+            AclSettle::Closed
         ) {
             return false;
         }
         let slice = ctx.hub.slice_since(*cursor, ctx.query, epoch_now_ms());
-        match slice {
+        let sliced = match slice {
             TraceSlice::Ahead {
                 head_seq,
                 oldest_seq,
-            } => {
-                let frame = json!({
-                    "reason": "cursor_ahead",
-                    "requested_since": *cursor,
-                    "head_seq": head_seq,
-                    "oldest_seq": oldest_seq,
-                });
-                let _ = tx.send(sse_json_frame("resync", None, &frame)).await;
-                return false;
-            }
+            } => Err(("cursor_ahead", head_seq, oldest_seq)),
             TraceSlice::Behind {
                 head_seq,
                 oldest_seq,
-            } => {
-                let frame = json!({
-                    "reason": "gap_exceeded",
-                    "requested_since": *cursor,
-                    "head_seq": head_seq,
-                    "oldest_seq": oldest_seq,
-                });
-                let _ = tx.send(sse_json_frame("resync", None, &frame)).await;
-                return false;
-            }
+            } => Err(("gap_exceeded", head_seq, oldest_seq)),
             TraceSlice::Hit {
                 covered_through,
                 has_more,
                 entries,
                 ..
-            } => {
-                if !entries.is_empty() {
-                    let visible =
-                        match filter_visible_traces(ctx.auth, ctx.backend, entries).await {
-                            Ok(v) => v,
-                            Err(_) => return false,
-                        };
-                    match settle_trace_acl_epoch(ctx, acl_epoch_rx, false).await {
-                        TraceAclState::Unchanged => {}
-                        TraceAclState::Changed => continue,
-                        TraceAclState::Closed => return false,
-                    }
-                    let mut acl_changed = false;
-                    for rec in visible {
-                        let seq = rec.seq;
-                        let payload = serde_json::to_value(&rec).unwrap_or(Value::Null);
-                        let frame = sse_json_frame("trace", Some(seq), &payload);
-                        match send_fenced_trace_frame(acl_epoch_rx, tx, frame).await {
-                            TraceFencedSend::Sent => {
-                                *cursor = (*cursor).max(seq);
-                            }
-                            TraceFencedSend::AclChanged { already_seen } => {
-                                if matches!(
-                                    settle_trace_acl_epoch(ctx, acl_epoch_rx, already_seen).await,
-                                    TraceAclState::Closed
-                                ) {
-                                    return false;
-                                }
-                                acl_changed = true;
-                                break;
-                            }
-                            TraceFencedSend::Closed => return false,
+            } => Ok((covered_through, has_more, entries)),
+        };
+        let (covered_through, has_more, entries) = match sliced {
+            Ok(hit) => hit,
+            Err((reason, head_seq, oldest_seq)) => {
+                let frame = json!({
+                    "reason": reason,
+                    "requested_since": *cursor,
+                    "head_seq": head_seq,
+                    "oldest_seq": oldest_seq,
+                });
+                match send_fenced_watch_frame(
+                    &fence,
+                    acl_epoch_rx,
+                    tx,
+                    sse_json_frame("resync", None, &frame),
+                )
+                .await
+                {
+                    WatchFencedSend::AclChanged { already_seen } => {
+                        if matches!(
+                            settle_acl_epoch(&fence, acl_epoch_rx, already_seen).await,
+                            AclSettle::Closed
+                        ) {
+                            return false;
                         }
-                    }
-                    if acl_changed {
                         continue;
                     }
-                    match settle_trace_acl_epoch(ctx, acl_epoch_rx, false).await {
-                        TraceAclState::Unchanged => {}
-                        TraceAclState::Changed => continue,
-                        TraceAclState::Closed => return false,
-                    }
-                }
-                *cursor = covered_through;
-                if !has_more {
-                    return true;
+                    WatchFencedSend::Sent | WatchFencedSend::Closed => return false,
                 }
             }
+        };
+        if !entries.is_empty() {
+            let visible = match filter_visible_traces(ctx.auth, ctx.backend, entries).await {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            match settle_acl_epoch(&fence, acl_epoch_rx, false).await {
+                AclSettle::Unchanged => {}
+                AclSettle::Changed => continue,
+                AclSettle::Closed => return false,
+            }
+            let mut acl_changed = false;
+            for rec in visible {
+                let seq = rec.seq;
+                let payload = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                let frame = sse_json_frame("trace", Some(seq), &payload);
+                match send_fenced_watch_frame(&fence, acl_epoch_rx, tx, frame).await {
+                    WatchFencedSend::Sent => {
+                        *cursor = (*cursor).max(seq);
+                    }
+                    WatchFencedSend::AclChanged { already_seen } => {
+                        if matches!(
+                            settle_acl_epoch(&fence, acl_epoch_rx, already_seen).await,
+                            AclSettle::Closed
+                        ) {
+                            return false;
+                        }
+                        acl_changed = true;
+                        break;
+                    }
+                    WatchFencedSend::Closed => return false,
+                }
+            }
+            if acl_changed {
+                continue;
+            }
+            match settle_acl_epoch(&fence, acl_epoch_rx, false).await {
+                AclSettle::Unchanged => {}
+                AclSettle::Changed => continue,
+                AclSettle::Closed => return false,
+            }
+        }
+        *cursor = covered_through;
+        if !has_more {
+            return true;
         }
     }
 }
@@ -1236,9 +1158,6 @@ pub(crate) async fn handle_traces_stream(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let filter = parse_trace_query_pairs(pairs)?;
-    if let Some(ref sid) = filter.scope_node_id {
-        verify_scope_node_readable(&auth, state.store.backend(), sid).await?;
-    }
     let header_since = if let Some(first) = headers.get_all(LAST_EVENT_ID_HEADER).iter().next() {
         let mut vals = headers.get_all(LAST_EVENT_ID_HEADER).iter();
         let _ = vals.next();
@@ -1273,22 +1192,40 @@ pub(crate) async fn handle_traces_stream(
         Duration::from_millis(state.config.sse_catchup_poll_ms),
         state.shutdown.clone(),
     );
+    state
+        .sse_hub
+        .catchup(&state.store, state.server_auth.read_authorizer())
+        .await?;
+    if let Some(ref sid) = scope_node_id {
+        verify_scope_node_readable(&auth, state.store.backend(), sid).await?;
+    }
+    let mut acl_epoch_rx = state.sse_hub.subscribe_acl_epoch();
+    let _ = *acl_epoch_rx.borrow_and_update();
+    let rev_token = prepare_sse_auth(
+        state.auth_backend.as_ref(),
+        &auth.identity,
+        state.store.backend().as_ref(),
+    )
+    .await?;
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(TRACE_SSE_CHANNEL_CAPACITY);
     let hub = Arc::clone(&state.trace_hub);
     let backend = Arc::clone(state.store.backend());
     let server_mu = state.server_auth.is_multi_user();
     let auth_backend = Arc::clone(&state.auth_backend);
-    let mut acl_epoch_rx = state.sse_hub.subscribe_acl_epoch();
-    let _ = *acl_epoch_rx.borrow_and_update();
     let shutdown = state.shutdown.clone();
     let stream_shutdown = shutdown.clone();
+    let stream_revoke = rev_token.clone();
     let heartbeat_dur = Duration::from_millis(state.config.sse_heartbeat_ms);
     let revocation_dur = Duration::from_millis(state.config.sse_revocation_poll_ms);
     let ttl_ms = state.config.traces.ttl_ms;
 
     let producer = async move {
         let mut notify_rx = hub.notify_tx.subscribe();
-        let rev_token = identity_revocation_token(auth_backend.as_ref(), &auth.identity);
+        if is_identity_expired(&auth.identity, backend.as_ref())
+            || !is_store_member_active_async(&backend, server_mu, &auth.identity, false).await
+        {
+            return;
+        }
         let now_ms = epoch_now_ms();
         let (head_seq, oldest_seq) = hub.head_and_oldest(now_ms);
         let hello = json!({
@@ -1300,41 +1237,12 @@ pub(crate) async fn handle_traces_stream(
             return;
         }
 
-        let mut cursor = match requested_since {
-            None => head_seq,
-            Some(s) if s > head_seq => {
-                let frame = json!({
-                    "reason": "cursor_ahead",
-                    "requested_since": s,
-                    "head_seq": head_seq,
-                    "oldest_seq": oldest_seq,
-                });
-                let _ = tx.send(sse_json_frame("resync", None, &frame)).await;
-                return;
-            }
-            Some(s) if s < oldest_seq => {
-                let frame = json!({
-                    "reason": "gap_exceeded",
-                    "requested_since": s,
-                    "head_seq": head_seq,
-                    "oldest_seq": oldest_seq,
-                });
-                let _ = tx.send(sse_json_frame("resync", None, &frame)).await;
-                return;
-            }
-            Some(s) => s,
-        };
+        let mut cursor = requested_since.unwrap_or(head_seq);
 
         let mut hb = tokio::time::interval(heartbeat_dur);
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut rev_poll = tokio::time::interval(revocation_dur);
         rev_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        if auth.identity.is_expired_at(epoch_now_ms())
-            || !is_store_member_active_async(&backend, server_mu, &auth.identity, false).await
-        {
-            return;
-        }
 
         loop {
             let drain_ctx = TraceDrainCtx {
@@ -1342,6 +1250,7 @@ pub(crate) async fn handle_traces_stream(
                 backend: &backend,
                 server_mu,
                 auth: &auth,
+                revoke_token: rev_token.as_ref(),
                 query: TraceSliceQuery {
                     agent_id: agent_id.as_deref(),
                     session_id: session_id.as_deref(),
@@ -1353,30 +1262,34 @@ pub(crate) async fn handle_traces_stream(
             if !drain_traces_once(&drain_ctx, &mut cursor, &mut acl_epoch_rx, &tx).await {
                 return;
             }
+            let expiry_sleep = expiry_sleep_dur(auth.identity.expires_at_ms, backend.as_ref());
+            if expiry_sleep == Some(Duration::ZERO) {
+                return;
+            }
+            let fence = drain_ctx.fence();
 
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
                 _ = tx.closed() => return,
-                _ = async {
-                    if let Some(ref tok) = rev_token {
-                        tok.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
+                () = wait_cancelled(rev_token.as_ref()) => return,
+                () = sleep_opt(expiry_sleep) => {
+                    if is_identity_expired(&auth.identity, backend.as_ref()) {
+                        return;
                     }
-                } => return,
+                }
                 acl_res = acl_epoch_rx.changed() => {
                     if acl_res.is_err()
                         || matches!(
-                            settle_trace_acl_epoch(&drain_ctx, &mut acl_epoch_rx, true).await,
-                            TraceAclState::Closed
+                            settle_acl_epoch(&fence, &mut acl_epoch_rx, true).await,
+                            AclSettle::Closed
                         )
                     {
                         return;
                     }
                 }
                 _ = rev_poll.tick() => {
-                    let now_ms = epoch_now_ms();
+                    let now_ms = backend.now_ms();
                     if auth.identity.is_expired_at(now_ms) {
                         return;
                     }
@@ -1401,30 +1314,26 @@ pub(crate) async fn handle_traces_stream(
                 _ = hb.tick() => {
                     let (h, _) = hub.head_and_oldest(epoch_now_ms());
                     let payload = json!({ "head_seq": h });
-                    if tx.send(sse_json_frame("heartbeat", None, &payload)).await.is_err() {
+                    if !send_fenced_watch_heartbeat(
+                        &fence,
+                        &mut acl_epoch_rx,
+                        &tx,
+                        sse_json_frame("heartbeat", None, &payload),
+                    )
+                    .await
+                    {
                         return;
                     }
                 }
             }
         }
     };
-    tokio::spawn(async move {
-        let _ = stream_shutdown.run_until_cancelled(producer).await;
-    });
+    spawn_sse_producer(stream_shutdown, stream_revoke, producer);
 
     let mut resp = Sse::new(ReceiverStream::new(rx))
         .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(30)))
         .into_response();
-    let h = resp.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.insert(
-        HeaderName::from_static("x-accel-buffering"),
-        HeaderValue::from_static("no"),
-    );
-    h.insert(
-        HeaderName::from_static(PROTOCOL_VERSION_HEADER),
-        HeaderValue::from(DISCOVERY_PROTOCOL_VERSION),
-    );
+    apply_sse_headers(&mut resp);
     Ok(resp)
 }
 
@@ -1751,21 +1660,10 @@ pub(crate) mod tests {
         }
     }
 
-    fn setup_trace_fixture(
-        scope_ids: &[&str],
-    ) -> (
-        Arc<HookBackend>,
-        Arc<ToggleAcl>,
-        Arc<TraceHub>,
-        AuthContext,
-    ) {
-        let be = Arc::new(HookBackend::new(epoch_now_ms()));
-        seed_member(&be.inner, "human:alice", "admin", "active");
-        let acl = Arc::new(ToggleAcl::new());
-        let hub = Arc::new(TraceHub::new(&TraceConfig::default()));
+    pub(crate) fn append_trace_entries(hub: &TraceHub, backend: &dyn StoreBackend, scope_ids: &[&str]) {
         let mut seeds = Vec::with_capacity(scope_ids.len());
         for (i, sid) in scope_ids.iter().enumerate() {
-            put_node(&be.inner, sid, &["doc"]);
+            put_node(backend, sid, &["doc"]);
             seeds.push(TraceRecordSeed {
                 agent_id: "agent:bot".into(),
                 session_id: None,
@@ -1783,6 +1681,21 @@ pub(crate) mod tests {
         if !seeds.is_empty() {
             hub.append(seeds, epoch_now_ms()).unwrap();
         }
+    }
+
+    pub(crate) fn setup_trace_fixture(
+        scope_ids: &[&str],
+    ) -> (
+        Arc<HookBackend>,
+        Arc<ToggleAcl>,
+        Arc<TraceHub>,
+        AuthContext,
+    ) {
+        let be = Arc::new(HookBackend::new(epoch_now_ms()));
+        seed_member(&be.inner, "human:alice", "admin", "active");
+        let acl = Arc::new(ToggleAcl::new());
+        let hub = Arc::new(TraceHub::new(&TraceConfig::default()));
+        append_trace_entries(&hub, &be.inner, scope_ids);
         let server_auth = StoreServerAuth::default()
             .with_multi_user(true)
             .with_read_authorizer(acl.clone());
@@ -1795,7 +1708,7 @@ pub(crate) mod tests {
         (be, acl, hub, auth)
     }
 
-    fn all_query(limit: usize) -> TraceSliceQuery<'static> {
+    pub(crate) fn all_query(limit: usize) -> TraceSliceQuery<'static> {
         TraceSliceQuery {
             agent_id: None,
             session_id: None,
@@ -1820,6 +1733,7 @@ pub(crate) mod tests {
                 backend: &backend,
                 server_mu: true,
                 auth: &auth,
+                revoke_token: None,
                 query: all_query(limit),
             };
             let ok = drain_traces_once(&ctx, &mut cursor, &mut acl_rx, &tx).await;
@@ -1928,9 +1842,8 @@ pub(crate) mod tests {
     async fn ec3_traces_closes_on_full_tx_and_second_bump_during_liveness() {
         for case in ["dropped_tx", "expired", "revoked", "downgraded", "backend_err"] {
             let (be, _acl, hub, mut auth) = setup_trace_fixture(&["n:1", "n:2"]);
-            if case == "expired" {
-                auth.identity.expires_at_ms = Some(0);
-            }
+            let exp = be.now_override.load(Ordering::Acquire) + 10_000;
+            auth.identity.expires_at_ms = Some(exp);
             let (acl_tx, acl_rx) = watch::channel(1u64);
             let (tx, mut rx) = mpsc::channel(1);
             let handle = spawn_drain(hub, be.clone(), auth, acl_rx, tx, 16);
@@ -1938,6 +1851,7 @@ pub(crate) mod tests {
             match case {
                 "dropped_tx" => drop(acl_tx),
                 "expired" => {
+                    be.now_override.store(exp, Ordering::Release);
                     acl_tx.send(2).unwrap();
                 }
                 "revoked" => {

@@ -149,7 +149,7 @@ fn open_sqlite_via_imp_stdio(home: &Path, state: &Path, db_path: &Path, read_onl
     ];
     let backend = RpcStoreBackend::connect_stdio_with_token(
         &common::find_imp_binary(),
-        &["serve", "state"],
+        &["state"],
         &env,
         Some(admin_tok.clone()),
         StoreOpenParams {
@@ -169,7 +169,6 @@ fn cli_clap_contract_and_secret_redaction() {
     // Verify all 6 subcommands parse cleanly with no --state or --json collision.
     let parsed_set = AgentCli::try_parse_from([
         "imp",
-        "serve",
         "state",
         "scope",
         "set-policy",
@@ -189,13 +188,12 @@ fn cli_clap_contract_and_secret_redaction() {
     assert!(parsed_set.opts.json);
     assert!(matches!(
         parsed_set.command,
-        Some(EngineCommand::Serve { command: Some(ref sub), .. })
-            if matches!(sub.as_ref(), impromptu::ServeSubcommand::State(ref st) if matches!(st.state.command, Some(impromptu::StateSubcommand::Scope(ref a)) if matches!(a.command, ScopeSubcommand::SetPolicy { .. })))
+        Some(EngineCommand::State(ref st))
+            if matches!(st.state.command, Some(impromptu::StateSubcommand::Scope(ref a)) if matches!(a.command, ScopeSubcommand::SetPolicy { .. }))
     ));
 
     let parsed_mint = AgentCli::try_parse_from([
         "imp",
-        "serve",
         "state",
         "scope",
         "mint",
@@ -217,15 +215,14 @@ fn cli_clap_contract_and_secret_redaction() {
     assert!(parsed_mint.opts.json);
     assert!(matches!(
         parsed_mint.command,
-        Some(EngineCommand::Serve { command: Some(ref sub), .. })
-            if matches!(sub.as_ref(), impromptu::ServeSubcommand::State(ref st) if matches!(st.state.command, Some(impromptu::StateSubcommand::Scope(ref a)) if matches!(a.command, ScopeSubcommand::Mint(ScopeMintArgs { ttl_secs: 120, .. }))))
+        Some(EngineCommand::State(ref st))
+            if matches!(st.state.command, Some(impromptu::StateSubcommand::Scope(ref a)) if matches!(a.command, ScopeSubcommand::Mint(ScopeMintArgs { ttl_secs: 120, .. })))
     ));
 
     // Debug redaction for raw secrets accidentally placed in env-var fields or URLs.
     let raw_tok = "st1.eyJmb28iOiJiYXIifQ.deadbeef01234567";
     let bad_cli = AgentCli::try_parse_from([
         "imp",
-        "serve",
         "state",
         "scope",
         "--scope-token-env",
@@ -294,12 +291,11 @@ fn cli_clap_contract_and_secret_redaction() {
 
     for args in [
         vec![
-            "--config", cfg_s, "serve", "state", "scope", "show", "proj-a", "--state", missing_s,
+            "--config", cfg_s, "state", "scope", "show", "proj-a", "--state", missing_s,
         ],
         vec![
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "get-policy",
@@ -311,7 +307,6 @@ fn cli_clap_contract_and_secret_redaction() {
         vec![
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "bump-epoch",
@@ -329,7 +324,6 @@ fn cli_clap_contract_and_secret_redaction() {
         &home,
         &state,
         &[
-            "serve",
             "state",
             "scope",
             "show",
@@ -347,7 +341,6 @@ fn cli_clap_contract_and_secret_redaction() {
 
     for bad_args in [
         vec![
-            "serve",
             "state",
             "scope",
             "show",
@@ -358,7 +351,6 @@ fn cli_clap_contract_and_secret_redaction() {
             "TOK",
         ],
         vec![
-            "serve",
             "state",
             "scope",
             "show",
@@ -369,7 +361,6 @@ fn cli_clap_contract_and_secret_redaction() {
             "TOK",
         ],
         vec![
-            "serve",
             "state",
             "scope",
             "show",
@@ -382,7 +373,6 @@ fn cli_clap_contract_and_secret_redaction() {
             "TOK",
         ],
         vec![
-            "serve",
             "state",
             "scope",
             "mint",
@@ -398,7 +388,6 @@ fn cli_clap_contract_and_secret_redaction() {
             "SEC",
         ],
         vec![
-            "serve",
             "state",
             "scope",
             "show",
@@ -433,7 +422,7 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &home,
         &state,
         &[
-            "--config", cfg_s, "serve", "state", "scope", "create", "proj-a", "--state", db_s, "--json",
+            "--config", cfg_s, "state", "scope", "create", "proj-a", "--state", db_s, "--json",
         ],
         &[],
     ))
@@ -446,7 +435,7 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &home,
         &state,
         &[
-            "--config", cfg_s, "serve", "state", "scope", "create", "proj-b", "--state", db_s,
+            "--config", cfg_s, "state", "scope", "create", "proj-b", "--state", db_s,
         ],
         &[],
     );
@@ -454,7 +443,7 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &home,
         &state,
         &[
-            "--config", cfg_s, "serve", "state", "scope", "show", "proj-a", "--state", db_s, "--json",
+            "--config", cfg_s, "state", "scope", "show", "proj-a", "--state", db_s, "--json",
         ],
         &[],
     ))
@@ -467,7 +456,6 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &[
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "set-policy",
@@ -497,7 +485,6 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &[
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "set-policy",
@@ -516,7 +503,6 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &[
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "get-policy",
@@ -537,7 +523,6 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &[
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "set-policy",
@@ -556,7 +541,7 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &home,
         &state,
         &[
-            "--config", cfg_s, "serve", "state", "scope", "mint", "--actor", "agent:w1", "--read", "proj-a",
+            "--config", cfg_s, "state", "scope", "mint", "--actor", "agent:w1", "--read", "proj-a",
             "--write", "proj-a", "--state", db_s,
         ],
         &[],
@@ -570,7 +555,6 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &[
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "mint",
@@ -602,7 +586,6 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &[
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "mint",
@@ -626,7 +609,6 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &[
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "mint",
@@ -857,7 +839,6 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &[
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "bump-epoch",
@@ -898,7 +879,6 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         &[
             "--config",
             cfg_s,
-            "serve",
             "state",
             "scope",
             "mint",
@@ -979,7 +959,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
             &home,
             &state,
             &[
-                "serve",
                 "state",
                 "scope",
                 "create",
@@ -1003,7 +982,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         &home,
         &state,
         &[
-            "serve",
             "state",
             "scope",
             "show",
@@ -1023,7 +1001,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         &home,
         &state,
         &[
-            "serve",
             "state",
             "scope",
             "set-policy",
@@ -1042,7 +1019,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         &home,
         &state,
         &[
-            "serve",
             "state",
             "scope",
             "set-policy",
@@ -1061,7 +1037,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         &home,
         &state,
         &[
-            "serve",
             "state",
             "scope",
             "get-policy",
@@ -1083,7 +1058,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         &home,
         &state,
         &[
-            "serve",
             "state",
             "scope",
             "show",
@@ -1102,7 +1076,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         &home,
         &state,
         &[
-            "serve",
             "state",
             "scope",
             "mint",
@@ -1135,7 +1108,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
 
         let unscoped_cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--scope-id",
             "proj-a",
@@ -1148,17 +1120,13 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         ])
         .unwrap();
         let u_args = match unscoped_cli.command.as_ref() {
-            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
-                impromptu::ServeSubcommand::Agent(a) => &a.agent,
-                _ => panic!("expected Agent"),
-            },
+            Some(EngineCommand::Agent(a)) => &a.agent,
             _ => panic!("expected Agent"),
         };
         assert!(resolve_agent_pool_config(&u_args.as_cli_opts(&unscoped_cli.opts, None)).is_err());
 
         let scoped_cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--scope-id",
             "proj-a",
@@ -1173,10 +1141,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         ])
         .unwrap();
         let s_args = match scoped_cli.command.as_ref() {
-            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
-                impromptu::ServeSubcommand::Agent(a) => &a.agent,
-                _ => panic!("expected Agent"),
-            },
+            Some(EngineCommand::Agent(a)) => &a.agent,
             _ => panic!("expected Agent"),
         };
         let resolved =
@@ -1195,7 +1160,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         .unwrap();
         let file_cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--scope-id",
             "proj-a",
@@ -1204,10 +1168,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         ])
         .unwrap();
         let f_args = match file_cli.command.as_ref() {
-            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
-                impromptu::ServeSubcommand::Agent(a) => &a.agent,
-                _ => panic!("expected Agent"),
-            },
+            Some(EngineCommand::Agent(a)) => &a.agent,
             _ => panic!("expected Agent"),
         };
         let file_resolved =
@@ -1225,7 +1186,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         .unwrap();
         let bad_file_cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--scope-id",
             "proj-a",
@@ -1234,10 +1194,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         ])
         .unwrap();
         let bf_args = match bad_file_cli.command.as_ref() {
-            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
-                impromptu::ServeSubcommand::Agent(a) => &a.agent,
-                _ => panic!("expected Agent"),
-            },
+            Some(EngineCommand::Agent(a)) => &a.agent,
             _ => panic!("expected Agent"),
         };
         assert!(resolve_agent_pool_config(&bf_args.as_cli_opts(&bad_file_cli.opts, None)).is_err());
@@ -1246,7 +1203,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         let sec_arg = format!("aux={base_url}");
         let bad_sec_cli = AgentCli::try_parse_from([
             "imp",
-            "serve",
             "agent",
             "--scope-token-env",
             "IMP_TEST_S2B_W1_ST",
@@ -1261,10 +1217,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         ])
         .unwrap();
         let bs_args = match bad_sec_cli.command.as_ref() {
-            Some(EngineCommand::Serve { command: Some(sub), .. }) => match sub.as_ref() {
-                impromptu::ServeSubcommand::Agent(a) => &a.agent,
-                _ => panic!("expected Agent"),
-            },
+            Some(EngineCommand::Agent(a)) => &a.agent,
             _ => panic!("expected Agent"),
         };
         assert!(resolve_agent_pool_config(&bs_args.as_cli_opts(&bad_sec_cli.opts, None)).is_err());
@@ -1376,7 +1329,6 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         &home,
         &state,
         &[
-            "serve",
             "state",
             "scope",
             "bump-epoch",

@@ -608,24 +608,37 @@ jobs:
 
           ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --version
           HELP_OUT="$(${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --help)"
-          SUBCMDS=(up down status upgrade pair secret pkg serve)
+          SUBCMDS=(up down status upgrade state ui agent pair secret pkg)
           for subcmd in "${SUBCMDS[@]}"; do
             if ! printf '%s\n' "${HELP_OUT}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
               echo "imp --help missing expected subcommand: ${subcmd}" >&2
               exit 1
             fi
           done
-          if printf '%s\n' "${HELP_OUT}" | grep -qE "^[[:space:]]+plugin([[:space:]]|$)"; then
-            echo "imp --help still exposes removed subcommand: plugin" >&2
+          for heading in "Lifecycle:" "Services:" "Configure:"; do
+            if ! printf '%s\n' "${HELP_OUT}" | grep -qxF "${heading}"; then
+              echo "imp --help missing expected heading: ${heading}" >&2
+              exit 1
+            fi
+          done
+          if printf '%s\n' "${HELP_OUT}" | grep -qE "^(Workspace|Connect & Extend):$"; then
+            echo "imp --help still exposes retired heading" >&2
             exit 1
           fi
+          for hidden_subcmd in plugin serve; do
+            if printf '%s\n' "${HELP_OUT}" | grep -qE "^[[:space:]]+${hidden_subcmd}([[:space:]]|$)"; then
+              echo "imp --help still exposes removed/hidden subcommand: ${hidden_subcmd}" >&2
+              exit 1
+            fi
+          done
+          ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" serve state --help >/dev/null
           ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" pkg schema | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d'
           ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" inspect plugins --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, list) and len(d) > 0'
           (cd "${GITHUB_WORKSPACE}" && ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" pkg compat --all --json) \
             | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True and d.get("schema_compatible") is True'
 
           PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
-          IMP_DIE_WITH_PARENT=1 ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" serve ui \
+          IMP_DIE_WITH_PARENT=1 ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" ui \
             --bind 127.0.0.1 \
             --port "${PORT}" \
             --state "${SMOKE_STATE}/store.db" \
@@ -645,7 +658,7 @@ jobs:
             sleep 0.5
           done
           if [[ "${READY}" != "1" ]]; then
-            echo "imp serve ui failed to become ready on 127.0.0.1:${PORT}" >&2
+            echo "imp ui failed to become ready on 127.0.0.1:${PORT}" >&2
             cat "${SMOKE_DIR}/ui.log" >&2 || true
             exit 1
           fi

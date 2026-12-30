@@ -1017,9 +1017,9 @@ pub fn emit_clap_error(err: &clap::Error) {
 
 /// Subcommand group headings replacing root `Commands:` in `imp --help` right before each anchor.
 const ROOT_HELP_GROUPS: &[(&str, &str)] = &[
-    ("up", "Workspace"),
-    ("pair", "Connect & Extend"),
-    ("serve", "Services"),
+    ("up", "Lifecycle"),
+    ("state", "Services"),
+    ("pair", "Configure"),
 ];
 
 /// Decorates rendered `clap` help text with the brand glyph on the header line,
@@ -1607,13 +1607,13 @@ mod tests {
 
     #[test]
     fn decorate_help_strips_ansi_in_plain_and_ignores_wrapped_lines_and_unterminated_csi() {
-        let raw = "imp 0.0.1 - CLI\n\x1b[1;36mCommands:\x1b[0m\n  \x1b[36mup\x1b[0m  Start\n      pair wrapped continuation\n      serve wrapped continuation\n";
+        let raw = "imp 0.0.1 - CLI\n\x1b[1;36mCommands:\x1b[0m\n  \x1b[36mup\x1b[0m  Start\n      state wrapped continuation\n      pair wrapped continuation\n";
         for mode in [OutputMode::Plain, OutputMode::Agent] {
             let out = decorate_help(raw, Theme::new(mode, true, 80, false), true);
             assert!(!out.contains("\x1b["), "mode={mode:?} leaked ANSI: {out:?}");
-            assert_eq!(out.matches("Workspace:").count(), 1, "got:\n{out}");
-            assert!(!out.contains("Connect & Extend:"), "wrapped line triggered heading:\n{out}");
+            assert_eq!(out.matches("Lifecycle:").count(), 1, "got:\n{out}");
             assert!(!out.contains("Services:"), "wrapped line triggered heading:\n{out}");
+            assert!(!out.contains("Configure:"), "wrapped line triggered heading:\n{out}");
         }
 
         // Unterminated CSI or non-parameter bytes must not swallow trailing text to EOF.

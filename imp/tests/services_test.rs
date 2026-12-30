@@ -173,7 +173,7 @@ fn agent_services_init_opens_canonical_store_db_and_collects_non_fatal_diagnosti
 #[tokio::test]
 async fn agent_without_ui_backend_errors_cleanly_on_ui_command() {
     let _g = ENV_LOCK.lock().await;
-    let cli = AgentCli::try_parse_from(["agent", "serve", "ui", "--port", "0"]).unwrap();
+    let cli = AgentCli::try_parse_from(["agent", "ui", "--port", "0"]).unwrap();
     let err = Agent::new().with_cli(cli).run().await.unwrap_err();
     assert!(err.contains("UI backend is not attached"), "unexpected err: {err}");
 }

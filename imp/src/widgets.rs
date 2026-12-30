@@ -86,7 +86,7 @@ pub struct UiCliArgs {
     #[arg(
         long,
         value_name = "ADDR",
-        help = "Listen socket address for static-only imp serve ui (e.g. 127.0.0.1:7700)"
+        help = "Listen socket address for static-only imp ui (e.g. 127.0.0.1:7700)"
     )]
     pub listen: Option<String>,
     #[arg(
@@ -801,7 +801,7 @@ async fn spawn_and_wait_ui_peer(opts: SpawnUiPeerOpts<'_>) -> Result<(), String>
         ui_port,
     } = opts;
     let mut cmd = Command::new(bin);
-    cmd.args(["serve", "ui"]);
+    cmd.arg("ui");
     push_common_ui_args(&mut cmd, Some(resolved_store), cfg_p);
     if let Some(p) = ui_port {
         cmd.args(["--port", &p.to_string()]);
