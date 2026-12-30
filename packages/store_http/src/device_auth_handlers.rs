@@ -3,9 +3,10 @@
 
 use crate::auth::{
     append_strict_web_cookies, check_ambient_csrf, check_cookie_csrf, client_ip_from_request,
-    device_cookie_header, has_any_cookie, has_named_cookie, is_allowed_origin_host,
-    is_https_request, is_multi_user_store_meta, lookup_store_member_row, parse_single_origin,
-    principal_node_revoked_reason, resolve_request_origin_with, session_cookie_header,
+    device_cookie_header, extract_bearer_token, has_any_cookie, has_named_cookie,
+    is_allowed_origin_host, is_https_request, is_multi_user_store_meta, lookup_store_member_row,
+    parse_single_origin, principal_node_revoked_reason, resolve_request_origin_with,
+    session_cookie_header,
     should_set_device_cookie_secure, should_set_session_cookie_secure, strict_device_cookie_header,
     strict_session_cookie_header, AmbientAuthResponse, AuthContext, AuthTransport, Principal,
     TrustedProxy, DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME, HOST_SESSION_COOKIE_NAME,
@@ -966,6 +967,9 @@ fn finish_checked_device_auth<T>(
             let revoke_res = store
                 .revoke_devices_for_principal(&principal)
                 .map_err(|_| ApiError::internal());
+            if let Some(ref oidc) = state.oidc {
+                oidc.revoke_for_principal(&principal);
+            }
             crate::push::prune_push_on_member_revoked(state, &principal);
             revoke_res?;
             Err(ApiError::forbidden_reason("member_revoked"))
@@ -1188,7 +1192,8 @@ pub(crate) async fn handle_delete_device(
 
 /// `POST /api/auth/logout` — revokes any presented `imp_ui_session` /
 /// `imp_ui_device` cookies (after strict CSRF validation when cookies are
-/// sent) and clears auth cookies (`Max-Age=0`).
+/// sent) plus any presented OIDC session cookie or single opaque OIDC Bearer
+/// token, and clears auth cookies (`Max-Age=0`).
 pub(crate) async fn handle_post_auth_logout(
     State(state): State<AppState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -1245,6 +1250,18 @@ pub(crate) async fn handle_post_auth_logout(
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    if let Some(ref oidc) = state.oidc {
+        for tok in &session_tokens {
+            oidc.revoke_session_cookie(tok);
+        }
+        // Ignore malformed, duplicate, or non-opaque Authorization headers so cookie logout runs.
+        if let Ok(Some(bearer)) = extract_bearer_token(&headers) {
+            if is_valid_opaque_token(bearer.as_str()) {
+                oidc.revoke_bearer_token(bearer.as_str());
             }
         }
     }

@@ -41,6 +41,7 @@ use impromptu_store::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -296,6 +297,9 @@ pub struct AuthenticatedIdentity {
     /// Provenance tag set exclusively by [`crate::device_auth::DeviceAuthStore`]
     /// so primary `AuthBackend` grants carrying `device_id` cannot collide.
     pub(crate) from_device_auth: bool,
+    /// Provenance tag stamped by single-layer [`ChainAuthBackend`] so secondary
+    /// (OIDC) sessions never collide with or fall back to the primary backend.
+    pub(crate) from_chain_secondary: bool,
     /// Exact `store_uid` pinned to a scoped token (`imps1.` / `impc1.`).
     pub(crate) pinned_store_uid: Option<String>,
     /// True when identity was minted by [`crate::scoped_tokens::ScopedTokenStore`].
@@ -321,6 +325,7 @@ impl AuthenticatedIdentity {
             device_scope: None,
             is_external_sso: false,
             from_device_auth: false,
+            from_chain_secondary: false,
             pinned_store_uid: None,
             is_scoped_token: false,
             token_mode: None,
@@ -569,6 +574,25 @@ struct TokenEntry {
     cancel: CancellationToken,
 }
 
+impl TokenEntry {
+    fn matches_identity(&self, sid: &str, identity: &AuthenticatedIdentity) -> bool {
+        bool::from(self.session_id.as_bytes().ct_eq(sid.as_bytes()))
+            && self.grant.principal == identity.principal
+            && self.grant.transport == identity.transport
+    }
+}
+
+/// Returns `true` when `candidate` equals the trimmed non-empty `target`
+/// principal or is an `agent:<owner>--*` handle owned by `target`.
+pub(crate) fn principal_matches_revocation_target(candidate: &Principal, target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let raw = candidate.as_str();
+    raw == target || owned_agent_namespace_owner(raw).as_deref() == Some(target)
+}
+
 fn digest_credential(transport: AuthTransport, raw: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     match transport {
@@ -678,6 +702,60 @@ impl DigestTokenAuthBackend {
         }
         count
     }
+
+    /// Revokes a raw token matching both `transport` and its domain-separated
+    /// SHA-256 digest via a constant-time full scan, cancelling open streams.
+    pub(crate) fn revoke_token(&self, transport: AuthTransport, raw_token: &str) -> bool {
+        if raw_token.trim().is_empty() || raw_token.chars().any(char::is_control) {
+            return false;
+        }
+        let candidate = digest_credential(transport, raw_token);
+        let mut entries = lock_or_recover(&self.entries);
+        let mut hit = false;
+        for entry in entries.iter_mut() {
+            let eq = entry.digest.ct_eq(&candidate);
+            if bool::from(eq) && entry.grant.transport == transport {
+                entry.revoked = true;
+                entry.cancel.cancel();
+                hit = true;
+            }
+        }
+        hit
+    }
+
+    /// Revokes all tokens belonging to `principal` (trimmed) or any
+    /// `agent:<owner>--*` handle owned by it, returning the count of newly
+    /// revoked entries.
+    pub(crate) fn revoke_for_principal(&self, principal: &str) -> usize {
+        let target = principal.trim();
+        if target.is_empty() {
+            return 0;
+        }
+        let mut entries = lock_or_recover(&self.entries);
+        let mut count = 0usize;
+        for entry in entries.iter_mut() {
+            if principal_matches_revocation_target(&entry.grant.principal, target) {
+                if !entry.revoked {
+                    entry.revoked = true;
+                    count += 1;
+                }
+                entry.cancel.cancel();
+            }
+        }
+        count
+    }
+
+    /// Returns the distinct principals holding at least one unrevoked,
+    /// unexpired token according to this backend's clock.
+    pub(crate) fn active_principals(&self) -> HashSet<String> {
+        let now_ms = (self.clock)();
+        let entries = lock_or_recover(&self.entries);
+        entries
+            .iter()
+            .filter(|e| !e.revoked && e.grant.expires_at_ms.is_none_or(|exp| now_ms < exp))
+            .map(|e| e.grant.principal.as_str().to_string())
+            .collect()
+    }
 }
 
 impl fmt::Debug for DigestTokenAuthBackend {
@@ -739,6 +817,7 @@ impl AuthBackend for DigestTokenAuthBackend {
             device_scope: entry.grant.device_scope,
             is_external_sso: entry.grant.is_external_sso,
             from_device_auth: false,
+            from_chain_secondary: false,
             pinned_store_uid: None,
             is_scoped_token: false,
             token_mode: None,
@@ -756,7 +835,7 @@ impl AuthBackend for DigestTokenAuthBackend {
         };
         let entries = lock_or_recover(&self.entries);
         Ok(entries.iter().any(|e| {
-            bool::from(e.session_id.as_bytes().ct_eq(sid.as_bytes()))
+            e.matches_identity(sid, identity)
                 && !e.revoked
                 && e.grant.expires_at_ms.is_none_or(|exp| now_ms < exp)
         }))
@@ -767,7 +846,7 @@ impl AuthBackend for DigestTokenAuthBackend {
         let entries = lock_or_recover(&self.entries);
         entries
             .iter()
-            .find(|e| bool::from(e.session_id.as_bytes().ct_eq(sid.as_bytes())))
+            .find(|e| e.matches_identity(sid, identity))
             .map(|e| e.cancel.clone())
     }
 }
@@ -894,7 +973,12 @@ impl AuthBackend for CompositeAuthBackend {
 
 /// Chains a primary [`AuthBackend`] with a secondary [`AuthBackend`] (used when
 /// OIDC mints session cookies/bearer tokens alongside a primary static or
-/// delegate backend).
+/// delegate backend), routing `is_active` and `revocation_token` strictly by
+/// `identity.from_chain_secondary`.
+///
+/// Single-layer only: do not nest `ChainAuthBackend` inside another
+/// `ChainAuthBackend`, because `authenticate` overwrites the single
+/// `from_chain_secondary` provenance bit.
 pub(crate) struct ChainAuthBackend {
     primary: Arc<dyn AuthBackend>,
     secondary: Arc<dyn AuthBackend>,
@@ -937,24 +1021,33 @@ impl AuthBackend for ChainAuthBackend {
         credential: &AuthCredential,
     ) -> Result<AuthenticatedIdentity, AuthError> {
         match self.primary.authenticate(credential).await {
-            Err(AuthError::InvalidCredential) => self.secondary.authenticate(credential).await,
-            other => other,
+            Ok(mut id) => {
+                id.from_chain_secondary = false;
+                Ok(id)
+            }
+            Err(AuthError::InvalidCredential) => {
+                let mut id = self.secondary.authenticate(credential).await?;
+                id.from_chain_secondary = true;
+                Ok(id)
+            }
+            Err(err) => Err(err),
         }
     }
 
     async fn is_active(&self, identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
-        match self.primary.is_active(identity).await {
-            Ok(false) | Err(AuthError::InvalidCredential) => {
-                self.secondary.is_active(identity).await
-            }
-            other => other,
+        if identity.from_chain_secondary {
+            self.secondary.is_active(identity).await
+        } else {
+            self.primary.is_active(identity).await
         }
     }
 
     fn revocation_token(&self, identity: &AuthenticatedIdentity) -> Option<CancellationToken> {
-        self.primary
-            .revocation_token(identity)
-            .or_else(|| self.secondary.revocation_token(identity))
+        if identity.from_chain_secondary {
+            self.secondary.revocation_token(identity)
+        } else {
+            self.primary.revocation_token(identity)
+        }
     }
 }
 
@@ -1085,27 +1178,39 @@ pub(crate) fn has_any_cookie(headers: &HeaderMap) -> bool {
         .any(|v| v.to_str().map_or(true, |s| !s.trim().is_empty()))
 }
 
-fn extract_credential(headers: &HeaderMap) -> Result<AuthCredential, ApiError> {
+/// Parses an optional single `Authorization: Bearer <token>` header, returning
+/// `Ok(None)` when absent and `Err(401)` on duplicate, malformed, or non-Bearer
+/// headers.
+pub(crate) fn extract_bearer_token(
+    headers: &HeaderMap,
+) -> Result<Option<Zeroizing<String>>, ApiError> {
     let mut auth_vals = headers.get_all(header::AUTHORIZATION).iter();
-    if let Some(first) = auth_vals.next() {
-        if auth_vals.next().is_some() {
-            return Err(ApiError::unauthorized("multiple Authorization headers"));
-        }
-        let raw = first
-            .to_str()
-            .map_err(|_| ApiError::unauthorized("malformed Authorization header"))?
-            .trim();
-        let Some((scheme, rest)) = raw.split_once(' ') else {
-            return Err(ApiError::unauthorized("malformed Authorization header"));
-        };
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return Err(ApiError::unauthorized("unsupported Authorization scheme"));
-        }
-        let token = rest.trim();
-        if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(ApiError::unauthorized("malformed Bearer token"));
-        }
-        return Ok(AuthCredential::Bearer(Zeroizing::new(token.to_string())));
+    let Some(first) = auth_vals.next() else {
+        return Ok(None);
+    };
+    if auth_vals.next().is_some() {
+        return Err(ApiError::unauthorized("multiple Authorization headers"));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| ApiError::unauthorized("malformed Authorization header"))?
+        .trim();
+    let Some((scheme, rest)) = raw.split_once(' ') else {
+        return Err(ApiError::unauthorized("malformed Authorization header"));
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(ApiError::unauthorized("unsupported Authorization scheme"));
+    }
+    let token = rest.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ApiError::unauthorized("malformed Bearer token"));
+    }
+    Ok(Some(Zeroizing::new(token.to_string())))
+}
+
+fn extract_credential(headers: &HeaderMap) -> Result<AuthCredential, ApiError> {
+    if let Some(token) = extract_bearer_token(headers)? {
+        return Ok(AuthCredential::Bearer(token));
     }
 
     if let Some(val) = extract_named_cookie_value(headers, HOST_SESSION_COOKIE_NAME)? {
@@ -2774,85 +2879,413 @@ mod tests {
 
     struct StubActiveAuth {
         active: Result<bool, AuthError>,
+        accept_secret: Option<&'static str>,
+        token: Option<CancellationToken>,
         calls: std::sync::atomic::AtomicUsize,
+        token_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl StubActiveAuth {
-        fn new(active: Result<bool, AuthError>) -> Arc<Self> {
-            Arc::new(Self { active, calls: std::sync::atomic::AtomicUsize::new(0) })
+        fn with_opts(
+            active: Result<bool, AuthError>,
+            accept_secret: Option<&'static str>,
+            token: Option<CancellationToken>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                active,
+                accept_secret,
+                token,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                token_calls: std::sync::atomic::AtomicUsize::new(0),
+            })
         }
         fn calls(&self) -> usize {
             self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn token_calls(&self) -> usize {
+            self.token_calls.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
     #[async_trait]
     impl AuthBackend for StubActiveAuth {
         fn instance_id(&self) -> &str { "inst_stub" }
-        async fn authenticate(&self, _: &AuthCredential) -> Result<AuthenticatedIdentity, AuthError> {
+        async fn authenticate(&self, cred: &AuthCredential) -> Result<AuthenticatedIdentity, AuthError> {
+            if self.accept_secret == Some(cred.secret()) {
+                let mut id = AuthenticatedIdentity::new(
+                    Principal::parse("human:alice").unwrap(),
+                    AuthScope::Owner,
+                    cred.transport(),
+                );
+                // Invert the flag so tests verify ChainAuthBackend explicitly overwrites it.
+                id.from_chain_secondary = cred.secret() == "pri-secret";
+                return Ok(id);
+            }
             Err(AuthError::InvalidCredential)
         }
         async fn is_active(&self, _: &AuthenticatedIdentity) -> Result<bool, AuthError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.active.clone()
         }
+        fn revocation_token(&self, _: &AuthenticatedIdentity) -> Option<CancellationToken> {
+            self.token_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.token.clone()
+        }
     }
 
     #[tokio::test]
-    async fn chain_auth_is_active_propagates_primary_errors_and_preserves_oidc_fallback() {
-        let id = mk_id("human:alice", AuthScope::Owner, None, None);
-        for sec_res in [Ok(true), Ok(false), Err(AuthError::Internal("sec".into()))] {
-            let sec = StubActiveAuth::new(sec_res);
-            let chain = ChainAuthBackend::new(StubActiveAuth::new(Ok(true)), sec.clone());
-            assert_eq!(chain.is_active(&id).await, Ok(true));
-            assert_eq!(sec.calls(), 0);
-        }
-        for pri_res in [Ok(false), Err(AuthError::InvalidCredential)] {
-            for sec_res in [Ok(true), Ok(false), Err(AuthError::Revoked), Err(AuthError::Internal("sec".into()))] {
-                let sec = StubActiveAuth::new(sec_res.clone());
-                let chain = ChainAuthBackend::new(StubActiveAuth::new(pri_res.clone()), sec.clone());
-                assert_eq!(chain.is_active(&id).await, sec_res, "pri={pri_res:?}");
-                assert_eq!(sec.calls(), 1, "pri={pri_res:?}");
-            }
-        }
-        for err in [
-            AuthError::Internal("primary boom".into()),
-            AuthError::Revoked,
-            AuthError::Expired,
-            AuthError::Forbidden,
-        ] {
-            for sec_res in [Ok(true), Ok(false)] {
-                let sec = StubActiveAuth::new(sec_res.clone());
-                let chain = ChainAuthBackend::new(StubActiveAuth::new(Err(err.clone())), sec.clone());
-                assert_eq!(chain.is_active(&id).await, Err(err.clone()), "sec={sec_res:?}");
-                assert_eq!(sec.calls(), 0, "err={err:?} sec={sec_res:?}");
+    async fn chain_auth_routes_strictly_by_provenance_without_fallback() {
+        let pri_cred = AuthCredential::Bearer(Zeroizing::new("pri-secret".into()));
+        let sec_cred = AuthCredential::SessionCookie(Zeroizing::new("sec-secret".into()));
+        let all_results = [
+            Ok(true),
+            Ok(false),
+            Err(AuthError::InvalidCredential),
+            Err(AuthError::Internal("boom".into())),
+            Err(AuthError::Revoked),
+            Err(AuthError::Expired),
+            Err(AuthError::Forbidden),
+        ];
+
+        // Primary-origin identities (default-constructed and primary-authenticated) never touch
+        // secondary, including on Ok(false) and Err(InvalidCredential) or None revocation_token.
+        for pri_res in &all_results {
+            for sec_res in [Ok(true), Ok(false), Err(AuthError::Internal("sec".into()))] {
+                let pri = StubActiveAuth::with_opts(pri_res.clone(), Some("pri-secret"), None);
+                let sec = StubActiveAuth::with_opts(
+                    sec_res.clone(),
+                    Some("sec-secret"),
+                    Some(CancellationToken::new()),
+                );
+                let chain = ChainAuthBackend::new(pri.clone(), sec.clone());
+                let default_id = mk_id("human:alice", AuthScope::Owner, None, None);
+                let authed_id = chain.authenticate(&pri_cred).await.unwrap();
+                for id in [&default_id, &authed_id] {
+                    assert_eq!(chain.is_active(id).await, *pri_res, "sec={sec_res:?}");
+                    assert!(chain.revocation_token(id).is_none(), "pri={pri_res:?}");
+                }
+                assert_eq!(pri.calls(), 2, "pri={pri_res:?}");
+                assert_eq!(pri.token_calls(), 2, "pri={pri_res:?}");
+                assert_eq!(sec.calls(), 0, "pri={pri_res:?} sec={sec_res:?}");
+                assert_eq!(sec.token_calls(), 0, "pri={pri_res:?} sec={sec_res:?}");
             }
         }
 
+        // Secondary-authenticated identities never touch primary, even when primary returns
+        // Ok(true), Err(Internal), or a CancellationToken.
+        for pri_res in [Ok(true), Ok(false), Err(AuthError::Internal("pri boom".into()))] {
+            for sec_res in &all_results {
+                let pri_tok = CancellationToken::new();
+                let sec_tok = CancellationToken::new();
+                let pri = StubActiveAuth::with_opts(pri_res.clone(), None, Some(pri_tok.clone()));
+                let sec = StubActiveAuth::with_opts(
+                    sec_res.clone(),
+                    Some("sec-secret"),
+                    Some(sec_tok.clone()),
+                );
+                let chain = ChainAuthBackend::new(pri.clone(), sec.clone());
+                let sec_id = chain.authenticate(&sec_cred).await.unwrap();
+                assert_eq!(chain.is_active(&sec_id).await, *sec_res, "pri={pri_res:?}");
+                let got_tok = chain.revocation_token(&sec_id).expect("secondary token");
+                sec_tok.cancel();
+                assert!(got_tok.is_cancelled(), "must return secondary token");
+                assert!(!pri_tok.is_cancelled());
+                assert_eq!(pri.calls(), 0, "pri={pri_res:?} sec={sec_res:?}");
+                assert_eq!(pri.token_calls(), 0, "pri={pri_res:?} sec={sec_res:?}");
+                assert_eq!(sec.calls(), 1, "pri={pri_res:?} sec={sec_res:?}");
+                assert_eq!(sec.token_calls(), 1, "pri={pri_res:?} sec={sec_res:?}");
+            }
+        }
+
+        // HmacTokenAuthBackend, DenyAllAuthBackend, DeviceAuthStore, and CompositeAuthBackend
+        // primaries must neither block active OIDC sessions nor mask revoked OIDC sessions.
         let dir = tempfile::TempDir::new().unwrap();
         let dev = DeviceAuthStore::open(dir.path()).unwrap();
-        let oidc = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
-        let mut grant = TokenGrant::session_cookie(Principal::parse("human:alice").unwrap(), AuthScope::Owner);
-        grant.is_external_sso = true;
-        let sid = oidc.insert("oidc-cookie-tok", grant).unwrap();
-        let primaries: [Arc<dyn AuthBackend>; 3] = [
-            Arc::new(DenyAllAuthBackend::new(dev.instance_id())),
-            Arc::new(dev.clone()),
-            Arc::new(CompositeAuthBackend::new(
-                Arc::new(DigestTokenAuthBackend::new(dev.instance_id())),
-                Arc::new(dev),
-            )),
+        let hmac_secret = [0x77u8; 32];
+        let hmac = Arc::new(HmacTokenAuthBackend::new(dev.instance_id(), hmac_secret, None));
+        let primaries: [(&str, Arc<dyn AuthBackend>); 4] = [
+            ("hmac", hmac),
+            ("deny_all", Arc::new(DenyAllAuthBackend::new(dev.instance_id()))),
+            ("device_auth", Arc::new(dev.clone())),
+            (
+                "composite",
+                Arc::new(CompositeAuthBackend::new(
+                    Arc::new(DigestTokenAuthBackend::new(dev.instance_id())),
+                    Arc::new(dev.clone()),
+                )),
+            ),
         ];
         let cred = AuthCredential::SessionCookie(Zeroizing::new("oidc-cookie-tok".into()));
-        for primary in primaries {
+        for (label, primary) in primaries {
+            let oidc = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+            let mut grant = TokenGrant::session_cookie(
+                Principal::parse("human:alice").unwrap(),
+                AuthScope::Owner,
+            );
+            grant.is_external_sso = true;
+            grant.expires_at_ms = Some(epoch_now_ms() + 60_000);
+            let sid = oidc.insert("oidc-cookie-tok", grant).unwrap();
             let chain = ChainAuthBackend::new(primary, oidc.clone());
             let oidc_id = chain.authenticate(&cred).await.unwrap();
-            assert_eq!(chain.is_active(&oidc_id).await, Ok(true));
+            let oidc_tok = chain.revocation_token(&oidc_id).expect(label);
+            assert_eq!(chain.is_active(&oidc_id).await, Ok(true), "{label} active");
+            assert!(!oidc_tok.is_cancelled(), "{label} uncancelled");
+            assert!(oidc.revoke_session(&sid));
+            assert_eq!(chain.is_active(&oidc_id).await, Ok(false), "{label} revoked");
+            assert!(oidc_tok.is_cancelled(), "{label} cancelled");
         }
-        let oidc_id = oidc.authenticate(&cred).await.unwrap();
-        assert!(oidc.revoke_session(&sid));
-        let chain = ChainAuthBackend::new(Arc::new(DenyAllAuthBackend::new("inst_stub")), oidc);
-        assert_eq!(chain.is_active(&oidc_id).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn chain_auth_isolates_colliding_sess_1_and_digest_checks_principal_and_transport() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        for wrap_composite in [false, true] {
+            for sec_principal in ["human:bob", "human:alice"] {
+                for revoke_secondary_first in [true, false] {
+                    let ctx = format!(
+                        "composite={wrap_composite} sec={sec_principal} sec_first={revoke_secondary_first}"
+                    );
+                    let pri_digest = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+                    let oidc = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+                    let pri_sid = pri_digest
+                        .insert(
+                            "pri-cookie-tok",
+                            TokenGrant::session_cookie(
+                                Principal::parse("human:alice").unwrap(),
+                                AuthScope::Owner,
+                            ),
+                        )
+                        .unwrap();
+                    let mut sec_grant = TokenGrant::session_cookie(
+                        Principal::parse(sec_principal).unwrap(),
+                        AuthScope::Owner,
+                    );
+                    sec_grant.is_external_sso = true;
+                    let sec_sid = oidc.insert("oidc-cookie-tok", sec_grant).unwrap();
+                    assert_eq!(pri_sid, "sess_1");
+                    assert_eq!(sec_sid, "sess_1");
+
+                    let primary: Arc<dyn AuthBackend> = if wrap_composite {
+                        Arc::new(CompositeAuthBackend::new(
+                            pri_digest.clone(),
+                            Arc::new(dev.clone()),
+                        ))
+                    } else {
+                        pri_digest.clone()
+                    };
+                    let chain = ChainAuthBackend::new(primary, oidc.clone());
+                    let pri_id = chain
+                        .authenticate(&AuthCredential::SessionCookie(Zeroizing::new(
+                            "pri-cookie-tok".into(),
+                        )))
+                        .await
+                        .unwrap();
+                    let sec_id = chain
+                        .authenticate(&AuthCredential::SessionCookie(Zeroizing::new(
+                            "oidc-cookie-tok".into(),
+                        )))
+                        .await
+                        .unwrap();
+                    let pri_cancel = chain.revocation_token(&pri_id).expect(&ctx);
+                    let sec_cancel = chain.revocation_token(&sec_id).expect(&ctx);
+                    assert_eq!(chain.is_active(&pri_id).await, Ok(true), "{ctx}");
+                    assert_eq!(chain.is_active(&sec_id).await, Ok(true), "{ctx}");
+
+                    if revoke_secondary_first {
+                        assert!(oidc.revoke_session(&sec_sid));
+                        assert_eq!(chain.is_active(&sec_id).await, Ok(false), "{ctx} sec");
+                        assert!(sec_cancel.is_cancelled(), "{ctx} sec cancel");
+                        assert_eq!(chain.is_active(&pri_id).await, Ok(true), "{ctx} pri");
+                        assert!(!pri_cancel.is_cancelled(), "{ctx} pri cancel");
+                    } else {
+                        assert!(pri_digest.revoke_session(&pri_sid));
+                        assert_eq!(chain.is_active(&pri_id).await, Ok(false), "{ctx} pri");
+                        assert!(pri_cancel.is_cancelled(), "{ctx} pri cancel");
+                        assert_eq!(chain.is_active(&sec_id).await, Ok(true), "{ctx} sec");
+                        assert!(!sec_cancel.is_cancelled(), "{ctx} sec cancel");
+                    }
+                }
+            }
+        }
+
+        // DigestTokenAuthBackend rejects mismatched principal or transport for the same session_id.
+        let digest = DigestTokenAuthBackend::new("inst_match");
+        let sid = digest
+            .insert(
+                "alice-bearer",
+                TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+            )
+            .unwrap();
+        let ok_id = digest
+            .authenticate(&AuthCredential::Bearer(Zeroizing::new("alice-bearer".into())))
+            .await
+            .unwrap();
+        assert_eq!(ok_id.session_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(digest.is_active(&ok_id).await, Ok(true));
+        assert!(digest.revocation_token(&ok_id).is_some());
+
+        let mut wrong_principal = ok_id.clone();
+        wrong_principal.principal = Principal::parse("human:bob").unwrap();
+        assert_eq!(digest.is_active(&wrong_principal).await, Ok(false));
+        assert!(digest.revocation_token(&wrong_principal).is_none());
+
+        let mut wrong_transport = ok_id.clone();
+        wrong_transport.transport = AuthTransport::Cookie;
+        assert_eq!(digest.is_active(&wrong_transport).await, Ok(false));
+        assert!(digest.revocation_token(&wrong_transport).is_none());
+    }
+
+    #[tokio::test]
+    async fn digest_revoke_token_principal_and_active_principals_semantics() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let now = Arc::new(AtomicI64::new(1_000));
+        let now_c = Arc::clone(&now);
+        let digest = DigestTokenAuthBackend::new("inst_rev")
+            .with_clock(Arc::new(move || now_c.load(Ordering::SeqCst)));
+
+        let mut alice_cookie =
+            TokenGrant::session_cookie(Principal::parse("human:alice").unwrap(), AuthScope::Owner);
+        alice_cookie.expires_at_ms = Some(5_000);
+        digest.insert("shared-secret", alice_cookie).unwrap();
+
+        let mut alice_bearer =
+            TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner);
+        alice_bearer.expires_at_ms = Some(5_000);
+        digest.insert("shared-secret", alice_bearer).unwrap();
+
+        let mut bob_cookie =
+            TokenGrant::session_cookie(Principal::parse("human:bob").unwrap(), AuthScope::Peer);
+        bob_cookie.expires_at_ms = Some(5_000);
+        digest.insert("bob-cookie", bob_cookie).unwrap();
+
+        let mut bob_agent =
+            TokenGrant::bearer(Principal::parse("agent:bob--w1").unwrap(), AuthScope::Peer);
+        bob_agent.expires_at_ms = Some(5_000);
+        digest.insert("bob-agent", bob_agent).unwrap();
+
+        let mut carol_exp =
+            TokenGrant::bearer(Principal::parse("human:carol").unwrap(), AuthScope::Peer);
+        carol_exp.expires_at_ms = Some(1_000);
+        digest.insert("carol-exp", carol_exp).unwrap();
+
+        let mut dave_rev =
+            TokenGrant::bearer(Principal::parse("human:dave").unwrap(), AuthScope::Peer);
+        dave_rev.expires_at_ms = Some(5_000);
+        let dave_sid = digest.insert("dave-rev", dave_rev).unwrap();
+        assert!(digest.revoke_session(&dave_sid));
+
+        let mut eve_soon =
+            TokenGrant::bearer(Principal::parse("human:eve").unwrap(), AuthScope::Peer);
+        eve_soon.expires_at_ms = Some(2_000);
+        digest.insert("eve-soon", eve_soon).unwrap();
+
+        // Expired (including exact boundary now == exp) and already-revoked entries are omitted.
+        assert_eq!(
+            digest.active_principals(),
+            HashSet::from([
+                "human:alice".to_string(),
+                "human:bob".to_string(),
+                "agent:bob--w1".to_string(),
+                "human:eve".to_string(),
+            ])
+        );
+        assert_eq!(
+            digest
+                .authenticate(&AuthCredential::Bearer(Zeroizing::new("carol-exp".into())))
+                .await
+                .unwrap_err(),
+            AuthError::Expired
+        );
+
+        // revoke_token rejects empty/control/missing and matches transport strictly.
+        assert!(!digest.revoke_token(AuthTransport::Cookie, "  "));
+        assert!(!digest.revoke_token(AuthTransport::Cookie, "bad\ntok"));
+        assert!(!digest.revoke_token(AuthTransport::Cookie, "unknown"));
+        assert!(!digest.revoke_token(AuthTransport::Bearer, "bob-cookie"));
+
+        let ac_id = digest
+            .authenticate(&AuthCredential::SessionCookie(Zeroizing::new(
+                "shared-secret".into(),
+            )))
+            .await
+            .unwrap();
+        let ab_id = digest
+            .authenticate(&AuthCredential::Bearer(Zeroizing::new(
+                "shared-secret".into(),
+            )))
+            .await
+            .unwrap();
+        let ac_cancel = digest.revocation_token(&ac_id).unwrap();
+        let ab_cancel = digest.revocation_token(&ab_id).unwrap();
+        assert!(digest.revoke_token(AuthTransport::Cookie, "shared-secret"));
+        assert!(ac_cancel.is_cancelled());
+        assert!(!ab_cancel.is_cancelled());
+        assert_eq!(
+            digest
+                .authenticate(&AuthCredential::SessionCookie(Zeroizing::new(
+                    "shared-secret".into(),
+                )))
+                .await
+                .unwrap_err(),
+            AuthError::Revoked
+        );
+        assert_eq!(digest.is_active(&ab_id).await, Ok(true));
+
+        // revoke_for_principal trims target, ignores blank, covers owned agent:<owner>--*, and
+        // cancels both tokens while preserving unrelated principals.
+        let bob_id = digest
+            .authenticate(&AuthCredential::SessionCookie(Zeroizing::new(
+                "bob-cookie".into(),
+            )))
+            .await
+            .unwrap();
+        let agent_id = digest
+            .authenticate(&AuthCredential::Bearer(Zeroizing::new("bob-agent".into())))
+            .await
+            .unwrap();
+        let bob_cancel = digest.revocation_token(&bob_id).unwrap();
+        let agent_cancel = digest.revocation_token(&agent_id).unwrap();
+        assert_eq!(digest.revoke_for_principal("   "), 0);
+        assert_eq!(digest.revoke_for_principal("  human:bob "), 2);
+        assert_eq!(digest.revoke_for_principal("human:bob"), 0);
+        assert!(bob_cancel.is_cancelled());
+        assert!(agent_cancel.is_cancelled());
+        assert_eq!(
+            digest
+                .authenticate(&AuthCredential::SessionCookie(Zeroizing::new(
+                    "bob-cookie".into(),
+                )))
+                .await
+                .unwrap_err(),
+            AuthError::Revoked
+        );
+        assert_eq!(
+            digest
+                .authenticate(&AuthCredential::Bearer(Zeroizing::new("bob-agent".into())))
+                .await
+                .unwrap_err(),
+            AuthError::Revoked
+        );
+
+        now.store(2_000, Ordering::SeqCst);
+        assert_eq!(
+            digest.active_principals(),
+            HashSet::from(["human:alice".to_string()])
+        );
+        // Revoked takes precedence over Expired, preserving existing semantics.
+        now.store(10_000, Ordering::SeqCst);
+        assert_eq!(
+            digest
+                .authenticate(&AuthCredential::SessionCookie(Zeroizing::new(
+                    "bob-cookie".into(),
+                )))
+                .await
+                .unwrap_err(),
+            AuthError::Revoked
+        );
+        assert!(digest.active_principals().is_empty());
     }
 
     fn set_multi_user_meta(backend: &MemoryBackend) {

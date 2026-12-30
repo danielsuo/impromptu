@@ -6108,3 +6108,1227 @@ mod ambient_sso_csrf_and_cors {
         tcp_h.shutdown().await.unwrap();
     }
 }
+
+mod oidc_revocation_and_chain_isolation {
+    use super::*;
+    use impromptu_store::mint_store_auth_token;
+    use impromptu_store_http::{
+        AuthBackend, HmacTokenAuthBackend, SCOPED_TOKENS_DB_FILENAME, SESSION_COOKIE_NAME,
+    };
+    use reqwest::header::{self, HeaderMap as ReqHeaderMap, HeaderValue};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn ensure_full_members_table(backend: &MemoryBackend) {
+        let nullable_text = |name: &str| ColSpec {
+            name: name.into(),
+            ty: ColType::Text,
+            nullable: true,
+        };
+        backend
+            .ensure_table_spec(&TableSpec {
+                name: "store_members".into(),
+                primary_key: "principal".into(),
+                columns: vec![
+                    ColSpec::new("principal", ColType::Text),
+                    nullable_text("external_iss"),
+                    nullable_text("external_sub"),
+                    ColSpec::new("role", ColType::Text),
+                    ColSpec::new("status", ColType::Text),
+                    nullable_text("invited_by"),
+                    ColSpec::new("joined_at_ms", ColType::Int),
+                    ColSpec::new("updated_at_ms", ColType::Int),
+                ],
+                indexes: Vec::new(),
+                versioned: true,
+            })
+            .unwrap();
+    }
+
+    fn full_member_values(principal: &str, role: &str, status: &str) -> BTreeMap<String, SqlVal> {
+        let now_ms = epoch_now_ms();
+        BTreeMap::from([
+            ("principal".into(), SqlVal::Text(principal.into())),
+            ("external_iss".into(), SqlVal::Null),
+            ("external_sub".into(), SqlVal::Null),
+            ("role".into(), SqlVal::Text(role.into())),
+            ("status".into(), SqlVal::Text(status.into())),
+            ("invited_by".into(), SqlVal::Text(principal.into())),
+            ("joined_at_ms".into(), SqlVal::Int(now_ms)),
+            ("updated_at_ms".into(), SqlVal::Int(now_ms)),
+        ])
+    }
+
+    fn query_param(url: &str, key: &str) -> String {
+        let query = url.split_once('?').expect("query string").1;
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == key)
+            .unwrap_or_else(|| panic!("missing query param {key} in {url}"))
+            .1
+            .to_string()
+    }
+
+    async fn run_oidc_callback_as(
+        http: &Client,
+        idp: &MockIdpState,
+        start_url: &str,
+        username: &str,
+    ) -> reqwest::Response {
+        let start = http.get(start_url).send().await.unwrap();
+        assert_eq!(start.status(), StatusCode::FOUND, "start {start_url}");
+        let state_cookie = start
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|s| s.starts_with("imp_oidc_state="))
+            .expect("imp_oidc_state cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let authz_url = start
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cb_url = http
+            .get(&authz_url)
+            .send()
+            .await
+            .unwrap()
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let code = query_param(&cb_url, "code");
+        {
+            let mut codes = idp.codes.lock().unwrap();
+            let rec = codes.get_mut(&code).expect("issued mock auth code");
+            rec.preferred_username = username.to_string();
+            rec.email = format!("{username}@example.com");
+        }
+        http.get(&cb_url)
+            .header(header::COOKIE, &state_cookie)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn mint_oidc_cookie_as(
+        http: &Client,
+        base: &str,
+        idp: &MockIdpState,
+        username: &str,
+    ) -> (String, String) {
+        let cb = run_oidc_callback_as(
+            http,
+            idp,
+            &format!("{base}/api/auth/oidc/start"),
+            username,
+        )
+        .await;
+        assert_eq!(cb.status(), StatusCode::OK, "oidc callback for {username}");
+        let cookie = extract_session_cookie(&cb);
+        let raw = cookie
+            .strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+            .unwrap()
+            .to_string();
+        let body: Value = cb.json().await.unwrap();
+        assert_eq!(body["principal"], format!("human:{username}"));
+        (cookie, raw)
+    }
+
+    async fn mint_oidc_mobile_code_as(
+        http: &Client,
+        base: &str,
+        idp: &MockIdpState,
+        username: &str,
+        verifier: &str,
+    ) -> String {
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let start_url = format!(
+            "{base}/api/auth/oidc/start?redirect_uri=impromptu%3A%2F%2Fauth%2Fcallback&code_challenge={challenge}&code_challenge_method=S256"
+        );
+        let cb = run_oidc_callback_as(http, idp, &start_url, username).await;
+        assert_eq!(cb.status(), StatusCode::FOUND, "mobile handoff for {username}");
+        let loc = cb.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+        query_param(loc, "code")
+    }
+
+    async fn exchange_mobile_code(
+        http: &Client,
+        base: &str,
+        code: &str,
+        verifier: &str,
+    ) -> reqwest::Response {
+        http.post(format!("{base}/api/auth/oidc/exchange"))
+            .json(&json!({
+                "code": code,
+                "code_verifier": verifier,
+                "redirect_uri": DEFAULT_MOBILE_OIDC_REDIRECT_URI,
+                "device_label": "Phone",
+                "platform": "ios",
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn mint_oidc_bearer_as(
+        http: &Client,
+        base: &str,
+        idp: &MockIdpState,
+        username: &str,
+        code_name: &str,
+    ) -> String {
+        let verifier = "b".repeat(48);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        idp.codes.lock().unwrap().insert(
+            code_name.to_string(),
+            MockAuthCode {
+                redirect_uri: DEFAULT_MOBILE_OIDC_REDIRECT_URI.to_string(),
+                code_challenge: challenge,
+                nonce: None,
+                email: format!("{username}@example.com"),
+                preferred_username: username.to_string(),
+                groups: vec!["eng".into()],
+            },
+        );
+        let resp = exchange_mobile_code(http, base, code_name, &verifier).await;
+        assert_eq!(resp.status(), StatusCode::OK, "oidc bearer for {username}");
+        let body: Value = resp.json().await.unwrap();
+        body["access_token"].as_str().unwrap().to_string()
+    }
+
+    async fn assert_revoked_401(resp: reqwest::Response, ctx: &str) {
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{ctx}: status");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "credential revoked", "{ctx}: body={body}");
+    }
+
+    async fn assert_sse_stays_open(resp: &mut reqwest::Response, ctx: &str) {
+        let res = tokio::time::timeout(Duration::from_millis(250), async {
+            while let Some(chunk) = resp.chunk().await.unwrap() {
+                let _ = chunk;
+            }
+        })
+        .await;
+        assert!(res.is_err(), "SSE stream unexpectedly closed: {ctx}");
+    }
+
+    async fn status_with_cookie(http: &Client, base: &str, cookie: &str) -> reqwest::Response {
+        http.get(format!("{base}/api/auth/status"))
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn status_with_bearer(http: &Client, base: &str, token: &str) -> reqwest::Response {
+        http.get(format!("{base}/api/auth/status"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn spawn_slow_poll_server(
+        backend: Arc<dyn StoreBackend>,
+        auth_backend: Arc<dyn AuthBackend>,
+        dev: Option<&DeviceAuthStore>,
+        issuer: Option<&str>,
+        server_mu: bool,
+        auth_dir: Option<&std::path::Path>,
+    ) -> StoreHttpHandle {
+        let oidc = issuer.map_or_else(OidcAuthConfig::default, make_test_oidc_config);
+        let cfg = StoreHttpConfig {
+            sse_revocation_poll_ms: 60_000,
+            sse_heartbeat_ms: 100,
+            auth: AuthConfig {
+                oidc,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut builder = StoreHttpServer::builder(backend)
+            .config(cfg)
+            .server_auth(StoreServerAuth::with_secret([0x71u8; 32], None).with_multi_user(server_mu))
+            .auth_backend(auth_backend);
+        if let Some(d) = dev {
+            builder = builder.device_auth(d.clone());
+        }
+        if let Some(dir) = auth_dir {
+            builder = builder.auth_dir(dir);
+        }
+        builder
+            .build()
+            .unwrap()
+            .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ec1_ec2_oidc_logout_revokes_cookie_and_bearer_with_chain_isolation() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+        let primary_opaque = URL_SAFE_NO_PAD.encode([0x33u8; 32]);
+
+        for with_device_auth in [false, true] {
+            let ctx = format!("dev={with_device_auth}");
+            let backend = MemoryBackend::new();
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            upsert_full_member(&backend, "human:bob", "member", "active");
+
+            let dir = with_device_auth.then(|| tempfile::tempdir().unwrap());
+            let dev = dir.as_ref().map(|d| DeviceAuthStore::open(d.path()).unwrap());
+            let inst = dev.as_ref().map_or("inst_oidc_logout", DeviceAuthStore::instance_id);
+            let primary = Arc::new(DigestTokenAuthBackend::new(inst));
+            let pri_sid = primary
+                .insert(
+                    &primary_opaque,
+                    TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+                )
+                .unwrap();
+            assert_eq!(pri_sid, "sess_1");
+
+            let handle = spawn_slow_poll_server(
+                Arc::new(backend),
+                primary.clone(),
+                dev.as_ref(),
+                Some(&issuer),
+                true,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+
+            // First OIDC cookie gets sess_1, colliding with primary sess_1.
+            let (bob_cookie, bob_raw) = mint_oidc_cookie_as(&http, &base, &idp, "bob").await;
+            let mut pri_sse = open_sse(&http, &base, &primary_opaque).await;
+            let bob_sse = open_sse_with_cookie(&http, &base, &bob_cookie).await;
+
+            // Cross-origin logout is rejected 403 and leaves the OIDC cookie active.
+            let xorigin = http
+                .post(format!("{base}/api/auth/logout"))
+                .header(header::COOKIE, &bob_cookie)
+                .header(header::ORIGIN, "https://evil.example.com")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(xorigin.status(), StatusCode::FORBIDDEN, "{ctx} cross-origin");
+            assert_eq!(
+                status_with_cookie(&http, &base, &bob_cookie).await.status(),
+                StatusCode::OK,
+                "{ctx} cookie stays active after 403"
+            );
+
+            // Presenting an OIDC cookie value as Bearer does not revoke it.
+            let wrong_tx = http
+                .post(format!("{base}/api/auth/logout"))
+                .bearer_auth(&bob_raw)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(wrong_tx.status(), StatusCode::OK, "{ctx} cookie-as-bearer");
+            assert_eq!(
+                status_with_cookie(&http, &base, &bob_cookie).await.status(),
+                StatusCode::OK,
+                "{ctx} cookie-as-bearer must not revoke"
+            );
+
+            // Presenting an opaque-shaped primary static Bearer does not revoke it.
+            let pri_logout = http
+                .post(format!("{base}/api/auth/logout"))
+                .bearer_auth(&primary_opaque)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(pri_logout.status(), StatusCode::OK, "{ctx} primary bearer logout");
+            assert_eq!(
+                status_with_bearer(&http, &base, &primary_opaque).await.status(),
+                StatusCode::OK,
+                "{ctx} primary static bearer untouched"
+            );
+
+            // Same-origin logout revokes OIDC sess_1 cookie and closes only its SSE stream.
+            let out = http
+                .post(format!("{base}/api/auth/logout"))
+                .header(header::COOKIE, &bob_cookie)
+                .header(header::ORIGIN, &base)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(out.status(), StatusCode::OK, "{ctx} logout");
+            assert_revoked_401(
+                status_with_cookie(&http, &base, &bob_cookie).await,
+                &format!("{ctx} replay cookie"),
+            )
+            .await;
+            assert_sse_closes(bob_sse, format!("{ctx} oidc sse")).await;
+            assert_sse_stays_open(&mut pri_sse, &format!("{ctx} primary sse")).await;
+            assert_eq!(
+                status_with_bearer(&http, &base, &primary_opaque).await.status(),
+                StatusCode::OK,
+                "{ctx} primary still active"
+            );
+
+            // __Host-imp_ui_session cookie logout also revokes the OIDC session.
+            let (host_cookie_orig, host_raw) =
+                mint_oidc_cookie_as(&http, &base, &idp, "alice").await;
+            let host_cookie = format!("{HOST_SESSION_COOKIE_NAME}={host_raw}");
+            assert_eq!(
+                status_with_cookie(&http, &base, &host_cookie).await.status(),
+                StatusCode::OK,
+                "{ctx} host cookie active"
+            );
+            let host_out = http
+                .post(format!("{base}/api/auth/logout"))
+                .header(header::COOKIE, &host_cookie)
+                .header(header::ORIGIN, &base)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(host_out.status(), StatusCode::OK, "{ctx} host logout");
+            assert_revoked_401(
+                status_with_cookie(&http, &base, &host_cookie_orig).await,
+                &format!("{ctx} host replay"),
+            )
+            .await;
+
+            // Malformed, non-opaque, and duplicate Authorization headers do not block cookie logout.
+            for bad_auth in [
+                vec!["Basic Zm9vOmJhcg=="],
+                vec!["Bearer"],
+                vec!["Bearer not-opaque"],
+                vec!["Bearer tok-one", "Bearer tok-two"],
+            ] {
+                let (c, _) = mint_oidc_cookie_as(&http, &base, &idp, "bob").await;
+                let mut hdrs = ReqHeaderMap::new();
+                hdrs.insert(header::COOKIE, HeaderValue::from_str(&c).unwrap());
+                hdrs.insert(header::ORIGIN, HeaderValue::from_str(&base).unwrap());
+                for v in &bad_auth {
+                    hdrs.append(header::AUTHORIZATION, HeaderValue::from_static(v));
+                }
+                let resp = http
+                    .post(format!("{base}/api/auth/logout"))
+                    .headers(hdrs)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{ctx} bad_auth={bad_auth:?}");
+                assert_revoked_401(
+                    status_with_cookie(&http, &base, &c).await,
+                    &format!("{ctx} bad_auth={bad_auth:?}"),
+                )
+                .await;
+            }
+
+            if !with_device_auth {
+                // OIDC Bearer from /api/auth/oidc/exchange: presenting as cookie does not revoke it;
+                // cookieless Bearer logout revokes it without emitting spurious Set-Cookie.
+                let oidc_bearer =
+                    mint_oidc_bearer_as(&http, &base, &idp, "bob", "logout_bearer_1").await;
+                let as_cookie = http
+                    .post(format!("{base}/api/auth/logout"))
+                    .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={oidc_bearer}"))
+                    .header(header::ORIGIN, &base)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(as_cookie.status(), StatusCode::OK);
+                assert_eq!(
+                    status_with_bearer(&http, &base, &oidc_bearer).await.status(),
+                    StatusCode::OK,
+                    "bearer-as-cookie must not revoke"
+                );
+                // Duplicate Authorization containing the real OIDC Bearer is ignored.
+                let mut dup_hdrs = ReqHeaderMap::new();
+                dup_hdrs.append(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {oidc_bearer}")).unwrap(),
+                );
+                dup_hdrs.append(header::AUTHORIZATION, HeaderValue::from_static("Bearer other"));
+                let dup = http
+                    .post(format!("{base}/api/auth/logout"))
+                    .headers(dup_hdrs)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(dup.status(), StatusCode::OK);
+                assert_eq!(
+                    status_with_bearer(&http, &base, &oidc_bearer).await.status(),
+                    StatusCode::OK,
+                    "duplicate Authorization must not revoke bearer"
+                );
+                let bearer_sse = open_sse(&http, &base, &oidc_bearer).await;
+                let b_out = http
+                    .post(format!("{base}/api/auth/logout"))
+                    .bearer_auth(&oidc_bearer)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(b_out.status(), StatusCode::OK);
+                assert!(
+                    b_out.headers().get_all(header::SET_COOKIE).iter().next().is_none(),
+                    "cookieless OIDC bearer logout must not emit Set-Cookie"
+                );
+                assert_revoked_401(
+                    status_with_bearer(&http, &base, &oidc_bearer).await,
+                    "replay oidc bearer",
+                )
+                .await;
+                assert_sse_closes(bearer_sse, "oidc bearer sse".into()).await;
+            } else {
+                // Device Bearer is untouched by logout, and device_auth failure (500) still
+                // revokes the OIDC session cookie.
+                let ds = dev.as_ref().unwrap();
+                let pair =
+                    pair_standard_device(&http, &base, ds, "human:alice", DeviceScope::Owner, None)
+                        .await;
+                let dev_out = http
+                    .post(format!("{base}/api/auth/logout"))
+                    .bearer_auth(&pair.access_token)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(dev_out.status(), StatusCode::OK);
+                assert_eq!(
+                    status_with_bearer(&http, &base, &pair.access_token).await.status(),
+                    StatusCode::OK,
+                    "device_auth bearer untouched by logout"
+                );
+
+                let (fail_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "bob").await;
+                let fail_sse = open_sse_with_cookie(&http, &base, &fail_cookie).await;
+                let db_path = dir.as_ref().unwrap().path().join(DEVICES_DB_FILENAME);
+                let saved_db = std::fs::read(&db_path).unwrap();
+                std::fs::write(&db_path, b"not-valid-json").unwrap();
+                let fail_out = http
+                    .post(format!("{base}/api/auth/logout"))
+                    .header(header::COOKIE, &fail_cookie)
+                    .header(header::ORIGIN, &base)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(fail_out.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                std::fs::write(&db_path, saved_db).unwrap();
+                assert_revoked_401(
+                    status_with_cookie(&http, &base, &fail_cookie).await,
+                    "oidc cookie revoked despite device_auth 500",
+                )
+                .await;
+                assert_sse_closes(fail_sse, "oidc sse after device_auth 500".into()).await;
+            }
+
+            handle.shutdown().await.unwrap();
+        }
+
+        // Reverse collision: revoking primary sess_1 must not close OIDC sess_1 (same principal
+        // and same Cookie transport), and HmacTokenAuthBackend primary must not mask OIDC logout.
+        {
+            let backend = MemoryBackend::new();
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            let primary = Arc::new(DigestTokenAuthBackend::new("inst_rev_collide"));
+            let pri_cookie_raw = URL_SAFE_NO_PAD.encode([0x44u8; 32]);
+            let pri_sid = primary
+                .insert(
+                    &pri_cookie_raw,
+                    TokenGrant::session_cookie(
+                        Principal::parse("human:alice").unwrap(),
+                        AuthScope::Owner,
+                    ),
+                )
+                .unwrap();
+            assert_eq!(pri_sid, "sess_1");
+            let handle = spawn_slow_poll_server(
+                Arc::new(backend),
+                primary.clone(),
+                None,
+                Some(&issuer),
+                true,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+            let (oidc_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "alice").await;
+            let pri_sse = open_sse_with_cookie(
+                &http,
+                &base,
+                &format!("{SESSION_COOKIE_NAME}={pri_cookie_raw}"),
+            )
+            .await;
+            let mut oidc_sse = open_sse_with_cookie(&http, &base, &oidc_cookie).await;
+            assert!(primary.revoke_session(&pri_sid));
+            assert_sse_closes(pri_sse, "primary sess_1 revoked".into()).await;
+            assert_sse_stays_open(&mut oidc_sse, "oidc sess_1 survives primary revoke").await;
+            assert_eq!(
+                status_with_cookie(&http, &base, &oidc_cookie).await.status(),
+                StatusCode::OK
+            );
+            handle.shutdown().await.unwrap();
+        }
+        {
+            let backend = MemoryBackend::new();
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            let secret = [0x55u8; 32];
+            let hmac = Arc::new(
+                HmacTokenAuthBackend::new("inst_hmac_oidc", secret, None)
+                    .with_default_scope(AuthScope::Owner),
+            );
+            let hmac_tok = mint_store_auth_token(&secret, None, "human:alice").unwrap();
+            let handle = spawn_slow_poll_server(
+                Arc::new(backend),
+                hmac,
+                None,
+                Some(&issuer),
+                true,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+            let (oidc_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "alice").await;
+            let oidc_sse = open_sse_with_cookie(&http, &base, &oidc_cookie).await;
+            let out = http
+                .post(format!("{base}/api/auth/logout"))
+                .header(header::COOKIE, &oidc_cookie)
+                .header(header::ORIGIN, &base)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(out.status(), StatusCode::OK);
+            assert_revoked_401(
+                status_with_cookie(&http, &base, &oidc_cookie).await,
+                "hmac primary oidc logout",
+            )
+            .await;
+            assert_sse_closes(oidc_sse, "hmac primary oidc sse".into()).await;
+            assert_eq!(
+                status_with_bearer(&http, &base, &hmac_tok).await.status(),
+                StatusCode::OK
+            );
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ec3_member_revoke_cancels_oidc_prevents_resurrection_and_survives_cleanup_errors() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+        let verifier = "v".repeat(48);
+
+        // 1. device_auth: None (covers OIDC cookie, OIDC Bearer, PendingMobileCode, exact
+        //    RevokeMemberOutput shape, and scoped_tokens cleanup error).
+        {
+            let backend = MemoryBackend::new();
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            upsert_full_member(&backend, "human:bob", "member", "active");
+            let auth_dir = tempfile::tempdir().unwrap();
+            let primary = Arc::new(DigestTokenAuthBackend::new("inst_ec3_nodev"));
+            assert_eq!(
+                primary
+                    .insert(
+                        "tok-alice",
+                        TokenGrant::bearer(
+                            Principal::parse("human:alice").unwrap(),
+                            AuthScope::Owner,
+                        ),
+                    )
+                    .unwrap(),
+                "sess_1"
+            );
+            let handle = spawn_slow_poll_server(
+                Arc::new(backend.clone()),
+                primary,
+                None,
+                Some(&issuer),
+                true,
+                Some(auth_dir.path()),
+            )
+            .await;
+            let base = handle.base_url();
+
+            let (bob_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "bob").await;
+            let bob_bearer = mint_oidc_bearer_as(&http, &base, &idp, "bob", "ec3_bob_b1").await;
+            let bob_code =
+                mint_oidc_mobile_code_as(&http, &base, &idp, "bob", &verifier).await;
+            let (alice_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "alice").await;
+            let alice_code =
+                mint_oidc_mobile_code_as(&http, &base, &idp, "alice", &verifier).await;
+
+            // Capture baseline response for an unknown/expired/replayed mobile handoff code.
+            let missing_ex =
+                exchange_mobile_code(&http, &base, "missing-handoff-code", &verifier).await;
+            let missing_status = missing_ex.status();
+            assert!(!missing_status.is_success());
+            let missing_body: Value = missing_ex.json().await.unwrap();
+
+            let bob_sse = open_sse_with_cookie(&http, &base, &bob_cookie).await;
+            let mut alice_pri_sse = open_sse(&http, &base, "tok-alice").await;
+            let mut alice_oidc_sse = open_sse_with_cookie(&http, &base, &alice_cookie).await;
+
+            let rev = http
+                .post(format!("{base}/api/v1/members/human:bob/revoke"))
+                .bearer_auth("tok-alice")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rev.status(), StatusCode::OK);
+            let rev_body: Value = rev.json().await.unwrap();
+            let keys: BTreeSet<&str> = rev_body
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                keys,
+                BTreeSet::from([
+                    "ok",
+                    "principal",
+                    "revoked",
+                    "revoked_devices",
+                    "revoked_families",
+                    "revoked_tokens",
+                    "store_uid",
+                    "token_epoch",
+                ])
+            );
+            assert_eq!(rev_body["revoked_tokens"], 0, "revoked_tokens stays scoped-only");
+            assert_eq!(rev_body["revoked_devices"], 0);
+
+            assert_sse_closes(bob_sse, "ec3 bob oidc sse".into()).await;
+            assert_sse_stays_open(&mut alice_pri_sse, "ec3 alice primary sse").await;
+            assert_sse_stays_open(&mut alice_oidc_sse, "ec3 alice oidc sse").await;
+            assert_eq!(
+                status_with_cookie(&http, &base, &alice_cookie).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                status_with_bearer(&http, &base, "tok-alice").await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                exchange_mobile_code(&http, &base, &alice_code, &verifier)
+                    .await
+                    .status(),
+                StatusCode::OK,
+                "alice pending mobile code stays valid"
+            );
+
+            // Re-activate bob: pre-revocation credentials must not resurrect; fresh login works.
+            upsert_full_member(&backend, "human:bob", "member", "active");
+            assert_revoked_401(
+                status_with_cookie(&http, &base, &bob_cookie).await,
+                "ec3 reactivated bob cookie",
+            )
+            .await;
+            assert_revoked_401(
+                status_with_bearer(&http, &base, &bob_bearer).await,
+                "ec3 reactivated bob bearer",
+            )
+            .await;
+            let bob_ex = exchange_mobile_code(&http, &base, &bob_code, &verifier).await;
+            assert_eq!(bob_ex.status(), missing_status, "ec3 burned mobile code status");
+            assert_eq!(bob_ex.json::<Value>().await.unwrap(), missing_body);
+
+            let (fresh_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "bob").await;
+            assert_eq!(
+                status_with_cookie(&http, &base, &fresh_cookie).await.status(),
+                StatusCode::OK,
+                "ec3 fresh oidc login succeeds"
+            );
+            let fresh_code =
+                mint_oidc_mobile_code_as(&http, &base, &idp, "bob", &verifier).await;
+
+            // Corrupt scoped_tokens.db: revoke returns 500, yet OIDC session & code are revoked.
+            let scoped_path = auth_dir.path().join(SCOPED_TOKENS_DB_FILENAME);
+            let saved_scoped = std::fs::read(&scoped_path).unwrap();
+            std::fs::write(&scoped_path, b"not-valid-json").unwrap();
+            let err_rev = http
+                .post(format!("{base}/api/v1/members/human:bob/revoke"))
+                .bearer_auth("tok-alice")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(err_rev.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            std::fs::write(&scoped_path, saved_scoped).unwrap();
+            upsert_full_member(&backend, "human:bob", "member", "active");
+            assert_revoked_401(
+                status_with_cookie(&http, &base, &fresh_cookie).await,
+                "ec3 cookie revoked despite scoped_tokens 500",
+            )
+            .await;
+            assert_eq!(
+                exchange_mobile_code(&http, &base, &fresh_code, &verifier)
+                    .await
+                    .status(),
+                missing_status,
+                "ec3 mobile code burned despite scoped_tokens 500"
+            );
+
+            handle.shutdown().await.unwrap();
+        }
+
+        // 2. device_auth: Some — corrupt devices.db returns 500, yet OIDC cookie & mobile code
+        //    are revoked and cannot mint a device token after re-activation.
+        {
+            let backend = MemoryBackend::new();
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            upsert_full_member(&backend, "human:bob", "member", "active");
+            let dir = tempfile::tempdir().unwrap();
+            let dev = DeviceAuthStore::open(dir.path()).unwrap();
+            let primary = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+            primary
+                .insert(
+                    "tok-alice",
+                    TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+                )
+                .unwrap();
+            let handle = spawn_slow_poll_server(
+                Arc::new(backend.clone()),
+                primary,
+                Some(&dev),
+                Some(&issuer),
+                true,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+
+            let (bob_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "bob").await;
+            let bob_code =
+                mint_oidc_mobile_code_as(&http, &base, &idp, "bob", &verifier).await;
+            let bob_sse = open_sse_with_cookie(&http, &base, &bob_cookie).await;
+
+            let db_path = dir.path().join(DEVICES_DB_FILENAME);
+            let saved_db = std::fs::read(&db_path).unwrap();
+            std::fs::write(&db_path, b"not-valid-json").unwrap();
+            let err_rev = http
+                .post(format!("{base}/api/v1/members/human:bob/revoke"))
+                .bearer_auth("tok-alice")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(err_rev.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            std::fs::write(&db_path, saved_db).unwrap();
+
+            assert_sse_closes(bob_sse, "ec3 bob sse despite device_auth 500".into()).await;
+            upsert_full_member(&backend, "human:bob", "member", "active");
+            assert_revoked_401(
+                status_with_cookie(&http, &base, &bob_cookie).await,
+                "ec3 cookie revoked despite device_auth 500",
+            )
+            .await;
+            let ex = exchange_mobile_code(&http, &base, &bob_code, &verifier).await;
+            assert!(!ex.status().is_success(), "ec3 mobile code must not mint device");
+            assert!(dev.list_devices(None).unwrap().is_empty());
+
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ec4_raw_commit_store_members_sync_revokes_oidc_sessions_and_mobile_codes() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+        let verifier = "c".repeat(48);
+
+        for mode in ["suspended", "revoked", "deleted"] {
+            let backend = MemoryBackend::new();
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            upsert_full_member(&backend, "human:bob", "member", "active");
+            let primary = Arc::new(DigestTokenAuthBackend::new("inst_ec4"));
+            primary
+                .insert(
+                    "tok-alice",
+                    TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+                )
+                .unwrap();
+            let handle = spawn_slow_poll_server(
+                Arc::new(backend.clone()),
+                primary,
+                None,
+                Some(&issuer),
+                true,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+
+            let (bob_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "bob").await;
+            let bob_code =
+                mint_oidc_mobile_code_as(&http, &base, &idp, "bob", &verifier).await;
+            let (alice_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "alice").await;
+            let bob_sse = open_sse_with_cookie(&http, &base, &bob_cookie).await;
+            let mut alice_sse = open_sse_with_cookie(&http, &base, &alice_cookie).await;
+
+            let op = if mode == "deleted" {
+                CommitOp::TableDelete {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:bob".into()),
+                    actor: "human:alice".into(),
+                    silent: false,
+                }
+            } else {
+                CommitOp::TablePatch {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:bob".into()),
+                    fields: BTreeMap::from([("status".into(), SqlVal::Text(mode.into()))]),
+                    actor: "human:alice".into(),
+                    silent: false,
+                }
+            };
+            let commit = http
+                .post(format!("{base}/api/v1/commit"))
+                .bearer_auth("tok-alice")
+                .json(&json!({ "preconditions": [], "ops": [op] }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(commit.status(), StatusCode::OK, "ec4 commit {mode}");
+
+            assert_sse_closes(bob_sse, format!("ec4 {mode} bob sse")).await;
+            assert_sse_stays_open(&mut alice_sse, &format!("ec4 {mode} alice sse")).await;
+            assert_eq!(
+                status_with_cookie(&http, &base, &alice_cookie).await.status(),
+                StatusCode::OK,
+                "ec4 {mode} alice active"
+            );
+
+            upsert_full_member(&backend, "human:bob", "member", "active");
+            assert_revoked_401(
+                status_with_cookie(&http, &base, &bob_cookie).await,
+                &format!("ec4 {mode} bob cookie no resurrection"),
+            )
+            .await;
+            let ex = exchange_mobile_code(&http, &base, &bob_code, &verifier).await;
+            assert_eq!(
+                ex.status(),
+                StatusCode::UNAUTHORIZED,
+                "ec4 {mode} bob mobile code burned"
+            );
+
+            handle.shutdown().await.unwrap();
+        }
+
+        // Populating a previously empty store_members with human:alice revokes bob's active OIDC
+        // session and/or standalone unexpired PendingMobileCode (even with no OIDC session).
+        for hold_session in [true, false] {
+            let ctx = format!("ec4 populate hold_session={hold_session}");
+            let backend = MemoryBackend::new();
+            ensure_full_members_table(&backend);
+            let primary = Arc::new(DigestTokenAuthBackend::new("inst_ec4_pop"));
+            primary
+                .insert(
+                    "tok-alice",
+                    TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+                )
+                .unwrap();
+            let handle = spawn_slow_poll_server(
+                Arc::new(backend.clone()),
+                primary,
+                None,
+                Some(&issuer),
+                false,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+
+            let (bob_cookie, bob_sse) = if hold_session {
+                let (c, _) = mint_oidc_cookie_as(&http, &base, &idp, "bob").await;
+                let sse = open_sse_with_cookie(&http, &base, &c).await;
+                (Some(c), Some(sse))
+            } else {
+                (None, None)
+            };
+            let bob_code =
+                mint_oidc_mobile_code_as(&http, &base, &idp, "bob", &verifier).await;
+            let (alice_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "alice").await;
+
+            let commit = http
+                .post(format!("{base}/api/v1/commit"))
+                .bearer_auth("tok-alice")
+                .json(&json!({
+                    "preconditions": [],
+                    "ops": [CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:alice".into()),
+                        values: full_member_values("human:alice", "owner", "active"),
+                        actor: "human:alice".into(),
+                        silent: false,
+                    }],
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(commit.status(), StatusCode::OK, "{ctx} commit");
+
+            if let Some(sse) = bob_sse {
+                assert_sse_closes(sse, format!("{ctx} bob sse")).await;
+            }
+            assert_eq!(
+                status_with_cookie(&http, &base, &alice_cookie).await.status(),
+                StatusCode::OK,
+                "{ctx} alice stays active"
+            );
+
+            upsert_full_member(&backend, "human:bob", "member", "active");
+            if let Some(c) = bob_cookie {
+                assert_revoked_401(
+                    status_with_cookie(&http, &base, &c).await,
+                    &format!("{ctx} bob cookie no resurrection"),
+                )
+                .await;
+            }
+            let ex = exchange_mobile_code(&http, &base, &bob_code, &verifier).await;
+            assert_eq!(ex.status(), StatusCode::UNAUTHORIZED, "{ctx} bob mobile code burned");
+
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ec5_device_refresh_revocation_and_oidc_disabled_parity() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+        let verifier = "r".repeat(48);
+
+        // 1. Direct Store revocation (node tag, store_members update, and revoke_res error) on
+        //    POST /api/auth/token revokes bob's OIDC cookie and PendingMobileCode before
+        //    revoke_res?.
+        for mode in ["node-revoked", "member-revoked", "revoke-err"] {
+            let fb = NodeFaultBackend::new();
+            ensure_full_members_table(&fb.inner);
+            upsert_full_member(&fb.inner, "human:alice", "owner", "active");
+            upsert_full_member(&fb.inner, "human:bob", "member", "active");
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join(DEVICES_DB_FILENAME);
+            let dev = DeviceAuthStore::open(dir.path()).unwrap();
+            let primary = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+            primary
+                .insert(
+                    "tok-alice",
+                    TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+                )
+                .unwrap();
+            let handle = spawn_slow_poll_server(
+                Arc::clone(&fb) as Arc<dyn StoreBackend>,
+                primary,
+                Some(&dev),
+                Some(&issuer),
+                true,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+
+            let bob_dev =
+                pair_standard_device(&http, &base, &dev, "human:bob", DeviceScope::Full, None)
+                    .await;
+            let (bob_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "bob").await;
+            let bob_code =
+                mint_oidc_mobile_code_as(&http, &base, &idp, "bob", &verifier).await;
+            let (alice_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "alice").await;
+            let bob_sse = open_sse_with_cookie(&http, &base, &bob_cookie).await;
+
+            let saved_db = std::fs::read(&db_path).unwrap();
+            match mode {
+                "node-revoked" => {
+                    put_node(&fb.inner, "human:bob", &["role:revoked"], json!({}));
+                }
+                "member-revoked" => {
+                    upsert_full_member(&fb.inner, "human:bob", "member", "revoked");
+                }
+                "revoke-err" => {
+                    upsert_full_member(&fb.inner, "human:bob", "member", "revoked");
+                    let db_c = db_path.clone();
+                    fb.on_next_read_node("human:bob", move |_| {
+                        std::fs::write(&db_c, b"not-valid-json").unwrap();
+                    });
+                }
+                _ => unreachable!(),
+            }
+
+            let refresh = post_token_refresh(&http, &base, &bob_dev.refresh_token).await;
+            if mode == "revoke-err" {
+                assert_eq!(refresh.status(), StatusCode::INTERNAL_SERVER_ERROR, "ec5 {mode}");
+                std::fs::write(&db_path, saved_db).unwrap();
+            } else {
+                assert_member_revoked_403(refresh, &format!("ec5 {mode}")).await;
+            }
+
+            assert_sse_closes(bob_sse, format!("ec5 {mode} bob sse")).await;
+            assert_eq!(
+                status_with_cookie(&http, &base, &alice_cookie).await.status(),
+                StatusCode::OK,
+                "ec5 {mode} alice intact"
+            );
+
+            // Restore bob to active: OIDC cookie and PendingMobileCode stay revoked.
+            if mode == "node-revoked" {
+                delete_node(&fb.inner, "human:bob");
+            } else {
+                upsert_full_member(&fb.inner, "human:bob", "member", "active");
+            }
+            assert_revoked_401(
+                status_with_cookie(&http, &base, &bob_cookie).await,
+                &format!("ec5 {mode} bob cookie no resurrection"),
+            )
+            .await;
+            assert_eq!(
+                exchange_mobile_code(&http, &base, &bob_code, &verifier)
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED,
+                "ec5 {mode} bob mobile code burned"
+            );
+
+            handle.shutdown().await.unwrap();
+        }
+
+        // 2. RevokedDevice (empty-roster MultiUser SSO device refresh) stays device-scoped and
+        //    does not call oidc.revoke_for_principal.
+        {
+            let backend = MemoryBackend::new();
+            ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            let dir = tempfile::tempdir().unwrap();
+            let dev = DeviceAuthStore::open(dir.path()).unwrap();
+            let primary = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+            let handle = spawn_slow_poll_server(
+                Arc::new(backend.clone()),
+                primary,
+                Some(&dev),
+                Some(&issuer),
+                true,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+
+            let sso_dev = mint_oidc_device_pair(&http, &base, &idp, "ec5_sso_dev").await;
+            let (alice_cookie, _) = mint_oidc_cookie_as(&http, &base, &idp, "alice").await;
+            let alice_code =
+                mint_oidc_mobile_code_as(&http, &base, &idp, "alice", &verifier).await;
+
+            delete_member(&backend, "human:alice");
+            assert_member_revoked_403(
+                post_token_refresh(&http, &base, &sso_dev.refresh_token).await,
+                "ec5 RevokedDevice",
+            )
+            .await;
+            assert!(device_is_revoked(&dev, &sso_dev.device_id));
+
+            // Still denied 403 while roster is empty, and not server-side revoked as a principal.
+            assert_not_active_member_403(
+                status_with_cookie(&http, &base, &alice_cookie).await,
+                "ec5 empty roster still 403",
+            )
+            .await;
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            assert_eq!(
+                status_with_cookie(&http, &base, &alice_cookie).await.status(),
+                StatusCode::OK,
+                "ec5 RevokedDevice stays device-scoped for OIDC cookie"
+            );
+            assert_eq!(
+                exchange_mobile_code(&http, &base, &alice_code, &verifier)
+                    .await
+                    .status(),
+                StatusCode::OK,
+                "ec5 RevokedDevice stays device-scoped for mobile code"
+            );
+
+            handle.shutdown().await.unwrap();
+        }
+
+        // 3. OIDC-disabled parity (state.oidc is None) in SingleUser and MultiUser.
+        for server_mu in [false, true] {
+            let ctx = format!("ec5 oidc-disabled mu={server_mu}");
+            let backend = MemoryBackend::new();
+            if server_mu {
+                ensure_full_members_table(&backend);
+                upsert_full_member(&backend, "human:alice", "owner", "active");
+                upsert_full_member(&backend, "human:bob", "member", "active");
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let dev = DeviceAuthStore::open(dir.path()).unwrap();
+            let primary = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+            let pri_tok = URL_SAFE_NO_PAD.encode([0x66u8; 32]);
+            primary
+                .insert(
+                    &pri_tok,
+                    TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Owner),
+                )
+                .unwrap();
+            let handle = spawn_slow_poll_server(
+                Arc::new(backend.clone()),
+                primary,
+                Some(&dev),
+                None,
+                server_mu,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+
+            let alice_dev =
+                pair_standard_device(&http, &base, &dev, "human:alice", DeviceScope::Owner, None)
+                    .await;
+            let sess_cookie =
+                bridge_device_session_cookie(&http, &base, &alice_dev.access_token).await;
+            assert_eq!(
+                status_with_cookie(&http, &base, &sess_cookie).await.status(),
+                StatusCode::OK,
+                "{ctx} session active"
+            );
+            let out = http
+                .post(format!("{base}/api/auth/logout"))
+                .header(header::COOKIE, &sess_cookie)
+                .header(header::ORIGIN, &base)
+                .bearer_auth(&pri_tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(out.status(), StatusCode::OK, "{ctx} logout");
+            assert_eq!(
+                status_with_cookie(&http, &base, &sess_cookie).await.status(),
+                StatusCode::UNAUTHORIZED,
+                "{ctx} device session revoked"
+            );
+            assert_eq!(
+                status_with_bearer(&http, &base, &pri_tok).await.status(),
+                StatusCode::OK,
+                "{ctx} primary bearer untouched"
+            );
+            if server_mu {
+                let bob_dev =
+                    pair_standard_device(&http, &base, &dev, "human:bob", DeviceScope::Full, None)
+                        .await;
+                let rev = http
+                    .post(format!("{base}/api/v1/members/human:bob/revoke"))
+                    .bearer_auth(&pri_tok)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(rev.status(), StatusCode::OK, "{ctx} revoke");
+                assert_eq!(rev.json::<Value>().await.unwrap()["revoked_devices"], 1);
+                assert!(device_is_revoked(&dev, &bob_dev.device_id));
+            }
+            handle.shutdown().await.unwrap();
+        }
+    }
+}

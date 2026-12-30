@@ -560,6 +560,9 @@ pub(crate) async fn handle_revoke_member(
                 .map_err(|_| ApiError::internal()),
             None => Ok(0),
         };
+        if let Some(ref oidc) = st_for_cleanup.oidc {
+            oidc.revoke_for_principal(&target_for_cleanup);
+        }
         prune_push_on_member_revoked(&st_for_cleanup, &target_for_cleanup);
         let (token_epoch, revoked_families, revoked_tokens) = tok_res?;
         let revoked_devices = dev_res?;
@@ -670,10 +673,20 @@ pub(crate) fn sync_revoked_members_after_commit(state: &AppState, events: &[Stor
             }
         }
     }
+    if let Some(ref oidc) = state.oidc {
+        for principal in oidc.active_principals() {
+            if is_human_principal(&principal) && !active_principals.contains(&principal) {
+                to_revoke.insert(principal);
+            }
+        }
+    }
     for principal in to_revoke {
         let _ = state.scoped_tokens.revoke_member(&principal);
         if let Some(ref dev) = state.device_auth {
             let _ = dev.revoke_devices_for_principal(&principal);
+        }
+        if let Some(ref oidc) = state.oidc {
+            oidc.revoke_for_principal(&principal);
         }
         prune_push_on_member_revoked(state, &principal);
     }

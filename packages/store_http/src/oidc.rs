@@ -4,9 +4,9 @@
 
 use crate::auth::{
     ct_eq, evaluate_store_member_access, extract_named_cookie_value,
-    map_external_login_to_human_principal, resolve_request_origin_with,
-    should_set_session_cookie_secure, AuthTransport, AuthenticatedIdentity, DigestTokenAuthBackend,
-    Principal, TokenGrant, TrustedProxy,
+    map_external_login_to_human_principal, principal_matches_revocation_target,
+    resolve_request_origin_with, should_set_session_cookie_secure, AuthTransport,
+    AuthenticatedIdentity, DigestTokenAuthBackend, Principal, TokenGrant, TrustedProxy,
 };
 use crate::config::{
     validate_oidc_http_url, validate_oidc_redirect_uri, ApiError, OidcAuthConfig,
@@ -32,7 +32,7 @@ use p256::EncodedPoint;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -145,6 +145,60 @@ impl OidcRuntime {
             mobile_codes: Mutex::new(HashMap::new()),
             sessions,
         })
+    }
+
+    /// Revokes an OIDC-issued session cookie token and cancels its open streams.
+    pub(crate) fn revoke_session_cookie(&self, raw_token: &str) -> bool {
+        self.sessions.revoke_token(AuthTransport::Cookie, raw_token)
+    }
+
+    /// Revokes an OIDC-issued fallback Bearer token and cancels its open streams.
+    pub(crate) fn revoke_bearer_token(&self, raw_token: &str) -> bool {
+        self.sessions.revoke_token(AuthTransport::Bearer, raw_token)
+    }
+
+    /// Revokes all OIDC sessions and burns pending mobile handoff codes for
+    /// `principal` (trimmed) and any owned `agent:<owner>--*` handle.
+    ///
+    /// Locks `sessions` and `mobile_codes` sequentially (never nested).
+    pub(crate) fn revoke_for_principal(&self, principal: &str) -> usize {
+        let target = principal.trim();
+        if target.is_empty() {
+            return 0;
+        }
+        let revoked_sessions = self.sessions.revoke_for_principal(target);
+        let now_ms = epoch_now_ms();
+        let mut burned_codes = 0usize;
+        {
+            let mut mcodes = lock_or_recover(&self.mobile_codes);
+            mcodes.retain(|_, code| {
+                if now_ms >= code.expires_at_ms {
+                    return false;
+                }
+                if principal_matches_revocation_target(&code.principal, target) {
+                    burned_codes += 1;
+                    return false;
+                }
+                true
+            });
+        }
+        revoked_sessions.saturating_add(burned_codes)
+    }
+
+    /// Returns distinct principals holding an unrevoked, unexpired OIDC session
+    /// or an unexpired pending mobile handoff code.
+    ///
+    /// Locks `sessions` and `mobile_codes` sequentially (never nested).
+    pub(crate) fn active_principals(&self) -> HashSet<String> {
+        let mut principals = self.sessions.active_principals();
+        let now_ms = epoch_now_ms();
+        let mcodes = lock_or_recover(&self.mobile_codes);
+        for code in mcodes.values() {
+            if now_ms < code.expires_at_ms {
+                principals.insert(code.principal.as_str().to_string());
+            }
+        }
+        principals
     }
 
     pub(crate) fn hello_metadata(&self) -> Value {
@@ -1150,4 +1204,83 @@ pub(crate) async fn handle_oidc_exchange(
             "scope": checked.scope,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthScope;
+
+    #[test]
+    fn runtime_active_principals_and_revoke_cover_mobile_codes_and_omit_expired() {
+        let sessions = Arc::new(DigestTokenAuthBackend::new("inst_oidc_unit"));
+        let rt = OidcRuntime::new(
+            OidcAuthConfig::default(),
+            String::new(),
+            String::new(),
+            sessions.clone(),
+        )
+        .unwrap();
+        let now_ms = epoch_now_ms();
+        let mut alice_grant =
+            TokenGrant::session_cookie(Principal::parse("human:alice").unwrap(), AuthScope::Owner);
+        alice_grant.expires_at_ms = Some(now_ms + 60_000);
+        sessions.insert("alice-cookie", alice_grant).unwrap();
+
+        let mut bob_grant =
+            TokenGrant::bearer(Principal::parse("human:bob").unwrap(), AuthScope::Peer);
+        bob_grant.expires_at_ms = Some(now_ms + 60_000);
+        sessions.insert("bob-bearer", bob_grant).unwrap();
+
+        {
+            let mut mcodes = lock_or_recover(&rt.mobile_codes);
+            mcodes.insert(
+                "bob-live".into(),
+                PendingMobileCode {
+                    principal: Principal::parse("human:bob").unwrap(),
+                    device_scope: DeviceScope::Full,
+                    code_challenge: "ch1".into(),
+                    expires_at_ms: now_ms + 60_000,
+                },
+            );
+            mcodes.insert(
+                "carol-live".into(),
+                PendingMobileCode {
+                    principal: Principal::parse("human:carol").unwrap(),
+                    device_scope: DeviceScope::Full,
+                    code_challenge: "ch2".into(),
+                    expires_at_ms: now_ms + 60_000,
+                },
+            );
+            mcodes.insert(
+                "dave-expired".into(),
+                PendingMobileCode {
+                    principal: Principal::parse("human:dave").unwrap(),
+                    device_scope: DeviceScope::Full,
+                    code_challenge: "ch3".into(),
+                    expires_at_ms: now_ms - 1,
+                },
+            );
+        }
+
+        assert_eq!(
+            rt.active_principals(),
+            HashSet::from([
+                "human:alice".to_string(),
+                "human:bob".to_string(),
+                "human:carol".to_string(),
+            ])
+        );
+        assert!(!rt.revoke_bearer_token("alice-cookie"));
+        assert!(!rt.revoke_session_cookie("bob-bearer"));
+        assert_eq!(rt.revoke_for_principal("  human:bob "), 2);
+        assert_eq!(rt.revoke_for_principal("human:bob"), 0);
+        assert!(rt.revoke_session_cookie("alice-cookie"));
+        assert_eq!(
+            rt.active_principals(),
+            HashSet::from(["human:carol".to_string()])
+        );
+        let remaining: Vec<String> = lock_or_recover(&rt.mobile_codes).keys().cloned().collect();
+        assert_eq!(remaining, vec!["carol-live".to_string()]);
+    }
 }
