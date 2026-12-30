@@ -174,6 +174,10 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         pure-Rust PostgreSQL `StoreBackend` plugin (`[contracts] store = 1`)
         with multi-tenant `scope` isolation, atomic CAS, `JSONB`+GIN graph &
         ORM storage, advisory-locked migrations, and `LISTEN`/`NOTIFY` push.
+    -   `packages/slack/` (`impromptu_slack`): Opt-in Slack AI App and bot
+        bridge (Socket Mode, optional HMAC-SHA256 Events API webhook, AI
+        Agent/Assistant panel, DMs, channel `@mention` Store thread sync, and
+        Markdown-to-`mrkdwn` chunking).
     -   `packages/gemini/` (`impromptu_gemini`): Peer Gemini Developer API model
         provider plugin (`gemini/*` completions, `gemini_discover`, and typed
         `impromptu_models::wire::CatalogDelta` emission).

@@ -13,7 +13,7 @@ members = [
 exclude = ["packages/imp"]
 
 [workspace.package]
-version = "0.0.2641"
+version = "0.0.2642"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -63,6 +63,7 @@ impromptu_net = { path = "packages/net" }
 impromptu_postgres_store = { path = "packages/postgres_store" }
 impromptu_services = { path = "packages/services" }
 impromptu_skills = { path = "packages/skills" }
+impromptu_slack = { path = "packages/slack" }
 impromptu_store = { path = "packages/store" }
 impromptu_store_http = { path = "packages/store_http" }
 impromptu_swarm = { path = "packages/swarm" }

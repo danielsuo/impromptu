@@ -18,6 +18,7 @@ use impromptu_feedback::FeedbackConfig;
 use impromptu_flywheel::FlywheelConfig;
 use impromptu_fs::{FsWatchConfig, SafeFs};
 use impromptu_github::GithubPluginConfig;
+use impromptu_slack::SlackConfig;
 use impromptu_knowledge::KnowledgeConfig;
 use impromptu_mcp::{McpConfig, McpReconnectConfig};
 use impromptu_gemini::{GeminiConfig, GeminiGroupConfig};
@@ -87,6 +88,7 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "services",
     "shell",
     "skills",
+    "slack",
     "speech2text",
     "store",
     "store_http",
@@ -647,6 +649,11 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_default(&mut errs, &catalog, "plugins.github.enabled", json!(false));
     check_struct_defaults(&mut errs, &catalog, "plugins.github", &gh_def, &["enabled"]);
     check_default(&mut errs, &catalog, "github.repos", json!(gh_def.repos));
+
+    // ── 5c. `slack` ──
+    let slack_def = SlackConfig::default();
+    check_default(&mut errs, &catalog, "plugins.slack.enabled", json!(false));
+    check_struct_defaults(&mut errs, &catalog, "plugins.slack", &slack_def, &["enabled"]);
 
     // ── 6. `gemini` (capability group inside `packages/models`) ──
     let gem_def = GeminiConfig::default();

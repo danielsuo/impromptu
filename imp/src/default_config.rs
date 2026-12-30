@@ -217,6 +217,12 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
         embedded_manifest: include_str!("../../packages/github/plugin.toml"),
         oop_toml: "",
     },
+    #[cfg(feature = "pkg-slack")]
+    DefaultPluginEntry {
+        name: "slack",
+        embedded_manifest: include_str!("../../packages/slack/plugin.toml"),
+        oop_toml: "",
+    },
     #[cfg(feature = "pkg-tasks")]
     DefaultPluginEntry {
         name: "tasks",

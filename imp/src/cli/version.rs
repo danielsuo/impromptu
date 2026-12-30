@@ -504,6 +504,8 @@ pub fn compiled_features(has_ui_backend: bool) -> Vec<String> {
         "pkg-shell",
         #[cfg(feature = "pkg-skills")]
         "pkg-skills",
+        #[cfg(feature = "pkg-slack")]
+        "pkg-slack",
         #[cfg(feature = "pkg-speech2text")]
         "pkg-speech2text",
         #[cfg(feature = "pkg-store")]

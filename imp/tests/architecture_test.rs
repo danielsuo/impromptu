@@ -648,6 +648,7 @@ fn imp_links_builtin_plugins_only_through_builtins_module() {
         "impromptu_net",
         "impromptu_shell",
         "impromptu_skills",
+        "impromptu_slack",
         "impromptu_speech2text",
         "impromptu_store_sqlite",
         "impromptu_tasks",

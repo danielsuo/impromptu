@@ -1,0 +1,172 @@
+name = "slack"
+version = "0.1.0"
+rpc_version = 1
+description = "OSS Slack AI App and bot bridge: native AI Assistant/Agent panel, DMs, channel @mentions, bidirectional Store thread sync, local-first Socket Mode, and optional HMAC-verified Events API webhook."
+default_enabled = false
+cmd = ["impromptu-slack"]
+handshake = true
+handshake_timeout_ms = 15000
+reads_edges = ["replies_to"]
+emits = [
+    "slack.connected",
+    "slack.disconnected",
+    "slack.message.inbound",
+    "slack.message.outbound",
+]
+lifecycle_emits = [
+    "slack.connected",
+    "slack.disconnected",
+    "slack.message.inbound",
+    "slack.message.outbound",
+]
+
+[[groups]]
+name = "slack"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+description = "Bidirectional Slack AI App and bot bridge (Socket Mode, optional Events API webhook, AI Assistant panel, DMs, and @mention thread sync)."
+emits = [
+    "slack.connected",
+    "slack.disconnected",
+    "slack.message.inbound",
+    "slack.message.outbound",
+]
+lifecycle_emits = [
+    "slack.connected",
+    "slack.disconnected",
+    "slack.message.inbound",
+    "slack.message.outbound",
+]
+
+[[sources]]
+name = "slack_bridge"
+description = "Outbound Slack Socket Mode and/or Events API webhook bridged bidirectionally with Impromptu Store threads."
+
+[capabilities]
+allow = ["events.emit", "graph.read", "graph.write"]
+emit_allow = [
+    "slack.connected",
+    "slack.disconnected",
+    "slack.message.inbound",
+    "slack.message.outbound",
+]
+allow_in_subagent = false
+
+[setup]
+docs_url = "https://api.slack.com/apps"
+last_verified = "2026-12-30"
+update_instructions = "Create or update your Slack app from packages/slack/manifest.yaml at https://api.slack.com/apps, reinstall if scopes changed, and rotate tokens via `imp secret set SLACK_BOT_TOKEN --pkg slack` (and SLACK_APP_TOKEN or SLACK_SIGNING_SECRET as needed). Tokens live only in the OS keychain or encrypted 0600 vault, never in config.toml. Revoke retired tokens in Slack App settings."
+
+[[setup.steps]]
+id = "detect"
+kind = "detect"
+title = "Create the Slack app from manifest.yaml"
+body = "Open Slack Apps, choose Create New App -> From a manifest, pick your workspace, and paste packages/slack/manifest.yaml (or fetch it via the slack/manifest RPC). Impromptu checks your OS keychain, encrypted local vault, or environment for existing Slack tokens."
+url = "https://api.slack.com/apps"
+url_label = "Open Slack Apps"
+
+[[setup.steps]]
+id = "bot_token"
+kind = "secret"
+secret_key = "SLACK_BOT_TOKEN"
+title = "Save the Bot User OAuth Token"
+body = "Install the app to your workspace, open OAuth & Permissions, copy the Bot User OAuth Token (xoxb-...), and save it here or run `imp secret set SLACK_BOT_TOKEN --pkg slack`."
+url = "https://api.slack.com/apps"
+url_label = "OAuth & Permissions"
+
+[[setup.steps]]
+id = "app_token"
+kind = "secret"
+secret_key = "SLACK_APP_TOKEN"
+optional = true
+title = "Save the Socket Mode App-Level Token"
+body = "Required for default local-first Socket Mode (no public URL). Under Basic Information -> App-Level Tokens, generate a token with the connections:write scope (xapp-...) and save it via `imp secret set SLACK_APP_TOKEN --pkg slack`. Omit only when transport is set to events_api."
+url = "https://api.slack.com/apps"
+url_label = "App-Level Tokens"
+
+[[setup.steps]]
+id = "signing_secret"
+kind = "secret"
+secret_key = "SLACK_SIGNING_SECRET"
+optional = true
+title = "Save the Events API Signing Secret (optional)"
+body = "Required only when transport is events_api or both. Copy Signing Secret from Basic Information -> App Credentials and save it via `imp secret set SLACK_SIGNING_SECRET --pkg slack`."
+url = "https://api.slack.com/apps"
+url_label = "App Credentials"
+
+[[setup.steps]]
+id = "verify"
+kind = "verify"
+title = "Verify with auth.test and enable"
+body = "Enable [plugins.slack] and run verification (calls Slack auth.test via slack/auth_test and checks ok=true, plus apps.connections.open for SLACK_APP_TOKEN). Then DM @Impromptu or mention it in any joined channel."
+
+[[setup.secrets]]
+key = "SLACK_BOT_TOKEN"
+label = "Slack Bot User OAuth Token"
+env_var = "SLACK_BOT_TOKEN"
+optional = false
+placeholder = "xoxb-..."
+key_prefix = "xoxb-"
+format_hint = "Starts with xoxb- with no spaces or quotes."
+help_url = "https://docs.slack.dev/authentication/tokens/"
+find_instructions = "In your Slack app at api.slack.com/apps, install to your workspace, then open OAuth & Permissions and copy Bot User OAuth Token."
+update_instructions = "Reinstall or regenerate the bot token in Slack, save it via `imp secret set SLACK_BOT_TOKEN --pkg slack`, and revoke the old token. Remove with `imp secret delete SLACK_BOT_TOKEN --pkg slack`."
+validate = { kind = "rpc", method = "slack/auth_test" }
+description = "Bot token used for Slack Web API calls (auth.test, chat.postMessage, assistant.threads.*, and reactions.*). Stored in SecretStore; never written to config.toml or argv."
+
+[[setup.secrets]]
+key = "SLACK_APP_TOKEN"
+label = "Slack App-Level Token (Socket Mode)"
+env_var = "SLACK_APP_TOKEN"
+optional = true
+placeholder = "xapp-..."
+key_prefix = "xapp-"
+format_hint = "Starts with xapp- and requires the connections:write scope."
+help_url = "https://docs.slack.dev/apis/events-api/using-socket-mode/"
+find_instructions = "In your Slack app at api.slack.com/apps, open Basic Information -> App-Level Tokens, click Generate Token and Scopes, add connections:write, and copy the xapp- token."
+update_instructions = "Generate a replacement app-level token with connections:write, save it via `imp secret set SLACK_APP_TOKEN --pkg slack`, and revoke the old token in Slack."
+validate = { kind = "rpc", method = "slack/verify_app_token" }
+description = "App-level token required for Socket Mode (default transport) to call apps.connections.open over an outbound WebSocket with no public URL. Omit only when transport = \"events_api\"."
+
+[[setup.secrets]]
+key = "SLACK_SIGNING_SECRET"
+label = "Slack Signing Secret (Events API)"
+env_var = "SLACK_SIGNING_SECRET"
+optional = true
+placeholder = "32-char hex signing secret"
+format_hint = "Hex string from Slack Basic Information -> App Credentials (no spaces or quotes)."
+help_url = "https://docs.slack.dev/authentication/verifying-requests-from-slack/"
+find_instructions = "In your Slack app at api.slack.com/apps, open Basic Information -> App Credentials and reveal Signing Secret."
+update_instructions = "Regenerate Signing Secret in Slack App Credentials and immediately save it via `imp secret set SLACK_SIGNING_SECRET --pkg slack`."
+description = "Optional HMAC-SHA256 signing secret used to verify X-Slack-Signature headers on the Events API HTTP webhook (required when transport is events_api or both)."
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.slack"
+"x-category" = "plugins"
+"x-title" = "Slack"
+"x-description" = "Slack AI App and bot integration (Socket Mode, optional Events API webhook, AI Assistant panel, DMs, and @mention thread sync)."
+
+[config_schema.properties]
+api_base = { type = "string", minLength = 1, default = "https://slack.com/api", title = "API base URL", description = "Slack Web API base URL (HTTPS required for non-loopback hosts; HTTP allowed only on loopback for local testing).", "x-reload" = "restart", "x-advanced" = true }
+transport = { type = "string", enum = ["socket_mode", "events_api", "both"], default = "socket_mode", title = "Transport mode", description = "Inbound event transport: outbound socket_mode (default, no public URL), events_api HTTP webhook, or both.", "x-reload" = "restart" }
+target_agent = { type = "string", minLength = 1, default = "agent:lead", title = "Target agent", description = "Canonical Impromptu actor or role notified on inbound Slack messages (e.g. agent:lead or role:lead).", "x-reload" = "hot" }
+store_channel = { type = "string", minLength = 1, default = "main", title = "Store channel", description = "Impromptu Store channel receiving bridged Slack threads (without the channel: prefix).", "x-reload" = "hot" }
+allowed_channels = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed channel IDs", description = "Optional allowlist of Slack channel/DM IDs (e.g. C0123..., G0123..., D0123...). Empty allows all joined channels and DMs.", "x-reload" = "hot" }
+allowed_users = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed user IDs", description = "Optional allowlist of Slack user IDs (e.g. U0123...). Empty allows all users in the authenticated workspace.", "x-reload" = "hot" }
+block_external_users = { type = "boolean", default = true, title = "Block external workspace users", description = "Reject events from Slack Connect guests or workspaces whose team ID differs from the authenticated workspace.", "x-reload" = "hot" }
+thinking_status = { type = "string", default = "Thinking...", title = "Thinking status text", description = "Status shown via assistant.threads.setStatus in AI Assistant/DM threads while the agent works (empty disables).", "x-reload" = "hot" }
+ack_reaction = { type = "string", default = "eyes", title = "Channel ack reaction", description = "Optional emoji name (without colons) added to channel messages while the agent works and removed on reply (empty disables).", "x-reload" = "hot" }
+auto_title = { type = "boolean", default = true, title = "Auto-title assistant threads", description = "Set a concise thread title via assistant.threads.setTitle from the first message in an AI Assistant or DM thread.", "x-reload" = "hot" }
+suggested_prompts_title = { type = "string", default = "What can I help you with?", title = "Suggested prompts title", description = "Optional heading sent with assistant.threads.setSuggestedPrompts when an assistant thread opens.", "x-reload" = "hot" }
+suggested_prompts = { type = "array", maxItems = 4, items = { type = "object", additionalProperties = false, required = ["title", "message"], properties = { title = { type = "string", minLength = 1 }, message = { type = "string", minLength = 1 } } }, default = [{ title = "Summarize active work", message = "What tasks and threads are currently active, and what needs my attention?" }, { title = "Investigate an issue", message = "Help me debug an issue and trace its root cause." }, { title = "Kick off a task", message = "Plan and start a new task, delegating to other agents if helpful." }], title = "Suggested prompts", description = "Up to 4 starter prompts shown when a user opens a new Slack AI Assistant thread.", "x-reload" = "hot" }
+events_bind_addr = { type = "string", minLength = 1, default = "127.0.0.1:8787", title = "Events API bind address", description = "Socket address bound by the optional Events API HTTP webhook (used when transport is events_api or both).", "x-reload" = "restart", "x-advanced" = true }
+events_path = { type = "string", minLength = 1, default = "/slack/events", title = "Events API path", description = "HTTP POST route path for the optional Events API webhook (must start with '/').", "x-reload" = "restart", "x-advanced" = true }
+store_poll_interval_ms = { type = "integer", minimum = 50, maximum = 60000, default = 500, title = "Store poll interval (ms)", description = "Interval between outbound Store event scans for replies in linked threads.", "x-reload" = "restart", "x-advanced" = true }
+max_message_chars = { type = "integer", minimum = 200, maximum = 4000, default = 3000, title = "Max Slack message chars", description = "Maximum Unicode scalar length per outbound Slack chat.postMessage chunk (3000 matches Slack section block limits).", "x-reload" = "hot", "x-advanced" = true }
+dedup_capacity = { type = "integer", minimum = 16, maximum = 65536, default = 4096, title = "Event dedup capacity", description = "Maximum entries retained in each bounded in-memory event_id and message-timestamp deduplication cache.", "x-reload" = "restart", "x-advanced" = true }
+reconnect_base_ms = { type = "integer", minimum = 10, maximum = 60000, default = 1000, title = "Reconnect base backoff (ms)", description = "Initial exponential backoff delay before reconnecting Socket Mode after a disconnect or error.", "x-reload" = "restart", "x-advanced" = true }
+reconnect_max_ms = { type = "integer", minimum = 10, maximum = 300000, default = 30000, title = "Reconnect max backoff (ms)", description = "Maximum exponential backoff delay between Socket Mode reconnect attempts.", "x-reload" = "restart", "x-advanced" = true }
+request_timeout_secs = { type = "integer", minimum = 1, maximum = 120, default = 15, title = "Request timeout (s)", description = "Timeout in seconds for Slack Web API HTTP calls and Socket Mode WebSocket connect.", "x-reload" = "restart", "x-advanced" = true }

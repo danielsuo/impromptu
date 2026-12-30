@@ -1,4 +1,4 @@
-//! In-process registration of all 28 first-party OSS plugins over the `core::rpc` boundary.
+//! In-process registration of all 29 first-party OSS plugins over the `core::rpc` boundary.
 //!
 //! Each entry wraps the plugin's existing `serve_io` / `run_plugin_io` entrypoint over a
 //! `tokio::io::duplex` stream so `imp` (and downstream binaries built atop `impromptu`) host
@@ -24,7 +24,7 @@ use impromptu_store::rpc_server as store_sqlite_rpc;
 #[cfg(all(feature = "pkg-store", split_store_sqlite))]
 use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
 
-/// Canonical names of all 28 first-party OSS plugins linked in-process into `impromptu`.
+/// Canonical names of all 29 first-party OSS plugins linked in-process into `impromptu`.
 pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     #[cfg(feature = "pkg-acp")]
     "acp",
@@ -66,6 +66,8 @@ pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     "shell",
     #[cfg(feature = "pkg-skills")]
     "skills",
+    #[cfg(feature = "pkg-slack")]
+    "slack",
     #[cfg(feature = "pkg-store")]
     "store",
     #[cfg(feature = "pkg-swarm")]
@@ -100,7 +102,7 @@ fn launch_cfg_path(launch: &InprocLaunch) -> Option<PathBuf> {
     launch.config_path().or_else(|| resolve_config_path(None))
 }
 
-/// Builds the [`BuiltinEntry`] list for all 28 first-party OSS plugins.
+/// Builds the [`BuiltinEntry`] list for all 29 first-party OSS plugins.
 pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
     vec![
         #[cfg(feature = "pkg-acp")]
@@ -405,6 +407,35 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                 #[cfg(not(feature = "pkg-store"))]
                 {
                     impromptu_skills::plugin::run_plugin_io_with_env(r, w, launch.spec.env).await
+                }
+            },
+        ),
+        #[cfg(feature = "pkg-slack")]
+        BuiltinEntry::new(
+            "slack",
+            "impromptu-slack",
+            Some(include_str!("../../packages/slack/plugin.toml")),
+            |launch, r, w| async move {
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_slack::run_plugin_io_with_env_secrets_and_host(
+                        r,
+                        w,
+                        &launch.spec.env,
+                        launch.spec.scoped_secrets,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_slack::run_plugin_io_with_env_and_secrets(
+                        r,
+                        w,
+                        &launch.spec.env,
+                        launch.spec.scoped_secrets,
+                    )
+                    .await
                 }
             },
         ),
@@ -852,7 +883,7 @@ pub(crate) fn register_net_emit_tool(ctx: &mut impromptu_core::Context) {
     let _ = ctx;
 }
 
-/// Idempotently registers all 28 first-party OSS plugins in `impromptu_core`'s process-wide
+/// Idempotently registers all 29 first-party OSS plugins in `impromptu_core`'s process-wide
 /// in-process built-in registry.
 pub fn register_oss_builtins() {
     static INIT: Once = Once::new();
@@ -1631,6 +1662,8 @@ pub fn register_builtin_graph_schemas(
     impromptu_insights::register_insights_graph_schemas(reg)?;
     #[cfg(feature = "pkg-github")]
     impromptu_github::register_github_graph_schemas(reg)?;
+    #[cfg(feature = "pkg-slack")]
+    impromptu_slack::register_slack_graph_schemas(reg)?;
     #[cfg(feature = "pkg-agents")]
     impromptu_agents::register_agent_graph_schemas(reg)?;
     for kind in [

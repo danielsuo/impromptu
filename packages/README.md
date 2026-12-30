@@ -231,6 +231,13 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     (`plugin.toml`) + `Skills` discovery (`SKILL.md` / `[skills].paths`),
     `BundledSkills`, `SkillsSyncState`, `allowed_tools`, and `Store` sync
     (`sync_plugin_skills`).
+-   **`slack`** (`packages/slack/`): Opt-in (`default_enabled = false`)
+    `plugin.toml` + `Slack` (`impromptu-slack`, `inproc` + `oop`) bridging
+    Slack's AI Agent/Assistant panel, DMs, and channel `@mention` threads
+    bidirectionally with `Store` threads over local-first Socket Mode or an
+    optional HMAC-SHA256 Events API webhook, with `SecretStore`-backed
+    `[setup]` (`slack/auth_test`), `manifest.yaml`, and Markdown-to-`mrkdwn`
+    chunking.
 -   **`speech2text`** (`packages/speech2text/`): Built-in `plugin.toml`
     (`impromptu-speech2text`) and `Speech2Text` plugin owning Omnibox
     streaming voice dictation (non-clobbering Web Speech + `stopOnSend`),

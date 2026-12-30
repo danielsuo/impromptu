@@ -1,0 +1,47 @@
+display_information:
+  name: Impromptu
+  description: Chat with your Impromptu lead agent and swarm directly from Slack DMs, the AI panel, and channel threads.
+  background_color: "#1f2937"
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: Impromptu
+    always_online: false
+  # New Slack AI apps use `agent_view` (`assistant_view` is legacy and deprecated
+  # in February 2027). Maximum 300-char description and 4 suggested prompts.
+  agent_view:
+    agent_description: Talk to your Impromptu lead agent, kick off tasks, and collaborate with your agent swarm from Slack.
+    suggested_prompts:
+      - title: Summarize active work
+        message: What tasks and threads are currently active, and what needs my attention?
+      - title: Investigate an issue
+        message: Help me debug an issue and trace its root cause.
+      - title: Kick off a task
+        message: Plan and start a new task, delegating to other agents if helpful.
+oauth_config:
+  scopes:
+    bot:
+      - assistant:write
+      - app_mentions:read
+      - chat:write
+      - im:history
+      - im:read
+      - im:write
+      - channels:history
+      - groups:history
+      - reactions:write
+settings:
+  event_subscriptions:
+    bot_events:
+      - assistant_thread_started
+      - assistant_thread_context_changed
+      - app_mention
+      - message.im
+      - message.channels
+      - message.groups
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

@@ -436,6 +436,21 @@ l2_ui = "na"
 l3_e2e = ["imp/tests/store_skills_test.rs"]
 
 [[feature]]
+id = "pkg.slack"
+title = "Slack AI App and bot bridge (Socket Mode and Events API)"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/slack", "packages/slack/plugin.toml", "packages/slack/manifest.yaml"]
+owner_ref = "packages/slack"
+[feature.test_layers]
+l1_unit = ["packages/slack/tests/slack_test.rs", "packages/slack/tests/rpc_contract_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
 id = "pkg.speech2text"
 title = "Voice dictation UI block and plugin"
 surface = "plugin"

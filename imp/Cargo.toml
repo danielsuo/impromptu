@@ -34,6 +34,7 @@ default = [
     "pkg-services",
     "pkg-shell",
     "pkg-skills",
+    "pkg-slack",
     "pkg-speech2text",
     "pkg-store",
     "pkg-store-http",
@@ -70,6 +71,7 @@ pkg-postgres-store = ["dep:impromptu_postgres_store"]
 pkg-services = ["dep:impromptu_services"]
 pkg-shell = ["dep:impromptu_shell"]
 pkg-skills = ["dep:impromptu_skills"]
+pkg-slack = ["dep:impromptu_slack"]
 # Asset-only embedded UI bundle for packages/speech2text (server crate stays unlinked).
 pkg-speech2text = []
 pkg-store = ["dep:impromptu_store"]
@@ -292,6 +294,7 @@ impromptu_postgres_store = { workspace = true, optional = true }
 impromptu_services = { workspace = true, optional = true }
 impromptu_shell = { workspace = true, optional = true }
 impromptu_skills = { workspace = true, optional = true }
+impromptu_slack = { workspace = true, optional = true }
 impromptu_store = { workspace = true, features = ["sqlite"], optional = true }
 impromptu_store_http = { workspace = true, optional = true }
 impromptu_swarm = { workspace = true, features = ["store"], optional = true }
@@ -326,6 +329,7 @@ impromptu_flywheel.workspace = true
 impromptu_github.workspace = true
 impromptu_knowledge.workspace = true
 impromptu_skills.workspace = true
+impromptu_slack.workspace = true
 impromptu_tasks.workspace = true
 impromptu_ui.workspace = true
 impromptu_ui_assets.workspace = true
