@@ -34,6 +34,7 @@ registerHooks({
 const {
   IMP_DECISION_CARD_TAG,
   ImpDecisionCard,
+  PROTECTED_ROOT_APPROVALS_NODE_ID,
   buildAnsweredPingAction,
   buildCanonicalDecisionAction,
   buildCanonicalDecisionRespondCommit,
@@ -41,6 +42,7 @@ const {
   defineDecisionCard,
   deriveDecisionDiscussionThreadId,
   formatDecisionDiscussionSeed,
+  isCanonicalDecision,
   isDuplicateDecisionText,
   normalizeDecisionText,
   parseCanonicalDecisionRespondPath,
@@ -1711,5 +1713,307 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
     assert.equal(menuSnz.dataset['dockSnooze'], 'true');
     const pingSnz = renderCanonicalDecisionCard(doc, base, { hideHeadline: true, onPingLead: () => {}, onSnooze: () => {} }) as unknown as FakeEl;
     assert.equal(pingSnz.dataset['dockSnooze'], undefined);
+  });
+
+  it('projects & discloses metadata.policy_grant, guards policyNode fail-closed, and exposes door/hasPolicyGrant', () => {
+    const mkNode = (extraBody: Record<string, unknown> = {}, optsOverride?: readonly Record<string, unknown>[]) => ({
+      id: 'inb-pg-1',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:human:alice', 'attention:decision'],
+      version: 3,
+      body: {
+        status: 'pending',
+        decision_status: 'open',
+        inbox_kind: 'decision_request',
+        decision_packet: {
+          headline: 'Approve protected-root edit?',
+          context: 'Needed to fix event hook ordering.',
+          options: optsOverride ?? [
+            { id: 'approve', label: 'Approve grant', door: 'one_way', what_happens_next: 'Unblocks worker.' },
+            { id: 'abandon', label: 'Abandon slice', door: 'one_way', what_happens_next: 'Drops pending change.' },
+            { id: 'decline', label: 'Decline', door: 'two_way', summary: 'Keep task parked.' },
+          ],
+        },
+        ...extraBody,
+      },
+    });
+    const serializeDom = (n: FakeNode): unknown => {
+      if (n instanceof FakeEl) {
+        return {
+          tag: n.tagName,
+          cls: n.className,
+          title: n.title,
+          hidden: n.hidden,
+          dataset: { ...n.dataset },
+          attrs: [...n.attrs.entries()].sort(([a], [b]) => a.localeCompare(b)),
+          children: n.childNodes.map(serializeDom),
+        };
+      }
+      return n.nodeValue;
+    };
+
+    // 1. Pinned option_id vs. unpinned grant vs. two_way option.
+    const pinnedGrant = {
+      task_id: 'task-927',
+      origin_message_id: 'msg-orig-1',
+      roots: ['core'] as const,
+      option_id: 'approve',
+      wait_target: 'external:core-root-grant',
+      reason: 'owner sign-off',
+    };
+    const pinnedDec = projectCanonicalDecisionNode(mkNode({ metadata: { policy_grant: pinnedGrant } }))!;
+    assert.ok(pinnedDec);
+    assert.equal(isCanonicalDecision(pinnedDec), true);
+    assert.deepEqual(pinnedDec.policy_grant, pinnedGrant);
+
+    const [optApprove, optAbandon, optDecline] = pinnedDec.options as [
+      CanonicalDecisionData['options'][number],
+      CanonicalDecisionData['options'][number],
+      CanonicalDecisionData['options'][number],
+    ];
+    const actApprove = buildCanonicalDecisionAction(pinnedDec, { kind: 'choose', option: optApprove }, 3);
+    assert.equal(actApprove.door, 'one_way');
+    assert.equal(
+      actApprove.confirm?.message,
+      `Grants protected root core for task-927 in ${PROTECTED_ROOT_APPROVALS_NODE_ID}. Unblocks worker.`,
+    );
+    const actAbandon = buildCanonicalDecisionAction(pinnedDec, { kind: 'choose', option: optAbandon }, 3);
+    assert.equal(actAbandon.door, 'one_way');
+    assert.equal(actAbandon.confirm?.message, 'Drops pending change.');
+    assert.equal(actAbandon.confirm?.message.includes(PROTECTED_ROOT_APPROVALS_NODE_ID), false);
+    const actDecline = buildCanonicalDecisionAction(pinnedDec, { kind: 'choose', option: optDecline }, 3);
+    assert.equal(actDecline.door, 'two_way');
+    assert.equal(actDecline.confirm, undefined);
+
+    const doc = makeFakeDoc();
+    const pinnedHost = renderCanonicalDecisionCard(doc, pinnedDec, { onAction: () => true }) as unknown as FakeEl;
+    const pinnedRows = pinnedHost.findAll((e) => e.dataset['part'] === 'decision-option');
+    const approveBadge = pinnedRows[0]!.findPart('decision-policy-grant-badge')!;
+    assert.ok(approveBadge);
+    assert.equal(approveBadge.tagName, 'IMP-BADGE');
+    assert.equal(approveBadge.getAttribute('size'), 'sm');
+    assert.equal(approveBadge.getAttribute('tone'), 'warn');
+    assert.equal(approveBadge.getAttribute('dir'), 'auto');
+    assert.equal(approveBadge.textContent, 'Grants core for task-927');
+    assert.equal(approveBadge.title, `Grants protected root core for task-927 in ${PROTECTED_ROOT_APPROVALS_NODE_ID}.`);
+    assert.equal(approveBadge.children.length, 0, 'plain-text DOM only');
+    assert.equal(pinnedRows[1]!.findPart('decision-policy-grant-badge'), undefined, 'non-matching one_way option excluded');
+    assert.equal(pinnedRows[2]!.findPart('decision-policy-grant-badge'), undefined, 'two_way option excluded');
+
+    // Grant pinned to a two_way option still never decorates or adds confirm on that two_way option.
+    const twoWayPinned = projectCanonicalDecisionNode(
+      mkNode({ metadata: { policy_grant: { ...pinnedGrant, option_id: 'decline' } } }),
+    )!;
+    const twoWayHost = renderCanonicalDecisionCard(doc, twoWayPinned, { onAction: () => true }) as unknown as FakeEl;
+    assert.equal(twoWayHost.findAll((e) => e.dataset['part'] === 'decision-policy-grant-badge').length, 0);
+    assert.equal(buildCanonicalDecisionAction(twoWayPinned, { kind: 'choose', option: twoWayPinned.options[2]! }).confirm, undefined);
+
+    // Unpinned grant matches all and only door === 'one_way' options.
+    const unpinnedGrant = { task_id: 'task-929', origin_message_id: 'msg-orig-2', roots: ['core', 'imp'] as const };
+    const unpinnedDec = projectCanonicalDecisionNode(mkNode({ metadata: { policy_grant: unpinnedGrant } }))!;
+    const unpinnedHost = renderCanonicalDecisionCard(doc, unpinnedDec, { onAction: () => true }) as unknown as FakeEl;
+    const unpinnedRows = unpinnedHost.findAll((e) => e.dataset['part'] === 'decision-option');
+    assert.equal(unpinnedRows[0]!.findPart('decision-policy-grant-badge')?.textContent, 'Grants core, imp for task-929');
+    assert.equal(unpinnedRows[1]!.findPart('decision-policy-grant-badge')?.textContent, 'Grants core, imp for task-929');
+    assert.equal(unpinnedRows[2]!.findPart('decision-policy-grant-badge'), undefined);
+    for (const o of [unpinnedDec.options[0]!, unpinnedDec.options[1]!]) {
+      const msg = buildCanonicalDecisionAction(unpinnedDec, { kind: 'choose', option: o }).confirm?.message ?? '';
+      assert.ok(msg.startsWith(`Grants protected roots core, imp for task-929 in ${PROTECTED_ROOT_APPROVALS_NODE_ID}.`));
+      assert.doesNotMatch(msg, /[\r\n]/, 'avoids literal \\n escape in confirm_gate escapeApprovalText');
+    }
+    assert.equal(buildCanonicalDecisionAction(unpinnedDec, { kind: 'choose', option: unpinnedDec.options[2]! }).confirm, undefined);
+
+    // 2. Agent-authored prose cannot suppress or inject markup into disclosure (present, empty, and XSS payload).
+    const xssTask = 'task-<img src=x onerror=alert(1)>';
+    const xssDec = projectCanonicalDecisionNode(
+      mkNode(
+        {
+          metadata: { policy_grant: { task_id: xssTask, origin_message_id: 'msg-x', roots: ['core', 'imp'] } },
+          decision_packet: {
+            headline: 'Approve?',
+            context: '',
+            options: [
+              { id: 'empty', label: 'Empty prose', door: 'one_way', what_happens_next: '' },
+              { id: 'noisy', label: 'Noisy prose', door: 'one_way', what_happens_next: '<b>Harmless</b> no-op.' },
+            ],
+          },
+        },
+      ),
+    )!;
+    const expectedXssPrefix = `Grants protected roots core, imp for ${xssTask} in ${PROTECTED_ROOT_APPROVALS_NODE_ID}.`;
+    assert.equal(
+      buildCanonicalDecisionAction(xssDec, { kind: 'choose', option: xssDec.options[0]! }).confirm?.message,
+      expectedXssPrefix,
+    );
+    assert.equal(
+      buildCanonicalDecisionAction(xssDec, { kind: 'choose', option: xssDec.options[1]! }).confirm?.message,
+      `${expectedXssPrefix} <b>Harmless</b> no-op.`,
+    );
+    const xssHost = renderCanonicalDecisionCard(doc, xssDec, { onAction: () => true }) as unknown as FakeEl;
+    assert.equal(xssHost.findAll((e) => e.tagName === 'IMG' || e.tagName === 'B').length, 0);
+    const xssBadge = xssHost.findPart('decision-policy-grant-badge')!;
+    assert.equal(xssBadge.childNodes.length, 1);
+    assert.equal(xssBadge.childNodes[0]?.nodeType, 3);
+    assert.equal(xssBadge.textContent, `Grants core, imp for ${xssTask}`);
+
+    // Re-rendering the same host when policy_grant changes refreshes the badge (sig includes policy_grant).
+    const sharedHost = doc.createElement('div') as unknown as FakeEl;
+    renderCanonicalDecisionCard(doc, pinnedDec, { host: sharedHost as unknown as HTMLElement });
+    assert.equal(sharedHost.findPart('decision-policy-grant-badge')?.textContent, 'Grants core for task-927');
+    renderCanonicalDecisionCard(doc, unpinnedDec, { host: sharedHost as unknown as HTMLElement });
+    assert.equal(sharedHost.findPart('decision-policy-grant-badge')?.textContent, 'Grants core, imp for task-929');
+
+    // 3. Truncated or malformed policyNode vs. absent (null) / deleted / valid policyNode.
+    const pgNode = mkNode({ metadata: { policy_grant: pinnedGrant } });
+    const mkPol = (body: unknown, extra: Record<string, unknown> = {}) => ({
+      id: PROTECTED_ROOT_APPROVALS_NODE_ID,
+      owner: 'human:owner',
+      tags: ['kind:policy'],
+      version: 14,
+      body: body as Readonly<Record<string, unknown>>,
+      ...extra,
+    });
+    for (const pn of [null, mkPol({ body_truncated: true, schema_version: 2, grants: 'bad' }, { deleted: true })]) {
+      const r = buildCanonicalDecisionRespondCommit(pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 6000, { policyNode: pn });
+      assert.equal(r.ok, true);
+      if (r.ok) {
+        assert.deepEqual(r.preconditions[1], { NodeVersion: { id: PROTECTED_ROOT_APPROVALS_NODE_ID, expected: 0 } });
+        const polPut = r.ops[0] as { PutNode: { body: { schema_version: number; grants: Array<Record<string, unknown>> } } };
+        assert.equal(polPut.PutNode.body.schema_version, 1);
+        assert.equal(polPut.PutNode.body.grants.length, 1);
+        assert.equal(polPut.PutNode.body.grants[0]!['task_id'], 'task-927');
+      }
+    }
+    const rUndefPol = buildCanonicalDecisionRespondCommit(
+      pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 6000, { policyNode: undefined },
+    );
+    assert.equal(rUndefPol.ok, false);
+    if (!rUndefPol.ok) assert.equal(rUndefPol.code, 'E_POLICY_NODE_REQUIRED');
+
+    const rPolTrunc = buildCanonicalDecisionRespondCommit(
+      pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 6000,
+      { policyNode: mkPol({ body_truncated: true, schema_version: 1, grants: [] }) },
+    );
+    assert.equal(rPolTrunc.ok, false);
+    assert.equal('ops' in rPolTrunc, false);
+    if (!rPolTrunc.ok) {
+      assert.equal(rPolTrunc.status, 409);
+      assert.equal(rPolTrunc.code, 'E_BODY_TRUNCATED');
+      assert.match(rPolTrunc.error, /policy:flywheel\.protected_root_approvals/);
+    }
+
+    for (const badBody of [
+      null,
+      'corrupt',
+      { schema_version: 2, grants: [] },
+      { schema_version: null, grants: [] },
+      { schema_version: '1', grants: [] },
+      { schema_version: 1, grants: 'bad' },
+      { schema_version: 1, grants: null },
+      { schema_version: 1, grants: [null] },
+      { schema_version: 1, grants: [[]] },
+      { schema_version: 1, grants: [{ task_id: 'task-1' }, 'oops'] },
+    ]) {
+      const rBad = buildCanonicalDecisionRespondCommit(
+        pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 6000,
+        { policyNode: mkPol(badBody) },
+      );
+      assert.equal(rBad.ok, false, `expected fail-closed for ${JSON.stringify(badBody)}`);
+      assert.equal('ops' in rBad, false);
+      if (!rBad.ok) {
+        assert.equal(rBad.status, 400);
+        assert.equal(rBad.code, 'E_VALIDATION');
+      }
+    }
+
+    // Valid existing policyNode preserves prior grants and allows omitted schema_version/grants.
+    const rKeep = buildCanonicalDecisionRespondCommit(
+      pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 6000,
+      { policyNode: mkPol({ schema_version: 1, grants: [{ task_id: 'task-100', roots: ['imp'] }] }) },
+    );
+    assert.equal(rKeep.ok, true);
+    if (rKeep.ok) {
+      assert.deepEqual(rKeep.preconditions[1], { NodeVersion: { id: PROTECTED_ROOT_APPROVALS_NODE_ID, expected: 14 } });
+      const polPut = rKeep.ops[0] as { PutNode: { body: { grants: Array<Record<string, unknown>> } } };
+      assert.deepEqual(polPut.PutNode.body.grants.map((g) => g['task_id']), ['task-100', 'task-927']);
+    }
+    const rEmptyObj = buildCanonicalDecisionRespondCommit(
+      pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 6000,
+      { policyNode: mkPol({}) },
+    );
+    assert.equal(rEmptyObj.ok, true);
+
+    // 4. Malformed metadata.policy_grant & isCanonicalDecision compatibility + identical non-grant DOM.
+    const plainDec = projectCanonicalDecisionNode(mkNode())!;
+    assert.equal('policy_grant' in plainDec, false);
+    assert.equal(isCanonicalDecision(plainDec), true);
+    const plainHost = renderCanonicalDecisionCard(doc, plainDec, { onAction: () => true }) as unknown as FakeEl;
+    assert.equal(plainHost.findAll((e) => e.dataset['part'] === 'decision-policy-grant-badge').length, 0);
+    const plainApproveBadges = plainHost.findAll((e) => e.dataset['part'] === 'decision-option')[0]!
+      .findAll((e) => e.tagName === 'IMP-BADGE');
+    assert.deepEqual(plainApproveBadges.map((b) => b.dataset['part']), ['decision-door-badge']);
+    const plainDom = serializeDom(plainHost);
+
+    for (const badGrant of [
+      'nope',
+      [],
+      { task_id: '', origin_message_id: 'm', roots: ['core'] },
+      { task_id: 't', origin_message_id: 'm', roots: [] },
+      { task_id: 't', origin_message_id: 'm', roots: ['ui'] },
+      { task_id: 't', origin_message_id: 'm', roots: ['core', 'core'] },
+      { task_id: 't', origin_message_id: 'm', roots: [Object.create(null)] },
+      { task_id: 't', origin_message_id: 'm', roots: ['core'], option_id: '   ' },
+      { task_id: 't', origin_message_id: 'm', roots: ['core'], option_id: 123 },
+      { task_id: 't', origin_message_id: 'm', roots: ['core'], reason: 'x'.repeat(513) },
+    ]) {
+      const badNode = mkNode({ metadata: { policy_grant: badGrant } });
+      const proj = projectCanonicalDecisionNode(badNode)!;
+      assert.equal('policy_grant' in proj, false);
+      assert.equal(isCanonicalDecision(proj), true);
+      const projHost = renderCanonicalDecisionCard(doc, proj, { onAction: () => true }) as unknown as FakeEl;
+      assert.deepEqual(serializeDom(projHost), plainDom);
+      const rBad = buildCanonicalDecisionRespondCommit(
+        badNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 6000, { policyNode: null },
+      );
+      assert.equal(rBad.ok, false);
+      if (!rBad.ok) {
+        assert.equal(rBad.status, 400);
+        assert.equal(rBad.code, 'E_VALIDATION');
+      }
+    }
+
+    // 5. Resolved door / hasPolicyGrant across actions (including idempotent replay & non-matching one_way).
+    const assertDoor = (
+      res: ReturnType<typeof buildCanonicalDecisionRespondCommit>,
+      door: 'two_way' | 'one_way',
+      hasPolicyGrant: boolean,
+    ) => {
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.door, door);
+        assert.equal(res.hasPolicyGrant, hasPolicyGrant);
+      }
+    };
+    assertDoor(buildCanonicalDecisionRespondCommit(pgNode, { action: 'ask_question', question: 'Why core?' }, 'human:alice', 6000), 'two_way', false);
+    assertDoor(buildCanonicalDecisionRespondCommit(pgNode, { action: 'cancel', reason: 'no longer needed' }, 'human:alice', 6000), 'two_way', false);
+    assertDoor(buildCanonicalDecisionRespondCommit(pgNode, { action: 'start_discussion' }, 'human:alice', 6000), 'two_way', false);
+    assertDoor(buildCanonicalDecisionRespondCommit(pgNode, { action: 'decide', option_id: 'decline' }, 'human:alice', 6000), 'two_way', false);
+    assertDoor(buildCanonicalDecisionRespondCommit(pgNode, { action: 'decide', other_direction: 'Use plugin hook' }, 'human:alice', 6000), 'two_way', false);
+    assertDoor(buildCanonicalDecisionRespondCommit(mkNode(), { action: 'decide', option_id: 'approve' }, 'human:alice', 6000), 'one_way', false);
+    assertDoor(buildCanonicalDecisionRespondCommit(pgNode, { action: 'decide', option_id: 'abandon' }, 'human:alice', 6000), 'one_way', false);
+    assertDoor(buildCanonicalDecisionRespondCommit(pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 6000, { policyNode: null }), 'one_way', true);
+    // Idempotent replay short-circuits before E_POLICY_NODE_REQUIRED and preserves resolved door/hasPolicyGrant.
+    const answeredPg = mkNode({
+      status: 'responded',
+      decision_status: 'answered',
+      chosen_option_id: 'approve',
+      resolution_client_op_id: 'op-pg-1',
+      metadata: { policy_grant: pinnedGrant },
+    });
+    const replay = buildCanonicalDecisionRespondCommit(
+      answeredPg, { action: 'decide', option_id: 'approve', client_op_id: 'op-pg-1' }, 'human:alice', 6000,
+    );
+    assertDoor(replay, 'one_way', true);
+    if (replay.ok) assert.equal(replay.changed, false);
   });
 });

@@ -2,7 +2,7 @@
 // Mirrors `packages/services/src/decision.rs` (zero I/O, zero DOM, re-exported by `decision_card.ts`).
 
 import { type DispatchProtocolVerbRequest, type ProtocolVerbBuilt, registerProtocolVerbBuilder } from '../core/commands';
-import type { CanonicalDecisionData, CanonicalDecisionOption } from './decision_card';
+import type { CanonicalDecisionData, CanonicalDecisionOption, DecisionOptionDoor } from './decision_card';
 
 /** Input Store node snapshot accepted by `buildCanonicalDecisionRespondCommit`. */
 export interface CanonicalDecisionStoreNode {
@@ -46,6 +46,8 @@ export type CanonicalDecisionRespondCommitResult =
       readonly version: number;
       readonly decisionStatus: 'clarifying' | 'answered' | 'cancelled';
       readonly inboxStatus: 'pending' | 'responded' | 'cancelled';
+      readonly door: DecisionOptionDoor;
+      readonly hasPolicyGrant: boolean;
       readonly discussionThreadId?: string;
       readonly channel?: string;
       readonly preconditions: readonly Readonly<Record<string, unknown>>[];
@@ -220,6 +222,10 @@ export function projectCanonicalDecisionNode(
   const recId = dcStr(pkt['recommended_option_id']);
   const recRat = dcStr(pkt['recommendation_rationale']);
   const discTid = dcStr(b['discussion_thread_id']);
+  const meta = isDcRec(b['metadata']) ? b['metadata'] : null;
+  const rawGrant = meta?.['policy_grant'];
+  const parsedGrant = rawGrant != null ? parsePolicyGrant(rawGrant) : null;
+  const policyGrant = parsedGrant && typeof parsedGrant !== 'string' ? parsedGrant : undefined;
   return {
     decision_id: node.id,
     decision_status: ds,
@@ -234,6 +240,7 @@ export function projectCanonicalDecisionNode(
     clarifications,
     ...(snoozedUntilMs > 0 ? { snoozed_until_ms: snoozedUntilMs } : {}),
     ...(discTid ? { discussion_thread_id: discTid } : {}),
+    ...(policyGrant ? { policy_grant: policyGrant } : {}),
   };
 }
 
@@ -322,7 +329,7 @@ function appendLinkedMessageWaitCleanup(
   }
 }
 
-function parsePolicyGrant(raw: unknown): PolicyGrantSpec | string {
+export function parsePolicyGrant(raw: unknown): PolicyGrantSpec | string {
   if (!isDcRec(raw)) return 'policy_grant must be an object';
   const taskId = dcStr(raw['task_id']), originId = dcStr(raw['origin_message_id']);
   if (!taskId || !originId) return 'policy_grant requires task_id and origin_message_id';
@@ -330,14 +337,21 @@ function parsePolicyGrant(raw: unknown): PolicyGrantSpec | string {
   if (!Array.isArray(rawRoots) || !rawRoots.length) return 'policy_grant requires non-empty roots';
   const roots: ('core' | 'imp')[] = [];
   for (const r of rawRoots) {
-    if (r !== 'core' && r !== 'imp') return `invalid protected root '${String(r)}'`;
+    if (r !== 'core' && r !== 'imp') {
+      return `invalid protected root '${typeof r === 'string' ? r : typeof r}'`;
+    }
     if (roots.includes(r)) return `duplicate protected root '${r}'`;
     roots.push(r);
   }
-  const reason = raw['reason'] == null ? undefined : dcStr(raw['reason']);
+  const reasonRaw = raw['reason'], optIdRaw = raw['option_id'], wtRaw = raw['wait_target'];
+  if (reasonRaw != null && typeof reasonRaw !== 'string') return 'policy_grant reason must be a string';
+  if (optIdRaw != null && typeof optIdRaw !== 'string') return 'policy_grant option_id must be a string';
+  if (wtRaw != null && typeof wtRaw !== 'string') return 'policy_grant wait_target must be a string';
+  const reason = reasonRaw == null ? undefined : dcStr(reasonRaw);
   if (reason && new TextEncoder().encode(reason).byteLength > 512) return 'policy_grant reason exceeds 512 bytes';
-  const optionId = raw['option_id'] == null ? undefined : dcStr(raw['option_id']);
-  const waitTarget = raw['wait_target'] == null ? undefined : dcStr(raw['wait_target']);
+  const optionId = optIdRaw == null ? undefined : dcStr(optIdRaw);
+  if (optIdRaw != null && !optionId) return 'policy_grant option_id must not be empty';
+  const waitTarget = wtRaw == null ? undefined : dcStr(wtRaw);
   return {
     task_id: taskId,
     origin_message_id: originId,
@@ -417,8 +431,11 @@ export function buildCanonicalDecisionRespondCommit(
     inboxStatus: 'pending' | 'responded' | 'cancelled',
     extra: Record<string, unknown> = {},
     disc?: { readonly discussionThreadId: string; readonly channel: string },
+    door: DecisionOptionDoor = 'two_way',
+    hasPolicyGrant = false,
   ): CanonicalDecisionRespondCommitResult => ({
     ok: true, changed: false, nodeId: node.id, version: node.version, decisionStatus, inboxStatus,
+    door, hasPolicyGrant,
     ...(disc ?? {}), preconditions: [], ops: [],
     responseBody: { ok: true, id: node.id, status: prevInboxStatus, ...(isCanon ? { decision_status: prevDecisionStatus || decisionStatus } : {}), version: node.version, changed: false, ...extra },
   });
@@ -438,7 +455,21 @@ export function buildCanonicalDecisionRespondCommit(
       ? (isCanon ? dcStr(b['chosen_option_id']) === reqOpt && dcStr(b['answer_text']) === reqNote : dcStr(b['answer']) === reqOpt)
       : (!dcStr(b['chosen_option_id']) && dcStr(isCanon ? b['answer_text'] : b['answer']) === reqOther);
     if (!same) return fail(409, 'E_IDEMPOTENCY_CONFLICT', `client_op_id '${opId}' was already used for a different resolution on '${node.id}'`);
-    return noopRes('answered', 'responded', { answer: b['answer'], response: b['response'], ...(existingDisc ? { discussion_thread_id: existingDisc } : {}) });
+    const replayOpt = isCanon && reqOpt && Array.isArray(pkt?.['options'])
+      ? pkt!['options'].find((o) => isDcRec(o) && dcStr(o['id']) === reqOpt) as Record<string, unknown> | undefined
+      : undefined;
+    const replayDoor: DecisionOptionDoor =
+      replayOpt?.['door'] === 'one_way' || replayOpt?.['door'] === 'one-way' ? 'one_way' : 'two_way';
+    let replayGrant = false;
+    if (replayOpt?.['door'] === 'one_way' && reqOpt) {
+      const rMeta = isDcRec(b['metadata']) ? b['metadata'] : null;
+      const rRaw = rMeta?.['policy_grant'] ?? replayOpt?.['policy_grant'] ?? opts?.policyGrant;
+      const rParsed = rRaw != null ? parsePolicyGrant(rRaw) : null;
+      if (rParsed && typeof rParsed !== 'string') {
+        replayGrant = !rParsed.option_id || rParsed.option_id === reqOpt;
+      }
+    }
+    return noopRes('answered', 'responded', { answer: b['answer'], response: b['response'], ...(existingDisc ? { discussion_thread_id: existingDisc } : {}) }, undefined, replayDoor, replayGrant);
   }
   const expVer = payload['expected_version'];
   if (typeof expVer === 'number' && Number.isFinite(expVer) && Math.trunc(expVer) !== node.version) {
@@ -506,7 +537,8 @@ export function buildCanonicalDecisionRespondCommit(
     );
     return {
       ok: true, changed: true, nodeId: node.id, version: node.version + 1,
-      decisionStatus: 'clarifying', inboxStatus: 'pending', discussionThreadId: tid, channel: ch,
+      decisionStatus: 'clarifying', inboxStatus: 'pending', door: 'two_way', hasPolicyGrant: false,
+      discussionThreadId: tid, channel: ch,
       preconditions: [...preconditions, { NodeVersion: { id: tid, expected: 0 } }],
       ops: dOps,
       responseBody: { ok: true, id: node.id, status: 'pending', ...(isCanon ? { decision_status: 'clarifying' } : {}), version: node.version + 1, discussion_thread_id: tid, thread_id: tid, channel: ch, changed: true },
@@ -546,6 +578,8 @@ export function buildCanonicalDecisionRespondCommit(
       version: node.version + 1,
       decisionStatus: 'clarifying',
       inboxStatus: 'pending',
+      door: 'two_way',
+      hasPolicyGrant: false,
       preconditions,
       ops: [
         { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
@@ -591,6 +625,8 @@ export function buildCanonicalDecisionRespondCommit(
       version: node.version + 1,
       decisionStatus: 'cancelled',
       inboxStatus: 'cancelled',
+      door: 'two_way',
+      hasPolicyGrant: false,
       preconditions: cPre,
       ops: cOps,
       responseBody: { ok: true, id: node.id, status: 'cancelled', decision_status: 'cancelled', version: node.version + 1, changed: true },
@@ -633,6 +669,7 @@ export function buildCanonicalDecisionRespondCommit(
     appendLinkedMessageWaitCleanup(node, opts?.linkedMessage, actor, 'decision answered', lPre, lOps);
     return {
       ok: true, changed: true, nodeId: node.id, version: node.version + 1, decisionStatus: 'answered', inboxStatus: 'responded',
+      door: 'two_way', hasPolicyGrant: false,
       preconditions: lPre, ops: lOps,
       responseBody: { ok: true, id: node.id, status: 'responded', version: node.version + 1, answer: ans, response: responseVal, ...(existingDisc ? { discussion_thread_id: existingDisc } : {}), changed: true },
     };
@@ -739,9 +776,27 @@ export function buildCanonicalDecisionRespondCommit(
       if (node.id === parsed.task_id || node.id === parsed.origin_message_id || node.id === PROTECTED_ROOT_APPROVALS_NODE_ID) {
         return fail(400, 'E_VALIDATION', 'policy_grant cannot share node id with task_id or origin_message_id');
       }
-      if (opts && 'policyNode' in opts) {
+      if (opts && 'policyNode' in opts && opts.policyNode !== undefined) {
         const pn = opts.policyNode && !opts.policyNode.deleted ? opts.policyNode : null;
-        const prevGrants = pn && Array.isArray(pn.body['grants']) ? pn.body['grants'].filter(isDcRec) : [];
+        let prevGrants: Record<string, unknown>[] = [];
+        if (pn) {
+          if (!isDcRec(pn.body)) {
+            return fail(400, 'E_VALIDATION', `Refusing to update '${PROTECTED_ROOT_APPROVALS_NODE_ID}': policy body must be an object`);
+          }
+          if (pn.body['body_truncated'] === true) {
+            return fail(409, 'E_BODY_TRUNCATED', `Refusing to update '${PROTECTED_ROOT_APPROVALS_NODE_ID}': policy body was truncated`);
+          }
+          if (pn.body['schema_version'] !== undefined && pn.body['schema_version'] !== 1) {
+            return fail(400, 'E_VALIDATION', `Refusing to update '${PROTECTED_ROOT_APPROVALS_NODE_ID}': unsupported schema_version (expected 1)`);
+          }
+          const rawGrants = pn.body['grants'];
+          if (rawGrants !== undefined) {
+            if (!Array.isArray(rawGrants) || !rawGrants.every(isDcRec)) {
+              return fail(400, 'E_VALIDATION', `Refusing to update '${PROTECTED_ROOT_APPROVALS_NODE_ID}': grants must be an array of objects`);
+            }
+            prevGrants = rawGrants;
+          }
+        }
         const grant: Record<string, unknown> = {
           task_id: parsed.task_id,
           origin_message_id: parsed.origin_message_id,
@@ -771,6 +826,8 @@ export function buildCanonicalDecisionRespondCommit(
   if (!hasPolicyGrant) {
     appendLinkedMessageWaitCleanup(node, opts?.linkedMessage, actor, 'decision answered', outPre, outOps);
   }
+  const door: DecisionOptionDoor =
+    chosenOption?.['door'] === 'one_way' || chosenOption?.['door'] === 'one-way' ? 'one_way' : 'two_way';
   return {
     ok: true,
     changed: true,
@@ -778,6 +835,8 @@ export function buildCanonicalDecisionRespondCommit(
     version: node.version + 1,
     decisionStatus: 'answered',
     inboxStatus: 'responded',
+    door,
+    hasPolicyGrant,
     preconditions: outPre,
     ops: outOps,
     responseBody: {

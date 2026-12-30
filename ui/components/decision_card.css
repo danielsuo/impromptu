@@ -1129,7 +1129,21 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--imp-space-1);
-    flex: none;
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+
+    & > imp-badge.imp-decision-card-badge.imp-decision-card-grant-badge {
+      max-inline-size: 100%;
+      min-inline-size: 0;
+      padding-inline: var(--imp-space-2);
+      border-radius: var(--imp-radius-md);
+      font-size: var(--imp-fs-2xs);
+      white-space: normal;
+      overflow-wrap: anywhere;
+      unicode-bidi: isolate;
+      box-sizing: border-box;
+    }
   }
 
   .imp-decision-card-option-text {

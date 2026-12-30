@@ -1,6 +1,11 @@
 // <imp-decision-card> — Shared lazy Light-DOM decision/triage card primitive and pure DOM helpers.
 
-import { deriveDecisionDiscussionThreadId } from './decision_commit';
+import {
+  PROTECTED_ROOT_APPROVALS_NODE_ID,
+  type PolicyGrantSpec,
+  deriveDecisionDiscussionThreadId,
+  parsePolicyGrant,
+} from './decision_commit';
 import {
   type DictationTargetRegistration,
   OMNIBOX_SEND_ICON,
@@ -302,6 +307,7 @@ export interface CanonicalDecisionData {
   readonly chosen_option_label?: string;
   readonly answer_text?: string;
   readonly close_reason?: string;
+  readonly policy_grant?: PolicyGrantSpec;
 }
 
 export interface DecisionSnoozePreset {
@@ -530,6 +536,25 @@ export function readDecisionExpectedVersion(
   return undefined;
 }
 
+function policyGrantApplies(g: PolicyGrantSpec, opt: CanonicalDecisionOption): boolean {
+  return opt.door === 'one_way' && (!g.option_id || g.option_id === dcStr(opt.id));
+}
+
+function matchingPolicyGrant(
+  decision: CanonicalDecisionData,
+  opt: CanonicalDecisionOption,
+): PolicyGrantSpec | null {
+  if (opt.door !== 'one_way' || decision.policy_grant == null) return null;
+  const parsed = parsePolicyGrant(decision.policy_grant);
+  return typeof parsed !== 'string' && policyGrantApplies(parsed, opt) ? parsed : null;
+}
+
+function formatPolicyGrantDisclosure(g: PolicyGrantSpec): string {
+  const roots = g.roots.join(', ');
+  const noun = g.roots.length === 1 ? 'root' : 'roots';
+  return `Grants protected ${noun} ${roots} for ${g.task_id} in ${PROTECTED_ROOT_APPROVALS_NODE_ID}.`;
+}
+
 /** Builds a `POST /api/inbox/{id}/respond` action spec for `decide`, `ask_question`, `other_direction`, or `start_discussion`. */
 export function buildCanonicalDecisionAction(
   decision: CanonicalDecisionData,
@@ -555,11 +580,18 @@ export function buildCanonicalDecisionAction(
       body: { action: 'decide', option_id: opt.id, ...(note ? { note } : {}), ...ver },
       ...(opt.door === 'one_way'
         ? {
-            confirm: {
-              title: `Confirm: ${opt.label}`,
-              message: opt.what_happens_next || opt.tradeoff || opt.summary || decision.context,
-              confirm_label: 'Confirm',
-            },
+            confirm: (() => {
+              const base = opt.what_happens_next || opt.tradeoff || opt.summary || decision.context;
+              const grant = matchingPolicyGrant(decision, opt);
+              const message = grant
+                ? (base.trim() ? `${formatPolicyGrantDisclosure(grant)} ${base.trim()}` : formatPolicyGrantDisclosure(grant))
+                : base;
+              return {
+                title: `Confirm: ${opt.label}`,
+                message,
+                confirm_label: 'Confirm',
+              };
+            })(),
           }
         : {}),
     };
@@ -993,6 +1025,8 @@ export function renderCanonicalDecisionCard(
   const evidence = Array.isArray(decision.evidence) ? decision.evidence : [];
   const options = Array.isArray(decision.options) ? decision.options : [];
   const qa = Array.isArray(decision.clarifications) ? decision.clarifications : [];
+  const parsedPg = decision.policy_grant != null ? parsePolicyGrant(decision.policy_grant) : null;
+  const policyGrant = parsedPg && typeof parsedPg !== 'string' ? parsedPg : null;
   const sig = JSON.stringify([
     decision.decision_id,
     stName,
@@ -1009,6 +1043,7 @@ export function renderCanonicalDecisionCard(
     options,
     decision.recommended_option_id ?? '',
     decision.recommendation_rationale ?? '',
+    policyGrant,
     qa,
     Boolean(opts.hideHeadline),
     opts.requestedBy ?? '',
@@ -1220,6 +1255,7 @@ export function renderCanonicalDecisionCard(
     for (const opt of options) {
       const isRec = Boolean(recId && opt.id === recId);
       const isOneWay = opt.door === 'one_way';
+      const optGrant = policyGrant && policyGrantApplies(policyGrant, opt) ? policyGrant : null;
       const row = canChoose
         ? el<HTMLButtonElement>(doc, 'button', 'imp-decision-card-option', 'decision-option')
         : el(doc, 'div', 'imp-decision-card-option', 'decision-option');
@@ -1237,6 +1273,18 @@ export function renderCanonicalDecisionCard(
         const badges = el(doc, 'span', 'imp-decision-card-option-badges');
         if (isRec) badges.appendChild(mkDcBadge(doc, 'accent', 'Recommended', 'decision-recommended-badge'));
         if (isOneWay) badges.appendChild(mkDcBadge(doc, 'danger', 'One-way', 'decision-door-badge'));
+        if (optGrant) {
+          const gb = mkDcBadge(
+            doc,
+            'warn',
+            `Grants ${optGrant.roots.join(', ')} for ${optGrant.task_id}`,
+            'decision-policy-grant-badge',
+          );
+          gb.className = 'imp-decision-card-badge imp-decision-card-grant-badge';
+          gb.title = formatPolicyGrantDisclosure(optGrant);
+          gb.setAttribute('dir', 'auto');
+          badges.appendChild(gb);
+        }
         head.appendChild(badges);
       }
       content.appendChild(head);
