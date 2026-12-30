@@ -1539,9 +1539,13 @@ export async function swarmDirectFetch(
     if (!isPool && (op === 'agent.create' || (op === 'agent.update' && !sub) || (op === 'agent.model' && method === 'POST'))) {
       return (await import('./swarm_aux.js')).commitAgentMutation(mkVerbIo(), op.slice(6) as 'create' | 'update' | 'model', target, body);
     }
+    const delPlan = !isPool && op === 'agent.delete' && !sub
+      ? await (await import('./swarm_aux.js')).planAgentDelete(mkVerbIo(), target)
+      : null;
+    if (delPlan && 'err' in delPlan) return delPlan.err;
     const door: 'two_way' | 'one_way' = method === 'DELETE' ? 'one_way' : 'two_way';
     const cmdParams = { ...(target ? { [isPool ? 'role' : 'id']: target } : {}), ...body };
-    const { resp, data } = await dispatchSwarmDirectCommand(client, ds, op, door, cmdParams, clientOpId, [], [], sig);
+    const { resp, data } = await dispatchSwarmDirectCommand(client, ds, op, door, cmdParams, clientOpId, delPlan?.ops ?? [], delPlan?.pre ?? [], sig);
     if (!resp.ok) return jsonResp(resp.status, data);
     const headSeq = dsNumOf(data['head_seq'], 0);
     if (method === 'DELETE') return jsonResp(200, { ok: true, deleted: true, head_seq: headSeq });

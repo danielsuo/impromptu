@@ -294,7 +294,11 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       assert.equal(delAg.ok, true);
       const delCommit = calls.findLast((c) => c.path === '/stores/s1/api/v1/commit');
       const delOps = (delCommit!.body as { ops: Array<Record<string, unknown>> }).ops;
-      const approvalPut = delOps[0]!['PutNode'] as { body: Record<string, unknown> };
+      assert.deepEqual(delOps[0], { DeleteNode: { id: 'actor:worker1' } });
+      assert.deepEqual((delCommit!.body as { preconditions: unknown }).preconditions, [
+        { NodeVersion: { id: 'actor:worker1', expected: 1 } },
+      ]);
+      const approvalPut = delOps[1]!['PutNode'] as { body: Record<string, unknown> };
       assert.equal(approvalPut.body['op'], 'agent.delete');
       const expectedSha = createHash('sha256').update(canon({ id: 'worker1' })).digest('hex');
       assert.equal(approvalPut.body['params_sha256'], expectedSha);
@@ -3008,6 +3012,9 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
         const u = String(input);
         const body = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (u.endsWith('/api/auth/status')) {
+          return new Response(JSON.stringify({ authenticated: true, principal: 'human:owner' }), { status: 200 });
+        }
         if (u.endsWith('/api/v1/table_revs')) {
           return new Response(JSON.stringify({ revs: {} }), { status: 200 });
         }
@@ -3095,7 +3102,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.equal(lmRes?.status, 200);
     const lm = await lmRes!.json() as { agent: Record<string, unknown>; warning?: string };
     assert.equal(lm.warning, undefined);
-    assert.equal(lm.agent['version'], 6);
+    assert.equal(lm.agent['version'], 7);
     assert.equal(lm.agent['owner'], 'agent:lead');
     assert.equal(lm.agent['model'], 'claude/opus');
     assert.deepEqual(lm.agent['spec'], { role: 'lead', model: 'claude/opus', cwd: '/work' });
@@ -3127,6 +3134,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     const up = await upRes!.json() as { agent: Record<string, unknown> };
     assert.equal(up.agent['model'], 'gemini/gemini-2.5-pro');
     assert.equal(up.agent['role'], 'reviewer');
+    assert.equal(up.agent['version'], 4);
     assert.ok((up.agent['tags'] as string[]).includes('ui') && !(up.agent['tags'] as string[]).includes('rust'));
 
     // 5. POST /api/plugins/agy/setup/models forces URL plugin over body plugin and propagates error status.
@@ -3144,5 +3152,120 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       body: JSON.stringify({ action: 'add', model: 'bad-model' }),
     });
     assert.equal(badRes?.status, 422);
+
+    // 6. task-7637: AGENT_ID_RE rejects '.', isManagedAgentTag is case-insensitive, display_name_custom
+    //    tracks renames/clears (ignoring unchanged), DELETE co-commits CAS DeleteNode (403 for managed),
+    //    and commitAgentMutation prefers authoritative max cr.data.nodes version.
+    const dotRes = await directMod.swarmDirectFetch(client, '/api/agents', {
+      method: 'POST',
+      body: JSON.stringify({ id: 'bad.id', role: 'worker' }),
+    });
+    assert.equal(dotRes?.status, 400);
+    const caseRes = await directMod.swarmDirectFetch(client, '/api/agents', {
+      method: 'POST',
+      body: JSON.stringify({ id: 'worker-2', role: 'worker', display_name: 'Worker Two', tags: ['OFFLINE', 'Role:admin', 'UI'] }),
+    });
+    assert.equal(caseRes?.status, 201);
+    const caseTags = ((await caseRes!.json() as { agent: { tags: string[] } }).agent).tags;
+    assert.equal(caseTags.includes('OFFLINE'), false);
+    assert.equal(caseTags.includes('Role:admin'), false);
+    assert.ok(caseTags.includes('UI'));
+
+    commits.length = 0;
+    const sameNameRes = await directMod.swarmDirectFetch(client, '/api/agents/worker-2', {
+      method: 'PATCH',
+      body: JSON.stringify({ display_name: 'Worker Two', description: 'same name' }),
+    });
+    assert.equal(sameNameRes?.status, 200);
+    const samePatch = ((commits[0]!['ops'] as Array<{ PatchNode: { patch: Record<string, unknown> } }>)[0]!).PatchNode.patch;
+    assert.equal(samePatch['meta'], undefined);
+
+    commits.length = 0;
+    const renRes = await directMod.swarmDirectFetch(client, '/api/agents/worker-2', {
+      method: 'PATCH',
+      body: JSON.stringify({ display_name: 'Renamed Two' }),
+    });
+    assert.equal(renRes?.status, 200);
+    const renAgent = (await renRes!.json() as { agent: { meta: Record<string, unknown>; spec: Record<string, unknown> } }).agent;
+    assert.equal(renAgent.spec['display_name'], 'Renamed Two');
+    assert.equal(renAgent.meta['display_name_custom'], true);
+
+    nodes.set('agent:worker-2', {
+      ...nodes.get('agent:worker-2')!,
+      version: 9,
+      body: { spec: { role: 'worker', display_name: 'Renamed Two' }, meta: { status: 'offline', display_name_custom: true } },
+    });
+    commits.length = 0;
+    const clrRes = await directMod.swarmDirectFetch(client, '/api/agents/worker-2', {
+      method: 'PATCH',
+      body: JSON.stringify({ display_name: '   ' }),
+    });
+    assert.equal(clrRes?.status, 200);
+    const clrPatch = ((commits[0]!['ops'] as Array<{ PatchNode: { patch: Record<string, unknown> } }>)[0]!).PatchNode.patch;
+    assert.deepEqual(clrPatch, { spec: { display_name: null }, meta: { display_name_custom: null } });
+    const clrAgent = (await clrRes!.json() as { agent: { meta: Record<string, unknown> } }).agent;
+    assert.equal('display_name_custom' in clrAgent.meta, false);
+
+    // Authoritative max version from cr.data.nodes + actor without prior meta + E_COMMAND_TIMEOUT message.
+    const auxMod = await import('../swarm_aux.ts');
+    const authVerRes = await auxMod.commitAgentMutation({
+      storeId: 's1',
+      principal: 'human:owner',
+      clientOpId: 'op-ver',
+      tsMs: 500,
+      readNode: async () => ({
+        resp: new Response('{}', { status: 200 }),
+        data: { head_seq: 10 },
+        node: { id: 'agent:bare', owner: 'human:owner', tags: ['actor', 'agent', 'role:worker'], body: { spec: { role: 'worker' } }, version: 1, updated_at: 100, outEdges: [], inEdges: [] },
+      }),
+      commit: async () => ({
+        resp: new Response('{}', { status: 200 }),
+        data: { head_seq: 12, nodes: [{ id: 'agent:bare', version: 2 }, { id: 'agent:other', version: 99 }, { id: 'agent:bare', version: 7 }] },
+      }),
+    } as unknown as Parameters<typeof auxMod.commitAgentMutation>[0], 'update', 'bare', { display_name: 'Bare Custom' });
+    const authVerJ = await authVerRes.json() as { agent: { version: number; meta: Record<string, unknown> } };
+    assert.equal(authVerJ.agent.version, 7);
+    assert.deepEqual(authVerJ.agent.meta, { display_name_custom: true });
+
+    const toRes = await auxMod.dispatchSetupModels({
+      storeId: 's1',
+      principal: 'human:owner',
+      clientOpId: 'op-timeout',
+      tsMs: 500,
+      signal: new AbortController().signal,
+      readNode: async () => ({ resp: new Response('{}', { status: 200 }), data: { head_seq: 1 }, node: null }),
+      commit: async () => ({ resp: new Response('{}', { status: 200 }), data: { head_seq: 1 } }),
+    } as unknown as Parameters<typeof auxMod.dispatchSetupModels>[0], 'claude', { action: 'set_default', model: 'claude/opus' }, 20);
+    assert.equal(toRes.status, 504);
+    assert.equal((await toRes.json() as { error: string }).error, 'Timed out waiting for setup.models.');
+
+    // DELETE: supervisor-managed refused with 403 E_MANAGED_AGENT (0 commits); user-created co-commits DeleteNode; absent skips DeleteNode.
+    nodes.set('agent:managed-1', {
+      id: 'agent:managed-1', owner: 'agent:managed-1', tags: ['actor', 'agent', 'standing'],
+      version: 3, updated_at: 100, body: { spec: { role: 'lead' }, meta: { managed_by: 'agents', standing_deploy: 'alpha-lead' } },
+    });
+    commits.length = 0;
+    const mgDel = await directMod.swarmDirectFetch(client, '/api/agents/managed-1', { method: 'DELETE' });
+    assert.equal(mgDel?.status, 403);
+    assert.equal((await mgDel!.json() as { code: string }).code, 'E_MANAGED_AGENT');
+    assert.equal(commits.length, 0);
+
+    const w2Del = await directMod.swarmDirectFetch(client, '/api/agents/worker-2', { method: 'DELETE' });
+    assert.equal(w2Del?.status, 200);
+    assert.deepEqual(commits[0]!['preconditions'], [{ NodeVersion: { id: 'agent:worker-2', expected: 9 } }]);
+    assert.deepEqual((commits[0]!['ops'] as Array<Record<string, unknown>>)[0], { DeleteNode: { id: 'agent:worker-2' } });
+
+    commits.length = 0;
+    const ghostDel = await directMod.swarmDirectFetch(client, '/api/agents/ghost', { method: 'DELETE' });
+    assert.equal(ghostDel?.status, 200);
+    assert.equal((commits[0]!['ops'] as Array<Record<string, unknown>>).some((o) => 'DeleteNode' in o), false);
+
+    nodes.set('agent:not-actor', {
+      id: 'agent:not-actor', owner: 'human:owner', tags: ['note'], version: 1, updated_at: 100, body: {},
+    });
+    commits.length = 0;
+    const nonActorDel = await directMod.swarmDirectFetch(client, '/api/agents/not-actor', { method: 'DELETE' });
+    assert.equal(nonActorDel?.status, 200);
+    assert.equal((commits[0]!['ops'] as Array<Record<string, unknown>>).some((o) => 'DeleteNode' in o), false);
   });
 });

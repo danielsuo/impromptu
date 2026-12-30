@@ -845,15 +845,17 @@ export function buildBriefPayload(
 }
 
 const HOST_CMD_ASSIGNEE = 'agent:lead';
-const AGENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const AGENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const AGENT_MANAGED_TAGS: ReadonlySet<string> = new Set([
   'actor', 'agent', 'human', 'offline', 'retired', 'standing', 'user_created', 'ephemeral',
   'tool', 'disabled', 'pinned',
 ]);
 const AGENT_MANAGED_PREFIXES = ['role:', 'model:', 'host:', 'ephemeral_for:', 'spawned_by:', 'status:'] as const;
 
-const isManagedAgentTag = (t: string): boolean =>
-  AGENT_MANAGED_TAGS.has(t) || AGENT_MANAGED_PREFIXES.some((p) => t.startsWith(p));
+function isManagedAgentTag(t: string): boolean {
+  const low = t.trim().toLowerCase();
+  return AGENT_MANAGED_TAGS.has(low) || AGENT_MANAGED_PREFIXES.some((p) => low.startsWith(p));
+}
 
 const auxJson = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -947,7 +949,8 @@ export async function dispatchSetupModels(
     const code = dsStrOf(errObj['code']);
     return auxJson(status, { ok: false, error: msg, ...(code ? { code } : {}) });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const isTimeout = err instanceof Error && (err as { code?: unknown }).code === 'E_COMMAND_TIMEOUT';
+    const msg = isTimeout ? '' : (err instanceof Error ? err.message : String(err));
     return auxJson(504, { ok: false, error: msg || 'Timed out waiting for setup.models.' });
   }
 }
@@ -1083,15 +1086,23 @@ export async function commitAgentMutation(
 
   const patch: Record<string, unknown> = {};
   if (Object.keys(specPatch).length) patch['spec'] = specPatch;
+  const prevSpec = dsIsRec(n.body['spec']) ? n.body['spec'] : {};
   const prevMeta = dsIsRec(n.body['meta']) ? n.body['meta'] : null;
-  let metaPatch: Record<string, unknown> | null = null;
+  const metaPatch: Record<string, unknown> = {};
   if (nextModel !== undefined) {
     if ('model' in n.body) patch['model'] = nextModel || null;
-    if (prevMeta && 'model' in prevMeta) {
-      metaPatch = { model: nextModel || null };
-      patch['meta'] = metaPatch;
+    if (prevMeta && 'model' in prevMeta) metaPatch['model'] = nextModel || null;
+  }
+  if (op === 'update' && 'display_name' in body) {
+    const nextName = dsStrOf(body['display_name']).trim();
+    if (nextName && nextName !== dsStrOf(prevSpec['display_name']).trim()) {
+      metaPatch['display_name_custom'] = true;
+    } else if (!nextName && prevMeta && 'display_name_custom' in prevMeta) {
+      metaPatch['display_name_custom'] = null;
     }
   }
+  const hasMetaPatch = Object.keys(metaPatch).length > 0;
+  if (hasMetaPatch) patch['meta'] = metaPatch;
   if (nextRole !== undefined && 'role' in n.body) patch['role'] = nextRole;
 
   const remSet = new Set<string>();
@@ -1130,21 +1141,29 @@ export async function commitAgentMutation(
   }, io.signal);
   if (!cr.resp.ok) return auxJson(cr.resp.status, cr.data);
 
-  const prevSpec = dsIsRec(n.body['spec']) ? n.body['spec'] : {};
   const nextBody: Record<string, unknown> = { ...n.body };
   if (Object.keys(specPatch).length) nextBody['spec'] = mergePatchObj(prevSpec, specPatch);
-  if (metaPatch && prevMeta) nextBody['meta'] = mergePatchObj(prevMeta, metaPatch);
+  if (hasMetaPatch) nextBody['meta'] = mergePatchObj(prevMeta ?? {}, metaPatch);
   if ('model' in patch) {
     if (patch['model'] === null) delete nextBody['model'];
     else nextBody['model'] = patch['model'];
   }
   if ('role' in patch) nextBody['role'] = patch['role'];
   const nextTags = [...n.tags.filter((t) => !remSet.has(t)), ...addSet];
+  let committedVer = 0;
+  if (Array.isArray(cr.data['nodes'])) {
+    for (const item of cr.data['nodes']) {
+      if (dsIsRec(item) && item['id'] === n.id) {
+        const v = dsNumOf(item['version'], 0);
+        if (v > committedVer) committedVer = v;
+      }
+    }
+  }
   const updated: StoreRawNode = {
     ...n,
     tags: nextTags,
     body: nextBody,
-    version: cr.data['deduped'] === true ? n.version : n.version + 1,
+    version: committedVer > 0 ? committedVer : (cr.data['deduped'] === true ? n.version : n.version + ops.length),
     updated_at: io.tsMs,
   };
 
@@ -1186,4 +1205,34 @@ export async function commitAgentMutation(
     agent: mapAgent(updated),
     ...(warning ? { warning } : {}),
   });
+}
+
+/** Plans a CAS `DeleteNode` co-commit for Direct-Store `DELETE /api/agents/:id`, refusing supervisor-managed actors. */
+export async function planAgentDelete(
+  io: SwarmVerbIo,
+  target: string,
+): Promise<
+  | { readonly err: Response }
+  | { readonly ops: Array<Record<string, unknown>>; readonly pre: Array<Record<string, unknown>> }
+> {
+  const id = target.trim().replace(/^agent:|^actor:/, '');
+  if (!id) return { err: auxJson(400, { ok: false, error: 'Agent ID is required.' }) };
+  const rd = await readActorNode(io, id);
+  if (!rd.resp.ok) return { err: auxJson(rd.resp.status, rd.data) };
+  if (!rd.node || !rd.node.tags.includes('actor')) return { ops: [], pre: [] };
+  const meta = dsIsRec(rd.node.body['meta']) ? rd.node.body['meta'] : null;
+  if (meta && dsStrOf(meta['managed_by']).trim().toLowerCase() === 'agents') {
+    const deploy = dsStrOf(meta['standing_deploy']).trim() || id;
+    return {
+      err: auxJson(403, {
+        ok: false,
+        code: 'E_MANAGED_AGENT',
+        error: `Agent '@${id}' is managed by the agents supervisor; remove [deploy.${deploy}] in config.toml instead.`,
+      }),
+    };
+  }
+  return {
+    ops: [{ DeleteNode: { id: rd.node.id } }],
+    pre: [{ NodeVersion: { id: rd.node.id, expected: rd.node.version } }],
+  };
 }

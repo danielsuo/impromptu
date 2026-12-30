@@ -2,7 +2,7 @@
 import type { CommandApprovalInput } from '@imp/core/commands';
 import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client';
 import type { SyncTransport } from '@imp/core/state';
-import { normalizeWorkbenchNavLayout } from './pages';
+import { type WorkbenchNavLayout, normalizeWorkbenchNavLayout, sameWorkbenchNavLayout } from './pages';
 import {
   type CachedPageRecord,
   type CachedPageTier,
@@ -581,6 +581,7 @@ export async function directStoreCommit(
     readonly storeUid?: string;
     readonly signal?: AbortSignal;
     readonly maxRetries?: number;
+    readonly keepalive?: boolean;
   },
 ): Promise<DirectCommitOutcome> {
   const clientOpId = req.clientOpId ?? mintClientOpId();
@@ -611,6 +612,7 @@ export async function directStoreCommit(
           ...(req.storeUid ? { 'x-imp-store-uid': req.storeUid } : {}),
         },
         body: serializedBody,
+        ...(req.keepalive && serializedBody.length < 16_384 ? { keepalive: true } : {}),
         ...(req.signal ? { signal: req.signal } : {}),
       });
       const parsed: unknown = await resp.json().catch(() => null);
@@ -2260,7 +2262,23 @@ const USER_PREFS_PRINCIPAL_RE = /^human:[a-z0-9][a-z0-9._-]{0,63}$/;
 const USER_PREFS_NODE_ID_RE = /^state:(human:[a-z0-9][a-z0-9._-]{0,63}):ui\.prefs$/;
 const USER_PREFS_TAGS = ['state', 'visibility:self'] as const;
 const USER_PREFS_SCAN_LIMIT = 64;
+const USER_PREFS_MAX_BODY_BYTES = 64 * 1024;
 const NAV_RAIL_SETTING_PATH = 'ui.nav_rail';
+const NAV_RAIL_SYNC_MAX_CAS_RETRIES = 2;
+
+/** Normalized `nav_rail` preference stored inside `state:human:<id>:ui.prefs`. */
+export interface UserNavRailPref {
+  readonly collapsed?: boolean;
+  readonly order?: readonly string[];
+  readonly unpinned?: readonly string[];
+}
+
+interface ParsedNavRailPatch {
+  hasLayout: boolean;
+  layout: WorkbenchNavLayout | null;
+  hasCollapsed: boolean;
+  collapsed: boolean;
+}
 
 function isOwnedUserPrefsNode(raw: unknown): raw is Record<string, unknown> {
   if (!isObj(raw) || raw['deleted'] === true || !isObj(raw['body'])) return false;
@@ -2269,29 +2287,52 @@ function isOwnedUserPrefsNode(raw: unknown): raw is Record<string, unknown> {
   return Boolean(m && asTrim(raw['owner']) === m[1]);
 }
 
-function normalizeUserNavRailPref(raw: unknown): Record<string, readonly string[]> | null {
+function isTruncatedPrefsNode(raw: unknown): boolean {
+  return isObj(raw) && (raw['body_truncated'] === true || (isObj(raw['body']) && raw['body']['body_truncated'] === true));
+}
+
+function normalizeUserNavRailPref(raw: unknown): UserNavRailPref | null {
   if (!isObj(raw)) return null;
   const clean = normalizeWorkbenchNavLayout({ pinned: raw['order'], unpinned: raw['unpinned'] });
-  if (!clean) return null;
-  const out: Record<string, readonly string[]> = {};
-  if (clean.pinned.length > 0) out['order'] = [...clean.pinned];
-  if (clean.unpinned.length > 0) out['unpinned'] = [...clean.unpinned];
+  const collapsed = raw['collapsed'] === true;
+  if (!clean && !collapsed) return null;
+  const out: { collapsed?: boolean; order?: readonly string[]; unpinned?: readonly string[] } = {};
+  if (collapsed) out.collapsed = true;
+  if (clean && clean.pinned.length > 0) out.order = [...clean.pinned];
+  if (clean && clean.unpinned.length > 0) out.unpinned = [...clean.unpinned];
   return out;
 }
 
 function validateUserNavRailPatch(
   entry: { readonly op: string; readonly value?: unknown },
-): { readonly ok: true; readonly value: Record<string, readonly string[]> | null } | { readonly ok: false; readonly error: string } {
-  if (entry.op === 'unset') return { ok: true, value: null };
+): { readonly ok: true; readonly patch: ParsedNavRailPatch } | { readonly ok: false; readonly error: string } {
+  if (entry.op === 'unset') {
+    return { ok: true, patch: { hasLayout: true, layout: null, hasCollapsed: false, collapsed: false } };
+  }
   if (entry.op !== 'set') return { ok: false, error: `unsupported op '${entry.op}' for ui.nav_rail` };
-  if (entry.value === null || entry.value === undefined) return { ok: true, value: null };
+  if (entry.value === null || entry.value === undefined) {
+    return { ok: true, patch: { hasLayout: true, layout: null, hasCollapsed: false, collapsed: false } };
+  }
   if (!isObj(entry.value)) {
     return { ok: false, error: 'ui.nav_rail must be an object or null' };
   }
   for (const k of Object.keys(entry.value)) {
-    if (k !== 'order' && k !== 'unpinned') {
+    if (k !== 'order' && k !== 'unpinned' && k !== 'collapsed') {
       return { ok: false, error: `ui.nav_rail contains unsupported key '${k}'` };
     }
+  }
+  const hasCollapsed = Object.hasOwn(entry.value, 'collapsed');
+  let collapsed = false;
+  if (hasCollapsed) {
+    const rawCollapsed = entry.value['collapsed'];
+    if (rawCollapsed !== null && rawCollapsed !== undefined && typeof rawCollapsed !== 'boolean') {
+      return { ok: false, error: 'ui.nav_rail.collapsed must be a boolean or null' };
+    }
+    collapsed = rawCollapsed === true;
+  }
+  const hasLayout = Object.hasOwn(entry.value, 'order') || Object.hasOwn(entry.value, 'unpinned') || !hasCollapsed;
+  if (!hasLayout) {
+    return { ok: true, patch: { hasLayout: false, layout: null, hasCollapsed, collapsed } };
   }
   const rawOrder = entry.value['order'] === undefined || entry.value['order'] === null ? [] : entry.value['order'];
   const rawUnpinned = entry.value['unpinned'] === undefined || entry.value['unpinned'] === null ? [] : entry.value['unpinned'];
@@ -2304,16 +2345,33 @@ function validateUserNavRailPatch(
   if (cleanOrderLen !== rawOrder.length || cleanUnpinnedLen !== rawUnpinned.length) {
     return { ok: false, error: 'ui.nav_rail contains invalid, reserved, duplicate, overlapping, or excess page IDs' };
   }
-  return { ok: true, value: normalizeUserNavRailPref(entry.value) };
+  return { ok: true, patch: { hasLayout: true, layout: clean, hasCollapsed, collapsed } };
 }
 
-/** Resolves the authenticated `human:*` principal from `/api/auth/status`, or `null` when absent. */
-export async function resolveDirectHumanPrincipal(
+function sameRawNavRail(a: Record<string, unknown> | null, b: Record<string, unknown>): boolean {
+  const bKeys = Object.keys(b);
+  if (!a) return bKeys.length === 0;
+  const aKeys = Object.keys(a);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of bKeys) {
+    if (!Object.hasOwn(a, k)) return false;
+    const av = a[k];
+    const bv = b[k];
+    if (Array.isArray(av) && Array.isArray(bv)) {
+      if (av.length !== bv.length || av.some((x, i) => x !== bv[i])) return false;
+    } else if (av !== bv) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function resolveDirectHumanAuth(
   client: ImpClient,
   binding: DirectStoreBinding,
   storeId?: string,
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<{ readonly principal: string; readonly readOnly: boolean } | null> {
   try {
     const resp = await storeFetch(client, binding, storeId, '/api/auth/status', {
       method: 'GET',
@@ -2325,10 +2383,480 @@ export async function resolveDirectHumanPrincipal(
     const body: unknown = await resp.json().catch(() => null);
     if (!isObj(body) || body['authenticated'] !== true) return null;
     const principal = asTrim(body['principal']);
-    return USER_PREFS_PRINCIPAL_RE.test(principal) ? principal : null;
+    if (!USER_PREFS_PRINCIPAL_RE.test(principal)) return null;
+    return { principal, readOnly: body['read_only'] === true };
   } catch {
     return null;
   }
+}
+
+/** Resolves the authenticated `human:*` principal from `/api/auth/status`, or `null` when absent. */
+export async function resolveDirectHumanPrincipal(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  return (await resolveDirectHumanAuth(client, binding, storeId, signal))?.principal ?? null;
+}
+
+async function commitUserNavRailPatch(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  principal: string,
+  patch: ParsedNavRailPatch,
+  opts?: {
+    readonly storeId?: string;
+    readonly signal?: AbortSignal;
+    readonly clientOpId?: string;
+    readonly keepalive?: boolean;
+    readonly skipIfUnchanged?: boolean;
+  },
+): Promise<
+  | { readonly ok: true; readonly navRail: UserNavRailPref | null; readonly wrote: boolean }
+  | { readonly ok: false; readonly status: number; readonly code?: string; readonly error: string }
+> {
+  const nodeId = `state:${principal}:ui.prefs`;
+  const readOpts = { ...(opts?.storeId ? { storeId: opts.storeId } : {}), ...(opts?.signal ? { signal: opts.signal } : {}) };
+  const rd = await directStoreRead<Record<string, unknown>>(
+    client,
+    binding,
+    { Node: { id: nodeId } },
+    { ...readOpts, max_body_bytes: USER_PREFS_MAX_BODY_BYTES },
+  );
+  const existing = isObj(rd.result['Node']) && rd.result['Node']['deleted'] !== true ? rd.result['Node'] : null;
+  if (existing && asTrim(existing['owner']) !== principal) {
+    return { ok: false, status: 403, code: 'E_FORBIDDEN', error: 'User preferences node is not owned by caller' };
+  }
+  if (existing && (rd.bodyTruncated || isTruncatedPrefsNode(existing))) {
+    return { ok: false, status: 409, code: 'E_BODY_TRUNCATED', error: 'User preferences node exceeded inline read limit' };
+  }
+  const curVer = existing && isSafeInt(existing['version']) ? existing['version'] : 0;
+  const curBody = existing && isObj(existing['body']) ? existing['body'] : {};
+  const curNav = isObj(curBody['nav_rail']) ? curBody['nav_rail'] : null;
+  const mergedNav: Record<string, unknown> = {};
+  if (patch.hasCollapsed) {
+    if (patch.collapsed) mergedNav['collapsed'] = true;
+  } else if (curNav && typeof curNav['collapsed'] === 'boolean') {
+    mergedNav['collapsed'] = curNav['collapsed'];
+  }
+  if (patch.hasLayout) {
+    if (patch.layout && patch.layout.pinned.length > 0) mergedNav['order'] = [...patch.layout.pinned];
+    if (patch.layout && patch.layout.unpinned.length > 0) mergedNav['unpinned'] = [...patch.layout.unpinned];
+  } else if (curNav) {
+    const curLayout = normalizeWorkbenchNavLayout({ pinned: curNav['order'], unpinned: curNav['unpinned'] });
+    if (curLayout && curLayout.pinned.length > 0) mergedNav['order'] = [...curLayout.pinned];
+    if (curLayout && curLayout.unpinned.length > 0) mergedNav['unpinned'] = [...curLayout.unpinned];
+  }
+  const hasMerged = Object.keys(mergedNav).length > 0;
+  const normMerged = hasMerged ? normalizeUserNavRailPref(mergedNav) : null;
+  if (!existing && !hasMerged) {
+    return { ok: true, navRail: null, wrote: false };
+  }
+  if (opts?.skipIfUnchanged && sameRawNavRail(curNav, mergedNav)) {
+    return { ok: true, navRail: normMerged, wrote: false };
+  }
+  const nextBody: Record<string, unknown> = { ...curBody };
+  if (hasMerged) nextBody['nav_rail'] = mergedNav;
+  else delete nextBody['nav_rail'];
+  const res = await directStoreCommit(client, binding, {
+    preconditions: [{ NodeVersion: { id: nodeId, expected: curVer } }],
+    ops: [
+      {
+        PutNode: {
+          id: nodeId,
+          tags: [...USER_PREFS_TAGS],
+          owner: principal,
+          body: nextBody,
+        },
+      },
+    ],
+    ...(opts?.clientOpId ? { clientOpId: opts.clientOpId } : {}),
+    ...(opts?.keepalive ? { keepalive: true } : {}),
+    ...readOpts,
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      ...(res.code ? { code: res.code } : {}),
+      error: res.message ?? 'Navigation preferences update failed',
+    };
+  }
+  return { ok: true, navRail: normMerged, wrote: true };
+}
+
+/** Host callbacks connecting the Workbench shell's local nav state to Direct-Store sync. */
+export interface UserNavRailSyncHost {
+  readonly client: ImpClient;
+  readonly binding: DirectStoreBinding;
+  readonly signal: AbortSignal;
+  readonly isOffline: () => boolean;
+  readonly hintKey: string;
+  readonly storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
+  readonly getLayout: () => WorkbenchNavLayout | null;
+  readonly applyLayout: (next: WorkbenchNavLayout | null, force?: boolean) => boolean;
+  readonly getCollapsed: () => boolean;
+  readonly setCollapsed: (collapsed: boolean) => void;
+  readonly getSnap?: () => Record<string, unknown> | null;
+  readonly setSnap?: (next: Record<string, unknown>) => void;
+  readonly ready?: Promise<unknown>;
+}
+
+/** Either a local nav-layout/collapse mutation or a live server `ui.nav_rail` snapshot to reconcile. */
+export type UserNavRailSyncMsg =
+  | { readonly l?: WorkbenchNavLayout | null; readonly c?: boolean }
+  | { readonly s: unknown; readonly f?: boolean };
+
+interface NavRailSyncState {
+  epoch: number;
+  writeGen: number;
+  lastReadGen: number;
+  pending: ParsedNavRailPatch | null;
+  inflight: boolean;
+  inflightPromise: Promise<void> | null;
+  inflightLayout: boolean;
+  inflightCollapsed: boolean;
+  flightAc: AbortController | null;
+  auth: { readonly principal: string; readonly readOnly: boolean } | null;
+  forbidden: boolean;
+  onlineBound: AbortSignal | null;
+  host: UserNavRailSyncHost | null;
+}
+
+const navRailSyncStates = new WeakMap<DirectStoreBinding, NavRailSyncState>();
+
+function getNavRailSyncState(binding: DirectStoreBinding): NavRailSyncState {
+  let st = navRailSyncStates.get(binding);
+  if (!st) {
+    st = {
+      epoch: 0,
+      writeGen: 0,
+      lastReadGen: 0,
+      pending: null,
+      inflight: false,
+      inflightPromise: null,
+      inflightLayout: false,
+      inflightCollapsed: false,
+      flightAc: null,
+      auth: null,
+      forbidden: false,
+      onlineBound: null,
+      host: null,
+    };
+    navRailSyncStates.set(binding, st);
+  }
+  return st;
+}
+
+function readPrefKey(st: Pick<Storage, 'getItem'> | null, key: string): string | null {
+  try { return st?.getItem(key) ?? null; } catch { return null; }
+}
+
+function writePrefKey(st: Pick<Storage, 'setItem' | 'removeItem'> | null, key: string, val: string | null): void {
+  try {
+    if (val === null) st?.removeItem(key);
+    else st?.setItem(key, val);
+  } catch { /* ignore blocked storage */ }
+}
+
+function parseNavLayoutJson(raw: string | null): WorkbenchNavLayout | null {
+  if (!raw) return null;
+  try { return normalizeWorkbenchNavLayout(JSON.parse(raw)); } catch { return null; }
+}
+
+function mergePendingNavPatch(cur: ParsedNavRailPatch | null, next: Partial<{ l: WorkbenchNavLayout | null; c: boolean }>): ParsedNavRailPatch {
+  const out: ParsedNavRailPatch = cur
+    ? { ...cur }
+    : { hasLayout: false, layout: null, hasCollapsed: false, collapsed: false };
+  if ('l' in next) {
+    out.hasLayout = true;
+    out.layout = normalizeWorkbenchNavLayout(next.l ?? null);
+  }
+  if (typeof next.c === 'boolean') {
+    out.hasCollapsed = true;
+    out.collapsed = next.c;
+  }
+  return out;
+}
+
+function applySavedNavToSnapshot(host: UserNavRailSyncHost, navRail: UserNavRailPref | null): void {
+  const snap = host.getSnap?.();
+  if (!snap || !host.setSnap) return;
+  const prevVals = isObj(snap['values']) ? snap['values'] : {};
+  const prevUi = isObj(prevVals['ui']) ? { ...prevVals['ui'] } : {};
+  if (navRail) prevUi['nav_rail'] = navRail;
+  else delete prevUi['nav_rail'];
+  const nextVals: Record<string, unknown> = { ...prevVals };
+  if (Object.keys(prevUi).length > 0) nextVals['ui'] = prevUi;
+  else delete nextVals['ui'];
+  const prevMeta = isObj(snap['meta']) ? snap['meta'] : {};
+  const nextMeta = {
+    ...prevMeta,
+    [NAV_RAIL_SETTING_PATH]: navRail
+      ? { source: 'user' as const, modified: true }
+      : { source: 'default' as const, modified: false },
+  };
+  host.setSnap({ ...snap, values: nextVals, meta: nextMeta });
+}
+
+function drainUserNavRailSync(st: NavRailSyncState): Promise<void> {
+  if (st.inflight) return st.inflightPromise ?? Promise.resolve();
+  const host = st.host;
+  if (!host || host.signal.aborted || st.forbidden || !st.pending || host.isOffline()) return Promise.resolve();
+  const ep = st.epoch;
+  st.inflight = true;
+  const fac = new AbortController();
+  st.flightAc = fac;
+  const onAbort = (): void => fac.abort();
+  host.signal.addEventListener('abort', onAbort, { once: true });
+  const alive = (): boolean => !host.signal.aborted && !fac.signal.aborted && st.epoch === ep;
+  const peekPending = (): ParsedNavRailPatch | null => st.pending;
+  const takePending = (): ParsedNavRailPatch | null => { const p = st.pending; st.pending = null; return p; };
+  const requeue = (base: ParsedNavRailPatch): void => {
+    const newer = peekPending();
+    st.pending = newer
+      ? mergePendingNavPatch(base, {
+          ...(newer.hasLayout ? { l: newer.layout } : {}),
+          ...(newer.hasCollapsed ? { c: newer.collapsed } : {}),
+        })
+      : base;
+  };
+  const run = (async (): Promise<void> => {
+  try {
+    while (alive() && peekPending() && !st.forbidden) {
+      if (host.isOffline()) break;
+      let batch = takePending()!;
+      st.inflightLayout = batch.hasLayout;
+      st.inflightCollapsed = batch.hasCollapsed;
+      if (!st.auth) {
+        const auth = await resolveDirectHumanAuth(host.client, host.binding, undefined, fac.signal);
+        if (!alive()) break;
+        st.auth = auth;
+        if (!st.auth) {
+          // Re-queue on transient/offline failure; leave local layout intact.
+          if (host.isOffline()) requeue(batch);
+          break;
+        }
+      }
+      if (st.auth.readOnly) {
+        st.forbidden = true;
+        st.pending = null;
+        break;
+      }
+      let committed: { readonly navRail: UserNavRailPref | null } | null = null;
+      let retryLater = false;
+      for (let attempt = 0; attempt <= NAV_RAIL_SYNC_MAX_CAS_RETRIES; attempt++) {
+        const newer = takePending();
+        if (newer) {
+          if (newer.hasLayout) { batch = { ...batch, hasLayout: true, layout: newer.layout }; st.inflightLayout = true; }
+          if (newer.hasCollapsed) { batch = { ...batch, hasCollapsed: true, collapsed: newer.collapsed }; st.inflightCollapsed = true; }
+        }
+        let res: Awaited<ReturnType<typeof commitUserNavRailPatch>>;
+        try {
+          res = await commitUserNavRailPatch(host.client, host.binding, st.auth.principal, batch, {
+            signal: fac.signal,
+            keepalive: true,
+            skipIfUnchanged: true,
+          });
+        } catch (err: unknown) {
+          const rec = typeof err === 'object' && err !== null ? (err as { status?: unknown; code?: unknown }) : null;
+          const status = typeof rec?.status === 'number' ? rec.status : 0;
+          const code = typeof rec?.code === 'string' ? rec.code : undefined;
+          res = { ok: false, status, ...(code ? { code } : {}), error: err instanceof Error ? err.message : String(err) };
+        }
+        if (!alive()) return;
+        if (res.ok) {
+          committed = { navRail: res.navRail };
+          break;
+        }
+        if (res.status === 409 && res.code !== 'E_BODY_TRUNCATED' && attempt < NAV_RAIL_SYNC_MAX_CAS_RETRIES) {
+          continue;
+        }
+        if (res.status === 401) {
+          st.auth = null;
+          st.pending = null;
+          break;
+        }
+        if (res.status === 403) {
+          st.auth = null;
+          st.forbidden = true;
+          st.pending = null;
+          break;
+        }
+        if (res.status === 0 || res.status >= 500) retryLater = true;
+        break;
+      }
+      if (!alive()) break;
+      if (committed) {
+        st.writeGen += 1;
+        const nextPending = peekPending();
+        if (batch.hasLayout && !nextPending?.hasLayout && sameWorkbenchNavLayout(host.getLayout(), batch.layout)) {
+          host.applyLayout(batch.layout);
+        }
+        if (batch.hasCollapsed && !nextPending?.hasCollapsed && host.getCollapsed() === batch.collapsed) {
+          writePrefKey(host.storage, `${host.hintKey}:rcfg`, batch.collapsed ? '1' : null);
+        }
+        if (!nextPending) applySavedNavToSnapshot(host, committed.navRail);
+      } else if (retryLater) {
+        requeue(batch);
+        break;
+      }
+    }
+  } finally {
+    host.signal.removeEventListener('abort', onAbort);
+    if (st.flightAc === fac) {
+      st.flightAc = null;
+      st.inflight = false;
+      st.inflightPromise = null;
+      st.inflightLayout = false;
+      st.inflightCollapsed = false;
+    }
+  }
+  })();
+  if (st.inflight) st.inflightPromise = run;
+  return run;
+}
+
+function enqueueUserNavRailPatch(
+  host: UserNavRailSyncHost,
+  patch: Partial<{ l: WorkbenchNavLayout | null; c: boolean }>,
+): Promise<void> {
+  const st = getNavRailSyncState(host.binding);
+  st.host = host;
+  if (st.forbidden) return Promise.resolve();
+  st.writeGen += 1;
+  st.pending = mergePendingNavPatch(st.pending, patch);
+  if (st.onlineBound !== host.signal && typeof globalThis.addEventListener === 'function') {
+    st.onlineBound = host.signal;
+    globalThis.addEventListener('online', () => {
+      if (st.host && !st.host.signal.aborted && st.pending) void drainUserNavRailSync(st);
+    }, { signal: host.signal });
+  }
+  return drainUserNavRailSync(st);
+}
+
+/** Cancels queued and in-flight Direct-Store `ui.nav_rail` syncs for `binding` (e.g. on sign-out/401/purge). */
+export function cancelUserNavRailSync(binding: DirectStoreBinding): void {
+  const st = navRailSyncStates.get(binding);
+  if (!st) return;
+  st.epoch += 1;
+  st.pending = null;
+  st.auth = null;
+  st.forbidden = false;
+  st.host = null;
+  st.flightAc?.abort();
+  st.flightAc = null;
+  st.inflight = false;
+  st.inflightPromise = null;
+  st.inflightLayout = false;
+  st.inflightCollapsed = false;
+}
+
+/**
+ * Coalesces interactive nav-layout / desktop rail-collapse mutations into `state:human:<id>:ui.prefs`
+ * or reconciles a live `ui.nav_rail` settings snapshot (migrating unsynced legacy/offline local edits
+ * when the server matches the last-synced baseline, without clobbering cross-device changes).
+ */
+export async function handleUserNavRailSync(host: UserNavRailSyncHost, msg: UserNavRailSyncMsg): Promise<void> {
+  if (host.signal.aborted) return;
+  if (!('s' in msg)) {
+    await enqueueUserNavRailPatch(host, msg);
+    return;
+  }
+  const st = getNavRailSyncState(host.binding);
+  st.host = host;
+  const ep = st.epoch;
+  const readGen = st.lastReadGen;
+  const force = msg.f === true;
+  if (host.ready) {
+    await host.ready;
+    // Let the shell's own `state.ready.then(() => hydrate())` microtask settle first.
+    await Promise.resolve();
+  }
+  if (host.signal.aborted || st.epoch !== ep) return;
+  const raw = isObj(msg.s) ? msg.s : null;
+  const serverLayout = raw ? normalizeWorkbenchNavLayout({ pinned: raw['order'], unpinned: raw['unpinned'] }) : null;
+  const serverCollapsed = raw?.['collapsed'] === true;
+  const stale = !force && readGen < st.writeGen;
+  const push: Partial<{ l: WorkbenchNavLayout | null; c: boolean }> = {};
+
+  if (!stale && (force || (!st.inflightLayout && !st.pending?.hasLayout))) {
+    if (force && st.pending?.hasLayout) {
+      st.pending.hasLayout = false;
+      if (!st.pending.hasCollapsed) st.pending = null;
+    }
+    const prevLayout = parseNavLayoutJson(readPrefKey(host.storage, `${host.hintKey}:cfg`));
+    const curLayout = host.getLayout();
+    if (!force && sameWorkbenchNavLayout(serverLayout, prevLayout) && !sameWorkbenchNavLayout(curLayout, serverLayout)) {
+      push.l = curLayout;
+    } else if (
+      force
+      || curLayout === null
+      || sameWorkbenchNavLayout(curLayout, prevLayout)
+      || sameWorkbenchNavLayout(curLayout, serverLayout)
+    ) {
+      host.applyLayout(serverLayout, force);
+    }
+  }
+
+  if (!stale && !st.inflightCollapsed && !st.pending?.hasCollapsed) {
+    const rcfgKey = `${host.hintKey}:rcfg`;
+    const prevCollapsed = readPrefKey(host.storage, rcfgKey) === '1';
+    const curCollapsed = host.getCollapsed();
+    if (serverCollapsed !== prevCollapsed) {
+      writePrefKey(host.storage, rcfgKey, serverCollapsed ? '1' : null);
+      if (curCollapsed === prevCollapsed) host.setCollapsed(serverCollapsed);
+    } else if (!force && curCollapsed !== serverCollapsed) {
+      push.c = curCollapsed;
+    }
+  }
+
+  if ('l' in push || 'c' in push) {
+    await enqueueUserNavRailPatch(host, push);
+  } else if (st.pending && !host.isOffline()) {
+    await drainUserNavRailSync(st);
+  }
+}
+
+/** Compact shell-to-lazy-adapter entrypoint keeping `workbench` cold-entry closure minimal. */
+export function syncShellNavRail<S>(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  signal: AbortSignal,
+  isOffline: () => boolean,
+  storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null,
+  nav: {
+    readonly hintKey: string;
+    readonly layout: { peek(): WorkbenchNavLayout | null };
+    applyConfigured(next: WorkbenchNavLayout | null, force?: boolean): boolean;
+  },
+  rail: {
+    readonly desktopCollapsed: { peek(): boolean };
+    setDesktopCollapsed(collapsed: boolean): void;
+  },
+  fullSnap: { peek(): S | null; value: S | null },
+  cacheSnap: (snap: S) => void,
+  runP0: <T>(fn: () => T) => T,
+  ready: Promise<unknown>,
+  msg: UserNavRailSyncMsg | null,
+): Promise<void> | void {
+  if (!msg) return cancelUserNavRailSync(binding);
+  return handleUserNavRailSync({
+    client,
+    binding,
+    signal,
+    isOffline,
+    hintKey: nav.hintKey,
+    storage,
+    getLayout: () => nav.layout.peek(),
+    applyLayout: (n, f) => runP0(() => nav.applyConfigured(n, f)),
+    getCollapsed: () => rail.desktopCollapsed.peek(),
+    setCollapsed: (c) => runP0(() => rail.setDesktopCollapsed(c)),
+    getSnap: () => fullSnap.peek() as unknown as Record<string, unknown> | null,
+    setSnap: (s) => { const next = s as unknown as S; fullSnap.value = next; cacheSnap(next); },
+    ready,
+  }, msg);
 }
 
 export async function fetchSettingsValuesDirect(
@@ -2343,6 +2871,8 @@ export async function fetchSettingsValuesDirect(
   readonly values: Record<string, unknown>;
   readonly meta: Record<string, { readonly source: 'user' | 'default'; readonly modified: boolean }>;
 }> {
+  const navSt = getNavRailSyncState(binding);
+  const navStartGen = navSt.writeGen;
   const readOpts = { ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) };
   const { result } = await directStoreRead<Record<string, unknown>>(
     client,
@@ -2371,6 +2901,7 @@ export async function fetchSettingsValuesDirect(
   const selfNodes = isObj(results[1]) && Array.isArray(results[1]['Nodes']) ? results[1]['Nodes'] : [];
   const prefMatches = selfNodes.filter(isOwnedUserPrefsNode);
   let prefsNode: Record<string, unknown> | null = null;
+  let prefsTruncated = false;
   if (prefMatches.length === 1) {
     prefsNode = prefMatches[0]!;
   } else if (prefMatches.length > 1 || selfNodes.length >= USER_PREFS_SCAN_LIMIT) {
@@ -2379,12 +2910,36 @@ export async function fetchSettingsValuesDirect(
       const targetId = `state:${principal}:ui.prefs`;
       prefsNode = prefMatches.find((n) => n['id'] === targetId) ?? null;
       if (!prefsNode && selfNodes.length >= USER_PREFS_SCAN_LIMIT) {
-        const direct = await directStoreRead<Record<string, unknown>>(client, binding, { Node: { id: targetId } }, readOpts);
-        if (isOwnedUserPrefsNode(direct.result['Node'])) prefsNode = direct.result['Node'];
+        const direct = await directStoreRead<Record<string, unknown>>(
+          client,
+          binding,
+          { Node: { id: targetId } },
+          { ...readOpts, max_body_bytes: USER_PREFS_MAX_BODY_BYTES },
+        );
+        if (isOwnedUserPrefsNode(direct.result['Node'])) {
+          prefsNode = direct.result['Node'];
+          prefsTruncated = Boolean(direct.bodyTruncated) || isTruncatedPrefsNode(prefsNode);
+        }
       }
     }
   }
-  const navRail = prefsNode && isObj(prefsNode['body'])
+  if (prefsNode && !prefsTruncated && isTruncatedPrefsNode(prefsNode)) {
+    const direct = await directStoreRead<Record<string, unknown>>(
+      client,
+      binding,
+      { Node: { id: prefsNode['id'] } },
+      { ...readOpts, max_body_bytes: USER_PREFS_MAX_BODY_BYTES },
+    );
+    if (isOwnedUserPrefsNode(direct.result['Node'])) {
+      prefsNode = direct.result['Node'];
+      prefsTruncated = Boolean(direct.bodyTruncated) || isTruncatedPrefsNode(prefsNode);
+    } else {
+      prefsNode = null;
+      prefsTruncated = true;
+    }
+  }
+  navSt.lastReadGen = navStartGen;
+  const navRail = !prefsTruncated && prefsNode && isObj(prefsNode['body'])
     ? normalizeUserNavRailPref(prefsNode['body']['nav_rail'])
     : null;
   const overrideCount = Object.keys(values).length + (navRail ? 1 : 0);
@@ -2396,11 +2951,13 @@ export async function fetchSettingsValuesDirect(
     schemaHash: asTrim(body['schema_hash']) || 'direct-store-v1',
     file: { path: 'policy:store.settings', exists: Boolean(policyNode), writable: true, baseHash, overrideCount },
     values,
-    meta: {
-      [NAV_RAIL_SETTING_PATH]: navRail
-        ? { source: 'user', modified: true }
-        : { source: 'default', modified: false },
-    },
+    meta: prefsTruncated
+      ? {}
+      : {
+          [NAV_RAIL_SETTING_PATH]: navRail
+            ? { source: 'user', modified: true }
+            : { source: 'default', modified: false },
+        },
   };
 }
 
@@ -2440,68 +2997,34 @@ export async function patchSettingsDirect(
   const storePatch: Record<string, unknown> = {};
   const hostOps: { readonly op: string; readonly path: string; readonly value?: unknown }[] = [];
   const changedPaths: string[] = [];
-  let hasNavRailPatch = false;
-  let nextNavRail: Record<string, readonly string[]> | null = null;
+  let navRailPatch: ParsedNavRailPatch | null = null;
   for (const entry of ops) {
     changedPaths.push(entry.path);
     if (entry.path === NAV_RAIL_SETTING_PATH) {
       const checked = validateUserNavRailPatch(entry);
       if (!checked.ok) return { ok: false, status: 400, code: 'E_VALIDATION', error: checked.error };
-      hasNavRailPatch = true;
-      nextNavRail = checked.value;
+      navRailPatch = mergePendingNavPatch(navRailPatch, {
+        ...(checked.patch.hasLayout ? { l: checked.patch.layout } : {}),
+        ...(checked.patch.hasCollapsed ? { c: checked.patch.collapsed } : {}),
+      });
     } else if (entry.path.startsWith('models.') || entry.path.startsWith('store.') || entry.path.startsWith('channels.')) {
       storePatch[entry.path] = entry.op === 'unset' ? null : (entry.value ?? null);
     } else {
       hostOps.push(entry);
     }
   }
-  if (hasNavRailPatch && !opts?.validateOnly) {
+  if (navRailPatch && !opts?.validateOnly) {
     const principal = await resolveDirectHumanPrincipal(client, binding, opts?.storeId, opts?.signal);
     if (!principal) {
       return { ok: false, status: 403, code: 'E_FORBIDDEN', error: 'Authenticated human principal required to update navigation preferences' };
     }
-    const nodeId = `state:${principal}:ui.prefs`;
-    const readOpts = { ...(opts?.storeId ? { storeId: opts.storeId } : {}), ...(opts?.signal ? { signal: opts.signal } : {}) };
-    const { result } = await directStoreRead<Record<string, unknown>>(client, binding, { Node: { id: nodeId } }, readOpts);
-    const existing = isObj(result['Node']) && result['Node']['deleted'] !== true ? result['Node'] : null;
-    if (existing && asTrim(existing['owner']) !== principal) {
-      return { ok: false, status: 403, code: 'E_FORBIDDEN', error: 'User preferences node is not owned by caller' };
-    }
-    const curVer = existing && isSafeInt(existing['version']) ? existing['version'] : 0;
-    if (existing || nextNavRail !== null) {
-      const curBody = existing && isObj(existing['body']) ? existing['body'] : {};
-      const nextBody: Record<string, unknown> = { ...curBody };
-      const curNav = isObj(curBody['nav_rail']) ? curBody['nav_rail'] : null;
-      const mergedNav: Record<string, unknown> = {};
-      if (curNav && typeof curNav['collapsed'] === 'boolean') mergedNav['collapsed'] = curNav['collapsed'];
-      if (nextNavRail?.['order']) mergedNav['order'] = nextNavRail['order'];
-      if (nextNavRail?.['unpinned']) mergedNav['unpinned'] = nextNavRail['unpinned'];
-      if (Object.keys(mergedNav).length > 0) nextBody['nav_rail'] = mergedNav;
-      else delete nextBody['nav_rail'];
-      const res = await directStoreCommit(client, binding, {
-        preconditions: [{ NodeVersion: { id: nodeId, expected: curVer } }],
-        ops: [
-          {
-            PutNode: {
-              id: nodeId,
-              tags: [...USER_PREFS_TAGS],
-              owner: principal,
-              body: nextBody,
-            },
-          },
-        ],
-        ...(opts?.clientOpId && Object.keys(storePatch).length === 0 ? { clientOpId: opts.clientOpId } : {}),
-        ...readOpts,
-      });
-      if (!res.ok) {
-        return {
-          ok: false,
-          status: res.status,
-          ...(res.code ? { code: res.code } : {}),
-          error: res.message ?? 'Navigation preferences update failed',
-        };
-      }
-    }
+    const res = await commitUserNavRailPatch(client, binding, principal, navRailPatch, {
+      ...(opts?.clientOpId && Object.keys(storePatch).length === 0 ? { clientOpId: opts.clientOpId } : {}),
+      ...(opts?.storeId ? { storeId: opts.storeId } : {}),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+    if (!res.ok) return res;
+    getNavRailSyncState(binding).writeGen += 1;
   }
   if (Object.keys(storePatch).length > 0 && !opts?.validateOnly) {
     const m = /^v(\d+)$/.exec(baseHash.trim());
@@ -2540,6 +3063,28 @@ export async function patchSettingsDirect(
     });
   }
   return { ok: true, changedPaths, wrote: !opts?.validateOnly };
+}
+
+/** Rejects raw `config.toml` reads in Direct-Store mode (kept in lazy module for cold-entry budget). */
+export function rejectRawSettingsDirect(): never {
+  throw Object.assign(new Error('Raw config.toml is unavailable in Direct-Store mode.'), {
+    status: 403,
+    code: 'E_DIRECT_STORE_NO_RAW_SETTINGS',
+  });
+}
+
+/** Runs `patchSettingsDirect` and formats the Workbench `SettingsPatchOutcome` envelope. */
+export async function patchSettingsOutcomeDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  baseHash: string,
+  ops: ReadonlyArray<{ readonly op: string; readonly path: string; readonly value?: unknown }>,
+  opts?: { readonly storeId?: string; readonly validateOnly?: boolean; readonly signal?: AbortSignal; readonly clientOpId?: string },
+): Promise<Record<string, unknown>> {
+  const res = await patchSettingsDirect(client, binding, baseHash, ops, opts);
+  return res.ok
+    ? { ok: true, changedPaths: res.changedPaths ?? [], wrote: Boolean(res.wrote), snapshot: await fetchSettingsSnapshotDirect(client, binding, opts?.storeId, opts?.signal) }
+    : { ok: false, status: res.status ?? 409, code: res.code ?? 'E_PATCH', error: res.error ?? 'Patch failed', diagnostics: [], ...(res.currentBaseHash ? { currentBaseHash: res.currentBaseHash } : {}) };
 }
 
 export async function callPluginWidgetActionDirect(

@@ -889,6 +889,24 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     assert.equal(wipe.layoutNull, true, 'purgeInstance keeps in-memory nav layout cleared');
     assert.deepEqual(wipe.hintKeys, [], 'purgeInstance keeps nav boot hint cleared');
     assert.deepEqual(wipe.pinned, DEFAULT_SLOTS, 'purgeInstance keeps resolved pinned list reset');
+    // Clear persisted server-side ui.prefs so reloading this same --no-auth principal verifies
+    // zero local nav state survived purgeInstance (server-backed restore is tested in default_nav_cdp).
+    const prefsRd = await (await fetch(`${baseUrl}/stores/default/api/v1/read`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ op: 'read', read: { Node: { id: 'state:human:owner:ui.prefs' } } }),
+    })).json() as { result?: { Node?: { version?: number } | null } };
+    if (prefsRd.result?.Node) {
+      await fetch(`${baseUrl}/stores/default/api/v1/commit`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Origin: baseUrl },
+        body: JSON.stringify({
+          client_op_id: 'nav-customize-clear-prefs',
+          preconditions: [{ NodeVersion: { id: 'state:human:owner:ui.prefs', expected: prefsRd.result.Node.version ?? 0 } }],
+          ops: [{ PutNode: { id: 'state:human:owner:ui.prefs', tags: ['state', 'visibility:self'], owner: 'human:owner', body: {} } }],
+        }),
+      });
+    }
     await cdp.send('Page.reload');
     await waitReady();
     assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'reload after purgeInstance renders default nav slots');

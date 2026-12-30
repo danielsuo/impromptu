@@ -1485,10 +1485,12 @@ describe('shared Workbench nav layout model, persistence & overflow (task-385)',
     await h6.st.ready;
     h6.store.hydrate();
     assert.deepEqual(h6.store.layout.peek(), full6);
+    h6.bootBacking.setItem(`${h6.store.hintKey}:rcfg`, '1');
     h6.store.clear({ persist: true });
     assert.equal(h6.store.layout.peek(), null);
     assert.equal(h6.bootBacking.getItem(h6.store.hintKey), null);
     assert.equal(h6.bootBacking.getItem(`${h6.store.hintKey}:cfg`), null);
+    assert.equal(h6.bootBacking.getItem(`${h6.store.hintKey}:rcfg`), null);
     for (const h of [h1, h2, h3, h4, h5, h6]) h.store.dispose();
   });
 });

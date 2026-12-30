@@ -1189,3 +1189,109 @@ restart = {{ policy = "on_failure", min_backoff_ms = 5000, max_backoff_ms = 5000
     assert!(replies[0].body["body"].as_str().unwrap_or("").contains("timed out"));
     sup.shutdown().await;
 }
+
+#[tokio::test]
+async fn standing_reconcile_preserves_custom_display_name_until_cleared() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let store = make_store();
+    let human = Caller::human("owner").unwrap();
+
+    let toml_cfg = format!(
+        r#"
+[plugins.agents]
+file_checkpoints_enabled = false
+
+[agents.lead-profile]
+runtime = "alpha"
+display_name = "Alpha Lead"
+mcp_capabilities = ["store", "swarm", "tasks"]
+
+[deploy.alpha-lead]
+type = "lead-profile"
+principal = "peer-lead"
+handles = ["role:lead"]
+cwd = "{}"
+lifecycle = "standing"
+restart = {{ policy = "on_failure", min_backoff_ms = 5000, max_backoff_ms = 5000 }}
+"#,
+        work.display()
+    );
+    let cfg = AgentsConfigSet::from_toml_str(&toml_cfg).unwrap();
+    let start_once = |rt_dir: &str| {
+        let store = store.clone();
+        let cfg = cfg.clone();
+        let root = tmp.path().to_path_buf();
+        let rt_path = root.join(rt_dir);
+        async move {
+            let rt = FakeStandingRuntime::new("alpha", true);
+            let coord = make_coord(store, &rt_path);
+            coord.register_runtime(rt.clone()).unwrap();
+            coord.apply_config(cfg.clone()).unwrap();
+            let sup = StandingSupervisor::new(coord, fast_sup_cfg(&root));
+            assert!(sup.reconcile(&cfg.deployments).await.is_empty());
+            wait_until("session opened", || !rt.opens().is_empty()).await;
+            sup.shutdown().await;
+        }
+    };
+
+    start_once("rt1").await;
+    let initial = store.node_get("agent:peer-lead").unwrap().unwrap();
+    assert_eq!(initial.body["spec"]["display_name"], json!("Alpha Lead"));
+
+    // User rename with meta.display_name_custom = true survives supervisor restart.
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::PatchNode {
+                id: "agent:peer-lead".into(),
+                actor: human.principal.clone(),
+                patch: json!({
+                    "spec": { "display_name": "Captain Lead" },
+                    "meta": { "display_name_custom": true },
+                }),
+            }],
+        )
+        .unwrap();
+    start_once("rt2").await;
+    let renamed = store.node_get("agent:peer-lead").unwrap().unwrap();
+    assert_eq!(renamed.body["spec"]["display_name"], json!("Captain Lead"));
+    assert_eq!(renamed.body["meta"]["display_name_custom"], json!(true));
+
+    // Blank display_name falls back to profile.display_name on restart.
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::PatchNode {
+                id: "agent:peer-lead".into(),
+                actor: human.principal.clone(),
+                patch: json!({ "spec": { "display_name": "   " } }),
+            }],
+        )
+        .unwrap();
+    start_once("rt3").await;
+    let blank_reset = store.node_get("agent:peer-lead").unwrap().unwrap();
+    assert_eq!(blank_reset.body["spec"]["display_name"], json!("Alpha Lead"));
+
+    // Clearing meta.display_name_custom lets profile.display_name refresh again.
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::PatchNode {
+                id: "agent:peer-lead".into(),
+                actor: human.principal.clone(),
+                patch: json!({
+                    "spec": { "display_name": "Stale Name" },
+                    "meta": { "display_name_custom": null },
+                }),
+            }],
+        )
+        .unwrap();
+    start_once("rt4").await;
+    let cleared = store.node_get("agent:peer-lead").unwrap().unwrap();
+    assert_eq!(cleared.body["spec"]["display_name"], json!("Alpha Lead"));
+}

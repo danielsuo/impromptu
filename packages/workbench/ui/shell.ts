@@ -343,6 +343,7 @@ import type {
 import type {
   DirectStoreBinding,
   DirectStoreInput,
+  UserNavRailSyncMsg,
 } from './direct_store';
 import {
   ACTION_BLOB_UPLOAD,
@@ -3178,17 +3179,11 @@ export function createWorkbenchRailPrefStore(
     hydrate(): void {
       if (hydrated) return;
       hydrated = true;
-      if (clearedBeforeHydrate) {
-        clearedBeforeHydrate = false;
-        if (persisted.peek() !== null) persisted.value = null;
-        syncHint(false);
-        return;
-      }
-      if (touchedBeforeHydrate) {
-        touchedBeforeHydrate = false;
-        const cur = desktopCollapsed.peek();
+      if (clearedBeforeHydrate || touchedBeforeHydrate) {
+        const cur = clearedBeforeHydrate ? null : desktopCollapsed.peek();
+        clearedBeforeHydrate = touchedBeforeHydrate = false;
         if (persisted.peek() !== cur) persisted.value = cur;
-        syncHint(cur);
+        syncHint(cur === true);
         return;
       }
       const stored = persisted.peek();
@@ -3260,8 +3255,9 @@ export interface WorkbenchActionLayoutStore {
 const EMPTY_ACTION_LAYOUTS: WorkbenchActionLayoutMap = Object.freeze({});
 const MAX_ACTION_LAYOUT_VIEWS = 64;
 const MAX_ACTION_LAYOUT_SCOPES = 16;
-const isSafeActionLayoutKey = (k: string): boolean =>
-  k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
+function isSafeActionLayoutKey(k: string): boolean {
+  return !LOCAL_STORAGE_PROTO_KEYS.has(k);
+}
 
 function parseActionLayoutMap(raw: unknown): WorkbenchActionLayoutMap {
   if (!isRecord(raw)) return EMPTY_ACTION_LAYOUTS;
@@ -3546,6 +3542,7 @@ export function createWorkbenchNavLayoutStore(
       lastCfg = null;
       pendingCfg = undefined;
       removeStorageKey(opts.bootStorage, cfgKey);
+      removeStorageKey(opts.bootStorage, `${s.hintKey}:rcfg`);
       s.clear(clearOpts);
     },
     dispose: s.dispose,
@@ -7357,22 +7354,12 @@ export function createHttpWorkbenchBackend(
     },
     getRawSettings: async (): Promise<RawSettingsResponse> => {
       const ds = await dsReady();
-      if (ds) {
-        throw Object.assign(new Error('Raw config.toml is unavailable in Direct-Store mode.'), {
-          status: 403,
-          code: 'E_DIRECT_STORE_NO_RAW_SETTINGS',
-        });
-      }
+      if (ds) ds.m.rejectRawSettingsDirect();
       return (await getSettingsJson('/api/settings/raw', false)) as RawSettingsResponse;
     },
     async patchSettings(baseHash: string, ops: readonly SettingsPatchOp[], patchOpts?: SettingsPatchOptions): Promise<SettingsPatchOutcome> {
       const ds = await dsReady();
-      if (ds) {
-        const res = await ds.m.patchSettingsDirect(client, ds.b, baseHash, ops, patchOpts);
-        return res.ok
-          ? { ok: true, changedPaths: res.changedPaths ?? [], wrote: Boolean(res.wrote), snapshot: await settings.getSettings() }
-          : { ok: false, status: res.status ?? 409, code: res.code ?? 'E_PATCH', error: res.error ?? 'Patch failed', diagnostics: [], ...(res.currentBaseHash ? { currentBaseHash: res.currentBaseHash } : {}) };
-      }
+      if (ds) return ds.m.patchSettingsOutcomeDirect(client, ds.b, baseHash, ops, patchOpts) as unknown as SettingsPatchOutcome;
       const res = await fetchImpl('/api/settings', {
         method: 'PATCH',
         headers: { 'content-type': JSON_CT, accept: JSON_CT },
@@ -12448,26 +12435,35 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   let navScopeEpoch = 0;
   const abortNavPinFlights = (): void => {
     navScopeEpoch += 1;
+    pushNav(null);
     for (const fl of navPinFlights.values()) fl.abort();
     navPinFlights.clear();
     navRemoving.clear();
     if (navPending.peek().length) runP0(() => { navPending.value = []; });
   };
-  const railPrefs = createWorkbenchRailPrefStore({
-    state,
-    instanceId,
-    bootStorage: liveSync ? safeLocalStorage : null,
-  });
+  const railPrefs = createWorkbenchRailPrefStore(layoutOpts);
+  const pushNav = (m: UserNavRailSyncMsg | null): void => {
+    if (!liveSync || !directStoreReady) return;
+    const ep = navScopeEpoch;
+    void directStoreReady.then((b) => b && loadDirectStoreModule().then((d) =>
+      (!m || (!ac.signal.aborted && !signedOut && ep === navScopeEpoch))
+        ? d.syncShellNavRail(rawClient, b, ac.signal, isClientOffline, safeLocalStorage, navLayouts, railPrefs, settingsFullSnapshot, cacheSettingsSnapshot, runP0, state.ready, m)
+        : undefined,
+    )).catch(() => {});
+  };
   let clearDraftsMemoryRef: (() => void) | null = null;
+  const clearNavLayouts = (persist: boolean, all = false, clearToasts = true): void => {
+    const o = { persist };
+    if (all) { viewFilters.clearAll(o); railPrefs.clear(o); }
+    actionLayouts.clear(o);
+    abortNavPinFlights();
+    if (clearToasts) navToasts.clear();
+    navLayouts.clear(o);
+  };
   const clearPersistedAndActiveFilters = (persist = true): void => {
     clearBadgeCache();
     clearDraftsMemoryRef?.();
-    viewFilters.clearAll({ persist });
-    railPrefs.clear({ persist });
-    actionLayouts.clear({ persist });
-    abortNavPinFlights();
-    navToasts.clear();
-    navLayouts.clear({ persist });
+    clearNavLayouts(persist, true);
     resetAttachmentRecentsRef?.();
     resetKeepAliveDetailsRef?.(false);
     applySilentParams(stripWorkbenchViewFilters(params.peek(), pageRegistry.peek()));
@@ -12489,11 +12485,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     } else if (cleanUid) {
       next = viewFilters.bindStoreUid(cleanUid, params.peek());
     }
+    const syncUid = (): void => {
+      if (cleanUid) void offlineCache?.syncStoreFence({ storeUid: cleanUid, pagesAndBlobsOnly: true }).catch(() => false);
+    };
     if (forceClear || uidRotated) {
-      actionLayouts.clear({ persist: true });
-      abortNavPinFlights();
-      navToasts.clear();
-      navLayouts.clear({ persist: true });
+      clearNavLayouts(true);
       cancelNavIntentPrefetch?.();
       resetPrefetchHints();
       prefetch.setAuthState('unverified');
@@ -12504,19 +12500,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       recentIdlePrefetched = false;
       if (cleanUid && uidRotated) {
         readCache?.syncFence({ storeId, storeUid: cleanUid });
-        void offlineCache?.syncStoreFence({ storeUid: cleanUid, pagesAndBlobsOnly: true }).catch(() => false);
       } else {
         readCache?.clearStore(storeId);
         void offlineCache?.clearRemoteCache({ includeBlobs: true }).catch(() => undefined);
-        if (cleanUid) {
-          void offlineCache?.syncStoreFence({ storeUid: cleanUid, pagesAndBlobsOnly: true }).catch(() => false);
-        }
       }
+      syncUid();
       syncEng?.purge();
       resetKeepAliveDetailsRef?.(true);
-    } else if (cleanUid) {
-      void offlineCache?.syncStoreFence({ storeUid: cleanUid, pagesAndBlobsOnly: true }).catch(() => false);
-    }
+    } else syncUid();
     if (next) applySilentParams(next);
   };
   onCrossTabPurge((target) => {
@@ -12531,11 +12522,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   }, ac.signal);
   win?.addEventListener('storage', (ev: StorageEvent) => {
     if (ev.key === null || (!idbStorage && ev.key === WORKBENCH_LOCAL_STORAGE_KEY && ev.newValue === null)) {
-      viewFilters.clearAll({ persist: false });
-      railPrefs.clear({ persist: false });
-      actionLayouts.clear({ persist: false });
-      abortNavPinFlights();
-      navLayouts.clear({ persist: false });
+      clearNavLayouts(false, true, false);
     } else if (ev.key === actionLayouts.hintKey && ev.newValue === null) {
       actionLayouts.clear({ persist: false });
     } else if (ev.key === navLayouts.hintKey) {
@@ -14997,15 +14984,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     undo: () => void,
     redo: () => void,
   ): void => {
-    dispatcher.undoStack.push({
-      id: `wb-actions-${++undoSeq}`,
-      commandId,
-      label,
-      timestamp: Date.now(),
-      source: 'omnibox',
-      undo,
-      redo,
-    });
+    pushNavUndo(commandId, label, undo, redo, 'actions', 'omnibox');
     if (doc.body) {
       toast({ title: label, tone: 'neutral', durationMs: 4000, undo, document: doc });
     }
@@ -15060,16 +15039,30 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     label: string,
     undo: () => void,
     redo: () => void,
+    kind = 'nav',
+    source: 'pointer' | 'omnibox' = 'pointer',
   ): void => {
     dispatcher.undoStack.push({
-      id: `wb-nav-${++undoSeq}`,
+      id: `wb-${kind}-${++undoSeq}`,
       commandId,
       label,
       timestamp: Date.now(),
-      source: 'pointer',
+      source,
       undo,
       redo,
     });
+  };
+
+  const recordNavEdit = (
+    commandId: string,
+    label: string,
+    layout: WorkbenchNavLayout | null,
+    undo: () => void,
+    redo: () => void,
+  ): void => {
+    pushNav({ l: layout });
+    pushNavUndo(commandId, label, undo, redo);
+    navToasts.emit({ title: label, tone: 'neutral', durationMs: 4000, undo, undoLabel: 'Undo' });
   };
 
   const commitNavLayout = (
@@ -15081,10 +15074,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   ): boolean => {
     if (!setNavLayout(next)) return false;
     if (!silent) {
-      const undo = (): void => { setNavLayout(prev); };
-      const redo = (): void => { setNavLayout(next); };
-      pushNavUndo(commandId, label, undo, redo);
-      navToasts.emit({ title: label, tone: 'neutral', durationMs: 4000, undo, undoLabel: 'Undo' });
+      const go = (v: WorkbenchNavLayout | null) => (): void => { if (setNavLayout(v)) pushNav({ l: v }); };
+      recordNavEdit(commandId, label, next, go(prev), go(next));
     }
     return true;
   };
@@ -15196,10 +15187,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       : (needLazyOwner ? [] : invokeNavPinHandlers(page.plugin, cleanId, pinned, fac.signal));
     if (!needLazyOwner && syncTasks.length === 0) {
       ac.signal.removeEventListener('abort', onShellAbort);
-      if (!silent) {
-        pushNavUndo('workbench.nav.set_pinned', doneLabel, undo, redo);
-        navToasts.emit({ title: doneLabel, tone: 'neutral', durationMs: 4000, undo, undoLabel: 'Undo' });
-      }
+      if (!silent) recordNavEdit('workbench.nav.set_pinned', doneLabel, applied, undo, redo);
       return { changed: true, pinned };
     }
 
@@ -15256,6 +15244,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           const compacted = compactWorkbenchNavLayout(enabledPages.peek(), cur);
           if (!sameWorkbenchNavLayout(cur, compacted)) navLayouts.set(compacted);
         }));
+        if (!silent) pushNav({ l: navLayouts.layout.peek() });
         flight.settle(results);
         return true;
       } catch (err) {
@@ -16610,7 +16599,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       (args) => {
         const expandedArg = typeof args['expanded'] === 'boolean' ? args['expanded'] : undefined;
         const vw = win?.innerWidth ?? viewportWidth.peek();
-        return { expanded: railPrefs.toggle(vw, expandedArg) };
+        const prevC = railPrefs.desktopCollapsed.peek();
+        const expanded = railPrefs.toggle(vw, expandedArg);
+        const nextC = railPrefs.desktopCollapsed.peek();
+        if (nextC !== prevC) pushNav({ c: nextC });
+        return { expanded };
       },
       { category: 'Navigation', icon: 'chevron-left' },
     ),
@@ -17796,7 +17789,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     return Object.freeze([...set]);
   };
 
-  const applySnapshot = (snap: SettingsSnapshot, initialHydrate: boolean, changedPaths?: readonly string[]): void => {
+  const applySnapshot = (snap: SettingsSnapshot, initialHydrate: boolean, changedPaths?: readonly string[], fromCache = false): void => {
     settingsVersion.value = settingsVersion.peek() + 1;
     let feedbackSynced = false;
     applyShellSnapshotEffects(snap, {
@@ -17892,10 +17885,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const nrField = findSettingField(snap, nrKey);
     const nrUi = isRecord(snap.values) && isRecord(snap.values['ui']) ? snap.values['ui'] : null;
     const nrForce = Boolean(changedPaths?.includes(nrKey));
-    if (nrField || nrForce || (isRecord(snap.meta) && Object.hasOwn(snap.meta, nrKey)) || (nrUi && Object.hasOwn(nrUi, 'nav_rail'))) {
+    if (!fromCache && (nrField || nrForce || (isRecord(snap.meta) && Object.hasOwn(snap.meta, nrKey)) || (nrUi && Object.hasOwn(nrUi, 'nav_rail')))) {
       const rawNr = nrField ? nrField.effectiveValue : nrUi?.['nav_rail'];
-      const nextNr = isRecord(rawNr) ? normalizeWorkbenchNavLayout({ pinned: rawNr['order'], unpinned: rawNr['unpinned'] }) : null;
-      runP0(() => navLayouts.applyConfigured(nextNr, nrForce));
+      if (nrForce || !liveSync || !dsBinding) {
+        const nextNr = isRecord(rawNr) ? normalizeWorkbenchNavLayout({ pinned: rawNr['order'], unpinned: rawNr['unpinned'] }) : null;
+        runP0(() => navLayouts.applyConfigured(nextNr, nrForce));
+      }
+      pushNav({ s: rawNr ?? null, f: nrForce });
     }
     const defView = findSettingField(snap, 'plugins.workbench.default_view');
     const linkedField = findSettingField(snap, 'ui.linked_workbenches') ?? findSettingField(snap, 'linked_workbenches');
@@ -18154,18 +18150,21 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const hit = activeOfflineCache.peekPage<unknown>(SETTINGS_SNAP_KEY, recentPeekScope());
     return hit ? parseCachedSettings(hit.payload) : null;
   };
+  const applyCachedSettings = (cached: SettingsSnapshot): void => {
+    if (settingsSnapshot.peek() === null) {
+      settingsSnapshot.value = cached;
+      applySnapshot(cached, true, undefined, true);
+    } else {
+      settingsFullSnapshot.value = cached;
+    }
+  };
   const seedSettingsFromL1 = (): SettingsSnapshot | null => {
     const curFull = settingsFullSnapshot.peek();
     if (curFull !== null) return curFull;
     const cached = peekCachedSettings();
     if (cached) {
       settingsCachePrimed = true;
-      if (settingsSnapshot.peek() === null) {
-        settingsSnapshot.value = cached;
-        applySnapshot(cached, true);
-      } else {
-        settingsFullSnapshot.value = cached;
-      }
+      applyCachedSettings(cached);
     }
     return cached;
   };
@@ -18243,12 +18242,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const snapP = settingsFullSnapshot.peek() === null && !settingsCachePrimed
       ? readCachedSettings().then((cached) => {
           if (cached && ep === settingsScopeEpoch && isSettingsScopeActive() && settingsFullSnapshot.peek() === null) {
-            if (settingsSnapshot.peek() === null) {
-              settingsSnapshot.value = cached;
-              applySnapshot(cached, true);
-            } else {
-              settingsFullSnapshot.value = cached;
-            }
+            applyCachedSettings(cached);
           }
         })
       : Promise.resolve();
@@ -18575,12 +18569,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const cached = await readCachedSettings();
       if (ac.signal.aborted || signedOut || liveEp !== settingsLiveEpoch) return false;
       if (cached && ep === settingsScopeEpoch && settingsFullSnapshot.peek() === null) {
-        if (settingsSnapshot.peek() === null) {
-          settingsSnapshot.value = cached;
-          applySnapshot(cached, true);
-        } else {
-          settingsFullSnapshot.value = cached;
-        }
+        applyCachedSettings(cached);
       }
     }
     return true;

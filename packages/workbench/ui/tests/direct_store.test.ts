@@ -1703,7 +1703,7 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     const snap = await fetchSettingsSnapshotDirect(client, binding);
     assert.equal((snap['file'] as { overrideCount: number }).overrideCount, 1);
     assert.deepEqual((snap['values'] as Record<string, unknown>)['ui'], {
-      nav_rail: { order: ['chat', 'tasks', 'settings'], unpinned: ['brief'] },
+      nav_rail: { collapsed: true, order: ['chat', 'tasks', 'settings'], unpinned: ['brief'] },
     });
     assert.deepEqual((snap['meta'] as Record<string, unknown>)['ui.nav_rail'], { source: 'user', modified: true });
     assert.equal(authCalls, 0);
@@ -1722,13 +1722,14 @@ describe('workbench Direct-Store adapter (Option B)', () => {
       id: 'state:human:bob:ui.prefs', owner: 'human:bob', tags: ['state', 'visibility:self'],
       body: { theme: 'warm-paper', nav_rail: { collapsed: true, order: ['chat', 'views'] } }, version: 3,
     });
-    assert.deepEqual((await fetchSettingsValuesDirect(client, binding)).values['ui'], { nav_rail: { order: ['chat', 'views'] } });
+    assert.deepEqual((await fetchSettingsValuesDirect(client, binding)).values['ui'], { nav_rail: { collapsed: true, order: ['chat', 'views'] } });
 
     // 4. patchSettingsDirect rejects malformed patches fail-closed with 0 commits.
     for (const bad of [
       { op: 'merge', path: 'ui.nav_rail', value: { order: ['chat'] } },
       { op: 'set', path: 'ui.nav_rail', value: 'nope' },
       { op: 'set', path: 'ui.nav_rail', value: { extra: true } },
+      { op: 'set', path: 'ui.nav_rail', value: { collapsed: 'yes' } },
       { op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'chat'] } },
       { op: 'set', path: 'ui.nav_rail', value: { order: ['back'] } },
       { op: 'set', path: 'ui.nav_rail', value: { order: ['BAD/ID'] } },
@@ -1778,12 +1779,404 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     assert.equal(conflictRes.ok, false);
     assert.equal(conflictRes.status, 409);
 
-    // 7. Unset on absent node is a clean no-op.
+    // 7. Unset on absent node is a clean no-op; collapsed-only patch preserves order/unpinned and drops false.
     forceConflict = false;
     authBody = { authenticated: true, principal: 'human:carol' };
     const beforeCount = commits.length;
     assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'unset', path: 'ui.nav_rail' }])).ok, true);
+    assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { collapsed: false } }])).ok, true);
     assert.equal(commits.length, beforeCount);
+
+    authBody = { authenticated: true, principal: 'human:bob' };
+    assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'agents'] } }])).ok, true);
+    assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { collapsed: false } }])).ok, true);
+    assert.deepEqual(nodesById.get('state:human:bob:ui.prefs')!['body'], { theme: 'warm-paper', nav_rail: { order: ['chat', 'agents'] } });
+    assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { collapsed: true } }])).ok, true);
+    assert.deepEqual(nodesById.get('state:human:bob:ui.prefs')!['body'], { theme: 'warm-paper', nav_rail: { collapsed: true, order: ['chat', 'agents'] } });
+  });
+
+  it('coalesces, CAS-retries, reconciles, cancels, and guards truncated ui.nav_rail sync (task-7637)', async () => {
+    const {
+      fetchSettingsValuesDirect,
+      patchSettingsDirect,
+      patchSettingsOutcomeDirect,
+      rejectRawSettingsDirect,
+      handleUserNavRailSync,
+      cancelUserNavRailSync,
+    } = await import('../direct_store.ts');
+    const { normalizeWorkbenchNavLayout, sameWorkbenchNavLayout } = await import('../pages.ts');
+    interface NL { readonly pinned: readonly string[]; readonly unpinned: readonly string[]; }
+
+    let serverNode: Record<string, unknown> | null = null;
+    let snapshotOverride: Record<string, unknown> | null = null;
+    let directTruncated = false;
+    let authBody: Record<string, unknown> = { authenticated: true, principal: 'human:owner', read_only: false };
+    let conflictsLeft = 0;
+    let commitStatusOverride = 0;
+    interface Gate { entered: Promise<void>; markEntered: () => void; wait: Promise<void>; release: () => void; }
+    const mkGate = (): Gate => {
+      let markEntered!: () => void;
+      let release!: () => void;
+      const entered = new Promise<void>((r) => { markEntered = r; });
+      const wait = new Promise<void>((r) => { release = r; });
+      return { entered, markEntered, wait, release };
+    };
+    let gateCommit: Gate | null = null;
+    let gateSnapshot: Gate | null = null;
+    let gateAuth: Gate | null = null;
+    let readStatusOverride = 0;
+    const commits: Array<{ body: Record<string, unknown>; keepalive: boolean | undefined }> = [];
+    const readMaxBytes: Array<number | undefined> = [];
+
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        if (u.endsWith('/api/auth/status')) {
+          const snapAuth = structuredClone(authBody);
+          if (gateAuth) {
+            const g = gateAuth;
+            gateAuth = null;
+            g.markEntered();
+            await g.wait;
+          }
+          return jsonRes(snapAuth, 200);
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const payload = JSON.parse(String(init?.body ?? '{}')) as { read?: Record<string, unknown>; max_body_bytes?: number };
+          const rd = payload.read ?? {};
+          if (rd['Snapshot']) {
+            const snapNodes = snapshotOverride ? [snapshotOverride] : (serverNode ? [structuredClone(serverNode)] : []);
+            if (gateSnapshot) {
+              const g = gateSnapshot;
+              gateSnapshot = null;
+              g.markEntered();
+              await g.wait;
+            }
+            return jsonRes({ result: { Snapshot: { results: [{ Node: null }, { Nodes: snapNodes }, { Nodes: [] }] } } });
+          }
+          readMaxBytes.push(payload.max_body_bytes);
+          if (readStatusOverride) {
+            return jsonRes({ ok: false, code: readStatusOverride === 401 ? 'E_UNAUTH' : 'E_FORBIDDEN', error: 'read denied' }, readStatusOverride);
+          }
+          if (directTruncated && serverNode) {
+            return jsonRes({ result: { Node: { ...serverNode, body: { body_truncated: true, body_bytes: 70000 } } }, body_truncated: true });
+          }
+          return jsonRes({ result: { Node: serverNode ? structuredClone(serverNode) : null } });
+        }
+        if (u.endsWith('/api/v1/commit')) {
+          if (gateCommit) {
+            const g = gateCommit;
+            gateCommit = null;
+            g.markEntered();
+            await g.wait;
+          }
+          if (init?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+          const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          commits.push({ body: payload, keepalive: init?.keepalive });
+          if (commitStatusOverride) return jsonRes({ ok: false, code: 'E_FORBIDDEN', error: 'denied' }, commitStatusOverride);
+          if (conflictsLeft > 0) {
+            conflictsLeft -= 1;
+            const prevVer = Number(serverNode?.['version'] ?? 0);
+            serverNode = {
+              id: 'state:human:owner:ui.prefs',
+              owner: 'human:owner',
+              tags: ['state', 'visibility:self'],
+              body: { theme: 'concurrent', ...(serverNode?.['body'] as Record<string, unknown> ?? {}) },
+              version: prevVer + 1,
+            };
+            return jsonRes({ ok: false, code: 'E_CONFLICT', error: 'stale' }, 409);
+          }
+          const put = (payload['ops'] as Array<{ PutNode: Record<string, unknown> }>)[0]!.PutNode;
+          const prevVer = Number(serverNode?.['version'] ?? 0);
+          serverNode = { ...put, version: prevVer + 1, updated_at: 2000 };
+          return jsonRes({ ok: true, head_seq: prevVer + 1, nodes: [serverNode] });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const mkBinding = () => bindDirectStoreConfig(
+      client,
+      { stores: [{ id: 'primary', url: '/stores/primary' }], activeStoreId: 'primary' },
+      { basePath: '' },
+    );
+    const mkHost = (binding: ReturnType<typeof mkBinding>, initialLayout: NL | null = null, initialCollapsed = false) => {
+      const mem = new Map<string, string>();
+      const storage = {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => { mem.set(k, v); },
+        removeItem: (k: string) => { mem.delete(k); },
+      };
+      const hintKey = 'imp.wb.v2:default:nav:p1:default';
+      let cur: NL | null = normalizeWorkbenchNavLayout(initialLayout);
+      let lastCfg: NL | null = null;
+      let collapsed = initialCollapsed;
+      let offline = false;
+      let snap: Record<string, unknown> | null = { values: {}, meta: { 'ui.nav_rail': { source: 'default', modified: false } } };
+      const ac = new AbortController();
+      return {
+        mem,
+        ac,
+        setCur: (n: NL | null) => { cur = normalizeWorkbenchNavLayout(n); },
+        getCur: () => cur,
+        setLastCfg: (n: NL | null) => {
+          lastCfg = normalizeWorkbenchNavLayout(n);
+          if (lastCfg) mem.set(`${hintKey}:cfg`, JSON.stringify(lastCfg));
+          else mem.delete(`${hintKey}:cfg`);
+        },
+        setOffline: (v: boolean) => { offline = v; },
+        getCollapsed: () => collapsed,
+        setCollapsedLocal: (v: boolean) => { collapsed = v; },
+        getSnap: () => snap,
+        host: {
+          client,
+          binding,
+          signal: ac.signal,
+          isOffline: () => offline,
+          hintKey,
+          storage,
+          getLayout: () => cur,
+          applyLayout: (next: NL | null, force = false) => {
+            const clean = normalizeWorkbenchNavLayout(next);
+            if (!force && sameWorkbenchNavLayout(clean, lastCfg)) return false;
+            const prev = lastCfg;
+            lastCfg = clean;
+            if (clean) mem.set(`${hintKey}:cfg`, JSON.stringify(clean));
+            else mem.delete(`${hintKey}:cfg`);
+            if ((force || cur === null || sameWorkbenchNavLayout(cur, prev)) && !sameWorkbenchNavLayout(cur, clean)) {
+              cur = clean;
+              return true;
+            }
+            return false;
+          },
+          getCollapsed: () => collapsed,
+          setCollapsed: (c: boolean) => { collapsed = c; },
+          getSnap: () => snap,
+          setSnap: (s: Record<string, unknown>) => { snap = s; },
+          ready: Promise.resolve(),
+        },
+      };
+    };
+
+    // 1. Rapid edits coalesce into latest-wins with keepalive: true, update snapshot & :cfg/:rcfg, and skip no-op.
+    const b1 = mkBinding();
+    const h1 = mkHost(b1);
+    const l1 = { pinned: ['chat', 'agents', 'settings'], unpinned: [] };
+    const l2 = { pinned: ['agents', 'chat', 'settings'], unpinned: ['brief'] };
+    h1.setCur(l1);
+    const p1 = handleUserNavRailSync(h1.host, { l: l1 });
+    h1.setCur(l2);
+    h1.setCollapsedLocal(true);
+    const p2 = handleUserNavRailSync(h1.host, { l: l2 });
+    const p3 = handleUserNavRailSync(h1.host, { c: true });
+    await Promise.all([p1, p2, p3]);
+    assert.equal(commits.length, 1, 'rapid edits before auth/read coalesce into 1 commit');
+    assert.equal(commits[0]!.keepalive, true);
+    assert.deepEqual(serverNode?.['body'], { nav_rail: { collapsed: true, order: ['agents', 'chat', 'settings'], unpinned: ['brief'] } });
+    assert.equal(h1.mem.get(`${h1.host.hintKey}:rcfg`), '1');
+    assert.deepEqual((h1.getSnap()!['values'] as Record<string, unknown>)['ui'], {
+      nav_rail: { collapsed: true, order: ['agents', 'chat', 'settings'], unpinned: ['brief'] },
+    });
+    await handleUserNavRailSync(h1.host, { l: l2, c: true });
+    assert.equal(commits.length, 1, 'unchanged nav_rail skips redundant commit');
+
+    // 2. CAS 409 retries and preserves concurrently added sibling keys.
+    conflictsLeft = 1;
+    const l3 = { pinned: ['chat', 'tasks', 'settings'], unpinned: [] };
+    h1.setCur(l3);
+    await handleUserNavRailSync(h1.host, { l: l3 });
+    assert.deepEqual(serverNode?.['body'], { theme: 'concurrent', nav_rail: { collapsed: true, order: ['chat', 'tasks', 'settings'] } });
+
+    // 3. Reset to null while an earlier commit is in flight is NOT clobbered back to the earlier layout.
+    const cg1 = mkGate();
+    gateCommit = cg1;
+    h1.setCur(l1);
+    const inflight = handleUserNavRailSync(h1.host, { l: l1 });
+    await cg1.entered;
+    h1.setCur(null);
+    const resetP = handleUserNavRailSync(h1.host, { l: null });
+    cg1.release();
+    await Promise.all([inflight, resetP]);
+    assert.equal(h1.getCur(), null);
+    assert.deepEqual(serverNode?.['body'], { theme: 'concurrent', nav_rail: { collapsed: true } });
+
+    // 4. Stale in-flight fetchSettingsValuesDirect does not overwrite a newer committed nav edit.
+    const sg1 = mkGate();
+    gateSnapshot = sg1;
+    const staleFetch = fetchSettingsValuesDirect(client, b1);
+    await sg1.entered;
+    h1.setCur(l2);
+    await handleUserNavRailSync(h1.host, { l: l2 });
+    sg1.release();
+    const staleVals = await staleFetch;
+    await handleUserNavRailSync(h1.host, { s: (staleVals.values['ui'] as Record<string, unknown> | undefined)?.['nav_rail'] ?? null });
+    assert.deepEqual(h1.getCur(), l2, 'stale snapshot ignored after newer write');
+
+    // 4b. Snapshot started WHILE a nav write is in flight (after enqueue, before PutNode) does not
+    //     revert the just-committed layout/collapsed, even if a newer read finishes during await host.ready.
+    serverNode = { id: 'state:human:owner:ui.prefs', owner: 'human:owner', tags: ['state', 'visibility:self'], body: { theme: 'concurrent', nav_rail: { order: ['chat', 'agents', 'settings'] } }, version: 3 };
+    const cgMid = mkGate();
+    gateCommit = cgMid;
+    h1.setCur(l2);
+    const midWrite = handleUserNavRailSync(h1.host, { l: l2, c: true });
+    await cgMid.entered;
+    const sgMid = mkGate();
+    gateSnapshot = sgMid;
+    const midFetch = fetchSettingsValuesDirect(client, b1);
+    await sgMid.entered;
+    cgMid.release();
+    await midWrite;
+    sgMid.release();
+    const midVals = await midFetch;
+    const midNav = (midVals.values['ui'] as Record<string, unknown> | undefined)?.['nav_rail'] ?? null;
+    await handleUserNavRailSync(h1.host, { s: midNav });
+    assert.deepEqual(h1.getCur(), l2, 'mid-flight snapshot must not revert committed layout');
+    assert.equal(h1.getCollapsed(), true, 'mid-flight snapshot must not revert committed collapsed');
+    let releaseReady!: () => void;
+    const readyGate = new Promise<void>((r) => { releaseReady = r; });
+    const queuedStale = handleUserNavRailSync({ ...h1.host, ready: readyGate }, { s: midNav });
+    await fetchSettingsValuesDirect(client, b1);
+    releaseReady();
+    await queuedStale;
+    assert.deepEqual(h1.getCur(), l2, 'newer read during await ready must not un-stale older snapshot');
+    assert.equal(h1.getCollapsed(), true);
+
+    // 5. Fresh browser / post-401 wipe restores both layout and collapsed from Store.
+    const b2 = mkBinding();
+    const h2 = mkHost(b2);
+    const freshVals = await fetchSettingsValuesDirect(client, b2);
+    await handleUserNavRailSync(h2.host, { s: (freshVals.values['ui'] as Record<string, unknown>)['nav_rail'] });
+    assert.deepEqual(h2.getCur(), l2);
+    assert.equal(h2.getCollapsed(), true);
+
+    // 6. Legacy/offline local-only edit migrates up when server === prevCfg; cross-device change does not get clobbered.
+    serverNode = null;
+    const b3 = mkBinding();
+    const h3 = mkHost(b3, l1, true);
+    const emptyVals = await fetchSettingsValuesDirect(client, b3);
+    await handleUserNavRailSync(h3.host, { s: emptyVals.values['ui'] ?? null });
+    assert.deepEqual(serverNode!['body'], { nav_rail: { collapsed: true, order: ['chat', 'agents', 'settings'] } });
+
+    // Diverged local edit vs changed server stays local without overwriting server.
+    const beforeDiv = commits.length;
+    h3.setCur(l3);
+    serverNode = { id: 'state:human:owner:ui.prefs', owner: 'human:owner', tags: ['state', 'visibility:self'], body: { nav_rail: { order: ['agents', 'chat', 'settings'] } }, version: 2 };
+    const divVals = await fetchSettingsValuesDirect(client, b3);
+    await handleUserNavRailSync(h3.host, { s: (divVals.values['ui'] as Record<string, unknown>)['nav_rail'] });
+    assert.deepEqual(h3.getCur(), l3);
+    assert.equal(h3.getCollapsed(), false, 'non-diverged collapsed follows cross-device expand');
+    assert.equal(commits.length, beforeDiv);
+    // A second snapshot carrying the same cross-device layout must still not push the diverged local layout.
+    const divVals2 = await fetchSettingsValuesDirect(client, b3);
+    await handleUserNavRailSync(h3.host, { s: (divVals2.values['ui'] as Record<string, unknown>)['nav_rail'] });
+    assert.deepEqual(h3.getCur(), l3);
+    assert.equal(commits.length, beforeDiv, 'second diverged snapshot does not clobber server');
+
+    // 7. Offline edit defers until reconnect; read_only and 403 stay fail-closed; cancel drops in-flight commit.
+    const b4 = mkBinding();
+    const h4 = mkHost(b4);
+    h4.setOffline(true);
+    h4.setCur(l1);
+    await handleUserNavRailSync(h4.host, { l: l1 });
+    assert.equal(commits.length, beforeDiv, 'offline defers commit');
+    h4.setOffline(false);
+    await handleUserNavRailSync(h4.host, { s: null });
+    assert.equal(commits.length, beforeDiv + 1, 'reconnect flushes pending edit');
+
+    const b5 = mkBinding();
+    const h5 = mkHost(b5);
+    authBody = { authenticated: true, principal: 'human:owner', read_only: true };
+    const beforeRo = commits.length;
+    await handleUserNavRailSync(h5.host, { l: l2 });
+    assert.equal(commits.length, beforeRo, 'read-only principal emits 0 commits');
+
+    const b6 = mkBinding();
+    const h6 = mkHost(b6, l2);
+    authBody = { authenticated: true, principal: 'human:guest', read_only: false };
+    commitStatusOverride = 403;
+    serverNode = null;
+    await handleUserNavRailSync(h6.host, { l: l2 });
+    assert.deepEqual(h6.getCur(), l2, '403 keeps local layout intact');
+    const after403 = commits.length;
+    await handleUserNavRailSync(h6.host, { l: l3 });
+    assert.equal(commits.length, after403, '403 stops further sync attempts until reset');
+    commitStatusOverride = 0;
+
+    const b7 = mkBinding();
+    const h7 = mkHost(b7);
+    authBody = { authenticated: true, principal: 'human:owner', read_only: false };
+    const cg2 = mkGate();
+    gateCommit = cg2;
+    const cancelledP = handleUserNavRailSync(h7.host, { l: l1 });
+    await cg2.entered;
+    cancelUserNavRailSync(b7);
+    cg2.release();
+    await cancelledP;
+    assert.equal(commits.length, after403, 'cancelUserNavRailSync aborts in-flight commit');
+
+    // 7b. Cancelled /api/auth/status resolving late must not leak old principal into the new epoch.
+    const b8 = mkBinding();
+    const h8 = mkHost(b8);
+    serverNode = null;
+    authBody = { authenticated: true, principal: 'human:alice', read_only: false };
+    const ag1 = mkGate();
+    gateAuth = ag1;
+    const aliceP = handleUserNavRailSync(h8.host, { l: l1 });
+    await ag1.entered;
+    cancelUserNavRailSync(b8);
+    ag1.release();
+    await aliceP;
+    authBody = { authenticated: true, principal: 'human:bob', read_only: false };
+    await handleUserNavRailSync(h8.host, { l: l2 });
+    const bobPut = (commits.at(-1)!.body['ops'] as Array<{ PutNode: { id: string; owner: string } }>)[0]!.PutNode;
+    assert.equal(bobPut.id, 'state:human:bob:ui.prefs');
+    assert.equal(bobPut.owner, 'human:bob');
+
+    // 7c. directStoreRead 403 latches forbidden (no endless retry) and 401 drops pending + re-reads auth.
+    const b9 = mkBinding();
+    const h9 = mkHost(b9);
+    authBody = { authenticated: true, principal: 'human:guest', read_only: false };
+    readStatusOverride = 403;
+    readMaxBytes.length = 0;
+    await handleUserNavRailSync(h9.host, { l: l1 });
+    assert.equal(readMaxBytes.length, 1);
+    await handleUserNavRailSync(h9.host, { l: l2 });
+    await handleUserNavRailSync(h9.host, { s: null });
+    assert.equal(readMaxBytes.length, 1, 'read 403 stops further reads/retries');
+
+    const b10 = mkBinding();
+    const h10 = mkHost(b10);
+    authBody = { authenticated: true, principal: 'human:alice', read_only: false };
+    readStatusOverride = 401;
+    readMaxBytes.length = 0;
+    await handleUserNavRailSync(h10.host, { l: l1 });
+    assert.equal(readMaxBytes.length, 1);
+    readStatusOverride = 0;
+    serverNode = null;
+    await handleUserNavRailSync(h10.host, { s: null });
+    assert.equal(readMaxBytes.length, 1, 'read 401 clears pending instead of requeueing');
+    authBody = { authenticated: true, principal: 'human:owner', read_only: false };
+    await handleUserNavRailSync(h10.host, { l: l1 });
+    const ownerPut = (commits.at(-1)!.body['ops'] as Array<{ PutNode: { id: string } }>)[0]!.PutNode;
+    assert.equal(ownerPut.id, 'state:human:owner:ui.prefs', 'read 401 clears cached auth');
+
+    // 8. Truncated ui.prefs re-reads with max_body_bytes=65536; still-truncated omits meta & fails patch closed.
+    serverNode = { id: 'state:human:owner:ui.prefs', owner: 'human:owner', tags: ['state', 'visibility:self'], body: { nav_rail: { order: ['chat', 'agents'] } }, version: 5 };
+    snapshotOverride = { id: 'state:human:owner:ui.prefs', owner: 'human:owner', tags: ['state', 'visibility:self'], body: { body_truncated: true, body_bytes: 20000 }, version: 5 };
+    readMaxBytes.length = 0;
+    const recovered = await fetchSettingsValuesDirect(client, b7);
+    assert.deepEqual(readMaxBytes, [65536]);
+    assert.deepEqual(recovered.values['ui'], { nav_rail: { order: ['chat', 'agents'] } });
+    directTruncated = true;
+    const stillTrunc = await fetchSettingsValuesDirect(client, b7);
+    assert.equal(stillTrunc.values['ui'], undefined);
+    assert.equal(Object.hasOwn(stillTrunc.meta, 'ui.nav_rail'), false);
+    const truncPatch = await patchSettingsDirect(client, b7, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { order: ['chat'] } }]);
+    assert.equal(truncPatch.ok, false);
+    assert.equal(truncPatch.code, 'E_BODY_TRUNCATED');
+    const truncOutcome = await patchSettingsOutcomeDirect(client, b7, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { order: ['chat'] } }]);
+    assert.equal(truncOutcome['ok'], false);
+    assert.equal(truncOutcome['code'], 'E_BODY_TRUNCATED');
+    assert.throws(() => rejectRawSettingsDirect(), (e: unknown) => (e as { code?: string }).code === 'E_DIRECT_STORE_NO_RAW_SETTINGS');
   });
 
   it('skips loading approvals.js on zero-pending or failed direct-store fetchPendingApprovals and loads it when pending', async () => {

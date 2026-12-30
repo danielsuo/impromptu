@@ -92,6 +92,9 @@ async function openCdp(url: string): Promise<Cdp> {
 
 describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7492)', { skip: SKIP }, () => {
   let baseUrl = '';
+  let srvPort = 0;
+  let srvCfg = '';
+  let srvEnv: NodeJS.ProcessEnv = {};
   let srvTmp = '';
   let chrTmp = '';
   let srv: ChildProcess | null = null;
@@ -100,6 +103,8 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
   let principal = 'human:owner';
   let opSeq = 0;
   const errors: string[] = [];
+  const httpErrors: string[] = [];
+  let trackHttpErrors = false;
 
   const ev = async <T = unknown>(body: string): Promise<T> => {
     const r = await cdp.send('Runtime.evaluate', {
@@ -166,27 +171,24 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
     assert.equal(res.ok, true, `put ui.prefs failed ${res.status}: ${txt}`);
   };
 
-  before(async () => {
-    assert.ok(CHROME && IMP_BIN);
-    const port = await allocPort();
-    baseUrl = `http://127.0.0.1:${port}`;
-    srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-dn-s-'));
-    for (const sub of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, sub), { recursive: true });
-    const cfg = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(cfg, `[ui]\ndeveloper_mode = true\nuser_name = "tester"\n`, { mode: 0o600 });
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
-    Object.assign(env, {
-      HOME: join(srvTmp, 'home'),
-      XDG_CONFIG_HOME: join(srvTmp, 'xdg'),
-      XDG_STATE_HOME: join(srvTmp, 'state'),
-      IMP_REPO_ROOT: REPO_ROOT,
-      IMP_UI_ASSETS_ROOT: REPO_ROOT,
-      IMP_STORE_NO_DAEMON: '1',
-    });
+  const stopServer = async (): Promise<void> => {
+    const proc = srv;
+    srv = null;
+    if (proc && proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(3000)]);
+      if (proc.exitCode === null) {
+        proc.kill('SIGKILL');
+        await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(1000)]);
+      }
+    }
+  };
+
+  const startServer = async (): Promise<void> => {
+    assert.ok(IMP_BIN);
     let log = '';
-    srv = spawn(IMP_BIN, ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'], {
-      cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
+    srv = spawn(IMP_BIN, ['serve', 'ui', '--config', srvCfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(srvPort), '--no-auth', '--no-hot-reload'], {
+      cwd: REPO_ROOT, env: srvEnv, stdio: ['ignore', 'pipe', 'pipe'],
     });
     srv.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
     srv.stderr?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
@@ -197,6 +199,28 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
       if (!ready) await sleep(100);
     }
     assert.equal(ready, true, `server did not become ready: ${log}`);
+  };
+
+  before(async () => {
+    assert.ok(CHROME && IMP_BIN);
+    srvPort = await allocPort();
+    baseUrl = `http://127.0.0.1:${srvPort}`;
+    srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-dn-s-'));
+    for (const sub of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, sub), { recursive: true });
+    srvCfg = join(srvTmp, 'xdg', 'config.toml');
+    writeFileSync(srvCfg, `[ui]\ndeveloper_mode = true\nuser_name = "tester"\n\n[plugins.flywheel]\nenabled = true\n`, { mode: 0o600 });
+    srvEnv = { ...process.env };
+    for (const k of Object.keys(srvEnv)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete srvEnv[k];
+    Object.assign(srvEnv, {
+      HOME: join(srvTmp, 'home'),
+      XDG_CONFIG_HOME: join(srvTmp, 'xdg'),
+      XDG_STATE_HOME: join(srvTmp, 'state'),
+      IMP_REPO_ROOT: REPO_ROOT,
+      IMP_UI_ASSETS_ROOT: REPO_ROOT,
+      IMP_STORE_NO_DAEMON: '1',
+      IMP_SECRET_BACKEND: 'vault',
+    });
+    await startServer();
 
     const auth = (await (await fetch(`${baseUrl}/stores/default/api/auth/status`, { headers: { Origin: baseUrl } })).json()) as { principal?: string };
     if (auth.principal) principal = auth.principal;
@@ -218,6 +242,13 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: BOOT_PROBE_JS });
     cdp.on('Runtime.exceptionThrown', (p) => errors.push(`pageerror: ${JSON.stringify(p['exceptionDetails'])}`));
     cdp.on('Runtime.consoleAPICalled', (p) => { if (p['type'] === 'error') errors.push(`console.error: ${JSON.stringify(p['args'])}`); });
+    cdp.on('Network.responseReceived', (p) => {
+      if (!trackHttpErrors) return;
+      const r = p['response'] as { status?: number; url?: string } | undefined;
+      if (r && typeof r.status === 'number' && r.status >= 400) {
+        httpErrors.push(`${r.status} ${r.url ?? ''}`);
+      }
+    });
   });
 
   after(async () => {
@@ -420,13 +451,373 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
       'cross-device ui.nav_rail update applied',
     );
 
-    // Diverged local edit is preserved across reload even if server config changes.
-    await ev(`window.__impWorkbench.nav.setPinned('views', true, { silent: true });`);
-    await putPrefsNode({ nav_rail: { order: FULL_SLOTS } });
+    // Diverged (unsynced/offline) local edit is preserved across reload even if server config changes.
+    await cdp.send('Network.setBlockedURLs', { urls: ['*/api/v1/commit'] });
+    try {
+      await ev(`window.__impWorkbench.nav.setPinned('views', true, { silent: true });`);
+      await sleep(200);
+      await putPrefsNode({ nav_rail: { order: FULL_SLOTS } });
+    } finally {
+      await cdp.send('Network.setBlockedURLs', { urls: [] });
+    }
     await cdp.send('Page.reload');
     await waitReady();
     await sleep(600);
     assert.deepEqual(await getSlots(), ['chat', 'tasks', 'flywheel', 'views', 'settings']);
     assert.deepEqual(errors, []);
+  });
+
+  it('5. Customize pin/unpin/reorder/reset & desktop rail collapse persist to Store across hard reload, local wipe (401/re-pair), and server restart (task-7637)', async () => {
+    const waitForPrefs = async (pred: (nav: Record<string, unknown> | undefined) => boolean, label: string): Promise<Record<string, unknown> | undefined> => {
+      const deadline = Date.now() + 10_000;
+      let last: Record<string, unknown> | undefined;
+      while (Date.now() < deadline) {
+        const node = await readPrefsNode();
+        last = (node?.['body'] as Record<string, unknown> | undefined)?.['nav_rail'] as Record<string, unknown> | undefined;
+        if (pred(last)) return last;
+        await sleep(75);
+      }
+      throw new Error(`timed out waiting for ui.prefs (${label}); last=${JSON.stringify(last)}`);
+    };
+
+    errors.length = 0;
+    httpErrors.length = 0;
+    trackHttpErrors = true;
+    await setVp(1440, 900, false);
+    await putPrefsNode({ theme: 'terminal-one-dark' });
+    await ev(`window.__impWorkbench.nav.reset();`);
+    await waitForPrefs((n) => n === undefined, 'initial reset');
+    // Visit Settings once to populate a cached SETTINGS_SNAP_KEY snapshot with default ui.nav_rail,
+    // then return to / and customize purely from the Customize picker + rail toggle (no Settings Save).
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=settings` });
+    await waitReady();
+    await waitFor(`document.querySelector('[data-disc-key="cat:navigation"]')`, 'settings cached');
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await waitReady();
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
+
+    // Open Customize picker: pin agents, unpin brief, move agents up to slot 0, close.
+    await ev(`document.getElementById('imp-wb-nav-customize').click();`);
+    await waitFor(`document.querySelector('[data-page-id="agents"] [data-action="nav-pin"]')`, 'customize agents pin');
+    await ev(`document.querySelector('[data-page-id="agents"] [data-action="nav-pin"]').click();`);
+    await waitFor(`document.querySelector('[data-page-id="brief"] [data-action="nav-unpin"]')`, 'customize brief unpin');
+    await ev(`document.querySelector('[data-page-id="brief"] [data-action="nav-unpin"]').click();`);
+    await waitFor(`document.querySelector('[data-page-id="agents"] [data-action="nav-move-up"]:not([disabled])')`, 'customize agents move-up');
+    await ev(`document.querySelector('[data-page-id="agents"] [data-action="nav-move-up"]').click();`);
+    await ev(`document.querySelector('[data-action="nav-done"]').click();`);
+    assert.deepEqual(await getSlots(), ['agents', 'chat', 'settings']);
+
+    // Collapse desktop rail, then verify tablet toggle stays session-local and does not overwrite Store.
+    await ev(`document.getElementById('imp-wb-rail-toggle').click();`);
+    await waitFor(`document.getElementById('imp-wb-rail-toggle')?.getAttribute('aria-expanded') === 'false'`, 'rail collapsed');
+    await waitForPrefs(
+      (n) => Boolean(n && n['collapsed'] === true && JSON.stringify(n['order']) === JSON.stringify(['agents', 'chat', 'settings']) && JSON.stringify(n['unpinned']) === JSON.stringify(['brief'])),
+      'interactive nav + collapsed persisted',
+    );
+    await setVp(800, 900, false);
+    await ev(`document.getElementById('imp-wb-rail-toggle').click();`);
+    await sleep(200);
+    await setVp(1440, 900, false);
+    const saved = await readPrefsNode();
+    assert.deepEqual(saved?.['body'], {
+      theme: 'terminal-one-dark',
+      nav_rail: { collapsed: true, order: ['agents', 'chat', 'settings'], unpinned: ['brief'] },
+    });
+
+    // Hard reload (Ctrl+Shift+R): zero flash of default despite earlier cached Settings snapshot.
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await waitReady();
+    await sleep(500);
+    assert.deepEqual(await getSlots(), ['agents', 'chat', 'settings']);
+    assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-rail-toggle')?.getAttribute('aria-expanded');`), 'false');
+    const observed = await ev<string[]>(`return [...(window.__navOrders || [])];`);
+    assert.equal(observed.includes(DEFAULT_SLOTS.join(',')), false, `must not flash default on hard reload: ${JSON.stringify(observed)}`);
+    const badOutbox1 = await ev<unknown[]>(`return window.__impWorkbench.state.outbox.peek().filter((e) => e.status !== 'acked');`);
+    assert.deepEqual(badOutbox1, [], 'zero Sync & Queue errors after hard reload');
+
+    // Simulate 401/re-pair local wipe (purgeInstance) + full server restart against the same store.db.
+    const wiped = await ev<{ navKeys: string[]; railKeys: string[] }>(`
+      const { purgeInstance } = await import('@imp/core/idb.js');
+      const iid = window.__impWorkbench.client.instanceId || 'default';
+      await purgeInstance(iid);
+      return {
+        navKeys: Object.keys(localStorage).filter((k) => k.includes(':nav:')),
+        railKeys: Object.keys(localStorage).filter((k) => k.endsWith(':rail')),
+      };
+    `);
+    assert.deepEqual(wiped, { navKeys: [], railKeys: [] });
+
+    trackHttpErrors = false;
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await stopServer();
+    await startServer();
+    trackHttpErrors = true;
+
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await waitReady();
+    await waitFor(
+      `[...document.querySelectorAll('#imp-wb-nav button[data-slot-id]')].map((b) => b.dataset.slotId).join(',') === 'agents,chat,settings'`,
+      'nav layout restored from Store after wipe + restart',
+    );
+    await waitFor(
+      `document.getElementById('imp-wb-rail-toggle')?.getAttribute('aria-expanded') === 'false'`,
+      'collapsed rail restored from Store after wipe + restart',
+    );
+    const badOutbox2 = await ev<unknown[]>(`return window.__impWorkbench.state.outbox.peek().filter((e) => e.status !== 'acked');`);
+    assert.deepEqual(badOutbox2, [], 'zero Sync & Queue errors after restart');
+
+    // Reset via Customize + expand rail persist back to Store (preserving sibling theme key).
+    await ev(`document.getElementById('imp-wb-nav-customize').click();`);
+    await waitFor(`document.querySelector('[data-action="nav-reset"]:not([disabled])')`, 'customize reset');
+    await ev(`document.querySelector('[data-action="nav-reset"]').click();`);
+    await ev(`document.querySelector('[data-action="nav-done"]').click();`);
+    await ev(`document.getElementById('imp-wb-rail-toggle').click();`);
+    await waitForPrefs((n) => n === undefined, 'reset + expand cleared nav_rail');
+    assert.deepEqual((await readPrefsNode())?.['body'], { theme: 'terminal-one-dark' });
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await waitReady();
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
+    assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-rail-toggle')?.getAttribute('aria-expanded');`), 'true');
+
+    trackHttpErrors = false;
+    assert.deepEqual(httpErrors, [], `unexpected HTTP errors: ${httpErrors.join(' | ')}`);
+    assert.deepEqual(errors, [], `unexpected console/page errors: ${errors.join(' | ')}`);
+  });
+
+  it('6. agent roster create/edit/rename/delete & @lead model designation persist across hard reload and server restart (task-7637)', async () => {
+    const storePost = async (ep: 'read' | 'commit', body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const res = await fetch(`${baseUrl}/stores/default/api/v1/${ep}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Origin: baseUrl },
+        body: JSON.stringify(body),
+      });
+      const txt = await res.text();
+      assert.equal(res.ok, true, `store ${ep} failed ${res.status}: ${txt}`);
+      return JSON.parse(txt) as Record<string, unknown>;
+    };
+    const readNode = async (id: string): Promise<Record<string, unknown> | null> => {
+      const d = await storePost('read', { op: 'read', read: { Node: { id } } });
+      return ((d['result'] as Record<string, unknown> | undefined)?.['Node'] as Record<string, unknown> | null) ?? null;
+    };
+
+    errors.length = 0;
+    httpErrors.length = 0;
+    await setVp(1440, 900, false);
+
+    // Seed supervisor-managed @lead and runtime model catalogs in the real Store.
+    const nowMs = Date.now();
+    await storePost('commit', {
+      client_op_id: `dn-seed-agents-${++opSeq}`,
+      preconditions: [{ NodeVersion: { id: 'agent:lead', expected: 0 } }],
+      ops: [
+        {
+          PutNode: {
+            id: 'agent:lead',
+            tags: ['actor', 'agent', 'standing', 'role:lead', 'model:stale'],
+            owner: principal,
+            body: {
+              heartbeat_ms: nowMs,
+              spec: { role: 'lead', display_name: 'Lead', model: 'claude/sonnet', keep_alive: true },
+              meta: { status: 'idle', managed_by: 'agents', standing_deploy: 'lead', model: 'claude/sonnet' },
+            },
+          },
+        },
+        {
+          PutNode: {
+            id: 'agent_runtime:claude',
+            tags: ['agent_runtime'],
+            owner: principal,
+            body: { runtime_id: 'claude', plugin_id: 'claude', display_name: 'Claude', models: ['claude/sonnet', 'claude/opus'] },
+          },
+        },
+        {
+          PutNode: {
+            id: 'agent_runtime:gemini',
+            tags: ['agent_runtime'],
+            owner: principal,
+            body: { runtime_id: 'gemini', plugin_id: 'gemini', display_name: 'Gemini', models: ['gemini/gemini-2.5-pro'] },
+          },
+        },
+      ],
+    });
+
+    trackHttpErrors = true;
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=agents` });
+    await waitReady();
+    await waitFor(`document.querySelector('.swarm-agent-row[data-agent-id="lead"]')`, 'lead row rendered');
+
+    // Create alice via the live Add Agent UI dialog, then verify multi-op CAS version,
+    // back-to-back edit, @lead rename + model change, and 403 refusal on deleting managed @lead.
+    const mut = await ev<{
+      createdVer: number;
+      edit1Ver: number;
+      edit2Ok: boolean;
+      edit2Ver: number;
+      leadModelVer: number;
+      leadRenOk: boolean;
+      leadRenVer: number;
+      leadDelStatus: number;
+      leadDelManaged: boolean;
+    }>(`
+      const addBtn = document.querySelector('[data-action="add-agent"], #pane-topbar [aria-label="New agent"]');
+      if (!addBtn) throw new Error('missing New agent button');
+      addBtn.click();
+      const dl = Date.now() + 5000;
+      let dlg = null;
+      while (Date.now() < dl) {
+        dlg = document.querySelector('imp-dialog[data-part="agent-form-dialog"][open]');
+        if (dlg) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      if (!dlg) throw new Error('agent-form-dialog did not open');
+      const idInp = dlg.querySelector('imp-input[name="id"]');
+      idInp.value = 'alice';
+      idInp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+      const sel = dlg.querySelector('imp-select[data-field="model"]');
+      if (sel) sel.value = 'claude/sonnet';
+      dlg.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      while (Date.now() < dl && dlg.open) await new Promise((r) => setTimeout(r, 25));
+      if (dlg.open) throw new Error('create failed: ' + (dlg.querySelector('[data-part="form-error"]')?.textContent || ''));
+
+      const crudUrl = performance.getEntriesByType('resource').map((e) => e.name).find((u) => u.includes('/swarm/') && u.endsWith('/agent_crud.js'));
+      if (!crudUrl) throw new Error('agent_crud.js resource URL not found');
+      const { createHttpAgentsApi } = await import(crudUrl);
+      const api = createHttpAgentsApi({ client: window.__impWorkbench.client });
+
+      const got0 = await api.getAgent('alice');
+      if (!got0.ok) throw new Error('get alice failed: ' + got0.error);
+      // 3-op commit (PatchNode + RemoveTags role:worker + AddTags role:reviewer): version 1 -> 4.
+      const e1 = await api.updateAgent('alice', {
+        role: 'reviewer',
+        model: 'claude/opus',
+        display_name: 'Alice R',
+        expected_version: got0.data.agent.version,
+      });
+      if (!e1.ok) throw new Error('edit1 failed: ' + e1.error);
+      // Immediate follow-up edit using returned version must NOT hit 409 CAS conflict.
+      const e2 = await api.updateAgent('alice', {
+        description: 'Persisted reviewer',
+        expected_version: e1.data.agent.version,
+      });
+      // @lead: 2-op model update (PatchNode + RemoveTags model:stale) 1 -> 3, then rename 3 -> 4.
+      const lm = await api.setAgentModel('lead', 'gemini/gemini-2.5-pro');
+      if (!lm.ok) throw new Error('lead model failed: ' + lm.error);
+      const lr = await api.updateAgent('lead', {
+        display_name: 'Captain Lead',
+        expected_version: lm.data.agent.version,
+      });
+      const ld = await api.deleteAgent('lead', { force: true });
+      return {
+        createdVer: got0.data.agent.version,
+        edit1Ver: e1.data.agent.version,
+        edit2Ok: e2.ok,
+        edit2Ver: e2.ok ? e2.data.agent.version : -1,
+        leadModelVer: lm.data.agent.version,
+        leadRenOk: lr.ok,
+        leadRenVer: lr.ok ? lr.data.agent.version : -1,
+        leadDelStatus: ld.ok ? 200 : ld.status,
+        leadDelManaged: !ld.ok && ld.error.includes('managed by the agents supervisor'),
+      };
+    `);
+    assert.deepEqual(mut, {
+      createdVer: 1,
+      edit1Ver: 4,
+      edit2Ok: true,
+      edit2Ver: 5,
+      leadModelVer: 3,
+      leadRenOk: true,
+      leadRenVer: 4,
+      leadDelStatus: 403,
+      leadDelManaged: true,
+    });
+
+    const assertRoster = async (label: string): Promise<void> => {
+      await waitFor(`document.querySelector('.swarm-agent-row[data-agent-id="lead"]')`, `${label}: lead row`);
+      await waitFor(`document.querySelector('.swarm-agent-row[data-agent-id="alice"]')`, `${label}: alice row`);
+      const snap = await ev<{
+        aliceText: string;
+        leadText: string;
+        aliceModel: string;
+        leadModel: string;
+        badOutbox: unknown[];
+      }>(`
+        const ar = document.querySelector('.swarm-agent-row[data-agent-id="alice"]');
+        const lr = document.querySelector('.swarm-agent-row[data-agent-id="lead"]');
+        const am = ar?.querySelector('[data-action="change-agent-model"]')?.value || '';
+        const lm = lr?.querySelector('[data-action="change-agent-model"]')?.value || '';
+        return {
+          aliceText: ar?.textContent || '',
+          leadText: lr?.textContent || '',
+          aliceModel: am,
+          leadModel: lm,
+          badOutbox: window.__impWorkbench.state.outbox.peek().filter((e) => e.status !== 'acked'),
+        };
+      `);
+      assert.ok(snap.aliceModel === 'claude/opus' || snap.aliceText.includes('claude/opus'), `${label}: alice model missing: ${JSON.stringify(snap)}`);
+      assert.ok(snap.leadModel === 'gemini/gemini-2.5-pro' || snap.leadText.includes('gemini/gemini-2.5-pro'), `${label}: lead model missing: ${JSON.stringify(snap)}`);
+      assert.deepEqual(snap.badOutbox, [], `${label}: zero Sync & Queue errors`);
+
+      const aliceNode = await readNode('agent:alice');
+      const aliceBody = aliceNode?.['body'] as { spec: Record<string, unknown>; meta: Record<string, unknown> };
+      assert.equal(aliceNode?.['version'], 5);
+      assert.equal(aliceBody.spec['role'], 'reviewer');
+      assert.equal(aliceBody.spec['model'], 'claude/opus');
+      assert.equal(aliceBody.spec['display_name'], 'Alice R');
+      assert.equal(aliceBody.spec['description'], 'Persisted reviewer');
+      assert.equal(aliceBody.meta['display_name_custom'], true);
+
+      const leadNode = await readNode('agent:lead');
+      const leadBody = leadNode?.['body'] as { spec: Record<string, unknown>; meta: Record<string, unknown> };
+      assert.equal(leadNode?.['version'], 4);
+      assert.equal(leadBody.spec['model'], 'gemini/gemini-2.5-pro');
+      assert.equal(leadBody.meta['model'], 'gemini/gemini-2.5-pro');
+      assert.equal(leadBody.spec['display_name'], 'Captain Lead');
+      assert.equal(leadBody.meta['display_name_custom'], true);
+      assert.equal((leadNode?.['tags'] as string[]).includes('model:stale'), false);
+    };
+
+    // 1. Hard reload (Ctrl+Shift+R).
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await waitReady();
+    await assertRoster('after hard reload');
+
+    // 2. Full server restart against the same store.db.
+    trackHttpErrors = false;
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await stopServer();
+    await startServer();
+    trackHttpErrors = true;
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=agents` });
+    await waitReady();
+    await assertRoster('after server restart');
+
+    // 3. Delete user-created alice -> survives hard reload & restart; @lead remains intact.
+    const delOk = await ev<boolean>(`
+      const crudUrl = performance.getEntriesByType('resource').map((e) => e.name).find((u) => u.includes('/swarm/') && u.endsWith('/agent_crud.js'));
+      const { createHttpAgentsApi } = await import(crudUrl);
+      const api = createHttpAgentsApi({ client: window.__impWorkbench.client });
+      const r = await api.deleteAgent('alice');
+      if (!r.ok) throw new Error('delete alice failed: ' + r.status + ' ' + r.error);
+      return r.data.deleted;
+    `);
+    assert.equal(delOk, true);
+    assert.equal(await readNode('agent:alice'), null);
+
+    trackHttpErrors = false;
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await stopServer();
+    await startServer();
+    trackHttpErrors = true;
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=agents` });
+    await waitReady();
+    await waitFor(`document.querySelector('.swarm-agent-row[data-agent-id="lead"]')`, 'after delete restart: lead row');
+    await sleep(300);
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('.swarm-agent-row[data-agent-id="alice"]'));`), false, 'deleted alice stays gone after restart');
+    assert.equal(await readNode('agent:alice'), null);
+    assert.ok(await readNode('agent:lead'));
+
+    trackHttpErrors = false;
+    assert.deepEqual(httpErrors, [], `unexpected HTTP errors: ${httpErrors.join(' | ')}`);
+    assert.deepEqual(errors, [], `unexpected console/page errors: ${errors.join(' | ')}`);
   });
 });

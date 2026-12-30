@@ -65,6 +65,7 @@ const TAG_ROLE_PREFIX: &str = "role:";
 const META_LIFECYCLE: &str = "lifecycle";
 const META_MANAGED_BY: &str = "managed_by";
 const META_MANUALLY_STOPPED: &str = "manually_stopped";
+const META_DISPLAY_NAME_CUSTOM: &str = "display_name_custom";
 const META_STANDING_DEPLOY: &str = "standing_deploy";
 const META_STANDING_DIAGNOSTIC: &str = "standing_diagnostic";
 const META_SESSION_ID: &str = "session_id";
@@ -2412,6 +2413,16 @@ fn upsert_standing_actor(
         if !stopped {
             body.insert("heartbeat_ms".into(), json!(now_ms));
         }
+        let keep_custom_display_name = body
+            .get("meta")
+            .and_then(|m| m.get(META_DISPLAY_NAME_CUSTOM))
+            .and_then(Value::as_bool)
+            == Some(true)
+            && body
+                .get("spec")
+                .and_then(|s| s.get("display_name"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
         {
             let sp = ensure_obj_field(&mut body, "spec");
             sp.remove("ephemeral");
@@ -2421,7 +2432,9 @@ fn upsert_standing_actor(
             sp.insert("agent_id".into(), json!(spec.agent_id));
             sp.insert("deploy".into(), json!(spec.name));
             sp.insert("cwd".into(), json!(cwd));
-            sp.insert("display_name".into(), json!(profile.display_name));
+            if !keep_custom_display_name {
+                sp.insert("display_name".into(), json!(profile.display_name));
+            }
             if let Some(ref m) = profile.model {
                 // Preserve an already-stamped canonical `<provider>/<model>` ID when refreshing
                 // the same bare runtime model slug so UI model pickers keep matching the catalog.
