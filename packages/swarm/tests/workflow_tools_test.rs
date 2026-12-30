@@ -7751,3 +7751,92 @@ async fn m1_4a_store_promote_view_class_blocks_tainted_frame_and_clamps_workspac
     .expect_err("SingleUser role:guest must fail closed even with CommitAuthResolver installed");
     assert!(guest_err.contains("owner"), "{guest_err}");
 }
+
+#[tokio::test]
+async fn store_promote_rejects_reserved_store_and_system_nodes() {
+    let (personal, team_a, _team_b, router, stores_map, personal_ts) = three_store_promote_fixture();
+    let cases = [
+        ("store:owner_pin", "note"),
+        ("system:maintenance", "note"),
+        ("system:host_seal_key", "message"),
+        ("system:custom", "message"),
+    ];
+    let ops: Vec<impromptu_store::CommitOp> = cases
+        .iter()
+        .map(|(id, tag)| impromptu_store::CommitOp::PutNode {
+            id: Some((*id).into()),
+            tags: vec![(*tag).into()],
+            owner: "human:alice".into(),
+            body: json!({ "message": "reserved payload" }),
+        })
+        .collect();
+    personal.backend().commit(&[], &ops).unwrap();
+
+    let a_before = team_a.head_seq().unwrap();
+    // Direct human owner caller can read `store:*` and `system:*`, so all four reach
+    // `classify_artifact` and fail closed with `"protected node"`.
+    let mut owner_stores = stores_map.clone();
+    owner_stores["personal"]["principal"] = json!("human:alice");
+    let owner_ctx = make_promote_ctx(
+        &router,
+        "human:alice",
+        owner_stores,
+        Some(personal_ts.clone()),
+        None,
+    );
+    for (id, _) in cases {
+        let err = invoke_promote_tool(
+            &owner_ctx,
+            "store_promote",
+            json!({
+                "from_store": "personal",
+                "to_store": "team-a",
+                "node_id": id,
+                "preview_only": true,
+            }),
+        )
+        .await
+        .expect_err(&format!("owner store_promote must reject {id}"));
+        assert!(err.contains("protected node"), "owner {id}: {err}");
+    }
+
+    // Agent caller also fails closed on `system:*` with `"protected node"`, and cannot even see
+    // `store:owner_pin` under pure read visibility (matching missing-node format).
+    let agent_ctx = make_promote_ctx(
+        &router,
+        "agent:alice-personal",
+        stores_map,
+        Some(personal_ts),
+        None,
+    );
+    for id in ["system:maintenance", "system:host_seal_key", "system:custom"] {
+        let err = invoke_promote_tool(
+            &agent_ctx,
+            "store_promote",
+            json!({
+                "from_store": "personal",
+                "to_store": "team-a",
+                "node_id": id,
+                "preview_only": true,
+            }),
+        )
+        .await
+        .expect_err(&format!("agent store_promote must reject {id}"));
+        assert!(err.contains("protected node"), "agent {id}: {err}");
+    }
+    let pin_err = invoke_promote_tool(
+        &agent_ctx,
+        "store_promote",
+        json!({
+            "from_store": "personal",
+            "to_store": "team-a",
+            "node_id": "store:owner_pin",
+            "preview_only": true,
+        }),
+    )
+    .await
+    .expect_err("agent store_promote must reject store:owner_pin");
+    assert!(pin_err.contains("not found"), "agent store:owner_pin: {pin_err}");
+
+    assert_eq!(team_a.head_seq().unwrap(), a_before, "zero destination writes");
+}

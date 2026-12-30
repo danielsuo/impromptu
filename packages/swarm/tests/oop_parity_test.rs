@@ -633,6 +633,316 @@ async fn oop_swarm_multi_group_toggles_individual_policy_groups_and_reloads_live
     srv.abort();
 }
 
+#[tokio::test]
+async fn oop_store_plugin_forwards_payload_meta_only_on_commit_before() {
+    use impromptu_core::plugin::{
+        EventHandleResult, EventParams, HelloParams, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
+    };
+    use impromptu_core::{Func, Input, Output};
+    use impromptu_store::orm::{ColSpec, ColType, TableSpec};
+    use impromptu_store::{
+        store_read_state_fn, MemoryBackend, SqlVal, EVENT_STORE_COMMIT_AFTER,
+        EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
+    };
+    use impromptu_swarm::{
+        catalog_row_pk, read_marker_row_pk, TABLE_REACTION_CATALOG, TABLE_UI_READ_MARKERS,
+        TAG_USER_CHANNEL,
+    };
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    let to = Some(std::time::Duration::from_secs(5));
+    let hello = || {
+        serde_json::to_value(HelloParams {
+            rpc_version: CORE_PLUGIN_RPC_VERSION,
+            granted: vec!["events.blocking".into(), "events.emit".into()],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+
+    // 1. Probe plugin verifies `payload["meta"]` is copied strictly on `store.commit.before`
+    //    and NOT on `store.commit.after` or other events.
+    struct MetaRecorder(Arc<Mutex<Vec<(String, Value)>>>);
+    impl Plugin for MetaRecorder {
+        fn name(&self) -> &str {
+            "meta_recorder"
+        }
+        fn register(&self, ctx: &mut Context) -> Result<(), String> {
+            let seen = Arc::clone(&self.0);
+            ctx.func(Func::on(
+                "meta_recorder",
+                [EVENT_STORE_COMMIT_BEFORE, EVENT_STORE_COMMIT_AFTER, "custom.event"],
+                move |inp: Input, _state| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().unwrap().push((inp.event.kind, inp.event.meta));
+                        Ok(Output::default())
+                    }
+                },
+            ));
+            Ok(())
+        }
+    }
+
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+    let (h_io, p_io) = tokio::io::duplex(64 * 1024);
+    let (pr, pw) = tokio::io::split(p_io);
+    let rec_srv = tokio::spawn(async move {
+        let _ = impromptu_swarm::store_util::build_oop_store_plugin(
+            "meta_recorder",
+            "0.1.0",
+            &[EVENT_STORE_COMMIT_BEFORE, EVENT_STORE_COMMIT_AFTER, "custom.event"],
+            move |_| Ok(MetaRecorder(Arc::clone(&seen_srv))),
+        )
+        .serve_io(pr, pw)
+        .await;
+    });
+    let (hr, hw) = tokio::io::split(h_io);
+    let rec_peer = impromptu_core::rpc::RpcPeer::spawn(
+        tokio::io::BufReader::new(hr),
+        hw,
+        impromptu_core::rpc::RpcRegistry::new(),
+    );
+    rec_peer.call(METHOD_PLUGIN_HELLO, hello(), to, None).await.unwrap();
+    let sample_meta = json!({ "multi_user": true, "provenance": "request", "caller_privilege": "none" });
+    for kind in [EVENT_STORE_COMMIT_BEFORE, EVENT_STORE_COMMIT_AFTER, "custom.event"] {
+        let params = serde_json::to_value(EventParams {
+            kind: kind.into(),
+            payload: json!({ "meta": sample_meta }),
+            turn: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let _: EventHandleResult =
+            serde_json::from_value(rec_peer.call(METHOD_EVENT_HANDLE, params, to, None).await.unwrap())
+                .unwrap();
+    }
+    drop(rec_peer);
+    rec_srv.abort();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (EVENT_STORE_COMMIT_BEFORE.to_string(), sample_meta),
+            (EVENT_STORE_COMMIT_AFTER.to_string(), Value::Null),
+            ("custom.event".to_string(), Value::Null),
+        ]
+    );
+
+    // 2. Real `Swarm` over `build_oop_store_plugin` backed by a live `state/get` handler.
+    let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store
+        .backend()
+        .ensure_table_spec(&TableSpec {
+            name: "store_members".into(),
+            primary_key: "principal".into(),
+            columns: vec![
+                ColSpec::new("principal", ColType::Text),
+                ColSpec::new("role", ColType::Text),
+                ColSpec::new("status", ColType::Text),
+            ],
+            indexes: Vec::new(),
+            versioned: true,
+        })
+        .unwrap();
+    let sf = store_read_state_fn(Arc::clone(store.backend()), STORE_PRINCIPAL);
+    let (host_io, plugin_io) = tokio::io::duplex(64 * 1024);
+    let (pr, pw) = tokio::io::split(plugin_io);
+    let srv = tokio::spawn(async move {
+        let _ = impromptu_swarm::store_util::build_oop_store_plugin(
+            SWARM_NAME,
+            "0.1.0",
+            &[EVENT_STORE_COMMIT_BEFORE],
+            Swarm::from_config_value,
+        )
+        .serve_io(pr, pw)
+        .await;
+    });
+    let (hr, hw) = tokio::io::split(host_io);
+    let mut router = impromptu_core::rpc::RpcRegistry::new();
+    let _ = router.register_rpc("state/get", move |req: Value| {
+        let sf = Arc::clone(&sf);
+        async move {
+            let key = req.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+            let val = sf(key).await.map_err(|e| {
+                impromptu_core::rpc::RpcError::new(
+                    impromptu_core::rpc::RpcErrorCode::InternalError,
+                    e,
+                )
+            })?;
+            Ok(json!({ "value": val }))
+        }
+    });
+    let peer = impromptu_core::rpc::RpcPeer::spawn(tokio::io::BufReader::new(hr), hw, router);
+    peer.call(METHOD_PLUGIN_HELLO, hello(), to, None).await.unwrap();
+
+    let send_before = |caller: &str, op: CommitOp, meta: Option<Value>| {
+        let mut payload = json!({
+            "store_id": "s",
+            "caller": caller,
+            "preconditions": [],
+            "ops": [op],
+        });
+        if let Some(m) = meta {
+            payload["meta"] = m;
+        }
+        serde_json::to_value(EventParams {
+            kind: EVENT_STORE_COMMIT_BEFORE.into(),
+            payload,
+            turn: 1,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let user_ch_op = |caller: &str| CommitOp::PutNode {
+        id: Some("channel:oop".into()),
+        tags: vec!["channel".into(), TAG_USER_CHANNEL.into()],
+        owner: caller.into(),
+        body: json!({ "name": "oop" }),
+    };
+    let catalog_op = |caller: &str| {
+        let pk = catalog_row_pk("acme", "custom:acme:ship");
+        CommitOp::TablePut {
+            actor: caller.into(),
+            table: TABLE_REACTION_CATALOG.into(),
+            pk: SqlVal::Text(pk.clone()),
+            values: BTreeMap::from([
+                ("id".into(), SqlVal::Text(pk)),
+                ("provider".into(), SqlVal::Text("acme".into())),
+                ("reaction_key".into(), SqlVal::Text("custom:acme:ship".into())),
+                ("shortcode".into(), SqlVal::Text(":ship:".into())),
+                ("label".into(), SqlVal::Text("Ship".into())),
+                ("category".into(), SqlVal::Text("custom".into())),
+                ("keywords".into(), SqlVal::Text(String::new())),
+                ("image_url".into(), SqlVal::Text("/api/blobs/ship1".into())),
+            ]),
+            silent: false,
+        }
+    };
+    let rm_pk = read_marker_row_pk("human:owner", "main");
+    let rm_op = CommitOp::TablePut {
+        actor: "human:owner".into(),
+        table: TABLE_UI_READ_MARKERS.into(),
+        pk: SqlVal::Text(rm_pk.clone()),
+        values: BTreeMap::from([
+            ("id".into(), SqlVal::Text(rm_pk)),
+            ("principal".into(), SqlVal::Text("human:owner".into())),
+            ("scope_key".into(), SqlVal::Text("main".into())),
+            ("last_read_seq".into(), SqlVal::Int(3)),
+        ]),
+        silent: true,
+    };
+
+    // Static `multi_user: true` (and malformed `meta`) with `store:meta` unset & empty `store_members`.
+    peer.call(METHOD_EVENT_HANDLE, send_before("human:owner", rm_op.clone(), None), to, None)
+        .await
+        .expect("SingleUser OOP ui_read_markers allowed without meta");
+    for meta in [json!({ "multi_user": true }), json!({ "multi_user": "yes" }), json!("bad")] {
+        for (label, op) in [
+            ("ui_read_markers", rm_op.clone()),
+            ("user_channel", user_ch_op("human:owner")),
+            ("reaction_catalog", catalog_op("human:owner")),
+        ] {
+            let err = peer
+                .call(METHOD_EVENT_HANDLE, send_before("human:owner", op, Some(meta.clone())), to, None)
+                .await
+                .expect_err(&format!("OOP human:owner {label} must deny meta={meta}"));
+            assert!(err.message.contains("permission denied"), "{label}/{meta}: {err}");
+        }
+    }
+    for (label, op) in [
+        ("user_channel", user_ch_op("human:alice")),
+        ("reaction_catalog", catalog_op("human:alice")),
+    ] {
+        let err = peer
+            .call(
+                METHOD_EVENT_HANDLE,
+                send_before("human:alice", op.clone(), Some(json!({ "multi_user": true }))),
+                to,
+                None,
+            )
+            .await
+            .expect_err(&format!("OOP static multi_user {label} without caller_privilege must deny"));
+        assert!(err.message.contains("permission denied"), "{label}: {err}");
+        peer.call(
+            METHOD_EVENT_HANDLE,
+            send_before(
+                "human:alice",
+                op,
+                Some(json!({
+                    "multi_user": true,
+                    "caller_privilege": "owner",
+                    "provenance": "directive",
+                })),
+            ),
+            to,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("OOP static multi_user owner {label} must succeed: {e}"));
+    }
+
+    // Populated `store_members`: active Owner is clamped downward by `payload["meta"]`.
+    store
+        .backend()
+        .commit(
+            &[],
+            &[CommitOp::TablePut {
+                actor: STORE_PRINCIPAL.into(),
+                table: "store_members".into(),
+                pk: SqlVal::Text("human:alice".into()),
+                values: BTreeMap::from([
+                    ("principal".into(), SqlVal::Text("human:alice".into())),
+                    ("role".into(), SqlVal::Text("owner".into())),
+                    ("status".into(), SqlVal::Text("active".into())),
+                ]),
+                silent: false,
+            }],
+        )
+        .unwrap();
+    for (label, op) in [
+        ("user_channel", user_ch_op("human:alice")),
+        ("reaction_catalog", catalog_op("human:alice")),
+    ] {
+        for meta in [
+            json!({ "provenance": "request" }),
+            json!({ "provenance": "untrusted_data" }),
+            json!({ "caller_privilege": "none" }),
+            json!({ "caller_privilege": "admin" }),
+            json!("bad"),
+        ] {
+            let err = peer
+                .call(
+                    METHOD_EVENT_HANDLE,
+                    send_before("human:alice", op.clone(), Some(meta.clone())),
+                    to,
+                    None,
+                )
+                .await
+                .expect_err(&format!("OOP owner {label} must deny meta={meta}"));
+            assert!(err.message.contains("permission denied"), "{label}/{meta}: {err}");
+        }
+        peer.call(
+            METHOD_EVENT_HANDLE,
+            send_before(
+                "human:alice",
+                op,
+                Some(json!({ "provenance": "directive", "caller_privilege": "owner" })),
+            ),
+            to,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("OOP owner {label} with directive+owner must succeed: {e}"));
+    }
+
+    drop(peer);
+    srv.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oop_swarm_serves_relocated_domain_tools_and_armed_rpc_isolates_non_admin_edge_kinds() {
     use impromptu_core::plugin::{

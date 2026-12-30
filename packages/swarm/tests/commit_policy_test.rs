@@ -2665,3 +2665,509 @@ fn m2_2a27_actor_node_revocation_enforced_across_member_auth_callers() {
     )
     .expect("unrevoked store:meta owner retargets inbox");
 }
+
+#[test]
+fn swarm_hook_clamps_commit_meta_downward_and_enforces_static_multi_user() {
+    use impromptu_store::Node;
+    use impromptu_swarm::TAG_USER_CHANNEL;
+
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let mut ctx = Context::new();
+    Swarm::default().register(&mut ctx).unwrap();
+    let swarm_fn = ctx.funcs.iter().find(|f| f.name == SWARM_NAME).unwrap();
+
+    let recording_sf = |store: &Store| -> (StateFn, Arc<Mutex<Vec<String>>>) {
+        let base = store_read_state_fn(Arc::clone(store.backend()), STORE_PRINCIPAL);
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let r = Arc::clone(&reads);
+        let sf: StateFn = Arc::new(move |key: String| {
+            r.lock().unwrap().push(key.clone());
+            base(key)
+        });
+        (sf, reads)
+    };
+    let invoke = |caller: &str, op: CommitOp, meta: Option<Value>, sf: Option<StateFn>| {
+        let mut ev = Event::new(
+            EVENT_STORE_COMMIT_BEFORE,
+            json!({ "caller": caller, "ops": [op] }),
+        );
+        if let Some(m) = meta {
+            ev = ev.with_meta(m);
+        }
+        rt.block_on(swarm_fn.invoke(Input::new(SWARM_NAME, ev, 1), sf))
+    };
+    let user_ch_op = |caller: &str| CommitOp::PutNode {
+        id: Some("channel:team".into()),
+        tags: vec!["channel".into(), TAG_USER_CHANNEL.into()],
+        owner: caller.into(),
+        body: json!({ "name": "team" }),
+    };
+    let catalog_op = |caller: &str| {
+        let pk = catalog_row_pk("acme", "custom:acme:ship");
+        CommitOp::TablePut {
+            actor: caller.into(),
+            table: TABLE_REACTION_CATALOG.into(),
+            pk: SqlVal::Text(pk.clone()),
+            values: BTreeMap::from([
+                ("id".into(), SqlVal::Text(pk)),
+                ("provider".into(), SqlVal::Text("acme".into())),
+                ("reaction_key".into(), SqlVal::Text("custom:acme:ship".into())),
+                ("shortcode".into(), SqlVal::Text(":ship:".into())),
+                ("label".into(), SqlVal::Text("Ship".into())),
+                ("category".into(), SqlVal::Text("custom".into())),
+                ("keywords".into(), SqlVal::Text(String::new())),
+                ("image_url".into(), SqlVal::Text("/api/blobs/ship1".into())),
+            ]),
+            silent: false,
+        }
+    };
+    let sup_op = |caller: &str| CommitOp::EmitEvent {
+        kind: "supervisor.stop".into(),
+        actor: caller.into(),
+        target: "supervisor:w1".into(),
+        payload: json!({}),
+    };
+    let privileged_ops = |caller: &str| {
+        [
+            ("user_channel", user_ch_op(caller)),
+            ("reaction_catalog", catalog_op(caller)),
+            ("supervisor", sup_op(caller)),
+        ]
+    };
+
+    // MultiUser stores (populated `store_members` and `store:meta`-only).
+    let members_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    members_store.backend().ensure_table_spec(&store_members_spec()).unwrap();
+    members_store
+        .backend()
+        .commit(
+            &[],
+            &[
+                member_put(STORE_PRINCIPAL, "human:alice", "owner", "active"),
+                member_put(STORE_PRINCIPAL, "human:bob", "member", "active"),
+                member_put(STORE_PRINCIPAL, "human:carol", "owner", "revoked"),
+                member_put(STORE_PRINCIPAL, "human:dave", "owner", "active"),
+                CommitOp::PutNode {
+                    id: Some("human:dave".into()),
+                    tags: vec!["actor".into(), "human".into(), "status:suspended".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({}),
+                },
+            ],
+        )
+        .unwrap();
+
+    let meta_only_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    meta_only_store.backend().ensure_table_spec(&store_members_spec()).unwrap();
+    meta_only_store.set_multi_user(true).unwrap();
+    meta_only_store
+        .backend()
+        .commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("human:alice".into()),
+                    tags: vec!["actor".into(), "human".into(), "role:owner".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("human:bob".into()),
+                    tags: vec!["actor".into(), "human".into(), "role:member".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("human:carol".into()),
+                    tags: vec![
+                        "actor".into(),
+                        "human".into(),
+                        "role:owner".into(),
+                        "role:revoked".into(),
+                    ],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({}),
+                },
+            ],
+        )
+        .unwrap();
+
+    let denied_metas = [
+        json!({ "provenance": "request" }),
+        json!({ "provenance": "untrusted_data" }),
+        json!({ "provenance": "bogus" }),
+        json!({ "provenance": 123 }),
+        json!({ "caller_privilege": "none" }),
+        json!({ "caller_privilege": "admin" }),
+        json!({ "caller_privilege": "super" }),
+        json!({ "caller_privilege": true }),
+        json!("bad"),
+    ];
+    let allowed_metas = [
+        None,
+        Some(Value::Null),
+        Some(json!({})),
+        Some(json!({ "provenance": "directive", "caller_privilege": "owner" })),
+    ];
+    let widen_meta = json!({ "caller_privilege": "owner", "provenance": "directive" });
+
+    for (label, store, non_owners) in [
+        ("store_members", &members_store, &["human:bob", "human:carol", "human:dave"][..]),
+        ("store_meta_only", &meta_only_store, &["human:bob", "human:carol"][..]),
+    ] {
+        let (sf, _) = recording_sf(store);
+        for (op_name, op) in privileged_ops("human:alice") {
+            for meta in &denied_metas {
+                let err = invoke("human:alice", op.clone(), Some(meta.clone()), Some(sf.clone()))
+                    .expect_err(&format!("{label}/{op_name} must deny meta={meta}"));
+                assert!(err.contains("permission denied"), "{label}/{op_name}/{meta}: {err}");
+            }
+            for meta in &allowed_metas {
+                invoke("human:alice", op.clone(), meta.clone(), Some(sf.clone()))
+                    .unwrap_or_else(|e| panic!("{label}/{op_name} must allow meta={meta:?}: {e}"));
+            }
+        }
+        for who in non_owners {
+            for (op_name, op) in privileged_ops(who) {
+                let err = invoke(who, op, Some(widen_meta.clone()), Some(sf.clone()))
+                    .expect_err(&format!("{label}/{op_name} must not widen {who}"));
+                assert!(err.contains("permission denied"), "{label}/{op_name}/{who}: {err}");
+            }
+        }
+    }
+
+    // SingleUser parity (`store:meta` unset, `store_members` empty) + 0 tenancy reads on ordinary PutNode.
+    let su_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    su_store.backend().ensure_table_spec(&store_members_spec()).unwrap();
+    let (su_sf, su_reads) = recording_sf(&su_store);
+    for who in ["human:owner", "human:alice"] {
+        for (op_name, op) in privileged_ops(who) {
+            for meta in [None, Some(Value::Null), Some(json!({})), Some(json!({ "multi_user": false }))] {
+                for state in [Some(su_sf.clone()), None] {
+                    invoke(who, op.clone(), meta.clone(), state.clone()).unwrap_or_else(|e| {
+                        panic!(
+                            "SingleUser {who}/{op_name} meta={meta:?} state={} failed: {e}",
+                            state.is_some()
+                        )
+                    });
+                }
+            }
+        }
+    }
+    su_reads.lock().unwrap().clear();
+    invoke(
+        "human:alice",
+        CommitOp::PutNode {
+            id: Some("note:plain".into()),
+            tags: vec!["note".into()],
+            owner: "human:alice".into(),
+            body: json!({ "text": "hi" }),
+        },
+        None,
+        Some(su_sf.clone()),
+    )
+    .expect("ordinary canonical human PutNode");
+    let seen = su_reads.lock().unwrap().clone();
+    assert!(
+        seen.iter().all(|k| !k.contains("store:meta") && !k.contains("store_members")),
+        "ordinary human PutNode must perform 0 tenancy reads, got {seen:?}"
+    );
+
+    // Static `multi_user: true` (and malformed `multi_user` / non-object `meta`) on unset store.
+    for forcing_meta in [
+        json!({ "multi_user": true }),
+        json!({ "multi_user": "yes" }),
+        json!("bad"),
+    ] {
+        for (op_name, op) in [
+            ("ui_read_markers", rm_put("human:owner", "human:owner", "main", 7, true)),
+            ("user_channel", user_ch_op("human:owner")),
+            ("reaction_catalog", catalog_op("human:owner")),
+        ] {
+            let err = invoke("human:owner", op, Some(forcing_meta.clone()), Some(su_sf.clone()))
+                .expect_err(&format!("human:owner {op_name} must fail for meta={forcing_meta}"));
+            assert!(err.contains("permission denied"), "{op_name}/{forcing_meta}: {err}");
+        }
+        // Non-human raw structural EmitEvent is denied without reading state.
+        for kind in ["node.put", "edge.put", "table.put"] {
+            su_reads.lock().unwrap().clear();
+            let err = invoke(
+                "agent:w1",
+                CommitOp::EmitEvent {
+                    kind: kind.into(),
+                    actor: "agent:w1".into(),
+                    target: "note:1".into(),
+                    payload: json!({}),
+                },
+                Some(forcing_meta.clone()),
+                Some(su_sf.clone()),
+            )
+            .expect_err(&format!("agent:w1 raw {kind} must fail for meta={forcing_meta}"));
+            assert!(err.contains("permission denied"), "{kind}/{forcing_meta}: {err}");
+            assert!(
+                su_reads.lock().unwrap().is_empty(),
+                "agent:w1 raw {kind} must not read state for meta={forcing_meta}: {:?}",
+                *su_reads.lock().unwrap()
+            );
+        }
+    }
+    // Default human principal stays denied even with owner+directive (case-insensitive).
+    let static_owner_meta = json!({
+        "multi_user": true,
+        "caller_privilege": "owner",
+        "provenance": "directive",
+    });
+    for default_who in ["human:owner", "human:OWNER"] {
+        let err = invoke(
+            default_who,
+            user_ch_op(default_who),
+            Some(static_owner_meta.clone()),
+            Some(su_sf.clone()),
+        )
+        .expect_err(&format!("{default_who} must stay denied on static multi_user"));
+        assert!(err.contains("permission denied"), "{default_who}: {err}");
+    }
+    for bad_alice_meta in [
+        json!({ "multi_user": true }),
+        json!({ "multi_user": true, "caller_privilege": "none", "provenance": "directive" }),
+        json!({ "multi_user": true, "caller_privilege": "admin", "provenance": "directive" }),
+        json!({ "multi_user": true, "caller_privilege": "owner", "provenance": "request" }),
+        json!({ "multi_user": true, "caller_privilege": "owner", "provenance": "untrusted_data" }),
+        json!({ "multi_user": true, "caller_privilege": "owner", "provenance": "bogus" }),
+        json!({ "multi_user": "yes" }),
+        json!({ "multi_user": "yes", "caller_privilege": "owner", "provenance": "directive" }),
+        json!("bad"),
+    ] {
+        for (op_name, op) in [
+            ("user_channel", user_ch_op("human:alice")),
+            ("reaction_catalog", catalog_op("human:alice")),
+        ] {
+            let err = invoke("human:alice", op, Some(bad_alice_meta.clone()), Some(su_sf.clone()))
+                .expect_err(&format!("human:alice {op_name} must fail for {bad_alice_meta}"));
+            assert!(err.contains("permission denied"), "{op_name}/{bad_alice_meta}: {err}");
+        }
+    }
+    // `state == None` fails closed even with owner+directive under static `multi_user: true`.
+    for (op_name, op) in [
+        ("user_channel", user_ch_op("human:alice")),
+        ("reaction_catalog", catalog_op("human:alice")),
+    ] {
+        let err = invoke("human:alice", op, Some(static_owner_meta.clone()), None)
+            .expect_err(&format!("human:alice {op_name} must fail when state is None"));
+        assert!(err.contains("permission denied"), "{op_name}: {err}");
+    }
+    // Unrevoked `human:alice` succeeds; revoked `node:human:alice` fails closed.
+    for (op_name, op) in [
+        ("user_channel", user_ch_op("human:alice")),
+        ("reaction_catalog", catalog_op("human:alice")),
+    ] {
+        invoke("human:alice", op, Some(static_owner_meta.clone()), Some(su_sf.clone()))
+            .unwrap_or_else(|e| panic!("unrevoked human:alice {op_name} must succeed: {e}"));
+    }
+    for rev_tag in ["disabled", "status:suspended", "role:revoked", "rbac:denied"] {
+        let rev_node = Node {
+            id: "human:alice".into(),
+            tags: vec!["actor".into(), "human".into(), rev_tag.into()],
+            owner: STORE_PRINCIPAL.into(),
+            body: json!({}),
+            version: 1,
+            updated_at: T0,
+            deleted: false,
+        };
+        let rev_val = serde_json::to_value(&rev_node).unwrap();
+        let base = su_sf.clone();
+        let rev_sf: StateFn = Arc::new(move |key: String| {
+            if key == "node:human:alice" {
+                let v = rev_val.clone();
+                return Box::pin(async move { Ok(Some(v)) });
+            }
+            base(key)
+        });
+        for (op_name, op) in [
+            ("user_channel", user_ch_op("human:alice")),
+            ("reaction_catalog", catalog_op("human:alice")),
+        ] {
+            let err = invoke("human:alice", op, Some(static_owner_meta.clone()), Some(rev_sf.clone()))
+                .expect_err(&format!("revoked ({rev_tag}) human:alice {op_name} must fail"));
+            assert!(err.contains("permission denied"), "{rev_tag}/{op_name}: {err}");
+        }
+    }
+}
+
+#[test]
+fn swarm_hook_enforces_reserved_store_system_and_state_namespaces() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let mut ctx = Context::new();
+    Swarm::default().register(&mut ctx).unwrap();
+    let swarm_fn = ctx.funcs.iter().find(|f| f.name == SWARM_NAME).unwrap();
+
+    let su_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    let su_sf = store_read_state_fn(Arc::clone(su_store.backend()), STORE_PRINCIPAL);
+
+    let mu_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    mu_store.backend().ensure_table_spec(&store_members_spec()).unwrap();
+    mu_store.set_multi_user(true).unwrap();
+    mu_store
+        .backend()
+        .commit(
+            &[],
+            &[
+                member_put(STORE_PRINCIPAL, "human:alice", "owner", "active"),
+                member_put(STORE_PRINCIPAL, "human:bob", "member", "active"),
+            ],
+        )
+        .unwrap();
+    let mu_sf = store_read_state_fn(Arc::clone(mu_store.backend()), STORE_PRINCIPAL);
+
+    let node_ops = |caller: &str, id: &str| {
+        [
+            (
+                "PutNode",
+                CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["note".into()],
+                    owner: caller.into(),
+                    body: json!({ "v": 1 }),
+                },
+            ),
+            (
+                "PatchNode",
+                CommitOp::PatchNode {
+                    id: id.into(),
+                    patch: json!({ "v": 2 }),
+                    actor: caller.into(),
+                },
+            ),
+            (
+                "AddTags",
+                CommitOp::AddTags {
+                    id: id.into(),
+                    tags: vec!["tag-a".into()],
+                    actor: caller.into(),
+                },
+            ),
+            (
+                "RemoveTags",
+                CommitOp::RemoveTags {
+                    id: id.into(),
+                    tags: vec!["tag-a".into()],
+                    actor: caller.into(),
+                },
+            ),
+            (
+                "DeleteNode",
+                CommitOp::DeleteNode {
+                    id: id.into(),
+                    actor: caller.into(),
+                },
+            ),
+        ]
+    };
+    let invoke = |caller: &str, op: CommitOp, sf: &StateFn| {
+        let ev = Event::new(
+            EVENT_STORE_COMMIT_BEFORE,
+            json!({ "caller": caller, "ops": [op] }),
+        );
+        rt.block_on(swarm_fn.invoke(Input::new(SWARM_NAME, ev, 1), Some(sf.clone())))
+    };
+
+    // Non-`store:meta` `store:*` is strictly `store`-only (even for SingleUser/MultiUser Owner).
+    for id in ["store:owner_pin", "store:meta2", "store:"] {
+        for (caller, sf) in [
+            ("human:owner", &su_sf),
+            ("human:alice", &mu_sf),
+            ("human:bob", &mu_sf),
+            ("agent:w1", &su_sf),
+        ] {
+            for (op_name, op) in node_ops(caller, id) {
+                let err = invoke(caller, op, sf)
+                    .expect_err(&format!("{caller} {op_name} {id} must be denied"));
+                assert!(err.contains("permission denied"), "{caller}/{op_name}/{id}: {err}");
+            }
+        }
+        for (op_name, op) in node_ops(STORE_PRINCIPAL, id) {
+            invoke(STORE_PRINCIPAL, op, &mu_sf)
+                .unwrap_or_else(|e| panic!("store {op_name} {id} must succeed: {e}"));
+        }
+    }
+    // `store:meta` remains writable by Owner and `store`, denied for non-privileged callers.
+    for (caller, sf) in [
+        ("human:owner", &su_sf),
+        ("human:alice", &mu_sf),
+        (STORE_PRINCIPAL, &mu_sf),
+    ] {
+        for (op_name, op) in node_ops(caller, "store:meta") {
+            invoke(caller, op, sf)
+                .unwrap_or_else(|e| panic!("{caller} {op_name} store:meta must succeed: {e}"));
+        }
+    }
+    for (caller, sf) in [("human:bob", &mu_sf), ("agent:w1", &su_sf)] {
+        for (op_name, op) in node_ops(caller, "store:meta") {
+            let err = invoke(caller, op, sf)
+                .expect_err(&format!("{caller} {op_name} store:meta must be denied"));
+            assert!(err.contains("permission denied"), "{caller}/{op_name}/store:meta: {err}");
+        }
+    }
+
+    // `system:maintenance` (incl. whitespace-padded) requires Owner or `store`.
+    for id in ["system:maintenance", "  system:maintenance\t"] {
+        for (caller, sf) in [("human:bob", &mu_sf), ("agent:lead", &su_sf), ("agent:w1", &mu_sf)] {
+            for (op_name, op) in node_ops(caller, id) {
+                let err = invoke(caller, op, sf)
+                    .expect_err(&format!("{caller} {op_name} {id:?} must be denied"));
+                assert!(err.contains("permission denied"), "{caller}/{op_name}/{id:?}: {err}");
+            }
+        }
+        for (caller, sf) in [
+            ("human:owner", &su_sf),
+            ("human:alice", &mu_sf),
+            (STORE_PRINCIPAL, &mu_sf),
+        ] {
+            for (op_name, op) in node_ops(caller, id) {
+                invoke(caller, op, sf)
+                    .unwrap_or_else(|e| panic!("{caller} {op_name} {id:?} must succeed: {e}"));
+            }
+        }
+    }
+
+    // `agent:lead` can still PutNode `system:host_seal_key`.
+    invoke(
+        "agent:lead",
+        CommitOp::PutNode {
+            id: Some("system:host_seal_key".into()),
+            tags: vec!["visibility:owner_only".into()],
+            owner: "agent:lead".into(),
+            body: json!({ "pub_key": "k1" }),
+        },
+        &mu_sf,
+    )
+    .expect("agent:lead must still PutNode system:host_seal_key");
+
+    // `state:*` isolation: no Owner bypass, no empty key, no arbitrary non-actor `state:*`.
+    for id in [
+        "state:agent:w1:cursor",
+        "state:human:bob:k",
+        "state:human:alice:",
+        "state:swarm:x",
+    ] {
+        for (caller, sf) in [
+            ("human:alice", &mu_sf),
+            ("human:alice", &su_sf),
+            ("agent:w2", &mu_sf),
+        ] {
+            for (op_name, op) in node_ops(caller, id) {
+                let err = invoke(caller, op, sf)
+                    .expect_err(&format!("{caller} {op_name} {id} must be denied"));
+                assert!(err.contains("permission denied"), "{caller}/{op_name}/{id}: {err}");
+            }
+        }
+        for (op_name, op) in node_ops(STORE_PRINCIPAL, id) {
+            invoke(STORE_PRINCIPAL, op, &mu_sf)
+                .unwrap_or_else(|e| panic!("store {op_name} {id} must succeed: {e}"));
+        }
+    }
+    for (op_name, op) in node_ops("agent:w1", "state:agent:w1:cursor") {
+        invoke("agent:w1", op, &mu_sf)
+            .unwrap_or_else(|e| panic!("agent:w1 {op_name} own state must succeed: {e}"));
+    }
+}

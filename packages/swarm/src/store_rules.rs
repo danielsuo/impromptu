@@ -2,7 +2,8 @@
 //! validator, and fail-closed principal read-visibility fallbacks (`0` `impromptu_store` deps).
 
 use crate::commit_policy::{
-    is_effective_multi_user_state, node_is_revoked, resolve_caller_auth_state,
+    is_effective_multi_user_state, meta_forces_multi_user, node_is_revoked,
+    parse_provenance_field, resolve_caller_auth_state,
 };
 use crate::edges::swarm_protected_writes_rules;
 use impromptu_core::state::{
@@ -24,7 +25,10 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const HMAC_BLOCK_LEN: usize = 64;
+const STORE_NODE_ID_PREFIX: &str = "store:";
+const SYSTEM_MAINTENANCE_NODE_ID: &str = "system:maintenance";
 const LEASE_STORE_PREFIX: &str = "lease:store:";
+const STATE_NODE_ID_PREFIX: &str = "state:";
 const STATE_STORE_PREFIX: &str = "state:store:";
 const SCOPE_TAG_PREFIX: &str = "scope:";
 
@@ -147,7 +151,8 @@ pub(crate) fn effective_backend_protected_writes_rules(
 pub(crate) fn rules_is_protected_node_id(rules: &ProtectedWritesRules, id: &str) -> bool {
     let clean = id.trim();
     !clean.is_empty()
-        && (clean == STORE_META_NODE_ID
+        && (clean.starts_with(STORE_NODE_ID_PREFIX)
+            || clean == SYSTEM_MAINTENANCE_NODE_ID
             || is_declarative_policy_node_id(clean)
             || rules.protected_node_id_prefixes.iter().any(|p| clean.starts_with(p.as_str())))
 }
@@ -250,22 +255,43 @@ async fn state_get_tag_entries(
         .map_err(|e| CommitError::Backend(format!("decode tag_entries '{id}': {e}")))
 }
 
-fn check_namespace_write(caller: &str, id: &str, is_privileged: bool) -> Result<(), CommitError> {
+fn check_namespace_write(caller: &str, id: &str) -> Result<(), CommitError> {
+    let clean = id.trim();
     let is_store = is_store_principal(caller);
-    if id.starts_with(LEASE_STORE_PREFIX) && !is_store {
-        return Err(deny(format!("reserved store lease '{id}' requires 'store' caller")));
+    if clean.starts_with(STORE_NODE_ID_PREFIX) && clean != STORE_META_NODE_ID {
+        if is_store {
+            return Ok(());
+        }
+        return Err(deny(format!("caller '{caller}' cannot modify reserved store node '{clean}'")));
     }
-    if id.starts_with(STATE_STORE_PREFIX) && !is_store {
-        return Err(deny(format!("reserved store state '{id}' requires 'store' caller")));
+    if clean.starts_with(LEASE_STORE_PREFIX) && !is_store {
+        return Err(deny(format!("reserved store lease '{clean}' requires 'store' caller")));
     }
-    if let Some((owner, _)) = parse_actor_state_node_id(id) {
-        if !is_privileged && owner != caller {
-            return Err(deny(format!(
-                "caller '{caller}' cannot modify state node '{id}' owned by '{owner}'"
-            )));
+    if !clean.starts_with(STATE_NODE_ID_PREFIX) || is_store {
+        return Ok(());
+    }
+    if clean.starts_with(STATE_STORE_PREFIX) {
+        return Err(deny(format!("reserved store state '{clean}' requires 'store' caller")));
+    }
+    if let Some((actor, key)) = parse_actor_state_node_id(clean) {
+        if !key.is_empty() && caller.trim() == actor {
+            return Ok(());
         }
     }
-    Ok(())
+    Err(deny(format!("caller '{caller}' cannot modify foreign state node '{clean}'")))
+}
+
+fn clamp_privilege_for_provenance(
+    priv_tier: CommitPrivilege,
+    prov: Option<CommitProvenance>,
+) -> CommitPrivilege {
+    if prov == Some(CommitProvenance::UntrustedData)
+        || (priv_tier == CommitPrivilege::Owner && prov == Some(CommitProvenance::Request))
+    {
+        CommitPrivilege::None
+    } else {
+        priv_tier
+    }
 }
 
 /// Pure `StateFn` commit validator enforcing `rules` (used by [`crate::Swarm::register`]).
@@ -274,6 +300,7 @@ pub(crate) async fn validate_swarm_protected_writes_async(
     caller: &str,
     preconditions: &[Precondition],
     ops: &[CommitOp],
+    meta: &Value,
     state: &Option<StateFn>,
 ) -> Result<(), CommitError> {
     let c = caller.trim();
@@ -283,14 +310,51 @@ pub(crate) async fn validate_swarm_protected_writes_async(
                 |op| matches!(op, CommitOp::EmitEvent { kind, .. } if is_structural_event_kind(kind)),
             );
         let mu = has_struct_ev
-            && is_effective_multi_user_state(state).await?;
+            && (meta_forces_multi_user(meta) || is_effective_multi_user_state(state).await?);
         return validate_rules_inner(rules, c, preconditions, ops, state, (mu, CommitPrivilege::None)).await;
     }
     match validate_rules_inner(rules, c, preconditions, ops, state, (true, CommitPrivilege::None)).await {
         Err(CommitError::PermissionDenied(msg)) => {
-            let (mu, p) = match state.as_ref() {
+            let meta_forces_mu = meta_forces_multi_user(meta);
+            let meta_malformed = !meta.is_null()
+                && !meta.as_object().is_some_and(|map| {
+                    matches!(map.get("multi_user"), None | Some(Value::Bool(_)))
+                });
+            let (state_mu, state_p) = match state.as_ref() {
                 Some(sf) => resolve_caller_auth_state(sf, c).await?,
                 None => (false, CommitPrivilege::Owner),
+            };
+            let (prov, cp) = if meta_malformed {
+                (Some(CommitProvenance::UntrustedData), Some(CommitPrivilege::None))
+            } else {
+                let cp = meta.get("caller_privilege").map(|raw| {
+                    raw.as_str()
+                        .and_then(CommitPrivilege::parse)
+                        .unwrap_or(CommitPrivilege::None)
+                });
+                (parse_provenance_field(meta), cp)
+            };
+            let (mu, p) = if state_mu {
+                let mut p = clamp_privilege_for_provenance(state_p, prov);
+                if let Some(cap) = cp {
+                    p = p.min(cap);
+                }
+                (true, p)
+            } else if meta_forces_mu {
+                let base = if state.is_none() || c.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+                    CommitPrivilege::None
+                } else {
+                    cp.unwrap_or(CommitPrivilege::None)
+                };
+                let mut p = clamp_privilege_for_provenance(base, prov);
+                if p != CommitPrivilege::None
+                    && state_get_node(c, state).await?.as_ref().is_some_and(node_is_revoked)
+                {
+                    p = CommitPrivilege::None;
+                }
+                (true, p)
+            } else {
+                (false, state_p)
             };
             if mu && p == CommitPrivilege::None {
                 return Err(CommitError::PermissionDenied(msg));
@@ -329,7 +393,7 @@ async fn validate_rules_inner(
                     .collect::<Result<_, _>>()?;
                 if let Some(raw_id) = id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     let nid = raw_id;
-                    check_namespace_write(caller, nid, is_privileged)?;
+                    check_namespace_write(caller, nid)?;
                     if !is_privileged && rules_is_protected_node_id(rules, nid) {
                         return Err(deny(format!(
                             "caller '{caller}' cannot modify protected node '{nid}'"
@@ -445,7 +509,7 @@ async fn validate_rules_inner(
             CommitOp::PatchNode { id, actor, .. } => {
                 check_op_actor(caller, actor, is_store)?;
                 let nid = id.trim();
-                check_namespace_write(caller, nid, is_privileged)?;
+                check_namespace_write(caller, nid)?;
                 if !is_privileged {
                     if rules_is_protected_node_id(rules, nid) {
                         return Err(deny(format!(
@@ -468,7 +532,7 @@ async fn validate_rules_inner(
             CommitOp::AddTags { id, actor, tags } => {
                 check_op_actor(caller, actor, is_store)?;
                 let nid = id.trim();
-                check_namespace_write(caller, nid, is_privileged)?;
+                check_namespace_write(caller, nid)?;
                 let norm_tags: Vec<String> = tags
                     .iter()
                     .map(|t| normalize_tag(t).map_err(CommitError::Validation))
@@ -509,7 +573,7 @@ async fn validate_rules_inner(
             CommitOp::RemoveTags { id, actor, tags } => {
                 check_op_actor(caller, actor, is_store)?;
                 let nid = id.trim();
-                check_namespace_write(caller, nid, is_privileged)?;
+                check_namespace_write(caller, nid)?;
                 let norm_tags: Vec<String> = tags
                     .iter()
                     .map(|t| normalize_tag(t).map_err(CommitError::Validation))
@@ -565,7 +629,7 @@ async fn validate_rules_inner(
             CommitOp::DeleteNode { id, actor } => {
                 check_op_actor(caller, actor, is_store)?;
                 let nid = id.trim();
-                check_namespace_write(caller, nid, is_privileged)?;
+                check_namespace_write(caller, nid)?;
                 if !is_privileged {
                     if rules_is_protected_node_id(rules, nid) {
                         return Err(deny(format!(
@@ -1028,7 +1092,10 @@ pub(crate) fn pure_is_node_visible_for_principal(
             }
         }
     }
-    if (id == STORE_META_NODE_ID || is_declarative_policy_node_id(id)) && !is_store && !is_owner {
+    if (id.starts_with(STORE_NODE_ID_PREFIX) || is_declarative_policy_node_id(id))
+        && !is_store
+        && !is_owner
+    {
         return Ok(false);
     }
     let markers = node_has_any_visibility(node);
@@ -1137,7 +1204,9 @@ fn event_is_visible_pure(
                 return Ok(false);
             }
         }
-        if (nid == STORE_META_NODE_ID || is_declarative_policy_node_id(nid)) && !is_owner {
+        if (nid.starts_with(STORE_NODE_ID_PREFIX) || is_declarative_policy_node_id(nid))
+            && !is_owner
+        {
             return Ok(false);
         }
         if let Some(node) = backend.node_get(nid)? {
@@ -1676,6 +1745,144 @@ mod tests {
             &EventsPageQuery::default(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn reserved_store_system_and_state_predicates_and_visibility() {
+        use impromptu_core::state::{
+            Caller, ColSpec, ColType, NodePutReq, TableSpec, STORE_MEMBERS_TABLE, STORE_PRINCIPAL,
+        };
+        use impromptu_store::in_memory_store;
+        use serde_json::json;
+
+        let rules = swarm_protected_writes_rules();
+        for protected in [
+            "store:meta",
+            "store:owner_pin",
+            " store:owner_pin ",
+            "store:meta2",
+            "store:",
+            "system:maintenance",
+            " system:maintenance\t",
+        ] {
+            assert!(
+                rules_is_protected_node_id(&rules, protected),
+                "expected {protected:?} to be protected"
+            );
+        }
+        for unprotected in ["system:host_seal_key", "system:custom", "note:1", ""] {
+            assert!(
+                !rules_is_protected_node_id(&rules, unprotected),
+                "expected {unprotected:?} not to be protected by rules_is_protected_node_id"
+            );
+        }
+
+        let store = in_memory_store();
+        store.set_multi_user(true).unwrap();
+        store
+            .backend()
+            .ensure_table_spec(&TableSpec {
+                name: STORE_MEMBERS_TABLE.into(),
+                primary_key: "principal".into(),
+                columns: vec![
+                    ColSpec::new("principal", ColType::Text),
+                    ColSpec::new("role", ColType::Text),
+                    ColSpec::new("status", ColType::Text),
+                ],
+                indexes: Vec::new(),
+                versioned: true,
+            })
+            .unwrap();
+        let mk_member = |principal: &str, role: &str| CommitOp::TablePut {
+            actor: STORE_PRINCIPAL.into(),
+            table: STORE_MEMBERS_TABLE.into(),
+            pk: SqlVal::Text(principal.into()),
+            values: BTreeMap::from([
+                ("principal".into(), SqlVal::Text(principal.into())),
+                ("role".into(), SqlVal::Text(role.into())),
+                ("status".into(), SqlVal::Text("active".into())),
+            ]),
+            silent: false,
+        };
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[
+                    mk_member("human:alice", "owner"),
+                    mk_member("human:bob", "member"),
+                    mk_member("human:carol", "admin"),
+                ],
+            )
+            .unwrap();
+        for id in ["store:owner_pin", "store:meta2", "pub-note"] {
+            store
+                .node_put(
+                    &Caller::store(),
+                    NodePutReq {
+                        id: Some(id.into()),
+                        tags: vec!["note".into()],
+                        body: json!({ "v": 1 }),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+        }
+        // Delete `store:meta2` so `event_is_visible_pure` also exercises the ID guard directly
+        // without relying on a live `node_get` fallback.
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::DeleteNode {
+                    id: "store:meta2".into(),
+                    actor: STORE_PRINCIPAL.into(),
+                }],
+            )
+            .unwrap();
+
+        let raw = store.backend().as_ref();
+        let pin = raw.node_get("store:owner_pin").unwrap().expect("store:owner_pin");
+        for who in ["human:bob", "human:carol", "agent:alice--w1", "agent:lead"] {
+            assert!(
+                !pure_is_node_visible_for_principal(raw, who, true, &pin, None).unwrap(),
+                "store:owner_pin must be hidden from {who}"
+            );
+            let page =
+                pure_query_visible_events_page(raw, raw, who, None, &EventsPageQuery::default())
+                    .unwrap();
+            assert!(page.events.iter().any(|e| e.target == "pub-note"), "{who} sees pub-note");
+            assert!(
+                page.events
+                    .iter()
+                    .all(|e| !e.target.starts_with("store:")),
+                "store:* events must be hidden from {who}: {:?}",
+                page.events
+            );
+        }
+        for who in ["human:alice", STORE_PRINCIPAL] {
+            assert!(
+                pure_is_node_visible_for_principal(raw, who, true, &pin, None).unwrap(),
+                "store:owner_pin must stay visible to {who}"
+            );
+            let page =
+                pure_query_visible_events_page(raw, raw, who, None, &EventsPageQuery::default())
+                    .unwrap();
+            assert!(
+                page.events.iter().any(|e| e.target == "store:owner_pin"),
+                "{who} must see store:owner_pin event"
+            );
+            assert!(
+                page.events.iter().any(|e| e.target == "store:meta2"),
+                "{who} must see deleted store:meta2 event"
+            );
+        }
+        // SingleUser also hides `store:owner_pin` from agents while allowing human and store.
+        let su = in_memory_store();
+        let su_raw = su.backend().as_ref();
+        assert!(!pure_is_node_visible_for_principal(su_raw, "agent:lead", false, &pin, None).unwrap());
+        assert!(pure_is_node_visible_for_principal(su_raw, "human:owner", false, &pin, None).unwrap());
+        assert!(pure_is_node_visible_for_principal(su_raw, STORE_PRINCIPAL, false, &pin, None).unwrap());
     }
 }
 

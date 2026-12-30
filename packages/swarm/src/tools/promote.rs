@@ -158,7 +158,7 @@ const PROTO_SEGMENTS: &[&str] = &["__proto__", "prototype", "constructor"];
 const REVOKED_TAGS: &[&str] = &["disabled", "status:suspended", "role:revoked", "rbac:denied"];
 const EXTRA_PROTECTED_ID_PREFIXES: &[&str] = &[
     POLICY_ID_PREFIX, BLOB_NODE_PREFIX, "state:", "lease:", "rbac:", "elev:", "channel_acl:",
-    "service:", "human:", "agent:", "channel:",
+    "service:", "system:", "human:", "agent:", "channel:",
 ];
 const FORBIDDEN_SOURCE_TAGS: &[&str] = &[
     "kind:policy", "kind:rbac_policy", "kind:plugin_policy", "kind:human", "kind:agent",

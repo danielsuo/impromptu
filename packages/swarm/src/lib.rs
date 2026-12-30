@@ -697,6 +697,7 @@ impl impromptu_core::Plugin for Swarm {
                                 &caller,
                                 &preconditions,
                                 &ops,
+                                &inp.event.meta,
                                 &state,
                             )
                             .await
@@ -813,7 +814,9 @@ pub mod store_util {
     use impromptu_core::{
         lock_or_recover, matches_event, BoxFut, Context, Event, Func, Input, Plugin, StateFn,
     };
-    use impromptu_core::state::{normalize_tags, CommitOp, Edge, Node, StoreEvent};
+    use impromptu_core::state::{
+        normalize_tags, CommitOp, Edge, Node, StoreEvent, EVENT_STORE_COMMIT_BEFORE,
+    };
     use impromptu_core::plugin::{EventHandleResult, PluginBuilder};
     use serde::de::DeserializeOwned;
     use serde_json::Value;
@@ -1319,7 +1322,15 @@ pub mod store_util {
 
         let mut merged_patch: BTreeMap<String, Option<Value>> = BTreeMap::new();
         let mut merged_emit: Vec<EmitMsg> = Vec::new();
-        let ev = Event::new(params.kind, params.payload);
+        let forwarded_meta = if params.kind == EVENT_STORE_COMMIT_BEFORE {
+            params.payload.get("meta").cloned()
+        } else {
+            None
+        };
+        let mut ev = Event::new(params.kind, params.payload);
+        if let Some(meta) = forwarded_meta {
+            ev = ev.with_meta(meta);
+        }
         for f in matched {
             let out = f
                 .invoke(Input::new(&f.name, ev.clone(), params.turn), Some(state_fn.clone()))

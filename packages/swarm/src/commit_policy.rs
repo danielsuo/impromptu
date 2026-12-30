@@ -403,6 +403,17 @@ pub(crate) fn check_human_reply_trust_in_store(
     }
 }
 
+/// Returns `true` when `store.commit.before` `event.meta` forces `MultiUser` enforcement:
+/// `false` for `null` or an object with missing/`false` `multi_user`, and `true` for `true`,
+/// malformed `multi_user`, or any non-null non-object `meta`.
+pub(crate) fn meta_forces_multi_user(meta: &Value) -> bool {
+    match meta {
+        Value::Null => false,
+        Value::Object(map) => !matches!(map.get("multi_user"), None | Some(Value::Bool(false))),
+        _ => true,
+    }
+}
+
 /// Strict-first, fail-closed `ui_read_markers` check for `Swarm`'s `store.commit.before` hook.
 pub(crate) async fn validate_read_marker_before_commit_strict_async(
     caller: &str,
@@ -413,11 +424,7 @@ pub(crate) async fn validate_read_marker_before_commit_strict_async(
     match read_markers::validate_read_marker_before_commit_with_mode(caller, ops, true) {
         Ok(()) => Ok(()),
         Err(CommitError::PermissionDenied(msg)) => {
-            let meta_forces_mu = match meta.get("multi_user") {
-                None | Some(Value::Bool(false)) => false,
-                Some(Value::Bool(true)) | Some(_) => true,
-            };
-            if meta_forces_mu || is_effective_multi_user_state(state).await? {
+            if meta_forces_multi_user(meta) || is_effective_multi_user_state(state).await? {
                 return Err(CommitError::PermissionDenied(msg));
             }
             read_markers::validate_read_marker_before_commit_with_mode(caller, ops, false)
