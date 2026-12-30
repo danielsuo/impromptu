@@ -2,29 +2,32 @@
 //! `--version <TAG>`, `--force`, `--dry-run`, `--data-dir`) plus hidden legacy compatibility
 //! subcommands (`check`, `sync`, `stage`, `apply`, `rollback`, `status`).
 
+use crate::cli::style::Theme;
 use crate::cli::OutputFormat;
 use crate::supervise::{
     build_upgrade_status_snapshot, cleanup_staging_slot_dir, ensure_initial_slot_seeded_from,
     fetch_latest_release_tag_from_base_url, is_slot_quarantined, load_layout_upgrade_config,
-    normalize_release_tag,
-    now_epoch_ms, read_slot_symlink, resolve_candidate_source_for_config, resolve_cli_sync_target,
-    rollback_to_lkg, run_standalone_self_update, send_supervise_request, stage_candidate_into_slot,
-    stage_release_channel_archive, sync_cli_binary_to_current_slot, verify_staged_slot_canary,
-    CanaryCheckOpts, CandidateSource, CandidateSourceInput, CliBinSyncReport, CliBinSyncStatus,
+    normalize_release_tag, now_epoch_ms, read_slot_symlink, resolve_candidate_source_for_config,
+    resolve_cli_sync_target, resolve_fast_cargo_build_async, rollback_to_lkg,
+    run_standalone_self_update, scrub_update_log_line_ansi, send_supervise_request,
+    stage_candidate_into_slot_with_color, stage_release_channel_archive, strip_ansi_sequences,
+    sync_cli_binary_to_current_slot, verify_staged_slot_canary, CanaryCheckOpts, CandidateSource,
+    CandidateSourceInput, CliBinSyncReport, CliBinSyncStatus, FastCargoBuild,
     ReleaseChannelDownloadSpec, SelfUpdateLeaseGuard, SelfUpdateOpts, SelfUpdateOutcome,
-    SuperviseLayout, SuperviseRequest, UpdateStageEvent, DEFAULT_BUILD_TIMEOUT,
+    SuperviseLayout, SuperviseRequest, UpdateStageEvent, UpdateStageKind, DEFAULT_BUILD_TIMEOUT,
     DEFAULT_CANARY_TIMEOUT, DEFAULT_LEASE_RENEW_INTERVAL, DEFAULT_SELF_UPDATE_LEASE_TTL_MS,
     ENV_IMP_INSTALL_DIR, ENV_IMP_RELEASE_BASE_URL, INITIAL_SLOT_ID,
 };
 use clap::{Args, Subcommand};
+use impromptu_core::redact::redact_secrets;
 use impromptu_services::auto_update::{
     build_detector, build_oss_pipeline, current_release_archive_triple, load_upgrade_config,
-    rollback_binaries, DetectorConfig, UpdateCandidate, UpgradeConfig, DEFAULT_RELEASE_BASE_URL,
-    DEFAULT_SIGNING_PUBKEY_PATH, E_SOURCE_BUILD_DISABLED,
+    rollback_binaries, DetectorConfig, SyncRunReport, UpdateCandidate, UpdaterConfig,
+    UpgradeConfig, DEFAULT_RELEASE_BASE_URL, DEFAULT_SIGNING_PUBKEY_PATH, E_SOURCE_BUILD_DISABLED,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -223,24 +226,642 @@ fn resolve_cli_candidate_source(
     }
 }
 
+/// Returns `true` when upgrade subprocesses and banners should emit ANSI color.
+///
+/// Strictly `false` for `--json`, `--agent` / `IMP_AGENT=1`, `NO_COLOR`, `TERM=dumb`, and
+/// non-TTY streams (delegating stream/env precedence to [`Theme`]).
+pub const fn should_color_upgrade(as_json: bool, theme: Theme) -> bool {
+    !as_json && theme.is_human()
+}
+
+/// Formats a compact human-readable elapsed duration (`420ms`, `12.3s`, `2m 05s`).
+pub fn format_elapsed(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        super::style::format_duration(d)
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn scrub_plain_line(raw: &str) -> String {
+    let cleaned: String = strip_ansi_sequences(raw)
+        .chars()
+        .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+        .collect();
+    redact_secrets(&cleaned)
+}
+
+fn short_rev_label(rev: &str) -> &str {
+    if rev.len() >= 12 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        super::style::short_sha(rev)
+    } else {
+        rev
+    }
+}
+
+/// Formats a version or revision transition (`v0.0.1 → v0.0.2` in `Human`, `v0.0.1 -> v0.0.2` plain).
+pub fn format_version_transition(t: Theme, from: &str, to: &str) -> String {
+    if t.is_human() {
+        format!(
+            "{} {} {}",
+            t.dim(short_rev_label(from)),
+            t.dim(t.glyphs().arrow),
+            t.code(short_rev_label(to))
+        )
+    } else {
+        format!("{from} -> {to}")
+    }
+}
+
+/// Formats the opening upgrade banner with optional build-profile subtitle.
+pub fn format_upgrade_banner(
+    t: Theme,
+    source: &str,
+    current: Option<&str>,
+    target: &str,
+    tuning: Option<&FastCargoBuild>,
+) -> String {
+    let transition = format_version_transition(t, current.unwrap_or("unknown"), target);
+    if !t.is_human() {
+        return match tuning {
+            Some(cfg) => format!("imp upgrade ({source}): {transition} [{}]", cfg.summary()),
+            None => format!("imp upgrade ({source}): {transition}"),
+        };
+    }
+    let g = t.glyphs();
+    let mut out = format!(
+        "{} {} {} {} {}",
+        t.accent(g.brand),
+        t.bold("imp upgrade"),
+        t.dim(&format!("({source})")),
+        t.dim(g.dot),
+        transition
+    );
+    if let Some(cfg) = tuning {
+        out.push_str(&format!("\n  {} {}", t.dim("build:"), t.dim(&cfg.summary())));
+    }
+    out
+}
+
+fn is_semver_token(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('v') else {
+        return false;
+    };
+    let core = rest.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let (Some(a), Some(b), Some(c), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [a, b, c].iter().all(|p| !p.is_empty() && p.bytes().all(|ch| ch.is_ascii_digit()))
+}
+
+fn split_rev_range(s: &str) -> Option<(&str, &str)> {
+    let (a, b) = s.split_once("..")?;
+    let is_hex = |x: &str| (7..=40).contains(&x.len()) && x.bytes().all(|c| c.is_ascii_hexdigit());
+    (is_hex(a) && is_hex(b)).then_some((a, b))
+}
+
+fn is_duration_token(s: &str) -> bool {
+    let num = if let Some(n) = s.strip_suffix("ms") {
+        n
+    } else if let Some(n) = s.strip_suffix('s').or_else(|| s.strip_suffix('m')) {
+        n
+    } else {
+        return false;
+    };
+    !num.is_empty()
+        && num.bytes().any(|b| b.is_ascii_digit())
+        && num.bytes().filter(|&b| b == b'.').count() <= 1
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn is_path_token(s: &str) -> bool {
+    if s.starts_with('/') || s.starts_with("~/") || s.starts_with("./") || s.starts_with("../") {
+        return s.len() > 1 && !s.starts_with("///");
+    }
+    if !s.contains('/') || s.contains("://") {
+        return false;
+    }
+    let base = s.split(':').next().unwrap_or(s);
+    [".rs", ".ts", ".js", ".sh", ".toml", ".md", ".json", ".yml", ".yaml", ".py", ".bzl", ".lock"]
+        .iter()
+        .any(|ext| base.ends_with(ext))
+}
+
+fn split_token_punct(tok: &str) -> (&str, &str, &str) {
+    let is_lead = |c: char| matches!(c, '(' | '[' | '\'' | '"');
+    let is_trail = |c: char| matches!(c, ')' | ']' | ',' | ';' | ':' | '.' | '\'' | '"');
+    let start = tok.find(|c: char| !is_lead(c)).unwrap_or(tok.len());
+    let rest = &tok[start..];
+    let end = rest.rfind(|c: char| !is_trail(c)).map_or(0, |i| i + rest[i..].chars().next().map_or(0, char::len_utf8));
+    (&tok[..start], &rest[..end], &rest[end..])
+}
+
+fn highlight_plain_token(t: Theme, tok: &str) -> String {
+    let (lead, core, trail) = split_token_punct(tok);
+    if core.is_empty() {
+        return tok.to_string();
+    }
+    let styled = if is_semver_token(core) {
+        t.code(core)
+    } else if let Some((a, b)) = split_rev_range(core) {
+        format!("{}{}{}", t.dim(a), t.dim(".."), t.code(b))
+    } else if is_duration_token(core) {
+        t.dim(core)
+    } else if is_path_token(core) {
+        t.accent(core)
+    } else {
+        return tok.to_string();
+    };
+    format!("{lead}{styled}{trail}")
+}
+
+fn highlight_inline_segment(t: Theme, seg: &str) -> String {
+    let mut pieces: Vec<(&str, bool)> = Vec::new();
+    let mut idx = 0;
+    while idx < seg.len() {
+        let is_ws = seg[idx..].chars().next().is_some_and(char::is_whitespace);
+        let next = seg[idx..]
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace() != is_ws)
+            .map_or(seg.len(), |(off, _)| idx + off);
+        pieces.push((&seg[idx..next], is_ws));
+        idx = next;
+    }
+    let mut out = String::with_capacity(seg.len());
+    let mut i = 0;
+    while i < pieces.len() {
+        let (tok, is_ws) = pieces[i];
+        if is_ws {
+            out.push_str(tok);
+            i += 1;
+            continue;
+        }
+        // Highlight `v0.0.1 -> v0.0.2` (or `→`) as a paired version transition.
+        if i + 4 < pieces.len()
+            && pieces[i + 1].1
+            && matches!(pieces[i + 2].0, "->" | "→")
+            && pieces[i + 3].1
+            && !pieces[i + 4].1
+        {
+            let (l1, c1, r1) = split_token_punct(tok);
+            let (l2, c2, r2) = split_token_punct(pieces[i + 4].0);
+            if is_semver_token(c1) && is_semver_token(c2) {
+                out.push_str(l1);
+                out.push_str(&t.dim(c1));
+                out.push_str(r1);
+                out.push_str(pieces[i + 1].0);
+                out.push_str(&t.dim(t.glyphs().arrow));
+                out.push_str(pieces[i + 3].0);
+                out.push_str(l2);
+                out.push_str(&t.code(c2));
+                out.push_str(r2);
+                i += 5;
+                continue;
+            }
+        }
+        out.push_str(&highlight_plain_token(t, tok));
+        i += 1;
+    }
+    out
+}
+
+fn highlight_inline(t: Theme, text: &str) -> String {
+    if !t.is_human() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        out.push_str(&highlight_inline_segment(t, &rest[..open]));
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('`') {
+            out.push_str(&t.code(&rest[open..=open + 1 + close]));
+            rest = &after[close + 1..];
+        } else {
+            out.push_str(&highlight_inline_segment(t, &rest[open..]));
+            return out;
+        }
+    }
+    out.push_str(&highlight_inline_segment(t, rest));
+    out
+}
+
+fn is_rust_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+    )
+}
+
+fn highlight_rust_snippet(t: Theme, code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"//") {
+            out.push_str(&t.dim(&code[i..]));
+            break;
+        }
+        if bytes[i] == b'"' {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            while j < bytes.len() && !code.is_char_boundary(j) {
+                j += 1;
+            }
+            out.push_str(&t.ok(&code[i..j]));
+            i = j;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let word = &code[i..j];
+            if is_rust_keyword(word) {
+                out.push_str(&t.step(word));
+            } else if bytes.get(j) == Some(&b'!') {
+                out.push_str(&t.accent(&code[i..=j]));
+                j += 1;
+            } else if word.as_bytes()[0].is_ascii_uppercase() {
+                out.push_str(&t.accent(word));
+            } else {
+                out.push_str(word);
+            }
+            i = j;
+            continue;
+        }
+        let ch = code[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn highlight_git_diffstat(t: Theme, line: &str) -> Option<String> {
+    let (lhs, rhs) = line.split_once(" | ")?;
+    let path = lhs.trim();
+    if path.is_empty() || path.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let rhs_trim = rhs.trim_start();
+    let rhs_pad = &rhs[..rhs.len() - rhs_trim.len()];
+    let (count, graph) = match rhs_trim.split_once(' ') {
+        Some((c, g))
+            if !c.is_empty()
+                && c.bytes().all(|b| b.is_ascii_digit())
+                && !g.is_empty()
+                && g.bytes().all(|b| b == b'+' || b == b'-') =>
+        {
+            (c, Some(g))
+        }
+        None if !rhs_trim.is_empty() && rhs_trim.bytes().all(|b| b.is_ascii_digit()) => {
+            (rhs_trim, None)
+        }
+        _ if rhs_trim.starts_with("Bin ") => {
+            return Some(format!(
+                "{} {} {rhs_pad}{}",
+                t.accent(lhs),
+                t.dim("|"),
+                t.dim(rhs_trim)
+            ));
+        }
+        _ => return None,
+    };
+    let mut out = format!("{} {} {rhs_pad}{}", t.accent(lhs), t.dim("|"), t.dim(count));
+    if let Some(g) = graph {
+        out.push(' ');
+        let plus_end = g.find(|c| c != '+').unwrap_or(g.len());
+        if plus_end > 0 {
+            out.push_str(&t.ok(&g[..plus_end]));
+        }
+        if plus_end < g.len() {
+            out.push_str(&t.err(&g[plus_end..]));
+        }
+    }
+    Some(out)
+}
+
+fn highlight_diag_prefix(t: Theme, indent: &str, trimmed: &str) -> Option<String> {
+    for (kind, is_err) in [("error", true), ("warning", false)] {
+        if let Some(after) = trimmed.strip_prefix(kind) {
+            let split = if after.starts_with(':') {
+                Some(kind.len() + 1)
+            } else if after.starts_with('[') {
+                after.find("]:").map(|idx| kind.len() + idx + 2)
+            } else {
+                None
+            };
+            if let Some(pos) = split {
+                let (head, body) = trimmed.split_at(pos);
+                let styled_head = if is_err { t.err(head) } else { t.warn(head) };
+                return Some(format!("{indent}{styled_head}{}", t.bold(body)));
+            }
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("note:") {
+        return Some(format!("{indent}{}{}", t.accent("note:"), highlight_inline(t, rest)));
+    }
+    if let Some(rest) = trimmed.strip_prefix("help:") {
+        return Some(format!("{indent}{}{}", t.ok("help:"), highlight_inline(t, rest)));
+    }
+    if let Some(rest) = trimmed.strip_prefix("ERROR:") {
+        return Some(format!("{indent}{}{}", t.err("ERROR:"), highlight_inline(t, rest)));
+    }
+    if let Some(rest) = trimmed.strip_prefix("WARNING:") {
+        return Some(format!("{indent}{}{}", t.warn("WARNING:"), highlight_inline(t, rest)));
+    }
+    if let Some(rest) = trimmed.strip_prefix("INFO:") {
+        return Some(format!("{indent}{}{}", t.accent("INFO:"), highlight_inline(t, rest)));
+    }
+    None
+}
+
+fn is_cargo_status_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "Compiling"
+            | "Checking"
+            | "Downloading"
+            | "Downloaded"
+            | "Updating"
+            | "Locking"
+            | "Fetching"
+            | "Fresh"
+            | "Finished"
+            | "Packaging"
+            | "Documenting"
+            | "Blocking"
+            | "Unpacking"
+            | "Adding"
+            | "Removing"
+    )
+}
+
+/// Applies ANSI syntax highlighting to a single streamed upgrade log line in `Human` mode,
+/// preserving native safe ANSI SGR sequences (e.g. Cargo/rustc `--color always`) and leading
+/// indentation. In `Plain`/`Agent` modes, strips all ANSI escapes and redacts secrets.
+pub fn highlight_upgrade_line(t: Theme, raw: &str) -> String {
+    if !t.is_human() {
+        return scrub_plain_line(raw);
+    }
+    let safe = scrub_update_log_line_ansi(raw);
+    if safe.as_bytes().contains(&0x1b) {
+        return safe;
+    }
+    let trimmed = safe.trim_start();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let indent = &safe[..safe.len() - trimmed.len()];
+    let g = t.glyphs();
+
+    if let Some(rest) = trimmed.strip_prefix("[imp-install] error: ") {
+        return format!("{} {} {}", t.err(g.err), t.err("error:"), highlight_inline(t, rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix("[imp-install] warning: ") {
+        return format!("{} {} {}", t.warn(g.warn), t.warn("warning:"), highlight_inline(t, rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix("[imp-install] ") {
+        if let Some((verb, tail)) = rest.split_once(' ') {
+            if matches!(verb, "Building" | "Updating" | "Cloning" | "Installing" | "Installed") {
+                return format!("{} {} {}", t.step(g.step), t.bold(verb), highlight_inline(t, tail));
+            }
+        }
+        return t.step_line(&highlight_inline(t, rest));
+    }
+    if let Some(diag) = highlight_diag_prefix(t, indent, trimmed) {
+        return diag;
+    }
+    for arrow in ["--> ", "::: "] {
+        if let Some(loc) = trimmed.strip_prefix(arrow) {
+            return format!("{indent}{} {}", t.accent(arrow.trim_end()), t.code(loc));
+        }
+    }
+    for label in ["note:", "help:"] {
+        if let Some(rest) = trimmed.strip_prefix("= ").and_then(|s| s.strip_prefix(label)) {
+            return format!(
+                "{indent}{} {}{}",
+                t.accent("="),
+                t.bold(label),
+                highlight_inline(t, rest)
+            );
+        }
+    }
+    if let Some(range) = trimmed.strip_prefix("Updating ").and_then(split_rev_range) {
+        return format!(
+            "{} {} {}",
+            t.step(g.step),
+            t.bold("Updating"),
+            format_version_transition(t, range.0, range.1)
+        );
+    }
+    if trimmed == "Fast-forward" {
+        return format!("{indent}{}", t.dim(trimmed));
+    }
+    if let Some((verb, rest)) = trimmed.split_once(' ') {
+        if is_cargo_status_verb(verb) {
+            let styled_verb = match verb {
+                "Blocking" => t.accent(verb),
+                "Removing" => t.warn(verb),
+                _ => t.ok(verb),
+            };
+            return format!("{indent}{styled_verb} {}", highlight_inline(t, rest));
+        }
+    }
+    // Unified diff lines (column 0).
+    if indent.is_empty() {
+        if safe.starts_with("diff --git ") || safe.starts_with("+++ ") || safe.starts_with("--- ") {
+            return t.bold(&safe);
+        }
+        if safe.starts_with("index ") {
+            return t.dim(&safe);
+        }
+        if safe.starts_with("@@ ") {
+            return t.accent(&safe);
+        }
+        if safe.starts_with('+') {
+            return t.ok(&safe);
+        }
+        if safe.starts_with('-') && !safe.starts_with("--") && !safe.starts_with("- ") {
+            return t.err(&safe);
+        }
+    }
+    // Git diffstat summary (`3 files changed, 12 insertions(+), 4 deletions(-)`).
+    if trimmed.contains("file changed") || trimmed.contains("files changed") {
+        let parts: Vec<String> = trimmed
+            .split(", ")
+            .map(|part| {
+                if part.contains("insertion") {
+                    t.ok(part)
+                } else if part.contains("deletion") {
+                    t.err(part)
+                } else {
+                    t.bold(part)
+                }
+            })
+            .collect();
+        return format!("{indent}{}", parts.join(", "));
+    }
+    // rustc source gutter (`  12 | let x = 1;` or `     |     ^^^`).
+    if let Some((lhs, rhs)) = trimmed.split_once('|') {
+        if lhs.trim_end().bytes().all(|b| b.is_ascii_digit()) {
+            let gutter = t.accent(&format!("{lhs}|"));
+            let rhs_trim = rhs.trim_start();
+            let body = if rhs_trim.starts_with('^') {
+                t.warn(rhs)
+            } else if rhs_trim.starts_with("---") || rhs_trim.starts_with('|') {
+                t.accent(rhs)
+            } else {
+                highlight_rust_snippet(t, rhs)
+            };
+            return format!("{indent}{gutter}{body}");
+        }
+    }
+    if let Some(stat) = highlight_git_diffstat(t, &safe) {
+        return stat;
+    }
+    if let Some(cmd) = trimmed.strip_prefix("$ ") {
+        return format!("{indent}{} {}", t.dim("$"), t.code(cmd));
+    }
+    t.step_line(&highlight_inline(t, &safe))
+}
+
+/// Formats a single `imp upgrade sync` streamed line for `stderr`.
+pub fn format_upgrade_log_line(t: Theme, raw: &str) -> String {
+    if t.is_human() {
+        highlight_upgrade_line(t, raw)
+    } else {
+        format!("[upgrade] {}", scrub_plain_line(raw))
+    }
+}
+
+/// Formats an [`UpdateStageEvent`] into one or more `stderr` lines, emitting a crisp phase
+/// header on stage transitions and avoiding a noisy `Building` prefix on every compiler line.
+pub fn format_stage_event(
+    t: Theme,
+    ev: &UpdateStageEvent,
+    is_new_stage: bool,
+    prev_elapsed: Option<Duration>,
+) -> Vec<String> {
+    if !t.is_human() {
+        return vec![format!("[upgrade:{:?}] {}", ev.stage, scrub_plain_line(&ev.message))];
+    }
+    let g = t.glyphs();
+    let elapsed_suffix = prev_elapsed
+        .filter(|d| d.as_millis() >= 10)
+        .map_or_else(String::new, |d| format!(" {}", t.dim(&format!("(+{})", format_elapsed(d)))));
+    let label = format!("{:?}", ev.stage);
+    match ev.stage {
+        UpdateStageKind::Building => {
+            let mut lines = Vec::with_capacity(2);
+            if is_new_stage {
+                lines.push(format!("{} {}{elapsed_suffix}", t.step(g.step), t.bold("Building")));
+            }
+            lines.push(highlight_upgrade_line(t, &ev.message));
+            lines
+        }
+        UpdateStageKind::Complete => {
+            let plain = redact_secrets(&strip_ansi_sequences(&ev.message));
+            vec![t.ok_line(&format!(
+                "{} {}{elapsed_suffix}",
+                t.bold(&label),
+                highlight_inline(t, &plain)
+            ))]
+        }
+        UpdateStageKind::Failed | UpdateStageKind::RollingBack => {
+            let plain = redact_secrets(&strip_ansi_sequences(&ev.message));
+            vec![format!(
+                "{} {} {}{elapsed_suffix}",
+                t.err(g.err),
+                t.err(&label),
+                highlight_inline(t, &plain)
+            )]
+        }
+        _ => {
+            let plain = redact_secrets(&strip_ansi_sequences(&ev.message));
+            vec![format!(
+                "{} {} {}{elapsed_suffix}",
+                t.step(g.step),
+                if is_new_stage { t.bold(&label) } else { t.dim(&label) },
+                highlight_inline(t, &plain)
+            )]
+        }
+    }
+}
+
 fn spawn_stage_log_printer(
     stream_logs: bool,
 ) -> (mpsc::UnboundedSender<UpdateStageEvent>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<UpdateStageEvent>();
     let handle = tokio::spawn(async move {
-        let t = super::style::Theme::stderr();
+        let t = Theme::stderr();
+        let mut last_stage: Option<(UpdateStageKind, Instant)> = None;
         while let Some(ev) = rx.recv().await {
-            if stream_logs {
-                if t.is_human() {
-                    eprintln!(
-                        "{} {} {}",
-                        t.step(t.glyphs().step),
-                        t.dim(&format!("{:?}", ev.stage)),
-                        ev.message
-                    );
-                } else {
-                    eprintln!("[upgrade:{:?}] {}", ev.stage, ev.message);
-                }
+            if !stream_logs {
+                continue;
+            }
+            let now = Instant::now();
+            let (is_new, prev_elapsed) = match last_stage {
+                Some((prev, started)) if prev != ev.stage => (true, Some(now.duration_since(started))),
+                Some(_) => (false, None),
+                None => (true, None),
+            };
+            if is_new {
+                last_stage = Some((ev.stage, now));
+            }
+            for line in format_stage_event(t, &ev, is_new, prev_elapsed) {
+                eprintln!("{line}");
             }
         }
     });
@@ -534,12 +1155,36 @@ async fn run_upgrade_release_channel(
         allow_loopback_http,
         timeout: DEFAULT_BUILD_TIMEOUT,
     };
+    let stderr_theme = Theme::stderr();
+    if should_color_upgrade(opts.as_json, stderr_theme) {
+        eprintln!(
+            "{}",
+            format_upgrade_banner(
+                stderr_theme,
+                "release",
+                Some(crate::build_version()),
+                &tag,
+                None,
+            )
+        );
+    }
+    let dl_started = Instant::now();
     let spinner = super::style::Spinner::start_if(
         !opts.as_json,
         format!("Downloading and verifying {tag} ({triple})..."),
     );
     let (staging_dir, _) = stage_release_channel_archive(layout, &run_id, &slot_id, &spec).await?;
     spinner.finish_clear();
+    if should_color_upgrade(opts.as_json, stderr_theme) {
+        eprintln!(
+            "{}",
+            stderr_theme.ok_line(&format!(
+                "downloaded and verified {} {}",
+                stderr_theme.code(&tag),
+                stderr_theme.dim(&format!("in {}", format_elapsed(dl_started.elapsed())))
+            ))
+        );
+    }
 
     let apply_cmd = UpgradeCommand::Apply {
         data_dir: opts.data_dir.map(Path::to_path_buf),
@@ -698,22 +1343,73 @@ async fn run_upgrade_sync(
         }
         return Ok(());
     }
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let stream_logs = !as_json;
-    let log_task = tokio::spawn(async move {
-        let t = super::style::Theme::stderr();
-        while let Some(line) = rx.recv().await {
-            if stream_logs {
-                if t.is_human() {
-                    eprintln!("{}", t.step_line(&line));
-                } else {
-                    eprintln!("[upgrade] {line}");
+    let started = Instant::now();
+    let spinner = super::style::Spinner::start_if(!as_json, "Checking for updates...");
+    let cand = runner.detector.probe().await?;
+    spinner.finish_clear();
+
+    let mut report = if let Some(candidate) = cand {
+        let stderr_theme = Theme::stderr();
+        let color = should_color_upgrade(as_json, stderr_theme);
+        let has_cmd_updater = matches!(
+            cfg.updater,
+            Some(UpdaterConfig::SourceBuild { .. } | UpdaterConfig::Command { .. })
+        ) || (cfg.updater.is_none() && cfg.apply_cmd.is_some());
+        let (active_runner, tuning) = if has_cmd_updater {
+            let tuning = resolve_fast_cargo_build_async(color).await;
+            let mut tuned_cfg = cfg.clone();
+            match &mut tuned_cfg.updater {
+                Some(UpdaterConfig::SourceBuild { argv, .. } | UpdaterConfig::Command { argv }) => {
+                    *argv = tuning.apply_to_command_argv(argv);
+                }
+                None => {
+                    if let Some(ref mut argv) = tuned_cfg.apply_cmd {
+                        *argv = tuning.apply_to_command_argv(argv);
+                    }
+                }
+                _ => {}
+            }
+            let tuned_runner = build_oss_pipeline(&tuned_cfg).ok_or_else(|| {
+                "no [upgrade] pipeline configured (or [upgrade].enabled = false)".to_string()
+            })?;
+            (tuned_runner, Some(tuning))
+        } else {
+            (runner, None)
+        };
+        if color {
+            eprintln!(
+                "{}",
+                format_upgrade_banner(
+                    stderr_theme,
+                    &candidate.source,
+                    candidate.current_rev.as_deref(),
+                    &candidate.target_rev,
+                    tuning.as_ref(),
+                )
+            );
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let stream_logs = !as_json;
+        let log_task = tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if stream_logs {
+                    eprintln!("{}", format_upgrade_log_line(stderr_theme, &line));
                 }
             }
+        });
+        let apply_res = active_runner.apply_candidate(candidate, force, tx).await;
+        let _ = log_task.await;
+        apply_res.map_err(|e| scrub_plain_line(&e))?
+    } else {
+        SyncRunReport {
+            changed: false,
+            deferred_busy: false,
+            busy_agents: Vec::new(),
+            candidate: None,
+            new_rev: None,
+            reloaded: false,
         }
-    });
-    let mut report = runner.run_once(force, tx).await?;
-    let _ = log_task.await;
+    };
     if report.changed && !report.deferred_busy && !report.reloaded {
         if let Ok(layout) = SuperviseLayout::resolve(cfg_path, store_path, data_dir, None) {
             if read_slot_symlink(&layout.current_slot_link()).ok().flatten().as_deref()
@@ -759,16 +1455,33 @@ async fn run_upgrade_sync(
             ))
         );
     } else {
-        let t = super::style::Theme::stdout();
+        let t = Theme::stdout();
         let rev = report.new_rev.as_deref().unwrap_or("unknown");
-        println!(
-            "{}",
-            t.ok_line(&format!(
-                "upgrade sync: applied rev={} reloaded={}",
-                t.code(rev),
-                report.reloaded
-            ))
-        );
+        if t.is_human() {
+            let g = t.glyphs();
+            let rev_display = match report.candidate.as_ref().and_then(|c| c.current_rev.as_deref())
+            {
+                Some(cur) => format_version_transition(t, cur, rev),
+                None => t.code(short_rev_label(rev)),
+            };
+            let reload_label = if report.reloaded {
+                t.ok("reloaded")
+            } else {
+                t.dim("reload=false")
+            };
+            println!(
+                "{}",
+                t.ok_line(&format!(
+                    "{} {rev_display} {} {reload_label} {} {}",
+                    t.bold("upgrade sync: applied"),
+                    t.dim(g.dot),
+                    t.dim(g.dot),
+                    t.dim(&format!("in {}", format_elapsed(started.elapsed())))
+                ))
+            );
+        } else {
+            println!("upgrade sync: applied rev={rev} reloaded={}", report.reloaded);
+        }
     }
     Ok(())
 }
@@ -888,14 +1601,17 @@ async fn run_upgrade_stage(
     )
     .await?;
 
+    let started = Instant::now();
+    let color = should_color_upgrade(as_json, Theme::stderr());
     let (tx, log_task) = spawn_stage_log_printer(!as_json);
     let stage_res = async {
-        let (staging_dir, _) = stage_candidate_into_slot(
+        let (staging_dir, _) = stage_candidate_into_slot_with_color(
             &layout,
             &run_id,
             &slot_id,
             &source,
             DEFAULT_BUILD_TIMEOUT,
+            color,
             Some(&tx),
         )
         .await?;
@@ -936,10 +1652,15 @@ async fn run_upgrade_stage(
         } else {
             report.bin_sha256.as_str()
         };
+        let elapsed = if t.is_human() {
+            format!(" {}", t.dim(&format!("in {}", format_elapsed(started.elapsed()))))
+        } else {
+            String::new()
+        };
         println!(
             "{}",
             t.ok_line(&format!(
-                "staged slot={} dir={} sha256={} canary_passed={}",
+                "staged slot={} dir={} sha256={} canary_passed={}{elapsed}",
                 t.code(&report.slot_id),
                 t.accent(&report.staging_dir.display().to_string()),
                 t.dim(sha),
@@ -1051,6 +1772,7 @@ async fn run_upgrade_apply(
         }
     }
 
+    let started = Instant::now();
     let mut opts = SelfUpdateOpts::new(source);
     opts.slot_id = slot.clone();
     opts.expected_version = expected_version.clone();
@@ -1058,6 +1780,7 @@ async fn run_upgrade_apply(
     opts.allow_source_build = Some(cfg.allow_source_build && !cfg.is_release_artifact_mode());
     opts.retain_slots = Some(cfg.retain_slots);
     opts.pre_migrate_backup = Some(cfg.pre_migrate_backup);
+    opts.color_output = should_color_upgrade(as_json, Theme::stderr());
     if let Some(secs) = soak_secs {
         opts.soak_duration = std::time::Duration::from_secs(*secs);
     }
@@ -1092,10 +1815,28 @@ async fn run_upgrade_apply(
                 emit_cli_sync_notice(sync, as_json);
             }
             if !as_json {
-                let t = super::style::Theme::stdout();
+                let t = Theme::stdout();
+                let suffix = if t.is_human() {
+                    let rev_part = target_rev.as_deref().map_or_else(String::new, |rev| {
+                        format!(
+                            " {} {}",
+                            t.dim(t.glyphs().dot),
+                            format_version_transition(t, crate::build_version(), rev)
+                        )
+                    });
+                    format!(
+                        "{rev_part} {}",
+                        t.dim(&format!("in {}", format_elapsed(started.elapsed())))
+                    )
+                } else {
+                    String::new()
+                };
                 println!(
                     "{}",
-                    t.ok_line(&format!("upgrade apply: applied slot={}", t.code(&new_slot)))
+                    t.ok_line(&format!(
+                        "upgrade apply: applied slot={}{suffix}",
+                        t.code(&new_slot)
+                    ))
                 );
             }
             Ok(())

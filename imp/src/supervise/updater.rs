@@ -5,7 +5,8 @@
 use super::staging::{
     copy_executable_0755, detect_postgres_pre_migrate_backup, emit_stage,
     load_layout_upgrade_config, run_postgres_pre_migrate_backup, run_sqlite_backup,
-    scrub_update_log_line, sha256_file_hex, stage_candidate_into_slot, verify_staged_slot_canary,
+    scrub_update_log_line, sha256_file_hex, stage_candidate_into_slot_with_color,
+    verify_staged_slot_canary,
     CanaryCheckOpts, CandidateSource, StagedSlotReport, UpdateStageEvent, UpdateStageKind,
 };
 use super::{
@@ -96,6 +97,9 @@ pub struct SelfUpdateOpts {
     /// Optional hint indicating whether a PostgreSQL DDL version bump is pending (`Some(false)`
     /// skips the pre-migrate `pg_dump`; `Some(true)` or `None` backs up when PG is configured).
     pub pg_ddl_bump_pending: Option<bool>,
+    /// Enable ANSI SGR color in streamed source-build output (`--color always` /
+    /// `CARGO_TERM_COLOR=always`). Defaults to `false` so non-TTY/JSON/agent/UI callers stay plain.
+    pub color_output: bool,
 }
 
 impl SelfUpdateOpts {
@@ -123,6 +127,7 @@ impl SelfUpdateOpts {
             pre_migrate_backup: None,
             pg_backup_options: None,
             pg_ddl_bump_pending: None,
+            color_output: false,
         }
     }
 }
@@ -921,12 +926,13 @@ pub async fn prepare_self_update(
     .await?;
 
     let staged_res = async {
-        let (staging_dir, _) = stage_candidate_into_slot(
+        let (staging_dir, _) = stage_candidate_into_slot_with_color(
             layout,
             &run_id,
             &slot_id,
             &opts.source,
             opts.build_timeout,
+            opts.color_output,
             progress_tx,
         )
         .await?;

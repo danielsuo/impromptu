@@ -1033,6 +1033,106 @@ cat "${SCRIPTS_INSTALL}" | env -i HOME="${TMP_ROOT}/tok_home" PATH="${TOK_BIN}:$
 assert_not_contains "token absent from piped curl argv" "${SECRET_TOK}" "$(cat "${TOK_LOG}")"
 pass "piped scripts/install.sh keeps GH_TOKEN in 0600 curl config (never in argv)"
 
+# 6b. Fast Cargo source-build flags, OS-safe linker, sccache fallback, and ANSI color precedence.
+FAST_BASE_BIN="${TMP_ROOT}/fast_base_bin"
+FAST_TOOLS_BIN="${TMP_ROOT}/fast_tools_bin"
+FAST_LOG="${TMP_ROOT}/fast_cargo.log"
+mkdir -p "${FAST_BASE_BIN}" "${FAST_TOOLS_BIN}"
+for t in sh bash basename cat chmod cp dirname env grep head ln mkdir mktemp mv rm sed tail timeout tr uname wc; do
+  tp="$(command -v "${t}" || true)"
+  [[ "${tp}" == /* ]] && ln -sf "${tp}" "${FAST_BASE_BIN}/${t}"
+done
+cat > "${FAST_BASE_BIN}/cargo" <<EOF
+#!/bin/sh
+set -eu
+{
+  printf 'ARGS=%s\n' "\$*"
+  printf 'TARGET=%s\n' "\${CARGO_TARGET_DIR-}"
+  printf 'COLOR=%s\n' "\${CARGO_TERM_COLOR-}"
+  printf 'OPT=%s\n' "\${CARGO_PROFILE_RELEASE_OPT_LEVEL-}"
+  printf 'LTO=%s\n' "\${CARGO_PROFILE_RELEASE_LTO-}"
+  printf 'CGU=%s\n' "\${CARGO_PROFILE_RELEASE_CODEGEN_UNITS-}"
+  printf 'SPLIT=%s\n' "\${CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO-}"
+  printf 'INC=%s\n' "\${CARGO_INCREMENTAL-}"
+  printf 'WRAP=%s\n' "\${RUSTC_WRAPPER-<unset>}"
+  printf 'RF=%s\n' "\${RUSTFLAGS-<unset>}"
+} > '${FAST_LOG}'
+mkdir -p "\${CARGO_TARGET_DIR}/release"
+printf '#!/bin/sh\necho "imp 0.6.0 (fast)"\n' > "\${CARGO_TARGET_DIR}/release/imp"
+chmod 0755 "\${CARGO_TARGET_DIR}/release/imp"
+EOF
+chmod 0755 "${FAST_BASE_BIN}/cargo"
+printf '#!/bin/sh\nexit 0\n' > "${FAST_BASE_BIN}/cc"
+chmod 0755 "${FAST_BASE_BIN}/cc"
+
+run_fast_install() {
+  local tag="$1" shim="$2"
+  shift 2
+  local h="${TMP_ROOT}/fast_home_${tag}"
+  mkdir -p "${h}"
+  env -i HOME="${h}" PATH="${shim}:${FAST_TOOLS_BIN}:${FAST_BASE_BIN}" TMPDIR="${CORE_TMP}" \
+    IMP_SOURCE_DIR="${FAKE_SRC}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 "$@" \
+    sh "${ROOT_INSTALL}" --from-source --install-dir "${h}/.local/bin" --no-setup --yes >/dev/null 2>&1
+}
+
+# (a) Linux fallback (no mold/lld/sccache), non-TTY -> default linker, incremental=1, color=never.
+run_fast_install "lin_plain" "${LINUX_SHIM}"
+fast_out="$(cat "${FAST_LOG}")"
+assert_contains "fast deps opt-level=2" '--config profile.release.package."*".opt-level=2' "${fast_out}"
+assert_contains "fast color never arg" "--color never" "${fast_out}"
+assert_contains "fast opt=1" "OPT=1" "${fast_out}"
+assert_contains "fast lto=off" "LTO=off" "${fast_out}"
+assert_contains "fast cgu=256" "CGU=256" "${fast_out}"
+assert_contains "fast split empty on linux" "SPLIT=" "${fast_out}"
+assert_not_contains "fast no unpacked on linux" "SPLIT=unpacked" "${fast_out}"
+assert_contains "fast inc=1 without sccache" "INC=1" "${fast_out}"
+assert_contains "fast wrap unset" "WRAP=<unset>" "${fast_out}"
+assert_contains "fast rf unset" "RF=<unset>" "${fast_out}"
+assert_contains "fast persistent target" "TARGET=${FAKE_SRC}/target" "${fast_out}"
+
+# (b) Linux with lld + unhealthy sccache + FORCE_COLOR=1 -> lld, no sccache, inc=1, color=always.
+printf '#!/bin/sh\nexit 0\n' > "${FAST_TOOLS_BIN}/ld.lld"
+printf '#!/bin/sh\nexit 1\n' > "${FAST_TOOLS_BIN}/sccache"
+chmod 0755 "${FAST_TOOLS_BIN}/ld.lld" "${FAST_TOOLS_BIN}/sccache"
+run_fast_install "lin_lld" "${LINUX_SHIM}" FORCE_COLOR=1
+fast_out="$(cat "${FAST_LOG}")"
+assert_contains "fast lld selected" "RF=-C link-arg=-fuse-ld=lld" "${fast_out}"
+assert_contains "fast unhealthy sccache skipped" "WRAP=<unset>" "${fast_out}"
+assert_contains "fast unhealthy sccache inc=1" "INC=1" "${fast_out}"
+assert_contains "fast force color always" "COLOR=always" "${fast_out}"
+assert_contains "fast force color arg" "--color always" "${fast_out}"
+
+# (c) Linux with mold + healthy sccache + NO_COLOR=1 -> mold wins, sccache, inc=0, color=never.
+printf '#!/bin/sh\nexit 0\n' > "${FAST_TOOLS_BIN}/mold"
+printf '#!/bin/sh\n[ "$1" = "--show-stats" ]\n' > "${FAST_TOOLS_BIN}/sccache"
+chmod 0755 "${FAST_TOOLS_BIN}/mold" "${FAST_TOOLS_BIN}/sccache"
+run_fast_install "lin_mold" "${LINUX_SHIM}" FORCE_COLOR=1 NO_COLOR=1
+fast_out="$(cat "${FAST_LOG}")"
+assert_contains "fast mold beats lld" "RF=-C link-arg=-fuse-ld=mold" "${fast_out}"
+assert_contains "fast healthy sccache" "WRAP=${FAST_TOOLS_BIN}/sccache" "${fast_out}"
+assert_contains "fast sccache inc=0" "INC=0" "${fast_out}"
+assert_contains "fast NO_COLOR beats FORCE_COLOR" "COLOR=never" "${fast_out}"
+
+# (d) macOS with mold + lld + healthy sccache on PATH -> NEVER -fuse-ld=mold, split-debuginfo=unpacked.
+run_fast_install "mac_fast" "${MAC_SHIM}" FORCE_COLOR=1 IMP_AGENT=1
+fast_out="$(cat "${FAST_LOG}")"
+assert_contains "fast mac split-debuginfo" "SPLIT=unpacked" "${fast_out}"
+assert_contains "fast mac keeps native linker" "RF=<unset>" "${fast_out}"
+assert_not_contains "fast mac never mold" "fuse-ld=mold" "${fast_out}"
+assert_contains "fast mac sccache" "WRAP=${FAST_TOOLS_BIN}/sccache" "${fast_out}"
+assert_contains "fast IMP_AGENT disables color" "COLOR=never" "${fast_out}"
+
+# (e) Explicit RUSTC_WRAPPER="" and CARGO_TARGET_DIR are respected.
+FAST_CUSTOM_TARGET="${TMP_ROOT}/fast_custom_target"
+run_fast_install "lin_override" "${LINUX_SHIM}" RUSTC_WRAPPER="" CARGO_TARGET_DIR="${FAST_CUSTOM_TARGET}" CARGO_TERM_COLOR=always
+fast_out="$(cat "${FAST_LOG}")"
+assert_not_contains "fast empty RUSTC_WRAPPER preserved" "WRAP=${FAST_TOOLS_BIN}/sccache" "${fast_out}"
+assert_contains "fast custom target respected" "TARGET=${FAST_CUSTOM_TARGET}" "${fast_out}"
+assert_contains "fast inherited CARGO_TERM_COLOR" "COLOR=always" "${fast_out}"
+run_fast_install "lin_nocolor_wins" "${LINUX_SHIM}" CARGO_TERM_COLOR=always NO_COLOR=1
+assert_contains "fast NO_COLOR beats CARGO_TERM_COLOR" "COLOR=never" "$(cat "${FAST_LOG}")"
+pass "fast Cargo source-build flags, OS-safe linker (Linux mold/lld, macOS native), sccache fallback, and color precedence"
+
 # 7. Opt-in --with-service and --with-tailscale E2E with real `imp` binary + stubbed PATH binaries.
 if [[ -n "${REAL_IMP}" && -x "${REAL_IMP}" ]]; then
   ADDON_HOME="${TMP_ROOT}/addon_home"

@@ -1751,3 +1751,492 @@ async fn release_channel_bare_upgrade_check_download_sha256_and_mismatch() {
     srv_handle.abort();
 }
 
+#[test]
+fn fast_cargo_build_resolves_linkers_sccache_profiles_and_fallbacks() {
+    use impromptu::supervise::{
+        detect_fast_linker, probe_sccache_healthy, resolve_fast_cargo_build_with_probe,
+        BuildHostOs, CargoBuildEnv, FastLinker, CARGO_FAST_DEPS_OPT_CONFIG,
+    };
+    let tmp = TempDir::new().unwrap();
+    let empty_bin = tmp.path().join("empty");
+    let lld_bin = tmp.path().join("lld_only");
+    let mold_bin = tmp.path().join("mold_and_lld");
+    let nonexec_bin = tmp.path().join("nonexec");
+    for d in [&empty_bin, &lld_bin, &mold_bin, &nonexec_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    common::write_executable(&lld_bin.join("ld.lld"), "#!/bin/sh\nexit 0\n");
+    common::write_executable(&mold_bin.join("mold"), "#!/bin/sh\nexit 0\n");
+    common::write_executable(&mold_bin.join("lld"), "#!/bin/sh\nexit 0\n");
+    common::write_executable(&mold_bin.join("sccache"), "#!/bin/sh\nexit 0\n");
+    fs::write(nonexec_bin.join("mold"), "not executable").unwrap();
+    fs::set_permissions(nonexec_bin.join("mold"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Linker precedence & OS safety (never mold/lld on macOS; non-executable ignored).
+    assert_eq!(detect_fast_linker(BuildHostOs::Linux, Some(mold_bin.as_os_str())), FastLinker::Mold);
+    assert_eq!(detect_fast_linker(BuildHostOs::Linux, Some(lld_bin.as_os_str())), FastLinker::Lld);
+    assert_eq!(detect_fast_linker(BuildHostOs::Linux, Some(empty_bin.as_os_str())), FastLinker::Default);
+    assert_eq!(
+        detect_fast_linker(BuildHostOs::Linux, Some(nonexec_bin.as_os_str())),
+        FastLinker::Default
+    );
+    assert_eq!(
+        detect_fast_linker(BuildHostOs::MacOs, Some(mold_bin.as_os_str())),
+        FastLinker::Default
+    );
+    assert_eq!(
+        detect_fast_linker(BuildHostOs::MacOs, Some(lld_bin.as_os_str())),
+        FastLinker::Default
+    );
+
+    let env_map = |envs: &[(String, String)]| -> BTreeMap<String, String> {
+        envs.iter().cloned().collect()
+    };
+
+    // Linux + mold + healthy sccache + color=true + existing non-linker RUSTFLAGS.
+    let linux_fast = resolve_fast_cargo_build_with_probe(
+        &CargoBuildEnv {
+            os: Some(BuildHostOs::Linux),
+            path: Some(mold_bin.as_os_str().to_owned()),
+            rustflags: Some("-C target-cpu=native".into()),
+            color: true,
+            ..CargoBuildEnv::default()
+        },
+        |_| true,
+    );
+    let m = env_map(&linux_fast.envs);
+    assert_eq!(m.get("CARGO_TERM_COLOR").map(String::as_str), Some("always"));
+    assert_eq!(m.get("CARGO_PROFILE_RELEASE_OPT_LEVEL").map(String::as_str), Some("1"));
+    assert_eq!(m.get("CARGO_PROFILE_RELEASE_LTO").map(String::as_str), Some("off"));
+    assert_eq!(m.get("CARGO_PROFILE_RELEASE_CODEGEN_UNITS").map(String::as_str), Some("256"));
+    assert!(!m.contains_key("CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO"));
+    assert_eq!(
+        m.get("RUSTC_WRAPPER").map(String::as_str),
+        Some(mold_bin.join("sccache").to_str().unwrap())
+    );
+    assert_eq!(m.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
+    assert_eq!(
+        m.get("RUSTFLAGS").map(String::as_str),
+        Some("-C target-cpu=native -C link-arg=-fuse-ld=mold")
+    );
+    assert_eq!(
+        linux_fast.cargo_build_argv("impromptu", "imp"),
+        vec![
+            "cargo",
+            "build",
+            "--release",
+            "-p",
+            "impromptu",
+            "--bin",
+            "imp",
+            "--config",
+            CARGO_FAST_DEPS_OPT_CONFIG,
+            "--color",
+            "always",
+        ]
+    );
+
+    // Unhealthy sccache falls back cleanly to no RUSTC_WRAPPER + CARGO_INCREMENTAL=1.
+    let linux_unhealthy = resolve_fast_cargo_build_with_probe(
+        &CargoBuildEnv {
+            os: Some(BuildHostOs::Linux),
+            path: Some(mold_bin.as_os_str().to_owned()),
+            color: false,
+            ..CargoBuildEnv::default()
+        },
+        |_| false,
+    );
+    let mu = env_map(&linux_unhealthy.envs);
+    assert!(!mu.contains_key("RUSTC_WRAPPER"));
+    assert_eq!(mu.get("CARGO_INCREMENTAL").map(String::as_str), Some("1"));
+    assert_eq!(mu.get("CARGO_TERM_COLOR").map(String::as_str), Some("never"));
+    assert!(linux_unhealthy.cargo_build_argv("impromptu", "imp").ends_with(&[
+        "--color".to_string(),
+        "never".to_string(),
+    ]));
+
+    // Explicit empty RUSTC_WRAPPER="", explicit linker, and CARGO_ENCODED_RUSTFLAGS are respected.
+    let mut probed = false;
+    let explicit = resolve_fast_cargo_build_with_probe(
+        &CargoBuildEnv {
+            os: Some(BuildHostOs::Linux),
+            path: Some(mold_bin.as_os_str().to_owned()),
+            rustc_wrapper: Some(String::new()),
+            rustflags: Some("-C link-arg=-fuse-ld=gold".into()),
+            opt_level: Some("2".into()),
+            cargo_incremental: Some("0".into()),
+            ..CargoBuildEnv::default()
+        },
+        |_| {
+            probed = true;
+            true
+        },
+    );
+    assert!(!probed, "explicit RUSTC_WRAPPER='' must skip sccache probe");
+    let me = env_map(&explicit.envs);
+    assert!(!me.contains_key("RUSTC_WRAPPER"));
+    assert!(!me.contains_key("RUSTFLAGS"));
+    assert!(!me.contains_key("CARGO_PROFILE_RELEASE_OPT_LEVEL"));
+    assert!(!me.contains_key("CARGO_INCREMENTAL"));
+
+    let encoded = resolve_fast_cargo_build_with_probe(
+        &CargoBuildEnv {
+            os: Some(BuildHostOs::Linux),
+            path: Some(mold_bin.as_os_str().to_owned()),
+            cargo_encoded_rustflags: Some("-C\x1ftarget-cpu=native".into()),
+            ..CargoBuildEnv::default()
+        },
+        |_| false,
+    );
+    assert!(!env_map(&encoded.envs).contains_key("RUSTFLAGS"));
+
+    // macOS sets split-debuginfo=unpacked, enables healthy sccache, and never injects -fuse-ld.
+    let mac = resolve_fast_cargo_build_with_probe(
+        &CargoBuildEnv {
+            os: Some(BuildHostOs::MacOs),
+            path: Some(mold_bin.as_os_str().to_owned()),
+            color: true,
+            ..CargoBuildEnv::default()
+        },
+        |_| true,
+    );
+    let mm = env_map(&mac.envs);
+    assert_eq!(mm.get("CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO").map(String::as_str), Some("unpacked"));
+    assert!(!mm.contains_key("RUSTFLAGS"));
+    assert!(mm.contains_key("RUSTC_WRAPPER"));
+    assert_eq!(mm.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
+
+    // apply_to_command_argv merges into existing `env KEY=VAL` and augments direct `cargo build`.
+    let wrapped_sh = linux_unhealthy.apply_to_command_argv(&[
+        "env".into(),
+        "IMP_GIT_URL=https://example.com/repo.git".into(),
+        "CARGO_TERM_COLOR=always".into(),
+        "sh".into(),
+        "install.sh".into(),
+    ]);
+    assert_eq!(wrapped_sh[0], "env");
+    assert_eq!(wrapped_sh.iter().filter(|a| a.as_str() == "env").count(), 1);
+    assert!(wrapped_sh.contains(&"IMP_GIT_URL=https://example.com/repo.git".to_string()));
+    let pos_always = wrapped_sh.iter().position(|a| a == "CARGO_TERM_COLOR=always").unwrap();
+    let pos_never = wrapped_sh.iter().position(|a| a == "CARGO_TERM_COLOR=never").unwrap();
+    assert!(pos_never > pos_always, "color=false must override CARGO_TERM_COLOR to never");
+
+    let wrapped_cargo = linux_fast.apply_to_command_argv(&[
+        "cargo".into(),
+        "+1.101.0".into(),
+        "build".into(),
+        "--release".into(),
+        "--bin".into(),
+        "imp".into(),
+        "--".into(),
+        "extra".into(),
+    ]);
+    let dd = wrapped_cargo.iter().position(|a| a == "--").unwrap();
+    assert!(wrapped_cargo[..dd].contains(&CARGO_FAST_DEPS_OPT_CONFIG.to_string()));
+    assert!(wrapped_cargo[..dd].windows(2).any(|w| w == ["--color", "always"]));
+
+    // Real bounded sccache health probe: healthy, failing, and hung daemon.
+    let ok_sc = tmp.path().join("sc_ok");
+    let bad_sc = tmp.path().join("sc_bad");
+    let hung_sc = tmp.path().join("sc_hung");
+    common::write_executable(&ok_sc, "#!/bin/sh\n[ \"$1\" = \"--show-stats\" ]\n");
+    common::write_executable(&bad_sc, "#!/bin/sh\nexit 1\n");
+    common::write_executable(&hung_sc, "#!/bin/sh\nsleep 10\n");
+    assert!(probe_sccache_healthy(&ok_sc, Duration::from_secs(2)));
+    assert!(!probe_sccache_healthy(&bad_sc, Duration::from_secs(2)));
+    assert!(!probe_sccache_healthy(&hung_sc, Duration::from_millis(120)));
+}
+
+#[test]
+fn upgrade_ansi_highlighting_respects_modes_and_scrubs_unsafe_escapes_and_secrets() {
+    use impromptu::cli::style::{resolve_output_mode, ModeEnv, OutputMode, Theme};
+    use impromptu::cli::upgrade::{
+        format_elapsed, format_stage_event, format_upgrade_banner, format_upgrade_log_line,
+        highlight_upgrade_line, should_color_upgrade,
+    };
+    use impromptu::supervise::{
+        resolve_fast_cargo_build_with_probe, sanitize_ansi_sgr, scrub_update_log_line,
+        scrub_update_log_line_ansi, strip_ansi_sequences, BuildHostOs, CargoBuildEnv,
+        UpdateStageEvent, UpdateStageKind,
+    };
+
+    // TTY / NO_COLOR / --json / --agent / TERM=dumb / non-TTY precedence matrix.
+    let tty_mode = resolve_output_mode(ModeEnv { is_tty: true, ..ModeEnv::default() });
+    let tty_theme = Theme::new(tty_mode, true, 100, true);
+    assert!(should_color_upgrade(false, tty_theme));
+    assert!(!should_color_upgrade(true, tty_theme), "--json must disable ANSI color");
+    for env in [
+        ModeEnv { is_tty: true, no_color: Some("1"), ..ModeEnv::default() },
+        ModeEnv { is_tty: true, agent_flag: true, ..ModeEnv::default() },
+        ModeEnv { is_tty: true, imp_agent: Some("1"), ..ModeEnv::default() },
+        ModeEnv { is_tty: true, term: Some("dumb"), ..ModeEnv::default() },
+        ModeEnv { is_tty: false, ..ModeEnv::default() },
+    ] {
+        let mode = resolve_output_mode(env);
+        assert!(!should_color_upgrade(false, Theme::new(mode, true, 100, env.is_tty)));
+    }
+
+    // SGR sanitization preserves color + leading indent, drops OSC-8/cursor CSI, closes open SGR.
+    let raw_sgr = "   \x1b[1;32mCompiling\x1b[0m \x1b]8;;https://example.com\x07imp\x1b]8;;\x07\x1b[2K \x1b[33mv0.0.1";
+    let clean_sgr = sanitize_ansi_sgr(raw_sgr);
+    assert!(clean_sgr.starts_with("   \x1b[1;32mCompiling\x1b[0m imp \x1b[33mv0.0.1"));
+    assert!(clean_sgr.ends_with("\x1b[0m"));
+    assert!(!clean_sgr.contains("example.com") && !clean_sgr.contains("\x1b[2K"));
+    assert_eq!(strip_ansi_sequences(raw_sgr), "   Compiling imp v0.0.1");
+    assert_eq!(scrub_update_log_line(raw_sgr), "Compiling imp v0.0.1");
+
+    // ANSI-split secret cannot bypass INV-UPD-07 redaction.
+    let split_secret = "token=\x1b[31msk-abc123\x1b[0mdef456 ok";
+    let redacted = scrub_update_log_line_ansi(split_secret);
+    assert!(!redacted.contains("sk-abc123") && !redacted.contains("def456"), "{redacted}");
+    assert!(redacted.contains("[REDACTED]"), "{redacted}");
+
+    // Native Cargo ANSI passes through without a `▸` prefix in Human mode.
+    let native = "   \x1b[1;32mCompiling\x1b[0m impromptu v0.0.1";
+    assert_eq!(highlight_upgrade_line(tty_theme, native), native);
+
+    // Rich highlighting for banners, Cargo, rustc snippets, diffs, diffstats, paths, and timings.
+    let tuning = resolve_fast_cargo_build_with_probe(
+        &CargoBuildEnv { os: Some(BuildHostOs::Linux), color: true, ..CargoBuildEnv::default() },
+        |_| false,
+    );
+    let banner = format_upgrade_banner(tty_theme, "git", Some("v0.0.2600"), "v0.0.2606", Some(&tuning));
+    assert!(banner.contains('\x1b') && banner.contains("v0.0.2600") && banner.contains("v0.0.2606"));
+    assert!(banner.contains("opt=1 (deps 2)"));
+    assert_eq!(format_elapsed(Duration::from_millis(420)), "420ms");
+    assert_eq!(format_elapsed(Duration::from_millis(12_340)), "12.3s");
+    assert_eq!(format_elapsed(Duration::from_secs(125)), "2m 05s");
+
+    let samples = [
+        "[imp-install] Building imp from source (/opt/impromptu)...",
+        "[imp-install] warning: check /tmp/foo",
+        "[imp-install] error: build failed",
+        "   Compiling impromptu v0.0.1 (/opt/impromptu/imp)",
+        "    Finished `release` profile [optimized] target(s) in 12.34s",
+        "warning: unused variable: `x`",
+        "error[E0308]: mismatched types",
+        "  --> imp/src/cli/upgrade.rs:42:9",
+        "  42 |     let mut x = \"hi\"; // note",
+        "     |         ^^^ help: prefix with `_`",
+        "   = note: `#[warn(unused_variables)]` on by default",
+        "Updating 1234567..abcdef0",
+        " imp/src/cli/upgrade.rs | 12 ++++++++----",
+        " 1 file changed, 8 insertions(+), 4 deletions(-)",
+        "@@ -1,2 +1,3 @@",
+        "+let fast = true;",
+        "-let fast = false;",
+        "$ cargo build --release --bin imp",
+        "upgrading v0.0.2600 -> v0.0.2606 in 4.2s",
+        raw_sgr,
+    ];
+    for s in samples {
+        let styled = highlight_upgrade_line(tty_theme, s);
+        assert!(styled.contains('\x1b'), "expected ANSI styling for {s:?}, got {styled:?}");
+        for plain_mode in [OutputMode::Plain, OutputMode::Agent] {
+            let pt = Theme::new(plain_mode, false, 80, false);
+            let out = format_upgrade_log_line(pt, s);
+            assert!(!out.contains('\x1b'), "ANSI leaked in {plain_mode:?} for {s:?}: {out:?}");
+        }
+    }
+    let plain_banner = format_upgrade_banner(
+        Theme::new(OutputMode::Plain, false, 80, false),
+        "git",
+        Some("v0.0.2600"),
+        "v0.0.2606",
+        Some(&tuning),
+    );
+    assert!(!plain_banner.contains('\x1b'));
+
+    // Stage formatter prints a single `Building` header and omits it on subsequent lines.
+    let ev = UpdateStageEvent {
+        run_id: "r1".into(),
+        stage: UpdateStageKind::Building,
+        message: native.into(),
+        timestamp_ms: 1,
+        slot_id: Some("slot-1".into()),
+    };
+    let first = format_stage_event(tty_theme, &ev, true, Some(Duration::from_millis(250)));
+    assert_eq!(first.len(), 2);
+    assert!(first[0].contains("Building") && first[0].contains("+250ms"));
+    assert_eq!(first[1], native);
+    let second = format_stage_event(tty_theme, &ev, false, None);
+    assert_eq!(second, vec![native.to_string()]);
+    let plain_ev = format_stage_event(Theme::new(OutputMode::Agent, false, 80, false), &ev, true, None);
+    assert_eq!(plain_ev, vec!["[upgrade:Building]    Compiling impromptu v0.0.1"]);
+}
+
+#[tokio::test]
+async fn upgrade_cli_and_staging_wire_fast_cargo_env_and_ansi_color_end_to_end() {
+    use impromptu::supervise::{stage_candidate_into_slot_with_color, UpdateStageEvent, UpdateStageKind};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let repo_dir = tmp.path().join("repo");
+    let fake_bin = tmp.path().join("bin");
+    for d in [&cfg_dir, &data_dir, &repo_dir, &fake_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(&cfg_path, "[upgrade]\nenabled = true\nallow_source_build = true\n").unwrap();
+    let layout = SuperviseLayout::resolve(Some(&cfg_path), None, Some(&data_dir), None).unwrap();
+
+    // 1. stage_candidate_into_slot_with_color preserves SGR on color=true, keeps error tail plain,
+    //    and injects persistent CARGO_TARGET_DIR + fast profile env vars.
+    let env_dump = tmp.path().join("stage_env.txt");
+    let src = CandidateSource::SourceBuild {
+        repo_dir: repo_dir.clone(),
+        build_cmd: Some(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "printf 'COLOR=%s\\nOPT=%s\\nLTO=%s\\nCGU=%s\\nTARGET=%s\\n' \
+                 \"$CARGO_TERM_COLOR\" \"$CARGO_PROFILE_RELEASE_OPT_LEVEL\" \
+                 \"$CARGO_PROFILE_RELEASE_LTO\" \"$CARGO_PROFILE_RELEASE_CODEGEN_UNITS\" \
+                 \"$CARGO_TARGET_DIR\" > '{}'; \
+                 printf '   \\033[1;32mCompiling\\033[0m imp v0.0.1\\n' >&2; exit 2",
+                env_dump.display()
+            ),
+        ]),
+        cargo_target_dir: None,
+        skip_frontend: true,
+        target_rev: None,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UpdateStageEvent>();
+    let err = stage_candidate_into_slot_with_color(
+        &layout,
+        "run-color",
+        "slot-color",
+        &src,
+        Duration::from_secs(10),
+        true,
+        Some(&tx),
+    )
+    .await
+    .expect_err("fake build exits 2");
+    drop(tx);
+    assert!(!err.contains('\x1b'), "error tail must stay ANSI-free: {err}");
+    assert!(err.contains("Compiling imp v0.0.1"), "{err}");
+    let mut building = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        if ev.stage == UpdateStageKind::Building {
+            building.push(ev.message);
+        }
+    }
+    assert_eq!(building, vec!["   \x1b[1;32mCompiling\x1b[0m imp v0.0.1"]);
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    assert!(dumped.contains("COLOR=always"), "{dumped}");
+    assert!(dumped.contains(&format!("TARGET={}", data_dir.join("build-target").display())), "{dumped}");
+
+    // color=false strips ANSI from streamed Building events and sets CARGO_TERM_COLOR=never.
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<UpdateStageEvent>();
+    let _ = stage_candidate_into_slot_with_color(
+        &layout,
+        "run-plain",
+        "slot-plain",
+        &src,
+        Duration::from_secs(10),
+        false,
+        Some(&tx2),
+    )
+    .await
+    .expect_err("fake build exits 2");
+    drop(tx2);
+    while let Some(ev) = rx2.recv().await {
+        assert!(!ev.message.contains('\x1b'), "unexpected ANSI: {:?}", ev.message);
+    }
+    assert!(fs::read_to_string(&env_dump).unwrap().contains("COLOR=never"));
+
+    // 2. End-to-end `imp upgrade sync` with fake `cargo`, `mold`, and healthy `sccache`.
+    for tool in ["sh", "env", "printf"] {
+        for dir in ["/usr/bin", "/bin"] {
+            let p = Path::new(dir).join(tool);
+            if p.is_file() {
+                let _ = std::os::unix::fs::symlink(&p, fake_bin.join(tool));
+                break;
+            }
+        }
+    }
+    let cargo_log = tmp.path().join("cargo_sync.log");
+    common::write_executable(
+        &fake_bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\nprintf 'ARGS=%s\\nCOLOR=%s\\nOPT=%s\\nLTO=%s\\nCGU=%s\\nINC=%s\\nWRAP=%s\\nRF=%s\\n' \
+             \"$*\" \"$CARGO_TERM_COLOR\" \"$CARGO_PROFILE_RELEASE_OPT_LEVEL\" \
+             \"$CARGO_PROFILE_RELEASE_LTO\" \"$CARGO_PROFILE_RELEASE_CODEGEN_UNITS\" \
+             \"$CARGO_INCREMENTAL\" \"$RUSTC_WRAPPER\" \"$RUSTFLAGS\" > '{}'\n\
+             printf '   \\033[1;32mCompiling\\033[0m impromptu v0.0.2\\n' >&2\n",
+            cargo_log.display()
+        ),
+    );
+    common::write_executable(&fake_bin.join("mold"), "#!/bin/sh\nexit 0\n");
+    common::write_executable(&fake_bin.join("sccache"), "#!/bin/sh\nexit 0\n");
+    let check_sh = tmp.path().join("check.sh");
+    common::write_executable(
+        &check_sh,
+        "#!/bin/sh\nprintf '{\"available\":true,\"current\":\"v0.0.1\",\"latest\":\"v0.0.2\"}\\n'\n",
+    );
+    let sync_cfg = tmp.path().join("sync.toml");
+    fs::write(
+        &sync_cfg,
+        format!(
+            "[upgrade]\nenabled = true\nallow_source_build = true\n\
+             [upgrade.detector]\nkind = \"command\"\nargv = [\"/bin/sh\", \"{}\"]\npoll_secs = 60\n\
+             [upgrade.updater]\nkind = \"source_build\"\nargv = [\"cargo\", \"build\", \"--release\", \"--bin\", \"imp\"]\n\
+             [upgrade.autoreload]\nkind = \"noop\"\n",
+            check_sh.display()
+        ),
+    )
+    .unwrap();
+
+    let imp_bin = common::find_imp_binary();
+    let run_sync = |extra_args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(&imp_bin);
+        cmd.env_clear()
+            .env("HOME", tmp.path())
+            .env("PATH", &fake_bin)
+            .env("TERM", "xterm-256color")
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .args(["--config", sync_cfg.to_str().unwrap(), "upgrade", "sync"])
+            .args(extra_args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn imp upgrade sync")
+    };
+
+    // Human (forced color): --color always, CARGO_TERM_COLOR=always, fast flags, ANSI preserved.
+    let out_color = run_sync(&[], &[("FORCE_COLOR", "1")]);
+    assert!(out_color.status.success(), "{}", String::from_utf8_lossy(&out_color.stderr));
+    let log = fs::read_to_string(&cargo_log).unwrap();
+    assert!(log.contains("COLOR=always") && log.contains("--color always"), "{log}");
+    assert!(log.contains(r#"profile.release.package."*".opt-level=2"#), "{log}");
+    assert!(log.contains("OPT=1\nLTO=off\nCGU=256\nINC=0\n"), "{log}");
+    assert!(log.contains(&format!("WRAP={}\n", fake_bin.join("sccache").display())), "{log}");
+    if cfg!(target_os = "linux") {
+        assert!(log.contains("RF=-C link-arg=-fuse-ld=mold\n"), "{log}");
+    }
+    let stderr_c = String::from_utf8_lossy(&out_color.stderr);
+    let stdout_c = String::from_utf8_lossy(&out_color.stdout);
+    assert!(stderr_c.contains("\x1b[1;32mCompiling\x1b[0m"), "{stderr_c:?}");
+    assert!(stderr_c.contains("v0.0.1") && stderr_c.contains("v0.0.2"), "{stderr_c:?}");
+    assert!(stdout_c.contains('\x1b') && stdout_c.contains("upgrade sync: applied"), "{stdout_c:?}");
+
+    // NO_COLOR=1, --json, --agent, and plain non-TTY all emit zero ANSI and --color never.
+    for (label, args, envs) in [
+        ("non-tty", &[][..], &[][..]),
+        ("NO_COLOR=1", &[][..], &[("FORCE_COLOR", "1"), ("NO_COLOR", "1")][..]),
+        ("--json", &["--json"][..], &[("FORCE_COLOR", "1")][..]),
+        ("--agent", &["--agent"][..], &[("FORCE_COLOR", "1")][..]),
+    ] {
+        let out = run_sync(args, envs);
+        let so = String::from_utf8_lossy(&out.stdout);
+        let se = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{label} failed: stdout={so} stderr={se}");
+        assert!(!so.contains('\x1b'), "{label} stdout leaked ANSI: {so:?}");
+        assert!(!se.contains('\x1b'), "{label} stderr leaked ANSI: {se:?}");
+        let l = fs::read_to_string(&cargo_log).unwrap();
+        assert!(l.contains("COLOR=never") && l.contains("--color never"), "{label}: {l}");
+    }
+}
+

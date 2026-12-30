@@ -1864,19 +1864,126 @@ build_from_source_and_install() {
     fi
   fi
 
-  log "Building imp from source (${bfs_src})..."
-  if [ "${bfs_use_locked}" = "1" ]; then
-    cargo build --release --locked --manifest-path "${bfs_src}/Cargo.toml" \
-      -p impromptu --features ui --bin imp \
-      || die "cargo build failed in ${bfs_src}"
-  else
-    cargo build --release --manifest-path "${bfs_src}/Cargo.toml" \
-      -p impromptu --features ui --bin imp \
-      || die "cargo build failed in ${bfs_src}"
-  fi
-
   bfs_target_dir="${CARGO_TARGET_DIR:-${bfs_src}/target}"
   bfs_target_dir="$(strip_trailing_slashes "${bfs_target_dir}")"
+
+  log "Building imp from source (${bfs_src})..."
+  (
+    # Keep 1P workspace crates fast to compile (opt-level=1, lto=off, cgu=256)
+    # while keeping 3P dependencies at opt-level=2, matching release.yml and
+    # `imp upgrade`. Respect explicit caller overrides in every variable.
+    CARGO_TARGET_DIR="${bfs_target_dir}"
+    CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-1}"
+    CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}"
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-256}"
+    export CARGO_TARGET_DIR CARGO_PROFILE_RELEASE_OPT_LEVEL CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+
+    if [ "${IMP_OS}" = "darwin" ]; then
+      CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="${CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO:-unpacked}"
+      export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO
+    fi
+
+    # Color precedence matches imp CLI style.rs: IMP_AGENT and NO_COLOR always win,
+    # then explicit CARGO_TERM_COLOR (e.g. passed by `imp upgrade`), then FORCE_COLOR / TTY.
+    bfs_agent_lc="$(printf '%s' "${IMP_AGENT:-}" | tr '[:upper:]' '[:lower:]')"
+    case "${bfs_agent_lc}" in
+      1|true|yes) bfs_color="never" ;;
+      *)
+        if [ -n "${NO_COLOR:-}" ]; then
+          bfs_color="never"
+        elif [ -n "${CARGO_TERM_COLOR:-}" ]; then
+          bfs_color="${CARGO_TERM_COLOR}"
+        else
+          bfs_fc_lc="$(printf '%s' "${FORCE_COLOR:-}" | tr '[:upper:]' '[:lower:]')"
+          bfs_cfc_lc="$(printf '%s' "${CLICOLOR_FORCE:-}" | tr '[:upper:]' '[:lower:]')"
+          bfs_term_lc="$(printf '%s' "${TERM:-}" | tr '[:upper:]' '[:lower:]')"
+          bfs_forced=0
+          for bfs_fv in "${bfs_fc_lc}" "${bfs_cfc_lc}"; do
+            if [ -n "${bfs_fv}" ] && [ "${bfs_fv}" != "0" ] && [ "${bfs_fv}" != "false" ]; then
+              bfs_forced=1
+            fi
+          done
+          if [ "${bfs_forced}" = "1" ]; then
+            bfs_color="always"
+          elif [ "${bfs_term_lc}" = "dumb" ] || [ ! -t 2 ]; then
+            bfs_color="never"
+          else
+            bfs_color="always"
+          fi
+        fi
+        ;;
+    esac
+    CARGO_TERM_COLOR="${bfs_color}"
+    export CARGO_TERM_COLOR
+
+    # Auto-enable sccache when installed and healthy; never override explicit
+    # RUSTC_WRAPPER (including empty "") or CARGO_BUILD_RUSTC_WRAPPER.
+    bfs_sccache_active=0
+    if [ -n "${RUSTC_WRAPPER+x}" ] || [ -n "${CARGO_BUILD_RUSTC_WRAPPER+x}" ]; then
+      bfs_cur_wrap="${RUSTC_WRAPPER-${CARGO_BUILD_RUSTC_WRAPPER-}}"
+      case "$(basename -- "${bfs_cur_wrap:-_}" 2>/dev/null || printf '')" in
+        sccache|sccache.exe) bfs_sccache_active=1 ;;
+      esac
+    elif has_cmd sccache; then
+      bfs_sccache_bin="$(command -v sccache)"
+      bfs_sccache_ok=0
+      if has_cmd timeout; then
+        timeout 3 "${bfs_sccache_bin}" --show-stats >/dev/null 2>&1 && bfs_sccache_ok=1
+      elif has_cmd gtimeout; then
+        gtimeout 3 "${bfs_sccache_bin}" --show-stats >/dev/null 2>&1 && bfs_sccache_ok=1
+      elif has_cmd perl; then
+        perl -e 'alarm 3; exec @ARGV' -- "${bfs_sccache_bin}" --show-stats >/dev/null 2>&1 && bfs_sccache_ok=1
+      else
+        "${bfs_sccache_bin}" --show-stats >/dev/null 2>&1 && bfs_sccache_ok=1
+      fi
+      if [ "${bfs_sccache_ok}" = "1" ]; then
+        RUSTC_WRAPPER="${bfs_sccache_bin}"
+        export RUSTC_WRAPPER
+        bfs_sccache_active=1
+      fi
+    fi
+
+    # sccache cannot cache incremental builds; otherwise reuse incremental cache.
+    if [ -z "${CARGO_INCREMENTAL:-}" ]; then
+      if [ "${bfs_sccache_active}" = "1" ]; then
+        CARGO_INCREMENTAL="0"
+      else
+        CARGO_INCREMENTAL="1"
+      fi
+      export CARGO_INCREMENTAL
+    fi
+
+    # Auto-select mold/lld on Linux only; keep native Apple ld-prime on macOS
+    # and never clobber CARGO_ENCODED_RUSTFLAGS or an explicit caller linker.
+    if [ "${IMP_OS}" = "linux" ] && [ -z "${CARGO_ENCODED_RUSTFLAGS+x}" ]; then
+      case "${RUSTFLAGS:-}" in
+        *-fuse-ld=*|*linker=*|*linker-flavor=*|*linker-features=*) ;;
+        *)
+          bfs_linker_flag=""
+          if has_cmd mold || has_cmd ld.mold; then
+            bfs_linker_flag="-C link-arg=-fuse-ld=mold"
+          elif has_cmd ld.lld || has_cmd lld; then
+            bfs_linker_flag="-C link-arg=-fuse-ld=lld"
+          fi
+          if [ -n "${bfs_linker_flag}" ]; then
+            RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${bfs_linker_flag}"
+            export RUSTFLAGS
+          fi
+          ;;
+      esac
+    fi
+
+    set -- build --release
+    if [ "${bfs_use_locked}" = "1" ]; then
+      set -- "$@" --locked
+    fi
+    set -- "$@" --manifest-path "${bfs_src}/Cargo.toml" \
+      -p impromptu --features ui --bin imp \
+      --config 'profile.release.package."*".opt-level=2' \
+      --color "${bfs_color}"
+    exec cargo "$@"
+  ) || die "cargo build failed in ${bfs_src}"
+
   bfs_built="${bfs_target_dir}/release/imp"
   [ -f "${bfs_built}" ] || die "cargo build succeeded but binary was not found at ${bfs_built}"
 

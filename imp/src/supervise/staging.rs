@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -63,10 +64,106 @@ pub struct UpdateStageEvent {
     pub slot_id: Option<String>,
 }
 
-/// Scrubs bearer tokens, API keys, PEM keys, URL credentials, and control bytes
+/// Scans an ANSI escape sequence beginning at `start`, returning `(end, is_safe_sgr)`.
+/// Only plain CSI SGR sequences (`ESC [ [0-9;]* m`) are marked safe; cursor movement,
+/// screen clears, private-mode CSI, OSC (including OSC-8 hyperlinks), and bare ESC are not.
+fn scan_ansi_escape(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    if bytes.get(start) != Some(&0x1b) {
+        return None;
+    }
+    let Some(&next) = bytes.get(start + 1) else {
+        return Some((bytes.len(), false));
+    };
+    match next {
+        b'[' => {
+            let mut j = start + 2;
+            while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j >= bytes.len() || !(0x40..=0x7e).contains(&bytes[j]) {
+                return Some((j, false));
+            }
+            let is_sgr = bytes[j] == b'm'
+                && bytes[start + 2..j].iter().all(|b| b.is_ascii_digit() || *b == b';');
+            Some((j + 1, is_sgr))
+        }
+        b']' => {
+            let mut j = start + 2;
+            while j < bytes.len() {
+                if bytes[j] == 0x07 {
+                    return Some((j + 1, false));
+                }
+                if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                    return Some((j + 2, false));
+                }
+                j += 1;
+            }
+            Some((bytes.len(), false))
+        }
+        0x40..=0x5f => Some((start + 2, false)),
+        _ => Some((start + 1, false)),
+    }
+}
+
+/// Strips all ANSI CSI, OSC (e.g. OSC-8 hyperlinks), and stray `ESC` sequences from `raw`.
+pub fn strip_ansi_sequences(raw: &str) -> String {
+    if !raw.as_bytes().contains(&0x1b) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((end, _)) = scan_ansi_escape(bytes, i) {
+            i = end;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Keeps only safe ANSI SGR color/style sequences (`ESC [ [0-9;]* m`) and leading indentation,
+/// dropping non-SGR CSI/OSC escapes, replacing other control bytes (except `\t`) with spaces,
+/// and appending a reset (`ESC [ 0 m`) if a line leaves an SGR attribute open.
+pub fn sanitize_ansi_sgr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut sgr_open = false;
+    while i < bytes.len() {
+        if let Some((end, is_sgr)) = scan_ansi_escape(bytes, i) {
+            if is_sgr {
+                let seq = &raw[i..end];
+                out.push_str(seq);
+                sgr_open = seq != "\x1b[0m" && seq != "\x1b[m";
+            }
+            i = end;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        if ch == '\r' || ch == '\n' || (ch.is_control() && ch != '\t') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    let trimmed_len = out.trim_end_matches([' ', '\t']).len();
+    out.truncate(trimmed_len);
+    if sgr_open {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// Scrubs ANSI escapes, bearer tokens, API keys, PEM keys, URL credentials, and control bytes
 /// from a streamed build or updater log line (`INV-UPD-07`).
 pub fn scrub_update_log_line(raw: &str) -> String {
-    let single_line: String = raw
+    let stripped = strip_ansi_sequences(raw);
+    let single_line: String = stripped
         .chars()
         .map(|c| match c {
             '\r' | '\n' => ' ',
@@ -75,6 +172,21 @@ pub fn scrub_update_log_line(raw: &str) -> String {
         })
         .collect();
     redact_secrets(single_line.trim())
+}
+
+/// Scrubs secrets and unsafe control/escape sequences while preserving safe ANSI SGR colors
+/// and leading indentation (for aligned Cargo/rustc diagnostics). If redacting the
+/// ANSI-stripped text changes it, returns the redacted plain text so ANSI codes split across
+/// a secret token can never bypass `INV-UPD-07`.
+pub fn scrub_update_log_line_ansi(raw: &str) -> String {
+    let sanitized = sanitize_ansi_sgr(raw);
+    let plain = strip_ansi_sequences(&sanitized);
+    let redacted = redact_secrets(&plain);
+    if redacted != plain {
+        redacted
+    } else {
+        sanitized
+    }
 }
 
 pub(crate) fn emit_stage(
@@ -704,34 +816,524 @@ pub(crate) fn copy_executable_0755(src: &Path, dst: &Path) -> Result<(), String>
     copy_res
 }
 
-async fn run_build_command_streamed(
-    argv: &[String],
-    workdir: &Path,
-    extra_envs: &[(&str, &Path)],
+/// Cargo `--config` override keeping third-party dependencies at `opt-level = 2`
+/// while first-party workspace crates compile quickly at `opt-level = 1`.
+pub const CARGO_FAST_DEPS_OPT_CONFIG: &str = r#"profile.release.package."*".opt-level=2"#;
+/// Default timeout for probing whether an installed `sccache` daemon is healthy.
+pub const SCCACHE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Host OS family governing OS-safe linker and debuginfo flags for local Cargo upgrades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildHostOs {
+    Linux,
+    MacOs,
+    Other,
+}
+
+impl BuildHostOs {
+    pub const fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Linker selected for a local Cargo upgrade build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastLinker {
+    /// Linux `mold` (`-C link-arg=-fuse-ld=mold`).
+    Mold,
+    /// Linux `lld` (`-C link-arg=-fuse-ld=lld`).
+    Lld,
+    /// Host/toolchain default (native Apple `ld-prime` on macOS, `rustc` default on Linux).
+    Default,
+}
+
+impl FastLinker {
+    pub const fn rustflag(self) -> Option<&'static str> {
+        match self {
+            Self::Mold => Some("-C link-arg=-fuse-ld=mold"),
+            Self::Lld => Some("-C link-arg=-fuse-ld=lld"),
+            Self::Default => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mold => "mold",
+            Self::Lld => "lld",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Snapshot of caller environment signals used to resolve [`FastCargoBuild`] deterministically.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CargoBuildEnv {
+    pub os: Option<BuildHostOs>,
+    pub path: Option<OsString>,
+    /// `Some("")` means explicitly disabled by the caller and is never overridden.
+    pub rustc_wrapper: Option<String>,
+    pub cargo_build_rustc_wrapper: Option<String>,
+    pub rustflags: Option<String>,
+    pub cargo_encoded_rustflags: Option<String>,
+    pub cargo_incremental: Option<String>,
+    pub opt_level: Option<String>,
+    pub lto: Option<String>,
+    pub codegen_units: Option<String>,
+    pub split_debuginfo: Option<String>,
+    pub color: bool,
+}
+
+impl CargoBuildEnv {
+    /// Captures the current process environment with an explicit ANSI color choice.
+    pub fn from_process(color: bool) -> Self {
+        let var_lossy = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+        Self {
+            os: Some(BuildHostOs::current()),
+            path: std::env::var_os("PATH"),
+            rustc_wrapper: var_lossy("RUSTC_WRAPPER"),
+            cargo_build_rustc_wrapper: var_lossy("CARGO_BUILD_RUSTC_WRAPPER"),
+            rustflags: var_lossy("RUSTFLAGS"),
+            cargo_encoded_rustflags: var_lossy("CARGO_ENCODED_RUSTFLAGS"),
+            cargo_incremental: var_lossy("CARGO_INCREMENTAL"),
+            opt_level: var_lossy("CARGO_PROFILE_RELEASE_OPT_LEVEL"),
+            lto: var_lossy("CARGO_PROFILE_RELEASE_LTO"),
+            codegen_units: var_lossy("CARGO_PROFILE_RELEASE_CODEGEN_UNITS"),
+            split_debuginfo: var_lossy("CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO"),
+            color,
+        }
+    }
+}
+
+/// Resolved non-secret environment variables and flags for a fast local Cargo upgrade build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastCargoBuild {
+    pub envs: Vec<(String, String)>,
+    pub linker: FastLinker,
+    pub sccache: Option<PathBuf>,
+    pub sccache_active: bool,
+    pub incremental: bool,
+    pub color: bool,
+    pub opt_level: String,
+    pub lto: String,
+    pub codegen_units: String,
+}
+
+impl FastCargoBuild {
+    pub const fn color_arg(&self) -> &'static str {
+        if self.color {
+            "always"
+        } else {
+            "never"
+        }
+    }
+
+    /// Builds the targeted `cargo build --release -p <package> --bin <bin>` argv with
+    /// third-party `opt-level = 2` and explicit `--color always|never`.
+    pub fn cargo_build_argv(&self, package: &str, bin: &str) -> Vec<String> {
+        vec![
+            "cargo".to_string(),
+            "build".to_string(),
+            "--release".to_string(),
+            "-p".to_string(),
+            package.to_string(),
+            "--bin".to_string(),
+            bin.to_string(),
+            "--config".to_string(),
+            CARGO_FAST_DEPS_OPT_CONFIG.to_string(),
+            "--color".to_string(),
+            self.color_arg().to_string(),
+        ]
+    }
+
+    /// Wraps an upgrade command `argv` with `env KEY=VAL ...` (without mutating the parent
+    /// process environment) and, when the target command is directly `cargo build`, appends
+    /// the third-party `opt-level = 2` `--config` and `--color` flags if absent.
+    pub fn apply_to_command_argv(&self, argv: &[String]) -> Vec<String> {
+        if argv.is_empty() {
+            return Vec::new();
+        }
+        let has_plain_env_prefix = matches!(argv[0].as_str(), "env" | "/usr/bin/env")
+            && !argv.get(1).is_some_and(|a| a.starts_with('-'));
+        let (env_prog, existing_assigns, cmd_slice) = if has_plain_env_prefix {
+            let mut idx = 1;
+            while idx < argv.len() && env_assignment_key(&argv[idx]).is_some() {
+                idx += 1;
+            }
+            (argv[0].as_str(), &argv[1..idx], &argv[idx..])
+        } else {
+            ("env", &[][..], argv)
+        };
+
+        let existing_keys: BTreeSet<&str> =
+            existing_assigns.iter().filter_map(|s| env_assignment_key(s)).collect();
+        let mut cmd = cmd_slice.to_vec();
+        if is_direct_cargo_build(&cmd) {
+            let insert_at = cmd.iter().position(|a| a == "--").unwrap_or(cmd.len());
+            let head = &cmd[..insert_at];
+            let has_deps_opt =
+                head.iter().any(|a| a.contains(r#"profile.release.package."*".opt-level"#));
+            let has_color = head.iter().any(|a| a == "--color" || a.starts_with("--color="));
+            let mut extra = Vec::new();
+            if !has_deps_opt {
+                extra.push("--config".to_string());
+                extra.push(CARGO_FAST_DEPS_OPT_CONFIG.to_string());
+            }
+            if !has_color {
+                extra.push("--color".to_string());
+                extra.push(self.color_arg().to_string());
+            }
+            cmd.splice(insert_at..insert_at, extra);
+        }
+
+        if self.envs.is_empty() && !has_plain_env_prefix {
+            return cmd;
+        }
+        let mut out = Vec::with_capacity(1 + self.envs.len() + existing_assigns.len() + cmd.len());
+        out.push(env_prog.to_string());
+        for (k, v) in &self.envs {
+            if !existing_keys.contains(k.as_str()) {
+                out.push(format!("{k}={v}"));
+            }
+        }
+        out.extend_from_slice(existing_assigns);
+        if !self.color && existing_keys.contains("CARGO_TERM_COLOR") {
+            out.push("CARGO_TERM_COLOR=never".to_string());
+        }
+        out.extend(cmd);
+        out
+    }
+
+    /// Concise one-line description of the active build profile for upgrade banners.
+    pub fn summary(&self) -> String {
+        let mut parts = vec![
+            format!("opt={} (deps 2)", self.opt_level),
+            format!("lto={}", self.lto),
+            format!("cgu={}", self.codegen_units),
+        ];
+        if self.sccache_active {
+            parts.push("sccache".to_string());
+        } else if self.incremental {
+            parts.push("incremental".to_string());
+        }
+        if self.linker != FastLinker::Default {
+            parts.push(format!("linker={}", self.linker.label()));
+        }
+        parts.join(", ")
+    }
+}
+
+fn env_assignment_key(arg: &str) -> Option<&str> {
+    let (k, _) = arg.split_once('=')?;
+    let mut chars = k.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_').then_some(k)
+}
+
+fn is_direct_cargo_build(cmd: &[String]) -> bool {
+    let Some(prog) = cmd.first() else {
+        return false;
+    };
+    let name = Path::new(prog).file_name().and_then(OsStr::to_str);
+    if !matches!(name, Some("cargo" | "cargo.exe")) {
+        return false;
+    }
+    let mut i = 1;
+    while i < cmd.len() {
+        let arg = cmd[i].as_str();
+        if arg == "--" {
+            return false;
+        }
+        if arg.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "--color" | "--config" | "-Z" | "-C") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return matches!(arg, "build" | "b");
+    }
+    false
+}
+
+fn find_executable_in_path(path_env: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    let raw = path_env?;
+    for dir in std::env::split_paths(raw) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(candidate);
+    }
+    None
+}
+
+fn is_sccache_wrapper(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && matches!(
+            Path::new(trimmed).file_name().and_then(OsStr::to_str),
+            Some("sccache" | "sccache.exe")
+        )
+}
+
+fn has_explicit_linker_flag(flags: &str) -> bool {
+    flags.contains("-fuse-ld=")
+        || flags.contains("linker=")
+        || flags.contains("linker-flavor=")
+        || flags.contains("linker-features=")
+}
+
+/// Detects an installed fast linker for `os` from `path_env`.
+///
+/// On Linux, prefers `mold` (`mold`/`ld.mold`) then `lld` (`ld.lld`/`lld`).
+/// On macOS, keeps the native Apple `ld` (`ld-prime`) default so Linux-only `-fuse-ld=mold`
+/// and unsupported Apple-clang `-fuse-ld=lld` flags are never injected.
+pub fn detect_fast_linker(os: BuildHostOs, path_env: Option<&OsStr>) -> FastLinker {
+    match os {
+        BuildHostOs::Linux => {
+            if find_executable_in_path(path_env, "mold").is_some()
+                || find_executable_in_path(path_env, "ld.mold").is_some()
+            {
+                FastLinker::Mold
+            } else if find_executable_in_path(path_env, "ld.lld").is_some()
+                || find_executable_in_path(path_env, "lld").is_some()
+            {
+                FastLinker::Lld
+            } else {
+                FastLinker::Default
+            }
+        }
+        BuildHostOs::MacOs | BuildHostOs::Other => FastLinker::Default,
+    }
+}
+
+/// Probes `sccache --show-stats` with a bounded timeout, killing and reaping the child if
+/// the daemon hangs or fails to respond.
+pub fn probe_sccache_healthy(bin: &Path, timeout: Duration) -> bool {
+    let mut cmd = Command::new(bin);
+    scrub_std_child_env(&mut cmd, &[]);
+    cmd.arg("--show-stats")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    impromptu_core::child::signal_process_group_kill(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn non_empty_trimmed(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Resolves [`FastCargoBuild`] from `env` using an injectable `sccache` health probe.
+pub fn resolve_fast_cargo_build_with_probe<F>(
+    env: &CargoBuildEnv,
+    probe_sccache: F,
+) -> FastCargoBuild
+where
+    F: FnOnce(&Path) -> bool,
+{
+    let os = env.os.unwrap_or_else(BuildHostOs::current);
+    let mut envs = Vec::with_capacity(8);
+    envs.push((
+        "CARGO_TERM_COLOR".to_string(),
+        if env.color { "always" } else { "never" }.to_string(),
+    ));
+
+    let opt_level = match non_empty_trimmed(env.opt_level.as_deref()) {
+        Some(v) => v.to_string(),
+        None => {
+            envs.push(("CARGO_PROFILE_RELEASE_OPT_LEVEL".to_string(), "1".to_string()));
+            "1".to_string()
+        }
+    };
+    let lto = match non_empty_trimmed(env.lto.as_deref()) {
+        Some(v) => v.to_string(),
+        None => {
+            envs.push(("CARGO_PROFILE_RELEASE_LTO".to_string(), "off".to_string()));
+            "off".to_string()
+        }
+    };
+    let codegen_units = match non_empty_trimmed(env.codegen_units.as_deref()) {
+        Some(v) => v.to_string(),
+        None => {
+            envs.push(("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".to_string(), "256".to_string()));
+            "256".to_string()
+        }
+    };
+    if os == BuildHostOs::MacOs && non_empty_trimmed(env.split_debuginfo.as_deref()).is_none() {
+        envs.push((
+            "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO".to_string(),
+            "unpacked".to_string(),
+        ));
+    }
+
+    // Never override an explicit caller-set RUSTC_WRAPPER (including empty "").
+    let mut sccache = None;
+    let sccache_active = if env.rustc_wrapper.is_some() || env.cargo_build_rustc_wrapper.is_some()
+    {
+        env.rustc_wrapper
+            .as_deref()
+            .or(env.cargo_build_rustc_wrapper.as_deref())
+            .is_some_and(is_sccache_wrapper)
+    } else if let Some(bin) = find_executable_in_path(env.path.as_deref(), "sccache") {
+        if probe_sccache(&bin) {
+            envs.push(("RUSTC_WRAPPER".to_string(), bin.to_string_lossy().into_owned()));
+            sccache = Some(bin);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    // sccache cannot cache incremental Rust builds; without sccache, enable incremental
+    // rebuilds on the persistent CARGO_TARGET_DIR unless the caller chose explicitly.
+    let incremental = match non_empty_trimmed(env.cargo_incremental.as_deref()) {
+        Some(v) => v == "1",
+        None if sccache_active => {
+            envs.push(("CARGO_INCREMENTAL".to_string(), "0".to_string()));
+            false
+        }
+        None => {
+            envs.push(("CARGO_INCREMENTAL".to_string(), "1".to_string()));
+            true
+        }
+    };
+
+    // Cargo ignores RUSTFLAGS whenever CARGO_ENCODED_RUSTFLAGS is set; respect explicit linkers.
+    let linker = if env.cargo_encoded_rustflags.is_some()
+        || env.rustflags.as_deref().is_some_and(has_explicit_linker_flag)
+    {
+        FastLinker::Default
+    } else {
+        let detected = detect_fast_linker(os, env.path.as_deref());
+        if let Some(flag) = detected.rustflag() {
+            let merged = match non_empty_trimmed(env.rustflags.as_deref()) {
+                Some(existing) => format!("{existing} {flag}"),
+                None => flag.to_string(),
+            };
+            envs.push(("RUSTFLAGS".to_string(), merged));
+        }
+        detected
+    };
+
+    FastCargoBuild {
+        envs,
+        linker,
+        sccache,
+        sccache_active,
+        incremental,
+        color: env.color,
+        opt_level,
+        lto,
+        codegen_units,
+    }
+}
+
+/// Resolves [`FastCargoBuild`] from the current process environment (blocking `sccache` probe).
+pub fn resolve_fast_cargo_build(color: bool) -> FastCargoBuild {
+    let env = CargoBuildEnv::from_process(color);
+    resolve_fast_cargo_build_with_probe(&env, |bin| {
+        probe_sccache_healthy(bin, SCCACHE_PROBE_TIMEOUT)
+    })
+}
+
+/// Async wrapper around [`resolve_fast_cargo_build`] that runs the `sccache` probe off the
+/// Tokio worker thread.
+pub async fn resolve_fast_cargo_build_async(color: bool) -> FastCargoBuild {
+    tokio::task::spawn_blocking(move || resolve_fast_cargo_build(color))
+        .await
+        .unwrap_or_else(|_| {
+            resolve_fast_cargo_build_with_probe(&CargoBuildEnv::from_process(color), |_| false)
+        })
+}
+
+struct StreamedBuildSpec<'a> {
+    argv: &'a [String],
+    workdir: &'a Path,
+    extra_envs: &'a [(String, OsString)],
     timeout: Duration,
-    run_id: &str,
-    slot_id: &str,
-    progress_tx: Option<&mpsc::UnboundedSender<UpdateStageEvent>>,
-) -> Result<(), String> {
-    if argv.is_empty() {
+    run_id: &'a str,
+    slot_id: &'a str,
+    preserve_ansi: bool,
+    progress_tx: Option<&'a mpsc::UnboundedSender<UpdateStageEvent>>,
+}
+
+async fn run_build_command_streamed(spec: StreamedBuildSpec<'_>) -> Result<(), String> {
+    if spec.argv.is_empty() {
         return Err("build command argv must not be empty".into());
     }
-    let mut cmd = tokio::process::Command::new(&argv[0]);
+    let mut cmd = tokio::process::Command::new(&spec.argv[0]);
     scrub_child_env(&mut cmd, &[]);
-    cmd.args(&argv[1..])
-        .current_dir(workdir)
+    cmd.args(&spec.argv[1..])
+        .current_dir(spec.workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    for (k, v) in extra_envs {
+    for (k, v) in spec.extra_envs {
         cmd.env(k, v);
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed spawning build command '{}': {e}", argv[0]))?;
+        .map_err(|e| format!("failed spawning build command '{}': {e}", spec.argv[0]))?;
     let child_pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -762,14 +1364,32 @@ async fn run_build_command_streamed(
 
     use tokio::io::AsyncBufReadExt;
     let mut tail: Vec<String> = Vec::new();
-    let res = tokio::time::timeout(timeout, async {
+    let res = tokio::time::timeout(spec.timeout, async {
         while let Some(line) = line_rx.recv().await {
-            let scrubbed = scrub_update_log_line(&line);
-            emit_stage(progress_tx, run_id, UpdateStageKind::Building, Some(slot_id), &scrubbed);
+            let plain = scrub_update_log_line(&line);
+            if spec.preserve_ansi {
+                if let Some(sender) = spec.progress_tx {
+                    let _ = sender.send(UpdateStageEvent {
+                        run_id: spec.run_id.to_string(),
+                        stage: UpdateStageKind::Building,
+                        message: scrub_update_log_line_ansi(&line),
+                        timestamp_ms: now_epoch_ms(),
+                        slot_id: Some(spec.slot_id.to_string()),
+                    });
+                }
+            } else {
+                emit_stage(
+                    spec.progress_tx,
+                    spec.run_id,
+                    UpdateStageKind::Building,
+                    Some(spec.slot_id),
+                    &plain,
+                );
+            }
             if tail.len() >= 20 {
                 tail.remove(0);
             }
-            tail.push(scrubbed);
+            tail.push(plain);
         }
         let status = child.wait().await.map_err(|e| format!("wait build command failed: {e}"))?;
         if !status.success() {
@@ -791,7 +1411,7 @@ async fn run_build_command_streamed(
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
-            Err(format!("isolated build timed out after {}s", timeout.as_secs()))
+            Err(format!("isolated build timed out after {}s", spec.timeout.as_secs()))
         }
     }
 }
@@ -804,6 +1424,30 @@ pub async fn stage_candidate_into_slot(
     slot_id: &str,
     source: &CandidateSource,
     build_timeout: Duration,
+    progress_tx: Option<&mpsc::UnboundedSender<UpdateStageEvent>>,
+) -> Result<(PathBuf, SlotManifest), String> {
+    stage_candidate_into_slot_with_color(
+        layout,
+        run_id,
+        slot_id,
+        source,
+        build_timeout,
+        false,
+        progress_tx,
+    )
+    .await
+}
+
+/// Like [`stage_candidate_into_slot`], optionally enabling ANSI SGR color (`--color always` /
+/// `CARGO_TERM_COLOR=always`) on streamed source-build events for interactive TTY callers.
+/// Error strings and non-`Building` events remain strictly ANSI-free.
+pub async fn stage_candidate_into_slot_with_color(
+    layout: &SuperviseLayout,
+    run_id: &str,
+    slot_id: &str,
+    source: &CandidateSource,
+    build_timeout: Duration,
+    color_output: bool,
     progress_tx: Option<&mpsc::UnboundedSender<UpdateStageEvent>>,
 ) -> Result<(PathBuf, SlotManifest), String> {
     let clean_run = validate_run_id(run_id)?;
@@ -865,20 +1509,35 @@ pub async fn stage_candidate_into_slot(
                     .clone()
                     .unwrap_or_else(|| layout.state_dir.join("build-target"));
                 ensure_private_dir_strict(&target_dir)?;
+                let tuning = resolve_fast_cargo_build_async(color_output).await;
+                emit_stage(
+                    progress_tx,
+                    &clean_run,
+                    UpdateStageKind::Staging,
+                    Some(&clean_slot),
+                    format!("build profile: {} (target: {})", tuning.summary(), target_dir.display()),
+                );
+                let mut build_envs: Vec<(String, OsString)> = tuning
+                    .envs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), OsString::from(v)))
+                    .collect();
+                build_envs.push(("CARGO_TARGET_DIR".to_string(), target_dir.as_os_str().to_owned()));
                 if let Some(argv) = build_cmd {
-                    run_build_command_streamed(
+                    build_envs
+                        .push(("IMP_STAGING_DIR".to_string(), staging_dir.as_os_str().to_owned()));
+                    build_envs
+                        .push(("IMP_STAGING_BIN".to_string(), staged_bin.as_os_str().to_owned()));
+                    run_build_command_streamed(StreamedBuildSpec {
                         argv,
-                        repo_dir,
-                        &[
-                            ("IMP_STAGING_DIR", &staging_dir),
-                            ("IMP_STAGING_BIN", &staged_bin),
-                            ("CARGO_TARGET_DIR", &target_dir),
-                        ],
-                        build_timeout,
-                        &clean_run,
-                        &clean_slot,
+                        workdir: repo_dir,
+                        extra_envs: &build_envs,
+                        timeout: build_timeout,
+                        run_id: &clean_run,
+                        slot_id: &clean_slot,
+                        preserve_ansi: color_output,
                         progress_tx,
-                    )
+                    })
                     .await?;
                     if !staged_bin.is_file() {
                         let built_bin = target_dir.join("release/imp");
@@ -895,33 +1554,33 @@ pub async fn stage_candidate_into_slot(
                     let fe_script = repo_dir.join("ui/scripts/build_frontend.sh");
                     if !*skip_frontend && fe_script.is_file() {
                         let fe_argv = vec!["bash".to_string(), fe_script.display().to_string()];
-                        run_build_command_streamed(
-                            &fe_argv,
-                            repo_dir,
-                            &[("IMP_STAGING_DIR", &staging_dir)],
-                            build_timeout,
-                            &clean_run,
-                            &clean_slot,
+                        let fe_envs = [(
+                            "IMP_STAGING_DIR".to_string(),
+                            staging_dir.as_os_str().to_owned(),
+                        )];
+                        run_build_command_streamed(StreamedBuildSpec {
+                            argv: &fe_argv,
+                            workdir: repo_dir,
+                            extra_envs: &fe_envs,
+                            timeout: build_timeout,
+                            run_id: &clean_run,
+                            slot_id: &clean_slot,
+                            preserve_ansi: color_output,
                             progress_tx,
-                        )
+                        })
                         .await?;
                     }
-                    let cargo_argv = vec![
-                        "cargo".to_string(),
-                        "build".to_string(),
-                        "--release".to_string(),
-                        "--bin".to_string(),
-                        "imp".to_string(),
-                    ];
-                    run_build_command_streamed(
-                        &cargo_argv,
-                        repo_dir,
-                        &[("CARGO_TARGET_DIR", &target_dir)],
-                        build_timeout,
-                        &clean_run,
-                        &clean_slot,
+                    let cargo_argv = tuning.cargo_build_argv("impromptu", "imp");
+                    run_build_command_streamed(StreamedBuildSpec {
+                        argv: &cargo_argv,
+                        workdir: repo_dir,
+                        extra_envs: &build_envs,
+                        timeout: build_timeout,
+                        run_id: &clean_run,
+                        slot_id: &clean_slot,
+                        preserve_ansi: color_output,
                         progress_tx,
-                    )
+                    })
                     .await?;
                     let built_bin = target_dir.join("release/imp");
                     copy_executable_0755(&built_bin, &staged_bin)?;
