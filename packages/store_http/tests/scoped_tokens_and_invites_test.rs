@@ -6,15 +6,16 @@ use impromptu_store::backend::store_members_is_populated;
 use impromptu_store::orm::{ColSpec, ColType, RowData, SqlVal, TableSpec};
 use impromptu_store::policy::{EDGE_KIND_OWNED_BY, RESERVED_MEMBER_IDS};
 use impromptu_store::{
-    epoch_now_ms, Caller, CommitError, CommitMeta, CommitOp, CommitProvenance, CommitResult,
-    Handle, MemoryBackend, Node, Precondition, Store, StoreBackend, StoreRead, StoreReadResult,
-    StoreServerAuth, StoreSubscription, TableQuery, TableSchema,
+    epoch_now_ms, mint_store_auth_token, Caller, CommitError, CommitMeta, CommitOp,
+    CommitProvenance, CommitResult, Handle, MemoryBackend, Node, Precondition, Store, StoreBackend,
+    StoreRead, StoreReadResult, StoreServerAuth, StoreSubscription, TableQuery, TableSchema,
 };
 use impromptu_store_http::{
-    ensure_auth_dir_and_instance_id, parse_weak_etag, validate_auth_dir_outside_stores, AuthScope,
-    BearerToken, DeviceAuthStore, DeviceScope, DigestTokenAuthBackend, HttpStoreBackend,
-    HttpStoreClientConfig, PairExchangeInput, PairStartInput, Principal, PushConfig,
-    ScopedTokenStore, StoreHttpHandle, StoreHttpServer, TokenGrant, DIRECTIVE_TOKEN_HEADER,
+    ensure_auth_dir_and_instance_id, parse_weak_etag, validate_auth_dir_outside_stores, AuthBackend,
+    AuthConfig, AuthScope, BearerToken, DeviceAuthStore, DeviceScope, DigestTokenAuthBackend,
+    HmacTokenAuthBackend, HttpStoreBackend, HttpStoreClientConfig, PairExchangeInput,
+    PairStartInput, Principal, ProxyAuthConfig, PushConfig, ScopedTokenStore, StoreHttpConfig,
+    StoreHttpHandle, StoreHttpServer, TokenGrant, DIRECTIVE_TOKEN_HEADER,
     EFFECTIVE_PROVENANCE_HEADER, INVITES_DB_FILENAME, PUSH_DB_FILENAME, SCOPED_TOKENS_DB_FILENAME,
     STORE_UID_HEADER,
 };
@@ -1123,6 +1124,7 @@ const TEST_RELAY_URL: &str = "https://relay.example.com/push";
 type BeforeCommitHook =
     Box<dyn FnMut(&MemoryBackend, &[Precondition], &[CommitOp]) -> Result<(), CommitError> + Send>;
 type AfterCommitHook = Box<dyn FnMut(&mut CommitResult) + Send>;
+type AfterReadHook = Box<dyn FnOnce(&MemoryBackend) + Send>;
 
 #[derive(Clone, Default)]
 struct RowPatch {
@@ -1174,6 +1176,9 @@ struct FaultState {
     member_query_barrier: Option<(Arc<Barrier>, usize)>,
     before_commit: Option<BeforeCommitHook>,
     after_commit: Option<AfterCommitHook>,
+    after_node_read_once: Option<(String, AfterReadHook)>,
+    after_member_get_once: Option<(String, AfterReadHook)>,
+    node_read_counts: HashMap<String, usize>,
 }
 
 struct FaultBackend {
@@ -1286,24 +1291,44 @@ impl StoreBackend for FaultBackend {
             }
         }
         let mut res = self.inner.read(req.clone())?;
-        let st = self.faults.lock().unwrap();
-        match (&req, &mut res) {
-            (StoreRead::Node { id }, StoreReadResult::Node(slot @ None)) => {
-                if let Some(tomb) = st.tombstones.get(id) {
-                    *slot = Some(tomb.clone());
+        let after_hook = {
+            let mut st = self.faults.lock().unwrap();
+            match (&req, &mut res) {
+                (StoreRead::Node { id }, StoreReadResult::Node(slot @ None)) => {
+                    if let Some(tomb) = st.tombstones.get(id) {
+                        *slot = Some(tomb.clone());
+                    }
                 }
-            }
-            (StoreRead::Snapshot { reads }, StoreReadResult::Snapshot(snap)) => {
-                for (sub, out) in reads.iter().zip(snap.results.iter_mut()) {
-                    if let (StoreRead::Node { id }, StoreReadResult::Node(slot @ None)) = (sub, out)
-                    {
-                        if let Some(tomb) = st.tombstones.get(id) {
-                            *slot = Some(tomb.clone());
+                (StoreRead::Snapshot { reads }, StoreReadResult::Snapshot(snap)) => {
+                    for (sub, out) in reads.iter().zip(snap.results.iter_mut()) {
+                        if let (StoreRead::Node { id }, StoreReadResult::Node(slot @ None)) =
+                            (sub, out)
+                        {
+                            if let Some(tomb) = st.tombstones.get(id) {
+                                *slot = Some(tomb.clone());
+                            }
                         }
                     }
                 }
+                _ => {}
             }
-            _ => {}
+            if let StoreRead::Node { id } = &req {
+                *st.node_read_counts.entry(id.clone()).or_insert(0) += 1;
+                if st
+                    .after_node_read_once
+                    .as_ref()
+                    .is_some_and(|(target, _)| target == id)
+                {
+                    st.after_node_read_once.take().map(|(_, h)| h)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = after_hook {
+            hook(&self.inner);
         }
         Ok(res)
     }
@@ -1318,6 +1343,13 @@ impl StoreBackend for FaultBackend {
             StoreRead::TableQuery { table, query }
                 if table == "store_members" && query.limit != Some(1)
         );
+        let member_get_pk = match &req {
+            StoreRead::TableGet {
+                table,
+                pk: SqlVal::Text(pk),
+            } if table == "store_members" => Some(pk.clone()),
+            _ => None,
+        };
         if is_member_scan {
             let mut st = self.faults.lock().unwrap();
             st.member_query_pages += 1;
@@ -1327,6 +1359,7 @@ impl StoreBackend for FaultBackend {
         }
         let mut res = self.inner.try_read_table_spec(spec, req)?;
         let mut wait_barrier = None;
+        let mut after_get_hook = None;
         {
             let mut st = self.faults.lock().unwrap();
             if spec.name == "store_members" && !st.member_row_patches.is_empty() {
@@ -1350,6 +1383,18 @@ impl StoreBackend for FaultBackend {
                     }
                 }
             }
+            if let Some(ref pk) = member_get_pk {
+                if st
+                    .after_member_get_once
+                    .as_ref()
+                    .is_some_and(|(target, _)| target == pk)
+                {
+                    after_get_hook = st.after_member_get_once.take().map(|(_, h)| h);
+                }
+            }
+        }
+        if let Some(hook) = after_get_hook {
+            hook(&self.inner);
         }
         if let Some(barrier) = wait_barrier {
             barrier.wait();
@@ -4602,5 +4647,1179 @@ async fn m3_2e_ec4_sync_revoked_members_scans_directive_tokens_without_rebump() 
 
     h1.shutdown().await.unwrap();
     h2.shutdown().await.unwrap();
+}
+
+const NOT_ACTIVE_MEMBER_MSG: &str = "principal is not an active store member";
+
+#[derive(Clone, Copy)]
+enum TestCred<'a> {
+    Bearer(&'a str),
+    Proxy(&'a str),
+}
+
+impl TestCred<'_> {
+    fn apply(self, req: reqwest::RequestBuilder, base: &str) -> reqwest::RequestBuilder {
+        match self {
+            Self::Bearer(tok) => req.bearer_auth(tok),
+            Self::Proxy(email) => req
+                .header("x-auth-request-email", email)
+                .header("origin", base),
+        }
+    }
+}
+
+fn proxy_http_config(default_scope: DeviceScope, read_only: bool) -> StoreHttpConfig {
+    StoreHttpConfig {
+        trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+        read_only,
+        auth: AuthConfig {
+            proxy: ProxyAuthConfig {
+                enabled: true,
+                header: "x-auth-request-email".into(),
+                allowed_domains: vec!["example.com".into()],
+                default_scope,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+async fn spawn_admin_server(
+    store: Store,
+    config: StoreHttpConfig,
+    server_multi_user: bool,
+    auth_backend: Arc<dyn AuthBackend>,
+    device_auth: Option<DeviceAuthStore>,
+) -> (StoreHttpHandle, String) {
+    let mut builder = StoreHttpServer::from_store(store.clone())
+        .config(config)
+        .server_auth(
+            StoreServerAuth::with_secret([0x42u8; 32], None).with_multi_user(server_multi_user),
+        )
+        .auth_backend(auth_backend);
+    if let Some(dev) = device_auth {
+        builder = builder.device_auth(dev);
+    }
+    let server = builder.build().expect("build admin server");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let handle = server.spawn(listener).expect("spawn");
+    let uid = store.sync_meta().expect("sync_meta").store_uid;
+    (handle, uid)
+}
+
+fn read_member_status(backend: &dyn StoreBackend, principal: &str) -> Option<(String, String)> {
+    let StoreReadResult::TableRow(row) = backend
+        .read(StoreRead::TableGet {
+            table: "store_members".into(),
+            pk: SqlVal::Text(principal.into()),
+        })
+        .expect("read member row")
+    else {
+        panic!("unexpected TableGet result for {principal}");
+    };
+    row.map(|r| {
+        let txt = |k: &str| match r.columns.get(k) {
+            Some(SqlVal::Text(s)) => s.clone(),
+            other => panic!("unexpected {k} for {principal}: {other:?}"),
+        };
+        (txt("role"), txt("status"))
+    })
+}
+
+async fn snapshot_admin_state(
+    client: &Client,
+    base: &str,
+    observer_tok: &str,
+    backend: &dyn StoreBackend,
+    dev: &DeviceAuthStore,
+    members: &[&str],
+) -> (
+    Value,
+    Value,
+    Vec<(String, Option<(String, String)>)>,
+    Vec<(String, Option<i64>)>,
+) {
+    let tokens: Value = client
+        .get(format!("{base}/api/v1/tokens"))
+        .bearer_auth(observer_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tokens["ok"], true, "observer list tokens: {tokens}");
+    let invites: Value = client
+        .get(format!("{base}/api/v1/invites"))
+        .bearer_auth(observer_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(invites["ok"], true, "observer list invites: {invites}");
+    let statuses = members
+        .iter()
+        .map(|&m| (m.to_string(), read_member_status(backend, m)))
+        .collect();
+    let mut devices: Vec<(String, Option<i64>)> = dev
+        .list_devices(None)
+        .expect("list devices")
+        .into_iter()
+        .map(|d| (d.device_id, d.revoked_at_ms))
+        .collect();
+    devices.sort_by(|a, b| a.0.cmp(&b.0));
+    (
+        tokens["tokens"].clone(),
+        invites["invites"].clone(),
+        statuses,
+        devices,
+    )
+}
+
+async fn assert_all_admin_routes_403(
+    client: &Client,
+    base: &str,
+    cred: TestCred<'_>,
+    label: &str,
+    mint_targets: &[(&str, &str)],
+    invite_ids: &[&str],
+    revoke_targets: &[&str],
+) {
+    for &(target, mode) in mint_targets {
+        let resp = cred
+            .apply(client.post(format!("{base}/api/v1/tokens")), base)
+            .json(&json!({ "principal": target, "mode": mode }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{label} mint {target} ({mode}): {body}"
+        );
+    }
+    for role in ["owner", "admin", "member", "guest"] {
+        let resp = cred
+            .apply(client.post(format!("{base}/api/v1/invites")), base)
+            .json(&json!({ "role": role }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{label} create invite {role}: {body}"
+        );
+    }
+    let list_resp = cred
+        .apply(client.get(format!("{base}/api/v1/invites")), base)
+        .send()
+        .await
+        .unwrap();
+    let list_status = list_resp.status();
+    let list_body = list_resp.text().await.unwrap();
+    assert_eq!(
+        list_status,
+        StatusCode::FORBIDDEN,
+        "{label} list invites: {list_body}"
+    );
+    for &inv_id in invite_ids {
+        let resp = cred
+            .apply(
+                client.delete(format!("{base}/api/v1/invites/{inv_id}")),
+                base,
+            )
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{label} delete invite {inv_id}: {body}"
+        );
+    }
+    for &target in revoke_targets {
+        let resp = cred
+            .apply(
+                client.post(format!("{base}/api/v1/members/{target}/revoke")),
+                base,
+            )
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{label} revoke {target}: {body}"
+        );
+    }
+}
+
+async fn assert_self_token_and_child_ops_allowed(
+    client: &Client,
+    base: &str,
+    cred: TestCred<'_>,
+    label: &str,
+    caller: &str,
+    other_token_id: &str,
+) {
+    let bare = caller.strip_prefix("human:").unwrap();
+    let c1_resp = cred
+        .apply(client.post(format!("{base}/api/v1/tokens")), base)
+        .json(&json!({ "principal": format!("agent:{bare}--w1"), "mode": "rw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        c1_resp.status(),
+        StatusCode::OK,
+        "{label} child via /tokens"
+    );
+    let c1: Value = c1_resp.json().await.unwrap();
+    let c1_id = c1["token_id"].as_str().unwrap().to_string();
+
+    let c2_resp = cred
+        .apply(client.post(format!("{base}/api/v1/tokens/child")), base)
+        .json(&json!({ "agent_principal": format!("agent:{bare}--w2"), "mode": "ro" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        c2_resp.status(),
+        StatusCode::OK,
+        "{label} child via /tokens/child"
+    );
+    let c2: Value = c2_resp.json().await.unwrap();
+    let c2_id = c2["token_id"].as_str().unwrap().to_string();
+
+    let list_resp = cred
+        .apply(client.get(format!("{base}/api/v1/tokens")), base)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK, "{label} list own tokens");
+    let list: Value = list_resp.json().await.unwrap();
+    let items = list["tokens"].as_array().unwrap();
+    let ids: HashSet<&str> = items
+        .iter()
+        .map(|t| t["token_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(c1_id.as_str()), "{label} sees c1");
+    assert!(ids.contains(c2_id.as_str()), "{label} sees c2");
+    assert!(
+        !ids.contains(other_token_id),
+        "{label} must not see other token"
+    );
+    for item in items {
+        assert!(
+            item["principal"].as_str() == Some(caller)
+                || item["controller"].as_str() == Some(caller),
+            "{label} leaked non-self token: {item}"
+        );
+    }
+
+    let del_other = cred
+        .apply(
+            client.delete(format!("{base}/api/v1/tokens/{other_token_id}")),
+            base,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        del_other.status(),
+        StatusCode::FORBIDDEN,
+        "{label} cannot delete other token"
+    );
+
+    for own_id in [&c1_id, &c2_id] {
+        let del = cred
+            .apply(client.delete(format!("{base}/api/v1/tokens/{own_id}")), base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK, "{label} delete own {own_id}");
+    }
+}
+
+#[tokio::test]
+async fn ec1_peer_scoped_owner_credentials_blocked_from_admin_routes() {
+    let client = http_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = DeviceAuthStore::open(tmp.path()).expect("open device_auth");
+    let fb = FaultBackend::new();
+    seed_member_raw(&fb.inner, "human:founder", "owner", "active");
+    seed_member_raw(&fb.inner, "human:alice", "member", "active");
+    seed_member_raw(&fb.inner, "human:adm", "admin", "active");
+    seed_member_raw(&fb.inner, "human:bob", "member", "active");
+    let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+    store.set_multi_user(true).unwrap();
+
+    let auth = DigestTokenAuthBackend::new(dev.instance_id());
+    auth.insert(
+        "tok-founder",
+        TokenGrant::bearer(Principal::parse("human:founder").unwrap(), AuthScope::Owner),
+    )
+    .unwrap();
+    auth.insert(
+        "tok-alice-peer",
+        TokenGrant::bearer(Principal::parse("human:alice").unwrap(), AuthScope::Peer),
+    )
+    .unwrap();
+
+    let founder_dev_tok = pair_device_token(&dev, "human:founder", DeviceScope::Owner);
+    let alice_peer_dev = pair_device_token(&dev, "human:alice", DeviceScope::Peer);
+    let _adm_dev = pair_device_token(&dev, "human:adm", DeviceScope::Full);
+    let _bob_dev = pair_device_token(&dev, "human:bob", DeviceScope::Peer);
+
+    let (handle, _uid) = spawn_admin_server(
+        store.clone(),
+        proxy_http_config(DeviceScope::Peer, false),
+        true,
+        Arc::new(auth),
+        Some(dev.clone()),
+    )
+    .await;
+    let base = handle.base_url();
+
+    // Mint pre-promotion `imps1.` tokens for `human:alice` as `member` and `admin`,
+    // then promote `human:alice` to active `owner`.
+    let pre_member_tok = mint_member_pair(&client, &base, "tok-founder", "human:alice").await
+        ["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    seed_member_raw(&fb.inner, "human:alice", "admin", "active");
+    let pre_admin_tok = mint_member_pair(&client, &base, "tok-founder", "human:alice").await
+        ["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    seed_member_raw(&fb.inner, "human:alice", "owner", "active");
+
+    let bob_tok_id = mint_member_pair(&client, &base, "tok-founder", "human:bob").await["token_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let owner_inv: Value = client
+        .post(format!("{base}/api/v1/invites"))
+        .bearer_auth("tok-founder")
+        .json(&json!({ "role": "owner" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_inv: Value = client
+        .post(format!("{base}/api/v1/invites"))
+        .bearer_auth("tok-founder")
+        .json(&json!({ "role": "member" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_inv_id = owner_inv["invite_id"].as_str().unwrap().to_string();
+    let member_inv_id = member_inv["invite_id"].as_str().unwrap().to_string();
+    let invite_ids = [owner_inv_id.as_str(), member_inv_id.as_str()];
+    let members = ["human:founder", "human:alice", "human:adm", "human:bob"];
+    let mint_targets = [
+        ("human:alice", "rw"),
+        ("human:alice", "ro"),
+        ("human:founder", "rw"),
+        ("human:adm", "rw"),
+        ("human:bob", "rw"),
+    ];
+    let revoke_targets = ["human:founder", "human:adm", "human:bob"];
+
+    let creds = [
+        ("device-peer", TestCred::Bearer(&alice_peer_dev)),
+        ("proxy-peer", TestCred::Proxy("alice@example.com")),
+        ("bearer-peer", TestCred::Bearer("tok-alice-peer")),
+        ("pre-promo-member-imps1", TestCred::Bearer(&pre_member_tok)),
+        ("pre-promo-admin-imps1", TestCred::Bearer(&pre_admin_tok)),
+    ];
+    for (label, cred) in creds {
+        let before =
+            snapshot_admin_state(&client, &base, "tok-founder", &fb.inner, &dev, &members).await;
+        assert_all_admin_routes_403(
+            &client,
+            &base,
+            cred,
+            label,
+            &mint_targets,
+            &invite_ids,
+            &revoke_targets,
+        )
+        .await;
+        let after =
+            snapshot_admin_state(&client, &base, "tok-founder", &fb.inner, &dev, &members).await;
+        assert_eq!(after, before, "{label} must leave zero admin side effects");
+        assert_self_token_and_child_ops_allowed(
+            &client,
+            &base,
+            cred,
+            label,
+            "human:alice",
+            &bob_tok_id,
+        )
+        .await;
+    }
+    handle.shutdown().await.unwrap();
+
+    // `HmacTokenAuthBackend` with default `AuthScope::Peer` is also blocked for an active owner.
+    let hmac_secret = [0x55u8; 32];
+    let alice_hmac =
+        mint_store_auth_token(&hmac_secret, Some("scope-ec1"), "human:alice").unwrap();
+    let hmac_backend = Arc::new(HmacTokenAuthBackend::new(
+        dev.instance_id(),
+        hmac_secret,
+        Some("scope-ec1".into()),
+    ));
+    let (hmac_handle, _) = spawn_admin_server(
+        store,
+        StoreHttpConfig::default(),
+        true,
+        hmac_backend,
+        Some(dev.clone()),
+    )
+    .await;
+    let hmac_base = hmac_handle.base_url();
+    let before =
+        snapshot_admin_state(&client, &hmac_base, &founder_dev_tok, &fb.inner, &dev, &members)
+            .await;
+    assert_all_admin_routes_403(
+        &client,
+        &hmac_base,
+        TestCred::Bearer(&alice_hmac),
+        "hmac-default-peer",
+        &mint_targets,
+        &invite_ids,
+        &revoke_targets,
+    )
+    .await;
+    let after =
+        snapshot_admin_state(&client, &hmac_base, &founder_dev_tok, &fb.inner, &dev, &members)
+            .await;
+    assert_eq!(
+        after, before,
+        "hmac-default-peer must leave zero admin side effects"
+    );
+    assert_self_token_and_child_ops_allowed(
+        &client,
+        &hmac_base,
+        TestCred::Bearer(&alice_hmac),
+        "hmac-default-peer",
+        "human:alice",
+        &bob_tok_id,
+    )
+    .await;
+    hmac_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ec2_active_admin_parity_and_device_scope_peer_rejection() {
+    let client = http_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = DeviceAuthStore::open(tmp.path()).expect("open device_auth");
+    let fb = FaultBackend::new();
+    seed_member_raw(&fb.inner, "human:founder", "owner", "active");
+    seed_member_raw(&fb.inner, "human:adm", "admin", "active");
+    seed_member_raw(&fb.inner, "human:adm2", "admin", "active");
+    seed_member_raw(&fb.inner, "human:bob", "member", "active");
+    let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+    store.set_multi_user(true).unwrap();
+
+    let auth = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+    auth.insert(
+        "tok-founder",
+        TokenGrant::bearer(Principal::parse("human:founder").unwrap(), AuthScope::Owner),
+    )
+    .unwrap();
+    auth.insert(
+        "tok-adm-peer",
+        TokenGrant::bearer(Principal::parse("human:adm").unwrap(), AuthScope::Peer),
+    )
+    .unwrap();
+
+    let adm_peer_dev = pair_device_token(&dev, "human:adm", DeviceScope::Peer);
+    let adm_full_dev = pair_device_token(&dev, "human:adm", DeviceScope::Full);
+    let adm_owner_dev = pair_device_token(&dev, "human:adm", DeviceScope::Owner);
+    let _bob_dev = pair_device_token(&dev, "human:bob", DeviceScope::Peer);
+
+    // 1. Active `admin` with `DeviceScope::Peer` (paired device and proxy) gets 403 on all 5 routes.
+    let (peer_handle, _) = spawn_admin_server(
+        store.clone(),
+        proxy_http_config(DeviceScope::Peer, false),
+        true,
+        auth.clone(),
+        Some(dev.clone()),
+    )
+    .await;
+    let peer_base = peer_handle.base_url();
+    let adm_imps = mint_member_pair(&client, &peer_base, "tok-founder", "human:adm").await
+        ["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bob_tok_id = mint_member_pair(&client, &peer_base, "tok-founder", "human:bob").await
+        ["token_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member_inv: Value = client
+        .post(format!("{peer_base}/api/v1/invites"))
+        .bearer_auth("tok-founder")
+        .json(&json!({ "role": "member" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_inv_id = member_inv["invite_id"].as_str().unwrap().to_string();
+    let members = ["human:founder", "human:adm", "human:adm2", "human:bob"];
+    let mint_targets = [
+        ("human:adm", "rw"),
+        ("human:adm", "ro"),
+        ("human:bob", "rw"),
+        ("human:adm2", "rw"),
+        ("human:founder", "rw"),
+    ];
+    for (label, cred) in [
+        ("adm-device-peer", TestCred::Bearer(&adm_peer_dev)),
+        ("adm-proxy-peer", TestCred::Proxy("adm@example.com")),
+    ] {
+        let before =
+            snapshot_admin_state(&client, &peer_base, "tok-founder", &fb.inner, &dev, &members)
+                .await;
+        assert_all_admin_routes_403(
+            &client,
+            &peer_base,
+            cred,
+            label,
+            &mint_targets,
+            &[member_inv_id.as_str()],
+            &["human:bob", "human:adm2", "human:founder"],
+        )
+        .await;
+        let after =
+            snapshot_admin_state(&client, &peer_base, "tok-founder", &fb.inner, &dev, &members)
+                .await;
+        assert_eq!(after, before, "{label} must leave zero admin side effects");
+        assert_self_token_and_child_ops_allowed(
+            &client,
+            &peer_base,
+            cred,
+            label,
+            "human:adm",
+            &bob_tok_id,
+        )
+        .await;
+    }
+    peer_handle.shutdown().await.unwrap();
+
+    // 2. Active `admin` with Full/Owner device, default proxy (Full), `imps1.` rw, or
+    // `TokenGrant::bearer(admin, AuthScope::Peer)` keeps member/guest/self-admin parity.
+    let (full_handle, _) = spawn_admin_server(
+        store,
+        proxy_http_config(DeviceScope::Full, false),
+        true,
+        auth,
+        Some(dev),
+    )
+    .await;
+    let base = full_handle.base_url();
+    let allowed_creds = [
+        ("adm-device-full", TestCred::Bearer(&adm_full_dev)),
+        ("adm-device-owner", TestCred::Bearer(&adm_owner_dev)),
+        ("adm-proxy-full", TestCred::Proxy("adm@example.com")),
+        ("adm-imps1-rw", TestCred::Bearer(&adm_imps)),
+        ("adm-bearer-peer", TestCred::Bearer("tok-adm-peer")),
+    ];
+    for (idx, (label, cred)) in allowed_creds.into_iter().enumerate() {
+        let victim = format!("human:mem{idx}");
+        seed_member_raw(&fb.inner, &victim, "member", "active");
+
+        for role in ["member", "guest"] {
+            let inv_resp = cred
+                .apply(client.post(format!("{base}/api/v1/invites")), &base)
+                .json(&json!({ "role": role }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(inv_resp.status(), StatusCode::OK, "{label} invite {role}");
+            let inv: Value = inv_resp.json().await.unwrap();
+            let inv_id = inv["invite_id"].as_str().unwrap();
+            let del = cred
+                .apply(
+                    client.delete(format!("{base}/api/v1/invites/{inv_id}")),
+                    &base,
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(del.status(), StatusCode::OK, "{label} revoke invite {role}");
+        }
+        let list = cred
+            .apply(client.get(format!("{base}/api/v1/invites")), &base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK, "{label} list invites");
+
+        for role in ["owner", "admin"] {
+            let denied = cred
+                .apply(client.post(format!("{base}/api/v1/invites")), &base)
+                .json(&json!({ "role": role }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                denied.status(),
+                StatusCode::FORBIDDEN,
+                "{label} denied invite {role}"
+            );
+        }
+        for target in [victim.as_str(), "human:adm"] {
+            let ok = cred
+                .apply(client.post(format!("{base}/api/v1/tokens")), &base)
+                .json(&json!({ "principal": target, "mode": "rw" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), StatusCode::OK, "{label} mint {target}");
+        }
+        for target in ["human:founder", "human:adm2"] {
+            let denied_mint = cred
+                .apply(client.post(format!("{base}/api/v1/tokens")), &base)
+                .json(&json!({ "principal": target, "mode": "rw" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                denied_mint.status(),
+                StatusCode::FORBIDDEN,
+                "{label} denied mint {target}"
+            );
+            let denied_rev = cred
+                .apply(
+                    client.post(format!("{base}/api/v1/members/{target}/revoke")),
+                    &base,
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                denied_rev.status(),
+                StatusCode::FORBIDDEN,
+                "{label} denied revoke {target}"
+            );
+        }
+        let rev = cred
+            .apply(
+                client.post(format!("{base}/api/v1/members/{victim}/revoke")),
+                &base,
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev.status(), StatusCode::OK, "{label} revoke {victim}");
+        assert_eq!(
+            read_member_status(&fb.inner, &victim),
+            Some(("member".into(), "revoked".into()))
+        );
+    }
+    full_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ec3_full_owner_single_user_and_read_only_config_parity() {
+    let client = http_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = DeviceAuthStore::open(tmp.path()).expect("open device_auth");
+    let fb = FaultBackend::new();
+    seed_member_raw(&fb.inner, "human:alice", "owner", "active");
+    seed_member_raw(&fb.inner, "human:bob", "member", "active");
+    let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+    store.set_multi_user(true).unwrap();
+    store
+        .create_scope(&Caller::raw("human:alice"), "proj-ro", "human:alice")
+        .unwrap();
+
+    let hmac_secret = [0x66u8; 32];
+    let alice_hmac_owner =
+        mint_store_auth_token(&hmac_secret, Some("scope-ec3"), "human:alice").unwrap();
+    let hmac_owner = Arc::new(
+        HmacTokenAuthBackend::new(dev.instance_id(), hmac_secret, Some("scope-ec3".into()))
+            .with_default_scope(AuthScope::Owner),
+    );
+    let alice_full_dev = pair_device_token(&dev, "human:alice", DeviceScope::Full);
+    let alice_owner_dev = pair_device_token(&dev, "human:alice", DeviceScope::Owner);
+
+    let (handle, uid) = spawn_admin_server(
+        store.clone(),
+        proxy_http_config(DeviceScope::Full, false),
+        true,
+        hmac_owner.clone(),
+        Some(dev.clone()),
+    )
+    .await;
+    let base = handle.base_url();
+    let alice_imps = mint_member_pair(&client, &base, &alice_hmac_owner, "human:alice").await
+        ["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (idx, (label, cred, pinned)) in [
+        ("hmac-owner", TestCred::Bearer(&alice_hmac_owner), false),
+        ("device-full", TestCred::Bearer(&alice_full_dev), false),
+        ("device-owner", TestCred::Bearer(&alice_owner_dev), false),
+        ("proxy-full", TestCred::Proxy("alice@example.com"), false),
+        ("owner-imps1-rw", TestCred::Bearer(&alice_imps), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let victim = format!("human:v{idx}");
+        seed_member_raw(&fb.inner, &victim, "admin", "active");
+        let mint = cred
+            .apply(client.post(format!("{base}/api/v1/tokens")), &base)
+            .json(&json!({ "principal": "human:alice", "mode": "rw" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mint.status(), StatusCode::OK, "{label} self mint");
+        let inv_resp = cred
+            .apply(client.post(format!("{base}/api/v1/invites")), &base)
+            .json(&json!({ "role": "owner" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inv_resp.status(), StatusCode::OK, "{label} owner invite");
+        let inv_id = inv_resp.json::<Value>().await.unwrap()["invite_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            cred.apply(client.get(format!("{base}/api/v1/invites")), &base)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK,
+            "{label} list invites"
+        );
+        assert_eq!(
+            cred.apply(
+                client.delete(format!("{base}/api/v1/invites/{inv_id}")),
+                &base,
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK,
+            "{label} delete invite"
+        );
+        assert_eq!(
+            cred.apply(
+                client.post(format!("{base}/api/v1/members/{victim}/revoke")),
+                &base,
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK,
+            "{label} revoke admin"
+        );
+        let mut audit_req = cred.apply(client.get(format!("{base}/api/v1/audit/export")), &base);
+        if pinned {
+            audit_req = audit_req.header(STORE_UID_HEADER, &uid);
+        }
+        assert_eq!(
+            audit_req.send().await.unwrap().status(),
+            StatusCode::OK,
+            "{label} audit export"
+        );
+    }
+    handle.shutdown().await.unwrap();
+
+    // `config.read_only = true` keeps `GET /api/v1/audit/export` and `GET /api/v1/scopes/{id}`
+    // usable for an active Owner with `AuthScope::Owner`.
+    let (ro_handle, _) = spawn_admin_server(
+        store,
+        proxy_http_config(DeviceScope::Full, true),
+        true,
+        hmac_owner,
+        Some(dev),
+    )
+    .await;
+    let ro_base = ro_handle.base_url();
+    assert_eq!(
+        client
+            .get(format!("{ro_base}/api/v1/audit/export"))
+            .bearer_auth(&alice_hmac_owner)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("{ro_base}/api/v1/scopes/proj-ro"))
+            .bearer_auth(&alice_hmac_owner)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    ro_handle.shutdown().await.unwrap();
+
+    // SingleUser (`!effective_mu`) keeps `human:owner` bearer and external SSO proxy
+    // (`alice@example.com`, since `owner` is reserved in proxy login mapping; direct
+    // `human:owner` with `is_external_sso = true` is covered in unit tests) working,
+    // including under `config.read_only = true` for audit export and scope reads.
+    let su_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    su_store
+        .create_scope(&Caller::raw("human:owner"), "su-scope", "human:owner")
+        .unwrap();
+    su_store
+        .create_scope(&Caller::raw("human:alice"), "su-alice", "human:alice")
+        .unwrap();
+    let su_auth = Arc::new(DigestTokenAuthBackend::new("inst_ec3_su"));
+    su_auth
+        .insert(
+            "tok-owner",
+            TokenGrant::bearer(Principal::parse("human:owner").unwrap(), AuthScope::Owner),
+        )
+        .unwrap();
+    let (su_handle, _) = spawn_admin_server(
+        su_store.clone(),
+        proxy_http_config(DeviceScope::Owner, false),
+        false,
+        su_auth.clone(),
+        None,
+    )
+    .await;
+    let su_base = su_handle.base_url();
+    for (label, cred, scope_id) in [
+        ("su-bearer", TestCred::Bearer("tok-owner"), "su-scope"),
+        ("su-sso-proxy", TestCred::Proxy("alice@example.com"), "su-alice"),
+    ] {
+        assert_eq!(
+            cred.apply(client.get(format!("{su_base}/api/v1/invites")), &su_base)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK,
+            "{label} invites"
+        );
+        assert_eq!(
+            cred.apply(
+                client.get(format!("{su_base}/api/v1/audit/export")),
+                &su_base,
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK,
+            "{label} audit export"
+        );
+        assert_eq!(
+            cred.apply(
+                client.get(format!("{su_base}/api/v1/scopes/{scope_id}")),
+                &su_base,
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK,
+            "{label} get scope"
+        );
+    }
+    su_handle.shutdown().await.unwrap();
+
+    let (su_ro_handle, _) = spawn_admin_server(
+        su_store,
+        proxy_http_config(DeviceScope::Owner, true),
+        false,
+        su_auth,
+        None,
+    )
+    .await;
+    let su_ro_base = su_ro_handle.base_url();
+    for (label, cred, scope_id) in [
+        ("su-bearer", TestCred::Bearer("tok-owner"), "su-scope"),
+        ("su-sso-proxy", TestCred::Proxy("alice@example.com"), "su-alice"),
+    ] {
+        for path in [
+            "/api/v1/audit/export".to_string(),
+            format!("/api/v1/scopes/{scope_id}"),
+        ] {
+            assert_eq!(
+                cred.apply(client.get(format!("{su_ro_base}{path}")), &su_ro_base)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK,
+                "su read_only {label} {path}"
+            );
+        }
+    }
+    su_ro_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ec4_unseeded_multi_user_sso_toctou_flips_and_bootstrap_parity() {
+    let client = http_client();
+
+    // 1. SingleUser -> unseeded MultiUser `store:meta` flip between `auth_middleware`
+    // and `run_blocking` rejects external SSO on `GET /api/v1/audit/export` (plus token,
+    // child, directive, invite, scope, and revoke routes) with `NOT_ACTIVE_MEMBER_MSG`.
+    let flip_cases: [(&str, reqwest::Method, &str, Option<Value>); 7] = [
+        (
+            "audit-export",
+            reqwest::Method::GET,
+            "/api/v1/audit/export",
+            None,
+        ),
+        (
+            "mint-token",
+            reqwest::Method::POST,
+            "/api/v1/tokens",
+            Some(json!({ "principal": "human:alice", "mode": "rw" })),
+        ),
+        (
+            "mint-child",
+            reqwest::Method::POST,
+            "/api/v1/tokens/child",
+            Some(json!({ "agent_principal": "agent:alice--w1" })),
+        ),
+        (
+            "mint-directive",
+            reqwest::Method::POST,
+            "/api/v1/tokens/directives",
+            Some(json!({ "agent_principal": "agent:team" })),
+        ),
+        (
+            "create-invite",
+            reqwest::Method::POST,
+            "/api/v1/invites",
+            Some(json!({ "role": "owner" })),
+        ),
+        (
+            "create-scope",
+            reqwest::Method::POST,
+            "/api/v1/scopes",
+            Some(json!({ "scope_id": "proj-flip" })),
+        ),
+        (
+            "revoke-member",
+            reqwest::Method::POST,
+            "/api/v1/members/human:bob/revoke",
+            None,
+        ),
+    ];
+
+    for (label, method, path, body) in &flip_cases {
+        let fb = FaultBackend::new();
+        let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+        let auth = Arc::new(DigestTokenAuthBackend::new("inst_ec4_meta"));
+        auth.insert(
+            "tok-founder",
+            TokenGrant::bearer(Principal::parse("human:founder").unwrap(), AuthScope::Owner),
+        )
+        .unwrap();
+        let (handle, _) = spawn_admin_server(
+            store,
+            proxy_http_config(DeviceScope::Owner, false),
+            false,
+            auth,
+            None,
+        )
+        .await;
+        let base = handle.base_url();
+
+        fb.with_faults(|st| {
+            st.node_read_counts.clear();
+            st.after_node_read_once = Some((
+                "store:meta".into(),
+                Box::new(|inner| {
+                    inner
+                        .commit(
+                            &[],
+                            &[CommitOp::PutNode {
+                                id: Some("store:meta".into()),
+                                tags: vec![],
+                                owner: "store".into(),
+                                body: json!({ "tenancy": "multi_user" }),
+                            }],
+                        )
+                        .expect("flip store:meta to multi_user");
+                }),
+            ));
+        });
+
+        let mut req = TestCred::Proxy("alice@example.com")
+            .apply(client.request(method.clone(), format!("{base}{path}")), &base);
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status();
+        let err_json: Value = resp.json().await.unwrap();
+        let (hook_consumed, meta_reads) = fb.with_faults(|st| {
+            (
+                st.after_node_read_once.is_none(),
+                st.node_read_counts.get("store:meta").copied().unwrap_or(0),
+            )
+        });
+        assert!(hook_consumed, "meta flip {label}: hook must fire");
+        assert!(
+            meta_reads >= 2,
+            "meta flip {label}: expected middleware + handler store:meta reads, got {meta_reads}"
+        );
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "meta flip {label}: {err_json}"
+        );
+        assert_eq!(
+            err_json["error"], NOT_ACTIVE_MEMBER_MSG,
+            "meta flip {label}: {err_json}"
+        );
+
+        // Non-SSO `human:founder` with `AuthScope::Owner` still succeeds (bootstrap parity),
+        // and the rejected SSO request left no tokens or invites behind.
+        let toks: Value = client
+            .get(format!("{base}/api/v1/tokens"))
+            .bearer_auth("tok-founder")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(toks["tokens"], json!([]), "meta flip {label}: zero tokens");
+        let invs: Value = client
+            .get(format!("{base}/api/v1/invites"))
+            .bearer_auth("tok-founder")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(invs["invites"], json!([]), "meta flip {label}: zero invites");
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/audit/export"))
+                .bearer_auth("tok-founder")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK,
+            "meta flip {label}: founder bootstrap audit export"
+        );
+        handle.shutdown().await.unwrap();
+    }
+
+    // 2. Roster-empty flip between `auth_middleware` (`TableGet` sees active owner `human:alice`)
+    // and `run_blocking` (`store_members` is now empty) under both `server_multi_user = true`
+    // (absent `store:meta`) and `store:meta`-only `MultiUser`.
+    for (mode_label, server_mu, set_meta) in [("server_mu", true, false), ("meta_mu", false, true)]
+    {
+        for (label, method, path, body) in &flip_cases {
+            let fb = FaultBackend::new();
+            seed_member_raw(&fb.inner, "human:alice", "owner", "active");
+            let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+            if set_meta {
+                store.set_multi_user(true).unwrap();
+            }
+            let auth = Arc::new(DigestTokenAuthBackend::new("inst_ec4_empty"));
+            auth.insert(
+                "tok-founder",
+                TokenGrant::bearer(Principal::parse("human:founder").unwrap(), AuthScope::Owner),
+            )
+            .unwrap();
+            let (handle, _) = spawn_admin_server(
+                store,
+                proxy_http_config(DeviceScope::Owner, false),
+                server_mu,
+                auth,
+                None,
+            )
+            .await;
+            let base = handle.base_url();
+
+            fb.with_faults(|st| {
+                st.after_member_get_once = Some((
+                    "human:alice".into(),
+                    Box::new(|inner| delete_member_raw(inner, "human:alice")),
+                ));
+            });
+
+            let mut req = TestCred::Proxy("alice@example.com")
+                .apply(client.request(method.clone(), format!("{base}{path}")), &base);
+            if let Some(payload) = body {
+                req = req.json(payload);
+            }
+            let resp = req.send().await.unwrap();
+            let status = resp.status();
+            let err_json: Value = resp.json().await.unwrap();
+            assert!(
+                fb.with_faults(|st| st.after_member_get_once.is_none()),
+                "roster empty {mode_label} {label}: hook must fire"
+            );
+            assert!(!store_members_is_populated(&fb.inner).unwrap());
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "roster empty {mode_label} {label}: {err_json}"
+            );
+            assert_eq!(
+                err_json["error"], NOT_ACTIVE_MEMBER_MSG,
+                "roster empty {mode_label} {label}: {err_json}"
+            );
+
+            // Non-SSO `human:founder` retains bootstrap access after roster empties.
+            let founder_inv = client
+                .post(format!("{base}/api/v1/invites"))
+                .bearer_auth("tok-founder")
+                .json(&json!({ "role": "owner" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                founder_inv.status(),
+                StatusCode::OK,
+                "roster empty {mode_label} {label}: founder bootstrap"
+            );
+            handle.shutdown().await.unwrap();
+        }
+    }
 }
 

@@ -347,6 +347,16 @@ impl AuthenticatedIdentity {
     pub(crate) fn has_auth_backend_session(&self) -> bool {
         !self.from_scope_token_only && !self.from_ambient_auth
     }
+
+    /// Returns `true` when this identity carries a read-only token mode or a
+    /// `ReadOnly` / `Peer` device-scope ceiling that bars admin authority.
+    pub(crate) fn has_peer_or_ro_ceiling(&self) -> bool {
+        self.token_mode == Some(TokenAccessMode::Ro)
+            || matches!(
+                self.device_scope,
+                Some(DeviceScope::ReadOnly | DeviceScope::Peer)
+            )
+    }
 }
 
 impl fmt::Debug for AuthenticatedIdentity {
@@ -2121,7 +2131,7 @@ fn role_to_auth_scope_ceiling(role: &str, is_human: bool) -> Result<AuthScope, A
     }
 }
 
-const NOT_ACTIVE_MEMBER_REASON: &str = "principal is not an active store member";
+pub(crate) const NOT_ACTIVE_MEMBER_REASON: &str = "principal is not an active store member";
 
 /// Evaluates `MultiUser` principal constraints, principal-node revocation, and
 /// `store_members` role clamping for `identity`. Rejects unlisted external SSO

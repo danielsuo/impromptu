@@ -2,7 +2,9 @@
 //! scope-bound read/query execution, and owner-only Scope control-plane
 //! endpoints.
 
-use crate::auth::{ct_eq, is_multi_user_store_meta, AuthContext, AuthScope, Principal};
+use crate::auth::{
+    ct_eq, is_multi_user_store_meta, AuthContext, AuthScope, AuthenticatedIdentity, Principal,
+};
 use crate::config::ApiError;
 use crate::device_auth::DeviceScope;
 use crate::etag::stamp_sync_headers;
@@ -927,12 +929,7 @@ impl ScopeTokenResponse {
 fn require_unscoped_owner_header(auth: &AuthContext) -> Result<String, ApiError> {
     auth.require_unscoped()?;
     auth.require_owner()?;
-    if auth.identity.token_mode == Some(TokenAccessMode::Ro)
-        || matches!(
-            auth.identity.device_scope,
-            Some(DeviceScope::ReadOnly | DeviceScope::Peer)
-        )
-    {
+    if auth.identity.has_peer_or_ro_ceiling() {
         return Err(ApiError::forbidden_reason(
             "read-only or peer-scoped credentials cannot manage scopes",
         ));
@@ -942,13 +939,13 @@ fn require_unscoped_owner_header(auth: &AuthContext) -> Result<String, ApiError>
 
 fn require_active_store_owner(
     backend: &dyn StoreBackend,
-    caller_id: &str,
-    caller_is_owner_scope: bool,
+    server_multi_user: bool,
+    identity: &AuthenticatedIdentity,
 ) -> Result<(), ApiError> {
     let (role, _) = require_active_owner_or_admin(
         backend,
-        caller_id,
-        caller_is_owner_scope,
+        server_multi_user,
+        identity,
         "owner role required",
         Some("owner scope required"),
     )?;
@@ -1114,11 +1111,11 @@ pub(crate) async fn handle_create_scope(
         None => caller_id.clone(),
     };
     let store = state.store.clone();
-    let is_owner_scope = auth.identity.scope.is_owner();
+    let caller_identity = auth.identity.clone();
     let server_mu = state.server_auth.is_multi_user();
     let desc = run_blocking(move || {
         let backend = store.backend().as_ref();
-        require_active_store_owner(backend, &caller_id, is_owner_scope)?;
+        require_active_store_owner(backend, server_mu, &caller_identity)?;
         if is_effective_multi_user(backend, server_mu)? {
             validate_multi_user_principal("owner", &owner).map_err(ApiError::bad_request)?;
         }
@@ -1164,9 +1161,10 @@ pub(crate) async fn handle_get_scope(
         .map_err(ApiError::from_scope_error)?
         .to_string();
     let store = state.store.clone();
-    let is_owner_scope = auth.identity.scope.is_owner();
+    let caller_identity = auth.identity.clone();
+    let server_mu = state.server_auth.is_multi_user();
     let (desc, meta) = run_blocking(move || {
-        require_active_store_owner(store.backend().as_ref(), &caller_id, is_owner_scope)?;
+        require_active_store_owner(store.backend().as_ref(), server_mu, &caller_identity)?;
         let Some(desc) = store
             .get_scope(&scope_id)
             .map_err(ApiError::from_scope_error)?
@@ -1205,9 +1203,10 @@ pub(crate) async fn handle_bump_scope_epoch(
         .map_err(ApiError::from_scope_error)?
         .to_string();
     let store = state.store.clone();
-    let is_owner_scope = auth.identity.scope.is_owner();
+    let caller_identity = auth.identity.clone();
+    let server_mu = state.server_auth.is_multi_user();
     let desc = run_blocking(move || {
-        require_active_store_owner(store.backend().as_ref(), &caller_id, is_owner_scope)?;
+        require_active_store_owner(store.backend().as_ref(), server_mu, &caller_identity)?;
         let Some(cur) = store
             .get_scope(&scope_id)
             .map_err(ApiError::from_scope_error)?
@@ -1251,11 +1250,11 @@ pub(crate) async fn handle_mint_scope_token(
     let req = extract_json(payload)?;
     let store = state.store.clone();
     let secret = Arc::clone(&state.scope_token_secret);
-    let is_owner_scope = auth.identity.scope.is_owner();
+    let caller_identity = auth.identity.clone();
     let server_mu = state.server_auth.is_multi_user();
     let token = run_blocking(move || {
         let backend = store.backend().as_ref();
-        require_active_store_owner(backend, &caller_id, is_owner_scope)?;
+        require_active_store_owner(backend, server_mu, &caller_identity)?;
         let mu = is_effective_multi_user(backend, server_mu)?;
         let actor = validate_mint_inputs(
             &req.actor,
@@ -1323,7 +1322,7 @@ pub(crate) async fn handle_attenuate_scope_token(
     }
     let store = state.store.clone();
     let secret = Arc::clone(&state.scope_token_secret);
-    let is_owner_scope = auth.identity.scope.is_owner();
+    let caller_identity = auth.identity.clone();
     let caller_can_write = auth.identity.scope.can_write()
         && auth.identity.token_mode != Some(TokenAccessMode::Ro)
         && auth.identity.device_scope != Some(DeviceScope::ReadOnly);
@@ -1347,7 +1346,7 @@ pub(crate) async fn handle_attenuate_scope_token(
                 (scoped, false)
             }
             None => {
-                require_active_store_owner(backend, &caller_id, is_owner_scope)?;
+                require_active_store_owner(backend, server_mu, &caller_identity)?;
                 let Some(raw) = parent_raw else {
                     return Err(ApiError::bad_request(
                         "parent_token is required for unscoped attenuation",
@@ -1582,7 +1581,7 @@ mod tests {
 
     #[test]
     fn require_unscoped_owner_header_rejects_restricted_credentials() {
-        use crate::auth::{AuthTransport, AuthenticatedIdentity};
+        use crate::auth::AuthTransport;
         use impromptu_store::{StoreServerAuth, StoreSessionAuth};
 
         let mk = |ds: Option<DeviceScope>, mode: Option<TokenAccessMode>| {
@@ -1610,6 +1609,11 @@ mod tests {
         ] {
             let err = require_unscoped_owner_header(&mk(ds, mode)).expect_err("must reject");
             assert_eq!(err.status, StatusCode::FORBIDDEN, "ds={ds:?} mode={mode:?}");
+            assert_eq!(
+                err.message,
+                "read-only or peer-scoped credentials cannot manage scopes",
+                "ds={ds:?} mode={mode:?}"
+            );
         }
         for ds in [None, Some(DeviceScope::Full), Some(DeviceScope::Owner)] {
             assert_eq!(

@@ -1142,6 +1142,7 @@ fn require_invite_admin_role(
     state: &AppState,
     auth: &AuthContext,
 ) -> Result<(String, String), ApiError> {
+    auth.require_unscoped()?;
     auth.require_write(state.config.read_only)?;
     let Principal::Human(ref human_id) = auth.identity.principal else {
         return Err(ApiError::forbidden_reason(
@@ -1150,8 +1151,8 @@ fn require_invite_admin_role(
     };
     let (role, _) = require_active_owner_or_admin(
         state.store.backend().as_ref(),
-        human_id,
-        auth.identity.scope.is_owner(),
+        state.server_auth.is_multi_user(),
+        &auth.identity,
         "invite management requires active Owner or Admin role",
         Some("invite management requires Owner or Admin scope"),
     )?;

@@ -14,7 +14,7 @@ pub(crate) use revocation::{
 use crate::auth::{
     ct_eq, is_hex128, is_multi_user_store_meta, lookup_store_member_row,
     principal_node_revoked_reason, AuthBackend, AuthContext, AuthCredential, AuthError, AuthScope,
-    AuthTransport, AuthenticatedIdentity, Principal,
+    AuthTransport, AuthenticatedIdentity, Principal, NOT_ACTIVE_MEMBER_REASON,
 };
 use crate::config::ApiError;
 use crate::device_auth::{
@@ -1184,9 +1184,7 @@ impl ScopedTokenStore {
             let Some((role, status)) =
                 lookup_store_member_row(backend, human_id).map_err(|_| ApiError::internal())?
             else {
-                return Err(ApiError::forbidden_reason(
-                    "principal is not an active store member",
-                ));
+                return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
             };
             if status != "active" || !role_permits_child_agent(&role) {
                 return Err(ApiError::forbidden_reason(
@@ -1194,6 +1192,8 @@ impl ScopedTokenStore {
                 ));
             }
             role
+        } else if effective_mu && parent.is_external_sso {
+            return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
         } else if parent.scope == AuthScope::Owner {
             "owner".to_string()
         } else if parent.scope == AuthScope::Peer {
@@ -1417,7 +1417,7 @@ impl ScopedTokenStore {
                 "only a Store Owner can mint a Directive token",
             ));
         };
-        if !issuer.scope.is_owner() {
+        if !issuer.scope.is_owner() || issuer.has_peer_or_ro_ceiling() {
             return Err(ApiError::forbidden_reason(
                 "only a Store Owner can mint a Directive token",
             ));
@@ -1439,6 +1439,8 @@ impl ScopedTokenStore {
                     "only an active Store Owner can mint a Directive token",
                 ));
             }
+        } else if effective_mu && issuer.is_external_sso {
+            return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
         }
         require_unrevoked_principal(backend, &issuer.principal)?;
 
@@ -2132,6 +2134,7 @@ pub(crate) async fn handle_mint_token(
     headers: HeaderMap,
     payload: Result<Json<MintTokenReq>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     let req = extract_json(payload)?;
     let store = state.store.clone();
     let scoped = state.scoped_tokens.clone();
@@ -2169,8 +2172,8 @@ pub(crate) async fn handle_mint_token(
         };
         let (caller_role, has_members) = require_active_owner_or_admin(
             backend,
-            caller_id,
-            auth.identity.scope.is_owner(),
+            server_multi_user,
+            &auth.identity,
             "minting human member tokens requires active Owner or Admin role",
             None,
         )?;
@@ -2240,6 +2243,7 @@ pub(crate) async fn handle_list_tokens(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     let scoped = state.scoped_tokens.clone();
     let filter_principal = (!auth.identity.scope.is_owner())
         .then(|| auth.identity.principal.as_str().to_string());
@@ -2313,6 +2317,7 @@ pub(crate) async fn handle_mint_child_token(
     headers: HeaderMap,
     payload: Result<Json<MintChildTokenReq>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     let req = extract_json(payload)?;
     let store = state.store.clone();
     let scoped = state.scoped_tokens.clone();
@@ -2357,6 +2362,7 @@ pub(crate) async fn handle_mint_directive_token(
     headers: HeaderMap,
     payload: Result<Json<MintDirectiveTokenReq>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     auth.require_write(state.config.read_only)?;
     auth.require_owner()?;
     let req = extract_json(payload)?;
@@ -2389,6 +2395,7 @@ pub(crate) async fn handle_revoke_scoped_token(
     Extension(auth): Extension<AuthContext>,
     AxumPath(token_id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     auth.require_write(state.config.read_only)?;
     let scoped = state.scoped_tokens.clone();
     let revoked_count =

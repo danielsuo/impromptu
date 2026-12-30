@@ -7,14 +7,13 @@ use crate::auth::{
     SESSION_COOKIE_NAME,
 };
 use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
-use crate::device_auth::{DeviceScope, DeviceSummary};
+use crate::device_auth::DeviceSummary;
 use crate::etag::stamp_sync_headers;
 use crate::handlers::{fetch_sync_meta, json_no_store};
 use crate::invites::InviteSummary;
 use crate::scoped_tokens::{
     check_store_uid_header, full_store_members_table_spec, node_has_revocation_tag, read_live_node,
-    require_active_owner_or_admin, single_header_str, ScopedTokenSummary, TokenAccessMode,
-    STORE_UID_HEADER,
+    require_active_owner_or_admin, single_header_str, ScopedTokenSummary, STORE_UID_HEADER,
 };
 use crate::server::{run_blocking, AppState};
 use axum::body::Body;
@@ -664,12 +663,7 @@ fn authorize_owner_headers(
     live_uid: &str,
 ) -> Result<(), ApiError> {
     auth.require_owner()?;
-    if auth.identity.token_mode == Some(TokenAccessMode::Ro)
-        || matches!(
-            auth.identity.device_scope,
-            Some(DeviceScope::ReadOnly | DeviceScope::Peer)
-        )
-    {
+    if auth.identity.has_peer_or_ro_ceiling() {
         return Err(ApiError::forbidden_reason(
             "read-only or peer-scoped credentials cannot export audit logs",
         ));
@@ -837,7 +831,8 @@ pub(crate) async fn handle_audit_export(
         return Err(ApiError::forbidden());
     };
     let caller_human = human_id.clone();
-    let caller_is_owner_scope = auth.identity.scope.is_owner();
+    let caller_identity = auth.identity.clone();
+    let server_multi_user = state.server_auth.is_multi_user();
     let store = state.store.clone();
     let invites_store = state.invites.clone();
     let scoped_tokens = state.scoped_tokens.clone();
@@ -858,8 +853,8 @@ pub(crate) async fn handle_audit_export(
         }
         let (role, has_members) = require_active_owner_or_admin(
             backend,
-            &caller_human,
-            caller_is_owner_scope,
+            server_multi_user,
+            &caller_identity,
             "audit export requires active Owner role",
             Some("audit export requires active Owner role"),
         )?;
@@ -996,6 +991,8 @@ pub(crate) async fn handle_audit_export(
 mod tests {
     use super::*;
     use crate::auth::{AuthScope, AuthTransport, AuthenticatedIdentity};
+    use crate::device_auth::DeviceScope;
+    use crate::scoped_tokens::TokenAccessMode;
     use impromptu_store::{StoreServerAuth, StoreSessionAuth};
 
     fn owner_ctx_with_device_scope(device_scope: Option<DeviceScope>) -> AuthContext {
@@ -1024,7 +1021,21 @@ mod tests {
             let err = authorize_owner_headers(&ctx, &headers, uid)
                 .expect_err("restricted device scope must fail");
             assert_eq!(err.status, StatusCode::FORBIDDEN, "scope={denied:?}");
+            assert_eq!(
+                err.message,
+                "read-only or peer-scoped credentials cannot export audit logs",
+                "scope={denied:?}"
+            );
         }
+        let mut ro_ctx = owner_ctx_with_device_scope(None);
+        ro_ctx.identity.token_mode = Some(TokenAccessMode::Ro);
+        let ro_err = authorize_owner_headers(&ro_ctx, &headers, uid)
+            .expect_err("read-only token mode must fail");
+        assert_eq!(ro_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            ro_err.message,
+            "read-only or peer-scoped credentials cannot export audit logs"
+        );
         for allowed in [None, Some(DeviceScope::Full), Some(DeviceScope::Owner)] {
             let ctx = owner_ctx_with_device_scope(allowed);
             assert!(
