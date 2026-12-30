@@ -7939,4 +7939,284 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       else ceRegistry.delete('imp-confirm-gate');
     }
   });
+
+  it('hydrates inbox_for canonical decisions in Tasks drawer with CAS expected_version, clears stale canonInbox, and keeps decision.inbox_id fallback', async () => {
+    const dcMod = await import('@imp/components/decision_card');
+    const policyId = dcMod.PROTECTED_ROOT_APPROVALS_NODE_ID;
+    const waitTick = () => new Promise((r) => setTimeout(r, 25));
+    const json = (body: unknown, status = 200, seq = 10) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json', 'x-imp-store-seq': String(seq) },
+      });
+
+    // 1. parseTaskDetailResponse preserves canonical_decision_version and readiness defaults.
+    const parsed = tasksMod.parseTaskDetailResponse({
+      store_id: 'default',
+      task: { id: 't-p', title: 'Parsed', status: 'blocked', priority: 1, version: 2, block_category: 'awaiting_decision' },
+      readiness: { block_category: 'awaiting_decision' },
+      canonical_decision: {
+        decision_id: 'inb-p', decision_status: 'open', headline: 'Pick', context: 'Ctx',
+        options: [{ id: 'a', label: 'A', door: 'two_way' }],
+      },
+      canonical_decision_version: 8,
+    });
+    assert.ok(parsed);
+    assert.equal(parsed.canonical_decision_version, 8);
+    assert.equal(parsed.readiness_block_category, 'awaiting_decision');
+    assert.equal(parsed.readiness_ready, true);
+    assert.equal(parsed.readiness_unblocks_count, 0);
+    const parsedBadVer = tasksMod.parseTaskDetailResponse({
+      store_id: 'default',
+      task: { id: 't-p2', title: 'Parsed 2', status: 'todo', priority: 2, version: 1 },
+      canonical_decision_version: 5,
+    });
+    assert.equal(parsedBadVer?.canonical_decision_version, undefined);
+
+    const openedGates: Array<{ resolve: (ok: boolean) => void }> = [];
+    class StubConfirmGate extends FakeElement {
+      private resolver: ((ok: boolean) => void) | null = null;
+      waitForDecision(): Promise<boolean> {
+        return new Promise<boolean>((r) => {
+          this.resolver = r;
+          openedGates.push({ resolve: (ok) => { const fn = this.resolver; this.resolver = null; fn?.(ok); } });
+        });
+      }
+      override remove(): void {
+        super.remove();
+        const fn = this.resolver;
+        this.resolver = null;
+        fn?.(false);
+      }
+    }
+    await import('../tasks_model.ts');
+    const prevGate = ceRegistry.get('imp-confirm-gate');
+    ceRegistry.set('imp-confirm-gate', StubConfirmGate);
+
+    try {
+      // 2. Direct-Store drawer: blocked/parked task with ONLY an incoming inbox_for edge (no body.block_category,
+      //    no body.decision) renders grant card with 0 inbox tagged_page queries, enforces CAS expected_version
+      //    on concurrent decision version bump, and clears the card after confirm with unchanged task.version.
+      let seq = 10;
+      let decVer = 4;
+      let decStatus: 'open' | 'answered' = 'open';
+      let inboxQueries = 0;
+      let legacyInboxGets = 0;
+      const commits: Array<Record<string, unknown>> = [];
+      const taskNode = {
+        id: 't-edge-parked',
+        owner: 'agent:worker',
+        tags: ['task', 'status:blocked', 'parked', 'priority:1'],
+        body: { id: 't-edge-parked', title: 'Parked edge task', status: 'blocked', blocked_kind: 'parked', priority: 1 },
+        version: 2,
+        updated_at: 5_000,
+      };
+      const makeDec = () => ({
+        id: 'inb-edge-g1',
+        owner: 'agent:lead',
+        tags: decStatus === 'open'
+          ? ['inbox', 'status:pending', 'attention:decision', 'decision:v1']
+          : ['inbox', 'status:responded', 'decision:v1'],
+        body: {
+          inbox_kind: 'decision_request',
+          status: decStatus === 'open' ? 'pending' : 'responded',
+          decision_status: decStatus,
+          target_ref: 'node:msg-ask-1',
+          metadata: {
+            policy_grant: { task_id: 't-edge-parked', origin_message_id: 'msg-orig-1', roots: ['core'], option_id: 'approve' },
+          },
+          decision_packet: {
+            headline: 'Approve core edit',
+            context: 'Minimal hook.',
+            options: [
+              { id: 'approve', label: 'Approve core', door: 'one_way' },
+              { id: 'decline', label: 'Decline', door: 'two_way' },
+            ],
+          },
+        },
+        version: decVer,
+        updated_at: 6_000 + decVer,
+      });
+      const directClient = {
+        directStore: { mode: 'direct' as const, storeId: 'default', principal: 'human:owner' },
+        async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const u = new URL(urlStr, 'http://imp.local');
+          if (u.pathname.startsWith('/api/inbox')) { legacyInboxGets += 1; return json({ error: 'unexpected' }, 500, seq); }
+          const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+          if (u.pathname.endsWith('/api/v1/query')) {
+            const q = (body['query'] ?? {}) as Record<string, unknown>;
+            if (body['op'] === 'tagged_page' && q['tag'] === 'task') {
+              return json({ result: { items: [{ node: taskNode, out_edges: [] }], exhausted: true } }, 200, seq);
+            }
+            if (body['op'] === 'tagged_page' && q['tag'] === 'inbox') {
+              inboxQueries += 1;
+              return json({ result: { items: [], exhausted: true } }, 200, seq);
+            }
+            return json({ result: { items: [], has_more: false, exhausted: true } }, 200, seq);
+          }
+          if (u.pathname.endsWith('/api/v1/read')) {
+            const evalR = (r: Record<string, unknown>) => {
+              if (r['Node']) {
+                const id = String((r['Node'] as Record<string, unknown>)['id']);
+                if (id === 't-edge-parked') return { Node: taskNode };
+                if (id === 'inb-edge-g1') return { Node: makeDec() };
+                if (id === policyId) {
+                  return { Node: { id: policyId, owner: 'human:owner', tags: ['kind:policy'], body: { schema_version: 1, grants: [] }, version: 3, updated_at: 1_000 } };
+                }
+                return { Node: null };
+              }
+              if (r['Edges']) {
+                const e = r['Edges'] as Record<string, unknown>;
+                if (e['dst'] === 'node:t-edge-parked') {
+                  return { Edges: [{ src: 'inb-edge-g1', dst: 'node:t-edge-parked', kind: 'inbox_for', created_at: 6_000 }] };
+                }
+              }
+              return { Edges: [] };
+            };
+            const rd = body['read'] as Record<string, unknown>;
+            if (rd['Snapshot']) {
+              const reads = (rd['Snapshot'] as { reads: Array<Record<string, unknown>> }).reads;
+              return json({ result: { Snapshot: { seq, results: reads.map(evalR) } } }, 200, seq);
+            }
+            return json({ result: evalR(rd) }, 200, seq);
+          }
+          if (u.pathname.endsWith('/api/v1/commit')) {
+            commits.push(body);
+            decStatus = 'answered';
+            decVer += 1;
+            seq += 1;
+            return json({ ok: true, head_seq: seq }, 200, seq);
+          }
+          return json({ error: 'unexpected' }, 404, seq);
+        },
+      } as unknown as import('@imp/core/host/client').ImpClient;
+
+      const host1 = currentFakeDoc.createElement('div');
+      currentFakeDoc.body.appendChild(host1);
+      const ctx1 = makeCtx({ view: 'tasks', task: 't-edge-parked' });
+      const h1 = tasksMod.mountTasksDetail(host1 as unknown as HTMLElement, ctx1.ctx, { client: directClient });
+      await waitTick();
+      await waitTick();
+
+      assert.equal(host1.querySelectorAll('[data-part="decision-policy-grant-badge"]').length, 1);
+      assert.equal(inboxQueries, 0, 'skips redundant fetchTaskCanonicalDecision when detail.canonical_decision is present');
+      assert.equal(legacyInboxGets, 0);
+
+      // Bump decision version behind the drawer's back: expected_version=4 must reject locally with 0 commits,
+      // then the 409 reload refreshes canonical_decision_version to 5 so the next confirm succeeds.
+      decVer = 5;
+      seq += 1;
+      host1.querySelectorAll('[data-action="choose-option"]').find((b) => b.dataset['optionId'] === 'approve')!.click();
+      await waitTick();
+      openedGates.at(-1)!.resolve(true);
+      await waitTick();
+      await waitTick();
+      assert.equal(commits.length, 0, 'stale canonical_decision_version=4 prevented commit against v5');
+
+      host1.querySelectorAll('[data-action="choose-option"]').find((b) => b.dataset['optionId'] === 'approve')!.click();
+      await waitTick();
+      openedGates.at(-1)!.resolve(true);
+      await waitTick();
+      await waitTick();
+      assert.equal(commits.length, 1);
+      assert.deepEqual(commits[0]!['preconditions'], [
+        { NodeVersion: { id: 'inb-edge-g1', expected: 5 } },
+        { NodeVersion: { id: policyId, expected: 3 } },
+      ]);
+      assert.equal(host1.querySelector('[data-part="work-decision-card"]'), null, 'decision card cleared with unchanged task.version');
+      assert.equal(inboxQueries, 0);
+      assert.equal(legacyInboxGets, 0);
+      h1.dispose();
+      ctx1.ac.abort();
+      host1.remove();
+
+      // 3. Legacy drawer: (a) detail.canonical_decision_version is sent as expected_version on POST /respond;
+      //    (b) blocked/parked task with decision.inbox_id and no inbox_for falls through to loadCanonDecision,
+      //    and stale canonInbox clears when a reloaded detail drops the decision (even at the same task.version).
+      let hasFallbackDec = true;
+      let fallbackInboxGets = 0;
+      const respondBodies: Array<Record<string, unknown>> = [];
+      const legacyClient = {
+        directStore: false as const,
+        async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const u = new URL(urlStr, 'http://imp.local');
+          if (u.pathname === '/api/tasks/t-leg-ver') {
+            return json({
+              store_id: 'default',
+              task: { id: 't-leg-ver', title: 'Legacy ver', status: 'todo', priority: 1, version: 1, block_category: 'awaiting_decision' },
+              readiness: { block_category: 'awaiting_decision' },
+              canonical_decision: {
+                decision_id: 'inb-leg-ver', decision_status: 'open', headline: 'Pick one', context: 'Ctx',
+                options: [{ id: 'yes', label: 'Yes', door: 'two_way' }],
+              },
+              canonical_decision_version: 11,
+            });
+          }
+          if (u.pathname === '/api/tasks/t-leg-fb') {
+            return json({
+              store_id: 'default',
+              task: {
+                id: 't-leg-fb', title: 'Fallback task', status: 'blocked', blocked_kind: 'parked', priority: 1, version: 4,
+                ...(hasFallbackDec ? { decision: { inbox_id: 'inb-leg-fb', question: 'Pick?' } } : {}),
+              },
+              readiness: { ready: false, unblocks_count: 2 },
+            });
+          }
+          if (u.pathname === '/api/inbox') {
+            fallbackInboxGets += 1;
+            return json({
+              items: [{
+                id: 'inb-leg-fb', node_version: 6, decision_status: 'open', target_ref: 'node:t-leg-fb',
+                decision_packet: { headline: 'Fallback pick', context: 'Ctx', options: [{ id: 'go', label: 'Go', door: 'two_way' }] },
+              }],
+            });
+          }
+          if (u.pathname.endsWith('/respond')) {
+            respondBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+            if (u.pathname.includes('inb-leg-fb')) hasFallbackDec = false;
+            return json({ ok: true });
+          }
+          return json({ error: 'unexpected' }, 404);
+        },
+      } as unknown as import('@imp/core/host/client').ImpClient;
+
+      const host2 = currentFakeDoc.createElement('div');
+      currentFakeDoc.body.appendChild(host2);
+      const ctx2 = makeCtx({ view: 'tasks', task: 't-leg-ver' });
+      const h2 = tasksMod.mountTasksDetail(host2 as unknown as HTMLElement, ctx2.ctx, { client: legacyClient });
+      await waitTick();
+      await waitTick();
+      assert.equal(fallbackInboxGets, 0);
+      host2.querySelectorAll('[data-action="choose-option"]').find((b) => b.dataset['optionId'] === 'yes')!.click();
+      await waitTick();
+      await waitTick();
+      assert.equal(respondBodies[0]?.['expected_version'], 11);
+      h2.dispose();
+      ctx2.ac.abort();
+      host2.remove();
+
+      const host3 = currentFakeDoc.createElement('div');
+      currentFakeDoc.body.appendChild(host3);
+      const ctx3 = makeCtx({ view: 'tasks', task: 't-leg-fb' });
+      const h3 = tasksMod.mountTasksDetail(host3 as unknown as HTMLElement, ctx3.ctx, { client: legacyClient });
+      await waitTick();
+      await waitTick();
+      assert.equal(fallbackInboxGets, 1, 'decision.inbox_id falls through to loadCanonDecision');
+      assert.ok(host3.querySelector('[data-part="work-decision-card"]'));
+      host3.querySelectorAll('[data-action="choose-option"]').find((b) => b.dataset['optionId'] === 'go')!.click();
+      await waitTick();
+      await waitTick();
+      assert.equal(respondBodies[1]?.['expected_version'], 6);
+      assert.equal(fallbackInboxGets, 1, 'no extra /api/inbox GET after decision dropped');
+      assert.equal(host3.querySelector('[data-part="work-decision-card"]'), null, 'stale canonInbox cleared at unchanged task.version');
+      h3.dispose();
+      ctx3.ac.abort();
+      host3.remove();
+    } finally {
+      if (prevGate) ceRegistry.set('imp-confirm-gate', prevGate);
+      else ceRegistry.delete('imp-confirm-gate');
+    }
+  });
 });

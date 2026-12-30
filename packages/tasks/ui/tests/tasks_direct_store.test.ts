@@ -2490,8 +2490,12 @@ describe('packages/tasks/ui Direct-Store max_body_bytes projection & body_trunca
       { label: 'authenticated:false', principal: undefined, auth: () => json({ authenticated: false, principal: 'human:owner' }), status: 403, code: 'E_PRINCIPAL_UNKNOWN' },
       { label: 'auth agent:*', principal: undefined, auth: () => json({ authenticated: true, principal: 'agent:worker' }), status: 403, code: 'E_FORBIDDEN' },
       { label: 'auth bare', principal: undefined, auth: () => json({ authenticated: true, principal: 'owner' }), status: 403, code: 'E_FORBIDDEN' },
+      { label: 'auth human: a', principal: undefined, auth: () => json({ authenticated: true, principal: 'human: a' }), status: 403, code: 'E_FORBIDDEN' },
+      { label: 'auth human:alice bob', principal: undefined, auth: () => json({ authenticated: true, principal: 'human:alice bob' }), status: 403, code: 'E_FORBIDDEN' },
       { label: 'auth 503', principal: undefined, auth: () => json({ error: 'down' }, 503), status: 403, code: 'E_PRINCIPAL_UNKNOWN' },
       { label: 'cfg agent:worker', principal: 'agent:worker', auth: () => json({ authenticated: true, principal: 'human:owner' }), status: 403, code: 'E_FORBIDDEN' },
+      { label: 'cfg human: a', principal: 'human: a', auth: () => json({ authenticated: true, principal: 'human:owner' }), status: 403, code: 'E_FORBIDDEN' },
+      { label: 'cfg human:alice bob', principal: 'human:alice bob', auth: () => json({ authenticated: true, principal: 'human:owner' }), status: 403, code: 'E_FORBIDDEN' },
     ]) {
       const mock = createMockDirectStore();
       mock.nodes.set('inb-bad', makeGrantDecision('inb-bad', { version: 1 }));
@@ -2516,8 +2520,8 @@ describe('packages/tasks/ui Direct-Store max_body_bytes projection & body_trunca
         bad.label,
       );
       assert.equal(commitAttempts.length, 0, `${bad.label}: 0 commits`);
-      if (bad.principal === 'agent:worker') {
-        assert.equal(seenUrls.some((u) => u.includes('/api/auth/status')), false);
+      if (bad.principal?.includes(':')) {
+        assert.equal(seenUrls.some((u) => u.includes('/api/auth/status')), false, `${bad.label}: no auth probe`);
       }
     }
 
@@ -3177,6 +3181,403 @@ describe('packages/tasks/ui Direct-Store max_body_bytes projection & body_trunca
       .slice(1)
       .map((r) => ((r.body['read'] as Record<string, unknown>)['Snapshot'] as { reads: unknown[] }).reads.length);
     assert.deepEqual(capHydrateReads, [64, 64, 64]);
+  });
+
+  it('hydrates incoming inbox_for canonical decisions on non-terminal task detail with CAS version, ETag updates, and zero extra reads otherwise', async () => {
+    const dcMod = await import('@imp/components/decision_card');
+    const policyId = dcMod.PROTECTED_ROOT_APPROVALS_NODE_ID;
+    const ac = new AbortController();
+
+    const makeDec = (
+      id: string,
+      opts: {
+        readonly targetRef?: string;
+        readonly taskId?: string;
+        readonly status?: string;
+        readonly decisionStatus?: string;
+        readonly tags?: string[];
+        readonly version?: number;
+        readonly updatedAt?: number;
+        readonly withGrant?: boolean;
+        readonly snoozedUntilMs?: number;
+        readonly extraBody?: Record<string, unknown>;
+        readonly extraPacket?: Record<string, unknown>;
+        readonly deleted?: boolean;
+      } = {},
+    ): MockNode & { deleted?: boolean } => ({
+      id,
+      owner: 'agent:lead',
+      tags: opts.tags ?? ['inbox', 'status:pending', 'attention:decision', 'decision:v1'],
+      body: {
+        inbox_kind: 'decision_request',
+        status: opts.status ?? 'pending',
+        attention_reason: 'decision',
+        decision_status: opts.decisionStatus ?? 'open',
+        requested_by: 'agent:lead',
+        target_ref: opts.targetRef ?? `node:${opts.taskId ?? 't-parked'}`,
+        ...(opts.snoozedUntilMs !== undefined ? { snoozed_until_ms: opts.snoozedUntilMs } : {}),
+        metadata: {
+          source: 'swarm.reply',
+          ...(opts.withGrant === false
+            ? {}
+            : {
+                policy_grant: {
+                  task_id: opts.taskId ?? 't-parked',
+                  origin_message_id: 'msg-orig-1',
+                  roots: ['core', 'imp'],
+                  option_id: 'approve',
+                  reason: 'Scoped contract hook',
+                },
+              }),
+        },
+        decision_packet: {
+          headline: `Decision ${id}`,
+          context: 'Approve scoped change.',
+          options: [
+            { id: 'approve', label: 'Approve grant', what_happens_next: 'Unblocks patch.', door: 'one_way' },
+            { id: 'decline', label: 'Decline', door: 'two_way' },
+          ],
+          ...(opts.extraPacket ?? {}),
+        },
+        ...(opts.extraBody ?? {}),
+      },
+      version: opts.version ?? 4,
+      updated_at: opts.updatedAt ?? 10_000,
+      ...(opts.deleted ? { deleted: true } : {}),
+    });
+
+    const isHydrationRead = (body: Record<string, unknown>): boolean => {
+      const reads = ((body['read'] as Record<string, unknown> | undefined)?.['Snapshot'] as { reads?: Array<Record<string, unknown>> } | undefined)?.reads;
+      return Array.isArray(reads) && reads.length > 0 && reads.every((x) => Boolean(x['Node']));
+    };
+
+    // 1. Zero extra reads on a non-decision task with 0 incoming inbox_for edges.
+    {
+      const mock = createMockDirectStore();
+      mock.nodes.set('t-plain', {
+        id: 't-plain', owner: 'agent:worker', tags: ['task', 'status:todo', 'priority:2'],
+        body: { id: 't-plain', title: 'Plain task', status: 'todo', priority: 2 },
+        version: 1, updated_at: 5_000,
+      });
+      const { client, recorded } = wrapStrictProjection(mock.client);
+      const res = await tasksMod.requestTaskDetail(client, 't-plain');
+      assert.equal(recorded.filter((r) => r.path.endsWith('/api/v1/read')).length, 1);
+      assert.equal(recorded.filter((r) => isHydrationRead(r.body)).length, 0);
+      assert.equal(res.parsed.canonical_decision, undefined);
+      assert.equal(res.parsed.canonical_decision_version, undefined);
+      assert.equal(res.parsed.readiness_block_category, undefined);
+      assert.equal(res.parsed.task.block_category, undefined);
+      assert.equal(res.parsed.readiness_ready, true);
+      assert.equal(res.parsed.readiness_unblocks_count, 0);
+    }
+
+    // 2. blocked/parked (open) and todo dep-waiting (clarifying) tasks without body.block_category/decision
+    //    hydrate canonical_decision (+ policy_grant, snoozed_until_ms: 0), version, and awaiting_decision,
+    //    enforce CAS expected_version on confirm, and clear after decide with unchanged task.version.
+    {
+      const mock = createMockDirectStore();
+      mock.nodes.set('t-parked', {
+        id: 't-parked', owner: 'agent:worker', tags: ['task', 'status:blocked', 'parked', 'priority:1'],
+        body: { id: 't-parked', title: 'Parked task', status: 'blocked', blocked_kind: 'parked', parked_reason: 'Needs sign-off', priority: 1 },
+        version: 7, updated_at: 5_000,
+      });
+      mock.nodes.set('t-dep-open', {
+        id: 't-dep-open', owner: 'agent:worker', tags: ['task', 'status:in_progress', 'priority:1'],
+        body: { id: 't-dep-open', title: 'Upstream dep', status: 'in_progress', priority: 1 },
+        version: 1, updated_at: 4_000,
+      });
+      mock.nodes.set('t-todo', {
+        id: 't-todo', owner: 'agent:worker', tags: ['task', 'status:todo', 'priority:1'],
+        body: { id: 't-todo', title: 'Queued task', status: 'todo', priority: 1 },
+        version: 3, updated_at: 5_100,
+      });
+      mock.nodes.set('inb-parked', makeDec('inb-parked', {
+        taskId: 't-parked', targetRef: 'node:msg-ask-1', version: 6, updatedAt: 12_000, snoozedUntilMs: 0,
+      }));
+      mock.nodes.set('inb-todo', makeDec('inb-todo', {
+        taskId: 't-todo', targetRef: 't-todo', decisionStatus: 'clarifying', version: 9, updatedAt: 13_000,
+        withGrant: false, snoozedUntilMs: 0,
+        extraPacket: { policy_grant: { task_id: 't-spoof', origin_message_id: 'msg-spoof', roots: ['core'] } },
+      }));
+      mock.edges.push(
+        { src: 'inb-parked', dst: 'node:t-parked', kind: 'inbox_for', created_at: 12_000 },
+        { src: 't-todo', dst: 'node:t-dep-open', kind: 'depends_on', created_at: 5_100 },
+        { src: 'inb-todo', dst: 'node:t-todo', kind: 'inbox_for', created_at: 13_000 },
+      );
+
+      const commits: Array<Record<string, unknown>> = [];
+      const humanClient = {
+        directStore: { mode: 'direct' as const, storeId: 'default', principal: 'human:owner' },
+        async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (urlStr.includes('/api/v1/commit') && typeof init?.body === 'string') {
+            commits.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return mock.client.fetch(input, init);
+        },
+      };
+      const { client } = wrapStrictProjection(humanClient);
+
+      const parked = await tasksMod.requestTaskDetail(client, 't-parked');
+      assert.equal(parked.parsed.canonical_decision?.decision_id, 'inb-parked');
+      assert.equal(parked.parsed.canonical_decision?.snoozed_until_ms, 0);
+      assert.deepEqual(parked.parsed.canonical_decision?.policy_grant?.roots, ['core', 'imp']);
+      assert.equal(parked.parsed.canonical_decision_version, 6);
+      assert.equal(parked.parsed.readiness_block_category, 'awaiting_decision');
+      assert.equal(parked.parsed.task.block_category, 'awaiting_decision');
+      assert.equal(parked.parsed.readiness_ready, true);
+      assert.equal(parked.parsed.readiness_unblocks_count, 0);
+      // Inbox node must not pollute the task graph.
+      assert.deepEqual(parked.parsed.children, []);
+      assert.deepEqual(parked.parsed.ancestors, []);
+      assert.deepEqual(parked.parsed.relates_to, []);
+      assert.deepEqual(parked.parsed.unblocks, []);
+      assert.deepEqual(parked.parsed.task.depends_on, []);
+
+      const todo = await tasksMod.requestTaskDetail(client, 't-todo');
+      assert.equal(todo.parsed.canonical_decision?.decision_id, 'inb-todo');
+      assert.equal(todo.parsed.canonical_decision?.decision_status, 'clarifying');
+      assert.equal(todo.parsed.canonical_decision?.policy_grant, undefined, 'spoofed packet policy_grant stripped');
+      assert.equal(todo.parsed.canonical_decision?.snoozed_until_ms, 0);
+      assert.equal(todo.parsed.canonical_decision_version, 9);
+      assert.equal(todo.parsed.readiness_block_category, 'awaiting_decision');
+      assert.equal(todo.parsed.task.block_category, 'awaiting_decision');
+      assert.equal(todo.parsed.readiness_ready, true);
+      assert.equal(todo.parsed.readiness_unblocks_count, 0);
+      assert.equal(todo.parsed.task.prerequisites[0]?.id, 't-dep-open');
+      assert.equal(todo.parsed.task.prerequisites[0]?.resolved, false);
+
+      // Confirm using hydrated canonical_decision_version; task.version stays 7 and detail clears.
+      const spec = dcMod.buildCanonicalDecisionAction(
+        parked.parsed.canonical_decision!,
+        { kind: 'choose', option: parked.parsed.canonical_decision!.options[0]! },
+        parked.parsed.canonical_decision_version,
+      );
+      assert.equal(spec.body['expected_version'], 6);
+      await tasksMod.postTaskJson(client, 'POST', spec.path, { ...spec.body }, 'default', ac.signal, undefined, { confirmed: true });
+      assert.deepEqual(commits[0]!['preconditions'], [
+        { NodeVersion: { id: 'inb-parked', expected: 6 } },
+        { NodeVersion: { id: policyId, expected: 0 } },
+      ]);
+      assert.equal(mock.nodes.get('t-parked')!.version, 7);
+
+      const after = await tasksMod.requestTaskDetail(client, 't-parked', undefined, undefined, {
+        etag: parked.etag,
+        cachedRaw: parked.raw,
+      });
+      assert.equal(after.notModified, false);
+      assert.equal(after.parsed.task.version, 7);
+      assert.equal(after.parsed.canonical_decision, undefined);
+      assert.equal(after.parsed.canonical_decision_version, undefined);
+      assert.equal(after.parsed.readiness_block_category, undefined);
+      assert.equal(after.parsed.task.block_category, undefined);
+    }
+
+    // 3. Multiple inbox_for edges: filters stale/non-decision/deleted/truncated/tool_access nodes,
+    //    prefers target_ref === taskId then newest updated_at, and folds inbox updated_at into fallback ETag/304.
+    {
+      const mock = createMockDirectStore();
+      mock.nodes.set('t-multi', {
+        id: 't-multi', owner: 'agent:worker', tags: ['task', 'status:blocked', 'priority:1'],
+        body: { id: 't-multi', title: 'Multi inbox', status: 'blocked', priority: 1 },
+        version: 2, updated_at: 5_000,
+      });
+      const addEdge = (n: MockNode & { deleted?: boolean }) => {
+        mock.nodes.set(n.id, n);
+        mock.edges.push({ src: n.id, dst: 'node:t-multi', kind: 'inbox_for', created_at: 6_000 });
+      };
+      addEdge(makeDec('inb-answered', { taskId: 't-multi', decisionStatus: 'answered', updatedAt: 90_000 }));
+      addEdge(makeDec('inb-cancelled', { taskId: 't-multi', decisionStatus: 'cancelled', updatedAt: 91_000 }));
+      addEdge(makeDec('inb-resolved', { taskId: 't-multi', decisionStatus: 'resolved', updatedAt: 92_000 }));
+      addEdge(makeDec('inb-resolved-flag', { taskId: 't-multi', extraBody: { resolved: true }, updatedAt: 92_500 }));
+      addEdge(makeDec('inb-non-pending', { taskId: 't-multi', status: 'responded', updatedAt: 93_000 }));
+      addEdge(makeDec('inb-tag-responded', { taskId: 't-multi', tags: ['inbox', 'decision:v1', 'status:responded'], updatedAt: 94_000 }));
+      addEdge(makeDec('inb-tag-answered', { taskId: 't-multi', tags: ['inbox', 'decision:v1', 'status:answered'], updatedAt: 94_500 }));
+      addEdge(makeDec('inb-no-v1-tag', { taskId: 't-multi', tags: ['inbox', 'status:pending'], updatedAt: 94_700 }));
+      addEdge(makeDec('inb-tool-access', {
+        taskId: 't-multi',
+        extraBody: { inbox_kind: 'tool_access_request', kind: 'tool_access_request' },
+        updatedAt: 95_000,
+      }));
+      addEdge(makeDec('inb-tool-kind', {
+        taskId: 't-multi',
+        extraBody: { kind: 'tool_access_request' },
+        updatedAt: 95_500,
+      }));
+      addEdge(makeDec('inb-deleted', { taskId: 't-multi', deleted: true, updatedAt: 96_000 }));
+      addEdge(makeDec('inb-trunc', { taskId: 't-multi', updatedAt: 97_000 }));
+      addEdge(makeDec('inb-trunc-inline', { taskId: 't-multi', extraBody: { body_truncated: true }, updatedAt: 97_500 }));
+
+      // Strip server seq headers/fields so ETag exercises fallbackTs (maxHydratedUpdated).
+      const stripSeq = (base: { readonly directStore?: unknown; fetch: (i: RequestInfo | URL, init?: RequestInit) => Promise<Response> }) => ({
+        ...(base.directStore !== undefined ? { directStore: base.directStore } : {}),
+        async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+          const res = await base.fetch(input, init);
+          const data = await res.json() as Record<string, unknown>;
+          const r = data['result'] as Record<string, unknown> | undefined;
+          if (r && r['Snapshot'] && typeof r['Snapshot'] === 'object') {
+            delete (r['Snapshot'] as Record<string, unknown>)['seq'];
+          }
+          return new Response(JSON.stringify(data), { status: res.status, headers: { 'content-type': 'application/json' } });
+        },
+      });
+      const { client: strict } = wrapStrictProjection(mock.client, { forceTruncateIds: new Set(['inb-trunc']) });
+      const noSeqClient = stripSeq(strict);
+
+      // With zero live open decisions, canonical_decision and awaiting_decision are omitted.
+      const noneOpen = await tasksMod.requestTaskDetail(noSeqClient, 't-multi');
+      assert.equal(noneOpen.parsed.canonical_decision, undefined);
+      assert.equal(noneOpen.parsed.canonical_decision_version, undefined);
+      assert.equal(noneOpen.parsed.readiness_block_category, undefined);
+      assert.equal(noneOpen.parsed.task.block_category, undefined);
+      assert.ok(noneOpen.etag?.includes('ts:97500'), `expected inbox updated_at in ETag, got ${noneOpen.etag}`);
+
+      // Add two non-target_ref open decisions (newer wins), then an older target_ref match (target_ref wins),
+      // then a newer target_ref match (newest target_ref wins).
+      addEdge(makeDec('inb-edge-old', { taskId: 't-multi', targetRef: 'node:msg-1', version: 1, updatedAt: 100_000 }));
+      addEdge(makeDec('inb-edge-new', { taskId: 't-multi', targetRef: 'node:msg-2', version: 2, updatedAt: 120_000 }));
+      const edgePick = await tasksMod.requestTaskDetail(noSeqClient, 't-multi');
+      assert.equal(edgePick.parsed.canonical_decision?.decision_id, 'inb-edge-new');
+      assert.equal(edgePick.parsed.canonical_decision_version, 2);
+
+      addEdge(makeDec('inb-tgt-old', { taskId: 't-multi', targetRef: 'node:t-multi', version: 3, updatedAt: 110_000 }));
+      addEdge(makeDec('inb-tgt-new', { taskId: 't-multi', targetRef: 't-multi', version: 5, updatedAt: 115_000 }));
+      const tgtPick = await tasksMod.requestTaskDetail(noSeqClient, 't-multi');
+      assert.equal(tgtPick.parsed.canonical_decision?.decision_id, 'inb-tgt-new');
+      assert.equal(tgtPick.parsed.canonical_decision_version, 5);
+      assert.ok(tgtPick.etag?.includes('ts:120000'));
+
+      // Unchanged -> 304; updating only the inbox node's updated_at busts ETag -> 200.
+      const hit304 = await tasksMod.requestTaskDetail(noSeqClient, 't-multi', undefined, undefined, {
+        etag: tgtPick.etag, cachedRaw: tgtPick.raw, cachedParsed: tgtPick.parsed,
+      });
+      assert.equal(hit304.notModified, true);
+
+      mock.nodes.set('inb-tgt-new', makeDec('inb-tgt-new', {
+        taskId: 't-multi', targetRef: 't-multi', status: 'responded', decisionStatus: 'answered',
+        tags: ['inbox', 'decision:v1', 'status:responded'], version: 6, updatedAt: 130_000,
+      }));
+      const busted = await tasksMod.requestTaskDetail(noSeqClient, 't-multi', undefined, undefined, {
+        etag: tgtPick.etag, cachedRaw: tgtPick.raw, cachedParsed: tgtPick.parsed,
+      });
+      assert.equal(busted.notModified, false);
+      assert.ok(busted.etag?.includes('ts:130000'));
+      assert.equal(busted.parsed.canonical_decision?.decision_id, 'inb-tgt-old');
+
+      // Deleting an inbox node with a newer tombstone updated_at also busts ETag.
+      mock.nodes.set('inb-tgt-old', makeDec('inb-tgt-old', {
+        taskId: 't-multi', targetRef: 'node:t-multi', deleted: true, version: 4, updatedAt: 140_000,
+      }));
+      const afterDel = await tasksMod.requestTaskDetail(noSeqClient, 't-multi', undefined, undefined, {
+        etag: busted.etag, cachedRaw: busted.raw, cachedParsed: busted.parsed,
+      });
+      assert.equal(afterDel.notModified, false);
+      assert.ok(afterDel.etag?.includes('ts:140000'));
+      assert.equal(afterDel.parsed.canonical_decision?.decision_id, 'inb-edge-new');
+    }
+
+    // 4. Terminal tasks skip inbox_for hydration; existing taskJson.block_category is preserved;
+    //    needs_decision hydrates; 192 cap, degraded ETag=null, 401, and abort are enforced.
+    {
+      const mock = createMockDirectStore();
+      for (const st of ['done', 'cancelled', 'archived'] as const) {
+        const tid = `t-${st}`;
+        mock.nodes.set(tid, {
+          id: tid, owner: 'agent:worker', tags: ['task', `status:${st}`, 'priority:2'],
+          body: { id: tid, title: `Task ${st}`, status: st, priority: 2 },
+          version: 2, updated_at: 5_000,
+        });
+        mock.nodes.set(`inb-${st}`, makeDec(`inb-${st}`, { taskId: tid }));
+        mock.edges.push({ src: `inb-${st}`, dst: `node:${tid}`, kind: 'inbox_for', created_at: 6_000 });
+      }
+      mock.nodes.set('t-needs', {
+        id: 't-needs', owner: 'agent:worker', tags: ['task', 'status:needs_decision', 'priority:1'],
+        body: { id: 't-needs', title: 'Needs decision', status: 'needs_decision', priority: 1 },
+        version: 1, updated_at: 5_000,
+      });
+      mock.nodes.set('inb-needs', makeDec('inb-needs', { taskId: 't-needs', version: 2 }));
+      mock.edges.push({ src: 'inb-needs', dst: 'node:t-needs', kind: 'inbox_for', created_at: 6_000 });
+
+      mock.nodes.set('t-preset', {
+        id: 't-preset', owner: 'agent:worker', tags: ['task', 'status:blocked', 'priority:1'],
+        body: { id: 't-preset', title: 'Preset hold', status: 'blocked', block_category: 'held_external', priority: 1 },
+        version: 1, updated_at: 5_000,
+      });
+      mock.nodes.set('inb-preset', makeDec('inb-preset', { taskId: 't-preset', version: 3 }));
+      mock.edges.push({ src: 'inb-preset', dst: 'node:t-preset', kind: 'inbox_for', created_at: 6_000 });
+
+      const { client, recorded } = wrapStrictProjection(mock.client);
+      for (const st of ['done', 'cancelled', 'archived'] as const) {
+        recorded.length = 0;
+        const r = await tasksMod.requestTaskDetail(client, `t-${st}`);
+        assert.equal(recorded.filter((x) => isHydrationRead(x.body)).length, 0, `${st}: 0 hydration reads`);
+        assert.equal(r.parsed.canonical_decision, undefined);
+        assert.equal(r.parsed.canonical_decision_version, undefined);
+        assert.equal(r.parsed.readiness_block_category, undefined);
+        assert.equal(r.parsed.task.block_category, undefined);
+      }
+
+      const needs = await tasksMod.requestTaskDetail(client, 't-needs');
+      assert.equal(needs.parsed.canonical_decision?.decision_id, 'inb-needs');
+      assert.equal(needs.parsed.canonical_decision_version, 2);
+      assert.equal(needs.parsed.readiness_block_category, 'awaiting_decision');
+      assert.equal(needs.parsed.task.block_category, 'awaiting_decision');
+
+      const preset = await tasksMod.requestTaskDetail(client, 't-preset');
+      assert.equal(preset.parsed.canonical_decision?.decision_id, 'inb-preset');
+      assert.equal(preset.parsed.readiness_block_category, 'awaiting_decision');
+      assert.equal(preset.parsed.task.block_category, 'held_external');
+
+      // Transient 500 sets hydrateDegraded (etag: null, no canonical_decision/awaiting_decision); 401 & abort rethrow.
+      const interceptHydrate = (onHydrate: () => Response | never) => ({
+        ...client,
+        async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (urlStr.includes('/api/v1/read') && typeof init?.body === 'string' && isHydrationRead(JSON.parse(init.body) as Record<string, unknown>)) {
+            return onHydrate();
+          }
+          return client.fetch(input, init);
+        },
+      });
+      const degraded = await tasksMod.requestTaskDetail(
+        interceptHydrate(() => new Response(JSON.stringify({ error: 'boom' }), { status: 500 })),
+        't-needs',
+      );
+      assert.equal(degraded.etag, null);
+      assert.equal(degraded.parsed.canonical_decision, undefined);
+      assert.equal(degraded.parsed.readiness_block_category, undefined);
+      assert.equal(degraded.parsed.task.block_category, undefined);
+
+      await assert.rejects(
+        () => tasksMod.requestTaskDetail(
+          interceptHydrate(() => new Response(JSON.stringify({ error: 'unauth' }), { status: 401 })),
+          't-needs',
+        ),
+        (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 401,
+      );
+      const abortAc = new AbortController();
+      await assert.rejects(
+        () => tasksMod.requestTaskDetail(
+          interceptHydrate(() => { abortAc.abort(); throw new DOMException('Aborted', 'AbortError'); }),
+          't-needs',
+          undefined,
+          abortAc.signal,
+        ),
+        (err: unknown) => err instanceof tasksMod.TaskApiError && err.aborted === true,
+      );
+
+      // inbox_for shares the 192-read cap and is not starved by >192 missing task deps.
+      for (let i = 0; i < 210; i += 1) {
+        mock.edges.push({ src: 't-needs', dst: `node:t-missing-dep-${i}`, kind: 'depends_on', created_at: 100 + i });
+      }
+      recorded.length = 0;
+      const capped = await tasksMod.requestTaskDetail(client, 't-needs');
+      const chunkLens = recorded
+        .filter((x) => x.path.endsWith('/api/v1/read') && isHydrationRead(x.body))
+        .map((x) => ((x.body['read'] as Record<string, unknown>)['Snapshot'] as { reads: unknown[] }).reads.length);
+      assert.deepEqual(chunkLens, [64, 64, 64]);
+      assert.equal(capped.parsed.canonical_decision?.decision_id, 'inb-needs');
+    }
   });
 
   it('task-7478: computeTaskSummaryCounts round-trips losslessly with parseNeedsYouCounts/parseStageCounts, excludes hidden/container rows, dedups inbox_for, and collapses halted lanes', () => {

@@ -26,7 +26,7 @@ import {
   PROTECTED_ROOT_APPROVALS_NODE_ID,
   buildCanonicalDecisionRespondCommit, defineDecisionCard, isCanonicalDecision,
   isCanonicalDecisionStoreNode, isDuplicateDecisionText, normalizeDecisionText,
-  parseCanonicalDecisionRespondPath, renderDecisionPacket,
+  parseCanonicalDecisionRespondPath, projectCanonicalDecisionNode, renderDecisionPacket,
 } from '@imp/components/decision_card';
 import type {
   CanonicalDecisionData, DecisionMenuLike, DecisionPacketRow,
@@ -1437,6 +1437,7 @@ export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null 
   const resolvedThreadId = asString(raw['discussion_thread_id'])
     ?? asString(raw['thread_id'])
     ?? resolveTaskDiscussionThreadId({ ...task, activity_thread_id: activityThreadId });
+  const rawCanonVer = raw['canonical_decision_version'];
   return frz({
     store_id: asString(raw['store_id']) ?? 'default',
     task,
@@ -1460,7 +1461,14 @@ export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null 
     ...(readiness && normalizeWorkHoldState(readiness['block_category']) ? { readiness_block_category: normalizeWorkHoldState(readiness['block_category']) } : {}),
     ...(readiness && Array.isArray(readiness['blocking_children']) ? { readiness_blocking_children: asStringList(readiness['blocking_children']) } : {}),
     readiness_unblocks_count: readiness ? asFiniteNumber(readiness['unblocks_count'], 0) : 0,
-    ...(isCanonicalDecision(raw['canonical_decision']) ? { canonical_decision: raw['canonical_decision'] } : {}),
+    ...(isCanonicalDecision(raw['canonical_decision'])
+      ? {
+          canonical_decision: raw['canonical_decision'],
+          ...(typeof rawCanonVer === 'number' && Number.isInteger(rawCanonVer) && rawCanonVer >= 0
+            ? { canonical_decision_version: rawCanonVer }
+            : {}),
+        }
+      : {}),
     nudge_enabled: raw['nudge_enabled'] !== false,
     timeline,
   });
@@ -7866,6 +7874,57 @@ export async function resolveTasksDirectStoreActive(
   return resolveTasksDirectStoreConfig(client, override, storeId, undefined, signal);
 }
 
+const TERMINAL_INBOX_STATUS_TAGS = new Set([
+  'status:responded', 'status:resolved', 'status:cancelled', 'status:canceled',
+  'status:archived', 'status:answered', 'status:done',
+]);
+
+/** Projects an open/clarifying pending canonical decision node while stripping spoofed packet grants and preserving `snoozed_until_ms: 0`. */
+export function projectOpenTaskCanonicalDecision(
+  node: {
+    readonly id: string;
+    readonly owner: string;
+    readonly tags: readonly string[];
+    readonly body: Readonly<Record<string, unknown>>;
+    readonly version: number;
+    readonly deleted?: boolean;
+    readonly outEdges?: readonly { readonly kind: string; readonly dst: string }[];
+  },
+  strictStoreNode = false,
+): CanonicalDecisionData | null {
+  const id = node.id.trim();
+  const b = node.body;
+  if (!id || node.deleted === true || !isObj(b) || b['body_truncated'] === true || b['resolved'] === true) return null;
+  const pkt = b['decision_packet'];
+  if (!isObj(pkt)) return null;
+  if (node.tags.some((t) => TERMINAL_INBOX_STATUS_TAGS.has(t.trim().toLowerCase()))) return null;
+  const kindLc = asStr(b['kind']).trim().toLowerCase();
+  const ikLc = asStr(b['inbox_kind']).trim().toLowerCase();
+  if (kindLc === TASKS_TOOL_ACCESS_KIND || ikLc === TASKS_TOOL_ACCESS_KIND) return null;
+  const st = asStr(b['status']).trim().toLowerCase();
+  if (strictStoreNode) {
+    if (st !== 'pending' || !node.tags.some((t) => t.trim().toLowerCase() === 'decision:v1') || !isCanonicalDecisionStoreNode(node)) return null;
+  } else if (st && st !== 'pending') {
+    return null;
+  }
+  const ds = asStr(b['decision_status']).trim().toLowerCase();
+  if (ds !== 'open' && ds !== 'clarifying') return null;
+  const snzRaw = b['snoozed_until_ms'];
+  const snz = typeof snzRaw === 'number' && Number.isFinite(snzRaw) ? snzRaw : 0;
+  const projected = projectCanonicalDecisionNode(
+    { id, owner: node.owner, tags: node.tags, body: b, version: node.version, ...(node.outEdges ? { outEdges: node.outEdges } : {}) },
+    snz,
+  );
+  if (!projected) return null;
+  const { policy_grant: _ignoredPktGrant, ...pktRest } = pkt;
+  const cand: CanonicalDecisionData = {
+    ...pktRest,
+    ...projected,
+    ...(typeof snzRaw === 'number' ? { snoozed_until_ms: snzRaw } : {}),
+  };
+  return isCanonicalDecision(cand) ? cand : null;
+}
+
 /** Reads pending `inbox` nodes via Direct-Store `/api/v1/query` (`['inbox', 'status:pending']`) when active, or `null` in legacy mode. */
 export async function fetchPendingInboxNodesDirect(
   client: TasksFetchClient,
@@ -8655,7 +8714,7 @@ export function computeTaskSummaryCounts(
   for (const it of inbox) {
     if (asStr(it['status']).trim().toLowerCase() !== 'pending' || it['resolved'] === true) continue;
     const itTags = asStrList(it['tags']).map((x) => x.toLowerCase());
-    if (itTags.some((x) => x === 'status:responded' || x === 'status:resolved' || x === 'status:cancelled' || x === 'status:archived')) continue;
+    if (itTags.some((x) => TERMINAL_INBOX_STATUS_TAGS.has(x))) continue;
     const ds = asStr(it['decision_status']).trim().toLowerCase();
     if (ds !== '' && ds !== 'open' && ds !== 'clarifying') continue;
     const kindLc = asStr(it['kind']).trim().toLowerCase();
@@ -9238,7 +9297,10 @@ async function buildTaskDetailResponseFromStore(
   const presentIds = new Set<string>([taskId]);
   for (const n of baseNodes) presentIds.add(n.id);
 
-  // Collect linked task IDs absent from the newest-500 page and hydrate in bounded Snapshot batches.
+  // Collect incoming inbox_for IDs (non-terminal tasks) and linked task IDs absent from the newest-500 page
+  // and hydrate in bounded Snapshot batches.
+  const targetTerminal = isTerminalStatus(extractTaskStatusFromNode(parsedTarget));
+  const inboxSourceIds = new Set<string>();
   const missingIds: string[] = [];
   const seenMissing = new Set<string>();
   const maybeQueueMissing = (raw: string): void => {
@@ -9247,6 +9309,17 @@ async function buildTaskDetailResponseFromStore(
     seenMissing.add(id);
     missingIds.push(id);
   };
+  if (!targetTerminal) {
+    const inboxEdges = parsedTarget.inEdges
+      .filter((e) => e.kind.toLowerCase() === 'inbox_for')
+      .sort((a, b) => b.created_at - a.created_at);
+    for (const e of inboxEdges) {
+      const id = stripNodePrefix(e.src);
+      if (!id || DIRECT_STORE_NON_NODE_HANDLE_RE.test(id)) continue;
+      inboxSourceIds.add(id);
+      maybeQueueMissing(id);
+    }
+  }
   maybeQueueMissing(asStr(parsedTarget.body['parent_id']));
   for (const d of asStrList(parsedTarget.body['depends_on'])) maybeQueueMissing(d);
   for (const e of parsedTarget.outEdges) {
@@ -9258,6 +9331,7 @@ async function buildTaskDetailResponseFromStore(
   }
 
   const hydratedNodes: StoreRawNode[] = [];
+  const hydratedInboxNodes: StoreRawNode[] = [];
   const deletedNeighborIds = new Set<string>();
   let hydrateSeq: number | null = null;
   let maxHydratedUpdated = 0;
@@ -9281,21 +9355,27 @@ async function buildTaskDetailResponseFromStore(
       hydrateSeq = maxSeqOrNull(hydrateSeq, parseServerSeq(hRes, null), safeSeq(hSnap?.['seq']));
       const hResults = hSnap && Array.isArray(hSnap['results']) ? hSnap['results'] : [];
       for (let j = 0; j < chunk.length; j += 1) {
+        const reqId = chunk[j]!;
         const hit = isObj(hResults[j]) && isObj(hResults[j]!['Node']) ? hResults[j]!['Node'] : null;
         if (!hit) continue;
         if (hit['deleted'] === true) {
-          deletedNeighborIds.add(chunk[j]!);
+          deletedNeighborIds.add(reqId);
+          if (inboxSourceIds.has(reqId)) maxHydratedUpdated = Math.max(maxHydratedUpdated, fin(hit['updated_at']) ?? 0);
           continue;
         }
         const parsed = parseStoreRawNode({ node: hit });
         if (!parsed) continue;
         if (parsed.deleted === true) {
           deletedNeighborIds.add(parsed.id);
+          if (inboxSourceIds.has(parsed.id)) maxHydratedUpdated = Math.max(maxHydratedUpdated, parsed.updated_at);
           continue;
         }
         if (hasTagLc(parsed.tags, 'task')) {
           hydratedNodes.push(parsed);
           maxHydratedUpdated = Math.max(maxHydratedUpdated, parsed.updated_at);
+        } else if (inboxSourceIds.has(parsed.id)) {
+          maxHydratedUpdated = Math.max(maxHydratedUpdated, parsed.updated_at);
+          if (hit['body_truncated'] !== true) hydratedInboxNodes.push(parsed);
         }
       }
     } catch (err) {
@@ -9305,9 +9385,38 @@ async function buildTaskDetailResponseFromStore(
     }
   }
 
+  let linkedCanon: { readonly data: CanonicalDecisionData; readonly version?: number; readonly targetMatch: boolean; readonly updatedAt: number; readonly id: string } | null = null;
+  if (!targetTerminal && hydratedInboxNodes.length > 0) {
+    const bareTaskId = normalizeTaskRefId(taskId) ?? taskId;
+    for (const inb of hydratedInboxNodes) {
+      const data = projectOpenTaskCanonicalDecision(inb, true);
+      if (!data) continue;
+      const targetMatch = normalizeTaskRefId(inb.body['target_ref']) === bareTaskId;
+      if (
+        !linkedCanon
+        || (targetMatch !== linkedCanon.targetMatch && targetMatch)
+        || (targetMatch === linkedCanon.targetMatch && (
+          inb.updated_at > linkedCanon.updatedAt
+          || (inb.updated_at === linkedCanon.updatedAt && inb.id.localeCompare(linkedCanon.id) > 0)
+        ))
+      ) {
+        linkedCanon = {
+          data,
+          ...(Number.isInteger(inb.version) && inb.version >= 0 ? { version: inb.version } : {}),
+          targetMatch,
+          updatedAt: inb.updated_at,
+          id: inb.id,
+        };
+      }
+    }
+  }
+
   const mergedNodes = [...baseNodes, ...hydratedNodes, parsedTarget];
   const idx = buildTaskGraphIndex(mergedNodes);
   const taskJson = storeNodeToTaskJson(parsedTarget, idx, deletedNeighborIds);
+  if (linkedCanon && !normalizeWorkHoldState(taskJson['block_category'])) {
+    taskJson['block_category'] = 'awaiting_decision';
+  }
 
   const threadId = asStr(taskJson['discussion_thread_id'] ?? taskJson['thread_id']).trim();
   const threadMessages: Record<string, unknown>[] = [];
@@ -9410,6 +9519,13 @@ async function buildTaskDetailResponseFromStore(
     thread: threadMessages as unknown as JsonValue,
     activity_thread_id: null,
     activity_thread: [] as unknown as JsonValue,
+    ...(linkedCanon
+      ? {
+          readiness: { block_category: 'awaiting_decision' } as unknown as JsonValue,
+          canonical_decision: linkedCanon.data as unknown as JsonValue,
+          ...(linkedCanon.version !== undefined ? { canonical_decision_version: linkedCanon.version } : {}),
+        }
+      : {}),
     nudge_enabled: true,
     timeline: [] as unknown as JsonValue,
   };
@@ -9697,8 +9813,10 @@ function resolveStableOpMeta(
   return entry;
 }
 
-const isExplicitHumanPrincipal = (p: string): boolean =>
-  p.startsWith('human:') && p.slice(6).trim().length > 0 && !p.slice(6).includes(':');
+const isExplicitHumanPrincipal = (p: string): boolean => {
+  const id = p.startsWith('human:') ? p.slice(6) : '';
+  return id.length > 0 && !id.includes(':') && !/\s/.test(id);
+};
 
 async function resolvePolicyGrantHumanPrincipal(
   client: TasksFetchClient,
@@ -14412,7 +14530,12 @@ export function mountTasksDetail(
   const loadCanonDecision = (t: TaskRow, effStore: string | undefined, force = false): void => {
     const hold = resolveWorkHoldState(t, detail?.readiness_block_category);
     const iid = t.decision?.inbox_id?.trim() ?? '';
-    if ((hold !== 'awaiting_decision' && !iid) || isOffline() || detail?.canonical_decision) return;
+    if (detail?.canonical_decision || (hold !== 'awaiting_decision' && !iid)) {
+      canonAc?.abort(); canonAc = null; canonFetchKey = '';
+      if (canonInbox) { canonInbox = null; render(); }
+      return;
+    }
+    if (isOffline()) return;
     const key = `${effStore ?? ''}\0${t.id}\0${t.version}\0${iid}`;
     if (!force && canonFetchKey === key) return;
     canonFetchKey = key;
@@ -15175,7 +15298,7 @@ export function mountTasksDetail(
     const isShown = (s: string | null | undefined): boolean => Boolean(s && shownHold.some((h) => sameHoldText(s, h)));
     if (!wm) void sharedWorkMod.prefetch().then((m) => { if (m) renderIfActive(); });
     const liveCanon = detail.canonical_decision ?? (canonInbox?.taskId === t.id ? canonInbox.data : null);
-    const liveCanonVer = detail.canonical_decision ? undefined : (canonInbox?.taskId === t.id ? canonInbox.version : undefined);
+    const liveCanonVer = detail.canonical_decision ? detail.canonical_decision_version : (canonInbox?.taskId === t.id ? canonInbox.version : undefined);
     const sid = taskSid(t);
     const sendReply = (reply: string, k: 'ask' | 'decide'): Promise<boolean> => {
       const sv = getSourceView();

@@ -6,9 +6,7 @@ import {
   type DecisionMenuLike,
   createDecisionSnoozeMenu,
   defineDecisionCard,
-  isCanonicalDecision,
   normalizeDecisionText,
-  projectCanonicalDecisionNode,
   renderCanonicalDecisionCard,
   toggleDecisionSnoozeMenu,
 } from '@imp/components/decision_card';
@@ -36,6 +34,7 @@ import {
   mkTaskEl,
   normalizeTaskRefId,
   partitionTaskOrigins,
+  projectOpenTaskCanonicalDecision,
   sameHoldText,
   setTaskInlineMarkdown,
   workHoldLabel,
@@ -735,6 +734,7 @@ export interface TaskDetailPayload {
   readonly readiness_blocking_children?: readonly string[];
   readonly readiness_unblocks_count: number;
   readonly canonical_decision?: CanonicalDecisionData | null;
+  readonly canonical_decision_version?: number;
   readonly nudge_enabled?: boolean;
   readonly timeline: readonly TaskTimelineEvent[];
 }
@@ -1428,25 +1428,10 @@ export async function fetchTaskCanonicalDecision(
     const byGrant = Boolean(bareTaskId && grantTaskId === bareTaskId);
     const rank = byInboxId ? 4 : byTarget ? 3 : byEdge ? 2 : byGrant ? 1 : 0;
     if (rank === 0 || rank < hitRank) continue;
-    const st = trimOpt(it['status']).toLowerCase();
-    if (st && st !== 'pending') continue;
-    const ds = trimOpt(it['decision_status']).toLowerCase();
-    if (ds !== 'open' && ds !== 'clarifying') continue;
-    const snzRaw = it['snoozed_until_ms'];
-    const snz = typeof snzRaw === 'number' && Number.isFinite(snzRaw) ? snzRaw : 0;
-    const projected = projectCanonicalDecisionNode(
-      { id, owner: en.owner, tags: en.tags, body: it, version: en.version ?? 0, outEdges: en.outEdges },
-      snz,
-    );
-    if (!projected) continue;
-    const pkt = it['decision_packet'];
-    const { policy_grant: _ignoredPktGrant, ...pktRest } = pkt;
-    const cand: CanonicalDecisionData = {
-      ...pktRest,
-      ...projected,
-      ...(typeof snzRaw === 'number' ? { snoozed_until_ms: snzRaw } : {}),
-    };
-    if (isCanonicalDecision(cand)) {
+    const cand = projectOpenTaskCanonicalDecision({
+      id, owner: en.owner, tags: en.tags, body: it, version: en.version ?? 0, outEdges: en.outEdges,
+    });
+    if (cand) {
       hit = { data: cand, ...(en.version !== undefined ? { version: en.version } : {}) };
       hitRank = rank;
       if (byInboxId) break;
