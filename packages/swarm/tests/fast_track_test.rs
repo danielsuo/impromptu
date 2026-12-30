@@ -585,8 +585,9 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
         "ui/tests/asset_manifest.json",
         "ui/tests/dist/a.js",
         "ui/dist/dist/a.js",
-        "verifiers/README.md",
-        "verifiers/check.sh",
+        "tools/verify/README.md",
+        "tools/verify/check.sh",
+        "packages/store/verifiers/README.md",
         "systemd/unit.service",
         "ui/scripts/gen_cem.ts",
         "core/README.md",
@@ -613,7 +614,7 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
         "packages/workbench/src/lib.rs",
         "packages/workbench/plugin.toml",
         "packages/workbench/BUILD",
-        "verifiers/check.sh",
+        "tools/verify/check.sh",
         "packages/workbench/ui/hand_written.js",
         "packages/workbench/ui/dist/embedded_assets.in",
         "packages/workbench/ui/dist/custom-elements.json",
@@ -1503,7 +1504,7 @@ async fn dispatcher_fails_closed_to_reviewer_for_ineligible_and_spoofed_cls() {
     provider.set("102", Ok(report("102", HASH_A, vec![file_stat("packages/workbench/BUILD", 1, 0)])));
     provider.set("103", Ok(report("103", HASH_A, vec![file_stat("packages/workbench/plugin.toml", 1, 0)])));
     provider.set("104", Ok(report("104", HASH_A, vec![file_stat("ui/run.sh", 1, 0)])));
-    provider.set("105", Ok(report("105", HASH_A, vec![file_stat("verifiers/README.md", 1, 0)])));
+    provider.set("105", Ok(report("105", HASH_A, vec![file_stat("tools/verify/README.md", 1, 0)])));
     provider.set("106", Ok(report("106", HASH_A, vec![file_stat("ui/../README.md", 1, 0)])));
     provider.set("107", Ok(report("107", HASH_A, vec![file_stat("ui/big.ts", 101, 0)])));
     provider.set("108", Ok(report("108", HASH_A, vec![file_stat("ui/dist/only.js", 4, 0)])));

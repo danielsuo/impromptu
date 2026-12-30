@@ -116,7 +116,7 @@ out-of-process (OOP) plugins:
 5. **Harness provider default-OFF & onboarding completeness:** Every plugin
    declaring `[contracts]` `agent_runtime` or `model_provider` MUST satisfy
    `audit_provider_onboarding` (§2.4), enforced deterministically by
-   `imp/tests/settings_schema_parity_test.rs` and `verifiers/doctor.sh`
+   `imp/tests/settings_schema_parity_test.rs` and `tools/verify/doctor.sh`
    (hard-fail category `provider-onboarding`).
 
 Receipt file format (`state_dir()/setup_receipts.json`, zero secrets):
@@ -473,7 +473,7 @@ snippets in §2.3 are abbreviated schema illustrations.)
 4. **90-day freshness SLA:** `last_verified` is compared against UTC today
    (allowing `+1` day forward tolerance for timezone skew). Stamps older than
    `90` days are flagged `stale` and fail `audit_provider_onboarding`,
-   `imp/tests/settings_schema_parity_test.rs`, and `verifiers/doctor.sh`
+   `imp/tests/settings_schema_parity_test.rs`, and `tools/verify/doctor.sh`
    (downstream overlay manifests are checked by the downstream doctor). To
    refresh a stamp, re-verify the official console/docs URLs, CLI auth
    commands, and key prefix against primary sources before bumping

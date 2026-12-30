@@ -88,8 +88,8 @@ pub(crate) struct HostCommandCtx {
     pub now_ms: i64,
 }
 
-/// Embedded `deploy/cloud/manifest.json` served by `cloud.launch_catalog`.
-pub const EMBEDDED_CLOUD_MANIFEST_JSON: &str = include_str!("../../deploy/cloud/manifest.json");
+/// Embedded `tools/deploy/cloud/manifest.json` served by `cloud.launch_catalog`.
+pub const EMBEDDED_CLOUD_MANIFEST_JSON: &str = include_str!("../../tools/deploy/cloud/manifest.json");
 
 /// All host-level `W3f` / `Cloud C5` `agent_command` operation names registered by [`crate::builtins`].
 pub const HOST_COMMAND_OPS: &[&str] = &[

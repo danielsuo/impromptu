@@ -25,7 +25,7 @@ cross-plugin dependencies.
 > `<imp-composer>`, `<imp-omnibox>`, `<imp-list>`, `<imp-row>`, `<imp-table>`,
 > `<imp-board>`, `<imp-plot>`, `<imp-sparkline>`, `<imp-kpi>`, `<imp-dialog>`,
 > `<imp-drawer>`, `<imp-popup>`, `<imp-confirm-gate>`). Keep shipped
-> `ui/skills/` and `ui-feature-map.md` synced (`verifiers/doctor.sh --strict`
+> `ui/skills/` and `ui-feature-map.md` synced (`tools/verify/doctor.sh --strict`
 > `#11i`).
 
 See [`ui-feature-map.md`](ui-feature-map.md) for the complete module-by-module
@@ -118,7 +118,8 @@ stacked detail at `< 768 px` (see `specs/visual-style.md` §6 and
 
 Lift runtime-latency constraints directly into filenames (one canonical suffix
 per zone, zero dual aliases) so agents see the boundary before opening a file
-and `verifiers/doctor.sh` (`verifiers/_path_guards.py`) enforces it fail-closed
+and `tools/verify/doctor.sh` (`tools/verify/_path_guards.py`) enforces it
+fail-closed
 (ignoring comments, string literals, and strictly test-only `#[cfg(test)]`
 items; downstream verifiers reuse the same helper):
 
@@ -172,23 +173,26 @@ Before writing new UI code, verify:
 ### Verification Commands & Mandatory Headless Chrome CDP Rules
 
 1.  **Every UI feature change** MUST run & pass real headless Chrome CDP tests
-    with `IMP_REQUIRE_CDP=1` (`./verifiers/test.sh --ui` or targeting the owning
-    `ui/tests/*_test.rs` via `./verifiers/test.sh`). Mocked or silently skipped
-    browser passes fail closed (`verifiers/doctor.sh --strict` `#10h`).
+    with `IMP_REQUIRE_CDP=1` (`./tools/verify/test.sh --ui` or targeting the
+    owning
+    `ui/tests/*_test.rs` via `./tools/verify/test.sh`). Mocked or silently
+    skipped
+    browser passes fail closed (`tools/verify/doctor.sh --strict` `#10h`).
 2.  **Every major UI refactor** (touching `ui/theme/`, `ui/core/`,
     `ui/components/`, `ui/static/`, core `ui/src/` routing/shell, or `>= 4` UI
-    files) MUST run & pass `./verifiers/test.sh --full-ui` plus the TypeScript
+    files) MUST run & pass `./tools/verify/test.sh --full-ui` plus the
+    TypeScript
     component/plugin CDP suites (`ui/tests/*.test.ts`,
     `packages/*/ui/tests/*.test.ts`).
 
 ```bash
-./verifiers/verify_ui_fast.sh         # fast <45s inner loop: parallel tsc + TS unit tests + UI-only doctor (0 Rust compile)
-./verifiers/verify_ui_fast.sh --cdp   # fast inner loop + headless Chrome CDP smoke against warm IMP_BIN
+./tools/verify/verify_ui_fast.sh         # fast <45s inner loop: parallel tsc + TS unit tests + UI-only doctor (0 Rust compile)
+./tools/verify/verify_ui_fast.sh --cdp   # fast inner loop + headless Chrome CDP smoke against warm IMP_BIN
 ./ui/scripts/build_frontend.sh --check
-./verifiers/doctor.sh --strict
-./verifiers/test.sh --ui         # feature-scoped fail-closed Chrome CDP (IMP_REQUIRE_CDP=1)
-./verifiers/test.sh --full-ui    # mandatory after major UI/core/component refactors
-./verifiers/pre_push_audit.sh --skip-tests
+./tools/verify/doctor.sh --strict
+./tools/verify/test.sh --ui         # feature-scoped fail-closed Chrome CDP (IMP_REQUIRE_CDP=1)
+./tools/verify/test.sh --full-ui    # mandatory after major UI/core/component refactors
+./tools/verify/pre_push_audit.sh --skip-tests
 ```
 
 ### Mandatory Dev → Main UI Promotion Gate (Ephemeral Pre-Review + Post-Submit Canary)
@@ -202,8 +206,10 @@ post-submit `dev` canary during pre-review work:
     `--bind 127.0.0.1 --port 0` UI server in a fresh temp config/store directory
     (reaped on exit, leaving both `main` and the shared post-submit `dev` canary
     untouched), and confirm `/readyz` + `/healthz` return healthy.
-2.  **Pass automated UI & static gates**: Pass `./verifiers/doctor.sh --strict`,
-    `./verifiers/pre_push_audit.sh --skip-tests`, and `./verifiers/test.sh --ui`
+2.  **Pass automated UI & static gates**: Pass
+    `./tools/verify/doctor.sh --strict`,
+    `./tools/verify/pre_push_audit.sh --skip-tests`, and
+    `./tools/verify/test.sh --ui`
     (or `--full-ui` for shared core/component/chrome changes, with
     `IMP_REQUIRE_CDP=1`).
 3.  **Capture & multimodally inspect screenshots (and motion-only video)**:

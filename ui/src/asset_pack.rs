@@ -678,7 +678,7 @@ pub fn embedded_asset_manifest() -> &'static AssetManifest {
 }
 
 /// Computes the canonical 16-hex SHA-256 `asset_manifest_hash` over sorted `assets` entries
-/// (identical to `verifiers/_js_minify.py::compute_asset_manifest_hash`).
+/// (identical to `tools/verify/_js_minify.py::compute_asset_manifest_hash`).
 pub fn compute_asset_manifest_hash(assets: &BTreeMap<String, AssetManifestEntry>) -> String {
     let mut hasher = Sha256::new();
     for (key, entry) in assets {

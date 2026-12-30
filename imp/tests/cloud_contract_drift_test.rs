@@ -3,7 +3,7 @@
 //! `T-CLOUD-14`, `T-CLOUD-15`).
 //!
 //! Runs 100% offline with zero external interpreters (no `python3` or `node`):
-//! - Verifies `deploy/cloud/` contains zero Rust crates/bytecode and
+//! - Verifies `tools/deploy/cloud/` contains zero Rust crates/bytecode and
 //!   `core/src/state/parity.rs` contains zero I/O imports (`INV-CLOUD-14`).
 //! - Extracts every `imp` CLI invocation from `cloud-init.yaml.tmpl`,
 //!   `systemd/*.service`, and `gcp/launch.sh` and parses each through
@@ -14,7 +14,7 @@
 //!   (`owner_login`, `auto_claim_owner`), `UiConfig` (plus strict key-set
 //!   check), and `UpgradeConfig` (`== UpgradeConfig::cloud_profile()`), plus
 //!   `load_strict_postgres_env_file` and `postgresql-1gib.conf` pool math.
-//! - Verifies 1:1 parity across `deploy/cloud/manifest.json`,
+//! - Verifies 1:1 parity across `tools/deploy/cloud/manifest.json`,
 //!   `EMBEDDED_CLOUD_MANIFEST_JSON`, AWS CloudFormation, GCP Terraform, Azure
 //!   Bicep/ARM, `.github/workflows/release.yml` (including `--format=ustar`),
 //!   and Workbench `packages/workbench/ui/cloud_launcher.ts`
@@ -48,14 +48,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const CLOUD_INIT_REL: &str = "deploy/cloud/cloud-init.yaml.tmpl";
-const MANIFEST_REL: &str = "deploy/cloud/manifest.json";
-const PG_CONF_REL: &str = "deploy/cloud/postgresql-1gib.conf";
-const CFN_REL: &str = "deploy/cloud/aws/cloudformation.yaml";
-const GCP_VARS_REL: &str = "deploy/cloud/gcp/variables.tf";
-const BICEP_REL: &str = "deploy/cloud/azure/main.bicep";
-const ARM_REL: &str = "deploy/cloud/azure/azuredeploy.json";
-const STAGE0_REL: &str = "deploy/cloud/cloud-init-stage0.yaml.tmpl";
+const CLOUD_INIT_REL: &str = "tools/deploy/cloud/cloud-init.yaml.tmpl";
+const MANIFEST_REL: &str = "tools/deploy/cloud/manifest.json";
+const PG_CONF_REL: &str = "tools/deploy/cloud/postgresql-1gib.conf";
+const CFN_REL: &str = "tools/deploy/cloud/aws/cloudformation.yaml";
+const GCP_VARS_REL: &str = "tools/deploy/cloud/gcp/variables.tf";
+const BICEP_REL: &str = "tools/deploy/cloud/azure/main.bicep";
+const ARM_REL: &str = "tools/deploy/cloud/azure/azuredeploy.json";
+const STAGE0_REL: &str = "tools/deploy/cloud/cloud-init-stage0.yaml.tmpl";
 const LAUNCHER_REL: &str = "packages/workbench/ui/cloud_launcher.ts";
 const RELEASE_WF_REL: &str = ".github/workflows/release.yml";
 const AUTH_TOKEN: &str = "c7-drift-test-token-0123456789";
@@ -149,14 +149,14 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn t_cloud_14_deploy_cloud_and_core_parity_purity() {
     let root = repo_root();
     let mut files = Vec::new();
-    walk_files(&root.join("deploy/cloud"), &mut files);
-    assert!(!files.is_empty(), "deploy/cloud/ must not be empty");
+    walk_files(&root.join("tools/deploy/cloud"), &mut files);
+    assert!(!files.is_empty(), "tools/deploy/cloud/ must not be empty");
     for f in &files {
         let name = f.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let ext = f.extension().and_then(|s| s.to_str()).unwrap_or("");
         assert!(
             ext != "rs" && ext != "pyc" && name != "Cargo.toml" && name != "Cargo.lock",
-            "forbidden file in deploy/cloud/ (INV-CLOUD-14): {}",
+            "forbidden file in tools/deploy/cloud/ (INV-CLOUD-14): {}",
             f.display()
         );
     }
@@ -324,10 +324,10 @@ fn t_cloud_15_embedded_imp_cli_invocations_parse() {
     let cloud_init = read_text(&root, CLOUD_INIT_REL);
     let mut cmds = extract_imp_commands(CLOUD_INIT_REL, &cloud_init);
     for rel in [
-        "deploy/cloud/systemd/impromptu.service",
-        "deploy/cloud/systemd/impromptu-backup.service",
-        "deploy/cloud/systemd/impromptu-health.service",
-        "deploy/cloud/gcp/launch.sh",
+        "tools/deploy/cloud/systemd/impromptu.service",
+        "tools/deploy/cloud/systemd/impromptu-backup.service",
+        "tools/deploy/cloud/systemd/impromptu-health.service",
+        "tools/deploy/cloud/gcp/launch.sh",
     ] {
         cmds.extend(extract_imp_commands(rel, &read_text(&root, rel)));
     }
@@ -1368,7 +1368,7 @@ fn t_cloud_15_manifest_templates_release_and_workbench_catalog_parity() {
     let bicep_text = read_text(&root, BICEP_REL);
     let arm_text = read_text(&root, ARM_REL);
     let stage0_text = read_text(&root, STAGE0_REL);
-    let pubkey_bytes = fs::read(root.join("deploy/cloud/release-signing-key.pub")).expect("pubkey");
+    let pubkey_bytes = fs::read(root.join("tools/deploy/cloud/release-signing-key.pub")).expect("pubkey");
 
     assert_eq!(manifest["signing"]["public_key_sha256"], sha256_hex(&pubkey_bytes));
     assert_eq!(manifest["artifacts"]["cloud_init_stage0_sha256"], sha256_hex(stage0_text.as_bytes()));
@@ -1688,8 +1688,8 @@ async fn t_cloud_15_live_ui_and_store_http_routes_and_host_commands_parity() {
 fn t_cloud_16_canary_workflows_oidc_and_hygiene() {
     let root = repo_root();
     let ci_yml = read_text(&root, ".github/workflows/ci.yml");
-    assert!(ci_yml.contains("./verifiers/verify_cloud_templates.sh"));
-    assert!(ci_yml.contains("./verifiers/test.sh"));
+    assert!(ci_yml.contains("./tools/verify/verify_cloud_templates.sh"));
+    assert!(ci_yml.contains("./tools/verify/test.sh"));
 
     for rel in [
         ".github/workflows/cloud-canary.yml",

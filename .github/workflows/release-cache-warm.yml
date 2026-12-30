@@ -63,7 +63,7 @@ jobs:
           toolchain: stable
 
       # Must stay byte-for-byte identical to release.yml's prepare.lock step
-      # (enforced by verifiers/test_install.sh).
+      # (enforced by tools/verify/test_install.sh).
       - name: Lock dependencies & compute version-normalized 3P cache key
         id: lock
         run: |
@@ -365,7 +365,7 @@ jobs:
 
       # Cargo env, MACOSX_DEPLOYMENT_TARGET, and CARGO_CMD must stay in exact
       # parity with release.yml's build-server build step so Cargo fingerprints
-      # and feature unification match 100% (enforced by verifiers/test_install.sh).
+      # and feature unification match 100% (enforced by tools/verify/test_install.sh).
       - name: Build standalone imp server binary
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         env:

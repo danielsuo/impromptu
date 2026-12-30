@@ -949,9 +949,9 @@ async fn run_shell_verify(
 /// protected-root merge approvals (schema mirrored with `packages/services`
 /// `Rbac` to keep plugin crates decoupled).
 pub const PROTECTED_ROOT_APPROVALS_NODE_ID: &str = "policy:flywheel.protected_root_approvals";
-/// Environment variable unlocking pending `core/` (and `imp/`) edits in `verifiers/doctor.sh`.
+/// Environment variable unlocking pending `core/` (and `imp/`) edits in `tools/verify/doctor.sh`.
 pub const ENV_OWNER_APPROVED_CORE: &str = "IMPROMPTU_OWNER_APPROVED_CORE";
-/// Environment variable unlocking strictly pending `imp/` edits in `verifiers/doctor.sh`.
+/// Environment variable unlocking strictly pending `imp/` edits in `tools/verify/doctor.sh`.
 pub const ENV_OWNER_APPROVED_IMP: &str = "IMPROMPTU_OWNER_APPROVED_IMP";
 
 const POLICY_KIND_TAG: &str = "kind:policy";

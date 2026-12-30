@@ -381,10 +381,10 @@ open standards, open-source systems, or published literature:
     source (`0` matches across `core/`, `packages/`, `ui/src/`); and legacy
     `ui/tmux/`, `ui/src/api_windows.rs`, `ui/core/view_spec.ts`, and
     `ui/core/selection_bus` were deleted and are banned from recreation by
-    `verifiers/doctor.sh`.
+    `tools/verify/doctor.sh`.
 
-**Measured static size budgets** (enforced by `verifiers/doctor.sh` using
-`verifiers/_js_minify.py` + `gzip -9`, `mtime=0`):
+**Measured static size budgets** (enforced by `tools/verify/doctor.sh` using
+`tools/verify/_js_minify.py` + `gzip -9`, `mtime=0`):
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -419,7 +419,7 @@ open standards, open-source systems, or published literature:
 | **G7** | **P1 (Arch)** | **Tab-bound UI-drive vs. untyped, dot-rejecting widget actions.** `api_ui_drive.rs` returns `503 E_NO_UI_CLIENT` without a live tab and caps `MAX_UI_DRIVE_BODY_BYTES` at `64 KiB` vs. `MAX_REPLY_BYTES` (`256 KiB`). `webmcp/` and `ImpHost` are unwired in `shell.ts`. `POST /api/plugins/widgets/{plugin}/{kind}/action` has no `instance_id`, untyped `payload`, calls `is_valid_plugin_ident(&kind)` (rejecting `.`, hence every `<plugin>.<name>` kind), and passes `ToolPolicy::default()` instead of configured role policy. `PluginHost` omits `call_rpc_stream` and does not attach `ui/prompt` in `HostBridges`. | `ui/src/api_ui_drive.rs`; `ui/core/webmcp/server.ts`; `ui/src/api_ops.rs`; `core/src/plugin/validate.rs`; `packages/services/src/plugin_host/{mod,lifecycle}.rs`. | M3 |
 | **G8** | **P1 (State)** | **Kind-scoped `local()` collision, blanking `wipe()`, and narrow `plugin_status`.** `wrapCapabilityState` namespaces `local()` by `widget:${req.kind}` (not instance ID), so two instances collide; `widgets.ts` calls `wipe()` on error and *before* `await boot()` on `reload()`. `shell.ts` handles SSE `plugin_status` only to refresh attachment sources. `guardState` requires `rd(['*'])` for `node()`/`edges()`, which `widgets.ts` bans for all `sandboxed` widgets. | `ui/core/widgets.ts`; `ui/core/mount.ts`; `packages/workbench/ui/shell.ts`. | M2 |
 | **G9** | **P1 (Types)** | **Five `DoorClass` definitions & `ui://` overload.** `turn::DoorClass` (3, `snake_case`), `surface_verify::DoorClass` (2, `snake_case`), `surface_verify::UiDoorClass` (3, `kebab-case`), `UiConstructDoor` (2, `snake_case`), and `ui/core/doors.ts` (3, `kebab-case`). Also `ui://` is overloaded between `EmitRouter` and MCP Apps resource URIs. | `packages/turn/src/turn/model.rs`; `ui/src/surface_verify.rs`; `ui/src/ui_construct.rs`; `ui/core/doors.ts`; `ui/src/lib.rs`; `ui/components/frame.ts`. | M1 / M3 |
-| **G10** | **P1 (Budget)** | **Near-zero gzip & `llms.txt` headroom; `0` WebSocket transport.** At audit, `@imp/core` had `39 B` left, `state.js` had `17 B` left, `ui/dist/llms.txt` had `206 B` left, and `WebSocketUpgrade` had `0` hits in `ui/src/`. | `verifiers/doctor.sh`; `ui/scripts/gen_cem.ts`; `ui/src/`. | M1–M4 |
+| **G10** | **P1 (Budget)** | **Near-zero gzip & `llms.txt` headroom; `0` WebSocket transport.** At audit, `@imp/core` had `39 B` left, `state.js` had `17 B` left, `ui/dist/llms.txt` had `206 B` left, and `WebSocketUpgrade` had `0` hits in `ui/src/`. | `tools/verify/doctor.sh`; `ui/scripts/gen_cem.ts`; `ui/src/`. | M1–M4 |
 | **G11** | **P1 (Security / Multi-Human)** | **Single-human prompt, inbox, UI-drive & presence seams.** *(a)* `InputRequest` and `UiPromptRequest` (`deny_unknown_fields`) lack recipient/affordance fields; `request_prompt_via_inbox` hardcodes `handles: ["role:human", "agent:{eff_principal}"]`. *(b)* `handle_post_inbox_respond` omits `HeaderMap` and hardcodes `human_caller()` (`DEFAULT_HUMAN_PRINCIPAL`) without checking recipient/role eligibility (incl. `tool_access_request`); `handle_get_inbox` also omits `HeaderMap`. *(c)* `api_ui_drive.rs` records `TabEntry.principal` and checks attach/remove/reply, yet `UiTabInfo` omits `principal`, `live_tabs()`/`get_clients` returns all tabs, and `dispatch()`/`select_tab()` can auto-select another human's sole visible tab. *(d)* `PresenceLease` and `handle_post_presence` omit `HeaderMap`, `principal`, and surface/paradigm metadata. *(e)* `ActorBody` has no typed surface profile, and `DeviceScope` is binary (`Owner \| ReadOnly`). | `packages/services/src/{input,input_bridge}.rs`; `ui/src/api_inbox.rs`; `packages/store/src/store.rs`; `ui/src/api_ui_drive.rs`; `ui/src/api_presence.rs`; `packages/swarm/src/actors.rs`; `ui/src/device_auth.rs`. | M3 *(M1 if `MultiUser` early)* |
 
 <!-- mdformat on -->
@@ -676,7 +676,7 @@ card), and `lg` (dense detail) — plus a starter template gallery (named
 (`"Tell Impromptu what to change"`).
 
 **Single browser renderer (OD-1):** Rather than resurrecting deleted
-`ui/core/view_spec.ts` (banned by `verifiers/doctor.sh`), `ui/src/` compiles
+`ui/core/view_spec.ts` (banned by `tools/verify/doctor.sh`), `ui/src/` compiles
 verified `ViewSpec -> UiDocument` **in Rust** (`0` added `@imp/core` bytes).
 `ui/core/mount.ts` remains the sole web declarative renderer (enforcing `MODES`
 caps: `inline` `32 KiB / 64 nodes / depth 8 / 4 queries`, `widget`
@@ -1567,8 +1567,8 @@ dashboards and high-craft generation loops remain tracked in §10.2.
     split/migrate `ui/tests/view_spec_and_widget_frame_test.rs` (retain
     `ViewSpec` tests, replace `/widget_frame` checks with `<imp-frame>` parity);
     update `ui/tests/health_probes_test.rs`, `ui/Cargo.toml` (and matching
-    package build targets), and `verifiers/test.sh`; and add a retired-route
-    guard in `verifiers/doctor.sh`.
+    package build targets), and `tools/verify/test.sh`; and add a retired-route
+    guard in `tools/verify/doctor.sh`.
 3.  **Intentionally KEEP fail-closed deny-list entries:** Retain `/widget_frame`
     in `mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift`,
     `mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift`, and

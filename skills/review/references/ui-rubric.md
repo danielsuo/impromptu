@@ -83,7 +83,7 @@ Every violation blocks (`P1`) regardless of total score.
    deep-link/reload + `Escape` unwind (RTL, themes, density), synced
    `aria-expanded`, focus restore, and `0` stuck `inert`/`pointer-events: none`/
    scroll-lock. Require `ui/tests/interaction_roundtrip.ts` and clean
-   `ui-interaction-contract` in `verifiers/doctor.sh`.
+   `ui-interaction-contract` in `tools/verify/doctor.sh`.
 4. **Density & vertical budget** (`specs/visual-style.md` §4.2,
    [`layout-and-craft.md`](../../../ui/skills/design-ui/references/layout-and-craft.md)
    §2): Reject 3–4 stacked lines/row, wrapped headers/toolbars, nested cards,
@@ -150,8 +150,8 @@ multi-column density (`<imp-table>`, `<imp-grid>` small multiples, docked
 ## 5. Adversarial Fixtures, Proof & Scorecard
 
 Open every submitted PNG via `read_file` (`ui/scripts/cdp_capture.ts`,
-`IMP_REQUIRE_CDP=1`). Audit `./verifiers/verify_ui_fast.sh`,
-`./verifiers/doctor.sh --ui-only --strict`, `ui/tests/invariants.test.ts`,
+`IMP_REQUIRE_CDP=1`). Audit `./tools/verify/verify_ui_fast.sh`,
+`./tools/verify/doctor.sh --ui-only --strict`, `ui/tests/invariants.test.ts`,
 `ui/tests/scroll_contract.test.ts`, and `ui/tests/craft_tier_a.ts` receipts as
 applicable.
 

@@ -1,0 +1,562 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Impromptu 1-click Azure Free Tier ARM template (compiled from tools/deploy/cloud/azure/main.bicep).",
+    "source": "tools/deploy/cloud/azure/main.bicep"
+  },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region for all resources."
+      }
+    },
+    "vmName": {
+      "type": "string",
+      "defaultValue": "impromptu",
+      "minLength": 2,
+      "maxLength": 30,
+      "metadata": {
+        "description": "Virtual machine and resource name prefix."
+      }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_B1s",
+      "allowedValues": [
+        "Standard_B1s",
+        "Standard_B2pts_v2",
+        "Standard_B2ats_v2"
+      ],
+      "metadata": {
+        "description": "Free-tier VM size (1 GiB RAM). Standard_B1s is the default; v2 SKUs are provided for regions restricting B1s placement (verify active free-tier eligibility)."
+      }
+    },
+    "osDiskSizeGB": {
+      "type": "int",
+      "defaultValue": 64,
+      "minValue": 30,
+      "maxValue": 64,
+      "metadata": {
+        "description": "OS managed disk size in GiB (64 GiB maps to Azure 12-month free-tier P6 Premium_LRS)."
+      }
+    },
+    "osDiskStorageAccountType": {
+      "type": "string",
+      "defaultValue": "Premium_LRS",
+      "allowedValues": [
+        "Premium_LRS"
+      ],
+      "metadata": {
+        "description": "OS managed disk storage account type. Strictly pinned to Premium_LRS (tier P6) to match Azure 12-month free-tier allowance."
+      }
+    },
+    "osDiskDeleteOption": {
+      "type": "string",
+      "defaultValue": "Detach",
+      "allowedValues": [
+        "Detach",
+        "Delete"
+      ],
+      "metadata": {
+        "description": "OS disk behavior when the VM is deleted (Detach retains /var/lib/impromptu)."
+      }
+    },
+    "postgresMode": {
+      "type": "string",
+      "defaultValue": "local",
+      "allowedValues": [
+        "local",
+        "flexible"
+      ],
+      "metadata": {
+        "description": "PostgreSQL 16 mode: local (tuned PG 16 on VM) or flexible (Free-Tier Standard_B1ms 32 GiB Flexible Server)."
+      }
+    },
+    "flexibleNetworkMode": {
+      "type": "string",
+      "defaultValue": "vm-ip-only",
+      "allowedValues": [
+        "vm-ip-only",
+        "private-vnet"
+      ],
+      "metadata": {
+        "description": "Networking for Flexible Server: vm-ip-only ($0.00/mo, locked to VM /32) or private-vnet (adds ~$0.50/mo Private DNS Zone)."
+      }
+    },
+    "postgresAdminPassword": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Initial bootstrap password for Flexible Server (required only when postgresMode is flexible; rotated on first boot to a fresh 32-byte CSPRNG password in 0600 postgres.env)."
+      }
+    },
+    "tailscaleAuthKey": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional one-off Tailscale auth key. Non-empty selects Mode A (0 public inbound ports); empty selects Mode B (Auto-TLS on 80/443 + one-time pairing link)."
+      }
+    },
+    "tailscaleHostname": {
+      "type": "string",
+      "defaultValue": "imp",
+      "minLength": 1,
+      "maxLength": 32,
+      "metadata": {
+        "description": "Tailscale MagicDNS hostname label for Mode A."
+      }
+    },
+    "tailscaleOwnerLogin": {
+      "type": "string",
+      "defaultValue": "",
+      "maxLength": 254,
+      "metadata": {
+        "description": "Optional exact tailnet login pin for shared/org tailnets."
+      }
+    },
+    "domainName": {
+      "type": "string",
+      "defaultValue": "",
+      "maxLength": 253,
+      "metadata": {
+        "description": "Optional custom domain for Mode B Auto-TLS."
+      }
+    },
+    "budgetAlertEmail": {
+      "type": "string",
+      "defaultValue": "",
+      "maxLength": 254,
+      "metadata": {
+        "description": "Optional email address for a $1.00 USD/month Azure budget alert (80% actual, 100% forecasted)."
+      }
+    },
+    "budgetStartDate": {
+      "type": "string",
+      "defaultValue": "[utcNow('yyyy-MM-01')]",
+      "metadata": {
+        "description": "UTC start date (first day of current month, yyyy-MM-01) for the optional monthly budget."
+      }
+    },
+    "adminPublicKey": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional SSH public key for ARM Linux schema compliance. When empty, a provably keyless SHA-256-derived Ed25519 point is supplied and immediately deleted by cloud-init while sshd is masked and 22/tcp stays closed."
+      }
+    }
+  },
+  "variables": {
+    "releaseTag": "v0.0.1",
+    "releaseBaseUrl": "https://github.com/danielsuo/impromptu/releases",
+    "cloudBundleSha256": "d6cfd421f484cbf47a58f61b4c0ee5123c10303a0b47612e9dc2799ad6e53f81",
+    "cloudInitStage0Template": "#cloud-config\n# Generated by tools/deploy/cloud/render.py from cloud-init.yaml.tmpl (do not edit).\ndisable_root: true\nssh_pwauth: false\npackage_update: false\npackage_upgrade: false\nwrite_files:\n  - path: /etc/impromptu/cloud-provider.env\n    owner: root:root\n    permissions: '0644'\n    content: |\n      IMP_CLOUD_PROVIDER={{IMP_CLOUD_PROVIDER}}\n      IMP_CONNECT_MODE={{IMP_CONNECT_MODE}}\n      IMP_POSTGRES_MODE={{IMP_POSTGRES_MODE}}\n      IMP_PUBLIC_DOMAIN=\n      IMP_EGRESS_CAP_MB={{IMP_EGRESS_CAP_MB}}\n      IMP_EGRESS_CONSERVE={{IMP_EGRESS_CONSERVE}}\n      IMP_FREE_TIER_EXPIRES_MONTHS={{IMP_FREE_TIER_EXPIRES_MONTHS}}\n      IMP_RELEASE_TAG={{IMP_RELEASE_TAG}}\n      IMP_RELEASE_BASE_URL={{IMP_RELEASE_BASE_URL}}\n      IMP_CLOUD_BUNDLE_SHA256={{IMP_CLOUD_BUNDLE_SHA256}}\n      IMP_TS_HOSTNAME={{IMP_TS_HOSTNAME}}\n      IMP_TAILSCALE_OWNER_LOGIN=\n      IMP_DB_HOST={{IMP_DB_HOST}}\n      IMP_DB_PORT={{IMP_DB_PORT}}\n      IMP_DB_NAME={{IMP_DB_NAME}}\n      IMP_DB_USER={{IMP_DB_USER}}\n      IMP_DISK_CLASS={{IMP_DISK_CLASS}}\n      IMP_ADMIN_SSH_KEY_PROVIDED={{IMP_ADMIN_SSH_KEY_PROVIDED}}\n  - path: /run/impromptu-bootstrap/ts.key\n    owner: root:root\n    permissions: '0600'\n    encoding: b64\n    content: \"{{IMP_TS_AUTH_KEY_B64}}\"\n  - path: /run/impromptu-bootstrap/db.pass\n    owner: root:root\n    permissions: '0600'\n    encoding: b64\n    content: \"{{IMP_DB_PASSWORD_B64}}\"\n  - path: /run/impromptu-bootstrap/db.url\n    owner: root:root\n    permissions: '0600'\n    encoding: b64\n    content: \"{{IMP_DATABASE_URL_B64}}\"\n  - path: /run/impromptu-bootstrap/cfn.url\n    owner: root:root\n    permissions: '0600'\n    encoding: b64\n    content: \"{{IMP_CFN_SIGNAL_URL_B64}}\"\n  - path: /run/impromptu-bootstrap/domain.txt\n    owner: root:root\n    permissions: '0600'\n    encoding: b64\n    content: \"{{IMP_PUBLIC_DOMAIN_B64}}\"\n  - path: /run/impromptu-bootstrap/ts-owner.txt\n    owner: root:root\n    permissions: '0600'\n    encoding: b64\n    content: \"{{IMP_TS_OWNER_LOGIN_B64}}\"\n  - path: /etc/impromptu/release-signing-key.pub\n    owner: root:root\n    permissions: '0644'\n    content: |\n      # Impromptu Ed25519 release-signing SPKI public key (specs/cloud.md \u00a72.2, INV-CLOUD-02)\n      # STATUS: UNPROVISIONED\n      #\n      # While unprovisioned, cloud-init and `imp upgrade` strictly fail closed and\n      # refuse to install any release archive. To provision before the first signed\n      # cloud release:\n      #   1. umask 077\n      #   2. openssl genpkey -algorithm ED25519 -out /tmp/imp-release.key\n      #   3. openssl pkey -in /tmp/imp-release.key -pubout -out tools/deploy/cloud/release-signing-key.pub\n      #   4. gh secret set IMP_RELEASE_ED25519_PRIVATE_KEY -R danielsuo/impromptu < /tmp/imp-release.key\n      #   5. shred -u /tmp/imp-release.key\n      #   6. python3 tools/deploy/cloud/render.py\n      #\n      # Replace this entire file with the 3-line RFC 8410 Ed25519 SPKI PEM output from\n      # step 3 (44-byte DER, OID 1.3.101.112). Once pinned, .github/workflows/release.yml\n      # fails closed unless IMP_RELEASE_ED25519_PRIVATE_KEY matches this exact key.\n  - path: /run/impromptu-bootstrap/stage0.sh\n    owner: root:root\n    permissions: '0700'\n    content: |\n      #!/usr/bin/env bash\n      set -euo pipefail\n      set +x\n      umask 077\n\n      ROOT=\"${IMP_STAGE0_ROOT:-}\"\n      BOOT=\"${ROOT}/run/impromptu-bootstrap\"\n      ENV_F=\"${ROOT}/etc/impromptu/cloud-provider.env\"\n      PUB=\"${ROOT}/etc/impromptu/release-signing-key.pub\"\n      BUNDLE=\"cloud-init.bundle.json\"\n\n      die() { printf '[imp-stage0] error: %s\\n' \"$*\" >&2; exit 1; }\n\n      cfn_fail() {\n        [[ -s \"${BOOT}/cfn.url\" ]] || return 0\n        python3 - \"${BOOT}/cfn.url\" \"${BOOT}/cfn-f.json\" \"${BOOT}/cfn-f.cfg\" <<'PY' || return 0\n      import json, pathlib, sys\n      u = pathlib.Path(sys.argv[1]).read_text(encoding=\"utf-8\").strip()\n      if not u.startswith(\"https://\") or any(c in u for c in '\\r\\n\"\\\\'):\n        sys.exit(1)\n      p = {\"Status\": \"FAILURE\", \"Reason\": \"Impromptu stage0 verification failed\", \"UniqueId\": \"workbench_url\", \"Data\": \"\"}\n      pathlib.Path(sys.argv[2]).write_text(json.dumps(p, separators=(\",\", \":\")), encoding=\"utf-8\")\n      pathlib.Path(sys.argv[3]).write_text(f'url = \"{u}\"\\n', encoding=\"utf-8\")\n      PY\n        curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS -X PUT \\\n          -H 'Content-Type:' --data-binary \"@${BOOT}/cfn-f.json\" \\\n          -K \"${BOOT}/cfn-f.cfg\" >/dev/null 2>&1 || true\n      }\n\n      on_exit() {\n        local rc=$?\n        if [[ \"${rc}\" -ne 0 ]]; then\n          cfn_fail\n          if [[ -d \"${BOOT}\" ]]; then\n            find \"${BOOT}\" -type f -exec shred -u {} + 2>/dev/null || true\n            rm -rf \"${BOOT}\"\n          fi\n          chmod 0600 \"${ROOT}\"/var/log/cloud-init*.log 2>/dev/null || true\n        fi\n      }\n      trap on_exit EXIT\n\n      if ! command -v curl >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then\n        (umask 022 && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl openssl)\n      fi\n\n      read_env() {\n        python3 - \"${ENV_F}\" \"$1\" <<'PY'\n      import pathlib, sys\n      for ln in pathlib.Path(sys.argv[1]).read_text(encoding=\"utf-8\").splitlines():\n        if ln.startswith(sys.argv[2] + \"=\"):\n          print(ln.split(\"=\", 1)[1].strip())\n          break\n      PY\n      }\n\n      BASE=\"$(read_env IMP_RELEASE_BASE_URL)\"\n      BASE=\"${BASE%/}\"\n      TAG=\"$(read_env IMP_RELEASE_TAG)\"\n      PIN_SHA=\"$(read_env IMP_CLOUD_BUNDLE_SHA256)\"\n\n      [[ \"${BASE}\" =~ ^https://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/-]*)?$ ]] || die \"invalid release base URL\"\n      [[ \"${TAG}\" =~ ^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$ ]] || die \"invalid release tag\"\n      [[ \"${PIN_SHA}\" =~ ^[0-9a-f]{64}$ ]] || die \"invalid pinned bundle sha256\"\n      [[ -f \"${PUB}\" && ! -L \"${PUB}\" ]] || die \"missing signing public key\"\n      grep -qxF -- '-----BEGIN PUBLIC KEY-----' \"${PUB}\" || die \"signing public key is unprovisioned\"\n\n      openssl pkey -pubin -in \"${PUB}\" -outform DER -out \"${BOOT}/pub.der\" >/dev/null 2>&1 || die \"invalid SPKI key\"\n      python3 - \"${BOOT}/pub.der\" <<'PY' || die \"signing key is not Ed25519 SPKI\"\n      import pathlib, sys\n      d = pathlib.Path(sys.argv[1]).read_bytes()\n      sys.exit(0 if len(d) == 44 and d.startswith(bytes.fromhex(\"302a300506032b6570032100\")) else 1)\n      PY\n\n      DL=\"${BASE}/download/${TAG}\"\n      C=(--proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 2 --retry-delay 2 --max-time 120)\n      curl \"${C[@]}\" -o \"${BOOT}/SHA256SUMS\" \"${DL}/SHA256SUMS\"\n      curl \"${C[@]}\" -o \"${BOOT}/SHA256SUMS.sig\" \"${DL}/SHA256SUMS.sig\"\n      [[ \"$(wc -c < \"${BOOT}/SHA256SUMS.sig\" | tr -d '[:space:]')\" == \"64\" ]] || die \"invalid signature length\"\n      openssl pkeyutl -verify -pubin -inkey \"${PUB}\" -rawin -in \"${BOOT}/SHA256SUMS\" -sigfile \"${BOOT}/SHA256SUMS.sig\" >/dev/null || die \"SHA256SUMS.sig verification failed\"\n\n      grep -qE \"^${PIN_SHA} [ *]cloud-init\\.bundle\\.json$\" \"${BOOT}/SHA256SUMS\" || die \"bundle hash missing or mismatched in signed SHA256SUMS\"\n      curl \"${C[@]}\" -o \"${BOOT}/${BUNDLE}\" \"${DL}/${BUNDLE}\"\n      printf '%s  %s\\n' \"${PIN_SHA}\" \"${BUNDLE}\" > \"${BOOT}/bundle.sha256\"\n      (cd \"${BOOT}\" && sha256sum -c --strict bundle.sha256 >/dev/null) || die \"bundle sha256 mismatch\"\n\n      python3 - \"${BOOT}/${BUNDLE}\" \"${ROOT:-/}\" <<'PY' || die \"bundle unpack rejected\"\n      import json, os, pathlib, sys\n      doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding=\"utf-8\"))\n      root = pathlib.Path(sys.argv[2])\n      if doc.get(\"schema_version\") != 1 or not isinstance(doc.get(\"files\"), list) or not doc[\"files\"]:\n        sys.exit(1)\n      os.umask(0o022)\n      validated = []\n      for item in doc[\"files\"]:\n        p, mode, content = item.get(\"path\", \"\"), item.get(\"permissions\", \"\"), item.get(\"content\")\n        if not isinstance(p, str) or not p.startswith((\"/etc/\", \"/usr/local/libexec/\")):\n          sys.exit(1)\n        if \"..\" in p.split(\"/\") or \"\\\\\" in p or any(ord(c) < 0x20 for c in p):\n          sys.exit(1)\n        if mode not in (\"0600\", \"0644\", \"0755\") or not isinstance(content, str):\n          sys.exit(1)\n        if p == \"/etc/impromptu/release-signing-key.pub\":\n          continue\n        validated.append((root / p.lstrip(\"/\"), int(mode, 8), content))\n      for dst, m, content in validated:\n        if dst.is_symlink():\n          sys.exit(1)\n        dst.parent.mkdir(parents=True, exist_ok=True)\n        tmp = dst.parent / f\".{dst.name}.imp.{os.getpid()}\"\n        tmp.write_text(content, encoding=\"utf-8\")\n        os.chmod(tmp, m)\n        os.replace(tmp, dst)\n      PY\n\n      if [[ \"${IMP_STAGE0_NO_EXEC:-0}\" == \"1\" ]]; then\n        exit 0\n      fi\n      exec \"${ROOT}/usr/local/libexec/impromptu-bootstrap.sh\"\nruncmd:\n  - [\"/run/impromptu-bootstrap/stage0.sh\"]\n",
+    "adminUsername": "impadmin",
+    "discardedNumsSshKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINe60Q/yQH+1Aqhov76/LcsB6NvIGWrfmpj6JwqX+jU4 impromptu-discarded-nums-v1",
+    "hasAdminSshKey": "[not(empty(parameters('adminPublicKey')))]",
+    "effectiveAdminPublicKey": "[if(variables('hasAdminSshKey'), parameters('adminPublicKey'), variables('discardedNumsSshKey'))]",
+    "useTailscale": "[not(empty(parameters('tailscaleAuthKey')))]",
+    "connectMode": "[if(variables('useTailscale'), 'tailscale', 'pairing')]",
+    "useFlexible": "[equals(parameters('postgresMode'), 'flexible')]",
+    "usePrivateVnet": "[and(variables('useFlexible'), equals(parameters('flexibleNetworkMode'), 'private-vnet'))]",
+    "useVmIpFirewall": "[and(variables('useFlexible'), equals(parameters('flexibleNetworkMode'), 'vm-ip-only'))]",
+    "hasBudgetAlert": "[not(empty(parameters('budgetAlertEmail')))]",
+    "imageSku": "[if(equals(parameters('vmSize'), 'Standard_B2pts_v2'), 'server-arm64', 'server')]",
+    "vnetName": "[format('{0}-vnet', parameters('vmName'))]",
+    "vmSubnetName": "imp-vm-subnet",
+    "pgSubnetName": "imp-pg-subnet",
+    "nsgName": "[format('{0}-nsg', parameters('vmName'))]",
+    "publicIpName": "[format('{0}-pip', parameters('vmName'))]",
+    "nicName": "[format('{0}-nic', parameters('vmName'))]",
+    "pgServerName": "[format('imp-pg-{0}', uniqueString(resourceGroup().id, parameters('vmName')))]",
+    "pgPrivateDnsZoneName": "private.postgres.database.azure.com",
+    "pgFqdn": "[if(variables('usePrivateVnet'), format('{0}.{1}', variables('pgServerName'), variables('pgPrivateDnsZoneName')), format('{0}.postgres.database.azure.com', variables('pgServerName')))]",
+    "dbHost": "[if(variables('useFlexible'), variables('pgFqdn'), '')]",
+    "dbPasswordB64": "[if(variables('useFlexible'), base64(parameters('postgresAdminPassword')), '')]",
+    "stage0_01": "[replace(variables('cloudInitStage0Template'), '{{IMP_CLOUD_PROVIDER}}', 'azure')]",
+    "stage0_02": "[replace(variables('stage0_01'), '{{IMP_CONNECT_MODE}}', variables('connectMode'))]",
+    "stage0_03": "[replace(variables('stage0_02'), '{{IMP_POSTGRES_MODE}}', parameters('postgresMode'))]",
+    "stage0_04": "[replace(variables('stage0_03'), '{{IMP_EGRESS_CAP_MB}}', '15360')]",
+    "stage0_05": "[replace(variables('stage0_04'), '{{IMP_EGRESS_CONSERVE}}', 'false')]",
+    "stage0_06": "[replace(variables('stage0_05'), '{{IMP_FREE_TIER_EXPIRES_MONTHS}}', '12')]",
+    "stage0_07": "[replace(variables('stage0_06'), '{{IMP_RELEASE_TAG}}', variables('releaseTag'))]",
+    "stage0_08": "[replace(variables('stage0_07'), '{{IMP_RELEASE_BASE_URL}}', variables('releaseBaseUrl'))]",
+    "stage0_09": "[replace(variables('stage0_08'), '{{IMP_CLOUD_BUNDLE_SHA256}}', variables('cloudBundleSha256'))]",
+    "stage0_10": "[replace(variables('stage0_09'), '{{IMP_TS_HOSTNAME}}', parameters('tailscaleHostname'))]",
+    "stage0_11": "[replace(variables('stage0_10'), '{{IMP_DB_HOST}}', variables('dbHost'))]",
+    "stage0_12": "[replace(variables('stage0_11'), '{{IMP_DB_PORT}}', '5432')]",
+    "stage0_13": "[replace(variables('stage0_12'), '{{IMP_DB_NAME}}', 'impromptu')]",
+    "stage0_14": "[replace(variables('stage0_13'), '{{IMP_DB_USER}}', 'impromptu')]",
+    "stage0_15": "[replace(variables('stage0_14'), '{{IMP_DISK_CLASS}}', 'ssd')]",
+    "stage0_16": "[replace(variables('stage0_15'), '{{IMP_ADMIN_SSH_KEY_PROVIDED}}', if(variables('hasAdminSshKey'), 'true', 'false'))]",
+    "stage0_17": "[replace(variables('stage0_16'), '{{IMP_TS_AUTH_KEY_B64}}', base64(parameters('tailscaleAuthKey')))]",
+    "stage0_18": "[replace(variables('stage0_17'), '{{IMP_DB_PASSWORD_B64}}', variables('dbPasswordB64'))]",
+    "stage0_19": "[replace(variables('stage0_18'), '{{IMP_DATABASE_URL_B64}}', '')]",
+    "stage0_20": "[replace(variables('stage0_19'), '{{IMP_CFN_SIGNAL_URL_B64}}', '')]",
+    "stage0_21": "[replace(variables('stage0_20'), '{{IMP_PUBLIC_DOMAIN_B64}}', base64(parameters('domainName')))]",
+    "renderedCloudInit": "[replace(variables('stage0_21'), '{{IMP_TS_OWNER_LOGIN_B64}}', base64(parameters('tailscaleOwnerLogin')))]",
+    "pairingSecurityRules": [
+      {
+        "name": "AllowHttpAcme",
+        "properties": {
+          "priority": 100,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "sourcePortRange": "*",
+          "destinationPortRange": "80",
+          "sourceAddressPrefix": "*",
+          "destinationAddressPrefix": "*",
+          "description": "ACME HTTP-01 and 308 redirect to HTTPS"
+        }
+      },
+      {
+        "name": "AllowHttps",
+        "properties": {
+          "priority": 110,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "sourcePortRange": "*",
+          "destinationPortRange": "443",
+          "sourceAddressPrefix": "*",
+          "destinationAddressPrefix": "*",
+          "description": "Caddy Auto-TLS HTTPS"
+        }
+      }
+    ],
+    "baseSubnets": [
+      {
+        "name": "[variables('vmSubnetName')]",
+        "properties": {
+          "addressPrefix": "10.42.1.0/24",
+          "networkSecurityGroup": {
+            "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"
+          }
+        }
+      }
+    ],
+    "pgDelegatedSubnets": [
+      {
+        "name": "[variables('pgSubnetName')]",
+        "properties": {
+          "addressPrefix": "10.42.2.0/24",
+          "delegations": [
+            {
+              "name": "postgres-flexible-delegation",
+              "properties": {
+                "serviceName": "Microsoft.DBforPostgreSQL/flexibleServers"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2024-01-01",
+      "name": "[variables('nsgName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "securityRules": "[if(variables('useTailscale'), createArray(), variables('pairingSecurityRules'))]"
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2024-01-01",
+      "name": "[variables('vnetName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "10.42.0.0/16"
+          ]
+        },
+        "subnets": "[if(variables('usePrivateVnet'), concat(variables('baseSubnets'), variables('pgDelegatedSubnets')), variables('baseSubnets'))]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2024-01-01",
+      "name": "[variables('publicIpName')]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard",
+        "tier": "Regional"
+      },
+      "properties": {
+        "publicIPAllocationMethod": "Static",
+        "publicIPAddressVersion": "IPv4"
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2024-01-01",
+      "name": "[variables('nicName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "networkSecurityGroup": {
+          "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"
+        },
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetName'), variables('vmSubnetName'))]"
+              },
+              "publicIPAddress": {
+                "id": "[resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName'))]"
+              }
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]",
+        "[resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('usePrivateVnet')]",
+      "type": "Microsoft.Network/privateDnsZones",
+      "apiVersion": "2020-06-01",
+      "name": "[variables('pgPrivateDnsZoneName')]",
+      "location": "global"
+    },
+    {
+      "condition": "[variables('usePrivateVnet')]",
+      "type": "Microsoft.Network/privateDnsZones/virtualNetworkLinks",
+      "apiVersion": "2020-06-01",
+      "name": "[format('{0}/{1}-pg-dns-link', variables('pgPrivateDnsZoneName'), parameters('vmName'))]",
+      "location": "global",
+      "properties": {
+        "registrationEnabled": false,
+        "virtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/privateDnsZones', variables('pgPrivateDnsZoneName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useFlexible')]",
+      "type": "Microsoft.DBforPostgreSQL/flexibleServers",
+      "apiVersion": "2024-08-01",
+      "name": "[variables('pgServerName')]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard_B1ms",
+        "tier": "Burstable"
+      },
+      "properties": {
+        "createMode": "Default",
+        "version": "16",
+        "administratorLogin": "impromptu",
+        "administratorLoginPassword": "[parameters('postgresAdminPassword')]",
+        "authConfig": {
+          "activeDirectoryAuth": "Disabled",
+          "passwordAuth": "Enabled"
+        },
+        "storage": {
+          "storageSizeGB": 32,
+          "autoGrow": "Disabled"
+        },
+        "backup": {
+          "backupRetentionDays": 7,
+          "geoRedundantBackup": "Disabled"
+        },
+        "highAvailability": {
+          "mode": "Disabled"
+        },
+        "network": "[if(variables('usePrivateVnet'), createObject('publicNetworkAccess', 'Disabled', 'delegatedSubnetResourceId', resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetName'), variables('pgSubnetName')), 'privateDnsZoneArmResourceId', resourceId('Microsoft.Network/privateDnsZones', variables('pgPrivateDnsZoneName'))), createObject('publicNetworkAccess', 'Enabled'))]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/privateDnsZones/virtualNetworkLinks', variables('pgPrivateDnsZoneName'), format('{0}-pg-dns-link', parameters('vmName')))]",
+        "[resourceId('Microsoft.Network/privateDnsZones', variables('pgPrivateDnsZoneName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useFlexible')]",
+      "type": "Microsoft.DBforPostgreSQL/flexibleServers/configurations",
+      "apiVersion": "2024-08-01",
+      "name": "[format('{0}/{1}', variables('pgServerName'), 'password_encryption')]",
+      "properties": {
+        "value": "scram-sha-256",
+        "source": "user-override"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgServerName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useFlexible')]",
+      "type": "Microsoft.DBforPostgreSQL/flexibleServers/configurations",
+      "apiVersion": "2024-08-01",
+      "name": "[format('{0}/{1}', variables('pgServerName'), 'require_secure_transport')]",
+      "properties": {
+        "value": "on",
+        "source": "user-override"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgServerName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useFlexible')]",
+      "type": "Microsoft.DBforPostgreSQL/flexibleServers/databases",
+      "apiVersion": "2024-08-01",
+      "name": "[format('{0}/{1}', variables('pgServerName'), 'impromptu')]",
+      "properties": {
+        "charset": "UTF8",
+        "collation": "C.UTF-8"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgServerName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useVmIpFirewall')]",
+      "type": "Microsoft.DBforPostgreSQL/flexibleServers/firewallRules",
+      "apiVersion": "2024-08-01",
+      "name": "[format('{0}/{1}', variables('pgServerName'), 'allow-impromptu-vm-only')]",
+      "properties": {
+        "startIpAddress": "[reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2024-01-01').ipAddress]",
+        "endIpAddress": "[reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2024-01-01').ipAddress]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgServerName'))]",
+        "[resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2024-03-01",
+      "name": "[parameters('vmName')]",
+      "location": "[parameters('location')]",
+      "tags": {
+        "impromptu-disk-tier": "P6",
+        "impromptu-connect-mode": "[variables('connectMode')]",
+        "impromptu-postgres-mode": "[parameters('postgresMode')]"
+      },
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[parameters('vmName')]",
+          "adminUsername": "[variables('adminUsername')]",
+          "customData": "[base64(variables('renderedCloudInit'))]",
+          "linuxConfiguration": {
+            "disablePasswordAuthentication": true,
+            "ssh": {
+              "publicKeys": [
+                {
+                  "path": "[format('/home/{0}/.ssh/authorized_keys', variables('adminUsername'))]",
+                  "keyData": "[variables('effectiveAdminPublicKey')]"
+                }
+              ]
+            }
+          }
+        },
+        "storageProfile": {
+          "imageReference": {
+            "publisher": "Canonical",
+            "offer": "ubuntu-24_04-lts-gen2",
+            "sku": "[variables('imageSku')]",
+            "version": "latest"
+          },
+          "osDisk": {
+            "name": "[format('{0}-osdisk', parameters('vmName'))]",
+            "createOption": "FromImage",
+            "caching": "ReadWrite",
+            "diskSizeGB": "[parameters('osDiskSizeGB')]",
+            "deleteOption": "[parameters('osDiskDeleteOption')]",
+            "managedDisk": {
+              "storageAccountType": "[parameters('osDiskStorageAccountType')]"
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', variables('nicName'))]"
+            }
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkInterfaces', variables('nicName'))]",
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers/databases', variables('pgServerName'), 'impromptu')]",
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers/firewallRules', variables('pgServerName'), 'allow-impromptu-vm-only')]",
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers/configurations', variables('pgServerName'), 'password_encryption')]",
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers/configurations', variables('pgServerName'), 'require_secure_transport')]",
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgServerName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('hasBudgetAlert')]",
+      "type": "Microsoft.Consumption/budgets",
+      "apiVersion": "2023-11-01",
+      "name": "[format('{0}-free-tier-1usd', parameters('vmName'))]",
+      "properties": {
+        "category": "Cost",
+        "amount": 1,
+        "timeGrain": "Monthly",
+        "timePeriod": {
+          "startDate": "[parameters('budgetStartDate')]"
+        },
+        "notifications": {
+          "actual_80": {
+            "enabled": true,
+            "operator": "GreaterThan",
+            "threshold": 80,
+            "thresholdType": "Actual",
+            "contactEmails": [
+              "[parameters('budgetAlertEmail')]"
+            ]
+          },
+          "forecasted_100": {
+            "enabled": true,
+            "operator": "GreaterThan",
+            "threshold": 100,
+            "thresholdType": "Forecasted",
+            "contactEmails": [
+              "[parameters('budgetAlertEmail')]"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "workbenchUrl": {
+      "type": "string",
+      "value": "[if(variables('useTailscale'), format('https://{0}.<tailnet>.ts.net', parameters('tailscaleHostname')), format('az vm run-command invoke --resource-group {0} --name {1} --command-id RunShellScript --scripts \"if [ -s /run/impromptu-pairing/pairing_url ]; then cat /run/impromptu-pairing/pairing_url && shred -u /run/impromptu-pairing/pairing_url; else sudo -u imp /var/lib/impromptu/slots/current/bin/imp pair --cloud-bootstrap --regenerate --config /var/lib/impromptu/config/config.toml; fi\"', resourceGroup().name, parameters('vmName')))]"
+    },
+    "connectMode": {
+      "type": "string",
+      "value": "[variables('connectMode')]"
+    },
+    "postgresMode": {
+      "type": "string",
+      "value": "[parameters('postgresMode')]"
+    },
+    "freeTierNotice": {
+      "type": "string",
+      "value": "Free for 1 always-on instance per eligible account (12 months from Azure Free Account signup; 64 GiB P6 Premium_LRS disk; verify active eligibility in Azure Cost Management). Opt-in private-vnet adds ~$0.50/mo for a Private DNS Zone. Delete the resource group to remove all resources."
+    }
+  }
+}

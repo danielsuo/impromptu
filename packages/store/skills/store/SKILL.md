@@ -25,7 +25,7 @@ live symbol inventory, `METHOD_STORE_*` surface map, and backend roster.
 1.  **Contract-first, zero-SQLite leaf**: `packages/store/` stays `default = []`
     (`0` `rusqlite`, `0` `clap`, `0` domain/policy schemas, `0` UI helpers).
     Its `src/` file set is frozen by `FROZEN_STORE_SRC_FILES` in
-    `verifiers/doctor.sh`.
+    `tools/verify/doctor.sh`.
 2.  **No silent default fallbacks**: Every `StoreBackend` method (including
     defaulted ones) must be explicitly overridden or listed with
     `kind = "delegate" | "na"` and a concrete `reason` in
@@ -159,8 +159,8 @@ or any `[contracts] store = 1` plugin, reject (`verdict = "changes"`) on:
 ## 5. Verification Commands
 
 ```bash
-./verifiers/doctor.sh --strict
-python3 verifiers/doctor_gates_test.py
+./tools/verify/doctor.sh --strict
+python3 tools/verify/doctor_gates_test.py
 ./packages/store/verifiers/verify.sh
 ./packages/postgres_store/verifiers/verify.sh
 # With a live PostgreSQL instance (isolated schema/scope per test):
@@ -168,6 +168,6 @@ IMP_TEST_POSTGRES_URL="postgres://..." \
   ./packages/postgres_store/verifiers/verify.sh
 ```
 
-Note: `verifiers/doctor.sh` enforces `store-contract-parity` as a hard-fail
+Note: `tools/verify/doctor.sh` enforces `store-contract-parity` as a hard-fail
 gate (even under `STRICT_ARCH=0`) and checks all paths cited in this skill via
 `docs-skill-paths`.

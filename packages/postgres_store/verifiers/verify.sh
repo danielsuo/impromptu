@@ -18,9 +18,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${PLUGIN_DIR}/../.." && pwd)"
 PKG="impromptu_postgres_store"
-if [[ -f "${REPO_ROOT}/verifiers/_cargo_env.sh" ]]; then
-  # shellcheck source=../../../verifiers/_cargo_env.sh
-  source "${REPO_ROOT}/verifiers/_cargo_env.sh"
+if [[ -f "${REPO_ROOT}/tools/verify/_cargo_env.sh" ]]; then
+  # shellcheck source=../../../tools/verify/_cargo_env.sh
+  source "${REPO_ROOT}/tools/verify/_cargo_env.sh"
   scope_cargo_target_dir "${REPO_ROOT}"
 fi
 
@@ -124,16 +124,16 @@ if grep -Eq '\b(rusqlite|libsqlite3-sys|openssl-sys|openssl|pq-sys) v' <<<"${dep
 fi
 printf 'dependency audit OK (pure-Rust, 0 rusqlite/libsqlite3-sys/openssl)\n'
 
-if [[ -x "${REPO_ROOT}/verifiers/doctor.sh" ]]; then
-  if ! doctor_out="$(bash "${REPO_ROOT}/verifiers/doctor.sh" --root "${REPO_ROOT}" --strict --skip-build-fe 2>&1)"; then
+if [[ -x "${REPO_ROOT}/tools/verify/doctor.sh" ]]; then
+  if ! doctor_out="$(bash "${REPO_ROOT}/tools/verify/doctor.sh" --root "${REPO_ROOT}" --strict --skip-build-fe 2>&1)"; then
     printf '%s\n' "${doctor_out}" >&2
-    fail "verifiers/doctor.sh --strict failed"
+    fail "tools/verify/doctor.sh --strict failed"
   fi
   printf 'repository doctor (incl. store-contract-parity) OK\n'
 fi
 
-if [[ -x "${REPO_ROOT}/verifiers/pre_push_audit.sh" ]]; then
-  "${REPO_ROOT}/verifiers/pre_push_audit.sh" --fast >/dev/null
+if [[ -x "${REPO_ROOT}/tools/verify/pre_push_audit.sh" ]]; then
+  "${REPO_ROOT}/tools/verify/pre_push_audit.sh" --fast >/dev/null
   printf 'repository OSS pre-push audit OK\n'
 fi
 

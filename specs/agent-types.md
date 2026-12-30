@@ -348,7 +348,8 @@ impromptu/
     └── prompt.md                 #   personal tone/priorities (optional append)
 ```
 
-**Strict bundle-isolation rule (enforced in `verifiers/doctor.sh`):** `core/`,
+**Strict bundle-isolation rule (enforced in `tools/verify/doctor.sh`):**
+`core/`,
 `imp/`, `packages/`, and `ui/` must **never** import or reference `agents/*`.
 Sibling bundles (`agents/cos/` and `agents/dev/`) must **never** import each
 other's `packages/` or private `agents/`. OSS `agents/*` must stay 100% free of
@@ -869,7 +870,7 @@ tokens spent when nothing changed or breached a threshold):
         -   `approved -> landed -> promoted` (submit/merge wait, staging/canary
             latency, rollback or retry rate)
         -   `tokens / steps / cost` outliers and `2x` repeated reviewer catches
-            eligible to shift left into `verifiers/doctor.sh`.
+            eligible to shift left into `tools/verify/doctor.sh`.
     -   Stage 2 (`cos/workflow-auditor`, `oneshot` `proc://`, `main` **ro**
         token, **no** `cos` private Store): invoked only when a stage regresses,
         exceeds a configured budget, or `>= N` (default `5`) changes landed
@@ -1004,7 +1005,7 @@ slices.
 | **M0.3** | `packages/store/`, `packages/swarm/src/{process.rs,spawn/,actor_bridge/}` | `proc`/`stdio` `env_clear()` + `env_passthrough` allowlist + trust-domain lattice check; `rpc_server.rs` auth on `store/read`, `store/try_read_table`, `store/watch`; `open_sibling` allowlist; v2 caveat HMAC tokens (`ro`/`rw`, `read_tags_deny`, `exp_ms`); `mirror_children = false`. Security tests prove a `ro` worker cannot read `visibility:owner_only`, open sibling DBs, mutate, or inherit parent secrets. | M1.1 |
 | **M0.4** | `packages/swarm/src/spawn/`, `imp/src/wiring/` *(protected `imp/`)* | `InprocContextFactory` (`mode = "fresh"`), `executor = "task" \| "thread"`, same-trust-domain guard, plus `actor-v1` external-process contract test using a tiny non-`imp` script. *(Also fix stale "17" -> "20" comment in `imp/src/builtins.rs`.)* | Optional for M1 |
 | **M0.5** | `packages/cron/` | IANA `timezone`, `quiet_hours`, `non_overlapping` lease, `mode = "paced"` + `quiet_streak` backoff, `inactivity_pause_days`, shell-free `probe_rpc` pre-filter hook, and explicit `store` alias for `cron_trigger` nodes. Deterministic fake-clock tests incl. DST and 7d pause/resume. | M1.2 |
-| **M1.1** | `agents/cos/`, `packages/knowledge/` (explicit `store` alias), `verifiers/doctor.sh` | `agents/cos/{README.md,config.toml,prompt.md,skills/}` + dual-Store `[deploy.cos]` (separate `0700` dir/socket/secret for `cos`, `main` attached, `fs`/`shell` off) + `doctor.sh` check forbidding `core`/`imp`/`plugins`/`ui` -> `agents/*` and cross-bundle imports. | M1.2, M1.3 |
+| **M1.1** | `agents/cos/`, `packages/knowledge/` (explicit `store` alias), `tools/verify/doctor.sh` | `agents/cos/{README.md,config.toml,prompt.md,skills/}` + dual-Store `[deploy.cos]` (separate `0700` dir/socket/secret for `cos`, `main` attached, `fs`/`shell` off) + `doctor.sh` check forbidding `core`/`imp`/`plugins`/`ui` -> `agents/*` and cross-bundle imports. | M1.2, M1.3 |
 | **M1.2** | `agents/cos/plugins/cos_pulse/`, `agents/cos/agents/pulse-scanner/` | OOP `cos_pulse` plugin: ephemeral run token, `pulse_{list,add,update,close,snooze}`, hard caps, `30s` reconciliation against `main` `pulse` threads, append-only `cos.reaction` log, FIFO feedback delta, deterministic dismissal suppression, and `preference` Knowledge distillation. | M1.4 |
 | **M1.3** | `agents/cos/plugins/workflow_metrics/`, `agents/cos/agents/workflow-auditor/` | Deterministic stage-by-stage `p50`/`p90` cycle-time extractor (1h overlap dedup cursor) + `work-hygiene` sweep (stall vs queued wait, shared `30m`/`60m` cooldowns) + `oneshot` `main`-`ro` `cos/workflow-auditor` emitting `<= 3` previewable/undoable proposals. Replay test against synthetic `StoreEvent` fixtures. | M1.4 |
 | **M1.4** | `agents/cos/ui/`, `ui/` (bundle asset mount) | After M1.2–M1.3 dogfooding: mount active-deployment bundle `ui/{panes,windows}/` and ship the first verified Tier-2 `pulse.view.json` (open flags, waiting decisions, workflow proposals with approve/dismiss/undo). | M2+ |

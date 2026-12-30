@@ -8,4 +8,4 @@ REPO_ROOT="$(cd "${PLUGIN_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 cargo clippy -p impromptu_codex --all-targets -- -D warnings
 cargo test -p impromptu_codex
-bash "${REPO_ROOT}/verifiers/doctor.sh" --strict
+bash "${REPO_ROOT}/tools/verify/doctor.sh" --strict

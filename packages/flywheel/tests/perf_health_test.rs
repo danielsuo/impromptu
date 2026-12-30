@@ -565,8 +565,8 @@ fn cycle_time_sqlite_and_store_api_parity_and_missing_siblings() {
     let mem_tr = mem.open_sibling("traces.db").expect("sib").expect("some");
     mem_tr.ensure_record_table::<TestTraceRow>().expect("ensure tr");
     let calls = [
-        ("c1", "bash verifiers/doctor.sh --strict", 100_000i64),
-        ("c2", "bash verifiers/pre_push_audit.sh --fast", 200_000),
+        ("c1", "bash tools/verify/doctor.sh --strict", 100_000i64),
+        ("c2", "bash tools/verify/pre_push_audit.sh --fast", 200_000),
         ("c3", "custom-ci test //pkg:all", 100_000),
         ("c4", "ls -la", 100_000),
     ];
@@ -1706,7 +1706,7 @@ fn cycle_time_remote_store_telemetry_and_traces_sidecar_and_sqlite_parity() {
         )
         .expect("traces schema");
     for (id, cmd_str, ms, offset) in [
-        ("c1", "./verifiers/doctor.sh --changed-only", 40_000_u64, 20 * MIN_MS),
+        ("c1", "./tools/verify/doctor.sh --changed-only", 40_000_u64, 20 * MIN_MS),
         ("c2", "ls -la", 60_000_u64, 15 * MIN_MS),
     ] {
         let call_payload = json!({
@@ -2392,8 +2392,8 @@ fn w4_3a_normal_deps_and_tape_rpc_trace_window_and_absent_table() {
     .expect("agent_traces schema");
     let ts = BASE_NOW_MS - HOUR_MS;
     for (seq, id, cmd, ms) in [
-        (1i64, "old", "bash verifiers/doctor.sh --strict", 90_000i64),
-        (3i64, "new", "bash verifiers/pre_push_audit.sh --changed-only", 40_000i64),
+        (1i64, "old", "bash tools/verify/doctor.sh --strict", 90_000i64),
+        (3i64, "new", "bash tools/verify/pre_push_audit.sh --changed-only", 40_000i64),
     ] {
         let call_p = json!({
             "id": id,
@@ -2544,7 +2544,7 @@ fn tape_rpc_readonly_query_never_creates_or_truncates_trajectory_jsonl() {
     for (kind, payload, ts) in [
         (
             "tool.call",
-            json!({"id":"pre","name":"run_shell_command","args":{"command":"verifiers/doctor.sh"}}),
+            json!({"id":"pre","name":"run_shell_command","args":{"command":"tools/verify/doctor.sh"}}),
             old_ts,
         ),
         (
@@ -2571,7 +2571,7 @@ fn tape_rpc_readonly_query_never_creates_or_truncates_trajectory_jsonl() {
     tr.execute(
         "INSERT INTO agent_traces (agent_id, turn, step, kind, payload, created_at) VALUES ('w1', 1, 1, 'tool.call', ?1, ?2)",
         params![
-            json!({"id":"live","name":"run_shell_command","args":{"command":"./verifiers/doctor.sh --strict"}}).to_string(),
+            json!({"id":"live","name":"run_shell_command","args":{"command":"./tools/verify/doctor.sh --strict"}}).to_string(),
             in_ts + 100
         ],
     )
@@ -3047,7 +3047,7 @@ fn cycle_time_remote_store_path_none_and_per_agent_traces_sidecars() {
 
     write_test_traces_db(
         &root_sidecar,
-        &[("call-1", "./verifiers/doctor.sh --changed-only", 40_000, BASE_NOW_MS - 20 * MIN_MS)],
+        &[("call-1", "./tools/verify/doctor.sh --changed-only", 40_000, BASE_NOW_MS - 20 * MIN_MS)],
         BASE_NOW_MS - 15 * MIN_MS,
     );
     write_test_traces_db(
@@ -3240,7 +3240,7 @@ fn cycle_time_remote_traces_edge_cases_isolation_confinement_wal_caps_and_resili
     // + agent_w2_b (other hash, huge 500s doctor.sh that MUST be excluded).
     write_test_traces_db(
         &root_a,
-        &[("call-1", "./verifiers/doctor.sh --changed-only", 40_000, BASE_NOW_MS - 30 * MIN_MS)],
+        &[("call-1", "./tools/verify/doctor.sh --changed-only", 40_000, BASE_NOW_MS - 30 * MIN_MS)],
         BASE_NOW_MS - 20 * MIN_MS,
     );
     write_test_traces_db(
@@ -3250,7 +3250,7 @@ fn cycle_time_remote_traces_edge_cases_isolation_confinement_wal_caps_and_resili
     );
     write_test_traces_db(
         &agent_w2_b,
-        &[("call-b", "./verifiers/doctor.sh --strict", 500_000, BASE_NOW_MS - 15 * MIN_MS)],
+        &[("call-b", "./tools/verify/doctor.sh --strict", 500_000, BASE_NOW_MS - 15 * MIN_MS)],
         BASE_NOW_MS - 5 * MIN_MS,
     );
 
@@ -3264,7 +3264,7 @@ fn cycle_time_remote_traces_edge_cases_isolation_confinement_wal_caps_and_resili
         .join("traces.db");
     write_test_traces_db(
         &outside_agent_db,
-        &[("sym-dir", "./verifiers/doctor.sh --strict", 900_000, BASE_NOW_MS - 5 * MIN_MS)],
+        &[("sym-dir", "./tools/verify/doctor.sh --strict", 900_000, BASE_NOW_MS - 5 * MIN_MS)],
         BASE_NOW_MS - MIN_MS,
     );
     std::os::unix::fs::symlink(outside.path(), state_dir.path().join("agents/sym-agent"))
@@ -3354,7 +3354,7 @@ fn cycle_time_remote_traces_edge_cases_isolation_confinement_wal_caps_and_resili
             .execute(
                 "INSERT INTO agent_traces (kind, payload, created_at) VALUES ('tool.call', ?1, ?2)",
                 params![
-                    json!({"id": "orphan", "name": "run_shell_command", "args": {"command": "./verifiers/doctor.sh"}}).to_string(),
+                    json!({"id": "orphan", "name": "run_shell_command", "args": {"command": "./tools/verify/doctor.sh"}}).to_string(),
                     BASE_NOW_MS - 12 * MIN_MS
                 ],
             )
@@ -3709,7 +3709,7 @@ fn cycle_time_traces_gate_on_effective_multi_user_and_memoize_probe() {
     let trace_rows = [
         (
             "call-1",
-            "./verifiers/doctor.sh --changed-only",
+            "./tools/verify/doctor.sh --changed-only",
             40_000,
             BASE_NOW_MS - 30 * MIN_MS,
         ),

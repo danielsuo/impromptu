@@ -662,10 +662,7 @@ pub fn classify_change_path_area(path: &str) -> Option<&'static str> {
         return Some("Skills");
     }
     if low.starts_with(".github/")
-        || low.starts_with("verifiers/")
-        || low.starts_with("scripts/")
-        || low.starts_with("deploy/")
-        || low.starts_with("eval/")
+        || low.starts_with("tools/")
         || low == "install.sh"
     {
         return Some("CI");

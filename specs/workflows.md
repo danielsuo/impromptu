@@ -12,7 +12,8 @@ wrapped in skills) calling `imp run` / `impromptu::spawn`.**
 
 `impromptu/` separates `core/` (event microkernel + pure slot ABI contracts),
 `packages/` (`packages/*`), `imp/` (`impromptu` + `imp`), `ui/` (`impromptu_ui`
-static PWA host exposed via `imp ui`), and `eval/` (`impromptu_eval` + `eval`).
+static PWA host exposed via `imp ui`), and `tools/eval/` (`impromptu_eval` +
+`eval`).
 Multi-step workflows, DAGs, and verification pipelines are **not** built into
 `imp/`—there is no `workflow/` crate, workflow DSL, `workflow` CLI binary, or
 `verify` crate inside `imp/`. Workflows compose externally above `imp/` as

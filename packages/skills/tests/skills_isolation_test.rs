@@ -50,7 +50,7 @@ fn pure_isolation_helpers_respect_boundaries_prefixes_and_verifier_args() {
     );
 
     // Multi-crate Rust workspace: member `Cargo.toml` (no `[workspace]`) must NOT stop climb
-    // before finding parent workspace `skills/` and `verifiers/`.
+    // before finding parent workspace `skills/` and `tools/verify/`.
     let repo = tmp.path().join("repo");
     let member_sub = repo.join("packages/skills/src");
     std::fs::create_dir_all(&member_sub).unwrap();
@@ -59,9 +59,9 @@ fn pure_isolation_helpers_respect_boundaries_prefixes_and_verifier_args() {
         "root-skill",
         "---\nname: root-skill\ndescription: Root\n---\nOK",
     );
-    std::fs::create_dir_all(repo.join("verifiers")).unwrap();
+    std::fs::create_dir_all(repo.join("tools/verify")).unwrap();
     std::fs::write(
-        repo.join("verifiers/doctor.sh"),
+        repo.join("tools/verify/doctor.sh"),
         "#!/usr/bin/env bash\nexit 0\n",
     )
     .unwrap();
@@ -111,14 +111,14 @@ fn pure_isolation_helpers_respect_boundaries_prefixes_and_verifier_args() {
             home.join(".config/impromptu/verifiers/missing.sh")
                 .display()
         ),
-        "./verifiers/compile.sh --quiet".to_string(),
+        "./tools/verify/compile.sh --quiet".to_string(),
     ];
     sanitize_verifiers_for_workspace_with_roots(&mut verifiers, Some(&repo), true, &roots);
     assert_eq!(
         verifiers,
         vec![
-            format!("{} --strict", repo.join("verifiers/doctor.sh").display()),
-            "./verifiers/compile.sh --quiet".to_string(),
+            format!("{} --strict", repo.join("tools/verify/doctor.sh").display()),
+            "./tools/verify/compile.sh --quiet".to_string(),
         ]
     );
 }
@@ -141,9 +141,9 @@ async fn isolated_workspace_blocks_host_global_config_skills_agents_and_verifier
     let home = tmp.path().join("home");
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(ws.join(".git")).unwrap();
-    std::fs::create_dir_all(ws.join("verifiers")).unwrap();
+    std::fs::create_dir_all(ws.join("tools/verify")).unwrap();
     std::fs::write(
-        ws.join("verifiers/doctor.sh"),
+        ws.join("tools/verify/doctor.sh"),
         "#!/usr/bin/env bash\nexit 0\n",
     )
     .unwrap();
@@ -283,7 +283,7 @@ async fn isolated_workspace_blocks_host_global_config_skills_agents_and_verifier
         global_only_sk.verifiers,
         vec![format!(
             "{} --strict",
-            ws.join("verifiers/doctor.sh").display()
+            ws.join("tools/verify/doctor.sh").display()
         )]
     );
 }

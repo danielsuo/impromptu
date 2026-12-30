@@ -382,10 +382,10 @@ describe('M3-C <imp-table> pure sort, resize, TSV, and QueryCompleteness', () =>
       'gallery fixtures must never ship in production asset_manifest.json',
     );
 
-    // Per-module <= 10 KiB stripped-gz gate using the exact verifiers/_js_minify.py stripper from doctor.sh #10g.
+    // Per-module <= 10 KiB stripped-gz gate using the exact tools/verify/_js_minify.py stripper from doctor.sh #10g.
     const rels = ['components/dist/tabs.js', 'components/dist/table.js', 'components/tabs.css', 'components/table.css'];
     for (const rel of rels) assert.ok(existsSync(resolve(UI_DIR, rel)), `missing ${rel}`);
-    const verifierDir = resolve(UI_DIR, '..', 'verifiers');
+    const verifierDir = resolve(UI_DIR, '..', 'tools', 'verify');
     const sizes = JSON.parse(
       execFileSync(
         'python3',

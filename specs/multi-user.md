@@ -146,7 +146,7 @@ All three supported deployments compose the same primitives:
     is an authenticated principal; `[ui].allow_unauthenticated` is forbidden
     when `TenancyMode::MultiUser` is active.
 -   **No runtime edits in this slice:** `0 LOC` in `core/`, `imp/`, `packages/`,
-    `ui/`, `mobile/`, and `verifiers/`.
+    `ui/`, `mobile/`, and `tools/verify/`.
 
 ### 1.3 MECE Boundaries With Sibling Specifications
 
@@ -2209,7 +2209,8 @@ multi-store mounts right after `M2.2`).
     Linked workbenches). \
     *Owns:* `ui/src/api_presence.rs`, `packages/swarm/ui/agents.ts`,
     `packages/workbench/ui/{mentions,omnibox,settings}.ts`. \
-    *Oracle:* Roundtrip CDP + bundle-ratchet test (`verifiers/perf_ratchet.sh`
+    *Oracle:* Roundtrip CDP + bundle-ratchet test
+    (`tools/verify/perf_ratchet.sh`
     stays green; `0` cross-space mention leak in both `All spaces` and filtered
     modes; `Share...` copies only confirmed artifact with secrets redacted;
     Create -> Invite -> Join -> Attach `ro` -> Remove end-to-end).

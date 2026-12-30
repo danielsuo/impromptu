@@ -196,8 +196,8 @@ change:
     `impromptu-flywheel ui-fast` (isolated `127.0.0.1:0` UI build, checks, and
     CDP
     capture for pure-UI diffs; `packages/flywheel/README.md`),
-    `./verifiers/doctor.sh --strict`, scoped `./verifiers/compile.sh` and
-    `./verifiers/test.sh`, and `./verifiers/pre_push_audit.sh --fast`.
+    `./tools/verify/doctor.sh --strict`, scoped `./tools/verify/compile.sh` and
+    `./tools/verify/test.sh`, and `./tools/verify/pre_push_audit.sh --fast`.
 -   Treat personal-stack passes as exploratory only. Because a `user` layer can
     hide dependencies on local config, sibling overrides, or a personal `Store`,
     upstream submission always re-verifies in a clean workspace (§3).
@@ -236,7 +236,7 @@ Both paths follow the same five-step graduation lifecycle:
     [`code-style.md`](code-style.md) §2.2).
 2.  **Verify & stage cleanly:** Run diff-scoped checks against the clean
     workspace (never the full personal stack) via `[flywheel.verify]`
-    (`fast_cmd`, `test_cmd`) and `verifiers/` (`doctor.sh --strict`, scaled
+    (`fast_cmd`, `test_cmd`) and `tools/verify/` (`doctor.sh --strict`, scaled
     `compile.sh` / `test.sh`, and `pre_push_audit.sh --fast` or `--skip-tests`;
     see [`code-style.md`](code-style.md) §5.4 and
     [`flywheel-publish.md`](flywheel-publish.md) §4). For UI or server changes,
@@ -334,7 +334,8 @@ Both paths follow the same five-step graduation lifecycle:
     GitHub Issues only)?
 7.  **Plain-VCS escape hatch & protected-root proposals:** Should `flywheel` be
     the recommended fast path while still accepting plain Git PRs or manual CLs
-    that clear the same `verifiers/` and review gates? Should changes touching
+    that clear the same `tools/verify/` and review gates? Should changes
+    touching
     protected roots (`core/`, `imp/`) require a `specs/` draft before coding?
 8.  **Graduation to a root `CONTRIBUTING.md`:** Once these decisions settle,
     should we add a concise, shipped-behavior-only root `CONTRIBUTING.md` (per

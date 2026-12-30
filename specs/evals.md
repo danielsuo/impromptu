@@ -8,15 +8,17 @@ updated: 2026-12-30
 # Evaluations & Benchmarking
 
 Human-gated benchmarks, regression suites, rework-efficiency telemetry, and
-eval-bundle hygiene under `eval/` (paired with the One-Way Reliability Ratchet
+eval-bundle hygiene under `tools/eval/` (paired with the One-Way Reliability
+Ratchet
 in [`reliability.md`](reliability.md)).
 
 --------------------------------------------------------------------------------
 
 ## Evaluations (`Requires human thinking`)
 
--   **`[P0]` Harness & multi-agent triad regression suites (`eval/`)**: Define
-    the canonical release-gating regression benchmark over `eval/`
+-   **`[P0]` Harness & multi-agent triad regression suites (`tools/eval/`)**:
+    Define
+    the canonical release-gating regression benchmark over `tools/eval/`
     (`tasks × candidates × trials` sparse grid with SHA-256 `spec_hash`
     immutability and paired-intersection `eval compare`) covering single-agent
     (`imp run`) and 3-agent `Store` triad (`lead` + `worker` + `reviewer`)
@@ -36,7 +38,7 @@ in [`reliability.md`](reliability.md)).
     `tokens_cached`, `tokens_out`, `cost_usd`, `turns`, and wall time alongside
     `eval compaction-bench`.
 -   **`[P0]` Swarm performance, ways-of-working & rework-efficiency evaluation
-    (`eval/`, `packages/swarm/`)**: Continuously measure and audit how the
+    (`tools/eval/`, `packages/swarm/`)**: Continuously measure and audit how the
     multi-agent swarm operates in practice — turning operational telemetry and
     before/after workflow ablations into repeatable evals (pairing measurement
     here with enforcement policy under [`swarm-and-pm.md`](swarm-and-pm.md)):
@@ -66,9 +68,11 @@ in [`reliability.md`](reliability.md)).
         verification latency, and ongoing fleet waste (unmerged approved
         backlog, idle worker/model-tier capacity, and leaked background or test
         processes).
--   **`[P1]` Ongoing & one-off experiment design (`eval/`, `packages/swarm/`)**:
+-   **`[P1]` Ongoing & one-off experiment design (`tools/eval/`,
+    `packages/swarm/`)**:
     Define how to set up, run, and interpret both ongoing and one-off
-    experiments over the `eval/` harness and multi-agent swarms (building on
+    experiments over the `tools/eval/` harness and multi-agent swarms (building
+    on
     `eval run`, `eval grid`, `eval compare`, and `eval telemetry` without
     duplicating the release-gating suites above):
     -   *Ongoing experiments (continuous / scheduled / regression)*: Decide
@@ -103,9 +107,11 @@ in [`reliability.md`](reliability.md)).
         conventions for experiment specs, `results.jsonl`, and
         `<trial_dir>/trajectory.jsonl`.
 -   **`[P1]` Two-tier eval verdicts: binary `1.0` CI `gates` vs. bounded
-    `{ min, max }` `scorers` (`eval/`)** *(Source: Mastra eval gates/verdicts)*:
-    Extend `TASK.md` frontmatter and `EvalRecord` (`eval/src/lib.rs`,
-    `eval/src/report.rs`) to split deterministic binary `1.0` pass/fail `gates`
+    `{ min, max }` `scorers` (`tools/eval/`)** *(Source: Mastra eval
+    gates/verdicts)*:
+    Extend `TASK.md` frontmatter and `EvalRecord` (`tools/eval/src/lib.rs`,
+    `tools/eval/src/report.rs`) to split deterministic binary `1.0` pass/fail
+    `gates`
     (compilation, tests, lint/audit exit codes) from bounded `{ min, max }`
     continuous or rubric `scorers` (`passed | scored | failed`), deciding how
     `eval report` and `eval compare` aggregate multi-metric scores,

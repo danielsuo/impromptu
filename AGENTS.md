@@ -21,8 +21,8 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
 - **Protected roots** (`core/`, `imp/`): Never edit without explicit owner
   sign-off (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
 -   **OSS purity**: Keep OSS trees (`core/`, `packages/`, `imp/`, `ui/`,
-    `eval/`,
-    `skills/`, `specs/`, `verifiers/`, `AGENTS.md`) 100% free of internal
+    `tools/eval/`,
+    `skills/`, `specs/`, `tools/verify/`, `AGENTS.md`) 100% free of internal
     hostnames, monorepo/workstation paths, personal handles, and secrets; place
     vendor adapters in an isolated downstream directory.
 
@@ -33,7 +33,7 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     workspaces; fast inner-loop verify + scoped tests -> immediate draft upload
     -> 30s self-diff audit -> risk-tiered single-pass `1/1` review (zero
     duplicate passing runs, never block on P2/P3 nits; `2x` reviewer catches
-    shift left into `verifiers/doctor.sh`) -> `MergeTrain` / `PromoteTrain`
+    shift left into `tools/verify/doctor.sh`) -> `MergeTrain` / `PromoteTrain`
     verified submit, stage/canary check, and atomic promote to main -> close
     `done` with verified landed revision -> automatic ephemeral worker, clean
     workspace (preserving dirty), and scratch-dir cleanup.
@@ -83,18 +83,18 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     contract lives in `packages/flywheel/skills/flywheel/SKILL.md` (with
     `packages/flywheel/skills/flywheel/references/`).
 -   Risk-tiered verification gates (never advance on `exit != 0`; reuse pooled
-    per-toolchain `CARGO_TARGET_DIR` via `verifiers/_cargo_env.sh` with
+    per-toolchain `CARGO_TARGET_DIR` via `tools/verify/_cargo_env.sh` with
     `CARGO_INCREMENTAL=0`, never fresh `/tmp` target dirs):
     -   *Worker inner loop (scoped Rust/UI/doc/skill slices)*:
-        `./verifiers/doctor.sh --changed-only`,
-        `./verifiers/pre_push_audit.sh --changed-only`, primary-toolchain
+        `./tools/verify/doctor.sh --changed-only`,
+        `./tools/verify/pre_push_audit.sh --changed-only`, primary-toolchain
         (`RUSTUP_TOOLCHAIN=1.101.0`) `cargo clippy --all-targets -- -D warnings`
         on touched crates (never `--lib --test` alone; catches `#[cfg(test)]`),
         and diff-scoped tests (plus `ui/tests/invariants.test.ts` + live
-        dev-stage check on UI diffs; `./verifiers/test.sh --fast` for
+        dev-stage check on UI diffs; `./tools/verify/test.sh --fast` for
         docs/skills-only changes).
     -   *Merge-train, OSS-push, CI & full pre-push gate*:
-        `./verifiers/doctor.sh --strict`, `./verifiers/compile.sh` (plus
+        `./tools/verify/doctor.sh --strict`, `./tools/verify/compile.sh` (plus
         secondary-toolchain `+1.93.0` compatibility clippy once in the OSS
-        gate), affected/full `./verifiers/test.sh`, and
-        `./verifiers/pre_push_audit.sh --skip-tests`.
+        gate), affected/full `./tools/verify/test.sh`, and
+        `./tools/verify/pre_push_audit.sh --skip-tests`.

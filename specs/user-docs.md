@@ -84,7 +84,7 @@ the content cleanly:
 | 1 | `README.md` | Front door: mental model, quickstart, core use cases, workspace map, and pointers (kept crisp, not a manual) | Repo root |
 | 2 | CLI `--help`, `imp inspect`, `imp pkg` | Task-time flag/subcommand usage, live config provenance, schema dumps, and side-effect-free dry runs | `clap` defs in `imp/src/cli/` and runtime schemas |
 | 3 | In-app / Workbench help (`ui/`, `packages/workbench/ui/`) | Empty states, omnibox/command hints, `Settings -> Plugins & Skills` descriptions, inline config help, and onboarding cues | `plugin.toml`, `schemars::JsonSchema`, UI copy |
-| 4 | Per-directory `README.md`s | Concise crate/module guides (`core/`, `packages/`, `imp/`, `ui/`, `eval/`, `verifiers/`, `skills/`) for authors and contributors | Co-located with each directory |
+| 4 | Per-directory `README.md`s | Concise crate/module guides (`core/`, `packages/`, `imp/`, `ui/`, `tools/eval/`, `tools/verify/`, `skills/`) for authors and contributors | Co-located with each directory |
 | 5 | Dedicated user-docs surface / site *(deferred)* | Multi-page onboarding, tutorials, how-to guides, troubleshooting, and searchable generated reference | Added only after hitting the graduation trigger below |
 
 <!-- mdformat on -->
@@ -101,7 +101,7 @@ depth immediately:
     or layout in a `user` `[[stack]]` layer).
 -   **How-to guides:** Goal-focused recipes (provider routing, multi-agent
     workflows, permissions and trust, remote access/mobile pairing, upgrading
-    and rolling back, authoring a `plugin.toml` plugin, running `eval/`).
+    and rolling back, authoring a `plugin.toml` plugin, running `tools/eval/`).
 -   **Reference (generated first):** CLI commands/flags, `config.toml` and
     `plugin.toml` schemas, `[[stack]]` merge rules, RPC/HTTP endpoints, and
     `@imp/{theme,core,components}` APIs (reusing `ui/dist/custom-elements.json`
@@ -118,7 +118,7 @@ directory/site once external self-hosters or plugin authors need multi-step
 tutorials, versioned guides, or searchable reference that would bloat
 `README.md`.
 
-When added, enforce deterministic hygiene in `verifiers/`: zero dead relative
+When added, enforce deterministic hygiene in `tools/verify/`: zero dead relative
 links, schema/CLI reference regenerated or diff-checked against source, runnable
 quickstart/config snippets checked where cheap, and full OSS-purity scanning.
 

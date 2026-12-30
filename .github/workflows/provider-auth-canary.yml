@@ -15,7 +15,7 @@ name: Provider Auth Canary
 #      user_code or loopback redirect_uri+state with child-PGID listener or OOB
 #      prompt) within 15 s, and reaps the entire child PGID within 2 s.
 #   3. Always uploads the sanitized `report.json` artifact, includes an updated
-#      candidate `deploy/cloud/provider-cli-lock.json` only on green (zero
+#      candidate `tools/deploy/cloud/provider-cli-lock.json` only on green (zero
 #      findings), and opens/updates a deduplicated `provider-auth-drift` GitHub
 #      Issue with sanitized diagnostics on any drift.
 
@@ -185,7 +185,7 @@ jobs:
           provider_filter = os.environ.get("PROVIDER_FILTER", "all")
           dry_start = os.environ.get("DRY_START", "true") == "true"
 
-          lock = json.loads((repo / "deploy/cloud/provider-cli-lock.json").read_text(encoding="utf-8"))
+          lock = json.loads((repo / "tools/deploy/cloud/provider-cli-lock.json").read_text(encoding="utf-8"))
           ansi_re = re.compile(r"\x1b(?:\[[0-9;?]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
           url_re = re.compile(r"https://[^\s<>\"'`]+")
           code_re = re.compile(r"\b[A-Z0-9]{3,6}-[A-Z0-9]{3,6}\b")

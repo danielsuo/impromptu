@@ -193,7 +193,7 @@ async fn sub_threshold_and_shift_left_false_stay_silent_then_propose_once_idempo
     assert_eq!(p2.count, 2);
     assert!(!p2.auto_accepted);
     assert!(p2.task_id.is_none());
-    assert_eq!(p2.target_paths, vec!["verifiers/doctor.sh", "eval/"]);
+    assert_eq!(p2.target_paths, vec!["tools/verify/doctor.sh", "tools/eval/"]);
 
     let bindings = load_all_bindings(&store).unwrap();
     assert_eq!(bindings.len(), 1);
@@ -202,7 +202,7 @@ async fn sub_threshold_and_shift_left_false_stay_silent_then_propose_once_idempo
     assert_eq!(b.dedup_key, "shift-left:defect:missing_edge_test");
     assert!(matches!(b.triage_state, TriageState::Pending { .. }));
     assert!(b.labels.contains(&format!("{AUDIT_KEY_TAG_PREFIX}defect:missing_edge_test")));
-    assert_eq!(b.file_scopes, vec!["verifiers/doctor.sh", "eval/"]);
+    assert_eq!(b.file_scopes, vec!["tools/verify/doctor.sh", "tools/eval/"]);
 
     // 3. Replay identical event AND add a 3rd occurrence while binding is still open -> NO duplicate!
     assert!(sub.process_store_event(&store, &store_caller, &ev2, t1 + 1000).await.unwrap().is_none());
@@ -1484,11 +1484,11 @@ fn classify_promote_failure_handles_targets_statuses_truncation_and_gates() {
             Some("exec_file_busy"),
         ),
         (
-            "stage_dev exited 1: preamble /readyz returned 200 and build failed note\nError: \"verifiers/doctor.sh --strict failed (exit status: 1)\"",
+            "stage_dev exited 1: preamble /readyz returned 200 and build failed note\nError: \"tools/verify/doctor.sh --strict failed (exit status: 1)\"",
             Some("gate_doctor"),
         ),
         (
-            "stage_dev exited 1: Error: \"verifiers/pre_push_audit.sh --fast failed\"",
+            "stage_dev exited 1: Error: \"tools/verify/pre_push_audit.sh --fast failed\"",
             Some("gate_pre_push_audit"),
         ),
         (
@@ -1828,7 +1828,7 @@ fn find_doctor_sh_for_probe_guard() -> Option<std::path::PathBuf> {
         let p = std::path::PathBuf::from(mdir)
             .parent()?
             .parent()?
-            .join("verifiers/doctor.sh");
+            .join("tools/verify/doctor.sh");
         if p.is_file() {
             return Some(p);
         }
@@ -1944,7 +1944,7 @@ fn doctor_ts_predicate_mutation_guard_rejects_captured_updates() {
         return;
     };
     let doctor_sh = find_doctor_sh_for_probe_guard()
-        .expect("could not locate verifiers/doctor.sh for #14a self-test");
+        .expect("could not locate tools/verify/doctor.sh for #14a self-test");
 
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("ws");
@@ -2178,11 +2178,11 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
         return;
     };
     let doctor_sh = find_doctor_sh_for_probe_guard()
-        .expect("could not locate verifiers/doctor.sh for #14b self-test");
+        .expect("could not locate tools/verify/doctor.sh for #14b self-test");
     let src_vdir = doctor_sh.parent().unwrap();
 
     let tmp = tempfile::tempdir().unwrap();
-    let vdir = tmp.path().join("verifiers");
+    let vdir = tmp.path().join("tools/verify");
     let bin = tmp.path().join("bin");
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(&vdir).unwrap();
@@ -2200,7 +2200,7 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
     );
     let staged_doctor = vdir.join("doctor.sh");
 
-    // Minimal full-mode OSS workspace fixture (mirrors verifiers/doctor_gates_test.py).
+    // Minimal full-mode OSS workspace fixture (mirrors tools/verify/doctor_gates_test.py).
     write_doctor_fixture_file(
         &ws,
         "Cargo.toml",
@@ -2285,16 +2285,16 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
         &ws,
         "AGENTS.md",
         "# AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `packages/store/` `verifiers/`\n\
+         `core/` `imp/` `packages/store/` `tools/verify/`\n\
          IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n\
-         packages/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n",
+         packages/flywheel/skills/flywheel/SKILL.md tools/verify/doctor.sh tools/verify/pre_push_audit.sh\n",
     );
     write_doctor_fixture_file(
         &ws,
         "packages/flywheel/skills/flywheel/SKILL.md",
         "---\nname: flywheel\ndescription: Fixture skill.\n---\n\
          Context Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `packages/store/` `verifiers/`\n",
+         `core/` `imp/` `packages/store/` `tools/verify/`\n",
     );
     write_doctor_fixture_file(
         &ws,
@@ -2323,7 +2323,7 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
         "ui/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     );
-    write_doctor_fixture_file(&ws, "verifiers/README.md", "# Verifiers\n");
+    write_doctor_fixture_file(&ws, "tools/verify/README.md", "# Verifiers\n");
 
     // Clean baseline: fail-closed parsing, bare Option, non-cursor receivers, comments, cfg(test), exclusions.
     write_doctor_fixture_file(
@@ -2482,7 +2482,7 @@ fn doctor_probe_route_compat_guard_enforces_parity_and_expand_contract() {
         return;
     };
     let doctor_sh = find_doctor_sh_for_probe_guard()
-        .expect("could not locate verifiers/doctor.sh for #11r self-test");
+        .expect("could not locate tools/verify/doctor.sh for #11r self-test");
 
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("ws");
@@ -3225,12 +3225,12 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
         return;
     }
     let doctor_sh = find_doctor_sh_for_probe_guard()
-        .expect("could not locate verifiers/doctor.sh for #11s self-test");
+        .expect("could not locate tools/verify/doctor.sh for #11s self-test");
     let src_vdir = doctor_sh.parent().expect("doctor.sh parent dir");
 
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("ws");
-    let vdir = tmp.path().join("verifiers");
+    let vdir = tmp.path().join("tools/verify");
     let bin = tmp.path().join("bin");
     let write = |root: &Path, rel: &str, body: &str| {
         let p = root.join(rel);
@@ -3255,7 +3255,7 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
     }
     fs::rename(bin.join("cargo.tmp"), bin.join("cargo")).unwrap();
 
-    // Minimal full-mode fixture (mirrors verifiers/doctor_gates_test.py) + downstream `acme/` stack.
+    // Minimal full-mode fixture (mirrors tools/verify/doctor_gates_test.py) + downstream `acme/` stack.
     write(
         &ws,
         "Cargo.toml",
@@ -3354,15 +3354,15 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
         concat!(
             "# AGENTS\n",
             "Context Event Func Source emit Plugin Node Edge StoreEvent\n",
-            "`core/` `imp/` `packages/store/` `verifiers/`\n",
+            "`core/` `imp/` `packages/store/` `tools/verify/`\n",
             "IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n",
-            "packages/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n",
+            "packages/flywheel/skills/flywheel/SKILL.md tools/verify/doctor.sh tools/verify/pre_push_audit.sh\n",
         ),
     );
     write(
         &ws,
         "packages/flywheel/skills/flywheel/SKILL.md",
-        "---\nname: flywheel\ndescription: Fixture skill.\n---\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `packages/store/` `verifiers/`\n",
+        "---\nname: flywheel\ndescription: Fixture skill.\n---\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `packages/store/` `tools/verify/`\n",
     );
     write(
         &ws,
@@ -3389,7 +3389,7 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
         "ui/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     );
-    write(&ws, "verifiers/README.md", "# Verifiers\n");
+    write(&ws, "tools/verify/README.md", "# Verifiers\n");
     fs::create_dir_all(ws.join("acme/plugins")).unwrap();
 
     let set_defaults = |rg: usize, manifest: &str, tasks: usize| {
@@ -3659,7 +3659,7 @@ fn stage_minimal_doctor_ws(
     extra_plugins: &[&str],
 ) -> (std::path::PathBuf, std::path::PathBuf, String) {
     let src_vdir = doctor_sh.parent().unwrap();
-    let vdir = tmp_root.join("verifiers");
+    let vdir = tmp_root.join("tools/verify");
     let bin = tmp_root.join("bin");
     let ws = tmp_root.join("ws");
     std::fs::create_dir_all(&vdir).unwrap();
@@ -3784,16 +3784,16 @@ fn stage_minimal_doctor_ws(
         &ws,
         "AGENTS.md",
         "# AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `packages/store/` `verifiers/`\n\
+         `core/` `imp/` `packages/store/` `tools/verify/`\n\
          IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n\
-         packages/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n",
+         packages/flywheel/skills/flywheel/SKILL.md tools/verify/doctor.sh tools/verify/pre_push_audit.sh\n",
     );
     write_doctor_fixture_file(
         &ws,
         "packages/flywheel/skills/flywheel/SKILL.md",
         "---\nname: flywheel\ndescription: Fixture skill.\n---\n\
          Context Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `packages/store/` `verifiers/`\n",
+         `core/` `imp/` `packages/store/` `tools/verify/`\n",
     );
     write_doctor_fixture_file(
         &ws,
@@ -3822,7 +3822,7 @@ fn stage_minimal_doctor_ws(
         "ui/tests/common.rs",
         "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
     );
-    write_doctor_fixture_file(&ws, "verifiers/README.md", "# Verifiers\n");
+    write_doctor_fixture_file(&ws, "tools/verify/README.md", "# Verifiers\n");
     (vdir.join("doctor.sh"), ws, path_env)
 }
 
@@ -3832,7 +3832,7 @@ fn doctor_unbounded_image_decode_guard_rejects_unsafe_decoders() {
         return;
     };
     let doctor_sh = find_doctor_sh_for_probe_guard()
-        .expect("could not locate verifiers/doctor.sh for #15a self-test");
+        .expect("could not locate tools/verify/doctor.sh for #15a self-test");
     let tmp = tempfile::tempdir().unwrap();
     let (staged_doctor, ws, path_env) = stage_minimal_doctor_ws(tmp.path(), &doctor_sh, &["demo"]);
 
@@ -4073,7 +4073,7 @@ fn doctor_view_safety_parity_guard_rejects_bypasses_and_drift() {
         return;
     };
     let doctor_sh = find_doctor_sh_for_probe_guard()
-        .expect("could not locate verifiers/doctor.sh for #15b self-test");
+        .expect("could not locate tools/verify/doctor.sh for #15b self-test");
     let tmp = tempfile::tempdir().unwrap();
     let (staged_doctor, ws, path_env) =
         stage_minimal_doctor_ws(tmp.path(), &doctor_sh, &["demo", "views"]);
@@ -4357,7 +4357,7 @@ fn doctor_plugin_host_head_seq_race_guard_rejects_racy_assertions() {
         return;
     };
     let doctor_sh = find_doctor_sh_for_probe_guard()
-        .expect("could not locate verifiers/doctor.sh for #11t self-test");
+        .expect("could not locate tools/verify/doctor.sh for #11t self-test");
     let tmp = tempfile::tempdir().unwrap();
     let (staged_doctor, ws, path_env) = stage_minimal_doctor_ws(tmp.path(), &doctor_sh, &["demo"]);
 
@@ -4885,7 +4885,7 @@ fn make_legacy_shift_left_item(spec: LegacyShiftLeftSpec<'_>) -> impromptu_flywh
         author: SHIFT_LEFT_SOURCE_NAME.into(),
         trusted_author: true,
         title: format!(
-            "[shift-left:{defect_class}] Add deterministic verifier guard in verifiers/doctor.sh / eval/ (2x)"
+            "[shift-left:{defect_class}] Add deterministic verifier guard in tools/verify/doctor.sh / tools/eval/ (2x)"
         ),
         body: body.into(),
         url: None,
@@ -4895,7 +4895,7 @@ fn make_legacy_shift_left_item(spec: LegacyShiftLeftSpec<'_>) -> impromptu_flywh
             format!("{AUDIT_KEY_TAG_PREFIX}{fingerprint}"),
             format!("defect-class:{defect_class}"),
         ],
-        file_scopes: vec!["verifiers/doctor.sh".into(), "eval/".into()],
+        file_scopes: vec!["tools/verify/doctor.sh".into(), "tools/eval/".into()],
         revision_fingerprint: rev_fp.into(),
         head_sha: None,
         snapshot_id: None,
@@ -4913,7 +4913,7 @@ fn make_legacy_shift_left_item(spec: LegacyShiftLeftSpec<'_>) -> impromptu_flywh
                 obj.entry("count").or_insert_with(|| json!(2));
                 obj.entry("threshold").or_insert_with(|| json!(2));
                 obj.entry("target_paths")
-                    .or_insert_with(|| json!(["verifiers/doctor.sh", "eval/"]));
+                    .or_insert_with(|| json!(["tools/verify/doctor.sh", "tools/eval/"]));
             }
             m
         },
@@ -4954,7 +4954,7 @@ async fn shift_left_triage_context_enriches_legacy_bindings_and_preserves_cas_an
         (
             "task-159",
             "Add top-level `skills/create-plugin/` skill with scaffold templates",
-            json!(["docs/**", "verifiers/**"]),
+            json!(["docs/**", "tools/verify/**"]),
         ),
         (
             "task-496",
@@ -5041,7 +5041,7 @@ Signal: `review_shift_left` (`2` occurrences, threshold `2`)
 Sample tasks: task-159, task-496
 Sample reviews: review-node-1797919435379-2, node-1798257252269-2
 Actors: agent:reviewer-task-159, agent:reviewer-task-496
-Required fix: encode a fast (<1s) deterministic guard in `verifiers/doctor.sh` (preferred) or add a red/green regression fixture under `eval/`.";
+Required fix: encode a fast (<1s) deterministic guard in `tools/verify/doctor.sh` (preferred) or add a red/green regression fixture under `tools/eval/`.";
     let boundary_b = seed_shift_left_binding(
         &store,
         &store_caller,
@@ -5099,7 +5099,7 @@ Signal: `canary_rollback` (`2` occurrences, threshold `2`)
 Sample tasks: task-480, task-221
 Actors: human:owner
 Detail: ui_promote exited 1: Error: \"live :7700 UI probes failed after overlay swap: timed out after 15s waiting for http://user:pw123@127.0.0.1:7700 UI probes (during GET /api/state)\"
-Required fix: encode a fast (<1s) deterministic guard in `verifiers/doctor.sh`.";
+Required fix: encode a fast (<1s) deterministic guard in `tools/verify/doctor.sh`.";
     let probe_b = seed_shift_left_binding(
         &store,
         &store_caller,
@@ -5127,7 +5127,7 @@ Required fix: encode a fast (<1s) deterministic guard in `verifiers/doctor.sh`."
         "Audit key: `[audit-key:shift-left:incident:canary_rollback:stage_dev_exit_1]`\n\
          Signal: `canary_rollback` (`2` occurrences, threshold `2`)\n\
          Detail: {huge_log}\
-         Required fix: encode a fast (<1s) deterministic guard in `verifiers/doctor.sh`."
+         Required fix: encode a fast (<1s) deterministic guard in `tools/verify/doctor.sh`."
     );
     let stage_b = seed_shift_left_binding(
         &store,
@@ -5159,7 +5159,7 @@ Required fix: encode a fast (<1s) deterministic guard in `verifiers/doctor.sh`."
     assert!(bctx["summary"].as_str().is_some_and(|s| s.contains("task-159") && s.contains("task-496")));
     let scope_label = bctx["scope_label"].as_str().unwrap();
     assert!(!scope_label.contains("more file"), "scope_label={scope_label}");
-    assert!(scope_label.contains("eval/"), "scope_label={scope_label}");
+    assert!(scope_label.contains("tools/eval/"), "scope_label={scope_label}");
     let caveat = bctx["caveat"].as_str().unwrap();
     assert!(caveat.to_ascii_lowercase().contains("no concrete guard is drafted"), "caveat={caveat}");
     assert!(caveat.to_ascii_lowercase().contains("disjoint"), "caveat={caveat}");
@@ -5527,7 +5527,7 @@ fn shift_left_triage_context_guidance_matrix_covers_all_classes_and_signals() {
         let cav = ctx["caveat"].as_str().unwrap();
         let why = ctx["why_it_matters"].as_str().unwrap();
         assert!(!why.contains("This defect class recurred"), "{cls}: {why}");
-        assert!(!rec.contains("Add a fast deterministic guard in verifiers/doctor.sh or"), "{cls}: {rec}");
+        assert!(!rec.contains("Add a fast deterministic guard in tools/verify/doctor.sh or"), "{cls}: {rec}");
         assert!(rec.contains("no_code") && rec.contains("already_shipped"), "{cls}: {rec}");
         assert!(cav.to_ascii_lowercase().contains("no concrete guard is drafted"), "{cls}: {cav}");
         assert!(!down.contains("16,031") && !down.contains("16031"), "{cls}: stale LOC in {down}");

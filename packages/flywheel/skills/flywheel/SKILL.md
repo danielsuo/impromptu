@@ -4,7 +4,7 @@ description: >-
   Unified Impromptu development, architecture, coordination axioms, UI,
   fast-landing change loop, risk-tiered 1/1 review, dev-to-main promotion,
   eval-harvest, and self-cleanup skill. Covers core/, packages/* ([[stack]]),
-  imp = core + plugins, @imp/* UI, verifiers/, MergeTrain/PromoteTrain,
+  imp = core + plugins, @imp/* UI, tools/verify/, MergeTrain/PromoteTrain,
   landing_gate, and cleanup.
 tags: [impromptu, flywheel, architecture, swarm, ui, plugins, verification, review]
 ---
@@ -106,16 +106,17 @@ change when contracts shift.
         animation/transition/gesture/streaming), and run affected fast
         `*.test.ts` (plus targeted regression test for stateful/logic UI) +
         `ui/tests/invariants.test.ts` +
-        `verifiers/doctor.sh --ui-only --skip-build-fe --strict` +
+        `tools/verify/doctor.sh --ui-only --skip-build-fe --strict` +
         path-triggered `ui/tests/invariants_cdp.test.ts` +
-        `./verifiers/pre_push_audit.sh --changed-only`.
+        `./tools/verify/pre_push_audit.sh --changed-only`.
     -   *Shared UI, Rust, build/config, or cross-crate*: Use pooled
-        `CARGO_TARGET_DIR` + `sccache` (`verifiers/_cargo_env.sh`; not `/tmp`),
+        `CARGO_TARGET_DIR` + `sccache` (`tools/verify/_cargo_env.sh`; not
+        `/tmp`),
         stage `dev` on `/readyz` when runtime/UI changed, upload early draft,
-        and run `./verifiers/test.sh --fast`,
-        `./verifiers/compile.sh --changed-only`,
-        `./verifiers/doctor.sh --changed-only`, and
-        `./verifiers/pre_push_audit.sh --changed-only` (`--full` in CI).
+        and run `./tools/verify/test.sh --fast`,
+        `./tools/verify/compile.sh --changed-only`,
+        `./tools/verify/doctor.sh --changed-only`, and
+        `./tools/verify/pre_push_audit.sh --changed-only` (`--full` in CI).
     -   *30s Self-Diff Audit*: Check every hunk against acceptance criteria,
         edge cases, §§2–3 boundaries, and enabled + disabled plugin paths; post
         verbatim commands and exit codes before `status:in_review`.
@@ -130,7 +131,7 @@ change when contracts shift.
     passing runs; reject (`changes`) only on `P0`/`P1`
     ([`skills/review/SKILL.md`](../../../../skills/review/SKILL.md));
     approve over `P2`/`P3` with fold notes. Shift any defect class caught `2x`
-    left into deterministic checks (`verifiers/doctor.sh`, `ContractGraph`,
+    left into deterministic checks (`tools/verify/doctor.sh`, `ContractGraph`,
     `store.commit.before`, or `ui/tests/invariants.test.ts`); graduate any
     `2x`-repeated UI feedback into a shared primitive + verifier check.
 6.  **`MergeTrain`, `PromoteTrain`, `LandingGate` & Self-Cleanup**
@@ -150,7 +151,8 @@ change when contracts shift.
 
 Apply before coding and during R1 review whenever touching coordination across
 `store`, `tasks`, `swarm`, `flywheel`, `feedback`, `services`,
-`agents/*/AGENT.md`, or skills (enforced statically by `verifiers/doctor.sh` +
+`agents/*/AGENT.md`, or skills (enforced statically by `tools/verify/doctor.sh`
++
 `imp inspect arch --check` and out-of-band by bounded
 `builtin:coordination_axioms` health sweeps and periodic `arch-semantic`
 sweeps):

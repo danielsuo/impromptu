@@ -174,7 +174,7 @@ tokens and the 3 user-owned axis variables (`--imp-density`, `--imp-text-scale`,
 
 ## 7. Dead v1 & Hallucinated Token Traps
 
-Fenced for `verifiers/doctor.sh` `#11i` (see also
+Fenced for `tools/verify/doctor.sh` `#11i` (see also
 [anti-patterns.md](../anti-patterns.md)):
 
 <!-- legacy-token-examples -->

@@ -1,5 +1,5 @@
 //! Single typed `core::rpc` contract, config/event/payload structs, and collected
-//! [`MethodSpec`] catalog for `packages/net/` (honoring `verifiers/doctor.sh:1205`).
+//! [`MethodSpec`] catalog for `packages/net/` (honoring `tools/verify/doctor.sh:1205`).
 
 use crate::watchdog::{SourceStreamState, WatchdogSnapshot};
 use crate::workspace_lock::WorkspaceLeaseLock;

@@ -15,7 +15,8 @@ substrate up so user trust is earned rather than guessed.
     calibrated reliance, the Day 1 -> Week 4 ladder (Rungs 0–5), risk-shaped
     doors (`@imp/doors`), and the Impromptu Widgets trust loop.
 -   **Release-gating benchmarks & eval harness:** See [`evals.md`](evals.md) for
-    `eval/` triad suites, two-tier `gates` vs. `scorers`, multi-candidate SxS
+    `tools/eval/` triad suites, two-tier `gates` vs. `scorers`, multi-candidate
+    SxS
     matrices, and trajectory-mined bundle hygiene.
 
 --------------------------------------------------------------------------------
@@ -55,7 +56,7 @@ jumps from `~95%` to **`100%`**.
     (`core/src/kernel.rs`), closed-vocabulary `ViewSpec` JSON
     (`ui/core/view_spec.ts`) + `ui/src/surface_verify.rs`, deterministic
     `ToolPolicy` + taint clamping (`packages/services/src/policy/`),
-    `packages/turn/` step loop, and `verifiers/doctor.sh --strict` invariant
+    `packages/turn/` step loop, and `tools/verify/doctor.sh --strict` invariant
     gates.
 -   **`[P0]` Grammar-constrain & schema-lock agent-generated surfaces:** Enforce
     strict JSON Schema / `ViewSpec` validation at every `ui_construct`,
@@ -67,9 +68,10 @@ jumps from `~95%` to **`100%`**.
     `QuotaGuard` / `Context::fork` model
     inheritance (`packages/models/`, `packages/swarm/`) so failover, slot swaps,
     and retry budgets never depend on prompt adherence.
--   **`[P1]` Shift recurring review catches left into `verifiers/doctor.sh`:**
+-   **`[P1]` Shift recurring review catches left into
+    `tools/verify/doctor.sh`:**
     Whenever code review or an incident catches the same structural invariant
-    twice, encode it as a sub-second check in `verifiers/doctor.sh` or
+    twice, encode it as a sub-second check in `tools/verify/doctor.sh` or
     `imp/tests/architecture_test.rs` and delete the redundant prompt prose
     (`specs/code-style.md`).
 
@@ -82,14 +84,15 @@ state or the user: `schema/syntax (<50ms)` -> `type/unit/doctor (<5s)` ->
 (behavioral assertions and mutation testing), not just line coverage, so checks
 cannot pass on broken logic.
 
--   **Live at HEAD:** Four-stage `verifiers/` pipeline (`doctor.sh --strict` ->
+-   **Live at HEAD:** Four-stage `tools/verify/` pipeline (`doctor.sh --strict`
+    ->
     `compile.sh` -> `test.sh` -> `mutants.sh`), fail-closed browser CDP
     (`IMP_REQUIRE_CDP=1`), `Store::simulate_scratch` / `/api/inspect/scratch`,
     and `AutoUpdateRunner` (`packages/services/src/auto_update.rs`).
 -   **`[P0]` Strengthen behavioral oracles & mutation testing (`mutants.sh`):**
     Require Two-Edit behavioral tests (fail when behavior breaks, pass when
     internals refactor) and run `cargo mutants --in-diff`
-    (`verifiers/mutants.sh`) across `core/`, `packages/services/src/policy/`,
+    (`tools/verify/mutants.sh`) across `core/`, `packages/services/src/policy/`,
     `packages/store/`, `packages/turn/`, and `packages/swarm/` so tautological
     tests cannot pass on mutated logic.
 -   **`[P0]` Enforce fail-closed canary & pre-swap promotion gates:** Require
@@ -168,7 +171,7 @@ Reliability compounds monotonically only when every real failure becomes a
 permanent test. Whenever a user clicks `Undo` or `Fix with Impromptu`, a
 reviewer catches a `P0`/`P1`, or a canary trips:
 
-1.  **Capture** the exact trajectory or failure into `eval/`
+1.  **Capture** the exact trajectory or failure into `tools/eval/`
     (`<task-id>/TASK.md` bundle) or a deterministic Rust/CDP regression test.
 2.  **Gate** future model, prompt, and harness upgrades against that regression
     suite (coordinated with [`evals.md`](evals.md)).
@@ -182,7 +185,8 @@ reviewer catches a `P0`/`P1`, or a canary trips:
     tasks or unit/CDP tests before closing the incident.
 -   **`[P1]` Gate promotions on the 5 reliability metrics:** Wire `TraceDb`,
     `EvalRecord`, and `Store` outcomes into `ui/src/api_observatory.rs` and
-    `eval telemetry` (`eval/`) so regressions in any scoreboard metric block
+    `eval telemetry` (`tools/eval/`) so regressions in any scoreboard metric
+    block
     tier or model promotion automatically.
 
 --------------------------------------------------------------------------------
@@ -199,9 +203,9 @@ Track these five falsifiable metrics sliced by
 
 | Metric | Definition | Direction / Target | Primary Telemetry Source |
 |---|---|---|---|
-| **1. `Pass@1`** *(First-Try Verifier Pass Rate)* | `%` of tasks passing deterministic `verifiers/` on initial handoff without human intervention. | **Rising** (`>= 90%` on scoped tasks) | `verifiers/`, `EvalRecord`, `Store` task transitions |
+| **1. `Pass@1`** *(First-Try Verifier Pass Rate)* | `%` of tasks passing deterministic `tools/verify/` on initial handoff without human intervention. | **Rising** (`>= 90%` on scoped tasks) | `tools/verify/`, `EvalRecord`, `Store` task transitions |
 | **2. `False-Green Escape Rate`** | `%` of runs marked complete that subsequently fail an independent check, trigger `.lkg` rollback, or reopen. | **Drive to `0%`** | `ReviewGate`, `.lkg` rollbacks, `specs/flywheel.md` reopenings |
-| **3. `Verifier Catch Rate`** | `%` of defects intercepted by `doctor.sh` / `test.sh` / `mutants.sh` / `ToolPolicy` / canary *before* reaching the user or shared tier. | **Rising** (shift catches left) | `verifiers/`, `ToolAuthorizer`, canary probes |
+| **3. `Verifier Catch Rate`** | `%` of defects intercepted by `doctor.sh` / `test.sh` / `mutants.sh` / `ToolPolicy` / canary *before* reaching the user or shared tier. | **Rising** (shift catches left) | `tools/verify/`, `ToolAuthorizer`, canary probes |
 | **4. `Undo / Correction Rate`** | Rate of `TwoWay` undos, `RepeatedUserCorrection` events, and `ReviewGate` rejections per `100` tasks. | **Falling** (`< 5%` on delegated scopes) | `packages/insights/src/friction.rs`, `@imp/doors`, `ReviewGate` |
 | **5. `MTTR`** *(Mean Time to Safe Recovery)* | Elapsed time from fault or canary failure to clean rollback (`.lkg`, `TwoWay` undo, or worker reap). | **Falling** (`< 60s` automated rollback) | `AutoUpdateRunner`, `packages/swarm/src/process.rs`, `TraceDb` |
 

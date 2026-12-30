@@ -1,7 +1,7 @@
 //! Typed `core::rpc` contract, [`MethodSpec`] catalog, tool/event/table constants, and
 //! `JsonSchema`-derived parameter/result payloads for `impromptu_fs` (`packages/fs/`).
 //!
-//! Honors `verifiers/doctor.sh` (`PluginBuilder` single-path runtime; no `src/rpc.rs` file in
+//! Honors `tools/verify/doctor.sh` (`PluginBuilder` single-path runtime; no `src/rpc.rs` file in
 //! non-store OSS plugins).
 
 pub use crate::attachments::{

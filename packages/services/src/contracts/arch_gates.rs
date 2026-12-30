@@ -1908,13 +1908,13 @@ pub(super) fn check_g9_dead_surfaces(
     counts: &mut BTreeMap<&'static str, u64>,
     violations: &mut Vec<HealthViolation>,
 ) {
-    // 1. Collect all workspace Cargo.toml dependencies across core/imp/ui/eval/plugins + stack.
+    // 1. Collect all workspace Cargo.toml dependencies across core/imp/ui/tools/eval/plugins + stack.
     let mut incoming_deps: BTreeSet<String> = BTreeSet::new();
     let mut cargo_roots = vec![
         root.join("core/Cargo.toml"),
         root.join("imp/Cargo.toml"),
         root.join("ui/Cargo.toml"),
-        root.join("eval/Cargo.toml"),
+        root.join("tools/eval/Cargo.toml"),
     ];
     for p in plugins {
         cargo_roots.push(root.join(&p.rel_dir).join("Cargo.toml"));

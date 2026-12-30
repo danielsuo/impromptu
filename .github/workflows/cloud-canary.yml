@@ -180,7 +180,7 @@ jobs:
 
       - name: Verify Tier 1 cloud template parity before provisioning
         if: inputs.leg == '' || inputs.leg == 'all' || inputs.leg == matrix.leg
-        run: ./verifiers/verify_cloud_templates.sh --fast
+        run: ./tools/verify/verify_cloud_templates.sh --fast
 
       - name: Initialize isolated workspace & OIDC helper
         id: auth
@@ -526,7 +526,7 @@ jobs:
           PY
               aws cloudformation create-stack \
                 --stack-name "${CANARY_STACK_NAME}" \
-                --template-body "file://${GITHUB_WORKSPACE}/deploy/cloud/aws/cloudformation.yaml" \
+                --template-body "file://${GITHUB_WORKSPACE}/tools/deploy/cloud/aws/cloudformation.yaml" \
                 --parameters "file://${CANARY_WORK}/cfn-params.json" \
                 --tags \
                   "Key=imp-canary,Value=true" \
@@ -546,7 +546,7 @@ jobs:
             gcp)
               TF_DIR="${CANARY_WORK}/gcp-tf"
               mkdir -p "${TF_DIR}"
-              cp -R "${GITHUB_WORKSPACE}/deploy/cloud" "${CANARY_WORK}/cloud"
+              cp -R "${GITHUB_WORKSPACE}/tools/deploy/cloud" "${CANARY_WORK}/cloud"
               python3 -B - "${CANARY_WORK}/canary.tfvars.json" "${TS_KEY_FILE}" <<'PY'
           import json, os, pathlib, sys
           ts_key = pathlib.Path(sys.argv[2]).read_text(encoding="ascii").strip()
@@ -616,7 +616,7 @@ jobs:
                 --output none
               az deployment group create \
                 --resource-group "${CANARY_STACK_NAME}" \
-                --template-file "${GITHUB_WORKSPACE}/deploy/cloud/azure/azuredeploy.json" \
+                --template-file "${GITHUB_WORKSPACE}/tools/deploy/cloud/azure/azuredeploy.json" \
                 --parameters "@${CANARY_WORK}/arm-params.json" \
                 --output json > "${CANARY_WORK}/az-deploy.json"
               az vm show -d --resource-group "${CANARY_STACK_NAME}" --name impromptu \

@@ -338,7 +338,7 @@ Checked directly against the repository on `2026-12-22`:
         accepts both `impromptu://pair?v=1&...` and `https://.../pair#code=...`
         pairing links, and Zone A holds unconsumed codes strictly in memory on a
         Tailscale-unreachable **Retry** / **Cancel** card.
--   **Shipped M0 + M1 CLI & installer (`install.sh`, `scripts/install.sh`,
+-   **Shipped M0 + M1 CLI & installer (`install.sh`, `tools/scripts/install.sh`,
     `imp/src/cli/{pair,setup,setup_tailscale}.rs`):** Opt-in `--with-service`,
     `--with-tailscale`, `--https-port`, and `--pair` installer flags;
     `imp up [--setup|--service|--tailscale|--no-tailscale|--https-port|--pair]`

@@ -17,7 +17,8 @@ and `ui/`.
 
 **`impromptu/` separates a minimal event kernel and zero-I/O slot contracts,
 composable packages, a thin CLI, and a decoupled UI/eval plane across five
-Cargo workspace roots (`core/`, `packages/`, `imp/`, `ui/`, and `eval/`):**
+Cargo workspace roots (`core/`, `packages/`, `imp/`, `ui/`, and
+`tools/eval/`):**
 
 -   `core/`: Async event microkernel (`impromptu_core`: `lib.rs`, `kernel.rs`,
     `types.rs`, `emit.rs`) with six primitives — `Context` (typed
@@ -78,7 +79,8 @@ Cargo workspace roots (`core/`, `packages/`, `imp/`, `ui/`, and `eval/`):**
     true` loopback default, and default-on hot reload), serving the canonical
     Workbench shell (`packages/workbench/ui/`) and peer `packages/*/ui/`
     bundles against `packages/store_http/`.
--   `eval/`: Generic isolated `tasks × candidates × trials` sparse-grid runner
+-   `tools/eval/`: Generic isolated `tasks × candidates × trials` sparse-grid
+    runner
     (`impromptu_eval` + `eval`). *(Downstream adapters live outside the OSS
     workspace and are tracked separately.)*
 
@@ -90,9 +92,9 @@ Cargo workspace roots (`core/`, `packages/`, `imp/`, `ui/`, and `eval/`):**
     alongside `imp state` and `imp agent`.
 
 -   **Strict OSS purity**: Nothing under `core/`, `imp/`, `packages/`,
-    `ui/`, `eval/`, `skills/`, or `specs/` may reference downstream tools,
+    `ui/`, `tools/eval/`, `skills/`, or `specs/` may reference downstream tools,
     private hosts, proprietary RPCs, non-OSS paths, or private symbols
-    (`verifiers/doctor.sh` and `verifiers/pre_push_audit.sh` enforce zero
+    (`tools/verify/doctor.sh` and `tools/verify/pre_push_audit.sh` enforce zero
     leakage).
 
 ### Core Philosophies: Recursion, Symmetry, Primitives & Composition

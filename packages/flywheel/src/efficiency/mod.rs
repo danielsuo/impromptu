@@ -1485,7 +1485,7 @@ fn analyze_landing_and_pipeline(
                 line: None,
                 detail: format!(
                     "occurrences={count} signature={sig} sample=\"{sample_msg}\". \
-                     Encode a fast deterministic check in verifiers/ or pre-dispatch gate."
+                     Encode a fast deterministic check in tools/verify/ or pre-dispatch gate."
                 ),
             });
         }

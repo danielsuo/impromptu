@@ -414,7 +414,7 @@ describe('ui/core/plot_math.ts — M4, 2D dot-bin, rect-agg, nearest-point & per
 
     const totalGz = Number(execFileSync('python3', ['-c', [
       'import gzip, pathlib, sys',
-      'sys.path.insert(0, "verifiers")',
+      'sys.path.insert(0, "tools/verify")',
       'from _js_minify import minify_js_bytes, minify_css',
       'gz = lambda b: len(gzip.compress(b, 9, mtime=0))',
       'print(gz(minify_js_bytes(pathlib.Path("ui/core/dist/plot_math.js").read_text()))'

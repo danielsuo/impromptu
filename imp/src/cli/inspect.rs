@@ -102,7 +102,7 @@ pub enum InspectCommand {
         /// Include downstream stack plugins/crates when checking cross-layer symbols and groups.
         #[arg(long = "with-stack")]
         with_stack: bool,
-        /// Path to monotonic ratchet TOML (defaults to `<root>/verifiers/arch_ratchet.toml` if present).
+        /// Path to monotonic ratchet TOML (defaults to `<root>/tools/verify/arch_ratchet.toml` if present).
         #[arg(long)]
         ratchet: Option<PathBuf>,
     },

@@ -198,4 +198,4 @@ Hosts extend the UI cleanly without modifying `ui/src/`:
     read-only (`clampTaintedManifest`, `DoorClass::Read`).
 -   **Strict OSS Purity**: Host contracts, skills, and plugins shipped in this
     repository must stay 100% open-source pure
-    (`./verifiers/pre_push_audit.sh`).
+    (`./tools/verify/pre_push_audit.sh`).

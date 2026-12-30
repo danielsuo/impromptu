@@ -103,7 +103,7 @@ discover_stack_toolchain() {
   while IFS= read -r -d '' sdir; do
     name="${sdir##*/}"
     case "${name}" in
-      agents|core|imp|packages|ui|eval|specs|verifiers|scripts|docs|skills|target|node_modules)
+      agents|core|imp|packages|ui|eval|specs|tools|verifiers|scripts|docs|skills|target|node_modules)
         continue
         ;;
     esac
@@ -391,10 +391,10 @@ if [[ "${#TS_SOURCES[@]}" -eq 0 ]]; then
 fi
 
 HAS_JS_MINIFY=0
-if [[ -f "${ROOT}/verifiers/_js_minify.py" ]]; then
+if [[ -f "${ROOT}/tools/verify/_js_minify.py" ]]; then
   HAS_JS_MINIFY=1
 elif [[ -f "${ROOT}/ui/theme/tokens.css" ]]; then
-  echo "  ✗ Missing verifiers/_js_minify.py required to minify frontend dist/*.js" >&2
+  echo "  ✗ Missing tools/verify/_js_minify.py required to minify frontend dist/*.js" >&2
   exit 1
 fi
 
@@ -480,7 +480,7 @@ for src_rel in "${TS_SOURCES[@]}"; do
   fi
 done
 
-# Deterministically minify staged dist/*.js bodies with verifiers/_js_minify.py
+# Deterministically minify staged dist/*.js bodies with tools/verify/_js_minify.py
 # while keeping the 2-line generated banner, single-line spaced top-level static
 # ESM import/export-from statements, depth-0 newlines (so line-based ESM
 # scanners and per-statement source maps stay exact), true ASI newlines, and
@@ -509,7 +509,7 @@ root = pathlib.Path(sys.argv[1]).resolve()
 check_only = sys.argv[2] == "1"
 manifest_path = pathlib.Path(sys.argv[3])
 
-sys.path.insert(0, str(root / "verifiers"))
+sys.path.insert(0, str(root / "tools" / "verify"))
 from _js_minify import minify_js, tokenize_js  # noqa: E402
 
 _NS_AS_RE = re.compile(r"^(\*|[A-Za-z_$][A-Za-z0-9_$]*,\*)as\b")
@@ -1044,7 +1044,7 @@ check_only = sys.argv[2] == "1"
 ui_dir = root / "ui"
 dist_dir = ui_dir / "dist"
 
-sys.path.insert(0, str(root / "verifiers"))
+sys.path.insert(0, str(root / "tools" / "verify"))
 from _js_minify import (  # noqa: E402
     compute_asset_manifest_hash,
     is_id_cont,

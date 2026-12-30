@@ -176,7 +176,7 @@ and read-only badges across every view:
 -   **Scale (`14px` body baseline)**:
     -   `--imp-fs-2xs`: `0.6875rem` (`11px`) — hard minimum for visible
         micro-metadata at `--imp-text-scale: 1` (enforced by
-        `verifiers/doctor.sh` `#10d-density` and `ui/tests/density_audit.ts`;
+        `tools/verify/doctor.sh` `#10d-density` and `ui/tests/density_audit.ts`;
         legacy `max_tiny_text_count` DOM sweep floor is **`10px`**).
     -   `--imp-fs-xs`: `0.75rem` (`12px`) — toolbars, badges, table cells, pane
         chrome.
@@ -214,7 +214,7 @@ and read-only badges across every view:
     `--imp-text-scale: 1`; enforced by `ui/tests/density_audit.ts`,
     `packages/workbench/ui/tests/layout_density_cdp.test.ts`,
     `ui/skills/construct-view/scripts/validate_view.py`, and
-    `verifiers/doctor.sh`
+    `tools/verify/doctor.sh`
     `#10d-density`):
     -   *Repeating list, suite & table rows*: Single-line **`<= 40px`** on
         desktop (`1440×900`) and max 2-line **`<= 56px`** on mobile
@@ -555,10 +555,10 @@ change disturbs the UI.
 
 | Category | Deterministic Gate(s) | Agentic / Visual Audit Criteria | Severity Bar |
 |---|---|---|---|
-| **`layout`** | `ui/tests/density_audit.ts`: `overflow`, `cls` (`<= 0.01`), `content_ratio` (`>= 65%` mobile / `>= 75%` desktop), `row_height` (`<= 40px` desktop / `<= 56px` mobile), `above_fold`, `badge_height` (`<= 24px`), `hit_target` (`>= 44px` coarse), `hit_overlap`, `font_floor` (`>= 11px` `--imp-fs-2xs`), `contrast` (WCAG AA `4.5:1`/`3.0:1`), `kicker`, `hidden_leak`; `verifiers/doctor.sh`: `ui-density-budget`, `ui-scroll-contract`, `v2-component-css`, `token-and-primitive-purity`; `ui/tests/scroll_contract.test.ts` & `ui/tests/craft_tier_a.ts` *(visual/screenshot audit covers general text overlap, wrapped toolbars, clipped placeholders, and floating-bar clearance until hoisted into shared CDP)* | Clipped/truncated labels or placeholders lacking tooltips, overlapping pills/badges/controls, awkward toolbar/tab wrapping onto extra rows, multi-line metadata sprawl, nested cards, kickers/eyebrows, oversized chrome pushing primary content below the fold, horizontal overflow, broken SVGs/charts/images, unreadable light/dark contrast, misaligned grid/flex columns. | **`P0`**: Broken SVG/chart/img or unreachable obscured primary CTA.<br>**`P1`**: Overlap, wrapped toolbar/tab row, row-height/content-ratio density breach, nested card or kicker, clipped placeholder, vertical clip, contrast below WCAG AA (`4.5:1`/`3.0:1`), coarse hit target `< 44px`, CLS `> 0.01`.<br>**`P2`**: Minor label clip without tooltip (`> 4px`) or excess micro-text. |
-| **`messy_ui`** | `verifiers/doctor.sh`: `ui-primitive-drift` (`<= 250ms` transition ceiling, no raw `<select>`/`<dialog>`), `ui-interaction-contract`, `ui-decision-card-contract`, `ui-skills-inventory-sync`, `cem-llms-and-fixture-parity`; `ui/tests/invariants.test.ts` & `ui/tests/pane_slide.test.ts` *(visual/screenshot audit covers raw-syntax/ID leaks and frame pacing)* | Unrendered Markdown (`**`, `###`, `\| col \|`), raw HTML tags/entities, `undefined`/`NaN`/`[object Object]`, bare internal IDs (`art-`, raw UUIDs) in chrome/pills, desktop `"Pull to refresh"` idle leaks, jarring scale jumps, jank (`> 50ms` rAF delta), crowded/garbled spacing. | **`P0`**: Raw `undefined`/`NaN`/`[object Object]` or panic text.<br>**`P1`**: Raw Markdown/entity leak, bare internal ID in user chrome, desktop PTR leak.<br>**`P2`**: Motion restraint (`< 0.985`), frame hitch (`> 50ms`), or minor alignment polish. |
+| **`layout`** | `ui/tests/density_audit.ts`: `overflow`, `cls` (`<= 0.01`), `content_ratio` (`>= 65%` mobile / `>= 75%` desktop), `row_height` (`<= 40px` desktop / `<= 56px` mobile), `above_fold`, `badge_height` (`<= 24px`), `hit_target` (`>= 44px` coarse), `hit_overlap`, `font_floor` (`>= 11px` `--imp-fs-2xs`), `contrast` (WCAG AA `4.5:1`/`3.0:1`), `kicker`, `hidden_leak`; `tools/verify/doctor.sh`: `ui-density-budget`, `ui-scroll-contract`, `v2-component-css`, `token-and-primitive-purity`; `ui/tests/scroll_contract.test.ts` & `ui/tests/craft_tier_a.ts` *(visual/screenshot audit covers general text overlap, wrapped toolbars, clipped placeholders, and floating-bar clearance until hoisted into shared CDP)* | Clipped/truncated labels or placeholders lacking tooltips, overlapping pills/badges/controls, awkward toolbar/tab wrapping onto extra rows, multi-line metadata sprawl, nested cards, kickers/eyebrows, oversized chrome pushing primary content below the fold, horizontal overflow, broken SVGs/charts/images, unreadable light/dark contrast, misaligned grid/flex columns. | **`P0`**: Broken SVG/chart/img or unreachable obscured primary CTA.<br>**`P1`**: Overlap, wrapped toolbar/tab row, row-height/content-ratio density breach, nested card or kicker, clipped placeholder, vertical clip, contrast below WCAG AA (`4.5:1`/`3.0:1`), coarse hit target `< 44px`, CLS `> 0.01`.<br>**`P2`**: Minor label clip without tooltip (`> 4px`) or excess micro-text. |
+| **`messy_ui`** | `tools/verify/doctor.sh`: `ui-primitive-drift` (`<= 250ms` transition ceiling, no raw `<select>`/`<dialog>`), `ui-interaction-contract`, `ui-decision-card-contract`, `ui-skills-inventory-sync`, `cem-llms-and-fixture-parity`; `ui/tests/invariants.test.ts` & `ui/tests/pane_slide.test.ts` *(visual/screenshot audit covers raw-syntax/ID leaks and frame pacing)* | Unrendered Markdown (`**`, `###`, `\| col \|`), raw HTML tags/entities, `undefined`/`NaN`/`[object Object]`, bare internal IDs (`art-`, raw UUIDs) in chrome/pills, desktop `"Pull to refresh"` idle leaks, jarring scale jumps, jank (`> 50ms` rAF delta), crowded/garbled spacing. | **`P0`**: Raw `undefined`/`NaN`/`[object Object]` or panic text.<br>**`P1`**: Raw Markdown/entity leak, bare internal ID in user chrome, desktop PTR leak.<br>**`P2`**: Motion restraint (`< 0.985`), frame hitch (`> 50ms`), or minor alignment polish. |
 | **`unpopulated`** | `ui/tests/density_audit.ts`: `row_empty`; `ui/skills/construct-view/scripts/validate_view.py` (mandatory `label`/`unit`/`explain`/`empty_label`); `ui/tests/interaction_roundtrip.ts` & per-view CDP suites *(visual/screenshot audit covers placeholder markers, stuck loading, and API-vs-UI count parity)* | `TODO`/`TBD`/`FIXME`/`coming soon`, blank KPIs, empty open Aux drawer, stuck skeletons/spinners after settle, empty panels/charts or `"0 reqs · 0 tok"` when backing data exists, all-stale/offline seeded rosters, contradictory API vs. UI numbers. | **`P0`**: Stuck spinner/skeleton after settle or contradictory API vs. UI data.<br>**`P1`**: Placeholder markers, blank KPI/Aux/tab body despite backing data, or all-offline seeded roster.<br>**`P2`**: Secondary detail sub-panel unpopulated or missing telemetry sample in non-primary card. |
-| **`errors`** | `ui/tests/interaction_roundtrip.ts`, `packages/workbench/ui/tests/layout_density_cdp.test.ts`, `packages/workbench/ui/tests/ui_consistency_all_views_cdp.test.ts`, and `verifiers/doctor.sh` `ui-cdp-coverage-and-guard` (console/pageerror/HTTP `>= 400` assertions in CDP) | JS console/runtime errors, HTTP `>= 400` asset/API responses, visible error banners or error toasts, disconnected SSE/SharedWorker stream. | **`P0`**: Any runtime exception, HTTP `>= 400`, visible error banner, or disconnected SSE stream. |
+| **`errors`** | `ui/tests/interaction_roundtrip.ts`, `packages/workbench/ui/tests/layout_density_cdp.test.ts`, `packages/workbench/ui/tests/ui_consistency_all_views_cdp.test.ts`, and `tools/verify/doctor.sh` `ui-cdp-coverage-and-guard` (console/pageerror/HTTP `>= 400` assertions in CDP) | JS console/runtime errors, HTTP `>= 400` asset/API responses, visible error banners or error toasts, disconnected SSE/SharedWorker stream. | **`P0`**: Any runtime exception, HTTP `>= 400`, visible error banner, or disconnected SSE stream. |
 
 <!-- mdformat on -->
 
@@ -599,8 +599,9 @@ across consecutive runs:
         zero new findings (`{"findings": []}` — fixed point reached).
 4.  **Required Verification Proof for UI Changes**:
     -   Run `./ui/scripts/build_frontend.sh --check`,
-        `./verifiers/doctor.sh --strict`, and real fail-closed headless Chrome
-        CDP tests (`IMP_REQUIRE_CDP=1`: `./verifiers/test.sh --ui` for
-        widget-scoped changes, `./verifiers/test.sh --full-ui` for shared
+        `./tools/verify/doctor.sh --strict`, and real fail-closed headless
+        Chrome
+        CDP tests (`IMP_REQUIRE_CDP=1`: `./tools/verify/test.sh --ui` for
+        widget-scoped changes, `./tools/verify/test.sh --full-ui` for shared
         `ui/theme/`, `ui/core/`, `ui/components/`, or
         `>= 4` UI files) across light/dark and desktop/mobile viewports.

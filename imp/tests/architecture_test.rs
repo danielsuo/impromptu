@@ -229,7 +229,7 @@ fn zero_native_plugin_anywhere() {
     let root = workspace_root();
     assert!(!root.join("host").exists(), "retired host/ directory must remain deleted");
     let mut files = Vec::new();
-    for dir in ["core", "plugins", "imp", "google", "ui", "eval"] {
+    for dir in ["core", "plugins", "imp", "google", "ui", "tools/eval"] {
         let p = root.join(dir);
         if p.exists() {
             collect_rs_files(&p, &mut files);
@@ -887,7 +887,7 @@ fn workspace_crate_dag_is_acyclic_and_host_is_deleted() {
     let root = workspace_root();
     assert!(!root.join("host").exists(), "retired host/ directory must remain permanently deleted");
     let mut manifests = Vec::new();
-    for rel in ["core", "imp", "ui", "ui/embedded_assets", "eval"] {
+    for rel in ["core", "imp", "ui", "ui/embedded_assets", "tools/eval"] {
         let p = root.join(rel).join("Cargo.toml");
         if p.is_file() {
             manifests.push(p);

@@ -407,7 +407,7 @@ describe('Packages W3.5a — scoped frame.state(commit) & host <imp-confirm-gate
       '-c',
       'import gzip, pathlib, sys; sys.path.insert(0, sys.argv[1]); from _js_minify import minify_js_bytes; ' +
         'print(len(gzip.compress(minify_js_bytes(pathlib.Path(sys.argv[2]).read_text()), compresslevel=9, mtime=0)))',
-      join(REPO_DIR, 'verifiers'),
+      join(REPO_DIR, 'tools', 'verify'),
       join(UI_DIR, 'components', 'dist', 'frame_commit.js'),
     ], { encoding: 'utf8' }).trim());
     assert.ok(gz > 0 && gz <= 12 * 1024, `frame_commit.js ${gz}B exceeds 12 KiB`);

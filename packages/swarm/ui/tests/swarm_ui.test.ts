@@ -210,7 +210,7 @@ function edge(src: string, kind: string, dst: string, createdAt = 1_000): EdgeRe
 
 function stripForGzip(src: string, isCss: boolean): string {
   if (isCss) {
-    // Match verifiers/_js_minify.py::minify_css (doctor.sh #10g canonical CSS stripped-gz).
+    // Match tools/verify/_js_minify.py::minify_css (doctor.sh #10g canonical CSS stripped-gz).
     const minifyGap = (span: string): string => span
       .replace(/\s+/g, ' ')
       .replace(/\s*([{};,>~])\s*/g, '$1')

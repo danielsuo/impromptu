@@ -313,11 +313,11 @@ jobs:
           test -x ./ui/scripts/build_frontend.sh
           test -f ./tsconfig.json
           sha256sum Cargo.lock > "${RUNNER_TEMP}/cargo-lock.sha256"
-          ./verifiers/doctor.sh --strict --skip-build-fe
-          ./verifiers/pre_push_audit.sh --skip-tests
+          ./tools/verify/doctor.sh --strict --skip-build-fe
+          ./tools/verify/pre_push_audit.sh --skip-tests
           sh -n ./install.sh
-          ./verifiers/test_install.sh
-          ./verifiers/verify_cloud_templates.sh --self-test
+          ./tools/verify/test_install.sh
+          ./tools/verify/verify_cloud_templates.sh --self-test
           git diff --exit-code -- ui/ packages/
           sha256sum -c "${RUNNER_TEMP}/cargo-lock.sha256"
 
@@ -2130,7 +2130,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             install.sh
-            deploy/cloud
+            tools/deploy/cloud
           sparse-checkout-cone-mode: false
 
       - name: Download x86_64-unknown-linux-gnu release artifact
@@ -2168,7 +2168,7 @@ jobs:
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/dist"
           install -m 0755 ./install.sh "${DIST_DIR}/install.sh"
-          PYTHONDONTWRITEBYTECODE=1 python3 ./deploy/cloud/render.py \
+          PYTHONDONTWRITEBYTECODE=1 python3 ./tools/deploy/cloud/render.py \
             --stage-release --tag "${RELEASE_TAG}" --out-dir "${DIST_DIR}"
 
           cd "${DIST_DIR}"
@@ -2247,7 +2247,7 @@ jobs:
           umask 077
 
           DIST_DIR="${RUNNER_TEMP}/dist"
-          PUB_FILE="${GITHUB_WORKSPACE}/deploy/cloud/release-signing-key.pub"
+          PUB_FILE="${GITHUB_WORKSPACE}/tools/deploy/cloud/release-signing-key.pub"
           KEY_FILE="${RUNNER_TEMP}/imp-release-ed25519.key"
           DER_PIN="${RUNNER_TEMP}/imp-release-pub-pin.der"
           DER_KEY="${RUNNER_TEMP}/imp-release-pub-derived.der"
@@ -2269,7 +2269,7 @@ jobs:
 
           if [[ -n "${IMP_RELEASE_ED25519_PRIVATE_KEY}" ]]; then
             if [[ "${KEY_PINNED}" -ne 1 ]]; then
-              echo "::error::IMP_RELEASE_ED25519_PRIVATE_KEY is set, but deploy/cloud/release-signing-key.pub is not pinned." >&2
+              echo "::error::IMP_RELEASE_ED25519_PRIVATE_KEY is set, but tools/deploy/cloud/release-signing-key.pub is not pinned." >&2
               exit 1
             fi
             python3 - "${KEY_FILE}" <<'PY'
@@ -2284,12 +2284,12 @@ jobs:
           import pathlib, sys
           der = pathlib.Path(sys.argv[1]).read_bytes()
           if len(der) != 44 or not der.startswith(bytes.fromhex("302a300506032b6570032100")):
-            print("deploy/cloud/release-signing-key.pub is not a 44-byte RFC 8410 Ed25519 SPKI key", file=sys.stderr)
+            print("tools/deploy/cloud/release-signing-key.pub is not a 44-byte RFC 8410 Ed25519 SPKI key", file=sys.stderr)
             sys.exit(1)
           PY
             openssl pkey -in "${KEY_FILE}" -pubout -outform DER -out "${DER_KEY}" >/dev/null
             if ! cmp -s "${DER_PIN}" "${DER_KEY}"; then
-              echo "::error::IMP_RELEASE_ED25519_PRIVATE_KEY does not match pinned deploy/cloud/release-signing-key.pub." >&2
+              echo "::error::IMP_RELEASE_ED25519_PRIVATE_KEY does not match pinned tools/deploy/cloud/release-signing-key.pub." >&2
               exit 1
             fi
             openssl pkeyutl -sign -inkey "${KEY_FILE}" -rawin \
@@ -2305,10 +2305,10 @@ jobs:
             install -m 0644 "${PUB_FILE}" "${DIST_DIR}/release-signing-key.pub"
             printf 'signed=true\n' >> "${GITHUB_OUTPUT}"
           elif [[ "${KEY_PINNED}" -eq 1 ]]; then
-            echo "::error::deploy/cloud/release-signing-key.pub is pinned, but secret IMP_RELEASE_ED25519_PRIVATE_KEY is missing; refusing unsigned release." >&2
+            echo "::error::tools/deploy/cloud/release-signing-key.pub is pinned, but secret IMP_RELEASE_ED25519_PRIVATE_KEY is missing; refusing unsigned release." >&2
             exit 1
           else
-            echo "::warning::Skipping SHA256SUMS.sig: IMP_RELEASE_ED25519_PRIVATE_KEY and deploy/cloud/release-signing-key.pub are both unprovisioned (cloud-init remains fail-closed until pinned)."
+            echo "::warning::Skipping SHA256SUMS.sig: IMP_RELEASE_ED25519_PRIVATE_KEY and tools/deploy/cloud/release-signing-key.pub are both unprovisioned (cloud-init remains fail-closed until pinned)."
             printf 'signed=false\n' >> "${GITHUB_OUTPUT}"
           fi
 
@@ -2455,7 +2455,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: deploy/cloud/release-signing-key.pub
+          sparse-checkout: tools/deploy/cloud/release-signing-key.pub
           sparse-checkout-cone-mode: false
 
       - name: Download, verify & upload version-pinned cloud templates
@@ -2473,7 +2473,7 @@ jobs:
           umask 077
 
           WORK="${RUNNER_TEMP}/cloud-s3"
-          PUB_FILE="${GITHUB_WORKSPACE}/deploy/cloud/release-signing-key.pub"
+          PUB_FILE="${GITHUB_WORKSPACE}/tools/deploy/cloud/release-signing-key.pub"
           OIDC_CFG="${WORK}/oidc-curl.cfg"
           OIDC_JSON="${WORK}/oidc.json"
           OIDC_TOK="${WORK}/oidc.jwt"
@@ -2499,7 +2499,7 @@ jobs:
           import pathlib, sys
           der = pathlib.Path(sys.argv[1]).read_bytes()
           if len(der) != 44 or not der.startswith(bytes.fromhex("302a300506032b6570032100")):
-            print("deploy/cloud/release-signing-key.pub is not a 44-byte RFC 8410 Ed25519 SPKI key", file=sys.stderr)
+            print("tools/deploy/cloud/release-signing-key.pub is not a 44-byte RFC 8410 Ed25519 SPKI key", file=sys.stderr)
             sys.exit(1)
           PY
             openssl pkeyutl -verify -pubin -inkey "${PUB_FILE}" -rawin \

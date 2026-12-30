@@ -803,7 +803,7 @@ describe('packages/tasks/ui markdown rendering & uniform typography contract', (
 
   it('4. renders markdown across every Task detail field and preserves <imp-markdown> + scroll across SSE', async () => {
     const now = 1_700_000_000_000;
-    let activeForm = 'Running `./verifiers/doctor.sh` with @worker-a1';
+    let activeForm = 'Running `./tools/verify/doctor.sh` with @worker-a1';
     const makeDetail = () => ({
       ok: true,
       store_id: 'default',
@@ -893,7 +893,7 @@ describe('packages/tasks/ui markdown rendering & uniform typography contract', (
         r.querySelector('.imp-tasks-meta-val')!,
       ]),
     );
-    assert.equal(metaByKey.get('Active')?.querySelector('code')?.textContent, './verifiers/doctor.sh');
+    assert.equal(metaByKey.get('Active')?.querySelector('code')?.textContent, './tools/verify/doctor.sh');
     assert.equal(metaByKey.get('Active')?.querySelector('a')?.getAttribute('href'), '/?view=agents&agent=worker-a1');
     assert.equal(metaByKey.get('Blocked')?.querySelector('strong')?.textContent, 'check');
     assert.equal(metaByKey.get('Parked')?.querySelector('em')?.textContent, 'upstream');
@@ -958,7 +958,7 @@ describe('packages/tasks/ui markdown rendering & uniform typography contract', (
     const headBefore = host.querySelector('.imp-tasks-detail-head')!;
     await detail.refresh();
     assert.equal(host.querySelector('.imp-tasks-detail-head'), headBefore);
-    activeForm = 'Finished `./verifiers/doctor.sh`';
+    activeForm = 'Finished `./tools/verify/doctor.sh`';
     await detail.refresh();
     assert.equal(host.querySelectorAll('.imp-tasks-prose')[1]!.querySelector('.imp-tasks-md'), descMd);
     assert.equal(host.querySelector('.imp-tasks-collapsible')?.open, true);

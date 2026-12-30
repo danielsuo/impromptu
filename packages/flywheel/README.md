@@ -69,11 +69,13 @@ self-cleanup, and the unified `flywheel` Impromptu development & UI skill
 
 ## Scoped `imp/` Protected-Root Grants (`MergeTrain`)
 
-`verifiers/doctor.sh` blocks pending edits under `core/` and `imp/` by default.
+`tools/verify/doctor.sh` blocks pending edits under `core/` and `imp/` by
+default.
 `IMPROMPTU_OWNER_APPROVED_IMP=1` unlocks pending edits strictly under `imp/`
 (never `core/`, and never skipping VCS-check errors);
 `IMPROMPTU_OWNER_APPROVED_CORE=1` stays unchanged.
-`verifiers/pre_push_audit.sh` has no separate protected-root gate and inherits
+`tools/verify/pre_push_audit.sh` has no separate protected-root gate and
+inherits
 both variables into its child `doctor.sh` call.
 
 For automated `MergeTrain` landing (`src/merge_train/shell.rs`), store

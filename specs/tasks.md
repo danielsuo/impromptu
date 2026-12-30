@@ -541,7 +541,7 @@ existing plus staged batch edges, it vetoes:
     `parked_reason` and `blocked_reason` are reserved for non-task `human:<id>`
     and `external:<label>` waits (audited continuously in background by
     `packages/flywheel`'s `builtin:coordination_axioms` health sweep and paired
-    with `verifiers/doctor.sh` static edge-write and hook-cap ratchets).
+    with `tools/verify/doctor.sh` static edge-write and hook-cap ratchets).
 
 **CAS atomicity across single-node and distributed stores:** Single-node
 backends serialize `store.commit.before` under `commit_gate`
@@ -1940,7 +1940,7 @@ filter) remains tracked separately before flipping this spec's overall status to
     `LandingGate` and `TaskDispatcher`.
 5.  **Manifest-level tag-prefix contracts (`owns_tags` / `reads_tags`):** With
     `packages/swarm` locked in as sole owner of `waiting:*` via `WaitTarget`,
-    should `plugin.toml` and `verifiers/doctor.sh` also declare and audit
+    should `plugin.toml` and `tools/verify/doctor.sh` also declare and audit
     `owns_tags` / `reads_tags` (alongside `emits` / `consumes` and
     `isolated_edge_kinds`) across all shared tag prefixes (`status:*`,
     `channel:*`, `role:*`, `waiting:*`), plus generic plugin-declared
@@ -1978,5 +1978,6 @@ filter) remains tracked separately before flipping this spec's overall status to
     mandatory LLM calls inside `packages/tasks`.
 -   Silent heuristic `depends_on` edges or auto-merging duplicate tasks without
     approval.
--   Any runtime edits to `core/`, `imp/`, `packages/`, `ui/`, or `verifiers/` in
+-   Any runtime edits to `core/`, `imp/`, `packages/`, `ui/`, or `tools/verify/`
+    in
     this spec change.

@@ -39,7 +39,7 @@ evolves:
     changes.
 
 Keep each spec's frontmatter `status` and its section below in sync (enforced by
-`verifiers/doctor.sh --strict`).
+`tools/verify/doctor.sh --strict`).
 
 ## Priority Legend
 

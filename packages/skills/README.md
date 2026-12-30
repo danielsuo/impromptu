@@ -28,7 +28,7 @@ discovery, turn-matched instruction injector, and Store ORM helpers.
     builder (`paths`, `fallback_paths`, `workspace`, `enforce_allowed_tools`,
     `skip_agents_md`, `no_global_skills`) plus `IMP_SKILLS_ISOLATED` /
     `IMP_NO_USER_SKILLS` host-global `~/.config/{impromptu,swarm}` & `~/.gemini`
-    filtering, repo-bounded `detect_workspace_root`, local `verifiers/` path
+    filtering, repo-bounded `detect_workspace_root`, local `tools/verify/` path
     rewriting, and `to_config_state` / `populate_state_in` /
     `handle_app_start` / `handle_turn_start` (fails closed on malformed
     `[skills]`).

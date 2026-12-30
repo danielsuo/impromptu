@@ -743,7 +743,7 @@ fn inspect_arch_emits_deterministic_health_report_and_enforces_ratchet() {
     );
     write("packages/p1/src/lib.rs", "pub fn p1_ping() {}\n");
     write(
-        "verifiers/arch_ratchet.toml",
+        "tools/verify/arch_ratchet.toml",
         "schema_version = 1\n[metrics]\nl2_sibling_dep_edges = 0\nmissing_manifests_or_unbundled = 0\nempty_plugin_groups = 0\nundeclared_or_colliding_tools = 0\nedge_alias_and_unowned_seams = 0\ncross_plugin_state_or_config_peeks = 0\nmissing_config_x_sections = 0\nundeclared_orm_tables = 0\nui_manifest_drift = 0\ndead_or_unmounted_surfaces = 0\nui_plugin_dep_count = 0\narch_doc_drift = 0\n",
     );
 

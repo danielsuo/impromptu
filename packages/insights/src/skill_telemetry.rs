@@ -71,6 +71,7 @@ const RESERVED_TOP_LEVEL_DIRS: &[&str] = &[
     "specs",
     "target",
     "todo",
+    "tools",
     "ui",
     "verifiers",
 ];

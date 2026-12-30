@@ -56,7 +56,7 @@ function canonicalStrippedGzipBytes(jsPath: string): number {
     '-c',
     'import gzip, pathlib, sys; sys.path.insert(0, sys.argv[1]); from _js_minify import minify_js_bytes; ' +
       'print(len(gzip.compress(minify_js_bytes(pathlib.Path(sys.argv[2]).read_text()), compresslevel=9, mtime=0)))',
-    join(REPO_DIR, 'verifiers'),
+    join(REPO_DIR, 'tools', 'verify'),
     jsPath,
   ], { encoding: 'utf8' }).trim();
   return Number(out);
@@ -367,7 +367,7 @@ describe('M4-D <imp-canvas-annotator>, purity, LOC/bundle budgets, prod manifest
     assert.deepEqual(bad.tokens, ['--imp-bogus-token', '--other-unknown']);
     assert.equal(bad.physical.length, 6);
 
-    const doctor = readFileSync(join(REPO_DIR, 'verifiers', 'doctor.sh'), 'utf8');
+    const doctor = readFileSync(join(REPO_DIR, 'tools', 'verify', 'doctor.sh'), 'utf8');
     assert.ok(doctor.includes('add_finding("v2-component-css"'), 'doctor.sh missing v2-component-css check');
     assert.ok(doctor.includes('physical directional CSS'), 'doctor.sh missing physical directional CSS check');
     assert.ok(doctor.includes('unscoped rule'), 'doctor.sh missing full @layer/@scope block-wrapping check');

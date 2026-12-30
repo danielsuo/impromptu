@@ -161,7 +161,7 @@ GitHub issues, pull requests, and external changes.
 :                              : { model, messages, tool_specs, stream     : KV-cache reuse, rejecting any reply with   :
 :                              : }`). Zero `impromptu_flywheel ->          : non-empty `calls`.                         :
 :                              : impromptu_models` crate edge (enforced by :                                            :
-:                              : `verifiers/doctor.sh`).                   :                                            :
+:                              : `tools/verify/doctor.sh`).                   :                                            :
 | `packages/speech2text/`       | Interactive omnibox dictation             | Keep `speech2text`'s tight interactive     |
 :                              : (`TranscribeBackend`,                     : caps untouched; define a small long-form   :
 :                              : `TranscriptionProvider\:\:{Auto,          : batch `AudioTranscriber` contract          :
@@ -1687,8 +1687,8 @@ No hidden weights, no online prompt self-editing, and no silent feed deletion:
 :         :                : `smoothed_precision` matches exact `Beta(2,  :
 :         :                : 2)` formula.                                 :
 
-Release gates for every implementation slice: `verifiers/doctor.sh --strict`,
-`verifiers/pre_push_audit.sh`,
+Release gates for every implementation slice: `tools/verify/doctor.sh --strict`,
+`tools/verify/pre_push_audit.sh`,
 `cargo clippy --workspace --all-targets -- -D warnings`, hermetic `cargo test`
 across `impromptu_net`, `impromptu_github`, and `impromptu_flywheel` (mock HTTP
 

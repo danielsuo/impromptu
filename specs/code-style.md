@@ -9,7 +9,8 @@ updated: 2026-12-30
 
 Authoritative engineering philosophy, Rust and TypeScript coding standards,
 architectural boundary invariants, and evaluation rubric for Impromptu (`core/`,
-`imp/`, `packages/*`, `ui/`, `eval/`, `verifiers/`, and downstream adapter
+`imp/`, `packages/*`, `ui/`, `tools/eval/`, `tools/verify/`, and downstream
+adapter
 crates). Both human/agent reviewers and automated Code Health watchers must
 evaluate against this single specification so architectural reviews and
 structural health checks remain consistent and converge to a fixed point.
@@ -34,7 +35,8 @@ axioms:
         rule is a plain `core::Func` grouped into an atomic `core::Plugin`.
 2.  **Structural Enforcement Over Prose Conventions**:
     -   Whenever a design rule, bug class, or review finding recurs, encode it
-        into types, compile-time checks, lints, `verifiers/doctor.sh --strict`,
+        into types, compile-time checks, lints,
+        `tools/verify/doctor.sh --strict`,
         or `imp/tests/architecture_test.rs` — and delete redundant prose once
         enforced.
 3.  **Strict Inward Coupling & Capability-vs-Policy Separation**:
@@ -95,9 +97,10 @@ axioms:
 -   **Protected roots**: Never edit `core/` or `imp/` without explicit owner
     approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
 -   **Generalize in OSS first**: Keep `core/`, `imp/`, `packages/`, `ui/`,
-    `eval/`, `skills/`, `specs/`, and `verifiers/` 100% free of internal
+    `tools/eval/`, `skills/`, `specs/`, and `tools/verify/` 100% free of
+    internal
     hostnames, proprietary service names, monorepo/workstation paths, personal
-    handles, and secrets (`verifiers/pre_push_audit.sh`).
+    handles, and secrets (`tools/verify/pre_push_audit.sh`).
 
 --------------------------------------------------------------------------------
 
@@ -192,7 +195,7 @@ axioms:
         vs. `OneWay` gated by `<imp-confirm-gate>`).
     -   Keep `ui/skills/` and
         `packages/flywheel/skills/flywheel/references/ui-feature-map.md` synced
-        with disk (`verifiers/doctor.sh --strict` `#10f`, `#11i`).
+        with disk (`tools/verify/doctor.sh --strict` `#10f`, `#11i`).
 
 --------------------------------------------------------------------------------
 
@@ -215,18 +218,21 @@ axioms:
     -   New config toggles or optional plugin hooks must test **both** enabled
         and disabled paths (`ui/tests/plugin_disable_modularity_test.rs`).
     -   UI changes must pass real fail-closed headless Chrome CDP suites
-        (`IMP_REQUIRE_CDP=1`: `./verifiers/test.sh --ui` or `--full-ui`).
-4.  **Scaled Verification Pipeline (`verifiers/`)**:
-    -   **Stage 0**: `./verifiers/doctor.sh --strict` (boundaries, `*Plugin`,
+        (`IMP_REQUIRE_CDP=1`: `./tools/verify/test.sh --ui` or `--full-ui`).
+4.  **Scaled Verification Pipeline (`tools/verify/`)**:
+    -   **Stage 0**: `./tools/verify/doctor.sh --strict` (boundaries, `*Plugin`,
         protected roots, `README.md` sync, `#10a-#10h` UI, `#11a-#11l`
         docs/harness).
-    -   **Stage 1**: `./verifiers/compile.sh`
+    -   **Stage 1**: `./tools/verify/compile.sh`
         (`cargo clippy --workspace --all-targets -- -D warnings` +
         `./ui/scripts/build_frontend.sh --check`).
-    -   **Stage 2**: `./verifiers/test.sh` (`--fast` for inner loops, `--ui` /
-        `--full-ui` for UI, bare `./verifiers/test.sh` for cross-crate sweeps).
-    -   **Stage 3**: `./verifiers/mutants.sh` when applicable.
-    -   **Pre-Push Hygiene**: `./verifiers/pre_push_audit.sh --skip-tests` (and
+    -   **Stage 2**: `./tools/verify/test.sh` (`--fast` for inner loops, `--ui`
+        /
+        `--full-ui` for UI, bare `./tools/verify/test.sh` for cross-crate
+        sweeps).
+    -   **Stage 3**: `./tools/verify/mutants.sh` when applicable.
+    -   **Pre-Push Hygiene**: `./tools/verify/pre_push_audit.sh --skip-tests`
+        (and
         downstream verifier checks when present).
     -   Always report **verbatim** CLI command, `exit 0` receipt, and exact
         `file:line` citations.
@@ -271,7 +277,8 @@ discipline below.
         `specs/concentric-trust-rings.md`, zero non-`store` sibling plugin
         edges, zero `packages/store/` domain leakage), cross-crate duplicated
         codecs/transports/runners, raw cross-crate magic strings, and
-        `verifiers/doctor.sh --strict` + `verifiers/pre_push_audit.sh` parity.
+        `tools/verify/doctor.sh --strict` + `tools/verify/pre_push_audit.sh`
+        parity.
 3.  **Fixed-Point & Zero-Churn Discipline**:
     -   Group findings deterministically by
         `(rule_id, crate_or_component, file_or_symbol)` and deduplicate against

@@ -1855,6 +1855,9 @@ export function extractTaskAreas(task: TaskRow): readonly string[] {
     if (first === 'packages') {
       const slug = parts[1];
       if (slug && !slug.includes('*') && !slug.includes('.')) out.add(slug);
+    } else if (first === 'tools') {
+      if (parts[1] === 'verify') out.add('verifiers');
+      else if (parts[1] === 'eval') out.add('eval');
     } else if (TOP_LEVEL_SCOPE_AREAS.has(first)) {
       out.add(first);
     }

@@ -7,9 +7,9 @@ description: "Universal deterministic verification orchestrator and project-veri
 
 Universal deterministic verification orchestrator for any project. Dispatches
 machine-executable stages via `verify` (`doctor`, `compile`, `test`, `mutants`,
-`live`, `final`, `stats`). Verifier suites live in `./imp/` (or `./verifiers/`)
-inside the target project, resolved via `verify path` or
-`verify <stage> --path`.
+`live`, `final`, `stats`). In Impromptu, invoke `./tools/verify/<stage>.sh`
+directly; for projects using `./imp/` or `./verifiers/`, resolve the suite via
+`verify path` or `verify <stage> --path`.
 
 Once deterministic verification passes (100% green exit code), the unsubmitted
 diff is handed off to a dedicated **Reviewer Agent** (or review skill) to audit
@@ -44,7 +44,7 @@ against `AGENTS.md` and engineering principles before review or mailing.
 Execute verification across two loops with strict step-gating and scaling:
 
 -   **Inner loop (< 5s, development iteration)**: run the narrowest affected
-    target (`verify test <crate_or_target>`, `./verifiers/test.sh --fast
+    target (`verify test <crate_or_target>`, `./tools/verify/test.sh --fast
     [target]`, or the single edited test target in the repo's active
     build/test runner) after each sub-step. **Never** run full-workspace
     sweeps, wildcard package-tree / `:all` builds, or cache-bypassing
@@ -52,7 +52,8 @@ Execute verification across two loops with strict step-gating and scaling:
 -   **Single active runner & no redundant build/probe discipline**:
     *   **One active build/test runner**: Use ONE authoritative build/test
         runner per task (either the project's native test runner OR `verify` /
-        `verifiers/test.sh`). Never run `verifiers/test.sh` redundantly over
+        `tools/verify/test.sh`). Never run `tools/verify/test.sh` redundantly
+        over
         the same unchanged targets immediately after an equivalent native
         package test run unless cross-crate or workspace-level contracts also
         changed.
@@ -68,11 +69,12 @@ Execute verification across two loops with strict step-gating and scaling:
     iterations) until green.
 -   **Proportional scaling**:
     *   *Doc, typo, skill, or comment edits*: Stage 0/1 only (`verify doctor` /
-        `verify compile`, or `./verifiers/test.sh --fast` for docs/skills-only
+        `verify compile`, or `./tools/verify/test.sh --fast` for
+        docs/skills-only
         diffs; skip full workspace test suites).
     *   *Local bug fixes / isolated single-crate or single-package modules*:
         Stages 1 & 2 scoped to the **affected crate/package** (`verify compile`
-        + `./verifiers/test.sh --fast <target>` or the full affected
+        + `./tools/verify/test.sh --fast <target>` or the full affected
         package/crate test target) — do not run unrelated crates or
         multi-package workspace sweeps unless shared cross-crate code changed.
     *   *Plugin creation or single-plugin changes (`packages/<name>/`)*: Run the
@@ -105,7 +107,7 @@ Before claiming completion or handing off to `@reviewer`, execute both checks:
     symbol and exact signature is present (catching missing re-exports or field
     mismatches before review).
 2.  **Full affected package/crate regression run**: Run the **full affected
-    package or crate test target** (`./verifiers/test.sh <crate>`,
+    package or crate test target** (`./tools/verify/test.sh <crate>`,
     `cargo test -p <crate>`, or the single affected package suite — **not**
     unrelated workspace packages unless shared cross-crate contracts changed,
     and never only `--test <new_test>` or `--filter <new_case>`). Isolated new
@@ -118,10 +120,10 @@ Before claiming completion or handing off to `@reviewer`, execute both checks:
 All stages are pure, machine-executable contracts (exit 0 on success): 0.
 **Stage 0: Health check**: `verify doctor` (tooling, structural hygiene, and
 boundary checks). Scale strictly to the §2 risk tier: isolated UI/doc/skill
-inner-loop turns run `./verifiers/pre_push_audit.sh --fast` plus diff-scoped
+inner-loop turns run `./tools/verify/pre_push_audit.sh --fast` plus diff-scoped
 checks, while Rust, build/config, cross-crate, and pre-push/merge-train landings
-run full `./verifiers/doctor.sh --strict` +
-`./verifiers/pre_push_audit.sh --skip-tests` (reviewers audit fresh passing
+run full `./tools/verify/doctor.sh --strict` +
+`./tools/verify/pre_push_audit.sh --skip-tests` (reviewers audit fresh passing
 receipts without duplicate re-runs). Run `agentic_audit.sh` (`verify agentic`)
 out-of-band on periodic health sweeps or explicit architectural audits—never as
 a mandatory blocker on every inner-loop turn. 1. **Stage 1: Compile code (<

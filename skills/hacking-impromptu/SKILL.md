@@ -188,15 +188,15 @@ Scale checks to what you touched (see `skills/verify/SKILL.md` and
 
 ```bash
 # Always after docs, skills, or plugin manifests:
-./verifiers/doctor.sh --strict
-./verifiers/pre_push_audit.sh --skip-tests --allow-monorepo-layout
+./tools/verify/doctor.sh --strict
+./tools/verify/pre_push_audit.sh --skip-tests --allow-monorepo-layout
 
 # After any .ts/.tsx UI edit:
 ./ui/scripts/build_frontend.sh
-./verifiers/test.sh --ui
+./tools/verify/test.sh --ui
 
 # After Rust or plugin code changes (run the plugin verifier when editing a plugin):
 ./packages/<name>/verifiers/verify.sh
-./verifiers/compile.sh
-./verifiers/test.sh <target>
+./tools/verify/compile.sh
+./tools/verify/test.sh <target>
 ```

@@ -8473,12 +8473,12 @@ fn select_fast_path_or_batch_aged_trailing_slot_guards_thresholds_scopes_and_ran
 
     // EC4: Shared-boundary preference without starvation, boundary prefix, and tie-breaking.
     {
-        // Non-boundary prefix: 5h non-boundary P3 beats 10h verifiers/ P3.
+        // Non-boundary prefix: 5h non-boundary P3 beats 10h tools/verify/ P3.
         let mut nb_prefix = fresh_p2s(6);
         nb_prefix.push(mk(
             "p3-boundary-10h",
             3,
-            &["verifiers/doctor.sh"],
+            &["tools/verify/doctor.sh"],
             Some(now_ms - 10 * hour_ms),
         ));
         nb_prefix.push(mk(
@@ -8492,12 +8492,12 @@ fn select_fast_path_or_batch_aged_trailing_slot_guards_thresholds_scopes_and_ran
             vec!["p2-0", "p2-1", "p2-2", "p2-3", "p2-4", "p3-nonboundary-5h"]
         );
 
-        // Non-boundary prefix: sole 10h verifiers/ P3 is still picked (no permanent starvation).
+        // Non-boundary prefix: sole 10h tools/verify/ P3 is still picked (no permanent starvation).
         let mut sole_boundary = fresh_p2s(6);
         sole_boundary.push(mk(
             "p3-boundary-10h",
             3,
-            &["verifiers/doctor.sh"],
+            &["tools/verify/doctor.sh"],
             Some(now_ms - 10 * hour_ms),
         ));
         assert_eq!(
@@ -8510,7 +8510,7 @@ fn select_fast_path_or_batch_aged_trailing_slot_guards_thresholds_scopes_and_ran
             vec!["p2-0", "p2-1", "p2-2", "p2-3", "p2-4", "p3-boundary-10h"]
         );
 
-        // Prefix already containing a shared-boundary path: older 10h verifiers/ P3 wins.
+        // Prefix already containing a shared-boundary path: older 10h tools/verify/ P3 wins.
         let mut boundary_prefix = fresh_p2s(6);
         boundary_prefix[0].body["file_scopes"] = json!(["packages/store/src/lib.rs"]);
         boundary_prefix.push(mk(
@@ -8522,7 +8522,7 @@ fn select_fast_path_or_batch_aged_trailing_slot_guards_thresholds_scopes_and_ran
         boundary_prefix.push(mk(
             "p3-boundary-10h",
             3,
-            &["verifiers/doctor.sh"],
+            &["tools/verify/doctor.sh"],
             Some(now_ms - 10 * hour_ms),
         ));
         assert_eq!(

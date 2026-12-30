@@ -14,7 +14,7 @@
 //   - Property keys, private fields (`#x`), labels, `import.meta`, `new.target`.
 //   - Shorthand object properties/destructuring (`{ foo }` -> `{ foo:a }`).
 //   - Exact original whitespace/newlines/ASI/strings/regexes/comments (edits
-//     are pure identifier-span splices; `verifiers/_js_minify.py` runs next).
+//     are pure identifier-span splices; `tools/verify/_js_minify.py` runs next).
 // Fails closed (returns input unchanged) on parse errors, `with`, direct
 // `eval`, unicode-escaped identifiers, or unexpected AST identifier parents.
 //

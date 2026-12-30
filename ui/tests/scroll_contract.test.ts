@@ -1,6 +1,6 @@
 /**
- * Static & pure-Node scrollability contract suite (enforced by `verifiers/doctor.sh`
- * and discovered by `verifiers/test.sh`).
+ * Static & pure-Node scrollability contract suite (enforced by `tools/verify/doctor.sh`
+ * and discovered by `tools/verify/test.sh`).
  *
  * Prevents the recurring structural scroll bugs across `ui/` and `plugins/<name>/ui/`:
  *  1. Plugin stylesheets sitting in `@layer components` instead of `@layer widgets`

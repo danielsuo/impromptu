@@ -299,7 +299,7 @@ const pSpec = (
 ): CloudParameterSpec => ({ type, secret, url_param: urlParam, ...extra });
 
 /**
- * Static offline catalog mirroring `deploy/cloud/manifest.json` (used in zero-backend `demoMode`
+ * Static offline catalog mirroring `tools/deploy/cloud/manifest.json` (used in zero-backend `demoMode`
  * so `Try Demo` and the Cloud Setup Drawer issue zero external requests).
  */
 export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
@@ -332,7 +332,7 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
       free_tier_expires_months: 12,
       egress_cap_mb: 0,
       egress_conserve_default: false,
-      template_path: 'deploy/cloud/aws/cloudformation.yaml',
+      template_path: 'tools/deploy/cloud/aws/cloudformation.yaml',
       template_url: 'https://impromptu-cloud-templates.s3.amazonaws.com/v0.0.1/cloudformation.yaml',
       launch_url_template: 'https://console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?templateURL={template_url_encoded}&stackName=impromptu&param_PostgresMode={postgres_mode}&param_InstanceType={instance_type}',
       default_launch_url: 'https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Fimpromptu-cloud-templates.s3.amazonaws.com%2Fv0.0.1%2Fcloudformation.yaml&stackName=impromptu&param_PostgresMode=local&param_InstanceType=t3.micro',
@@ -383,9 +383,9 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
       egress_warning_mb: 750,
       egress_conserve_mb: 900,
       egress_conserve_default: true,
-      template_path: 'deploy/cloud/gcp/main.tf',
-      launch_url_template: 'https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=deploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md',
-      default_launch_url: 'https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=deploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md',
+      template_path: 'tools/deploy/cloud/gcp/main.tf',
+      launch_url_template: 'https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=tools%2Fdeploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md',
+      default_launch_url: 'https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=tools%2Fdeploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md',
       default_region: 'us-west1',
       regions: ['us-west1', 'us-central1', 'us-east1'],
       compute: {
@@ -409,7 +409,7 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
         ],
       },
       eligibility_summary: 'Always Free (1 non-preemptible e2-micro/mo, 30 GB-mo pd-standard in us-west1/us-central1/us-east1, 1 GB/mo North America egress excluding China and Australia). Requires a billing account on file; egress above 1 GB/mo is billed (~$0.08-$0.12/GB). No Always-Free Cloud SQL tier.',
-      teardown_hint: 'Run `terraform destroy` in deploy/cloud/gcp (set retain_storage_on_delete=false to also delete the boot disk).',
+      teardown_hint: 'Run `terraform destroy` in tools/deploy/cloud/gcp (set retain_storage_on_delete=false to also delete the boot disk).',
       parameters: {
         project_id: pSpec('string', false, null, { required: true }),
         instance_name: pSpec('string', false, null, { default: 'impromptu' }),
@@ -441,12 +441,12 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
       free_tier_expires_months: 12,
       egress_cap_mb: 15360,
       egress_conserve_default: false,
-      template_path: 'deploy/cloud/azure/azuredeploy.json',
+      template_path: 'tools/deploy/cloud/azure/azuredeploy.json',
       template_url: 'https://impromptu-cloud-templates.s3.amazonaws.com/v0.0.1/azuredeploy.json',
-      source_template_path: 'deploy/cloud/azure/main.bicep',
-      ui_definition_path: 'deploy/cloud/azure/createUiDefinition.json',
-      launch_url_template: 'https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json',
-      default_launch_url: 'https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json',
+      source_template_path: 'tools/deploy/cloud/azure/main.bicep',
+      ui_definition_path: 'tools/deploy/cloud/azure/createUiDefinition.json',
+      launch_url_template: 'https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json',
+      default_launch_url: 'https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json',
       default_region: 'eastus',
       regions: ['eastus', 'eastus2', 'westus2', 'westus3', 'centralus', 'westeurope', 'northeurope', 'southeastasia'],
       compute: {
@@ -731,7 +731,7 @@ export function assertSecretFreeLaunchUrl(rawUrl: string, providerId?: CloudProv
   return rawUrl;
 }
 
-/** Validates a raw `deploy/cloud/manifest.json` payload at the API boundary. */
+/** Validates a raw `tools/deploy/cloud/manifest.json` payload at the API boundary. */
 export function parseCloudManifest(raw: unknown): CloudManifest {
   if (!isObj(raw) || raw['schema_version'] !== 1 || !isObj(raw['providers'])) {
     throw Object.assign(new Error('Invalid cloud launch catalog manifest.'), { code: 'E_CLOUD_MANIFEST_INVALID' });

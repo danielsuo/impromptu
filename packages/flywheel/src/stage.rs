@@ -32,7 +32,7 @@ pub const DEFAULT_DEV_STAGE_PORT: u16 = 7701;
 pub const ENV_STAGE_OWNER_PID: &str = "IMP_STAGE_OWNER_PID";
 pub const ENV_UI_INVARIANT_CHANGE: &str = "IMPROMPTU_UI_INVARIANT_CHANGE";
 pub const ENV_UI_INVARIANT_REASON: &str = "IMPROMPTU_UI_INVARIANT_REASON";
-pub const PRE_PUSH_AUDIT_SCRIPT_REL: &str = "verifiers/pre_push_audit.sh";
+pub const PRE_PUSH_AUDIT_SCRIPT_REL: &str = "tools/verify/pre_push_audit.sh";
 
 const MAX_TASK_ID_LEN: usize = 128;
 static LEASE_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);

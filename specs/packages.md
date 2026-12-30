@@ -135,7 +135,7 @@ That conflation mixes domain-free substrate (`store`, `turn`, `compaction`,
 | # | Measured Defect at `[HEAD]` | Exact Evidence | Operational Cost |
 |---:|---|---|---|
 | **P1** | **Inverted foundation (`store -> turn`)** | `31/33` other OSS plugins depend on `impromptu_turn` directly and `33/33` (`100%`) transitively because `plugins/store` imports 7 non-LLM top-level `impromptu_turn::*` paths (10 leaf symbols) across 7 files (`tools.rs`, `hooks.rs`, `rpc.rs`, `rpc_server.rs`, `adapter.rs`, `watcher.rs`, `store.rs`). Meanwhile `core/src/plugin/builder.rs` (`PluginBuilder`, `535` L) has `0` production callers in `plugins/`, while 5 plugins (`acp`, `claude`, `codex`, `speech2text`, `workbench`) import `impromptu_turn` solely for `PluginBuilder::new`. | `imp state` (`imp store`), `postgres_store`, `store_http`, `git`, and `workspace` cannot compile without the LLM turn-loop crate. |
-| **P2** | **Fat-L1 substrate loophole** | `L1_SUBSTRATE_CRATES` (`plugins/services/src/contracts/arch.rs`) marks `impromptu_models` and `impromptu_agents` as free-to-import substrates, masking fan-out behind `l2_sibling_dep_edges = 6` (`verifiers/arch_ratchet.toml`). `7/10` dependents of `impromptu_agents` (`computer`, `diff`, `flywheel`, `services`, `skills`, `swarm`, `tasks`) pull in `25,688` L + `axum` + `mcp_tools_lead.rs` + `impromptu_models` + `17` embedded UI assets solely for `CommandHandler` and/or `AfterCommitHandler`. | Forces the inverted `ModelsCommandHandler` adapter (`plugins/agents/src/session_commands.rs`) and bloats every coordinator rebuild. |
+| **P2** | **Fat-L1 substrate loophole** | `L1_SUBSTRATE_CRATES` (`plugins/services/src/contracts/arch.rs`) marks `impromptu_models` and `impromptu_agents` as free-to-import substrates, masking fan-out behind `l2_sibling_dep_edges = 6` (`tools/verify/arch_ratchet.toml`). `7/10` dependents of `impromptu_agents` (`computer`, `diff`, `flywheel`, `services`, `skills`, `swarm`, `tasks`) pull in `25,688` L + `axum` + `mcp_tools_lead.rs` + `impromptu_models` + `17` embedded UI assets solely for `CommandHandler` and/or `AfterCommitHandler`. | Forces the inverted `ModelsCommandHandler` adapter (`plugins/agents/src/session_commands.rs`) and bloats every coordinator rebuild. |
 | **P3** | **Five mixed-bag monoliths (`47.2%` of OSS plugin Rust)** | `agents` (`25,688` L), `services` (`75,210` L), `swarm` (`127,464` L), `flywheel` (`92,913` L), and `tape` (`18,770` L) total `340,045 / 721,110` L (`47.2%`). `tape` is the only plugin forcing `impromptu_store` `features = ["sqlite"]` + `rusqlite`. `services` acts as a reincarnated host crate spanning RBAC, UI block validation, blobs, auto-update, approvals, and architecture gates. | Unrelated features cannot be disabled, uninstalled, or sandboxed independently; `flywheel` opens Tape's `traces.db` directly via `rusqlite` and duplicates GitHub REST calls to dodge G1. |
 | **P4** | **UI baking, adapter drift & `ui/src/` blind spot** | Cross-plugin TS imports are already `0`, yet 10 Rust crates bake UI via `143` `include_str!`/`include_bytes!` calls (`workbench` `32`, `swarm` `47`, `models` `13`, `diff` `12`, `views` `12`, `flywheel` `8`, `tasks` `8`, `agents` `4`, `speech2text` `4`, `computer` `3`). `27/28` `[[ui.blocks]]` use same-origin `imp.module@1` (only `computer.watch` uses `imp.frame@1`; only `flywheel.dashboard` also offers `imp.view@1`). `8/28` declare `reads: ['*']`. `8/10` plugin UIs duplicate Direct-Store adapters (causing two live `cmd-${clientOpId}` drift bugs in `plugins/tasks/ui/index.ts`). `ui/src/` holds `24,960` L of G10-counted `api_*.rs` plus `34,497` L across 20 uncounted domain/RPC/cache files (`59,457` L combined). | Editing a UI view recompiles a Rust coordinator; `StaticUiHost` lacks a `mvp_plugins.json` producer; `workbench` cannot be cleanly uninstalled; drifted adapters silently break `agent_command` execution. |
 | **P5** | **Scattered v1 installs & `core/` headroom ceiling** | `collect_bundle_asset_moves` (`imp/src/cli/plugin_share/install.rs`) scatters v1 bundle files across 6 sibling folders (`skills`, `layouts`, `themes`, `widgets`, `shared_sessions/<name>`, `shared_configs/<name>`) under `$XDG_DATA_HOME/impromptu/` plus `plugins/<name>/`. Meanwhile `core/src/` sits at `16,847 / 16,850` L (`3` L headroom, `imp/tests/architecture_test.rs`) because `8,102` L of OS/process/disk I/O and supervisor code (`child.rs`, `watch.rs`, `stack.rs`, `config.rs`, `plugin/{discovery,exec,peer,prepare,reload,supervisor}.rs`, `rpc/transport/*`) shares the crate with pure wire types. | Uninstall cannot be a single atomic directory delete, and `core/` cannot serve as a clean pure-traits hub until I/O moves out to `imp/`. |
@@ -226,9 +226,9 @@ named owner:
 
 <!-- mdformat on -->
 
-Supporting non-runtime repository directories (`eval/`, `mobile/` including
-`mobile/push-relay/`, `specs/`, `verifiers/`, `scripts/`) keep their existing
-roles; `eval/` and `mobile/rust/` are consumers (never imported by `core/`,
+Supporting non-runtime repository directories (`tools/eval/`, `mobile/` including
+`mobile/push-relay/`, `specs/`, `tools/verify/`, `tools/scripts/`) keep their existing
+roles; `tools/eval/` and `mobile/rust/` are consumers (never imported by `core/`,
 `ui/`, or `packages/*`). Downstream distributions MAY maintain a parallel
 `<vendor>/packages/` overlay following the exact same six-slot and depth-1 star
 rules (`TrustRing::Ring1b` when compiled in, `Ring2` when installed
@@ -519,7 +519,7 @@ unauthorized scopes to a caller) and MUST evict entries immediately on
 `core/src/agent/` holds strictly pure **single-agent** traits and wire types
 (zero I/O, zero `core::state` or `core::protocol` imports). `packages/agent` is
 the equal-peer default native `Agent` package (kept out of `imp/` so
-`imp state` and `imp ui` never drag in LLM turn-loop code, and so `eval/` can
+`imp state` and `imp ui` never drag in LLM turn-loop code, and so `tools/eval/` can
 embed it without pulling in the CLI). It has **zero** `swarm` hardcoded inside
 it — it speaks `swarm` simply because `packages/swarm` is installed.
 
@@ -922,7 +922,7 @@ live in `core::pkg`. **`workbench` is an uninstallable equal-peer package in
     `impromptu_ui`), `imp/` wires it into `imp/src/pkg/`'s
     `UiManifestValidator` hook to validate `[[ui.blocks]]`, `[[ui.pages]]`,
     `[[ui.shortcuts]]`, and `*.view.json` without pulling `axum`, `reqwest`,
-    `image`, or `nix`, preserving `verifiers/doctor.sh` rule `11a`
+    `image`, or `nix`, preserving `tools/verify/doctor.sh` rule `11a`
     (`boundary-imp-no-ui`). To keep `packages/views` strictly `core/`-only
     (never importing `ui/manifest` and keeping `ViewSpec` out of `core/`),
     `imp/` also injects `core::pkg::UiManifestValidator` (exposing
@@ -1003,7 +1003,7 @@ live in `core::pkg`. **`workbench` is an uninstallable equal-peer package in
 ### 2.8 Explicit Crate & LOC Ceilings (5-Dir Budget Table)
 
 Every non-package top-level directory has a hard crate-count ceiling, a hard
-non-test Rust LOC ceiling (ratcheted in `verifiers/arch_ratchet.toml`), and a
+non-test Rust LOC ceiling (ratcheted in `tools/verify/arch_ratchet.toml`), and a
 banned-dependency list. This intentionally replaces the legacy mixed `16,850` L
 `core/src/` ceiling (`16,847` L at `[HEAD]`) with a **pure-traits-only**
 `27,000` L post-`W5` ceiling (exact sum of the five module caps plus the shared
@@ -1019,19 +1019,19 @@ modules migrate from `core/src/` into `imp/src/runtime/`):
 | `imp/` | 1 (+ `imp/tests/common`) | `55,000` (`src/pkg <= 10,000`, `src/runtime <= 10,000`) | Unconditional `packages/*` deps (all `packages/*` MUST be `optional = true`); `impromptu_ui` `optional = true`; `0` new external crates | `33,326` L at `[HEAD]` + `~8,102` L I/O/supervisor moved from `core/` + `imp/src/pkg/` + `services` host-setup wiring, minus `PolicyDocBundle` overlay logic (to `packages/store`) and `Flywheel`. |
 | `ui/` | 3 (`manifest`, `host`, `embedded_assets`) | `45,000` (`manifest <= 16,000`, `embedded_assets <= 100`) | `imp/`, `packages/*`, `rusqlite`; `manifest` bans `axum`/`reqwest`/`image`/`nix` | Strictly `core/` only + `imp state` HTTP/SSE at runtime. `manifest` holds up to `15,100` L; `ui/` down from `152,347` L post-`W5`. |
 | `skills/` | `0` | `0` *(Markdown only)* | Any `Cargo.toml` or `.rs` file | Literal universal `SKILL.md` files + `references/`. Loader lives in `packages/skills` (`11,093` L at `[HEAD]`). |
-| `packages/*` | 1+ per equal-peer package | Per-package ratchet (no new monoliths) | Any sibling `packages/B`, `imp/`, `ui/*` (Rust), `eval/`, `mobile/rust`, `mobile/push-relay`; `packages/agent` bans `rusqlite`/`axum`/`reqwest` | Strictly `core/` only (depth-1 star). No `packages/default/`, `packages/solo/`, or `packages/core-tools/`. |
+| `packages/*` | 1+ per equal-peer package | Per-package ratchet (no new monoliths) | Any sibling `packages/B`, `imp/`, `ui/*` (Rust), `tools/eval/`, `mobile/rust`, `mobile/push-relay`; `packages/agent` bans `rusqlite`/`axum`/`reqwest` | Strictly `core/` only (depth-1 star). No `packages/default/`, `packages/solo/`, or `packages/core-tools/`. |
 
 <!-- mdformat on -->
 
 ### 2.9 Three Mechanical `doctor.sh` Guardrails
 
 The five-directory depth-1 star stays clean only when enforced by deterministic,
-fail-closed CI checks in `verifiers/doctor.sh --strict` (and `check_g1_dag` in
+fail-closed CI checks in `tools/verify/doctor.sh --strict` (and `check_g1_dag` in
 `arch_gates.rs`):
 
 1.  **Guardrail 1 — Strict Depth-1 Star DAG (`boundary-core-pkg-dag`):**
     -   Every `packages/*` Rust crate MAY depend **only** on `impromptu_core`
-        (never `imp/`, `ui/*`, `eval/`, `mobile/rust`, `mobile/push-relay`, or
+        (never `imp/`, `ui/*`, `tools/eval/`, `mobile/rust`, `mobile/push-relay`, or
         any sibling `packages/B`). Fixes the `[HEAD]` `check_g1_dag` bug in
         `plugins/services/src/contracts/arch_gates.rs` where
         `!plugin_pkgs.contains(dep)` accidentally permits depending on
@@ -1056,7 +1056,7 @@ fail-closed CI checks in `verifiers/doctor.sh --strict` (and `check_g1_dag` in
     (`core-dir-budgets`):**
     -   Enforce every row of §2.8 (crate count, non-test Rust LOC, `core/`
         per-module sub-caps summing to `27,000` L, and banned dependencies).
-    -   Enforce downward-only ratchets in `verifiers/arch_ratchet.toml`:
+    -   Enforce downward-only ratchets in `tools/verify/arch_ratchet.toml`:
         `imp.module@1` blocks (`<= 27` ceiling), `reads: ['*']` (`8 -> 0`),
         `@imp/core/host/client` imports in package UIs (`9 -> 0`),
         `include_str!`/`include_bytes!` of `ui/` in non-asset Rust crates
@@ -1904,7 +1904,7 @@ rejecting unsupported keywords, local `#` RFC 6901 `$ref` only, no cyclic
     emitter in `imp/src/pkg/` (zero npm packages, zero runtime JS emitted, keys sorted
     lexicographically, LF line endings, header stamped with source schema
     SHA-256) to generate `ui/types.gen.d.ts`. `imp pkg validate --strict` and
-    `verifiers/doctor.sh` fail with `E_PKG_CODEGEN_STALE` on any diff.
+    `tools/verify/doctor.sh` fail with `E_PKG_CODEGEN_STALE` on any diff.
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
@@ -2583,10 +2583,10 @@ stay together as single cohesive packages with decoupled slot seams; only
 total `Cargo.toml` files including root workspace):* `core/` (`29f / 16,847` L,
 `0` plugin deps), `imp/` (`56f / 33,326` L, `31/34` direct plugin deps — omits
 only `git`, `speech2text`, `views`), `imp/tests/common/` (`2f / 795` L, `1`
-dep: `turn`), `eval/` (`9f / 6,680` L, `2` deps: `compaction`, `turn`), `ui/`
+dep: `turn`), `tools/eval/` (`9f / 6,680` L, `2` deps: `compaction`, `turn`), `ui/`
 (`97f / 152,347` L, `10/34` direct plugin deps: `feedback`, `models`,
 `services`, `skills`, `store`, `swarm[f=store]`, `tape`, `tasks`, `telemetry`,
-`turn`; `verifiers/arch_ratchet.toml` baseline `ui_plugin_dep_count = 11`),
+`turn`; `tools/verify/arch_ratchet.toml` baseline `ui_plugin_dep_count = 11`),
 `ui/embedded_assets/` (`1f / 40` L, `0` deps), standalone `mobile/rust/`
 (`6f / 3,799` L, `16/34` direct plugin deps), and standalone
 `mobile/push-relay/` (`12f / 3,987` L, `0` deps). Note that
@@ -2662,7 +2662,7 @@ crates** (`31 + 23 + 10 + 4 + 4 + 1 = 73`):
 
 <!-- mdformat on -->
 
--   **Exact 6 G1 violations** (`verifiers/arch_ratchet.toml`
+-   **Exact 6 G1 violations** (`tools/verify/arch_ratchet.toml`
     `l2_sibling_dep_edges = 6`): (1) `impromptu_codemode -> impromptu_shell`,
     (2) `impromptu_fs -> impromptu_shell`, (3) `impromptu_services ->
     impromptu_shell`, (4) `impromptu_skills -> impromptu_shell`, (5)
@@ -2868,12 +2868,12 @@ be dispatched immediately without merge overlap:
 | Slice | Single Concern | Owned / Touched Paths | Depends On | Exit Gate |
 |---|---|---|---|---|
 | **`W0.1`** | Add `slot` (`ui\|protocol\|tool\|skill\|state\|agent`) to `ManifestArchMeta` (`FB-4` p1); fix `check_g1_dag` allowlist (block `impromptu_eval`). | `plugins/services/src/contracts/{arch,arch_gates}.rs` | — | `arch_gates` tests green. |
-| **`W0.2`** | Ban `utils/`/`util/`/`common/`/`helpers/`/`shared/`/`contracts/`, `packages/{default,solo,core-tools}/`, and Rust in `skills/`; lock ratchets (G10 `59,457` L, `imp.module@1` `27`, `reads: ['*']` `8`, `include_*!` `143`, `@imp/core/host/client` `9`, cross-plugin `/api/<other>/*`). | `verifiers/{doctor.sh,arch_ratchet.toml}` | — | `doctor.sh --strict` green. |
+| **`W0.2`** | Ban `utils/`/`util/`/`common/`/`helpers/`/`shared/`/`contracts/`, `packages/{default,solo,core-tools}/`, and Rust in `skills/`; lock ratchets (G10 `59,457` L, `imp.module@1` `27`, `reads: ['*']` `8`, `include_*!` `143`, `@imp/core/host/client` `9`, cross-plugin `/api/<other>/*`). | `tools/verify/{doctor.sh,arch_ratchet.toml}` | — | `doctor.sh --strict` green. |
 | **`W0.3`** | Fix stale `ARCHITECTURE.md` & `AGENTS.md` notes (`16,850` L, `ProjectionRegistry`, `tape`/`telemetry`, `imp` SQLite note). | `ARCHITECTURE.md`, `AGENTS.md` | — | `doctor.sh --changed-only --strict`. |
 | **`W1.1`** | Drop `codemode -> shell` via `str::{floor,ceil}_char_boundary` (`-1` edge, G1 `6 -> 5`). | `plugins/codemode/` | — | `codemode` tests; `0` `shell` dep. |
 | **`W1.2`** | Drop `claude`/`codex -> store` (`epoch_now_ms` -> `SystemTime`) and switch `acp, claude, codex, speech2text, workbench` to `impromptu_core::plugin::PluginBuilder` (`-7` edges). | `plugins/{acp,claude,codex,speech2text,workbench}/` | — | 5 crate tests; `73 -> 65` edges. |
 | **`W1.3`** | Fix both live `cmd-${clientOpId}` drift sites (`tasks.pipeline.control`, `tasks.nudge`): `cmd:`, `status:queued`, `AgentCommandBody` (`door: "one_way"` for `reset_breaker` & bulk `unpark_all`; `FB-6` p1). | `plugins/tasks/ui/index.ts` + test | — | Both claimed by `CommandExecutor`. |
-| **`W2.1`** | Update `core/` budget rule (transitional `<= 35,102` L, pure-traits denylist, intra-`core` isolation check); declare empty `pub mod {state,agent,protocol,tool,pkg};` stubs in `core/src/lib.rs`; register shared test target(s) in `core/Cargo.toml` (`autotests = false`) and pre-wire/sequence any explicit build-manifest source lists (so `W2.2`–`W2.5` add tests inside existing targets without parallel manifest edits); add `AgentId`, `RejectionDisposition`, `IfcLabel`, `TrustClass`, `RecordClass`, `is_uuid_v7` to `core/src/types.rs` (aligns `A0`). | `core/Cargo.toml`, `core/src/{lib,types}.rs`, `core/src/{state,agent,protocol,tool,pkg}/mod.rs`, `imp/tests/architecture_test.rs`, `verifiers/doctor.sh` | `W0.2` | `core` + `architecture_test` green. |
+| **`W2.1`** | Update `core/` budget rule (transitional `<= 35,102` L, pure-traits denylist, intra-`core` isolation check); declare empty `pub mod {state,agent,protocol,tool,pkg};` stubs in `core/src/lib.rs`; register shared test target(s) in `core/Cargo.toml` (`autotests = false`) and pre-wire/sequence any explicit build-manifest source lists (so `W2.2`–`W2.5` add tests inside existing targets without parallel manifest edits); add `AgentId`, `RejectionDisposition`, `IfcLabel`, `TrustClass`, `RecordClass`, `is_uuid_v7` to `core/src/types.rs` (aligns `A0`). | `core/Cargo.toml`, `core/src/{lib,types}.rs`, `core/src/{state,agent,protocol,tool,pkg}/mod.rs`, `imp/tests/architecture_test.rs`, `tools/verify/doctor.sh` | `W0.2` | `core` + `architecture_test` green. |
 | **`W2.2`** | Lift pure tool ABI (`DoorClass`, `ToolSpec`, `ToolAuthorizer`, `FuncToolExt`, `ContextToolExt`, `TrustedConfig`, `OutputTurnExt`, `tool_decl_from_func`) + `PathGuard`/`SpillSink`/`RemoteSpec`/`WatchdogConfig` into `core/src/tool/`; add `core/src/protocol/` (`trait Protocol { bind, on }`, `Binding`, `Event`, `Action`, `ScopeBudget`, `EffectClass`, `VisibilityMode`, `OperationalProfile`). | `core/src/{tool,protocol}/`, `plugins/turn/` (re-exports) | `W2.1` | `0` `state`/`agent` imports in `core::protocol`. |
 | **`W2.3`** | Add `core/src/agent/`: `trait Agent` + `trait Compactor` (using `RefFut`, `0` `async-trait`), `models_wire` (`2,652` L + `TAG_QUOTA_STATE`), `plugins/agents/src/wire.rs` (`1,131` L), `Model`/`Message` wire types, `InboxQueue`/`TurnJournal` traits. | `core/src/agent/`, `plugins/models/src/wire/`, `plugins/agents/src/wire.rs` | `W2.1` | `core` tests; `T-PKG-04` green. |
 | **`W2.4`** | Add `core/src/state/`: pure 6-primitive `StoreBackend`/`StoreClient`, `policy/model.rs`, pure ORM types, `state/events` (`CommandHandler`, `AfterCommitHandler`, `AgentCommand*`); break `store -> turn` (isolate `tools.rs` 15 tools; switch 6 files to `core/`). | `core/src/state/`, `plugins/store/` | `W2.2` | `store`/`postgres_store`/`store_http` `100%` `turn`-free. |
@@ -2889,16 +2889,16 @@ be dispatched immediately without merge overlap:
 | **`W3.6`** | Feature-gate `mobile/rust` `EmbeddedDemoServer` (`demo`) + Tier-1 fallback (`FB-8`). | `mobile/rust/`, `mobile/ios/` | `W3.1` | `T-PKG-16` (mobile subset). |
 | **`W3.7`** | Add `skills/create-package/SKILL.md` (alias `create-plugin`) + `race` E2E test fixture (not shipped as a default package). | `skills/{create-package,create-plugin,hacking-impromptu,README.md}`, test fixture | `W3.2` | `T-PKG-14` + `0 -> 1 -> 0` install. |
 | **`W4.1a`** | Add pure zero-I/O config/data structs + `ConfigProvider`/`ExecPlugins` (`core::pkg`) and `ChildSpawner` (`core::tool`), implement `imp/src/runtime/` (+ `MarkdownProtocol` & inbox binder), and migrate all `plugins/*/src/` + `ui/src/` callers (`221` files / `426` direct path refs, plus grouped imports & tests) onto pure structs, injected traits, or local APIs. | `core/src/{pkg,tool}/`, `imp/src/runtime/`, `plugins/*/src/` & `ui/src/` callers | `W2.7`, `W2.8`, `W3.2`, `W3.4`, `W3.5` | `0` `plugins/*` or `ui/` imports of `core/` I/O modules. |
-| **`W4.1b`** | Delete `8,102` L of I/O/supervisor/transport + `core/src/plugin/manifest_parse.rs` `std::fs::{canonicalize,read_dir}` helpers from `core/src/` (now in `imp/src/runtime/`); drop `nix`/`process-wrap`/`dirs`/`shellexpand` & `tokio` I/O features; add `packages/*` workspace glob; tighten `core/` cap to `<= 27,000` L. | `Cargo.toml`, `core/src/`, `core/Cargo.toml`, `imp/src/runtime/`, `imp/tests/architecture_test.rs`, `verifiers/arch_ratchet.toml` | `W4.1a` | `0` `{std,tokio}::{fs,net,process}` in `core/`; `<= 27,000` L. |
+| **`W4.1b`** | Delete `8,102` L of I/O/supervisor/transport + `core/src/plugin/manifest_parse.rs` `std::fs::{canonicalize,read_dir}` helpers from `core/src/` (now in `imp/src/runtime/`); drop `nix`/`process-wrap`/`dirs`/`shellexpand` & `tokio` I/O features; add `packages/*` workspace glob; tighten `core/` cap to `<= 27,000` L. | `Cargo.toml`, `core/src/`, `core/Cargo.toml`, `imp/src/runtime/`, `imp/tests/architecture_test.rs`, `tools/verify/arch_ratchet.toml` | `W4.1a` | `0` `{std,tokio}::{fs,net,process}` in `core/`; `<= 27,000` L. |
 | **`W4.2`** | Split `tape`: opt-in `trace_db` (`sqlite`) + `packages/insights` (`lightbulb`/`friction`/`skill_telemetry`); drop `store` + `rusqlite` from `tape` core. | `plugins/tape/`, `packages/insights/` | `W4.1b` | `tape` `0` `rusqlite`. |
 | **`W4.3`** | Split `flywheel`: extract `packages/media`, `ui_latency_health/cdp.rs` (drop `tokio-tungstenite`), `cycle_time_health.rs` -> `trace/*` RPC (drop `rusqlite`), delete `github_http.rs`. | `plugins/flywheel/`, `packages/media/` | `W4.1b` | `flywheel` `0` `rusqlite`/`tokio-tungstenite`. |
 | **`W4.4`** | Finish `services` split: `packages/{arch-inspect,auto-update,inbox}`, dedup `blobs.rs` into `store_http`, `computer_approval.rs` -> `computer` + `inbox`, `rbac` checks -> `policy:*`, host setup -> `imp/`. | `plugins/{services,computer,store_http}/`, `packages/{arch-inspect,auto-update,inbox}/`, `imp/src/` | `W4.1b` | `services` monolith retired. |
 | **`W4.5`** | Finish `agents`: move `mcp_tools_lead.rs` + `cron_trigger_*` out; migrate `acp, claude, codex` off `impromptu_agents` onto `core::agent` (`plugins/agents/src/wire.rs`, `1,131` L) + `contract:agent_runtime@1`; feature-gate `acp, claude, codex, computer, diff` + `EngineCommand::Flywheel` in `imp/Cargo.toml`; clear `external-only` on `store_http`. | `plugins/{agents,acp,claude,codex}/`, `plugins/store_http/plugin.toml`, `imp/Cargo.toml`, `imp/src/cli/mod.rs` | `W4.4` | `agents` in-degree `3 -> 0`. |
 | **`W4.6`** | Split `swarm` & wire `SwarmProtocol` (`trait Protocol { bind, on }`, sole default, Solo = Swarm of 1): drop `swarm -> knowledge` (**G1 = 0**), extract `packages/spawn` (`spawn/` + `actor_bridge/`), narrow 7 `reads: ['*']`, migrate `store.commit.before` -> `policy:*` (aligns `A4`). | `plugins/swarm/`, `packages/spawn/` | `W4.1b` | G1 `0`; `reads: ['*'] <= 1`; Solo + multi-agent green. |
 | **`W5.1`** | Split `knowledge` (`memory.rs` + `dream.rs` `Compactor`, aligns `A5`); unify `quota_*` under `schema:telemetry.quota@1`; switch remaining `-> store`/`-> turn`/`-> models` callers onto `core::{state,tool,agent}` (incl. `postgres_store`). | `plugins/{knowledge,telemetry,models,gemini,postgres_store,cron,diff,feedback,github,mcp,tasks,views}/` | `W4.2`–`W4.6` | `0` sibling package code edges (`73 -> 0`). |
-| **`W5.2`** | Uninstallable `workbench`: remove `WORKBENCH_PLUGIN`/`WORKBENCH_SIBLING_*` from `ui/manifest`; narrow `workbench.omnibox` `reads: ['*']`; make all `packages/*` `optional = true` in `imp/Cargo.toml`; enable Guardrail 3 CI boot tests. | `ui/manifest/`, `plugins/workbench/`, `imp/Cargo.toml`, `verifiers/` | `W5.1` | `reads: ['*'] = 0`; `T-PKG-02` green. |
+| **`W5.2`** | Uninstallable `workbench`: remove `WORKBENCH_PLUGIN`/`WORKBENCH_SIBLING_*` from `ui/manifest`; narrow `workbench.omnibox` `reads: ['*']`; make all `packages/*` `optional = true` in `imp/Cargo.toml`; enable Guardrail 3 CI boot tests. | `ui/manifest/`, `plugins/workbench/`, `imp/Cargo.toml`, `tools/verify/` | `W5.1` | `reads: ['*'] = 0`; `T-PKG-02` green. |
 | **`W5.3`** | Delete legacy `ui/src/api_*.rs` + 20 uncounted domain/RPC files (up to `59,457` L) post-`StaticUiHost` soak. | `ui/src/`, `ui/Cargo.toml` | `W5.2` | `ui_domain_api_loc = 0`; `ui/` `0` pkg deps. |
-| **`W5.4`** | Relocate `plugins/*` -> `packages/*` (assembling `packages/store` from `store`+`store_http` and `packages/agent` from `turn`+`tape`+`compaction`+`agent/loop`); enforce all §2.8 caps. | `Cargo.toml`, `packages/`, `verifiers/arch_ratchet.toml` | `W5.3` | 5-dir root live; `T-PKG-01` green. |
+| **`W5.4`** | Relocate `plugins/*` -> `packages/*` (assembling `packages/store` from `store`+`store_http` and `packages/agent` from `turn`+`tape`+`compaction`+`agent/loop`); enforce all §2.8 caps. | `Cargo.toml`, `packages/`, `tools/verify/arch_ratchet.toml` | `W5.3` | 5-dir root live; `T-PKG-01` green. |
 | **`W5.5`** | Delete transitional shims: `imp-bundle.toml` v1, legacy `imp plugin` alias (**keeping** `imp pkg {install,uninstall}`, `imp {install,uninstall}`, and `imp store`!), `skills/create-plugin` + `scaffold.py`, legacy `plugins_data_dir()` loader. | `imp/src/{pkg,cli}/`, `skills/create-plugin/` | `W5.4` | All `T-PKG-01`–`T-PKG-16` green. |
 
 <!-- mdformat on -->
@@ -2909,7 +2909,7 @@ be dispatched immediately without merge overlap:
 > `core/src/` LOC ceiling and `ui_domain_api_loc`) have been removed. The table
 > below records the original 2026-12-27 migration trajectory; structural gates
 > (`l2_sibling_dep_edges = 0`, `ui_plugin_dep_count = 0`) remain enforced in
-> `verifiers/arch_ratchet.toml`.
+> `tools/verify/arch_ratchet.toml`.
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
@@ -2946,7 +2946,7 @@ only if it appears in §8.2; zero orphan invariants, zero orphan tests).
 
 | ID | Scope | Invariant Statement | Enforcement Layer | Test Oracle |
 |---|---|---|---|---|
-| `INV-PKG-01` | Depth-1 Star DAG | `core/` and `ui/` NEVER import `packages/*` (only `imp/` MAY list `packages/*` as `optional = true`). Every `packages/*` Rust crate depends **only** on `core/` — NEVER `imp/`, `ui/*`, `eval/`, `mobile/rust`, `mobile/push-relay`, or any sibling `packages/B` via Cargo, build graph, TS/JS imports, or `/api/<other>/*` literals. | `doctor.sh` (`boundary-core-pkg-dag`) + `check_g1_dag` | `T-PKG-01` |
+| `INV-PKG-01` | Depth-1 Star DAG | `core/` and `ui/` NEVER import `packages/*` (only `imp/` MAY list `packages/*` as `optional = true`). Every `packages/*` Rust crate depends **only** on `core/` — NEVER `imp/`, `ui/*`, `tools/eval/`, `mobile/rust`, `mobile/push-relay`, or any sibling `packages/B` via Cargo, build graph, TS/JS imports, or `/api/<other>/*` literals. | `doctor.sh` (`boundary-core-pkg-dag`) + `check_g1_dag` | `T-PKG-01` |
 | `INV-PKG-02` | Pure `core/` & No `utils/` | `core/src/` holds strictly 5 pure trait/type modules (`state`, `agent`, `protocol`, `tool`, `pkg`; no `core/src/ui/` or `core/src/skill/`), `0` I/O post-`W4`, and `<= 27,000` L (replacing legacy mixed `16,850` L). `skills/` has `0` Rust files. Every dir meets §2.8. Top-level `utils/`, `util/`, `common/`, `helpers/`, `shared/`, `contracts/`, and `packages/{default,solo,core-tools}/` are forbidden. `0` new external Cargo crates. | `doctor.sh` (`core-dir-budgets`, `11p`) + `imp/tests/architecture_test.rs` | `T-PKG-01` |
 | `INV-PKG-03` | Zero-Package & Minimal Boot | `imp` compiles with `0` `packages/*` crates resolved (`workbench` absent), boots `imp ui` (`enabled: []`, `0` console/network errors) + `imp pkg`/`status`/`inspect`, and exits cleanly with missing-provider diagnostics for `imp state`/`imp agent`. With `packages/{store,agent,swarm}` only (no `workbench`), `imp state --http`, `imp ui`, and `imp agent` (Swarm of 1) boot and pass health checks. | CI `zero-package-boot` + `ui/host` | `T-PKG-02` |
 | `INV-PKG-04` | Intra-`core` & `Protocol` Isolation | `core::protocol`, `core::state`, and `core::agent` have `0` cross-imports. `trait Protocol` has strictly `bind(&self) -> Binding` and `on(&self, event: &Event) -> Vec<Action>` (zero `&StoreView`; `Store` injected at construction). `packages/agent` is `rusqlite`-free; `ui/` reaches `imp state` strictly over HTTP/SSE. `imp/src/pkg/` fails closed when a required validator/seeder hook is omitted. | `cargo metadata` + `doctor.sh` + `imp/src/pkg/` | `T-PKG-03` |
@@ -2972,7 +2972,7 @@ only if it appears in §8.2; zero orphan invariants, zero orphan tests).
 Tests exercise real public boundaries (no mocked internal helpers): `imp/src/pkg/`
 against temp `XDG_CONFIG_HOME` + `MemoryBackend`/`SqliteBackend` +
 `imp state --http`, `StaticUiHost` + headless browser/CDP for `<imp-frame>` and
-`<imp-confirm-gate>`, `cargo metadata` + `verifiers/doctor.sh --strict` for
+`<imp-confirm-gate>`, `cargo metadata` + `tools/verify/doctor.sh --strict` for
 build-graph gates, and `CommandExecutor` for `agent_command` round-trips.
 
 <!-- mdformat off(reason: standard GFM table rendering) -->

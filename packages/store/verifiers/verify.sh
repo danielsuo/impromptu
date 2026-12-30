@@ -10,7 +10,7 @@ PLUGIN_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd -- "${PLUGIN_DIR}/../.." && pwd)"
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then mkdir -p -- "${CARGO_TARGET_DIR}"; CARGO_TARGET_DIR="$(cd -- "${CARGO_TARGET_DIR}" && pwd)"; export CARGO_TARGET_DIR; fi
 # shellcheck source=/dev/null
-if [[ -f "${REPO_ROOT}/verifiers/_cargo_env.sh" ]]; then source "${REPO_ROOT}/verifiers/_cargo_env.sh"; scope_cargo_target_dir "${REPO_ROOT}"; fi
+if [[ -f "${REPO_ROOT}/tools/verify/_cargo_env.sh" ]]; then source "${REPO_ROOT}/tools/verify/_cargo_env.sh"; scope_cargo_target_dir "${REPO_ROOT}"; fi
 CARGO_FLAGS=(--manifest-path "${REPO_ROOT}/Cargo.toml")
 if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then CARGO_FLAGS+=(--offline); fi
 PYTHONDONTWRITEBYTECODE=1 python3 - "${PLUGIN_DIR}" "store" "impromptu_store" <<'PY'
@@ -37,8 +37,8 @@ if [[ -n "${IMP_BIN:-}" ]]; then IMP_CMD=("${IMP_BIN}")
 elif [[ -x "${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/debug/imp" ]]; then IMP_CMD=("${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/debug/imp")
 else IMP_CMD=(cargo run -q "${CARGO_FLAGS[@]}" -p impromptu --bin imp --); fi
 "${IMP_CMD[@]}" --config /dev/null pkg check "${PLUGIN_DIR}" --strict; "${IMP_CMD[@]}" --config /dev/null pkg compat "${PLUGIN_DIR}"
-if [[ -x "${REPO_ROOT}/verifiers/doctor.sh" ]]; then
-  bash "${REPO_ROOT}/verifiers/doctor.sh" --root "${REPO_ROOT}" --strict --skip-build-fe
+if [[ -x "${REPO_ROOT}/tools/verify/doctor.sh" ]]; then
+  bash "${REPO_ROOT}/tools/verify/doctor.sh" --root "${REPO_ROOT}" --strict --skip-build-fe
 fi
 cargo clippy "${CARGO_FLAGS[@]}" --no-deps -p impromptu_store --no-default-features --all-targets -- -D warnings
 cargo clippy "${CARGO_FLAGS[@]}" --no-deps -p impromptu_store --features sqlite --all-targets -- -D warnings

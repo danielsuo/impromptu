@@ -6,7 +6,7 @@
 //!
 //! Deduplicates occurrences via CAS-guarded Store state (`flywheel:shift_left:state`), rolling
 //! window, per-fingerprint cooldown, and open `audit-key:shift-left:<fingerprint>` checks,
-//! proposing deterministic verifier guard tasks targeting `verifiers/doctor.sh` / `eval/`.
+//! proposing deterministic verifier guard tasks targeting `tools/verify/doctor.sh` / `tools/eval/`.
 
 use crate::channel::{FLYWHEEL_CHANNEL, FLYWHEEL_CHANNEL_TAG};
 use crate::cleanup::{read_node_state, read_nodes_state};
@@ -1355,7 +1355,7 @@ fn build_shift_left_source_item(inp: ShiftLeftItemInput<'_>) -> (SourceItem, Tri
             audit_key.clone(),
             format!("defect-class:{}", entry.defect_class),
         ],
-        file_scopes: vec!["verifiers/doctor.sh".to_string(), "eval/".to_string()],
+        file_scopes: vec!["tools/verify/doctor.sh".to_string(), "tools/eval/".to_string()],
         revision_fingerprint: String::new(),
         head_sha: None,
         snapshot_id: None,
@@ -1372,7 +1372,7 @@ fn build_shift_left_source_item(inp: ShiftLeftItemInput<'_>) -> (SourceItem, Tri
             "epoch": epoch,
             "sample_task_ids": sample_tasks,
             "sample_review_ids": sample_reviews,
-            "target_paths": ["verifiers/doctor.sh", "eval/"],
+            "target_paths": ["tools/verify/doctor.sh", "tools/eval/"],
         }),
     };
     let ctx = attach_shift_left_item_context(&mut item, cfg, hydration);
@@ -1551,7 +1551,7 @@ fn evict_oldest_ledger_entry_if_needed(ledger: &mut ShiftLeftLedger) {
 
 /// Store-scope subscriber (`group = "shift_left"`, `kind = "policy"`) converting repeated review
 /// defects and post-approval / `.lkg` / `P0` feedback incidents into deduped verifier-ratchet
-/// proposals targeting `verifiers/doctor.sh` and `eval/`.
+/// proposals targeting `tools/verify/doctor.sh` and `tools/eval/`.
 #[derive(Clone, Debug, Default)]
 pub struct ShiftLeftSubscriber {
     pub config: FlywheelConfig,
@@ -1982,7 +1982,7 @@ impl ShiftLeftSubscriber {
                 auto_accepted,
                 sample_task_ids,
                 sample_review_ids,
-                target_paths: vec!["verifiers/doctor.sh".to_string(), "eval/".to_string()],
+                target_paths: vec!["tools/verify/doctor.sh".to_string(), "tools/eval/".to_string()],
                 proposed_at_ms: now_ms,
             };
             let prop_val = serde_json::to_value(&proposal)

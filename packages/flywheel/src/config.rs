@@ -206,17 +206,17 @@ impl Default for VerifyConfig {
 
 impl VerifyConfig {
     /// OSS-pure fast inner-loop compile/lint command using `sccache` + scoped `-p <crate>`
-    /// (`verifiers/compile.sh --changed-only`).
+    /// (`tools/verify/compile.sh --changed-only`).
     pub fn oss_default_fast_cmd() -> Vec<String> {
         vec![
-            "./verifiers/compile.sh".to_string(),
+            "./tools/verify/compile.sh".to_string(),
             "--changed-only".to_string(),
         ]
     }
 
-    /// OSS-pure test verification command (`verifiers/test.sh --fast`).
+    /// OSS-pure test verification command (`tools/verify/test.sh --fast`).
     pub fn oss_default_test_cmd() -> Vec<String> {
-        vec!["./verifiers/test.sh".to_string(), "--fast".to_string()]
+        vec!["./tools/verify/test.sh".to_string(), "--fast".to_string()]
     }
 
     /// Builds OSS default `[flywheel.verify]` commands (`compile.sh --changed-only` + `test.sh --fast`).
@@ -286,8 +286,8 @@ impl Default for LandingConfig {
 }
 
 impl LandingConfig {
-    /// OSS-pure `pre_submit_verify_cmds` defaults (`verifiers/compile.sh --changed-only` with
-    /// automatic `sccache` + scoped `-p <crate>`, paired with `verifiers/test.sh --fast`).
+    /// OSS-pure `pre_submit_verify_cmds` defaults (`tools/verify/compile.sh --changed-only` with
+    /// automatic `sccache` + scoped `-p <crate>`, paired with `tools/verify/test.sh --fast`).
     pub fn oss_default_pre_submit_verify_cmds() -> Vec<Vec<String>> {
         vec![
             VerifyConfig::oss_default_fast_cmd(),
@@ -1931,8 +1931,8 @@ impl FlywheelConfig {
         self.enabled && self.sources.iter().any(|s| s.enabled)
     }
 
-    /// Populates OSS-pure `sccache` + scoped `-p` (`verifiers/compile.sh --changed-only`) and
-    /// `verifiers/test.sh --fast` defaults wherever `verify.{fast_cmd,test_cmd}` or
+    /// Populates OSS-pure `sccache` + scoped `-p` (`tools/verify/compile.sh --changed-only`) and
+    /// `tools/verify/test.sh --fast` defaults wherever `verify.{fast_cmd,test_cmd}` or
     /// `landing.pre_submit_verify_cmds` are unset.
     pub fn with_oss_verify_defaults(mut self) -> Self {
         if self.verify.fast_cmd.is_none() {

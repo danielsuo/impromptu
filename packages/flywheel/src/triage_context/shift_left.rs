@@ -874,49 +874,49 @@ fn review_defect_guidance(cls: &str) -> ShiftLeftGuidance {
             "Correctness",
             true,
             "Logic or state-handling bugs force extra review rounds and can break user-visible behavior when they slip through.",
-            "Inspect the sampled rejections for one shared invariant or buggy helper. Prefer a focused unit/property test or an eval/ regression fixture over a static verifiers/doctor.sh rule.",
+            "Inspect the sampled rejections for one shared invariant or buggy helper. Prefer a focused unit/property test or an tools/eval/ regression fixture over a static tools/verify/doctor.sh rule.",
             "Semantic logic bugs are a poor fit for static checks: heuristic rules trigger false positives on valid code while missing real defects, add verifier bloat, runtime, and merge friction, and spend a P1 task when each bug already has its own test.",
         ),
         "safety" => g(
             "Safety",
             true,
             "Auth, trust-boundary, or resource-safety defects can expose data, bypass gates, or crash the process if repeated.",
-            "Check whether the rejections share one missing enforcement seam or unsafe API pattern. Prefer a single fail-closed helper and adversarial test; add a verifiers/doctor.sh rule only for an exact forbidden call.",
-            "Broad safety regexes cause false positives around legitimate wrappers while giving false confidence against subtle bypasses. Extra verifiers/doctor.sh rules also add verifier bloat, runtime, and merge friction when a static check is a poor fit.",
+            "Check whether the rejections share one missing enforcement seam or unsafe API pattern. Prefer a single fail-closed helper and adversarial test; add a tools/verify/doctor.sh rule only for an exact forbidden call.",
+            "Broad safety regexes cause false positives around legitimate wrappers while giving false confidence against subtle bypasses. Extra tools/verify/doctor.sh rules also add verifier bloat, runtime, and merge friction when a static check is a poor fit.",
         ),
         "boundary" => g(
             "Boundary",
             true,
             "Boundary defects let invalid inputs, mismatched schemas, or drifted lifecycle contracts cross module seams.",
-            "Check whether the rejections share one contract, identifier, or validation seam. Prefer a shared typed parser/validator or targeted regression test over a broad verifiers/doctor.sh rule.",
-            "Static heuristics over broad boundary bugs often produce false positives that block valid changes while missing rephrased bugs. Each new verifiers/doctor.sh rule adds verifier bloat, runtime, maintenance, and merge friction across parallel tasks, and is a poor fit for unrelated runtime bugs.",
+            "Check whether the rejections share one contract, identifier, or validation seam. Prefer a shared typed parser/validator or targeted regression test over a broad tools/verify/doctor.sh rule.",
+            "Static heuristics over broad boundary bugs often produce false positives that block valid changes while missing rephrased bugs. Each new tools/verify/doctor.sh rule adds verifier bloat, runtime, maintenance, and merge friction across parallel tasks, and is a poor fit for unrelated runtime bugs.",
         ),
         "missing_test" => g(
             "Missing test",
             false,
             "Repeated missing-test rejections delay landing and leave edge cases or failure paths unprotected against regressions.",
-            "Check whether the same test gap (e.g. a shared parity suite or fixture harness) recurred. Add the missing reusable test helper or targeted eval/ case rather than counting test files in verifiers/doctor.sh.",
+            "Check whether the same test gap (e.g. a shared parity suite or fixture harness) recurred. Add the missing reusable test helper or targeted tools/eval/ case rather than counting test files in tools/verify/doctor.sh.",
             "Static test-presence rules trigger false positives on refactors or doc-adjacent edits without proving test quality, and add verifier bloat, runtime, and merge friction; behavioral coverage is a poor fit for a static check.",
         ),
         "spec_gap" => g(
             "Spec gap",
             true,
             "Spec-to-code mismatches send changes back for rework when assumptions, schemas, or edge cases diverge from live contracts.",
-            "Separate mechanically checkable manifest/schema/TOML parity from prose intent. Only enforce exact structural invariants in verifiers/doctor.sh; keep semantic spec gaps in eval/ or review checklists (never English-prose regexes).",
-            "Prose-level spec checks are a poor fit for static gates: they hit heavy false positives on benign wording while missing rephrased violations, and add substantial verifier bloat, runtime, and merge friction in verifiers/doctor.sh.",
+            "Separate mechanically checkable manifest/schema/TOML parity from prose intent. Only enforce exact structural invariants in tools/verify/doctor.sh; keep semantic spec gaps in tools/eval/ or review checklists (never English-prose regexes).",
+            "Prose-level spec checks are a poor fit for static gates: they hit heavy false positives on benign wording while missing rephrased violations, and add substantial verifier bloat, runtime, and merge friction in tools/verify/doctor.sh.",
         ),
         "hygiene" => g(
             "Hygiene",
             false,
             "Repeated code-hygiene rejections waste reviewer attention on mechanical mistakes that a fast check can catch upfront.",
-            "Verify the rejections repeat the same concrete pattern, then add a narrow, mechanically decidable compiler lint, formatter rule, or verifiers/doctor.sh check (with positive and negative fixtures).",
-            "Over-broad hygiene patterns cause false positives in strings, comments, or tests and force noisy workarounds. Adding another rule to verifiers/doctor.sh also grows verifier bloat, runtime, and merge friction across parallel changes.",
+            "Verify the rejections repeat the same concrete pattern, then add a narrow, mechanically decidable compiler lint, formatter rule, or tools/verify/doctor.sh check (with positive and negative fixtures).",
+            "Over-broad hygiene patterns cause false positives in strings, comments, or tests and force noisy workarounds. Adding another rule to tools/verify/doctor.sh also grows verifier bloat, runtime, and merge friction across parallel changes.",
         ),
         "scope" => g(
             "Scope",
             false,
             "Out-of-scope edits raise review cost, widen blast radius, and trigger merge conflicts with parallel slices.",
-            "Check whether the rejections crossed the same protected or generated path boundary, and consider a narrow, mechanically decidable path/diff-scope check in verifiers/doctor.sh or task dispatch.",
+            "Check whether the rejections crossed the same protected or generated path boundary, and consider a narrow, mechanically decidable path/diff-scope check in tools/verify/doctor.sh or task dispatch.",
             "Rigid scope gates cause false positives on legitimate lockfile, manifest, or generated-bundle updates, add verifier runtime, maintenance, and merge friction, and cannot judge whether an edit was conceptually minimal.",
         ),
         "concurrency" => g(
@@ -924,20 +924,20 @@ fn review_defect_guidance(cls: &str) -> ShiftLeftGuidance {
             true,
             "Races, stale pre-await state, and unguarded shared globals produce flaky tests and intermittent production bugs.",
             "Check whether the rejections share one exact hazard (such as an unguarded global mutation) versus distinct async/ordering bugs. Add a narrow static check only for an exact forbidden API; otherwise rely on deterministic concurrency tests or shared locking.",
-            "Async ordering and TOCTOU races are a poor fit for static checks: pattern rules create false positives on properly synchronized code while missing real interleavings, and expand verifiers/doctor.sh bloat, runtime, and merge friction.",
+            "Async ordering and TOCTOU races are a poor fit for static checks: pattern rules create false positives on properly synchronized code while missing real interleavings, and expand tools/verify/doctor.sh bloat, runtime, and merge friction.",
         ),
         "doc_drift" => g(
             "Doc drift",
             false,
             "Stale docs, schemas, or generated references mislead operators and agents and cause avoidable follow-up edits.",
-            "Check whether the drift is a mechanically decidable parity gap (such as generated manifests, config keys, or file-list indexes) and wire a focused check in verifiers/doctor.sh; skip prose-meaning checks.",
-            "Checking prose freshness statically is a poor fit and triggers false positives on harmless edits, while extra parity tables in verifiers/doctor.sh add verifier bloat, runtime, and merge friction when files move.",
+            "Check whether the drift is a mechanically decidable parity gap (such as generated manifests, config keys, or file-list indexes) and wire a focused check in tools/verify/doctor.sh; skip prose-meaning checks.",
+            "Checking prose freshness statically is a poor fit and triggers false positives on harmless edits, while extra parity tables in tools/verify/doctor.sh add verifier bloat, runtime, and merge friction when files move.",
         ),
         "performance" => g(
             "Performance",
             false,
             "Repeated performance regressions inflate latency, memory, token cost, or bundle size across hot paths.",
-            "Check whether the rejections share one measurable bottleneck or hot-path anti-pattern. Prefer a targeted benchmark, existing budget ratchet, or bounded-query test over a new ad-hoc regex in verifiers/doctor.sh.",
+            "Check whether the rejections share one measurable bottleneck or hot-path anti-pattern. Prefer a targeted benchmark, existing budget ratchet, or bounded-query test over a new ad-hoc regex in tools/verify/doctor.sh.",
             "Static performance rules are a poor fit for real workload costs, producing false positives on cold paths while missing algorithmic regressions; noisy benchmarks or extra gates also add verifier runtime, bloat, and merge friction.",
         ),
         "oss_purity" => g(
@@ -945,7 +945,7 @@ fn review_defect_guidance(cls: &str) -> ShiftLeftGuidance {
             false,
             "Internal paths, hostnames, handles, or secrets in open-source trees block export and risk leaking private details.",
             "Confirm the leaked token class is not already caught by pre_push_audit.sh or the denylist, then add a focused, mechanically decidable pattern or boundary rule in the export/purity verifier with a regression test.",
-            "Overly generic denylist tokens cause false positives on standard third-party identifiers or common words, and duplicating checks across verifiers/doctor.sh adds verifier bloat, runtime, and merge friction.",
+            "Overly generic denylist tokens cause false positives on standard third-party identifiers or common words, and duplicating checks across tools/verify/doctor.sh adds verifier bloat, runtime, and merge friction.",
         ),
         "other" => g(
             "Other",
@@ -958,7 +958,7 @@ fn review_defect_guidance(cls: &str) -> ShiftLeftGuidance {
             rule_label: None,
             broad_tag: true,
             why: "Repeated review rejections under this label add rework cycles when they stem from a shared underlying gap.",
-            rec_body: "Inspect the sampled rejections to confirm they share one concrete, repeatable failure mode before adding a targeted test, eval/ fixture, or narrow verifiers/doctor.sh check.",
+            rec_body: "Inspect the sampled rejections to confirm they share one concrete, repeatable failure mode before adding a targeted test, tools/eval/ fixture, or narrow tools/verify/doctor.sh check.",
             downsides: "Forcing a static check without a shared structural cause is a poor fit: it causes false positives, wastes worker/review cycles, and adds verifier bloat, runtime, and merge friction.",
         },
     }
@@ -979,7 +979,7 @@ fn canary_rollback_guidance(defect_class: &str) -> ShiftLeftGuidance {
         return g(
             "Canary rollback · UI probe",
             "Repeated live UI probe rollbacks block UI promotions and revert landed changes after an overlay swap or restart.",
-            "Investigate live UI probe, startup, endpoint latency, overlay-swap, and restart behavior (plus whether the probe endpoint stalled under load). Do not add a static verifiers/doctor.sh regex; add a runtime/integration test or probe fix only for a confirmed defect.",
+            "Investigate live UI probe, startup, endpoint latency, overlay-swap, and restart behavior (plus whether the probe endpoint stalled under load). Do not add a static tools/verify/doctor.sh regex; add a runtime/integration test or probe fix only for a confirmed defect.",
             "Live probe timeouts are a poor fit for static checks. Tightening probes blindly causes false positives and extra rollbacks under load, loosening timeouts can mask real outages, and unneeded verifier rules add bloat, runtime, and merge friction.",
         );
     }
@@ -987,7 +987,7 @@ fn canary_rollback_guidance(defect_class: &str) -> ShiftLeftGuidance {
         return g(
             "Canary rollback · Health probe",
             "Repeated health or readiness probe rollbacks halt promotions when the live service fails to respond or reflect a new rollout.",
-            "Investigate probe, startup, readiness latency, connection-drop, and restart/swap timing (such as a concurrent restart during /readyz polling). Do not add a static verifiers/doctor.sh regex; fix the rollout/readiness path or add an integration test only if reproducible.",
+            "Investigate probe, startup, readiness latency, connection-drop, and restart/swap timing (such as a concurrent restart during /readyz polling). Do not add a static tools/verify/doctor.sh regex; fix the rollout/readiness path or add an integration test only if reproducible.",
             "Transient network or restart races are a poor fit for static checks. Over-eager checks cause false positives and stall healthy promotes, longer probe waits delay rollback on real failures, and extra verifier code adds bloat, runtime, and merge friction.",
         );
     }
@@ -995,7 +995,7 @@ fn canary_rollback_guidance(defect_class: &str) -> ShiftLeftGuidance {
         return g(
             "Canary rollback · Restart",
             "Repeated restart or binary-swap failures abort promotions and leave the service pinned on the previous release.",
-            "Inspect service restart sequencing, atomic binary replacement, and shutdown/startup logs. Do not add a static verifiers/doctor.sh regex; fix the deploy/restart seam and add a targeted staging test if reproducible.",
+            "Inspect service restart sequencing, atomic binary replacement, and shutdown/startup logs. Do not add a static tools/verify/doctor.sh regex; fix the deploy/restart seam and add a targeted staging test if reproducible.",
             "Process-lifecycle failures are a poor fit for static checks; synthetic guards cause false positives, while heavier staging checks add rollout runtime, maintenance bloat, and merge friction.",
         );
     }
@@ -1003,7 +1003,7 @@ fn canary_rollback_guidance(defect_class: &str) -> ShiftLeftGuidance {
         return g(
             "Canary rollback · Timeout",
             "Repeated canary or test timeouts stall the promote lane and waste rebuild/retry cycles.",
-            "Profile the timed-out target or stage to separate a real hang/regression from load, contention, or undersized sharding. Fix the slow path, shard the test, or bound the wait rather than adding a static verifiers/doctor.sh regex.",
+            "Profile the timed-out target or stage to separate a real hang/regression from load, contention, or undersized sharding. Fix the slow path, shard the test, or bound the wait rather than adding a static tools/verify/doctor.sh regex.",
             "Timeouts are a poor fit for static checks. Raising limits blindly hides hangs and stretches CI runtime, while stricter static rules cause false positives and add verifier bloat and merge friction.",
         );
     }
@@ -1027,7 +1027,7 @@ fn canary_rollback_guidance(defect_class: &str) -> ShiftLeftGuidance {
         return g(
             "Canary rollback · Verifier gate",
             "Repeated rollbacks on an existing verifier gate mean changes drifted between pre-merge checks and promotion.",
-            "Compare the pre-merge and promotion invocations of the existing gate (flags, environment, or stacked-change interaction) and align them instead of duplicating the rule in verifiers/doctor.sh.",
+            "Compare the pre-merge and promotion invocations of the existing gate (flags, environment, or stacked-change interaction) and align them instead of duplicating the rule in tools/verify/doctor.sh.",
             "Duplicating an existing gate adds false positives, verifier bloat, runtime, and merge friction without fixing the invocation or rebase-skew gap.",
         );
     }
@@ -1091,7 +1091,7 @@ pub(crate) fn lookup_shift_left_guidance(
             rule_label: Some("Repeated P0 feedback"),
             broad_tag: true,
             why: "Multiple resolved P0 feedback tasks landed in the same area, signaling a user-visible regression hotspot if they share a cause.",
-            rec_body: "Compare the resolved feedback tasks for a shared broken interaction or invariant. Prefer an end-to-end/CDP regression test or shared primitive fix over a static verifiers/doctor.sh rule.",
+            rec_body: "Compare the resolved feedback tasks for a shared broken interaction or invariant. Prefer an end-to-end/CDP regression test or shared primitive fix over a static tools/verify/doctor.sh rule.",
             downsides: "User-facing P0 bugs grouped by area are often distinct and a poor fit for static checks; brittle guards cause false positives, and extra checks add verifier bloat, runtime, and merge friction.",
         },
         "health_axiom_drift" => ShiftLeftGuidance {
@@ -1623,8 +1623,8 @@ pub(crate) fn format_shift_left_body_preview(ctx: &TriageContext) -> String {
 pub(crate) fn shift_left_task_acceptance() -> Vec<String> {
     vec![
         "Inspect the sampled occurrences and verify whether they share a single, still-open, mechanically checkable root cause (do not assume a shared label implies a shared bug).".to_string(),
-        "If the occurrences are unrelated, already fixed/covered by targeted tests, or a poor fit for a static check, close with resolution=\"no_code\" or resolution=\"already_shipped\" and concrete evidence instead of forcing a verifiers/doctor.sh guard.".to_string(),
-        "Otherwise add the smallest targeted fix, regression test, eval/ fixture, or narrow decidable verifier guard, and verify verifiers/doctor.sh --strict and affected tests pass without regressions.".to_string(),
+        "If the occurrences are unrelated, already fixed/covered by targeted tests, or a poor fit for a static check, close with resolution=\"no_code\" or resolution=\"already_shipped\" and concrete evidence instead of forcing a tools/verify/doctor.sh guard.".to_string(),
+        "Otherwise add the smallest targeted fix, regression test, tools/eval/ fixture, or narrow decidable verifier guard, and verify tools/verify/doctor.sh --strict and affected tests pass without regressions.".to_string(),
     ]
 }
 

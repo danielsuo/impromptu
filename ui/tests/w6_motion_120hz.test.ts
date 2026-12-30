@@ -262,7 +262,7 @@ describe('W6 120Hz static compositor-only, will-change, timer & reduced-motion g
       ),
       [],
     );
-    const doctor = readFileSync(join(REPO_DIR, 'verifiers/doctor.sh'), 'utf8');
+    const doctor = readFileSync(join(REPO_DIR, 'tools/verify/doctor.sh'), 'utf8');
     assert.match(doctor, /# 10d-motion: 120Hz compositor-only CSS contract/);
   });
 

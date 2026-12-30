@@ -29,7 +29,7 @@ dependencies (`serde`, `serde_json`, `tokio`, `tokio-util`):
 Zero `Model`, `Message`, `Part`, `ToolCall`, `ToolResult`, `ModelReply`,
 `StreamChunk`, `DoorClass`, `TurnState`, `TurnDirective`, `StatePatch`,
 `schemars`, RPC, config, or storage types live in `core/` (enforced by
-`verifiers/doctor.sh` and `imp/tests/architecture_test.rs`).
+`tools/verify/doctor.sh` and `imp/tests/architecture_test.rs`).
 
 ### `Func.on` (`OR` Dispatch) + `Option<StateFn>` Cross-Event Joins `[Live at HEAD]`
 
@@ -348,7 +348,8 @@ Class | Failure Mode to Spot | Canonical Replacement
     not block on untouched pre-existing coupling — approve with a non-blocking
     note naming the follow-up decoupling slice unless the diff widens it.
 -   **`2x` shift-left verification:** Whenever reviewers catch the same hidden
-    coupling class twice, encode a deterministic check in `verifiers/doctor.sh`,
+    coupling class twice, encode a deterministic check in
+    `tools/verify/doctor.sh`,
     `ContractGraph` (`packages/services/src/contracts/`), a `store.commit.before`
     validator, or `ui/tests/invariants.test.ts` (for example, static
     manifest-vs-source parity, expanded env-var ratchets, or forbidden
@@ -359,7 +360,7 @@ Class | Failure Mode to Spot | Canonical Replacement
 -   **Manifest tag & edge ownership:** Extend `plugin.toml` and `ContractGraph`
     with `owns_tags` / `reads_tags` (and `owns_edges` / `reads_edges` plus
     source-verified `emits`/`tables` parity and a single Rust-backed checker
-    shared by `imp inspect` and `verifiers/doctor.sh`), closing the
+    shared by `imp inspect` and `tools/verify/doctor.sh`), closing the
     `is_graph_state_key` blind spot for `node:*` and `table:*` reads.
 -   **Single-owner `waiting:*` & domain-free `core/`/`store/`:** Keep
     `waiting:*` solely owned by `packages/swarm/` (typed target +

@@ -255,7 +255,7 @@ endpoint with strict auth:
 <!-- enableFinding(LINE_OVER_80) -->
 
 Keeping `connectors/meta-muse/` outside `packages/` and `skills/` also respects
-`verifiers/doctor.sh`'s `packages/*` layout rules (when `packages/poppy/` is
+`tools/verify/doctor.sh`'s `packages/*` layout rules (when `packages/poppy/` is
 added
 in M3, it registers in `packages/README.md` or ships externally via
 `imp pkg install` and `[plugins].paths`). Because `SKILL.md` follows

@@ -108,7 +108,7 @@ visibly cuts effort while keeping blast radius bounded:
 | **1. Shadow / Dry-Run** | Simulates mutations against isolated `*scratch*` forks or dry-run evaluators; displays predicted diff. | `Store::simulate_scratch`, `/api/inspect/scratch`, `dry_run` | Clean `N >= 5` dry-runs (or explicit user promotion) with `0` policy denials and accurate diff prediction. | Dry-run vs. apply mismatch or repeated ungrounded proposals. |
 | **2. Reversible Local Execution** | `DoorClass::TwoWay` edits in isolated sandbox (`GitWorktree`, draft `Store` nodes) with pre-snapshots + 1-click undo. | `packages/workspace/`, `TwoWay`, `<imp-proposal-bar>` Undo, `VACUUM INTO` | `>= 90%` first-try verifier pass across `>= 10` scoped tasks, `< 5%` undo/correction rate, `0` scope violations. | Any false-green ("done" without passing check), `>= 2` consecutive `RepeatedUserCorrection` / undos, or scope violation. |
 | **3. Scoped Delegated Policy** | Time-boxed `OneWay` envelope `(principal, action, target_prefix, ttl_secs)`; skips modal prompts inside envelope, logs receipts. | `ResourceScopeRule`, `ToolGrant`, `one_way_allow` | Sustained clean execution inside envelope + passing behavioral regression suite across upgrades. | **TTL expiry**, out-of-envelope attempt, `LoopBreaker` trip, or `1` post-action verifier failure. |
-| **4. Verified Autonomous Loop** | Multi-step `implement -> verify -> review -> stage` loops gated by deterministic verifiers + non-self `ReviewGate`. | `verifiers/`, `ReviewGate`, canary + `.lkg` swap (`specs/self-hosting-tiers.md`) | Rolling window with `0` P0/P1 escapes and green canary/LKG promotions. | Canary probe fail, `.lkg` rollback trigger, or reopened defect (`specs/flywheel.md`). |
+| **4. Verified Autonomous Loop** | Multi-step `implement -> verify -> review -> stage` loops gated by deterministic verifiers + non-self `ReviewGate`. | `tools/verify/`, `ReviewGate`, canary + `.lkg` swap (`specs/self-hosting-tiers.md`) | Rolling window with `0` P0/P1 escapes and green canary/LKG promotions. | Canary probe fail, `.lkg` rollback trigger, or reopened defect (`specs/flywheel.md`). |
 | **5. Continuous / Fleet Agency** | Unattended `[[cron]]` / `StoreWatcher` / flywheel loops bounded by WIP caps, rate limits, and external watchdogs. | `Cron`, `AttentionCap`, external circuit-breaker watchdog | Explicit operator opt-in after sustained Rung 4 stability. | SLA stall, `>= 2` LKG rollbacks, or P0/P1 spike -> **trip circuit breaker** to Rung 1/2 + alert `Inbox`. |
 
 <!-- mdformat on -->
@@ -160,13 +160,15 @@ Surface):**
 
 1.  **Move invariants from prompts into grammars & code:** Closed `ViewSpec`
     IR + `surface_verify.rs`, deterministic `ToolPolicy` + taint clamping, and
-    `verifiers/doctor.sh` invariants convert 90% guesses into 100% guarantees.
+    `tools/verify/doctor.sh` invariants convert 90% guesses into 100%
+    guarantees.
 2.  **Catch defects before the user sees them:** Sub-second local ladder
     (`doctor.sh --strict` -> `compile.sh` -> `test.sh` -> `mutants.sh`) +
     isolated canary probes + `.lkg`/`.lkg.prev` auto-rollback.
 3.  **One-way failure-to-eval-to-guardrail ratchet:** Every `↩` Undo,
     `RepeatedUserCorrection`, or `ReviewGate` rejection becomes a permanent
-    held-out regression case in `eval/` — and when a failure pattern recurs
+    held-out regression case in `tools/eval/` — and when a failure pattern
+    recurs
     twice, a deterministic `doctor.sh` check.
 
 **Half B — Proving Reliability to the User (Six Falsifiable Scorecard
@@ -174,7 +176,7 @@ Metrics):** Sliced by `(model, role, capability_scope, task_kind)` so users see
 *where* an agent is dependable vs. brittle:
 
 1.  **First-Try Verifier Pass Rate (`Pass@1`):** `%` of deliverables passing
-    `verifiers/` on initial handoff without human rework.
+    `tools/verify/` on initial handoff without human rework.
 2.  **Silent-Failure / False-Green Escape Rate:** `%` of runs marked complete
     that later fail an independent check, trigger a rollback, or reopen within
     window `T` (target -> `0%`).
@@ -231,7 +233,8 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
 
 -   Today's architecture delivers small primitives with effortless composition
     (`core/`, `imp/`, `packages/*`) and durable, replayable, fail-closed
-    execution (`Store`, `Tape`, `imp inspect`, capability grants, `verifiers/`),
+    execution (`Store`, `Tape`, `imp inspect`, capability grants,
+    `tools/verify/`),
     yet we do not yet have a distinct architectural answer for how Impromptu
     becomes *demonstrably* better than other harnesses at three core trust
     properties:
@@ -246,7 +249,7 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
         rather than hopeful prompting.
 -   Decide: (1) which primitives or `imp/`/`packages/*` contracts capture
     intent, proof obligations, and taste without bloating `core/`, (2) how
-    `eval/` benchmarks quantify measurable gains on all three axes against
+    `tools/eval/` benchmarks quantify measurable gains on all three axes against
     baseline harnesses, and (3) what runtime feedback loops turn user
     corrections and review rejections into durable structural improvements.
 
@@ -350,10 +353,10 @@ harness unforgeable sink-mediation permits)*
         undo, or post-action verifier failure -> expire active `ToolGrant` TTL
         immediately, step the scope down, and log the cause.
 
-### `[P1]` Reliability & Calibration Scorecards in Observatory & `eval/`
+### `[P1]` Reliability & Calibration Scorecards in Observatory & `tools/eval/`
 
 *(Sources: `ui/src/api_observatory.rs`, `packages/tape/src/trace_db.rs`,
-`eval/src/`)*
+`tools/eval/src/`)*
 
 -   Extend Observatory alongside quota/burn/latency to compute `(Pass@1,
     False-Green Escapes, Undo/Correction Rate, Verifier Catch Rate, Abstention

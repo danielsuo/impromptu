@@ -48,7 +48,7 @@ must be updated in the same change when contracts move.
     `mode = "module"` pages; Ring 2 OOP/asset plugins require
     `allow = ["widgets"]` and mount sandboxed `mode = "frame"` pages via
     `<imp-frame>`. Enforced by G8 (`ui_manifest_drift = 0`) and
-    `verifiers/doctor.sh` (`workbench-page-isolation`).
+    `tools/verify/doctor.sh` (`workbench-page-isolation`).
 -   **3-folder `@imp/*` ES2022 stack & isolated plugin UIs (`ui/theme/`,
     `ui/core/`, `ui/components/`, `packages/*/ui/`)**:
     -   Strict DAG: `ui/theme/` (`@imp/theme`) -> `ui/core/` (`@imp/core`,
@@ -114,7 +114,7 @@ must be updated in the same change when contracts move.
             (`DENSITY_PRESETS` in `ui/theme/theme.ts`: `0.85`/`1`/`1.15`,
             clamped `0.8..1.25`; never `[data-density]` CSS selectors) and
             `--imp-text-scale` (`0.85..2.0`).
-        -   *Executable gates*: `verifiers/doctor.sh` (`#10d-density`,
+        -   *Executable gates*: `tools/verify/doctor.sh` (`#10d-density`,
             `--ui-only`), `ui/skills/construct-view/scripts/validate_view.py`,
             `ui/tests/density_audit.ts` (+ `ui/tests/density_audit.test.ts`),
             and `packages/workbench/ui/tests/layout_density_cdp.test.ts`
@@ -146,7 +146,7 @@ must be updated in the same change when contracts move.
         -   *(d) Navigation & context*: URL deep-link/reload/Back, layered
             `Escape` filter/detail unwind, omnibox, LTR/RTL, themes, and
             density/text scaling.
-        -   *Executable gates*: `verifiers/doctor.sh`
+        -   *Executable gates*: `tools/verify/doctor.sh`
             (`ui-interaction-contract`, hard-fail in full and `--ui-only`),
             `ui/tests/interaction_roundtrip.ts` (+
             `ui/tests/interaction_roundtrip.test.ts`,
@@ -277,7 +277,7 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
     ```bash
     ./ui/scripts/build_frontend.sh          # compile ui/ & packages/*/ui/ .ts -> dist/*.js
     ./ui/scripts/build_frontend.sh --check  # verify dist/*.js matches sources (zero drift)
-    ./verifiers/doctor.sh --strict          # #10a-#10h UI/CSP/token/CDP + #11h-#11i skill sync
+    ./tools/verify/doctor.sh --strict          # #10a-#10h UI/CSP/token/CDP + #11h-#11i skill sync
     ```
 
     Keep `ui/src/widget_sandbox.d.ts`, `ui/skills/`
@@ -288,8 +288,8 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
 2.  **Run fail-closed headless Chrome CDP tests**:
 
     ```bash
-    ./verifiers/test.sh --ui             # feature-scoped CDP suites (IMP_REQUIRE_CDP=1)
-    ./verifiers/test.sh --full-ui        # ui_cdp_{core,feedback,layout}_test + all impromptu_ui CDP targets
+    ./tools/verify/test.sh --ui             # feature-scoped CDP suites (IMP_REQUIRE_CDP=1)
+    ./tools/verify/test.sh --full-ui        # ui_cdp_{core,feedback,layout}_test + all impromptu_ui CDP targets
     ```
 
     Never mock or skip CDP assertions; for UI and plugin/group toggle changes,
@@ -301,10 +301,11 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
     -   `ui/tests/invariants.test.ts` (`<1s`, zero LLM) dynamically scans
         `ui/**` and `packages/*/ui/**` (plus built `dist/` outputs) and runs
         unconditionally alongside
-        `verifiers/doctor.sh --ui-only --skip-build-fe --strict` on every diff
+        `tools/verify/doctor.sh --ui-only --skip-build-fe --strict` on every
+        diff
         touching `ui/**` or `packages/*/ui/**` (including plugin-only CSS/TS and
-        mixed Rust+UI diffs) in `verifiers/pre_push_audit.sh`,
-        `verifiers/test.sh`, and stage checks.
+        mixed Rust+UI diffs) in `tools/verify/pre_push_audit.sh`,
+        `tools/verify/test.sh`, and stage checks.
     -   `ui/tests/invariants_cdp.test.ts` runs targeted `[INV-*]`
         headless-Chrome CDP subtests (`--enable-features=ElasticOverscroll`) via
         `--test-name-pattern` whenever matching UI surfaces change; it skips

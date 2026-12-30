@@ -2820,7 +2820,7 @@ async fn health_triage_context_enriches_grouped_and_legacy_items_and_excludes_re
         body: "Checks scope label noun".into(),
         url: None,
         labels: vec![],
-        file_scopes: vec!["verifiers/doctor.sh".into(), "eval/".into()],
+        file_scopes: vec!["tools/verify/doctor.sh".into(), "tools/eval/".into()],
         revision_fingerprint: "gh:100".into(),
         head_sha: None,
         snapshot_id: None,
@@ -2836,7 +2836,7 @@ async fn health_triage_context_enriches_grouped_and_legacy_items_and_excludes_re
         t0,
     );
     let dser = impromptu_flywheel::serialize_triage_binding(&db, &cfg, t0);
-    assert_eq!(dser["context"]["scope_label"], "verifiers/doctor.sh + 1 more path");
+    assert_eq!(dser["context"]["scope_label"], "tools/verify/doctor.sh + 1 more path");
 
     let mut plain_scope = dir_scope.clone();
     plain_scope.file_scopes = vec!["src/a.rs".into(), "src/b.rs".into()];
@@ -4636,10 +4636,10 @@ async fn self_auto_triage_risk_gate_matrix_and_health_emission_caveat() {
         "imp/src/main.rs",
         "./imp/Cargo.toml",
         "imp\\src\\cli.rs",
-        "verifiers/perf_ratchet.toml",
-        "verifiers/arch_ratchet.toml",
+        "tools/verify/perf_ratchet.toml",
+        "tools/verify/arch_ratchet.toml",
         "nested/dir/custom_ratchet.toml",
-        "verifiers/perf_ratchet.toml:42",
+        "tools/verify/perf_ratchet.toml:42",
         "ui/tests/invariants.test.ts",
         "ui/tests/invariants_cdp.test.ts",
         "ui/tests/invariants_extra.ts",
@@ -4662,8 +4662,8 @@ async fn self_auto_triage_risk_gate_matrix_and_health_emission_caveat() {
         "ui/core/foo.ts",
         "packages/foo/src/core.rs",
         "src/lib.rs",
-        "verifiers/doctor.sh",
-        "eval/",
+        "tools/verify/doctor.sh",
+        "tools/eval/",
         "ui:boot-waterfall",
         "store.db:events",
         "store.db:tasks",
@@ -4688,7 +4688,7 @@ async fn self_auto_triage_risk_gate_matrix_and_health_emission_caveat() {
             item_kind: &shift_kind,
             trusted_author: true,
             labels: &empty_labels,
-            file_scopes: &["verifiers/doctor.sh".into(), "eval/".into()],
+            file_scopes: &["tools/verify/doctor.sh".into(), "tools/eval/".into()],
             metadata: &safety_meta,
             config: &auto_cfg,
             executor_id: Some("impromptu"),
@@ -4983,9 +4983,9 @@ async fn self_auto_triage_backlog_promotion_concurrency_cap_and_no_human_starvat
     for (idx, (src, kind, scope)) in [
         ("health:arch", SourceItemKind::Custom("health_finding".into()), "packages/flywheel/src/health.rs"),
         ("health:arch", SourceItemKind::Custom("health_finding".into()), "ui:boot-waterfall"),
-        ("shift_left", SourceItemKind::Custom("shift_left_ratchet".into()), "verifiers/doctor.sh"),
+        ("shift_left", SourceItemKind::Custom("shift_left_ratchet".into()), "tools/verify/doctor.sh"),
         ("health:arch", SourceItemKind::Custom("health_finding".into()), "store.db:tasks"),
-        ("shift_left", SourceItemKind::Custom("shift_left_ratchet".into()), "eval/"),
+        ("shift_left", SourceItemKind::Custom("shift_left_ratchet".into()), "tools/eval/"),
     ]
     .into_iter()
     .enumerate()
@@ -5635,7 +5635,7 @@ async fn self_auto_triage_human_owner_under_protected_writes_stamps_caller_actor
         author: source_name.into(),
         trusted_author: true,
         title: format!("[{source_name}] Finding {item_id}"),
-        body: format!("Location: `{}`", scopes.first().copied().unwrap_or("eval/")),
+        body: format!("Location: `{}`", scopes.first().copied().unwrap_or("tools/eval/")),
         url: None,
         labels: labels.into_iter().map(str::to_string).collect(),
         file_scopes: scopes.into_iter().map(str::to_string).collect(),
@@ -5692,7 +5692,7 @@ async fn self_auto_triage_human_owner_under_protected_writes_stamps_caller_actor
                 "audit-key:shift-left:defect:boundary",
                 "defect-class:boundary",
             ],
-            vec!["verifiers/doctor.sh", "eval/"],
+            vec!["tools/verify/doctor.sh", "tools/eval/"],
             1,
             t0 + 1_000,
         ),
@@ -5730,7 +5730,7 @@ async fn self_auto_triage_human_owner_under_protected_writes_stamps_caller_actor
             "defect-hygiene-2",
             SourceItemKind::Custom("shift_left_ratchet".into()),
             vec!["shift-left", "defect-class:hygiene"],
-            vec!["eval/"],
+            vec!["tools/eval/"],
             1,
             t0 + 3_000,
         ),
@@ -5951,7 +5951,7 @@ async fn self_auto_triage_human_owner_under_protected_writes_stamps_caller_actor
             "store-caller-1",
             SourceItemKind::Custom("shift_left_ratchet".into()),
             vec!["shift-left", "defect-class:boundary"],
-            vec!["eval/"],
+            vec!["tools/eval/"],
             1,
             t0 + 7_000,
         ),
@@ -6489,7 +6489,7 @@ async fn auto_resolve_undispatched_policy_auto_health_bindings_hysteresis_and_im
         body: "details".into(),
         url: None,
         labels: vec!["shift_left".into()],
-        file_scopes: vec!["verifiers/doctor.sh".into()],
+        file_scopes: vec!["tools/verify/doctor.sh".into()],
         revision_fingerprint: "rev:sl1".into(),
         head_sha: None,
         snapshot_id: None,
@@ -8070,7 +8070,7 @@ fn auto_reopen_blocks_superseded_occurrences_stale_rejects_and_unrelated_fingerp
             body: "ratchet details".into(),
             url: None,
             labels: vec!["health".into(), "gate:RATCHET".into()],
-            file_scopes: vec!["verifiers/arch_ratchet.toml".into()],
+            file_scopes: vec!["tools/verify/arch_ratchet.toml".into()],
             revision_fingerprint: format!("rev:{source_item_id}"),
             head_sha: None,
             snapshot_id: None,

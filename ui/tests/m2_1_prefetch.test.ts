@@ -359,7 +359,7 @@ describe('M2.1 @imp/core/prefetch speculative prefetch scheduler', () => {
       false,
       'dist/prefetch.js must have 0 runtime/3P imports',
     );
-    // Strip the single trailing newline / comment banner identically to verifiers/_js_minify.py.
+    // Strip the single trailing newline / comment banner identically to tools/verify/_js_minify.py.
     const stripped = raw.replace(/^\s*\/\/[^\n]*\n/gm, '').trim();
     const gzBytes = gzipSync(Buffer.from(stripped, 'utf8'), {
       level: 9,

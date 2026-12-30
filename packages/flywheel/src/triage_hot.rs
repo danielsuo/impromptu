@@ -1,6 +1,6 @@
 //! Latency-critical, bounded projection for `GET /api/flywheel/triage`.
 //!
-//! Enforced by `verifiers/doctor.sh` (`*_hot.rs`): zero subprocesses, zero
+//! Enforced by `tools/verify/doctor.sh` (`*_hot.rs`): zero subprocesses, zero
 //! blocking filesystem/network I/O, and strictly bounded Store queries so a
 //! multi-thousand-binding backlog never turns the triage list RPC into an
 //! unbounded scan or multi-megabyte payload.
@@ -628,7 +628,7 @@ mod tests {
                     body: "Audit key: `[audit-key:x]`\nSignal: `review_defect`".into(),
                     url: None,
                     labels: vec![],
-                    file_scopes: vec!["verifiers/doctor.sh".into(), "eval/".into()],
+                    file_scopes: vec!["tools/verify/doctor.sh".into(), "tools/eval/".into()],
                     revision_fingerprint: format!("rev-sl-{i}"),
                     head_sha: None,
                     snapshot_id: None,

@@ -44,7 +44,7 @@ export interface FlywheelQueuedTriageEntry {
 
 // packages/flywheel/ui/flywheel_render.ts — Unified pure synchronous, dirty-gated, keyed DOM
 // renderer for Flywheel page, Project Health scorecard, Suite drawer, and Glance summary.
-// Enforced by `verifiers/doctor.sh` (`*_f.ts`): zero network/storage I/O, zero raw-HTML wipes,
+// Enforced by `tools/verify/doctor.sh` (`*_f.ts`): zero network/storage I/O, zero raw-HTML wipes,
 // zero timers/frame scheduling, and zero forced sync layout reads. Zero cross-plugin imports.
 
 

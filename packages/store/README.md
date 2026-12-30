@@ -112,7 +112,7 @@ connectors live in their owning plugins and crates. `StoreBackend` and the typed
     and reviewers.
 -   `verifiers/contract_matrix.toml` & `verifiers/verify.sh`: Canonical
     per-backend default/N-A matrix, classified inherent `pub fn` map, and
-    `METHOD_STORE_*` surface map enforced by `verifiers/doctor.sh`
+    `METHOD_STORE_*` surface map enforced by `tools/verify/doctor.sh`
     (`store-contract-parity`).
 -   `tests/*.rs`: Store, SQLite, RPC, scratch, conformance, parity, CLI,
     watcher, and tags tests.

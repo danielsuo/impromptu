@@ -2,7 +2,7 @@
 
 Companion reference for `packages/store/skills/store/SKILL.md`, kept in lockstep
 with live code and `packages/store/verifiers/contract_matrix.toml` by
-`verifiers/doctor.sh` (`store-contract-parity` and `docs-skill-paths`).
+`tools/verify/doctor.sh` (`store-contract-parity` and `docs-skill-paths`).
 
 ## 1. Registered OSS `StoreBackend` Implementations
 
@@ -155,5 +155,5 @@ Explicit, non-defaulted fields in `packages/store/src/conformance.rs`:
     `store/export`, and `OpDedupeLimits` parity.
 -   `packages/store/verifiers/verify.sh` and
     `packages/postgres_store/verifiers/verify.sh` — plugin-local verifiers.
--   `verifiers/doctor.sh` and `verifiers/doctor_gates_test.py` — hard-fail
+-   `tools/verify/doctor.sh` and `tools/verify/doctor_gates_test.py` — hard-fail
     `store-contract-parity` gate and negative regression tests.

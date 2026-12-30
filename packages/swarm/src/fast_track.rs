@@ -10,7 +10,7 @@
 //!
 //! ## Strict exclusions
 //!
-//! In addition to Rust, build/config/script files, `verifiers/`, `systemd/`,
+//! In addition to Rust, build/config/script files, `tools/verify/`, `verifiers/`, `systemd/`,
 //! `scripts/`, and protected roots (`core/`, `imp/`), fast-track always denies:
 //! - instruction/skill/protocol/spec markdown and directories: `AGENTS.md`,
 //!   `AGENT.md`, `SKILL.md`, `PROTOCOL.md` (case-insensitive, root or nested),
@@ -1115,6 +1115,11 @@ fn classify_path(path: &str, segs: &[&str]) -> Result<FileClass, String> {
         let dl = dir.to_ascii_lowercase();
         if DENIED_ANYWHERE_DIRS_LOWER.contains(&dl.as_str()) {
             return Err(format!("denied directory '{dir}/' in '{path}'"));
+        }
+        if dl == "tools"
+            && dirs.get(idx + 1).is_some_and(|next| next.eq_ignore_ascii_case("verify"))
+        {
+            return Err(format!("denied directory '{dir}/{}/' in '{path}'", dirs[idx + 1]));
         }
         if DENIED_INSTRUCTION_DIRS_LOWER.contains(&dl.as_str()) {
             return Err(format!(

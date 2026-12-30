@@ -139,7 +139,7 @@ Collection runs **fail-closed** before testing or publishing:
         Includes `config.patch.toml` defaults only when the user explicitly opts
         them in.
     -   Scans the diff and bundle metadata (reusing `core::redact` in
-        `core/src/redact.rs` plus `verifiers/pre_push_audit.sh` rules) for
+        `core/src/redact.rs` plus `tools/verify/pre_push_audit.sh` rules) for
         secrets, tokens, and local workstation home-directory paths (e.g., POSIX
         or macOS user home prefixes). When `target_layer = "oss"`, also enforces
         full OSS purity: zero internal hostnames, monorepo paths, personal
@@ -169,10 +169,10 @@ prototypes fail fast:
 
 | Touched surface | Deterministic checks run | Visual receipts |
 |---|---|---|
-| `ui/**`, `packages/*/ui/**`, `themes/`, `panes/`, `windows/` | `verifiers/doctor.sh --strict`, frontend build/check, fast TS unit tests, targeted CDP tests (zero Rust compile) | Ephemeral server capture at `443x862` and `1440x900` (before/after PNGs) + `0` console/page/HTTP/network/overflow gate |
+| `ui/**`, `packages/*/ui/**`, `themes/`, `panes/`, `windows/` | `tools/verify/doctor.sh --strict`, frontend build/check, fast TS unit tests, targeted CDP tests (zero Rust compile) | Ephemeral server capture at `443x862` and `1440x900` (before/after PNGs) + `0` console/page/HTTP/network/overflow gate |
 | Animation, gesture, overlay, transition, streaming UI (or `--video` / recorded flow) | Above + motion and reduced-motion checks | Above + short headless CDP `.mp4` screen capture and keyframe contact sheet |
-| `packages/**/*.rs`, `Cargo.toml`, `plugin.toml`, or downstream build manifests | `verifiers/doctor.sh --strict`, purity audit, touched-package `cargo test` (OSS) or diff-scoped downstream `verify_cmd` | Added automatically when the plugin also ships UI or widgets |
-| `skills/**`, `specs/**`, and Markdown-only changes | `verifiers/doctor.sh --strict`, `verifiers/pre_push_audit.sh --fast`, Markdown/schema lint | Skipped (recorded explicitly in receipt) |
+| `packages/**/*.rs`, `Cargo.toml`, `plugin.toml`, or downstream build manifests | `tools/verify/doctor.sh --strict`, purity audit, touched-package `cargo test` (OSS) or diff-scoped downstream `verify_cmd` | Added automatically when the plugin also ships UI or widgets |
+| `skills/**`, `specs/**`, and Markdown-only changes | `tools/verify/doctor.sh --strict`, `tools/verify/pre_push_audit.sh --fast`, Markdown/schema lint | Skipped (recorded explicitly in receipt) |
 
 <!-- mdformat on -->
 

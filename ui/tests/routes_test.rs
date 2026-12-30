@@ -109,7 +109,7 @@ fn m0b_doctor_10g_budget_gate_precision() {
     let repo_root = ui_manifest_dir.parent().expect("repo root");
     let doctor = std::env::var_os("IMP_DOCTOR_SH")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| repo_root.join("verifiers/doctor.sh"));
+        .unwrap_or_else(|| repo_root.join("tools/verify/doctor.sh"));
     assert!(
         doctor.is_file(),
         "doctor.sh must exist at {}",
@@ -127,7 +127,7 @@ fn m0b_doctor_10g_budget_gate_precision() {
         return;
     }
 
-    // 0. Regression lock for `verifiers/_js_minify.py`: regex literals opening `${...}` template
+    // 0. Regression lock for `tools/verify/_js_minify.py`: regex literals opening `${...}` template
     // interpolations (spaces, `/*...*/`, escaped slashes, nested templates), property-access
     // keywords (`obj.default / 2`), and CSS quoted string literals (`content: " > "`, `'a, b; }'`).
     let minifier_check = Command::new("python3")
@@ -173,7 +173,7 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
 
     if in_runfiles {
         // Under sandboxed runfiles, `_js_minify.py` ran above; stage a self-contained scratch
-        // `verifiers/` + hermetic `cargo` stub (matching `parallel_litmus_test.rs`) and run `#10g`.
+        // `tools/verify/` + hermetic `cargo` stub (matching `parallel_litmus_test.rs`) and run `#10g`.
         let fix = tempfile::tempdir().expect("tempdir");
         let root = fix.path();
         std::fs::write(
@@ -186,7 +186,7 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
             "core/src/plugin",
             "imp/src",
             "packages",
-            "verifiers",
+            "tools/verify",
             "bin",
             "ui/dist",
             "ui/theme",
@@ -194,7 +194,7 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
         ] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        let vdir = root.join("verifiers");
+        let vdir = root.join("tools/verify");
         let scratch_doctor = vdir.join("doctor.sh");
         std::fs::copy(&doctor, &scratch_doctor).unwrap();
         std::fs::copy(
@@ -313,11 +313,11 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
         "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    std::fs::create_dir_all(root.join("verifiers")).unwrap();
-    for entry in std::fs::read_dir(repo_root.join("verifiers")).unwrap() {
+    std::fs::create_dir_all(root.join("tools/verify")).unwrap();
+    for entry in std::fs::read_dir(repo_root.join("tools/verify")).unwrap() {
         let p = entry.unwrap().path();
         if p.is_file() {
-            std::fs::copy(&p, root.join("verifiers").join(p.file_name().unwrap())).unwrap();
+            std::fs::copy(&p, root.join("tools/verify").join(p.file_name().unwrap())).unwrap();
         }
     }
     std::fs::create_dir_all(root.join("ui/dist")).unwrap();

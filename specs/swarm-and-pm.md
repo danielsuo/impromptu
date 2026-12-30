@@ -94,7 +94,7 @@ and [`tasks.md`](tasks.md)):
     `store.commit.after`). `validate_reason_task_deps` rejects prose-only
     `task-*` references in `parked_reason` and `blocked_reason`, reserving those
     fields strictly for non-task `human:<id>` and `external:<label>` waits.
--   **Permanent shift-left ratchets:** `verifiers/doctor.sh` fails fast on
+-   **Permanent shift-left ratchets:** `tools/verify/doctor.sh` fails fast on
     unapproved `store.commit.before` hook additions (monotonic `<=` ratchet),
     new untyped `""` or retired `reply_to` edge writes across `packages/` and
     `ui/`, and `agents/*/AGENT.md` budget breaches. In `packages/flywheel`,

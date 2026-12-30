@@ -373,7 +373,7 @@ after owner sign-off:
         (worktree branch helper + `dev` sandbox launcher + canary-gated
         `dev -> daily` promotion) and render the active tier pill (`DEV` /
         `DAILY` / `DEPLOYED`) + `[dev]` target guard in `impromptu-ui`.
-5.  **Slice 5 — Verifier Invariants & User Docs (`verifiers/doctor.sh`,
+5.  **Slice 5 — Verifier Invariants & User Docs (`tools/verify/doctor.sh`,
     `skills/hacking-impromptu/SKILL.md`, `specs/README.md`)**:
     -   Add structural checks verifying tier defaults never leak hardcoded home
         paths or collide with live store paths, and document the `dev` ->

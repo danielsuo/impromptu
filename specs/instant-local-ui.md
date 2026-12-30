@@ -20,7 +20,7 @@ empirical baseline audit, Rex mechanism transfer matrix, phased implementation
 plan (`M0`–`M3`), and permanent four-tier anti-regression and anti-drift audit
 system for Impromptu's Web and mobile UI (`ui/core/`, `ui/components/`,
 `ui/src/`, `packages/*/ui/`, `packages/store/`, `packages/flywheel/`, `mobile/`,
-and `verifiers/`). **Zero lines of code in `core/`** and zero domain leakage
+and `tools/verify/`). **Zero lines of code in `core/`** and zero domain leakage
 into `@imp/core`.
 
 Status: **Accepted / Active (owner-approved 2026-12-24 with defaults
@@ -57,7 +57,7 @@ instead of a local app** — even on loopback:
     takes **`2,516 ms` FCP**, **`3,900 ms` first message**, and **`2,441 ms`
     TBT**.
 2.  **Seven structural root causes explain `>90%` of measured latency and idle
-    CPU** (every one invisible to current `verifiers/doctor.sh` checks):
+    CPU** (every one invisible to current `tools/verify/doctor.sh` checks):
     -   **R1 — Overlapping full-table `POST /api/read` boot snapshots +
         `1.43 MiB` monolithic state node:** `ui/core/host/store.ts:62,179`
         batches 27 eager plugin queries into a **`1,401 KB` gzip / `4,585 KB`
@@ -428,8 +428,8 @@ is partitioned against landed and in-flight work across both streams:
     thumbnail isolation + scoped incident `StoreRead::Snapshot` edges (deleting
     the full-store `Edges` dump), virtualized Tasks board lists + `O(N)`
     revision-tuple diffing, and shift-left verifier/microbench/CDP gates
-    (`verifiers/{doctor,perf_ratchet,test}.sh`, tightened
-    `verifiers/perf_ratchet.toml`, `ui/tests/s2a_state_perf.test.ts`, and
+    (`tools/verify/{doctor,perf_ratchet,test}.sh`, tightened
+    `tools/verify/perf_ratchet.toml`, `ui/tests/s2a_state_perf.test.ts`, and
     `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`).
 
 ### 4.2 Landed Parallel Slices & Residual `M0`–`M3` Scope (Integrate & Verify)
@@ -444,7 +444,7 @@ is partitioned against landed and in-flight work across both streams:
 | **`S3b` (`task-346`) & `S3c` (`task-349`)** | SW `navigationPreload` + hot-reload rollover; server-side coarse pre-gzipped ESM chunk packing (`141 -> ~8-12` chunks). | Adds dynamic `import()` splitting of `settings.ts`/`omnibox.ts`/`feedback.ts` (`786.8 KB` raw) out of `shell.ts`, build-time minification/dead-code strip of the `5.95 MB` plugin JS, active-route-only plugin CSS, and `GET /` `SHELL_STORE_CACHE` decoupling from `db_stamp` (`495 ms -> < 5 ms`). |
 | **`S4d` (`task-345`) & `S6c` (`task-344`)** | Keep-alive `[[ui.pages]]` split panes, inactive `content-visibility`, pause hidden `ResizeObserver`s, active-page-only boot, deferred `hydrateSettings`. | Caps warm-frozen views at `K = 2` LRU with full reactive subscription hibernation (`AbortController` teardown -> `< 64 KB` L1 state) so visiting 10+ plugin pages never grows DOM to `9k+` or listeners to `7k+`; skips no-op resize on unhide; splits `/api/settings` values (`< 8 KB`) from schema docs (`432 KB`). |
 | **`S5d` (`task-347`) & `S5e` (`task-355`)** | Abort-safe single-flight GET dedup in `ui/core/host/client.ts`; Swarm inline attachment thumbnails + bounded thread/agent prefetch. | Extends thumbnail URLs to Workbench attachment tray, Tasks detail, and `offline_cache.ts:3394` IDB blob caching (never cache multi-MB originals during passive browse); unifies Swarm (`S5e`) and landed Diff (`S7a` / `task-348`) prefetch onto shared `@imp/core/prefetch` budget/abort/cellular governor. |
-| **`S6b` (`task-350`) & `S9` (`task-378`, parent `task-318`)** | Virtualized Tasks board lists + `O(N)` revision-tuple diffing; `S9` lands shift-left static/ratchet tightening (`verifiers/{doctor,perf_ratchet}.sh` + `verifiers/perf_ratchet.toml`), `ui/tests/s2a_state_perf.test.ts` wiring in `verifiers/test.sh`, and real-server desktop + `4×`-CPU mobile CDP perf/zero-flash/security gates in `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`. | Extends virtualization + CSS containment + event delegation to Swarm feed/agents (`792 ms` switch, `38/40` slow scroll frames), generalizes `@imp/core/prefetch` to nav items, channels, threads, tasks, and flywheel rows, and adds `M3.2` 30-plugin scale simulation plus `M3.3`–`M3.4` PromoteTrain & `perf_hygiene` tiers. |
+| **`S6b` (`task-350`) & `S9` (`task-378`, parent `task-318`)** | Virtualized Tasks board lists + `O(N)` revision-tuple diffing; `S9` lands shift-left static/ratchet tightening (`tools/verify/{doctor,perf_ratchet}.sh` + `tools/verify/perf_ratchet.toml`), `ui/tests/s2a_state_perf.test.ts` wiring in `tools/verify/test.sh`, and real-server desktop + `4×`-CPU mobile CDP perf/zero-flash/security gates in `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`. | Extends virtualization + CSS containment + event delegation to Swarm feed/agents (`792 ms` switch, `38/40` slow scroll frames), generalizes `@imp/core/prefetch` to nav items, channels, threads, tasks, and flywheel rows, and adds `M3.2` 30-plugin scale simulation plus `M3.3`–`M3.4` PromoteTrain & `perf_hygiene` tiers. |
 
 <!-- mdformat on -->
 
@@ -494,7 +494,7 @@ is partitioned against landed and in-flight work across both streams:
     prefetch; (d) zero startup top-K neighbor warming *after* first-idle
     quiescence; (e) zero pagination velocity lookahead on feeds/tables outside
     `S7a` Diff Mode.
-4.  **Audit & anti-drift gaps:** `verifiers/doctor.sh` caps `@imp/core`
+4.  **Audit & anti-drift gaps:** `tools/verify/doctor.sh` caps `@imp/core`
     (`114 KiB` gz, L2145), per-module `@imp/{core,components}` (`12 KiB` gz,
     L2144/2198), `<imp-plot>` (`18 KiB` gz, L2172), and packed + `<imp-shell>`
     boot closure (`30 KiB` gz, L3504–3759), and
@@ -666,7 +666,7 @@ plugin:
 ### 5.4 `M3` — Permanent Four-Tier Anti-Regression & Anti-Drift Lock-In + Per-Plugin Profiler (2–3 Days)
 
 Ships the full audit stack in §6 (fulfilling `S9` under parent `task-318`:
-`M3.1` static `doctor.sh` + `verifiers/perf_ratchet.toml`; `M3.2` hermetic
+`M3.1` static `doctor.sh` + `tools/verify/perf_ratchet.toml`; `M3.2` hermetic
 `ui/tests/perf_budgets_cdp.test.ts` including multi-tab, 40 ms RTT, 4× CPU
 mobile, and 30-plugin scale simulation; `M3.3` PromoteTrain canary gate in
 `packages/flywheel/src/promote_train.rs:775`; `M3.4` per-plugin runtime profiler
@@ -692,7 +692,7 @@ All six design decisions (`OD-1`–`OD-6`) were approved by the owner on
 | **`OD-3`** | **Production vs hot-reload Service Worker caching** | **(A)** Production (`hot_reload = false`, default for deployed & Tailscale hosts) enables full SW L3 shell + immutable asset cache; dev (`hot_reload = true`) keeps SW off for shell HTML (`ui/core/sw.ts:169`) and relies on HTTP immutable asset cache + `< 5 ms` `GET /` `304`; **(B)** enable SW in `hot_reload` mode too. | **(A)** — zero stale-shell hazard during live UI hacking, instant `0`-ms offline-capable shell in production and PWA/Tailscale use; enforce `hot_reload = false` on non-dev production launches. |
 | **`OD-4`** | **Default `trace_delta` streaming policy** | **(A)** Strict opt-in lease (`traces=0` default; full thoughts/tool calls stream only for inspected agent/session; compact 1-line `active_form` throttled `<= 1 Hz` in agent summary); **(B)** always stream coalesced `trace_delta` at `1 Hz` for all 20+ agents. | **(A)** — cuts `90.2%` of idle SSE traffic immediately while keeping full-fidelity real-time thought/tool streaming the instant an agent/trace pane opens. |
 | **`OD-5`** | **Inline feed/node body cap** | **(A)** `16 KiB` inline (matching `S1b`'s `MAX_NODE_PUT_INLINE_BODY_BYTES`) + lossless lazy expand via `/api/nodes/{id}/body`; **(B)** `64 KiB` inline. | **(A) `16 KiB`** — matches `S1b`, renders 99%+ of messages in full on frame 0, and bounds a 75-message feed page strictly below `128 KiB` raw even with multi-hundred-KB logs. |
-| **`OD-6`** | **Ratchet tightening policy (`verifiers/perf_ratchet.toml`)** | **(A)** Hard block on any ceiling breach; auto-tighten ratchets when a metric improves by `>= 10%` (keeping `5%` noise headroom on timings, `0%` on deterministic counts/bytes); raising any ceiling requires an explicit `[ratchet-waiver]` reason + owner approval (mirroring `ui/tests/invariants*.test.ts` write-guard in `verifiers/doctor.sh:475-477, 761-804`); **(B)** advisory warnings on timing budgets. | **(A)** — deterministic counts/bytes (`0%` slack) in `doctor.sh` + hermetic CDP, timing ratchets with `5%` headroom in PromoteTrain + Flywheel `perf_hygiene`. |
+| **`OD-6`** | **Ratchet tightening policy (`tools/verify/perf_ratchet.toml`)** | **(A)** Hard block on any ceiling breach; auto-tighten ratchets when a metric improves by `>= 10%` (keeping `5%` noise headroom on timings, `0%` on deterministic counts/bytes); raising any ceiling requires an explicit `[ratchet-waiver]` reason + owner approval (mirroring `ui/tests/invariants*.test.ts` write-guard in `tools/verify/doctor.sh:475-477, 761-804`); **(B)** advisory warnings on timing budgets. | **(A)** — deterministic counts/bytes (`0%` slack) in `doctor.sh` + hermetic CDP, timing ratchets with `5%` headroom in PromoteTrain + Flywheel `perf_hygiene`. |
 
 <!-- mdformat on -->
 
@@ -707,11 +707,11 @@ accumulation** (30 plugins each adding `40 KB` of JS, 1 eager boot query, 120
 DOM nodes, 1 `:has()` rule, and 1 background poll over six months) requires
 **cold-route monotonic ratchets + per-plugin isolation budgets** across four
 enforcement tiers. All thresholds live in a single machine-readable
-`verifiers/perf_ratchet.toml` (companion to `verifiers/arch_ratchet.toml`,
+`tools/verify/perf_ratchet.toml` (companion to `tools/verify/arch_ratchet.toml`,
 protected by the same pending-change owner-waiver guard as
-`ui/tests/invariants*.test.ts` in `verifiers/doctor.sh:475-477, 761-804`).
+`ui/tests/invariants*.test.ts` in `tools/verify/doctor.sh:475-477, 761-804`).
 
-### 6.1 Tier 1 — Static Pre-Commit & CI Gate (`verifiers/doctor.sh --ui-only`, `< 3 s`, Deterministic, `0%` Flake)
+### 6.1 Tier 1 — Static Pre-Commit & CI Gate (`tools/verify/doctor.sh --ui-only`, `< 3 s`, Deterministic, `0%` Flake)
 
 Blocks every violating commit/CL before review:
 
@@ -719,9 +719,10 @@ Blocks every violating commit/CL before review:
     -   Existing `@imp/core <= 114 KiB` main-thread gz (`<= 118 KiB` total incl.
         `host/sse_worker.js`), per-module `<= 12 KiB` gz (incl. `state.js`),
         `<imp-plot> <= 18 KiB` gz, and packed + `<imp-shell>` boot closure
-        `<= 30 KiB` gz (`verifiers/doctor.sh`) retained, alongside zero-cap bans
+        `<= 30 KiB` gz (`tools/verify/doctor.sh`) retained, alongside zero-cap
+        bans
         on full-store `Edges` dumps and static `settings`/`feedback` imports in
-        `boot.ts`/`shell.ts` (`verifiers/perf_ratchet.sh`).
+        `boot.ts`/`shell.ts` (`tools/verify/perf_ratchet.sh`).
     -   **New:** Cold `/` route static+preload JS closure `<= 220 KiB` gz
         (ratcheted monotonically in `perf_ratchet.toml`); cold `/` CSS closure
         `<= 40 KiB` gz; `<= 6` `<link rel="modulepreload">` entries; per-plugin
@@ -911,8 +912,9 @@ infrastructure**:
 
 -   **No production code edits in this spec commit** — runtime implementation
     lands in disjoint `M0`–`M2` slices under the accepted `OD-1`–`OD-6 = (A)`
-    defaults (with `M3.1` Day-1 static ratchets in `verifiers/perf_ratchet.toml`
-    and `verifiers/perf_ratchet.sh`).
+    defaults (with `M3.1` Day-1 static ratchets in
+    `tools/verify/perf_ratchet.toml`
+    and `tools/verify/perf_ratchet.sh`).
 -   **No custom binary WebSocket wire protocol, GraphQL layer, or full client
     CRDT/SQLite-in-WASM replica** — HTTP/2 + SSE + domain-revision-gated JSON
     projections + bounded L1/L2/L3 caches + causal outbox deliver `<= 16 ms`

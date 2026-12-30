@@ -157,15 +157,15 @@ function collectStaticAndDeferredJsClosure(entryRelPaths: readonly string[]): {
   staticClosure: string[];
   deferredImports: string[];
 } {
-  // Uses `verifiers/_js_minify.tokenize_js` so comment/string/template literals cannot spoof
-  // static or dynamic imports (exact parity with `verifiers/doctor.sh #10h`).
+  // Uses `tools/verify/_js_minify.tokenize_js` so comment/string/template literals cannot spoof
+  // static or dynamic imports (exact parity with `tools/verify/doctor.sh #10h`).
   const raw = execFileSync(
     'python3',
     [
       '-c',
       [
         'import json, pathlib, posixpath, re, sys',
-        'root = pathlib.Path(sys.argv[1]); sys.path.insert(0, str(root / "verifiers"))',
+        'root = pathlib.Path(sys.argv[1]); sys.path.insert(0, str(root / "tools" / "verify"))',
         'from _js_minify import tokenize_js',
         'unq = lambda s: re.sub(r"\\\\(.)", r"\\1", s[1:-1])',
         'def to_dist(rel):',
@@ -1103,7 +1103,7 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
     }
 
     // 2. True BFS transitive static-import <imp-shell> boot closure (exact parity with
-    //    verifiers/doctor.sh #10h via verifiers/_js_minify.{tokenize_js,minify_css,minify_js_bytes},
+    //    tools/verify/doctor.sh #10h via tools/verify/_js_minify.{tokenize_js,minify_css,minify_js_bytes},
     //    gzip -9 mtime=0) strictly <= 30,720 B (30 KiB) both per-file and concatenated (ui/SPEC.md).
     const {
       staticClosure: shellJsClosure,
@@ -1154,7 +1154,7 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
         [
           'import gzip, json, pathlib, sys',
           'root = pathlib.Path(sys.argv[1]); ui = root / "ui"',
-          'sys.path.insert(0, str(root / "verifiers"))',
+          'sys.path.insert(0, str(root / "tools" / "verify"))',
           'from _js_minify import minify_css, minify_js_bytes',
           'gz = lambda b: len(gzip.compress(b, compresslevel=9, mtime=0))',
           'theme = (ui / "dist/theme.css").read_bytes()',
@@ -1302,7 +1302,7 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
   it('doctor.sh --strict #10h passes at @HEAD and fails non-zero on 1-byte CEM/llms.txt drift or missing fixture', () => {
     const clean = spawnSync(
       'bash',
-      [join(ROOT_DIR, 'verifiers', 'doctor.sh'), '--strict'],
+      [join(ROOT_DIR, 'tools', 'verify', 'doctor.sh'), '--strict'],
       {
         cwd: ROOT_DIR,
         env: {...process.env, NODE_BIN: process.execPath},
@@ -1320,30 +1320,33 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
     );
 
     // Build a lightweight symlinked workspace mirror under SWARM_TMP_ROOT (copying doctor.sh so
-    // BASH_SOURCE[0]/.. resolves to mirror; omitting global tsc lookup for fast <2s #10h mutation checks).
+    // BASH_SOURCE[0]/../.. resolves to mirror; omitting global tsc lookup for fast <2s #10h mutation checks).
     const mirror = makeTempDir('imp-m4e-doc10h-');
     try {
       for (const entry of readdirSync(ROOT_DIR)) {
         if (
           entry === 'ui' ||
-          entry === 'verifiers' ||
+          entry === 'tools' ||
           entry === 'target' ||
           entry === 'google' ||
-          entry === 'eval' ||
           entry === 'tsconfig.json'
         ) {
           continue;
         }
         symlinkSync(join(ROOT_DIR, entry), join(mirror, entry));
       }
-      mkdirSync(join(mirror, 'verifiers'), {recursive: true});
-      for (const entry of readdirSync(join(ROOT_DIR, 'verifiers'))) {
+      mkdirSync(join(mirror, 'tools', 'verify'), {recursive: true});
+      for (const entry of readdirSync(join(ROOT_DIR, 'tools'))) {
+        if (entry === 'verify' || entry === 'eval') continue;
+        symlinkSync(join(ROOT_DIR, 'tools', entry), join(mirror, 'tools', entry));
+      }
+      for (const entry of readdirSync(join(ROOT_DIR, 'tools', 'verify'))) {
         if (entry === '__pycache__') continue;
-        const src = join(ROOT_DIR, 'verifiers', entry);
+        const src = join(ROOT_DIR, 'tools', 'verify', entry);
         if (entry === 'doctor.sh') {
-          writeFileSync(join(mirror, 'verifiers', entry), readFileSync(src));
+          writeFileSync(join(mirror, 'tools', 'verify', entry), readFileSync(src));
         } else {
-          symlinkSync(src, join(mirror, 'verifiers', entry));
+          symlinkSync(src, join(mirror, 'tools', 'verify', entry));
         }
       }
       mkdirSync(join(mirror, 'ui', 'dist'), {recursive: true});
@@ -1372,7 +1375,7 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
         );
       }
 
-      const mirrorDoctor = join(mirror, 'verifiers', 'doctor.sh');
+      const mirrorDoctor = join(mirror, 'tools', 'verify', 'doctor.sh');
       const symlinkedGenCem = join(mirror, 'ui', 'scripts', 'gen_cem.ts');
 
       // (a) Symlinked gen_cem.ts --check must actually run main() (never silent exit-0 no-op).

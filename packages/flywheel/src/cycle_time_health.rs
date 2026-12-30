@@ -128,12 +128,13 @@ const RELEVANT_EVENT_KINDS: &[&str] = &[
 
 const DEFAULT_VERIFIER_PATTERNS: &[&str] = &[
     "doctor.sh",
+    "tools/verify/doctor",
     "verifiers/doctor",
     "pre_push_audit.sh",
     "compile.sh",
     "perf_ratchet.sh",
     "mutants.sh",
-    "verifiers/test.sh",
+    "tools/verify/test.sh",
     "verifiers/verify.sh",
     "verify_ui_fast.sh",
     "build_frontend.sh",
@@ -2906,9 +2907,9 @@ mod tests {
     #[test]
     fn trace_accumulator_merge_sums_without_cross_file_call_pairing() {
         let mut a = TraceAccumulator::default();
-        a.record_call("call-1", Some(r#"{"command":"./verifiers/doctor.sh"}"#), 1_000);
+        a.record_call("call-1", Some(r#"{"command":"./tools/verify/doctor.sh"}"#), 1_000);
         a.record_done("call-1", 20_000, 21_000, &[]);
-        a.record_call("orphan", Some(r#"{"command":"./verifiers/doctor.sh"}"#), 22_000);
+        a.record_call("orphan", Some(r#"{"command":"./tools/verify/doctor.sh"}"#), 22_000);
 
         let mut b = TraceAccumulator::default();
         b.record_call("call-1", Some(r#"{"command":"ls"}"#), 30_000);

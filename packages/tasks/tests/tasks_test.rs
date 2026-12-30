@@ -6777,7 +6777,7 @@ fn triage_context_strips_shift_left_boilerplate_and_merges_downsides_on_matching
                     "priority": 1,
                     "revision_fingerprint": "shift_left:rev-1",
                     "triage_state": { "state": "pending" },
-                    "file_scopes": ["verifiers/doctor.sh", "eval/"],
+                    "file_scopes": ["tools/verify/doctor.sh", "tools/eval/"],
                     "updated_at_ms": now - 1_000,
                     "metadata": {
                         "sample_task_ids": ["task-159", "task-496"],

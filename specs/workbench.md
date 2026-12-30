@@ -2964,7 +2964,8 @@ widget names in `packages/workbench/`:
 **Shift-left architecture & hygiene gates:**
 
 -   **`packages/services/src/contracts/arch_gates.rs` (`check_g8_ui_manifests`,
-    metric `ui_manifest_drift` in `arch.rs` & `verifiers/arch_ratchet.toml`):**
+    metric `ui_manifest_drift` in `arch.rs` &
+    `tools/verify/arch_ratchet.toml`):**
     Validates every `[[ui.pages]]` table across the repository with the exact
     §7.2/§7.5 grammar and cross-field rules; verifies `<plugin_prefix>.`
     ownership and `[ui].widgets` / `[ui].entry` (or confined `frame_entry`)
@@ -2972,11 +2973,12 @@ widget names in `packages/workbench/`:
     `route`), page-duplicating `[[ui.chrome]]` view entries, cross-plugin
     `requires_plugin` in `[[ui.layouts]]`, and any duplicate primary page `id`,
     alias `id`, or `slash` trigger across plugins; and ratchets
-    `ui_manifest_drift` in `verifiers/arch_ratchet.toml` from `10` to `0` once
+    `ui_manifest_drift` in `tools/verify/arch_ratchet.toml` from `10` to `0`
+    once
     `P2` deletes `packages/workbench/plugin.toml`'s eight sibling
     `requires_plugin` entries and `packages/swarm/plugin.toml`'s two legacy
     keys.
--   **`verifiers/doctor.sh` (`--strict` and `--ui`):** Runs
+-   **`tools/verify/doctor.sh` (`--strict` and `--ui`):** Runs
     `imp inspect arch --check` against the `0` ratchet and adds a fast
     deterministic `workbench-page-isolation` gate scanning
     `packages/workbench/{plugin.toml,src/lib.rs,ui/**/*.ts,ui/layouts/*.json}`
@@ -2985,9 +2987,9 @@ widget names in `packages/workbench/`:
     sibling page nodes in `default.layout.json`, and sibling widget/command
     literals (`swarm.*`, `tasks.*`, `flywheel.*`, `models.*`), plus duplicate
     `[[ui.pages]]` IDs across `packages/*/plugin.toml`. Paired with
-    `verifiers/perf_ratchet.sh` (invoked by `doctor.sh`) and
+    `tools/verify/perf_ratchet.sh` (invoked by `doctor.sh`) and
     `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts` (wired into
-    `verifiers/test.sh`), Workbench enforces lazy `import()` splitting of
+    `tools/verify/test.sh`), Workbench enforces lazy `import()` splitting of
     `settings.ts` and `feedback.ts` from `boot.ts`/`shell.ts`, zero full-store
     `Edges` dumps (scoped `<= 64`-read `StoreRead::Snapshot` incident edges
     only), active-page-only boot with deferred idle `hydrateSettings()` and `P2`
@@ -3032,7 +3034,7 @@ templates and documented in `skills/create-plugin/SKILL.md`:
 |---|---|---|
 | **`P1`** | **Backend `[[ui.pages]]` Discovery, Wire Schema & Open `default_view`:** Parse, validate, and collision-resolve `[[ui.pages]]` in `ui/src/asset_pack.rs` (`parse_mvp_plugin_toml_meta_checked`, `resolve_mvp_plugin_pages`, `MvpPluginBundle`, `bundle_from_tree` optional `entryUrl` for `mode = "frame"`, `collect_plugin_precache_urls`, `serialize_mvp_plugins_json` for `#imp-mvp-plugins` and `GET /api/mvp/plugins`); support single-use capability minting for verified `mode = "frame"` page entries in `ui/src/frame.rs`; preserve stateless `/guardrails` -> `/?view=guardrails` redirect in `ui/src/server.rs`; replace `enum WorkbenchView` with open validated `default_view: String` (`""` default) + `is_valid_page_id` in `packages/workbench/{src/lib.rs,plugin.toml}` and declare `workbench`'s `settings` `[[ui.pages]]`. | Rust unit + integration tests covering valid module/frame/split/alias/offline pages, omission when disabled/removed, fail-closed reserved/malformed IDs & path-traversal rejection, deterministic first-party > external > lexical duplicate precedence + warning (never overriding `settings`), malformed manifest isolation, inline `#imp-mvp-plugins` == `GET /api/mvp/plugins` parity, `/guardrails` redirect, and open `default_view` validation/hot-reload; `doctor.sh --strict` & `pre_push_audit.sh --fast` exit `0`. |
 | **`P2`** | **Workbench Dynamic Page Shell & First-Party Plugin Cutover:** Declare canonical `[[ui.pages]]` and delete legacy `[ui]` / sibling `[[ui.layouts]]` / duplicate `[[ui.chrome]]` keys across `packages/{swarm,tasks,flywheel,models,workbench}/plugin.toml` (retaining `flywheel` for Project Health & train telemetry); move `composer` (`swarm.message.send`), `swarm.thread.{open,close}`, `/find`, and `/model` ownership into `packages/{swarm,models}/ui/index.ts` and wire `pageHooks` in `packages/{swarm,tasks,flywheel}/ui/index.ts`; cut over `packages/workbench/ui/{layouts/default.layout.json,shell.ts,bottombar.ts,topbar.ts,omnibox.ts,offline_cache.ts,settings.ts,index.ts}` to the dynamic page registry, command-mode omnibox degradation, `snap:mvp_plugins` page persistence (with `ui/shell/shell_boot.ts` cold offline coherence), declarative `rankBootSnapshot`, and §7.6 headless `loadPlugins: false` compatibility. | Unit + live CDP tests verifying: (1) individual removal/disable of `tasks`, `flywheel`, `models`, and `swarm` (both `chat` + `agents` absent, command-mode omnibox, priority fallback) and all-four-disabled landing on `settings` with `0` errors; (2) stale `/?view=tasks&task=t1`, `/?view=flywheel`, `/?view=chat&thread=m1`, and `/guardrails` fallback + param strip + live Settings off/on toggle; (3) OOP module and `mode = "frame"` pages in `plugin_roots` end-to-end; (4) cold offline `snap:mvp_plugins` boot; (5) untouched `ui/tests/invariants*.test.ts` 100% green. |
-| **`P3`** | **Structural `G8` / `doctor.sh` Gates, Ratchet & `skills/create-plugin` Scaffolding:** Extend `packages/services/src/contracts/arch_gates.rs` (`check_g8_ui_manifests`) with full `[[ui.pages]]` schema, ownership, legacy-key, and global-uniqueness checks; ratchet `verifiers/arch_ratchet.toml` `ui_manifest_drift` from `10` to `0`; add `workbench-page-isolation` to `verifiers/doctor.sh` + `verifiers/doctor_gates_test.py`; add `--with-page` (`--page-mode module\|frame`) templates, offline validation, and docs to `skills/create-plugin/{SKILL.md,scripts/scaffold.py,templates/shared/*}`; sync `packages/flywheel/skills/flywheel/references/{ui-architecture,ui-feature-map}.md`. | `imp inspect arch --check` exits `0` with `ui_manifest_drift = 0`; negative gate tests reject duplicate page/alias/slash IDs, sibling `requires_plugin`, and sibling literals in `packages/workbench/`; `scaffold.py --flavor {asset,oop,inproc} --with-page --page-mode {module,frame}` idempotency + `imp pkg check --strict` + `doctor.sh --strict` + `pre_push_audit.sh` exit `0`. |
+| **`P3`** | **Structural `G8` / `doctor.sh` Gates, Ratchet & `skills/create-plugin` Scaffolding:** Extend `packages/services/src/contracts/arch_gates.rs` (`check_g8_ui_manifests`) with full `[[ui.pages]]` schema, ownership, legacy-key, and global-uniqueness checks; ratchet `tools/verify/arch_ratchet.toml` `ui_manifest_drift` from `10` to `0`; add `workbench-page-isolation` to `tools/verify/doctor.sh` + `tools/verify/doctor_gates_test.py`; add `--with-page` (`--page-mode module\|frame`) templates, offline validation, and docs to `skills/create-plugin/{SKILL.md,scripts/scaffold.py,templates/shared/*}`; sync `packages/flywheel/skills/flywheel/references/{ui-architecture,ui-feature-map}.md`. | `imp inspect arch --check` exits `0` with `ui_manifest_drift = 0`; negative gate tests reject duplicate page/alias/slash IDs, sibling `requires_plugin`, and sibling literals in `packages/workbench/`; `scaffold.py --flavor {asset,oop,inproc} --with-page --page-mode {module,frame}` idempotency + `imp pkg check --strict` + `doctor.sh --strict` + `pre_push_audit.sh` exit `0`. |
 
 <!-- mdformat on -->
 

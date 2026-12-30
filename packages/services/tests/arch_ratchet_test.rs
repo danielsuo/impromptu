@@ -51,10 +51,10 @@ fn build_clean_fixture() -> TempDir {
     write(&r.join("ui/src/lib.rs"), "pub fn ui() {}\n");
 
     write(
-        &r.join("eval/Cargo.toml"),
+        &r.join("tools/eval/Cargo.toml"),
         "[package]\nname = \"impromptu_eval\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../core\" }\n",
     );
-    write(&r.join("eval/src/lib.rs"), "pub fn eval() {}\n");
+    write(&r.join("tools/eval/src/lib.rs"), "pub fn eval() {}\n");
 
     for (name, tool, table, edge) in [
         ("alpha", "alpha_ping", "alpha_items", "alpha_rel"),
@@ -98,7 +98,7 @@ x-section = "plugins.{name}"
     }
 
     write(
-        &r.join("verifiers/arch_ratchet.toml"),
+        &r.join("tools/verify/arch_ratchet.toml"),
         r#"schema_version = 1
 
 [metrics]
@@ -161,7 +161,7 @@ fn clean_fixture_passes_and_produces_deterministic_json() {
 fn tightening_below_baseline_passes_and_reports_tightenable_metric() {
     let dir = build_clean_fixture();
     write(
-        &dir.path().join("verifiers/arch_ratchet.toml"),
+        &dir.path().join("tools/verify/arch_ratchet.toml"),
         "schema_version = 1\n[metrics]\narch_doc_drift = 2\n",
     );
     let rep = check(dir.path());
@@ -1357,7 +1357,7 @@ fn bare_wildcard_ui_reads_scan_catches_multiline_star_and_allows_explicit_scopes
 #[test]
 fn live_workspace_passes_oss_ratchet_when_present() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if !repo_root.join("verifiers/arch_ratchet.toml").is_file() {
+    if !repo_root.join("tools/verify/arch_ratchet.toml").is_file() {
         return;
     }
     let r1 = check(&repo_root);

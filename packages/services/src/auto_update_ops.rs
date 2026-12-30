@@ -1932,7 +1932,7 @@ pub fn read_cloud_health_from_store(
         .map_err(|e| format!("invalid {SYSTEM_CLOUD_HEALTH_NODE_ID} body: {e}"))
 }
 
-/// Validates embedded `deploy/cloud/manifest.json` before serving `cloud.launch_catalog`.
+/// Validates embedded `tools/deploy/cloud/manifest.json` before serving `cloud.launch_catalog`.
 pub fn validate_cloud_launch_catalog(raw_json: &str) -> Result<Value, String> {
     let doc: Value = serde_json::from_str(raw_json)
         .map_err(|e| format!("invalid cloud launch manifest JSON: {e}"))?;

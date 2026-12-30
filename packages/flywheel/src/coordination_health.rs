@@ -48,7 +48,7 @@ const MAX_PROMPT_FILES: usize = 128;
 const MAX_TEXT_FILE_BYTES: u64 = 512 * 1024;
 const TARGET_BEFORE_COMMIT_HOOKS: f64 = 4.0;
 /// Non-swarm general-purpose Chief-of-Staff persona overlay cap (`<=` ceiling, matching
-/// `verifiers/_path_guards.py::OSS_ROLE_PROMPT_OVERRIDES`).
+/// `tools/verify/_path_guards.py::OSS_ROLE_PROMPT_OVERRIDES`).
 const COS_ROLE_PROMPT_MAX_TOKENS: usize = 1500;
 
 pub const RULE_BEFORE_COMMIT_CAP: &str = "axiom-before-commit-cap";

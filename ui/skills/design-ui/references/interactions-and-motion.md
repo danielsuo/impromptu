@@ -65,7 +65,7 @@ toggles, or modals behind an RPC or follow-up `GET`.
   `@media (hover: hover) and (pointer: fine)`. Never leave sticky hover on touch
   or hide essential actions solely behind hover.
 - **Full-path completeness** (trusted CDP via
-  `ui/tests/interaction_roundtrip.ts` and `verifiers/doctor.sh`):
+  `ui/tests/interaction_roundtrip.ts` and `tools/verify/doctor.sh`):
   1. *Symmetric open/close:* 2nd tap/click on trigger (or inner `<imp-icon>`)
      closes; 3rd reopens. Sibling triggers switch in 1 tap, except
      click-swallowing `<imp-menu>` (1st outside tap dismisses, 2nd opens).
@@ -130,7 +130,7 @@ Motion clarifies spatial continuity, state change, or action feedback — always
 paired with a static cue. **One canonical cap governs the entire design
 system:** author strictly with `ui/theme/tokens.css` duration tokens
 (**`<= 230ms`** spatial cap via `--imp-duration-spatial`), and never exceed the
-**`250ms`** hard lint ceiling enforced by `verifiers/doctor.sh` (superseding
+**`250ms`** hard lint ceiling enforced by `tools/verify/doctor.sh` (superseding
 older conflicting `220ms` and `300ms` notes).
 
 | Tier / Frequency | Token | Value | Use |

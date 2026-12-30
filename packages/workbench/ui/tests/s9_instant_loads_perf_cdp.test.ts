@@ -730,7 +730,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
     assert.deepEqual(fullEdgeHits, [], `forbidden full-store Edges dump in production UI: ${fullEdgeHits.join(', ')}`);
     assert.deepEqual(eagerLazyHits, [], `forbidden eager settings/feedback import in boot/shell: ${eagerLazyHits.join(', ')}`);
 
-    // Verify exact stripped-gzip budgets using the shared `verifiers/_js_minify.py` oracle.
+    // Verify exact stripped-gzip budgets using the shared `tools/verify/_js_minify.py` oracle.
     const py = spawnSync(
       'python3',
       [
@@ -760,7 +760,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
           'print(json.dumps({"count": len(mods), "main_gz": main_gz, "total_gz": total_gz, "state_gz": per_mod["state.js"], "max_mod": max(per_mod.items(), key=lambda x: x[1])}))',
         ].join('\n'),
         ASSETS_ROOT,
-        resolve(REPO_ROOT, 'verifiers'),
+        resolve(REPO_ROOT, 'tools', 'verify'),
       ],
       { encoding: 'utf8' },
     );

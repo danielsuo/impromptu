@@ -276,9 +276,10 @@ pub(super) fn normalize_scope_token(raw: &str) -> Option<String> {
         "host" => "host/**".to_string(),
         "core" => "core/**".to_string(),
         "imp" => "imp/**".to_string(),
-        "verifiers" | "verifier" => "verifiers/**".to_string(),
+        "tools" => "tools/**".to_string(),
+        "verifiers" | "verifier" | "tools/verify" => "tools/verify/**".to_string(),
         "docs" => "docs/**".to_string(),
-        "eval" => "eval/**".to_string(),
+        "eval" | "tools/eval" => "tools/eval/**".to_string(),
         "skills" => "skills/**".to_string(),
         other => match other.strip_prefix("packages/") {
             Some(seg) if is_safe_scope_segment(seg) => format!("packages/{seg}/**"),

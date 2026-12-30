@@ -121,7 +121,7 @@ Test against **adversarial fixtures** (80-char shared-prefix options, 120-char
 paths, unspaced dotted keys, `0`/`null`/stale, zero-capacity meters, 4-digit
 counts, RTL, `--imp-text-scale: 1.5`) — never toy mocks:
 
-- `./verifiers/verify_ui_fast.sh` and `./verifiers/doctor.sh --ui-only --strict`
+- `./tools/verify/verify_ui_fast.sh` and `./tools/verify/doctor.sh --ui-only --strict`
 - `ui/tests/invariants.test.ts` and diff-scoped CDP (`IMP_REQUIRE_CDP=1`) with
   `ui/tests/density_audit.ts`, `ui/tests/interaction_roundtrip.ts`, and
   `ui/tests/scroll_contract.test.ts`

@@ -10,7 +10,8 @@ change when contracts move.
 ## 1. Unified `Store` Crate & Feature Split (`packages/store/`) `[Live at HEAD]`
 
 `packages/store/` is the sole cross-plugin helper leaf
-(`HELPER_LEAVES = {"store"}` in `verifiers/doctor.sh`), consolidating the graph
+(`HELPER_LEAVES = {"store"}` in `tools/verify/doctor.sh`), consolidating the
+graph
 protocol, first-class `Node.tags`, in-memory and RPC backends, opt-in SQLite WAL
 backend, typed ORM, and `core::Plugin` commit-hook pipeline into one crate
 (replacing the retired split store-protocol and tag crates and deleting the
@@ -45,8 +46,10 @@ bespoke `agents` table):
     propagation checklist in `packages/store/skills/store/SKILL.md` whenever
     editing `packages/store/` or any Store backend.
 -   **Leaf purity & frozen file set**: `packages/store/` never depends on sibling
-    `packages/*`, `imp/`, `ui/`, or `eval/`. Its `src/*.rs` list is frozen by
-    `FROZEN_STORE_SRC_FILES` in `verifiers/doctor.sh` — never add domain table
+    `packages/*`, `imp/`, `ui/`, or `tools/eval/`. Its `src/*.rs` list is frozen
+    by
+    `FROZEN_STORE_SRC_FILES` in `tools/verify/doctor.sh` — never add domain
+    table
     modules or UI-formatting helpers to `packages/store/src/`; declare domain
     tables in owning plugins (`[[tables]]` / `store_table!`).
 

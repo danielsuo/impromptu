@@ -86,7 +86,7 @@ packages/<name>/ui/                    # Layer 4a — 1P ('first-party') & 3P OO
 ~/.config/impromptu/ui/               # Layer 4b — User & agent widgets, layouts, themes, keymap.json (identical schema)
 ```
 
-**Normative import DAG (every unlisted edge fails both `tsc` project references and `verifiers/doctor.sh #10a–#10c`):**
+**Normative import DAG (every unlisted edge fails both `tsc` project references and `tools/verify/doctor.sh #10a–#10c`):**
 
 | Layer | Permitted Imports | Mechanically Blocked |
 |---|---|---|
@@ -131,7 +131,7 @@ packages/<name>/ui/                    # Layer 4a — 1P ('first-party') & 3P OO
    - **Cascade & isolation invariants:** All rules live inside `@layer reset, tokens, base, components, widgets;` (unlayered CSS is forbidden; `@layer widgets` rules must scope under `[data-widget="<plugin>.*"]` and never target `imp-*` internals, enforced by `#10e`). Component selectors scope strictly via direct-child combinators (`imp-card > [data-slot="header"]`) or CSS `@scope` donut boundaries (`@scope (imp-markdown) to ([data-imp-embed], imp-code-block, imp-card, imp-table, imp-plot, imp-frame)` and `@scope (imp-card) to (imp-card)`) so rich prose styles (`h1..h6`, `p`, `a`, `table`, `ul`, `code`) and nested containers **never** bleed into embedded components.
    - **Zero-reparenting `data-slot` layout:** Named slots (`<div data-slot="header">`, `<div data-slot="actions">`, `<div data-slot="footer">`) are placed via CSS Grid (`grid-template-areas`) and Flexbox `order` on direct children — `defineComponent()` **never** moves caller-supplied children into synthetic wrapper `<div>`s, preserving child DOM identity, focus, selection, and `<imp-frame>` state.
    - **Deterministic element lifecycle (`defineComponent`):** Sets an idempotent upgrade flag, creates one `effectScope` + `AbortController` per active connection, binds every listener/observer/behavior/command to `{ signal }`, handles pre-upgrade property assignment, reflects only primitive/boolean state attributes (`open`, `disabled`, `loading`, `invalid`, `selected`, `data-state`), passes object/array/typed-array data strictly via JS properties (never JSON-serialized into DOM attributes), and aborts cleanly on `disconnectedCallback` (skipping teardown when moved atomically via `Element.prototype.moveBefore()` via `connectedMoveCallback()`).
-5. **Deterministic static gate suite (`verifiers/doctor.sh #10a–#10h`, `< 2 s` total):**
+5. **Deterministic static gate suite (`tools/verify/doctor.sh #10a–#10h`, `< 2 s` total):**
    - `#10a` Folder & file allowlist (`ui/` contains only `{SPEC.md, README.md, BUILD, Cargo.toml, theme, core, components, gallery, src, scripts, tests}`; `ui/components/` is 100% flat).
    - `#10b` Import DAG + acyclic intra-component graph + `ui/gallery/` excluded from prod manifest + zero `packages/` cross-imports.
    - `#10c` Zero domain identifiers in `ui/` (allowlisted generic primitives only; zero plugin/product nouns or direct network I/O outside `transports/*` & `sw.ts`).

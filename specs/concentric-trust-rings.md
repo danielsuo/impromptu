@@ -187,7 +187,7 @@ downstream agent CLIs, `impromptu-ui`, and `imp inspect`:
 
 ## 4. Mechanical Decoupling & Enforcement (`doctor.sh` + Watcher)
 
-Extend `verifiers/doctor.sh` and the planned two-tier Code Health watcher to
+Extend `tools/verify/doctor.sh` and the planned two-tier Code Health watcher to
 enforce ring boundaries continuously:
 
 ### Frequent Per-Component Checks (Each Crate / Plugin)

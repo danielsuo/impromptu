@@ -43,7 +43,7 @@ Layer 4  [imp (bin + Agent)] ◄── [ui (HTTP+SSE, AgentServices, trace_rpc)]
 Layer 3  [packages/services] [packages/skills] [packages/models] [packages/swarm]
                   │                            │
                   ▼                            ▼
-Layer 2  [packages/store (default=[])] [packages/shell] [packages/fs] [packages/cron] [packages/net] [eval]
+Layer 2  [packages/store (default=[])] [packages/shell] [packages/fs] [packages/cron] [packages/net] [tools/eval]
                   │               │
                   └───────┬───────┘
                           ▼
@@ -145,7 +145,7 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         over PGID-isolated stdio `stream-json`, ephemeral `0600` `--mcp-config`,
         and unified `claude:sub:<account>:<window>` /
         `anthropic:api_key:<key_fp8>:<scope>` usage and 5h/7d quota tracking.
-    -   `eval/` (`impromptu_eval`): Isolated sparse-grid
+    -   `tools/eval/` (`impromptu_eval`): Isolated sparse-grid
         `tasks x candidates x trials` evaluation runner.
     -   `imp/tests/common/` (`agent_test_common`): Shared integration-test
         helpers for `imp/` tests (depends on `impromptu_core`,
@@ -223,7 +223,7 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
 ### Enforced Core Size Caps & Protected Roots
 
 -   **Protected roots**: `core/` and `imp/` (plus any downstream internal
-    adapter root) are guarded by `verifiers/doctor.sh` and require explicit
+    adapter root) are guarded by `tools/verify/doctor.sh` and require explicit
     owner approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`). `host/` is permanently
     deleted and forbidden by `doctor.sh`, `doctor_google.sh`, and
     `architecture_test.rs`.
@@ -286,7 +286,7 @@ or structural rules without a dedicated gate today are tagged `[convention]`.
    `[enforced: doctor.sh dep-budget + workspace build/test]`
    -> Update `Cargo.toml` and any sibling build manifest together; keep zero
    `package.json`/npm deps and stay within the audited external-crate ceiling in
-   `verifiers/doctor.sh`.
+   `tools/verify/doctor.sh`.
 3. **Add/rename/delete a workspace crate, plugin dir, or listed symbol**
    (`Shell`, `Fs`, `Turn`, `Cron`, `NetEvents`, `CompactionRuntime`,
    `LoopBreaker`, `Skills`, `Console`, `Telemetry`, `Tracing`, `Tape`)
@@ -318,11 +318,11 @@ or structural rules without a dedicated gate today are tagged `[convention]`.
     `ui/src/config.rs` (`build_config_schema` / `validate_combined_config`),
     `core/src/stack.rs`, `packages/skills/src/lib.rs`, and
     `core/src/plugin/discovery.rs`.
-9.  **Touch any OSS path (`core/`, `imp/`, `eval/`, `ui/`, `packages/`,
-    `skills/`, `specs/`, `verifiers/`, root docs)**
-    `[enforced: verifiers/pre_push_audit.sh]` -> Keep
+9.  **Touch any OSS path (`core/`, `imp/`, `tools/eval/`, `ui/`, `packages/`,
+    `skills/`, `specs/`, `tools/verify/`, root docs)**
+    `[enforced: tools/verify/pre_push_audit.sh]` -> Keep
     zero internal paths, hosts, handles, or secrets anywhere in OSS files and
-    verify with `./verifiers/pre_push_audit.sh`.
+    verify with `./tools/verify/pre_push_audit.sh`.
 10. **Land changes affecting installed agent or UI binaries** `[convention]` ->
     Rebuild local binaries (`imp` and downstream binaries), verify on isolated
     `dev` first, and confirm live HTTP health before promotion.

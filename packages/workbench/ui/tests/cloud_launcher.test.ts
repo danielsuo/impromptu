@@ -518,8 +518,8 @@ const makeMirror = (over: Partial<MirrorStatus> = {}): MirrorStatus => ({
 });
 
 describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () => {
-  it('1. matches deploy/cloud/manifest.json and builds strictly secret-free AWS/GCP/Azure URLs (T-CLOUD-13)', () => {
-    const disk = JSON.parse(readFileSync(resolve(REPO_ROOT, 'deploy/cloud/manifest.json'), 'utf8')) as Record<string, unknown>;
+  it('1. matches tools/deploy/cloud/manifest.json and builds strictly secret-free AWS/GCP/Azure URLs (T-CLOUD-13)', () => {
+    const disk = JSON.parse(readFileSync(resolve(REPO_ROOT, 'tools/deploy/cloud/manifest.json'), 'utf8')) as Record<string, unknown>;
     assert.equal(launcher.DEFAULT_CLOUD_MANIFEST.schema_version, disk['schema_version']);
     assert.equal(launcher.DEFAULT_CLOUD_MANIFEST.release_tag, disk['release_tag']);
     assert.equal(launcher.DEFAULT_CLOUD_MANIFEST.eligibility_disclaimer, disk['eligibility_disclaimer']);

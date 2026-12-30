@@ -273,7 +273,7 @@ keeps `store` as a **generic `Node` + `Edge` + `Tag` + `Event` + ORM substrate**
 while each domain owns its own projection and enforcement outside
 `packages/store/src/`:
 
-### Current Audit (`packages/store/` & `verifiers/doctor.sh`)
+### Current Audit (`packages/store/` & `tools/verify/doctor.sh`)
 
 -   **What `store` legitimately owns**: `backend.rs`, `orm.rs`, `sqlite*.rs`,
     `memory.rs`, `pubsub.rs`, `rpc*.rs`, `store.rs`, `watcher.rs`, `adapter.rs`,
@@ -285,7 +285,7 @@ while each domain owns its own projection and enforcement outside
     `services.rs` (`AgentServices` bootstrap), `plugin_bridge.rs`
     (`PluginRecord` / `oop_widgets` / `oop_layouts`), and `*_to_ui_json`
     formatters in `agents.rs` / `models.rs`.
--   **What `verifiers/doctor.sh` enforces today vs. what is missing**:
+-   **What `tools/verify/doctor.sh` enforces today vs. what is missing**:
     -   `boundary-store` (`Cargo.toml`) forbids domain crate deps inside
         `packages/store/`.
     -   `boundary-store-domain` freezes `FROZEN_STORE_SRC_FILES` and blocks any
@@ -339,7 +339,7 @@ while each domain owns its own projection and enforcement outside
 4.  **Extract legacy domains out of `packages/store/src/`**: Move `models.rs` /
     `quota.rs` (`packages/models/`), `plugin_bridge.rs`, and `services.rs`
     (`imp/`) out of `packages/store/src/` and shrink `FROZEN_STORE_SRC_FILES` in
-    `verifiers/doctor.sh`.
+    `tools/verify/doctor.sh`.
 5.  **Resource `(action, target)` scoping & anti-circumvention errors
     (`packages/services/src/policy/`, `packages/fs/`, `packages/shell/`)**:
     Extend

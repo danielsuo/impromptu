@@ -5319,7 +5319,7 @@ fn extract_task_file_scopes_uses_only_explicit_fields_and_typed_scope_tags() {
     let body_node = store.node_get("t-body").unwrap().unwrap();
     assert_eq!(
         sorted(extract_task_file_scopes(&body_node)),
-        vec!["eval/**", "packages/flywheel/**", "packages/registry.toml", "verifiers/**"]
+        vec!["packages/flywheel/**", "packages/registry.toml", "tools/eval/**", "tools/verify/**"]
     );
 
     put_task(
@@ -5343,10 +5343,10 @@ fn extract_task_file_scopes_uses_only_explicit_fields_and_typed_scope_tags() {
         sorted(extract_task_file_scopes(&misc)),
         vec![
             "docs/**",
-            "eval/**",
             "packages/registry.toml",
             "packages/workbench/**",
             "skills/**",
+            "tools/eval/**",
             "viewport",
         ]
     );
@@ -9146,7 +9146,7 @@ async fn typed_tags_only_scope_locking_and_worker_actor_forwarding_ignore_freefo
     use impromptu_swarm::task_dispatch::extract_task_file_scopes_in_repo;
 
     let repo = TempDir::new().unwrap();
-    for rel in ["packages/swarm", "verifiers", "ui", "vendor/packages/swarm", "vendor/cos"] {
+    for rel in ["packages/swarm", "tools/verify", "ui", "vendor/packages/swarm", "vendor/cos"] {
         std::fs::create_dir_all(repo.path().join(rel)).unwrap();
     }
     let store = open_memory_store_with_swarm();

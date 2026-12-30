@@ -386,7 +386,8 @@ packages/views/                   (proposed: Ring 1a OSS crate)
     or `settings` per [`workbench.md`](workbench.md) §7.3), and zero console
     errors. On-disk `~/.config/impromptu/ui/widgets/*.view.json` files are left
     untouched.
-3.  **Strict bundle budgets (`verifiers/doctor.sh`):** Views adds **`0 B`** to
+3.  **Strict bundle budgets (`tools/verify/doctor.sh`):** Views adds **`0 B`**
+    to
     `@imp/core` (holding `CORE_MODULE_BUDGET_GZ = 12 KiB`,
     `CORE_TOTAL_BUDGET_GZ = 124 KiB`, `PACKED_BOOT_MAX_GZ = 30 KiB`, and
     `SHELL_BOOT_MAX_GZ = 30 KiB`). Compilation (`ViewSpec -> UiDocument`) stays
@@ -1293,7 +1294,8 @@ deterministically on the first try.
     (`shell -> skeleton -> controls -> live` / `error`) plus data-modeling,
     compiling, validating, placing, moving, updating, forking, and safely
     deleting **View Classes** and **View Instances** (kept strictly `< 12,000 B`
-    and below `DEFAULT_SKILL_WARN_BYTES = 16_384` in `eval/src/skill_suite.rs`).
+    and below `DEFAULT_SKILL_WARN_BYTES = 16_384` in
+    `tools/eval/src/skill_suite.rs`).
 -   **Sibling skills (zero overlap or contradiction):**
     -   `ui/skills/design-ui/SKILL.md` *(disk-discovered)*: purpose blueprints,
         dashboard design & data encodings, `<imp-*>` component/token guides,
@@ -1343,8 +1345,8 @@ When `ui/skills/construct-view/` changes:
 2.  Keep `construct-view` in `ui/README.md` and `skills/README.md` (keeping the
     bundled UI skill count exact).
 3.  Wire hermetic positive & negative fixture tests for `scaffold_view.py` and
-    `validate_view.py` into `verifiers/`.
-4.  Verify `./verifiers/doctor.sh --strict` (`ui-skills-inventory-sync`,
+    `validate_view.py` into `tools/verify/`.
+4.  Verify `./tools/verify/doctor.sh --strict` (`ui-skills-inventory-sync`,
     `skill-agent-budgets`, `docs-generated-parity`, `oss-leak-guard`).
 
 --------------------------------------------------------------------------------

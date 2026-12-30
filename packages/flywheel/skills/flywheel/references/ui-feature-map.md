@@ -1,7 +1,7 @@
 # Impromptu UI Feature Map Reference
 
 Module-by-module inventory for Impromptu's v2 UI stack (`ui/`, `packages/*/ui/`),
-kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
+kept synchronized with disk via `tools/verify/doctor.sh` (`#10f`, `#11i`).
 
 ## 1. Theme & Core Primitives (`ui/theme/`, `ui/core/`)
 
@@ -100,7 +100,8 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `ui/components/canvas_annotator.ts` (`<imp-canvas-annotator>`).
 -   **CEM, `/llms.txt` & Component Gallery**: `ui/scripts/gen_cem.ts`
     (`ui/dist/custom-elements.json` CEM `2.1.0` & `ui/dist/llms.txt`, hooked
-    into `ui/scripts/build_frontend.sh` and `verifiers/doctor.sh #10h`, served
+    into `ui/scripts/build_frontend.sh` and `tools/verify/doctor.sh #10h`,
+    served
     at `GET /custom-elements.json` & `GET /llms.txt` by `ui/src/static_host.rs`)
     and dev-only `ui/gallery/{harness,index}.ts` + `ui/gallery/index.html` +
     `ui/gallery/fixtures/*.fixture.ts`.
@@ -293,7 +294,7 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     UI settings, plugin
     graph, plugin-owned `[[ui.shortcuts]]` discovery + sparse
     `[ui.shortcuts.plugins.<plugin>]` validation (via
-    `packages/services/src/shortcuts.rs`, G8, and `verifiers/doctor.sh`
+    `packages/services/src/shortcuts.rs`, G8, and `tools/verify/doctor.sh`
     `ui-shortcut-ownership`), and upgrade endpoints.
 
 ## 6. End-to-End Talking & Responding Contract

@@ -79,8 +79,8 @@ while external agent runtimes execute as peer Agents coordinated by
 Workspace crate imports move strictly downward across three layers enforced by
 `packages/services/src/contracts/arch.rs:293` (`L1_SUBSTRATE_CRATES`),
 `packages/services/src/contracts/arch_gates.rs:55` (`l2_sibling_dep_edges = 0`
-in `verifiers/arch_ratchet.toml`), and
-`verifiers/doctor.sh:1202,1368`:
+in `tools/verify/arch_ratchet.toml`), and
+`tools/verify/doctor.sh:1202,1368`:
 
 1. **L0 Kernel (`core/`, `impromptu_core`):** Domain- and LLM-free microkernel
    (`Context`, `Event`, `Func`, `Source`, `emit`, `Plugin`, `core::rpc`,
@@ -110,7 +110,7 @@ in `verifiers/arch_ratchet.toml`), and
      into a normal peer provider plugin `packages/gemini/`; `impromptu_models`
      has zero non-dev dependency on `impromptu_telemetry`
      (`packages/models/Cargo.toml:44`) and is removed from `forbidden_high` in
-     `verifiers/doctor.sh:1202`.
+     `tools/verify/doctor.sh:1202`.
    - `packages/agents` (`impromptu_agents`): thin, `reqwest`-free peer-agent
      session coordinator and `pub mod wire` (`impromptu_agents::wire`) owning
      the `[contracts] agent_runtime = 1` wire types and JSON Schema export, with
@@ -125,7 +125,7 @@ in `verifiers/arch_ratchet.toml`), and
    - **Zero sibling implementation edges:** L2/L3 crates MUST NOT import other
      L2/L3 crates (in both OSS and downstream overlays), and `packages/*/ui`
      modules MUST NOT cross-import sibling plugin UIs (`frontend-dag`,
-     `verifiers/doctor.sh:1368`).
+     `tools/verify/doctor.sh:1368`).
    - **`::wire`-only data imports & `core::rpc` v1 runtime boundary:** Leaf
      provider and agent-runtime plugins importing `impromptu_models` or
      `impromptu_agents` consume their public `::wire` data types (deriving
@@ -494,7 +494,7 @@ process, network, or vendor-CLI types):
 ### 2.5 Optional Stateless `[[models]]` Compatibility Facade
 
 For stateless single-turn consumers (`ModelRouter` fallback chains in
-`packages/models/src/router.rs:379`, `eval/` matrices, and one-shot
+`packages/models/src/router.rs:379`, `tools/eval/` matrices, and one-shot
 `imp run -m <runtime>:<model>`), `packages/agents` exposes an opt-in thin
 `ModelDecl` (`core/src/plugin/protocol.rs:278`, declaring `schemes` for each
 ready `agent_runtime = 1` plugin ID, e.g. `schemes = ["claude", "codex",
@@ -920,7 +920,8 @@ distinct `effective_bucket_key`s:
 
 ## 8. Verification Invariants
 
-1. **DAG & tier gates:** `verifiers/doctor.sh --strict` verifies zero top-level
+1. **DAG & tier gates:** `tools/verify/doctor.sh --strict` verifies zero
+   top-level
    contract or bundle directories, zero `reqwest` and zero non-dev
    `impromptu_telemetry` in `impromptu_models` and `impromptu_agents`, and zero
    L2/L3-to-L2/L3 implementation edges across OSS and downstream overlays.

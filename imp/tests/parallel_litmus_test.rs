@@ -8,7 +8,7 @@
 //! with **zero overlapping files**, **zero edits** to shared kernel/host/store/build
 //! files, strict `grant_manifest` default-deny semantics, explicit `DoorClass` tool
 //! declarations, non-`full` hot-path `StateView` callbacks, production `PaneDecl` /
-//! `ModelDecl` parsing, and negative verification that `verifiers/doctor.sh --strict`
+//! `ModelDecl` parsing, and negative verification that `tools/verify/doctor.sh --strict`
 //! rejects seeded boundary/door/state-view violations.
 
 use impromptu_core::pkg::runtime::parse_toml_str;
@@ -43,7 +43,7 @@ fn find_doctor_sh() -> Option<PathBuf> {
         }
     }
     if let Ok(mdir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let p = PathBuf::from(mdir).parent()?.join("verifiers/doctor.sh");
+        let p = PathBuf::from(mdir).parent()?.join("tools/verify/doctor.sh");
         if p.is_file() {
             return Some(p);
         }
@@ -266,7 +266,7 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
         return;
     }
     let Some(doctor_sh) = find_doctor_sh() else {
-        panic!("could not locate verifiers/doctor.sh for negative gate self-test");
+        panic!("could not locate tools/verify/doctor.sh for negative gate self-test");
     };
     let ws = tempfile::tempdir().unwrap();
     let root = ws.path();
@@ -277,7 +277,7 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
         "[workspace]\nmembers = [\"core\", \"imp\", \"packages/*\"]\n",
     )
     .unwrap();
-    let vdir = root.join("verifiers");
+    let vdir = root.join("tools/verify");
     std::fs::create_dir_all(&vdir).unwrap();
     let scratch_doctor = vdir.join("doctor.sh");
     std::fs::copy(&doctor_sh, &scratch_doctor).unwrap();
@@ -382,7 +382,7 @@ state = "full"
         .arg("--root")
         .arg(root)
         .output()
-        .expect("failed to execute verifiers/doctor.sh");
+        .expect("failed to execute tools/verify/doctor.sh");
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),

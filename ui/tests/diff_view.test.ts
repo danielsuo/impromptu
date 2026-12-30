@@ -70,7 +70,7 @@ function strippedGzipBytes(filePath: string, kind: 'js' | 'css'): number {
       `import gzip, pathlib, sys; sys.path.insert(0, sys.argv[1]); from _js_minify import minify_css, minify_js_bytes; ` +
         `s = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"); ` +
         `print(len(gzip.compress(${fn}, compresslevel=9, mtime=0)))`,
-      join(REPO_DIR, 'verifiers'),
+      join(REPO_DIR, 'tools', 'verify'),
       filePath,
     ],
     { encoding: 'utf8' },

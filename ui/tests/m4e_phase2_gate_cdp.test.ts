@@ -2544,7 +2544,7 @@ describe(
               '-c',
               [
                 'import gzip, pathlib, sys',
-                'ui = pathlib.Path(sys.argv[1]); sys.path.insert(0, str(ui.parent / "verifiers"))',
+                'ui = pathlib.Path(sys.argv[1]); sys.path.insert(0, str(ui.parent / "tools" / "verify"))',
                 'from _js_minify import minify_css, minify_js_bytes',
                 'gz = lambda b: len(gzip.compress(b, compresslevel=9, mtime=0))',
                 'tot = 0',

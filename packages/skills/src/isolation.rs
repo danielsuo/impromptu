@@ -83,7 +83,7 @@ fn is_skill_root_dir(dir: &Path) -> bool {
 
 /// Walks `cwd` ancestors bounded by repository markers (`.git`, `.hg`, workspace `Cargo.toml`,
 /// and `home`) to locate the active project workspace containing `.agents/skills`, `skills/`, or
-/// `verifiers/` without ever climbing into or returning `home`.
+/// `tools/verify/` without ever climbing into or returning `home`.
 pub fn detect_workspace_root_with_home(cwd: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     let start = cwd?;
     let base = if start.is_file() {
@@ -100,7 +100,7 @@ pub fn detect_workspace_root_with_home(cwd: Option<&Path>, home: Option<&Path>) 
         }
         if is_skill_root_dir(&anc.join(".agents/skills"))
             || is_skill_root_dir(&anc.join("skills"))
-            || anc.join("verifiers").is_dir()
+            || anc.join("tools/verify").is_dir()
         {
             return Some(anc.to_path_buf());
         }
@@ -144,7 +144,7 @@ fn extract_verifier_subpath(exe: &str, roots: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// Rewrites host-global `~/.config/{impromptu,swarm}/verifiers/...` entries (preserving trailing CLI
-/// args) to `<ws>/verifiers/...` when the active workspace owns a matching verifier, or drops them
+/// args) to `<ws>/tools/verify/...` when the active workspace owns a matching verifier, or drops them
 /// when `isolated` is `true`.
 pub fn sanitize_verifiers_for_workspace_with_roots(
     verifiers: &mut Vec<String>,
@@ -152,7 +152,7 @@ pub fn sanitize_verifiers_for_workspace_with_roots(
     isolated: bool,
     roots: &[PathBuf],
 ) {
-    let local_dir = ws.map(|w| w.join("verifiers")).filter(|d| d.is_dir());
+    let local_dir = ws.map(|w| w.join("tools/verify")).filter(|d| d.is_dir());
     let mut out = Vec::with_capacity(verifiers.len());
     for raw in verifiers.drain(..) {
         let (exe, args) = split_cmd_exe_and_args(&raw);

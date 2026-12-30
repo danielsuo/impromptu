@@ -167,7 +167,7 @@ Checked directly against the repository on `2026-12-22`:
     subscribes to `trace.*` and records into `TraceDb` (`agent_traces` in
     `packages/tape/src/trace_db.rs`). `Cargo.toml` already ships `reqwest`
     `0.13`, `axum` `0.8`, `flate2` `1`, `sha2` `0.10`, `nix` `0.31`, and `tokio`
-    `1`; `verifiers/doctor.sh` enforces `MAX_WORKSPACE_EXTERNAL_CRATES = 38`.
+    `1`; `tools/verify/doctor.sh` enforces `MAX_WORKSPACE_EXTERNAL_CRATES = 38`.
 
 ### 1.2 Non-Goals
 
@@ -1491,4 +1491,4 @@ Each item below is one disjoint, independently verifiable PR/CL with zero
 7.  **Direct crate ceiling for M3.2:** If `CONNECT` upgrades in M3.2 need direct
     `hyper`/`hyper-util` imports in addition to `axum` `0.8` + `reqwest` `0.13`,
     approve raising `MAX_WORKSPACE_EXTERNAL_CRATES` (`38`) in
-    `verifiers/doctor.sh` (or audit reusing `axum`-exposed primitives).
+    `tools/verify/doctor.sh` (or audit reusing `axum`-exposed primitives).

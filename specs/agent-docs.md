@@ -27,8 +27,8 @@ Pair with [`user-docs.md`](user-docs.md) for human-facing documentation and
     config catalogs deterministically from code rather than hand-maintaining
     lists that drift.
 -   **Enforce freshness mechanically:** Catch dead paths, stale inventories,
-    budget bloat, and OSS-purity leaks in `verifiers/doctor.sh` and
-    `verifiers/pre_push_audit.sh` instead of relying on reviewer memory.
+    budget bloat, and OSS-purity leaks in `tools/verify/doctor.sh` and
+    `tools/verify/pre_push_audit.sh` instead of relying on reviewer memory.
 -   **Separate prose from hard policy:** Treat agent docs as guidance, while
     enforcing security and trust invariants in code (`PinnedPolicyGroup`,
     `SkillGuards`, `ToolPolicy`, and protected-root gates).
@@ -83,12 +83,13 @@ session-scoped artifacts belong in `packages/knowledge/`, not committed prompts.
 `match_turn_skills`) keeps `turn.start` prompt updates prefix-stable via
 coalesced deltas. Agent docs should preserve that property:
 
--   **Enforced caps (`verifiers/doctor.sh` & `eval/src/skill_suite.rs`):**
+-   **Enforced caps (`tools/verify/doctor.sh` & `tools/eval/src/skill_suite.rs`):**
     -   `AGENTS.md`: `<= 100` lines (`agents-md-sync`).
     -   `ui/dist/llms.txt`: `<= 16 KiB` (`16,384` bytes), deterministic with
         zero ISO timestamps (`cem-llms-and-fixture-parity`).
     -   `SKILL.md` and `AGENT.md` (single source of truth in
-        `eval/src/skill_suite.rs` `InstructionBudgets` / `DEFAULT_*`, enforced
+        `tools/eval/src/skill_suite.rs` `InstructionBudgets` / `DEFAULT_*`,
+        enforced
         across `skills/**`, `ui/skills/**`, `packages/*/skills/**`, `agents/**`,
         `packages/*/agents/**`, `ui/agents/**`, and any present downstream
         `<layer>/{skills,agents,packages/*/skills,packages/*/agents}/**` roots):
@@ -137,7 +138,7 @@ coalesced deltas. Agent docs should preserve that property:
     -   Keep generated manifests deterministic (sorted, zero timestamps,
         digest-pinned) so prompt caches and diffs stay clean.
     -   Prefer pruning or collapsing stale instructions over appending new
-        rules; encode recurring mechanical mistakes in `verifiers/doctor.sh`
+        rules; encode recurring mechanical mistakes in `tools/verify/doctor.sh`
         instead of longer prose.
     -   Gate non-trivial `SKILL.md` / `AGENT.md` rule additions and pruning
         edits with paired held-out ablations (`eval ablate-skills`), which run
@@ -151,7 +152,7 @@ coalesced deltas. Agent docs should preserve that property:
 
 ### Already Enforced
 
--   `verifiers/doctor.sh`:
+-   `tools/verify/doctor.sh`:
     -   `agents-md-sync`: `<= 100`-line cap, cited-path existence, zero dead
         legacy refs, OSS-purity scan, and primitive/protected-root parity with
         `packages/flywheel/skills/flywheel/SKILL.md`.
@@ -171,8 +172,8 @@ coalesced deltas. Agent docs should preserve that property:
     -   `skill-agent-budgets`: deterministically checks `SKILL.md` and
         `AGENT.md` YAML frontmatter and the §4 line/byte/description budgets
         across all repo instruction roots (reading `DEFAULT_*` constants from
-        `eval/src/skill_suite.rs`, matching `eval check-skill-budgets`).
--   `eval` (`eval/src/skill_suite.rs`): `check-skill-budgets` and
+        `tools/eval/src/skill_suite.rs`, matching `eval check-skill-budgets`).
+-   `eval` (`tools/eval/src/skill_suite.rs`): `check-skill-budgets` and
     `ablate-skills` (paired baseline-vs-candidate overlay staging,
     zero-regression scoring, and token/step overhead gating; downstream eval
     wrappers supply vendor-layer roots without polluting OSS trees).
@@ -182,18 +183,18 @@ coalesced deltas. Agent docs should preserve that property:
     periodic/on-demand pruning audit hook (`tape/skill_prune_audit`,
     `trace.skill_prune_audit`, and `SpareQuota` / model-generation upgrade
     triggers).
--   `verifiers/pre_push_audit.sh`: dynamically scans all OSS files (including
+-   `tools/verify/pre_push_audit.sh`: dynamically scans all OSS files (including
     new directories such as `specs/`) for monorepo paths, workstation home
     paths, internal domains, secrets, and optional external denylist patterns.
 
 ### Gaps to Close
 
 1.  **`specs/` frontmatter & index sync (closed):** Enforced by
-    `specs-index-sync` in `verifiers/doctor.sh` (required keys, allowed
+    `specs-index-sync` in `tools/verify/doctor.sh` (required keys, allowed
     lifecycle states, and 1:1 parity with `specs/README.md` status section,
     summary, and date).
 2.  **`specs/` scoped OSS-leak guard (closed):** Enforced across `specs/**/*.md`
-    in `verifiers/doctor.sh` and `verifiers/pre_push_audit.sh`, with
+    in `tools/verify/doctor.sh` and `tools/verify/pre_push_audit.sh`, with
     `skills/specify/SKILL.md` targeting `specs/<slug>.md` and retired doc paths
     blocked by `docs-dead-paths` and `md-path-allowlist`.
 3.  **Broader link & inventory checks (closed):** Enforced via
@@ -218,7 +219,7 @@ coalesced deltas. Agent docs should preserve that property:
 2.  **Exact size budgets & enforcement *(partially resolved)*:** `SKILL.md`,
     `AGENT.md`, and Tier-0 frontmatter `description` warning/hard caps are now
     defined in §4 and enforced by `eval check-skill-budgets` and
-    `verifiers/doctor.sh`. Still open: caps for `ARCHITECTURE.md` and
+    `tools/verify/doctor.sh`. Still open: caps for `ARCHITECTURE.md` and
     `specs/*.md`, and whether `ui/dist/llms.txt` should stay capped at `16 KiB`
     as components grow or split into a core index plus per-domain manifests.
 3.  **Co-located specs & skill references:** Should `ui/SPEC.md` and
@@ -242,7 +243,7 @@ coalesced deltas. Agent docs should preserve that property:
     parallel rulebook. Before expiry, graduate any durable coding lesson into
     the strongest deterministic home — in priority order: (1) a **type or API
     contract** (making the invalid state unrepresentable), (2) a **deterministic
-    lint/check** (`verifiers/doctor.sh`, compiler lint, or
+    lint/check** (`tools/verify/doctor.sh`, compiler lint, or
     `ui/tests/invariants*.test.ts`), or (3) a versioned **`specs/<slug>.md`**
     contract (or `SKILL.md` only for reusable multi-step procedures) — and tag
     the source `kn-*` item `retired` or `superseded` (e.g.,
@@ -257,7 +258,7 @@ coalesced deltas. Agent docs should preserve that property:
 ## 7. Non-Goals
 
 -   Editing `AGENTS.md`, `ARCHITECTURE.md`, `skills/`, `agents/`, or
-    `verifiers/` in this draft slice.
+    `tools/verify/` in this draft slice.
 -   Replacing deterministic runtime policy checks with prompt-only rules.
 -   Writing end-user onboarding or tutorials (covered by
     [`user-docs.md`](user-docs.md)).

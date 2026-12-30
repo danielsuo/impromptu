@@ -35,13 +35,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run strict architecture & boundary doctor
-        run: ./verifiers/doctor.sh --strict
+        run: ./tools/verify/doctor.sh --strict
 
       - name: Run Tier 1 cloud template & schema verification
-        run: ./verifiers/verify_cloud_templates.sh --self-test
+        run: ./tools/verify/verify_cloud_templates.sh --self-test
 
       - name: Run OSS & secret hygiene audit
-        run: ./verifiers/pre_push_audit.sh --skip-tests
+        run: ./tools/verify/pre_push_audit.sh --skip-tests
 
   frontend:
     name: Frontend TypeScript Strict Check
@@ -94,7 +94,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace test suite & CLI contract checks
-        run: ./verifiers/test.sh
+        run: ./tools/verify/test.sh
 
   cdp-smoke:
     name: Headless Chromium CDP Smoke

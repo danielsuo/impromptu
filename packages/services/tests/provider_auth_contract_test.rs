@@ -3,7 +3,7 @@
 //!
 //! Validates:
 //! - 1:1 `[setup.auth]` metadata parity across `plugins/{claude,codex,gemini,acp}/plugin.toml`
-//!   and `deploy/cloud/provider-cli-lock.json` (`claude`, `codex`, `agy`, `gemini`, `opencode`).
+//!   and `tools/deploy/cloud/provider-cli-lock.json` (`claude`, `codex`, `agy`, `gemini`, `opencode`).
 //! - `last_verified` manifest freshness via `evaluate_onboarding_freshness` and
 //!   `audit_provider_onboarding` (plus injected stale/future/missing failures).
 //! - Replay of version-tagged, redacted stdout/stderr golden fixtures under
@@ -112,7 +112,7 @@ fn make_tempdir(prefix: &str) -> tempfile::TempDir {
 
 fn find_repo_root(base: &Path, depth: usize) -> Option<PathBuf> {
     if base.join("packages/claude/plugin.toml").is_file()
-        && base.join("deploy/cloud/provider-cli-lock.json").is_file()
+        && base.join("tools/deploy/cloud/provider-cli-lock.json").is_file()
     {
         return Some(base.to_path_buf());
     }
@@ -134,7 +134,7 @@ fn repo_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(root) = manifest_dir.parent().and_then(Path::parent) {
         if root.join("packages/claude/plugin.toml").is_file()
-            && root.join("deploy/cloud/provider-cli-lock.json").is_file()
+            && root.join("tools/deploy/cloud/provider-cli-lock.json").is_file()
         {
             return root.to_path_buf();
         }
@@ -354,7 +354,7 @@ fn t_cloud_16_manifest_metadata_lock_parity_and_freshness() {
     }
 
     let lock: Value = serde_json::from_str(
-        &fs::read_to_string(root.join("deploy/cloud/provider-cli-lock.json")).expect("read lock"),
+        &fs::read_to_string(root.join("tools/deploy/cloud/provider-cli-lock.json")).expect("read lock"),
     )
     .expect("parse lock");
     validate_lock_against_manifests(&lock, &specs)

@@ -113,7 +113,8 @@ boundary invariant in [`packages.md`](./packages.md) (`INV-PKG-01..18`) and
     (`state.mirror_*`, `state.migrate_*`, `cloud.*`, `setup.*`) supervised by
     `imp up --supervised` under `systemd`. Static `imp ui` holds zero database
     credentials, zero secret-vault keys, and zero pairing digests.
--   **Zero-crate static `deploy/cloud/`:** `deploy/cloud/` contains strictly
+-   **Zero-crate static `tools/deploy/cloud/`:** `tools/deploy/cloud/` contains
+    strictly
     declarative cloud templates, `cloud-init`, PostgreSQL/systemd/Caddy config
     files, `manifest.json`, and deterministic template rendering (`0`
     `Cargo.toml`, `0` `.rs` files, `0` runtime coupling from `core/`). All files
@@ -148,10 +149,10 @@ boundary invariant in [`packages.md`](./packages.md) (`INV-PKG-01..18`) and
 
 ## 2. Free-Tier Architecture & 1-Click Cloud Templates
 
-### 2.1 Repository Layout (`deploy/cloud/` `[planned]`)
+### 2.1 Repository Layout (`tools/deploy/cloud/` `[planned]`)
 
 ```text
-deploy/cloud/
+tools/deploy/cloud/
   manifest.json                  # Canonical parameter/SKU/region/release catalog (read by UI & CI)
   release-signing-key.pub        # Pinned Ed25519 SPKI public key verifying SHA256SUMS.sig
   cloud-init.yaml.tmpl           # Single shared 1 GiB hardened cloud-init template
@@ -187,7 +188,7 @@ All three cloud templates embed or fetch the exact same rendered
 [`local|rds|flexible|external`], `IMP_PUBLIC_DOMAIN`, `IMP_EGRESS_CAP_MB`, and
 `IMP_FREE_TIER_EXPIRES_MONTHS`), eliminating three-way bootstrap divergence.
 
-### 2.2 Shared 1 GiB RAM Hardened `cloud-init` Profile (`deploy/cloud/cloud-init.yaml.tmpl`)
+### 2.2 Shared 1 GiB RAM Hardened `cloud-init` Profile (`tools/deploy/cloud/cloud-init.yaml.tmpl`)
 
 #### Base Image & Binary Architecture
 
@@ -253,7 +254,7 @@ tiered swap **before** installing packages or starting PostgreSQL:
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-#### Canonical Low-RAM PostgreSQL 16 Configuration (`deploy/cloud/postgresql-1gib.conf`)
+#### Canonical Low-RAM PostgreSQL 16 Configuration (`tools/deploy/cloud/postgresql-1gib.conf`)
 
 Installed at `/etc/postgresql/16/main/conf.d/99-impromptu-1gib.conf` when
 `IMP_POSTGRES_MODE=local`:
@@ -368,7 +369,7 @@ log_statement = 'none'
 
 <!-- enableFinding(LINE_OVER_80) -->
 
--   **`systemd` unit hardening (`deploy/cloud/systemd/impromptu.service`):**
+-   **`systemd` unit hardening (`tools/deploy/cloud/systemd/impromptu.service`):**
     Runs `ExecStart=/var/lib/impromptu/slots/current/bin/imp up --supervised
     --config /var/lib/impromptu/config/config.toml` with `User=imp`,
     `Group=imp`, `EnvironmentFile=/var/lib/impromptu/config/postgres.env`,
@@ -417,9 +418,9 @@ log_statement = 'none'
 
 | Cloud | 1-Click Mechanism | Free-Tier Compute & Disk | Free-Tier PostgreSQL 16 Options | Network Firewall (Mode A vs. Mode B) | Free-Tier Duration |
 |---|---|---|---|---|---|
-| **AWS** | CloudFormation **"Launch Stack"** URL (`deploy/cloud/aws/cloudformation.yaml`) | `t3.micro` default or `t2.micro` (`1 GiB` RAM, `30 GiB` encrypted `gp3` EBS; optional ARM `t4g.micro`) | **`local`** (tuned PG 16 on VM, default) **or** **`rds`** (Free-Tier RDS PG 16 `db.t4g.micro` / `db.t3.micro`, `20 GiB` Single-AZ, `PubliclyAccessible: false`, no autoscale) | **Mode A:** `0` inbound SG rules. **Mode B:** strictly `80/tcp` + `443/tcp`. (`0` `22/tcp`; RDS SG allows `5432/tcp` from `imp` EC2 SG only.) | **12 months** (classic Free Tier: `750 h/mo` EC2 + `750 h/mo` RDS + `30 GiB` EBS + `20 GiB` RDS + `750 h/mo` 1 IPv4; or up to 6-mo / `$200` credit on new Free Plan) |
-| **GCP** | **"Open in Cloud Shell"** 1-click Terraform / `gcloud` launcher (`deploy/cloud/gcp/`) | `e2-micro` (`2` shared vCPU, `1 GiB` RAM, `30 GiB` **`pd-standard`** disk) in `us-west1`, `us-central1`, or `us-east1` | **`local`** (tuned PG 16 on VM, default) **or** **`external`** (user-supplied `postgres://` URL via hidden prompt into `0600` `postgres.env`, e.g. Neon/Supabase free tier with `sslmode=verify-full`; no always-free Cloud SQL) | **Mode A:** `0` inbound VPC firewall rules. **Mode B:** strictly `tcp:80,443` on tag `imp-cloud`. (`0` public `tcp:22`.) | **Always Free** (1 non-preemptible `e2-micro`/mo, `30 GB-mo` `pd-standard`, **`1 GB/mo` North America egress** excl. China/Australia) |
-| **Azure** | ARM / Bicep **"Deploy to Azure"** button (`deploy/cloud/azure/azuredeploy.json`) | `Standard_B1s` (`1` vCPU, `1 GiB` RAM, `64 GiB` tier `P6` `Premium_LRS` disk; regional B-series v2 allowlist option) | **`local`** (tuned PG 16 on VM, default) **or** **`flexible`** (Free-Tier Azure Database for PostgreSQL Flexible Server `Standard_B1ms` Burstable, PG 16, `32 GiB`, `autoGrow: Disabled`, `sslmode=verify-full`) | **Mode A:** `0` inbound allow NSG rules. **Mode B:** strictly `80/tcp` + `443/tcp`. (`0` `22/tcp`; Flexible PG locked to VM `/32` or opt-in private VNet.) | **12 months** (`750 h/mo` `B1s`, `2 x 64 GiB` `P6` `Premium_LRS` SSD, `750 h/mo` `B1ms` PG + `32 GiB` storage, `750 h/mo` 1 public IPv4, `15 GB/mo` egress) |
+| **AWS** | CloudFormation **"Launch Stack"** URL (`tools/deploy/cloud/aws/cloudformation.yaml`) | `t3.micro` default or `t2.micro` (`1 GiB` RAM, `30 GiB` encrypted `gp3` EBS; optional ARM `t4g.micro`) | **`local`** (tuned PG 16 on VM, default) **or** **`rds`** (Free-Tier RDS PG 16 `db.t4g.micro` / `db.t3.micro`, `20 GiB` Single-AZ, `PubliclyAccessible: false`, no autoscale) | **Mode A:** `0` inbound SG rules. **Mode B:** strictly `80/tcp` + `443/tcp`. (`0` `22/tcp`; RDS SG allows `5432/tcp` from `imp` EC2 SG only.) | **12 months** (classic Free Tier: `750 h/mo` EC2 + `750 h/mo` RDS + `30 GiB` EBS + `20 GiB` RDS + `750 h/mo` 1 IPv4; or up to 6-mo / `$200` credit on new Free Plan) |
+| **GCP** | **"Open in Cloud Shell"** 1-click Terraform / `gcloud` launcher (`tools/deploy/cloud/gcp/`) | `e2-micro` (`2` shared vCPU, `1 GiB` RAM, `30 GiB` **`pd-standard`** disk) in `us-west1`, `us-central1`, or `us-east1` | **`local`** (tuned PG 16 on VM, default) **or** **`external`** (user-supplied `postgres://` URL via hidden prompt into `0600` `postgres.env`, e.g. Neon/Supabase free tier with `sslmode=verify-full`; no always-free Cloud SQL) | **Mode A:** `0` inbound VPC firewall rules. **Mode B:** strictly `tcp:80,443` on tag `imp-cloud`. (`0` public `tcp:22`.) | **Always Free** (1 non-preemptible `e2-micro`/mo, `30 GB-mo` `pd-standard`, **`1 GB/mo` North America egress** excl. China/Australia) |
+| **Azure** | ARM / Bicep **"Deploy to Azure"** button (`tools/deploy/cloud/azure/azuredeploy.json`) | `Standard_B1s` (`1` vCPU, `1 GiB` RAM, `64 GiB` tier `P6` `Premium_LRS` disk; regional B-series v2 allowlist option) | **`local`** (tuned PG 16 on VM, default) **or** **`flexible`** (Free-Tier Azure Database for PostgreSQL Flexible Server `Standard_B1ms` Burstable, PG 16, `32 GiB`, `autoGrow: Disabled`, `sslmode=verify-full`) | **Mode A:** `0` inbound allow NSG rules. **Mode B:** strictly `80/tcp` + `443/tcp`. (`0` `22/tcp`; Flexible PG locked to VM `/32` or opt-in private VNet.) | **12 months** (`750 h/mo` `B1s`, `2 x 64 GiB` `P6` `Premium_LRS` SSD, `750 h/mo` `B1ms` PG + `32 GiB` storage, `750 h/mo` 1 public IPv4, `15 GB/mo` egress) |
 
 <!-- mdformat on -->
 
@@ -427,7 +428,7 @@ log_statement = 'none'
 
 ### 2.4 Per-Cloud Template Contracts
 
-#### AWS Free Tier (`deploy/cloud/aws/cloudformation.yaml`)
+#### AWS Free Tier (`tools/deploy/cloud/aws/cloudformation.yaml`)
 
 -   **1-Click Launch URL:**
     `https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Fimpromptu-cloud-templates.s3.amazonaws.com%2F<tag>%2Fcloudformation.yaml&stackName=impromptu&param_PostgresMode=local&param_InstanceType=t3.micro`
@@ -435,7 +436,7 @@ log_statement = 'none'
     `.github/workflows/release.yml` publishes the exact version-pinned
     `cloudformation.yaml` recorded in `SHA256SUMS` and `manifest.json`, with
     offline `"Upload a template file"` parity from
-    `deploy/cloud/aws/cloudformation.yaml`; rendered EC2 `UserData` stays
+    `tools/deploy/cloud/aws/cloudformation.yaml`; rendered EC2 `UserData` stays
     strictly `<= 14 KiB` raw / gzipped under EC2's `16 KiB` cap; zero secret
     parameters ever appear in the URL).
 -   **Parameters (all have working defaults for true 1-click deploy):**
@@ -500,10 +501,10 @@ log_statement = 'none'
         `WaitConditionHandle` in Mode B after `/readyz == 200` and Caddy TLS
         issuance), `ConnectMode`, `PostgresMode`, and `FreeTierNotice`.
 
-#### GCP Always-Free Tier (`deploy/cloud/gcp/`)
+#### GCP Always-Free Tier (`tools/deploy/cloud/gcp/`)
 
 -   **1-Click Launch URL:**
-    `https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=deploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md`
+    `https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=tools%2Fdeploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md`
     (Cloud Shell is free and pre-installs `terraform` and `gcloud`; the tutorial
     runs `./launch.sh` in one click with optional `IMP_GCP_REGION` and
     `IMP_POSTGRES_MODE` flags).
@@ -583,10 +584,10 @@ log_statement = 'none'
             starting an outbound cross-cloud blob mirror that exceeds remaining
             free egress).
 
-#### Azure Free Tier (`deploy/cloud/azure/`)
+#### Azure Free Tier (`tools/deploy/cloud/azure/`)
 
 -   **1-Click Launch URL:**
-    `https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json`
+    `https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json`
     (`main.bicep` compiles deterministically to `azuredeploy.json`, gated in
     CI).
 -   **Parameters:**
@@ -675,7 +676,8 @@ the README and UI launcher cards before the user clicks deploy:
     `Settings -> Cloud & Migration` (e.g. mirror & cut over to GCP Always-Free,
     local laptop, or a chosen paid tier).
 5.  **One-command teardown:** Deleting the CloudFormation stack, running
-    `terraform destroy` in `deploy/cloud/gcp`, or deleting the Azure resource
+    `terraform destroy` in `tools/deploy/cloud/gcp`, or deleting the Azure
+    resource
     group removes 100% of billable resources (with explicit opt-in data disk /
     final snapshot retention clearly noted).
 
@@ -761,7 +763,7 @@ launcher):
 Selected automatically when `TailscaleAuthKey` is omitted (requires zero
 third-party accounts and zero owned domains):
 
-1.  **Auto-TLS termination (`deploy/cloud/caddy/Caddyfile.tmpl`):**
+1.  **Auto-TLS termination (`tools/deploy/cloud/caddy/Caddyfile.tmpl`):**
     -   Caddy 2 binds `80/tcp` (ACME HTTP-01 challenge + `308` redirect to HTTPS
         only) and `443/tcp` (TLS 1.2/1.3, automatic renewal), reverse-proxying
         to `127.0.0.1:7700` with `trusted_proxies` locked to `127.0.0.1/32` and
@@ -1712,7 +1714,8 @@ hunt through `Settings` to discover 1-click cloud setup:
         -   **Step 1 — Choose Free-Tier Cloud & Launch:** Three side-by-side
             cards (**AWS Free Tier** [`12 mo free`], **GCP Always-Free**
             [`Always Free · 1 GB/mo egress`], **Azure Free Tier**
-            [`12 mo free`]) rendered from embedded `deploy/cloud/manifest.json`.
+            [`12 mo free`]) rendered from embedded
+            `tools/deploy/cloud/manifest.json`.
             Each card exposes: (a) **PostgreSQL** `<imp-select>`
             (`Local tuned PG 16 (1 GiB)` vs. `Free-Tier RDS PG 16` on AWS /
             `External Postgres URL` on GCP / `Free-Tier Flexible PG 16` on
@@ -1835,7 +1838,7 @@ topology summary for non-Owners) with four focused cards:
 
 | Operation (`agent_command` `op`) | HTTP Equivalent (Host Router) | Min `DoorClass` & Auth | Purpose & Secret Hygiene |
 |---|---|---|---|
-| `cloud.launch_catalog` | `GET /api/cloud/catalog` (also bundled statically for demo mode) | `Read` (public in demo, authed in live) | Returns validated `deploy/cloud/manifest.json` (pinned release tag, 3-cloud SKU/region/PG options, URL templates) |
+| `cloud.launch_catalog` | `GET /api/cloud/catalog` (also bundled statically for demo mode) | `Read` (public in demo, authed in live) | Returns validated `tools/deploy/cloud/manifest.json` (pinned release tag, 3-cloud SKU/region/PG options, URL templates) |
 | `cloud.health` | `GET /api/cloud/health` (projects `system:cloud_health`) | `Read` (`Owner` for full metrics) | RAM, swap/zram, disk, PG mode/pool, ingress mode, monthly egress meter, free-tier expiry, last backup, reboot flag |
 | `cloud.target_probe` | `POST /api/cloud/targets/probe` | `Read` (`Owner`) | Strict-HTTPS SSRF-guarded probe of target `/readyz` + `/.well-known/impromptu` (blocks RFC1918/link-local/IMDS except Tailscale CGNAT `100.64.0.0/10` & ULA `fd7a:115c:a1e0::/48`) |
 | `cloud.target_connect` | `POST /api/cloud/targets/connect` | `TwoWay` (`Owner`) | Redeems HPKE-sealed pairing link/token against target, pins `instance_id` + `store_uid`, saves Bearer token in `SecretStore` |
@@ -1867,16 +1870,17 @@ ladder**.
 ### 7.1 Tier 1 — Per-Commit Hermetic CI (`0` Cloud Credentials, Blocking Every PR/Commit)
 
 Runs deterministically offline with zero cloud accounts and zero paid API calls,
-wired into `verifiers/doctor.sh --strict`, `verifiers/test.sh`, and
+wired into `tools/verify/doctor.sh --strict`, `tools/verify/test.sh`, and
 `.github/workflows/ci.yml`:
 
 1.  **Three-Cloud Template, `cloud-init` & Shell Static Validation
-    (`verifiers/verify_cloud_templates.sh` `[planned]`, target `< 10 s`):**
-    -   `python3 deploy/cloud/render.py --check`: asserts rendered artifacts and
+    (`tools/verify/verify_cloud_templates.sh` `[planned]`, target `< 10 s`):**
+    -   `python3 tools/deploy/cloud/render.py --check`: asserts rendered
+        artifacts and
         embedded `cloud-init` hashes are byte-for-byte up to date and
         reproducible.
     -   **AWS:** `cfn-lint --strict` (plus pure-Python structural policy check
-        when `cfn-lint` is absent) on `deploy/cloud/aws/cloudformation.yaml`
+        when `cfn-lint` is absent) on `tools/deploy/cloud/aws/cloudformation.yaml`
         verifying valid intrinsic functions, SSM Ubuntu 24.04 parameter refs,
         IMDSv2 `HttpTokens: required`, `0` ingress rules in `UseTailscale`,
         strictly `[80, 443]` in `UsePairing`, `0` `22/tcp`, RDS
@@ -1885,14 +1889,14 @@ wired into `verifiers/doctor.sh --strict`, `verifiers/test.sh`, and
         (`AWS::EC2::NatGateway`, `AWS::ElasticLoadBalancingV2::*`,
         `AWS::SecretsManager::Secret`, `AWS::KMS::Key`).
     -   **GCP:** `terraform fmt -check` + `terraform validate` (with
-        `-backend=false`) + HCL policy check on `deploy/cloud/gcp/*.tf`
+        `-backend=false`) + HCL policy check on `tools/deploy/cloud/gcp/*.tf`
         asserting `e2-micro`, `pd-standard`, `<= 30 GiB`,
         `{us-west1, us-central1, us-east1}` region validation, `ubuntu-2404-lts`
         image family, `0` ingress in `tailscale`, strictly `80,443` in
         `pairing`, `0` `tcp:22`, `sensitive = true` on secrets, and
         `shellcheck -S warning` on `launch.sh`.
     -   **Azure:** `az bicep build` byte-for-byte parity check against
-        `deploy/cloud/azure/azuredeploy.json` + ARM & `createUiDefinition.json`
+        `tools/deploy/cloud/azure/azuredeploy.json` + ARM & `createUiDefinition.json`
         schema/policy check asserting `Standard_B1s` default, `Premium_LRS`
         (tier `P6`) `<= 64 GiB` (rejecting billable `StandardSSD_LRS` `E6`),
         Flexible Server `Standard_B1ms <= 32 GiB` with `autoGrow: 'Disabled'`
@@ -1902,7 +1906,8 @@ wired into `verifiers/doctor.sh --strict`, `verifiers/test.sh`, and
         rendered
         `(aws|gcp|azure) x (local|managed|external) x (tailscale|pairing)`
         matrix combinations, `shellcheck -S warning` on every extracted shell
-        block, `systemd` unit directive lint, and `verifiers/pre_push_audit.sh`
+        block, `systemd` unit directive lint, and
+        `tools/verify/pre_push_audit.sh`
         (`0` internal leaks, `0` secrets).
 2.  **Template-vs-Binary & Template-vs-UI Drift Gate
     (`imp/tests/cloud_contract_drift_test.rs` + `doctor.sh`
@@ -1923,12 +1928,13 @@ wired into `verifiers/doctor.sh --strict`, `verifiers/test.sh`, and
         `password_encryption == 'scram-sha-256'`).
     -   Asserts `/readyz`, `/.well-known/impromptu`, and `/api/auth/pair/web`
         paths and response schemas match live `store_http` / `ui` routes.
-    -   Asserts 1:1 parameter bijection between `deploy/cloud/manifest.json`
+    -   Asserts 1:1 parameter bijection between
+        `tools/deploy/cloud/manifest.json`
         (consumed by Workbench UI launcher) and `cloudformation.yaml`
         `Parameters`, `gcp/variables.tf`, and `azure/main.bicep` `param`s, plus
         exact release archive naming parity with `.github/workflows/release.yml`
         and zero secret parameters in generated launch URLs.
-3.  **Hermetic 1 GiB RAM E2E Harness (`verifiers/verify_cloud_1gib_e2e.sh`
+3.  **Hermetic 1 GiB RAM E2E Harness (`tools/verify/verify_cloud_1gib_e2e.sh`
     `[planned]`, `< 90 s`):**
     -   Boots an offline Linux container / `systemd-run` cgroup v2 scope capped
         at `memory.max = 1073741824` (`1 GiB`) and
@@ -2041,7 +2047,7 @@ browser wizard:
         verified child-PGID loopback socket + non-empty `state`) within `15 s`,
         and `setup.auth_cancel` reaps the entire PGID within `2 s` (zero
         interactive human login required).
-    -   Updates `deploy/cloud/provider-cli-lock.json` on green or files a
+    -   Updates `tools/deploy/cloud/provider-cli-lock.json` on green or files a
         deduplicated `provider-auth-drift` GitHub Issue with sanitized diff on
         any flag, banner, or callback contract change.
 
@@ -2063,9 +2069,9 @@ boundaries; `INV-CLOUD-15..16` cover anti-staleness verification).
 
 | ID | Invariant | Enforcement Boundary | Oracle |
 |---|---|---|---|
-| `INV-CLOUD-01` | **1 GiB RAM & zero-compile survival:** Shared `cloud-init` provisions `256 MiB` `zram` + `2 GiB` `0600` swapfile, tuned PG 16 (`shared_buffers=128MB`, `work_mem=4MB`, `maintenance_work_mem=32MB`, `max_connections=20`), non-root `imp` user, hardened `systemd` unit, `unattended-upgrades`, and persistent `/var/lib/impromptu`, NEVER executes on-box `cargo`/`rustc`/frontend builds, keeps idle RSS `<= 600 MiB`, and sustains `0` OOM kills on PG or `imp state` under concurrent turn + mirror load. | `deploy/cloud/{cloud-init.yaml.tmpl,postgresql-1gib.conf,systemd/impromptu.service}` | `T-CLOUD-01` |
+| `INV-CLOUD-01` | **1 GiB RAM & zero-compile survival:** Shared `cloud-init` provisions `256 MiB` `zram` + `2 GiB` `0600` swapfile, tuned PG 16 (`shared_buffers=128MB`, `work_mem=4MB`, `maintenance_work_mem=32MB`, `max_connections=20`), non-root `imp` user, hardened `systemd` unit, `unattended-upgrades`, and persistent `/var/lib/impromptu`, NEVER executes on-box `cargo`/`rustc`/frontend builds, keeps idle RSS `<= 600 MiB`, and sustains `0` OOM kills on PG or `imp state` under concurrent turn + mirror load. | `tools/deploy/cloud/{cloud-init.yaml.tmpl,postgresql-1gib.conf,systemd/impromptu.service}` | `T-CLOUD-01` |
 | `INV-CLOUD-02` | **Signed release-artifact integrity:** Both `cloud-init` initial install and `imp upgrade` verify Ed25519 `SHA256SUMS.sig` against pinned `release-signing-key.pub` AND exact `SHA256SUMS` archive digest over TLS 1.2+ and reject symlinks/traversal/setuid entries fail-closed before unpacking or mutating `slots/current`. | `cloud-init.yaml.tmpl`, `imp/src/supervise`, `.github/workflows/release.yml` | `T-CLOUD-02` |
-| `INV-CLOUD-03` | **Free-tier SKU, firewall & zero-surprise-bill guardrails:** AWS (`t3.micro`/`t2.micro` + local PG or free `db.t4g.micro`/`db.t3.micro` `20 GiB` private RDS), GCP (`e2-micro` + `30 GiB` `pd-standard` in `us-west1`/`us-central1`/`us-east1` + local/external PG + `1 GB/mo` egress meter/conserve guard), and Azure (`Standard_B1s` + `64 GiB` tier `P6` `Premium_LRS` + local PG or free `Standard_B1ms` `32 GiB` Flexible PG) provision zero banned billable resources, disable DB storage autogrow, expose `0` inbound ports in Mode A and strictly `80/443` in Mode B (`0` `22/tcp`, `0` public `5432/tcp`), enforce IMDS + Azure WireServer (`168.63.129.16`) non-root block while preserving `systemd-resolve` (`:53`) and `systemd-timesync`/`_chrony` (`:123`), and wire optional `$1/mo` budget alerts. | `deploy/cloud/{aws,gcp,azure}/*`, `impromptu-health.timer` | `T-CLOUD-03` |
+| `INV-CLOUD-03` | **Free-tier SKU, firewall & zero-surprise-bill guardrails:** AWS (`t3.micro`/`t2.micro` + local PG or free `db.t4g.micro`/`db.t3.micro` `20 GiB` private RDS), GCP (`e2-micro` + `30 GiB` `pd-standard` in `us-west1`/`us-central1`/`us-east1` + local/external PG + `1 GB/mo` egress meter/conserve guard), and Azure (`Standard_B1s` + `64 GiB` tier `P6` `Premium_LRS` + local PG or free `Standard_B1ms` `32 GiB` Flexible PG) provision zero banned billable resources, disable DB storage autogrow, expose `0` inbound ports in Mode A and strictly `80/443` in Mode B (`0` `22/tcp`, `0` public `5432/tcp`), enforce IMDS + Azure WireServer (`168.63.129.16`) non-root block while preserving `systemd-resolve` (`:53`) and `systemd-timesync`/`_chrony` (`:123`), and wire optional `$1/mo` budget alerts. | `tools/deploy/cloud/{aws,gcp,azure}/*`, `impromptu-health.timer` | `T-CLOUD-03` |
 | `INV-CLOUD-04` | **Mode A Tailscale zero-port & `SO_PEERCRED` Unix-socket identity isolation:** `TailscaleAuthKey` never enters `argv` or persistent disk, `imp` binds strictly to `127.0.0.1` + `0600` `TailscaleServeUnixListener`, `Tailscale-Funnel-Request` is always rejected (`403`), Tailscale identity is trusted strictly over `SO_PEERCRED`-verified `TailscaleServeUnixListener` (`peer_cred.uid == expected_daemon_uid` + live `query_tailscaled_whois`, NEVER over TCP `127.0.0.1`), spoofed `Tailscale-User-*` headers from local TCP or non-daemon Unix peers are stripped/rejected, tagged non-human peers cannot claim owner, `TailscaleOwnerLogin` (when set) restricts owner claim strictly to that login, and single-winner CAS prevents second-user owner takeover. | `cloud-init.yaml.tmpl`, `packages/store_http/src/tailscale.rs` | `T-CLOUD-04` |
 | `INV-CLOUD-05` | **Mode B one-time pairing token security:** Bootstrap tokens have `256` bits CSPRNG entropy, persist strictly as domain-separated SHA-256 digests in `0600` `auth/devices.db` (outside all Store trees), expire at `900 s` (`15 min`), never burn on `GET`/`HEAD`, compare in constant time (`subtle::ConstantTimeEq`) over HTTPS only, burn atomically on first valid `POST` issuing `HttpOnly; Secure; SameSite=Strict` cookies (`__Host-` at `/`), lock out irreversibly after `5` failed attempts, and require local `imp pair --regenerate --cloud-bootstrap` (which refuses takeover once an owner exists without `--add-device`). | `packages/store_http/src/{auth,device_auth,device_auth_handlers}.rs`, `imp/src/cli/pair.rs`, `Caddyfile.tmpl` | `T-CLOUD-05` |
 | `INV-CLOUD-06` | **Zero-SSH API-key & device-code auth hygiene (Paths A & B):** API keys write strictly to `0600` ChaCha20-Poly1305 `secrets.vault` (directly over HTTPS or via single-use volatile `P-256` HPKE `setup.secret_set_sealed` — zero plaintext in `Store`), register for log redaction, and pass live `setup.verify`; device-code sessions run manifest-declared binaries in scrubbed PGIDs (zero ambient API-key leak), surface only strict-`https://` verification URLs + sanitized user codes, and reap all child PIDs on completion/cancel/TTL. | `packages/services/src/{secrets.rs,plugin_setup/{auth,verify}.rs}` | `T-CLOUD-06` |
@@ -2076,8 +2082,8 @@ boundaries; `INV-CLOUD-15..16` cover anti-staleness verification).
 | `INV-CLOUD-11` | **Fail-closed auto-rollback & lossless 1-command `--rollback`:** Any pre-promotion failure (or post-promotion failure when out-of-band fenced `target.head_seq() == promoted_seq`) restores `config.toml.bak` + `0600` `postgres.env.bak` and source `mode: "live"`, while post-promotion failures after `target.head_seq() > promoted_seq` execute `freeze-reverse` or fail closed without ever dropping committed target writes; `imp state migrate --rollback` fences target without bumping `head_seq` and restores source in `< 2 s` via `source-resume` (`head_seq == promoted_seq`), losslessly reverse-mirrors post-`fence_seq` commits with 7-section SHA-256 parity via `freeze-reverse`, or restores the verified Step 3 backup via `snapshot`. | `imp/src/state_migrate.rs`, `packages/postgres_store/src/cutover.rs` | `T-CLOUD-11` |
 | `INV-CLOUD-12` | **Zero-compile self-update & `N <-> N+1` additive PostgreSQL rollback safety:** Cloud `[upgrade]` enforces `allow_source_build = false` and `retain_slots <= 3`, takes a verified `pg_dump` backup before any DDL version bump, applies strictly expand-only PG migrations that keep `min_reader_schema_version <= N`, and guarantees `slots/lkg` (version `N`) reads and writes cleanly after an automatic or manual rollback from `N+1` with zero dropped columns or lost rows. | `packages/postgres_store/src/{schema,backup}.rs`, `imp/src/supervise` | `T-CLOUD-12` |
 | `INV-CLOUD-13` | **Welcome/Demo & `Settings -> Cloud & Migration` UI safety and gating:** Welcome/demo renders top-level `Try Demo` (isolated `demo.sqlite`, `demoMode: true`) and `Set up on Cloud (Free Tier)` (4-step `<imp-drawer>`); launch URLs are 100% secret-free; `Settings -> Cloud & Migration` streams live `lag_events`/`lag_ms`/`bytes_synced`/parity via SSE, disables `Cutover` unless `cutover_eligible === true`, gates `Cutover`, `Rollback`, and `--secrets=transfer` behind host `<imp-confirm-gate>` (`OneWay` + `params_sha256`-bound `approval_ref`), and preserves a persistent 1-click `Rollback` control; uses strictly `@imp/components` and `@imp/core/commands`. | `packages/workbench/ui/{cloud_launcher,cloud_settings,provider_onboarding,settings,omnibox,shell}.ts` | `T-CLOUD-13` |
-| `INV-CLOUD-14` | **Five-directory package & OSS purity (`INV-PKG-01..18`, `INV-TOPO-01`):** `0` I/O in `core/`, `0` sibling package or `impromptu_turn` edges, `0` new external Cargo crates, `0` process spawning in `imp state`, `0` secrets/DB creds in `imp ui`, `0` Rust crates in `deploy/cloud/`, and `0` internal symbols or leaked credentials across `pre_push_audit.sh` and `doctor.sh --strict`. | `verifiers/{doctor.sh,pre_push_audit.sh}`, `imp/tests/architecture_test.rs` | `T-CLOUD-14` |
-| `INV-CLOUD-15` | **Zero template-vs-binary & template-vs-UI drift (Tier 1 anti-staleness):** Every commit validates AWS CloudFormation, GCP Terraform/`launch.sh`, Azure Bicep/ARM (`az bicep build` parity), rendered `cloud-init` schemas, `shellcheck`, every embedded `imp` CLI flag, every rendered `config.toml`/`postgres.env` key, `postgresql-1gib.conf` pool math, `manifest.json` <-> 3-cloud parameter bijection, and `release.yml` artifact naming — failing closed on any drift. | `verifiers/verify_cloud_templates.sh`, `imp/tests/cloud_contract_drift_test.rs`, `doctor.sh` | `T-CLOUD-15` |
+| `INV-CLOUD-14` | **Five-directory package & OSS purity (`INV-PKG-01..18`, `INV-TOPO-01`):** `0` I/O in `core/`, `0` sibling package or `impromptu_turn` edges, `0` new external Cargo crates, `0` process spawning in `imp state`, `0` secrets/DB creds in `imp ui`, `0` Rust crates in `tools/deploy/cloud/`, and `0` internal symbols or leaked credentials across `pre_push_audit.sh` and `doctor.sh --strict`. | `tools/verify/{doctor.sh,pre_push_audit.sh}`, `imp/tests/architecture_test.rs` | `T-CLOUD-14` |
+| `INV-CLOUD-15` | **Zero template-vs-binary & template-vs-UI drift (Tier 1 anti-staleness):** Every commit validates AWS CloudFormation, GCP Terraform/`launch.sh`, Azure Bicep/ARM (`az bicep build` parity), rendered `cloud-init` schemas, `shellcheck`, every embedded `imp` CLI flag, every rendered `config.toml`/`postgres.env` key, `postgresql-1gib.conf` pool math, `manifest.json` <-> 3-cloud parameter bijection, and `release.yml` artifact naming — failing closed on any drift. | `tools/verify/verify_cloud_templates.sh`, `imp/tests/cloud_contract_drift_test.rs`, `doctor.sh` | `T-CLOUD-15` |
 | `INV-CLOUD-16` | **Continuous live-cloud & provider-CLI freshness (Tiers 2 & 3 anti-staleness):** Scheduled weekly and pre-release OIDC live canaries verify real AWS, GCP, and Azure free-tier 1-click templates end-to-end with unconditional `always()` teardown, 6-hourly orphan-resource sweeping (`0` leaked resources), and `$1/mo` budget alarms; pinned + weekly live provider CLI smoke tests verify `claude`, `codex`, `agy`, `gemini`, and `opencode` version/auth/callback contracts and block or alert on upstream drift. | `.github/workflows/{cloud-canary,provider-auth-canary}.yml`, `provider_auth_contract_test.rs` | `T-CLOUD-16` |
 
 <!-- mdformat on -->
@@ -2092,7 +2098,7 @@ boundaries; `INV-CLOUD-15..16` cover anti-staleness verification).
 
 | Oracle | Invariant | Adversarial Setup & Concrete Pass/Fail Assertion |
 |---|---|---|
-| `T-CLOUD-01` | `INV-CLOUD-01` | Boot rendered bootstrap inside a `1 GiB` `memory.max` + `2 GiB` `memory.swap.max` cgroup v2 container with `cargo`/`rustc`/`gcc` absent (`verifiers/verify_cloud_1gib_e2e.sh`): verify swap/`zram` unit & script provisioning in unprivileged container dry-run (and assert live `swapon --show` lists `zram0` `256 MiB` prio `100` + `/var/swap/impromptu.swap` `2 GiB` mode `0600` prio `10` on Tier 2 live VMs / privileged microVMs); PG 16 `SHOW` matches `shared_buffers=128MB`, `work_mem=4MB`, `maintenance_work_mem=32MB`, `max_connections=20`, `listen_addresses=127.0.0.1`; `imp` runs as non-root UID with `NoNewPrivileges=1` and `CapEff=0`; `GET /readyz == 200`; combined idle RSS `<= 600 MiB`; then run simultaneous `imp state mirror` (10k nodes + 32 MiB blobs), active mock turn, and a deliberate `450 MiB` transient child allocation -> assert transient child is contained/reaped while `postgresql` and `imp state` retain original PIDs and `0` OOM kills. |
+| `T-CLOUD-01` | `INV-CLOUD-01` | Boot rendered bootstrap inside a `1 GiB` `memory.max` + `2 GiB` `memory.swap.max` cgroup v2 container with `cargo`/`rustc`/`gcc` absent (`tools/verify/verify_cloud_1gib_e2e.sh`): verify swap/`zram` unit & script provisioning in unprivileged container dry-run (and assert live `swapon --show` lists `zram0` `256 MiB` prio `100` + `/var/swap/impromptu.swap` `2 GiB` mode `0600` prio `10` on Tier 2 live VMs / privileged microVMs); PG 16 `SHOW` matches `shared_buffers=128MB`, `work_mem=4MB`, `maintenance_work_mem=32MB`, `max_connections=20`, `listen_addresses=127.0.0.1`; `imp` runs as non-root UID with `NoNewPrivileges=1` and `CapEff=0`; `GET /readyz == 200`; combined idle RSS `<= 600 MiB`; then run simultaneous `imp state mirror` (10k nodes + 32 MiB blobs), active mock turn, and a deliberate `450 MiB` transient child allocation -> assert transient child is contained/reaped while `postgresql` and `imp state` retain original PIDs and `0` OOM kills. |
 | `T-CLOUD-02` | `INV-CLOUD-02` | Serve four adversarial release bundles from mock HTTPS server: (a) 1-bit flipped `SHA256SUMS.sig`, (b) valid signature over mismatched tarball SHA-256, (c) tarball containing `../etc/cron.d/pwn` and a symlink entry, (d) plain `http://` non-loopback `release_base_url` -> assert both `cloud-init` installer and `imp upgrade` exit non-zero, extract `0` files, and leave `slots/current` untouched; then serve validly signed archive -> assert clean atomic activation. |
 | `T-CLOUD-03` | `INV-CLOUD-03` | Evaluate `cloudformation.yaml`, `gcp/*.tf`, and `azure/main.bicep` across all parameter combinations: assert GCP `terraform plan` rejects `region="europe-west1"`, `machine_type="e2-small"`, `boot_disk_type="pd-balanced"`, and `boot_disk_size_gb=50` when `allow_paid_sku=false` and Azure pins `Premium_LRS` (`P6`, `<= 64 GiB`, rejecting billable `StandardSSD_LRS` `E6`); assert AWS/GCP/Azure emit `0` ingress rules in Mode A, strictly `{80,443}` in Mode B, `0` `22/tcp`, `0` public `5432/tcp`, RDS/Flexible autogrow disabled, IMDSv2 required, `imp`-UID TCP/UDP to `169.254.169.254` and Azure WireServer `168.63.129.16:{80,32526}` dropped while `systemd-resolve` `:53` (`getent hosts github.com`) and `systemd-timesync`/`_chrony` `:123` succeed, and `$1.00` budget resource created when `BudgetAlertEmail` is set; feed synthetic NIC counters of `760 MiB` and `920 MiB` into `impromptu-health` on GCP -> assert `warning` `InboxNode` at `760 MiB` and `conserve` pause of background blob sync (while interactive chat succeeds) at `920 MiB`. |
 | `T-CLOUD-04` | `INV-CLOUD-04` | Execute Mode A bootstrap with mock `tailscale`: assert `/proc/*/cmdline` and disk/logs contain `0` occurrences of `tskey-auth-` and `/run/impromptu-bootstrap/ts.key` is unlinked; send requests with (a) `Tailscale-Funnel-Request: ?1` -> `403`, (b) forged `Tailscale-User-Login: owner@example.com` both over local TCP `127.0.0.1` from UID `imp` and over `tailscale-store.sock` from a non-root UID -> stripped/rejected (`401`/`403`, `0` owner claim), (c) tagged device identity without human login -> `403 E_TAILSCALE_HUMAN_REQUIRED`, (d) `bob@example.com` when `TailscaleOwnerLogin=alice@example.com` -> `403 E_TAILSCALE_OWNER_MISMATCH`, (e) two concurrent first-claim requests over `SO_PEERCRED`-verified daemon socket from `alice@example.com` and `mallory@example.com` (empty pin) -> strictly one `200` owner claim and one `403`. |
@@ -2105,8 +2111,8 @@ boundaries; `INV-CLOUD-15..16` cover anti-staleness verification).
 | `T-CLOUD-11` | `INV-CLOUD-11` | (a) Inject a 1-row target mutation immediately before `ParityAssert` -> assert cutover exits `6` (`E_PARITY_MISMATCH`) and auto-unfences source to `mode: "live"` with parked turns resumed. (b) Inject target `/readyz == 503` before `replica_mode` clear -> assert cutover exits `7`, target never promoted, and `config.toml.bak` + `0600` `postgres.env.bak` + source `mode: "live"` restored; inject a post-promotion failure after 1 target commit (`head_seq == promoted_seq + 1`) -> assert blind revert is refused and commit is preserved (`freeze-reverse` or fail-closed target-live). (c) Complete valid cutover and immediately run `imp state migrate --rollback --yes` -> assert non-bumping fence confirms `target.head_seq() == promoted_seq` and `source-resume` completes in `< 2 s` (restoring `postgres.env.bak`). (d) Complete valid cutover, commit 50 new nodes + 2 blobs + 1 `ac.move` on target, then run `imp state migrate --rollback --yes` -> assert `freeze-reverse` reverse-mirrors all 50+ commits, verifies 7-section SHA-256 parity match, restores source live, and fences target read-only; separately verify `--mode=snapshot` restores the Step 3 `store.db.bak` / `imp state backup` dump cleanly. |
 | `T-CLOUD-12` | `INV-CLOUD-12` | Configure cloud `[upgrade]` (`allow_source_build = false`, `retain_slots = 3`): (a) invoke `imp upgrade --repo .` -> rejected (`E_SOURCE_BUILD_DISABLED`); (b) apply 4 sequential release upgrades `v1 -> v2 -> v3 -> v4` -> assert strictly 3 slots (`v4`, `v3`, `v2`) remain on disk; (c) have `v5` apply an additive PG migration (`ADD COLUMN IF NOT EXISTS extra_meta JSONB`, `min_reader_schema_version = 1`), write a node, then fail post-restart soak -> assert verified pre-migrate `pg_dump` exists in `backups/`, supervisor auto-rolls back to `v4` (`slots/lkg`), `v4` reaches `/readyz == 200` and reads/writes all rows including post-`v5` schema without error, and a synthetic `min_reader_schema_version = 99` fails closed with `E_SCHEMA_TOO_NEW`. |
 | `T-CLOUD-13` | `INV-CLOUD-13` | Unit + headless Chromium CDP test (`packages/workbench/ui/tests/cloud_*.test.ts`): (a) open Welcome/Demo -> assert `Try Demo` loads seeded `demo.sqlite` with `Demo · Set up on Cloud (Free Tier)` pill and `0` external requests, and `Set up on Cloud (Free Tier)` opens `<imp-drawer>` (`<= 250 ms`, `0` raw `<dialog>`/`<select>`) generating valid AWS/GCP/Azure URLs with `0` secret substrings even when Tailscale mode is selected; (b) open `Settings -> Cloud & Migration` + Command Palette -> connect mock cloud target, start mirror, assert `Cutover` button is disabled while `lag_events == 3` and when `parity.match == false`, becomes enabled only when `lag_events == 0 && parity.match == true`, requires `<imp-confirm-gate>` (`isTrusted`), keeps secret-transfer unchecked by default, renders `Open Cloud Workbench ->` + `Rollback to Previous Instance` after cutover, and rejects non-Owner `state.migrate_cutover` with `403`. |
-| `T-CLOUD-14` | `INV-CLOUD-14` | Run `./verifiers/doctor.sh --strict`, `./verifiers/pre_push_audit.sh --fast`, `cargo tree --offline -p impromptu_postgres_store -p impromptu_store_http`, and `imp/tests/architecture_test.rs`: assert `0` I/O imports in `core/src/state/parity.rs`, `0` `impromptu_turn` edges on `postgres_store`/`store_http`, `0` new external Cargo crates, `0` `.rs`/`Cargo.toml` in `deploy/cloud/`, `0` child spawns from `imp state`, and `0` OSS leak or secret findings. |
-| `T-CLOUD-15` | `INV-CLOUD-15` | Run `verifiers/verify_cloud_templates.sh` and `imp/tests/cloud_contract_drift_test.rs`, plus mutation self-tests injecting (a) an unknown `--bogus-flag` into `cloud-init.yaml.tmpl`, (b) an unknown `[store.postgres]` key in rendered `config.toml`, (c) `max_connections = 6` in `postgresql-1gib.conf`, (d) a renamed parameter in `manifest.json` missing from `cloudformation.yaml`, and (e) a stale `azuredeploy.json` vs `main.bicep` -> assert clean tree exits `0` and all five injected drifts fail closed with exact file/line diagnostics. |
+| `T-CLOUD-14` | `INV-CLOUD-14` | Run `./tools/verify/doctor.sh --strict`, `./tools/verify/pre_push_audit.sh --fast`, `cargo tree --offline -p impromptu_postgres_store -p impromptu_store_http`, and `imp/tests/architecture_test.rs`: assert `0` I/O imports in `core/src/state/parity.rs`, `0` `impromptu_turn` edges on `postgres_store`/`store_http`, `0` new external Cargo crates, `0` `.rs`/`Cargo.toml` in `tools/deploy/cloud/`, `0` child spawns from `imp state`, and `0` OSS leak or secret findings. |
+| `T-CLOUD-15` | `INV-CLOUD-15` | Run `tools/verify/verify_cloud_templates.sh` and `imp/tests/cloud_contract_drift_test.rs`, plus mutation self-tests injecting (a) an unknown `--bogus-flag` into `cloud-init.yaml.tmpl`, (b) an unknown `[store.postgres]` key in rendered `config.toml`, (c) `max_connections = 6` in `postgresql-1gib.conf`, (d) a renamed parameter in `manifest.json` missing from `cloudformation.yaml`, and (e) a stale `azuredeploy.json` vs `main.bicep` -> assert clean tree exits `0` and all five injected drifts fail closed with exact file/line diagnostics. |
 | `T-CLOUD-16` | `INV-CLOUD-16` | (a) Execute `.github/workflows/cloud-canary.yml` across AWS, GCP, and Azure canary accounts (including a fault-injected mid-run failure leg): assert green legs pass `/readyz`, TLS, external port-scan (`0` ports in Mode A, `{80,443}` in Mode B), pairing, PG 16 tuning, and live mirror/cutover/rollback, the failed leg still executes `always()` teardown leaving `0` resources, and the 6-hourly orphan sweeper deletes a synthetic expired `imp-canary=true` resource. (b) Execute `provider_auth_contract_test.rs` + `.github/workflows/provider-auth-canary.yml`: assert pinned fixtures pass and an injected renamed flag or stale `last_verified` date fails loudly with actionable provider diagnostics. |
 
 <!-- mdformat on -->
@@ -2138,13 +2144,13 @@ Wave 3 (continuous ratchet lock-in):                [C7 3-Tier Anti-Staleness CI
 
 | Card | Single Concern | Exclusive File Slice (`0%` Overlap Across Parallel Cards) | Depends On | Invariants & Oracles Closed |
 |---|---|---|---|---|
-| **`C1`** | Shared `1 GiB` hardened `cloud-init`, tuned PG 16 drop-in, `systemd`/Caddy units, Ed25519 `SHA256SUMS.sig` release signing, `manifest.json`, and 1-click AWS CloudFormation, GCP Cloud Shell Terraform/`launch.sh`, & Azure Bicep/ARM templates (plus honest free-tier/budget docs in `deploy/cloud/README.md`) | `deploy/cloud/**`, `.github/workflows/release.yml` | None | `INV-CLOUD-01`, `INV-CLOUD-02` (bootstrap), `INV-CLOUD-03` (`T-CLOUD-01..03`) |
+| **`C1`** | Shared `1 GiB` hardened `cloud-init`, tuned PG 16 drop-in, `systemd`/Caddy units, Ed25519 `SHA256SUMS.sig` release signing, `manifest.json`, and 1-click AWS CloudFormation, GCP Cloud Shell Terraform/`launch.sh`, & Azure Bicep/ARM templates (plus honest free-tier/budget docs in `tools/deploy/cloud/README.md`) | `tools/deploy/cloud/**`, `.github/workflows/release.yml` | None | `INV-CLOUD-01`, `INV-CLOUD-02` (bootstrap), `INV-CLOUD-03` (`T-CLOUD-01..03`) |
 | **`C2`** | Zero-SSH connection & pairing security: Mode A Tailscale first-owner CAS claim (`TailscaleOwnerLogin`, human-only check, Funnel `403`) + Mode B `256-bit` `15-min` single-use bootstrap token, `HttpOnly; Secure; SameSite=Strict` (`__Host-`) cookies, `GET` non-burn + instant URL strip, 5-attempt global lockout, and `imp pair --regenerate --cloud-bootstrap` | `packages/store_http/src/{auth,device_auth,device_auth_handlers,tailscale}.rs`, `packages/store_http/tests/cloud_pairing_test.rs`, `imp/src/cli/pair.rs` *(post-`W5`: `packages/store_http/**`, `imp/src/cli/pair.rs`)* | None | `INV-CLOUD-04`, `INV-CLOUD-05` (`T-CLOUD-04`, `T-CLOUD-05`) |
 | **`C3`** | Headless in-browser provider auth backend: Path C 10-point raw pre-`reqwest::Url::parse` zero-SSRF PGID+port+state-pinned loopback OAuth callback bridge + spawn-piped OOB code bridge, volatile `P-256` HPKE `system:host_seal_key` (`hpke-p256-hkdf-sha256-aes256gcm`) for Direct-Store `setup.{secret_set_sealed,auth_callback_sealed}`, `0600` `provider-homes/*` scoping, and `claude`/`codex`/`gemini`/`acp` (`agy`, `gemini`, `opencode`) `[setup.auth]` metadata | `packages/services/Cargo.toml` *(workspace `p256`, `aes-gcm`, `subtle`; `0` new external crates)*, `packages/services/src/{plugin_setup/auth.rs,secrets.rs}`, `packages/services/tests/loopback_oauth_bridge_test.rs`, `ui/src/{api.rs,plugin_setup_rpc.rs}`, `packages/{claude,codex,gemini,acp}/plugin.toml` | None | `INV-CLOUD-06`, `INV-CLOUD-07`, `INV-CLOUD-08` (vault/homes) (`T-CLOUD-06`, `T-CLOUD-07`) |
 | **`C4`** | Universal streaming `imp state mirror` (`--from`, `--to`, `--follow`, `--status` over out-of-band `run/mirror_state.json` with `lag_events`/`lag_ms`/`bytes_synced` + pure 7-section injective `imp-state-parity-v1` SHA-256 digest), in-process `imp state backup`, and atomic `imp state migrate --cutover` (`maintenance_drain`, strict `read_only_fenced`, verified snapshot + `postgres.env.bak`, parity gate, opt-in HPKE `--secrets=transfer`) + 1-command `--rollback` (`source-resume`, `freeze-reverse`, `snapshot`) | `core/src/state/{mod.rs,parity.rs}`, `packages/postgres_store/src/{mirror,mirror_tables,cutover}.rs`, `packages/postgres_store/tests/state_mirror_migrate_test.rs`, `imp/src/{store_server,state_migrate}.rs` *(post-`W5`: `core/src/state/{mod.rs,parity.rs}`, `packages/postgres-store/**`, `imp/src/`)* | None *(HPKE `--secrets=transfer` wires `C3` helper when merged)* | `INV-CLOUD-08` (migrate), `INV-CLOUD-09`, `INV-CLOUD-10`, `INV-CLOUD-11` (`T-CLOUD-08..11`) |
 | **`C5`** | 1 GiB cloud release-binary self-update profile (`allow_source_build = false`, streaming Ed25519+SHA-256 `imp upgrade`, `retain_slots = 3`, pre-migrate in-process `imp state backup`), additive `N <-> N+1` PG `min_reader_schema_version` contract, `system:cloud_health` (RAM/swap/disk/GCP 1 GB egress meter & conserve guard), and `cloud.*` / `state.*` host commands + `/api/{cloud,state}/*` routes | `packages/postgres_store/src/schema.rs`, `packages/services/src/auto_update*.rs`, `imp/src/{supervise,host_commands,cli/upgrade}.rs`, `ui/src/{api_cloud.rs,lib.rs,server.rs}`, `imp/tests/cloud_upgrade_test.rs` | `C1`, `C4` | `INV-CLOUD-02` (upgrade), `INV-CLOUD-03` (egress), `INV-CLOUD-12` (`T-CLOUD-02`, `T-CLOUD-12`) |
 | **`C6`** | Workbench & Demo UI integration: top-level Welcome `"Try Demo"` / `"Set up on Cloud (Free Tier)"` header + 4-step `<imp-drawer>` launcher (secret-free URL builder over `manifest.json`), `Settings -> Cloud & Migration` (health/egress, connect target, live ephemeral-SSE mirror + green SHA-256 parity badge, gated `OneWay` cutover & persistent rollback, opt-in secret sync), Path C loopback paste UI in `provider_onboarding.ts`, and Command Palette commands | `packages/workbench/ui/{cloud_launcher.ts,cloud_settings.ts,provider_onboarding.ts,settings.ts,omnibox.ts,shell.ts,tests/cloud_launcher.test.ts,tests/cloud_migration_cdp.test.ts}` *(post-`W5`: `packages/workbench/ui/**`)* | `C1`–`C4` *(parallel with `C5` against §6.3 typed schema; full E2E locked in `C7`)* | `INV-CLOUD-13`, `INV-CLOUD-14` (`T-CLOUD-13`, `T-CLOUD-14`) |
-| **`C7`** | Three-tier anti-staleness verification harness: Tier 1 `verify_cloud_templates.sh` + `cloud_contract_drift_test.rs` + `doctor.sh` `cloud-template-parity` + hermetic `1 GiB` cgroup `verify_cloud_1gib_e2e.sh` in `test.sh` & `ci.yml`; Tier 2 OIDC weekly/pre-release `cloud-canary.yml` (AWS/GCP/Azure + `always()` teardown + 6-hourly orphan sweeper + `$1` budget check); Tier 3 `provider_auth_contract_test.rs` + weekly `provider-auth-canary.yml` | `verifiers/{verify_cloud_templates.sh,verify_cloud_1gib_e2e.sh,doctor.sh,test.sh}`, `imp/tests/cloud_contract_drift_test.rs`, `packages/services/tests/{provider_auth_contract_test.rs,fixtures/provider_auth/**}`, `.github/workflows/{ci.yml,cloud-canary.yml,provider-auth-canary.yml}` | `C1`–`C6` *(static template lint may land right after `C1`)* | `INV-CLOUD-14`, `INV-CLOUD-15`, `INV-CLOUD-16` (`T-CLOUD-01`, `T-CLOUD-14..16`) |
+| **`C7`** | Three-tier anti-staleness verification harness: Tier 1 `verify_cloud_templates.sh` + `cloud_contract_drift_test.rs` + `doctor.sh` `cloud-template-parity` + hermetic `1 GiB` cgroup `verify_cloud_1gib_e2e.sh` in `test.sh` & `ci.yml`; Tier 2 OIDC weekly/pre-release `cloud-canary.yml` (AWS/GCP/Azure + `always()` teardown + 6-hourly orphan sweeper + `$1` budget check); Tier 3 `provider_auth_contract_test.rs` + weekly `provider-auth-canary.yml` | `tools/verify/{verify_cloud_templates.sh,verify_cloud_1gib_e2e.sh,doctor.sh,test.sh}`, `imp/tests/cloud_contract_drift_test.rs`, `packages/services/tests/{provider_auth_contract_test.rs,fixtures/provider_auth/**}`, `.github/workflows/{ci.yml,cloud-canary.yml,provider-auth-canary.yml}` | `C1`–`C6` *(static template lint may land right after `C1`)* | `INV-CLOUD-14`, `INV-CLOUD-15`, `INV-CLOUD-16` (`T-CLOUD-01`, `T-CLOUD-14..16`) |
 
 <!-- mdformat on -->
 

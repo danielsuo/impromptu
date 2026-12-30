@@ -7787,9 +7787,9 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
             dispatched_worker: 'worker-task-132',
             active_form: extra.activeForm ?? 'Re-running staged checks after transient timing flake in plot math',
           }, extra.v ?? 1),
-          mkTask('task-133', 'approved', 'Pass \`--features bin-assets\` to \`health_probes_test\` in \`verifiers/test.sh\`'),
+          mkTask('task-133', 'approved', 'Pass \`--features bin-assets\` to \`health_probes_test\` in \`tools/verify/test.sh\`'),
           mkTask('task-136', extra.t136Status ?? 'in_review', 'Fix \`specs/offline.md:573\` false positive blocking release gate check', {}, extra.v ?? 1),
-          mkTask('task-137', 'in_review', 'Trim stale fixture output in \`verifiers/audit.sh\` and confirm clean exit'),
+          mkTask('task-137', 'in_review', 'Trim stale fixture output in \`tools/verify/audit.sh\` and confirm clean exit'),
           ...(extra.includeFifth ? [mkTask('task-138', 'todo', 'Document release gate retry policy in \`docs/release.md\`', {
             summary: 'Adds concise troubleshooting checklist for operators.',
           })] : []),

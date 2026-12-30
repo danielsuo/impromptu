@@ -26,7 +26,7 @@ import {loadTypeScript, mangleJs, type TsApi} from '../scripts/mangle_js.ts';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKIP_STACK_DIRS = new Set([
   'agents', 'core', 'imp', 'packages', 'ui', 'eval', 'specs',
-  'verifiers', 'scripts', 'docs', 'skills', 'target', 'node_modules',
+  'tools', 'verifiers', 'scripts', 'docs', 'skills', 'target', 'node_modules',
 ]);
 
 function findOnPath(bin: string): string {

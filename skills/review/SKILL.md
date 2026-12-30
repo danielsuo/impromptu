@@ -25,13 +25,13 @@ direct execution proof.
     subagent (or `@reviewer`); direct `/review` runs in place.
 2.  **Never Review Blind Hunks** (`[Principle: never-block-on-the-human]`): Read
     the full VCS diff **plus** surrounding files, callers, types, `specs/` /
-    `SPEC.md` / `GLOSSARY.md` / `specs/adr/`, and `./verifiers/`. Answer code
+    `SPEC.md` / `GLOSSARY.md` / `specs/adr/`, and `./tools/verify/`. Answer code
     questions from the repo yourself.
 3.  **Scoped Single-Pass Verification** (`[Principle: prove-it-works]`,
     `[Principle: subtract-before-you-add]`): Audit verbatim post-final-edit
     `exit 0` receipts for the affected package. When fresh, do **not** re-run
-    identical passing suites, `:all` builds, full `verifiers/test.sh`, or
-    `no-cache` flags — run targeted delta checks (`./verifiers/test.sh --fast
+    identical passing suites, `:all` builds, full `tools/verify/test.sh`, or
+    `no-cache` flags — run targeted delta checks (`./tools/verify/test.sh --fast
     <target>`) only on concrete suspicion or `P0`/`P1` risk, or re-run the
     affected package if receipts are missing, stale, or narrow.
 
@@ -159,7 +159,8 @@ Before hunk-by-hunk review, audit macro necessity and net-LOC direction; cast
     subtract-before-you-add]`, `[Principle:
     migrate-callers-then-delete-legacy-apis]`): Reject refactors/splits that
     net-add production LOC without deleting obsolete layers, or split cohesive
-    files without sharpening boundaries; verify `./verifiers/doctor.sh --strict`
+    files without sharpening boundaries; verify
+    `./tools/verify/doctor.sh --strict`
     LOC ratchets hold.
 4.  **Feature-Toggle Modularity & Pre-Submit Gate** (`[Principle:
     boundary-discipline]`, `[Principle: encode-lessons-in-structure]`): Reject

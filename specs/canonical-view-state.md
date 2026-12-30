@@ -604,7 +604,7 @@ registration lines in `V1`.
 | Area | Exact files | Changes |
 |---|---|---|
 | Cross-view E2E tests | `ui/tests/canonical_view_state.test.ts` (new), `ui/tests/canonical_view_state_cdp.test.ts` (new), `imp/tests/canonical_view_state_e2e_test.rs` (new, `imp/` protected root) | Full matrix over one live Store + SSE proving that acting in **any** of Chat, Brief, Tasks, Flywheel, CoS Cockpit, or a custom LLM-created `imp.view@1` `presents` view updates **every** other view consistently (resolve, cancel, snooze/unsnooze + expiry, `flywheel.triage` ↔ `inbox_decision_fw_*` all 3 scopes, `task.review` clearing thread `waiting:role:reviewer`, owner `policy_grant` two-step commit, `cos.control` draft approve/reject & `cancel_run`, `source_rev` staleness, and `ScopeToken` revocation hiding overlays). |
-| `construct-view` skill | `ui/skills/construct-view/SKILL.md`, `ui/skills/construct-view/references/data-modeling.md`, `ui/skills/construct-view/references/grammar-and-lifecycle.md`, `ui/skills/construct-view/scripts/scaffold_view.py` | Instruct LLMs to emit `view_overlay` / `presents` (`ref` + `source_rev`) and `binding: { target_ref, verb, params, expected_rev }` instead of copying `status`/`decision`/`triage_state`/`waiting` into `view_record` or custom handlers; add a `presents` scaffold option in `scaffold_view.py` (staying within the `SKILL.md` byte budget checked by `verifiers/doctor.sh`). |
+| `construct-view` skill | `ui/skills/construct-view/SKILL.md`, `ui/skills/construct-view/references/data-modeling.md`, `ui/skills/construct-view/references/grammar-and-lifecycle.md`, `ui/skills/construct-view/scripts/scaffold_view.py` | Instruct LLMs to emit `view_overlay` / `presents` (`ref` + `source_rev`) and `binding: { target_ref, verb, params, expected_rev }` instead of copying `status`/`decision`/`triage_state`/`waiting` into `view_record` or custom handlers; add a `presents` scaffold option in `scaffold_view.py` (staying within the `SKILL.md` byte budget checked by `tools/verify/doctor.sh`). |
 | `design-ui` skill & spec sync | `ui/skills/design-ui/SKILL.md`, `ui/skills/design-ui/references/copy-and-verbs.md`, `ui/skills/design-ui/references/anti-patterns.md`, `ui/skills/design-ui/references/purposes/triage-and-decisions.md`, `specs/brief.md` | Document the canonical verb table, stale-overlay affordance, `dismiss` -> real protocol verb mapping (no hidden-while-open decisions), and anti-pattern against copied lifecycle fields in LLM-massaged views; update `specs/brief.md` to drop retired `POST /api/brief/actions` overlay-mutation prose and link to this spec. |
 
 <!-- mdformat on -->
@@ -619,9 +619,9 @@ registration lines in `V1`.
     across Chat, Brief, Tasks, Flywheel, CoS Cockpit, and a custom `presents`
     view (including after full page reload).
 2.  `scaffold_view.py` output passes `validate_view.py` and
-    `ui/manifest`'s `validate_view_spec`; `verifiers/doctor.sh --strict`
+    `ui/manifest`'s `validate_view_spec`; `tools/verify/doctor.sh --strict`
     (including `SKILL.md` byte-budget and `specs-index-sync` gates) and
-    `verifiers/pre_push_audit.sh` exit `0`.
+    `tools/verify/pre_push_audit.sh` exit `0`.
 
 ## 5. Must-Handle Edge Cases & Non-Goals
 

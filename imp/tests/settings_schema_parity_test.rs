@@ -1169,7 +1169,7 @@ fn role_agent_bundles_and_store_swarm_recipe_enforce_axiom_5_contract() {
     );
     assert!(
         !recipe.contains("final-response"),
-        "eval-only final-response prose must stay in eval/, not imp/recipes/store_swarm.toml"
+        "eval-only final-response prose must stay in tools/eval/, not imp/recipes/store_swarm.toml"
     );
 }
 

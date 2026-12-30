@@ -1,7 +1,7 @@
 # Canonical OSS Store contract propagation matrix.
 #
 # Single source of truth enforced fail-closed by:
-#   - `verifiers/doctor.sh` (`[store-contract-parity]`)
+#   - `tools/verify/doctor.sh` (`[store-contract-parity]`)
 #   - `packages/store/tests/conformance_test.rs`
 #   - `packages/{store,postgres_store}/verifiers/verify.sh`
 #

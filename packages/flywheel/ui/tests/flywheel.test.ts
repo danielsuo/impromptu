@@ -3913,7 +3913,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
         recommendation: 'Check for a shared contract or close as no_code.',
         downsides: 'Broad regexes cause false positives and merge friction.',
         caveat: 'No concrete guard is drafted yet.',
-        scope_label: 'Candidate targets: verifiers/doctor.sh, eval/',
+        scope_label: 'Candidate targets: tools/verify/doctor.sh, tools/eval/',
         finding_count: 3,
         findings: [
           { summary: 'task-159 · Plugin scaffold', location: 'docs · done', detail: 'Dotted widget kind' },

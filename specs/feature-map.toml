@@ -114,7 +114,7 @@ owner_ref = "packages/compaction"
 [feature.test_layers]
 l1_unit = ["packages/compaction/tests/background_compaction_test.rs", "packages/compaction/tests/compaction_parity_test.rs", "packages/compaction/tests/compaction_plugin_test.rs"]
 l2_ui = "na"
-l3_e2e = ["eval/tests/eval_test.rs"]
+l3_e2e = ["tools/eval/tests/eval_test.rs"]
 
 [[feature]]
 id = "pkg.computer"
@@ -895,7 +895,7 @@ priority = 2
 paths = ["packages/workbench/ui/cloud_launcher.ts"]
 owner_ref = "packages/workbench"
 [feature.test_layers]
-l1_unit = ["deploy/cloud/cloud_templates_test.py"]
+l1_unit = ["tools/deploy/cloud/cloud_templates_test.py"]
 l2_ui = ["packages/workbench/ui/tests/cloud_launcher_cdp.test.ts"]
 l3_e2e = [".github/workflows/cloud-canary.yml"]
 
@@ -955,11 +955,11 @@ category = "ui_surface"
 tier = "candidate_cruft"
 status = "partial"
 priority = 2
-paths = ["verifiers/doctor.sh", "ui/core"]
+paths = ["tools/verify/doctor.sh", "ui/core"]
 owner_ref = "ui"
 notes = "Frozen under _MAX_RETIRED_V1_API_LITERALS monotonic cap awaiting Direct-Store cleanup; not a standalone visual surface."
 [feature.test_layers]
-l1_unit = ["ui/tests/invariants.test.ts", "verifiers/doctor_gates_test.py"]
+l1_unit = ["ui/tests/invariants.test.ts", "tools/verify/doctor_gates_test.py"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -1376,12 +1376,12 @@ category = "package"
 tier = "opt_in_keep"
 status = "implemented"
 priority = 2
-paths = ["eval", "eval/Cargo.toml"]
-owner_ref = "eval"
+paths = ["tools/eval", "tools/eval/Cargo.toml"]
+owner_ref = "tools/eval"
 [feature.test_layers]
-l1_unit = ["eval/tests/eval_test.rs", "eval/tests/agency_calibration_test.rs"]
+l1_unit = ["tools/eval/tests/eval_test.rs", "tools/eval/tests/agency_calibration_test.rs"]
 l2_ui = "na"
-l3_e2e = ["eval/tests/eval_test.rs"]
+l3_e2e = ["tools/eval/tests/eval_test.rs"]
 
 [[feature]]
 id = "oss.push_relay"
@@ -1407,10 +1407,10 @@ category = "tool"
 tier = "opt_in_keep"
 status = "implemented"
 priority = 2
-paths = ["deploy/cloud"]
-owner_ref = "deploy/cloud"
+paths = ["tools/deploy/cloud"]
+owner_ref = "tools/deploy/cloud"
 [feature.test_layers]
-l1_unit = ["deploy/cloud/cloud_templates_test.py", "imp/tests/cloud_contract_drift_test.rs"]
+l1_unit = ["tools/deploy/cloud/cloud_templates_test.py", "imp/tests/cloud_contract_drift_test.rs"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/cloud-canary.yml"]
 
@@ -1423,25 +1423,25 @@ tier = "core_keep"
 status = "implemented"
 priority = 1
 paths = ["install.sh"]
-owner_ref = "verifiers"
+owner_ref = "tools/verify"
 [feature.test_layers]
-l1_unit = ["verifiers/test_install.sh"]
+l1_unit = ["tools/verify/test_install.sh"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/release.yml"]
 
 [[feature]]
 id = "oss.scripts_install_shim"
-title = "Legacy scripts/install.sh forwarding shim"
+title = "Legacy tools/scripts/install.sh forwarding shim"
 surface = "cli"
 category = "tool"
 tier = "deprecated"
 status = "deprecated"
 priority = 3
-paths = ["scripts/install.sh"]
-owner_ref = "scripts"
+paths = ["tools/scripts/install.sh"]
+owner_ref = "tools/scripts"
 notes = "Thin forwarding shim to root install.sh; awaiting removal sign-off."
 [feature.test_layers]
-l1_unit = ["scripts/install_test.sh"]
+l1_unit = ["tools/scripts/install_test.sh"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -1454,7 +1454,7 @@ tier = "deprecated"
 status = "deprecated"
 priority = 4
 paths = ["summary"]
-owner_ref = "verifiers"
+owner_ref = "tools/verify"
 notes = "Empty stray file; awaiting removal sign-off."
 [feature.test_layers]
 l1_unit = "na"
@@ -1469,11 +1469,11 @@ category = "tool"
 tier = "candidate_cruft"
 status = "partial"
 priority = 1
-paths = ["verifiers", "verifiers/doctor.sh", "verifiers/test.sh"]
-owner_ref = "verifiers"
+paths = ["tools/verify", "tools/verify/doctor.sh", "tools/verify/test.sh"]
+owner_ref = "tools/verify"
 notes = "test.sh --full-ui misses 6 TypeScript test files and has no scheduled caller; doctor.sh is a candidate to modularize."
 [feature.test_layers]
-l1_unit = ["verifiers/doctor_gates_test.py", "verifiers/test_sh_test.py", "verifiers/test_perf_ratchet.sh", "verifiers/test_pre_push_audit.sh"]
+l1_unit = ["tools/verify/doctor_gates_test.py", "tools/verify/test_sh_test.py", "tools/verify/test_perf_ratchet.sh", "tools/verify/test_pre_push_audit.sh"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -1488,7 +1488,7 @@ priority = 1
 paths = ["agents", "skills", "specs"]
 owner_ref = "specs"
 [feature.test_layers]
-l1_unit = ["verifiers/doctor_gates_test.py", "verifiers/test_views_skill.py"]
+l1_unit = ["tools/verify/doctor_gates_test.py", "tools/verify/test_views_skill.py"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -1501,10 +1501,10 @@ tier = "candidate_cruft"
 status = "degraded"
 priority = 1
 paths = [".github/workflows/ci.yml"]
-owner_ref = "verifiers"
+owner_ref = "tools/verify"
 notes = "Nightly cdp-smoke runs zero TypeScript CDP suites and only one Rust Chrome test without IMP_REQUIRE_CDP=1."
 [feature.test_layers]
-l1_unit = ["verifiers/test_cdp_verifier_gate.sh"]
+l1_unit = ["tools/verify/test_cdp_verifier_gate.sh"]
 l2_ui = "missing"
 l3_e2e = "na"
 
@@ -1549,9 +1549,9 @@ tier = "core_keep"
 status = "implemented"
 priority = 1
 paths = [".github/workflows/release.yml", ".github/workflows/release-cache-warm.yml"]
-owner_ref = "verifiers"
+owner_ref = "tools/verify"
 [feature.test_layers]
-l1_unit = ["verifiers/test_install.sh"]
+l1_unit = ["tools/verify/test_install.sh"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -1564,9 +1564,9 @@ tier = "opt_in_keep"
 status = "implemented"
 priority = 2
 paths = [".github/workflows/cloud-canary.yml"]
-owner_ref = "deploy/cloud"
+owner_ref = "tools/deploy/cloud"
 [feature.test_layers]
-l1_unit = ["deploy/cloud/cloud_templates_test.py"]
+l1_unit = ["tools/deploy/cloud/cloud_templates_test.py"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/cloud-canary.yml"]
 
@@ -1581,7 +1581,7 @@ priority = 2
 paths = [".github/workflows/provider-auth-canary.yml"]
 owner_ref = "packages/agents"
 [feature.test_layers]
-l1_unit = ["verifiers/test_oss_gates.sh"]
+l1_unit = ["tools/verify/test_oss_gates.sh"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/provider-auth-canary.yml"]
 

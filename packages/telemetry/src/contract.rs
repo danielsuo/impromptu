@@ -1,5 +1,5 @@
 //! Single typed `core::rpc` contract, config/event/payload structs, and collected
-//! [`MethodSpec`] catalog for `packages/telemetry/` (honoring `verifiers/doctor.sh:1205`).
+//! [`MethodSpec`] catalog for `packages/telemetry/` (honoring `tools/verify/doctor.sh:1205`).
 
 use crate::events::{QuotaProfile, QuotaSnapshot, UsageEvent};
 use crate::quota_types::{SummaryReport, UsageRow};

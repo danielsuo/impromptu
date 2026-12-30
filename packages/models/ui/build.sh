@@ -105,7 +105,7 @@ import pathlib
 import sys
 
 root = pathlib.Path(sys.argv[1]).resolve()
-sys.path.insert(0, str(root / "verifiers"))
+sys.path.insert(0, str(root / "tools" / "verify"))
 from _js_minify import minify_css, minify_js  # noqa: E402
 
 JS_CAP = 12 * 1024

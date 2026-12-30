@@ -114,8 +114,8 @@ Pairing Mode work out of the box. Embedded agent UI startup is controlled by
 ./ui/scripts/build_frontend.sh --check
 node ui/tools/build_ui.mjs --check --json
 ./packages/models/ui/build.sh --check
-./verifiers/doctor.sh --strict
-./verifiers/test.sh --ui
+./tools/verify/doctor.sh --strict
+./tools/verify/test.sh --ui
 ```
 
 `ui/tools/build_ui.mjs` wraps `ui/scripts/build_frontend.sh` (including

@@ -1,6 +1,6 @@
 //! Static architecture health checker (`G1–G11`) and monotonic ratchet evaluator.
 //!
-//! Produces a repo-generic [`HealthReport`] consumed by `imp inspect arch` and `verifiers/doctor.sh`
+//! Produces a repo-generic [`HealthReport`] consumed by `imp inspect arch` and `tools/verify/doctor.sh`
 //! while reusing `ContractGraph` and `PluginManifest` from `impromptu_core` (zero duplicate TOML
 //! manifest parsers).
 
@@ -322,6 +322,7 @@ const OSS_TOP_LEVEL_DIRS: &[&str] = &[
     "eval",
     "mobile",
     "specs",
+    "tools",
     "verifiers",
     "scripts",
     "docs",
@@ -455,7 +456,7 @@ pub fn run_arch_check(opts: &ArchCheckOptions) -> Result<HealthReport, String> {
         "imp/src",
         "ui/src",
         "ui/manifest/src",
-        "eval/src",
+        "tools/eval/src",
     ] {
         non_plugin_prod.extend(collect_prod_rs_files(&root, &root.join(top)));
     }
@@ -694,7 +695,7 @@ fn load_ratchet_baselines(
             resolved
         }
         None => {
-            let def = root.join("verifiers/arch_ratchet.toml");
+            let def = root.join("tools/verify/arch_ratchet.toml");
             if !def.is_file() {
                 return Ok(None);
             }

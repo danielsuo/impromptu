@@ -41,7 +41,7 @@ Phase 4 (expansion):                                              ▼
 ```
 
 Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
-`ui/scripts/build_frontend.sh --check` and `./verifiers/doctor.sh --strict`.
+`ui/scripts/build_frontend.sh --check` and `./tools/verify/doctor.sh --strict`.
 
 --------------------------------------------------------------------------------
 
@@ -62,7 +62,7 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         CORS `/assets/<sha16>/ui/*` + separate
         `/plugin-assets/<plugin>/<sha16>/`, and strict top-level CSP headers
         (§1.2).
-    -   [x] Wire `verifiers/doctor.sh #10a-#10g`
+    -   [x] Wire `tools/verify/doctor.sh #10a-#10g`
         (folder/DAG/purity/token/layer/sRGB+WCAG+APCA+Machado-CVD/budget+keymap
         gates).
     -   **Gate (Verified):** `build_frontend.sh --check` & `doctor.sh --strict`
@@ -183,7 +183,7 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         auto-generated `ui/dist/custom-elements.json` (CEM `2.1.0`) &
         `ui/dist/llms.txt` (`ui/scripts/gen_cem.ts`, served at
         `GET /custom-elements.json` & `GET /llms.txt`, enforced by
-        `verifiers/doctor.sh #10h`).
+        `tools/verify/doctor.sh #10h`).
     -   [x] **Lane S (Workbench Cohort-S leaves):**
         `textarea, kpi, list, row, nav-stack` + paired `@layer components`
         `@scope` stylesheets & dev-only fixtures (auto-discovered by
@@ -198,7 +198,7 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         `dispatch` → `key` + `doors` via pre-sink responder command queue in
         `focus` flushed into `defaultDispatcher` when `dispatch` loads, loading
         `./dispatch.js` on demand only on `act()`), tightened
-        `verifiers/doctor.sh
+        `tools/verify/doctor.sh
 
         # 10h`and`ui/tests/m4e_cem_and_gate.test.ts`from`<= 62,464 B` to hard
 
@@ -264,7 +264,8 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
     -   **Gate (Verified —
         `ui/tests/{m4e_cem_and_gate,m4e_phase2_gate_cdp}.test.ts`, per-cohort
         `ui/tests/{m3*,m4*}_cdp.test.ts`, `ui/tests/health_probes_test.rs` &
-        `verifiers/doctor.sh --strict`):** All **53/53** shipped v2 components
+        `tools/verify/doctor.sh --strict`):** All **53/53** shipped v2
+        components
         (`48/48` MVP V0 [`12 E + 36 V0`] plus `5` Cohort-S), **53/53** paired
         `@layer components` `@scope` stylesheets, and **53/53**
         `ui/gallery/fixtures/*.fixture.ts` mount in live headless Chromium with
@@ -317,7 +318,7 @@ Every wave splits into **up to 4 file-disjoint lanes (`A-D`)** gated by
         `compat.css`, dead `packages/*/assets/`, dead
         `ui/src/{api_windows,command_palette_widget,models_widget}.rs`, and dead
         legacy tests (`W5b`), and enforced retired-path assertions in
-        `verifiers/doctor.sh --strict`.
+        `tools/verify/doctor.sh --strict`.
     -   **Gate:** Warm `F5 <= 50 ms` (`CLS = 0.00`), cold `<= 150 ms`; full
         desktop/mobile/offline/WebMCP/`imp ui` CDP suite green; `-318k` net LOC
         subtraction.

@@ -200,7 +200,7 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     concurrent entity/scoped-edge reads into repeatable-read
     `StoreRead::Snapshot` batches (enforced alongside `0` full-store `Edges`
     dumps and `<= 2` warm boot/reconnect `POST /api/read` calls by
-    `verifiers/perf_ratchet.sh` and
+    `tools/verify/perf_ratchet.sh` and
     `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`).
 
 --------------------------------------------------------------------------------
@@ -352,7 +352,7 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     non-defaulted `BackendCapabilities` struct (asserting deterministic
     non-support and zero partial mutation whenever a flag is `false`).
     `STORE_METHOD_AUTH_TIERS` (`packages/store/src/rpc_server/auth.rs`) and
-    `verifiers/doctor.sh` (`store-contract-parity`, hard-fail) enforce 1:1
+    `tools/verify/doctor.sh` (`store-contract-parity`, hard-fail) enforce 1:1
     parity across `StoreBackend` overrides/defaults, classified inherent
     `pub fn`s, `METHOD_STORE_*` RPC/auth/client wiring,
     `StoreRouter::tool_decls()` vs `packages/store/plugin.toml`,

@@ -6074,7 +6074,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
         priority: 1,
         triage_status: 'pending',
         revision_fingerprint: 'shift_left:rev-1',
-        file_scopes: ['verifiers/doctor.sh', 'eval/'],
+        file_scopes: ['tools/verify/doctor.sh', 'tools/eval/'],
         context: {
           headline: '2 review rejections tagged "boundary"',
           summary: 'task-159 (Plugin scaffold) · task-496 (Runtime audit)',
@@ -6082,7 +6082,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
           recommendation: 'Check for one shared contract or close with resolution="no_code" or resolution="already_shipped".',
           downsides: 'Broad boundary regexes trigger false positives and add verifier bloat, runtime, and merge friction.',
           caveat: 'No concrete guard is drafted yet. Sampled tasks span disjoint areas and may be unrelated bugs.',
-          scope_label: 'Candidate targets: verifiers/doctor.sh, eval/',
+          scope_label: 'Candidate targets: tools/verify/doctor.sh, tools/eval/',
           finding_count: 2,
           findings: [
             { summary: 'task-159 · Plugin scaffold', location: 'docs, verifiers · done', detail: '(1) widget.toml.tmpl:3 emits dotted kind' },

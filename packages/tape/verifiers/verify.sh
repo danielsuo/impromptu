@@ -5,7 +5,7 @@ PLUGIN_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd -- "${PLUGIN_DIR}/../.." && pwd)"
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then mkdir -p -- "${CARGO_TARGET_DIR}"; CARGO_TARGET_DIR="$(cd -- "${CARGO_TARGET_DIR}" && pwd)"; export CARGO_TARGET_DIR; fi
 # shellcheck source=/dev/null
-if [[ -f "${REPO_ROOT}/verifiers/_cargo_env.sh" ]]; then source "${REPO_ROOT}/verifiers/_cargo_env.sh"; scope_cargo_target_dir "${REPO_ROOT}"; fi
+if [[ -f "${REPO_ROOT}/tools/verify/_cargo_env.sh" ]]; then source "${REPO_ROOT}/tools/verify/_cargo_env.sh"; scope_cargo_target_dir "${REPO_ROOT}"; fi
 CARGO_FLAGS=(--manifest-path "${REPO_ROOT}/Cargo.toml")
 if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then CARGO_FLAGS+=(--offline); fi
 PYTHONDONTWRITEBYTECODE=1 python3 - "${PLUGIN_DIR}" "tape" "impromptu_tape" <<'PY'

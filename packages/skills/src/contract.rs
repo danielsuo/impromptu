@@ -1,5 +1,5 @@
 //! Single typed `core::rpc` schema contract, constants, config/event DTOs, and collected
-//! [`MethodSpec`] catalog for `packages/skills/` (honoring `verifiers/doctor.sh:1205`).
+//! [`MethodSpec`] catalog for `packages/skills/` (honoring `tools/verify/doctor.sh:1205`).
 
 use crate::local_io::find_builtin_plugin_bin;
 use impromptu_core::agent::Message;

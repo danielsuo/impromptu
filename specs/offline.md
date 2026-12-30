@@ -52,7 +52,7 @@ duplicate Workbench-only persistence:
 -   No duplicate Service Worker cache for `/api/*` or `/api/blobs/*`; IndexedDB
     owns all authenticated data so iOS `WKWebView` (no SW) shares one path.
 
-**Bundle-budget constraint:** `verifiers/doctor.sh` enforces
+**Bundle-budget constraint:** `tools/verify/doctor.sh` enforces
 `CORE_MODULE_BUDGET_GZ = 12 KiB` per `@imp/core` module (including
 `ui/core/dist/state.js`), `CORE_MAIN_THREAD_BUDGET_GZ = 116 KiB` for the
 main-thread `@imp/core` bundle (excluding `host/sse_worker.js`, `sw.js`,
@@ -62,7 +62,7 @@ alongside the `ui/core/state_ops.ts` helper split, to `118 KiB` for the
 dedicated `SharedWorker` read-fetch coalescer, SSE `chrome_summary` delta
 channel, and redacted plugin `sync`, and to `122 KiB` for shared
 `@imp/core/commands`), and `30 KiB` for `PACKED_BOOT_MAX_GZ` and
-`SHELL_BOOT_MAX_GZ`. `verifiers/perf_ratchet.sh` adds zero-tolerance static
+`SHELL_BOOT_MAX_GZ`. `tools/verify/perf_ratchet.sh` adds zero-tolerance static
 guards on lazy `settings`/`feedback` splitting and zero full-store `Edges`
 dumps, while `ui/tests/s2a_state_perf.test.ts` and
 `packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts` enforce
@@ -78,7 +78,7 @@ cached UI states, and Ring 2/3 `<imp-frame>` isolation. Both
 `6,086 B`) and cumulative `@imp/core` (`110,467 B` of `110,592 B` at audit) sit
 right at their ceilings with near-zero headroom. Keep new `ui/core/` code
 minimal, place non-core page/blob orchestration in plugin helpers, and trim or
-explicitly re-budget `ui/SPEC.md` and `verifiers/doctor.sh` (e.g., splitting
+explicitly re-budget `ui/SPEC.md` and `tools/verify/doctor.sh` (e.g., splitting
 outbox/cache helpers into a sibling module) before growing `state.ts` or
 `@imp/core`.
 
@@ -1605,7 +1605,7 @@ Add a client-rendered `Offline & Storage` section to `workbench.settings`
 ### 6.4 Path-Encoded Execution Zones & Storage/Network Boundaries
 
 Offline and worker isolation is encoded directly in file paths and enforced at
-compile time and in `verifiers/doctor.sh` (`verifiers/_path_guards.py`,
+compile time and in `tools/verify/doctor.sh` (`tools/verify/_path_guards.py`,
 `[execution-zone]`, shared with downstream stack verifiers):
 
 -   **DOM-free worker zone (`ui/core/tsconfig.sw.json`):** `ui/core/sw.ts`,
@@ -1703,8 +1703,8 @@ compile time and in `verifiers/doctor.sh` (`verifiers/_path_guards.py`,
 
 Execute in order; each slice is one focused, independently verifiable change.
 Every slice keeps `./ui/scripts/build_frontend.sh`,
-`./verifiers/doctor.sh --strict` (including gzip budgets),
-`./verifiers/pre_push_audit.sh --fast`, and touched unit/integration tests
+`./tools/verify/doctor.sh --strict` (including gzip budgets),
+`./tools/verify/pre_push_audit.sh --fast`, and touched unit/integration tests
 green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
 
 ### M1 — Offline Boot & Read-Through Cache

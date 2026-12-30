@@ -97,24 +97,27 @@ Primitive (`core/`)       | Contract                                            
 ## 4. Verification Ladder, `dev -> main` Runbook & Semantic Audit
 
 -   **Ladder** (risk-scaled; stop on `exit != 0`): Stage 0
-    `./verifiers/doctor.sh --changed-only` (worker inner loop; full
-    `./verifiers/doctor.sh --strict` for merge-train/OSS-push/CI); Stage 1
-    `./verifiers/compile.sh --changed-only` (scoped `-p <crate> --all-targets`
+    `./tools/verify/doctor.sh --changed-only` (worker inner loop; full
+    `./tools/verify/doctor.sh --strict` for merge-train/OSS-push/CI); Stage 1
+    `./tools/verify/compile.sh --changed-only` (scoped
+    `-p <crate> --all-targets`
     on the primary toolchain with conservative `--workspace` fallback on
-    root/`core/`/`packages/store/`/`verifiers/` edits) or
-    `./verifiers/compile.sh --full` (workspace + dual-toolchain `1.93.0` &
+    root/`core/`/`packages/store/`/`tools/verify/` edits) or
+    `./tools/verify/compile.sh --full` (workspace + dual-toolchain `1.93.0` &
     `1.101.0` clippy + `./ui/scripts/build_frontend.sh --check`); for direct
     `cargo` calls, set `RUSTUP_TOOLCHAIN=1.101.0` as the primary toolchain when
     installed (do not silently fail or auto-download when absent; fall back to
     the host's installed stable toolchain if `1.101.0` is not present) *before*
-    `source verifiers/_cargo_env.sh && scope_cargo_target_dir "$PWD"` for pooled
+    `source tools/verify/_cargo_env.sh && scope_cargo_target_dir "$PWD"` for
+    pooled
     `CARGO_TARGET_DIR` (`CARGO_INCREMENTAL=0`) and automatic `sccache`
     (`RUSTC_WRAPPER`) detection (rather than `cargo +<tc>` after scoping or
     fresh `/tmp` dirs); Stage 2
-    `./verifiers/test.sh [--fast] [TARGET|--ui|--full-ui]` (`IMP_REQUIRE_CDP=1`
-    on UI) + `./verifiers/pre_push_audit.sh` (`--changed-only` worker inner
+    `./tools/verify/test.sh [--fast] [TARGET|--ui|--full-ui]`
+    (`IMP_REQUIRE_CDP=1`
+    on UI) + `./tools/verify/pre_push_audit.sh` (`--changed-only` worker inner
     loop; `--fast` full-tree fast audit; `--skip-tests` pre-push/OSS gate);
-    Stage 3 `./verifiers/mutants.sh`.
+    Stage 3 `./tools/verify/mutants.sh`.
 -   **§5a Pre-Submit Clean-Up & Modularity**: Before review and after rebase,
     audit against `skills/references/principles/`,
     [`../../../../../specs/code-style.md`](../../../../../specs/code-style.md),
@@ -123,14 +126,16 @@ Primitive (`core/`)       | Contract                                            
     `[plugins.<name_or_group>].enabled = false` and `[ui].enabled = false`
     preserve capabilities with zero dead controls/`404`/`500`; for
     external-CLI/sync/diff adapters (paired with `doctor.sh` `#14a`/`#14b` and
-    `eval/suites/correctness/`), verify (1) every `--json` deserializer against
+    `tools/eval/suites/correctness/`), verify (1) every `--json` deserializer
+    against
     real producer source or read-only output (never guessed shapes alone), (2)
     multi-page sync cursors fail closed, commit digests only for delivered
     items, and advance the terminal cursor only on `!has_more`, and (3)
     committed-only reads use a verified committed base revision separate from
     display/pending parent metadata; for untrusted media/codec parsers and
     sandboxed view/capability lifecycles (paired with `doctor.sh` `#15a`/`#15b`
-    and `eval/suites/safety/`), verify (1) third-party decoder ancillary-chunk
+    and `tools/eval/suites/safety/`), verify (1) third-party decoder
+    ancillary-chunk
     and embedded-frame headers are bounded against input length and an explicit
     allocation cap before pre-read allocation (since `catch_unwind` cannot catch
     OOM aborts), (2) every create, update, fork, and revert path re-validates
@@ -150,7 +155,8 @@ Primitive (`core/`)       | Contract                                            
         `pre_push_audit.sh --changed-only` (full `--fast` in stage check /
         `--skip-tests` in OSS gate), diff-matched tests (all `ui/**` /
         `packages/*/ui/**` diffs run `ui/tests/invariants.test.ts`,
-        `verifiers/doctor.sh --ui-only --skip-build-fe --strict`, and triggered
+        `tools/verify/doctor.sh --ui-only --skip-build-fe --strict`, and
+        triggered
         `ui/tests/invariants_cdp.test.ts`), and prebuilt `dev` screenshot
         capture (target route/viewport + 1 desktop viewport on layout edits;
         motion video only for animation/gesture/streaming; 0
@@ -175,7 +181,7 @@ Touch **X**                                                                     
 `packages/store/`, `packages/postgres_store/`, or any `[contracts] store = 1` backend          | Follow `packages/store/skills/store/SKILL.md`: sync API/RPC/auth/tools, `conformance.rs`, `contract_matrix.toml`, sibling impls   | `doctor.sh` `store-contract-parity`
 `.ts` / `.tsx` (`ui/`, `packages/*/ui/`)                                                      | `./ui/scripts/build_frontend.sh`, sync `references/ui-feature-map.md`, `test.sh --ui` (`--full-ui` for shared core)              | `doctor.sh` `#10f/#10h/#11i`
 `packages/*/plugin.toml`, `[[groups]]`, `Func.meta`, node/edge/event kinds                    | Single owner + registered typed kind, `annotate_contract`, enabled + disabled tests                                              | `doctor.sh`, contracts
-Crate deps/files (`core/`, `imp/`, `ui/`, `eval/`, `verifiers/`, `packages/*`)                | Sync owning `Cargo.toml` (+ co-located build file) and `README.md` (`packages/README.md` for `packages/*`)                         | `doctor.sh`, `compile.sh`
+Crate deps/files (`core/`, `imp/`, `ui/`, `tools/eval/`, `tools/verify/`, `packages/*`)                | Sync owning `Cargo.toml` (+ co-located build file) and `README.md` (`packages/README.md` for `packages/*`)                         | `doctor.sh`, `compile.sh`
 `core/` or `imp/`                                                                            | Abstraction Integrity Gate + `IMPROMPTU_OWNER_APPROVED_CORE=1` + `imp/tests/architecture_test.rs`                                | `doctor.sh`
 `ui/skills/*`                                                                                | Sync `ui/src/bundled_skills.rs` (bundled), `ui/README.md`, and `skills/README.md`                                                    | `doctor.sh` `#11i`
 `SKILL.md` / `AGENT.md`                                                                      | Valid frontmatter, `eval check-skill-budgets` (`agents/{lead,worker,reviewer,pm}` `<= 40`L / `<= 550` tok), OSS-pure, live paths | `doctor.sh` `#11h/#11j-2`
