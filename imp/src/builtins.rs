@@ -2193,6 +2193,8 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
         boot_id: &str,
         shutdown: &tokio_util::sync::CancellationToken,
     ) {
+        #[cfg(feature = "pkg-models")]
+        let mut models_refresh_rt: Option<Arc<dyn impromptu_models::ModelsRefreshBackend>> = None;
         let (commands, services_rt, agents_rt): (
             Arc<dyn impromptu_agents::CommandHandlerRegistry>,
             Option<Arc<impromptu_services::PluginCommandRuntime>>,
@@ -2214,15 +2216,21 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                 .map_err(|e| format!("command registry init panicked: {e}"))
                 .and_then(|r| r);
                 match built {
-                    Ok(bundle) => (
-                        Arc::new(bundle.registry),
-                        Some(bundle.services),
-                        Some(StartedAgentsRuntime {
-                            coordinator: bundle.coordinator,
-                            standing: bundle.standing,
-                            cfg_path: sync_cfg_path,
-                        }),
-                    ),
+                    Ok(bundle) => {
+                        #[cfg(feature = "pkg-models")]
+                        {
+                            models_refresh_rt = Some(bundle.models_refresh);
+                        }
+                        (
+                            Arc::new(bundle.registry),
+                            Some(bundle.services),
+                            Some(StartedAgentsRuntime {
+                                coordinator: bundle.coordinator,
+                                standing: bundle.standing,
+                                cfg_path: sync_cfg_path,
+                            }),
+                        )
+                    }
                     Err(err) => {
                         eprintln!(
                             "[imp agent] failed to initialize builtin command handlers: {err}"
@@ -2389,6 +2397,20 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                     }
                 });
                 impromptu_core::lock_or_recover(&tasks).push(handle);
+                #[cfg(feature = "pkg-models")]
+                if let Some(refresh_backend) = models_refresh_rt {
+                    let quota_handle = spawn_provider_quota_sync_loop(QuotaSyncLoopSpec {
+                        backend: refresh_backend,
+                        store_id: primary.id().to_string(),
+                        store: primary.store().clone(),
+                        agent_name: pool.agent_name().to_string(),
+                        principal: primary.caller_principal().trim().to_string(),
+                        boot_id: boot_id.to_string(),
+                        yield_to_external_lead: false,
+                        shutdown: shutdown.clone(),
+                    });
+                    impromptu_core::lock_or_recover(&tasks).push(quota_handle);
+                }
             }
         }
         let (standing, runtime_host) = match agents_rt {
@@ -2642,6 +2664,8 @@ struct BuiltinCommandBundle {
     services: Arc<impromptu_services::PluginCommandRuntime>,
     coordinator: Arc<impromptu_agents::AgentCoordinator>,
     standing: impromptu_agents::StandingSupervisor,
+    #[cfg(feature = "pkg-models")]
+    models_refresh: Arc<dyn impromptu_models::ModelsRefreshBackend>,
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
@@ -2679,8 +2703,6 @@ fn build_default_builtin_command_registry_with_services(
         Arc::clone(&coordinator),
         Some(standing.clone()),
     )?;
-    #[cfg(feature = "pkg-models")]
-    impromptu_models::register_models_command_handlers(&mut reg, None)?;
 
     #[cfg(feature = "pkg-computer")]
     {
@@ -2731,6 +2753,10 @@ fn build_default_builtin_command_registry_with_services(
         impromptu_services::PluginCommandRuntime::default().with_config_path(services_cfg_path),
     );
     impromptu_services::register_services_command_handlers(&mut reg, Arc::clone(&services_rt))?;
+    #[cfg(feature = "pkg-models")]
+    let models_refresh = build_builtin_models_refresh_backend(Arc::clone(&services_rt));
+    #[cfg(feature = "pkg-models")]
+    impromptu_models::register_models_command_handlers(&mut reg, Some(Arc::clone(&models_refresh)))?;
 
     #[cfg(feature = "pkg-skills")]
     {
@@ -2744,7 +2770,14 @@ fn build_default_builtin_command_registry_with_services(
     for &op in crate::host_commands::HOST_COMMAND_OPS {
         reg.register(Arc::new(BuiltinHostCommandHandler(op)))?;
     }
-    Ok(BuiltinCommandBundle { registry: reg, services: services_rt, coordinator, standing })
+    Ok(BuiltinCommandBundle {
+        registry: reg,
+        services: services_rt,
+        coordinator,
+        standing,
+        #[cfg(feature = "pkg-models")]
+        models_refresh,
+    })
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn", feature = "pkg-flywheel"))]
@@ -2868,9 +2901,229 @@ fn publish_setup_state_best_effort(
     ok
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-models"))]
+const PROVIDER_QUOTA_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-models"))]
+const PROVIDER_QUOTA_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-models"))]
+struct OssProviderQuotaRefreshBackend {
+    collector: impromptu_services::provider_quota::ProviderQuotaCollector,
+    services: Arc<impromptu_services::PluginCommandRuntime>,
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-models"))]
+#[async_trait::async_trait]
+impl impromptu_models::ModelsRefreshBackend for OssProviderQuotaRefreshBackend {
+    async fn refresh_models(
+        &self,
+        ctx: &impromptu_models::ModelsCommandContext,
+        provider: Option<&str>,
+        force: bool,
+    ) -> Result<
+        impromptu_models::ModelsRefreshBackendOutcome,
+        impromptu_models::ModelsCommandError,
+    > {
+        let store = Arc::clone(&ctx.store);
+        let services = Arc::clone(&self.services);
+        let hints = tokio::task::spawn_blocking(move || {
+            impromptu_services::provider_quota::load_setup_hints_from_host(
+                services.as_ref(),
+                store.as_ref(),
+            )
+        })
+        .await
+        .map_err(|e| {
+            impromptu_models::ModelsCommandError::new(
+                impromptu_core::state::E_HANDLER_FAILED,
+                format!("failed to read provider setup hints: {e}"),
+            )
+        })?;
+        let out = self
+            .collector
+            .collect(&hints, provider, force, ctx.now_ms, &ctx.cancellation)
+            .await;
+        Ok(impromptu_models::ModelsRefreshBackendOutcome {
+            deltas: out.deltas,
+            warnings: out.warnings,
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-models"))]
+fn build_builtin_models_refresh_backend(
+    services: Arc<impromptu_services::PluginCommandRuntime>,
+) -> Arc<dyn impromptu_models::ModelsRefreshBackend> {
+    let io = Arc::new(
+        impromptu_services::provider_quota::HostQuotaProbeIo::with_secret_store(Arc::clone(
+            &services.secret_store,
+        )),
+    );
+    let oss: Arc<dyn impromptu_models::ModelsRefreshBackend> =
+        Arc::new(OssProviderQuotaRefreshBackend {
+            collector: impromptu_services::provider_quota::ProviderQuotaCollector::new(io),
+            services,
+        });
+    Arc::new(impromptu_models::CompositeModelsRefreshBackend::with_registered_extras(vec![oss]))
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-models"))]
+struct QuotaSyncLoopSpec {
+    backend: Arc<dyn impromptu_models::ModelsRefreshBackend>,
+    store_id: String,
+    store: impromptu_store::Store,
+    agent_name: String,
+    principal: String,
+    boot_id: String,
+    yield_to_external_lead: bool,
+    shutdown: tokio_util::sync::CancellationToken,
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-models"))]
+async fn run_provider_quota_sync_once(spec: &QuotaSyncLoopSpec) {
+    if spec.yield_to_external_lead {
+        let check_store = spec.store.clone();
+        let yielded = tokio::task::spawn_blocking(move || has_live_external_lead(&check_store))
+            .await
+            .unwrap_or(true);
+        if yielded {
+            return;
+        }
+    }
+    let store_backend = Arc::clone(spec.store.backend());
+    let now_ms = store_backend.now_ms();
+    let ctx = impromptu_models::ModelsCommandContext {
+        store_id: spec.store_id.clone(),
+        store: Arc::clone(&store_backend),
+        agent_name: spec.agent_name.clone(),
+        agent_principal: spec.principal.clone(),
+        role: Some("lead".to_string()),
+        boot_id: spec.boot_id.clone(),
+        command_id: format!("bg-quota-sync-{now_ms}"),
+        op: impromptu_models::OP_MODELS_REFRESH.to_string(),
+        door: impromptu_core::tool::DoorClass::TwoWay,
+        fencing_token: 0,
+        client_op_id: None,
+        cancellation: spec.shutdown.clone(),
+        now_ms,
+    };
+    let Ok(out) = spec.backend.refresh_models(&ctx, None, false).await else {
+        return;
+    };
+    if spec.shutdown.is_cancelled() || (out.deltas.is_empty() && out.payloads.is_empty()) {
+        return;
+    }
+    let caller = impromptu_store::Caller::new(&spec.principal);
+    let apply_store = Arc::clone(&store_backend);
+    let apply_caller = caller.clone();
+    let applied = tokio::task::spawn_blocking(move || {
+        let mut total = impromptu_models::CatalogApplyStats::default();
+        for delta in &out.deltas {
+            match impromptu_models::apply_catalog_delta(apply_store.as_ref(), &apply_caller, delta)
+            {
+                Ok(st) => {
+                    total.models_upserted += st.models_upserted;
+                    total.models_deleted += st.models_deleted;
+                    total.profiles_upserted += st.profiles_upserted;
+                    total.snapshots_upserted += st.snapshots_upserted;
+                    total.usage_applied += st.usage_applied;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[imp quota] failed to apply quota delta for '{}': {}",
+                        delta.provider,
+                        impromptu_core::redact::redact_secrets(&err),
+                    );
+                }
+            }
+        }
+        for (prov, payload) in &out.payloads {
+            match impromptu_models::apply_catalog_delta_value(
+                apply_store.as_ref(),
+                &apply_caller,
+                payload,
+            ) {
+                Ok(Some(st)) => {
+                    total.models_upserted += st.models_upserted;
+                    total.models_deleted += st.models_deleted;
+                    total.profiles_upserted += st.profiles_upserted;
+                    total.snapshots_upserted += st.snapshots_upserted;
+                    total.usage_applied += st.usage_applied;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[imp quota] failed to apply quota payload for '{prov}': {}",
+                        impromptu_core::redact::redact_secrets(&err),
+                    );
+                }
+            }
+        }
+        total
+    })
+    .await;
+    let Ok(stats) = applied else {
+        return;
+    };
+    let changed = stats.models_upserted
+        + stats.models_deleted
+        + stats.profiles_upserted
+        + stats.snapshots_upserted;
+    if changed == 0 || spec.shutdown.is_cancelled() {
+        return;
+    }
+    if let Err(err) = impromptu_models::commit_models_and_quota_summary_nodes(
+        &store_backend,
+        &caller,
+        now_ms,
+    )
+    .await
+    {
+        eprintln!(
+            "[imp quota] failed to commit quota summary nodes: {}",
+            impromptu_core::redact::redact_secrets(&err),
+        );
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        impromptu_models::emit_quota_updated(
+            store_backend.as_ref(),
+            &caller,
+            "models",
+            &stats,
+            None,
+            now_ms,
+        );
+    })
+    .await;
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-models"))]
+fn spawn_provider_quota_sync_loop(spec: QuotaSyncLoopSpec) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = spec.shutdown.cancelled() => return,
+            () = tokio::time::sleep(PROVIDER_QUOTA_INITIAL_DELAY) => {}
+        }
+        loop {
+            if spec.shutdown.is_cancelled() {
+                break;
+            }
+            run_provider_quota_sync_once(&spec).await;
+            tokio::select! {
+                biased;
+                () = spec.shutdown.cancelled() => break,
+                () = tokio::time::sleep(PROVIDER_QUOTA_POLL_INTERVAL) => {}
+            }
+        }
+    })
+}
+
 /// Spawns a lightweight, op-filtered background worker for standalone colocated `imp ui` that
 /// publishes `system:host_seal_key` and `plugin_setup:<name>` nodes and executes only
-/// `packages/services` `plugin.*` / `setup.*` `agent_command`s (never claiming unrelated ops).
+/// `packages/services` `plugin.*` / `setup.*` and `models.*` `agent_command`s (never claiming
+/// unrelated ops).
 ///
 /// Yields cleanly whenever an external `imp agent --name lead` holds an unexpired
 /// `lease:actor:lead` lease, and leaves `imp store --http` and static-only `imp ui --store`
@@ -2899,6 +3152,16 @@ pub fn spawn_colocated_setup_worker(
             eprintln!("[imp ui] failed to register package setup command handlers: {err}");
             return;
         }
+        #[cfg(feature = "pkg-models")]
+        let models_refresh = build_builtin_models_refresh_backend(Arc::clone(&svc));
+        #[cfg(feature = "pkg-models")]
+        if let Err(err) = impromptu_models::register_models_command_handlers(
+            &mut reg,
+            Some(Arc::clone(&models_refresh)),
+        ) {
+            eprintln!("[imp ui] failed to register models command handlers: {err}");
+            return;
+        }
         let registry: Arc<dyn CommandHandlerRegistry> = Arc::new(reg);
         let principal = impromptu_services::secrets::HOST_SEAL_KEY_WRITER_PRINCIPAL;
         let boot_id = format!(
@@ -2906,6 +3169,17 @@ pub fn spawn_colocated_setup_worker(
             std::process::id(),
             impromptu_core::state::epoch_now_ms()
         );
+        #[cfg(feature = "pkg-models")]
+        let _quota_sync = spawn_provider_quota_sync_loop(QuotaSyncLoopSpec {
+            backend: models_refresh,
+            store_id: store_id.clone(),
+            store: store.clone(),
+            agent_name: "lead".to_string(),
+            principal: principal.to_string(),
+            boot_id: boot_id.clone(),
+            yield_to_external_lead: true,
+            shutdown: shutdown.clone(),
+        });
         let lease_backend = Arc::new(impromptu_store::StoreCommandLeaseBackend::new(
             store.clone(),
             principal,

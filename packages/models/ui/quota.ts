@@ -170,6 +170,8 @@ export class ImpModelsQuotaView extends ImpElement {
   #an: HTMLSpanElement | null = null;
   #ao: ImpButton | null = null;
   #u: HTMLDivElement | null = null;
+  #pw: HTMLDivElement | null = null;
+  #pm: typeof import('./quota_providers.js') | 0 | 1 | 2 = 0;
   #m: HTMLDivElement | null = null;
   #j: HTMLDivElement | null = null;
   #B: SlotHistoryRefs | null = null;
@@ -966,6 +968,7 @@ export class ImpModelsQuotaView extends ImpElement {
   }
 
   #ay(): void {
+    if (this.#pw?.childElementCount) { this.#pw.hidden = true; this.#pw.replaceChildren(); }
     if (this.#m?.childElementCount) this.#m.replaceChildren();
     this.#N = null;
     this.#O = this.#P = this.#Q = '';
@@ -1098,8 +1101,10 @@ export class ImpModelsQuotaView extends ImpElement {
     });
     stateCard.append(statePrimary, stateSecondary);
 
-    // Main content: compact shared-slot cards + historical line plot + empty/filtered state.
+    // Main content: provider-native quota cards + shared-slot cards + history plot + empty state.
     const content = mk<HTMLDivElement>('div', 'content');
+    const providerPanelWrap = mk<HTMLDivElement>('div', 'provider-panel-wrap');
+    providerPanelWrap.hidden = true;
     const slotPanelWrap = mk<HTMLDivElement>('div', 'slot-panel-wrap');
     slotPanelWrap.hidden = true;
     const historyWrap = mk<HTMLDivElement>('div', 'slot-history-wrap');
@@ -1118,7 +1123,7 @@ export class ImpModelsQuotaView extends ImpElement {
     });
     filterEmpty.append(filterEmptyBtn);
 
-    content.append(slotPanelWrap, historyWrap, filterEmpty);
+    content.append(providerPanelWrap, slotPanelWrap, historyWrap, filterEmpty);
 
     const drawer = doc.createElement('imp-models-quota-drawer') as ImpModelsQuotaDrawer;
 
@@ -1139,6 +1144,7 @@ export class ImpModelsQuotaView extends ImpElement {
     this.#an = statePrimaryLabel;
     this.#ao = stateSecondary;
     this.#u = content;
+    this.#pw = providerPanelWrap;
     this.#m = slotPanelWrap;
     this.#j = historyWrap;
     this.#n = filterEmpty;
@@ -1425,20 +1431,30 @@ export class ImpModelsQuotaView extends ImpElement {
     });
     const slotBuckets = filtered.map((f) => f.bucket);
     const hasSlots = slotBuckets.length > 0;
-    const showSearch = this.#d.length > 0 && totalSlots > 0;
+    const pWrap = this.#pw!;
+    const wantP = snap.visibleBuckets.some((b) => b.meta.providerQuota);
+    if (wantP && !this.#pm) {
+      this.#pm = 1;
+      void import('./quota_providers.js').then((m) => (this.#pm = m), () => (this.#pm = 2)).then(() => this.#c());
+    }
+    const [pTot, pShow] = wantP && typeof this.#pm === 'object' ? this.#pm.sync(pWrap, snap, q, hasSlots) : [0, 0];
+    if (!pShow && !pWrap.hidden) { pWrap.hidden = true; pWrap.replaceChildren(); }
+    const showSearch = this.#d.length > 0 && (totalSlots > 0 || pTot > 0);
     this.toggleAttribute('data-compact-slots', hasSlots);
     this.#at(inShell, showSearch);
 
     if (!hasSlots) {
       this.#N = null;
-      this.#O = '';
-      this.#P = '';
-      this.#Q = '';
+      this.#O = this.#P = this.#Q = '';
       this.#m!.hidden = true;
       this.#m!.replaceChildren();
       this.#ax();
-      if (totalSlots > 0 && q) {
-        this.#av('search', 'No matching slots', 'No shared-slot pools match the current filter.', 'clear', 'Clear filters');
+      if (pShow || (wantP && this.#pm === 1)) {
+        this.#aw();
+        return;
+      }
+      if ((pTot || totalSlots) && q) {
+        this.#av('search', `No matching ${pTot ? 'quota' : 'slots'}`, `No ${pTot ? 'providers or ' : ''}shared-slot pools match the current filter.`, 'clear', 'Clear filters');
       } else {
         const desc = snap.models.length > 0
           ? 'No shared-slot pools are configured for this workspace.'
@@ -1511,7 +1527,7 @@ export class ImpModelsQuotaView extends ImpElement {
   }
 
   #aC(): readonly PageSearchItem[] {
-    const out: PageSearchItem[] = [];
+    const out: PageSearchItem[] = typeof this.#pm === 'object' ? this.#pm.search(this.#b, this.#pw) : [];
     for (const f of filterQuotaBuckets(this.#b, { scope: 'shared-slot', includeHidden: false })) {
       const b = f.bucket;
       out.push({

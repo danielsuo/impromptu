@@ -44,6 +44,10 @@ pub const ASSETS: EmbeddedPluginAssetSlice = &[
         include_bytes!("../../../../packages/models/ui/dist/quota_pill.js"),
     ),
     (
+        "ui/dist/quota_providers.js",
+        include_bytes!("../../../../packages/models/ui/dist/quota_providers.js"),
+    ),
+    (
         "ui/dist/quota_query.js",
         include_bytes!("../../../../packages/models/ui/dist/quota_query.js"),
     ),

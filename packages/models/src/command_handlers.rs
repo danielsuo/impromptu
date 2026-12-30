@@ -7,7 +7,7 @@
 use crate::catalog::{
     apply_catalog_delta, apply_catalog_delta_value, apply_legacy_discovery_payload_with_caller,
     emit_quota_updated, CatalogApplyStats, MODELS_REFRESH_EVENT, QUOTA_EVENT_TARGET,
-    QUOTA_REFRESH_FAILED_EVENT,
+    QUOTA_REFRESH_FAILED_EVENT, QUOTA_REFRESH_STARTED_EVENT,
 };
 use crate::models::{
     effective_model_health, list_active_models, list_registered_model_options, model_to_ui_json,
@@ -29,7 +29,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -168,6 +168,125 @@ pub trait ModelsRefreshBackend: Send + Sync {
         provider: Option<&str>,
         force: bool,
     ) -> Result<ModelsRefreshBackendOutcome, ModelsCommandError>;
+}
+
+fn extra_refresh_backends_slot() -> &'static Mutex<Vec<Arc<dyn ModelsRefreshBackend>>> {
+    static EXTRA: OnceLock<Mutex<Vec<Arc<dyn ModelsRefreshBackend>>>> = OnceLock::new();
+    EXTRA.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers an additional process-wide [`ModelsRefreshBackend`] (for example from a downstream
+/// provider plugin bundle) so [`CompositeModelsRefreshBackend::with_registered_extras`] invokes it
+/// alongside built-in collectors with zero closed provider enum.
+pub fn register_extra_models_refresh_backend(backend: Arc<dyn ModelsRefreshBackend>) {
+    let mut guard = impromptu_core::lock_or_recover(extra_refresh_backends_slot());
+    if !guard
+        .iter()
+        .any(|existing| std::ptr::addr_eq(Arc::as_ptr(existing), Arc::as_ptr(&backend)))
+    {
+        guard.push(backend);
+    }
+}
+
+/// Returns a snapshot of backends registered via [`register_extra_models_refresh_backend`].
+pub fn extra_models_refresh_backends() -> Vec<Arc<dyn ModelsRefreshBackend>> {
+    impromptu_core::lock_or_recover(extra_refresh_backends_slot()).clone()
+}
+
+/// Fans out `models.refresh` concurrently across multiple [`ModelsRefreshBackend`]s, isolating
+/// individual backend errors into [`ProviderRefreshFailure`] entries so healthy providers still
+/// publish their deltas.
+pub struct CompositeModelsRefreshBackend {
+    backends: Vec<Arc<dyn ModelsRefreshBackend>>,
+    include_registered_extras: bool,
+}
+
+impl CompositeModelsRefreshBackend {
+    pub fn new(backends: Vec<Arc<dyn ModelsRefreshBackend>>) -> Self {
+        Self {
+            backends,
+            include_registered_extras: false,
+        }
+    }
+
+    pub fn with_registered_extras(backends: Vec<Arc<dyn ModelsRefreshBackend>>) -> Self {
+        Self {
+            backends,
+            include_registered_extras: true,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelsRefreshBackend for CompositeModelsRefreshBackend {
+    async fn refresh_models(
+        &self,
+        ctx: &ModelsCommandContext,
+        provider: Option<&str>,
+        force: bool,
+    ) -> Result<ModelsRefreshBackendOutcome, ModelsCommandError> {
+        let mut active = self.backends.clone();
+        if self.include_registered_extras {
+            for extra in extra_models_refresh_backends() {
+                if !active
+                    .iter()
+                    .any(|b| std::ptr::addr_eq(Arc::as_ptr(b), Arc::as_ptr(&extra)))
+                {
+                    active.push(extra);
+                }
+            }
+        }
+        if active.is_empty() {
+            return Ok(ModelsRefreshBackendOutcome::default());
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, backend) in active.into_iter().enumerate() {
+            let b_ctx = ctx.clone();
+            let b_prov = provider.map(str::to_string);
+            set.spawn(async move {
+                (idx, backend.refresh_models(&b_ctx, b_prov.as_deref(), force).await)
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(item) => results.push(item),
+                Err(err) => results.push((
+                    usize::MAX,
+                    Err(ModelsCommandError::new(
+                        E_HANDLER_FAILED,
+                        format!("refresh backend task failed: {err}"),
+                    )
+                    .with_retryable(true)),
+                )),
+            }
+        }
+        results.sort_by_key(|(idx, _)| *idx);
+        let mut merged = ModelsRefreshBackendOutcome::default();
+        let fallback_label = provider.unwrap_or("models");
+        for (_, res) in results {
+            match res {
+                Ok(out) => {
+                    merged.deltas.extend(out.deltas);
+                    merged.payloads.extend(out.payloads);
+                    merged.provider_errors.extend(out.provider_errors.into_iter().map(|e| {
+                        ProviderRefreshFailure::new(e.provider, e.message, e.retryable)
+                    }));
+                    merged
+                        .warnings
+                        .extend(out.warnings.into_iter().map(|w| redact_secrets(&w)));
+                }
+                Err(err) => {
+                    merged.provider_errors.push(ProviderRefreshFailure::new(
+                        fallback_label,
+                        err.message,
+                        err.retryable,
+                    ));
+                }
+            }
+        }
+        Ok(merged)
+    }
 }
 
 fn default_true() -> bool {
@@ -493,7 +612,27 @@ impl ModelsRefreshHandler {
         let mut provider_errors: Vec<ProviderRefreshFailure> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
 
+        let mut emitted_started = false;
         if let Some(ref backend) = self.backend {
+            if req.emit_event {
+                let store_ev = Arc::clone(&ctx.store);
+                let caller_ev = caller.clone();
+                let ev_payload = json!({
+                    "provider": provider,
+                    "force": req.force,
+                    "ts_ms": ctx.now_ms,
+                });
+                let _ = tokio::task::spawn_blocking(move || {
+                    store_ev.emit_event(
+                        &caller_ev,
+                        QUOTA_REFRESH_STARTED_EVENT,
+                        QUOTA_EVENT_TARGET,
+                        Some(ev_payload),
+                    )
+                })
+                .await;
+                emitted_started = true;
+            }
             match backend.refresh_models(ctx, provider.as_deref(), req.force).await {
                 Ok(out) => {
                     deltas.extend(out.deltas);
@@ -572,8 +711,9 @@ impl ModelsRefreshHandler {
         let emit_event = req.emit_event;
         let force = req.force;
         let filter_prov = provider.clone();
+        let had_no_inputs = deltas.is_empty() && payloads.is_empty();
 
-        let (stats, active_model_ids) = tokio::task::spawn_blocking(move || -> Result<_, ModelsCommandError> {
+        let apply_res = tokio::task::spawn_blocking(move || -> Result<_, ModelsCommandError> {
             let mut stats = CatalogApplyStats::default();
             let mut providers_touched = BTreeSet::new();
             for delta in &deltas {
@@ -606,56 +746,104 @@ impl ModelsRefreshHandler {
                     providers_touched.insert(prov.clone());
                 }
             }
-            if emit_event {
-                let changed = stats.models_upserted
-                    + stats.models_deleted
-                    + stats.profiles_upserted
-                    + stats.snapshots_upserted;
-                if changed > 0 {
-                    let prov_label = filter_prov
-                        .as_deref()
-                        .or_else(|| providers_touched.iter().next().map(String::as_str))
-                        .unwrap_or("models");
-                    emit_quota_updated(store.as_ref(), &caller_c, prov_label, &stats, None, now_ms);
-                } else if deltas.is_empty() && payloads.is_empty() {
-                    let _ = store.emit_event(
-                        &caller_c,
-                        MODELS_REFRESH_EVENT,
-                        "*",
-                        Some(json!({
-                            "requested_by": caller_c.principal,
-                            "provider": filter_prov,
-                            "force": force,
-                        })),
-                    );
-                }
-            }
             let active_model_ids: Vec<String> = list_active_models(store.as_ref(), now_ms)
                 .map_err(|e| ModelsCommandError::new(E_HANDLER_FAILED, e))?
                 .into_iter()
                 .map(|r| r.record.id)
                 .collect();
-            Ok((stats, active_model_ids))
+            Ok((stats, providers_touched, active_model_ids))
         })
         .await
-        .map_err(|e| ModelsCommandError::new(E_HANDLER_FAILED, format!("models.refresh join error: {e}")))??;
+        .map_err(|e| ModelsCommandError::new(E_HANDLER_FAILED, format!("models.refresh join error: {e}")))
+        .and_then(|r| r);
 
-        let marks = read_shared_quota_marks(&None, Some(&ctx.store), &active_model_ids)
-            .await
-            .map_err(|e| ModelsCommandError::new(E_HANDLER_FAILED, e))?;
-        let store_sum = ctx.store.clone();
-        let caller_sum = caller.clone();
-        let summary = tokio::task::spawn_blocking(move || {
-            commit_models_and_quota_summary_nodes_with_marks(
-                store_sum.as_ref(),
-                &caller_sum,
-                now_ms,
-                &marks,
-            )
-        })
-        .await
-        .map_err(|e| ModelsCommandError::new(E_HANDLER_FAILED, format!("models.refresh summary join error: {e}")))?
-        .map_err(|e| ModelsCommandError::new(E_HANDLER_FAILED, e))?;
+        let finalize_res: Result<(CatalogApplyStats, ModelsSummaryCommit), ModelsCommandError> =
+            async {
+                let (stats, providers_touched, active_model_ids) = apply_res?;
+                let marks = read_shared_quota_marks(&None, Some(&ctx.store), &active_model_ids)
+                    .await
+                    .map_err(|e| ModelsCommandError::new(E_HANDLER_FAILED, e))?;
+                let store_sum = ctx.store.clone();
+                let caller_sum = caller.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    // Commit summary nodes before emitting `quota.updated` so Direct-Store readers
+                    // backed by a sibling `telemetry.db` observe the fresh `quota_summary` node.
+                    let sum = commit_models_and_quota_summary_nodes_with_marks(
+                        store_sum.as_ref(),
+                        &caller_sum,
+                        now_ms,
+                        &marks,
+                    )?;
+                    if emit_event {
+                        let changed = stats.models_upserted
+                            + stats.models_deleted
+                            + stats.profiles_upserted
+                            + stats.snapshots_upserted;
+                        if emitted_started || had_no_inputs {
+                            let _ = store_sum.emit_event(
+                                &caller_sum,
+                                MODELS_REFRESH_EVENT,
+                                "*",
+                                Some(json!({
+                                    "requested_by": caller_sum.principal,
+                                    "provider": filter_prov,
+                                    "force": force,
+                                })),
+                            );
+                        }
+                        if changed > 0 || emitted_started {
+                            let prov_label = filter_prov
+                                .as_deref()
+                                .or_else(|| providers_touched.iter().next().map(String::as_str))
+                                .unwrap_or("models");
+                            emit_quota_updated(
+                                store_sum.as_ref(),
+                                &caller_sum,
+                                prov_label,
+                                &stats,
+                                None,
+                                now_ms,
+                            );
+                        }
+                    }
+                    Ok::<_, String>(sum)
+                })
+                .await
+                .map_err(|e| {
+                    ModelsCommandError::new(
+                        E_HANDLER_FAILED,
+                        format!("models.refresh summary join error: {e}"),
+                    )
+                })?
+                .map_err(|e| ModelsCommandError::new(E_HANDLER_FAILED, e))?;
+                Ok((stats, summary))
+            }
+            .await;
+
+        let (stats, summary) = match finalize_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                if emitted_started {
+                    let store_ev = Arc::clone(&ctx.store);
+                    let caller_ev = caller.clone();
+                    let ev_payload = redact_json(&json!({
+                        "provider": provider,
+                        "error": err.message,
+                        "retryable": err.retryable,
+                    }));
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store_ev.emit_event(
+                            &caller_ev,
+                            QUOTA_REFRESH_FAILED_EVENT,
+                            QUOTA_EVENT_TARGET,
+                            Some(ev_payload),
+                        )
+                    })
+                    .await;
+                }
+                return Err(err);
+            }
+        };
 
         Ok(redact_json(&json!({
             "ok": true,

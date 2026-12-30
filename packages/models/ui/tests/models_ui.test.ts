@@ -7810,3 +7810,219 @@ describe('Shared-slot-only Quota & historical line plots (task-fw-15c64f614c0608
     assert.equal(findAll(plainCard, 'slot-agents-row').length, 0);
   });
 });
+
+describe('Vendor-neutral ProviderQuotaReport v1 (task-7624)', () => {
+  it('parses, projects, filters, patches ages, and renders native polarity with zero closed provider enum', async () => {
+    const {
+      filterProviderQuotaCards,
+      parseProviderQuotaReport,
+      patchProviderQuotaAges,
+      projectProviderQuotaCards,
+      providerQuotaSignature,
+      providerQuotaTone,
+      renderProviderQuotaPanel,
+    } = await import('../dist/quota_providers.js');
+
+    assert.equal(providerQuotaTone(null), 'neutral');
+    assert.equal(providerQuotaTone(0.5), 'ok');
+    assert.equal(providerQuotaTone(0.75), 'warn');
+    assert.equal(providerQuotaTone(0.9), 'danger');
+
+    // Strips unsafe source_url and control characters; accepts arbitrary provider_id.
+    const parsed = parseProviderQuotaReport({
+      schema_version: 1,
+      provider_id: 'custom-endpoint-x',
+      display_name: 'Custom\x00 Endpoint X',
+      source_url: 'javascript:alert(1)',
+      status: 'ok',
+      checked_at_ms: 1_800_000_000_000,
+      buckets: [
+        { id: 'u', label: 'Session', kind: 'percent_used', quoted_value: '80% used', used_fraction: 0.8 },
+        { id: 'r', label: 'Pool', kind: 'percent_remaining', quoted_value: '80% left', used_fraction: 0.2 },
+        { id: 'd', label: 'Legacy', kind: 'info', quoted_value: 'Disabled', used_fraction: 0.9, disabled: true },
+        { id: 'm', label: 'Credits', kind: 'unmetered', quoted_value: 'Unlimited', used_fraction: 0.1 },
+      ],
+    });
+    assert.ok(parsed);
+    assert.equal(parsed.providerId, 'custom-endpoint-x');
+    assert.equal(parsed.sourceUrl, null);
+    assert.equal(parsed.buckets[2]?.usedFraction, null);
+    assert.equal(parsed.buckets[3]?.usedFraction, null);
+
+    const NOW = 1_800_000_000_000;
+    const mkSnap = (nowMs: number) =>
+      evaluateQuotaRisk(
+        {
+          profiles: [
+            {
+              bucket_key: 'claude:provider:quota',
+              provider: 'claude',
+              surface: 'provider',
+              bucket_id: 'quota',
+              display_name: 'Claude',
+              pool_kind: 'account',
+              stale_after_ms: 600_000,
+              updated_ms: NOW,
+              meta: {
+                provider_quota: {
+                  schema_version: 1,
+                  provider_id: 'claude',
+                  display_name: 'Claude',
+                  sort_order: 10,
+                  plan_label: 'Max',
+                  auth_label: 'OAuth',
+                  source_label: 'Claude OAuth usage API',
+                  status: 'ok',
+                  as_of_ms: NOW,
+                  checked_at_ms: NOW,
+                  buckets: [
+                    {
+                      id: 'five_hour',
+                      label: 'Session',
+                      window_label: '5h',
+                      kind: 'percent_used',
+                      quoted_value: '42% used',
+                      used_fraction: 0.42,
+                      reset_at_ms: NOW + 3_600_000,
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              bucket_key: 'custom-endpoint-x:provider:quota',
+              provider: 'custom-endpoint-x',
+              surface: 'provider',
+              bucket_id: 'quota',
+              display_name: 'Custom Endpoint X',
+              pool_kind: 'account',
+              stale_after_ms: 600_000,
+              updated_ms: NOW,
+              meta: {
+                provider_quota: {
+                  schema_version: 1,
+                  provider_id: 'custom-endpoint-x',
+                  display_name: 'Custom Endpoint X',
+                  sort_order: 5,
+                  auth_label: 'API key',
+                  source_label: 'Status docs',
+                  source_url: 'https://example.com/quota',
+                  status: 'rate_limited',
+                  status_message: 'HTTP 429; showing last known values.',
+                  as_of_ms: NOW - 300_000,
+                  checked_at_ms: NOW,
+                  buckets: [
+                    {
+                      id: 'pool',
+                      label: 'Primary pool',
+                      kind: 'percent_remaining',
+                      quoted_value: '10% left',
+                      quoted_detail: '90% used',
+                      used_fraction: 0.9,
+                    },
+                    {
+                      id: 'local',
+                      label: 'Tokens today',
+                      kind: 'info',
+                      quoted_value: '12,400 tokens',
+                      is_local_usage: true,
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              bucket_key: 'hidden:provider:quota',
+              provider: 'hidden',
+              display_name: 'Hidden',
+              pool_kind: 'account',
+              updated_ms: NOW,
+              meta: {
+                hidden: true,
+                provider_enabled: false,
+                provider_quota: {
+                  provider_id: 'hidden',
+                  display_name: 'Hidden',
+                  status: 'unavailable',
+                  checked_at_ms: NOW,
+                  buckets: [],
+                },
+              },
+            },
+            {
+              // Legacy profile without meta.provider_quota stays excluded from provider cards.
+              bucket_key: 'legacy:account:pro',
+              provider: 'legacy',
+              display_name: 'Legacy',
+              pool_kind: 'account',
+              remaining_fraction: 0.5,
+              updated_ms: NOW,
+            },
+          ],
+        },
+        { nowMs, window: '5m' },
+      );
+
+    const cards = projectProviderQuotaCards(mkSnap(NOW));
+    assert.deepEqual(cards.map((c) => c.providerId), ['custom-endpoint-x', 'claude']);
+    assert.equal(cards[0]!.alertTone, 'danger');
+    assert.equal(cards[0]!.badgeText, 'Rate limited');
+    assert.match(cards[0]!.freshnessText, /Data as of .* · Checked /);
+    // percent_remaining fills by remaining fraction (0.1), while tone tracks used_fraction (0.9 -> danger).
+    assert.ok(Math.abs((cards[0]!.buckets[0]!.fillFraction ?? -1) - 0.1) < 1e-6);
+    assert.equal(cards[0]!.buckets[0]!.tone, 'danger');
+    assert.equal(cards[0]!.buckets[1]!.fillFraction, null);
+    assert.ok(Math.abs((cards[1]!.buckets[0]!.fillFraction ?? -1) - 0.42) < 1e-6);
+    assert.equal(cards[1]!.badgeText, null);
+
+    // Filter tokens.
+    assert.deepEqual(filterProviderQuotaCards(cards, 'provider:claude').map((c) => c.providerId), ['claude']);
+    assert.deepEqual(filterProviderQuotaCards(cards, 'status:rate_limited').map((c) => c.providerId), ['custom-endpoint-x']);
+
+    // Render + zero-churn age patching.
+    interface FakeEl {
+      tag: string; attrs: Record<string, string>; dataset: Record<string, string>;
+      children: FakeEl[]; textContent: string; title: string; tabIndex: number;
+      href?: string; target?: string; rel?: string; min?: number; max?: number; value?: number; tone?: string; label?: string;
+      setAttribute: (k: string, v: string) => void;
+      append: (...ns: FakeEl[]) => void;
+      querySelectorAll: (sel: string) => FakeEl[];
+    }
+    const findAll = (root: FakeEl, part: string): FakeEl[] => {
+      const out: FakeEl[] = [];
+      if (root.attrs['data-part'] === part) out.push(root);
+      for (const c of root.children) out.push(...findAll(c, part));
+      return out;
+    };
+    const mkEl = (tag: string): FakeEl => {
+      const el: FakeEl = {
+        tag, attrs: {}, dataset: {}, children: [], textContent: '', title: '', tabIndex: 0,
+        setAttribute(k, v) { el.attrs[k] = v; },
+        append(...ns) { for (const n of ns) if (n) el.children.push(n); },
+        querySelectorAll(sel) {
+          const m = sel.match(/data-part="([^"]+)"/);
+          return m ? findAll(el, m[1]!) : [];
+        },
+      };
+      return el;
+    };
+    const panel = renderProviderQuotaPanel(
+      { createElement: mkEl } as unknown as Document,
+      cards,
+      { showHeading: true },
+    ) as unknown as FakeEl;
+    assert.equal(findAll(panel, 'provider-card').length, 2);
+    assert.equal(findAll(panel, 'provider-meter').length, 2, 'info/local bucket must render no meter');
+    assert.equal(findAll(panel, 'provider-local-badge')[0]?.textContent, 'Local usage');
+    assert.equal(findAll(panel, 'provider-source-link')[0]?.href, 'https://example.com/quota');
+    assert.equal(findAll(panel, 'provider-source-link')[0]?.rel, 'noopener noreferrer');
+
+    const sig1 = providerQuotaSignature(cards);
+    const cardsLater = projectProviderQuotaCards(mkSnap(NOW + 120_000));
+    const sig2 = providerQuotaSignature(cardsLater);
+    assert.equal(sig1.sig, sig2.sig, 'ticking ages must not alter structural signature');
+    patchProviderQuotaAges(panel as unknown as HTMLElement, sig2);
+    const claudeFresh = findAll(panel, 'provider-freshness').find((e) => e.dataset['providerId'] === 'claude');
+    assert.equal(claudeFresh?.textContent, cardsLater[1]!.freshnessText);
+  });
+});

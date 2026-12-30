@@ -448,4 +448,68 @@ describe('models Direct-Store adapter (Option B)', () => {
       { name: 'AbortError' },
     );
   });
+
+  it('merges quota_summary state-node profiles with quota_profiles rows by newest updated_ms and skips deleted nodes', async () => {
+    const { getModelsViaDirectStore } = await import('../quota_direct_store.ts');
+    const cfg = { stores: [{ id: 'merge-test', url: 'http://127.0.0.1:19999' }], activeStoreId: 'merge-test' };
+    const client = createImpClient({
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/table_revs')) {
+          return jsonRes({ revs: { quota_profiles: 3 } });
+        }
+        return jsonRes({
+          head_seq: 42,
+          result: {
+            Snapshot: {
+              seq: 42,
+              results: [
+                {
+                  TableRows: [
+                    { bucket_key: 'claude:provider:quota', provider: 'claude', updated_ms: 100, display_name: 'Old Claude' },
+                    { bucket_key: 'codex:provider:quota', provider: 'codex', updated_ms: 500, display_name: 'Fresh Codex' },
+                  ],
+                },
+                { Node: null },
+                { Nodes: [] },
+                {
+                  Nodes: [
+                    {
+                      id: 'state:models.quota_summary',
+                      deleted: false,
+                      body: {
+                        profiles: [
+                          { bucket_key: 'claude:provider:quota', provider: 'claude', updated_ms: 300, display_name: 'Fresh Claude' },
+                          { bucket_key: 'codex:provider:quota', provider: 'codex', updated_ms: 200, display_name: 'Stale Codex' },
+                          { bucket_key: 'gemini:provider:quota', provider: 'gemini', updated_ms: 400, display_name: 'Gemini' },
+                        ],
+                      },
+                    },
+                    {
+                      id: 'state:models.quota_summary.deleted',
+                      deleted: true,
+                      body: {
+                        profiles: [
+                          { bucket_key: 'ghost:provider:quota', provider: 'ghost', updated_ms: 999, display_name: 'Ghost' },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+      },
+    });
+    const out = (await getModelsViaDirectStore(client, cfg, '/api/quota/summary?window=5m')) as {
+      quota_profiles: Array<Record<string, unknown>>;
+    };
+    const byKey = new Map(out.quota_profiles.map((p) => [p['bucket_key'], p['display_name']]));
+    assert.equal(byKey.size, 3);
+    assert.equal(byKey.get('claude:provider:quota'), 'Fresh Claude');
+    assert.equal(byKey.get('codex:provider:quota'), 'Fresh Codex');
+    assert.equal(byKey.get('gemini:provider:quota'), 'Gemini');
+    assert.equal(byKey.has('ghost:provider:quota'), false);
+  });
 });

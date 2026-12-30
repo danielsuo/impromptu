@@ -258,6 +258,36 @@ const WINDOW_MS: Record<string, number> = {
   '30d': 2_592_000_000,
 };
 
+const profileUpdatedMs = (r: Record<string, unknown>): number => {
+  const v = r['updated_ms'];
+  return typeof v === 'number' && Number.isFinite(v) ? v : -1;
+};
+
+// Merges primary `quota_profiles` rows with `quota_summary` state-node profiles (which surface
+// sibling `telemetry.db` rows over Direct-Store), keeping the newest `updated_ms` per `bucket_key`.
+function mergeQuotaProfilesByKey(
+  primary: readonly Record<string, unknown>[],
+  summary: readonly Record<string, unknown>[],
+): Record<string, unknown>[] {
+  if (summary.length === 0) return [...primary];
+  const byKey = new Map<string, Record<string, unknown>>();
+  const keyless: Record<string, unknown>[] = [];
+  const ingest = (r: Record<string, unknown>): void => {
+    const key = asStr(r['bucket_key']);
+    if (!key) {
+      keyless.push(r);
+      return;
+    }
+    const prev = byKey.get(key);
+    if (!prev || profileUpdatedMs(r) > profileUpdatedMs(prev)) {
+      byKey.set(key, r);
+    }
+  };
+  for (const r of primary) ingest(r);
+  for (const r of summary) ingest(r);
+  return [...byKey.values(), ...keyless];
+}
+
 export async function getModelsViaDirectStore(
   client: ModelsClientLike,
   cfg: ModelsDirectStoreConfig,
@@ -282,6 +312,7 @@ export async function getModelsViaDirectStore(
               { TableQuery: { table: 'quota_profiles', query: { filters: [], order_by: [], limit: 200 } } },
               { Node: { id: 'policy:store.settings' } },
               { Nodes: { tags: ['quota_profile'], limit: 100 } },
+              { Nodes: { tags: ['quota_summary'], limit: 10 } },
             ],
           },
         },
@@ -298,6 +329,7 @@ export async function getModelsViaDirectStore(
             reads: [
               { Node: { id: 'policy:store.settings' } },
               { Nodes: { tags: ['quota_profile'], limit: 100 } },
+              { Nodes: { tags: ['quota_summary'], limit: 10 } },
             ],
           },
         },
@@ -316,9 +348,20 @@ export async function getModelsViaDirectStore(
     const rows = isObj(results[0]) && Array.isArray(results[0]['TableRows']) ? results[0]['TableRows'] : [];
     const policy = isObj(results[1]) && isObj(results[1]['Node']) ? results[1]['Node'] : null;
     const nodeProfiles = isObj(results[2]) && Array.isArray(results[2]['Nodes']) ? results[2]['Nodes'] : [];
-    const profiles = rows.length > 0
+    const summaryNodes = isObj(results[3]) && Array.isArray(results[3]['Nodes']) ? results[3]['Nodes'] : [];
+    const baseProfiles = rows.length > 0
       ? rows.map(decodeRow).filter((r): r is Record<string, unknown> => r !== null)
       : nodeProfiles.filter((n): n is Record<string, unknown> => isObj(n) && n['deleted'] !== true && isObj(n['body'])).map((n) => n['body'] as Record<string, unknown>);
+    const summaryProfiles: Record<string, unknown>[] = [];
+    for (const n of summaryNodes) {
+      if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;
+      const list = n['body']['profiles'];
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (isObj(item)) summaryProfiles.push(item);
+      }
+    }
+    const profiles = mergeQuotaProfilesByKey(baseProfiles, summaryProfiles);
     const pBody = policy && isObj(policy['body']) ? policy['body'] : {};
     const defaultModel = asStr(pBody['models.default']) || (isObj(pBody['models']) ? asStr(pBody['models']['default']) : '');
     return {

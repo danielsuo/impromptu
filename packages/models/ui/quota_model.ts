@@ -1968,6 +1968,7 @@ export interface QuotaProfileMeta {
   readonly guardrail?: QuotaGuardrail | null;
   readonly metrics5m?: readonly QuotaMetric5m[];
   readonly dial?: QuotaDialSignal | null;
+  readonly providerQuota?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface UsageRowInput {
@@ -2788,7 +2789,7 @@ export function normalizeScopeFilter(_raw: unknown): QuotaScopeFilter {
   return 'shared-slot';
 }
 
-function formatShortDuration(ms: number | null | undefined): string {
+export function formatShortDuration(ms: number | null | undefined): string {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return MISSING_VALUE;
   if (ms < 1000) return '<1s';
   const totalSec = Math.floor(ms / 1000);
@@ -2806,7 +2807,7 @@ function formatShortDuration(ms: number | null | undefined): string {
   return remHr > 0 ? `${days}d ${remHr}h` : `${days}d`;
 }
 
-function formatAgeText(ageMs: number | null, nowMs: number, updatedMs: number): string {
+export function formatAgeText(ageMs: number | null, nowMs: number, updatedMs: number): string {
   if (ageMs === null || updatedMs <= 0) return 'Never sampled';
   if (ageMs < 45_000) return 'Just now';
   if (ageMs < WINDOW_24H_MS) return `${formatShortDuration(ageMs)} ago`;
@@ -7330,6 +7331,7 @@ export function evaluateQuotaRisk(
       ...(guardrail ? { guardrail } : {}),
       ...(rawMetrics5m.length > 0 ? { metrics5m: rawMetrics5m } : {}),
       ...(rawDial ? { dial: rawDial } : {}),
+      ...(isRecord(metaRaw['provider_quota']) ? { providerQuota: metaRaw['provider_quota'] } : {}),
     };
 
     const rawHealth = classifyBucketHealth({
@@ -12144,7 +12146,7 @@ export function createHttpQuotaTransport(opts: HttpQuotaTransportOptions = {}): 
           const ds = await import('./quota_direct_store.js');
           const cfg = await ds.resolveModelsDirectStore(cl, sig);
           if (cfg) {
-            await ds.refreshModelsViaDirectStore(cl, cfg, { storeId: scope.storeId, ...(sig ? { signal: sig } : {}) });
+            await ds.refreshModelsViaDirectStore(cl, cfg, { storeId: scope.storeId, force: true, ...(sig ? { signal: sig } : {}) });
             invalidateClientModelsCache(cl, { scopeKey: scope.key });
             return;
           }

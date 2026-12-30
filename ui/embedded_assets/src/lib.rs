@@ -254,6 +254,7 @@ mod tests {
                 "ui/dist/quota_guardrails.js",
                 "ui/dist/quota_model.js",
                 "ui/dist/quota_pill.js",
+                "ui/dist/quota_providers.js",
                 "ui/dist/quota_query.js",
                 "ui/dist/quota_schema.js",
                 "ui/dist/quota_slots.js",

@@ -7124,4 +7124,217 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
       await cdp.send('Emulation.clearDeviceMetricsOverride');
     }
   });
+
+  it('renders provider-native quota cards (Claude, Codex, Gemini, AGY, OpenCode, custom) in light & dark at 1440x900 and 390x844 with zero overflow', async () => {
+    cdp.consoleErrors.length = 0;
+    cdp.pageErrors.length = 0;
+    const shotDir = process.env['QUOTA_SCREENSHOT_DIR'];
+    if (shotDir) mkdirSync(shotDir, { recursive: true });
+    const saveShot = async (name: string) => {
+      if (!shotDir) return;
+      const s = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as { data: string };
+      writeFileSync(join(shotDir, name), Buffer.from(s.data, 'base64'));
+    };
+    const prevScheme = await cdp.eval<string>(
+      `return document.documentElement.getAttribute('data-scheme') || 'light';`,
+    );
+    try {
+      await cdp.setViewport(1440, 900, false);
+      const initial = await cdp.eval<{
+        cardIds: string[];
+        values: string[];
+        meterCount: number;
+        tabularOk: boolean;
+        slotHidden: boolean;
+        emptyHidden: boolean;
+        unsafeLinks: number;
+        refreshFired: boolean;
+      }>(`
+        const NOW = 1_800_000_000_000;
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const mkProv = (id, name, report) => ({
+          bucket_key: id + ':provider:quota',
+          provider: id,
+          surface: 'provider',
+          bucket_id: 'quota',
+          display_name: name,
+          pool_kind: 'account',
+          stale_after_ms: 600_000,
+          updated_ms: NOW,
+          meta: { provider_quota: { schema_version: 1, provider_id: id, display_name: name, ...report } },
+        });
+        const profiles = [
+          mkProv('claude', 'Claude', {
+            sort_order: 10, plan_label: 'Max', auth_label: 'OAuth',
+            source_label: 'Claude OAuth usage API', status: 'ok',
+            as_of_ms: NOW - 15_000, checked_at_ms: NOW - 15_000,
+            buckets: [
+              { id: 'five_hour', label: 'Current session', window_label: '5h', kind: 'percent_used', quoted_value: '42% used', used_fraction: 0.42, reset_at_ms: NOW + 7_800_000 },
+              { id: 'seven_day', label: 'Weekly (all models)', window_label: '7d', kind: 'percent_used', quoted_value: '78% used', used_fraction: 0.78, reset_at_ms: NOW + 345_600_000 },
+              { id: 'seven_day_sonnet', label: 'Weekly (Sonnet)', window_label: '7d', kind: 'percent_used', quoted_value: '19% used', used_fraction: 0.19, reset_at_ms: NOW + 345_600_000 },
+              { id: 'extra_usage', label: 'Extra usage', window_label: 'Monthly', kind: 'credits', quoted_value: '$12.50 / $50.00', quoted_detail: '25% used', used_fraction: 0.25 },
+            ],
+          }),
+          mkProv('codex', 'Codex', {
+            sort_order: 20, plan_label: 'Pro', auth_label: 'ChatGPT OAuth',
+            source_label: 'Codex usage API', status: 'ok',
+            as_of_ms: NOW - 20_000, checked_at_ms: NOW - 20_000,
+            buckets: [
+              { id: 'primary', label: '5h limit', window_label: '5h', kind: 'percent_remaining', quoted_value: '80% left', quoted_detail: '20% used', used_fraction: 0.20, reset_at_ms: NOW + 10_800_000 },
+              { id: 'secondary', label: 'Weekly limit', window_label: '7d', kind: 'percent_remaining', quoted_value: '35% left', quoted_detail: '65% used', used_fraction: 0.65, reset_at_ms: NOW + 432_000_000 },
+              { id: 'credits', label: 'Credits', kind: 'credits', quoted_value: '142.5 credits' },
+            ],
+          }),
+          mkProv('gemini', 'Gemini', {
+            sort_order: 30, auth_label: 'CLI OAuth',
+            source_label: 'Gemini quota', status: 'ok',
+            as_of_ms: NOW - 25_000, checked_at_ms: NOW - 25_000,
+            buckets: [
+              { id: 'pro', label: 'gemini-2.5-pro', window_label: '24h', kind: 'percent_remaining', quoted_value: '64% remaining', quoted_detail: '640 requests', used_fraction: 0.36, reset_at_ms: NOW + 21_600_000 },
+              { id: 'flash', label: 'gemini-2.5-flash', window_label: '24h', kind: 'percent_remaining', quoted_value: '95% remaining', used_fraction: 0.05, reset_at_ms: NOW + 21_600_000 },
+            ],
+          }),
+          mkProv('agy', 'AGY', {
+            sort_order: 40, auth_label: 'CLI login',
+            source_label: 'AGY ACP /usage', status: 'ok',
+            as_of_ms: NOW - 30_000, checked_at_ms: NOW - 30_000,
+            buckets: [
+              { id: 'core_5h', group: 'Core Models', label: '5-hour pool', kind: 'percent_remaining', quoted_value: '84% remaining', used_fraction: 0.16, reset_at_ms: NOW + 14_400_000 },
+              { id: 'core_legacy', group: 'Core Models', label: 'Legacy model', kind: 'info', quoted_value: 'Disabled', disabled: true },
+            ],
+          }),
+          mkProv('opencode', 'OpenCode', {
+            sort_order: 50, auth_label: 'CLI login',
+            source_label: 'OpenCode ACP', status: 'unsupported',
+            status_message: 'OpenCode does not expose an ACP quota/status endpoint; check your upstream model provider quota.',
+            checked_at_ms: NOW - 30_000, buckets: [],
+          }),
+          mkProv('custom-gateway', 'Custom Gateway', {
+            sort_order: 60, plan_label: 'Team', auth_label: 'API key',
+            source_label: 'Gateway headers', source_url: 'javascript:alert(1)',
+            status: 'rate_limited',
+            status_message: 'Rate limited (HTTP 429). Showing last known quota.',
+            as_of_ms: NOW - 420_000, checked_at_ms: NOW - 10_000,
+            buckets: [
+              { id: 'rpm', label: 'Requests', window_label: '1m', kind: 'rate_limit', quoted_value: '80 / 1,000 RPM left', quoted_detail: '92% used', used_fraction: 0.92, meter_fraction: 0.08, reset_at_ms: NOW + 45_000 },
+              { id: 'local', label: 'Observed today', kind: 'info', quoted_value: '18,400 tokens', is_local_usage: true },
+            ],
+          }),
+        ];
+        globalThis.__qProvProfiles = profiles;
+        const shell = document.createElement('div');
+        shell.id = '__q-prov-shell';
+        shell.style.cssText = 'position:fixed;inset:0;z-index:999;background:var(--imp-bg);display:flex;flex-direction:column;';
+        const pane = document.createElement('div');
+        pane.style.cssText = 'flex:1 1 auto;min-block-size:0;min-inline-size:0;overflow:auto;';
+        shell.append(pane);
+        document.body.append(shell);
+        const view = document.createElement('imp-models-quota-view');
+        let refreshFired = false;
+        view.addEventListener('imp-quota-refresh', () => { refreshFired = true; });
+        pane.append(view);
+        view.setData({ profiles }, { nowMs: NOW, window: '5m' });
+        for (let i = 0; i < 60 && !view.querySelector('[data-part="provider-card"]'); i++) await raf2();
+        view.querySelector('[data-part="refresh"]')?.click();
+        await raf2();
+        const valEls = [...view.querySelectorAll('[data-part="provider-bucket-value"]')];
+        return {
+          cardIds: [...view.querySelectorAll('[data-part="provider-card"]')].map((c) => c.dataset.providerId),
+          values: valEls.map((e) => e.textContent),
+          meterCount: view.querySelectorAll('[data-part="provider-meter"]').length,
+          tabularOk: valEls.length > 0 && valEls.every((e) => getComputedStyle(e).fontVariantNumeric.includes('tabular-nums')),
+          slotHidden: Boolean(view.querySelector('[data-part="slot-panel-wrap"]')?.hidden),
+          emptyHidden: Boolean(view.querySelector('[data-part="tab-empty"]')?.hidden),
+          unsafeLinks: [...view.querySelectorAll('a[href]')].filter((a) => a.getAttribute('href')?.startsWith('javascript:')).length,
+          refreshFired,
+        };
+      `);
+      assert.deepEqual(initial.cardIds, ['claude', 'codex', 'gemini', 'agy', 'opencode', 'custom-gateway']);
+      assert.ok(initial.values.includes('42% used'));
+      assert.ok(initial.values.includes('80% left'));
+      assert.ok(initial.values.includes('64% remaining'));
+      assert.ok(initial.values.includes('84% remaining'));
+      assert.ok(initial.values.includes('142.5 credits'));
+      assert.ok(initial.values.includes('Disabled'));
+      assert.ok(initial.values.includes('80 / 1,000 RPM left'));
+      assert.equal(initial.meterCount, 10, 'only buckets with a bounded fraction render <imp-meter>');
+      assert.equal(initial.tabularOk, true, 'quoted values must use tabular-nums');
+      assert.equal(initial.slotHidden, true);
+      assert.equal(initial.emptyHidden, true);
+      assert.equal(initial.unsafeLinks, 0);
+      assert.equal(initial.refreshFired, true);
+
+      const schemeBg: Record<string, string> = {};
+      for (const scheme of ['light', 'dark'] as const) {
+        await cdp.eval(`
+          globalThis.__test?.setUserPrefs?.({ scheme: '${scheme}', contrast: 'normal' });
+          document.documentElement.setAttribute('data-scheme', '${scheme}');
+          document.documentElement.style.colorScheme = '${scheme}';
+        `);
+        for (const [w, h, mobile] of [[1440, 900, false], [390, 844, true]] as const) {
+          await cdp.setViewport(w, h, mobile);
+          const check = await cdp.eval<{ viewOv: number; docOv: number; maxCardOv: number; cardBg: string; cols: number }>(`
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const view = document.querySelector('#__q-prov-shell imp-models-quota-view');
+            const card = view?.querySelector('[data-part="provider-card"]');
+            const grid = view?.querySelector('[data-part="provider-grid"]');
+            const viewOv = view ? view.scrollWidth - view.clientWidth : 0;
+            const docOv = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+            const maxCardOv = Math.max(0, ...[...document.querySelectorAll('#__q-prov-shell [data-part="provider-card"]')].map((c) => c.scrollWidth - c.clientWidth));
+            const cols = grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\\s+/).length : 0;
+            return { viewOv, docOv, maxCardOv, cardBg: card ? getComputedStyle(card).backgroundColor : '', cols };
+          `);
+          assert.ok(check.viewOv <= 0, `${scheme} view overflow at ${w}x${h}: ${check.viewOv}px`);
+          assert.ok(check.docOv <= 0, `${scheme} doc overflow at ${w}x${h}: ${check.docOv}px`);
+          assert.ok(check.maxCardOv <= 0, `${scheme} card overflow at ${w}x${h}: ${check.maxCardOv}px`);
+          assert.equal(check.cols, w === 1440 ? 2 : 1, `${scheme} grid cols at ${w}x${h}`);
+          if (w === 1440) schemeBg[scheme] = check.cardBg;
+          await saveShot(`provider-quota-${w}x${h}-${scheme}.png`);
+        }
+      }
+      assert.notEqual(schemeBg['light'], schemeBg['dark'], 'light and dark card surfaces must differ');
+
+      // Coexistence with shared-slot bucket shows both panels cleanly.
+      await cdp.setViewport(1440, 900, false);
+      const coexist = await cdp.eval<{ provCount: number; slotVisible: boolean; heading: string }>(`
+        const NOW = 1_800_000_000_000;
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const view = document.querySelector('#__q-prov-shell imp-models-quota-view');
+        view.setData({
+          profiles: [
+            ...globalThis.__qProvProfiles,
+            {
+              bucket_key: 'slot:shared-slot-1',
+              bucket_id: 'shared-slot-1',
+              provider: 'pool',
+              display_name: 'Shared Slot 1',
+              pool_kind: 'shared_pool',
+              updated_ms: NOW,
+              meta: { slot_id: 'shared-slot-1', capacity_slots_total: 128, capacity_slots_used: 32, capacity_slots_ours: 4 },
+            },
+          ],
+        }, { nowMs: NOW, window: '5m' });
+        await raf2();
+        return {
+          provCount: view.querySelectorAll('[data-part="provider-card"]').length,
+          slotVisible: !view.querySelector('[data-part="slot-panel-wrap"]')?.hidden,
+          heading: view.querySelector('[data-part="provider-section-title"]')?.textContent ?? '',
+        };
+      `);
+      assert.equal(coexist.provCount, 6);
+      assert.equal(coexist.slotVisible, true);
+      assert.equal(coexist.heading, 'Providers');
+      assert.deepEqual(cdp.consoleErrors, []);
+      assert.deepEqual(cdp.pageErrors, []);
+    } finally {
+      await cdp.eval(`
+        delete globalThis.__qProvProfiles;
+        document.getElementById('__q-prov-shell')?.remove();
+        globalThis.__test?.setUserPrefs?.({ scheme: '${prevScheme}', contrast: 'normal' });
+        document.documentElement.setAttribute('data-scheme', '${prevScheme}');
+        document.documentElement.style.colorScheme = '${prevScheme}';
+      `).catch(() => {});
+      await cdp.send('Emulation.clearDeviceMetricsOverride');
+    }
+  });
 });

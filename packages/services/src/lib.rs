@@ -23,6 +23,7 @@ pub mod plugin_config;
 pub mod plugin_host;
 pub mod plugin_setup;
 pub mod policy;
+pub mod provider_quota;
 pub mod rbac;
 pub mod rpc {
     //! Canonical `ui/prompt` RPC contract types owned by `packages/services`.

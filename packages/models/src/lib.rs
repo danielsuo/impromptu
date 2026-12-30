@@ -73,12 +73,13 @@ pub use catalog::{
     QUOTA_UPDATED_EVENT, USAGE_META_KEY,
 };
 pub use command_handlers::{
-    commit_models_and_quota_summary_nodes, register_models_command_handlers, ModelsCommandContext,
-    ModelsCommandError, ModelsListHandler, ModelsListParams, ModelsQuotaStatusHandler,
-    ModelsQuotaStatusParams, ModelsRefreshBackend, ModelsRefreshBackendOutcome,
-    ModelsRefreshHandler, ModelsRefreshParams, ModelsSummaryCommit, ProviderRefreshFailure,
-    MODELS_CATALOG_SUMMARY_STATE_KEY, MODELS_QUOTA_SUMMARY_STATE_KEY, OP_MODELS_LIST,
-    OP_MODELS_QUOTA_STATUS, OP_MODELS_REFRESH,
+    commit_models_and_quota_summary_nodes, extra_models_refresh_backends,
+    register_extra_models_refresh_backend, register_models_command_handlers,
+    CompositeModelsRefreshBackend, ModelsCommandContext, ModelsCommandError, ModelsListHandler,
+    ModelsListParams, ModelsQuotaStatusHandler, ModelsQuotaStatusParams, ModelsRefreshBackend,
+    ModelsRefreshBackendOutcome, ModelsRefreshHandler, ModelsRefreshParams, ModelsSummaryCommit,
+    ProviderRefreshFailure, MODELS_CATALOG_SUMMARY_STATE_KEY, MODELS_QUOTA_SUMMARY_STATE_KEY,
+    OP_MODELS_LIST, OP_MODELS_QUOTA_STATUS, OP_MODELS_REFRESH,
 };
 pub use models::{
     active_models_snapshot, effective_model_health, ensure_model_tables,
@@ -103,10 +104,11 @@ pub use quota_scope::{
 pub use wire::{
     canonical_quota_bucket_key, snapshots_from_profile, BillingScope, CapabilityValue,
     DerivationKind, GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness, OverflowPolicy,
-    PoolHealthSignals, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaScope, QuotaSnapshot,
+    PoolHealthSignals, ProviderQuotaBucket, ProviderQuotaBucketKind, ProviderQuotaReport,
+    ProviderQuotaStatus, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaScope, QuotaSnapshot,
     QuotaWindow, RateAxisLimit, RateLimitSource, SharingScope, UnavailableReason, UnmeteredReason,
     UsageAttribution, COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
-    QUOTA_SNAPSHOT_RETENTION_MS,
+    PROVIDER_QUOTA_META_KEY, PROVIDER_QUOTA_SCHEMA_VERSION, QUOTA_SNAPSHOT_RETENTION_MS,
 };
 
 /// Canonical manifest name of the `models` plugin bundle.

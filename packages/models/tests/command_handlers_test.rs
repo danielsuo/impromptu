@@ -14,10 +14,12 @@ use impromptu_store::{
     CommandProcessOutcome, StoreCommandLeaseBackend,
 };
 use impromptu_models::{
-    register_models_command_handlers, write_shared_quota_mark, CatalogDelta, CatalogModelEntry,
+    register_extra_models_refresh_backend, register_models_command_handlers,
+    write_shared_quota_mark, CatalogDelta, CatalogModelEntry, CompositeModelsRefreshBackend,
     ModelsCommandContext, ModelsCommandError, ModelsRefreshBackend, ModelsRefreshBackendOutcome,
+    ProviderQuotaBucket, ProviderQuotaBucketKind, ProviderQuotaReport, ProviderQuotaStatus,
     ProviderRefreshFailure, QuotaConstraint, QuotaMark, QuotaPoolKind, QuotaProfile,
-    QUOTA_REFRESH_FAILED_EVENT, QUOTA_UPDATED_EVENT,
+    QUOTA_REFRESH_FAILED_EVENT, QUOTA_REFRESH_STARTED_EVENT, QUOTA_UPDATED_EVENT,
 };
 use impromptu_store::{in_memory_store, ProtectedWrites, Store};
 use serde_json::{json, Value};
@@ -535,4 +537,118 @@ async fn models_refresh_handles_provider_failures_without_panic_or_secret_leaks(
         matches!(out, CommandProcessOutcome::Failed { ref code, .. } if code == E_INVALID_COMMAND),
         "{out:?}"
     );
+}
+
+#[tokio::test]
+async fn composite_refresh_emits_started_isolates_errors_and_roundtrips_provider_quota_report() {
+    let mut delta = sample_delta("custom-endpoint", "custom-1", true, 0.72);
+    let report = ProviderQuotaReport {
+        provider_id: "custom-endpoint".into(),
+        display_name: "Custom Endpoint".into(),
+        sort_order: Some(5),
+        plan_label: Some("Enterprise".into()),
+        auth_label: Some("OAuth".into()),
+        source_label: Some("Endpoint API".into()),
+        source_url: Some("javascript:alert(1)".into()),
+        status: ProviderQuotaStatus::Ok,
+        as_of_ms: Some(1_800_000_000_000),
+        checked_at_ms: 1_800_000_000_000,
+        buckets: vec![
+            ProviderQuotaBucket {
+                id: "win_5h".into(),
+                label: "5-hour window".into(),
+                window_label: Some("5h".into()),
+                kind: ProviderQuotaBucketKind::PercentRemaining,
+                quoted_value: "72% remaining".into(),
+                used_fraction: Some(0.28),
+                ..Default::default()
+            },
+            ProviderQuotaBucket {
+                id: "info_row".into(),
+                label: "Legacy".into(),
+                kind: ProviderQuotaBucketKind::Info,
+                quoted_value: "Disabled".into(),
+                used_fraction: Some(0.9),
+                disabled: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    report
+        .attach_to_profile(&mut delta.quota_profiles[0])
+        .expect("attach report");
+    let decoded = ProviderQuotaReport::from_profile(&delta.quota_profiles[0])
+        .expect("decode")
+        .expect("present");
+    assert_eq!(decoded.provider_id, "custom-endpoint");
+    assert_eq!(decoded.source_url, None, "non-https URL must be dropped");
+    assert!((decoded.buckets[0].effective_meter_fraction().unwrap() - 0.72).abs() < 1e-6);
+    assert_eq!(decoded.buckets[1].effective_meter_fraction(), None);
+    let mut bad_meta_profile = delta.quota_profiles[0].clone();
+    bad_meta_profile.meta = Some(json!("not-an-object"));
+    assert!(report.attach_to_profile(&mut bad_meta_profile).is_err());
+    assert_eq!(bad_meta_profile.meta, Some(json!("not-an-object")));
+
+    // Composite backend fans out, isolates & redacts failing backend, and emits started -> updated.
+    let ok_backend: Arc<dyn ModelsRefreshBackend> =
+        MockModelsBackend::new(BackendMode::Success(delta));
+    let bad_backend: Arc<dyn ModelsRefreshBackend> =
+        MockModelsBackend::new(BackendMode::Fatal {
+            message: format!("boom {LEAKED_BEARER}"),
+            retryable: true,
+        });
+    let composite: Arc<dyn ModelsRefreshBackend> = Arc::new(CompositeModelsRefreshBackend::new(
+        vec![ok_backend, bad_backend],
+    ));
+
+    let store = in_memory_store();
+    let exec = setup_executor(store.clone(), Some(composite));
+    let (out, node) = run_cmd(
+        &store,
+        &exec,
+        "cmd:m-composite",
+        "models.refresh",
+        DoorClass::TwoWay,
+        json!({ "force": true }),
+    )
+    .await;
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    let res = node.result.expect("result");
+    assert_eq!(res["partial_failure"], true);
+    let res_str = serde_json::to_string(&res).unwrap();
+    assert!(!res_str.contains("sk-test-super-secret-token-99999"), "{res_str}");
+
+    let events = store
+        .events_query(EventQuery {
+            since_seq: 0,
+            any_of: vec![EventFilter {
+                kinds: vec![
+                    QUOTA_REFRESH_STARTED_EVENT.into(),
+                    QUOTA_UPDATED_EVENT.into(),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .expect("events");
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    let started_idx = kinds
+        .iter()
+        .position(|&k| k == QUOTA_REFRESH_STARTED_EVENT)
+        .unwrap_or_else(|| panic!("missing started event in {kinds:?}"));
+    let updated_idx = kinds
+        .iter()
+        .position(|&k| k == QUOTA_UPDATED_EVENT)
+        .unwrap_or_else(|| panic!("missing updated event in {kinds:?}"));
+    assert!(started_idx < updated_idx, "expected started before updated: {kinds:?}");
+
+    // Dedup check on register_extra_models_refresh_backend.
+    let extra: Arc<dyn ModelsRefreshBackend> = MockModelsBackend::new(
+        BackendMode::Success(sample_delta("extra-p", "m1", true, 0.5)),
+    );
+    let before = impromptu_models::extra_models_refresh_backends().len();
+    register_extra_models_refresh_backend(Arc::clone(&extra));
+    register_extra_models_refresh_backend(Arc::clone(&extra));
+    assert_eq!(impromptu_models::extra_models_refresh_backends().len(), before + 1);
 }
