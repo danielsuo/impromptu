@@ -3663,11 +3663,11 @@ async fn collect_task_non_human_reviewer_wait_tags(task: &Node, sf: &StateFn) ->
     tags.into_iter().collect()
 }
 
-fn is_external_store_origin_tags(tags: &[String]) -> bool {
+pub(crate) fn is_external_store_origin_tags(tags: &[String]) -> bool {
     tags.iter().any(|t| t.trim().eq_ignore_ascii_case("origin:external_store"))
 }
 
-fn is_protected_root_grant_label(label: &str, valid_roots: &[&str]) -> bool {
+pub(crate) fn is_protected_root_grant_label(label: &str, valid_roots: &[&str]) -> bool {
     if valid_roots.is_empty() {
         return false;
     }
@@ -3797,6 +3797,24 @@ fn grant_covers(live: &ParsedPolicyGrant, want: &ParsedPolicyGrant) -> bool {
         && want.roots.iter().all(|r| live.roots.contains(r))
 }
 
+fn policy_grant_message_candidates(dec: &Node, spec: &ParsedPolicyGrant) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for raw in [
+        Some(spec.origin_message_id.as_str()),
+        dec.body.pointer("/metadata/message_id").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(id) = strip_node_handle(raw) {
+            if id != dec.id {
+                out.insert(id);
+            }
+        }
+    }
+    out
+}
+
 fn build_decision_applied_ops(
     dec: &Node,
     actor: &str,
@@ -3877,8 +3895,9 @@ fn plan_clear_exact_waits_sync(
 /// verifies the matching grant is live in `policy:flywheel.protected_root_approvals` (otherwise
 /// returning an error and leaving `decision_id` `answered`), clears **only** the matching
 /// `waiting:external:*` grant wait on `task_id` (preserving unrelated `waiting:external:*` and
-/// `waiting:*` tags), clears matching human decision waits on `origin_message_id` when linked to
-/// `decision_id`, writes `inbox --resolves--> node:<task_id>`, and advances `answered -> resolved`
+/// `waiting:*` tags), clears matching human decision waits on the deduplicated
+/// `{origin_message_id, metadata.message_id}` messages when linked to `decision_id`, writes
+/// `inbox --resolves--> node:<task_id>`, and advances `answered -> resolved`
 /// (`decision.applied`). Returns `Ok(true)` when a commit ran, `Ok(false)` on idempotent no-op.
 pub fn apply_policy_grant_follow_up(
     store: &dyn StoreBackend,
@@ -3951,21 +3970,26 @@ pub fn apply_policy_grant_follow_up(
         )?;
         plan.push_node_ops(&task, task_ops);
     }
-    if let Some(msg) = store
-        .node_get(&spec.origin_message_id)?
-        .filter(|n| !n.deleted && n.has_tag(MESSAGE_TAG))
-    {
-        let linked = non_empty_str(&msg.body, "decision_id").and_then(strip_node_handle);
-        if linked.as_deref() == Some(dec.id.as_str()) {
-            let msg_ops = plan_clear_exact_waits_sync(
-                store,
-                &msg,
-                &actor,
-                &actor,
-                WAIT_REASON_DECIDED,
-                is_human_wait_tag,
-            )?;
-            plan.push_node_ops(&msg, msg_ops);
+    for msg_id in policy_grant_message_candidates(&dec, &spec) {
+        if plan.seen_ids.contains(&msg_id) {
+            continue;
+        }
+        if let Some(msg) = store
+            .node_get(&msg_id)?
+            .filter(|n| !n.deleted && n.has_tag(MESSAGE_TAG))
+        {
+            let linked = non_empty_str(&msg.body, "decision_id").and_then(strip_node_handle);
+            if linked.as_deref() == Some(dec.id.as_str()) {
+                let msg_ops = plan_clear_exact_waits_sync(
+                    store,
+                    &msg,
+                    &actor,
+                    &actor,
+                    WAIT_REASON_DECIDED,
+                    is_human_wait_tag,
+                )?;
+                plan.push_node_ops(&msg, msg_ops);
+            }
         }
     }
     let mut dec_ops = Vec::new();
@@ -4075,22 +4099,50 @@ async fn reconcile_policy_grant_after_commit(
                 )
                 .await?;
             }
-            if let Some(msg) = read_node(sf, &spec.origin_message_id)
-                .await?
-                .filter(|m| !m.deleted && m.has_tag(MESSAGE_TAG))
-            {
-                let linked = non_empty_str(&msg.body, "decision_id").and_then(strip_node_handle);
-                if linked.as_deref() == Some(dec.id.as_str()) {
-                    let msg_ops = plan_clear_waits_ops(
-                        &msg,
-                        sf,
-                        resolved_by,
-                        WAIT_REASON_DECIDED,
-                        WaitClearScope::AllHumans,
-                        true,
-                    )
-                    .await?;
-                    plan.push_node_ops(&msg, msg_ops);
+            let clear_linked_msgs = (matches!(st.as_str(), "answered" | "resolved")
+                && option_matches)
+                || matches!(st.as_str(), "open" | "clarifying");
+            if clear_linked_msgs {
+                let meta_msg_id = dec
+                    .body
+                    .pointer("/metadata/message_id")
+                    .and_then(Value::as_str)
+                    .and_then(strip_node_handle);
+                for msg_id in policy_grant_message_candidates(&dec, &spec) {
+                    if plan.seen_ids.contains(&msg_id) {
+                        continue;
+                    }
+                    if meta_msg_id.as_deref() == Some(msg_id.as_str()) {
+                        append_linked_decision_message_clear(
+                            &dec,
+                            sf,
+                            resolved_by,
+                            WAIT_REASON_DECIDED,
+                            WaitClearScope::AllHumans,
+                            &mut plan,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    if let Some(msg) = read_node(sf, &msg_id)
+                        .await?
+                        .filter(|m| !m.deleted && m.has_tag(MESSAGE_TAG))
+                    {
+                        let linked =
+                            non_empty_str(&msg.body, "decision_id").and_then(strip_node_handle);
+                        if linked.as_deref() == Some(dec.id.as_str()) {
+                            let msg_ops = plan_clear_waits_ops(
+                                &msg,
+                                sf,
+                                resolved_by,
+                                WAIT_REASON_DECIDED,
+                                WaitClearScope::AllHumans,
+                                true,
+                            )
+                            .await?;
+                            plan.push_node_ops(&msg, msg_ops);
+                        }
+                    }
                 }
             }
         }

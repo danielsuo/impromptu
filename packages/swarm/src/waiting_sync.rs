@@ -6,7 +6,7 @@ use crate::activity::normalize_node_ref;
 use crate::actors::{actor_get, canonical_actor_id, strip_agent_prefix, TAG_ACTOR};
 use crate::conversation::{
     is_reply_edge_kind, is_valid_thread_parent, reply_in_store, walk_to_thread_root, ReplyReq,
-    BRANCH_TAG, MAX_THREAD_ROOT_HOPS, REPLY_PARENT_BODY_KEYS,
+    BRANCH_TAG, MAX_THREAD_ROOT_HOPS, MESSAGE_TAG, REPLY_PARENT_BODY_KEYS,
 };
 use crate::edges::{
     EDGE_KIND_DERIVED_FROM, EDGE_KIND_STEP_OF, EDGE_KIND_SUBTASK_OF, MAIN_CHANNEL, TAG_GOAL,
@@ -20,20 +20,20 @@ use crate::task_shepherd::{
 use crate::store_util::{has_tag, read_edges, read_node, read_nodes, read_state_typed, status_of};
 use crate::waiting::{
     authorize_waiting_mutation, collect_waiting_tags, extract_explicit_human_target_from_body,
-    infer_default_human_attention, is_human_or_privileged_role_target, is_human_wait_tag,
-    is_human_wait_view, is_inactive_work_node, is_multi_user_state, is_multi_user_store,
-    is_wait_message_node, is_waiting_tag, list_active_waits, load_waiting_tag_sources,
-    node_should_clear_waits, node_wait_requester, plan_attention_tag_ops, project_waiting_on,
-    set_waiting_on_typed, wait_target_for_actor, ActiveWaitNodeKind, ActiveWaitsSnapshot,
-    AttentionReason, SetWaitingOnReq, WaitEventCtx, WaitTagDelta, WaitTarget, WaitTargetKind,
-    WaitTargetView, WaitingError, EDGE_KIND_AWAITS, MULTI_USER_ADMIN_WAIT_TAG,
-    MULTI_USER_FALLBACK_WAIT_TAG,
-    MULTI_USER_FALLBACK_WAIT_TARGET, WAITING_TAG_PREFIX, WAIT_REASON_CLEARED, WAIT_REASON_CLOSED,
-    WAIT_REASON_REPLIED,
+    infer_default_human_attention, is_external_store_origin_tags,
+    is_human_or_privileged_role_target, is_human_wait_tag, is_human_wait_view,
+    is_inactive_work_node, is_multi_user_state, is_multi_user_store,
+    is_protected_root_grant_label, is_wait_message_node, is_waiting_tag, list_active_waits,
+    load_waiting_tag_sources, node_should_clear_waits, node_wait_requester, non_empty_str,
+    plan_attention_tag_ops, project_waiting_on, set_waiting_on_typed, wait_target_for_actor,
+    ActiveWaitNodeKind, ActiveWaitsSnapshot, AttentionReason, SetWaitingOnReq, WaitEventCtx,
+    WaitTagDelta, WaitTarget, WaitTargetKind, WaitTargetView, WaitingError, EDGE_KIND_AWAITS,
+    MULTI_USER_ADMIN_WAIT_TAG, MULTI_USER_FALLBACK_WAIT_TAG, MULTI_USER_FALLBACK_WAIT_TARGET,
+    WAITING_TAG_PREFIX, WAIT_REASON_CLEARED, WAIT_REASON_CLOSED, WAIT_REASON_REPLIED,
 };
 use impromptu_core::state::{
     canonical_caller_principal, is_agent_principal, is_human_principal, is_store_principal,
-    opt_trimmed, Caller, CommitOp, Edge, Handle, Node, NodeQuery, NodeTagEntry,
+    opt_trimmed, validate_id, Caller, CommitOp, Edge, Handle, Node, NodeQuery, NodeTagEntry,
     Precondition, StoreEvent, StoreRead, StoreReadResult, DEFAULT_HUMAN_PRINCIPAL,
     MAX_SNAPSHOT_READS, STORE_PRINCIPAL,
 };
@@ -54,6 +54,9 @@ pub const MAX_REPLY_DECISION_OPTION_CHARS: usize = 160;
 /// Maximum trimmed Unicode scalar count for an agent `store_reply` body carrying a human
 /// `waiting_on` target, keeping human-wait asks scannable without scrolling.
 pub const MAX_HUMAN_WAIT_REPLY_CHARS: usize = 1_500;
+/// Maximum UTF-8 byte length for [`ReplyPolicyGrant::reason`] (matches
+/// `packages/services::PolicyGrantSpec`).
+const MAX_POLICY_GRANT_REASON_BYTES: usize = 512;
 
 /// Reversibility classification for a [`ReplyDecisionOption`] (wire-compatible with
 /// `packages/services::decision::DecisionDoor`).
@@ -104,6 +107,45 @@ pub struct ReplyDecisionOption {
     pub what_happens_next: Option<String>,
     #[serde(default)]
     pub door: ReplyDecisionDoor,
+}
+
+/// Protected repository root governed by `policy:flywheel.protected_root_approvals`
+/// (wire-compatible with `packages/services::rbac::ProtectedRoot`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyProtectedRoot {
+    Core,
+    Imp,
+}
+
+impl ReplyProtectedRoot {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Imp => "imp",
+        }
+    }
+}
+
+/// Typed protected-root grant request emitted at `body.metadata.policy_grant` on a canonical
+/// `decision:v1` node (wire-compatible with `packages/services::PolicyGrantSpec`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyPolicyGrant {
+    pub task_id: String,
+    pub origin_message_id: String,
+    pub roots: Vec<ReplyProtectedRoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional `options[].id` pinning which `one_way` option authorizes this grant.
+    /// Required unless `options` contains exactly one `one_way` option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+    /// Optional bare external wait target (e.g. `"external:core-root-grant"`) cleared in step 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_target: Option<String>,
 }
 
 fn de_reply_decision_options<'de, D>(
@@ -196,6 +238,10 @@ pub struct ReplyDecision {
     /// `recommendation_rationale` (never falls back to `options[0]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<String>,
+    /// Optional typed protected-root grant request emitted at `body.metadata.policy_grant`
+    /// (never option-only) for the two-step RBAC-preserving approval flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_grant: Option<ReplyPolicyGrant>,
 }
 
 fn is_uuid_token(s: &str) -> bool {
@@ -300,6 +346,177 @@ fn validate_opt_reply_decision_text(
         return Ok(None);
     }
     validate_reply_decision_text(field, trimmed, MAX_REPLY_DECISION_TEXT_CHARS).map(Some)
+}
+
+fn validate_exact_policy_grant_id(field: &str, raw: &str) -> Result<(), String> {
+    if raw != raw.trim() {
+        return Err(format!("{field} '{raw}' must not have leading or trailing whitespace"));
+    }
+    validate_id(field, raw)?;
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '*' | '?' | '[' | ']'))
+    {
+        return Err(format!(
+            "{field} '{raw}' must not contain wildcards or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_reply_policy_grant(
+    grant: ReplyPolicyGrant,
+    options: &[ReplyDecisionOption],
+) -> Result<ReplyPolicyGrant, StoreError> {
+    validate_exact_policy_grant_id("task_id", &grant.task_id).map_err(StoreError::BadRequest)?;
+    validate_exact_policy_grant_id("origin_message_id", &grant.origin_message_id)
+        .map_err(StoreError::BadRequest)?;
+    if grant.roots.is_empty() {
+        return Err(StoreError::BadRequest(format!(
+            "policy_grant for '{}' must specify at least one protected root",
+            grant.task_id
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for root in &grant.roots {
+        if !seen.insert(*root) {
+            return Err(StoreError::BadRequest(format!(
+                "policy_grant for '{}' contains duplicate root '{}'",
+                grant.task_id,
+                root.as_str()
+            )));
+        }
+    }
+    if grant
+        .reason
+        .as_ref()
+        .is_some_and(|r| r.len() > MAX_POLICY_GRANT_REASON_BYTES)
+    {
+        return Err(StoreError::BadRequest(format!(
+            "policy_grant for '{}' reason exceeds {MAX_POLICY_GRANT_REASON_BYTES} bytes",
+            grant.task_id
+        )));
+    }
+    match grant.option_id.as_deref() {
+        Some(oid) => {
+            if oid.trim().is_empty() {
+                return Err(StoreError::BadRequest(
+                    "policy_grant option_id must not be empty".into(),
+                ));
+            }
+            if oid != oid.trim() {
+                return Err(StoreError::BadRequest(format!(
+                    "policy_grant option_id '{oid}' must not have leading or trailing whitespace"
+                )));
+            }
+            let Some(opt) = options.iter().find(|o| o.id == oid) else {
+                let valid: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
+                return Err(StoreError::BadRequest(format!(
+                    "policy_grant option_id '{oid}' does not match any option id in {valid:?}"
+                )));
+            };
+            if opt.door != ReplyDecisionDoor::OneWay {
+                return Err(StoreError::BadRequest(format!(
+                    "policy_grant option_id '{oid}' must reference an option with door = 'one_way'"
+                )));
+            }
+        }
+        None => {
+            let one_way_count = options
+                .iter()
+                .filter(|o| o.door == ReplyDecisionDoor::OneWay)
+                .count();
+            if one_way_count != 1 {
+                return Err(StoreError::BadRequest(format!(
+                    "policy_grant requires option_id unless decision.options has exactly one 'one_way' option (found {one_way_count})"
+                )));
+            }
+        }
+    }
+    let mut wait_target = grant.wait_target;
+    if let Some(ref wt) = wait_target {
+        let trimmed = wt.trim().to_ascii_lowercase();
+        let Some(label) = trimmed.strip_prefix("external:") else {
+            return Err(StoreError::BadRequest(format!(
+                "policy_grant wait_target '{wt}' must start with 'external:'"
+            )));
+        };
+        if label.is_empty() || label.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(StoreError::BadRequest(format!(
+                "policy_grant wait_target '{wt}' must carry a non-empty single-token label"
+            )));
+        }
+        let root_strs: Vec<&str> = grant.roots.iter().map(|r| r.as_str()).collect();
+        if !is_protected_root_grant_label(label, &root_strs) {
+            return Err(StoreError::BadRequest(format!(
+                "policy_grant wait_target '{wt}' must match the protected-root grant label grammar for the granted roots"
+            )));
+        }
+        wait_target = Some(trimmed);
+    }
+    Ok(ReplyPolicyGrant { wait_target, ..grant })
+}
+
+fn validate_policy_grant_targets(
+    store: &dyn StoreBackend,
+    grant: &ReplyPolicyGrant,
+) -> Result<(), StoreError> {
+    let tid = grant.task_id.as_str();
+    let origin_id = grant.origin_message_id.as_str();
+    let task_node = store
+        .node_get(tid)
+        .map_err(StoreError::Internal)?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| {
+            StoreError::BadRequest(format!("policy_grant target task '{tid}' does not exist"))
+        })?;
+    if !has_tag(&task_node.tags, TAG_TASK) {
+        return Err(StoreError::BadRequest(format!(
+            "policy_grant target '{tid}' is not a task node"
+        )));
+    }
+    if is_external_store_origin_tags(&task_node.tags) {
+        return Err(StoreError::BadRequest(format!(
+            "policy_grant target task '{tid}' carries 'origin:external_store' and cannot receive a protected-root grant"
+        )));
+    }
+    if non_empty_str(&task_node.body, "origin_message_id") != Some(origin_id) {
+        return Err(StoreError::BadRequest(format!(
+            "policy_grant origin_message_id '{origin_id}' does not match task '{tid}' origin_message_id"
+        )));
+    }
+    let msg_node = store
+        .node_get(origin_id)
+        .map_err(StoreError::Internal)?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| {
+            StoreError::BadRequest(format!(
+                "policy_grant origin_message_id '{origin_id}' for '{tid}' does not exist"
+            ))
+        })?;
+    if !has_tag(&msg_node.tags, MESSAGE_TAG) {
+        return Err(StoreError::BadRequest(format!(
+            "policy_grant origin_message_id '{origin_id}' for '{tid}' is not a message node"
+        )));
+    }
+    if is_external_store_origin_tags(&msg_node.tags) {
+        return Err(StoreError::BadRequest(format!(
+            "policy_grant origin_message_id '{origin_id}' for '{tid}' carries 'origin:external_store' and cannot authorize a protected-root grant"
+        )));
+    }
+    let msg_owner = msg_node.owner.trim();
+    let is_reserved_human = msg_owner.strip_prefix("human:").is_some_and(|bare| {
+        bare.eq_ignore_ascii_case(STORE_PRINCIPAL)
+            || ["system", "plugin", "agent", "role", "human"]
+                .iter()
+                .any(|tok| bare.eq_ignore_ascii_case(tok))
+    });
+    if !is_human_principal(msg_owner) || is_reserved_human {
+        return Err(StoreError::BadRequest(format!(
+            "policy_grant origin_message_id '{origin_id}' for '{tid}' must be owned by a human:* principal (got '{msg_owner}')"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates and normalizes a [`ReplyDecision`] fail-closed before `reply_in_store` commits.
@@ -436,6 +653,10 @@ pub fn validate_reply_decision(
             matched
         }
     };
+    let policy_grant = dec
+        .policy_grant
+        .map(|g| validate_reply_policy_grant(g, &options))
+        .transpose()?;
     Ok(ReplyDecision {
         question,
         why_blocked,
@@ -446,6 +667,7 @@ pub fn validate_reply_decision(
         recommended_option_id,
         recommendation_rationale,
         recommendation,
+        policy_grant,
     })
 }
 
@@ -493,6 +715,9 @@ pub(crate) fn plan_reply_decision_ops(
     spec: &ReplyDecisionEmitSpec<'_>,
     attempt: usize,
 ) -> Result<(String, Precondition, Vec<CommitOp>), StoreError> {
+    if let Some(ref grant) = spec.decision.policy_grant {
+        validate_policy_grant_targets(store, grant)?;
+    }
     let existing: Vec<String> = store
         .node_query(NodeQuery {
             tags: vec![TAG_INBOX_READ.into()],
@@ -552,13 +777,22 @@ pub(crate) fn plan_reply_decision_ops(
         .filter_map(|t| t.strip_prefix(WAITING_TAG_PREFIX))
         .map(str::to_string)
         .collect();
+    let grant_task_id = dec.policy_grant.as_ref().map(|g| g.task_id.as_str());
     let subject_id = spec
         .target_node
         .filter(|n| is_valid_inbox_subject(n))
-        .or_else(|| spec.thread_node.filter(|n| is_valid_inbox_subject(n)))
-        .map_or(spec.msg_id, |n| n.id.as_str());
+        .map(|n| n.id.as_str())
+        .or(grant_task_id)
+        .or_else(|| spec.thread_node.filter(|n| is_valid_inbox_subject(n)).map(|n| n.id.as_str()))
+        .unwrap_or(spec.msg_id);
     let eff_thread_id = spec.thread_id.unwrap_or(spec.msg_id);
     let dkind = if dec.options.len() >= 2 { "choice" } else { "question" };
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("source".into(), json!("swarm.reply"));
+    metadata.insert("message_id".into(), json!(spec.msg_id));
+    if let Some(ref grant) = dec.policy_grant {
+        metadata.insert("policy_grant".into(), json!(grant));
+    }
     let mut inbox_body = json!({
         "inbox_kind": "decision_request",
         "status": "pending",
@@ -576,10 +810,7 @@ pub(crate) fn plan_reply_decision_ops(
         "decision_status": "open",
         "target_ref": subject_id,
         "thread_id": eff_thread_id,
-        "metadata": {
-            "source": "swarm.reply",
-            "message_id": spec.msg_id,
-        },
+        "metadata": Value::Object(metadata),
     });
     if let Some(obj) = inbox_body.as_object_mut() {
         if !dec.options.is_empty() {
@@ -600,7 +831,7 @@ pub(crate) fn plan_reply_decision_ops(
         }
     }
     let pre = Precondition::NodeVersion { id: inbox_id.clone(), expected: 0 };
-    let ops = vec![
+    let mut ops = vec![
         CommitOp::PutNode {
             id: Some(inbox_id.clone()),
             tags: vec![
@@ -618,13 +849,21 @@ pub(crate) fn plan_reply_decision_ops(
             dst: Handle::Node(subject_id.to_string()),
             kind: Some(EDGE_KIND_INBOX_FOR_READ.to_string()),
         },
-        CommitOp::EmitEvent {
-            kind: EVENT_DECISION_REQUESTED.to_string(),
-            actor: spec.actor.to_string(),
-            target: inbox_id.clone(),
-            payload: ev_payload,
-        },
     ];
+    if let Some(tid) = grant_task_id.filter(|&tid| tid != subject_id) {
+        ops.push(CommitOp::PutEdge {
+            actor: spec.actor.to_string(),
+            src: inbox_id.clone(),
+            dst: Handle::Node(tid.to_string()),
+            kind: Some(EDGE_KIND_INBOX_FOR_READ.to_string()),
+        });
+    }
+    ops.push(CommitOp::EmitEvent {
+        kind: EVENT_DECISION_REQUESTED.to_string(),
+        actor: spec.actor.to_string(),
+        target: inbox_id.clone(),
+        payload: ev_payload,
+    });
     Ok((inbox_id, pre, ops))
 }
 

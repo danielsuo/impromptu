@@ -8531,3 +8531,1052 @@ fn v1_linked_decision_wait_clear_guard_resolves_reviewers_and_policy_grant_step2
         "origin:external_store decision must not be mutated"
     );
 }
+
+#[tokio::test]
+async fn policy_grant_step2_clears_deduped_linked_messages_and_gates_option_mismatch() {
+    use impromptu_core::state::{Precondition, StoreAfterCommit, STORE_PRINCIPAL};
+    use impromptu_store::{store_read_state_fn, CommitOp, Handle};
+    use impromptu_swarm::{apply_policy_grant_follow_up, reconcile_waiting_after_commit};
+    use std::sync::Arc;
+
+    // 1. `apply_policy_grant_follow_up`:
+    //    (a) distinct `origin_message_id` (earlier human post without `decision_id`) vs
+    //        `metadata.message_id` (`node:`-prefixed, carrying `body.decision_id = "node:<dec>"`).
+    //        Only `metadata.message_id`'s human waits clear; its external wait and `origin`'s human
+    //        wait stay intact.
+    //    (b) identical `origin_message_id` and `metadata.message_id` (with `node:` prefix) emits
+    //        exactly one `wait.resolved` / `node.tags_removed` (no duplicate ops/preconditions).
+    //    (c) `metadata.message_id` pointing to a different `decision_id` stays untouched.
+    //    (d) `answered` with mismatched `option_id` returns `Err` and clears zero waits.
+    let plain = in_memory_store();
+    plain
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                // (a) distinct
+                CommitOp::PutNode {
+                    id: Some("task-pg-a".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:blocked".into(),
+                        "waiting:external:core-root-grant".into(),
+                        "waiting:external:ci-green".into(),
+                    ],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "A", "status": "blocked", "origin_message_id": "msg-orig-a" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-orig-a".into()),
+                    tags: vec!["message".into(), "waiting:human:alice".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "body": "Earlier human ask without decision_id" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-reply-a".into()),
+                    tags: vec![
+                        "message".into(),
+                        "waiting:human:alice".into(),
+                        "waiting:external:ci-green".into(),
+                        "attention:decision".into(),
+                    ],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "Approve core?", "decision_id": "node:inbox_pg_a" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox_pg_a".into()),
+                    tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "chosen_option_id": "approve",
+                        "metadata": {
+                            "source": "swarm.reply",
+                            "message_id": "node:msg-reply-a",
+                            "policy_grant": {
+                                "task_id": "task-pg-a",
+                                "origin_message_id": "msg-orig-a",
+                                "roots": ["core"],
+                                "option_id": "approve",
+                                "wait_target": "external:core-root-grant",
+                            }
+                        }
+                    }),
+                },
+                // (b) identical (`origin_message_id` == stripped `metadata.message_id`)
+                CommitOp::PutNode {
+                    id: Some("task-pg-b".into()),
+                    tags: vec!["task".into(), "status:blocked".into(), "waiting:external:imp-root-grant".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "B", "status": "blocked", "origin_message_id": "msg-same-b" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-same-b".into()),
+                    tags: vec!["message".into(), "waiting:human:alice".into(), "attention:decision".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "body": "Same msg", "decision_id": "inbox_pg_b" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox_pg_b".into()),
+                    tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "metadata": {
+                            "source": "swarm.reply",
+                            "message_id": "node:msg-same-b",
+                            "policy_grant": {
+                                "task_id": "task-pg-b",
+                                "origin_message_id": "msg-same-b",
+                                "roots": ["imp"],
+                            }
+                        }
+                    }),
+                },
+                // (c) different decision_id
+                CommitOp::PutNode {
+                    id: Some("task-pg-c".into()),
+                    tags: vec!["task".into(), "status:blocked".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "C", "status": "blocked", "origin_message_id": "msg-orig-c" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-orig-c".into()),
+                    tags: vec!["message".into(), "waiting:human:alice".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "body": "Other", "decision_id": "inbox_other" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-reply-c".into()),
+                    tags: vec!["message".into(), "waiting:human:alice".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "Other reply", "decision_id": "inbox_other" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox_pg_c".into()),
+                    tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "metadata": {
+                            "message_id": "msg-reply-c",
+                            "policy_grant": {
+                                "task_id": "task-pg-c",
+                                "origin_message_id": "msg-orig-c",
+                                "roots": ["core"],
+                            }
+                        }
+                    }),
+                },
+                // (d) answered with mismatched option_id
+                CommitOp::PutNode {
+                    id: Some("task-pg-d".into()),
+                    tags: vec!["task".into(), "status:blocked".into(), "waiting:external:core-root-grant".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "D", "status": "blocked", "origin_message_id": "msg-orig-d" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-reply-d".into()),
+                    tags: vec!["message".into(), "waiting:human:alice".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "Declined", "decision_id": "inbox_pg_d" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox_pg_d".into()),
+                    tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "chosen_option_id": "decline",
+                        "metadata": {
+                            "message_id": "msg-reply-d",
+                            "policy_grant": {
+                                "task_id": "task-pg-d",
+                                "origin_message_id": "msg-orig-d",
+                                "roots": ["core"],
+                                "option_id": "approve",
+                            }
+                        }
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("policy:flywheel.protected_root_approvals".into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: "human:alice".into(),
+                    body: json!({
+                        "schema_version": 1,
+                        "grants": [
+                            { "task_id": "task-pg-a", "origin_message_id": "msg-orig-a", "roots": ["core"], "granted_by": "human:alice" },
+                            { "task_id": "task-pg-b", "origin_message_id": "msg-same-b", "roots": ["imp"], "granted_by": "human:alice" },
+                            { "task_id": "task-pg-c", "origin_message_id": "msg-orig-c", "roots": ["core"], "granted_by": "human:alice" },
+                            { "task_id": "task-pg-d", "origin_message_id": "msg-orig-d", "roots": ["core"], "granted_by": "human:alice" },
+                        ]
+                    }),
+                },
+            ],
+        )
+        .unwrap();
+
+    assert!(apply_policy_grant_follow_up(&plain, &human("alice"), "inbox_pg_a").unwrap());
+    assert!(plain.node_get("msg-orig-a").unwrap().unwrap().has_tag("waiting:human:alice"));
+    let reply_a = plain.node_get("msg-reply-a").unwrap().unwrap();
+    assert!(!reply_a.has_tag("waiting:human:alice"));
+    assert!(!reply_a.has_tag("attention:decision"));
+    assert!(reply_a.has_tag("waiting:external:ci-green"));
+    let task_a = plain.node_get("task-pg-a").unwrap().unwrap();
+    assert!(!task_a.has_tag("waiting:external:core-root-grant"));
+    assert!(task_a.has_tag("waiting:external:ci-green"));
+    assert!(!apply_policy_grant_follow_up(&plain, &human("alice"), "inbox_pg_a").unwrap());
+
+    let seq_b = plain.head_seq().unwrap();
+    struct NoDupCommitRecorder(std::sync::Mutex<Vec<(Vec<Precondition>, Vec<CommitOp>)>>);
+    impl impromptu_core::state::CommitValidator for NoDupCommitRecorder {
+        fn name(&self) -> &str {
+            "test.record_policy_grant_commit"
+        }
+        fn validate<'a>(
+            &'a self,
+            _ctx: &'a impromptu_core::state::CommitValidateContext,
+            preconditions: &'a [Precondition],
+            ops: &'a [CommitOp],
+            _state: &'a Option<impromptu_core::StateFn>,
+        ) -> impromptu_core::state::PipelineFut<'a, Result<(), impromptu_core::state::CommitError>> {
+            self.0.lock().unwrap().push((preconditions.to_vec(), ops.to_vec()));
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let recorder = Arc::new(NoDupCommitRecorder(std::sync::Mutex::new(Vec::new())));
+    plain.register_commit_validator(recorder.clone()).unwrap();
+    assert!(apply_policy_grant_follow_up(&plain, &human("alice"), "inbox_pg_b").unwrap());
+    assert!(!plain.node_get("msg-same-b").unwrap().unwrap().has_tag("waiting:human:alice"));
+    {
+        let recorded = recorder.0.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "expected single commit for inbox_pg_b");
+        let (pres, ops) = &recorded[0];
+        let mut seen_pre = std::collections::BTreeSet::new();
+        for pre in pres {
+            if let Precondition::NodeVersion { id, .. } = pre {
+                assert!(seen_pre.insert(id.clone()), "duplicate NodeVersion precondition for {id}");
+            }
+        }
+        assert!(seen_pre.contains("msg-same-b"));
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, CommitOp::RemoveTags { id, tags, .. } if id == "msg-same-b" && tags.iter().any(|t| t == "waiting:human:alice")))
+                .count(),
+            1,
+            "identical origin_message_id and metadata.message_id must emit one waiting RemoveTags: {ops:?}"
+        );
+    }
+    let evs_b = plain.events_since(seq_b, None).unwrap();
+    assert_eq!(
+        events_of(&evs_b, EVENT_WAIT_RESOLVED)
+            .into_iter()
+            .filter(|e| e.target == "msg-same-b")
+            .count(),
+        1,
+        "identical origin_message_id and metadata.message_id must emit one wait.resolved"
+    );
+    assert!(!apply_policy_grant_follow_up(&plain, &human("alice"), "inbox_pg_b").unwrap());
+
+    assert!(apply_policy_grant_follow_up(&plain, &human("alice"), "inbox_pg_c").unwrap());
+    assert!(plain.node_get("msg-orig-c").unwrap().unwrap().has_tag("waiting:human:alice"));
+    assert!(plain.node_get("msg-reply-c").unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    assert!(apply_policy_grant_follow_up(&plain, &human("alice"), "inbox_pg_d").is_err());
+    assert!(plain.node_get("msg-reply-d").unwrap().unwrap().has_tag("waiting:human:alice"));
+    assert!(plain.node_get("task-pg-d").unwrap().unwrap().has_tag("waiting:external:core-root-grant"));
+
+    // 2. `reconcile_policy_grant_after_commit` (via `reconcile_waiting_after_commit` on policy
+    //    `node.put`), inspecting the exact `StoreAfterCommit` preconditions/ops and committing it:
+    //    - `open` and `clarifying` out-of-band cancels clear distinct `metadata.message_id` only
+    //      (preserving `origin_message_id` without `decision_id` and non-human external waits)
+    //    - `answered` matching `option_id` with identical `origin_message_id` & `node:`-prefixed
+    //      `metadata.message_id` emits 1 `NodeVersion` precondition and 1 `wait.resolved` op
+    //    - `answered` with mismatched `option_id` clears neither `origin_message_id` nor
+    //      `metadata.message_id`
+    //    - `metadata.message_id` pointing to a different `decision_id` stays untouched
+    let rec = in_memory_store();
+    rec.commit_as(
+        &Caller::store(),
+        &[],
+        &[
+            // open out-of-band cancel (distinct, node:-prefixed decision_id & message_id)
+            CommitOp::PutNode {
+                id: Some("t-open".into()),
+                tags: vec!["task".into(), "status:blocked".into(), "waiting:external:core-root-grant".into(), "waiting:external:ci".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Open", "status": "blocked", "origin_message_id": "m-open-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("m-open-orig".into()),
+                tags: vec!["message".into(), "waiting:human:alice".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "Human origin" }),
+            },
+            CommitOp::PutNode {
+                id: Some("m-open-reply".into()),
+                tags: vec!["message".into(), "waiting:human:alice".into(), "waiting:external:ci".into(), "attention:decision".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "Grant core?", "decision_id": "node:dec-open" }),
+            },
+            CommitOp::PutNode {
+                id: Some("dec-open".into()),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:pending".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "decision_status": "open",
+                    "metadata": {
+                        "message_id": "node:m-open-reply",
+                        "policy_grant": { "task_id": "t-open", "origin_message_id": "m-open-orig", "roots": ["core"] }
+                    }
+                }),
+            },
+            CommitOp::PutEdge {
+                actor: "store".into(),
+                src: "dec-open".into(),
+                dst: Handle::Node("t-open".into()),
+                kind: Some("inbox_for".into()),
+            },
+            // clarifying out-of-band cancel (distinct)
+            CommitOp::PutNode {
+                id: Some("t-clar".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Clar", "status": "blocked", "origin_message_id": "m-clar-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("m-clar-reply".into()),
+                tags: vec!["message".into(), "waiting:human:alice".into(), "attention:decision".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "Clarifying grant?", "decision_id": "dec-clar" }),
+            },
+            CommitOp::PutNode {
+                id: Some("dec-clar".into()),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:pending".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "decision_status": "clarifying",
+                    "metadata": {
+                        "message_id": "m-clar-reply",
+                        "policy_grant": { "task_id": "t-clar", "origin_message_id": "m-clar-orig", "roots": ["imp"] }
+                    }
+                }),
+            },
+            CommitOp::PutEdge {
+                actor: "store".into(),
+                src: "dec-clar".into(),
+                dst: Handle::Node("t-clar".into()),
+                kind: Some("inbox_for".into()),
+            },
+            // answered matching, identical origin_message_id & node:-prefixed metadata.message_id
+            CommitOp::PutNode {
+                id: Some("t-same".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Same", "status": "blocked", "origin_message_id": "m-same" }),
+            },
+            CommitOp::PutNode {
+                id: Some("m-same".into()),
+                tags: vec!["message".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "Same", "decision_id": "dec-same" }),
+            },
+            CommitOp::AddTags {
+                id: "m-same".into(),
+                tags: vec!["waiting:human:alice".into(), "attention:decision".into()],
+                actor: "store".into(),
+            },
+            CommitOp::PutNode {
+                id: Some("dec-same".into()),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "responded",
+                    "decision_status": "answered",
+                    "chosen_option_id": "approve",
+                    "metadata": {
+                        "message_id": "node:m-same",
+                        "policy_grant": {
+                            "task_id": "t-same",
+                            "origin_message_id": "m-same",
+                            "roots": ["core"],
+                            "option_id": "approve",
+                        }
+                    }
+                }),
+            },
+            CommitOp::PutEdge {
+                actor: "store".into(),
+                src: "dec-same".into(),
+                dst: Handle::Node("t-same".into()),
+                kind: Some("inbox_for".into()),
+            },
+            // answered mismatched option_id + sibling open decision pointing at unrelated message
+            CommitOp::PutNode {
+                id: Some("t-mis".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Mis", "status": "blocked", "origin_message_id": "m-mis-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("m-mis-orig".into()),
+                tags: vec!["message".into(), "waiting:human:alice".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "Mis orig", "decision_id": "dec-mis" }),
+            },
+            CommitOp::PutNode {
+                id: Some("m-mis-reply".into()),
+                tags: vec!["message".into(), "waiting:human:alice".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "Mis reply", "decision_id": "dec-mis" }),
+            },
+            CommitOp::PutNode {
+                id: Some("dec-mis".into()),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "responded",
+                    "decision_status": "answered",
+                    "chosen_option_id": "decline",
+                    "metadata": {
+                        "message_id": "m-mis-reply",
+                        "policy_grant": {
+                            "task_id": "t-mis",
+                            "origin_message_id": "m-mis-orig",
+                            "roots": ["core"],
+                            "option_id": "approve",
+                        }
+                    }
+                }),
+            },
+            CommitOp::PutEdge {
+                actor: "store".into(),
+                src: "dec-mis".into(),
+                dst: Handle::Node("t-mis".into()),
+                kind: Some("inbox_for".into()),
+            },
+            CommitOp::PutNode {
+                id: Some("m-other-dec".into()),
+                tags: vec!["message".into(), "waiting:human:alice".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "Unrelated", "decision_id": "dec-unrelated" }),
+            },
+            CommitOp::PutNode {
+                id: Some("dec-wrong-link".into()),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:pending".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "decision_status": "open",
+                    "metadata": {
+                        "message_id": "m-other-dec",
+                        "policy_grant": { "task_id": "t-mis", "origin_message_id": "m-mis-orig", "roots": ["core"] }
+                    }
+                }),
+            },
+            CommitOp::PutEdge {
+                actor: "store".into(),
+                src: "dec-wrong-link".into(),
+                dst: Handle::Node("t-mis".into()),
+                kind: Some("inbox_for".into()),
+            },
+            CommitOp::PutNode {
+                id: Some("policy:flywheel.protected_root_approvals".into()),
+                tags: vec!["kind:policy".into()],
+                owner: "human:alice".into(),
+                body: json!({
+                    "schema_version": 1,
+                    "grants": [
+                        { "task_id": "t-open", "origin_message_id": "m-open-orig", "roots": ["core"], "granted_by": "human:alice" },
+                        { "task_id": "t-clar", "origin_message_id": "m-clar-orig", "roots": ["imp"], "granted_by": "human:alice" },
+                        { "task_id": "t-same", "origin_message_id": "m-same", "roots": ["core"], "granted_by": "human:alice" },
+                        { "task_id": "t-mis", "origin_message_id": "m-mis-orig", "roots": ["core"], "granted_by": "human:alice" },
+                    ]
+                }),
+            },
+        ],
+    )
+    .unwrap();
+
+    let sf = store_read_state_fn(Arc::clone(rec.backend()), STORE_PRINCIPAL);
+    let policy_ev = json!({
+        "seq": 1,
+        "kind": "node.put",
+        "actor": "human:alice",
+        "target": "policy:flywheel.protected_root_approvals",
+        "payload": {},
+        "created_at": 1_700_000_000_000_i64,
+    });
+    let out = reconcile_waiting_after_commit(&policy_ev, &sf)
+        .await
+        .unwrap()
+        .expect("expected policy_grant follow-up StoreAfterCommit");
+    let sac: StoreAfterCommit = serde_json::from_value(out.payload).unwrap();
+    let mut pre_ids = std::collections::BTreeSet::new();
+    for pre in &sac.preconditions {
+        if let Precondition::NodeVersion { id, .. } = pre {
+            assert!(pre_ids.insert(id.clone()), "duplicate NodeVersion precondition for {id}");
+        }
+    }
+    assert!(pre_ids.contains("m-same"));
+    assert_eq!(
+        sac.ops
+            .iter()
+            .filter(|op| matches!(op, CommitOp::EmitEvent { kind, target, .. } if kind == EVENT_WAIT_RESOLVED && target == "m-same"))
+            .count(),
+        1,
+        "m-same must emit exactly one wait.resolved op: {:?}",
+        sac.ops
+    );
+    assert_eq!(
+        sac.ops
+            .iter()
+            .filter(|op| matches!(op, CommitOp::RemoveTags { id, tags, .. } if id == "m-same" && tags.iter().any(|t| t == "waiting:human:alice")))
+            .count(),
+        1,
+        "m-same must emit exactly one RemoveTags for waiting:human:alice: {:?}",
+        sac.ops
+    );
+    rec.commit_as(&Caller::store(), &sac.preconditions, &sac.ops).unwrap();
+
+    assert_eq!(rec.node_get("dec-open").unwrap().unwrap().body["decision_status"], "cancelled");
+    assert!(rec.node_get("m-open-orig").unwrap().unwrap().has_tag("waiting:human:alice"));
+    let open_reply = rec.node_get("m-open-reply").unwrap().unwrap();
+    assert!(!open_reply.has_tag("waiting:human:alice"));
+    assert!(!open_reply.has_tag("attention:decision"));
+    assert!(open_reply.has_tag("waiting:external:ci"));
+    let t_open = rec.node_get("t-open").unwrap().unwrap();
+    assert!(!t_open.has_tag("waiting:external:core-root-grant"));
+    assert!(t_open.has_tag("waiting:external:ci"));
+
+    assert_eq!(rec.node_get("dec-clar").unwrap().unwrap().body["decision_status"], "cancelled");
+    assert!(!rec.node_get("m-clar-reply").unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    assert_eq!(rec.node_get("dec-same").unwrap().unwrap().body["decision_status"], "resolved");
+    assert!(!rec.node_get("m-same").unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    assert_eq!(rec.node_get("dec-mis").unwrap().unwrap().body["decision_status"], "answered");
+    assert!(rec.node_get("m-mis-orig").unwrap().unwrap().has_tag("waiting:human:alice"));
+    assert!(rec.node_get("m-mis-reply").unwrap().unwrap().has_tag("waiting:human:alice"));
+    assert!(rec.node_get("m-other-dec").unwrap().unwrap().has_tag("waiting:human:alice"));
+    // Re-running reconciliation on the same policy node is an idempotent no-op.
+    assert!(
+        reconcile_waiting_after_commit(&policy_ev, &sf).await.unwrap().is_none(),
+        "second reconcile_policy_grant_after_commit must be a no-op"
+    );
+}
+
+#[tokio::test]
+async fn store_reply_policy_grant_validation_parity_targets_and_inbox_for() {
+    use impromptu_core::tool::FuncToolExt;
+    use impromptu_services::decision::{
+        decide_decision_with_policy_grant, decision_policy_grant, Decision, DecisionChoice,
+        DecisionMutationOpts,
+    };
+    use impromptu_services::PolicyGrantSpec;
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::{
+        apply_policy_grant_follow_up, validate_reply_decision, ReplyDecision, ReplyPolicyGrant,
+        ReplyProtectedRoot, WaitingGraphSchemas,
+    };
+    use std::collections::BTreeSet;
+
+    // 1. Serialization parity: `ReplyDecision` without `policy_grant` omits the key, and
+    //    `ReplyPolicyGrant` / `ReplyProtectedRoot` round-trip with `PolicyGrantSpec`.
+    let plain_dec = ReplyDecision {
+        question: "Ship it?".into(),
+        ..Default::default()
+    };
+    assert_eq!(serde_json::to_value(&plain_dec).unwrap(), json!({ "question": "Ship it?" }));
+    let typed_grant = ReplyPolicyGrant {
+        task_id: "task-1".into(),
+        origin_message_id: "msg-1".into(),
+        roots: vec![ReplyProtectedRoot::Core, ReplyProtectedRoot::Imp],
+        reason: Some("needed".into()),
+        option_id: Some("approve".into()),
+        wait_target: Some("external:protected-root-grant".into()),
+    };
+    let roundtrip: PolicyGrantSpec =
+        serde_json::from_value(serde_json::to_value(&typed_grant).unwrap()).unwrap();
+    roundtrip.validate().unwrap();
+    assert_eq!(
+        serde_json::to_value(&typed_grant).unwrap(),
+        serde_json::to_value(&roundtrip).unwrap()
+    );
+
+    // 2. Grammar & bound parity against `PolicyGrantSpec::validate` (with one valid `one_way`
+    //    option `approve` so option-binding doesn't mask grammar results).
+    let waits = BTreeSet::from(["waiting:human:alice".to_string()]);
+    let one_way_opts = json!([
+        { "id": "approve", "label": "Approve", "door": "one_way" },
+        { "id": "decline", "label": "Decline", "door": "two_way" },
+    ]);
+    let run_reply = |opts: Value, grant: Value| -> Result<ReplyDecision, String> {
+        let raw = json!({
+            "question": "Approve protected root?",
+            "options": opts,
+            "policy_grant": grant,
+        });
+        let dec: ReplyDecision = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+        validate_reply_decision(dec, &waits, false).map_err(String::from)
+    };
+    let run_services = |grant: Value| -> Result<(), String> {
+        let spec: PolicyGrantSpec = serde_json::from_value(grant).map_err(|e| e.to_string())?;
+        spec.validate()
+    };
+
+    // 256 × 'é' (2 UTF-8 bytes each) = 512 bytes; + 'a' = 513 bytes (only 257 chars).
+    let utf8_512 = "é".repeat(256);
+    let utf8_513 = format!("{utf8_512}a");
+    assert_eq!(utf8_512.len(), 512);
+    assert_eq!(utf8_513.len(), 513);
+    let padded_513 = format!(" {}", "a".repeat(512));
+    let id_257 = "t".repeat(257);
+
+    let parity_cases = vec![
+        ("valid core", true, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("valid imp + core", true, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["imp", "core"] })),
+        ("reason ascii 512", true, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "reason": "a".repeat(512) })),
+        ("reason ascii 513", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "reason": "a".repeat(513) })),
+        ("reason utf8 512", true, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "reason": utf8_512 })),
+        ("reason utf8 513", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "reason": utf8_513 })),
+        ("reason padded 513", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "reason": padded_513 })),
+        ("empty roots", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": [] })),
+        ("duplicate roots", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core", "core"] })),
+        ("unknown root", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["ui"] })),
+        ("unknown field", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "extra": true })),
+        ("array rejected", false, json!([{ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"] }])),
+        ("empty task_id", false, json!({ "task_id": "", "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("padded task_id", false, json!({ "task_id": " task-1 ", "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("padded origin_id", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1 ", "roots": ["core"] })),
+        ("inner space id", false, json!({ "task_id": "task 1", "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("url id", false, json!({ "task_id": "https://x", "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("id > 256 bytes", false, json!({ "task_id": id_257, "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("wildcard *", false, json!({ "task_id": "task-*", "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("wildcard ?", false, json!({ "task_id": "task-1", "origin_message_id": "msg-?", "roots": ["core"] })),
+        ("wildcard [", false, json!({ "task_id": "task-[1]", "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("wildcard ]", false, json!({ "task_id": "task-1]", "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("control task_id", false, json!({ "task_id": "task\x001", "origin_message_id": "msg-1", "roots": ["core"] })),
+        ("control origin_id", false, json!({ "task_id": "task-1", "origin_message_id": "msg\x1b1", "roots": ["core"] })),
+        ("blank option_id", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "option_id": "" })),
+        ("ws option_id", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "option_id": "   " })),
+        ("wt core-root-grant", true, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "wait_target": "external:core-root-grant" })),
+        ("wt uppercase normalized", true, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "wait_target": " EXTERNAL:Protected-Root-Grant:Core " })),
+        ("wt protected-root-approval", true, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["imp"], "wait_target": "external:protected-root-approval" })),
+        ("wt protected-root-approval:imp", true, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["imp"], "wait_target": "external:protected-root-approval:imp" })),
+        ("wt root mismatch", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["imp"], "wait_target": "external:core-root-grant" })),
+        ("wt missing external:", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "wait_target": "core-root-grant" })),
+        ("wt waiting: prefix", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "wait_target": "waiting:external:core-root-grant" })),
+        ("wt empty label", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "wait_target": "external:" })),
+        ("wt ws label", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "wait_target": "external:core root" })),
+        ("wt control label", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "wait_target": "external:core\x07" })),
+        ("wt unrelated ci", false, json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "wait_target": "external:ci" })),
+    ];
+    for (name, expect_ok, grant) in parity_cases {
+        let svc = run_services(grant.clone());
+        let rep = run_reply(one_way_opts.clone(), grant);
+        assert_eq!(svc.is_ok(), expect_ok, "[{name}] services mismatch: {svc:?}");
+        assert_eq!(rep.is_ok(), svc.is_ok(), "[{name}] parity mismatch: rep={rep:?} svc={svc:?}");
+    }
+
+    // 3. Option-binding rules (plus option-level `policy_grant` rejected by `deny_unknown_fields`).
+    let base_grant = json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"] });
+    assert!(run_reply(one_way_opts.clone(), base_grant.clone()).is_ok());
+    assert!(run_reply(
+        one_way_opts.clone(),
+        json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "option_id": "approve" }),
+    )
+    .is_ok());
+    assert!(run_reply(
+        one_way_opts.clone(),
+        json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "option_id": " approve " }),
+    )
+    .is_err());
+    assert!(run_reply(
+        one_way_opts.clone(),
+        json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "option_id": "missing" }),
+    )
+    .is_err());
+    assert!(run_reply(
+        one_way_opts.clone(),
+        json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "option_id": "decline" }),
+    )
+    .is_err());
+    // 0 one_way options with omitted option_id
+    assert!(run_reply(json!([]), base_grant.clone()).is_err());
+    assert!(run_reply(
+        json!([{ "id": "a", "label": "A", "door": "two_way" }]),
+        base_grant.clone(),
+    )
+    .is_err());
+    // >= 2 one_way options: omitted option_id fails; explicit one_way option_id succeeds.
+    let two_one_way = json!([
+        { "id": "approve", "label": "Approve", "door": "one_way" },
+        { "id": "purge", "label": "Purge", "door": "one_way" },
+    ]);
+    assert!(run_reply(two_one_way.clone(), base_grant.clone()).is_err());
+    assert!(run_reply(
+        two_one_way,
+        json!({ "task_id": "task-1", "origin_message_id": "msg-1", "roots": ["core"], "option_id": "approve" }),
+    )
+    .is_ok());
+    // Option-only `policy_grant` is rejected.
+    assert!(serde_json::from_value::<ReplyDecision>(json!({
+        "question": "Approve?",
+        "options": [{ "id": "approve", "label": "Approve", "door": "one_way", "policy_grant": base_grant }],
+    }))
+    .is_err());
+
+    // 4. `store_reply` tool schema, emit-time target checks, `target_ref` / `inbox_for` wiring,
+    //    and end-to-end step 1 (`decide_decision_with_policy_grant`) -> step 2 cleanup.
+    let st = setup_store(in_memory_store());
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    register_human(&st, "alice");
+    register_agent(&st, "lead", &["lead"]);
+    register_swarm_schemas_on_store(&st).unwrap();
+    st.register_schema_provider(&impromptu_store::CoreSchemaProvider(WaitingGraphSchemas)).unwrap();
+    st.register_schema_provider(&impromptu_store::CoreSchemaProvider(
+        impromptu_services::inbox::InboxGraphSchemas,
+    ))
+    .unwrap();
+    for kind in ["actor", "agent", "human", "task", "goal", "kind:policy"] {
+        let _ = st.register_node_schema(impromptu_store::NodeSchema::new(
+            impromptu_store::NodeKind::new(kind).unwrap(),
+        ));
+    }
+    st.set_enforce_registered_schemas(true).unwrap();
+
+    st.commit_as(
+        &Caller::store(),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("msg-thread".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "Thread root", "channel": "main" }),
+            },
+            CommitOp::PutNode {
+                id: Some("msg-human-orig".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "Please fix core", "channel": "main" }),
+            },
+            CommitOp::PutNode {
+                id: Some("msg-human-other".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "Different ask", "channel": "main" }),
+            },
+            CommitOp::PutNode {
+                id: Some("msg-agent-orig".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "Agent ask", "channel": "main" }),
+            },
+            CommitOp::PutNode {
+                id: Some("msg-reserved-orig".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                owner: "human:store".into(),
+                body: json!({ "body": "Reserved owner", "channel": "main" }),
+            },
+            CommitOp::PutNode {
+                id: Some("msg-ext-orig".into()),
+                tags: vec!["message".into(), "origin:external_store".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "External ask" }),
+            },
+            CommitOp::PutNode {
+                id: Some("msg-del-orig".into()),
+                tags: vec!["message".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "Deleted ask" }),
+            },
+            CommitOp::PutNode {
+                id: Some("not-a-msg".into()),
+                tags: vec!["goal".into()],
+                owner: "human:alice".into(),
+                body: json!({ "title": "Not a message" }),
+            },
+            CommitOp::PutNode {
+                id: Some("not-a-task".into()),
+                tags: vec!["goal".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Goal", "origin_message_id": "msg-human-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-ok".into()),
+                tags: vec!["task".into(), "status:blocked".into(), "waiting:external:core-root-grant".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Core fix", "status": "blocked", "origin_message_id": "msg-human-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-del".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Deleted", "origin_message_id": "msg-human-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-ext".into()),
+                tags: vec!["task".into(), "status:blocked".into(), "origin:external_store".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Ext", "origin_message_id": "msg-human-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-missing-orig".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Missing orig", "origin_message_id": "msg-nope" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-del-orig".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Del orig", "origin_message_id": "msg-del-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-nonmsg-orig".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Nonmsg orig", "origin_message_id": "not-a-msg" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-agent-orig".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Agent orig", "origin_message_id": "msg-agent-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-reserved-orig".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Reserved orig", "origin_message_id": "msg-reserved-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-ext-orig".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Ext orig", "origin_message_id": "msg-ext-orig" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-other-node".into()),
+                tags: vec!["task".into(), "status:in_progress".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Distinct subject", "status": "in_progress" }),
+            },
+        ],
+    )
+    .unwrap();
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[
+            CommitOp::DeleteNode { id: "task-del".into(), actor: "human:alice".into() },
+            CommitOp::DeleteNode { id: "msg-del-orig".into(), actor: "human:alice".into() },
+        ],
+    )
+    .unwrap();
+
+    let mut ctx = Context::new();
+    register_swarm_domain_tools(&mut ctx, &StoreRouter::new(st.clone(), agent("lead")));
+    let tool = ctx.funcs.iter().find(|f| f.name == "store_reply").expect("store_reply tool");
+    let schema = tool.tool_schema().expect("store_reply schema");
+    let schema_str = serde_json::to_string(&schema["parameters"]).unwrap();
+    assert!(schema_str.contains("\"policy_grant\""), "schema must expose policy_grant");
+    assert!(!schema_str.contains("\"oneOf\""), "schema must not contain oneOf: {schema_str}");
+    assert!(!schema_str.contains("\"const\""), "schema must not contain const: {schema_str}");
+
+    let bad_targets = [
+        ("missing task", "task-nope", "msg-human-orig"),
+        ("deleted task", "task-del", "msg-human-orig"),
+        ("non-task", "not-a-task", "msg-human-orig"),
+        ("external-store task", "task-ext", "msg-human-orig"),
+        ("mismatched origin", "task-ok", "msg-human-other"),
+        ("missing origin", "task-missing-orig", "msg-nope"),
+        ("deleted origin", "task-del-orig", "msg-del-orig"),
+        ("non-message origin", "task-nonmsg-orig", "not-a-msg"),
+        ("agent-owned origin", "task-agent-orig", "msg-agent-orig"),
+        ("reserved human owner", "task-reserved-orig", "msg-reserved-orig"),
+        ("external-store origin", "task-ext-orig", "msg-ext-orig"),
+    ];
+    for (label, tid, oid) in bad_targets {
+        let seq_before = st.head_seq().unwrap();
+        let inbox_before = st
+            .node_query(NodeQuery { tags: vec!["inbox".into()], ..Default::default() })
+            .unwrap()
+            .len();
+        let err = tool
+            .invoke(
+                Input::new(
+                    "store_reply",
+                    Event::new(
+                        "tool.call",
+                        json!({
+                            "thread_id": "msg-thread",
+                            "body": "Approve core grant?",
+                            "waiting_on": ["human:alice"],
+                            "decision": {
+                                "question": "Approve core edit?",
+                                "options": one_way_opts,
+                                "policy_grant": {
+                                    "task_id": tid,
+                                    "origin_message_id": oid,
+                                    "roots": ["core"],
+                                    "option_id": "approve",
+                                }
+                            }
+                        }),
+                    ),
+                    1,
+                ),
+                None,
+            )
+            .await
+            .expect_err(&format!("[{label}] must fail closed"));
+        assert!(!err.is_empty());
+        assert_eq!(st.head_seq().unwrap(), seq_before, "[{label}] must not commit anything");
+        assert_eq!(
+            st.node_query(NodeQuery { tags: vec!["inbox".into()], ..Default::default() })
+                .unwrap()
+                .len(),
+            inbox_before,
+            "[{label}] must not create inbox node"
+        );
+    }
+
+    // Helper invoking valid `store_reply` with optional `node_id`.
+    let invoke_ok = |node_id: Option<&str>, turn: u64| {
+        let mut args = json!({
+            "thread_id": "msg-thread",
+            "body": "Approve core grant for task-ok?",
+            "waiting_on": ["human:alice"],
+            "decision": {
+                "question": "Approve core edit for task-ok?",
+                "options": one_way_opts,
+                "policy_grant": {
+                    "task_id": "task-ok",
+                    "origin_message_id": "msg-human-orig",
+                    "roots": ["core"],
+                    "reason": "Minimal kernel fix",
+                    "option_id": "approve",
+                    "wait_target": "external:core-root-grant",
+                }
+            }
+        });
+        if let Some(nid) = node_id {
+            args["node_id"] = json!(nid);
+        }
+        tool.invoke(Input::new("store_reply", Event::new("tool.call", args), turn), None)
+    };
+
+    // (a) Omitting `node_id` on a thread reply -> `target_ref = task-ok`, single `inbox_for`.
+    let out_a: Value = serde_json::from_str(invoke_ok(None, 2).await.unwrap().as_text().unwrap()).unwrap();
+    let msg_a_id = out_a["message"]["id"].as_str().unwrap().to_string();
+    let dec_a_id = out_a["message"]["body"]["decision_id"].as_str().unwrap().to_string();
+    let dec_a = st.node_get(&dec_a_id).unwrap().unwrap();
+    assert_eq!(dec_a.body["target_ref"], "task-ok");
+    assert_eq!(dec_a.body["metadata"]["source"], "swarm.reply");
+    assert_eq!(dec_a.body["metadata"]["message_id"], msg_a_id);
+    let parsed_spec = decision_policy_grant(&dec_a.body).unwrap().expect("metadata.policy_grant");
+    assert_eq!(parsed_spec.task_id, "task-ok");
+    assert_eq!(parsed_spec.origin_message_id, "msg-human-orig");
+    assert_eq!(parsed_spec.option_id.as_deref(), Some("approve"));
+    assert_eq!(parsed_spec.wait_target.as_deref(), Some("external:core-root-grant"));
+    assert!(Decision::from_node(&dec_a).is_ok());
+    assert!(dec_a.body["options"].as_array().unwrap().iter().all(|o| o.get("policy_grant").is_none()));
+    let edges_a: Vec<String> = st
+        .edge_list_kind(Some(&dec_a_id), None, Some("inbox_for"))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dst)
+        .collect();
+    assert_eq!(edges_a, vec!["node:task-ok"]);
+
+    // (b) `node_id = task-ok` -> single `inbox_for` edge (and only one `edge.put` event).
+    let seq_b = st.head_seq().unwrap();
+    let out_b: Value =
+        serde_json::from_str(invoke_ok(Some("task-ok"), 3).await.unwrap().as_text().unwrap()).unwrap();
+    let dec_b_id = out_b["message"]["body"]["decision_id"].as_str().unwrap().to_string();
+    assert_eq!(st.node_get(&dec_b_id).unwrap().unwrap().body["target_ref"], "task-ok");
+    assert_eq!(
+        st.edge_list_kind(Some(&dec_b_id), None, Some("inbox_for")).unwrap().len(),
+        1
+    );
+    let evs_b = st.events_since(seq_b, None).unwrap();
+    assert_eq!(
+        events_of(&evs_b, "edge.put")
+            .into_iter()
+            .filter(|e| e.payload["src"] == dec_b_id && e.payload["kind"] == "inbox_for")
+            .count(),
+        1,
+        "node_id == policy_grant.task_id must not emit duplicate inbox_for PutEdge"
+    );
+
+    // (c) Distinct valid `node_id` -> preserves its `target_ref` + `inbox_for`, adds `node:task-ok`.
+    let out_c: Value = serde_json::from_str(
+        invoke_ok(Some("task-other-node"), 4).await.unwrap().as_text().unwrap(),
+    )
+    .unwrap();
+    let dec_c_id = out_c["message"]["body"]["decision_id"].as_str().unwrap().to_string();
+    assert_eq!(st.node_get(&dec_c_id).unwrap().unwrap().body["target_ref"], "task-other-node");
+    let edges_c: BTreeSet<String> = st
+        .edge_list_kind(Some(&dec_c_id), None, Some("inbox_for"))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dst)
+        .collect();
+    assert_eq!(
+        edges_c,
+        BTreeSet::from(["node:task-ok".to_string(), "node:task-other-node".to_string()])
+    );
+
+    // (d) End-to-end: `decide_decision_with_policy_grant` accepts the emitted `store_reply`
+    //     decision and clears `task-ok`'s grant wait + `msg_a`'s human wait.
+    let st_e2e = st.clone();
+    let dec_a_e2e = dec_a_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let tenancy = impromptu_services::rbac::TenancyMode::single_user("human:alice");
+        decide_decision_with_policy_grant(
+            &st_e2e,
+            &human("alice"),
+            &dec_a_e2e,
+            DecisionChoice::Option { option_id: "approve".into(), note: None },
+            None,
+            DecisionMutationOpts {
+                scope: impromptu_services::inbox::InboxResponderScope {
+                    tenancy: Some(&tenancy),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("step 1 must accept store_reply-emitted policy_grant decision");
+        let _ = apply_policy_grant_follow_up(&st_e2e, &human("alice"), &dec_a_e2e).unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(st.node_get(&dec_a_id).unwrap().unwrap().body["decision_status"], "resolved");
+    assert!(!st.node_get(&msg_a_id).unwrap().unwrap().has_tag("waiting:human:alice"));
+    assert!(!st.node_get("task-ok").unwrap().unwrap().has_tag("waiting:external:core-root-grant"));
+    // Sibling open grant decisions (including `dec_c` posted with distinct `node_id`) were
+    // cancelled out-of-band by `reconcile_policy_grant_after_commit` and their message waits cleared.
+    assert_eq!(st.node_get(&dec_c_id).unwrap().unwrap().body["decision_status"], "cancelled");
+    let msg_c_id = out_c["message"]["id"].as_str().unwrap();
+    assert!(!st.node_get(msg_c_id).unwrap().unwrap().has_tag("waiting:human:alice"));
+}
