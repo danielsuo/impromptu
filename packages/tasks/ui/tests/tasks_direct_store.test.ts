@@ -3325,7 +3325,9 @@ describe('packages/tasks/ui Direct-Store max_body_bytes projection & body_trunca
       assert.equal(parked.parsed.canonical_decision_version, 6);
       assert.equal(parked.parsed.readiness_block_category, 'awaiting_decision');
       assert.equal(parked.parsed.task.block_category, 'awaiting_decision');
-      assert.equal(parked.parsed.readiness_ready, true);
+      assert.equal(parked.parsed.readiness_ready, false);
+      assert.equal(parked.parsed.readiness_deps_ready, true);
+      assert.equal(parked.parsed.readiness_reason, 'Awaiting decision');
       assert.equal(parked.parsed.readiness_unblocks_count, 0);
       // Inbox node must not pollute the task graph.
       assert.deepEqual(parked.parsed.children, []);
@@ -3342,7 +3344,9 @@ describe('packages/tasks/ui Direct-Store max_body_bytes projection & body_trunca
       assert.equal(todo.parsed.canonical_decision_version, 9);
       assert.equal(todo.parsed.readiness_block_category, 'awaiting_decision');
       assert.equal(todo.parsed.task.block_category, 'awaiting_decision');
-      assert.equal(todo.parsed.readiness_ready, true);
+      assert.equal(todo.parsed.readiness_ready, false);
+      assert.equal(todo.parsed.readiness_deps_ready, false);
+      assert.equal(todo.parsed.readiness_reason, 'Awaiting decision');
       assert.equal(todo.parsed.readiness_unblocks_count, 0);
       assert.equal(todo.parsed.task.prerequisites[0]?.id, 't-dep-open');
       assert.equal(todo.parsed.task.prerequisites[0]?.resolved, false);
@@ -3577,6 +3581,193 @@ describe('packages/tasks/ui Direct-Store max_body_bytes projection & body_trunca
         .map((x) => ((x.body['read'] as Record<string, unknown>)['Snapshot'] as { reads: unknown[] }).reads.length);
       assert.deepEqual(chunkLens, [64, 64, 64]);
       assert.equal(capped.parsed.canonical_decision?.decision_id, 'inb-needs');
+    }
+  });
+
+  it('populates readiness (ready, deps_ready, reason, unblocks_count) in Direct-Store detail with zero extra reads', async () => {
+    const mock = createMockDirectStore();
+    const isHydrationRead = (body: Record<string, unknown>): boolean => {
+      const reads = ((body['read'] as Record<string, unknown> | undefined)?.['Snapshot'] as { reads?: Array<Record<string, unknown>> } | undefined)?.reads;
+      return Array.isArray(reads) && reads.length > 0 && reads.every((x) => Boolean(x['Node']));
+    };
+
+    // Edge case 1: blocked/parked with 0 deps, waiting_on, external_hold, failed_parked, plain blocked, and linked decision.
+    mock.nodes.set('t-wait-ext', {
+      id: 't-wait-ext', owner: 'agent:worker', tags: ['task', 'status:blocked', 'waiting:external:foo', 'priority:1'],
+      body: { id: 't-wait-ext', title: 'Waiting external', status: 'blocked', priority: 1 },
+      version: 1, updated_at: 5_000,
+    });
+    mock.nodes.set('t-ext-hold', {
+      id: 't-ext-hold', owner: 'agent:worker', tags: ['task', 'status:blocked', 'priority:1'],
+      body: {
+        id: 't-ext-hold', title: 'Held externally', status: 'blocked', priority: 1,
+        external_hold: { target: 'v2', reason: 'Awaiting v2 cut', set_at_ms: 4_000 },
+      },
+      version: 1, updated_at: 5_000,
+    });
+    mock.nodes.set('t-failed-parked', {
+      id: 't-failed-parked', owner: 'agent:worker', tags: ['task', 'status:blocked', 'parked', 'priority:1'],
+      body: { id: 't-failed-parked', title: 'Failed parked', status: 'blocked', block_category: 'failed_parked', priority: 1 },
+      version: 1, updated_at: 5_000,
+    });
+    mock.nodes.set('t-plain-blocked', {
+      id: 't-plain-blocked', owner: 'agent:worker', tags: ['task', 'status:blocked', 'priority:1'],
+      body: { id: 't-plain-blocked', title: 'Plain blocked', status: 'blocked', priority: 1 },
+      version: 1, updated_at: 5_000,
+    });
+    mock.nodes.set('t-wait-human', {
+      id: 't-wait-human', owner: 'agent:worker', tags: ['task', 'status:blocked', 'waiting:human:owner', 'priority:1'],
+      body: { id: 't-wait-human', title: 'Waiting human', status: 'blocked', priority: 1 },
+      version: 1, updated_at: 5_000,
+    });
+    mock.nodes.set('t-parked-plain', {
+      id: 't-parked-plain', owner: 'agent:worker', tags: ['task', 'status:blocked', 'parked', 'priority:1'],
+      body: { id: 't-parked-plain', title: 'Parked no decision', status: 'blocked', blocked_kind: 'parked', priority: 1 },
+      version: 1, updated_at: 5_000,
+    });
+    mock.nodes.set('t-blocked-dec', {
+      id: 't-blocked-dec', owner: 'agent:worker', tags: ['task', 'status:blocked', 'priority:1'],
+      body: { id: 't-blocked-dec', title: 'Blocked with decision', status: 'blocked', priority: 1 },
+      version: 1, updated_at: 5_000,
+    });
+    mock.nodes.set('inb-blocked-dec', {
+      id: 'inb-blocked-dec', owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'attention:decision', 'decision:v1'],
+      body: {
+        inbox_kind: 'decision_request', status: 'pending', decision_status: 'open',
+        target_ref: 'node:t-blocked-dec',
+        decision_packet: { headline: 'Pick path', context: 'Need ruling', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+      },
+      version: 2, updated_at: 6_000,
+    });
+    mock.edges.push({ src: 'inb-blocked-dec', dst: 'node:t-blocked-dec', kind: 'inbox_for', created_at: 6_000 });
+
+    // Edge case 2: dep-waiting todo, unblocked todo or in_progress, and unblocks_count filtering live non-terminal tasks.
+    mock.nodes.set('t-dep-done', {
+      id: 't-dep-done', owner: 'agent:worker', tags: ['task', 'status:done', 'priority:2'],
+      body: { id: 't-dep-done', title: 'Done dep', status: 'done', priority: 2 },
+      version: 1, updated_at: 4_000,
+    });
+    mock.nodes.set('t-dep-active', {
+      id: 't-dep-active', owner: 'agent:worker', tags: ['task', 'status:in_progress', 'priority:2'],
+      body: { id: 't-dep-active', title: 'Active dep', status: 'in_progress', priority: 2 },
+      version: 1, updated_at: 4_100,
+    });
+    mock.nodes.set('t-dep-waiting', {
+      id: 't-dep-waiting', owner: 'agent:worker', tags: ['task', 'status:todo', 'priority:2'],
+      body: { id: 't-dep-waiting', title: 'Dep waiting', status: 'todo', priority: 2 },
+      version: 1, updated_at: 4_200,
+    });
+    mock.nodes.set('t-unblocked-todo', {
+      id: 't-unblocked-todo', owner: 'agent:worker', tags: ['task', 'status:todo', 'priority:2'],
+      body: { id: 't-unblocked-todo', title: 'Unblocked todo', status: 'todo', priority: 2 },
+      version: 1, updated_at: 4_300,
+    });
+    mock.nodes.set('t-unblocks-root', {
+      id: 't-unblocks-root', owner: 'agent:worker', tags: ['task', 'status:in_progress', 'priority:1'],
+      body: { id: 't-unblocks-root', title: 'Upstream root', status: 'in_progress', priority: 1 },
+      version: 1, updated_at: 4_400,
+    });
+    mock.nodes.set('t-down-todo', {
+      id: 't-down-todo', owner: 'agent:worker', tags: ['task', 'status:todo', 'priority:2'],
+      body: { id: 't-down-todo', title: 'Downstream live todo', status: 'todo', priority: 2 },
+      version: 1, updated_at: 4_500,
+    });
+    mock.nodes.set('t-down-done', {
+      id: 't-down-done', owner: 'agent:worker', tags: ['task', 'status:done', 'priority:2'],
+      body: { id: 't-down-done', title: 'Downstream done', status: 'done', priority: 2 },
+      version: 1, updated_at: 4_600,
+    });
+    mock.nodes.set('t-down-del', {
+      id: 't-down-del', owner: 'agent:worker', tags: ['task', 'status:todo', 'priority:2'],
+      body: { id: 't-down-del', title: 'Downstream deleted', status: 'todo', priority: 2 },
+      version: 1, updated_at: 4_700,
+      deleted: true,
+    } as MockNode & { deleted: boolean });
+    mock.edges.push(
+      { src: 't-dep-waiting', dst: 'node:t-dep-active', kind: 'depends_on', created_at: 4_200 },
+      { src: 't-unblocked-todo', dst: 'node:t-dep-done', kind: 'depends_on', created_at: 4_300 },
+      { src: 't-down-todo', dst: 'node:t-unblocks-root', kind: 'depends_on', created_at: 4_500 },
+      { src: 't-down-done', dst: 'node:t-unblocks-root', kind: 'depends_on', created_at: 4_600 },
+      { src: 't-down-del', dst: 'node:t-unblocks-root', kind: 'depends_on', created_at: 4_700 },
+    );
+
+    // Edge case 3: terminal statuses.
+    for (const st of ['done', 'cancelled', 'archived'] as const) {
+      mock.nodes.set(`t-term-${st}`, {
+        id: `t-term-${st}`, owner: 'agent:worker', tags: ['task', `status:${st}`, 'priority:2'],
+        body: { id: `t-term-${st}`, title: `Term ${st}`, status: st, priority: 2 },
+        version: 1, updated_at: 5_000,
+      });
+    }
+
+    const { client, recorded } = wrapStrictProjection(mock.client);
+
+    const rWaitExt = await tasksMod.requestTaskDetail(client, 't-wait-ext');
+    assert.equal(rWaitExt.parsed.readiness_ready, false);
+    assert.equal(rWaitExt.parsed.readiness_deps_ready, true);
+    assert.equal(rWaitExt.parsed.readiness_reason, 'Waiting on external:foo');
+    assert.equal(rWaitExt.parsed.readiness_block_category, undefined);
+
+    const rExtHold = await tasksMod.requestTaskDetail(client, 't-ext-hold');
+    assert.equal(rExtHold.parsed.readiness_ready, false);
+    assert.equal(rExtHold.parsed.readiness_deps_ready, true);
+    assert.equal(rExtHold.parsed.readiness_reason, 'Held externally on v2');
+
+    const rFailedParked = await tasksMod.requestTaskDetail(client, 't-failed-parked');
+    assert.equal(rFailedParked.parsed.readiness_ready, false);
+    assert.equal(rFailedParked.parsed.readiness_deps_ready, true);
+    assert.equal(rFailedParked.parsed.readiness_reason, 'Parked after repeated failures');
+    assert.equal(rFailedParked.parsed.readiness_block_category, 'failed_parked');
+
+    const rPlainBlocked = await tasksMod.requestTaskDetail(client, 't-plain-blocked');
+    assert.equal(rPlainBlocked.parsed.readiness_ready, false);
+    assert.equal(rPlainBlocked.parsed.readiness_deps_ready, true);
+    assert.equal(rPlainBlocked.parsed.readiness_reason, 'Blocked');
+    assert.equal(rPlainBlocked.parsed.readiness_block_category, undefined);
+
+    const rBlockedDec = await tasksMod.requestTaskDetail(client, 't-blocked-dec');
+    assert.equal(rBlockedDec.parsed.readiness_ready, false);
+    assert.equal(rBlockedDec.parsed.readiness_deps_ready, true);
+    assert.equal(rBlockedDec.parsed.readiness_reason, 'Awaiting decision');
+    assert.equal(rBlockedDec.parsed.readiness_block_category, 'awaiting_decision');
+
+    const rDepWaiting = await tasksMod.requestTaskDetail(client, 't-dep-waiting');
+    assert.equal(rDepWaiting.parsed.readiness_ready, false);
+    assert.equal(rDepWaiting.parsed.readiness_deps_ready, false);
+    assert.equal(rDepWaiting.parsed.readiness_reason, 'Blocked by 1 task');
+
+    const rUnblockedTodo = await tasksMod.requestTaskDetail(client, 't-unblocked-todo');
+    assert.equal(rUnblockedTodo.parsed.readiness_ready, true);
+    assert.equal(rUnblockedTodo.parsed.readiness_deps_ready, true);
+    assert.equal(rUnblockedTodo.parsed.readiness_reason, undefined);
+
+    const rUnblocksRoot = await tasksMod.requestTaskDetail(client, 't-unblocks-root');
+    assert.equal(rUnblocksRoot.parsed.readiness_ready, true);
+    assert.equal(rUnblocksRoot.parsed.readiness_deps_ready, true);
+    assert.equal(rUnblocksRoot.parsed.readiness_reason, undefined);
+    assert.equal(rUnblocksRoot.parsed.readiness_unblocks_count, 1);
+
+    for (const [st, expectedReason] of [['done', 'Done'], ['cancelled', 'Cancelled'], ['archived', 'Archived']] as const) {
+      recorded.length = 0;
+      const rTerm = await tasksMod.requestTaskDetail(client, `t-term-${st}`);
+      assert.equal(recorded.filter((x) => isHydrationRead(x.body)).length, 0, `${st}: 0 extra reads`);
+      assert.equal(rTerm.parsed.readiness_ready, false);
+      assert.equal(rTerm.parsed.readiness_reason, expectedReason);
+      assert.equal(rTerm.parsed.readiness_block_category, undefined);
+    }
+
+    for (const [id, expectedReason] of [['t-wait-human', 'Waiting on human:owner'], ['t-parked-plain', 'Blocked']] as const) {
+      recorded.length = 0;
+      const r = await tasksMod.requestTaskDetail(client, id);
+      assert.equal(recorded.filter((x) => x.path.endsWith('/api/v1/read')).length, 1, `${id}: single snapshot read`);
+      assert.equal(recorded.filter((x) => isHydrationRead(x.body)).length, 0, `${id}: 0 hydration reads`);
+      assert.equal(recorded.filter((x) => x.path.includes('/api/inbox')).length, 0, `${id}: 0 /api/inbox GETs`);
+      assert.equal(r.parsed.readiness_ready, false);
+      assert.equal(r.parsed.readiness_deps_ready, true);
+      assert.equal(r.parsed.readiness_reason, expectedReason);
+      assert.equal(r.parsed.readiness_block_category, undefined);
+      assert.equal(r.parsed.task.block_category, undefined);
     }
   });
 

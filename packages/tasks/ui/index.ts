@@ -9498,6 +9498,70 @@ async function buildTaskDetailResponseFromStore(
       at: e.created_at,
     }));
 
+  const targetStatus = extractTaskStatusFromNode(parsedTarget);
+  const cancelledTask = targetStatus === 'cancelled'
+    || isCancelledTok(asStr(parsedTarget.body['resolution']).trim().toLowerCase())
+    || parsedTarget.tags.some((g) => {
+      const l = g.trim().toLowerCase();
+      return isCancelledTok(l) || isCancelledTok(l.replace(/^status:/, ''));
+    });
+  const targetPrereqs = Array.isArray(taskJson['prerequisites']) ? taskJson['prerequisites'] : [];
+  const unresolvedPrereqCount = targetPrereqs.filter((p) => {
+    if (!isObj(p)) return false;
+    return p['resolved'] !== true && p['status'] !== 'done';
+  }).length;
+  const depsReady = unresolvedPrereqCount === 0;
+  const externalHold = parseExternalHold(taskJson['external_hold']);
+  const waitingTargets = (Array.isArray(taskJson['waiting_on']) ? taskJson['waiting_on'] : [])
+    .map((w) => (isObj(w) ? asStr(w['target']).trim() : ''))
+    .filter((w): w is string => w.length > 0);
+  const existingBlockCat = normalizeWorkHoldState(taskJson['block_category']);
+  const readinessBlockCat: WorkHoldState | null = targetTerminal || cancelledTask
+    ? null
+    : (linkedCanon ? 'awaiting_decision' : existingBlockCat);
+  const readinessReady = depsReady
+    && !targetTerminal
+    && !cancelledTask
+    && targetStatus !== 'blocked'
+    && targetStatus !== 'needs_decision'
+    && !externalHold
+    && waitingTargets.length === 0
+    && !readinessBlockCat;
+  const readinessReason: string | null = readinessReady
+    ? null
+    : cancelledTask
+      ? 'Cancelled'
+      : targetStatus === 'done'
+        ? 'Done'
+        : targetStatus === 'archived'
+          ? 'Archived'
+          : readinessBlockCat === 'awaiting_decision'
+            ? 'Awaiting decision'
+            : externalHold
+              ? `Held externally on ${externalHold.target}`
+              : readinessBlockCat === 'failed_parked'
+                ? 'Parked after repeated failures'
+                : unresolvedPrereqCount > 0
+                  ? formatBlockedByTasks(unresolvedPrereqCount)
+                  : waitingTargets.length > 0
+                    ? `Waiting on ${waitingTargets.join(', ')}`
+                    : 'Blocked';
+  const liveUnblockIds = new Set<string>();
+  for (const u of unblocks) {
+    if (u['exists'] !== true || u['deleted'] === true) continue;
+    const uid = asStr(u['id']).trim();
+    const ust = asStr(u['status']).trim();
+    if (!uid || (ust && isTerminalStatus(normalizeTaskStatus(ust)))) continue;
+    liveUnblockIds.add(uid);
+  }
+  const readinessJson: Record<string, unknown> = {
+    ready: readinessReady,
+    deps_ready: depsReady,
+    unblocks_count: liveUnblockIds.size,
+    ...(readinessReason ? { reason: readinessReason } : {}),
+    ...(readinessBlockCat ? { block_category: readinessBlockCat } : {}),
+  };
+
   const raw: JsonObject = {
     store_id: cfg.storeId,
     task: taskJson as unknown as JsonValue,
@@ -9519,9 +9583,9 @@ async function buildTaskDetailResponseFromStore(
     thread: threadMessages as unknown as JsonValue,
     activity_thread_id: null,
     activity_thread: [] as unknown as JsonValue,
+    readiness: readinessJson as unknown as JsonValue,
     ...(linkedCanon
       ? {
-          readiness: { block_category: 'awaiting_decision' } as unknown as JsonValue,
           canonical_decision: linkedCanon.data as unknown as JsonValue,
           ...(linkedCanon.version !== undefined ? { canonical_decision_version: linkedCanon.version } : {}),
         }
@@ -15608,7 +15672,9 @@ export function mountTasksDetail(
           ? (t.external_hold ? `Held externally (${t.external_hold.target})` : HOLD_META.held_external[0])
           : hold
             ? HOLD_META[hold][0]
-            : (unresolvedCount > 0 ? formatBlockedByTasks(unresolvedCount) : 'Waiting on prerequisites');
+            : (unresolvedCount > 0
+              ? formatBlockedByTasks(unresolvedCount)
+              : (detail.readiness_reason || (t.status === 'blocked' ? 'Blocked' : 'Waiting on prerequisites')));
     addMeta('Readiness', readyText);
     if (detail.readiness_unblocks_count > 0) {
       addMeta('Unblocks', `${detail.readiness_unblocks_count} task${detail.readiness_unblocks_count === 1 ? '' : 's'}`);
@@ -16373,6 +16439,7 @@ export function mountTasksDetail(
             basePatchedAtGen = newer.patchedAtGen;
             recomputeDetail();
           }
+          if (detail) loadCanonDecision(detail.task, effStore);
           render();
           return;
         }

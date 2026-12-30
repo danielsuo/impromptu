@@ -8219,4 +8219,129 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       else ceRegistry.delete('imp-confirm-gate');
     }
   });
+
+  it('renders accurate Readiness/Unblocks rows in Tasks drawer and clears stale canonInbox in mutatedMidFlight reload', async () => {
+    const waitTick = () => new Promise((r) => setTimeout(r, 25));
+    const json = (body: unknown, status = 200, seq = 10) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json', 'x-imp-store-seq': String(seq) },
+      });
+
+    // 1. Plain blocked task with no hold, 0 deps, and blocked_reason === 'Blocked' (so isShown dedups 'Blocked')
+    //    must still render Readiness: Blocked (never 'Ready' or 'Waiting on prerequisites'), and Unblocks: 2 tasks.
+    const metaClient = {
+      directStore: false as const,
+      async fetch(input: RequestInfo | URL): Promise<Response> {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const u = new URL(urlStr, 'http://imp.local');
+        if (u.pathname === '/api/tasks/t-blk-plain') {
+          return json({
+            store_id: 'default',
+            task: {
+              id: 't-blk-plain', title: 'Plain blocked', status: 'blocked', priority: 1, version: 1,
+              blocked_reason: 'Blocked',
+            },
+            readiness: { ready: false, deps_ready: true, reason: 'Blocked', unblocks_count: 2 },
+          });
+        }
+        return json({ error: 'unexpected' }, 404);
+      },
+    } as unknown as import('@imp/core/host/client').ImpClient;
+
+    const hostMeta = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(hostMeta);
+    const ctxMeta = makeCtx({ view: 'tasks', task: 't-blk-plain' });
+    const hMeta = tasksMod.mountTasksDetail(hostMeta as unknown as HTMLElement, ctxMeta.ctx, { client: metaClient });
+    await waitTick();
+    await waitTick();
+    const metaRows = new Map<string, string>();
+    for (const row of hostMeta.querySelectorAll('.imp-tasks-meta-row')) {
+      const k = row.querySelector('.imp-tasks-meta-key')?.textContent?.trim() ?? '';
+      const v = row.querySelector('.imp-tasks-meta-val')?.textContent?.trim() ?? '';
+      if (k) metaRows.set(k, v);
+    }
+    assert.equal(metaRows.get('Readiness'), 'Blocked');
+    assert.equal(metaRows.get('Unblocks'), '2 tasks');
+    hMeta.dispose();
+    ctxMeta.ac.abort();
+    hostMeta.remove();
+
+    // 2. Mid-flight reload (mutatedMidFlight early-return branch): loadCanonDecision clears stale canonInbox before render().
+    let detailCalls = 0;
+    let releaseSecondDetail: (() => void) | null = null;
+    let inboxGets = 0;
+    const midClient = {
+      directStore: false as const,
+      async fetch(input: RequestInfo | URL): Promise<Response> {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const u = new URL(urlStr, 'http://imp.local');
+        if (u.pathname === '/api/tasks/t-mid-clear') {
+          detailCalls += 1;
+          if (detailCalls === 1) {
+            return json({
+              store_id: 'default',
+              task: {
+                id: 't-mid-clear', title: 'Midflight task', status: 'blocked', priority: 1, version: 4,
+                decision: { inbox_id: 'inb-mid-1', question: 'Continue?' },
+              },
+              readiness: { ready: false, deps_ready: true, reason: 'Awaiting decision', unblocks_count: 0 },
+            });
+          }
+          await new Promise<void>((r) => { releaseSecondDetail = r; });
+          return json({
+            store_id: 'default',
+            task: {
+              id: 't-mid-clear', title: 'Midflight task', status: 'blocked', priority: 1, version: 4,
+              decision: { inbox_id: 'inb-mid-1', question: 'Continue?' },
+            },
+            readiness: { ready: false, deps_ready: true, reason: 'Awaiting decision', unblocks_count: 0 },
+          });
+        }
+        if (u.pathname === '/api/inbox') {
+          inboxGets += 1;
+          return json({
+            items: [{
+              id: 'inb-mid-1', node_version: 2, decision_status: 'open', target_ref: 'node:t-mid-clear',
+              decision_packet: { headline: 'Midflight decision', context: 'Ctx', options: [{ id: 'go', label: 'Go', door: 'two_way' }] },
+            }],
+          });
+        }
+        return json({ error: 'unexpected' }, 404);
+      },
+    } as unknown as import('@imp/core/host/client').ImpClient;
+
+    const hostMid = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(hostMid);
+    const ctxMid = makeCtx({ view: 'tasks', task: 't-mid-clear' });
+    const hMid = tasksMod.mountTasksDetail(hostMid as unknown as HTMLElement, ctxMid.ctx, { client: midClient });
+    await waitTick();
+    await waitTick();
+    assert.equal(inboxGets, 1);
+    assert.ok(hostMid.querySelector('[data-part="work-decision-card"]'), 'initial canonInbox card rendered');
+
+    // Trigger reload #2 via relevant SSE delta (held in flight), then bump mutationGen and put a newer patchedAtGen
+    // detail in LRU without decision/awaiting_decision so reload #2 enters the mutatedMidFlight early-return branch.
+    ctxMid.emitTaskDelta('t-mid-clear', ['task']);
+    ctxMid.syncSig.value = { ...ctxMid.syncSig.peek(), lastSeq: 12 };
+    for (let i = 0; i < 20 && detailCalls < 2; i += 1) await waitTick();
+    assert.equal(detailCalls, 2);
+    assert.ok(releaseSecondDetail, 'second detail fetch held in flight');
+    const nextGen = tasksMod.invalidateTasksClientEtags(midClient);
+    const newerDetail = tasksMod.parseTaskDetailResponse({
+      store_id: 'default',
+      task: { id: 't-mid-clear', title: 'Midflight task', status: 'in_progress', priority: 1, version: 4 },
+      readiness: { ready: true, deps_ready: true, unblocks_count: 0 },
+    })!;
+    tasksMod.putTaskDetailLru(midClient, tasksMod.resolveTasksCacheScope({ client: midClient, storeId: 'default' }), newerDetail, { patchedAtGen: nextGen });
+    releaseSecondDetail!();
+    await waitTick();
+    await waitTick();
+
+    assert.equal(inboxGets, 1, 'no extra /api/inbox GET when clearing stale canonInbox');
+    assert.equal(hostMid.querySelector('[data-part="work-decision-card"]'), null, 'stale canonInbox cleared in mutatedMidFlight branch');
+    hMid.dispose();
+    ctxMid.ac.abort();
+    hostMid.remove();
+  });
 });
