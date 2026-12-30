@@ -2,7 +2,7 @@
 // (specs/mobile-native.md).
 
 /** Canonical native shell version stamped by `mobile/scripts/release_meta.py`. */
-export const APP_VERSION = '0.0.2620';
+export const APP_VERSION = '0.0.2621';
 export const APP_MIN_PROTO = 1;
 export const APP_MAX_PROTO = 2;
 export const IMP_HOST_VERSION = 1;

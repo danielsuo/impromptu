@@ -918,7 +918,7 @@ public actor PushRegistrationCoordinator {
     }
 }
 
-/// Parsed opaque `imp` APNs envelope emitted by `push-relay/src/apns.rs`.
+/// Parsed opaque `imp` APNs envelope emitted by `mobile/push-relay/src/apns.rs`.
 public struct ApnsImpEnvelope: Equatable, Sendable {
     public enum Mode: String, Equatable, Sendable {
         case e2ee

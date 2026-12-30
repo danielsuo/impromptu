@@ -1391,11 +1391,11 @@ category = "service"
 tier = "opt_in_keep"
 status = "implemented"
 priority = 2
-paths = ["push-relay", "push-relay/Cargo.toml"]
-owner_ref = "push-relay"
+paths = ["mobile/push-relay", "mobile/push-relay/Cargo.toml"]
+owner_ref = "mobile/push-relay"
 notes = "FCM path awaits an Android client."
 [feature.test_layers]
-l1_unit = ["push-relay/tests/relay_test.rs", "push-relay/tests/concurrency_test.rs"]
+l1_unit = ["mobile/push-relay/tests/relay_test.rs", "mobile/push-relay/tests/concurrency_test.rs"]
 l2_ui = "na"
 l3_e2e = "na"
 

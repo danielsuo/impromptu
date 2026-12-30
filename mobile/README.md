@@ -40,6 +40,10 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
   `imp-mobile-demo` embedding `impromptu_store` + `impromptu_ui`, the Sudoku
   `demo.sqlite` seeder, and writable `Application Support/demo/store.db`
   lifecycle + one-tap reset).
+- `mobile/push-relay/` — standalone Cargo workspace (`impromptu_push_relay`,
+  binary `imp-push-relay`) outside the root `Cargo.toml` providing the
+  stateless, zero-database E2EE push relay for both iOS (APNs HTTP/2) and
+  Android (FCM HTTP v1); see `mobile/push-relay/README.md`.
 - `mobile/scripts/build.sh` — compiles `mobile/src/` into gitignored
   `mobile/dist/`.
 - `mobile/scripts/sync_web.sh` — deterministically stages gitignored

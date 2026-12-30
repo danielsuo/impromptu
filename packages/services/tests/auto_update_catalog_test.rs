@@ -664,6 +664,10 @@ fn pending_change_delta_normalizes_scrubs_classifies_and_projects_through_probe(
         "Mobile"
     );
     assert_eq!(
+        classify_change_area(&["mobile/push-relay/src/apns.rs"], "rotate jwt"),
+        "Server"
+    );
+    assert_eq!(
         classify_change_area(&["specs/overview.md", "README.md"], "document flow"),
         "Docs"
     );

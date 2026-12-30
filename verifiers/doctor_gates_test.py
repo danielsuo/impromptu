@@ -1048,7 +1048,7 @@ class DoctorGatesTest(unittest.TestCase):
         "# Mobile\n\nOutputs: `mobile/dist/` and `mobile/www/`.\n",
     )
     _write(self.ws / "mobile/ios/README.md", "# Mobile iOS\n")
-    _write(self.ws / "push-relay/README.md", "# Push Relay\n")
+    _write(self.ws / "mobile/push-relay/README.md", "# Push Relay\n")
     self._assert_pass(self._run_doctor())
 
     for bad in (
@@ -1058,7 +1058,8 @@ class DoctorGatesTest(unittest.TestCase):
         "ui/scratch.markdown",
         "mobile/NOTES.md",
         "mobile/ios/NOTES.md",
-        "push-relay/NOTES.md",
+        "mobile/push-relay/NOTES.md",
+        "push-relay/README.md",
     ):
       p = self.ws / bad
       _write(p, "# Unsolicited\n")
@@ -3097,7 +3098,7 @@ class DoctorGatesTest(unittest.TestCase):
 
   def test_push_relay_boundary_and_standalone_workspace(self) -> None:
     _write(
-        self.ws / "push-relay/Cargo.toml",
+        self.ws / "mobile/push-relay/Cargo.toml",
         (
             "[package]\n"
             'name = "impromptu_push_relay"\n'
@@ -3117,20 +3118,39 @@ class DoctorGatesTest(unittest.TestCase):
             "serde.workspace = true\n"
         ),
     )
-    _write(self.ws / "push-relay/src/lib.rs", "pub const OK: bool = true;\n")
-    _write(self.ws / "push-relay/README.md", "# Push Relay\n")
+    _write(
+        self.ws / "mobile/push-relay/src/lib.rs",
+        "pub const OK: bool = true;\n",
+    )
+    _write(
+        self.ws / "mobile/push-relay/src/bin/ok.rs",
+        'pub const DOC: &str = include_str!("../../README.md");\n',
+    )
+    _write(self.ws / "mobile/push-relay/README.md", "# Push Relay\n")
+    pr_build = self.ws / "mobile/push-relay/BUILD"
+    _write(
+        pr_build,
+        (
+            "package(default_visibility ="
+            ' ["//example/impromptu/mobile/push-relay:__subpackages__"])\n'
+        ),
+    )
     self._assert_pass(self._run_doctor())
+    pr_build.unlink()
 
     for rel, body in (
         (
             "ui/core/leak.ts",
-            "import { x } from '../../push-relay/src/lib';\nexport { x };\n",
+            (
+                "import { x } from '../../mobile/push-relay/src/lib';\n"
+                "export { x };\n"
+            ),
         ),
         (
             "core/src/leak.rs",
             (
                 "pub const X: &str ="
-                ' include_str!("../../push-relay/src/lib.rs");\n'
+                ' include_str!("../../mobile/push-relay/src/lib.rs");\n'
             ),
         ),
         ("imp/src/leak.rs", "use impromptu_push_relay::OK;\n"),
@@ -3140,19 +3160,26 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "ui/BUILD",
-            'deps = ["//example/impromptu/push-relay:impromptu_push_relay"]\n',
+            (
+                'deps = ["//example/impromptu/mobile/push-relay:'
+                'impromptu_push_relay"]\n'
+            ),
         ),
         (
             "ui/BUILD",
-            'deps = ["//example/impromptu/push-relay"]\n',
+            'deps = ["//example/impromptu/mobile/push-relay"]\n',
         ),
         (
-            "push-relay/src/leak.rs",
-            'pub const X: &str = include_str!("../../core/src/lib.rs");\n',
+            "mobile/push-relay/src/leak.rs",
+            'pub const X: &str = include_str!("../../../core/src/lib.rs");\n',
         ),
         (
-            "push-relay/src/leak.rs",
-            '#[path = "../../core/src/lib.rs"]\nmod core_leak;\n',
+            "mobile/push-relay/src/leak.rs",
+            '#[path = "../../../core/src/lib.rs"]\nmod core_leak;\n',
+        ),
+        (
+            "mobile/push-relay/src/leak.rs",
+            'pub const X: &str = include_str!("../../rust/src/lib.rs");\n',
         ),
     ):
       p = self.ws / rel
@@ -3162,35 +3189,41 @@ class DoctorGatesTest(unittest.TestCase):
 
     root_cargo = self.ws / "Cargo.toml"
     orig_root = root_cargo.read_text(encoding="utf-8")
-    _write(
-        root_cargo,
-        orig_root.replace('"core",', '"core",\n    "push-relay",', 1),
-    )
-    self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
+    for bad_member in ("mobile/push-relay", "mobile/*"):
+      _write(
+          root_cargo,
+          orig_root.replace('"core",', f'"core",\n    "{bad_member}",', 1),
+      )
+      self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
     _write(root_cargo, orig_root)
 
     store_cargo = self.ws / "packages/store/Cargo.toml"
     orig_store = store_cargo.read_text(encoding="utf-8")
     _write(
         store_cargo,
-        orig_store + '\nimpromptu_push_relay = { path = "../../push-relay" }\n',
+        orig_store
+        + '\nimpromptu_push_relay = { path = "../../mobile/push-relay" }\n',
     )
     self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
     _write(store_cargo, orig_store)
 
-    pr_build = self.ws / "push-relay/BUILD"
     for bad_dep in (
         "//example/impromptu/core:impromptu_core",
         "//example/impromptu/imp",
+        "//example/impromptu/mobile",
+        "//example/impromptu/mobile/rust:impromptu_mobile",
+        "//example/impromptu/mobile/push-relay-other:x",
+        "../rust/src/lib.rs",
     ):
       _write(pr_build, f'deps = ["{bad_dep}"]\n')
       self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
       pr_build.unlink()
 
-    # push-relay must not depend back on workspace crates, use git/wildcard
-    # sources, use target-scoped path deps, or omit its standalone [workspace].
+    # mobile/push-relay must not depend back on workspace crates, use
+    # git/wildcard sources, use target-scoped path deps, or omit its standalone
+    # [workspace].
     _write(
-        self.ws / "push-relay/Cargo.toml",
+        self.ws / "mobile/push-relay/Cargo.toml",
         (
             "[package]\n"
             'name = "impromptu_push_relay"\n'
@@ -3199,12 +3232,12 @@ class DoctorGatesTest(unittest.TestCase):
             "[workspace]\n"
             'resolver = "2"\n\n'
             "[workspace.dependencies]\n"
-            'impromptu_core = { path = "../core" }\n'
+            'impromptu_core = { path = "../../core" }\n'
             'serde = "*"\n'
             'tokio = { git = "https://example.com/tokio.git" }\n'
             'rogue = "1"\n\n'
             "[target.'cfg(unix)'.dependencies]\n"
-            'unix_core = { path = "../core" }\n'
+            'unix_core = { path = "../../core" }\n'
         ),
     )
     res_bad = self._run_doctor(extra_args=("--verbose",))
@@ -3214,7 +3247,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(res_bad, "unix_core")
 
     _write(
-        self.ws / "push-relay/Cargo.toml",
+        self.ws / "mobile/push-relay/Cargo.toml",
         (
             "[package]\n"
             'name = "impromptu_push_relay"\n'
@@ -6914,17 +6947,17 @@ class DoctorGatesTest(unittest.TestCase):
         "#[expect(dead_code)]\npub fn run() {}\n",
     )
     _write(
-        self.ws / "push-relay/src/bad.rs",
+        self.ws / "mobile/push-relay/src/bad.rs",
         "#[allow(dead_code)]\npub fn relay_bad() {}\n",
     )
     res_prot = self._run_doctor()
     self._assert_fail(res_prot, "hygiene-rust-allow")
     self._assert_fail(res_prot, "core/src/lib.rs:1")
     self._assert_fail(res_prot, "imp/src/lib.rs:1")
-    self._assert_fail(res_prot, "push-relay/src/bad.rs:1")
+    self._assert_fail(res_prot, "mobile/push-relay/src/bad.rs:1")
     _write(self.ws / "core/src/lib.rs", orig_core_lib)
     _write(self.ws / "imp/src/lib.rs", orig_imp_lib)
-    shutil.rmtree(self.ws / "push-relay")
+    shutil.rmtree(self.ws / "mobile/push-relay")
 
     _write(
         self.ws / "packages/extra/Cargo.toml",
@@ -7017,12 +7050,12 @@ class DoctorGatesTest(unittest.TestCase):
     _write(self.ws / "ARCHITECTURE.md", orig_arch)
     _write(self.ws / "packages/README.md", orig_plugins_md)
 
-    # Standalone mobile/rust/Cargo.toml and push-relay/Cargo.toml parity, plus
-    # push-relay/ hygiene-rust-allow positive (tests/ & target/) and negative
-    # (src/ #[allow] & #[expect]) cases.
+    # Standalone mobile/rust/Cargo.toml and mobile/push-relay/Cargo.toml parity,
+    # plus mobile/push-relay/ hygiene-rust-allow positive (tests/ & target/) and
+    # negative (src/ #[allow] & #[expect]) cases.
     for sa_dir, sa_pkg in (
         ("mobile/rust", "impromptu_mobile"),
-        ("push-relay", "impromptu_push_relay"),
+        ("mobile/push-relay", "impromptu_push_relay"),
     ):
       sa_cargo_rel = f"{sa_dir}/Cargo.toml"
       sa_ok = (

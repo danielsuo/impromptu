@@ -131,9 +131,9 @@ Build the TLS-enabled release binary with Cargo (the Cargo build enables
 root certificates):
 
 ```sh
-cargo test --manifest-path push-relay/Cargo.toml
-cargo clippy --manifest-path push-relay/Cargo.toml --all-targets -- -D warnings
-cargo build --release --manifest-path push-relay/Cargo.toml --bin imp-push-relay
+cargo test --manifest-path mobile/push-relay/Cargo.toml
+cargo clippy --manifest-path mobile/push-relay/Cargo.toml --all-targets -- -D warnings
+cargo build --release --manifest-path mobile/push-relay/Cargo.toml --bin imp-push-relay
 ```
 
 To provision and run in production behind a TLS-terminating reverse proxy or

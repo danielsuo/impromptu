@@ -322,6 +322,8 @@ for case_spec in \
   "mobile/README.md|false|none|" \
   "mobile/ios/README.md|false|none|" \
   "mobile/rust/BUILD|false|none|" \
+  "mobile/push-relay/src/lib.rs|false|none|" \
+  "mobile/push-relay/Cargo.toml|false|none|" \
   "mobile/scripts/BUILD|false|none|" \
   "mobile/scripts/sync_theme_test.py|false|none|" \
   "mobile/tests/zone_a.test.ts|false|none|" \

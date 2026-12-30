@@ -91,9 +91,9 @@ At `[HEAD]`, Impromptu has 34 open-source plugin directories under `plugins/*`
 (`623` non-test Rust files / `721,110` L; `117` non-test TypeScript files /
 `225,678` L) plus 6 non-plugin Cargo workspace members (`core`, `imp`,
 `imp/tests/common`, `eval`, `ui`, `ui/embedded_assets`; `194` files /
-`210,035` L) and 2 standalone Cargo crates (`mobile/rust`, `push-relay`; `18`
-files / `7,786` L). The core defect is not that features ship a protocol and a
-UI together. The defect is that one word — `plugin` — conflates **six**
+`210,035` L) and 2 standalone Cargo crates (`mobile/rust`, `mobile/push-relay`;
+`18` files / `7,786` L). The core defect is not that features ship a protocol
+and a UI together. The defect is that one word — `plugin` — conflates **six**
 unrelated units into a single artifact:
 
 1.  An installable directory on disk.
@@ -207,10 +207,10 @@ named owner:
 
 <!-- mdformat on -->
 
-Supporting non-runtime repository directories (`eval/`, `mobile/`,
-`push-relay/`, `specs/`, `verifiers/`, `scripts/`) keep their existing roles;
-`eval/` and `mobile/rust/` are consumers (never imported by `core/`, `ui/`, or
-`packages/*`). Downstream distributions MAY maintain a parallel
+Supporting non-runtime repository directories (`eval/`, `mobile/` including
+`mobile/push-relay/`, `specs/`, `verifiers/`, `scripts/`) keep their existing
+roles; `eval/` and `mobile/rust/` are consumers (never imported by `core/`,
+`ui/`, or `packages/*`). Downstream distributions MAY maintain a parallel
 `<vendor>/packages/` overlay following the exact same six-slot and depth-1 star
 rules (`TrustRing::Ring1b` when compiled in, `Ring2` when installed
 externally).
@@ -1000,7 +1000,7 @@ modules migrate from `core/src/` into `imp/src/runtime/`):
 | `imp/` | 1 (+ `imp/tests/common`) | `55,000` (`src/pkg <= 10,000`, `src/runtime <= 10,000`) | Unconditional `packages/*` deps (all `packages/*` MUST be `optional = true`); `impromptu_ui` `optional = true`; `0` new external crates | `33,326` L at `[HEAD]` + `~8,102` L I/O/supervisor moved from `core/` + `imp/src/pkg/` + `services` host-setup wiring, minus `PolicyDocBundle` overlay logic (to `packages/store`) and `Flywheel`. |
 | `ui/` | 3 (`manifest`, `host`, `embedded_assets`) | `45,000` (`manifest <= 16,000`, `embedded_assets <= 100`) | `imp/`, `packages/*`, `rusqlite`; `manifest` bans `axum`/`reqwest`/`image`/`nix` | Strictly `core/` only + `imp state` HTTP/SSE at runtime. `manifest` holds up to `15,100` L; `ui/` down from `152,347` L post-`W5`. |
 | `skills/` | `0` | `0` *(Markdown only)* | Any `Cargo.toml` or `.rs` file | Literal universal `SKILL.md` files + `references/`. Loader lives in `packages/skills` (`11,093` L at `[HEAD]`). |
-| `packages/*` | 1+ per equal-peer package | Per-package ratchet (no new monoliths) | Any sibling `packages/B`, `imp/`, `ui/*` (Rust), `eval/`, `mobile/rust`, `push-relay`; `packages/agent` bans `rusqlite`/`axum`/`reqwest` | Strictly `core/` only (depth-1 star). No `packages/default/`, `packages/solo/`, or `packages/core-tools/`. |
+| `packages/*` | 1+ per equal-peer package | Per-package ratchet (no new monoliths) | Any sibling `packages/B`, `imp/`, `ui/*` (Rust), `eval/`, `mobile/rust`, `mobile/push-relay`; `packages/agent` bans `rusqlite`/`axum`/`reqwest` | Strictly `core/` only (depth-1 star). No `packages/default/`, `packages/solo/`, or `packages/core-tools/`. |
 
 <!-- mdformat on -->
 
@@ -1012,8 +1012,8 @@ fail-closed CI checks in `verifiers/doctor.sh --strict` (and `check_g1_dag` in
 
 1.  **Guardrail 1 — Strict Depth-1 Star DAG (`boundary-core-pkg-dag`):**
     -   Every `packages/*` Rust crate MAY depend **only** on `impromptu_core`
-        (never `imp/`, `ui/*`, `eval/`, `mobile/rust`, `push-relay`, or any
-        sibling `packages/B`). Fixes the `[HEAD]` `check_g1_dag` bug in
+        (never `imp/`, `ui/*`, `eval/`, `mobile/rust`, `mobile/push-relay`, or
+        any sibling `packages/B`). Fixes the `[HEAD]` `check_g1_dag` bug in
         `plugins/services/src/contracts/arch_gates.rs` where
         `!plugin_pkgs.contains(dep)` accidentally permits depending on
         `impromptu_eval` (replace with `dep == "impromptu_core"`).
@@ -2556,8 +2556,9 @@ dep: `turn`), `eval/` (`9f / 6,680` L, `2` deps: `compaction`, `turn`), `ui/`
 `services`, `skills`, `store`, `swarm[f=store]`, `tape`, `tasks`, `telemetry`,
 `turn`; `verifiers/arch_ratchet.toml` baseline `ui_plugin_dep_count = 11`),
 `ui/embedded_assets/` (`1f / 40` L, `0` deps), standalone `mobile/rust/`
-(`6f / 3,799` L, `16/34` direct plugin deps), and standalone `push-relay/`
-(`12f / 3,987` L, `0` deps). Note that `plugins/{computer,diff,git}` are
+(`6f / 3,799` L, `16/34` direct plugin deps), and standalone
+`mobile/push-relay/` (`12f / 3,987` L, `0` deps). Note that
+`plugins/{computer,diff,git}` are
 workspace members via `"plugins/*"` in `Cargo.toml` while omitted from
 `[workspace.dependencies]`.
 
@@ -2907,7 +2908,7 @@ only if it appears in §8.2; zero orphan invariants, zero orphan tests).
 
 | ID | Scope | Invariant Statement | Enforcement Layer | Test Oracle |
 |---|---|---|---|---|
-| `INV-PKG-01` | Depth-1 Star DAG | `core/` and `ui/` NEVER import `packages/*` (only `imp/` MAY list `packages/*` as `optional = true`). Every `packages/*` Rust crate depends **only** on `core/` — NEVER `imp/`, `ui/*`, `eval/`, `mobile/rust`, `push-relay`, or any sibling `packages/B` via Cargo, build graph, TS/JS imports, or `/api/<other>/*` literals. | `doctor.sh` (`boundary-core-pkg-dag`) + `check_g1_dag` | `T-PKG-01` |
+| `INV-PKG-01` | Depth-1 Star DAG | `core/` and `ui/` NEVER import `packages/*` (only `imp/` MAY list `packages/*` as `optional = true`). Every `packages/*` Rust crate depends **only** on `core/` — NEVER `imp/`, `ui/*`, `eval/`, `mobile/rust`, `mobile/push-relay`, or any sibling `packages/B` via Cargo, build graph, TS/JS imports, or `/api/<other>/*` literals. | `doctor.sh` (`boundary-core-pkg-dag`) + `check_g1_dag` | `T-PKG-01` |
 | `INV-PKG-02` | Pure `core/` & No `utils/` | `core/src/` holds strictly 5 pure trait/type modules (`state`, `agent`, `protocol`, `tool`, `pkg`; no `core/src/ui/` or `core/src/skill/`), `0` I/O post-`W4`, and `<= 27,000` L (replacing legacy mixed `16,850` L). `skills/` has `0` Rust files. Every dir meets §2.8. Top-level `utils/`, `util/`, `common/`, `helpers/`, `shared/`, `contracts/`, and `packages/{default,solo,core-tools}/` are forbidden. `0` new external Cargo crates. | `doctor.sh` (`core-dir-budgets`, `11p`) + `imp/tests/architecture_test.rs` | `T-PKG-01` |
 | `INV-PKG-03` | Zero-Package & Minimal Boot | `imp` compiles with `0` `packages/*` crates resolved (`workbench` absent), boots `imp ui` (`enabled: []`, `0` console/network errors) + `imp pkg`/`status`/`inspect`, and exits cleanly with missing-provider diagnostics for `imp state`/`imp agent`. With `packages/{store,agent,swarm}` only (no `workbench`), `imp state --http`, `imp ui`, and `imp agent` (Swarm of 1) boot and pass health checks. | CI `zero-package-boot` + `ui/host` | `T-PKG-02` |
 | `INV-PKG-04` | Intra-`core` & `Protocol` Isolation | `core::protocol`, `core::state`, and `core::agent` have `0` cross-imports. `trait Protocol` has strictly `bind(&self) -> Binding` and `on(&self, event: &Event) -> Vec<Action>` (zero `&StoreView`; `Store` injected at construction). `packages/agent` is `rusqlite`-free; `ui/` reaches `imp state` strictly over HTTP/SSE. `imp/src/pkg/` fails closed when a required validator/seeder hook is omitted. | `cargo metadata` + `doctor.sh` + `imp/src/pkg/` | `T-PKG-03` |

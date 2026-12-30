@@ -284,7 +284,7 @@ if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
           ;;
       esac
       case "${_cf}" in
-        *.rs|*/Cargo.toml|*/BUILD|*/BUILD.bazel|*/plugin.toml|packages/*/src/*|packages/*/tests/*|packages/*/verifiers/*|eval/*|push-relay/*|ui/src/*|ui/manifest/*|ui/Cargo.toml|ui/BUILD|ui/embedded_assets/*|ui/skills/construct-view/*|mobile/rust/*|*/plugins/*/src/*|*/plugins/*/tests/*)
+        *.rs|*/Cargo.toml|*/BUILD|*/BUILD.bazel|*/plugin.toml|packages/*/src/*|packages/*/tests/*|packages/*/verifiers/*|eval/*|mobile/push-relay/*|ui/src/*|ui/manifest/*|ui/Cargo.toml|ui/BUILD|ui/embedded_assets/*|ui/skills/construct-view/*|mobile/rust/*|*/plugins/*/src/*|*/plugins/*/tests/*)
           _need_rust=1
           _need_arch=1
           _matched=1
@@ -392,13 +392,13 @@ else
     while IFS= read -r _cf; do
       [[ -z "${_cf}" ]] && continue
       case "${_cf}" in
-        core/src/*|imp/src/*|eval/src/*|ui/src/*|ui/manifest/src/*|mobile/src/*|push-relay/src/*|packages/*/src/*)
+        core/src/*|imp/src/*|eval/src/*|ui/src/*|ui/manifest/src/*|mobile/src/*|mobile/push-relay/src/*|packages/*/src/*)
           [[ -f "${ROOT}/${_cf}" ]] && SRC_DIRS+=("${ROOT}/${_cf}")
           ;;
       esac
     done <<< "${DOCTOR_CHANGED_FILES}"
   else
-    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src" "${ROOT}/ui/manifest/src" "${ROOT}/mobile/src" "${ROOT}/push-relay/src"; do
+    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src" "${ROOT}/ui/manifest/src" "${ROOT}/mobile/src" "${ROOT}/mobile/push-relay/src"; do
       [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
     done
     for d in "${ROOT}"/packages/*/src; do
@@ -410,7 +410,7 @@ else
     grep -rnE "Mock[A-Za-z0-9_]*|MOCK_" "${SRC_DIRS[@]}" >&2
     exit 1
   fi
-  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,packages/*,eval,ui,ui/manifest,mobile,push-relay}/src"
+  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,packages/*,eval,ui,ui/manifest,mobile,mobile/push-relay}/src"
 fi
 
 _run_doctor_python "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" \
@@ -712,7 +712,7 @@ store_dir = plugins_dir / "store"
 ui_dir = root / "ui"
 eval_dir = root / "eval"
 mobile_dir = root / "mobile"
-push_relay_dir = root / "push-relay"
+push_relay_dir = mobile_dir / "push-relay"
 
 errors: list[str] = []
 arch_findings: list[tuple[str, str, str]] = []
@@ -1048,7 +1048,7 @@ def walk_files(tops: tuple[Path, ...], exts: tuple[str, ...]):
                     yield p, p.relative_to(root).as_posix()
 
 
-oss_tops = (core_dir, imp_dir, plugins_dir, eval_dir, ui_dir, mobile_dir, push_relay_dir)
+oss_tops = (core_dir, imp_dir, plugins_dir, eval_dir, ui_dir, mobile_dir)
 
 
 def _compute_scoped_crate_tops() -> tuple[Path, ...]:
@@ -1061,7 +1061,7 @@ def _compute_scoped_crate_tops() -> tuple[Path, ...]:
         parts = rel.split("/")
         if parts[0] == "packages" and len(parts) >= 2:
             chosen.add(plugins_dir / parts[1])
-        elif parts[0] in ("core", "imp", "eval", "ui", "mobile", "push-relay"):
+        elif parts[0] in ("core", "imp", "eval", "ui", "mobile"):
             chosen.add(root / parts[0])
     # Keep #15b view-safety-parity paired across packages/views, ui/manifest/src, and ui/src/surface_verify.rs.
     if _diff_touches_prefix("packages/views/", "ui/src/", "ui/manifest/src/", "ui/skills/construct-view/"):
@@ -1082,7 +1082,7 @@ def _scoped_tops(tops: tuple[Path, ...]) -> tuple[Path, ...]:
             for st in _scoped_rust_tops:
                 if st.parent == plugins_dir:
                     out.append(st)
-        elif top in _scoped_rust_tops:
+        elif top in _scoped_rust_tops or (top.is_dir() and any(st in top.parents for st in _scoped_rust_tops)):
             out.append(top)
     return tuple(out)
 
@@ -1119,7 +1119,7 @@ def _find_nearest_vcs_root(start: Path) -> tuple[Path | None, bool, bool]:
 
 _OSS_RESERVED_TOP_DIRS = frozenset({
     "agents", "core", "dist", "docs", "eval", "imp", "mobile", "node_modules",
-    "packages", "push-relay", "scripts", "skills", "specs", "target", "todo", "ui", "verifiers",
+    "packages", "scripts", "skills", "specs", "target", "todo", "ui", "verifiers",
 })
 
 
@@ -2494,7 +2494,7 @@ if not ui_only:
         _root_ct = root / "Cargo.toml"
         _oss_manifests = ([_root_ct] if _root_ct.is_file() else []) + [
             mp for _, (mp, _) in sorted(crate_graph.items())
-            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "packages", "ui", "eval", "mobile", "push-relay")
+            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "packages", "ui", "eval", "mobile")
         ]
         for _omp in _oss_manifests:
             _orel = _omp.relative_to(root).as_posix()
@@ -2508,7 +2508,7 @@ if not ui_only:
                 add_finding("boundary-oss-downstream", _orel, f"OSS crate must not depend on downstream stack crate(s) {_bad_sdeps}")
             if _stack_path_re.search(_otxt):
                 add_finding("boundary-oss-downstream", _orel, "OSS Cargo.toml must not reference a downstream stack path")
-        for _otop in _scoped_tops((core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, mobile_dir, push_relay_dir)):
+        for _otop in _scoped_tops((core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, mobile_dir)):
             if not _otop.is_dir():
                 continue
             for _obf in sorted(_otop.rglob("BUILD")):
@@ -2878,26 +2878,33 @@ if not ui_only:
     if _root_cargo_p.is_file() and re.search(r'(?m)^\s*"mobile(?:/[^"]*)?",?\s*$', _root_cargo_p.read_text(encoding="utf-8", errors="ignore")):
         add_finding("mobile-boundary", "Cargo.toml", "mobile/ must remain outside the Cargo workspace")
 
-# 10b-push-relay: push-relay/ is a standalone Cargo workspace outside root Cargo.toml;
-# core/, imp/, plugins/, and ui/ must never import it, and it must not depend on them.
-_PUSH_RELAY_SPEC_RE = re.compile(r"^(?:(?:\.\./)+push-relay(?:/|$)|push-relay/|@imp/push-relay(?:/|$))")
+# 10b-push-relay: mobile/push-relay/ is a standalone Cargo workspace outside root Cargo.toml;
+# core/, imp/, packages/, and ui/ must never import it, and it must not depend on them.
+_PUSH_RELAY_SPEC_RE = re.compile(r"^(?:(?:\.\./)+mobile/push-relay(?:/|$)|mobile/push-relay/|@imp/push-relay(?:/|$))")
 _PUSH_RELAY_RS_IMPORT_RE = re.compile(
     r"""\b(?:use|extern\s+crate)\s+impromptu_push_relay\b"""
     r"""|\bimpromptu_push_relay::"""
-    r"""|\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+push-relay/"""
-    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+push-relay/"""
+    r"""|\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+mobile/push-relay/"""
+    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+mobile/push-relay/"""
 )
 _PUSH_RELAY_TOML_DEP_RE = re.compile(
-    r"""\bimpromptu_push_relay\b|path\s*=\s*["'](?:\.\./)*push-relay(?:/|["'])"""
+    r"""\bimpromptu_push_relay\b|path\s*=\s*["'](?:\.\./)*mobile/push-relay(?:/|["'])"""
 )
-_PUSH_RELAY_BUILD_DEP_RE = re.compile(r"""impromptu/push-relay[:/"']|["'](?:\.\./)+push-relay/""")
+_PUSH_RELAY_BUILD_DEP_RE = re.compile(r"""impromptu/mobile/push-relay[:/"']|["'](?:\.\./)+mobile/push-relay/""")
 _PUSH_RELAY_REV_BUILD_RE = re.compile(
-    r"""impromptu/(?:core|imp|packages|plugins|ui|eval|mobile)[:/"']|["'](?:\.\./)+(?:core|imp|packages|plugins|ui|eval|mobile)/"""
+    r"""impromptu/(?:(?:core|imp|packages|plugins|ui|eval)[:/"']|mobile(?:[:"']|/(?!push-relay[:/"'])))"""
 )
+_PUSH_RELAY_REV_BUILD_REL_RE = re.compile(r"""["']((?:\.\./)+[^"']+)["']""")
 _PUSH_RELAY_REV_RS_RE = re.compile(
-    r"""\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+(?:core|imp|packages|plugins|ui|eval|mobile)/"""
-    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+(?:core|imp|packages|plugins|ui|eval|mobile)/"""
+    r"""\binclude(?:_str|_bytes)?!\s*\(\s*["']((?:\.\./)+[^"']+)["']"""
+    r"""|#\[\s*path\s*=\s*["']((?:\.\./)+[^"']+)["']"""
 )
+_PUSH_RELAY_NORM = Path(os.path.normpath(push_relay_dir))
+
+
+def _escapes_push_relay(base_dir: Path, rel_spec: str) -> bool:
+    _norm = Path(os.path.normpath(base_dir / rel_spec))
+    return _norm != _PUSH_RELAY_NORM and _PUSH_RELAY_NORM not in _norm.parents
 _AUDITED_PUSH_RELAY_CRATES = frozenset({
     "async-trait", "axum", "base64", "bytes", "chacha20poly1305", "clap", "hex",
     "hmac", "http-body-util", "hyper", "hyper-util", "ipnet", "p256", "rand_core",
@@ -2915,7 +2922,7 @@ for _mp, _mrel in _mobile_guard_fe_files:
         for _mm in _MOBILE_JS_IMPORT_RE.finditer(_mcode):
             _mspec = _mm.group(1)
             if _PUSH_RELAY_SPEC_RE.search(_mspec):
-                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", f"core/imp/packages/ui must not import from push-relay/ (`{_mspec}`)")
+                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", f"core/imp/packages/ui must not import from mobile/push-relay/ (`{_mspec}`)")
 if not ui_only:
     for _mp, _mrel in walk_files(_scoped_tops(_mobile_guard_tops), (".rs", ".toml")):
         _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
@@ -2925,7 +2932,7 @@ if not ui_only:
         for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
             _mcode = strip_line_comment(_mline) if _mrel.endswith(".rs") else _mline.split("#", 1)[0]
             if _mrx.search(_mcode):
-                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", "core/imp/packages/ui must not import or depend on push-relay/")
+                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", "core/imp/packages/ui must not import or depend on mobile/push-relay/")
     for _mtop in _scoped_tops(_mobile_guard_tops):
         if not _mtop.is_dir():
             continue
@@ -2934,7 +2941,7 @@ if not ui_only:
                 continue
             _mbtxt = _mbf.read_text(encoding="utf-8", errors="ignore")
             if "push-relay" in _mbtxt and _PUSH_RELAY_BUILD_DEP_RE.search(_mbtxt):
-                add_finding("push-relay-boundary", _mbf.relative_to(root).as_posix(), "core/imp/packages/ui BUILD must not depend on push-relay/")
+                add_finding("push-relay-boundary", _mbf.relative_to(root).as_posix(), "core/imp/packages/ui BUILD must not depend on mobile/push-relay/")
     _root_cargo_p = root / "Cargo.toml"
     if _root_cargo_p.is_file():
         _rc_txt = _root_cargo_p.read_text(encoding="utf-8", errors="ignore")
@@ -2951,28 +2958,28 @@ if not ui_only:
                         for _ment in _mlist:
                             if isinstance(_ment, str):
                                 _mn = _ment.strip().strip("/")
-                                if _mn == "push-relay" or _mn.startswith("push-relay/"):
+                                if _mn == "mobile/push-relay" or _mn.startswith("mobile/push-relay/"):
                                     _rc_has_pr = True
                                 elif any(
-                                    _g.relative_to(root).parts[:1] == ("push-relay",)
+                                    _g.relative_to(root).parts[:2] == ("mobile", "push-relay")
                                     for _g in root.glob(_ment)
                                 ):
                                     _rc_has_pr = True
-        elif re.search(r'"push-relay(?:/[^"]*)?"', _rc_txt):
+        elif re.search(r'"mobile/push-relay(?:/[^"]*)?"', _rc_txt):
             _rc_has_pr = True
         if _rc_has_pr:
-            add_finding("push-relay-boundary", "Cargo.toml", "push-relay/ must remain outside the root Cargo workspace")
+            add_finding("push-relay-boundary", "Cargo.toml", "mobile/push-relay/ must remain outside the root Cargo workspace")
     _pr_cargo = push_relay_dir / "Cargo.toml"
     if _pr_cargo.is_file() and tomllib is not None:
         try:
             _pr_data = tomllib.loads(_pr_cargo.read_text(encoding="utf-8"))
         except Exception as exc:
-            add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"failed to parse Cargo.toml: {exc}")
+            add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"failed to parse Cargo.toml: {exc}")
             _pr_data = None
         if isinstance(_pr_data, dict):
             _pr_ws = _pr_data.get("workspace")
             if not isinstance(_pr_ws, dict):
-                add_finding("push-relay-boundary", "push-relay/Cargo.toml", "push-relay/Cargo.toml must declare a standalone [workspace] table")
+                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", "mobile/push-relay/Cargo.toml must declare a standalone [workspace] table")
             else:
                 _pr_ws_deps = _pr_ws.get("dependencies", {})
                 if isinstance(_pr_ws_deps, dict):
@@ -2980,17 +2987,17 @@ if not ui_only:
                         _pkg = _dk
                         if isinstance(_dv, dict):
                             if "path" in _dv:
-                                add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}`")
+                                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}`")
                             if "git" in _dv:
-                                add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use a `git` source")
+                                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use a `git` source")
                             if _dv.get("version") == "*":
-                                add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
+                                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
                             if isinstance(_dv.get("package"), str) and _dv["package"]:
                                 _pkg = _dv["package"]
                         elif isinstance(_dv, str) and _dv.strip() == "*":
-                            add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
+                            add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
                         if _pkg not in _AUDITED_PUSH_RELAY_CRATES:
-                            add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"unaudited push-relay dependency `{_pkg}`")
+                            add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"unaudited push-relay dependency `{_pkg}`")
             _pr_dep_containers: list[tuple[str, dict]] = [("", _pr_data)]
             _pr_targets = _pr_data.get("target")
             if isinstance(_pr_targets, dict):
@@ -3003,20 +3010,27 @@ if not ui_only:
                     if isinstance(_stbl, dict):
                         for _dk, _dv in sorted(_stbl.items()):
                             if isinstance(_dv, dict) and "path" in _dv:
-                                add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}` in [{_prefix}{_sec}]")
+                                add_finding("push-relay-boundary", "mobile/push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}` in [{_prefix}{_sec}]")
     if push_relay_dir.is_dir():
         for _pr_bf in sorted(push_relay_dir.rglob("BUILD")):
             if any(part in ("target", "node_modules", ".git") for part in _pr_bf.parts):
                 continue
-            if _PUSH_RELAY_REV_BUILD_RE.search(_pr_bf.read_text(encoding="utf-8", errors="ignore")):
-                add_finding("push-relay-boundary", _pr_bf.relative_to(root).as_posix(), "push-relay/ BUILD must not depend on core/imp/packages/ui/eval/mobile")
+            _pr_btxt = _pr_bf.read_text(encoding="utf-8", errors="ignore")
+            if _PUSH_RELAY_REV_BUILD_RE.search(_pr_btxt) or any(
+                _escapes_push_relay(_pr_bf.parent, _rm.group(1))
+                for _rm in _PUSH_RELAY_REV_BUILD_REL_RE.finditer(_pr_btxt)
+            ):
+                add_finding("push-relay-boundary", _pr_bf.relative_to(root).as_posix(), "mobile/push-relay/ BUILD must not depend on core/imp/packages/ui/eval/mobile")
         for _pr_rs, _pr_rel in walk_files((push_relay_dir,), (".rs",)):
             _pr_txt = _pr_rs.read_text(encoding="utf-8", errors="ignore")
             if "../" not in _pr_txt:
                 continue
             for _pln, _pline in enumerate(_pr_txt.splitlines(), 1):
-                if _PUSH_RELAY_REV_RS_RE.search(strip_line_comment(_pline)):
-                    add_finding("push-relay-boundary", f"{_pr_rel}:{_pln}", "push-relay/ must not include files from core/imp/packages/ui/eval/mobile")
+                if any(
+                    _escapes_push_relay(_pr_rs.parent, _rm.group(1) or _rm.group(2))
+                    for _rm in _PUSH_RELAY_REV_RS_RE.finditer(strip_line_comment(_pline))
+                ):
+                    add_finding("push-relay-boundary", f"{_pr_rel}:{_pln}", "mobile/push-relay/ must not include files outside mobile/push-relay/")
 
 # @doctor-section:ui-begin
 # 10d: token-and-primitive-purity (zero rogue tablists, zero !important, zero raw #hex in ESM slices + plugins/*/ui + mobile/src)
@@ -10181,7 +10195,7 @@ if not ui_only:
         r"^specs/adr/[a-z0-9][a-z0-9_-]*\.md$",
         r"^(?:core|imp|eval|ui|packages|skills|agents|verifiers)/(?:README|SPEC)\.md$",
         r"^mobile/(?:ios/)?README\.md$",
-        r"^push-relay/README\.md$",
+        r"^mobile/push-relay/README\.md$",
         r"^deploy/cloud/(?:README|gcp/cloudshell-tutorial)\.md$",
         r"^packages/[a-z0-9_-]+/(?:README|SPEC)\.md$",
         r"^packages/[a-z0-9_-]+/protocol/PROTOCOL\.md$",
@@ -14485,7 +14499,7 @@ else:
     elif diff_scoped:
         _pg_tops = list(_scoped_rust_tops) + ([ui_dir, mobile_dir] + plugin_ui_dirs if run_ui else [])
     else:
-        _pg_tops = [root / "core", root / "imp", root / "packages", ui_dir, mobile_dir, push_relay_dir, root / "eval"]
+        _pg_tops = [root / "core", root / "imp", root / "packages", ui_dir, mobile_dir, root / "eval"]
     for _pg_cat, _pg_loc, _pg_msg in scan_path_encoded_files(
         root,
         _pg_tops,
@@ -14606,7 +14620,6 @@ else:
             eval_dir,
             ui_dir,
             mobile_dir,
-            push_relay_dir,
             root / "scripts",
             root / "skills",
             root / "verifiers",
@@ -14630,7 +14643,7 @@ else:
 
     # 13e (R8-1): zero prod Rust #[allow]/#![allow]/#[expect]/non-test cfg_attr
     # suppressions, and [workspace.lints] adoption parity across workspace
-    # members plus standalone mobile/rust/Cargo.toml and push-relay/Cargo.toml.
+    # members plus standalone mobile/rust/Cargo.toml and mobile/push-relay/Cargo.toml.
     if not ui_only:
         if diff_scoped:
             _rust_allow_tops = list(_scoped_rust_tops)
@@ -14694,7 +14707,7 @@ else:
                 )
         for _sa_prefix, _sa_rel, _sa_label in (
             ("mobile/rust/", "mobile/rust/Cargo.toml", "standalone mobile workspace"),
-            ("push-relay/", "push-relay/Cargo.toml", "standalone push-relay workspace"),
+            ("mobile/push-relay/", "mobile/push-relay/Cargo.toml", "standalone push-relay workspace"),
         ):
             _sa_cargo_path = root / _sa_rel
             if _sa_cargo_path.is_file() and (not diff_scoped or _diff_touches_prefix(_sa_prefix)):
@@ -17700,7 +17713,7 @@ if not ui_only:
         root / "ui/tests",
         root / "eval/tests",
         root / "mobile/rust/tests",
-        root / "push-relay/tests",
+        root / "mobile/push-relay/tests",
     ]
     if plugins_dir.is_dir():
         for _ent in sorted(plugins_dir.iterdir()):

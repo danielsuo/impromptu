@@ -597,7 +597,7 @@ fi
 # Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
 PAT_TEST_CL='(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
 TEST_CL_DIRS=()
-for top in core imp packages ui eval push-relay skills; do
+for top in core imp packages ui eval mobile/push-relay skills; do
   [[ -d "${ROOT}/${top}" ]] && TEST_CL_DIRS+=("${ROOT}/${top}")
 done
 if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
@@ -625,7 +625,7 @@ if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
     fi
   done < <(
     cd "${ROOT}" && cat "${TMP_SCAN_LIST}" "${TMP_SCAN_MD_LIST}" \
-      | LC_ALL=C grep -zE '^\./(core|imp|packages|ui|eval|push-relay|skills)/' \
+      | LC_ALL=C grep -zE '^\./(core|imp|packages|ui|eval|mobile/push-relay|skills)/' \
       | LC_ALL=C grep -zvE '/(dist|node_modules)/' \
       | LC_ALL=C grep -zE '(/tests/|_(test|tests)\.rs$)' \
       | LC_ALL=C grep -zE '\.(rs|ts|py|sh|toml|md)$' \
@@ -1323,10 +1323,10 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
       echo "  [audit] Running cargo check --manifest-path mobile/rust/Cargo.toml --features demo"
       (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo)
     fi
-    if [[ -f "${ROOT}/push-relay/Cargo.toml" ]]; then
+    if [[ -f "${ROOT}/mobile/push-relay/Cargo.toml" ]]; then
       PUSH_RELAY_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
-      echo "  [audit] Running cargo check --manifest-path push-relay/Cargo.toml"
-      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
+      echo "  [audit] Running cargo check --manifest-path mobile/push-relay/Cargo.toml"
+      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
     fi
   else
     if [[ "${SKIP_CLIPPY}" == "0" ]] && cargo clippy --version >/dev/null 2>&1; then
@@ -1339,10 +1339,10 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
         echo "  [audit] Running cargo clippy --manifest-path mobile/rust/Cargo.toml --features demo --all-targets -- -D warnings"
         (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo --all-targets -- -D warnings)
       fi
-      if [[ -f "${ROOT}/push-relay/Cargo.toml" ]]; then
+      if [[ -f "${ROOT}/mobile/push-relay/Cargo.toml" ]]; then
         PUSH_RELAY_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
-        echo "  [audit] Running cargo clippy --manifest-path push-relay/Cargo.toml --all-targets -- -D warnings"
-        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}" --all-targets -- -D warnings)
+        echo "  [audit] Running cargo clippy --manifest-path mobile/push-relay/Cargo.toml --all-targets -- -D warnings"
+        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}" --all-targets -- -D warnings)
       fi
     fi
     if [[ -f "${ROOT}/packages/store/Cargo.toml" ]]; then
@@ -1388,10 +1388,10 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
         exit 1
       fi
     fi
-    if [[ -f "${ROOT}/push-relay/Cargo.toml" ]]; then
+    if [[ -f "${ROOT}/mobile/push-relay/Cargo.toml" ]]; then
       PUSH_RELAY_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
-      echo "  [audit] Running push-relay cargo test"
-      (cd "${ROOT}" && cargo test "${OFFLINE_ARGS[@]}" --manifest-path push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
+      echo "  [audit] Running mobile/push-relay cargo test"
+      (cd "${ROOT}" && cargo test "${OFFLINE_ARGS[@]}" --manifest-path mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
     fi
   fi
   echo "  ✓ Cargo workspace check passed"

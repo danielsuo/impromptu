@@ -1448,9 +1448,10 @@ iOS-Safari "Add to Home Screen" guidance and full withholding in sandboxed
 APNs `.p8` keys and FCM HTTP v1 credentials are bound to the public app's bundle
 ID / package name (canonical default: `is.suo.impromptu`, iOS App Group
 `group.is.suo.impromptu`; see §7.1), so self-hosted servers cannot hold them. A
-standalone, open-source Rust service (`push-relay/`, `axum` + `reqwest`, outside
-`core/` and `imp/`) bridges `instance -> relay -> APNs/FCM` with **zero user
-database**. Push is opt-in (`[ui.push].enabled = false`, `allowed_relays = []`,
+standalone, open-source Rust service (`mobile/push-relay/`, `axum` + `reqwest`,
+outside `core/` and `imp/`) bridges `instance -> relay -> APNs/FCM` with **zero
+user database**. Push is opt-in (`[ui.push].enabled = false`,
+`allowed_relays = []`,
 `vapid_subject = null`, strict unknown-field rejection in `ui/src/push.rs` and
 Settings); operators explicitly allowlist public HTTPS relays (for example
 `https://push.impromptu.suo.is` or a self-hosted fork) via
@@ -1853,7 +1854,8 @@ Exact `POST /v1/send` request (instance -> relay):
 
 Operational path from local device testing to public App Store and Google Play
 releases, plus self-hosted server and `push-relay` hosting. (`mobile/` scripts
-and `push-relay/` land in M2 and M3 respectively; nothing in §7.1 blocks M1.)
+and `mobile/push-relay/` land in M2 and M3 respectively; nothing in §7.1 blocks
+M1.)
 
 ### 7.1 One-Time Accounts & Canonical Identifiers (M2/M3)
 
@@ -2051,7 +2053,7 @@ follow in parallel.
 | **M2.2** | `mobile/src/`, `mobile/rust/`, `mobile/scripts/sync_bundle.sh` | Zone A bundled TS shell (`@imp/{theme,core,components}`, §2.4): first-launch onboarding & multi-server switcher (URL probe, QR, 8-char code, origin confirmation, health/version & push/unread badges, rename alias, disconnect/revoke, report), Tier 2 `InstanceRegistry` in native Preferences (incl. `offline_shell` + `queued_outbox_count`, §3.5), Tier 1 Keychain/Keystore keyed by `pairing_id`, `instance_id` mismatch fail-closed guard, §3.4 version-skew & offline fallback card, unified Real-UI + seeded `demo.sqlite` Demo Mode over embedded Rust `store` + `impromptu_ui` (retiring bespoke mock demo views completely, §2.6), and fail-closed content-hashed `ui-bundle-manifest.json` hot-reload loader (`UIBundleManager`, `5 s` boot-handshake auto-rollback, pin/reset to bundled UI). *Oracle:* Rust + Swift + TS unit tests and mobile viewport CDP tests covering `InstanceRegistry` persistence + missing-Tier-1 restore (clearing `offline_shell`), spoofed `instance_id`, skew matrix, atomic 3-tier disconnect wipe, real-UI demo CRUD + reset against `demo.sqlite`, and atomic UI bundle hot-reload + corrupt/timeout rollback. | M2.3 |
 | **M2.3** | `mobile/ios/`, `mobile/android/`, `ui/src/auth.rs` (OIDC, optional) | Native `InstanceView` plugin: `WKWebsiteDataStore(forIdentifier:)` / AndroidX `Profile` (`MULTI_PROFILE` gate), `POST /api/auth/session` cookie injection + silent refresh, origin/main-frame/subpath-bound `ImpHost` (`imp-host-v1`, incl. `offline.shell_warm_v1` handlers), iOS `NWPathMonitor` + `3 s` probe routing and `.returnCacheDataDontLoad` `/shell.html?v=<warmed_ui_version>` cold offline boot, `.atDocumentStart` subresource-error `WKUserScript`, `5 s`/`8 s` watchdog, single-attempt loop-free Zone A fallback, `WKWebsiteDataStore.remove(forIdentifier:)` atomic wipe (after `WKWebView` teardown), navigation guard, bridge-less SSO proxy auth sheet + per-instance proxy headers + OIDC PKCE, native escape hatch. *Oracle:* adversarial two-instance test (A cannot read B's cookie/IDB/token/HTTP cache; `/api/frame/{cap}` & deny-listed legacy `/widget_frame` see `window.ImpHost === undefined`; `window.Capacitor === undefined`; off-origin redirect blocked); iOS 17.5+ WebKit test confirming `.returnCacheDataDontLoad` hits a warmed `/shell.html?v=<ver>` + `private, immutable` `/plugin-assets/*` after force-quit offline (or hidden JS-disabled `WKWebView` warm fallback), single-attempt Zone A fallback on un-warmed/evicted cache (0 loops), and disconnect wipe removing both HTTP cache and IDB. | M2.4 |
 | **M2.4** | `mobile/`, `ui/core/platform.ts`, `plugins/workbench/ui/` | `ImpHost` `PlatformAdapter` backend: haptics, gesture-gated `openExternal`, share-out, iOS Share Extension + Android `ACTION_SEND` (native upload to `/api/blobs` for chosen instance), keyboard/safe-area insets -> `--imp-inset-*`, iOS in-`WKWebView` atomic `ui_version` warmer (incl. active `[[stack]]` overlays, `<= 512` URLs / `32 MiB` decoded / `16 MiB` transfer caps, `10 s` debounce, `isExpensive`/`isConstrained`/`lowStorage` gating, `reportQueuedCount`, online `clearShellCache`), offline 15m session-expiry preservation, pause/resume/network-change handshake + SSE catch-up + outbox drain + background `ui_version` revalidation, optional biometric lock. *Oracle:* force-quit airplane-mode cold-launch full-UI test (incl. expired `imp_ui_session`, queued write, buffered deep link, and `[[stack]]` overlay), partial `v2` warm retaining `v1` (0 mixed-version imports), `schema_changed` invalidation, Wi-Fi-to-cellular/reconnect drain + `v2` staging (0 lost/dup ops); TestFlight + Play Internal Testing upload. | M3.3 |
-| **M3.1** | `push-relay/` (standalone Rust crate) | Stateless relay (`POST /v1/{register,send,revoke}`, `GET /healthz`), AEAD-sealed `relay_token` with `kid` rotation, APNs HTTP/2 + FCM HTTP v1 clients, in-memory rate limits, bounded TTL revocation tombstone cache, optional App Attest / Play Integrity check, zero-PII metrics. *Oracle:* unit/integration tests against mock APNs/FCM (`202`, `401`, `410`, `413`, `429`, revoke, key rotation, zero payload in logs). | M3.2, M3.3 |
+| **M3.1** | `mobile/push-relay/` (standalone Rust crate) | Stateless relay (`POST /v1/{register,send,revoke}`, `GET /healthz`), AEAD-sealed `relay_token` with `kid` rotation, APNs HTTP/2 + FCM HTTP v1 clients, in-memory rate limits, bounded TTL revocation tombstone cache, optional App Attest / Play Integrity check, zero-PII metrics. *Oracle:* unit/integration tests against mock APNs/FCM (`202`, `401`, `410`, `413`, `429`, revoke, key rotation, zero payload in logs). | M3.2, M3.3 |
 | **M3.2** | `ui/src/push.rs` (or `plugins/services/`), `ui/core/sw.ts` | `PUT\|GET\|DELETE /api/push/subscriptions/{id}` in `devices.db`, `[ui.push].{enabled,allowed_relays}`, RFC 9180 HPKE `e2ee` + `wake` + VAPID `webpush` senders, `PresenceRegistry` active-SSE suppression, async bounded queue with backoff/circuit breaker/`410` prune, SW `push` listener. *Oracle:* cross-language HPKE test vector, `<= 3,584`-byte envelope cap, relay-down non-blocking commit test, `410` auto-delete, VAPID test. | M3.3 |
 | **M3.3** | `mobile/ios/` (NSE), `mobile/android/` (FCM), `mobile/src/` | Per-`pairing_id` P-256 keypair + `sender_tag`, iOS `ImpromptuNotificationService` NSE (decrypt + BFU fallback + `wake` `/api/push/delta` fetch, shipped with silent push, `BGAppRefreshTask`/`BGProcessingTask`, App Group delta cache, lock-safe outbox flush, and Live Activity push-to-update), Android data-only `FirebaseMessagingService` (planned once `mobile/android/` lands), 30d `relay_token` refresh, `POST /v1/revoke` on disconnect, validated deep links (`pairing_id` / `impromptu://open` -> `?view=chat&channel=&thread=`). *Oracle:* locked-device E2EE decrypt, wrong `sender_tag` rejected, `wake` offline fallback, tap opens exact instance + channel + thread, unpair stops delivery. | M3.4 |
 | **M3.4** | `mobile/`, `.github/workflows/`, store metadata | Tag-driven `mobile-vX.Y.Z` CI release pipeline (§7.3), `push-relay` deployment (§7.5), native "Report content / issue" + "Disconnect & Revoke" polish, privacy labels / Data Safety / AI-content disclosures, reviewer walkthrough notes, full security & offline regression sweep (incl. iOS cold-offline boot, eviction fallback, and disconnect wipe), App Store + Google Play submission. *Oracle:* clean review-checklist pass on release builds (iOS + Android). | Launch |
@@ -2091,10 +2093,11 @@ before M2/M3 store launch:
     `tailscale serve`), or permit cleartext in `network_security_config.xml` and
     enforce RFC 1918-only `http://` in app code (since Android NSC lacks CIDR
     rules)?
-2.  **Repo placement for `mobile/` and `push-relay/`:** Keep both as top-level
-    OSS directories in this repo (recommended for lockstep `ImpClient` /
-    `ImpHost` / HPKE test vectors, excluded from the default Cargo workspace
-    where appropriate), or split `push-relay/` into a separate repository?
+2.  **Repo placement for `mobile/` and `mobile/push-relay/`:** Keep both as OSS
+    directories in this repo, with `mobile/push-relay/` under `mobile/`
+    (recommended for lockstep `ImpClient` / `ImpHost` / HPKE test vectors,
+    excluded from the default Cargo workspace where appropriate), or split
+    `mobile/push-relay/` into a separate repository?
 3.  **Hosted relay operations & app ID:** Canonical bundle ID / package name
     (`is.suo.impromptu`, iOS App Group `group.is.suo.impromptu`) and default
     site/support/privacy base (`https://impromptu.suo.is`) are confirmed (§7.1).

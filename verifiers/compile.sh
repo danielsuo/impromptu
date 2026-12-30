@@ -211,7 +211,7 @@ for rel in files:
     if rel.startswith("mobile/rust/"):
         need_mobile_rust = True
         continue
-    if rel.startswith("push-relay/"):
+    if rel.startswith("mobile/push-relay/"):
         need_push_relay = True
         continue
 
@@ -372,10 +372,10 @@ run_clippy_subworkspaces() {
     (cd "${ROOT}" && cargo clippy "${offline_args[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${mob_td}" --all-targets -- -D warnings)
     echo "  ✓ cargo clippy mobile/rust passed"
   fi
-  if [[ "${check_relay}" == "1" && -f "${ROOT}/push-relay/Cargo.toml" ]]; then
+  if [[ "${check_relay}" == "1" && -f "${ROOT}/mobile/push-relay/Cargo.toml" ]]; then
     local relay_td="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
-    (cd "${ROOT}" && cargo clippy "${offline_args[@]}" --manifest-path push-relay/Cargo.toml --target-dir "${relay_td}" --all-targets -- -D warnings)
-    echo "  ✓ cargo clippy push-relay passed"
+    (cd "${ROOT}" && cargo clippy "${offline_args[@]}" --manifest-path mobile/push-relay/Cargo.toml --target-dir "${relay_td}" --all-targets -- -D warnings)
+    echo "  ✓ cargo clippy mobile/push-relay passed"
   fi
 }
 

@@ -639,7 +639,7 @@ pub fn classify_change_path_area(path: &str) -> Option<&'static str> {
     if low.starts_with("packages/services/")
         || low.starts_with("packages/imp/")
         || low.starts_with("imp/")
-        || low.starts_with("push-relay/")
+        || low.starts_with("mobile/push-relay/")
     {
         return Some("Server");
     }
