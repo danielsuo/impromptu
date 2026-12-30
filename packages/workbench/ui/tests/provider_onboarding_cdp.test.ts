@@ -3609,6 +3609,518 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
     }
   });
 
+  it('task-7621: fresh-install Claude/Codex/Gemini/AGY sign-in -> toggle/set-default/add models -> Add Agent & @lead persist with zero Select model dead-end', async () => {
+    interface ModelItem {
+      id: string;
+      label: string;
+      source: 'builtin' | 'custom' | 'discovered';
+      enabled?: boolean;
+      is_default?: boolean;
+    }
+    const order = ['claude', 'codex', 'gemini', 'agy'] as const;
+    type Pid = (typeof order)[number];
+    const enabled: Record<Pid, boolean> = { claude: false, codex: false, gemini: false, agy: false };
+    const meta: Record<Pid, { display: string; sort: number; secret: string; cli: boolean }> = {
+      claude: { display: 'Claude', sort: 10, secret: 'ANTHROPIC_API_KEY', cli: true },
+      codex: { display: 'Codex', sort: 20, secret: 'OPENAI_API_KEY', cli: true },
+      gemini: { display: 'Gemini', sort: 30, secret: 'GEMINI_API_KEY', cli: false },
+      agy: { display: 'AGY', sort: 40, secret: 'GEMINI_API_KEY', cli: true },
+    };
+    const modelsByProv: Record<Pid, ModelItem[]> = {
+      claude: [
+        { id: 'claude/sonnet', label: 'Claude Sonnet', source: 'builtin', is_default: true },
+        { id: 'claude/opus', label: 'Claude Opus', source: 'builtin' },
+        { id: 'claude/haiku', label: 'Claude Haiku', source: 'builtin' },
+      ],
+      codex: [
+        { id: 'codex/gpt-5.4', label: 'GPT-5.4', source: 'builtin', is_default: true },
+        { id: 'codex/gpt-5.3-codex', label: 'GPT-5.3 Codex', source: 'builtin' },
+      ],
+      gemini: [
+        { id: 'gemini/gemini-2.5-flash', label: 'Gemini 2.5 Flash', source: 'builtin', is_default: true },
+        { id: 'gemini/gemini-2.5-pro', label: 'Gemini 2.5 Pro', source: 'builtin' },
+      ],
+      agy: [
+        { id: 'agy/default', label: 'AGY Default', source: 'builtin', is_default: true },
+        { id: 'agy/gemini-2.5-pro', label: 'Gemini 2.5 Pro', source: 'builtin' },
+      ],
+    };
+    let activeDefault: string | undefined;
+    let seq = 10;
+    const httpErrors: string[] = [];
+    const cmdNodes = new Map<string, Record<string, unknown>>();
+    const actorNodes = new Map<string, Record<string, unknown>>();
+    const setupCmdAssignees: Array<{ op: string; action: string; dst: unknown }> = [];
+    const pickFirstEnabled = (p: Pid): string | undefined =>
+      modelsByProv[p].find((m) => m.enabled !== false && m.is_default)?.id
+      ?? modelsByProv[p].find((m) => m.enabled !== false)?.id;
+    const pickAnyEnabled = (): string | undefined => {
+      for (const p of order) {
+        if (!enabled[p]) continue;
+        const m = pickFirstEnabled(p);
+        if (m) return m;
+      }
+      return undefined;
+    };
+    const buildReports = (): Array<Record<string, unknown>> =>
+      order.map((p) => {
+        const m = meta[p];
+        const en = enabled[p];
+        const models = modelsByProv[p].map((md) => ({
+          id: md.id,
+          label: md.label,
+          source: md.source,
+          ...(md.enabled === false ? { enabled: false } : {}),
+          ...(md.is_default ? { is_default: true } : {}),
+          ...(activeDefault === md.id ? { is_active_default: true } : {}),
+        }));
+        return {
+          plugin: p,
+          display_name: m.display,
+          sort_order: m.sort,
+          enabled: en,
+          default_enabled: false,
+          has_setup: true,
+          is_harness_provider: true,
+          state: 'ready',
+          badge: 'Ready',
+          summary: `${m.display} is ready.`,
+          credential_mode: 'auto',
+          effective_access: m.cli ? 'cli_login' : 'api_key',
+          both_configured: false,
+          cli_access: m.cli
+            ? { declared: true, authenticated: true, has_login: true, has_device_login: false, has_logout: false }
+            : { declared: false, authenticated: false },
+          api_access: { declared: true, configured: !m.cli, has_stored_key: !m.cli },
+          binaries: m.cli ? [{ name: `${m.display} CLI`, binary: p, state: 'ready' }] : [],
+          secrets: [{ key: m.secret, label: m.secret, present: !m.cli, optional: m.cli, ...(!m.cli ? { backend: 'vault' } : {}) }],
+          models,
+          models_exposed: en && models.some((md) => md.enabled !== false),
+        };
+      });
+    const sendJson = (res: ServerResponse, status: number, body: unknown, path = '') => {
+      if (status >= 400) httpErrors.push(`${status} ${path}`);
+      res.writeHead(status, { 'content-type': 'application/json', 'x-imp-store-seq': String(seq), 'x-imp-store-uid': 'uid-cdp-7621' });
+      res.end(JSON.stringify(body));
+    };
+    const readBody = (req: IncomingMessage): Promise<string> =>
+      new Promise((r) => { let out = ''; req.setEncoding('utf8'); req.on('data', (c: string) => { out += c; }); req.on('end', () => r(out)); });
+
+    actorNodes.set('agent:lead', {
+      id: 'agent:lead',
+      owner: 'agent:lead',
+      tags: ['actor', 'agent', 'role:lead', 'standing'],
+      version: 3,
+      updated_at: Date.now(),
+      body: { spec: { role: 'lead', model: 'claude/sonnet' }, meta: { status: 'idle', pid: 101, model: 'claude/sonnet' } },
+    });
+
+    dsHandler = (req, res, path) => {
+      if (path === '/stores/default/api/auth/status') {
+        sendJson(res, 200, { authenticated: true, principal: 'human:owner', scope: 'owner' }, path);
+        return true;
+      }
+      if (path === '/stores/default/api/v1/table_revs' && req.method === 'POST') {
+        sendJson(res, 200, { revs: {} }, path);
+        return true;
+      }
+      if (path === '/stores/default/api/v1/query' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const parsed = JSON.parse(raw) as { query?: { tag?: string } };
+          if (parsed.query?.tag === 'plugin_setup') {
+            const items = buildReports().map((rep) => ({
+              node: {
+                id: `plugin_setup:${String(rep['plugin'])}`,
+                tags: ['plugin_setup', 'system'],
+                owner: 'agent:lead',
+                body: rep,
+                version: seq,
+                updated_at: Date.now(),
+              },
+              out_edges: [],
+            }));
+            sendJson(res, 200, { result: { items, exhausted: true } }, path);
+            return;
+          }
+          if (parsed.query?.tag === 'actor') {
+            const items = [...actorNodes.values()].map((node) => ({ node, out_edges: [] }));
+            sendJson(res, 200, { result: { items, exhausted: true } }, path);
+            return;
+          }
+          sendJson(res, 200, { result: { items: [], exhausted: true } }, path);
+        });
+        return true;
+      }
+      if (path === '/stores/default/api/v1/read' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const parsed = JSON.parse(raw) as { read?: Record<string, unknown> };
+          const rd = parsed.read ?? {};
+          const nodesQ = rd['Nodes'] as { tags?: string[] } | undefined;
+          const nodeQ = rd['Node'] as { id?: string } | undefined;
+          if (nodesQ?.tags?.includes('plugin_setup')) {
+            const nodes = buildReports().map((rep) => ({
+              id: `plugin_setup:${String(rep['plugin'])}`,
+              tags: ['plugin_setup', 'system'],
+              owner: 'agent:lead',
+              body: rep,
+              version: seq,
+              updated_at: Date.now(),
+            }));
+            sendJson(res, 200, { head_seq: seq, result: { Nodes: nodes } }, path);
+            return;
+          }
+          if (nodeQ?.id) {
+            if (cmdNodes.has(nodeQ.id)) {
+              sendJson(res, 200, { head_seq: seq, result: { Node: cmdNodes.get(nodeQ.id) } }, path);
+              return;
+            }
+            if (actorNodes.has(nodeQ.id)) {
+              sendJson(res, 200, { head_seq: seq, result: { Node: actorNodes.get(nodeQ.id) } }, path);
+              return;
+            }
+            if (nodeQ.id.startsWith('plugin_setup:')) {
+              const p = nodeQ.id.slice('plugin_setup:'.length);
+              const rep = buildReports().find((r) => r['plugin'] === p);
+              sendJson(res, 200, {
+                head_seq: seq,
+                result: {
+                  Node: rep ? { id: nodeQ.id, tags: ['plugin_setup', 'system'], owner: 'agent:lead', body: rep, version: seq, updated_at: Date.now() } : null,
+                },
+              }, path);
+              return;
+            }
+          }
+          sendJson(res, 200, { head_seq: seq, result: nodeQ ? { Node: null } : { Nodes: [] } }, path);
+        });
+        return true;
+      }
+      if (path === '/stores/default/api/v1/commit' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const parsed = JSON.parse(raw) as { ops?: Array<Record<string, unknown>> };
+          const ops = parsed.ops ?? [];
+          seq += 1;
+          const cmd = ops.find((o) => (o['PutNode'] as { id?: string } | undefined)?.id?.startsWith('cmd:'))?.['PutNode'] as { id: string; body: Record<string, unknown> } | undefined;
+          if (cmd) {
+            const op = String(cmd.body['op']);
+            const params = (cmd.body['params'] ?? {}) as Record<string, unknown>;
+            const edge = ops.find((o) => o['PutEdge'])?.['PutEdge'] as { dst?: unknown } | undefined;
+            const finish = (result: Record<string, unknown>) => {
+              cmdNodes.set(cmd.id, {
+                id: cmd.id, tags: ['agent_command', 'status:succeeded'],
+                body: { ...cmd.body, result }, version: 2, updated_at: Date.now(),
+              });
+            };
+            if (op === 'setup.toggle_plugin') {
+              const p = String(params['plugin']) as Pid;
+              enabled[p] = Boolean(params['enabled']);
+              if (enabled[p] && !activeDefault) activeDefault = pickFirstEnabled(p);
+              if (!enabled[p] && activeDefault?.startsWith(`${p}/`)) activeDefault = pickAnyEnabled();
+              finish({ ok: true, plugin: p, enabled: enabled[p], activation: 'hot_reloaded', setup: buildReports().find((r) => r['plugin'] === p) });
+            } else if (op === 'setup.models') {
+              const p = String(params['plugin']) as Pid;
+              const action = String(params['action']);
+              setupCmdAssignees.push({ op, action, dst: edge?.dst });
+              let modelId: string | undefined;
+              if (action === 'add') {
+                const rawM = String(params['model'] ?? '').trim();
+                const slug = rawM.startsWith(`${p}/`) ? rawM.slice(p.length + 1) : rawM;
+                modelId = `${p}/${slug}`;
+                if (!modelsByProv[p].some((m) => m.id === modelId)) {
+                  modelsByProv[p].push({ id: modelId, label: slug, source: 'custom' });
+                }
+                if (enabled[p] && !activeDefault) activeDefault = modelId;
+              } else if (action === 'toggle') {
+                modelId = String(params['model'] ?? '').trim();
+                const on = Boolean(params['enabled']);
+                const item = modelsByProv[p].find((m) => m.id === modelId);
+                if (item) item.enabled = on;
+                if (!on && activeDefault === modelId) activeDefault = pickFirstEnabled(p) ?? pickAnyEnabled();
+              } else if (action === 'set_default') {
+                modelId = String(params['model'] ?? '').trim();
+                for (const m of modelsByProv[p]) m.is_default = m.id === modelId;
+                if (enabled[p]) activeDefault = modelId;
+              }
+              finish({
+                ok: true, plugin: p, action,
+                ...(modelId ? { model: modelId } : {}),
+                ...(activeDefault ? { active_default_model: activeDefault } : {}),
+                setup: buildReports().find((r) => r['plugin'] === p),
+              });
+            } else if (op === 'setup.list') {
+              finish({ ok: true, plugins: buildReports() });
+            }
+          } else {
+            for (const o of ops) {
+              if (o['PutNode']) {
+                const pn = o['PutNode'] as { id: string; tags?: string[]; body: Record<string, unknown> };
+                actorNodes.set(pn.id, { id: pn.id, owner: 'human:owner', tags: pn.tags ?? [], version: 1, updated_at: Date.now(), body: pn.body });
+              } else if (o['PatchNode']) {
+                const pn = o['PatchNode'] as { id: string; patch: Record<string, unknown> };
+                const prev = actorNodes.get(pn.id);
+                if (prev) {
+                  const pb = { ...(prev['body'] as Record<string, unknown>) };
+                  for (const [k, v] of Object.entries(pn.patch)) {
+                    if (v && typeof v === 'object' && !Array.isArray(v) && pb[k] && typeof pb[k] === 'object') {
+                      pb[k] = { ...(pb[k] as Record<string, unknown>), ...(v as Record<string, unknown>) };
+                    } else {
+                      pb[k] = v;
+                    }
+                  }
+                  actorNodes.set(pn.id, { ...prev, body: pb, version: Number(prev['version'] ?? 1) + 1, updated_at: Date.now() });
+                }
+              }
+            }
+          }
+          sendJson(res, 200, { ok: true, head_seq: seq }, path);
+        });
+        return true;
+      }
+      return false;
+    };
+
+    const shoot = async (tag: string, scrollSel?: string) => {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      const ov = await cdp.evalJs<{ ok: boolean; details: string }>(`(async () => {
+        document.documentElement.dataset.theme = 'light';
+        const target = ${scrollSel ? `document.querySelector(${JSON.stringify(scrollSel)})` : 'null'};
+        if (target) target.scrollIntoView({ block: 'start' });
+        for (const b of document.querySelectorAll('imp-toast button, .imp-toast button, [aria-label="Dismiss notification"], [aria-label="Dismiss"]')) b.click();
+        await new Promise((r) => setTimeout(r, 180));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const de = document.documentElement;
+        const sec = document.querySelector('[data-part="provider-onboarding"]');
+        const ok = de.scrollWidth <= de.clientWidth + 1 && (!sec || sec.scrollWidth <= sec.clientWidth + 1);
+        return { ok, details: JSON.stringify({ de: [de.scrollWidth, de.clientWidth], sec: sec && [sec.scrollWidth, sec.clientWidth] }) };
+      })()`);
+      assert.ok(ov.ok, `horizontal overflow (${tag}): ${ov.details}`);
+      if (SHOT_DIR) {
+        const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(SHOT_DIR, `t7621_${tag}.png`), Buffer.from(String(shot['data']), 'base64'));
+      }
+    };
+
+    try {
+      await cdp.send('Page.reload', { ignoreCache: true });
+      const readyDeadline = Date.now() + 10_000;
+      while (!(await cdp.evalJs<boolean>('Boolean(window.__ready)').catch(() => false))) {
+        assert.ok(Date.now() < readyDeadline, 'timed out waiting for window.__ready');
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await cdp.evalJs(`(async () => {
+        const { signal, createImpClient, createHttpDeviceAuthApi, mountWorkbenchSettings } = window.__mod;
+        const { bindDirectStoreConfig } = await import('@plugin/workbench/direct_store.js');
+        const { agentRecordToNode, createAgentCrudController, createHttpAgentsApi, EMPTY_MODEL_CATALOG } = await import('@plugin/swarm/agent_crud.js');
+        const { swarmDirectFetch } = await import('@plugin/swarm/swarm_direct.js');
+        const client = createImpClient();
+        const binding = bindDirectStoreConfig(client, {
+          stores: [{ id: 'default', url: location.origin + '/stores/default' }],
+          activeStoreId: 'default',
+        });
+        window.__impDirectStoreConfig = binding.config;
+        const swarmClient = {
+          baseUrl: '/stores/default',
+          directStore: { mode: 'direct', storeBaseUrl: location.origin + '/stores/default', storeId: 'default', principal: 'human:owner' },
+          fetch: (u, init) => fetch(u, init),
+        };
+        const agentsApi = createHttpAgentsApi({
+          fetch: async (u, init) => {
+            const url = String(u);
+            const path = url.startsWith('http') ? new URL(url).pathname + new URL(url).search : url;
+            const r = await swarmDirectFetch(swarmClient, path, init);
+            return r ?? fetch(u, init);
+          },
+          cache: null,
+          getStoreId: () => 'default',
+        });
+        let catalog = EMPTY_MODEL_CATALOG;
+        const refreshCatalog = async () => {
+          const res = await agentsApi.getModelCatalog();
+          if (res.ok) catalog = res.data;
+          return catalog;
+        };
+        const upserted = [];
+        const emptySnap = {
+          file: { path: 'policy:store.settings', exists: false, writable: true, baseHash: 'v0', overrideCount: 0 },
+          pendingRestartKeys: [], allowRestart: false, unmodeledSections: [], sections: [],
+        };
+        const secSig = signal('providers');
+        const ac = new AbortController();
+        const host = document.getElementById('host');
+        host.replaceChildren();
+        mountWorkbenchSettings(host, {
+          api: {
+            ...createHttpDeviceAuthApi(client),
+            getSettings: async () => emptySnap,
+            getRawSettings: async () => ({ path: 'policy:store.settings', content: '', baseHash: 'v0', exists: false }),
+            patchSettings: async () => { throw new Error('unexpected patchSettings'); },
+            requestRestart: async () => true,
+          },
+          snapshot: signal(emptySnap),
+          query: signal(''),
+          modifiedOnly: signal(false),
+          section: secSig,
+          setQuery: () => {},
+          setModifiedOnly: () => {},
+          setSection: (s) => { secSig.value = s; },
+          onSnapshotCommitted: () => {},
+          signal: ac.signal,
+        });
+        const crud = createAgentCrudController(document, ac.signal, {
+          api: agentsApi,
+          getCatalog: () => catalog,
+          refreshCatalog,
+          getExistingIds: () => ['lead'],
+          getStoreId: () => 'default',
+          onUpserted: (p, kind) => { upserted.push({ kind, node: agentRecordToNode(p.agent) }); },
+          onDeleted: () => {},
+          onInspect: () => {},
+          onMention: () => {},
+          onOpenQuota: () => {},
+          onOpenProviders: () => { secSig.value = 'providers'; },
+        });
+        for (const el of crud.elements) host.appendChild(el);
+        window.__p7621 = {
+          crud, agentsApi, upserted, ac,
+          wait: (fn, label) => new Promise((r, j) => {
+            const t = setTimeout(() => j(new Error('timeout: ' + label)), 8000);
+            const tick = () => { const v = fn(); if (v) { clearTimeout(t); r(v); } else setTimeout(tick, 20); };
+            tick();
+          }),
+        };
+      })()`);
+
+      // 1. Fresh install: enable Claude, Codex, Gemini, AGY -> Claude auto-defaults; toggle off haiku;
+      //    set Claude Opus as active default; add custom model in Settings; verify sibling active badge clears.
+      const settingsRes = await cdp.evalJs<{
+        claudeStatus: string;
+        activeBadges: string[];
+        haikuEnabled: string | undefined;
+        codexAfterSwitch: string[];
+      }>(`(async () => {
+        const { wait } = window.__p7621;
+        const card = (p) => document.querySelector('article[data-provider="' + p + '"]');
+        await wait(() => document.querySelectorAll('article[data-provider]').length === 4, '4 provider cards');
+        for (const p of ['claude', 'codex', 'gemini', 'agy']) {
+          card(p).querySelector('imp-switch[data-action="toggle-provider"]').click();
+          await wait(() => card(p).dataset.enabled === 'true' && !card(p).querySelector('imp-switch[data-action="toggle-provider"]').disabled, p + ' enabled');
+        }
+        for (const p of ['gemini', 'agy']) {
+          const g = card(p).querySelector('[data-action="toggle-provider-guide"]');
+          if (g && g.getAttribute('aria-expanded') === 'true') g.click();
+        }
+        await wait(() => card('claude').querySelector('[data-model-id="claude/sonnet"] [data-part="provider-model-default"]')?.textContent?.includes('Active default'), 'claude/sonnet auto active default');
+        // Toggle off claude/haiku.
+        card('claude').querySelector('imp-switch[data-action="toggle-provider-model"][data-model-id="claude/haiku"]').click();
+        await wait(() => card('claude').querySelector('[data-part="provider-model-row"][data-model-id="claude/haiku"]')?.dataset.modelEnabled === 'false', 'haiku disabled');
+        // Add custom model in Claude.
+        const inp = card('claude').querySelector('imp-input[data-part="add-model-input"]');
+        inp.value = 'claude-custom-1';
+        inp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+        card('claude').querySelector('[data-action="add-provider-model"]').click();
+        await wait(() => card('claude').querySelector('[data-part="provider-model-row"][data-model-id="claude/claude-custom-1"]'), 'claude custom added');
+        // Switch active default to codex/gpt-5.4 and verify claude's Active default clears.
+        card('codex').querySelector('[data-action="set-default-provider-model"][data-model-id="codex/gpt-5.4"]').click();
+        await wait(() => card('codex').querySelector('[data-model-id="codex/gpt-5.4"] [data-part="provider-model-default"]')?.textContent?.includes('Active default'), 'codex active default');
+        const readActive = () => [...document.querySelectorAll('[data-part="provider-model-default"]')]
+          .filter((b) => b.textContent?.includes('Active default'))
+          .map((b) => b.closest('[data-part="provider-model-row"]')?.dataset.modelId ?? '');
+        const codexAfterSwitch = readActive();
+        // Switch active default to claude/opus so Claude card displays Active default + disabled row + custom row.
+        card('claude').querySelector('[data-action="set-default-provider-model"][data-model-id="claude/opus"]').click();
+        await wait(() => card('claude').querySelector('[data-model-id="claude/opus"] [data-part="provider-model-default"]')?.textContent?.includes('Active default'), 'claude/opus active default');
+        return {
+          claudeStatus: card('claude').querySelector('[data-part="provider-models-status"]')?.textContent?.trim() ?? '',
+          activeBadges: readActive(),
+          haikuEnabled: card('claude').querySelector('[data-part="provider-model-row"][data-model-id="claude/haiku"]')?.dataset.modelEnabled,
+          codexAfterSwitch,
+        };
+      })()`);
+      assert.equal(settingsRes.claudeStatus, '3 exposed');
+      assert.equal(settingsRes.haikuEnabled, 'false');
+      assert.deepEqual(settingsRes.codexAfterSwitch, ['codex/gpt-5.4']);
+      assert.deepEqual(settingsRes.activeBadges, ['claude/opus']);
+      await shoot('settings_models', 'article[data-provider="claude"]');
+
+      // 2. Open Add Agent modal -> claude/opus pre-selected, all 4 providers present, haiku excluded;
+      //    add custom model inline inside modal; capture screenshot; create agent & update @lead model.
+      const modalRes = await cdp.evalJs<{
+        initialValue: string;
+        groups: string[];
+        hasHaiku: boolean;
+        afterAddValue: string;
+      }>(`(async () => {
+        const { crud, wait } = window.__p7621;
+        crud.openCreate();
+        const dlg = document.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        const sel = dlg.querySelector('imp-select[data-field="model"]');
+        await wait(() => sel.dataset.emptyCatalog === 'false' && sel.options.length === 4, '4 provider groups in modal');
+        const initialValue = sel.value;
+        const groups = sel.options.filter((e) => Array.isArray(e.options)).map((g) => g.label).sort();
+        const hasHaiku = sel.options.some((g) => Array.isArray(g.options) && g.options.some((o) => o.value === 'claude/haiku'));
+        dlg.querySelector('[data-action="toggle-add-custom-model"]').click();
+        const cInp = dlg.querySelector('imp-input[data-field="custom-model-id"]');
+        cInp.value = 'agy/modal-custom-1';
+        cInp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+        dlg.querySelector('[data-action="add-custom-model"]').click();
+        await wait(() => sel.value === 'agy/modal-custom-1', 'inline custom model selected');
+        sel.open = true;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return { initialValue, groups, hasHaiku, afterAddValue: sel.value };
+      })()`);
+      assert.equal(modalRes.initialValue, 'claude/opus');
+      assert.deepEqual(modalRes.groups, ['AGY', 'Claude', 'Codex', 'Gemini']);
+      assert.equal(modalRes.hasHaiku, false);
+      assert.equal(modalRes.afterAddValue, 'agy/modal-custom-1');
+      await shoot('agent_picker');
+
+      // 3. Submit new agent and switch @lead model -> both persist via CAS and keep spec.model populated.
+      const persistRes = await cdp.evalJs<{
+        upserted: Array<{ kind: string; id: string; model: string; version: number; tags: string[] }>;
+        leadGetModel: string;
+      }>(`(async () => {
+        const { crud, agentsApi, upserted, wait } = window.__p7621;
+        const dlg = document.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        const sel = dlg.querySelector('imp-select[data-field="model"]');
+        sel.open = false;
+        const idInp = dlg.querySelector('imp-input[name="id"]');
+        idInp.value = 'helper-1';
+        idInp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+        dlg.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await wait(() => upserted.length === 1 && !dlg.open, 'agent created');
+
+        crud.openModel({ id: 'lead', role: 'lead', model: 'claude/sonnet', host: '', tags: ['actor', 'agent', 'role:lead'] }, null);
+        await wait(() => dlg.open && sel.dataset.emptyCatalog === 'false', 'lead model dialog open');
+        sel.value = 'gemini/gemini-2.5-pro';
+        dlg.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await wait(() => upserted.length === 2 && !dlg.open, 'lead model updated');
+
+        const got = await agentsApi.getAgent('lead');
+        return {
+          upserted: upserted.map((u) => ({ kind: u.kind, id: u.node.id, model: u.node.body.spec.model, version: u.node.version, tags: u.node.tags })),
+          leadGetModel: got.ok ? (got.data.agent.spec?.model ?? '') : '',
+        };
+      })()`);
+      assert.equal(persistRes.upserted[0]!.id, 'agent:helper-1');
+      assert.equal(persistRes.upserted[0]!.model, 'agy/modal-custom-1');
+      assert.equal(persistRes.upserted[0]!.tags.includes('offline'), false);
+      assert.equal(persistRes.upserted[1]!.id, 'agent:lead');
+      assert.equal(persistRes.upserted[1]!.model, 'gemini/gemini-2.5-pro');
+      assert.equal(persistRes.upserted[1]!.version, 4);
+      assert.equal(persistRes.leadGetModel, 'gemini/gemini-2.5-pro');
+      assert.equal(activeDefault, 'gemini/gemini-2.5-pro');
+      assert.ok(setupCmdAssignees.length >= 5);
+      assert.ok(setupCmdAssignees.every((c) => c.dst === 'agent:lead'), JSON.stringify(setupCmdAssignees));
+
+      await cdp.evalJs(`window.__p7621.ac.abort();`);
+      assert.deepEqual(httpErrors, []);
+      assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+      assert.deepEqual(pageErrors, []);
+      assert.deepEqual(consoleErrors, []);
+    } finally {
+      dsHandler = null;
+    }
+  });
+
   it('task-7620: all 7 providers render zero one-way sign-in tags, agy no-browser OOB + stderr output, opencode terminal hint', async () => {
     pageErrors.length = 0;
     consoleErrors.length = 0;

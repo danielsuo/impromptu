@@ -146,6 +146,147 @@ pub fn set_plugin_group_config(
     Ok(effective)
 }
 
+fn non_empty_config_str(root: &serde_json::Map<String, Value>, path: &[&str]) -> Option<String> {
+    let (&first, rest) = path.split_first()?;
+    let mut cur = root.get(first)?;
+    for key in rest {
+        cur = cur.get(*key)?;
+    }
+    cur.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Returns the provider scheme prefix before the first `:` or `/` in `model` (or `model` itself).
+pub fn model_scheme(model: &str) -> &str {
+    match model.find([':', '/']) {
+        Some(idx) if idx > 0 => &model[..idx],
+        _ => model,
+    }
+}
+
+/// Reads `[models].default` from a merged config root when set to a non-empty string.
+pub fn read_models_default(root: &serde_json::Map<String, Value>) -> Option<String> {
+    non_empty_config_str(root, &["models", "default"])
+}
+
+/// Reads the effective explicit default model from a merged config root, matching supervisor
+/// precedence (`[agents.lead].model` > `[models].default` > `[agent].model` > `model`).
+pub fn read_explicit_default_model(root: &serde_json::Map<String, Value>) -> Option<String> {
+    for path in [
+        &["agents", "lead", "model"][..],
+        &["models", "default"][..],
+        &["agent", "model"][..],
+        &["model"][..],
+    ] {
+        if let Some(m) = non_empty_config_str(root, path) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// Atomically sets or clears `[models].default` in `path`, preserving all unrelated operator
+/// settings. When `update_existing_lead` is `true` and `[agents.lead].model` is already set, it is
+/// updated (or removed when `model` is `None`) in the same write so the supervised `lead` agent
+/// follows the newly chosen default. Returns `Ok(true)` only when the file changed.
+pub fn set_default_model(
+    path: &Path,
+    model: Option<&str>,
+    update_existing_lead: bool,
+) -> Result<bool, String> {
+    let existing = load_config_json(path)?;
+    let mut next = existing.clone();
+    let root = next
+        .as_object_mut()
+        .ok_or_else(|| "config root must be a table/object".to_string())?;
+    reject_legacy_plugin_config_keys(root, Some(path))?;
+
+    match model {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("default model must not be empty".to_string());
+            }
+            let models_tbl = root
+                .entry("models".to_string())
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| "[models] must be a table".to_string())?;
+            models_tbl.insert("default".to_string(), Value::String(trimmed.to_string()));
+            if update_existing_lead {
+                if let Some(lead_tbl) = root
+                    .get_mut("agents")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|a| a.get_mut("lead"))
+                    .and_then(Value::as_object_mut)
+                {
+                    if lead_tbl
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        lead_tbl.insert("model".to_string(), Value::String(trimmed.to_string()));
+                    }
+                }
+            }
+        }
+        None => {
+            let mut drop_models = false;
+            if let Some(models_tbl) = root.get_mut("models").and_then(Value::as_object_mut) {
+                models_tbl.remove("default");
+                drop_models = models_tbl.is_empty();
+            }
+            if drop_models {
+                root.remove("models");
+            }
+            if update_existing_lead {
+                if let Some(lead_tbl) = root
+                    .get_mut("agents")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|a| a.get_mut("lead"))
+                    .and_then(Value::as_object_mut)
+                {
+                    lead_tbl.remove("model");
+                }
+            }
+        }
+    }
+
+    if next == existing {
+        return Ok(false);
+    }
+    save_config_json(path, &next, Some(&existing))?;
+    Ok(true)
+}
+
+/// Atomically sets `[models].default` in `path` only when no explicit default model is already
+/// configured in `path`. Returns `Ok(true)` only when a new default was written.
+pub fn ensure_default_model_if_unset(path: &Path, model: &str) -> Result<bool, String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err("default model must not be empty".to_string());
+    }
+    let existing = load_config_json(path)?;
+    let mut next = existing.clone();
+    let root = next
+        .as_object_mut()
+        .ok_or_else(|| "config root must be a table/object".to_string())?;
+    if read_explicit_default_model(root).is_some() {
+        return Ok(false);
+    }
+    reject_legacy_plugin_config_keys(root, Some(path))?;
+    let models_tbl = root
+        .entry("models".to_string())
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| "[models] must be a table".to_string())?;
+    models_tbl.insert("default".to_string(), Value::String(trimmed.to_string()));
+    save_config_json(path, &next, Some(&existing))?;
+    Ok(true)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DefaultPluginEntry {
     pub name: &'static str,

@@ -31,8 +31,9 @@ pub use loopback::{
     MIN_CALLBACK_STATE_BYTES, MIN_OOB_CODE_BYTES, RESERVED_LOOPBACK_PORTS,
 };
 pub use providers::{
-    api_update_provider_models, canonicalize_provider_model_id, expand_models_list_url,
-    is_derived_acp_provider, parse_discovered_models_json, provider_models_path,
+    api_update_provider_models, apply_active_default_model, canonicalize_provider_model_id,
+    default_provider_model, expand_models_list_url, is_derived_acp_provider,
+    parse_discovered_models_json, pick_report_default_model, provider_models_path,
     validate_acp_config_patch, HttpSetupModelsBody, ProviderCustomCommandView, ProviderModelEntry,
     ProviderModelSource, SetupModelsAction, SetupModelsResponse, MAX_CUSTOM_MODELS_PER_PROVIDER,
     MAX_DISCOVERED_MODELS_PER_PROVIDER, PROVIDER_MODELS_FILENAME,
@@ -1291,7 +1292,8 @@ fn build_report(
         None
     };
     let models = meta.models.to_vec();
-    let models_exposed = meta.enabled && state == PluginSetupState::Ready && !models.is_empty();
+    let models_exposed =
+        meta.enabled && state == PluginSetupState::Ready && models.iter().any(|m| m.enabled);
     PluginSetupReport {
         plugin: meta.plugin.to_string(),
         display_name: pres.map(|p| p.display_name.to_string()),

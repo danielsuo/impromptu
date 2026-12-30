@@ -85,11 +85,18 @@ export interface RegisteredModelOption {
   readonly sources?: readonly string[];
 }
 
+/** Ready provider entry capable of registering custom model IDs via `setup.models`. */
+export interface ReadyModelProvider {
+  readonly id: string;
+  readonly label: string;
+}
+
 /** Client snapshot of the aggregated plugin model catalog. */
 export interface ModelCatalogSnapshot {
   readonly models: readonly RegisteredModelOption[];
   readonly defaultModel: string | null;
   readonly sourcePlugins: readonly string[];
+  readonly providers?: readonly ReadyModelProvider[];
   readonly loaded: boolean;
   readonly error: string | null;
 }
@@ -134,6 +141,9 @@ export interface AgentUpdateInput {
 export interface AgentApiRecord {
   readonly id: string;
   readonly actor_id?: string;
+  readonly owner?: string;
+  readonly role?: string;
+  readonly model?: string;
   readonly tags?: readonly string[];
   readonly endpoints?: readonly string[];
   readonly spec?: JsonObject;
@@ -184,6 +194,7 @@ export interface AgentsApiClient {
   createAgent(input: AgentCreateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
   updateAgent(id: string, patch: AgentUpdateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
   setAgentModel(id: string, model: string, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
+  addProviderModel?(plugin: string, model: string, signal?: AbortSignal): Promise<AgentsApiResult<{ readonly plugin: string; readonly model: string }>>;
   deleteAgent(id: string, opts?: { readonly force?: boolean }, signal?: AbortSignal): Promise<AgentsApiResult<AgentDeletePayload>>;
   stopAgent?(id: string, opts?: { readonly reason?: string }, signal?: AbortSignal): Promise<AgentsApiResult<AgentLifecyclePayload>>;
   resumeAgent?(id: string, signal?: AbortSignal): Promise<AgentsApiResult<AgentLifecyclePayload>>;
@@ -617,8 +628,13 @@ export function createInlineModelSelect(
 export function agentRecordToNode(rec: AgentApiRecord): NodeRecord | null {
   const id = asStr(rec.id).replace(/^agent:/, '');
   if (!id) return null;
+  const spec: Record<string, JsonValue> = isObj(rec.spec) ? { ...(rec.spec as JsonObject) } : {};
+  const flatModel = asStr(rec.model);
+  if (flatModel && !asStr(spec['model'])) spec['model'] = flatModel;
+  const flatRole = asStr(rec.role);
+  if (flatRole && !asStr(spec['role'])) spec['role'] = flatRole;
   const body: Record<string, JsonValue> = {
-    spec: isObj(rec.spec) ? (rec.spec as JsonObject) : {},
+    spec,
     meta: isObj(rec.meta) ? (rec.meta as JsonObject) : {},
   };
   if (Array.isArray(rec.endpoints) && rec.endpoints.length > 0) {
@@ -630,7 +646,7 @@ export function agentRecordToNode(rec: AgentApiRecord): NodeRecord | null {
   return {
     id: asStr(rec.actor_id) || `agent:${id}`,
     tags: Array.isArray(rec.tags) ? rec.tags.map(String) : ['actor', 'agent'],
-    owner: 'human:owner',
+    owner: asStr(rec.owner) || 'human:owner',
     body,
     version: typeof rec.version === 'number' && Number.isFinite(rec.version) ? rec.version : 1,
     updated_at: typeof rec.updated_at === 'number' && Number.isFinite(rec.updated_at) ? rec.updated_at : Date.now(),
@@ -690,8 +706,23 @@ function parseCatalogResponse(raw: unknown): ModelCatalogSnapshot {
   const srcPlugins = Array.isArray(obj['source_plugins'])
     ? obj['source_plugins'].map(asStr).filter(Boolean)
     : [...new Set(models.map((m) => m.source_plugin))].sort();
+  const providers: ReadyModelProvider[] = [];
+  if (Array.isArray(obj['providers'])) {
+    for (const p of obj['providers']) {
+      if (!isObj(p)) continue;
+      const pid = asStr(p['id']);
+      if (pid) providers.push({ id: pid, label: asStr(p['label']) || pid });
+    }
+  }
   const def = asStr(obj['default_model']);
-  return { models, defaultModel: def || null, sourcePlugins: srcPlugins, loaded: true, error: null };
+  return {
+    models,
+    defaultModel: def || null,
+    sourcePlugins: srcPlugins,
+    ...(providers.length ? { providers } : {}),
+    loaded: true,
+    error: null,
+  };
 }
 
 /** Creates an `ImpClient`-backed `AgentsApiClient` honoring optional `store_id`. */
@@ -749,6 +780,9 @@ export function createHttpAgentsApi(opts: {
         if (ok) {
           invalidateSwarmGet(activeClient, '/api/agents');
           invalidateSwarmGet(activeClient, '/api/roles/pools');
+          if (url.includes('/setup/models') || url.includes('/model')) {
+            invalidateSwarmGet(activeClient, '/api/models/catalog');
+          }
         }
       }
       if (!ok) {
@@ -789,6 +823,18 @@ export function createHttpAgentsApi(opts: {
     createAgent: (input, signal) => call('POST', withStore('/api/agents'), input, signal, mapMutation),
     updateAgent: (id, patch, signal) => call('PATCH', withStore(`/api/agents/${encodeURIComponent(id)}`), patch, signal, mapMutation),
     setAgentModel: (id, model, signal) => call('POST', withStore(`/api/agents/${encodeURIComponent(id)}/model`), { model }, signal, mapMutation),
+    addProviderModel: (plugin, model, signal) => call(
+      'POST',
+      withStore(`/api/plugins/${encodeURIComponent(plugin.trim())}/setup/models`),
+      { action: 'add', model: model.trim() },
+      signal,
+      (v) => {
+        const o = isObj(v) ? v : {};
+        const p = asStr(o['plugin']) || plugin.trim();
+        const m = asStr(o['model']) || model.trim();
+        return { plugin: p, model: m };
+      },
+    ),
     deleteAgent: (id, delOpts, signal) => call(
       'DELETE',
       withStore(agentOrPoolApiPath(id), delOpts?.force ? { force: 'true' } : undefined),
@@ -951,12 +997,58 @@ export function createAgentCrudController(
     formDlg.open = false;
     deps.onOpenProviders();
   }, { signal: sig });
+  const addCustomToggleBtn = doc.createElement('imp-button') as ImpButton;
+  addCustomToggleBtn.variant = 'ghost';
+  addCustomToggleBtn.size = 'sm';
+  addCustomToggleBtn.type = 'button';
+  addCustomToggleBtn.dataset['action'] = 'toggle-add-custom-model';
+  addCustomToggleBtn.textContent = '+ Add custom model';
+  addCustomToggleBtn.hidden = true;
+  addCustomToggleBtn.setAttribute('aria-expanded', 'false');
+  const customProvSelect = doc.createElement('imp-select') as ImpSelect;
+  customProvSelect.name = 'custom_model_provider';
+  customProvSelect.size = 'sm';
+  customProvSelect.dataset['field'] = 'custom-model-provider';
+  customProvSelect.setAttribute('aria-label', 'Provider for custom model');
+  customProvSelect.hidden = true;
+  const customModelInput = mkInput(doc, 'custom_model_id', 'Model ID (e.g. my-model)');
+  customModelInput.dataset['field'] = 'custom-model-id';
+  customModelInput.setAttribute('aria-label', 'Custom model ID');
+  const customModelAddBtn = doc.createElement('imp-button') as ImpButton;
+  customModelAddBtn.variant = 'secondary';
+  customModelAddBtn.size = 'sm';
+  customModelAddBtn.type = 'button';
+  customModelAddBtn.dataset['action'] = 'add-custom-model';
+  customModelAddBtn.textContent = 'Add';
+  const customModelRow = doc.createElement('imp-stack') as ImpStack;
+  customModelRow.direction = 'row';
+  customModelRow.gap = '2';
+  customModelRow.align = 'center';
+  customModelRow.wrap = true;
+  customModelRow.dataset['part'] = 'add-custom-model-row';
+  customModelRow.hidden = true;
+  customModelRow.append(customProvSelect, customModelInput, customModelAddBtn);
+  let readyProviders: ReadyModelProvider[] = [];
+  let addingCustom = false;
+  let suppressOwnRev = false;
+  const setCustomOpen = (open: boolean): void => {
+    customModelRow.hidden = !open;
+    addCustomToggleBtn.setAttribute('aria-expanded', String(open));
+    addCustomToggleBtn.textContent = open ? 'Cancel custom model' : '+ Add custom model';
+    if (open) customModelInput.focus?.();
+  };
+  addCustomToggleBtn.addEventListener('imp-action', () => {
+    if (busy || addingCustom) return;
+    setCustomOpen(Boolean(customModelRow.hidden));
+  }, { signal: sig });
   const cfgProvidersRow = doc.createElement('imp-stack') as ImpStack;
   cfgProvidersRow.direction = 'row';
+  cfgProvidersRow.gap = '2';
+  cfgProvidersRow.wrap = true;
   cfgProvidersRow.justify = 'start';
   cfgProvidersRow.hidden = !deps.onOpenProviders;
-  cfgProvidersRow.appendChild(cfgProvidersBtn);
-  modelStack.append(modelFilter, modelSelect, cfgProvidersRow);
+  cfgProvidersRow.append(addCustomToggleBtn, cfgProvidersBtn);
+  modelStack.append(modelFilter, modelSelect, customModelRow, cfgProvidersRow);
   const modelField = mkField(doc, 'Model', modelStack);
 
   const nameInput = mkInput(doc, 'display_name', 'Optional human-friendly name');
@@ -1040,6 +1132,17 @@ export function createAgentCrudController(
     errBox.hidden = !msg;
   };
 
+  const resolveReadyProviders = (cat: ModelCatalogSnapshot): ReadyModelProvider[] => {
+    if (cat.providers && cat.providers.length > 0) return [...cat.providers];
+    const map = new Map<string, string>();
+    for (const m of cat.models) {
+      const p = m.source_plugin.trim();
+      if (!p || p === 'models' || p === 'agents' || p === 'plugin' || map.has(p)) continue;
+      map.set(p, m.provider?.trim() || p);
+    }
+    return [...map.entries()].map(([id, label]) => ({ id, label }));
+  };
+
   const applyModelOptions = (cat: ModelCatalogSnapshot, preferred: string): void => {
     const built = buildModelSelectEntries(cat.models, mode === 'create' ? '' : (editing?.model ?? ''), modelFilter.value);
     modelFilter.hidden = built.selectableCount <= MODEL_FILTER_THRESHOLD;
@@ -1062,6 +1165,21 @@ export function createAgentCrudController(
         : srcNote;
       cfgProvidersBtn.variant = 'ghost';
     }
+    readyProviders = deps.api.addProviderModel ? resolveReadyProviders(cat) : [];
+    const canAddCustom = readyProviders.length > 0;
+    addCustomToggleBtn.hidden = !canAddCustom;
+    cfgProvidersRow.hidden = !deps.onOpenProviders && !canAddCustom;
+    if (canAddCustom) {
+      const prevProv = customProvSelect.value.trim();
+      customProvSelect.options = readyProviders.map((p) => ({ value: p.id, label: p.label }));
+      customProvSelect.hidden = readyProviders.length <= 1;
+      const curScheme = modelSelect.value.split(/[/:]/)[0] ?? '';
+      customProvSelect.value = readyProviders.some((p) => p.id === prevProv)
+        ? prevProv
+        : (readyProviders.some((p) => p.id === curScheme) ? curScheme : readyProviders[0]!.id);
+    } else if (!customModelRow.hidden) {
+      setCustomOpen(false);
+    }
     if (mode === 'model') submitBtn.disabled = busy || built.emptyCatalog || Boolean(deps.isOffline?.());
   };
 
@@ -1074,7 +1192,94 @@ export function createAgentCrudController(
     submitBtn.title = off ? 'Unavailable offline' : '';
     cancelBtn.disabled = next;
     cfgProvidersBtn.disabled = next;
+    const cDis = next || off || addingCustom;
+    addCustomToggleBtn.disabled = cDis;
+    customProvSelect.disabled = cDis;
+    customModelInput.disabled = cDis;
+    customModelAddBtn.disabled = cDis;
   };
+
+  const submitCustomModel = (): void => {
+    if (busy || addingCustom || !deps.api.addProviderModel || !readyProviders.length) return;
+    if (deps.isOffline?.()) {
+      setFormError('Unavailable offline.');
+      return;
+    }
+    const raw = customModelInput.value.trim();
+    if (!raw) {
+      modelField.error = 'Enter a model ID to add.';
+      return;
+    }
+    modelField.error = '';
+    setFormError('');
+    const sep = raw.search(/[/:]/);
+    const prefixed = sep > 0 ? raw.slice(0, sep).trim() : '';
+    const plugin = readyProviders.some((p) => p.id === prefixed)
+      ? prefixed
+      : (customProvSelect.value.trim() || readyProviders[0]!.id);
+    addingCustom = true;
+    customModelAddBtn.loading = true;
+    customModelAddBtn.disabled = true;
+    customModelInput.disabled = true;
+    customProvSelect.disabled = true;
+    addCustomToggleBtn.disabled = true;
+    const curSeq = specFetchSeq;
+    void (async () => {
+      try {
+        const res = await deps.api.addProviderModel!(plugin, raw, sig);
+        if (sig.aborted || !formDlg.open || curSeq !== specFetchSeq) return;
+        if (!res.ok) {
+          modelField.error = res.error;
+          return;
+        }
+        const addedId = res.data.model;
+        customModelInput.value = '';
+        setCustomOpen(false);
+        const fresh = await deps.refreshCatalog();
+        if (sig.aborted || !formDlg.open || curSeq !== specFetchSeq) return;
+        const provLabel = readyProviders.find((p) => p.id === plugin)?.label ?? plugin;
+        const effective = fresh.models.some((m) => m.id === addedId)
+          ? fresh
+          : {
+              ...fresh,
+              models: [...fresh.models, { id: addedId, label: addedId, provider: provLabel, source_plugin: plugin, available: true }],
+            };
+        applyModelOptions(effective, addedId);
+        if (typeof CustomEvent === 'function' && typeof doc.dispatchEvent === 'function') {
+          suppressOwnRev = true;
+          try {
+            doc.dispatchEvent(new CustomEvent('imp-domain-rev', {
+              detail: { storeId: readStoreKey(), domains: ['models', 'plugins'], resync: false },
+            }));
+          } catch { /* non-browser DOM shim */ } finally {
+            suppressOwnRev = false;
+          }
+        }
+        if (doc.body) showToast({ document: doc, tone: 'ok', message: `Added model ${addedId}` });
+      } catch (err: unknown) {
+        if (!sig.aborted && formDlg.open && curSeq === specFetchSeq) {
+          modelField.error = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        addingCustom = false;
+        customModelAddBtn.loading = false;
+        const cDis = busy || Boolean(deps.isOffline?.());
+        customModelAddBtn.disabled = cDis;
+        customModelInput.disabled = cDis;
+        customProvSelect.disabled = cDis;
+        addCustomToggleBtn.disabled = cDis;
+      }
+    })();
+  };
+  customModelAddBtn.addEventListener('click', submitCustomModel, { signal: sig });
+  customModelInput.addEventListener('imp-input', () => { if (modelField.error) modelField.error = ''; }, { signal: sig });
+  customModelInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      submitCustomModel();
+    }
+  }, { signal: sig });
 
   const openForm = (nextMode: FormMode, initial: AgentEditableFields | null, poolRole: string | null = null): void => {
     if (deps.isOffline?.()) {
@@ -1089,8 +1294,11 @@ export function createAgentCrudController(
     formDlg.dataset['poolRole'] = editingPoolRole ?? '';
     setFormError('');
     idField.error = '';
+    modelField.error = '';
     tagsField.error = '';
     modelFilter.value = '';
+    customModelInput.value = '';
+    setCustomOpen(false);
     setBusy(false);
 
     const isCreate = nextMode === 'create';
@@ -1221,7 +1429,7 @@ export function createAgentCrudController(
   tagsInput.addEventListener('imp-input', () => { if (tagsField.error) tagsField.error = ''; }, { signal: sig });
   cancelBtn.addEventListener('click', () => { if (!busy) formDlg.open = false; }, { signal: sig });
   doc.addEventListener?.('imp-domain-rev', (ev: Event) => {
-    if (sig.aborted || !formDlg.open) return;
+    if (sig.aborted || !formDlg.open || suppressOwnRev) return;
     const d = (ev as CustomEvent<{ readonly storeId?: string; readonly domains?: readonly string[]; readonly resync?: boolean } | null>).detail;
     if (!d || typeof d !== 'object') return;
     const evSid = typeof d.storeId === 'string' ? d.storeId.trim() : '';

@@ -3521,3 +3521,416 @@ label = "Helper Token"
     assert!(!cleared_toml.contains("args ="), "{cleared_toml}");
     assert!(!proj("acp")["models_exposed"].as_bool().unwrap_or(false));
 }
+
+#[tokio::test]
+async fn setup_models_auto_default_set_default_toggle_and_reconcile() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let builtin_root = tmp.path().join("builtins");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "").unwrap();
+    let write_manifest = |name: &str, content: &str| {
+        let dir = builtin_root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plugin.toml"), content).unwrap();
+    };
+    write_manifest(
+        "acp",
+        r#"
+name = "acp"
+version = "0.1.0"
+default_enabled = false
+description = "ACP provider"
+
+[contracts]
+agent_runtime = 1
+
+[[groups]]
+name = "acp"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+
+[setup]
+docs_url = "https://example.com/acp"
+require_any_binary = true
+
+[[setup.requires_binaries]]
+name = "AGY CLI"
+binary = "agy"
+optional = true
+
+[setup.auth]
+label = "ACP CLI account"
+login_cmd = ["agy", "acp", "--login"]
+
+[setup.auth.presets.agy]
+label = "AGY CLI OAuth"
+login_cmd = ["agy", "acp", "--login"]
+provider_home = "agy"
+
+[[setup.secrets]]
+key = "GEMINI_API_KEY"
+label = "Gemini API Key"
+optional = true
+"#,
+    );
+    for (name, key) in [
+        ("claude", "ANTHROPIC_API_KEY"),
+        ("codex", "OPENAI_API_KEY"),
+        ("gemini", "GEMINI_API_KEY"),
+    ] {
+        let auth_block = if name == "claude" {
+            "\n[setup.auth]\nlabel = \"Claude CLI\"\nlogin_cmd = [\"claude\", \"auth\", \"login\"]\nprobe_cmd = [\"claude\", \"auth\", \"status\"]\n"
+        } else {
+            ""
+        };
+        let opt = if name == "claude" { "\noptional = true" } else { "" };
+        write_manifest(
+            name,
+            &format!(
+                r#"
+name = "{name}"
+version = "0.1.0"
+default_enabled = false
+description = "{name} provider"
+
+[contracts]
+model_provider = 1
+
+[[groups]]
+name = "{name}"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+
+[setup]
+docs_url = "https://example.com/{name}"
+{auth_block}
+[[setup.secrets]]
+key = "{key}"
+label = "{key}"{opt}
+"#
+            ),
+        );
+    }
+
+    struct ToggleAuthProbe {
+        claude_authed: Arc<AtomicBool>,
+    }
+    impl SetupProbe for ToggleAuthProbe {
+        fn has_binary(&self, name: &str) -> bool {
+            matches!(name, "claude" | "codex" | "agy")
+        }
+        fn probe_binary(
+            &self,
+            decl: &impromptu_core::plugin::SetupBinaryDecl,
+            override_path: Option<&str>,
+        ) -> BinaryProbeOutcome {
+            let bin = override_path.unwrap_or_else(|| decl.effective_binary());
+            if matches!(bin, "claude" | "codex" | "agy") {
+                BinaryProbeOutcome::Found {
+                    path: format!("/usr/local/bin/{bin}"),
+                    version_output: format!("{bin} 1.0.0"),
+                }
+            } else {
+                BinaryProbeOutcome::Missing
+            }
+        }
+        fn probe_auth(
+            &self,
+            plugin: &str,
+            _decl: &impromptu_core::plugin::SetupAuthDecl,
+        ) -> AuthProbeOutcome {
+            if plugin == "claude" && self.claude_authed.load(Ordering::SeqCst) {
+                AuthProbeOutcome::Authenticated {
+                    detail: Some("signed in".into()),
+                }
+            } else {
+                AuthProbeOutcome::Unauthenticated { detail: None }
+            }
+        }
+    }
+
+    let claude_authed = Arc::new(AtomicBool::new(false));
+    let secret_store = Arc::new(
+        SecretStore::vault_only(tmp.path().join("state")).with_env_fallback(false),
+    );
+    let mut rt = PluginCommandRuntime::default()
+        .with_config_path(Some(cfg_path.clone()))
+        .with_secret_store(Arc::clone(&secret_store))
+        .with_probe(Arc::new(ToggleAuthProbe {
+            claude_authed: Arc::clone(&claude_authed),
+        }))
+        .with_executor(Arc::new(FakeExec));
+    rt.builtin_plugin_roots = vec![builtin_root];
+    let rt = Arc::new(rt);
+
+    let mut reg = DefaultCommandHandlerRegistry::new();
+    register_services_command_handlers(&mut reg, Arc::clone(&rt)).expect("register");
+    let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store
+        .register_graph_schemas(register_agent_command_graph_schema)
+        .expect("agent schemas");
+    let backend = Arc::new(StoreCommandLeaseBackend::new(
+        store.clone(),
+        HOST_SEAL_KEY_WRITER_PRINCIPAL,
+    ));
+    let exec = CommandExecutor::new(
+        CommandExecutorConfig::new(
+            "default",
+            "lead",
+            HOST_SEAL_KEY_WRITER_PRINCIPAL,
+            Some("lead".into()),
+            "boot-7621",
+        ),
+        backend,
+        Arc::new(reg),
+    );
+    let stop = CancellationToken::new();
+    let owner = Caller::new("human:owner");
+
+    let run = |id: &str, op: &str, door: &str, params: Value| {
+        store
+            .commit_as(
+                &owner,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: vec!["agent_command".into(), "status:queued".into()],
+                        owner: owner.principal.clone(),
+                        body: json!({
+                            "op": op,
+                            "door": door,
+                            "params": params,
+                            "created_at_ms": store.now_ms(),
+                        }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: owner.principal.clone(),
+                        src: id.into(),
+                        dst: Handle::parse(HOST_SEAL_KEY_WRITER_PRINCIPAL).unwrap(),
+                        kind: Some("assigned_to".into()),
+                    },
+                ],
+            )
+            .expect("queue");
+    };
+    let proj = |p: &str| -> Value {
+        store
+            .node_get(&format!("plugin_setup:{p}"))
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing plugin_setup:{p}"))
+            .body
+    };
+    let active_in = |p: &str| -> Vec<String> {
+        proj(p)["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["is_active_default"] == true)
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let read_cfg_default = || -> Option<String> {
+        let root = impromptu_services::plugin_setup::load_merged_config_root(Some(&cfg_path), None)
+            .unwrap()?;
+        impromptu_services::plugin_config::read_models_default(&root)
+    };
+
+    // 1. Fresh config: setup.list stays strictly read-only.
+    run("cmd:7621-list", OP_SETUP_LIST, "read", json!({}));
+    assert!(matches!(
+        exec.process_command("cmd:7621-list", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "");
+
+    // 2. set_default on disabled codex stores only per-provider default, never [models].default.
+    run(
+        "cmd:7621-codex-def-off",
+        OP_SETUP_MODELS,
+        "two_way",
+        json!({ "plugin": "codex", "action": "set_default", "model": "codex/gpt-5.4" }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:7621-codex-def-off", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert_eq!(read_cfg_default(), None);
+    let codex_res = store.node_get("cmd:7621-codex-def-off").unwrap().unwrap().body;
+    assert!(codex_res.pointer("/result/note").and_then(Value::as_str).is_some());
+
+    // 3. Enabling unauthenticated claude does not write [models].default; signing in and polling
+    //    setup.auth_status auto-configures claude/sonnet and emits plugin.setup_updated.
+    run(
+        "cmd:7621-en-claude",
+        OP_SETUP_TOGGLE_PLUGIN,
+        "two_way",
+        json!({ "plugin": "claude", "enabled": true }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:7621-en-claude", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert_eq!(read_cfg_default(), None);
+
+    claude_authed.store(true, Ordering::SeqCst);
+    run(
+        "cmd:7621-auth-claude",
+        OP_SETUP_AUTH_STATUS,
+        "read",
+        json!({ "plugin": "claude", "refresh": true }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:7621-auth-claude", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert_eq!(read_cfg_default().as_deref(), Some("claude/sonnet"));
+    assert_eq!(active_in("claude"), vec!["claude/sonnet"]);
+    let evs = store.events_since(0, Some(500)).unwrap();
+    assert!(evs.iter().any(|e| {
+        e.kind == "plugin.setup_updated"
+            && e.payload["plugin"] == "claude"
+            && e.payload["action"] == "auth_status"
+    }));
+
+    // 4. Enabling ready codex, gemini, and agy preserves existing [models].default.
+    secret_store
+        .set_secret("OPENAI_API_KEY", "test-codex-key", SetSecretOptions::for_plugin("codex"))
+        .unwrap();
+    secret_store
+        .set_secret("GEMINI_API_KEY", "test-gemini-key", SetSecretOptions::for_plugin("gemini"))
+        .unwrap();
+    secret_store
+        .set_secret("GEMINI_API_KEY", "test-agy-key", SetSecretOptions::for_plugin("agy"))
+        .unwrap();
+    for p in ["codex", "gemini", "agy"] {
+        let cid = format!("cmd:7621-en-{p}");
+        run(&cid, OP_SETUP_TOGGLE_PLUGIN, "two_way", json!({ "plugin": p, "enabled": true }));
+        assert!(matches!(
+            exec.process_command(&cid, &stop).await.unwrap(),
+            CommandProcessOutcome::Executed { .. }
+        ));
+    }
+    assert_eq!(read_cfg_default().as_deref(), Some("claude/sonnet"));
+
+    // 5. Explicit set_default on ready gemini switches [models].default & clears claude's badge.
+    run(
+        "cmd:7621-gem-def",
+        OP_SETUP_MODELS,
+        "two_way",
+        json!({ "plugin": "gemini", "action": "set_default", "model": "gemini/gemini-2.5-pro" }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:7621-gem-def", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert_eq!(read_cfg_default().as_deref(), Some("gemini/gemini-2.5-pro"));
+    assert_eq!(active_in("gemini"), vec!["gemini/gemini-2.5-pro"]);
+    assert!(active_in("claude").is_empty());
+
+    // 6. Toggling off the active default reassigns to the next enabled model on gemini.
+    run(
+        "cmd:7621-gem-off",
+        OP_SETUP_MODELS,
+        "two_way",
+        json!({ "plugin": "gemini", "action": "toggle", "model": "gemini/gemini-2.5-pro", "enabled": false }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:7621-gem-off", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert_eq!(read_cfg_default().as_deref(), Some("gemini/gemini-2.5-flash"));
+    assert!(proj("gemini")["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "gemini/gemini-2.5-pro" && m["enabled"] == false));
+
+    // 7. Adding custom agy model, setting it as default, then removing it reassigns to agy/default.
+    for (cid, params) in [
+        ("cmd:7621-agy-add", json!({ "plugin": "agy", "action": "add", "model": "custom-x" })),
+        ("cmd:7621-agy-def", json!({ "plugin": "agy", "action": "set_default", "model": "agy/custom-x" })),
+        ("cmd:7621-agy-rm", json!({ "plugin": "agy", "action": "remove", "model": "agy/custom-x" })),
+    ] {
+        run(cid, OP_SETUP_MODELS, "two_way", params);
+        assert!(matches!(
+            exec.process_command(cid, &stop).await.unwrap(),
+            CommandProcessOutcome::Executed { .. }
+        ));
+    }
+    assert_eq!(read_cfg_default().as_deref(), Some("agy/default"));
+
+    // 8. Toggling off all models on agy sets models_exposed=false and falls back to claude/sonnet.
+    let agy_ids: Vec<String> = proj("agy")["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    for (i, mid) in agy_ids.iter().enumerate() {
+        let cid = format!("cmd:7621-agy-tog-{i}");
+        run(
+            &cid,
+            OP_SETUP_MODELS,
+            "two_way",
+            json!({ "plugin": "agy", "action": "toggle", "model": mid, "enabled": false }),
+        );
+        assert!(matches!(
+            exec.process_command(&cid, &stop).await.unwrap(),
+            CommandProcessOutcome::Executed { .. }
+        ));
+    }
+    assert!(!proj("agy")["models_exposed"].as_bool().unwrap_or(false));
+    assert_eq!(read_cfg_default().as_deref(), Some("claude/sonnet"));
+
+    // 9. Disabling all remaining ready providers clears [models].default and never writes
+    //    `default_model` into any `[plugins.*]` table.
+    for p in ["claude", "codex", "gemini", "agy"] {
+        let cid = format!("cmd:7621-dis-{p}");
+        run(&cid, OP_SETUP_TOGGLE_PLUGIN, "two_way", json!({ "plugin": p, "enabled": false }));
+        assert!(matches!(
+            exec.process_command(&cid, &stop).await.unwrap(),
+            CommandProcessOutcome::Executed { .. }
+        ));
+    }
+    assert_eq!(read_cfg_default(), None);
+    let final_toml = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!final_toml.contains("default_model"), "{final_toml}");
+
+    // 10. Explicit [agents.lead].model is preserved on auto-assign, and updated on set_default.
+    fs::write(&cfg_path, "[agents.lead]\nmodel = \"claude/opus\"\n").unwrap();
+    run(
+        "cmd:7621-en-claude-2",
+        OP_SETUP_TOGGLE_PLUGIN,
+        "two_way",
+        json!({ "plugin": "claude", "enabled": true }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:7621-en-claude-2", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert_eq!(read_cfg_default(), None);
+    assert_eq!(active_in("claude"), vec!["claude/opus"]);
+
+    run(
+        "cmd:7621-claude-def-2",
+        OP_SETUP_MODELS,
+        "two_way",
+        json!({ "plugin": "claude", "action": "set_default", "model": "claude/sonnet" }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:7621-claude-def-2", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    let root = impromptu_services::plugin_setup::load_merged_config_root(Some(&cfg_path), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        impromptu_services::plugin_config::read_explicit_default_model(&root).as_deref(),
+        Some("claude/sonnet")
+    );
+}

@@ -4,7 +4,8 @@ import { MISSING_VALUE } from '@imp/core/format.js';
 import type { ImpClient } from '@imp/core/host/client.js';
 import type { QueryResult } from '@imp/core/mount.js';
 import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive.js';
-import type { NodeRecord } from '@imp/core/state.js';
+import type { JsonObject, NodeRecord, SyncTransport, TransportCommitResult } from '@imp/core/state.js';
+import type { SwarmVerbIo } from './brief_sources.js';
 import { projectCanonicalDecisionNode, projectLegacyDecisionNode } from '@imp/components/decision_commit.js';
 import type { BriefAction, BriefDecideItem, BriefDecideKind, BriefLinks, BriefReplyTarget, BriefSnapshot } from './brief.js';
 import { STATE_BADGE_TONE, getAgentsPetMoodSignal } from './agents_pet.js';
@@ -841,4 +842,348 @@ export function buildBriefPayload(
     ...(active.length ? { active: sortBriefActive(active) } : {}),
     sources: [...sources].sort(),
   };
+}
+
+const HOST_CMD_ASSIGNEE = 'agent:lead';
+const AGENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const AGENT_MANAGED_TAGS: ReadonlySet<string> = new Set([
+  'actor', 'agent', 'human', 'offline', 'retired', 'standing', 'user_created', 'ephemeral',
+  'tool', 'disabled', 'pinned',
+]);
+const AGENT_MANAGED_PREFIXES = ['role:', 'model:', 'host:', 'ephemeral_for:', 'spawned_by:', 'status:'] as const;
+
+const isManagedAgentTag = (t: string): boolean =>
+  AGENT_MANAGED_TAGS.has(t) || AGENT_MANAGED_PREFIXES.some((p) => t.startsWith(p));
+
+const auxJson = (status: number, body: unknown): Response =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+const mergePatchObj = (base: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> => {
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete out[k];
+    else out[k] = v;
+  }
+  return out;
+};
+
+/** Dispatches `setup.models` to `agent:lead` and awaits its persisted command outcome. */
+export async function dispatchSetupModels(
+  io: SwarmVerbIo,
+  plugin: string,
+  body: Record<string, unknown>,
+  timeoutMs = 15_000,
+): Promise<Response> {
+  const name = plugin.trim();
+  if (!name) return auxJson(400, { ok: false, error: 'Provider plugin name is required.' });
+  let lastCommit: { readonly resp: Response; readonly data: Record<string, unknown> } | null = null;
+  const tx: SyncTransport = {
+    connect() {},
+    read() { return Promise.reject(new Error('Unsupported read')); },
+    async commit(req, cs): Promise<TransportCommitResult> {
+      lastCommit = await io.commit({
+        preconditions: req.preconditions,
+        ops: req.ops,
+        client_op_id: req.clientOpId,
+      }, cs);
+      if (lastCommit.resp.ok) {
+        return {
+          ok: true,
+          headSeq: dsNumOf(lastCommit.data['head_seq'], 0),
+          ...(lastCommit.data['deduped'] === true ? { deduplicated: true } : {}),
+        };
+      }
+      return {
+        ok: false,
+        kind: 'backend',
+        message: dsStrOf(lastCommit.data['error'], `HTTP ${lastCommit.resp.status}`),
+        sent: true,
+      };
+    },
+  };
+  const { dispatchCommand, awaitCommandResult } = await import('@imp/core/commands.js');
+  const storeId = io.storeId || 'default';
+  const dispatched = await dispatchCommand(tx, {
+    storeId,
+    op: 'setup.models',
+    door: 'two_way',
+    params: { ...body, plugin: name } as JsonObject,
+    clientOpId: io.clientOpId,
+    assignee: HOST_CMD_ASSIGNEE,
+  }, io.signal);
+  if (lastCommit && !(lastCommit as { resp: Response }).resp.ok) {
+    const lc = lastCommit as { resp: Response; data: Record<string, unknown> };
+    return auxJson(lc.resp.status, lc.data);
+  }
+  if (!dispatched.commit.ok) {
+    return auxJson(500, { ok: false, error: dispatched.commit.message || 'Could not dispatch setup.models.' });
+  }
+  try {
+    const outcome = await awaitCommandResult({
+      async read(_sid, q, rs) {
+        const rd = await io.readNode(q.id, rs);
+        const n = rd.node;
+        const rec: NodeRecord | null = n ? {
+          id: n.id,
+          tags: n.tags,
+          owner: n.owner,
+          body: n.body as JsonObject,
+          version: n.version,
+          updated_at: n.updated_at,
+          deleted: false,
+        } : null;
+        return { kind: 'node', node: rec, asOfSeq: dsNumOf(rd.data['head_seq'], 0) };
+      },
+    }, storeId, dispatched.commandId, io.signal, { timeoutMs, sinceSeq: dispatched.commit.headSeq });
+    if (outcome.status === 'succeeded') {
+      const res = dsIsRec(outcome.result) ? outcome.result : { ok: true, plugin: name };
+      return auxJson(200, res);
+    }
+    const errObj = dsIsRec(outcome.error) ? outcome.error : {};
+    const details = dsIsRec(errObj['details']) ? errObj['details'] : {};
+    const rawSt = dsNumOf(details['status'], dsNumOf(errObj['status'], 0));
+    const status = rawSt >= 400 && rawSt < 600 ? rawSt : (outcome.status === 'expired' ? 504 : 400);
+    const msg = dsStrOf(errObj['message'], dsStrOf(errObj['error'], `setup.models ${outcome.status}`));
+    const code = dsStrOf(errObj['code']);
+    return auxJson(status, { ok: false, error: msg, ...(code ? { code } : {}) });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return auxJson(504, { ok: false, error: msg || 'Timed out waiting for setup.models.' });
+  }
+}
+
+async function readActorNode(io: SwarmVerbIo, id: string) {
+  const first = await io.readNode(`agent:${id}`, io.signal);
+  if (!first.resp.ok || first.node) return first;
+  return io.readNode(`actor:${id}`, io.signal);
+}
+
+/** Maps a raw Store actor node into the `/api/agents*` wire shape, preferring `spec` fields. */
+export function mapActorToAgentRecord(n: StoreRawNode): Record<string, unknown> {
+  const b = n.body;
+  const sp = dsIsRec(b['spec']) ? b['spec'] : null;
+  const mt = dsIsRec(b['meta']) ? b['meta'] : null;
+  const id = dsStrOf(b['id'], n.id.replace(/^actor:|^agent:/, ''));
+  const roleTag = n.tags.find((t) => t.startsWith('role:'))?.slice(5);
+  const typeTag = n.tags.find((t) => t.startsWith('type:'))?.slice(5);
+  return {
+    id,
+    actor_id: n.id,
+    name: dsStrOf(b['name'], id),
+    role: dsStrOf(sp?.['role']) || dsStrOf(b['role'], roleTag ?? 'worker'),
+    agent_type: dsStrOf(b['agent_type'], typeTag ?? dsStrOf(b['kind'], 'codex')),
+    model: dsStrOf(sp?.['model']) || dsStrOf(b['model']) || dsStrOf(mt?.['model']),
+    status: dsStrOf(b['status'], n.tags.includes('status:stopped') ? 'stopped' : 'idle'),
+    tags: n.tags,
+    owner: n.owner,
+    version: n.version,
+    updated_at: n.updated_at,
+    ...(sp ? { spec: sp } : {}),
+    ...(mt ? { meta: mt } : {}),
+    ...(Array.isArray(b['endpoints']) ? { endpoints: b['endpoints'] } : {}),
+    ...(typeof b['heartbeat_ms'] === 'number' ? { heartbeat_ms: b['heartbeat_ms'] } : {}),
+  };
+}
+
+/** Persists Direct-Store `POST /api/agents`, `PATCH /api/agents/:id`, and `POST /api/agents/:id/model`. */
+export async function commitAgentMutation(
+  io: SwarmVerbIo,
+  op: 'create' | 'update' | 'model',
+  target: string,
+  body: Record<string, unknown>,
+): Promise<Response> {
+  const mapAgent = mapActorToAgentRecord;
+  if (op === 'create') {
+    const id = dsStrOf(body['id']).trim().replace(/^agent:/, '');
+    if (!AGENT_ID_RE.test(id)) {
+      return auxJson(400, { ok: false, error: `Invalid agent ID '${id}'.` });
+    }
+    const role = dsStrOf(body['role'], 'worker').trim() || 'worker';
+    const model = dsStrOf(body['model']).trim();
+    const host = dsStrOf(body['host']).trim();
+    const spec: Record<string, unknown> = { role, keep_alive: Boolean(body['keep_alive']) };
+    for (const k of ['model', 'display_name', 'description', 'cwd', 'host'] as const) {
+      const v = dsStrOf(body[k]).trim();
+      if (v) spec[k] = v;
+    }
+    const meta: Record<string, unknown> = {
+      status: 'offline',
+      created_by: io.principal,
+      created_at_ms: io.tsMs,
+      ...(model ? { model } : {}),
+    };
+    const customTags = Array.isArray(body['tags'])
+      ? [...new Set(body['tags'].map((t) => (typeof t === 'string' ? t.trim() : '')).filter((t) => t && !isManagedAgentTag(t)))]
+      : [];
+    // Omit the `offline` tag on create so ProtectedWrites never pins a newly created actor offline.
+    const tags = ['actor', 'agent', 'standing', 'user_created', `role:${role}`, ...(host ? [`host:${host}`] : []), ...customTags];
+    const nodeId = `agent:${id}`;
+    const nodeBody: Record<string, unknown> = { spec, meta };
+    const cr = await io.commit({
+      preconditions: [{ NodeVersion: { id: nodeId, expected: 0 } }],
+      ops: [{ PutNode: { id: nodeId, tags, body: nodeBody } }],
+      client_op_id: io.clientOpId,
+    }, io.signal);
+    if (!cr.resp.ok) return auxJson(cr.resp.status, cr.data);
+    const created: StoreRawNode = {
+      id: nodeId,
+      owner: io.principal,
+      tags,
+      body: nodeBody,
+      version: 1,
+      updated_at: io.tsMs,
+      outEdges: [],
+      inEdges: [],
+    };
+    return auxJson(201, {
+      ok: true,
+      head_seq: dsNumOf(cr.data['head_seq'], 0),
+      agent: mapAgent(created),
+      ...(body['spawn'] === true ? { spawned: false, warning: 'Agent registered; start it from the host supervisor when ready.' } : {}),
+    });
+  }
+
+  const id = target.trim().replace(/^agent:|^actor:/, '');
+  if (!id) return auxJson(400, { ok: false, error: 'Agent ID is required.' });
+  const rd = await readActorNode(io, id);
+  if (!rd.resp.ok) return auxJson(rd.resp.status, rd.data);
+  if (!rd.node) return auxJson(404, { ok: false, error: `Agent '${id}' not found.` });
+  const n = rd.node;
+  const expVer = typeof body['expected_version'] === 'number' && Number.isFinite(body['expected_version'])
+    ? body['expected_version']
+    : n.version;
+
+  const specPatch: Record<string, unknown> = {};
+  let nextModel: string | undefined;
+  let nextRole: string | undefined;
+  let nextHost: string | undefined;
+  if (op === 'model') {
+    const m = dsStrOf(body['model']).trim();
+    if (!m) return auxJson(400, { ok: false, error: 'Model ID is required.' });
+    nextModel = m;
+    specPatch['model'] = m;
+  } else {
+    if ('role' in body) {
+      const r = dsStrOf(body['role']).trim();
+      if (r) { nextRole = r; specPatch['role'] = r; }
+    }
+    if ('model' in body) {
+      nextModel = dsStrOf(body['model']).trim();
+      specPatch['model'] = nextModel || null;
+    }
+    for (const k of ['display_name', 'description', 'cwd', 'host'] as const) {
+      if (k in body) {
+        const v = dsStrOf(body[k]).trim();
+        specPatch[k] = v || null;
+        if (k === 'host') nextHost = v;
+      }
+    }
+    if (typeof body['keep_alive'] === 'boolean') specPatch['keep_alive'] = body['keep_alive'];
+  }
+
+  const patch: Record<string, unknown> = {};
+  if (Object.keys(specPatch).length) patch['spec'] = specPatch;
+  const prevMeta = dsIsRec(n.body['meta']) ? n.body['meta'] : null;
+  let metaPatch: Record<string, unknown> | null = null;
+  if (nextModel !== undefined) {
+    if ('model' in n.body) patch['model'] = nextModel || null;
+    if (prevMeta && 'model' in prevMeta) {
+      metaPatch = { model: nextModel || null };
+      patch['meta'] = metaPatch;
+    }
+  }
+  if (nextRole !== undefined && 'role' in n.body) patch['role'] = nextRole;
+
+  const remSet = new Set<string>();
+  const addSet = new Set<string>();
+  if (nextModel !== undefined) {
+    for (const t of n.tags) if (t.startsWith('model:')) remSet.add(t);
+  }
+  if (nextRole !== undefined) {
+    const want = `role:${nextRole}`;
+    for (const t of n.tags) if (t.startsWith('role:') && t !== want) remSet.add(t);
+    if (!n.tags.includes(want)) addSet.add(want);
+  }
+  if (nextHost !== undefined) {
+    const want = nextHost ? `host:${nextHost}` : '';
+    for (const t of n.tags) if (t.startsWith('host:') && t !== want) remSet.add(t);
+    if (want && !n.tags.includes(want)) addSet.add(want);
+  }
+  if (op === 'update' && Array.isArray(body['tags'])) {
+    const wantCustom = new Set(body['tags'].map((t) => (typeof t === 'string' ? t.trim() : '')).filter((t) => t && !isManagedAgentTag(t)));
+    for (const t of n.tags) if (!isManagedAgentTag(t) && !wantCustom.has(t)) remSet.add(t);
+    for (const t of wantCustom) if (!n.tags.includes(t)) addSet.add(t);
+  }
+
+  const ops: Record<string, unknown>[] = [];
+  if (Object.keys(patch).length) ops.push({ PatchNode: { id: n.id, patch } });
+  if (remSet.size) ops.push({ RemoveTags: { id: n.id, tags: [...remSet] } });
+  if (addSet.size) ops.push({ AddTags: { id: n.id, tags: [...addSet] } });
+  if (!ops.length) {
+    return auxJson(200, { ok: true, head_seq: dsNumOf(rd.data['head_seq'], 0), agent: mapAgent(n) });
+  }
+
+  const cr = await io.commit({
+    preconditions: [{ NodeVersion: { id: n.id, expected: expVer } }],
+    ops,
+    client_op_id: io.clientOpId,
+  }, io.signal);
+  if (!cr.resp.ok) return auxJson(cr.resp.status, cr.data);
+
+  const prevSpec = dsIsRec(n.body['spec']) ? n.body['spec'] : {};
+  const nextBody: Record<string, unknown> = { ...n.body };
+  if (Object.keys(specPatch).length) nextBody['spec'] = mergePatchObj(prevSpec, specPatch);
+  if (metaPatch && prevMeta) nextBody['meta'] = mergePatchObj(prevMeta, metaPatch);
+  if ('model' in patch) {
+    if (patch['model'] === null) delete nextBody['model'];
+    else nextBody['model'] = patch['model'];
+  }
+  if ('role' in patch) nextBody['role'] = patch['role'];
+  const nextTags = [...n.tags.filter((t) => !remSet.has(t)), ...addSet];
+  const updated: StoreRawNode = {
+    ...n,
+    tags: nextTags,
+    body: nextBody,
+    version: cr.data['deduped'] === true ? n.version : n.version + 1,
+    updated_at: io.tsMs,
+  };
+
+  let warning = '';
+  if (id === 'lead' && nextModel) {
+    const sep = nextModel.search(/[/:]/);
+    const plugin = sep > 0 ? nextModel.slice(0, sep).trim() : '';
+    if (plugin) {
+      const ps = await io.readNode(`plugin_setup:${plugin}`, io.signal);
+      if (
+        ps.resp.ok
+        && ps.node
+        && ps.node.owner.trim() === HOST_CMD_ASSIGNEE
+        && ps.node.body['is_harness_provider'] === true
+        && ps.node.body['enabled'] === true
+        && ps.node.body['state'] === 'ready'
+      ) {
+        const cfgResp = await dispatchSetupModels(
+          { ...io, clientOpId: `${io.clientOpId}-cfg` },
+          plugin,
+          { action: 'set_default', model: nextModel },
+          8_000,
+        );
+        if (!cfgResp.ok) {
+          let detail = `HTTP ${cfgResp.status}`;
+          try {
+            const j: unknown = await cfgResp.json();
+            if (dsIsRec(j) && dsStrOf(j['error'])) detail = dsStrOf(j['error']);
+          } catch { /* ignore */ }
+          warning = `Saved on @lead, but could not sync default model config: ${detail}`;
+        }
+      }
+    }
+  }
+
+  return auxJson(200, {
+    ok: true,
+    head_seq: dsNumOf(cr.data['head_seq'], 0),
+    agent: mapAgent(updated),
+    ...(warning ? { warning } : {}),
+  });
 }

@@ -2877,7 +2877,6 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.ok(bInbox.decide.some((d) => d.id === 'decision:inbox:inb-reply-unbound'));
     assert.equal(bInbox.decide.some((d) => d.id === 'decision:inbox:inb-reply-cos-draft'), false);
   });
-
   it('hides disabled/hidden plugin channels from /api/channels while still excluding them from main feed (task-7622)', async () => {
     const nodes = new Map<string, Record<string, unknown>>([
       ['channel:ops', { id: 'channel:ops', owner: 'human:alice', tags: ['channel', 'user_channel', 'channel:ops'], body: { name: 'ops', label: 'ops', source: 'user' }, version: 1, updated_at: 10 }],
@@ -2934,5 +2933,216 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       if (hadBoot) g['__impBootPlugins'] = prevBoot;
       else delete g['__impBootPlugins'];
     }
+  });
+  it('task-7621: /api/models/catalog surfaces default_model/providers & drops disabled models; agent create/update/model persist via CAS and sync lead via setup.models', async () => {
+    const nodes = new Map<string, Record<string, unknown>>();
+    nodes.set('plugin_setup:claude', {
+      id: 'plugin_setup:claude',
+      owner: 'agent:lead',
+      tags: ['plugin_setup', 'system'],
+      version: 1,
+      updated_at: 100,
+      body: {
+        plugin: 'claude',
+        display_name: 'Claude',
+        sort_order: 10,
+        enabled: true,
+        state: 'ready',
+        is_harness_provider: true,
+        models_exposed: true,
+        models: [
+          { id: 'claude/sonnet', label: 'Claude Sonnet', source: 'builtin', is_default: true },
+          { id: 'claude/opus', label: 'Claude Opus', source: 'builtin' },
+          { id: 'claude/haiku', label: 'Claude Haiku', source: 'builtin', enabled: false },
+        ],
+      },
+    });
+    nodes.set('plugin_setup:gemini', {
+      id: 'plugin_setup:gemini',
+      owner: 'agent:lead',
+      tags: ['plugin_setup', 'system'],
+      version: 1,
+      updated_at: 100,
+      body: {
+        plugin: 'gemini',
+        display_name: 'Gemini',
+        sort_order: 30,
+        enabled: true,
+        state: 'ready',
+        is_harness_provider: true,
+        models_exposed: true,
+        models: [
+          { id: 'gemini/gemini-2.5-flash', label: 'Gemini 2.5 Flash', source: 'builtin', is_default: true },
+          { id: 'gemini/gemini-2.5-pro', label: 'Gemini 2.5 Pro', source: 'builtin', is_active_default: true },
+        ],
+      },
+    });
+    nodes.set('agent_runtime:claude', {
+      id: 'agent_runtime:claude',
+      owner: 'agent:lead',
+      tags: ['agent_runtime'],
+      version: 1,
+      updated_at: 100,
+      body: { plugin_id: 'claude', models: ['claude/sonnet', 'claude/haiku'] },
+    });
+    nodes.set('agent:lead', {
+      id: 'agent:lead',
+      owner: 'agent:lead',
+      tags: ['actor', 'agent', 'role:lead', 'model:stale'],
+      version: 5,
+      updated_at: 200,
+      body: {
+        model: 'stale-top',
+        spec: { role: 'lead', model: 'claude/sonnet', cwd: '/work' },
+        meta: { status: 'idle', pid: 99, model: 'claude/sonnet' },
+        endpoints: ['local://lead'],
+        heartbeat_ms: 999,
+      },
+    });
+
+    let seq = 10;
+    const commits: Array<Record<string, unknown>> = [];
+    const client = {
+      baseUrl: '/stores/default',
+      directStore: { mode: 'direct', storeBaseUrl: 'http://store.test/stores/default', storeId: 'default', principal: 'human:owner' },
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        const body = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (u.endsWith('/api/v1/table_revs')) {
+          return new Response(JSON.stringify({ revs: {} }), { status: 200 });
+        }
+        if (u.endsWith('/api/v1/query')) {
+          const q = (body['query'] ?? {}) as { tag?: string };
+          const items = [...nodes.values()]
+            .filter((n) => (n['tags'] as string[]).includes(q.tag ?? ''))
+            .map((node) => ({ node, out_edges: [] }));
+          return new Response(JSON.stringify({ result: { items, exhausted: true } }), { status: 200 });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const rd = (body['read'] ?? {}) as { Node?: { id: string } };
+          if (rd.Node) {
+            return new Response(JSON.stringify({ head_seq: seq, result: { Node: nodes.get(rd.Node.id) ?? null } }), { status: 200 });
+          }
+        }
+        if (u.endsWith('/api/v1/commit')) {
+          commits.push(body);
+          seq += 1;
+          const ops = (body['ops'] ?? []) as Array<Record<string, unknown>>;
+          for (const op of ops) {
+            if (op['PutNode']) {
+              const pn = op['PutNode'] as { id: string; tags?: string[]; body: Record<string, unknown> };
+              if (pn.id.startsWith('cmd:')) {
+                const params = (pn.body['params'] ?? {}) as Record<string, unknown>;
+                if (params['model'] === 'bad-model') {
+                  nodes.set(pn.id, {
+                    id: pn.id, owner: 'human:owner', tags: ['agent_command', 'status:failed'],
+                    version: 2, updated_at: 300,
+                    body: { ...pn.body, error: { code: 'E_INVALID', message: 'invalid model', details: { status: 422 } } },
+                  });
+                } else {
+                  const p = String(params['plugin']);
+                  const raw = String(params['model'] ?? '');
+                  const canon = raw.startsWith(`${p}/`) ? raw : `${p}/${raw}`;
+                  nodes.set(pn.id, {
+                    id: pn.id, owner: 'human:owner', tags: ['agent_command', 'status:succeeded'],
+                    version: 2, updated_at: 300,
+                    body: { ...pn.body, result: { ok: true, plugin: p, action: params['action'], model: canon } },
+                  });
+                }
+              } else {
+                nodes.set(pn.id, { id: pn.id, owner: 'human:owner', tags: pn.tags ?? [], version: 1, updated_at: 300, body: pn.body });
+              }
+            }
+          }
+          return new Response(JSON.stringify({ ok: true, head_seq: seq }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    } as unknown as import('@imp/core/host/client').ImpClient;
+
+    // 1. Catalog excludes disabled claude/haiku (even from agent_runtime), prefers is_active_default, returns providers.
+    const catRes = await directMod.swarmDirectFetch(client, '/api/models/catalog');
+    assert.equal(catRes?.status, 200);
+    const cat = await catRes!.json() as { models: Array<{ id: string }>; default_model: string; providers: Array<{ id: string; label: string }> };
+    assert.equal(cat.default_model, 'gemini/gemini-2.5-pro');
+    assert.deepEqual(cat.providers, [{ id: 'claude', label: 'Claude' }, { id: 'gemini', label: 'Gemini' }]);
+    assert.equal(cat.models.some((m) => m.id === 'claude/haiku'), false);
+    assert.ok(cat.models.some((m) => m.id === 'claude/opus'));
+
+    // 2. POST /api/agents creates actor with CAS NodeVersion 0, NO offline tag, strips managed tags.
+    const crRes = await directMod.swarmDirectFetch(client, '/api/agents', {
+      method: 'POST',
+      body: JSON.stringify({ id: 'worker-1', role: 'worker', model: 'claude/sonnet', host: 'h1', tags: ['rust', 'offline', 'role:admin'] }),
+    });
+    assert.equal(crRes?.status, 201);
+    const cr = await crRes!.json() as { agent: Record<string, unknown> };
+    assert.equal(cr.agent['model'], 'claude/sonnet');
+    assert.equal(cr.agent['version'], 1);
+    assert.deepEqual(cr.agent['spec'], { role: 'worker', keep_alive: false, model: 'claude/sonnet', host: 'h1' });
+    const crTags = cr.agent['tags'] as string[];
+    assert.equal(crTags.includes('offline'), false);
+    assert.equal(crTags.includes('role:admin'), false);
+    assert.ok(crTags.includes('rust') && crTags.includes('role:worker') && crTags.includes('host:h1'));
+    assert.deepEqual(commits[0]!['preconditions'], [{ NodeVersion: { id: 'agent:worker-1', expected: 0 } }]);
+
+    // 3. POST /api/agents/lead/model patches spec/meta/legacy model, strips model:stale, preserves endpoints/heartbeat,
+    //    and dispatches setup.models set_default addressed to agent:lead (never agent:swarm).
+    commits.length = 0;
+    const lmRes = await directMod.swarmDirectFetch(client, '/api/agents/lead/model', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'claude/opus' }),
+    });
+    assert.equal(lmRes?.status, 200);
+    const lm = await lmRes!.json() as { agent: Record<string, unknown>; warning?: string };
+    assert.equal(lm.warning, undefined);
+    assert.equal(lm.agent['version'], 6);
+    assert.equal(lm.agent['owner'], 'agent:lead');
+    assert.equal(lm.agent['model'], 'claude/opus');
+    assert.deepEqual(lm.agent['spec'], { role: 'lead', model: 'claude/opus', cwd: '/work' });
+    assert.deepEqual(lm.agent['meta'], { status: 'idle', pid: 99, model: 'claude/opus' });
+    assert.deepEqual(lm.agent['endpoints'], ['local://lead']);
+    assert.equal(lm.agent['heartbeat_ms'], 999);
+    assert.equal((lm.agent['tags'] as string[]).includes('model:stale'), false);
+    assert.equal(commits.length, 2);
+    assert.deepEqual(commits[0]!['preconditions'], [{ NodeVersion: { id: 'agent:lead', expected: 5 } }]);
+    assert.deepEqual(commits[0]!['ops'], [
+      { PatchNode: { id: 'agent:lead', patch: { spec: { model: 'claude/opus' }, model: 'claude/opus', meta: { model: 'claude/opus' } } } },
+      { RemoveTags: { id: 'agent:lead', tags: ['model:stale'] } },
+    ]);
+    const cmdOps = commits[1]!['ops'] as Array<Record<string, unknown>>;
+    const cmdPut = cmdOps.find((o) => o['PutNode'])!['PutNode'] as { body: Record<string, unknown> };
+    assert.equal(cmdPut.body['op'], 'setup.models');
+    assert.deepEqual(cmdPut.body['params'], { action: 'set_default', model: 'claude/opus', plugin: 'claude' });
+    const cmdEdge = cmdOps.find((o) => o['PutEdge'])!['PutEdge'] as { dst: unknown };
+    assert.equal(cmdEdge.dst, 'agent:lead');
+
+    // 4. PATCH /api/agents/worker-1 updates model/role/tags without syncing global lead default.
+    commits.length = 0;
+    const upRes = await directMod.swarmDirectFetch(client, '/api/agents/worker-1', {
+      method: 'PATCH',
+      body: JSON.stringify({ role: 'reviewer', model: 'gemini/gemini-2.5-pro', tags: ['ui'] }),
+    });
+    assert.equal(upRes?.status, 200);
+    assert.equal(commits.length, 1);
+    const up = await upRes!.json() as { agent: Record<string, unknown> };
+    assert.equal(up.agent['model'], 'gemini/gemini-2.5-pro');
+    assert.equal(up.agent['role'], 'reviewer');
+    assert.ok((up.agent['tags'] as string[]).includes('ui') && !(up.agent['tags'] as string[]).includes('rust'));
+
+    // 5. POST /api/plugins/agy/setup/models forces URL plugin over body plugin and propagates error status.
+    const addRes = await directMod.swarmDirectFetch(client, '/api/plugins/agy/setup/models', {
+      method: 'POST',
+      body: JSON.stringify({ plugin: 'claude', action: 'add', model: 'custom-1' }),
+    });
+    assert.equal(addRes?.status, 200);
+    const addJ = await addRes!.json() as { plugin: string; model: string };
+    assert.equal(addJ.plugin, 'agy');
+    assert.equal(addJ.model, 'agy/custom-1');
+
+    const badRes = await directMod.swarmDirectFetch(client, '/api/plugins/agy/setup/models', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'add', model: 'bad-model' }),
+    });
+    assert.equal(badRes?.status, 422);
   });
 });

@@ -18,8 +18,8 @@ use impromptu_core::plugin::PluginSpec;
 use impromptu_core::redact::redact_secrets;
 use impromptu_core::tool::ChildStdio;
 use impromptu_services::plugin_setup::{
-    evaluate_plugin_setup, load_merged_config_root, AuthProbeOutcome, HostSetupProbe,
-    PluginSetupState, SetupProbe,
+    evaluate_plugin_setup, load_merged_config_root, pick_report_default_model, AuthProbeOutcome,
+    HostSetupProbe, PluginSetupState, SetupProbe,
 };
 use impromptu_services::secrets::{SecretStore, SECRET_META_FILENAME, VAULT_FILENAME};
 use serde_json::{json, Map, Value};
@@ -961,10 +961,11 @@ fn check_provider_ready(
     spec: &PluginSpec,
     secret_store: &SecretStore,
     probe: &dyn SetupProbe,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let report = evaluate_plugin_setup(spec, true, secret_store, probe);
+    let default_model = pick_report_default_model(&report);
     if report.state.is_ready() {
-        return Ok(());
+        return Ok(default_model);
     }
     let uses_runtime_auth_rpc = spec
         .setup
@@ -977,7 +978,7 @@ fn check_provider_ready(
         && uses_runtime_auth_rpc
     {
         match crate::builtins::probe_builtin_agent_runtime_auth(spec, secret_store) {
-            Some(AuthProbeOutcome::Authenticated { .. }) => return Ok(()),
+            Some(AuthProbeOutcome::Authenticated { .. }) => return Ok(default_model),
             Some(AuthProbeOutcome::Error(err)) => {
                 return Err(format!("{} (error): {err}", spec.name));
             }
@@ -1071,14 +1072,25 @@ fn evaluate_lead_readiness_with(
             continue;
         }
         match check_provider_ready(spec, secret_store, probe) {
-            Ok(()) => {
-                let model = root_ref.and_then(|root| configured_provider_model(root, &spec.name));
+            Ok(default_model) => {
+                let (model, pass_model_flag) =
+                    match root_ref.and_then(|root| configured_provider_model(root, &spec.name)) {
+                        Some(cfg_model) => (Some(cfg_model), false),
+                        // Pass the canonical built-in/stored default when `[models]` and
+                        // `[plugins.<p>].default_model` are unset so OopModelRouter routes to
+                        // this provider instead of the fallback echo plugin and `agent:lead`
+                        // records a selected model.
+                        None => {
+                            let pass = default_model.is_some();
+                            (default_model, pass)
+                        }
+                    };
                 return LeadReadiness::Ready(make_target(
                     LeadTargetKind::ModelProvider,
                     &spec.name,
                     Some(spec),
                     model,
-                    false,
+                    pass_model_flag,
                 ));
             }
             Err(reason) => {
@@ -1099,10 +1111,11 @@ fn evaluate_lead_readiness_with(
             continue;
         }
         match check_provider_ready(spec, secret_store, probe) {
-            Ok(()) => {
+            Ok(default_model) => {
                 if cfg!(feature = "pkg-agents") {
-                    let model =
-                        root_ref.and_then(|root| configured_provider_model(root, &spec.name));
+                    let model = root_ref
+                        .and_then(|root| configured_provider_model(root, &spec.name))
+                        .or(default_model);
                     let pass_model_flag = model.is_some();
                     return LeadReadiness::Ready(make_target(
                         LeadTargetKind::AgentRuntime,
@@ -1970,6 +1983,8 @@ mod tests {
         };
         assert_eq!(t1.kind, LeadTargetKind::AgentRuntime);
         assert_eq!(t1.provider, "claude");
+        assert_eq!(t1.model.as_deref(), Some("claude/sonnet"));
+        assert!(t1.pass_model_flag);
 
         // Sibling provider config toggle and sibling secret must NOT change active target.
         std::fs::write(
@@ -2021,6 +2036,77 @@ mod tests {
             other => panic!("expected Ready after non-model config edit, got {other:?}"),
         };
         assert_ne!(t_cfg.config_digest, t_sec2.config_digest);
+
+        // Fresh-install Gemini with zero [models] and no default_model passes its canonical
+        // default so OopModelRouter does not fall back to echo; explicit default_model stays raw.
+        secrets
+            .set_secret("GEMINI_API_KEY", "test-gemini-key-1", SetSecretOptions::for_plugin("gemini"))
+            .unwrap();
+        std::fs::write(&cfg, "[plugins.gemini]\nenabled = true\n").unwrap();
+        match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => {
+                assert_eq!(t.kind, LeadTargetKind::ModelProvider);
+                assert_eq!(t.provider, "gemini");
+                assert_eq!(t.model.as_deref(), Some("gemini/gemini-2.5-flash"));
+                assert!(t.pass_model_flag);
+            }
+            other => panic!("expected Ready gemini with default model, got {other:?}"),
+        }
+        std::fs::write(
+            &cfg,
+            "[plugins.gemini]\nenabled = true\ndefault_model = \"gemini-2.5-flash\"\n",
+        )
+        .unwrap();
+        match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => {
+                assert_eq!(t.model.as_deref(), Some("gemini-2.5-flash"));
+                assert!(!t.pass_model_flag);
+            }
+            other => panic!("expected Ready gemini with explicit model, got {other:?}"),
+        }
+
+        // Fresh-install Codex and AGY with zero [models] also resolve canonical defaults.
+        let codex_stub = write_script(
+            tmp.path(),
+            "codex",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.120.0'; exit 0; fi\nexit 0\n",
+        );
+        std::fs::write(
+            &cfg,
+            format!("[plugins.codex]\nenabled = true\nbinary_path = \"{}\"\n", codex_stub.display()),
+        )
+        .unwrap();
+        match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => {
+                assert_eq!(t.kind, LeadTargetKind::AgentRuntime);
+                assert_eq!(t.provider, "codex");
+                assert_eq!(t.model.as_deref(), Some("codex/gpt-5.4"));
+                assert!(t.pass_model_flag);
+            }
+            other => panic!("expected Ready codex with default model, got {other:?}"),
+        }
+        let agy_stub = write_script(
+            tmp.path(),
+            "agy",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.2.0'; exit 0; fi\nexit 0\n",
+        );
+        secrets
+            .set_secret("GEMINI_API_KEY", "test-agy-key-1", SetSecretOptions::for_plugin("agy"))
+            .unwrap();
+        std::fs::write(
+            &cfg,
+            format!("[plugins.agy]\nenabled = true\nbinary_path = \"{}\"\n", agy_stub.display()),
+        )
+        .unwrap();
+        match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => {
+                assert_eq!(t.kind, LeadTargetKind::AgentRuntime);
+                assert_eq!(t.provider, "agy");
+                assert_eq!(t.model.as_deref(), Some("agy/default"));
+                assert!(t.pass_model_flag);
+            }
+            other => panic!("expected Ready agy with default model, got {other:?}"),
+        }
     }
 
     #[test]

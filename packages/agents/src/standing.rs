@@ -2423,7 +2423,15 @@ fn upsert_standing_actor(
             sp.insert("cwd".into(), json!(cwd));
             sp.insert("display_name".into(), json!(profile.display_name));
             if let Some(ref m) = profile.model {
-                sp.insert("model".into(), json!(m));
+                // Preserve an already-stamped canonical `<provider>/<model>` ID when refreshing
+                // the same bare runtime model slug so UI model pickers keep matching the catalog.
+                let keep_canonical = sp.get("model").and_then(Value::as_str).is_some_and(|cur| {
+                    cur.find(['/', ':'])
+                        .is_some_and(|idx| idx > 0 && &cur[idx + 1..] == m.as_str())
+                });
+                if !keep_canonical {
+                    sp.insert("model".into(), json!(m));
+                }
             }
             if let Some(ref r) = first_role {
                 sp.insert("role".into(), json!(r));

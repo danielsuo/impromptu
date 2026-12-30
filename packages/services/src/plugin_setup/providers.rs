@@ -93,6 +93,17 @@ pub enum ProviderModelSource {
     Custom,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+const MAX_DISABLED_MODELS_PER_PROVIDER: usize =
+    MAX_CUSTOM_MODELS_PER_PROVIDER + MAX_DISCOVERED_MODELS_PER_PROVIDER + 16;
+
 /// Plaintext-free model entry exposed by a provider setup report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -100,8 +111,12 @@ pub struct ProviderModelEntry {
     pub id: String,
     pub label: String,
     pub source: ProviderModelSource,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_default: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_active_default: bool,
 }
 
 /// Non-secret custom ACP command configuration projected for the Generic ACP section.
@@ -123,6 +138,8 @@ pub enum SetupModelsAction {
     Add,
     Remove,
     Refresh,
+    SetDefault,
+    Toggle,
 }
 
 /// Request payload for `setup.models` (after extracting `plugin`).
@@ -134,6 +151,8 @@ pub struct HttpSetupModelsBody {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 /// Response payload for `setup.models`.
@@ -144,6 +163,8 @@ pub struct SetupModelsResponse {
     pub action: SetupModelsAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovered_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +186,19 @@ struct StoredProviderModels {
     custom: Vec<StoredModelItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     discovered: Vec<StoredModelItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    disabled: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_model: Option<String>,
+}
+
+impl StoredProviderModels {
+    fn is_empty(&self) -> bool {
+        self.custom.is_empty()
+            && self.discovered.is_empty()
+            && self.disabled.is_empty()
+            && self.default_model.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +382,51 @@ pub(super) fn provider_presentation(plugin: &str) -> Option<&'static ProviderPre
         .iter()
         .find(|(id, _)| *id == plugin)
         .map(|(_, p)| p)
+}
+
+/// Returns the canonical built-in default model ID (`<plugin>/<slug>`) for a known provider.
+pub fn default_provider_model(plugin: &str) -> Option<String> {
+    provider_presentation(plugin)
+        .and_then(|p| p.builtin_models.first())
+        .map(|(bare, _)| format!("{plugin}/{bare}"))
+}
+
+/// Returns the preferred enabled model ID from an evaluated [`PluginSetupReport`].
+pub fn pick_report_default_model(report: &PluginSetupReport) -> Option<String> {
+    report
+        .models
+        .iter()
+        .find(|m| m.enabled && m.is_default)
+        .or_else(|| report.models.iter().find(|m| m.enabled))
+        .map(|m| m.id.clone())
+}
+
+/// Marks `is_active_default` on `report.models` to match the workspace's configured default model
+/// (accepting both `<plugin>/<slug>` and `<plugin>:<slug>`). Returns `true` when any flag changed.
+pub fn apply_active_default_model(
+    report: &mut PluginSetupReport,
+    active_default: Option<&str>,
+) -> bool {
+    let target = if report.enabled && report.state == PluginSetupState::Ready {
+        active_default.and_then(|raw| {
+            let trimmed = raw.trim();
+            if !crate::plugin_config::model_scheme(trimmed).eq_ignore_ascii_case(&report.plugin) {
+                return None;
+            }
+            canonicalize_provider_model_id(&report.plugin, trimmed).ok()
+        })
+    } else {
+        None
+    };
+    let mut changed = false;
+    for m in &mut report.models {
+        let want = m.enabled && target.as_deref() == Some(m.id.as_str());
+        if m.is_active_default != want {
+            m.is_active_default = want;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Returns `true` when `spec` is the `acp` entry shaped for the standalone Generic ACP section.
@@ -1118,6 +1197,7 @@ fn add_custom_model(
             label: label.to_string(),
         });
     }
+    entry.disabled.retain(|d| d != id);
     save_models_file_unlocked(state_dir, &path, &file).map_err(SetupApiError::Internal)
 }
 
@@ -1133,12 +1213,72 @@ fn remove_custom_model(state_dir: &Path, plugin: &str, id: &str) -> Result<bool,
     entry.custom.retain(|m| m.id != id);
     let removed = entry.custom.len() != before;
     if removed {
-        if entry.custom.is_empty() && entry.discovered.is_empty() {
+        entry.disabled.retain(|d| d != id);
+        if entry.default_model.as_deref() == Some(id) {
+            entry.default_model = None;
+        }
+        if entry.is_empty() {
             file.providers.remove(plugin);
         }
         save_models_file_unlocked(state_dir, &path, &file).map_err(SetupApiError::Internal)?;
     }
     Ok(removed)
+}
+
+fn set_provider_default_model(
+    state_dir: &Path,
+    plugin: &str,
+    id: &str,
+    label: &str,
+    add_if_missing: bool,
+) -> Result<(), SetupApiError> {
+    let path = provider_models_path(state_dir);
+    let lk = models_lock(state_dir);
+    let _guard = lk.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = load_models_file_unlocked(&path).map_err(SetupApiError::Internal)?;
+    let entry = file.providers.entry(plugin.to_string()).or_default();
+    if add_if_missing && !entry.custom.iter().any(|m| m.id == id) {
+        if entry.custom.len() >= MAX_CUSTOM_MODELS_PER_PROVIDER {
+            return Err(SetupApiError::BadRequest(format!(
+                "provider '{plugin}' already has the maximum of {MAX_CUSTOM_MODELS_PER_PROVIDER} custom models"
+            )));
+        }
+        entry.custom.push(StoredModelItem {
+            id: id.to_string(),
+            label: label.to_string(),
+        });
+    }
+    entry.disabled.retain(|d| d != id);
+    entry.default_model = Some(id.to_string());
+    save_models_file_unlocked(state_dir, &path, &file).map_err(SetupApiError::Internal)
+}
+
+fn set_provider_model_enabled(
+    state_dir: &Path,
+    plugin: &str,
+    id: &str,
+    enabled: bool,
+) -> Result<(), SetupApiError> {
+    let path = provider_models_path(state_dir);
+    let lk = models_lock(state_dir);
+    let _guard = lk.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = load_models_file_unlocked(&path).map_err(SetupApiError::Internal)?;
+    let entry = file.providers.entry(plugin.to_string()).or_default();
+    if enabled {
+        entry.disabled.retain(|d| d != id);
+    } else if !entry.disabled.iter().any(|d| d == id) {
+        if entry.disabled.len() >= MAX_DISABLED_MODELS_PER_PROVIDER {
+            return Err(SetupApiError::BadRequest(format!(
+                "provider '{plugin}' already has the maximum of {MAX_DISABLED_MODELS_PER_PROVIDER} disabled models"
+            )));
+        }
+        entry.disabled.push(id.to_string());
+        entry.disabled.sort();
+    }
+    if entry.is_empty() {
+        file.providers.remove(plugin);
+    }
+    save_models_file_unlocked(state_dir, &path, &file).map_err(SetupApiError::Internal)
 }
 
 fn save_discovered_models(
@@ -1187,22 +1327,29 @@ pub(super) fn resolve_provider_models(
 ) -> Result<Vec<ProviderModelEntry>, String> {
     let plugin = spec.name.as_str();
     let stored = load_stored_provider_models(state_dir, plugin)?;
+    let disabled: BTreeSet<String> = stored
+        .disabled
+        .iter()
+        .filter_map(|raw| canonicalize_provider_model_id(plugin, raw).ok())
+        .collect();
+    let stored_default = stored
+        .default_model
+        .as_deref()
+        .and_then(|raw| canonicalize_provider_model_id(plugin, raw).ok());
     let mut out: Vec<ProviderModelEntry> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut has_default = false;
-    let mut push = |id: String, label: String, source: ProviderModelSource, want_default: bool| {
+    let mut push = |id: String, label: String, source: ProviderModelSource, _want_default: bool| {
         if !seen.insert(id.clone()) {
             return;
         }
-        let is_default = want_default && !has_default;
-        if is_default {
-            has_default = true;
-        }
+        let enabled = !disabled.contains(&id);
         out.push(ProviderModelEntry {
             id,
             label,
             source,
-            is_default,
+            enabled,
+            is_default: false,
+            is_active_default: false,
         });
     };
 
@@ -1264,6 +1411,14 @@ pub(super) fn resolve_provider_models(
         }
     }
 
+    let default_idx = stored_default
+        .as_deref()
+        .and_then(|want| out.iter().position(|m| m.enabled && m.id == want))
+        .or_else(|| out.iter().position(|m| m.enabled));
+    if let Some(idx) = default_idx {
+        out[idx].is_default = true;
+    }
+
     Ok(out)
 }
 
@@ -1316,7 +1471,9 @@ pub fn parse_discovered_models_json(plugin: &str, body: &Value) -> Vec<ProviderM
             id,
             label,
             source: ProviderModelSource::Discovered,
+            enabled: true,
             is_default: false,
+            is_active_default: false,
         });
     };
 
@@ -1530,6 +1687,12 @@ pub async fn api_update_provider_models(
     let mut discovered_count = None;
     let mut note = None;
 
+    if body.action != SetupModelsAction::Toggle && body.enabled.is_some() {
+        return Err(SetupApiError::BadRequest(
+            "setup.models 'enabled' is only accepted for action 'toggle'".into(),
+        ));
+    }
+
     match body.action {
         SetupModelsAction::Add => {
             let raw = body
@@ -1586,6 +1749,62 @@ pub async fn api_update_provider_models(
             }
             note = msg;
         }
+        SetupModelsAction::SetDefault => {
+            let raw = body.model.as_deref().ok_or_else(|| {
+                SetupApiError::BadRequest("setup.models set_default requires 'model'".into())
+            })?;
+            let id = canonicalize_provider_model_id(&spec.name, raw)
+                .map_err(SetupApiError::BadRequest)?;
+            let label = clean_model_label(body.label.as_deref(), &id, &spec.name)
+                .map_err(SetupApiError::BadRequest)?;
+            let sd = state_dir.clone();
+            let spec_c = spec.clone();
+            let id_c = id.clone();
+            tokio::task::spawn_blocking(move || {
+                let known = resolve_provider_models(&spec_c, &sd)
+                    .map_err(SetupApiError::Internal)?
+                    .iter()
+                    .any(|m| m.id == id_c);
+                set_provider_default_model(&sd, &spec_c.name, &id_c, &label, !known)
+            })
+            .await
+            .map_err(|_| SetupApiError::Internal("model update worker panicked".into()))??;
+            model_out = Some(id);
+        }
+        SetupModelsAction::Toggle => {
+            if body.label.is_some() {
+                return Err(SetupApiError::BadRequest(
+                    "setup.models toggle does not accept 'label'".into(),
+                ));
+            }
+            let raw = body.model.as_deref().ok_or_else(|| {
+                SetupApiError::BadRequest("setup.models toggle requires 'model'".into())
+            })?;
+            let want_enabled = body.enabled.ok_or_else(|| {
+                SetupApiError::BadRequest("setup.models toggle requires boolean 'enabled'".into())
+            })?;
+            let id = canonicalize_provider_model_id(&spec.name, raw)
+                .map_err(SetupApiError::BadRequest)?;
+            let sd = state_dir.clone();
+            let spec_c = spec.clone();
+            let id_c = id.clone();
+            tokio::task::spawn_blocking(move || {
+                let known = resolve_provider_models(&spec_c, &sd)
+                    .map_err(SetupApiError::Internal)?
+                    .iter()
+                    .any(|m| m.id == id_c);
+                if !known {
+                    return Err(SetupApiError::BadRequest(format!(
+                        "unknown model '{id_c}' for provider '{}'",
+                        spec_c.name
+                    )));
+                }
+                set_provider_model_enabled(&sd, &spec_c.name, &id_c, want_enabled)
+            })
+            .await
+            .map_err(|_| SetupApiError::Internal("model update worker panicked".into()))??;
+            model_out = Some(id);
+        }
     }
 
     let spec_c = spec.clone();
@@ -1604,6 +1823,7 @@ pub async fn api_update_provider_models(
         plugin: spec.name.clone(),
         action: body.action,
         model: model_out,
+        active_default_model: None,
         discovered_count,
         note,
         setup,
@@ -1895,7 +2115,9 @@ mod tests {
             id: id.to_string(),
             label: id.to_string(),
             source: ProviderModelSource::Discovered,
+            enabled: true,
             is_default: false,
+            is_active_default: false,
         };
         save_discovered_models(tmp.path(), "opencode", &[mk("opencode/a"), mk("opencode/b")], false)
             .unwrap();

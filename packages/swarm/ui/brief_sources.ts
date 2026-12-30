@@ -181,14 +181,20 @@ export function readBriefPlugins(): BriefPlugins {
   return { swarm: has('swarm'), tasks: has('tasks'), flywheel: has('flywheel'), models: has('models'), diff: has('diff'), views: has('views') };
 }
 
-export function buildModelCatalog(
+export function buildModelCatalogPayload(
   rows: readonly Record<string, unknown>[],
   runtimes: readonly StoreRawNode[],
   setups: readonly StoreRawNode[] = [],
-): Record<string, unknown>[] {
+): {
+  readonly models: Record<string, unknown>[];
+  readonly default_model?: string;
+  readonly providers?: readonly { readonly id: string; readonly label: string }[];
+} {
   const byId = new Map<string, Record<string, unknown>>();
   const disabledProviders = new Set<string>();
-  const readySetups: Array<{ readonly plugin: string; readonly provider: string; readonly models: readonly unknown[] }> = [];
+  const disabledModels = new Set<string>();
+  const readyProviders: Array<{ readonly id: string; readonly label: string; readonly order: number }> = [];
+  const readySetups: Array<{ readonly plugin: string; readonly provider: string; readonly order: number; readonly models: readonly unknown[] }> = [];
   for (const n of setups) {
     if (n.owner.trim() !== 'agent:lead' || !n.id.startsWith('plugin_setup:')) continue;
     const b = n.body;
@@ -200,16 +206,32 @@ export function buildModelCatalog(
       if (plugin !== 'models') disabledProviders.add(plugin);
       continue;
     }
-    if (b['state'] !== 'ready' || b['models_exposed'] === false || !Array.isArray(b['models'])) continue;
-    readySetups.push({ plugin, provider: strOf(b['display_name']).trim() || plugin, models: b['models'] });
+    if (Array.isArray(b['models'])) {
+      for (const raw of b['models']) {
+        if (isRec(raw) && raw['enabled'] === false) {
+          const id = strOf(raw['id']).trim();
+          if (id) disabledModels.add(id);
+        }
+      }
+    }
+    if (b['state'] !== 'ready') continue;
+    const provider = strOf(b['display_name']).trim() || plugin;
+    const order = typeof b['sort_order'] === 'number' && Number.isFinite(b['sort_order']) ? b['sort_order'] : Number.MAX_SAFE_INTEGER;
+    if (b['is_harness_provider'] === true || Array.isArray(b['models'])) {
+      readyProviders.push({ id: plugin, label: provider, order });
+    }
+    if (b['models_exposed'] === false || !Array.isArray(b['models'])) continue;
+    readySetups.push({ plugin, provider, order, models: b['models'] });
   }
+  readyProviders.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  readySetups.sort((a, b) => a.order - b.order);
   const addSource = (prev: Record<string, unknown>, src: string): void => {
     const srcs = Array.isArray(prev['sources']) ? prev['sources'] as string[] : [strOf(prev['source_plugin'], src)];
     if (!srcs.includes(src)) prev['sources'] = [...srcs, src];
   };
   for (const r of rows) {
     const id = strOf(r['id']).trim();
-    if (!id) continue;
+    if (!id || disabledModels.has(id)) continue;
     const meta = isRec(r['meta']) ? r['meta'] : null;
     const label = strOf(r['display_name']).trim() || strOf(r['label']).trim() || id;
     const provider = strOf(r['provider']).trim();
@@ -232,17 +254,21 @@ export function buildModelCatalog(
     if (disabledProviders.has(src)) continue;
     for (const raw of strArr(n.body['models'])) {
       const id = raw.trim();
-      if (!id) continue;
+      if (!id || disabledModels.has(id)) continue;
       const prev = byId.get(id);
       if (prev) addSource(prev, src);
       else byId.set(id, { id, label: id, source_plugin: src, available: true, sources: [src] });
     }
   }
+  let activeDefault = '';
+  let fallbackDefault = '';
   for (const s of readySetups) {
     for (const raw of s.models) {
-      if (!isRec(raw)) continue;
+      if (!isRec(raw) || raw['enabled'] === false) continue;
       const id = strOf(raw['id']).trim();
       if (!id) continue;
+      if (!activeDefault && raw['is_active_default'] === true) activeDefault = id;
+      if (!fallbackDefault && raw['is_default'] === true) fallbackDefault = id;
       const label = strOf(raw['label']).trim() || id;
       const prev = byId.get(id);
       if (prev) {
@@ -254,7 +280,20 @@ export function buildModelCatalog(
       }
     }
   }
-  return [...byId.values()];
+  const defaultModel = activeDefault || fallbackDefault;
+  return {
+    models: [...byId.values()],
+    ...(defaultModel ? { default_model: defaultModel } : {}),
+    ...(readyProviders.length ? { providers: readyProviders.map(({ id, label }) => ({ id, label })) } : {}),
+  };
+}
+
+export function buildModelCatalog(
+  rows: readonly Record<string, unknown>[],
+  runtimes: readonly StoreRawNode[],
+  setups: readonly StoreRawNode[] = [],
+): Record<string, unknown>[] {
+  return buildModelCatalogPayload(rows, runtimes, setups).models;
 }
 
 const humanizeId = (id: string): string =>

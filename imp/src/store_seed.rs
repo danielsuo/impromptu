@@ -1058,6 +1058,7 @@ pub fn build_oss_policy_bundle() -> PolicyDocBundle {
                     "accent",
                     "icon",
                     "default_channels",
+                    "models.default",
                     "updated_by",
                     "updated_at_ms",
                 ]),
@@ -1067,6 +1068,7 @@ pub fn build_oss_policy_bundle() -> PolicyDocBundle {
                     ("accent".to_string(), PolicyRole::Admin),
                     ("icon".to_string(), PolicyRole::Admin),
                     ("default_channels".to_string(), PolicyRole::Admin),
+                    ("models.default".to_string(), PolicyRole::Admin),
                 ]),
                 reject_provenance: vec![PolicyProvenance::UntrustedData],
                 role_gated_tags: BTreeMap::from([
@@ -1080,6 +1082,7 @@ pub fn build_oss_policy_bundle() -> PolicyDocBundle {
                     "accent",
                     "icon",
                     "default_channels",
+                    "models.default",
                     "updated_by",
                     "updated_at_ms",
                 ]),
@@ -1096,6 +1099,7 @@ pub fn build_oss_policy_bundle() -> PolicyDocBundle {
                             "maxItems": 64,
                             "items": { "type": "string", "minLength": 1 }
                         },
+                        "models.default": { "type": "string", "minLength": 1, "maxLength": 128 },
                         "updated_by": { "type": "string", "minLength": 1 },
                         "updated_at_ms": { "type": "integer" }
                     }

@@ -728,4 +728,47 @@ describe('provider_onboarding pure contracts', () => {
     assert.equal(agy.cli_access.requires_terminal, false);
     assert.deepEqual(agy.cli_access.device_login_cmd, ['agy', 'login', '--no-browser']);
   });
+
+  it('task-7621: sanitizes model enabled/is_active_default flags and wires set_default/toggle in updateModels', async () => {
+    const { createImpClient } = await import('../../../../ui/core/host/client.ts');
+    const clean = mod.sanitizeProviderSetupForCache({
+      plugins: [{
+        plugin: 'claude',
+        enabled: true,
+        has_setup: true,
+        is_harness_provider: true,
+        state: 'ready',
+        badge: 'Ready',
+        summary: 'Ready',
+        models_exposed: true,
+        models: [
+          { id: 'claude/sonnet', label: 'Claude Sonnet', source: 'builtin', is_default: true, is_active_default: true, secret: 'drop-me' },
+          { id: 'claude/haiku', label: 'Claude Haiku', source: 'builtin', enabled: false },
+        ],
+      }],
+    });
+    assert.ok(clean);
+    assert.deepEqual(clean.plugins[0]!.models, [
+      { id: 'claude/sonnet', label: 'Claude Sonnet', source: 'builtin', is_default: true, is_active_default: true },
+      { id: 'claude/haiku', label: 'Claude Haiku', source: 'builtin', enabled: false },
+    ]);
+
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ url, method, body });
+        return new Response(JSON.stringify({ ok: true, plugin: 'claude', action: (body as { action?: string })?.action ?? 'toggle' }), { status: 200 });
+      },
+    });
+    const api = mod.createHttpProviderSetupApi(client);
+    await api.updateModels!('claude', { action: 'set_default', model: 'claude/opus' });
+    await api.updateModels!('claude', { action: 'toggle', model: 'claude/haiku', enabled: false });
+    const modCalls = calls.filter((c) => c.url === '/api/plugins/claude/setup/models');
+    assert.equal(modCalls.length, 2);
+    assert.deepEqual(modCalls[0]!.body, { action: 'set_default', model: 'claude/opus' });
+    assert.deepEqual(modCalls[1]!.body, { action: 'toggle', model: 'claude/haiku', enabled: false });
+  });
 });

@@ -388,7 +388,9 @@ export interface ProviderModelEntry {
   readonly id: string;
   readonly label: string;
   readonly source: ProviderModelSource;
+  readonly enabled?: boolean;
   readonly is_default?: boolean;
+  readonly is_active_default?: boolean;
 }
 
 /** Non-secret custom ACP command configuration for the Generic ACP provider section. */
@@ -399,13 +401,14 @@ export interface ProviderCustomCommandView {
 }
 
 /** Action requested by `setup.models`. */
-export type ProviderModelsAction = 'add' | 'remove' | 'refresh';
+export type ProviderModelsAction = 'add' | 'remove' | 'refresh' | 'set_default' | 'toggle';
 
 /** Request payload for `ProviderSetupApi.updateModels`. */
 export interface ProviderModelsRequest {
   readonly action: ProviderModelsAction;
   readonly model?: string;
   readonly label?: string;
+  readonly enabled?: boolean;
 }
 
 /** Response returned by `ProviderSetupApi.updateModels`. */
@@ -414,6 +417,7 @@ export interface ProviderModelsResponse {
   readonly plugin: string;
   readonly action: ProviderModelsAction;
   readonly model?: string;
+  readonly active_default_model?: string;
   readonly discovered_count?: number;
   readonly note?: string;
   readonly setup?: ProviderSetupReport;
@@ -837,6 +841,8 @@ section.imp-wb-prov{container-type:inline-size;inline-size:100%;box-sizing:borde
 .imp-wb-prov-model{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--imp-space-1) var(--imp-space-2);min-inline-size:0;min-block-size:var(--imp-control-sm);padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-xs);background:var(--imp-surface-1)}
 .imp-wb-prov-model-main{display:flex;align-items:center;flex-wrap:wrap;gap:var(--imp-space-1) var(--imp-space-2);min-inline-size:0;flex:1 1 auto}
 .imp-wb-prov-model-label{font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);color:var(--imp-fg);overflow-wrap:anywhere}
+.imp-wb-prov-model-ctrls{display:flex;align-items:center;gap:var(--imp-space-1);flex:0 0 auto}
+.imp-wb-prov-model[data-model-enabled='false'] .imp-wb-prov-model-label{color:var(--imp-fg-muted)}
 .imp-wb-prov-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:var(--imp-space-2);min-inline-size:0}
 .imp-wb-prov-fld{display:flex;flex-direction:column;gap:var(--imp-space-0h);min-inline-size:0}
 .imp-wb-prov-fld imp-input{inline-size:100%}
@@ -1258,7 +1264,7 @@ function sanitizeProviderReport(raw: unknown): ProviderSetupReport | null {
     if (!nonEmpty(md['id']) || !isStr(md['label']) || !inSet(md['source'], MODEL_SOURCES)) return null;
     const mo: Rec = {};
     pick(md, mo, 'id label source', isStr);
-    pick(md, mo, 'is_default', isBool);
+    pick(md, mo, 'enabled is_default is_active_default', isBool);
     return mo;
   });
   if (models) out['models'] = models;
@@ -2035,6 +2041,7 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
         action: req.action,
         ...(req.model !== undefined ? { model: req.model } : {}),
         ...(req.label !== undefined ? { label: req.label } : {}),
+        ...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
       };
       const ctx = await getDs(s);
       if (ctx) {
@@ -2123,7 +2130,7 @@ export function appendInlineCode(doc: Document, host: HTMLElement, text: string)
 }
 
 function isModelsExposed(r: ProviderSetupReport): boolean {
-  return r.enabled && r.state === 'ready' && r.models_exposed !== false && (r.models?.length ?? 0) > 0;
+  return r.enabled && r.state === 'ready' && r.models_exposed !== false && (r.models?.some((m) => m.enabled !== false) ?? false);
 }
 
 function quietSubtitle(r: ProviderSetupReport, d: ProviderDualTrackView, meta?: ProviderMeta | null): string {
@@ -2137,7 +2144,7 @@ function quietSubtitle(r: ProviderSetupReport, d: ProviderDualTrackView, meta?: 
       : `Off by default${pfx} \u00b7 enable for guided setup.`;
   }
   if (r.state === 'ready') {
-    const mc = isModelsExposed(r) ? r.models!.length : 0;
+    const mc = isModelsExposed(r) ? r.models!.filter((m) => m.enabled !== false).length : 0;
     const tail = `${via}${mc > 0 ? ` \u00b7 ${mc} ${mc === 1 ? 'model' : 'models'} exposed` : ''}`;
     if (d.both_configured) {
       return `CLI + API ready \u00b7 active: ${trackLabel(eff)}${a.has_env_key && !a.has_stored_key && eff === CLI_LOGIN ? ' \u00b7 ambient env overridden' : ''}${tail}.`;
@@ -2374,7 +2381,7 @@ export function mountProviderOnboarding(
     if (mInp) { if (mInp.value) modelDrafts.set(p, mInp.value); else modelDrafts.delete(p); }
   };
   const exposedDigest = (rows: readonly ProviderSetupReport[]): string =>
-    rows.map((r) => `${r.plugin}:${r.enabled ? 1 : 0}:${r.state}:${r.models_exposed === false ? 0 : 1}:${(r.models ?? []).map((m) => `${m.id}=${m.label}`).join(',')}`).join('|');
+    rows.map((r) => `${r.plugin}:${r.enabled ? 1 : 0}:${r.state}:${r.models_exposed === false ? 0 : 1}:${(r.models ?? []).map((m) => `${m.id}=${m.label}:${m.enabled === false ? 0 : 1}:${m.is_default ? 1 : 0}:${m.is_active_default ? 1 : 0}`).join(',')}`).join('|');
   const notifyModelsChanged = (): void => {
     if (sig.aborted || typeof CustomEvent !== 'function' || typeof doc.dispatchEvent !== 'function') return;
     try {
@@ -2898,9 +2905,36 @@ export function mountProviderOnboarding(
     }, (card) => { syncInlineErr(); emitSummary(); focusFirst(card, actSel('save-acp-command')); });
   };
 
+  const syncSiblingActiveDefault = (skipPlugin: string, activeId: string | undefined): void => {
+    let dirty = false;
+    for (let i = 0; i < providers.length; i++) {
+      const sib = providers[i]!;
+      if (sib.plugin === skipPlugin || !sib.models?.length) continue;
+      let changed = false;
+      const nextModels = sib.models.map((m) => {
+        const want = Boolean(activeId) && m.id === activeId;
+        if (Boolean(m.is_active_default) === want) return m;
+        changed = true;
+        if (want) return { ...m, is_active_default: true };
+        const { is_active_default: _drop, ...rest } = m;
+        return rest;
+      });
+      if (changed) {
+        providers[i] = { ...sib, models: nextModels };
+        replaceCard(sib.plugin);
+        dirty = true;
+      }
+    }
+    if (dirty) persist();
+  };
+
   const handleUpdateModels = (p: string, req: ProviderModelsRequest, focusSel: string): void => {
     const bk = `l:${p}`;
-    const label = req.action === 'add' ? 'Add model' : req.action === 'remove' ? 'Remove model' : 'Refresh models';
+    const label = req.action === 'add' ? 'Add model'
+      : req.action === 'remove' ? 'Remove model'
+      : req.action === 'set_default' ? 'Set default model'
+      : req.action === 'toggle' ? (req.enabled ? 'Enable model' : 'Disable model')
+      : 'Refresh models';
     if (busy.has(bk) || sig.aborted || rejectOff(label) || !api.updateModels) return;
     if (req.action === 'add' && !req.model?.trim()) {
       modelNotices.set(p, { tone: 'warning', text: 'Enter a model ID before adding.' });
@@ -2910,6 +2944,8 @@ export function mountProviderOnboarding(
     modelNotices.delete(p);
     const working = req.action === 'add' ? `Adding model ${req.model!.trim()}\u2026`
       : req.action === 'remove' ? `Removing model ${req.model ?? ''}\u2026`
+      : req.action === 'set_default' ? `Setting ${req.model ?? 'model'} as default\u2026`
+      : req.action === 'toggle' ? `${req.enabled ? 'Enabling' : 'Disabling'} ${req.model ?? 'model'}\u2026`
       : 'Refreshing models\u2026';
     void runOp(p, bk, req.action, working, async (dead) => {
       const res = await api.updateModels!(p, req.action === 'add' ? { ...req, model: req.model!.trim() } : req, sig);
@@ -2921,9 +2957,15 @@ export function mountProviderOnboarding(
         if (inp) inp.value = '';
       }
       await applyOrReload(res.setup);
+      if (res.setup) {
+        const nextActive = res.active_default_model ?? res.setup.models?.find((m) => m.is_active_default)?.id;
+        if (nextActive !== undefined) syncSiblingActiveDefault(p, nextActive);
+      }
       if (res.note) modelNotices.set(p, { tone: 'info', text: res.note });
       const done = req.action === 'add' ? `Added ${res.model ?? req.model!.trim()}`
         : req.action === 'remove' ? `Removed ${res.model ?? req.model ?? 'model'}`
+        : req.action === 'set_default' ? `Default model set to ${res.model ?? req.model ?? 'model'}`
+        : req.action === 'toggle' ? `${req.enabled ? 'Enabled' : 'Disabled'} ${res.model ?? req.model ?? 'model'}`
         : (typeof res.discovered_count === 'number' && res.discovered_count > 0
           ? `Refreshed (${res.discovered_count} discovered)`
           : 'Models refreshed');
@@ -3342,11 +3384,13 @@ export function mountProviderOnboarding(
     let modelsBox: HTMLElement | null = null;
     if (r.models !== undefined || (r.is_harness_provider === true && !!api.updateModels)) {
       const mList = r.models ?? [];
+      const enabledCount = mList.filter((m) => m.enabled !== false).length;
       const exposed = isModelsExposed(r);
+      const isReady = r.enabled && r.state === 'ready';
       const lCur = busy.get(`l:${p}`);
       const lDis = !!lCur || off || !api.updateModels;
       const mBadge = exposed
-        ? badge(`${mList.length} exposed`, 'ok', 'provider-models-status')
+        ? badge(`${enabledCount} exposed`, 'ok', 'provider-models-status')
         : badge('Not exposed', 'neutral', 'provider-models-status');
       const refBtn = btn(
         lCur === 'refresh' ? 'Refreshing\u2026' : 'Refresh',
@@ -3373,25 +3417,51 @@ export function mountProviderOnboarding(
       });
       const addBtn = btn(lCur === 'add' ? 'Adding\u2026' : '+ Add model', 'secondary', 'add-provider-model', submitAdd, lDis);
       const rows = mList.map((md) => {
+        const isOn = md.enabled !== false;
+        const isActiveDef = md.is_active_default === true;
+        const isProvDef = md.is_default === true;
         const tag = md.source === 'custom' ? 'Custom'
-          : md.is_default ? 'Default'
+          : (isProvDef && !isActiveDef) ? 'Default'
           : md.source === 'discovered' ? 'Discovered'
           : md.source === 'configured' ? 'Configured'
           : '';
+        const defBadge = isActiveDef
+          ? badge('Active default', 'ok', 'provider-model-default')
+          : (md.source === 'custom' && isProvDef ? badge('Default', 'neutral', 'provider-model-default') : null);
+        let defBtn: ImpButton | null = null;
+        if (api.updateModels && isOn && !(isReady ? isActiveDef : isProvDef)) {
+          defBtn = btn('Set default', 'ghost', 'set-default-provider-model', () => handleUpdateModels(p, { action: 'set_default', model: md.id }, actSel('add-provider-model')), lDis, { modelId: md.id });
+          defBtn.setAttribute('aria-label', `Set ${md.id} as default model`);
+        }
         let rmBtn: ImpButton | null = null;
         if (md.source === 'custom' && api.updateModels) {
           rmBtn = btn('Remove', 'ghost', 'remove-provider-model', () => handleUpdateModels(p, { action: 'remove', model: md.id }, actSel('add-provider-model')), lDis, { modelId: md.id });
           rmBtn.setAttribute('aria-label', `Remove model ${md.id}`);
         }
+        let mSw: ImpSwitch | null = null;
+        if (api.updateModels) {
+          mSw = doc.createElement('imp-switch') as ImpSwitch;
+          mSw.size = 'sm';
+          mSw.checked = isOn;
+          mSw.disabled = lDis;
+          Object.assign(mSw.dataset, { action: 'toggle-provider-model', provider: p, modelId: md.id });
+          mSw.setAttribute('aria-label', `Enable model ${md.id}`);
+          const escId = md.id.replace(/["\\]/g, '\\$&');
+          const swEl = mSw;
+          mSw.addEventListener('imp-change', () => {
+            handleUpdateModels(p, { action: 'toggle', model: md.id, enabled: swEl.checked }, `imp-switch[data-action="toggle-provider-model"][data-model-id="${escId}"]`);
+          });
+        }
         return h(
-          'li', P + 'model', undefined, { part: 'provider-model-row', modelId: md.id, modelSource: md.source },
+          'li', P + 'model', undefined, { part: 'provider-model-row', modelId: md.id, modelSource: md.source, modelEnabled: String(isOn) },
           div(
             P + 'model-main',
             h('span', P + 'model-label', md.label || md.id),
             md.label && md.label !== md.id && h('code', `${P}key ${P}key-muted`, md.id),
+            defBadge,
             tag && badge(tag, md.source === 'custom' ? 'info' : 'neutral', 'provider-model-tag'),
           ),
-          rmBtn,
+          (defBtn || rmBtn || mSw) ? div(P + 'model-ctrls', defBtn, rmBtn, mSw) : null,
         );
       });
       const mn = modelNotices.get(p);
@@ -3403,7 +3473,9 @@ export function mountProviderOnboarding(
         copy(
           exposed
             ? 'Automatically available in the Add agent model picker.'
-            : 'Enable and finish setup to expose these models in the Add agent model picker.',
+            : (isReady && mList.length > 0
+              ? 'Turn on at least one model (or add a custom model ID) to expose it in the Add agent model picker.'
+              : 'Enable and finish setup to expose these models in the Add agent model picker.'),
           'provider-models-hint',
         ),
         rows.length > 0

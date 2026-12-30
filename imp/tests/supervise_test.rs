@@ -1521,6 +1521,7 @@ async fn imp_up_agent_runtime_lead_handles_ui_message_wake_rotates_secret_and_st
 
     assert_eq!(ready["lead"]["state"], "ready", "ready={ready}");
     assert_eq!(ready["lead"]["provider"], "claude", "ready={ready}");
+    assert_eq!(ready["lead"]["model"], "claude/sonnet", "ready={ready}");
     let lead_pid1 = ready["lead"]["pid"].as_u64().expect("lead pid") as u32;
     assert!(pid_is_alive(lead_pid1));
 
@@ -1565,6 +1566,12 @@ async fn imp_up_agent_runtime_lead_handles_ui_message_wake_rotates_secret_and_st
             if node.body.pointer("/meta/last_turn_status").and_then(Value::as_str)
                 == Some("completed")
             {
+                assert_eq!(
+                    node.body.pointer("/spec/model").and_then(Value::as_str),
+                    Some("claude/sonnet"),
+                    "agent:lead must retain canonical spec.model after turn: {}",
+                    node.body
+                );
                 let events = store.events_since(0, Some(500)).unwrap();
                 assert!(
                     events.iter().any(|e| {
@@ -1643,13 +1650,127 @@ async fn imp_up_agent_runtime_lead_handles_ui_message_wake_rotates_secret_and_st
     assert!(!pid_is_alive(lead_pid2), "old lead pid {lead_pid2} leaked after secret rotation");
     wait_last_key("test-claude-key-v2-e2e").await;
 
+    // Direct-Store UI flow (task-7621): create a user agent without the `offline` tag, patch
+    // `agent:lead` spec.model via CAS, and dispatch `setup.models` `set_default` to `agent:lead`
+    // so `[models].default` persists and `LeadSupervisor` hot-swaps `lead` with zero restart.
+    let create_resp = client
+        .post(format!("{ui_url}/stores/primary/api/v1/commit"))
+        .header("origin", &ui_url)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({
+            "client_op_id": "ui-create-worker-7621",
+            "preconditions": [{ "NodeVersion": { "id": "agent:worker-ui-1", "expected": 0 } }],
+            "ops": [{
+                "PutNode": {
+                    "id": "agent:worker-ui-1",
+                    "tags": ["actor", "agent", "standing", "user_created", "role:worker"],
+                    "body": {
+                        "spec": { "role": "worker", "model": "claude/sonnet", "keep_alive": false },
+                        "meta": { "status": "offline", "model": "claude/sonnet" }
+                    }
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let create_st = create_resp.status();
+    let create_txt = create_resp.text().await.unwrap();
+    assert_eq!(create_st, StatusCode::OK, "create agent failed: {create_txt}");
+
+    let lead_ver = {
+        let store = impromptu::supervise::open_sqlite_store_at(&store_path, true)
+            .await
+            .unwrap();
+        let worker = store.node_get("agent:worker-ui-1").unwrap().expect("worker-ui-1");
+        assert_eq!(worker.body.pointer("/spec/model").and_then(Value::as_str), Some("claude/sonnet"));
+        assert!(!worker.tags.iter().any(|t| t == "offline"));
+        store.node_get("agent:lead").unwrap().expect("agent:lead").version
+    };
+    let patch_resp = client
+        .post(format!("{ui_url}/stores/primary/api/v1/commit"))
+        .header("origin", &ui_url)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({
+            "client_op_id": "ui-patch-lead-7621",
+            "preconditions": [{ "NodeVersion": { "id": "agent:lead", "expected": lead_ver } }],
+            "ops": [{
+                "PatchNode": {
+                    "id": "agent:lead",
+                    "patch": { "spec": { "model": "claude/opus" }, "meta": { "model": "claude/opus" } }
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let patch_st = patch_resp.status();
+    let patch_txt = patch_resp.text().await.unwrap();
+    assert_eq!(patch_st, StatusCode::OK, "patch agent:lead failed: {patch_txt}");
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let cmd_resp = client
+        .post(format!("{ui_url}/stores/primary/api/v1/commit"))
+        .header("origin", &ui_url)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({
+            "client_op_id": "ui-set-default-7621",
+            "preconditions": [],
+            "ops": [
+                {
+                    "PutNode": {
+                        "id": "cmd:ui-set-default-7621",
+                        "tags": ["agent_command", "status:queued"],
+                        "body": {
+                            "op": "setup.models",
+                            "door": "two_way",
+                            "params": { "plugin": "claude", "action": "set_default", "model": "claude/opus" },
+                            "client_op_id": "ui-set-default-7621",
+                            "created_at_ms": now_ms
+                        }
+                    }
+                },
+                {
+                    "PutEdge": {
+                        "src": "cmd:ui-set-default-7621",
+                        "dst": "agent:lead",
+                        "kind": "assigned_to"
+                    }
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cmd_st = cmd_resp.status();
+    let cmd_txt = cmd_resp.text().await.unwrap();
+    assert_eq!(cmd_st, StatusCode::OK, "dispatch setup.models failed: {cmd_txt}");
+
+    let lead_pid4 = wait_for_new_ready_lead_pid(&sock, lead_pid3, Duration::from_secs(20)).await;
+    assert!(!pid_is_alive(lead_pid3), "old lead pid {lead_pid3} leaked after model switch");
+    let after_model = wait_for_lead_state(&sock, LeadAgentState::Ready, Duration::from_secs(5)).await;
+    assert_eq!(after_model.lead.as_ref().and_then(|l| l.model.as_deref()), Some("claude/opus"));
+    let cfg_after = fs::read_to_string(&cfg_path).unwrap();
+    assert!(cfg_after.contains("default = \"claude/opus\""), "cfg={cfg_after}");
+    assert!(!cfg_after.contains("default_model ="), "cfg must not touch [plugins.claude]: {cfg_after}");
+    {
+        let store = impromptu::supervise::open_sqlite_store_at(&store_path, true)
+            .await
+            .unwrap();
+        let lead_node = store.node_get("agent:lead").unwrap().expect("agent:lead");
+        assert_eq!(lead_node.body.pointer("/spec/model").and_then(Value::as_str), Some("claude/opus"));
+    }
+
     // `imp down` stops supervisor, lead, and every stub claude CLI child with 0 orphans.
     let down = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home)
         .args(["down", "--data-dir", data_dir.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     assert!(down.status.success(), "{}", String::from_utf8_lossy(&down.stderr));
-    assert!(!pid_is_alive(lead_pid3), "lead pid {lead_pid3} leaked after imp down");
+    assert!(!pid_is_alive(lead_pid4), "lead pid {lead_pid4} leaked after imp down");
     let stub_pids: Vec<u32> = fs::read_to_string(stub_logs.join("pids"))
         .unwrap()
         .lines()

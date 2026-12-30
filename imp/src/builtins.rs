@@ -4447,7 +4447,9 @@ fn normalize_runtime_model(provider: &str, raw: Option<&str>) -> Option<String> 
     if stripped.is_empty() {
         return None;
     }
-    if derived_acp_preset_binary_key(provider).is_some() && stripped == "default" {
+    if (provider == "acp" || derived_acp_preset_binary_key(provider).is_some())
+        && stripped == "default"
+    {
         return None;
     }
     Some(stripped.to_string())
@@ -4487,7 +4489,13 @@ fn build_standing_lead_config(
             .or_else(|| tbl.get("model"))
             .and_then(serde_json::Value::as_str)
     });
-    let normalized_model = normalize_runtime_model(provider, model_override.or(cfg_model));
+    let raw_model = model_override
+        .or(cfg_model)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fallback_default = impromptu_services::plugin_setup::default_provider_model(provider);
+    let normalized_model =
+        normalize_runtime_model(provider, raw_model.or(fallback_default.as_deref()));
     let allowed_caps = cfg.coordinator.allowed_mcp_capabilities.clone();
 
     cfg.agents.retain(|aid, prof| {
@@ -4547,7 +4555,7 @@ fn build_standing_lead_config(
     let lead_agent_id = if let Some(prof) = cfg.agents.get_mut("lead") {
         prof.runtime = runtime_id.to_string();
         prof.enabled = true;
-        if normalized_model.is_some() {
+        if raw_model.is_some() || prof.model.is_none() {
             prof.model.clone_from(&normalized_model);
         }
         if prof.mcp_capabilities.is_none() {
@@ -4582,7 +4590,13 @@ fn build_standing_lead_config(
     {
         cfg.coordinator.default_agent = None;
     }
-    let effective_model = cfg.agents.get(&lead_agent_id).and_then(|p| p.model.clone());
+    let effective_model = raw_model
+        .or_else(|| cfg.agents.get(&lead_agent_id).and_then(|p| p.model.as_deref()))
+        .and_then(|m| {
+            impromptu_services::plugin_setup::canonicalize_provider_model_id(provider, m).ok()
+        })
+        .or(fallback_default)
+        .or_else(|| cfg.agents.get(&lead_agent_id).and_then(|p| p.model.clone()));
 
     let deploy = match cfg.deployments.remove("lead") {
         Some(mut existing)
@@ -4618,7 +4632,11 @@ fn build_standing_lead_config(
     feature = "pkg-swarm",
     feature = "pkg-agents"
 ))]
-fn stamp_lead_actor_pid(store: &impromptu_store::Store, pid: u32) -> Result<(), String> {
+fn stamp_lead_actor_runtime(
+    store: &impromptu_store::Store,
+    pid: u32,
+    canonical_model: Option<&str>,
+) -> Result<(), String> {
     use impromptu_store::{Caller, CommitError, CommitOp, Precondition};
     let caller = Caller::agent("lead")?;
     for _ in 0..8 {
@@ -4629,6 +4647,20 @@ fn stamp_lead_actor_pid(store: &impromptu_store::Store, pid: u32) -> Result<(), 
             serde_json::Value::Object(m) => m,
             _ => serde_json::Map::new(),
         };
+        if let Some(model) = canonical_model.map(str::trim).filter(|s| !s.is_empty()) {
+            let spec = body
+                .entry("spec".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if !spec.is_object() {
+                *spec = serde_json::Value::Object(serde_json::Map::new());
+            }
+            if let Some(obj) = spec.as_object_mut() {
+                obj.insert("model".to_string(), serde_json::json!(model));
+            }
+            if body.contains_key("model") {
+                body.insert("model".to_string(), serde_json::json!(model));
+            }
+        }
         let meta = body
             .entry("meta".to_string())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -4637,6 +4669,9 @@ fn stamp_lead_actor_pid(store: &impromptu_store::Store, pid: u32) -> Result<(), 
         }
         if let Some(obj) = meta.as_object_mut() {
             obj.insert("pid".to_string(), serde_json::json!(pid));
+            if let Some(model) = canonical_model.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("model".to_string(), serde_json::json!(model));
+            }
         }
         // Empty `tags` preserves existing tags (including `role:lead`) on `PutNode`.
         let res = store.commit_as(
@@ -4850,9 +4885,12 @@ pub(crate) async fn run_supervised_standing_lead(
 
         let pid = std::process::id();
         let store_for_pid = Arc::clone(&store);
-        tokio::task::spawn_blocking(move || stamp_lead_actor_pid(&store_for_pid, pid))
-            .await
-            .map_err(|e| format!("stamp agent:lead pid task failed: {e}"))??;
+        let model_for_stamp = effective_model.clone();
+        tokio::task::spawn_blocking(move || {
+            stamp_lead_actor_runtime(&store_for_pid, pid, model_for_stamp.as_deref())
+        })
+        .await
+        .map_err(|e| format!("stamp agent:lead pid task failed: {e}"))??;
 
         match output_format {
             crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl => {
@@ -4971,6 +5009,8 @@ mod standing_lead_config_tests {
         assert_eq!(normalize_runtime_model("claude", Some("claude/sonnet")).as_deref(), Some("sonnet"));
         assert_eq!(normalize_runtime_model("codex", Some("codex:gpt-5.4")).as_deref(), Some("gpt-5.4"));
         assert_eq!(normalize_runtime_model("agy", Some("agy/default")), None);
+        assert_eq!(normalize_runtime_model("opencode", Some("opencode/default")), None);
+        assert_eq!(normalize_runtime_model("acp", Some("acp/default")), None);
         assert_eq!(
             normalize_runtime_model("agy", Some("agy/gemini-2.5-pro")).as_deref(),
             Some("gemini-2.5-pro")
@@ -4986,7 +5026,7 @@ mod standing_lead_config_tests {
         let (cfg, model) =
             build_standing_lead_config("agy", "acp", root.as_object(), Some(ov.clone()), None)
                 .unwrap();
-        assert_eq!(model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(model.as_deref(), Some("agy/gemini-2.5-pro"));
         assert_eq!(cfg.plugin_enabled.get("acp"), Some(&true));
         assert_eq!(cfg.plugin_configs.get("acp"), Some(&ov));
         let deploy = cfg.deployments.get("lead").unwrap();
@@ -4995,6 +5035,22 @@ mod standing_lead_config_tests {
         assert!(deploy.handles.iter().any(|h| h == "role:lead"));
         let prof = cfg.agents.get("lead-agy").unwrap();
         assert_eq!(prof.runtime, "acp");
+        assert_eq!(prof.model.as_deref(), Some("gemini-2.5-pro"));
+
+        // Fresh install with zero configured model defaults to canonical provider IDs while
+        // keeping ACP's runtime-facing `default` sentinel unset.
+        let (agy_def_cfg, agy_def_model) =
+            build_standing_lead_config("agy", "acp", None, Some(ov), None).unwrap();
+        assert_eq!(agy_def_model.as_deref(), Some("agy/default"));
+        assert_eq!(agy_def_cfg.agents.get("lead-agy").unwrap().model, None);
+        let (claude_cfg, claude_model) =
+            build_standing_lead_config("claude", "claude", None, None, None).unwrap();
+        assert_eq!(claude_model.as_deref(), Some("claude/sonnet"));
+        assert_eq!(claude_cfg.agents.get("lead-claude").unwrap().model.as_deref(), Some("sonnet"));
+        let (codex_cfg, codex_model) =
+            build_standing_lead_config("codex", "codex", None, None, None).unwrap();
+        assert_eq!(codex_model.as_deref(), Some("codex/gpt-5.4"));
+        assert_eq!(codex_cfg.agents.get("lead-codex").unwrap().model.as_deref(), Some("gpt-5.4"));
         assert_eq!(
             prof.isolation,
             Some(impromptu_agents::wire::SessionIsolation::Shared)

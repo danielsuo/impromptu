@@ -21425,4 +21425,155 @@ describe('Swarm thread post-rAF audit jump, route-unwind focus restore & activit
     assert.equal(cfgBtn.variant, 'ghost');
     ac.abort();
   });
+
+  it('task-7621: agentRecordToNode preserves flat model/role/owner and agent_crud supports defaultModel + inline Add custom model', async () => {
+    const { agentRecordToNode, createAgentCrudController, EMPTY_MODEL_CATALOG } = await import('../agent_crud.ts');
+    const flatNode = agentRecordToNode({
+      id: 'lead',
+      owner: 'agent:lead',
+      role: 'lead',
+      model: 'claude/sonnet',
+      version: 7,
+      tags: ['actor', 'agent', 'role:lead'],
+      meta: { status: 'idle', pid: 42 },
+      endpoints: ['local://lead'],
+      heartbeat_ms: 12345,
+    });
+    assert.ok(flatNode);
+    assert.equal(flatNode.owner, 'agent:lead');
+    assert.equal(flatNode.version, 7);
+    assert.deepEqual(flatNode.body['spec'], { model: 'claude/sonnet', role: 'lead' });
+    assert.deepEqual(flatNode.body['meta'], { status: 'idle', pid: 42 });
+    assert.deepEqual(flatNode.body['endpoints'], ['local://lead']);
+    assert.equal(flatNode.body['heartbeat_ms'], 12345);
+
+    const specWins = agentRecordToNode({ id: 'lead', model: 'stale', spec: { model: 'claude/opus', role: 'lead' } });
+    assert.equal((specWins!.body['spec'] as Record<string, unknown>)['model'], 'claude/opus');
+
+    class FakeEl {
+      readonly tagName: string;
+      readonly dataset: Record<string, string> = {};
+      readonly children: unknown[] = [];
+      readonly listeners = new Map<string, Array<(ev: Event) => void>>();
+      hidden = false; disabled = false; loading = false; open = false; checked = false;
+      value = ''; textContent = ''; label = ''; hint = ''; error = ''; title = '';
+      description = ''; placeholder = ''; name = ''; size = ''; type = ''; variant = '';
+      tone = ''; noValidate = false; required = false; clearable = false; rows = 0;
+      direction = ''; gap = ''; align = ''; justify = ''; wrap = false; placement = '';
+      anchor: unknown = null; items: unknown[] = []; options: readonly unknown[] = [];
+      constructor(tag: string) { this.tagName = tag.toUpperCase(); }
+      setAttribute(): void {}
+      focus(): void {}
+      appendChild(c: unknown): unknown { this.children.push(c); return c; }
+      append(...cs: unknown[]): void { this.children.push(...cs); }
+      addEventListener(t: string, fn: (ev: Event) => void): void {
+        const list = this.listeners.get(t) ?? [];
+        list.push(fn);
+        this.listeners.set(t, list);
+      }
+      dispatch(t: string): void {
+        const ev = { preventDefault() {}, stopPropagation() {} } as unknown as Event;
+        for (const fn of this.listeners.get(t) ?? []) fn(ev);
+      }
+    }
+    const els: FakeEl[] = [];
+    const docListeners = new Map<string, Array<(ev: Event) => void>>();
+    const dispatchedRevs: unknown[] = [];
+    const fakeDoc = {
+      createElement(tag: string) { const el = new FakeEl(tag); els.push(el); return el; },
+      createTextNode(text: string) { return { text }; },
+      addEventListener(t: string, fn: (ev: Event) => void) {
+        const list = docListeners.get(t) ?? [];
+        list.push(fn);
+        docListeners.set(t, list);
+      },
+      dispatchEvent(ev: Event) {
+        dispatchedRevs.push((ev as CustomEvent).detail);
+        for (const fn of docListeners.get(ev.type) ?? []) fn(ev);
+        return true;
+      },
+    } as unknown as Document;
+
+    let cat: import('../agent_crud.ts').ModelCatalogSnapshot = EMPTY_MODEL_CATALOG;
+    const added: Array<{ plugin: string; model: string }> = [];
+    let refreshes = 0;
+    const ac = new AbortController();
+    const ctrl = createAgentCrudController(fakeDoc, ac.signal, {
+      api: {
+        getModelCatalog: async () => ({ ok: true, status: 200, data: cat }),
+        createAgent: async (i) => ({ ok: true, status: 201, data: { agent: { id: i.id, spec: { role: i.role, ...(i.model ? { model: i.model } : {}) } } } }),
+        updateAgent: async (id) => ({ ok: true, status: 200, data: { agent: { id } } }),
+        setAgentModel: async (id, model) => ({ ok: true, status: 200, data: { agent: { id, spec: { model } } } }),
+        addProviderModel: async (plugin, model) => {
+          added.push({ plugin, model });
+          const slug = model.startsWith(`${plugin}/`) ? model.slice(plugin.length + 1) : model;
+          const id = `${plugin}/${slug}`;
+          cat = {
+            ...cat,
+            models: [...cat.models, { id, label: slug, provider: plugin.toUpperCase(), source_plugin: plugin, available: true }],
+          };
+          return { ok: true, status: 200, data: { plugin, model: id } };
+        },
+        deleteAgent: async () => ({ ok: true, status: 200, data: { deleted: true } }),
+      },
+      getCatalog: () => cat,
+      refreshCatalog: async () => { refreshes += 1; return cat; },
+      getExistingIds: () => [],
+      getStoreId: () => 'default',
+      onUpserted: () => {},
+      onDeleted: () => {},
+      onInspect: () => {},
+      onMention: () => {},
+      onOpenQuota: () => {},
+    });
+    const sel = els.find((e) => e.dataset['field'] === 'model')!;
+    const toggleBtn = els.find((e) => e.dataset['action'] === 'toggle-add-custom-model')!;
+    const customRow = els.find((e) => e.dataset['part'] === 'add-custom-model-row')!;
+    const provSel = els.find((e) => e.dataset['field'] === 'custom-model-provider')!;
+    const customInp = els.find((e) => e.dataset['field'] === 'custom-model-id')!;
+    const addBtn = els.find((e) => e.dataset['action'] === 'add-custom-model')!;
+    const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+
+    // Empty catalog keeps select disabled and hides + Add custom model.
+    ctrl.openCreate();
+    await flush();
+    assert.equal(sel.disabled, true);
+    assert.equal(sel.placeholder, 'No models registered');
+    assert.equal(toggleBtn.hidden, true);
+
+    // Populate Claude + AGY with defaultModel = claude/opus -> pre-selected and + Add custom model visible.
+    cat = {
+      models: [
+        { id: 'claude/sonnet', label: 'Claude Sonnet', provider: 'Claude', source_plugin: 'claude', available: true },
+        { id: 'claude/opus', label: 'Claude Opus', provider: 'Claude', source_plugin: 'claude', available: true },
+        { id: 'agy/default', label: 'AGY Default', provider: 'AGY', source_plugin: 'agy', available: true },
+      ],
+      defaultModel: 'claude/opus',
+      sourcePlugins: ['agy', 'claude'],
+      providers: [{ id: 'claude', label: 'Claude' }, { id: 'agy', label: 'AGY' }],
+      loaded: true,
+      error: null,
+    };
+    ctrl.openCreate();
+    await flush();
+    assert.equal(sel.value, 'claude/opus');
+    assert.equal(toggleBtn.hidden, false);
+    assert.equal(provSel.hidden, false);
+    assert.equal(provSel.value, 'claude');
+
+    // Add prefixed agy/custom-pro -> auto-routes to agy, selects it, emits imp-domain-rev without double refresh.
+    const refBefore = refreshes;
+    toggleBtn.dispatch('imp-action');
+    assert.equal(customRow.hidden, false);
+    customInp.value = 'agy/custom-pro';
+    addBtn.dispatch('click');
+    await flush();
+    assert.deepEqual(added, [{ plugin: 'agy', model: 'agy/custom-pro' }]);
+    assert.equal(sel.value, 'agy/custom-pro');
+    assert.equal(customRow.hidden, true);
+    assert.equal(customInp.value, '');
+    assert.equal(refreshes, refBefore + 1);
+    assert.equal(dispatchedRevs.length, 1);
+    ac.abort();
+  });
 });

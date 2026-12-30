@@ -7,7 +7,10 @@
 
 use crate::contracts::{ContractGraph, EntityScope, ToggleCheckError};
 use crate::plugin_bridge::{list_plugins, remove_plugin, set_plugin_enabled, PluginRecord};
-use crate::plugin_config::{set_plugin_group_config, set_plugin_groups_enabled};
+use crate::plugin_config::{
+    ensure_default_model_if_unset, model_scheme, read_explicit_default_model, read_models_default,
+    set_default_model, set_plugin_group_config, set_plugin_groups_enabled,
+};
 use crate::plugin_host::PluginHost;
 use crate::elevations::REVOKED_PRINCIPAL_TAGS;
 use crate::plugin_setup::{
@@ -15,13 +18,15 @@ use crate::plugin_setup::{
     api_install_plugin_binary, api_list_plugins_setup, api_setup_auth_action,
     api_setup_auth_callback_sealed, api_setup_secret_set_sealed, api_uninstall_plugin_binary,
     api_update_provider_models, api_verify_plugin_setup, append_builtin_setup_entries,
-    evaluate_plugin_setup, is_derived_acp_provider, load_merged_config_root, redact_setup_json,
+    apply_active_default_model, canonicalize_provider_model_id, evaluate_plugin_setup,
+    is_derived_acp_provider, load_merged_config_root, pick_report_default_model, redact_setup_json,
     sync_plugin_setup_inbox_blocking, sync_plugin_setup_node, sync_plugin_setup_node_blocking,
     validate_acp_config_patch, HostRecipeExecutor, HostSetupProbe, HttpDeleteSecretQuery,
     HttpSetupAuthBody, HttpSetupInstallBody, HttpSetupModelsBody, HttpSetupUninstallBody,
-    HttpSetupVerifyBody, PluginsSetupOverview, RecipeExecutor, SealedCommandMeta, SetupApiEnv,
-    SetupApiError, SetupAuthCallbackOptions, SetupAuthExecOptions, SetupAuthManager, SetupProbe,
-    SetupVerifyOptions, OP_SETUP_AUTH_CALLBACK_SEALED, OP_SETUP_SECRET_SET_SEALED,
+    HttpSetupVerifyBody, PluginSetupReport, PluginSetupState, PluginsSetupOverview, RecipeExecutor,
+    SealedCommandMeta, SetupApiEnv, SetupApiError, SetupAuthCallbackOptions, SetupAuthExecOptions,
+    SetupAuthManager, SetupModelsAction, SetupProbe, SetupVerifyOptions,
+    OP_SETUP_AUTH_CALLBACK_SEALED, OP_SETUP_SECRET_SET_SEALED, PLUGIN_SETUP_NODE_TAG,
 };
 use crate::secrets::{
     HostSealEnvelope, SecretStore, E_SEALED_ENVELOPE_INVALID, E_SEALED_FORBIDDEN,
@@ -44,7 +49,7 @@ use impromptu_core::state::{
     is_human_principal, is_multi_user_backend, resolve_command_backend,
     resolve_store_members_caller_auth, sha256_hex_json, verify_one_way_approval_backend,
     ApprovalPolicy, Caller, CommitPrivilege, CommitProvenance, EventFilter, EventQuery, Node,
-    PolicyRole, StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
+    NodeQuery, PolicyRole, StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
     DEFAULT_HUMAN_PRINCIPAL,
 };
 use impromptu_core::tool::DoorClass;
@@ -187,13 +192,126 @@ impl PluginCommandRuntime {
             executor: self.executor.as_ref(),
             store: Some((store, caller)),
         };
-        let overview = api_list_plugins_setup(&env).map_err(|e| e.message().to_string())?;
-        for report in &overview.plugins {
+        let mut overview = api_list_plugins_setup(&env).map_err(|e| e.message().to_string())?;
+        let active_default = self.read_active_default_model();
+        for report in &mut overview.plugins {
             if report.has_setup {
+                apply_active_default_model(report, active_default.as_deref());
                 sync_plugin_setup_node(store, caller, report)?;
             }
         }
         Ok(overview)
+    }
+
+    fn read_merged_config_root(&self) -> Option<Map<String, Value>> {
+        let cfg_p = self.config_path.as_deref().filter(|p| p.is_file());
+        let user_cfg_p = self.user_config_path.as_deref().filter(|p| p.is_file());
+        load_merged_config_root(cfg_p, user_cfg_p).ok().flatten()
+    }
+
+    fn read_active_default_model(&self) -> Option<String> {
+        self.read_merged_config_root()
+            .as_ref()
+            .and_then(read_explicit_default_model)
+    }
+
+    fn read_configured_models_default(&self) -> Option<String> {
+        self.read_merged_config_root()
+            .as_ref()
+            .and_then(read_models_default)
+    }
+
+    fn reconcile_default_model(
+        &self,
+        store: &dyn StoreBackend,
+        caller: &Caller,
+        report: &mut PluginSetupReport,
+        mode: DefaultModelSync<'_>,
+    ) -> bool {
+        let mut cfg_changed = false;
+        let is_ready =
+            report.is_harness_provider && report.enabled && report.state == PluginSetupState::Ready;
+        if let Some(cp) = self.config_path.as_deref() {
+            if matches!(mode, DefaultModelSync::AutoAssign | DefaultModelSync::Reconcile { .. })
+                && is_ready
+                && self.read_active_default_model().is_none()
+            {
+                if let Some(dm) = pick_report_default_model(report) {
+                    match ensure_default_model_if_unset(cp, &dm) {
+                        Ok(true) => cfg_changed = true,
+                        Ok(false) => {}
+                        Err(err) => {
+                            eprintln!(
+                                "[setup] could not auto-configure default model '{dm}': {}",
+                                redact_secrets(&err)
+                            );
+                        }
+                    }
+                }
+            } else if let DefaultModelSync::Reconcile { removed_model } = mode {
+                if report.is_harness_provider {
+                    if let Some(cur) = self.read_configured_models_default() {
+                        if model_scheme(&cur).eq_ignore_ascii_case(&report.plugin) {
+                            let cur_canon =
+                                canonicalize_provider_model_id(&report.plugin, &cur).ok();
+                            let explicitly_disabled = cur_canon.as_deref().is_some_and(|cid| {
+                                report.models.iter().any(|m| m.id == cid && !m.enabled)
+                            });
+                            let explicitly_removed = cur_canon.as_deref().is_some_and(|cid| {
+                                removed_model == Some(cid)
+                                    && !report.models.iter().any(|m| m.id == cid && m.enabled)
+                            });
+                            if !report.enabled || explicitly_disabled || explicitly_removed {
+                                let next = if is_ready {
+                                    pick_report_default_model(report)
+                                } else {
+                                    None
+                                }
+                                .or_else(|| find_fallback_ready_model(store, &report.plugin));
+                                match set_default_model(cp, next.as_deref(), false) {
+                                    Ok(true) => cfg_changed = true,
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[setup] could not update default model after '{}' change: {}",
+                                            report.plugin,
+                                            redact_secrets(&err)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let active = self.read_active_default_model();
+        apply_active_default_model(report, active.as_deref());
+        if cfg_changed {
+            refresh_sibling_active_default_nodes(store, caller, &report.plugin, active.as_deref());
+        }
+        cfg_changed
+    }
+
+    fn reconcile_and_sync_setup_blocking(
+        &self,
+        store: &dyn StoreBackend,
+        caller: &Caller,
+        report: &mut PluginSetupReport,
+        mode: DefaultModelSync<'_>,
+    ) -> Result<bool, String> {
+        let mut run = || {
+            let cfg_changed = self.reconcile_default_model(store, caller, report, mode);
+            let node_changed = sync_plugin_setup_node(store, caller, report)?;
+            Ok(cfg_changed || node_changed)
+        };
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(run)
+        } else {
+            run()
+        }
     }
 
     fn sync_setup_node_for_target(
@@ -206,20 +324,24 @@ impl PluginCommandRuntime {
         let Ok(entries) = self.collect_setup_entries(store) else {
             return;
         };
+        let mode = match enabled_override {
+            Some(false) => DefaultModelSync::Reconcile { removed_model: None },
+            _ => DefaultModelSync::AutoAssign,
+        };
         for (spec, enabled) in &entries {
             if spec.name == target || spec.groups.iter().any(|g| g.name == target) {
                 if spec.setup.as_ref().is_none_or(|s| s.is_empty()) {
                     continue;
                 }
                 let eff = enabled_override.unwrap_or(*enabled);
-                let rep = evaluate_plugin_setup(
+                let mut rep = evaluate_plugin_setup(
                     spec,
                     eff,
                     self.secret_store.as_ref(),
                     self.probe.as_ref(),
                 );
                 sync_plugin_setup_inbox_blocking(store, &rep, caller);
-                let _ = sync_plugin_setup_node_blocking(store, caller, &rep);
+                let _ = self.reconcile_and_sync_setup_blocking(store, caller, &mut rep, mode);
             }
         }
     }
@@ -1057,6 +1179,71 @@ fn reject_secret_keys_in_patch(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultModelSync<'a> {
+    ReadOnly,
+    AutoAssign,
+    Reconcile { removed_model: Option<&'a str> },
+}
+
+fn load_projected_setup_reports(
+    store: &dyn StoreBackend,
+    skip_plugin: &str,
+) -> Vec<PluginSetupReport> {
+    let q = NodeQuery {
+        tags: vec![PLUGIN_SETUP_NODE_TAG.to_string()],
+        limit: Some(200),
+        ..Default::default()
+    };
+    let Ok(nodes) = store.node_list(q) else {
+        return Vec::new();
+    };
+    let mut reports = Vec::new();
+    for node in nodes {
+        if node.deleted || node.owner.trim() != HOST_SEAL_KEY_WRITER_PRINCIPAL {
+            continue;
+        }
+        let Some(id_name) = node.id.strip_prefix("plugin_setup:") else {
+            continue;
+        };
+        if id_name == skip_plugin {
+            continue;
+        }
+        if let Ok(rep) = serde_json::from_value::<PluginSetupReport>(node.body) {
+            if rep.plugin == id_name && rep.has_setup {
+                reports.push(rep);
+            }
+        }
+    }
+    reports.sort_by(|a, b| {
+        a.sort_order
+            .unwrap_or(u32::MAX)
+            .cmp(&b.sort_order.unwrap_or(u32::MAX))
+            .then_with(|| a.plugin.cmp(&b.plugin))
+    });
+    reports
+}
+
+fn find_fallback_ready_model(store: &dyn StoreBackend, exclude_plugin: &str) -> Option<String> {
+    load_projected_setup_reports(store, exclude_plugin)
+        .into_iter()
+        .filter(|r| r.is_harness_provider && r.enabled && r.state == PluginSetupState::Ready)
+        .find_map(|r| pick_report_default_model(&r))
+}
+
+fn refresh_sibling_active_default_nodes(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    skip_plugin: &str,
+    active_default: Option<&str>,
+) {
+    for mut rep in load_projected_setup_reports(store, skip_plugin) {
+        if apply_active_default_model(&mut rep, active_default) {
+            let _ = sync_plugin_setup_node(store, caller, &rep);
+        }
+    }
+}
+
 fn emit_setup_updated(store: &dyn StoreBackend, caller: &Caller, plugin: &str, action: &str) {
     let _ = store.emit_event(
         caller,
@@ -1270,11 +1457,16 @@ impl CommandHandler for PluginSetupVerifyHandler {
                     }));
                 }
             }
-            let out = api_verify_plugin_setup(&env, Arc::clone(&self.runtime.probe), &name, req, &opts)
+            let mut out = api_verify_plugin_setup(&env, Arc::clone(&self.runtime.probe), &name, req, &opts)
                 .await
                 .map_err(map_setup_err)?;
-            if let Some(ref rep) = out.setup {
-                let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, rep);
+            if let Some(ref mut rep) = out.setup {
+                let _ = self.runtime.reconcile_and_sync_setup_blocking(
+                    ctx_store.as_ref(),
+                    &caller,
+                    rep,
+                    DefaultModelSync::AutoAssign,
+                );
             }
             emit_setup_updated(ctx_store.as_ref(), &caller, &name, "verify");
             let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
@@ -1334,7 +1526,7 @@ impl CommandHandler for PluginSetupAuthHandler {
                 headless_or_remote,
                 on_complete: None,
             };
-            let out = api_setup_auth_action(
+            let mut out = api_setup_auth_action(
                 &env,
                 Arc::clone(&self.runtime.probe),
                 &self.runtime.setup_auth,
@@ -1344,8 +1536,13 @@ impl CommandHandler for PluginSetupAuthHandler {
             )
             .await
             .map_err(map_setup_err)?;
-            if let Some(ref rep) = out.setup {
-                let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, rep);
+            if let Some(ref mut rep) = out.setup {
+                let _ = self.runtime.reconcile_and_sync_setup_blocking(
+                    ctx_store.as_ref(),
+                    &caller,
+                    rep,
+                    DefaultModelSync::AutoAssign,
+                );
             }
             emit_setup_updated(ctx_store.as_ref(), &caller, &name, "auth");
             if let Some(ref host) = self.runtime.plugin_host {
@@ -1958,7 +2155,7 @@ impl CommandHandler for SetupSecretSetSealedHandler {
                 client_op_id: &client_op_id,
                 now_ms: ctx.now_ms,
             };
-            let out = api_setup_secret_set_sealed(
+            let mut out = api_setup_secret_set_sealed(
                 &env,
                 self.runtime.setup_auth.seal_keyring(),
                 &envelope,
@@ -1968,7 +2165,12 @@ impl CommandHandler for SetupSecretSetSealedHandler {
                 AgentCommandError::new(e.code, redact_secrets(&e.message))
                     .with_details(json!({ "status": e.status }))
             })?;
-            let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, &out.setup);
+            let _ = self.runtime.reconcile_and_sync_setup_blocking(
+                ctx_store.as_ref(),
+                &caller,
+                &mut out.setup,
+                DefaultModelSync::AutoAssign,
+            );
             emit_setup_updated(ctx_store.as_ref(), &caller, &out.plugin, "secret_put");
             if let Some(ref host) = self.runtime.plugin_host {
                 host.notify_reconcile();
@@ -2040,9 +2242,15 @@ impl CommandHandler for SetupAuthCallbackSealedHandler {
                 }
                 AgentCommandError::new(e.code, redact_secrets(&e.message)).with_details(details)
             })?;
+            let mut out = out;
             if !out.pending {
-                if let Some(ref rep) = out.setup {
-                    let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, rep);
+                if let Some(ref mut rep) = out.setup {
+                    let _ = self.runtime.reconcile_and_sync_setup_blocking(
+                        ctx_store.as_ref(),
+                        &caller,
+                        rep,
+                        DefaultModelSync::AutoAssign,
+                    );
                 }
                 emit_setup_updated(ctx_store.as_ref(), &caller, &out.plugin, "auth_callback");
                 if let Some(ref host) = self.runtime.plugin_host {
@@ -2169,10 +2377,20 @@ impl CommandHandler for SetupAuthStatusHandler {
                     executor: rt.executor.as_ref(),
                     store: Some((ctx_store.as_ref(), &caller)),
                 };
-                let res = api_get_setup_auth_status(&env, &rt.setup_auth, &name, force_refresh)
+                let mut res = api_get_setup_auth_status(&env, &rt.setup_auth, &name, force_refresh)
                     .map_err(map_setup_err)?;
-                if let Some(ref rep) = res.setup {
-                    let _ = sync_plugin_setup_node(ctx_store.as_ref(), &caller, rep);
+                if let Some(ref mut rep) = res.setup {
+                    let cfg_changed = rt.reconcile_default_model(
+                        ctx_store.as_ref(),
+                        &caller,
+                        rep,
+                        DefaultModelSync::AutoAssign,
+                    );
+                    let node_changed =
+                        sync_plugin_setup_node(ctx_store.as_ref(), &caller, rep).unwrap_or(false);
+                    if cfg_changed || node_changed {
+                        emit_setup_updated(ctx_store.as_ref(), &caller, &name, "auth_status");
+                    }
                 }
                 Ok::<_, AgentCommandError>(res)
             })
@@ -2298,13 +2516,19 @@ impl CommandHandler for SetupTogglePluginHandler {
                     } else {
                         (spec, enabled)
                     };
-                let rep = evaluate_plugin_setup(
+                let mut rep = evaluate_plugin_setup(
                     &fresh_spec,
                     eff_enabled,
                     rt.secret_store.as_ref(),
                     rt.probe.as_ref(),
                 );
                 if rep.has_setup {
+                    let sync_mode = if eff_enabled {
+                        DefaultModelSync::AutoAssign
+                    } else {
+                        DefaultModelSync::Reconcile { removed_model: None }
+                    };
+                    rt.reconcile_default_model(ctx_store.as_ref(), &caller, &mut rep, sync_mode);
                     sync_plugin_setup_inbox_blocking(ctx_store.as_ref(), &rep, &caller);
                     sync_plugin_setup_node(ctx_store.as_ref(), &caller, &rep)
                         .map_err(err_failed)?;
@@ -2381,8 +2605,13 @@ impl CommandHandler for SetupSecretDeleteHandler {
                 executor: self.runtime.executor.as_ref(),
                 store: Some((ctx_store.as_ref(), &caller)),
             };
-            let out = api_delete_plugin_secret(&env, &name, query).map_err(map_setup_err)?;
-            let _ = sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, &out.setup);
+            let mut out = api_delete_plugin_secret(&env, &name, query).map_err(map_setup_err)?;
+            let _ = self.runtime.reconcile_and_sync_setup_blocking(
+                ctx_store.as_ref(),
+                &caller,
+                &mut out.setup,
+                DefaultModelSync::ReadOnly,
+            );
             emit_setup_updated(ctx_store.as_ref(), &caller, &out.plugin, "secret_delete");
             if let Some(ref host) = self.runtime.plugin_host {
                 host.notify_reconcile();
@@ -2441,7 +2670,7 @@ impl CommandHandler for SetupModelsHandler {
                 store: Some((ctx_store.as_ref(), &caller)),
             };
             let opts = SetupVerifyOptions::default();
-            let out = api_update_provider_models(
+            let mut out = api_update_provider_models(
                 &env,
                 Arc::clone(&self.runtime.probe),
                 &name,
@@ -2450,9 +2679,76 @@ impl CommandHandler for SetupModelsHandler {
             )
             .await
             .map_err(map_setup_err)?;
-            sync_plugin_setup_node_blocking(ctx_store.as_ref(), &caller, &out.setup)
-                .map_err(err_failed)?;
-            emit_setup_updated(ctx_store.as_ref(), &caller, &out.plugin, "models");
+            let rt = Arc::clone(&self.runtime);
+            let store_c = Arc::clone(&ctx_store);
+            let caller_c = caller.clone();
+            let out = tokio::task::spawn_blocking(move || {
+                match out.action {
+                    SetupModelsAction::SetDefault => {
+                        let is_ready =
+                            out.setup.enabled && out.setup.state == PluginSetupState::Ready;
+                        if is_ready {
+                            if let (Some(cp), Some(ref id)) = (rt.config_path.as_deref(), &out.model)
+                            {
+                                set_default_model(cp, Some(id), true).map_err(err_failed)?;
+                                let active = rt.read_active_default_model();
+                                refresh_sibling_active_default_nodes(
+                                    store_c.as_ref(),
+                                    &caller_c,
+                                    &out.plugin,
+                                    active.as_deref(),
+                                );
+                            }
+                        } else {
+                            let label =
+                                out.setup.display_name.as_deref().unwrap_or(&out.plugin);
+                            out.note = Some(format!(
+                                "Saved as {label}'s default model. Enable and finish setup to make it the active default."
+                            ));
+                        }
+                        rt.reconcile_default_model(
+                            store_c.as_ref(),
+                            &caller_c,
+                            &mut out.setup,
+                            DefaultModelSync::ReadOnly,
+                        );
+                    }
+                    SetupModelsAction::Add | SetupModelsAction::Refresh => {
+                        rt.reconcile_default_model(
+                            store_c.as_ref(),
+                            &caller_c,
+                            &mut out.setup,
+                            DefaultModelSync::AutoAssign,
+                        );
+                    }
+                    SetupModelsAction::Toggle => {
+                        rt.reconcile_default_model(
+                            store_c.as_ref(),
+                            &caller_c,
+                            &mut out.setup,
+                            DefaultModelSync::Reconcile { removed_model: None },
+                        );
+                    }
+                    SetupModelsAction::Remove => {
+                        let removed = out.model.clone();
+                        rt.reconcile_default_model(
+                            store_c.as_ref(),
+                            &caller_c,
+                            &mut out.setup,
+                            DefaultModelSync::Reconcile {
+                                removed_model: removed.as_deref(),
+                            },
+                        );
+                    }
+                }
+                out.active_default_model = rt.read_active_default_model();
+                sync_plugin_setup_node(store_c.as_ref(), &caller_c, &out.setup)
+                    .map_err(err_failed)?;
+                emit_setup_updated(store_c.as_ref(), &caller_c, &out.plugin, "models");
+                Ok::<_, AgentCommandError>(out)
+            })
+            .await
+            .map_err(|e| err_failed(format!("setup.models sync task panicked: {e}")))??;
             let val = serde_json::to_value(&out).map_err(|e| err_failed(e.to_string()))?;
             Ok(redact_setup_json(&val))
         })

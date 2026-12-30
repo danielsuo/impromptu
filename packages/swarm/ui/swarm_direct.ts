@@ -828,25 +828,6 @@ function mapPluginChannelRecord(n: StoreRawNode, disabled?: ReadonlySet<string>)
   };
 }
 
-function mapActorToAgentRecord(n: StoreRawNode): Record<string, unknown> {
-  const b = n.body;
-  const id = dsStrOf(b['id'], n.id.replace(/^actor:|^agent:/, ''));
-  const roleTag = n.tags.find((t) => t.startsWith('role:'))?.slice(5);
-  const typeTag = n.tags.find((t) => t.startsWith('type:'))?.slice(5);
-  return {
-    id,
-    name: dsStrOf(b['name'], id),
-    role: dsStrOf(b['role'], roleTag ?? 'worker'),
-    agent_type: dsStrOf(b['agent_type'], typeTag ?? dsStrOf(b['kind'], 'codex')),
-    model: dsStrOf(b['model']),
-    status: dsStrOf(b['status'], n.tags.includes('status:stopped') ? 'stopped' : 'idle'),
-    tags: n.tags,
-    version: n.version,
-    updated_at: n.updated_at,
-    ...(dsIsRec(b['spec']) ? { spec: b['spec'] } : {}),
-  };
-}
-
 function dedupeRawEdges(allEdges: readonly StoreRawEdge[]): StoreRawEdge[] {
   const out: StoreRawEdge[] = [];
   const seen = new Set<string>();
@@ -1281,7 +1262,7 @@ export async function swarmDirectFetch(
       for (const r of [aRes, rRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
       return jsonResp(200, {
         ok: true,
-        agents: aRes.nodes.map(mapActorToAgentRecord),
+        agents: aRes.nodes.map((await import('./swarm_aux.js')).mapActorToAgentRecord),
         agent_types: rRes.nodes.map((n) => ({ id: dsStrOf(n.body['runtime_id'], n.id), label: dsStrOf(n.body['display_name'], n.id), ui_order: dsNumOf(n.body['ui_order'], 0) })),
       });
     }
@@ -1294,7 +1275,7 @@ export async function swarmDirectFetch(
         if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
       }
       if (!rd.node) return jsonResp(404, { error: `Agent '${id}' not found` });
-      return jsonResp(200, { ok: true, agent: mapActorToAgentRecord(rd.node) });
+      return jsonResp(200, { ok: true, agent: (await import('./swarm_aux.js')).mapActorToAgentRecord(rd.node) });
     }
     if (path === '/api/roles/pools') {
       const [pRes, sRes] = await Promise.all([
@@ -1323,7 +1304,7 @@ export async function swarmDirectFetch(
         return jsonResp(mRes.resp.status, mRes.data);
       }
       if (!rRes.resp.ok) return jsonResp(rRes.resp.status, rRes.data);
-      return jsonResp(200, { ok: true, models: (await import('./brief_sources.js')).buildModelCatalog(mRes.rows, rRes.nodes, sRes.resp.ok ? sRes.nodes : []) });
+      return jsonResp(200, { ok: true, ...(await import('./brief_sources.js')).buildModelCatalogPayload(mRes.rows, rRes.nodes, sRes.resp.ok ? sRes.nodes : []) });
     }
     if (path.startsWith('/api/ops/')) {
       const opId = decodeURIComponent(path.slice('/api/ops/'.length));
@@ -1541,6 +1522,9 @@ export async function swarmDirectFetch(
     if (pathSegs.length === 4 && pathSegs[0] === 'api' && pathSegs[1] === 'inbox' && pathSegs[3] === 'respond') {
       return (await import('./brief_sources.js')).commitInboxDecisionRespond(mkVerbIo(), path, body);
     }
+    if (pathSegs.length === 5 && pathSegs[0] === 'api' && pathSegs[1] === 'plugins' && pathSegs[3] === 'setup' && pathSegs[4] === 'models') {
+      return (await import('./swarm_aux.js')).dispatchSetupModels(mkVerbIo(), decodeURIComponent(pathSegs[2]!), body);
+    }
   }
 
   if (path.startsWith('/api/agents') || path.startsWith('/api/roles/pools')) {
@@ -1552,6 +1536,9 @@ export async function swarmDirectFetch(
     const op = isPool
       ? (method === 'DELETE' ? 'role_pool.delete' : `role_pool.${sub || 'update'}`)
       : (method === 'POST' && !target ? 'agent.create' : method === 'DELETE' ? 'agent.delete' : method === 'PATCH' ? 'agent.update' : `agent.${sub || 'action'}`);
+    if (!isPool && (op === 'agent.create' || (op === 'agent.update' && !sub) || (op === 'agent.model' && method === 'POST'))) {
+      return (await import('./swarm_aux.js')).commitAgentMutation(mkVerbIo(), op.slice(6) as 'create' | 'update' | 'model', target, body);
+    }
     const door: 'two_way' | 'one_way' = method === 'DELETE' ? 'one_way' : 'two_way';
     const cmdParams = { ...(target ? { [isPool ? 'role' : 'id']: target } : {}), ...body };
     const { resp, data } = await dispatchSwarmDirectCommand(client, ds, op, door, cmdParams, clientOpId, [], [], sig);

@@ -2109,10 +2109,40 @@ export function createDirectAgentsTransport(
         v1QueryTaggedNodes(client, ds, ['plugin_setup'], s, 200),
       ]);
       const setupByPlugin = new Map<string, PluginSetupReport>();
+      const setupModelsByPlugin = new Map<string, string[]>();
+      const disabledModelsByPlugin = new Map<string, Set<string>>();
       for (const sn of setupNodes) {
         const rep = mapSetupReportFromNode(sn);
         setupByPlugin.set(rep.plugin, rep);
+        if (sn.owner.trim() !== 'agent:lead' || sn.id !== `plugin_setup:${rep.plugin}`) continue;
+        const b = sn.body;
+        if (b['body_truncated'] === true || b['enabled'] !== true || !Array.isArray(b['models'])) continue;
+        const dis = new Set<string>();
+        const readyIds: string[] = [];
+        const expose = b['state'] === 'ready' && b['models_exposed'] !== false;
+        for (const raw of b['models']) {
+          if (!isPlainRecord(raw)) continue;
+          const id = dsStr(raw['id']).trim();
+          if (!id) continue;
+          if (raw['enabled'] === false) dis.add(id);
+          else if (expose) readyIds.push(id);
+        }
+        if (dis.size) disabledModelsByPlugin.set(rep.plugin, dis);
+        if (readyIds.length) setupModelsByPlugin.set(rep.plugin, readyIds);
       }
+      const mergeRtModels = (pid: string, base: readonly string[]): string[] => {
+        const dis = disabledModelsByPlugin.get(pid);
+        const extra = setupModelsByPlugin.get(pid) ?? [];
+        const out: string[] = [];
+        const seen = new Set<string>();
+        for (const raw of [...base, ...extra]) {
+          const id = raw.trim();
+          if (!id || seen.has(id) || dis?.has(id)) continue;
+          seen.add(id);
+          out.push(id);
+        }
+        return out;
+      };
       const runtimesById = new Map<string, RuntimeCatalogItem>();
       for (const rn of runtimeNodes) {
         const b = rn.body;
@@ -2132,7 +2162,7 @@ export function createDirectAgentsTransport(
           enabled: b['enabled'] !== false,
           registered: b['registered'] !== false,
           running: Boolean(b['running']),
-          models: dsStrArr(b['models']),
+          models: mergeRtModels(pid, dsStrArr(b['models'])),
           presets: dsStrArr(b['presets']),
           capabilities: isPlainRecord(b['capabilities']) ? b['capabilities'] as RuntimeCapabilities : {},
           ...(isPlainRecord(b['default_preset']) ? { default_preset: b['default_preset'] } : {}),
@@ -2163,7 +2193,7 @@ export function createDirectAgentsTransport(
             enabled: pr['enabled'] !== false,
             registered: true,
             running: pr['enabled'] !== false,
-            models: [],
+            models: mergeRtModels(pid, []),
             presets: [],
             capabilities: {},
             ...(setupByPlugin.has(pid) ? { setup: setupByPlugin.get(pid)! } : {}),
