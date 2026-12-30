@@ -142,18 +142,18 @@ pub fn is_headless_host_env() -> bool {
     let ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
         .iter()
         .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
-    if ssh {
-        return true;
-    }
     #[cfg(target_os = "linux")]
     {
+        if ssh {
+            return true;
+        }
         let has_display = std::env::var("DISPLAY").is_ok_and(|v| !v.trim().is_empty())
             || std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.trim().is_empty());
         !has_display
     }
     #[cfg(not(target_os = "linux"))]
     {
-        false
+        ssh
     }
 }
 

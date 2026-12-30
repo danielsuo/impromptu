@@ -50,6 +50,7 @@ pub const MIN_OOB_CODE_BYTES: usize = 8;
 pub const MAX_OOB_CODE_BYTES: usize = 1024;
 
 const MIN_UNPRIVILEGED_PORT: u16 = 1024;
+#[cfg(target_os = "linux")]
 const CALLBACK_BIND_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Closed OAuth callback query-parameter allowlist (`specs/cloud.md` §4.3 step 7).
@@ -691,6 +692,7 @@ pub fn validate_oob_code(raw: &str) -> Result<(), SetupAuthCallbackError> {
 }
 
 /// Single `TCP_LISTEN` socket entry parsed from Linux `/proc/net/tcp` or `/proc/net/tcp6`.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ProcListenSocket {
     pub(super) local_ip: IpAddr,
@@ -698,6 +700,7 @@ pub(super) struct ProcListenSocket {
     pub(super) inode: u64,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_ipv4(hex_ip: &str) -> Option<Ipv4Addr> {
     if hex_ip.len() != 8 {
         return None;
@@ -707,6 +710,7 @@ fn parse_proc_ipv4(hex_ip: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(word.to_ne_bytes()))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_ipv6(hex_ip: &str) -> Option<Ipv6Addr> {
     if hex_ip.len() != 32 {
         return None;
@@ -720,6 +724,7 @@ fn parse_proc_ipv6(hex_ip: &str) -> Option<Ipv6Addr> {
 }
 
 /// Parses `TCP_LISTEN` (`st == "0A"`) entries bound to `port` from `/proc/net/tcp{,6}`.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn parse_proc_net_tcp_listeners(
     content: &str,
     port: u16,
@@ -779,6 +784,7 @@ fn parse_proc_stat_live_pgrp(stat: &str) -> Option<u32> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListenerProbe {
     Owned(IpAddr),
+    #[cfg(target_os = "linux")]
     NotListening,
     ForeignOwner,
 }
@@ -928,6 +934,7 @@ pub fn verify_bound_listener_owner(bound_ip: IpAddr, port: u16, child_pgid: u32)
 /// Polls up to `max_wait` (capped at [`CALLBACK_BIND_RETRY_MAX`]) for a live PID in `child_pgid`
 /// to bind `127.0.0.1:<port>` (preferred) or `[::1]`/`[::]:<port>`, aborting immediately if a
 /// foreign PID/UID owns the port.
+#[cfg(target_os = "linux")]
 pub(super) async fn wait_for_loopback_listener_owner(
     port: u16,
     child_pgid: u32,
@@ -951,6 +958,15 @@ pub(super) async fn wait_for_loopback_listener_owner(
         }
         tokio::time::sleep((deadline - now).min(CALLBACK_BIND_POLL_INTERVAL)).await;
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn wait_for_loopback_listener_owner(
+    _port: u16,
+    _child_pgid: u32,
+    _max_wait: Duration,
+) -> Option<IpAddr> {
+    None
 }
 
 /// Executes check 9: single zero-DNS, zero-redirect, zero-proxy, cookie-free `GET` directly to

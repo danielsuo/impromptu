@@ -1457,11 +1457,11 @@ pub fn is_live_non_zombie_pid(pid: u32) -> bool {
     let Ok(raw) = i32::try_from(pid) else {
         return false;
     };
-    if !crate::local_io::is_pid_alive(raw) {
-        return false;
-    }
     #[cfg(target_os = "linux")]
     {
+        if !crate::local_io::is_pid_alive(raw) {
+            return false;
+        }
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             if let Some((_, after_comm)) = stat.rsplit_once(')') {
                 if let Some(state_ch) = after_comm.trim_start().chars().next() {
@@ -1471,8 +1471,12 @@ pub fn is_live_non_zombie_pid(pid: u32) -> bool {
                 }
             }
         }
+        true
     }
-    true
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::local_io::is_pid_alive(raw)
+    }
 }
 
 /// Returns `true` when `pid` is a live non-zombie local process and (on Linux, whenever

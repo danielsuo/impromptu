@@ -1738,7 +1738,6 @@ pub fn append_builtin_setup_entries(
     for spec in registered_builtin_setup_specs() {
         consider(spec);
     }
-    drop(consider);
     entries.extend(extra.into_values());
 
     if !removed.contains("acp") {

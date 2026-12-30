@@ -1130,8 +1130,8 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
             && credential_mode == CredentialMode::Auto
             && !probe.has_rpc_auth_probe();
         if let Some((st, summary, next)) = gate_err.filter(|(st, _, _)| {
-            !defer_to_api_key
-                && !(allow_generic_acp_self_auth && *st == PluginSetupState::NeedsAuth)
+            !(defer_to_api_key
+                || (allow_generic_acp_self_auth && *st == PluginSetupState::NeedsAuth))
         }) {
             return build_report(
                 meta(true),

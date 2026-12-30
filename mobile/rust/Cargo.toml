@@ -48,7 +48,7 @@ workspace = true
 resolver = "2"
 
 [workspace.package]
-version = "0.0.2612"
+version = "0.0.2613"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -88,62 +88,23 @@ impromptu_swarm = { path = "../../packages/swarm" }
 impromptu_tape = { path = "../../packages/tape" }
 impromptu_tasks = { path = "../../packages/tasks" }
 impromptu_telemetry = { path = "../../packages/telemetry" }
-impromptu_turn = { path = "../../packages/turn" }
 impromptu_ui = { path = "../../ui" }
 impromptu_ui_assets = { path = "../../ui/embedded_assets" }
 impromptu_views = { path = "../../packages/views" }
 impromptu_workbench = { path = "../../packages/workbench" }
-agent_test_common = { path = "../../imp/tests/common" }
-impromptu_cron = { path = "../../packages/cron" }
-impromptu_fs = { path = "../../packages/fs" }
 
-aes-gcm = "0.10"
-arc-swap = "1"
-async-trait = "0.1"
 axum = "0.8"
-base64 = "0.23"
-chacha20poly1305 = "0.10"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-dirs = "7"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-flate2 = "1"
-globset = "0.4"
-grep-matcher = ">=0.1.7, <0.1.10"
-grep-regex = ">=0.1.13, <0.1.15"
-grep-searcher = ">=0.1.14, <0.1.18"
 hex = { version = "0.4", features = ["serde"] }
-hkdf = "0.12"
-hmac = "0.12"
-ignore = "0.4"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-infer = "0.19"
-json5 = "0.4"
-nix = { version = "0.31", features = ["signal", "process", "fs", "user", "term", "poll"] }
-notify = "8"
-p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "std"] }
-process-wrap = { version = "9.1.1", features = ["std", "process-group", "kill-on-drop"] }
-pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", features = ["json"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
-rustls-platform-verifier = "0.7"
-schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-serde_yaml = "0.9"
 sha2 = "0.10"
-shellexpand = "3"
-shlex = "2"
 subtle = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
-tokio-util = { version = "0.7", features = ["rt", "io"] }
-toml = "1"
-toml_edit = "0.25"
-walkdir = "2"
-zeroize = "1"
 
 [lib]
 name = "impromptu_mobile"

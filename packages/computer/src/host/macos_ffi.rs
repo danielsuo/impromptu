@@ -278,7 +278,9 @@ extern "C" {
 }
 
 #[link(name = "AppKit", kind = "framework")]
+extern "C" {}
 #[link(name = "Foundation", kind = "framework")]
+extern "C" {}
 #[link(name = "objc")]
 extern "C" {
     pub(super) fn objc_getClass(name: *const c_char) -> ObjcId;

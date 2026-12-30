@@ -330,19 +330,16 @@ impl ChildProcessGroup {
     /// Returns `true` if the child leader or (on Linux) any non-zombie process in its group is
     /// still alive.
     pub fn is_group_alive(&mut self) -> bool {
-        if self.exit_status.is_none()
+        let leader_alive = self.exit_status.is_none()
             && self.child.is_some()
-            && matches!(self.try_wait(), Ok(None))
-        {
-            return true;
-        }
+            && matches!(self.try_wait(), Ok(None));
         #[cfg(target_os = "linux")]
         {
-            linux_pgid_has_live_process(self.pid)
+            leader_alive || linux_pgid_has_live_process(self.pid)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            false
+            leader_alive
         }
     }
 

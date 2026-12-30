@@ -996,7 +996,7 @@ const SUPERVISED_WAKE_CRON_INTERVAL: std::time::Duration = std::time::Duration::
 fn load_supervised_wake_hooks(
     cfg_path: Option<&Path>,
 ) -> Result<Option<(impromptu_swarm::WakeRouter, impromptu_swarm::AttentionCap)>, String> {
-    if !std::env::var_os(crate::supervise::ENV_SUPERVISOR_WAKE_ROUTER).is_some_and(|v| v == "1") {
+    if std::env::var_os(crate::supervise::ENV_SUPERVISOR_WAKE_ROUTER).is_none_or(|v| v != "1") {
         return Ok(None);
     }
     let Some(p) = cfg_path.filter(|p| p.is_file()) else {

@@ -392,6 +392,7 @@ impl EventTapHandle {
                         let Some(probe) = OwnedCf::from_owned(raw.cast_const()) else {
                             return false;
                         };
+                        // SAFETY: `probe` is a live, non-null `CFMachPortRef` event tap owned here.
                         unsafe {
                             CGEventTapEnable(probe.as_mut(), false);
                             CFMachPortInvalidate(probe.as_mut());
@@ -756,6 +757,7 @@ fn frontmost_app_sync() -> (Option<String>, Option<String>, Option<i32>) {
     // Query system-wide AXFocusedApplication exclusively; `NSWorkspace` stays
     // stale in a CLI/OOP process without a main `NSRunLoop` and omits
     // `.accessory` apps, so return unknown (fail-closed) when AX fails.
+    // SAFETY: `AXUIElementCreateSystemWide` takes no arguments and returns a `+1` (or null) ref.
     if let Some(sys) = OwnedCf::from_owned(unsafe { AXUIElementCreateSystemWide() }) {
         // SAFETY: `sys` is a live system-wide `AXUIElementRef`.
         unsafe {
@@ -905,6 +907,7 @@ fn ax_bounds(el: CfTypeRef) -> Option<QuartzRect> {
 fn ax_app_element(pid: i32) -> Option<OwnedCf> {
     // SAFETY: Creates a `+1` `AXUIElementRef` for `pid` and caps IPC timeout.
     let el = OwnedCf::from_owned(unsafe { AXUIElementCreateApplication(pid) })?;
+    // SAFETY: `el` is a live, non-null `AXUIElementRef` returned above.
     unsafe {
         let _ = AXUIElementSetMessagingTimeout(el.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
     }
@@ -1536,10 +1539,11 @@ fn cg_image_to_rgba(img: CfTypeRef) -> Result<RgbaImage, String> {
         ));
     }
     let mut buf = vec![0u8; total];
-    // SAFETY: `buf` is sized exactly `stride * h` bytes and outlives `ctx`.
+    // SAFETY: `CGColorSpaceCreateDeviceRGB` takes no arguments and returns a `+1` (or null) ref.
     let space = OwnedCf::from_owned(unsafe { CGColorSpaceCreateDeviceRGB() })
         .ok_or_else(|| "CGColorSpaceCreateDeviceRGB failed".to_string())?;
     let ctx = OwnedCf::from_owned(
+        // SAFETY: `buf` is sized exactly `stride * h` bytes and outlives `ctx`; `space` is live.
         unsafe {
             CGBitmapContextCreate(
                 buf.as_mut_ptr().cast::<c_void>(),
@@ -1604,6 +1608,7 @@ fn new_tagged_source(tag: i64) -> Result<OwnedCf, String> {
     // SAFETY: Creates a private `CGEventSourceRef` and stamps `kCGEventSourceUserData`.
     let src = OwnedCf::from_owned(unsafe { CGEventSourceCreate(CG_SOURCE_STATE_PRIVATE) }.cast_const())
         .ok_or_else(|| "CGEventSourceCreate failed".to_string())?;
+    // SAFETY: `src` is a live, non-null `CGEventSourceRef` created above.
     unsafe { CGEventSourceSetUserData(src.as_mut(), tag) };
     Ok(src)
 }
@@ -1675,6 +1680,7 @@ fn post_key(tag: i64, key: &str, down: bool, modifiers: &[KeyModifier]) -> Resul
                 unsafe { CGEventCreateKeyboardEvent(src.as_mut(), 0, down) }.cast_const(),
             )
             .ok_or_else(|| "CGEventCreateKeyboardEvent failed".to_string())?;
+            // SAFETY: `ev` is a live `CGEventRef` and `units` is valid for `units.len()` code units.
             unsafe {
                 CGEventKeyboardSetUnicodeString(ev.as_mut(), units.len(), units.as_ptr());
             }
@@ -1759,6 +1765,7 @@ impl HostPlatformDriver for MacosHostDriver {
     async fn current_pointer(&self, _cancel: &CancellationToken) -> Option<LogicalPoint> {
         // SAFETY: `CGEventCreate(NULL)` returns a `+1` event at the current cursor location.
         let ev = OwnedCf::from_owned(unsafe { CGEventCreate(null_mut()) }.cast_const())?;
+        // SAFETY: `ev` is a live, non-null `CGEventRef` created above.
         let loc = unsafe { CGEventGetLocation(ev.as_mut()) };
         Some(LogicalPoint { x: loc.x, y: loc.y })
     }

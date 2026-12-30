@@ -469,9 +469,9 @@ pub(crate) async fn authorize_owner_or_admin_human(
         if ctx.auth.provenance.is_none() && ctx.meta.caller_privilege.is_none() {
             if let Some(ref node) = caller_node {
                 let is_owner_tag = node.has_tag("role:owner");
-                if (is_owner_tag && !is_request && direct_init)
-                    || (!is_owner_tag && node.has_tag("role:admin") && direct_init)
-                {
+                let allowed_role =
+                    if is_owner_tag { !is_request } else { node.has_tag("role:admin") };
+                if direct_init && allowed_role {
                     return Ok(());
                 }
             }

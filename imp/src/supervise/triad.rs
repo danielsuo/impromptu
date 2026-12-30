@@ -118,7 +118,7 @@ pub(super) fn probe_binary_cli_compat(imp_bin: &Path) -> BinaryCliCompat {
             }
         }
     }
-    let has_state_flag = |help: &str| !(help.contains("--store") && !help.contains("--state"));
+    let has_state_flag = |help: &str| !help.contains("--store") || help.contains("--state");
     if let Some(help) = probe_help_output(imp_bin, &["state", "--help"]) {
         if has_state_flag(&help) {
             return BinaryCliCompat::CURRENT;

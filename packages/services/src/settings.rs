@@ -2243,10 +2243,9 @@ impl ConfigProvenance {
                             continue;
                         }
                         let sec = format!("plugins.{}", format_setting_segment(pk));
-                        if !known_sections.contains(sec.as_str())
-                            && !(known_sections.contains("plugins.acp")
-                                && crate::plugin_setup::is_derived_acp_provider(pk))
-                        {
+                        let is_derived_acp = known_sections.contains("plugins.acp")
+                            && crate::plugin_setup::is_derived_acp_provider(pk);
+                        if !known_sections.contains(sec.as_str()) && !is_derived_acp {
                             out.insert(sec);
                         }
                     }

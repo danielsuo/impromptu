@@ -840,6 +840,7 @@ pub struct SessionChildren {
 }
 
 impl SessionChildren {
+    #[cfg(target_os = "linux")]
     pub(crate) fn push(&mut self, group: ChildProcessGroup) -> u32 {
         let pid = group.id();
         self.groups.push(group);

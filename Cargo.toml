@@ -13,7 +13,7 @@ members = [
 exclude = ["packages/imp"]
 
 [workspace.package]
-version = "0.0.2612"
+version = "0.0.2613"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -37,9 +37,7 @@ unimplemented = "deny"
 
 [workspace.dependencies]
 impromptu_core = { path = "core" }
-impromptu = { path = "imp" }
 agent_test_common = { path = "imp/tests/common" }
-impromptu_eval = { path = "eval" }
 impromptu_ui = { path = "ui" }
 impromptu_ui_assets = { path = "ui/embedded_assets" }
 impromptu_ui_manifest = { path = "ui/manifest" }
@@ -65,7 +63,6 @@ impromptu_net = { path = "packages/net" }
 impromptu_postgres_store = { path = "packages/postgres_store" }
 impromptu_services = { path = "packages/services" }
 impromptu_skills = { path = "packages/skills" }
-impromptu_speech2text = { path = "packages/speech2text" }
 impromptu_store = { path = "packages/store" }
 impromptu_store_http = { path = "packages/store_http" }
 impromptu_swarm = { path = "packages/swarm" }
@@ -74,7 +71,6 @@ impromptu_tape = { path = "packages/tape" }
 impromptu_telemetry = { path = "packages/telemetry" }
 impromptu_turn = { path = "packages/turn" }
 impromptu_shell = { path = "packages/shell" }
-impromptu_views = { path = "packages/views" }
 impromptu_workbench = { path = "packages/workbench" }
 impromptu_workspace = { path = "packages/workspace" }
 
