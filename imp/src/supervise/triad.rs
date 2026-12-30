@@ -104,19 +104,26 @@ fn probe_help_output(imp_bin: &Path, args: &[&str]) -> Option<String> {
     ok.then_some(help)
 }
 
+fn is_same_file_as_current_exe(imp_bin: &Path) -> bool {
+    #[cfg(unix)]
+    if let (Ok(cur), Ok(target_meta)) = (std::env::current_exe(), fs::metadata(imp_bin)) {
+        if let Ok(cur_meta) = fs::metadata(cur) {
+            use std::os::unix::fs::MetadataExt;
+            return cur_meta.dev() == target_meta.dev() && cur_meta.ino() == target_meta.ino();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = imp_bin;
+    false
+}
+
 /// Probes `imp_bin` (when it is a different file from `current_exe()`) so a live supervisor
 /// invokes top-level `imp {state,ui,agent}` on current binaries while still rolling back cleanly
 /// to `v0.0.2575–v0.0.2602` (`serve {state,ui,agent}` + `--state`) and `v0.0.2569–v0.0.2574`
 /// (`serve {state,ui,agent}` + `--store`) LKG slots.
 pub(super) fn probe_binary_cli_compat(imp_bin: &Path) -> BinaryCliCompat {
-    #[cfg(unix)]
-    if let (Ok(cur), Ok(target_meta)) = (std::env::current_exe(), fs::metadata(imp_bin)) {
-        if let Ok(cur_meta) = fs::metadata(cur) {
-            use std::os::unix::fs::MetadataExt;
-            if cur_meta.dev() == target_meta.dev() && cur_meta.ino() == target_meta.ino() {
-                return BinaryCliCompat::CURRENT;
-            }
-        }
+    if is_same_file_as_current_exe(imp_bin) {
+        return BinaryCliCompat::CURRENT;
     }
     let has_state_flag = |help: &str| !help.contains("--store") || help.contains("--state");
     if let Some(help) = probe_help_output(imp_bin, &["state", "--help"]) {
@@ -147,6 +154,57 @@ pub(super) fn binary_supports_state_flag(imp_bin: &Path) -> bool {
     probe_binary_cli_compat(imp_bin).state_flag
 }
 
+/// Returns `true` when `imp_bin` supports `imp up --localhost-only` and
+/// device-auth-gated non-loopback supervised `imp ui` binds (with peer-IP-scoped
+/// loopback `auto_bearer`). Older LKG slots stay on loopback during rollback.
+pub(super) fn binary_supports_lan_ui_bind(imp_bin: &Path) -> bool {
+    if is_same_file_as_current_exe(imp_bin) {
+        return true;
+    }
+    probe_help_output(imp_bin, &["up", "--help"]).is_some_and(|h| h.contains("--localhost-only"))
+}
+
+pub(super) fn loopback_bind_for(bind: &str) -> &'static str {
+    let bare = bind.trim().trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<std::net::Ipv6Addr>().is_ok() {
+        "::1"
+    } else {
+        crate::default_config::DEFAULT_UI_BIND
+    }
+}
+
+fn format_ui_listen_addr(bind: &str, port: u16) -> String {
+    let b = bind.trim();
+    if b.contains(':') && !b.starts_with('[') {
+        format!("[{b}]:{port}")
+    } else {
+        format!("{b}:{port}")
+    }
+}
+
+/// Maps an unspecified listener URL (`http://0.0.0.0:<port>` / `http://[::]:<port>`)
+/// to its dialable loopback URL for `/readyz`, local browser clicks, and `triad_ready`.
+fn normalize_local_ui_url(raw: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let replacement = parsed
+        .host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+        .and_then(|ip| match ip {
+            std::net::IpAddr::V4(v4) if v4.is_unspecified() => Some("127.0.0.1"),
+            std::net::IpAddr::V6(v6) if v6.is_unspecified() => Some("[::1]"),
+            _ => None,
+        });
+    if let Some(host) = replacement {
+        if parsed.set_host(Some(host)).is_ok() {
+            return parsed.as_str().trim_end_matches('/').to_string();
+        }
+    }
+    raw.to_string()
+}
+
 pub(super) struct ManagedChild {
     pub name: &'static str,
     pub role: &'static str,
@@ -154,6 +212,7 @@ pub(super) struct ManagedChild {
     pub restarts: u64,
     pub ready: bool,
     pub url: Option<String>,
+    pub bind_host: Option<String>,
     pub stdout_task: Option<std::thread::JoinHandle<()>>,
     pub stderr_task: Option<std::thread::JoinHandle<()>>,
 }
@@ -379,6 +438,7 @@ fn spawn_and_await_json_banner_inner(
         restarts,
         ready: false,
         url,
+        bind_host: None,
         stdout_task: Some(stdout_task),
         stderr_task,
     };
@@ -451,7 +511,20 @@ pub(super) fn spawn_ui_process(
         layout.config_path.as_deref(),
         &layout.config_dir,
     )?;
-    let listen = format!("{}:{}", layout.ui_bind, layout.ui_port);
+    let requested_loopback = is_loopback_host(&layout.ui_bind);
+    if !requested_loopback && auth_mode.device_auth_dir.is_none() {
+        return Err(format!(
+            "refusing `imp up` bind on non-loopback '{}' without [ui].device_auth = true (enable device_auth, pass --localhost-only, or bind 127.0.0.1)",
+            layout.ui_bind
+        ));
+    }
+    let effective_bind = if !requested_loopback && !binary_supports_lan_ui_bind(imp_bin) {
+        loopback_bind_for(&layout.ui_bind).to_string()
+    } else {
+        layout.ui_bind.clone()
+    };
+    let effective_loopback = is_loopback_host(&effective_bind);
+    let listen = format_ui_listen_addr(&effective_bind, layout.ui_port);
     let store_kv = format!("primary={store_url}");
     let mut cmd = Command::new(imp_bin);
     if let Some(ref cfg) = layout.config_path {
@@ -469,21 +542,24 @@ pub(super) fn spawn_ui_process(
         default_state_flag,
         "primary",
         "--same-origin-proxy",
-    ])
-    .env(ENV_SUPERVISOR_LOOPBACK_PROXY, "1")
-    .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR)
-    .env_remove(ENV_SUPERVISOR_WAKE_ROUTER)
-    .env_remove(ENV_SUPERVISOR_LEAD_RUNTIME);
-    if let Some(tok) =
-        owner_token.filter(|_| auth_mode.allow_auto_bearer && is_loopback_host(&layout.ui_bind))
-    {
+    ]);
+    if !effective_loopback {
+        cmd.arg("--allow-remote");
+    }
+    cmd.env(ENV_SUPERVISOR_LOOPBACK_PROXY, "1")
+        .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR)
+        .env_remove(ENV_SUPERVISOR_WAKE_ROUTER)
+        .env_remove(ENV_SUPERVISOR_LEAD_RUNTIME);
+    if let Some(tok) = owner_token.filter(|_| {
+        auth_mode.allow_auto_bearer && (effective_loopback || auth_mode.device_auth_dir.is_some())
+    }) {
         cmd.env(ENV_SUPERVISOR_OWNER_TOKEN, tok);
     } else {
         cmd.env_remove(ENV_SUPERVISOR_OWNER_TOKEN);
     }
 
     let log_path = layout.logs_dir.join("ui.log");
-    let (child, banner) = spawn_and_await_json_banner(
+    let (mut child, banner) = spawn_and_await_json_banner(
         "ui",
         "ui",
         cmd,
@@ -492,10 +568,17 @@ pub(super) fn spawn_ui_process(
         UI_READYZ_TIMEOUT,
         restarts,
     )?;
-    let url = banner["url"]
+    let raw_url = banner["url"]
         .as_str()
-        .map(str::to_string)
         .ok_or_else(|| format!("imp ui listening banner missing url: {banner}"))?;
+    let url = normalize_local_ui_url(raw_url);
+    child.url = Some(url.clone());
+    child.bind_host = Some(
+        banner["addr"]
+            .as_str()
+            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+            .map_or(effective_bind, |sa| sa.ip().to_string()),
+    );
     Ok((child, url))
 }
 

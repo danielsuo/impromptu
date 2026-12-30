@@ -74,7 +74,8 @@ pub use config::{
     PROTOCOL_VERSION_HEADER, STORE_API_PREFIX, TABLE_REVS_CAPABILITY,
 };
 pub use device_auth::{
-    build_cloud_bootstrap_pair_url, clamp_cloud_bootstrap_ttl_secs, digest_cloud_bootstrap_token,
+    build_cloud_bootstrap_pair_url, build_pair_qr_uri, clamp_cloud_bootstrap_ttl_secs,
+    digest_cloud_bootstrap_token,
     normalize_crockford_short_code, CloudBootstrapAuditRecord, CloudBootstrapInput,
     CloudBootstrapOutput, CloudBootstrapState, CloudBootstrapStatus, DeviceAuthError,
     DeviceAuthStore, DeviceScope, DeviceSummary, PairExchangeInput, PairStartInput,
@@ -138,13 +139,14 @@ pub use scopes::{
 pub use server::{StoreHttpHandle, StoreHttpServer, StoreHttpServerBuilder, StoreHttpUnixHandle};
 pub use sse::{classify_resync_reason, parse_last_event_id, ResyncReason, RingSlice, SseEventRing};
 pub use tailscale::{
-    classify_running_with_serve, default_tailscale_socket_paths, discover_tailscale_sockets,
-    is_tailscale_daemon_unreachable, is_tailscale_permission_error, is_tailscale_socket_retryable,
-    probe_remote_access, read_tailscale_owner_pin, tailscale_operator_hint,
-    validate_funnel_allow_path, DiscoveredTailscaleSockets, RemoteAccessProbeOptions,
-    RemoteAccessState, RemoteAccessStatus, TailscaleOwnerPin, TailscaleServeUnixListener,
-    TailscaleSocketDiscovery, TailscaleUnixPeerCred, TailscaleWhoisIdentity, DEFAULT_WHOIS_TIMEOUT,
-    MAX_FUNNEL_ALLOW_PATH_BYTES, MAX_REMOTE_ACCESS_PROBE_TIMEOUT, TAILSCALE_OWNER_PIN_NODE_ID,
+    build_web_pair_url, classify_running_with_serve, default_tailscale_socket_paths,
+    discover_tailscale_sockets, is_tailscale_daemon_unreachable, is_tailscale_permission_error,
+    is_tailscale_socket_retryable, probe_remote_access, read_tailscale_owner_pin,
+    tailscale_operator_hint, validate_funnel_allow_path, DiscoveredTailscaleSockets,
+    RemoteAccessProbeOptions, RemoteAccessState, RemoteAccessStatus, TailscaleOwnerPin,
+    TailscaleServeUnixListener, TailscaleSocketDiscovery, TailscaleUnixPeerCred,
+    TailscaleWhoisIdentity, DEFAULT_WHOIS_TIMEOUT, MAX_FUNNEL_ALLOW_PATH_BYTES,
+    MAX_REMOTE_ACCESS_PROBE_TIMEOUT, TAILSCALE_OWNER_PIN_NODE_ID,
 };
 pub use traces::{
     TraceAppendItem, TraceAppendRequest, TraceConfig, TraceRecord, DEFAULT_TRACE_RING_CAPACITY,

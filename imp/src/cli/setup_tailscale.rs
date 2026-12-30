@@ -400,8 +400,18 @@ fn validate_loopback_bind(hints: Option<&ExistingConfigHints>) -> Result<String,
     };
     let unbracketed = strip_brackets(raw);
     if !is_loopback_host(unbracketed) {
+        // Wildcard binds (`0.0.0.0` / `::`) also listen on loopback and are safe alongside
+        // Tailscale Serve when `[ui].device_auth = true` explicitly gates non-loopback peers.
+        if hints.and_then(|h| h.ui_device_auth) == Some(true) {
+            if unbracketed.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_unspecified()) {
+                return Ok(LOOPBACK_BIND.to_string());
+            }
+            if unbracketed.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_unspecified()) {
+                return Ok("[::1]".to_string());
+            }
+        }
         return Err(format!(
-            "[ui].bind is set to non-loopback address '{raw}'. Tailscale Serve requires loopback-only binding (set [ui].bind = \"127.0.0.1\" or \"::1\") so imp ui is never exposed directly on LAN."
+            "[ui].bind is set to non-loopback address '{raw}'. Tailscale Serve requires loopback binding (set [ui].bind = \"127.0.0.1\" or \"::1\", or omit bind / set [ui].device_auth = true with a wildcard bind) so imp ui is never exposed unauthenticated on LAN."
         ));
     }
     if unbracketed.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()) {

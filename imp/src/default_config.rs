@@ -15,6 +15,9 @@ use std::path::Path;
 use std::path::PathBuf;
 
 pub const DEFAULT_UI_BIND: &str = "127.0.0.1";
+/// Default `imp up` UI bind when `[ui].device_auth` is enabled (allowing
+/// device-auth-gated same-network LAN and Tailscale access).
+pub const DEFAULT_UI_LAN_BIND: &str = "0.0.0.0";
 pub const DEFAULT_UI_PORT: u16 = 7700;
 
 #[cfg(feature = "pkg-store")]
@@ -28,6 +31,8 @@ struct OptionalStoreSection {
 struct OptionalUiSection {
     bind: Option<String>,
     port: Option<u16>,
+    device_auth: Option<bool>,
+    allow_unauthenticated: Option<bool>,
 }
 
 /// Zero-config runtime paths and loopback defaults for `imp up`.
@@ -110,12 +115,15 @@ pub fn resolve_zero_config_runtime_defaults(
         resolved_state_dir.join("store.db")
     };
 
+    let allow_unauthenticated = ui_sec.allow_unauthenticated.unwrap_or(false);
+    let device_auth = ui_sec.device_auth.unwrap_or(!allow_unauthenticated);
+    let default_bind = if device_auth { DEFAULT_UI_LAN_BIND } else { DEFAULT_UI_BIND };
     let ui_bind = ui_sec
         .bind
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_UI_BIND)
+        .unwrap_or(default_bind)
         .to_string();
     let ui_port = explicit_port.or(ui_sec.port).unwrap_or(DEFAULT_UI_PORT);
 

@@ -1264,7 +1264,8 @@ fn percent_encode_component(raw: &str) -> String {
     out
 }
 
-fn build_pair_qr_uri(base_url: &str, qr_code: &str, instance_id: &str) -> String {
+/// Formats a native `impromptu://pair?v=1&url=<base_url>&code=<qr_code>[&iid=<instance_id>]` URI.
+pub fn build_pair_qr_uri(base_url: &str, qr_code: &str, instance_id: &str) -> String {
     let enc_url = percent_encode_component(base_url);
     if instance_id.is_empty() {
         format!("impromptu://pair?v=1&url={enc_url}&code={qr_code}")

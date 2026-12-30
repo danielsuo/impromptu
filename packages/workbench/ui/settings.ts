@@ -1349,6 +1349,71 @@ function isLoopbackUrl(raw: string): boolean {
   }
 }
 
+function parseIpv4Octets(host: string): readonly [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isTailscaleHostname(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  if (!h) return false;
+  if (h.includes(':')) return h.startsWith('fd7a:115c:a1e0:');
+  const v4 = parseIpv4Octets(h);
+  if (v4) return v4[0] === 100 && v4[1] >= 64 && v4[1] <= 127;
+  return (
+    (h.endsWith('.ts.net') && h.length > '.ts.net'.length) ||
+    (h.endsWith('.beta.tailscale.net') && h.length > '.beta.tailscale.net'.length)
+  );
+}
+
+/** Matches RFC 1918 / link-local / non-Tailscale IPv6 ULA / `.local` / unqualified LAN hosts (mirrors `ServerURL.swift`). */
+function isLanHostname(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  if (!h || isLoopbackHostname(h) || h.endsWith('.localhost') || isTailscaleHostname(h)) return false;
+  if (h.includes(':')) {
+    if (h === '::') return false;
+    const first = h.split(':')[0] ?? '';
+    if (!/^[0-9a-f]{1,4}$/.test(first)) return false;
+    const g0 = Number(`0x${first}`);
+    return (g0 & 0xfe00) === 0xfc00 || (g0 & 0xffc0) === 0xfe80;
+  }
+  const v4 = parseIpv4Octets(h);
+  if (v4) {
+    const [a, b] = v4;
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  }
+  if (h.startsWith('.') || h.includes('..')) return false;
+  return h.endsWith('.local') || !h.includes('.');
+}
+
+function isLanHttpUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' && isLanHostname(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isTailscaleHttpsUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && isTailscaleHostname(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function sanitizeHttpBaseUrl(raw: unknown, allowNonLoopbackHttp: boolean): string | null {
   if (typeof raw !== 'string') return null;
   const s = raw.trim();
@@ -1368,6 +1433,14 @@ function sanitizeHttpBaseUrl(raw: unknown, allowNonLoopbackHttp: boolean): strin
 /** Validates a credential-free `https://` (or loopback `http://`) URL with no query/hash secrets. */
 function sanitizeRemoteHttpsUrl(raw: unknown): string | null {
   return sanitizeHttpBaseUrl(raw, false);
+}
+
+/** Validates a credential-free `https://`, loopback `http://`, or same-network LAN `http://` base URL. */
+function sanitizePairingBaseUrl(raw: unknown): string | null {
+  const clean = sanitizeHttpBaseUrl(raw, true);
+  if (!clean) return null;
+  if (clean.startsWith('https://') || isLoopbackUrl(clean) || isLanHttpUrl(clean)) return clean;
+  return null;
 }
 
 function parsePairFragment(rawFrag: string, allowed: ReadonlySet<string>): Map<string, string> | null {
@@ -1447,8 +1520,7 @@ export function sanitizePairUri(raw: unknown): string | null {
   }
 }
 
-/** Validates an ephemeral unified `<base>/pair#...` URL (https or loopback http, zero query params; mirrors `mobile/src/pairing.ts`). */
-export function sanitizeWebPairUrl(raw: unknown): string | null {
+function sanitizeWebPairUrlWithPolicy(raw: unknown, allowLanHttp: boolean): string | null {
   if (typeof raw !== 'string') return null;
   if (!raw || raw.length > MAX_PAIR_URI_LENGTH || LOGO_CTRL_RE.test(raw) || /\s/.test(raw) || raw.includes('\\')) {
     return null;
@@ -1458,7 +1530,9 @@ export function sanitizeWebPairUrl(raw: unknown): string | null {
   try {
     const u = new URL(raw);
     if (u.username || u.password || u.search) return null;
-    const okProto = u.protocol === 'https:' || (u.protocol === 'http:' && isLoopbackHostname(u.hostname));
+    const okProto =
+      u.protocol === 'https:' ||
+      (u.protocol === 'http:' && (isLoopbackHostname(u.hostname) || (allowLanHttp && isLanHostname(u.hostname))));
     if (!okProto) return null;
     const cleanPath = u.pathname.length > 1 && u.pathname.endsWith('/') ? u.pathname.slice(0, -1) : u.pathname;
     if (!cleanPath.endsWith('/pair')) return null;
@@ -1467,9 +1541,39 @@ export function sanitizeWebPairUrl(raw: unknown): string | null {
     const rawStore = frag.get('store');
     if (rawStore !== undefined) {
       const basePath = cleanPath === '/pair' ? '' : cleanPath.slice(0, -'/pair'.length);
-      if (!resolvePairStoreTarget(rawStore, { origin: u.origin, basePath }, false)) return null;
+      const target = resolvePairStoreTarget(rawStore, { origin: u.origin, basePath }, allowLanHttp);
+      if (!target || (allowLanHttp && !sanitizePairingBaseUrl(target))) return null;
     }
     return raw;
+  } catch {
+    return null;
+  }
+}
+
+/** Validates an ephemeral unified `<base>/pair#...` URL (https or loopback http, zero query params; mirrors `mobile/src/pairing.ts`). */
+export function sanitizeWebPairUrl(raw: unknown): string | null {
+  return sanitizeWebPairUrlWithPolicy(raw, false);
+}
+
+/** Builds a same-network LAN `http://<lan-ip>:<port>/pair#code=<code>` link for mobile Safari/Chrome. */
+function buildLanBrowserPairUrl(qrUri: string | null, rawCode: string): string | null {
+  const code = rawCode.trim();
+  if (!qrUri || !code || INVALID_PAIR_FRAG_CODE_RE.test(code) || LOGO_CTRL_RE.test(code) || /\s/.test(code)) {
+    return null;
+  }
+  const serverUrl = extractPairingServerUrl(qrUri);
+  if (!serverUrl || !isLanHttpUrl(serverUrl)) return null;
+  try {
+    const u = new URL(serverUrl);
+    const cleanPath = u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, '');
+    const match = /^(.*)(\/stores\/([^/]+))$/.exec(cleanPath);
+    if (match && PAIR_STORE_ID_RE.test(match[3]!)) {
+      return sanitizeWebPairUrlWithPolicy(
+        `${u.origin}${match[1]!}/pair#code=${code}&store=${encodeURIComponent(match[2]!)}`,
+        true,
+      );
+    }
+    return sanitizeWebPairUrlWithPolicy(`${u.origin}${cleanPath}/pair#code=${code}`, true);
   } catch {
     return null;
   }
@@ -1528,7 +1632,7 @@ export function resolveProxiedPairingUrls(
   const webPairUrl = sanitizeWebPairUrl(offer.web_pair_url);
   const qrUri = sanitizePairUri(offer.qr_uri);
   const storePath = sanitizeProxiedStorePath(ctx.proxiedStorePath);
-  const base = sanitizeRemoteHttpsUrl(ctx.connectUrl);
+  const base = sanitizePairingBaseUrl(ctx.connectUrl);
   const browserOrigin = ctx.browserOrigin?.trim() ?? '';
   const code =
     (typeof offer.qr_code === 'string' && offer.qr_code.trim()) ||
@@ -1567,17 +1671,22 @@ export function resolveProxiedPairingUrls(
     if (!srv) return false;
     try {
       const u = new URL(srv);
+      const b = new URL(browserOrigin);
+      const uPort = u.port || '80';
+      const bPort = b.port || (b.protocol === 'https:' ? '443' : '80');
+      const diffEndpoint =
+        u.origin !== browserOrigin && (!isLoopbackHostname(b.hostname) || uPort !== bPort);
       return (
         u.protocol === 'http:' &&
         isLoopbackHostname(u.hostname) &&
-        u.origin !== browserOrigin &&
-        u.pathname.endsWith(storePath)
+        diffEndpoint &&
+        (u.pathname === '/' || u.pathname === '' || u.pathname.endsWith(storePath))
       );
     } catch {
       return false;
     }
   };
-  const nextWeb = isEphemeralLoopback(webPairUrl) ? (buildWeb() ?? webPairUrl) : webPairUrl;
+  const nextWeb = isEphemeralLoopback(webPairUrl) ? buildWeb() : webPairUrl;
   const nextQr = isEphemeralLoopback(qrUri) ? (buildNative() ?? qrUri) : qrUri;
   return { webPairUrl: nextWeb, qrUri: nextQr };
 }
@@ -7368,6 +7477,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     readonly qrUri: string | null;
     readonly webPairUrl: string | null;
     useNativeQr: boolean;
+    userToggledNativeQr: boolean;
     readonly scope: DeviceScope;
     readonly principal: string;
     readonly deadlineMs: number;
@@ -7388,6 +7498,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     readonly startBtn: ImpButton;
     readonly offer: HTMLDivElement;
     readonly offerScopeBadge: ImpBadge;
+    readonly offerReachBadge: ImpBadge;
     readonly offerLabelEl: HTMLSpanElement;
     readonly countdownEl: HTMLSpanElement;
     readonly loopbackCallout: ImpCallout;
@@ -7524,7 +7635,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     ];
     let loopbackFallback: string | null = null;
     for (const cand of candidates) {
-      const clean = sanitizeRemoteHttpsUrl(cand);
+      const clean = allowLoopback ? sanitizePairingBaseUrl(cand) : sanitizeRemoteHttpsUrl(cand);
       if (!clean) continue;
       if (!isLoopbackUrl(clean)) return clean;
       if (allowLoopback && loopbackFallback === null) loopbackFallback = clean;
@@ -8618,6 +8729,18 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     } else {
       setTextIfChanged(ui.loopbackCalloutText, '');
     }
+    if (isLanHttpUrl(serverUrl)) {
+      ui.offerReachBadge.tone = 'ok';
+      setTextIfChanged(ui.offerReachBadge, 'Same-network LAN');
+      ui.offerReachBadge.hidden = false;
+    } else if (isTailscaleHttpsUrl(serverUrl)) {
+      ui.offerReachBadge.tone = 'ok';
+      setTextIfChanged(ui.offerReachBadge, 'Tailscale HTTPS');
+      ui.offerReachBadge.hidden = false;
+    } else {
+      setTextIfChanged(ui.offerReachBadge, '');
+      ui.offerReachBadge.hidden = true;
+    }
   };
 
   const syncActivePairingQr = (ui: PairDialogNodes): void => {
@@ -8630,7 +8753,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     ui.readOnlySwitch.checked = activePairing.scope === 'read_only';
     ui.nativeSwitch.hidden = !hasBoth;
     ui.nativeSwitch.checked = hasBoth && mode === 'native';
-    const serverUrl = extractPairingServerUrl(url);
+    const serverUrl = extractPairingServerUrl(url) ?? extractPairingServerUrl(activePairing.qrUri);
     if (serverUrl) {
       setTextIfChanged(ui.serverUrlEl, serverUrl);
       ui.serverRow.hidden = false;
@@ -8682,7 +8805,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       return;
     }
 
-    const preferNativeQr = Boolean(activePairing?.useNativeQr && activePairing?.webPairUrl);
+    const prevNativePref = activePairing?.userToggledNativeQr ? activePairing.useNativeQr : null;
     wipePairingSecret();
     ui.status.hidden = true;
     ui.form.hidden = true;
@@ -8730,6 +8853,16 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         connectUrl: resolveServerConnectUrl(true),
         browserOrigin: doc.defaultView?.location?.origin ?? null,
       });
+      const rawQrCode =
+        (typeof offer.qr_code === 'string' && offer.qr_code.trim()) ||
+        (typeof offer.code === 'string' && offer.code.trim()) ||
+        '';
+      const browserPairUrl = webPairUrl ?? buildLanBrowserPairUrl(qrUri, rawQrCode);
+      const isLanOffer = !webPairUrl && isLanHttpUrl(extractPairingServerUrl(qrUri));
+      const useNativeQr =
+        prevNativePref !== null
+          ? (prevNativePref && Boolean(qrUri)) || !browserPairUrl
+          : isLanOffer || !browserPairUrl;
       const serverStartedAtMs =
         Number.isFinite(offer.expires_at_ms) && Number.isFinite(offer.expires_in)
           ? offer.expires_at_ms - Math.round(offer.expires_in * 1000)
@@ -8738,8 +8871,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         pairingId: offer.pairing_id,
         code,
         qrUri,
-        webPairUrl,
-        useNativeQr: (preferNativeQr && Boolean(qrUri)) || !webPairUrl,
+        webPairUrl: browserPairUrl,
+        useNativeQr,
+        userToggledNativeQr: prevNativePref !== null,
         scope: offerScope,
         principal: offer.principal,
         deadlineMs,
@@ -8915,10 +9049,14 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     const offerScopeBadge = doc.createElement('imp-badge') as ImpBadge;
     offerScopeBadge.size = 'sm';
     offerScopeBadge.dataset['part'] = 'pair-offer-scope';
+    const offerReachBadge = doc.createElement('imp-badge') as ImpBadge;
+    offerReachBadge.size = 'sm';
+    offerReachBadge.dataset['part'] = 'pair-reachability-badge';
+    offerReachBadge.hidden = true;
     const offerLabelEl = doc.createElement('span');
     offerLabelEl.dataset['part'] = 'pair-offer-label';
     offerLabelEl.hidden = true;
-    metaLeft.append(offerScopeBadge, offerLabelEl);
+    metaLeft.append(offerScopeBadge, offerReachBadge, offerLabelEl);
     const countdownEl = doc.createElement('span');
     countdownEl.className = 'imp-wb-pair-countdown';
     countdownEl.dataset['part'] = 'pair-countdown';
@@ -8982,6 +9120,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     nativeSwitch.addEventListener('imp-change', () => {
       if (!activePairing || !pairUi) return;
       activePairing.useNativeQr = Boolean(nativeSwitch.checked);
+      activePairing.userToggledNativeQr = true;
       syncActivePairingQr(pairUi);
     });
     modeRow.append(readOnlySwitch, nativeSwitch);
@@ -9143,6 +9282,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       startBtn,
       offer,
       offerScopeBadge,
+      offerReachBadge,
       offerLabelEl,
       countdownEl,
       loopbackCallout,

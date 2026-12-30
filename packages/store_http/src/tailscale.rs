@@ -423,7 +423,7 @@ pub(crate) fn extract_trusted_tailscale_login(
 }
 
 /// Builds `<base>/pair#code=<qr_code>` for `https://` and loopback `http://` origins.
-pub(crate) fn build_web_pair_url(base_url: &str, qr_code: &str) -> Option<String> {
+pub fn build_web_pair_url(base_url: &str, qr_code: &str) -> Option<String> {
     let uri = base_url.parse::<Uri>().ok()?;
     let scheme = uri.scheme_str()?;
     let is_https = scheme.eq_ignore_ascii_case("https");

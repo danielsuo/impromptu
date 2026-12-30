@@ -40,12 +40,14 @@ use impromptu_store::{
     STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV, read_admin_token_file, socket_admin_token_path,
 };
 use impromptu_store_http::{
-    generate_instance_id, normalize_base_path, register_store_http_graph_schemas,
-    validate_auth_dir_outside_stores, validate_cors_origin, AuthBackend, AuthCredential,
-    AuthError, AuthScope, AuthenticatedIdentity, BearerToken, DenyAllAuthBackend, DeviceAuthStore,
-    DigestTokenAuthBackend, HmacTokenAuthBackend, IpCidr, Principal, ServerRole, StoreHttpConfig,
-    StoreHttpHandle, StoreHttpServer, TokenGrant, DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME,
-    HOST_SESSION_COOKIE_NAME, PRINCIPAL_HEADER, SESSION_COOKIE_NAME, STORE_UID_HEADER,
+    build_pair_qr_uri, build_web_pair_url, generate_instance_id, normalize_base_path,
+    probe_remote_access, register_store_http_graph_schemas, validate_auth_dir_outside_stores,
+    validate_cors_origin, AuthBackend, AuthCredential, AuthError, AuthScope, AuthenticatedIdentity,
+    BearerToken, DenyAllAuthBackend, DeviceAuthStore, DigestTokenAuthBackend, HmacTokenAuthBackend,
+    IpCidr, PairStartOutput, Principal, RemoteAccessProbeOptions, RemoteAccessState,
+    RemoteAccessStatus, ServerRole, StoreHttpConfig, StoreHttpHandle, StoreHttpServer, TokenGrant,
+    DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME, HOST_SESSION_COOKIE_NAME,
+    MAX_REMOTE_ACCESS_PROBE_TIMEOUT, PRINCIPAL_HEADER, SESSION_COOKIE_NAME, STORE_UID_HEADER,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -1614,7 +1616,7 @@ pub async fn start_store_http_server_with(
     let bind_raw =
         opts.http.ok_or_else(|| "start_store_http_server requires --http <ADDR>".to_string())?;
     let cfg_path = effective_http_config_path(opts.config_path)?;
-    let http_cfg = load_store_http_config(&opts, cfg_path.as_deref(), bind_raw)?;
+    let mut http_cfg = load_store_http_config(&opts, cfg_path.as_deref(), bind_raw)?;
 
     let (auth_backend, auth_configured) = load_auth_backend(&opts)?;
     let bind_addrs = resolve_bind_addrs(&http_cfg.bind, auth_configured).await?;
@@ -1642,6 +1644,7 @@ pub async fn start_store_http_server_with(
     let device_store =
         if let Some(raw_dir) = read_non_empty_env(crate::supervise::ENV_SUPERVISOR_DEVICE_AUTH_DIR)
         {
+            apply_supervised_store_http_defaults(&mut http_cfg, cfg_path.as_deref())?;
             let mut store_paths: Vec<&Path> = Vec::new();
             if let Some(sp) = opts.store_path {
                 let s = sp.to_string_lossy();
@@ -1999,10 +2002,25 @@ struct ColocatedProxyStore {
     proxy_auth_header: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyOriginScope {
+    /// Loopback hosts only (plus `trusted_proxies`).
+    LoopbackOnly,
+    /// Loopback, RFC 1918 / link-local / non-Tailscale ULA LAN, and Tailscale
+    /// peers & hosts only (plus `trusted_proxies`). Public peers are rejected `403`.
+    LocalAndTailscale,
+    /// Any same-origin remote host (explicit `--allow-remote` / `[ui].allow_remote = true`).
+    AnyRemote,
+}
+
 struct ColocatedProxyPolicyInner {
     base_path: String,
-    allow_remote: bool,
+    origin_scope: ProxyOriginScope,
+    /// When `true`, `auto_bearer` is injected strictly on direct loopback
+    /// `peer_ip` + loopback `Host` requests with zero forwarded headers.
+    auto_bearer_loopback_only: bool,
     trusted_proxies: Vec<IpCidr>,
+    default_store: Option<String>,
     stores: BTreeMap<String, ColocatedProxyStore>,
 }
 
@@ -2017,7 +2035,8 @@ impl fmt::Debug for ColocatedProxyPolicy {
         let ids: Vec<&str> = self.0.stores.keys().map(String::as_str).collect();
         f.debug_struct("ColocatedProxyPolicy")
             .field("base_path", &self.0.base_path)
-            .field("allow_remote", &self.0.allow_remote)
+            .field("origin_scope", &self.0.origin_scope)
+            .field("auto_bearer_loopback_only", &self.0.auto_bearer_loopback_only)
             .field("trusted_proxies", &self.0.trusted_proxies.len())
             .field("stores", &ids)
             .finish()
@@ -2068,6 +2087,27 @@ impl fmt::Debug for ColocatedProxyReq<'_> {
     }
 }
 
+/// Endpoint kind eligible for post-auth proxied response rewriting so internal
+/// ephemeral loopback `imp state` ports never leak to pairing clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxiedAuthRewriteKind {
+    PairStart,
+    RemoteAccess,
+}
+
+/// Metadata attached to [`ColocatedProxyAction`] for rewriting a `200 OK`
+/// response from a colocated/supervised pairing or remote-access route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxiedAuthRewrite {
+    pub kind: ProxiedAuthRewriteKind,
+    pub store_id: String,
+    pub use_root: bool,
+    pub upstream_origin: String,
+    /// Non-loopback effective request origin, populated only when received from
+    /// a trusted proxy or a non-loopback peer (never a spoofed loopback `Host`).
+    pub trusted_request_origin: Option<String>,
+}
+
 /// Header mutations to apply when forwarding a request to a colocated `store_http`
 /// instance and returning its response.
 #[derive(Default)]
@@ -2082,6 +2122,8 @@ pub struct ColocatedProxyAction {
     pub strip_headers: Vec<String>,
     /// When `true`, ensure every returned `Set-Cookie` carries the `Secure` attribute.
     pub force_secure_cookie: bool,
+    /// When `Some`, rewrite a `200 OK` JSON response so ephemeral upstream ports never leak.
+    pub auth_rewrite: Option<ProxiedAuthRewrite>,
 }
 
 impl ColocatedProxyAction {
@@ -2254,10 +2296,42 @@ fn resolve_effective_origin(
     normalize_http_origin(&format!("{scheme}://{raw_host}"))
 }
 
+fn is_local_or_tailscale_ip(ip: IpAddr) -> bool {
+    use crate::cli::pair::{classify_pair_ip, PairHostKind};
+    matches!(
+        classify_pair_ip(ip),
+        PairHostKind::Loopback | PairHostKind::Lan | PairHostKind::Tailscale
+    )
+}
+
+fn is_local_cleartext_ip(ip: IpAddr) -> bool {
+    use crate::cli::pair::{classify_pair_ip, PairHostKind};
+    matches!(classify_pair_ip(ip), PairHostKind::Loopback | PairHostKind::Lan)
+}
+
+fn is_lan_cleartext_host(host: &str) -> bool {
+    use crate::cli::pair::{classify_pair_host, PairHostKind};
+    classify_pair_host(host) == PairHostKind::Lan
+}
+
+fn is_allowed_host_for_scope(host: &str, scope: ProxyOriginScope, trusted_proxy: bool) -> bool {
+    use crate::cli::pair::{classify_pair_host, PairHostKind};
+    if trusted_proxy || is_loopback_host(host) {
+        return true;
+    }
+    match scope {
+        ProxyOriginScope::LoopbackOnly => false,
+        ProxyOriginScope::LocalAndTailscale => {
+            matches!(classify_pair_host(host), PairHostKind::Lan | PairHostKind::Tailscale)
+        }
+        ProxyOriginScope::AnyRemote => true,
+    }
+}
+
 fn verify_same_origin(
     req: &ColocatedProxyReq<'_>,
     expected: Option<&(String, String)>,
-    allow_remote: bool,
+    scope: ProxyOriginScope,
     trusted_proxy: bool,
     require_origin_or_sfs: bool,
 ) -> Result<bool, ColocatedProxyReject> {
@@ -2273,13 +2347,13 @@ fn verify_same_origin(
     let Some((expected_origin, req_host)) = expected else {
         return Err(ColocatedProxyReject::Forbidden("missing or invalid Host header"));
     };
-    if !(is_loopback_host(req_host) || allow_remote || trusted_proxy) {
+    if !is_allowed_host_for_scope(req_host, scope, trusted_proxy) {
         return Err(ColocatedProxyReject::Forbidden("disallowed Host header"));
     }
     if let Some(raw_origin) = origin {
         let (norm_origin, origin_host) = normalize_http_origin(raw_origin)
             .ok_or(ColocatedProxyReject::Forbidden("invalid Origin header"))?;
-        if !(is_loopback_host(&origin_host) || allow_remote || trusted_proxy) {
+        if !is_allowed_host_for_scope(&origin_host, scope, trusted_proxy) {
             return Err(ColocatedProxyReject::Forbidden("disallowed Origin host"));
         }
         if &norm_origin != expected_origin {
@@ -2321,12 +2395,59 @@ fn has_non_loopback_public_url(raw: Option<&str>) -> bool {
     }
 }
 
-/// Resolved auth posture for an `imp up`-supervised loopback triad.
+#[derive(Default, Deserialize)]
+struct OptionalStoreHttpProbeSection {
+    #[serde(default)]
+    enable_tailscale_probe: Option<bool>,
+}
+
+/// Applies supervised `imp up` defaults to `imp state`'s `StoreHttpConfig` when
+/// `DeviceAuthStore` is mounted: forwards a non-loopback `[ui].public_url` when
+/// `[store.http].public_url` is unset, and enables the owner-only read-only
+/// Tailscale remote-access probe unless explicitly set to `false`.
+fn apply_supervised_store_http_defaults(
+    http_cfg: &mut StoreHttpConfig,
+    cfg_path: Option<&Path>,
+) -> Result<(), String> {
+    let mut changed = false;
+    let (ui_sec, probe_sec) = match cfg_path {
+        Some(p) => (
+            try_load_config_section::<SupervisedUiAuthSection>(p, "ui")?,
+            try_load_config_section::<OptionalStoreHttpProbeSection>(p, "store.http")?,
+        ),
+        None => (
+            SupervisedUiAuthSection::default(),
+            OptionalStoreHttpProbeSection::default(),
+        ),
+    };
+    if http_cfg.public_url.trim().is_empty()
+        && has_non_loopback_public_url(ui_sec.public_url.as_deref())
+    {
+        if let Some(pu) = non_empty_trimmed(ui_sec.public_url.as_deref()) {
+            http_cfg.public_url = pu.to_string();
+            changed = true;
+        }
+    }
+    if probe_sec.enable_tailscale_probe.is_none() && !http_cfg.enable_tailscale_probe {
+        http_cfg.enable_tailscale_probe = true;
+        changed = true;
+    }
+    if changed {
+        *http_cfg = http_cfg.clone().validated()?;
+    }
+    Ok(())
+}
+
+/// Resolved auth posture for an `imp up`-supervised triad.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisedAuthMode {
     /// Whether `imp ui` may inject the supervisor's persistent loopback owner
-    /// bearer on verified same-origin loopback requests (mirrors colocated `imp ui`).
+    /// bearer on verified direct same-origin loopback requests (never on
+    /// non-loopback peers or forwarded requests).
     pub allow_auto_bearer: bool,
+    /// Whether `[ui].allow_remote = true` was explicitly configured (permitting
+    /// peers outside same-network LAN and Tailscale, still gated by `device_auth`).
+    pub allow_remote: bool,
     /// Persistent `DeviceAuthStore` directory when `[ui].device_auth = true`.
     pub device_auth_dir: Option<PathBuf>,
     /// Configured `[ui].trusted_proxies` (applied only when `allow_auto_bearer` is `false`).
@@ -2407,6 +2528,7 @@ pub(crate) fn resolve_supervised_auth_mode_with_env(
         && !server_mu;
     Ok(SupervisedAuthMode {
         allow_auto_bearer,
+        allow_remote,
         device_auth_dir,
         trusted_proxies: ui_sec.trusted_proxies,
         proxy_auth_header,
@@ -2477,13 +2599,13 @@ pub(crate) fn resolve_supervised_static_ui_policy_with_inputs(
     if !proxy_flag && owner_token.is_none() {
         return Ok(None);
     }
-    let all_loopback = !plan.allow_remote
-        && !addrs.is_empty()
-        && addrs.iter().all(|a| a.ip().to_canonical().is_loopback());
-    if !all_loopback {
-        if owner_token.is_some() {
+    let addrs_all_loopback =
+        !addrs.is_empty() && addrs.iter().all(|a| a.ip().to_canonical().is_loopback());
+    let all_loopback = !plan.allow_remote && addrs_all_loopback;
+    if !all_loopback && (!proxy_flag || !plan.allow_remote) {
+        if owner_token.is_some() || !addrs_all_loopback {
             return Err(format!(
-                "refusing {} on non-loopback or --allow-remote static imp ui",
+                "refusing {} on non-loopback or --allow-remote static imp ui without supervised proxy flag and --allow-remote",
                 crate::supervise::ENV_SUPERVISOR_OWNER_TOKEN
             ));
         }
@@ -2514,14 +2636,28 @@ pub(crate) fn resolve_supervised_static_ui_policy_with_inputs(
         })
         .unwrap_or_else(|| PathBuf::from(".config/impromptu"));
     let mode = resolve_supervised_auth_mode(cfg_path.as_deref(), &default_cfg_dir)?;
+    if !all_loopback && mode.device_auth_dir.is_none() {
+        return Err(
+            "refusing non-loopback or --allow-remote supervised static imp ui without [ui].device_auth = true"
+                .to_string(),
+        );
+    }
+    let origin_scope = if all_loopback {
+        ProxyOriginScope::LoopbackOnly
+    } else if mode.allow_remote {
+        ProxyOriginScope::AnyRemote
+    } else {
+        ProxyOriginScope::LocalAndTailscale
+    };
     let auto_bearer =
         if mode.allow_auto_bearer && !has_env_ui_token { owner_token } else { None };
-    let policy = ColocatedProxyPolicy::for_supervised_loopback_store(
+    let policy = ColocatedProxyPolicy::for_supervised_store(
         &target.id,
         &target.url,
         auto_bearer,
         &mode.trusted_proxies,
         mode.proxy_auth_header,
+        origin_scope,
     )?;
     Ok(Some(policy))
 }
@@ -2529,14 +2665,32 @@ pub(crate) fn resolve_supervised_static_ui_policy_with_inputs(
 impl ColocatedProxyPolicy {
     /// Constructs a loopback-only proxy policy for a single `imp up`-supervised
     /// `/stores/<store_id>/*` upstream. When `auto_bearer` is `Some`,
-    /// `trusted_proxies` is forced empty so only direct loopback `Host` and
-    /// verified same-origin requests ever receive the bearer token.
+    /// `trusted_proxies` is forced empty so only direct loopback `peer_ip`,
+    /// loopback `Host`, and verified same-origin requests ever receive it.
     pub fn for_supervised_loopback_store(
         store_id: &str,
         upstream_url: &str,
         auto_bearer: Option<Zeroizing<String>>,
         trusted_proxies: &[String],
         proxy_auth_header: Option<String>,
+    ) -> Result<Self, String> {
+        Self::for_supervised_store(
+            store_id,
+            upstream_url,
+            auto_bearer,
+            trusted_proxies,
+            proxy_auth_header,
+            ProxyOriginScope::LoopbackOnly,
+        )
+    }
+
+    fn for_supervised_store(
+        store_id: &str,
+        upstream_url: &str,
+        auto_bearer: Option<Zeroizing<String>>,
+        trusted_proxies: &[String],
+        proxy_auth_header: Option<String>,
+        origin_scope: ProxyOriginScope,
     ) -> Result<Self, String> {
         if !is_valid_static_store_id(store_id) {
             return Err(format!("invalid supervised proxy store id '{store_id}'"));
@@ -2574,13 +2728,23 @@ impl ColocatedProxyPolicy {
         );
         Ok(Self(Arc::new(ColocatedProxyPolicyInner {
             base_path: String::new(),
-            allow_remote: false,
+            origin_scope,
+            auto_bearer_loopback_only: true,
             trusted_proxies: parsed_proxies,
+            default_store: Some(store_id.to_string()),
             stores,
         })))
     }
 
-    fn match_store(&self, path: &str) -> Option<&ColocatedProxyStore> {
+    /// Returns `true` when this policy trusts `127.0.0.1` or `::1` as a reverse proxy.
+    pub fn has_loopback_trusted_proxy(&self) -> bool {
+        self.0.trusted_proxies.iter().any(|cidr| {
+            cidr.contains(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                || cidr.contains(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+        })
+    }
+
+    fn match_store<'a>(&self, path: &'a str) -> Option<(&'a str, &'a str, &ColocatedProxyStore)> {
         let after_base = if self.0.base_path.is_empty() {
             path
         } else {
@@ -2591,22 +2755,37 @@ impl ColocatedProxyPolicy {
             rest
         };
         let rest = after_base.strip_prefix("/stores/")?;
-        let store_id = rest.split('/').next()?;
+        let (store_id, store_rest) = rest.split_once('/').unwrap_or((rest, ""));
         if store_id.is_empty() {
             return None;
         }
-        self.0.stores.get(store_id)
+        let entry = self.0.stores.get(store_id)?;
+        Some((store_id, store_rest, entry))
     }
 
     /// Evaluates an incoming request against this policy.
     ///
-    /// Non-`/stores/` paths and external (non-colocated) proxy store IDs always
-    /// return a no-op [`ColocatedProxyAction`].
+    /// In `LocalAndTailscale` mode (default `imp up` without explicit
+    /// `[ui].allow_remote = true`), untrusted public-IP or missing-peer requests
+    /// are rejected `403` on all paths. Otherwise non-`/stores/` paths and
+    /// external (non-colocated) proxy store IDs return a no-op [`ColocatedProxyAction`].
     pub fn evaluate(
         &self,
         req: &ColocatedProxyReq<'_>,
     ) -> Result<ColocatedProxyAction, ColocatedProxyReject> {
-        let Some(entry) = self.match_store(req.path) else {
+        let trusted_proxy = req.peer_ip.is_some_and(|ip| {
+            let canon = ip.to_canonical();
+            self.0.trusted_proxies.iter().any(|c| c.contains(ip) || c.contains(canon))
+        });
+        if self.0.origin_scope == ProxyOriginScope::LocalAndTailscale
+            && !trusted_proxy
+            && !req.peer_ip.is_some_and(is_local_or_tailscale_ip)
+        {
+            return Err(ColocatedProxyReject::Forbidden(
+                "remote access restricted to local network and Tailscale",
+            ));
+        }
+        let Some((store_id, store_rest, entry)) = self.match_store(req.path) else {
             return Ok(ColocatedProxyAction::default());
         };
         for val in req.connections {
@@ -2621,20 +2800,23 @@ impl ColocatedProxyPolicy {
                 }
             }
         }
-        let trusted_proxy = req.peer_ip.is_some_and(|ip| {
-            let canon = ip.to_canonical();
-            self.0.trusted_proxies.iter().any(|c| c.contains(ip) || c.contains(canon))
-        });
         let proto_res = resolve_forwarded_proto(req.x_forwarded_protos, trusted_proxy);
         let is_https = proto_res.unwrap_or(false);
         let expected = match proto_res {
             Ok(https) => resolve_effective_origin(req, trusted_proxy, https),
             Err(_) => None,
         };
-        let force_secure_cookie = is_https
-            || (trusted_proxy && req.has_any_forwarded_header)
-            || !req.peer_ip.is_some_and(is_loopback_ip)
-            || !expected.as_ref().is_some_and(|(_, h)| is_loopback_host(h));
+        let peer_is_loopback = req.peer_ip.is_some_and(is_loopback_ip);
+        let is_direct_loopback = peer_is_loopback
+            && expected.as_ref().is_some_and(|(_, h)| is_loopback_host(h))
+            && !(trusted_proxy && req.has_any_forwarded_header);
+        // Direct unforwarded cleartext LAN HTTP must omit `; Secure` so iOS WKWebView
+        // (`SessionCookie.parse`) and mobile Safari/Chrome store session/device cookies.
+        // HTTPS, forwarded, Tailscale, and public hosts always enforce `; Secure`.
+        let is_direct_lan = !req.has_any_forwarded_header
+            && req.peer_ip.is_some_and(is_local_cleartext_ip)
+            && expected.as_ref().is_some_and(|(_, h)| is_lan_cleartext_host(h));
+        let force_secure_cookie = is_https || (!is_direct_loopback && !is_direct_lan);
 
         let inject_store_uid = if let Some(ref pin) = entry.pinned_store_uid {
             match single_optional_header(req.store_uid_headers) {
@@ -2671,15 +2853,27 @@ impl ColocatedProxyPolicy {
                 inject_store_uid,
                 strip_headers,
                 force_secure_cookie,
+                auth_rewrite: None,
             });
         }
 
         let has_auth_cookie = has_auth_cookie_header(req.cookies);
         let has_any_cookie = has_any_cookie_header(req.cookies);
         let has_explicit_cred = req.has_authorization || has_auth_cookie;
+        let host_is_local_non_loopback = self.0.origin_scope == ProxyOriginScope::LocalAndTailscale
+            && expected.as_ref().is_some_and(|(_, h)| {
+                use crate::cli::pair::{classify_pair_host, PairHostKind};
+                matches!(classify_pair_host(h), PairHostKind::Lan | PairHostKind::Tailscale)
+            });
+        let auto_bearer_eligible = if self.0.auto_bearer_loopback_only {
+            peer_is_loopback && !host_is_local_non_loopback
+        } else {
+            true
+        };
         let wants_auto_bearer = !has_explicit_cred
             && !req.has_access_control_request_method
             && !req.has_tailscale_funnel
+            && auto_bearer_eligible
             && entry.auto_bearer.is_some();
         let is_safe_method =
             req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
@@ -2689,14 +2883,23 @@ impl ColocatedProxyPolicy {
         let mut rewrite_origin = None;
         if wants_auto_bearer {
             proto_res?;
+            let bearer_scope = if self.0.auto_bearer_loopback_only {
+                ProxyOriginScope::LoopbackOnly
+            } else {
+                self.0.origin_scope
+            };
             let had_origin = verify_same_origin(
                 req,
                 expected.as_ref(),
-                self.0.allow_remote,
+                bearer_scope,
                 trusted_proxy,
                 !is_safe_method,
             )?;
-            if !req.has_any_forwarded_header || trusted_proxy {
+            if (!req.has_any_forwarded_header || trusted_proxy)
+                && (!self.0.auto_bearer_loopback_only
+                    || (peer_is_loopback
+                        && expected.as_ref().is_some_and(|(_, h)| is_loopback_host(h))))
+            {
                 inject_bearer = entry.auto_bearer.clone();
             }
             if had_origin {
@@ -2708,7 +2911,7 @@ impl ColocatedProxyPolicy {
             let had_origin = verify_same_origin(
                 req,
                 expected.as_ref(),
-                self.0.allow_remote,
+                self.0.origin_scope,
                 trusted_proxy,
                 true,
             )?;
@@ -2722,7 +2925,7 @@ impl ColocatedProxyPolicy {
                 verify_same_origin(
                     req,
                     expected.as_ref(),
-                    self.0.allow_remote,
+                    self.0.origin_scope,
                     trusted_proxy,
                     false,
                 )
@@ -2734,13 +2937,272 @@ impl ColocatedProxyPolicy {
             }
         }
 
+        let rewrite_kind = if req.method.eq_ignore_ascii_case("POST")
+            && store_rest == "api/auth/pair/start"
+        {
+            Some(ProxiedAuthRewriteKind::PairStart)
+        } else if req.method.eq_ignore_ascii_case("GET")
+            && store_rest == "api/auth/remote-access"
+        {
+            Some(ProxiedAuthRewriteKind::RemoteAccess)
+        } else {
+            None
+        };
+        let auth_rewrite = rewrite_kind.map(|kind| ProxiedAuthRewrite {
+            kind,
+            store_id: store_id.to_string(),
+            use_root: self.0.stores.len() == 1
+                || self.0.default_store.as_deref() == Some(store_id),
+            upstream_origin: entry.upstream_origin.clone(),
+            trusted_request_origin: expected
+                .as_ref()
+                .filter(|(_, h)| !is_loopback_host(h) && (trusted_proxy || !peer_is_loopback))
+                .map(|(o, _)| o.clone()),
+        });
+
         Ok(ColocatedProxyAction {
             inject_bearer,
             rewrite_origin,
             inject_store_uid,
             strip_headers,
             force_secure_cookie,
+            auth_rewrite,
         })
+    }
+}
+
+/// Bound UI listener context used to rewrite proxied `/api/auth/pair/start` and
+/// `/api/auth/remote-access` responses so the ephemeral internal `imp state`
+/// port never leaks.
+#[derive(Debug, Clone)]
+pub struct ProxiedUiEndpointCtx {
+    pub local_addr: SocketAddr,
+    pub base_path: String,
+    pub config_path: Option<PathBuf>,
+    pub loopback_trusted_proxy: bool,
+}
+
+impl ProxiedUiEndpointCtx {
+    fn loopback_base_url(&self) -> String {
+        let host = if self.local_addr.is_ipv6() { "[::1]" } else { "127.0.0.1" };
+        format!("http://{host}:{}{}", self.local_addr.port(), self.base_path)
+    }
+
+    fn effective_config_path(&self) -> Option<PathBuf> {
+        effective_http_config_path(self.config_path.as_deref())
+            .ok()
+            .flatten()
+            .or_else(|| impromptu_core::config::resolve_config_path(None))
+    }
+}
+
+fn url_matches_upstream_or_loopback(
+    raw: &str,
+    upstream_origin: &str,
+    configured_loopback_url: Option<&str>,
+) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.origin().ascii_serialization() == upstream_origin {
+        return true;
+    }
+    if let Some(cfg_lo) = configured_loopback_url {
+        let clean = raw.trim_end_matches('/');
+        if clean == cfg_lo.trim_end_matches('/') {
+            return true;
+        }
+    }
+    false
+}
+
+fn pair_offer_needs_rewrite(
+    offer: &PairStartOutput,
+    upstream_origin: &str,
+    configured_loopback_url: Option<&str>,
+) -> bool {
+    if offer.qr_uri.is_none() && offer.web_pair_url.is_none() {
+        return true;
+    }
+    if let Some(ref qr) = offer.qr_uri {
+        if let Ok(parsed) = reqwest::Url::parse(qr) {
+            if let Some((_, target)) = parsed.query_pairs().find(|(k, _)| k == "url") {
+                if url_matches_upstream_or_loopback(
+                    &target,
+                    upstream_origin,
+                    configured_loopback_url,
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(ref web) = offer.web_pair_url {
+        if let Ok(parsed) = reqwest::Url::parse(web) {
+            let path = parsed.path().trim_end_matches('/');
+            let base_path = path.strip_suffix("/pair").unwrap_or(path);
+            let target = format!("{}{base_path}", parsed.origin().ascii_serialization());
+            if url_matches_upstream_or_loopback(&target, upstream_origin, configured_loopback_url) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn apply_pair_offer_base_url(
+    offer: &mut PairStartOutput,
+    reachable_base: &str,
+    store_id: &str,
+    use_root: bool,
+) {
+    let clean_base = reachable_base.trim_end_matches('/');
+    let store_path = format!("/stores/{store_id}");
+    let needs_suffix = !use_root && !clean_base.ends_with(&store_path);
+    let native_target = if needs_suffix {
+        format!("{clean_base}{store_path}")
+    } else {
+        clean_base.to_string()
+    };
+    offer.qr_uri = Some(build_pair_qr_uri(
+        &native_target,
+        &offer.qr_code,
+        &offer.instance_id,
+    ));
+    offer.web_pair_url = build_web_pair_url(clean_base, &offer.qr_code).map(|u| {
+        if needs_suffix {
+            format!("{u}&store=%2Fstores%2F{store_id}")
+        } else {
+            u
+        }
+    });
+}
+
+fn scrub_remote_access_hints(
+    hints: &mut [String],
+    upstream_origin: &str,
+    loopback_ui_url: &str,
+    ui_port: u16,
+) {
+    let upstream_port = reqwest::Url::parse(upstream_origin)
+        .ok()
+        .and_then(|u| u.port_or_known_default());
+    for hint in hints {
+        if hint.contains(upstream_origin) {
+            *hint = hint.replace(upstream_origin, loopback_ui_url);
+        }
+        if let Some(up) = upstream_port.filter(|&p| p != ui_port) {
+            let old_flag = format!("--port {up}");
+            if hint.contains(&old_flag) {
+                *hint = hint.replace(&old_flag, &format!("--port {ui_port}"));
+            }
+        }
+    }
+}
+
+/// Rewrites a `200 OK` JSON response from a proxied `/api/auth/pair/start` or
+/// `/api/auth/remote-access` endpoint after `imp state` has enforced owner auth.
+/// Returns `None` when the response already advertises a non-ephemeral URL and
+/// should pass through verbatim.
+pub async fn rewrite_proxied_auth_response(
+    rewrite: &ProxiedAuthRewrite,
+    ctx: &ProxiedUiEndpointCtx,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    use crate::cli::pair::{
+        classify_pair_url, read_configured_pair_public_url, resolve_auto_pair_endpoint_for_ui,
+        LiveUiEndpoint, PairHostKind,
+    };
+    let cfg_path = ctx.effective_config_path();
+    match rewrite.kind {
+        ProxiedAuthRewriteKind::PairStart => {
+            let mut offer: PairStartOutput = serde_json::from_slice(body).ok()?;
+            let configured_loopback = read_configured_pair_public_url(cfg_path.as_deref())
+                .ok()
+                .flatten()
+                .filter(|u| {
+                    classify_pair_url(u).is_some_and(|(_, k)| k == PairHostKind::Loopback)
+                });
+            if !pair_offer_needs_rewrite(
+                &offer,
+                &rewrite.upstream_origin,
+                configured_loopback.as_deref(),
+            ) {
+                return None;
+            }
+            let live_ui = LiveUiEndpoint {
+                bind_host: ctx.local_addr.ip().to_string(),
+                port: ctx.local_addr.port(),
+                base_path: ctx.base_path.clone(),
+            };
+            let resolved = resolve_auto_pair_endpoint_for_ui(
+                cfg_path.as_deref(),
+                Some(&live_ui),
+                rewrite.trusted_request_origin.as_deref(),
+            )
+            .await
+            .ok()
+            .and_then(|(url, _)| url)
+            .filter(|u| !url_matches_upstream_or_loopback(u, &rewrite.upstream_origin, None));
+            let reachable_base = resolved.unwrap_or_else(|| ctx.loopback_base_url());
+            apply_pair_offer_base_url(
+                &mut offer,
+                &reachable_base,
+                &rewrite.store_id,
+                rewrite.use_root,
+            );
+            serde_json::to_vec(&offer).ok()
+        }
+        ProxiedAuthRewriteKind::RemoteAccess => {
+            let mut upstream: RemoteAccessStatus = serde_json::from_slice(body).ok()?;
+            let public_url = read_configured_pair_public_url(cfg_path.as_deref())
+                .ok()
+                .flatten()
+                .or_else(|| upstream.public_url.clone())
+                .filter(|u| !url_matches_upstream_or_loopback(u, &rewrite.upstream_origin, None));
+            let trusted_proxies_configured =
+                ctx.loopback_trusted_proxy || upstream.trusted_proxies_configured;
+            let ui_port = ctx.local_addr.port();
+            let loopback_ui = ctx.loopback_base_url();
+            let mut status = match upstream.state {
+                RemoteAccessState::NotInstalled
+                | RemoteAccessState::DaemonStopped
+                | RemoteAccessState::NeedsLogin
+                | RemoteAccessState::NeedsMachineAuth => {
+                    upstream.public_url = public_url;
+                    upstream.trusted_proxies_configured = trusted_proxies_configured;
+                    upstream
+                }
+                RemoteAccessState::Off
+                | RemoteAccessState::CertPending
+                | RemoteAccessState::Active
+                | RemoteAccessState::FunnelWarning => {
+                    probe_remote_access(
+                        &RemoteAccessProbeOptions {
+                            tailscale_bin: None,
+                            listen_port: ui_port,
+                            base_path: ctx.base_path.clone(),
+                            public_url,
+                            device_auth: upstream.device_auth,
+                            auth_configured: true,
+                            trusted_proxies_configured,
+                            allow_funnel: upstream.allow_funnel,
+                            funnel_allow_paths: upstream.funnel_allow_paths,
+                            timeout: MAX_REMOTE_ACCESS_PROBE_TIMEOUT,
+                        },
+                        None,
+                    )
+                    .await
+                }
+            };
+            scrub_remote_access_hints(
+                &mut status.hints,
+                &rewrite.upstream_origin,
+                &loopback_ui,
+                ui_port,
+            );
+            serde_json::to_vec(&status).ok()
+        }
     }
 }
 
@@ -3748,8 +4210,14 @@ pub async fn start_colocated_store_http(
 
     let policy = ColocatedProxyPolicy(Arc::new(ColocatedProxyPolicyInner {
         base_path: ui_base_path,
-        allow_remote: opts.allow_remote,
+        origin_scope: if opts.allow_remote {
+            ProxyOriginScope::AnyRemote
+        } else {
+            ProxyOriginScope::LoopbackOnly
+        },
+        auto_bearer_loopback_only: false,
         trusted_proxies,
+        default_store: Some(default_store.clone()),
         stores: proxy_stores,
     }));
     Ok(ColocatedStoreHttp {
@@ -3934,8 +4402,14 @@ mod colocated_tests {
         );
         ColocatedProxyPolicy(Arc::new(ColocatedProxyPolicyInner {
             base_path: base_path.into(),
-            allow_remote,
+            origin_scope: if allow_remote {
+                ProxyOriginScope::AnyRemote
+            } else {
+                ProxyOriginScope::LoopbackOnly
+            },
+            auto_bearer_loopback_only: false,
             trusted_proxies: trusted.iter().map(|s| IpCidr::from_str(s).unwrap()).collect(),
+            default_store: Some("default".into()),
             stores,
         }))
     }
@@ -5223,15 +5697,41 @@ mod colocated_tests {
             false,
         )
         .is_err());
+        // --allow-remote without the supervised proxy flag fails closed; with the flag and
+        // default device_auth = true it restricts to LocalAndTailscale with loopback-only
+        // auto_bearer, and without device_auth it fails closed.
         assert!(resolve_supervised_static_ui_policy_with_inputs(
             &make_plan(true, true, "http://127.0.0.1:41234"),
             &[lo_addr],
             Some(&starter),
+            false,
+            Some(tok.clone()),
+            false,
+        )
+        .is_err());
+        let no_dev_auth = tmp.path().join("no_dev_auth.toml");
+        std::fs::write(&no_dev_auth, "[ui]\ndevice_auth = false\n").unwrap();
+        assert!(resolve_supervised_static_ui_policy_with_inputs(
+            &make_plan(true, true, "http://127.0.0.1:41234"),
+            &[lo_addr],
+            Some(&no_dev_auth),
             true,
             Some(tok.clone()),
             false,
         )
         .is_err());
+        let lan_pol = resolve_supervised_static_ui_policy_with_inputs(
+            &make_plan(true, true, "http://127.0.0.1:41234"),
+            &[any_addr],
+            Some(&starter),
+            true,
+            Some(tok.clone()),
+            false,
+        )
+        .unwrap()
+        .expect("device-auth-gated supervised LAN policy");
+        assert_eq!(lan_pol.0.origin_scope, ProxyOriginScope::LocalAndTailscale);
+        assert!(lan_pol.0.auto_bearer_loopback_only);
         assert!(resolve_supervised_static_ui_policy_with_inputs(
             &make_plan(false, false, "http://127.0.0.1:41234"),
             &[lo_addr],
@@ -5380,5 +5880,382 @@ mod colocated_tests {
             .unwrap();
         assert!(pair_act.inject_bearer().is_none());
         assert_eq!(pair_act.rewrite_origin.as_deref(), Some("http://127.0.0.1:41234"));
+    }
+
+    #[tokio::test]
+    async fn supervised_local_and_tailscale_policy_gates_peers_and_rewrites_auth_urls() {
+        let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let lan_peer = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+        let ts_peer = Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5)));
+        let pub_v4 = Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+        let pub_v6 = Some("2001:db8::1".parse::<IpAddr>().unwrap());
+
+        let pol = ColocatedProxyPolicy::for_supervised_store(
+            "primary",
+            "http://127.0.0.1:52342",
+            Some(Zeroizing::new(tok.to_string())),
+            &[],
+            None,
+            ProxyOriginScope::LocalAndTailscale,
+        )
+        .unwrap();
+
+        // Direct loopback desktop keeps seamless auto_bearer and Origin rewrite.
+        let lo_act = pol
+            .evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/auth/pair/start",
+                peer_ip: lo,
+                hosts: &[Some("localhost:7700")],
+                origins: &[Some("http://localhost:7700")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(lo_act.inject_bearer(), Some(tok));
+        assert_eq!(lo_act.rewrite_origin.as_deref(), Some("http://127.0.0.1:52342"));
+        assert!(!lo_act.force_secure_cookie);
+        let lo_rw = lo_act.auth_rewrite.expect("pair/start rewrite");
+        assert_eq!(lo_rw.kind, ProxiedAuthRewriteKind::PairStart);
+        assert_eq!(lo_rw.trusted_request_origin, None);
+
+        // DNS rebinding on loopback is rejected; forwarded loopback never gets auto_bearer.
+        assert!(matches!(
+            pol.evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/hello",
+                peer_ip: lo,
+                hosts: &[Some("evil.example.com:7700")],
+                ..Default::default()
+            }),
+            Err(ColocatedProxyReject::Forbidden(_))
+        ));
+        let lo_lan_host = pol
+            .evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/devices",
+                peer_ip: lo,
+                hosts: &[Some("192.168.1.42:7700")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(lo_lan_host.inject_bearer().is_none());
+        let lo_fwd = pol
+            .evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/devices",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                has_any_forwarded_header: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(lo_fwd.inject_bearer().is_none());
+
+        // Same-network LAN peer NEVER gets auto_bearer, can POST same-origin pair/web
+        // without forced `; Secure` (so WKWebView/Safari stores cookie), and rejects cross-origin.
+        let lan_get = pol
+            .evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/devices",
+                peer_ip: lan_peer,
+                hosts: &[Some("192.168.1.42:7700")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(lan_get.inject_bearer().is_none());
+        let lan_pair = pol
+            .evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/auth/pair/web",
+                peer_ip: lan_peer,
+                hosts: &[Some("192.168.1.42:7700")],
+                origins: &[Some("http://192.168.1.42:7700")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(lan_pair.inject_bearer().is_none());
+        assert_eq!(lan_pair.rewrite_origin.as_deref(), Some("http://127.0.0.1:52342"));
+        assert!(!lan_pair.force_secure_cookie);
+        let lan_spoof = pol.evaluate(&ColocatedProxyReq {
+            method: "POST",
+            path: "/stores/primary/api/auth/pair/web",
+            peer_ip: lan_peer,
+            hosts: &[Some("192.168.1.42:7700")],
+            origins: &[Some("http://127.0.0.1:52342")],
+            ..Default::default()
+        });
+        assert!(matches!(lan_spoof, Err(ColocatedProxyReject::Forbidden(_))));
+        let lan_start = pol
+            .evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/auth/pair/start",
+                peer_ip: lan_peer,
+                hosts: &[Some("192.168.1.42:7700")],
+                origins: &[Some("http://192.168.1.42:7700")],
+                cookies: &[Some("imp_ui_device=devtok")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            lan_start.auth_rewrite.as_ref().and_then(|r| r.trusted_request_origin.as_deref()),
+            Some("http://192.168.1.42:7700")
+        );
+
+        // Tailscale peer never gets auto_bearer and always enforces `; Secure`.
+        let ts_act = pol
+            .evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/auth/pair/web",
+                peer_ip: ts_peer,
+                hosts: &[Some("100.64.0.1:7700")],
+                origins: &[Some("http://100.64.0.1:7700")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(ts_act.inject_bearer().is_none());
+        assert!(ts_act.force_secure_cookie);
+
+        // Public IPs and missing peer_ip are rejected 403 on ALL paths.
+        for peer in [pub_v4, pub_v6, None] {
+            for path in ["/healthz", "/", "/stores/primary/api/auth/pair/web"] {
+                assert!(
+                    matches!(
+                        pol.evaluate(&ColocatedProxyReq {
+                            method: "GET",
+                            path,
+                            peer_ip: peer,
+                            hosts: &[Some("192.168.1.42:7700")],
+                            ..Default::default()
+                        }),
+                        Err(ColocatedProxyReject::Forbidden(_))
+                    ),
+                    "expected 403 for {peer:?} on {path}"
+                );
+            }
+        }
+
+        // Tailscale Serve via trusted loopback proxy propagates HTTPS origin & `; Secure`.
+        let ts_serve_pol = ColocatedProxyPolicy::for_supervised_store(
+            "primary",
+            "http://127.0.0.1:52342",
+            None,
+            &["127.0.0.1/32".to_string(), "::1/128".to_string()],
+            None,
+            ProxyOriginScope::LocalAndTailscale,
+        )
+        .unwrap();
+        assert!(ts_serve_pol.has_loopback_trusted_proxy());
+        let ts_serve_act = ts_serve_pol
+            .evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/auth/pair/start",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                x_forwarded_hosts: &[Some("box.tail1234.ts.net")],
+                x_forwarded_protos: &[Some("https")],
+                has_any_forwarded_header: true,
+                has_authorization: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(ts_serve_act.inject_bearer().is_none());
+        assert!(ts_serve_act.force_secure_cookie);
+        let ts_rw = ts_serve_act.auth_rewrite.expect("ts pair/start rewrite");
+        assert_eq!(ts_rw.trusted_request_origin.as_deref(), Some("https://box.tail1234.ts.net"));
+
+        // Non-loopback supervised static UI fails closed when device_auth is disabled.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let make_plan = || StaticUiServePlan {
+            listen: "0.0.0.0:7700".into(),
+            allow_remote: true,
+            ui_dir: None,
+            default_store: Some("primary".into()),
+            stores: vec![crate::StaticUiStoreConfig {
+                id: "primary".into(),
+                label: None,
+                url: "http://127.0.0.1:52342".into(),
+                same_origin_proxy: true,
+            }],
+            cors_origins: Vec::new(),
+            allow_any_https_store: false,
+            max_proxy_body_bytes: None,
+            proxy_connect_timeout: None,
+            trusted_proxies: Vec::new(),
+            output_format: crate::OutputFormat::Text,
+        };
+        let wildcard = ["0.0.0.0:7700".parse::<SocketAddr>().unwrap()];
+        for (name, body) in [
+            ("off.toml", "[ui]\ndevice_auth = false\n"),
+            ("unauth.toml", "[ui]\nallow_unauthenticated = true\n"),
+        ] {
+            let cfg = tmp.path().join(name);
+            std::fs::write(&cfg, body).unwrap();
+            let err = resolve_supervised_static_ui_policy_with_inputs(
+                &make_plan(),
+                &wildcard,
+                Some(&cfg),
+                true,
+                None,
+                false,
+            )
+            .expect_err(name);
+            assert!(err.contains("device_auth"), "{name}: {err}");
+        }
+        let on_cfg = tmp.path().join("on.toml");
+        std::fs::write(&on_cfg, "[ui]\ndevice_auth = true\n").unwrap();
+        let on_pol = resolve_supervised_static_ui_policy_with_inputs(
+            &make_plan(),
+            &wildcard,
+            Some(&on_cfg),
+            true,
+            Some(Zeroizing::new(tok.to_string())),
+            false,
+        )
+        .unwrap()
+        .expect("policy");
+        assert!(on_pol
+            .evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/devices",
+                peer_ip: lan_peer,
+                hosts: &[Some("192.168.1.42:7700")],
+                ..Default::default()
+            })
+            .unwrap()
+            .inject_bearer()
+            .is_none());
+
+        // Response rewriting scrubs ephemeral 127.0.0.1:52342 on pair/start & remote-access.
+        let leaked_offer = serde_json::json!({
+            "pairing_id": "pair_1",
+            "code": "K7M4-P9Q2",
+            "qr_code": "K7M4P9Q2abcdefghijkl12",
+            "qr_uri": "impromptu://pair?v=1&url=http%3A%2F%2F127.0.0.1%3A52342&code=K7M4P9Q2abcdefghijkl12&iid=inst_1",
+            "web_pair_url": "http://127.0.0.1:52342/pair#code=K7M4P9Q2abcdefghijkl12",
+            "instance_id": "inst_1",
+            "principal": "human:owner",
+            "scopes": ["owner"],
+            "label": "Phone",
+            "expires_in": 300,
+            "expires_at_ms": 1_700_000_300_000_i64,
+        });
+        let leaked_bytes = serde_json::to_vec(&leaked_offer).unwrap();
+        let lan_ctx = ProxiedUiEndpointCtx {
+            local_addr: "0.0.0.0:7700".parse().unwrap(),
+            base_path: String::new(),
+            config_path: Some(on_cfg.clone()),
+            loopback_trusted_proxy: false,
+        };
+        let ts_out: serde_json::Value = serde_json::from_slice(
+            &rewrite_proxied_auth_response(&ts_rw, &lan_ctx, &leaked_bytes).await.unwrap(),
+        )
+        .unwrap();
+        assert!(!ts_out.to_string().contains("52342"), "{ts_out}");
+        assert_eq!(
+            ts_out["web_pair_url"].as_str(),
+            Some("https://box.tail1234.ts.net/pair#code=K7M4P9Q2abcdefghijkl12")
+        );
+
+        let lan_out: serde_json::Value = serde_json::from_slice(
+            &rewrite_proxied_auth_response(
+                lan_start.auth_rewrite.as_ref().unwrap(),
+                &lan_ctx,
+                &leaked_bytes,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!lan_out.to_string().contains("52342"), "{lan_out}");
+        assert!(lan_out["qr_uri"]
+            .as_str()
+            .unwrap()
+            .contains("url=http%3A%2F%2F192.168.1.42%3A7700"));
+        assert!(lan_out["web_pair_url"].is_null());
+
+        // Non-root secondary store preserves /stores/work.
+        let mut work_rw = ts_rw.clone();
+        work_rw.store_id = "work".into();
+        work_rw.use_root = false;
+        let work_out: serde_json::Value = serde_json::from_slice(
+            &rewrite_proxied_auth_response(&work_rw, &lan_ctx, &leaked_bytes).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            work_out["web_pair_url"].as_str(),
+            Some("https://box.tail1234.ts.net/pair#code=K7M4P9Q2abcdefghijkl12&store=%2Fstores%2Fwork")
+        );
+        assert!(work_out["qr_uri"].as_str().unwrap().contains("%2Fstores%2Fwork"));
+
+        // Non-ephemeral public URL passes through verbatim (None).
+        let mut custom_offer = leaked_offer.clone();
+        custom_offer["qr_uri"] = serde_json::json!(
+            "impromptu://pair?v=1&url=https%3A%2F%2Fcustom.example.com&code=K7M4P9Q2abcdefghijkl12&iid=inst_1"
+        );
+        custom_offer["web_pair_url"] =
+            serde_json::json!("https://custom.example.com/pair#code=K7M4P9Q2abcdefghijkl12");
+        assert!(rewrite_proxied_auth_response(
+            &lo_rw,
+            &lan_ctx,
+            &serde_json::to_vec(&custom_offer).unwrap(),
+        )
+        .await
+        .is_none());
+
+        // Loopback-only UI falls back to UI port 7700, never 52342.
+        let lo_ctx = ProxiedUiEndpointCtx {
+            local_addr: "127.0.0.1:7700".parse().unwrap(),
+            base_path: String::new(),
+            config_path: Some(on_cfg.clone()),
+            loopback_trusted_proxy: false,
+        };
+        let lo_out: serde_json::Value = serde_json::from_slice(
+            &rewrite_proxied_auth_response(&lo_rw, &lo_ctx, &leaked_bytes).await.unwrap(),
+        )
+        .unwrap();
+        assert!(!lo_out.to_string().contains("52342"), "{lo_out}");
+        assert_eq!(
+            lo_out["web_pair_url"].as_str(),
+            Some("http://127.0.0.1:7700/pair#code=K7M4P9Q2abcdefghijkl12")
+        );
+
+        // RemoteAccess NotInstalled scrubs upstream origin and --port 52342 from hints/public_url.
+        let mut ra = probe_remote_access(
+            &RemoteAccessProbeOptions {
+                tailscale_bin: Some(tmp.path().join("no-such-tailscale")),
+                listen_port: 52342,
+                base_path: String::new(),
+                public_url: Some("http://127.0.0.1:52342".into()),
+                device_auth: true,
+                auth_configured: true,
+                trusted_proxies_configured: false,
+                allow_funnel: false,
+                funnel_allow_paths: Vec::new(),
+                timeout: MAX_REMOTE_ACCESS_PROBE_TIMEOUT,
+            },
+            None,
+        )
+        .await;
+        ra.hints.push("tailscale serve http://127.0.0.1:52342 or imp up --port 52342".into());
+        let ra_rw = ProxiedAuthRewrite {
+            kind: ProxiedAuthRewriteKind::RemoteAccess,
+            store_id: "primary".into(),
+            use_root: true,
+            upstream_origin: "http://127.0.0.1:52342".into(),
+            trusted_request_origin: None,
+        };
+        let ra_out: RemoteAccessStatus = serde_json::from_slice(
+            &rewrite_proxied_auth_response(&ra_rw, &lan_ctx, &serde_json::to_vec(&ra).unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(ra_out.public_url.is_none());
+        assert!(ra_out.hints.iter().all(|h| !h.contains("52342")), "{:?}", ra_out.hints);
+        assert!(ra_out
+            .hints
+            .iter()
+            .any(|h| h.contains("http://127.0.0.1:7700") && h.contains("--port 7700")));
     }
 }

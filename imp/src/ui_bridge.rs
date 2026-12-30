@@ -494,12 +494,26 @@ async fn run_static_ui_plan(
         feature = "pkg-services",
         feature = "pkg-swarm",
     ))]
-    let app = colocated::apply_supervised_proxy_policy(app, &plan, &addrs, explicit_config)?;
+    let supervised_policy =
+        colocated::resolve_supervised_proxy_policy(&plan, &addrs, explicit_config)?;
 
     let listener = TcpListener::bind(addrs.as_slice())
         .await
         .map_err(|e| format!("failed to bind static imp ui '{}': {e}", plan.listen))?;
     let local_addr = listener.local_addr().map_err(|e| format!("local_addr failed: {e}"))?;
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    let app = match supervised_policy {
+        Some(policy) => {
+            colocated::layer_proxy_policy(app, policy, local_addr, "", explicit_config, None)
+        }
+        None => app,
+    };
     let url = format!("http://{local_addr}");
     let shutdown = CancellationToken::new();
     let sig_task = impromptu::runtime::spawn_signal_shutdown(&shutdown);
@@ -801,9 +815,12 @@ mod colocated {
         plugin_subdirs: Vec<PathBuf>,
     }
 
+    const MAX_AUTH_REWRITE_BODY_BYTES: usize = 64 * 1024;
+
     #[derive(Clone)]
     struct ColocatedProxyState {
         policy: impromptu::ColocatedProxyPolicy,
+        endpoint: impromptu::store_server::ProxiedUiEndpointCtx,
         commit_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     }
 
@@ -929,8 +946,38 @@ mod colocated {
             req.headers_mut()
                 .insert(HeaderName::from_static(impromptu::COLOCATED_STORE_UID_HEADER), val);
         }
+        if action.auth_rewrite.is_some() {
+            req.headers_mut().remove(header::ACCEPT_ENCODING);
+        }
 
         let mut resp = next.run(req).await;
+        if let Some(ref rewrite) = action.auth_rewrite {
+            if resp.status() == StatusCode::OK
+                && !resp.headers().contains_key(header::CONTENT_ENCODING)
+            {
+                let (mut parts, body) = resp.into_parts();
+                let Ok(bytes) = axum::body::to_bytes(body, MAX_AUTH_REWRITE_BODY_BYTES).await
+                else {
+                    return (StatusCode::BAD_GATEWAY, "upstream auth response too large")
+                        .into_response();
+                };
+                let out_bytes = match impromptu::store_server::rewrite_proxied_auth_response(
+                    rewrite,
+                    &state.endpoint,
+                    &bytes,
+                )
+                .await
+                {
+                    Some(rewritten) => axum::body::Bytes::from(rewritten),
+                    None => bytes,
+                };
+                parts.headers.remove(header::CONTENT_LENGTH);
+                if let Ok(len_hv) = HeaderValue::from_str(&out_bytes.len().to_string()) {
+                    parts.headers.insert(header::CONTENT_LENGTH, len_hv);
+                }
+                resp = Response::from_parts(parts, axum::body::Body::from(out_bytes));
+            }
+        }
         if is_commit && resp.status().is_success() {
             if let Some(ref notify) = state.commit_notify {
                 notify.notify_one();
@@ -957,29 +1004,41 @@ mod colocated {
         resp
     }
 
-    pub(super) fn apply_supervised_proxy_policy(
-        app: axum::Router,
+    pub(super) fn resolve_supervised_proxy_policy(
         plan: &impromptu::StaticUiServePlan,
         addrs: &[SocketAddr],
         explicit_config: Option<&Path>,
-    ) -> Result<axum::Router, String> {
+    ) -> Result<Option<impromptu::ColocatedProxyPolicy>, String> {
         let has_env_ui_token = impromptu_ui::resolve_ui_auth_token(None, Some(Path::new("/dev/null")))
             .ok()
             .flatten()
             .is_some();
-        let Some(policy) = impromptu::store_server::resolve_supervised_static_ui_policy(
+        impromptu::store_server::resolve_supervised_static_ui_policy(
             plan,
             addrs,
             explicit_config,
             has_env_ui_token,
-        )?
-        else {
-            return Ok(app);
+        )
+    }
+
+    pub(super) fn layer_proxy_policy(
+        app: axum::Router,
+        policy: impromptu::ColocatedProxyPolicy,
+        local_addr: SocketAddr,
+        base_path: &str,
+        config_path: Option<&Path>,
+        commit_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    ) -> axum::Router {
+        let endpoint = impromptu::store_server::ProxiedUiEndpointCtx {
+            local_addr,
+            base_path: base_path.to_string(),
+            config_path: config_path.map(Path::to_path_buf),
+            loopback_trusted_proxy: policy.has_loopback_trusted_proxy(),
         };
-        Ok(app.layer(middleware::from_fn_with_state(
-            ColocatedProxyState { policy, commit_notify: None },
+        app.layer(middleware::from_fn_with_state(
+            ColocatedProxyState { policy, endpoint, commit_notify },
             colocated_proxy_middleware,
-        )))
+        ))
     }
 
     async fn start_colocated_ui(
@@ -1072,10 +1131,14 @@ mod colocated {
             }
             None => (None, None),
         };
-        let app = host.router().layer(middleware::from_fn_with_state(
-            ColocatedProxyState { policy: colocated.policy(), commit_notify },
-            colocated_proxy_middleware,
-        ));
+        let app = layer_proxy_policy(
+            host.router(),
+            colocated.policy(),
+            addr,
+            &launch.base_path,
+            launch.config_path.as_deref(),
+            commit_notify,
+        );
         let stop = shutdown.clone();
         let task = tokio::spawn(async move {
             serve_ui_with_drain(listener, app, stop)

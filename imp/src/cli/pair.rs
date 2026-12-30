@@ -34,8 +34,9 @@ pub const DEFAULT_PAIR_TTL_SECS: u64 = 300;
 /// Default poll interval for live TTY pairing-redemption confirmation.
 pub const DEFAULT_PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TAILSCALE_DNS_SUFFIXES: [&str; 2] = [".ts.net", ".beta.tailscale.net"];
-const VIRTUAL_IFACE_PREFIXES: [&str; 7] =
-    ["docker", "veth", "br-", "virbr", "cni", "flannel", "podman"];
+const VIRTUAL_IFACE_PREFIXES: [&str; 11] = [
+    "docker", "veth", "br-", "virbr", "cni", "flannel", "podman", "bridge", "utun", "awdl", "llw",
+];
 /// Exit code returned by `imp pair --cloud-bootstrap [--regenerate]` when an
 /// active owner device is already paired and `--add-device` was not supplied.
 pub const EXIT_OWNER_ALREADY_PAIRED: i32 = 4;
@@ -316,6 +317,14 @@ fn classify_ipv6(ip: Ipv6Addr) -> PairHostKind {
     }
 }
 
+/// Classifies an IP address using the same rules as iOS `ServerURL.swift`.
+pub fn classify_pair_ip(ip: std::net::IpAddr) -> PairHostKind {
+    match ip {
+        std::net::IpAddr::V4(v4) => classify_ipv4(v4),
+        std::net::IpAddr::V6(v6) => classify_ipv6(v6),
+    }
+}
+
 fn has_valid_subdomain_suffix(host: &str, suffix: &str) -> bool {
     host.strip_suffix(suffix)
         .is_some_and(|prefix| !prefix.is_empty() && prefix.split('.').all(|l| !l.is_empty()))
@@ -496,6 +505,28 @@ fn find_exec_in(path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
         .find(|cand| crate::cli::setup::is_executable_file(cand))
 }
 
+fn find_net_exec(path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    if let Some(found) = find_exec_in(path_var, name) {
+        return Some(found);
+    }
+    // macOS LaunchAgents and minimal systemd units often include `/usr/bin` or `/bin`
+    // without `/sbin` or `/usr/sbin` (where `ifconfig` / `ip` live). Only check those
+    // fallback dirs when `PATH` already includes a standard bin dir so hermetic
+    // empty/stub `PATH`s stay isolated.
+    let has_std_bin = path_var.is_some_and(|p| {
+        std::env::split_paths(p).any(|d| d == Path::new("/usr/bin") || d == Path::new("/bin"))
+    });
+    if has_std_bin {
+        for dir in ["/usr/sbin", "/sbin"] {
+            let cand = Path::new(dir).join(name);
+            if crate::cli::setup::is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 /// Discovers local RFC 1918 LAN and Tailscale CGNAT IPv4 addresses using `ip` (Linux) or
 /// `ifconfig` (macOS) from `path_var` (zero `unsafe`, zero network packets).
 pub(crate) fn discover_host_ipv4s(
@@ -514,13 +545,13 @@ pub(crate) fn discover_host_ipv4s(
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     if platform == ServicePlatform::Linux {
-        if let Some(ip_bin) = find_exec_in(path_var, "ip") {
+        if let Some(ip_bin) = find_net_exec(path_var, "ip") {
             if let Some(text) = run(&ip_bin, &["-4", "-o", "addr", "show", "scope", "global"]) {
                 return parse_ip_addr_ipv4(&text);
             }
         }
     }
-    if let Some(ifconfig_bin) = find_exec_in(path_var, "ifconfig") {
+    if let Some(ifconfig_bin) = find_net_exec(path_var, "ifconfig") {
         if let Some(text) = run(&ifconfig_bin, &[]) {
             return parse_ifconfig_ipv4(&text);
         }
@@ -1001,8 +1032,18 @@ struct PairConfigEndpointHints {
     ui_bind: Option<String>,
     ui_port: u16,
     ui_base_path: String,
+    ui_device_auth: bool,
     store_http_bind_host: Option<String>,
     store_http_target: Option<(u16, String)>,
+}
+
+/// Bound listener metadata for a live `imp ui` server (used by both the
+/// colocated/supervised UI proxy and `imp pair` when `supervise.sock` is live).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveUiEndpoint {
+    pub bind_host: String,
+    pub port: u16,
+    pub base_path: String,
 }
 
 fn parse_bind_host_port(raw: &str) -> Option<(String, u16)> {
@@ -1073,6 +1114,7 @@ fn read_pair_endpoint_hints(cfg_path: Option<&Path>) -> Result<PairConfigEndpoin
         ui_bind: None,
         ui_port: DEFAULT_LOCAL_PORT,
         ui_base_path: String::new(),
+        ui_device_auth: true,
         store_http_bind_host: None,
         store_http_target: None,
     };
@@ -1120,6 +1162,17 @@ fn read_pair_endpoint_hints(cfg_path: Option<&Path>) -> Result<PairConfigEndpoin
         }
     }
     hints.ui_bind = opt_str(ui_tbl, "bind", "ui")?;
+    let opt_bool = |key: &str| -> Result<Option<bool>, String> {
+        match ui_tbl.and_then(|t| t.get(key)) {
+            None => Ok(None),
+            Some(v) => v
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| format!("invalid [ui].{key} in {}: expected boolean", path.display())),
+        }
+    };
+    let allow_unauth = opt_bool("allow_unauthenticated")?.unwrap_or(false);
+    hints.ui_device_auth = opt_bool("device_auth")?.unwrap_or(!allow_unauth);
     if let Some(bp) = opt_str(ui_tbl, "base_path", "ui")? {
         hints.ui_base_path = normalize_ui_base_path(&bp)?;
     }
@@ -1136,16 +1189,94 @@ fn read_pair_endpoint_hints(cfg_path: Option<&Path>) -> Result<PairConfigEndpoin
     Ok(hints)
 }
 
+/// Reads the highest-priority validated `public_url` (`[store.http].public_url` >
+/// `[ui].public_url`, preferring non-loopback over loopback).
+pub(crate) fn read_configured_pair_public_url(
+    cfg_path: Option<&Path>,
+) -> Result<Option<String>, String> {
+    read_pair_endpoint_hints(cfg_path).map(|h| h.public_url)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn probe_live_supervisor_ui_endpoint(
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+) -> Option<LiveUiEndpoint> {
+    let layout = crate::supervise::SuperviseLayout::resolve(cfg, store, None, None).ok()?;
+    if !layout.supervise_sock.exists() {
+        return None;
+    }
+    let resp = tokio::time::timeout(
+        Duration::from_millis(500),
+        crate::supervise::send_supervise_request(
+            &layout.supervise_sock,
+            &crate::supervise::SuperviseRequest::Status,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.ok {
+        return None;
+    }
+    let ui_url = resp.ui_url.as_deref()?;
+    let parsed = reqwest::Url::parse(ui_url).ok()?;
+    let port = parsed.port_or_known_default().filter(|&p| p > 0)?;
+    let bind_host = resp
+        .ui_bind
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| parsed.host_str().map(str::to_string))?;
+    Some(LiveUiEndpoint {
+        bind_host,
+        port,
+        base_path: String::new(),
+    })
+}
+
+#[cfg(not(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+)))]
+async fn probe_live_supervisor_ui_endpoint(
+    _cfg: Option<&Path>,
+    _store: Option<&Path>,
+) -> Option<LiveUiEndpoint> {
+    None
+}
+
 /// Resolves the pairing base URL when `--url` is omitted:
 /// non-loopback `[store.http].public_url` > non-loopback `[ui].public_url` > active read-only
 /// `tailscale serve` HTTPS URL (`RemoteAccessState::Active` only, `<= 2 s` total budget,
-/// including macOS `Tailscale.app` fallback) > LAN URL from a LAN- or wildcard-bound
-/// `[ui].bind` / `[store.http].bind` > configured loopback `public_url` (or `None` so
-/// [`UiBackend`] uses local loopback).
-async fn resolve_auto_pair_endpoint(
+/// including macOS `Tailscale.app` fallback) > validated non-loopback `request_origin` >
+/// LAN URL from a LAN- or wildcard-bound UI listener (defaulting omitted `[ui].bind` to
+/// `0.0.0.0` when `device_auth` is enabled and no live supervisor overrides it) >
+/// configured loopback `public_url` (or `None` for local loopback fallback).
+pub(crate) async fn resolve_auto_pair_endpoint_for_ui(
     cfg_path: Option<&Path>,
+    live_ui: Option<&LiveUiEndpoint>,
+    request_origin: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), String> {
-    let hints = read_pair_endpoint_hints(cfg_path)?;
+    let mut hints = read_pair_endpoint_hints(cfg_path)?;
+    if let Some(live) = live_ui {
+        hints.ui_bind = Some(live.bind_host.clone());
+        if live.port > 0 {
+            hints.ui_port = live.port;
+        }
+        hints.ui_base_path = live.base_path.clone();
+        hints.store_http_bind_host = None;
+        hints.store_http_target = None;
+    } else if hints.ui_bind.is_none() && hints.ui_device_auth {
+        hints.ui_bind = Some(crate::default_config::DEFAULT_UI_LAN_BIND.to_string());
+    }
     let mut loopback_configured = None;
     if let Some(ref configured) = hints.public_url {
         let (norm, kind) = validate_pairing_base_url(configured)?;
@@ -1206,7 +1337,27 @@ async fn resolve_auto_pair_endpoint(
             RemoteAccessState::Off | RemoteAccessState::CertPending => {}
         }
     }
-    if let Some(lan_url) = resolve_bound_lan_url(&hints, discover_current_host_ipv4s) {
+    if let Some(origin) = request_origin.map(str::trim).filter(|s| !s.is_empty()) {
+        let cand = format!("{}{}", origin.trim_end_matches('/'), hints.ui_base_path);
+        if let Ok((norm, kind)) = validate_pairing_base_url(&cand) {
+            if kind != PairHostKind::Loopback {
+                return Ok((Some(norm), None));
+            }
+        }
+    }
+    let needs_discovery = hints.ui_bind.as_deref().is_some_and(is_unspecified_host)
+        || hints
+            .store_http_bind_host
+            .as_deref()
+            .is_some_and(is_unspecified_host);
+    let pre_discovered = if needs_discovery {
+        tokio::task::spawn_blocking(discover_current_host_ipv4s)
+            .await
+            .unwrap_or_default()
+    } else {
+        DiscoveredHostIps::default()
+    };
+    if let Some(lan_url) = resolve_bound_lan_url(&hints, move || pre_discovered) {
         return Ok((Some(lan_url), None));
     }
     Ok((loopback_configured, None))
@@ -1233,7 +1384,19 @@ pub(crate) async fn create_render_and_maybe_wait_pairing(
         .filter(|s| !s.is_empty())
     {
         Some(raw) => (Some(validate_pairing_base_url(raw)?.0), None),
-        None => resolve_auto_pair_endpoint(cfg_path.as_deref()).await?,
+        None => {
+            let live_ui = probe_live_supervisor_ui_endpoint(opts.cfg, opts.store).await;
+            let (resolved, tailnet) =
+                resolve_auto_pair_endpoint_for_ui(cfg_path.as_deref(), live_ui.as_ref(), None)
+                    .await?;
+            let resolved = resolved.or_else(|| {
+                live_ui.as_ref().map(|l| {
+                    let host = if l.bind_host.contains(':') { "[::1]" } else { "127.0.0.1" };
+                    format!("http://{host}:{}{}", l.port, l.base_path)
+                })
+            });
+            (resolved, tailnet)
+        }
     };
     let prior_ids: BTreeSet<String> = if caps.is_tty && !as_json && !no_wait {
         ui.pair_list(cfg_path.as_deref(), &store_paths)
@@ -2215,6 +2378,7 @@ utun4: flags=8051<UP,POINTOPOINT>\n\
                 ui_bind: ui_bind.map(str::to_string),
                 ui_port: 7742,
                 ui_base_path: "/imp".into(),
+                ui_device_auth: true,
                 store_http_bind_host: sh_bind.map(|(h, _, _)| h.to_string()),
                 store_http_target: sh_bind.map(|(_, p, bp)| (p, bp.to_string())),
             }

@@ -631,19 +631,43 @@ async fn imp_up_detach_exits_after_ready_and_honors_existing_config_without_clob
 }
 
 #[test]
-fn supervise_runner_rejects_non_loopback_bind() {
+fn supervise_runner_rejects_non_loopback_bind_without_device_auth() {
     let tmp = TempDir::new().expect("tempdir");
     let cfg_path = tmp.path().join("config.toml");
+    for body in [
+        "[ui]\nbind = \"0.0.0.0\"\ndevice_auth = false\n",
+        "[ui]\nbind = \"0.0.0.0\"\nallow_unauthenticated = true\n",
+    ] {
+        fs::write(&cfg_path, body).unwrap();
+        let err = impromptu::supervise::SuperviseRunner::from_args(
+            &UpArgs::default(),
+            Some(&cfg_path),
+            None,
+            impromptu::OutputFormat::Text,
+        )
+        .err()
+        .expect("non-loopback bind without device_auth must be rejected");
+        assert!(err.contains("non-loopback"), "unexpected err: {err}");
+        assert!(err.contains("device_auth"), "unexpected err: {err}");
+    }
+    // With default `device_auth = true`, `0.0.0.0` is allowed, and `--localhost-only` overrides to `127.0.0.1`.
     fs::write(&cfg_path, "[ui]\nbind = \"0.0.0.0\"\n").unwrap();
-    let err = impromptu::supervise::SuperviseRunner::from_args(
+    let ok = impromptu::supervise::SuperviseRunner::from_args(
         &UpArgs::default(),
         Some(&cfg_path),
         None,
         impromptu::OutputFormat::Text,
     )
-    .err()
-    .expect("non-loopback bind must be rejected");
-    assert!(err.contains("non-loopback"), "unexpected err: {err}");
+    .expect("device-auth-gated 0.0.0.0 bind allowed");
+    assert_eq!(ok.layout.ui_bind, "0.0.0.0");
+    let lo = impromptu::supervise::SuperviseRunner::from_args(
+        &UpArgs { localhost_only: true, ..Default::default() },
+        Some(&cfg_path),
+        None,
+        impromptu::OutputFormat::Text,
+    )
+    .expect("--localhost-only allowed");
+    assert_eq!(lo.layout.ui_bind, "127.0.0.1");
 }
 
 fn spawn_imp_up_ready(
@@ -1899,9 +1923,9 @@ async fn imp_up_detach_restarts_running_supervisor_applies_config_and_preserves_
     assert!(std::net::TcpStream::connect(("127.0.0.1", foreign_port)).is_ok());
     drop(foreign);
 
-    fs::write(&cfg_path, "[ui]\nbind = \"0.0.0.0\"\n").unwrap();
+    fs::write(&cfg_path, "[ui]\nbind = \"0.0.0.0\"\ndevice_auth = false\n").unwrap();
     let bad_cfg = mk().args(["up", "--detach"]).output().unwrap();
-    assert!(!bad_cfg.status.success(), "non-loopback config must fail before stopping");
+    assert!(!bad_cfg.status.success(), "non-loopback config without device_auth must fail before stopping");
     fs::write(&cfg_path, &cfg_v1).unwrap();
 
     let st_same = send_supervise_request(&sock, &SuperviseRequest::Status).await.unwrap();
@@ -2042,7 +2066,7 @@ async fn imp_up_recovers_from_stale_socket_and_rejects_foreign_port_and_non_sock
     assert!(!busy.status.success());
     let busy_err = String::from_utf8_lossy(&busy.stderr);
     assert!(
-        busy_err.contains(&format!("127.0.0.1:{foreign_port} is already in use")),
+        busy_err.contains(&format!("0.0.0.0:{foreign_port} is already in use")),
         "unexpected stderr: {busy_err}"
     );
     assert!(std::net::TcpStream::connect(("127.0.0.1", foreign_port)).is_ok());
@@ -2095,4 +2119,201 @@ async fn imp_up_recovers_from_stale_socket_and_rejects_foreign_port_and_non_sock
     let down = mk().args(["down", "--json"]).output().unwrap();
     assert!(down.status.success(), "{}", String::from_utf8_lossy(&down.stderr));
     assert!(!common::is_pid_alive(sup_pid));
+}
+
+#[tokio::test]
+async fn imp_up_default_lan_bind_and_pairing_never_leaks_store_port() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("cfg");
+    let state_home = tmp.path().join("state");
+    let data_home = tmp.path().join("data");
+    let stub_bin = tmp.path().join("bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    for (name, script) in [
+        (
+            "ip",
+            "#!/bin/sh\nprintf '2: wlan0 inet 192.168.1.42/24 scope global wlan0\\n'\n",
+        ),
+        (
+            "ifconfig",
+            "#!/bin/sh\nprintf 'en0: flags=8863<UP>\\n\\tinet 192.168.1.42 netmask 0xffffff00\\n'\n",
+        ),
+    ] {
+        let p = stub_bin.join(name);
+        fs::write(&p, script).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let imp_bin = common::find_imp_binary();
+    let _guard = IsolatedDownGuard {
+        imp_bin: imp_bin.clone(),
+        home: home.clone(),
+        cfg_home: cfg_home.clone(),
+        state_home: state_home.clone(),
+        data_home: data_home.clone(),
+    };
+    let mk = || {
+        let mut cmd = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home);
+        cmd.env_remove("IMP_SUPERVISE_DETACHED")
+            .env("PATH", &stub_bin)
+            .stdin(Stdio::null());
+        cmd
+    };
+    let client = http_client();
+
+    // 1. Fresh zero-config `imp up` defaults to device-auth-gated `0.0.0.0`,
+    //    never leaks the ephemeral `imp state` port, and mints LAN pairing URLs
+    //    in both `POST /stores/primary/api/auth/pair/start` and `imp pair`.
+    let up = mk().args(["up", "--detach", "--port", "0", "--json"]).output().unwrap();
+    assert!(up.status.success(), "up failed: {}", String::from_utf8_lossy(&up.stderr));
+    let ready: Value = serde_json::from_slice(&up.stdout).unwrap();
+    assert_eq!(ready["ui_bind"].as_str(), Some("0.0.0.0"), "ready={ready}");
+    let ui_url = ready["ui_url"].as_str().unwrap().to_string();
+    let store_url = ready["store_url"].as_str().unwrap().to_string();
+    let ui_port = reqwest::Url::parse(&ui_url).unwrap().port().unwrap();
+    let store_port = reqwest::Url::parse(&store_url).unwrap().port().unwrap();
+    assert_ne!(ui_port, store_port);
+    let assert_no_store_port = |body: &str, port: u16, label: &str| {
+        assert!(
+            !body.contains(&format!(":{port}"))
+                && !body.contains(&format!("%3A{port}"))
+                && !body.contains(&format!("--port {port}")),
+            "{label} leaked store port {port}: {body}"
+        );
+    };
+    let lan_host = format!("192.168.1.42:{ui_port}");
+    let lan_url = format!("http://{lan_host}");
+    let lan_url_enc = format!("http%3A%2F%2F192.168.1.42%3A{ui_port}");
+
+    // Unauthenticated request targeting the LAN Host NEVER receives auto_bearer (401).
+    let unauth_lan = client
+        .get(format!("{ui_url}/stores/primary/api/auth/devices"))
+        .header("Host", &lan_host)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_lan.status(), StatusCode::UNAUTHORIZED);
+
+    // Local desktop browser clicking "Pair a device" via /stores/primary/api/auth/pair/start
+    // gets a phone-scannable LAN QR targeting `ui_port`, NEVER `store_port`.
+    let pair_resp = client
+        .post(format!("{ui_url}/stores/primary/api/auth/pair/start"))
+        .header("Origin", &ui_url)
+        .json(&serde_json::json!({ "scope": "owner", "label": "Phone" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair_resp.status(), StatusCode::OK);
+    let pair_body = pair_resp.text().await.unwrap();
+    assert_no_store_port(&pair_body, store_port, "pair/start");
+    let pair_v: Value = serde_json::from_str(&pair_body).unwrap();
+    let qr_uri = pair_v["qr_uri"].as_str().expect("qr_uri");
+    assert!(qr_uri.contains(&format!("url={lan_url_enc}")), "got qr_uri={qr_uri}");
+    assert!(pair_v["web_pair_url"].is_null(), "got {pair_v}");
+
+    // Redeeming the minted code over the LAN Host sets a cookie WITHOUT `; Secure`
+    // (so WKWebView / mobile Safari accepts it over cleartext LAN HTTP) and authenticates.
+    let qr_code = pair_v["qr_code"].as_str().expect("qr_code");
+    let redeem = client
+        .post(format!("{ui_url}/stores/primary/api/auth/pair/web"))
+        .header("Host", &lan_host)
+        .header("Origin", &lan_url)
+        .json(&serde_json::json!({
+            "code": qr_code,
+            "device_label": "Test iPhone",
+            "platform": "ios",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeem.status(), StatusCode::OK);
+    let set_cookies: Vec<String> = redeem
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    assert!(!set_cookies.is_empty(), "expected Set-Cookie");
+    for sc in &set_cookies {
+        assert!(!sc.to_ascii_lowercase().contains("; secure"), "unexpected Secure on LAN: {sc}");
+    }
+    let cookie_hdr = set_cookies
+        .iter()
+        .map(|sc| sc.split(';').next().unwrap())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let authed_lan = client
+        .get(format!("{ui_url}/stores/primary/api/auth/devices"))
+        .header("Host", &lan_host)
+        .header("Cookie", &cookie_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed_lan.status(), StatusCode::OK);
+
+    // `/api/auth/remote-access` and `/config.json` never leak `store_port`.
+    let ra_resp = client
+        .get(format!("{ui_url}/stores/primary/api/auth/remote-access"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ra_resp.status(), StatusCode::OK);
+    let ra_body = ra_resp.text().await.unwrap();
+    assert_no_store_port(&ra_body, store_port, "remote-access");
+    let cfg_json = client.get(format!("{ui_url}/config.json")).send().await.unwrap().text().await.unwrap();
+    assert_no_store_port(&cfg_json, store_port, "config.json");
+
+    // `imp pair --json` reads the live supervisor endpoint and mints the same LAN `ui_port` URL.
+    let cli_pair = mk().args(["pair", "--json"]).output().unwrap();
+    assert!(cli_pair.status.success(), "pair failed: {}", String::from_utf8_lossy(&cli_pair.stderr));
+    let cli_pair_s = String::from_utf8_lossy(&cli_pair.stdout);
+    assert_no_store_port(&cli_pair_s, store_port, "imp pair");
+    assert!(cli_pair_s.contains(&lan_url_enc), "expected {lan_url_enc} in {cli_pair_s}");
+
+    assert!(mk().args(["down", "--json"]).output().unwrap().status.success());
+
+    // 2. `--localhost-only` binds `127.0.0.1` and still rewrites pair/start to `ui_port` (not `store_port`).
+    let up_lo = mk()
+        .args(["up", "--detach", "--port", "0", "--localhost-only", "--json"])
+        .output()
+        .unwrap();
+    assert!(up_lo.status.success(), "up_lo failed: {}", String::from_utf8_lossy(&up_lo.stderr));
+    let ready_lo: Value = serde_json::from_slice(&up_lo.stdout).unwrap();
+    assert_eq!(ready_lo["ui_bind"].as_str(), Some("127.0.0.1"), "ready_lo={ready_lo}");
+    let lo_ui_url = ready_lo["ui_url"].as_str().unwrap().to_string();
+    let lo_store_port = reqwest::Url::parse(ready_lo["store_url"].as_str().unwrap())
+        .unwrap()
+        .port()
+        .unwrap();
+    let lo_pair_body = client
+        .post(format!("{lo_ui_url}/stores/primary/api/auth/pair/start"))
+        .header("Origin", &lo_ui_url)
+        .json(&serde_json::json!({ "scope": "owner" }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_no_store_port(&lo_pair_body, lo_store_port, "localhost-only pair/start");
+    assert!(lo_pair_body.contains(&format!("{lo_ui_url}/pair#code=")), "got {lo_pair_body}");
+    assert!(mk().args(["down", "--json"]).output().unwrap().status.success());
+
+    // 3. `device_auth = false` defaults to loopback `127.0.0.1`, and explicit `bind = "0.0.0.0"`
+    //    with `device_auth = false` fails closed.
+    let cfg_path = cfg_home.join("impromptu/config.toml");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(&cfg_path, "[ui]\ndevice_auth = false\n").unwrap();
+    let up_off = mk().args(["up", "--detach", "--port", "0", "--json"]).output().unwrap();
+    assert!(up_off.status.success(), "up_off failed: {}", String::from_utf8_lossy(&up_off.stderr));
+    let ready_off: Value = serde_json::from_slice(&up_off.stdout).unwrap();
+    assert_eq!(ready_off["ui_bind"].as_str(), Some("127.0.0.1"), "ready_off={ready_off}");
+    assert!(mk().args(["down", "--json"]).output().unwrap().status.success());
+
+    fs::write(&cfg_path, "[ui]\nbind = \"0.0.0.0\"\ndevice_auth = false\n").unwrap();
+    let up_bad = mk().args(["up", "--detach", "--port", "0", "--json"]).output().unwrap();
+    assert!(!up_bad.status.success(), "0.0.0.0 with device_auth=false must fail closed");
+    let bad_err = String::from_utf8_lossy(&up_bad.stderr);
+    assert!(bad_err.contains("device_auth"), "expected device_auth error, got: {bad_err}");
 }

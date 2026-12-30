@@ -67,19 +67,22 @@ pub struct UpArgs {
     /// Detach into the background once the triad reaches `/readyz == 200`.
     #[arg(short = 'd', long, conflicts_with = "supervised")]
     pub detach: bool,
-    /// Local loopback TCP port for the web UI (defaults to [ui].port or 7700; 0 picks an ephemeral port).
+    /// TCP port for the web UI (defaults to [ui].port or 7700; 0 picks an ephemeral port).
     #[arg(long, value_name = "PORT")]
     pub port: Option<u16>,
+    /// Restrict the web UI listener to loopback (`127.0.0.1`) instead of allowing LAN/Tailscale access.
+    #[arg(long = "localhost-only", conflicts_with = "service")]
+    pub localhost_only: bool,
     /// Override supervisor state/data directory (defaults to `$XDG_STATE_HOME/impromptu`).
     #[arg(long = "data-dir", value_name = "PATH")]
     pub data_dir: Option<PathBuf>,
     /// Install/update and start the OS user background service (`systemd`/`launchd`).
     #[arg(long, conflicts_with_all = ["supervised", "detach"])]
     pub service: bool,
-    /// Expose the loopback web UI over private Tailscale HTTPS (`tailscale serve`).
+    /// Expose the web UI over private Tailscale HTTPS (`tailscale serve`).
     #[arg(long, conflicts_with = "no_tailscale")]
     pub tailscale: bool,
-    /// Skip automatic Tailscale HTTPS discovery and keep `imp up` localhost-only.
+    /// Skip automatic Tailscale HTTPS discovery.
     #[arg(long = "no-tailscale", conflicts_with = "tailscale")]
     pub no_tailscale: bool,
     /// Tailscale Serve HTTPS port used with `--tailscale` (defaults to 443).
@@ -795,6 +798,8 @@ pub struct SuperviseResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_bind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_slot: Option<String>,
@@ -833,6 +838,7 @@ pub struct SupervisorStatusState {
     pub phase: String,
     pub started_at: Instant,
     pub ui_url: Option<String>,
+    pub ui_bind: Option<String>,
     pub store_url: Option<String>,
     pub active_slot: Option<String>,
     pub shutting_down: bool,
@@ -846,6 +852,7 @@ impl SupervisorStatusState {
             phase: "starting".to_string(),
             started_at: Instant::now(),
             ui_url: None,
+            ui_bind: None,
             store_url: None,
             active_slot,
             shutting_down: false,
@@ -981,6 +988,7 @@ async fn handle_supervise_conn(
                     supervisor_pid: Some(std::process::id()),
                     uptime_ms: Some(st.started_at.elapsed().as_millis() as u64),
                     ui_url: st.ui_url.clone(),
+                    ui_bind: st.ui_bind.clone(),
                     store_url: st.store_url.clone(),
                     active_slot: st.active_slot.clone(),
                     ready: Some(st.is_ready()),
@@ -1223,7 +1231,27 @@ pub struct SuperviseRunner {
     pub layout: SuperviseLayout,
     pub supervised: bool,
     pub detach: bool,
+    pub localhost_only: bool,
     pub output_format: OutputFormat,
+}
+
+/// Validates that a non-loopback `imp up` UI bind is strictly gated by
+/// `[ui].device_auth = true` so unauthenticated remote access is never exposed.
+pub(crate) fn validate_supervised_ui_bind(layout: &SuperviseLayout) -> Result<bool, String> {
+    if is_loopback_host(&layout.ui_bind) {
+        return Ok(false);
+    }
+    let auth_mode = crate::store_server::resolve_supervised_auth_mode(
+        layout.config_path.as_deref(),
+        &layout.config_dir,
+    )?;
+    if auth_mode.device_auth_dir.is_none() {
+        return Err(format!(
+            "refusing `imp up` bind on non-loopback '{}' without [ui].device_auth = true (enable device_auth, pass --localhost-only, or bind 127.0.0.1)",
+            layout.ui_bind
+        ));
+    }
+    Ok(true)
 }
 
 impl SuperviseRunner {
@@ -1233,22 +1261,21 @@ impl SuperviseRunner {
         explicit_store: Option<&Path>,
         output_format: OutputFormat,
     ) -> Result<Self, String> {
-        let layout = SuperviseLayout::resolve(
+        let mut layout = SuperviseLayout::resolve(
             explicit_config,
             explicit_store,
             args.data_dir.as_deref(),
             args.port,
         )?;
-        if !is_loopback_host(&layout.ui_bind) {
-            return Err(format!(
-                "refusing `imp up` quick-start bind on non-loopback '{}' (run `imp up --tailscale` or bind 127.0.0.1)",
-                layout.ui_bind
-            ));
+        if args.localhost_only {
+            layout.ui_bind = triad::loopback_bind_for(&layout.ui_bind).to_string();
         }
+        let _ = validate_supervised_ui_bind(&layout)?;
         Ok(Self {
             layout,
             supervised: args.supervised,
             detach: args.detach,
+            localhost_only: args.localhost_only,
             output_format,
         })
     }
@@ -1278,6 +1305,9 @@ impl SuperviseRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(sup_log));
+        if self.localhost_only && triad::binary_supports_lan_ui_bind(&exe) {
+            cmd.arg("--localhost-only");
+        }
 
         // `kill_on_drop = false` keeps PR_SET_PDEATHSIG unarmed so the detached
         // supervisor outlives this parent CLI process cleanly.
@@ -1433,6 +1463,10 @@ impl SuperviseRunner {
             triad.stop_all_reverse();
             return Err(e);
         }
+        let ui_bind = ui_proc
+            .bind_host
+            .clone()
+            .unwrap_or_else(|| self.layout.ui_bind.clone());
         ui_proc.ready = true;
         triad.ui = Some(ui_proc);
 
@@ -1459,6 +1493,7 @@ impl SuperviseRunner {
             }
             st.store_url = Some(store_url.clone());
             st.ui_url = Some(ui_url.clone());
+            st.ui_bind = Some(ui_bind);
             st.procs = triad.snapshots();
         }
         Ok((store_url, ui_url))
@@ -1495,12 +1530,19 @@ impl SuperviseRunner {
             .await;
         spinner.finish_clear();
 
-        let lead_snap = lock_or_recover(status_state).lead.clone();
+        let (lead_snap, active_ui_bind) = {
+            let st = lock_or_recover(status_state);
+            (
+                st.lead.clone(),
+                st.ui_bind.clone().unwrap_or_else(|| self.layout.ui_bind.clone()),
+            )
+        };
         let ready_json = json!({
             "event": "triad_ready",
             "supervised": self.supervised,
             "supervisor_pid": std::process::id(),
             "ui_url": ui_url,
+            "ui_bind": active_ui_bind,
             "store_url": store_url,
             "supervise_sock": self.layout.supervise_sock,
             "store_path": self.layout.store_path,
@@ -1745,9 +1787,16 @@ impl SuperviseRunner {
                             prev + 1,
                         )?;
                         wait_for_readyz(&format!("{new_ui_url}/readyz"), UI_READYZ_TIMEOUT, None, None).await?;
+                        let new_ui_bind = new_ui.bind_host.clone();
                         new_ui.ready = true;
                         triad.ui = Some(new_ui);
-                        lock_or_recover(status_state).ui_url = Some(new_ui_url);
+                        {
+                            let mut st = lock_or_recover(status_state);
+                            st.ui_url = Some(new_ui_url);
+                            if let Some(b) = new_ui_bind {
+                                st.ui_bind = Some(b);
+                            }
+                        }
                     }
                     if let Some((prev, st)) = check_child_exited(&mut triad.agent) {
                         if !record_restart_within_window(&mut agent_restarts) {

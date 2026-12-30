@@ -1262,6 +1262,46 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
       `impromptu://pair?v=1&url=${encodeURIComponent('https://studio.tail1234.ts.net/stores/work')}&code=${secret}&iid=${iid}`,
     );
 
+    // Root-mounted ephemeral loopback (supervised `imp state` on 127.0.0.1:52342, post-161648)
+    // is rewritten to the UI endpoint and never leaks the internal store port.
+    const rootEphemeralOffer = {
+      code: 'K7M4-P9Q2',
+      qr_code: secret,
+      web_pair_url: `http://127.0.0.1:52342/pair#code=${secret}`,
+      qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent('http://127.0.0.1:52342')}&code=${secret}&iid=${iid}`,
+      instance_id: iid,
+    };
+    const rewrittenRootLo = settings.resolveProxiedPairingUrls(rootEphemeralOffer, {
+      proxiedStorePath: '/stores/primary',
+      proxiedUseRoot: true,
+      connectUrl: 'http://127.0.0.1:7700',
+      browserOrigin: 'http://localhost:7700',
+    });
+    assert.equal(rewrittenRootLo.webPairUrl, `http://127.0.0.1:7700/pair#code=${secret}`);
+    assert.equal(
+      rewrittenRootLo.qrUri,
+      `impromptu://pair?v=1&url=${encodeURIComponent('http://127.0.0.1:7700')}&code=${secret}&iid=${iid}`,
+    );
+    const rewrittenRootLan = settings.resolveProxiedPairingUrls(rootEphemeralOffer, {
+      proxiedStorePath: '/stores/primary',
+      proxiedUseRoot: true,
+      connectUrl: 'http://192.168.1.42:7700',
+      browserOrigin: 'http://192.168.1.42:7700',
+    });
+    assert.equal(rewrittenRootLan.webPairUrl, null, 'must never keep leaked 127.0.0.1:52342 web_pair_url on LAN');
+    assert.equal(
+      rewrittenRootLan.qrUri,
+      `impromptu://pair?v=1&url=${encodeURIComponent('http://192.168.1.42:7700')}&code=${secret}&iid=${iid}`,
+    );
+    // Same-port loopback (127.0.0.1:7700 viewed from localhost:7700) stays verbatim.
+    assert.equal(
+      settings.resolveProxiedPairingUrls(
+        { qr_code: secret, web_pair_url: `http://127.0.0.1:7700/pair#code=${secret}`, qr_uri: null, instance_id: iid },
+        { proxiedStorePath: '/stores/primary', proxiedUseRoot: true, connectUrl: 'http://localhost:7700', browserOrigin: 'http://localhost:7700' },
+      ).webPairUrl,
+      `http://127.0.0.1:7700/pair#code=${secret}`,
+    );
+
     // Same-origin loopback and non-loopback server URLs stay verbatim.
     const sameOriginUrl = `http://127.0.0.1:7700/stores/default/pair#code=${secret}`;
     assert.equal(

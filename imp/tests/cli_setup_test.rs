@@ -202,7 +202,10 @@ fn setup_init_dry_run_and_idempotent_zero_clobber() {
         parsed["store"]["path"].as_str(),
         Some(first.store_path.to_str().unwrap())
     );
-    assert_eq!(parsed["ui"]["bind"].as_str(), Some("127.0.0.1"));
+    assert!(
+        parsed["ui"].get("bind").is_none(),
+        "starter config omits [ui].bind so imp up defaults to device-auth-gated LAN/Tailscale"
+    );
     assert_eq!(parsed["ui"]["port"].as_integer(), Some(7788));
 
     // 3. Re-run with custom config + existing store.db NEVER clobbers either file.
@@ -1061,6 +1064,32 @@ fn setup_tailscale_preflight_diagnostics_and_loopback_bind_guard() {
     )
     .expect_err("non-loopback bind must fail");
     assert!(err_bind.contains("non-loopback"), "got: {err_bind}");
+    // Wildcard `[ui].bind = "0.0.0.0"` with explicit `device_auth = true` is allowed
+    // (targets loopback for Tailscale Serve), while specific LAN IP is still rejected.
+    let ok_wild_cfg = tmp.path().join("ok_wild.toml");
+    fs::write(
+        &ok_wild_cfg,
+        format!("[ui]\nbind = \"0.0.0.0\"\nport = {free_port}\ndevice_auth = true\n"),
+    )
+    .unwrap();
+    let dry_wild = setup_tailscale(
+        &env,
+        &TailscaleOpts { config: Some(ok_wild_cfg), dry_run: true, ..Default::default() },
+    )
+    .expect("device-auth-gated wildcard bind allowed for tailscale serve");
+    assert_eq!(dry_wild.target_url, format!("http://127.0.0.1:{free_port}"));
+    let lan_bind_cfg = tmp.path().join("lan_bind.toml");
+    fs::write(
+        &lan_bind_cfg,
+        format!("[ui]\nbind = \"192.168.1.42\"\nport = {free_port}\ndevice_auth = true\n"),
+    )
+    .unwrap();
+    let err_lan = setup_tailscale(
+        &env,
+        &TailscaleOpts { config: Some(lan_bind_cfg), ..Default::default() },
+    )
+    .expect_err("specific non-loopback LAN bind must fail");
+    assert!(err_lan.contains("non-loopback"), "got: {err_lan}");
 
     // 3. Detailed §5 states via stubbed `tailscale` (daemon stopped, AuthURL, expired key,
     //    Tailnet Lock unsigned, MagicDNS disabled, CertDomains disabled).

@@ -368,6 +368,8 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
             activeOfferSecret = `${activeOfferShort.replace('-', '')}cdpsecret${String(seq).padStart(5, '0')}`;
           }
           const offerBase = activeOfferBaseUrl ?? origin;
+          const offerIsLanHttp =
+            offerBase.startsWith('http://') && !offerBase.startsWith('http://127.0.0.1') && !offerBase.startsWith('http://localhost');
           const ttl = activeOfferTtlSecs;
           const now = Date.now();
           json(res, 200, {
@@ -375,7 +377,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
             code: activeOfferShort,
             qr_code: activeOfferSecret,
             qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent(offerBase)}&code=${activeOfferSecret}&iid=inst_cdp`,
-            web_pair_url: `${offerBase}/pair#code=${activeOfferSecret}`,
+            web_pair_url: offerIsLanHttp ? null : `${offerBase}/pair#code=${activeOfferSecret}`,
             instance_id: 'inst_cdp',
             principal: 'human:owner',
             scopes: [activeOfferScope],
@@ -1402,7 +1404,10 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
         title: string;
         code: string;
         uri: string;
+        serverUrl: string;
         scope: string;
+        reachBadge: string;
+        reachBadgeHidden: boolean;
         countdown: string;
         qrD: string;
         matchesFullUri: boolean;
@@ -1450,11 +1455,15 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
           if (x < 4 || y < 4 || x + w > dim - 4 || y >= dim - 4) quietOk = false;
         }
         const lb = dlg.querySelector('[data-part="pair-loopback-callout"]');
+        const rb = dlg.querySelector('[data-part="pair-reachability-badge"]');
         return {
           title: dlg.title || '',
           code: dlg.querySelector('[data-part="pair-code"]')?.textContent ?? '',
           uri,
+          serverUrl: srv,
           scope: dlg.querySelector('[data-part="pair-offer-scope"]')?.textContent ?? '',
+          reachBadge: rb?.textContent ?? '',
+          reachBadgeHidden: Boolean(rb?.hidden),
           countdown: dlg.querySelector('[data-part="pair-countdown"]')?.textContent ?? '',
           qrD,
           matchesFullUri: Boolean(fullM && sm.qrMatrixToSvgPath(fullM, 4) === qrD),
@@ -1514,6 +1523,8 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
         assert.ok(o.bgLum > 0.85 && o.rectLum > 0.85 && o.fgLum < 0.08 && o.contrast >= 12, `${vp.name}/${scheme}: contrast=${o.contrast}`);
         assert.equal(o.quietOk, true);
         assert.equal(o.loopbackHidden, true);
+        assert.equal(o.reachBadgeHidden, false);
+        assert.equal(o.reachBadge, 'Tailscale HTTPS');
         assert.equal(o.overflow, 0, `${vp.name}/${scheme}: 0px horizontal overflow`);
         assert.equal(o.csp, 0, `${vp.name}/${scheme}: 0 CSP violations`);
         assert.equal(o.inlineStyles, 0, `${vp.name}/${scheme}: 0 inline style attributes`);
@@ -1550,18 +1561,56 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
         assert.notEqual(third.qrD, second.qrD);
         assert.equal(third.matchesFullUri, true);
 
+        // Same-network LAN offer (web_pair_url: null, matching store_http) defaults to
+        // native impromptu:// QR, shows "Same-network LAN" badge, hides loopback warning,
+        // and toggles cleanly to http://<lan-ip>:7700/pair#code=... for mobile browsers.
+        activeOfferBaseUrl = 'http://192.168.1.42:7700';
+        await trustedClick('[data-action="pair-regenerate"]');
+        await waitFor(
+          `document.querySelector('[data-part="pair-body"]')?.dataset.pairState === "active" && document.querySelector('[data-part="pair-code"]')?.textContent !== ${JSON.stringify(third.code)}`,
+          'lan offer active',
+        );
+        for (const scheme of ['dark', 'light'] as const) {
+          await cdp.evalJs(`document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};`);
+          await sleep(80);
+          const lan = await readOffer();
+          assert.equal(
+            lan.uri,
+            `impromptu://pair?v=1&url=${encodeURIComponent('http://192.168.1.42:7700')}&code=${activeOfferSecret}&iid=inst_cdp`,
+          );
+          assert.equal(lan.serverUrl, 'http://192.168.1.42:7700');
+          assert.equal(lan.matchesFullUri, true);
+          assert.equal(lan.loopbackHidden, true);
+          assert.equal(lan.reachBadgeHidden, false);
+          assert.equal(lan.reachBadge, 'Same-network LAN');
+          assert.equal(lan.overflow, 0);
+          assert.equal(lan.csp, 0);
+          assert.equal(lan.inlineStyles, 0);
+          await saveShot(`pairing_mode_lan_d1440_${scheme}.png`);
+        }
+        await cdp.evalJs(`document.documentElement.dataset.scheme = 'dark';`);
+        await trustedClick('[data-part="pair-native-switch"] [data-part="control"]');
+        const lanWeb = await readOffer();
+        assert.equal(lanWeb.uri, `http://192.168.1.42:7700/pair#code=${activeOfferSecret}`);
+        assert.equal(lanWeb.serverUrl, 'http://192.168.1.42:7700');
+        assert.equal(lanWeb.matchesFullUri, true);
+        assert.equal(lanWeb.reachBadge, 'Same-network LAN');
+        assert.equal(lanWeb.loopbackHidden, true);
+        await saveShot('pairing_mode_lan_browser_d1440_dark.png');
+
         // Loopback-only server still shows QR + concise Tailscale/LAN callout.
         activeOfferBaseUrl = null;
         await cdp.evalJs(`document.documentElement.dataset.scheme = 'dark';`);
         await trustedClick('[data-action="pair-regenerate"]');
         await waitFor(
-          `document.querySelector('[data-part="pair-body"]')?.dataset.pairState === "active" && document.querySelector('[data-part="pair-code"]')?.textContent !== ${JSON.stringify(third.code)}`,
+          `document.querySelector('[data-part="pair-body"]')?.dataset.pairState === "active" && document.querySelector('[data-part="pair-code"]')?.textContent !== ${JSON.stringify(lanWeb.code)}`,
           'loopback offer active',
         );
         const lb = await readOffer();
         assert.equal(lb.uri, `${origin}/pair#code=${activeOfferSecret}`);
         assert.equal(lb.matchesFullUri, true);
         assert.equal(lb.loopbackHidden, false);
+        assert.equal(lb.reachBadgeHidden, true);
         assert.match(lb.loopbackText, /imp up --tailscale/);
         assert.match(lb.loopbackText, /LAN access/);
         assert.equal(lb.overflow, 0);

@@ -731,6 +731,7 @@ fn should_auto_enable_tailscale(
 ) -> bool {
     !args.tailscale
         && !args.no_tailscale
+        && !args.localhost_only
         && !args.dry_run
         && !args.init_only
         && !args.supervised
@@ -901,15 +902,33 @@ async fn maybe_prepare_first_run_and_tailscale(
         || (!layout.store_path.exists()
             && !super::setup_wizard::has_any_configured_provider(cfg_path));
     let want_bootstrap = should_bootstrap_starter_config(args, cfg_exists, &env_flags);
+    let want_migrate_bind = cfg_exists
+        && !args.dry_run
+        && !args.localhost_only
+        && !args.no_setup
+        && !env_flags.no_setup;
     let want_walkthrough =
         should_run_interactive_provider_setup(args, fmt, is_first_run, &env_flags);
     let want_auto_ts = should_auto_enable_tailscale(args, layout.ui_port, &env_flags);
-    if !want_bootstrap && !want_walkthrough && !want_auto_ts {
+    if !want_bootstrap && !want_migrate_bind && !want_walkthrough && !want_auto_ts {
         return Ok(false);
     }
 
-    let env = setup_env_with_ui(ui)?;
     let mut changed = false;
+    if want_migrate_bind && super::setup::migrate_legacy_starter_loopback_bind(cfg_path)? {
+        changed = true;
+        if fmt == OutputFormat::Text {
+            println!(
+                "[imp-setup] Removed legacy starter [ui].bind = \"127.0.0.1\" in {} so imp up allows device-auth-gated LAN & Tailscale access (set bind = \"127.0.0.1\" or pass --localhost-only to stay local).",
+                cfg_path.display()
+            );
+        }
+    }
+    if !want_bootstrap && !want_walkthrough && !want_auto_ts {
+        return Ok(changed);
+    }
+
+    let env = setup_env_with_ui(ui)?;
     let mut active_cfg_path = cfg_path.to_path_buf();
     let mut active_state_dir = layout.state_dir.clone();
 
@@ -1158,11 +1177,18 @@ pub async fn run_up_command(
                 let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
                 let was_live = probe_supervisor_status(&layout.supervise_sock).await.is_some();
                 if can_restart || !was_live {
-                    let _ = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+                    let runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+                    let allow_non_loopback =
+                        crate::supervise::validate_supervised_ui_bind(&runner.layout)?;
                     if can_restart {
-                        precheck_ui_port_before_restart(&layout).await?;
+                        precheck_ui_port_before_restart(&runner.layout).await?;
                     } else {
-                        ensure_ui_port_available(&layout.ui_bind, layout.ui_port).await?;
+                        ensure_ui_port_available(
+                            &runner.layout.ui_bind,
+                            runner.layout.ui_port,
+                            allow_non_loopback,
+                        )
+                        .await?;
                     }
                     // Harden `[ui]` auth and configure `tailscale serve` before stopping or
                     // spawning the triad so it boots with the hardened config (and non-auth
@@ -1199,7 +1225,7 @@ pub async fn run_up_command(
                             // gate on the old UI; restart cleanly onto the hardened config
                             // and retry once.
                             let stopped =
-                                prepare_restart_for_layout(&layout, cfg, store, fmt).await?;
+                                prepare_restart_for_layout(&runner.layout, cfg, store, fmt).await?;
                             if !stopped {
                                 return Err(err);
                             }
@@ -1222,7 +1248,8 @@ pub async fn run_up_command(
                     };
                     if !already_spawned {
                         if can_restart {
-                            let _ = prepare_restart_for_layout(&layout, cfg, store, fmt).await?;
+                            let _ =
+                                prepare_restart_for_layout(&runner.layout, cfg, store, fmt).await?;
                         }
                         spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
                     }
@@ -1279,14 +1306,21 @@ pub async fn run_up_command(
             return Ok(());
         }
         if !args.init_only && (can_restart || !already_live) {
-            let _ = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+            let runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+            let allow_non_loopback =
+                crate::supervise::validate_supervised_ui_bind(&runner.layout)?;
             if can_restart {
-                let _ = prepare_restart_for_layout(&layout, cfg, store, fmt).await?;
+                let _ = prepare_restart_for_layout(&runner.layout, cfg, store, fmt).await?;
             } else {
-                ensure_ui_port_available(&layout.ui_bind, layout.ui_port).await?;
+                ensure_ui_port_available(
+                    &runner.layout.ui_bind,
+                    runner.layout.ui_port,
+                    allow_non_loopback,
+                )
+                .await?;
             }
             let _ = maybe_prepare_first_run_and_tailscale(
-                args, &layout, cfg, store, https_port, fmt, ui,
+                args, &runner.layout, cfg, store, https_port, fmt, ui,
             )
             .await?;
             spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
@@ -1328,7 +1362,9 @@ pub async fn run_up_command(
     if can_restart {
         let _ = prepare_restart_for_layout(&runner.layout, cfg, store, fmt).await?;
     } else if !already_live {
-        ensure_ui_port_available(&runner.layout.ui_bind, runner.layout.ui_port).await?;
+        let allow_non_loopback = crate::supervise::validate_supervised_ui_bind(&runner.layout)?;
+        ensure_ui_port_available(&runner.layout.ui_bind, runner.layout.ui_port, allow_non_loopback)
+            .await?;
     }
     if (can_restart || !already_live)
         && maybe_prepare_first_run_and_tailscale(
@@ -1342,7 +1378,19 @@ pub async fn run_up_command(
         )
         .await?
     {
+        let prev_bind = runner.layout.ui_bind.clone();
+        let prev_port = runner.layout.ui_port;
         runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+        if runner.layout.ui_bind != prev_bind || runner.layout.ui_port != prev_port {
+            let allow_non_loopback =
+                crate::supervise::validate_supervised_ui_bind(&runner.layout)?;
+            ensure_ui_port_available(
+                &runner.layout.ui_bind,
+                runner.layout.ui_port,
+                allow_non_loopback,
+            )
+            .await?;
+        }
     }
     runner.run().await
 }
@@ -1677,12 +1725,16 @@ fn triad_unit_may_own_port(
     feature = "pkg-services",
     feature = "pkg-swarm",
 ))]
-async fn ensure_ui_port_available(bind: &str, port: u16) -> Result<(), String> {
+async fn ensure_ui_port_available(
+    bind: &str,
+    port: u16,
+    allow_non_loopback: bool,
+) -> Result<(), String> {
     if port == 0 {
         return Ok(());
     }
     let listen = format_listen_addr(bind, port);
-    let addrs = crate::resolve_static_bind_addrs(&listen, false).await?;
+    let addrs = crate::resolve_static_bind_addrs(&listen, allow_non_loopback).await?;
     match tokio::net::TcpListener::bind(addrs.as_slice()).await {
         Ok(listener) => {
             drop(listener);
@@ -1996,7 +2048,8 @@ async fn precheck_ui_port_before_restart(layout: &SuperviseLayout) -> Result<(),
     if !live_status_may_own_port(live_status.as_ref(), layout.ui_port)
         && !triad_unit_may_own_port(setup_env.as_ref(), &layout.state_dir, true, layout.ui_port)
     {
-        ensure_ui_port_available(&layout.ui_bind, layout.ui_port).await?;
+        let allow_non_loopback = crate::supervise::validate_supervised_ui_bind(layout)?;
+        ensure_ui_port_available(&layout.ui_bind, layout.ui_port, allow_non_loopback).await?;
     }
     Ok(())
 }
@@ -2034,7 +2087,8 @@ async fn prepare_restart_for_layout(
     )
     .await?;
     let _ = remove_stale_supervise_socket(&layout.supervise_sock).await?;
-    ensure_ui_port_available(&layout.ui_bind, layout.ui_port).await?;
+    let allow_non_loopback = crate::supervise::validate_supervised_ui_bind(layout)?;
+    ensure_ui_port_available(&layout.ui_bind, layout.ui_port, allow_non_loopback).await?;
     Ok(outcome.any_stopped())
 }
 
@@ -2060,7 +2114,13 @@ async fn prepare_restart_for_service(
     }
     let svc_sock = init.state_dir.join("run").join("supervise.sock");
     let resolved_layout = SuperviseLayout::resolve(cfg, store, None, port).ok();
-    let ui_bind = resolved_layout.as_ref().map_or("127.0.0.1", |l| l.ui_bind.as_str());
+    let (ui_bind, allow_non_loopback) = match resolved_layout.as_ref() {
+        Some(l) => (
+            l.ui_bind.as_str(),
+            crate::supervise::validate_supervised_ui_bind(l)?,
+        ),
+        None => ("127.0.0.1", false),
+    };
     // When `--state` points outside `XDG_STATE_HOME`, a detached `imp up --state ...` keeps
     // its socket in the default state dir while the service unit uses `store.parent()`.
     let alt_layout = resolved_layout
@@ -2082,7 +2142,7 @@ async fn prepare_restart_for_service(
             && !alt_owns_port
             && !triad_unit_may_own_port(Some(env), &init.state_dir, false, init.port)
         {
-            ensure_ui_port_available(ui_bind, init.port).await?;
+            ensure_ui_port_available(ui_bind, init.port, allow_non_loopback).await?;
         }
     }
 
@@ -2135,7 +2195,7 @@ async fn prepare_restart_for_service(
         }
     }
 
-    ensure_ui_port_available(ui_bind, init.port).await?;
+    ensure_ui_port_available(ui_bind, init.port, allow_non_loopback).await?;
     Ok(restarted)
 }
 
