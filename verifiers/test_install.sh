@@ -695,7 +695,9 @@ for ok_tag in ("v0.0.1", "v0.0.1577", "v0.1.0", "v1.2.3"):
     assert tag_pat.fullmatch(ok_tag), ok_tag
 for bad_tag in ("mobile-v0.0.1", "ios-1.0.0", "mobile-ui-latest", "v0.0.1-rc.1", "0.0.1", "v1.2"):
     assert not tag_pat.fullmatch(bad_tag), bad_tag
-assert "github.ref_name" in str(doc.get("concurrency", {}).get("group", ""))
+rel_conc = doc.get("concurrency", {})
+assert rel_conc.get("group") == "release-pipeline", f"unexpected release concurrency: {rel_conc!r}"
+assert rel_conc.get("cancel-in-progress") is False, f"release must not cancel in progress: {rel_conc!r}"
 inputs = triggers["workflow_dispatch"]["inputs"]
 assert set(inputs.keys()) == {"tag", "draft", "prerelease", "include_intel_macos"}, (
     f"unexpected inputs: {inputs.keys()}"
@@ -844,19 +846,24 @@ assert warm_inputs["include_intel_macos"]["type"] == "boolean"
 assert warm_inputs["include_intel_macos"]["required"] is False
 assert warm_inputs["include_intel_macos"]["default"] is False
 assert warm_doc.get("permissions") == {"contents": "read"}
+warm_conc = warm_doc.get("concurrency", {})
+assert warm_conc.get("group") == "release-cache-warm-${{ github.ref }}", (
+    f"unexpected cache-warm concurrency: {warm_conc!r}"
+)
+assert warm_conc.get("cancel-in-progress") is False
 warm_jobs = warm_doc["jobs"]
 assert set(warm_jobs.keys()) == {"prepare", "warm-server"}
 wprep = warm_jobs["prepare"]
 wsrv = warm_jobs["warm-server"]
 assert wprep["if"] == "github.ref == 'refs/heads/main'"
 assert wprep["permissions"] == {"contents": "read", "actions": "read"}
-assert wprep["concurrency"]["cancel-in-progress"] is True
+assert wprep["concurrency"]["cancel-in-progress"] is False
 wprep_upload = next(s for s in wprep["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
 assert wprep_upload.get("if") == "steps.plan.outputs.has_missing == 'true'"
 assert wsrv["needs"] == ["prepare"]
 assert wsrv["if"] == "github.ref == 'refs/heads/main' && needs.prepare.outputs.has_missing == 'true'"
 assert wsrv["permissions"] == {"contents": "read"}
-assert wsrv["concurrency"]["cancel-in-progress"] is True
+assert wsrv["concurrency"]["cancel-in-progress"] is False
 assert "${{ matrix.os }}" in wsrv["concurrency"]["group"]
 assert "${{ matrix.target }}" in wsrv["concurrency"]["group"]
 assert "${{ matrix.os }}" in wsrv["name"] and "${{ matrix.target }}" in wsrv["name"]
@@ -1641,16 +1648,17 @@ with tempfile.TemporaryDirectory(dir=tmp_root) as td:
     two_warm = all_warm[:2] + [{"ref": "refs/tags/v0.9.0", "key": render_rel_key(exp_3[2]["os"], exp_3[2]["target"])}]
     res, kv, _ = run_plan({"caches": two_warm})
     assert res.returncode == 0 and json.loads(kv["warm_matrix"]) == [exp_3[2]], (res.stderr, kv)
-    # Same-key in-flight warmer on push is NOT cancelled/duplicated; stale-key IS superseded;
-    # workflow_dispatch overrides same-key in-flight warmer.
+    # Same-key in-flight warmer on push is NOT duplicated across any active status;
+    # stale-key remains planned (queued behind active run); workflow_dispatch overrides.
     mac = exp_3[2]
-    same_active = {
-        "caches": all_warm[:2],
-        "runs_by_status": {"in_progress": [{"id": 42}, {"id": 99}]},
-        "jobs_by_run": {"99": [{"name": render_warm_name(mac["os"], mac["target"]), "status": "in_progress"}]},
-    }
-    res, kv, _ = run_plan(same_active, event="push")
-    assert res.returncode == 0 and kv == {"has_missing": "false", "warm_matrix": "[]"}, (res.stderr, kv)
+    for active_st in ("in_progress", "queued", "waiting", "pending", "requested"):
+        same_active = {
+            "caches": all_warm[:2],
+            "runs_by_status": {active_st: [{"id": 42}, {"id": 99}]},
+            "jobs_by_run": {"99": [{"name": render_warm_name(mac["os"], mac["target"]), "status": active_st}]},
+        }
+        res, kv, _ = run_plan(same_active, event="push")
+        assert res.returncode == 0 and kv == {"has_missing": "false", "warm_matrix": "[]"}, (active_st, res.stderr, kv)
     res, kv, _ = run_plan(same_active, event="workflow_dispatch")
     assert res.returncode == 0 and json.loads(kv["warm_matrix"]) == [mac], (res.stderr, kv)
     stale_active = {

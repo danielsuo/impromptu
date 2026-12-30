@@ -23,6 +23,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # At most 1 active cache-warm run + 1 newest pending follow-up per ref;
+  # never cancel a mid-flight macOS/Linux 3P Cargo cache build.
+  group: release-cache-warm-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -35,11 +41,10 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # Cancel superseded planning checks without killing an active warm-server
-    # job that is already building the exact same deps_hash after a version bump.
+    # Queue at most one pending planning check without cancelling an active run.
     concurrency:
       group: release-cache-warm-prepare-${{ github.ref }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     outputs:
       deps_hash: ${{ steps.lock.outputs.deps_hash }}
       rust_cachekey: ${{ steps.rust.outputs.cachekey }}
@@ -213,13 +218,15 @@ jobs:
               missing.append(cand)
 
           # Every release-version bump touches Cargo.toml without changing
-          # deps_hash. On push, avoid cancelling an in-flight warmer that is
+          # deps_hash. On push, avoid duplicating an in-flight warmer that is
           # already compiling the exact same (rust_key, deps_hash); stale-key
-          # warmers remain included and are cancelled by warm-server concurrency.
+          # warmers remain included and queue behind any active run via
+          # concurrency (cancel-in-progress: false).
           if missing and event_name == "push":
             seen_runs = set()
             active_jobs = set()
-            for status in ("in_progress", "queued"):
+            active_statuses = ("in_progress", "queued", "waiting", "pending", "requested")
+            for status in active_statuses:
               run_pages = gh_slurp(
                   f"repos/{repo}/actions/workflows/release-cache-warm.yml/runs"
                   f"?branch=main&status={status}&per_page=100"
@@ -233,7 +240,7 @@ jobs:
                   job_pages = gh_slurp(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100")
                   for jpage in job_pages:
                     for job in jpage.get("jobs", []):
-                      if job.get("status") in ("queued", "in_progress", "waiting"):
+                      if job.get("status") in active_statuses:
                         active_jobs.add(job.get("name"))
             filtered = []
             for cand in missing:
@@ -271,7 +278,7 @@ jobs:
       contents: read
     concurrency:
       group: release-cache-warm-${{ github.ref }}-${{ matrix.os }}-${{ matrix.target }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

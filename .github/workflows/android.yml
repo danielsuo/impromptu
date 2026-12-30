@@ -100,7 +100,10 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      group: android-build-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+      # 1 running + 1 pending coalescing for release-capable non-PR builds;
+      # check-only dispatches use a separate serialized group so they cannot
+      # evict a pending main Play Internal build.
+      group: android-build-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || (github.event_name == 'workflow_dispatch' && !inputs.upload_play_internal && !startsWith(github.ref, 'refs/tags/mobile-v') && 'dispatch-check') || 'main' }}
       cancel-in-progress: false
     outputs:
       has_gradlew: ${{ steps.android_build.outputs.has_gradlew }}

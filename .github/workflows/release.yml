@@ -30,7 +30,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  # Serialize all release tag pushes and manual workflow_dispatch runs (at most
+  # 1 running + 1 newest pending follow-up); never cancel an active release.
+  group: release-pipeline
   cancel-in-progress: false
 
 env:

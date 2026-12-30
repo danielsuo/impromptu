@@ -124,7 +124,9 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      group: ui-bundle-build-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || 'channel' }}
+      # Keep non-deploying manual dispatches in a separate serialized group so
+      # they cannot evict a pending main OTA bundle deploy.
+      group: ui-bundle-build-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || (github.event_name == 'workflow_dispatch' && !inputs.deploy_pages && 'dispatch-check') || 'channel' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
