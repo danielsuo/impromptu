@@ -8,6 +8,7 @@ import {
   defineDecisionCard,
   isCanonicalDecision,
   normalizeDecisionText,
+  projectCanonicalDecisionNode,
   renderCanonicalDecisionCard,
   toggleDecisionSnoozeMenu,
 } from '@imp/components/decision_card';
@@ -1371,42 +1372,84 @@ export async function fetchTaskCanonicalDecision(
   signal: AbortSignal,
 ): Promise<WorkCanonInboxHit | null | undefined> {
   const directNodes = await fetchPendingInboxNodesDirect(client, storeId, signal);
-  let items: readonly unknown[];
+  type InboxEntry = {
+    readonly id: string;
+    readonly owner: string;
+    readonly tags: readonly string[];
+    readonly body: Readonly<Record<string, unknown>>;
+    readonly version: number | undefined;
+    readonly outEdges: readonly { readonly kind: string; readonly dst: string }[];
+  };
+  let entries: InboxEntry[];
   if (directNodes !== null) {
-    items = directNodes.map((n) => ({
-      ...n.body,
+    entries = directNodes.map((n) => ({
       id: n.id,
-      node_version: n.version,
+      owner: n.owner,
+      tags: n.tags,
+      body: n.body,
+      version: Number.isInteger(n.version) && n.version >= 0 ? n.version : undefined,
+      outEdges: n.outEdges,
     }));
   } else {
     const r = await client.fetch(buildTasksMutationUrl('/api/inbox?status=pending&limit=100', storeId), { signal });
     if (!r.ok) return undefined;
     const body: unknown = await r.json();
     if (!isObjRec(body) || !Array.isArray(body['items'])) return undefined;
-    items = body['items'];
+    entries = [];
+    for (const it of body['items']) {
+      if (!isObjRec(it)) continue;
+      const nv = it['node_version'];
+      const inboxFor = Array.isArray(it['inbox_for'])
+        ? it['inbox_for'].map(trimOpt).filter(Boolean).map((dst) => ({ kind: 'inbox_for', dst }))
+        : [];
+      entries.push({
+        id: trimOpt(it['id']),
+        owner: trimOpt(it['owner']),
+        tags: Array.isArray(it['tags']) ? it['tags'].filter((t): t is string => typeof t === 'string') : [],
+        body: it,
+        version: typeof nv === 'number' && Number.isInteger(nv) && nv >= 0 ? nv : undefined,
+        outEdges: inboxFor,
+      });
+    }
   }
+  const bareTaskId = normalizeTaskRefId(taskId) ?? '';
   let hit: WorkCanonInboxHit | null = null;
-  for (const it of items) {
-    if (!isObjRec(it) || !isObjRec(it['decision_packet'])) continue;
-    const id = trimOpt(it['id']), tr = trimOpt(it['target_ref']);
-    if (!((inboxId && id === inboxId) || tr === taskId || tr === `node:${taskId}`)) continue;
+  let hitRank = 0;
+  for (const en of entries) {
+    const it = en.body;
+    if (!isObjRec(it['decision_packet'])) continue;
+    const id = trimOpt(en.id);
+    if (!id) continue;
+    const meta = isObjRec(it['metadata']) ? it['metadata'] : null;
+    const grantTaskId = isObjRec(meta?.['policy_grant']) ? normalizeTaskRefId(meta['policy_grant']['task_id']) : null;
+    const byInboxId = Boolean(inboxId && id === inboxId);
+    const byTarget = Boolean(bareTaskId && normalizeTaskRefId(it['target_ref']) === bareTaskId);
+    const byEdge = Boolean(bareTaskId && en.outEdges.some((e) => e.kind === 'inbox_for' && normalizeTaskRefId(e.dst) === bareTaskId));
+    const byGrant = Boolean(bareTaskId && grantTaskId === bareTaskId);
+    const rank = byInboxId ? 4 : byTarget ? 3 : byEdge ? 2 : byGrant ? 1 : 0;
+    if (rank === 0 || rank < hitRank) continue;
     const st = trimOpt(it['status']).toLowerCase();
     if (st && st !== 'pending') continue;
     const ds = trimOpt(it['decision_status']).toLowerCase();
     if (ds !== 'open' && ds !== 'clarifying') continue;
+    const snzRaw = it['snoozed_until_ms'];
+    const snz = typeof snzRaw === 'number' && Number.isFinite(snzRaw) ? snzRaw : 0;
+    const projected = projectCanonicalDecisionNode(
+      { id, owner: en.owner, tags: en.tags, body: it, version: en.version ?? 0, outEdges: en.outEdges },
+      snz,
+    );
+    if (!projected) continue;
     const pkt = it['decision_packet'];
-    const cand = {
-      ...pkt,
-      decision_id: id,
-      decision_status: ds,
-      evidence: Array.isArray(pkt['evidence']) ? pkt['evidence'] : [],
-      clarifications: Array.isArray(it['clarifications']) ? it['clarifications'] : [],
-      ...(typeof it['snoozed_until_ms'] === 'number' ? { snoozed_until_ms: it['snoozed_until_ms'] } : {}),
+    const { policy_grant: _ignoredPktGrant, ...pktRest } = pkt;
+    const cand: CanonicalDecisionData = {
+      ...pktRest,
+      ...projected,
+      ...(typeof snzRaw === 'number' ? { snoozed_until_ms: snzRaw } : {}),
     };
     if (isCanonicalDecision(cand)) {
-      const nv = it['node_version'];
-      hit = { data: cand, ...(typeof nv === 'number' && Number.isInteger(nv) && nv >= 0 ? { version: nv } : {}) };
-      if (inboxId && id === inboxId) break;
+      hit = { data: cand, ...(en.version !== undefined ? { version: en.version } : {}) };
+      hitRank = rank;
+      if (byInboxId) break;
     }
   }
   return hit;
@@ -1449,7 +1492,7 @@ export interface WorkDrawerTopInput {
   readonly onRetry: () => void;
   readonly onNudge: () => void;
   readonly onSnooze: (untilMs: number, liveDecisionId: string | null) => void;
-  readonly onCanonAction: (sp: DecisionActionSpec) => Promise<boolean>;
+  readonly onCanonAction: (sp: DecisionActionSpec, confirmed?: boolean) => Promise<boolean>;
   readonly onFallbackChoose: (answer: string) => Promise<boolean>;
   readonly onFallbackAsk: (question: string) => Promise<boolean>;
   readonly onFallbackOther: (text: string) => Promise<boolean>;
@@ -1653,19 +1696,26 @@ export function renderWorkDrawerTop(o: WorkDrawerTopInput): {
       },
     };
     if (o.liveCanon) {
-      renderCanonicalDecisionCard(doc, o.liveCanon, {
+      const liveCanon = o.liveCanon;
+      renderCanonicalDecisionCard(doc, liveCanon, {
         ...baseOpts,
         expectedVersion: o.liveCanonVer,
         onAction: async (sp: DecisionActionSpec) => {
-          if (sp.confirm) {
+          let confirmed = false;
+          if (sp.confirm || sp.door === 'one_way') {
+            if (o.sig.aborted) return false;
             if (o.isOffline()) { o.warnOffline('complete this decision', true); return false; }
             const ok = await confirmGate({
-              title: sp.confirm.title, description: sp.confirm.message,
-              confirmLabel: sp.confirm.confirm_label, tone: 'warn', reversibility: 'one-way', signal: o.sig,
+              title: sp.confirm?.title ?? `Confirm: ${sp.label}`,
+              description: sp.confirm?.message ?? (liveCanon.context || 'This one-way decision cannot be undone.'),
+              confirmLabel: sp.confirm?.confirm_label ?? 'Confirm',
+              tone: 'warn', reversibility: 'one-way', signal: o.sig,
             });
             if (!ok || o.sig.aborted) return false;
+            if (o.isOffline()) { o.warnOffline('complete this decision', true); return false; }
+            confirmed = true;
           }
-          return o.onCanonAction(sp);
+          return o.onCanonAction(sp, confirmed);
         },
       });
     } else {

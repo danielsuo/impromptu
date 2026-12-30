@@ -23,6 +23,7 @@ import type { WidgetContext, WidgetManifest, WidgetRegistry } from '@imp/core/wi
 import { defineButton } from '@imp/components/button';
 import type { ImpButton } from '@imp/components/button';
 import {
+  PROTECTED_ROOT_APPROVALS_NODE_ID,
   buildCanonicalDecisionRespondCommit, defineDecisionCard, isCanonicalDecision,
   isCanonicalDecisionStoreNode, isDuplicateDecisionText, normalizeDecisionText,
   parseCanonicalDecisionRespondPath, renderDecisionPacket,
@@ -7743,6 +7744,7 @@ interface ResolvedDirectStoreConfig {
   readonly storeId: string;
   readonly storeBaseUrl: string;
   readonly principal: string | null;
+  readonly explicitPrincipal?: string | null;
 }
 
 interface StoreRawEdge {
@@ -7869,18 +7871,32 @@ export async function fetchPendingInboxNodesDirect(
   client: TasksFetchClient,
   storeId: string | undefined,
   signal?: AbortSignal,
-): Promise<readonly { readonly id: string; readonly version: number; readonly tags: readonly string[]; readonly body: Readonly<Record<string, unknown>> }[] | null> {
+): Promise<readonly {
+  readonly id: string;
+  readonly owner: string;
+  readonly version: number;
+  readonly tags: readonly string[];
+  readonly body: Readonly<Record<string, unknown>>;
+  readonly outEdges: readonly { readonly kind: string; readonly dst: string }[];
+}[] | null> {
   const cfg = await resolveTasksDirectStoreActive(client, undefined, storeId, signal);
   if (!cfg) return null;
   const page = await fetchStoreTaggedNodes(client, cfg, 'inbox', {
     limit: 100,
-    includeOutEdges: false,
+    includeOutEdges: true,
     requiredTags: ['status:pending'],
     signal,
   });
   return page.nodes
     .filter((n) => n.tags.some((t) => t.trim().toLowerCase() === 'status:pending'))
-    .map((n) => ({ id: n.id, version: n.version, tags: n.tags, body: n.body }));
+    .map((n) => ({
+      id: n.id,
+      owner: n.owner,
+      version: n.version,
+      tags: n.tags,
+      body: n.body,
+      outEdges: n.outEdges.map((e) => ({ kind: e.kind, dst: e.dst })),
+    }));
 }
 
 async function probeStaticShellConfig(
@@ -7934,7 +7950,7 @@ function resolveDirectStoreFast(
 
   if (explicitDirect && (baseUrl || merged.autoDetect !== true)) {
     return {
-      syncCfg: { storeId: resolvedStoreId, storeBaseUrl: baseUrl, principal },
+      syncCfg: { storeId: resolvedStoreId, storeBaseUrl: baseUrl, principal, explicitPrincipal: rawPrincipal },
       needsProbe: false,
     };
   }
@@ -7989,7 +8005,7 @@ async function resolveTasksDirectStoreConfig(
       const pickedId = asStr(picked['id']).trim();
       if (pickedId) resolvedStoreId = pickedId;
       if (pickedUrl) baseUrl = pickedUrl;
-      const resolved: ResolvedDirectStoreConfig = { storeId: resolvedStoreId, storeBaseUrl: baseUrl, principal };
+      const resolved: ResolvedDirectStoreConfig = { storeId: resolvedStoreId, storeBaseUrl: baseUrl, principal, explicitPrincipal: rawPrincipal };
       directStoreResolvedStaticClients.set(client, resolved);
       return resolved;
     }
@@ -7998,7 +8014,7 @@ async function resolveTasksDirectStoreConfig(
     directStoreResolvedStaticClients.set(client, null);
     return null;
   }
-  return { storeId: resolvedStoreId, storeBaseUrl: baseUrl, principal };
+  return { storeId: resolvedStoreId, storeBaseUrl: baseUrl, principal, explicitPrincipal: rawPrincipal };
 }
 
 function storeV1Endpoint(cfg: ResolvedDirectStoreConfig, endpoint: string): string {
@@ -9681,12 +9697,67 @@ function resolveStableOpMeta(
   return entry;
 }
 
+const isExplicitHumanPrincipal = (p: string): boolean =>
+  p.startsWith('human:') && p.slice(6).trim().length > 0 && !p.slice(6).includes(':');
+
+async function resolvePolicyGrantHumanPrincipal(
+  client: TasksFetchClient,
+  cfg: ResolvedDirectStoreConfig,
+  signal?: AbortSignal,
+): Promise<string> {
+  const configured = (cfg.explicitPrincipal ?? '').trim();
+  if (configured.includes(':')) {
+    if (isExplicitHumanPrincipal(configured)) return configured;
+    throw new TaskApiError('policy_grant requires an explicit human:* principal.', { status: 403, code: 'E_FORBIDDEN' });
+  }
+  const clientBase = asStr((client as { readonly baseUrl?: unknown }).baseUrl).trim().replace(/\/+$/, '');
+  const prefix = cfg.storeBaseUrl && !clientBase.endsWith(cfg.storeBaseUrl) ? cfg.storeBaseUrl : '';
+  const store = getClientStore(client, false);
+  const startEpoch = store?.epoch ?? -1;
+  let res: Response;
+  try {
+    res = await client.fetch(`${prefix}/api/auth/status`, {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    throw toTaskApiError(err);
+  }
+  if (res.status === 401) {
+    if (store && store.epoch === startEpoch) {
+      wipeClientStore(store, 'auth', { notify: true, clearActiveScope: true });
+    }
+    throw await readTaskError(res);
+  }
+  if (signal?.aborted) throw makeAbortError();
+  if (res.status === 403) {
+    const err = await readTaskError(res);
+    throw err.code ? err : new TaskApiError(err.message, { status: 403, code: 'E_FORBIDDEN' });
+  }
+  if (res.ok) {
+    const raw: unknown = await res.json().catch(() => null);
+    if (isObj(raw) && raw['authenticated'] === true) {
+      const p = asStr(raw['principal']).trim();
+      if (isExplicitHumanPrincipal(p)) return p;
+      if (p) {
+        throw new TaskApiError('policy_grant requires an authenticated human:* principal.', { status: 403, code: 'E_FORBIDDEN' });
+      }
+    }
+  }
+  throw new TaskApiError('Authenticated human:* principal unavailable for policy_grant approval.', {
+    status: 403,
+    code: 'E_PRINCIPAL_UNKNOWN',
+  });
+}
+
 async function executeTasksDirectStoreMutation(
   client: TasksFetchClient,
   cfg: ResolvedDirectStoreConfig,
   path: string,
   payload: Record<string, unknown>,
   signal?: AbortSignal,
+  opts?: TaskJsonMutationOptions,
 ): Promise<Record<string, unknown>> {
   const parsedUrl = new URL(buildTasksMutationUrl(path, cfg.storeId), 'http://imp.local');
   const pathname = parsedUrl.pathname;
@@ -10089,20 +10160,58 @@ async function executeTasksDirectStoreMutation(
   } else if (pathname.startsWith('/api/inbox/')) {
     const decisionRespondId = parseCanonicalDecisionRespondPath(pathname);
     if (decisionRespondId) {
-      const readRes = await storeApiPost(
-        client,
-        cfg,
-        'read',
-        { op: 'read', read: { Node: { id: decisionRespondId } }, max_body_bytes: DIRECT_STORE_MAX_BODY_BYTES },
-        { signal },
-      );
-      const nr = isObj(readRes.data['result']) ? readRes.data['result'] : readRes.data;
-      const rawNode = isObj(nr['Node']) ? parseStoreRawNode(nr['Node']) : null;
-      if (rawNode) assertNotTruncatedBody(rawNode.body, decisionRespondId);
+      const readNode = async (id: string, strictBody = false): Promise<StoreRawNode | null> => {
+        const readRes = await storeApiPost(
+          client,
+          cfg,
+          'read',
+          { op: 'read', read: { Node: { id } }, max_body_bytes: DIRECT_STORE_MAX_BODY_BYTES },
+          { signal },
+        );
+        const nr = isObj(readRes.data['result']) ? readRes.data['result'] : readRes.data;
+        const rawItem = isObj(nr['Node']) ? nr['Node'] : null;
+        if (strictBody && rawItem) {
+          const nodeRaw = isObj(rawItem['node']) ? rawItem['node'] : rawItem;
+          if (nodeRaw['deleted'] !== true && !isObj(nodeRaw['body'])) {
+            throw new TaskApiError(`Refusing to update '${id}': policy body must be an object`, { status: 400, code: 'E_VALIDATION' });
+          }
+        }
+        const node = rawItem ? parseStoreRawNode(rawItem) : null;
+        if (node) assertNotTruncatedBody(node.body, id);
+        return node;
+      };
+      const rawNode = await readNode(decisionRespondId);
       const actionKey = asStr(payload['action']).trim().toLowerCase();
+      const effAction = actionKey || 'decide';
       const isDecisionPayload = actionKey === 'decide' || actionKey === 'ask_question' || actionKey === 'cancel';
       if (rawNode && (isCanonicalDecisionStoreNode(rawNode) || (isDecisionPayload && isObj(rawNode.body['decision_packet'])))) {
-        const built = buildCanonicalDecisionRespondCommit(rawNode, payload, actorHandle, opTs);
+        const effPayload = effAction === 'decide' && !asStr(payload['client_op_id']).trim()
+          ? { ...payload, client_op_id: clientOpId }
+          : payload;
+        const meta = isObj(rawNode.body['metadata']) ? rawNode.body['metadata'] : null;
+        const linkedMid = (effAction === 'decide' || effAction === 'cancel')
+          ? (stripNodePrefix(asStr(meta?.['message_id']))
+            || stripNodePrefix(rawNode.outEdges.find((e) => e.kind === 'inbox_for' && stripNodePrefix(e.dst).startsWith('msg-'))?.dst ?? ''))
+          : '';
+        let linkedMessage: StoreRawNode | null = null;
+        if (linkedMid && linkedMid !== rawNode.id) {
+          try {
+            linkedMessage = await readNode(linkedMid);
+          } catch (err) {
+            if (signal?.aborted) throw err;
+          }
+        }
+        const baseOpts = linkedMessage ? { linkedMessage } : {};
+        let decisionActor = actorHandle;
+        const probeActor = actorHandle.startsWith('human:') ? actorHandle : 'human:probe';
+        let built = buildCanonicalDecisionRespondCommit(rawNode, effPayload, probeActor, opTs, baseOpts);
+        if (!built.ok && built.code === 'E_POLICY_NODE_REQUIRED') {
+          decisionActor = await resolvePolicyGrantHumanPrincipal(client, cfg, signal);
+          const policyNode = await readNode(PROTECTED_ROOT_APPROVALS_NODE_ID, true);
+          built = buildCanonicalDecisionRespondCommit(rawNode, effPayload, decisionActor, opTs, { ...baseOpts, policyNode });
+        } else if (probeActor !== actorHandle) {
+          built = buildCanonicalDecisionRespondCommit(rawNode, effPayload, actorHandle, opTs, baseOpts);
+        }
         if (!built.ok) {
           throw new TaskApiError(built.error, { status: built.status, code: built.code });
         }
@@ -10115,14 +10224,31 @@ async function executeTasksDirectStoreMutation(
           verb,
           target_ref: rawNode.id,
           expected_rev: rawNode.version,
-          door: 'two_way',
-          actor: actorHandle,
+          door: built.door,
+          ...(opts?.confirmed === true ? { confirmed: true } : {}),
+          actor: decisionActor,
           clientOpId,
           nowMs: opTs,
           ops: built.ops as unknown as readonly CommitOp[],
           preconditions: built.preconditions as unknown as readonly Precondition[],
         }, signal ?? new AbortController().signal);
-        if (!vr.ok) throw new TaskApiError(vr.message, { status: vr.status, code: vr.code });
+        if (!vr.ok) {
+          if (vr.status === 409 && (effAction === 'start_discussion' || (effAction === 'decide' && Boolean(clientOpId)))) {
+            let fresh: StoreRawNode | null = null;
+            try {
+              fresh = await readNode(decisionRespondId);
+            } catch (err) {
+              if (signal?.aborted) throw err;
+            }
+            if (fresh) {
+              const retry = buildCanonicalDecisionRespondCommit(fresh, effPayload, decisionActor, opTs, baseOpts);
+              if (retry.ok && !retry.changed) {
+                return { ...retry.responseBody, deduped: true, seq: 0 };
+              }
+            }
+          }
+          throw new TaskApiError(vr.message, { status: vr.status, code: vr.code });
+        }
         return { ...built.responseBody, ...cmdCommitData, seq: vr.commit.ok ? vr.commit.headSeq : 0 };
       }
       if (!rawNode && isDecisionPayload) {
@@ -10297,6 +10423,11 @@ export function singleFlightTasksGet(
   });
 }
 
+export interface TaskJsonMutationOptions {
+  /** Set strictly after a human passes `<imp-confirm-gate>` for a `one_way` mutation (never serialized into payload). */
+  readonly confirmed?: boolean | undefined;
+}
+
 /** Sends an idempotent JSON mutation to a tasks endpoint with `client_op_id` + `Idempotency-Key`. */
 export async function requestTaskJson(
   client: Pick<ImpClient, 'fetch'>,
@@ -10306,6 +10437,7 @@ export async function requestTaskJson(
   storeId?: string,
   signal?: AbortSignal,
   directStore?: boolean | TasksDirectStoreConfig,
+  opts?: TaskJsonMutationOptions,
 ): Promise<Record<string, unknown>> {
   const fast = resolveDirectStoreFast(client, directStore, storeId);
   const directCfg = fast.syncCfg
@@ -10313,7 +10445,7 @@ export async function requestTaskJson(
       ? await resolveTasksDirectStoreConfig(client, directStore, storeId, undefined, signal)
       : null);
   if (directCfg) {
-    return executeTasksDirectStoreMutation(client, directCfg, path, payload, signal);
+    return executeTasksDirectStoreMutation(client, directCfg, path, payload, signal, opts);
   }
   const url = buildTasksMutationUrl(path, storeId);
   const clientOpId = typeof payload['client_op_id'] === 'string' && payload['client_op_id'].trim()
@@ -13714,8 +13846,9 @@ export async function postTaskJson(
   storeId?: string,
   signal?: AbortSignal,
   directStore?: boolean | TasksDirectStoreConfig,
+  opts?: TaskJsonMutationOptions,
 ): Promise<unknown> {
-  return requestTaskJson(client, method, path, payload, storeId, signal, directStore);
+  return requestTaskJson(client, method, path, payload, storeId, signal, directStore, opts);
 }
 
 export async function submitTaskDecisionOrUnblock(
@@ -15084,11 +15217,14 @@ export function mountTasksDetail(
           : () => patchTask({ deferred_until_ms: untilMs });
         void runMutation(fn, act('snooze', t.id, { patch: (r, v = r.version) => ({ ...r, version: v, updated_at: at, deferred_until_ms: untilMs, ...NO_ATT }) }));
       },
-      onCanonAction: async (sp) => {
+      onCanonAction: async (sp, confirmed) => {
         const isAsk = sp.resolves === false;
+        const isOneWay = sp.door === 'one_way';
         const ok = await runMutOk(
-          () => postTaskJson(client, 'POST', sp.path, { ...sp.body }, sid, sig),
-          isAsk ? act('ask', t.id) : { ...act('decide', t.id, { waits: viewerWaits, patch: (r, v = r.version) => ({ ...r, version: v, ...NO_ATT }) }), requireOnline: true },
+          () => postTaskJson(client, 'POST', sp.path, { ...sp.body }, sid, sig, host?.directStore, confirmed === true ? { confirmed: true } : undefined),
+          isAsk
+            ? (isOneWay ? { ...act('ask', t.id), requireOnline: true } : act('ask', t.id))
+            : { ...act('decide', t.id, { waits: viewerWaits, patch: (r, v = r.version) => ({ ...r, version: v, ...NO_ATT }) }), requireOnline: true },
         );
         if (ok && !sig.aborted && currentTaskId === t.id) loadCanonDecision(detail?.task ?? t, sid, true);
         return ok;

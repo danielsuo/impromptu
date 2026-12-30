@@ -276,7 +276,7 @@ function createMockDirectStore() {
             .map((n) => ({
               created_at: n.updated_at,
               node: n,
-              out_edges: edges.filter((e) => e.src === n.id),
+              out_edges: q['include_out_edges'] === false ? [] : edges.filter((e) => e.src === n.id),
             }));
           const exhausted = matched.length <= limit;
           const last = items.at(-1);
@@ -346,7 +346,7 @@ function createMockDirectStore() {
           const nv = (p as Record<string, unknown>)['NodeVersion'] as { id: string; expected: number } | undefined;
           if (nv) {
             const cur = nodes.get(nv.id);
-            if (!cur || cur.version !== nv.expected) {
+            if ((cur?.version ?? 0) !== nv.expected) {
               return jsonRes({ ok: false, kind: 'precondition', code: 'E_CAS_CONFLICT', message: 'Version mismatch' }, 409);
             }
           }
@@ -2137,6 +2137,502 @@ describe('packages/tasks/ui Direct-Store max_body_bytes projection & body_trunca
     // 6. Non-decision:v1 inbox items (e.g. tool_access_request) remain on the existing PatchNode path.
     await tasksMod.postTaskJson(client, 'POST', '/api/inbox/inbox-1/approve', { expected_version: 1 });
     assert.equal(mock.nodes.get('inbox-1')?.body['status'], 'approved');
+  });
+
+  it('task-1058: supports policy_grant step-1 co-commit, explicit human:* principal resolution, one_way confirmation, linkedMessage cleanup, and 409 dedup', async () => {
+    const [modelMod, dcMod] = await Promise.all([
+      import('../tasks_model.ts'),
+      import('@imp/components/decision_card'),
+    ]);
+    const policyId = dcMod.PROTECTED_ROOT_APPROVALS_NODE_ID;
+    const ac = new AbortController();
+
+    const makeGrantDecision = (
+      id: string,
+      overrides: {
+        readonly targetRef?: string;
+        readonly taskId?: string;
+        readonly originMsgId?: string;
+        readonly messageId?: string;
+        readonly discussionThreadId?: string;
+        readonly withGrant?: boolean;
+        readonly version?: number;
+      } = {},
+    ): MockNode => ({
+      id,
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'attention:decision', 'decision:v1', 'waiting:human:owner'],
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        attention_reason: 'decision',
+        blocked_kind: 'decision_request',
+        decision_status: 'open',
+        requested_by: 'agent:lead',
+        target_ref: overrides.targetRef ?? `node:${overrides.taskId ?? 'task-grant-1'}`,
+        ...(overrides.discussionThreadId ? { discussion_thread_id: overrides.discussionThreadId } : {}),
+        metadata: {
+          source: 'swarm.reply',
+          ...(overrides.messageId ? { message_id: overrides.messageId } : {}),
+          ...(overrides.withGrant === false
+            ? {}
+            : {
+                policy_grant: {
+                  task_id: overrides.taskId ?? 'task-grant-1',
+                  origin_message_id: overrides.originMsgId ?? 'msg-origin-1',
+                  roots: ['core', 'imp'],
+                  option_id: 'approve',
+                  reason: 'Scoped kernel hook',
+                },
+              }),
+        },
+        decision_packet: {
+          headline: 'Approve protected-root edit',
+          context: 'Needed to wire scoped kernel hook.',
+          options: [
+            { id: 'approve', label: 'Approve grant', what_happens_next: 'Unblocks patch.', door: 'one_way' },
+            { id: 'decline', label: 'Decline', door: 'two_way' },
+          ],
+        },
+      },
+      version: overrides.version ?? 3,
+      updated_at: 9_000,
+    });
+
+    const wrapWithAuth = (
+      mock: ReturnType<typeof createMockDirectStore>,
+      cfg: {
+        readonly directStore: Record<string, unknown>;
+        readonly baseUrl?: string;
+        readonly auth?: () => Response | Promise<Response>;
+        readonly onCommit?: (body: Record<string, unknown>) => Response | null;
+      },
+    ) => {
+      const seenUrls: string[] = [];
+      const commitAttempts: Array<Record<string, unknown>> = [];
+      const client = {
+        directStore: cfg.directStore,
+        ...(cfg.baseUrl !== undefined ? { baseUrl: cfg.baseUrl } : {}),
+        async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          seenUrls.push(urlStr);
+          const u = new URL(urlStr, 'http://imp.local');
+          if (u.pathname.endsWith('/api/auth/status')) {
+            if (!cfg.auth) return new Response(JSON.stringify({ error: 'no auth' }), { status: 404 });
+            return cfg.auth();
+          }
+          if (u.pathname.endsWith('/api/v1/commit')) {
+            const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+            commitAttempts.push(body);
+            const ov = cfg.onCommit?.(body);
+            if (ov) return ov;
+          }
+          return mock.client.fetch(input, init);
+        },
+      };
+      return { client, seenUrls, commitAttempts };
+    };
+
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+    // 1. Projection via projectCanonicalDecisionNode: policy_grant + discussion_thread_id, plus matching via
+    //    metadata.policy_grant.task_id and inbox_for edge when target_ref points elsewhere (and legacy /api/inbox).
+    {
+      const mock = createMockDirectStore();
+      mock.nodes.set('inb-by-grant', makeGrantDecision('inb-by-grant', {
+        targetRef: 'node:msg-thread-1',
+        taskId: 'task-grant-1',
+        discussionThreadId: 'thr-dec-1',
+      }));
+      mock.nodes.set('inb-by-edge', makeGrantDecision('inb-by-edge', {
+        targetRef: 'node:msg-thread-2',
+        taskId: 'task-other',
+        withGrant: false,
+      }));
+      mock.edges.push({ src: 'inb-by-edge', dst: 'node:task-edge-1', kind: 'inbox_for', created_at: 9_100 });
+      // Spoofed decision_packet.policy_grant without metadata.policy_grant must not leak through.
+      (mock.nodes.get('inb-by-edge')!.body['decision_packet'] as Record<string, unknown>)['policy_grant'] = {
+        task_id: 'task-spoof', origin_message_id: 'msg-spoof', roots: ['core'],
+      };
+      const { client } = wrapStrictProjection(mock.client);
+      const grantHit = await modelMod.fetchTaskCanonicalDecision(client, 'task-grant-1', '', 'default', ac.signal);
+      assert.ok(grantHit);
+      assert.equal(grantHit.data.decision_id, 'inb-by-grant');
+      assert.equal(grantHit.data.discussion_thread_id, 'thr-dec-1');
+      assert.deepEqual(grantHit.data.policy_grant, {
+        task_id: 'task-grant-1',
+        origin_message_id: 'msg-origin-1',
+        roots: ['core', 'imp'],
+        option_id: 'approve',
+        reason: 'Scoped kernel hook',
+      });
+      const spec = dcMod.buildCanonicalDecisionAction(
+        grantHit.data,
+        { kind: 'choose', option: grantHit.data.options[0]! },
+        grantHit.version,
+      );
+      assert.equal(spec.door, 'one_way');
+      assert.ok(spec.confirm?.message.includes(`Grants protected roots core, imp for task-grant-1 in ${policyId}.`));
+
+      const edgeHit = await modelMod.fetchTaskCanonicalDecision(client, 'task-edge-1', '', 'default', ac.signal);
+      assert.equal(edgeHit?.data.decision_id, 'inb-by-edge');
+      assert.equal(edgeHit?.data.policy_grant, undefined);
+
+      // Legacy /api/inbox also preserves policy_grant, discussion_thread_id, inbox_for, and snoozed_until_ms.
+      const legacyClient = {
+        directStore: false as const,
+        async fetch(): Promise<Response> {
+          return json({
+            items: [{
+              ...makeGrantDecision('inb-legacy-1', {
+                targetRef: 'node:msg-legacy',
+                taskId: 'task-legacy-1',
+                discussionThreadId: 'thr-legacy-1',
+              }).body,
+              id: 'inb-legacy-1',
+              node_version: 7,
+              snoozed_until_ms: 0,
+              inbox_for: ['node:task-legacy-1'],
+            }],
+          });
+        },
+      };
+      const legHit = await modelMod.fetchTaskCanonicalDecision(legacyClient, 'task-legacy-1', '', 'default', ac.signal);
+      assert.equal(legHit?.version, 7);
+      assert.equal(legHit?.data.discussion_thread_id, 'thr-legacy-1');
+      assert.equal(legHit?.data.snoozed_until_ms, 0);
+      assert.deepEqual(legHit?.data.policy_grant?.roots, ['core', 'imp']);
+    }
+
+    // 2. Unconfirmed one_way (with & without grant) -> 403 E_CONFIRM_REQUIRED (0 commits);
+    //    confirmed one_way with existing policyNode v14 preserves prior grants, emits expected: 14,
+    //    does NOT mutate task_id or origin_message_id/linkedMessage, and leaves no stray `confirmed` field.
+    {
+      const mock = createMockDirectStore();
+      const priorGrant = {
+        task_id: 'task-prior',
+        origin_message_id: 'msg-prior',
+        roots: ['core'],
+        granted_by: 'human:owner',
+        granted_at_ms: 1_000,
+      };
+      mock.nodes.set(policyId, {
+        id: policyId,
+        owner: 'human:owner',
+        tags: ['kind:policy'],
+        body: { schema_version: 1, grants: [priorGrant] },
+        version: 14,
+        updated_at: 2_000,
+      });
+      mock.nodes.set('task-grant-1', {
+        id: 'task-grant-1',
+        owner: 'agent:worker',
+        tags: ['task', 'status:blocked', 'waiting:external:core-root-grant'],
+        body: { id: 'task-grant-1', title: 'Grant task', status: 'blocked' },
+        version: 4,
+        updated_at: 3_000,
+      });
+      mock.nodes.set('msg-origin-1', {
+        id: 'msg-origin-1',
+        owner: 'human:owner',
+        tags: ['message', 'waiting:human:owner', 'attention:decision'],
+        body: { body: 'Please approve', decision_id: 'inb-g1' },
+        version: 2,
+        updated_at: 3_100,
+      });
+      mock.nodes.set('inb-g1', makeGrantDecision('inb-g1', { messageId: 'msg-origin-1', version: 3 }));
+      mock.nodes.set('inb-plain-1w', makeGrantDecision('inb-plain-1w', { withGrant: false, version: 2 }));
+      mock.nodes.set('inb-2w', makeGrantDecision('inb-2w', { messageId: 'msg-linked-2w', version: 2 }));
+      mock.nodes.set('msg-linked-2w', {
+        id: 'msg-linked-2w',
+        owner: 'agent:lead',
+        tags: ['message', 'waiting:human:owner', 'attention:decision'],
+        body: { body: 'Choose option', decision_id: 'inb-2w' },
+        version: 5,
+        updated_at: 3_200,
+      });
+      mock.edges.push({ src: 'msg-linked-2w', dst: 'human:owner', kind: 'awaits', created_at: 3_200 });
+      mock.nodes.set('inb-cancel', makeGrantDecision('inb-cancel', { withGrant: false, messageId: 'msg-linked-c', version: 1 }));
+      mock.nodes.set('msg-linked-c', {
+        id: 'msg-linked-c',
+        owner: 'agent:lead',
+        tags: ['message', 'waiting:human:owner', 'attention:decision'],
+        body: { body: 'Cancel me', decision_id: 'inb-cancel' },
+        version: 6,
+        updated_at: 3_300,
+      });
+
+      const { client, seenUrls, commitAttempts } = wrapWithAuth(mock, {
+        directStore: { mode: 'direct', storeId: 'default', storeBaseUrl: '/stores/default', principal: 'human:owner' },
+      });
+
+      await assert.rejects(
+        () => tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-plain-1w/respond', {
+          action: 'decide', option_id: 'approve', expected_version: 2,
+        }),
+        (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 403 && err.code === 'E_CONFIRM_REQUIRED',
+      );
+      await assert.rejects(
+        () => tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-g1/respond', {
+          action: 'decide', option_id: 'approve', expected_version: 3,
+        }),
+        (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 403 && err.code === 'E_CONFIRM_REQUIRED',
+      );
+      assert.equal(commitAttempts.length, 0);
+
+      // Even if a caller puts `confirmed: true` in payload instead of opts, it stays rejected (403 E_CONFIRM_REQUIRED).
+      await assert.rejects(
+        () => tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-plain-1w/respond', {
+          action: 'decide', option_id: 'approve', expected_version: 2, confirmed: true,
+        }),
+        (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 403 && err.code === 'E_CONFIRM_REQUIRED',
+      );
+      assert.equal(commitAttempts.length, 0);
+
+      // Confirmed one_way policy_grant succeeds without probing /api/auth/status when cfg.principal is explicit human:*.
+      const spBody = { action: 'decide', option_id: 'approve', expected_version: 3 };
+      const res = await tasksMod.postTaskJson(
+        client, 'POST', '/api/inbox/inb-g1/respond', { ...spBody }, 'default', ac.signal, undefined, { confirmed: true },
+      ) as Record<string, unknown>;
+      assert.equal(res['decision_status'], 'answered');
+      assert.equal(seenUrls.some((u) => u.includes('/api/auth/status')), false);
+      assert.equal(commitAttempts.length, 1);
+      const req = commitAttempts[0]!;
+      assert.equal(JSON.stringify(req).includes('"confirmed"'), false, 'no stray confirmed field in Store commit');
+      assert.deepEqual(req['preconditions'], [
+        { NodeVersion: { id: 'inb-g1', expected: 3 } },
+        { NodeVersion: { id: policyId, expected: 14 } },
+      ]);
+      const policyAfter = mock.nodes.get(policyId)!;
+      assert.equal(policyAfter.version, 15);
+      const grants = policyAfter.body['grants'] as Array<Record<string, unknown>>;
+      assert.equal(grants.length, 2);
+      assert.deepEqual(grants[0], priorGrant);
+      assert.equal(grants[1]!['task_id'], 'task-grant-1');
+      assert.equal(grants[1]!['origin_message_id'], 'msg-origin-1');
+      assert.equal(grants[1]!['granted_by'], 'human:owner');
+      assert.deepEqual(grants[1]!['roots'], ['core', 'imp']);
+      // Step 1 must not mutate task_id or origin_message_id.
+      assert.equal(mock.nodes.get('task-grant-1')!.version, 4);
+      assert.equal(mock.nodes.get('msg-origin-1')!.version, 2);
+      assert.ok(mock.nodes.get('msg-origin-1')!.tags.includes('waiting:human:owner'));
+
+      // two_way option (decline, non-grant) works without confirmed and co-clears metadata.message_id wait.
+      await tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-2w/respond', {
+        action: 'decide', option_id: 'decline', expected_version: 2,
+      });
+      assert.equal(mock.nodes.get('msg-linked-2w')!.tags.includes('waiting:human:owner'), false);
+      assert.equal(mock.nodes.get('msg-linked-2w')!.tags.includes('attention:decision'), false);
+      assert.equal(mock.edges.some((e) => e.src === 'msg-linked-2w' && e.kind === 'awaits'), false);
+
+      // cancel also co-clears metadata.message_id wait without confirmed.
+      await tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-cancel/respond', {
+        action: 'cancel', expected_version: 1,
+      });
+      assert.equal(mock.nodes.get('msg-linked-c')!.tags.includes('waiting:human:owner'), false);
+      assert.equal(mock.nodes.get('msg-linked-c')!.tags.includes('attention:decision'), false);
+    }
+
+    // 3. Principal resolution: null cfg.principal with undefined or display-name getViewerUserName (and bare
+    //    cfg.principal, plus client.baseUrl suffix dedup) probes /api/auth/status; rejects 401/403/unauth/agent:*.
+    for (const tc of [
+      { label: 'no viewer', viewer: undefined, baseUrl: undefined, principal: undefined, expectAuthUrl: '/stores/default/api/auth/status' },
+      { label: 'display name', viewer: 'alice-display', baseUrl: undefined, principal: undefined, expectAuthUrl: '/stores/default/api/auth/status' },
+      { label: 'spoofed display name', viewer: 'human:spoof', baseUrl: undefined, principal: undefined, expectAuthUrl: '/stores/default/api/auth/status' },
+      { label: 'bare principal + baseUrl prefix', viewer: undefined, baseUrl: 'http://imp.local/stores/default/', principal: 'reviewer-1', expectAuthUrl: '/api/auth/status' },
+    ]) {
+      const mock = createMockDirectStore();
+      mock.nodes.set('inb-absent', makeGrantDecision('inb-absent', { version: 1 }));
+      const { client, seenUrls, commitAttempts } = wrapWithAuth(mock, {
+        directStore: {
+          mode: 'direct',
+          storeId: 'default',
+          storeBaseUrl: '/stores/default',
+          ...(tc.principal ? { principal: tc.principal } : {}),
+        },
+        ...(tc.baseUrl ? { baseUrl: tc.baseUrl } : {}),
+        auth: () => json({ authenticated: true, principal: 'human:owner', kind: 'human' }),
+      });
+      const regAc = new AbortController();
+      if (tc.viewer !== undefined) {
+        const fakeReg = { register: () => () => {} } as unknown as import('@imp/core/widgets').WidgetRegistry;
+        tasksMod.registerWidgets(fakeReg, {
+          client: client as unknown as import('@imp/core/host/client').ImpClient,
+          getViewerUserName: () => tc.viewer!,
+          signal: regAc.signal,
+        });
+      }
+      await tasksMod.postTaskJson(
+        client, 'POST', '/api/inbox/inb-absent/respond',
+        { action: 'decide', option_id: 'approve', expected_version: 1 },
+        'default', ac.signal, undefined, { confirmed: true },
+      );
+      regAc.abort();
+      assert.ok(seenUrls.includes(tc.expectAuthUrl), `${tc.label}: expected ${tc.expectAuthUrl} in ${seenUrls.join(', ')}`);
+      // Absent policyNode emits NodeVersion { expected: 0 } and records granted_by + actor = human:owner.
+      assert.deepEqual(commitAttempts[0]!['preconditions'], [
+        { NodeVersion: { id: 'inb-absent', expected: 1 } },
+        { NodeVersion: { id: policyId, expected: 0 } },
+      ]);
+      const created = mock.nodes.get(policyId)!;
+      assert.equal(created.version, 1);
+      assert.equal((created.body['grants'] as Array<Record<string, unknown>>)[0]!['granted_by'], 'human:owner');
+      const ops = commitAttempts[0]!['ops'] as Array<Record<string, unknown>>;
+      const answeredEv = ops.find((o) => (o['EmitEvent'] as { kind?: string } | undefined)?.kind === 'decision.answered')!['EmitEvent'] as Record<string, unknown>;
+      assert.equal(answeredEv['actor'], 'human:owner');
+      assert.equal(mock.nodes.get('inb-absent')!.body['answered_by'], 'human:owner');
+    }
+
+    for (const bad of [
+      { label: '401', principal: undefined, auth: () => json({ error: 'unauth' }, 401), status: 401, code: undefined },
+      { label: '403', principal: undefined, auth: () => json({ error: 'denied' }, 403), status: 403, code: 'E_FORBIDDEN' },
+      { label: 'authenticated:false', principal: undefined, auth: () => json({ authenticated: false, principal: 'human:owner' }), status: 403, code: 'E_PRINCIPAL_UNKNOWN' },
+      { label: 'auth agent:*', principal: undefined, auth: () => json({ authenticated: true, principal: 'agent:worker' }), status: 403, code: 'E_FORBIDDEN' },
+      { label: 'auth bare', principal: undefined, auth: () => json({ authenticated: true, principal: 'owner' }), status: 403, code: 'E_FORBIDDEN' },
+      { label: 'auth 503', principal: undefined, auth: () => json({ error: 'down' }, 503), status: 403, code: 'E_PRINCIPAL_UNKNOWN' },
+      { label: 'cfg agent:worker', principal: 'agent:worker', auth: () => json({ authenticated: true, principal: 'human:owner' }), status: 403, code: 'E_FORBIDDEN' },
+    ]) {
+      const mock = createMockDirectStore();
+      mock.nodes.set('inb-bad', makeGrantDecision('inb-bad', { version: 1 }));
+      const { client, seenUrls, commitAttempts } = wrapWithAuth(mock, {
+        directStore: {
+          mode: 'direct',
+          storeId: 'default',
+          storeBaseUrl: '/stores/default',
+          ...(bad.principal ? { principal: bad.principal } : {}),
+        },
+        auth: bad.auth,
+      });
+      await assert.rejects(
+        () => tasksMod.postTaskJson(
+          client, 'POST', '/api/inbox/inb-bad/respond',
+          { action: 'decide', option_id: 'approve', expected_version: 1 },
+          'default', ac.signal, undefined, { confirmed: true },
+        ),
+        (err: unknown) => err instanceof tasksMod.TaskApiError
+          && err.status === bad.status
+          && (bad.code === undefined || err.code === bad.code),
+        bad.label,
+      );
+      assert.equal(commitAttempts.length, 0, `${bad.label}: 0 commits`);
+      if (bad.principal === 'agent:worker') {
+        assert.equal(seenUrls.some((u) => u.includes('/api/auth/status')), false);
+      }
+    }
+
+    // 4. Truncated and malformed policyNode fail closed with 0 commits.
+    {
+      const mock = createMockDirectStore();
+      mock.nodes.set('inb-trunc', makeGrantDecision('inb-trunc', { version: 1 }));
+      mock.nodes.set(policyId, {
+        id: policyId,
+        owner: 'human:owner',
+        tags: ['kind:policy'],
+        body: { schema_version: 1, grants: [{ task_id: 'task-keep', origin_message_id: 'm1', roots: ['core'] }] },
+        version: 14,
+        updated_at: 2_000,
+      });
+      const base = wrapWithAuth(mock, {
+        directStore: { mode: 'direct', storeId: 'default', principal: 'human:owner' },
+      });
+      const { client: truncClient } = wrapStrictProjection(base.client, { forceTruncateIds: new Set([policyId]) });
+      await assert.rejects(
+        () => tasksMod.postTaskJson(
+          truncClient, 'POST', '/api/inbox/inb-trunc/respond',
+          { action: 'decide', option_id: 'approve', expected_version: 1 },
+          'default', ac.signal, undefined, { confirmed: true },
+        ),
+        (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 409 && err.code === 'E_BODY_TRUNCATED',
+      );
+      assert.equal(base.commitAttempts.length, 0);
+
+      // Non-object policyNode body must not be coerced to {} by parseStoreRawNode.
+      mock.nodes.set(policyId, {
+        id: policyId,
+        owner: 'human:owner',
+        tags: ['kind:policy'],
+        body: 'corrupt' as unknown as Record<string, unknown>,
+        version: 14,
+        updated_at: 2_000,
+      });
+      await assert.rejects(
+        () => tasksMod.postTaskJson(
+          base.client, 'POST', '/api/inbox/inb-trunc/respond',
+          { action: 'decide', option_id: 'approve', expected_version: 1 },
+          'default', ac.signal, undefined, { confirmed: true },
+        ),
+        (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 400 && err.code === 'E_VALIDATION',
+      );
+      assert.equal(base.commitAttempts.length, 0);
+    }
+
+    // 5. 409 idempotent replay (matching client_op_id -> deduped) vs genuine 409 (policyNode bump -> TaskApiError(409), no retry).
+    {
+      const mock = createMockDirectStore();
+      mock.nodes.set('inb-replay', makeGrantDecision('inb-replay', { version: 3 }));
+      mock.nodes.set(policyId, {
+        id: policyId,
+        owner: 'human:owner',
+        tags: ['kind:policy'],
+        body: { schema_version: 1, grants: [] },
+        version: 14,
+        updated_at: 2_000,
+      });
+      const opId = 'op-grant-replay-1';
+      const replay = wrapWithAuth(mock, {
+        directStore: { mode: 'direct', storeId: 'default', principal: 'human:owner' },
+        onCommit: () => {
+          const cur = mock.nodes.get('inb-replay')!;
+          mock.nodes.set('inb-replay', {
+            ...cur,
+            version: 4,
+            tags: ['inbox', 'decision:v1', 'status:responded'],
+            body: {
+              ...cur.body,
+              status: 'responded',
+              decision_status: 'answered',
+              chosen_option_id: 'approve',
+              answer: 'Approve grant',
+              response: { option_id: 'approve', label: 'Approve grant' },
+              resolution_client_op_id: opId,
+            },
+          });
+          return json({ ok: false, kind: 'precondition', code: 'E_CAS_CONFLICT', message: 'Concurrent commit' }, 409);
+        },
+      });
+      const dedupRes = await tasksMod.postTaskJson(
+        replay.client, 'POST', '/api/inbox/inb-replay/respond',
+        { action: 'decide', option_id: 'approve', expected_version: 3, client_op_id: opId },
+        'default', ac.signal, undefined, { confirmed: true },
+      ) as Record<string, unknown>;
+      assert.equal(dedupRes['ok'], true);
+      assert.equal(dedupRes['changed'], false);
+      assert.equal(dedupRes['deduped'], true);
+      assert.equal(dedupRes['decision_status'], 'answered');
+      assert.equal(replay.commitAttempts.length, 1);
+
+      // Genuine 409 from concurrent policyNode bump (v14 -> v15) throws 409 with zero silent retry.
+      mock.nodes.set('inb-conflict', makeGrantDecision('inb-conflict', { version: 3 }));
+      const conflict = wrapWithAuth(mock, {
+        directStore: { mode: 'direct', storeId: 'default', principal: 'human:owner' },
+        onCommit: () => {
+          mock.nodes.get(policyId)!.version = 15;
+          return null;
+        },
+      });
+      await assert.rejects(
+        () => tasksMod.postTaskJson(
+          conflict.client, 'POST', '/api/inbox/inb-conflict/respond',
+          { action: 'decide', option_id: 'approve', expected_version: 3, client_op_id: 'op-grant-conflict-1' },
+          'default', ac.signal, undefined, { confirmed: true },
+        ),
+        (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 409,
+      );
+      assert.equal(conflict.commitAttempts.length, 1);
+      assert.equal(mock.committedRequests.length, 0);
+      assert.equal(mock.nodes.get('inb-conflict')!.body['status'], 'pending');
+    }
   });
 
   it('includes in-window landed rows in direct-store Tasks Pipeline with accurate window/filter/ETag semantics', async () => {

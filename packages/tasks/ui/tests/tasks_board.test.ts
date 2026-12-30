@@ -7671,4 +7671,272 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       hostEl.remove();
     }
   });
+
+  it('task-1058: Tasks drawer gates one_way policy_grant decisions on confirmGate (badge, disclosure, cancel/Escape, abort, offline, 409 rollback, confirm)', async () => {
+    const dcMod = await import('@imp/components/decision_card');
+    const policyId = dcMod.PROTECTED_ROOT_APPROVALS_NODE_ID;
+    const waitTick = () => new Promise((r) => setTimeout(r, 25));
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json', 'x-imp-store-seq': '10' },
+      });
+
+    // Install a minimal <imp-confirm-gate> test double capturing real confirmGate() props & lifecycle.
+    const openedGates: Array<{
+      readonly el: FakeElement & { description?: string; confirmLabel?: string; reversibility?: string };
+      resolve: (ok: boolean) => void;
+    }> = [];
+    class StubConfirmGate extends FakeElement {
+      description = '';
+      confirmLabel = '';
+      reversibility = '';
+      private resolver: ((ok: boolean) => void) | null = null;
+      waitForDecision(): Promise<boolean> {
+        return new Promise<boolean>((r) => {
+          this.resolver = r;
+          openedGates.push({ el: this, resolve: (ok) => { const fn = this.resolver; this.resolver = null; fn?.(ok); } });
+        });
+      }
+      override remove(): void {
+        super.remove();
+        const fn = this.resolver;
+        this.resolver = null;
+        fn?.(false);
+      }
+    }
+    // Ensure tasks_model (and @imp/components/confirm_gate) is loaded before overriding ceRegistry.
+    await import('../tasks_model.ts');
+    const prevGate = ceRegistry.get('imp-confirm-gate');
+    ceRegistry.set('imp-confirm-gate', StubConfirmGate);
+
+    const makeDirectDrawerClient = () => {
+      let policyVer = 14;
+      let decStatus: 'open' | 'answered' = 'open';
+      let forceConflictOnce = false;
+      const commits: Array<Record<string, unknown>> = [];
+      const authCalls: string[] = [];
+      const taskNode = {
+        id: 't-grant',
+        owner: 'agent:worker',
+        tags: ['task', 'status:blocked', 'priority:1', 'attention:decision', 'waiting:human:owner'],
+        body: {
+          id: 't-grant',
+          title: 'Kernel hook task',
+          status: 'blocked',
+          priority: 1,
+          block_category: 'awaiting_decision',
+          attention_reason: 'decision',
+          attention: { reason: 'decision', ask: 'Approve protected-root edit', unblocks_count: 1 },
+        },
+        version: 2,
+        updated_at: 5_000,
+      };
+      const makeDecNode = () => ({
+        id: 'inb-drawer-g1',
+        owner: 'agent:lead',
+        tags: decStatus === 'open'
+          ? ['inbox', 'status:pending', 'attention:decision', 'decision:v1']
+          : ['inbox', 'status:responded', 'decision:v1'],
+        body: {
+          inbox_kind: 'decision_request',
+          status: decStatus === 'open' ? 'pending' : 'responded',
+          attention_reason: 'decision',
+          decision_status: decStatus,
+          target_ref: 'node:msg-ask-1',
+          metadata: {
+            policy_grant: {
+              task_id: 't-grant',
+              origin_message_id: 'msg-orig-1',
+              roots: ['core'],
+              option_id: 'approve',
+            },
+          },
+          decision_packet: {
+            headline: 'Approve core edit',
+            context: 'Minimal core hook.',
+            options: [
+              { id: 'approve', label: 'Approve core', what_happens_next: 'Unblocks patch.', door: 'one_way' },
+              { id: 'decline', label: 'Decline', door: 'two_way' },
+            ],
+          },
+        },
+        version: decStatus === 'open' ? 4 : 5,
+        updated_at: 6_000,
+      });
+      const client = {
+        directStore: { mode: 'direct' as const, storeId: 'default', storeBaseUrl: '/stores/default' },
+        async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const u = new URL(urlStr, 'http://imp.local');
+          if (u.pathname.endsWith('/api/auth/status')) {
+            authCalls.push(urlStr);
+            return json({ authenticated: true, principal: 'human:owner', kind: 'human' });
+          }
+          const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+          if (u.pathname.endsWith('/api/v1/query')) {
+            if (body['op'] === 'tagged_page') {
+              const q = (body['query'] ?? {}) as Record<string, unknown>;
+              if (q['tag'] === 'task') return json({ result: { items: [{ node: taskNode, out_edges: [] }], exhausted: true } });
+              if (q['tag'] === 'inbox') {
+                const items = decStatus === 'open' ? [{ node: makeDecNode(), out_edges: [] }] : [];
+                return json({ result: { items, exhausted: true } });
+              }
+            }
+            return json({ result: { items: [], has_more: false, exhausted: true } });
+          }
+          if (u.pathname.endsWith('/api/v1/read')) {
+            const evalR = (r: Record<string, unknown>) => {
+              if (r['Node']) {
+                const id = String((r['Node'] as Record<string, unknown>)['id']);
+                if (id === 't-grant') return { Node: taskNode };
+                if (id === 'inb-drawer-g1') return { Node: makeDecNode() };
+                if (id === policyId) {
+                  return { Node: { id: policyId, owner: 'human:owner', tags: ['kind:policy'], body: { schema_version: 1, grants: [] }, version: policyVer, updated_at: 1_000 } };
+                }
+                return { Node: null };
+              }
+              return { Edges: [] };
+            };
+            const rd = body['read'] as Record<string, unknown>;
+            if (rd['Snapshot']) {
+              const reads = (rd['Snapshot'] as { reads: Array<Record<string, unknown>> }).reads;
+              return json({ result: { Snapshot: { seq: 10, results: reads.map(evalR) } } });
+            }
+            return json({ result: evalR(rd) });
+          }
+          if (u.pathname.endsWith('/api/v1/commit')) {
+            commits.push(body);
+            if (forceConflictOnce) {
+              forceConflictOnce = false;
+              policyVer += 1;
+              return json({ ok: false, kind: 'precondition', code: 'E_CAS_CONFLICT', message: 'Policy bumped' }, 409);
+            }
+            decStatus = 'answered';
+            policyVer += 1;
+            return json({ ok: true, head_seq: 11 });
+          }
+          return json({ error: 'unexpected' }, 404);
+        },
+      };
+      return {
+        client: client as unknown as import('@imp/core/host/client').ImpClient,
+        commits,
+        authCalls,
+        triggerConflictOnce: () => { forceConflictOnce = true; },
+      };
+    };
+
+    try {
+      const store = makeDirectDrawerClient();
+      const hostEl = currentFakeDoc.createElement('div');
+      currentFakeDoc.body.appendChild(hostEl);
+      const dCtx = makeCtx({ view: 'tasks', task: 't-grant' });
+      const handle = tasksMod.mountTasksDetail(hostEl as unknown as HTMLElement, dCtx.ctx, { client: store.client });
+      await waitTick();
+      await waitTick();
+
+      const findOpt = (id: string) =>
+        hostEl.querySelectorAll('[data-action="choose-option"]').find((b) => b.dataset['optionId'] === id);
+
+      // Grant badge renders strictly on matching one_way option.
+      const badges = hostEl.querySelectorAll('[data-part="decision-policy-grant-badge"]');
+      assert.equal(badges.length, 1);
+      assert.equal(badges[0]!.textContent, 'Grants core for t-grant');
+      assert.ok(hostEl.querySelector('[data-part="attention-badge"]'));
+
+      // Offline blocks one_way before opening confirmGate.
+      const origSync = dCtx.syncSig.peek();
+      dCtx.syncSig.value = { ...origSync, phase: 'offline' } as typeof origSync;
+      findOpt('approve')!.click();
+      await waitTick();
+      assert.equal(openedGates.length, 0);
+      assert.equal(store.commits.length, 0);
+      dCtx.syncSig.value = origSync;
+
+      // Cancel / Escape on confirmGate discloses exact roots + task_id + policy node and sends 0 commits.
+      findOpt('approve')!.click();
+      await waitTick();
+      assert.equal(openedGates.length, 1);
+      assert.equal(openedGates[0]!.el.reversibility, 'one-way');
+      assert.ok(openedGates[0]!.el.description?.includes(`Grants protected root core for t-grant in ${policyId}.`));
+      openedGates[0]!.resolve(false);
+      await waitTick();
+      assert.equal(store.commits.length, 0);
+      assert.equal(currentFakeDoc.querySelector('imp-confirm-gate'), null);
+
+      // Confirmed one_way hitting genuine 409 rolls back optimistic attention-badge removal, shows error, no retry.
+      store.triggerConflictOnce();
+      findOpt('approve')!.click();
+      await waitTick();
+      assert.equal(openedGates.length, 2);
+      openedGates[1]!.resolve(true);
+      await waitTick();
+      await waitTick();
+      assert.equal(store.commits.length, 1);
+      assert.ok(hostEl.querySelector('[data-part="attention-badge"]'), 'optimistic NO_ATT patch rolled back on 409');
+      assert.equal(hostEl.querySelectorAll('[data-part="decision-policy-grant-badge"]').length, 1);
+
+      // Confirmed one_way succeeds against bumped policyNode v15 with human:owner and no stray `confirmed` key.
+      findOpt('approve')!.click();
+      await waitTick();
+      assert.equal(openedGates.length, 3);
+      openedGates[2]!.resolve(true);
+      await waitTick();
+      await waitTick();
+      assert.equal(store.commits.length, 2);
+      assert.ok(store.authCalls.includes('/stores/default/api/auth/status'));
+      assert.deepEqual(store.commits[1]!['preconditions'], [
+        { NodeVersion: { id: 'inb-drawer-g1', expected: 4 } },
+        { NodeVersion: { id: policyId, expected: 15 } },
+      ]);
+      assert.equal(JSON.stringify(store.commits[1]!).includes('"confirmed"'), false);
+
+      handle.dispose();
+      dCtx.ac.abort();
+      hostEl.remove();
+
+      // Aborting sig while confirmGate is open dismisses gate and sends 0 commits.
+      const abortStore = makeDirectDrawerClient();
+      const abortHost = currentFakeDoc.createElement('div');
+      currentFakeDoc.body.appendChild(abortHost);
+      const abortCtx = makeCtx({ view: 'tasks', task: 't-grant' });
+      const abortHandle = tasksMod.mountTasksDetail(abortHost as unknown as HTMLElement, abortCtx.ctx, { client: abortStore.client });
+      await waitTick();
+      await waitTick();
+      const abortBtn = abortHost.querySelectorAll('[data-action="choose-option"]').find((b) => b.dataset['optionId'] === 'approve');
+      assert.ok(abortBtn);
+      abortBtn.click();
+      await waitTick();
+      assert.equal(openedGates.length, 4);
+      abortCtx.ac.abort();
+      await waitTick();
+      assert.equal(abortStore.commits.length, 0);
+      assert.equal(currentFakeDoc.querySelector('imp-confirm-gate'), null);
+      abortHandle.dispose();
+      abortHost.remove();
+
+      // two_way option commits directly without opening confirmGate.
+      const twoWayStore = makeDirectDrawerClient();
+      const twoWayHost = currentFakeDoc.createElement('div');
+      currentFakeDoc.body.appendChild(twoWayHost);
+      const twoWayCtx = makeCtx({ view: 'tasks', task: 't-grant' });
+      const twoWayHandle = tasksMod.mountTasksDetail(twoWayHost as unknown as HTMLElement, twoWayCtx.ctx, { client: twoWayStore.client });
+      await waitTick();
+      await waitTick();
+      const declineBtn = twoWayHost.querySelectorAll('[data-action="choose-option"]').find((b) => b.dataset['optionId'] === 'decline');
+      assert.ok(declineBtn);
+      declineBtn.click();
+      await waitTick();
+      await waitTick();
+      assert.equal(openedGates.length, 4);
+      assert.equal(twoWayStore.commits.length, 1);
+      twoWayHandle.dispose();
+      twoWayCtx.ac.abort();
+      twoWayHost.remove();
+    } finally {
+      if (prevGate) ceRegistry.set('imp-confirm-gate', prevGate);
+      else ceRegistry.delete('imp-confirm-gate');
+    }
+  });
 });
