@@ -1133,6 +1133,54 @@ run_fast_install "lin_nocolor_wins" "${LINUX_SHIM}" CARGO_TERM_COLOR=always NO_C
 assert_contains "fast NO_COLOR beats CARGO_TERM_COLOR" "COLOR=never" "$(cat "${FAST_LOG}")"
 pass "fast Cargo source-build flags, OS-safe linker (Linux mold/lld, macOS native), sccache fallback, and color precedence"
 
+# 6c. POSIX source-build per-step elapsed timers & summary (missing date, GNU +%s.%N, BSD .N).
+TIMER_NO_DATE_HOME="${TMP_ROOT}/timer_nodate_home"
+mkdir -p "${TIMER_NO_DATE_HOME}"
+timer_out="$(env -i HOME="${TIMER_NO_DATE_HOME}" PATH="${LINUX_SHIM}:${FAST_BASE_BIN}" TMPDIR="${CORE_TMP}" \
+  IMP_SOURCE_DIR="${FAKE_SRC}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  sh "${ROOT_INSTALL}" --from-source --install-dir "${TIMER_NO_DATE_HOME}/.local/bin" --no-setup --yes 2>&1)"
+assert_contains "timer missing-date logs install step" "[imp-install] Installing imp to " "${timer_out}"
+assert_not_contains "timer missing-date omits fabricated summary" "Build summary:" "${timer_out}"
+assert_not_contains "timer missing-date omits fabricated 0.0s" "(0.0s)" "${timer_out}"
+
+TIMER_DATE_BIN="${TMP_ROOT}/timer_date_bin"
+TIMER_DATE_SEQ="${TMP_ROOT}/timer_date.seq"
+mkdir -p "${TIMER_DATE_BIN}"
+cat > "${TIMER_DATE_BIN}/date" <<EOF
+#!/bin/sh
+set -eu
+line="\$(head -n 1 '${TIMER_DATE_SEQ}')"
+tail -n +2 '${TIMER_DATE_SEQ}' > '${TIMER_DATE_SEQ}.next'
+mv '${TIMER_DATE_SEQ}.next' '${TIMER_DATE_SEQ}'
+printf '%s\n' "\${line}"
+EOF
+chmod 0755 "${TIMER_DATE_BIN}/date"
+
+printf '1000.01\n1000.20\n1074.49\n1074.50\n1075.40\n1075.60\n' > "${TIMER_DATE_SEQ}"
+TIMER_GNU_HOME="${TMP_ROOT}/timer_gnu_home"
+mkdir -p "${TIMER_GNU_HOME}"
+timer_out="$(env -i HOME="${TIMER_GNU_HOME}" PATH="${TIMER_DATE_BIN}:${LINUX_SHIM}:${FAST_BASE_BIN}" TMPDIR="${CORE_TMP}" \
+  IMP_SOURCE_DIR="${FAKE_SRC}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  sh "${ROOT_INSTALL}" --from-source --install-dir "${TIMER_GNU_HOME}/.local/bin" --no-setup --yes 2>&1)"
+timer_bin_bytes="$(wc -c < "${TIMER_GNU_HOME}/.local/bin/imp" | tr -d '[:space:]')"
+assert_contains "timer GNU cargo elapsed" "[imp-install] Compiled imp (1m 14.2s)" "${timer_out}"
+assert_contains "timer GNU install elapsed" "[imp-install] Installed binary (0.9s)" "${timer_out}"
+assert_contains "timer GNU summary" \
+  "[imp-install] Build summary: cargo 1m 14.2s · install 0.9s | total 1m 15.6s | binary ${timer_bin_bytes} B | profile release (opt=1, lto=off, cgu=256)" \
+  "${timer_out}"
+assert_not_contains "timer GNU no CR" $'\r' "${timer_out}"
+
+printf '2000.N\n2001.N\n2005.N\n2005.N\n2006.N\n2006.N\n' > "${TIMER_DATE_SEQ}"
+TIMER_BSD_HOME="${TMP_ROOT}/timer_bsd_home"
+mkdir -p "${TIMER_BSD_HOME}"
+timer_out="$(env -i HOME="${TIMER_BSD_HOME}" PATH="${TIMER_DATE_BIN}:${MAC_SHIM}:${FAST_BASE_BIN}" TMPDIR="${CORE_TMP}" \
+  IMP_SOURCE_DIR="${FAKE_SRC}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  sh "${ROOT_INSTALL}" --from-source --install-dir "${TIMER_BSD_HOME}/.local/bin" --no-setup --yes 2>&1)"
+assert_contains "timer BSD cargo elapsed" "[imp-install] Compiled imp (4.0s)" "${timer_out}"
+assert_contains "timer BSD install elapsed" "[imp-install] Installed binary (1.0s)" "${timer_out}"
+assert_contains "timer BSD total" "total 6.0s" "${timer_out}"
+pass "POSIX source-build per-step elapsed timers and summary (missing date, GNU, BSD)"
+
 # 7. Opt-in --with-service and --with-tailscale E2E with real `imp` binary + stubbed PATH binaries.
 if [[ -n "${REAL_IMP}" && -x "${REAL_IMP}" ]]; then
   ADDON_HOME="${TMP_ROOT}/addon_home"

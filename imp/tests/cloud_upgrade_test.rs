@@ -1669,6 +1669,20 @@ async fn release_channel_bare_upgrade_check_download_sha256_and_mismatch() {
     assert_eq!(ok_v["canary_passed"], true);
     assert_eq!(ok_v["new_slot"], "slot-v9.9.9");
     assert_eq!(ok_v["cli_sync"]["status"], "synced");
+    assert!(ok_v["total_elapsed_ms"].is_u64(), "missing total_elapsed_ms: {ok_v}");
+    let ok_steps = ok_v["steps"].as_array().expect("release upgrade steps array");
+    let ok_step_names: Vec<&str> = ok_steps.iter().filter_map(|s| s["name"].as_str()).collect();
+    for expected in ["fetch", "canary", "install/reload"] {
+        assert!(ok_step_names.contains(&expected), "missing {expected} in {ok_step_names:?}");
+    }
+    for s in ok_steps {
+        assert!(s["elapsed_ms"].is_u64() && s["status"] == "ok", "bad step: {s}");
+    }
+    assert!(
+        !String::from_utf8_lossy(&ok.stderr).contains('\r'),
+        "release --json stderr leaked CR: {:?}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
     assert_eq!(
         fs::canonicalize(&installed_imp).unwrap(),
         fs::canonicalize(data_dir.join("slots/current/bin/imp")).unwrap()
@@ -2054,6 +2068,7 @@ fn upgrade_ansi_highlighting_respects_modes_and_scrubs_unsafe_escapes_and_secret
         message: native.into(),
         timestamp_ms: 1,
         slot_id: Some("slot-1".into()),
+        step: None,
     };
     let first = format_stage_event(tty_theme, &ev, true, Some(Duration::from_millis(250)));
     assert_eq!(first.len(), 2);
@@ -2067,7 +2082,10 @@ fn upgrade_ansi_highlighting_respects_modes_and_scrubs_unsafe_escapes_and_secret
 
 #[tokio::test]
 async fn upgrade_cli_and_staging_wire_fast_cargo_env_and_ansi_color_end_to_end() {
-    use impromptu::supervise::{stage_candidate_into_slot_with_color, UpdateStageEvent, UpdateStageKind};
+    use impromptu::supervise::{
+        stage_candidate_into_slot_with_color, StepStatus, UpdateStageEvent, UpdateStageKind,
+        UpdateStepSignal,
+    };
 
     let tmp = TempDir::new().unwrap();
     let cfg_dir = tmp.path().join("cfg");
@@ -2118,12 +2136,23 @@ async fn upgrade_cli_and_staging_wire_fast_cargo_env_and_ansi_color_end_to_end()
     assert!(!err.contains('\x1b'), "error tail must stay ANSI-free: {err}");
     assert!(err.contains("Compiling imp v0.0.1"), "{err}");
     let mut building = Vec::new();
+    let mut step_signals = Vec::new();
     while let Some(ev) = rx.recv().await {
+        if let Some(sig) = ev.step {
+            step_signals.push(sig);
+        }
         if ev.stage == UpdateStageKind::Building {
             building.push(ev.message);
         }
     }
     assert_eq!(building, vec!["   \x1b[1;32mCompiling\x1b[0m imp v0.0.1"]);
+    assert!(
+        matches!(&step_signals[..], [
+            UpdateStepSignal::Started { name: s_name, .. },
+            UpdateStepSignal::Finished { timing, .. },
+        ] if s_name == "build" && timing.name == "build" && timing.status == StepStatus::Failed),
+        "unexpected step signals: {step_signals:?}"
+    );
     let dumped = fs::read_to_string(&env_dump).unwrap();
     assert!(dumped.contains("COLOR=always"), "{dumped}");
     assert!(dumped.contains(&format!("TARGET={}", data_dir.join("build-target").display())), "{dumped}");
@@ -2220,9 +2249,14 @@ async fn upgrade_cli_and_staging_wire_fast_cargo_env_and_ansi_color_end_to_end()
     let stdout_c = String::from_utf8_lossy(&out_color.stdout);
     assert!(stderr_c.contains("\x1b[1;32mCompiling\x1b[0m"), "{stderr_c:?}");
     assert!(stderr_c.contains("v0.0.1") && stderr_c.contains("v0.0.2"), "{stderr_c:?}");
+    assert!(!stderr_c.contains('\r'), "forced-color pipe must not emit spinner CR: {stderr_c:?}");
+    assert!(stderr_c.contains("Compiled imp (release, opt=1, lto=off)"), "{stderr_c:?}");
     assert!(stdout_c.contains('\x1b') && stdout_c.contains("upgrade sync: applied"), "{stdout_c:?}");
+    for expected in ["upgrade summary", "v0.0.1", "v0.0.2", "cargo", "Total", "Reload"] {
+        assert!(stdout_c.contains(expected), "missing {expected:?} in {stdout_c:?}");
+    }
 
-    // NO_COLOR=1, --json, --agent, and plain non-TTY all emit zero ANSI and --color never.
+    // NO_COLOR=1, --json, --agent, and plain non-TTY all emit zero ANSI, zero CR, and --color never.
     for (label, args, envs) in [
         ("non-tty", &[][..], &[][..]),
         ("NO_COLOR=1", &[][..], &[("FORCE_COLOR", "1"), ("NO_COLOR", "1")][..]),
@@ -2235,8 +2269,118 @@ async fn upgrade_cli_and_staging_wire_fast_cargo_env_and_ansi_color_end_to_end()
         assert!(out.status.success(), "{label} failed: stdout={so} stderr={se}");
         assert!(!so.contains('\x1b'), "{label} stdout leaked ANSI: {so:?}");
         assert!(!se.contains('\x1b'), "{label} stderr leaked ANSI: {se:?}");
+        assert!(!so.contains('\r') && !se.contains('\r'), "{label} leaked CR: so={so:?} se={se:?}");
+        if matches!(label, "--json" | "--agent") {
+            assert!(se.is_empty(), "{label} stderr must stay silent: {se:?}");
+            let v: Value = serde_json::from_str(&so).expect("pure JSON stdout");
+            assert_eq!(v["changed"], true);
+            assert_eq!(v["deferred_busy"], false);
+            assert_eq!(v["busy_agents"], serde_json::json!([]));
+            assert!(v["candidate"].is_object());
+            assert_eq!(v["new_rev"], "v0.0.2");
+            assert_eq!(v["reloaded"], true);
+            assert!(v["total_elapsed_ms"].is_u64(), "{v}");
+            let names: Vec<&str> = v["steps"]
+                .as_array()
+                .expect("steps array")
+                .iter()
+                .filter_map(|s| s["name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["check", "cargo"], "{v}");
+        } else {
+            assert!(so.contains("upgrade summary:") && so.contains("Total: "), "{label}: {so}");
+            assert!(se.contains("[upgrade] Compiled imp (release, opt=1, lto=off) ("), "{se}");
+        }
         let l = fs::read_to_string(&cargo_log).unwrap();
         assert!(l.contains("COLOR=never") && l.contains("--color never"), "{label}: {l}");
     }
+
+    // 3. Multi-phase `--head` sync (fetch -> frontend -> cargo -> install) + binary size,
+    //    and silent custom command falling back to a single `apply` step.
+    let fake_target = tmp.path().join("installed_imp");
+    fs::write(&fake_target, vec![b'x'; 2_500]).unwrap();
+    let head_sh = tmp.path().join("fake_head.sh");
+    common::write_executable(
+        &head_sh,
+        "#!/bin/sh\n\
+         printf '[imp-install] Updating managed Impromptu checkout in /opt/src...\\n'\n\
+         printf 'Unpacking objects: 100%% (3/3), done.\\n'\n\
+         printf '[imp-install] Fetched source (0.4s)\\n'\n\
+         printf '[imp-install] Building frontend...\\n'\n\
+         printf '[imp-install] Building imp from source (/opt/src)...\\n'\n\
+         printf '   Compiling impromptu v0.0.2 (/opt/src/imp)\\n'\n\
+         printf '    Finished `release` profile [optimized] target(s) in 1.2s\\n'\n\
+         printf '[imp-install] Compiled imp (1.2s)\\n'\n\
+         printf '[imp-install] Installing imp to /opt/bin...\\n'\n\
+         printf '[imp-install] Installed binary (0.1s)\\n'\n",
+    );
+    let head_cfg = tmp.path().join("head_sync.toml");
+    fs::write(
+        &head_cfg,
+        format!(
+            "[upgrade]\nenabled = true\nchannel = \"head\"\nallow_source_build = true\n\
+             [upgrade.detector]\nkind = \"command\"\nargv = [\"/bin/sh\", \"{}\"]\npoll_secs = 60\n\
+             [upgrade.updater]\nkind = \"source_build\"\nargv = [\"/bin/sh\", \"{}\"]\n\
+             reload_target = \"{}\"\n\
+             [upgrade.autoreload]\nkind = \"noop\"\n",
+            check_sh.display(),
+            head_sh.display(),
+            fake_target.display()
+        ),
+    )
+    .unwrap();
+    let head_json = Command::new(&imp_bin)
+        .env_clear()
+        .env("HOME", tmp.path())
+        .env("PATH", &fake_bin)
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .args(["--config", head_cfg.to_str().unwrap(), "upgrade", "--json"])
+        .output()
+        .unwrap();
+    assert!(head_json.status.success(), "{}", String::from_utf8_lossy(&head_json.stderr));
+    let hv: Value = serde_json::from_slice(&head_json.stdout).unwrap();
+    let h_names: Vec<&str> =
+        hv["steps"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
+    assert_eq!(h_names, vec!["check", "fetch", "frontend", "cargo", "install"], "{hv}");
+
+    let head_plain = Command::new(&imp_bin)
+        .env_clear()
+        .env("HOME", tmp.path())
+        .env("PATH", &fake_bin)
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .args(["--config", head_cfg.to_str().unwrap(), "upgrade"])
+        .output()
+        .unwrap();
+    assert!(head_plain.status.success(), "{}", String::from_utf8_lossy(&head_plain.stderr));
+    let hp_out = String::from_utf8_lossy(&head_plain.stdout);
+    assert!(hp_out.contains("Mode: source (--head) (release, "), "{hp_out}");
+    assert!(hp_out.contains("Binary: 2.5 KB"), "{hp_out}");
+    assert!(hp_out.contains("Reload: Not running"), "{hp_out}");
+
+    let quiet_cfg = tmp.path().join("quiet_sync.toml");
+    fs::write(
+        &quiet_cfg,
+        format!(
+            "[upgrade]\nenabled = true\nallow_source_build = true\n\
+             [upgrade.detector]\nkind = \"command\"\nargv = [\"/bin/sh\", \"{}\"]\npoll_secs = 60\n\
+             [upgrade.updater]\nkind = \"command\"\nargv = [\"/bin/sh\", \"-c\", \"exit 0\"]\n\
+             [upgrade.autoreload]\nkind = \"noop\"\n",
+            check_sh.display()
+        ),
+    )
+    .unwrap();
+    let quiet_json = Command::new(&imp_bin)
+        .env_clear()
+        .env("HOME", tmp.path())
+        .env("PATH", &fake_bin)
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .args(["--config", quiet_cfg.to_str().unwrap(), "upgrade", "sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(quiet_json.status.success(), "{}", String::from_utf8_lossy(&quiet_json.stderr));
+    let qv: Value = serde_json::from_slice(&quiet_json.stdout).unwrap();
+    let q_names: Vec<&str> =
+        qv["steps"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
+    assert_eq!(q_names, vec!["check", "apply"], "{qv}");
 }
 

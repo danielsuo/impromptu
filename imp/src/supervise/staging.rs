@@ -54,6 +54,42 @@ pub enum UpdateStageKind {
     Failed,
 }
 
+/// Outcome of a single timed upgrade phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Ok,
+    Failed,
+    Cancelled,
+}
+
+/// Structured wall-clock timing for one executed upgrade phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTiming {
+    pub name: String,
+    pub elapsed_ms: u64,
+    pub status: StepStatus,
+}
+
+/// Lifecycle marker attached to an [`UpdateStageEvent`] when a timed phase starts or settles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum UpdateStepSignal {
+    Started {
+        name: String,
+        label: String,
+    },
+    Finished {
+        timing: StepTiming,
+        label: String,
+    },
+}
+
+/// Converts a [`Duration`] to whole milliseconds, saturating at `u64::MAX`.
+pub fn duration_to_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateStageEvent {
     pub run_id: String,
@@ -62,6 +98,8 @@ pub struct UpdateStageEvent {
     pub timestamp_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<UpdateStepSignal>,
 }
 
 /// Scans an ANSI escape sequence beginning at `start`, returning `(end, is_safe_sgr)`.
@@ -203,7 +241,64 @@ pub(crate) fn emit_stage(
             message: scrub_update_log_line(raw_message.as_ref()),
             timestamp_ms: now_epoch_ms(),
             slot_id: slot_id.map(str::to_string),
+            step: None,
         });
+    }
+}
+
+/// Emits paired [`UpdateStepSignal::Started`] / [`UpdateStepSignal::Finished`] events and returns
+/// authoritative [`StepTiming`] records for an upgrade run.
+#[derive(Clone, Copy)]
+pub(crate) struct StepEmitter<'a> {
+    pub(crate) tx: Option<&'a mpsc::UnboundedSender<UpdateStageEvent>>,
+    pub(crate) run_id: &'a str,
+    pub(crate) slot_id: &'a str,
+}
+
+impl StepEmitter<'_> {
+    fn send(&self, stage: UpdateStageKind, label: &str, signal: UpdateStepSignal) {
+        if let Some(sender) = self.tx {
+            let _ = sender.send(UpdateStageEvent {
+                run_id: self.run_id.to_string(),
+                stage,
+                message: scrub_update_log_line(label),
+                timestamp_ms: now_epoch_ms(),
+                slot_id: Some(self.slot_id.to_string()),
+                step: Some(signal),
+            });
+        }
+    }
+
+    pub(crate) fn start(&self, stage: UpdateStageKind, name: &str, label: &str) -> Instant {
+        let clean = scrub_update_log_line(label);
+        self.send(
+            stage,
+            &clean,
+            UpdateStepSignal::Started { name: name.to_string(), label: clean.clone() },
+        );
+        Instant::now()
+    }
+
+    pub(crate) fn finish(
+        &self,
+        stage: UpdateStageKind,
+        name: &str,
+        label: &str,
+        started: Instant,
+        status: StepStatus,
+    ) -> StepTiming {
+        let timing = StepTiming {
+            name: name.to_string(),
+            elapsed_ms: duration_to_ms(started.elapsed()),
+            status,
+        };
+        let clean = scrub_update_log_line(label);
+        self.send(
+            stage,
+            &clean,
+            UpdateStepSignal::Finished { timing: timing.clone(), label: clean.clone() },
+        );
+        timing
     }
 }
 
@@ -1026,6 +1121,16 @@ impl FastCargoBuild {
         }
         parts.join(", ")
     }
+
+    /// Compact Cargo profile label for live compilation spinner lines.
+    pub fn short_profile(&self) -> String {
+        format!("release, opt={}, lto={}", self.opt_level, self.lto)
+    }
+
+    /// Full Cargo profile label naming the actual `--release` profile plus active tuning.
+    pub fn profile_label(&self) -> String {
+        format!("release, {}", self.summary())
+    }
 }
 
 fn env_assignment_key(arg: &str) -> Option<&str> {
@@ -1314,6 +1419,29 @@ struct StreamedBuildSpec<'a> {
     progress_tx: Option<&'a mpsc::UnboundedSender<UpdateStageEvent>>,
 }
 
+struct ProcessGroupKillGuard(Option<u32>);
+
+impl ProcessGroupKillGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take() {
+            #[cfg(unix)]
+            impromptu_core::child::signal_process_group_kill(pid);
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+    }
+}
+
+impl Drop for ProcessGroupKillGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 async fn run_build_command_streamed(spec: StreamedBuildSpec<'_>) -> Result<(), String> {
     if spec.argv.is_empty() {
         return Err("build command argv must not be empty".into());
@@ -1334,7 +1462,7 @@ async fn run_build_command_streamed(spec: StreamedBuildSpec<'_>) -> Result<(), S
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed spawning build command '{}': {e}", spec.argv[0]))?;
-    let child_pid = child.id();
+    let mut pg_guard = ProcessGroupKillGuard(child.id());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
@@ -1375,6 +1503,7 @@ async fn run_build_command_streamed(spec: StreamedBuildSpec<'_>) -> Result<(), S
                         message: scrub_update_log_line_ansi(&line),
                         timestamp_ms: now_epoch_ms(),
                         slot_id: Some(spec.slot_id.to_string()),
+                        step: None,
                     });
                 }
             } else {
@@ -1392,6 +1521,7 @@ async fn run_build_command_streamed(spec: StreamedBuildSpec<'_>) -> Result<(), S
             tail.push(plain);
         }
         let status = child.wait().await.map_err(|e| format!("wait build command failed: {e}"))?;
+        pg_guard.disarm();
         if !status.success() {
             return Err(format!(
                 "isolated build failed with status {} ({})",
@@ -1405,10 +1535,7 @@ async fn run_build_command_streamed(spec: StreamedBuildSpec<'_>) -> Result<(), S
     match res {
         Ok(inner) => inner,
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child_pid {
-                impromptu_core::child::signal_process_group_kill(pid);
-            }
+            pg_guard.kill_now();
             let _ = child.kill().await;
             let _ = child.wait().await;
             Err(format!("isolated build timed out after {}s", spec.timeout.as_secs()))
@@ -1438,6 +1565,14 @@ pub async fn stage_candidate_into_slot(
     .await
 }
 
+/// Result of staging a candidate slot together with per-phase timings and build profile.
+pub(crate) struct StagedCandidate {
+    pub(crate) staging_dir: PathBuf,
+    pub(crate) manifest: SlotManifest,
+    pub(crate) steps: Vec<StepTiming>,
+    pub(crate) build_profile: Option<String>,
+}
+
 /// Like [`stage_candidate_into_slot`], optionally enabling ANSI SGR color (`--color always` /
 /// `CARGO_TERM_COLOR=always`) on streamed source-build events for interactive TTY callers.
 /// Error strings and non-`Building` events remain strictly ANSI-free.
@@ -1450,6 +1585,28 @@ pub async fn stage_candidate_into_slot_with_color(
     color_output: bool,
     progress_tx: Option<&mpsc::UnboundedSender<UpdateStageEvent>>,
 ) -> Result<(PathBuf, SlotManifest), String> {
+    let staged = stage_candidate_into_slot_timed(
+        layout,
+        run_id,
+        slot_id,
+        source,
+        build_timeout,
+        color_output,
+        progress_tx,
+    )
+    .await?;
+    Ok((staged.staging_dir, staged.manifest))
+}
+
+pub(crate) async fn stage_candidate_into_slot_timed(
+    layout: &SuperviseLayout,
+    run_id: &str,
+    slot_id: &str,
+    source: &CandidateSource,
+    build_timeout: Duration,
+    color_output: bool,
+    progress_tx: Option<&mpsc::UnboundedSender<UpdateStageEvent>>,
+) -> Result<StagedCandidate, String> {
     let clean_run = validate_run_id(run_id)?;
     let clean_slot = validate_slot_id(slot_id)?;
 
@@ -1479,10 +1636,16 @@ pub async fn stage_candidate_into_slot_with_color(
                 m
             }
         };
-        return Ok((staging_dir.clone(), manifest));
+        return Ok(StagedCandidate {
+            staging_dir: staging_dir.clone(),
+            manifest,
+            steps: Vec::new(),
+            build_profile: None,
+        });
     }
 
     let staging_dir = create_staging_slot_dir(layout, &clean_run)?;
+    let emitter = StepEmitter { tx: progress_tx, run_id: &clean_run, slot_id: &clean_slot };
     emit_stage(
         progress_tx,
         &clean_run,
@@ -1491,8 +1654,10 @@ pub async fn stage_candidate_into_slot_with_color(
         format!("staging candidate slot '{clean_slot}' in isolated directory"),
     );
 
-    let staged_res: Result<SlotManifest, String> = (async {
+    let staged_res: Result<(SlotManifest, Vec<StepTiming>, Option<String>), String> = (async {
         let mut files = BTreeMap::new();
+        let mut steps = Vec::new();
+        let mut build_profile = None;
         let staged_bin = staging_dir.join("bin/imp");
         let git_sha;
 
@@ -1510,6 +1675,7 @@ pub async fn stage_candidate_into_slot_with_color(
                     .unwrap_or_else(|| layout.state_dir.join("build-target"));
                 ensure_private_dir_strict(&target_dir)?;
                 let tuning = resolve_fast_cargo_build_async(color_output).await;
+                build_profile = Some(tuning.profile_label());
                 emit_stage(
                     progress_tx,
                     &clean_run,
@@ -1528,7 +1694,13 @@ pub async fn stage_candidate_into_slot_with_color(
                         .push(("IMP_STAGING_DIR".to_string(), staging_dir.as_os_str().to_owned()));
                     build_envs
                         .push(("IMP_STAGING_BIN".to_string(), staged_bin.as_os_str().to_owned()));
-                    run_build_command_streamed(StreamedBuildSpec {
+                    // Emit step markers on `Staging` so `Building` stays strictly raw build lines.
+                    let step_started = emitter.start(
+                        UpdateStageKind::Staging,
+                        "build",
+                        "Running build command",
+                    );
+                    let build_res = run_build_command_streamed(StreamedBuildSpec {
                         argv,
                         workdir: repo_dir,
                         extra_envs: &build_envs,
@@ -1538,7 +1710,24 @@ pub async fn stage_candidate_into_slot_with_color(
                         preserve_ansi: color_output,
                         progress_tx,
                     })
-                    .await?;
+                    .await;
+                    if let Err(err) = build_res {
+                        steps.push(emitter.finish(
+                            UpdateStageKind::Staging,
+                            "build",
+                            "Running build command",
+                            step_started,
+                            StepStatus::Failed,
+                        ));
+                        return Err(err);
+                    }
+                    steps.push(emitter.finish(
+                        UpdateStageKind::Staging,
+                        "build",
+                        "Built candidate",
+                        step_started,
+                        StepStatus::Ok,
+                    ));
                     if !staged_bin.is_file() {
                         let built_bin = target_dir.join("release/imp");
                         if built_bin.is_file() {
@@ -1558,7 +1747,12 @@ pub async fn stage_candidate_into_slot_with_color(
                             "IMP_STAGING_DIR".to_string(),
                             staging_dir.as_os_str().to_owned(),
                         )];
-                        run_build_command_streamed(StreamedBuildSpec {
+                        let fe_started = emitter.start(
+                            UpdateStageKind::Staging,
+                            "frontend",
+                            "Building frontend",
+                        );
+                        let fe_res = run_build_command_streamed(StreamedBuildSpec {
                             argv: &fe_argv,
                             workdir: repo_dir,
                             extra_envs: &fe_envs,
@@ -1568,10 +1762,32 @@ pub async fn stage_candidate_into_slot_with_color(
                             preserve_ansi: color_output,
                             progress_tx,
                         })
-                        .await?;
+                        .await;
+                        if let Err(err) = fe_res {
+                            steps.push(emitter.finish(
+                                UpdateStageKind::Staging,
+                                "frontend",
+                                "Building frontend",
+                                fe_started,
+                                StepStatus::Failed,
+                            ));
+                            return Err(err);
+                        }
+                        steps.push(emitter.finish(
+                            UpdateStageKind::Staging,
+                            "frontend",
+                            "Built frontend",
+                            fe_started,
+                            StepStatus::Ok,
+                        ));
                     }
+                    let short_profile = tuning.short_profile();
+                    let cargo_label = format!("Compiling imp ({short_profile})");
+                    let cargo_done = format!("Compiled imp ({short_profile})");
+                    let cargo_started =
+                        emitter.start(UpdateStageKind::Staging, "cargo", &cargo_label);
                     let cargo_argv = tuning.cargo_build_argv("impromptu", "imp");
-                    run_build_command_streamed(StreamedBuildSpec {
+                    let cargo_res = run_build_command_streamed(StreamedBuildSpec {
                         argv: &cargo_argv,
                         workdir: repo_dir,
                         extra_envs: &build_envs,
@@ -1581,17 +1797,56 @@ pub async fn stage_candidate_into_slot_with_color(
                         preserve_ansi: color_output,
                         progress_tx,
                     })
-                    .await?;
+                    .await;
+                    if let Err(err) = cargo_res {
+                        steps.push(emitter.finish(
+                            UpdateStageKind::Staging,
+                            "cargo",
+                            &cargo_label,
+                            cargo_started,
+                            StepStatus::Failed,
+                        ));
+                        return Err(err);
+                    }
+                    steps.push(emitter.finish(
+                        UpdateStageKind::Staging,
+                        "cargo",
+                        &cargo_done,
+                        cargo_started,
+                        StepStatus::Ok,
+                    ));
                     let built_bin = target_dir.join("release/imp");
                     copy_executable_0755(&built_bin, &staged_bin)?;
                 }
             }
             CandidateSource::StagedBinary { bin_path, ui_dir, target_rev } => {
                 git_sha = target_rev.clone();
-                copy_executable_0755(bin_path, &staged_bin)?;
-                if let Some(ui_src) = ui_dir {
-                    copy_dir_recursive(ui_src, &staging_dir.join("ui"), "ui", &mut files)?;
+                let stage_started =
+                    emitter.start(UpdateStageKind::Staging, "stage", "Staging candidate binary");
+                let copy_res = (|| {
+                    copy_executable_0755(bin_path, &staged_bin)?;
+                    if let Some(ui_src) = ui_dir {
+                        copy_dir_recursive(ui_src, &staging_dir.join("ui"), "ui", &mut files)?;
+                    }
+                    Ok::<(), String>(())
+                })();
+                if let Err(err) = copy_res {
+                    steps.push(emitter.finish(
+                        UpdateStageKind::Staging,
+                        "stage",
+                        "Staging candidate binary",
+                        stage_started,
+                        StepStatus::Failed,
+                    ));
+                    return Err(err);
                 }
+                steps.push(emitter.finish(
+                    UpdateStageKind::Staging,
+                    "stage",
+                    "Staged candidate binary",
+                    stage_started,
+                    StepStatus::Ok,
+                ));
             }
             CandidateSource::ReleaseArtifact {
                 release_base_url,
@@ -1605,43 +1860,73 @@ pub async fn stage_candidate_into_slot_with_color(
                     Some(t) if !t.trim().is_empty() => t.trim().to_string(),
                     _ => current_release_archive_triple()?.to_string(),
                 };
-                let budget_mb = max_staging_disk_mb.unwrap_or(DEFAULT_MAX_STAGING_DISK_MB);
-                let max_staging_bytes = budget_mb.saturating_mul(1024 * 1024);
-                let dl_dir = staging_dir.join(".download");
-                let verified = download_and_verify_release_archive(
-                    &ReleaseDownloadSpec {
-                        release_base_url: release_base_url.clone(),
-                        tag: tag.clone(),
-                        target_triple: triple,
-                        signing_pubkey_path: signing_pubkey_path.clone(),
-                        max_archive_bytes: max_staging_bytes,
-                        allow_loopback_http: *allow_loopback_http,
-                        timeout: build_timeout,
-                    },
-                    &dl_dir,
-                )
-                .await?;
-                let pkg_name = verified
-                    .archive_name
-                    .strip_suffix(".tar.gz")
-                    .ok_or_else(|| "unexpected release archive suffix".to_string())?
-                    .to_string();
-                let remaining_budget = max_staging_bytes.saturating_sub(verified.bytes);
-                let archive_path = verified.archive_path.clone();
-                let stage_target = staging_dir.clone();
-                let extracted = tokio::task::spawn_blocking(move || {
-                    extract_release_tar_gz_streaming(
-                        &archive_path,
-                        &pkg_name,
-                        &stage_target,
-                        remaining_budget,
+                let fetch_label = format!("Downloading and verifying {tag} ({triple})");
+                let fetch_done = format!("Downloaded and verified {tag}");
+                let fetch_started =
+                    emitter.start(UpdateStageKind::Staging, "fetch", &fetch_label);
+                let fetch_res: Result<(BTreeMap<String, String>, String), String> = (async {
+                    let budget_mb = max_staging_disk_mb.unwrap_or(DEFAULT_MAX_STAGING_DISK_MB);
+                    let max_staging_bytes = budget_mb.saturating_mul(1024 * 1024);
+                    let dl_dir = staging_dir.join(".download");
+                    let verified = download_and_verify_release_archive(
+                        &ReleaseDownloadSpec {
+                            release_base_url: release_base_url.clone(),
+                            tag: tag.clone(),
+                            target_triple: triple,
+                            signing_pubkey_path: signing_pubkey_path.clone(),
+                            max_archive_bytes: max_staging_bytes,
+                            allow_loopback_http: *allow_loopback_http,
+                            timeout: build_timeout,
+                        },
+                        &dl_dir,
                     )
+                    .await?;
+                    let pkg_name = verified
+                        .archive_name
+                        .strip_suffix(".tar.gz")
+                        .ok_or_else(|| "unexpected release archive suffix".to_string())?
+                        .to_string();
+                    let remaining_budget = max_staging_bytes.saturating_sub(verified.bytes);
+                    let archive_path = verified.archive_path.clone();
+                    let stage_target = staging_dir.clone();
+                    let extracted = tokio::task::spawn_blocking(move || {
+                        extract_release_tar_gz_streaming(
+                            &archive_path,
+                            &pkg_name,
+                            &stage_target,
+                            remaining_budget,
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("release archive extraction task failed: {e}"))??;
+                    let _ = fs::remove_dir_all(&dl_dir);
+                    Ok((extracted, verified.tag))
                 })
-                .await
-                .map_err(|e| format!("release archive extraction task failed: {e}"))??;
-                let _ = fs::remove_dir_all(&dl_dir);
+                .await;
+                let (extracted, verified_tag) = match fetch_res {
+                    Ok(v) => {
+                        steps.push(emitter.finish(
+                            UpdateStageKind::Staging,
+                            "fetch",
+                            &fetch_done,
+                            fetch_started,
+                            StepStatus::Ok,
+                        ));
+                        v
+                    }
+                    Err(err) => {
+                        steps.push(emitter.finish(
+                            UpdateStageKind::Staging,
+                            "fetch",
+                            &fetch_label,
+                            fetch_started,
+                            StepStatus::Failed,
+                        ));
+                        return Err(err);
+                    }
+                };
                 files.extend(extracted);
-                git_sha = Some(verified.tag);
+                git_sha = Some(verified_tag);
             }
             CandidateSource::PreStagedDir { .. } => unreachable!(),
         }
@@ -1658,12 +1943,14 @@ pub async fn stage_candidate_into_slot_with_color(
             files,
         };
         write_slot_manifest(&staging_dir, &manifest)?;
-        Ok(manifest)
+        Ok((manifest, steps, build_profile))
     })
     .await;
 
     match staged_res {
-        Ok(manifest) => Ok((staging_dir, manifest)),
+        Ok((manifest, steps, build_profile)) => {
+            Ok(StagedCandidate { staging_dir, manifest, steps, build_profile })
+        }
         Err(e) => {
             cleanup_staging_slot_dir(&staging_dir);
             Err(e)

@@ -5,9 +5,9 @@
 use super::staging::{
     copy_executable_0755, detect_postgres_pre_migrate_backup, emit_stage,
     load_layout_upgrade_config, run_postgres_pre_migrate_backup, run_sqlite_backup,
-    scrub_update_log_line, sha256_file_hex, stage_candidate_into_slot_with_color,
-    verify_staged_slot_canary,
-    CanaryCheckOpts, CandidateSource, StagedSlotReport, UpdateStageEvent, UpdateStageKind,
+    scrub_update_log_line, sha256_file_hex, stage_candidate_into_slot_timed,
+    verify_staged_slot_canary, CanaryCheckOpts, CandidateSource, StagedSlotReport, StepEmitter,
+    StepStatus, StepTiming, UpdateStageEvent, UpdateStageKind,
 };
 use super::{
     atomic_symlink_replace, cleanup_staging_slot_dir, complete_update_journal,
@@ -242,6 +242,10 @@ pub enum SelfUpdateOutcome {
         backup_path: Option<PathBuf>,
         store_url: String,
         ui_url: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<StepTiming>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build_profile: Option<String>,
     },
     RolledBack {
         run_id: String,
@@ -251,7 +255,26 @@ pub enum SelfUpdateOutcome {
         quarantined: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inbox_node_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<StepTiming>,
     },
+}
+
+impl SelfUpdateOutcome {
+    /// Returns the per-phase timings recorded during this self-update run.
+    pub fn steps(&self) -> &[StepTiming] {
+        match self {
+            Self::Applied { steps, .. } | Self::RolledBack { steps, .. } => steps,
+        }
+    }
+
+    /// Returns the resolved Cargo build profile when this update built from source.
+    pub fn build_profile(&self) -> Option<&str> {
+        match self {
+            Self::Applied { build_profile, .. } => build_profile.as_deref(),
+            Self::RolledBack { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +880,8 @@ pub struct PreparedSelfUpdate {
     pub staged: StagedSlotReport,
     pub backup_path: Option<PathBuf>,
     pub lease_guard: SelfUpdateLeaseGuard,
+    pub steps: Vec<StepTiming>,
+    pub build_profile: Option<String>,
 }
 
 /// Runs Phases 1–4 (Lock/Lease -> Isolated Staging -> Canary Gate -> Pre-Swap SQLite Backup)
@@ -925,8 +950,9 @@ pub async fn prepare_self_update(
     )
     .await?;
 
+    let emitter = StepEmitter { tx: progress_tx, run_id: &run_id, slot_id: &slot_id };
     let staged_res = async {
-        let (staging_dir, _) = stage_candidate_into_slot_with_color(
+        let staged_cand = stage_candidate_into_slot_timed(
             layout,
             &run_id,
             &slot_id,
@@ -936,7 +962,12 @@ pub async fn prepare_self_update(
             progress_tx,
         )
         .await?;
+        let staging_dir = staged_cand.staging_dir;
+        let mut steps = staged_cand.steps;
+        let build_profile = staged_cand.build_profile;
 
+        let canary_started =
+            emitter.start(UpdateStageKind::Canary, "canary", "Verifying candidate canary");
         let canary_res = verify_staged_slot_canary(
             layout,
             &staging_dir,
@@ -952,8 +983,24 @@ pub async fn prepare_self_update(
         )
         .await;
         let staged = match canary_res {
-            Ok(s) => s,
+            Ok(s) => {
+                steps.push(emitter.finish(
+                    UpdateStageKind::Canary,
+                    "canary",
+                    "Verified candidate canary",
+                    canary_started,
+                    StepStatus::Ok,
+                ));
+                s
+            }
             Err(e) => {
+                steps.push(emitter.finish(
+                    UpdateStageKind::Canary,
+                    "canary",
+                    "Verifying candidate canary",
+                    canary_started,
+                    StepStatus::Failed,
+                ));
                 cleanup_staging_slot_dir(&staging_dir);
                 return Err(e);
             }
@@ -976,6 +1023,8 @@ pub async fn prepare_self_update(
         };
 
         let backup_path = if let Some(pg_opts) = pg_backup_opts {
+            let backup_started =
+                emitter.start(UpdateStageKind::BackingUp, "backup", "Backing up state");
             emit_stage(
                 progress_tx,
                 &run_id,
@@ -983,22 +1032,42 @@ pub async fn prepare_self_update(
                 Some(&slot_id),
                 format!("taking locked pre-migrate PostgreSQL backup for slot '{slot_id}'"),
             );
-            if let Err(e) = ensure_private_dir_strict(&layout.backups_dir) {
-                cleanup_staging_slot_dir(&staging_dir);
-                return Err(format!("pre-migrate backup dir failed: {e}"));
+            let backup_res = async {
+                ensure_private_dir_strict(&layout.backups_dir)
+                    .map_err(|e| format!("pre-migrate backup dir failed: {e}"))?;
+                tokio::task::spawn_blocking(move || run_postgres_pre_migrate_backup(&pg_opts))
+                    .await
+                    .map_err(|e| format!("pre-migrate PostgreSQL backup task failed: {e}"))
+                    .and_then(|r| r)
+                    .map_err(|e| format!("pre-migrate PostgreSQL backup aborted update: {e}"))
             }
-            let rep = tokio::task::spawn_blocking(move || run_postgres_pre_migrate_backup(&pg_opts))
-                .await
-                .map_err(|e| format!("pre-migrate PostgreSQL backup task failed: {e}"))
-                .and_then(|r| r);
-            match rep {
-                Ok(r) => Some(r.dump_path),
+            .await;
+            match backup_res {
+                Ok(r) => {
+                    steps.push(emitter.finish(
+                        UpdateStageKind::BackingUp,
+                        "backup",
+                        "Backed up state",
+                        backup_started,
+                        StepStatus::Ok,
+                    ));
+                    Some(r.dump_path)
+                }
                 Err(e) => {
+                    steps.push(emitter.finish(
+                        UpdateStageKind::BackingUp,
+                        "backup",
+                        "Backing up state",
+                        backup_started,
+                        StepStatus::Failed,
+                    ));
                     cleanup_staging_slot_dir(&staging_dir);
-                    return Err(format!("pre-migrate PostgreSQL backup aborted update: {e}"));
+                    return Err(e);
                 }
             }
         } else if opts.backup_always && layout.store_path.is_file() {
+            let backup_started =
+                emitter.start(UpdateStageKind::BackingUp, "backup", "Backing up state");
             emit_stage(
                 progress_tx,
                 &run_id,
@@ -1006,31 +1075,49 @@ pub async fn prepare_self_update(
                 Some(&slot_id),
                 format!("taking pre-swap SQLite VACUUM INTO backup for slot '{slot_id}'"),
             );
-            if let Err(e) = ensure_private_dir_strict(&layout.backups_dir) {
-                cleanup_staging_slot_dir(&staging_dir);
-                return Err(format!("pre-swap backup dir failed: {e}"));
-            }
             let dst = layout.backups_dir.join(format!("store-pre-migrate-{slot_id}.db"));
-            if let Err(e) = run_sqlite_backup(&layout.store_path, &dst) {
+            let backup_res = ensure_private_dir_strict(&layout.backups_dir)
+                .map_err(|e| format!("pre-swap backup dir failed: {e}"))
+                .and_then(|()| {
+                    run_sqlite_backup(&layout.store_path, &dst)
+                        .map_err(|e| format!("pre-swap SQLite backup aborted update: {e}"))
+                });
+            if let Err(e) = backup_res {
+                steps.push(emitter.finish(
+                    UpdateStageKind::BackingUp,
+                    "backup",
+                    "Backing up state",
+                    backup_started,
+                    StepStatus::Failed,
+                ));
                 cleanup_staging_slot_dir(&staging_dir);
-                return Err(format!("pre-swap SQLite backup aborted update: {e}"));
+                return Err(e);
             }
+            steps.push(emitter.finish(
+                UpdateStageKind::BackingUp,
+                "backup",
+                "Backed up state",
+                backup_started,
+                StepStatus::Ok,
+            ));
             Some(dst)
         } else {
             None
         };
 
-        Ok((staged, backup_path))
+        Ok((staged, backup_path, steps, build_profile))
     }
     .await;
 
     match staged_res {
-        Ok((staged, backup_path)) => Ok(PreparedSelfUpdate {
+        Ok((staged, backup_path, steps, build_profile)) => Ok(PreparedSelfUpdate {
             run_id,
             slot_id,
             staged,
             backup_path,
             lease_guard,
+            steps,
+            build_profile,
         }),
         Err(e) => {
             emit_stage(progress_tx, &run_id, UpdateStageKind::Failed, Some(&slot_id), &e);
@@ -1174,6 +1261,14 @@ pub(super) async fn apply_prepared_update_to_triad(
     let TriadUpdateCtx { triad, boot, status_state, live_store_url } = ctx;
     let run_id = prepared.run_id.clone();
     let slot_id = prepared.slot_id.clone();
+    let mut steps = prepared.steps;
+    let build_profile = prepared.build_profile;
+    let emitter = StepEmitter { tx: progress_tx, run_id: &run_id, slot_id: &slot_id };
+    let install_started = emitter.start(
+        UpdateStageKind::Swapping,
+        "install/reload",
+        "Installing slot and reloading server",
+    );
 
     emit_stage(
         progress_tx,
@@ -1268,6 +1363,13 @@ pub(super) async fn apply_prepared_update_to_triad(
                 .lease_guard
                 .release(layout, restored_store_url.as_deref(), opts.auth_token.as_ref())
                 .await;
+            let _ = emitter.finish(
+                UpdateStageKind::Failed,
+                "install/reload",
+                "Installing slot and reloading server",
+                install_started,
+                StepStatus::Failed,
+            );
             return Err(e);
         }
     };
@@ -1342,6 +1444,13 @@ pub(super) async fn apply_prepared_update_to_triad(
                 .lease_guard
                 .release(layout, Some(&new_store_url), opts.auth_token.as_ref())
                 .await;
+            steps.push(emitter.finish(
+                UpdateStageKind::Complete,
+                "install/reload",
+                "Installed slot and verified server",
+                install_started,
+                StepStatus::Ok,
+            ));
             emit_stage(
                 progress_tx,
                 &run_id,
@@ -1357,9 +1466,23 @@ pub(super) async fn apply_prepared_update_to_triad(
                 backup_path: prepared.backup_path,
                 store_url: new_store_url,
                 ui_url: new_ui_url,
+                steps,
+                build_profile,
             })
         }
         Err(cause) => {
+            steps.push(emitter.finish(
+                UpdateStageKind::Failed,
+                "install/reload",
+                "Installing slot and reloading server",
+                install_started,
+                StepStatus::Failed,
+            ));
+            let rollback_started = emitter.start(
+                UpdateStageKind::RollingBack,
+                "rollback",
+                "Rolling back to LKG slot",
+            );
             let scrubbed_cause = scrub_update_log_line(&cause);
             emit_stage(
                 progress_tx,
@@ -1369,6 +1492,15 @@ pub(super) async fn apply_prepared_update_to_triad(
                 format!("candidate failed health/soak gate; rolling back to LKG: {scrubbed_cause}"),
             );
             let _ = update_journal_phase(layout, UpdateJournalPhase::RollingBack, Some(&scrubbed_cause));
+            let fail_rollback = || {
+                let _ = emitter.finish(
+                    UpdateStageKind::Failed,
+                    "rollback",
+                    "Rolling back to LKG slot",
+                    rollback_started,
+                    StepStatus::Failed,
+                );
+            };
             let rb = match rollback_to_lkg(layout, Some(&slot_id), &scrubbed_cause) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1376,6 +1508,7 @@ pub(super) async fn apply_prepared_update_to_triad(
                         .lease_guard
                         .release(layout, None, opts.auth_token.as_ref())
                         .await;
+                    fail_rollback();
                     return Err(e);
                 }
             };
@@ -1386,6 +1519,7 @@ pub(super) async fn apply_prepared_update_to_triad(
                         .lease_guard
                         .release(layout, None, opts.auth_token.as_ref())
                         .await;
+                    fail_rollback();
                     return Err(e);
                 }
             };
@@ -1409,6 +1543,7 @@ pub(super) async fn apply_prepared_update_to_triad(
                         .lease_guard
                         .release(layout, None, opts.auth_token.as_ref())
                         .await;
+                    fail_rollback();
                     return Err(e);
                 }
             };
@@ -1473,6 +1608,13 @@ pub(super) async fn apply_prepared_update_to_triad(
                 }
             };
 
+            steps.push(emitter.finish(
+                UpdateStageKind::RollingBack,
+                "rollback",
+                "Rolled back to LKG slot",
+                rollback_started,
+                StepStatus::Ok,
+            ));
             Ok(SelfUpdateOutcome::RolledBack {
                 run_id,
                 failed_slot: slot_id,
@@ -1480,6 +1622,7 @@ pub(super) async fn apply_prepared_update_to_triad(
                 reason: scrubbed_cause,
                 quarantined: rb.quarantined_slot.is_some(),
                 inbox_node_id,
+                steps,
             })
         }
     }

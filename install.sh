@@ -55,6 +55,7 @@ IMP_STAGED_SRC=""
 IMP_INSTALLED_CHANNEL=""
 IMP_INSTALLED_SOURCE_DIR=""
 IMP_INSTALLED_GIT_URL=""
+IMP_BUILD_SUMMARY=""
 IMP_APT_UPDATED=0
 IMP_ASSUME_YES=0
 
@@ -1792,6 +1793,91 @@ sync_head_checkout() {
   IMP_STAGED_SRC=""
 }
 
+# Returns epoch tenths of a second when `date` is available (GNU `+%s.%N` or
+# BSD/macOS `+%s` fallback), or empty string when `date` is absent from PATH.
+now_tenths() {
+  if ! has_cmd date; then
+    return 0
+  fi
+  nt_raw="$(date '+%s.%N' 2>/dev/null || true)"
+  nt_sec="${nt_raw%%.*}"
+  case "${nt_sec}" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  nt_d="0"
+  case "${nt_raw}" in
+    *.*)
+      nt_frac="${nt_raw#*.}"
+      nt_rest="${nt_frac#?}"
+      nt_first="${nt_frac%"${nt_rest}"}"
+      case "${nt_first}" in
+        [0-9]) nt_d="${nt_first}" ;;
+      esac
+      ;;
+  esac
+  printf '%s%s\n' "${nt_sec}" "${nt_d}"
+}
+
+format_elapsed_tenths() {
+  fet_t="$1"
+  fet_secs=$((fet_t / 10))
+  fet_d=$((fet_t % 10))
+  if [ "${fet_secs}" -lt 60 ]; then
+    printf '%d.%ds\n' "${fet_secs}" "${fet_d}"
+  elif [ "${fet_secs}" -lt 3600 ]; then
+    printf '%dm %02d.%ds\n' "$((fet_secs / 60))" "$((fet_secs % 60))" "${fet_d}"
+  else
+    printf '%dh %02dm %02d.%ds\n' \
+      "$((fet_secs / 3600))" "$(((fet_secs % 3600) / 60))" "$((fet_secs % 60))" "${fet_d}"
+  fi
+}
+
+elapsed_since_fmt() {
+  esf_start="$1"
+  [ -n "${esf_start}" ] || return 0
+  esf_end="$(now_tenths)"
+  [ -n "${esf_end}" ] || return 0
+  if [ "${esf_end}" -le "${esf_start}" ]; then
+    format_elapsed_tenths 0
+  else
+    format_elapsed_tenths "$((esf_end - esf_start))"
+  fi
+}
+
+# Formats a byte count using decimal SI units matching `imp upgrade`.
+format_bytes_human() {
+  fbh_bytes="$1"
+  case "${fbh_bytes}" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  if [ "${fbh_bytes}" -lt 1000 ]; then
+    printf '%d B\n' "${fbh_bytes}"
+    return 0
+  fi
+  fbh_kb=$(((fbh_bytes + 50) / 100))
+  if [ "${fbh_kb}" -lt 10000 ]; then
+    printf '%d.%d KB\n' "$((fbh_kb / 10))" "$((fbh_kb % 10))"
+    return 0
+  fi
+  fbh_mb=$(((fbh_bytes + 50000) / 100000))
+  if [ "${fbh_mb}" -lt 10000 ]; then
+    printf '%d.%d MB\n' "$((fbh_mb / 10))" "$((fbh_mb % 10))"
+    return 0
+  fi
+  fbh_gb=$(((fbh_bytes + 50000000) / 100000000))
+  printf '%d.%d GB\n' "$((fbh_gb / 10))" "$((fbh_gb % 10))"
+}
+
+append_step_summary() {
+  aps_list="$1"
+  aps_item="$2"
+  if [ -n "${aps_list}" ]; then
+    printf '%s · %s\n' "${aps_list}" "${aps_item}"
+  else
+    printf '%s\n' "${aps_item}"
+  fi
+}
+
 build_from_source_and_install() {
   bfs_src="$1"
   bfs_version="$2"
@@ -1799,8 +1885,13 @@ build_from_source_and_install() {
   bfs_auth_token="$4"
   bfs_managed_src="${5:-}"
   bfs_is_remote=0
+  bfs_total_start="$(now_tenths)"
+  bfs_steps=""
+  bfs_prev_rev=""
+  bfs_new_rev=""
   IMP_INSTALLED_SOURCE_DIR=""
   IMP_INSTALLED_GIT_URL=""
+  IMP_BUILD_SUMMARY=""
 
   activate_cargo_env
   ensure_rust_toolchain 1
@@ -1808,6 +1899,7 @@ build_from_source_and_install() {
 
   if [ -z "${bfs_src}" ]; then
     bfs_is_remote=1
+    bfs_fetch_start="$(now_tenths)"
     if [ "${bfs_version}" = "latest" ]; then
       IMP_INSTALLED_CHANNEL="head"
       if [ -n "${IMP_SOURCE_ARCHIVE_URL:-}" ]; then
@@ -1817,9 +1909,13 @@ build_from_source_and_install() {
       elif has_usable_git; then
         [ -n "${bfs_managed_src}" ] \
           || die "HOME is unset; pass --src-dir or IMP_SRC_DIR to place the managed --head git checkout."
+        if [ -e "${bfs_managed_src}/.git" ]; then
+          bfs_prev_rev="$(git -C "${bfs_managed_src}" rev-parse --short=12 HEAD 2>/dev/null || true)"
+        fi
         bfs_git_url="${IMP_GIT_URL:-${IMP_DEFAULT_GIT_URL}}"
         sync_head_checkout "${bfs_managed_src}" "${bfs_git_url}" "${IMP_DEFAULT_BRANCH}" "${bfs_auth_token}"
         bfs_src="$(cd "${bfs_managed_src}" && pwd)"
+        bfs_new_rev="$(git -C "${bfs_src}" rev-parse --short=12 HEAD 2>/dev/null || true)"
         IMP_INSTALLED_SOURCE_DIR="${bfs_src}"
         IMP_INSTALLED_GIT_URL="${bfs_git_url}"
       elif [ -n "${bfs_auth_token}" ] && [ -z "${IMP_GIT_URL:-}" ]; then
@@ -1833,6 +1929,11 @@ build_from_source_and_install() {
       IMP_INSTALLED_CHANNEL="release"
       bfs_src="${IMP_TMP_DIR}/src"
       fetch_remote_source "${bfs_src}" "${bfs_version}" "${bfs_auth_token}"
+    fi
+    bfs_fetch_fmt="$(elapsed_since_fmt "${bfs_fetch_start}")"
+    if [ -n "${bfs_fetch_fmt}" ]; then
+      log "Fetched source (${bfs_fetch_fmt})"
+      bfs_steps="$(append_step_summary "${bfs_steps}" "fetch ${bfs_fetch_fmt}")"
     fi
   elif [ "${bfs_version}" != "latest" ]; then
     IMP_INSTALLED_CHANNEL="release"
@@ -1867,6 +1968,10 @@ build_from_source_and_install() {
   bfs_target_dir="${CARGO_TARGET_DIR:-${bfs_src}/target}"
   bfs_target_dir="$(strip_trailing_slashes "${bfs_target_dir}")"
 
+  bfs_opt_disp="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-1}"
+  bfs_lto_disp="${CARGO_PROFILE_RELEASE_LTO:-off}"
+  bfs_cgu_disp="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-256}"
+  bfs_cargo_start="$(now_tenths)"
   log "Building imp from source (${bfs_src})..."
   (
     # Keep 1P workspace crates fast to compile (opt-level=1, lto=off, cgu=256)
@@ -1982,12 +2087,53 @@ build_from_source_and_install() {
       --config 'profile.release.package."*".opt-level=2' \
       --color "${bfs_color}"
     exec cargo "$@"
-  ) || die "cargo build failed in ${bfs_src}"
+  ) || {
+    bfs_cargo_fmt="$(elapsed_since_fmt "${bfs_cargo_start}")"
+    if [ -n "${bfs_cargo_fmt}" ]; then
+      die "cargo build failed in ${bfs_src} (after ${bfs_cargo_fmt})"
+    fi
+    die "cargo build failed in ${bfs_src}"
+  }
+  bfs_cargo_fmt="$(elapsed_since_fmt "${bfs_cargo_start}")"
+  if [ -n "${bfs_cargo_fmt}" ]; then
+    log "Compiled imp (${bfs_cargo_fmt})"
+    bfs_steps="$(append_step_summary "${bfs_steps}" "cargo ${bfs_cargo_fmt}")"
+  fi
 
   bfs_built="${bfs_target_dir}/release/imp"
   [ -f "${bfs_built}" ] || die "cargo build succeeded but binary was not found at ${bfs_built}"
 
+  bfs_install_start="$(now_tenths)"
+  log "Installing imp to ${bfs_install_dir}..."
   stage_and_install_bin "${bfs_built}" "${bfs_install_dir}" "built"
+  bfs_install_fmt="$(elapsed_since_fmt "${bfs_install_start}")"
+  if [ -n "${bfs_install_fmt}" ]; then
+    log "Installed binary (${bfs_install_fmt})"
+    bfs_steps="$(append_step_summary "${bfs_steps}" "install ${bfs_install_fmt}")"
+  fi
+
+  bfs_total_fmt="$(elapsed_since_fmt "${bfs_total_start}")"
+  bfs_size_fmt=""
+  if has_cmd wc; then
+    bfs_size_bytes="$(wc -c < "${bfs_install_dir}/imp" 2>/dev/null | tr -d '[:space:]' || true)"
+    bfs_size_fmt="$(format_bytes_human "${bfs_size_bytes}")"
+  fi
+  if [ -n "${bfs_total_fmt}" ]; then
+    bfs_summary=""
+    if [ -n "${bfs_prev_rev}" ] && [ -n "${bfs_new_rev}" ]; then
+      bfs_summary="${bfs_prev_rev} -> ${bfs_new_rev} | "
+    elif [ -n "${bfs_new_rev}" ]; then
+      bfs_summary="${bfs_new_rev} | "
+    fi
+    if [ -n "${bfs_steps}" ]; then
+      bfs_summary="${bfs_summary}${bfs_steps} | "
+    fi
+    bfs_summary="${bfs_summary}total ${bfs_total_fmt}"
+    if [ -n "${bfs_size_fmt}" ]; then
+      bfs_summary="${bfs_summary} | binary ${bfs_size_fmt}"
+    fi
+    IMP_BUILD_SUMMARY="${bfs_summary} | profile release (opt=${bfs_opt_disp}, lto=${bfs_lto_disp}, cgu=${bfs_cgu_disp})"
+  fi
   if [ "${bfs_is_remote}" = "1" ]; then
     if [ "${bfs_version}" = "latest" ]; then
       IMP_RESOLVED_VERSION="${IMP_DEFAULT_BRANCH}-head"
@@ -3291,6 +3437,9 @@ main() {
   m_imp_bin="${m_install_dir}/imp"
 
   log "Installed ${IMP_INSTALLED_VERSION} (${IMP_RESOLVED_VERSION}, ${IMP_TARGET}) to ${m_imp_bin}"
+  if [ -n "${IMP_BUILD_SUMMARY}" ]; then
+    log "Build summary: ${IMP_BUILD_SUMMARY}"
+  fi
   # Snapshot config existence before init_user_config_state creates a starter file.
   resolve_user_paths
   m_had_config=0
