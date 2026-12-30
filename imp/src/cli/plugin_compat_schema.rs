@@ -30,8 +30,6 @@ pub enum CompatCode {
     DeprecatedCallbackNonLossy,
     PluginMethodSpecIncompatible,
     LiveToolSchemaDrift,
-    RegistryEntryUnfetched,
-    RegistrySourceInvalid,
     LiveProbeError,
 }
 

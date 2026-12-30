@@ -1362,7 +1362,7 @@ pub(crate) fn build_scrubbed_auth_command(
 fn unsupported_no_auth_err(plugin: &str, setup: &ManifestSetup) -> SetupApiError {
     let guidance = if let Some(first) = setup.secrets.first() {
         format!(
-            "Configure {} via PUT /api/plugins/{plugin}/secrets or `imp secret set {} --plugin {plugin}`.",
+            "Configure {} via PUT /api/plugins/{plugin}/secrets or `imp secret set {} --pkg {plugin}`.",
             first.key, first.key
         )
     } else {

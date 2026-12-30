@@ -894,7 +894,7 @@ fn apply_single_op(
                     raw_path,
                     SettingsErrorCode::SettingInvalid,
                     format!(
-                        "secret '{skey}' for plugin '{pid}' must never be written to config.toml; use `imp secret set {skey} --plugin {pid}` or PUT /api/plugins/{pid}/secrets"
+                        "secret '{skey}' for plugin '{pid}' must never be written to config.toml; use `imp secret set {skey} --pkg {pid}` or PUT /api/plugins/{pid}/secrets"
                     ),
                 ));
             }

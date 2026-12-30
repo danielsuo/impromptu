@@ -1051,7 +1051,7 @@ pub fn verify_sealed_package_dir(
     Ok(bundle)
 }
 
-/// Verifies an installed package on disk against `packages.lock.toml` (`imp pkg verify` and boot).
+/// Verifies an installed package on disk against `packages.lock.toml` (`imp pkg check --lock` and boot).
 pub fn verify_installed_package(paths: &PkgPaths, name: &str) -> Result<String, PkgError> {
     impromptu_core::pkg::validate_package_name(name, false, true)?;
     let lock = read_lockfile(&paths.lockfile_path)?;

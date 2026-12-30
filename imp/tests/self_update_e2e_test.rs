@@ -432,7 +432,7 @@ async fn t_upd_11_package_manifest_verify_rpc_and_disable_lifecycle() {
 
     // Real CLI `imp pkg validate` and package verifier script both exit 0.
     let val_out = Command::new(&imp_bin)
-        .args(["pkg", "validate", pkg_src.to_str().unwrap(), "--ring", "ring1a", "--strict", "--json"])
+        .args(["pkg", "check", pkg_src.to_str().unwrap(), "--ring", "ring1a", "--strict", "--json"])
         .output()
         .expect("run imp pkg validate");
     assert!(
@@ -491,7 +491,7 @@ async fn t_upd_11_package_manifest_verify_rpc_and_disable_lifecycle() {
     assert_eq!(verified_sha, rep.package_sha256);
 
     let cli_verify = Command::new(&imp_bin)
-        .args(["--config", cfg_path.to_str().unwrap(), "pkg", "verify", "imp", "--json"])
+        .args(["--config", cfg_path.to_str().unwrap(), "pkg", "check", "--lock", "imp", "--json"])
         .output()
         .expect("run imp pkg verify imp");
     assert!(

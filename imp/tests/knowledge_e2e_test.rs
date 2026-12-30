@@ -142,11 +142,11 @@ fn run_imp_with_knowledge(
             &cfg.display().to_string(),
             "--store",
             &db.display().to_string(),
+            "run",
             "--principal",
             "worker-knowledge",
             "--output-format",
             "jsonl",
-            "run",
             "-p",
             prompt,
         ])

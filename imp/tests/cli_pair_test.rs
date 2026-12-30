@@ -3,7 +3,7 @@
 
 use agent_test_common as common;
 use clap::Parser;
-use impromptu::cli::pair::{PairArgs, PairScopeArg, PairSubcommand};
+use impromptu::cli::pair::PairArgs;
 use impromptu::{AgentCli, EngineCommand};
 use serde_json::Value;
 use std::fs;
@@ -24,28 +24,13 @@ fn write_exec(path: &Path, body: &str) -> PathBuf {
 #[test]
 fn cli_pair_parses_flags_and_subcommands_and_rejects_invalid_args() {
     let default_pair = AgentCli::try_parse_from(["imp", "pair"]).expect("parse imp pair");
-    assert_eq!(
-        default_pair.command,
-        Some(EngineCommand::Pair(PairArgs {
-            command: None,
-            scope: PairScopeArg::Owner,
-            ttl: 300,
-            label: None,
-            url: None,
-            native_qr: false,
-            qr: false,
-            no_qr: false,
-            no_wait: false,
-            open: false,
-            json: false,
-        }))
-    );
+    assert!(!default_pair.opts.json);
+    assert_eq!(default_pair.command, Some(EngineCommand::Pair(PairArgs::default())));
 
     let full_pair = AgentCli::try_parse_from([
         "imp",
         "pair",
-        "--scope",
-        "read-only",
+        "--read-only",
         "--ttl",
         "120",
         "--label",
@@ -59,84 +44,74 @@ fn cli_pair_parses_flags_and_subcommands_and_rejects_invalid_args() {
         "--json",
     ])
     .expect("parse imp pair full");
+    assert!(full_pair.opts.json);
     assert_eq!(
         full_pair.command,
         Some(EngineCommand::Pair(PairArgs {
-            command: None,
-            scope: PairScopeArg::ReadOnly,
-            ttl: 120,
+            read_only: true,
+            ttl: Some(120),
             label: Some("iPhone".into()),
             url: Some("https://studio.tail1234.ts.net".into()),
             native_qr: true,
             qr: true,
-            no_qr: false,
             no_wait: true,
             open: true,
-            json: true,
-        }))
-    );
-
-    // Alias `read_only` also accepted for cross-spec consistency.
-    let alias_pair = AgentCli::try_parse_from(["imp", "pair", "--scope", "read_only"])
-        .expect("parse read_only alias");
-    match alias_pair.command {
-        Some(EngineCommand::Pair(a)) => assert_eq!(a.scope, PairScopeArg::ReadOnly),
-        other => panic!("unexpected command: {other:?}"),
-    }
-
-    let list_cmd =
-        AgentCli::try_parse_from(["imp", "pair", "list", "--json"]).expect("parse imp pair list");
-    assert_eq!(
-        list_cmd.command,
-        Some(EngineCommand::Pair(PairArgs {
-            command: Some(PairSubcommand::List { json: true }),
             ..PairArgs::default()
         }))
     );
 
-    let revoke_one = AgentCli::try_parse_from(["imp", "pair", "revoke", "dev_0123", "--json"])
-        .expect("parse imp pair revoke <id>");
+    let list_cmd =
+        AgentCli::try_parse_from(["imp", "pair", "--list", "--json"]).expect("parse imp pair --list");
+    assert!(list_cmd.opts.json);
+    assert_eq!(
+        list_cmd.command,
+        Some(EngineCommand::Pair(PairArgs { list: true, ..PairArgs::default() }))
+    );
+
+    let revoke_one = AgentCli::try_parse_from(["imp", "pair", "--revoke", "dev_0123", "--json"])
+        .expect("parse imp pair --revoke <id>");
+    assert!(revoke_one.opts.json);
     assert_eq!(
         revoke_one.command,
         Some(EngineCommand::Pair(PairArgs {
-            command: Some(PairSubcommand::Revoke {
-                device_id: Some("dev_0123".into()),
-                all: false,
-                json: true,
-            }),
+            revoke: Some("dev_0123".into()),
             ..PairArgs::default()
         }))
     );
 
     let revoke_all =
-        AgentCli::try_parse_from(["imp", "pair", "revoke", "--all"]).expect("parse revoke --all");
+        AgentCli::try_parse_from(["imp", "pair", "--revoke-all"]).expect("parse --revoke-all");
+    assert!(!revoke_all.opts.json);
     assert_eq!(
         revoke_all.command,
-        Some(EngineCommand::Pair(PairArgs {
-            command: Some(PairSubcommand::Revoke {
-                device_id: None,
-                all: true,
-                json: false,
-            }),
-            ..PairArgs::default()
-        }))
+        Some(EngineCommand::Pair(PairArgs { revoke_all: true, ..PairArgs::default() }))
     );
 
     let no_qr_cmd = AgentCli::try_parse_from(["imp", "pair", "--no-qr"]).expect("parse --no-qr");
     assert_eq!(
         no_qr_cmd.command,
-        Some(EngineCommand::Pair(PairArgs {
-            no_qr: true,
-            ..PairArgs::default()
-        }))
+        Some(EngineCommand::Pair(PairArgs { no_qr: true, ..PairArgs::default() }))
     );
 
-    // Invalid TTLs and invalid flag combos rejected fail-closed.
-    assert!(AgentCli::try_parse_from(["imp", "pair", "--qr", "--no-qr"]).is_err());
-    assert!(AgentCli::try_parse_from(["imp", "pair", "--ttl", "0"]).is_err());
-    assert!(AgentCli::try_parse_from(["imp", "pair", "--ttl", "3601"]).is_err());
-    assert!(AgentCli::try_parse_from(["imp", "pair", "revoke"]).is_err());
-    assert!(AgentCli::try_parse_from(["imp", "pair", "revoke", "dev_abc", "--all"]).is_err());
+    // Invalid TTLs, conflicting flags, and removed legacy subcommands/flags fail closed.
+    for bad in [
+        &["imp", "pair", "--qr", "--no-qr"][..],
+        &["imp", "pair", "--ttl", "0"],
+        &["imp", "pair", "--ttl", "3601"],
+        &["imp", "pair", "--revoke"],
+        &["imp", "pair", "--revoke", "dev_abc", "--revoke-all"],
+        &["imp", "pair", "--list", "--revoke-all"],
+        &["imp", "pair", "--list", "--read-only"],
+        &["imp", "pair", "--regenerate"],
+        &["imp", "pair", "--add-device"],
+        &["imp", "pair", "--scope", "read-only"],
+        &["imp", "pair", "list"],
+        &["imp", "pair", "revoke", "dev_abc"],
+        &["imp", "pair", "create", "--cloud-bootstrap"],
+        &["imp", "pair", "regenerate", "--cloud-bootstrap"],
+    ] {
+        assert!(AgentCli::try_parse_from(bad).is_err(), "expected rejection: {bad:?}");
+    }
 }
 
 #[test]
@@ -214,7 +189,7 @@ fn imp_pair_offline_qr_suppression_json_no_cleartext_and_open_safety() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
-        .args(["pair", "--scope", "read-only", "--native-qr", "--json"])
+        .args(["pair", "--read-only", "--native-qr", "--json"])
         .output()
         .expect("run imp pair --json");
     assert!(
@@ -409,7 +384,7 @@ async fn imp_pair_list_and_revoke_work_live_with_running_ui_server() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
-        .args(["pair", "list", "--json"])
+        .args(["pair", "--list", "--json"])
         .output()
         .expect("run imp pair list");
     assert!(list_out.status.success(), "stderr: {}", String::from_utf8_lossy(&list_out.stderr));
@@ -422,7 +397,7 @@ async fn imp_pair_list_and_revoke_work_live_with_running_ui_server() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
-        .args(["pair", "revoke", &dev_ids[0], "--json"])
+        .args(["pair", "--revoke", &dev_ids[0], "--json"])
         .output()
         .expect("run imp pair revoke <id>");
     assert!(rev1_out.status.success(), "stderr: {}", String::from_utf8_lossy(&rev1_out.stderr));
@@ -452,7 +427,7 @@ async fn imp_pair_list_and_revoke_work_live_with_running_ui_server() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
-        .args(["pair", "revoke", "--all", "--json"])
+        .args(["pair", "--revoke-all", "--json"])
         .output()
         .expect("run imp pair revoke --all");
     assert!(
@@ -806,7 +781,7 @@ async fn imp_pair_colocated_imp_ui_preserves_instance_id_and_rejects_replay_and_
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
-        .args(["pair", "list", "--json"])
+        .args(["pair", "--list", "--json"])
         .output()
         .unwrap();
     let list_val: Value = serde_json::from_slice(&list_out.stdout).unwrap();

@@ -2,13 +2,11 @@
 
 mod check;
 mod patch;
-mod sweep;
 
 use super::plugin_check::collect_manifest_dirs;
 use super::plugin_compat_schema::{
     check_protocol_schema_compatible, CompatFinding, Severity,
 };
-use super::plugin_registry::{load_and_validate_registry, resolve_registry_path};
 use check::{check_plugin_dir, find_baseline_schema_path};
 use patch::{build_issue_payload, build_unified_diff};
 use crate::runtime::write_file_atomic;
@@ -18,8 +16,7 @@ use impromptu_turn::plugin::protocol_schema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use sweep::{next_unique_stem, sweep_registry_entry};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompatPluginReport {
@@ -81,14 +78,43 @@ pub struct CompatSweepReport {
 pub struct CompatArgs {
     pub target: Option<String>,
     pub all: bool,
-    pub registry: Option<PathBuf>,
-    pub fetch: bool,
     pub live: bool,
     pub baseline_schema: Option<PathBuf>,
     pub emit_patch: Option<PathBuf>,
     pub apply: bool,
     pub emit_issues: Option<PathBuf>,
     pub json_out: bool,
+}
+
+fn sanitize_artifact_stem(raw: &str) -> String {
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect();
+    let trimmed = sanitized.trim_matches(|c| c == '_' || c == '-').to_string();
+    if trimmed.is_empty() {
+        return "plugin".to_string();
+    }
+    let mut comps = Path::new(&trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => trimmed,
+        _ => "plugin".to_string(),
+    }
+}
+
+fn next_unique_stem(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let base = sanitize_artifact_stem(raw);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    for idx in 2usize.. {
+        let cand = format!("{base}-{idx}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+    }
+    base
 }
 
 struct CompatCollector<'a> {
@@ -174,7 +200,7 @@ fn resolve_local_targets(args: &CompatArgs, cfg: Option<&Path>) -> Result<Vec<Pa
         }
     } else if args.all {
         local_targets = collect_manifest_dirs(None, true, cfg)?;
-    } else if args.registry.is_none() {
+    } else {
         let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
         if cwd.join("plugin.toml").is_file() {
             local_targets.push(cwd);
@@ -262,13 +288,6 @@ pub(super) async fn cmd_compat(
         schema_errors.extend(check_protocol_schema_compatible(&baseline, &host_schema));
     }
 
-    if args.apply && args.fetch {
-        return Err(
-            "cannot combine --apply with --fetch (remote repos must use --emit-patch for PR review)"
-                .into(),
-        );
-    }
-
     let local_targets = resolve_local_targets(args, cfg)?;
     if let Some(dir) = &args.emit_patch {
         std::fs::create_dir_all(dir)
@@ -290,34 +309,6 @@ pub(super) async fn cmd_compat(
         let hint = dir.file_name().and_then(|s| s.to_str()).unwrap_or("plugin").to_string();
         let (rep, patch_cand) = check_plugin_dir(&dir, &hint, None, None, args.live).await;
         collector.process(rep, patch_cand, true)?;
-    }
-
-    let reg_path = if let Some(explicit) = args.registry.as_deref() {
-        Some(resolve_registry_path(Some(explicit), cfg))
-    } else if args.target.is_none() {
-        let p = resolve_registry_path(None, cfg);
-        p.is_file().then_some(p)
-    } else {
-        None
-    };
-
-    if let Some(rp) = reg_path {
-        let reg = load_and_validate_registry(&rp)?;
-        let pkg_paths = crate::pkg::PkgPaths::resolve(cfg);
-        for entry in &reg.plugins {
-            if let Some((rep, patch_cand, writable)) = sweep_registry_entry(
-                entry,
-                rp.parent(),
-                &pkg_paths,
-                args.fetch,
-                args.live,
-                &mut seen_manifests,
-            )
-            .await
-            {
-                collector.process(rep, patch_cand, writable)?;
-            }
-        }
     }
 
     let errors_count: usize = collector

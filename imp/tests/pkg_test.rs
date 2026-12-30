@@ -809,9 +809,9 @@ fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
     assert!(root.find_subcommand("store").is_some(), "backward-compat store preserved");
     assert!(root.find_subcommand("state").is_some(), "new imp state present");
     assert!(root.find_subcommand("pkg").is_some(), "new imp pkg present");
-    assert!(root.find_subcommand("install").is_some(), "permanent imp install alias present");
-    assert!(root.find_subcommand("uninstall").is_some(), "permanent imp uninstall alias present");
-    assert!(root.find_subcommand("init").is_some(), "imp init present");
+    for removed in ["install", "uninstall", "init", "repl", "flywheel"] {
+        assert!(root.find_subcommand(removed).is_none(), "removed top-level `imp {removed}` still present");
+    }
     assert!(root.find_subcommand("status").is_some(), "imp status present");
 
     let store_cli = AgentCli::try_parse_from(["imp", "store", "--listen", "/tmp/s.sock"]).unwrap();
@@ -820,8 +820,8 @@ fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
     let state_cli = AgentCli::try_parse_from(["imp", "state", "--listen", "/tmp/s.sock"]).unwrap();
     assert!(matches!(state_cli.command, Some(EngineCommand::State(_))));
 
-    let inst_cli = AgentCli::try_parse_from(["imp", "install", "./race.tar.gz", "--yes"]).unwrap();
-    assert!(matches!(inst_cli.command, Some(EngineCommand::Install(ref a)) if a.yes && a.source == "./race.tar.gz"));
+    let inst_cli = AgentCli::try_parse_from(["imp", "pkg", "install", "./race.tar.gz", "--yes"]).unwrap();
+    assert!(matches!(inst_cli.command, Some(EngineCommand::Pkg { command: PkgCommand::Install(ref a) }) if a.yes && a.source == "./race.tar.gz"));
 
     let pkg_cg = AgentCli::try_parse_from(["imp", "pkg", "codegen", "./race", "--check"]).unwrap();
     assert!(matches!(pkg_cg.command, Some(EngineCommand::Pkg { command: PkgCommand::Codegen { check: true, .. } })));
@@ -873,7 +873,7 @@ fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
     );
 
     let out_val = std::process::Command::new(&imp_bin)
-        .args(["--config", cfg_file.to_str().unwrap(), "pkg", "validate", pkg_dir.to_str().unwrap(), "--strict"])
+        .args(["--config", cfg_file.to_str().unwrap(), "pkg", "check", pkg_dir.to_str().unwrap(), "--strict"])
         .output()
         .unwrap();
     assert!(out_val.status.success(), "imp pkg validate failed: {}", String::from_utf8_lossy(&out_val.stderr));
@@ -895,7 +895,7 @@ fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
     assert!(out_pack.status.success(), "imp pkg pack failed: {}", String::from_utf8_lossy(&out_pack.stderr));
 
     let out_inst = std::process::Command::new(&imp_bin)
-        .args(["--config", cfg_file.to_str().unwrap(), "install", tgz_path.to_str().unwrap(), "--yes", "--json"])
+        .args(["--config", cfg_file.to_str().unwrap(), "pkg", "install", tgz_path.to_str().unwrap(), "--yes", "--json"])
         .output()
         .unwrap();
     assert!(out_inst.status.success(), "imp install failed: {}", String::from_utf8_lossy(&out_inst.stderr));
@@ -903,29 +903,35 @@ fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
     assert_eq!(inst_json["name"], "smoke");
 
     let out_ver = std::process::Command::new(&imp_bin)
-        .args(["--config", cfg_file.to_str().unwrap(), "pkg", "verify", "smoke"])
+        .args(["--config", cfg_file.to_str().unwrap(), "pkg", "check", "--lock", "smoke"])
         .output()
         .unwrap();
     assert!(out_ver.status.success(), "imp pkg verify failed: {}", String::from_utf8_lossy(&out_ver.stderr));
 
-    // `imp pkg status <locked-pkg> --json` matches `imp status <locked-pkg> --json`.
+    // `imp status <locked-pkg> --json` and `imp pkg list --json` report the installed package;
+    // removed `imp pkg status` fails closed.
     let out_top_st = std::process::Command::new(&imp_bin)
         .args(["--config", cfg_file.to_str().unwrap(), "status", "smoke", "--json"])
         .output()
         .unwrap();
     assert!(out_top_st.status.success(), "imp status failed: {}", String::from_utf8_lossy(&out_top_st.stderr));
+    let top_st_json: Value = serde_json::from_slice(&out_top_st.stdout).unwrap();
+    assert_eq!(top_st_json["installed_count"], 1);
+    let out_pkg_list = std::process::Command::new(&imp_bin)
+        .args(["--config", cfg_file.to_str().unwrap(), "pkg", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(out_pkg_list.status.success(), "imp pkg list failed: {}", String::from_utf8_lossy(&out_pkg_list.stderr));
+    let pkg_list_json: Value = serde_json::from_slice(&out_pkg_list.stdout).unwrap();
+    assert!(pkg_list_json["packages"].as_array().unwrap().iter().any(|p| p["name"] == "smoke"));
     let out_pkg_st = std::process::Command::new(&imp_bin)
         .args(["--config", cfg_file.to_str().unwrap(), "pkg", "status", "smoke", "--json"])
         .output()
         .unwrap();
-    assert!(out_pkg_st.status.success(), "imp pkg status failed: {}", String::from_utf8_lossy(&out_pkg_st.stderr));
-    let top_st_json: Value = serde_json::from_slice(&out_top_st.stdout).unwrap();
-    let pkg_st_json: Value = serde_json::from_slice(&out_pkg_st.stdout).unwrap();
-    assert_eq!(top_st_json["installed_count"], 1);
-    assert_eq!(pkg_st_json, top_st_json);
+    assert!(!out_pkg_st.status.success(), "removed `imp pkg status` must fail");
 
     let out_un = std::process::Command::new(&imp_bin)
-        .args(["--config", cfg_file.to_str().unwrap(), "uninstall", "smoke", "--yes"])
+        .args(["--config", cfg_file.to_str().unwrap(), "pkg", "uninstall", "smoke", "--yes"])
         .output()
         .unwrap();
     assert!(out_un.status.success(), "imp uninstall failed: {}", String::from_utf8_lossy(&out_un.stderr));
@@ -1011,7 +1017,7 @@ async fn v1_imp_bundle_toml_and_legacy_kinds_fail_closed_with_empty_staging() {
     // CLI `imp install` also fails closed with E_PKG_MANIFEST_INVALID and leaves .staging/ empty.
     let imp_bin = agent_test_common::find_imp_binary();
     let cli_out = Command::new(&imp_bin)
-        .args(["--config", cfg_path.to_str().unwrap(), "install", v1_only.to_str().unwrap(), "--yes"])
+        .args(["--config", cfg_path.to_str().unwrap(), "pkg", "install", v1_only.to_str().unwrap(), "--yes"])
         .output()
         .unwrap();
     assert!(!cli_out.status.success());

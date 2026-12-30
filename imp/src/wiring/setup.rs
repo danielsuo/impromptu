@@ -98,7 +98,9 @@ pub(crate) fn init_agent_context(
     let o = &cli.opts;
     let is_ka = matches!(cmd, EngineCommand::Run { keep_alive: true, .. });
     let cli_bearer = match cmd {
-        EngineCommand::Emit { bearer_token, .. } => bearer_token.as_deref(),
+        EngineCommand::Emit { bearer_token_env: Some(var), .. } => {
+            Some(crate::cli::read_cli_token_from_env("--bearer-token-env", var)?)
+        }
         _ => None,
     };
     let mut ctx = Context::default();
@@ -112,7 +114,7 @@ pub(crate) fn init_agent_context(
     if matches!(cmd, EngineCommand::Emit { stdio: false, .. }) {
         ctx.set_trusted("operator_cli_emit", "true");
     }
-    wire_net_client(&mut ctx, cfg, cli_bearer, event_router)?;
+    wire_net_client(&mut ctx, cfg, cli_bearer.as_deref(), event_router)?;
     for (k, v) in init_plugin_state {
         ctx.plugin_state_insert(k, v);
     }

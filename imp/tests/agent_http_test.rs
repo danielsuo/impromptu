@@ -1800,7 +1800,7 @@ digest_sha256 = "{}"
     for (label, extra_args, envs) in [
         (
             "sqlite-primary-plus-http-secondary",
-            vec!["--stores", pri_sq_spec.as_str(), "--stores", sec_spec.as_str(), "run", "-p", "hi"],
+            vec!["run", "--stores", pri_sq_spec.as_str(), "--stores", sec_spec.as_str(), "-p", "hi"],
             vec![("IMP_STORE_TOKEN", PRIMARY_WORKER_TOKEN)],
         ),
         (
@@ -1808,11 +1808,11 @@ digest_sha256 = "{}"
             vec![
                 "--config",
                 no_cron_s.as_str(),
+                "run",
                 "--stores",
                 pri_main_spec.as_str(),
                 "--stores",
                 sec_spec.as_str(),
-                "run",
                 "-p",
                 "hi",
             ],
@@ -1825,11 +1825,11 @@ digest_sha256 = "{}"
                 no_cron_s.as_str(),
                 "--store",
                 http_url.as_str(),
+                "run",
                 "--stores",
                 pri_main_spec.as_str(),
                 "--stores",
                 sec_spec.as_str(),
-                "run",
                 "-p",
                 "hi",
             ],
@@ -1854,11 +1854,11 @@ digest_sha256 = "{}"
         .args([
             "--config",
             &empty_url_http_cfg.to_string_lossy(),
+            "run",
             "--stores",
             &pri_http_spec,
             "--stores",
             &sec_spec,
-            "run",
             "-p",
             "hi",
         ])
@@ -1941,7 +1941,7 @@ digest_sha256 = "{}"
         vec!["agent", "--store-url", &secret_dsn, "--name", "w1", "--once"],
         vec!["--store", &secret_dsn, "agent", "--name", "w1", "--once"],
         vec!["--store", &secret_dsn, "run", "-p", "hi"],
-        vec!["--stores", &secret_dsn, "run", "-p", "hi"],
+        vec!["run", "--stores", &secret_dsn, "-p", "hi"],
     ] {
         let out = isolated_imp_cmd(&home, &state).args(&args).output().unwrap();
         assert!(!out.status.success(), "argv secret must be rejected for {args:?}");

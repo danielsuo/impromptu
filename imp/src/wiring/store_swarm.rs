@@ -342,7 +342,7 @@ pub(crate) fn build_agent_store_spec(
 ) -> StoreAgentSpec {
     let o = &cli.opts;
     let dp = |x: Option<&Path>| x.map(|q| q.display().to_string());
-    let mut args = vec!["--principal".into(), principal.into()];
+    let mut args = vec!["run".into(), "--principal".into(), principal.into()];
     for (k, v) in [
         (
             "--store",
@@ -368,7 +368,7 @@ pub(crate) fn build_agent_store_spec(
         args.push("--verbose".into());
     }
     if is_keep_alive {
-        args.extend(["run".into(), "--keep-alive".into()]);
+        args.push("--keep-alive".into());
     }
     let cmd =
         std::env::current_exe().ok().map_or_else(|| "imp".into(), |x| x.display().to_string());
@@ -807,7 +807,6 @@ pub(crate) fn wire_agent_supervisor(
             None | Some(
                 EngineCommand::Run { keep_alive: true, .. }
                     | EngineCommand::Run { prompt: None, .. }
-                    | EngineCommand::Repl
                     | EngineCommand::Serve { .. }
             )
         );

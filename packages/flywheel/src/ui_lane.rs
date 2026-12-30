@@ -56,7 +56,7 @@ pub const STATE_UI_LANE_KEY: &str = "flywheel.ui_lane.state";
 pub const EVENT_TRACE_UI_LANE: &str = "trace.flywheel_ui_lane";
 
 const DEFAULT_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_UI_FAST_CMD_LABEL: &str = "imp flywheel ui-fast --json";
+const DEFAULT_UI_FAST_CMD_LABEL: &str = "impromptu-flywheel ui-fast --json";
 const MAX_UPLOAD_STDOUT_BYTES: usize = 64 * 1024;
 const PURE_UI_SUBDIRS: &[&str] = &["theme", "core", "components", "static", "gallery", "dist"];
 
@@ -163,7 +163,7 @@ pub enum UiLaneOverlayOutcome {
     RolledBack,
 }
 
-/// One-shot Option A / Option B execution request (used by `imp flywheel ui-lane` and downstream CLI adapters).
+/// One-shot Option A / Option B execution request (used by `impromptu-flywheel ui-lane` and downstream CLI adapters).
 #[derive(Debug, Clone)]
 pub struct UiLaneRunRequest {
     pub mode: UiFastLaneMode,
@@ -766,7 +766,7 @@ fn run_upload_cmd_blocking(
 }
 
 /// Runs a one-shot Option A (`express`) or Option B (`optimistic`) UI fast-lane invocation from
-/// either OSS `imp flywheel ui-lane` or a downstream CLI adapter.
+/// either OSS `impromptu-flywheel ui-lane` or a downstream CLI adapter.
 pub async fn execute_ui_lane_run(req: UiLaneRunRequest) -> Result<UiLaneRunReceipt, String> {
     if req.mode == UiFastLaneMode::Off {
         return Err("ui-lane requires --mode express or --mode optimistic".to_string());

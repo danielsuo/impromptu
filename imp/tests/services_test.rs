@@ -220,9 +220,9 @@ async fn agent_wiring_passes_imp_config_and_store_path_to_oop_plugins() {
         &store_path.to_string_lossy(),
         "--output-format",
         "json",
+        "run",
         "--model",
         "bad",
-        "run",
         "-p",
         "hi",
     ])

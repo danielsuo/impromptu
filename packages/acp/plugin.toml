@@ -19,7 +19,7 @@ allow_in_subagent = false
 require_any_binary = true
 docs_url = "https://agentclientprotocol.com/"
 last_verified = "2026-12-25"
-update_instructions = "Re-run your chosen ACP CLI's login command to switch accounts (leaving stored API keys intact), or rotate any preset API key by creating a replacement in its provider console, saving it here (or running `imp secret set <KEY> --plugin acp`) to overwrite atomically without restarting, and revoking the old key. Both CLI login and API keys can coexist; set `credential_mode` (`auto`, `cli_login`, `api_key`, `subscription`, or `enterprise`) globally or per agent. Disabling this plugin keeps stored keys intact."
+update_instructions = "Re-run your chosen ACP CLI's login command to switch accounts (leaving stored API keys intact), or rotate any preset API key by creating a replacement in its provider console, saving it here (or running `imp secret set <KEY> --pkg acp`) to overwrite atomically without restarting, and revoking the old key. Both CLI login and API keys can coexist; set `credential_mode` (`auto`, `cli_login`, `api_key`, `subscription`, or `enterprise`) globally or per agent. Disabling this plugin keeps stored keys intact."
 
 [[setup.steps]]
 id = "detect"
@@ -172,7 +172,7 @@ key_prefix = "AIza"
 format_hint = "Starts with AIza with no spaces or quotes."
 help_url = "https://aistudio.google.com/apikey"
 find_instructions = "Sign in to Google AI Studio, open API keys, click Create API key, select or create a project, and copy the generated key."
-update_instructions = "Create a new key in Google AI Studio, save it via the Update key action or `imp secret set GEMINI_API_KEY --plugin acp` (overwrites atomically with no restart), then delete the old key in AI Studio. Run `imp secret delete GEMINI_API_KEY --plugin acp` to remove the stored key."
+update_instructions = "Create a new key in Google AI Studio, save it via the Update key action or `imp secret set GEMINI_API_KEY --pkg acp` (overwrites atomically with no restart), then delete the old key in AI Studio. Run `imp secret delete GEMINI_API_KEY --pkg acp` to remove the stored key."
 validate = { kind = "http_get", url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", header = "x-goog-api-key" }
 shared_with = ["gemini", "models"]
 description = "Optional when signed in with OAuth; used by the `gemini`, `agy`, and `opencode` ACP presets (shared key_fp8 bucket)."
@@ -186,7 +186,7 @@ key_prefix = "LLM_"
 format_hint = "Starts with LLM_ with no spaces or quotes."
 help_url = "https://dev.meta.ai/api-keys"
 find_instructions = "Sign in to the Meta AI developer portal, open API Keys, create a new key, and copy it immediately."
-update_instructions = "Create a replacement key at the Meta AI developer portal, save it via the Update key action or `imp secret set META_API_KEY --plugin acp` (overwrites atomically with no restart), then revoke the old key. Run `imp secret delete META_API_KEY --plugin acp` to remove the stored key."
+update_instructions = "Create a replacement key at the Meta AI developer portal, save it via the Update key action or `imp secret set META_API_KEY --pkg acp` (overwrites atomically with no restart), then revoke the old key. Run `imp secret delete META_API_KEY --pkg acp` to remove the stored key."
 validate = { kind = "auth_probe" }
 description = "Optional when signed in with `muse login`; required for non-interactive or pay-as-you-go `muse` ACP preset billing."
 
@@ -199,7 +199,7 @@ key_prefix = "sk-ant-"
 format_hint = "Starts with sk-ant- with no spaces or quotes."
 help_url = "https://platform.claude.com/keys/api-keys"
 find_instructions = "Sign in to the Claude Console, open API Keys, choose a workspace, click Create Key, give it a name, and copy the key immediately (it is shown once)."
-update_instructions = "Create a replacement key in the Claude Console, save it via the Update key action or `imp secret set ANTHROPIC_API_KEY --plugin acp` (overwrites atomically with no restart), then disable or delete the old key. Run `imp secret delete ANTHROPIC_API_KEY --plugin acp` to remove the stored key."
+update_instructions = "Create a replacement key in the Claude Console, save it via the Update key action or `imp secret set ANTHROPIC_API_KEY --pkg acp` (overwrites atomically with no restart), then disable or delete the old key. Run `imp secret delete ANTHROPIC_API_KEY --pkg acp` to remove the stored key."
 validate = { kind = "http_get", url = "https://api.anthropic.com/v1/models?limit=1", header = "x-api-key", extra_headers = { anthropic-version = "2023-06-01" } }
 shared_with = ["claude", "models"]
 description = "Optional Anthropic API key for `opencode` or custom ACP agents (shares key_fp8 quota bucket with `claude`)."
@@ -213,7 +213,7 @@ key_prefix = "sk-"
 format_hint = "Starts with sk- (typically sk-proj- for project keys) with no spaces or quotes."
 help_url = "https://platform.openai.com/api-keys"
 find_instructions = "Sign in to OpenAI Platform, open API keys, click Create new secret key, pick a project and name, and copy the key immediately (it cannot be viewed again)."
-update_instructions = "Create a new secret key in OpenAI Platform, save it via the Update key action or `imp secret set OPENAI_API_KEY --plugin acp` (overwrites atomically with no restart), then revoke the old key. Run `imp secret delete OPENAI_API_KEY --plugin acp` to remove the stored key."
+update_instructions = "Create a new secret key in OpenAI Platform, save it via the Update key action or `imp secret set OPENAI_API_KEY --pkg acp` (overwrites atomically with no restart), then revoke the old key. Run `imp secret delete OPENAI_API_KEY --pkg acp` to remove the stored key."
 validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header = "Authorization: Bearer" }
 shared_with = ["codex", "models"]
 description = "Optional OpenAI API key for `opencode` or custom ACP agents (shares key_fp8 quota bucket with `codex`)."

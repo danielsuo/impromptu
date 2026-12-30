@@ -158,7 +158,7 @@ fn imp_cli_boots_cleanly_with_empty_config_and_pkg_lifecycle() {
 
     let help = run_ok(&home, &state, &["--help"]);
     let help_text = String::from_utf8_lossy(&help.stdout);
-    for sub in ["pkg", "install", "uninstall", "status", "inspect", "state", "agent", "ui"] {
+    for sub in ["up", "down", "status", "upgrade", "pair", "secret", "pkg", "serve"] {
         assert!(
             help_text.lines().any(|l| l.trim_start().starts_with(sub)),
             "imp --help missing subcommand `{sub}`:\n{help_text}"
@@ -187,19 +187,10 @@ fn imp_cli_boots_cleanly_with_empty_config_and_pkg_lifecycle() {
         assert_eq!(body["already_absent"], true, "{name}: {body}");
     }
 
-    // 0 -> 1 -> 0 lifecycle via both top-level aliases and `imp pkg {install,uninstall}`.
+    // 0 -> 1 -> 0 lifecycle via `imp pkg {install,uninstall}`.
     let fixture = tmp.path().join("hello_skill");
     write_skill_only_pkg(&fixture, "helloskill");
     let fixture_s = fixture.to_string_lossy().into_owned();
-
-    run_ok(&home, &state, &["install", &fixture_s, "--local", "-y", "--json"]);
-    let mid: Value =
-        serde_json::from_slice(&run_ok(&home, &state, &["status", "--json"]).stdout).unwrap();
-    assert_eq!(mid["installed_count"], 1, "{mid}");
-    run_ok(&home, &state, &["uninstall", "helloskill", "-y", "--json"]);
-    let after: Value =
-        serde_json::from_slice(&run_ok(&home, &state, &["status", "--json"]).stdout).unwrap();
-    assert_eq!(after["installed_count"], 0, "{after}");
 
     run_ok(&home, &state, &["pkg", "install", &fixture_s, "--local", "-y", "--json"]);
     let mid2: Value =

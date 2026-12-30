@@ -357,7 +357,10 @@ async fn supervisor_spawn_start_stop_cursor_ui_events_and_shutdown_drain() {
         env_txt.contains("--principal w1 --role worker"),
         "{env_txt}"
     );
-    assert!(env_txt.contains("run --keep-alive"), "{env_txt}");
+    assert!(
+        env_txt.contains("args=run ") && env_txt.contains("--keep-alive"),
+        "{env_txt}"
+    );
     assert!(!env_txt.contains("--ui"), "{env_txt}");
 
     // Verify Store.agents seeded meta (parent_agent_id, depth, last_seq >= pre_seq) before spawn.

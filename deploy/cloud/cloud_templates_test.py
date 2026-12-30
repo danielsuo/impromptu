@@ -584,7 +584,7 @@ class CloudTemplatesTest(unittest.TestCase):
     self.assertIn("unix:${STATE_DIR}/run/tailscale-ui.sock", boot)
     self.assertIn("tailscale funnel --https=443 off", boot)
     self.assertIn("https://login.tailscale.com/admin/dns", boot)
-    self.assertIn("pair create --cloud-bootstrap --ttl 900", boot)
+    self.assertIn("pair --cloud-bootstrap --ttl 900", boot)
     self.assertIn("--on-active=15m", boot)
     self.assertIn("shred -u", boot)
     self.assertNotIn("set -x", boot)

@@ -42,15 +42,17 @@ fn cli_ui_preserves_server_launch_and_parses_subcommands() {
     }
 
     let schema = AgentCli::try_parse_from(["imp", "ui", "schema", "--json"]).expect("schema");
+    assert!(schema.opts.json);
     assert!(matches!(
         schema.command,
-        Some(EngineCommand::Ui(a)) if a.command == Some(UiCommand::Schema { section: None, json: true })
+        Some(EngineCommand::Ui(a)) if a.command == Some(UiCommand::Schema { section: None })
     ));
 
     let check = AgentCli::try_parse_from(["imp", "ui", "check", "./w", "--json"]).expect("check");
+    assert!(check.opts.json);
     assert!(matches!(
         check.command,
-        Some(EngineCommand::Ui(a)) if matches!(a.command, Some(UiCommand::Check { json: true, .. }))
+        Some(EngineCommand::Ui(a)) if matches!(a.command, Some(UiCommand::Check { .. }))
     ));
 
     let init = AgentCli::try_parse_from([

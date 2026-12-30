@@ -149,7 +149,7 @@ async fn serve_is_headless_omits_banner_and_console_observer() {
     tokio::spawn(async move {
         let _ = (wait_for_file(&sw, None).await, cancel.cancel());
     });
-    let cmd = EngineCommand::Serve { command: None, http: None, unix: Some(sock2), bearer_token: None };
+    let cmd = EngineCommand::Serve { command: None, http: None, unix: Some(sock2), bearer_token_env: None };
     let o = opts(tmp.path(), "serve-headless-test", false);
     execute_engine_command(cmd, &mut ctx, o).await.unwrap();
     assert!(!ctx.funcs.iter().any(|f| !f.on.is_empty() && f.name == "console"));
@@ -198,14 +198,14 @@ async fn keep_alive_spawn_records_tape_and_honors_resume_and_fork_across_turns()
         &sh,
         &res_cfg,
         "json",
-        &[&rs, "run", "--keep-alive", "--idle-timeout-ms=200", "-p", "res-a"],
+        &["run", &rs, "--keep-alive", "--idle-timeout-ms=200", "-p", "res-a"],
     );
     run_cfg_ok(
         h,
         &sh,
         &res_cfg,
         "json",
-        &[&rs, "run", "--keep-alive", "--idle-timeout-ms=200", "-p", "res-b"],
+        &["run", &rs, "--keep-alive", "--idle-timeout-ms=200", "-p", "res-b"],
     );
 
     let logged = std::fs::read_to_string(&log_file).unwrap();
@@ -213,7 +213,7 @@ async fn keep_alive_spawn_records_tape_and_honors_resume_and_fork_across_turns()
     assert_tape(&tape1, 3, &["keep-one", "keep-1-reply", "res-a", "res-reply", "res-b"], &[]);
 
     let fk = format!("--fork={turn1}");
-    let f_args = [&fk, "run", "--keep-alive", "--idle-timeout-ms=200", "-p", "keep-forked"];
+    let f_args = ["run", &fk, "--keep-alive", "--idle-timeout-ms=200", "-p", "keep-forked"];
     let fresp = parse_run_outcome(&run_cfg_ok(h, &sh, &cfg, "json", &f_args).stdout);
     assert!(fresp.ok && fresp.tape_path.is_some());
     let child = find_tapes(&si).into_iter().find(|p| p != &tape1).unwrap();
@@ -258,7 +258,7 @@ async fn serve_with_net_events_http_listen_in_config_does_not_double_bind() {
         let mut o = opts(&dir_srv, "serve-cfg-http", true);
         o.cfg_path = Some(&cfg_srv);
         execute_engine_command(
-            EngineCommand::Serve { command: None, http: None, unix: None, bearer_token: None },
+            EngineCommand::Serve { command: None, http: None, unix: None, bearer_token_env: None },
             &mut ctx,
             o,
         )
@@ -279,12 +279,13 @@ async fn serve_with_net_events_http_listen_in_config_does_not_double_bind() {
             (tmp.path().to_path_buf(), tmp.path().join("state"), format!("http://{addr}/events"));
         Some(
             tokio::task::spawn_blocking(move || {
-                run_cfg_ok(
-                    &h,
-                    &st,
-                    &cfg,
-                    "json",
-                    &[
+                let out = agent_cmd(&h, &st)
+                    .env("IMP_TEST_EMIT_BEARER", "tok-cfg")
+                    .args([
+                        "--config",
+                        &cfg.display().to_string(),
+                        "--output-format",
+                        "json",
                         "emit",
                         "--kind",
                         "external",
@@ -292,10 +293,18 @@ async fn serve_with_net_events_http_listen_in_config_does_not_double_bind() {
                         r#"{"source":"cli","text":"ping"}"#,
                         "--target",
                         &target,
-                        "--bearer-token",
-                        "tok-cfg",
-                    ],
-                )
+                        "--bearer-token-env",
+                        "IMP_TEST_EMIT_BEARER",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "emit failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                out
             })
             .await
             .unwrap(),

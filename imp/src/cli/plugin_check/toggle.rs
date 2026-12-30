@@ -79,7 +79,7 @@ fn print_toggle_impact(impact: &ToggleImpact) {
     }
     if impact.connected_group.len() > 1 {
         eprintln!(
-            "  {} connected group: {} (pass --with-connected to {verb} together, or --yes to force)",
+            "  {} connected group: {} (pass --cascade to {verb} together, or --yes/--force to override)",
             te.accent(g.arrow),
             impact.connected_group.join(", ")
         );
@@ -153,7 +153,7 @@ pub(crate) fn cmd_toggle_group(opts: ToggleGroupOpts<'_>) -> Result<(), String> 
             print_toggle_impact(&impact);
         }
         return Err(format!(
-            "refusing to {} '{}' without --with-connected or --yes",
+            "refusing to {} '{}' without --cascade or --yes",
             if opts.enabled { "enable" } else { "disable" },
             opts.name
         ));

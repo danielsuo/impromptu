@@ -1086,7 +1086,7 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
         } else {
             format!("Plugin '{}' requires secret '{}'", spec.name, sec.key)
         };
-        let next = format!("Run `imp secret set {} --plugin {}`", sec.key, spec.name);
+        let next = format!("Run `imp secret set {} --pkg {}`", sec.key, spec.name);
         return build_report(
             meta(true),
             PluginSetupState::NeedsSecret,

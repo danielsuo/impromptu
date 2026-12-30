@@ -219,9 +219,6 @@ pub struct StateMirrorArgs {
     /// Optional path to `impromptu-store` binary for `sqlite://` target NDJSON import.
     #[arg(long = "sqlite-store-bin", value_name = "PATH")]
     pub sqlite_store_bin: Option<PathBuf>,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 impl fmt::Debug for StateMirrorArgs {
@@ -244,7 +241,6 @@ impl fmt::Debug for StateMirrorArgs {
             .field("status", &self.status)
             .field("verify_digest", &self.verify_digest)
             .field("stop", &self.stop)
-            .field("json", &self.json)
             .finish()
     }
 }
@@ -324,9 +320,6 @@ pub struct StateMigrateArgs {
     /// Confirm OneWay cutover or rollback without prompting.
     #[arg(short = 'y', long = "yes")]
     pub yes: bool,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 impl fmt::Debug for StateMigrateArgs {
@@ -350,7 +343,6 @@ impl fmt::Debug for StateMigrateArgs {
             .field("readyz_url", &self.readyz_url.as_deref().map(redact_endpoint_uri))
             .field("dry_run", &self.dry_run)
             .field("yes", &self.yes)
-            .field("json", &self.json)
             .finish()
     }
 }
@@ -377,7 +369,4 @@ pub struct StateBackupArgs {
     /// Override state/data directory for default backup/store paths.
     #[arg(long = "data-dir", value_name = "PATH")]
     pub data_dir: Option<PathBuf>,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }

@@ -792,7 +792,7 @@ fn classify_error(explicit_code: Option<&str>, msg: &str) -> (String, &'static s
             (
                 "package",
                 false,
-                Some("Run `imp pkg validate` or `imp pkg --help` to check package requirements."),
+                Some("Run `imp pkg check` or `imp pkg --help` to check package requirements."),
             )
         } else if code.starts_with("E_PAIR_") || code == "E_OWNER_ALREADY_PAIRED" {
             (
@@ -1015,16 +1015,15 @@ pub fn emit_clap_error(err: &clap::Error) {
     }
 }
 
-/// Subcommand group headings injected into root `imp --help` right before each anchor command.
+/// Subcommand group headings replacing root `Commands:` in `imp --help` right before each anchor.
 const ROOT_HELP_GROUPS: &[(&str, &str)] = &[
-    ("up", "Core"),
-    ("pkg", "Packages"),
-    ("setup", "Setup & Ops"),
-    ("ui", "Services & Plumbing"),
+    ("up", "Workspace"),
+    ("pair", "Connect & Extend"),
+    ("serve", "Services"),
 ];
 
 /// Decorates rendered `clap` help text with the brand glyph on the header line,
-/// subtle group dividers inside root `Commands:`, and a styled footer hint.
+/// grouped section headings on root `imp --help`, and a styled footer hint.
 ///
 /// Strictly emits zero ANSI escape sequences in `Plain` and `Agent` modes, and
 /// keeps every subcommand line starting with `"  <name>"` for script/test parity.
@@ -1032,6 +1031,8 @@ pub fn decorate_help(rendered: &str, theme: Theme, is_root: bool) -> String {
     let g = theme.glyphs;
     let mut out = String::with_capacity(rendered.len() + 128);
     let mut in_commands = false;
+    let mut emitted_command_heading = false;
+    let mut heading_wrap: (String, String) = (String::new(), String::new());
     let mut first_non_empty = true;
 
     for line in rendered.lines() {
@@ -1073,7 +1074,14 @@ pub fn decorate_help(rendered: &str, theme: Theme, is_root: bool) -> String {
         if is_root {
             if plain == "Commands:" {
                 in_commands = true;
-                let _ = writeln!(out, "{emitted}");
+                emitted_command_heading = false;
+                heading_wrap = if theme.is_human() {
+                    line.split_once("Commands:")
+                        .map(|(pre, post)| (pre.to_string(), post.to_string()))
+                        .unwrap_or_default()
+                } else {
+                    (String::new(), String::new())
+                };
                 continue;
             }
             if in_commands {
@@ -1087,8 +1095,14 @@ pub fn decorate_help(rendered: &str, theme: Theme, is_root: bool) -> String {
                     if let Some((_, label)) =
                         ROOT_HELP_GROUPS.iter().find(|(anchor, _)| *anchor == cmd_name)
                     {
-                        let divider = format!("  {} {label}", g.rule);
-                        let _ = writeln!(out, "{}", theme.dim(&divider));
+                        if emitted_command_heading {
+                            let _ = writeln!(out);
+                        }
+                        let _ = writeln!(out, "{}{label}:{}", heading_wrap.0, heading_wrap.1);
+                        emitted_command_heading = true;
+                    } else if !emitted_command_heading {
+                        let _ = writeln!(out, "{}Commands:{}", heading_wrap.0, heading_wrap.1);
+                        emitted_command_heading = true;
                     }
                 }
             }
@@ -1593,13 +1607,13 @@ mod tests {
 
     #[test]
     fn decorate_help_strips_ansi_in_plain_and_ignores_wrapped_lines_and_unterminated_csi() {
-        let raw = "imp 0.0.1 - CLI\n\x1b[1;36mCommands:\x1b[0m\n  \x1b[36mup\x1b[0m  Start\n      pkg wrapped continuation\n      ui wrapped continuation\n";
+        let raw = "imp 0.0.1 - CLI\n\x1b[1;36mCommands:\x1b[0m\n  \x1b[36mup\x1b[0m  Start\n      pair wrapped continuation\n      serve wrapped continuation\n";
         for mode in [OutputMode::Plain, OutputMode::Agent] {
             let out = decorate_help(raw, Theme::new(mode, true, 80, false), true);
             assert!(!out.contains("\x1b["), "mode={mode:?} leaked ANSI: {out:?}");
-            assert_eq!(out.matches("─ Core").count(), 1, "got:\n{out}");
-            assert!(!out.contains("─ Packages"), "wrapped line triggered divider:\n{out}");
-            assert!(!out.contains("─ Services & Plumbing"), "wrapped line triggered divider:\n{out}");
+            assert_eq!(out.matches("Workspace:").count(), 1, "got:\n{out}");
+            assert!(!out.contains("Connect & Extend:"), "wrapped line triggered heading:\n{out}");
+            assert!(!out.contains("Services:"), "wrapped line triggered heading:\n{out}");
         }
 
         // Unterminated CSI or non-parameter bytes must not swallow trailing text to EOF.

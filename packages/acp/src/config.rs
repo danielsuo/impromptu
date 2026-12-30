@@ -943,10 +943,10 @@ impl AcpRuntimeConfig {
                     let expected: Vec<&str> =
                         api_key_candidates.iter().map(|(k, _)| k.as_str()).collect();
                     let hint = if expected.is_empty() {
-                        "configure `api_key_env` and store a matching key via `imp secret set <KEY> --plugin acp`".to_string()
+                        "configure `api_key_env` and store a matching key via `imp secret set <KEY> --pkg acp`".to_string()
                     } else {
                         format!(
-                            "store one of [{}] via `imp secret set <KEY> --plugin acp`",
+                            "store one of [{}] via `imp secret set <KEY> --pkg acp`",
                             expected.join(", ")
                         )
                     };

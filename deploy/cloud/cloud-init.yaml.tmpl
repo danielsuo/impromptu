@@ -1223,7 +1223,7 @@ write_files:
           wait_readyz "https://${ACTIVE_HOST}/readyz" 40 2 "${ACTIVE_HOST}" || die "HTTPS /readyz failed after public_url update"
         fi
 
-        runuser -u imp -- "${IMP_BIN}" pair create --cloud-bootstrap --ttl 900 \
+        runuser -u imp -- "${IMP_BIN}" pair --cloud-bootstrap --ttl 900 \
           --config "${CFG_FILE}" > "${BOOT_DIR}/pair.out"
         python3 - "${BOOT_DIR}/pair.out" "${ACTIVE_HOST}" "${BOOT_DIR}/pair.url" <<'PY' \
           || die "invalid cloud bootstrap pairing token output"

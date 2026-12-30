@@ -83,26 +83,17 @@ pub enum ScopeSubcommand {
         /// Optional canonical `human:<id>` owner (defaults to `--principal` / authenticated owner).
         #[arg(long, value_name = "PRINCIPAL")]
         owner: Option<String>,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Show an existing Scope descriptor (`scope_id`, `epoch`, `owner`).
     Show {
         /// Canonical scope ID.
         id: String,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Atomically increment a Scope's monotonic `epoch`, revoking prior-epoch `ScopeToken`s.
     #[command(name = "bump-epoch")]
     BumpEpoch {
         /// Canonical scope ID.
         id: String,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Mint an HMAC-signed `ScopeToken` pinned to live per-Scope epochs.
     Mint(ScopeMintArgs),
@@ -114,11 +105,8 @@ pub enum ScopeSubcommand {
         /// Package policy key (e.g. `shell`, `github`).
         pkg: String,
         /// Opaque JSON payload or `@<path>` pointing to a JSON file.
-        #[arg(long = "json", value_name = "JSON_OR_@FILE")]
+        #[arg(long = "policy", value_name = "JSON_OR_@FILE")]
         policy_json: String,
-        /// Emit machine-readable JSON output (also enabled by `--output-format json`).
-        #[arg(long = "json-output")]
-        json_output: bool,
     },
     /// Read an opaque package policy JSON node at `policy:scope:<id>:<pkg>`.
     #[command(name = "get-policy")]
@@ -127,9 +115,6 @@ pub enum ScopeSubcommand {
         id: String,
         /// Package policy key.
         pkg: String,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -162,9 +147,6 @@ pub struct ScopeMintArgs {
         conflicts_with = "secret_env"
     )]
     pub secret_file: Option<PathBuf>,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 impl fmt::Debug for ScopeMintArgs {
@@ -179,13 +161,12 @@ impl fmt::Debug for ScopeMintArgs {
                 &self.secret_env.as_deref().map(debug_env_var_name),
             )
             .field("secret_file", &self.secret_file)
-            .field("json", &self.json)
             .finish()
     }
 }
 
-fn wants_json(flag: bool, fmt: OutputFormat) -> bool {
-    flag || matches!(fmt, OutputFormat::Json | OutputFormat::Jsonl)
+fn wants_json(fmt: OutputFormat) -> bool {
+    matches!(fmt, OutputFormat::Json | OutputFormat::Jsonl)
 }
 
 fn parse_scope_list(raw: &[String]) -> Result<BTreeSet<String>, String> {
@@ -205,10 +186,10 @@ fn parse_policy_json_arg(raw: &str) -> Result<Value, String> {
     if let Some(path_str) = raw.strip_prefix('@') {
         let path_trimmed = path_str.trim();
         if path_trimmed.is_empty() {
-            return Err("--json @<file> requires a non-empty file path".into());
+            return Err("--policy @<file> requires a non-empty file path".into());
         }
         let text = read_bounded_text_file(
-            "--json",
+            "--policy",
             Path::new(path_trimmed),
             MAX_POLICY_JSON_BYTES as u64,
         )?;
@@ -217,7 +198,7 @@ fn parse_policy_json_arg(raw: &str) -> Result<Value, String> {
     } else {
         if raw.len() > MAX_POLICY_JSON_BYTES {
             return Err(format!(
-                "--json payload exceeds {MAX_POLICY_JSON_BYTES} bytes"
+                "--policy payload exceeds {MAX_POLICY_JSON_BYTES} bytes"
             ));
         }
         serde_json::from_str::<Value>(raw).map_err(|e| format!("invalid policy JSON: {e}"))
@@ -448,7 +429,7 @@ fn validate_local_mint_authority(
 async fn run_local_scope(cmd: &ScopeSubcommand, engine: &EngineOpts) -> Result<String, String> {
     let (target, cfg_path) = resolve_local_sqlite_target(engine)?;
     match cmd {
-        ScopeSubcommand::Create { id, owner, json } => {
+        ScopeSubcommand::Create { id, owner } => {
             let scope_id = validate_scope_id(id.trim())
                 .map_err(|e| e.to_string())?
                 .to_string();
@@ -468,9 +449,9 @@ async fn run_local_scope(cmd: &ScopeSubcommand, engine: &EngineOpts) -> Result<S
             .await
             .map_err(|e| format!("scope create task failed: {e}"))?
             .map_err(|e| e.to_string())?;
-            format_descriptor(&desc, wants_json(*json, engine.output_format))
+            format_descriptor(&desc, wants_json(engine.output_format))
         }
-        ScopeSubcommand::Show { id, json } => {
+        ScopeSubcommand::Show { id } => {
             let scope_id = validate_scope_id(id.trim())
                 .map_err(|e| e.to_string())?
                 .to_string();
@@ -481,9 +462,9 @@ async fn run_local_scope(cmd: &ScopeSubcommand, engine: &EngineOpts) -> Result<S
                 .map_err(|e| format!("scope show task failed: {e}"))?
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("scope '{scope_id}' not found"))?;
-            format_descriptor(&desc, wants_json(*json, engine.output_format))
+            format_descriptor(&desc, wants_json(engine.output_format))
         }
-        ScopeSubcommand::BumpEpoch { id, json } => {
+        ScopeSubcommand::BumpEpoch { id } => {
             let scope_id = validate_scope_id(id.trim())
                 .map_err(|e| e.to_string())?
                 .to_string();
@@ -494,7 +475,7 @@ async fn run_local_scope(cmd: &ScopeSubcommand, engine: &EngineOpts) -> Result<S
                     .await
                     .map_err(|e| format!("scope bump-epoch task failed: {e}"))?
                     .map_err(|e| e.to_string())?;
-            format_descriptor(&desc, wants_json(*json, engine.output_format))
+            format_descriptor(&desc, wants_json(engine.output_format))
         }
         ScopeSubcommand::Mint(mint) => {
             let read_scopes = parse_scope_list(&mint.read)?;
@@ -556,13 +537,12 @@ async fn run_local_scope(cmd: &ScopeSubcommand, engine: &EngineOpts) -> Result<S
                 epochs: token.epochs().clone(),
                 expires_at_ms: token.expires_at_ms(),
             };
-            format_token_response(&resp, wants_json(mint.json, engine.output_format))
+            format_token_response(&resp, wants_json(engine.output_format))
         }
         ScopeSubcommand::SetPolicy {
             id,
             pkg,
             policy_json,
-            json_output,
         } => {
             let scope_id = id.trim().to_string();
             let key = pkg.trim().to_string();
@@ -577,14 +557,14 @@ async fn run_local_scope(cmd: &ScopeSubcommand, engine: &EngineOpts) -> Result<S
             .await
             .map_err(|e| format!("scope set-policy task failed: {e}"))?
             .map_err(|e| e.to_string())?;
-            let as_json = wants_json(*json_output, engine.output_format);
+            let as_json = wants_json(engine.output_format);
             if as_json {
                 format_policy_output(&scope_id, &key, &nid, node.version, &node.body, true)
             } else {
                 Ok(format!("policy={nid} version={}", node.version))
             }
         }
-        ScopeSubcommand::GetPolicy { id, pkg, json } => {
+        ScopeSubcommand::GetPolicy { id, pkg } => {
             let scope_id = id.trim().to_string();
             let key = pkg.trim().to_string();
             let nid = scope_policy_node_id(&scope_id, &key).map_err(|e| e.to_string())?;
@@ -600,7 +580,7 @@ async fn run_local_scope(cmd: &ScopeSubcommand, engine: &EngineOpts) -> Result<S
                 &nid,
                 node.version,
                 &node.body,
-                wants_json(*json, engine.output_format),
+                wants_json(engine.output_format),
             )
         }
     }
@@ -634,7 +614,7 @@ async fn run_remote_scope(
 ) -> Result<String, String> {
     let tok = raw_token.as_str();
     match cmd {
-        ScopeSubcommand::Create { id, owner, json } => {
+        ScopeSubcommand::Create { id, owner } => {
             let scope_id = validate_scope_id(id.trim())
                 .map_err(|e| e.to_string())?
                 .to_string();
@@ -661,9 +641,9 @@ async fn run_remote_scope(
                 &[],
             )
             .await?;
-            format_descriptor(&resp.scope, wants_json(*json, engine.output_format))
+            format_descriptor(&resp.scope, wants_json(engine.output_format))
         }
-        ScopeSubcommand::Show { id, json } => {
+        ScopeSubcommand::Show { id } => {
             let scope_id = validate_scope_id(id.trim()).map_err(|e| e.to_string())?;
             let resp: ScopeDescriptorResponse = send_scope_http_json(
                 base_url,
@@ -675,9 +655,9 @@ async fn run_remote_scope(
                 &[],
             )
             .await?;
-            format_descriptor(&resp.scope, wants_json(*json, engine.output_format))
+            format_descriptor(&resp.scope, wants_json(engine.output_format))
         }
-        ScopeSubcommand::BumpEpoch { id, json } => {
+        ScopeSubcommand::BumpEpoch { id } => {
             let scope_id = validate_scope_id(id.trim()).map_err(|e| e.to_string())?;
             let resp: ScopeDescriptorResponse = send_scope_http_json(
                 base_url,
@@ -689,7 +669,7 @@ async fn run_remote_scope(
                 &[],
             )
             .await?;
-            format_descriptor(&resp.scope, wants_json(*json, engine.output_format))
+            format_descriptor(&resp.scope, wants_json(engine.output_format))
         }
         ScopeSubcommand::Mint(mint) => {
             let read_scopes = parse_scope_list(&mint.read)?;
@@ -727,13 +707,12 @@ async fn run_remote_scope(
                 &[],
             )
             .await?;
-            format_token_response(&resp, wants_json(mint.json, engine.output_format))
+            format_token_response(&resp, wants_json(engine.output_format))
         }
         ScopeSubcommand::SetPolicy {
             id,
             pkg,
             policy_json,
-            json_output,
         } => {
             let scope_id = id.trim().to_string();
             let key = pkg.trim().to_string();
@@ -751,14 +730,14 @@ async fn run_remote_scope(
             .await
             .map_err(|e| format!("scope set-policy task failed: {e}"))?
             .map_err(|e| e.to_string())?;
-            let as_json = wants_json(*json_output, engine.output_format);
+            let as_json = wants_json(engine.output_format);
             if as_json {
                 format_policy_output(&scope_id, &key, &nid, node.version, &node.body, true)
             } else {
                 Ok(format!("policy={nid} version={}", node.version))
             }
         }
-        ScopeSubcommand::GetPolicy { id, pkg, json } => {
+        ScopeSubcommand::GetPolicy { id, pkg } => {
             let scope_id = id.trim().to_string();
             let key = pkg.trim().to_string();
             let nid = scope_policy_node_id(&scope_id, &key).map_err(|e| e.to_string())?;
@@ -774,7 +753,7 @@ async fn run_remote_scope(
                 &nid,
                 node.version,
                 &node.body,
-                wants_json(*json, engine.output_format),
+                wants_json(engine.output_format),
             )
         }
     }

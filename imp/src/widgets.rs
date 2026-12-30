@@ -59,15 +59,16 @@ pub struct UiCliArgs {
     pub allow_remote: bool,
     #[arg(
         long = "no-auth",
-        conflicts_with = "auth_token",
+        conflicts_with = "auth_token_env",
         help = "Allow --allow-remote or non-loopback bind without an auth token (trusted networks only)"
     )]
     pub no_auth: bool,
     #[arg(
-        long,
-        help = "Auth token required with --allow-remote or non-loopback bind (or IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN / [ui].auth_token)"
+        long = "auth-token-env",
+        value_name = "VAR",
+        help = "Env var holding the UI auth token (never a raw token; defaults to IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN / [ui].auth_token)"
     )]
-    pub auth_token: Option<String>,
+    pub auth_token_env: Option<String>,
     #[arg(long, default_value_t = DEFAULT_STALE_AFTER_SECS, help = "Stale timeout (secs)")]
     pub stale_secs: u64,
     #[arg(
@@ -156,7 +157,10 @@ impl fmt::Debug for UiCliArgs {
             .field("port", &self.port)
             .field("allow_remote", &self.allow_remote)
             .field("no_auth", &self.no_auth)
-            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "auth_token_env",
+                &self.auth_token_env.as_deref().map(crate::cli::debug_safe_env_var_name),
+            )
             .field("stale_secs", &self.stale_secs)
             .field("hot_reload", &self.hot_reload)
             .field("no_hot_reload", &self.no_hot_reload)
@@ -254,7 +258,7 @@ impl Default for UiCliArgs {
             port: 7700,
             allow_remote: false,
             no_auth: false,
-            auth_token: None,
+            auth_token_env: None,
             stale_secs: DEFAULT_STALE_AFTER_SECS,
             hot_reload: false,
             no_hot_reload: false,
@@ -349,7 +353,7 @@ impl fmt::Debug for PairCreateOutput {
     }
 }
 
-/// Scrubbed metadata for a paired device listed via `imp pair list`.
+/// Scrubbed metadata for a paired device listed via `imp pair --list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedDeviceSummary {
     pub device_id: String,
@@ -368,7 +372,7 @@ pub struct PairedDeviceSummary {
     pub current: bool,
 }
 
-/// Outcome of `imp pair revoke (<DEVICE_ID> | --all)`.
+/// Outcome of `imp pair (--revoke <DEVICE_ID> | --revoke-all)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairRevokeOutput {
     #[serde(skip_serializing_if = "Option::is_none")]

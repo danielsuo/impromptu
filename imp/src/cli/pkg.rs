@@ -1,13 +1,10 @@
-//! CLI surface for `imp pkg {...}`, permanent top-level `imp install` / `imp uninstall`,
-//! `imp init`, and `imp status` (`specs/packages.md` §5.1).
+//! CLI surface for `imp pkg {...}` and single-package `imp status <target>` (`specs/packages.md` §5.1).
 
-#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
-use super::setup::{run_setup_command, SetupCommand};
 #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
 use super::DisabledCommandArgs;
 use super::OutputFormat;
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
-use super::{PluginSetupCliArgs, RegistryCommand};
+use super::PluginSetupCliArgs;
 use crate::pkg::verify::default_ui_validator;
 use crate::pkg::{
     archive::{write_sealed_archive, PackOpts},
@@ -60,9 +57,6 @@ pub struct PkgInstallArgs {
     /// Print planned actions without writing disk or Store state.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -90,55 +84,16 @@ pub struct PkgUninstallArgs {
     /// Print planned actions without modifying disk or Store state.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
-#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
-pub struct ImpInitArgs {
-    /// Default local loopback UI port recorded in a newly created config.toml.
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-    pub port: Option<u16>,
-    /// Print planned actions without writing files or creating directories.
-    #[arg(long = "dry-run")]
-    pub dry_run: bool,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PkgStatusArgs {
     /// Optional installed package name filter.
     pub target: Option<String>,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum PkgCommand {
-    /// Validate `package.toml`, slots, schemas, and `.d.ts` freshness.
-    Validate {
-        /// Installed package name or local package directory (defaults to `.`).
-        target: Option<String>,
-        /// Validate all installed packages in `~/.config/impromptu/packages/`.
-        #[arg(long)]
-        all: bool,
-        /// Enforce `E_PKG_CODEGEN_STALE` freshness on `ui/types.gen.d.ts`.
-        #[arg(long)]
-        strict: bool,
-        /// Target TrustRing for validation (`ring1a`, `ring2`, `ring3a`, `ring3b`).
-        #[arg(long, default_value = "ring2")]
-        ring: String,
-        /// Spawn OOP slots to verify live `tools/list` parity.
-        #[arg(long)]
-        live: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
     /// Generate `ui/types.gen.d.ts` from schemas and tool specs.
     Codegen {
         /// Package directory (defaults to `.`).
@@ -152,9 +107,6 @@ pub enum PkgCommand {
         /// Run codegen across all installed packages.
         #[arg(long)]
         all: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Validate strictly and write a sealed `.tar.gz` bundle.
     Pack {
@@ -172,9 +124,6 @@ pub enum PkgCommand {
         /// Emit byte-reproducible ustar + gzip archives (`created_at_ms = 0`, normalized headers).
         #[arg(long)]
         reproducible: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Install or upgrade a package from `.tar.gz` or local directory.
     Install(PkgInstallArgs),
@@ -188,9 +137,6 @@ pub enum PkgCommand {
         /// Show `[packages.providers]` bindings.
         #[arg(long)]
         providers: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Enable a package, slot (`pkg/ui`), or scoped group.
     Enable {
@@ -200,17 +146,17 @@ pub enum PkgCommand {
         #[arg(long)]
         scope: Option<String>,
         /// Atomically enable connected dependencies.
-        #[arg(long = "with-connected", visible_alias = "cascade")]
-        with_connected: bool,
-        /// Apply without prompting (or bypass contract preflight warnings when `--scope` is set).
-        #[arg(short = 'y', long, visible_alias = "force")]
+        #[arg(long)]
+        cascade: bool,
+        /// Skip interactive confirmation prompt (or confirm contract preflight with `--scope`).
+        #[arg(short = 'y', long)]
         yes: bool,
+        /// Force enable despite dependency or contract preflight warnings.
+        #[arg(long)]
+        force: bool,
         /// Preview changes without writing `config.toml`.
         #[arg(long = "dry-run")]
         dry_run: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Disable a package, slot (`pkg/ui`), or scoped group.
     Disable {
@@ -220,9 +166,9 @@ pub enum PkgCommand {
         #[arg(long)]
         scope: Option<String>,
         /// Atomically disable reverse dependents.
-        #[arg(long = "with-connected", visible_alias = "cascade")]
-        with_connected: bool,
-        /// Apply without prompting (or bypass contract preflight warnings when `--scope` is set).
+        #[arg(long)]
+        cascade: bool,
+        /// Skip interactive confirmation prompt (or confirm contract preflight with `--scope`).
         #[arg(short = 'y', long)]
         yes: bool,
         /// Force disable even when required by another package (or bypass preflight warnings with `--scope`).
@@ -231,17 +177,6 @@ pub enum PkgCommand {
         /// Preview changes without writing `config.toml`.
         #[arg(long = "dry-run")]
         dry_run: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify installed packages against `packages.lock.toml`.
-    Verify {
-        /// Installed package name (verifies all installed packages when omitted).
-        name: Option<String>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Idempotently scaffold a validated package directory.
     Init {
@@ -259,12 +194,7 @@ pub enum PkgCommand {
         /// Target output directory (defaults to `./<name>`).
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
-    /// Report `[setup]` readiness or installed package status.
-    Status(PkgStatusArgs),
     /// Inspect or run `[setup]` steps (binaries, auth, secrets).
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
     Setup(PluginSetupCliArgs),
@@ -291,30 +221,29 @@ pub enum PkgCommand {
     /// Print the canonical JSON Schema for external plugin manifests (requires `contract:agent_runtime@1`).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
     Schema(DisabledCommandArgs),
-    /// Validate `plugin.toml` manifests and cross-plugin contracts.
-    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
+    /// Validate `package.toml` / `plugin.toml` manifests, or verify `packages.lock.toml` (`--lock`).
     Check {
-        /// Configured plugin name or local plugin directory / plugin.toml path.
+        /// Installed/configured package name, local directory, or manifest path.
         target: Option<String>,
-        /// Check all workspace (`plugins/`) and configured plugins (default when outside a single plugin dir).
+        /// Verify installed package(s) on disk against `packages.lock.toml`.
+        #[arg(long, conflicts_with_all = ["ring", "live", "strict"])]
+        lock: bool,
+        /// Check all workspace/configured plugins (or all installed packages with `--ring` / `--lock`).
         #[arg(long)]
         all: bool,
         /// Spawn runnable plugin binaries to verify live `tools/list` schema & door parity.
         #[arg(long)]
         live: bool,
-        /// Treat contract warnings (dangling `on`, orphan `emits`, orphan/dangling/incomplete state keys) as errors.
+        /// Enforce `ui/types.gen.d.ts` freshness (`package.toml`) or treat contract warnings as errors (`plugin.toml`).
         #[arg(long)]
         strict: bool,
-        /// Optional entity scope filter (`all`, `agent`, or `store`).
+        /// Target TrustRing for `package.toml` validation (`ring1a`, `ring1b`, `ring2`, `ring3a`, `ring3b`; default `ring2`).
+        #[arg(long)]
+        ring: Option<String>,
+        /// Optional entity scope filter for `plugin.toml` checks (`all`, `agent`, or `store`).
         #[arg(long, default_value = "all")]
         scope: String,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
-    /// Validate plugin.toml manifests and cross-plugin contracts (requires `contract:agent_runtime@1`).
-    #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
-    Check(DisabledCommandArgs),
     /// Sync `[[tools]]` metadata in `plugin.toml` from live plugins.
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
     SyncManifest {
@@ -327,16 +256,7 @@ pub enum PkgCommand {
     /// Synchronize `[[tools]]` metadata in plugin.toml (requires `contract:agent_runtime@1`).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
     SyncManifest(DisabledCommandArgs),
-    /// Manage external plugin repositories in `registry.toml`.
-    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
-    Registry {
-        #[command(subcommand)]
-        command: RegistryCommand,
-    },
-    /// Manage external plugin repositories in `registry.toml` (requires `contract:agent_runtime@1`).
-    #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
-    Registry(DisabledCommandArgs),
-    /// Check manifests and registry against `core::rpc` v1.
+    /// Check manifests against `core::rpc` v1.
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
     Compat {
         /// Configured plugin name or local plugin directory / plugin.toml path.
@@ -344,12 +264,6 @@ pub enum PkgCommand {
         /// Check all workspace (`plugins/`) and configured plugins.
         #[arg(long)]
         all: bool,
-        /// Check entries listed in a `registry.toml` file (also auto-included by `--all` when present).
-        #[arg(long, value_name = "PATH")]
-        registry: Option<PathBuf>,
-        /// Clone remote Git entries from `registry.toml` into an ephemeral temp dir during sweep.
-        #[arg(long)]
-        fetch: bool,
         /// Spawn runnable plugin binaries to verify live `tools/list` schema & door parity.
         #[arg(long)]
         live: bool,
@@ -365,11 +279,8 @@ pub enum PkgCommand {
         /// Emit structured `.issue.json` and `.issue.md` payloads into this directory (never auto-files externally).
         #[arg(long = "emit-issues")]
         emit_issues: Option<PathBuf>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
-    /// Sweep manifests and registry entries against `core::rpc` v1 (requires `contract:agent_runtime@1`).
+    /// Sweep manifests against `core::rpc` v1 (requires `contract:agent_runtime@1`).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
     Compat(DisabledCommandArgs),
 }
@@ -393,10 +304,148 @@ fn resolve_pkg_target_dir(paths: &PkgPaths, target: Option<&str>) -> PathBuf {
     match target {
         Some(t) => {
             let p = PathBuf::from(t);
-            if p.exists() { p } else { paths.package_dir(t) }
+            if p.is_file() && p.file_name().is_some_and(|n| n == PACKAGE_MANIFEST_FILE) {
+                p.parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+            } else if p.exists() {
+                p
+            } else {
+                paths.package_dir(t)
+            }
         }
         None => PathBuf::from("."),
     }
+}
+
+fn is_package_manifest_target(paths: &PkgPaths, target: Option<&str>) -> bool {
+    if let Some(t) = target {
+        let p = Path::new(t);
+        if p.is_file() && p.file_name().is_some_and(|n| n == PACKAGE_MANIFEST_FILE) {
+            return true;
+        }
+        if p.is_file() && p.file_name().is_some_and(|n| n == "plugin.toml") {
+            return false;
+        }
+    }
+    let dir = resolve_pkg_target_dir(paths, target);
+    dir.join(PACKAGE_MANIFEST_FILE).is_file() && !dir.join("plugin.toml").is_file()
+}
+
+fn run_pkg_validate(
+    paths: &PkgPaths,
+    target: Option<&str>,
+    all: bool,
+    strict: bool,
+    ring: &str,
+    as_json: bool,
+) -> Result<(), String> {
+    let parsed_ring = parse_ring_flag(ring).map_err(|e| e.to_string())?;
+    let mut dirs = Vec::new();
+    if all {
+        let rep = list_packages(paths).map_err(|e| e.to_string())?;
+        for p in rep.packages.into_iter().filter(|p| !p.builtin) {
+            dirs.push(paths.package_dir(&p.name));
+        }
+    } else {
+        dirs.push(resolve_pkg_target_dir(paths, target));
+    }
+    let mut reports = Vec::new();
+    for dir in dirs {
+        let opts = ValidateOpts {
+            ring: parsed_ring,
+            strict,
+            verify_sealed: false,
+            replace_builtin: false,
+            ..Default::default()
+        };
+        let val = validate_package_dir(&dir, &opts, default_ui_validator(), None)
+            .map_err(|e| e.to_string())?;
+        reports.push(json!({
+            "name": val.manifest.name,
+            "version": val.manifest.version,
+            "namespace": val.manifest.namespace,
+            "ring": val.ring.as_str(),
+            "package_sha256": val.package_sha256,
+            "ok": true,
+        }));
+    }
+    if as_json {
+        super::style::print_json(&reports)?;
+    } else {
+        let t = super::style::Theme::stdout();
+        let g = t.glyphs();
+        for r in &reports {
+            let name = r["name"].as_str().unwrap_or("");
+            let ver = r["version"].as_str().unwrap_or("");
+            let ns = r["namespace"].as_str().unwrap_or("");
+            let ring = r["ring"].as_str().unwrap_or("");
+            let sha = r["package_sha256"].as_str().unwrap_or("");
+            if t.is_human() {
+                println!(
+                    "{} {} {} {} {} {} {} {} {}",
+                    t.ok(g.ok),
+                    t.bold(name),
+                    t.accent(&format!("v{ver}")),
+                    t.dim(g.dot),
+                    t.dim(&format!("ns={ns}")),
+                    t.dim(g.dot),
+                    t.dim(ring),
+                    t.dim(g.dot),
+                    t.dim(super::style::short_sha(sha)),
+                );
+            } else {
+                println!("OK {name} v{ver} (ns={ns}, ring={ring}, sha256={sha})");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_pkg_verify_lock(
+    paths: &PkgPaths,
+    name: Option<&str>,
+    as_json: bool,
+) -> Result<(), String> {
+    let names: Vec<String> = match name {
+        Some(n) => vec![n.to_string()],
+        None => list_packages(paths)
+            .map_err(|e| e.to_string())?
+            .packages
+            .into_iter()
+            .filter(|p| !p.builtin)
+            .map(|p| p.name)
+            .collect(),
+    };
+    let mut results = Vec::new();
+    let spinner = super::style::Spinner::start_if(
+        !as_json && !names.is_empty(),
+        format!("Verifying {} package(s)...", names.len()),
+    );
+    for n in &names {
+        let sha = verify_installed_package(paths, n).map_err(|e| e.to_string())?;
+        results.push(json!({ "name": n, "ok": true, "package_sha256": sha }));
+    }
+    spinner.finish_clear();
+    if as_json {
+        super::style::print_json(&results)?;
+    } else {
+        let t = super::style::Theme::stdout();
+        for r in &results {
+            let name = r["name"].as_str().unwrap_or("");
+            let sha = r["package_sha256"].as_str().unwrap_or("");
+            let sha_disp = if t.is_human() { super::style::short_sha(sha) } else { sha };
+            println!(
+                "{}",
+                t.ok_line(&format!(
+                    "VERIFIED {} (sha256={})",
+                    t.bold(name),
+                    t.dim(sha_disp)
+                ))
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
@@ -461,72 +510,9 @@ pub async fn run_pkg_command(
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
     let _ = extra_rpc_methods;
     let paths = PkgPaths::resolve(cfg);
+    let as_json = fmt == OutputFormat::Json;
     match cmd {
-        PkgCommand::Validate { target, all, strict, ring, live: _, json } => {
-            let parsed_ring = parse_ring_flag(ring).map_err(|e| e.to_string())?;
-            let as_json = *json || fmt == OutputFormat::Json;
-            let mut dirs = Vec::new();
-            if *all {
-                let rep = list_packages(&paths).map_err(|e| e.to_string())?;
-                for p in rep.packages.into_iter().filter(|p| !p.builtin) {
-                    dirs.push(paths.package_dir(&p.name));
-                }
-            } else {
-                dirs.push(resolve_pkg_target_dir(&paths, target.as_deref()));
-            }
-            let mut reports = Vec::new();
-            for dir in dirs {
-                let opts = ValidateOpts {
-                    ring: parsed_ring,
-                    strict: *strict,
-                    verify_sealed: false,
-                    replace_builtin: false,
-                    ..Default::default()
-                };
-                let val = validate_package_dir(&dir, &opts, default_ui_validator(), None)
-                    .map_err(|e| e.to_string())?;
-                reports.push(json!({
-                    "name": val.manifest.name,
-                    "version": val.manifest.version,
-                    "namespace": val.manifest.namespace,
-                    "ring": val.ring.as_str(),
-                    "package_sha256": val.package_sha256,
-                    "ok": true,
-                }));
-            }
-            if as_json {
-                super::style::print_json(&reports)?;
-            } else {
-                let t = super::style::Theme::stdout();
-                let g = t.glyphs();
-                for r in &reports {
-                    let name = r["name"].as_str().unwrap_or("");
-                    let ver = r["version"].as_str().unwrap_or("");
-                    let ns = r["namespace"].as_str().unwrap_or("");
-                    let ring = r["ring"].as_str().unwrap_or("");
-                    let sha = r["package_sha256"].as_str().unwrap_or("");
-                    if t.is_human() {
-                        println!(
-                            "{} {} {} {} {} {} {} {} {}",
-                            t.ok(g.ok),
-                            t.bold(name),
-                            t.accent(&format!("v{ver}")),
-                            t.dim(g.dot),
-                            t.dim(&format!("ns={ns}")),
-                            t.dim(g.dot),
-                            t.dim(ring),
-                            t.dim(g.dot),
-                            t.dim(super::style::short_sha(sha)),
-                        );
-                    } else {
-                        println!("OK {name} v{ver} (ns={ns}, ring={ring}, sha256={sha})");
-                    }
-                }
-            }
-            Ok(())
-        }
-        PkgCommand::Codegen { path, check, out, all, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+        PkgCommand::Codegen { path, check, out, all } => {
             let dirs = if *all {
                 let rep = list_packages(&paths).map_err(|e| e.to_string())?;
                 rep.packages
@@ -572,8 +558,7 @@ pub async fn run_pkg_command(
             }
             Ok(())
         }
-        PkgCommand::Pack { path, out, target, include_tests, reproducible, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+        PkgCommand::Pack { path, out, target, include_tests, reproducible } => {
             let dir = path.clone().unwrap_or_else(|| PathBuf::from("."));
             let val_opts = ValidateOpts {
                 ring: TrustRing::Ring2,
@@ -633,8 +618,7 @@ pub async fn run_pkg_command(
         }
         PkgCommand::Install(args) => run_install_command(args, cfg, fmt).await,
         PkgCommand::Uninstall(args) => run_uninstall_command(args, cfg, fmt).await,
-        PkgCommand::List { slots, providers, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+        PkgCommand::List { slots, providers } => {
             let rep = list_packages(&paths).map_err(|e| e.to_string())?;
             if as_json {
                 super::style::print_json(&rep)?;
@@ -701,16 +685,15 @@ pub async fn run_pkg_command(
             }
             Ok(())
         }
-        PkgCommand::Enable { target, scope, with_connected, yes, dry_run, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+        PkgCommand::Enable { target, scope, cascade, yes, force, dry_run } => {
             if let Some(scope) = scope.as_deref() {
                 return run_scoped_group_toggle(
                     ScopedToggleArgs {
                         target,
                         enabled: true,
                         scope,
-                        with_connected: *with_connected,
-                        yes: *yes,
+                        with_connected: *cascade,
+                        yes: *yes || *force,
                         dry_run: *dry_run,
                         as_json,
                     },
@@ -721,7 +704,7 @@ pub async fn run_pkg_command(
             let rep = crate::pkg::enable_target(
                 &paths,
                 target,
-                &ToggleOpts { cascade: *with_connected, force: false, dry_run: *dry_run },
+                &ToggleOpts { cascade: *cascade, force: *force, dry_run: *dry_run },
             )
             .map_err(|e| e.to_string())?;
             if as_json {
@@ -732,15 +715,14 @@ pub async fn run_pkg_command(
             }
             Ok(())
         }
-        PkgCommand::Disable { target, scope, with_connected, yes, force, dry_run, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+        PkgCommand::Disable { target, scope, cascade, yes, force, dry_run } => {
             if let Some(scope) = scope.as_deref() {
                 run_scoped_group_toggle(
                     ScopedToggleArgs {
                         target,
                         enabled: false,
                         scope,
-                        with_connected: *with_connected,
+                        with_connected: *cascade,
                         yes: *yes || *force,
                         dry_run: *dry_run,
                         as_json,
@@ -756,7 +738,7 @@ pub async fn run_pkg_command(
             let rep = crate::pkg::disable_target(
                 &paths,
                 target,
-                &ToggleOpts { cascade: *with_connected, force: *force, dry_run: *dry_run },
+                &ToggleOpts { cascade: *cascade, force: *force, dry_run: *dry_run },
             )
             .map_err(|e| e.to_string())?;
             if !rep.dry_run {
@@ -770,50 +752,7 @@ pub async fn run_pkg_command(
             }
             Ok(())
         }
-        PkgCommand::Verify { name, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
-            let names: Vec<String> = match name {
-                Some(n) => vec![n.clone()],
-                None => list_packages(&paths)
-                    .map_err(|e| e.to_string())?
-                    .packages
-                    .into_iter()
-                    .filter(|p| !p.builtin)
-                    .map(|p| p.name)
-                    .collect(),
-            };
-            let mut results = Vec::new();
-            let spinner = super::style::Spinner::start_if(
-                !as_json && !names.is_empty(),
-                format!("Verifying {} package(s)...", names.len()),
-            );
-            for n in &names {
-                let sha = verify_installed_package(&paths, n).map_err(|e| e.to_string())?;
-                results.push(json!({ "name": n, "ok": true, "package_sha256": sha }));
-            }
-            spinner.finish_clear();
-            if as_json {
-                super::style::print_json(&results)?;
-            } else {
-                let t = super::style::Theme::stdout();
-                for r in &results {
-                    let name = r["name"].as_str().unwrap_or("");
-                    let sha = r["package_sha256"].as_str().unwrap_or("");
-                    let sha_disp = if t.is_human() { super::style::short_sha(sha) } else { sha };
-                    println!(
-                        "{}",
-                        t.ok_line(&format!(
-                            "VERIFIED {} (sha256={})",
-                            t.bold(name),
-                            t.dim(sha_disp)
-                        ))
-                    );
-                }
-            }
-            Ok(())
-        }
-        PkgCommand::Init { name, slots, namespace, ui_tier, dir, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+        PkgCommand::Init { name, slots, namespace, ui_tier, dir } => {
             let rep = init_package(&InitOpts {
                 name: name.clone(),
                 namespace: namespace.clone(),
@@ -837,7 +776,6 @@ pub async fn run_pkg_command(
             }
             Ok(())
         }
-        PkgCommand::Status(args) => run_pkg_status_command(args, &paths, cfg, fmt),
         #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
         PkgCommand::Setup(args) => super::secret::cmd_plugin_setup(args, cfg, fmt).await,
         #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
@@ -852,21 +790,40 @@ pub async fn run_pkg_command(
         PkgCommand::Schema => super::plugin::cmd_schema(),
         #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
         PkgCommand::Schema(_) => missing_pkg_runtime("pkg schema", fmt),
-        #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
-        PkgCommand::Check { target, all, live, strict, scope, json } => {
-            super::plugin_check::cmd_check(super::plugin_check::CheckOpts {
-                target: target.as_deref(),
-                all: *all,
-                live: *live,
-                strict: *strict,
-                scope: scope.as_str(),
-                json_out: *json || fmt == OutputFormat::Json,
-                cfg,
-            })
-            .await
+        PkgCommand::Check { target, lock, all, live, strict, ring, scope } => {
+            if *lock {
+                let name = if *all { None } else { target.as_deref() };
+                return run_pkg_verify_lock(&paths, name, as_json);
+            }
+            if ring.is_some() || (!*all && is_package_manifest_target(&paths, target.as_deref())) {
+                return run_pkg_validate(
+                    &paths,
+                    target.as_deref(),
+                    *all,
+                    *strict,
+                    ring.as_deref().unwrap_or("ring2"),
+                    as_json,
+                );
+            }
+            #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
+            {
+                super::plugin_check::cmd_check(super::plugin_check::CheckOpts {
+                    target: target.as_deref(),
+                    all: *all,
+                    live: *live,
+                    strict: *strict,
+                    scope: scope.as_str(),
+                    json_out: as_json,
+                    cfg,
+                })
+                .await
+            }
+            #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
+            {
+                let _ = (live, scope);
+                missing_pkg_runtime("pkg check", fmt)
+            }
         }
-        #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
-        PkgCommand::Check(_) => missing_pkg_runtime("pkg check", fmt),
         #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
         PkgCommand::SyncManifest { target, all } => {
             super::plugin_check::cmd_sync_manifest(target.as_deref(), *all, cfg).await
@@ -874,70 +831,29 @@ pub async fn run_pkg_command(
         #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
         PkgCommand::SyncManifest(_) => missing_pkg_runtime("pkg sync-manifest", fmt),
         #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
-        PkgCommand::Registry { command } => {
-            super::plugin_registry::run_registry_command(command, cfg, fmt)
-        }
-        #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
-        PkgCommand::Registry(_) => missing_pkg_runtime("pkg registry", fmt),
-        #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
         PkgCommand::Compat {
             target,
             all,
-            registry,
-            fetch,
             live,
             baseline_schema,
             emit_patch,
             apply,
             emit_issues,
-            json,
         } => {
             let args = super::plugin_compat::CompatArgs {
                 target: target.clone(),
                 all: *all,
-                registry: registry.clone(),
-                fetch: *fetch,
                 live: *live,
                 baseline_schema: baseline_schema.clone(),
                 emit_patch: emit_patch.clone(),
                 apply: *apply,
                 emit_issues: emit_issues.clone(),
-                json_out: *json || fmt == OutputFormat::Json,
+                json_out: as_json,
             };
             super::plugin_compat::cmd_compat(&args, cfg, extra_rpc_methods).await
         }
         #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
         PkgCommand::Compat(_) => missing_pkg_runtime("pkg compat", fmt),
-    }
-}
-
-fn run_pkg_status_command(
-    args: &PkgStatusArgs,
-    paths: &PkgPaths,
-    cfg: Option<&Path>,
-    fmt: OutputFormat,
-) -> Result<(), String> {
-    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
-    {
-        if let Some(target) = args.target.as_deref() {
-            let as_path = Path::new(target);
-            let is_plugin_path = as_path.join("plugin.toml").is_file()
-                || (as_path.is_file() && as_path.file_name().is_some_and(|n| n == "plugin.toml"));
-            if !is_plugin_path {
-                let lock = crate::pkg::read_lockfile(&paths.lockfile_path)
-                    .map_err(|e| e.to_string())?;
-                if lock.package.iter().any(|p| p.name == target) {
-                    return run_status_command(args, cfg, fmt);
-                }
-            }
-        }
-        let as_json = args.json || fmt == OutputFormat::Json;
-        super::secret::cmd_plugin_status(args.target.as_deref(), cfg, as_json)
-    }
-    #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
-    {
-        let _ = paths;
-        run_status_command(args, cfg, fmt)
     }
 }
 
@@ -947,7 +863,7 @@ pub async fn run_install_command(
     fmt: OutputFormat,
 ) -> Result<(), String> {
     let paths = PkgPaths::resolve(cfg);
-    let as_json = args.json || fmt == OutputFormat::Json;
+    let as_json = fmt == OutputFormat::Json;
     // Avoid animating while an interactive capability confirmation prompt may read stdin.
     let spinner = super::style::Spinner::start_if(
         !as_json && (args.yes || args.dry_run),
@@ -1016,7 +932,7 @@ pub async fn run_uninstall_command(
     fmt: OutputFormat,
 ) -> Result<(), String> {
     let paths = PkgPaths::resolve(cfg);
-    let as_json = args.json || fmt == OutputFormat::Json;
+    let as_json = fmt == OutputFormat::Json;
     let rep = uninstall_package(
         &paths,
         &UninstallOpts {
@@ -1051,45 +967,13 @@ pub async fn run_uninstall_command(
     Ok(())
 }
 
-pub async fn run_imp_init_command(
-    args: &ImpInitArgs,
-    cfg: Option<&Path>,
-    store: Option<&Path>,
-    principal: Option<&str>,
-    fmt: OutputFormat,
-    ui: Option<&dyn crate::UiBackend>,
-) -> Result<(), String> {
-    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
-    {
-        run_setup_command(
-            &SetupCommand::Init { port: args.port, dry_run: args.dry_run, json: args.json },
-            cfg,
-            store,
-            principal,
-            fmt,
-            ui,
-        )
-        .await
-    }
-    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
-    {
-        let _ = (args, cfg, store, principal, ui);
-        Err(super::emit_missing_provider(
-            "init",
-            "contract:store@1",
-            "pkg-store, pkg-store-http",
-            fmt,
-        ))
-    }
-}
-
 pub fn run_status_command(
     args: &PkgStatusArgs,
     cfg: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), String> {
     let paths = PkgPaths::resolve(cfg);
-    let as_json = args.json || fmt == OutputFormat::Json;
+    let as_json = fmt == OutputFormat::Json;
     let rep = list_packages(&paths).map_err(|e| e.to_string())?;
     let installed: Vec<_> = rep
         .packages
@@ -1142,7 +1026,7 @@ pub fn run_status_command(
                 println!(
                     "  {} {}",
                     t.dim(g.dot),
-                    t.dim("No external packages (try `imp install <path>` or `imp pkg list --slots`).")
+                    t.dim("No external packages (try `imp pkg install <path>` or `imp pkg list --slots`).")
                 );
             } else {
                 for p in &installed {

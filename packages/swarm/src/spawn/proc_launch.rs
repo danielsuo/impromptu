@@ -1713,7 +1713,7 @@ fn build_process_command(
             || spec.token_job.is_some()
             || spec.allowed_peers.is_some());
 
-    let mut args = vec!["--principal".into(), spec.principal.clone()];
+    let mut args = vec!["run".into(), "--principal".into(), spec.principal.clone()];
     if let Some(ref role) = spec.role {
         args.extend(["--role".into(), role.clone()]);
     }
@@ -1768,7 +1768,6 @@ fn build_process_command(
     if single_cli_skill {
         args.extend(["--skills".into(), skills[0].clone()]);
     }
-    args.push("run".into());
     let keep_alive = spec.keep_alive.unwrap_or(cfg.persistent);
     if keep_alive {
         args.push("--keep-alive".into());

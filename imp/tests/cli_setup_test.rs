@@ -81,6 +81,7 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
         "--json",
     ])
     .expect("parse bare imp setup");
+    assert!(bare.opts.json);
     assert_eq!(
         bare.command,
         Some(EngineCommand::Setup(SetupArgs {
@@ -91,7 +92,6 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
             no_wait: true,
             qr: true,
             dry_run: true,
-            json: true,
         }))
     );
     assert!(AgentCli::try_parse_from(["imp", "setup", "--port", "0"]).is_err());
@@ -100,13 +100,15 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
 
     let init = AgentCli::try_parse_from(["imp", "setup", "init", "--dry-run", "--port", "8123"])
         .expect("parse setup init");
+    assert!(!init.opts.json);
     assert_eq!(
         init.command,
-        wrap(SetupCommand::Init { port: Some(8123), dry_run: true, json: false })
+        wrap(SetupCommand::Init { port: Some(8123), dry_run: true })
     );
 
     let svc = AgentCli::try_parse_from(["imp", "setup", "service", "--json"])
         .expect("parse setup service");
+    assert!(svc.opts.json);
     assert_eq!(
         svc.command,
         wrap(SetupCommand::Service {
@@ -115,12 +117,12 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
             status: false,
             uninstall: false,
             dry_run: false,
-            json: true,
         })
     );
 
     let svc_status = AgentCli::try_parse_from(["imp", "setup", "service", "--status", "--json"])
         .expect("parse setup service --status");
+    assert!(svc_status.opts.json);
     assert_eq!(
         svc_status.command,
         wrap(SetupCommand::Service {
@@ -129,7 +131,6 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
             status: true,
             uninstall: false,
             dry_run: false,
-            json: true,
         })
     );
 
@@ -144,7 +145,6 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
             status: false,
             uninstall: true,
             dry_run: true,
-            json: false,
         })
     );
     assert!(
@@ -174,7 +174,6 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
             status: false,
             off: false,
             dry_run: true,
-            json: false,
         })
     );
 
@@ -189,7 +188,6 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
             status: false,
             off: false,
             dry_run: false,
-            json: false,
         })
     );
 

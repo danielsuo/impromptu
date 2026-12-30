@@ -1208,6 +1208,7 @@ fn build_arm_driver(
                 .ok_or_else(|| format!("arm '{}': missing resolved model", arm.id))?;
             let mut argv = vec![
                 bin.display().to_string(),
+                "run".into(),
                 "--config".into(),
                 cfg_path.display().to_string(),
                 "--model".into(),
@@ -1228,7 +1229,7 @@ fn build_arm_driver(
             argv.extend(["--output-format".into(), "jsonl".into()]);
             argv.extend(args.iter().cloned());
             argv.extend(rp.cli_flags.iter().cloned());
-            argv.extend(["run".into(), "-p".into()]);
+            argv.push("-p".into());
             let prefix = argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
             let cmd = format!("{prefix} \"$(cat \"$EVAL_PROMPT_FILE\")\"");
             Ok((Candidate { id: arm.id.clone(), cmd, env }, TrialDriver::Shell))
@@ -1374,6 +1375,7 @@ pub(crate) async fn execute_store_topology(
         let tel_path = adir.join("telemetry.jsonl");
 
         let mut argv = vec![
+            "run".into(),
             "--config".into(),
             cfg_path.display().to_string(),
             "--model".into(),
@@ -1402,7 +1404,6 @@ pub(crate) async fn execute_store_topology(
         ]);
         argv.extend(plan.args.iter().cloned());
         argv.extend(actor.cli_flags.iter().cloned());
-        argv.push("run".into());
         if plan.keep_alive {
             argv.push("--keep-alive".into());
         }

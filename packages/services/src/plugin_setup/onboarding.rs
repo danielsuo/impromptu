@@ -530,7 +530,7 @@ pub(super) fn api_key_mode_missing_secret_gate(
             "Plugin '{plugin}' requires a configured API key ({}) for credential_mode = 'api_key'",
             keys.join(", ")
         ),
-        format!("Run `imp secret set {first} --plugin {plugin}`"),
+        format!("Run `imp secret set {first} --pkg {plugin}`"),
     ))
 }
 

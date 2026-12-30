@@ -64,9 +64,6 @@ pub struct StoreSeedArgs {
     /// Optional multi-tenant scope for scope-capable backends such as `postgres`.
     #[arg(long)]
     pub scope: Option<String>,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 impl fmt::Debug for StoreSeedArgs {
@@ -83,7 +80,6 @@ impl fmt::Debug for StoreSeedArgs {
             .field("database_url", &self.database_url.as_deref().map(redact_store_uri))
             .field("database_url_file", &self.database_url_file)
             .field("scope", &self.scope)
-            .field("json", &self.json)
             .finish()
     }
 }
@@ -314,7 +310,7 @@ pub async fn run_store_seed_command(
         }
     };
 
-    let as_json = seed.json || matches!(engine.output_format, OutputFormat::Json | OutputFormat::Jsonl);
+    let as_json = matches!(engine.output_format, OutputFormat::Json | OutputFormat::Jsonl);
     println!("{}", format_report(&report, as_json)?);
     Ok(())
 }

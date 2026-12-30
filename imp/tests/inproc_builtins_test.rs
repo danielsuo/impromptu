@@ -2209,7 +2209,7 @@ retry = {{ max_retries = 0 }}
             Command::new(&imp)
                 .arg("--config")
                 .arg(&cfg_path)
-                .args(["secret", "set", key, "--plugin", plugin, "--stdin", "--json"])
+                .args(["secret", "set", key, "--pkg", plugin, "--stdin", "--json"])
                 .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", home.join(".config"))
                 .env("XDG_STATE_HOME", home.join(".local/state"))

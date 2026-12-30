@@ -1319,7 +1319,7 @@ impl ApiError {
         Self::new(
             StatusCode::LOCKED,
             ErrorCode::PairLockedOut,
-            "cloud bootstrap pairing is locked out after too many failed attempts; run 'imp pair regenerate --cloud-bootstrap'",
+            "cloud bootstrap pairing is locked out after too many failed attempts; run 'imp pair --cloud-bootstrap --regenerate'",
         )
     }
 

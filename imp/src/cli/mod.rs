@@ -16,10 +16,6 @@ mod plugin_compat;
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod plugin_compat_schema;
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
-mod plugin_git;
-#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
-pub mod plugin_registry;
-#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod plugin_toml;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub mod scope;
@@ -45,8 +41,8 @@ pub use lifecycle::{DownArgs, ServeStateArgs};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub use lifecycle::ServeAgentArgs;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
-pub use pair::{PairArgs, PairCliError, PairScopeArg, PairSubcommand, EXIT_OWNER_ALREADY_PAIRED};
-pub use pkg::{ImpInitArgs, PkgCommand, PkgInstallArgs, PkgStatusArgs, PkgUninstallArgs};
+pub use pair::{PairArgs, PairCliError, EXIT_OWNER_ALREADY_PAIRED};
+pub use pkg::{PkgCommand, PkgInstallArgs, PkgStatusArgs, PkgUninstallArgs};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub use scope::{ScopeArgs, ScopeMintArgs, ScopeSubcommand};
 #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
@@ -164,6 +160,181 @@ pub enum OutputFormat {
     Jsonl,
 }
 
+// The 4 visible global CLI flags on `imp` (`--config`, `--json`, `--agent`, `-v/--verbose`),
+// plus hidden 1-release compatibility shims for root `--store` and `--output-format` so live
+// `imp upgrade` and LKG rollback from/to older supervisors stay compatible.
+// (Plain comment so clap `#[command(flatten)]` does not overwrite the parent command's `about`.)
+#[derive(Args, Clone, Default, PartialEq, Eq)]
+pub struct GlobalOpts {
+    #[arg(long, global = true, value_name = "PATH", help = "Path to config.toml")]
+    pub config: Option<PathBuf>,
+    #[arg(long, global = true, default_value_t = false, help = "Emit machine-readable JSON")]
+    pub json: bool,
+    #[arg(
+        long,
+        global = true,
+        default_value_t = false,
+        help = "Compact, ANSI-free JSON output (or IMP_AGENT=1)"
+    )]
+    pub agent: bool,
+    #[arg(
+        short = 'v',
+        long,
+        global = true,
+        default_value_t = false,
+        help = "Verbose diagnostic output"
+    )]
+    pub verbose: bool,
+    #[arg(long, hide = true, value_name = "PATH", help = "Store database path or URL")]
+    pub store: Option<PathBuf>,
+    #[arg(
+        long = "output-format",
+        global = true,
+        hide = true,
+        value_enum,
+        default_value_t = OutputFormat::Text,
+        value_name = "FMT",
+        hide_possible_values = true,
+        hide_default_value = true,
+        help = "Output format: text, json, jsonl [default: text]"
+    )]
+    pub output_format: OutputFormat,
+}
+
+impl std::fmt::Debug for GlobalOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlobalOpts")
+            .field("config", &self.config)
+            .field("json", &self.json)
+            .field("agent", &self.agent)
+            .field("verbose", &self.verbose)
+            .field(
+                "store",
+                &self
+                    .store
+                    .as_deref()
+                    .map(impromptu_core::state::redact_store_path),
+            )
+            .field("output_format", &self.output_format)
+            .finish()
+    }
+}
+
+/// Turn and agent runtime options attached to `imp run` (and relevant subsets on
+/// `agent`, `state`, `store`, `scope`, `ui`, `inspect`, `emit`, and legacy `serve`).
+#[derive(Args, Clone, Default, PartialEq, Eq)]
+pub struct RunOpts {
+    #[arg(long, help_heading = "Runtime Options", value_name = "ID", help = "Model identifier override")]
+    pub model: Option<String>,
+    #[arg(
+        long = "context-tokens",
+        help_heading = "Runtime Options",
+        value_name = "N",
+        help = "Context window token budget before compaction"
+    )]
+    pub context_tokens: Option<usize>,
+    #[arg(
+        long,
+        help_heading = "Runtime Options",
+        value_name = "ROLE",
+        help = "Agent role profile override"
+    )]
+    pub role: Option<String>,
+    #[arg(
+        long,
+        help_heading = "Runtime Options",
+        value_name = "ID",
+        help = "Resume an existing session by ID"
+    )]
+    pub resume: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "resume",
+        help_heading = "Runtime Options",
+        value_name = "TURN_ID",
+        help = "Fork a new session from an existing turn ID"
+    )]
+    pub fork: Option<String>,
+    #[arg(
+        long,
+        help_heading = "Runtime Options",
+        value_name = "SECS",
+        help = "Command/turn timeout override in seconds"
+    )]
+    pub timeout: Option<u64>,
+    #[arg(
+        long,
+        help_heading = "Runtime Options",
+        value_name = "PATH",
+        help = "Skills manifest or directory override"
+    )]
+    pub skills: Option<PathBuf>,
+    #[arg(
+        long,
+        help_heading = "Runtime Options",
+        value_name = "PATH",
+        help = "Shell rc file sourced for shell tool commands"
+    )]
+    pub bashrc: Option<PathBuf>,
+    #[arg(
+        long,
+        help_heading = "Runtime Options",
+        value_name = "LABELS",
+        help = "Select labeled [[stack]] layers (comma-separated)"
+    )]
+    pub stack: Option<String>,
+    #[arg(
+        long = "stores",
+        help_heading = "Runtime Options",
+        value_name = "ALIAS=PATH",
+        help = "Attach additional named Store (repeatable)"
+    )]
+    pub stores: Vec<String>,
+    #[arg(
+        long,
+        help_heading = "Runtime Options",
+        value_name = "ID",
+        help = "Caller principal identifier"
+    )]
+    pub principal: Option<String>,
+    #[arg(
+        long = "scope-id",
+        help_heading = "Runtime Options",
+        value_name = "ID",
+        help = "Bind Store handle to a Scope via ScopeToken"
+    )]
+    pub scope_id: Option<String>,
+    #[arg(
+        long = "scope-token-env",
+        help_heading = "Runtime Options",
+        value_name = "VAR",
+        help = "Env var with signed st1.* ScopeToken (never raw)"
+    )]
+    pub scope_token_env: Option<String>,
+    #[arg(
+        long = "output-schema",
+        help_heading = "Runtime Options",
+        value_name = "SPEC",
+        help = "JSON Schema object (inline JSON or file path)"
+    )]
+    pub output_schema: Option<String>,
+    #[arg(long, help_heading = "Runtime Options", help = "Start the web UI alongside the agent")]
+    pub ui: bool,
+    #[arg(
+        long = "ui-port",
+        help_heading = "Runtime Options",
+        value_name = "PORT",
+        help = "TCP port for --ui"
+    )]
+    pub ui_port: Option<u16>,
+    #[arg(
+        long = "store-listen",
+        help_heading = "Runtime Options",
+        help = "Host shared Store Unix socket for child procs"
+    )]
+    pub store_listen: bool,
+}
+
 #[derive(Args, Clone, Default, PartialEq, Eq)]
 pub struct EngineOpts {
     #[arg(long, global = true, value_name = "PATH", help = "Config file path")]
@@ -266,6 +437,13 @@ pub struct EngineOpts {
         long,
         global = true,
         default_value_t = false,
+        help = "Emit machine-readable JSON"
+    )]
+    pub json: bool,
+    #[arg(
+        long,
+        global = true,
+        default_value_t = false,
         help = "Compact, ANSI-free JSON output (or IMP_AGENT=1)"
     )]
     pub agent: bool,
@@ -312,18 +490,42 @@ pub struct EngineOpts {
     pub store_listen: bool,
 }
 
-fn debug_safe_env_var_name(raw: &str) -> &str {
+/// Validates that `raw` is a POSIX-style environment variable identifier without echoing
+/// the raw input (so an accidentally supplied secret value is never leaked in diagnostics).
+pub fn validate_cli_env_var_name<'a>(field: &str, raw: &'a str) -> Result<&'a str, String> {
     let trimmed = raw.trim();
     let mut bytes = trimmed.bytes();
     let valid = bytes
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if valid {
-        trimmed
-    } else {
-        "<redacted>"
+    if !valid {
+        return Err(format!(
+            "{field} must be an environment variable name matching [A-Za-z_][A-Za-z0-9_]* (never pass a raw secret value)"
+        ));
     }
+    Ok(trimmed)
+}
+
+/// Reads a required, non-empty secret token from the environment variable named by `raw_var`.
+pub fn read_cli_token_from_env(field: &str, raw_var: &str) -> Result<String, String> {
+    let name = validate_cli_env_var_name(field, raw_var)?;
+    let raw = std::env::var(name)
+        .map_err(|_| format!("{field} environment variable '{name}' is not set"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} environment variable '{name}' is empty"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "{field} environment variable '{name}' must not contain control characters"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn debug_safe_env_var_name(raw: &str) -> &str {
+    validate_cli_env_var_name("env", raw).unwrap_or("<redacted>")
 }
 
 impl std::fmt::Debug for EngineOpts {
@@ -357,6 +559,7 @@ impl std::fmt::Debug for EngineOpts {
             )
             .field("fork", &self.fork)
             .field("output_format", &self.output_format)
+            .field("json", &self.json)
             .field("agent", &self.agent)
             .field("output_schema", &self.output_schema)
             .field("verbose", &self.verbose)
@@ -370,7 +573,7 @@ impl std::fmt::Debug for EngineOpts {
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum EngineCommand {
     /// Run a single agent turn or keep-alive event loop.
-    #[command(alias = "spawn", display_order = 12)]
+    #[command(alias = "spawn", hide = true)]
     Run {
         #[arg(short = 'p', long, help = "Prompt text for a single turn")]
         prompt: Option<String>,
@@ -380,7 +583,7 @@ pub enum EngineCommand {
         idle_timeout_ms: Option<u64>,
     },
     /// Emit an event locally, to URIs, or over --stdio NDJSON.
-    #[command(display_order = 45)]
+    #[command(hide = true)]
     Emit {
         #[arg(long)]
         kind: Option<String>,
@@ -394,13 +597,17 @@ pub enum EngineCommand {
         priority: i32,
         #[arg(long = "delay-ms")]
         delay_ms: Option<u64>,
-        #[arg(long)]
-        bearer_token: Option<String>,
+        #[arg(
+            long = "bearer-token-env",
+            value_name = "VAR",
+            help = "Env var holding the bearer token (never a raw token)"
+        )]
+        bearer_token_env: Option<String>,
         #[arg(long)]
         stdio: bool,
     },
     /// Run a standalone triad service (state, ui, or agent).
-    #[command(display_order = 46)]
+    #[command(display_order = 30)]
     Serve {
         #[command(subcommand)]
         command: Option<Box<ServeSubcommand>>,
@@ -408,199 +615,120 @@ pub enum EngineCommand {
         http: Option<String>,
         #[arg(long, hide = true)]
         unix: Option<PathBuf>,
-        #[arg(long, hide = true)]
-        bearer_token: Option<String>,
+        #[arg(
+            long = "bearer-token-env",
+            value_name = "VAR",
+            hide = true,
+            help = "Env var holding the bearer token (never a raw token)"
+        )]
+        bearer_token_env: Option<String>,
     },
-    /// Start an interactive terminal REPL session.
-    #[command(display_order = 13)]
-    Repl,
-    /// Start and supervise the local stack (state, ui, lead).
+    /// Start Impromptu (auto-configures on first run).
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
     #[command(display_order = 10)]
     Up(UpArgs),
-    /// Start and supervise the local stack (needs store).
+    /// Start Impromptu (needs store).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
     #[command(display_order = 10)]
     Up(DisabledCommandArgs),
-    /// Stop the local stack or user service (preserves data).
+    /// Stop Impromptu (preserves data).
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
     #[command(display_order = 11)]
     Down(DownArgs),
-    /// Stop the local stack or user service (needs store).
+    /// Stop Impromptu (needs store).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
     #[command(display_order = 11)]
     Down(DisabledCommandArgs),
     /// Run the Store server or seed/mirror/migrate/backup state.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-    #[command(display_order = 41)]
+    #[command(hide = true)]
     State(StateArgs),
     /// Run the externalized Store server (needs store).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
-    #[command(display_order = 41)]
+    #[command(hide = true)]
     State(DisabledCommandArgs),
     /// Compatibility alias for `imp state` (Store server).
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-    #[command(display_order = 42)]
+    #[command(hide = true)]
     Store(StoreArgs),
     /// Compatibility alias for `imp state` (needs store).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
-    #[command(display_order = 42)]
+    #[command(hide = true)]
     Store(DisabledCommandArgs),
     /// Manage Store Scopes, epochs, tokens, and policy slices.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-    #[command(display_order = 43)]
+    #[command(hide = true)]
     Scope(ScopeArgs),
     /// Manage Store Scopes (needs store).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
-    #[command(display_order = 43)]
+    #[command(hide = true)]
     Scope(DisabledCommandArgs),
     /// Run an outbound-only agent peer against Store servers.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
-    #[command(display_order = 44)]
+    #[command(hide = true)]
     Agent(AgentArgs),
     /// Run an outbound-only agent peer (needs agent_runtime).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
-    #[command(display_order = 44)]
+    #[command(hide = true)]
     Agent(DisabledCommandArgs),
     /// Launch or inspect the embedded web UI server.
-    #[command(display_order = 40)]
+    #[command(hide = true)]
     Ui(Box<UiCliArgs>),
-    /// Manage packages, slots, manifests, and plugin tooling.
-    #[command(display_order = 20)]
+    /// Install, remove, and manage packages.
+    #[command(display_order = 22)]
     Pkg {
         #[command(subcommand)]
         command: PkgCommand,
     },
-    /// Install or upgrade a package (alias: `imp pkg install`).
-    #[command(display_order = 21)]
-    Install(PkgInstallArgs),
-    /// Uninstall an installed package (alias: `imp pkg uninstall`).
-    #[command(display_order = 22)]
-    Uninstall(PkgUninstallArgs),
-    /// Initialize config and state dirs without overwriting.
-    #[command(display_order = 31)]
-    Init(ImpInitArgs),
-    /// Show running stack, URLs, version, slots, and health.
-    #[command(display_order = 14)]
+    /// Show running processes, URLs, version, and health.
+    #[command(display_order = 12)]
     Status(StatusArgs),
     /// Inspect plugins, hooks, tools, config, and traces.
-    #[command(display_order = 16)]
+    #[command(hide = true)]
     Inspect(InspectArgs),
     /// Run guided setup, service units, or Tailscale HTTPS.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
-    #[command(display_order = 30)]
+    #[command(hide = true)]
     Setup(SetupArgs),
     /// Initialize local config/state (needs store).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
-    #[command(display_order = 30)]
+    #[command(hide = true)]
     Setup(DisabledCommandArgs),
-    /// Mint pairing QR/short codes or manage paired devices.
+    /// Pair a phone or browser, or manage paired devices.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
-    #[command(display_order = 32)]
+    #[command(display_order = 20)]
     Pair(PairArgs),
-    /// Mint pairing codes or manage devices (needs store).
+    /// Pair a phone or browser (needs store).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
-    #[command(display_order = 32)]
+    #[command(display_order = 20)]
     Pair(DisabledCommandArgs),
-    /// Manage plugin and provider secrets (keychain or vault).
+    /// Store, list, or delete API keys and secrets.
     #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
-    #[command(display_order = 33)]
+    #[command(display_order = 21)]
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
     },
-    /// Manage plugin and provider secrets (needs agent_runtime).
+    /// Store, list, or delete API keys and secrets (needs agent_runtime).
     #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
-    #[command(display_order = 33)]
+    #[command(display_order = 21)]
     Secret(DisabledCommandArgs),
     /// Check secret-store health and plugin setup readiness.
     #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
-    #[command(display_order = 15, hide = true)]
+    #[command(hide = true)]
     Doctor(DoctorArgs),
     /// Check secret-store health (needs agent_runtime).
     #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
-    #[command(display_order = 15, hide = true)]
+    #[command(hide = true)]
     Doctor(DisabledCommandArgs),
-    /// Update Impromptu, sync CLI/slots, and reload if running.
+    /// Update Impromptu and reload if running.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-    #[command(display_order = 34)]
+    #[command(display_order = 13)]
     Upgrade(Box<UpgradeArgs>),
     /// Update Impromptu or roll back (needs store).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
-    #[command(display_order = 34)]
+    #[command(display_order = 13)]
     Upgrade(DisabledCommandArgs),
-    /// Run fast-landing flywheel commands (diff-stat, ui-fast).
-    #[cfg(feature = "pkg-flywheel")]
-    #[command(display_order = 47, disable_help_flag = true, disable_help_subcommand = true)]
-    Flywheel {
-        /// Arguments forwarded verbatim to the `flywheel` plugin CLI.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-}
-
-#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
-#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
-pub enum RegistryCommand {
-    /// Register or update an external plugin entry in `registry.toml`.
-    Add {
-        /// Plugin identifier (alphanumeric, '-' or '_').
-        #[arg(long)]
-        name: String,
-        /// Git URL, `github:owner/repo`, `owner/repo`, or local directory path.
-        #[arg(long)]
-        source: String,
-        /// Optional relative subdirectory inside `source` containing `plugin.toml`.
-        #[arg(long)]
-        subdir: Option<String>,
-        /// Optional Git branch, tag, or commit SHA.
-        #[arg(long = "ref")]
-        git_ref: Option<String>,
-        /// Expected `core::rpc` major version (defaults to 1).
-        #[arg(long = "rpc-version")]
-        rpc_version: Option<u32>,
-        /// Required contract versions (`--contract tools=1`).
-        #[arg(long = "contract")]
-        contracts: Vec<String>,
-        /// Maintainer handle(s) or contact(s).
-        #[arg(long = "maintainer")]
-        maintainers: Vec<String>,
-        /// Issue tracker target (`github:owner/repo`, `https://...`, or `mailto:...`).
-        #[arg(long = "issue-target")]
-        issue_target: Option<String>,
-        /// Short plugin description.
-        #[arg(long)]
-        description: Option<String>,
-        /// Target `registry.toml` path.
-        #[arg(long)]
-        registry: Option<PathBuf>,
-    },
-    /// Remove a registered plugin entry from `registry.toml`.
-    Remove {
-        /// Registered plugin name.
-        name: String,
-        /// Target `registry.toml` path.
-        #[arg(long)]
-        registry: Option<PathBuf>,
-    },
-    /// List registered external plugins.
-    List {
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-        /// Target `registry.toml` path.
-        #[arg(long)]
-        registry: Option<PathBuf>,
-    },
-    /// Validate `registry.toml` schema, sources, contracts, and metadata.
-    Validate {
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-        /// Target `registry.toml` path.
-        #[arg(long)]
-        registry: Option<PathBuf>,
-    },
 }
 
 impl Default for EngineCommand {
@@ -613,64 +741,28 @@ const ROOT_HELP_TEMPLATE: &str =
     "{before-help}{name} {version} - {about}\n{usage-heading} {usage}\n\n{all-args}{after-help}\n";
 const SUBCOMMAND_HELP_TEMPLATE: &str =
     "{before-help}{about-with-newline}{usage-heading} {usage}\n\n{all-args}{after-help}\n";
-const ROOT_AFTER_HELP: &str = "\
-Runtime: --context-tokens --skills --store-listen --role --resume --fork
-         --stack --timeout --principal --stores --ui-port (imp run --help)
-Run `imp <command> --help` for subcommand flags and details.";
+const ROOT_AFTER_HELP: &str = "Run `imp <command> --help` for details.";
 
-/// Global runtime flags kept hidden on compact root/subcommand help and
-/// surfaced in full under `Runtime Options:` on `imp run --help` / `imp repl --help`.
-const RUNTIME_GLOBAL_ARG_IDS: &[&str] = &[
+const STORE_VISIBLE_SUBCOMMANDS: &[&str] = &[
+    "up", "status", "pair", "run", "state", "store", "scope", "inspect", "agent", "setup",
+];
+
+const SCOPE_RUNTIME_ARG_IDS: &[&str] = &["principal", "scope_id", "scope_token_env"];
+const UI_RUNTIME_ARG_IDS: &[&str] = &["stores", "store_listen", "principal"];
+const INSPECT_RUNTIME_ARG_IDS: &[&str] = &[
     "stack",
-    "timeout",
-    "skills",
-    "bashrc",
-    "stores",
-    "principal",
-    "scope_id",
-    "scope_token_env",
-    "fork",
-    "output_schema",
-    "ui_port",
-    "store_listen",
-    "context_tokens",
     "role",
-    "resume",
+    "model",
+    "context_tokens",
+    "principal",
+    "stores",
+    "bashrc",
 ];
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 struct AgentCliInner<C: Subcommand> {
     #[command(flatten)]
-    pub opts: EngineOpts,
-    #[arg(long, global = true, value_name = "ID", help = "Model identifier override")]
-    pub model: Option<String>,
-    #[arg(
-        long = "context-tokens",
-        global = true,
-        hide = true,
-        help_heading = "Runtime Options",
-        value_name = "N",
-        help = "Context window token budget before compaction"
-    )]
-    pub context_tokens: Option<usize>,
-    #[arg(
-        long,
-        global = true,
-        hide = true,
-        help_heading = "Runtime Options",
-        value_name = "ROLE",
-        help = "Agent role profile override"
-    )]
-    pub role: Option<String>,
-    #[arg(
-        long,
-        global = true,
-        hide = true,
-        help_heading = "Runtime Options",
-        value_name = "ID",
-        help = "Resume an existing session by ID"
-    )]
-    pub resume: Option<String>,
+    pub globals: GlobalOpts,
     #[command(subcommand)]
     pub command: Option<C>,
 }
@@ -722,17 +814,144 @@ fn has_explicit_output_format(matches: &clap::ArgMatches) -> bool {
     }
 }
 
-/// Attaches global `--store <PATH>` to every subcommand except `ui` (which defines repeatable
+fn has_subcommand_json_flag(matches: &clap::ArgMatches) -> bool {
+    let mut cur = matches;
+    while let Some((_, sub)) = cur.subcommand() {
+        if sub.try_get_one::<bool>("json").ok().flatten() == Some(&true) {
+            return true;
+        }
+        cur = sub;
+    }
+    false
+}
+
+/// Promotes global `--json` (including a nested boolean `--json` on downstream folded commands)
+/// and `--agent` / `IMP_AGENT=1` into `opts.output_format` when text output would otherwise run.
+pub fn apply_global_output_format(opts: &mut EngineOpts, matches: &clap::ArgMatches) {
+    if has_subcommand_json_flag(matches) {
+        opts.json = true;
+    }
+    let agent_json =
+        (opts.agent || style::env_agent_enabled()) && !has_explicit_output_format(matches);
+    if opts.output_format == OutputFormat::Text && (opts.json || agent_json) {
+        opts.output_format = OutputFormat::Json;
+    }
+}
+
+fn add_run_opt_args(
+    mut sub: clap::Command,
+    template: &[clap::Arg],
+    ids: Option<&[&str]>,
+    global: bool,
+    hide: bool,
+) -> clap::Command {
+    for arg in template {
+        let id = arg.get_id().as_str();
+        if ids.is_some_and(|allow| !allow.contains(&id)) {
+            continue;
+        }
+        sub = sub.arg(arg.clone().global(global).hide(hide));
+    }
+    sub
+}
+
+fn augment_subcommand_runtime_opts_with(
+    cmd: clap::Command,
+    template: &[clap::Arg],
+) -> clap::Command {
+    cmd.mut_subcommands(|sub| match sub.get_name() {
+        "run" | "emit" => add_run_opt_args(sub, template, None, false, false),
+        "agent" => add_run_opt_args(sub, template, Some(SCOPE_RUNTIME_ARG_IDS), false, false),
+        "state" | "store" | "scope" => {
+            add_run_opt_args(sub, template, Some(SCOPE_RUNTIME_ARG_IDS), true, false)
+        }
+        "ui" => add_run_opt_args(sub, template, Some(UI_RUNTIME_ARG_IDS), false, false),
+        "inspect" => add_run_opt_args(sub, template, Some(INSPECT_RUNTIME_ARG_IDS), true, false),
+        "serve" => {
+            let sub = add_run_opt_args(sub, template, None, false, true);
+            augment_subcommand_runtime_opts_with(sub, template)
+        }
+        _ => sub,
+    })
+}
+
+fn augment_subcommand_runtime_opts(cmd: clap::Command) -> clap::Command {
+    let proto = RunOpts::augment_args(clap::Command::new("_run_opts"));
+    let template: Vec<clap::Arg> = proto.get_arguments().cloned().collect();
+    augment_subcommand_runtime_opts_with(cmd, &template)
+}
+
+fn fill_opt<T: Clone + Send + Sync + 'static>(
+    slot: &mut Option<T>,
+    matches: &clap::ArgMatches,
+    id: &str,
+) {
+    if slot.is_none() {
+        if let Ok(Some(v)) = matches.try_get_one::<T>(id) {
+            *slot = Some(v.clone());
+        }
+    }
+}
+
+fn apply_subcommand_runtime_opts<C: Subcommand>(
+    cli: &mut AgentCliWith<C>,
+    matches: &clap::ArgMatches,
+) {
+    let Some((top, _)) = matches.subcommand() else {
+        return;
+    };
+    if !matches!(
+        top,
+        "run" | "emit" | "agent" | "state" | "store" | "scope" | "ui" | "inspect" | "serve"
+    ) {
+        return;
+    }
+    let mut cur = matches;
+    while let Some((name, sub)) = cur.subcommand() {
+        fill_opt(&mut cli.model, sub, "model");
+        fill_opt(&mut cli.context_tokens, sub, "context_tokens");
+        if name != "agent" {
+            fill_opt(&mut cli.role, sub, "role");
+        }
+        fill_opt(&mut cli.resume, sub, "resume");
+        fill_opt(&mut cli.opts.fork, sub, "fork");
+        fill_opt(&mut cli.opts.timeout, sub, "timeout");
+        fill_opt(&mut cli.opts.skills, sub, "skills");
+        fill_opt(&mut cli.opts.bashrc, sub, "bashrc");
+        fill_opt(&mut cli.opts.stack, sub, "stack");
+        if cli.opts.stores.is_empty() {
+            if let Ok(Some(vals)) = sub.try_get_many::<String>("stores") {
+                cli.opts.stores = vals.cloned().collect();
+            }
+        }
+        fill_opt(&mut cli.opts.principal, sub, "principal");
+        fill_opt(&mut cli.opts.scope_id, sub, "scope_id");
+        fill_opt(&mut cli.opts.scope_token_env, sub, "scope_token_env");
+        fill_opt(&mut cli.opts.output_schema, sub, "output_schema");
+        if sub.try_get_one::<bool>("ui").ok().flatten() == Some(&true) {
+            cli.opts.ui = true;
+        }
+        fill_opt(&mut cli.opts.ui_port, sub, "ui_port");
+        if sub.try_get_one::<bool>("store_listen").ok().flatten() == Some(&true) {
+            cli.opts.store_listen = true;
+        }
+        cur = sub;
+    }
+}
+
+/// Attaches `--store <PATH>` to every subcommand except `ui` (which defines repeatable
 /// `--store <ID=URL>` for static Store endpoints) and to `ui`'s own nested subcommands (`state`,
-/// `tools`, `check`, `init-widget`).
+/// `tools`, `check`, `init-widget`). Visible only on subcommands that accept a Store directly.
 pub fn augment_non_ui_global_store(cmd: clap::Command) -> clap::Command {
     cmd.mut_subcommands(|sub| {
-        if sub.get_name() == "ui" {
+        let name = sub.get_name();
+        if name == "ui" {
             sub.mut_subcommands(|nested| nested.arg(non_ui_store_arg()))
-        } else if sub.get_name() == "serve" {
-            augment_non_ui_global_store(sub.arg(non_ui_store_arg().global(false)))
+        } else if name == "serve" {
+            augment_non_ui_global_store(sub.arg(non_ui_store_arg().global(false).hide(true)))
         } else {
-            sub.arg(non_ui_store_arg())
+            let hide = !STORE_VISIBLE_SUBCOMMANDS.contains(&name);
+            sub.arg(non_ui_store_arg().hide(hide))
         }
     })
 }
@@ -765,36 +984,41 @@ pub fn apply_subcommand_store(opts: &mut EngineOpts, matches: &clap::ArgMatches)
 
 impl<C: Subcommand> clap::Args for AgentCliWith<C> {
     fn augment_args(cmd: clap::Command) -> clap::Command {
-        configure_help_presentation(augment_non_ui_global_store(AgentCliInner::<C>::augment_args(
-            cmd,
+        configure_help_presentation(augment_subcommand_runtime_opts(augment_non_ui_global_store(
+            AgentCliInner::<C>::augment_args(cmd),
         )))
     }
 
     fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
-        configure_help_presentation(augment_non_ui_global_store(
+        configure_help_presentation(augment_subcommand_runtime_opts(augment_non_ui_global_store(
             AgentCliInner::<C>::augment_args_for_update(cmd),
-        ))
+        )))
     }
 }
 
 impl<C: Subcommand> clap::FromArgMatches for AgentCliWith<C> {
     fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        let mut inner = AgentCliInner::<C>::from_arg_matches(matches)?;
-        apply_subcommand_store(&mut inner.opts, matches);
-        if (inner.opts.agent || style::env_agent_enabled())
-            && inner.opts.output_format == OutputFormat::Text
-            && !has_explicit_output_format(matches)
-        {
-            inner.opts.output_format = OutputFormat::Json;
-        }
-        Ok(Self {
-            opts: inner.opts,
-            model: inner.model,
-            context_tokens: inner.context_tokens,
-            role: inner.role,
-            resume: inner.resume,
+        let inner = AgentCliInner::<C>::from_arg_matches(matches)?;
+        let mut cli = Self {
+            opts: EngineOpts {
+                config: inner.globals.config,
+                store: inner.globals.store,
+                output_format: inner.globals.output_format,
+                json: inner.globals.json,
+                agent: inner.globals.agent,
+                verbose: inner.globals.verbose,
+                ..EngineOpts::default()
+            },
+            model: None,
+            context_tokens: None,
+            role: None,
+            resume: None,
             command: inner.command,
-        })
+        };
+        apply_subcommand_store(&mut cli.opts, matches);
+        apply_subcommand_runtime_opts(&mut cli, matches);
+        apply_global_output_format(&mut cli.opts, matches);
+        Ok(cli)
     }
 
     fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
@@ -807,14 +1031,16 @@ impl<C: Subcommand> clap::CommandFactory for AgentCliWith<C> {
     fn command() -> clap::Command {
         let cmd = clap::Command::new("imp")
             .version(build_version())
-            .about("Composable CLI and agent runtime (core + plugins).");
+            .about("Impromptu local & cloud agent runtime.")
+            .override_usage("imp <command> [options]");
         <Self as clap::Args>::augment_args(cmd)
     }
 
     fn command_for_update() -> clap::Command {
         let cmd = clap::Command::new("imp")
             .version(build_version())
-            .about("Composable CLI and agent runtime (core + plugins).");
+            .about("Impromptu local & cloud agent runtime.")
+            .override_usage("imp <command> [options]");
         <Self as clap::Args>::augment_args_for_update(cmd)
     }
 }
@@ -841,28 +1067,14 @@ fn hide_help_subcommands(cmd: clap::Command) -> clap::Command {
     })
 }
 
-/// Builds the `imp` [`clap::Command`] tuned for interactive/binary parsing:
-/// hides redundant `help` rows (while keeping `imp help` functional) and
-/// reveals the full `Runtime Options:` section on `imp run --help` and `imp repl --help`.
+/// Builds the `imp` [`clap::Command`] tuned for interactive/binary parsing,
+/// hiding redundant `help` rows while keeping `imp help` functional.
 fn build_display_command() -> clap::Command {
     use clap::CommandFactory;
     let out_theme = style::Theme::stdout();
     let mut cmd = AgentCli::command().color(out_theme.color_choice());
     cmd.build();
-    cmd = hide_help_subcommands(cmd);
-    cmd.mut_subcommands(|sub| {
-        if matches!(sub.get_name(), "run" | "repl") {
-            sub.mut_args(|arg| {
-                if RUNTIME_GLOBAL_ARG_IDS.contains(&arg.get_id().as_str()) {
-                    arg.hide(false)
-                } else {
-                    arg
-                }
-            })
-        } else {
-            sub
-        }
-    })
+    hide_help_subcommands(cmd)
 }
 
 /// Parses `imp` CLI arguments from the process environment, honoring
@@ -939,10 +1151,6 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
     if fmt != OutputFormat::Text {
         return true;
     }
-    #[cfg(feature = "pkg-flywheel")]
-    if matches!(cmd, EngineCommand::Flywheel { .. }) {
-        return true;
-    }
     matches!(
         cmd,
         EngineCommand::Emit { stdio: true, .. }
@@ -954,9 +1162,6 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
             | EngineCommand::Scope(_)
             | EngineCommand::Agent(_)
             | EngineCommand::Pkg { .. }
-            | EngineCommand::Install(_)
-            | EngineCommand::Uninstall(_)
-            | EngineCommand::Init(_)
             | EngineCommand::Status(_)
             | EngineCommand::Setup { .. }
             | EngineCommand::Pair(_)
@@ -1144,23 +1349,6 @@ pub async fn dispatch_cli_command(
                 .await,
             )
         }
-        EngineCommand::Install(args) => {
-            Some(pkg::run_install_command(args, cli.opts.config.as_deref(), cli.opts.output_format).await)
-        }
-        EngineCommand::Uninstall(args) => {
-            Some(pkg::run_uninstall_command(args, cli.opts.config.as_deref(), cli.opts.output_format).await)
-        }
-        EngineCommand::Init(args) => Some(
-            pkg::run_imp_init_command(
-                args,
-                cli.opts.config.as_deref(),
-                cli.opts.store.as_deref(),
-                cli.opts.principal.as_deref(),
-                cli.opts.output_format,
-                ui,
-            )
-            .await,
-        ),
         EngineCommand::Status(args) => Some(
             lifecycle::run_unified_status_command(
                 args,
@@ -1287,11 +1475,6 @@ pub async fn dispatch_cli_command(
             "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
             cli.opts.output_format,
         ))),
-        #[cfg(feature = "pkg-flywheel")]
-        EngineCommand::Flywheel { args } => Some(
-            crate::builtins::run_flywheel_cli(args, cli.opts.output_format == OutputFormat::Json)
-                .await,
-        ),
         _ => None,
     }
 }

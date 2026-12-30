@@ -56,9 +56,6 @@ pub struct UpgradeArgs {
     /// Override supervisor state/data directory (defaults to `$XDG_STATE_HOME/impromptu`).
     #[arg(long = "data-dir", value_name = "PATH")]
     pub data_dir: Option<PathBuf>,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
     /// Pre-built candidate `imp` binary to stage, canary-verify, and apply (CI/internal).
     #[arg(long, hide = true, conflicts_with = "repo")]
     pub bin: Option<PathBuf>,
@@ -86,11 +83,7 @@ pub struct UpgradeArgs {
 pub enum UpgradeCommand {
     /// Probe the configured `[upgrade]` detector once.
     #[command(hide = true)]
-    Check {
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    Check,
     /// Run `Detector -> Updater -> Autoreloader` once from `[upgrade]` in config.toml.
     #[command(hide = true)]
     Sync {
@@ -100,9 +93,6 @@ pub enum UpgradeCommand {
         /// Apply and reload even if agents are currently working.
         #[arg(long)]
         force: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect `slots/{current,lkg,lkg.prev}`, quarantine markers, WAL, and update lease state.
     #[command(hide = true)]
@@ -110,9 +100,6 @@ pub enum UpgradeCommand {
         /// Override supervisor state/data directory (defaults to `$XDG_STATE_HOME/impromptu`).
         #[arg(long = "data-dir", value_name = "PATH")]
         data_dir: Option<PathBuf>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Stage and canary-verify a candidate slot in `slots/staging-<run_id>/` without touching live traffic.
     #[command(hide = true)]
@@ -144,9 +131,6 @@ pub enum UpgradeCommand {
         /// Skip the ephemeral `imp state --http` canary probe (checksum + `--version` still run).
         #[arg(long = "skip-canary-http", num_args = 0..=1, default_missing_value = "true")]
         skip_canary_http: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Apply an isolated self-update (stage + canary + backup + atomic swap + soak, with auto-LKG rollback).
     #[command(hide = true)]
@@ -181,9 +165,6 @@ pub enum UpgradeCommand {
         /// Allow re-attempting a previously `.failed` quarantined slot id.
         #[arg(long)]
         force: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Roll back `*.prev` binaries in `--bin-dir` or restore `slots/current -> slots/lkg`.
     #[command(hide = true)]
@@ -206,9 +187,6 @@ pub enum UpgradeCommand {
         /// Preview rollback without mutating files.
         #[arg(long)]
         dry_run: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -574,7 +552,6 @@ async fn run_upgrade_release_channel(
         expected_version: opts.expected_version.map(str::to_string),
         soak_secs: opts.soak_secs,
         force: opts.force,
-        json: opts.as_json,
     };
     let res = run_upgrade_apply(opts.cfg_path, opts.store_path, opts.as_json, &apply_cmd).await;
     if res.is_err() {
@@ -874,12 +851,11 @@ async fn run_upgrade_stage(
         expected_version,
         skip_frontend,
         skip_canary_http,
-        json,
     } = cmd
     else {
         return Err("expected UpgradeCommand::Stage".into());
     };
-    let as_json = fmt_json || *json;
+    let as_json = fmt_json;
     let layout = SuperviseLayout::resolve(cfg_path, store_path, data_dir.as_deref(), None)?;
     let cfg = load_effective_upgrade_config(cfg_path, &layout)?;
     let source = resolve_cli_candidate_source(
@@ -991,12 +967,11 @@ async fn run_upgrade_apply(
         expected_version,
         soak_secs,
         force,
-        json,
     } = cmd
     else {
         return Err("expected UpgradeCommand::Apply".into());
     };
-    let as_json = fmt_json || *json;
+    let as_json = fmt_json;
     let layout = SuperviseLayout::resolve(cfg_path, store_path, data_dir.as_deref(), None)?;
     let cfg = load_effective_upgrade_config(cfg_path, &layout)?;
     let source = resolve_cli_candidate_source(
@@ -1144,12 +1119,11 @@ async fn run_upgrade_rollback(
         slot,
         reason,
         dry_run,
-        json,
     } = cmd
     else {
         return Err("expected UpgradeCommand::Rollback".into());
     };
-    let as_json = fmt_json || *json;
+    let as_json = fmt_json;
     let dry_run = *dry_run;
     if let Some(dir) = bin_dir.as_deref() {
         let names: Vec<String> = if binaries.is_empty() {
@@ -1285,7 +1259,7 @@ pub async fn run_upgrade_args(
     store_path: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), String> {
-    let effective_fmt = if args.json { OutputFormat::Json } else { fmt };
+    let effective_fmt = fmt;
     if let Some(ref sub) = args.command {
         return run_upgrade_command(sub, cfg_path, store_path, effective_fmt).await;
     }
@@ -1304,7 +1278,6 @@ pub async fn run_upgrade_args(
             slot: args.slot.clone(),
             reason: args.reason.clone(),
             dry_run: args.dry_run,
-            json: as_json,
         };
         return run_upgrade_rollback(cfg_path, store_path, as_json, &rb).await;
     }
@@ -1342,7 +1315,6 @@ pub async fn run_upgrade_args(
             expected_version: args.expected_version.clone(),
             soak_secs: args.soak_secs,
             force: args.force,
-            json: as_json,
         };
         return run_upgrade_apply(cfg_path, store_path, as_json, &apply).await;
     }
@@ -1408,14 +1380,14 @@ pub async fn run_upgrade_command(
 ) -> Result<(), String> {
     let fmt_json = fmt == OutputFormat::Json;
     match cmd {
-        UpgradeCommand::Check { json } => {
-            run_upgrade_check(cfg_path, store_path, None, fmt_json || *json).await
+        UpgradeCommand::Check => {
+            run_upgrade_check(cfg_path, store_path, None, fmt_json).await
         }
-        UpgradeCommand::Sync { dry_run, force, json } => {
-            run_upgrade_sync(cfg_path, store_path, None, *dry_run, *force, fmt_json || *json).await
+        UpgradeCommand::Sync { dry_run, force } => {
+            run_upgrade_sync(cfg_path, store_path, None, *dry_run, *force, fmt_json).await
         }
-        UpgradeCommand::Status { data_dir, json } => {
-            run_upgrade_status(cfg_path, store_path, data_dir.as_deref(), fmt_json || *json).await
+        UpgradeCommand::Status { data_dir } => {
+            run_upgrade_status(cfg_path, store_path, data_dir.as_deref(), fmt_json).await
         }
         UpgradeCommand::Stage { .. } => {
             run_upgrade_stage(cfg_path, store_path, fmt_json, cmd).await

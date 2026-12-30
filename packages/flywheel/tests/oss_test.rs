@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 #[test]
 fn cli_args_parse_defaults_flags_and_conflicts() {
-    let cli = FlywheelCli::try_parse_from(["imp flywheel", "oss"]).expect("parse defaults");
+    let cli = FlywheelCli::try_parse_from(["impromptu-flywheel", "oss"]).expect("parse defaults");
     let FlywheelSubcommand::Oss(args) = cli.command else {
         panic!("expected Oss subcommand");
     };
@@ -44,7 +44,7 @@ fn cli_args_parse_defaults_flags_and_conflicts() {
     assert_eq!(args.soak_secs, DEFAULT_OSS_SOAK_SECS);
 
     let full = FlywheelCli::try_parse_from([
-        "imp flywheel",
+        "impromptu-flywheel",
         "oss",
         "--imp-bin",
         "/opt/imp-a",
@@ -78,7 +78,7 @@ fn cli_args_parse_defaults_flags_and_conflicts() {
     assert!(full_args.json);
 
     let conflict = FlywheelCli::try_parse_from([
-        "imp flywheel",
+        "impromptu-flywheel",
         "oss",
         "--headless-chrome",
         "--skip-browser",
@@ -142,6 +142,35 @@ Options
     assert!(!unified.has_pkg_status);
     assert_eq!(unified.upgrade_grammar, UpgradeGrammar::UnifiedFlags);
     assert_eq!(unified.visible_commands.len(), 7);
+
+    let eight_cmd_root = "\
+Usage: imp <command> [options]
+
+Workspace:
+  up        Start Impromptu
+  down      Stop Impromptu
+  status    Show health
+  upgrade   Update Impromptu
+
+Connect & Extend:
+  pair      Pair a device
+  secret    Manage secrets
+  pkg       Manage packages
+
+Services:
+  serve     Run a standalone service (state, ui, agent)
+
+Options:
+      --config <PATH>
+      --json
+      --agent
+  -v, --verbose
+";
+    let eight_cmd = detect_cli_capabilities(eight_cmd_root, unified_pkg, unified_upg);
+    assert_eq!(
+        eight_cmd.visible_commands,
+        vec!["up", "down", "status", "upgrade", "pair", "secret", "pkg", "serve"]
+    );
 
     let unknown = detect_cli_capabilities(unified_root, unified_pkg, "Options:\n  --help\n");
     assert_eq!(unknown.upgrade_grammar, UpgradeGrammar::Unknown);

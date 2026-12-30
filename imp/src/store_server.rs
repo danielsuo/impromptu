@@ -2094,7 +2094,7 @@ pub struct ColocatedStoreHttpOpts<'a> {
     pub allow_remote: bool,
     /// Whether `--no-auth` or `[ui].allow_unauthenticated` is enabled.
     pub allow_unauthenticated: bool,
-    /// Resolved UI bearer auth token (`--auth-token`, env, or `[ui].auth_token`).
+    /// Resolved UI bearer auth token (`--auth-token-env`, env, or `[ui].auth_token`).
     pub auth_token: Option<&'a str>,
     /// Whether `[ui].device_auth` is enabled.
     pub device_auth: bool,
@@ -2886,7 +2886,7 @@ fn validate_colocated_bind_auth(
         && !opts.allow_unauthenticated
     {
         return Err(format!(
-            "refusing to bind '{}' with --allow-remote / non-loopback without an auth token or device_auth; pass --auth-token <TOKEN>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token or [ui].device_auth = true in config, or pass --no-auth / set [ui].allow_unauthenticated = true",
+            "refusing to bind '{}' with --allow-remote / non-loopback without an auth token or device_auth; pass --auth-token-env <VAR>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token or [ui].device_auth = true in config, or pass --no-auth / set [ui].allow_unauthenticated = true",
             opts.bind_host.trim()
         ));
     }
@@ -3600,7 +3600,7 @@ async fn launch_single_colocated_store(
         || http_cfg.auth.tailscale.identity_auth;
     if ctx.server_mu && ctx.auth_token.is_none() && !ctx.opts.device_auth && !usable_external_auth {
         return Err(format!(
-            "refusing to serve multi-user store '{}' without authentication; pass --auth-token, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
+            "refusing to serve multi-user store '{}' without authentication; pass --auth-token-env <VAR>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
             spec.id
         ));
     }
@@ -3677,7 +3677,7 @@ async fn launch_single_colocated_store(
 
     if effective_mu && ctx.auth_token.is_none() && !ctx.opts.device_auth && !usable_external_auth {
         return Err(format!(
-            "refusing to serve multi-user store '{}' without authentication; pass --auth-token, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
+            "refusing to serve multi-user store '{}' without authentication; pass --auth-token-env <VAR>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
             spec.id
         ));
     }

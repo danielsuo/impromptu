@@ -3378,9 +3378,9 @@ async fn proc_scheme_spawns_parallel_overlapping_workers_with_isolated_cwd_and_w
         assert!(args.windows(2).any(|w| w == ["--principal", item.worker_id.as_str()]));
         assert!(args.windows(2).any(|w| w == ["--role", "worker"]));
         assert!(!args.contains(&"--keep-alive"), "ephemeral worker got --keep-alive: {args:?}");
-        let run_idx = args.iter().position(|&a| a == "run").expect("missing `run` subcommand");
-        assert_eq!(args.get(run_idx + 1).copied(), Some("-p"));
-        let prompt = args.get(run_idx + 2).copied().expect("missing prompt arg");
+        assert_eq!(args.first().copied(), Some("run"), "expected leading `run`: {args:?}");
+        let p_idx = args.iter().position(|&a| a == "-p").expect("missing `-p` flag");
+        let prompt = args.get(p_idx + 1).copied().expect("missing prompt arg");
         assert!(prompt.contains(&format!("Worker principal: {}", item.worker_id)));
     }
 

@@ -156,9 +156,6 @@ pub struct ServeStateArgs {
     /// Preview the service unit/plist and commands without modifying the host.
     #[arg(long = "dry-run", requires = "service")]
     pub dry_run: bool,
-    /// Print machine-readable JSON output for `--service`.
-    #[arg(long, requires = "service")]
-    pub json: bool,
 }
 
 #[derive(Args, Clone, Default, PartialEq, Eq)]
@@ -174,9 +171,6 @@ pub struct ServeUiArgs {
     /// Preview the service unit/plist and commands without modifying the host.
     #[arg(long = "dry-run", requires = "service")]
     pub dry_run: bool,
-    /// Print machine-readable JSON output for `--service`.
-    #[arg(long, requires = "service")]
-    pub json: bool,
 }
 
 impl fmt::Debug for ServeUiArgs {
@@ -196,7 +190,6 @@ impl fmt::Debug for ServeUiArgs {
             .field("endpoint", &redacted)
             .field("service", &self.service)
             .field("dry_run", &self.dry_run)
-            .field("json", &self.json)
             .finish()
     }
 }
@@ -270,9 +263,6 @@ pub struct ServeAgentArgs {
     /// Preview the service unit/plist and commands without modifying the host.
     #[arg(long = "dry-run", requires = "service")]
     pub dry_run: bool,
-    /// Print machine-readable JSON output for `--service`.
-    #[arg(long, requires = "service")]
-    pub json: bool,
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
@@ -431,7 +421,7 @@ pub fn run_serve_state_service(
     emit_serve_service_report(
         ServiceRole::State,
         &report,
-        args.json || opts.output_format == OutputFormat::Json,
+        opts.output_format == OutputFormat::Json,
     )
 }
 
@@ -441,11 +431,8 @@ pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Res
     if ui.command.is_some() {
         return Err("`--service` cannot be combined with an `imp serve ui` subcommand".into());
     }
-    if ui.auth_token.is_some() {
-        return Err(
-            "refusing to write raw `--auth-token` into a service unit; set IMP_UI_AUTH_TOKEN or [ui].auth_token in config.toml"
-                .into(),
-        );
+    if let Some(ref var) = ui.auth_token_env {
+        let _ = super::validate_cli_env_var_name("--auth-token-env", var)?;
     }
     let resolved_ui = args.to_ui_cli_args()?;
     let env = SetupEnv::from_process()?;
@@ -505,6 +492,7 @@ pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Res
         if ui.no_auth {
             argv.push("--no-auth".into());
         }
+        push_opt_str(&mut argv, "--auth-token-env", ui.auth_token_env.as_deref().map(str::trim));
         if ui.hot_reload {
             argv.push("--hot-reload".into());
         }
@@ -533,7 +521,7 @@ pub fn run_serve_ui_service(args: &ServeUiArgs, opts: &super::EngineOpts) -> Res
     emit_serve_service_report(
         ServiceRole::Ui,
         &report,
-        args.json || opts.output_format == OutputFormat::Json,
+        opts.output_format == OutputFormat::Json,
     )
 }
 
@@ -612,7 +600,7 @@ pub fn run_serve_agent_service(
     emit_serve_service_report(
         ServiceRole::Agent,
         &report,
-        args.json || opts.output_format == OutputFormat::Json,
+        opts.output_format == OutputFormat::Json,
     )
 }
 
@@ -649,7 +637,7 @@ pub async fn run_up_command(
     let cfg = cli.opts.config.as_deref();
     let store = cli.opts.store.as_deref();
     let principal = cli.opts.principal.as_deref();
-    let fmt = if args.json { OutputFormat::Json } else { cli.opts.output_format };
+    let fmt = cli.opts.output_format;
     let as_json = fmt == OutputFormat::Json;
 
     if args.setup {
@@ -662,7 +650,6 @@ pub async fn run_up_command(
             no_wait: args.non_interactive,
             qr: false,
             dry_run: args.dry_run,
-            json: as_json,
         };
         return run_setup_args(&setup_args, cfg, store, principal, fmt, ui).await;
     }
@@ -687,7 +674,7 @@ pub async fn run_up_command(
                     port,
                     imp_bin: None,
                     dry_run: args.dry_run,
-                },
+            },
             )?;
             let mut out = json!({ "ok": true, "service": svc });
             let mut pair_base_url: Option<String> = None;
@@ -743,7 +730,6 @@ pub async fn run_up_command(
                 status: false,
                 uninstall: false,
                 dry_run: args.dry_run,
-                json: as_json,
             },
             cfg,
             store,
@@ -762,7 +748,6 @@ pub async fn run_up_command(
                     status: false,
                     off: false,
                     dry_run: args.dry_run,
-                    json: as_json,
                 },
                 cfg,
                 store,
@@ -804,7 +789,6 @@ pub async fn run_up_command(
                     status: false,
                     off: false,
                     dry_run: args.dry_run,
-                    json: as_json,
                 },
                 cfg,
                 store,
@@ -884,7 +868,6 @@ async fn run_up_pair(
 ) -> Result<(), String> {
     let pair_args = super::PairArgs {
         no_wait,
-        json: fmt == OutputFormat::Json,
         ..Default::default()
     };
     super::pair::run_pair_command_typed_async(&pair_args, cfg, store, principal, fmt, ui)
@@ -921,9 +904,6 @@ pub struct DownArgs {
     /// Preview planned stop actions without stopping processes or modifying files.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[cfg(all(
@@ -1092,7 +1072,7 @@ pub async fn run_down_command(
     store: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), String> {
-    let as_json = args.json || fmt == OutputFormat::Json;
+    let as_json = fmt == OutputFormat::Json;
     let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), None)?;
     let cfg_file = layout
         .config_path
@@ -1359,9 +1339,6 @@ pub struct StatusArgs {
     /// Override supervisor state/data directory (defaults to `$XDG_STATE_HOME/impromptu`).
     #[arg(long = "data-dir", value_name = "PATH")]
     pub data_dir: Option<PathBuf>,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[cfg(all(
@@ -1540,13 +1517,13 @@ pub async fn run_unified_status_command(
         && args.data_dir.is_none()
     {
         return pkg::run_status_command(
-            &pkg::PkgStatusArgs { target: args.target.clone(), json: args.json },
+            &pkg::PkgStatusArgs { target: args.target.clone() },
             cfg,
             fmt,
         );
     }
 
-    let as_json = args.json || fmt == OutputFormat::Json;
+    let as_json = fmt == OutputFormat::Json;
     let run_check = args.check || args.strict;
     let pkg_filter = args.pkg.as_deref().or(args.target.as_deref());
 
@@ -1847,7 +1824,7 @@ pub async fn run_unified_status_command(
                 println!(
                     "  {} {}",
                     t.dim(g.dot),
-                    t.dim("No external packages (try `imp install <path>` or `imp pkg list --slots`).")
+                    t.dim("No external packages (try `imp pkg install <path>` or `imp pkg list --slots`).")
                 );
             } else {
                 for p in &installed {

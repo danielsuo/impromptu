@@ -334,7 +334,7 @@ impl EcosystemSourceConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct EcosystemAuditConfig {
     /// Enables automatic registration and periodic scheduling of `builtin:ecosystem_audit`.
-    /// Explicit `imp flywheel ecosystem-audit` invocations may still run on demand.
+    /// Explicit `impromptu-flywheel ecosystem-audit` invocations may still run on demand.
     #[serde(default)]
     pub enabled: bool,
     /// Minimum interval in seconds between scheduled sweeps (`300..=2_592_000`, default 24h).

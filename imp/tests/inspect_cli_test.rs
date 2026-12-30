@@ -300,7 +300,7 @@ fn imp_inspect_introspects_plugins_hooks_tools_methods_tables_config_and_trace()
     assert!(!cfg_dump.contains("top-secret-never-leak-999"), "leaked api_key: {cfg_dump}");
 
     let cfg_cli = env.run_json(
-        &["--model", "cli-override-model", "inspect", "config", "--json"],
+        &["inspect", "--model", "cli-override-model", "config", "--json"],
         &[("IMP_TOOL_POLICY_DENY", "env_blocked")],
     );
     let entries = cfg_cli["entries"].as_array().expect("config entries");
@@ -670,19 +670,19 @@ model = "legacy-lead-model"
     for (args, role_id, expected_model, expected_label) in [
         (vec!["inspect", "config", "--json"], "cos", "cos-bundle-model", "[agents.cos.config]"),
         (
-            vec!["--role", "cos/workflow-auditor", "inspect", "config", "--json"],
+            vec!["inspect", "--role", "cos/workflow-auditor", "config", "--json"],
             "cos/workflow-auditor",
             "auditor-bundle-model",
             "[agents.cos/workflow-auditor.config]",
         ),
         (
-            vec!["--role", "cos/inline-sub", "inspect", "config", "--json"],
+            vec!["inspect", "--role", "cos/inline-sub", "config", "--json"],
             "cos/inline-sub",
             "inline-sub-model",
             "[agents.cos/inline-sub.config]",
         ),
         (
-            vec!["--role", "lead", "inspect", "config", "--json"],
+            vec!["inspect", "--role", "lead", "config", "--json"],
             "lead",
             "legacy-lead-model",
             "[roles.lead]",
@@ -702,7 +702,7 @@ model = "legacy-lead-model"
     std::fs::write(&env.config_path, "[roles.cos]\n[agents.cos]\n").unwrap();
     let bad = env
         .cmd()
-        .args(["--role", "cos", "inspect", "config", "--json"])
+        .args(["inspect", "--role", "cos", "config", "--json"])
         .output()
         .expect("run imp inspect on conflict");
     assert!(!bad.status.success(), "expected conflict error");

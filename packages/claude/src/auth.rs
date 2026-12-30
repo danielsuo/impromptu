@@ -63,7 +63,7 @@ pub(crate) struct ClaudeCliProbe {
 pub(crate) fn missing_api_key_error() -> String {
     format!(
         "Claude credential_mode = \"api_key\" requires {ANTHROPIC_API_KEY_ENV}; store it via \
-         `imp secret set {ANTHROPIC_API_KEY_ENV} --plugin claude` (or switch credential_mode to \
+         `imp secret set {ANTHROPIC_API_KEY_ENV} --pkg claude` (or switch credential_mode to \
          \"cli_login\" or \"auto\"). Refusing to fall back to personal CLI login."
     )
 }

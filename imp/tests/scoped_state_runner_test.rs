@@ -173,9 +173,9 @@ fn cli_clap_contract_and_secret_redaction() {
         "set-policy",
         "proj-a",
         "shell",
-        "--json",
+        "--policy",
         r#"{"allowed_commands":["ls"]}"#,
-        "--json-output",
+        "--json",
         "--store",
         "/tmp/example-store.db",
     ])
@@ -184,10 +184,11 @@ fn cli_clap_contract_and_secret_redaction() {
         parsed_set.opts.store.as_deref(),
         Some(Path::new("/tmp/example-store.db"))
     );
+    assert!(parsed_set.opts.json);
     assert!(matches!(
         parsed_set.command,
         Some(EngineCommand::Scope(ref a))
-            if matches!(a.command, ScopeSubcommand::SetPolicy { json_output: true, .. })
+            if matches!(a.command, ScopeSubcommand::SetPolicy { .. })
     ));
 
     let parsed_mint = AgentCli::try_parse_from([
@@ -209,19 +210,20 @@ fn cli_clap_contract_and_secret_redaction() {
         "OWNER_TOK",
     ])
     .expect("parse mint");
+    assert!(parsed_mint.opts.json);
     assert!(matches!(
         parsed_mint.command,
         Some(EngineCommand::Scope(ref a))
-            if matches!(a.command, ScopeSubcommand::Mint(ScopeMintArgs { ttl_secs: 120, json: true, .. }))
+            if matches!(a.command, ScopeSubcommand::Mint(ScopeMintArgs { ttl_secs: 120, .. }))
     ));
 
     // Debug redaction for raw secrets accidentally placed in env-var fields or URLs.
     let raw_tok = "st1.eyJmb28iOiJiYXIifQ.deadbeef01234567";
     let bad_cli = AgentCli::try_parse_from([
         "imp",
+        "scope",
         "--scope-token-env",
         raw_tok,
-        "scope",
         "--url",
         "http://alice:pw_leak_99@127.0.0.1:7710",
         "--auth-token-env",
@@ -447,9 +449,9 @@ async fn local_cli_and_runner_live_revocation_e2e() {
             "set-policy",
             "proj-a",
             "shell",
-            "--json",
+            "--policy",
             r#"{"allowed_commands":["ls","cat"]}"#,
-            "--json-output",
+            "--json",
             "--store",
             db_s,
         ],
@@ -475,7 +477,7 @@ async fn local_cli_and_runner_live_revocation_e2e() {
             "set-policy",
             "proj-a",
             "github",
-            "--json",
+            "--policy",
             &gh_arg,
             "--store",
             db_s,
@@ -511,7 +513,7 @@ async fn local_cli_and_runner_live_revocation_e2e() {
             "set-policy",
             "proj-b",
             "shell",
-            "--json",
+            "--policy",
             r#"{"allowed_commands":["echo"]}"#,
             "--store",
             db_s,
@@ -643,11 +645,11 @@ async fn local_cli_and_runner_live_revocation_e2e() {
         cfg_s,
         "--store",
         db_s,
+        "run",
         "--principal",
         "agent:w1",
         "--scope-id",
         "proj-a",
-        "run",
         "-p",
         "verify scoped turn",
     ])
@@ -981,7 +983,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
             "set-policy",
             "proj-a",
             "shell",
-            "--json",
+            "--policy",
             r#"{"allowed_commands":["git"]}"#,
             "--url",
             &base_url,
@@ -998,7 +1000,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
             "set-policy",
             "proj-b",
             "shell",
-            "--json",
+            "--policy",
             r#"{"allowed_commands":["pwd"]}"#,
             "--url",
             &base_url,
@@ -1079,9 +1081,9 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
 
         let unscoped_cli = AgentCli::try_parse_from([
             "imp",
+            "agent",
             "--scope-id",
             "proj-a",
-            "agent",
             "--store-url",
             &base_url,
             "--store-token-env",
@@ -1097,11 +1099,11 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
 
         let scoped_cli = AgentCli::try_parse_from([
             "imp",
+            "agent",
             "--scope-id",
             "proj-a",
             "--scope-token-env",
             "IMP_TEST_S2B_W1_ST",
-            "agent",
             "--store-url",
             &base_url,
             "--store-token-env",
@@ -1129,9 +1131,9 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         .unwrap();
         let file_cli = AgentCli::try_parse_from([
             "imp",
+            "agent",
             "--scope-id",
             "proj-a",
-            "agent",
             "--stores-config",
             sc_path.to_str().unwrap(),
         ])
@@ -1154,9 +1156,9 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         .unwrap();
         let bad_file_cli = AgentCli::try_parse_from([
             "imp",
+            "agent",
             "--scope-id",
             "proj-a",
-            "agent",
             "--stores-config",
             bad_sc_path.to_str().unwrap(),
         ])
@@ -1170,9 +1172,9 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         let sec_arg = format!("aux={base_url}");
         let bad_sec_cli = AgentCli::try_parse_from([
             "imp",
+            "agent",
             "--scope-token-env",
             "IMP_TEST_S2B_W1_ST",
-            "agent",
             "--store-url",
             &base_url,
             "--store-token-env",

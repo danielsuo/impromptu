@@ -20,27 +20,27 @@ fn assert_branch(tape: &Path, turns: usize, has: &[&str], lacks: &[&str]) {
 
 #[test] // allow_core_test
 fn cli_parses_resume_fork_and_subprocess_end_to_end() {
-    let r = AgentCli::try_parse_from(["agent", "--resume", "s-1", "run", "-p", "next"]).unwrap();
+    let r = AgentCli::try_parse_from(["agent", "run", "--resume", "s-1", "-p", "next"]).unwrap();
     assert_eq!((r.resume.as_deref(), r.opts.fork.as_deref()), (Some("s-1"), None));
     assert!(
         matches!(r.command, Some(EngineCommand::Run { prompt: Some(ref p), .. }) if p == "next")
     );
-    let f = AgentCli::try_parse_from(["agent", "--fork", "s-1:turn-1", "repl"]).unwrap();
-    assert_eq!(
-        (f.opts.fork.as_deref(), f.resume.as_deref(), f.command),
-        (Some("s-1:turn-1"), None, Some(EngineCommand::Repl))
-    );
+    let f = AgentCli::try_parse_from(["agent", "run", "--fork", "s-1:turn-1", "-p", "alt"]).unwrap();
+    assert_eq!((f.opts.fork.as_deref(), f.resume.as_deref()), (Some("s-1:turn-1"), None));
+    assert!(matches!(f.command, Some(EngineCommand::Run { prompt: Some(ref p), .. }) if p == "alt"));
 
     let tmp = tempfile::tempdir().unwrap();
     let (h, sh, si) = (tmp.path(), tmp.path().join("st"), tmp.path().join("st/impromptu"));
     fs::create_dir_all(&sh).unwrap();
     let bad = agent_cmd(h, &sh)
-        .args(["--resume", "a", "--fork", "b", "run", "-p", "hi"])
+        .args(["run", "--resume", "a", "--fork", "b", "-p", "hi"])
         .output()
         .unwrap();
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
     assert!(
         !bad.status.success()
-            && String::from_utf8_lossy(&bad.stderr).contains("mutually exclusive")
+            && (bad_err.contains("cannot be used with") || bad_err.contains("mutually exclusive")),
+        "unexpected stderr: {bad_err}"
     );
 
     run_agent_ok(h, &sh, &["run", "-p", "first prompt"]);
@@ -48,12 +48,12 @@ fn cli_parses_resume_fork_and_subprocess_end_to_end() {
     let sess1 = read_tape_summary(&tape1).header.session_id.unwrap();
     let turn1 = format!("{sess1}:turn-1");
     for p in ["second prompt", "resumed third"] {
-        run_agent_ok(h, &sh, &["--resume", &sess1, "run", "-p", p]);
+        run_agent_ok(h, &sh, &["run", "--resume", &sess1, "-p", p]);
     }
     assert_eq!(find_tapes(&si).len(), 1);
     assert_branch(&tape1, 3, &["first prompt", "second prompt", "resumed third"], &[]);
 
-    run_agent_ok(h, &sh, &["--fork", &turn1, "run", "-p", "forked branch"]);
+    run_agent_ok(h, &sh, &["run", "--fork", &turn1, "-p", "forked branch"]);
     let tapes2 = find_tapes(&si);
     let child = tapes2.iter().find(|p| *p != &tape1).unwrap();
     let clog = read_tape_summary(child);

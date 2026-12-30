@@ -608,7 +608,7 @@ jobs:
 
           ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --version
           HELP_OUT="$(${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --help)"
-          SUBCMDS=(run emit serve repl store ui pkg)
+          SUBCMDS=(up down status upgrade pair secret pkg serve)
           for subcmd in "${SUBCMDS[@]}"; do
             if ! printf '%s\n' "${HELP_OUT}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
               echo "imp --help missing expected subcommand: ${subcmd}" >&2

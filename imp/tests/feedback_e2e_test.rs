@@ -146,11 +146,11 @@ fn run_imp_with_feedback(
             &cfg.display().to_string(),
             "--store",
             &db.display().to_string(),
+            "run",
             "--principal",
             principal,
             "--output-format",
             "jsonl",
-            "run",
             "-p",
             prompt,
         ])

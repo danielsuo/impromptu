@@ -549,7 +549,7 @@ fn assert_tamper_rejected(paths: &PkgPaths, expected_rel: &str) {
         "wrong offending path: {err}"
     );
 
-    let out = run_imp(&paths.config_path, &["pkg", "verify", "race"]);
+    let out = run_imp(&paths.config_path, &["pkg", "check", "--lock", "race"]);
     assert!(
         !out.status.success(),
         "imp pkg verify must fail after tampering {expected_rel}"
@@ -673,7 +673,7 @@ async fn race_fixture_zero_to_one_to_zero_lifecycle_and_reinstall_idempotency() 
     let scratch_cfg = tmp.path().join("scratch_cfg/config.toml");
     run_imp_ok(
         &scratch_cfg,
-        &["pkg", "validate", src_dir.to_str().unwrap(), "--strict"],
+        &["pkg", "check", src_dir.to_str().unwrap(), "--strict"],
     );
     run_imp_ok(
         &scratch_cfg,
@@ -825,7 +825,7 @@ async fn race_fixture_zero_to_one_to_zero_lifecycle_and_reinstall_idempotency() 
         verify_installed_package(&paths, "race").unwrap(),
         pack.package_sha256
     );
-    let ver_out = run_imp_ok(&cfg_path, &["pkg", "verify", "race", "--json"]);
+    let ver_out = run_imp_ok(&cfg_path, &["pkg", "check", "--lock", "race", "--json"]);
     let ver_json: Value = serde_json::from_slice(&ver_out.stdout).unwrap();
     assert_eq!(
         ver_json,
@@ -927,6 +927,7 @@ async fn race_fixture_zero_to_one_to_zero_lifecycle_and_reinstall_idempotency() 
     let cli_inst = run_imp_ok(
         &cfg_path,
         &[
+            "pkg",
             "install",
             tgz.to_str().unwrap(),
             "--yes",
@@ -947,19 +948,19 @@ async fn race_fixture_zero_to_one_to_zero_lifecycle_and_reinstall_idempotency() 
 
     let cli_idem = run_imp_ok(
         &cfg_path,
-        &["install", tgz.to_str().unwrap(), "--yes", "--json"],
+        &["pkg", "install", tgz.to_str().unwrap(), "--yes", "--json"],
     );
     let cli_idem_json: Value = serde_json::from_slice(&cli_idem.stdout).unwrap();
     assert_eq!(cli_idem_json["already_installed"], true);
 
-    let cli_ver = run_imp_ok(&cfg_path, &["pkg", "verify", "--json"]);
+    let cli_ver = run_imp_ok(&cfg_path, &["pkg", "check", "--lock", "--json"]);
     let cli_ver_json: Value = serde_json::from_slice(&cli_ver.stdout).unwrap();
     assert_eq!(
         cli_ver_json,
         json!([{ "name": "race", "ok": true, "package_sha256": pack.package_sha256 }])
     );
 
-    let cli_un = run_imp_ok(&cfg_path, &["uninstall", "race", "--yes", "--json"]);
+    let cli_un = run_imp_ok(&cfg_path, &["pkg", "uninstall", "race", "--yes", "--json"]);
     let cli_un_json: Value = serde_json::from_slice(&cli_un.stdout).unwrap();
     assert_eq!(cli_un_json["removed_packages"], json!(["race"]));
     assert_only_host_owned_state(&paths);

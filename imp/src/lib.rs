@@ -14,8 +14,6 @@ pub mod host_commands;
 pub mod net_authorizer;
 pub mod pkg;
 #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
-mod repl;
-#[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 mod runner;
 pub mod runtime;
 #[cfg(feature = "pkg-store")]
@@ -87,10 +85,10 @@ pub use builtins::backfill_and_validate_builtin_store;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub use builtins::run_agent_cli_with;
 pub use cli::{
-    apply_subcommand_store, augment_non_ui_global_store, is_headless,
-    parse_output_schema,
-    AgentCli, AgentCliWith, EngineCommand, EngineOpts, InspectArgs, InspectCommand, OutputFormat,
-    PkgCommand, ServeSubcommand, ServeUiArgs, StatusArgs, UiCommand,
+    apply_global_output_format, apply_subcommand_store, augment_non_ui_global_store, is_headless,
+    parse_output_schema, read_cli_token_from_env, validate_cli_env_var_name,
+    AgentCli, AgentCliWith, EngineCommand, EngineOpts, GlobalOpts, InspectArgs, InspectCommand,
+    OutputFormat, PkgCommand, RunOpts, ServeSubcommand, ServeUiArgs, StatusArgs, UiCommand,
 };
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub use cli::{DownArgs, ServeStateArgs, UpArgs, UpgradeArgs};
@@ -688,9 +686,6 @@ impl Agent {
                 | EngineCommand::Agent(_)
                 | EngineCommand::Down(_)
                 | EngineCommand::Pkg { .. }
-                | EngineCommand::Install(_)
-                | EngineCommand::Uninstall(_)
-                | EngineCommand::Init(_)
                 | EngineCommand::Status(_)
         ) && !matches!(cmd, EngineCommand::Ui(ref a) if a.is_static_mode())
             && !is_serve_subsystem
@@ -794,10 +789,7 @@ impl Agent {
             })?;
         let headless = is_headless(&cmd, cli.opts.output_format);
         let idle = !cli::is_remote_only_emit(&cmd)
-            && matches!(
-                cmd,
-                EngineCommand::Run { prompt: None, keep_alive: false, .. } | EngineCommand::Repl
-            );
+            && matches!(cmd, EngineCommand::Run { prompt: None, keep_alive: false, .. });
         let ui_target = widgets::WireUiTarget {
             resolved_store: w.resolved_store_path.as_deref().or(services.store_path.as_deref()),
             store_socket: w.store_socket.as_deref(),
@@ -1026,31 +1018,10 @@ pub async fn execute_engine_command(
             opts.output_format,
         ));
     }
-    #[cfg(feature = "pkg-flywheel")]
-    if let EngineCommand::Flywheel { args } = cmd {
-        return builtins::run_flywheel_cli(&args, opts.output_format == OutputFormat::Json).await;
-    }
     match cmd {
         EngineCommand::Pkg { command } => {
             return cli::pkg::run_pkg_command(&command, opts.cfg_path, opts.output_format, &[])
                 .await;
-        }
-        EngineCommand::Install(args) => {
-            return cli::pkg::run_install_command(&args, opts.cfg_path, opts.output_format).await;
-        }
-        EngineCommand::Uninstall(args) => {
-            return cli::pkg::run_uninstall_command(&args, opts.cfg_path, opts.output_format).await;
-        }
-        EngineCommand::Init(args) => {
-            return cli::pkg::run_imp_init_command(
-                &args,
-                opts.cfg_path,
-                None,
-                None,
-                opts.output_format,
-                None,
-            )
-            .await;
         }
         EngineCommand::Status(args) => {
             return cli::lifecycle::run_unified_status_command(

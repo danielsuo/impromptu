@@ -1119,7 +1119,12 @@ mod colocated {
         };
         let port = if args.port == 7700 { ui_cfg.port.unwrap_or(args.port) } else { args.port };
         let base_path = impromptu_ui::settings::normalize_base_path(&ui_cfg.base_path)?;
-        let auth_token = impromptu_ui::resolve_ui_auth_token(args.auth_token.as_deref(), cfg_ref)?;
+        let cli_auth_token = args
+            .auth_token_env
+            .as_deref()
+            .map(|v| impromptu::read_cli_token_from_env("--auth-token-env", v))
+            .transpose()?;
+        let auth_token = impromptu_ui::resolve_ui_auth_token(cli_auth_token.as_deref(), cfg_ref)?;
         let store_socket = std::env::var(impromptu_core::state::STORE_SOCKET_ENV)
             .ok()
             .map(|s| s.trim().to_string())

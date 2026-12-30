@@ -431,7 +431,7 @@ impl fmt::Display for DeviceAuthError {
             Self::PairCodeUsed => f.write_str("pairing code already used"),
             Self::PairCodeExpired => f.write_str("pairing code expired"),
             Self::PairLockedOut => f.write_str(
-                "cloud bootstrap pairing is locked out after too many failed attempts; run 'imp pair regenerate --cloud-bootstrap'",
+                "cloud bootstrap pairing is locked out after too many failed attempts; run 'imp pair --cloud-bootstrap --regenerate'",
             ),
             Self::OwnerAlreadyPaired => f.write_str(
                 "an active owner device is already paired; pass --add-device to authorize another device",
@@ -2710,7 +2710,7 @@ impl DeviceAuthStore {
         let now_ms = self.now_ms();
         let _flock = self.reload_under_exclusive_lock(inner, now_ms)?;
 
-        // If `imp pair regenerate --cloud-bootstrap` rotated the offer slot in a
+        // If `imp pair --cloud-bootstrap --regenerate` rotated the offer slot in a
         // separate process, clear the stale per-IP failure bucket for the burned offer.
         let disk_offer_id = inner.db.cloud_bootstrap.as_ref().map(|o| o.pairing_id.clone());
         if disk_offer_id != inner.cloud_pair_offer_id {

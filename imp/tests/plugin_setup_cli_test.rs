@@ -28,6 +28,8 @@ fn imp_secret_set_strictly_rejects_value_in_argv() {
         &["imp", "pkg", "setup", "claude", "--verify", "--install", "claude"][..],
         &["imp", "pkg", "setup", "claude", "--verify", "--uninstall", "claude"][..],
         &["imp", "plugin", "status", "--json"][..],
+        &["imp", "pkg", "status", "--json"][..],
+        &["imp", "secret", "set", "ANTHROPIC_API_KEY", "--plugin", "claude"][..],
         &["imp", "plugin", "setup", "claude", "--verify", "--json"][..],
     ] {
         assert!(
@@ -40,12 +42,12 @@ fn imp_secret_set_strictly_rejects_value_in_argv() {
     // status/setup, and doctor.
     for valid in [
         &["imp", "secret", "set", "ANTHROPIC_API_KEY"][..],
-        &["imp", "secret", "set", "ANTHROPIC_API_KEY", "--stdin", "--plugin", "claude"][..],
-        &["imp", "secret", "set", "ANTHROPIC_API_KEY", "--plugin", "claude", "--grant", "--yes"][..],
-        &["imp", "secret", "delete", "ANTHROPIC_API_KEY", "--plugin", "claude", "--json"][..],
+        &["imp", "secret", "set", "ANTHROPIC_API_KEY", "--stdin", "--pkg", "claude"][..],
+        &["imp", "secret", "set", "ANTHROPIC_API_KEY", "--pkg", "claude", "--grant", "--yes"][..],
+        &["imp", "secret", "delete", "ANTHROPIC_API_KEY", "--pkg", "claude", "--json"][..],
         &["imp", "secret", "list", "--json"][..],
-        &["imp", "pkg", "status", "--json"][..],
-        &["imp", "pkg", "status", "claude", "--json"][..],
+        &["imp", "pkg", "list", "--json"][..],
+        &["imp", "status", "--check", "--pkg", "claude", "--json"][..],
         &["imp", "pkg", "setup", "claude", "--install", "claude", "--dry-run", "--json"][..],
         &["imp", "pkg", "setup", "claude", "--uninstall", "claude", "--yes"][..],
         &["imp", "pkg", "setup", "claude", "--verify", "--json"][..],
@@ -165,7 +167,7 @@ description = "Sample API key"
     //    `imp plugin status` alias exits non-zero as an unknown subcommand.
     let removed = run_imp(&home, &bin_dir, &cfg_path, &["plugin", "status", "sample", "--json"], None);
     assert!(!removed.status.success(), "removed `imp plugin status` must fail cleanly");
-    let out = run_imp(&home, &bin_dir, &cfg_path, &["pkg", "status", "sample", "--json"], None);
+    let out = run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--plugin", "sample", "--json"], None);
     assert!(out.status.success(), "pkg status failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(
         String::from_utf8_lossy(&out.stderr).trim().is_empty(),
@@ -240,7 +242,7 @@ description = "Sample API key"
         &home,
         &bin_dir,
         &cfg_path,
-        &["secret", "set", "CLI_TEST_KEY", "--plugin", "sample", "--stdin", "--json"],
+        &["secret", "set", "CLI_TEST_KEY", "--pkg", "sample", "--stdin", "--json"],
         Some(format!("{secret}\n").as_bytes()),
     );
     assert!(
@@ -275,7 +277,7 @@ description = "Sample API key"
         &home,
         &bin_dir,
         &cfg_path,
-        &["secret", "set", "SHARED_PROVIDER_KEY", "--plugin", "sample", "--grant"],
+        &["secret", "set", "SHARED_PROVIDER_KEY", "--pkg", "sample", "--grant"],
         None,
     );
     assert!(!g_deny.status.success(), "non-TTY --grant without --yes must fail closed");
@@ -283,14 +285,14 @@ description = "Sample API key"
         &home,
         &bin_dir,
         &cfg_path,
-        &["secret", "set", "SHARED_PROVIDER_KEY", "--plugin", "sample", "--grant", "--yes", "--json"],
+        &["secret", "set", "SHARED_PROVIDER_KEY", "--pkg", "sample", "--grant", "--yes", "--json"],
         None,
     );
     assert!(g_ok.status.success(), "grant --yes failed: {}", String::from_utf8_lossy(&g_ok.stderr));
 
     // 6. `imp pkg status sample --json` -> `ready` & `imp doctor --plugin sample --strict --json`
     //    exits 0 with 0600 vault!
-    let ready = run_imp(&home, &bin_dir, &cfg_path, &["pkg", "status", "sample", "--json"], None);
+    let ready = run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--plugin", "sample", "--json"], None);
     assert!(ready.status.success());
     let ready_str = String::from_utf8_lossy(&ready.stdout);
     assert!(!ready_str.contains(secret));
@@ -327,7 +329,7 @@ description = "Sample API key"
         &home,
         &bin_dir,
         &cfg_path,
-        &["secret", "delete", "CLI_TEST_KEY", "--plugin", "sample", "--json"],
+        &["secret", "delete", "CLI_TEST_KEY", "--pkg", "sample", "--json"],
         None,
     );
     assert!(del.status.success());
@@ -400,7 +402,7 @@ key_prefix = "dm-"
 format_hint = "Starts with dm- with no spaces."
 help_url = "https://example.com/keys"
 find_instructions = "Click Create Key in Demo Console."
-update_instructions = "Overwrite DEMO_KEY via imp secret set DEMO_KEY --plugin demo."
+update_instructions = "Overwrite DEMO_KEY via imp secret set DEMO_KEY --pkg demo."
 validate = { kind = "http_get", url = "https://api.example.com/v1/models", header = "x-api-key" }
 "#,
     )
@@ -422,7 +424,7 @@ validate = { kind = "http_get", url = "https://api.example.com/v1/models", heade
         "Open Demo Console: https://example.com/keys",
         "Starts with dm- with no spaces.",
         "Click Create Key in Demo Console.",
-        "Overwrite DEMO_KEY via imp secret set DEMO_KEY --plugin demo.",
+        "Overwrite DEMO_KEY via imp secret set DEMO_KEY --pkg demo.",
     ] {
         assert!(out_txt.contains(needle), "missing {needle:?} in:\n{out_txt}");
     }
@@ -457,7 +459,7 @@ validate = { kind = "http_get", url = "https://api.example.com/v1/models", heade
         &home,
         &bin_dir,
         &cfg_path,
-        &["secret", "set", "DEMO_KEY", "--plugin", "demo", "--stdin", "--json"],
+        &["secret", "set", "DEMO_KEY", "--pkg", "demo", "--stdin", "--json"],
         Some(raw.as_bytes()),
     );
     assert!(set.status.success(), "stderr={}", String::from_utf8_lossy(&set.stderr));
@@ -564,7 +566,7 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
     // Setting a non-`AIza` key for builtin `gemini` emits zero-echo advisory `format_warning`.
     let raw = "not-a-gemini-key-secret-99173";
     let set = run_hermetic(
-        &["secret", "set", "GEMINI_API_KEY", "--plugin", "gemini", "--stdin", "--json"],
+        &["secret", "set", "GEMINI_API_KEY", "--pkg", "gemini", "--stdin", "--json"],
         Some(raw.as_bytes()),
     );
     assert!(set.status.success(), "stderr={}", String::from_utf8_lossy(&set.stderr));
@@ -669,7 +671,7 @@ header = "x-api-key"
         &home,
         &bin_dir,
         &cfg_path,
-        &["secret", "set", "CLI_VERIFY_KEY", "--plugin", "cliverify", "--stdin", "--json"],
+        &["secret", "set", "CLI_VERIFY_KEY", "--pkg", "cliverify", "--stdin", "--json"],
         Some(secret.as_bytes()),
     );
     assert!(set.status.success(), "stderr={}", String::from_utf8_lossy(&set.stderr));

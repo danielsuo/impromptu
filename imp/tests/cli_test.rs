@@ -111,7 +111,7 @@ fn agent_for_cfg(cfg: &Path, extra: &str) -> Agent {
 async fn run_hook(body: &str, f: impl FnOnce(&mut Context) + Send + 'static) {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = write_file(&tmp.path().join("c.toml"), body);
-    agent_for_cfg(&cfg, "--output-format json --model bad run -p hi")
+    agent_for_cfg(&cfg, "--output-format json run --model bad -p hi")
         .hook(hook_model("ok", f))
         .run()
         .await
@@ -121,7 +121,7 @@ async fn run_hook(body: &str, f: impl FnOnce(&mut Context) + Send + 'static) {
 #[test] // allow_core_test
 fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
     let raw = r#"{"type":"OBJECT","properties":{"ok":{"type":"BOOLEAN"}}}"#;
-    let cli = parse_cli(&format!("agent --output-format jsonl --output-schema {raw} run -p hi"));
+    let cli = parse_cli(&format!("agent --output-format jsonl run --output-schema {raw} -p hi"));
     assert!(cli.opts.output_format == OutputFormat::Jsonl && cli.opts.output_schema.is_some());
     let tmp = tempfile::tempdir().unwrap();
     let sp = write_file(
@@ -139,7 +139,9 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
         (r.opts.timeout, r.opts.skills.as_deref(), r.opts.bashrc.as_deref()),
         (Some(15), Some(Path::new("/t/s")), Some(Path::new("/t/b")))
     );
-    assert!(r.opts.verbose && !parse_cli("agent --verbose=false repl").opts.verbose);
+    assert!(r.opts.verbose && !parse_cli("agent run -p hi").opts.verbose);
+    assert!(parse_cli("agent --json status").opts.output_format == OutputFormat::Json);
+    assert!(parse_cli("agent status --json").opts.output_format == OutputFormat::Json);
     let p = parse_cli("agent run --model m/1 --role worker --resume s1 -p hi");
     assert_eq!(
         (p.model.as_deref(), p.role.as_deref(), p.resume.as_deref()),
@@ -151,13 +153,12 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
         matches!(p.command, Some(Run { prompt: Some(ref s), keep_alive: false, .. }) if s == "hi")
     );
     ok("agent spawn -p hi", |c| matches!(c, Run { prompt: Some(ref s), .. } if s == "hi"));
-    ok("agent emit --kind external --target http://h --bearer-token k", |c| {
-        matches!(c, Emit { kind: Some(_), target: Some(_), bearer_token: Some(_), .. })
+    ok("agent emit --kind external --target http://h --bearer-token-env IMP_TOK", |c| {
+        matches!(c, Emit { kind: Some(_), target: Some(_), bearer_token_env: Some(_), .. })
     });
     ok("agent emit --stdio", |c| matches!(c, Emit { kind: None, stdio: true, .. }));
-    ok("agent repl", |c| matches!(c, Repl));
-    ok("agent serve --http 127.0.0.1:8 --unix /i.s --bearer-token k", |c| {
-        matches!(c, Serve { command: None, http: Some(_), unix: Some(_), bearer_token: Some(_) })
+    ok("agent serve --http 127.0.0.1:8 --unix /i.s --bearer-token-env IMP_TOK", |c| {
+        matches!(c, Serve { command: None, http: Some(_), unix: Some(_), bearer_token_env: Some(_) })
     });
     ok("agent store --listen /s.sock", |c| {
         matches!(
@@ -192,6 +193,24 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
         "replay /t",
         "stats --prune",
         "skill-usage",
+        "repl",
+        "flywheel oss",
+        "install ./demo.tar.gz",
+        "uninstall demo",
+        "init demo",
+        "pkg registry list",
+        "pkg validate ./demo",
+        "pkg verify demo",
+        "pkg status",
+        "pkg compat --registry /tmp/r.toml",
+        "pkg compat --fetch",
+        "emit --kind external --bearer-token raw",
+        "serve --http 127.0.0.1:8 --bearer-token raw",
+        "ui --auth-token raw",
+        "--model m/1 run -p hi",
+        "--principal lead run -p hi",
+        "--verbose=false run -p hi",
+        "run --resume s1 --fork s1:t1 -p hi",
         "swarm --store /s.db",
         "store --store /s.db status",
     ] {
@@ -205,7 +224,7 @@ async fn agent_builder_plugins_tools_prompt_and_config_errors() {
     let bad = "[skills]\npaths = []\n\n[models]\nretry = \"invalid\"\n";
     let err = agent_for_cfg(
         &write_file(&tmp.path().join("c.toml"), bad),
-        "--output-format json --model bad spawn -p hi",
+        "--output-format json spawn --model bad -p hi",
     )
     .run()
     .await
@@ -293,7 +312,7 @@ async fn agent_remote_target_does_not_mutate_store() {
     let _ = impromptu_store::open_store_path(&db).unwrap();
     let _ = agent_for_cfg(
         &cfg,
-        &format!("--store {} --principal rc --role worker emit --target http://127.0.0.1:9 --kind external --payload {{\"text\":\"hi\"}}", db.display()),
+        &format!("--store {} emit --principal rc --role worker --target http://127.0.0.1:9 --kind external --payload {{\"text\":\"hi\"}}", db.display()),
     )
     .run()
     .await;
@@ -412,7 +431,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
 
     let parsed_ui = parse_cli("agent ui --port 0");
     assert!(matches!(parsed_ui.command, Some(EngineCommand::Ui(_))));
-    let parsed_flag = parse_cli("agent --ui --ui-port 0 spawn");
+    let parsed_flag = parse_cli("agent spawn --ui --ui-port 0");
     assert!(parsed_flag.opts.ui && parsed_flag.opts.ui_port == Some(0));
 
     let slot = Arc::new(Mutex::new(None::<SocketAddr>));
@@ -461,7 +480,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     ui_probe.run().await.unwrap();
     assert!(probe_handle.addr().is_some());
 
-    agent_for_cfg(&cfg, &format!("--store {} --ui --ui-port 0 spawn -p hi", db.display()))
+    agent_for_cfg(&cfg, &format!("--store {} spawn --ui --ui-port 0 -p hi", db.display()))
         .hook(hook_model("ok", |_: &mut Context| {}))
         .run()
         .await
@@ -556,8 +575,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
 async fn agent_rejects_non_text_repl_and_exposes_net_router() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = write_file(&tmp.path().join("cfg.toml"), "[skills]\npaths = []\n");
-    let err = agent_for_cfg(&cfg, "--output-format json repl").run().await.unwrap_err();
-    assert!(err.contains("repl requires --output-format text"), "got {err}");
+    assert!(AgentCli::try_parse_from(["agent", "--output-format", "json", "repl"]).is_err());
 
     let agent = agent_for_cfg(&cfg, "run -p hi");
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -597,7 +615,7 @@ fn bare_imp_exits_zero_idle_without_hanging() {
     let bin = common::find_runfile_any(&["imp"]);
 
     for (args, expect) in [
-        (&[][..], "Idle (run 'imp run -p <text>'"),
+        (&[][..], "Idle (run 'imp up' to start"),
         (&["--output-format", "json"][..], r#""status":"idle""#),
     ] {
         let mut cmd = std::process::Command::new(&bin);
@@ -650,8 +668,8 @@ fn ui_subcommand_exposes_no_auth_and_rejects_auth_token_conflict() {
         "ui",
         "--allow-remote",
         "--no-auth",
-        "--auth-token",
-        "tok"
+        "--auth-token-env",
+        "IMP_UI_TEST_TOK"
     ])
     .is_err());
 }
@@ -717,6 +735,7 @@ async fn default_detached_ui_peer_serves_static_host_and_is_reused() {
             .env_remove("IMP_UI_TOKEN")
             .env_remove("IMP_UI_AUTH_TOKEN")
             .args([
+                "run",
                 "--principal",
                 principal,
                 "--role",
@@ -729,7 +748,6 @@ async fn default_detached_ui_peer_serves_static_host_and_is_reused() {
                 &cfg.to_string_lossy(),
                 "--store",
                 &db.to_string_lossy(),
-                "run",
                 "--keep-alive",
             ])
             .stdin(Stdio::null())
@@ -812,6 +830,7 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
         .env("IMP_STORE_BIN", &store_bin)
         .env("IMP_PLUGIN_BIN_DIR", store_bin.parent().unwrap())
         .args([
+            "run",
             "--principal",
             "lead",
             "--role",
@@ -824,7 +843,6 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
             &cfg.to_string_lossy(),
             "--store",
             &db.to_string_lossy(),
-            "run",
             "--keep-alive",
         ])
         .stdin(Stdio::null())
@@ -970,6 +988,7 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
         .env("IMP_STORE_BIN", &store_bin)
         .env("IMP_PLUGIN_BIN_DIR", store_bin.parent().unwrap())
         .args([
+            "run",
             "--principal",
             "lead2",
             "--role",
@@ -982,7 +1001,6 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
             &cfg.to_string_lossy(),
             "--store",
             &db.to_string_lossy(),
-            "run",
             "--keep-alive",
         ])
         .stdin(Stdio::null())
@@ -1113,7 +1131,7 @@ async fn lead_fatal_error_flushes_to_shared_store_before_shutdown() {
     let err = Agent::new()
         .with_ui(TestUi(impromptu_ui::Ui::auto_disabled()))
         .with_cli(parse_cli(&format!(
-            "agent --principal lead --role lead --ui --ui-port 0 --store-listen --config {} --store {} --model bad spawn -p hi",
+            "agent spawn --principal lead --role lead --ui --ui-port 0 --store-listen --config {} --store {} --model bad -p hi",
             cfg.display(),
             db.display()
         )))
@@ -1154,7 +1172,7 @@ async fn bare_lead_without_ui_or_store_flags_spawns_zero_ui_and_store_processes(
         .env("IMP_STORE_BIN", &store_bin)
         .env("IMP_PLUGIN_BIN_DIR", store_bin.parent().unwrap())
         .env_remove("IMP_STORE_SOCKET")
-        .args(["--principal", "lead", "--role", "lead", "--config", &cfg.to_string_lossy()])
+        .args(["run", "--principal", "lead", "--role", "lead", "--config", &cfg.to_string_lossy()])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1184,6 +1202,7 @@ async fn bare_lead_without_ui_or_store_flags_spawns_zero_ui_and_store_processes(
         .env("IMP_PLUGIN_BIN_DIR", store_bin.parent().unwrap())
         .env_remove("IMP_STORE_SOCKET")
         .args([
+            "run",
             "--principal",
             "lead",
             "--role",
@@ -1208,7 +1227,7 @@ async fn bare_lead_without_ui_or_store_flags_spawns_zero_ui_and_store_processes(
         .env("HOME", dir.path())
         .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("xdg_cfg"))
-        .args(["--store", "memory", "--ui", "--config", &cfg.to_string_lossy(), "run", "-p", "hi"])
+        .args(["--store", "memory", "--config", &cfg.to_string_lossy(), "run", "--ui", "-p", "hi"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1297,222 +1316,6 @@ async fn builtin_plugin_roots_load_with_empty_plugins_paths() {
             "missing builtin tool {expected} in {specs:?}"
         );
     }
-}
-
-#[test] // allow_core_test
-fn imp_repl_piped_handles_vi_emacs_edit_term_and_slash_commands() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let state = tmp.path().join("state");
-    std::fs::create_dir_all(&home).unwrap();
-    let cfg = write_file(&tmp.path().join("cfg.toml"), "[skills]\npaths = []\n");
-    let ed_script = tmp.path().join("mock_editor.sh");
-    std::fs::write(&ed_script, "#!/bin/sh\necho 'composed via editor' > \"$1\"\n").unwrap();
-    let term_marker = tmp.path().join("term_marker");
-    let bin = common::find_runfile_any(&["imp"]);
-
-    let mut child = std::process::Command::new(&bin)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", tmp.path().join("cfg_dir"))
-        .env("XDG_STATE_HOME", &state)
-        .env("EDITOR", format!("sh {}", ed_script.display()))
-        .args([
-            "--config",
-            &cfg.to_string_lossy(),
-            "--store",
-            &tmp.path().join("store.db").to_string_lossy(),
-            "repl",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    {
-        use std::io::Write;
-        let stdin = child.stdin.as_mut().unwrap();
-        writeln!(stdin, "/help").unwrap();
-        writeln!(stdin, "/vi").unwrap();
-        writeln!(stdin, "/emacs").unwrap();
-        writeln!(stdin, "/edit").unwrap();
-        writeln!(stdin, "/term").unwrap();
-        writeln!(stdin, "/term touch {}", term_marker.display()).unwrap();
-        writeln!(stdin, "/undo").unwrap();
-        writeln!(stdin, "/context").unwrap();
-        writeln!(stdin, "/compact").unwrap();
-        writeln!(stdin, "exit").unwrap();
-    }
-
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "imp repl failed: status={} stdout={stdout:?} stderr={stderr:?}",
-        out.status
-    );
-    assert!(stdout.contains("REPL commands:"), "stdout={stdout:?}");
-    assert!(stdout.contains("[repl] keymap set to vi"), "stdout={stdout:?}");
-    assert!(stdout.contains("[repl] keymap set to emacs"), "stdout={stdout:?}");
-    assert!(
-        stderr.contains("[repl] /term without a command requires an interactive TTY"),
-        "expected non-TTY guard for bare /term: stderr={stderr:?}"
-    );
-    assert!(stdout.contains("[repl] /term exited (0)"), "stdout={stdout:?}");
-    assert!(
-        stdout.contains("composed via editor"),
-        "expected /edit output to be submitted as external event: stdout={stdout:?}"
-    );
-    assert!(term_marker.exists(), "/term command did not execute");
-}
-
-#[cfg(unix)]
-#[test] // allow_core_test
-fn imp_repl_real_pty_enters_raw_mode_supports_vi_term_and_restores_termios() {
-    use impromptu_shell::process_env::{open_pty_pair, poll_fd_readable, tty_cooked_flags};
-    use std::io::{Read, Write};
-    use std::os::fd::AsFd;
-    use std::time::{Duration, Instant};
-
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let state = tmp.path().join("state");
-    std::fs::create_dir_all(&home).unwrap();
-    let cfg = write_file(&tmp.path().join("cfg.toml"), "[skills]\npaths = []\n");
-    let bin = common::find_runfile_any(&["imp"]);
-
-    let (mut master_file, slave) = open_pty_pair().expect("open_pty_pair");
-    assert_eq!(tty_cooked_flags(master_file.as_fd()).unwrap(), (true, true));
-
-    let slave_in = slave.try_clone().unwrap();
-    let slave_out = slave.try_clone().unwrap();
-    let slave_err = slave;
-    let mut repl_cmd = std::process::Command::new(&bin);
-    repl_cmd
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", tmp.path().join("cfg_dir"))
-        .env("XDG_STATE_HOME", &state)
-        .args([
-            "--config",
-            &cfg.to_string_lossy(),
-            "--store",
-            &tmp.path().join("store.db").to_string_lossy(),
-            "repl",
-        ])
-        .stdin(std::process::Stdio::from(slave_in))
-        .stdout(std::process::Stdio::from(slave_out))
-        .stderr(std::process::Stdio::from(slave_err));
-    let mut child = common::ChildProcessGroup::spawn(repl_cmd, true).unwrap();
-
-    let mut output = String::new();
-    let read_until = |master: &mut std::fs::File, buf: &mut String, needle: &str| {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut chunk = [0u8; 512];
-        while !buf.contains(needle) {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {needle:?} in PTY output:\n{buf}"
-            );
-            if poll_fd_readable(master.as_fd(), 100) {
-                let read_n = master.read(&mut chunk).unwrap_or(0);
-                if read_n > 0 {
-                    buf.push_str(&String::from_utf8_lossy(&chunk[..read_n]));
-                }
-            }
-        }
-    };
-
-    // 1. Wait for prompt and verify NixTermOps actually enabled raw mode on the PTY.
-    read_until(&mut master_file, &mut output, "imp> ");
-    assert_eq!(tty_cooked_flags(master_file.as_fd()).unwrap(), (false, false));
-
-    // 2. Toggle /vi, send fast Esc+b+x in one write to verify Vi editing -> "foo ar".
-    master_file.write_all(b"/vi\r").unwrap();
-    master_file.flush().unwrap();
-    read_until(&mut master_file, &mut output, "[vi:ins] imp> ");
-    master_file.write_all(b"foo bar\x1bbx\r").unwrap();
-    master_file.flush().unwrap();
-    read_until(&mut master_file, &mut output, "foo ar");
-
-    // 3. Run /term true and verify raw mode is re-entered after child exits.
-    master_file.write_all(b"/term true\r").unwrap();
-    master_file.flush().unwrap();
-    read_until(&mut master_file, &mut output, "[repl] /term exited (0)");
-    assert_eq!(tty_cooked_flags(master_file.as_fd()).unwrap(), (false, false));
-
-    // 4. Send Ctrl-D on empty line to exit cleanly and verify cooked termios is restored.
-    master_file.write_all(b"\x04").unwrap();
-    master_file.flush().unwrap();
-    let status = child.wait().unwrap();
-    assert!(status.success(), "PTY imp repl exited with {status}\n{output}");
-    assert_eq!(tty_cooked_flags(master_file.as_fd()).unwrap(), (true, true));
-}
-
-#[cfg(unix)]
-#[test] // allow_core_test
-fn imp_repl_real_pty_master_hangup_exits_cleanly() {
-    use impromptu_shell::process_env::{open_pty_pair, poll_fd_readable};
-    use std::io::Read;
-    use std::os::fd::AsFd;
-    use std::time::{Duration, Instant};
-
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let state = tmp.path().join("state");
-    std::fs::create_dir_all(&home).unwrap();
-    let cfg = write_file(&tmp.path().join("cfg.toml"), "[plugins]\npaths = []\n");
-    let bin = common::find_runfile_any(&["imp"]);
-
-    let (mut master_file, slave) = open_pty_pair().expect("open_pty_pair");
-    let slave_in = slave.try_clone().unwrap();
-    let slave_out = slave.try_clone().unwrap();
-    let slave_err = slave;
-    let mut repl_cmd = std::process::Command::new(&bin);
-    repl_cmd
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", tmp.path().join("cfg_dir"))
-        .env("XDG_STATE_HOME", &state)
-        .args([
-            "--config",
-            &cfg.to_string_lossy(),
-            "--store",
-            &tmp.path().join("store.db").to_string_lossy(),
-            "repl",
-        ])
-        .stdin(std::process::Stdio::from(slave_in))
-        .stdout(std::process::Stdio::from(slave_out))
-        .stderr(std::process::Stdio::from(slave_err));
-    let mut child = common::ChildProcessGroup::spawn(repl_cmd, true).unwrap();
-
-    let mut buf = String::new();
-    let mut chunk = [0u8; 256];
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !buf.contains("imp> ") {
-        assert!(Instant::now() < deadline, "timed out waiting for imp> : {buf}");
-        if poll_fd_readable(master_file.as_fd(), 100) {
-            if let Ok(n) = master_file.read(&mut chunk) {
-                if n > 0 {
-                    buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                }
-            }
-        }
-    }
-
-    // Close PTY master -> child must detect POLLHUP / EIO and push shutdown instead of hanging.
-    drop(master_file);
-    let wait_deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(st) = child.try_wait().unwrap() {
-            break st;
-        }
-        assert!(
-            Instant::now() < wait_deadline,
-            "imp repl hung after PTY master closed (POLLHUP/EIO)"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert!(status.success(), "expected clean exit on PTY hangup, got {status}");
 }
 
 #[test]
@@ -1894,6 +1697,7 @@ async fn imp_keep_alive_and_plugin_tree_reap_on_drop_and_parent_sigkill() {
         .env("IMP_STORE_BIN", &store_bin)
         .env("IMP_PLUGIN_BIN_DIR", store_bin.parent().unwrap())
         .args([
+            "run",
             "--principal",
             "drop-lead",
             "--role",
@@ -1902,7 +1706,6 @@ async fn imp_keep_alive_and_plugin_tree_reap_on_drop_and_parent_sigkill() {
             &cfg.to_string_lossy(),
             "--store",
             &db1.to_string_lossy(),
-            "run",
             "--keep-alive",
         ])
         .stdin(Stdio::null())
@@ -1953,7 +1756,7 @@ async fn imp_keep_alive_and_plugin_tree_reap_on_drop_and_parent_sigkill() {
         .env("IMP_DIE_WITH_PARENT", "1")
         .args([
             "-c",
-            "\"$1\" --principal worker1 --role worker --config \"$2\" --store \"$3\" run --keep-alive & echo $! > \"$4\"; wait",
+            "\"$1\" run --principal worker1 --role worker --config \"$2\" --store \"$3\" --keep-alive & echo $! > \"$4\"; wait",
             "sh",
             &imp_bin.to_string_lossy(),
             &cfg.to_string_lossy(),
@@ -2110,9 +1913,9 @@ async fn agent_wiring_installs_tier3_tool_authorizer_and_model_swap_guard() {
         &store_path.to_string_lossy(),
         "--output-format",
         "json",
+        "run",
         "--model",
         "bad",
-        "run",
         "-p",
         "hi",
     ])
@@ -2157,9 +1960,9 @@ async fn wiring_rbac_disabled_config_allows_tier3_tools() {
         &cfg.to_string_lossy(),
         "--output-format",
         "json",
+        "run",
         "--model",
         "bad",
-        "run",
         "-p",
         "hi",
     ])
@@ -2306,13 +2109,13 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
             .unwrap();
         assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8_lossy(&out.stdout);
-        let cmd_pos = text.find("Commands:").expect("missing Commands: heading");
+        let cmd_pos = text.find("Workspace:").expect("missing Workspace: heading");
         let opt_pos = text.find("Options:").expect("missing Options: heading");
-        assert!(cmd_pos < opt_pos, "Commands: must precede Options:\n{text}");
+        assert!(cmd_pos < opt_pos, "Workspace: must precede Options:\n{text}");
         let line_count = text.lines().count();
         assert!(
-            line_count <= 45,
-            "imp --help at COLUMNS={cols} should fit in <= 45 lines, got {line_count}:\n{text}"
+            line_count <= 30,
+            "imp --help at COLUMNS={cols} should fit in <= 30 lines, got {line_count}:\n{text}"
         );
         if cols == "80" {
             for (idx, line) in text.lines().enumerate() {
@@ -2320,10 +2123,25 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
                 assert!(w <= 80, "line {} exceeds 80 cols ({w}): {line:?}", idx + 1);
             }
         }
-        for group in ["Core", "Packages", "Setup & Ops", "Services & Plumbing"] {
+        for group in ["Workspace:", "Connect & Extend:", "Services:"] {
             assert!(text.contains(group), "missing group `{group}` in:\n{text}");
         }
-        assert!(text.contains("--agent"), "missing --agent in imp --help:\n{text}");
+        let visible_cmds: Vec<&str> = text[cmd_pos..opt_pos]
+            .lines()
+            .filter_map(|l| l.strip_prefix("  ")?.split_whitespace().next())
+            .filter(|t| !t.starts_with('-'))
+            .collect();
+        assert_eq!(
+            visible_cmds,
+            vec!["up", "down", "status", "upgrade", "pair", "secret", "pkg", "serve"],
+            "unexpected visible commands in imp --help:\n{text}"
+        );
+        for flag in ["--config", "--json", "--agent", "--verbose"] {
+            assert!(text.contains(flag), "missing {flag} in imp --help:\n{text}");
+        }
+        for hidden_flag in ["--store", "--output-format", "--model", "--principal", "--role"] {
+            assert!(!text.contains(hidden_flag), "leaked {hidden_flag} in imp --help:\n{text}");
+        }
         assert!(!text.contains("\x1b[") && !text.contains('\r'), "piped help leaked ANSI/CR");
     }
 
@@ -2365,9 +2183,10 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
     let help_sub = isolated_style_imp_cmd(tmp.path()).args(["help", "status"]).output().unwrap();
     assert!(help_sub.status.success());
 
-    // Every demoted flag remains 100% parseable.
+    // Every moved runtime flag remains 100% parseable on `imp run`.
     let parsed = AgentCli::try_parse_from([
         "imp",
+        "run",
         "--stack",
         "base",
         "--timeout",
@@ -2395,7 +2214,6 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
         "worker",
         "--resume",
         "sess-1",
-        "run",
         "-p",
         "hi",
     ])
@@ -2445,7 +2263,7 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
         vec!["--agent", "doctor"],
         vec!["--agent", "upgrade", "status"],
         vec!["--agent", "setup", "init", "--dry-run"],
-        vec!["--agent", "pair", "list"],
+        vec!["--agent", "pair", "--list"],
         vec!["--agent", "--store", &scope_db, "scope", "create", "demo"],
     ] {
         let out = isolated_style_imp_cmd(tmp.path())
@@ -2539,7 +2357,7 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
 
     // Missing required arg preserves `<SOURCE>` continuation line and targets `imp install --help`.
     let missing_arg = isolated_style_imp_cmd(tmp.path())
-        .args(["--agent", "install"])
+        .args(["--agent", "pkg", "install"])
         .output()
         .unwrap();
     assert_eq!(missing_arg.status.code(), Some(2));
@@ -2640,4 +2458,49 @@ fn cli_style_modes_no_color_agent_forced_color_and_ascii_fallback() {
         .unwrap();
     let ah = String::from_utf8_lossy(&ascii_help.stdout);
     assert!(ah.is_ascii(), "expected pure ASCII help under LC_ALL=C:\n{ah}");
+}
+
+#[test] // allow_core_test
+fn cli_token_env_helpers_reject_invalid_unset_empty_and_control_without_echoing() {
+    use impromptu::{read_cli_token_from_env, validate_cli_env_var_name};
+
+    assert_eq!(
+        validate_cli_env_var_name("--auth-token-env", "  IMP_VALID_TOK_1 ").unwrap(),
+        "IMP_VALID_TOK_1"
+    );
+    for bad in ["sk-secret-raw-999", "123BAD", "TOK=val", "Bearer xyz", "", "   "] {
+        let err = validate_cli_env_var_name("--bearer-token-env", bad).unwrap_err();
+        assert!(err.contains("--bearer-token-env"), "err={err}");
+        if !bad.trim().is_empty() {
+            assert!(!err.contains(bad), "raw input leaked in error: {err}");
+        }
+        let read_err = read_cli_token_from_env("--bearer-token-env", bad).unwrap_err();
+        if !bad.trim().is_empty() {
+            assert!(!read_err.contains(bad), "raw input leaked in read error: {read_err}");
+        }
+    }
+
+    let unset_var = "IMP_TEST_CL2_TOK_UNSET_9A7F";
+    std::env::remove_var(unset_var);
+    let unset_err = read_cli_token_from_env("--auth-token-env", unset_var).unwrap_err();
+    assert!(unset_err.contains("is not set"), "err={unset_err}");
+
+    let empty_var = "IMP_TEST_CL2_TOK_EMPTY_9A7F";
+    std::env::set_var(empty_var, "   \t  ");
+    let empty_err = read_cli_token_from_env("--auth-token-env", empty_var).unwrap_err();
+    std::env::remove_var(empty_var);
+    assert!(empty_err.contains("is empty"), "err={empty_err}");
+
+    let ctrl_var = "IMP_TEST_CL2_TOK_CTRL_9A7F";
+    std::env::set_var(ctrl_var, "tok-a\ntok-b");
+    let ctrl_err = read_cli_token_from_env("--auth-token-env", ctrl_var).unwrap_err();
+    std::env::remove_var(ctrl_var);
+    assert!(ctrl_err.contains("control characters"), "err={ctrl_err}");
+    assert!(!ctrl_err.contains("tok-a"), "token leaked: {ctrl_err}");
+
+    let ok_var = "IMP_TEST_CL2_TOK_OK_9A7F";
+    std::env::set_var(ok_var, "  tok-clean-123\n");
+    let val = read_cli_token_from_env("--auth-token-env", ok_var).unwrap();
+    std::env::remove_var(ok_var);
+    assert_eq!(val, "tok-clean-123");
 }

@@ -71,7 +71,7 @@ pub(crate) fn attach_session_mcp_bearer(
 pub(crate) fn missing_api_key_error() -> String {
     format!(
         "Codex credential_mode = \"api_key\" requires {OPENAI_API_KEY_ENV}; store it via \
-         `imp secret set {OPENAI_API_KEY_ENV} --plugin codex` (or switch credential_mode to \
+         `imp secret set {OPENAI_API_KEY_ENV} --pkg codex` (or switch credential_mode to \
          \"cli_login\" or \"auto\"). Refusing to fall back to personal CLI login."
     )
 }

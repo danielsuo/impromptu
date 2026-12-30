@@ -819,11 +819,11 @@ do_start() {
       cmd_args=("${HOST_BIN}" "--config" "${CONFIG_FILE}" "ui" "--bind" "${BIND_ADDR}" "--port" "${UI_PORT}")
       ;;
     agent)
-      cmd_args=("${HOST_BIN}" "--principal" "${PRINCIPAL}" "--role" "${ROLE}" "--ui" "--ui-port" "${UI_PORT}" "--config" "${CONFIG_FILE}")
+      cmd_args=("${HOST_BIN}" "run" "--principal" "${PRINCIPAL}" "--role" "${ROLE}" "--ui" "--ui-port" "${UI_PORT}" "--config" "${CONFIG_FILE}")
       if [[ -n "${MODEL_OVERRIDE}" ]]; then
         cmd_args+=("--model" "${MODEL_OVERRIDE}")
       fi
-      cmd_args+=("run" "--keep-alive")
+      cmd_args+=("--keep-alive")
       ;;
     *)
       die "invalid --mode '${LAUNCH_MODE}' (expected ui or agent)"

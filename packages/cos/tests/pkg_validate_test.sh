@@ -1,5 +1,5 @@
 #!/bin/sh
-# Validates packages/cos with `imp pkg validate --ring ring1a --strict` after
+# Validates packages/cos with `imp pkg check --ring ring1a --strict` after
 # copying runfiles into a regular-file temp directory (dereferencing symlinks).
 set -eu
 

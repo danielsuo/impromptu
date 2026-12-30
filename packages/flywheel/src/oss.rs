@@ -1,4 +1,4 @@
-//! Isolated end-to-end OSS dogfood loop (`impromptu-flywheel oss` / `imp flywheel oss`).
+//! Isolated end-to-end OSS dogfood loop (`impromptu-flywheel oss`).
 //!
 //! Drives a pure OSS `imp` binary strictly as a black-box external process inside a fresh
 //! temporary `HOME` and ephemeral loopback port (never touching the caller's real
@@ -348,7 +348,7 @@ pub fn extract_help_commands(help_text: &str) -> Vec<String> {
             let header = trimmed.trim_end_matches(':').to_ascii_lowercase();
             in_command_section = matches!(
                 header.as_str(),
-                "commands" | "subcommands" | "lifecycle" | "connect & extend" | "manage" | "author"
+                "commands" | "subcommands" | "workspace" | "lifecycle" | "connect & extend" | "services" | "manage" | "author"
             );
             continue;
         }

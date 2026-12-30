@@ -723,11 +723,11 @@ fn imp_must_not_reintroduce_supervisor_lifecycle_or_nix() {
             {
                 assert!(
                     !code.contains(forbidden),
-                    "{rel}:{}: imp/src must not use process-supervision/signal `nix` API `{forbidden}` (termios/poll only in imp/src/repl/tty.rs)",
+                    "{rel}:{}: imp/src must not use process-supervision/signal `nix` API `{forbidden}` (termios only in imp/src/cli/secret.rs)",
                     idx + 1
                 );
             }
-            if rel != "imp/src/repl/tty.rs" {
+            if rel != "imp/src/cli/secret.rs" {
                 let uses_nix = code.match_indices("nix::").any(|(pos, _)| {
                     pos == 0
                         || !code.as_bytes()[pos - 1].is_ascii_alphanumeric()
@@ -735,7 +735,7 @@ fn imp_must_not_reintroduce_supervisor_lifecycle_or_nix() {
                 });
                 assert!(
                     !uses_nix,
-                    "{rel}:{}: `nix::` in imp/src is restricted to termios/poll in imp/src/repl/tty.rs",
+                    "{rel}:{}: `nix::` in imp/src is restricted to termios in imp/src/cli/secret.rs",
                     idx + 1
                 );
             }

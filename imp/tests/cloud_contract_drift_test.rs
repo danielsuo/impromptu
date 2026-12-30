@@ -336,7 +336,7 @@ fn t_cloud_15_embedded_imp_cli_invocations_parse() {
     let joined: Vec<String> = cmds.iter().map(|c| c.argv.join(" ")).collect();
     for needle in [
         "imp --version",
-        "imp pair create --cloud-bootstrap --ttl 900 --config",
+        "imp pair --cloud-bootstrap --ttl 900 --config",
         "imp up --supervised --config",
         "imp state backup --env-file",
     ] {
@@ -349,12 +349,12 @@ fn t_cloud_15_embedded_imp_cli_invocations_parse() {
 
     // Canonical lifecycle subcommands required by specs/cloud.md (INV-CLOUD-15).
     let canonical: &[&[&str]] = &[
-        &["imp", "pair", "regenerate", "--cloud-bootstrap"],
+        &["imp", "pair", "--cloud-bootstrap", "--regenerate"],
         &[
             "imp",
             "pair",
-            "regenerate",
             "--cloud-bootstrap",
+            "--regenerate",
             "--config",
             "/var/lib/impromptu/config/config.toml",
         ],
@@ -375,8 +375,8 @@ fn t_cloud_15_embedded_imp_cli_invocations_parse() {
 
     // T-CLOUD-15 mutation (a): unknown --bogus-flag in cloud-init.yaml.tmpl.
     let mutated = cloud_init.replace(
-        "pair create --cloud-bootstrap --ttl 900",
-        "pair create --cloud-bootstrap --bogus-flag --ttl 900",
+        "pair --cloud-bootstrap --ttl 900",
+        "pair --cloud-bootstrap --bogus-flag --ttl 900",
     );
     assert_ne!(mutated, cloud_init);
     let mut_line = find_line(&mutated, "--bogus-flag");

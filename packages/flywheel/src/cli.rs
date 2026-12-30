@@ -1,4 +1,4 @@
-//! OSS `imp flywheel` / `impromptu-flywheel` CLI surface and reusable subcommand args shared with
+//! OSS `impromptu-flywheel` CLI surface and reusable subcommand args shared with
 //! downstream adapters (zero policy in `imp/`).
 
 use crate::capture::{
@@ -46,10 +46,10 @@ use std::time::{Duration, SystemTime};
 
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// OSS `imp flywheel` / `impromptu-flywheel` CLI surface.
+/// OSS `impromptu-flywheel` CLI surface.
 #[derive(Debug, Parser)]
 #[command(
-    name = "imp flywheel",
+    name = "impromptu-flywheel",
     about = "OSS fast-landing flywheel commands (diff-stat, ui-fast, ui-lane, ui-overlay, prewarm, capture, tree-digest, proof, lkg, oss)"
 )]
 pub struct FlywheelCli {
@@ -876,19 +876,19 @@ pub async fn run_prewarm_cli(args: &PrewarmArgs, json: bool) -> Result<(), Strin
     Ok(())
 }
 
-/// Parses and executes `imp flywheel <args...>` / `impromptu-flywheel <args...>`.
+/// Parses and executes `impromptu-flywheel <args...>`.
 pub async fn run_cli_from_args(args: &[String], json_default: bool) -> Result<(), String> {
     run_cli_from_args_with_host(args, json_default, None).await
 }
 
-/// Parses and executes `imp flywheel <args...>` with an optional host-injected
+/// Parses and executes `impromptu-flywheel <args...>` with an optional host-injected
 /// [`impromptu_core::state::PluginStoreHost`] for read-only local Store inspection subcommands.
 pub async fn run_cli_from_args_with_host(
     args: &[String],
     json_default: bool,
     store_host: Option<std::sync::Arc<dyn impromptu_core::state::PluginStoreHost>>,
 ) -> Result<(), String> {
-    let argv = std::iter::once("imp flywheel").chain(args.iter().map(String::as_str));
+    let argv = std::iter::once("impromptu-flywheel").chain(args.iter().map(String::as_str));
     let parsed = match FlywheelCli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
@@ -1137,7 +1137,7 @@ pub async fn run_cli_from_args_with_host(
             )?;
             let host = store_host.ok_or_else(|| {
                 format!(
-                    "{}cycle-time-health --store requires a host-injected PluginStoreHost (invoke via `imp flywheel cycle-time-health`)",
+                    "{}cycle-time-health --store requires a host-injected PluginStoreHost (not available in standalone `impromptu-flywheel`)",
                     impromptu_core::state::PERMISSION_DENIED_PREFIX
                 )
             })?;
@@ -1222,7 +1222,7 @@ pub async fn run_cli_from_args_with_host(
                 Some(raw_target) => {
                     let host = store_host.ok_or_else(|| {
                         format!(
-                            "{}ecosystem-audit --store requires a host-injected PluginStoreHost (invoke via `imp flywheel ecosystem-audit`)",
+                            "{}ecosystem-audit --store requires a host-injected PluginStoreHost (not available in standalone `impromptu-flywheel`)",
                             impromptu_core::state::PERMISSION_DENIED_PREFIX
                         )
                     })?;
@@ -1363,7 +1363,7 @@ pub async fn run_cli_from_args_with_host(
                 Some(raw_target) => {
                     let host = store_host.ok_or_else(|| {
                         format!(
-                            "{}feature-map --store requires a host-injected PluginStoreHost (invoke via `imp flywheel feature-map`)",
+                            "{}feature-map --store requires a host-injected PluginStoreHost (not available in standalone `impromptu-flywheel`)",
                             impromptu_core::state::PERMISSION_DENIED_PREFIX
                         )
                     })?;

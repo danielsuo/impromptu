@@ -431,9 +431,9 @@ pub fn resolve_static_ui_plan(
     if args.command.is_some() {
         return Err("static imp ui flags cannot be combined with ui subcommands".into());
     }
-    if args.auth_token.is_some() {
+    if args.auth_token_env.is_some() {
         return Err(
-            "static imp ui does not accept --auth-token on argv; configure auth on imp store"
+            "static imp ui does not accept --auth-token-env; configure auth on imp serve state"
                 .into(),
         );
     }

@@ -120,10 +120,11 @@ fn cli_upgrade_parses_stage_apply_rollback_and_status_preserving_legacy_flags() 
 
     let status = AgentCli::try_parse_from(["imp", "upgrade", "status", "--json"])
         .expect("parse imp upgrade status");
+    assert!(status.opts.json);
     assert!(matches!(
         status.command,
         Some(EngineCommand::Upgrade(ref a))
-            if matches!(a.command, Some(UpgradeCommand::Status { json: true, .. }))
+            if matches!(a.command, Some(UpgradeCommand::Status { .. }))
     ));
 }
 

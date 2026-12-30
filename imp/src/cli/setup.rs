@@ -134,9 +134,6 @@ pub struct SetupArgs {
     /// Print planned actions without writing files, modifying Tailscale, or minting a pairing offer.
     #[arg(long)]
     pub dry_run: bool,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -149,9 +146,6 @@ pub enum SetupCommand {
         /// Print planned actions without writing files or creating directories.
         #[arg(long)]
         dry_run: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Install, inspect (`--status`), update, or remove (`--uninstall`) the user service (`systemd`/`launchd`).
     Service {
@@ -170,9 +164,6 @@ pub enum SetupCommand {
         /// Print planned service actions without modifying the host.
         #[arg(long)]
         dry_run: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Expose loopback `imp ui` over private Tailscale HTTPS (`tailscale serve`), audit (`--status`), or disable (`--off`).
     Tailscale {
@@ -197,9 +188,6 @@ pub enum SetupCommand {
         /// Print planned actions without modifying Tailscale state or files.
         #[arg(long)]
         dry_run: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2028,7 +2016,7 @@ pub async fn run_setup_args(
     }
     let mut env = SetupEnv::from_process()?;
     env.has_env_ui_token |= ui.is_some_and(UiBackend::has_env_auth_token);
-    let as_json = args.json || fmt == OutputFormat::Json;
+    let as_json = fmt == OutputFormat::Json;
     run_guided_setup(
         &env,
         GuidedSetupOpts {
@@ -2055,7 +2043,7 @@ pub async fn run_setup_command(
     let mut env = SetupEnv::from_process()?;
     env.has_env_ui_token |= ui.is_some_and(UiBackend::has_env_auth_token);
     match cmd {
-        SetupCommand::Init { port, dry_run, json } => {
+        SetupCommand::Init { port, dry_run } => {
             let report = setup_init(
                 &env,
                 &InitOpts {
@@ -2065,7 +2053,7 @@ pub async fn run_setup_command(
                     dry_run: *dry_run,
                 },
             )?;
-            if *json || fmt == OutputFormat::Json {
+            if fmt == OutputFormat::Json {
                 return print_json(&report);
             }
             let cfg_action = if report.config_created {
@@ -2136,9 +2124,8 @@ pub async fn run_setup_command(
             status,
             uninstall,
             dry_run,
-            json,
         } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+            let as_json = fmt == OutputFormat::Json;
             let svc_opts = ServiceOpts {
                 config: cfg.map(Path::to_path_buf),
                 store: store.map(Path::to_path_buf),
@@ -2273,9 +2260,8 @@ pub async fn run_setup_command(
             status,
             off,
             dry_run,
-            json,
         } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+            let as_json = fmt == OutputFormat::Json;
             let opts = TailscaleOpts {
                 config: cfg.map(Path::to_path_buf),
                 store: store.map(Path::to_path_buf),

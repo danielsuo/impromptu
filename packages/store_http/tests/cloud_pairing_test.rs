@@ -2161,7 +2161,7 @@ async fn t_cloud_05_ttl_expiry_ip_rate_limit_global_lockout_and_regenerate_cli()
 
     handle.shutdown().await.unwrap();
 
-    // (g2) End-to-end `imp pair create --cloud-bootstrap` & `imp pair regenerate --cloud-bootstrap`
+    // (g2) End-to-end `imp pair --cloud-bootstrap` & `imp pair --cloud-bootstrap --regenerate`
     // subprocess verification (mandatory whenever `imp` is staged in test runfiles).
     let imp_bin = locate_imp_binary();
     if std::env::var_os("TEST_SRCDIR").is_some() {
@@ -2183,20 +2183,19 @@ async fn t_cloud_05_ttl_expiry_ip_rate_limit_global_lockout_and_regenerate_cli()
         )
         .unwrap();
 
-        // 1. `imp pair create --cloud-bootstrap --ttl 900` emits strictly the HTTPS URL on stdout
+        // 1. `imp pair --cloud-bootstrap --ttl 900` emits strictly the HTTPS URL on stdout
         //    and 0 bytes on stderr.
         let create_out = Command::new(&imp)
             .args([
                 "--config",
                 cfg_path.to_str().unwrap(),
                 "pair",
-                "create",
                 "--cloud-bootstrap",
                 "--ttl",
                 "900",
             ])
             .output()
-            .expect("run imp pair create --cloud-bootstrap");
+            .expect("run imp pair --cloud-bootstrap");
         assert!(
             create_out.status.success(),
             "stderr={}",
@@ -2255,17 +2254,17 @@ async fn t_cloud_05_ttl_expiry_ip_rate_limit_global_lockout_and_regenerate_cli()
             assert_eq!(r.status(), want);
         }
 
-        // 2. `imp pair regenerate --cloud-bootstrap` recovers atomically while server is live.
+        // 2. `imp pair --cloud-bootstrap --regenerate` recovers atomically while server is live.
         let regen_out = Command::new(&imp)
             .args([
                 "--config",
                 cfg_path.to_str().unwrap(),
                 "pair",
-                "regenerate",
                 "--cloud-bootstrap",
+                "--regenerate",
             ])
             .output()
-            .expect("run imp pair regenerate --cloud-bootstrap");
+            .expect("run imp pair --cloud-bootstrap --regenerate");
         assert!(regen_out.status.success());
         assert!(regen_out.stderr.is_empty());
         let regen_stdout = String::from_utf8(regen_out.stdout).unwrap();
@@ -2303,15 +2302,15 @@ async fn t_cloud_05_ttl_expiry_ip_rate_limit_global_lockout_and_regenerate_cli()
             900,
         );
 
-        // 3. Re-running `imp pair regenerate --cloud-bootstrap` without `--add-device` now
+        // 3. Re-running `imp pair --cloud-bootstrap --regenerate` without `--add-device` now
         //    exits with status 4 (`E_OWNER_ALREADY_PAIRED`) in both text and `--json` modes.
         let blocked = Command::new(&imp)
             .args([
                 "--config",
                 cfg_path.to_str().unwrap(),
                 "pair",
-                "regenerate",
                 "--cloud-bootstrap",
+                "--regenerate",
             ])
             .output()
             .unwrap();
@@ -2329,8 +2328,8 @@ async fn t_cloud_05_ttl_expiry_ip_rate_limit_global_lockout_and_regenerate_cli()
                 "--config",
                 cfg_path.to_str().unwrap(),
                 "pair",
-                "regenerate",
                 "--cloud-bootstrap",
+                "--regenerate",
                 "--json",
             ])
             .output()
@@ -2346,8 +2345,8 @@ async fn t_cloud_05_ttl_expiry_ip_rate_limit_global_lockout_and_regenerate_cli()
                 "--config",
                 cfg_path.to_str().unwrap(),
                 "pair",
-                "regenerate",
                 "--cloud-bootstrap",
+                "--regenerate",
                 "--add-device",
             ])
             .output()

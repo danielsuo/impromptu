@@ -1,5 +1,6 @@
-//! `imp pair` CLI (`create`, `list`, `revoke`) delegating offline device auth and ISO/IEC 18004
-//! QR rendering to [`crate::UiBackend`] so `impromptu` lib stays decoupled from `impromptu_ui`.
+//! `imp pair` CLI (mint QR/code, `--list`, `--revoke`, `--revoke-all`) delegating offline device
+//! auth and ISO/IEC 18004 QR rendering to [`crate::UiBackend`] so `impromptu` lib stays decoupled
+//! from `impromptu_ui`.
 
 use crate::cli::setup::{ServicePlatform, DEFAULT_LOCAL_PORT};
 use crate::cli::setup_tailscale::normalize_ui_base_path;
@@ -8,7 +9,7 @@ use crate::runtime::{default_config_path, default_state_dir, resolve_config_path
 use crate::widgets::{
     PairCreateOutput, PairCreateRequest, PairScope, PairState, PairedDeviceSummary, UiBackend,
 };
-use clap::{Args, Subcommand, ValueEnum};
+use clap::Args;
 use impromptu_core::pkg::runtime::strip_brackets;
 use impromptu_store::{human_caller, is_memory_target, is_remote_store_target};
 use impromptu_store_http::{
@@ -35,7 +36,7 @@ pub const DEFAULT_PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TAILSCALE_DNS_SUFFIXES: [&str; 2] = [".ts.net", ".beta.tailscale.net"];
 const VIRTUAL_IFACE_PREFIXES: [&str; 7] =
     ["docker", "veth", "br-", "virbr", "cni", "flannel", "podman"];
-/// Exit code returned by `imp pair {create,regenerate} --cloud-bootstrap` when an
+/// Exit code returned by `imp pair --cloud-bootstrap [--regenerate]` when an
 /// active owner device is already paired and `--add-device` was not supplied.
 pub const EXIT_OWNER_ALREADY_PAIRED: i32 = 4;
 
@@ -94,34 +95,54 @@ impl PairCliError {
     }
 }
 
-#[derive(ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PairScopeArg {
-    #[default]
-    #[value(name = "owner")]
-    Owner,
-    #[value(name = "read-only", alias = "read_only")]
-    ReadOnly,
-}
-
-impl From<PairScopeArg> for PairScope {
-    fn from(arg: PairScopeArg) -> Self {
-        match arg {
-            PairScopeArg::Owner => Self::Owner,
-            PairScopeArg::ReadOnly => Self::ReadOnly,
-        }
-    }
-}
-
-#[derive(Args, Debug, Clone, PartialEq, Eq)]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct PairArgs {
-    #[command(subcommand)]
-    pub command: Option<PairSubcommand>,
-    /// Authorization scope granted to the paired device (`owner` or `read-only`).
-    #[arg(long, value_enum, default_value_t = PairScopeArg::Owner)]
-    pub scope: PairScopeArg,
-    /// Pairing code validity in seconds (1..=3600; default 300).
-    #[arg(long, default_value_t = DEFAULT_PAIR_TTL_SECS, value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub ttl: u64,
+    /// List paired devices (active and revoked).
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "revoke",
+            "revoke_all",
+            "read_only",
+            "cloud_bootstrap",
+            "regenerate",
+            "add_device",
+        ]
+    )]
+    pub list: bool,
+    /// Revoke one paired device by ID (e.g. `dev_...`).
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = [
+            "list",
+            "revoke_all",
+            "read_only",
+            "cloud_bootstrap",
+            "regenerate",
+            "add_device",
+        ]
+    )]
+    pub revoke: Option<String>,
+    /// Revoke every currently active paired device.
+    #[arg(
+        long = "revoke-all",
+        conflicts_with_all = [
+            "list",
+            "revoke",
+            "read_only",
+            "cloud_bootstrap",
+            "regenerate",
+            "add_device",
+        ]
+    )]
+    pub revoke_all: bool,
+    /// Grant read-only access instead of owner access.
+    #[arg(long = "read-only", conflicts_with = "cloud_bootstrap")]
+    pub read_only: bool,
+    /// Pairing code validity in seconds (1..=3600; default 300, or 900 for cloud bootstrap).
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub ttl: Option<u64>,
     /// Optional friendly label for the paired device (e.g. "iPhone").
     #[arg(long, value_name = "NAME")]
     pub label: Option<String>,
@@ -143,85 +164,15 @@ pub struct PairArgs {
     /// Open the local loopback `/pair` page in a desktop browser (never passes secrets in argv or query strings).
     #[arg(long)]
     pub open: bool,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
-}
-
-impl Default for PairArgs {
-    fn default() -> Self {
-        Self {
-            command: None,
-            scope: PairScopeArg::Owner,
-            ttl: DEFAULT_PAIR_TTL_SECS,
-            label: None,
-            url: None,
-            native_qr: false,
-            qr: false,
-            no_qr: false,
-            no_wait: false,
-            open: false,
-            json: false,
-        }
-    }
-}
-
-#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
-pub enum PairSubcommand {
-    /// Mint a single-use pairing offer (or a 256-bit 15-minute Mode B `--cloud-bootstrap` URL).
-    Create {
-        /// Mint a 256-bit, single-use Mode B cloud bootstrap pairing URL (TTL clamped to 60..=900s).
-        #[arg(long = "cloud-bootstrap")]
-        cloud_bootstrap: bool,
-        /// Pairing offer validity in seconds (default 900 for `--cloud-bootstrap`, clamped to 60..=900).
-        #[arg(long)]
-        ttl: Option<u64>,
-        /// Permit minting when an active owner device already exists in `<auth_dir>/devices.db`.
-        #[arg(long = "add-device")]
-        add_device: bool,
-        /// Optional canonical `https://<host>` public URL override for `--cloud-bootstrap`.
-        #[arg(long, value_name = "HTTPS_URL")]
-        url: Option<String>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Atomically burn any prior Mode B cloud bootstrap offer and mint a fresh 256-bit 15-minute URL.
-    Regenerate {
-        /// Regenerate the single-use Mode B cloud bootstrap pairing token (required).
-        #[arg(long = "cloud-bootstrap", required = true)]
-        cloud_bootstrap: bool,
-        /// Pairing token validity in seconds (clamped to 60..=900; default 900).
-        #[arg(long, default_value_t = CLOUD_BOOTSTRAP_PAIR_TTL_SECS)]
-        ttl: u64,
-        /// Explicitly authorize adding another owner device when an owner is already paired.
-        #[arg(long = "add-device")]
-        add_device: bool,
-        /// Optional canonical `https://<host>` public URL override.
-        #[arg(long, value_name = "HTTPS_URL")]
-        url: Option<String>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// List paired devices (active and revoked) from `<auth_dir>/devices.db`.
-    List {
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Revoke one paired device by ID or all active paired devices (`--all`).
-    Revoke {
-        /// Device ID to revoke (e.g. `dev_...`).
-        #[arg(value_name = "DEVICE_ID", required_unless_present = "all", conflicts_with = "all")]
-        device_id: Option<String>,
-        /// Revoke every currently active paired device.
-        #[arg(long, conflicts_with = "device_id")]
-        all: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Mint a 256-bit, single-use Mode B cloud bootstrap pairing URL (TTL clamped to 60..=900s).
+    #[arg(long = "cloud-bootstrap", hide = true)]
+    pub cloud_bootstrap: bool,
+    /// Atomically burn any prior Mode B cloud bootstrap offer and mint a fresh URL.
+    #[arg(long, hide = true, requires = "cloud_bootstrap")]
+    pub regenerate: bool,
+    /// Permit minting a cloud bootstrap offer when an active owner device already exists.
+    #[arg(long = "add-device", hide = true, requires = "cloud_bootstrap")]
+    pub add_device: bool,
 }
 
 /// Resolves all candidate on-disk SQLite store paths so `auth_dir` containment stays fail-closed.
@@ -871,8 +822,8 @@ fn create_and_render_pairing_with_caps(
         config_path: cfg_path,
         store_paths,
         principal: effective_principal,
-        scope: args.scope.into(),
-        ttl_secs: args.ttl,
+        scope: if args.read_only { PairScope::ReadOnly } else { PairScope::Owner },
+        ttl_secs: args.ttl.unwrap_or(DEFAULT_PAIR_TTL_SECS),
         label: args.label.clone(),
         base_url_override: validated_override,
     })?;
@@ -1051,7 +1002,7 @@ pub(crate) fn format_pair_wait_outcome(pairing_id: &str, outcome: &PairWaitOutco
             "Pairing offer is no longer present. Run 'imp pair' for a fresh code.".to_string()
         }
         PairWaitOutcome::Cancelled => {
-            "\nStopped waiting. The pairing code remains valid until it expires (run 'imp pair list' to check)."
+            "\nStopped waiting. The pairing code remains valid until it expires (run 'imp pair --list' to check)."
                 .to_string()
         }
     }
@@ -1530,7 +1481,7 @@ fn print_cloud_bootstrap_output(
 }
 
 /// Async entrypoint for `imp pair` that additionally runs the live TTY redemption wait loop
-/// for standard `imp pair` / `imp pair create` offers (unless `--no-wait` or `--json`).
+/// for standard `imp pair` offers (unless `--no-wait` or `--json`).
 pub async fn run_pair_command_typed_async(
     args: &PairArgs,
     cfg: Option<&Path>,
@@ -1539,73 +1490,35 @@ pub async fn run_pair_command_typed_async(
     fmt: OutputFormat,
     ui: Option<&dyn UiBackend>,
 ) -> Result<(), PairCliError> {
-    match &args.command {
-        None => {
-            let Some(ui_backend) = ui else {
-                return Err(PairCliError::plain(
-                    "UI backend is not attached; device pairing requires a UiBackend (run via the `imp` binary)",
-                ));
-            };
-            let as_json = args.json || fmt == OutputFormat::Json;
-            create_render_and_maybe_wait_pairing(
-                ui_backend,
-                PairRenderOpts {
-                    cfg,
-                    store,
-                    principal,
-                    args,
-                    base_url_override: args.url.clone(),
-                    tailnet_name: None,
-                    as_json,
-                },
-            )
-            .await
-            .map_err(PairCliError::plain)?;
-            Ok(())
-        }
-        Some(PairSubcommand::Create {
-            cloud_bootstrap: false,
-            ttl,
-            add_device: _,
-            url,
-            json,
-        }) => {
-            let Some(ui_backend) = ui else {
-                return Err(PairCliError::plain(
-                    "UI backend is not attached; device pairing requires a UiBackend (run via the `imp` binary)",
-                ));
-            };
-            let as_json = *json || args.json || fmt == OutputFormat::Json;
-            let mut eff = args.clone();
-            if let Some(t) = *ttl {
-                if !(1..=3600).contains(&t) {
-                    return Err(PairCliError::new(
-                        1,
-                        "E_VALIDATION",
-                        "ttl must be between 1 and 3600 seconds",
-                        as_json,
-                    ));
-                }
-                eff.ttl = t;
-            }
-            create_render_and_maybe_wait_pairing(
-                ui_backend,
-                PairRenderOpts {
-                    cfg,
-                    store,
-                    principal,
-                    args: &eff,
-                    base_url_override: url.clone().or_else(|| args.url.clone()),
-                    tailnet_name: None,
-                    as_json,
-                },
-            )
-            .await
-            .map_err(PairCliError::plain)?;
-            Ok(())
-        }
-        _ => run_pair_command_typed(args, cfg, store, principal, fmt, ui),
+    if !args.list
+        && args.revoke.is_none()
+        && !args.revoke_all
+        && !args.cloud_bootstrap
+        && !args.regenerate
+    {
+        let Some(ui_backend) = ui else {
+            return Err(PairCliError::plain(
+                "UI backend is not attached; device pairing requires a UiBackend (run via the `imp` binary)",
+            ));
+        };
+        let as_json = fmt == OutputFormat::Json;
+        create_render_and_maybe_wait_pairing(
+            ui_backend,
+            PairRenderOpts {
+                cfg,
+                store,
+                principal,
+                args,
+                base_url_override: args.url.clone(),
+                tailnet_name: None,
+                as_json,
+            },
+        )
+        .await
+        .map_err(PairCliError::plain)?;
+        return Ok(());
     }
+    run_pair_command_typed(args, cfg, store, principal, fmt, ui)
 }
 
 pub fn run_pair_command(
@@ -1629,81 +1542,38 @@ pub fn run_pair_command_typed(
 ) -> Result<(), PairCliError> {
     let cfg_path = resolve_config_path(cfg);
     let store_paths = collect_store_paths(cfg, store);
+    let as_json = fmt == OutputFormat::Json;
 
-    match &args.command {
-        Some(PairSubcommand::Create {
-            cloud_bootstrap: true,
-            ttl,
-            add_device,
-            url,
-            json,
-        }) => {
-            let as_json = *json || args.json || fmt == OutputFormat::Json;
-            if args.scope != PairScopeArg::Owner {
-                return Err(PairCliError::new(
-                    1,
-                    "E_VALIDATION",
-                    "--cloud-bootstrap always pairs an owner device; omit non-owner --scope",
-                    as_json,
-                ));
-            }
-            let ttl_secs = ttl.unwrap_or(CLOUD_BOOTSTRAP_PAIR_TTL_SECS);
-            let (out, base_url) = issue_cloud_bootstrap_offer(CloudBootstrapCliOpts {
-                cfg_path: cfg_path.as_deref(),
-                store_paths: &store_paths,
-                principal,
-                label: args.label.clone(),
-                ttl_secs,
-                allow_add_device: *add_device,
-                url_override: url.as_deref().or(args.url.as_deref()),
-                regenerate: false,
-                as_json,
-            })?;
-            return print_cloud_bootstrap_output(out, &base_url, as_json);
-        }
-        Some(PairSubcommand::Regenerate {
-            cloud_bootstrap: true,
-            ttl,
-            add_device,
-            url,
-            json,
-        }) => {
-            let as_json = *json || args.json || fmt == OutputFormat::Json;
-            if args.scope != PairScopeArg::Owner {
-                return Err(PairCliError::new(
-                    1,
-                    "E_VALIDATION",
-                    "--cloud-bootstrap always pairs an owner device; omit non-owner --scope",
-                    as_json,
-                ));
-            }
-            let (out, base_url) = issue_cloud_bootstrap_offer(CloudBootstrapCliOpts {
-                cfg_path: cfg_path.as_deref(),
-                store_paths: &store_paths,
-                principal,
-                label: args.label.clone(),
-                ttl_secs: *ttl,
-                allow_add_device: *add_device,
-                url_override: url.as_deref().or(args.url.as_deref()),
-                regenerate: true,
-                as_json,
-            })?;
-            return print_cloud_bootstrap_output(out, &base_url, as_json);
-        }
-        Some(PairSubcommand::Regenerate {
-            cloud_bootstrap: false,
-            json,
-            ..
-        }) => {
-            let as_json = *json || args.json || fmt == OutputFormat::Json;
+    if args.regenerate && !args.cloud_bootstrap {
+        return Err(PairCliError::new(
+            1,
+            "E_VALIDATION",
+            "'imp pair --regenerate' requires --cloud-bootstrap",
+            as_json,
+        ));
+    }
+    if args.cloud_bootstrap {
+        if args.read_only {
             return Err(PairCliError::new(
                 1,
                 "E_VALIDATION",
-                "'imp pair regenerate' requires --cloud-bootstrap",
+                "--cloud-bootstrap always pairs an owner device; omit --read-only",
                 as_json,
             ));
         }
-        _ => {}
+        let ttl_secs = args.ttl.unwrap_or(CLOUD_BOOTSTRAP_PAIR_TTL_SECS);
+        let (out, base_url) = issue_cloud_bootstrap_offer(CloudBootstrapCliOpts {
+            cfg_path: cfg_path.as_deref(),
+            store_paths: &store_paths,
+            principal,
+            label: args.label.clone(),
+            ttl_secs,
+            allow_add_device: args.add_device,
+            url_override: args.url.as_deref(),
+            regenerate: args.regenerate,
+            as_json,
+        })?;
+        return print_cloud_bootstrap_output(out, &base_url, as_json);
     }
 
     let Some(ui_backend) = ui else {
@@ -1712,160 +1582,115 @@ pub fn run_pair_command_typed(
         ));
     };
 
-    match &args.command {
-        None => {
-            let as_json = args.json || fmt == OutputFormat::Json;
-            create_and_render_pairing(
-                ui_backend,
-                PairRenderOpts {
-                    cfg,
-                    store,
-                    principal,
-                    args,
-                    base_url_override: args.url.clone(),
-                    tailnet_name: None,
-                    as_json,
-                },
-            )
+    if args.list {
+        let devices = ui_backend
+            .pair_list(cfg_path.as_deref(), &store_paths)
             .map_err(PairCliError::plain)?;
-            Ok(())
+        if as_json {
+            let payload = json!({ "ok": true, "devices": devices });
+            super::style::print_json(&payload).map_err(PairCliError::plain)?;
+            return Ok(());
         }
-        Some(PairSubcommand::Create {
-            cloud_bootstrap: false,
-            ttl,
-            add_device: _,
-            url,
-            json,
-        }) => {
-            let as_json = *json || args.json || fmt == OutputFormat::Json;
-            let mut eff = args.clone();
-            if let Some(t) = *ttl {
-                if !(1..=3600).contains(&t) {
-                    return Err(PairCliError::new(
-                        1,
-                        "E_VALIDATION",
-                        "ttl must be between 1 and 3600 seconds",
-                        as_json,
-                    ));
-                }
-                eff.ttl = t;
-            }
-            create_and_render_pairing(
-                ui_backend,
-                PairRenderOpts {
-                    cfg,
-                    store,
-                    principal,
-                    args: &eff,
-                    base_url_override: url.clone().or_else(|| args.url.clone()),
-                    tailnet_name: None,
-                    as_json,
-                },
-            )
-            .map_err(PairCliError::plain)?;
-            Ok(())
+        let t = super::style::Theme::stdout();
+        if devices.is_empty() {
+            println!("{}", t.dim("No paired devices found."));
+            return Ok(());
         }
-        Some(PairSubcommand::Create {
-            cloud_bootstrap: true,
-            ..
-        })
-        | Some(PairSubcommand::Regenerate { .. }) => unreachable!("handled above"),
-        Some(PairSubcommand::List { json }) => {
-            let as_json = *json || args.json || fmt == OutputFormat::Json;
-            let devices = ui_backend
-                .pair_list(cfg_path.as_deref(), &store_paths)
-                .map_err(PairCliError::plain)?;
-            if as_json {
-                let payload = json!({ "ok": true, "devices": devices });
-                super::style::print_json(&payload).map_err(PairCliError::plain)?;
-                return Ok(());
-            }
-            let t = super::style::Theme::stdout();
-            if devices.is_empty() {
-                println!("{}", t.dim("No paired devices found."));
-                return Ok(());
-            }
+        if t.is_human() {
+            println!("{}", t.header("Paired devices", Some(&format!("{}", devices.len()))));
+        }
+        for dev in &devices {
+            let revoked = dev.revoked_at_ms.is_some();
+            let status = if revoked { "revoked" } else { "active" };
+            let scopes: Vec<&str> = dev.scopes.iter().map(|s| s.as_str()).collect();
+            let platform = dev.platform.as_deref().unwrap_or("-");
+            let ts_login = dev
+                .tailscale_login
+                .as_deref()
+                .map(|l| format!(" ts={l}"))
+                .unwrap_or_default();
             if t.is_human() {
-                println!("{}", t.header("Paired devices", Some(&format!("{}", devices.len()))));
+                let g = t.glyphs();
+                let mark = if revoked { t.dim(g.dot) } else { t.ok(g.ok) };
+                let st_pad = format!("{status:<7}");
+                let st = if revoked { t.dim(&st_pad) } else { t.ok(&st_pad) };
+                println!(
+                    "  {mark} {}  {st}  {}  {}  {}{}",
+                    t.code(&dev.device_id),
+                    t.accent(&format!("{:<9}", scopes.join(","))),
+                    t.dim(&format!("{platform:<12}")),
+                    t.bold(&dev.label),
+                    t.dim(&ts_login)
+                );
+            } else {
+                println!(
+                    "{}  {:<7}  {:<9}  {:<12}  {}{}",
+                    dev.device_id,
+                    status,
+                    scopes.join(","),
+                    platform,
+                    dev.label,
+                    ts_login
+                );
             }
-            for dev in &devices {
-                let revoked = dev.revoked_at_ms.is_some();
-                let status = if revoked { "revoked" } else { "active" };
-                let scopes: Vec<&str> = dev.scopes.iter().map(|s| s.as_str()).collect();
-                let platform = dev.platform.as_deref().unwrap_or("-");
-                let ts_login = dev
-                    .tailscale_login
-                    .as_deref()
-                    .map(|l| format!(" ts={l}"))
-                    .unwrap_or_default();
-                if t.is_human() {
-                    let g = t.glyphs();
-                    let mark = if revoked { t.dim(g.dot) } else { t.ok(g.ok) };
-                    let st_pad = format!("{status:<7}");
-                    let st = if revoked { t.dim(&st_pad) } else { t.ok(&st_pad) };
-                    println!(
-                        "  {mark} {}  {st}  {}  {}  {}{}",
-                        t.code(&dev.device_id),
-                        t.accent(&format!("{:<9}", scopes.join(","))),
-                        t.dim(&format!("{platform:<12}")),
-                        t.bold(&dev.label),
-                        t.dim(&ts_login)
-                    );
-                } else {
-                    println!(
-                        "{}  {:<7}  {:<9}  {:<12}  {}{}",
-                        dev.device_id,
-                        status,
-                        scopes.join(","),
-                        platform,
-                        dev.label,
-                        ts_login
-                    );
-                }
-            }
-            Ok(())
         }
-        Some(PairSubcommand::Revoke { device_id, all, json }) => {
-            let as_json = *json || args.json || fmt == OutputFormat::Json;
-            let res = ui_backend
-                .pair_revoke(
-                    cfg_path.as_deref(),
-                    &store_paths,
-                    device_id.as_deref(),
-                    *all,
-                )
-                .map_err(PairCliError::plain)?;
-            if as_json {
-                let payload = json!({
-                    "ok": true,
-                    "device_id": res.device_id,
-                    "all": res.all,
-                    "already_revoked": res.already_revoked,
-                    "revoked_count": res.revoked_count,
-                });
-                super::style::print_json(&payload).map_err(PairCliError::plain)?;
-                return Ok(());
-            }
-            let t = super::style::Theme::stdout();
-            if res.all {
-                if res.revoked_count == 0 {
-                    println!("{}", t.dim("No active paired devices to revoke."));
-                } else {
-                    println!(
-                        "{}",
-                        t.ok_line(&format!("Revoked {} active paired device(s).", res.revoked_count))
-                    );
-                }
-            } else if let Some(ref id) = res.device_id {
-                if res.already_revoked {
-                    println!("{}", t.dim(&format!("Device {id} was already revoked.")));
-                } else {
-                    println!("{}", t.ok_line(&format!("Revoked device {}.", t.code(id))));
-                }
-            }
-            Ok(())
-        }
+        return Ok(());
     }
+
+    if args.revoke.is_some() || args.revoke_all {
+        let res = ui_backend
+            .pair_revoke(
+                cfg_path.as_deref(),
+                &store_paths,
+                args.revoke.as_deref(),
+                args.revoke_all,
+            )
+            .map_err(PairCliError::plain)?;
+        if as_json {
+            let payload = json!({
+                "ok": true,
+                "device_id": res.device_id,
+                "all": res.all,
+                "already_revoked": res.already_revoked,
+                "revoked_count": res.revoked_count,
+            });
+            super::style::print_json(&payload).map_err(PairCliError::plain)?;
+            return Ok(());
+        }
+        let t = super::style::Theme::stdout();
+        if res.all {
+            if res.revoked_count == 0 {
+                println!("{}", t.dim("No active paired devices to revoke."));
+            } else {
+                println!(
+                    "{}",
+                    t.ok_line(&format!("Revoked {} active paired device(s).", res.revoked_count))
+                );
+            }
+        } else if let Some(ref id) = res.device_id {
+            if res.already_revoked {
+                println!("{}", t.dim(&format!("Device {id} was already revoked.")));
+            } else {
+                println!("{}", t.ok_line(&format!("Revoked device {}.", t.code(id))));
+            }
+        }
+        return Ok(());
+    }
+
+    create_and_render_pairing(
+        ui_backend,
+        PairRenderOpts {
+            cfg,
+            store,
+            principal,
+            args,
+            base_url_override: args.url.clone(),
+            tailnet_name: None,
+            as_json,
+        },
+    )
+    .map_err(PairCliError::plain)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1881,36 +1706,27 @@ mod tests {
 
     #[test]
     fn cloud_bootstrap_cli_flags_and_regeneration_contract() {
-        // Clap parses both `imp pair create --cloud-bootstrap` and
-        // `imp pair regenerate --cloud-bootstrap`, and rejects bare `regenerate`.
-        let create_cli = AgentCli::try_parse_from([
-            "imp",
-            "pair",
-            "create",
-            "--cloud-bootstrap",
-            "--ttl",
-            "900",
-        ])
-        .expect("parse imp pair create --cloud-bootstrap");
+        // Clap parses both `imp pair --cloud-bootstrap` and
+        // `imp pair --cloud-bootstrap --regenerate`, and rejects bare `--regenerate`
+        // as well as removed `pair {create,regenerate}` subcommands.
+        let create_cli =
+            AgentCli::try_parse_from(["imp", "pair", "--cloud-bootstrap", "--ttl", "900"])
+                .expect("parse imp pair --cloud-bootstrap");
         assert_eq!(
             create_cli.command,
             Some(EngineCommand::Pair(PairArgs {
-                command: Some(PairSubcommand::Create {
-                    cloud_bootstrap: true,
-                    ttl: Some(900),
-                    add_device: false,
-                    url: None,
-                    json: false,
-                }),
+                cloud_bootstrap: true,
+                ttl: Some(900),
                 ..PairArgs::default()
             }))
         );
+        assert!(!create_cli.opts.json);
 
         let regen_cli = AgentCli::try_parse_from([
             "imp",
             "pair",
-            "regenerate",
             "--cloud-bootstrap",
+            "--regenerate",
             "--ttl",
             "1800",
             "--add-device",
@@ -1918,20 +1734,21 @@ mod tests {
             "https://imp.example.com",
             "--json",
         ])
-        .expect("parse imp pair regenerate --cloud-bootstrap");
+        .expect("parse imp pair --cloud-bootstrap --regenerate");
         assert_eq!(
             regen_cli.command,
             Some(EngineCommand::Pair(PairArgs {
-                command: Some(PairSubcommand::Regenerate {
-                    cloud_bootstrap: true,
-                    ttl: 1800,
-                    add_device: true,
-                    url: Some("https://imp.example.com".into()),
-                    json: true,
-                }),
+                cloud_bootstrap: true,
+                regenerate: true,
+                ttl: Some(1800),
+                add_device: true,
+                url: Some("https://imp.example.com".into()),
                 ..PairArgs::default()
             }))
         );
+        assert!(regen_cli.opts.json);
+        assert!(AgentCli::try_parse_from(["imp", "pair", "--regenerate"]).is_err());
+        assert!(AgentCli::try_parse_from(["imp", "pair", "create"]).is_err());
         assert!(AgentCli::try_parse_from(["imp", "pair", "regenerate"]).is_err());
 
         // End-to-end offline mint + TTL clamp + zero-raw-token storage + exit-4 owner guard.
@@ -2030,13 +1847,9 @@ mod tests {
             .expect("pair owner device");
 
         let regen_args = PairArgs {
-            command: Some(PairSubcommand::Regenerate {
-                cloud_bootstrap: true,
-                ttl: 900,
-                add_device: false,
-                url: None,
-                json: true,
-            }),
+            cloud_bootstrap: true,
+            regenerate: true,
+            ttl: Some(900),
             ..PairArgs::default()
         };
         let paired_err = run_pair_command_typed(
@@ -2044,7 +1857,7 @@ mod tests {
             Some(&cfg_path),
             Some(&store_path),
             None,
-            OutputFormat::Text,
+            OutputFormat::Json,
             None,
         )
         .expect_err("must refuse owner takeover");

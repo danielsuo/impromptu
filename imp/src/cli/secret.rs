@@ -1,8 +1,7 @@
 //! CLI commands for platform-wide secure secrets and `plugin.toml [setup]` readiness:
 //! - `imp secret {set, delete, list}` (hidden TTY prompt or `--stdin` ONLY — never `--value` argv!)
-//! - `imp pkg status [<ID>] [--json]`
-//! - `imp pkg setup <ID> [--install|--uninstall <BIN>] [--verify [--key <SECRET_KEY>]] [--recipe <ID>] [--force] [--dry-run] [--yes] [--json]`
-//! - `imp doctor [--plugin <ID>] [--strict] [--json]`
+//! - `imp pkg setup <ID> [--install|--uninstall <BIN>] [--verify [--key <SECRET_KEY>]] [--recipe <ID>] [--force] [--dry-run] [--yes]`
+//! - `imp doctor [--plugin <ID>] [--strict]` (hidden; see `imp status --check`)
 
 use super::OutputFormat;
 use super::plugin::target_config_path;
@@ -37,68 +36,57 @@ const MAX_STDIN_SECRET_BYTES: u64 = 64 * 1024;
 /// so secrets never appear in `argv`, `/proc/<pid>/cmdline`, shell history, or `ps` output.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum SecretCommand {
-    /// Store or rotate a secret via hidden TTY prompt or `--stdin` (never via CLI argv), or grant
-    /// an existing global secret to `--plugin` (`--grant`).
+    /// Store or rotate a secret via hidden prompt or `--stdin`, or grant a global secret to `--pkg`.
     Set {
         /// Secret key name (e.g. `ANTHROPIC_API_KEY`, matching `^[A-Z][A-Z0-9_]{1,63}$`).
         key: String,
-        /// Scope the secret to a single plugin (recommended default when installing plugin keys).
-        #[arg(long)]
-        plugin: Option<String>,
-        /// Store in global scope (cross-plugin access still requires an explicit `--grant`).
+        /// Scope the secret to a single package (recommended for package API keys).
+        #[arg(long = "pkg", value_name = "NAME")]
+        pkg: Option<String>,
+        /// Store in global scope (sharing with another package requires `--grant`).
         #[arg(long)]
         global: bool,
-        /// Record a `DoorClass::OneWay` cross-plugin grant allowing `--plugin` to read an existing
-        /// global secret instead of writing a new value.
+        /// Allow `--pkg` to read an existing global secret instead of writing a new value (requires confirmation).
         #[arg(long)]
         grant: bool,
-        /// Read the secret value from standard input (trailing CR/LF trimmed) instead of TTY prompt.
+        /// Read the secret value from standard input (trailing CR/LF trimmed) instead of prompting.
         #[arg(long)]
         stdin: bool,
-        /// Confirm a `DoorClass::OneWay` cross-plugin `--grant` non-interactively.
+        /// Confirm a cross-package `--grant` without prompting.
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Emit machine-readable JSON metadata (never contains secret plaintext).
-        #[arg(long)]
-        json: bool,
     },
-    /// Delete a stored secret (or revoke a plugin's cross-plugin grant) in one step.
+    /// Delete a stored secret or revoke a package's access grant.
     Delete {
         /// Secret key name (e.g. `ANTHROPIC_API_KEY`).
         key: String,
-        /// Plugin scope to delete (and revoke global grant for). Omit or pass `--global` for global.
-        #[arg(long)]
-        plugin: Option<String>,
+        /// Package scope to delete (and revoke global grant for). Omit or pass `--global` for global.
+        #[arg(long = "pkg", value_name = "NAME")]
+        pkg: Option<String>,
         /// Delete the global-scoped entry for `key`.
-        #[arg(long, conflicts_with = "plugin")]
+        #[arg(long, conflicts_with = "pkg")]
         global: bool,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
-    /// List stored secret metadata (key, scope, backend, irreversible fingerprint — never values).
+    /// List stored secret metadata (key, scope, backend, fingerprint — never values).
     List {
-        /// Optional plugin filter (shows plugin-scoped and granted global entries for that plugin).
-        #[arg(long)]
-        plugin: Option<String>,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
+        /// Filter to secrets scoped or granted to a single package.
+        #[arg(long = "pkg", value_name = "NAME")]
+        pkg: Option<String>,
     },
 }
 
-/// Options for `imp plugin setup <target>`.
+/// Options for `imp pkg setup <target>`.
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct PluginSetupCliArgs {
-    /// Plugin ID (installed/configured) or path to a plugin directory / `plugin.toml`.
+    /// Package ID (installed/configured) or path to a package directory / `plugin.toml`.
     pub target: String,
-    /// Install a specific declared `[[setup.requires_binaries]]` binary (`DoorClass::OneWay`).
+    /// Install a declared `[[setup.requires_binaries]]` binary (requires confirmation).
     #[arg(long, value_name = "BINARY", conflicts_with = "uninstall")]
     pub install: Option<String>,
-    /// Uninstall a declared `[[setup.requires_binaries]]` binary (`DoorClass::OneWay`, receipt-checked).
+    /// Uninstall a declared `[[setup.requires_binaries]]` binary (receipt-checked; requires confirmation).
     #[arg(long, value_name = "BINARY", conflicts_with = "install")]
     pub uninstall: Option<String>,
-    /// Run the plugin's declared live connection/credential verification probe (never echoes secrets).
+    /// Run the package's declared live connection/credential verification probe (never echoes secrets).
     #[arg(long, conflicts_with_all = ["install", "uninstall"])]
     pub verify: bool,
     /// Declared `[[setup.secrets]]` key name to verify (requires `--verify`; never a secret value).
@@ -113,12 +101,9 @@ pub struct PluginSetupCliArgs {
     /// Preview planned recipe commands without executing anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// Confirm explicit `DoorClass::OneWay` install/uninstall action non-interactively.
+    /// Confirm install or uninstall without prompting.
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 /// Options for `imp doctor`.
@@ -131,9 +116,6 @@ pub struct DoctorArgs {
     /// secret-store permission/integrity errors, which always exit non-zero).
     #[arg(long)]
     pub strict: bool,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 fn read_secret_stdin() -> Result<SecretInput, String> {
@@ -162,15 +144,68 @@ fn read_secret_stdin() -> Result<SecretInput, String> {
     Ok(buf)
 }
 
+/// Prompts on stderr and reads a single secret line from an interactive TTY with terminal echo
+/// disabled via an RAII `termios` guard (always restoring the original mode on return or drop).
+fn prompt_secret_tty(prompt: &str) -> Result<SecretInput, String> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err(
+            "stdin is not a TTY; pipe the secret via `--stdin` (never pass secrets in CLI argv)"
+                .into(),
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = prompt;
+        Err("interactive hidden TTY prompt requires Unix termios; use `--stdin`".into())
+    }
+    #[cfg(unix)]
+    {
+        use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
+        use std::os::fd::AsFd;
+
+        struct NoEchoGuard(Termios);
+        impl Drop for NoEchoGuard {
+            fn drop(&mut self) {
+                let _ = tcsetattr(std::io::stdin().as_fd(), SetArg::TCSANOW, &self.0);
+            }
+        }
+
+        let mut stderr = std::io::stderr().lock();
+        write!(stderr, "{prompt}").map_err(|e| e.to_string())?;
+        stderr.flush().map_err(|e| e.to_string())?;
+        drop(stderr);
+
+        let orig = tcgetattr(stdin.as_fd())
+            .map_err(|e| format!("read terminal settings: {e}"))?;
+        let mut next = orig.clone();
+        next.local_flags.remove(LocalFlags::ECHO);
+        next.local_flags.insert(LocalFlags::ECHONL);
+        tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &next)
+            .map_err(|e| format!("disable terminal echo: {e}"))?;
+        let _guard = NoEchoGuard(orig);
+
+        let mut buf = SecretInput::new(String::new());
+        stdin
+            .lock()
+            .read_line(&mut buf)
+            .map_err(|e| format!("read secret from TTY: {e}"))?;
+        while buf.ends_with('\n') || buf.ends_with('\r') {
+            buf.pop();
+        }
+        Ok(buf)
+    }
+}
+
 fn read_secret_interactive_or_stdin(key: &str, plugin: Option<&str>, from_stdin: bool) -> Result<SecretInput, String> {
     let buf = if from_stdin {
         read_secret_stdin()?
     } else {
         let prompt = match plugin {
-            Some(p) => format!("Enter secret {key} (for plugin '{p}'): "),
+            Some(p) => format!("Enter secret {key} (for package '{p}'): "),
             None => format!("Enter secret {key} (global): "),
         };
-        crate::repl::prompt_secret_tty(&prompt)?
+        prompt_secret_tty(&prompt)?
     };
     if buf.trim().is_empty() {
         return Err(format!("secret '{key}' must not be empty"));
@@ -220,8 +255,8 @@ pub fn run_secret_command(
 ) -> Result<(), String> {
     let store = SecretStore::default_host();
     match cmd {
-        SecretCommand::Set { key, plugin, global, grant, stdin, yes, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+        SecretCommand::Set { key, pkg: plugin, global, grant, stdin, yes } => {
+            let as_json = fmt == OutputFormat::Json;
             let key = validate_secret_key(key)?;
             let mut format_warning = None;
             let meta = if *grant {
@@ -230,7 +265,7 @@ pub fn run_secret_command(
                 }
                 let target_plugin = plugin
                     .as_deref()
-                    .ok_or_else(|| "--grant requires --plugin <id>".to_string())?;
+                    .ok_or_else(|| "--grant requires --pkg <name>".to_string())?;
                 let confirmed = confirm_one_way_tty(
                     &format!(
                         "[One-Way] Grant plugin '{target_plugin}' access to global secret '{key}'?"
@@ -280,8 +315,8 @@ pub fn run_secret_command(
             }
             Ok(())
         }
-        SecretCommand::Delete { key, plugin, global: _, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+        SecretCommand::Delete { key, pkg: plugin, global: _ } => {
+            let as_json = fmt == OutputFormat::Json;
             let key = validate_secret_key(key)?;
             let (deleted, scope_str) = if let Some(p) = plugin.as_deref() {
                 let local = store.delete_secret(&key, &SecretScope::Plugin(p.to_string()))?;
@@ -300,8 +335,8 @@ pub fn run_secret_command(
             }
             Ok(())
         }
-        SecretCommand::List { plugin, json } => {
-            let as_json = *json || fmt == OutputFormat::Json;
+        SecretCommand::List { pkg: plugin } => {
+            let as_json = fmt == OutputFormat::Json;
             let mut items = store.list_secrets()?;
             if let Some(p) = plugin.as_deref() {
                 items.retain(|m| match &m.scope {
@@ -450,57 +485,6 @@ fn resolve_target_plugin(target: &str, cfg: Option<&Path>) -> Result<(PluginSpec
         .ok_or_else(|| format!("plugin '{target}' not found in config or installed plugins"))
 }
 
-/// `imp plugin status [<target>] [--json]`.
-pub fn cmd_plugin_status(
-    target: Option<&str>,
-    cfg: Option<&Path>,
-    as_json: bool,
-) -> Result<(), String> {
-    let secret_store = SecretStore::default_host();
-    let probe = HostSetupProbe::default();
-    let reports: Vec<PluginSetupReport> = if let Some(t) = target {
-        let (spec, enabled) = resolve_target_plugin(t, cfg)?;
-        vec![evaluate_plugin_setup(&spec, enabled, &secret_store, &probe)]
-    } else {
-        discover_plugins_for_setup(cfg)?
-            .into_iter()
-            .map(|(spec, enabled)| evaluate_plugin_setup(&spec, enabled, &secret_store, &probe))
-            .collect()
-    };
-
-    if as_json {
-        let out = json!({
-            "plugins": reports,
-            "secret_store": secret_store.check_health(),
-        });
-        return super::style::print_json(&out);
-    }
-    let t = super::style::Theme::stdout();
-    if reports.is_empty() {
-        println!("{}", t.dim("No plugins configured or installed."));
-        return Ok(());
-    }
-    println!(
-        "{}",
-        t.dim(&format!("{:<22} {:<9} {:<16} SUMMARY", "PLUGIN", "ENABLED", "SETUP"))
-    );
-    for r in &reports {
-        let en = format!("{:<9}", if r.enabled { "yes" } else { "no" });
-        let en_styled = if r.enabled { t.ok(&en) } else { t.dim(&en) };
-        let st_pad = format!("{:<16}", r.state.as_str());
-        let (_, st_styled) = style_setup_state(t, r.state, &st_pad);
-        println!(
-            "{} {en_styled} {st_styled} {}",
-            t.bold(&format!("{:<22}", r.plugin)),
-            redact_secrets(&r.summary)
-        );
-        if let Some(ref next) = r.next_action {
-            println!("  {} {}", t.accent("next:"), redact_secrets(next));
-        }
-    }
-    Ok(())
-}
-
 fn format_recipe_warning(recipe: &SetupRecipeView) -> String {
     let badge = if recipe.uses_shell { " [SHELL WARNING: executes shell interpreter]" } else { "" };
     let label = recipe.label.as_deref().unwrap_or(&recipe.id);
@@ -513,7 +497,7 @@ pub async fn cmd_plugin_setup(
     cfg: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), String> {
-    let as_json = args.json || fmt == OutputFormat::Json;
+    let as_json = fmt == OutputFormat::Json;
     let (spec, enabled) = resolve_target_plugin(&args.target, cfg)?;
     let secret_store = SecretStore::default_host();
     let probe = HostSetupProbe::default();
@@ -964,7 +948,7 @@ pub fn run_doctor_command(
     cfg: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), String> {
-    let as_json = args.json || fmt == OutputFormat::Json;
+    let as_json = fmt == OutputFormat::Json;
     let report = collect_doctor_report(args.plugin.as_deref(), cfg, !as_json)?;
     if as_json {
         super::style::print_json(&report)?;

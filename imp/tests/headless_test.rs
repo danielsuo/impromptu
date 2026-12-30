@@ -98,12 +98,12 @@ async fn imp_output_schema_inline_and_file_enforces_structured_return_output() {
     let sch_f = write_file(&h.join("out_schema.json"), sch);
 
     for s in [sch, sch_f.to_str().unwrap()] {
-        let out = run_cfg_ok(h, &st, &cfg, "json", &["--output-schema", s, "run", "-p", "give"]);
+        let out = run_cfg_ok(h, &st, &cfg, "json", &["run", "--output-schema", s, "-p", "give"]);
         let r = parse_run_outcome(&out.stdout);
         assert!(r.ok && r.output == Some(json!({"answer": 42, "tag": "verified"})));
     }
     let s = format!(
-        "--config {} --output-format=json --output-schema {sch} run -p skip-return",
+        "--config {} --output-format=json run --output-schema {sch} -p skip-return",
         cfg.display()
     );
     let bad = agent_cmd(h, &st).args(s.split_whitespace()).output().unwrap();
@@ -155,10 +155,9 @@ async fn imp_emit_target_http_delivers_event_and_emits_json() {
     let (url, tmp) = (format!("http://{addr}/events"), tempfile::tempdir().unwrap());
     let (st, h) = (tmp.path().join("st"), tmp.path().to_path_buf());
     let out = tokio::task::spawn_blocking(move || {
-        run_agent_ok(
-            &h,
-            &st,
-            &[
+        let out = agent_cmd(&h, &st)
+            .env("IMP_TEST_EMIT_TOK", "tok-h")
+            .args([
                 "--output-format=json",
                 "emit",
                 "--kind=external",
@@ -166,9 +165,12 @@ async fn imp_emit_target_http_delivers_event_and_emits_json() {
                 r#"{"source":"cli","text":"4+5"}"#,
                 "--target",
                 &url,
-                "--bearer-token=tok-h",
-            ],
-        )
+                "--bearer-token-env=IMP_TEST_EMIT_TOK",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        out
     })
     .await
     .unwrap();
@@ -266,10 +268,9 @@ async fn imp_emit_target_self_and_delay_ms_work_on_local_and_http_targets() {
     let (h_r, st_r) = (h.to_path_buf(), st.clone());
     let t0 = std::time::Instant::now();
     let http_out = tokio::task::spawn_blocking(move || {
-        run_agent_ok(
-            &h_r,
-            &st_r,
-            &[
+        let out = agent_cmd(&h_r, &st_r)
+            .env("IMP_TEST_EMIT_TOK", "tok-d")
+            .args([
                 "--output-format=json",
                 "emit",
                 "--kind=external",
@@ -277,10 +278,13 @@ async fn imp_emit_target_self_and_delay_ms_work_on_local_and_http_targets() {
                 r#"{"source":"cli","text":"delayed-http"}"#,
                 "--target",
                 &url,
-                "--bearer-token=tok-d",
+                "--bearer-token-env=IMP_TEST_EMIT_TOK",
                 "--delay-ms=60",
-            ],
-        )
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        out
     })
     .await
     .unwrap();
@@ -599,7 +603,7 @@ async fn imp_routes_gemini_provider_through_gemini_plugin_with_thinking_config()
                 &st,
                 &cfg,
                 "json",
-                &["--store", &db_str, "--model", "gemini/gemini-2.5-flash", "run", "-p", "hi"],
+                &["--store", &db_str, "run", "--model", "gemini/gemini-2.5-flash", "-p", "hi"],
             )
         }
     })
@@ -953,11 +957,11 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
                 .args([
                     "--config",
                     &bad_cfg.display().to_string(),
+                    "run",
                     "--model",
                     "gemini/gemini-2.5-flash",
                     "--output-format",
                     "json",
-                    "run",
                     "-p",
                     "hi",
                 ])
@@ -1022,11 +1026,11 @@ async fn imp_gemini_startup_discovers_models_into_store_for_live_lead() {
         &cfg.display().to_string(),
         "--store",
         &db.display().to_string(),
+        "run",
         "--principal",
         "lead",
         "--role",
         "lead",
-        "run",
         "--keep-alive",
     ])
     .stdin(std::process::Stdio::null())
@@ -1077,9 +1081,9 @@ async fn imp_net_ingress_auto_wires_impromptu_net_via_exec_plugins() {
         &cfg.display().to_string(),
         "--store",
         &db.display().to_string(),
+        "run",
         "--principal",
         "net-a",
-        "run",
         "--keep-alive",
     ])
     .stdin(std::process::Stdio::null())

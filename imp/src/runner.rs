@@ -2,7 +2,7 @@
 
 use crate::cli::{EngineCommand, OutputFormat};
 use crate::event_router::{load_net_config, serve_via_net_plugin};
-use crate::{repl, EngineRunOpts};
+use crate::EngineRunOpts;
 use impromptu_core::{lock_or_recover, Context, Event, EventQueue, Func, Output};
 use impromptu_core::plugin::{EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
 use impromptu_core::rpc::{validate_json_schema, RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
@@ -456,7 +456,7 @@ pub async fn dispatch_engine_command(
                 OutputFormat::Json => println!("{}", json!({"ok": true, "status": "idle"})),
                 OutputFormat::Jsonl => println!("{}", json!({"event": "idle", "ok": true})),
                 OutputFormat::Text => println!(
-                    "[{0}] Idle (run '{0} run -p <text>', '{0} repl', or pass --config).",
+                    "[{0}] Idle (run '{0} up' to start, '{0} status' to check health, or '{0} --help').",
                     opts.bin_name
                 ),
             }
@@ -483,7 +483,7 @@ pub async fn dispatch_engine_command(
             targets,
             priority,
             delay_ms,
-            bearer_token: _,
+            bearer_token_env: _,
             stdio,
         } => {
             run_emit_cmd(
@@ -501,25 +501,16 @@ pub async fn dispatch_engine_command(
             )
             .await
         }
-        EngineCommand::Serve { command: None, http, unix, bearer_token } => {
+        EngineCommand::Serve { command: None, http, unix, bearer_token_env } => {
             let mut nc = load_net_config(ctx);
             nc.http_listen = http.or(nc.http_listen);
             nc.unix_listen = unix.map(|u| u.display().to_string()).or(nc.unix_listen);
-            nc.bearer_token = bearer_token.or(nc.bearer_token);
+            let cli_bearer = bearer_token_env
+                .as_deref()
+                .map(|v| crate::cli::read_cli_token_from_env("--bearer-token-env", v))
+                .transpose()?;
+            nc.bearer_token = cli_bearer.or(nc.bearer_token);
             serve_via_net_plugin(ctx, opts.bin_name, nc).await
-        }
-        EngineCommand::Repl => {
-            if opts.output_format != OutputFormat::Text {
-                return Err("repl requires --output-format text".into());
-            }
-            let b = opts.bin_name;
-            println!("[{b}] Interactive REPL started. Type 'exit' or 'quit' to finish.");
-            repl::drive_repl(ctx, |c| Box::pin(async move { c.run().await })).await?;
-            let _ = std::io::Write::write_all(
-                &mut std::io::stdout(),
-                format!("[{b}] Exiting interactive REPL.\n").as_bytes(),
-            );
-            Ok(())
         }
         _ => unreachable!(),
     }

@@ -1,7 +1,7 @@
 # Canonical machine-readable Impromptu Feature Map (OSS-pure).
 #
 # Consumed by Flywheel's first-class `feature_map` intake source
-# (`packages/flywheel/src/feature_map.rs`), `imp flywheel feature-map`, and the
+# (`packages/flywheel/src/feature_map.rs`), `impromptu-flywheel feature-map`, and the
 # advisory `builtin:feature_map_audit` health suite. Downstream stacks may layer
 # additional entries via `--overlay <path>` or `overlay_paths` on the source.
 #
@@ -1234,22 +1234,6 @@ l2_ui = "na"
 l3_e2e = "na"
 
 [[feature]]
-id = "cli.repl"
-title = "imp repl interactive TTY command"
-surface = "cli"
-category = "cli"
-tier = "candidate_cruft"
-status = "implemented"
-priority = 3
-paths = ["imp/src/cli/mod.rs", "imp/src/repl"]
-owner_ref = "imp"
-notes = "Bespoke TTY/vi editor with low usage; candidate to simplify."
-[feature.test_layers]
-l1_unit = ["imp/src/repl/tests.rs", "imp/tests/cli_test.rs"]
-l2_ui = "na"
-l3_e2e = ["imp/tests/headless_replay_test.rs"]
-
-[[feature]]
 id = "cli.up"
 title = "imp up local supervisor command"
 surface = "cli"
@@ -1357,52 +1341,6 @@ l2_ui = "na"
 l3_e2e = ["imp/tests/race_pkg_e2e_test.rs"]
 
 [[feature]]
-id = "cli.install"
-title = "imp install package command"
-surface = "cli"
-category = "cli"
-tier = "core_keep"
-status = "implemented"
-priority = 1
-paths = ["imp/src/cli/plugin.rs"]
-owner_ref = "imp"
-[feature.test_layers]
-l1_unit = ["imp/tests/pkg_test.rs", "imp/tests/cli_plugin_test.rs"]
-l2_ui = "na"
-l3_e2e = ["imp/tests/race_pkg_e2e_test.rs"]
-
-[[feature]]
-id = "cli.uninstall"
-title = "imp uninstall package command"
-surface = "cli"
-category = "cli"
-tier = "core_keep"
-status = "implemented"
-priority = 1
-paths = ["imp/src/cli/plugin.rs"]
-owner_ref = "imp"
-[feature.test_layers]
-l1_unit = ["imp/tests/pkg_test.rs", "imp/tests/cli_plugin_test.rs"]
-l2_ui = "na"
-l3_e2e = "na"
-
-[[feature]]
-id = "cli.init"
-title = "imp init workspace bootstrap command"
-surface = "cli"
-category = "cli"
-tier = "candidate_cruft"
-status = "implemented"
-priority = 3
-paths = ["imp/src/cli/mod.rs"]
-owner_ref = "imp"
-notes = "Overlaps imp setup init; candidate to consolidate."
-[feature.test_layers]
-l1_unit = ["imp/tests/minimal_boot_test.rs", "imp/tests/cli_setup_test.rs"]
-l2_ui = "na"
-l3_e2e = "na"
-
-[[feature]]
 id = "cli.status"
 title = "imp status runtime summary command"
 surface = "cli"
@@ -1506,24 +1444,6 @@ owner_ref = "imp"
 l1_unit = ["imp/tests/cloud_upgrade_test.rs", "imp/tests/supervise_update_test.rs"]
 l2_ui = ["packages/workbench/ui/tests/self_update_u5_cdp.test.ts"]
 l3_e2e = ["imp/tests/self_update_e2e_test.rs"]
-
-[[feature]]
-id = "cli.flywheel"
-title = "imp flywheel forwarded subcommands"
-surface = "cli"
-category = "cli"
-tier = "core_keep"
-status = "implemented"
-priority = 1
-paths = ["imp/src/cli/mod.rs", "packages/flywheel/src/cli.rs"]
-owner_ref = "packages/flywheel"
-notes = "Missing direct imp flywheel end-to-end forwarding tests in imp/tests/."
-[feature.test_layers]
-l1_unit = ["packages/flywheel/tests/health_test.rs", "packages/flywheel/tests/ui_fast_test.rs", "packages/flywheel/tests/ui_lane_test.rs", "packages/flywheel/tests/ecosystem_audit_test.rs"]
-l2_ui = "na"
-l3_e2e = "missing"
-
-# --- Top-level OSS surfaces and GitHub Actions workflows (17) ---
 
 [[feature]]
 id = "oss.core"

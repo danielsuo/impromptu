@@ -422,7 +422,7 @@ impl AcpRuntime {
             report.detail = Some(match cfg.credential_mode {
                 AcpCredentialMode::ApiKey => {
                     "credential_mode = \"api_key\" requires a matching provider API key for an \
-                     installed ACP preset (run `imp secret set <KEY> --plugin acp`)"
+                     installed ACP preset (run `imp secret set <KEY> --pkg acp`)"
                         .into()
                 }
                 AcpCredentialMode::CliLogin | AcpCredentialMode::Subscription => {

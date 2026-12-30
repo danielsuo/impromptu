@@ -82,7 +82,7 @@ param adminPublicKey string = ''
 
 var releaseTag = 'v0.0.1'
 var releaseBaseUrl = 'https://github.com/danielsuo/impromptu/releases'
-var cloudBundleSha256 = '3f70f840a60375c843199aa4ed388b52d0aa302629653bbfda2aadc707751be7'
+var cloudBundleSha256 = '1f6c83a47746f4e30c8827a78d2a8aec61abd8ceec1d85517d060be2bd7a91ee'
 var cloudInitStage0Template = loadTextContent('../cloud-init-stage0.yaml.tmpl')
 
 var adminUsername = 'impadmin'
@@ -450,7 +450,7 @@ resource monthlyBudget 'Microsoft.Consumption/budgets@2023-11-01' = if (hasBudge
 
 output workbenchUrl string = useTailscale
   ? 'https://${tailscaleHostname}.<tailnet>.ts.net'
-  : 'az vm run-command invoke --resource-group ${resourceGroup().name} --name ${vmName} --command-id RunShellScript --scripts "if [ -s /run/impromptu-pairing/pairing_url ]; then cat /run/impromptu-pairing/pairing_url && shred -u /run/impromptu-pairing/pairing_url; else sudo -u imp /var/lib/impromptu/slots/current/bin/imp pair regenerate --cloud-bootstrap --config /var/lib/impromptu/config/config.toml; fi"'
+  : 'az vm run-command invoke --resource-group ${resourceGroup().name} --name ${vmName} --command-id RunShellScript --scripts "if [ -s /run/impromptu-pairing/pairing_url ]; then cat /run/impromptu-pairing/pairing_url && shred -u /run/impromptu-pairing/pairing_url; else sudo -u imp /var/lib/impromptu/slots/current/bin/imp pair --cloud-bootstrap --regenerate --config /var/lib/impromptu/config/config.toml; fi"'
 
 output connectMode string = connectMode
 

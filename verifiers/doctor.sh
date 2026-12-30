@@ -2153,7 +2153,7 @@ if not ui_only:
                 leaked.append("impromptu_store::sqlite")
             if leaked:
                 add_finding("boundary-imp-plugins", rel, f"linked 1P plugin crates {leaked} may only be referenced from `imp/src/builtins.rs` (interact via host::rpc)")
-    # 7d. Wave 3 invariants: supervisor/lifecycle & process-group/signal `nix` stay out of imp/ (termios/poll allowed in imp/src/repl/tty.rs); packages/swarm keeps store-free default & zero *Plugin/Guard/Trigger/Rule/RulePack
+    # 7d. Wave 3 invariants: supervisor/lifecycle & process-group/signal `nix` stay out of imp/ (termios allowed in imp/src/cli/secret.rs); packages/swarm keeps store-free default & zero *Plugin/Guard/Trigger/Rule/RulePack
     for retired_imp in ("imp/src/supervisor.rs", "imp/src/lifecycle.rs", "imp/src/lifecycle", "imp/tests/supervisor_test.rs", "imp/tests/lifecycle_test.rs", "imp/tests/node_watch_test.rs"):
         if (root / retired_imp).exists():
             add_finding("boundary-imp-swarm", retired_imp, f"{retired_imp} belongs in packages/swarm/ and must not exist in imp/")
@@ -2163,7 +2163,7 @@ if not ui_only:
             rel_imp = rs.relative_to(root).as_posix()
             txt_imp = strip_rust_literals_and_comments(rs.read_text(encoding="utf-8"))
             if re.search(r"\b(?:nix::sys::signal|killpg|setpgid|setsid)\b|\bnix::unistd::fork\b", txt_imp):
-                add_finding("boundary-imp-swarm", rel_imp, "imp/src must not use process-supervision/signal `nix` APIs (termios/poll only in imp/src/repl/tty.rs)")
+                add_finding("boundary-imp-swarm", rel_imp, "imp/src must not use process-supervision/signal `nix` APIs (termios only in imp/src/cli/secret.rs)")
     swarm_cargo = root / "packages/swarm/Cargo.toml"
     if swarm_cargo.is_file():
         sctxt = swarm_cargo.read_text(encoding="utf-8")

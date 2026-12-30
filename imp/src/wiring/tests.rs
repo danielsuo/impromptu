@@ -1414,7 +1414,6 @@ async fn run_heartbeat_skips_unwired_ephemeral_watched_and_non_prompt_runs() {
         EngineCommand::Run { prompt: None, keep_alive: false, idle_timeout_ms: None },
         EngineCommand::Run { prompt: Some("   ".into()), keep_alive: false, idle_timeout_ms: None },
         EngineCommand::Run { prompt: Some("hi".into()), keep_alive: true, idle_timeout_ms: None },
-        EngineCommand::Repl,
         EngineCommand::Emit {
             kind: Some("ping".into()),
             payload: None,
@@ -1422,7 +1421,7 @@ async fn run_heartbeat_skips_unwired_ephemeral_watched_and_non_prompt_runs() {
             targets: vec![],
             priority: 0,
             delay_ms: None,
-            bearer_token: None,
+            bearer_token_env: None,
             stdio: false,
         },
     ];
@@ -1510,6 +1509,7 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
 
     let cli = AgentCli::parse_from([
         "imp",
+        "run",
         "--principal",
         "w-proc",
         "--role",
@@ -1518,7 +1518,6 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
         &cfg_path.to_string_lossy(),
         "--store",
         &db_path.to_string_lossy(),
-        "run",
         "-p",
         "run slow work",
     ]);

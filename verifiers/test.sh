@@ -1028,7 +1028,7 @@ run_imp_cli() {
 }
 
 IMP_HELP="$(run_imp_cli --help)"
-for subcmd in run emit serve repl ui pkg; do
+for subcmd in up down status upgrade pair secret pkg serve; do
   if ! echo "${IMP_HELP}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
     echo "  ✗ imp --help missing expected subcommand '${subcmd}'" >&2
     exit 1
@@ -1039,7 +1039,7 @@ if echo "${IMP_HELP}" | grep -qE "^[[:space:]]+plugin([[:space:]]|$)"; then
   exit 1
 fi
 run_imp_cli -v --help >/dev/null
-run_imp_cli --verbose=false --help >/dev/null
+run_imp_cli --verbose --help >/dev/null
 SCHEMA_OUT="$(run_imp_cli pkg schema)"
 if ! echo "${SCHEMA_OUT}" | python3 -c "import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and d"; then
   echo "  ✗ imp pkg schema did not emit valid JSON schema object" >&2

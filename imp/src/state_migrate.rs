@@ -155,7 +155,7 @@ pub async fn run_state_subcommand(
             run_store_seed_command(seed.as_ref(), &store_args, engine).await
         }
         StateSubcommand::Mirror(args) => {
-            let as_json = args.json || engine.output_format == OutputFormat::Json;
+            let as_json = engine.output_format == OutputFormat::Json;
             finish_state_cli_result(
                 run_state_mirror(args, parent, engine)
                     .await
@@ -163,7 +163,7 @@ pub async fn run_state_subcommand(
             )
         }
         StateSubcommand::Migrate(args) => {
-            let as_json = args.json || engine.output_format == OutputFormat::Json;
+            let as_json = engine.output_format == OutputFormat::Json;
             finish_state_cli_result(
                 run_state_migrate(args, parent, engine)
                     .await
@@ -171,7 +171,7 @@ pub async fn run_state_subcommand(
             )
         }
         StateSubcommand::Backup(args) => {
-            let as_json = args.json || engine.output_format == OutputFormat::Json;
+            let as_json = engine.output_format == OutputFormat::Json;
             finish_state_cli_result(
                 run_state_backup(args, parent, engine)
                     .await
@@ -629,7 +629,7 @@ pub async fn run_state_mirror(
             "IMP_MIRROR_TO_URL / IMP_MIRROR_TO_TOKEN or --to-env-file",
         )?;
     }
-    let as_json = args.json || engine.output_format == OutputFormat::Json;
+    let as_json = engine.output_format == OutputFormat::Json;
     let layout = SuperviseLayout::resolve(
         engine.config.as_deref(),
         engine.store.as_deref(),
@@ -832,7 +832,7 @@ pub async fn run_state_migrate(
             ));
         }
     }
-    let as_json = args.json || engine.output_format == OutputFormat::Json;
+    let as_json = engine.output_format == OutputFormat::Json;
     let layout = SuperviseLayout::resolve(
         engine.config.as_deref(),
         engine.store.as_deref(),
@@ -1162,7 +1162,7 @@ pub async fn run_state_backup(
     engine: &EngineOpts,
 ) -> Result<(), MigrateError> {
     reject_server_flags(parent, "backup")?;
-    let as_json = args.json || engine.output_format == OutputFormat::Json;
+    let as_json = engine.output_format == OutputFormat::Json;
     let layout = SuperviseLayout::resolve(
         engine.config.as_deref(),
         engine.store.as_deref(),

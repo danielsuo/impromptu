@@ -121,10 +121,9 @@ pub(crate) fn build_plugin_bootstrap_and_hello(
     plugin_configs.insert("tape".into(), Value::Object(tape_cfg));
 
     let is_stdio = matches!(cli.command, Some(EngineCommand::Emit { stdio: true, .. }));
-    let is_serve_or_repl =
-        matches!(cli.command, Some(EngineCommand::Serve { .. } | EngineCommand::Repl));
+    let is_serve = matches!(cli.command, Some(EngineCommand::Serve { .. }));
     let console_on = !opts.headless && !is_stdio;
-    let jsonl_on = opts.output_format == OutputFormat::Jsonl && !is_stdio && !is_serve_or_repl;
+    let jsonl_on = opts.output_format == OutputFormat::Jsonl && !is_stdio && !is_serve;
     let mut tel_cfg = serde_json::Map::new();
     tel_cfg.insert(
         "default_path".into(),

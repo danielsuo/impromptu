@@ -49,9 +49,6 @@ pub enum UiCommand {
         /// Optional UI server base URL (defaults to `IMP_UI_URL` or `http://127.0.0.1:7700`).
         #[arg(long)]
         url: Option<String>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// List projected active WebMCP tools (`<= 32`) with door, capabilities, and surface taint.
     Tools {
@@ -67,9 +64,6 @@ pub enum UiCommand {
         /// Optional UI server base URL (defaults to `IMP_UI_URL` or `http://127.0.0.1:7700`).
         #[arg(long)]
         url: Option<String>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Invoke a projected WebMCP tool through the authenticated server relay (`IMP_TURN_TOKEN` from env).
     Call {
@@ -107,18 +101,12 @@ pub enum UiCommand {
         /// Optional UI server base URL (defaults to `IMP_UI_URL` or `http://127.0.0.1:7700`).
         #[arg(long)]
         url: Option<String>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Print the canonical declarative UI, layout (`*.layout.json`), and widget manifest schema.
     Schema {
         /// Optional schema section (`layout`, `widgets`, `capabilities`, `drive`, `frame`).
         #[arg(long)]
         section: Option<String>,
-        /// Print machine-readable JSON Schema output.
-        #[arg(long)]
-        json: bool,
     },
     /// Deterministically validate `*.layout.json`, `widget.json`, `plugin.toml`, or widget assets.
     Check {
@@ -127,9 +115,6 @@ pub enum UiCommand {
         /// Treat warnings and optional schema fields strictly as errors.
         #[arg(long)]
         strict: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Scaffold a minimal 2-tier `'sandboxed'`-by-default widget under `~/.config/impromptu/ui/widgets/` or `--dir`.
     InitWidget {
@@ -156,33 +141,33 @@ pub async fn run_ui_command_async(
     cfg: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), UiCliError> {
-    let is_json = |j: bool| j || fmt == OutputFormat::Json;
+    let as_json = fmt == OutputFormat::Json;
     let plain = |r: Result<(), String>| r.map_err(|message| UiCliError {
         code: "E_UI_CLI".into(), exit_code: 1, status: 0, body: Box::new(json!({ "ok": false, "error": message })), message, as_json: false,
     });
     match cmd {
-        UiCommand::State { tab, pane, key, target_ref, depth, max_bytes, cursor, timeout_ms, url, json } => {
+        UiCommand::State { tab, pane, key, target_ref, depth, max_bytes, cursor, timeout_ms, url } => {
             drive::cmd_state(DriveStateOpts {
                 tab: tab.as_deref(), pane: pane.as_deref(), key: key.as_deref(), target_ref: target_ref.as_deref(),
                 depth: *depth, max_bytes: *max_bytes, cursor: cursor.as_deref(), url: url.as_deref(),
-                store, timeout_ms: *timeout_ms, as_json: is_json(*json),
+                store, timeout_ms: *timeout_ms, as_json,
             }).await
         }
-        UiCommand::Tools { tab, pane, timeout_ms, url, json } => {
-            drive::cmd_tools(tab.as_deref(), pane.as_deref(), url.as_deref(), store, *timeout_ms, is_json(*json)).await
+        UiCommand::Tools { tab, pane, timeout_ms, url } => {
+            drive::cmd_tools(tab.as_deref(), pane.as_deref(), url.as_deref(), store, *timeout_ms, as_json).await
         }
-        UiCommand::Call { tool, args, args_flag, tab, pane, key, target_ref, item_key, expect_epoch, batch, timeout_ms, url, json } => {
+        UiCommand::Call { tool, args, args_flag, tab, pane, key, target_ref, item_key, expect_epoch, batch, timeout_ms, url } => {
             drive::cmd_call(DriveCallOpts {
                 tool, raw_args: args.as_deref().or(args_flag.as_deref()), tab: tab.as_deref(), pane: pane.as_deref(),
                 key: key.as_deref(), target_ref: target_ref.as_deref(), item_key: item_key.as_deref(),
                 expect_epoch: *expect_epoch, batch: batch.as_deref(), timeout_ms: *timeout_ms,
-                url: url.as_deref(), store, as_json: is_json(*json),
+                url: url.as_deref(), store, as_json,
             }).await
         }
-        UiCommand::Schema { section, json: _ } => plain(cmd_schema(section.as_deref())),
-        UiCommand::Check { path, strict, json } => {
+        UiCommand::Schema { section } => plain(cmd_schema(section.as_deref())),
+        UiCommand::Check { path, strict } => {
             let target = path.clone().unwrap_or_else(init::default_user_ui_dir);
-            plain(check::cmd_check(&target, cfg, *strict, is_json(*json)))
+            plain(check::cmd_check(&target, cfg, *strict, as_json))
         }
         UiCommand::InitWidget { name, dir, table, mode, force } => {
             plain(init::cmd_init_widget(name, dir.as_deref(), table.as_deref(), mode.as_deref(), *force))
@@ -196,10 +181,10 @@ pub fn run_ui_command(
     fmt: OutputFormat,
 ) -> Result<(), String> {
     match cmd {
-        UiCommand::Schema { section, json: _ } => cmd_schema(section.as_deref()),
-        UiCommand::Check { path, strict, json } => {
+        UiCommand::Schema { section } => cmd_schema(section.as_deref()),
+        UiCommand::Check { path, strict } => {
             let target = path.clone().unwrap_or_else(init::default_user_ui_dir);
-            check::cmd_check(&target, cfg, *strict, *json || fmt == OutputFormat::Json)
+            check::cmd_check(&target, cfg, *strict, fmt == OutputFormat::Json)
         }
         UiCommand::InitWidget { name, dir, table, mode, force } => {
             init::cmd_init_widget(name, dir.as_deref(), table.as_deref(), mode.as_deref(), *force)

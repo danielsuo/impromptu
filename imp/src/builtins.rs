@@ -1363,17 +1363,6 @@ pub(crate) async fn seed_sqlite_store(
     .map_err(|e| format!("sqlite store seed task failed: {e}"))?
 }
 
-/// Forwards `imp flywheel <args...>` verbatim to `impromptu_flywheel`'s CLI (zero policy in `imp/`).
-#[cfg(feature = "pkg-flywheel")]
-pub async fn run_flywheel_cli(args: &[String], json_default: bool) -> Result<(), String> {
-    #[cfg(feature = "pkg-store")]
-    let host: Option<Arc<dyn impromptu_core::state::PluginStoreHost>> =
-        Some(Arc::new(impromptu_store::tools::DefaultPluginStoreHost));
-    #[cfg(not(feature = "pkg-store"))]
-    let host: Option<Arc<dyn impromptu_core::state::PluginStoreHost>> = None;
-    impromptu_flywheel::ui_fast::run_cli_from_args_with_host(args, json_default, host).await
-}
-
 #[cfg(feature = "pkg-flywheel")]
 pub const DEFAULT_EFFICIENCY_WINDOW_HOURS: u64 =
     impromptu_flywheel::DEFAULT_EFFICIENCY_WINDOW_HOURS;

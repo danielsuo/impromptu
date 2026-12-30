@@ -34,9 +34,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct InspectArgs {
-    /// Emit machine-readable JSON on stdout.
-    #[arg(long, global = true)]
-    pub json: bool,
     /// Spawn enabled out-of-process plugins in an isolated sandbox to query live `tools/list` and `rpc/methods`.
     #[arg(long, global = true)]
     pub live: bool,
@@ -202,7 +199,7 @@ pub async fn run_inspect_command(
     cfg: Option<&Path>,
     _builtin_plugin_roots: &[PathBuf],
 ) -> Result<(), String> {
-    let as_json = args.json || cli.opts.output_format == OutputFormat::Json;
+    let as_json = cli.opts.output_format == OutputFormat::Json;
     let paths = crate::pkg::PkgPaths::resolve(cfg);
     match &args.command {
         None | Some(InspectCommand::Plugins { .. }) => {
@@ -267,7 +264,7 @@ pub async fn run_inspect_command(
     cfg: Option<&Path>,
     builtin_plugin_roots: &[PathBuf],
 ) -> Result<(), String> {
-    let as_json = args.json || cli.opts.output_format == OutputFormat::Json;
+    let as_json = cli.opts.output_format == OutputFormat::Json;
 
     if let Some(InspectCommand::Config { ref key }) = args.command {
         let cfg_insp = build_cli_config_inspection(cli, cfg)?;

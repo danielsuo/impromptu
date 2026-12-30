@@ -88,9 +88,6 @@ pub struct UpArgs {
     /// Print planned actions without starting processes or modifying the host.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
-    /// Print machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 /// Resolved filesystem layout for `imp up`, zero-config bootstrap, slots, and WAL.

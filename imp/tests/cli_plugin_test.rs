@@ -39,21 +39,6 @@ fn run_imp(
     }
 }
 
-fn git_cmd(repo: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .expect("run git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
 
 #[test]
 fn cli_parses_pkg_parity_and_rejects_removed_v1_plugin_subcommands() {
@@ -80,32 +65,20 @@ fn cli_parses_pkg_parity_and_rejects_removed_v1_plugin_subcommands() {
     );
 
     let pkg_subcmds: &[&[&str]] = &[
-        &["status", "--json"],
+        &["list", "--json"],
         &["setup", "demo", "--json"],
         &["test", "demo", "hello", "{\"name\":\"world\"}"],
         &["schema"],
         &["check", "--all", "--live"],
-        &["enable", "wake_router", "--scope", "store", "--cascade", "--dry-run"],
-        &["disable", "wake_router", "--scope", "store", "--cascade", "--dry-run"],
+        &["check", "--lock", "demo", "--json"],
+        &["enable", "wake_router", "--scope", "store", "--cascade", "--yes", "--force", "--dry-run"],
+        &["disable", "wake_router", "--scope", "store", "--cascade", "--yes", "--force", "--dry-run"],
+        &["uninstall", "demo", "--cascade", "--yes", "--force"],
         &["sync-manifest", "demo"],
-        &[
-            "registry",
-            "add",
-            "--name",
-            "demo",
-            "--source",
-            "owner/repo",
-            "--contract",
-            "tools=1",
-        ],
-        &["registry", "list", "--json"],
-        &["registry", "validate", "--json"],
-        &["registry", "remove", "demo"],
         &["compat", "--all", "--json"],
         &[
             "compat",
-            "--registry",
-            "/tmp/reg.toml",
+            "--all",
             "--emit-patch",
             "/tmp/p",
             "--emit-issues",
@@ -139,7 +112,7 @@ fn cli_parses_pkg_parity_and_rejects_removed_v1_plugin_subcommands() {
         .filter_map(|l| l.strip_prefix("  ")?.split_whitespace().next())
         .collect();
     assert!(!root_listed.contains(&"plugin"), "`plugin` still in `imp --help`:\n{root_help_text}");
-    for kept in ["pkg", "install", "uninstall", "init", "status", "state", "store"] {
+    for kept in ["up", "down", "status", "upgrade", "pair", "secret", "pkg", "serve"] {
         assert!(root_listed.contains(&kept), "missing `{kept}` in `imp --help`:\n{root_help_text}");
     }
 
@@ -175,7 +148,6 @@ fn cli_parses_pkg_parity_and_rejects_removed_v1_plugin_subcommands() {
         "uninstall",
         "list",
         "init",
-        "status",
         "setup",
         "test",
         "schema",
@@ -183,16 +155,13 @@ fn cli_parses_pkg_parity_and_rejects_removed_v1_plugin_subcommands() {
         "enable",
         "disable",
         "sync-manifest",
-        "registry",
         "compat",
     ] {
         assert!(listed.contains(&sub), "missing `{sub}` in `imp pkg --help`:\n{pkg_help_text}");
     }
-    assert!(
-        root_help_text.contains("Install or upgrade a package")
-            && root_help_text.contains("Uninstall an installed package"),
-        "expected plain package wording in `imp --help`:\n{root_help_text}"
-    );
+    for removed in ["status", "registry", "validate", "verify"] {
+        assert!(!listed.contains(&removed), "removed `{removed}` still in `imp pkg --help`:\n{pkg_help_text}");
+    }
     for (label, text) in [("imp --help", &root_help_text), ("imp pkg --help", &pkg_help_text)] {
         assert!(
             !text.contains("v2 package")
@@ -222,7 +191,6 @@ fn plugin_cli_boundary_has_no_agent_runtime_imports() {
         "src/cli/plugin/scaffold.rs",
         "src/cli/plugin_check.rs",
         "src/cli/plugin_check/toggle.rs",
-        "src/cli/plugin_git.rs",
         "src/cli/plugin_toml.rs",
     ] {
         let src = std::fs::read_to_string(manifest_dir.join(rel)).expect("read cli source");
@@ -394,137 +362,6 @@ fn plugin_check_validates_workspace_and_rejects_policy_violations() {
     );
 }
 
-#[test]
-fn plugin_registry_add_validate_list_and_remove_roundtrip() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let xdg_data = tmp.path().join("data");
-    let xdg_cfg = tmp.path().join("cfg");
-    let reg_path = tmp.path().join("registry.toml");
-    let local_plugin = tmp.path().join("my-local-plugin");
-    std::fs::create_dir_all(&local_plugin).unwrap();
-    std::fs::write(
-        local_plugin.join("plugin.toml"),
-        "name = \"local-demo\"\nversion = \"0.1.0\"\nrpc_version = 1\n",
-    )
-    .unwrap();
-
-    // Seed comment-preserving registry.
-    std::fs::write(&reg_path, "# Header comment\nschema_version = 1\nplugins = []\n").unwrap();
-
-    // Register remote + local entries.
-    let add_remote = run_imp(
-        &home,
-        &xdg_data,
-        &xdg_cfg,
-        &[
-            "pkg",
-            "registry",
-            "add",
-            "--registry",
-            reg_path.to_str().unwrap(),
-            "--name",
-            "ext-demo",
-            "--source",
-            "github:acme/ext-demo",
-            "--subdir",
-            "plugin",
-            "--ref",
-            "main",
-            "--contract",
-            "tools=1",
-            "--maintainer",
-            "alice",
-            "--issue-target",
-            "github:acme/ext-demo",
-            "--description",
-            "External demo plugin",
-        ],
-        None,
-    );
-    assert!(
-        add_remote.status.success(),
-        "registry add failed: {}",
-        String::from_utf8_lossy(&add_remote.stderr)
-    );
-
-    let add_local = run_imp(
-        &home,
-        &xdg_data,
-        &xdg_cfg,
-        &[
-            "pkg",
-            "registry",
-            "add",
-            "--registry",
-            reg_path.to_str().unwrap(),
-            "--name",
-            "local-demo",
-            "--source",
-            local_plugin.to_str().unwrap(),
-        ],
-        None,
-    );
-    assert!(add_local.status.success());
-
-    let raw_reg = std::fs::read_to_string(&reg_path).unwrap();
-    assert!(raw_reg.contains("# Header comment"), "comment must be preserved:\n{raw_reg}");
-
-    // Validate & list JSON.
-    let val_out = run_imp(
-        &home,
-        &xdg_data,
-        &xdg_cfg,
-        &["pkg", "registry", "validate", "--registry", reg_path.to_str().unwrap(), "--json"],
-        None,
-    );
-    assert!(val_out.status.success());
-    let val_json: Value = serde_json::from_slice(&val_out.stdout).unwrap();
-    assert_eq!(val_json["ok"], true);
-    assert_eq!(val_json["plugins"], 2);
-
-    let list_out = run_imp(
-        &home,
-        &xdg_data,
-        &xdg_cfg,
-        &["pkg", "registry", "list", "--registry", reg_path.to_str().unwrap(), "--json"],
-        None,
-    );
-    assert!(list_out.status.success());
-    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
-    assert_eq!(list_json["plugins"].as_array().unwrap().len(), 2);
-
-    // Reject path-traversal subdir, invalid issue_target, and mismatched contract version.
-    for bad_args in [
-        vec!["--name", "bad1", "--source", "acme/p", "--subdir", "../escape"],
-        vec!["--name", "bad2", "--source", "acme/p", "--issue-target", "ftp://bad"],
-        vec!["--name", "bad3", "--source", "acme/p", "--contract", "tools=99"],
-    ] {
-        let mut args = vec!["pkg", "registry", "add", "--registry", reg_path.to_str().unwrap()];
-        args.extend(bad_args);
-        let res = run_imp(&home, &xdg_data, &xdg_cfg, &args, None);
-        assert!(!res.status.success(), "expected failure for {:?}", args);
-    }
-
-    // Remove one entry and verify count drops to 1.
-    let rem_out = run_imp(
-        &home,
-        &xdg_data,
-        &xdg_cfg,
-        &["pkg", "registry", "remove", "ext-demo", "--registry", reg_path.to_str().unwrap()],
-        None,
-    );
-    assert!(rem_out.status.success());
-    let list_after = run_imp(
-        &home,
-        &xdg_data,
-        &xdg_cfg,
-        &["pkg", "registry", "list", "--registry", reg_path.to_str().unwrap(), "--json"],
-        None,
-    );
-    let list_after_json: Value = serde_json::from_slice(&list_after.stdout).unwrap();
-    assert_eq!(list_after_json["plugins"].as_array().unwrap().len(), 1);
-}
 
 #[test]
 fn plugin_compat_sweeps_registry_detects_breakages_and_emits_patches_and_issues() {
@@ -586,23 +423,12 @@ fn plugin_compat_sweeps_registry_detects_breakages_and_emits_patches_and_issues(
     )
     .unwrap();
 
-    // 3. Register both local plugins plus one unfetched Git plugin in registry.toml.
-    let reg_path = tmp.path().join("registry.toml");
+    // 3. Configure both local plugins in config.toml and sweep with `--all`.
+    let cfg_path = tmp.path().join("compat-cfg.toml");
     std::fs::write(
-        &reg_path,
+        &cfg_path,
         format!(
-            "schema_version = 1\n\n\
-             [[plugins]]\n\
-             name = \"fixable-plug\"\n\
-             source = \"{}\"\n\
-             issue_target = \"github:acme/fixable-plug\"\n\n\
-             [[plugins]]\n\
-             name = \"broken-rpc-plug\"\n\
-             source = \"{}\"\n\
-             issue_target = \"github:acme/broken-rpc-plug\"\n\n\
-             [[plugins]]\n\
-             name = \"unfetched-remote\"\n\
-             source = \"github:acme/unfetched-remote\"\n",
+            "[plugins]\npaths = [\"{}\", \"{}\"]\n",
             fixable_dir.display(),
             broken_dir.display()
         ),
@@ -610,29 +436,28 @@ fn plugin_compat_sweeps_registry_detects_breakages_and_emits_patches_and_issues(
     .unwrap();
 
     // Dry-run compat sweep: detects errors, emits patches & issues, leaves plugin.toml untouched.
-    let dry_out = run_imp(
-        &home,
-        &xdg_data,
-        &xdg_cfg,
-        &[
+    let dry_out = imp_bin_cmd(&home, &xdg_data, &xdg_cfg)
+        .current_dir(tmp.path())
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
             "pkg",
             "compat",
-            "--registry",
-            reg_path.to_str().unwrap(),
+            "--all",
             "--emit-patch",
             patch_dir.to_str().unwrap(),
             "--emit-issues",
             issue_dir.to_str().unwrap(),
             "--json",
-        ],
-        None,
-    );
+        ])
+        .output()
+        .expect("run imp");
     assert!(!dry_out.status.success(), "expected compat sweep to fail on incompatible plugins");
     let sweep: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
     assert_eq!(sweep["ok"], false);
-    assert_eq!(sweep["plugins_checked"], 3);
+    assert_eq!(sweep["plugins_checked"], 2);
     assert!(sweep["errors_count"].as_u64().unwrap() >= 3);
-    assert!(sweep["warnings_count"].as_u64().unwrap() >= 3);
+    assert!(sweep["warnings_count"].as_u64().unwrap() >= 2);
 
     // Dry-run must NOT modify fixable_dir/plugin.toml.
     assert_eq!(
@@ -657,7 +482,6 @@ fn plugin_compat_sweeps_registry_detects_breakages_and_emits_patches_and_issues(
     assert!(!broken_md_txt.contains("imp plugin compat"), "issue md:\n{broken_md_txt}");
     let issue_val: Value =
         serde_json::from_str(&std::fs::read_to_string(&broken_issue_json).unwrap()).unwrap();
-    assert_eq!(issue_val["issue_target"], "github:acme/broken-rpc-plug");
     assert_eq!(issue_val["severity"], "error");
     assert!(
         issue_val["findings"]
@@ -668,17 +492,11 @@ fn plugin_compat_sweeps_registry_detects_breakages_and_emits_patches_and_issues(
         "expected brand_new_required_arg in findings: {issue_val}"
     );
 
-    // One-way door guard: --apply + --fetch must be rejected.
-    let guard_out = run_imp(
-        &home,
-        &xdg_data,
-        &xdg_cfg,
-        &["pkg", "compat", "--registry", reg_path.to_str().unwrap(), "--apply", "--fetch"],
-        None,
-    );
-    assert!(!guard_out.status.success());
-    let guard_err = String::from_utf8_lossy(&guard_out.stderr);
-    assert!(guard_err.contains("--apply") && guard_err.contains("--fetch"), "stderr:\n{guard_err}");
+    // Removed `--registry` and `--fetch` flags must be rejected by clap.
+    for bad in [&["pkg", "compat", "--registry", "/tmp/r.toml"][..], &["pkg", "compat", "--fetch"]] {
+        let guard_out = run_imp(&home, &xdg_data, &xdg_cfg, bad, None);
+        assert!(!guard_out.status.success(), "expected rejection for {bad:?}");
+    }
 
     // Explicit --apply on fixable-plug fixes its manifest so re-checking fixable-plug passes cleanly!
     let apply_out = run_imp(
@@ -754,51 +572,6 @@ fn plugin_compat_live_drift_autofix_git_fetch_and_baseline_schema_check() {
         "compat --live after --apply failed: {}",
         String::from_utf8_lossy(&live_clean.stderr)
     );
-
-    // 2. Local `file://` Git repo in registry.toml swept via `--fetch` (with `subdir` + `ref`).
-    if Command::new("git").arg("--version").output().is_ok() {
-        let git_repo = tmp.path().join("ext-git-repo");
-        std::fs::create_dir_all(git_repo.join("sub")).unwrap();
-        std::fs::write(
-            git_repo.join("sub/plugin.toml"),
-            "name = \"git-sub-plug\"\nversion = \"0.1.0\"\nrpc_version = 1\n",
-        )
-        .unwrap();
-        git_cmd(&git_repo, &["init"]);
-        git_cmd(&git_repo, &["config", "user.email", "test@example.com"]);
-        git_cmd(&git_repo, &["config", "user.name", "Test"]);
-        git_cmd(&git_repo, &["add", "."]);
-        git_cmd(&git_repo, &["commit", "-m", "init"]);
-        let rev = git_cmd(&git_repo, &["rev-parse", "HEAD"]);
-
-        let git_reg = tmp.path().join("git-registry.toml");
-        std::fs::write(
-            &git_reg,
-            format!(
-                "schema_version = 1\n\n[[plugins]]\nname = \"git-sub-plug\"\nsource = \"file://{}\"\nsubdir = \"sub\"\nref = \"{rev}\"\n",
-                git_repo.display()
-            ),
-        )
-        .unwrap();
-        let fetch_out = run_imp(
-            &home,
-            &xdg_data,
-            &xdg_cfg,
-            &["pkg", "compat", "--registry", git_reg.to_str().unwrap(), "--fetch", "--json"],
-            None,
-        );
-        assert!(
-            fetch_out.status.success(),
-            "compat --fetch failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&fetch_out.stdout),
-            String::from_utf8_lossy(&fetch_out.stderr)
-        );
-        let fetch_json: Value = serde_json::from_slice(&fetch_out.stdout).unwrap();
-        assert_eq!(fetch_json["ok"], true);
-        assert_eq!(fetch_json["plugins_checked"], 1);
-    } else {
-        eprintln!("skipping git --fetch subtest: git not available in PATH");
-    }
 
     // 3. `--baseline-schema` accepts the frozen v1 contract (including domain RPCs owned by
     //    built-in plugins and the UI backend) and detects breaking protocol regressions.
@@ -918,73 +691,26 @@ fn plugin_compat_hardens_paths_preserves_full_capabilities_and_dedups() {
     }
     assert!(run_imp(&home, &xdg_data, &xdg_cfg, &["pkg", "compat", caps_dir.to_str().unwrap(), "--json"], None).status.success());
 
-    // 3. Cached git plugin under PkgPaths::package_dir honors `subdir`, dedups, & rejects symlink escape.
+    // 3. Duplicate entries in `[plugins].paths` are deduplicated during `pkg compat --all`.
     let cfg_path = tmp.path().join("cfg.toml");
-    let pkg_paths = impromptu::pkg::PkgPaths::resolve(Some(&cfg_path));
-    let cached_sub = pkg_paths.package_dir("cached-sub").join("sub");
-    std::fs::create_dir_all(&cached_sub).unwrap();
-    std::fs::write(cached_sub.join("plugin.toml"), "name = \"cached-sub\"\nversion = \"0.1.0\"\nrpc_version = 1\n").unwrap();
-    let outside = tmp.path().join("outside");
-    let root_with_sym = tmp.path().join("sym-root");
-    std::fs::create_dir_all(&outside).unwrap();
-    std::fs::create_dir_all(&root_with_sym).unwrap();
-    std::fs::write(outside.join("plugin.toml"), "name = \"escaped\"\nversion = \"0.1.0\"\nrpc_version = 1\n").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, root_with_sym.join("sub")).unwrap();
-
-    std::fs::write(&cfg_path, format!("[plugins]\npaths = [\"{}\"]\n", caps_dir.display())).unwrap();
-    let reg_path = tmp.path().join("reg.toml");
     std::fs::write(
-        &reg_path,
-        format!(
-            "schema_version = 1\n\n[[plugins]]\nname = \"cached-sub\"\nsource = \"github:acme/cached-sub\"\nsubdir = \"sub\"\n\n[[plugins]]\nname = \"rich-caps\"\nsource = \"{}\"\n",
-            caps_dir.display()
-        ),
+        &cfg_path,
+        format!("[plugins]
+paths = [\"{0}\", \"{0}\"]
+", caps_dir.display()),
     )
     .unwrap();
     let dedup_out = run_imp(
         &home,
         &xdg_data,
         &xdg_cfg,
-        &["--config", cfg_path.to_str().unwrap(), "pkg", "compat", "--all", "--registry", reg_path.to_str().unwrap(), "--json"],
+        &["--config", cfg_path.to_str().unwrap(), "pkg", "compat", "--all", "--json"],
         None,
     );
     assert!(dedup_out.status.success(), "{}", String::from_utf8_lossy(&dedup_out.stderr));
     let dedup_json: Value = serde_json::from_slice(&dedup_out.stdout).unwrap();
     let names: Vec<&str> = dedup_json["plugins"].as_array().unwrap().iter().filter_map(|p| p["plugin"].as_str()).collect();
     assert_eq!(names.iter().filter(|&&n| n == "rich-caps").count(), 1, "rich-caps swept twice: {names:?}");
-    assert!(names.contains(&"cached-sub"), "cached-sub missing: {names:?}");
-    assert_eq!(dedup_json["warnings_count"], 0, "cached subdir should not warn unfetched: {dedup_json}");
-
-    #[cfg(unix)]
-    {
-        let sym_reg = tmp.path().join("sym-reg.toml");
-        std::fs::write(&sym_reg, format!("schema_version = 1\n\n[[plugins]]\nname = \"sym\"\nsource = \"{}\"\nsubdir = \"sub\"\n", root_with_sym.display())).unwrap();
-        let sym_out = run_imp(&home, &xdg_data, &xdg_cfg, &["pkg", "compat", "--registry", sym_reg.to_str().unwrap(), "--json"], None);
-        assert!(!sym_out.status.success());
-        let sym_json: Value = serde_json::from_slice(&sym_out.stdout).unwrap();
-        assert_eq!(sym_json["plugins"][0]["findings"][0]["code"], "registry_source_invalid");
-
-        let cached_sym_root = pkg_paths.package_dir("cached-sym");
-        std::fs::create_dir_all(&cached_sym_root).unwrap();
-        std::os::unix::fs::symlink(&outside, cached_sym_root.join("sub")).unwrap();
-        let cached_sym_reg = tmp.path().join("cached-sym-reg.toml");
-        std::fs::write(
-            &cached_sym_reg,
-            "schema_version = 1\n\n[[plugins]]\nname = \"cached-sym\"\nsource = \"github:acme/cached-sym\"\nsubdir = \"sub\"\n",
-        )
-        .unwrap();
-        let cached_sym_out = run_imp(
-            &home,
-            &xdg_data,
-            &xdg_cfg,
-            &["--config", cfg_path.to_str().unwrap(), "pkg", "compat", "--registry", cached_sym_reg.to_str().unwrap(), "--json"],
-            None,
-        );
-        assert!(!cached_sym_out.status.success());
-        let cached_sym_json: Value = serde_json::from_slice(&cached_sym_out.stdout).unwrap();
-        assert_eq!(cached_sym_json["plugins"][0]["findings"][0]["code"], "registry_source_invalid");
-    }
 }
 
 #[test]
@@ -1006,10 +732,10 @@ fn legacy_xdg_data_plugins_dir_is_ignored_and_never_deleted() {
     .unwrap();
     let cfg_s = cfg_path.to_str().unwrap();
 
-    // 1. `discover_plugins_for_setup` (`imp pkg status`) ignores the planted legacy plugin.
-    let st_one = run_imp(&home, &xdg_data, &xdg_cfg, &["--config", cfg_s, "pkg", "status", "legacy-only", "--json"], None);
+    // 1. `discover_plugins_for_setup` (`imp doctor`) ignores the planted legacy plugin.
+    let st_one = run_imp(&home, &xdg_data, &xdg_cfg, &["--config", cfg_s, "doctor", "--plugin", "legacy-only", "--json"], None);
     assert!(!st_one.status.success(), "legacy XDG_DATA_HOME plugin must not be discovered");
-    let st_all = run_imp(&home, &xdg_data, &xdg_cfg, &["--config", cfg_s, "pkg", "status", "--json"], None);
+    let st_all = run_imp(&home, &xdg_data, &xdg_cfg, &["--config", cfg_s, "doctor", "--json"], None);
     assert!(st_all.status.success(), "{}", String::from_utf8_lossy(&st_all.stderr));
     let st_json: Value = serde_json::from_slice(&st_all.stdout).unwrap();
     assert!(
@@ -1030,24 +756,19 @@ fn legacy_xdg_data_plugins_dir_is_ignored_and_never_deleted() {
         String::from_utf8_lossy(&test_out.stderr)
     );
 
-    // 3. `plugin_compat` sweep ignores it and reports `registry_entry_unfetched`.
-    let reg_path = tmp.path().join("legacy-reg.toml");
-    std::fs::write(
-        &reg_path,
-        "schema_version = 1\n\n[[plugins]]\nname = \"legacy-only\"\nsource = \"github:acme/legacy-only\"\n",
-    )
-    .unwrap();
-    let compat_out = run_imp(
-        &home,
-        &xdg_data,
-        &xdg_cfg,
-        &["--config", cfg_s, "pkg", "compat", "--registry", reg_path.to_str().unwrap(), "--json"],
-        None,
+    // 3. `plugin_compat --all` sweep ignores it (finds zero plugins in empty workspace/config).
+    let compat_out = imp_bin_cmd(&home, &xdg_data, &xdg_cfg)
+        .current_dir(tmp.path())
+        .args(["--config", cfg_s, "pkg", "compat", "--all", "--json"])
+        .output()
+        .expect("run imp");
+    assert!(
+        !compat_out.status.success()
+            && String::from_utf8_lossy(&compat_out.stderr).contains("no plugins found"),
+        "legacy-only leaked into pkg compat: stdout={} stderr={}",
+        String::from_utf8_lossy(&compat_out.stdout),
+        String::from_utf8_lossy(&compat_out.stderr),
     );
-    assert!(compat_out.status.success(), "{}", String::from_utf8_lossy(&compat_out.stderr));
-    let compat_json: Value = serde_json::from_slice(&compat_out.stdout).unwrap();
-    assert_eq!(compat_json["warnings_count"], 1, "{compat_json}");
-    assert_eq!(compat_json["plugins"][0]["findings"][0]["code"], "registry_entry_unfetched");
 
     // 4. Planted legacy dir is never silently deleted.
     assert!(legacy_manifest.is_file(), "legacy plugin.toml must not be silently deleted");
@@ -1255,7 +976,7 @@ state_reads = ["custom.unwritten_key"]
 
     // 6. Unsplit Agent plugin disable (`imp pkg disable cron --scope agent`) refuses an unforced
     //    disable because `elevations` consumes `cron.tick` in `agent` scope, succeeds with
-    //    `--with-connected` while staying `--strict` clean (leaving store-scope `rbac` untouched),
+    //    `--cascade` while staying `--strict` clean (leaving store-scope `rbac` untouched),
     //    and is enforced by runtime discovery + `resolve_effective_oop_specs`.
     let cfg_before_cron = std::fs::read_to_string(&cfg).unwrap();
     let cron_refused =
@@ -1271,7 +992,7 @@ state_reads = ["custom.unwritten_key"]
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), cfg_before_cron);
 
     let cron_off = run_in_ws(&[
-        "--config", cfg_s, "pkg", "disable", "cron", "--scope", "agent", "--with-connected", "--json",
+        "--config", cfg_s, "pkg", "disable", "cron", "--scope", "agent", "--cascade", "--json",
     ]);
     assert!(cron_off.status.success(), "{}", String::from_utf8_lossy(&cron_off.stderr));
     let cron_off_v: Value = serde_json::from_slice(&cron_off.stdout).unwrap();

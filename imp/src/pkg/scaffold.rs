@@ -306,7 +306,7 @@ pub fn init_package(opts: &InitOpts) -> Result<InitReport, PkgError> {
         .map_err(|e| PkgError::at(PkgErrorCode::ManifestInvalid, "package.toml", e.to_string()))?;
     created.push("package.toml".to_string());
 
-    let verify_sh = "#!/bin/sh\nset -eu\nimp pkg validate . --strict\n";
+    let verify_sh = "#!/bin/sh\nset -eu\nimp pkg check . --strict\n";
     let verify_path = root.join("verifiers/verify.sh");
     fs::write(&verify_path, verify_sh)
         .map_err(|e| PkgError::at(PkgErrorCode::ManifestInvalid, "verifiers/verify.sh", e.to_string()))?;

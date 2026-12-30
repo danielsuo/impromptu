@@ -254,7 +254,7 @@ fn agent_cli_populates_store_skills_orm_and_honors_overrides() {
         tmp.path(),
         &cfg,
         "jsonl",
-        &["--principal", "cli-w", "run", "-p", "hi"],
+        &["run", "--principal", "cli-w", "-p", "hi"],
     );
     assert_skills(&store, "cli-w", None, &[("one-skill", true), ("two-skill", false)]);
     assert!(store.table_get::<Skill>("one-skill").unwrap().is_some());
@@ -350,7 +350,7 @@ async fn agent_builder_skill_fallback_paths_populates_catalog_and_respects_overr
         (&x, "cli-w", ls.as_str(), "cli-skill"),
     ] {
         let d = cfg.display();
-        let s = format!("agent --config {d} --principal {p} --output-format jsonl{sk} run -p hi");
+        let s = format!("agent --config {d} --output-format jsonl run --principal {p}{sk} -p hi");
         let cli = AgentCli::try_parse_from(s.split_whitespace()).unwrap();
         Agent::new()
             .with_cli(cli)
@@ -463,11 +463,11 @@ async fn wire_store_skills_and_tape_trajectory_persist_skill_usage_in_traces_db(
         "agent",
         "--config",
         cfg.to_str().unwrap(),
+        "run",
         "--principal",
         "w-telemetry",
         "--output-format",
         "jsonl",
-        "run",
         "-p",
         "please run /audit-skill now",
     ])
