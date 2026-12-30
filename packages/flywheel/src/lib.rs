@@ -1349,7 +1349,7 @@ fn resolve_flywheel_config(
         let (stack_files, _) = config::resolve_stack_layer_config_paths(path, stack_env)
             .map_err(|e| format!("invalid [plugins.flywheel] config in '{}': {e}", path.display()))?;
         has_stack_layers = !stack_files.is_empty();
-        let mut inherited_enabled = true;
+        let mut inherited_enabled = false;
         for (label, layer_path) in stack_files {
             let layer_root = try_load_config_value(&layer_path).map_err(|e| {
                 format!(
@@ -1438,6 +1438,10 @@ fn resolve_flywheel_config(
         if !explicit_group_enabled && (!entry.enabled || !file_resolved_enabled) {
             layers.push((None, serde_json::json!({ "enabled": entry.enabled })));
         }
+    } else if !file_resolved_enabled && !explicit_group_enabled && is_store_scope {
+        // Match `plugin.toml` `default_enabled = false` when a store host launches
+        // without a config file or explicit `enabled` override.
+        layers.push((None, serde_json::json!({ "enabled": false })));
     }
     if let Some(entry) = group_configs.get(MEDIA_GROUP_NAME) {
         if !entry.config.is_null() {
@@ -2425,6 +2429,10 @@ fn build_plugin_from_slot(mut slot: StoreSlot) -> PluginBuilder {
                 slot_hello
                     .configure_from_hello(&params, cfg)
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let should_reconcile_disabled_channel = !pure_store
+                    && !should_backfill
+                    && flags.manages_channel
+                    && slot_hello.is_store_host();
                 let should_train = !pure_store
                     && has_train_cmds
                     && flags.landing_gate_enabled
@@ -2433,7 +2441,12 @@ fn build_plugin_from_slot(mut slot: StoreSlot) -> PluginBuilder {
                     && has_src_pipe
                     && flags.channel_enabled
                     && slot_hello.is_store_host();
-                if should_backfill || should_train || should_pipe || should_media_poll {
+                if should_backfill
+                    || should_reconcile_disabled_channel
+                    || should_train
+                    || should_pipe
+                    || should_media_poll
+                {
                     let slot_bg = slot_hello.clone();
                     let flags_bg = Arc::clone(&flags_hello);
                     let cfg_bg = Arc::clone(&cfg_hello);
@@ -2463,7 +2476,7 @@ fn build_plugin_from_slot(mut slot: StoreSlot) -> PluginBuilder {
                             })
                             .await;
                             if let Ok((slot_bg, Ok(store))) = opened {
-                                if should_backfill {
+                                if should_backfill || should_reconcile_disabled_channel {
                                     let slot_sync = slot_bg.clone();
                                     let flags_sync = Arc::clone(&flags_bg);
                                     let _ = tokio::task::spawn_blocking(move || {
@@ -2473,11 +2486,29 @@ fn build_plugin_from_slot(mut slot: StoreSlot) -> PluginBuilder {
                                         }
                                         cfg.enabled = cfg.enabled
                                             && lock_or_recover(&flags_sync).channel_enabled;
+                                        let req = if cfg.enabled {
+                                            ChannelSyncReq::default()
+                                        } else {
+                                            // Reconcile stale legacy channel nodes to disabled without
+                                            // seeding `channel:imp::flywheel` on a fresh store.
+                                            match store.node_get(FLYWHEEL_CHANNEL_NODE_ID) {
+                                                Ok(Some(n)) if !n.deleted => {
+                                                    ChannelSyncReq { metadata_only: true }
+                                                }
+                                                Ok(_) => return,
+                                                Err(e) => {
+                                                    eprintln!(
+                                                        "[flywheel] startup channel lookup failed: {e}"
+                                                    );
+                                                    return;
+                                                }
+                                            }
+                                        };
                                         if let Err(e) = sync_store_channel(
                                             store.as_ref(),
                                             &caller,
                                             &cfg,
-                                            &ChannelSyncReq::default(),
+                                            &req,
                                         ) {
                                             eprintln!(
                                                 "[flywheel] startup channel sync failed: {e}"

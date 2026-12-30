@@ -1757,7 +1757,7 @@ impl FlywheelConfig {
         let (stack_files, _) = resolve_stack_layer_config_paths(cfg_path, env_selector)?;
         let mut layers: Vec<(Option<String>, Value)> = Vec::new();
         let mut owner: Option<String> = None;
-        let mut inherited_enabled = true;
+        let mut inherited_enabled = false;
         for (label, layer_path) in stack_files {
             let layer_root = try_load_config_value(&layer_path).map_err(|e| {
                 format!(

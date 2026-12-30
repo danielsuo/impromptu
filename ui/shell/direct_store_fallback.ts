@@ -512,6 +512,33 @@ function nodeRecordToSwarmPost(node: NodeRecord): SwarmPostItem {
   };
 }
 
+function readBootDisabledPlugins(): ReadonlySet<string> {
+  const out = new Set<string>();
+  const add = (xs: readonly unknown[]): void => {
+    for (const v of xs) {
+      const k = typeof v === 'string' ? v.trim().toLowerCase() : '';
+      if (k) out.add(k);
+    }
+  };
+  let raw: unknown = (globalThis as Record<string, unknown>)['__impBootPlugins'];
+  const doc = typeof document !== 'undefined' ? document : null;
+  if (raw === undefined && doc) {
+    try {
+      const el = doc.getElementById?.('imp-mvp-plugins');
+      const txt = el?.tagName === 'SCRIPT' ? el.textContent?.trim() : '';
+      if (txt) raw = JSON.parse(txt);
+    } catch { /* ignore */ }
+  }
+  const dis = raw && typeof raw === 'object' ? (raw as Record<string, unknown>)['disabled'] : null;
+  if (Array.isArray(dis)) {
+    add(dis);
+  } else {
+    const meta = doc?.querySelector?.('meta[name="imp-disabled-plugins"]')?.getAttribute?.('content');
+    if (meta) add(meta.split(','));
+  }
+  return out;
+}
+
 function buildChannelsView(
   userNodes: readonly WireTaggedItem[],
   pluginNodes: readonly WireTaggedItem[],
@@ -549,11 +576,16 @@ function buildChannelsView(
       ...(typeof b['renamed_at'] === 'number' ? { renamed_at: b['renamed_at'] } : {}),
     });
   }
+  const disabledPlugins = readBootDisabledPlugins();
   for (const p of pluginNodes) {
     const b = p.node.body;
-    if (b['visible'] === false || b['enabled'] === false) continue;
+    if (b['visible'] === false || b['enabled'] === false || b['show_in_chat'] === false) continue;
     const rawId = typeof b['id'] === 'string' && b['id'].trim() ? b['id'].trim() : p.node.id.replace(/^channel:/, '');
     if (!rawId || rawId === 'main') continue;
+    const plugin = (typeof b['plugin'] === 'string' && b['plugin'].trim()
+      ? b['plugin']
+      : (rawId.startsWith('imp::') ? rawId.slice(5) : '')).trim().toLowerCase();
+    if (plugin && disabledPlugins.has(plugin)) continue;
     const ord = typeof b['order'] === 'number' && Number.isFinite(b['order']) ? b['order'] : 20;
     items.push({
       id: rawId,

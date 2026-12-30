@@ -692,7 +692,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     const inChatSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'view', 'chat') === 'chat');
     const requestedChannelSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'channel', ''));
     const channelNodesSig = computed(() => mergeChannelNodes(chQuery.value.items, bus.channelOverlay.value));
-    const registeredChannelsSig = computed(() => projectPluginChannels(channelNodesSig.value));
+    const registeredChannelsSig = computed(() => projectPluginChannels(channelNodesSig.value, bus.disabledPlugins.value));
     const userChannelsSig = computed(() => projectUserChannels(channelNodesSig.value));
     const visibleChannelsSig = computed(() => buildVisibleChannels(registeredChannelsSig.value, userChannelsSig.value));
     const selfIdSig = computed(() => {

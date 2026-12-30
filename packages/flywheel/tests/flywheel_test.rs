@@ -2752,14 +2752,16 @@ async fn oop_store_host_hello_backfills_human_tagged_tasks_over_armed_socket() {
 
     // 2. With `flywheel_channel` enabled and `principal = "store"`, `on_hello` backfills the
     //    human-tagged task and updates the `store`-owned channel node over the armed socket.
+    let env_fresh = env.clone();
     {
         let (cw, sr) = tokio::io::duplex(64 * 1024);
         let (sw, cr) = tokio::io::duplex(64 * 1024);
+        let env_c = env.clone();
         let psrv = tokio::spawn(async move {
             impromptu_flywheel::run_plugin_io_with_env_and_host(
                 BufReader::new(sr),
                 sw,
-                &env,
+                &env_c,
                 std::sync::Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
             )
             .await
@@ -2802,6 +2804,132 @@ async fn oop_store_host_hello_backfills_human_tagged_tasks_over_armed_socket() {
         assert!(migrated, "expected OOP store-host on_hello to migrate task-oop-1 and channel node");
         assert!(store.node_get(&task_root_message_id("task-oop-1")).unwrap().is_some());
         assert_eq!(store.node_get(FLYWHEEL_CHANNEL_NODE_ID).unwrap().unwrap().owner, "store");
+        let _ = client
+            .notify(impromptu_core::plugin::METHOD_PLUGIN_SHUTDOWN, json!({ "reason": "done" }))
+            .await;
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), psrv).await;
+    }
+
+    // 3. When `enabled` is omitted from config (default-off), `on_hello` reconciles a stale
+    //    existing `channel:imp::flywheel` node to `enabled: false, visible: false` without
+    //    migrating new tasks on `channel:main`.
+    {
+        fs::write(&cfg_path, "[plugins.flywheel]\ngrant_manifest = true\n").unwrap();
+        store
+            .node_put(
+                &alice,
+                NodePutReq {
+                    id: Some("task-oop-2".into()),
+                    tags: vec!["task".into(), "status:todo".into(), "channel:main".into()],
+                    body: json!({ "title": "Stay on main", "status": "todo", "channel": "main" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        let (cw, sr) = tokio::io::duplex(64 * 1024);
+        let (sw, cr) = tokio::io::duplex(64 * 1024);
+        let psrv = tokio::spawn(async move {
+            impromptu_flywheel::run_plugin_io_with_env_and_host(
+                BufReader::new(sr),
+                sw,
+                &env,
+                std::sync::Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+            )
+            .await
+        });
+        let client = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+        client
+            .call(
+                impromptu_core::plugin::METHOD_PLUGIN_HELLO,
+                json!({
+                    "rpc_version": impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION,
+                    "agent_id": "store",
+                    "host": {
+                        "config_path": cfg_path.to_string_lossy(),
+                        "store_target": db_path.to_string_lossy(),
+                        "principal": "store",
+                    },
+                    "config": {},
+                    "group_configs": {
+                        "flywheel_channel": { "enabled": true, "config": {} },
+                    }
+                }),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .expect("hello default-off store host");
+        let mut hidden = false;
+        for _ in 0..200 {
+            let ch = store.node_get(FLYWHEEL_CHANNEL_NODE_ID).unwrap().unwrap();
+            if ch.body["enabled"] == json!(false) && ch.body["visible"] == json!(false) {
+                hidden = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(hidden, "expected default-off on_hello to hide stale channel:imp::flywheel");
+        assert_eq!(store.node_get(FLYWHEEL_CHANNEL_NODE_ID).unwrap().unwrap().owner, "store");
+        assert!(store.node_get("task-oop-2").unwrap().unwrap().has_tag("channel:main"));
+        assert!(store.node_get(&task_root_message_id("task-oop-2")).unwrap().is_none());
+        let _ = client
+            .notify(impromptu_core::plugin::METHOD_PLUGIN_SHUTDOWN, json!({ "reason": "done" }))
+            .await;
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), psrv).await;
+    }
+
+    // 4. When `channel:imp::flywheel` is absent/deleted and no config file is supplied,
+    //    default-off store-scope `on_hello` does not seed it.
+    {
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::DeleteNode {
+                    id: FLYWHEEL_CHANNEL_NODE_ID.into(),
+                    actor: "store".into(),
+                }],
+            )
+            .unwrap();
+        let (cw, sr) = tokio::io::duplex(64 * 1024);
+        let (sw, cr) = tokio::io::duplex(64 * 1024);
+        let psrv = tokio::spawn(async move {
+            impromptu_flywheel::run_plugin_io_with_env_and_host(
+                BufReader::new(sr),
+                sw,
+                &env_fresh,
+                std::sync::Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+            )
+            .await
+        });
+        let client = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+        client
+            .call(
+                impromptu_core::plugin::METHOD_PLUGIN_HELLO,
+                json!({
+                    "rpc_version": impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION,
+                    "agent_id": "store",
+                    "host": {
+                        "store_target": db_path.to_string_lossy(),
+                        "principal": "store",
+                    },
+                    "config": {},
+                    "group_configs": {
+                        "flywheel_channel": { "enabled": true, "config": {} },
+                    }
+                }),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .expect("hello default-off fresh channel");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            store.node_get(FLYWHEEL_CHANNEL_NODE_ID).unwrap().is_none_or(|n| n.deleted),
+            "default-off on_hello must not seed channel:imp::flywheel"
+        );
         let _ = client
             .notify(impromptu_core::plugin::METHOD_PLUGIN_SHUTDOWN, json!({ "reason": "done" }))
             .await;
@@ -11433,8 +11561,15 @@ executor = "impromptu"
     //    `[stores.aux.plugins.flywheel] enabled = false`, and `[plugins.flywheel] enabled = true`
     //    overriding legacy `[flywheel] enabled = false` via live `config/reload`.
     for (label, doc, expected_en) in [
+        ("empty config defaults disabled", "", false),
+        (
+            "grant_manifest without enabled defaults disabled",
+            "[plugins.flywheel]\ngrant_manifest = true\n",
+            false,
+        ),
         ("plugins.disabled list", "[plugins]\ndisabled = [\"flywheel\"]\n", false),
         ("plugins bool shorthand", "[plugins]\nflywheel = false\n", false),
+        ("legacy flywheel=true opts in", "[flywheel]\nenabled = true\n", true),
         (
             "plugins.flywheel=false overrides legacy flywheel=true",
             "[flywheel]\nenabled = true\n\n[plugins.flywheel]\nenabled = false\n",
@@ -11447,6 +11582,11 @@ executor = "impromptu"
         ),
     ] {
         std::fs::write(&cfg_path, doc).unwrap();
+        assert_eq!(
+            FlywheelConfig::from_config_path_with_stack(&cfg_path, None).unwrap().enabled,
+            expected_en,
+            "{label}: from_config_path_with_stack"
+        );
         let (_, sp) = prepare_store_spec(&cfg_path, None);
         client
             .call(
@@ -16754,6 +16894,7 @@ async fn stack_layers_merge_sources_and_executors_by_id_with_provenance_and_vali
         base_dir.join("config.toml"),
         concat!(
             "[plugins.flywheel]\n",
+            "enabled = true\n",
             "scope_channels = [\"imp::flywheel\"]\n",
             "[[plugins.flywheel.executors]]\n",
             "id = \"impromptu\"\nlabel = \"Impromptu Base\"\nkind = \"impromptu\"\n",

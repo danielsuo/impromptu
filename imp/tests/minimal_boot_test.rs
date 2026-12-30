@@ -583,3 +583,71 @@ enabled = false
         );
     }
 }
+
+#[cfg(all(feature = "ui", feature = "pkg-flywheel", feature = "pkg-services"))]
+#[tokio::test]
+async fn fresh_default_config_disables_flywheel_until_opted_in() {
+    let (tmp, home, state) = isolated_dirs();
+    let cfg_path = tmp.path().join("probe.toml");
+
+    for (label, raw) in [
+        ("empty config", ""),
+        ("grant_manifest only", "[plugins.flywheel]\ngrant_manifest = true\n"),
+    ] {
+        fs::write(&cfg_path, raw).expect("write probe config");
+        let (enabled, disabled) =
+            impromptu::builtins::resolve_oss_static_plugin_packs(Some(&cfg_path))
+                .expect("resolve static plugin packs");
+        assert!(
+            enabled.iter().all(|(name, _)| *name != "flywheel"),
+            "{label}: flywheel must not be enabled by default"
+        );
+        assert!(
+            disabled.iter().any(|name| name == "flywheel"),
+            "{label}: flywheel must be listed in disabled packs: {disabled:?}"
+        );
+    }
+
+    fs::write(&cfg_path, "[plugins.flywheel]\nenabled = true\n").expect("write opt-in config");
+    let (enabled, disabled) =
+        impromptu::builtins::resolve_oss_static_plugin_packs(Some(&cfg_path))
+            .expect("resolve opted-in static plugin packs");
+    assert!(enabled.iter().any(|(name, _)| *name == "flywheel"));
+    assert!(disabled.iter().all(|name| name != "flywheel"));
+
+    // Zero-config `imp ui` reports `flywheel` in `disabled[]` and omits it from `enabled[]`.
+    let stderr_path = tmp.path().join("ui_fresh.stderr");
+    let (mut child, url) = spawn_static_ui(&home, &state, &stderr_path, &[]);
+    let client = loopback_client();
+    let body: Value = client
+        .get(format!("{url}/api/mvp/plugins"))
+        .send()
+        .await
+        .expect("GET /api/mvp/plugins")
+        .json()
+        .await
+        .expect("parse mvp/plugins");
+    child.kill_group();
+    let en = body["enabled"].as_array().expect("enabled array");
+    let dis = body["disabled"].as_array().expect("disabled array");
+    assert!(en.iter().all(|e| e["name"].as_str() != Some("flywheel")), "{body}");
+    assert!(dis.iter().any(|v| v.as_str() == Some("flywheel")), "{body}");
+
+    // Zero-config materialized `imp.default.toml` explicitly records `enabled = false`.
+    let default_cfg_path = agent_test_common::with_env(
+        "XDG_STATE_HOME",
+        Some(state.to_str().expect("utf-8 state dir")),
+        || {
+            impromptu::default_config::resolve_default_oss_config()
+                .expect("resolve default OSS config")
+                .expect("default OSS config path")
+        },
+    );
+    let default_cfg_raw = fs::read_to_string(&default_cfg_path).expect("read imp.default.toml");
+    let parsed: toml::Value = toml::from_str(&default_cfg_raw).expect("parse imp.default.toml");
+    assert_eq!(
+        parsed["plugins"]["flywheel"]["enabled"].as_bool(),
+        Some(false),
+        "imp.default.toml must set [plugins.flywheel] enabled = false:\n{default_cfg_raw}"
+    );
+}

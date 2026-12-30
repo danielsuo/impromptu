@@ -5,8 +5,8 @@ import type { ImpClient } from '@imp/core/host/client.js';
 import type { CommitOp, JsonObject, Precondition } from '@imp/core/idb.js';
 import { isProtoKey } from '@imp/core/layout.js';
 import type { SyncTransport, TransportCommitResult } from '@imp/core/state.js';
-import type { SwarmOfflineCacheLike } from './channel_mute.js';
-import { normalizeChannelParam } from './channels.js';
+import { type SwarmOfflineCacheLike, peekDocDisabledPlugins } from './channel_mute.js';
+import { PLUGIN_CHANNEL_PREFIX, normalizeChannelParam } from './channels.js';
 
 const canonJson = (v: unknown): string =>
   v === null || typeof v !== 'object' ? (JSON.stringify(v) ?? 'null')
@@ -808,14 +808,21 @@ function mapUserChannelRecord(n: StoreRawNode): Record<string, unknown> | null {
   };
 }
 
-function mapPluginChannelRecord(n: StoreRawNode): Record<string, unknown> | null {
+function mapPluginChannelRecord(n: StoreRawNode, disabled?: ReadonlySet<string>): Record<string, unknown> | null {
   if (!n.id.startsWith('channel:') || !n.tags.includes('plugin_channel')) return null;
   const id = n.id.slice('channel:'.length);
+  const plugin = (dsStrOf(n.body['plugin']) || (id.startsWith(PLUGIN_CHANNEL_PREFIX) ? id.slice(PLUGIN_CHANNEL_PREFIX.length) : '')).trim().toLowerCase();
+  const enabled = n.body['enabled'] === true && !(plugin && disabled?.has(plugin));
+  const showInChat = n.body['show_in_chat'] === undefined || n.body['show_in_chat'] === true;
+  const visible = (n.body['visible'] === undefined || n.body['visible'] === true) && enabled && showInChat;
   return {
     id,
     label: dsStrOf(n.body['label'], id),
     description: dsStrOf(n.body['description']),
     source: 'plugin',
+    ...(plugin ? { plugin } : {}),
+    enabled,
+    visible,
     editable: false,
     version: n.version,
   };
@@ -1077,16 +1084,18 @@ export async function swarmDirectFetch(
         v1QueryNodes(client, ds, ['plugin_channel'], sig, 200, fx),
       ]);
       for (const r of [uRes, pRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
+      const disabled = peekDocDisabledPlugins();
       const channels: Record<string, unknown>[] = [{ id: 'main', label: 'main', description: '', source: 'builtin', editable: false }];
       for (const n of uRes.nodes) { const c = mapUserChannelRecord(n); if (c) channels.push(c); }
-      for (const n of pRes.nodes) { const c = mapPluginChannelRecord(n); if (c) channels.push(c); }
+      for (const n of pRes.nodes) { const c = mapPluginChannelRecord(n, disabled); if (c && c['visible'] === true) channels.push(c); }
       return jsonResp(200, { ok: true, channels });
     }
     if (path.startsWith('/api/channels/')) {
       const cid = decodeURIComponent(path.slice('/api/channels/'.length).split('/')[0] ?? '');
       const rd = await v1ReadNode(client, ds, `channel:${cid}`, sig, fx);
       if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
-      const c = rd.node ? (mapUserChannelRecord(rd.node) ?? mapPluginChannelRecord(rd.node)) : null;
+      const pc = rd.node ? mapPluginChannelRecord(rd.node, peekDocDisabledPlugins()) : null;
+      const c = rd.node ? (mapUserChannelRecord(rd.node) ?? (pc?.['visible'] === true ? pc : null)) : null;
       if (!c) return jsonResp(404, { error: `Channel '${cid}' not found` });
       return jsonResp(200, { ok: true, channel: c });
     }

@@ -1789,7 +1789,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         if (pgOut.kind !== 'ok') continue;
         for (const node of pgOut.page.items) {
           const body = isObj(node['body']) ? node['body'] : null;
-          if (isPlugin && (body?.['visible'] === false || body?.['enabled'] === false)) continue;
+          if (isPlugin && (body?.['visible'] === false || body?.['enabled'] === false || body?.['show_in_chat'] === false)) continue;
           const rid = asTrim(node['id']).replace(/^channel:/i, '');
           const id = ((body ? asTrim(body['id']) : '') || rid || (body ? asTrim(body['name']) : '')).toLowerCase();
           if (!id) continue;
@@ -1803,7 +1803,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       discoveredChannels = found;
     }
     if (discoveredChannels) {
-      for (const c of discoveredChannels) add(c);
+      const disabled = new Set(opts.getDisabledPlugins().map((s) => s.trim().toLowerCase()));
+      for (const c of discoveredChannels) {
+        if (c.isPlugin && c.id.startsWith('imp::') && disabled.has(c.id.slice(5))) continue;
+        add(c);
+      }
     }
     return { kind: 'ok', channels: [...byId.values()] };
   }

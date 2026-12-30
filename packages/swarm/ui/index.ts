@@ -92,6 +92,7 @@ import {
 import {
   type WaitingSubscribeStoreDelta,
   acquireChannelMuteStore,
+  bindBusDisabledPlugins,
   getSharedOfflineCache,
   isSwarmAuthBlocked,
   onWaitingActivityHint,
@@ -259,6 +260,7 @@ export interface SwarmPluginWidgetHost {
   readonly signal: AbortSignal;
   readonly document?: Document;
   readonly view?: ReadonlySignal<string>;
+  readonly disabledPlugins?: ReadonlySignal<readonly string[]>;
   readonly state?: AnyUiState;
   readonly subscribeStoreDelta?: WaitingSubscribeStoreDelta;
   readonly chromeSummary?: ReadonlySignal<(BriefChromeSummaryLike & { readonly waitingCount?: number; readonly waitingForMeCount?: number }) | null>;
@@ -315,6 +317,7 @@ export interface SwarmWorkbenchHost {
   readonly chromeSummary?: ReadonlySignal<BriefChromeSummaryLike | null>;
   readonly state?: { readonly sync?: ReadonlySignal<BriefSyncLike> };
   readonly params?: ReadonlySignal<Readonly<Record<string, string>>>;
+  readonly disabledPlugins?: ReadonlySignal<readonly string[]>;
   readonly readCache?: SwarmReadCacheLike | null;
   readonly navigateView: (view: string, extra?: Readonly<Record<string, string>>) => void;
   readonly openDetail?: (value: string, opts?: { readonly pageId?: string; readonly focusOmnibox?: boolean }) => boolean;
@@ -384,6 +387,7 @@ export function createSwarmOmniboxProvider(
   state: AnyUiState,
   opts: {
     readonly signal: AbortSignal;
+    readonly document?: Document | null;
     readonly omniboxConfig?: SwarmOmniboxConfig;
     readonly navigate?: (next: Readonly<Record<string, unknown>>) => void;
     readonly getViewerUserName?: () => string;
@@ -560,7 +564,7 @@ function attachBackgroundUnreadPublisher(opts: {
       }));
       const selfId = resolveViewerHandle(getViewerUserName?.());
       const chNodes = mergeChannelNodes(cq.items, overlay);
-      const registered = projectPluginChannels(chNodes);
+      const registered = projectPluginChannels(chNodes, bus.disabledPlugins.value);
       const userChannels = projectUserChannels(chNodes);
       const visible = buildVisibleChannels(registered, userChannels);
       const routedAboutIds = buildRoutedAboutIndex(tq.items, registered, userChannels);
@@ -648,6 +652,9 @@ function attachBackgroundUnreadPublisher(opts: {
  */
 export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidgetHost): void {
   const bgDoc = host?.document ?? (typeof document !== 'undefined' ? document : null);
+  if (host?.disabledPlugins && host.signal && bgDoc) {
+    bindBusDisabledPlugins(acquireSwarmBus(bgDoc, host.signal), host.disabledPlugins, host.signal);
+  }
   if (host?.setIdleWarmHint && host.signal && bgDoc) {
     setBusIdleWarmHint(acquireSwarmBus(bgDoc, host.signal), host.setIdleWarmHint, host.signal);
   }
@@ -737,7 +744,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
     if (host.registerOmniboxProvider && host.omniboxConfig?.enabled === true) {
       for (const prov of [
         createSwarmMentionsProvider(state, { signal, ...pickDef(host, ['getViewerUserName']) }),
-        createSwarmOmniboxProvider(state, { signal, ...pickDef(host, ['omniboxConfig', 'navigate', 'getViewerUserName']) }),
+        createSwarmOmniboxProvider(state, { signal, document: bgDoc, ...pickDef(host, ['omniboxConfig', 'navigate', 'getViewerUserName']) }),
         createSwarmGoProvider(state, { signal, document: bgDoc, omniboxConfig: host.omniboxConfig, ...pickDef(host, ['view', 'navigate']) }),
       ]) host.registerOmniboxProvider(prov, signal);
     }
@@ -748,7 +755,8 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
       const sendChQuery = queryNodes(state, undefined, signal, CHANNEL_QUERY_TAGS);
       const readCh = () => {
         const items = bus ? mergeChannelNodes(sendChQuery.peek().items, bus.channelOverlay.peek()) : sendChQuery.peek().items;
-        const registered = projectPluginChannels(items), userChannels = projectUserChannels(items);
+        const registered = projectPluginChannels(items, bus?.disabledPlugins.peek());
+        const userChannels = projectUserChannels(items);
         return { registered, userChannels, visible: buildVisibleChannels(registered, userChannels) };
       };
       const readVisibleChannels = (): readonly ChatChannelItem[] => readCh().visible;
@@ -884,6 +892,7 @@ export function registerWorkbenchPlugin(wb: SwarmWorkbenchHost): () => void {
   const ac = new AbortController();
   const doc = wb.document ?? (typeof document !== 'undefined' ? document : null);
   const wbBus = doc ? acquireSwarmBus(doc, ac.signal) : null;
+  if (wbBus && wb.disabledPlugins) bindBusDisabledPlugins(wbBus, wb.disabledPlugins, ac.signal);
   if (wbBus && wb.readCache) bindBusReadCache(wbBus, wb.readCache, ac.signal);
   const unwindChat: NonNullable<SwarmWorkbenchPageHook['onUnwindDetail']> = (p, c) => {
     const tid = (p['thread'] ?? '').trim();

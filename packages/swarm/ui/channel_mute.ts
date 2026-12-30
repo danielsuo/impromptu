@@ -1595,3 +1595,69 @@ export function describeEmptyChatFilter(q: string, shortcuts: ChatFilterShortcut
   if (shortcuts.working && parts.length === 1) return 'No messages are currently being worked on.';
   return scope ? `No ${scope} messages in this channel.` : 'No messages matched the current filter.';
 }
+
+const EMPTY_DISABLED: ReadonlySet<string> = new Set();
+const docDisabledPlugins = new WeakMap<Document, Signal<ReadonlySet<string>>>();
+
+function toDisabledSet(xs: readonly unknown[]): ReadonlySet<string> {
+  let s: Set<string> | null = null;
+  for (const v of xs) {
+    const k = typeof v === 'string' ? v.trim().toLowerCase() : '';
+    if (k) (s ??= new Set()).add(k);
+  }
+  return s ?? EMPTY_DISABLED;
+}
+
+/** Reads disabled plugin names from boot manifest or `<meta name="imp-disabled-plugins">`. */
+export function readBootDisabledPlugins(doc?: Document | null): ReadonlySet<string> {
+  const d = doc ?? (typeof document !== 'undefined' ? document : null);
+  let raw: unknown = (d?.defaultView as unknown as Record<string, unknown> | null | undefined)?.['__impBootPlugins']
+    ?? (globalThis as Record<string, unknown>)['__impBootPlugins'];
+  if (raw === undefined && d) {
+    try {
+      const el = d.getElementById?.('imp-mvp-plugins');
+      const txt = el?.tagName === 'SCRIPT' ? el.textContent?.trim() : '';
+      if (txt) raw = JSON.parse(txt);
+    } catch { /* ignore */ }
+  }
+  const dis = raw && typeof raw === 'object' ? (raw as Record<string, unknown>)['disabled'] : null;
+  if (Array.isArray(dis)) return toDisabledSet(dis);
+  const meta = d?.querySelector?.('meta[name="imp-disabled-plugins"]')?.getAttribute?.('content');
+  return meta ? toDisabledSet(meta.split(',')) : EMPTY_DISABLED;
+}
+
+/** Creates and registers the reactive disabled-plugin signal for `doc`. */
+export function createDocDisabledPlugins(doc: Document): Signal<ReadonlySet<string>> {
+  const s = signal<ReadonlySet<string>>(readBootDisabledPlugins(doc));
+  docDisabledPlugins.set(doc, s);
+  return s;
+}
+
+/** Returns the live disabled-plugin set for `doc` (or boot metadata when no bus is mounted). */
+export function peekDocDisabledPlugins(doc?: Document | null): ReadonlySet<string> {
+  const d = doc ?? (typeof document !== 'undefined' ? document : null);
+  return (d && docDisabledPlugins.get(d)?.peek()) || readBootDisabledPlugins(d);
+}
+
+/** Binds a reactive host `disabledPlugins` signal onto `bus.disabledPlugins`. */
+export function bindBusDisabledPlugins(
+  bus: { readonly disabledPlugins: Signal<ReadonlySet<string>> },
+  src: ReadonlySignal<readonly string[]>,
+  sig: AbortSignal,
+): void {
+  if (sig.aborted) return;
+  effect(() => {
+    const next = toDisabledSet(src.value);
+    const cur = bus.disabledPlugins.peek();
+    if (next.size !== cur.size || [...next].some((k) => !cur.has(k))) bus.disabledPlugins.value = next;
+  }, { signal: sig });
+}
+
+/** Drops plugin-owned channels whose owning plugin is currently host-disabled. */
+export function filterEnabledChannels<T extends { readonly source: string; readonly plugin?: string }>(
+  items: readonly T[],
+  disabled: ReadonlySet<string>,
+): readonly T[] {
+  if (!disabled.size || !items.length) return items;
+  return items.filter((c) => c.source !== 'plugin' || !c.plugin || !disabled.has(c.plugin));
+}

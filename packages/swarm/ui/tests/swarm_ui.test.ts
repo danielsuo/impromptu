@@ -3708,6 +3708,24 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
       ['m-main', 'm-legacy', 'm-unknown', 'm-fw-about'],
     );
 
+    // Host-disabled plugins hide even a stale `enabled: true, show_in_chat: true, visible: true`
+    // channel node while keeping other enabled (e.g. non-UI) plugin channels visible and keeping
+    // historical `imp::flywheel` messages isolated from `main` (task-7622).
+    const customVisible = mkChNode('channel:imp::custom', {
+      name: 'imp::custom', label: 'imp::custom', plugin: 'custom', source: 'plugin',
+      enabled: true, show_in_chat: true, visible: true, order: 20,
+    });
+    const hostDisReg = ch.projectPluginChannels([fwVisible, customVisible], new Set(['flywheel']));
+    const hostDisVis = ch.buildVisibleChannels(hostDisReg);
+    assert.deepEqual(hostDisVis.map((c: { id: string }) => c.id), ['main', 'imp::custom']);
+    assert.equal(ch.resolveActiveChannel('imp::flywheel', hostDisVis), 'main');
+    assert.equal(ch.resolveActiveChannel('imp::custom', hostDisVis), 'imp::custom');
+    const hostDisRouted = ch.buildRoutedAboutIndex([taskNode, histTask], hostDisReg);
+    assert.deepEqual(
+      ch.filterMessagesForChannel(msgsWithHist, 'main', hostDisReg, hostDisRouted).map((m: { id: string }) => m.id),
+      ['m-main', 'm-legacy', 'm-unknown', 'm-fw-about'],
+    );
+
     // Omnibox store provider hides plugin-channel `Threads` when hidden/disabled, and when visible
     // routes threads/tasks with `channel: 'imp::flywheel'` (preferring detached `flywheel_thread_id`).
     {
@@ -3754,6 +3772,57 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
         assert.equal(hidItems.some((i) => i.id === 'swarm.store:channel:imp::flywheel'), false);
         assert.ok(hidItems.some((i) => i.id === 'swarm.store:m-human'));
       }
+
+      // Stale `enabled: true, visible: true` node is also hidden reactively in `>` and `?`
+      // omnibox providers when `bus.disabledPlugins` marks the owning plugin disabled (task-7622).
+      const busMod = await import(new URL('../dist/bus.js', import.meta.url).href);
+      const muteMod = await import(new URL('../dist/channel_mute.js', import.meta.url).href);
+      const searchMod = await import(new URL('../dist/search_tags.js', import.meta.url).href);
+      const scriptDoc = {
+        getElementById: (id: string) => id === 'imp-mvp-plugins'
+          ? { tagName: 'SCRIPT', textContent: JSON.stringify({ enabled: [{ name: 'swarm' }], disabled: [' Flywheel ', 'computer'] }) }
+          : null,
+        querySelector: () => null,
+      } as unknown as Document;
+      const metaDoc = {
+        getElementById: () => null,
+        querySelector: (sel: string) => sel === 'meta[name="imp-disabled-plugins"]'
+          ? { getAttribute: () => 'flywheel, ' }
+          : null,
+      } as unknown as Document;
+      assert.deepEqual([...muteMod.readBootDisabledPlugins(scriptDoc)].sort(), ['computer', 'flywheel']);
+      assert.deepEqual([...muteMod.readBootDisabledPlugins(metaDoc)], ['flywheel']);
+      assert.deepEqual(
+        muteMod.filterEnabledChannels(
+          [
+            { id: 'main', source: 'builtin' },
+            { id: 's1:imp::flywheel', source: 'plugin', plugin: 'flywheel' },
+            { id: 's1:imp::custom', source: 'plugin', plugin: 'custom' },
+          ],
+          new Set(['flywheel']),
+        ).map((c: { id: string }) => c.id),
+        ['main', 's1:imp::custom'],
+      );
+      const fakeBus = busMod.acquireSwarmBus(scriptDoc, ac.signal);
+      const hostDisSig = makeSig<readonly string[]>(['flywheel']);
+      muteMod.bindBusDisabledPlugins(fakeBus, hostDisSig, ac.signal);
+      assert.deepEqual([...muteMod.peekDocDisabledPlugins(scriptDoc)], ['flywheel']);
+      sig.value = { items: [fwVisible, ...baseNodes], total: 4, loading: false };
+      const scopedStoreProv = searchMod.createSwarmStoreOmnibox(st, {
+        signal: ac.signal, document: scriptDoc, omniboxConfig: { enabled: true },
+      });
+      const scopedGoProv = searchMod.createSwarmGoProvider(st, {
+        signal: ac.signal, document: scriptDoc, omniboxConfig: { enabled: true },
+      });
+      const disStore = await scopedStoreProv.query({ trigger: '?', query: '', signal: ac.signal });
+      const disGo = await scopedGoProv.query({ trigger: '>', query: '', signal: ac.signal });
+      assert.equal(disStore.some((i: { id: string }) => i.id === 'swarm.store:channel:imp::flywheel' || i.id === 'swarm.store:fw-root-1'), false);
+      assert.equal(disGo.some((i: { id: string }) => i.id === 'swarm.go:channel:imp::flywheel'), false);
+      hostDisSig.value = [];
+      const enStore = await scopedStoreProv.query({ trigger: '?', query: '', signal: ac.signal });
+      const enGo = await scopedGoProv.query({ trigger: '>', query: '', signal: ac.signal });
+      assert.equal(enStore.some((i: { id: string }) => i.id === 'swarm.store:channel:imp::flywheel'), true);
+      assert.equal(enGo.some((i: { id: string }) => i.id === 'swarm.go:channel:imp::flywheel'), true);
       ac.abort();
     }
 

@@ -166,7 +166,7 @@ export function bindChatAux(
     const src = srcSig ? srcSig.value : null;
     const overlay = bus ? bus.channelOverlay.value : undefined;
     const chItems = src && overlay ? mergeChannelNodes(src.chQuery.value.items, overlay) : (src ? src.chQuery.value.items : []);
-    const channels = buildVisibleChannels(projectPluginChannels(chItems), projectUserChannels(chItems));
+    const channels = buildVisibleChannels(projectPluginChannels(chItems, bus?.disabledPlugins.value), projectUserChannels(chItems));
     const muted = mutes ? mutes.muted.value : null;
     const offline = (sync?.value.phase ?? src?.state.sync?.value.phase) === 'offline';
     const snap = buildChatAuxSnapshot({

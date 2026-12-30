@@ -2753,7 +2753,7 @@ fn load_builtin_flywheel_runtime(
 ) -> Result<Arc<impromptu_flywheel::FlywheelCommandRuntime>, String> {
     let flywheel_cfg = match cfg_path.filter(|p| p.is_file()) {
         Some(p) => impromptu_flywheel::FlywheelConfig::from_config_path_with_stack(p, None)?,
-        None => impromptu_flywheel::FlywheelConfig::default(),
+        None => impromptu_flywheel::FlywheelConfig { enabled: false, ..Default::default() },
     };
     Ok(Arc::new(impromptu_flywheel::FlywheelCommandRuntime::new(flywheel_cfg)))
 }

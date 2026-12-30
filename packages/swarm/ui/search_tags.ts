@@ -50,6 +50,7 @@ import {
   CHANNEL_QUERY_TAGS,
   type ChatChannelItem,
   MAIN_CHANNEL,
+  PLUGIN_CHANNEL_PREFIX,
   PLUGIN_CHANNEL_TAG,
   type PluginChannelDescriptor,
   USER_CHANNEL_TAG,
@@ -788,7 +789,7 @@ export function createSwarmGoProvider(
       const normQ = query.trim().toLowerCase();
       const hasQuery = normQ.length > 0;
       const chNodes = bus ? mergeChannelNodes(chSig.peek().items, bus.channelOverlay.peek()) : chSig.peek().items;
-      const visible = buildVisibleChannels(projectPluginChannels(chNodes), projectUserChannels(chNodes));
+      const visible = buildVisibleChannels(projectPluginChannels(chNodes, bus?.disabledPlugins.peek()), projectUserChannels(chNodes));
       const activeCh = inChat && bus ? (bus.activeChannel.peek() || MAIN_CHANNEL) : '';
       const out: OmniboxItem[] = visible.map((ch, idx) => ({
         id: `swarm.go:channel:${ch.id}`,
@@ -1368,6 +1369,7 @@ export function createSwarmStoreOmnibox(
   state: AnyUiState,
   opts: {
     readonly signal: AbortSignal;
+    readonly document?: Document | null;
     readonly omniboxConfig?: SwarmOmniboxConfig;
     readonly navigate?: (next: Readonly<Record<string, unknown>>) => void;
     readonly getViewerUserName?: () => string;
@@ -1381,7 +1383,12 @@ export function createSwarmStoreOmnibox(
   const includeSet = new Set(includeTags);
   const excludeTags = new Set(cfg.excludeTags?.length ? cfg.excludeTags : DEFAULT_STORE_EXCLUDE_TAGS);
   const excludePrefixes = cfg.excludeTagPrefixes?.length ? cfg.excludeTagPrefixes : DEFAULT_STORE_EXCLUDE_PREFIXES;
+  const bus = opts.document ? acquireSwarmBus(opts.document, opts.signal) : null;
   let storeVer = 0;
+  let curDisabled: ReadonlySet<string> | undefined;
+  if (bus) {
+    effect(() => { curDisabled = bus.disabledPlugins.value; storeVer += 1; }, { signal: opts.signal });
+  }
   const loader = createLazyOmniboxLoader<OmniboxItem>(
     state, includeTags, CHANNEL_QUERY_TAGS, MAX_STORE_INDEX_ITEMS, opts.signal, () => { storeVer += 1; },
   );
@@ -1446,7 +1453,7 @@ export function createSwarmStoreOmnibox(
     if (tags.includes('channel')) {
       const isPluginCh = tags.includes(PLUGIN_CHANNEL_TAG);
       if (isPluginCh || tags.includes(USER_CHANNEL_TAG)) {
-        const parsed = isPluginCh ? parsePluginChannelNode(node) : parseUserChannelNode(node);
+        const parsed = isPluginCh ? parsePluginChannelNode(node, curDisabled) : parseUserChannelNode(node);
         if (!parsed || ('visible' in parsed && !parsed.visible)) return null;
         return mk('channel', {
           label: `> ${parsed.label}`,
@@ -1460,6 +1467,8 @@ export function createSwarmStoreOmnibox(
       }
       const ch = strOf(body, 'name') || strOf(body, 'channel') || node.id.replace(/^channel:/, '');
       if (!ch) return null;
+      const chLc = ch.trim().toLowerCase();
+      if (chLc.startsWith(PLUGIN_CHANNEL_PREFIX) && curDisabled?.has(chLc.slice(PLUGIN_CHANNEL_PREFIX.length))) return null;
       const desc = strOf(body, 'description') || 'Channel filter';
       return mk('channel', {
         label: `> ${ch}`,
@@ -1502,7 +1511,8 @@ export function createSwarmStoreOmnibox(
   const getCached = createOmniboxVersionedCache<OmniboxItem>(() => {
     const raw = [...loader.nodes.peek().items].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
     const chItems = loader.channels.peek().items;
-    const registered = projectPluginChannels(chItems);
+    curDisabled = bus?.disabledPlugins.peek();
+    const registered = projectPluginChannels(chItems, curDisabled);
     const registeredById = new Map(registered.map((rc) => [rc.id, rc]));
     const userChannels = projectUserChannels(chItems);
     const userById = new Map(userChannels.map((uc) => [uc.id, uc]));

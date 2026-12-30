@@ -203,7 +203,7 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
     DefaultPluginEntry {
         name: "flywheel",
         embedded_manifest: include_str!("../../packages/flywheel/plugin.toml"),
-        oop_toml: "",
+        oop_toml: "enabled = false\ngrant_manifest = true",
     },
     #[cfg(feature = "pkg-gemini")]
     DefaultPluginEntry {

@@ -2877,4 +2877,62 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.ok(bInbox.decide.some((d) => d.id === 'decision:inbox:inb-reply-unbound'));
     assert.equal(bInbox.decide.some((d) => d.id === 'decision:inbox:inb-reply-cos-draft'), false);
   });
+
+  it('hides disabled/hidden plugin channels from /api/channels while still excluding them from main feed (task-7622)', async () => {
+    const nodes = new Map<string, Record<string, unknown>>([
+      ['channel:ops', { id: 'channel:ops', owner: 'human:alice', tags: ['channel', 'user_channel', 'channel:ops'], body: { name: 'ops', label: 'ops', source: 'user' }, version: 1, updated_at: 10 }],
+      ['channel:imp::flywheel', { id: 'channel:imp::flywheel', owner: 'store', tags: ['channel', 'plugin_channel', 'channel:imp::flywheel'], body: { name: 'imp::flywheel', label: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true }, version: 2, updated_at: 10 }],
+      ['channel:imp::custom', { id: 'channel:imp::custom', owner: 'store', tags: ['channel', 'plugin_channel', 'channel:imp::custom'], body: { name: 'imp::custom', label: 'imp::custom', plugin: 'custom', source: 'plugin', enabled: true, show_in_chat: true, visible: true }, version: 1, updated_at: 10 }],
+      ['channel:imp::quiet', { id: 'channel:imp::quiet', owner: 'store', tags: ['channel', 'plugin_channel', 'channel:imp::quiet'], body: { name: 'imp::quiet', label: 'imp::quiet', plugin: 'quiet', source: 'plugin', enabled: true, show_in_chat: false, visible: false }, version: 1, updated_at: 10 }],
+    ]);
+    const seenMsgExcludes: string[][] = [];
+    const client = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(u: string, init?: RequestInit) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (u.endsWith('/api/v1/query')) {
+          const q = (body['query'] ?? {}) as Record<string, unknown>;
+          const tag = String(q['tag'] ?? '');
+          if (tag === 'message') {
+            const ex = (q['exclusion'] as { exclude_tags?: string[] } | undefined)?.exclude_tags ?? [];
+            seenMsgExcludes.push(ex);
+          }
+          const items = [...nodes.values()]
+            .filter((n) => (n['tags'] as string[]).includes(tag))
+            .map((node) => ({ node, out_edges: [] }));
+          return new Response(JSON.stringify({ result: { items, exhausted: true } }), { status: 200 });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const rd = (body['read'] ?? {}) as Record<string, unknown>;
+          if (rd['Node']) return new Response(JSON.stringify({ result: { Node: nodes.get((rd['Node'] as { id: string }).id) ?? null } }), { status: 200 });
+          if (rd['Table']) return new Response(JSON.stringify({ result: { Table: { rows: [], version: 0 } } }), { status: 200 });
+          return new Response(JSON.stringify({ result: { Edges: [] } }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    };
+    const g = globalThis as Record<string, unknown>;
+    const hadBoot = Object.hasOwn(g, '__impBootPlugins');
+    const prevBoot = g['__impBootPlugins'];
+    try {
+      g['__impBootPlugins'] = { enabled: [{ name: 'swarm' }], disabled: ['flywheel'] };
+      const disJson = (await (await directMod.swarmDirectFetch(client, '/api/channels'))!.json()) as { channels: Array<{ id: string }> };
+      assert.deepEqual(disJson.channels.map((c) => c.id), ['main', 'ops', 'imp::custom']);
+      const fwGet = await directMod.swarmDirectFetch(client, '/api/channels/imp%3A%3Aflywheel');
+      assert.equal(fwGet?.status, 404);
+      const feedRes = await directMod.swarmDirectFetch(client, '/api/feed?channel=main');
+      assert.equal(feedRes?.status, 200);
+      assert.ok(seenMsgExcludes[0]?.includes('channel:imp::flywheel'), 'disabled plugin channel stays excluded from main feed');
+
+      g['__impBootPlugins'] = { enabled: [{ name: 'swarm' }, { name: 'flywheel' }], disabled: [] };
+      const enJson = (await (await directMod.swarmDirectFetch(client, '/api/channels'))!.json()) as { channels: Array<{ id: string }> };
+      assert.deepEqual(enJson.channels.map((c) => c.id), ['main', 'ops', 'imp::flywheel', 'imp::custom']);
+      const fwGetEn = await directMod.swarmDirectFetch(client, '/api/channels/imp%3A%3Aflywheel');
+      assert.equal(fwGetEn?.status, 200);
+    } finally {
+      if (hadBoot) g['__impBootPlugins'] = prevBoot;
+      else delete g['__impBootPlugins'];
+    }
+  });
 });

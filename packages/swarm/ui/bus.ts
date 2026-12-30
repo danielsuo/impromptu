@@ -33,7 +33,7 @@ import {
   formatHumanPrincipal,
   resolveAuxRef,
 } from './graph.js';
-import { swarmJson } from './channel_mute.js';
+import { createDocDisabledPlugins, swarmJson } from './channel_mute.js';
 import {
   canRecordOptimisticWake,
   dismissLegacyReplyOutboxOp,
@@ -123,6 +123,7 @@ export interface SwarmSharedBus {
   readonly route: Signal<SwarmRouteSnapshot>;
   readonly activeChannel: Signal<string>;
   readonly channelOverlay: Signal<SwarmChannelOverlay>;
+  readonly disabledPlugins: Signal<ReadonlySet<string>>;
   readonly pendingSends: Signal<readonly PendingSendRecord[]>;
   readonly ackedSends: Signal<readonly OutboxEntry[]>;
   readonly restoreFocusTo: Signal<string | null>;
@@ -197,6 +198,7 @@ export function acquireSwarmBus(doc: Document, sig: AbortSignal): SwarmSharedBus
       route,
       activeChannel: signal<string>('main'),
       channelOverlay: signal<SwarmChannelOverlay>(EMPTY_SWARM_CHANNEL_OVERLAY),
+      disabledPlugins: createDocDisabledPlugins(doc),
       pendingSends: signal<readonly PendingSendRecord[]>([]),
       ackedSends: signal<readonly OutboxEntry[]>([]),
       restoreFocusTo: signal<string | null>(null),

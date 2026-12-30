@@ -132,7 +132,11 @@ function buildImportMap(origin: string): string {
   return JSON.stringify({imports}).replace(/</g, '\\u003c');
 }
 
-function buildHtml(origin: string): string {
+function buildHtml(origin: string, disabledPlugins = ''): string {
+  const safeDisabled = disabledPlugins.replace(/[^a-z0-9_,-]/gi, '');
+  const disabledMeta = safeDisabled
+    ? `\n  <meta name="imp-disabled-plugins" content="${safeDisabled}">`
+    : '';
   const uiBase = `${origin}/assets/${MANIFEST_HASH}/ui`;
   const compCss = Object.keys(MANIFEST.assets)
     .filter((k) => k.startsWith('ui/components/') && k.endsWith('.css'))
@@ -162,7 +166,7 @@ function buildHtml(origin: string): string {
 <html lang="en" data-theme="warm-paper" data-scheme="light" data-contrast="normal" data-motion="reduce" dir="ltr">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1">${disabledMeta}
   <title>task-6346 imp::flywheel channel CDP</title>
   <link rel="stylesheet" href="${uiBase}/theme.css">
   <link rel="stylesheet" href="${uiBase}/theme/themes/warm-paper.css">
@@ -204,7 +208,9 @@ ${swCss}
     await memState.ready;
 
     let opSeq = 0;
-    const projectFlywheelChannel = async () => {
+    const seedStaleNode = initSearch.get('seed_stale_node') === '1';
+    const projectFlywheelChannel = async (forceEnabled = false) => {
+      const nodeEnabled = forceEnabled || fwState.enabled;
       opSeq += 1;
       const r = await transport.commit({
         storeId: 'default',
@@ -221,9 +227,9 @@ ${swCss}
               plugin: 'flywheel',
               kind: 'agent',
               source: 'plugin',
-              enabled: fwState.enabled,
+              enabled: nodeEnabled,
               show_in_chat: fwState.showInChat,
-              visible: fwState.enabled && fwState.showInChat,
+              visible: nodeEnabled && fwState.showInChat,
               route_about_tags: ['task'],
               order: 10,
             },
@@ -326,7 +332,7 @@ ${swCss}
 
     const seedRes = await transport.commit({ storeId: 'default', clientOpId: 'seed-6346', preconditions: [], ops }, pageAc.signal);
     if (!seedRes.ok) throw new Error('seed failed: ' + JSON.stringify(seedRes));
-    await projectFlywheelChannel();
+    await projectFlywheelChannel(seedStaleNode);
 
     const makeSnapshot = () => ({
       file: {
@@ -837,7 +843,7 @@ describe(
         const url = new URL(req.url ?? '/', 'http://127.0.0.1');
         if (url.pathname === '/') {
           res.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
-          res.end(buildHtml(origin));
+          res.end(buildHtml(origin, url.searchParams.get('disabled_plugins') ?? ''));
           return;
         }
         const assetPrefix = `/assets/${MANIFEST_HASH}/`;
@@ -1348,6 +1354,95 @@ describe(
           );
         }
       }
+    });
+
+    it('hides stale imp::flywheel under Chat when host-disabled by default and restores it on explicit opt-in (task-7622)', async () => {
+      assert.ok(cdp);
+      await setViewport(cdp, 1440, 900, false);
+      const token = await loadPage('/?view=chat&channel=imp::flywheel&disabled_plugins=flywheel&seed_enabled=0&seed_stale_node=1');
+
+      // Deep link folds to `main` even though the legacy store node still has `enabled: true, visible: true`.
+      await waitFor(
+        cdp,
+        'window.__t6346.wb.params.peek().channel === "" && document.querySelector(\'.swarm-feed article.swarm-entry[data-message-id="msg-main-1"]\')',
+        'host-disabled stale imp::flywheel falls back to main',
+      );
+      assert.equal(
+        await cdp.eval<boolean>('Boolean(document.querySelector(\'.swarm-feed article.swarm-entry[data-message-id="msg-fw-root"]\'))'),
+        false,
+        'legacy imp::flywheel messages must not leak into main while host-disabled',
+      );
+      assert.equal(
+        await cdp.eval<boolean>('Boolean(document.querySelector(".swarm-channel-drawer"))'),
+        false,
+        'single-channel drawer stays unmounted until opened',
+      );
+
+      // Open the Chat channel drawer: strictly `[main]`, hidden `Plugins` group, zero flywheel text.
+      const trigSel = '#pane-topbar button[data-view-action="true"]';
+      await clickCenter(cdp, trigSel);
+      await waitFor(
+        cdp,
+        'Boolean(document.querySelector(".swarm-channel-drawer[open] .swarm-channel-list"))',
+        'Chat channel drawer opens',
+      );
+      await waitFrames(cdp, 4);
+      const drawerState = await cdp.eval<{
+        rows: string[];
+        pluginGroupHidden: boolean;
+        drawerText: string;
+        navText: string;
+        disabled: string[];
+      }>(`(() => {
+        const drw = document.querySelector('.swarm-channel-drawer');
+        const pg = drw?.querySelector('[data-group="plugin"]');
+        const nav = document.querySelector('#imp-wb-nav');
+        return {
+          rows: [...document.querySelectorAll('.swarm-channel-list .swarm-channel-row')].map((b) => b.getAttribute('data-channel') || ''),
+          pluginGroupHidden: !pg || Boolean(pg.hidden),
+          drawerText: drw?.textContent || '',
+          navText: nav?.textContent || '',
+          disabled: [...window.__t6346.wb.disabledPlugins.peek()],
+        };
+      })()`);
+      assert.deepEqual(drawerState.disabled, ['flywheel']);
+      assert.deepEqual(drawerState.rows, ['main']);
+      assert.equal(drawerState.pluginGroupHidden, true, 'empty Plugins group must be hidden');
+      assert.doesNotMatch(drawerState.drawerText, /flywheel/i, 'Chat drawer must contain zero flywheel text');
+      assert.doesNotMatch(drawerState.navText, /flywheel/i, 'nav rail must contain zero flywheel text');
+
+      await maybeShot(cdp, 'desktop_1440_chat_flywheel_disabled_light');
+      await cdp.eval(`document.documentElement.dataset.theme = 'terminal-one-dark'; document.documentElement.dataset.scheme = 'dark';`);
+      await waitFrames(cdp, 4);
+      await maybeShot(cdp, 'desktop_1440_chat_flywheel_disabled_dark');
+      await cdp.eval(`document.documentElement.dataset.theme = 'warm-paper'; document.documentElement.dataset.scheme = 'light';`);
+      await waitFrames(cdp, 2);
+
+      // Explicitly opt in via Settings > Plugins > flywheel -> `imp::flywheel` renders with zero reload.
+      await cdp.eval(
+        'window.__t6346.wb.dispatcher.dispatch("workbench.navigate", { view: "settings", section: "plugins.flywheel" })',
+      );
+      await waitFor(
+        cdp,
+        '(() => { const el = document.querySelector(\'[data-setting-input="plugins.flywheel.enabled"]\'); if (!el || el.hasAttribute("disabled")) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.checked; })()',
+        'plugins.flywheel.enabled switch visible and unchecked',
+      );
+      await waitFrames(cdp, 4);
+      await clickCenter(cdp, '[data-setting-input="plugins.flywheel.enabled"]');
+      await waitFor(
+        cdp,
+        'window.__t6346.fwState.enabled === true && !window.__t6346.wb.disabledPlugins.peek().includes("flywheel")',
+        'plugins.flywheel.enabled opted in and cleared from disabledPlugins',
+      );
+      await cdp.eval(
+        'window.__t6346.wb.dispatcher.dispatch("workbench.navigate", { view: "chat" })',
+      );
+      await waitFor(
+        cdp,
+        '[...document.querySelectorAll(".swarm-channel-list .swarm-channel-row")].map((b) => b.getAttribute("data-channel")).join(",") === "main,imp::flywheel"',
+        'imp::flywheel appears under Chat once explicitly enabled',
+      );
+      assert.equal(await cdp.eval<string>('window.__t6346.pageToken'), token);
     });
 
     it('has 0px horizontal overflow and >=44px coarse-pointer hit targets across 375x812, 851x488, 851x785, and 1440x900', async () => {

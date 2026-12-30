@@ -960,6 +960,13 @@ fn agent_command_e2e_builtin_plugin_handlers_and_tasks_after_commit() {
         let done = wait_for_terminal_command(&alice, cmd_id, Duration::from_secs(15));
         assert_eq!(done.status, AgentCommandStatus::Succeeded, "{op} failed: {done:?}");
         assert!(done.result.is_some(), "{op} missing result");
+        if op == "flywheel.status" {
+            assert_eq!(
+                done.result.as_ref().unwrap()["enabled"],
+                json!(false),
+                "fresh default flywheel.status must report enabled=false: {done:?}"
+            );
+        }
     }
 
     // `session.status` and `diff.status` are registered in `CommandExecutor`

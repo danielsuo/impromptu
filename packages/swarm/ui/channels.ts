@@ -202,8 +202,11 @@ export function projectUserChannels(nodes: readonly NodeRecord[]): readonly User
   return projectBy(nodes, parseUserChannelNode, (a, b) => (a.id < b.id ? -1 : (a.id > b.id ? 1 : 0)));
 }
 
-/** Parses a `channel:imp::<plugin>` node (fail-closed on non-boolean flags). */
-export function parsePluginChannelNode(node: NodeRecord): PluginChannelDescriptor | null {
+/** Parses a `channel:imp::<plugin>` node (fail-closed on non-boolean flags and host-disabled plugins). */
+export function parsePluginChannelNode(
+  node: NodeRecord,
+  disabledPlugins?: ReadonlySet<string>,
+): PluginChannelDescriptor | null {
   const b = node.body;
   if (node.deleted || !node.tags.includes(PLUGIN_CHANNEL_TAG) || !isObj(b)) return null;
   const id = normalizeChannelParam(trimStr(b['name']) || node.id);
@@ -211,7 +214,7 @@ export function parsePluginChannelNode(node: NodeRecord): PluginChannelDescripto
   const plugin = trimStr(b['plugin']).toLowerCase();
   if (!plugin || plugin !== id.slice(PLUGIN_CHANNEL_PREFIX.length)) return null;
   if (b['source'] !== undefined && b['source'] !== 'plugin') return null;
-  const enabled = b['enabled'] === true;
+  const enabled = b['enabled'] === true && !disabledPlugins?.has(plugin);
   const showInChat = b['show_in_chat'] === undefined ? true : b['show_in_chat'] === true;
   const visible = (b['visible'] === undefined || b['visible'] === true) && enabled && showInChat;
   const routeAboutTags: string[] = [];
@@ -235,8 +238,15 @@ export function parsePluginChannelNode(node: NodeRecord): PluginChannelDescripto
 }
 
 /** Projects registered plugin channels (including hidden ones). */
-export function projectPluginChannels(nodes: readonly NodeRecord[]): readonly PluginChannelDescriptor[] {
-  return projectBy(nodes, parsePluginChannelNode, (a, b) => (a.order - b.order) || a.id.localeCompare(b.id));
+export function projectPluginChannels(
+  nodes: readonly NodeRecord[],
+  disabledPlugins?: ReadonlySet<string>,
+): readonly PluginChannelDescriptor[] {
+  return projectBy(
+    nodes,
+    (n) => parsePluginChannelNode(n, disabledPlugins),
+    (a, b) => (a.order - b.order) || a.id.localeCompare(b.id),
+  );
 }
 
 /** Returns `['main', ...user channels, ...visible plugin channels]`; legacy/unregistered names never create channels. */
@@ -1784,7 +1794,7 @@ export function bindFeedChannels(opts: BindFeedChannelsOpts): FeedChannelsBindin
   const chQuery = queryNodes(ctx.state, undefined, sig, CHANNEL_QUERY_TAGS);
   const requested = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'channel', ''));
   const nodes = computed(() => mergeChannelNodes(chQuery.value.items, bus.channelOverlay.value));
-  const registered = computed(() => projectPluginChannels(nodes.value));
+  const registered = computed(() => projectPluginChannels(nodes.value, bus.disabledPlugins.value));
   const userChannels = computed(() => projectUserChannels(nodes.value));
   const visible = computed(() => {
     const mc = opts.multiChannels?.value;
