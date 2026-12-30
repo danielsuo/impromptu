@@ -725,6 +725,7 @@ export async function dispatchAgentCommand<T = Record<string, unknown>>(
   const ttlMs = Math.max(5_000, opts.ttlMs ?? 30_000);
   const inlineCmdNodes = new Map<string, { readonly node: NodeRecord; readonly headSeq: number }>();
   let lastNode: Record<string, unknown> = {};
+  let lastBodyTruncated = false;
   let commitErr: { readonly status: number; readonly code?: string; readonly kind: string; readonly message: string } | undefined;
   let commitHeadSeq = 0;
 
@@ -735,17 +736,22 @@ export async function dispatchAgentCommand<T = Record<string, unknown>>(
       const cached = inlineCmdNodes.get(query.id);
       if (cached) {
         inlineCmdNodes.delete(query.id);
-        lastNode = cached.node as unknown as Record<string, unknown>;
-        return { kind: 'node', node: cached.node, asOfSeq: cached.headSeq } as never;
+        if (cached.node.body['body_truncated'] !== true) {
+          lastNode = cached.node as unknown as Record<string, unknown>;
+          lastBodyTruncated = false;
+          return { kind: 'node', node: cached.node, asOfSeq: cached.headSeq } as never;
+        }
       }
       const readRes = await directStoreRead<Record<string, unknown>>(
         client,
         binding,
         { Node: { id: query.id } },
-        { ...(opts.storeId ? { storeId: opts.storeId } : {}), signal: readSig },
+        { max_body_bytes: TRANSPORT_NODE_MAX_BODY_BYTES, ...(opts.storeId ? { storeId: opts.storeId } : {}), signal: readSig },
       );
       const rawNode = isObj(readRes.result) && 'Node' in readRes.result ? readRes.result['Node'] : readRes.result;
       if (isObj(rawNode)) lastNode = rawNode;
+      lastBodyTruncated = readRes.bodyTruncated === true
+        || (isObj(rawNode) && isObj(rawNode['body']) && rawNode['body']['body_truncated'] === true);
       const rec = toNodeRecord(rawNode);
       return { kind: 'node', node: rec, asOfSeq: readRes.asOfSeq || commitHeadSeq } as never;
     },
@@ -815,16 +821,25 @@ export async function dispatchAgentCommand<T = Record<string, unknown>>(
 
   const waitTimeoutMs = Math.max(500, opts.waitTimeoutMs ?? 15_000);
   const outcome = await awaitCommandResult(transport, storeId, dispatched.commandId, sig, { timeoutMs: waitTimeoutMs });
+  const lastBody = isObj(lastNode['body']) ? lastNode['body'] : null;
+  const bodyTruncated = lastBodyTruncated || lastBody?.['body_truncated'] === true;
   if (outcome.status !== 'succeeded') {
     const errMsg = (typeof outcome.error?.['message'] === 'string' && outcome.error['message'])
       || (typeof outcome.error?.['error'] === 'string' && outcome.error['error'])
-      || `Command ${opts.op} ${outcome.status}`;
+      || (bodyTruncated ? `Command ${opts.op} ${outcome.status} (response body was truncated)` : `Command ${opts.op} ${outcome.status}`);
     const errCode = (typeof outcome.error?.['code'] === 'string' && outcome.error['code']) || 'E_AGENT_COMMAND_FAILED';
     const errStatus = errCode === 'E_UPDATE_IN_PROGRESS' ? 409 : errCode === 'E_APPROVAL_REQUIRED' ? 403 : 500;
     throw Object.assign(new Error(errMsg), { status: errStatus, code: errCode });
   }
+  if (bodyTruncated) {
+    const bytes = isSafeInt(lastBody?.['body_bytes']) ? ` (${lastBody!['body_bytes']} bytes)` : '';
+    throw Object.assign(new Error(`Command ${opts.op} result was truncated${bytes}.`), {
+      status: 409,
+      code: 'E_BODY_TRUNCATED',
+    });
+  }
   return {
-    result: (outcome.result ?? (isObj(lastNode['body']) ? lastNode['body'] : {})) as T,
+    result: (outcome.result ?? (lastBody ?? {})) as T,
     node: lastNode,
     headSeq: outcome.headSeq ?? commitHeadSeq,
   };
@@ -2753,7 +2768,7 @@ export async function fetchProviderSetupDirect(
     client,
     binding,
     { Nodes: { tags: ['plugin_setup'], limit: 200 } },
-    { ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) },
+    { max_body_bytes: TRANSPORT_NODE_MAX_BODY_BYTES, ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) },
   );
   const rawNodes = Array.isArray(result['Nodes']) ? result['Nodes'] : [];
   const plugins: Record<string, unknown>[] = [];
@@ -2764,6 +2779,12 @@ export async function fetchProviderSetupDirect(
     if (!id.startsWith('plugin_setup:')) continue;
     const idName = id.slice('plugin_setup:'.length);
     const b = n['body'];
+    if (b['body_truncated'] === true) {
+      throw Object.assign(new Error(`Provider setup node '${id}' was truncated.`), {
+        status: 409,
+        code: 'E_BODY_TRUNCATED',
+      });
+    }
     const name = asTrim(b['plugin']) || idName;
     if (!name || name !== idName) continue;
     plugins.push({

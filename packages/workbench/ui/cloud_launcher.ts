@@ -1581,10 +1581,8 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
       api: pApi,
       getFilter: () => ({ query: inlineProvFilter, modifiedOnly: false, section: 'providers' }),
       isOffline: () => false,
-      setEnabled: async (plugin, enabled) => {
-        await pApi.togglePlugin(plugin, enabled, sig);
-        return true;
-      },
+      setEnabled: async (plugin, enabled) => (await pApi.togglePlugin(plugin, enabled, sig)) ?? true,
+      ...(opts.onOpenProviders ? { onOpenSettings: () => { opts.onOpenProviders!('more'); } } : {}),
       signal: sig,
     });
   };

@@ -505,6 +505,34 @@ describe('provider_onboarding pure contracts', () => {
     assert.deepEqual(run('Empty `` span').children, [{ kind: 'text', text: 'Empty `` span' }]);
   });
 
+  it('createHttpProviderSetupApi.listSetup rejects truncated or malformed HTTP payloads', async () => {
+    let payload: unknown = { body_truncated: true, body_bytes: 26_628 };
+    const client = createImpClient({
+      fetch: async () => new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    const api = mod.createHttpProviderSetupApi(client);
+    await assert.rejects(
+      () => api.listSetup(undefined, { refresh: true }),
+      (err: unknown) => {
+        const rec = err as { status?: number; code?: string };
+        return rec?.status === 409 && rec?.code === 'E_BODY_TRUNCATED';
+      },
+    );
+    for (const bad of [{}, { plugins: 'nope' }, null, []]) {
+      payload = bad;
+      await assert.rejects(
+        () => api.listSetup(),
+        (err: unknown) => {
+          const rec = err as { status?: number; code?: string };
+          return rec?.status === 502 && rec?.code === 'E_INVALID_SETUP_RESPONSE';
+        },
+      );
+    }
+    payload = { plugins: [makeReport()] };
+    const ok = await api.listSetup();
+    assert.equal(ok.plugins.length, 1);
+  });
+
   it('OSS provider manifests reference `imp pkg setup` with zero stale `imp plugin` copy', () => {
     for (const name of ['acp', 'claude', 'codex', 'computer', 'gemini']) {
       const toml = readFileSync(resolve(REPO_ROOT, 'packages', name, 'plugin.toml'), 'utf8');

@@ -614,6 +614,8 @@ export interface ProviderOnboardingOptions {
   readonly getMeta?: (plugin: string) => ProviderMeta | null;
   readonly setEnabled: (plugin: string, enabled: boolean) => Promise<boolean | ProviderToggleResponse>;
   readonly setCredentialMode?: (plugin: string, mode: ProviderCredentialMode) => Promise<boolean>;
+  /** Clears active Settings filters/section (when inside `container`) or opens Settings -> Providers (when embedded). */
+  readonly onOpenSettings?: () => void;
   readonly onVisibilityChange?: (visible: boolean) => void;
   readonly container?: HTMLElement;
   readonly isExpanded?: () => boolean;
@@ -1506,6 +1508,17 @@ const mintSealedNonce = (): string => {
   return toBase64Url(buf);
 };
 
+function parseSetupOverview(raw: unknown): ProviderSetupOverview {
+  const truncated = isObj(raw) && raw['body_truncated'] === true;
+  if (!isObj(raw) || truncated || !Array.isArray(raw['plugins'])) {
+    throw Object.assign(
+      new Error(truncated ? 'Provider setup response was truncated.' : 'Invalid provider setup response (missing plugins list).'),
+      { status: truncated ? 409 : 502, code: truncated ? 'E_BODY_TRUNCATED' : 'E_INVALID_SETUP_RESPONSE' },
+    );
+  }
+  return raw as unknown as ProviderSetupOverview;
+}
+
 /** Creates HTTP callers for provider setup backed by `ImpClient` (`no-cache` GET, `no-store` refresh/mutations). */
 export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi {
   const enc = encodeURIComponent, pp = (p: string, t: string): string => `/api/plugins/${enc(p)}${t}`;
@@ -1555,13 +1568,19 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
     let nowMs = Date.now();
     const expMs = isObj(rawNode['body']) ? rawNode['body']['expires_at_ms'] : undefined;
     if (isNum(expMs) && expMs <= nowMs) {
-      await ctx.ds.dispatchAgentCommand(client, ctx.b, {
-        op: 'setup.list',
-        door: 'read',
-        params: { refresh: false },
-        targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
-        ...(s ? { signal: s } : {}),
-      });
+      try {
+        await ctx.ds.dispatchAgentCommand(client, ctx.b, {
+          op: 'setup.list',
+          door: 'read',
+          params: { refresh: false },
+          targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL,
+          ...(s ? { signal: s } : {}),
+        });
+      } catch (err) {
+        // SetupListHandler publishes system:host_seal_key before returning the combined overview.
+        const code = (err as { code?: unknown } | null)?.code;
+        if (code !== 'E_BODY_TRUNCATED' && code !== 'E_PAYLOAD_TOO_LARGE') throw err;
+      }
       ({ res: readRes, node: rawNode } = await readSealNode());
       nowMs = Date.now();
     }
@@ -1605,19 +1624,29 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
       ...(body !== undefined ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}),
       ...(signal ? { signal } : {}),
     });
+  const runSetupList = async (ctx: DsCtx, refresh: boolean, s?: AbortSignal): Promise<ProviderSetupOverview> => {
+    try {
+      const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.list', door: 'read', params: { refresh }, targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL, ...(s ? { signal: s } : {}) });
+      return parseSetupOverview(out.result);
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === 'E_BODY_TRUNCATED' || code === 'E_PAYLOAD_TOO_LARGE') {
+        // SetupListHandler projects per-package plugin_setup:<name> nodes before returning the combined overview.
+        const projected = await ctx.ds.fetchProviderSetupDirect(client, ctx.b, undefined, s);
+        if (projected.plugins.length > 0) return projected as unknown as ProviderSetupOverview;
+      }
+      throw err;
+    }
+  };
   return {
     async listSetup(s, o) {
       const ctx = await getDs(s);
       if (ctx) {
-        if (o?.refresh) {
-          const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.list', door: 'read', params: { refresh: true }, targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL, ...(s ? { signal: s } : {}) });
-          return out.result as unknown as ProviderSetupOverview;
-        }
+        if (o?.refresh) return runSetupList(ctx, true, s);
         const direct = await ctx.ds.fetchProviderSetupDirect(client, ctx.b, undefined, s);
         if (direct.plugins.length > 0) return direct as unknown as ProviderSetupOverview;
         try {
-          const out = await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'setup.list', door: 'read', params: { refresh: false }, targetActor: HOST_SEAL_KEY_WRITER_PRINCIPAL, ...(s ? { signal: s } : {}) });
-          return out.result as unknown as ProviderSetupOverview;
+          return await runSetupList(ctx, false, s);
         } catch (err) {
           const rec = err as { status?: unknown; code?: unknown } | null;
           if (rec?.status === 403 || rec?.code === 'E_APPROVAL_REQUIRED') {
@@ -1626,7 +1655,7 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
           throw err;
         }
       }
-      return send(`/api/plugins/setup${o?.refresh ? '?refresh=1' : ''}`, 'GET', undefined, s, o?.refresh ? 'no-store' : 'no-cache');
+      return parseSetupOverview(await send(`/api/plugins/setup${o?.refresh ? '?refresh=1' : ''}`, 'GET', undefined, s, o?.refresh ? 'no-store' : 'no-cache'));
     },
     async putSecret(p, req, s) {
       const ctx = await getDs(s);
@@ -1826,7 +1855,7 @@ const errMsg = (e: unknown, sec?: string): string =>
 const trackLabel = (a: ProviderEffectiveAccess): string =>
   a === CLI_LOGIN ? 'CLI login (subscription)' : a === API_KEY ? 'API key (metered)' : 'none active';
 const sortProviders = (rows: readonly ProviderSetupReport[]): ProviderSetupReport[] =>
-  rows.filter(isProviderReport).sort((a, b) => (a.plugin < b.plugin ? -1 : a.plugin > b.plugin ? 1 : 0));
+  rows.filter((r) => isObj(r) && isProviderReport(r)).sort((a, b) => (a.plugin < b.plugin ? -1 : a.plugin > b.plugin ? 1 : 0));
 const delPfx = (col: { keys(): Iterable<string>; delete(k: string): boolean }, pfx: string): void => {
   for (const k of [...col.keys()]) if (k.startsWith(pfx)) col.delete(k);
 };
@@ -2004,8 +2033,22 @@ export function mountProviderOnboarding(
   const stateCard = doc.createElement('imp-state-card') as ImpStateCard;
   stateCard.dataset['part'] = 'providers-state';
   stateCard.hidden = true;
-  const retryBtn = btn('Retry', 'secondary', 'retry-providers', () => { void refresh(); });
-  stateCard.append(retryBtn);
+  const retryLabel = span('Reload providers');
+  const retryBtn = btn('', 'primary', 'retry-providers', () => { void refresh(); });
+  retryBtn.append(retryLabel);
+  const escapeLabel = span('Back to Settings');
+  const escapeBtn = btn('', 'secondary', 'providers-open-settings', () => { opts.onOpenSettings?.(); });
+  escapeBtn.append(escapeLabel);
+  escapeBtn.hidden = true;
+  const stateActions = h('div', undefined, undefined, { slot: 'actions', part: 'providers-state-actions' }, retryBtn, escapeBtn);
+  stateCard.append(stateActions);
+  const inlineErrText = span('');
+  const inlineRetryBtn = btn('Retry', 'secondary', 'retry-providers-inline', () => { void refresh(loadErrorForced ? { force: true } : undefined); });
+  inlineRetryBtn.dataset['slot'] = 'actions';
+  const inlineErr = callout('danger', { part: 'providers-refresh-error' }, [inlineErrText]);
+  inlineErr.append(inlineRetryBtn);
+  inlineErr.setAttribute('role', 'alert');
+  inlineErr.hidden = true;
   const list = pdiv('col', { part: 'providers-list' });
   const secHead = div(
     'imp-wb-settings-sec-head imp-wb-devices-head imp-section-sticky-head',
@@ -2023,7 +2066,7 @@ export function mountProviderOnboarding(
     'imp-wb-settings-sec',
     secHead,
     secDesc,
-    loadingEl, stateCard, list,
+    loadingEl, inlineErr, stateCard, list,
   );
   sec.dataset['impStickySection'] = '1';
   const notifyStickyChange = (open = true): void => {
@@ -2036,6 +2079,7 @@ export function mountProviderOnboarding(
 
   let providers: ProviderSetupReport[] = [], storeMeta: ProviderSetupOverview['secret_store'];
   let loaded = false, loading = false, loadingShown = false, loadError: string | null = null;
+  let loadErrorForced = false;
   let loadingTimer: ReturnType<typeof setTimeout> | null = null, fetchAc: AbortController | null = null;
   let reqGen = 0, resetGen = 0, lastAutoSec = '', lastMatched = 0, lastSumKey = '';
   const expanded = new Set<string>(), openEditors = new Set<string>();
@@ -2096,8 +2140,17 @@ export function mountProviderOnboarding(
     const clean = sanitizeProviderSetupForCache({ plugins: providers, ...(storeMeta ? { secret_store: storeMeta } : {}) });
     if (clean) cache.save(clean);
   };
+  const syncInlineErr = (): void => {
+    const show = loadError !== null && providers.length > 0 && !list.hidden;
+    inlineErr.hidden = !show;
+    if (show) {
+      inlineErrText.textContent = `Could not refresh providers: ${loadError}`;
+      inlineRetryBtn.disabled = loading || isOffline();
+    }
+  };
   const setOverview = (ov: ProviderSetupOverview): void => {
-    providers = sortProviders(ov.plugins ?? []); storeMeta = ov.secret_store; persist();
+    const valid = parseSetupOverview(ov);
+    providers = sortProviders(valid.plugins); storeMeta = valid.secret_store; persist();
   };
   const upsert = (rep: ProviderSetupReport): void => {
     const i = providers.findIndex((p) => p.plugin === rep.plugin);
@@ -2109,8 +2162,20 @@ export function mountProviderOnboarding(
   };
   const applyOrReload = async (setup?: ProviderSetupReport): Promise<void> => {
     if (setup) { applySetup(setup); return; }
-    const rg = resetGen, fresh = await api.listSetup(sig, { refresh: true }).catch(() => null);
-    if (!sig.aborted && rg === resetGen && fresh) setOverview(fresh);
+    const rg = resetGen;
+    const gen = cancelFetch();
+    refreshBtn.disabled = isOffline();
+    try {
+      const fresh = await api.listSetup(sig, { refresh: true });
+      if (!sig.aborted && rg === resetGen && gen === reqGen) { setOverview(fresh); loadError = null; loadErrorForced = false; }
+    } catch (err) {
+      if (!sig.aborted && rg === resetGen && gen === reqGen) {
+        loadError = errMsg(err); loadErrorForced = true;
+        const st = errStatus(err);
+        if (st === 401 || st === 403) cache?.clear(st);
+      }
+    }
+    if (!sig.aborted && rg === resetGen && gen === reqGen) syncInlineErr();
   };
   const effRep = (r: ProviderSetupReport): ProviderSetupReport => {
     const ov = modeOv.get(r.plugin);
@@ -2235,10 +2300,13 @@ export function mountProviderOnboarding(
       if (!resObj?.setup) {
         try {
           const fresh = await api.listSetup(sig, { refresh: true });
-          if (!sig.aborted && gen === reqGen) { loaded = true; loadError = null; setOverview(fresh); }
+          if (!sig.aborted && gen === reqGen) { setOverview(fresh); loaded = true; loadError = null; loadErrorForced = false; }
         } catch (err) {
           const st = errStatus(err);
-          if (!sig.aborted && gen === reqGen && (st === 401 || st === 403)) cache?.clear(st);
+          if (!sig.aborted && gen === reqGen) {
+            loadError = errMsg(err); loadErrorForced = true;
+            if (st === 401 || st === 403) cache?.clear(st);
+          }
         }
       }
     } catch (err) {
@@ -2252,7 +2320,7 @@ export function mountProviderOnboarding(
       busy.delete(bk); enabledOv.delete(p);
       if (!sig.aborted) {
         const anchored = !next && anchorCardCollapse(p);
-        const card = replaceCard(p); emitSummary();
+        const card = replaceCard(p); syncInlineErr(); emitSummary();
         if (next && expanded.has(p)) {
           revealExpandedCard(card);
           focusFirst(card, 'imp-input[data-secret="1"]', actSel('verify-provider'), actSel('toggle-provider-guide'));
@@ -2502,18 +2570,26 @@ export function mountProviderOnboarding(
       else throw new Error('Credential mode unavailable.');
       if (dead()) return null;
       const gen = cancelFetch();
+      refreshBtn.disabled = isOffline();
       try {
         const fresh = await api.listSetup(sig, { refresh: true });
-        if (!dead() && gen === reqGen) setOverview(fresh);
-      } catch {
-        const cur = findRep(p);
-        if (cur) { upsert(effRep(cur)); persist(); }
+        if (!dead() && gen === reqGen) { setOverview(fresh); loadError = null; loadErrorForced = false; }
+      } catch (err) {
+        if (!dead() && gen === reqGen) {
+          loadError = errMsg(err); loadErrorForced = true;
+          const st = errStatus(err);
+          if (st === 401 || st === 403) cache?.clear(st);
+          else {
+            const cur = findRep(p);
+            if (cur) { upsert(effRep(cur)); persist(); }
+          }
+        }
       }
       modeOv.delete(p);
       return [`${p}: mode set to ${lbl}`, 'ok'];
     }, (err) => {
       modeOv.delete(p); const msg = errMsg(err); cardErrors.set(p, msg); return [msg, 'danger'];
-    }, (card) => focusFirst(card, `${actSel('set-credential-mode')}[data-mode="${next}"]`));
+    }, (card) => { syncInlineErr(); focusFirst(card, `${actSel('set-credential-mode')}[data-mode="${next}"]`); });
   };
 
   const handleVerify = (p: string, target: ProviderVerifyTarget): void => {
@@ -2933,17 +3009,42 @@ export function mountProviderOnboarding(
           }, LOADING_DELAY_MS);
         }
         stateCard.hidden = list.hidden = true;
+        syncInlineErr();
       } else {
         stopLoadTimer(); loadingEl.hidden = true;
         const isErr = !!loadError && !providers.length;
+        const isFiltered = !isErr && providers.length > 0 && !matched.length;
         if (isErr || !matched.length) {
           stateCard.hidden = !isErr && !loaded;
           stateCard.kind = isErr ? (off ? 'offline' : 'error') : 'empty';
-          stateCard.title = isErr ? (off ? 'Offline' : 'Could not load providers') : 'No provider packages found';
-          stateCard.description = isErr ? loadError! : 'Install a provider package declaring setup metadata.';
-          retryBtn.hidden = !isErr; list.hidden = true;
+          stateCard.title = isErr
+            ? (off ? 'Offline' : 'Could not load providers')
+            : isFiltered ? 'No matching providers' : 'No provider packages found';
+          stateCard.description = isErr
+            ? loadError!
+            : isFiltered
+              ? 'No provider packages match the current filter.'
+              : 'Reload to check for built-in providers, or install a provider package declaring setup metadata.';
+          const hasQuery = Boolean(query.trim());
+          const showEscape = Boolean(opts.onOpenSettings) && (!opts.container || hasQuery || Boolean(skey));
+          escapeBtn.hidden = !showEscape;
+          if (showEscape) {
+            escapeBtn.variant = isFiltered ? 'primary' : 'secondary';
+            escapeLabel.textContent = opts.container
+              ? (hasQuery ? 'Clear filters' : 'Back to Settings')
+              : 'Open Provider Settings';
+          }
+          retryBtn.hidden = isFiltered && showEscape;
+          retryBtn.variant = 'primary';
+          retryBtn.disabled = loading || off;
+          retryLabel.textContent = isErr
+            ? (loading ? 'Retrying\u2026' : 'Retry')
+            : (loading ? 'Reloading\u2026' : 'Reload providers');
+          list.hidden = true;
+          syncInlineErr();
         } else {
           stateCard.hidden = true; list.hidden = false;
+          syncInlineErr();
           const act = doc.activeElement, ids = new Set(matched.map((p) => p.plugin));
           let stickyDirty = false;
           for (const [id, el] of [...cardEls]) if (!ids.has(id)) {
@@ -2993,9 +3094,12 @@ export function mountProviderOnboarding(
     try {
       const res = rOpts?.force ? await api.listSetup(ac.signal, { refresh: true }) : await api.listSetup(ac.signal);
       if (sig.aborted || gen !== reqGen) return;
-      loaded = true; loadError = null; setOverview(res);
+      const wasLoaded = loaded;
+      setOverview(res); loaded = true; loadError = null; loadErrorForced = false;
       if (
         opts.onboarding?.autoOpenFirstRun &&
+        !wasLoaded &&
+        !rOpts?.force &&
         !autoOpenedOnboarding &&
         shouldShowFirstRunOnboarding({
           providers,
@@ -3013,7 +3117,7 @@ export function mountProviderOnboarding(
       if (st === 401 || st === 403) {
         wipeAll(); providers = []; storeMeta = undefined; list.replaceChildren(); cache?.clear(st);
       }
-      loadError = errMsg(err); loaded = true;
+      loadError = errMsg(err); loadErrorForced = rOpts?.force === true; loaded = true;
     } finally {
       sig.removeEventListener('abort', onAb);
       if (gen === reqGen && !sig.aborted) { fetchAc = null; loading = false; sync(); }
@@ -3023,8 +3127,8 @@ export function mountProviderOnboarding(
   const reset = (): void => {
     resetGen++; cancelFetch(); stopLoadTimer(); toasts.clear(); wipeAll();
     expanded.clear(); cardErrors.clear(); busy.clear();
-    providers = []; storeMeta = undefined; loaded = false; loadError = null; lastAutoSec = '';
-    list.replaceChildren(); sync();
+    providers = []; storeMeta = undefined; loaded = false; loadError = null; loadErrorForced = false; lastAutoSec = '';
+    inlineErr.hidden = true; list.replaceChildren(); sync();
   };
 
   sig.addEventListener('abort', () => { stopLoadTimer(); cancelFetch(); toasts.clear(); wipeAll(); }, { once: true });
@@ -3270,11 +3374,12 @@ export function mountFirstRunOnboardingSheet(
       return;
     }
     loading = true;
+    statusNotice = null;
     render();
     try {
       const ov = await opts.api.listSetup(sig);
       if (sig.aborted) return;
-      providers = sortProviders(ov.plugins.filter(isProviderReport));
+      providers = sortProviders(parseSetupOverview(ov).plugins);
       loaded = true;
       pickDefaultPlugin();
     } catch (err) {
@@ -3399,7 +3504,18 @@ export function mountFirstRunOnboardingSheet(
       return;
     }
     if (!providers.length) {
-      body.append(mkEl('p', 'imp-wb-ob-sub', 'No model providers were found yet. You can continue now and configure one later in Settings.'));
+      const actions = mkEl('div', 'imp-wb-ob-row');
+      actions.append(mkBtn(
+        loading ? 'Reloading\u2026' : 'Reload providers',
+        'secondary',
+        'onboarding-reload-providers',
+        () => { void loadProviders(); },
+        loading || busy || opts.isOffline?.() === true,
+      ));
+      body.append(
+        mkEl('p', 'imp-wb-ob-sub', 'No model providers were found yet. You can continue now and configure one later in Settings.'),
+        actions,
+      );
       return;
     }
     pickDefaultPlugin();
@@ -3647,7 +3763,7 @@ export function mountFirstRunOnboardingSheet(
     sheet.hidden = false;
     render();
     sheet.show();
-    if (!loaded) void loadProviders();
+    if (!loaded || !providers.length) void loadProviders();
   };
 
   const dispose = (): void => {

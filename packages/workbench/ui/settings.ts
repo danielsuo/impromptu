@@ -11735,6 +11735,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           ...(hasDeviceApi ? { onOpenRemoteAccess: () => { opts.setSection?.('remote'); } } : {}),
           ...opts.onboarding,
         },
+        onOpenSettings: () => {
+          opts.setQuery('');
+          opts.setModifiedOnly(false);
+          opts.setSection?.('');
+        },
         onVisibilityChange: (visible) => {
           providersDisc.setOpen(visible && isDiscOpen(DISC_KEY_PROVIDERS));
           if (!inSettingsRender && lastFilteredCount === 0 && opts.snapshot.peek() !== null) render();

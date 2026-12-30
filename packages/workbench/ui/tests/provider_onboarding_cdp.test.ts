@@ -2529,4 +2529,518 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
       dsHandler = null;
     }
   });
+
+  it('task-7587: >16 KiB Direct-Store setup.list keeps Providers open on mode switch/refresh/error/disable-last and offers 1-click escape from empty state', async () => {
+    const DEFAULT_CAP = 16 * 1024;
+    // Matches real OSS v0.0.2580 setup.list (~26.6 KiB across 4 built-in providers) without bloating visible card text.
+    const docPad = 'Rotate keys via the provider console and re-verify access. '.repeat(120);
+    const enabled: Record<string, boolean> = { acp: false, claude: false, codex: false, gemini: false };
+    const modes: Record<string, string> = { acp: 'auto', claude: 'auto', codex: 'auto', gemini: 'auto' };
+    let seq = 20;
+    let emptyStore = false;
+    let failNextMode = false;
+    let malformedNextList = false;
+    let omitToggleSetup = false;
+    const httpErrors: string[] = [];
+    const cmdNodes = new Map<string, Record<string, unknown>>();
+    const seenCmdMaxBytes: unknown[] = [];
+
+    const buildReports = (): Array<Record<string, unknown>> => {
+      if (emptyStore) return [];
+      return (['acp', 'claude', 'codex', 'gemini'] as const).map((plugin) => {
+        const dual = plugin !== 'gemini';
+        const mode = modes[plugin]!;
+        return {
+          plugin,
+          enabled: enabled[plugin],
+          default_enabled: false,
+          has_setup: true,
+          is_harness_provider: true,
+          state: dual ? 'needs_auth' : 'needs_secret',
+          badge: dual ? 'Sign in' : 'Needs key',
+          summary: dual ? `Sign in or add a key for ${plugin}.` : 'Add GEMINI_API_KEY to connect.',
+          credential_mode: mode,
+          effective_access: 'unconfigured',
+          both_configured: false,
+          cli_access: dual ? { declared: true, authenticated: false, has_login: true, has_device_login: false, has_logout: false } : { declared: false, authenticated: false },
+          api_access: { declared: true, configured: false },
+          binaries: dual ? [{ name: `${plugin} CLI`, binary: plugin, state: 'ready' }] : [],
+          secrets: [{ key: `${plugin.toUpperCase()}_API_KEY`, label: `${plugin.toUpperCase()} API Key`, present: false, optional: dual }],
+          onboarding: {
+            docs_url: `https://docs.example.com/${plugin}`,
+            update_instructions: docPad,
+            freshness: { status: 'fresh', last_verified: '2026-12-29', stale: false, max_age_days: 90 },
+            auto_detected: { already_authenticated: false, binaries_ready: true },
+            steps: [
+              { id: 'verify', kind: 'verify', title: 'Verify', body: 'Check provider readiness.', status: 'pending' },
+            ],
+          },
+        };
+      });
+    };
+    assert.ok(Buffer.byteLength(JSON.stringify({ plugins: buildReports() })) > 26_000);
+
+    const projectNode = (node: Record<string, unknown>, cap: number): { node: Record<string, unknown>; truncated: boolean } => {
+      const bytes = Buffer.byteLength(JSON.stringify(node['body'] ?? {}));
+      if (bytes > cap) {
+        return { node: { ...node, body: { body_truncated: true, body_bytes: bytes } }, truncated: true };
+      }
+      return { node, truncated: false };
+    };
+    const sendJson = (res: ServerResponse, status: number, body: unknown, path = '') => {
+      if (status >= 400) httpErrors.push(`${status} ${path}`);
+      res.writeHead(status, { 'content-type': 'application/json', 'x-imp-store-seq': String(seq), 'x-imp-store-uid': 'uid-cdp-7587' });
+      res.end(JSON.stringify(body));
+    };
+    const readBody = (req: IncomingMessage): Promise<string> =>
+      new Promise((r) => {
+        let out = '';
+        req.setEncoding('utf8');
+        req.on('data', (c: string) => { out += c; });
+        req.on('end', () => r(out));
+      });
+
+    dsHandler = (req, res, path) => {
+      if (path === '/stores/default/api/auth/status') {
+        sendJson(res, 200, { authenticated: true, principal: 'human:owner', scope: 'owner' }, path);
+        return true;
+      }
+      if (path === '/stores/default/api/v1/read' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const parsed = JSON.parse(raw) as { read?: Record<string, unknown>; max_body_bytes?: unknown };
+          const cap = typeof parsed.max_body_bytes === 'number' ? parsed.max_body_bytes : DEFAULT_CAP;
+          const rd = parsed.read ?? {};
+          const nodesQ = rd['Nodes'] as { tags?: string[] } | undefined;
+          const nodeQ = rd['Node'] as { id?: string } | undefined;
+          if (nodesQ?.tags?.includes('plugin_setup')) {
+            let anyTrunc = false;
+            const nodes = buildReports().map((rep) => {
+              const p = projectNode({
+                id: `plugin_setup:${String(rep['plugin'])}`,
+                tags: ['plugin_setup', 'system'],
+                owner: 'agent:lead',
+                body: rep,
+                version: seq,
+                updated_at: Date.now(),
+              }, cap);
+              if (p.truncated) anyTrunc = true;
+              return p.node;
+            });
+            sendJson(res, 200, { result: { Nodes: nodes }, ...(anyTrunc ? { body_truncated: true } : {}) }, path);
+            return;
+          }
+          if (nodeQ?.id && cmdNodes.has(nodeQ.id)) {
+            seenCmdMaxBytes.push(parsed.max_body_bytes);
+            const p = projectNode(cmdNodes.get(nodeQ.id)!, cap);
+            sendJson(res, 200, { result: { Node: p.node }, ...(p.truncated ? { body_truncated: true } : {}) }, path);
+            return;
+          }
+          sendJson(res, 200, { result: nodeQ ? { Node: null } : { Nodes: [] } }, path);
+        });
+        return true;
+      }
+      if (path === '/stores/default/api/v1/commit' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const parsed = JSON.parse(raw) as { ops?: Array<{ PutNode?: { id: string; body: Record<string, unknown> } }> };
+          const cmd = (parsed.ops ?? []).find((o) => o.PutNode?.id.startsWith('cmd:'))?.PutNode;
+          if (cmd) {
+            const op = String(cmd.body['op']);
+            const params = (cmd.body['params'] ?? {}) as Record<string, unknown>;
+            seq += 1;
+            if (op === 'setup.toggle_plugin') {
+              const p = String(params['plugin']);
+              enabled[p] = Boolean(params['enabled']);
+              const setup = omitToggleSetup ? undefined : buildReports().find((r) => r['plugin'] === p);
+              cmdNodes.set(cmd.id, {
+                id: cmd.id,
+                tags: ['agent_command', 'status:succeeded'],
+                body: { ...cmd.body, result: { ok: true, plugin: p, enabled: enabled[p], hot_reloaded: false, activation: 'saved_for_next_run', ...(setup ? { setup } : {}) } },
+                version: 2,
+                updated_at: Date.now(),
+              });
+            } else if (op === 'plugin.group.config') {
+              const g = String(params['group']);
+              const cfg = (params['config'] ?? {}) as Record<string, unknown>;
+              if (failNextMode) {
+                failNextMode = false;
+                cmdNodes.set(cmd.id, {
+                  id: cmd.id,
+                  tags: ['agent_command', 'status:failed'],
+                  body: { ...cmd.body, error: { code: 'E_INVALID_COMMAND', message: 'invalid config for group: rejected by schema' } },
+                  version: 2,
+                  updated_at: Date.now(),
+                });
+              } else {
+                modes[g] = String(cfg['credential_mode'] ?? 'auto');
+                cmdNodes.set(cmd.id, {
+                  id: cmd.id,
+                  tags: ['agent_command', 'status:succeeded'],
+                  body: { ...cmd.body, result: { ok: true, group: g, scope: 'agent', config: { credential_mode: modes[g] } } },
+                  version: 2,
+                  updated_at: Date.now(),
+                });
+              }
+            } else if (op === 'setup.list') {
+              const result = malformedNextList ? { ok: true } : { plugins: buildReports() };
+              malformedNextList = false;
+              cmdNodes.set(cmd.id, {
+                id: cmd.id,
+                tags: ['agent_command', 'status:succeeded'],
+                body: { ...cmd.body, result },
+                version: 2,
+                updated_at: Date.now(),
+              });
+            }
+          }
+          sendJson(res, 200, { head_seq: seq, nodes: [] }, path);
+        });
+        return true;
+      }
+      return false;
+    };
+
+    const reloadAndMount = async (initialSection: string) => {
+      await cdp.send('Page.reload', { ignoreCache: true });
+      const readyDeadline = Date.now() + 10_000;
+      while (!(await cdp.evalJs<boolean>('Boolean(window.__ready)').catch(() => false))) {
+        assert.ok(Date.now() < readyDeadline, 'timed out waiting for window.__ready after reload');
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await cdp.evalJs(`(async () => {
+        const { signal, createImpClient, createHttpDeviceAuthApi, mountWorkbenchSettings } = window.__mod;
+        const { bindDirectStoreConfig } = await import('@plugin/workbench/direct_store.js');
+        const client = createImpClient();
+        const binding = bindDirectStoreConfig(client, {
+          stores: [{ id: 'default', url: location.origin + '/stores/default' }],
+          activeStoreId: 'default',
+        });
+        window.__impDirectStoreConfig = binding.config;
+        const emptySnap = {
+          file: { path: 'policy:store.settings', exists: false, writable: true, baseHash: 'v0', overrideCount: 0 },
+          pendingRestartKeys: [],
+          allowRestart: false,
+          unmodeledSections: [],
+          sections: [],
+        };
+        const snapSig = signal(emptySnap);
+        const querySig = signal('');
+        const modSig = signal(false);
+        const secSig = signal(${JSON.stringify(initialSection)});
+        const ac = new AbortController();
+        const cacheSaves = [];
+        let cached = null;
+        window.__p7587 = {
+          snapSig, querySig, modSig, secSig, ac, cacheSaves,
+          wait: (fn, label) => new Promise((r, j) => {
+            const t = setTimeout(() => j(new Error('timeout: ' + label)), 8000);
+            const tick = () => { const v = fn(); if (v) { clearTimeout(t); r(v); } else setTimeout(tick, 20); };
+            tick();
+          }),
+        };
+        const host = document.getElementById('host');
+        host.replaceChildren();
+        mountWorkbenchSettings(host, {
+          api: {
+            ...createHttpDeviceAuthApi(client),
+            getSettings: async () => emptySnap,
+            getRawSettings: async () => ({ path: 'policy:store.settings', content: '', baseHash: 'v0', exists: false }),
+            patchSettings: async () => { throw new Error('unexpected patchSettings'); },
+            requestRestart: async () => true,
+          },
+          providerCache: {
+            peek: () => cached,
+            save: (v) => { cached = v; cacheSaves.push(v.plugins.length); },
+            clear: () => { cached = null; },
+          },
+          snapshot: snapSig,
+          query: querySig,
+          modifiedOnly: modSig,
+          section: secSig,
+          setQuery: (q) => { querySig.value = q; },
+          setModifiedOnly: (m) => { modSig.value = m; },
+          setSection: (s) => { secSig.value = s; },
+          onSnapshotCommitted: () => {},
+          signal: ac.signal,
+        });
+      })()`);
+    };
+
+    const viewports = [
+      { name: '1440x900_light', width: 1440, height: 900, mobile: false, theme: 'warm-paper', scheme: 'light' },
+      { name: '1440x900_dark', width: 1440, height: 900, mobile: false, theme: 'terminal-one-dark', scheme: 'dark' },
+      { name: '390x844_light', width: 390, height: 844, mobile: true, theme: 'warm-paper', scheme: 'light' },
+      { name: '390x844_dark', width: 390, height: 844, mobile: true, theme: 'terminal-one-dark', scheme: 'dark' },
+    ];
+    const checkOverflowAndShoot = async (tag: string) => {
+      for (const vp of viewports) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile });
+        const ov = await cdp.evalJs<{ ok: boolean; details: string }>(`(async () => {
+          document.documentElement.dataset.theme = ${JSON.stringify(vp.theme)};
+          document.documentElement.dataset.scheme = ${JSON.stringify(vp.scheme)};
+          const page = document.querySelector('.imp-wb-settings');
+          if (page) page.scrollTop = 0;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const de = document.documentElement;
+          const sec = document.querySelector('[data-part="provider-onboarding"]');
+          const ok = de.scrollWidth <= de.clientWidth + 1 && page.scrollWidth <= page.clientWidth + 1 && sec.scrollWidth <= sec.clientWidth + 1;
+          return { ok, details: JSON.stringify({ de: [de.scrollWidth, de.clientWidth], page: [page.scrollWidth, page.clientWidth], sec: [sec.scrollWidth, sec.clientWidth] }) };
+        })()`);
+        assert.ok(ov.ok, `horizontal overflow (${tag} ${vp.name}): ${ov.details}`);
+        if (SHOT_DIR) {
+          const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+          writeFileSync(join(SHOT_DIR, `p7587_${tag}_${vp.name}.png`), Buffer.from(String(shot['data']), 'base64'));
+        }
+      }
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    };
+
+    try {
+      // 1. Enable ACP, switch credential mode (triggers >26 KiB setup.list), and click Refresh.
+      await reloadAndMount('providers');
+      const afterMode = await cdp.evalJs<{
+        listHidden: boolean;
+        stateHidden: boolean;
+        cliPressed: string | null;
+        cardCount: number;
+        cacheSaves: number[];
+      }>(`(async () => {
+        const { wait, cacheSaves } = window.__p7587;
+        await wait(() => document.querySelectorAll('article[data-provider]').length === 4, '4 initial cards');
+        const acp = () => document.querySelector('article[data-provider="acp"]');
+        acp().querySelector('imp-switch[data-action="toggle-provider"]').click();
+        await wait(() => acp().querySelector('[data-action="set-credential-mode"][data-mode="cli_login"]'), 'acp mode bar');
+        acp().querySelector('[data-action="set-credential-mode"][data-mode="cli_login"]').click();
+        await wait(() => {
+          const b = acp().querySelector('[data-action="set-credential-mode"][data-mode="cli_login"]');
+          const sc = document.querySelector('[data-part="providers-state"]');
+          return (sc && !sc.hidden) || (b && !b.disabled && b.getAttribute('aria-pressed') === 'true');
+        }, 'mode switch settled');
+        const refBtn = document.querySelector('[data-action="refresh-providers"]');
+        refBtn.click();
+        await wait(() => !refBtn.disabled, 'refresh settled');
+        await new Promise((r) => setTimeout(r, 60));
+        return {
+          listHidden: document.querySelector('[data-part="providers-list"]').hidden,
+          stateHidden: document.querySelector('[data-part="providers-state"]').hidden,
+          cliPressed: acp().querySelector('[data-action="set-credential-mode"][data-mode="cli_login"]')?.getAttribute('aria-pressed') ?? null,
+          cardCount: document.querySelectorAll('article[data-provider]').length,
+          cacheSaves: [...cacheSaves],
+        };
+      })()`);
+      assert.equal(afterMode.stateHidden, true, 'must not show No provider packages found after >16 KiB setup.list');
+      assert.equal(afterMode.listHidden, false, 'provider list must stay visible after mode switch + Refresh');
+      assert.equal(afterMode.cliPressed, 'true');
+      assert.equal(afterMode.cardCount, 4);
+      assert.ok(afterMode.cacheSaves.every((n) => n === 4), `cache must never be wiped to []: ${JSON.stringify(afterMode.cacheSaves)}`);
+      assert.ok(seenCmdMaxBytes.length > 0 && seenCmdMaxBytes.every((m) => typeof m === 'number' && m >= 1_048_576));
+
+      await checkOverflowAndShoot('mode_switched');
+
+      // 2. Failed credential-mode mutation shows inline error, reverts selection, keeps all 4 cards visible.
+      failNextMode = true;
+      const afterFail = await cdp.evalJs<{ err: string; listHidden: boolean; stateHidden: boolean; cliPressed: string | null }>(`(async () => {
+        const { wait } = window.__p7587;
+        const acp = () => document.querySelector('article[data-provider="acp"]');
+        acp().querySelector('[data-action="set-credential-mode"][data-mode="api_key"]').click();
+        const errEl = await wait(() => acp().querySelector('[data-part="provider-error"]'), 'inline provider error');
+        return {
+          err: errEl.textContent?.trim() ?? '',
+          listHidden: document.querySelector('[data-part="providers-list"]').hidden,
+          stateHidden: document.querySelector('[data-part="providers-state"]').hidden,
+          cliPressed: acp().querySelector('[data-action="set-credential-mode"][data-mode="cli_login"]')?.getAttribute('aria-pressed') ?? null,
+        };
+      })()`);
+      assert.match(afterFail.err, /rejected by schema/);
+      assert.equal(afterFail.listHidden, false);
+      assert.equal(afterFail.stateHidden, true);
+      assert.equal(afterFail.cliPressed, 'true');
+
+      // 3. Malformed setup.list refresh keeps LKG cards + cache and shows warm inline error with working Retry.
+      malformedNextList = true;
+      const afterMalformed = await cdp.evalJs<{ banner: string; listHidden: boolean; stateHidden: boolean; cleared: boolean; cacheSaves: number[] }>(`(async () => {
+        const { wait, cacheSaves } = window.__p7587;
+        document.querySelector('[data-action="refresh-providers"]').click();
+        const co = await wait(() => {
+          const el = document.querySelector('[data-part="providers-refresh-error"]');
+          return el && !el.hidden ? el : null;
+        }, 'warm inline refresh error');
+        const banner = co.textContent?.trim() ?? '';
+        const listHidden = document.querySelector('[data-part="providers-list"]').hidden;
+        const stateHidden = document.querySelector('[data-part="providers-state"]').hidden;
+        co.querySelector('[data-action="retry-providers-inline"]').click();
+        await wait(() => document.querySelector('[data-part="providers-refresh-error"]').hidden, 'inline error cleared');
+        return { banner, listHidden, stateHidden, cleared: true, cacheSaves: [...cacheSaves] };
+      })()`);
+      assert.match(afterMalformed.banner, /Invalid provider setup response/);
+      assert.equal(afterMalformed.listHidden, false);
+      assert.equal(afterMalformed.stateHidden, true);
+      assert.equal(afterMalformed.cleared, true);
+      assert.ok(afterMalformed.cacheSaves.every((n) => n === 4));
+
+      // 4. Disable the only enabled provider (forcing post-toggle setup.list refresh) -> stays open & usable.
+      omitToggleSetup = true;
+      const afterDisable = await cdp.evalJs<{ listHidden: boolean; stateHidden: boolean; enabledStates: string[]; expanded: string | null }>(`(async () => {
+        const { wait } = window.__p7587;
+        const acp = () => document.querySelector('article[data-provider="acp"]');
+        acp().querySelector('imp-switch[data-action="toggle-provider"]').click();
+        await wait(() => acp().dataset.enabled === 'false' && !acp().querySelector('imp-switch[data-action="toggle-provider"]').disabled, 'acp disabled');
+        return {
+          listHidden: document.querySelector('[data-part="providers-list"]').hidden,
+          stateHidden: document.querySelector('[data-part="providers-state"]').hidden,
+          enabledStates: [...document.querySelectorAll('article[data-provider]')].map((c) => c.dataset.enabled),
+          expanded: document.querySelector('[data-disc-key="cat:providers"]')?.getAttribute('aria-expanded') ?? null,
+        };
+      })()`);
+      omitToggleSetup = false;
+      assert.equal(afterDisable.listHidden, false);
+      assert.equal(afterDisable.stateHidden, true);
+      assert.deepEqual(afterDisable.enabledStates, ['false', 'false', 'false', 'false']);
+      assert.equal(afterDisable.expanded, 'true');
+
+      // 5. Reload with 0 enabled providers -> re-enable gemini in 1 click without restarting.
+      await reloadAndMount('providers');
+      const afterReloadReenable = await cdp.evalJs<{ geminiEnabled: string; listHidden: boolean }>(`(async () => {
+        const { wait } = window.__p7587;
+        await wait(() => document.querySelectorAll('article[data-provider]').length === 4, '4 cards after 0-enabled reload');
+        const gem = () => document.querySelector('article[data-provider="gemini"]');
+        gem().querySelector('imp-switch[data-action="toggle-provider"]').click();
+        await wait(() => gem().dataset.enabled === 'true', 'gemini re-enabled');
+        return { geminiEnabled: gem().dataset.enabled, listHidden: document.querySelector('[data-part="providers-list"]').hidden };
+      })()`);
+      assert.equal(afterReloadReenable.geminiEnabled, 'true');
+      assert.equal(afterReloadReenable.listHidden, false);
+
+      // 6. True zero-provider state ('No provider packages found') always offers 1-click Reload + Back to Settings.
+      emptyStore = true;
+      enabled['gemini'] = false;
+      await reloadAndMount('providers');
+      const emptyInfo = await cdp.evalJs<{
+        title: string;
+        retryVisible: boolean;
+        retryLabel: string;
+        escapeVisible: boolean;
+        escapeLabel: string;
+        obReloadVisible: boolean;
+        sectionAfterBack: string;
+        escapeHiddenUnscoped: boolean;
+        filterLabel: string;
+        queryAfterClear: string;
+      }>(`(async () => {
+        const { wait, secSig, querySig } = window.__p7587;
+        const sc = await wait(() => {
+          const el = document.querySelector('[data-part="providers-state"]');
+          return el && !el.hidden ? el : null;
+        }, 'empty state card');
+        const isVis = (el) => Boolean(el && !el.hidden && el.getBoundingClientRect().width > 0);
+        const retry = sc.querySelector('[data-action="retry-providers"]');
+        const esc = sc.querySelector('[data-action="providers-open-settings"]');
+        const info = {
+          title: sc.title,
+          retryVisible: isVis(retry),
+          retryLabel: retry?.textContent?.trim() ?? '',
+          escapeVisible: isVis(esc),
+          escapeLabel: esc?.textContent?.trim() ?? '',
+        };
+        // Check Setup guide empty state also has Reload providers + Dismiss.
+        document.querySelector('[data-action="open-onboarding"]').click();
+        const obReload = await wait(() => document.querySelector('[data-action="onboarding-reload-providers"]'), 'onboarding reload btn');
+        const obReloadVisible = isVis(obReload);
+        document.querySelector('[data-action="onboarding-dismiss"]').click();
+        await new Promise((r) => setTimeout(r, 40));
+        // Back to Settings clears scoped section; expanding Providers unscoped keeps Reload and hides Back.
+        esc.click();
+        await new Promise((r) => setTimeout(r, 40));
+        const sectionAfterBack = secSig.peek();
+        const discBtn = document.querySelector('[data-disc-key="cat:providers"]');
+        if (discBtn && discBtn.getAttribute('aria-expanded') !== 'true') {
+          discBtn.click();
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const escapeHiddenUnscoped = esc.hidden && isVis(retry);
+        // Filtered scoped state shows Clear filters and clears query + section.
+        secSig.value = 'providers';
+        querySig.value = 'zzz';
+        await new Promise((r) => setTimeout(r, 40));
+        const filterLabel = esc.textContent?.trim() ?? '';
+        esc.click();
+        await new Promise((r) => setTimeout(r, 40));
+        const queryAfterClear = querySig.peek();
+        secSig.value = 'providers';
+        await wait(() => !sc.hidden && isVis(retry) && isVis(esc), 'empty state restored for screenshot');
+        return { ...info, obReloadVisible, sectionAfterBack, escapeHiddenUnscoped, filterLabel, queryAfterClear };
+      })()`);
+      assert.equal(emptyInfo.title, 'No provider packages found');
+      assert.equal(emptyInfo.retryVisible, true);
+      assert.equal(emptyInfo.retryLabel, 'Reload providers');
+      assert.equal(emptyInfo.escapeVisible, true);
+      assert.equal(emptyInfo.escapeLabel, 'Back to Settings');
+      assert.equal(emptyInfo.obReloadVisible, true);
+      assert.equal(emptyInfo.sectionAfterBack, '');
+      assert.equal(emptyInfo.escapeHiddenUnscoped, true);
+      assert.equal(emptyInfo.filterLabel, 'Clear filters');
+      assert.equal(emptyInfo.queryAfterClear, '');
+
+      await checkOverflowAndShoot('empty_escape');
+
+      // 7. Restore providers in store -> 1-click Reload providers brings back all 4 cards & lets user enable one.
+      emptyStore = false;
+      const recovered = await cdp.evalJs<{ count: number; stateHidden: boolean; acpEnabled: string }>(`(async () => {
+        const { wait } = window.__p7587;
+        document.querySelector('[data-part="providers-state"] [data-action="retry-providers"]').click();
+        await wait(() => !document.querySelector('[data-part="providers-list"]').hidden && document.querySelectorAll('article[data-provider]').length === 4, 'recovered 4 cards');
+        const acp = () => document.querySelector('article[data-provider="acp"]');
+        acp().querySelector('imp-switch[data-action="toggle-provider"]').click();
+        await wait(() => acp().dataset.enabled === 'true', 'acp re-enabled after recovery');
+        return {
+          count: document.querySelectorAll('article[data-provider]').length,
+          stateHidden: document.querySelector('[data-part="providers-state"]').hidden,
+          acpEnabled: acp().dataset.enabled,
+        };
+      })()`);
+      assert.equal(recovered.count, 4);
+      assert.equal(recovered.stateHidden, true);
+      assert.equal(recovered.acpEnabled, 'true');
+
+      // 8. Embedded mount (no container, e.g. Cloud Launcher) renders working 'Open Provider Settings' button.
+      const embedded = await cdp.evalJs<{ label: string; clicked: number }>(`(async () => {
+        const { mountProviderOnboarding } = await import('@plugin/workbench/provider_onboarding.js');
+        const sec = document.createElement('section');
+        document.body.append(sec);
+        const ac = new AbortController();
+        let clicked = 0;
+        mountProviderOnboarding(sec, {
+          api: {
+            listSetup: async () => ({ plugins: [] }),
+            putSecret: async () => ({ ok: true }),
+            verifySetup: async () => ({ ok: true, plugin: 'x', status: 'verified', latency_ms: 1, message: 'ok' }),
+            togglePlugin: async () => undefined,
+          },
+          getFilter: () => ({ query: '', modifiedOnly: false, section: 'providers' }),
+          isOffline: () => false,
+          setEnabled: async () => true,
+          onOpenSettings: () => { clicked += 1; },
+          signal: ac.signal,
+        });
+        const btn = await window.__p7587.wait(() => {
+          const el = sec.querySelector('[data-action="providers-open-settings"]');
+          return el && !el.hidden ? el : null;
+        }, 'embedded open settings btn');
+        const label = btn.textContent?.trim() ?? '';
+        btn.click();
+        ac.abort();
+        sec.remove();
+        return { label, clicked };
+      })()`);
+      assert.equal(embedded.label, 'Open Provider Settings');
+      assert.equal(embedded.clicked, 1);
+
+      await cdp.evalJs(`window.__p7587.ac.abort();`);
+      assert.deepEqual(httpErrors, []);
+      assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+      assert.deepEqual(pageErrors, []);
+      assert.deepEqual(consoleErrors, []);
+    } finally {
+      dsHandler = null;
+    }
+  });
 });

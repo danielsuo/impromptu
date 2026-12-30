@@ -48,6 +48,7 @@ const {
   directStoreCommit,
   directStoreRead,
   dispatchAgentCommand,
+  fetchProviderSetupDirect,
   getDirectStoreBinding,
   handleDirectStoreAuthExpired,
   loadStoreConfigJson,
@@ -2219,6 +2220,186 @@ describe('workbench Direct-Store adapter (Option B)', () => {
       const sealedCommit = commits.find((c) => c.op === 'setup.secret_set_sealed')!;
       assert.equal(sealedCommit.params['alg'], 'hpke-p256-hkdf-sha256-aes256gcm');
       assert.equal(sealedCommit.raw.includes(secret), false, 'plaintext secret must never enter Store commit');
+    } finally {
+      delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+    }
+  });
+
+  it('requests max_body_bytes for >16 KiB command results and plugin_setup reads, and fails closed on truncation', async () => {
+    const DEFAULT_CAP = 16 * 1024;
+    const pad = 'x'.repeat(7_000);
+    const makeReports = () => ['acp', 'claude', 'codex', 'gemini'].map((plugin) => ({
+      plugin,
+      enabled: plugin === 'acp',
+      has_setup: true,
+      is_harness_provider: true,
+      state: 'needs_binary',
+      badge: 'Needs CLI',
+      summary: `Setup ${plugin}`,
+      credential_mode: plugin === 'acp' ? 'cli_login' : 'auto',
+      onboarding: { docs_url: `https://docs.example.com/${plugin}`, update_instructions: pad, steps: [] },
+    }));
+    const fullReports = makeReports();
+    assert.ok(Buffer.byteLength(JSON.stringify({ plugins: fullReports })) > 26_000);
+
+    let forceTruncateCmd = false;
+    let forceTruncateNode = false;
+    let inlineTruncated = false;
+    let cmdMode: 'ok' | 'payload_too_large' | 'malformed' = 'ok';
+    let projected: Array<Record<string, unknown>> = fullReports;
+    const cmdNodes = new Map<string, { tags: string[]; body: Record<string, unknown> }>();
+    const seenMaxBytes: Array<{ kind: string; max: unknown }> = [];
+
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const raw = typeof init?.body === 'string' ? init.body : '';
+        const b = raw ? JSON.parse(raw) : null;
+        if (u === 'http://127.0.0.1:7713/api/v1/read') {
+          const cap = typeof b?.max_body_bytes === 'number' ? b.max_body_bytes : DEFAULT_CAP;
+          const rd = b?.read;
+          if (rd?.Nodes?.tags?.includes('plugin_setup')) {
+            seenMaxBytes.push({ kind: 'plugin_setup', max: b?.max_body_bytes });
+            let anyTrunc = false;
+            const nodes = projected.map((rep) => {
+              const bytes = Buffer.byteLength(JSON.stringify(rep));
+              const trunc = forceTruncateNode || bytes > cap;
+              if (trunc) anyTrunc = true;
+              return {
+                id: `plugin_setup:${String(rep['plugin'])}`,
+                owner: 'agent:lead',
+                tags: ['plugin_setup', 'system'],
+                body: trunc ? { body_truncated: true, body_bytes: bytes } : rep,
+                version: 1,
+                updated_at: 100,
+              };
+            });
+            return jsonRes({ result: { Nodes: nodes }, ...(anyTrunc ? { body_truncated: true } : {}) });
+          }
+          if (rd?.Node?.id?.startsWith('cmd:')) {
+            seenMaxBytes.push({ kind: 'cmd', max: b?.max_body_bytes });
+            const entry = cmdNodes.get(rd.Node.id);
+            if (!entry) return jsonRes({ result: { Node: null } });
+            const bytes = Buffer.byteLength(JSON.stringify(entry.body));
+            const trunc = forceTruncateCmd || bytes > cap;
+            return jsonRes({
+              result: {
+                Node: {
+                  id: rd.Node.id,
+                  owner: 'human:owner',
+                  tags: entry.tags,
+                  body: trunc ? { body_truncated: true, body_bytes: bytes } : entry.body,
+                  version: 2,
+                  updated_at: 100,
+                },
+              },
+              ...(trunc ? { body_truncated: true } : {}),
+            });
+          }
+          return jsonRes({ result: { Node: null } });
+        }
+        if (u === 'http://127.0.0.1:7713/api/v1/commit') {
+          const ops = (b?.ops ?? []) as Array<{ PutNode?: { id: string; body: Record<string, unknown> } }>;
+          const cmd = ops.find((o) => o.PutNode?.id?.startsWith('cmd:'))!.PutNode!;
+          if (cmdMode === 'payload_too_large') {
+            cmdNodes.set(cmd.id, {
+              tags: ['agent_command', 'status:failed'],
+              body: { ...cmd.body, error: { code: 'E_PAYLOAD_TOO_LARGE', message: 'result exceeds 256 KiB' } },
+            });
+          } else if (cmdMode === 'malformed') {
+            cmdNodes.set(cmd.id, {
+              tags: ['agent_command', 'status:succeeded'],
+              body: { ...cmd.body, result: { ok: true } },
+            });
+          } else {
+            cmdNodes.set(cmd.id, {
+              tags: ['agent_command', 'status:succeeded'],
+              body: { ...cmd.body, result: { plugins: fullReports } },
+            });
+          }
+          const inline = inlineTruncated
+            ? [{ id: cmd.id, owner: 'human:owner', tags: ['agent_command', 'status:succeeded'], body: { body_truncated: true, body_bytes: 28_000 }, version: 2, updated_at: 100 }]
+            : [];
+          return jsonRes({ head_seq: 2, nodes: inline });
+        }
+        return jsonRes({ error: `unexpected ${u}` }, 500);
+      },
+    });
+
+    const binding = bindDirectStoreConfig(client, { stores: [{ id: 'main', url: 'http://127.0.0.1:7713' }], activeStoreId: 'main' });
+    (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = binding.config;
+    try {
+      const api = createHttpProviderSetupApi(client);
+
+      // 1. >26 KiB setup.list succeeds against a 16 KiB default-truncating Store HTTP server.
+      const refreshed = await api.listSetup(undefined, { refresh: true });
+      assert.deepEqual(refreshed.plugins?.map((p) => p.plugin), ['acp', 'claude', 'codex', 'gemini']);
+      assert.equal(refreshed.plugins[0]?.credential_mode, 'cli_login');
+      assert.ok((seenMaxBytes[0]?.max as number) >= 1_048_576, 'dispatchAgentCommand must request >= 1 MiB max_body_bytes');
+
+      // 2. Truncated inline commit node is skipped and re-read with max_body_bytes.
+      inlineTruncated = true;
+      const fromFullRead = await api.listSetup(undefined, { refresh: true });
+      assert.equal(fromFullRead.plugins.length, 4);
+      inlineTruncated = false;
+
+      // 3. dispatchAgentCommand fails closed with 409 E_BODY_TRUNCATED instead of returning { body_truncated: true }.
+      forceTruncateCmd = true;
+      await assert.rejects(
+        () => dispatchAgentCommand(client, binding, { op: 'setup.list', door: 'read', params: { refresh: true }, targetActor: 'agent:lead' }),
+        (err: unknown) => {
+          const rec = err as { status?: number; code?: string };
+          return rec?.status === 409 && rec?.code === 'E_BODY_TRUNCATED';
+        },
+      );
+
+      // 4. listSetup({ refresh: true }) recovers from projected plugin_setup:* nodes on E_BODY_TRUNCATED / E_PAYLOAD_TOO_LARGE,
+      //    and throws loudly when zero projected nodes exist (never returning an empty list).
+      const recoveredTrunc = await api.listSetup(undefined, { refresh: true });
+      assert.equal(recoveredTrunc.plugins.length, 4);
+      projected = [];
+      await assert.rejects(
+        () => api.listSetup(undefined, { refresh: true }),
+        (err: unknown) => (err as { code?: string })?.code === 'E_BODY_TRUNCATED',
+      );
+      // 4b. A failed command whose body is truncated keeps E_AGENT_COMMAND_FAILED (never masked by stale projections).
+      projected = fullReports;
+      cmdMode = 'payload_too_large';
+      await assert.rejects(
+        () => api.listSetup(undefined, { refresh: true }),
+        (err: unknown) => {
+          const rec = err as { code?: string; message?: string };
+          return rec?.code === 'E_AGENT_COMMAND_FAILED' && /truncated/i.test(rec.message ?? '');
+        },
+      );
+      forceTruncateCmd = false;
+
+      const recoveredLarge = await api.listSetup(undefined, { refresh: true });
+      assert.equal(recoveredLarge.plugins.length, 4);
+
+      // 5. Malformed setup.list payload missing plugins[] is rejected loudly.
+      cmdMode = 'malformed';
+      await assert.rejects(
+        () => api.listSetup(undefined, { refresh: true }),
+        (err: unknown) => (err as { code?: string })?.code === 'E_INVALID_SETUP_RESPONSE',
+      );
+      cmdMode = 'ok';
+
+      // 6. fetchProviderSetupDirect requests max_body_bytes (handles >16 KiB single node) and rejects truncated nodes.
+      projected = [{ ...fullReports[0]!, onboarding: { docs_url: 'https://docs.example.com/acp', update_instructions: 'y'.repeat(20_000), steps: [] } }];
+      const bigDirect = await fetchProviderSetupDirect(client, binding);
+      assert.equal(bigDirect.plugins.length, 1);
+      assert.equal(bigDirect.plugins[0]?.['has_setup'], true);
+      assert.ok(seenMaxBytes.filter((s) => s.kind === 'plugin_setup').every((s) => typeof s.max === 'number' && s.max >= 1_048_576));
+
+      forceTruncateNode = true;
+      await assert.rejects(
+        () => fetchProviderSetupDirect(client, binding),
+        (err: unknown) => {
+          const rec = err as { status?: number; code?: string };
+          return rec?.status === 409 && rec?.code === 'E_BODY_TRUNCATED';
+        },
+      );
     } finally {
       delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
     }
