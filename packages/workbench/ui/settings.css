@@ -11,7 +11,7 @@
     overflow-x: hidden;
     scrollbar-gutter: stable;
     scroll-padding-block-start: calc(var(--_sticky-base, var(--imp-sticky-base, 0px)) + var(--_sticky-stack-h, 0px) + var(--imp-space-1));
-    scroll-padding-block-end: calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));
+    scroll-padding-block-end: calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
     overscroll-behavior-y: contain;
     -webkit-overflow-scrolling: touch;
     touch-action: pan-y;

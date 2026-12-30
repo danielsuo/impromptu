@@ -3215,6 +3215,36 @@ export function buildSettingsSearchItems(
 }
 
 const SETTINGS_EDITOR_CSS = `@layer widgets {
+  body[data-wb-settings-head='1'] > .imp-toast-region {
+    inset-block-start: calc(var(--imp-space-1) + max(var(--_toast-t, 0px), var(--imp-inset-top), var(--_wb-settings-head-b, 0px)));
+    inset-inline-start: calc(var(--imp-space-4) + var(--_s, 0px));
+    inset-inline-end: calc(var(--imp-space-4) + var(--_e, 0px));
+    margin-inline: auto;
+    align-items: center;
+
+    > imp-toast {
+      inline-size: fit-content;
+      max-inline-size: 100%;
+    }
+
+    @media (pointer: fine) and (min-width: 40.01rem) {
+      > imp-toast {
+        padding-block: var(--imp-space-1);
+      }
+    }
+
+    @media (max-width: 40rem) {
+      inset-block-start: calc(var(--imp-space-2) + max(var(--_toast-t, 0px), var(--imp-inset-top), var(--_wb-settings-head-b, 0px)));
+      inset-inline-start: calc(var(--imp-space-3) + var(--_s, 0px));
+      inset-inline-end: calc(var(--imp-space-3) + var(--_e, 0px));
+      align-items: stretch;
+
+      > imp-toast {
+        inline-size: 100%;
+      }
+    }
+  }
+
   .imp-wb-logo-info {
     display: flex;
     align-items: flex-start;
@@ -4034,14 +4064,36 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     ? attachStickySections(page, { signal: opts.signal, observeResize: false })
     : noopSticky;
   let lastStickyBase = '';
+  let lastToastClear = 0;
+  // Store toast clearance on document.body (not documentElement) so stickyStyleMo never re-triggers.
+  const syncToastClearance = (bottomPx: number): void => {
+    const next = Number.isFinite(bottomPx) && bottomPx > 0 ? Math.round(bottomPx) : 0;
+    if (next === lastToastClear) return;
+    lastToastClear = next;
+    const bodyEl = doc.body;
+    if (!bodyEl?.style?.setProperty || !bodyEl.dataset) return;
+    if (next > 0) {
+      bodyEl.style.setProperty('--_wb-settings-head-b', `${next}px`);
+      bodyEl.dataset['wbSettingsHead'] = '1';
+    } else {
+      bodyEl.style.removeProperty?.('--_wb-settings-head-b');
+      delete bodyEl.dataset['wbSettingsHead'];
+    }
+  };
+  opts.signal.addEventListener('abort', () => { syncToastClearance(0); }, { once: true });
   const syncStickyBase = (): void => {
-    if (page.hidden || opts.signal.aborted || typeof page.style?.setProperty !== 'function') return;
+    if (page.hidden || opts.signal.aborted || typeof page.style?.setProperty !== 'function') {
+      syncToastClearance(0);
+      return;
+    }
     const view = doc.defaultView;
     const pageCs = typeof view?.getComputedStyle === 'function' ? view.getComputedStyle(page) : null;
     const padTop = Number.parseFloat(pageCs?.paddingBlockStart ?? '') || 0;
-    const headH = !head.hidden && typeof head.getBoundingClientRect === 'function'
-      ? head.getBoundingClientRect().height
-      : 0;
+    const headRect = !head.hidden && typeof head.getBoundingClientRect === 'function'
+      ? head.getBoundingClientRect()
+      : null;
+    const headH = headRect?.height ?? 0;
+    syncToastClearance(headH > 0 && headRect ? headRect.bottom : 0);
     const basePx = Math.round((Math.max(0, padTop) + Math.max(0, headH)) * 10) / 10;
     const nextBase = `${basePx}px`;
     if (nextBase !== lastStickyBase) {
@@ -4096,7 +4148,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
             }
           }
         }
-        if (curRoPageW <= 0 || curRoPageContentH <= 0) return;
+        if (curRoPageW <= 0 || curRoPageContentH <= 0) {
+          syncToastClearance(0);
+          lastRoKey = '';
+          return;
+        }
         const key = `${curRoPageW}:${curRoPageContentH}:${curRoHeadH}`;
         if (!headChanged && key === lastRoKey) return;
         lastRoKey = key;
@@ -10911,6 +10967,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     const modCount = countModifiedFields(snap);
     modBtnLabel.data = `Modified (${modCount})`;
     const fullPath = snap.file.path || 'config.toml';
+    modBtn.title = `Show only modified fields in ${fullPath}`;
     filePathEl.textContent = formatSettingsPath(fullPath);
     filePathEl.title = fullPath;
     fileOverridesEl.textContent = '';

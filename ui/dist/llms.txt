@@ -40,7 +40,7 @@
 - `ui/core/reactive.js`: ReactiveCycleError, batch (+9)
 - `ui/core/state.js`: StateError, applyMergePatch (+12)
 - `ui/core/state_ops.js`: collectParkedOpIds, resolveCommitBadge (+4)
-- `ui/core/sw.js`: createSwController, instanceCachePrefix (+4)
+- `ui/core/sw.js`: createSwController, dispatchSwFetch (+5)
 - `ui/core/transports/frame.js`: bindFramePort, createFrameChannel (+6)
 - `ui/core/transports/memory.js`: createMemoryTransport
 - `ui/core/virtual.js`: createVirtualizer

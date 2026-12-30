@@ -459,6 +459,62 @@ describe('provider_onboarding pure contracts', () => {
     assert.deepEqual(clean['secret_store'], { default_backend: 'vault' });
   });
 
+  it('appendInlineCode renders paired backticks as safe <code> nodes without raw backticks or HTML parsing', () => {
+    type FakeNode = { kind: 'text'; text: string } | { kind: 'el'; tag: string; textContent: string };
+    const fakeDoc = {
+      createTextNode: (text: string): FakeNode => ({ kind: 'text', text }),
+      createElement: (tag: string): FakeNode => ({ kind: 'el', tag, textContent: '' }),
+    } as unknown as Document;
+    const run = (input: string) => {
+      const children: FakeNode[] = [];
+      const host = {
+        textContent: '',
+        append: (...nodes: FakeNode[]) => { children.push(...nodes); },
+      };
+      mod.appendInlineCode(fakeDoc, host as unknown as HTMLElement, input);
+      return { textContent: host.textContent, children };
+    };
+
+    assert.deepEqual(run('Plain guide text.'), { textContent: 'Plain guide text.', children: [] });
+    assert.deepEqual(
+      run('Re-run `imp pkg setup gemini` to run `gemini/*` models.').children,
+      [
+        { kind: 'text', text: 'Re-run ' },
+        { kind: 'el', tag: 'code', textContent: 'imp pkg setup gemini' },
+        { kind: 'text', text: ' to run ' },
+        { kind: 'el', tag: 'code', textContent: 'gemini/*' },
+        { kind: 'text', text: ' models.' },
+      ],
+    );
+    assert.deepEqual(
+      run('Set `[agents.<id>]` and `<script>alert(1)</script>` safely.').children,
+      [
+        { kind: 'text', text: 'Set ' },
+        { kind: 'el', tag: 'code', textContent: '[agents.<id>]' },
+        { kind: 'text', text: ' and ' },
+        { kind: 'el', tag: 'code', textContent: '<script>alert(1)</script>' },
+        { kind: 'text', text: ' safely.' },
+      ],
+    );
+    assert.deepEqual(run('Unmatched `tick and `` empty').children, [
+      { kind: 'text', text: 'Unmatched ' },
+      { kind: 'el', tag: 'code', textContent: 'tick and ' },
+      { kind: 'text', text: '` empty' },
+    ]);
+    assert.deepEqual(run('Lone `tick').children, [{ kind: 'text', text: 'Lone `tick' }]);
+    assert.deepEqual(run('Empty `` span').children, [{ kind: 'text', text: 'Empty `` span' }]);
+  });
+
+  it('OSS provider manifests reference `imp pkg setup` with zero stale `imp plugin` copy', () => {
+    for (const name of ['acp', 'claude', 'codex', 'computer', 'gemini']) {
+      const toml = readFileSync(resolve(REPO_ROOT, 'packages', name, 'plugin.toml'), 'utf8');
+      assert.equal(/\bimp plugin\b/.test(toml), false, `${name}/plugin.toml must not reference removed imp plugin`);
+      assert.ok(toml.includes(`imp pkg setup ${name}`), `${name}/plugin.toml must reference imp pkg setup ${name}`);
+    }
+    const setupRs = readFileSync(resolve(REPO_ROOT, 'packages/services/src/plugin_setup.rs'), 'utf8');
+    assert.equal(/\bimp plugin\b/.test(setupRs), false, 'plugin_setup.rs must not reference removed imp plugin');
+  });
+
   it('provider_onboarding.ts contains zero hardcoded colors, 100vw, unsafe HTML sinks, or static import from settings.js', () => {
     const src = readFileSync(resolve(WB_UI, 'provider_onboarding.ts'), 'utf8');
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(src), false, 'no hardcoded hex colors');

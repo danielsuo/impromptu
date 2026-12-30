@@ -63,7 +63,7 @@ url_label = "Open Claude Console API Keys"
 id = "verify"
 kind = "verify"
 title = "Verify and enable"
-body = "Verify your CLI login, API key, or both (or re-run `imp plugin setup claude`), pick `credential_mode` (overridable per agent in `[agents.<id>].runtime_config`), then enable the Claude Code plugin."
+body = "Verify your CLI login, API key, or both (or re-run `imp pkg setup claude`), pick `credential_mode` (overridable per agent in `[agents.<id>].runtime_config`), then enable the Claude Code plugin."
 
 [[setup.requires_binaries]]
 name = "Claude Code CLI"

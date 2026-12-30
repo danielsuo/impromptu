@@ -387,7 +387,7 @@ pub fn format_preflight_error(status: &HostProbeStatus) -> String {
     let remediation = status
         .remediation
         .as_deref()
-        .unwrap_or("Run `imp plugin setup computer` to inspect host readiness.");
+        .unwrap_or("Run `imp pkg setup computer` to inspect host readiness.");
     let detail = json!({
         "ok": false,
         "code": code,

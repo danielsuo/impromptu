@@ -63,7 +63,7 @@ url_label = "Open OpenAI API keys"
 id = "verify"
 kind = "verify"
 title = "Verify and enable"
-body = "Verify your CLI login, API key, or both (or re-run `imp plugin setup codex`), pick `credential_mode` (overridable per agent in `[agents.<id>].runtime_config`), then enable the OpenAI Codex plugin."
+body = "Verify your CLI login, API key, or both (or re-run `imp pkg setup codex`), pick `credential_mode` (overridable per agent in `[agents.<id>].runtime_config`), then enable the OpenAI Codex plugin."
 
 [[setup.requires_binaries]]
 name = "OpenAI Codex CLI"

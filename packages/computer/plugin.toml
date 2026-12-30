@@ -21,7 +21,7 @@ allow_in_subagent = false
 require_any_binary = false
 docs_url = "https://www.x.org/releases/current/doc/man/man1/Xvfb.1.xhtml"
 last_verified = "2026-12-25"
-update_instructions = "Upgrade or switch optional browser/desktop binaries through your OS package manager or override executable paths under [plugins.computer], then re-run `imp plugin setup computer` to refresh readiness."
+update_instructions = "Upgrade or switch optional browser/desktop binaries through your OS package manager or override executable paths under [plugins.computer], then re-run `imp pkg setup computer` to refresh readiness."
 
 [[setup.steps]]
 id = "detect"

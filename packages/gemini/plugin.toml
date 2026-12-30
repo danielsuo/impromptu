@@ -35,7 +35,7 @@ url_label = "Open Google AI Studio API keys"
 id = "verify"
 kind = "verify"
 title = "Verify and enable"
-body = "Confirm the readiness check shows Ready (or re-run `imp plugin setup gemini`), then enable the Gemini plugin to discover and run `gemini/*` models."
+body = "Confirm the readiness check shows Ready (or re-run `imp pkg setup gemini`), then enable the Gemini plugin to discover and run `gemini/*` models."
 
 [[setup.secrets]]
 key = "GEMINI_API_KEY"

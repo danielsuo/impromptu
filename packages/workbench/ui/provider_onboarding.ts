@@ -719,7 +719,7 @@ section.imp-wb-prov{container-type:inline-size;inline-size:100%;box-sizing:borde
 .imp-wb-prov .imp-wb-settings-sec{content-visibility:visible;contain-intrinsic-size:none}
 .imp-wb-prov .imp-wb-settings-sec,.imp-wb-prov-guide{gap:var(--imp-space-3)}
 .imp-wb-prov-col,.imp-wb-prov-card,.imp-wb-prov-guide,.imp-wb-prov-box,.imp-wb-prov-track,.imp-wb-prov-challenge,.imp-wb-prov-secret,.imp-wb-prov-preset,.imp-wb-prov-checks,.imp-wb-prov-rb{display:flex;flex-direction:column;min-inline-size:0;gap:var(--imp-space-2)}
-.imp-wb-prov-card{gap:0;border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);overflow:clip}
+.imp-wb-prov-card{gap:0;border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);overflow:clip;scroll-margin-block-end:var(--imp-space-2)}
 .imp-wb-prov-card[data-imp-sticky-section]{overflow:visible}
 .imp-wb-prov-card[data-imp-sticky-section]>.imp-wb-prov-head{--_sticky-bg:var(--imp-surface-1);padding-block:var(--imp-space-2);border-start-start-radius:calc(var(--imp-radius-md) - var(--imp-border-width));border-start-end-radius:calc(var(--imp-radius-md) - var(--imp-border-width))}
 .imp-wb-prov-card[data-imp-sticky-section]>.imp-wb-prov-head .imp-wb-prov-sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -741,6 +741,7 @@ section.imp-wb-prov{container-type:inline-size;inline-size:100%;box-sizing:borde
 .imp-wb-prov-title,.imp-wb-prov-step-title{margin:0;font-size:var(--imp-fs-sm);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-heading);color:var(--imp-fg);overflow-wrap:anywhere}
 .imp-wb-prov-step-title{font-weight:var(--imp-fw-medium)}
 .imp-wb-prov-sub,.imp-wb-prov-copy,.imp-wb-prov-hint{margin:0;font-size:var(--imp-fs-xs);line-height:var(--imp-lh-prose);color:var(--imp-fg-muted);overflow-wrap:anywhere}
+:is(.imp-wb-prov-copy,.imp-wb-prov-rb) code{font-family:var(--imp-font-mono);font-size:var(--imp-fs-xs);color:var(--imp-on-literal-soft);background-color:var(--imp-literal-soft);border:var(--imp-border-width) solid color-mix(in oklab,var(--imp-literal) 24%,var(--imp-border-subtle));border-radius:var(--imp-radius-xs);padding-inline:var(--imp-space-1);overflow-wrap:anywhere}
 .imp-wb-prov-hint[data-tone='warn']{color:var(--imp-on-warn-soft)}
 .imp-wb-prov-hint[data-tone='ok']{color:var(--imp-on-ok-soft)}
 .imp-wb-prov-guide{padding:var(--imp-space-3);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);background:var(--imp-surface-2)}
@@ -1848,6 +1849,25 @@ const findFocusable = (root: HTMLElement | null | undefined, sels: readonly stri
 const focusFirst = (root: HTMLElement | null | undefined, ...sels: string[]): void => {
   findFocusable(root, sels)?.focus();
 };
+const revealExpandedCard = (card: HTMLElement | null): void => {
+  if (!card || typeof card.scrollIntoView !== 'function') return;
+  card.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+};
+
+/** Appends plain text with paired single-backtick spans rendered as safe `<code>` DOM nodes. */
+export function appendInlineCode(doc: Document, host: HTMLElement, text: string): void {
+  if (!text.includes('`')) { host.textContent = text; return; }
+  let last = 0;
+  for (const m of text.matchAll(/`([^`]+)`/g)) {
+    const idx = m.index ?? 0;
+    if (idx > last) host.append(doc.createTextNode(text.slice(last, idx)));
+    const code = doc.createElement('code');
+    code.textContent = m[1]!;
+    host.append(code);
+    last = idx + m[0].length;
+  }
+  if (last < text.length) host.append(doc.createTextNode(text.slice(last)));
+}
 
 function quietSubtitle(r: ProviderSetupReport, d: ProviderDualTrackView, meta?: ProviderMeta | null): string {
   const { cli_access: c, api_access: a, effective_access: eff } = d, ad = r.onboarding?.auto_detected;
@@ -1894,7 +1914,16 @@ export function mountProviderOnboarding(
   const div = (cls: string, ...kids: Kid[]): HTMLDivElement => h('div', cls, undefined, undefined, ...kids);
   const pdiv = (cls: string, ds: Ds, ...kids: Kid[]): HTMLDivElement => h('div', P + cls, undefined, ds, ...kids);
   const span = (t: string, part?: string): HTMLSpanElement => h('span', undefined, t, part ? { part } : undefined);
-  const copy = (t: string, part?: string): HTMLParagraphElement => h('p', P + 'copy', t, part ? { part } : undefined);
+  const inlineSpan = (t: string, part?: string): HTMLSpanElement => {
+    const el = h('span', undefined, undefined, part ? { part } : undefined);
+    appendInlineCode(doc, el, t);
+    return el;
+  };
+  const copy = (t: string, part?: string): HTMLParagraphElement => {
+    const el = h('p', P + 'copy', undefined, part ? { part } : undefined);
+    appendInlineCode(doc, el, t);
+    return el;
+  };
   const badge = (text: string, tone: BadgeTone, part?: string, dot = false): ImpBadge => {
     const b = doc.createElement('imp-badge') as ImpBadge;
     b.size = 'sm'; b.tone = tone; b.variant = 'soft'; b.dot = dot; b.textContent = text;
@@ -2145,7 +2174,9 @@ export function mountProviderOnboarding(
   const setGuideOpen = (p: string, open: boolean): void => {
     if (open) expanded.add(p); else { expanded.delete(p); clearPlugin(p); }
     const anchored = !open && anchorCardCollapse(p);
-    findFocusable(replaceCard(p), [actSel('toggle-provider-guide'), actSel('toggle-provider')])
+    const card = replaceCard(p);
+    if (open) revealExpandedCard(card);
+    findFocusable(card, [actSel('toggle-provider-guide'), actSel('toggle-provider')])
       ?.focus({ preventScroll: anchored });
   };
   const runOp = async (
@@ -2222,8 +2253,10 @@ export function mountProviderOnboarding(
       if (!sig.aborted) {
         const anchored = !next && anchorCardCollapse(p);
         const card = replaceCard(p); emitSummary();
-        if (next && expanded.has(p)) focusFirst(card, 'imp-input[data-secret="1"]', actSel('verify-provider'), actSel('toggle-provider-guide'));
-        else findFocusable(card, [actSel('toggle-provider')])?.focus({ preventScroll: anchored });
+        if (next && expanded.has(p)) {
+          revealExpandedCard(card);
+          focusFirst(card, 'imp-input[data-secret="1"]', actSel('verify-provider'), actSel('toggle-provider-guide'));
+        } else findFocusable(card, [actSel('toggle-provider')])?.focus({ preventScroll: anchored });
       }
     }
   };
@@ -2824,7 +2857,7 @@ export function mountProviderOnboarding(
             badge(`${ck.track === 'cli' ? 'CLI' : ck.secret_key || 'API key'}: ${ck.ok ? 'OK' : 'Failed'}`, ck.ok ? 'ok' : 'danger', 'verify-check-badge'),
             span(ck.message),
           ))) : null,
-          rec.recovery && span(rec.recovery),
+          rec.recovery && inlineSpan(rec.recovery),
           !rec.ok && link(rec.help_url ?? docs, 'Open provider console', 'tlink', 'verify-help-link'),
         ],
         heading,

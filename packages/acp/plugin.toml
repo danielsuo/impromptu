@@ -54,7 +54,7 @@ body = "Add only the key your selected preset needs (GEMINI_API_KEY, META_API_KE
 id = "verify"
 kind = "verify"
 title = "Verify and enable"
-body = "Confirm the readiness check shows Ready (or re-run `imp plugin setup acp`), then enable the ACP plugin and choose your preset."
+body = "Confirm the readiness check shows Ready (or re-run `imp pkg setup acp`), then enable the ACP plugin and choose your preset."
 
 [[setup.requires_binaries]]
 name = "AGY ACP CLI (agy preset)"

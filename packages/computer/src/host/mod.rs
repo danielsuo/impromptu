@@ -325,7 +325,7 @@ pub(crate) async fn probe_host_with_env(
             missing_permissions: vec!["probe_timeout".into()],
             remediation: Some(
                 "Host readiness probe timed out after 3 s; verify your local display server or \
-                 OS permission grants are responsive and re-run `imp plugin setup computer`."
+                 OS permission grants are responsive and re-run `imp pkg setup computer`."
                     .into(),
             ),
             ..HostProbeStatus::default()

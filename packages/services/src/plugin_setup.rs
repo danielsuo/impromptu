@@ -950,7 +950,7 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
                 meta(false),
                 PluginSetupState::Error,
                 format!("Plugin '{}' setup receipt store check failed: {msg}", spec.name),
-                Some(format!("Run `imp doctor` or `imp plugin setup {}`", spec.name)),
+                Some(format!("Run `imp doctor` or `imp pkg setup {}`", spec.name)),
                 Vec::new(),
                 None,
                 Vec::new(),
@@ -995,7 +995,7 @@ pub(crate) fn evaluate_plugin_setup_with_cancel(
                 meta(binaries_ready),
                 PluginSetupState::Error,
                 format!("Plugin '{}' secret check failed: {msg}", spec.name),
-                Some(format!("Run `imp doctor` or `imp plugin setup {}`", spec.name)),
+                Some(format!("Run `imp doctor` or `imp pkg setup {}`", spec.name)),
                 binaries,
                 None,
                 Vec::new(),
@@ -1543,7 +1543,7 @@ fn resolve_binary_gate(
     setup: &ManifestSetup,
     binaries: &[BinarySetupStatus],
 ) -> Option<(PluginSetupState, String, String)> {
-    let next = format!("Run `imp plugin setup {plugin}`");
+    let next = format!("Run `imp pkg setup {plugin}`");
     // 1. Standalone required binaries (`!optional && any_of.is_none()`).
     for b in binaries.iter().filter(|b| !b.optional && b.any_of.is_none()) {
         if !b.state.is_ready() {
@@ -1717,9 +1717,9 @@ fn evaluate_auth(
         diagnostic: None,
     };
     let next = if !decl.login_cmd.is_empty() {
-        format!("Run `{}` or `imp plugin setup {plugin}`", decl.login_cmd.join(" "))
+        format!("Run `{}` or `imp pkg setup {plugin}`", decl.login_cmd.join(" "))
     } else {
-        format!("Run `imp plugin setup {plugin}`")
+        format!("Run `imp pkg setup {plugin}`")
     };
     match outcome {
         AuthProbeOutcome::Authenticated { detail } => {
