@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
 const STORE_MEMBERS_TABLE: &str = "store_members";
-pub(super) const STORE_MEMBERS_PAGE_SIZE: usize = 500;
+pub(crate) const STORE_MEMBERS_PAGE_SIZE: usize = 500;
 const AGENT_TAG_PAGE_SIZE: usize = 500;
 const MAX_REVOKE_CAS_ATTEMPTS: usize = 4;
 const REVOCATION_TAGS: [&str; 4] = ["disabled", "status:suspended", "role:revoked", "rbac:denied"];
@@ -153,7 +153,7 @@ fn read_member_row(
 
 /// Keyset-paginates `store_members` by `principal ASC` with strict cursor progress.
 /// Returns `Ok(false)` when the table is absent on the initial page.
-fn visit_store_members_pages(
+pub(crate) fn visit_store_members_pages(
     backend: &dyn StoreBackend,
     page_size: usize,
     mut visit: impl FnMut(RowData) -> ControlFlow<()>,
@@ -619,7 +619,8 @@ fn extract_store_members_event_pks(ev: &StoreEvent, out: &mut HashSet<String>, a
 
 /// Synchronizes `store_members` revocation, suspension, and `TableDelete` updates
 /// made via raw `/api/v1/commit` so active SSE streams, scoped/device tokens,
-/// and push subscriptions terminate immediately.
+/// OIDC sessions and pending mobile handoff codes, and push subscriptions
+/// terminate immediately.
 pub(crate) fn sync_revoked_members_after_commit(state: &AppState, events: &[StoreEvent]) {
     let matching: Vec<&StoreEvent> = events
         .iter()

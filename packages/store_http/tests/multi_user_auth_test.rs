@@ -66,6 +66,34 @@ fn store_members_table() -> TableSpec {
     }
 }
 
+fn full_store_members_table() -> TableSpec {
+    let nullable_text = |name: &str| ColSpec {
+        name: name.into(),
+        ty: ColType::Text,
+        nullable: true,
+    };
+    TableSpec {
+        name: "store_members".into(),
+        primary_key: "principal".into(),
+        columns: vec![
+            ColSpec::new("principal", ColType::Text),
+            nullable_text("external_iss"),
+            nullable_text("external_sub"),
+            ColSpec::new("role", ColType::Text),
+            ColSpec::new("status", ColType::Text),
+            nullable_text("invited_by"),
+            ColSpec::new("joined_at_ms", ColType::Int),
+            ColSpec::new("updated_at_ms", ColType::Int),
+        ],
+        indexes: Vec::new(),
+        versioned: true,
+    }
+}
+
+fn ensure_full_members_table(backend: &MemoryBackend) {
+    backend.ensure_table_spec(&full_store_members_table()).unwrap();
+}
+
 fn ensure_and_upsert_member(backend: &MemoryBackend, principal: &str, role: &str, status: &str) {
     let spec = store_members_table();
     let store = Store::from_backend(Arc::new(backend.clone()));
@@ -113,6 +141,7 @@ struct MockAuthCode {
     redirect_uri: String,
     code_challenge: String,
     nonce: Option<String>,
+    sub: Option<String>,
     email: String,
     preferred_username: String,
     groups: Vec<String>,
@@ -168,6 +197,7 @@ async fn mock_idp_authorize(
             redirect_uri: q.redirect_uri.clone(),
             code_challenge: q.code_challenge,
             nonce: q.nonce,
+            sub: None,
             email: "alice@example.com".to_string(),
             preferred_username: "alice".to_string(),
             groups: vec!["eng".to_string()],
@@ -208,9 +238,12 @@ async fn mock_idp_token(
             .into_response();
     }
     let now_secs = epoch_now_ms() / 1000;
+    let sub = rec
+        .sub
+        .unwrap_or_else(|| format!("sub-{}-1", rec.preferred_username));
     let mut claims = json!({
         "iss": st.issuer,
-        "sub": "sub-alice-1",
+        "sub": sub,
         "aud": "impromptu-client",
         "exp": now_secs + 300,
         "iat": now_secs,
@@ -457,6 +490,7 @@ async fn oidc_pkce_flow_rejects_csrf_bad_redirect_and_unsigned_tokens_and_suppor
             redirect_uri: DEFAULT_MOBILE_OIDC_REDIRECT_URI.to_string(),
             code_challenge: challenge.clone(),
             nonce: None,
+            sub: None,
             email: "alice@example.com".into(),
             preferred_username: "alice".into(),
             groups: vec!["eng".into()],
@@ -495,6 +529,7 @@ async fn oidc_pkce_flow_rejects_csrf_bad_redirect_and_unsigned_tokens_and_suppor
             redirect_uri: DEFAULT_MOBILE_OIDC_REDIRECT_URI.to_string(),
             code_challenge: challenge.clone(),
             nonce: None,
+            sub: None,
             email: "alice@example.com".into(),
             preferred_username: "alice".into(),
             groups: vec!["eng".into()],
@@ -534,6 +569,7 @@ async fn oidc_pkce_flow_rejects_csrf_bad_redirect_and_unsigned_tokens_and_suppor
             redirect_uri: DEFAULT_MOBILE_OIDC_REDIRECT_URI.to_string(),
             code_challenge: challenge.clone(),
             nonce: None,
+            sub: None,
             email: "alice@example.com".into(),
             preferred_username: "alice".into(),
             groups: vec!["eng".into()],
@@ -727,8 +763,9 @@ async fn oidc_pkce_flow_rejects_csrf_bad_redirect_and_unsigned_tokens_and_suppor
     assert_eq!(ex2.status(), StatusCode::OK);
 
     // 8. OIDC session preserves is_external_sso + DeviceScope::Full across store_members promotion/removal.
-    ensure_and_upsert_member(&backend_ref, "human:carol", "owner", "active");
-    ensure_and_upsert_member(&backend_ref, "human:alice", "owner", "active");
+    // First-login OIDC binding additively upgraded `store_members` to the full schema.
+    upsert_full_member(&backend_ref, "human:carol", "owner", "active");
+    upsert_full_member(&backend_ref, "human:alice", "owner", "active");
     let promoted: Value = http
         .get(format!("{base}/api/auth/status"))
         .header(reqwest::header::COOKIE, &sess_cookie)
@@ -1853,6 +1890,7 @@ async fn oidc_fallback_bearer_keeps_clamped_response_and_tracks_live_promotion_a
             redirect_uri: DEFAULT_MOBILE_OIDC_REDIRECT_URI.to_string(),
             code_challenge: challenge,
             nonce: None,
+            sub: None,
             email: "alice@example.com".into(),
             preferred_username: "alice".into(),
             groups: vec!["eng".into()],
@@ -1884,7 +1922,7 @@ async fn oidc_fallback_bearer_keeps_clamped_response_and_tracks_live_promotion_a
         .unwrap();
     assert_eq!(initial["scope"], "peer");
 
-    ensure_and_upsert_member(&backend, "human:alice", "owner", "active");
+    upsert_full_member(&backend, "human:alice", "owner", "active");
     let promoted: Value = http
         .get(format!("{base}/api/auth/status"))
         .bearer_auth(tok)
@@ -2984,6 +3022,7 @@ async fn run_oidc_direct_exchange(
             redirect_uri: DEFAULT_MOBILE_OIDC_REDIRECT_URI.to_string(),
             code_challenge: challenge,
             nonce: None,
+            sub: None,
             email: "alice@example.com".into(),
             preferred_username: "alice".into(),
             groups: vec!["eng".into()],
@@ -4577,7 +4616,7 @@ async fn sso_device_refresh_is_scoped_on_empty_roster_and_revokes_principal_when
                 assert_eq!(store_members_is_populated(&backend), Ok(true));
             }
             "pop-suspended" => {
-                ensure_and_upsert_member(&backend, "human:alice", "owner", "suspended");
+                upsert_full_member(&backend, "human:alice", "owner", "suspended");
             }
             _ => unreachable!(),
         }
@@ -5382,31 +5421,6 @@ mod ambient_sso_csrf_and_cors {
     const PROXY_HOST: &str = "imp.tail.ts.net";
     const PROXY_ORIGIN: &str = "https://imp.tail.ts.net";
 
-    fn ensure_full_members_table(backend: &MemoryBackend) {
-        let nullable_text = |name: &str| ColSpec {
-            name: name.into(),
-            ty: ColType::Text,
-            nullable: true,
-        };
-        let spec = TableSpec {
-            name: "store_members".into(),
-            primary_key: "principal".into(),
-            columns: vec![
-                ColSpec::new("principal", ColType::Text),
-                nullable_text("external_iss"),
-                nullable_text("external_sub"),
-                ColSpec::new("role", ColType::Text),
-                ColSpec::new("status", ColType::Text),
-                nullable_text("invited_by"),
-                ColSpec::new("joined_at_ms", ColType::Int),
-                ColSpec::new("updated_at_ms", ColType::Int),
-            ],
-            indexes: Vec::new(),
-            versioned: true,
-        };
-        backend.ensure_table_spec(&spec).unwrap();
-    }
-
     fn member_status(backend: &MemoryBackend, principal: &str) -> Option<String> {
         let res = backend
             .read(StoreRead::TableGet {
@@ -6118,32 +6132,6 @@ mod oidc_revocation_and_chain_isolation {
     use reqwest::header::{self, HeaderMap as ReqHeaderMap, HeaderValue};
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn ensure_full_members_table(backend: &MemoryBackend) {
-        let nullable_text = |name: &str| ColSpec {
-            name: name.into(),
-            ty: ColType::Text,
-            nullable: true,
-        };
-        backend
-            .ensure_table_spec(&TableSpec {
-                name: "store_members".into(),
-                primary_key: "principal".into(),
-                columns: vec![
-                    ColSpec::new("principal", ColType::Text),
-                    nullable_text("external_iss"),
-                    nullable_text("external_sub"),
-                    ColSpec::new("role", ColType::Text),
-                    ColSpec::new("status", ColType::Text),
-                    nullable_text("invited_by"),
-                    ColSpec::new("joined_at_ms", ColType::Int),
-                    ColSpec::new("updated_at_ms", ColType::Int),
-                ],
-                indexes: Vec::new(),
-                versioned: true,
-            })
-            .unwrap();
-    }
-
     fn full_member_values(principal: &str, role: &str, status: &str) -> BTreeMap<String, SqlVal> {
         let now_ms = epoch_now_ms();
         BTreeMap::from([
@@ -6295,6 +6283,7 @@ mod oidc_revocation_and_chain_isolation {
                 redirect_uri: DEFAULT_MOBILE_OIDC_REDIRECT_URI.to_string(),
                 code_challenge: challenge,
                 nonce: None,
+                sub: None,
                 email: format!("{username}@example.com"),
                 preferred_username: username.to_string(),
                 groups: vec!["eng".into()],
@@ -7238,7 +7227,23 @@ mod oidc_revocation_and_chain_isolation {
                 "ec5 empty roster still 403",
             )
             .await;
-            upsert_full_member(&backend, "human:alice", "owner", "active");
+            // Restore alice with the same (external_iss, external_sub) binding recorded on
+            // callback so this check isolates device-scoped revocation from binding drift.
+            let mut restored = full_member_values("human:alice", "owner", "active");
+            restored.insert("external_iss".into(), SqlVal::Text(issuer.clone()));
+            restored.insert("external_sub".into(), SqlVal::Text("sub-alice-1".into()));
+            backend
+                .commit(
+                    &[],
+                    &[CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:alice".into()),
+                        values: restored,
+                        actor: "store".into(),
+                        silent: false,
+                    }],
+                )
+                .unwrap();
             assert_eq!(
                 status_with_cookie(&http, &base, &alice_cookie).await.status(),
                 StatusCode::OK,
@@ -7327,6 +7332,1729 @@ mod oidc_revocation_and_chain_isolation {
                 assert_eq!(rev.status(), StatusCode::OK, "{ctx} revoke");
                 assert_eq!(rev.json::<Value>().await.unwrap()["revoked_devices"], 1);
                 assert!(device_is_revoked(&dev, &bob_dev.device_id));
+            }
+            handle.shutdown().await.unwrap();
+        }
+    }
+}
+
+mod oidc_subject_binding {
+    use super::*;
+    use impromptu_core::state::{
+        Caller, CommitError, CommitMeta, CommitResult, Handle, Precondition, RowData,
+        StoreReadResult, StoreSubscription, TableSchema,
+    };
+    use impromptu_store::policy::{PolicyRbacDoc, PolicyRole, RbacTableRule};
+    use impromptu_store_http::SESSION_COOKIE_NAME;
+    use reqwest::header;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type CommitInterceptor = Box<dyn FnOnce(&MemoryBackend) -> Option<CommitError> + Send>;
+
+    #[derive(Clone)]
+    struct RecordedCommit {
+        caller: String,
+        pre: Vec<Precondition>,
+        ops: Vec<CommitOp>,
+    }
+
+    struct SpyMemberBackend {
+        inner: MemoryBackend,
+        ensure_calls: AtomicUsize,
+        commit_calls: AtomicUsize,
+        recorded: Mutex<Vec<RecordedCommit>>,
+        row_overrides: Mutex<BTreeMap<String, RowData>>,
+        extra_query_rows: Mutex<Vec<RowData>>,
+        interceptors: Mutex<VecDeque<CommitInterceptor>>,
+        remote_rpc: bool,
+    }
+
+    impl SpyMemberBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryBackend::new(),
+                ensure_calls: AtomicUsize::new(0),
+                commit_calls: AtomicUsize::new(0),
+                recorded: Mutex::new(Vec::new()),
+                row_overrides: Mutex::new(BTreeMap::new()),
+                extra_query_rows: Mutex::new(Vec::new()),
+                interceptors: Mutex::new(VecDeque::new()),
+                remote_rpc: false,
+            })
+        }
+
+        fn new_remote() -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryBackend::new(),
+                ensure_calls: AtomicUsize::new(0),
+                commit_calls: AtomicUsize::new(0),
+                recorded: Mutex::new(Vec::new()),
+                row_overrides: Mutex::new(BTreeMap::new()),
+                extra_query_rows: Mutex::new(Vec::new()),
+                interceptors: Mutex::new(VecDeque::new()),
+                remote_rpc: true,
+            })
+        }
+
+        fn reset_counts(&self) {
+            self.ensure_calls.store(0, Ordering::SeqCst);
+            self.commit_calls.store(0, Ordering::SeqCst);
+            self.recorded.lock().unwrap().clear();
+        }
+
+        fn ensure_count(&self) -> usize {
+            self.ensure_calls.load(Ordering::SeqCst)
+        }
+
+        fn commit_count(&self) -> usize {
+            self.commit_calls.load(Ordering::SeqCst)
+        }
+
+        fn set_row_override(&self, pk: &str, row: RowData) {
+            self.row_overrides.lock().unwrap().insert(pk.to_string(), row);
+        }
+
+        fn clear_overrides(&self) {
+            self.row_overrides.lock().unwrap().clear();
+            self.extra_query_rows.lock().unwrap().clear();
+        }
+
+        fn push_interceptor(
+            &self,
+            f: impl FnOnce(&MemoryBackend) -> Option<CommitError> + Send + 'static,
+        ) {
+            self.interceptors.lock().unwrap().push_back(Box::new(f));
+        }
+
+        fn before_commit(
+            &self,
+            caller: &str,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Option<CommitError> {
+            self.commit_calls.fetch_add(1, Ordering::SeqCst);
+            self.recorded.lock().unwrap().push(RecordedCommit {
+                caller: caller.to_string(),
+                pre: pre.to_vec(),
+                ops: ops.to_vec(),
+            });
+            let next = self.interceptors.lock().unwrap().pop_front();
+            next.and_then(|f| f(&self.inner))
+        }
+    }
+
+    impl StoreBackend for SpyMemberBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.ensure_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.ensure_table(schema)
+        }
+
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.ensure_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.ensure_table_spec(spec)
+        }
+
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            if let Some(err) = self.before_commit("", pre, ops) {
+                return Err(err);
+            }
+            self.inner.commit(pre, ops)
+        }
+
+        fn commit_as_caller(
+            &self,
+            caller: &str,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+            delegated_tags: &[String],
+        ) -> Result<CommitResult, CommitError> {
+            if let Some(err) = self.before_commit(caller, pre, ops) {
+                return Err(err);
+            }
+            self.inner.commit_as_caller(caller, pre, ops, delegated_tags)
+        }
+
+        fn commit_with_meta(
+            &self,
+            caller: &str,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+            meta: &CommitMeta,
+        ) -> Result<CommitResult, CommitError> {
+            if let Some(err) = self.before_commit(caller, pre, ops) {
+                return Err(err);
+            }
+            self.inner.commit_with_meta(caller, pre, ops, meta)
+        }
+
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.inner.read(req)
+        }
+
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            let mut res = self.inner.try_read_table_spec(spec, req.clone())?;
+            if spec.name != "store_members" {
+                return Ok(res);
+            }
+            let overrides = self.row_overrides.lock().unwrap();
+            let extras = self.extra_query_rows.lock().unwrap();
+            match (&req, &mut res) {
+                (StoreRead::TableGet { pk: SqlVal::Text(k), .. }, Some(StoreReadResult::TableRow(slot))) => {
+                    if let Some(ov) = overrides.get(k) {
+                        *slot = Some(ov.clone());
+                    }
+                }
+                (StoreRead::TableQuery { query, .. }, Some(StoreReadResult::TableRows(rows))) => {
+                    for row in rows.iter_mut() {
+                        if let Some(SqlVal::Text(k)) = row.columns.get("principal") {
+                            if let Some(ov) = overrides.get(k) {
+                                *row = ov.clone();
+                            }
+                        }
+                    }
+                    if query.filters.is_empty() && !extras.is_empty() {
+                        rows.extend(extras.iter().cloned());
+                    }
+                }
+                _ => {}
+            }
+            Ok(res)
+        }
+
+        fn is_remote_rpc(&self) -> bool {
+            self.remote_rpc
+        }
+
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    fn upsert_bound_member(
+        backend: &MemoryBackend,
+        principal: &str,
+        role: &str,
+        status: &str,
+        iss: Option<&str>,
+        sub: Option<&str>,
+    ) {
+        upsert_member_with_meta(
+            backend,
+            principal,
+            (role, status),
+            (iss, sub),
+            Some("human:founder"),
+            1_700_000_000_123,
+        );
+    }
+
+    fn upsert_member_with_meta(
+        backend: &MemoryBackend,
+        principal: &str,
+        (role, status): (&str, &str),
+        (iss, sub): (Option<&str>, Option<&str>),
+        invited_by: Option<&str>,
+        joined_at_ms: i64,
+    ) {
+        let values = BTreeMap::from([
+            ("principal".into(), SqlVal::Text(principal.into())),
+            (
+                "external_iss".into(),
+                iss.map_or(SqlVal::Null, |s| SqlVal::Text(s.into())),
+            ),
+            (
+                "external_sub".into(),
+                sub.map_or(SqlVal::Null, |s| SqlVal::Text(s.into())),
+            ),
+            ("role".into(), SqlVal::Text(role.into())),
+            ("status".into(), SqlVal::Text(status.into())),
+            (
+                "invited_by".into(),
+                invited_by.map_or(SqlVal::Null, |s| SqlVal::Text(s.into())),
+            ),
+            ("joined_at_ms".into(), SqlVal::Int(joined_at_ms)),
+            ("updated_at_ms".into(), SqlVal::Int(joined_at_ms)),
+        ]);
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(principal.into()),
+                    values,
+                    actor: "store".into(),
+                    silent: false,
+                }],
+            )
+            .expect("upsert bound store_members");
+    }
+
+    fn read_member(backend: &MemoryBackend, principal: &str) -> Option<RowData> {
+        match backend
+            .try_read_table_spec(
+                &full_store_members_table(),
+                StoreRead::TableGet {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(principal.into()),
+                },
+            )
+            .unwrap()
+        {
+            None | Some(StoreReadResult::TableRow(None)) => None,
+            Some(StoreReadResult::TableRow(Some(row))) => Some(row),
+            other => panic!("unexpected member read: {other:?}"),
+        }
+    }
+
+    fn query_param(url: &str, key: &str) -> String {
+        url.split_once('?')
+            .expect("query string")
+            .1
+            .split('&')
+            .filter_map(|p| p.split_once('='))
+            .find(|(k, _)| *k == key)
+            .unwrap_or_else(|| panic!("missing {key} in {url}"))
+            .1
+            .to_string()
+    }
+
+    fn base_claims(issuer: &str, sub: &str, username: &str, email: &str) -> Value {
+        let now_secs = epoch_now_ms() / 1000;
+        json!({
+            "iss": issuer,
+            "sub": sub,
+            "aud": "impromptu-client",
+            "exp": now_secs + 300,
+            "iat": now_secs,
+            "email": email,
+            "email_verified": true,
+            "preferred_username": username,
+            "groups": ["eng"],
+        })
+    }
+
+    async fn callback_with_claims(
+        http: &Client,
+        idp: &MockIdpState,
+        start_url: &str,
+        mut claims: Value,
+    ) -> reqwest::Response {
+        let start = http.get(start_url).send().await.unwrap();
+        assert_eq!(start.status(), StatusCode::FOUND, "start {start_url}");
+        let state_cookie = start
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|s| s.starts_with("imp_oidc_state="))
+            .expect("imp_oidc_state cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let authz_url = start
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cb_url = http
+            .get(&authz_url)
+            .send()
+            .await
+            .unwrap()
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let code = query_param(&cb_url, "code");
+        let nonce = idp
+            .codes
+            .lock()
+            .unwrap()
+            .get(&code)
+            .and_then(|r| r.nonce.clone());
+        if let Some(n) = nonce {
+            claims["nonce"] = Value::String(n);
+        }
+        let jwt = sign_es256_jwt(&idp.signing_key, &idp.kid, &claims);
+        *idp.next_id_token_override.lock().unwrap() = Some(jwt);
+        http.get(&cb_url)
+            .header(header::COOKIE, &state_cookie)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn direct_exchange_with_claims(
+        http: &Client,
+        base: &str,
+        idp: &MockIdpState,
+        code_name: &str,
+        claims: Value,
+    ) -> reqwest::Response {
+        let verifier = "d".repeat(48);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        idp.codes.lock().unwrap().insert(
+            code_name.to_string(),
+            MockAuthCode {
+                redirect_uri: DEFAULT_MOBILE_OIDC_REDIRECT_URI.to_string(),
+                code_challenge: challenge,
+                nonce: None,
+                sub: None,
+                email: "alice@example.com".into(),
+                preferred_username: "alice".into(),
+                groups: vec!["eng".into()],
+            },
+        );
+        let jwt = sign_es256_jwt(&idp.signing_key, &idp.kid, &claims);
+        *idp.next_id_token_override.lock().unwrap() = Some(jwt);
+        exchange_code(http, base, code_name, &verifier).await
+    }
+
+    async fn exchange_code(
+        http: &Client,
+        base: &str,
+        code: &str,
+        verifier: &str,
+    ) -> reqwest::Response {
+        http.post(format!("{base}/api/auth/oidc/exchange"))
+            .json(&json!({
+                "code": code,
+                "code_verifier": verifier,
+                "redirect_uri": DEFAULT_MOBILE_OIDC_REDIRECT_URI,
+                "device_label": "Phone",
+                "platform": "ios",
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    fn mobile_start_url(base: &str, verifier: &str) -> String {
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        format!(
+            "{base}/api/auth/oidc/start?redirect_uri=impromptu%3A%2F%2Fauth%2Fcallback&code_challenge={challenge}&code_challenge_method=S256"
+        )
+    }
+
+    async fn assert_rejected_no_creds(
+        resp: reqwest::Response,
+        expected: StatusCode,
+        ctx: &str,
+    ) -> Value {
+        let status = resp.status();
+        let has_cookie = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|s| s.starts_with(&format!("{SESSION_COOKIE_NAME}=")));
+        let has_loc = resp.headers().get(header::LOCATION).is_some();
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(status, expected, "{ctx}: body={body}");
+        assert!(!has_cookie, "{ctx}: unexpected session cookie");
+        assert!(!has_loc, "{ctx}: unexpected Location header");
+        assert!(body.get("access_token").is_none(), "{ctx}: unexpected access_token");
+        assert!(body.get("refresh_token").is_none(), "{ctx}: unexpected refresh_token");
+        body
+    }
+
+    async fn read_acl_epoch(http: &Client, base: &str, tok: &str) -> u64 {
+        let resp = http
+            .get(format!("{base}/api/push/delta?since=0&limit=1"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp.headers().get(header::ETAG).unwrap().to_str().unwrap();
+        parse_weak_etag(etag).expect("parse weak etag").viewer_rev
+    }
+
+    struct ServerOpts<'a> {
+        backend: Arc<dyn StoreBackend>,
+        oidc: OidcAuthConfig,
+        server_mu: bool,
+        read_only: bool,
+        dev: Option<&'a DeviceAuthStore>,
+        owner_token: Option<(&'a str, &'a str)>,
+    }
+
+    async fn spawn_server(opts: ServerOpts<'_>) -> StoreHttpHandle {
+        let inst = opts
+            .dev
+            .map_or("inst_oidc_bind", DeviceAuthStore::instance_id);
+        let primary = Arc::new(DigestTokenAuthBackend::new(inst));
+        if let Some((tok, principal)) = opts.owner_token {
+            primary
+                .insert(
+                    tok,
+                    TokenGrant::bearer(Principal::parse(principal).unwrap(), AuthScope::Owner),
+                )
+                .unwrap();
+        }
+        let cfg = StoreHttpConfig {
+            read_only: opts.read_only,
+            auth: AuthConfig {
+                oidc: opts.oidc,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut builder = StoreHttpServer::builder(opts.backend)
+            .config(cfg)
+            .server_auth(
+                StoreServerAuth::with_secret([0x73u8; 32], None).with_multi_user(opts.server_mu),
+            )
+            .auth_backend(primary);
+        if let Some(d) = opts.dev {
+            builder = builder.device_auth(d.clone());
+        }
+        builder
+            .build()
+            .unwrap()
+            .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ec1_strict_sub_iss_case_sensitivity_and_unconditional_claim_gates() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+        let mut seq = 0usize;
+
+        let bad_subs: Vec<(&str, Option<Value>)> = vec![
+            ("missing", None),
+            ("int", Some(json!(42))),
+            ("empty", Some(json!(""))),
+            ("whitespace", Some(json!("   "))),
+            ("padded", Some(json!(" sub "))),
+            ("over-255", Some(json!("a".repeat(256)))),
+            ("ctrl-nl", Some(json!("sub\n1"))),
+            ("ctrl-nul", Some(json!("sub\x001"))),
+        ];
+
+        for populated in [false, true] {
+            let spy = SpyMemberBackend::new();
+            if populated {
+                ensure_full_members_table(&spy.inner);
+                upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+            }
+            let handle = spawn_server(ServerOpts {
+                backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+                oidc: make_test_oidc_config(&issuer),
+                server_mu: populated,
+                read_only: false,
+                dev: None,
+                owner_token: None,
+            })
+            .await;
+            let base = handle.base_url();
+            spy.reset_counts();
+
+            for (label, sub_val) in &bad_subs {
+                let mut claims = base_claims(&issuer, "ignored", "alice", "alice@example.com");
+                match sub_val {
+                    Some(v) => claims["sub"] = v.clone(),
+                    None => {
+                        claims.as_object_mut().unwrap().remove("sub");
+                    }
+                }
+                let cb = callback_with_claims(
+                    &http,
+                    &idp,
+                    &format!("{base}/api/auth/oidc/start"),
+                    claims.clone(),
+                )
+                .await;
+                assert_rejected_no_creds(
+                    cb,
+                    StatusCode::UNAUTHORIZED,
+                    &format!("pop={populated} cb sub={label}"),
+                )
+                .await;
+
+                seq += 1;
+                let ex = direct_exchange_with_claims(
+                    &http,
+                    &base,
+                    &idp,
+                    &format!("ec1_bad_{seq}"),
+                    claims,
+                )
+                .await;
+                assert_rejected_no_creds(
+                    ex,
+                    StatusCode::UNAUTHORIZED,
+                    &format!("pop={populated} ex sub={label}"),
+                )
+                .await;
+            }
+
+            // Empty canonical iss in id_token fails 401 on both callback and direct exchange.
+            for bad_iss in ["", "/"] {
+                let mut claims = base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com");
+                claims["iss"] = json!(bad_iss);
+                let cb = callback_with_claims(
+                    &http,
+                    &idp,
+                    &format!("{base}/api/auth/oidc/start"),
+                    claims.clone(),
+                )
+                .await;
+                assert_rejected_no_creds(
+                    cb,
+                    StatusCode::UNAUTHORIZED,
+                    &format!("pop={populated} cb iss={bad_iss:?}"),
+                )
+                .await;
+                seq += 1;
+                let ex = direct_exchange_with_claims(
+                    &http,
+                    &base,
+                    &idp,
+                    &format!("ec1_iss_{seq}"),
+                    claims,
+                )
+                .await;
+                assert_rejected_no_creds(
+                    ex,
+                    StatusCode::UNAUTHORIZED,
+                    &format!("pop={populated} ex iss={bad_iss:?}"),
+                )
+                .await;
+            }
+            assert_eq!(spy.commit_count(), 0, "pop={populated} 0 commits");
+            assert_eq!(spy.ensure_count(), 0, "pop={populated} 0 ensure");
+            handle.shutdown().await.unwrap();
+        }
+
+        // Case-sensitive sub, trailing-slash normalized case-sensitive iss, stored "/" malformed,
+        // and unconditional email_verified / allowed_domains / allowed_groups on bound row.
+        let spy = SpyMemberBackend::new();
+        ensure_full_members_table(&spy.inner);
+        upsert_bound_member(
+            &spy.inner,
+            "human:alice",
+            "owner",
+            "active",
+            Some(&format!("{issuer}/")),
+            Some("sub-alice-1"),
+        );
+        let handle = spawn_server(ServerOpts {
+            backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+            oidc: make_test_oidc_config(&issuer),
+            server_mu: true,
+            read_only: false,
+            dev: None,
+            owner_token: None,
+        })
+        .await;
+        let base = handle.base_url();
+        spy.reset_counts();
+
+        // Trailing slash on stored iss matches canonical token iss with 0 writes.
+        let ok = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base}/api/auth/oidc/start"),
+            base_claims(&format!("{issuer}//"), "sub-alice-1", "alice", "alice@example.com"),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        // Case-different sub is rejected (403, 0 writes).
+        let wrong_case = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base}/api/auth/oidc/start"),
+            base_claims(&issuer, "Sub-Alice-1", "alice", "alice@example.com"),
+        )
+        .await;
+        assert_rejected_no_creds(wrong_case, StatusCode::FORBIDDEN, "sub case-sensitive").await;
+
+        // Unconditional claim checks still reject a bound (iss, sub).
+        let mut ev_false = base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com");
+        ev_false["email_verified"] = json!(false);
+        let mut ev_str = base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com");
+        ev_str["email_verified"] = json!("true");
+        let mut ev_missing = base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com");
+        ev_missing.as_object_mut().unwrap().remove("email_verified");
+        let bad_dom = base_claims(&issuer, "sub-alice-1", "alice", "alice@other.example");
+        let mut bad_grp = base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com");
+        bad_grp["groups"] = json!(["sales"]);
+        for (label, claims) in [
+            ("email_verified=false", ev_false),
+            ("email_verified=str", ev_str),
+            ("email_verified=missing-with-domains", ev_missing),
+            ("bad-domain", bad_dom),
+            ("bad-group", bad_grp),
+        ] {
+            let cb = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                claims,
+            )
+            .await;
+            assert_rejected_no_creds(cb, StatusCode::FORBIDDEN, label).await;
+        }
+
+        // Stored "/" iss is malformed -> 403 even with matching sub, 0 writes.
+        upsert_bound_member(
+            &spy.inner,
+            "human:alice",
+            "owner",
+            "active",
+            Some("/"),
+            Some("sub-alice-1"),
+        );
+        let slash_cb = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base}/api/auth/oidc/start"),
+            base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+        )
+        .await;
+        assert_rejected_no_creds(slash_cb, StatusCode::FORBIDDEN, "stored slash iss").await;
+        assert_eq!(spy.commit_count(), 0);
+        assert_eq!(spy.ensure_count(), 0);
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ec2_bound_row_precedence_rename_revocation_ambiguity_and_pagination() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+        let spy = SpyMemberBackend::new();
+        ensure_full_members_table(&spy.inner);
+        upsert_bound_member(
+            &spy.inner,
+            "human:alice",
+            "guest",
+            "active",
+            Some(&issuer),
+            Some("sub-alice-1"),
+        );
+        upsert_bound_member(&spy.inner, "human:bob", "owner", "active", None, None);
+        // Unrelated malformed rows (partial, empty, stored "/", non-Text) must not block alice.
+        upsert_bound_member(
+            &spy.inner,
+            "human:aaa-bad1",
+            "member",
+            "active",
+            Some(&issuer),
+            None,
+        );
+        upsert_bound_member(
+            &spy.inner,
+            "human:aaa-bad2",
+            "member",
+            "active",
+            Some("/"),
+            Some("sub-alice-1"),
+        );
+        upsert_bound_member(
+            &spy.inner,
+            "human:aaa-bad3",
+            "member",
+            "active",
+            Some(""),
+            Some("   "),
+        );
+        let mut int_row = read_member(&spy.inner, "human:aaa-bad3").unwrap();
+        int_row.columns.insert("external_sub".into(), SqlVal::Int(99));
+        spy.set_row_override("human:aaa-bad3", int_row);
+
+        let handle = spawn_server(ServerOpts {
+            backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+            oidc: make_test_oidc_config(&issuer),
+            server_mu: true,
+            read_only: false,
+            dev: None,
+            owner_token: None,
+        })
+        .await;
+        let base = handle.base_url();
+        spy.reset_counts();
+
+        // Renamed, unmappable, or colliding handle still resolves to guest human:alice (ReadOnly).
+        for (handle_claim, email) in [
+            ("alice.smith", "alice.smith@example.com"),
+            ("alice+renamed", "alice+renamed@example.com"),
+            ("bob", "bob@example.com"),
+        ] {
+            let cb = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", handle_claim, email),
+            )
+            .await;
+            assert_eq!(cb.status(), StatusCode::OK, "rename {handle_claim}");
+            let body: Value = cb.json().await.unwrap();
+            assert_eq!(body["principal"], "human:alice", "rename {handle_claim}");
+            assert_eq!(body["scope"], "read_only", "rename {handle_claim}");
+        }
+        assert_eq!(spy.commit_count(), 0);
+        assert_eq!(
+            read_member(&spy.inner, "human:bob").unwrap().columns.get("external_sub"),
+            Some(&SqlVal::Null)
+        );
+
+        // Revoked, suspended, and revoked-node bound alice claiming bob -> 403, bob stays unbound.
+        for status in ["revoked", "suspended"] {
+            upsert_bound_member(
+                &spy.inner,
+                "human:alice",
+                "guest",
+                status,
+                Some(&issuer),
+                Some("sub-alice-1"),
+            );
+            let cb = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "bob", "bob@example.com"),
+            )
+            .await;
+            assert_rejected_no_creds(cb, StatusCode::FORBIDDEN, &format!("bound {status}")).await;
+        }
+        upsert_bound_member(
+            &spy.inner,
+            "human:alice",
+            "guest",
+            "active",
+            Some(&issuer),
+            Some("sub-alice-1"),
+        );
+        put_node(&spy.inner, "human:alice", &["role:revoked"], json!({}));
+        let cb = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base}/api/auth/oidc/start"),
+            base_claims(&issuer, "sub-alice-1", "bob", "bob@example.com"),
+        )
+        .await;
+        assert_rejected_no_creds(cb, StatusCode::FORBIDDEN, "bound revoked-node").await;
+        delete_node(&spy.inner, "human:alice");
+
+        // Duplicate (iss, sub) across two rows (even when second is revoked) -> 403.
+        upsert_bound_member(
+            &spy.inner,
+            "human:carol",
+            "member",
+            "revoked",
+            Some(&format!("{issuer}/")),
+            Some("sub-alice-1"),
+        );
+        let dup_cb = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base}/api/auth/oidc/start"),
+            base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+        )
+        .await;
+        assert_rejected_no_creds(dup_cb, StatusCode::FORBIDDEN, "duplicate (iss, sub)").await;
+        delete_member(&spy.inner, "human:carol");
+
+        // Matching row with missing, non-human, or invalid principal -> 403.
+        for (label, bad_pk) in [
+            ("non-human", Some(SqlVal::Text("agent:bot".into()))),
+            ("bare", Some(SqlVal::Text("alice".into()))),
+            ("owner-reserved", Some(SqlVal::Text("human:owner".into()))),
+            ("padded", Some(SqlVal::Text(" human:bob ".into()))),
+            ("non-text", Some(SqlVal::Int(7))),
+            ("missing", None),
+        ] {
+            let mut row = read_member(&spy.inner, "human:alice").unwrap();
+            match bad_pk {
+                Some(v) => {
+                    row.columns.insert("principal".into(), v);
+                }
+                None => {
+                    row.columns.remove("principal");
+                }
+            }
+            spy.set_row_override("human:alice", row);
+            let cb = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "bob", "bob@example.com"),
+            )
+            .await;
+            assert_rejected_no_creds(cb, StatusCode::FORBIDDEN, &format!("bad pk {label}")).await;
+        }
+        spy.clear_overrides();
+        assert_eq!(spy.commit_count(), 0);
+        assert_eq!(spy.ensure_count(), 0);
+        assert_eq!(
+            read_member(&spy.inner, "human:bob").unwrap().columns.get("external_sub"),
+            Some(&SqlVal::Null)
+        );
+
+        // Deferred used_email_claim email_verified check when allowed_domains is empty:
+        // bound user succeeds without email_verified; unbound candidate fails 403.
+        handle.shutdown().await.unwrap();
+        let mut email_oidc = make_test_oidc_config(&issuer);
+        email_oidc.allowed_domains.clear();
+        email_oidc.claim_handle = "email".into();
+        let handle2 = spawn_server(ServerOpts {
+            backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+            oidc: email_oidc,
+            server_mu: true,
+            read_only: false,
+            dev: None,
+            owner_token: None,
+        })
+        .await;
+        let base2 = handle2.base_url();
+        spy.reset_counts();
+        let mut bound_no_ev = base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com");
+        bound_no_ev.as_object_mut().unwrap().remove("email_verified");
+        let ok = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base2}/api/auth/oidc/start"),
+            bound_no_ev,
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.json::<Value>().await.unwrap()["principal"], "human:alice");
+
+        let mut unbound_no_ev = base_claims(&issuer, "sub-bob-1", "bob", "bob@example.com");
+        unbound_no_ev.as_object_mut().unwrap().remove("email_verified");
+        let denied = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base2}/api/auth/oidc/start"),
+            unbound_no_ev,
+        )
+        .await;
+        assert_rejected_no_creds(denied, StatusCode::FORBIDDEN, "unbound email without ev").await;
+
+        // Multi-page lookup (> 500 rows): human:zoe sits past page 1 and still resolves.
+        let bulk_ops: Vec<CommitOp> = (0..505)
+            .map(|i| {
+                let p = format!("human:m{i:04}");
+                CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(p.clone()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text(p)),
+                        ("external_iss".into(), SqlVal::Null),
+                        ("external_sub".into(), SqlVal::Null),
+                        ("role".into(), SqlVal::Text("member".into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                        ("invited_by".into(), SqlVal::Null),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
+                    ]),
+                    actor: "store".into(),
+                    silent: false,
+                }
+            })
+            .collect();
+        spy.inner.commit(&[], &bulk_ops).unwrap();
+        upsert_bound_member(
+            &spy.inner,
+            "human:zoe",
+            "member",
+            "active",
+            Some(&issuer),
+            Some("sub-zoe-page2"),
+        );
+        let zoe_cb = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base2}/api/auth/oidc/start"),
+            base_claims(&issuer, "sub-zoe-page2", "bob", "bob@example.com"),
+        )
+        .await;
+        assert_eq!(zoe_cb.status(), StatusCode::OK);
+        assert_eq!(zoe_cb.json::<Value>().await.unwrap()["principal"], "human:zoe");
+        assert_eq!(spy.commit_count(), 0);
+        assert_eq!(spy.ensure_count(), 0);
+        handle2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ec3_mismatched_partial_malformed_and_inactive_candidates_reject_with_zero_writes() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+        let spy = SpyMemberBackend::new();
+        ensure_full_members_table(&spy.inner);
+        upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        let handle = spawn_server(ServerOpts {
+            backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+            oidc: make_test_oidc_config(&issuer),
+            server_mu: true,
+            read_only: false,
+            dev: Some(&dev),
+            owner_token: None,
+        })
+        .await;
+        let base = handle.base_url();
+        let verifier = "k".repeat(48);
+        let mut seq = 0usize;
+
+        let cases: Vec<(&str, SqlVal, SqlVal)> = vec![
+            ("diff-sub", SqlVal::Text(issuer.clone()), SqlVal::Text("sub-other".into())),
+            (
+                "diff-iss",
+                SqlVal::Text("https://other.idp".into()),
+                SqlVal::Text("sub-alice-1".into()),
+            ),
+            (
+                "tailscale",
+                SqlVal::Text("tailscale".into()),
+                SqlVal::Text("alice@example.com".into()),
+            ),
+            ("partial-iss-only", SqlVal::Text(issuer.clone()), SqlVal::Null),
+            ("partial-sub-only", SqlVal::Null, SqlVal::Text("sub-alice-1".into())),
+            ("empty-iss", SqlVal::Text(String::new()), SqlVal::Text("sub-alice-1".into())),
+            ("empty-sub", SqlVal::Text(issuer.clone()), SqlVal::Text(String::new())),
+            ("ws-both", SqlVal::Text("   ".into()), SqlVal::Text("   ".into())),
+            ("slash-iss", SqlVal::Text("/".into()), SqlVal::Text("sub-alice-1".into())),
+            ("int-iss", SqlVal::Int(1), SqlVal::Text("sub-alice-1".into())),
+            ("int-sub", SqlVal::Text(issuer.clone()), SqlVal::Int(2)),
+            ("int-only", SqlVal::Int(3), SqlVal::Null),
+        ];
+
+        let template = read_member(&spy.inner, "human:alice").unwrap();
+        spy.reset_counts();
+        for (label, iss_val, sub_val) in cases {
+            let mut row = template.clone();
+            row.columns.insert("external_iss".into(), iss_val);
+            row.columns.insert("external_sub".into(), sub_val);
+            spy.set_row_override("human:alice", row);
+
+            let claims = base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com");
+            let cb = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                claims.clone(),
+            )
+            .await;
+            assert_rejected_no_creds(cb, StatusCode::FORBIDDEN, &format!("cb {label}")).await;
+
+            let mob = callback_with_claims(
+                &http,
+                &idp,
+                &mobile_start_url(&base, &verifier),
+                claims.clone(),
+            )
+            .await;
+            assert_rejected_no_creds(mob, StatusCode::FORBIDDEN, &format!("mob {label}")).await;
+
+            seq += 1;
+            let ex = direct_exchange_with_claims(
+                &http,
+                &base,
+                &idp,
+                &format!("ec3_{seq}"),
+                claims,
+            )
+            .await;
+            assert_rejected_no_creds(ex, StatusCode::FORBIDDEN, &format!("ex {label}")).await;
+        }
+        spy.clear_overrides();
+
+        // Unlisted, revoked, suspended, and revoked-node unbound candidates -> 403, 0 writes/ensure.
+        let unlisted = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base}/api/auth/oidc/start"),
+            base_claims(&issuer, "sub-eve-1", "eve", "eve@example.com"),
+        )
+        .await;
+        assert_not_active_member_403(unlisted, "unlisted").await;
+
+        for status in ["revoked", "suspended"] {
+            upsert_bound_member(&spy.inner, "human:alice", "owner", status, None, None);
+            let cb = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_rejected_no_creds(cb, StatusCode::FORBIDDEN, &format!("unbound {status}")).await;
+        }
+        upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+        put_node(&spy.inner, "human:alice", &["status:suspended"], json!({}));
+        let cb = callback_with_claims(
+            &http,
+            &idp,
+            &format!("{base}/api/auth/oidc/start"),
+            base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+        )
+        .await;
+        assert_rejected_no_creds(cb, StatusCode::FORBIDDEN, "unbound revoked-node").await;
+
+        assert_eq!(spy.commit_count(), 0);
+        assert_eq!(spy.ensure_count(), 0);
+        assert!(dev.list_devices(None).unwrap().is_empty());
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ec4_first_login_cas_bind_legacy_policy_read_only_and_conflicts() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+
+        // 1. Full-schema unbound row + DeclarativePolicyEngine immutable_cols: binds via TablePut,
+        //    preserves metadata, bumps acl_epoch, and rejects subsequent sub-mallory.
+        {
+            let spy = SpyMemberBackend::new();
+            ensure_full_members_table(&spy.inner);
+            upsert_member_with_meta(
+                &spy.inner,
+                "human:alice",
+                ("owner", "active"),
+                (None, None),
+                Some("human:inviter"),
+                1_650_000_000_777,
+            );
+            let mut rbac = PolicyRbacDoc {
+                enabled: true,
+                members_table: Some("store_members".into()),
+                ..Default::default()
+            };
+            rbac.table_rules.insert(
+                "store_members".into(),
+                RbacTableRule {
+                    read_min_role: Some(PolicyRole::Agent),
+                    write_min_role: Some(PolicyRole::Admin),
+                    admin_max_role_value: Some(PolicyRole::Member),
+                    role_col: Some("role".into()),
+                    status_col: Some("status".into()),
+                    immutable_cols: vec!["external_iss".into(), "external_sub".into()],
+                    last_owner_guard: true,
+                    silent_forbidden: true,
+                    ..Default::default()
+                },
+            );
+            put_node(
+                &spy.inner,
+                POLICY_RBAC,
+                &["policy"],
+                serde_json::to_value(&rbac).unwrap(),
+            );
+            let handle = spawn_server(ServerOpts {
+                backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+                oidc: make_test_oidc_config(&issuer),
+                server_mu: true,
+                read_only: false,
+                dev: None,
+                owner_token: Some(("tok-alice", "human:alice")),
+            })
+            .await;
+            let base = handle.base_url();
+            let epoch0 = read_acl_epoch(&http, &base, "tok-alice").await;
+            spy.reset_counts();
+
+            let cb = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&format!("{issuer}/"), "Sub-Alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_eq!(cb.status(), StatusCode::OK);
+            assert_eq!(spy.ensure_count(), 1);
+            assert_eq!(spy.commit_count(), 1);
+            let rec = spy.recorded.lock().unwrap()[0].clone();
+            assert_eq!(rec.caller, "store");
+            assert_eq!(
+                rec.pre,
+                vec![Precondition::TableVersion {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:alice".into()),
+                    expected: 1,
+                }]
+            );
+            assert!(matches!(
+                rec.ops.as_slice(),
+                [CommitOp::TablePut { table, silent: false, .. }] if table == "store_members"
+            ));
+            let epoch1 = read_acl_epoch(&http, &base, "tok-alice").await;
+            assert!(epoch1 > epoch0, "acl_epoch must bump: {epoch0} -> {epoch1}");
+
+            let row = read_member(&spy.inner, "human:alice").unwrap();
+            assert_eq!(row.columns.get("external_iss"), Some(&SqlVal::Text(issuer.clone())));
+            assert_eq!(row.columns.get("external_sub"), Some(&SqlVal::Text("Sub-Alice-1".into())));
+            assert_eq!(row.columns.get("role"), Some(&SqlVal::Text("owner".into())));
+            assert_eq!(row.columns.get("status"), Some(&SqlVal::Text("active".into())));
+            assert_eq!(row.columns.get("invited_by"), Some(&SqlVal::Text("human:inviter".into())));
+            assert_eq!(row.columns.get("joined_at_ms"), Some(&SqlVal::Int(1_650_000_000_777)));
+            assert_eq!(row.version, Some(2));
+
+            // Subsequent login as alice with sub-mallory returns 403 with 0 writes.
+            spy.reset_counts();
+            let mallory = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-mallory", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_rejected_no_creds(mallory, StatusCode::FORBIDDEN, "sub-mallory").await;
+            assert_eq!(spy.commit_count(), 0);
+            assert_eq!(spy.ensure_count(), 0);
+
+            // Also verify DeclarativePolicyEngine directly blocks mutating the bound column
+            // for a non-store Owner caller while permitting TablePut on a null-bound row.
+            let hooked = Store::from_backend(Arc::new(spy.inner.clone()));
+            let owner_caller = Caller::raw("human:alice");
+            upsert_bound_member(&spy.inner, "human:bob", "member", "active", None, None);
+            let mut bob_vals = read_member(&spy.inner, "human:bob").unwrap().columns;
+            bob_vals.insert("external_iss".into(), SqlVal::Text(issuer.clone()));
+            bob_vals.insert("external_sub".into(), SqlVal::Text("sub-bob-1".into()));
+            hooked
+                .commit_as(
+                    &owner_caller,
+                    &[],
+                    &[CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:bob".into()),
+                        values: bob_vals,
+                        actor: "human:alice".into(),
+                        silent: false,
+                    }],
+                )
+                .expect("TablePut null -> non-null allowed by immutable_cols");
+            let mut mutate_vals = row.columns.clone();
+            mutate_vals.insert("external_sub".into(), SqlVal::Text("sub-other".into()));
+            assert!(hooked
+                .commit_as(
+                    &owner_caller,
+                    &[],
+                    &[CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:alice".into()),
+                        values: mutate_vals,
+                        actor: "human:alice".into(),
+                        silent: false,
+                    }],
+                )
+                .is_err());
+            handle.shutdown().await.unwrap();
+        }
+
+        //    (also test missing/Null joined_at_ms filled with now_ms)
+        // 2. Legacy 3-column store_members table upgrades additively and binds.
+        {
+            let spy = SpyMemberBackend::new();
+            ensure_and_upsert_member(&spy.inner, "human:alice", "admin", "active");
+            ensure_and_upsert_member(&spy.inner, "human:carol", "member", "active");
+            ensure_and_upsert_member(&spy.inner, "human:dave", "member", "active");
+            let handle = spawn_server(ServerOpts {
+                backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+                oidc: make_test_oidc_config(&issuer),
+                server_mu: true,
+                read_only: false,
+                dev: None,
+                owner_token: None,
+            })
+            .await;
+            let base = handle.base_url();
+            spy.reset_counts();
+            let cb = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_eq!(cb.status(), StatusCode::OK);
+            assert_eq!(spy.ensure_count(), 1);
+            assert_eq!(spy.commit_count(), 1);
+            let row = read_member(&spy.inner, "human:alice").unwrap();
+            assert_eq!(row.columns.get("external_iss"), Some(&SqlVal::Text(issuer.clone())));
+            assert_eq!(row.columns.get("external_sub"), Some(&SqlVal::Text("sub-alice-1".into())));
+            assert_eq!(row.columns.get("role"), Some(&SqlVal::Text("admin".into())));
+            assert_eq!(row.columns.get("status"), Some(&SqlVal::Text("active".into())));
+            assert!(matches!(row.columns.get("joined_at_ms"), Some(SqlVal::Int(_))));
+
+            for (user, joined_override) in [("carol", None), ("dave", Some(SqlVal::Null))] {
+                let pk = format!("human:{user}");
+                let mut ov = read_member(&spy.inner, &pk).unwrap();
+                match joined_override {
+                    Some(v) => {
+                        ov.columns.insert("joined_at_ms".into(), v);
+                    }
+                    None => {
+                        ov.columns.remove("joined_at_ms");
+                    }
+                }
+                spy.set_row_override(&pk, ov);
+                let before = epoch_now_ms();
+                let resp = callback_with_claims(
+                    &http,
+                    &idp,
+                    &format!("{base}/api/auth/oidc/start"),
+                    base_claims(&issuer, &format!("sub-{user}-1"), user, &format!("{user}@example.com")),
+                )
+                .await;
+                assert_eq!(resp.status(), StatusCode::OK, "joined_at_ms {user}");
+                spy.clear_overrides();
+                let saved = read_member(&spy.inner, &pk).unwrap();
+                let Some(SqlVal::Int(joined)) = saved.columns.get("joined_at_ms") else {
+                    panic!("expected Int joined_at_ms for {user}");
+                };
+                assert!(*joined >= before, "{user}: joined={joined} < before={before}");
+            }
+            handle.shutdown().await.unwrap();
+        }
+
+        // 3. read_only: unbound -> 403 (0 writes/ensure); already-bound -> 200 (0 writes/ensure).
+        {
+            let spy = SpyMemberBackend::new();
+            ensure_full_members_table(&spy.inner);
+            upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+            upsert_bound_member(
+                &spy.inner,
+                "human:bob",
+                "member",
+                "active",
+                Some(&issuer),
+                Some("sub-bob-1"),
+            );
+            let handle = spawn_server(ServerOpts {
+                backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+                oidc: make_test_oidc_config(&issuer),
+                server_mu: true,
+                read_only: true,
+                dev: None,
+                owner_token: None,
+            })
+            .await;
+            let base = handle.base_url();
+            spy.reset_counts();
+            let ro_unbound = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_rejected_no_creds(ro_unbound, StatusCode::FORBIDDEN, "ro unbound").await;
+            let ro_bound = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-bob-1", "bob", "bob@example.com"),
+            )
+            .await;
+            assert_eq!(ro_bound.status(), StatusCode::OK);
+            assert_eq!(spy.commit_count(), 0);
+            assert_eq!(spy.ensure_count(), 0);
+            handle.shutdown().await.unwrap();
+        }
+
+        // 4. CAS conflicts (same-sub retry -> 200, diff-sub -> 403, revoked -> 403,
+        //    exhausted 4x -> 409) and non-conflict CommitError on remote RPC (403 / 500).
+        {
+            let spy = SpyMemberBackend::new();
+            ensure_full_members_table(&spy.inner);
+            let handle = spawn_server(ServerOpts {
+                backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+                oidc: make_test_oidc_config(&issuer),
+                server_mu: true,
+                read_only: false,
+                dev: None,
+                owner_token: None,
+            })
+            .await;
+            let base = handle.base_url();
+
+            // Same (iss, sub) bound concurrently -> retry succeeds (200).
+            upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+            let iss_c = issuer.clone();
+            spy.reset_counts();
+            spy.push_interceptor(move |inner| {
+                upsert_bound_member(
+                    inner,
+                    "human:alice",
+                    "owner",
+                    "active",
+                    Some(&iss_c),
+                    Some("sub-alice-1"),
+                );
+                None
+            });
+            let ok = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_eq!(ok.status(), StatusCode::OK);
+            assert_eq!(spy.commit_count(), 1);
+
+            // Different sub bound concurrently -> 403.
+            upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+            let iss_c = issuer.clone();
+            spy.reset_counts();
+            spy.push_interceptor(move |inner| {
+                upsert_bound_member(
+                    inner,
+                    "human:alice",
+                    "owner",
+                    "active",
+                    Some(&iss_c),
+                    Some("sub-other"),
+                );
+                None
+            });
+            let diff = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_rejected_no_creds(diff, StatusCode::FORBIDDEN, "cas diff-sub").await;
+
+            // Concurrent revocation -> 403.
+            upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+            spy.reset_counts();
+            spy.push_interceptor(|inner| {
+                upsert_bound_member(inner, "human:alice", "owner", "revoked", None, None);
+                None
+            });
+            let rev = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_rejected_no_creds(rev, StatusCode::FORBIDDEN, "cas revoked").await;
+
+            // Exhausted 4x PreconditionFailed -> 409.
+            upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+            spy.reset_counts();
+            for _ in 0..4 {
+                spy.push_interceptor(|_| {
+                    Some(CommitError::PreconditionFailed("version race".into()))
+                });
+            }
+            let exh = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_rejected_no_creds(exh, StatusCode::CONFLICT, "cas exhausted").await;
+            assert_eq!(spy.commit_count(), 4);
+            handle.shutdown().await.unwrap();
+
+            // Remote RPC rejecting Caller::store() -> PermissionDenied (403), Backend (500).
+            let remote = SpyMemberBackend::new_remote();
+            ensure_full_members_table(&remote.inner);
+            upsert_bound_member(&remote.inner, "human:alice", "owner", "active", None, None);
+            let rhandle = spawn_server(ServerOpts {
+                backend: Arc::clone(&remote) as Arc<dyn StoreBackend>,
+                oidc: make_test_oidc_config(&issuer),
+                server_mu: true,
+                read_only: false,
+                dev: None,
+                owner_token: None,
+            })
+            .await;
+            let rbase = rhandle.base_url();
+            for (err, want) in [
+                (
+                    CommitError::PermissionDenied("remote rejects store caller".into()),
+                    StatusCode::FORBIDDEN,
+                ),
+                (CommitError::Backend("rpc down".into()), StatusCode::INTERNAL_SERVER_ERROR),
+            ] {
+                remote.reset_counts();
+                remote.push_interceptor(move |_| Some(err));
+                let resp = callback_with_claims(
+                    &http,
+                    &idp,
+                    &format!("{rbase}/api/auth/oidc/start"),
+                    base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+                )
+                .await;
+                assert_rejected_no_creds(resp, want, &format!("remote {want}")).await;
+                assert_eq!(remote.commit_count(), 1);
+                assert_eq!(remote.recorded.lock().unwrap()[0].caller, "store");
+            }
+            rhandle.shutdown().await.unwrap();
+        }
+
+        // 5. SingleUser and empty-roster MultiUser perform 0 writes and 0 ensure_table_spec calls.
+        for (server_mu, want) in [(false, StatusCode::OK), (true, StatusCode::FORBIDDEN)] {
+            let spy = SpyMemberBackend::new();
+            let handle = spawn_server(ServerOpts {
+                backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+                oidc: make_test_oidc_config(&issuer),
+                server_mu,
+                read_only: false,
+                dev: None,
+                owner_token: None,
+            })
+            .await;
+            let base = handle.base_url();
+            spy.reset_counts();
+            let cb = callback_with_claims(
+                &http,
+                &idp,
+                &format!("{base}/api/auth/oidc/start"),
+                base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_eq!(cb.status(), want, "empty server_mu={server_mu}");
+            assert_eq!(spy.commit_count(), 0, "empty server_mu={server_mu}");
+            assert_eq!(spy.ensure_count(), 0, "empty server_mu={server_mu}");
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ec5_pending_mobile_code_reverifies_binding_and_roster_transitions() {
+        let (issuer, idp) = spawn_mock_idp().await;
+        let http = no_redirect_client();
+        let verifier = "p".repeat(48);
+
+        // 1. bound_on_callback = true: drift between callback and exchange fails 403 (0 writes,
+        //    0 device/Bearer tokens), with and without device_auth (even when server_mu = false
+        //    and all store_members rows are deleted).
+        for with_dev in [false, true] {
+            for drift in [
+                "deleted-row",
+                "deleted-all",
+                "replaced-unbound",
+                "replaced-diff-sub",
+                "replaced-diff-iss",
+                "moved-to-bob",
+                "duplicated",
+            ] {
+                let ctx = format!("dev={with_dev} drift={drift}");
+                let spy = SpyMemberBackend::new();
+                ensure_full_members_table(&spy.inner);
+                upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+                upsert_bound_member(&spy.inner, "human:bob", "owner", "active", None, None);
+                let dir = tempfile::tempdir().unwrap();
+                let dev = with_dev.then(|| DeviceAuthStore::open(dir.path()).unwrap());
+                let handle = spawn_server(ServerOpts {
+                    backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+                    oidc: make_test_oidc_config(&issuer),
+                    server_mu: false,
+                    read_only: false,
+                    dev: dev.as_ref(),
+                    owner_token: None,
+                })
+                .await;
+                let base = handle.base_url();
+
+                let mob = callback_with_claims(
+                    &http,
+                    &idp,
+                    &mobile_start_url(&base, &verifier),
+                    base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+                )
+                .await;
+                assert_eq!(mob.status(), StatusCode::FOUND, "{ctx} callback");
+                let code = query_param(
+                    mob.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+                    "code",
+                );
+
+                match drift {
+                    "deleted-row" => delete_member(&spy.inner, "human:alice"),
+                    "deleted-all" => {
+                        delete_member(&spy.inner, "human:alice");
+                        delete_member(&spy.inner, "human:bob");
+                    }
+                    "replaced-unbound" => {
+                        upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+                    }
+                    "replaced-diff-sub" => {
+                        upsert_bound_member(
+                            &spy.inner,
+                            "human:alice",
+                            "owner",
+                            "active",
+                            Some(&issuer),
+                            Some("sub-other"),
+                        );
+                    }
+                    "replaced-diff-iss" => {
+                        upsert_bound_member(
+                            &spy.inner,
+                            "human:alice",
+                            "owner",
+                            "active",
+                            Some("https://other.idp"),
+                            Some("sub-alice-1"),
+                        );
+                    }
+                    "moved-to-bob" => {
+                        upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+                        upsert_bound_member(
+                            &spy.inner,
+                            "human:bob",
+                            "owner",
+                            "active",
+                            Some(&issuer),
+                            Some("sub-alice-1"),
+                        );
+                    }
+                    "duplicated" => {
+                        upsert_bound_member(
+                            &spy.inner,
+                            "human:bob",
+                            "owner",
+                            "active",
+                            Some(&issuer),
+                            Some("sub-alice-1"),
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+
+                spy.reset_counts();
+                let ex = exchange_code(&http, &base, &code, &verifier).await;
+                assert_rejected_no_creds(ex, StatusCode::FORBIDDEN, &ctx).await;
+                assert_eq!(spy.commit_count(), 0, "{ctx} 0 commits");
+                assert_eq!(spy.ensure_count(), 0, "{ctx} 0 ensure");
+                if let Some(ref d) = dev {
+                    assert!(d.list_devices(None).unwrap().is_empty(), "{ctx} 0 devices");
+                }
+                handle.shutdown().await.unwrap();
+            }
+        }
+
+        // 2. bound_on_callback = false (SingleUser callback), then store_members populated before
+        //    exchange: rejects unlisted/mismatched/moved, matches already-bound, binds unbound.
+        for case in ["unlisted", "mismatched", "moved-to-bob", "matched", "unbound-bind"] {
+            let spy = SpyMemberBackend::new();
+            let handle = spawn_server(ServerOpts {
+                backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+                oidc: make_test_oidc_config(&issuer),
+                server_mu: false,
+                read_only: false,
+                dev: None,
+                owner_token: None,
+            })
+            .await;
+            let base = handle.base_url();
+
+            spy.reset_counts();
+            let mob = callback_with_claims(
+                &http,
+                &idp,
+                &mobile_start_url(&base, &verifier),
+                base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
+            )
+            .await;
+            assert_eq!(mob.status(), StatusCode::FOUND, "su {case} cb");
+            assert_eq!(spy.commit_count(), 0, "su {case} cb 0 writes");
+            let code = query_param(
+                mob.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+                "code",
+            );
+
+            ensure_full_members_table(&spy.inner);
+            match case {
+                "unlisted" => {
+                    upsert_bound_member(&spy.inner, "human:bob", "owner", "active", None, None);
+                }
+                "mismatched" => {
+                    upsert_bound_member(
+                        &spy.inner,
+                        "human:alice",
+                        "owner",
+                        "active",
+                        Some(&issuer),
+                        Some("sub-other"),
+                    );
+                }
+                "moved-to-bob" => {
+                    upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
+                    upsert_bound_member(
+                        &spy.inner,
+                        "human:bob",
+                        "owner",
+                        "active",
+                        Some(&issuer),
+                        Some("sub-alice-1"),
+                    );
+                }
+                "matched" => {
+                    upsert_bound_member(
+                        &spy.inner,
+                        "human:alice",
+                        "guest",
+                        "active",
+                        Some(&issuer),
+                        Some("sub-alice-1"),
+                    );
+                }
+                "unbound-bind" => {
+                    upsert_bound_member(&spy.inner, "human:alice", "member", "active", None, None);
+                }
+                _ => unreachable!(),
+            }
+
+            spy.reset_counts();
+            let ex = exchange_code(&http, &base, &code, &verifier).await;
+            match case {
+                "matched" => {
+                    assert_eq!(ex.status(), StatusCode::OK, "su matched");
+                    let body: Value = ex.json().await.unwrap();
+                    assert_eq!(body["principal"], "human:alice");
+                    assert_eq!(body["scope"], "read_only");
+                    assert_eq!(spy.commit_count(), 0);
+                }
+                "unbound-bind" => {
+                    assert_eq!(ex.status(), StatusCode::OK, "su unbound-bind");
+                    assert_eq!(spy.commit_count(), 1);
+                    let row = read_member(&spy.inner, "human:alice").unwrap();
+                    assert_eq!(
+                        row.columns.get("external_iss"),
+                        Some(&SqlVal::Text(issuer.clone()))
+                    );
+                    assert_eq!(
+                        row.columns.get("external_sub"),
+                        Some(&SqlVal::Text("sub-alice-1".into()))
+                    );
+                }
+                _ => {
+                    assert_rejected_no_creds(ex, StatusCode::FORBIDDEN, &format!("su {case}")).await;
+                    assert_eq!(spy.commit_count(), 0, "su {case} 0 commits");
+                    assert_eq!(spy.ensure_count(), 0, "su {case} 0 ensure");
+                }
             }
             handle.shutdown().await.unwrap();
         }

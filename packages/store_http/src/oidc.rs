@@ -14,7 +14,12 @@ use crate::config::{
 };
 use crate::device_auth::DeviceScope;
 use crate::handlers::{extract_json, json_no_store};
+use crate::scoped_tokens::{
+    full_store_members_table_spec, parse_member_status, visit_store_members_pages,
+    STORE_MEMBERS_PAGE_SIZE,
+};
 use crate::server::{run_blocking, AppState};
+use crate::sse::SseHub;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Query, State};
 use axum::http::header::{self, HeaderValue};
@@ -24,8 +29,12 @@ use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use impromptu_core::lock_or_recover;
-use impromptu_core::state::epoch_now_ms;
-use impromptu_store::{generate_store_secret, hmac_sha256};
+use impromptu_core::state::{
+    epoch_now_ms, Caller, CommitError, CommitOp, Precondition, RowData, SqlVal, StoreBackend,
+    StoreRead, StoreReadResult,
+};
+use impromptu_store::backend::store_members_is_populated;
+use impromptu_store::{generate_store_secret, hmac_sha256, Store};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::EncodedPoint;
@@ -33,6 +42,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +52,13 @@ const OIDC_DISCOVERY_TTL_MS: i64 = 300_000;
 const OIDC_SESSION_TTL_MS: i64 = 900_000;
 const MAX_PENDING_OIDC_FLOWS: usize = 1_024;
 const MAX_OIDC_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_OIDC_SUB_BYTES: usize = 255;
+const MAX_OIDC_BIND_CAS_ATTEMPTS: usize = 4;
+const STORE_MEMBERS_TABLE: &str = "store_members";
+const OIDC_NOT_ACTIVE_MEMBER_REASON: &str = "principal is not an active store member";
+const OIDC_BINDING_MISMATCH_REASON: &str = "OIDC subject does not match store member binding";
+const OIDC_BINDING_AMBIGUOUS_REASON: &str = "OIDC subject matches multiple store members";
+const OIDC_BINDING_INVALID_REASON: &str = "store member has invalid external identity binding";
 const CLOCK_SKEW_SECS: i64 = 30;
 const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -103,9 +120,38 @@ struct OidcPendingFlow {
 #[derive(Clone)]
 struct PendingMobileCode {
     principal: Principal,
+    iss: String,
+    sub: String,
+    bound_on_callback: bool,
     device_scope: DeviceScope,
     code_challenge: String,
     expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedOidcSubject {
+    iss: String,
+    sub: String,
+    candidate: Result<Principal, ApiError>,
+}
+
+struct OidcResolveParams<'a> {
+    store: &'a Store,
+    sse_hub: &'a SseHub,
+    server_multi_user: bool,
+    read_only: bool,
+    subject: &'a VerifiedOidcSubject,
+    device_scope: DeviceScope,
+    transport: AuthTransport,
+    expected_principal: Option<&'a Principal>,
+    require_bound: bool,
+    page_size: usize,
+}
+
+#[derive(Debug)]
+struct ResolvedOidcIdentity {
+    identity: AuthenticatedIdentity,
+    bound: bool,
 }
 
 /// Stateful OIDC discovery, JWKS, PKCE flow state, and session registry.
@@ -118,6 +164,9 @@ pub(crate) struct OidcRuntime {
     jwks: Mutex<Option<CachedJwks>>,
     flows: Mutex<HashMap<String, OidcPendingFlow>>,
     mobile_codes: Mutex<HashMap<String, PendingMobileCode>>,
+    /// Serializes first-login `(external_iss, external_sub)` binding inside
+    /// blocking tasks; never nested with `flows`, `mobile_codes`, or `sessions`.
+    bind_lock: Mutex<()>,
     sessions: Arc<DigestTokenAuthBackend>,
 }
 
@@ -143,6 +192,7 @@ impl OidcRuntime {
             jwks: Mutex::new(None),
             flows: Mutex::new(HashMap::new()),
             mobile_codes: Mutex::new(HashMap::new()),
+            bind_lock: Mutex::new(()),
             sessions,
         })
     }
@@ -157,16 +207,27 @@ impl OidcRuntime {
         self.sessions.revoke_token(AuthTransport::Bearer, raw_token)
     }
 
-    /// Revokes all OIDC sessions and burns pending mobile handoff codes for
+    /// Burns pending mobile handoff codes and revokes all OIDC sessions for
     /// `principal` (trimmed) and any owned `agent:<owner>--*` handle.
     ///
-    /// Locks `sessions` and `mobile_codes` sequentially (never nested).
+    /// Locks `mobile_codes` and `sessions` sequentially (never nested), burning
+    /// pending handoff codes first so they cannot be exchanged before session
+    /// revocation runs.
     pub(crate) fn revoke_for_principal(&self, principal: &str) -> usize {
+        self.revoke_for_principal_with(principal, |target| {
+            self.sessions.revoke_for_principal(target)
+        })
+    }
+
+    fn revoke_for_principal_with(
+        &self,
+        principal: &str,
+        revoke_sessions: impl FnOnce(&str) -> usize,
+    ) -> usize {
         let target = principal.trim();
         if target.is_empty() {
             return 0;
         }
-        let revoked_sessions = self.sessions.revoke_for_principal(target);
         let now_ms = epoch_now_ms();
         let mut burned_codes = 0usize;
         {
@@ -182,6 +243,7 @@ impl OidcRuntime {
                 true
             });
         }
+        let revoked_sessions = revoke_sessions(target);
         revoked_sessions.saturating_add(burned_codes)
     }
 
@@ -350,7 +412,7 @@ impl OidcRuntime {
         code_verifier: &str,
         redirect_uri: &str,
         expected_nonce: Option<&str>,
-    ) -> Result<Principal, ApiError> {
+    ) -> Result<VerifiedOidcSubject, ApiError> {
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -398,7 +460,7 @@ impl OidcRuntime {
         doc: &OidcDiscoveryDoc,
         id_token: &str,
         expected_nonce: Option<&str>,
-    ) -> Result<Principal, ApiError> {
+    ) -> Result<VerifiedOidcSubject, ApiError> {
         let mut parts = id_token.split('.');
         let Some(hdr_b64) = parts.next() else {
             return Err(ApiError::unauthorized("malformed id_token"));
@@ -478,9 +540,13 @@ impl OidcRuntime {
             .get("iss")
             .and_then(Value::as_str)
             .ok_or_else(|| ApiError::unauthorized("id_token missing iss"))?;
+        let canon_iss = canonical_issuer(iss)
+            .ok_or_else(|| ApiError::unauthorized("id_token has invalid iss"))?;
         if !issuers_match(iss, &doc.issuer) {
             return Err(ApiError::unauthorized("id_token issuer mismatch"));
         }
+
+        let sub = validate_oidc_sub(claims.get("sub"))?;
 
         if !verify_audience(&claims, &self.config.client_id) {
             return Err(ApiError::unauthorized("id_token audience mismatch"));
@@ -563,17 +629,340 @@ impl OidcRuntime {
             (v, false)
         } else if let Some(v) = claims.get("email").and_then(Value::as_str) {
             (v, true)
-        } else if let Some(v) = claims.get("sub").and_then(Value::as_str) {
-            (v, false)
         } else {
-            return Err(ApiError::unauthorized("OIDC id_token missing identity claim"));
+            (sub, false)
         };
-        if used_email_claim && email_verified_claim != Some(true) {
-            return Err(ApiError::forbidden_reason("OIDC email is not verified"));
+        let candidate = if used_email_claim && email_verified_claim != Some(true) {
+            Err(ApiError::forbidden_reason("OIDC email is not verified"))
+        } else {
+            map_external_login_to_human_principal(raw_handle, &[], true).map_err(|_| {
+                ApiError::forbidden_reason("OIDC identity cannot map to valid human principal")
+            })
+        };
+
+        Ok(VerifiedOidcSubject {
+            iss: canon_iss.to_string(),
+            sub: sub.to_string(),
+            candidate,
+        })
+    }
+
+    /// Resolves a verified OIDC `(iss, sub)` against `store_members` before
+    /// falling back to the mutable handle candidate, CAS-binding an active,
+    /// unrevoked, unbound `(None, None)` row on writable Stores.
+    fn resolve_and_bind_member(
+        &self,
+        params: &OidcResolveParams<'_>,
+    ) -> Result<ResolvedOidcIdentity, ApiError> {
+        let backend = params.store.backend().as_ref();
+        match inspect_oidc_member(backend, params)? {
+            OidcMemberLookup::Resolved(resolved) => return Ok(resolved),
+            OidcMemberLookup::NeedsBind { .. } => {}
+        }
+        if params.read_only {
+            return Err(ApiError::forbidden_reason("store is read-only"));
         }
 
-        map_external_login_to_human_principal(raw_handle, &[], true)
-            .map_err(|_| ApiError::forbidden_reason("OIDC identity cannot map to valid human principal"))
+        let spec = full_store_members_table_spec();
+        let _bind_guard = lock_or_recover(&self.bind_lock);
+        params
+            .store
+            .ensure_table_spec(&spec)
+            .map_err(|_| ApiError::internal())?;
+
+        let mut last_conflict = None;
+        for attempt in 0..MAX_OIDC_BIND_CAS_ATTEMPTS {
+            let (identity, row, version) = match inspect_oidc_member(backend, params)? {
+                OidcMemberLookup::Resolved(resolved) => return Ok(resolved),
+                OidcMemberLookup::NeedsBind {
+                    identity,
+                    row,
+                    version,
+                } => (identity, row, version),
+            };
+            let pk = identity.principal.as_str().to_string();
+            let now_ms = backend.now_ms();
+            let mut values = row.columns;
+            values.insert("principal".into(), SqlVal::Text(pk.clone()));
+            values.insert(
+                "external_iss".into(),
+                SqlVal::Text(params.subject.iss.clone()),
+            );
+            values.insert(
+                "external_sub".into(),
+                SqlVal::Text(params.subject.sub.clone()),
+            );
+            if matches!(values.get("joined_at_ms"), None | Some(SqlVal::Null)) {
+                values.insert("joined_at_ms".into(), SqlVal::Int(now_ms));
+            }
+            values.insert("updated_at_ms".into(), SqlVal::Int(now_ms));
+
+            let pre = [Precondition::TableVersion {
+                table: STORE_MEMBERS_TABLE.into(),
+                pk: SqlVal::Text(pk.clone()),
+                expected: version,
+            }];
+            let ops = [CommitOp::TablePut {
+                table: STORE_MEMBERS_TABLE.into(),
+                pk: SqlVal::Text(pk.clone()),
+                values,
+                actor: pk,
+                silent: false,
+            }];
+            match params.store.commit_as(&Caller::store(), &pre, &ops) {
+                Ok(_) => {
+                    params.sse_hub.bump_acl_epoch();
+                    return Ok(ResolvedOidcIdentity {
+                        identity,
+                        bound: true,
+                    });
+                }
+                Err(err @ CommitError::PreconditionFailed(_)) => {
+                    if attempt + 1 >= MAX_OIDC_BIND_CAS_ATTEMPTS {
+                        return Err(ApiError::from_commit_error(err));
+                    }
+                    last_conflict = Some(err);
+                }
+                Err(err) => return Err(ApiError::from_commit_error(err)),
+            }
+        }
+        Err(last_conflict.map_or_else(ApiError::internal, ApiError::from_commit_error))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalBinding<'a> {
+    Unbound,
+    Bound { iss: &'a str, sub: &'a str },
+    Malformed,
+}
+
+enum OidcMemberLookup {
+    Resolved(ResolvedOidcIdentity),
+    NeedsBind {
+        identity: AuthenticatedIdentity,
+        row: RowData,
+        version: u64,
+    },
+}
+
+fn canonical_issuer(raw: &str) -> Option<&str> {
+    let canon = raw.trim().trim_end_matches('/');
+    (!canon.is_empty() && !raw.chars().any(char::is_control)).then_some(canon)
+}
+
+fn validate_oidc_sub(val: Option<&Value>) -> Result<&str, ApiError> {
+    let Some(raw) = val.and_then(Value::as_str) else {
+        return Err(ApiError::unauthorized("id_token missing or invalid sub"));
+    };
+    if raw.is_empty()
+        || raw.len() > MAX_OIDC_SUB_BYTES
+        || raw != raw.trim()
+        || raw.chars().any(char::is_control)
+    {
+        return Err(ApiError::unauthorized("id_token has invalid sub"));
+    }
+    Ok(raw)
+}
+
+fn classify_external_binding(row: &RowData) -> ExternalBinding<'_> {
+    match (row.columns.get("external_iss"), row.columns.get("external_sub")) {
+        (None | Some(SqlVal::Null), None | Some(SqlVal::Null)) => ExternalBinding::Unbound,
+        (Some(SqlVal::Text(iss)), Some(SqlVal::Text(sub))) => {
+            if canonical_issuer(iss).is_none()
+                || sub.trim().is_empty()
+                || sub.chars().any(char::is_control)
+            {
+                ExternalBinding::Malformed
+            } else {
+                ExternalBinding::Bound { iss, sub }
+            }
+        }
+        _ => ExternalBinding::Malformed,
+    }
+}
+
+fn parse_bound_human_principal(row: &RowData) -> Result<Principal, ApiError> {
+    let Some(SqlVal::Text(raw)) = row.columns.get("principal") else {
+        return Err(ApiError::forbidden_reason(OIDC_BINDING_INVALID_REASON));
+    };
+    let Ok(principal) = Principal::parse(raw) else {
+        return Err(ApiError::forbidden_reason(OIDC_BINDING_INVALID_REASON));
+    };
+    if !principal.is_human() || principal.as_str() != raw {
+        return Err(ApiError::forbidden_reason(OIDC_BINDING_INVALID_REASON));
+    }
+    Ok(principal)
+}
+
+fn find_member_by_subject(
+    backend: &dyn StoreBackend,
+    canon_iss: &str,
+    sub: &str,
+    page_size: usize,
+) -> Result<(bool, Option<Principal>), ApiError> {
+    let mut saw_row = false;
+    let mut matched: Option<RowData> = None;
+    let mut ambiguous = false;
+    let exists = visit_store_members_pages(backend, page_size, |row| {
+        saw_row = true;
+        if let ExternalBinding::Bound {
+            iss: row_iss,
+            sub: row_sub,
+        } = classify_external_binding(&row)
+        {
+            if issuers_match(row_iss, canon_iss) && ct_eq(row_sub.as_bytes(), sub.as_bytes()) {
+                if matched.is_some() {
+                    ambiguous = true;
+                    return ControlFlow::Break(());
+                }
+                matched = Some(row);
+            }
+        }
+        ControlFlow::Continue(())
+    })?;
+    if !exists || !saw_row {
+        return Ok((false, None));
+    }
+    if ambiguous {
+        return Err(ApiError::forbidden_reason(OIDC_BINDING_AMBIGUOUS_REASON));
+    }
+    let principal = matched.as_ref().map(parse_bound_human_principal).transpose()?;
+    Ok((true, principal))
+}
+
+fn evaluate_oidc_principal(
+    backend: &dyn StoreBackend,
+    params: &OidcResolveParams<'_>,
+    principal: Principal,
+) -> Result<(AuthenticatedIdentity, bool), ApiError> {
+    if let Some(expected) = params.expected_principal {
+        if &principal != expected {
+            return Err(ApiError::forbidden_reason(OIDC_BINDING_MISMATCH_REASON));
+        }
+    }
+    let mut identity = AuthenticatedIdentity::new(
+        principal.clone(),
+        params.device_scope.into_auth_scope(&principal),
+        params.transport,
+    );
+    identity.device_scope = Some(params.device_scope);
+    identity.is_external_sso = true;
+    let effective_mu =
+        evaluate_store_member_access(backend, params.server_multi_user, &mut identity)?;
+    Ok((identity, effective_mu))
+}
+
+fn inspect_oidc_member(
+    backend: &dyn StoreBackend,
+    params: &OidcResolveParams<'_>,
+) -> Result<OidcMemberLookup, ApiError> {
+    let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
+    let (populated, matched) = if has_members {
+        find_member_by_subject(
+            backend,
+            &params.subject.iss,
+            &params.subject.sub,
+            params.page_size,
+        )?
+    } else {
+        (false, None)
+    };
+    if !populated {
+        if params.require_bound {
+            return Err(ApiError::forbidden_reason(OIDC_NOT_ACTIVE_MEMBER_REASON));
+        }
+        let candidate = params.subject.candidate.clone()?;
+        let (identity, effective_mu) = evaluate_oidc_principal(backend, params, candidate)?;
+        if effective_mu {
+            return Err(ApiError::conflict(
+                "store_members changed during OIDC resolution",
+            ));
+        }
+        return Ok(OidcMemberLookup::Resolved(ResolvedOidcIdentity {
+            identity,
+            bound: false,
+        }));
+    }
+
+    if let Some(bound_principal) = matched {
+        let (identity, effective_mu) = evaluate_oidc_principal(backend, params, bound_principal)?;
+        if !effective_mu {
+            return Err(ApiError::forbidden_reason(OIDC_NOT_ACTIVE_MEMBER_REASON));
+        }
+        return Ok(OidcMemberLookup::Resolved(ResolvedOidcIdentity {
+            identity,
+            bound: true,
+        }));
+    }
+
+    let candidate = params.subject.candidate.clone()?;
+    let (identity, effective_mu) = evaluate_oidc_principal(backend, params, candidate)?;
+    if !effective_mu {
+        return Err(ApiError::forbidden_reason(OIDC_NOT_ACTIVE_MEMBER_REASON));
+    }
+    if params.require_bound {
+        return Err(ApiError::forbidden_reason(OIDC_BINDING_MISMATCH_REASON));
+    }
+
+    let spec = full_store_members_table_spec();
+    let row = match backend.try_read_table_spec(
+        &spec,
+        StoreRead::TableGet {
+            table: STORE_MEMBERS_TABLE.into(),
+            pk: SqlVal::Text(identity.principal.as_str().to_string()),
+        },
+    ) {
+        Ok(Some(StoreReadResult::TableRow(Some(row)))) => row,
+        Ok(None) | Ok(Some(StoreReadResult::TableRow(None))) => {
+            return Err(ApiError::forbidden_reason(OIDC_NOT_ACTIVE_MEMBER_REASON));
+        }
+        Ok(Some(_)) | Err(_) => return Err(ApiError::internal()),
+    };
+    let is_active = matches!(
+        row.columns.get("status"),
+        Some(SqlVal::Text(s)) if parse_member_status(s) == Some("active")
+    );
+    if !is_active {
+        return Err(ApiError::forbidden_reason(
+            "store member is revoked or suspended",
+        ));
+    }
+    match classify_external_binding(&row) {
+        ExternalBinding::Unbound => {
+            let version = row.version.filter(|&v| v > 0).ok_or_else(ApiError::internal)?;
+            Ok(OidcMemberLookup::NeedsBind {
+                identity,
+                row,
+                version,
+            })
+        }
+        ExternalBinding::Bound {
+            iss: row_iss,
+            sub: row_sub,
+        } => {
+            if issuers_match(row_iss, &params.subject.iss)
+                && ct_eq(row_sub.as_bytes(), params.subject.sub.as_bytes())
+            {
+                let (still_populated, rescanned) = find_member_by_subject(
+                    backend,
+                    &params.subject.iss,
+                    &params.subject.sub,
+                    params.page_size,
+                )?;
+                if still_populated && rescanned.as_ref() == Some(&identity.principal) {
+                    Ok(OidcMemberLookup::Resolved(ResolvedOidcIdentity {
+                        identity,
+                        bound: true,
+                    }))
+                } else {
+                    Err(ApiError::forbidden_reason(OIDC_BINDING_MISMATCH_REASON))
+                }
+            } else {
+                Err(ApiError::forbidden_reason(OIDC_BINDING_MISMATCH_REASON))
+            }
+        }
+        ExternalBinding::Malformed => Err(ApiError::forbidden_reason(OIDC_BINDING_INVALID_REASON)),
     }
 }
 
@@ -924,7 +1313,7 @@ pub(crate) async fn handle_oidc_callback(
     }
 
     let doc = oidc.get_discovery().await?;
-    let principal = oidc
+    let subject = oidc
         .exchange_code_and_verify_id_token(
             &doc,
             code,
@@ -934,21 +1323,28 @@ pub(crate) async fn handle_oidc_callback(
         )
         .await?;
 
-    let mut identity = AuthenticatedIdentity::new(
-        principal.clone(),
-        DeviceScope::Full.into_auth_scope(&principal),
-        AuthTransport::Cookie,
-    );
-    identity.device_scope = Some(DeviceScope::Full);
-    identity.is_external_sso = true;
+    let oidc_clone = Arc::clone(oidc);
     let store_clone = state.store.clone();
+    let sse_hub = Arc::clone(&state.sse_hub);
     let server_mu = state.server_auth.is_multi_user();
-    let mut id_check = identity.clone();
-    identity = run_blocking(move || {
-        evaluate_store_member_access(store_clone.backend().as_ref(), server_mu, &mut id_check)?;
-        Ok(id_check)
+    let read_only = state.config.read_only;
+    let subject_for_resolve = subject.clone();
+    let resolved = run_blocking(move || {
+        oidc_clone.resolve_and_bind_member(&OidcResolveParams {
+            store: &store_clone,
+            sse_hub: &sse_hub,
+            server_multi_user: server_mu,
+            read_only,
+            subject: &subject_for_resolve,
+            device_scope: DeviceScope::Full,
+            transport: AuthTransport::Cookie,
+            expected_principal: None,
+            require_bound: false,
+            page_size: STORE_MEMBERS_PAGE_SIZE,
+        })
     })
     .await?;
+    let identity = resolved.identity;
 
     let is_trusted = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
     let secure = should_set_session_cookie_secure(&headers, is_trusted);
@@ -976,6 +1372,9 @@ pub(crate) async fn handle_oidc_callback(
                 one_time.clone(),
                 PendingMobileCode {
                     principal: identity.principal.clone(),
+                    iss: subject.iss,
+                    sub: subject.sub,
+                    bound_on_callback: resolved.bound,
                     device_scope: DeviceScope::Full,
                     code_challenge: client_challenge,
                     expires_at_ms: now_ms.saturating_add(OIDC_FLOW_TTL_MS),
@@ -1101,53 +1500,72 @@ pub(crate) async fn handle_oidc_exchange(
         mcodes.remove(code)
     };
 
-    let (principal, device_scope) = if let Some(handoff) = mobile_handoff {
-        if redirect_uri != DEFAULT_MOBILE_OIDC_REDIRECT_URI {
-            return Err(ApiError::bad_request(
-                "disallowed redirect_uri for mobile handoff",
-            ));
-        }
-        let verifier = req.code_verifier.trim();
-        if !is_valid_pkce_verifier(verifier)
-            || !ct_eq(
-                pkce_s256_challenge(verifier).as_bytes(),
-                handoff.code_challenge.as_bytes(),
+    let (subject, device_scope, expected_principal, require_bound) =
+        if let Some(handoff) = mobile_handoff {
+            if redirect_uri != DEFAULT_MOBILE_OIDC_REDIRECT_URI {
+                return Err(ApiError::bad_request(
+                    "disallowed redirect_uri for mobile handoff",
+                ));
+            }
+            let verifier = req.code_verifier.trim();
+            if !is_valid_pkce_verifier(verifier)
+                || !ct_eq(
+                    pkce_s256_challenge(verifier).as_bytes(),
+                    handoff.code_challenge.as_bytes(),
+                )
+            {
+                return Err(ApiError::unauthorized(
+                    "invalid or missing PKCE code_verifier for mobile handoff",
+                ));
+            }
+            let expected = handoff.principal.clone();
+            (
+                VerifiedOidcSubject {
+                    iss: handoff.iss,
+                    sub: handoff.sub,
+                    candidate: Ok(handoff.principal),
+                },
+                handoff.device_scope,
+                Some(expected),
+                handoff.bound_on_callback,
             )
-        {
-            return Err(ApiError::unauthorized(
-                "invalid or missing PKCE code_verifier for mobile handoff",
-            ));
-        }
-        (handoff.principal, handoff.device_scope)
-    } else {
-        if !is_valid_pkce_verifier(req.code_verifier.trim()) {
-            return Err(ApiError::bad_request("invalid PKCE code_verifier"));
-        }
-        let doc = oidc.get_discovery().await?;
-        let p = oidc
-            .exchange_code_and_verify_id_token(
-                &doc,
-                code,
-                req.code_verifier.trim(),
-                &redirect_uri,
-                None,
-            )
-            .await?;
-        (p, DeviceScope::Full)
-    };
+        } else {
+            if !is_valid_pkce_verifier(req.code_verifier.trim()) {
+                return Err(ApiError::bad_request("invalid PKCE code_verifier"));
+            }
+            let doc = oidc.get_discovery().await?;
+            let verified = oidc
+                .exchange_code_and_verify_id_token(
+                    &doc,
+                    code,
+                    req.code_verifier.trim(),
+                    &redirect_uri,
+                    None,
+                )
+                .await?;
+            (verified, DeviceScope::Full, None, false)
+        };
 
-    let mut id_check = AuthenticatedIdentity::new(
-        principal.clone(),
-        device_scope.into_auth_scope(&principal),
-        AuthTransport::Bearer,
-    );
-    id_check.device_scope = Some(device_scope);
-    id_check.is_external_sso = true;
+    let oidc_clone = Arc::clone(oidc);
     let store_clone = state.store.clone();
+    let sse_hub = Arc::clone(&state.sse_hub);
     let server_mu = state.server_auth.is_multi_user();
+    let read_only = state.config.read_only;
     let checked = run_blocking(move || {
-        evaluate_store_member_access(store_clone.backend().as_ref(), server_mu, &mut id_check)?;
-        Ok(id_check)
+        oidc_clone
+            .resolve_and_bind_member(&OidcResolveParams {
+                store: &store_clone,
+                sse_hub: &sse_hub,
+                server_multi_user: server_mu,
+                read_only,
+                subject: &subject,
+                device_scope,
+                transport: AuthTransport::Bearer,
+                expected_principal: expected_principal.as_ref(),
+                require_bound,
+                page_size: STORE_MEMBERS_PAGE_SIZE,
+            })
+            .map(|r| r.identity)
     })
     .await?;
 
@@ -1238,6 +1656,9 @@ mod tests {
                 "bob-live".into(),
                 PendingMobileCode {
                     principal: Principal::parse("human:bob").unwrap(),
+                    iss: "https://idp.example.com".into(),
+                    sub: "sub-bob-1".into(),
+                    bound_on_callback: true,
                     device_scope: DeviceScope::Full,
                     code_challenge: "ch1".into(),
                     expires_at_ms: now_ms + 60_000,
@@ -1247,6 +1668,9 @@ mod tests {
                 "carol-live".into(),
                 PendingMobileCode {
                     principal: Principal::parse("human:carol").unwrap(),
+                    iss: "https://idp.example.com".into(),
+                    sub: "sub-carol-1".into(),
+                    bound_on_callback: false,
                     device_scope: DeviceScope::Full,
                     code_challenge: "ch2".into(),
                     expires_at_ms: now_ms + 60_000,
@@ -1256,6 +1680,9 @@ mod tests {
                 "dave-expired".into(),
                 PendingMobileCode {
                     principal: Principal::parse("human:dave").unwrap(),
+                    iss: "https://idp.example.com".into(),
+                    sub: "sub-dave-1".into(),
+                    bound_on_callback: true,
                     device_scope: DeviceScope::Full,
                     code_challenge: "ch3".into(),
                     expires_at_ms: now_ms - 1,
@@ -1282,5 +1709,595 @@ mod tests {
         );
         let remaining: Vec<String> = lock_or_recover(&rt.mobile_codes).keys().cloned().collect();
         assert_eq!(remaining, vec!["carol-live".to_string()]);
+    }
+
+    fn sign_hs256_jwt(secret: &str, claims: &Value) -> String {
+        let hdr = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&json!({ "alg": "HS256", "typ": "JWT" })).unwrap());
+        let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+        let input = format!("{hdr}.{body}");
+        let sig = URL_SAFE_NO_PAD.encode(hmac_sha256(secret.as_bytes(), &[input.as_bytes()]));
+        format!("{input}.{sig}")
+    }
+
+    fn hs256_runtime(
+        issuer: &str,
+        secret: &str,
+        configure: impl FnOnce(&mut OidcAuthConfig),
+    ) -> (OidcRuntime, OidcDiscoveryDoc) {
+        let mut cfg = OidcAuthConfig {
+            enabled: true,
+            issuer_url: issuer.to_string(),
+            client_id: "impromptu-client".to_string(),
+            client_secret: secret.to_string(),
+            ..Default::default()
+        };
+        configure(&mut cfg);
+        let rt = OidcRuntime::new(
+            cfg,
+            String::new(),
+            String::new(),
+            Arc::new(DigestTokenAuthBackend::new("inst_oidc_jwt")),
+        )
+        .unwrap();
+        let doc = OidcDiscoveryDoc {
+            issuer: issuer.to_string(),
+            authorization_endpoint: "https://idp.example.com/authorize".to_string(),
+            token_endpoint: "https://idp.example.com/token".to_string(),
+            jwks_uri: None,
+        };
+        (rt, doc)
+    }
+
+    #[tokio::test]
+    async fn verify_id_token_requires_strict_sub_and_non_empty_canonical_iss() {
+        let secret = "unit-hs256-secret-0123456789abcdef";
+        let now_secs = epoch_now_ms() / 1000;
+        let (rt, doc) = hs256_runtime("https://idp.example.com/", secret, |_| {});
+
+        let bad_subs: Vec<(&str, Option<Value>)> = vec![
+            ("missing", None),
+            ("null", Some(Value::Null)),
+            ("int", Some(json!(12345))),
+            ("bool", Some(json!(true))),
+            ("array", Some(json!(["sub-1"]))),
+            ("empty", Some(json!(""))),
+            ("spaces", Some(json!("   "))),
+            ("padded", Some(json!(" sub "))),
+            ("leading-space", Some(json!(" sub"))),
+            ("trailing-space", Some(json!("sub "))),
+            ("too-long-256", Some(json!("s".repeat(256)))),
+            ("too-long-utf8", Some(json!(format!("{}é", "s".repeat(254))))),
+            ("nul", Some(json!("sub\0a"))),
+            ("newline", Some(json!("sub\na"))),
+            ("tab", Some(json!("sub\ta"))),
+            ("del", Some(json!("sub\u{007f}a"))),
+            ("c1-ctrl", Some(json!("sub\u{0085}a"))),
+        ];
+        for (label, sub_val) in bad_subs {
+            let mut claims = json!({
+                "iss": "https://idp.example.com",
+                "aud": "impromptu-client",
+                "exp": now_secs + 300,
+                "preferred_username": "alice",
+                "email": "alice@example.com",
+                "email_verified": true,
+            });
+            if let Some(v) = sub_val {
+                claims["sub"] = v;
+            }
+            let jwt = sign_hs256_jwt(secret, &claims);
+            let err = match rt.verify_id_token(&doc, &jwt, None).await {
+                Err(e) => e,
+                Ok(v) => panic!("expected 401 for sub={label}, got {v:?}"),
+            };
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED, "sub={label}: {err:?}");
+        }
+
+        // Exact 255-byte sub succeeds, and trailing-slash iss is accepted.
+        let ok_jwt = sign_hs256_jwt(
+            secret,
+            &json!({
+                "iss": "https://idp.example.com///",
+                "sub": "s".repeat(255),
+                "aud": "impromptu-client",
+                "exp": now_secs + 300,
+                "preferred_username": "alice",
+            }),
+        );
+        let ok_subject = rt.verify_id_token(&doc, &ok_jwt, None).await.unwrap();
+        assert_eq!(ok_subject.iss, "https://idp.example.com");
+        assert_eq!(ok_subject.sub, "s".repeat(255));
+        assert_eq!(ok_subject.candidate.unwrap().as_str(), "human:alice");
+
+        // Empty canonical issuer is rejected with 401 even when matching doc.issuer.
+        for bad_iss in ["", "   ", "/", "///", " / "] {
+            let (bad_rt, bad_doc) = hs256_runtime(bad_iss, secret, |_| {});
+            let jwt = sign_hs256_jwt(
+                secret,
+                &json!({
+                    "iss": bad_iss,
+                    "sub": "sub-alice-1",
+                    "aud": "impromptu-client",
+                    "exp": now_secs + 300,
+                    "preferred_username": "alice",
+                }),
+            );
+            let err = match bad_rt.verify_id_token(&bad_doc, &jwt, None).await {
+                Err(e) => e,
+                Ok(v) => panic!("expected 401 for iss={bad_iss:?}, got {v:?}"),
+            };
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED, "iss={bad_iss:?}");
+        }
+
+        // Issuer matching stays case-sensitive.
+        let wrong_case_jwt = sign_hs256_jwt(
+            secret,
+            &json!({
+                "iss": "https://IDP.example.com",
+                "sub": "sub-alice-1",
+                "aud": "impromptu-client",
+                "exp": now_secs + 300,
+                "preferred_username": "alice",
+            }),
+        );
+        let err = rt.verify_id_token(&doc, &wrong_case_jwt, None).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn verify_id_token_defers_candidate_errors_until_fallback() {
+        let secret = "unit-hs256-secret-0123456789abcdef";
+        let now_secs = epoch_now_ms() / 1000;
+        let (rt, doc) = hs256_runtime("https://idp.example.com", secret, |cfg| {
+            cfg.claim_handle = "email".to_string();
+        });
+
+        // Unmappable handle and email-claim without email_verified (when allowed_domains is empty)
+        // must not abort verify_id_token before bound (iss, sub) resolution.
+        for (label, claims) in [
+            (
+                "unmappable-handle",
+                json!({
+                    "iss": "https://idp.example.com",
+                    "sub": "sub-alice-1",
+                    "aud": "impromptu-client",
+                    "exp": now_secs + 300,
+                    "email": "alice+renamed@example.com",
+                    "email_verified": true,
+                }),
+            ),
+            (
+                "email-claim-missing-email-verified",
+                json!({
+                    "iss": "https://idp.example.com",
+                    "sub": "sub-alice-1",
+                    "aud": "impromptu-client",
+                    "exp": now_secs + 300,
+                    "email": "alice@example.com",
+                }),
+            ),
+        ] {
+            let jwt = sign_hs256_jwt(secret, &claims);
+            let verified = rt
+                .verify_id_token(&doc, &jwt, None)
+                .await
+                .unwrap_or_else(|e| panic!("{label} should defer candidate error, got {e:?}"));
+            assert_eq!(verified.iss, "https://idp.example.com");
+            assert_eq!(verified.sub, "sub-alice-1");
+            assert_eq!(verified.candidate.unwrap_err().status, StatusCode::FORBIDDEN, "{label}");
+        }
+
+        // Fallback to sub when explicit/preferred_username/email are absent, and
+        // unconditional email_verified=false / non-bool still fail immediately.
+        let sub_only = sign_hs256_jwt(
+            secret,
+            &json!({
+                "iss": "https://idp.example.com/",
+                "sub": "alice",
+                "aud": "impromptu-client",
+                "exp": now_secs + 300,
+            }),
+        );
+        let verified = rt.verify_id_token(&doc, &sub_only, None).await.unwrap();
+        assert_eq!(verified.candidate.unwrap().as_str(), "human:alice");
+
+        for bad_ev in [json!(false), json!("true"), json!(1)] {
+            let jwt = sign_hs256_jwt(
+                secret,
+                &json!({
+                    "iss": "https://idp.example.com",
+                    "sub": "sub-alice-1",
+                    "aud": "impromptu-client",
+                    "exp": now_secs + 300,
+                    "email": "alice@example.com",
+                    "email_verified": bad_ev,
+                }),
+            );
+            let err = rt.verify_id_token(&doc, &jwt, None).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[test]
+    fn revoke_for_principal_burns_mobile_codes_before_sessions_without_nesting() {
+        let sessions = Arc::new(DigestTokenAuthBackend::new("inst_oidc_order"));
+        let rt = OidcRuntime::new(
+            OidcAuthConfig::default(),
+            String::new(),
+            String::new(),
+            Arc::clone(&sessions),
+        )
+        .unwrap();
+        let now_ms = epoch_now_ms();
+        let mut grant =
+            TokenGrant::bearer(Principal::parse("human:bob").unwrap(), AuthScope::Peer);
+        grant.expires_at_ms = Some(now_ms + 60_000);
+        sessions.insert("bob-tok", grant).unwrap();
+        {
+            let mut mcodes = lock_or_recover(&rt.mobile_codes);
+            mcodes.insert(
+                "bob-code".into(),
+                PendingMobileCode {
+                    principal: Principal::parse("human:bob").unwrap(),
+                    iss: "https://idp.example.com".into(),
+                    sub: "sub-bob-1".into(),
+                    bound_on_callback: true,
+                    device_scope: DeviceScope::Full,
+                    code_challenge: "ch".into(),
+                    expires_at_ms: now_ms + 60_000,
+                },
+            );
+            mcodes.insert(
+                "alice-code".into(),
+                PendingMobileCode {
+                    principal: Principal::parse("human:alice").unwrap(),
+                    iss: "https://idp.example.com".into(),
+                    sub: "sub-alice-1".into(),
+                    bound_on_callback: true,
+                    device_scope: DeviceScope::Full,
+                    code_challenge: "ch".into(),
+                    expires_at_ms: now_ms + 60_000,
+                },
+            );
+        }
+
+        let mut observed_before_sessions = false;
+        let total = rt.revoke_for_principal_with(" human:bob ", |target| {
+            // `try_lock` proves `mobile_codes` is already released (never nested),
+            // and `bob-code` is already removed while `bob-tok` is still active.
+            let mcodes = rt
+                .mobile_codes
+                .try_lock()
+                .expect("mobile_codes must not stay locked during session revocation");
+            assert!(!mcodes.contains_key("bob-code"));
+            assert!(mcodes.contains_key("alice-code"));
+            drop(mcodes);
+            assert!(sessions.active_principals().contains("human:bob"));
+            observed_before_sessions = true;
+            sessions.revoke_for_principal(target)
+        });
+        assert!(observed_before_sessions);
+        assert_eq!(total, 2);
+        assert!(!sessions.active_principals().contains("human:bob"));
+    }
+
+    struct CountingBackend {
+        inner: impromptu_store::MemoryBackend,
+        query_pages: std::sync::atomic::AtomicUsize,
+        commit_calls: std::sync::atomic::AtomicUsize,
+        version_override: Mutex<Option<Option<u64>>>,
+        fail_commits: std::sync::atomic::AtomicUsize,
+        on_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl CountingBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: impromptu_store::MemoryBackend::new(),
+                query_pages: std::sync::atomic::AtomicUsize::new(0),
+                commit_calls: std::sync::atomic::AtomicUsize::new(0),
+                version_override: Mutex::new(None),
+                fail_commits: std::sync::atomic::AtomicUsize::new(0),
+                on_commit: Mutex::new(None),
+            })
+        }
+
+        fn put_member(
+            &self,
+            principal: &str,
+            role: &str,
+            status: &str,
+            iss: Option<&str>,
+            sub: Option<&str>,
+        ) {
+            let values = std::collections::BTreeMap::from([
+                ("principal".into(), SqlVal::Text(principal.into())),
+                (
+                    "external_iss".into(),
+                    iss.map_or(SqlVal::Null, |s| SqlVal::Text(s.into())),
+                ),
+                (
+                    "external_sub".into(),
+                    sub.map_or(SqlVal::Null, |s| SqlVal::Text(s.into())),
+                ),
+                ("role".into(), SqlVal::Text(role.into())),
+                ("status".into(), SqlVal::Text(status.into())),
+                ("invited_by".into(), SqlVal::Null),
+                ("joined_at_ms".into(), SqlVal::Int(100)),
+                ("updated_at_ms".into(), SqlVal::Int(100)),
+            ]);
+            self.inner
+                .commit(
+                    &[],
+                    &[CommitOp::TablePut {
+                        table: STORE_MEMBERS_TABLE.into(),
+                        pk: SqlVal::Text(principal.into()),
+                        values,
+                        actor: "store".into(),
+                        silent: false,
+                    }],
+                )
+                .unwrap();
+        }
+
+        fn hook_commit(&self) -> Option<CommitError> {
+            self.commit_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(cb) = self.on_commit.lock().unwrap().take() {
+                cb();
+            }
+            let rem = self.fail_commits.load(std::sync::atomic::Ordering::SeqCst);
+            if rem > 0 {
+                self.fail_commits
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Some(CommitError::PreconditionFailed("forced conflict".into()));
+            }
+            None
+        }
+    }
+
+    impl StoreBackend for CountingBackend {
+        fn ensure_table(&self, s: &impromptu_core::state::TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(s)
+        }
+        fn ensure_table_spec(&self, s: &impromptu_core::state::TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(s)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<impromptu_core::state::CommitResult, CommitError> {
+            if let Some(err) = self.hook_commit() {
+                return Err(err);
+            }
+            self.inner.commit(pre, ops)
+        }
+        fn commit_with_meta(
+            &self,
+            caller: &str,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+            meta: &impromptu_core::state::CommitMeta,
+        ) -> Result<impromptu_core::state::CommitResult, CommitError> {
+            if let Some(err) = self.hook_commit() {
+                return Err(err);
+            }
+            self.inner.commit_with_meta(caller, pre, ops, meta)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &impromptu_core::state::TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            if matches!(req, StoreRead::TableQuery { .. }) && spec.columns.len() > 1 {
+                self.query_pages
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let mut res = self.inner.try_read_table_spec(spec, req)?;
+            if let (Some(ver), Some(StoreReadResult::TableRow(Some(row)))) =
+                (*self.version_override.lock().unwrap(), &mut res)
+            {
+                row.version = ver;
+            }
+            Ok(res)
+        }
+        fn subscribe(
+            &self,
+            h: &[impromptu_core::state::Handle],
+        ) -> impromptu_core::state::StoreSubscription {
+            self.inner.subscribe(h)
+        }
+        fn subscribe_all(&self) -> impromptu_core::state::StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    #[test]
+    fn find_member_paginates_stops_at_two_matches_and_checks_binding_classification() {
+        let be = CountingBackend::new();
+        be.inner
+            .ensure_table_spec(&full_store_members_table_spec())
+            .unwrap();
+        let iss = "https://idp.example.com";
+        be.put_member("human:a1", "member", "revoked", Some(iss), Some("dup-sub"));
+        be.put_member("human:a2", "member", "active", Some("https://idp.example.com/"), Some("dup-sub"));
+        be.put_member("human:a3", "member", "active", Some("/"), Some("dup-sub"));
+        be.put_member("human:a4", "member", "active", Some("https://IDP.example.com"), Some("sub-a5"));
+        be.put_member("human:a5", "member", "active", Some(iss), Some("sub-a5"));
+        be.put_member("human:a6", "member", "active", Some(iss), Some("dup-sub"));
+
+        // With page_size = 2, two matches on page 1 stop immediately without reading page 2.
+        be.query_pages.store(0, std::sync::atomic::Ordering::SeqCst);
+        let err = find_member_by_subject(be.as_ref(), iss, "dup-sub", 2).unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(be.query_pages.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Unique match on page 3 ignores case-different issuer on a4 and resolves human:a5.
+        be.query_pages.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (populated, found) = find_member_by_subject(be.as_ref(), iss, "sub-a5", 2).unwrap();
+        assert!(populated);
+        assert_eq!(found.unwrap().as_str(), "human:a5");
+        assert!(be.query_pages.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+        // Stored "/" and control-char bindings classify as Malformed; missing/Null as Unbound.
+        let mk = |i: Option<SqlVal>, s: Option<SqlVal>| {
+            let mut columns = std::collections::BTreeMap::new();
+            if let Some(v) = i {
+                columns.insert("external_iss".into(), v);
+            }
+            if let Some(v) = s {
+                columns.insert("external_sub".into(), v);
+            }
+            RowData {
+                columns,
+                version: Some(1),
+                updated_at: Some(0),
+            }
+        };
+        assert_eq!(classify_external_binding(&mk(None, None)), ExternalBinding::Unbound);
+        assert_eq!(
+            classify_external_binding(&mk(Some(SqlVal::Null), None)),
+            ExternalBinding::Unbound
+        );
+        assert_eq!(
+            classify_external_binding(&mk(
+                Some(SqlVal::Text("/".into())),
+                Some(SqlVal::Text("sub".into()))
+            )),
+            ExternalBinding::Malformed
+        );
+        assert_eq!(
+            classify_external_binding(&mk(
+                Some(SqlVal::Text(iss.into())),
+                Some(SqlVal::Text("sub\n1".into()))
+            )),
+            ExternalBinding::Malformed
+        );
+    }
+
+    #[test]
+    fn resolve_and_bind_retries_cas_bumps_acl_epoch_rejects_zero_version_and_serializes_threads() {
+        let be = CountingBackend::new();
+        be.inner
+            .ensure_table_spec(&full_store_members_table_spec())
+            .unwrap();
+        be.put_member("human:alice", "owner", "active", None, None);
+        be.put_member("human:bob", "member", "active", None, None);
+        let store = Store::from_backend(Arc::clone(&be) as Arc<dyn StoreBackend>);
+        let sse = Arc::new(SseHub::new(16, 16));
+        let rt = Arc::new(
+            OidcRuntime::new(
+                OidcAuthConfig::default(),
+                String::new(),
+                String::new(),
+                Arc::new(DigestTokenAuthBackend::new("inst_oidc_bind_unit")),
+            )
+            .unwrap(),
+        );
+        let iss = "https://idp.example.com";
+        let alice_sub = VerifiedOidcSubject {
+            iss: iss.into(),
+            sub: "sub-alice-1".into(),
+            candidate: Ok(Principal::parse("human:alice").unwrap()),
+        };
+
+        // Version 0 and None fail closed (500) with 0 commits.
+        for bad_ver in [None, Some(0)] {
+            *be.version_override.lock().unwrap() = Some(bad_ver);
+            let err = rt
+                .resolve_and_bind_member(&OidcResolveParams {
+                    store: &store,
+                    sse_hub: &sse,
+                    server_multi_user: true,
+                    read_only: false,
+                    subject: &alice_sub,
+                    device_scope: DeviceScope::Full,
+                    transport: AuthTransport::Cookie,
+                    expected_principal: None,
+                    require_bound: false,
+                    page_size: 1,
+                })
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        *be.version_override.lock().unwrap() = None;
+        assert_eq!(be.commit_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3 transient PreconditionFailed errors succeed on the 4th attempt and bump acl_epoch once;
+        // flows, mobile_codes, and sessions remain unlocked while bind_lock is held.
+        let rt_probe = Arc::clone(&rt);
+        *be.on_commit.lock().unwrap() = Some(Box::new(move || {
+            assert!(rt_probe.bind_lock.try_lock().is_err());
+            assert!(rt_probe.flows.try_lock().is_ok());
+            assert!(rt_probe.mobile_codes.try_lock().is_ok());
+            let _ = rt_probe.sessions.active_principals();
+        }));
+        be.fail_commits.store(3, std::sync::atomic::Ordering::SeqCst);
+        let epoch0 = sse.acl_epoch();
+        let resolved = rt
+            .resolve_and_bind_member(&OidcResolveParams {
+                store: &store,
+                sse_hub: &sse,
+                server_multi_user: true,
+                read_only: false,
+                subject: &alice_sub,
+                device_scope: DeviceScope::Full,
+                transport: AuthTransport::Cookie,
+                expected_principal: None,
+                require_bound: false,
+                page_size: 1,
+            })
+            .unwrap();
+        assert!(resolved.bound);
+        assert_eq!(resolved.identity.principal.as_str(), "human:alice");
+        assert_eq!(be.commit_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(sse.acl_epoch(), epoch0 + 1);
+
+        // Concurrent threads racing to bind the same (iss, sub) to human:bob commit only once.
+        be.commit_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (rt_c, store_c, sse_c, bar_c) = (
+                    Arc::clone(&rt),
+                    store.clone(),
+                    Arc::clone(&sse),
+                    Arc::clone(&barrier),
+                );
+                std::thread::spawn(move || {
+                    let subj = VerifiedOidcSubject {
+                        iss: iss.into(),
+                        sub: "sub-bob-1".into(),
+                        candidate: Ok(Principal::parse("human:bob").unwrap()),
+                    };
+                    bar_c.wait();
+                    rt_c.resolve_and_bind_member(&OidcResolveParams {
+                        store: &store_c,
+                        sse_hub: &sse_c,
+                        server_multi_user: true,
+                        read_only: false,
+                        subject: &subj,
+                        device_scope: DeviceScope::Full,
+                        transport: AuthTransport::Bearer,
+                        expected_principal: None,
+                        require_bound: false,
+                        page_size: 1,
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            let r = h.join().unwrap();
+            assert!(r.bound);
+            assert_eq!(r.identity.principal.as_str(), "human:bob");
+        }
+        assert_eq!(be.commit_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(sse.acl_epoch(), epoch0 + 2);
     }
 }

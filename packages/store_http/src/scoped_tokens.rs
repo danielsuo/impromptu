@@ -8,7 +8,7 @@ mod revocation;
 pub(crate) use revocation::{
     full_store_members_table_spec, handle_revoke_member, node_has_revocation_tag,
     parse_member_status, read_live_node, require_active_owner_or_admin,
-    sync_revoked_members_after_commit,
+    sync_revoked_members_after_commit, visit_store_members_pages, STORE_MEMBERS_PAGE_SIZE,
 };
 
 use crate::auth::{
