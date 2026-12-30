@@ -1198,10 +1198,12 @@ if [[ -n "${REAL_IMP}" && -x "${REAL_IMP}" ]]; then
     [[ -n "${tp}" ]] && ln -sf "${tp}" "${MIN_BIN}/${t}"
   done
 
-  # Pick an unused ephemeral loopback port so `imp up --tailscale` never collides with any host service.
+  # Pick an unused ephemeral port free on both 0.0.0.0 and 127.0.0.1 so `imp up --service`
+  # (which probes the default 0.0.0.0 bind when device_auth = true) and `imp up --tailscale`
+  # do not collide with host sockets bound on non-loopback interfaces.
   ADDON_PORT="8787"
   if command -v python3 >/dev/null 2>&1; then
-    ADDON_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+    ADDON_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("0.0.0.0",0)); print(s.getsockname()[1]); s.close()')"
   fi
 
   # 7a. --with-tailscale with tailscale missing fails with actionable download + tailscale up hint.
@@ -1213,7 +1215,7 @@ if [[ -n "${REAL_IMP}" && -x "${REAL_IMP}" ]]; then
   assert_contains "missing tailscale url" "https://tailscale.com/download/" "${out}"
   assert_contains "missing tailscale up" "tailscale up" "${out}"
 
-  # 7b. --with-tailscale with logged-out tailscale fails gracefully without calling serve.
+  # 7b. --with-tailscale with logged-out tailscale fails gracefully without calling up or serve.
   ORDER_LOG="${TMP_ROOT}/addon_order.log"
   cat > "${ADDON_BIN}/tailscale" <<EOF
 #!/bin/sh
@@ -1248,7 +1250,7 @@ EOF
     "${SCRIPTS_INSTALL}" --with-tailscale --port "${ADDON_PORT}" --yes 2>&1)" || rc=$?
   [[ "${rc}" -ne 0 ]] || fail "--with-tailscale must fail when logged out"
   assert_contains "logged out hint" "tailscale up" "${out}"
-  [[ ! -e "${TS_LOG}" ]] || fail "must not call tailscale serve when logged out"
+  [[ ! -e "${TS_LOG}" ]] || fail "must not call tailscale up or serve when logged out (got: $(cat "${TS_LOG}"))"
 
   # 7c. Combined --with-service --with-tailscale --port <free> --yes hardens config.toml (0600,
   #     auth_token, device_auth, public_url, trusted_proxies) BEFORE starting the daemon, never
@@ -1258,12 +1260,12 @@ EOF
     IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
     "${SCRIPTS_INSTALL}" --with-service --with-tailscale --port "${ADDON_PORT}" --yes 2>&1)"
   assert_contains "prints tailscale https url" "https://homebox.tail42.ts.net" "${out}"
-  assert_contains "tailscale serve invoked" "serve --bg --https=443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
+  assert_eq "tailscale serve invoked once" "serve --bg --https=443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
   ADDON_CFG="${ADDON_HOME}/.config/impromptu/config.toml"
   addon_cfg_body="$(cat "${ADDON_CFG}")"
   addon_mode="$(stat -c '%a' "${ADDON_CFG}" 2>/dev/null || stat -f '%Lp' "${ADDON_CFG}")"
   assert_eq "hardened config mode" "600" "${addon_mode}"
-  assert_contains "hardened bind loopback" 'bind = "127.0.0.1"' "${addon_cfg_body}"
+  assert_eq "starter config omits explicit bind key" "" "$(grep -E '^[[:space:]]*bind[[:space:]]*=' "${ADDON_CFG}" || true)"
   assert_contains "hardened device_auth" "device_auth = true" "${addon_cfg_body}"
   assert_contains "hardened public_url" 'public_url = "https://homebox.tail42.ts.net"' "${addon_cfg_body}"
   assert_contains "hardened trusted_proxies" 'trusted_proxies = ["127.0.0.1/32", "::1/128"]' "${addon_cfg_body}"
@@ -1278,31 +1280,38 @@ EOF
     assert_eq "unit ExecStart runs supervised triad on configured port" "${expected_exec_start}" "$(grep '^ExecStart=' "${UNIT}" || true)"
     assert_not_contains "unit omits legacy ui subcommand" " ui --config " "${unit_body}"
     assert_not_contains "unit omits removed --bind flag" "--bind " "${unit_body}"
+    assert_not_contains "unit omits transient IMP_NO_TAILSCALE" "IMP_NO_TAILSCALE" "${unit_body}"
     assert_contains "systemctl enable --now" "--user enable --now impromptu.service" "$(cat "${SYS_LOG}")"
     first_call="$(head -n 1 "${ORDER_LOG}")"
     assert_contains "tailscale hardening runs before systemctl enable" "tailscale:serve" "${first_call}"
+    cp "${UNIT}" "${TMP_ROOT}/addon_unit.ref"
   fi
 
-  # Re-run WITHOUT --port preserves existing config.toml [ui].port and auth_token.
+  # Re-run WITHOUT --port restarts the active unchanged service while preserving
+  # existing config.toml [ui].port, unit contents, and auth_token.
   : > "${TS_LOG}"
   out2="$(env -i HOME="${ADDON_HOME}" PATH="${ADDON_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
     IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
     "${SCRIPTS_INSTALL}" --with-service --with-tailscale --yes 2>&1)"
-  assert_contains "idempotent service re-run" "already up-to-date" "${out2}"
+  assert_contains "active service re-run restarts" "restarted" "${out2}"
+  assert_not_contains "unchanged unit not marked installed/updated" "installed/updated" "${out2}"
   assert_contains "idempotent tailscale url" "https://homebox.tail42.ts.net" "${out2}"
-  assert_contains "inherits configured port" "serve --bg --https=443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
+  assert_eq "inherits configured port once" "serve --bg --https=443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
   assert_eq "auth_token preserved on re-run" "${addon_tok}" "$(sed -n 's/^auth_token = "\([0-9a-f]\{64\}\)"$/\1/p' "${ADDON_CFG}")"
   assert_not_contains "re-run output never leaks auth_token" "${addon_tok}" "${out2}"
   if [[ "$(uname -s)" == "Linux" ]]; then
     assert_eq "unit ExecStart preserved on re-run" "${expected_exec_start}" "$(grep '^ExecStart=' "${UNIT}" || true)"
+    cmp -s "${TMP_ROOT}/addon_unit.ref" "${UNIT}" || fail "service unit must remain byte-identical on unchanged re-run"
   fi
 
-  # 7d. --https-port 8443 + --pair --yes forwards --https-port 8443 and never blocks non-TTY/--yes.
+  # 7d. --https-port 8443 + --pair --yes forwards --https-port 8443 once (without
+  #     `imp up --service` re-running auto-discovery on :443) and never blocks non-TTY/--yes.
   : > "${TS_LOG}"
   out3="$(env -i HOME="${ADDON_HOME}" PATH="${ADDON_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
     IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
     "${SCRIPTS_INSTALL}" --with-service --with-tailscale --https-port 8443 --pair --yes 2>&1)"
-  assert_contains "forwards --https-port 8443" "serve --bg --https=8443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
+  assert_eq "forwards --https-port 8443 without :443 override" \
+    "serve --bg --https=8443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
   assert_contains "prints :8443 url" "https://homebox.tail42.ts.net:8443" "${out3}"
   assert_contains "skips interactive pair on --yes" "Skipping interactive 'imp pair'" "${out3}"
   assert_contains "converges public_url to :8443" 'public_url = "https://homebox.tail42.ts.net:8443"' "$(cat "${ADDON_CFG}")"
@@ -1496,16 +1505,40 @@ EOF
   [[ "${rc}" -ne 0 ]] || fail "--tailscale must fail when HTTPS certs are disabled"
   assert_contains "https disabled admin link" "https://login.tailscale.com/admin/dns" "${out}"
 
-  # 8f. Logged-out (NeedsLogin): non-interactive hint, --tailscale-authkey-file, and TAILSCALE_AUTHKEY env.
-  : > "${TS5_LOG}"
+  # 8f. Logged-out/stopped (NeedsLogin, NoState, Stopped): non-interactive hint (with safe AuthURL
+  #     only and zero up/serve calls), --tailscale-authkey-file, and TAILSCALE_AUTHKEY env.
+  expected_up_cmd="tailscale up"
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    expected_up_cmd="sudo tailscale up"
+  fi
+  for ts_lo_state in NeedsLogin NoState Stopped; do
+    : > "${TS5_LOG}"
+    printf '{"BackendState":"%s","AuthURL":"https://login.tailscale.com/a/abc123"}\n' "${ts_lo_state}" > "${TS5_STATE}"
+    rc=0
+    out="$(env -i HOME="${TS5_HOME}" PATH="${TS5_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
+      IMP_RELEASE_BASE_URL="file://${TS5_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+      "${SCRIPTS_INSTALL}" --tailscale --ui-port "${ADDON_PORT}" --yes 2>&1)" || rc=$?
+    [[ "${rc}" -ne 0 ]] || fail "--tailscale must fail when ${ts_lo_state} non-interactively"
+    assert_contains "${ts_lo_state} hints OS tailscale up" "${expected_up_cmd}" "${out}"
+    assert_contains "${ts_lo_state} surfaces https AuthURL" "AuthURL: https://login.tailscale.com/a/abc123" "${out}"
+    assert_contains "${ts_lo_state} hints authkey file" "--tailscale-authkey-file" "${out}"
+    assert_contains "${ts_lo_state} hints TAILSCALE_AUTHKEY" "TAILSCALE_AUTHKEY" "${out}"
+    assert_eq "${ts_lo_state} makes zero up/serve calls" "" "$(cat "${TS5_LOG}")"
+  done
+  for bad_auth_url in "http://login.example.invalid/a/1" "https://login.example.invalid/a bad" $'https://login.example.invalid/a\033[31m'; do
+    : > "${TS5_LOG}"
+    printf '{"BackendState":"NeedsLogin","AuthURL":"%s"}\n' "${bad_auth_url}" > "${TS5_STATE}"
+    rc=0
+    out="$(env -i HOME="${TS5_HOME}" PATH="${TS5_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
+      IMP_RELEASE_BASE_URL="file://${TS5_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+      "${SCRIPTS_INSTALL}" --tailscale --ui-port "${ADDON_PORT}" --yes 2>&1)" || rc=$?
+    [[ "${rc}" -ne 0 ]] || fail "--tailscale must fail when NeedsLogin with unsafe AuthURL"
+    assert_not_contains "unsafe AuthURL omitted" "AuthURL:" "${out}"
+    assert_not_contains "unsafe AuthURL host omitted" "login.example.invalid" "${out}"
+    assert_eq "unsafe AuthURL makes zero up/serve calls" "" "$(cat "${TS5_LOG}")"
+  done
+  assert_eq "logged-out non-interactive tmp cleaned" "" "$(ls -A "${CORE_TMP}")"
   printf '{"BackendState":"NeedsLogin"}\n' > "${TS5_STATE}"
-  rc=0
-  out="$(env -i HOME="${TS5_HOME}" PATH="${TS5_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
-    IMP_RELEASE_BASE_URL="file://${TS5_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
-    "${SCRIPTS_INSTALL}" --tailscale --ui-port "${ADDON_PORT}" --yes 2>&1)" || rc=$?
-  [[ "${rc}" -ne 0 ]] || fail "--tailscale must fail when logged out non-interactively"
-  assert_contains "logged-out hints authkey file" "--tailscale-authkey-file" "${out}"
-  assert_eq "logged-out makes zero up/serve calls" "" "$(cat "${TS5_LOG}")"
 
   TS5_KEY_FILE="${TMP_ROOT}/ts5.key"
   TS5_SECRET_FILE="tskey-auth-file-secret-111"
@@ -1636,9 +1669,13 @@ exit 0
 EOF
   chmod 0755 "${TSA_BIN}/tailscale"
 
-  # 9a. --no-tailscale, IMP_NO_TAILSCALE=1, and --no-setup skip Running Tailscale completely (0 calls).
+  # 9a. --no-tailscale, IMP_NO_TAILSCALE=1, and --no-setup skip Running Tailscale completely (0 calls),
+  #     including when paired with --with-service (where `imp up --service` must not re-probe).
+  printf '#!/bin/sh\nexit 0\n' > "${TSA_BIN}/systemctl"
+  printf '#!/bin/sh\nexit 0\n' > "${TSA_BIN}/launchctl"
+  chmod 0755 "${TSA_BIN}/systemctl" "${TSA_BIN}/launchctl"
   printf '{"BackendState":"Running","Self":{"DNSName":"box.tail99.ts.net."}}\n' > "${TSA_STATE}"
-  for opt_case in "flag" "env" "no_setup"; do
+  for opt_case in "flag" "env" "no_setup" "svc_no_tailscale" "svc_no_setup"; do
     : > "${TSA_ALL_LOG}"
     : > "${TSA_LOG}"
     case "${opt_case}" in
@@ -1657,6 +1694,16 @@ EOF
         out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
           IMP_RELEASE_BASE_URL="file://${TS5_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
           "${SCRIPTS_INSTALL}" --no-setup --ui-port "${ADDON_PORT}" --yes 2>&1)"
+        ;;
+      svc_no_tailscale)
+        out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
+          IMP_RELEASE_BASE_URL="file://${TS5_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+          "${SCRIPTS_INSTALL}" --with-service --no-tailscale --ui-port "${ADDON_PORT}" --yes 2>&1)"
+        ;;
+      svc_no_setup)
+        out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
+          IMP_RELEASE_BASE_URL="file://${TS5_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+          "${SCRIPTS_INSTALL}" --with-service --no-setup --ui-port "${ADDON_PORT}" --yes 2>&1)"
         ;;
     esac
     assert_eq "auto skip (${opt_case}) makes zero tailscale calls" "" "$(cat "${TSA_ALL_LOG}")"
@@ -1875,6 +1922,22 @@ PY
   assert_contains "auto macOS app fallback prints url" "https://box.tail99.ts.net" "${out}"
   assert_contains "auto macOS app fallback prints QR hint" "run 'imp pair' to show a pairing QR code" "${out}"
   assert_eq "auto macOS app fallback cleans temp dir" "" "$(ls -A "${CORE_TMP}")"
+  # Non-interactive explicit --tailscale via macOS Tailscale.app shim fails fast without sudo
+  # and removes the transient shim/temp dir.
+  : > "${TSA_LOG}"
+  printf '{"BackendState":"NeedsLogin"}\n' > "${TSA_STATE}"
+  rc=0
+  out="$(env -i HOME="${TSA_MAC_HOME}" XDG_CONFIG_HOME="${TSA_MAC_HOME}/.config" \
+    PATH="${MAC_SHIM}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
+    IMP_RELEASE_BASE_URL="file://${TSA_MAC_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+    IMP_TAILSCALE_APP_CLI="${TSA_MAC_APP_DIR}/Tailscale" \
+    "${SCRIPTS_INSTALL}" --tailscale --ui-port "${ADDON_PORT}" --yes 2>&1)" || rc=$?
+  [[ "${rc}" -ne 0 ]] || fail "macOS app fallback --tailscale must fail when NeedsLogin non-interactively"
+  assert_contains "macOS NeedsLogin hints tailscale up" "tailscale up" "${out}"
+  assert_not_contains "macOS NeedsLogin omits sudo" "sudo tailscale up" "${out}"
+  assert_contains "macOS NeedsLogin hints authkey file" "--tailscale-authkey-file" "${out}"
+  assert_eq "macOS NeedsLogin makes zero up/serve calls" "" "$(cat "${TSA_LOG}")"
+  assert_eq "macOS NeedsLogin cleans temp dir" "" "$(ls -A "${CORE_TMP}")"
   pass "default Tailscale auto-discovery (Running/idempotent, busy :443, DNS/HTTPS, Funnel, --no-tailscale, silent skip, timeout, macOS app CLI)"
 elif [[ -n "${TEST_SRCDIR:-}" ]]; then
   fail "expected compiled imp binary at ${ROOT}/imp/imp inside hermetic test runfiles"

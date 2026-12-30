@@ -2785,22 +2785,26 @@ probe_tailscale_status_json() {
 
 # Probes PATH `tailscale` and (on macOS) the bundled Tailscale.app CLI, choosing
 # whichever reports BackendState=Running (else the first reachable daemon, else
-# the first installed candidate). Sets ct_path_bin, ct_ts_bin, and ct_state.
+# the first installed candidate). Sets ct_path_bin, ct_ts_bin, ct_state, and
+# ct_auth_url.
 select_tailscale_bin_and_state() {
   stb_bounded="$1"
   stb_json="${IMP_TMP_DIR}/ts_status.json"
   ct_path_bin=""
   ct_ts_bin=""
   ct_state=""
+  ct_auth_url=""
   if has_cmd tailscale; then
     ct_path_bin="$(command -v tailscale)"
     ct_ts_bin="${ct_path_bin}"
     if [ "${stb_bounded}" = "1" ]; then
       if probe_tailscale_status_json "${ct_path_bin}" "${stb_json}"; then
         ct_state="$(json_extract_string_field "${stb_json}" "BackendState")"
+        ct_auth_url="$(json_extract_string_field "${stb_json}" "AuthURL")"
       fi
     elif "${ct_path_bin}" status --json >"${stb_json}" 2>/dev/null; then
       ct_state="$(json_extract_string_field "${stb_json}" "BackendState")"
+      ct_auth_url="$(json_extract_string_field "${stb_json}" "AuthURL")"
     fi
     rm -f "${stb_json}"
   fi
@@ -2808,20 +2812,38 @@ select_tailscale_bin_and_state() {
     stb_app="$(resolve_tailscale_app_cli || true)"
     if [ -n "${stb_app}" ] && [ "${stb_app}" != "${ct_path_bin}" ]; then
       stb_app_state=""
+      stb_app_auth_url=""
       if [ "${stb_bounded}" = "1" ]; then
         if probe_tailscale_status_json "${stb_app}" "${stb_json}"; then
           stb_app_state="$(json_extract_string_field "${stb_json}" "BackendState")"
+          stb_app_auth_url="$(json_extract_string_field "${stb_json}" "AuthURL")"
         fi
       elif "${stb_app}" status --json >"${stb_json}" 2>/dev/null; then
         stb_app_state="$(json_extract_string_field "${stb_json}" "BackendState")"
+        stb_app_auth_url="$(json_extract_string_field "${stb_json}" "AuthURL")"
       fi
       rm -f "${stb_json}"
       if [ "${stb_app_state}" = "Running" ] || [ -z "${ct_ts_bin}" ] \
         || { [ -z "${ct_state}" ] && [ -n "${stb_app_state}" ]; }; then
         ct_ts_bin="${stb_app}"
         ct_state="${stb_app_state}"
+        ct_auth_url="${stb_app_auth_url}"
       fi
     fi
+  fi
+}
+
+# Prints a safe, non-empty https:// AuthURL (<= 2048 bytes, single-line
+# printable ASCII URL characters only, no whitespace or control bytes) or nothing.
+clean_tailscale_auth_url() {
+  ctau_raw="$1"
+  [ "${#ctau_raw}" -le 2048 ] || return 0
+  case "${ctau_raw}" in
+    *'
+'*) return 0 ;;
+  esac
+  if printf '%s\n' "${ctau_raw}" | LC_ALL=C grep -Eq '^https://[A-Za-z0-9][A-Za-z0-9._~:/?#@!$&'\''()*+,;=%-]*$'; then
+    printf '%s\n' "${ctau_raw}"
   fi
 }
 
@@ -2853,6 +2875,7 @@ configure_tailscale() {
   ct_path_bin=""
   ct_ts_bin=""
   ct_state=""
+  ct_auth_url=""
   if [ "${ct_auto}" = "1" ]; then
     # Auto-discovery: bounded read-only probe only. Never install, prompt, or
     # run `tailscale up`, and skip silently unless BackendState is Running.
@@ -2966,6 +2989,27 @@ configure_tailscale() {
             fi
             die "tailscale up failed (exit ${ct_up_rc}). Run 'tailscale up', then re-run 'imp up --tailscale'."
           fi
+        else
+          # Fail fast without delegating to `imp up --tailscale`, which auto-runs
+          # `tailscale up` on NeedsLogin/Stopped even without a TTY or auth key.
+          if [ -n "${ct_ts_shim_dir}" ]; then
+            rm -rf "${ct_ts_shim_dir}"
+            ct_ts_shim_dir=""
+          fi
+          ct_up_cmd="tailscale up"
+          if [ "${IMP_OS}" = "linux" ]; then
+            ct_up_cmd="sudo tailscale up"
+          fi
+          ct_auth_suffix=""
+          ct_safe_auth_url="$(clean_tailscale_auth_url "${ct_auth_url}")"
+          if [ -n "${ct_safe_auth_url}" ]; then
+            ct_auth_suffix=" (AuthURL: ${ct_safe_auth_url})"
+          fi
+          warn "For non-interactive login, re-run with --tailscale-authkey-file <PATH> or TAILSCALE_AUTHKEY (never pass raw keys as CLI flags)."
+          if [ "${ct_state}" = "Stopped" ]; then
+            die "Tailscale is currently stopped. Run '${ct_up_cmd}' to connect${ct_auth_suffix}, then re-run 'imp up --tailscale'."
+          fi
+          die "Tailscale is installed but not logged in (state: ${ct_state}). Run '${ct_up_cmd}' to authenticate${ct_auth_suffix}, then re-run 'imp up --tailscale'."
         fi
         ;;
     esac
@@ -3473,10 +3517,15 @@ main() {
     if ! supports_imp_setup "${m_imp_bin}"; then
       die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp up --service'; install a newer release or re-run with --head or --from-source."
     fi
+    # Tailscale was already configured (or explicitly skipped) above; suppress
+    # `imp up --service`'s own auto-discovery via env (compatible with older
+    # pinned releases lacking `--no-tailscale`, and not written to the unit) so
+    # it neither overrides a custom --https-port with :443 nor bypasses
+    # --no-tailscale / --no-setup.
     if [ "${m_port_set}" = "1" ]; then
-      "${m_imp_bin}" up --service --port "${m_port}"
+      IMP_NO_TAILSCALE=1 "${m_imp_bin}" up --service --port "${m_port}"
     else
-      "${m_imp_bin}" up --service
+      IMP_NO_TAILSCALE=1 "${m_imp_bin}" up --service
     fi
   fi
 
