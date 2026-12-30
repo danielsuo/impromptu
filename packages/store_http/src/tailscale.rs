@@ -1044,7 +1044,8 @@ pub struct DiscoveredTailscaleSockets {
     pub permission_denied: Option<PathBuf>,
 }
 
-fn current_euid() -> u32 {
+/// Returns the current process effective UID on Unix, or `0` on non-Unix platforms.
+pub fn current_euid() -> u32 {
     #[cfg(unix)]
     {
         nix::unistd::geteuid().as_raw()

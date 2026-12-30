@@ -138,6 +138,7 @@ pub use scopes::{
 };
 pub use server::{StoreHttpHandle, StoreHttpServer, StoreHttpServerBuilder, StoreHttpUnixHandle};
 pub use sse::{classify_resync_reason, parse_last_event_id, ResyncReason, RingSlice, SseEventRing};
+pub use tailscale::current_euid;
 pub use tailscale::{
     build_web_pair_url, classify_running_with_serve, default_tailscale_socket_paths,
     discover_tailscale_sockets, is_tailscale_daemon_unreachable, is_tailscale_permission_error,

@@ -563,14 +563,7 @@ pub(crate) struct ExistingConfigHints {
 }
 
 fn detect_euid() -> u32 {
-    #[cfg(unix)]
-    {
-        nix::unistd::geteuid().as_raw()
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
+    impromptu_store_http::current_euid()
 }
 
 fn validate_port(port: u16) -> Result<u16, String> {
