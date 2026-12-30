@@ -1246,8 +1246,64 @@ fn sync_file_if_changed(path: &Path, content: &str) -> Result<(bool, bool), Stri
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceActivation {
+    /// Start if stopped; restart only when an existing unit/plist changed on disk.
+    RestartOnUnitChange,
+    /// Start cleanly after a prior stop without double-restarting, while still forcing
+    /// a restart/re-bootstrap if the service manager reports the unit still active/loaded.
+    #[cfg(all(feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    RestartIfStillActive,
+}
+
+fn is_systemd_unit_active(env: &SetupEnv, systemctl: &Path, service_name: &str) -> bool {
+    env.command(systemctl)
+        .args(["--user", "is-active", service_name])
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                || matches!(
+                    String::from_utf8_lossy(&o.stdout).trim(),
+                    "active" | "activating" | "reloading"
+                )
+        })
+}
+
+#[cfg(all(feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub(crate) fn has_service_manager(env: &SetupEnv) -> bool {
+    let bin = match env.platform {
+        ServicePlatform::Linux => "systemctl",
+        ServicePlatform::MacOs => "launchctl",
+    };
+    env.find_executable(bin).is_some()
+}
+
 pub fn setup_service(env: &SetupEnv, opts: &ServiceOpts) -> Result<ServiceReport, String> {
-    setup_service_with_args(env, ServiceRole::Triad, opts, None, None)
+    setup_service_with_args(
+        env,
+        ServiceRole::Triad,
+        opts,
+        None,
+        None,
+        ServiceActivation::RestartOnUnitChange,
+    )
+}
+
+/// Installs/updates the triad user service for `imp up --service`, starting it cleanly
+/// after a prior stop or restarting/re-bootstrapping it if still reported active/loaded.
+#[cfg(all(feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub(crate) fn setup_service_restart(
+    env: &SetupEnv,
+    opts: &ServiceOpts,
+) -> Result<ServiceReport, String> {
+    setup_service_with_args(
+        env,
+        ServiceRole::Triad,
+        opts,
+        None,
+        None,
+        ServiceActivation::RestartIfStillActive,
+    )
 }
 
 /// Installs/updates and starts a dedicated OS user background service for a standalone
@@ -1259,7 +1315,14 @@ pub fn setup_service_for_role(
     program_args: &[String],
     listen_label: String,
 ) -> Result<ServiceReport, String> {
-    setup_service_with_args(env, role, opts, Some(program_args), Some(listen_label))
+    setup_service_with_args(
+        env,
+        role,
+        opts,
+        Some(program_args),
+        Some(listen_label),
+        ServiceActivation::RestartOnUnitChange,
+    )
 }
 
 fn setup_service_with_args(
@@ -1268,6 +1331,7 @@ fn setup_service_with_args(
     opts: &ServiceOpts,
     custom_args: Option<&[String]>,
     custom_listen: Option<String>,
+    activation: ServiceActivation,
 ) -> Result<ServiceReport, String> {
     let home = env.require_home("user service directory")?.to_path_buf();
     let imp_bin = resolve_imp_binary(env, opts.imp_bin.as_deref(), opts.dry_run)?;
@@ -1346,9 +1410,20 @@ fn setup_service_with_args(
             })?;
             run_checked(env, &systemctl, &["--user", "daemon-reload"], &manual)?;
             commands.push("systemctl --user daemon-reload".to_string());
+            let need_restart = match activation {
+                ServiceActivation::RestartOnUnitChange => existed && unit_changed,
+                #[cfg(all(
+                    feature = "pkg-postgres-store",
+                    feature = "pkg-services",
+                    feature = "pkg-swarm",
+                ))]
+                ServiceActivation::RestartIfStillActive => {
+                    existed && is_systemd_unit_active(env, &systemctl, &service_name)
+                }
+            };
             run_checked(env, &systemctl, &["--user", "enable", "--now", &service_name], &manual)?;
             commands.push(format!("systemctl --user enable --now {service_name}"));
-            if existed && unit_changed {
+            if need_restart {
                 run_checked(env, &systemctl, &["--user", "restart", &service_name], &manual)?;
                 commands.push(format!("systemctl --user restart {service_name}"));
             }
@@ -1369,7 +1444,8 @@ fn setup_service_with_args(
                 .args(["print", &service_target])
                 .output()
                 .is_ok_and(|o| o.status.success());
-            if already_loaded && unit_changed {
+            let force_reload = activation != ServiceActivation::RestartOnUnitChange;
+            if already_loaded && (unit_changed || force_reload) {
                 let _ = env.command(&launchctl).args(["bootout", &domain, plist_s]).output();
                 commands.push(format!("launchctl bootout {domain} {plist_s}"));
                 run_checked(env, &launchctl, &["bootstrap", &domain, plist_s], &manual)?;
@@ -1523,6 +1599,12 @@ fn parse_systemd_exec_tokens(line: &str) -> Vec<String> {
         tokens.push(cur);
     }
     tokens
+}
+
+#[cfg(all(feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub(crate) fn unit_configured_port(platform: ServicePlatform, unit_path: &Path) -> Option<u16> {
+    let raw = fs::read_to_string(unit_path).ok()?;
+    parse_unit_bin_and_port(platform, &raw).1
 }
 
 fn parse_unit_bin_and_port(platform: ServicePlatform, raw: &str) -> (Option<PathBuf>, Option<u16>) {
@@ -1753,17 +1835,7 @@ pub fn setup_service_stop_for_role(
                     commands: Vec::new(),
                 });
             };
-            let was_active = env
-                .command(&systemctl)
-                .args(["--user", "is-active", &service_name])
-                .output()
-                .is_ok_and(|o| {
-                    o.status.success()
-                        || matches!(
-                            String::from_utf8_lossy(&o.stdout).trim(),
-                            "active" | "activating" | "reloading"
-                        )
-                });
+            let was_active = is_systemd_unit_active(env, &systemctl, &service_name);
             if !was_active {
                 return Ok(ServiceStopReport {
                     role,
@@ -2262,37 +2334,7 @@ pub async fn run_setup_command(
             }
 
             let report = setup_service(&env, &svc_opts)?;
-            if as_json {
-                return print_json(&report);
-            }
-            if report.dry_run {
-                println!(
-                    "[imp-setup] [dry-run] Service ({}): {}",
-                    report.manager,
-                    report.unit_path.display()
-                );
-                println!("[imp-setup] [dry-run] Listening on: {}", report.listen_url);
-                for cmd_line in &report.commands {
-                    println!("[imp-setup] [dry-run] Would run: {cmd_line}");
-                }
-                print!("\n{}", report.unit_content);
-            } else {
-                let state = if report.unit_changed { "installed/updated" } else { "already up-to-date" };
-                println!(
-                    "[imp-setup] Service {} ({}, {}): {}",
-                    report.service_name,
-                    report.manager,
-                    state,
-                    report.unit_path.display()
-                );
-                println!("[imp-setup] Impromptu UI + SQLite Store listening on {}", report.listen_url);
-                if report.platform == ServicePlatform::Linux {
-                    println!(
-                        "[imp-setup] Tip: on a headless Linux host, run 'loginctl enable-linger \"$USER\"' to keep user services running after logout."
-                    );
-                }
-            }
-            Ok(())
+            print_service_report(&report, as_json, false)
         }
         SetupCommand::Tailscale {
             port,
@@ -2318,6 +2360,50 @@ pub async fn run_setup_command(
             run_tailscale_subcommand(&env, &opts, cfg, store, principal, as_json, ui).await
         }
     }
+}
+
+pub(crate) fn print_service_report(
+    report: &ServiceReport,
+    as_json: bool,
+    restarted: bool,
+) -> Result<(), String> {
+    if as_json {
+        return print_json(report);
+    }
+    if report.dry_run {
+        println!(
+            "[imp-setup] [dry-run] Service ({}): {}",
+            report.manager,
+            report.unit_path.display()
+        );
+        println!("[imp-setup] [dry-run] Listening on: {}", report.listen_url);
+        for cmd_line in &report.commands {
+            println!("[imp-setup] [dry-run] Would run: {cmd_line}");
+        }
+        print!("\n{}", report.unit_content);
+    } else {
+        let state = if report.unit_changed {
+            "installed/updated"
+        } else if restarted {
+            "restarted"
+        } else {
+            "already up-to-date"
+        };
+        println!(
+            "[imp-setup] Service {} ({}, {}): {}",
+            report.service_name,
+            report.manager,
+            state,
+            report.unit_path.display()
+        );
+        println!("[imp-setup] Impromptu UI + SQLite Store listening on {}", report.listen_url);
+        if report.platform == ServicePlatform::Linux {
+            println!(
+                "[imp-setup] Tip: on a headless Linux host, run 'loginctl enable-linger \"$USER\"' to keep user services running after logout."
+            );
+        }
+    }
+    Ok(())
 }
 
 fn format_service_status_badge(

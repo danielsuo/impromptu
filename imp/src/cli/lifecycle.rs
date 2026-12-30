@@ -36,10 +36,10 @@ use std::time::Duration;
     feature = "pkg-swarm",
 ))]
 use super::setup::{
-    run_setup_args, run_setup_command, setup_service, setup_service_stop_for_role,
-    setup_service_uninstall_for_role, setup_tailscale_async, setup_tailscale_off_async,
-    unit_matches_state_dir, ServiceStopReport, ServiceUninstallReport, SetupArgs, SetupCommand,
-    TailscaleOffReport,
+    has_service_manager, print_service_report, run_setup_args, run_setup_command, setup_service,
+    setup_service_restart, setup_service_stop_for_role, setup_service_uninstall_for_role,
+    setup_tailscale_async, setup_tailscale_off_async, unit_configured_port, unit_matches_state_dir,
+    ServiceStopReport, ServiceUninstallReport, SetupArgs, SetupCommand, TailscaleOffReport,
 };
 #[cfg(all(
     feature = "pkg-store",
@@ -49,8 +49,9 @@ use super::setup::{
     feature = "pkg-swarm",
 ))]
 use crate::supervise::{
-    inspect_cli_slot_drift, list_quarantined_slots, send_supervise_request, LeadAgentState,
-    ManagedProcSnapshot, SuperviseLayout, SuperviseRequest, SuperviseRunner, UpArgs,
+    inspect_cli_slot_drift, list_quarantined_slots, remove_stale_supervise_socket,
+    send_supervise_request, LeadAgentState, ManagedProcSnapshot, SuperviseLayout, SuperviseRequest,
+    SuperviseRunner, UpArgs, ENV_SUPERVISE_DETACHED,
 };
 #[cfg(all(
     feature = "pkg-store",
@@ -747,6 +748,28 @@ fn should_auto_enable_tailscale(
     feature = "pkg-services",
     feature = "pkg-swarm",
 ))]
+fn is_detached_supervisor_child() -> bool {
+    std::env::var_os(ENV_SUPERVISE_DETACHED).is_some()
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn should_restart_existing(args: &UpArgs, is_detached_child: bool) -> bool {
+    !args.dry_run && !args.init_only && !args.supervised && !is_detached_child
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
 fn setup_env_with_ui(ui: Option<&dyn crate::UiBackend>) -> Result<SetupEnv, String> {
     let mut env = SetupEnv::from_process()?;
     env.has_env_ui_token |= ui.is_some_and(crate::UiBackend::has_env_auth_token);
@@ -977,6 +1000,8 @@ pub async fn run_up_command(
     }
 
     let https_port = args.https_port.unwrap_or(DEFAULT_HTTPS_PORT);
+    let is_detached_child = is_detached_supervisor_child();
+    let can_restart = should_restart_existing(args, is_detached_child);
     if args.service {
         if args.data_dir.is_some() {
             return Err(
@@ -985,32 +1010,45 @@ pub async fn run_up_command(
             );
         }
         let port = validate_nonzero_port(args.port, "--service")?;
-        if !args.tailscale && !args.dry_run {
-            let env_flags = AutoUpEnvFlags::from_process();
-            let eff_port = port.unwrap_or(super::setup::DEFAULT_LOCAL_PORT);
-            if should_auto_enable_tailscale(args, eff_port, &env_flags) {
-                let env = setup_env_with_ui(ui)?;
-                let resolved_port = SuperviseLayout::resolve(cfg, store, None, port)
-                    .map(|l| l.ui_port)
-                    .unwrap_or(eff_port);
-                if resolved_port != 0 {
-                    let _ = maybe_auto_enable_tailscale(&env, cfg, store, resolved_port, https_port, fmt).await;
-                }
-            }
-        }
-        if (args.tailscale || (args.pair && !args.dry_run)) && as_json {
-            let mut env = SetupEnv::from_process()?;
-            env.has_env_ui_token |= ui.is_some_and(crate::UiBackend::has_env_auth_token);
-            let svc = setup_service(
+        let env = setup_env_with_ui(ui)?;
+        let mut restarted = false;
+        if !args.dry_run {
+            let init = super::setup::setup_init(
                 &env,
-                &ServiceOpts {
+                &super::setup::InitOpts {
                     config: cfg.map(Path::to_path_buf),
                     store: store.map(Path::to_path_buf),
                     port,
-                    imp_bin: None,
-                    dry_run: args.dry_run,
-            },
+                    dry_run: true,
+                },
             )?;
+            if can_restart {
+                restarted =
+                    prepare_restart_for_service(&env, &init, cfg, store, port, fmt).await?;
+            }
+            if !args.tailscale {
+                let env_flags = AutoUpEnvFlags::from_process();
+                if should_auto_enable_tailscale(args, init.port, &env_flags) {
+                    let _ = maybe_auto_enable_tailscale(
+                        &env, cfg, store, init.port, https_port, fmt,
+                    )
+                    .await;
+                }
+            }
+        }
+        let svc_opts = ServiceOpts {
+            config: cfg.map(Path::to_path_buf),
+            store: store.map(Path::to_path_buf),
+            port,
+            imp_bin: None,
+            dry_run: args.dry_run,
+        };
+        let svc = if can_restart {
+            setup_service_restart(&env, &svc_opts)?
+        } else {
+            setup_service(&env, &svc_opts)?
+        };
+        if (args.tailscale || (args.pair && !args.dry_run)) && as_json {
             let mut out = json!({ "ok": true, "service": svc });
             let mut pair_base_url: Option<String> = None;
             let mut should_pair = args.pair && !args.dry_run;
@@ -1059,21 +1097,7 @@ pub async fn run_up_command(
             }
             return style::print_json(&out);
         }
-        run_setup_command(
-            &SetupCommand::Service {
-                port,
-                imp_bin: None,
-                status: false,
-                uninstall: false,
-                dry_run: args.dry_run,
-            },
-            cfg,
-            store,
-            principal,
-            fmt,
-            ui,
-        )
-        .await?;
+        print_service_report(&svc, as_json, restarted)?;
         if args.tailscale {
             run_setup_command(
                 &SetupCommand::Tailscale {
@@ -1116,31 +1140,61 @@ pub async fn run_up_command(
             };
             if !args.dry_run && !args.init_only {
                 let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
-                if probe_supervisor_status(&layout.supervise_sock).await.is_none() {
-                    // Harden `[ui]` auth and configure `tailscale serve` before spawning the
-                    // triad so it boots with the hardened config (and Tailscale errors never
-                    // leave behind a stray detached triad).
-                    let env = setup_env_with_ui(ui)?;
-                    let pre_ts = setup_tailscale_async(
-                        &env,
-                        &TailscaleOpts {
-                            config: cfg.map(Path::to_path_buf),
-                            store: store.map(Path::to_path_buf),
-                            port,
-                            https_port,
-                            pair: false,
-                            force: args.force,
-                            dry_run: false,
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                    let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
-                    runner.detach = true;
-                    if as_json {
-                        let _ = runner.spawn_detached_until_ready()?;
+                let was_live = probe_supervisor_status(&layout.supervise_sock).await.is_some();
+                if can_restart || !was_live {
+                    let _ = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+                    if can_restart {
+                        precheck_ui_port_before_restart(&layout).await?;
                     } else {
-                        runner.run().await?;
+                        ensure_ui_port_available(&layout.ui_bind, layout.ui_port).await?;
+                    }
+                    // Harden `[ui]` auth and configure `tailscale serve` before stopping or
+                    // spawning the triad so it boots with the hardened config (and non-auth
+                    // Tailscale errors neither stop a live supervisor nor leave a stray triad).
+                    let env = setup_env_with_ui(ui)?;
+                    let ts_opts = TailscaleOpts {
+                        config: cfg.map(Path::to_path_buf),
+                        store: store.map(Path::to_path_buf),
+                        port,
+                        https_port,
+                        pair: false,
+                        force: args.force,
+                        dry_run: false,
+                        ..Default::default()
+                    };
+                    let (pre_ts, already_spawned) =
+                        match setup_tailscale_async(&env, &ts_opts).await {
+                            Ok(rep) => (rep, false),
+                            Err(err)
+                                if can_restart
+                                    && err.contains(
+                                        super::setup_tailscale::LIVE_UNAUTH_GATE_MARKER,
+                                    ) =>
+                            {
+                                // Setup hardened config.toml and hit the fail-closed live-auth
+                                // gate on the old UI; restart cleanly onto the hardened config
+                                // and retry once.
+                                let stopped =
+                                    prepare_restart_for_layout(&layout, cfg, store, fmt).await?;
+                                if !stopped {
+                                    return Err(err);
+                                }
+                                spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
+                                if args.pair {
+                                    return run_setup_command(
+                                        &ts_cmd, cfg, store, principal, fmt, ui,
+                                    )
+                                    .await;
+                                }
+                                (setup_tailscale_async(&env, &ts_opts).await?, true)
+                            }
+                            Err(err) => return Err(err),
+                        };
+                    if !already_spawned {
+                        if can_restart {
+                            let _ = prepare_restart_for_layout(&layout, cfg, store, fmt).await?;
+                        }
+                        spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
                     }
                     if args.pair {
                         return run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await;
@@ -1151,8 +1205,8 @@ pub async fn run_up_command(
                     print_tailscale_enabled_summary(&pre_ts, fmt);
                     return Ok(());
                 }
-                // Supervisor is already live: if setup hardened config.toml and hit the
-                // fail-closed running-auth gate, reload the triad once to apply it and retry.
+                // `--supervised` (or detached child) with a live supervisor: never stop or
+                // self-kill; if setup hit the fail-closed running-auth gate, reload once and retry.
                 match run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await {
                     Err(err) if err.contains(super::setup_tailscale::LIVE_UNAUTH_GATE_MARKER) => {
                         let reloaded = send_supervise_request(
@@ -1172,25 +1226,15 @@ pub async fn run_up_command(
         }
         let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
         let already_live = probe_supervisor_status(&layout.supervise_sock).await.is_some();
-        if !already_live && !args.dry_run && !args.init_only {
-            let _ = maybe_prepare_first_run_and_tailscale(
-                args, &layout, cfg, store, https_port, fmt, ui,
-            )
-            .await?;
-            let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
-            runner.detach = true;
-            if as_json {
-                let _ = runner.spawn_detached_until_ready()?;
-            } else {
-                runner.run().await?;
-            }
-        }
         if args.dry_run {
+            let would_restart =
+                already_live && !args.supervised && !args.init_only && !is_detached_child;
             if as_json {
                 return style::print_json(&json!({
                     "ok": true,
                     "dry_run": true,
                     "already_running": already_live,
+                    "would_restart": would_restart,
                     "would_pair": true,
                     "state_dir": layout.state_dir,
                     "ui_port": layout.ui_port,
@@ -1198,11 +1242,24 @@ pub async fn run_up_command(
             }
             let t = style::Theme::stdout();
             println!(
-                "{} imp up --pair (already_running={already_live}, port={})",
+                "{} imp up --pair (already_running={already_live}, would_restart={would_restart}, port={})",
                 t.warn("[dry-run]"),
                 layout.ui_port
             );
             return Ok(());
+        }
+        if !args.init_only && (can_restart || !already_live) {
+            let _ = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+            if can_restart {
+                let _ = prepare_restart_for_layout(&layout, cfg, store, fmt).await?;
+            } else {
+                ensure_ui_port_available(&layout.ui_bind, layout.ui_port).await?;
+            }
+            let _ = maybe_prepare_first_run_and_tailscale(
+                args, &layout, cfg, store, https_port, fmt, ui,
+            )
+            .await?;
+            spawn_detached_for_up(args, cfg, store, fmt, as_json).await?;
         }
         return run_up_pair(cfg, store, principal, fmt, args.non_interactive, ui).await;
     }
@@ -1210,11 +1267,14 @@ pub async fn run_up_command(
     let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
     let already_live = probe_supervisor_status(&runner.layout.supervise_sock).await.is_some();
     if args.dry_run {
+        let would_restart =
+            already_live && !args.supervised && !args.init_only && !is_detached_child;
         if as_json {
             return style::print_json(&json!({
                 "ok": true,
                 "dry_run": true,
                 "already_running": already_live,
+                "would_restart": would_restart,
                 "detach": runner.detach,
                 "supervised": runner.supervised,
                 "state_dir": runner.layout.state_dir,
@@ -1226,7 +1286,7 @@ pub async fn run_up_command(
         }
         let t = style::Theme::stdout();
         println!(
-            "{} imp up: {}:{} (state_dir={}, detach={}, already_running={already_live})",
+            "{} imp up: {}:{} (state_dir={}, detach={}, already_running={already_live}, would_restart={would_restart})",
             t.warn("[dry-run]"),
             runner.layout.ui_bind,
             runner.layout.ui_port,
@@ -1235,7 +1295,12 @@ pub async fn run_up_command(
         );
         return Ok(());
     }
-    if !already_live
+    if can_restart {
+        let _ = prepare_restart_for_layout(&runner.layout, cfg, store, fmt).await?;
+    } else if !already_live {
+        ensure_ui_port_available(&runner.layout.ui_bind, runner.layout.ui_port).await?;
+    }
+    if (can_restart || !already_live)
         && maybe_prepare_first_run_and_tailscale(
             args,
             &runner.layout,
@@ -1250,6 +1315,30 @@ pub async fn run_up_command(
         runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
     }
     runner.run().await
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn spawn_detached_for_up(
+    args: &UpArgs,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    fmt: OutputFormat,
+    as_json: bool,
+) -> Result<(), String> {
+    let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+    runner.detach = true;
+    if as_json {
+        let _ = runner.spawn_detached_until_ready()?;
+        Ok(())
+    } else {
+        runner.run().await
+    }
 }
 
 #[cfg(all(
@@ -1472,6 +1561,561 @@ fn collect_tracked_pids(
     feature = "pkg-services",
     feature = "pkg-swarm",
 ))]
+const SERVICE_STOP_GRACE_WAIT: Duration = Duration::from_secs(5);
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn parse_url_port(url: &str) -> Option<u16> {
+    reqwest::Url::parse(url).ok().and_then(|u| u.port_or_known_default())
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn format_listen_addr(bind: &str, port: u16) -> String {
+    if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{bind}]:{port}")
+    } else {
+        format!("{bind}:{port}")
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn live_status_may_own_port(
+    status: Option<&crate::supervise::SuperviseResponse>,
+    port: u16,
+) -> bool {
+    let Some(st) = status else {
+        return false;
+    };
+    match st.ui_url.as_deref() {
+        Some(url) => parse_url_port(url) == Some(port),
+        // A supervisor still mid-startup may already have bound the UI port before publishing it.
+        None => true,
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn triad_unit_may_own_port(
+    env: Option<&SetupEnv>,
+    state_dir: &Path,
+    match_unit_state_dir: bool,
+    port: u16,
+) -> bool {
+    let Some(env) = env else {
+        return false;
+    };
+    let Ok((_, unit_path)) = resolve_service_unit_path_for_role(env, ServiceRole::Triad) else {
+        return false;
+    };
+    if std::fs::symlink_metadata(&unit_path).is_err() {
+        return false;
+    }
+    if match_unit_state_dir && !unit_matches_state_dir(env.platform, &unit_path, state_dir) {
+        return false;
+    }
+    unit_configured_port(env.platform, &unit_path) == Some(port)
+        && setup_service_stop_for_role(env, ServiceRole::Triad, true)
+            .is_ok_and(|rep| rep.was_active)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn ensure_ui_port_available(bind: &str, port: u16) -> Result<(), String> {
+    if port == 0 {
+        return Ok(());
+    }
+    let listen = format_listen_addr(bind, port);
+    let addrs = crate::resolve_static_bind_addrs(&listen, false).await?;
+    match tokio::net::TcpListener::bind(addrs.as_slice()).await {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Err(format!(
+            "UI port {listen} is already in use by another process (stop it or pass --port <PORT>)"
+        )),
+        Err(e) => Err(format!("failed to probe UI listen address '{listen}': {e}")),
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn print_restart_notice(msg: &str) {
+    let t = style::Theme::stdout();
+    if t.is_human() {
+        println!("{}", t.step_line(msg));
+    } else {
+        println!("{msg}");
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn format_supervisor_restart_notice(pid: Option<u32>) -> String {
+    match pid {
+        Some(p) => format!("Restarting running Impromptu supervisor (pid={p})..."),
+        None => "Restarting running Impromptu supervisor...".to_string(),
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+struct StopSpec<'a> {
+    state_dir: &'a Path,
+    supervise_sock: &'a Path,
+    roles: &'a [ServiceRole],
+    match_unit_state_dir: bool,
+    uninstall_service: bool,
+    dry_run: bool,
+    show_spinner: bool,
+    announce_restart: bool,
+    cfg: Option<&'a Path>,
+    store: Option<&'a Path>,
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+#[derive(Default)]
+struct StopOutcome {
+    services_stopped: Vec<ServiceStopReport>,
+    services_uninstalled: Vec<ServiceUninstallReport>,
+    supervisor_stopped: bool,
+    supervisor_would_stop: bool,
+    supervisor_pid: Option<u32>,
+    stopped_pids: Vec<u32>,
+    port_released: Option<bool>,
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+impl StopOutcome {
+    fn any_stopped(&self) -> bool {
+        self.supervisor_stopped || !self.services_stopped.is_empty()
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn snapshot_live_supervisor(
+    sock: &Path,
+) -> Result<Option<(crate::supervise::SuperviseResponse, Vec<u32>)>, String> {
+    let Some(st) = probe_supervisor_status(sock).await else {
+        return Ok(None);
+    };
+    if st.supervisor_pid == Some(std::process::id()) {
+        return Err("refusing to stop the current supervisor process".to_string());
+    }
+    let ps = probe_supervisor_ps(sock).await;
+    let pids = collect_tracked_pids(&st, ps.as_deref());
+    Ok(Some((st, pids)))
+}
+
+/// Shared clean teardown used by both `imp down` and `imp up` restarts.
+/// Stops matching OS user services first (so `systemd`/`launchd` will not respawn the
+/// supervisor), waits for tracked PIDs, `supervise.sock`, and the UI port to release,
+/// and sends `SuperviseRequest::Shutdown` over IPC to any remaining live supervisor
+/// (which stops children in reverse order and marks `agent:lead` offline).
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn stop_running_instances(
+    setup_env: Option<&SetupEnv>,
+    spec: &StopSpec<'_>,
+) -> Result<StopOutcome, String> {
+    let mut out = StopOutcome::default();
+    let mut triad_service_acted = false;
+    let mut announced = false;
+
+    let pre_snap = if spec.dry_run {
+        None
+    } else {
+        snapshot_live_supervisor(spec.supervise_sock).await?
+    };
+    if spec.announce_restart {
+        if let Some((ref st, _)) = pre_snap {
+            print_restart_notice(&format_supervisor_restart_notice(st.supervisor_pid));
+            announced = true;
+        }
+    }
+
+    if let Some(env) = setup_env {
+        let svc_opts = ServiceOpts {
+            config: spec.cfg.map(Path::to_path_buf),
+            store: spec.store.map(Path::to_path_buf),
+            port: None,
+            imp_bin: None,
+            dry_run: spec.dry_run,
+        };
+        for &role in spec.roles {
+            let Ok((_, unit_path)) = resolve_service_unit_path_for_role(env, role) else {
+                continue;
+            };
+            if std::fs::symlink_metadata(&unit_path).is_err() {
+                continue;
+            }
+            if spec.match_unit_state_dir
+                && !unit_matches_state_dir(env.platform, &unit_path, spec.state_dir)
+            {
+                continue;
+            }
+            if spec.uninstall_service {
+                let rep = setup_service_uninstall_for_role(env, role, &svc_opts)?;
+                if role == ServiceRole::Triad && (rep.removed || (spec.dry_run && rep.unit_existed))
+                {
+                    triad_service_acted = true;
+                }
+                out.services_uninstalled.push(rep);
+            } else {
+                let rep = setup_service_stop_for_role(env, role, spec.dry_run)?;
+                if rep.was_active {
+                    if spec.announce_restart && !announced {
+                        print_restart_notice(&format!(
+                            "Restarting running Impromptu service {} ({})...",
+                            rep.service_name, rep.manager
+                        ));
+                        announced = true;
+                    }
+                    if role == ServiceRole::Triad {
+                        triad_service_acted = true;
+                    }
+                    out.services_stopped.push(rep);
+                }
+            }
+        }
+    }
+
+    let mut pending_service_drain = None;
+    if triad_service_acted && !spec.dry_run {
+        let snap = match pre_snap {
+            Some(s) => Some(s),
+            None => snapshot_live_supervisor(spec.supervise_sock).await?,
+        };
+        if let Some((st, pids)) = snap {
+            match wait_for_supervisor_exit(
+                spec.supervise_sock,
+                &pids,
+                st.ui_url.as_deref(),
+                SERVICE_STOP_GRACE_WAIT,
+            )
+            .await
+            {
+                Ok(pr) => {
+                    out.supervisor_pid = st.supervisor_pid;
+                    out.stopped_pids = pids;
+                    out.port_released = pr;
+                }
+                Err(_) => {
+                    pending_service_drain = Some((st, pids));
+                }
+            }
+        }
+    }
+
+    if !(triad_service_acted && spec.dry_run) {
+        if let Some((st, pids)) = snapshot_live_supervisor(spec.supervise_sock).await? {
+            out.supervisor_pid = st.supervisor_pid;
+            if spec.dry_run {
+                out.supervisor_would_stop = true;
+                out.stopped_pids = pids;
+            } else {
+                if spec.announce_restart && !announced {
+                    print_restart_notice(&format_supervisor_restart_notice(st.supervisor_pid));
+                }
+                let spinner =
+                    style::Spinner::start_if(spec.show_spinner, "Stopping Impromptu triad...");
+                let send_res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    send_supervise_request(spec.supervise_sock, &SuperviseRequest::Shutdown),
+                )
+                .await
+                .map_err(|_| "timed out sending shutdown to supervise.sock".to_string())
+                .and_then(|r| r);
+                match send_res {
+                    Ok(resp) if !resp.ok => {
+                        spinner.finish_clear();
+                        return Err(resp
+                            .error
+                            .unwrap_or_else(|| "supervisor rejected shutdown request".into()));
+                    }
+                    Ok(_) => {
+                        let wait_res = wait_for_supervisor_exit(
+                            spec.supervise_sock,
+                            &pids,
+                            st.ui_url.as_deref(),
+                            DOWN_WAIT_TIMEOUT,
+                        )
+                        .await;
+                        spinner.finish_clear();
+                        out.port_released = wait_res?;
+                        out.supervisor_stopped = true;
+                        out.stopped_pids = pids;
+                    }
+                    Err(err) if triad_service_acted => {
+                        // The service manager may have finished stopping the supervisor right
+                        // between our status probe and the Shutdown IPC send.
+                        let wait_res = wait_for_supervisor_exit(
+                            spec.supervise_sock,
+                            &pids,
+                            st.ui_url.as_deref(),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                        spinner.finish_clear();
+                        out.port_released = wait_res.map_err(|_| err)?;
+                        out.stopped_pids = pids;
+                    }
+                    Err(err) => {
+                        spinner.finish_clear();
+                        return Err(err);
+                    }
+                }
+            }
+        } else if let Some((st, pids)) = pending_service_drain {
+            // The socket closed during service shutdown while child PIDs or the port are still
+            // draining; wait out the remainder of DOWN_WAIT_TIMEOUT before declaring exit.
+            let pr = wait_for_supervisor_exit(
+                spec.supervise_sock,
+                &pids,
+                st.ui_url.as_deref(),
+                DOWN_WAIT_TIMEOUT.saturating_sub(SERVICE_STOP_GRACE_WAIT),
+            )
+            .await?;
+            out.supervisor_pid = st.supervisor_pid;
+            out.stopped_pids = pids;
+            out.port_released = pr;
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn precheck_ui_port_before_restart(layout: &SuperviseLayout) -> Result<(), String> {
+    if layout.ui_port == 0 {
+        return Ok(());
+    }
+    let setup_env = SetupEnv::from_process().ok();
+    let live_status = probe_supervisor_status(&layout.supervise_sock).await;
+    if !live_status_may_own_port(live_status.as_ref(), layout.ui_port)
+        && !triad_unit_may_own_port(setup_env.as_ref(), &layout.state_dir, true, layout.ui_port)
+    {
+        ensure_ui_port_available(&layout.ui_bind, layout.ui_port).await?;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn prepare_restart_for_layout(
+    layout: &SuperviseLayout,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    fmt: OutputFormat,
+) -> Result<bool, String> {
+    precheck_ui_port_before_restart(layout).await?;
+    let setup_env = SetupEnv::from_process().ok();
+    let is_text = fmt == OutputFormat::Text;
+    let outcome = stop_running_instances(
+        setup_env.as_ref(),
+        &StopSpec {
+            state_dir: &layout.state_dir,
+            supervise_sock: &layout.supervise_sock,
+            roles: &[ServiceRole::Triad],
+            match_unit_state_dir: true,
+            uninstall_service: false,
+            dry_run: false,
+            show_spinner: is_text,
+            announce_restart: is_text,
+            cfg,
+            store,
+        },
+    )
+    .await?;
+    let _ = remove_stale_supervise_socket(&layout.supervise_sock).await?;
+    ensure_ui_port_available(&layout.ui_bind, layout.ui_port).await?;
+    Ok(outcome.any_stopped())
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn prepare_restart_for_service(
+    env: &SetupEnv,
+    init: &super::setup::InitReport,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    port: Option<u16>,
+    fmt: OutputFormat,
+) -> Result<bool, String> {
+    // Do not stop a live detached supervisor when systemctl/launchctl is unavailable;
+    // let setup_service_restart emit its actionable missing-manager error instead.
+    if !has_service_manager(env) {
+        return Ok(false);
+    }
+    let svc_sock = init.state_dir.join("run").join("supervise.sock");
+    let resolved_layout = SuperviseLayout::resolve(cfg, store, None, port).ok();
+    let ui_bind = resolved_layout.as_ref().map_or("127.0.0.1", |l| l.ui_bind.as_str());
+    // When `--state` points outside `XDG_STATE_HOME`, a detached `imp up --state ...` keeps
+    // its socket in the default state dir while the service unit uses `store.parent()`.
+    let alt_layout = resolved_layout
+        .as_ref()
+        .filter(|l| l.supervise_sock != svc_sock);
+
+    if init.port != 0 {
+        let svc_live = probe_supervisor_status(&svc_sock).await;
+        let alt_owns_port = match alt_layout {
+            Some(alt) => probe_supervisor_status(&alt.supervise_sock)
+                .await
+                .as_ref()
+                .and_then(|s| s.ui_url.as_deref())
+                .and_then(parse_url_port)
+                == Some(init.port),
+            None => false,
+        };
+        if !live_status_may_own_port(svc_live.as_ref(), init.port)
+            && !alt_owns_port
+            && !triad_unit_may_own_port(Some(env), &init.state_dir, false, init.port)
+        {
+            ensure_ui_port_available(ui_bind, init.port).await?;
+        }
+    }
+
+    let is_text = fmt == OutputFormat::Text;
+    let outcome = stop_running_instances(
+        Some(env),
+        &StopSpec {
+            state_dir: &init.state_dir,
+            supervise_sock: &svc_sock,
+            roles: &[ServiceRole::Triad],
+            match_unit_state_dir: false,
+            uninstall_service: false,
+            dry_run: false,
+            show_spinner: is_text,
+            announce_restart: is_text,
+            cfg,
+            store,
+        },
+    )
+    .await?;
+    let _ = remove_stale_supervise_socket(&svc_sock).await?;
+    let mut restarted = outcome.any_stopped();
+
+    if let Some(alt) = alt_layout {
+        let alt_conflicts = probe_supervisor_status(&alt.supervise_sock)
+            .await
+            .as_ref()
+            .and_then(|s| s.ui_url.as_deref())
+            .and_then(parse_url_port)
+            == Some(init.port);
+        if alt_conflicts {
+            let alt_out = stop_running_instances(
+                None,
+                &StopSpec {
+                    state_dir: &alt.state_dir,
+                    supervise_sock: &alt.supervise_sock,
+                    roles: &[],
+                    match_unit_state_dir: true,
+                    uninstall_service: false,
+                    dry_run: false,
+                    show_spinner: is_text,
+                    announce_restart: is_text && !restarted,
+                    cfg,
+                    store,
+                },
+            )
+            .await?;
+            let _ = remove_stale_supervise_socket(&alt.supervise_sock).await?;
+            restarted |= alt_out.any_stopped();
+        }
+    }
+
+    ensure_ui_port_available(ui_bind, init.port).await?;
+    Ok(restarted)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
 pub async fn run_down_command(
     args: &DownArgs,
     cfg: Option<&Path>,
@@ -1493,110 +2137,30 @@ pub async fn run_down_command(
         }
     }
 
-    let mut services_stopped = Vec::new();
-    let mut services_uninstalled = Vec::new();
-    let mut triad_service_acted = false;
-
-    if let Some(ref env) = setup_env {
-        let svc_opts = ServiceOpts {
-            config: cfg.map(Path::to_path_buf),
-            store: store.map(Path::to_path_buf),
-            port: None,
-            imp_bin: None,
+    let StopOutcome {
+        services_stopped,
+        services_uninstalled,
+        supervisor_stopped,
+        supervisor_would_stop,
+        supervisor_pid,
+        stopped_pids,
+        port_released,
+    } = stop_running_instances(
+        setup_env.as_ref(),
+        &StopSpec {
+            state_dir: &layout.state_dir,
+            supervise_sock: &layout.supervise_sock,
+            roles: &ServiceRole::ALL,
+            match_unit_state_dir: args.data_dir.is_some(),
+            uninstall_service: args.uninstall_service,
             dry_run: args.dry_run,
-        };
-        for role in ServiceRole::ALL {
-            let Ok((_, unit_path)) = resolve_service_unit_path_for_role(env, role) else {
-                continue;
-            };
-            if std::fs::symlink_metadata(&unit_path).is_err() {
-                continue;
-            }
-            if args.data_dir.is_some()
-                && !unit_matches_state_dir(env.platform, &unit_path, &layout.state_dir)
-            {
-                continue;
-            }
-            if args.uninstall_service {
-                let rep = setup_service_uninstall_for_role(env, role, &svc_opts)?;
-                if role == ServiceRole::Triad && (rep.removed || (args.dry_run && rep.unit_existed))
-                {
-                    triad_service_acted = true;
-                }
-                services_uninstalled.push(rep);
-            } else {
-                let rep = setup_service_stop_for_role(env, role, args.dry_run)?;
-                if rep.was_active {
-                    if role == ServiceRole::Triad {
-                        triad_service_acted = true;
-                    }
-                    services_stopped.push(rep);
-                }
-            }
-        }
-    }
-
-    let mut supervisor_stopped = false;
-    let mut supervisor_would_stop = false;
-    let mut supervisor_pid = None;
-    let mut stopped_pids = Vec::new();
-    let mut port_released = None;
-
-    if triad_service_acted && !args.dry_run {
-        if let Some(st) = probe_supervisor_status(&layout.supervise_sock).await {
-            let ps = probe_supervisor_ps(&layout.supervise_sock).await;
-            let pids = collect_tracked_pids(&st, ps.as_deref());
-            if let Ok(pr) = wait_for_supervisor_exit(
-                &layout.supervise_sock,
-                &pids,
-                st.ui_url.as_deref(),
-                Duration::from_secs(5),
-            )
-            .await
-            {
-                supervisor_pid = st.supervisor_pid;
-                stopped_pids = pids;
-                port_released = pr;
-            }
-        }
-    }
-
-    if !(triad_service_acted && args.dry_run) {
-        if let Some(st) = probe_supervisor_status(&layout.supervise_sock).await {
-            let ps = probe_supervisor_ps(&layout.supervise_sock).await;
-            let pids = collect_tracked_pids(&st, ps.as_deref());
-            supervisor_pid = st.supervisor_pid;
-            if args.dry_run {
-                supervisor_would_stop = true;
-                stopped_pids = pids;
-            } else {
-                let spinner = style::Spinner::start_if(!as_json, "Stopping Impromptu triad...");
-                let resp = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    send_supervise_request(&layout.supervise_sock, &SuperviseRequest::Shutdown),
-                )
-                .await
-                .map_err(|_| "timed out sending shutdown to supervise.sock".to_string())??;
-                if !resp.ok {
-                    spinner.finish_clear();
-                    return Err(resp
-                        .error
-                        .unwrap_or_else(|| "supervisor rejected shutdown request".into()));
-                }
-                let pr = wait_for_supervisor_exit(
-                    &layout.supervise_sock,
-                    &pids,
-                    st.ui_url.as_deref(),
-                    DOWN_WAIT_TIMEOUT,
-                )
-                .await?;
-                spinner.finish_clear();
-                supervisor_stopped = true;
-                stopped_pids = pids;
-                port_released = pr;
-            }
-        }
-    }
+            show_spinner: fmt == OutputFormat::Text,
+            announce_restart: false,
+            cfg,
+            store,
+        },
+    )
+    .await?;
 
     let tailscale_off = if args.tailscale_off {
         let env = match setup_env {
@@ -2449,5 +3013,184 @@ mod tests {
         ] {
             assert!(!should_auto_enable_tailscale(&args, 7700, &tty_env), "{args:?}");
         }
+    }
+
+    #[test]
+    fn restart_guards_and_port_ownership_helpers() {
+        for args in [
+            UpArgs::default(),
+            UpArgs { detach: true, ..Default::default() },
+            UpArgs { service: true, ..Default::default() },
+            UpArgs { tailscale: true, ..Default::default() },
+            UpArgs { no_tailscale: true, ..Default::default() },
+            UpArgs { pair: true, ..Default::default() },
+            UpArgs { port: Some(7799), ..Default::default() },
+        ] {
+            assert!(should_restart_existing(&args, false), "expected restart for {args:?}");
+            assert!(!should_restart_existing(&args, true), "detached child must not restart {args:?}");
+        }
+        for args in [
+            UpArgs { dry_run: true, ..Default::default() },
+            UpArgs { dry_run: true, detach: true, ..Default::default() },
+            UpArgs { dry_run: true, service: true, ..Default::default() },
+            UpArgs { init_only: true, ..Default::default() },
+            UpArgs { init_only: true, tailscale: true, ..Default::default() },
+            UpArgs { supervised: true, ..Default::default() },
+        ] {
+            assert!(!should_restart_existing(&args, false), "must not restart for {args:?}");
+        }
+
+        assert!(!live_status_may_own_port(None, 7700));
+        let booting = crate::supervise::SuperviseResponse {
+            ok: true,
+            ui_url: None,
+            ..Default::default()
+        };
+        assert!(live_status_may_own_port(Some(&booting), 7700));
+        let running = crate::supervise::SuperviseResponse {
+            ok: true,
+            ui_url: Some("http://127.0.0.1:7700".into()),
+            ..Default::default()
+        };
+        assert!(live_status_may_own_port(Some(&running), 7700));
+        assert!(!live_status_may_own_port(Some(&running), 7701));
+
+        assert_eq!(format_listen_addr("127.0.0.1", 7700), "127.0.0.1:7700");
+        assert_eq!(format_listen_addr("::1", 7700), "[::1]:7700");
+        assert_eq!(format_listen_addr("[::1]", 7700), "[::1]:7700");
+        assert_eq!(
+            format_supervisor_restart_notice(Some(42)),
+            "Restarting running Impromptu supervisor (pid=42)..."
+        );
+        assert_eq!(
+            format_supervisor_restart_notice(None),
+            "Restarting running Impromptu supervisor..."
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_service_restart_linux_and_macos_parity() {
+        use super::super::setup::ServicePlatform;
+        use std::ffi::OsString;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let write_exec = |path: &Path, body: &str| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let mk_env = |root: &Path, platform: ServicePlatform, bin: &Path| -> SetupEnv {
+            let home = root.join("home");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(bin).unwrap();
+            SetupEnv {
+                platform,
+                home: Some(home),
+                xdg_config_home: None,
+                xdg_state_home: None,
+                path: Some(OsString::from(bin.as_os_str())),
+                cwd: root.to_path_buf(),
+                euid: 501,
+                user: Some("alice".into()),
+                has_env_ui_token: false,
+                macos_tailscale_app: root.join("no-tailscale.app"),
+                https_probe_url_override: None,
+                https_probe_timeout: Duration::from_millis(100),
+                https_probe_retry_delay: Duration::from_millis(10),
+            }
+        };
+
+        // Linux: avoids double-restart when already stopped (even on port change),
+        // and forces restart when still active with an unchanged unit.
+        let lin_tmp = tempfile::TempDir::new().unwrap();
+        let lin_bin = lin_tmp.path().join("bin");
+        let lin_env = mk_env(lin_tmp.path(), ServicePlatform::Linux, &lin_bin);
+        let lin_imp = lin_bin.join("imp");
+        write_exec(&lin_imp, "#!/bin/sh\nexit 0\n");
+        let lin_log = lin_tmp.path().join("systemctl.log");
+        let lin_active = lin_tmp.path().join("active");
+        write_exec(
+            &lin_bin.join("systemctl"),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 case \"$2\" in\n\
+                   is-active) [ -f '{m}' ] && {{ echo active; exit 0; }} || {{ echo inactive; exit 3; }} ;;\n\
+                   enable|restart) : > '{m}'; exit 0 ;;\n\
+                   stop) /bin/rm -f '{m}'; exit 0 ;;\n\
+                   *) exit 0 ;;\n\
+                 esac\n",
+                log = lin_log.display(),
+                m = lin_active.display(),
+            ),
+        );
+        let opts = |port: u16, imp: &Path| ServiceOpts {
+            port: Some(port),
+            imp_bin: Some(imp.to_path_buf()),
+            ..Default::default()
+        };
+        let r1 = setup_service_restart(&lin_env, &opts(7700, &lin_imp)).unwrap();
+        assert_eq!(
+            r1.commands,
+            vec!["systemctl --user daemon-reload", "systemctl --user enable --now impromptu.service"]
+        );
+        // Still active + unchanged unit -> forces restart.
+        let r2 = setup_service_restart(&lin_env, &opts(7700, &lin_imp)).unwrap();
+        assert!(!r2.unit_changed);
+        assert_eq!(
+            r2.commands,
+            vec![
+                "systemctl --user daemon-reload",
+                "systemctl --user enable --now impromptu.service",
+                "systemctl --user restart impromptu.service",
+            ]
+        );
+        // Stopped first + changed unit -> starts once without redundant restart.
+        assert!(setup_service_stop_for_role(&lin_env, ServiceRole::Triad, false).unwrap().stopped);
+        let r3 = setup_service_restart(&lin_env, &opts(7701, &lin_imp)).unwrap();
+        assert!(r3.unit_changed);
+        assert_eq!(
+            r3.commands,
+            vec!["systemctl --user daemon-reload", "systemctl --user enable --now impromptu.service"]
+        );
+
+        // macOS: bootstraps once after bootout, and re-bootstraps when still loaded
+        // even with an unchanged plist.
+        let mac_tmp = tempfile::TempDir::new().unwrap();
+        let mac_bin = mac_tmp.path().join("bin");
+        let mac_env = mk_env(mac_tmp.path(), ServicePlatform::MacOs, &mac_bin);
+        let mac_imp = mac_bin.join("imp");
+        write_exec(&mac_imp, "#!/bin/sh\nexit 0\n");
+        let mac_loaded = mac_tmp.path().join("loaded");
+        write_exec(
+            &mac_bin.join("launchctl"),
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   print) [ -f '{m}' ] && exit 0 || exit 113 ;;\n\
+                   bootstrap) : > '{m}'; exit 0 ;;\n\
+                   bootout) /bin/rm -f '{m}'; exit 0 ;;\n\
+                   *) exit 1 ;;\n\
+                 esac\n",
+                m = mac_loaded.display(),
+            ),
+        );
+        let m1 = setup_service_restart(&mac_env, &opts(7755, &mac_imp)).unwrap();
+        let plist = m1.unit_path.display().to_string();
+        assert_eq!(m1.commands, vec![format!("launchctl bootstrap gui/501 {plist}")]);
+        let m2 = setup_service_restart(&mac_env, &opts(7755, &mac_imp)).unwrap();
+        assert!(!m2.unit_changed);
+        assert_eq!(
+            m2.commands,
+            vec![
+                format!("launchctl bootout gui/501 {plist}"),
+                format!("launchctl bootstrap gui/501 {plist}"),
+            ]
+        );
+        assert!(setup_service_stop_for_role(&mac_env, ServiceRole::Triad, false).unwrap().stopped);
+        let m3 = setup_service_restart(&mac_env, &opts(7755, &mac_imp)).unwrap();
+        assert!(!m3.unit_changed);
+        assert_eq!(m3.commands, vec![format!("launchctl bootstrap gui/501 {plist}")]);
     }
 }

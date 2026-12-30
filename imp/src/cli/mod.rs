@@ -607,11 +607,11 @@ pub enum EngineCommand {
         )]
         bearer_token_env: Option<String>,
     },
-    /// Start Impromptu (auto-configures on first run).
+    /// (re)start Impromptu (auto-configures on first run).
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
     #[command(display_order = 10)]
     Up(UpArgs),
-    /// Start Impromptu (needs state).
+    /// (re)start Impromptu (needs state).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
     #[command(display_order = 10)]
     Up(DisabledCommandArgs),

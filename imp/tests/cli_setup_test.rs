@@ -3067,3 +3067,360 @@ fn imp_up_onboarding_flags_bootstrap_and_auto_tailscale_e2e() {
         assert_eq!(pair_fail["loopback_only"], true, "{reason}: {pair_fail}");
     }
 }
+
+#[test]
+fn imp_up_service_restarts_active_unit_and_stops_conflicting_detached_supervisor() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg = tmp.path().join("cfg");
+    let state = tmp.path().join("state");
+    let alt_state = tmp.path().join("alt_state");
+    let bin = tmp.path().join("bin");
+    let empty_bin = tmp.path().join("empty_bin");
+    for d in [&home, &cfg, &state, &alt_state, &bin, &empty_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let sys_log = tmp.path().join("svc.log");
+    let active_marker = tmp.path().join("svc.active");
+    write_exec(
+        &bin.join("systemctl"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$2\" in\n\
+               is-active) [ -f '{m}' ] && {{ echo active; exit 0; }} || {{ echo inactive; exit 3; }} ;;\n\
+               enable|restart) : > '{m}'; exit 0 ;;\n\
+               stop) /bin/rm -f '{m}'; exit 0 ;;\n\
+               *) exit 0 ;;\n\
+             esac\n",
+            log = sys_log.display(),
+            m = active_marker.display(),
+        ),
+    );
+    write_exec(
+        &bin.join("launchctl"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$1\" in\n\
+               print) [ -f '{m}' ] && exit 0 || exit 113 ;;\n\
+               bootstrap) : > '{m}'; exit 0 ;;\n\
+               bootout) /bin/rm -f '{m}'; exit 0 ;;\n\
+               *) exit 1 ;;\n\
+             esac\n",
+            log = sys_log.display(),
+            m = active_marker.display(),
+        ),
+    );
+
+    let imp = common::find_imp_binary();
+    struct Guard {
+        imp: PathBuf,
+        home: PathBuf,
+        cfg: PathBuf,
+        states: Vec<PathBuf>,
+        bin: PathBuf,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for st in &self.states {
+                let _ = Command::new(&self.imp)
+                    .env("HOME", &self.home)
+                    .env("XDG_CONFIG_HOME", &self.cfg)
+                    .env("XDG_STATE_HOME", st)
+                    .env("PATH", &self.bin)
+                    .args(["down", "--data-dir", st.join("impromptu").to_str().unwrap()])
+                    .output();
+            }
+        }
+    }
+    let _guard = Guard {
+        imp: imp.clone(),
+        home: home.clone(),
+        cfg: cfg.clone(),
+        states: vec![state.clone(), alt_state.clone()],
+        bin: bin.clone(),
+    };
+    let mk = |st_dir: &Path, path_dir: &Path| {
+        let mut cmd = Command::new(&imp);
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_STATE_HOME", st_dir)
+            .env("PATH", path_dir)
+            .env("NO_COLOR", "1")
+            .env("IMP_NO_TAILSCALE", "1")
+            .stdin(std::process::Stdio::null());
+        for k in [
+            "IMP_CONFIG_PATH",
+            "IMP_STORE_PATH",
+            "IMP_STORE_TARGET",
+            "IMP_STORE_SOCKET",
+            "IMP_UI_TOKEN",
+            "IMP_UI_AUTH_TOKEN",
+            "IMP_SUPERVISE_DETACHED",
+            "IMP_AGENT",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            cmd.env_remove(k);
+        }
+        cmd
+    };
+
+    let port1 = unused_loopback_port();
+    let port2 = unused_loopback_port();
+    let port3 = unused_loopback_port();
+
+    // 1. Start a detached supervisor on port1.
+    let up1 = mk(&state, &bin)
+        .args(["up", "--detach", "--port", &port1.to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(up1.status.success(), "{}", String::from_utf8_lossy(&up1.stderr));
+    let sup_pid1 = serde_json::from_slice::<Value>(&up1.stdout).unwrap()["supervisor_pid"]
+        .as_u64()
+        .unwrap() as i32;
+    assert!(common::is_pid_alive(sup_pid1));
+
+    // 2. `--service --dry-run` and missing service manager must not stop the live supervisor.
+    let dry = mk(&state, &bin)
+        .args(["up", "--service", "--port", &port1.to_string(), "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert!(common::is_pid_alive(sup_pid1));
+    assert!(!sys_log.exists());
+
+    let no_mgr = mk(&state, &empty_bin)
+        .args(["up", "--service", "--port", &port1.to_string()])
+        .output()
+        .unwrap();
+    assert!(!no_mgr.status.success());
+    assert!(common::is_pid_alive(sup_pid1), "missing manager must not kill live supervisor");
+
+    // 3. `imp up --service` stops the conflicting detached supervisor and starts the service.
+    let svc1 = mk(&state, &bin)
+        .args(["up", "--service", "--port", &port1.to_string()])
+        .output()
+        .unwrap();
+    assert!(svc1.status.success(), "{}", String::from_utf8_lossy(&svc1.stderr));
+    let svc1_out = String::from_utf8_lossy(&svc1.stdout);
+    assert!(
+        svc1_out.contains(&format!("Restarting running Impromptu supervisor (pid={sup_pid1})...")),
+        "stdout:\n{svc1_out}"
+    );
+    assert!(!common::is_pid_alive(sup_pid1), "detached supervisor must be stopped");
+    assert!(active_marker.exists(), "service must be started");
+
+    // 4. Re-running `imp up --service` with an unchanged unit stops and starts it cleanly
+    //    (no redundant double-restart).
+    fs::write(&sys_log, "").unwrap();
+    let svc2 = mk(&state, &bin)
+        .args(["up", "--service", "--port", &port1.to_string()])
+        .output()
+        .unwrap();
+    assert!(svc2.status.success(), "{}", String::from_utf8_lossy(&svc2.stderr));
+    let svc2_out = String::from_utf8_lossy(&svc2.stdout);
+    assert!(svc2_out.contains("Restarting running Impromptu service"), "stdout:\n{svc2_out}");
+    assert!(svc2_out.contains("restarted"), "stdout:\n{svc2_out}");
+    let log2 = fs::read_to_string(&sys_log).unwrap();
+    assert!(log2.contains("stop impromptu.service") || log2.contains("bootout"), "log2={log2}");
+    assert!(log2.contains("enable --now impromptu.service") || log2.contains("bootstrap"), "log2={log2}");
+    assert!(!log2.contains("restart impromptu.service"), "unexpected double restart: {log2}");
+    assert!(active_marker.exists());
+
+    // 5. Re-running `imp up --service` with a new port updates the unit and starts once.
+    fs::write(&sys_log, "").unwrap();
+    let svc3 = mk(&state, &bin)
+        .args(["up", "--service", "--port", &port2.to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(svc3.status.success(), "{}", String::from_utf8_lossy(&svc3.stderr));
+    let svc3_v: Value = serde_json::from_slice(&svc3.stdout).expect("pure JSON stdout");
+    assert_eq!(svc3_v["unit_changed"], true);
+    assert!(svc3_v["unit_content"].as_str().unwrap().contains(&port2.to_string()));
+    let log3 = fs::read_to_string(&sys_log).unwrap();
+    assert!(log3.contains("stop impromptu.service") || log3.contains("bootout"), "log3={log3}");
+    assert!(!log3.contains("restart impromptu.service"), "unexpected double restart: {log3}");
+
+    // 6. `imp up --detach` in an alternate XDG_STATE_HOME must NOT stop the unrelated unit.
+    fs::write(&sys_log, "").unwrap();
+    let alt_up = mk(&alt_state, &bin)
+        .args(["up", "--detach", "--port", &port3.to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(alt_up.status.success(), "{}", String::from_utf8_lossy(&alt_up.stderr));
+    assert!(active_marker.exists(), "unrelated triad unit must stay active");
+    assert!(fs::read_to_string(&sys_log).unwrap().is_empty());
+    let alt_down = mk(&alt_state, &bin)
+        .args(["down", "--data-dir", alt_state.join("impromptu").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(alt_down.status.success());
+
+    // 7. `imp up --detach` in the matching XDG_STATE_HOME stops the active triad unit first.
+    fs::write(&sys_log, "").unwrap();
+    let up2 = mk(&state, &bin)
+        .args(["up", "--detach", "--port", &port2.to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(up2.status.success(), "{}", String::from_utf8_lossy(&up2.stderr));
+    let sup_pid2 = serde_json::from_slice::<Value>(&up2.stdout).unwrap()["supervisor_pid"]
+        .as_u64()
+        .unwrap() as i32;
+    assert!(!active_marker.exists(), "matching triad unit must be stopped");
+    let log4 = fs::read_to_string(&sys_log).unwrap();
+    assert!(log4.contains("stop impromptu.service") || log4.contains("bootout"), "log4={log4}");
+    assert!(common::is_pid_alive(sup_pid2));
+
+    // 8. `imp up --service` with a missing explicit `--config` still stops the live supervisor
+    //    and creates the config cleanly.
+    let new_cfg = tmp.path().join("fresh-cfg/config.toml");
+    let svc4 = mk(&state, &bin)
+        .args([
+            "up",
+            "--service",
+            "--config",
+            new_cfg.to_str().unwrap(),
+            "--port",
+            &port2.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(svc4.status.success(), "{}", String::from_utf8_lossy(&svc4.stderr));
+    assert!(new_cfg.is_file());
+    assert!(!common::is_pid_alive(sup_pid2));
+}
+
+#[test]
+fn imp_up_tailscale_and_no_tailscale_restart_running_supervisor() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg = tmp.path().join("cfg");
+    let state = tmp.path().join("state");
+    let bin = tmp.path().join("bin");
+    for d in [&home, &cfg, &state, &bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let ts_log = tmp.path().join("ts.log");
+    let ts_state = tmp.path().join("ts.state");
+    let no_ts_app = tmp.path().join("no-tailscale.app");
+    fs::write(&ts_state, "NeedsLogin\n").unwrap();
+    write_exec(
+        &bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             read -r st < '{state}'\n\
+             case \"$1\" in\n\
+               status) printf '%s\\n' '{{\"BackendState\":\"'\"$st\"'\",\"Self\":{{\"DNSName\":\"auto.tail1234.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"tail1234.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"auto.tail1234.ts.net\"]}}' ;;\n\
+               lock) printf '%s\\n' '{{\"Enabled\":false}}' ;;\n\
+               serve)\n\
+                 if [ \"$2\" = \"status\" ]; then printf '%s\\n' '{{}}'; fi\n\
+                 ;;\n\
+             esac\n",
+            log = ts_log.display(),
+            state = ts_state.display(),
+        ),
+    );
+
+    let imp = common::find_imp_binary();
+    struct Guard(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = Command::new(&self.0)
+                .env("HOME", &self.1)
+                .env("XDG_CONFIG_HOME", &self.2)
+                .env("XDG_STATE_HOME", &self.3)
+                .env("PATH", &self.4)
+                .args(["down"])
+                .output();
+        }
+    }
+    let _guard = Guard(imp.clone(), home.clone(), cfg.clone(), state.clone(), bin.clone());
+    let mk = || {
+        let mut cmd = Command::new(&imp);
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_STATE_HOME", &state)
+            .env("PATH", &bin)
+            .env("NO_COLOR", "1")
+            .env("IMP_TAILSCALE_APP", &no_ts_app)
+            .stdin(std::process::Stdio::null());
+        for k in [
+            "CI",
+            "TEST_TMPDIR",
+            "CARGO_MANIFEST_DIR",
+            "NEXTEST",
+            "IMP_DIE_WITH_PARENT",
+            "IMP_NO_TAILSCALE",
+            "IMP_NO_SETUP",
+            "IMP_CONFIG_PATH",
+            "IMP_STORE_PATH",
+            "IMP_STORE_TARGET",
+            "IMP_STORE_SOCKET",
+            "IMP_UI_TOKEN",
+            "IMP_UI_AUTH_TOKEN",
+            "IMP_SUPERVISE_DETACHED",
+        ] {
+            cmd.env_remove(k);
+        }
+        cmd
+    };
+
+    let port = unused_loopback_port();
+    let up1 = mk()
+        .args(["up", "--detach", "--no-tailscale", "--port", &port.to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(up1.status.success(), "{}", String::from_utf8_lossy(&up1.stderr));
+    let pid1 = serde_json::from_slice::<Value>(&up1.stdout).unwrap()["supervisor_pid"]
+        .as_u64()
+        .unwrap() as i32;
+    assert!(!ts_log.exists());
+
+    // Logged-out `--tailscale` fails before stopping the live supervisor.
+    let ts_fail = mk()
+        .args(["up", "--tailscale", "--port", &port.to_string()])
+        .output()
+        .unwrap();
+    assert!(!ts_fail.status.success());
+    assert!(common::is_pid_alive(pid1), "failed --tailscale must keep live supervisor running");
+
+    // Once Tailscale is running, `imp up --tailscale` restarts onto hardened config.
+    fs::write(&ts_state, "Running\n").unwrap();
+    fs::write(&ts_log, "").unwrap();
+    let ts_ok = mk()
+        .args(["up", "--tailscale", "--port", &port.to_string()])
+        .output()
+        .unwrap();
+    assert!(ts_ok.status.success(), "{}", String::from_utf8_lossy(&ts_ok.stderr));
+    assert!(!common::is_pid_alive(pid1), "old supervisor must be stopped on --tailscale restart");
+    assert!(
+        fs::read_to_string(&ts_log)
+            .unwrap()
+            .contains(&format!("serve --bg --https=443 http://127.0.0.1:{port}"))
+    );
+    let st2 = mk().args(["status", "--json"]).output().unwrap();
+    assert!(st2.status.success(), "{}", String::from_utf8_lossy(&st2.stderr));
+    let pid2 = serde_json::from_slice::<Value>(&st2.stdout).unwrap()["triad"]["supervisor_pid"]
+        .as_u64()
+        .unwrap() as i32;
+    assert_ne!(pid2, pid1);
+    assert!(common::is_pid_alive(pid2));
+
+    // Re-running with `--no-tailscale` restarts cleanly and skips Tailscale discovery.
+    fs::write(&ts_log, "").unwrap();
+    let up3 = mk()
+        .args(["up", "--detach", "--no-tailscale", "--port", &port.to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(up3.status.success(), "{}", String::from_utf8_lossy(&up3.stderr));
+    let pid3 = serde_json::from_slice::<Value>(&up3.stdout).unwrap()["supervisor_pid"]
+        .as_u64()
+        .unwrap() as i32;
+    assert_ne!(pid3, pid2);
+    assert!(!common::is_pid_alive(pid2));
+    assert!(fs::read_to_string(&ts_log).unwrap().is_empty());
+}

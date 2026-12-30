@@ -28,7 +28,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-const ENV_SUPERVISE_DETACHED: &str = "IMP_SUPERVISE_DETACHED";
+pub(crate) const ENV_SUPERVISE_DETACHED: &str = "IMP_SUPERVISE_DETACHED";
 const ENV_SUPERVISOR_AGENT_TOKEN: &str = "IMP_SUPERVISOR_AGENT_TOKEN";
 /// Env-only loopback owner bearer passed from `imp up` to its child `imp ui`
 /// when zero-config single-user loopback auto-auth is permitted (never in `argv`).
@@ -862,33 +862,60 @@ impl SupervisorStatusState {
     }
 }
 
+/// Removes `sock_path` when it is a stale Unix socket with no active listener.
+/// Refuses to unlink non-socket paths (including symlinks), sockets that still
+/// accept connections, or sockets whose probe fails for a non-stale reason.
+pub(crate) async fn remove_stale_supervise_socket(sock_path: &Path) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(sock_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("failed to stat socket '{}': {e}", sock_path.display())),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_socket() {
+            return Err(format!(
+                "refusing to unlink non-socket path '{}'",
+                sock_path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    match UnixStream::connect(sock_path).await {
+        Ok(_) => {
+            return Err(format!(
+                "another supervisor is already listening on {}",
+                sock_path.display()
+            ));
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) => {}
+        Err(e) => {
+            return Err(format!(
+                "failed probing existing supervisor socket '{}': {e}",
+                sock_path.display()
+            ));
+        }
+    }
+    match fs::remove_file(sock_path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("failed removing stale socket '{}': {e}", sock_path.display())),
+    }
+}
+
 /// Binds `supervise.sock` inside a `0700` `run_dir` with `0600` socket permissions.
 pub async fn bind_supervise_socket(sock_path: &Path) -> Result<(UnixListener, u32), String> {
     let run_dir = sock_path
         .parent()
         .ok_or_else(|| format!("supervise.sock '{}' has no parent", sock_path.display()))?;
     ensure_private_dir_strict(run_dir)?;
-
-    if let Ok(meta) = fs::symlink_metadata(sock_path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileTypeExt;
-            if !meta.file_type().is_socket() {
-                return Err(format!(
-                    "refusing to unlink non-socket path '{}'",
-                    sock_path.display()
-                ));
-            }
-        }
-        if UnixStream::connect(sock_path).await.is_ok() {
-            return Err(format!(
-                "another supervisor is already listening on {}",
-                sock_path.display()
-            ));
-        }
-        fs::remove_file(sock_path)
-            .map_err(|e| format!("failed removing stale socket '{}': {e}", sock_path.display()))?;
-    }
+    let _ = remove_stale_supervise_socket(sock_path).await?;
 
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("failed to bind '{}': {e}", sock_path.display()))?;
@@ -1427,7 +1454,9 @@ impl SuperviseRunner {
 
         {
             let mut st = lock_or_recover(status_state);
-            st.phase = "running".to_string();
+            if !st.shutting_down {
+                st.phase = "running".to_string();
+            }
             st.store_url = Some(store_url.clone());
             st.ui_url = Some(ui_url.clone());
             st.procs = triad.snapshots();
@@ -1452,6 +1481,15 @@ impl SuperviseRunner {
         );
         let (mut store_url, ui_url) =
             self.start_triad(&imp_bin, boot, &mut triad, status_state).await?;
+        if lock_or_recover(status_state).shutting_down {
+            spinner.finish_clear();
+            triad.stop_all_reverse();
+            let mut st = lock_or_recover(status_state);
+            st.phase = "stopped".to_string();
+            st.procs.clear();
+            st.lead = LeadAgentSnapshot::default();
+            return Ok(());
+        }
         lead_sup
             .reset_and_reconcile(&imp_bin, &self.layout, &mut triad, status_state)
             .await;

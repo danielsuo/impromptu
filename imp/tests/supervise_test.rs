@@ -1707,3 +1707,369 @@ async fn imp_up_lead_reason_reports_trailing_log_and_failed_reload_blocks_lead_s
     let exit = child.wait().unwrap();
     assert!(exit.success(), "expected clean exit, got {exit}");
 }
+
+struct IsolatedDownGuard {
+    imp_bin: PathBuf,
+    home: PathBuf,
+    cfg_home: PathBuf,
+    state_home: PathBuf,
+    data_home: PathBuf,
+}
+
+impl Drop for IsolatedDownGuard {
+    fn drop(&mut self) {
+        let _ = isolated_imp_cmd(
+            &self.imp_bin,
+            &self.home,
+            &self.cfg_home,
+            &self.state_home,
+            &self.data_home,
+        )
+        .env_remove("IMP_SUPERVISE_DETACHED")
+        .args(["down"])
+        .output();
+    }
+}
+
+fn free_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn collect_all_status_pids(st: &impromptu::supervise::SuperviseResponse) -> Vec<u32> {
+    let mut pids = Vec::new();
+    if let Some(p) = st.supervisor_pid {
+        pids.push(p);
+    }
+    for proc_snap in st.processes.as_deref().unwrap_or(&[]) {
+        if let Some(p) = proc_snap.pid {
+            pids.push(p);
+        }
+    }
+    if let Some(p) = st.lead.as_ref().and_then(|l| l.pid) {
+        pids.push(p);
+    }
+    pids
+}
+
+fn assert_all_pids_dead(pids: &[u32], label: &str) {
+    for &pid in pids {
+        assert!(
+            !common::is_pid_alive(pid as i32),
+            "{label}: orphaned pid {pid} still alive (tracked={pids:?})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn imp_up_detach_restarts_running_supervisor_applies_config_and_preserves_data() {
+    use impromptu::supervise::LeadAgentState;
+    use impromptu_store::CommitOp;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("xdg_config");
+    let state_home = tmp.path().join("xdg_state");
+    let data_home = tmp.path().join("xdg_data");
+    let data_dir = state_home.join("impromptu");
+    for d in [&home, &cfg_home, &state_home, &data_home] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let imp_bin = common::find_imp_binary();
+    let _guard = IsolatedDownGuard {
+        imp_bin: imp_bin.clone(),
+        home: home.clone(),
+        cfg_home: cfg_home.clone(),
+        state_home: state_home.clone(),
+        data_home: data_home.clone(),
+    };
+    let mk = || {
+        let mut cmd = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home);
+        cmd.env_remove("IMP_SUPERVISE_DETACHED").stdin(Stdio::null());
+        cmd
+    };
+
+    let port1 = free_loopback_port();
+    let port2 = free_loopback_port();
+    let cfg_path = cfg_home.join("impromptu/config.toml");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    let cfg_v1 = format!("[ui]\nbind = \"127.0.0.1\"\nport = {port1}\n\n[models]\ndefault = \"echo:v1\"\n");
+    fs::write(&cfg_path, &cfg_v1).unwrap();
+
+    // 1. Initial `imp up --detach --json` boots triad + standing `agent:lead`.
+    let up1 = mk().args(["up", "--detach", "--json"]).output().unwrap();
+    assert!(up1.status.success(), "up1 failed: {}", String::from_utf8_lossy(&up1.stderr));
+    let ready1: Value = serde_json::from_slice(&up1.stdout).expect("up1 json");
+    let ui_url1 = ready1["ui_url"].as_str().unwrap().to_string();
+    assert_eq!(ui_url1, format!("http://127.0.0.1:{port1}"));
+    let sock = PathBuf::from(ready1["supervise_sock"].as_str().unwrap());
+    let store_path = PathBuf::from(ready1["store_path"].as_str().unwrap());
+    let st1 = wait_for_lead_state(&sock, LeadAgentState::Ready, Duration::from_secs(25)).await;
+    let sup_pid1 = st1.supervisor_pid.expect("sup_pid1");
+    let lead_pid1 = st1.lead.as_ref().and_then(|l| l.pid).expect("lead_pid1");
+    let pids1 = collect_all_status_pids(&st1);
+    assert_eq!(pids1.len(), 5, "expected supervisor + 3 triad + lead, got {pids1:?}");
+
+    // Disable idle pooling so synchronous same-port restarts on this current-thread
+    // runtime never reuse a closed keep-alive socket from the previous supervisor.
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("build reqwest client");
+    assert_eq!(client.get(format!("{ui_url1}/healthz")).send().await.unwrap().status(), StatusCode::OK);
+    let commit = client
+        .post(format!("{ui_url1}/stores/primary/api/v1/commit"))
+        .header("origin", &ui_url1)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({
+            "client_op_id": "restart-keep-note-1",
+            "preconditions": [],
+            "ops": [CommitOp::PutNode {
+                id: Some("note:keep-across-restart".into()),
+                tags: vec!["note".into()],
+                owner: "human:owner".into(),
+                body: serde_json::json!({ "text": "preserve me across imp up restart" }),
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(commit.status(), StatusCode::OK, "{}", commit.text().await.unwrap_or_default());
+
+    // 2. `--dry-run`, `--init-only`, `--supervised`, foreign `--port`, and invalid config
+    //    must all leave the running supervisor untouched with the exact same PID.
+    let dry = mk().args(["up", "--dry-run", "--json"]).output().unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_v: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_v["already_running"], true);
+    assert_eq!(dry_v["would_restart"], true);
+
+    let init_only = mk().args(["up", "--init-only", "--json"]).output().unwrap();
+    assert!(init_only.status.success(), "{}", String::from_utf8_lossy(&init_only.stderr));
+
+    let sup_dup = mk()
+        .args(["up", "--supervised", "--port", &port1.to_string()])
+        .output()
+        .unwrap();
+    assert!(!sup_dup.status.success(), "--supervised must not replace a live supervisor");
+    let sup_dup_err = String::from_utf8_lossy(&sup_dup.stderr);
+    assert!(
+        sup_dup_err.contains("another supervisor is already listening"),
+        "unexpected --supervised stderr: {sup_dup_err}"
+    );
+
+    let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let foreign_port = foreign.local_addr().unwrap().port();
+    let foreign_up = mk()
+        .args(["up", "--detach", "--port", &foreign_port.to_string()])
+        .output()
+        .unwrap();
+    assert!(!foreign_up.status.success(), "foreign port must fail");
+    let foreign_err = String::from_utf8_lossy(&foreign_up.stderr);
+    assert!(
+        foreign_err.contains("already in use"),
+        "expected clear port-in-use error, got: {foreign_err}"
+    );
+    assert!(std::net::TcpStream::connect(("127.0.0.1", foreign_port)).is_ok());
+    drop(foreign);
+
+    fs::write(&cfg_path, "[ui]\nbind = \"0.0.0.0\"\n").unwrap();
+    let bad_cfg = mk().args(["up", "--detach"]).output().unwrap();
+    assert!(!bad_cfg.status.success(), "non-loopback config must fail before stopping");
+    fs::write(&cfg_path, &cfg_v1).unwrap();
+
+    let st_same = send_supervise_request(&sock, &SuperviseRequest::Status).await.unwrap();
+    assert_eq!(st_same.supervisor_pid, Some(sup_pid1));
+    assert!(common::is_pid_alive(sup_pid1 as i32));
+    // Re-snapshot in case the brief config write triggered a lead reconcile.
+    let mut pids1_all = pids1;
+    for p in collect_all_status_pids(&st_same) {
+        if !pids1_all.contains(&p) {
+            pids1_all.push(p);
+        }
+    }
+
+    // 3. Second `imp up --detach` (Text mode, same port) cleanly replaces supervisor 1.
+    let up2 = mk().args(["up", "--detach"]).output().unwrap();
+    assert!(up2.status.success(), "up2 failed: {}", String::from_utf8_lossy(&up2.stderr));
+    let up2_stdout = String::from_utf8_lossy(&up2.stdout);
+    assert!(
+        up2_stdout.contains(&format!("Restarting running Impromptu supervisor (pid={sup_pid1})...")),
+        "missing restart notice in stdout:\n{up2_stdout}"
+    );
+    let st2 = wait_for_lead_state(&sock, LeadAgentState::Ready, Duration::from_secs(25)).await;
+    let sup_pid2 = st2.supervisor_pid.expect("sup_pid2");
+    let lead_pid2 = st2.lead.as_ref().and_then(|l| l.pid).expect("lead_pid2");
+    assert_ne!(sup_pid2, sup_pid1);
+    assert_ne!(lead_pid2, lead_pid1);
+    assert_all_pids_dead(&pids1_all, "after second imp up --detach");
+    assert_eq!(client.get(format!("{ui_url1}/healthz")).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(client.get(format!("{ui_url1}/readyz")).send().await.unwrap().status(), StatusCode::OK);
+    let tags2 = query_lead_actor_tags(&client, &ui_url1).await.expect("agent:lead after restart");
+    assert!(tags2.iter().any(|t| t == "role:lead") && !tags2.iter().any(|t| t == "offline"), "tags2={tags2:?}");
+    {
+        let store = impromptu::supervise::open_sqlite_store_at(&store_path, true).await.unwrap();
+        let lead_node = store.node_get("agent:lead").unwrap().expect("agent:lead node");
+        assert_eq!(
+            lead_node.body.pointer("/meta/pid").and_then(Value::as_u64),
+            Some(u64::from(lead_pid2))
+        );
+        let note = store.node_get("note:keep-across-restart").unwrap().expect("preserved note");
+        assert_eq!(note.body["text"], "preserve me across imp up restart");
+    }
+    let pids2 = collect_all_status_pids(&st2);
+
+    // 4. Editing `config.toml` (new port + new model) and re-running `imp up --detach --json`
+    //    emits pure JSON, releases the old port, and serves the updated config.
+    let cfg_v2 = format!("[ui]\nbind = \"127.0.0.1\"\nport = {port2}\n\n[models]\ndefault = \"echo:v2\"\n");
+    fs::write(&cfg_path, &cfg_v2).unwrap();
+    let up3 = mk().args(["up", "--detach", "--json"]).output().unwrap();
+    assert!(up3.status.success(), "up3 failed: {}", String::from_utf8_lossy(&up3.stderr));
+    let ready3: Value = serde_json::from_slice(&up3.stdout).expect("up3 stdout must stay pure JSON");
+    let ui_url3 = ready3["ui_url"].as_str().unwrap().to_string();
+    assert_eq!(ui_url3, format!("http://127.0.0.1:{port2}"));
+    let st3 = wait_for_lead_state(&sock, LeadAgentState::Ready, Duration::from_secs(25)).await;
+    let sup_pid3 = st3.supervisor_pid.expect("sup_pid3");
+    let lead_pid3 = st3.lead.as_ref().and_then(|l| l.pid).expect("lead_pid3");
+    assert_ne!(sup_pid3, sup_pid2);
+    assert_ne!(lead_pid3, lead_pid2);
+    assert_eq!(st3.lead.as_ref().and_then(|l| l.model.as_deref()), Some("echo:v2"));
+    assert_all_pids_dead(&pids2, "after config-change imp up --detach");
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port1)).is_ok(),
+        "old port {port1} was not released"
+    );
+    assert_eq!(client.get(format!("{ui_url3}/healthz")).send().await.unwrap().status(), StatusCode::OK);
+    let pids3 = collect_all_status_pids(&st3);
+
+    // 5. Removing `[models]` and restarting into foreground `imp up` replaces the detached
+    //    supervisor, marks `agent:lead` offline in store.db, and keeps user data intact.
+    fs::write(&cfg_path, format!("[ui]\nbind = \"127.0.0.1\"\nport = {port2}\n")).unwrap();
+    let (fg_child, ready4) = spawn_imp_up_ready(
+        &imp_bin,
+        &home,
+        &cfg_home,
+        &state_home,
+        &data_dir,
+        port2,
+        &tmp.path().join("fg_restart.stderr.log"),
+    );
+    let sup_pid4 = ready4["supervisor_pid"].as_u64().unwrap() as u32;
+    assert_ne!(sup_pid4, sup_pid3);
+    assert_eq!(ready4["lead"]["state"], "waiting_for_provider");
+    assert_all_pids_dead(&pids3, "after foreground imp up restart");
+    assert_eq!(client.get(format!("{ui_url3}/healthz")).send().await.unwrap().status(), StatusCode::OK);
+    assert_lead_actor_offline_in_db(&store_path).await;
+    {
+        let store = impromptu::supervise::open_sqlite_store_at(&store_path, true).await.unwrap();
+        let note = store.node_get("note:keep-across-restart").unwrap().expect("preserved note");
+        assert_eq!(note.body["text"], "preserve me across imp up restart");
+    }
+
+    shutdown_imp_up(fg_child, &sock).await;
+    assert!(!common::is_pid_alive(sup_pid4 as i32));
+}
+
+#[tokio::test]
+async fn imp_up_recovers_from_stale_socket_and_rejects_foreign_port_and_non_socket() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("xdg_config");
+    let state_home = tmp.path().join("xdg_state");
+    let data_home = tmp.path().join("xdg_data");
+    let run_dir = state_home.join("impromptu/run");
+    for d in [&home, &cfg_home, &state_home, &data_home, &run_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = run_dir.join("supervise.sock");
+
+    let imp_bin = common::find_imp_binary();
+    let _guard = IsolatedDownGuard {
+        imp_bin: imp_bin.clone(),
+        home: home.clone(),
+        cfg_home: cfg_home.clone(),
+        state_home: state_home.clone(),
+        data_home: data_home.clone(),
+    };
+    let mk = || {
+        let mut cmd = isolated_imp_cmd(&imp_bin, &home, &cfg_home, &state_home, &data_home);
+        cmd.env_remove("IMP_SUPERVISE_DETACHED").stdin(Stdio::null());
+        cmd
+    };
+
+    let help = mk().args(["--help"]).output().unwrap();
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("(re)start Impromptu"),
+        "expected (re)start in imp --help:\n{}",
+        String::from_utf8_lossy(&help.stdout)
+    );
+
+    // 1. Unrelated process holding the requested UI port fails clearly without touching it.
+    let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let foreign_port = foreign.local_addr().unwrap().port();
+    let busy = mk()
+        .args(["up", "--detach", "--port", &foreign_port.to_string()])
+        .output()
+        .unwrap();
+    assert!(!busy.status.success());
+    let busy_err = String::from_utf8_lossy(&busy.stderr);
+    assert!(
+        busy_err.contains(&format!("127.0.0.1:{foreign_port} is already in use")),
+        "unexpected stderr: {busy_err}"
+    );
+    assert!(std::net::TcpStream::connect(("127.0.0.1", foreign_port)).is_ok());
+    drop(foreign);
+
+    // 2. Non-socket regular file at `supervise.sock` is refused and never unlinked.
+    fs::write(&sock, b"not-a-socket").unwrap();
+    let non_sock = mk().args(["up", "--detach", "--port", "0"]).output().unwrap();
+    assert!(!non_sock.status.success());
+    assert!(
+        String::from_utf8_lossy(&non_sock.stderr).contains("refusing to unlink non-socket"),
+        "stderr: {}",
+        String::from_utf8_lossy(&non_sock.stderr)
+    );
+    assert_eq!(fs::read(&sock).unwrap(), b"not-a-socket");
+    fs::remove_file(&sock).unwrap();
+
+    // 3. Live unresponsive Unix socket is refused and never unlinked.
+    let live_unresponsive = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let hung = mk().args(["up", "--detach", "--port", "0"]).output().unwrap();
+    assert!(!hung.status.success());
+    assert!(
+        String::from_utf8_lossy(&hung.stderr).contains("another supervisor is already listening"),
+        "stderr: {}",
+        String::from_utf8_lossy(&hung.stderr)
+    );
+    assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+
+    // 4. Dropping the listener leaves a stale `supervise.sock`: `--dry-run` keeps it,
+    //    then `imp up --detach` cleans it up and starts normally without error.
+    drop(live_unresponsive);
+    assert!(fs::symlink_metadata(&sock).is_ok(), "stale socket must remain on disk");
+    let dry = mk().args(["up", "--dry-run", "--port", "0", "--json"]).output().unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_v: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_v["already_running"], false);
+    assert_eq!(dry_v["would_restart"], false);
+    assert!(fs::symlink_metadata(&sock).is_ok(), "--dry-run must not unlink stale socket");
+
+    let up = mk().args(["up", "--detach", "--port", "0", "--json"]).output().unwrap();
+    assert!(up.status.success(), "stale socket recovery failed: {}", String::from_utf8_lossy(&up.stderr));
+    let ready: Value = serde_json::from_slice(&up.stdout).unwrap();
+    let ui_url = ready["ui_url"].as_str().unwrap();
+    let sup_pid = ready["supervisor_pid"].as_u64().unwrap() as i32;
+    assert_eq!(
+        http_client().get(format!("{ui_url}/healthz")).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let down = mk().args(["down", "--json"]).output().unwrap();
+    assert!(down.status.success(), "{}", String::from_utf8_lossy(&down.stderr));
+    assert!(!common::is_pid_alive(sup_pid));
+}
