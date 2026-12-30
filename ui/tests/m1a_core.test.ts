@@ -1036,126 +1036,212 @@ describe('ui/core/motion.ts (headless physics & tiers)', () => {
   });
 
   it('preserves instantaneous position and velocity across mid-flight spring().retarget() and stays critically damped', async () => {
+    // Drive spring() with a deterministic monotonic clock + rAF harness so OS scheduler
+    // preemption under parallel test load cannot drift tick/retarget timestamps.
+    const g = globalThis as typeof globalThis & {
+      requestAnimationFrame?: (cb: (t: number) => void) => number;
+      cancelAnimationFrame?: (id: number) => void;
+    };
+    const perfObj = g.performance;
+    const origNowDesc = Object.getOwnPropertyDescriptor(perfObj, 'now');
+    const origRafDesc = Object.getOwnPropertyDescriptor(g, 'requestAnimationFrame');
+    const origCancelDesc = Object.getOwnPropertyDescriptor(g, 'cancelAnimationFrame');
+
+    let nowMs = 1_000;
+    let nextRafId = 1;
+    const pendingRafs = new Map<number, (t: number) => void>();
+    const MAX_FRAMES = 200;
+
+    const stepFrame = (dtMs = 16): boolean => {
+      nowMs += dtMs;
+      if (pendingRafs.size === 0) return false;
+      const batch = [...pendingRafs.entries()];
+      pendingRafs.clear();
+      for (const [, cb] of batch) cb(nowMs);
+      return true;
+    };
+    const runUntil = (cond: () => boolean, dtMs = 16, maxFrames = MAX_FRAMES): number => {
+      let frames = 0;
+      while (!cond()) {
+        assert.ok(frames < maxFrames, `spring did not satisfy condition within ${maxFrames} frames (${maxFrames * dtMs}ms)`);
+        assert.ok(pendingRafs.size > 0, `spring stopped scheduling frames after ${frames} frames before condition was met`);
+        stepFrame(dtMs);
+        frames++;
+      }
+      return frames;
+    };
+    const drainFrames = (dtMs = 16, maxFrames = MAX_FRAMES): number => {
+      let frames = 0;
+      while (pendingRafs.size > 0) {
+        assert.ok(frames < maxFrames, `spring did not settle within ${maxFrames} frames (${maxFrames * dtMs}ms)`);
+        stepFrame(dtMs);
+        frames++;
+      }
+      return frames;
+    };
+
+    Object.defineProperty(perfObj, 'now', {
+      configurable: true,
+      writable: true,
+      value: () => nowMs,
+    });
+    Object.defineProperty(g, 'requestAnimationFrame', {
+      configurable: true,
+      writable: true,
+      value: (cb: (t: number) => void): number => {
+        const id = nextRafId++;
+        pendingRafs.set(id, cb);
+        return id;
+      },
+    });
+    Object.defineProperty(g, 'cancelAnimationFrame', {
+      configurable: true,
+      writable: true,
+      value: (id: number): void => {
+        pendingRafs.delete(id);
+      },
+    });
+
     const ac = new AbortController();
-    const trace: number[] = [];
-    let midResolved = false;
-    let resolveMid!: () => void;
-    const reachedMid = new Promise<void>((r) => {
-      resolveMid = r;
-    });
-    const s = spring(0, {
-      preset: 'spatial',
-      onUpdate: (v) => {
-        trace.push(v);
-        if (!midResolved && v >= 90) {
-          midResolved = true;
-          resolveMid();
-        }
-      },
-      signal: ac.signal,
-    });
+    try {
+      const trace: number[] = [];
+      let midReached = false;
+      const s = spring(0, {
+        preset: 'spatial',
+        onUpdate: (v) => {
+          trace.push(v);
+          if (!midReached && v >= 90) midReached = true;
+        },
+        signal: ac.signal,
+      });
 
-    const first = s.retarget(200);
-    await reachedMid;
+      const first = s.retarget(200);
+      runUntil(() => midReached);
 
-    const posBefore = s.value.value;
-    const velBefore = s.velocity();
-    assert.ok(posBefore >= 90 && posBefore < 198, `expected mid-flight position, got ${posBefore}`);
-    assert.ok(velBefore > 0, `expected positive forward velocity, got ${velBefore}`);
+      const posBefore = s.value.value;
+      const velBefore = s.velocity();
+      assert.ok(posBefore >= 90 && posBefore < 198, `expected mid-flight position, got ${posBefore}`);
+      assert.ok(velBefore > 0, `expected positive forward velocity, got ${velBefore}`);
 
-    const reversed = s.retarget(0);
-    const posAfter = s.value.value;
-    const velAfter = s.velocity();
+      const reversed = s.retarget(0);
+      const posAfter = s.value.value;
+      const velAfter = s.velocity();
 
-    // C1-continuous: <= 2px position jump and exact velocity carryover before smooth turnaround.
-    assert.ok(Math.abs(posAfter - posBefore) <= 2, `position jumped: ${posBefore} -> ${posAfter}`);
-    assert.ok(Math.abs(velAfter - velBefore) < 0.05, `velocity jumped: ${velBefore} -> ${velAfter}`);
-    assert.ok(velAfter > 0, 'positive momentum must carry smoothly into reversal');
+      // C1-continuous: <= 2px position jump and exact velocity carryover before smooth turnaround.
+      assert.ok(Math.abs(posAfter - posBefore) <= 2, `position jumped: ${posBefore} -> ${posAfter}`);
+      assert.ok(Math.abs(velAfter - velBefore) < 0.05, `velocity jumped: ${velBefore} -> ${velAfter}`);
+      assert.ok(velAfter > 0, 'positive momentum must carry smoothly into reversal');
 
-    await first;
-    await reversed;
-    assert.equal(s.value.value, 0);
-    assert.equal(s.value.peek(), 0);
-    assert.equal(s.velocity(), 0);
-    assert.ok(trace.length >= 4);
+      drainFrames();
+      await first;
+      await reversed;
+      assert.equal(pendingRafs.size, 0, 'settled spring must leave 0 pending rAF callbacks');
+      assert.equal(s.value.value, 0);
+      assert.equal(s.value.peek(), 0);
+      assert.equal(s.velocity(), 0);
+      assert.ok(trace.length >= 4);
 
-    // Sub-frame retarget (before first 16ms tick) preserves exact analytical velocity continuity.
-    const sub = spring(0, { preset: 'spatial', signal: ac.signal });
-    const sub1 = sub.retarget(200);
-    await new Promise((r) => setTimeout(r, 12));
-    const subVb = sub.velocity();
-    const sub2 = sub.retarget(0);
-    const subVa = sub.velocity();
-    assert.ok(subVb > 0.5, `expected sub-frame velocity > 0.5, got ${subVb}`);
-    assert.ok(Math.abs(subVa - subVb) < 0.05, `sub-frame velocity dropped: ${subVb} -> ${subVa}`);
-    await Promise.all([sub1, sub2]);
-    assert.equal(sub.value.value, 0);
+      // Sub-frame retarget (before first 16ms tick) preserves exact analytical velocity continuity.
+      const sub = spring(0, { preset: 'spatial', signal: ac.signal });
+      const sub1 = sub.retarget(200);
+      nowMs += 12; // advance 12ms without firing the 16ms rAF
+      const subVb = sub.velocity();
+      const sub2 = sub.retarget(0);
+      const subVa = sub.velocity();
+      assert.ok(subVb > 0.5, `expected sub-frame velocity > 0.5, got ${subVb}`);
+      assert.ok(Math.abs(subVa - subVb) < 0.05, `sub-frame velocity dropped: ${subVb} -> ${subVa}`);
+      drainFrames();
+      await Promise.all([sub1, sub2]);
+      assert.equal(pendingRafs.size, 0);
+      assert.equal(sub.value.value, 0);
 
-    // Re-entrant retarget() inside onUpdate (both mid-flight and on settle) completes cleanly.
-    let reentrantPromise: Promise<void> | null = null;
-    let chained = false;
-    const reentrant = spring(0, {
-      preset: 'snappy',
-      signal: ac.signal,
-      onUpdate: (v) => {
-        if (!chained && v === 100) {
-          chained = true;
-          reentrantPromise = reentrant.retarget(50);
-        }
-      },
-    });
-    await reentrant.retarget(100);
-    assert.equal(chained, true);
-    assert.notEqual(reentrantPromise, null);
-    await reentrantPromise!;
-    assert.equal(reentrant.value.value, 50);
-    assert.equal(reentrant.velocity(), 0);
+      // Re-entrant retarget() inside onUpdate (both mid-flight and on settle) completes cleanly.
+      let reentrantPromise: Promise<void> | null = null;
+      let chained = false;
+      const reentrant = spring(0, {
+        preset: 'snappy',
+        signal: ac.signal,
+        onUpdate: (v) => {
+          if (!chained && v === 100) {
+            chained = true;
+            reentrantPromise = reentrant.retarget(50);
+          }
+        },
+      });
+      const reentrantFirst = reentrant.retarget(100);
+      drainFrames();
+      await reentrantFirst;
+      assert.equal(chained, true);
+      assert.notEqual(reentrantPromise, null);
+      await reentrantPromise!;
+      assert.equal(pendingRafs.size, 0);
+      assert.equal(reentrant.value.value, 50);
+      assert.equal(reentrant.velocity(), 0);
 
-    // Small-domain spring (e.g. scale 0.96 -> 1.0) animates across frames without premature 0.01 snap.
-    const smallSamples: number[] = [];
-    const small = spring(0.96, {
-      preset: 'snappy',
-      signal: ac.signal,
-      onUpdate: (v) => smallSamples.push(v),
-    });
-    await small.retarget(1.0);
-    assert.equal(small.value.value, 1.0);
-    assert.ok(smallSamples.some((v) => v > 0.99 && v < 0.9999), `expected fine settle steps, got ${smallSamples.join(',')}`);
+      // Small-domain spring (e.g. scale 0.96 -> 1.0) animates across frames without premature 0.01 snap.
+      const smallSamples: number[] = [];
+      const small = spring(0.96, {
+        preset: 'snappy',
+        signal: ac.signal,
+        onUpdate: (v) => smallSamples.push(v),
+      });
+      const smallDone = small.retarget(1.0);
+      drainFrames();
+      await smallDone;
+      assert.equal(pendingRafs.size, 0);
+      assert.equal(small.value.value, 1.0);
+      assert.ok(smallSamples.some((v) => v > 0.99 && v < 0.9999), `expected fine settle steps, got ${smallSamples.join(',')}`);
 
-    // Critically damped snappy spring settles without overshoot.
-    let maxVal = 0;
-    const snappy = spring(0, {
-      preset: 'snappy',
-      onUpdate: (v) => {
-        if (v > maxVal) maxVal = v;
-      },
-      signal: ac.signal,
-    });
-    await snappy.retarget(100);
-    assert.equal(snappy.value.value, 100);
-    assert.ok(maxVal <= 100.01, `critically damped spring overshot to ${maxVal}`);
+      // Critically damped snappy spring settles without overshoot.
+      let maxVal = 0;
+      const snappy = spring(0, {
+        preset: 'snappy',
+        onUpdate: (v) => {
+          if (v > maxVal) maxVal = v;
+        },
+        signal: ac.signal,
+      });
+      const snappyDone = snappy.retarget(100);
+      drainFrames();
+      await snappyDone;
+      assert.equal(pendingRafs.size, 0);
+      assert.equal(snappy.value.value, 100);
+      assert.ok(maxVal <= 100.01, `critically damped spring overshot to ${maxVal}`);
 
-    // Bouncy (zeta = 0.80) overshoots <= 1.6% and settles cleanly.
-    let bouncyMax = 0;
-    const bouncy = spring(0, {
-      preset: 'bouncy',
-      onUpdate: (v) => {
-        if (v > bouncyMax) bouncyMax = v;
-      },
-      signal: ac.signal,
-    });
-    await bouncy.retarget(100);
-    assert.equal(bouncy.value.value, 100);
-    assert.ok(bouncyMax > 100 && bouncyMax <= 101.65, `expected <=1.6% overshoot, got ${bouncyMax - 100}%`);
+      // Bouncy (zeta = 0.80) overshoots <= 1.6% and settles cleanly.
+      let bouncyMax = 0;
+      const bouncy = spring(0, {
+        preset: 'bouncy',
+        onUpdate: (v) => {
+          if (v > bouncyMax) bouncyMax = v;
+        },
+        signal: ac.signal,
+      });
+      const bouncyDone = bouncy.retarget(100);
+      drainFrames();
+      await bouncyDone;
+      assert.equal(pendingRafs.size, 0);
+      assert.equal(bouncy.value.value, 100);
+      assert.ok(bouncyMax > 100 && bouncyMax <= 101.65, `expected <=1.6% overshoot, got ${bouncyMax - 100}%`);
 
-    // AbortSignal tears down an in-flight spring and resolves its promise immediately.
-    const abortCtrl = new AbortController();
-    const aborted = spring(0, { preset: 'spatial', signal: abortCtrl.signal });
-    const inflight = aborted.retarget(500);
-    abortCtrl.abort();
-    await inflight;
-    assert.equal(aborted.velocity(), 0);
-    assert.ok(aborted.value.value < 500);
-    ac.abort();
+      // AbortSignal tears down an in-flight spring and resolves its promise immediately.
+      const abortCtrl = new AbortController();
+      const aborted = spring(0, { preset: 'spatial', signal: abortCtrl.signal });
+      const inflight = aborted.retarget(500);
+      assert.equal(pendingRafs.size, 1);
+      abortCtrl.abort();
+      assert.equal(pendingRafs.size, 0, 'aborting an in-flight spring must cancel its scheduled rAF');
+      await inflight;
+      assert.equal(aborted.velocity(), 0);
+      assert.ok(aborted.value.value < 500);
+    } finally {
+      ac.abort();
+      if (origNowDesc) Object.defineProperty(perfObj, 'now', origNowDesc);
+      else Reflect.deleteProperty(perfObj, 'now');
+      if (origRafDesc) Object.defineProperty(g, 'requestAnimationFrame', origRafDesc);
+      else Reflect.deleteProperty(g, 'requestAnimationFrame');
+      if (origCancelDesc) Object.defineProperty(g, 'cancelAnimationFrame', origCancelDesc);
+      else Reflect.deleteProperty(g, 'cancelAnimationFrame');
+    }
   });
 });

@@ -4968,7 +4968,13 @@ describe('Offline M2.1: causal outbox, non-stealing leader lock, probeOp & loopb
       hub.attachPort(ch.port1 as unknown as Parameters<typeof hub.attachPort>[0]);
       return { onerror: null, port: ch.port2 as unknown as import('../core/host/store.ts').SharedWorkerLike['port'] };
     };
-    const hop2 = (): Promise<void> => new Promise((r) => setTimeout(r, 8));
+    const waitUntil = async (pred: () => boolean, label: string, timeoutMs = 1_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() >= deadline) throw new Error(`waitUntil(${label}) timed out after ${timeoutMs}ms`);
+        await sleep(3);
+      }
+    };
     const ac = new AbortController();
     const s1: unknown[] = [];
     const s2: unknown[] = [];
@@ -4976,7 +4982,7 @@ describe('Offline M2.1: causal outbox, non-stealing leader lock, probeOp & loopb
     let tr2: ReturnType<typeof createStoreTransport> | null = null;
     try {
       tr1.connect({ storeId: 'default', storeUid: null, sinceSeq: 0, schemaVersion: 1 }, () => {}, ac.signal);
-      await hop2();
+      await waitUntil(() => openedUrls.length >= 1, 'tr1 opened SSE stream');
       assert.equal(openedUrls.length, 1);
       assert.match(openedUrls[0]!, /chrome_summary=1/);
       assert.match(openedUrls[0]!, /exclude_prefixes=agent%3A/);
@@ -4986,7 +4992,8 @@ describe('Offline M2.1: causal outbox, non-stealing leader lock, probeOp & loopb
       // Second tab subscribing later receives the cached `chrome_summary` immediately with 0 extra SSE streams or HTTP GETs.
       tr2 = createStoreTransport({ createSharedWorker: mkSw, watchFilter: { excludePrefixes: ['agent:'] }, onChromeSummary: (s) => s2.push(s) });
       tr2.connect({ storeId: 'default', storeUid: null, sinceSeq: 0, schemaVersion: 1 }, () => {}, ac.signal);
-      await hop2();
+      await waitUntil(() => s1.length >= 1 && s2.length >= 1, 'both tabs received chrome_summary');
+      await sleep(10);
       assert.equal(openedUrls.length, 1);
       assert.equal(s1.length, 1);
       assert.deepEqual(s2, s1);
