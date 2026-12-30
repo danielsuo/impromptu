@@ -1206,7 +1206,7 @@ impl PreviewManager {
                 (path, Some(td))
             }
         };
-        let final_store = validated_store.unwrap_or_else(|| resolved_dir.join("store.db"));
+        let final_store = validated_store.unwrap_or_else(|| resolved_dir.join("state/store.db"));
         if final_store == resolved_dir {
             return Err(ImpToolError::new(
                 ImpToolErrorCode::InvalidBounds,

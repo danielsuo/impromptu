@@ -77,8 +77,11 @@ pub struct UpArgs {
     #[arg(long, conflicts_with_all = ["supervised", "detach"])]
     pub service: bool,
     /// Expose the loopback web UI over private Tailscale HTTPS (`tailscale serve`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_tailscale")]
     pub tailscale: bool,
+    /// Skip automatic Tailscale HTTPS discovery and keep `imp up` localhost-only.
+    #[arg(long = "no-tailscale", conflicts_with = "tailscale")]
+    pub no_tailscale: bool,
     /// Tailscale Serve HTTPS port used with `--tailscale` (defaults to 443).
     #[arg(long = "https-port", value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
     pub https_port: Option<u16>,
@@ -86,8 +89,11 @@ pub struct UpArgs {
     #[arg(long)]
     pub pair: bool,
     /// Run the guided first-run setup wizard.
-    #[arg(long, conflicts_with = "supervised")]
+    #[arg(long, conflicts_with_all = ["supervised", "no_setup"])]
     pub setup: bool,
+    /// Skip automatic first-run setup on a new install.
+    #[arg(long = "no-setup", conflicts_with = "setup")]
+    pub no_setup: bool,
     /// Skip interactive prompts (and do not wait for pairing redemption).
     #[arg(long = "non-interactive")]
     pub non_interactive: bool,

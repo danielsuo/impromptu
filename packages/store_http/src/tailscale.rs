@@ -955,42 +955,118 @@ async fn run_tailscale_json(
     }
 }
 
+const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn non_running_status_rank(state: &RemoteAccessState) -> u8 {
+    match state {
+        RemoteAccessState::NotInstalled => 0,
+        RemoteAccessState::DaemonStopped => 1,
+        _ => 2,
+    }
+}
+
+pub(crate) fn tailscale_probe_candidates<'a>(
+    explicit: Option<&'a Path>,
+    fallback: Option<&'a Path>,
+) -> Vec<&'a Path> {
+    if let Some(bin) = explicit {
+        return vec![bin];
+    }
+    let primary = Path::new("tailscale");
+    let mut out = vec![primary];
+    if let Some(app_cli) = fallback {
+        if app_cli != primary && is_executable_file(app_cli) {
+            out.push(app_cli);
+        }
+    }
+    out
+}
+
 /// Executes a bounded (`<= 2 s`), read-only `tailscale {status,serve status} --json`
 /// probe with scrubbed child environment and zero host mutation.
 pub async fn probe_remote_access(
     opts: &RemoteAccessProbeOptions,
     cancel: Option<&CancellationToken>,
 ) -> RemoteAccessStatus {
-    let bin = opts
-        .tailscale_bin
-        .as_deref()
-        .unwrap_or_else(|| Path::new("tailscale"));
+    let fallback = cfg!(target_os = "macos").then(|| Path::new(MACOS_TAILSCALE_APP_CLI));
+    let candidates = tailscale_probe_candidates(opts.tailscale_bin.as_deref(), fallback);
+    probe_remote_access_with_candidates(opts, &candidates, cancel).await
+}
+
+pub(crate) async fn probe_remote_access_with_candidates(
+    opts: &RemoteAccessProbeOptions,
+    candidates: &[&Path],
+    cancel: Option<&CancellationToken>,
+) -> RemoteAccessStatus {
     let cap = opts.timeout.min(MAX_REMOTE_ACCESS_PROBE_TIMEOUT);
     let deadline = tokio::time::Instant::now() + cap;
-    let status_bytes = match run_tailscale_json(bin, &["status", "--json"], cap, cancel).await {
-        Ok(b) => b,
-        Err(ProbeCmdErr::NotInstalled) => {
-            return make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints());
-        }
-        Err(ProbeCmdErr::TimedOut) => {
-            return make_status(
+    let mut best_early: Option<(u8, RemoteAccessStatus)> = None;
+    let mut selected: Option<(&Path, Vec<u8>, i64)> = None;
+    for (idx, &bin) in candidates.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // Reserve half the remaining budget so a hung primary CLI (e.g. Homebrew tailscale
+        // talking to a stopped socket) cannot starve a running macOS Tailscale.app fallback.
+        let budget = if idx + 1 < candidates.len() && remaining > Duration::from_millis(2) {
+            remaining / 2
+        } else {
+            remaining
+        };
+        let early = match run_tailscale_json(bin, &["status", "--json"], budget, cancel).await {
+            Ok(b) => {
+                let now_ms = epoch_now_ms();
+                match classify_status_only(opts, &b, now_ms) {
+                    StatusCheck::Running(_) => {
+                        selected = Some((bin, b, now_ms));
+                        break;
+                    }
+                    StatusCheck::Done(st) => st,
+                }
+            }
+            Err(ProbeCmdErr::NotInstalled) => {
+                make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints())
+            }
+            Err(ProbeCmdErr::TimedOut) => make_status(
                 opts,
                 RemoteAccessState::DaemonStopped,
                 daemon_stopped_hint(true),
-            );
-        }
-        Err(ProbeCmdErr::Failed) => {
-            return make_status(
+            ),
+            Err(ProbeCmdErr::Failed) => make_status(
                 opts,
                 RemoteAccessState::DaemonStopped,
                 daemon_stopped_hint(false),
-            );
+            ),
+        };
+        let rank = non_running_status_rank(&early.state);
+        if best_early.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+            best_early = Some((rank, early));
         }
-    };
-    let now_ms = epoch_now_ms();
-    if let StatusCheck::Done(early) = classify_status_only(opts, &status_bytes, now_ms) {
-        return early;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
     }
+    let Some((bin, status_bytes, now_ms)) = selected else {
+        return best_early.map(|(_, st)| st).unwrap_or_else(|| {
+            make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints())
+        });
+    };
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let serve_bytes =
         match run_tailscale_json(bin, &["serve", "status", "--json"], remaining, cancel).await {
@@ -2117,4 +2193,85 @@ pub(crate) async fn authenticate_and_claim_tailscale_unix_request(
         device_scope,
         claimed_cookies: None,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn store_http_probe_remote_access_falls_back_to_running_app_cli_for_status_and_serve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write_exe = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let primary_log = tmp.path().join("primary.log");
+        let primary = tmp.path().join("brew/tailscale");
+        write_exe(
+            &primary,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'failed to connect to local Tailscale service; is Tailscale running?' >&2\nexit 1\n",
+                primary_log.display()
+            ),
+        );
+
+        let app_log = tmp.path().join("app.log");
+        let app_cli = tmp.path().join("Applications/Tailscale.app/Contents/MacOS/Tailscale");
+        write_exe(
+            &app_cli,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  status) printf '%s\\n' '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"mac.tail1234.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"tail1234.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"mac.tail1234.ts.net\"]}}' ;;\n  serve) printf '%s\\n' '{{\"TCP\":{{\"443\":{{\"HTTPS\":true}}}},\"Web\":{{\"mac.tail1234.ts.net:443\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"http://127.0.0.1:7710\"}}}}}}}}}}' ;;\nesac\n",
+                app_log.display()
+            ),
+        );
+
+        assert_eq!(
+            tailscale_probe_candidates(None, Some(&app_cli)),
+            vec![Path::new("tailscale"), app_cli.as_path()]
+        );
+        assert_eq!(
+            tailscale_probe_candidates(Some(&primary), Some(&app_cli)),
+            vec![primary.as_path()]
+        );
+        assert_eq!(
+            tailscale_probe_candidates(None, Some(&tmp.path().join("missing/Tailscale"))),
+            vec![Path::new("tailscale")]
+        );
+
+        let opts = RemoteAccessProbeOptions {
+            tailscale_bin: None,
+            listen_port: 7710,
+            base_path: String::new(),
+            public_url: Some("https://mac.tail1234.ts.net".into()),
+            device_auth: true,
+            auth_configured: true,
+            trusted_proxies_configured: true,
+            allow_funnel: false,
+            funnel_allow_paths: Vec::new(),
+            timeout: MAX_REMOTE_ACCESS_PROBE_TIMEOUT,
+        };
+
+        let res = probe_remote_access_with_candidates(&opts, &[&primary, &app_cli], None).await;
+        assert_eq!(res.state, RemoteAccessState::Active);
+        assert_eq!(res.https_url.as_deref(), Some("https://mac.tail1234.ts.net"));
+        assert_eq!(std::fs::read_to_string(&primary_log).unwrap(), "status --json\n");
+        assert_eq!(
+            std::fs::read_to_string(&app_log).unwrap(),
+            "status --json\nserve status --json\n"
+        );
+
+        let missing = tmp.path().join("missing/tailscale");
+        let stopped = probe_remote_access_with_candidates(&opts, &[&missing, &primary], None).await;
+        assert_eq!(stopped.state, RemoteAccessState::DaemonStopped);
+
+        let _ = std::fs::remove_file(&primary_log);
+        let running_first =
+            probe_remote_access_with_candidates(&opts, &[&app_cli, &primary], None).await;
+        assert_eq!(running_first.state, RemoteAccessState::Active);
+        assert!(!primary_log.exists());
+    }
 }

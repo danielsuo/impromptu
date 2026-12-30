@@ -880,11 +880,11 @@ fn create_and_render_pairing_with_caps(
             if te.is_human() {
                 eprintln!(
                     "{}",
-                    te.warn_line("[ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp up --setup' / 'imp up --tailscale') so imp ui accepts paired devices.")
+                    te.warn_line("[ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp up --setup' / 'imp up --tailscale') so imp accepts paired devices.")
                 );
             } else {
                 eprintln!(
-                    "[imp-pair] note: [ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp up --setup' / 'imp up --tailscale') so imp ui accepts paired devices."
+                    "[imp-pair] note: [ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp up --setup' / 'imp up --tailscale') so imp accepts paired devices."
                 );
             }
         }

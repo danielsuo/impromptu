@@ -1001,3 +1001,73 @@ fn imp_pair_auto_detects_tailscale_serve_and_store_http_config() {
     );
     assert!(!bad_toml_all.contains(secret_tok), "leaked TOML secret: {bad_toml_all}");
 }
+
+#[test]
+fn cli_pair_defaults_device_auth_true_and_uses_updated_disabled_copy() {
+    let imp = common::find_imp_binary();
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("cfg");
+    let xdg_state = tmp.path().join("state");
+    let empty_bin = tmp.path().join("bin");
+    let cfg_path = xdg_cfg.join("impromptu/config.toml");
+    let store_path = xdg_state.join("impromptu/store.db");
+    for d in [&home, cfg_path.parent().unwrap(), store_path.parent().unwrap(), &empty_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let run = |args: &[&str]| {
+        Command::new(&imp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("PATH", &empty_bin)
+            .args(args)
+            .output()
+            .expect("run imp pair")
+    };
+
+    // 1. Omitted [ui].device_auth defaults to true with zero warning.
+    fs::write(
+        &cfg_path,
+        format!("[store]\npath = \"{}\"\n\n[ui]\nbind = \"127.0.0.1\"\nport = 7742\n", store_path.display()),
+    )
+    .unwrap();
+    let json_out = run(&["pair", "--no-wait", "--json"]);
+    assert!(json_out.status.success(), "{}", String::from_utf8_lossy(&json_out.stderr));
+    let val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(val["device_auth_enabled"], true);
+
+    let text_out = run(&["pair", "--no-wait"]);
+    assert!(text_out.status.success(), "{}", String::from_utf8_lossy(&text_out.stderr));
+    let stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(!stderr.contains("device_auth is not enabled"), "unexpected warning: {stderr}");
+
+    // 2. Explicit device_auth = false warns with updated `so imp accepts paired devices` copy.
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[ui]\nbind = \"127.0.0.1\"\nport = 7742\ndevice_auth = false\n",
+            store_path.display()
+        ),
+    )
+    .unwrap();
+    let off_out = run(&["pair", "--no-wait"]);
+    assert!(off_out.status.success(), "{}", String::from_utf8_lossy(&off_out.stderr));
+    let off_stderr = String::from_utf8_lossy(&off_out.stderr);
+    assert!(off_stderr.contains("so imp accepts paired devices"), "stderr: {off_stderr}");
+    assert!(!off_stderr.contains("so imp ui accepts paired devices"), "stale copy: {off_stderr}");
+
+    // 3. allow_unauthenticated = true with omitted device_auth resolves to false.
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[ui]\nbind = \"127.0.0.1\"\nport = 7742\nallow_unauthenticated = true\n",
+            store_path.display()
+        ),
+    )
+    .unwrap();
+    let unauth_out = run(&["pair", "--no-wait", "--json"]);
+    assert!(unauth_out.status.success(), "{}", String::from_utf8_lossy(&unauth_out.stderr));
+    let unauth_val: Value = serde_json::from_slice(&unauth_out.stdout).unwrap();
+    assert_eq!(unauth_val["device_auth_enabled"], false);
+}

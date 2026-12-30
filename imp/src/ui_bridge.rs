@@ -141,7 +141,9 @@ impl impromptu::UiBackend for EmbeddedUi {
             expires_in: out.expires_in,
             expires_at_ms: out.expires_at_ms,
             auth_dir: offline.auth_dir,
-            device_auth_enabled: ui_cfg.device_auth.unwrap_or(false),
+            device_auth_enabled: ui_cfg
+                .device_auth
+                .unwrap_or(!ui_cfg.allow_unauthenticated.unwrap_or(false)),
             public_url: ui_cfg.public_url,
         })
     }
@@ -1129,6 +1131,15 @@ mod colocated {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let allow_remote = args.allow_remote || ui_cfg.allow_remote.unwrap_or(false);
+        let allow_unauthenticated = args.no_auth || ui_cfg.allow_unauthenticated.unwrap_or(false);
+        let device_auth = impromptu::store_server::resolve_colocated_device_auth(
+            ui_cfg.device_auth,
+            allow_unauthenticated,
+            allow_remote,
+            &bind,
+            cfg_ref,
+        )?;
         let launch = ColocatedUiLaunch {
             store: store.map(Path::to_path_buf),
             store_from_cli: store.is_some(),
@@ -1137,10 +1148,10 @@ mod colocated {
             config_path,
             bind,
             port,
-            allow_remote: args.allow_remote || ui_cfg.allow_remote.unwrap_or(false),
-            allow_unauthenticated: args.no_auth || ui_cfg.allow_unauthenticated.unwrap_or(false),
+            allow_remote,
+            allow_unauthenticated,
             auth_token,
-            device_auth: ui_cfg.device_auth.unwrap_or(false),
+            device_auth,
             auth_dir: ui_cfg.auth_dir,
             base_path: base_path.clone(),
             public_url: ui_cfg.public_url,
@@ -1229,18 +1240,28 @@ mod colocated {
             }
         } else {
             let auth_token = impromptu_ui::resolve_ui_auth_token(None, cfg_ref)?;
+            let bind = ui_cfg.bind.unwrap_or_else(|| "127.0.0.1".to_string());
+            let allow_remote = ui_cfg.allow_remote.unwrap_or(false);
+            let allow_unauthenticated = ui_cfg.allow_unauthenticated.unwrap_or(false);
+            let device_auth = impromptu::store_server::resolve_colocated_device_auth(
+                ui_cfg.device_auth,
+                allow_unauthenticated,
+                allow_remote,
+                &bind,
+                cfg_ref,
+            )?;
             ColocatedUiLaunch {
                 store: attached_store.map(Path::to_path_buf),
                 store_from_cli,
                 preset_store: preset_store_path(preset),
                 store_socket: opts.store_socket.map(Path::to_path_buf),
                 config_path,
-                bind: ui_cfg.bind.unwrap_or_else(|| "127.0.0.1".to_string()),
+                bind,
                 port: opts.ui_port.or(ui_cfg.port).unwrap_or(7700),
-                allow_remote: ui_cfg.allow_remote.unwrap_or(false),
-                allow_unauthenticated: ui_cfg.allow_unauthenticated.unwrap_or(false),
+                allow_remote,
+                allow_unauthenticated,
                 auth_token,
-                device_auth: ui_cfg.device_auth.unwrap_or(false),
+                device_auth,
                 auth_dir: ui_cfg.auth_dir,
                 base_path: impromptu_ui::settings::normalize_base_path(&ui_cfg.base_path)?,
                 public_url: ui_cfg.public_url,

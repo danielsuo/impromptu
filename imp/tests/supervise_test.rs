@@ -920,7 +920,10 @@ async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_resta
     fs::create_dir_all(&state_home).unwrap();
     fs::write(
         cfg_home.join("impromptu/config.toml"),
-        format!("[ui]\ndevice_auth = true\nauth_dir = {:?}\n", auth_dir.display().to_string()),
+        format!(
+            "[ui]\ndevice_auth = true\nauth_dir = {:?}\ntrusted_proxies = [\"127.0.0.1/32\"]\n",
+            auth_dir.display().to_string()
+        ),
     )
     .unwrap();
     let imp_bin = common::find_imp_binary();

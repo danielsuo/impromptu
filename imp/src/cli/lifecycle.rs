@@ -629,6 +629,315 @@ fn validate_nonzero_port(port: Option<u16>, flag: &str) -> Result<Option<u16>, S
     feature = "pkg-services",
     feature = "pkg-swarm",
 ))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AutoUpEnvFlags {
+    no_tailscale: bool,
+    no_setup: bool,
+    in_ci: bool,
+    in_test: bool,
+    is_tty: bool,
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+impl AutoUpEnvFlags {
+    fn from_process() -> Self {
+        use std::io::IsTerminal;
+        let truthy = |key: &str| {
+            std::env::var(key).ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            })
+        };
+        let non_empty = |key: &str| std::env::var_os(key).is_some_and(|v| !v.is_empty());
+        Self {
+            no_tailscale: truthy("IMP_NO_TAILSCALE"),
+            no_setup: truthy("IMP_NO_SETUP"),
+            in_ci: truthy("CI"),
+            in_test: crate::runtime::is_die_with_parent_enabled()
+                || non_empty("TEST_TMPDIR")
+                || non_empty("CARGO_MANIFEST_DIR")
+                || non_empty("NEXTEST"),
+            is_tty: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn should_bootstrap_starter_config(
+    args: &UpArgs,
+    cfg_exists: bool,
+    env_flags: &AutoUpEnvFlags,
+) -> bool {
+    !cfg_exists
+        && !args.dry_run
+        && !args.supervised
+        && !args.no_setup
+        && !env_flags.no_setup
+        && args.data_dir.is_none()
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn should_run_interactive_provider_setup(
+    args: &UpArgs,
+    fmt: OutputFormat,
+    is_first_run: bool,
+    env_flags: &AutoUpEnvFlags,
+) -> bool {
+    is_first_run
+        && !args.detach
+        && !args.service
+        && !args.supervised
+        && !args.pair
+        && !args.non_interactive
+        && !args.no_setup
+        && !args.dry_run
+        && !args.init_only
+        && args.data_dir.is_none()
+        && fmt == OutputFormat::Text
+        && env_flags.is_tty
+        && !env_flags.no_setup
+        && !env_flags.in_ci
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn should_auto_enable_tailscale(
+    args: &UpArgs,
+    layout_port: u16,
+    env_flags: &AutoUpEnvFlags,
+) -> bool {
+    !args.tailscale
+        && !args.no_tailscale
+        && !args.dry_run
+        && !args.init_only
+        && !args.supervised
+        && args.data_dir.is_none()
+        && layout_port != 0
+        && !env_flags.no_tailscale
+        && !env_flags.in_ci
+        && !env_flags.in_test
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn setup_env_with_ui(ui: Option<&dyn crate::UiBackend>) -> Result<SetupEnv, String> {
+    let mut env = SetupEnv::from_process()?;
+    env.has_env_ui_token |= ui.is_some_and(crate::UiBackend::has_env_auth_token);
+    Ok(env)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+fn print_tailscale_enabled_summary(
+    rep: &super::setup_tailscale::TailscaleReport,
+    fmt: OutputFormat,
+) {
+    if fmt != OutputFormat::Text {
+        return;
+    }
+    let t = style::Theme::stdout();
+    let verb = if rep.already_configured { "active" } else { "enabled" };
+    let msg = format!(
+        "Tailscale HTTPS {verb}: {} -> {} (run 'imp pair' to show a pairing QR code)",
+        rep.https_url, rep.target_url
+    );
+    if t.is_human() {
+        println!("{}", t.ok_line(&msg));
+    } else {
+        println!("[imp-setup] {msg}");
+    }
+    if !rep.updated_keys.is_empty() {
+        println!(
+            "[imp-setup] Updated {} (0600): {}",
+            rep.config_path.display(),
+            rep.updated_keys.join(", ")
+        );
+    }
+    if let Some(ref notice) = rep.ct_notice {
+        println!("[imp-setup] {notice}");
+    }
+    if let Some(ref warn) = rep.warning {
+        let te = style::Theme::stderr();
+        if te.is_human() {
+            eprintln!("{}", te.warn_line(warn));
+        } else {
+            eprintln!("[imp-setup] warning: {warn}");
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn maybe_auto_enable_tailscale(
+    env: &SetupEnv,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    port: u16,
+    https_port: u16,
+    fmt: OutputFormat,
+) -> bool {
+    if !super::setup_tailscale::probe_tailscale_running(env, TAILSCALE_STATUS_TIMEOUT).await {
+        return false;
+    }
+    let mut config_changed = false;
+    match super::setup_tailscale::setup_tailscale_auto_async(
+        env,
+        &TailscaleOpts {
+            config: cfg.map(Path::to_path_buf),
+            store: store.map(Path::to_path_buf),
+            port: Some(port),
+            https_port,
+            pair: false,
+            force: false,
+            dry_run: false,
+            ..Default::default()
+        },
+        &mut config_changed,
+    )
+    .await
+    {
+        Ok(rep) => {
+            print_tailscale_enabled_summary(&rep, fmt);
+            true
+        }
+        Err(err) => {
+            if fmt == OutputFormat::Text {
+                let msg = format!(
+                    "Skipped automatic Tailscale HTTPS ({err}); continuing on localhost (pass --no-tailscale to skip)."
+                );
+                let te = style::Theme::stderr();
+                if te.is_human() {
+                    eprintln!("{}", te.warn_line(&msg));
+                } else {
+                    eprintln!("[imp-setup] warning: {msg}");
+                }
+            }
+            config_changed
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+async fn maybe_prepare_first_run_and_tailscale(
+    args: &UpArgs,
+    layout: &SuperviseLayout,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    https_port: u16,
+    fmt: OutputFormat,
+    ui: Option<&dyn crate::UiBackend>,
+) -> Result<bool, String> {
+    let env_flags = AutoUpEnvFlags::from_process();
+    let cfg_exists = layout.config_path.is_some();
+    let default_cfg = layout.config_dir.join("config.toml");
+    let cfg_path = layout.config_path.as_deref().unwrap_or(&default_cfg);
+    let is_first_run = !cfg_exists
+        || (!layout.store_path.exists()
+            && !super::setup_wizard::has_any_configured_provider(cfg_path));
+    let want_bootstrap = should_bootstrap_starter_config(args, cfg_exists, &env_flags);
+    let want_walkthrough =
+        should_run_interactive_provider_setup(args, fmt, is_first_run, &env_flags);
+    let want_auto_ts = should_auto_enable_tailscale(args, layout.ui_port, &env_flags);
+    if !want_bootstrap && !want_walkthrough && !want_auto_ts {
+        return Ok(false);
+    }
+
+    let env = setup_env_with_ui(ui)?;
+    let mut changed = false;
+    let mut active_cfg_path = cfg_path.to_path_buf();
+    let mut active_state_dir = layout.state_dir.clone();
+
+    if want_bootstrap {
+        let init = super::setup::setup_init(
+            &env,
+            &super::setup::InitOpts {
+                config: cfg.map(Path::to_path_buf),
+                store: store.map(Path::to_path_buf),
+                port: args.port.filter(|&p| p > 0),
+                dry_run: false,
+            },
+        )?;
+        active_cfg_path = init.config_path;
+        active_state_dir = init.state_dir;
+        if init.config_created {
+            changed = true;
+            if fmt == OutputFormat::Text {
+                println!(
+                    "[imp-setup] Initialized config (0600, device_auth = true): {}",
+                    active_cfg_path.display()
+                );
+            }
+        }
+    }
+
+    if want_walkthrough && active_cfg_path.is_file() {
+        changed |= super::setup_wizard::run_provider_walkthrough_interactive(
+            &env,
+            &active_cfg_path,
+            &active_state_dir,
+        )
+        .await?;
+    }
+
+    if want_auto_ts
+        && maybe_auto_enable_tailscale(&env, cfg, store, layout.ui_port, https_port, fmt).await
+    {
+        changed = true;
+    }
+
+    Ok(changed)
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
 pub async fn run_up_command(
     args: &UpArgs,
     cli: &super::AgentCli,
@@ -676,6 +985,19 @@ pub async fn run_up_command(
             );
         }
         let port = validate_nonzero_port(args.port, "--service")?;
+        if !args.tailscale && !args.dry_run {
+            let env_flags = AutoUpEnvFlags::from_process();
+            let eff_port = port.unwrap_or(super::setup::DEFAULT_LOCAL_PORT);
+            if should_auto_enable_tailscale(args, eff_port, &env_flags) {
+                let env = setup_env_with_ui(ui)?;
+                let resolved_port = SuperviseLayout::resolve(cfg, store, None, port)
+                    .map(|l| l.ui_port)
+                    .unwrap_or(eff_port);
+                if resolved_port != 0 {
+                    let _ = maybe_auto_enable_tailscale(&env, cfg, store, resolved_port, https_port, fmt).await;
+                }
+            }
+        }
         if (args.tailscale || (args.pair && !args.dry_run)) && as_json {
             let mut env = SetupEnv::from_process()?;
             env.has_env_ui_token |= ui.is_some_and(crate::UiBackend::has_env_auth_token);
@@ -783,9 +1105,36 @@ pub async fn run_up_command(
             args.port
         };
         if args.tailscale {
+            let ts_cmd = SetupCommand::Tailscale {
+                port,
+                https_port,
+                pair: args.pair,
+                force: args.force,
+                status: false,
+                off: false,
+                dry_run: args.dry_run,
+            };
             if !args.dry_run && !args.init_only {
                 let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
                 if probe_supervisor_status(&layout.supervise_sock).await.is_none() {
+                    // Harden `[ui]` auth and configure `tailscale serve` before spawning the
+                    // triad so it boots with the hardened config (and Tailscale errors never
+                    // leave behind a stray detached triad).
+                    let env = setup_env_with_ui(ui)?;
+                    let pre_ts = setup_tailscale_async(
+                        &env,
+                        &TailscaleOpts {
+                            config: cfg.map(Path::to_path_buf),
+                            store: store.map(Path::to_path_buf),
+                            port,
+                            https_port,
+                            pair: false,
+                            force: args.force,
+                            dry_run: false,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
                     let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
                     runner.detach = true;
                     if as_json {
@@ -793,29 +1142,41 @@ pub async fn run_up_command(
                     } else {
                         runner.run().await?;
                     }
+                    if args.pair {
+                        return run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await;
+                    }
+                    if as_json {
+                        return style::print_json(&pre_ts);
+                    }
+                    print_tailscale_enabled_summary(&pre_ts, fmt);
+                    return Ok(());
+                }
+                // Supervisor is already live: if setup hardened config.toml and hit the
+                // fail-closed running-auth gate, reload the triad once to apply it and retry.
+                match run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await {
+                    Err(err) if err.contains(super::setup_tailscale::LIVE_UNAUTH_GATE_MARKER) => {
+                        let reloaded = send_supervise_request(
+                            &layout.supervise_sock,
+                            &SuperviseRequest::Reload,
+                        )
+                        .await;
+                        if reloaded.is_ok_and(|r| r.ok) {
+                            return run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await;
+                        }
+                        return Err(err);
+                    }
+                    other => return other,
                 }
             }
-            return run_setup_command(
-                &SetupCommand::Tailscale {
-                    port,
-                    https_port,
-                    pair: args.pair,
-                    force: args.force,
-                    status: false,
-                    off: false,
-                    dry_run: args.dry_run,
-                },
-                cfg,
-                store,
-                principal,
-                fmt,
-                ui,
-            )
-            .await;
+            return run_setup_command(&ts_cmd, cfg, store, principal, fmt, ui).await;
         }
         let layout = SuperviseLayout::resolve(cfg, store, args.data_dir.as_deref(), port)?;
         let already_live = probe_supervisor_status(&layout.supervise_sock).await.is_some();
         if !already_live && !args.dry_run && !args.init_only {
+            let _ = maybe_prepare_first_run_and_tailscale(
+                args, &layout, cfg, store, https_port, fmt, ui,
+            )
+            .await?;
             let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
             runner.detach = true;
             if as_json {
@@ -846,9 +1207,9 @@ pub async fn run_up_command(
         return run_up_pair(cfg, store, principal, fmt, args.non_interactive, ui).await;
     }
 
-    let runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+    let mut runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
+    let already_live = probe_supervisor_status(&runner.layout.supervise_sock).await.is_some();
     if args.dry_run {
-        let already_live = probe_supervisor_status(&runner.layout.supervise_sock).await.is_some();
         if as_json {
             return style::print_json(&json!({
                 "ok": true,
@@ -873,6 +1234,20 @@ pub async fn run_up_command(
             runner.detach,
         );
         return Ok(());
+    }
+    if !already_live
+        && maybe_prepare_first_run_and_tailscale(
+            args,
+            &runner.layout,
+            cfg,
+            store,
+            https_port,
+            fmt,
+            ui,
+        )
+        .await?
+    {
+        runner = SuperviseRunner::from_args(args, cfg, store, fmt)?;
     }
     runner.run().await
 }
@@ -1460,7 +1835,7 @@ async fn collect_tailscale_summary(
     store: Option<&Path>,
     live_port: Option<u16>,
 ) -> (Value, String) {
-    if env.find_executable("tailscale").is_none() {
+    if env.tailscale_candidates().is_empty() {
         return (
             json!({
                 "installed": false,
@@ -1947,4 +2322,132 @@ pub async fn run_unified_status_command(
         super::secret::evaluate_doctor_report(doc, args.strict)?;
     }
     Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_setup_and_auto_tailscale_guards_fail_safe() {
+        let base_args = UpArgs::default();
+        let tty_env = AutoUpEnvFlags { is_tty: true, ..Default::default() };
+        let non_tty_env = AutoUpEnvFlags::default();
+
+        // Starter config bootstrap runs on fresh install (including non-TTY/detach/CI),
+        // skipping existing config, --data-dir, --supervised, --dry-run, --no-setup, IMP_NO_SETUP.
+        assert!(should_bootstrap_starter_config(&base_args, false, &tty_env));
+        assert!(should_bootstrap_starter_config(
+            &UpArgs { detach: true, ..Default::default() },
+            false,
+            &AutoUpEnvFlags { in_ci: true, ..Default::default() },
+        ));
+        assert!(!should_bootstrap_starter_config(&base_args, true, &tty_env));
+        assert!(!should_bootstrap_starter_config(
+            &UpArgs { data_dir: Some(PathBuf::from("/tmp/ephem")), ..Default::default() },
+            false,
+            &tty_env,
+        ));
+        assert!(!should_bootstrap_starter_config(
+            &UpArgs { supervised: true, ..Default::default() },
+            false,
+            &tty_env,
+        ));
+        assert!(!should_bootstrap_starter_config(
+            &UpArgs { dry_run: true, ..Default::default() },
+            false,
+            &tty_env,
+        ));
+        assert!(!should_bootstrap_starter_config(
+            &UpArgs { no_setup: true, ..Default::default() },
+            false,
+            &tty_env,
+        ));
+        assert!(!should_bootstrap_starter_config(
+            &base_args,
+            false,
+            &AutoUpEnvFlags { no_setup: true, is_tty: true, ..Default::default() },
+        ));
+
+        // Interactive provider walkthrough only runs on first-run interactive Text TTY.
+        assert!(should_run_interactive_provider_setup(
+            &base_args,
+            OutputFormat::Text,
+            true,
+            &tty_env,
+        ));
+        assert!(!should_run_interactive_provider_setup(
+            &base_args,
+            OutputFormat::Text,
+            false,
+            &tty_env,
+        ));
+        assert!(!should_run_interactive_provider_setup(
+            &base_args,
+            OutputFormat::Text,
+            true,
+            &non_tty_env,
+        ));
+        assert!(!should_run_interactive_provider_setup(
+            &base_args,
+            OutputFormat::Json,
+            true,
+            &tty_env,
+        ));
+        assert!(!should_run_interactive_provider_setup(
+            &base_args,
+            OutputFormat::Text,
+            true,
+            &AutoUpEnvFlags { is_tty: true, in_ci: true, ..Default::default() },
+        ));
+        for args in [
+            UpArgs { detach: true, ..Default::default() },
+            UpArgs { service: true, ..Default::default() },
+            UpArgs { supervised: true, ..Default::default() },
+            UpArgs { pair: true, ..Default::default() },
+            UpArgs { non_interactive: true, ..Default::default() },
+            UpArgs { no_setup: true, ..Default::default() },
+            UpArgs { dry_run: true, ..Default::default() },
+            UpArgs { init_only: true, ..Default::default() },
+            UpArgs { data_dir: Some(PathBuf::from("/tmp/ephem")), ..Default::default() },
+        ] {
+            assert!(
+                !should_run_interactive_provider_setup(&args, OutputFormat::Text, true, &tty_env),
+                "unexpected interactive prompt for {args:?}"
+            );
+        }
+
+        // Auto-Tailscale runs by default on real non-zero port, never in CI/test/opt-out/ephemeral.
+        assert!(should_auto_enable_tailscale(&base_args, 7700, &tty_env));
+        assert!(should_auto_enable_tailscale(
+            &UpArgs { detach: true, ..Default::default() },
+            7700,
+            &non_tty_env,
+        ));
+        assert!(!should_auto_enable_tailscale(&base_args, 0, &tty_env));
+        for env in [
+            AutoUpEnvFlags { no_tailscale: true, is_tty: true, ..Default::default() },
+            AutoUpEnvFlags { in_ci: true, is_tty: true, ..Default::default() },
+            AutoUpEnvFlags { in_test: true, is_tty: true, ..Default::default() },
+        ] {
+            assert!(!should_auto_enable_tailscale(&base_args, 7700, &env), "{env:?}");
+        }
+        for args in [
+            UpArgs { tailscale: true, ..Default::default() },
+            UpArgs { no_tailscale: true, ..Default::default() },
+            UpArgs { dry_run: true, ..Default::default() },
+            UpArgs { init_only: true, ..Default::default() },
+            UpArgs { supervised: true, ..Default::default() },
+            UpArgs { data_dir: Some(PathBuf::from("/tmp/ephem")), ..Default::default() },
+        ] {
+            assert!(!should_auto_enable_tailscale(&args, 7700, &tty_env), "{args:?}");
+        }
+    }
 }

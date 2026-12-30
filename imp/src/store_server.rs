@@ -2307,13 +2307,27 @@ struct SupervisedUiAuthSection {
     #[serde(default)]
     device_auth: Option<bool>,
     #[serde(default)]
+    allow_unauthenticated: Option<bool>,
+    #[serde(default)]
     allow_remote: Option<bool>,
     #[serde(default)]
     auth_token: Option<String>,
     #[serde(default)]
     auth_dir: Option<String>,
     #[serde(default)]
+    public_url: Option<String>,
+    #[serde(default)]
     trusted_proxies: Vec<String>,
+}
+
+fn has_non_loopback_public_url(raw: Option<&str>) -> bool {
+    let Some(trimmed) = non_empty_trimmed(raw) else {
+        return false;
+    };
+    match reqwest::Url::parse(trimmed) {
+        Ok(url) => url.host_str().is_none_or(|h| !is_loopback_host(h)),
+        Err(_) => true,
+    }
 }
 
 /// Resolved auth posture for an `imp up`-supervised loopback triad.
@@ -2364,9 +2378,12 @@ pub(crate) fn resolve_supervised_auth_mode_with_env(
         ),
         None => (SupervisedUiAuthSection::default(), StoreHttpConfig::default()),
     };
-    let device_auth = ui_sec.device_auth.unwrap_or(false);
+    let allow_unauthenticated = ui_sec.allow_unauthenticated.unwrap_or(false);
+    let device_auth = ui_sec.device_auth.unwrap_or(!allow_unauthenticated);
     let allow_remote = ui_sec.allow_remote.unwrap_or(false);
     let has_auth_token = env_has_ui_token || non_empty_trimmed(ui_sec.auth_token.as_deref()).is_some();
+    let has_trusted_proxies = !ui_sec.trusted_proxies.is_empty();
+    let has_remote_public_url = has_non_loopback_public_url(ui_sec.public_url.as_deref());
     let any_external_auth = http_cfg.auth.oidc.enabled
         || http_cfg.auth.proxy.enabled
         || http_cfg.auth.tailscale.identity_auth;
@@ -2388,14 +2405,52 @@ pub(crate) fn resolve_supervised_auth_mode_with_env(
     } else {
         None
     };
-    let allow_auto_bearer =
-        !device_auth && !allow_remote && !has_auth_token && !any_external_auth && !server_mu;
+    // `device_auth` defaults to `true` so `DeviceAuthStore` is mounted for `imp pair` out of
+    // the box; pure single-user loopback still keeps seamless `auto_bearer`, while any remote,
+    // proxy, public-URL, token, external-auth, or multi-user posture fails closed.
+    let allow_auto_bearer = !allow_remote
+        && !has_auth_token
+        && !has_trusted_proxies
+        && !has_remote_public_url
+        && !any_external_auth
+        && !server_mu;
     Ok(SupervisedAuthMode {
         allow_auto_bearer,
         device_auth_dir,
         trusted_proxies: ui_sec.trusted_proxies,
         proxy_auth_header,
     })
+}
+
+/// Resolves effective `[ui].device_auth` for colocated `imp serve ui`.
+///
+/// Defaults to `true` on single-user loopback (unless `--no-auth` /
+/// `[ui].allow_unauthenticated` is set) so `imp pair` works out of the box,
+/// while leaving omitted `device_auth` as `false` for remote binds and
+/// multi-user stores so those still require explicit operator auth config.
+pub fn resolve_colocated_device_auth(
+    explicit: Option<bool>,
+    allow_unauthenticated: bool,
+    allow_remote: bool,
+    bind_host: &str,
+    config_path: Option<&Path>,
+) -> Result<bool, String> {
+    if let Some(v) = explicit {
+        return Ok(v);
+    }
+    if allow_unauthenticated || allow_remote || !is_loopback_host(bind_host.trim()) {
+        return Ok(false);
+    }
+    let env_multi_user = read_non_empty_env("IMP_MULTI_USER")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if env_multi_user {
+        return Ok(false);
+    }
+    let rbac_multi_user = matches!(
+        impromptu_services::Rbac::from_config_path(config_path)?.config.tenancy,
+        Some(impromptu_services::TenancyMode::MultiUser { .. })
+    );
+    Ok(!rbac_multi_user)
 }
 
 /// Builds a [`ColocatedProxyPolicy`] for a static `imp ui` process spawned by
@@ -2650,7 +2705,9 @@ impl ColocatedProxyPolicy {
                 trusted_proxy,
                 !is_safe_method,
             )?;
-            inject_bearer = entry.auto_bearer.clone();
+            if !req.has_any_forwarded_header || trusted_proxy {
+                inject_bearer = entry.auto_bearer.clone();
+            }
             if had_origin {
                 rewrite_origin = Some(entry.upstream_origin.clone());
             }
@@ -3535,16 +3592,22 @@ async fn launch_single_colocated_store(
         ));
     }
 
+    let persistent_iid = ctx.device_store.map(DeviceAuthStore::instance_id);
+    let require_explicit_device_auth = ctx.opts.device_auth
+        && (ctx.opts.allow_remote
+            || ctx.opts.non_loopback
+            || !ctx.opts.trusted_proxies.is_empty()
+            || has_non_loopback_public_url(ctx.opts.public_url)
+            || effective_mu);
     let (auth_backend, auto_bearer, auth_configured) = if let Some(tok) = ctx.auth_token {
         // Reuse the persistent `<auth_dir>/instance_id` when `device_auth` is enabled so
         // `CompositeAuthBackend::instance_id()` matches `imp pair` `&iid=` and survives restarts.
-        let persistent_iid = ctx.device_store.map(DeviceAuthStore::instance_id);
         (Some(build_owner_digest_auth(tok, persistent_iid)?), None, true)
-    } else if ctx.opts.device_auth || any_external_auth {
+    } else if require_explicit_device_auth || any_external_auth {
         (None, None, true)
     } else {
         let ephem = mint_ephemeral_bearer_token()?;
-        let backend = build_owner_digest_auth(ephem.as_str(), None)?;
+        let backend = build_owner_digest_auth(ephem.as_str(), persistent_iid)?;
         (Some(backend), Some(ephem), true)
     };
 
@@ -4192,6 +4255,18 @@ mod colocated_tests {
             ..Default::default()
         });
         assert!(matches!(untrusted, Err(ColocatedProxyReject::Forbidden(_))));
+
+        // Even with a rewritten loopback Host, forwarded headers from an untrusted peer
+        // must never receive auto_bearer injection.
+        let untrusted_fwd_get = p.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/imp/stores/default/api/auth/status",
+            peer_ip: lo,
+            hosts: &[Some("127.0.0.1:7700")],
+            has_any_forwarded_header: true,
+            ..Default::default()
+        }).unwrap();
+        assert!(untrusted_fwd_get.inject_bearer().is_none());
 
         // Spoofed Origin == upstream_origin rejected (even with Access-Control-Request-Method on POST).
         let spoof = p.evaluate(&ColocatedProxyReq {
@@ -5013,22 +5088,51 @@ mod colocated_tests {
         let cfg_dir = tmp.path().join("cfg");
         std::fs::create_dir_all(&cfg_dir).unwrap();
 
-        // Zero-config single-user loopback permits auto_bearer.
+        // Zero-config single-user loopback permits auto_bearer and mounts default DeviceAuthStore.
         let base = resolve_supervised_auth_mode_with_env(None, &cfg_dir, false, false).unwrap();
         assert!(base.allow_auto_bearer);
-        assert!(base.device_auth_dir.is_none());
+        assert_eq!(base.device_auth_dir, Some(cfg_dir.join("auth")));
 
         // Env-level UI token or multi-user disables auto_bearer.
         assert!(!resolve_supervised_auth_mode_with_env(None, &cfg_dir, true, false).unwrap().allow_auto_bearer);
         assert!(!resolve_supervised_auth_mode_with_env(None, &cfg_dir, false, true).unwrap().allow_auto_bearer);
 
-        // Every explicit auth / remote / external-auth / multi-user config disables auto_bearer.
+        // Pure loopback `device_auth = true` (matching omitted default) keeps auto_bearer while
+        // mounting DeviceAuthStore; explicit `device_auth = false` or `allow_unauthenticated = true`
+        // skips mounting DeviceAuthStore.
         let custom_auth = tmp.path().join("custom_auth");
+        let dev_default = cfg_dir.join("device_auth_default.toml");
+        std::fs::write(&dev_default, "[ui]\ndevice_auth = true\n").unwrap();
+        let dev_default_mode =
+            resolve_supervised_auth_mode_with_env(Some(&dev_default), &cfg_dir, false, false).unwrap();
+        assert!(dev_default_mode.allow_auto_bearer);
+        assert_eq!(dev_default_mode.device_auth_dir, Some(cfg_dir.join("auth")));
+
+        let dev_off = cfg_dir.join("device_auth_off.toml");
+        std::fs::write(&dev_off, "[ui]\ndevice_auth = false\n").unwrap();
+        let dev_off_mode =
+            resolve_supervised_auth_mode_with_env(Some(&dev_off), &cfg_dir, false, false).unwrap();
+        assert!(dev_off_mode.allow_auto_bearer);
+        assert!(dev_off_mode.device_auth_dir.is_none());
+
+        let unauth_cfg = cfg_dir.join("allow_unauth.toml");
+        std::fs::write(&unauth_cfg, "[ui]\nallow_unauthenticated = true\n").unwrap();
+        let unauth_mode =
+            resolve_supervised_auth_mode_with_env(Some(&unauth_cfg), &cfg_dir, false, false).unwrap();
+        assert!(unauth_mode.device_auth_dir.is_none());
+
+        // Every remote / proxy / public-URL / token / external-auth / multi-user config disables auto_bearer.
         let cases = [
-            ("device_auth_default", "[ui]\ndevice_auth = true\n".to_string()),
+            (
+                "device_auth_proxied",
+                "[ui]\ndevice_auth = true\ntrusted_proxies = [\"127.0.0.1/32\"]\n".to_string(),
+            ),
             (
                 "device_auth_custom",
-                format!("[ui]\ndevice_auth = true\nauth_dir = {:?}\n", custom_auth.display().to_string()),
+                format!(
+                    "[ui]\ndevice_auth = true\nauth_dir = {:?}\npublic_url = \"https://mac.tail1234.ts.net\"\n",
+                    custom_auth.display().to_string()
+                ),
             ),
             ("allow_remote", "[ui]\nallow_remote = true\n".to_string()),
             ("auth_token", "[ui]\nauth_token = \"secret-token-value-123456\"\n".to_string()),
@@ -5042,7 +5146,7 @@ mod colocated_tests {
             let mode = resolve_supervised_auth_mode_with_env(Some(&p), &cfg_dir, false, false)
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert!(!mode.allow_auto_bearer, "{label} must disable auto_bearer");
-            if label == "device_auth_default" {
+            if label == "device_auth_proxied" {
                 assert_eq!(mode.device_auth_dir, Some(cfg_dir.join("auth")));
             } else if label == "device_auth_custom" {
                 assert_eq!(mode.device_auth_dir, Some(custom_auth.clone()));
@@ -5051,10 +5155,25 @@ mod colocated_tests {
             }
         }
 
-        // Plain loopback starter config permits auto_bearer.
+        // Plain loopback starter config (and loopback public_url) permits auto_bearer.
         let starter = cfg_dir.join("starter.toml");
-        std::fs::write(&starter, "[ui]\nbind = \"127.0.0.1\"\nport = 7700\n").unwrap();
-        assert!(resolve_supervised_auth_mode_with_env(Some(&starter), &cfg_dir, false, false).unwrap().allow_auto_bearer);
+        std::fs::write(
+            &starter,
+            "[ui]\nbind = \"127.0.0.1\"\nport = 7700\ndevice_auth = true\npublic_url = \"http://localhost:7700\"\n",
+        )
+        .unwrap();
+        let starter_mode =
+            resolve_supervised_auth_mode_with_env(Some(&starter), &cfg_dir, false, false).unwrap();
+        assert!(starter_mode.allow_auto_bearer);
+        assert_eq!(starter_mode.device_auth_dir, Some(cfg_dir.join("auth")));
+
+        // Colocated default device_auth: true on single-user loopback, false on --no-auth or remote.
+        assert!(resolve_colocated_device_auth(None, false, false, "127.0.0.1", Some(&starter)).unwrap());
+        assert!(!resolve_colocated_device_auth(None, true, false, "127.0.0.1", Some(&starter)).unwrap());
+        assert!(!resolve_colocated_device_auth(None, false, true, "127.0.0.1", Some(&starter)).unwrap());
+        assert!(!resolve_colocated_device_auth(None, false, false, "0.0.0.0", Some(&starter)).unwrap());
+        assert!(resolve_colocated_device_auth(Some(true), true, false, "127.0.0.1", Some(&starter)).unwrap());
+        assert!(!resolve_colocated_device_auth(Some(false), false, false, "127.0.0.1", Some(&starter)).unwrap());
 
         let tok = Zeroizing::new("a".repeat(64));
         let lo_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7700);

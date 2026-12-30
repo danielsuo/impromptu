@@ -694,34 +694,114 @@ async fn run_tailscale_json(
     }
 }
 
+const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn non_running_status_rank(state: &RemoteAccessState) -> u8 {
+    match state {
+        RemoteAccessState::NotInstalled => 0,
+        RemoteAccessState::DaemonStopped => 1,
+        _ => 2,
+    }
+}
+
+pub(crate) fn tailscale_probe_candidates<'a>(
+    explicit: Option<&'a Path>,
+    fallback: Option<&'a Path>,
+) -> Vec<&'a Path> {
+    if let Some(bin) = explicit {
+        return vec![bin];
+    }
+    let primary = Path::new("tailscale");
+    let mut out = vec![primary];
+    if let Some(app_cli) = fallback {
+        if app_cli != primary && is_executable_file(app_cli) {
+            out.push(app_cli);
+        }
+    }
+    out
+}
+
 /// Executes a bounded (`<= 2 s`), read-only `tailscale {status,serve status} --json` probe with
 /// scrubbed child environment and zero host mutation.
 pub async fn probe_remote_access(
     opts: &RemoteAccessProbeOptions,
     cancel: Option<&CancellationToken>,
 ) -> RemoteAccessStatus {
-    let bin = opts
-        .tailscale_bin
-        .as_deref()
-        .unwrap_or_else(|| Path::new("tailscale"));
+    let fallback = cfg!(target_os = "macos").then(|| Path::new(MACOS_TAILSCALE_APP_CLI));
+    let candidates = tailscale_probe_candidates(opts.tailscale_bin.as_deref(), fallback);
+    probe_remote_access_with_candidates(opts, &candidates, cancel).await
+}
+
+pub(crate) async fn probe_remote_access_with_candidates(
+    opts: &RemoteAccessProbeOptions,
+    candidates: &[&Path],
+    cancel: Option<&CancellationToken>,
+) -> RemoteAccessStatus {
     let cap = opts.timeout.min(MAX_REMOTE_ACCESS_PROBE_TIMEOUT);
     let deadline = tokio::time::Instant::now() + cap;
-    let status_bytes = match run_tailscale_json(bin, &["status", "--json"], cap, cancel).await {
-        Ok(b) => b,
-        Err(ProbeCmdErr::NotInstalled) => {
-            return make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints());
+    let mut best_early: Option<(u8, RemoteAccessStatus)> = None;
+    let mut selected: Option<(&Path, Vec<u8>, i64)> = None;
+    for (idx, &bin) in candidates.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // Reserve half the remaining budget so a hung primary CLI (e.g. Homebrew tailscale
+        // talking to a stopped socket) cannot starve a running macOS Tailscale.app fallback.
+        let budget = if idx + 1 < candidates.len() && remaining > Duration::from_millis(2) {
+            remaining / 2
+        } else {
+            remaining
+        };
+        let early = match run_tailscale_json(bin, &["status", "--json"], budget, cancel).await {
+            Ok(b) => {
+                let now_ms = epoch_now_ms();
+                match classify_status_only(opts, &b, now_ms) {
+                    StatusCheck::Running(_) => {
+                        selected = Some((bin, b, now_ms));
+                        break;
+                    }
+                    StatusCheck::Done(st) => st,
+                }
+            }
+            Err(ProbeCmdErr::NotInstalled) => {
+                make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints())
+            }
+            Err(ProbeCmdErr::TimedOut) => {
+                make_status(opts, RemoteAccessState::DaemonStopped, daemon_stopped_hint(true))
+            }
+            Err(ProbeCmdErr::Failed) => {
+                make_status(opts, RemoteAccessState::DaemonStopped, daemon_stopped_hint(false))
+            }
+        };
+        let rank = non_running_status_rank(&early.state);
+        if best_early.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+            best_early = Some((rank, early));
         }
-        Err(ProbeCmdErr::TimedOut) => {
-            return make_status(opts, RemoteAccessState::DaemonStopped, daemon_stopped_hint(true));
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            break;
         }
-        Err(ProbeCmdErr::Failed) => {
-            return make_status(opts, RemoteAccessState::DaemonStopped, daemon_stopped_hint(false));
-        }
-    };
-    let now_ms = epoch_now_ms();
-    if let StatusCheck::Done(early) = classify_status_only(opts, &status_bytes, now_ms) {
-        return early;
     }
+    let Some((bin, status_bytes, now_ms)) = selected else {
+        return best_early.map(|(_, st)| st).unwrap_or_else(|| {
+            make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints())
+        });
+    };
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let serve_bytes =
         match run_tailscale_json(bin, &["serve", "status", "--json"], remaining, cancel).await {

@@ -608,3 +608,84 @@ fn open_offline_device_store_falls_back_to_store_http_auth_dir() {
         .expect_err("control char must fail");
     assert!(err.contains("store.http.auth_dir"), "got: {err}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_probe_remote_access_falls_back_to_running_app_cli_for_status_and_serve() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let write_exe = |path: &Path, body: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    let primary_log = tmp.path().join("primary.log");
+    let primary = tmp.path().join("brew/tailscale");
+    write_exe(
+        &primary,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'failed to connect to local Tailscale service; is Tailscale running?' >&2\nexit 1\n",
+            primary_log.display()
+        ),
+    );
+
+    let app_log = tmp.path().join("app.log");
+    let app_cli = tmp.path().join("Applications/Tailscale.app/Contents/MacOS/Tailscale");
+    write_exe(
+        &app_cli,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  status) printf '%s\\n' '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"mac.tail1234.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"tail1234.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"mac.tail1234.ts.net\"]}}' ;;\n  serve) printf '%s\\n' '{{\"TCP\":{{\"443\":{{\"HTTPS\":true}}}},\"Web\":{{\"mac.tail1234.ts.net:443\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"http://127.0.0.1:7700\"}}}}}}}}}}' ;;\nesac\n",
+            app_log.display()
+        ),
+    );
+
+    // Candidate builder adds executable fallback only when no explicit bin is set.
+    assert_eq!(
+        tailscale_probe_candidates(None, Some(&app_cli)),
+        vec![Path::new("tailscale"), app_cli.as_path()]
+    );
+    assert_eq!(
+        tailscale_probe_candidates(Some(&primary), Some(&app_cli)),
+        vec![primary.as_path()]
+    );
+    assert_eq!(
+        tailscale_probe_candidates(None, Some(&tmp.path().join("missing/Tailscale"))),
+        vec![Path::new("tailscale")]
+    );
+
+    let opts = RemoteAccessProbeOptions {
+        tailscale_bin: None,
+        listen_port: 7700,
+        base_path: String::new(),
+        public_url: Some("https://mac.tail1234.ts.net".into()),
+        device_auth: true,
+        auth_configured: true,
+        trusted_proxies_configured: true,
+        allow_funnel: false,
+        funnel_allow_paths: Vec::new(),
+        timeout: MAX_REMOTE_ACCESS_PROBE_TIMEOUT,
+    };
+
+    // Stopped primary + running fallback -> uses fallback for both status and serve.
+    let res = probe_remote_access_with_candidates(&opts, &[&primary, &app_cli], None).await;
+    assert_eq!(res.state, RemoteAccessState::Active);
+    assert_eq!(res.https_url.as_deref(), Some("https://mac.tail1234.ts.net"));
+    assert_eq!(std::fs::read_to_string(&primary_log).unwrap(), "status --json\n");
+    assert_eq!(
+        std::fs::read_to_string(&app_log).unwrap(),
+        "status --json\nserve status --json\n"
+    );
+
+    // Missing primary + stopped fallback -> reports DaemonStopped (not NotInstalled).
+    let missing = tmp.path().join("missing/tailscale");
+    let stopped = probe_remote_access_with_candidates(&opts, &[&missing, &primary], None).await;
+    assert_eq!(stopped.state, RemoteAccessState::DaemonStopped);
+
+    // Running primary never probes fallback.
+    let _ = std::fs::remove_file(&primary_log);
+    let running_first = probe_remote_access_with_candidates(&opts, &[&app_cli, &primary], None).await;
+    assert_eq!(running_first.state, RemoteAccessState::Active);
+    assert!(!primary_log.exists());
+}

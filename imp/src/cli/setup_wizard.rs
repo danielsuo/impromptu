@@ -16,7 +16,8 @@ use crate::cli::setup::{
 use crate::cli::setup_tailscale::{
     converge_ui_pairing_config, has_device_pair_auth_mode, normalize_ui_base_path,
     probe_local_ui_port, service_restart_hint, setup_tailscale_async, setup_tailscale_status,
-    LocalUiProbe, TailscaleOpts, TailscaleStatusReport, UiConfigConvergeOpts,
+    write_private_file_atomic, LocalUiProbe, TailscaleOpts, TailscaleStatusReport,
+    UiConfigConvergeOpts,
 };
 use crate::runtime::resolve_config_path;
 use crate::widgets::{PairCreateOutput, PairCreateRequest, PairScope, UiBackend};
@@ -174,6 +175,759 @@ fn collect_provider_readiness(cfg_path: &Path, state_dir: &Path) -> ProviderRead
 #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
 fn collect_provider_readiness(_cfg_path: &Path, _state_dir: &Path) -> ProviderReadinessSummary {
     ProviderReadinessSummary::default()
+}
+
+struct ProviderCatalogItem {
+    id: &'static str,
+    label: &'static str,
+    fallback_plugin: &'static str,
+    cli_bin: Option<&'static str>,
+    secret_keys: &'static [&'static str],
+    is_generic_acp: bool,
+}
+
+const FIRST_RUN_PROVIDERS: &[ProviderCatalogItem] = &[
+    ProviderCatalogItem {
+        id: "claude",
+        label: "Claude",
+        fallback_plugin: "claude",
+        cli_bin: Some("claude"),
+        secret_keys: &["ANTHROPIC_API_KEY"],
+        is_generic_acp: false,
+    },
+    ProviderCatalogItem {
+        id: "codex",
+        label: "Codex",
+        fallback_plugin: "codex",
+        cli_bin: Some("codex"),
+        secret_keys: &["OPENAI_API_KEY"],
+        is_generic_acp: false,
+    },
+    ProviderCatalogItem {
+        id: "gemini",
+        label: "Gemini",
+        fallback_plugin: "gemini",
+        cli_bin: Some("gemini"),
+        secret_keys: &["GEMINI_API_KEY"],
+        is_generic_acp: false,
+    },
+    ProviderCatalogItem {
+        id: "agy",
+        label: "agy",
+        fallback_plugin: "acp",
+        cli_bin: Some("agy"),
+        secret_keys: &["GEMINI_API_KEY"],
+        is_generic_acp: false,
+    },
+    ProviderCatalogItem {
+        id: "opencode",
+        label: "OpenCode",
+        fallback_plugin: "acp",
+        cli_bin: Some("opencode"),
+        secret_keys: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
+        is_generic_acp: false,
+    },
+    ProviderCatalogItem {
+        id: "muse",
+        label: "Muse",
+        fallback_plugin: "acp",
+        cli_bin: Some("muse"),
+        secret_keys: &["META_API_KEY"],
+        is_generic_acp: false,
+    },
+    ProviderCatalogItem {
+        id: "acp",
+        label: "Generic ACP",
+        fallback_plugin: "acp",
+        cli_bin: None,
+        secret_keys: &[],
+        is_generic_acp: true,
+    },
+];
+
+/// Secret-free snapshot of one model provider shown in the interactive first-run walkthrough.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderWalkthroughEntry {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub recipe_plugin: String,
+    pub cli_bin: Option<&'static str>,
+    pub cli_installed: bool,
+    pub cli_authenticated: bool,
+    pub has_install_recipe: bool,
+    pub login_cmd: Vec<String>,
+    pub secret_keys: Vec<String>,
+    pub present_secrets: Vec<String>,
+    pub enabled: bool,
+    pub is_generic_acp: bool,
+    pub custom_command: Option<String>,
+}
+
+impl ProviderWalkthroughEntry {
+    fn status_label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.enabled {
+            parts.push("enabled".to_string());
+        }
+        if self.is_generic_acp {
+            match self.custom_command.as_deref() {
+                Some(cmd) => parts.push(format!("command: {cmd}")),
+                None => parts.push("custom ACP binary (not configured)".to_string()),
+            }
+            return parts.join(", ");
+        }
+        if self.cli_installed {
+            parts.push("CLI installed".to_string());
+        } else if self.cli_bin.is_some() {
+            parts.push("CLI not found".to_string());
+        }
+        if self.cli_authenticated {
+            parts.push("signed in".to_string());
+        }
+        if !self.present_secrets.is_empty() {
+            parts.push(format!("{} detected", self.present_secrets.join("/")));
+        } else if !self.cli_authenticated {
+            parts.push("no credentials".to_string());
+        }
+        parts.join(", ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProviderMenuAction {
+    Enable,
+    CliLogin,
+    SetSecret(String),
+    InstallCli(String),
+    ConfigureCustomCommand,
+    Skip,
+}
+
+fn read_config_toml_opt(cfg_path: &Path) -> Option<toml::Value> {
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    toml::from_str(&raw).ok()
+}
+
+/// Returns `true` when `cfg_path` already configures a default model or enables any
+/// first-run provider (or cannot be parsed, so startup surfaces the parse error instead
+/// of launching the walkthrough over a broken config).
+#[cfg(all(
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+pub(crate) fn has_any_configured_provider(cfg_path: &Path) -> bool {
+    let raw = match std::fs::read_to_string(cfg_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return true;
+    };
+    if doc
+        .get("models")
+        .and_then(|m| m.get("default"))
+        .and_then(toml::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    let Some(plugins) = doc.get("plugins").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    FIRST_RUN_PROVIDERS.iter().any(|item| {
+        plugins.get(item.id).is_some_and(|tbl| {
+            tbl.get("enabled").and_then(toml::Value::as_bool) == Some(true)
+                || (item.is_generic_acp
+                    && tbl
+                        .get("command")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty()))
+        })
+    })
+}
+
+pub(crate) fn validate_custom_acp_command(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("custom ACP command must not be empty".to_string());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("custom ACP command must not contain control characters".to_string());
+    }
+    let lower = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .unwrap_or(&lower);
+    if matches!(stem, "env" | "busybox")
+        || impromptu_core::plugin::validate::is_shell_wrapper_cmd(&[trimmed.to_string()])
+    {
+        return Err(
+            "custom ACP command must be a direct executable name or path (no shell, env, or busybox wrappers)"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Enables `[plugins.<provider_id>]` (and optionally sets `command` for Generic ACP)
+/// in `cfg_path` atomically with mode `0600`, preserving existing comments and keys.
+pub(crate) fn apply_provider_config(
+    cfg_path: &Path,
+    provider_id: &str,
+    custom_command: Option<&str>,
+) -> Result<(), String> {
+    let validated_cmd = custom_command.map(validate_custom_acp_command).transpose()?;
+    let raw = std::fs::read_to_string(cfg_path)
+        .map_err(|e| format!("failed to read config {}: {e}", cfg_path.display()))?;
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("failed to parse config {}: {e}", cfg_path.display()))?;
+    if !doc.contains_key("plugins") {
+        let mut tbl = toml_edit::Table::new();
+        tbl.set_implicit(true);
+        doc.insert("plugins", toml_edit::Item::Table(tbl));
+    }
+    let plugins = doc
+        .get_mut("plugins")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| format!("invalid [plugins] in {}: expected table", cfg_path.display()))?;
+    if !plugins.contains_key(provider_id) {
+        plugins.insert(provider_id, toml_edit::table());
+    }
+    let entry = plugins
+        .get_mut(provider_id)
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| {
+            format!(
+                "invalid [plugins.{provider_id}] in {}: expected table",
+                cfg_path.display()
+            )
+        })?;
+    entry.insert("enabled", toml_edit::value(true));
+    if let Some(cmd) = validated_cmd {
+        entry.insert("preset", toml_edit::value("custom"));
+        entry.insert("command", toml_edit::value(cmd));
+        if !entry.contains_key("args") {
+            entry.insert("args", toml_edit::value(toml_edit::Array::new()));
+        }
+    }
+    write_private_file_atomic(cfg_path, doc.to_string().as_bytes())
+}
+
+fn collect_provider_walkthrough_entries(
+    env: &SetupEnv,
+    cfg_path: &Path,
+    state_dir: &Path,
+) -> Vec<ProviderWalkthroughEntry> {
+    let cfg_doc = read_config_toml_opt(cfg_path);
+    let plugins_tbl = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("plugins"))
+        .and_then(toml::Value::as_table);
+
+    #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
+    let (specs, reports, stored_meta, secret_store) = {
+        use impromptu_services::plugin_setup::{run_doctor_setup_checks, HostSetupProbe};
+        use impromptu_services::secrets::SecretStore;
+
+        let cfg_arg = cfg_path.is_file().then_some(cfg_path);
+        let specs = match crate::cli::secret::discover_plugins_for_setup(cfg_arg) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[imp-setup] warning: could not inspect provider manifests: {err}");
+                Vec::new()
+            }
+        };
+        let secret_store = SecretStore::default_host_in(state_dir.to_path_buf());
+        let probe = HostSetupProbe::default();
+        let report = run_doctor_setup_checks(&specs, &secret_store, &probe);
+        let meta = match secret_store.list_secrets() {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[imp-setup] warning: could not inspect stored secrets: {err}");
+                Vec::new()
+            }
+        };
+        (specs, report.plugins, meta, secret_store)
+    };
+    #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
+    let _ = state_dir;
+
+    FIRST_RUN_PROVIDERS
+        .iter()
+        .map(|item| {
+            let cfg_entry = plugins_tbl.and_then(|t| t.get(item.id));
+            let cfg_enabled = cfg_entry
+                .and_then(|e| e.get("enabled"))
+                .and_then(toml::Value::as_bool)
+                == Some(true);
+            let custom_command = if item.is_generic_acp {
+                cfg_entry
+                    .and_then(|e| e.get("command"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            };
+            let mut cli_installed = item
+                .cli_bin
+                .is_some_and(|bin| env.find_executable(bin).is_some());
+            let mut cli_authenticated = false;
+            let mut has_install_recipe = false;
+            let mut login_cmd = Vec::new();
+            let mut recipe_plugin = item.fallback_plugin.to_string();
+            let mut present_secrets = Vec::new();
+            let mut enabled = cfg_enabled;
+
+            #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
+            {
+                use impromptu_services::secrets::SecretScope;
+
+                let direct_rep = reports.iter().find(|r| r.plugin == item.id);
+                let fallback_rep = reports.iter().find(|r| r.plugin == item.fallback_plugin);
+                let rep = direct_rep.or(fallback_rep);
+                if specs.iter().any(|(s, _)| s.name == item.id) {
+                    recipe_plugin = item.id.to_string();
+                }
+                if let Some(dr) = direct_rep {
+                    enabled |= dr.enabled;
+                    if !item.is_generic_acp {
+                        if let Some(ref auth) = dr.auth {
+                            cli_authenticated = auth.authenticated;
+                            login_cmd = auth.login_cmd.clone();
+                        }
+                    }
+                }
+                #[cfg(all(
+                    feature = "pkg-store",
+                    feature = "pkg-store-http",
+                    feature = "pkg-postgres-store",
+                    feature = "pkg-services",
+                    feature = "pkg-swarm",
+                ))]
+                if !cli_authenticated && !item.is_generic_acp {
+                    if let Some((spec, _)) = specs.iter().find(|(s, _)| s.name == item.id) {
+                        if matches!(
+                            crate::builtins::probe_builtin_agent_runtime_auth(spec, &secret_store),
+                            Some(impromptu_services::plugin_setup::AuthProbeOutcome::Authenticated {
+                                ..
+                            })
+                        ) {
+                            cli_authenticated = true;
+                        }
+                    }
+                }
+                #[cfg(not(all(
+                    feature = "pkg-store",
+                    feature = "pkg-store-http",
+                    feature = "pkg-postgres-store",
+                    feature = "pkg-services",
+                    feature = "pkg-swarm",
+                )))]
+                let _ = &secret_store;
+                if let (Some(bin), Some(r)) = (item.cli_bin, rep) {
+                    if let Some(bs) = r.binaries.iter().find(|b| b.binary == bin) {
+                        cli_installed |= bs.resolved_path.is_some();
+                        has_install_recipe = !bs.install_recipes.is_empty();
+                    }
+                }
+                if login_cmd.is_empty() && !item.is_generic_acp {
+                    if let Some((acp_spec, _)) =
+                        specs.iter().find(|(s, _)| s.name == item.fallback_plugin)
+                    {
+                        if let Some(preset) = acp_spec
+                            .setup
+                            .as_ref()
+                            .and_then(|s| s.auth.as_ref())
+                            .and_then(|a| a.presets.get(item.id))
+                        {
+                            login_cmd = preset.login_cmd.clone();
+                        }
+                    }
+                }
+                let scoped = SecretScope::Plugin(item.id.to_string());
+                for &key in item.secret_keys {
+                    let in_report = rep
+                        .is_some_and(|r| r.secrets.iter().any(|s| s.key == key && s.present));
+                    let in_scoped = stored_meta
+                        .iter()
+                        .any(|m| m.scope == scoped && m.key == key);
+                    if in_report || in_scoped {
+                        present_secrets.push(key.to_string());
+                    }
+                }
+            }
+            #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
+            {
+                let _ = (
+                    &mut cli_installed,
+                    &mut cli_authenticated,
+                    &mut has_install_recipe,
+                    &mut login_cmd,
+                    &mut recipe_plugin,
+                    &mut enabled,
+                );
+                for &key in item.secret_keys {
+                    if std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty()) {
+                        present_secrets.push(key.to_string());
+                    }
+                }
+            }
+
+            ProviderWalkthroughEntry {
+                id: item.id,
+                label: item.label,
+                recipe_plugin,
+                cli_bin: item.cli_bin,
+                cli_installed,
+                cli_authenticated,
+                has_install_recipe,
+                login_cmd,
+                secret_keys: item.secret_keys.iter().map(|k| (*k).to_string()).collect(),
+                present_secrets,
+                enabled,
+                is_generic_acp: item.is_generic_acp,
+                custom_command,
+            }
+        })
+        .collect()
+}
+
+fn is_skip_token(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "" | "s" | "skip" | "d" | "done" | "q" | "quit" | "b" | "back"
+    )
+}
+
+pub(crate) fn prompt_provider_selection(
+    entries: &[ProviderWalkthroughEntry],
+    configured_any: bool,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<Option<usize>, String> {
+    writeln!(
+        writer,
+        "\nModel providers (optional — configure anytime in Settings -> Model Providers):"
+    )
+    .map_err(|e| e.to_string())?;
+    for (idx, entry) in entries.iter().enumerate() {
+        writeln!(
+            writer,
+            "  [{}] {:<12} — {}",
+            idx + 1,
+            entry.label,
+            entry.status_label()
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let skip_label = if configured_any {
+        "Done — continue starting Impromptu"
+    } else {
+        "Skip for now (start Impromptu)"
+    };
+    writeln!(writer, "  [s] {skip_label}").map_err(|e| e.to_string())?;
+    loop {
+        let prompt = if configured_any {
+            format!("Choose [1-{}], or Enter / 's' when done: ", entries.len())
+        } else {
+            format!("Choose [1-{}], or Enter / 's' to skip: ", entries.len())
+        };
+        write!(writer, "{prompt}").map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 || is_skip_token(&line) {
+            return Ok(None);
+        }
+        if let Ok(choice) = line.trim().parse::<usize>() {
+            if let Some(idx) = choice.checked_sub(1).filter(|&i| i < entries.len()) {
+                return Ok(Some(idx));
+            }
+        }
+        writeln!(
+            writer,
+            "Please enter a number from 1 to {}, or 's' to skip.",
+            entries.len()
+        )
+        .map_err(|e| e.to_string())?;
+    }
+}
+
+pub(crate) fn prompt_provider_action(
+    entry: &ProviderWalkthroughEntry,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<ProviderMenuAction, String> {
+    let mut actions: Vec<(ProviderMenuAction, String)> = Vec::new();
+    if entry.is_generic_acp {
+        actions.push((
+            ProviderMenuAction::ConfigureCustomCommand,
+            "Set custom ACP binary path/command and enable".to_string(),
+        ));
+    } else {
+        if !entry.enabled {
+            actions.push((
+                ProviderMenuAction::Enable,
+                format!("Enable {} in config.toml", entry.label),
+            ));
+        }
+        if entry.cli_installed && !entry.login_cmd.is_empty() {
+            actions.push((
+                ProviderMenuAction::CliLogin,
+                format!("Sign in with CLI ({})", entry.login_cmd.join(" ")),
+            ));
+        }
+        if cfg!(all(feature = "pkg-services", feature = "pkg-turn")) {
+            for key in &entry.secret_keys {
+                let verb = if entry.present_secrets.contains(key) {
+                    "Update"
+                } else {
+                    "Add"
+                };
+                actions.push((
+                    ProviderMenuAction::SetSecret(key.clone()),
+                    format!("{verb} API key ({key}, hidden prompt)"),
+                ));
+            }
+            if !entry.cli_installed && entry.has_install_recipe {
+                if let Some(bin) = entry.cli_bin {
+                    actions.push((
+                        ProviderMenuAction::InstallCli(bin.to_string()),
+                        format!("Install '{bin}' CLI (asks before running)"),
+                    ));
+                }
+            }
+        }
+    }
+
+    writeln!(writer, "\n{} — {}", entry.label, entry.status_label())
+        .map_err(|e| e.to_string())?;
+    for (idx, (_, label)) in actions.iter().enumerate() {
+        writeln!(writer, "  [{}] {label}", idx + 1).map_err(|e| e.to_string())?;
+    }
+    writeln!(writer, "  [s] Skip / back").map_err(|e| e.to_string())?;
+    if actions.is_empty() {
+        return Ok(ProviderMenuAction::Skip);
+    }
+    loop {
+        write!(
+            writer,
+            "Choose [1-{}], or Enter / 's' to skip: ",
+            actions.len()
+        )
+        .map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 || is_skip_token(&line) {
+            return Ok(ProviderMenuAction::Skip);
+        }
+        if let Ok(choice) = line.trim().parse::<usize>() {
+            if let Some((action, _)) = choice.checked_sub(1).and_then(|i| actions.get(i)) {
+                return Ok(action.clone());
+            }
+        }
+        writeln!(
+            writer,
+            "Please enter a number from 1 to {}, or 's' to skip.",
+            actions.len()
+        )
+        .map_err(|e| e.to_string())?;
+    }
+}
+
+pub(crate) fn prompt_generic_acp_command(
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<Option<String>, String> {
+    loop {
+        write!(
+            writer,
+            "Enter custom ACP executable name or path (Enter / 's' to skip): "
+        )
+        .map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 || is_skip_token(&line) {
+            return Ok(None);
+        }
+        match validate_custom_acp_command(&line) {
+            Ok(cmd) => return Ok(Some(cmd)),
+            Err(err) => {
+                writeln!(writer, "Invalid command: {err}").map_err(|e| e.to_string())?;
+            }
+        }
+    }
+}
+
+fn run_provider_cli_login(env: &SetupEnv, login_cmd: &[String]) -> Result<(), String> {
+    let Some((prog, rest)) = login_cmd.split_first() else {
+        return Err("provider has no CLI login command".to_string());
+    };
+    let resolved = env
+        .find_executable(prog)
+        .unwrap_or_else(|| PathBuf::from(prog));
+    let mut cmd = std::process::Command::new(&resolved);
+    crate::runtime::scrub_std_child_env(&mut cmd, &[]);
+    if let Some(ref home) = env.home {
+        cmd.env("HOME", home);
+    }
+    if let Some(ref xdg) = env.xdg_config_home {
+        cmd.env("XDG_CONFIG_HOME", xdg);
+    }
+    if let Some(ref xdg) = env.xdg_state_home {
+        cmd.env("XDG_STATE_HOME", xdg);
+    }
+    if let Some(ref path) = env.path {
+        cmd.env("PATH", path);
+    }
+    let status = cmd
+        .args(rest)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("failed to run '{}': {e}", login_cmd.join(" ")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("'{}' exited with {status}", login_cmd.join(" ")))
+    }
+}
+
+/// Interactive TTY walkthrough over detected model providers with an explicit Skip option.
+/// Individual provider errors are reported as warnings so the user is never blocked from
+/// starting Impromptu.
+pub(crate) async fn run_provider_walkthrough_interactive(
+    env: &SetupEnv,
+    cfg_path: &Path,
+    state_dir: &Path,
+) -> Result<bool, String> {
+    let mut configured_any = false;
+    loop {
+        let entries = collect_provider_walkthrough_entries(env, cfg_path, state_dir);
+        let picked = {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            prompt_provider_selection(&entries, configured_any, &mut reader, &mut writer)?
+        };
+        let Some(idx) = picked else {
+            return Ok(configured_any);
+        };
+        let entry = &entries[idx];
+        let action = {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            prompt_provider_action(entry, &mut reader, &mut writer)?
+        };
+        let outcome: Result<bool, String> = match action {
+            ProviderMenuAction::Skip => Ok(false),
+            ProviderMenuAction::Enable => {
+                apply_provider_config(cfg_path, entry.id, None).map(|()| {
+                    println!("[imp-setup] Enabled {} in {}.", entry.label, cfg_path.display());
+                    true
+                })
+            }
+            ProviderMenuAction::ConfigureCustomCommand => {
+                let maybe_cmd = {
+                    let stdin = std::io::stdin();
+                    let stdout = std::io::stdout();
+                    let mut reader = stdin.lock();
+                    let mut writer = stdout.lock();
+                    prompt_generic_acp_command(&mut reader, &mut writer)?
+                };
+                match maybe_cmd {
+                    Some(cmd) => apply_provider_config(cfg_path, entry.id, Some(&cmd)).map(|()| {
+                        println!(
+                            "[imp-setup] Enabled Generic ACP ({cmd}) in {}.",
+                            cfg_path.display()
+                        );
+                        true
+                    }),
+                    None => Ok(false),
+                }
+            }
+            ProviderMenuAction::CliLogin => run_provider_cli_login(env, &entry.login_cmd)
+                .and_then(|()| apply_provider_config(cfg_path, entry.id, None))
+                .map(|()| {
+                    println!("[imp-setup] Signed in and enabled {}.", entry.label);
+                    true
+                }),
+            ProviderMenuAction::SetSecret(key) => {
+                #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
+                {
+                    crate::cli::secret::run_secret_command(
+                        &crate::cli::secret::SecretCommand::Set {
+                            key,
+                            pkg: Some(entry.id.to_string()),
+                            global: false,
+                            grant: false,
+                            stdin: false,
+                            yes: false,
+                        },
+                        Some(cfg_path),
+                        super::OutputFormat::Text,
+                    )
+                    .and_then(|()| apply_provider_config(cfg_path, entry.id, None))
+                    .map(|()| {
+                        println!("[imp-setup] Enabled {}.", entry.label);
+                        true
+                    })
+                }
+                #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
+                {
+                    let _ = key;
+                    Err("secret storage is unavailable in this build".to_string())
+                }
+            }
+            ProviderMenuAction::InstallCli(bin) => {
+                #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
+                {
+                    crate::cli::secret::cmd_plugin_setup(
+                        &crate::cli::secret::PluginSetupCliArgs {
+                            target: entry.recipe_plugin.clone(),
+                            install: Some(bin),
+                            uninstall: None,
+                            verify: false,
+                            key: None,
+                            recipe: None,
+                            force: false,
+                            dry_run: false,
+                            yes: false,
+                        },
+                        Some(cfg_path),
+                        super::OutputFormat::Text,
+                    )
+                    .await
+                    .map(|()| true)
+                }
+                #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
+                {
+                    let _ = bin;
+                    Err("package setup recipes are unavailable in this build".to_string())
+                }
+            }
+        };
+        match outcome {
+            Ok(changed) => configured_any |= changed,
+            Err(err) => eprintln!("[imp-setup] warning: {err}"),
+        }
+    }
 }
 
 pub(crate) fn build_reachability_candidates(
@@ -627,8 +1381,8 @@ pub(crate) async fn run_guided_setup(
     )?;
     let local_url = format!("http://{LOOPBACK_BIND}:{port}{base_path}");
 
-    // 2. Secret-free provider/package readiness summary.
-    let providers = collect_provider_readiness(&init.config_path, &init.state_dir);
+    // 2. Secret-free provider/package readiness summary (+ optional interactive walkthrough).
+    let mut providers = collect_provider_readiness(&init.config_path, &init.state_dir);
     if !as_json {
         let prefix = if args.dry_run {
             "[imp-setup] [dry-run]"
@@ -656,6 +1410,12 @@ pub(crate) async fn run_guided_setup(
                     providers.needs_setup.join(", ")
                 );
             }
+        }
+        if interactive
+            && !args.dry_run
+            && run_provider_walkthrough_interactive(env, &init.config_path, &init.state_dir).await?
+        {
+            providers = collect_provider_readiness(&init.config_path, &init.state_dir);
         }
     }
 
@@ -837,10 +1597,12 @@ pub(crate) async fn run_guided_setup(
     } else {
         read_existing_hints(&init.config_path)?
     };
+    let post_allow_unauth = allow_unauthenticated
+        || post_hints.as_ref().is_some_and(|h| h.ui_allow_unauthenticated);
     let device_auth_enabled = post_hints
         .as_ref()
         .and_then(|h| h.ui_device_auth)
-        .unwrap_or(false)
+        .unwrap_or(!post_allow_unauth)
         || (args.dry_run && updated_keys.iter().any(|k| k == "ui.device_auth"));
     let auth_configured = device_auth_enabled
         || post_hints.as_ref().is_some_and(|h| h.ui_has_auth_token)
@@ -1188,5 +1950,130 @@ mod tests {
         )
         .unwrap();
         assert_eq!(eof_pick, SetupChoice::LocalOnly { url: local.into() });
+    }
+
+    #[test]
+    fn provider_walkthrough_renders_all_seven_supports_skip_and_writes_config() {
+        let entries: Vec<ProviderWalkthroughEntry> = FIRST_RUN_PROVIDERS
+            .iter()
+            .map(|item| ProviderWalkthroughEntry {
+                id: item.id,
+                label: item.label,
+                recipe_plugin: item.fallback_plugin.to_string(),
+                cli_bin: item.cli_bin,
+                cli_installed: item.id == "claude" || item.id == "agy",
+                cli_authenticated: item.id == "claude",
+                has_install_recipe: item.id == "codex",
+                login_cmd: if item.id == "claude" {
+                    vec!["claude".into(), "auth".into(), "login".into()]
+                } else {
+                    Vec::new()
+                },
+                secret_keys: item.secret_keys.iter().map(|k| (*k).to_string()).collect(),
+                present_secrets: if item.id == "gemini" {
+                    vec!["GEMINI_API_KEY".into()]
+                } else {
+                    Vec::new()
+                },
+                enabled: false,
+                is_generic_acp: item.is_generic_acp,
+                custom_command: None,
+            })
+            .collect();
+
+        // Enter, 's', 'skip', and EOF all skip cleanly; all 7 providers + Skip are displayed.
+        for input in [&b"\n"[..], &b"s\n"[..], &b"skip\n"[..], &b""[..]] {
+            let mut out = Vec::new();
+            let picked =
+                prompt_provider_selection(&entries, false, &mut Cursor::new(input), &mut out)
+                    .unwrap();
+            assert_eq!(picked, None);
+            let text = String::from_utf8(out).unwrap();
+            for label in ["Claude", "Codex", "Gemini", "agy", "OpenCode", "Muse", "Generic ACP"] {
+                assert!(text.contains(label), "missing {label} in:\n{text}");
+            }
+            assert!(text.contains("CLI installed, signed in"), "{text}");
+            assert!(text.contains("GEMINI_API_KEY detected"), "{text}");
+            assert!(text.contains("[s] Skip for now"), "{text}");
+        }
+
+        // Invalid input re-prompts, then selects agy [4].
+        let mut out = Vec::new();
+        let picked =
+            prompt_provider_selection(&entries, false, &mut Cursor::new(b"99\n4\n"), &mut out)
+                .unwrap();
+        assert_eq!(picked, Some(3));
+        assert_eq!(entries[3].id, "agy");
+
+        // Action menu: Enable [1], Skip on 's' and EOF.
+        assert_eq!(
+            prompt_provider_action(&entries[3], &mut Cursor::new(b"1\n"), &mut out).unwrap(),
+            ProviderMenuAction::Enable
+        );
+        assert_eq!(
+            prompt_provider_action(&entries[0], &mut Cursor::new(b"2\n"), &mut out).unwrap(),
+            ProviderMenuAction::CliLogin
+        );
+        assert_eq!(
+            prompt_provider_action(&entries[0], &mut Cursor::new(b"s\n"), &mut out).unwrap(),
+            ProviderMenuAction::Skip
+        );
+        assert_eq!(
+            prompt_provider_action(&entries[0], &mut Cursor::new(b""), &mut out).unwrap(),
+            ProviderMenuAction::Skip
+        );
+
+        // Generic ACP rejects shell wrappers and control chars, accepts direct binary, allows skip.
+        assert!(validate_custom_acp_command("/bin/bash").is_err());
+        assert!(validate_custom_acp_command("/usr/bin/env").is_err());
+        assert!(validate_custom_acp_command("busybox").is_err());
+        assert!(validate_custom_acp_command("my\nacp").is_err());
+        let cmd = prompt_generic_acp_command(
+            &mut Cursor::new(b"/bin/sh\n/usr/local/bin/my-acp\n"),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(cmd.as_deref(), Some("/usr/local/bin/my-acp"));
+        assert_eq!(
+            prompt_generic_acp_command(&mut Cursor::new(b"\n"), &mut out).unwrap(),
+            None
+        );
+
+        // apply_provider_config preserves comments/keys and writes 0600.
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config.toml");
+        std::fs::write(&cfg, "# keep comment\n[ui]\ndevice_auth = true\n").unwrap();
+        #[cfg(all(
+            feature = "pkg-postgres-store",
+            feature = "pkg-services",
+            feature = "pkg-swarm",
+        ))]
+        assert!(!has_any_configured_provider(&cfg));
+
+        apply_provider_config(&cfg, "agy", None).unwrap();
+        apply_provider_config(&cfg, "acp", Some("/usr/local/bin/my-acp")).unwrap();
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        assert!(raw.contains("# keep comment"), "{raw}");
+        let doc: toml::Value = toml::from_str(&raw).unwrap();
+        assert_eq!(doc["ui"]["device_auth"].as_bool(), Some(true));
+        assert_eq!(doc["plugins"]["agy"]["enabled"].as_bool(), Some(true));
+        assert_eq!(doc["plugins"]["acp"]["preset"].as_str(), Some("custom"));
+        assert_eq!(doc["plugins"]["acp"]["args"].as_array().map(Vec::len), Some(0));
+        assert_eq!(doc["plugins"]["acp"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            doc["plugins"]["acp"]["command"].as_str(),
+            Some("/usr/local/bin/my-acp")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        #[cfg(all(
+            feature = "pkg-postgres-store",
+            feature = "pkg-services",
+            feature = "pkg-swarm",
+        ))]
+        assert!(has_any_configured_provider(&cfg));
     }
 }

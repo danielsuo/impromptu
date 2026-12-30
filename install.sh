@@ -2053,6 +2053,7 @@ path = "${ics_store_esc}"
 [ui]
 bind = "127.0.0.1"
 port = ${ics_port}
+device_auth = true
 # For private Tailscale HTTPS + mobile/PWA pairing, run 'imp up --tailscale'
 # (populates auth_token, device_auth, public_url, and trusted_proxies).
 EOF
@@ -2452,18 +2453,19 @@ validate_authkey_file() {
 run_tailscale_up_with_key_file() {
   rtuk_interactive="$1"
   rtuk_key_path="$2"
+  rtuk_bin="${3:-tailscale}"
   rtuk_err="${IMP_TMP_DIR}/ts_up.err"
   rtuk_rc=0
 
   # Suppress raw output on failure so an auth key can never leak into logs.
-  tailscale up --auth-key="file:${rtuk_key_path}" >/dev/null 2>"${rtuk_err}" || rtuk_rc=$?
+  "${rtuk_bin}" up --auth-key="file:${rtuk_key_path}" >/dev/null 2>"${rtuk_err}" || rtuk_rc=$?
   if [ "${rtuk_rc}" -ne 0 ] && [ "${IMP_OS}" = "linux" ] \
     && grep -Eqi 'access denied|permission denied|operator' "${rtuk_err}"; then
     rtuk_priv="$(resolve_priv_mode "tailscale" "${rtuk_interactive}")"
     case "${rtuk_priv}" in
       sudo-n|sudo-tty)
         rtuk_rc=0
-        run_with_priv "${rtuk_priv}" tailscale up --auth-key="file:${rtuk_key_path}" \
+        run_with_priv "${rtuk_priv}" "${rtuk_bin}" up --auth-key="file:${rtuk_key_path}" \
           >/dev/null 2>"${rtuk_err}" || rtuk_rc=$?
         ;;
     esac
@@ -2472,11 +2474,7 @@ run_tailscale_up_with_key_file() {
   return "${rtuk_rc}"
 }
 
-resolve_tailscale_bin() {
-  if has_cmd tailscale; then
-    command -v tailscale
-    return 0
-  fi
+resolve_tailscale_app_cli() {
   if [ "${IMP_OS}" = "darwin" ]; then
     rtb_app="${IMP_TAILSCALE_APP_CLI:-${IMP_TAILSCALE_DEFAULT_APP_CLI}}"
     if [ -f "${rtb_app}" ] && [ -x "${rtb_app}" ]; then
@@ -2491,6 +2489,14 @@ resolve_tailscale_bin() {
     fi
   fi
   return 1
+}
+
+resolve_tailscale_bin() {
+  if has_cmd tailscale; then
+    command -v tailscale
+    return 0
+  fi
+  resolve_tailscale_app_cli
 }
 
 probe_tailscale_status_json() {
@@ -2524,6 +2530,48 @@ probe_tailscale_status_json() {
   fi
 }
 
+# Probes PATH `tailscale` and (on macOS) the bundled Tailscale.app CLI, choosing
+# whichever reports BackendState=Running (else the first reachable daemon, else
+# the first installed candidate). Sets ct_path_bin, ct_ts_bin, and ct_state.
+select_tailscale_bin_and_state() {
+  stb_bounded="$1"
+  stb_json="${IMP_TMP_DIR}/ts_status.json"
+  ct_path_bin=""
+  ct_ts_bin=""
+  ct_state=""
+  if has_cmd tailscale; then
+    ct_path_bin="$(command -v tailscale)"
+    ct_ts_bin="${ct_path_bin}"
+    if [ "${stb_bounded}" = "1" ]; then
+      if probe_tailscale_status_json "${ct_path_bin}" "${stb_json}"; then
+        ct_state="$(json_extract_string_field "${stb_json}" "BackendState")"
+      fi
+    elif "${ct_path_bin}" status --json >"${stb_json}" 2>/dev/null; then
+      ct_state="$(json_extract_string_field "${stb_json}" "BackendState")"
+    fi
+    rm -f "${stb_json}"
+  fi
+  if [ "${ct_state}" != "Running" ]; then
+    stb_app="$(resolve_tailscale_app_cli || true)"
+    if [ -n "${stb_app}" ] && [ "${stb_app}" != "${ct_path_bin}" ]; then
+      stb_app_state=""
+      if [ "${stb_bounded}" = "1" ]; then
+        if probe_tailscale_status_json "${stb_app}" "${stb_json}"; then
+          stb_app_state="$(json_extract_string_field "${stb_json}" "BackendState")"
+        fi
+      elif "${stb_app}" status --json >"${stb_json}" 2>/dev/null; then
+        stb_app_state="$(json_extract_string_field "${stb_json}" "BackendState")"
+      fi
+      rm -f "${stb_json}"
+      if [ "${stb_app_state}" = "Running" ] || [ -z "${ct_ts_bin}" ] \
+        || { [ -z "${ct_state}" ] && [ -n "${stb_app_state}" ]; }; then
+        ct_ts_bin="${stb_app}"
+        ct_state="${stb_app_state}"
+      fi
+    fi
+  fi
+}
+
 configure_tailscale() {
   ct_imp_bin="$1"
   ct_port="$2"
@@ -2549,21 +2597,18 @@ configure_tailscale() {
   fi
 
   ct_ts_shim_dir=""
+  ct_path_bin=""
+  ct_ts_bin=""
+  ct_state=""
   if [ "${ct_auto}" = "1" ]; then
     # Auto-discovery: bounded read-only probe only. Never install, prompt, or
     # run `tailscale up`, and skip silently unless BackendState is Running.
-    ct_ts_bin="$(resolve_tailscale_bin || true)"
+    select_tailscale_bin_and_state 1
     [ -n "${ct_ts_bin}" ] || return 0
-    ct_status_json="${IMP_TMP_DIR}/ts_status.json"
-    ct_state=""
-    if probe_tailscale_status_json "${ct_ts_bin}" "${ct_status_json}"; then
-      ct_state="$(json_extract_string_field "${ct_status_json}" "BackendState")"
-    fi
-    rm -f "${ct_status_json}"
     [ "${ct_state}" = "Running" ] || return 0
-    # `imp up --tailscale` locates lowercase `tailscale` via PATH; expose the
-    # macOS Tailscale.app CLI through a transient symlink for this call only.
-    if ! has_cmd tailscale; then
+    # Prepend a transient lowercase `tailscale` shim whenever we selected the
+    # macOS Tailscale.app CLI (including over a stopped Homebrew `tailscale` on PATH).
+    if [ "${ct_ts_bin}" != "${ct_path_bin}" ]; then
       ct_ts_shim_dir="${IMP_TMP_DIR}/ts-bin"
       if ! mkdir -p "${ct_ts_shim_dir}" || ! ln -sf "${ct_ts_bin}" "${ct_ts_shim_dir}/tailscale"; then
         rm -rf "${ct_ts_shim_dir}"
@@ -2579,7 +2624,7 @@ configure_tailscale() {
 
     # State C: Tailscale CLI is not installed. Prompt only on an interactive TTY;
     # never silently download/install third-party binaries in non-interactive mode.
-    if ! has_cmd tailscale; then
+    if ! resolve_tailscale_bin >/dev/null 2>&1; then
       if [ "${IMP_OS}" = "darwin" ]; then
         ct_dl_url="https://tailscale.com/download/mac"
         ct_install_cmd="brew install --cask tailscale"
@@ -2614,7 +2659,7 @@ configure_tailscale() {
         fi
       fi
 
-      if ! has_cmd tailscale; then
+      if ! resolve_tailscale_bin >/dev/null 2>&1; then
         if [ "${IMP_OS}" = "darwin" ] && [ -d "/Applications/Tailscale.app" ]; then
           die "tailscale CLI was not found in PATH, but /Applications/Tailscale.app is installed. Enable CLI integration in Tailscale.app settings, run '${ct_up_cmd}', then re-run 'imp up --tailscale' (or re-run this installer with --tailscale)."
         fi
@@ -2624,12 +2669,14 @@ configure_tailscale() {
 
     # State B: Installed, not logged in / stopped. State A (Running) skips straight
     # to `imp up --tailscale` with zero re-auth and zero daemon restart.
-    ct_status_json="${IMP_TMP_DIR}/ts_status.json"
-    ct_state=""
-    if tailscale status --json >"${ct_status_json}" 2>/dev/null; then
-      ct_state="$(json_extract_string_field "${ct_status_json}" "BackendState")"
+    select_tailscale_bin_and_state 0
+    if [ -n "${ct_ts_bin}" ] && [ "${ct_ts_bin}" != "${ct_path_bin}" ]; then
+      ct_ts_shim_dir="${IMP_TMP_DIR}/ts-bin"
+      if ! mkdir -p "${ct_ts_shim_dir}" || ! ln -sf "${ct_ts_bin}" "${ct_ts_shim_dir}/tailscale"; then
+        rm -rf "${ct_ts_shim_dir}"
+        ct_ts_shim_dir=""
+      fi
     fi
-    rm -f "${ct_status_json}"
 
     case "${ct_state}" in
       NeedsLogin|NoState|Stopped)
@@ -2649,7 +2696,7 @@ configure_tailscale() {
         if [ -n "${ct_key_path}" ]; then
           log "Authenticating Tailscale from auth-key file (state: ${ct_state})..."
           ct_up_rc=0
-          run_tailscale_up_with_key_file "${ct_interactive}" "${ct_key_path}" || ct_up_rc=$?
+          run_tailscale_up_with_key_file "${ct_interactive}" "${ct_key_path}" "${ct_ts_bin}" || ct_up_rc=$?
           if [ -n "${ct_key_tmp}" ]; then
             rm -f "${ct_key_tmp}"
           fi
@@ -2659,7 +2706,7 @@ configure_tailscale() {
         elif [ "${ct_interactive}" = "1" ]; then
           log "Tailscale is not connected (state: ${ct_state}); running 'tailscale up'..."
           ct_up_rc=0
-          tailscale up </dev/tty || ct_up_rc=$?
+          "${ct_ts_bin}" up </dev/tty || ct_up_rc=$?
           if [ "${ct_up_rc}" -ne 0 ]; then
             if [ "${IMP_OS}" = "linux" ]; then
               die "tailscale up failed (exit ${ct_up_rc}). Run 'sudo tailscale up' (or grant operator access with 'sudo tailscale set --operator=\"\$USER\"'), then re-run 'imp up --tailscale'."
@@ -2730,7 +2777,12 @@ configure_tailscale() {
     return 0
   fi
 
-  "${ct_imp_bin}" "$@" 2>"${ct_err}" || ct_rc=$?
+  if [ -n "${ct_ts_shim_dir}" ]; then
+    PATH="${ct_ts_shim_dir}:${PATH}" "${ct_imp_bin}" "$@" 2>"${ct_err}" || ct_rc=$?
+    rm -rf "${ct_ts_shim_dir}"
+  else
+    "${ct_imp_bin}" "$@" 2>"${ct_err}" || ct_rc=$?
+  fi
   if [ -s "${ct_err}" ]; then
     cat "${ct_err}" >&2
   fi

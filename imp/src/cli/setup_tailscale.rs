@@ -1248,21 +1248,97 @@ async fn query_tailscale_serve_status(
         .map_err(|e| format!("failed to parse 'tailscale serve status --json': {e}"))
 }
 
-async fn query_tailscale_status(
+fn tailscale_status_rank(res: &Result<TsCmdResult, String>) -> u8 {
+    let Ok(out) = res else {
+        return 0;
+    };
+    if out.code != 0 {
+        return 0;
+    }
+    let Ok(status) = serde_json::from_slice::<TailscaleStatus>(&out.stdout) else {
+        return 0;
+    };
+    if matches!(
+        TailscaleBackendState::parse(&status.backend_state),
+        TailscaleBackendState::Running
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Probes `env.tailscale_candidates()` (PATH `tailscale`, then macOS `Tailscale.app` CLI)
+/// and returns the candidate reporting `BackendState == "Running"`, else the first reachable
+/// daemon, else the primary candidate's result.
+async fn resolve_tailscale_bin_with_status(
     env: &SetupEnv,
-    tailscale_bin: &Path,
+    timeout: Duration,
+) -> Option<(PathBuf, Result<TsCmdResult, String>)> {
+    let candidates = env.tailscale_candidates();
+    let total = candidates.len();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut best: Option<(u8, PathBuf, Result<TsCmdResult, String>)> = None;
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let per_probe = if idx + 1 < total && remaining > Duration::from_millis(2) {
+            remaining / 2
+        } else {
+            remaining
+        };
+        let res = run_tailscale_cmd(env, &cand, &["status", "--json"], per_probe).await;
+        let rank = tailscale_status_rank(&res);
+        if rank == 2 {
+            return Some((cand, res));
+        }
+        if best.as_ref().is_none_or(|(best_rank, _, _)| rank > *best_rank) {
+            best = Some((rank, cand, res));
+        }
+    }
+    best.map(|(_, bin, res)| (bin, res))
+}
+
+/// Selects the active Tailscale CLI binary, skipping `status --json` when only one candidate
+/// exists.
+async fn resolve_tailscale_bin(env: &SetupEnv) -> Option<PathBuf> {
+    let mut candidates = env.tailscale_candidates();
+    if candidates.len() <= 1 {
+        return candidates.pop();
+    }
+    resolve_tailscale_bin_with_status(env, TAILSCALE_QUERY_TIMEOUT)
+        .await
+        .map(|(bin, _)| bin)
+}
+
+/// Bounded read-only check returning `true` when any candidate Tailscale CLI reports
+/// `BackendState == "Running"` (used for non-fatal `imp up` auto-discovery).
+#[cfg(all(
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+))]
+pub(crate) async fn probe_tailscale_running(env: &SetupEnv, timeout: Duration) -> bool {
+    if env.tailscale_candidates().is_empty() {
+        return false;
+    }
+    match tokio::time::timeout(timeout, resolve_tailscale_bin_with_status(env, timeout)).await {
+        Ok(Some((_, res))) => tailscale_status_rank(&res) == 2,
+        _ => false,
+    }
+}
+
+fn parse_tailscale_status_output(
+    env: &SetupEnv,
+    out: Result<TsCmdResult, String>,
     port: u16,
     https_port: u16,
     base_path: &str,
 ) -> Result<VerifiedTailscaleInfo, String> {
     let up_cmd = tailscale_up_cmd(env.platform);
-    let out = run_tailscale_cmd(
-        env,
-        tailscale_bin,
-        &["status", "--json"],
-        TAILSCALE_QUERY_TIMEOUT,
-    )
-    .await?;
+    let out = out?;
     if out.code != 0 {
         let detail = summarize_output(&out.stdout, &out.stderr);
         let daemon_hint = match env.platform {
@@ -1408,7 +1484,7 @@ fn generate_auth_token_hex() -> Result<String, String> {
 
 /// Atomically writes `path` via a sibling `0600` temp file + rename so secrets in `config.toml`
 /// are never readable by group/other, even when hardening an existing file with looser mode.
-fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -1634,6 +1710,8 @@ pub(crate) fn converge_ui_pairing_config(
                 if !enabled && (force_device_auth || !has_any_token) {
                     ui.insert("device_auth", toml_edit::value(true));
                     updated_keys.push("ui.device_auth".to_string());
+                } else if created && enabled {
+                    updated_keys.push("ui.device_auth".to_string());
                 }
             }
         }
@@ -1714,7 +1792,11 @@ pub async fn setup_tailscale_status(
         .unwrap_or_else(|_| LOOPBACK_BIND.to_string());
     let target_url = build_target_url(&bind_host, port, &base_path);
     let public_url = hints_cfg.as_ref().and_then(|h| h.ui_public_url.clone());
-    let device_auth = hints_cfg.as_ref().and_then(|h| h.ui_device_auth).unwrap_or(false);
+    let allow_unauthenticated = hints_cfg.as_ref().is_some_and(|h| h.ui_allow_unauthenticated);
+    let device_auth = hints_cfg
+        .as_ref()
+        .and_then(|h| h.ui_device_auth)
+        .unwrap_or(!allow_unauthenticated);
     let has_token = hints_cfg.as_ref().is_some_and(|h| h.ui_has_auth_token) || env.has_env_ui_token;
     let auth_configured = device_auth || has_token;
     let allow_funnel = hints_cfg.as_ref().is_some_and(|h| h.ui_allow_funnel);
@@ -1767,21 +1849,16 @@ pub async fn setup_tailscale_status(
         ));
     }
 
-    let Some(tailscale_bin) = env.find_executable("tailscale") else {
+    let Some((tailscale_bin, status_res)) =
+        resolve_tailscale_bin_with_status(env, TAILSCALE_QUERY_TIMEOUT).await
+    else {
         report.state = "not_installed".into();
         report.hints.push(tailscale_missing_error(env, port));
         return Ok(report);
     };
     report.tailscale_installed = true;
 
-    let out = match run_tailscale_cmd(
-        env,
-        &tailscale_bin,
-        &["status", "--json"],
-        TAILSCALE_QUERY_TIMEOUT,
-    )
-    .await
-    {
+    let out = match status_res {
         Ok(o) if o.code == 0 => o,
         Ok(o) => {
             report.state = "daemon_stopped".into();
@@ -1960,8 +2037,8 @@ pub async fn setup_tailscale_off_async(
         });
     }
 
-    let tailscale_bin = env
-        .find_executable("tailscale")
+    let tailscale_bin = resolve_tailscale_bin(env)
+        .await
         .ok_or_else(|| tailscale_missing_error(env, port))?;
     let serve_cfg = query_tailscale_serve_status(env, &tailscale_bin).await?;
     let insp = inspect_serve_config(&serve_cfg, https_port, port, &base_path, None);
@@ -2036,9 +2113,54 @@ pub(crate) fn service_restart_hint(env: &SetupEnv) -> String {
     }
 }
 
+pub(crate) const LIVE_UNAUTH_GATE_MARKER: &str = "without device or token authentication";
+
+fn restore_config_snapshot(path: &Path, snapshot: Option<&[u8]>) -> Result<(), String> {
+    match snapshot {
+        Some(bytes) => write_private_file_atomic(path, bytes),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("failed to remove {}: {e}", path.display())),
+        },
+    }
+}
+
 pub async fn setup_tailscale_async(
     env: &SetupEnv,
     opts: &TailscaleOpts,
+) -> Result<TailscaleReport, String> {
+    let mut config_changed = false;
+    setup_tailscale_inner(env, opts, false, &mut config_changed).await
+}
+
+/// Runs [`setup_tailscale_async`] for unrequested auto-Tailscale discovery, rolling back
+/// `config.toml` when no Serve route was opened (step-4b live-auth gate or non-zero
+/// `tailscale serve --bg` exit). On timeout/cancellation where `serve --bg` may have
+/// already applied, keeps the hardened config fail-closed and sets `config_changed = true`.
+#[cfg(any(
+    test,
+    all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    )
+))]
+pub(crate) async fn setup_tailscale_auto_async(
+    env: &SetupEnv,
+    opts: &TailscaleOpts,
+    config_changed: &mut bool,
+) -> Result<TailscaleReport, String> {
+    setup_tailscale_inner(env, opts, true, config_changed).await
+}
+
+async fn setup_tailscale_inner(
+    env: &SetupEnv,
+    opts: &TailscaleOpts,
+    rollback_on_unopened: bool,
+    config_changed_out: &mut bool,
 ) -> Result<TailscaleReport, String> {
     let https_port = validate_https_port(opts.https_port)?;
     let config_path = resolve_config_file(env, opts.config.as_deref())?;
@@ -2057,14 +2179,19 @@ pub async fn setup_tailscale_async(
 
     if opts.dry_run {
         let placeholder_url = build_https_url(PLACEHOLDER_TS_HOST, https_port, &base_path);
-        let (https_url, concrete_url, tailnet_name) = match env.find_executable("tailscale") {
-            Some(bin) => match query_tailscale_status(env, &bin, port, https_port, &base_path).await
-            {
-                Ok(info) => (info.https_url.clone(), Some(info.https_url), info.tailnet_name),
-                Err(_) => (placeholder_url, None, None),
-            },
-            None => (placeholder_url, None, None),
-        };
+        let (https_url, concrete_url, tailnet_name) =
+            match resolve_tailscale_bin_with_status(env, TAILSCALE_QUERY_TIMEOUT).await {
+                Some((_, status_res)) => {
+                    match parse_tailscale_status_output(env, status_res, port, https_port, &base_path)
+                    {
+                        Ok(info) => {
+                            (info.https_url.clone(), Some(info.https_url), info.tailnet_name)
+                        }
+                        Err(_) => (placeholder_url, None, None),
+                    }
+                }
+                None => (placeholder_url, None, None),
+            };
         let cfg_out = ensure_tailscale_ui_config(
             env,
             &config_path,
@@ -2105,10 +2232,11 @@ pub async fn setup_tailscale_async(
     }
 
     // 2. Tailscale binary + daemon + auth + Tailnet Lock + MagicDNS + HTTPS certs preflight.
-    let tailscale_bin = env
-        .find_executable("tailscale")
-        .ok_or_else(|| tailscale_missing_error(env, port))?;
-    let info = query_tailscale_status(env, &tailscale_bin, port, https_port, &base_path).await?;
+    let (tailscale_bin, status_res) =
+        resolve_tailscale_bin_with_status(env, TAILSCALE_QUERY_TIMEOUT)
+            .await
+            .ok_or_else(|| tailscale_missing_error(env, port))?;
+    let info = parse_tailscale_status_output(env, status_res, port, https_port, &base_path)?;
 
     // 3. Tailscale Serve / Funnel & Tailnet Lock fail-closed preflight.
     let serve_cfg = query_tailscale_serve_status(env, &tailscale_bin).await?;
@@ -2148,6 +2276,20 @@ pub async fn setup_tailscale_async(
     }
 
     // 4. Harden `[ui]` auth + trusted_proxies + public_url (0600) BEFORE opening `tailscale serve`.
+    let cfg_snapshot = if rollback_on_unopened {
+        match fs::read(&config_path) {
+            Ok(bytes) => Some(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(e) => {
+                return Err(format!(
+                    "failed to snapshot config {} before Tailscale setup: {e}",
+                    config_path.display()
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let cfg_out = ensure_tailscale_ui_config(
         env,
         &config_path,
@@ -2157,6 +2299,9 @@ pub async fn setup_tailscale_async(
         Some(&info.https_url),
         false,
     )?;
+    if cfg_out.config_updated {
+        *config_changed_out = true;
+    }
 
     // 4b. Fail-closed auth gate (`specs/tailscale.md` §3.2.3): never open `tailscale serve --bg`
     //     against an already-running unauthenticated `imp ui` (`ui.device_auth` and `ui.auth_token`
@@ -2165,7 +2310,28 @@ pub async fn setup_tailscale_async(
         && !cfg_out.allow_unauthenticated
         && !has_device_or_token_auth_mode(&local_probe.auth_modes)
     {
-        let updated_note = if cfg_out.updated_keys.is_empty() {
+        let mut rolled_back = false;
+        let mut rollback_warn = String::new();
+        if let Some(ref snap) = cfg_snapshot {
+            if cfg_out.config_updated && !insp.bg_same_target_for_host {
+                match restore_config_snapshot(&config_path, snap.as_deref()) {
+                    Ok(()) => {
+                        *config_changed_out = false;
+                        rolled_back = true;
+                    }
+                    Err(re) => {
+                        rollback_warn =
+                            format!(" (warning: failed to restore {}: {re})", config_path.display());
+                    }
+                }
+            }
+        }
+        let updated_note = if rolled_back {
+            format!(
+                "Left config {} unchanged because no Tailscale Serve route was opened.",
+                config_path.display()
+            )
+        } else if cfg_out.updated_keys.is_empty() {
             format!(
                 "Config {} is hardened (0600), but the running imp ui process has not loaded it yet.",
                 config_path.display()
@@ -2179,8 +2345,8 @@ pub async fn setup_tailscale_async(
         };
         let restart_cmd = service_restart_hint(env);
         return Err(format!(
-            "refusing to run 'tailscale serve': imp ui on {bind_host}:{port} is currently running without device or token authentication (auth_modes={:?}). \
-             {updated_note} Restart imp ui (e.g. '{restart_cmd}') to apply [ui] authentication, then re-run 'imp up --tailscale --port {port}' (or explicitly set [ui].allow_unauthenticated = true).",
+            "refusing to run 'tailscale serve': imp ui on {bind_host}:{port} is currently running {LIVE_UNAUTH_GATE_MARKER} (auth_modes={:?}). \
+             {updated_note} Restart imp ui (e.g. '{restart_cmd}') to apply [ui] authentication, then re-run 'imp up --tailscale --port {port}' (or explicitly set [ui].allow_unauthenticated = true).{rollback_warn}",
             local_probe.auth_modes
         ));
     }
@@ -2190,8 +2356,36 @@ pub async fn setup_tailscale_async(
     let already_configured = insp.bg_same_target_for_host && insp.bg_tcp_https && !opts.force;
     if !already_configured {
         let arg_refs: Vec<&str> = serve_args.iter().map(String::as_str).collect();
-        let out = run_tailscale_cmd(env, &tailscale_bin, &arg_refs, TAILSCALE_MUTATE_TIMEOUT).await?;
+        let out = match run_tailscale_cmd(env, &tailscale_bin, &arg_refs, TAILSCALE_MUTATE_TIMEOUT)
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                // Stay fail-closed on timeout/cancellation: `serve --bg` may have already applied.
+                if rollback_on_unopened && cfg_out.config_updated {
+                    return Err(format!(
+                        "{err} (kept hardened {} in case the route was applied)",
+                        config_path.display()
+                    ));
+                }
+                return Err(err);
+            }
+        };
         if out.code != 0 {
+            let mut rollback_warn = String::new();
+            if let Some(ref snap) = cfg_snapshot {
+                if cfg_out.config_updated && !insp.bg_same_target_for_host {
+                    match restore_config_snapshot(&config_path, snap.as_deref()) {
+                        Ok(()) => *config_changed_out = false,
+                        Err(re) => {
+                            rollback_warn = format!(
+                                " (warning: failed to restore {}: {re})",
+                                config_path.display()
+                            );
+                        }
+                    }
+                }
+            }
             let detail = summarize_output(&out.stdout, &out.stderr);
             let lower = detail.to_ascii_lowercase();
             let extra = if env.platform == ServicePlatform::Linux
@@ -2213,7 +2407,7 @@ pub async fn setup_tailscale_async(
             } else {
                 detail
             };
-            return Err(format!("'{command}' failed ({suffix}).{extra}"));
+            return Err(format!("'{command}' failed ({suffix}).{extra}{rollback_warn}"));
         }
     }
 
@@ -2486,4 +2680,88 @@ pub(crate) async fn run_tailscale_subcommand(
         println!("[imp-setup] Pair a phone or browser anytime with: imp pair");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn restore_config_snapshot_restores_bytes_0600_and_removes_newly_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config.toml");
+        let original = b"# keep\n[ui]\ndevice_auth = true\n";
+        fs::write(&cfg, b"[ui]\npublic_url = \"https://dead.ts.net\"\n").unwrap();
+        restore_config_snapshot(&cfg, Some(original)).unwrap();
+        assert_eq!(fs::read(&cfg).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&cfg).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        restore_config_snapshot(&cfg, None).unwrap();
+        assert!(!cfg.exists());
+        // Removing an already-absent file is idempotent.
+        restore_config_snapshot(&cfg, None).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_tailscale_auto_removes_new_config_on_serve_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let xdg_cfg = tmp.path().join("cfg");
+        let xdg_state = tmp.path().join("state");
+        let bin = tmp.path().join("bin");
+        for d in [&home, &xdg_cfg, &xdg_state, &bin] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let ts = bin.join("tailscale");
+        fs::write(
+            &ts,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               status) printf '%s\\n' '{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"rb.tail1.ts.net.\"},\"CurrentTailnet\":{\"Name\":\"tail1.ts.net\",\"MagicDNSEnabled\":true},\"CertDomains\":[\"rb.tail1.ts.net\"]}' ;;\n\
+               lock) printf '%s\\n' '{\"Enabled\":false}' ;;\n\
+               serve)\n\
+                 if [ \"$2\" = \"status\" ]; then printf '%s\\n' '{}'; else printf 'access denied\\n' >&2; exit 1; fi\n\
+                 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&ts, fs::Permissions::from_mode(0o755)).unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let env = SetupEnv {
+            platform: ServicePlatform::Linux,
+            home: Some(home),
+            xdg_config_home: Some(xdg_cfg.clone()),
+            xdg_state_home: Some(xdg_state),
+            path: Some(bin.into_os_string()),
+            cwd: tmp.path().to_path_buf(),
+            euid: 1000,
+            user: Some("tester".to_string()),
+            has_env_ui_token: false,
+            macos_tailscale_app: tmp.path().join("no-tailscale.app"),
+            https_probe_url_override: None,
+            https_probe_timeout: Duration::from_millis(200),
+            https_probe_retry_delay: Duration::from_millis(20),
+        };
+        let cfg_path = xdg_cfg.join("impromptu/config.toml");
+        assert!(!cfg_path.exists());
+        let mut changed = false;
+        let err = setup_tailscale_auto_async(
+            &env,
+            &TailscaleOpts { port: Some(port), ..Default::default() },
+            &mut changed,
+        )
+        .await
+        .expect_err("serve failure must return Err");
+        assert!(err.contains("access denied"), "{err}");
+        assert!(!changed, "config_changed must reset to false after rollback");
+        assert!(!cfg_path.exists(), "newly created config.toml must be removed on rollback");
+    }
 }

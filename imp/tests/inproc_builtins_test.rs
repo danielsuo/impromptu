@@ -2642,7 +2642,7 @@ async fn oss_speech2text_ring1a_ui_pack_serves_and_disables_on_imp_ui_and_static
         let state = base.join(format!("state_{tag}"));
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&state).unwrap();
-        let store = base.join(format!("{tag}.db"));
+        let store = state.join(format!("{tag}.db"));
         let probe = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);

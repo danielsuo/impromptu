@@ -2254,6 +2254,39 @@ assert_contains "dash macOS app fallback prints url" "https://dashbox.tail77.ts.
 assert_contains "dash macOS app fallback prints QR hint" "run 'imp pair' to show a pairing QR code" "${out}"
 assert_eq "dash macOS app fallback cleans tmp" "" "$(ls -A "${TSA_TMP}")"
 
+# 15g2. macOS split-brain: stopped Homebrew `tailscale` on PATH + running Tailscale.app CLI.
+TSA_BREW_BIN="${TMP_ROOT}/tsa_brew_bin"
+TSA_BREW_LOG="${TMP_ROOT}/tsa_brew.log"
+mkdir -p "${TSA_BREW_BIN}"
+cat > "${TSA_BREW_BIN}/tailscale" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${TSA_BREW_LOG}"
+printf '%s\n' "failed to connect to local Tailscale service; is Tailscale running?" >&2
+exit 1
+EOF
+chmod 0755 "${TSA_BREW_BIN}/tailscale"
+rm -f "${TSA_SERVING}"
+: > "${TSA_MUT_LOG}"; : > "${TSA_BREW_LOG}"
+out="$(env -i HOME="${TSA_MAC_HOME}" PATH="${TSA_MAC_SHIM}:${TSA_BREW_BIN}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TAILSCALE_APP_CLI="${TSA_MAC_APP}" IMP_TEST_TS_MODE=ok IMP_TEST_TS_SERVING="${TSA_SERVING}" \
+  "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+assert_eq "dash macOS split-brain probes brew only" "status --json" "$(cat "${TSA_BREW_LOG}")"
+assert_eq "dash macOS split-brain serves via app CLI" "serve --bg --https=443 http://127.0.0.1:7700" "$(cat "${TSA_MUT_LOG}")"
+assert_contains "dash macOS split-brain prints url" "https://dashbox.tail77.ts.net" "${out}"
+assert_eq "dash macOS split-brain cleans tmp" "" "$(ls -A "${TSA_TMP}")"
+
+# Explicit --tailscale also falls back to running Tailscale.app when PATH tailscale is stopped.
+rm -f "${TSA_SERVING}"
+: > "${TSA_MUT_LOG}"; : > "${TSA_BREW_LOG}"
+out="$(env -i HOME="${TSA_MAC_HOME}" PATH="${TSA_MAC_SHIM}:${TSA_BREW_BIN}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TAILSCALE_APP_CLI="${TSA_MAC_APP}" IMP_TEST_TS_MODE=ok IMP_TEST_TS_SERVING="${TSA_SERVING}" \
+  "${POSIX_SH}" "${INSTALL_SH}" --tailscale --yes 2>&1)"
+assert_eq "dash macOS explicit split-brain probes brew only" "status --json" "$(cat "${TSA_BREW_LOG}")"
+assert_eq "dash macOS explicit split-brain serves via app CLI" "serve --bg --https=443 http://127.0.0.1:7700" "$(cat "${TSA_MUT_LOG}")"
+assert_eq "dash macOS explicit split-brain cleans tmp" "" "$(ls -A "${TSA_TMP}")"
+
 # 15h. Explicit --tailscale remains strictly fail-closed on busy :443 and missing CLI.
 rc=0
 out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \

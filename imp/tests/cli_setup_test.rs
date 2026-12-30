@@ -946,6 +946,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &stub_bin)
+        .env("IMP_TAILSCALE_APP", tmp.path().join("no-tailscale.app"))
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
         .args(["up", "--tailscale", "--init-only"])
@@ -974,6 +975,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &stub_bin)
+        .env("IMP_TAILSCALE_APP", tmp.path().join("no-tailscale.app"))
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
         .args(["up", "--tailscale", "--init-only", "--json"])
@@ -998,6 +1000,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &stub_bin)
+        .env("IMP_TAILSCALE_APP", tmp.path().join("no-tailscale.app"))
         .env("IMP_UI_TOKEN", env_tok)
         .env_remove("IMP_UI_AUTH_TOKEN")
         .args([
@@ -1555,6 +1558,7 @@ async fn setup_tailscale_pair_cert_readiness_gate_withholds_until_verified() {
             "IMP_TAILSCALE_HTTPS_PROBE_URL",
             format!("http://127.0.0.1:{ui_port}/.well-known/impromptu"),
         )
+        .env("IMP_TAILSCALE_APP", tmp.path().join("no-tailscale.app"))
         .env("IMP_TAILSCALE_CERT_TIMEOUT_MS", "1000")
         .args([
             "up",
@@ -2738,4 +2742,328 @@ fn serve_service_rejects_argv_secrets_preserves_backend_and_absolutizes_paths() 
         .unwrap()
         .to_string();
     assert!(ag_cfg_unit.contains(&canon_cwd.join("stores.toml").display().to_string()), "{ag_cfg_unit}");
+}
+
+#[tokio::test]
+async fn macos_tailscale_app_fallback_handles_stopped_homebrew_cli() {
+    let tmp = TempDir::new().expect("tempdir");
+    let brew_bin = tmp.path().join("brew_bin");
+    let brew_log = tmp.path().join("brew.log");
+    let app_log = tmp.path().join("app.log");
+    let serving = tmp.path().join("serving");
+    let port = unused_loopback_port();
+
+    write_exec(
+        &brew_bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' 'failed to connect to local Tailscale service; is Tailscale running?' >&2\nexit 1\n",
+            brew_log.display()
+        ),
+    );
+
+    let env = test_env(&tmp, ServicePlatform::MacOs, &brew_bin);
+    let app_cli = env.macos_tailscale_app.join("Contents/MacOS/Tailscale");
+    write_exec(
+        &app_cli,
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$1\" in\n\
+               status) printf '%s\\n' '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"macbook.tail1234.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"tail1234.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"macbook.tail1234.ts.net\"]}}' ;;\n\
+               lock) printf '%s\\n' '{{\"Enabled\":false}}' ;;\n\
+               serve)\n\
+                 if [ \"$2\" = \"status\" ]; then\n\
+                   if [ -f '{serving}' ]; then\n\
+                     printf '%s\\n' '{{\"TCP\":{{\"443\":{{\"HTTPS\":true}}}},\"Web\":{{\"macbook.tail1234.ts.net:443\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"http://127.0.0.1:{port}\"}}}}}}}}}}'\n\
+                   else\n\
+                     printf '%s\\n' '{{}}'\n\
+                   fi\n\
+                 else\n\
+                   case \"$*\" in\n\
+                     *\" off\") /bin/rm -f '{serving}' ;;\n\
+                     *) : > '{serving}' ;;\n\
+                   esac\n\
+                 fi\n\
+                 ;;\n\
+             esac\n",
+            log = app_log.display(),
+            serving = serving.display(),
+        ),
+    );
+
+    // 1. Dry-run and live setup resolve the running Tailscale.app CLI for status & serve.
+    let dry = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(port), dry_run: true, ..Default::default() },
+    )
+    .await
+    .expect("dry-run fallback");
+    assert_eq!(dry.https_url, "https://macbook.tail1234.ts.net");
+    assert!(!serving.exists());
+
+    let live = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(port), ..Default::default() },
+    )
+    .await
+    .expect("live fallback");
+    assert_eq!(live.https_url, "https://macbook.tail1234.ts.net");
+    assert!(serving.exists(), "Tailscale.app CLI must execute serve --bg");
+    let cfg_doc: toml::Value = toml::from_str(&fs::read_to_string(&live.config_path).unwrap()).unwrap();
+    assert_eq!(cfg_doc["ui"]["device_auth"].as_bool(), Some(true));
+    assert_eq!(cfg_doc["ui"]["public_url"].as_str(), Some("https://macbook.tail1234.ts.net"));
+
+    // 2. Status and off also route through the running Tailscale.app CLI.
+    let st = setup_tailscale_status(
+        &env,
+        &TailscaleOpts { port: Some(port), status: true, ..Default::default() },
+    )
+    .await
+    .expect("status fallback");
+    assert!(st.tailscale_installed);
+    assert!(st.serve_active);
+    assert_eq!(st.https_url.as_deref(), Some("https://macbook.tail1234.ts.net"));
+
+    let off = impromptu::cli::setup::setup_tailscale_off_async(
+        &env,
+        &TailscaleOpts { port: Some(port), ..Default::default() },
+    )
+    .await
+    .expect("off fallback");
+    assert!(off.removed);
+    assert!(!serving.exists());
+
+    let brew_calls = fs::read_to_string(&brew_log).unwrap();
+    assert!(
+        brew_calls.lines().all(|l| l == "status --json"),
+        "stopped Homebrew CLI must never receive serve/lock calls:\n{brew_calls}"
+    );
+    let app_calls = fs::read_to_string(&app_log).unwrap();
+    assert!(
+        app_calls.contains(&format!("serve --bg --https=443 http://127.0.0.1:{port}")),
+        "app calls:\n{app_calls}"
+    );
+
+    // 3. Missing PATH tailscale + executable Tailscale.app works directly.
+    let empty_bin = tmp.path().join("empty_bin");
+    let mut no_path_env = test_env(&tmp, ServicePlatform::MacOs, &empty_bin);
+    no_path_env.macos_tailscale_app = env.macos_tailscale_app.clone();
+    let st_no_path = setup_tailscale_status(
+        &no_path_env,
+        &TailscaleOpts { port: Some(port), status: true, ..Default::default() },
+    )
+    .await
+    .expect("status without PATH tailscale");
+    assert!(st_no_path.tailscale_installed);
+    assert_eq!(st_no_path.backend_state.as_deref(), Some("Running"));
+
+    // 4. Symlinked PATH tailscale -> Tailscale.app is deduplicated (probed once when stopped).
+    let sym_tmp = TempDir::new().expect("sym tempdir");
+    let sym_bin = sym_tmp.path().join("bin");
+    let sym_log = sym_tmp.path().join("sym.log");
+    let sym_env = test_env(&sym_tmp, ServicePlatform::MacOs, &sym_bin);
+    let sym_app = sym_env.macos_tailscale_app.join("Contents/MacOS/Tailscale");
+    write_exec(
+        &sym_app,
+        &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n", sym_log.display()),
+    );
+    std::os::unix::fs::symlink(&sym_app, sym_bin.join("tailscale")).unwrap();
+    let sym_st = setup_tailscale_status(
+        &sym_env,
+        &TailscaleOpts { port: Some(port), status: true, ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sym_st.state, "daemon_stopped");
+    assert_eq!(fs::read_to_string(&sym_log).unwrap(), "status --json\n");
+}
+
+#[test]
+fn imp_up_onboarding_flags_bootstrap_and_auto_tailscale_e2e() {
+    // 1. CLI flag parsing & mutual exclusion.
+    let parsed = AgentCli::try_parse_from(["imp", "up", "--no-tailscale", "--no-setup"])
+        .expect("parse --no-tailscale --no-setup");
+    match parsed.command {
+        Some(EngineCommand::Up(up)) => {
+            assert!(up.no_tailscale);
+            assert!(up.no_setup);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    assert!(AgentCli::try_parse_from(["imp", "up", "--tailscale", "--no-tailscale"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "up", "--setup", "--no-setup"]).is_err());
+
+    // 2. Starter config from setup_init defaults to device_auth = true.
+    let init_tmp = TempDir::new().expect("init tempdir");
+    let init_env = test_env(&init_tmp, ServicePlatform::Linux, &init_tmp.path().join("bin"));
+    let init_rep = setup_init(&init_env, &InitOpts::default()).expect("setup_init");
+    let init_doc: toml::Value =
+        toml::from_str(&fs::read_to_string(&init_rep.config_path).unwrap()).unwrap();
+    assert_eq!(init_doc["ui"]["device_auth"].as_bool(), Some(true));
+
+    // 3. Hermetic `imp up --detach` with stubbed tailscale on PATH (never touches host Tailscale).
+    let imp = common::find_imp_binary();
+    struct DownGuard {
+        imp: PathBuf,
+        home: PathBuf,
+        cfg: PathBuf,
+        state: PathBuf,
+        bin: PathBuf,
+    }
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(&self.imp)
+                .env("HOME", &self.home)
+                .env("XDG_CONFIG_HOME", &self.cfg)
+                .env("XDG_STATE_HOME", &self.state)
+                .env("PATH", &self.bin)
+                .args(["down"])
+                .output();
+        }
+    }
+
+    let run_case = |backend_state: &str,
+                    serve_fail: Option<&str>,
+                    extra_args: &[&str],
+                    extra_env: &[(&str, &str)]| {
+        let tmp = TempDir::new().expect("case tempdir");
+        let home = tmp.path().join("home");
+        let cfg = tmp.path().join("cfg");
+        let state = tmp.path().join("state");
+        let bin = tmp.path().join("bin");
+        let ts_log = tmp.path().join("ts.log");
+        let no_ts_app = tmp.path().join("no-tailscale.app");
+        for d in [&home, &cfg, &state, &bin] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let serve_else = match serve_fail {
+            Some(msg) => format!("else printf '%s\\n' '{msg}' >&2; exit 1; "),
+            None => String::new(),
+        };
+        write_exec(
+            &bin.join("tailscale"),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 case \"$1\" in\n\
+                   status) printf '%s\\n' '{{\"BackendState\":\"{backend_state}\",\"Self\":{{\"DNSName\":\"auto.tail1234.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"tail1234.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"auto.tail1234.ts.net\"]}}' ;;\n\
+                   lock) printf '%s\\n' '{{\"Enabled\":false}}' ;;\n\
+                   serve)\n\
+                     if [ \"$2\" = \"status\" ]; then printf '%s\\n' '{{}}'; {serve_else}fi\n\
+                     ;;\n\
+                 esac\n",
+                log = ts_log.display(),
+            ),
+        );
+        let port = unused_loopback_port();
+        let _guard = DownGuard {
+            imp: imp.clone(),
+            home: home.clone(),
+            cfg: cfg.clone(),
+            state: state.clone(),
+            bin: bin.clone(),
+        };
+        let mut cmd = Command::new(&imp);
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_STATE_HOME", &state)
+            .env("PATH", &bin)
+            .env("IMP_TAILSCALE_APP", &no_ts_app)
+            .stdin(std::process::Stdio::null());
+        for k in [
+            "CI",
+            "TEST_TMPDIR",
+            "CARGO_MANIFEST_DIR",
+            "NEXTEST",
+            "IMP_DIE_WITH_PARENT",
+            "IMP_NO_TAILSCALE",
+            "IMP_NO_SETUP",
+            "IMP_CONFIG_PATH",
+            "IMP_STORE_PATH",
+            "IMP_STORE_TARGET",
+            "IMP_STORE_SOCKET",
+            "IMP_UI_TOKEN",
+            "IMP_UI_AUTH_TOKEN",
+        ] {
+            cmd.env_remove(k);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(["up", "--detach", "--port", &port.to_string()]);
+        cmd.args(extra_args);
+        let out = cmd.output().expect("run imp up --detach");
+        assert!(
+            out.status.success(),
+            "imp up failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cfg_path = cfg.join("impromptu/config.toml");
+        assert!(cfg_path.is_file(), "first-run imp up must bootstrap config.toml");
+        let doc: toml::Value = toml::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(doc["ui"]["device_auth"].as_bool(), Some(true));
+        let calls = fs::read_to_string(&ts_log).unwrap_or_default();
+
+        let pair_out = Command::new(&imp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_STATE_HOME", &state)
+            .env("PATH", &bin)
+            .env("IMP_TAILSCALE_APP", &no_ts_app)
+            .args(["pair", "--no-wait", "--json"])
+            .output()
+            .expect("run imp pair");
+        assert!(pair_out.status.success(), "{}", String::from_utf8_lossy(&pair_out.stderr));
+        let pair_json: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+        (port, doc, calls, pair_json)
+    };
+
+    // 3a. --no-tailscale, IMP_NO_TAILSCALE=1, and IMP_DIE_WITH_PARENT=1 (ephemeral/flywheel)
+    //     never touch tailscale.
+    for (args, envs) in [
+        (&["--no-tailscale"][..], &[][..]),
+        (&[][..], &[("IMP_NO_TAILSCALE", "1")][..]),
+        (&[][..], &[("IMP_DIE_WITH_PARENT", "1")][..]),
+    ] {
+        let (_port, doc, calls, pair_json) = run_case("Running", None, args, envs);
+        assert!(calls.is_empty(), "expected zero tailscale calls for {args:?}/{envs:?}, got: {calls}");
+        assert!(doc["ui"].get("public_url").is_none());
+        assert_eq!(pair_json["device_auth_enabled"], true);
+    }
+
+    // 3b. Logged-out Tailscale boots cleanly on localhost without calling serve.
+    let (_port, doc_lo, calls_lo, _pair_lo) = run_case("NeedsLogin", None, &[], &[]);
+    assert!(!calls_lo.contains("serve"), "logged-out must not call serve: {calls_lo}");
+    assert!(doc_lo["ui"].get("public_url").is_none());
+
+    // 3c. Running Tailscale auto-enables private HTTPS serve and gives `imp pair` a real URL.
+    let (port_ok, doc_ok, calls_ok, pair_ok) = run_case("Running", None, &[], &[]);
+    assert!(
+        calls_ok.contains(&format!("serve --bg --https=443 http://127.0.0.1:{port_ok}")),
+        "expected serve --bg call, got:\n{calls_ok}"
+    );
+    assert!(!calls_ok.contains("funnel"), "must never enable funnel: {calls_ok}");
+    assert_eq!(doc_ok["ui"]["public_url"].as_str(), Some("https://auto.tail1234.ts.net"));
+    assert!(doc_ok["ui"]["auth_token"].as_str().is_some_and(|t| t.len() == 64));
+    assert_eq!(pair_ok["device_auth_enabled"], true);
+    assert_eq!(pair_ok["loopback_only"], false);
+    assert_eq!(pair_ok["base_url"], "https://auto.tail1234.ts.net");
+
+    // 3d. Failed `tailscale serve --bg` (exit 1) rolls back auto-Tailscale config hardening
+    //     so localhost stays seamless and `imp pair` does not emit a dead tailnet URL.
+    for reason in ["Serve is not enabled on your tailnet", "access denied"] {
+        let (port_fail, doc_fail, calls_fail, pair_fail) =
+            run_case("Running", Some(reason), &[], &[]);
+        assert!(
+            calls_fail.contains(&format!("serve --bg --https=443 http://127.0.0.1:{port_fail}")),
+            "expected serve --bg attempt for '{reason}', got:\n{calls_fail}"
+        );
+        assert!(doc_fail["ui"].get("public_url").is_none(), "{reason}: {doc_fail}");
+        assert!(doc_fail["ui"].get("auth_token").is_none(), "{reason}: {doc_fail}");
+        assert!(doc_fail["ui"].get("trusted_proxies").is_none(), "{reason}: {doc_fail}");
+        assert_eq!(doc_fail["ui"]["device_auth"].as_bool(), Some(true));
+        assert_eq!(pair_fail["device_auth_enabled"], true);
+        assert_eq!(pair_fail["loopback_only"], true, "{reason}: {pair_fail}");
+    }
 }

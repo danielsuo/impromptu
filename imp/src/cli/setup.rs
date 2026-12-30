@@ -246,6 +246,11 @@ pub struct SetupEnv {
     pub https_probe_retry_delay: Duration,
 }
 
+fn resolve_macos_tailscale_app(raw: Option<&std::ffi::OsStr>) -> PathBuf {
+    raw.filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .map_or_else(|| PathBuf::from("/Applications/Tailscale.app"), PathBuf::from)
+}
+
 impl SetupEnv {
     pub fn from_process() -> Result<Self, String> {
         let non_empty_path = |key: &str| {
@@ -287,7 +292,9 @@ impl SetupEnv {
             euid,
             user,
             has_env_ui_token,
-            macos_tailscale_app: PathBuf::from("/Applications/Tailscale.app"),
+            macos_tailscale_app: resolve_macos_tailscale_app(
+                std::env::var_os("IMP_TAILSCALE_APP").as_deref(),
+            ),
             https_probe_url_override,
             https_probe_timeout,
             https_probe_retry_delay,
@@ -348,6 +355,29 @@ impl SetupEnv {
             .filter(|dir| !dir.as_os_str().is_empty())
             .map(|dir| dir.join(name))
             .find(|cand| is_executable_file(cand))
+    }
+
+    /// Ordered Tailscale CLI candidates: `tailscale` on `PATH` first, then on macOS the
+    /// bundled `Tailscale.app/Contents/MacOS/Tailscale` binary when executable and distinct.
+    pub(crate) fn tailscale_candidates(&self) -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(path_bin) = self.find_executable("tailscale") {
+            out.push(path_bin);
+        }
+        if self.platform == ServicePlatform::MacOs {
+            let app_cli = self.macos_tailscale_app.join("Contents/MacOS/Tailscale");
+            if is_executable_file(&app_cli) {
+                let app_canon = fs::canonicalize(&app_cli).ok();
+                let duplicate = out.iter().any(|existing| {
+                    existing == &app_cli
+                        || (app_canon.is_some() && fs::canonicalize(existing).ok() == app_canon)
+                });
+                if !duplicate {
+                    out.push(app_cli);
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn command(&self, program: &Path) -> Command {
@@ -480,6 +510,7 @@ pub(crate) struct ExistingConfigHints {
     pub ui_base_path: String,
     pub ui_public_url: Option<String>,
     pub ui_device_auth: Option<bool>,
+    pub ui_allow_unauthenticated: bool,
     pub ui_has_auth_token: bool,
     pub ui_allow_funnel: bool,
     pub ui_trusted_proxies: Vec<String>,
@@ -608,6 +639,15 @@ pub(crate) fn read_existing_hints(cfg_path: &Path) -> Result<Option<ExistingConf
             format!("invalid [ui].device_auth in {}: expected boolean", cfg_path.display())
         })?),
     };
+    let ui_allow_unauthenticated = match ui_tbl.and_then(|u| u.get("allow_unauthenticated")) {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            format!(
+                "invalid [ui].allow_unauthenticated in {}: expected boolean",
+                cfg_path.display()
+            )
+        })?,
+    };
     let ui_has_auth_token = match ui_tbl.and_then(|u| u.get("auth_token")) {
         None => false,
         Some(v) => {
@@ -662,6 +702,7 @@ pub(crate) fn read_existing_hints(cfg_path: &Path) -> Result<Option<ExistingConf
         ui_base_path,
         ui_public_url,
         ui_device_auth,
+        ui_allow_unauthenticated,
         ui_has_auth_token,
         ui_allow_funnel,
         ui_trusted_proxies,
@@ -736,6 +777,7 @@ pub(crate) fn render_starter_config(store_path: &Path, port: u16) -> Result<Stri
          [ui]\n\
          bind = \"{LOOPBACK_BIND}\"\n\
          port = {port}\n\
+         device_auth = true\n\
          # For private Tailscale HTTPS + mobile/PWA pairing, run `imp up --tailscale`\n\
          # (populates auth_token, device_auth, public_url, and trusted_proxies).\n"
     ))
@@ -2321,5 +2363,20 @@ mod style_tests {
             assert_eq!(b, t.dim(&format!("· {st}")));
             assert!(!b.contains('✓'));
         }
+    }
+
+    #[test]
+    fn resolve_macos_tailscale_app_honors_non_empty_override() {
+        use super::resolve_macos_tailscale_app;
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+        let default_app = PathBuf::from("/Applications/Tailscale.app");
+        assert_eq!(resolve_macos_tailscale_app(None), default_app);
+        assert_eq!(resolve_macos_tailscale_app(Some(OsStr::new(""))), default_app);
+        assert_eq!(resolve_macos_tailscale_app(Some(OsStr::new("   "))), default_app);
+        assert_eq!(
+            resolve_macos_tailscale_app(Some(OsStr::new("/tmp/no-tailscale.app"))),
+            PathBuf::from("/tmp/no-tailscale.app")
+        );
     }
 }

@@ -720,7 +720,9 @@ async fn default_detached_ui_peer_serves_static_host_and_is_reused() {
     let imp_bin = common::find_imp_binary();
     let store_bin = common::find_runfile("impromptu-store");
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("store.db");
+    let store_dir = dir.path().join("state");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let db = store_dir.join("store.db");
     let _reaper = DetachedDaemonReaper::new(&[&db]);
     let ui_disc = impromptu_store::resolve_ui_discovery_path(&db);
     let cfg = dir.path().join("cfg.toml");
@@ -808,7 +810,9 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
     let imp_bin = common::find_imp_binary();
     let store_bin = common::find_runfile("impromptu-store");
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("store.db");
+    let store_dir = dir.path().join("state");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let db = store_dir.join("store.db");
     let _reaper = DetachedDaemonReaper::new(&[&db]);
     let sock = impromptu_store::resolve_shared_store_socket_path(&db);
     let pid_file = impromptu_store::resolve_shared_store_pid_path(&sock);
