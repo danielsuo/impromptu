@@ -1,0 +1,50 @@
+# Monotonic OSS test coverage, surface-completeness, and assurance ratchet.
+# Checked by `tools/verify/coverage.sh --check-ratchet` and `tools/verify/doctor.sh`.
+# Floors (`min_*`) may only move UP toward `target = 100.0`; ceilings (`max_*`)
+# may only move DOWN toward 0. Relaxing any bound requires:
+#   IMPROMPTU_COVERAGE_RATCHET_CHANGE=1 IMPROMPTU_COVERAGE_RATCHET_REASON="[ratchet-waiver] <reason>"
+schema_version = 1
+target = 100.0
+
+[library]
+min_line_pct = 81.18
+min_function_pct = 76.34
+min_region_pct = 78.71
+
+[cli]
+min_subcommand_pct = 100.00
+max_uncovered_cli_subcommands = 0
+min_line_pct = 74.04
+min_function_pct = 67.48
+min_region_pct = 70.94
+
+[ui]
+min_line_pct = 72.49
+min_function_pct = 71.91
+min_branch_pct = 76.58
+min_file_pct = 95.90
+min_all_files_line_pct = 71.84
+
+[surface]
+min_view_pct = 100.00
+max_uncovered_views = 0
+min_component_pct = 100.00
+max_uncovered_components = 0
+min_rpc_action_pct = 74.05
+max_uncovered_rpc_actions = 41
+
+[assurance]
+min_fuzz_targets = 0
+max_unfuzzed_boundary_crates = 28
+min_property_suites = 6
+min_model_check_suites = 3
+min_ui_invariant_suites = 2
+min_ui_invariant_tags = 10
+min_ui_variant_cells = 20
+min_protocol_fake_harnesses = 2
+min_mutant_kill_rate_pct = 0.00
+min_mutant_covered_crates = 0
+
+[changed_files]
+min_modified_file_line_pct = 0.01
+min_new_file_line_pct = 80.00

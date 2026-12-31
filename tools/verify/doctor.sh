@@ -18058,3 +18058,11 @@ if [[ -f "${SCRIPT_DIR}/perf_ratchet.sh" || -f "${ROOT}/tools/verify/perf_ratche
     echo "  [doctor] Skipping perf-ratchet (--changed-only: no UI/manifest files touched)"
   fi
 fi
+
+if [[ -f "${SCRIPT_DIR}/coverage.sh" || -f "${ROOT}/tools/verify/coverage_ratchet.toml" ]]; then
+  if [[ "${DOCTOR_RUN_UI}" == "1" || "${DOCTOR_RUN_RUST}" == "1" || "${DOCTOR_RUN_ARCH}" == "1" ]]; then
+    PYTHON3_BIN="${PYTHON_BIN}" COVERAGE_VERBOSE="${VERBOSE}" bash "${SCRIPT_DIR}/coverage.sh" --root "${ROOT}" --surface --assurance --check-ratchet --from-doctor
+  else
+    echo "  [doctor] Skipping coverage-ratchet (--changed-only: no UI/Rust/manifest files touched)"
+  fi
+fi

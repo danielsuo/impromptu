@@ -1515,11 +1515,11 @@ category = "workflow"
 tier = "candidate_cruft"
 status = "degraded"
 priority = 1
-paths = [".github/workflows/ci.yml"]
+paths = [".github/workflows/ci.yml", ".github/workflows/coverage.yml"]
 owner_ref = "tools/verify"
-notes = "Nightly cdp-smoke runs zero TypeScript CDP suites and only one Rust Chrome test without IMP_REQUIRE_CDP=1."
+notes = "Nightly cdp-smoke runs zero TypeScript CDP suites and only one Rust Chrome test without IMP_REQUIRE_CDP=1. coverage.yml enforces unified Library/CLI/UI/surface ratchets, invariants/variants, and mutants."
 [feature.test_layers]
-l1_unit = ["tools/verify/test_cdp_verifier_gate.sh"]
+l1_unit = ["tools/verify/test_cdp_verifier_gate.sh", "tools/verify/test_coverage.sh"]
 l2_ui = "missing"
 l3_e2e = "na"
 
