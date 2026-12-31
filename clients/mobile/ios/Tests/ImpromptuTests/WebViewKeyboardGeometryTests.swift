@@ -17,23 +17,45 @@ private final class NoOpImpHostHandler: NSObject, WKScriptMessageHandlerWithRepl
 
 private final class NavigationTracker: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var activeNavigation: WKNavigation?
+    private(set) var started = false
+    private(set) var committed = false
     private(set) var finished = false
     private(set) var failure: Error?
     private(set) var terminated = false
+    private(set) var ignoredCallbacks = 0
 
     var stateDescription: String {
-        "finished=\(finished) terminated=\(terminated) failure=\(failure?.localizedDescription ?? "none")"
+        "started=\(started) committed=\(committed) finished=\(finished) "
+            + "terminated=\(terminated) ignored=\(ignoredCallbacks) "
+            + "failure=\(failure?.localizedDescription ?? "none")"
     }
 
     func begin(_ navigation: WKNavigation?) {
         activeNavigation = navigation
+        started = false
+        committed = false
         finished = false
         failure = nil
         terminated = false
+        ignoredCallbacks = 0
     }
 
     private func matches(_ navigation: WKNavigation?) -> Bool {
-        activeNavigation == nil || navigation === activeNavigation
+        if activeNavigation == nil || navigation === activeNavigation {
+            return true
+        }
+        ignoredCallbacks += 1
+        return false
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard matches(navigation) else { return }
+        started = true
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard matches(navigation) else { return }
+        committed = true
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -83,13 +105,15 @@ private final class BundledUISchemeHandler: NSObject, WKURLSchemeHandler {
     static let scheme = "imp-test"
     private let bundleRoot: URL
     private(set) var missingPaths: [String] = []
+    private(set) var servedCount = 0
 
     init(bundleRoot: URL) {
         self.bundleRoot = bundleRoot.standardizedFileURL
     }
 
-    func resetMissingPaths() {
+    func resetStats() {
         missingPaths.removeAll()
+        servedCount = 0
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
@@ -127,6 +151,7 @@ private final class BundledUISchemeHandler: NSObject, WKURLSchemeHandler {
         urlSchemeTask.didReceive(response)
         urlSchemeTask.didReceive(data)
         urlSchemeTask.didFinish()
+        servedCount += 1
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
@@ -196,18 +221,35 @@ private struct GeometrySnapshot: Decodable {
 
 @MainActor
 private final class WorkbenchHarness {
+    private struct MountedWebView {
+        let webView: WKWebView
+        let bottomConstraint: NSLayoutConstraint
+        let scrollPinner: PinnedWebViewScrollDelegate
+        let delegate: NavigationTracker
+        let schemeHandler: BundledUISchemeHandler
+    }
+
+    // Spend the 150s cold-boot retry budget at most once per suite so a permanently
+    // stalled Simulator fails in a few minutes instead of burning the workflow timeout.
+    private static var hasUsedExtendedRetry = false
+
     let window: UIWindow
     let viewController: UIViewController
-    let webView: WKWebView
-    let bottomConstraint: NSLayoutConstraint
-    let scrollPinner: PinnedWebViewScrollDelegate
-    let delegate = NavigationTracker()
-    let schemeHandler: BundledUISchemeHandler
+    private(set) var webView: WKWebView
+    private(set) var bottomConstraint: NSLayoutConstraint
+    private(set) var scrollPinner: PinnedWebViewScrollDelegate
+    private(set) var delegate: NavigationTracker
+    private(set) var schemeHandler: BundledUISchemeHandler
     let handler = NoOpImpHostHandler()
     let eventChannel = "__imp_test_ev"
     let eventToken = "imp_test_tok"
     let previousKeyWindow: UIWindow?
+    private let bundleRoot: URL
+    private let pairedServer: NormalizedServerURL
+    private var retainedWebViews: [WKWebView] = []
     private(set) var currentLoadToken = 0
+    private var hasCompletedLoad = false
+    private var needsFreshWebView = false
 
     private static let snapshotScript = """
     window.__snap
@@ -238,6 +280,34 @@ private final class WorkbenchHarness {
         }
 
         let paired = try NormalizedServerURL.parse("http://127.0.0.1:45123", requireExplicitScheme: true)
+        let mounted = Self.mountWebView(
+            in: vc,
+            bundleRoot: bundleRoot,
+            pairedServer: paired,
+            handler: handler,
+            eventChannel: eventChannel,
+            eventToken: eventToken
+        )
+
+        self.window = window
+        self.viewController = vc
+        self.bundleRoot = bundleRoot
+        self.pairedServer = paired
+        self.webView = mounted.webView
+        self.bottomConstraint = mounted.bottomConstraint
+        self.scrollPinner = mounted.scrollPinner
+        self.delegate = mounted.delegate
+        self.schemeHandler = mounted.schemeHandler
+    }
+
+    private static func mountWebView(
+        in vc: UIViewController,
+        bundleRoot: URL,
+        pairedServer: NormalizedServerURL,
+        handler: NoOpImpHostHandler,
+        eventChannel: String,
+        eventToken: String
+    ) -> MountedWebView {
         let ucc = WKUserContentController()
         ucc.addScriptMessageHandler(handler, contentWorld: .page, name: ImpromptuConstants.impHostHandlerName)
         let sa = vc.view.safeAreaInsets
@@ -249,7 +319,7 @@ private final class WorkbenchHarness {
             keyboard: 0
         ).forNativelyResizedViewport()
         let bootstrap = ImpHostScripts.makeBootstrapScript(
-            pairedServer: paired,
+            pairedServer: pairedServer,
             eventChannel: eventChannel,
             eventToken: eventToken,
             initialInsets: initial,
@@ -264,6 +334,7 @@ private final class WorkbenchHarness {
         let schemeHandler = BundledUISchemeHandler(bundleRoot: bundleRoot)
         config.setURLSchemeHandler(schemeHandler, forURLScheme: BundledUISchemeHandler.scheme)
 
+        let delegate = NavigationTracker()
         let pinner = PinnedWebViewScrollDelegate()
         let wv = WebViewShell.makeWebView(
             configuration: config,
@@ -281,13 +352,49 @@ private final class WorkbenchHarness {
             bottomC,
         ])
         vc.view.layoutIfNeeded()
+        return MountedWebView(
+            webView: wv,
+            bottomConstraint: bottomC,
+            scrollPinner: pinner,
+            delegate: delegate,
+            schemeHandler: schemeHandler
+        )
+    }
 
-        self.window = window
-        self.viewController = vc
-        self.webView = wv
-        self.bottomConstraint = bottomC
-        self.scrollPinner = pinner
-        self.schemeHandler = schemeHandler
+    /// Swaps in a fresh `WKWebView` inside the same retained `UIWindow` after a stalled or
+    /// terminated load, retaining the detached view so no idle teardown runs mid-test.
+    private func replaceWebView() {
+        let retired = webView
+        WebViewShell.teardown(
+            retired,
+            handlerNames: [ImpromptuConstants.impHostHandlerName],
+            scrollPinner: scrollPinner
+        )
+        retainedWebViews.append(retired)
+        let mounted = Self.mountWebView(
+            in: viewController,
+            bundleRoot: bundleRoot,
+            pairedServer: pairedServer,
+            handler: handler,
+            eventChannel: eventChannel,
+            eventToken: eventToken
+        )
+        webView = mounted.webView
+        bottomConstraint = mounted.bottomConstraint
+        scrollPinner = mounted.scrollPinner
+        delegate = mounted.delegate
+        schemeHandler = mounted.schemeHandler
+    }
+
+    private func diagnosticSummary(attempt: Int, elapsed: TimeInterval, timeout: TimeInterval) -> String {
+        let sceneState = window.windowScene?.activationState.rawValue ?? -99
+        let progress = String(format: "%.2f", webView.estimatedProgress)
+        let elapsedText = String(format: "%.1f", elapsed)
+        let urlText = webView.url?.absoluteString ?? "nil"
+        return "attempt=\(attempt) elapsed=\(elapsedText)s/\(Int(timeout))s "
+            + "nav=\(delegate.stateDescription) isLoading=\(webView.isLoading) "
+            + "progress=\(progress) url=\(urlText) served=\(schemeHandler.servedCount) "
+            + "missing=\(schemeHandler.missingPaths) sceneState=\(sceneState)"
     }
 
     var hostHeight: Double { Double(viewController.view.bounds.height) }
@@ -308,7 +415,8 @@ private final class WorkbenchHarness {
     }
 
     /// Loads a fresh fixture document and waits for `didFinish` before evaluating JavaScript,
-    /// avoiding unbounded WebKit IPC stalls during provisional navigation on cold Simulators.
+    /// avoiding unbounded WebKit IPC stalls and premature `stopLoading()` aborts during
+    /// cold-booted iOS 27 Simulator `WebContent` initialization.
     func load(legacyServerListener: Bool) async throws {
         window.isHidden = false
         window.makeKeyAndVisible()
@@ -321,16 +429,33 @@ private final class WorkbenchHarness {
         )
         webView.resetKeyboardScrollOffsetIfUnzoomed()
 
-        var lastDetail = "<none>"
-        for attempt in 1...2 {
+        // Cold-booted iOS 27.2 Simulators can take >20s just to launch/init WebContent and
+        // occasionally stall ~120s before first commit; avoid cancelling every 15s and swap
+        // to a fresh WKWebView on retry so a wedged process cannot poison subsequent tests.
+        let firstTimeout: TimeInterval = Self.hasUsedExtendedRetry ? 30 : (hasCompletedLoad ? 45 : 60)
+        let secondTimeout: TimeInterval = Self.hasUsedExtendedRetry ? 30 : 150
+        let attemptTimeouts = [firstTimeout, secondTimeout]
+
+        var attemptDetails: [String] = []
+        for (index, navTimeout) in attemptTimeouts.enumerated() {
+            let attempt = index + 1
+            if attempt == 2 && navTimeout > 60 {
+                Self.hasUsedExtendedRetry = true
+            }
+            if needsFreshWebView || delegate.terminated {
+                replaceWebView()
+                needsFreshWebView = false
+            } else if webView.isLoading {
+                webView.stopLoading()
+            }
             currentLoadToken += 1
             let token = currentLoadToken
-            schemeHandler.resetMissingPaths()
-            webView.stopLoading()
+            schemeHandler.resetStats()
+            let attemptStart = Date()
             let html = Self.makeHTML(legacyServerListener: legacyServerListener, loadToken: token)
             delegate.begin(webView.loadHTMLString(html, baseURL: URL(string: "http://127.0.0.1:45123/")!))
 
-            let navDeadline = Date().addingTimeInterval(15)
+            let navDeadline = attemptStart.addingTimeInterval(navTimeout)
             while Date() < navDeadline && !delegate.finished && !delegate.terminated {
                 if let error = delegate.failure {
                     XCTFail("Workbench fixture navigation failed (attempt \(attempt)): \(error)")
@@ -338,16 +463,31 @@ private final class WorkbenchHarness {
                 }
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
-            guard delegate.finished else {
-                lastDetail = "attempt=\(attempt) nav=\(delegate.stateDescription) missing=\(schemeHandler.missingPaths)"
+            if let error = delegate.failure {
+                XCTFail("Workbench fixture navigation failed (attempt \(attempt)): \(error)")
+                throw error
+            }
+            guard delegate.finished && !delegate.terminated else {
+                let detail = diagnosticSummary(
+                    attempt: attempt,
+                    elapsed: Date().timeIntervalSince(attemptStart),
+                    timeout: navTimeout
+                )
+                attemptDetails.append(detail)
+                needsFreshWebView = true
+                print("[WebViewKeyboardGeometryTests] fixture navigation stalled; \(detail)")
                 continue
             }
 
-            let readyDeadline = Date().addingTimeInterval(15)
+            let readyTimeout: TimeInterval = 30
+            let readyStart = Date()
+            let readyDeadline = readyStart.addingTimeInterval(readyTimeout)
+            var lastProbe = "<none>"
             while Date() < readyDeadline && !delegate.terminated {
-                switch await evaluateJavaScriptString(Self.snapshotScript, timeoutSeconds: 5) {
+                let probeTimeout = max(0.5, min(10, readyDeadline.timeIntervalSinceNow))
+                switch await evaluateJavaScriptString(Self.snapshotScript, timeoutSeconds: probeTimeout) {
                 case .success(let json):
-                    lastDetail = "attempt=\(attempt) snap=\(json) nav=\(delegate.stateDescription) missing=\(schemeHandler.missingPaths)"
+                    lastProbe = "snap=\(json)"
                     if let data = json.data(using: .utf8) {
                         if let snap = try? JSONDecoder().decode(GeometrySnapshot.self, from: data),
                            snap.loadToken == token {
@@ -356,6 +496,18 @@ private final class WorkbenchHarness {
                                 throw URLError(.cannotParseResponse)
                             }
                             if snap.ready {
+                                hasCompletedLoad = true
+                                let totalElapsed = Date().timeIntervalSince(attemptStart)
+                                if attempt > 1 || totalElapsed >= 5 {
+                                    print(
+                                        "[WebViewKeyboardGeometryTests] fixture ready; "
+                                            + diagnosticSummary(
+                                                attempt: attempt,
+                                                elapsed: totalElapsed,
+                                                timeout: navTimeout
+                                            )
+                                    )
+                                }
                                 return
                             }
                         } else if let fallback = try? JSONDecoder().decode(ProbeFallback.self, from: data),
@@ -367,12 +519,21 @@ private final class WorkbenchHarness {
                         }
                     }
                 case .failure(let error):
-                    lastDetail = "attempt=\(attempt) evalError=\(error.localizedDescription) nav=\(delegate.stateDescription) missing=\(schemeHandler.missingPaths)"
+                    lastProbe = "evalError=\(error.localizedDescription)"
                 }
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
+            let detail = diagnosticSummary(
+                attempt: attempt,
+                elapsed: Date().timeIntervalSince(readyStart),
+                timeout: readyTimeout
+            ) + " phase=ready \(lastProbe)"
+            attemptDetails.append(detail)
+            needsFreshWebView = true
+            print("[WebViewKeyboardGeometryTests] fixture readiness stalled; \(detail)")
         }
-        XCTFail("Timed out loading workbench fixture (legacy=\(legacyServerListener)). \(lastDetail)")
+        let summary = attemptDetails.isEmpty ? "<none>" : attemptDetails.joined(separator: " | ")
+        XCTFail("Timed out loading workbench fixture (legacy=\(legacyServerListener)). \(summary)")
         throw URLError(.timedOut)
     }
 
@@ -393,14 +554,13 @@ private final class WorkbenchHarness {
         let script = """
         window.dispatchEvent(new CustomEvent(channel, { detail: { token: token, kind: 'insets', payload: payload } }));
         """
-        _ = try await webView.callAsyncJavaScript(
+        try await callAsyncJavaScript(
             script,
             arguments: [
                 "channel": eventChannel,
                 "token": eventToken,
                 "payload": payload,
-            ],
-            contentWorld: .page
+            ]
         )
     }
 
@@ -425,10 +585,10 @@ private final class WorkbenchHarness {
         return clamped
     }
 
-    private func evaluateJavaScriptString(
+    private func evaluateJavaScriptResult(
         _ script: String,
-        timeoutSeconds: TimeInterval = 5
-    ) async -> Result<String, Error> {
+        timeoutSeconds: TimeInterval
+    ) async -> Result<String?, Error> {
         await withCheckedContinuation { continuation in
             let once = OnceContinuation(continuation)
             let timer = DispatchWorkItem {
@@ -439,27 +599,89 @@ private final class WorkbenchHarness {
                 timer.cancel()
                 if let error {
                     once.resume(.failure(error))
-                } else if let text = value as? String {
-                    once.resume(.success(text))
                 } else {
-                    once.resume(.failure(URLError(.cannotParseResponse)))
+                    once.resume(.success(value as? String))
                 }
             }
         }
     }
 
+    private func evaluateJavaScriptString(
+        _ script: String,
+        timeoutSeconds: TimeInterval = 10
+    ) async -> Result<String, Error> {
+        switch await evaluateJavaScriptResult(script, timeoutSeconds: timeoutSeconds) {
+        case .success(let text):
+            guard let text else {
+                return .failure(URLError(.cannotParseResponse))
+            }
+            return .success(text)
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    func evaluateJavaScript(
+        _ script: String,
+        timeoutSeconds: TimeInterval = 20
+    ) async throws {
+        if case .failure(let error) = await evaluateJavaScriptResult(script, timeoutSeconds: timeoutSeconds) {
+            if (error as? URLError)?.code == .timedOut {
+                needsFreshWebView = true
+            }
+            throw error
+        }
+    }
+
+    func callAsyncJavaScript(
+        _ script: String,
+        arguments: [String: Any] = [:],
+        timeoutSeconds: TimeInterval = 20
+    ) async throws {
+        let result: Result<Void, Error> = await withCheckedContinuation { continuation in
+            let once = OnceContinuation(continuation)
+            let timer = DispatchWorkItem {
+                once.resume(.failure(URLError(.timedOut)))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: timer)
+            webView.callAsyncJavaScript(
+                script,
+                arguments: arguments,
+                in: nil,
+                in: .page
+            ) { outcome in
+                timer.cancel()
+                switch outcome {
+                case .success:
+                    once.resume(.success(()))
+                case .failure(let error):
+                    once.resume(.failure(error))
+                }
+            }
+        }
+        if case .failure(let error) = result {
+            if (error as? URLError)?.code == .timedOut {
+                needsFreshWebView = true
+            }
+            throw error
+        }
+    }
+
     func waitForSnapshot(
-        timeoutSeconds: TimeInterval = 20,
+        timeoutSeconds: TimeInterval = 30,
         description: String,
         matching predicate: (GeometrySnapshot) -> Bool
     ) async throws -> GeometrySnapshot {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         let expectedToken = currentLoadToken
         var lastRaw = "<none>"
-        while Date() < deadline {
-            switch await evaluateJavaScriptString(Self.snapshotScript, timeoutSeconds: 5) {
+        var lastEvalTimedOut = false
+        while Date() < deadline && !delegate.terminated {
+            let probeTimeout = max(0.5, min(10, deadline.timeIntervalSinceNow))
+            switch await evaluateJavaScriptString(Self.snapshotScript, timeoutSeconds: probeTimeout) {
             case .success(let json):
                 lastRaw = json
+                lastEvalTimedOut = false
                 if let data = json.data(using: .utf8),
                    let snap = try? JSONDecoder().decode(GeometrySnapshot.self, from: data),
                    snap.loadToken == expectedToken,
@@ -469,12 +691,17 @@ private final class WorkbenchHarness {
                 }
             case .failure(let error):
                 lastRaw = "<evalError: \(error.localizedDescription)>"
+                lastEvalTimedOut = (error as? URLError)?.code == .timedOut
             }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
+        if lastEvalTimedOut || delegate.terminated {
+            needsFreshWebView = true
+        }
         XCTFail(
             "Timed out waiting for \(description). Last snapshot: \(lastRaw) "
-                + "nav=\(delegate.stateDescription) missing=\(schemeHandler.missingPaths)"
+                + "nav=\(delegate.stateDescription) served=\(schemeHandler.servedCount) "
+                + "missing=\(schemeHandler.missingPaths)"
         )
         throw URLError(.timedOut)
     }
@@ -485,7 +712,7 @@ private final class WorkbenchHarness {
           await new Promise((r) => requestAnimationFrame(() => r()));
         }
         """
-        _ = try await webView.callAsyncJavaScript(script, arguments: ["count": count], contentWorld: .page)
+        try await callAsyncJavaScript(script, arguments: ["count": count])
     }
 
     private static func makeHTML(legacyServerListener: Bool, loadToken: Int) -> String {
@@ -666,14 +893,17 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
     }
 
     private func activeWindowScene() async throws -> UIWindowScene {
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = Date().addingTimeInterval(15)
+        var fallback: UIWindowScene?
         while Date() < deadline {
-            if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-                return scene
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            if let active = scenes.first(where: { $0.activationState == .foregroundActive }) {
+                return active
             }
+            fallback = scenes.first
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        return try XCTUnwrap(nil, "No connected UIWindowScene in Impromptu test host")
+        return try XCTUnwrap(fallback, "No connected UIWindowScene in Impromptu test host")
     }
 
     private func bundledUIRoot() throws -> URL {
@@ -861,7 +1091,7 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         _ = try await harness.waitForSnapshot(description: "crush shrunk") {
             abs($0.innerHeight - (hostH - 396)) <= 1
         }
-        _ = try await harness.webView.evaluateJavaScript("""
+        try await harness.evaluateJavaScript("""
         document.documentElement.style.setProperty('--imp-inset-kb', '396px');
         document.getElementById('shell').measure();
         """)
@@ -876,7 +1106,7 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
             "max-content grid track must keep #pane-topbar from crushing under transient double-shrink"
         )
 
-        _ = try await harness.webView.evaluateJavaScript("""
+        try await harness.evaluateJavaScript("""
         document.documentElement.style.setProperty('--imp-inset-kb', '0px');
         document.getElementById('shell').measure();
         """)
