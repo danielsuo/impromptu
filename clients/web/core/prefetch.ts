@@ -112,7 +112,7 @@ interface Job {
   f: PrefetchLoader;
   h?: PrefetchFreshnessHint | undefined;
   a?: AbortController;
-  t?: (() => void) | undefined;
+  t?: (() => unknown) | undefined;
   r?: Promise<unknown>;
   u?: number;
 }
@@ -135,16 +135,16 @@ export function createPrefetchScheduler(o: PrefetchSchedulerOptions = {}): Prefe
     origin = 'http://i',
     sid = '',
     epoch = 0, busy = 0, dead = 0, authAt = INF,
-    completed = 0, hits = 0, aborted = 0, skippedFresh = 0,
-    backoffAt = 0, px = 0, py = 0, pv = 0, pFast = 0, pAt = -INF,
+    completed: number, hits: number, aborted = 0, skippedFresh = 0,
+    backoffAt: number, px = 0, py = 0, pv: number, pFast: number, pAt: number,
     bootAt = o.bootQuiescent === !1 ? INF : now(),
     sc = {} as Record<keyof PrefetchScope, string>,
-    win: [number, number][] = [],
+    win: Array<[number, number]>,
     jobs = new Map<string, Job>(),
     done = new Map<string, { t: number; d: string; v: string; u?: number | undefined }>();
   try { origin = new URL(client?.baseUrl || '', G.location?.origin || origin).origin; } catch {}
   let maxPar: 1 | 2 = (o.http2Loopback ?? (/\/\/(localhost|127\.0\.0\.1|\[::1\])(:|$)/.test(origin) && /^h[23]/.test(G.performance?.getEntriesByType?.('navigation')[0]?.nextHopProtocol!))) ? 2 : 1,
-    winBytes = (t = now(), s = 0) => ((win = win.filter((x) => t - x[0] < 6e4)).forEach((x) => (s += x[1])), s),
+    winBytes = (t = now()) => (win = win.filter((x) => t - x[0] < 6e4)).reduce((s, x) => s + x[1], 0),
     blocked = (raw?: 1, t = now(), n = G.navigator, c = n?.connection) =>
       dead || !(t < authAt && (raw || t >= backoffAt)) || G.document?.hidden || n?.onLine === !1 ||
       hostConstraints.lowData || hostConstraints.lowPower || c?.saveData || /^(slow-)?2g$/i.test(c?.effectiveType!),
@@ -154,45 +154,44 @@ export function createPrefetchScheduler(o: PrefetchSchedulerOptions = {}): Prefe
       ep === epoch && n > 0 && (dry || win.push([now(), ok ? n : max(0, cap - s)]), !ok && cut(j, 1)),
     sweep = (fn?: ((j: Job) => unknown) | false, force?: 1, n = 0) => (jobs.forEach((j) => (!fn || fn(j)) && (n += cut(j, force))), wake(), n > 0),
     purge = () => (epoch++, sweep(!1, 1), done.clear(), win = [], completed = hits = backoffAt = pv = pFast = 0, pAt = -INF),
-    setScope = (s?: PrefetchScope, init?: 1, ch = 0) => (
+    setScope = (s?: PrefetchScope, ch = 0) => (
       dead || (['instanceId', 'principal', 'storeId'] as const).forEach((k, i) => {
-        let x = s?.[k] == null && !init ? sc[k] : trim(s?.[k]) || (!i && trim(client?.instanceId)) || (i - 1 ? 'default' : 'anon');
+        let x = (s?.[k] == null && sc[k]) || trim(s?.[k]) || (!i && trim(client?.instanceId)) || (i - 1 ? 'default' : 'anon');
         x !== sc[k] && (sc[k] = x, ch = 1);
       }),
       sid = sc.storeId,
-      !!(ch && (init || purge(), 1))
+      !!(ch && purge())
     ),
-    rev = (d?: string) => (d && cache?.stats?.(sid)?.revConfirmed !== !1 ? [cache?.domainRev?.(d, sid), cache?.viewerRev?.(d, sid) || 0] + '' : ''),
+    rev = (d?: string) => d && cache?.stats?.(sid)?.revConfirmed !== !1 ? [cache?.domainRev?.(d, sid), cache?.viewerRev?.(d, sid) || 0] + '' : '',
     peek = (k: string, q = k.split('#')[0]!) =>
-      isUrl(k) && cache?.peek?.(cache.peek.length < 2 && cache.stats && !/[?&]store_id=/.test(q)
-        ? q + (/\?/.test(q) ? '&' : '?') + 'store_id=' + encodeURIComponent(sid) : k, sid),
+      isUrl(k) ? cache?.peek?.(cache.peek.length < 2 && cache.stats && !/[?&]store_id=/.test(q)
+        ? q + (/\?/.test(q) ? '&' : '?') + 'store_id=' + encodeURIComponent(sid) : k, sid) : null,
     fresh = (k: string, h?: PrefetchFreshnessHint, p = peek(k), x = done.get(k)) =>
       p ? p.fresh : h?.domainRev != null ? rev(h.domain) === [h.domainRev, h.viewerRev || 0] + ''
       : !!(x && now() - x.t < minFreshMs && rev(x.d) === x.v),
-    pump = (): void => {
-      let j: Job | undefined;
-      if (!busy && !blocked() && running.size < maxPar && (jobs.forEach((q) => !q.a && !q.t && (!j || q.p < j.p) && (j = q)), j)) {
-        if (fresh(j.k, j.h) ? ++skippedFresh : winBytes() >= cap) return del(j), pump();
-        let w = j, s = (w.a = mkA()).signal, ep = epoch, bad = 0,
+    pump = (w?: Job): void => {
+      if (!busy && !blocked() && running.size < maxPar && (jobs.forEach((q) => !q.a && !q.t && (!w || q.p < w.p) && (w = q)), w)) {
+        if (fresh(w.k, w.h) ? ++skippedFresh : winBytes() >= cap) return del(w), pump();
+        let s = (w.a = mkA()).signal, ep = epoch, bad = 0,
           end = (ok?: 1) => {
-            del(w); running.delete(w);
-            if (ok && ep === epoch && (!s.aborted || w.u)) {
-              let t = now(), p = peek(w.k), d = w.h?.domain || (p && p.domain) || '';
-              !bad && done.set(w.k, { t: p && p.fresh ? -INF : t, d, v: rev(d) || (d && '-'), u: w.u }).size > 96 && done.delete([...done][0]![0]);
+            del(w!); running.delete(w!);
+            if (ok && ep === epoch && (!s.aborted || w!.u)) {
+              let t = now(), p = peek(w!.k), d = w!.h?.domain || p?.domain || '';
+              !bad && done.set(w!.k, { t: p?.fresh ? -INF : t, d, v: rev(d) || (d && '-'), u: w!.u }).size > 96 && done.delete([...done][0]![0]);
               if (++completed > 9) backoffAt = hits * 5 < completed ? (sweep(), t + backoffMs) : 0;
             }
             wake();
           };
-        w.t = () => { cut(w); };
+        w.t = () => cut(w!);
         running.add(w);
-        (w.r = (async () => w.f({
-          key: w.k, signal: s,
+        (w.r = (async () => w!.f({
+          key: w!.k, signal: s,
           fetch: async (p, i) => {
             let u = new URL(p = trim(p), origin), b: Blob | undefined;
             if (!client || !isUrl(p) || u.origin !== origin || i?.body != null || !/^get$/i.test(i?.method || 'get') || /\/(log|sign)-?out(\/|$)/i.test(u.pathname)) throw TypeError();
-            let r = await client.fetch(p, { ...i, priority: 'low', signal: s, onYield: w.t }), h = r.headers;
-            if (r.status === 401 ? (ep === epoch && setAuth(1), 1) : /20[45]|304/.test(r.status + '') || h.get('x-imp-read-cache')) return r;
-            if (charge(w, ep, +h.get('content-length')!, 1) || charge(w, ep, (b = await r.blob()).size) || s.aborted)
+            let r = await client.fetch(p, { ...i, priority: 'low', signal: s, onYield: w!.t }), h = r.headers, st = r.status;
+            if (st === 401 ? (ep === epoch && setAuth(1), 1) : /20[45]|304/.test(st + '') || h.get('x-imp-read-cache')) return r;
+            if (charge(w!, ep, +h.get('content-length')!, 1) || charge(w!, ep, (b = await r.blob()).size) || s.aborted)
               throw (b || r.body?.cancel().catch(wake), s.reason);
             return bad ||= +!r.ok, new Response(b, r);
           },
@@ -210,14 +209,14 @@ export function createPrefetchScheduler(o: PrefetchSchedulerOptions = {}): Prefe
           max(0, d)), () => clearTimeout(id))
         : wake
     ),
-    add = (k: string, p: number, f: PrefetchLoader, h?: PrefetchFreshnessHint, ms?: number, c = jobs.get(k = trim(k)), w = p > 3 || ms != null, v?: Job) =>
+    add = (k: string, p: number, f: PrefetchLoader, h?: PrefetchFreshnessHint, ms?: number, c = jobs.get(k = trim(k)), w = p > 3 || ms! >= 0, v?: Job) =>
       !!(k && !blocked() && (c?.a ? p < 3 && !(p || (c.p = 0)) : fresh(k, h) ? !++skippedFresh : (c && cut(c), (w || winBytes() < cap) &&
         (jobs.set(k, c = { k, p, f, h }), w ? arm(c, ms)
           : (!p && !busy && running.size >= maxPar && (running.forEach((j) => j.p && (!v || j.p >= v.p) && (v = j)), v?.t?.()), pump()), 1)))),
     sync = () => !(now() < authAt) ? purge() : blocked(1) ? sweep() : pump(),
     setAuth = (s?: PrefetchAuthState | 1, e = INF) => { dead || (authAt = !s || s === 'authenticated' ? e : -INF, sync()); },
-    on = (t: EventTarget | undefined, k: string) => t?.addEventListener?.(k, sync, { signal: life.signal });
-  setScope(o.scope, 1);
+    on = (t: EventTarget | undefined, k: string) => t?.addEventListener?.(k, sync, life);
+  setScope(o.scope);
   setAuth(o.authState, o.authExpiresAtMs);
   let off = client?.onActivity?.((a) => (
     a.mutations && done.forEach((x, k) => x.v >= '0' || done.delete(k)),
@@ -231,19 +230,19 @@ export function createPrefetchScheduler(o: PrefetchSchedulerOptions = {}): Prefe
     recordPointer(x, y, t = now()) {
       let d = t - pAt, a = abs(x - px), b = abs(y - py), hi = max(a, b), v = d < 251 ? (a * a + b * b) ** .5 / d : 0;
       if (d > 0 && !((x + y + t) * 0))
-        pFast = +(v > .75 || (v > .35 && v > (a + b - hi > max(2, hi * .3) ? pv * .75 : (pv || INF) * 1.15))),
+        pFast = +(v > .75 || v > .35 && v > (a + b - hi > max(2, hi * .3) ? pv * .75 : (pv || INF) * 1.15)),
         pv = v, px = x, py = y, pAt = t;
     },
     intent(k, f, io) {
       let s = io?.source, p = s === 'pointerdown' ? 0 : s === 'keyboard' ? 2 : 1, d = io?.dwellMs!;
       return (p < 2 || io?.key == null || /^([jk]|Tab|Arrow(Up|Down|Left|Right))$/.test(io.key)) && !!(k = trim(k)) && !blocked() &&
-        (sweep((j) => (p ? j.p === p && j.k !== k : !j.a && j.p < 3)),
-        add(k, p, f, io, p ? (d >= 0 && d < INF ? d : p * 40 + 40) : void 0));
+        (sweep((j) => p ? j.p === p && j.k !== k : !j.a && j.p < 3),
+        add(k, p, f, io, p ? d >= 0 && d < INF ? d : p * 40 + 40 : -1));
     },
-    lookahead: (k, f, lo) => (lo?.remaining == null || (lo.viewport! > 0 && lo.remaining <= lo.viewport! * 1.5)) && abs(lo?.columnOffset ?? 1) === 1 && add(k, 3, f, lo),
+    lookahead: (k, f, lo) => (lo?.remaining == null || lo.viewport! > 0 && lo.remaining <= lo.viewport! * 1.5) && abs(lo?.columnOffset ?? 1) === 1 && add(k, 3, f, lo),
     idleWarm(keys, f, h) {
       let n = (sweep(isIdle), 0);
-      for (let k of keys) if (!jobs.get(k = trim(k)) && (f || (client && isUrl(k))) && add(k, 4, f || ((c) => c.fetch(k)), h) && ++n > 2) break;
+      for (let k of keys) if (!jobs.get(k = trim(k)) && (f || client && isUrl(k)) && add(k, 4, f || ((c) => c.fetch(k)), h) && ++n > 2) break;
       return n;
     },
     consume(k) {
@@ -257,7 +256,7 @@ export function createPrefetchScheduler(o: PrefetchSchedulerOptions = {}): Prefe
     setHostConstraintHint(h) { hostConstraints = { ...hostConstraints, ...h }; sync(); },
     stats() {
       let queued = 0, inFlight = 0;
-      return jobs.forEach((j) => (j.a ? j.u || inFlight++ : j.t || queued++)),
+      return jobs.forEach((j) => j.a ? j.u || inFlight++ : j.t || queued++),
         { inFlight, queued, completed, hits, aborted, skippedFresh, windowBytes: winBytes(), backedOff: backoffAt > now() };
     },
     dispose() { dead || (setAuth(1), dead = 1, life.abort(), pumps.delete(pump), off?.()); },

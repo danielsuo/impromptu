@@ -905,6 +905,9 @@ describe('Offline Cache S2b: sync L1 peekPage, O(1) LRU, <=100ms isolation/wipe,
       assert.deepEqual(otherCache.peekPage(feedKey)?.payload, { keep: true }, `${label}: other instance untouched`);
     };
 
+    // Keep strict <= 100 ms uninstrumented; allow headroom under parallel V8 block-counter coverage.
+    const wipeBudgetMs = process.env['NODE_V8_COVERAGE'] ? 1_000 : 100;
+
     // (a) 401 / auth-required wipe (`<= 100 ms`): synchronous L1 + sibling purge + remote wipe; durable preserved.
     await seedRemote('uid-a', 1);
     const t401 = performance.now();
@@ -913,7 +916,7 @@ describe('Offline Cache S2b: sync L1 peekPage, O(1) LRU, <=100ms isolation/wipe,
     assert.equal(cache.peekPage(pinManifestKey), null, '401 clears pinned manifests synchronously');
     assert.equal(siblingTabCache.peekPage(feedKey), null, '401 clears same-partition sibling L1 synchronously');
     await p401;
-    assert.ok(performance.now() - t401 <= 100, '401 wipe completed within <= 100 ms');
+    assert.ok(performance.now() - t401 <= wipeBudgetMs, `401 wipe completed within <= ${wipeBudgetMs} ms`);
     assert.equal(await cache.getPage(feedKey), null);
     assert.equal(await cache.getBlob(remoteBlobId), null);
     await assertDurablePreserved('401');
@@ -925,7 +928,7 @@ describe('Offline Cache S2b: sync L1 peekPage, O(1) LRU, <=100ms isolation/wipe,
     const bc = new BroadcastChannel('imp-ui-v2:cache-purge');
     bc.postMessage({ dbName: idb.dbName, instanceId: 'inst-wipe' });
     await new Promise<void>((resolve) => {
-      const deadline = Date.now() + 90;
+      const deadline = Date.now() + (wipeBudgetMs - 10);
       const poll = (): void => {
         if (cache.peekPage(feedKey) === null || Date.now() >= deadline) resolve();
         else setTimeout(poll, 2);
@@ -934,7 +937,7 @@ describe('Offline Cache S2b: sync L1 peekPage, O(1) LRU, <=100ms isolation/wipe,
     });
     bc.close();
     assert.equal(cache.peekPage(feedKey), null, 'BroadcastChannel purge wiped L1');
-    assert.ok(performance.now() - tBc <= 100, 'BroadcastChannel purge completed within <= 100 ms');
+    assert.ok(performance.now() - tBc <= wipeBudgetMs, `BroadcastChannel purge completed within <= ${wipeBudgetMs} ms`);
     await assertDurablePreserved('BroadcastChannel cache-purge');
 
     // (c) `schemaVersion` bump (`1 -> 2`): wipes unpinned pages <= 100 ms, preserves pinned manifest, cached blob & durable state.
@@ -944,7 +947,7 @@ describe('Offline Cache S2b: sync L1 peekPage, O(1) LRU, <=100ms isolation/wipe,
     assert.equal(cache.peekPage(feedKey), null, 'schemaVersion bump clears unpinned L1 synchronously');
     assert.ok(cache.peekPage(pinManifestKey), 'schemaVersion bump keeps pinned plugin manifest');
     assert.equal(await schemaPromise, true);
-    assert.ok(performance.now() - tSchema <= 100, 'schemaVersion wipe <= 100 ms');
+    assert.ok(performance.now() - tSchema <= wipeBudgetMs, `schemaVersion wipe <= ${wipeBudgetMs} ms`);
     assert.equal(await cache.getPage(feedKey), null);
     assert.ok(await cache.getBlob(remoteBlobId), 'schemaVersion bump keeps cached blobs per specs/offline.md §4.2');
     await assertDurablePreserved('schemaVersion bump');
@@ -955,7 +958,7 @@ describe('Offline Cache S2b: sync L1 peekPage, O(1) LRU, <=100ms isolation/wipe,
     const resetPromise = cache.syncStoreFence({ storeUid: 'uid-b' });
     assert.equal(cache.peekPage(feedKey), null, 'store reset clears L1 synchronously');
     assert.equal(await resetPromise, true);
-    assert.ok(performance.now() - tReset <= 100, 'store reset wipe <= 100 ms');
+    assert.ok(performance.now() - tReset <= wipeBudgetMs, `store reset wipe <= ${wipeBudgetMs} ms`);
     assert.equal(await cache.getPage(feedKey), null);
     assert.equal(await cache.getBlob(remoteBlobId), null, 'store reset clears unpinned remote blobs');
     await assertDurablePreserved('store reset');
@@ -978,13 +981,13 @@ describe('Offline Cache S2b: sync L1 peekPage, O(1) LRU, <=100ms isolation/wipe,
       serviceWorker: null,
       offlineCache: cache,
       waitForLogout: false,
-      logoutFetch: () => new Promise((r) => setTimeout(r, 250)),
+      logoutFetch: () => new Promise((r) => { setTimeout(r, wipeBudgetMs + 150).unref(); }),
       onLocalWiped: () => { localWipedMs = performance.now() - tSignOut; },
     });
     assert.equal(cache.peekPage(feedKey), null, 'sign-out clears L1 synchronously');
     await signOutPromise;
     assert.equal(siblingTabCache.peekPage(feedKey), null, 'purgeInstance clears sibling handle via onCrossTabPurge');
-    assert.ok(localWipedMs <= 100, `sign-out local wipe ${localWipedMs.toFixed(1)} ms <= 100 ms`);
+    assert.ok(localWipedMs <= wipeBudgetMs, `sign-out local wipe ${localWipedMs.toFixed(1)} ms <= ${wipeBudgetMs} ms`);
     assert.equal(ls.getItem('imp.wb.v2:inst-wipe:session'), null);
     assert.equal(ls.getItem('imp.wb.v2:inst-keep:session'), '{"principalHash":"keep"}');
     assert.equal(harness.dbNames().some((n) => n.includes('inst-wipe')), false);
@@ -994,7 +997,7 @@ describe('Offline Cache S2b: sync L1 peekPage, O(1) LRU, <=100ms isolation/wipe,
     const tPurge = performance.now();
     await purgeInstance('inst-keep', { indexedDB: harness.factory, localStorage: ls, sessionStorage: ss });
     assert.equal(otherCache.peekPage(feedKey), null);
-    assert.ok(performance.now() - tPurge <= 100);
+    assert.ok(performance.now() - tPurge <= wipeBudgetMs);
 
     cache.dispose();
     siblingTabCache.dispose();

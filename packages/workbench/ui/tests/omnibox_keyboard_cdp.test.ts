@@ -4,7 +4,8 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { type Server, type ServerResponse, createServer as createHttpServer } from 'node:http';
 import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -375,10 +376,15 @@ new PerformanceObserver((l) => {
     const userDir = mkdtempSync(join(resolveTmpParent(), 'imp-omni-kb-cdp-'));
     const chr: ChildProcess = spawn(
       CHROME,
-      ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${cPort}`, `--user-data-dir=${userDir}`, 'about:blank'],
+      [
+        '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+        '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+        `--remote-debugging-port=${cPort}`, `--user-data-dir=${userDir}`, 'about:blank',
+      ],
       { stdio: 'ignore' },
     );
     let cdp: CdpClient | null = null;
+    let cleanupErr: unknown = null;
     const errors: string[] = [];
     const cspErrors: string[] = [];
 
@@ -1825,12 +1831,29 @@ new PerformanceObserver((l) => {
       for (const r of sseClients) { try { r.end(); } catch { /* ignore */ } }
       httpSrv.closeAllConnections?.();
       await new Promise<void>((res) => httpSrv.close(() => res()));
-      if (chr.exitCode === null) {
+      const waitExit = (ms: number): Promise<void> => new Promise<void>((res) => {
+        if (chr.exitCode !== null || chr.signalCode !== null) { res(); return; }
+        const onExit = (): void => { clearTimeout(timer); res(); };
+        const timer = setTimeout(() => { chr.off('exit', onExit); res(); }, ms);
+        timer.unref();
+        chr.once('exit', onExit);
+      });
+      if (chr.exitCode === null && chr.signalCode === null) {
         chr.kill('SIGTERM');
-        await Promise.race([new Promise((r) => chr.once('exit', r)), sleep(1500)]);
-        if (chr.exitCode === null) chr.kill('SIGKILL');
+        await waitExit(3000);
+        if (chr.exitCode === null && chr.signalCode === null) {
+          chr.kill('SIGKILL');
+          await waitExit(3000);
+        }
       }
-      rmSync(userDir, { recursive: true, force: true });
+      try {
+        // Async `rm` re-runs `readdir` on `ENOTEMPTY` (unlike Node's `rmSync`, which only
+        // retries `rmdirSync`) if an exiting Chrome helper flushes a file into `Default/`.
+        await rm(userDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch (rmErr) {
+        cleanupErr = rmErr;
+      }
     }
+    if (cleanupErr !== null) throw cleanupErr;
   });
 });

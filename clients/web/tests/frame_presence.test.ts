@@ -146,6 +146,7 @@ const MAX_WIDGET_STATE_BYTES = 262_144;
 const buildWidgetStateNodeId = (scopeId: string, widgetId: string): string => `widget_state:${scopeId}:${widgetId}`;
 const {
   parseBlockCapabilityManifest,
+  HOST_BLOB_DOWNLOAD_REVOKE_MS,
   triggerHostBlobDownload,
 } = await import('../../../packages/workbench/ui/frame_host.ts');
 
@@ -292,7 +293,7 @@ describe('Step 7 <imp-frame> strict-CSP, widget_state CAS, presence, send & down
     } finally { active.dispose(); }
   });
 
-  it('strict_csp_preserved_and_active_download_blocked: blocks HTML/SVG/JS/XML & extension mismatch, allows safe files', async () => {
+  it('strict_csp_preserved_and_active_download_blocked: blocks HTML/SVG/JS/XML & extension mismatch, allows safe files', async (t) => {
     const downloads: Array<{ filename: string; mime: string; bytes: Uint8Array }> = [];
     const ac = new AbortController();
     const host = await bootTestFrame({
@@ -339,6 +340,7 @@ describe('Step 7 <imp-frame> strict-CSP, widget_state CAS, presence, send & down
       let revoked = '';
       URL.createObjectURL = (() => 'blob:step7-test') as typeof URL.createObjectURL;
       URL.revokeObjectURL = ((u: string) => { revoked = u; }) as typeof URL.revokeObjectURL;
+      t.mock.timers.enable({ apis: ['setTimeout'] });
       const triggered = triggerHostBlobDownload(host.doc as unknown as Document, {
         filename: 'report.csv',
         mime: 'text/csv',
@@ -348,9 +350,12 @@ describe('Step 7 <imp-frame> strict-CSP, widget_state CAS, presence, send & down
       assert.equal(host.doc.clicked.length, 1);
       assert.equal(host.doc.clicked[0]!.download, 'report.csv');
       assert.equal(host.doc.clicked[0]!.rel, 'noopener');
-      await new Promise((r) => setTimeout(r, 5));
+      t.mock.timers.tick(HOST_BLOB_DOWNLOAD_REVOKE_MS - 1);
+      assert.equal(revoked, '');
+      t.mock.timers.tick(1);
       assert.equal(revoked, 'blob:step7-test');
     } finally {
+      t.mock.timers.reset();
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
       host.dispose();

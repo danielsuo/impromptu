@@ -149,11 +149,16 @@ describe('packages/diff/ui — manifest, budgets, purity, and domain model', () 
       resolve(DIFF_DIR, '../../clients/web/embedded_assets/src/plugins/diff.rs'),
       'utf8',
     );
-    const diffBuild = readFileSync(resolve(DIFF_DIR, 'BUILD'), 'utf8');
-    const uiBuild = readFileSync(resolve(DIFF_DIR, '../../clients/web/BUILD'), 'utf8');
-    assert.ok(diffBuild.includes('name = "ui_assets"') && diffBuild.includes('"ui/diff.css"'));
-    assert.ok(diffBuild.includes('"ui/dist/*.js"'));
-    assert.ok(uiBuild.includes('packages/diff:plugin.toml') && uiBuild.includes('packages/diff:ui_assets'));
+    // Standalone Cargo checkouts omit BUILD files; check parity whenever present.
+    const diffBuildPath = resolve(DIFF_DIR, 'BUILD');
+    const uiBuildPath = resolve(DIFF_DIR, '../../clients/web/BUILD');
+    if (existsSync(diffBuildPath) || existsSync(uiBuildPath)) {
+      const diffBuild = readFileSync(diffBuildPath, 'utf8');
+      const uiBuild = readFileSync(uiBuildPath, 'utf8');
+      assert.ok(diffBuild.includes('name = "ui_assets"') && diffBuild.includes('"ui/diff.css"'));
+      assert.ok(diffBuild.includes('"ui/dist/*.js"'));
+      assert.ok(uiBuild.includes('packages/diff:plugin.toml') && uiBuild.includes('packages/diff:ui_assets'));
+    }
     for (const f of distFiles) {
       const bytes = readFileSync(resolve(DIFF_UI, 'dist', f));
       const gz = gzipSync(bytes, { level: 9 }).byteLength;

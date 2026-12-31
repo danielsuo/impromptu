@@ -4,7 +4,8 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -416,13 +417,26 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
 
   after(async () => {
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((ok) => chrome!.once('exit', () => ok()));
-      chrome.kill('SIGKILL');
-      await exited;
+    if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+      const proc = chrome;
+      const waitExit = (ms: number): Promise<void> => new Promise<void>((ok) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) { ok(); return; }
+        const onExit = (): void => { clearTimeout(timer); ok(); };
+        const timer = setTimeout(() => { proc.off('exit', onExit); ok(); }, ms);
+        timer.unref();
+        proc.once('exit', onExit);
+      });
+      proc.kill('SIGTERM');
+      await waitExit(3000);
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill('SIGKILL');
+        await waitExit(3000);
+      }
     }
     if (server) await new Promise<void>((ok) => server!.close(() => ok()));
-    if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    // Async `rm` re-runs `readdir` on `ENOTEMPTY` (unlike Node's `rmSync`, which only
+    // retries `rmdirSync`) if an exiting Chrome helper writes `Default/TransportSecurity`.
+    if (userDataDir) await rm(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   async function waitFor(expr: string, label: string): Promise<void> {
@@ -2200,12 +2214,12 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
 
       await cdp.send('Network.deleteCookies', { name: started.cookie_name, url: started.base_url });
     } finally {
-      if (demoProc && demoProc.exitCode === null) {
+      if (demoProc && demoProc.exitCode === null && demoProc.signalCode === null) {
         const exited = new Promise<void>((ok) => demoProc!.once('exit', () => ok()));
         demoProc.kill('SIGTERM');
         await exited;
       }
-      rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -2407,12 +2421,12 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       await waitFor(`!document.querySelector('#workbench-settings-toml-dialog .imp-dialog-surface[open]') && document.documentElement.style.overflow === ''`, 'toml closed');
       await cdp.send('Network.deleteCookies', { name: started.cookie_name, url: started.base_url });
     } finally {
-      if (demoProc.exitCode === null) {
+      if (demoProc.exitCode === null && demoProc.signalCode === null) {
         const exited = new Promise<void>((ok) => demoProc.once('exit', () => ok()));
         demoProc.kill('SIGTERM');
         await exited;
       }
-      rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

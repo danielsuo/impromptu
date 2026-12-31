@@ -1120,8 +1120,10 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal('resolveFlywheelAttentionSwipe' in fwMod, false, 'retired Needs You swipe helper deleted');
 
     const css = readFileSync(resolve(FW_UI, 'flywheel.css'), 'utf8');
-    assert.match(css, /env\(safe-area-inset-bottom/);
-    assert.match(css, /env\(safe-area-inset-top/);
+    assert.match(css, /var\(--imp-reserve-bottom,\s*0px\)/);
+    assert.match(css, /var\(--imp-inset-left,\s*0px\)/);
+    assert.match(css, /var\(--imp-inset-right,\s*0px\)/);
+    assert.doesNotMatch(css, /env\(safe-area-inset-/);
     assert.match(css, /var\(--imp-touch-min\)/);
     assert.match(css, /@media \(max-width: 767\.98px\)/);
     assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
@@ -4186,7 +4188,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.doesNotMatch(renderSrc, /--imp-sticky-base/);
     assert.match(css, /\.fw-card\[data-imp-sticky-section\]\s*\{\s*overflow:\s*visible;/);
     assert.match(css, /\.fw-detail-sheet \.imp-section-sticky-head\s*\{[^}]*--_sticky-bg:\s*var\(--imp-surface-overlay\)/s);
-    assert.match(css, /@media\s*\(min-width:\s*768px\)\s*\{[\s\S]*?\.fw-scroll \.imp-section-sticky-head\[data-imp-sticky-stuck='true'\]\[data-imp-sticky-level='1'\][\s\S]*?:not\(\[data-imp-sticky-trail\]\)::before/);
+    assert.doesNotMatch(css, /data-imp-host='ios'/);
     assert.match(css, /imp-flywheel-view \.imp-section-sticky-head :focus-visible/);
     assert.match(css, /\.fw-band0\s*\{[^}]*z-index:\s*calc\(var\(--imp-z-sticky\)\s*\+\s*3\)/s);
     assert.match(css, /\.fw-status-strip\s*\{[^}]*z-index:\s*calc\(var\(--imp-z-sticky\)\s*\+\s*3\)/s);

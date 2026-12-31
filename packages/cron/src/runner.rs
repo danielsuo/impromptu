@@ -482,8 +482,9 @@ async fn run_store_watcher(rt: Arc<CronRuntime>, stop: CancellationToken) {
         let store_init = Arc::clone(&store);
         let init_task = tokio::task::spawn_blocking(move || {
             rt_init.ensure_primary_initialized()?;
+            let seq = store_init.head_seq().unwrap_or(0);
             let _ = rt_init.sync_from_store();
-            Ok::<u64, String>(store_init.head_seq().unwrap_or(0))
+            Ok::<u64, String>(seq)
         });
         let init_res = tokio::select! {
             biased;

@@ -1961,7 +1961,11 @@ def analyze_surface(
   prepped_rows: list[Any] = []
   rpc_parts: list[tuple[list[dict[str, Any]], list[tuple[str, str]]]] = []
   used_pool = False
-  if (len(unit_rels) + len(cdp_rels)) >= 32 and (os.cpu_count() or 1) >= 2:
+  if (
+      (len(unit_rels) + len(cdp_rels)) >= 32
+      and (os.cpu_count() or 1) >= 2
+      and bool(sys.executable)
+  ):
     try:
       with futures.ProcessPoolExecutor(
           max_workers=min(7, os.cpu_count() or 2)

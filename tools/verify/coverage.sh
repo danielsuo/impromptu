@@ -195,11 +195,13 @@ fi
 
 # Invoke _coverage.py via stdin `-` so hermetic single-file PYTHON3_BIN test
 # launchers (matching perf_ratchet.sh) work while keeping _coverage importable
-# by name for ProcessPoolExecutor workers.
+# by name for ProcessPoolExecutor workers. Clear synthetic `__file__` ('<stdin>')
+# so Python 3.14's default forkserver/spawn start method does not try to run it.
 run_engine() {
   PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
     "${PYTHON_BIN}" - "${SCRIPT_DIR}" "$@" <<'PY'
 import sys
+globals().pop("__file__", None)
 sys.path.insert(0, sys.argv[1])
 import _coverage
 sys.exit(_coverage.main(sys.argv[2:]))

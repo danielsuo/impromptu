@@ -813,6 +813,39 @@ else
   fail "tools/fuzz multi-crate strict attribution failed"
 fi
 
+# Regression: stdin launcher clears synthetic __file__ ('<stdin>') so Python 3.14
+# forkserver/spawn ProcessPoolExecutor workers never attempt run_path('<stdin>').
+FS_WS="${TMP_ROOT}/fs_ws"
+cp -R "${TF_WS}" "${FS_WS}"
+mkdir -p "${FS_WS}/clients/web/tests"
+for i in $(seq 1 32); do
+  printf '// stub %d\n' "${i}" > "${FS_WS}/clients/web/tests/fs_${i}.test.ts"
+done
+FS_PY="${TMP_ROOT}/py_forkserver.sh"
+cat > "${FS_PY}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "-" ]]; then
+  {
+    printf '%s\n' "import multiprocessing as _mp, sys as _sys"
+    printf '%s\n' "if _sys.executable and 'forkserver' in _mp.get_all_start_methods(): _mp.set_start_method('forkserver', force=True)"
+    cat
+  } | exec "${PYTHON_BIN}" "\$@"
+fi
+exec "${PYTHON_BIN}" "\$@"
+EOF
+chmod +x "${FS_PY}"
+FS_ERR="${TMP_ROOT}/forkserver.err"
+if PYTHON3_BIN="${FS_PY}" "${COV_SH}" --root "${FS_WS}" --surface --json >/dev/null 2>"${FS_ERR}"; then
+  if grep -q '<stdin>' "${FS_ERR}"; then
+    fail "stdin forkserver launcher emitted <stdin> error: $(cat "${FS_ERR}")"
+  else
+    pass "stdin forkserver launcher avoids <stdin> FileNotFoundError"
+  fi
+else
+  fail "stdin forkserver launcher failed: $(cat "${FS_ERR}")"
+fi
+
 echo "=== [test_coverage] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [[ "${FAIL_COUNT}" -ne 0 ]]; then
   exit 1

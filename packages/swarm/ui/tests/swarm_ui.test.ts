@@ -15786,7 +15786,9 @@ describe('swarm.agent_detail side-pane docking & layout contract', () => {
       assert.deepEqual(extractMentions(payload), ['keep'], `adversarial ${label}`);
     }
     const elapsedMs = performance.now() - t0;
-    assert.ok(elapsedMs < 1_500, `adversarial O(n) scan exceeded budget: ${elapsedMs.toFixed(1)}ms`);
+    // V8 block-counter coverage slows hot character loops substantially; keep strict 1.5s uninstrumented.
+    const budgetMs = process.env['NODE_V8_COVERAGE'] ? 10_000 : 1_500;
+    assert.ok(elapsedMs < budgetMs, `adversarial O(n) scan exceeded budget (${budgetMs}ms): ${elapsedMs.toFixed(1)}ms`);
   });
 });
 

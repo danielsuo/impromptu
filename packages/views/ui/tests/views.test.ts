@@ -250,8 +250,8 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
     assert.equal(distFiles.length, 10);
     const libRs = readFileSync(resolve(VIEWS_DIR, 'src/lib.rs'), 'utf8');
     const packRs = readFileSync(resolve(REPO_ROOT, 'clients/web/embedded_assets/src/plugins/views.rs'), 'utf8');
-    const buildFile = readFileSync(resolve(VIEWS_DIR, 'BUILD'), 'utf8');
-    const uiBuildFile = readFileSync(resolve(REPO_ROOT, 'clients/web/BUILD'), 'utf8');
+    const buildPath = resolve(VIEWS_DIR, 'BUILD');
+    const uiBuildPath = resolve(REPO_ROOT, 'clients/web/BUILD');
     assert.doesNotMatch(libRs, /EMBEDDED_UI_ASSETS|include_(?:bytes|str)!/);
     for (const f of distFiles) {
       const bytes = readFileSync(resolve(VIEWS_UI, 'dist', f));
@@ -263,11 +263,16 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
         `clients/web/embedded_assets/src/plugins/views.rs missing ui/dist/${f}`,
       );
     }
-    for (const needle of ['name = "ui_assets"', '"ui/summary.view.json"', '"ui/views.css"', '"ui/dist/*.js"']) {
-      assert.ok(buildFile.includes(needle), `BUILD missing ${needle}`);
-    }
-    for (const needle of ['packages/views:plugin.toml"', 'packages/views:ui_assets"']) {
-      assert.ok(uiBuildFile.includes(needle), `clients/web/BUILD missing ${needle}`);
+    // Standalone Cargo checkouts omit BUILD files; check parity whenever present.
+    if (existsSync(buildPath) || existsSync(uiBuildPath)) {
+      const buildFile = readFileSync(buildPath, 'utf8');
+      const uiBuildFile = readFileSync(uiBuildPath, 'utf8');
+      for (const needle of ['name = "ui_assets"', '"ui/summary.view.json"', '"ui/views.css"', '"ui/dist/*.js"']) {
+        assert.ok(buildFile.includes(needle), `BUILD missing ${needle}`);
+      }
+      for (const needle of ['packages/views:plugin.toml"', 'packages/views:ui_assets"']) {
+        assert.ok(uiBuildFile.includes(needle), `clients/web/BUILD missing ${needle}`);
+      }
     }
     const cssBuf = readFileSync(resolve(VIEWS_UI, 'views.css'));
     const cssGz = gzipSync(cssBuf, { level: 9 }).byteLength;
@@ -3175,7 +3180,7 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
     assert.match(hostSrc, /enableDocStickySections/);
     assert.match(inspSrc, /impStickySection/);
     assert.match(css, /scroll-padding-block-start:\s*calc\(var\(--_sticky-base,\s*0px\)\s*\+\s*var\(--_sticky-stack-h,\s*0px\)/);
-    assert.match(css, /:not\(\[data-imp-sticky-trail\]\)::before/);
+    assert.doesNotMatch(css, /data-imp-host='ios'/);
     assert.match(css, /forced-colors:\s*active/);
 
     // Verify mkDetails anchors collapse while sum still exposes its pre-collapse sticky inset (before setting impStickyCollapsed='true').

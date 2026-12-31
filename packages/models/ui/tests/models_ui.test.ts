@@ -8,7 +8,9 @@ import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-// Map @imp/{core,components,theme} and relative SDK imports to compiled dist/*.js in bare Node.
+// Map @imp/{core,components,theme} and relative SDK imports to compiled dist/*.js in bare Node,
+// and relative .js imports from packages/models/ui/*.ts to sibling .ts sources so V8 measures
+// unminified TypeScript coverage (while keeping explicit dist/ imports intact).
 const REPO_FILE_URL = new URL('../../../../', import.meta.url).href;
 register(
   `data:text/javascript,${encodeURIComponent(`
@@ -28,6 +30,14 @@ export async function resolve(specifier, context, nextResolve) {
   try {
     return await nextResolve(specifier, context);
   } catch (err) {
+    if (context.parentURL && specifier.startsWith('.') && !specifier.includes('/dist/')) {
+      if (context.parentURL.endsWith('.ts') && !context.parentURL.includes('/dist/')) {
+        const stem = specifier.endsWith('.js') ? specifier.slice(0, -3) : specifier;
+        try {
+          return await nextResolve(stem + '.ts', context);
+        } catch {}
+      }
+    }
     if (context.parentURL && specifier.startsWith('.') && specifier.endsWith('.js') && !specifier.includes('/dist/')) {
       const logicalBase = context.parentURL.replace(/\\/dist\\/([^/]+)$/, '/$1');
       const target = new URL(specifier, logicalBase);
@@ -74,18 +84,18 @@ const {
   sanitizeSourceLinks,
   slotGuardrailsSignature,
   summarizeGuardrailEnforcement,
-} = await import('../dist/quota_model.js');
+} = await import('../quota_model.ts');
 const {
   collectGuardrailTransitions,
   renderSlotGuardrailsPanel,
-} = await import('../dist/quota_guardrails.js');
+} = await import('../quota_guardrails.ts');
 const {
   buildQuotaPlotSpec,
   createModelsOmniboxProvider,
   filterQuotaBuckets,
   rankOmniboxModels,
   sortSharedSlotBuckets,
-} = await import('../dist/quota_query.js');
+} = await import('../quota_query.ts');
 
 // Load index.js (which also exports DOM custom elements inheriting HTMLElement) with minimal class stub.
 (globalThis as Record<string, unknown>).HTMLElement = class {};
@@ -105,7 +115,7 @@ const {
   parseQuotaParams,
   parseQuotaRoute,
   registerModelsWidgets,
-} = await import('../dist/index.js');
+} = await import('../index.ts');
 const { createWidgetRegistry, validateWidgetManifest } = await import('../../../../clients/web/core/dist/widgets.js');
 const { validateJsonSchema } = await import('../../../../clients/web/core/dist/dispatch.js');
 const { signal } = await import('../../../../clients/web/core/dist/reactive.js');
@@ -3045,7 +3055,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
   });
 
   it('keeps pure per-user OSS setups clean and normalizes legacy ?tab=models|all|user|per-user|rules|guardrails to slots', async () => {
-    const { formatQuotaRoute, hasSharedSlotDefault, isLegacyQuotaTab, parseQuotaParams, parseQuotaRoute } = await import('../dist/index.js');
+    const { formatQuotaRoute, hasSharedSlotDefault, isLegacyQuotaTab, parseQuotaParams, parseQuotaRoute } = await import('../index.ts');
     assert.equal(parseQuotaParams({ view: 'quota' }).scope, undefined);
     assert.equal(parseQuotaParams({ view: 'quota', tab: '' }).scope, undefined);
     assert.equal(parseQuotaParams({ view: 'quota', tab: 'models' }).scope, 'shared-slot');
@@ -5192,8 +5202,8 @@ describe('HTTP Quota Summary Transport & Regression Gates', () => {
 
 describe('M4 Compositional QuotaProfile, 3-Series GuardrailAxis & Legacy Hard Cutover', () => {
   it('deletes QuotaRegime/synthesizeConstraintsFromLegacy and ignores legacy-only flat bucket fields', async () => {
-    const cMod = (await import('../dist/quota_constraints.js')) as Record<string, unknown>;
-    const mMod = (await import('../dist/index.js')) as Record<string, unknown>;
+    const cMod = (await import('../quota_constraints.ts')) as Record<string, unknown>;
+    const mMod = (await import('../index.ts')) as Record<string, unknown>;
     for (const removed of [
       'LEGACY_REGIME_SYNTHESIS_USED',
       'resetLegacyRegimeSynthesisFlag',
@@ -5576,7 +5586,7 @@ describe('M4 Compositional QuotaProfile, 3-Series GuardrailAxis & Legacy Hard Cu
   });
 
   it('projects Quota # search tags and filters shared slots by #tag tokens (task-317)', async () => {
-    const qMod = await import('../dist/quota_query.js');
+    const qMod = await import('../quota_query.ts');
     const tags = qMod.QUOTA_SEARCH_TAGS.map((t: { tag: string }) => t.tag);
     for (const want of ['healthy', 'configured', 'warn', 'danger', 'stale', 'blocked', 'throttled', 'overloaded', 'partial', 'unavailable', 'pool:slot']) {
       assert.ok(tags.includes(want), `missing Quota tag ${want}`);
@@ -5613,7 +5623,7 @@ describe('M4 Compositional QuotaProfile, 3-Series GuardrailAxis & Legacy Hard Cu
   });
 
   it('resolves models.quota_detail responsive layout bands and docks/releases cleanly (task-334)', async () => {
-    const drwMod = await import('../dist/quota_drawer.js');
+    const drwMod = await import('../quota_drawer.ts');
     assert.equal(drwMod.MODELS_QUOTA_DETAIL_ID, 'models.quota_detail');
     assert.equal(validateWidgetManifest(drwMod.MODELS_QUOTA_DETAIL_MANIFEST, 'first-party').ok, true);
     assert.equal(drwMod.resolveQuotaDetailLayout(375), 'stack');
@@ -5646,7 +5656,7 @@ describe('M4 Compositional QuotaProfile, 3-Series GuardrailAxis & Legacy Hard Cu
     srcAc.abort();
 
     // registerWorkbenchPlugin owns quota split detail gating (focus/pool, not bare model) and 1-step unwind.
-    const idxMod = await import('../dist/index.js');
+    const idxMod = await import('../index.ts');
     let hook: {
       isDetailOpen: (p: Readonly<Record<string, string>>) => boolean;
       onUnwindDetail: (p: Readonly<Record<string, string>>) => Readonly<Record<string, string>> | null;
@@ -5959,7 +5969,7 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
     mkProfile({ bucket_key: key, display_name: name, provider: 'alpha', remaining_fraction: rem, updated_ms: NOW - MIN });
 
   it('drops usage_events(2000) in HTTP mode while keeping Store-only fallback projection intact', async () => {
-    const idxMod = await import('../dist/index.js');
+    const idxMod = await import('../index.ts');
     const calls: string[] = [];
     const client = mkClient(async (url) => {
       calls.push(url);
@@ -6248,7 +6258,7 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
   });
 
   it('dedups pill+page across registries, reuses catalog on window switch, debounces SSE bursts & reconnects, and bypasses L1 on refresh', async () => {
-    const idxMod = await import('../dist/index.js');
+    const idxMod = await import('../index.ts');
     const { createDispatcher } = await import('../../../../clients/web/core/dist/dispatch.js');
     let version = 1;
     let delayMs = 40;
@@ -6713,7 +6723,7 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
   });
 
   it('task-365: applies default model at 0ms with single-flight dedup, 409/500/E_TAINT_BLOCKED rollback (preserving newer SSE), offline gate & 401/abort cleanup', async () => {
-    const idxMod = await import('../dist/index.js');
+    const idxMod = await import('../index.ts');
     const { createDispatcher } = await import('../../../../clients/web/core/dist/dispatch.js');
     const { MODELS_QUOTA_CAPABILITIES } = idxMod;
 
@@ -7111,7 +7121,7 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
 
 describe('Shared-slot-only Quota & historical line plots (task-fw-15c64f614c06084a)', () => {
   it('excludes non-slot shared_pool model profiles, normalizes legacy models routes, and round-trips plot params', async () => {
-    const schemaMod = await import('../dist/quota_schema.js');
+    const schemaMod = await import('../quota_schema.ts');
     const snap = evaluateQuotaRisk(
       {
         profiles: [
@@ -7411,7 +7421,7 @@ describe('Shared-slot-only Quota & historical line plots (task-fw-15c64f614c0608
     assert.match(drawerBodySrc, /metrics-subsec/);
     assert.match(drawerBodySrc, /imp-section-sticky-head/);
     assert.match(css, /scroll-padding-block-start:\s*calc\(var\(--_sticky-base,\s*0px\)\s*\+\s*var\(--_sticky-stack-h,\s*0px\)/);
-    assert.match(css, /:not\(\[data-imp-sticky-trail\]\)::before/);
+    assert.doesNotMatch(css, /data-imp-host='ios'/);
     assert.match(css, /:scope\[data-mobile-docked='true'\]\[data-pane-docked='false'\] \.imp-section-sticky-head/);
     assert.match(css, /\.imp-section-sticky-head :focus-visible/);
     assert.match(css, /forced-colors:\s*active/);
@@ -7837,7 +7847,7 @@ describe('Vendor-neutral ProviderQuotaReport v1 (task-7624)', () => {
       providerQuotaSignature,
       providerQuotaTone,
       renderProviderQuotaPanel,
-    } = await import('../dist/quota_providers.js');
+    } = await import('../quota_providers.ts');
 
     assert.equal(providerQuotaTone(null), 'neutral');
     assert.equal(providerQuotaTone(0.5), 'ok');
@@ -8061,7 +8071,7 @@ describe('Vendor-neutral ProviderQuotaReport v1 (task-7624)', () => {
       parseQuotaTabMeta,
       projectQuotaProviderTabs,
       resolveActiveQuotaTab,
-    } = await import('../dist/quota_providers.js');
+    } = await import('../quota_providers.ts');
     const NOW = 1_800_000_000_000;
 
     // URL route round-trip for provider tab IDs while keeping legacy tab normalization intact.
@@ -8195,7 +8205,7 @@ describe('Vendor-neutral ProviderQuotaReport v1 (task-7624)', () => {
       search,
       syncWidgetTab,
       unmountWidgetTab,
-    } = await import('../dist/quota_providers.js');
+    } = await import('../quota_providers.ts');
     const NOW = 1_800_000_000_000;
 
     // quota_drawer.ts must NOT eagerly preload quota_providers.js at module import time (cold `/` boot).
@@ -8428,7 +8438,7 @@ describe('Vendor-neutral ProviderQuotaReport v1 (task-7624)', () => {
     unmountWidgetTab(wrap);
 
     // registerWidgets(registry, host) forwards disabledPlugins and ensurePlugin to view.setTabRegistry.
-    const idxMod = await import('../dist/index.js');
+    const idxMod = await import('../index.ts');
     const reg2 = createWidgetRegistry({ state: fakeState as never, theme: fakeTheme, allowFirstParty: true });
     const ac = new AbortController();
     idxMod.registerWidgets(reg2, { signal: ac.signal, disabledPlugins: disabled, ensurePlugin: host.ensurePlugin });

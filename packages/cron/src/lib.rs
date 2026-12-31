@@ -688,6 +688,9 @@ pub struct CronRuntime {
     principal: Arc<StdMutex<String>>,
     default_caller: Arc<StdMutex<Option<Caller>>>,
     triggers: Arc<StdMutex<BTreeMap<TriggerScopeKey, TriggerRuntimeEntry>>>,
+    /// Monotonic epoch bumped under `triggers` lock on every mutation or store swap
+    /// so an in-flight `sync_from_store_inner` snapshot never overwrites newer state.
+    trigger_epoch: Arc<AtomicU64>,
     next_gen: Arc<AtomicU64>,
     digest: Arc<StdMutex<DigestBuffer>>,
     digest_notify: Arc<Notify>,
@@ -864,6 +867,7 @@ impl CronRuntime {
             principal: Arc::new(StdMutex::new("cron".into())),
             default_caller: Arc::new(StdMutex::new(None)),
             triggers: Arc::new(StdMutex::new(BTreeMap::new())),
+            trigger_epoch: Arc::new(AtomicU64::new(0)),
             next_gen: Arc::new(AtomicU64::new(1)),
             digest: Arc::new(StdMutex::new(DigestBuffer::default())),
             digest_notify: Arc::new(Notify::new()),
@@ -1083,6 +1087,10 @@ impl CronRuntime {
             };
             self.external_store.store(true, Ordering::Release);
         }
+        {
+            let _map = self.triggers.lock().unwrap_or_else(|e| e.into_inner());
+            self.trigger_epoch.fetch_add(1, Ordering::Release);
+        }
         if allow_seed {
             self.seed_and_sync_inner()?;
         } else {
@@ -1110,7 +1118,11 @@ impl CronRuntime {
             self.external_store.store(true, Ordering::Release);
         }
         // Clear any pre-hello ephemeral triggers so nothing fires before deferred init succeeds.
-        self.triggers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut map = self.triggers.lock().unwrap_or_else(|e| e.into_inner());
+            map.clear();
+            self.trigger_epoch.fetch_add(1, Ordering::Release);
+        }
         *self.digest.lock().unwrap_or_else(|e| e.into_inner()) = DigestBuffer::default();
         self.store_notify.notify_one();
         self.trigger_notify.notify_one();
@@ -1640,17 +1652,38 @@ impl CronRuntime {
     }
 
     fn sync_from_store_inner(&self) -> Result<bool, String> {
+        self.sync_from_store_with(|| {
+            let Some(target) = self.current_store_slot().trigger_target() else {
+                return Ok(None);
+            };
+            target.list(&TriggerListReq::default()).map(Some)
+        })
+    }
+
+    fn sync_from_store_with(
+        &self,
+        mut list_snapshot: impl FnMut() -> Result<Option<Vec<CronTriggerNode>>, String>,
+    ) -> Result<bool, String> {
+        const MAX_SYNC_ATTEMPTS: usize = 8;
         if let Some(err) = &self.config_err {
             return Err(err.clone());
         }
-        let Some(target) = self.current_store_slot().trigger_target() else {
-            return Ok(false);
-        };
-        let nodes = target.list(&TriggerListReq::default())?;
         let mut changed = false;
         let mut cleared_scopes: Vec<(String, String)> = Vec::new();
-        {
+        let mut applied = false;
+        for _ in 0..MAX_SYNC_ATTEMPTS {
+            let epoch_before = self.trigger_epoch.load(Ordering::Acquire);
+            let Some(nodes) = list_snapshot()? else {
+                return Ok(false);
+            };
             let mut map = self.triggers.lock().unwrap_or_else(|e| e.into_inner());
+            if self.trigger_epoch.load(Ordering::Acquire) != epoch_before {
+                // A concurrent upsert, delete, store swap, or sync mutated
+                // `triggers` while the snapshot was in flight; re-read instead
+                // of overwriting newer state with a stale snapshot.
+                continue;
+            }
+            let mut version_changed = false;
             let mut next_map = BTreeMap::new();
             for node in nodes {
                 let key = node.scope_key();
@@ -1660,6 +1693,9 @@ impl CronRuntime {
                             && prev.node.status == node.status
                             && prev.node.source_kind == node.source_kind =>
                     {
+                        if prev.node.version != node.version {
+                            version_changed = true;
+                        }
                         prev.generation
                     }
                     Some(prev) => {
@@ -1692,6 +1728,14 @@ impl CronRuntime {
                 }
             }
             *map = next_map;
+            if changed || version_changed {
+                self.trigger_epoch.fetch_add(1, Ordering::Release);
+            }
+            applied = true;
+            break;
+        }
+        if !applied {
+            return Ok(false);
         }
         if !cleared_scopes.is_empty() {
             let mut buf = self.digest.lock().unwrap_or_else(|e| e.into_inner());
@@ -2005,10 +2049,11 @@ impl CronRuntime {
                 PrimarySync::None => {}
                 PrimarySync::Attached => {
                     let scope = TriggerScopeKey::new(res.tenant_id.clone(), res.name.clone());
-                    self.triggers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&scope);
+                    {
+                        let mut map = self.triggers.lock().unwrap_or_else(|e| e.into_inner());
+                        map.remove(&scope);
+                        self.trigger_epoch.fetch_add(1, Ordering::Release);
+                    }
                     self.digest
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2096,6 +2141,7 @@ impl CronRuntime {
                     generation: gen,
                 },
             );
+            self.trigger_epoch.fetch_add(1, Ordering::Release);
         }
         if should_clear {
             self.digest
@@ -2875,5 +2921,96 @@ pub fn cron_tool_access_kind(name: &str) -> StoreAccessKind {
             StoreAccessKind::from_door(DoorClass::Read)
         }
         _ => StoreAccessKind::Write,
+    }
+}
+
+#[cfg(test)]
+mod sync_epoch_tests {
+    use super::*;
+
+    fn webhook_upsert(name: &str) -> TriggerUpsertReq {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "source_kind": "webhook",
+            "filter": { "non_empty": false }
+        }))
+        .expect("valid webhook upsert")
+    }
+
+    #[test]
+    fn stale_sync_snapshot_retries_instead_of_clobbering_concurrent_upsert_or_delete() {
+        let rt = CronRuntime::default();
+
+        // 1. Stale empty snapshot captured before a concurrent upsert must retry and keep the job.
+        let mut attempts = 0usize;
+        let changed = rt
+            .sync_from_store_with(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    let stale = rt.list_triggers(TriggerListReq::default())?;
+                    assert!(stale.is_empty());
+                    rt.upsert_trigger(webhook_upsert("cos.proj-alpha.hook"))?;
+                    return Ok(Some(stale));
+                }
+                rt.list_triggers(TriggerListReq::default()).map(Some)
+            })
+            .expect("sync succeeds");
+        assert_eq!(attempts, 2);
+        assert!(!changed);
+        let sig = rt
+            .ingest_signal_req(
+                SignalIngestReq {
+                    job: Some("cos.proj-alpha.hook".into()),
+                    text: Some(String::new()),
+                    ..Default::default()
+                },
+                1_000,
+            )
+            .expect("upserted trigger survives stale sync");
+        assert!(sig.accepted);
+
+        // 2. Stale non-empty snapshot captured before a concurrent delete must not resurrect it.
+        let mut del_attempts = 0usize;
+        let changed = rt
+            .sync_from_store_with(|| {
+                del_attempts += 1;
+                if del_attempts == 1 {
+                    let stale = rt.list_triggers(TriggerListReq::default())?;
+                    assert_eq!(stale.len(), 1);
+                    let res = rt.delete_trigger(TriggerDeleteReq {
+                        name: Some("cos.proj-alpha.hook".into()),
+                        ..Default::default()
+                    })?;
+                    assert!(res.deleted);
+                    return Ok(Some(stale));
+                }
+                rt.list_triggers(TriggerListReq::default()).map(Some)
+            })
+            .expect("sync succeeds");
+        assert_eq!(del_attempts, 2);
+        assert!(!changed);
+        assert!(rt
+            .ingest_signal_req(
+                SignalIngestReq {
+                    job: Some("cos.proj-alpha.hook".into()),
+                    text: Some(String::new()),
+                    ..Default::default()
+                },
+                2_000,
+            )
+            .is_err());
+
+        // 3. Persistent contention stops after bounded retries without applying a stale snapshot.
+        let mut busy_attempts = 0usize;
+        let changed = rt
+            .sync_from_store_with(|| {
+                busy_attempts += 1;
+                rt.upsert_trigger(webhook_upsert(&format!("busy.hook.{busy_attempts}")))?;
+                Ok(Some(Vec::new()))
+            })
+            .expect("bounded retry returns cleanly");
+        assert_eq!(busy_attempts, 8);
+        assert!(!changed);
+        assert_eq!(rt.triggers.lock().unwrap().len(), 8);
     }
 }
