@@ -654,7 +654,7 @@ export interface BottomPinGuardOptions {
   readonly isAuto: () => boolean;
   readonly isIgnored?: (target: Node) => boolean;
   readonly onLayout: () => void;
-  readonly isUserUp?: (bottomPx: number) => boolean;
+  readonly isUserUp?: (bottomPx: number, holdRest?: boolean) => boolean;
 }
 
 export interface BottomPinGuard {
@@ -664,7 +664,7 @@ export interface BottomPinGuard {
   markIntent(): void;
   isClamp(): boolean;
   drain(clearIntent?: boolean): void;
-  isUserUp(bottomPx: number): boolean;
+  isUserUp(bottomPx: number, holdRest?: boolean): boolean;
   dispose(): void;
 }
 
@@ -700,8 +700,8 @@ export const isScrollGestureActive = (el: HTMLElement | null | undefined): boole
 export const isPinLayoutClamp = (el: HTMLElement | null | undefined): boolean =>
   Boolean(el && pinGuards.get(el)?.isClamp());
 
-export const hasUserScrollUp = (el: HTMLElement | null | undefined, bottomPx: number): boolean =>
-  Boolean(el && pinGuards.get(el)?.isUserUp(bottomPx));
+export const hasUserScrollUp = (el: HTMLElement | null | undefined, bottomPx: number, holdRest = false): boolean =>
+  Boolean(el && pinGuards.get(el)?.isUserUp(bottomPx, holdRest));
 
 /** Distinguishes user/explicit upward scrolls from same-tick layout shrink-clamp-grow while pinned. */
 export function attachBottomPinGuard(el: HTMLElement, opts: BottomPinGuardOptions): BottomPinGuard {
@@ -906,7 +906,7 @@ export function attachBottomPinGuard(el: HTMLElement, opts: BottomPinGuardOption
       if (active) mo?.takeRecords();
       if (clearIntent) { until = 0; flingUntil = 0; clearDocFling(el); }
     },
-    isUserUp: (bp) => Boolean(opts.isUserUp?.(bp)),
+    isUserUp: (bp, holdRest) => Boolean(opts.isUserUp?.(bp, holdRest)),
     dispose,
   };
   if (opts.signal.aborted) dispose();

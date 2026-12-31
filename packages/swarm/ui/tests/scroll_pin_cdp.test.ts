@@ -1620,4 +1620,510 @@ describe('task-447: Chat & Thread bottom-scroll pin CDP regression', { skip: SKI
       await runSurface('thread');
     });
   }
+
+  for (const vp of [
+    { label: '1440x900 desktop', w: 1440, h: 900, mobile: false, dpr: 1, query: '?dir=ltr&motion=full' },
+    { label: '375x812 mobile', w: 375, h: 812, mobile: true, dpr: 3, query: '?dir=ltr&motion=full&ios=1' },
+    { label: '443x862 mobile reduced-motion', w: 443, h: 862, mobile: true, dpr: 2.625, query: '?dir=ltr&motion=reduce' },
+  ] as const) {
+    it(`smooth send scroll settlement across Chat & Thread with zero bounce, zero row-height jump, and clean unpinned/immediate-scroll handling (${vp.label})`, async () => {
+      await boot(vp.w, vp.h, vp.mobile, vp.dpr, vp.query);
+
+      type SendTrace = {
+        scrollWrites: number;
+        jumpCalls: number;
+        measureRows: number;
+        maxDist: number;
+        bounces: number;
+        priorBounces: number;
+        rowHeights: number[];
+        countBefore: number;
+        count: number;
+        sawPending: boolean;
+        settledSent: boolean;
+        preOmniH: number;
+        syncOmniH: number;
+        preRb: string;
+        syncRb: string;
+        finalRb: string;
+        tops: number[];
+        priorTops: number[];
+      };
+
+      const res = await cdp.ev<{
+        chatSingle: SendTrace;
+        chatWrapped: SendTrace;
+        chatMulti: SendTrace;
+        chatFollowUp: SendTrace;
+        chatUnpinned: SendTrace & { finalPinned: boolean; divCleared: boolean };
+        chatImmediateUp: { snappedBack: boolean; finalDist: number; finalPinned: boolean };
+        chatKbSend: (SendTrace & { kbOpenCh: number; kbClosedCh: number }) | null;
+        threadSend: SendTrace;
+        threadMulti: SendTrace;
+        threadUnpinned: SendTrace & { finalPinned: boolean };
+      }>(`(async () => {
+        const { wb, baseTransport, pageAc, setDelay, setHold, flushSse } = window.__t447;
+        const rafs = async (n = 3) => { for (let i = 0; i < n; i++) await new Promise((r) => requestAnimationFrame(r)); };
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        wb.omnibox.focus(false);
+        for (let i = 0; i < 40 && !document.querySelector('imp-omnibox'); i++) await sleep(25);
+        await rafs(5); await sleep(40);
+
+        const protoDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+        const protoGet = protoDesc.get, protoSet = protoDesc.set;
+        const origGbr = Element.prototype.getBoundingClientRect;
+        const shell = document.querySelector('imp-shell');
+        const omni = document.querySelector('imp-omnibox') || wb.omnibox.element;
+
+        const countReversals = (vals) => {
+          let dir = 0, rev = 0, anchor = vals.length ? vals[0] : 0;
+          for (let i = 1; i < vals.length; i++) {
+            const d = vals[i] - anchor;
+            if (Math.abs(d) <= 0.5) continue;
+            const nextDir = d > 0 ? 1 : -1;
+            if (dir !== 0 && nextDir !== dir) rev++;
+            dir = nextDir;
+            anchor = vals[i];
+          }
+          return rev;
+        };
+
+        const instrument = (feed) => {
+          const sc = feed.scrollerElement;
+          const prevOwn = Object.getOwnPropertyDescriptor(sc, 'scrollTop');
+          const baseGet = prevOwn?.get ?? protoGet;
+          const baseSet = prevOwn?.set ?? protoSet;
+          let scrollWrites = 0, jumpCalls = 0, measureRows = 0, sampling = false;
+          Object.defineProperty(sc, 'scrollTop', {
+            configurable: true,
+            enumerable: prevOwn?.enumerable ?? true,
+            get() { return baseGet.call(this); },
+            set(v) { scrollWrites++; baseSet.call(this, v); },
+          });
+          const origJump = feed.jumpToLatest.bind(feed);
+          feed.jumpToLatest = function(...a) { jumpCalls++; return origJump(...a); };
+          Element.prototype.getBoundingClientRect = function() {
+            if (!sampling && this.classList?.contains('imp-feed-item') && feed.contains(this)) measureRows++;
+            return origGbr.call(this);
+          };
+          return {
+            reset() { scrollWrites = 0; jumpCalls = 0; measureRows = 0; },
+            read() { return { scrollWrites, jumpCalls, measureRows }; },
+            withSample(fn) { sampling = true; try { return fn(); } finally { sampling = false; } },
+            restore() {
+              if (prevOwn) Object.defineProperty(sc, 'scrollTop', prevOwn);
+              else delete sc.scrollTop;
+              feed.jumpToLatest = origJump;
+              Element.prototype.getBoundingClientRect = origGbr;
+            },
+          };
+        };
+
+        const traceSend = async (feed, trigger, afterTrigger) => {
+          const sc = feed.scrollerElement;
+          const countBefore = feed.items.length;
+          const priorRows = feed.querySelectorAll('.imp-feed-item');
+          const priorEl = priorRows[priorRows.length - 1] || null;
+          const inst = instrument(feed);
+          const snap = (tag) => inst.withSample(() => {
+            const top = +protoGet.call(sc).toFixed(2);
+            const sh = sc.scrollHeight, ch = sc.clientHeight;
+            const dist = +Math.max(0, sh - ch - top).toFixed(2);
+            const rows = feed.querySelectorAll('.imp-feed-item');
+            const last = rows[rows.length - 1];
+            const lastH = last ? +origGbr.call(last).height.toFixed(2) : 0;
+            const priorTop = priorEl && priorEl.isConnected ? +origGbr.call(priorEl).top.toFixed(2) : null;
+            const lastItem = feed.items[feed.items.length - 1];
+            const pending = Boolean(
+              feed.items.length > countBefore
+              && (lastItem?.message?.pending
+                || lastItem?.message?.status === 'pending'
+                || last?.querySelector('[data-pending], [data-part="pending-badge"]:not([hidden])')),
+            );
+            const omniH = +origGbr.call(omni).height.toFixed(1);
+            const rb = shell ? shell.style.getPropertyValue('--imp-reserve-bottom') : '';
+            return { tag, top, sh, ch, dist, lastH, priorTop, pending, omniH, rb };
+          });
+          const pre = snap('pre');
+          const frames = [];
+          let stop = false;
+          const mc = new MessageChannel();
+          mc.port1.onmessage = () => { if (!stop) frames.push(snap('postRaf')); };
+          const loop = () => {
+            if (stop) return;
+            frames.push(snap('raf'));
+            mc.port2.postMessage(0);
+            requestAnimationFrame(loop);
+          };
+          inst.reset();
+          requestAnimationFrame(loop);
+          await trigger();
+          const sync0 = snap('sync0');
+          frames.push(sync0);
+          if (afterTrigger) await afterTrigger();
+          await rafs(3);
+          await sleep(90);
+          await rafs(3);
+          flushSse();
+          await rafs(4);
+          stop = true;
+          mc.port1.close();
+          mc.port2.close();
+          const finalSnap = snap('final');
+          frames.push(finalSnap);
+          const counts = inst.read();
+          inst.restore();
+          const all = [pre, ...frames];
+          const tops = all.map((f) => f.top);
+          const priorTops = all.map((f) => f.priorTop).filter((v) => v !== null);
+          const lastItem = feed.items[feed.items.length - 1];
+          const settledSent = feed.items.length === countBefore + 1
+            && !finalSnap.pending
+            && lastItem?.message?.status === 'sent';
+          return {
+            ...counts,
+            maxDist: frames.length ? Math.max(...frames.map((f) => f.dist)) : 0,
+            bounces: countReversals(tops),
+            priorBounces: countReversals(priorTops),
+            rowHeights: [...new Set(frames.map((f) => f.lastH).filter((h) => h > 0))],
+            countBefore,
+            count: feed.items.length,
+            sawPending: frames.some((f) => f.pending),
+            settledSent,
+            preOmniH: pre.omniH,
+            syncOmniH: sync0.omniH,
+            preRb: pre.rb,
+            syncRb: sync0.rb,
+            finalRb: finalSnap.rb,
+            tops,
+            priorTops,
+          };
+        };
+
+        const submitUi = async (text) => {
+          wb.omnibox.focus(false);
+          omni.value = text;
+          omni.dispatchEvent(new Event('input', { bubbles: true }));
+          await rafs(4);
+          return () => {
+            const btn = omni.querySelector('[data-part="send"]');
+            if (${vp.mobile ? 'true' : 'false'} && btn) btn.click();
+            else {
+              const inp = omni.querySelector('[data-part="input"], textarea, input') || omni;
+              inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+            }
+          };
+        };
+        window.__sendHelper = { submitUi, rafs, sleep };
+
+        const cf = document.querySelector('#pane-chat imp-feed');
+        setDelay(45);
+        setHold(true);
+
+        // EC1a: single-line pinned send through queued -> inflight -> ack -> SSE reconcile.
+        const fire1 = await submitUi('First pinned send message');
+        const chatSingle = await traceSend(cf, fire1);
+
+        // EC1b: wrapped 2-line send (soft-wrapped without newline) and 5-line multi-line composer-collapse send.
+        const fireWrap = await submitUi('It seems that when I send a message, the feed stutters a bit in the scrolling while wrapping onto a second line');
+        const chatWrapped = await traceSend(cf, fireWrap);
+
+        const fireMulti = await submitUi('Line 1\\nLine 2\\nLine 3\\nLine 4\\nLine 5');
+        const chatMulti = await traceSend(cf, fireMulti);
+
+        // EC1c: back-to-back follow-up send while agent is already active on prior message.
+        const prevId = cf.items[cf.items.length - 1].message.id;
+        await baseTransport.commit({
+          storeId: 'default', clientOpId: 'act-follow-up', preconditions: [],
+          ops: [{ PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { role: 'lead', meta: { liveness: 'online', heartbeat_ms: Date.now(), active_turn: true, active_phase: 'thinking', active_thread: prevId, active_node: prevId, active_turn_started_ms: Date.now() } } } }],
+        }, pageAc.signal);
+        flushSse();
+        await rafs(2);
+        const fire2 = await submitUi('Second send while agent active');
+        const chatFollowUp = await traceSend(cf, fire2);
+
+        // EC2: send while scrolled up with unread divider active -> single clean jump to bottom.
+        cf.unreadAfterKey = cf.items[cf.items.length - 6].key;
+        cf.scrollerElement.scrollTop = Math.max(0, protoGet.call(cf.scrollerElement) - 520);
+        cf.scrollerElement.dispatchEvent(new Event('scroll'));
+        await rafs(3);
+        const fire3 = await submitUi('Send from scrolled-up state');
+        const chatUnpinnedRaw = await traceSend(cf, fire3);
+        const chatUnpinned = {
+          ...chatUnpinnedRaw,
+          finalPinned: cf.pinned.peek(),
+          divCleared: !cf.querySelector('.imp-feed-unread'),
+        };
+
+        // EC3a: immediate large upward wheel scroll right after frame-0 send stays unpinned across ack + SSE.
+        const fire4 = await submitUi('Send followed by immediate scroll up');
+        fire4();
+        await rafs(1);
+        const sc = cf.scrollerElement;
+        const afterSendTop = protoGet.call(sc);
+        sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
+        protoSet.call(sc, Math.max(0, afterSendTop - 160));
+        sc.dispatchEvent(new Event('scroll'));
+        let snappedBack = false;
+        for (let i = 0; i < 6; i++) {
+          await sleep(25);
+          if (i === 2) flushSse();
+          await rafs(1);
+          if (protoGet.call(sc) > afterSendTop - 40) snappedBack = true;
+        }
+        const chatImmediateUp = {
+          snappedBack,
+          finalDist: +Math.max(0, sc.scrollHeight - sc.clientHeight - protoGet.call(sc)).toFixed(1),
+          finalPinned: cf.pinned.peek(),
+        };
+        cf.jumpToLatest();
+        await rafs(2);
+
+        // EC4: mobile multi-line send with simulated keyboard open -> dismiss (clientHeight change).
+        let chatKbSend = null;
+        if (${vp.mobile ? 'true' : 'false'} && shell) {
+          document.documentElement.style.setProperty('--imp-inset-kb', '220px');
+          shell.measure();
+          await rafs(3);
+          const fireKb = await submitUi('KB line 1\\nKB line 2\\nKB line 3');
+          const kbOpenCh = sc.clientHeight;
+          const kbRaw = await traceSend(cf, fireKb, async () => {
+            document.documentElement.style.removeProperty('--imp-inset-kb');
+            shell.measure();
+          });
+          const kbClosedCh = sc.clientHeight;
+          chatKbSend = { ...kbRaw, kbOpenCh, kbClosedCh };
+        }
+
+        // Thread EC1 (single + multi-line) & EC2: open thread msg-40, send pinned, then scrolled up.
+        setHold(false);
+        wb.openThread('msg-40', { focusOmnibox: false });
+        for (let i = 0; i < 60; i++) {
+          const tf0 = document.querySelector('#pane-chat-detail imp-feed');
+          if (tf0 && tf0.items.length >= 30 && tf0.scrollerElement?.clientHeight > 0) break;
+          await rafs(1);
+        }
+        await rafs(3);
+        const tf = document.querySelector('#pane-chat-detail imp-feed');
+        setHold(true);
+        const fireTh1 = await submitUi('Thread pinned reply');
+        const threadSend = await traceSend(tf, fireTh1);
+
+        const fireThMulti = await submitUi('Reply 1\\nReply 2\\nReply 3\\nReply 4');
+        const threadMulti = await traceSend(tf, fireThMulti);
+
+        tf.scrollerElement.scrollTop = Math.max(0, protoGet.call(tf.scrollerElement) - 480);
+        tf.scrollerElement.dispatchEvent(new Event('scroll'));
+        await rafs(3);
+        const fireTh2 = await submitUi('Thread reply while scrolled up');
+        const threadUnpinnedRaw = await traceSend(tf, fireTh2);
+        const threadUnpinned = {
+          ...threadUnpinnedRaw,
+          finalPinned: tf.pinned.peek(),
+        };
+
+        // Return to main Chat for real-input EC3 <=24px wheel/touch checks below.
+        setHold(false);
+        wb.setParams({ thread: null });
+        await rafs(4);
+        cf.jumpToLatest();
+        await rafs(2);
+        return { chatSingle, chatWrapped, chatMulti, chatFollowUp, chatUnpinned, chatImmediateUp, chatKbSend, threadSend, threadMulti, threadUnpinned };
+      })()`);
+
+      // EC3b: real-input upward scroll inside <= 24px right after frame-0 send (single -12px + 4x -10px on desktop,
+      // and small touch pull-down + scrollend on mobile) must not snap back across inflight/ack/SSE/activity updates.
+      const prepNearBottomSend = async (text: string, delayMs: number) =>
+        cdp.ev<{ x: number; y: number; startTop: number; countBefore: number; countAfter: number }>(`(async () => {
+          const { setDelay, setHold } = window.__t447;
+          const { submitUi, rafs } = window.__sendHelper;
+          const cf = document.querySelector('#pane-chat imp-feed');
+          const sc = cf.scrollerElement;
+          cf.jumpToLatest();
+          await rafs(2);
+          setDelay(${delayMs});
+          setHold(true);
+          const countBefore = cf.items.length;
+          const fire = await submitUi(${JSON.stringify(text)});
+          fire();
+          await rafs(1);
+          const r = sc.getBoundingClientRect();
+          return {
+            x: Math.round(r.left + r.width * 0.5),
+            y: Math.round(r.top + r.height * 0.5),
+            startTop: sc.scrollTop,
+            countBefore,
+            countAfter: cf.items.length,
+          };
+        })()`);
+
+      if (!vp.mobile) {
+        // Single -12px real wheel right after send, followed by scrollend + inflight/ack/SSE + same-height activity swap.
+        const p1 = await prepNearBottomSend('Near-bottom single wheel send', 200);
+        assert.equal(p1.countAfter, p1.countBefore + 1);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: p1.x, y: p1.y, deltaX: 0, deltaY: -12 });
+        const ec3Single = await cdp.ev<{ midDist: number; endDist: number; midTop: number; endTop: number; midStatus: string; status: string }>(`(async () => {
+          const { baseTransport, pageAc, flushSse } = window.__t447;
+          const { rafs, sleep } = window.__sendHelper;
+          const cf = document.querySelector('#pane-chat imp-feed');
+          const sc = cf.scrollerElement;
+          await rafs(2);
+          const midTop = sc.scrollTop;
+          const midDist = +(sc.scrollHeight - sc.clientHeight - midTop).toFixed(2);
+          const midStatus = cf.items[cf.items.length - 1].message.status;
+          sc.dispatchEvent(new Event('scrollend'));
+          for (let i = 0; i < 20 && cf.items[cf.items.length - 1].message.status !== 'sent'; i++) await sleep(20);
+          await rafs(2);
+          const lastId = cf.items[cf.items.length - 1].message.id;
+          await baseTransport.commit({
+            storeId: 'default', clientOpId: 'act-near-bot', preconditions: [],
+            ops: [{ PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { role: 'lead', meta: { liveness: 'online', heartbeat_ms: Date.now(), active_turn: true, active_phase: 'thinking', active_thread: lastId, active_node: lastId, active_turn_started_ms: Date.now() } } } }],
+          }, pageAc.signal);
+          flushSse();
+          await rafs(4);
+          const endTop = sc.scrollTop;
+          const endDist = +(sc.scrollHeight - sc.clientHeight - endTop).toFixed(2);
+          return { midDist, endDist, midTop, endTop, midStatus, status: cf.items[cf.items.length - 1].message.status };
+        })()`);
+        assert.ok(ec3Single.midDist >= 10 && ec3Single.midDist <= 24, `${vp.label} expected -12px wheel inside <=24px: ${JSON.stringify(ec3Single)}`);
+        assert.notEqual(ec3Single.midStatus, 'sent', `${vp.label} expected wheel settle before ack: ${JSON.stringify(ec3Single)}`);
+        assert.equal(ec3Single.status, 'sent');
+        assert.ok(Math.abs(ec3Single.endDist - ec3Single.midDist) <= 1, `${vp.label} <=24px wheel snapped back on ack/SSE/activity: ${JSON.stringify(ec3Single)}`);
+
+        // Incremental 4x -10px real wheel (35ms apart, commitDelayMs=45) must not lose a step to snap-back.
+        const p2 = await prepNearBottomSend('Near-bottom incremental wheel send', 45);
+        assert.equal(p2.countAfter, p2.countBefore + 1);
+        for (let i = 0; i < 4; i++) {
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: p2.x, y: p2.y, deltaX: 0, deltaY: -10 });
+          await new Promise((r) => setTimeout(r, 35));
+        }
+        const ec3Steps = await cdp.ev<{ endDist: number; pinned: boolean }>(`(async () => {
+          const { flushSse, setDelay, setHold } = window.__t447;
+          const { rafs, sleep } = window.__sendHelper;
+          await sleep(40);
+          flushSse();
+          await rafs(4);
+          setDelay(0);
+          setHold(false);
+          const cf = document.querySelector('#pane-chat imp-feed');
+          const sc = cf.scrollerElement;
+          return { endDist: +(sc.scrollHeight - sc.clientHeight - sc.scrollTop).toFixed(2), pinned: cf.pinned.peek() };
+        })()`);
+        assert.ok(ec3Steps.endDist >= 38, `${vp.label} 4x -10px wheel lost scroll step to snap-back: ${JSON.stringify(ec3Steps)}`);
+        assert.equal(ec3Steps.pinned, false, `${vp.label} 4x -10px wheel must unpin: ${JSON.stringify(ec3Steps)}`);
+      } else {
+        // Mobile: small upward touch scroll settling inside <= 24px (plus scrollend) stays put across ack + SSE.
+        const pTouch = await prepNearBottomSend('Near-bottom touch scroll send', 400);
+        assert.equal(pTouch.countAfter, pTouch.countBefore + 1);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pTouch.x, y: pTouch.y }] });
+        for (let dy = 8; dy <= 28; dy += 4) {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: pTouch.x, y: pTouch.y + dy }] });
+          const d = await cdp.ev<number>(`(() => { const s = document.querySelector('#pane-chat imp-feed').scrollerElement; return s.scrollHeight - s.clientHeight - s.scrollTop; })()`);
+          if (d >= 8 && d <= 22) break;
+        }
+        // Hold briefly before lifting so the gesture settles inside <= 24px without starting an active fling.
+        await new Promise((r) => setTimeout(r, 80));
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        const ec3Touch = await cdp.ev<{ midDist: number; endDist: number; midSh: number; endSh: number; midCh: number; endCh: number; midStatus: string; status: string; writes: string[] }>(`(async () => {
+          const { flushSse, setDelay, setHold } = window.__t447;
+          const { rafs, sleep } = window.__sendHelper;
+          const cf = document.querySelector('#pane-chat imp-feed');
+          const sc = cf.scrollerElement;
+          await rafs(2);
+          const writes = [];
+          const own = Object.getOwnPropertyDescriptor(sc, 'scrollTop');
+          const proto = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+          const g = own?.get ?? proto.get, s = own?.set ?? proto.set;
+          Object.defineProperty(sc, 'scrollTop', {
+            configurable: true,
+            enumerable: own?.enumerable ?? true,
+            get() { return g.call(this); },
+            set(v) { writes.push(g.call(this) + '->' + v + ' sh=' + sc.scrollHeight + ' ch=' + sc.clientHeight); s.call(this, v); },
+          });
+          const midSh = sc.scrollHeight, midCh = sc.clientHeight;
+          const midDist = +(midSh - midCh - g.call(sc)).toFixed(2);
+          const midStatus = cf.items[cf.items.length - 1].message.status;
+          sc.dispatchEvent(new Event('scrollend'));
+          for (let i = 0; i < 30 && cf.items[cf.items.length - 1].message.status !== 'sent'; i++) await sleep(25);
+          await rafs(2);
+          flushSse();
+          await rafs(4);
+          if (own) Object.defineProperty(sc, 'scrollTop', own);
+          else delete sc.scrollTop;
+          setDelay(0);
+          setHold(false);
+          const endSh = sc.scrollHeight, endCh = sc.clientHeight;
+          return {
+            midDist,
+            endDist: +(endSh - endCh - sc.scrollTop).toFixed(2),
+            midSh, endSh, midCh, endCh, midStatus,
+            status: cf.items[cf.items.length - 1].message.status,
+            writes,
+          };
+        })()`);
+        assert.ok(ec3Touch.midDist > 1 && ec3Touch.midDist <= 24, `${vp.label} expected touch scroll inside <=24px: ${JSON.stringify(ec3Touch)}`);
+        assert.notEqual(ec3Touch.midStatus, 'sent', `${vp.label} expected touch settle before ack: ${JSON.stringify(ec3Touch)}`);
+        assert.equal(ec3Touch.status, 'sent');
+        assert.ok(ec3Touch.endDist >= ec3Touch.midDist - 1, `${vp.label} <=24px touch scroll snapped back on ack/SSE: ${JSON.stringify(ec3Touch)}`);
+        assert.deepEqual(ec3Touch.writes, [], `${vp.label} <=24px touch scroll triggered unexpected scrollTop write: ${JSON.stringify(ec3Touch)}`);
+      }
+
+      const assertSmooth = (name: string, t: SendTrace, opts: { maxJumps?: number; checkPending?: boolean } = {}) => {
+        const diag = JSON.stringify(t);
+        assert.equal(t.count, t.countBefore + 1, `${vp.label} ${name} count did not increment: ${diag}`);
+        if (opts.checkPending !== false) {
+          assert.equal(t.sawPending, true, `${vp.label} ${name} did not observe frame-0 Pending: ${diag}`);
+          assert.equal(t.settledSent, true, `${vp.label} ${name} did not settle to sent: ${diag}`);
+        }
+        assert.ok(t.maxDist <= 1, `${vp.label} ${name} distBottom > 1px gap: ${diag}`);
+        assert.equal(t.bounces, 0, `${vp.label} ${name} scrollTop bounce: ${diag}`);
+        assert.equal(t.priorBounces, 0, `${vp.label} ${name} priorRow.top bounce: ${diag}`);
+        assert.ok(t.jumpCalls <= (opts.maxJumps ?? 0), `${vp.label} ${name} redundant jumpToLatest: ${diag}`);
+        assert.equal(t.rowHeights.length, 1, `${vp.label} ${name} row height shifted across pending->sent: ${diag}`);
+      };
+
+      assertSmooth('chatSingle', res.chatSingle);
+      assert.ok(res.chatSingle.scrollWrites <= 2, `${vp.label} chatSingle excessive scrollTop writes: ${JSON.stringify(res.chatSingle)}`);
+      assert.ok(res.chatSingle.measureRows <= 6, `${vp.label} chatSingle excessive row measurements: ${JSON.stringify(res.chatSingle)}`);
+
+      assertSmooth('chatWrapped', res.chatWrapped);
+      assert.ok(res.chatWrapped.preOmniH > res.chatWrapped.syncOmniH, `${vp.label} chatWrapped should soft-wrap and collapse on submit: ${JSON.stringify(res.chatWrapped)}`);
+      assert.equal(res.chatWrapped.syncRb, res.chatWrapped.finalRb, `${vp.label} chatWrapped --imp-reserve-bottom lagged submit: ${JSON.stringify(res.chatWrapped)}`);
+
+      assertSmooth('chatMulti', res.chatMulti);
+      assert.ok(res.chatMulti.preOmniH > res.chatMulti.syncOmniH + 20, `${vp.label} chatMulti omnibox should collapse on submit: ${JSON.stringify(res.chatMulti)}`);
+      assert.equal(res.chatMulti.syncRb, res.chatMulti.finalRb, `${vp.label} chatMulti --imp-reserve-bottom lagged submit: ${JSON.stringify(res.chatMulti)}`);
+
+      assertSmooth('chatFollowUp', res.chatFollowUp);
+
+      assertSmooth('chatUnpinned', res.chatUnpinned);
+      assert.equal(res.chatUnpinned.finalPinned, true);
+      assert.equal(res.chatUnpinned.divCleared, true);
+
+      assert.equal(res.chatImmediateUp.snappedBack, false, `${vp.label} immediate upward scroll must not snap back: ${JSON.stringify(res.chatImmediateUp)}`);
+      assert.equal(res.chatImmediateUp.finalPinned, false);
+      assert.ok(res.chatImmediateUp.finalDist > 40);
+
+      if (vp.mobile) {
+        assert.ok(res.chatKbSend, `${vp.label} expected chatKbSend trace`);
+        assert.equal(res.chatKbSend.count, res.chatKbSend.countBefore + 1);
+        assert.equal(res.chatKbSend.sawPending, true);
+        assert.equal(res.chatKbSend.settledSent, true);
+        assert.ok(res.chatKbSend.kbClosedCh > res.chatKbSend.kbOpenCh + 100, `${vp.label} expected KB dismiss to grow clientHeight: ${JSON.stringify(res.chatKbSend)}`);
+        assert.ok(res.chatKbSend.maxDist <= 1, `${vp.label} chatKbSend distBottom > 1px gap: ${JSON.stringify(res.chatKbSend)}`);
+        assert.equal(res.chatKbSend.rowHeights.length, 1, `${vp.label} chatKbSend row height shifted: ${JSON.stringify(res.chatKbSend)}`);
+      }
+
+      // Thread activity bar mounts on optimistic wake (1 legitimate layout-change flush; 0 redundant flushes).
+      assertSmooth('threadSend', res.threadSend, { maxJumps: 1 });
+      assert.ok(res.threadSend.measureRows <= 6, `${vp.label} threadSend excessive row measurements: ${JSON.stringify(res.threadSend)}`);
+
+      assertSmooth('threadMulti', res.threadMulti, { maxJumps: 1 });
+      assert.ok(res.threadMulti.preOmniH > res.threadMulti.syncOmniH + 20, `${vp.label} threadMulti omnibox should collapse on submit: ${JSON.stringify(res.threadMulti)}`);
+      assert.equal(res.threadMulti.syncRb, res.threadMulti.finalRb, `${vp.label} threadMulti --imp-reserve-bottom lagged submit: ${JSON.stringify(res.threadMulti)}`);
+
+      assertSmooth('threadUnpinned', res.threadUnpinned, { maxJumps: 1 });
+      assert.equal(res.threadUnpinned.finalPinned, true);
+    });
+  }
 });

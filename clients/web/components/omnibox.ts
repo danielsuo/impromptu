@@ -514,7 +514,11 @@ export class ImpOmnibox extends HTMLElement {
     if (this.loading || !this._canSend()) return false;
     const wasFocused = keepFocus || (this._input !== null && this.ownerDocument.activeElement === this._input);
     const ok = emitImp(this, 'imp-action', { id: 'submit', value: this._value, target: this._target, ...(this._target ? { itemKey: this._target.id } : {}) }, true);
-    if (ok) { this._preCmd = ''; this._md?.clearHistory(); this._setValue('', false, true); if (this.mode === 'modal') { this._setModal(false); this._input?.blur(); } else settleComposerFocusAfterSend(this._input, this._sendBtn, wasFocused); }
+    if (ok) {
+      this._preCmd = ''; this._md?.clearHistory(); this._setValue('', false, true);
+      if (this.mode === 'modal') { this._setModal(false); this._input?.blur(); }
+      else { (this.closest?.('imp-shell') as (HTMLElement & { measure?: () => void }) | null)?.measure?.(); settleComposerFocusAfterSend(this._input, this._sendBtn, wasFocused); }
+    }
     this._drivable?.bumpEpoch(); return ok;
   }
 }

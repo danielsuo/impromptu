@@ -896,19 +896,17 @@ export function createLocalSendTracker(bus: SwarmSharedBus): (rows: readonly Str
       if (!op || !bus.sendCache.has(op) || seen.has(op)) continue;
       seen.add(op);
       found = true;
-      if (seen.size > 128) {
-        const oldest = seen.values().next().value;
-        if (oldest !== undefined) seen.delete(oldest);
-      }
+      if (seen.size > 128) seen.delete(seen.values().next().value!);
     }
     return found;
   };
 }
 
-/** Optional atomic unread-divider and entry-anchor hints for `applyFeedItemsPreservingFocus`. */
+/** Optional atomic unread-divider, entry-anchor, and bottom-follow hints for `applyFeedItemsPreservingFocus`. */
 export interface FeedApplyOptions {
   readonly unreadAfterKey?: string | null;
   readonly anchorKey?: string | null;
+  readonly followBottom?: boolean;
 }
 
 /** Assigns `<imp-feed>.items` while restoring focus inside a re-rendered message row (never stealing external focus). */
@@ -947,12 +945,7 @@ export function applyFeedItemsPreservingFocus(
 }
 
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
+  return a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
 }
 
 function sameAttachments(a: readonly MessageAttachment[], b: readonly MessageAttachment[]): boolean {
@@ -1290,10 +1283,7 @@ function dismissOutboxOp(
   if (!clientOpId) return false;
   const needsLegacyDismiss = tryDismissSwarmOutboxOp(state, bus, clientOpId, deferLegacy);
   bus.dismissedOpIds.add(clientOpId);
-  if (bus.dismissedOpIds.size > 256) {
-    const oldest = bus.dismissedOpIds.values().next().value;
-    if (oldest !== undefined) bus.dismissedOpIds.delete(oldest);
-  }
+  if (bus.dismissedOpIds.size > 256) bus.dismissedOpIds.delete(bus.dismissedOpIds.values().next().value!);
   batch(() => {
     bus.pendingSends.value = bus.pendingSends.peek().filter((p) => p.entry.clientOpId !== clientOpId);
     pruneAckedSends(bus, { opIds: new Set([clientOpId]) });
@@ -1347,10 +1337,7 @@ export async function enqueueSwarmMessage(
   };
   const ops = buildSendMessageOps(input);
   bus.sendCache.set(clientOpId, input);
-  if (bus.sendCache.size > 128) {
-    const oldest = bus.sendCache.keys().next().value;
-    if (oldest !== undefined) bus.sendCache.delete(oldest);
-  }
+  if (bus.sendCache.size > 128) bus.sendCache.delete(bus.sendCache.keys().next().value!);
 
   const resolveDeps = () => resolveMessageOutboxDeps({
     state,
@@ -1458,38 +1445,29 @@ export async function submitSwarmSend(
   },
 ) {
   const { text, attachments, sourceView, replyTo, createdAt, clientOpId, msgId, author, about, tags } = p;
-  recordLiveOptimisticSend(previewStore, {
-    isLive: canRecordOptimisticWake(state, author, { clientOpId, replyTo, channel, attachments }),
-    actors,
-    messageId: msgId,
-    text,
-    replyTo,
-    rootId,
-    sentAtMs,
-    ...extra,
-  });
   let entry: Awaited<ReturnType<typeof enqueueSwarmMessage>>;
   try {
-    entry = await enqueueSwarmMessage(state, bus, {
-      text,
-      replyTo,
-      ...(channel !== 'main' ? { channel } : {}),
-      ...(sourceView ? { sourceView } : {}),
-      createdAt,
-      clientOpId,
-      author,
-      id: msgId,
-      ...(attachments.length ? { attachments } : {}),
-      ...(about ? { about } : {}),
-      ...(tags ? { tags } : {}),
-      ...(extra?.prepare ? { prepare: extra.prepare } : {}),
-      ...(previewStore ? {
-        onSettled: (s, removed) => {
-          if ((s.status !== 'acked' && s.status !== 'queued' && s.status !== 'inflight') || (removed && s.status !== 'acked')) {
-            previewStore.clearOptimisticSend(msgId);
-          }
-        },
-      } : {}),
+    entry = await batch(() => {
+      recordLiveOptimisticSend(previewStore, {
+        isLive: canRecordOptimisticWake(state, author, { clientOpId, replyTo, channel, attachments }),
+        actors, messageId: msgId, text, replyTo, rootId, sentAtMs, ...extra,
+      });
+      return enqueueSwarmMessage(state, bus, {
+        text, replyTo, createdAt, clientOpId, author, id: msgId,
+        ...(channel !== 'main' ? { channel } : {}),
+        ...(sourceView ? { sourceView } : {}),
+        ...(attachments.length ? { attachments } : {}),
+        ...(about ? { about } : {}),
+        ...(tags ? { tags } : {}),
+        ...(extra?.prepare ? { prepare: extra.prepare } : {}),
+        ...(previewStore ? {
+          onSettled: (s, rem) => {
+            if (s.status !== 'acked' && (rem || (s.status !== 'queued' && s.status !== 'inflight'))) {
+              previewStore.clearOptimisticSend(msgId);
+            }
+          },
+        } : {}),
+      });
     });
   } catch (err) {
     previewStore?.clearOptimisticSend(msgId);
@@ -1513,13 +1491,9 @@ export async function retrySwarmSend(
   const deferLegacy = dismissOutboxOp(state, bus, clientOpId, true);
   const freshOpId = mintClientOpId();
   try {
-    const res = prev
-      ? await enqueueSwarmMessage(state, bus, {
-          ...prev,
-          clientOpId: freshOpId,
-          createdAt: prev.createdAt,
-        })
-      : await enqueueSwarmMessage(state, bus, {
+    const res = await enqueueSwarmMessage(state, bus, prev
+      ? { ...prev, clientOpId: freshOpId }
+      : {
           id: fallbackMsg!.id,
           clientOpId: freshOpId,
           text: fallbackMsg!.body,

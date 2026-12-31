@@ -751,7 +751,7 @@ export interface FeedReadRenderInput {
   readonly focusKey: string | null;
   readonly usedDivider: ThreadReadCursor | null;
   readonly applyItems: (
-    opts?: { readonly unreadAfterKey: string | null; readonly anchorKey: string | null },
+    opts?: { readonly unreadAfterKey: string | null; readonly anchorKey: string | null; readonly followBottom?: boolean },
   ) => { readonly appliedDivider: boolean; readonly anchored: boolean } | void;
   readonly restoreScroll?: () => boolean;
 }
@@ -1354,7 +1354,11 @@ export function attachFeedChannelRead(opts: {
       if (!sameReadCur(divCur, inp.usedDivider)) bumpGrouping(b, divCur, rows);
       runProg(() => {
         const res = atomic
-          ? inp.applyItems({ unreadAfterKey: nextDivKey, anchorKey: filterCleared ? null : entryKey })
+          ? inp.applyItems({
+              unreadAfterKey: nextDivKey,
+              anchorKey: filterCleared ? null : entryKey,
+              followBottom: !inp.focusKey && inp.followSend,
+            })
           : inp.applyItems();
         if (atomic) {
           if (res?.appliedDivider) lastKey = nextDivKey;
@@ -1369,7 +1373,7 @@ export function attachFeedChannelRead(opts: {
         } else if (inp.followSend) {
           pendingPos = false;
           pendingKey = null;
-          feed.jumpToLatest();
+          if (!res?.appliedDivider) feed.jumpToLatest();
         } else if (filterCleared && inp.restoreScroll?.()) {
           pendingPos = false;
           pendingKey = null;

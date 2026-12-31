@@ -130,6 +130,10 @@
       outline-offset: 2px;
     }
 
+    .imp-message-header > imp-badge {
+      line-height: var(--imp-lh-heading);
+    }
+
     imp-badge.imp-message-author-badge {
       flex: 0 0 auto;
       border-radius: var(--imp-radius-xs);

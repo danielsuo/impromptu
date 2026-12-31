@@ -449,11 +449,16 @@ describe('task-447: Swarm Chat & Thread scroll-pin & continuity', () => {
       removeEventListener() {},
     };
     const ac = new AbortController();
+    let lastSh = sc._sh;
+    let lastCh = sc.clientHeight;
     const guard = scrollHelpers.attachBottomPinGuard(sc as unknown as HTMLElement, {
       signal: ac.signal,
       isAuto: () => false,
       onLayout: () => {},
-      isUserUp: (bp) => sc._sh - sc.clientHeight - sc.scrollTop > bp,
+      isUserUp: (bp, holdRest) => {
+        const dist = sc._sh - sc.clientHeight - sc.scrollTop;
+        return dist > bp || Boolean(holdRest && dist > 1 && dist <= bp && sc._sh === lastSh && sc.clientHeight === lastCh);
+      },
     });
     guard.setActive(true);
     const feed = {
@@ -476,6 +481,22 @@ describe('task-447: Swarm Chat & Thread scroll-pin & continuity', () => {
     assert.equal(preserve(feed, () => { sc._sh = 2480; return true; }, { rebase: true }), true);
     assert.equal(jumps, 1, 'idle pinned preserveFeedBottom must still call jumpToLatest');
     assert.equal(sc.scrollTop, 1780);
+
+    // Pinned mutation that did NOT increase distBottom (> 0.5px) skips redundant jumpToLatest.
+    assert.equal(preserve(feed, () => true, { rebase: false }), true);
+    assert.equal(jumps, 1, 'preserveFeedBottom skips redundant jumpToLatest when already flush at bottom');
+
+    // Resting 1 < dist <= 24px after scrollend: zero-height-change mutation (e.g. status label swap)
+    // skips jumpToLatest, while genuine scrollHeight growth still flushes to bottom.
+    lastSh = sc._sh;
+    lastCh = sc.clientHeight;
+    sc.scrollTop = sc._sh - sc.clientHeight - 12;
+    assert.equal(preserve(feed, () => true, { rebase: false }), true);
+    assert.equal(jumps, 1, 'preserveFeedBottom must not snap resting dist=12px on unchanged geometry');
+    assert.equal(sc.scrollTop, 1768);
+    assert.equal(preserve(feed, () => { sc._sh = 2490; return true; }, { rebase: false }), true);
+    assert.equal(jumps, 2, 'preserveFeedBottom must still flush resting dist=12px on genuine growth');
+    assert.equal(sc.scrollTop, 1790);
     ac.abort();
   });
 

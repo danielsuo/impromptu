@@ -1269,4 +1269,274 @@ describe('task-447: shared <imp-scroll> & <imp-feed> bottom-pin invariants', () 
       ac.abort();
     });
   });
+
+  it('replaceItems followBottom jumps cleanly from scrolled-up and avoids measuring unchanged rows on pinned append', async () => {
+    await withFakeDom(async ({ doc, ros, helpers, ImpFeed }) => {
+      const shell = new FakeEl(doc, 'IMP-SHELL');
+      const main = new FakeEl(doc, 'DIV');
+      shell.appendChild(main);
+      doc.body.appendChild(shell);
+
+      type Item = { id: string; h: number; v?: number };
+      const feed = new ImpFeed() as FakeEl & {
+        items: Item[];
+        pin: string;
+        unreadAfterKey: string | null;
+        readonly mountedCount: number;
+        renderItem: (it: Item, idx: number, prev?: FakeEl) => FakeEl;
+        pinned: { peek(): boolean };
+        unreadCount: { peek(): number };
+        scrollerElement: FakeEl & { atBottom: { peek(): boolean }; scrollToBottom(): void; disconnectedCallback(): void };
+        replaceItems(next: readonly Item[], opts?: { unreadAfterKey?: string | null; anchorKey?: string | null; followBottom?: boolean }): boolean;
+        updateItem(key: string, next: Item): boolean;
+        jumpToLatest(): void;
+        disconnectedCallback(): void;
+      };
+      feed.tagName = 'IMP-FEED';
+      feed.renderItem = (it, _idx, prev) => {
+        const el = prev ?? new FakeEl(doc, 'ARTICLE');
+        el._rectH = it.h;
+        return el;
+      };
+      main.appendChild(feed);
+      const sc = feed.scrollerElement;
+      const log = sc.children.find((c) => c.dataset['part'] === 'log')!;
+      sc._ch = 400;
+      sc._autoRect = () => ({ top: 0, bottom: sc._ch, height: sc._ch, width: sc.clientWidth, left: 0, right: sc.clientWidth });
+      const childH = (c: FakeEl): number => {
+        if (c.dataset['part'] === 'spacer-top' || c.dataset['part'] === 'spacer-bottom') {
+          return Number.parseFloat(c.style['blockSize'] ?? '0') || 0;
+        }
+        if (c.dataset['part'] === 'unread-divider') return 24;
+        return c.children[0]?._rectH ?? 72;
+      };
+      sc._autoSh = () => {
+        let sum = 0;
+        for (const c of log.children) sum += childH(c);
+        return sum;
+      };
+      let itemRectReads = 0;
+      const origInsert = log.insertBefore.bind(log);
+      log.insertBefore = (n: FakeEl, ref: FakeEl | null) => {
+        n._autoRect = () => {
+          if (n.className.includes('imp-feed-item')) itemRectReads++;
+          let y = 0;
+          for (const c of log.children) { if (c === n) break; y += childH(c); }
+          const h = childH(n);
+          return { top: y - sc._top, bottom: y + h - sc._top, height: h, width: sc.clientWidth, left: 0, right: sc.clientWidth };
+        };
+        return origInsert(n, ref);
+      };
+
+      const base: Item[] = Array.from({ length: 40 }, (_, i) => ({ id: `m${i + 1}`, h: 72 }));
+      feed.items = base;
+      assert.equal(feed.pinned.peek(), true);
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0);
+
+      // 1. Appending a new item while pinned measures only the fresh row(s), not all mounted rows,
+      //    and writes scrollTop once with zero intermediate bounce.
+      itemRectReads = 0;
+      const writesBeforeAppend = sc._topWrites;
+      const next1 = [...base, { id: 'm41', h: 88 }];
+      feed.replaceItems(next1, { unreadAfterKey: null, followBottom: true });
+      assert.equal(sc._topWrites - writesBeforeAppend, 1, 'pinned followBottom append writes scrollTop exactly once');
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0);
+      assert.ok(itemRectReads >= 1 && itemRectReads <= 2,
+        `pinned append should measure only fresh rows, got itemRectReads=${itemRectReads}`);
+
+      // 2. Sending while scrolled up (unpinned) with an active unread divider clears the divider and
+      //    jumps directly to bottom in one write without intermediate anchor-restore jump back up.
+      feed.unreadAfterKey = 'm35';
+      sc._top = 1200;
+      sc.dispatchEvent({ type: 'scroll' });
+      assert.equal(feed.pinned.peek(), false);
+      assert.equal(feed.unreadAfterKey, 'm35');
+
+      const writesBeforeUnpinnedSend = sc._topWrites;
+      const next2 = [...next1, { id: 'm42', h: 80 }];
+      feed.replaceItems(next2, { unreadAfterKey: null, followBottom: true });
+      assert.equal(feed.pinned.peek(), true, 'followBottom re-pins feed');
+      assert.equal(feed.unreadAfterKey, null, 'atomic replaceItems clears unread divider');
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0, 'lands flush at bottom');
+      assert.equal(sc._topWrites - writesBeforeUnpinnedSend, 1, 'unpinned followBottom writes scrollTop once (no anchor-restore bounce)');
+
+      // 3. Same-width ResizeObserver scroller height change while pinned measures only newly mounted rows (not all mounted rows).
+      const mountedBefore = feed.mountedCount;
+      itemRectReads = 0;
+      sc._ch = 440;
+      for (const ro of [...ros]) {
+        if (!ro.targets.has(sc)) continue;
+        ro.cb([{ target: sc, borderBoxSize: [{ inlineSize: 400, blockSize: 440 }], contentBoxSize: [{ inlineSize: 400, blockSize: 440 }] }]);
+      }
+      assert.ok(itemRectReads < mountedBefore,
+        `same-width scroller resize must not re-measure all ${mountedBefore} mounted rows, got ${itemRectReads}`);
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0);
+
+      // 4. Resting 1 < dist <= 24px after scrollend stays put on zero-height-change replaceItems/updateItem
+      //    (queued -> inflight -> sent), still flushes on genuine <= 24px growth, and still flushes on followBottom/jumpToLatest.
+      const botTop = sc._top;
+      sc.dispatchEvent({ type: 'wheel', deltaY: -12 } as unknown as { type: string });
+      sc._top = botTop - 12;
+      sc.dispatchEvent({ type: 'scroll' });
+      sc.dispatchEvent({ type: 'scrollend' });
+      assert.equal(feed.pinned.peek(), true);
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 12);
+      const hasUserScrollUp = helpers['hasUserScrollUp'] as (el: FakeEl, bp: number, holdRest?: boolean) => boolean;
+      const shReadsBefore = sc._shReads;
+      assert.equal(hasUserScrollUp(sc, 24), false, 'default hasUserScrollUp stays false without reading scrollHeight when pinned & no intent');
+      assert.equal(sc._shReads, shReadsBefore, 'default hasUserScrollUp must not read scrollHeight on idle pinned feed');
+      assert.equal(hasUserScrollUp(sc, 24, true), true, 'holdRest hasUserScrollUp reports resting dist=12px on unchanged geometry');
+      const writesBeforeRest = sc._topWrites;
+      const next2Inflight = [...next1, { id: 'm42', h: 80, v: 1 }];
+      feed.replaceItems(next2Inflight, { unreadAfterKey: null, followBottom: false });
+      assert.equal(sc._top, botTop - 12, 'zero-height-change replaceItems must preserve resting dist=12px after scrollend');
+      assert.equal(sc._topWrites, writesBeforeRest);
+      feed.updateItem('m42', { id: 'm42', h: 80, v: 2 });
+      assert.equal(sc._top, botTop - 12, 'zero-height-change updateItem must preserve resting dist=12px after scrollend');
+      assert.equal(sc._topWrites, writesBeforeRest);
+
+      // Genuine +10px growth (still <= 24px total dist=22px) flushes to bottom.
+      const next2Grown = [...next1, { id: 'm42', h: 90, v: 3 }];
+      feed.replaceItems(next2Grown, { unreadAfterKey: null, followBottom: false });
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0, 'genuine <=24px growth must flush to bottom');
+
+      // Explicit followBottom and jumpToLatest still flush from resting dist=12px.
+      sc.dispatchEvent({ type: 'wheel', deltaY: -12 } as unknown as { type: string });
+      sc._top -= 12;
+      sc.dispatchEvent({ type: 'scroll' });
+      sc.dispatchEvent({ type: 'scrollend' });
+      feed.replaceItems([...next1, { id: 'm42', h: 90, v: 4 }], { unreadAfterKey: null, followBottom: true });
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0, 'followBottom must flush resting dist=12px');
+
+      sc.dispatchEvent({ type: 'wheel', deltaY: -12 } as unknown as { type: string });
+      sc._top -= 12;
+      sc.dispatchEvent({ type: 'scroll' });
+      sc.dispatchEvent({ type: 'scrollend' });
+      feed.jumpToLatest();
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0, 'jumpToLatest must flush resting dist=12px');
+
+      // Unflushed +16px external growth followed by a stale scroll event still flushes on replaceItems.
+      const lastArt = log.children.find((c) => c.dataset['key'] === 'm42')!.children[0]!;
+      lastArt._rectH = 106;
+      sc.dispatchEvent({ type: 'scroll' });
+      feed.replaceItems([...next1, { id: 'm42', h: 106, v: 5 }], { unreadAfterKey: null, followBottom: false });
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0, 'unflushed <=24px growth after stale scroll must flush');
+
+      // 5. Incremental 4x -10px wheel steps (with scrollend + zero-height replaceItems between steps) unpin cleanly at dist=40px.
+      const startTop = sc._top;
+      for (let step = 1; step <= 4; step++) {
+        sc.dispatchEvent({ type: 'wheel', deltaY: -10 } as unknown as { type: string });
+        sc._top -= 10;
+        sc.dispatchEvent({ type: 'scroll' });
+        sc.dispatchEvent({ type: 'scrollend' });
+        feed.replaceItems([...next1, { id: 'm42', h: 106, v: 10 + step }], { unreadAfterKey: null, followBottom: false });
+        assert.equal(sc._top, startTop - step * 10, `wheel step ${step} must not lose -10px to snap-back`);
+      }
+      assert.equal(feed.pinned.peek(), false);
+
+      feed.disconnectedCallback();
+      sc.disconnectedCallback();
+    });
+  });
+
+  it('jumpToLatest and replaceItems re-measure all mounted rows on hidden->visible reveal and width change', async () => {
+    await withFakeDom(async ({ doc, ImpFeed }) => {
+      type Item = { id: string; h: number };
+      const feed = new ImpFeed() as FakeEl & {
+        items: Item[];
+        readonly mountedCount: number;
+        renderItem: (it: Item, idx: number, prev?: FakeEl) => FakeEl;
+        scrollerElement: FakeEl & { disconnectedCallback(): void };
+        replaceItems(next: readonly Item[], opts?: { followBottom?: boolean }): boolean;
+        jumpToLatest(): void;
+        disconnectedCallback(): void;
+      };
+      feed.tagName = 'IMP-FEED';
+      let heightOverride: number | null = null;
+      feed.renderItem = (it, _idx, prev) => {
+        const el = prev ?? new FakeEl(doc, 'ARTICLE');
+        el._rectH = it.h;
+        return el;
+      };
+      doc.body.appendChild(feed);
+      const sc = feed.scrollerElement;
+      const log = sc.children.find((c) => c.dataset['part'] === 'log')!;
+      const childH = (c: FakeEl): number => {
+        if (c.dataset['part'] === 'spacer-top' || c.dataset['part'] === 'spacer-bottom') {
+          return Number.parseFloat(c.style['blockSize'] ?? '0') || 0;
+        }
+        return heightOverride ?? c.children[0]?._rectH ?? 72;
+      };
+      sc._autoSh = () => (sc.clientHeight <= 0 ? 0 : log.children.reduce((s, c) => s + childH(c), 0));
+      sc._autoRect = () => ({ top: 0, bottom: sc.clientHeight, height: sc.clientHeight, width: sc.clientWidth, left: 0, right: sc.clientWidth });
+      let itemRectReads = 0;
+      const origInsert = log.insertBefore.bind(log);
+      log.insertBefore = (n: FakeEl, ref: FakeEl | null) => {
+        n._autoRect = () => {
+          if (n.className.includes('imp-feed-item')) itemRectReads++;
+          let y = 0;
+          for (const c of log.children) { if (c === n) break; y += childH(c); }
+          const h = sc.clientHeight <= 0 ? 0 : childH(n);
+          return { top: y - sc._top, bottom: y + h - sc._top, height: h, width: sc.clientWidth, left: 0, right: sc.clientWidth };
+        };
+        return origInsert(n, ref);
+      };
+
+      // Mount 40 short (24px) rows while hidden (display: none -> clientHeight = 0).
+      sc._ch = 0;
+      sc.clientWidth = 0;
+      const shortRows: Item[] = Array.from({ length: 40 }, (_, i) => ({ id: `s${i}`, h: 24 }));
+      feed.items = shortRows;
+
+      // Reveal at 400x400 and call jumpToLatest() synchronously (before ResizeObserver).
+      sc._ch = 400;
+      sc.clientWidth = 400;
+      itemRectReads = 0;
+      feed.jumpToLatest();
+      const mountedItems = () => log.children.filter((c) => c.className.includes('imp-feed-item'));
+      const firstTop = mountedItems()[0]!.getBoundingClientRect().top;
+      assert.ok(feed.mountedCount >= 17, `expected >=17 24px rows mounted to fill 400px viewport, got ${feed.mountedCount}`);
+      assert.ok(firstTop <= 0, `hidden->visible jumpToLatest must leave 0 blank top gap, got firstTop=${firstTop}`);
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0);
+
+      // Width change (400 -> 260) grows existing rows to 120px; jumpToLatest() must re-measure all mounted rows
+      // and shrink mountedCount / update spacer height, plus clear stale cached sizes across stream swap.
+      const beforeWidthMounted = feed.mountedCount;
+      sc.clientWidth = 260;
+      heightOverride = 120;
+      itemRectReads = 0;
+      feed.jumpToLatest();
+      assert.ok(itemRectReads >= beforeWidthMounted,
+        `width-change jumpToLatest must re-measure all ${beforeWidthMounted} mounted rows, got ${itemRectReads}`);
+      assert.ok(feed.mountedCount < beforeWidthMounted,
+        `width-change to 120px rows should shrink window from ${beforeWidthMounted}, got ${feed.mountedCount}`);
+      const spTop = log.children.find((c) => c.dataset['part'] === 'spacer-top')!;
+      assert.ok((Number.parseFloat(spTop.style['blockSize'] ?? '0') || 0) > 0);
+      assert.equal(sc.scrollHeight - sc._ch - sc._top, 0);
+
+      // Width change (260 -> 800) with rows back to 24px during replaceItems also re-measures all mounted rows.
+      const beforeWidenMounted = feed.mountedCount;
+      sc.clientWidth = 800;
+      heightOverride = 24;
+      itemRectReads = 0;
+      feed.replaceItems(shortRows, { followBottom: false });
+      assert.ok(itemRectReads >= beforeWidenMounted,
+        `width-change replaceItems must re-measure all ${beforeWidenMounted} mounted rows, got ${itemRectReads}`);
+      assert.ok(mountedItems()[0]!.getBoundingClientRect().top <= 0, 'width-change replaceItems must fill viewport top');
+
+      // Also verify 200px rows mounted while hidden are measured on reveal (no stale 72px estimate).
+      sc._ch = 0;
+      sc.clientWidth = 0;
+      heightOverride = null;
+      const tallRows: Item[] = Array.from({ length: 40 }, (_, i) => ({ id: `t${i}`, h: 200 }));
+      feed.items = tallRows;
+      sc._ch = 400;
+      sc.clientWidth = 400;
+      feed.jumpToLatest();
+      assert.ok(feed.mountedCount <= 6, `200px rows should be measured on reveal (not 72px estimate), got mountedCount=${feed.mountedCount}`);
+
+      feed.disconnectedCallback();
+      sc.disconnectedCallback();
+    });
+  });
 });

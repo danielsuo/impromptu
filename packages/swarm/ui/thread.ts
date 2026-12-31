@@ -1224,33 +1224,37 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         }));
       }
 
-      if (!vm.open) {
+      const clearClosed = (): boolean => {
         openRead.reset();
-        emitThreadCrumb([], vm.activeChannel, vm.visibleCount, '');
         readStore.setPinnedOpen(pinOwner, '');
         syncHeaderUnread(0);
         setUnreadDivider(null);
         clearDivider('');
+        lastRenderedThreadId = '';
+        lastRepliesHydrating = false;
+        hydrateScroll = null;
+        const cleared = lastRowsRef !== null;
+        if (cleared) { lastRowsRef = null; feed.items = []; }
+        activityBar.clear();
+        clearWaitHl();
+        prov.clear();
+        rowStabilizer.reset();
+        return cleared;
+      };
+      if (!vm.open) {
+        let searchDirty = clearClosed();
+        emitThreadCrumb([], vm.activeChannel, vm.visibleCount, '');
         wrap.hidden = true;
         wrap.dataset['open'] = 'false';
         wrap.setAttribute('aria-hidden', 'true');
         lastOpenedThread = '';
-        lastRenderedThreadId = '';
-        lastRepliesHydrating = false;
-        hydrateScroll = null;
         feed.hasMore = false;
-        let searchDirty = false;
-        if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; searchDirty = true; }
         if (lastSearchMetaSig !== '') { lastSearchMetaSig = ''; searchDirty = true; }
         if (expandedAudits.peek().size > 0) expandedAudits.value = new Set();
-        activityBar.clear();
-        clearWaitHl();
-        prov.clear();
         ts.hideEmpty();
         repliesTailEl.hidden = true;
         loader.sync(false, feed);
         if (wrap.dataset['loadState'] !== undefined) delete wrap.dataset['loadState'];
-        rowStabilizer.reset();
         if (searchDirty) bumpSearchVersion();
         drv.bumpEpoch();
         if (!suppressCloseRestore && closingFromRoute && inChatSig.peek()) {
@@ -1301,19 +1305,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         searchDirty = true;
       }
       if (vm.missing) {
-        readStore.setPinnedOpen(pinOwner, '');
-        syncHeaderUnread(0);
-        setUnreadDivider(null);
-        clearDivider('');
-        lastRenderedThreadId = '';
-        lastRepliesHydrating = false;
-        hydrateScroll = null;
-        if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; searchDirty = true; }
-        activityBar.clear();
-        clearWaitHl();
-        prov.clear();
-        openRead.reset();
-        rowStabilizer.reset();
+        if (clearClosed()) searchDirty = true;
       } else if (!vm.hydrating) {
         const threadChanged = lastRenderedThreadId !== vm.requestedId;
         const rootChanged = dividerRootId !== vm.rootId;
@@ -1344,16 +1336,20 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         lastRepliesHydrating = vm.repliesHydrating;
         feed.streaming = vm.streaming;
         const rows = ts.filterRows(vm);
-        const followSend = lastRowsRef !== rows ? isNewLocalSend(rows) : false;
+        const rowsChanged = lastRowsRef !== rows;
+        const followSend = rowsChanged && isNewLocalSend(rows);
         if (followSend) { dividerCursor = null; dividerWasRead = false; }
         const boundary = dividerCursor ? findThreadUnreadBoundary(rows, dividerCursor, vm.selfId) : null;
-        setUnreadDivider(boundary?.unreadAfterKey ?? null);
+        const nextDivKey = boundary?.unreadAfterKey ?? null;
+        const firstUnreadKey = boundary?.firstUnreadKey ?? null;
+        if (!rowsChanged || !feed.replaceItems) setUnreadDivider(nextDivKey);
         suppressPinSync = true;
         try {
-          if (lastRowsRef !== rows) {
+          if (rowsChanged) {
             lastRowsRef = rows;
             searchDirty = true;
-            applyFeedItemsPreservingFocus(doc, feed, rows);
+            lastUnreadKey = nextDivKey;
+            applyFeedItemsPreservingFocus(doc, feed, rows, { unreadAfterKey: nextDivKey, followBottom: !threadChanged && followSend });
             preserveFeedBottom(feed, () => {
               const a = (latestActivityByMessage.size > 0 || latestQueueByMessage.size > 0)
                 && syncMountedFeedActivity(feed, latestActivityByMessage, latestActivityByMessage, agentLinks, latestQueueByMessage, latestQueueByMessage);
@@ -1361,19 +1357,15 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
             }, { visible: !threadChanged && (!repliesSettled || skipSettledPos) && !pendingInitialPosition && isPaneVisible() });
           }
           if (threadChanged) {
-            if (!vm.repliesHydrating || !pendingScroll) positionOnOpen(boundary?.firstUnreadKey ?? null);
-          } else if (followSend) {
+            if (!vm.repliesHydrating || !pendingScroll) positionOnOpen(firstUnreadKey);
+          } else if (followSend || skipSettledPos) {
             pendingInitialPosition = false;
             pendingFirstUnreadKey = null;
-            feed.jumpToLatest();
-          } else if (skipSettledPos) {
-            pendingInitialPosition = false;
-            pendingFirstUnreadKey = null;
-            if (wasPinnedVisible) feed.jumpToLatest();
-          } else if (repliesSettled && (boundary?.firstUnreadKey || pendingScroll || vm.replies.length > 0)) {
-            positionOnOpen(boundary?.firstUnreadKey ?? null);
-          } else if (pendingInitialPosition && !pendingFirstUnreadKey && boundary) {
-            pendingFirstUnreadKey = boundary.firstUnreadKey;
+            if (followSend ? !feed.replaceItems : wasPinnedVisible) feed.jumpToLatest();
+          } else if (repliesSettled && (firstUnreadKey || pendingScroll || vm.replies.length > 0)) {
+            positionOnOpen(firstUnreadKey);
+          } else if (pendingInitialPosition && !pendingFirstUnreadKey && firstUnreadKey) {
+            pendingFirstUnreadKey = firstUnreadKey;
           }
           if (vm.repliesHydrating && vm.replies.length > 0) {
             if (hydrateScroll !== -1) syncHydrateBase();

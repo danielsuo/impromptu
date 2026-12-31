@@ -1426,7 +1426,10 @@ export function preserveFeedBottom(
   if (!changed || !canAct || (!wasAtBot && !rebase)) return changed;
   const nextCh = sc!.clientHeight;
   if (nextCh <= 0) return changed;
-  if (wasAtBot) feed.jumpToLatest();
+  if (wasAtBot) {
+    const dist = sc!.scrollHeight - nextCh - sc!.scrollTop;
+    if (!feed.pinned.peek() || (dist > 0.5 && (dist > bp || !hasUserScrollUp(sc, bp, true)))) feed.jumpToLatest();
+  }
   if (rebase && (wasPinned || nextCh !== prevCh)) rebaseKeyboardScroll(sc);
   return true;
 }
